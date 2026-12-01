@@ -109,9 +109,19 @@ fi
 INSTALL_DIR="$TMP_DIR/usr-local-bin"
 BIN_PATH="$INSTALL_DIR/ldq-remote-relay"
 ENTRY_PATH="$INSTALL_DIR/ldq-remote-relay-entry"
+CLI_PATH="$INSTALL_DIR/ldq-relay"
+CLI_FALLBACK_LINK="$TMP_DIR/usr-bin/ldq-relay"
+SHARE_DIR="$TMP_DIR/usr-local-share-relay"
+MANAGE_SCRIPT_PATH="$SHARE_DIR/install-relay.sh"
 CONFIG_DIR="$TMP_DIR/etc-relay"
 LOG_DIR="$TMP_DIR/var-log-relay"
 ENV_FILE="$CONFIG_DIR/relay.env"
+LOG_FILE="$LOG_DIR/relay.log"
+SYSTEMD_RUNTIME_DIR="$TMP_DIR/run-systemd-system"
+SYSTEMD_DIR="$TMP_DIR/etc-systemd-system"
+INIT_D_DIR="$TMP_DIR/etc-init.d"
+SYSCTL_CONF_FILE="$TMP_DIR/etc-sysctl.d/99-ldq-remote-relay.conf"
+mkdir -p "$TMP_DIR/usr-bin" "$SYSTEMD_RUNTIME_DIR" "$SYSTEMD_DIR" "$INIT_D_DIR" "$TMP_DIR/etc-sysctl.d"
 
 MOCK_PAYLOAD="$TMP_DIR/ldq-remote-relay-v0.1.0-linux-amd64"
 cat > "$MOCK_PAYLOAD" <<'EOF'
@@ -141,6 +151,7 @@ http_download() {
   case "$1" in
     *update-manifest.json) cp "$TMP_DIR/mock-manifest.json" "$2" ;;
     *ldq-remote-relay-v0.1.0-linux-amd64) cp "$MOCK_PAYLOAD" "$2" ;;
+    *install-relay.sh) cp "$SCRIPT_DIR/install-relay.sh" "$2" ;;
     *) return 1 ;;
   esac
 }
@@ -176,9 +187,130 @@ PORT="34880"
 PORT_SET="0"
 NON_INTERACTIVE="1"
 run_install >/dev/null
-if [ ! -x "$BIN_PATH" ] || [ ! -x "$ENTRY_PATH" ] || [ ! -r "$ENV_FILE" ]; then
-  echo "FAIL: run_install failed to install binary, wrapper, or env file" >&2
+if [ ! -x "$BIN_PATH" ] || [ ! -x "$ENTRY_PATH" ] || [ ! -r "$ENV_FILE" ] || [ ! -x "$CLI_PATH" ] || [ ! -x "$MANAGE_SCRIPT_PATH" ]; then
+  echo "FAIL: run_install failed to install binary, wrappers, env file, or cached manage script" >&2
+  exit 1
+fi
+if [ ! -e "$CLI_FALLBACK_LINK" ]; then
+  echo "FAIL: expected fallback symlink at $CLI_FALLBACK_LINK when INSTALL_DIR is outside PATH" >&2
+  exit 1
+fi
+sh -n "$CLI_PATH"
+
+# 7. Subprocess tests for ldq-relay CLI (status, offline config, mirror persistence, logs, restart, uninstall --purge)
+FAKEBIN="$TMP_DIR/fakebin"
+mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+  printf '0\n'
+  exit 0
+fi
+exit 1
+EOF
+cat > "$FAKEBIN/uname" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-m" ]; then
+  printf 'x86_64\n'
+  exit 0
+fi
+printf 'Linux\n'
+EOF
+cat > "$FAKEBIN/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${TMP_DIR}/systemctl.log"
+if [ "\${1:-}" = "is-active" ]; then
+  exit 1
+fi
+exit 0
+EOF
+cat > "$FAKEBIN/journalctl" <<'EOF'
+#!/bin/sh
+printf 'mock-journal: %s\n' "$*"
+EOF
+cat > "$FAKEBIN/sysctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$FAKEBIN/curl" <<EOF
+#!/bin/sh
+out=""
+url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o|--output) out="\$2"; shift 2 ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+printf '%s\n' "\$url" >> "${TMP_DIR}/curl_urls.log"
+[ -n "\$out" ] || exit 1
+case "\$url" in
+  *install-relay.sh) cp "${SCRIPT_DIR}/install-relay.sh" "\$out" ;;
+  *update-manifest.json) cp "${TMP_DIR}/mock-manifest.json" "\$out" ;;
+  *ldq-remote-relay-v0.1.0-linux-amd64) cp "${MOCK_PAYLOAD}" "\$out" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 755 "$FAKEBIN/id" "$FAKEBIN/uname" "$FAKEBIN/systemctl" "$FAKEBIN/journalctl" "$FAKEBIN/sysctl" "$FAKEBIN/curl"
+
+assert_contains() {
+  case "$1" in
+    *"$2"*) ;;
+    *)
+      echo "FAIL: expected '$2' in output" >&2
+      exit 1
+      ;;
+  esac
+}
+
+saved_token="$(awk -F= '$1=="TOKEN"{print $2}' "$ENV_FILE")"
+OLD_PATH="$PATH"
+PATH="${FAKEBIN}:${PATH}"
+export LDQ_RELAY_SYSTEMD_RUNTIME_DIR="$SYSTEMD_RUNTIME_DIR"
+export LDQ_RELAY_SYSTEMD_DIR="$SYSTEMD_DIR"
+export LDQ_RELAY_INIT_D_DIR="$INIT_D_DIR"
+export LDQ_RELAY_SYSCTL_FILE="$SYSCTL_CONF_FILE"
+
+sh "$CLI_PATH" --help | grep -q 'config'
+sh "$CLI_PATH" config --help | grep -q -- '--p2p-only'
+status_out="$(sh "$CLI_PATH" status)"
+assert_contains "$status_out" ":34880"
+assert_contains "$status_out" "LDQ Remote Relay"
+
+sh "$CLI_PATH" config --p2p-only --max-rooms 4096 --mirror "https://ghfast.top/" >/dev/null
+assert_contains "$(cat "$ENV_FILE")" "P2P_ONLY='1'"
+assert_contains "$(cat "$ENV_FILE")" "MAX_ROOMS='4096'"
+assert_contains "$(cat "$ENV_FILE")" "MIRROR='https://ghfast.top/'"
+if [ "$(awk -F= '$1=="TOKEN"{print $2}' "$ENV_FILE")" != "$saved_token" ]; then
+  echo "FAIL: ldq-relay config overwrote existing TOKEN" >&2
+  exit 1
+fi
+if [ ! -f "$SYSTEMD_DIR/ldq-remote-relay.service" ]; then
+  echo "FAIL: expected systemd unit written by ldq-relay config" >&2
+  exit 1
+fi
+assert_contains "$(cat "$TMP_DIR/systemctl.log")" "restart ldq-remote-relay"
+
+# Verify upgrade reuses persisted MIRROR automatically without passing --mirror
+sh "$CLI_PATH" upgrade >/dev/null
+assert_contains "$(cat "$TMP_DIR/curl_urls.log")" "https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh"
+assert_contains "$(cat "$TMP_DIR/curl_urls.log")" "https://ghfast.top/https://github.com/LDQONJ/ldq-remote/releases/download/latest-manifest/update-manifest.json"
+assert_contains "$(cat "$ENV_FILE")" "MIRROR='https://ghfast.top/'"
+
+sh "$CLI_PATH" --no-p2p-only --no-mirror >/dev/null
+assert_contains "$(cat "$ENV_FILE")" "P2P_ONLY='0'"
+assert_contains "$(cat "$ENV_FILE")" "MIRROR=''"
+
+sh "$CLI_PATH" restart
+logs_out="$(sh "$CLI_PATH" logs -n 5)"
+assert_contains "$logs_out" "mock-journal:"
+
+sh "$CLI_PATH" uninstall --purge >/dev/null
+rm -f "$CLI_FALLBACK_LINK" 2>/dev/null || true
+PATH="$OLD_PATH"
+if [ -e "$BIN_PATH" ] || [ -e "$CLI_PATH" ] || [ -d "$SHARE_DIR" ] || [ -d "$CONFIG_DIR" ] || [ -e "$SYSTEMD_DIR/ldq-remote-relay.service" ]; then
+  echo "FAIL: ldq-relay uninstall --purge left files behind" >&2
   exit 1
 fi
 
-echo "PASS: install-relay.sh P2P-only & capacity tuning tests succeeded"
+echo "PASS: install-relay.sh P2P-only, capacity tuning & ldq-relay CLI tests succeeded"

@@ -13,16 +13,26 @@ set -eu
 
 REPO_SLUG="${LDQ_RELAY_REPO:-LDQONJ/ldq-remote}"
 DEFAULT_MANIFEST_URL="https://github.com/${REPO_SLUG}/releases/download/latest-manifest/update-manifest.json"
+DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/${REPO_SLUG}/main/tools/deploy/install-relay.sh"
 DEFAULT_SERVICE_NAME="ldq-remote-relay"
 
-INSTALL_DIR="/usr/local/bin"
+INSTALL_DIR="${LDQ_RELAY_INSTALL_DIR:-/usr/local/bin}"
 BIN_PATH="${INSTALL_DIR}/${DEFAULT_SERVICE_NAME}"
 ENTRY_PATH="${INSTALL_DIR}/${DEFAULT_SERVICE_NAME}-entry"
-CONFIG_DIR="/etc/${DEFAULT_SERVICE_NAME}"
+CLI_PATH="${INSTALL_DIR}/ldq-relay"
+CLI_FALLBACK_LINK="${LDQ_RELAY_CLI_FALLBACK_LINK:-/usr/bin/ldq-relay}"
+SHARE_DIR="${LDQ_RELAY_SHARE_DIR:-/usr/local/share/${DEFAULT_SERVICE_NAME}}"
+MANAGE_SCRIPT_PATH="${SHARE_DIR}/install-relay.sh"
+CONFIG_DIR="${LDQ_RELAY_CONFIG_DIR:-/etc/${DEFAULT_SERVICE_NAME}}"
 ENV_FILE="${CONFIG_DIR}/relay.env"
-LOG_DIR="/var/log/${DEFAULT_SERVICE_NAME}"
+LOG_DIR="${LDQ_RELAY_LOG_DIR:-/var/log/${DEFAULT_SERVICE_NAME}}"
 LOG_FILE="${LOG_DIR}/relay.log"
+SYSTEMD_RUNTIME_DIR="${LDQ_RELAY_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
+SYSTEMD_DIR="${LDQ_RELAY_SYSTEMD_DIR:-/etc/systemd/system}"
+INIT_D_DIR="${LDQ_RELAY_INIT_D_DIR:-/etc/init.d}"
+SYSCTL_CONF_FILE="${LDQ_RELAY_SYSCTL_FILE:-/etc/sysctl.d/99-ldq-remote-relay.conf}"
 SERVICE_USER="ldq-relay"
+INVOKED_SCRIPT_PATH="${0:-}"
 
 ACTION="install"
 PORT="34880"
@@ -56,6 +66,7 @@ MAX_REPLAY_CACHE_SET="0"
 MAX_REPLAY_PER_SCOPE_SET="0"
 UDP_BUFFER_KB_SET="0"
 P2P_ONLY_SET="0"
+MIRROR_SET="0"
 
 log_info() {
   printf '[ldq-relay] %s\n' "$*" >&2
@@ -97,6 +108,7 @@ LDQ Remote 中继服务自动部署脚本 (支持 systemd / OpenRC / SysVinit / 
   --p2p-only                  仅提供 P2P 打洞/信令/配对/副屏协助，关闭中继转发服务
   --no-p2p-only           恢复完整中继转发服务（升级/改配时覆盖已有 -p2p-only）
   --mirror <URL>          GitHub 加速镜像前缀（如 https://ghfast.top/）
+  --no-mirror             清除已保存的 GitHub 加速镜像前缀
   --tag <TAG>             指定 GitHub Release Tag（如 relay-v0.1.0 或 v0.1.0，默认查最新清单）
   --manifest-url <URL>    自定义 update-manifest.json 地址
   --binary <FILE>         使用本地已有二进制文件离线安装，不联网下载
@@ -195,7 +207,13 @@ parse_args() {
       --mirror)
         [ "$#" -ge 2 ] || die "--mirror 需要参数"
         MIRROR_PREFIX="$2"
+        MIRROR_SET="1"
         shift 2
+        ;;
+      --no-mirror)
+        MIRROR_PREFIX=""
+        MIRROR_SET="1"
+        shift
         ;;
       --tag|--version)
         [ "$#" -ge 2 ] || die "$1 需要参数"
@@ -267,7 +285,7 @@ detect_distro() {
 }
 
 detect_init_system() {
-  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if [ -d "$SYSTEMD_RUNTIME_DIR" ] && command -v systemctl >/dev/null 2>&1; then
     printf 'systemd\n'
     return 0
   fi
@@ -279,7 +297,7 @@ detect_init_system() {
     printf 'procd\n'
     return 0
   fi
-  if [ -d /etc/init.d ]; then
+  if [ -d "$INIT_D_DIR" ]; then
     printf 'sysvinit\n'
     return 0
   fi
@@ -499,31 +517,31 @@ load_existing_env() {
       esac
       case "$k" in
         LISTEN)
-          [ "$LISTEN_SET" = "0" ] && [ "$PORT_SET" = "0" ] && [ -n "$v" ] && LISTEN_ADDR="$v"
+          if [ "$LISTEN_SET" = "0" ] && [ "$PORT_SET" = "0" ] && [ -n "$v" ]; then LISTEN_ADDR="$v"; fi
           ;;
         TOKEN)
-          [ "$TOKEN_SET" = "0" ] && [ -n "$v" ] && TOKEN="$v"
+          if [ "$TOKEN_SET" = "0" ] && [ -n "$v" ]; then TOKEN="$v"; fi
           ;;
         PUBLIC_V4)
-          [ "$PUBLIC_V4_SET" = "0" ] && PUBLIC_V4="$v"
+          if [ "$PUBLIC_V4_SET" = "0" ]; then PUBLIC_V4="$v"; fi
           ;;
         PUBLIC_V6)
-          [ "$PUBLIC_V6_SET" = "0" ] && PUBLIC_V6="$v"
+          if [ "$PUBLIC_V6_SET" = "0" ]; then PUBLIC_V6="$v"; fi
           ;;
         MAX_RELAY_MBPS)
-          [ "$MAX_RELAY_SET" = "0" ] && [ -n "$v" ] && MAX_RELAY_MBPS="$v"
+          if [ "$MAX_RELAY_SET" = "0" ] && [ -n "$v" ]; then MAX_RELAY_MBPS="$v"; fi
           ;;
         MAX_ROOMS)
-          [ "$MAX_ROOMS_SET" = "0" ] && [ -n "$v" ] && MAX_ROOMS="$v"
+          if [ "$MAX_ROOMS_SET" = "0" ] && [ -n "$v" ]; then MAX_ROOMS="$v"; fi
           ;;
         MAX_REPLAY_CACHE)
-          [ "$MAX_REPLAY_CACHE_SET" = "0" ] && [ -n "$v" ] && MAX_REPLAY_CACHE="$v"
+          if [ "$MAX_REPLAY_CACHE_SET" = "0" ] && [ -n "$v" ]; then MAX_REPLAY_CACHE="$v"; fi
           ;;
         MAX_REPLAY_PER_SCOPE)
-          [ "$MAX_REPLAY_PER_SCOPE_SET" = "0" ] && [ -n "$v" ] && MAX_REPLAY_PER_SCOPE="$v"
+          if [ "$MAX_REPLAY_PER_SCOPE_SET" = "0" ] && [ -n "$v" ]; then MAX_REPLAY_PER_SCOPE="$v"; fi
           ;;
         UDP_BUFFER_KB)
-          [ "$UDP_BUFFER_KB_SET" = "0" ] && [ -n "$v" ] && UDP_BUFFER_KB="$v"
+          if [ "$UDP_BUFFER_KB_SET" = "0" ] && [ -n "$v" ]; then UDP_BUFFER_KB="$v"; fi
           ;;
         P2P_ONLY)
           if [ "$P2P_ONLY_SET" = "0" ]; then
@@ -533,7 +551,11 @@ load_existing_env() {
             esac
           fi
           ;;
+        MIRROR)
+          if [ "$MIRROR_SET" = "0" ]; then MIRROR_PREFIX="$v"; fi
+          ;;
       esac
+      :
     done < "$ENV_FILE"
   fi
 }
@@ -624,6 +646,7 @@ write_env_and_wrapper() {
     printf 'MAX_REPLAY_PER_SCOPE=%s\n' "$(shell_quote "$MAX_REPLAY_PER_SCOPE")"
     printf 'UDP_BUFFER_KB=%s\n' "$(shell_quote "$UDP_BUFFER_KB")"
     printf 'P2P_ONLY=%s\n' "$(shell_quote "$P2P_ONLY")"
+    printf 'MIRROR=%s\n' "$(shell_quote "$MIRROR_PREFIX")"
   } > "$ENV_FILE"
 
   if [ "$SERVICE_USER" != "root" ]; then
@@ -637,7 +660,7 @@ write_env_and_wrapper() {
   cat > "$ENTRY_PATH" <<EOF
 #!/bin/sh
 set -eu
-ENV_FILE=${ENV_FILE}
+ENV_FILE=$(shell_quote "$ENV_FILE")
 if [ -r "\$ENV_FILE" ]; then
   # shellcheck disable=SC1090
   . "\$ENV_FILE"
@@ -658,9 +681,335 @@ case "\${P2P_ONLY:-0}" in
     set -- "\$@" -p2p-only
     ;;
 esac
-exec ${BIN_PATH} "\$@"
+exec $(shell_quote "$BIN_PATH") "\$@"
 EOF
   chmod 755 "$ENTRY_PATH"
+}
+
+write_cli_wrapper() {
+  mkdir -p "$INSTALL_DIR" "$SHARE_DIR"
+  chmod 755 "$SHARE_DIR"
+
+  # 1. 持久化完整部署/管理脚本到 SHARE_DIR，供 ldq-relay 离线改配/查看状态/卸载使用
+  dst_dir="$(CDPATH= cd -- "$(dirname -- "$MANAGE_SCRIPT_PATH")" 2>/dev/null && pwd || printf '%s' "$SHARE_DIR")"
+  dst_file="${dst_dir}/$(basename -- "$MANAGE_SCRIPT_PATH")"
+  copied_self="0"
+  if [ -n "$INVOKED_SCRIPT_PATH" ] && [ -r "$INVOKED_SCRIPT_PATH" ] && grep -q 'LDQ_RELAY_SOURCE_ONLY:-0' "$INVOKED_SCRIPT_PATH" 2>/dev/null; then
+    src_dir="$(CDPATH= cd -- "$(dirname -- "$INVOKED_SCRIPT_PATH")" 2>/dev/null && pwd || printf '')"
+    src_file="${src_dir}/$(basename -- "$INVOKED_SCRIPT_PATH")"
+    if [ -n "$src_dir" ] && [ "$src_file" = "$dst_file" ]; then
+      copied_self="1"
+    elif cp "$INVOKED_SCRIPT_PATH" "${MANAGE_SCRIPT_PATH}.new" 2>/dev/null; then
+      chmod 755 "${MANAGE_SCRIPT_PATH}.new"
+      mv -f "${MANAGE_SCRIPT_PATH}.new" "$MANAGE_SCRIPT_PATH"
+      copied_self="1"
+    fi
+  fi
+
+  if [ "$copied_self" = "0" ] && [ -z "$LOCAL_BINARY" ]; then
+    mirror_norm="$(normalize_mirror "$MIRROR_PREFIX")"
+    script_dl_url="$(wrap_mirror_url "$DEFAULT_SCRIPT_URL" "$mirror_norm")"
+    if http_download "$script_dl_url" "${MANAGE_SCRIPT_PATH}.new" >/dev/null 2>&1 && \
+       grep -q 'LDQ_RELAY_SOURCE_ONLY:-0' "${MANAGE_SCRIPT_PATH}.new" 2>/dev/null; then
+      chmod 755 "${MANAGE_SCRIPT_PATH}.new"
+      mv -f "${MANAGE_SCRIPT_PATH}.new" "$MANAGE_SCRIPT_PATH"
+      copied_self="1"
+    else
+      rm -f "${MANAGE_SCRIPT_PATH}.new"
+      log_warn "未能缓存本地管理脚本到 ${MANAGE_SCRIPT_PATH}（首次执行 ldq-relay config/upgrade 时将按需自动拉取）"
+    fi
+  fi
+
+  # 2. 生成简洁入口 CLI 命令到 PATH（默认 /usr/local/bin/ldq-relay）
+  {
+    printf '#!/bin/sh\n'
+    printf 'set -eu\n\n'
+    printf 'SERVICE_NAME=%s\n' "$(shell_quote "$DEFAULT_SERVICE_NAME")"
+    printf 'INSTALL_DIR=%s\n' "$(shell_quote "$INSTALL_DIR")"
+    printf 'BIN_PATH=%s\n' "$(shell_quote "$BIN_PATH")"
+    printf 'SHARE_DIR=%s\n' "$(shell_quote "$SHARE_DIR")"
+    printf 'MANAGE_SCRIPT=%s\n' "$(shell_quote "$MANAGE_SCRIPT_PATH")"
+    printf 'CONFIG_DIR=%s\n' "$(shell_quote "$CONFIG_DIR")"
+    printf 'ENV_FILE=%s\n' "$(shell_quote "$ENV_FILE")"
+    printf 'LOG_DIR=%s\n' "$(shell_quote "$LOG_DIR")"
+    printf 'LOG_FILE=%s\n' "$(shell_quote "$LOG_FILE")"
+    printf 'CLI_FALLBACK_LINK=%s\n' "$(shell_quote "$CLI_FALLBACK_LINK")"
+    printf 'DEFAULT_SCRIPT_URL=%s\n' "$(shell_quote "$DEFAULT_SCRIPT_URL")"
+  } > "${CLI_PATH}.new"
+
+  cat >> "${CLI_PATH}.new" <<'CLI_EOF'
+
+show_help() {
+  cat <<'HELP_EOF'
+LDQ Remote 中继服务管理工具 (ldq-relay)
+
+用法:
+  ldq-relay <命令|选项>
+
+常用命令:
+  status                    查看当前安装版本、参数配置与服务运行状态
+  config [参数...]          离线调整参数并自动重启服务（无需重新下载，支持与安装脚本相同的参数）
+                            示例: sudo ldq-relay config --p2p-only --max-rooms 4096
+  start | stop | restart    启动 / 停止 / 重启中继服务
+  logs [-f | -n <行数>]     查看运行日志（默认实时跟踪 -f）
+  upgrade [参数...]         从 GitHub 在线拉取最新版本升级（保留已有密钥与配置）
+  uninstall [--purge]       卸载中继服务（加 --purge 同时移除配置与日志）
+  help | -h | --help        显示帮助信息
+
+常用调参示例:
+  sudo ldq-relay config --port 34880 --token "NewSecretKey"
+  sudo ldq-relay config --p2p-only --max-rooms 4096 --max-replay-cache 262144
+  sudo ldq-relay config --no-p2p-only --max-relay-mbps -1
+  sudo ldq-relay --p2p-only          (也可省略 config 直接传调参选项)
+HELP_EOF
+}
+
+require_root_cli() {
+  if [ "$(id -u)" -ne 0 ]; then
+    printf '[ldq-relay] [ERROR] 请使用 root 权限执行，例如: sudo ldq-relay %s\n' "$*" >&2
+    exit 1
+  fi
+}
+
+read_saved_mirror() {
+  [ -r "$ENV_FILE" ] || return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    [ "$k" = "MIRROR" ] || continue
+    case "$v" in
+      \'*\') v="${v#\'}"; v="${v%\'}"; v="$(printf '%s' "$v" | sed "s/'\\\\''/'/g")" ;;
+      \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    esac
+    printf '%s' "$v"
+    return 0
+  done < "$ENV_FILE"
+  return 0
+}
+
+extract_mirror_override() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-mirror) printf '__NONE__'; return 0 ;;
+      --mirror)
+        if [ "$#" -ge 2 ]; then
+          printf '%s' "$2"
+          return 0
+        fi
+        ;;
+    esac
+    shift
+  done
+  return 0
+}
+
+fetch_manage_script() {
+  dl_mirror="$1"
+  if [ -n "$dl_mirror" ]; then
+    case "$dl_mirror" in
+      http://*|https://*) ;;
+      *) dl_mirror="https://${dl_mirror}" ;;
+    esac
+    case "$dl_mirror" in
+      */) ;;
+      *) dl_mirror="${dl_mirror}/" ;;
+    esac
+  fi
+  url="${dl_mirror}${DEFAULT_SCRIPT_URL}"
+  mkdir -p "$(dirname "$MANAGE_SCRIPT")"
+  tmp_script="${MANAGE_SCRIPT}.tmp.$$"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fSL --connect-timeout 15 --max-time 120 --retry 2 -o "$tmp_script" "$url" || {
+      rm -f "$tmp_script"
+      return 1
+    }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=30 -O "$tmp_script" "$url" || {
+      rm -f "$tmp_script"
+      return 1
+    }
+  else
+    rm -f "$tmp_script"
+    printf '[ldq-relay] [ERROR] 未找到 curl 或 wget，无法拉取管理脚本\n' >&2
+    return 1
+  fi
+  if ! grep -q 'LDQ_RELAY_SOURCE_ONLY:-0' "$tmp_script" 2>/dev/null; then
+    rm -f "$tmp_script"
+    printf '[ldq-relay] [ERROR] 下载的管理脚本内容异常: %s\n' "$url" >&2
+    return 1
+  fi
+  chmod 755 "$tmp_script"
+  mv -f "$tmp_script" "$MANAGE_SCRIPT"
+}
+
+ensure_manage_script() {
+  force_refresh="${1:-0}"
+  shift || true
+  if [ "$force_refresh" = "0" ] && [ -x "$MANAGE_SCRIPT" ]; then
+    return 0
+  fi
+  m="$(extract_mirror_override "$@")"
+  if [ "$m" = "__NONE__" ]; then
+    m=""
+  elif [ -z "$m" ]; then
+    m="$(read_saved_mirror)"
+  fi
+  if ! fetch_manage_script "$m"; then
+    [ -x "$MANAGE_SCRIPT" ] && return 0
+    return 1
+  fi
+}
+
+run_manage_script() {
+  LDQ_RELAY_SOURCE_ONLY=0 \
+  LDQ_RELAY_INSTALL_DIR="$INSTALL_DIR" \
+  LDQ_RELAY_SHARE_DIR="$SHARE_DIR" \
+  LDQ_RELAY_CONFIG_DIR="$CONFIG_DIR" \
+  LDQ_RELAY_LOG_DIR="$LOG_DIR" \
+  LDQ_RELAY_CLI_FALLBACK_LINK="$CLI_FALLBACK_LINK" \
+  exec sh "$MANAGE_SCRIPT" "$@"
+}
+
+fallback_status() {
+  printf '=== LDQ Remote Relay 运行状态 (精简视图) ===\n'
+  if [ -x "$BIN_PATH" ]; then
+    ver="$("$BIN_PATH" version 2>/dev/null || echo '未知')"
+    printf '安装路径 : %s (%s)\n' "$BIN_PATH" "$ver"
+  else
+    printf '安装路径 : 未安装\n'
+  fi
+  if [ -r "$ENV_FILE" ]; then
+    printf '配置文件 : %s\n' "$ENV_FILE"
+    cat "$ENV_FILE"
+  elif [ -e "$ENV_FILE" ]; then
+    printf '配置文件 : %s (无读取权限，请使用 sudo ldq-relay status)\n' "$ENV_FILE"
+  else
+    printf '配置文件 : 未创建\n'
+  fi
+}
+
+service_ctl() {
+  verb="$1"
+  require_root_cli "$verb"
+  if [ -d "${LDQ_RELAY_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}" ] && command -v systemctl >/dev/null 2>&1; then
+    exec systemctl "$verb" "$SERVICE_NAME"
+  elif command -v rc-service >/dev/null 2>&1; then
+    exec rc-service "$SERVICE_NAME" "$verb"
+  elif [ -x "${LDQ_RELAY_INIT_D_DIR:-/etc/init.d}/${SERVICE_NAME}" ]; then
+    exec "${LDQ_RELAY_INIT_D_DIR:-/etc/init.d}/${SERVICE_NAME}" "$verb"
+  else
+    printf '[ldq-relay] [ERROR] 未检测到受支持的服务管理器，请检查服务是否已安装\n' >&2
+    exit 1
+  fi
+}
+
+show_logs() {
+  if [ -d "${LDQ_RELAY_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}" ] && command -v journalctl >/dev/null 2>&1; then
+    if [ "$#" -eq 0 ]; then
+      exec journalctl -u "$SERVICE_NAME" -n 80 -f --no-pager
+    fi
+    exec journalctl -u "$SERVICE_NAME" --no-pager "$@"
+  fi
+  if [ ! -r "$LOG_FILE" ]; then
+    printf '[ldq-relay] [ERROR] 无法读取日志文件: %s（可尝试 sudo ldq-relay logs）\n' "$LOG_FILE" >&2
+    exit 1
+  fi
+  if [ "$#" -eq 0 ]; then
+    exec tail -n 80 -f "$LOG_FILE"
+  fi
+  exec tail "$@" "$LOG_FILE"
+}
+
+has_source_override_flag() {
+  for arg in "$@"; do
+    case "$arg" in
+      --binary|--tag|--version|--manifest-url) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+if [ "$#" -eq 0 ]; then
+  show_help
+  exit 0
+fi
+
+cmd="$1"
+case "$cmd" in
+  help|-h|--help)
+    show_help
+    exit 0
+    ;;
+  status|--status)
+    shift
+    if ensure_manage_script 0 "$@" 2>/dev/null; then
+      run_manage_script --status "$@"
+    fi
+    fallback_status
+    exit 0
+    ;;
+  start|stop|restart)
+    service_ctl "$cmd"
+    ;;
+  logs|log)
+    shift
+    show_logs "$@"
+    ;;
+  config|set|tune)
+    shift
+    case "${1:-}" in
+      -h|--help)
+        ensure_manage_script 0 "$@" || exit 1
+        run_manage_script --help
+        ;;
+    esac
+    require_root_cli "config $*"
+    ensure_manage_script 0 "$@" || exit 1
+    if ! has_source_override_flag "$@" && [ -x "$BIN_PATH" ]; then
+      run_manage_script --binary "$BIN_PATH" -y "$@"
+    fi
+    run_manage_script -y "$@"
+    ;;
+  upgrade|update)
+    shift
+    require_root_cli "upgrade $*"
+    ensure_manage_script 1 "$@" || exit 1
+    run_manage_script -y "$@"
+    ;;
+  uninstall|--uninstall)
+    shift
+    require_root_cli "uninstall $*"
+    ensure_manage_script 0 "$@" || exit 1
+    run_manage_script --uninstall "$@"
+    ;;
+  -*)
+    if has_source_override_flag "$@" || [ ! -x "$BIN_PATH" ]; then
+      require_root_cli "$*"
+      ensure_manage_script 0 "$@" || exit 1
+      run_manage_script -y "$@"
+    fi
+    require_root_cli "$*"
+    ensure_manage_script 0 "$@" || exit 1
+    run_manage_script --binary "$BIN_PATH" -y "$@"
+    ;;
+  *)
+    printf '[ldq-relay] [ERROR] 未知命令: %s（运行 ldq-relay --help 查看帮助）\n' "$cmd" >&2
+    exit 1
+    ;;
+esac
+CLI_EOF
+  chmod 755 "${CLI_PATH}.new"
+  mv -f "${CLI_PATH}.new" "$CLI_PATH"
+
+  case ":${PATH:-}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+      if [ -n "$CLI_FALLBACK_LINK" ]; then
+        link_dir="$(dirname "$CLI_FALLBACK_LINK")"
+        if [ -d "$link_dir" ] && [ -w "$link_dir" ] && [ ! -e "$CLI_FALLBACK_LINK" ] && [ ! -L "$CLI_FALLBACK_LINK" ]; then
+          ln -s "$CLI_PATH" "$CLI_FALLBACK_LINK" 2>/dev/null || true
+        fi
+      fi
+      ;;
+  esac
 }
 
 stop_service_if_active() {
@@ -677,13 +1026,13 @@ stop_service_if_active() {
       fi
       ;;
     procd)
-      if [ -x "/etc/init.d/${DEFAULT_SERVICE_NAME}" ]; then
-        "/etc/init.d/${DEFAULT_SERVICE_NAME}" stop >/dev/null 2>&1 || true
+      if [ -x "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" ]; then
+        "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" stop >/dev/null 2>&1 || true
       fi
       ;;
     sysvinit)
-      if [ -x "/etc/init.d/${DEFAULT_SERVICE_NAME}" ]; then
-        "/etc/init.d/${DEFAULT_SERVICE_NAME}" stop >/dev/null 2>&1 || true
+      if [ -x "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" ]; then
+        "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" stop >/dev/null 2>&1 || true
       fi
       ;;
   esac
@@ -695,7 +1044,8 @@ install_service_unit() {
 
   case "$init_sys" in
     systemd)
-      unit_path="/etc/systemd/system/${DEFAULT_SERVICE_NAME}.service"
+      mkdir -p "$SYSTEMD_DIR"
+      unit_path="${SYSTEMD_DIR}/${DEFAULT_SERVICE_NAME}.service"
       cap_line=""
       if [ "$SERVICE_USER" != "root" ] && [ "$port_num" -lt 1024 ]; then
         cap_line="AmbientCapabilities=CAP_NET_BIND_SERVICE"
@@ -727,7 +1077,8 @@ EOF
       ;;
 
     openrc)
-      init_path="/etc/init.d/${DEFAULT_SERVICE_NAME}"
+      mkdir -p "$INIT_D_DIR"
+      init_path="${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}"
       cat > "$init_path" <<EOF
 #!/sbin/openrc-run
 
@@ -751,7 +1102,8 @@ EOF
       ;;
 
     procd)
-      init_path="/etc/init.d/${DEFAULT_SERVICE_NAME}"
+      mkdir -p "$INIT_D_DIR"
+      init_path="${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}"
       cat > "$init_path" <<EOF
 #!/bin/sh /etc/rc.common
 
@@ -774,7 +1126,8 @@ EOF
       ;;
 
     sysvinit)
-      init_path="/etc/init.d/${DEFAULT_SERVICE_NAME}"
+      mkdir -p "$INIT_D_DIR"
+      init_path="${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}"
       cat > "$init_path" <<EOF
 #!/bin/sh
 ### BEGIN INIT INFO
@@ -860,13 +1213,13 @@ configure_firewall() {
 
 configure_sysctl() {
   [ "$SKIP_SYSCTL" = "0" ] || return 0
-  if [ -d /etc/sysctl.d ] && command -v sysctl >/dev/null 2>&1; then
-    sysctl_file="/etc/sysctl.d/99-ldq-remote-relay.conf"
-    cat > "$sysctl_file" 2>/dev/null <<'EOF' || return 0
+  sysctl_dir="$(dirname "$SYSCTL_CONF_FILE")"
+  if [ -n "$SYSCTL_CONF_FILE" ] && [ -d "$sysctl_dir" ] && command -v sysctl >/dev/null 2>&1; then
+    cat > "$SYSCTL_CONF_FILE" 2>/dev/null <<'EOF' || return 0
 net.core.rmem_max=7500000
 net.core.wmem_max=7500000
 EOF
-    sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
+    sysctl -p "$SYSCTL_CONF_FILE" >/dev/null 2>&1 || true
   fi
 }
 
@@ -957,6 +1310,8 @@ run_status() {
     printf '容量参数 : maxRooms=%s | replayCache=%s | perScope=%s | udpBufKB=%s\n' \
       "${MAX_ROOMS:-1024}" "${MAX_REPLAY_CACHE:-65536}" "${MAX_REPLAY_PER_SCOPE:-2048}" "${UDP_BUFFER_KB:-7168}"
     printf '服务端密钥: %s\n' "${TOKEN:-<未配置>}"
+  elif [ -e "$ENV_FILE" ]; then
+    printf '配置文件 : %s (无读取权限，请使用 sudo ldq-relay status 查看密钥与完整配置)\n' "$ENV_FILE"
   else
     printf '配置文件 : 未创建\n'
   fi
@@ -964,7 +1319,7 @@ run_status() {
     systemd) systemctl status "$DEFAULT_SERVICE_NAME" --no-pager || true ;;
     openrc) rc-service "$DEFAULT_SERVICE_NAME" status || true ;;
     procd|sysvinit)
-      [ -x "/etc/init.d/${DEFAULT_SERVICE_NAME}" ] && "/etc/init.d/${DEFAULT_SERVICE_NAME}" status || true
+      [ -x "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" ] && "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" status || true
       ;;
   esac
 }
@@ -978,29 +1333,33 @@ run_uninstall() {
   case "$init_sys" in
     systemd)
       systemctl disable "$DEFAULT_SERVICE_NAME" >/dev/null 2>&1 || true
-      rm -f "/etc/systemd/system/${DEFAULT_SERVICE_NAME}.service"
+      rm -f "${SYSTEMD_DIR}/${DEFAULT_SERVICE_NAME}.service"
       systemctl daemon-reload >/dev/null 2>&1 || true
       ;;
     openrc)
       rc-update del "$DEFAULT_SERVICE_NAME" default >/dev/null 2>&1 || true
-      rm -f "/etc/init.d/${DEFAULT_SERVICE_NAME}"
+      rm -f "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}"
       ;;
     procd|sysvinit)
-      if [ -x "/etc/init.d/${DEFAULT_SERVICE_NAME}" ]; then
+      if [ -x "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" ]; then
         if [ "$init_sys" = "procd" ]; then
-          "/etc/init.d/${DEFAULT_SERVICE_NAME}" disable >/dev/null 2>&1 || true
+          "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}" disable >/dev/null 2>&1 || true
         elif command -v update-rc.d >/dev/null 2>&1; then
           update-rc.d -f "$DEFAULT_SERVICE_NAME" remove >/dev/null 2>&1 || true
         elif command -v chkconfig >/dev/null 2>&1; then
           chkconfig "$DEFAULT_SERVICE_NAME" off >/dev/null 2>&1 || true
           chkconfig --del "$DEFAULT_SERVICE_NAME" >/dev/null 2>&1 || true
         fi
-        rm -f "/etc/init.d/${DEFAULT_SERVICE_NAME}"
+        rm -f "${INIT_D_DIR}/${DEFAULT_SERVICE_NAME}"
       fi
       ;;
   esac
 
-  rm -f "$BIN_PATH" "$ENTRY_PATH" "/etc/sysctl.d/99-ldq-remote-relay.conf"
+  if [ -n "$CLI_FALLBACK_LINK" ] && [ -L "$CLI_FALLBACK_LINK" ]; then
+    rm -f "$CLI_FALLBACK_LINK"
+  fi
+  rm -f "$BIN_PATH" "$ENTRY_PATH" "$CLI_PATH" "$SYSCTL_CONF_FILE"
+  rm -rf "$SHARE_DIR"
   if [ "$PURGE" = "1" ]; then
     rm -rf "$CONFIG_DIR" "$LOG_DIR"
     log_info "已清除所有配置文件与日志"
@@ -1062,6 +1421,7 @@ run_install() {
   mv -f "${BIN_PATH}.new" "$BIN_PATH"
 
   write_env_and_wrapper
+  write_cli_wrapper
   configure_sysctl
   install_service_unit "$init_sys"
   configure_firewall
@@ -1081,26 +1441,15 @@ run_install() {
   printf '  容量配置 : maxRooms=%s | replayCache=%s | perScope=%s | udpBufKB=%s\n' \
     "$MAX_ROOMS" "$MAX_REPLAY_CACHE" "$MAX_REPLAY_PER_SCOPE" "$UDP_BUFFER_KB"
   printf '  配置文件 : %s\n' "$ENV_FILE"
+  printf '  管理命令 : %s\n' "$CLI_PATH"
   printf '\n请务必在云服务器安全组 / 防火墙放行 UDP %s 端口！\n' "$port_num"
   printf 'Windows/Android 客户端填写此服务器 IP:%s 与上述密钥即可。\n' "$port_num"
-  printf '常用命令:\n'
-  case "$init_sys" in
-    systemd)
-      printf '  查看状态: systemctl status %s\n' "$DEFAULT_SERVICE_NAME"
-      printf '  查看日志: journalctl -u %s -f\n' "$DEFAULT_SERVICE_NAME"
-      printf '  重启服务: systemctl restart %s\n' "$DEFAULT_SERVICE_NAME"
-      ;;
-    openrc)
-      printf '  查看状态: rc-service %s status\n' "$DEFAULT_SERVICE_NAME"
-      printf '  查看日志: tail -f %s\n' "$LOG_FILE"
-      printf '  重启服务: rc-service %s restart\n' "$DEFAULT_SERVICE_NAME"
-      ;;
-    *)
-      printf '  查看状态: /etc/init.d/%s status\n' "$DEFAULT_SERVICE_NAME"
-      printf '  查看日志: tail -f %s\n' "$LOG_FILE"
-      printf '  重启服务: /etc/init.d/%s restart\n' "$DEFAULT_SERVICE_NAME"
-      ;;
-  esac
+  printf '常用命令 (已自动加入 PATH，无需再贴 curl):\n'
+  printf '  查看配置与状态 : sudo ldq-relay status\n'
+  printf '  离线修改参数   : sudo ldq-relay config --p2p-only --max-rooms 4096\n'
+  printf '  查看实时日志   : sudo ldq-relay logs\n'
+  printf '  在线升级服务   : sudo ldq-relay upgrade\n'
+  printf '  启停/卸载服务  : sudo ldq-relay restart | sudo ldq-relay uninstall\n'
   printf '========================================================\n'
 }
 
