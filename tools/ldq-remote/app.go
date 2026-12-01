@@ -1020,7 +1020,10 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 			if svcExe == "" {
 				return DashboardSnapshot{}, fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录")
 			}
-			if _, err := RunElevatedCommand(svcExe, []string{"vdd", "install"}); err != nil {
+			if rc, err := RunElevatedCommand(svcExe, []string{"vdd", "install"}); err != nil {
+				if rc == tunnel.VddExitRebootRequired {
+					return DashboardSnapshot{}, fmt.Errorf("%w (退出码 %d)", tunnel.ErrVddRebootRequired, rc)
+				}
 				return DashboardSnapshot{}, err
 			}
 		}

@@ -1402,10 +1402,25 @@ function wireEvents() {
     }
   }
 
+  function isVddRebootMessage(msg) {
+    const lower = String(msg || "").toLowerCase();
+    return (
+      lower.includes("需要重启") ||
+      lower.includes("重启电脑") ||
+      lower.includes("reboot is required") ||
+      lower.includes("no reboot pending") ||
+      lower.includes("reboot pending") ||
+      lower.includes("needrestart") ||
+      lower.includes(" 3010") ||
+      lower.includes("(3010")
+    );
+  }
+
   function buildVddGuideData(errMsg) {
     const svcExe = (currentSnapshot?.tunnelExePath || "ldq-remote-service.exe").replace(/"/g, "");
     const arch = String(currentSnapshot?.hostArch || "").toLowerCase();
     const lower = String(errMsg || "").toLowerCase();
+    const isRebootErr = isVddRebootMessage(errMsg);
     const isSigErr =
       lower.includes("0xe0000243") ||
       lower.includes("3758096963") ||
@@ -1422,7 +1437,9 @@ function wireEvents() {
     const isArm64 = arch === "arm64" || isSigErr || lower.includes("mttvdd") || lower.includes("arm64");
 
     let subtitle = "请参考下方完整步骤完成系统准备后点击「重试安装」。";
-    if (isSigErr) {
+    if (isRebootErr) {
+      subtitle = "虚拟显示器驱动或设备节点变更已写入系统，Windows 要求重启电脑完成设备初始化（Windows AMD64 使用官方签名，无需开启测试模式）。";
+    } else if (isSigErr) {
       subtitle = "Windows 11 ARM64 默认开启驱动强制签名，拦截了开源 MttVDD 入库（0xE0000243）；按下方步骤临时放行并入库后即可恢复正常启动长期使用。";
     } else if (isPermErr) {
       subtitle = "安装虚拟显示驱动需要管理员权限写入系统 DriverStore、证书存储与设备树。";
@@ -1441,6 +1458,18 @@ function wireEvents() {
     const restoreCmds = ["bcdedit /set testsigning off", "shutdown /r /t 0"].join("\r\n");
 
     const sections = {
+      reboot: [
+        {
+          title: "第 1 步：保存当前工作并重启一次 Windows",
+          desc: "当系统刚卸载过旧版虚拟屏或显示适配器驱动尚未释放时，Windows 会锁住同一设备直到重启完成后重新挂载。",
+          cmd: "shutdown /r /t 5",
+          copyLabel: "复制重启命令",
+        },
+        {
+          title: "第 2 步：重启回桌面后确认虚拟屏状态",
+          desc: "重启上线后打开 LDQ远程，多数情况下虚拟屏已自动变为「虚拟屏就绪」；若仍提示未就绪，再点击一次「安装 / 修复驱动」即可。",
+        },
+      ],
       testsigning: [
         {
           title: "第 1 步：开启测试签名并放行策略（管理员 PowerShell，会立即重启）",
@@ -1489,10 +1518,24 @@ function wireEvents() {
       ],
     };
 
-    const allowedTabs = isArm64 ? ["testsigning", "f7", "general"] : ["general"];
-    const defaultTab = !isArm64 ? "general" : isPermErr && !isSigErr ? "general" : "testsigning";
+    const allowedTabs = isRebootErr
+      ? ["reboot", "general"]
+      : isArm64
+        ? ["testsigning", "f7", "general"]
+        : ["general"];
+    const defaultTab = isRebootErr
+      ? "reboot"
+      : !isArm64
+        ? "general"
+        : isPermErr && !isSigErr
+          ? "general"
+          : "testsigning";
     return {
-      title: isArm64 ? "ARM64 虚拟显示器驱动安装指引" : "虚拟显示器驱动安装失败指引",
+      title: isRebootErr
+        ? "虚拟显示器驱动需要重启生效"
+        : isArm64
+          ? "ARM64 虚拟显示器驱动安装指引"
+          : "虚拟显示器驱动安装失败指引",
       subtitle,
       allowedTabs,
       defaultTab,
@@ -1509,7 +1552,8 @@ function wireEvents() {
 
     document.getElementById("vddGuideTitle").textContent = data.title;
     document.getElementById("vddGuideSubtitle").textContent = data.subtitle;
-    document.getElementById("vddGuideErrorBox").textContent = `错误详情：${vddGuideErrorText || "未知错误"}`;
+    const isReboot = isVddRebootMessage(vddGuideErrorText);
+    document.getElementById("vddGuideErrorBox").textContent = `${isReboot ? "状态说明" : "错误详情"}：${vddGuideErrorText || "未知错误"}`;
 
     document.querySelectorAll("#vddGuideTabs .chip").forEach((chip) => {
       const key = chip.dataset.tab;
@@ -1623,12 +1667,13 @@ function wireEvents() {
       }
     } catch (err) {
       const errMsg = err?.message || String(err);
+      const isReboot = isVddRebootMessage(errMsg);
       const detailEl = document.getElementById("vddSettingsDetail");
       if (detailEl) {
-        detailEl.textContent = `安装失败：${errMsg}`;
+        detailEl.textContent = isReboot ? `待重启生效：${errMsg}` : `安装失败：${errMsg}`;
       }
       if (!openVddGuideModal(errMsg)) {
-        showToast(`安装驱动失败：${errMsg}`, true);
+        showToast(isReboot ? errMsg : `安装驱动失败：${errMsg}`, !isReboot);
       }
     } finally {
       vddInstallInFlight = false;
@@ -3453,7 +3498,10 @@ function wireExtendEvents() {
       await refreshExtendStatus(false);
       showToast("虚拟显示器驱动已就绪");
     } catch (err) {
-      showToast(`安装虚拟显示器驱动失败：${err?.message || err}`, true);
+      const errMsg = err?.message || String(err);
+      if (!openVddGuideModal(errMsg)) {
+        showToast(`安装虚拟显示器驱动失败：${errMsg}`, true);
+      }
     } finally {
       btn.disabled = false;
     }

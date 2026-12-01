@@ -489,7 +489,11 @@ func runServiceInstall(args []string) {
 		if !installed {
 			fmt.Println("⏳ 正在自动安装虚拟显示驱动 (VDD)...")
 			if vErr := tunnel.InstallVDD(); vErr != nil {
-				log.Printf("⚠️ 虚拟屏驱动安装未完成 (仍会继续安装后台服务，可稍后单独运行 `ldq-remote-service vdd install`): %v", vErr)
+				if tunnel.IsVddRebootRequiredError(vErr) {
+					log.Printf("⏳ 虚拟屏驱动变更需要重启电脑以生效 (仍将继续安装后台服务): %v", vErr)
+				} else {
+					log.Printf("⚠️ 虚拟屏驱动安装未完成 (仍会继续安装后台服务，可稍后单独运行 `ldq-remote-service vdd install`): %v", vErr)
+				}
 			} else {
 				_, newDetail := tunnel.QueryVDDStatus()
 				fmt.Printf("✅ 虚拟显示驱动已就绪: %s\n", newDetail)
@@ -623,6 +627,10 @@ func runVddCmd(args []string) {
 			}
 		}
 		if err := tunnel.InstallVDD(); err != nil {
+			if tunnel.IsVddRebootRequiredError(err) {
+				fmt.Printf("⏳ %v\n", err)
+				os.Exit(tunnel.VddExitRebootRequired)
+			}
 			log.Fatalf("安装虚拟显示驱动失败: %v", err)
 		}
 		_, detail := tunnel.QueryVDDStatus()

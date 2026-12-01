@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -189,18 +190,8 @@ func WriteCustomParsecVddModes(modes []CustomVddMode) error {
 	return nil
 }
 
-func configureParsecPreferredGPU() {
+func configureParsecPreferredGPU() bool {
 	// Prefer NVIDIA GPU (0x10DE) on hybrid/multi-GPU hosts so NVENC DXGI duplication works zero-copy.
-	k, err := registry.OpenKey(
-		registry.LOCAL_MACHINE,
-		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters`,
-		registry.SET_VALUE|registry.QUERY_VALUE,
-	)
-	if err != nil {
-		return
-	}
-	defer k.Close()
-
 	hasNvidia := false
 	clsKey, clsErr := registry.OpenKey(
 		registry.LOCAL_MACHINE,
@@ -225,11 +216,23 @@ func configureParsecPreferredGPU() {
 		}
 		_ = clsKey.Close()
 	}
-
-	if hasNvidia {
-		_ = k.SetDWordValue("DisablePreferredRenderAdapterChange", 0)
-		_ = k.SetDWordValue("PreferredRenderAdapterVendorId", 0x10DE)
+	if !hasNvidia {
+		return false
 	}
+
+	k, _, err := registry.CreateKey(
+		registry.LOCAL_MACHINE,
+		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters`,
+		registry.SET_VALUE|registry.QUERY_VALUE,
+	)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+
+	_ = k.SetDWordValue("DisablePreferredRenderAdapterChange", 0)
+	_ = k.SetDWordValue("PreferredRenderAdapterVendorId", 0x10DE)
+	return true
 }
 
 func InstallVDD() error {
@@ -266,6 +269,13 @@ func UninstallVDD() error {
 	return uninstallParsecVDD()
 }
 
+func formatVddDeviceSummary(prefix string, dev vddDeviceInfo) string {
+	if dev.Friendly != "" || dev.InstanceID != "" {
+		return fmt.Sprintf("%s (%s | %s)", prefix, dev.Friendly, dev.InstanceID)
+	}
+	return prefix
+}
+
 func QueryVDDStatus() (installed bool, detail string) {
 	devices, err := enumerateVddDevices(true)
 	if err != nil {
@@ -274,24 +284,28 @@ func QueryVDDStatus() (installed bool, detail string) {
 	var bound []vddDeviceInfo
 	for _, dev := range devices {
 		if dev.HasDriver {
+			if dev.StatusText == "OK" {
+				return true, formatVddDeviceSummary(dev.StatusText, dev)
+			}
 			bound = append(bound, dev)
 		}
 	}
+
+	// Detect pending reboot states (CM_PROB_NEED_RESTART) on both present and offline display nodes.
+	allDevices, allErr := enumerateVddDevices(false)
+	if allErr == nil {
+		for _, dev := range allDevices {
+			if dev.StatusText == "NeedRestart" {
+				return false, formatVddDeviceSummary("需要重启生效", dev)
+			}
+		}
+	}
+
 	if len(bound) == 0 {
 		return false, "未安装"
 	}
-
 	chosen := bound[0]
-	for _, dev := range bound {
-		if dev.StatusText == "OK" {
-			chosen = dev
-			break
-		}
-	}
-	if chosen.Friendly != "" || chosen.InstanceID != "" {
-		return true, fmt.Sprintf("%s (%s | %s)", chosen.StatusText, chosen.Friendly, chosen.InstanceID)
-	}
-	return true, chosen.StatusText
+	return true, formatVddDeviceSummary(chosen.StatusText, chosen)
 }
 
 func InstallParsecVDD() error {
@@ -306,6 +320,28 @@ func QueryParsecVDDStatus() (installed bool, detail string) {
 	return QueryVDDStatus()
 }
 
+func cmdExitCode(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func formatParsecVddCmdError(prefix, out string, err error) error {
+	if isVddRebootRequiredSignal(cmdExitCode(err), out, err) {
+		trimmed := strings.TrimSpace(out)
+		if strings.Contains(strings.ToLower(trimmed), "no reboot pending") {
+			return fmt.Errorf("%w: 系统当前存在未完成的驱动/设备更改等待重启，请先重启电脑以释放旧状态", ErrVddRebootRequired)
+		}
+		return fmt.Errorf("%w: 驱动已写入，需要重启电脑完成设备初始化", ErrVddRebootRequired)
+	}
+	if strings.TrimSpace(out) != "" {
+		return wrapAdminPrivilegeError(prefix+": "+strings.TrimSpace(out), err)
+	}
+	return wrapAdminPrivilegeError(prefix, err)
+}
+
 func installParsecVDD() error {
 	vddDir, err := resolveVddAssetDir()
 	if err != nil {
@@ -315,28 +351,47 @@ func installParsecVDD() error {
 		return err
 	}
 
+	if allNodes, enumErr := enumerateVddDevices(false); enumErr == nil {
+		for _, node := range allNodes {
+			if node.Kind == vddKindParsec && node.StatusText == "NeedRestart" {
+				return fmt.Errorf("%w: %s", ErrVddRebootRequired, formatVddDeviceSummary("Parsec 虚拟显示器设备等待重启", node))
+			}
+		}
+	}
+
 	nefconw := filepath.Join(vddDir, "nefconw.exe")
 	infPath := filepath.Join(vddDir, "driver", "mm.inf")
 
-	// Reset node cleanly first, create Root\Parsec\VDA display node, then bind mm.inf driver.
-	_ = runHiddenCmd(vddDir, nefconw, "--remove-device-node", "--hardware-id", parsecVddHardwareID, "--class-guid", vddDisplayClassGUID)
+	existingRootNodes, _ := enumerateRootVddDevices(vddKindParsec)
+	if len(existingRootNodes) > 0 {
+		_ = runHiddenCmd(vddDir, nefconw, "--remove-device-node", "--hardware-id", parsecVddHardwareID, "--class-guid", vddDisplayClassGUID)
+	}
 	if out, cErr := runHiddenCmdOut(vddDir, nefconw, "--create-device-node", "--class-name", "Display", "--class-guid", vddDisplayClassGUID, "--hardware-id", parsecVddHardwareID); cErr != nil {
-		return wrapAdminPrivilegeError("创建虚拟显示设备节点失败: "+strings.TrimSpace(out), cErr)
+		return formatParsecVddCmdError("创建虚拟显示设备节点失败", out, cErr)
 	}
 	if out, iErr := runHiddenCmdOut(vddDir, nefconw, "--install-driver", "--inf-path", infPath); iErr != nil {
-		return wrapAdminPrivilegeError("安装 Parsec 虚拟显示驱动失败: "+strings.TrimSpace(out), iErr)
+		if isVddRebootRequiredSignal(cmdExitCode(iErr), out, iErr) {
+			_ = configureParsecPreferredGPU()
+		}
+		return formatParsecVddCmdError("安装 Parsec 虚拟显示驱动失败", out, iErr)
+	} else if isVddRebootRequiredSignal(0, out, nil) {
+		_ = configureParsecPreferredGPU()
+		return fmt.Errorf("%w: Parsec 虚拟显示驱动已写入，需重启电脑以完成设备初始化", ErrVddRebootRequired)
 	}
 
-	configureParsecPreferredGPU()
-	// Re-cycle device once after setting PreferredRenderAdapterVendorId so WUDF picks up NVIDIA & custom modes.
-	_ = runHiddenCmd(vddDir, nefconw, "--remove-device-node", "--hardware-id", parsecVddHardwareID, "--class-guid", vddDisplayClassGUID)
-	if out, cErr := runHiddenCmdOut(vddDir, nefconw, "--create-device-node", "--class-name", "Display", "--class-guid", vddDisplayClassGUID, "--hardware-id", parsecVddHardwareID); cErr != nil {
-		return wrapAdminPrivilegeError("重建虚拟显示设备节点失败: "+strings.TrimSpace(out), cErr)
+	if configureParsecPreferredGPU() {
+		// Apply DisablePreferredRenderAdapterChange=0 via gentle DICS_PROPCHANGE without tearing down or re-running mm.inf.
+		_ = restartMatchingDisplayNodes(vddKindParsec)
 	}
-	if out, iErr := runHiddenCmdOut(vddDir, nefconw, "--install-driver", "--inf-path", infPath); iErr != nil {
-		return wrapAdminPrivilegeError("绑定虚拟显示驱动失败: "+strings.TrimSpace(out), iErr)
+
+	installed, detail := QueryVDDStatus()
+	if !installed {
+		if isVddRebootRequiredSignal(-1, detail, nil) || strings.Contains(detail, "需要重启") {
+			return fmt.Errorf("%w: %s", ErrVddRebootRequired, detail)
+		}
+		return fmt.Errorf("Parsec 虚拟显示驱动已安装，但系统尚未就绪 (%s)", detail)
 	}
-	log.Printf("[vdd] ✅ Parsec 虚拟显示驱动安装完成 (已注入标准预设分辨率)")
+	log.Printf("[vdd] ✅ Parsec 虚拟显示驱动安装完成 (状态: %s)", detail)
 	return nil
 }
 
@@ -350,6 +405,10 @@ func uninstallParsecVDD() error {
 	_ = RestorePhysicalDisplaysViaStreamer()
 	out1, err1 := runHiddenCmdOut(vddDir, nefconw, "--remove-device-node", "--hardware-id", parsecVddHardwareID, "--class-guid", vddDisplayClassGUID)
 	out2, err2 := runHiddenCmdOut(vddDir, nefconw, "--uninstall-driver", "--inf-path", infPath)
+	if isVddRebootRequiredSignal(cmdExitCode(err1), out1, err1) || isVddRebootRequiredSignal(cmdExitCode(err2), out2, err2) {
+		log.Printf("[vdd] Parsec 虚拟显示驱动已标记卸载，部分变更将在重启后生效")
+		return nil
+	}
 	if err1 != nil && err2 != nil {
 		return fmt.Errorf("卸载虚拟显示驱动失败: %s / %s", strings.TrimSpace(out1), strings.TrimSpace(out2))
 	}
@@ -386,9 +445,14 @@ func InstallMttVDD() error {
 	}
 
 	bound := false
+	needsReboot := false
 	for _, oemInfPath := range preStagedOems {
-		if err := updateDriverForPlugAndPlayDevices(mttVddHardwareID, oemInfPath); err == nil {
+		reqReboot, uErr := updateDriverForPlugAndPlayDevices(mttVddHardwareID, oemInfPath)
+		if uErr == nil {
 			bound = true
+			if reqReboot {
+				needsReboot = true
+			}
 			break
 		}
 	}
@@ -398,28 +462,45 @@ func InstallMttVDD() error {
 		if pnpErr != nil && !strings.Contains(strings.ToLower(out1), "already exists") {
 			log.Printf("[vdd] pnputil /add-driver pre-stage output: %s (%v)", strings.TrimSpace(out1), pnpErr)
 		}
-		if err := updateDriverForPlugAndPlayDevices(mttVddHardwareID, infPath); err != nil {
+		reqReboot, err := updateDriverForPlugAndPlayDevices(mttVddHardwareID, infPath)
+		if err == nil {
+			if reqReboot {
+				needsReboot = true
+			}
+		} else {
 			out2, err2 := runHiddenCmdOut(vddDir, pnputilExePath(), "/add-driver", infPath, "/install")
 			if err2 != nil {
-				cleanupOrphanNodes()
-				combinedOut := strings.TrimSpace(out2)
-				if combinedOut == "" {
-					combinedOut = strings.TrimSpace(out1)
+				if isVddRebootRequiredSignal(cmdExitCode(err2), out2, err2) {
+					needsReboot = true
+				} else {
+					cleanupOrphanNodes()
+					combinedOut := strings.TrimSpace(out2)
+					if combinedOut == "" {
+						combinedOut = strings.TrimSpace(out1)
+					}
+					return formatMttVddInstallError(combinedOut, err2, err)
 				}
-				return formatMttVddInstallError(combinedOut, err2, err)
+			} else if isVddRebootRequiredSignal(0, out2, nil) {
+				needsReboot = true
 			}
 		}
 	}
 
 	_ = deduplicateMttVddNodes()
-	if existedBefore {
+	if existedBefore && !needsReboot {
 		_ = restartMatchingDisplayNodes(vddKindMtt)
 	}
 
 	installed, detail := QueryVDDStatus()
 	if !installed {
+		if needsReboot || strings.Contains(detail, "需要重启") || strings.Contains(detail, "NeedRestart") {
+			return fmt.Errorf("%w: %s", ErrVddRebootRequired, detail)
+		}
 		cleanupOrphanNodes()
 		return fmt.Errorf("MttVDD 驱动已写入，但系统尚未枚举到虚拟显示设备 (%s)", detail)
+	}
+	if needsReboot {
+		return fmt.Errorf("%w: %s", ErrVddRebootRequired, detail)
 	}
 	log.Printf("[vdd] ✅ ARM64 MttVDD 虚拟显示驱动安装/更新完成: %s", detail)
 	return nil
@@ -473,6 +554,9 @@ func formatMttVddInstallError(cmdOut string, cmdErr, apiErr error) error {
 	}
 	if apiErr != nil {
 		combined += " " + apiErr.Error()
+	}
+	if isVddRebootRequiredSignal(cmdExitCode(cmdErr), combined, cmdErr) || isVddRebootRequiredSignal(-1, combined, apiErr) {
+		return fmt.Errorf("%w: 系统存在待完成的驱动更改，请先重启电脑后再重试", ErrVddRebootRequired)
 	}
 	if isDriverSignatureEnforcementError(combined) {
 		return fmt.Errorf(
@@ -912,18 +996,18 @@ func deduplicateMttVddNodes() error {
 	return removeRootVddNodesByID(removeIDs)
 }
 
-func updateDriverForPlugAndPlayDevices(hardwareID, infPath string) error {
+func updateDriverForPlugAndPlayDevices(hardwareID, infPath string) (bool, error) {
 	absInf, err := filepath.Abs(infPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	hwPtr, err := windows.UTF16PtrFromString(hardwareID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	infPtr, err := windows.UTF16PtrFromString(absInf)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var rebootRequired int32
 	r, _, callErr := procUpdateDriverForPlugAndPlayDevicesW.Call(
@@ -935,11 +1019,11 @@ func updateDriverForPlugAndPlayDevices(hardwareID, infPath string) error {
 	)
 	if r == 0 {
 		if callErr != nil && callErr != windows.ERROR_SUCCESS {
-			return callErr
+			return rebootRequired != 0, callErr
 		}
-		return fmt.Errorf("UpdateDriverForPlugAndPlayDevicesW failed")
+		return rebootRequired != 0, fmt.Errorf("UpdateDriverForPlugAndPlayDevicesW failed")
 	}
-	return nil
+	return rebootRequired != 0, nil
 }
 
 func setDevNodeStateChange(devInfo windows.DevInfo, data *windows.DevInfoData, stateChange windows.DICS_STATE) error {
@@ -1262,9 +1346,8 @@ func parsePnputilOemInfForOriginalNames(output string, targetOrigInf string) []s
 
 func queryDevNodeStatusLabel(devInst windows.DEVINST) string {
 	const (
-		dnStarted      = 0x00000008
-		dnHasProblem   = 0x00000400
-		cmProbDisabled = 22
+		dnStarted    = 0x00000008
+		dnHasProblem = 0x00000400
 	)
 	var status, prob uint32
 	cr, _, _ := procCMGetDevNodeStatus.Call(
@@ -1276,16 +1359,7 @@ func queryDevNodeStatusLabel(devInst windows.DEVINST) string {
 	if cr != 0 {
 		return "Unknown"
 	}
-	if prob == cmProbDisabled {
-		return "Disabled"
-	}
-	if prob != 0 || (status&dnHasProblem) != 0 {
-		return fmt.Sprintf("Error(%d)", prob)
-	}
-	if (status & dnStarted) == 0 {
-		return "Stopped"
-	}
-	return "OK"
+	return formatVddDevNodeProblem(prob, (status&dnHasProblem) != 0, (status&dnStarted) != 0)
 }
 
 func RestorePhysicalDisplaysViaStreamer() error {
