@@ -10,7 +10,7 @@ if not exist "build\stage\windows-amd64" mkdir "build\stage\windows-amd64" || ex
 set "RC_VER_FLAGS="
 if defined LDQ_VER_MAJOR set "RC_VER_FLAGS=/dLDQ_VER_MAJOR=%LDQ_VER_MAJOR% /dLDQ_VER_MINOR=%LDQ_VER_MINOR% /dLDQ_VER_PATCH=%LDQ_VER_PATCH% /dLDQ_VER_BUILD=%LDQ_VER_BUILD%"
 rc /nologo %RC_VER_FLAGS% /fo build\obj\ldq-remote-viewer\ldq_viewer.res tools\ldq-remote-viewer\ldq_viewer.rc || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-remote-viewer\ /Fe:build\stage\windows-amd64\ldq-remote-viewer.exe ^
+cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-remote-viewer\ /Fe:build\stage\windows-amd64\ldq-remote-viewer.exe ^
   tools\ldq-remote-viewer\main.cpp ^
   tools\ldq-remote-viewer\rdp_ax_host.cpp ^
   tools\ldq-remote-viewer\direct_stream_host.cpp ^

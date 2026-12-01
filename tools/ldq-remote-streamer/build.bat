@@ -10,7 +10,7 @@ if not exist "build\obj\ldq-remote-streamer" mkdir "build\obj\ldq-remote-streame
 set "RC_VER_FLAGS="
 if defined LDQ_VER_MAJOR set "RC_VER_FLAGS=/dLDQ_VER_MAJOR=%LDQ_VER_MAJOR% /dLDQ_VER_MINOR=%LDQ_VER_MINOR% /dLDQ_VER_PATCH=%LDQ_VER_PATCH% /dLDQ_VER_BUILD=%LDQ_VER_BUILD%"
 rc /nologo %RC_VER_FLAGS% /fo build\obj\ldq-remote-streamer\ldq_streamer.res tools\ldq-remote-streamer\ldq_streamer.rc || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-remote-streamer\ /Fe:build\stage\windows-amd64\ldq-remote-streamer.exe ^
+cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-remote-streamer\ /Fe:build\stage\windows-amd64\ldq-remote-streamer.exe ^
   tools\ldq-remote-streamer\main.cpp ^
   tools\ldq-remote-streamer\dxgi_capture.cpp ^
   tools\ldq-remote-streamer\mf_encoder.cpp ^

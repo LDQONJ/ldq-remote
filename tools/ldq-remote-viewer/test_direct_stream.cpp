@@ -867,6 +867,8 @@ void testHudControlPanelSubLabels() {
   hud.openControlPanel();
 
   // Page 0 (Home): 4 hero quick tiles + keyboard interception + Win/CAD/Clipboard chips + 4 clean nav rows.
+  assert(std::wstring(L"声音开启") == std::wstring(L"\u58F0\u97F3\u5F00\u542F"));
+  assert(std::wstring(L"退出远控") == std::wstring(L"\u9000\u51FA\u8FDC\u63A7"));
   assert(hud.activePage() == 0);
   assert(hud.hasPanelHitLabel(L"退出远控"));
   assert(hud.hasPanelHitLabel(L"全屏模式"));
