@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -904,4 +906,230 @@ func TestPairHostPersistsClientDeviceType(t *testing.T) {
 	if len(list) != 1 || list[0].Name != "MyWorkPC" || list[0].DeviceType != "pc" || list[0].EffectiveDeviceType != "pc" {
 		t.Fatalf("expected paired deviceType=pc persisted, got %+v", list)
 	}
+}
+
+func TestPairingMultiRoundP2PPunchRecoversFromDroppedInitialPackets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. P2P-only signaling server (DisableRelay=true): pairing must succeed via direct P2P without relay forwarding.
+	srv, err := StartServer(ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		Token:        "p2p-only-srv-tok",
+		DisableRelay: true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		HostName:            "P2P-Only-Host",
+		ServerAddr:          srv.Addr().String(),
+		Room:                "p2p-pair-room",
+		Token:               "p2p-pair-room-secret",
+		ServerToken:         "p2p-only-srv-tok",
+		TargetAddr:          "127.0.0.1:3389",
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		UseUPnP:             false,
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	// Verify both QR and PIN succeed over P2P-only server even when LAN discovery is disabled.
+	pairStQR, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing(QR): %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	qrRes, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "QR-P2P-Phone",
+		QRURI:            pairStQR.URI,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          6 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(QR over DisableRelay server): %v", err)
+	}
+	if qrRes.HostFingerprint != host.Fingerprint() {
+		t.Fatalf("unexpected QR FP: %q", qrRes.HostFingerprint)
+	}
+
+	// 2. Host multi-round punch burst sends multiple staggered MsgPunchPing packets and stops on pairing close.
+	pairStBurst, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing(HostBurst): %v", err)
+	}
+	mockPeerConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(mockPeer): %v", err)
+	}
+	defer mockPeerConn.Close()
+	mockAddr := mockPeerConn.LocalAddr().(*net.UDPAddr)
+	active, lanKey, _, _, _ := host.pairing.ActiveLanPairKeys()
+	if !active || lanKey == "" {
+		t.Fatalf("expected active LAN pairing key")
+	}
+	var recvSeqs []int
+	var recvMu sync.Mutex
+	burstDone := make(chan struct{})
+	go func() {
+		defer close(burstDone)
+		buf := make([]byte, 2048)
+		_ = mockPeerConn.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+		for {
+			n, _, rErr := mockPeerConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if !isControlPacket(buf[:n]) {
+				continue
+			}
+			pkt, dErr := decodeControlPacket(buf[:n])
+			if dErr == nil && pkt.Type == MsgPunchPing && VerifyControlHMAC(&pkt, "ldq-pair-punch", lanKey) {
+				recvMu.Lock()
+				recvSeqs = append(recvSeqs, pkt.Seq)
+				count := len(recvSeqs)
+				recvMu.Unlock()
+				if count >= 4 {
+					return
+				}
+			}
+		}
+	}()
+	host.launchHostPunchBurst([]*net.UDPAddr{mockAddr}, strings.Repeat("C", 64), "ldq-pair-punch", lanKey, true, lanKey)
+	<-burstDone
+	_ = host.CancelPairing()
+	recvMu.Lock()
+	gotCount := len(recvSeqs)
+	recvMu.Unlock()
+	if gotCount < 4 {
+		t.Fatalf("expected host multi-round pairing punch to emit >=4 packets, got %d (%v)", gotCount, recvSeqs)
+	}
+
+	// 3. Simulated stateful NAT gate dropping first 2 MsgPunchPing & any unpunched QUIC packets:
+	// single-shot pairing would fail here, while 6-round pairing recovers on punch #3.
+	pairStGate, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing(Gate): %v", err)
+	}
+	hostRealAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: host.LocalPort()}
+
+	gateConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(gate): %v", err)
+	}
+	defer gateConn.Close()
+	gateAddr := gateConn.LocalAddr().(*net.UDPAddr)
+
+	var clientAddrMu sync.Mutex
+	var lastClientAddr *net.UDPAddr
+	var pingCount atomic.Int32
+	var gateOpen atomic.Bool
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, from, rErr := gateConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if from.Port == hostRealAddr.Port {
+				clientAddrMu.Lock()
+				cliDst := lastClientAddr
+				clientAddrMu.Unlock()
+				if cliDst != nil && gateOpen.Load() {
+					_, _ = gateConn.WriteToUDP(buf[:n], cliDst)
+				}
+				continue
+			}
+			clientAddrMu.Lock()
+			lastClientAddr = copyUDPAddr(from)
+			clientAddrMu.Unlock()
+			if isControlPacket(buf[:n]) {
+				if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil && pkt.Type == MsgPunchPing {
+					c := pingCount.Add(1)
+					if c < 3 {
+						continue // Drop first 2 MsgPunchPing attempts!
+					}
+					gateOpen.Store(true)
+				}
+			}
+			if !gateOpen.Load() {
+				continue // Drop unpunched QUIC/control packets before round 3 opens the firewall.
+			}
+			_, _ = gateConn.WriteToUDP(buf[:n], hostRealAddr)
+		}
+	}()
+
+	mockSrvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(mockSrv): %v", err)
+	}
+	defer mockSrvConn.Close()
+	var repliedOnce atomic.Bool
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := mockSrvConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if !isControlPacket(buf[:n]) {
+				continue
+			}
+			pkt, dErr := decodeControlPacket(buf[:n])
+			if dErr != nil || pkt.Type != MsgPairQuery {
+				continue
+			}
+			// Reply ONLY ONCE to prove recovery comes from client's multi-round punch loop, not signaling retries.
+			if !repliedOnce.CompareAndSwap(false, true) {
+				continue
+			}
+			resp := ControlPacket{
+				Type:       MsgPairPeerInfo,
+				Room:       "p2p-pair-room",
+				Role:       "host",
+				PeerPublic: gateAddr.String(),
+				PeerFP:     host.Fingerprint(),
+				Candidates: []CandidateEndpoint{{Kind: RouteP2PV4, Addr: gateAddr.String()}},
+				HostName:   "P2P-Only-Host",
+				Mode:       ModeP2P,
+				PairKey:    pkt.PairKey,
+				Timestamp:  time.Now().UnixMilli(),
+				Nonce:      NewNonceHex(),
+			}
+			if raw, eErr := encodeControlPacket(resp); eErr == nil {
+				_, _ = mockSrvConn.WriteToUDP(raw, remote)
+			}
+		}
+	}()
+
+	resGate, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "Lossy-NAT-Phone",
+		PinCode:          pairStGate.PinCode,
+		ServerAddr:       mockSrvConn.LocalAddr().String(),
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          6 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(gate drop first 2 pings) failed (expected multi-round punch recovery): %v (pings=%d)", err, pingCount.Load())
+	}
+	if resGate.HostFingerprint != host.Fingerprint() || pingCount.Load() < 3 {
+		t.Fatalf("unexpected gated pairing result: fp=%q pings=%d", resGate.HostFingerprint, pingCount.Load())
+	}
+	_ = pairStBurst
 }

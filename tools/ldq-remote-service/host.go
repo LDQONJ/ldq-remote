@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +116,8 @@ type HostService struct {
 	lastObservedPub    map[string]string
 	lastJoinSig        string
 	lastJoinLogAt      time.Time
+	punchBurstsMu      sync.Mutex
+	punchBursts        map[string]time.Time
 	famHealth          map[string]*familyRegHealth
 	registerInterval   time.Duration
 	ackTimeout         time.Duration
@@ -293,6 +296,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		activeConns:        make(map[*quic.Conn]string),
 		regRttMs:           make(map[string]int64),
 		lastObservedPub:    make(map[string]string),
+		punchBursts:        make(map[string]time.Time),
 		famHealth: map[string]*familyRegHealth{
 			"v4": {createdAt: now},
 			"v6": {createdAt: now},
@@ -1460,28 +1464,27 @@ func (h *HostService) Run(ctx context.Context) error {
 							addTarget(c.Addr)
 						}
 					}
+					for _, l := range pkt.LocalAddrs {
+						addTarget(l)
+					}
 					addTarget(pkt.PeerPublic)
 
-					dsCur := h.currentTransport()
-					for _, dst := range punchTargets {
-						ping := ControlPacket{
-							Type:   MsgPunchPing,
-							Room:   h.cfg.Room,
-							Role:   "host",
-							CertFP: h.identity.Fingerprint,
-							Seq:    1,
-						}
+					if len(punchTargets) > 0 {
+						var punchPurpose, punchSecret, sessionKey string
+						isPairingPunch := !peerAllowed
 						if peerAllowed {
-							SignControlPacket(&ping, "ldq-punch", h.cfg.Token)
+							punchPurpose = "ldq-punch"
+							punchSecret = h.cfg.Token
 						} else if active, lanKeyHex, _, qr, _ := h.pairing.ActiveLanPairKeys(); active {
-							secret := qr
+							punchSecret = qr
 							if pkt.Type == MsgPairPeerInfo && lanKeyHex != "" {
-								secret = lanKeyHex
+								punchSecret = lanKeyHex
 							}
-							SignControlPacket(&ping, "ldq-pair-punch", secret)
+							punchPurpose = "ldq-pair-punch"
+							sessionKey = punchSecret
 						}
-						if dsCur != nil {
-							_ = dsCur.writeControl(ping, dst)
+						if punchPurpose != "" && punchSecret != "" {
+							h.launchHostPunchBurst(punchTargets, pkt.PeerFP, punchPurpose, punchSecret, isPairingPunch, sessionKey)
 						}
 					}
 				}
@@ -1892,6 +1895,105 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 	if raw, e := encodeControlPacket(offer); e == nil {
 		_, _ = lanConn.WriteToUDP(raw, normRemote)
 	}
+}
+
+func (h *HostService) launchHostPunchBurst(
+	targets []*net.UDPAddr,
+	peerFP string,
+	purpose string,
+	secret string,
+	isPairingPunch bool,
+	sessionKey string,
+) {
+	if h == nil || len(targets) == 0 || purpose == "" || secret == "" || h.ignorePunch {
+		return
+	}
+	normPeer := NormalizeFingerprint(peerFP)
+	targetParts := make([]string, 0, len(targets))
+	copiedTargets := make([]*net.UDPAddr, 0, len(targets))
+	for _, t := range targets {
+		if t == nil {
+			continue
+		}
+		targetParts = append(targetParts, t.String())
+		copiedTargets = append(copiedTargets, copyUDPAddr(t))
+	}
+	if len(copiedTargets) == 0 {
+		return
+	}
+	sort.Strings(targetParts)
+	burstKey := normPeer + "|" + purpose + "|" + strings.Join(targetParts, ",")
+
+	now := time.Now()
+	h.punchBurstsMu.Lock()
+	if h.punchBursts == nil {
+		h.punchBursts = make(map[string]time.Time)
+	}
+	for k, ts := range h.punchBursts {
+		if now.Sub(ts) > 5*time.Second {
+			delete(h.punchBursts, k)
+		}
+	}
+	if prev, ok := h.punchBursts[burstKey]; ok && now.Sub(prev) < 850*time.Millisecond {
+		h.punchBurstsMu.Unlock()
+		return
+	}
+	if len(h.punchBursts) >= 16 {
+		h.punchBurstsMu.Unlock()
+		return
+	}
+	h.punchBursts[burstKey] = now
+	h.punchBurstsMu.Unlock()
+
+	sendRound := func(seq int) {
+		dsCur := h.currentTransport()
+		if dsCur == nil {
+			return
+		}
+		sentNs := time.Now().UnixNano()
+		for _, dst := range copiedTargets {
+			ping := ControlPacket{
+				Type:   MsgPunchPing,
+				Room:   h.cfg.Room,
+				Role:   "host",
+				CertFP: h.identity.Fingerprint,
+				Seq:    seq,
+				SentNs: sentNs,
+			}
+			SignControlPacket(&ping, purpose, secret)
+			_ = dsCur.writeControl(ping, dst)
+		}
+	}
+
+	// Send round 1 immediately so firewall pinhole opening has zero goroutine-scheduling lag.
+	sendRound(1)
+
+	const hostPunchRounds = 6
+	const hostPunchInterval = 150 * time.Millisecond
+	go func() {
+		timer := time.NewTimer(hostPunchInterval)
+		defer timer.Stop()
+		for seq := 2; seq <= hostPunchRounds; seq++ {
+			select {
+			case <-h.closeCh:
+				return
+			case <-timer.C:
+			}
+			if h.ignorePunch || h.isUpdating() {
+				return
+			}
+			if isPairingPunch {
+				active, lanKeyHex, _, qr, _ := h.pairing.ActiveLanPairKeys()
+				if !active || (sessionKey != "" && lanKeyHex != sessionKey && qr != sessionKey) {
+					return
+				}
+			}
+			sendRound(seq)
+			if seq < hostPunchRounds {
+				timer.Reset(hostPunchInterval)
+			}
+		}
+	}()
 }
 
 func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {

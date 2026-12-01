@@ -148,23 +148,87 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		addrs      []*net.UDPAddr
 		fromServer bool
 	}
+	type pairPunchTarget struct {
+		addr       *net.UDPAddr
+		roundsSent int
+		confirmed  bool
+	}
+
+	const pairPunchRounds = 6
 
 	offerCh := make(chan peerOffer, 8)
-	punchReadyCh := make(chan *net.UDPAddr, 8)
+	punchReadyCh := make(chan *net.UDPAddr, 16)
+	punchSignalCh := make(chan struct{}, 8)
+	unconfirmedDialCh := make(chan struct{}, 2)
 	replay := NewReplayGuard()
 
 	var (
-		stateMu         sync.Mutex
-		discoveredFP    = NormalizeFingerprint(expectedHostFP)
-		serverReady   bool
-		activeSrvAddr *net.UDPAddr
-		triedDialKeys = make(map[string]bool)
+		stateMu             sync.Mutex
+		discoveredFP        = NormalizeFingerprint(expectedHostFP)
+		serverReady         bool
+		activeSrvAddr       *net.UDPAddr
+		inFlightDialKeys    = make(map[string]bool)
+		dialedOnceKeys      = make(map[string]bool)
+		punchTargets        []*pairPunchTarget
+		punchTargetIdx      = make(map[string]int)
+		gotDirectAck        bool
+		fallbackScheduled   bool
 	)
 
 	pushOffer := func(o peerOffer) {
 		select {
 		case offerCh <- o:
 		default:
+		}
+	}
+
+	addDirectTargets := func(addrs []*net.UDPAddr, fromServer bool) {
+		if len(addrs) == 0 {
+			return
+		}
+		var added bool
+		var scheduleFallback bool
+		stateMu.Lock()
+		for _, a := range addrs {
+			if a == nil {
+				continue
+			}
+			na := normalizeUDPAddr(a)
+			if na == nil {
+				continue
+			}
+			if tr, _, _ := ds.forAddr(na); tr == nil {
+				continue
+			}
+			k := na.String()
+			if _, ok := punchTargetIdx[k]; !ok {
+				punchTargetIdx[k] = len(punchTargets)
+				punchTargets = append(punchTargets, &pairPunchTarget{addr: copyUDPAddr(na)})
+				added = true
+			}
+		}
+		if fromServer && added && !fallbackScheduled {
+			fallbackScheduled = true
+			scheduleFallback = true
+		}
+		stateMu.Unlock()
+		if added {
+			select {
+			case punchSignalCh <- struct{}{}:
+			default:
+			}
+		}
+		if scheduleFallback {
+			// Match client.go behavior: if return MsgPunchPong is lost after client finishes its
+			// 6 punch bursts (~900ms), dial unconfirmed direct public endpoints as a backup.
+			time.AfterFunc(950*time.Millisecond, func() {
+				if ctx.Err() == nil {
+					select {
+					case unconfirmedDialCh <- struct{}{}:
+					default:
+					}
+				}
+			})
 		}
 	}
 
@@ -178,24 +242,70 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 		}
 		if len(addrs) > 0 {
+			addDirectTargets(addrs, false)
 			pushOffer(peerOffer{hostFP: expectedHostFP, addrs: addrs})
 		}
 	}
 
-	sendPairPunch := func(dst *net.UDPAddr, r string) {
-		if dst == nil {
-			return
+	// Multi-round staggered P2P punch loop matching StartClient (6 rounds @ 150ms until direct reply,
+	// then 25ms fast burst for remaining quality/hole confirmation rounds).
+	go func() {
+		seq := 1
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			stateMu.Lock()
+			curRoom := room
+			confirmedNow := gotDirectAck
+			var pending []*net.UDPAddr
+			for _, pt := range punchTargets {
+				if pt != nil && pt.roundsSent < pairPunchRounds {
+					pt.roundsSent++
+					pending = append(pending, copyUDPAddr(pt.addr))
+				}
+			}
+			stateMu.Unlock()
+
+			if len(pending) == 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-punchSignalCh:
+					continue
+				}
+			}
+
+			sentNs := time.Now().UnixNano()
+			for _, dst := range pending {
+				ping := ControlPacket{
+					Type:   MsgPunchPing,
+					Room:   curRoom,
+					Role:   "client",
+					CertFP: identity.Fingerprint,
+					Seq:    seq,
+					SentNs: sentNs,
+				}
+				SignControlPacket(&ping, "ldq-pair-punch", udpPairSecret)
+				_ = ds.writeControl(ping, dst)
+			}
+			seq++
+
+			waitDur := 150 * time.Millisecond
+			if confirmedNow {
+				waitDur = 25 * time.Millisecond
+			}
+			t := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-punchSignalCh:
+				t.Stop()
+			case <-t.C:
+			}
 		}
-		ping := ControlPacket{
-			Type:   MsgPunchPing,
-			Room:   r,
-			Role:   "client",
-			CertFP: identity.Fingerprint,
-			Seq:    1,
-		}
-		SignControlPacket(&ping, "ldq-pair-punch", udpPairSecret)
-		_ = ds.writeControl(ping, dst)
-	}
+	}()
 
 	ds.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, _ string) {
 		if !isControlPacket(raw) {
@@ -237,9 +347,10 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				discoveredFP = fp
 			}
 			stateMu.Unlock()
+			addDirectTargets(addrs, false)
 			pushOffer(peerOffer{hostFP: fp, addrs: addrs})
 
-		case MsgPairPeerInfo, MsgPeerInfo:
+		case MsgRegistered, MsgPairPeerInfo, MsgPeerInfo:
 			if !srvAddrSet[udpRemote.String()] {
 				return
 			}
@@ -247,7 +358,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if srvSecrets != nil {
 				sec = srvSecrets[udpRemote.String()]
 			}
-			if pkt.Type == MsgPeerInfo && sec != "" && !VerifyControlHMAC(&pkt, "ldq-server", sec) {
+			if (pkt.Type == MsgPeerInfo || pkt.Type == MsgRegistered) && sec != "" && !VerifyControlHMAC(&pkt, "ldq-server", sec) {
 				return
 			}
 			if replay.CheckAndRecord("srvpair:"+udpRemote.String(), pkt.Timestamp, pkt.Nonce) != nil {
@@ -288,13 +399,12 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if activeSrvAddr == nil {
 				activeSrvAddr = copyUDPAddr(udpRemote)
 			}
-			curRoom := room
 			stateMu.Unlock()
 
-			for _, t := range targets {
-				sendPairPunch(t, curRoom)
+			if len(targets) > 0 {
+				addDirectTargets(targets, true)
+				pushOffer(peerOffer{hostFP: fp, addrs: targets, fromServer: true})
 			}
-			pushOffer(peerOffer{hostFP: fp, addrs: targets, fromServer: true})
 
 		case MsgPunchPing, MsgPunchPong:
 			if replay.CheckAndRecord("pairpunch:"+ipKeyFromAddr(udpRemote), pkt.Timestamp, pkt.Nonce) != nil {
@@ -305,7 +415,18 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 			stateMu.Lock()
 			wantFP := discoveredFP
+			if udpRemote != nil {
+				rk := udpRemote.String()
+				if idx, ok := punchTargetIdx[rk]; ok && idx < len(punchTargets) && punchTargets[idx] != nil {
+					punchTargets[idx].confirmed = true
+				}
+				gotDirectAck = true
+			}
 			stateMu.Unlock()
+			select {
+			case punchSignalCh <- struct{}{}:
+			default:
+			}
 			if wantFP != "" && NormalizeFingerprint(pkt.CertFP) != wantFP {
 				return
 			}
@@ -316,6 +437,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					Role:   "client",
 					CertFP: identity.Fingerprint,
 					Seq:    pkt.Seq,
+					SentNs: pkt.SentNs,
 				}
 				SignControlPacket(&pong, "ldq-pair-punch", udpPairSecret)
 				_ = ds.writeControl(pong, udpRemote)
@@ -574,7 +696,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	resultCh := make(chan *PairHostResult, 1)
 	errCh := make(chan error, 8)
 
-	tryDial := func(dst *net.UDPAddr, waitDur time.Duration) {
+	tryDial := func(dst *net.UDPAddr, waitDur time.Duration, forceRetryOnConfirmed bool) {
 		if dst == nil {
 			return
 		}
@@ -583,15 +705,21 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 		key := dst.String()
 		stateMu.Lock()
-		if triedDialKeys[key] {
+		if inFlightDialKeys[key] || (!forceRetryOnConfirmed && dialedOnceKeys[key]) {
 			stateMu.Unlock()
 			return
 		}
-		triedDialKeys[key] = true
+		inFlightDialKeys[key] = true
+		dialedOnceKeys[key] = true
 		fp := discoveredFP
 		stateMu.Unlock()
 
 		go func() {
+			defer func() {
+				stateMu.Lock()
+				delete(inFlightDialKeys, key)
+				stateMu.Unlock()
+			}()
 			dCtx, dCancel := context.WithTimeout(ctx, waitDur)
 			defer dCancel()
 			res, dErr := enrollOverQUIC(dCtx, dst, fp)
@@ -657,12 +785,25 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		case off := <-offerCh:
 			for _, a := range off.addrs {
 				if !off.fromServer || isPrivateIPv4(a.IP) || isGlobalUnicastIPv6(a.IP) {
-					tryDial(a, 3*time.Second)
+					tryDial(a, 3*time.Second, false)
 				}
 			}
 
 		case punched := <-punchReadyCh:
-			tryDial(punched, 3*time.Second)
+			tryDial(punched, 3*time.Second, true)
+
+		case <-unconfirmedDialCh:
+			stateMu.Lock()
+			var backupTargets []*net.UDPAddr
+			for _, pt := range punchTargets {
+				if pt != nil && pt.addr != nil {
+					backupTargets = append(backupTargets, copyUDPAddr(pt.addr))
+				}
+			}
+			stateMu.Unlock()
+			for _, a := range backupTargets {
+				tryDial(a, 3*time.Second, false)
+			}
 
 		case <-relayTimer.C:
 			if !relayStarted && len(srvAddrs) > 0 {
@@ -701,7 +842,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					}
 					time.AfterFunc(100*time.Millisecond, func() {
 						if ctx.Err() == nil {
-							tryDial(relayTarget, 5*time.Second)
+							tryDial(relayTarget, 5*time.Second, false)
 						}
 					})
 				} else if authKind == "pin" {
