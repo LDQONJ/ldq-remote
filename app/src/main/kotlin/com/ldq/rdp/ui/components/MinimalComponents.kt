@@ -1,0 +1,984 @@
+package com.ldq.rdp.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ldq.rdp.R
+import com.ldq.rdp.ui.theme.AccentOnWhite
+import com.ldq.rdp.ui.theme.AccentWhite
+import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.BorderStrong
+import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.StatusDanger
+import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.SurfaceSubtle
+import com.ldq.rdp.ui.theme.TextMuted
+import com.ldq.rdp.ui.theme.TextPrimary
+import com.ldq.rdp.ui.theme.TextSecondary
+
+@Composable
+fun StatusDot(
+  color: Color,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier
+      .size(7.dp)
+      .clip(CircleShape)
+      .background(color),
+  )
+}
+
+@Composable
+fun MinimalTag(
+  text: String,
+  modifier: Modifier = Modifier,
+  textColor: Color = TextSecondary,
+) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(6.dp),
+    color = SurfaceElevated,
+    border = BorderStroke(0.5.dp, HairlineBorder),
+  ) {
+    Text(
+      text = text,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+      style = MaterialTheme.typography.labelSmall,
+      color = textColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
+fun MinimalChip(
+  label: String,
+  selected: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  contentPadding: PaddingValues = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+) {
+  val bg = if (selected) AccentWhite else SurfaceSubtle
+  val fg = if (selected) AccentOnWhite else TextSecondary
+  val border = if (selected) AccentWhite else HairlineBorder
+  Surface(
+    modifier = modifier
+      .clip(RoundedCornerShape(8.dp))
+      .clickable(onClick = onClick),
+    shape = RoundedCornerShape(8.dp),
+    color = bg,
+    border = BorderStroke(1.dp, border),
+  ) {
+    Text(
+      text = label,
+      modifier = Modifier.padding(contentPadding),
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+      color = fg,
+      maxLines = 1,
+      softWrap = false,
+    )
+  }
+}
+
+@Composable
+fun SegmentedControl(
+  options: List<String>,
+  selectedIndex: Int,
+  onSelect: (Int) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(10.dp),
+    color = AppBackground,
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Row(
+      modifier = Modifier.padding(3.dp),
+      horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      options.forEachIndexed { idx, label ->
+        val selected = idx == selectedIndex
+        Surface(
+          modifier = Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(7.dp))
+            .clickable { onSelect(idx) },
+          shape = RoundedCornerShape(7.dp),
+          color = if (selected) SurfaceElevated else Color.Transparent,
+          border = if (selected) BorderStroke(0.5.dp, BorderStrong) else null,
+        ) {
+          Box(
+            modifier = Modifier.padding(vertical = 7.dp, horizontal = 10.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              text = label,
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+              color = if (selected) TextPrimary else TextSecondary,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun MinimalSectionTitle(
+  text: String,
+  modifier: Modifier = Modifier,
+) {
+  Text(
+    text = text,
+    modifier = modifier,
+    style = MaterialTheme.typography.labelMedium,
+    fontWeight = FontWeight.Medium,
+    color = TextSecondary,
+  )
+}
+
+@Composable
+fun MinimalSwitchRow(
+  title: String,
+  subtitle: String? = null,
+  checked: Boolean,
+  enabled: Boolean = true,
+  onCheckedChange: (Boolean) -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(8.dp))
+      .toggleable(
+        value = checked,
+        enabled = enabled,
+        role = Role.Switch,
+        onValueChange = onCheckedChange,
+      )
+      .padding(vertical = 2.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(
+      modifier = Modifier.weight(1f),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (enabled) TextPrimary else TextMuted,
+      )
+      if (!subtitle.isNullOrBlank()) {
+        Text(
+          text = subtitle,
+          fontSize = 11.sp,
+          lineHeight = 14.sp,
+          color = TextMuted,
+        )
+      }
+    }
+    Spacer(modifier = Modifier.width(12.dp))
+    MinimalToggleSwitch(checked = checked, enabled = enabled)
+  }
+}
+
+@Composable
+fun MinimalToggleSwitch(
+  checked: Boolean,
+  enabled: Boolean = true,
+  modifier: Modifier = Modifier,
+) {
+  val trackWidth = 36.dp
+  val trackHeight = 20.dp
+  val thumbSize = 14.dp
+  val inset = 3.dp
+  val thumbOffset by animateDpAsState(
+    targetValue = if (checked) trackWidth - thumbSize - inset else inset,
+    animationSpec = tween(durationMillis = 140),
+    label = "minimal_switch_thumb",
+  )
+  val trackColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> SurfaceElevated
+      checked -> AccentWhite
+      else -> AppBackground
+    },
+    animationSpec = tween(durationMillis = 140),
+    label = "minimal_switch_track",
+  )
+  val borderColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> HairlineBorder
+      checked -> AccentWhite
+      else -> BorderStrong
+    },
+    animationSpec = tween(durationMillis = 140),
+    label = "minimal_switch_border",
+  )
+  val thumbColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> TextMuted
+      checked -> AccentOnWhite
+      else -> TextSecondary
+    },
+    animationSpec = tween(durationMillis = 140),
+    label = "minimal_switch_thumb_color",
+  )
+
+  Box(
+    modifier = modifier
+      .size(width = trackWidth, height = trackHeight)
+      .clip(CircleShape)
+      .background(trackColor)
+      .border(1.dp, borderColor, CircleShape),
+    contentAlignment = Alignment.CenterStart,
+  ) {
+    Box(
+      modifier = Modifier
+        .offset(x = thumbOffset)
+        .size(thumbSize)
+        .clip(CircleShape)
+        .background(thumbColor),
+    )
+  }
+}
+
+@Composable
+fun MinimalSlider(
+  value: Float,
+  onValueChange: (Float) -> Unit,
+  valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+  onValueChangeFinished: (() -> Unit)? = null,
+  enabled: Boolean = true,
+  modifier: Modifier = Modifier,
+) {
+  val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
+  val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+  val liveOnValueChange = rememberUpdatedState(onValueChange)
+  val liveOnFinished = rememberUpdatedState(onValueChangeFinished)
+  var widthPx by remember { mutableFloatStateOf(1f) }
+  var isDragging by remember { mutableStateOf(false) }
+
+  Box(
+    modifier = modifier
+      .fillMaxWidth()
+      .height(24.dp)
+      .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+      .pointerInput(enabled, valueRange) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+          val down = awaitFirstDown(requireUnconsumed = false)
+          down.consume()
+          isDragging = true
+          val padPx = 7.dp.toPx()
+          fun emitAt(xPx: Float) {
+            val usable = (widthPx - padPx * 2f).coerceAtLeast(1f)
+            val f = ((xPx - padPx) / usable).coerceIn(0f, 1f)
+            liveOnValueChange.value(valueRange.start + f * span)
+          }
+          emitAt(down.position.x)
+          while (true) {
+            val event = awaitPointerEvent()
+            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+            if (change == null || !change.pressed) {
+              change?.consume()
+              break
+            }
+            emitAt(change.position.x)
+            change.consume()
+          }
+          isDragging = false
+          liveOnFinished.value?.invoke()
+        }
+      },
+    contentAlignment = Alignment.Center,
+  ) {
+    Canvas(modifier = Modifier.fillMaxWidth().height(24.dp)) {
+      val padPx = 7.dp.toPx()
+      val centerY = size.height / 2f
+      val startX = padPx
+      val endX = (size.width - padPx).coerceAtLeast(startX)
+      val activeX = startX + (endX - startX) * fraction
+      val trackHeightPx = 3.5.dp.toPx()
+      val inactiveColor = BorderStrong.copy(alpha = if (enabled) 0.72f else 0.35f)
+      val activeColor = if (enabled) AccentWhite else TextMuted
+
+      drawLine(
+        color = inactiveColor,
+        start = Offset(startX, centerY),
+        end = Offset(endX, centerY),
+        strokeWidth = trackHeightPx,
+        cap = StrokeCap.Round,
+      )
+      if (activeX > startX) {
+        drawLine(
+          color = activeColor,
+          start = Offset(startX, centerY),
+          end = Offset(activeX, centerY),
+          strokeWidth = trackHeightPx,
+          cap = StrokeCap.Round,
+        )
+      }
+      if (isDragging) {
+        drawCircle(
+          color = activeColor.copy(alpha = 0.20f),
+          radius = 10.dp.toPx(),
+          center = Offset(activeX, centerY),
+        )
+      }
+      drawCircle(
+        color = AppBackground,
+        radius = 7.dp.toPx(),
+        center = Offset(activeX, centerY),
+      )
+      drawCircle(
+        color = activeColor,
+        radius = 6.dp.toPx(),
+        center = Offset(activeX, centerY),
+      )
+    }
+  }
+}
+
+val LocalTextInputFocusObserver = compositionLocalOf<((Any, Boolean) -> Unit)?> { null }
+
+@Composable
+fun MinimalCompactTextField(
+  value: String,
+  onValueChange: (String) -> Unit,
+  modifier: Modifier = Modifier,
+  label: String? = null,
+  placeholder: String? = null,
+  supportingText: String? = null,
+  visualTransformation: VisualTransformation = VisualTransformation.None,
+  fontFamily: FontFamily = FontFamily.Default,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val borderColor = if (isFocused) AccentWhite.copy(alpha = 0.72f) else HairlineBorder
+  val focusObserver = LocalTextInputFocusObserver.current
+  val fieldToken = remember { Any() }
+
+  DisposableEffect(fieldToken, focusObserver) {
+    onDispose {
+      focusObserver?.invoke(fieldToken, false)
+    }
+  }
+
+  Column(
+    modifier = modifier,
+    verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    if (!label.isNullOrBlank()) {
+      Text(
+        text = label,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        color = if (isFocused) TextPrimary else TextSecondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    BasicTextField(
+      value = value,
+      onValueChange = onValueChange,
+      modifier = Modifier.onFocusChanged { focusState ->
+        focusObserver?.invoke(fieldToken, focusState.isFocused)
+      },
+      singleLine = true,
+      maxLines = 1,
+      interactionSource = interactionSource,
+      visualTransformation = visualTransformation,
+      cursorBrush = SolidColor(AccentWhite),
+      textStyle = TextStyle(
+        fontSize = 12.5.sp,
+        lineHeight = 16.sp,
+        fontFamily = fontFamily,
+        color = TextPrimary,
+      ),
+      decorationBox = { innerTextField ->
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(AppBackground)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+          contentAlignment = Alignment.CenterStart,
+        ) {
+          if (value.isEmpty() && !placeholder.isNullOrEmpty()) {
+            Text(
+              text = placeholder,
+              fontSize = 12.sp,
+              lineHeight = 16.sp,
+              fontFamily = fontFamily,
+              color = TextMuted,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          innerTextField()
+        }
+      },
+    )
+    if (!supportingText.isNullOrBlank()) {
+      Text(
+        text = supportingText,
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        color = TextMuted,
+      )
+    }
+  }
+}
+
+@Composable
+fun minimalTextFieldColors() = OutlinedTextFieldDefaults.colors(
+  focusedBorderColor = BorderStrong,
+  unfocusedBorderColor = HairlineBorder,
+  focusedLabelColor = TextSecondary,
+  unfocusedLabelColor = TextMuted,
+  focusedTextColor = TextPrimary,
+  unfocusedTextColor = TextPrimary,
+  cursorColor = AccentWhite,
+  focusedContainerColor = AppBackground,
+  unfocusedContainerColor = AppBackground,
+)
+
+enum class MinimalGlyph {
+  POWER,
+  VOLUME_ON,
+  VOLUME_OFF,
+  KEYBOARD,
+  FLOATING_WINDOW,
+  MONITOR,
+  EYE,
+  FULLSCREEN,
+  REFRESH,
+  CONTROL_PANEL,
+  CHEVRON_RIGHT,
+  CHEVRON_DOWN,
+  CHEVRON_LEFT,
+}
+
+@Composable
+fun MinimalVectorIcon(
+  glyph: MinimalGlyph,
+  tint: Color,
+  modifier: Modifier = Modifier.size(18.dp),
+) {
+  val drawableRes = when (glyph) {
+    MinimalGlyph.POWER -> R.drawable.ic_ctrl_power
+    MinimalGlyph.VOLUME_ON -> R.drawable.ic_ctrl_volume
+    MinimalGlyph.VOLUME_OFF -> R.drawable.ic_ctrl_volume_muted
+    MinimalGlyph.KEYBOARD -> R.drawable.ic_ctrl_keyboard
+    MinimalGlyph.FLOATING_WINDOW -> R.drawable.ic_ctrl_pip
+    MinimalGlyph.EYE -> R.drawable.ic_ctrl_view_only
+    MinimalGlyph.FULLSCREEN -> R.drawable.ic_ctrl_fullscreen
+    MinimalGlyph.REFRESH -> R.drawable.ic_ctrl_refresh
+    MinimalGlyph.CONTROL_PANEL -> R.drawable.ic_ctrl_panel
+    MinimalGlyph.MONITOR,
+    MinimalGlyph.CHEVRON_RIGHT,
+    MinimalGlyph.CHEVRON_DOWN,
+    MinimalGlyph.CHEVRON_LEFT -> null
+  }
+  if (drawableRes != null) {
+    Icon(
+      painter = painterResource(id = drawableRes),
+      contentDescription = null,
+      tint = tint,
+      modifier = modifier,
+    )
+    return
+  }
+
+  Canvas(modifier = modifier) {
+    val w = size.width
+    val h = size.height
+    val strokePx = (minOf(w, h) * 0.095f).coerceAtLeast(2.2f)
+    val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+    when (glyph) {
+      MinimalGlyph.MONITOR -> {
+        drawRoundRect(
+          color = tint,
+          topLeft = Offset(w * 0.10f, h * 0.16f),
+          size = Size(w * 0.80f, h * 0.54f),
+          cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
+          style = stroke,
+        )
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.50f, h * 0.70f),
+          end = Offset(w * 0.50f, h * 0.86f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.30f, h * 0.86f),
+          end = Offset(w * 0.70f, h * 0.86f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+      }
+
+      MinimalGlyph.CHEVRON_RIGHT -> {
+        val p = Path().apply {
+          moveTo(w * 0.36f, h * 0.22f)
+          lineTo(w * 0.66f, h * 0.50f)
+          lineTo(w * 0.36f, h * 0.78f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+
+      MinimalGlyph.CHEVRON_LEFT -> {
+        val p = Path().apply {
+          moveTo(w * 0.64f, h * 0.22f)
+          lineTo(w * 0.34f, h * 0.50f)
+          lineTo(w * 0.64f, h * 0.78f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+
+      MinimalGlyph.CHEVRON_DOWN -> {
+        val p = Path().apply {
+          moveTo(w * 0.22f, h * 0.36f)
+          lineTo(w * 0.50f, h * 0.66f)
+          lineTo(w * 0.78f, h * 0.36f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+
+      else -> Unit
+    }
+  }
+}
+
+internal fun computePanelQuickTileWidthDp(
+  availableWidthDp: Float,
+  tileCount: Int,
+  spacingDp: Float = 6f,
+  minTileWidthDp: Float = 68f,
+): Float {
+  if (tileCount <= 0 || availableWidthDp <= 0f) return minTileWidthDp
+  val evenWidth = (availableWidthDp - spacingDp * (tileCount - 1).coerceAtLeast(0)) / tileCount
+  return maxOf(evenWidth, minTileWidthDp)
+}
+
+@Composable
+fun PanelQuickTileRow(
+  tileCount: Int,
+  modifier: Modifier = Modifier,
+  spacing: Dp = 6.dp,
+  minTileWidth: Dp = 68.dp,
+  content: @Composable (tileModifier: Modifier) -> Unit,
+) {
+  BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    val tileWidth = computePanelQuickTileWidthDp(
+      availableWidthDp = maxWidth.value,
+      tileCount = tileCount,
+      spacingDp = spacing.value,
+      minTileWidthDp = minTileWidth.value,
+    ).dp
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .horizontalScroll(rememberScrollState()),
+      horizontalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+      content(Modifier.width(tileWidth))
+    }
+  }
+}
+
+@Composable
+fun PanelQuickTile(
+  label: String,
+  glyph: MinimalGlyph,
+  active: Boolean = false,
+  danger: Boolean = false,
+  enabled: Boolean = true,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val baseBg = when {
+    danger -> StatusDanger.copy(alpha = 0.11f)
+    active -> AccentWhite
+    else -> SurfaceElevated
+  }
+  val baseBorder = when {
+    danger -> StatusDanger.copy(alpha = 0.45f)
+    active -> AccentWhite
+    else -> HairlineBorder
+  }
+  val baseFg = when {
+    danger -> StatusDanger
+    active -> AccentOnWhite
+    else -> TextSecondary
+  }
+  val bg = if (enabled) baseBg else baseBg.copy(alpha = baseBg.alpha * 0.55f)
+  val border = if (enabled) baseBorder else baseBorder.copy(alpha = baseBorder.alpha * 0.45f)
+  val fg = if (enabled) baseFg else baseFg.copy(alpha = 0.38f)
+  Surface(
+    modifier = modifier
+      .height(62.dp)
+      .clip(RoundedCornerShape(12.dp))
+      .clickable(enabled = enabled, onClick = onClick),
+    shape = RoundedCornerShape(12.dp),
+    color = bg,
+    border = BorderStroke(1.dp, border),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = 4.dp, vertical = 4.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+      MinimalVectorIcon(glyph = glyph, tint = fg, modifier = Modifier.size(20.dp))
+      Text(
+        text = label,
+        style = TextStyle(
+          fontSize = 11.sp,
+          lineHeight = 13.sp,
+          fontWeight = if (active || danger) FontWeight.SemiBold else FontWeight.Medium,
+          platformStyle = PlatformTextStyle(includeFontPadding = false),
+          lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.Both,
+          ),
+        ),
+        color = fg,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+fun PanelNavRow(
+  title: String,
+  value: String = "",
+  onClick: () -> Unit,
+  expanded: Boolean? = null,
+  modifier: Modifier = Modifier,
+) {
+  val chevronGlyph = when (expanded) {
+    true -> MinimalGlyph.CHEVRON_DOWN
+    else -> MinimalGlyph.CHEVRON_RIGHT
+  }
+  Row(
+    modifier = modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(8.dp))
+      .clickable(onClick = onClick)
+      .padding(horizontal = 2.dp, vertical = 10.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.bodyMedium,
+      color = TextPrimary,
+      maxLines = 1,
+      softWrap = false,
+    )
+    Row(
+      modifier = Modifier
+        .weight(1f, fill = false)
+        .padding(start = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      if (value.isNotBlank()) {
+        Text(
+          text = value,
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false),
+        )
+      }
+      MinimalVectorIcon(glyph = chevronGlyph, tint = TextMuted, modifier = Modifier.size(14.dp))
+    }
+  }
+}
+
+@Composable
+fun DeviceMonitorBadge(
+  statusColor: Color,
+  modifier: Modifier = Modifier,
+) {
+  Box(modifier = modifier.size(40.dp)) {
+    Surface(
+      modifier = Modifier.size(40.dp),
+      shape = RoundedCornerShape(10.dp),
+      color = SurfaceElevated,
+      border = BorderStroke(1.dp, HairlineBorder),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        MinimalVectorIcon(
+          glyph = MinimalGlyph.MONITOR,
+          tint = TextSecondary,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+    }
+    Box(
+      modifier = Modifier
+        .align(Alignment.BottomEnd)
+        .offset(x = 2.dp, y = 2.dp)
+        .size(10.dp)
+        .clip(CircleShape)
+        .background(statusColor)
+        .border(2.dp, AppBackground, CircleShape),
+    )
+  }
+}
+
+@Composable
+fun WindowsOsBadge(
+  online: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  val bg = if (online) Color(0x263B82F6) else Color(0x14A1A1AA)
+  val fg = if (online) Color(0xFF60A5FA) else TextMuted
+  Box(
+    modifier = modifier
+      .size(18.dp)
+      .clip(RoundedCornerShape(4.dp))
+      .background(bg),
+    contentAlignment = Alignment.Center,
+  ) {
+    Canvas(modifier = Modifier.size(10.dp)) {
+      val gap = size.width * 0.12f
+      val cellW = (size.width - gap) / 2f
+      val cellH = (size.height - gap) / 2f
+      drawRect(color = fg, topLeft = Offset.Zero, size = Size(cellW, cellH))
+      drawRect(color = fg, topLeft = Offset(cellW + gap, 0f), size = Size(cellW, cellH))
+      drawRect(color = fg, topLeft = Offset(0f, cellH + gap), size = Size(cellW, cellH))
+      drawRect(color = fg, topLeft = Offset(cellW + gap, cellH + gap), size = Size(cellW, cellH))
+    }
+  }
+}
+
+@Composable
+fun DeviceWallpaperThumbnail(
+  bitmap: androidx.compose.ui.graphics.ImageBitmap?,
+  isOnline: Boolean,
+  isProbed: Boolean,
+  modifier: Modifier = Modifier,
+  shape: Shape = RoundedCornerShape(10.dp),
+  showBorder: Boolean = true,
+) {
+  val isOffline = isProbed && !isOnline
+  val matrix = androidx.compose.runtime.remember {
+    androidx.compose.ui.graphics.ColorMatrix().apply { setToSaturation(0.18f) }
+  }
+  val offlineFilter = if (isOffline) androidx.compose.ui.graphics.ColorFilter.colorMatrix(matrix) else null
+
+  val styledModifier = modifier
+    .clip(shape)
+    .background(Color(0xFF0D1426))
+    .let { base ->
+      if (showBorder) {
+        base.border(
+          width = 1.dp,
+          color = if (isOffline) Color.White.copy(alpha = 0.05f) else Color.White.copy(alpha = 0.10f),
+          shape = shape,
+        )
+      } else {
+        base
+      }
+    }
+
+  Box(
+    modifier = styledModifier,
+  ) {
+    if (bitmap != null) {
+      androidx.compose.foundation.Image(
+        bitmap = bitmap,
+        contentDescription = null,
+        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        colorFilter = offlineFilter,
+        modifier = Modifier.matchParentSize(),
+      )
+    } else {
+      Canvas(modifier = Modifier.matchParentSize()) {
+        val w = size.width
+        val h = size.height
+        val baseStops = if (isOffline) {
+          listOf(Color(0xFF141821), Color(0xFF1E2430), Color(0xFF12151C))
+        } else {
+          listOf(Color(0xFF0A142D), Color(0xFF132C62), Color(0xFF0A1020))
+        }
+        drawRect(
+          brush = androidx.compose.ui.graphics.Brush.linearGradient(colors = baseStops),
+        )
+        drawCircle(
+          color = if (isOffline) Color(0x3371717A) else Color(0x7038BDF8),
+          radius = h * 0.62f,
+          center = Offset(w * 0.54f, h * 0.48f),
+        )
+        drawCircle(
+          color = if (isOffline) Color(0x2852525B) else Color(0x662563EB),
+          radius = h * 0.44f,
+          center = Offset(w * 0.42f, h * 0.56f),
+        )
+        drawCircle(
+          color = if (isOffline) Color(0x2271717A) else Color(0x5093C5FD),
+          radius = h * 0.28f,
+          center = Offset(w * 0.56f, h * 0.52f),
+        )
+      }
+    }
+
+    if (isOffline) {
+      Box(
+        modifier = Modifier
+          .matchParentSize()
+          .background(Color.Black.copy(alpha = 0.34f)),
+      )
+    }
+
+    if (isOnline) {
+      ThumbnailStatusPill(
+        text = "在线",
+        dotColor = com.ldq.rdp.ui.theme.StatusSuccess,
+        textColor = Color(0xFFF4F4F5),
+        containerColor = Color(0xB3090B0F),
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(6.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun ThumbnailStatusPill(
+  text: String,
+  dotColor: Color,
+  textColor: Color,
+  containerColor: Color,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    modifier = modifier,
+    shape = CircleShape,
+    color = containerColor,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(4.5.dp)
+          .clip(CircleShape)
+          .background(dotColor),
+      )
+      Text(
+        text = text,
+        style = TextStyle(
+          fontSize = 9.5.sp,
+          lineHeight = 11.sp,
+          fontWeight = FontWeight.Medium,
+          color = textColor,
+          platformStyle = PlatformTextStyle(includeFontPadding = false),
+          lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.Both,
+          ),
+        ),
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+  }
+}

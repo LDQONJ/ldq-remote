@@ -1,0 +1,855 @@
+//go:build windows
+
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+const relayPoolFileName = "relay_pool.json"
+
+// RelayPoolEntry defines a named relay node managed in global Settings and referenced
+// by immutable ID from Host service config, saved remote device profiles, and PIN pairing.
+type RelayPoolEntry struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Addr            string `json:"addr"`
+	Token           string `json:"token,omitempty"`
+	TokenConfigured bool   `json:"tokenConfigured,omitempty"`
+	PresetKey       string `json:"presetKey,omitempty"`
+	P2POnly         bool   `json:"p2pOnly,omitempty"`
+}
+
+// SaveRelayPoolEntryRequest is sent by the Windows UI to create or update a global relay node.
+type SaveRelayPoolEntryRequest struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Addr         string `json:"addr"`
+	Token        string `json:"token"`
+	KeepOldToken bool   `json:"keepOldToken,omitempty"`
+}
+
+// RelayPoolMutationResult returns the updated relay pool state and synced snapshots after a pool mutation.
+type RelayPoolMutationResult struct {
+	Entry           RelayPoolEntry       `json:"entry,omitempty"`
+	RelayPool       []RelayPoolEntry     `json:"relayPool"`
+	HostSyncPending bool                 `json:"hostSyncPending"`
+	ClientSnapshot  RemoteClientSnapshot `json:"clientSnapshot"`
+}
+
+type relayPoolDiskState struct {
+	Entries            []RelayPoolEntry `json:"entries"`
+	HostRelayIDs       []string         `json:"hostRelayIds,omitempty"`
+	DefaultPairIDs     []string         `json:"defaultPairIds,omitempty"`
+	BootstrappedFromV1 bool             `json:"bootstrappedFromV1,omitempty"`
+	HostSyncPending    bool             `json:"hostSyncPending,omitempty"`
+}
+
+func newRandomRelayPoolID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "relay-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("relay-%d", time.Now().UnixNano())
+}
+
+func canonicalRelayAddrKey(rawAddr string, defaultPort int) string {
+	merged := tunnel.MergeJNIServerAddr(strings.TrimSpace(rawAddr), defaultPort)
+	if merged == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(merged, ','); idx >= 0 {
+		merged = merged[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(merged))
+}
+
+func stripDefaultPortDisplay(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	if h, p, err := net.SplitHostPort(clean); err == nil {
+		if p == "34880" || p == "" {
+			return h
+		}
+		return clean
+	}
+	return clean
+}
+
+func suggestRelayEntryName(rawAddr, sourceHost string, usedNames map[string]bool) string {
+	cleanAddr := strings.TrimSpace(rawAddr)
+	hostPart := cleanAddr
+	if h, _, err := net.SplitHostPort(cleanAddr); err == nil && h != "" {
+		hostPart = h
+	}
+	hostPart = strings.TrimPrefix(strings.TrimSuffix(hostPart, "]"), "[")
+
+	base := hostPart
+	if ip := net.ParseIP(hostPart); ip == nil {
+		// Domain name: take the first label when descriptive (e.g. "relay-gz2.example.com" -> "relay-gz2").
+		if dot := strings.IndexByte(hostPart, '.'); dot > 1 {
+			base = hostPart[:dot]
+		}
+	}
+	if base == "" {
+		base = strings.TrimSpace(sourceHost)
+	}
+	if base == "" {
+		base = "中转节点"
+	}
+	if len([]rune(base)) > 24 {
+		base = string([]rune(base)[:24])
+	}
+	cand := base
+	n := 2
+	for usedNames[strings.ToLower(cand)] {
+		cand = fmt.Sprintf("%s (%d)", base, n)
+		n++
+	}
+	usedNames[strings.ToLower(cand)] = true
+	return cand
+}
+
+func normalizeRelayPoolEntries(entries []RelayPoolEntry) []RelayPoolEntry {
+	out := make([]RelayPoolEntry, 0, len(entries))
+	seenIDs := make(map[string]bool, len(entries))
+	seenAddrs := make(map[string]bool, len(entries))
+	seenPresets := make(map[string]bool, len(entries))
+	usedNames := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		cleanAddr := strings.TrimSpace(e.Addr)
+		if cleanAddr == "" {
+			continue
+		}
+		key := canonicalRelayAddrKey(cleanAddr, 34880)
+		if key == "" || seenAddrs[key] {
+			continue
+		}
+		seenAddrs[key] = true
+		id := strings.TrimSpace(e.ID)
+		if id == "" || seenIDs[id] {
+			id = newRandomRelayPoolID()
+		}
+		seenIDs[id] = true
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
+			name = suggestRelayEntryName(cleanAddr, "", usedNames)
+		} else {
+			usedNames[strings.ToLower(name)] = true
+		}
+		presetKey := strings.TrimSpace(e.PresetKey)
+		if presetKey != "" {
+			if seenPresets[presetKey] {
+				presetKey = ""
+			} else {
+				seenPresets[presetKey] = true
+			}
+		}
+		tok := e.Token
+		out = append(out, RelayPoolEntry{
+			ID:              id,
+			Name:            name,
+			Addr:            cleanAddr,
+			Token:           tok,
+			TokenConfigured: e.TokenConfigured && strings.TrimSpace(tok) == "",
+			PresetKey:       presetKey,
+			P2POnly:         e.P2POnly,
+		})
+	}
+	return out
+}
+
+func filterValidRelayIDs(ids []string, pool []RelayPoolEntry) []string {
+	valid := make(map[string]bool, len(pool))
+	for _, e := range pool {
+		valid[e.ID] = true
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id != "" && valid[id] && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func loadRelayPoolStateFromPath(path string) (relayPoolDiskState, bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return relayPoolDiskState{}, false, nil
+		}
+		return relayPoolDiskState{}, false, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return relayPoolDiskState{}, true, nil
+	}
+	var st relayPoolDiskState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return relayPoolDiskState{}, false, err
+	}
+	needsResave := false
+	for i := range st.Entries {
+		plain, wasPlain, decErr := unprotectProfileSecret(st.Entries[i].Token)
+		if decErr != nil {
+			return relayPoolDiskState{}, false, fmt.Errorf("解密中转服务器列表密钥失败: %w", decErr)
+		}
+		if wasPlain && plain != "" {
+			needsResave = true
+		}
+		st.Entries[i].Token = plain
+	}
+	st.Entries = normalizeRelayPoolEntries(st.Entries)
+	st.HostRelayIDs = filterValidRelayIDs(st.HostRelayIDs, st.Entries)
+	st.DefaultPairIDs = filterValidRelayIDs(st.DefaultPairIDs, st.Entries)
+	if needsResave {
+		_ = saveRelayPoolStateAtomic(path, st)
+	}
+	return st, true, nil
+}
+
+func saveRelayPoolStateAtomic(path string, st relayPoolDiskState) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	disk := relayPoolDiskState{
+		Entries:            make([]RelayPoolEntry, 0, len(st.Entries)),
+		HostRelayIDs:       filterValidRelayIDs(st.HostRelayIDs, st.Entries),
+		DefaultPairIDs:     filterValidRelayIDs(st.DefaultPairIDs, st.Entries),
+		BootstrappedFromV1: st.BootstrappedFromV1,
+		HostSyncPending:    st.HostSyncPending,
+	}
+	normEntries := normalizeRelayPoolEntries(st.Entries)
+	for _, e := range normEntries {
+		enc, err := protectProfileSecret(e.Token)
+		if err != nil {
+			return fmt.Errorf("加密中转服务器列表密钥失败: %w", err)
+		}
+		e.Token = enc
+		disk.Entries = append(disk.Entries, e)
+	}
+	data, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return tunnel.RestrictFileToCurrentUserAndAdmins(path)
+}
+
+func (a *App) relayPoolFilePath() string {
+	return filepath.Join(a.resolveClientStateDir(), relayPoolFileName)
+}
+
+func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsRedacted bool) (relayPoolDiskState, error) {
+	poolPath := a.relayPoolFilePath()
+	profilesPath := a.clientProfilesFilePath()
+
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	a.relayPoolMu.Lock()
+	defer a.relayPoolMu.Unlock()
+
+	st, _, err := loadRelayPoolStateFromPath(poolPath)
+	if err != nil {
+		return relayPoolDiskState{}, err
+	}
+	profiles, profErr := loadRemoteProfilesFromPath(profilesPath)
+	if profErr != nil {
+		profiles = nil
+	}
+
+	dirtyPool := false
+	dirtyProfiles := false
+	usedNames := make(map[string]bool, len(st.Entries))
+	byKeyIdx := make(map[string]int, len(st.Entries))
+	for i, e := range st.Entries {
+		usedNames[strings.ToLower(e.Name)] = true
+		byKeyIdx[canonicalRelayAddrKey(e.Addr, 34880)] = i
+	}
+
+	upsertSeed := func(seedName, addr, tok string, redactedCfg bool, fallbackHost string) string {
+		cleanAddr := strings.TrimSpace(addr)
+		key := canonicalRelayAddrKey(cleanAddr, 34880)
+		if key == "" {
+			return ""
+		}
+		if idx, exists := byKeyIdx[key]; exists {
+			cur := &st.Entries[idx]
+			if tok != "" && cur.Token == "" {
+				cur.Token = tok
+				cur.TokenConfigured = false
+				dirtyPool = true
+			} else if redactedCfg && cur.Token == "" && !cur.TokenConfigured {
+				cur.TokenConfigured = true
+				dirtyPool = true
+			}
+			return cur.ID
+		}
+		name := strings.TrimSpace(seedName)
+		if name == "" {
+			name = suggestRelayEntryName(cleanAddr, fallbackHost, usedNames)
+		} else {
+			usedNames[strings.ToLower(name)] = true
+		}
+		entry := RelayPoolEntry{
+			ID:              newRandomRelayPoolID(),
+			Name:            name,
+			Addr:            cleanAddr,
+			Token:           tok,
+			TokenConfigured: redactedCfg && strings.TrimSpace(tok) == "",
+		}
+		byKeyIdx[key] = len(st.Entries)
+		st.Entries = append(st.Entries, entry)
+		dirtyPool = true
+		return entry.ID
+	}
+
+	var svcRelays []tunnel.RelayServerEntry
+	if svcCfg != nil {
+		if len(svcCfg.RelayServers) > 0 {
+			svcRelays = svcCfg.RelayServers
+		} else if strings.TrimSpace(svcCfg.ServerAddr) != "" {
+			svcRelays = tunnel.ResolveEffectiveRelayEntries(nil, svcCfg.ServerAddr, svcCfg.ServerToken, "", 34880)
+		}
+	}
+
+	if !st.BootstrappedFromV1 {
+		for _, r := range svcRelays {
+			if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务"); id != "" {
+				st.HostRelayIDs = append(st.HostRelayIDs, id)
+			}
+		}
+		for i := range profiles {
+			p := &profiles[i]
+			if len(p.RelayPoolIDs) > 0 {
+				continue
+			}
+			pRelays := p.RelayServers
+			if len(pRelays) == 0 && strings.TrimSpace(p.TunnelServer) != "" {
+				pRelays = tunnel.ResolveEffectiveRelayEntries(nil, p.TunnelServer, p.TunnelServerToken, "", p.TunnelPort)
+			}
+			var ids []string
+			for _, r := range pRelays {
+				if id := upsertSeed(r.Name, r.Addr, r.Token, false, p.Name); id != "" {
+					ids = append(ids, id)
+				}
+			}
+			ids = filterValidRelayIDs(ids, st.Entries)
+			if len(ids) > 0 {
+				p.RelayPoolIDs = ids
+				dirtyProfiles = true
+			}
+		}
+		if len(st.DefaultPairIDs) == 0 && len(st.Entries) > 0 {
+			for _, e := range st.Entries {
+				st.DefaultPairIDs = append(st.DefaultPairIDs, e.ID)
+			}
+		}
+		st.HostRelayIDs = filterValidRelayIDs(st.HostRelayIDs, st.Entries)
+		st.DefaultPairIDs = filterValidRelayIDs(st.DefaultPairIDs, st.Entries)
+		st.BootstrappedFromV1 = true
+		dirtyPool = true
+	} else if len(svcRelays) > 0 && !st.HostSyncPending {
+		// Keep HostRelayIDs synchronized with active ServiceConfig relays without dropping user names
+		// or reverting pending node-pool edits waiting to be applied to the Windows service.
+		var syncedHostIDs []string
+		for _, r := range svcRelays {
+			key := canonicalRelayAddrKey(r.Addr, 34880)
+			if idx, ok := byKeyIdx[key]; ok {
+				syncedHostIDs = append(syncedHostIDs, st.Entries[idx].ID)
+			} else if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务"); id != "" {
+				syncedHostIDs = append(syncedHostIDs, id)
+			}
+		}
+		syncedHostIDs = filterValidRelayIDs(syncedHostIDs, st.Entries)
+		if !stringSlicesEqual(syncedHostIDs, st.HostRelayIDs) {
+			st.HostRelayIDs = syncedHostIDs
+			dirtyPool = true
+		}
+	}
+
+	if len(profiles) > 0 && len(st.Entries) > 0 {
+		if syncedProfiles, changed := backfillPoolNamesIntoProfiles(st.Entries, profiles); changed {
+			profiles = syncedProfiles
+			dirtyProfiles = true
+		}
+	}
+
+	if dirtyPool {
+		if err := saveRelayPoolStateAtomic(poolPath, st); err != nil {
+			return st, err
+		}
+	}
+	if dirtyProfiles {
+		_ = saveRemoteProfilesAtomic(profilesPath, profiles)
+	}
+	return st, nil
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func expandPoolIDsToRelayServers(pool []RelayPoolEntry, ids []string) ([]tunnel.RelayServerEntry, []string) {
+	byID := make(map[string]RelayPoolEntry, len(pool))
+	for _, e := range pool {
+		byID[e.ID] = e
+	}
+	seenIDs := make(map[string]bool, len(ids))
+	seenKeys := make(map[string]bool, len(ids))
+	outRelays := make([]tunnel.RelayServerEntry, 0, len(ids))
+	outIDs := make([]string, 0, len(ids))
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seenIDs[id] {
+			continue
+		}
+		entry, ok := byID[id]
+		if !ok {
+			continue
+		}
+		seenIDs[id] = true
+		outIDs = append(outIDs, id)
+		key := canonicalRelayAddrKey(entry.Addr, 34880)
+		if key != "" && !seenKeys[key] {
+			seenKeys[key] = true
+			outRelays = append(outRelays, tunnel.RelayServerEntry{
+				Name:            entry.Name,
+				Addr:            entry.Addr,
+				Token:           entry.Token,
+				TokenConfigured: entry.TokenConfigured && strings.TrimSpace(entry.Token) == "",
+			})
+		}
+	}
+	return outRelays, outIDs
+}
+
+func ensurePoolEntriesForRelaysLocked(st *relayPoolDiskState, entries []tunnel.RelayServerEntry, sourceHost string) ([]string, bool) {
+	usedNames := make(map[string]bool, len(st.Entries))
+	byKeyIdx := make(map[string]int, len(st.Entries))
+	for i, e := range st.Entries {
+		usedNames[strings.ToLower(e.Name)] = true
+		byKeyIdx[canonicalRelayAddrKey(e.Addr, 34880)] = i
+	}
+	changed := false
+	matchedIDs := make([]string, 0, len(entries))
+	for _, re := range entries {
+		cleanAddr := strings.TrimSpace(re.Addr)
+		key := canonicalRelayAddrKey(cleanAddr, 34880)
+		if key == "" {
+			continue
+		}
+		if idx, exists := byKeyIdx[key]; exists {
+			cur := &st.Entries[idx]
+			if re.Token != "" && cur.Token != re.Token {
+				cur.Token = re.Token
+				cur.TokenConfigured = false
+				changed = true
+			}
+			matchedIDs = append(matchedIDs, cur.ID)
+		} else {
+			name := strings.TrimSpace(re.Name)
+			if name == "" {
+				name = suggestRelayEntryName(cleanAddr, sourceHost, usedNames)
+			} else {
+				usedNames[strings.ToLower(name)] = true
+			}
+			created := RelayPoolEntry{
+				ID:    newRandomRelayPoolID(),
+				Name:  name,
+				Addr:  cleanAddr,
+				Token: re.Token,
+			}
+			byKeyIdx[key] = len(st.Entries)
+			st.Entries = append(st.Entries, created)
+			matchedIDs = append(matchedIDs, created.ID)
+			changed = true
+		}
+	}
+	st.BootstrappedFromV1 = true
+	return filterValidRelayIDs(matchedIDs, st.Entries), changed
+}
+
+func backfillPoolNamesIntoProfiles(pool []RelayPoolEntry, profiles []RemoteHostProfile) ([]RemoteHostProfile, bool) {
+	if len(pool) == 0 || len(profiles) == 0 {
+		return profiles, false
+	}
+	nameByKey := make(map[string]string, len(pool))
+	entryByID := make(map[string]RelayPoolEntry, len(pool))
+	for _, e := range pool {
+		entryByID[e.ID] = e
+		if n := strings.TrimSpace(e.Name); n != "" {
+			if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
+				nameByKey[k] = n
+			}
+		}
+	}
+	changed := false
+	out := make([]RemoteHostProfile, len(profiles))
+	for i, p := range profiles {
+		if len(p.RelayServers) == 0 {
+			out[i] = p
+			continue
+		}
+		boundNameByKey := make(map[string]string, len(p.RelayPoolIDs))
+		for _, id := range p.RelayPoolIDs {
+			if e, ok := entryByID[id]; ok {
+				if n := strings.TrimSpace(e.Name); n != "" {
+					if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
+						boundNameByKey[k] = n
+					}
+				}
+			}
+		}
+		relaysCopy := append([]tunnel.RelayServerEntry(nil), p.RelayServers...)
+		profChanged := false
+		for j := range relaysCopy {
+			k := canonicalRelayAddrKey(relaysCopy[j].Addr, p.TunnelPort)
+			wantName := boundNameByKey[k]
+			if wantName == "" {
+				wantName = nameByKey[k]
+			}
+			if wantName != "" && strings.TrimSpace(relaysCopy[j].Name) != wantName {
+				relaysCopy[j].Name = wantName
+				profChanged = true
+			}
+		}
+		if profChanged {
+			p.RelayServers = relaysCopy
+			changed = true
+		}
+		out[i] = p
+	}
+	return out, changed
+}
+
+func propagatePoolToProfilesList(pool []RelayPoolEntry, profiles []RemoteHostProfile) ([]RemoteHostProfile, bool) {
+	changed := false
+	out := make([]RemoteHostProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if len(p.RelayPoolIDs) > 0 {
+			relays, validIDs := expandPoolIDsToRelayServers(pool, p.RelayPoolIDs)
+			nextSrv := tunnel.RelayServerAddrsString(relays, p.TunnelPort)
+			if !stringSlicesEqual(validIDs, p.RelayPoolIDs) || !relaySlicesEqual(relays, p.RelayServers) || nextSrv != p.TunnelServer {
+				p.RelayPoolIDs = validIDs
+				p.RelayServers = relays
+				p.TunnelServer = nextSrv
+				p = normalizeRemoteProfile(p)
+				changed = true
+			}
+		}
+		out = append(out, p)
+	}
+	return out, changed
+}
+
+func relaySlicesEqual(a, b []tunnel.RelayServerEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Addr != b[i].Addr || a[i].Token != b[i].Token || a[i].TokenConfigured != b[i].TokenConfigured {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) SaveRelayPoolEntry(req SaveRelayPoolEntryRequest) (RelayPoolMutationResult, error) {
+	cleanName := strings.TrimSpace(req.Name)
+	cleanAddr := strings.TrimSpace(req.Addr)
+	if cleanName == "" {
+		return RelayPoolMutationResult{}, errors.New("请填写中转服务器名称标签")
+	}
+	if cleanAddr == "" {
+		return RelayPoolMutationResult{}, errors.New("请填写中转服务器地址")
+	}
+	addrKey := canonicalRelayAddrKey(cleanAddr, 34880)
+	if addrKey == "" {
+		return RelayPoolMutationResult{}, errors.New("中转服务器地址格式无效")
+	}
+
+	poolPath := a.relayPoolFilePath()
+	profilesPath := a.clientProfilesFilePath()
+	stateDir := a.resolveClientStateDir()
+
+	var (
+		savedEntry  RelayPoolEntry
+		finalPool   []RelayPoolEntry
+		hostTouched bool
+	)
+
+	a.clientMu.Lock()
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	if loadErr != nil {
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, loadErr
+	}
+
+	a.relayPoolMu.Lock()
+	st, _, poolErr := loadRelayPoolStateFromPath(poolPath)
+	if poolErr != nil {
+		a.relayPoolMu.Unlock()
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, poolErr
+	}
+
+	reqID := strings.TrimSpace(req.ID)
+	editIdx := -1
+	for i, e := range st.Entries {
+		if reqID != "" && e.ID == reqID {
+			editIdx = i
+			continue
+		}
+		if canonicalRelayAddrKey(e.Addr, 34880) == addrKey {
+			a.relayPoolMu.Unlock()
+			a.clientMu.Unlock()
+			return RelayPoolMutationResult{}, fmt.Errorf("中转服务器地址 %s 已存在（名称：%s）", cleanAddr, e.Name)
+		}
+	}
+
+	if editIdx >= 0 {
+		prev := st.Entries[editIdx]
+		tok := req.Token
+		tokCfg := false
+		if req.KeepOldToken && strings.TrimSpace(req.Token) == "" {
+			tok = prev.Token
+			tokCfg = prev.TokenConfigured && strings.TrimSpace(tok) == "" && canonicalRelayAddrKey(prev.Addr, 34880) == addrKey
+		}
+		savedEntry = RelayPoolEntry{
+			ID:              prev.ID,
+			Name:            cleanName,
+			Addr:            cleanAddr,
+			Token:           tok,
+			TokenConfigured: tokCfg,
+			PresetKey:       prev.PresetKey,
+			P2POnly:         prev.P2POnly,
+		}
+		st.Entries[editIdx] = savedEntry
+		for _, hid := range st.HostRelayIDs {
+			if hid == savedEntry.ID && (prev.Name != savedEntry.Name || prev.Addr != savedEntry.Addr || prev.Token != savedEntry.Token || prev.TokenConfigured != savedEntry.TokenConfigured) {
+				hostTouched = true
+				st.HostSyncPending = true
+				break
+			}
+		}
+	} else {
+		savedEntry = RelayPoolEntry{
+			ID:    newRandomRelayPoolID(),
+			Name:  cleanName,
+			Addr:  cleanAddr,
+			Token: req.Token,
+		}
+		st.Entries = append(st.Entries, savedEntry)
+		if !st.BootstrappedFromV1 {
+			st.DefaultPairIDs = append(st.DefaultPairIDs, savedEntry.ID)
+		}
+	}
+	st.BootstrappedFromV1 = true
+	st.Entries = normalizeRelayPoolEntries(st.Entries)
+	for _, e := range st.Entries {
+		if e.ID == savedEntry.ID {
+			savedEntry = e
+			break
+		}
+	}
+	finalPool = append([]RelayPoolEntry(nil), st.Entries...)
+	if err := saveRelayPoolStateAtomic(poolPath, st); err != nil {
+		a.relayPoolMu.Unlock()
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, err
+	}
+	a.relayPoolMu.Unlock()
+
+	if updatedProfiles, changed := propagatePoolToProfilesList(finalPool, profiles); changed {
+		if err := saveRemoteProfilesAtomic(profilesPath, updatedProfiles); err != nil {
+			a.clientMu.Unlock()
+			return RelayPoolMutationResult{}, err
+		}
+		_ = a.reloadUpdatedActiveProfileLocked(updatedProfiles)
+	}
+	_ = stateDir
+	a.clientMu.Unlock()
+
+	clientSnap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return RelayPoolMutationResult{}, snapErr
+	}
+	return RelayPoolMutationResult{
+		Entry:           savedEntry,
+		RelayPool:       finalPool,
+		HostSyncPending: hostTouched,
+		ClientSnapshot:  clientSnap,
+	}, nil
+}
+
+func (a *App) DeleteRelayPoolEntry(id string) (RelayPoolMutationResult, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RelayPoolMutationResult{}, errors.New("无效的中转服务器 ID")
+	}
+	poolPath := a.relayPoolFilePath()
+	profilesPath := a.clientProfilesFilePath()
+
+	a.clientMu.Lock()
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	if loadErr != nil {
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, loadErr
+	}
+
+	a.relayPoolMu.Lock()
+	st, _, poolErr := loadRelayPoolStateFromPath(poolPath)
+	if poolErr != nil {
+		a.relayPoolMu.Unlock()
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, poolErr
+	}
+	hostTouched := false
+	for _, hid := range st.HostRelayIDs {
+		if hid == id {
+			hostTouched = true
+			break
+		}
+	}
+	nextEntries := make([]RelayPoolEntry, 0, len(st.Entries))
+	for _, e := range st.Entries {
+		if e.ID != id {
+			nextEntries = append(nextEntries, e)
+		}
+	}
+	st.Entries = nextEntries
+	st.HostRelayIDs = filterValidRelayIDs(st.HostRelayIDs, st.Entries)
+	st.DefaultPairIDs = filterValidRelayIDs(st.DefaultPairIDs, st.Entries)
+	st.BootstrappedFromV1 = true
+	if hostTouched {
+		st.HostSyncPending = true
+	}
+	finalPool := append([]RelayPoolEntry(nil), st.Entries...)
+	if err := saveRelayPoolStateAtomic(poolPath, st); err != nil {
+		a.relayPoolMu.Unlock()
+		a.clientMu.Unlock()
+		return RelayPoolMutationResult{}, err
+	}
+	a.relayPoolMu.Unlock()
+
+	if updatedProfiles, changed := propagatePoolToProfilesList(finalPool, profiles); changed {
+		if err := saveRemoteProfilesAtomic(profilesPath, updatedProfiles); err != nil {
+			a.clientMu.Unlock()
+			return RelayPoolMutationResult{}, err
+		}
+	}
+	a.clientMu.Unlock()
+
+	clientSnap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return RelayPoolMutationResult{}, snapErr
+	}
+	return RelayPoolMutationResult{
+		RelayPool:       finalPool,
+		HostSyncPending: hostTouched,
+		ClientSnapshot:  clientSnap,
+	}, nil
+}
+
+func (a *App) SaveDefaultPairRelayIDs(ids []string) error {
+	poolPath := a.relayPoolFilePath()
+	a.relayPoolMu.Lock()
+	defer a.relayPoolMu.Unlock()
+	st, _, err := loadRelayPoolStateFromPath(poolPath)
+	if err != nil {
+		return err
+	}
+	st.DefaultPairIDs = filterValidRelayIDs(ids, st.Entries)
+	st.BootstrappedFromV1 = true
+	return saveRelayPoolStateAtomic(poolPath, st)
+}
+
+func (a *App) ApplyServiceConfigWithPool(cfg tunnel.ServiceConfig, hostRelayPoolIDs []string) (ApplyResult, error) {
+	poolPath := a.relayPoolFilePath()
+	a.relayPoolMu.Lock()
+	st, _, err := loadRelayPoolStateFromPath(poolPath)
+	if err != nil {
+		a.relayPoolMu.Unlock()
+		return ApplyResult{}, err
+	}
+	if len(hostRelayPoolIDs) > 0 {
+		relays, validIDs := expandPoolIDsToRelayServers(st.Entries, hostRelayPoolIDs)
+		if len(relays) == 0 {
+			a.relayPoolMu.Unlock()
+			return ApplyResult{}, errors.New("请至少选择一个中转服务器节点")
+		}
+		cfg.RelayServers = relays
+		cfg.ServerAddr = tunnel.RelayServerAddrsString(relays, 34880)
+		cfg.ServerToken = uniformTokenFromRelayEntries(relays)
+		st.HostRelayIDs = validIDs
+		st.BootstrappedFromV1 = true
+		st.HostSyncPending = false
+		if err := saveRelayPoolStateAtomic(poolPath, st); err != nil {
+			a.relayPoolMu.Unlock()
+			return ApplyResult{}, err
+		}
+	} else if st.HostSyncPending {
+		st.HostSyncPending = false
+		_ = saveRelayPoolStateAtomic(poolPath, st)
+	}
+	a.relayPoolMu.Unlock()
+	return a.ApplyConfig(cfg)
+}
+
+func uniformTokenFromRelayEntries(entries []tunnel.RelayServerEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	first := entries[0].Token
+	for _, e := range entries[1:] {
+		if e.Token != first {
+			return ""
+		}
+	}
+	return first
+}
+
+func (a *App) reloadUpdatedActiveProfileLocked(profiles []RemoteHostProfile) bool {
+	if a.activeClient == nil {
+		return false
+	}
+	for _, p := range profiles {
+		if p.ID == a.activeClient.profile.ID {
+			a.activeClient.profile = p
+			return true
+		}
+	}
+	return false
+}

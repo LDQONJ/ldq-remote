@@ -1,0 +1,803 @@
+package tunnel
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTrustedClientStoreLegacyMigrationRenameAndReload(t *testing.T) {
+	dir := t.TempDir()
+	path := AuthorizedClientsFilePath(dir)
+	fp1 := strings.Repeat("A", 64)
+	fp2 := strings.Repeat("B", 64)
+
+	// Legacy JSON []string format
+	legacyBlob, _ := json.Marshal([]string{fp1})
+	if err := os.WriteFile(path, legacyBlob, 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+
+	store := NewTrustedClientStore(path, []string{fp2})
+	if !store.IsAllowed(fp1) || !store.IsAllowed(fp2) {
+		t.Fatalf("expected legacy dynamic and static fingerprints allowed")
+	}
+
+	if !store.Rename(fp1, "Xiaomi Pad 7") {
+		t.Fatalf("Rename existing client failed")
+	}
+	if !store.Rename(fp2, "My Phone") {
+		t.Fatalf("Rename static client failed")
+	}
+
+	reloaded := NewTrustedClientStore(path, []string{fp2})
+	recs := reloaded.DynamicRecords()
+	if recs[fp1].Name != "Xiaomi Pad 7" || recs[fp2].Name != "My Phone" {
+		t.Fatalf("unexpected reloaded names: %+v", recs)
+	}
+}
+
+func TestPairingManagerSingleUseAndFiveStrikeLockout(t *testing.T) {
+	mgr := NewPairingManager()
+	st, err := mgr.Start(PairingStartOptions{
+		HostName:        "DevBox",
+		ServerAddr:      "203.0.113.10:34880",
+		Room:            "room-xyz",
+		Token:           "super-secret-room-token",
+		ServerToken:     "srv-only-secret",
+		HostFingerprint: strings.Repeat("C", 64),
+		LocalAddrs:      []string{"192.168.1.5:50000"},
+		TTL:             3 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !st.Active || !IsValidPinCode(st.PinCode) || len(st.PinCode) != pairingPinGenLen || st.RemainingSec <= 0 {
+		t.Fatalf("unexpected pairing status: %+v", st)
+	}
+	if strings.ContainsAny(st.PinCode, "0O1IL") {
+		t.Fatalf("generated PIN %q must avoid ambiguous characters 0/O/1/I/L", st.PinCode)
+	}
+	if st.FormattedPinCode != FormatPinCode(st.PinCode) || !strings.Contains(st.FormattedPinCode, "-") {
+		t.Fatalf("expected grouped PIN display, got %q (raw=%q)", st.FormattedPinCode, st.PinCode)
+	}
+	if NormalizePinCode(" k7m3p - 9wq2r ") != "K7M3P9WQ2R" || IsValidPinCode("123456") || !IsValidPinCode("k7m3p-9wq2r") {
+		t.Fatalf("unexpected PIN normalization/validation behavior")
+	}
+
+	// QR URI must never carry the room master token when ServerToken is distinct.
+	if strings.Contains(st.URI, "super-secret-room-token") {
+		t.Fatalf("URI leaked master room token when ServerToken was distinct: %s", st.URI)
+	}
+	parsed, err := ParsePairURI(st.URI)
+	if err != nil || parsed.Room != "room-xyz" || parsed.ServerToken != "srv-only-secret" {
+		t.Fatalf("ParsePairURI failed: %+v err=%v", parsed, err)
+	}
+
+	ekm := make([]byte, 32)
+	_, _ = rand.Read(ekm)
+	clientFP := strings.Repeat("D", 64)
+	hostFP := strings.Repeat("C", 64)
+	nonce := NewNonceHex()
+	badProof := make([]byte, 32)
+
+	// Legacy 1-RTT PIN pairing must be rejected as downgraded without consuming active PIN attempts.
+	if _, legacyErr := mgr.VerifyAndConsumeEnroll("pin", ekm, clientFP, hostFP, nonce, badProof, "Legacy"); legacyErr == nil {
+		t.Fatalf("expected legacy 1-RTT PIN enroll to be rejected")
+	}
+	if !mgr.HasActiveSession() {
+		t.Fatalf("expected legacy downgrade rejection to leave active session intact")
+	}
+
+	wrongPin := "Z9X8W7V6U5"
+	if st.PinCode == wrongPin {
+		wrongPin = "N2M3P4Q5R6"
+	}
+	for i := 0; i < 4; i++ {
+		_, msgA, sErr := StartSPAKE2Client(wrongPin, ekm, clientFP, hostFP, nonce)
+		if sErr != nil {
+			t.Fatalf("StartSPAKE2Client: %v", sErr)
+		}
+		_, _, wantConf, bErr := mgr.BeginPinSPAKE2(ekm, clientFP, hostFP, nonce, msgA)
+		if bErr != nil {
+			t.Fatalf("BeginPinSPAKE2 %d: %v", i+1, bErr)
+		}
+		if _, fErr := mgr.FinishPinSPAKE2(make([]byte, 32), wantConf, "Bad", clientFP); fErr == nil {
+			t.Fatalf("expected failure on wrong pin SPAKE2 finish %d", i+1)
+		}
+		if !mgr.HasActiveSession() {
+			t.Fatalf("expected session still active before 5th wrong attempt")
+		}
+	}
+	_, msgA5, sErr := StartSPAKE2Client(wrongPin, ekm, clientFP, hostFP, nonce)
+	if sErr != nil {
+		t.Fatalf("StartSPAKE2Client 5: %v", sErr)
+	}
+	_, _, wantConf5, bErr := mgr.BeginPinSPAKE2(ekm, clientFP, hostFP, nonce, msgA5)
+	if bErr != nil {
+		t.Fatalf("BeginPinSPAKE2 5: %v", bErr)
+	}
+	if _, fErr := mgr.FinishPinSPAKE2(make([]byte, 32), wantConf5, "Bad", clientFP); fErr == nil {
+		t.Fatalf("expected failure on 5th wrong SPAKE2 finish attempt")
+	}
+	if mgr.HasActiveSession() {
+		t.Fatalf("expected pairing session invalidated after 5 failed attempts")
+	}
+
+	// Start fresh session and consume via SPAKE2 PIN once.
+	stPin, err := mgr.Start(PairingStartOptions{
+		HostName:        "DevBox",
+		ServerAddr:      "127.0.0.1:34880",
+		Room:            "room-xyz",
+		Token:           "super-secret-room-token",
+		HostFingerprint: hostFP,
+		TTL:             time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Start SPAKE2 PIN: %v", err)
+	}
+	cState, pA, err := StartSPAKE2Client(stPin.PinCode, ekm, clientFP, hostFP, nonce)
+	if err != nil {
+		t.Fatalf("StartSPAKE2Client valid: %v", err)
+	}
+	pB, hostConf, wantClientConf, err := mgr.BeginPinSPAKE2(ekm, clientFP, hostFP, nonce, pA)
+	if err != nil {
+		t.Fatalf("BeginPinSPAKE2 valid: %v", err)
+	}
+	// Wrong EKM (MitM channel) must fail HostConfirm verification on the client side!
+	ekmOther := make([]byte, 32)
+	_, _ = rand.Read(ekmOther)
+	mitmState, _, err := StartSPAKE2Client(stPin.PinCode, ekmOther, clientFP, hostFP, nonce)
+	if err != nil {
+		t.Fatalf("StartSPAKE2Client mitm: %v", err)
+	}
+	if _, mErr := mitmState.Finish(pB, hostConf); mErr == nil {
+		t.Fatalf("expected MitM wrong-EKM SPAKE2 finish to fail host confirmation")
+	}
+	clientConf, err := cState.Finish(pB, hostConf)
+	if err != nil {
+		t.Fatalf("SPAKE2 client Finish: %v", err)
+	}
+	if _, err := mgr.FinishPinSPAKE2(clientConf, wantClientConf, "SPAKE2 Tablet", clientFP); err != nil {
+		t.Fatalf("FinishPinSPAKE2: %v", err)
+	}
+	if mgr.HasActiveSession() {
+		t.Fatalf("expected PIN session consumed after valid SPAKE2 pairing")
+	}
+
+	// Start fresh session and consume via QR once.
+	st2, err := mgr.Start(PairingStartOptions{
+		HostName:        "DevBox",
+		ServerAddr:      "127.0.0.1:34880",
+		Room:            "room-xyz",
+		Token:           "super-secret-room-token",
+		HostFingerprint: hostFP,
+		TTL:             time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	parsed2, err := ParsePairURI(st2.URI)
+	if err != nil {
+		t.Fatalf("ParsePairURI 2: %v", err)
+	}
+	goodProof := ComputePairEnrollProof(parsed2.QRSecret, "client", ekm, clientFP, hostFP, nonce)
+	if _, vErr := mgr.VerifyAndConsumeEnroll("qr", ekm, clientFP, hostFP, nonce, goodProof, "OnePlus Pad"); vErr != nil {
+		t.Fatalf("expected valid QR enroll to succeed: %v", vErr)
+	}
+	// Replay/second scan must be rejected immediately.
+	if _, vErr := mgr.VerifyAndConsumeEnroll("qr", ekm, clientFP, hostFP, nonce, goodProof, "Attacker"); vErr == nil {
+		t.Fatalf("expected second use of consumed pairing session to fail")
+	}
+	snap := mgr.Status()
+	if !snap.Consumed || snap.Active || snap.PairedDeviceName != "OnePlus Pad" || snap.PairedFingerprint != clientFP {
+		t.Fatalf("unexpected consumed snapshot: %+v", snap)
+	}
+}
+
+func TestEndToEndQRPairingLANAndCrossRelayWithStrictMTLS(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Server uses its own global HMAC token, independent from room token!
+	srv, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "global-srv-hmac"})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "studio-pc",
+		HostName:            "Studio-PC",
+		Token:               "room-master-secret-abc",
+		ServerToken:         "global-srv-hmac",
+		TargetAddr:          echoAddr,
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		AutoPinClients:      false,
+		LanPairPort:         -2,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	// Wait for LAN listener to bind before starting pairing.
+	var lanPort int
+	for i := 0; i < 40; i++ {
+		if p := host.BoundLanPairPort(); p > 0 {
+			lanPort = p
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if lanPort == 0 {
+		t.Fatalf("expected ephemeral LAN pair port to bind")
+	}
+
+	// 1) Unpaired client must be rejected under StrictMTLS when pairing is off.
+	unpairedDir := t.TempDir()
+	if _, cErr := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "studio-pc",
+		Token:              "room-master-secret-abc",
+		ServerToken:        "global-srv-hmac",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        unpairedDir,
+		PunchTimeout:       400 * time.Millisecond,
+	}); cErr == nil {
+		t.Fatalf("expected unpaired client to be rejected under StrictMTLS")
+	}
+
+	// 2) Start QR + PIN pairing session and enroll Tablet 1 via QR over relay (without LAN).
+	pairSt, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	qrParsed, err := ParsePairURI(pairSt.URI)
+	if err != nil {
+		t.Fatalf("ParsePairURI: %v", err)
+	}
+	// Strip LAN addresses from QR URI to verify pure cross-internet server relay QR path!
+	crossNetQR := BuildPairURI(PairingStartOptions{
+		HostName:        qrParsed.HostName,
+		ServerAddr:      srv.Addr().String(),
+		Room:            qrParsed.Room,
+		ServerToken:     qrParsed.ServerToken,
+		HostFingerprint: qrParsed.HostFingerprint,
+	}, qrParsed.QRSecret)
+
+	tab1Dir := t.TempDir()
+	res1, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      tab1Dir,
+		DeviceName:       "Xiaomi Pad 6S Pro",
+		QRURI:            crossNetQR,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(QR cross-net): %v", err)
+	}
+	if res1.Room != "studio-pc" || res1.Token != "room-master-secret-abc" ||
+		res1.ServerToken != "global-srv-hmac" || res1.HostFingerprint != host.Fingerprint() {
+		t.Fatalf("unexpected QR pair result: %+v", res1)
+	}
+
+	// Connect immediately using paired credentials.
+	cli1, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               res1.Room,
+		Token:              res1.Token,
+		ServerToken:        res1.ServerToken,
+		Mode:               ModeP2P,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        tab1Dir,
+		PeerFingerprint:    res1.HostFingerprint,
+		PunchTimeout:       time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartClient after QR pair failed: %v", err)
+	}
+	verifyProxyEcho(t, cli1.LocalPort())
+	_ = cli1.Close()
+
+	// 3) Start fresh pairing session and enroll Phone 2 via 6-digit PIN over LAN discovery.
+	pairSt2, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing 2: %v", err)
+	}
+	phone2Dir := t.TempDir()
+	res2, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      phone2Dir,
+		DeviceName:       "Find X8",
+		PinCode:          pairSt2.PinCode,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: lanPort,
+		Timeout:          6 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(LAN PIN): %v", err)
+	}
+	if res2.Room != "studio-pc" || res2.Token != "room-master-secret-abc" {
+		t.Fatalf("unexpected LAN PIN pair result: %+v", res2)
+	}
+
+	// 4) Start 3rd session and verify 6-digit PIN works over server directory even when LAN discovery is disabled!
+	pairSt3, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing 3: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond) // allow MsgPairRegister to reach local mock server
+	tab3Dir := t.TempDir()
+	res3, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      tab3Dir,
+		DeviceName:       "Remote Tab 3",
+		PinCode:          pairSt3.PinCode,
+		ServerAddr:       srv.Addr().String(),
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(Server PIN): %v", err)
+	}
+	if res3.HostName != "Studio-PC" || res3.Room != "studio-pc" || res3.Token != "room-master-secret-abc" {
+		t.Fatalf("unexpected Server PIN pair result: %+v", res3)
+	}
+
+	// Verify metadata saved in authorized_clients.json
+	authList := BuildAuthorizedClientList(ServiceConfig{StateDir: hostDir})
+	if len(authList) != 3 {
+		t.Fatalf("expected 3 paired devices in allowlist, got %d: %+v", len(authList), authList)
+	}
+
+	// Unpairing Phone 2 rejects future connections immediately.
+	host.trusted.Unpin(res2.LocalFP)
+	if host.trusted.IsAllowed(res2.LocalFP) {
+		t.Fatalf("expected unpaired Phone 2 to be disallowed")
+	}
+
+	// 5) Guessing wrong PIN 5 times via LAN discovery locks out and invalidates the pairing code.
+	pairSt4, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing 4: %v", err)
+	}
+	wrongPin := "X9W8V7U6T5"
+	if pairSt4.PinCode == wrongPin {
+		wrongPin = "M2N3P4Q5R6"
+	}
+	attackerDir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		_, _ = PairHost(ctx, PairHostRequest{
+			IdentityDir:      attackerDir,
+			DeviceName:       "Attacker",
+			PinCode:          wrongPin,
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: lanPort,
+			Timeout:          250 * time.Millisecond,
+		})
+		if !host.pairing.HasActiveSession() {
+			break
+		}
+	}
+	if host.pairing.HasActiveSession() {
+		t.Fatalf("expected pairing session to auto-invalidate after repeated wrong PIN attempts: %+v", host.PairingStatus())
+	}
+}
+
+func TestCompactPairURIV2AndLegacyV1Compatibility(t *testing.T) {
+	fp := strings.Repeat("A", 64)
+	secret := "0123456789abcdef0123456789abcdef"
+	compact := BuildPairURI(PairingStartOptions{
+		HostName:        "我的超长中文电脑名DESKTOP-XYZ",
+		ServerAddr:      "203.0.113.10:34880",
+		Room:            "win-pc",
+		ServerToken:     "srv-hmac-tok-1234",
+		HostFingerprint: fp,
+		LocalAddrs:      []string{"172.18.0.1:52341", "192.168.1.8:52341", "10.0.0.2:52341", "198.18.0.5:52341"},
+	}, secret)
+
+	if len(compact) > 170 {
+		t.Fatalf("expected compact QR URI <= 170 chars, got len=%d (%s)", len(compact), compact)
+	}
+	if strings.Contains(compact, "%3A") || strings.Contains(compact, "%2C") {
+		t.Fatalf("expected unescaped delimiters in compact QR URI: %s", compact)
+	}
+
+	parsed, err := ParsePairURI(compact)
+	if err != nil {
+		t.Fatalf("ParsePairURI(v2): %v", err)
+	}
+	if parsed.Version != 2 || parsed.Room != "win-pc" || parsed.HostFingerprint != fp || parsed.QRSecret != secret ||
+		parsed.ServerAddr != "203.0.113.10:34880" || parsed.ServerToken != "srv-hmac-tok-1234" {
+		t.Fatalf("unexpected parsed v2 URI: %+v", parsed)
+	}
+	if len(parsed.LocalAddrs) != 3 || parsed.LocalAddrs[0] != "192.168.1.8:52341" {
+		t.Fatalf("expected prioritized local addrs starting with 192.168.1.8:52341, got %v", parsed.LocalAddrs)
+	}
+
+	legacy := "ldq://pair?v=1&s=203.0.113.10%3A34880&r=lab-pc&hfp=" + fp + "&ps=" + secret + "&n=Studio&lan=192.168.1.8%3A52341%2C10.0.0.2%3A52341&st=tok"
+	compacted := CompactPairURI(legacy)
+	if len(compacted) >= len(legacy) {
+		t.Fatalf("expected CompactPairURI to shrink legacy URI: old=%d new=%d", len(legacy), len(compacted))
+	}
+	legacyParsed, err := ParsePairURI(legacy)
+	if err != nil || legacyParsed.HostFingerprint != fp || legacyParsed.QRSecret != secret || len(legacyParsed.LocalAddrs) != 2 {
+		t.Fatalf("legacy ParsePairURI regression: %+v err=%v", legacyParsed, err)
+	}
+	compactedParsed, err := ParsePairURI(compacted)
+	if err != nil || compactedParsed.HostFingerprint != fp || compactedParsed.QRSecret != secret || compactedParsed.Room != "lab-pc" {
+		t.Fatalf("compacted ParsePairURI mismatch: %+v err=%v", compactedParsed, err)
+	}
+}
+
+func TestDualStackIPv6PairURIAndCompactEncoding(t *testing.T) {
+	fp := strings.Repeat("F", 64)
+	secret := "fedcba9876543210fedcba9876543210"
+	uri := BuildPairURI(PairingStartOptions{
+		HostName:        "Workstation-V6",
+		ServerAddr:      "203.0.113.10:34880,[2001:db8:5678::1]:34880",
+		Room:            "v6-room",
+		ServerToken:     "srv-dual-tok",
+		HostFingerprint: fp,
+		LocalAddrs: []string{
+			"192.168.1.20:51234",
+			"[2001:db8:abcd::20]:51234",
+		},
+	}, secret)
+
+	parsed, err := ParsePairURI(uri)
+	if err != nil {
+		t.Fatalf("ParsePairURI dualstack: %v (uri=%s)", err, uri)
+	}
+	if parsed.Room != "v6-room" || parsed.HostFingerprint != fp || parsed.QRSecret != secret {
+		t.Fatalf("unexpected parsed fields: %+v", parsed)
+	}
+	if len(parsed.ServerAddrs) != 2 ||
+		parsed.ServerAddrs[0] != "203.0.113.10:34880" ||
+		parsed.ServerAddrs[1] != "[2001:db8:5678::1]:34880" {
+		t.Fatalf("expected both v4 and v6 server addrs, got %+v", parsed.ServerAddrs)
+	}
+	if len(parsed.LocalAddrs) != 2 || parsed.LocalAddrs[1] != "[2001:db8:abcd::20]:51234" {
+		t.Fatalf("expected IPv6 LAN addr preserved, got %+v", parsed.LocalAddrs)
+	}
+	if !strings.Contains(parsed.ServerAddr, "[2001:db8:5678::1]:34880") {
+		t.Fatalf("expected merged ServerAddr string to include IPv6, got %q", parsed.ServerAddr)
+	}
+}
+
+func TestPinPairingSPAKE2EndToEndBlocksMitMAndLegacyDowngrade(t *testing.T) {
+	day1 := time.Date(2026, 5, 10, 23, 55, 0, 0, time.UTC)
+	day2 := time.Date(2026, 5, 11, 0, 5, 0, 0, time.UTC)
+	if PairLookupKeyAt("K7M3P-9WQ2R", day1) == PairLookupKeyAt("K7M3P9WQ2R", day2) {
+		t.Fatalf("expected Argon2id daily PairLookupKey to rotate across UTC days")
+	}
+	lanK1 := LanPairKeyHexAt("K7M3P-9WQ2R", day1)
+	lanK2 := LanPairKeyHexAt("K7M3P9WQ2R", day2)
+	if lanK1 == "" || lanK1 == lanK2 {
+		t.Fatalf("expected non-empty distinct daily LAN keys: k1=%q k2=%q", lanK1, lanK2)
+	}
+	nonce := NewNonceHex()
+	probeSig := ComputeLanPairProbeWithKey(lanK1, nonce)
+	if !VerifyLanPairProbeWithKey(lanK1, nonce, probeSig) || VerifyLanPairProbeWithKey(lanK2, nonce, probeSig) {
+		t.Fatalf("expected VerifyLanPairProbeWithKey to accept matching daily key and reject other day")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "spake2-srv-hmac"})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Intentionally leave StrictMTLS=false and AutoPinClients=false to verify dynamic allowlist lockdown
+	// activates automatically once a client has paired.
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		HostName:            "SPAKE2-Host",
+		ServerAddr:          srv.Addr().String(),
+		Room:                "spake2-room",
+		Token:               "spake2-room-secret",
+		ServerToken:         "spake2-srv-hmac",
+		TargetAddr:          echoLn.Addr().String(),
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		UseUPnP:             false,
+		StateDir:            hostDir,
+		StrictMTLS:          false,
+		AutoPinClients:      false,
+		LanPairPort:         -2,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	st, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+
+	// 1) Downgrade attempt (legacy 1-RTT authKind="pin" without SPAKE2) must be rejected.
+	legacyDir := t.TempDir()
+	legacyID, err := LoadOrCreateIdentity(filepath.Join(legacyDir, "client_identity.json"), "legacy-client")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity(legacy): %v", err)
+	}
+	ds, err := newDualStackTransport("127.0.0.1", true, false)
+	if err != nil {
+		t.Fatalf("newDualStackTransport: %v", err)
+	}
+	defer ds.close()
+
+	hostQUICAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: host.LocalPort()}
+	dCtx, dCancel := context.WithTimeout(ctx, 3*time.Second)
+	qConn, _, err := ds.dial(dCtx, hostQUICAddr, clientMutualTLSConfig(legacyID, "", nil), defaultQUICConfig())
+	dCancel()
+	if err != nil {
+		t.Fatalf("dial host for legacy downgrade test: %v", err)
+	}
+	pairStream, err := qConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+	_, _ = pairStream.Write([]byte{streamTypePairEnroll})
+	_ = writePairFrame(pairStream, PairEnrollRequest{
+		AuthKind:    "pin",
+		DeviceName:  "LegacyClient",
+		ClientFP:    legacyID.Fingerprint,
+		ClientNonce: NewNonceHex(),
+		ProofHex:    hex.EncodeToString(make([]byte, 32)),
+	})
+	var legacyResp PairEnrollResponse
+	_ = pairStream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if rErr := readPairFrame(pairStream, &legacyResp); rErr != nil || legacyResp.OK {
+		t.Fatalf("expected legacy 1-RTT pin response rejection, got err=%v resp=%+v", rErr, legacyResp)
+	}
+	_ = pairStream.Close()
+	_ = qConn.CloseWithError(0, "done")
+
+	// 2) Aborted SPAKE2 Round-2 probe (sending msgA then disconnecting before Finish) counts as failure.
+	qConn2, _, err := ds.dial(ctx, hostQUICAddr, clientMutualTLSConfig(legacyID, "", nil), defaultQUICConfig())
+	if err != nil {
+		t.Fatalf("dial host for abort probe: %v", err)
+	}
+	abortStream, err := qConn2.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync abort: %v", err)
+	}
+	_, _ = abortStream.Write([]byte{streamTypePairEnroll})
+	tlsState2 := qConn2.ConnectionState().TLS
+	ekm2, err := tlsState2.ExportKeyingMaterial(tlsExporterLabelPair, nil, 32)
+	if err != nil {
+		t.Fatalf("EKM 2: %v", err)
+	}
+	n2 := NewNonceHex()
+	_, msgA2, err := StartSPAKE2Client(st.PinCode, ekm2, legacyID.Fingerprint, host.identity.Fingerprint, n2)
+	if err != nil {
+		t.Fatalf("StartSPAKE2Client abort: %v", err)
+	}
+	_ = writePairFrame(abortStream, PairEnrollRequest{
+		AuthKind:    "pin",
+		Protocol:    pairProtocolSPAKE2,
+		DeviceName:  "AbortProbe",
+		ClientFP:    legacyID.Fingerprint,
+		ClientNonce: n2,
+		PakeMsgAHex: hex.EncodeToString(msgA2),
+	})
+	var chal PairEnrollChallenge
+	_ = abortStream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if rErr := readPairFrame(abortStream, &chal); rErr != nil || !chal.OK {
+		t.Fatalf("expected SPAKE2 challenge ok, got err=%v chal=%+v", rErr, chal)
+	}
+	_ = abortStream.Close()
+	_ = qConn2.CloseWithError(0, "abort")
+	time.Sleep(80 * time.Millisecond)
+	if statusAfterAbort := host.PairingStatus(); statusAfterAbort.FailedAttempts < 1 {
+		t.Fatalf("expected aborted SPAKE2 finish to record failed attempt, got %+v", statusAfterAbort)
+	}
+
+	// 3) Full 2-RTT SPAKE2 pairing with legitimate client succeeds over LAN discovery.
+	goodDir := t.TempDir()
+	res, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      goodDir,
+		DeviceName:       "Legit Tablet",
+		PinCode:          st.PinCode,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: host.BoundLanPairPort(),
+		Timeout:          6 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost SPAKE2 PIN: %v", err)
+	}
+	if res.Token != "spake2-room-secret" || !host.trusted.IsAllowed(res.LocalFP) {
+		t.Fatalf("unexpected PairHost result or unpinned FP: %+v", res)
+	}
+
+	// 4) Dynamic strict allowlist must now reject an un-paired stranger even when it knows the room Token!
+	if !host.isStrictAllowlistActive() {
+		t.Fatalf("expected dynamic strict allowlist active after pairing when AutoPinClients=false")
+	}
+	strangerDir := t.TempDir()
+	_, strangerErr := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "spake2-room",
+		Token:              "spake2-room-secret",
+		ServerToken:        "spake2-srv-hmac",
+		Mode:               ModeRelay,
+		AllowRelayFallback: false,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        strangerDir,
+		PunchTimeout:       400 * time.Millisecond,
+	})
+	if strangerErr == nil {
+		t.Fatalf("expected un-paired stranger with room token to be rejected by dynamic strict allowlist")
+	}
+}
+
+func TestBuildAndParsePairURI_DistinctPerServerTokens(t *testing.T) {
+	fp := strings.Repeat("A1B2C3D4", 8)
+	secret := strings.Repeat("deadbeef", 4)
+
+	cases := []struct {
+		name   string
+		relays []RelayServerEntry
+	}{
+		{
+			name: "two distinct secrets",
+			relays: []RelayServerEntry{
+				{Addr: "relay1.example.com:34880", Token: "srv1-secret"},
+				{Addr: "[2001:db8::1]:34881", Token: "srv2-secret"},
+			},
+		},
+		{
+			name: "first authed second open",
+			relays: []RelayServerEntry{
+				{Addr: "relay1.example.com:34880", Token: "srv1-secret"},
+				{Addr: "relay2.example.com:34880", Token: ""},
+			},
+		},
+		{
+			name: "first open second authed",
+			relays: []RelayServerEntry{
+				{Addr: "relay1.example.com:34880", Token: ""},
+				{Addr: "relay2.example.com:34880", Token: "srv2-secret"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := BuildPairURI(PairingStartOptions{
+				HostName:        "MY-PC",
+				RelayServers:    tc.relays,
+				Room:            "room-pair",
+				Token:           "room-secret-should-not-leak",
+				HostFingerprint: fp,
+			}, secret)
+			parsed, err := ParsePairURI(uri)
+			if err != nil {
+				t.Fatalf("ParsePairURI(%q): %v", uri, err)
+			}
+			if len(parsed.RelayServers) != 2 {
+				t.Fatalf("expected 2 RelayServers, got %+v", parsed.RelayServers)
+			}
+			for i := range tc.relays {
+				if parsed.RelayServers[i].Addr != tc.relays[i].Addr || parsed.RelayServers[i].Token != tc.relays[i].Token {
+					t.Fatalf("slot %d mismatch: want %+v, got %+v (uri=%s)", i, tc.relays[i], parsed.RelayServers[i], uri)
+				}
+			}
+		})
+	}
+}
+
+func TestPairingPreservesRelayServerNames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv1, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "tok-1"})
+	if err != nil {
+		t.Fatalf("StartServer(1): %v", err)
+	}
+	defer srv1.Close()
+	go func() { _ = srv1.Run(ctx) }()
+
+	srv2, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "tok-2", DisableRelay: true})
+	if err != nil {
+		t.Fatalf("StartServer(2): %v", err)
+	}
+	defer srv2.Close()
+	go func() { _ = srv2.Run(ctx) }()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	hostRelays := []RelayServerEntry{
+		{Name: "腾讯云广州", Addr: srv1.Addr().String(), Token: "tok-1"},
+		{Name: "LDQ免费P2P节点-1", Addr: srv2.Addr().String(), Token: "tok-2"},
+	}
+	host, err := StartHost(HostConfig{
+		RelayServers:        hostRelays,
+		Room:                "named-pair-room",
+		HostName:            "Named-PC",
+		Token:               "room-secret-named",
+		TargetAddr:          echoAddr,
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            t.TempDir(),
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	pairSt, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	res, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "Pad",
+		PinCode:          pairSt.PinCode,
+		ServerAddr:       srv1.Addr().String(),
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost: %v", err)
+	}
+	if len(res.RelayServers) != 2 {
+		t.Fatalf("expected 2 relay servers, got %+v", res.RelayServers)
+	}
+	if res.RelayServers[0].Name != "腾讯云广州" || res.RelayServers[0].Addr != srv1.Addr().String() {
+		t.Fatalf("expected relay 0 name '腾讯云广州', got %+v", res.RelayServers[0])
+	}
+	if res.RelayServers[1].Name != "LDQ免费P2P节点-1" || res.RelayServers[1].Addr != srv2.Addr().String() {
+		t.Fatalf("expected relay 1 name 'LDQ免费P2P节点-1', got %+v", res.RelayServers[1])
+	}
+}

@@ -1,0 +1,2206 @@
+package com.ldq.rdp.ui.home
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import android.util.Log
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.freerdp.freerdpcore.services.LibFreeRDP
+import com.ldq.rdp.BuildConfig
+import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.input.RdpAccessibilityService
+import com.ldq.rdp.update.AndroidUpdateInfo
+import com.ldq.rdp.update.AppUpdateRepository
+import com.ldq.rdp.model.CodecMode
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.RelayPoolEntry
+import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TouchInputMode
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.expandRelayPoolIds
+import com.ldq.rdp.model.filterValidRelayPoolIds
+import com.ldq.rdp.model.matchRelayPoolIdsForProfile
+import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
+import com.ldq.rdp.tunnel.HostProbeStatus
+import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.ui.components.DeviceWallpaperThumbnail
+import com.ldq.rdp.ui.components.MinimalChip
+import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalSectionTitle
+import com.ldq.rdp.ui.components.MinimalSlider
+import com.ldq.rdp.ui.components.MinimalSwitchRow
+import com.ldq.rdp.ui.components.MinimalTag
+import com.ldq.rdp.ui.components.MinimalVectorIcon
+import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.WindowsOsBadge
+import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.session.RemoteSessionActivity
+import com.ldq.rdp.ui.theme.AccentOnWhite
+import com.ldq.rdp.ui.theme.AccentWhite
+import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.BorderStrong
+import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.StatusDanger
+import com.ldq.rdp.ui.theme.StatusSuccess
+import com.ldq.rdp.ui.theme.StatusWarning
+import com.ldq.rdp.ui.theme.SurfaceBase
+import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.TextMuted
+import com.ldq.rdp.ui.theme.TextPrimary
+import com.ldq.rdp.ui.theme.TextSecondary
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(modifier: Modifier = Modifier) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val repository = remember { ProfileRepository(context) }
+  val nativeResolution = remember(context) { DeviceDisplayResolver.detectLandscapeResolution(context) }
+  val resolutionPresets = remember(nativeResolution) {
+    DeviceDisplayResolver.buildResolutionPresets(nativeResolution.first, nativeResolution.second)
+  }
+
+  var relayPoolState by remember { mutableStateOf(repository.loadRelayPoolState()) }
+  var profiles by remember { mutableStateOf(repository.loadProfiles()) }
+  var accessibilityEnabled by remember {
+    mutableStateOf(RdpAccessibilityService.isServiceEnabled(context))
+  }
+  var multiControlEnabled by remember {
+    mutableStateOf(RdpAccessibilityService.isSamsungMultiControlEnabled(context))
+  }
+  var overlayEnabled by remember {
+    mutableStateOf(Settings.canDrawOverlays(context))
+  }
+  var editingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+  var detailProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+  var showAddDialog by remember { mutableStateOf(false) }
+  var showPairDialog by remember { mutableStateOf(false) }
+  var showSettingsScreen by remember { mutableStateOf(false) }
+  var startSettingsWithAddDraft by remember { mutableStateOf(false) }
+  var localFingerprint by remember { mutableStateOf("") }
+  var pairingSuccessMessage by remember { mutableStateOf<String?>(null) }
+  var hostStatuses by remember {
+    mutableStateOf(
+      repository.loadCachedHostStatuses(profiles.map { it.id }.toSet()),
+    )
+  }
+  var wallpapers by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
+  var wallpaperErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+  var probingHosts by remember { mutableStateOf(false) }
+  var manualRefreshing by remember { mutableStateOf(false) }
+  val wallpaperAttemptAt = remember { ConcurrentHashMap<String, Long>() }
+  val wallpaperAttemptHash = remember { ConcurrentHashMap<String, String>() }
+  val wallpaperSem = remember { Semaphore(2) }
+  val coroutineScope = rememberCoroutineScope()
+  val tunnelIdentityDir = remember(context) {
+    File(context.applicationContext.filesDir, "ldq-tunnel").absolutePath
+  }
+  val updateRepo = remember(context) { AppUpdateRepository(context) }
+  var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
+  var updateChecking by remember { mutableStateOf(false) }
+  var updateDownloading by remember { mutableStateOf(false) }
+  var updateProgressPct by remember { mutableStateOf(0) }
+  var updateDownloadedBytes by remember { mutableStateOf(0L) }
+  var updateTotalBytes by remember { mutableStateOf(0L) }
+  var updateError by remember { mutableStateOf<String?>(null) }
+  var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+  var canInstallApks by remember {
+    mutableStateOf(AppUpdateRepository.canRequestPackageInstalls(context))
+  }
+  var updateMirrorPrefix by remember { mutableStateOf(updateRepo.loadMirrorPrefix()) }
+  var freeP2PSyncing by remember { mutableStateOf(false) }
+  var freeP2PSyncStatus by remember { mutableStateOf<String?>(null) }
+  var freeP2PSyncIsError by remember { mutableStateOf(false) }
+
+  val hasActiveSession by RemoteSessionCoordinator.hasActiveSession.collectAsStateWithLifecycle()
+  val activeSessionProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
+  val isFloatingMode by RemoteSessionCoordinator.isFloatingMode.collectAsStateWithLifecycle()
+
+  fun decodeBitmapOrNull(bytes: ByteArray?): ImageBitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    return runCatching {
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    }.getOrNull()
+  }
+
+  suspend fun reloadCachedWallpapers(list: List<ConnectionProfile>) {
+    val validIds = list.map { it.id }.toSet()
+    val loaded = withContext(Dispatchers.IO) {
+      buildMap {
+        list.forEach { p ->
+          val raw = repository.loadWallpaperBytes(p.id)
+          val bmp = decodeBitmapOrNull(raw)
+          if (bmp != null) put(p.id, bmp)
+        }
+      }
+    }
+    wallpapers = buildMap {
+      putAll(wallpapers.filterKeys { it in validIds })
+      putAll(loaded)
+    }
+  }
+
+  fun triggerProbeAndWallpaperSync(
+    targetProfiles: List<ConnectionProfile>,
+    forceImmediate: Boolean = false,
+    userPullRefresh: Boolean = false,
+  ) {
+    if (targetProfiles.isEmpty()) {
+      hostStatuses = emptyMap()
+      coroutineScope.launch(Dispatchers.IO) { repository.saveCachedHostStatuses(emptyMap()) }
+      if (userPullRefresh) manualRefreshing = false
+      return
+    }
+    if (probingHosts && !forceImmediate && !userPullRefresh) return
+    coroutineScope.launch {
+      if (userPullRefresh) manualRefreshing = true
+      probingHosts = true
+      val snapshotMap = try {
+        withContext(Dispatchers.IO) {
+          TunnelClientManager().probeHosts(targetProfiles, tunnelIdentityDir).getOrElse { emptyMap() }
+        }
+      } finally {
+        probingHosts = false
+        if (userPullRefresh) manualRefreshing = false
+      }
+      if (snapshotMap.isNotEmpty()) {
+        val validIds = targetProfiles.map { it.id }.toSet()
+        val nextStatuses = (hostStatuses + snapshotMap).filterKeys { it in validIds }
+        hostStatuses = nextStatuses
+        withContext(Dispatchers.IO) {
+          repository.saveCachedHostStatuses(nextStatuses)
+        }
+      }
+
+      // Background wallpaper sync for online paired hosts (including paired DIRECT_TCP hosts)
+      // missing a valid thumbnail on disk or reporting a new wallpaper hash.
+      val nowMs = System.currentTimeMillis()
+      val syncTasks = targetProfiles.mapNotNull { p ->
+        val st = snapshotMap[p.id] ?: return@mapNotNull null
+        val activeNow = hasActiveSession && activeSessionProfile?.id == p.id
+        if (!st.online || activeNow) return@mapNotNull null
+        if (p.tunnelToken.isBlank() || (p.transportMode == TransportMode.RELAY_ONLY && !p.hasConfiguredRelayServer())) return@mapNotNull null
+        val thumbFile = repository.wallpaperFile(p.id)
+        val hasReadableThumb = thumbFile.exists() && thumbFile.length() > 0L &&
+          (wallpapers[p.id] != null || decodeBitmapOrNull(repository.loadWallpaperBytes(p.id)) != null)
+        val hashMismatch = st.wallpaperHash.isNotBlank() && st.wallpaperHash != p.wallpaperHash
+        if (hasReadableThumb && !hashMismatch) return@mapNotNull null
+        val lastTry = wallpaperAttemptAt[p.id] ?: 0L
+        val lastHash = wallpaperAttemptHash[p.id].orEmpty()
+        val hashChangedSinceTry = st.wallpaperHash.isNotBlank() && st.wallpaperHash != lastHash
+        if (!forceImmediate && !hashChangedSinceTry && nowMs - lastTry < 90_000L) return@mapNotNull null
+        wallpaperAttemptAt[p.id] = nowMs
+        wallpaperAttemptHash[p.id] = st.wallpaperHash
+        val knownHash = if (hasReadableThumb) p.wallpaperHash else ""
+        p to knownHash
+      }
+
+      syncTasks.forEach { (p, knownHash) ->
+        launch(Dispatchers.IO) {
+          wallpaperSem.withPermit {
+            val resAttempt = TunnelClientManager().fetchWallpaper(p, tunnelIdentityDir, knownHash)
+            val res = resAttempt.getOrNull()
+            if (res == null) {
+              val errMsg = resAttempt.exceptionOrNull()?.message.orEmpty().ifBlank { "壁纸同步超时或鉴权失败" }
+              Log.w("LdqWallpaper", "fetchWallpaper failed name=${p.name} room=${p.tunnelRoom} mode=${p.transportMode}: $errMsg")
+              // Allow quicker recovery (~20s auto or immediate on manual refresh) on transient timeout/error.
+              wallpaperAttemptHash.remove(p.id)
+              wallpaperAttemptAt[p.id] = System.currentTimeMillis() - 70_000L
+              withContext(Dispatchers.Main) {
+                wallpaperErrors = wallpaperErrors + (p.id to errMsg)
+              }
+              return@withPermit
+            }
+            if (res.unchanged) {
+              withContext(Dispatchers.Main) {
+                wallpaperErrors = wallpaperErrors - p.id
+              }
+              if (res.hash.isNotBlank() && res.hash != p.wallpaperHash) {
+                repository.updateWallpaperHash(p.id, res.hash)
+                withContext(Dispatchers.Main) {
+                  profiles = profiles.map { if (it.id == p.id) it.copy(wallpaperHash = res.hash) else it }
+                }
+              }
+            } else if (res.jpegBytes.isNotEmpty()) {
+              if (repository.saveWallpaperBytes(p.id, res.hash, res.jpegBytes)) {
+                val bmp = decodeBitmapOrNull(res.jpegBytes)
+                withContext(Dispatchers.Main) {
+                  wallpaperErrors = wallpaperErrors - p.id
+                  if (bmp != null) {
+                    wallpapers = wallpapers + (p.id to bmp)
+                  }
+                  if (res.hash.isNotBlank()) {
+                    profiles = profiles.map { if (it.id == p.id) it.copy(wallpaperHash = res.hash) else it }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    val fp = withContext(Dispatchers.IO) {
+      TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
+    }
+    localFingerprint = fp
+  }
+
+  fun performUpdateCheck(manual: Boolean) {
+    if (updateChecking || updateDownloading) return
+    updateChecking = true
+    if (manual) updateError = null
+    coroutineScope.launch {
+      updateRepo.checkForUpdate().onSuccess { info ->
+        updateInfo = info
+        updateError = null
+      }.onFailure { err ->
+        if (manual) {
+          updateError = err.message ?: "检查更新失败"
+        }
+      }
+      updateChecking = false
+    }
+  }
+
+  fun performSyncFreeP2PNodes() {
+    if (freeP2PSyncing) return
+    freeP2PSyncing = true
+    freeP2PSyncStatus = null
+    freeP2PSyncIsError = false
+    coroutineScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        repository.syncFreeP2PNodes(mirrorPrefix = updateMirrorPrefix)
+      }
+      res.onSuccess { outcome ->
+        relayPoolState = outcome.poolState
+        profiles = outcome.profiles
+        freeP2PSyncIsError = false
+        freeP2PSyncStatus = outcome.message
+        if (outcome.profilesChanged) {
+          triggerProbeAndWallpaperSync(outcome.profiles, forceImmediate = true)
+        }
+      }.onFailure { err ->
+        freeP2PSyncIsError = true
+        freeP2PSyncStatus = "同步失败：${err.message ?: "请检查网络或云端节点地址"}"
+      }
+      freeP2PSyncing = false
+    }
+  }
+
+  fun performDownloadOrInstallUpdate() {
+    val info = updateInfo ?: return
+    val existing = downloadedApkFile
+    if (existing != null && existing.exists()) {
+      if (!AppUpdateRepository.canRequestPackageInstalls(context)) {
+        AppUpdateRepository.launchInstallPermissionSettings(context)
+        return
+      }
+      AppUpdateRepository.launchApkInstaller(context, existing).onFailure { err ->
+        updateError = "启动安装器失败：${err.message ?: err}"
+      }
+      return
+    }
+    if (updateDownloading || !info.hasUpdate) return
+    updateDownloading = true
+    updateError = null
+    updateProgressPct = 0
+    updateDownloadedBytes = 0L
+    updateTotalBytes = info.apk?.size ?: 0L
+    coroutineScope.launch {
+      updateRepo.downloadAndVerifyApk(info) { pct, dl, tot ->
+        updateProgressPct = pct
+        updateDownloadedBytes = dl
+        updateTotalBytes = tot
+      }.onSuccess { apkFile ->
+        downloadedApkFile = apkFile
+        updateDownloading = false
+        canInstallApks = AppUpdateRepository.canRequestPackageInstalls(context)
+        if (!canInstallApks) {
+          updateError = "已下载并通过校验，请点击「授权安装应用」允许安装更新"
+        } else {
+          AppUpdateRepository.launchApkInstaller(context, apkFile).onFailure { err ->
+            updateError = "启动安装器失败：${err.message ?: err}"
+          }
+        }
+      }.onFailure { err ->
+        updateDownloading = false
+        updateError = err.message ?: "下载更新失败"
+      }
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    if (updateRepo.shouldAutoCheck()) {
+      performUpdateCheck(manual = false)
+    }
+  }
+
+  LaunchedEffect(profiles.map { "${it.id}:${it.wallpaperHash}" }) {
+    reloadCachedWallpapers(profiles)
+  }
+
+  LaunchedEffect(profiles.map { "${it.id}:${it.transportMode}:${it.host}:${it.port}:${it.tunnelServer}:${it.relayServers}:${it.tunnelRoom}" }) {
+    while (true) {
+      triggerProbeAndWallpaperSync(profiles, forceImmediate = false)
+      delay(15_000L)
+    }
+  }
+
+  LaunchedEffect(pairingSuccessMessage) {
+    if (!pairingSuccessMessage.isNullOrBlank()) {
+      delay(6_000L)
+      pairingSuccessMessage = null
+    }
+  }
+
+  val engineWarning = remember {
+    if (LibFreeRDP.isAvailable()) {
+      null
+    } else {
+      "FreeRDP 内核未加载: ${LibFreeRDP.getLoadError() ?: "未知错误"}"
+    }
+  }
+
+  fun startStandbyFor(targetProfiles: List<ConnectionProfile>) {
+    ExtendStandbyCoordinator.syncForegroundStandby(context, targetProfiles) { invite ->
+      ExtendStandbyCoordinator.stop()
+      context.startActivity(RemoteSessionActivity.createExtendIntent(context, invite))
+    }
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        accessibilityEnabled = RdpAccessibilityService.isServiceEnabled(context)
+        multiControlEnabled = RdpAccessibilityService.isSamsungMultiControlEnabled(context)
+        overlayEnabled = Settings.canDrawOverlays(context)
+        canInstallApks = AppUpdateRepository.canRequestPackageInstalls(context)
+        relayPoolState = repository.loadRelayPoolState()
+        val reloaded = repository.loadProfiles()
+        profiles = reloaded
+        coroutineScope.launch { reloadCachedWallpapers(reloaded) }
+        triggerProbeAndWallpaperSync(reloaded, forceImmediate = true)
+        startStandbyFor(reloaded)
+      } else if (event == Lifecycle.Event.ON_PAUSE) {
+        ExtendStandbyCoordinator.stop()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      ExtendStandbyCoordinator.stop()
+    }
+  }
+
+  LaunchedEffect(profiles) {
+    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+      startStandbyFor(profiles)
+    }
+  }
+
+  val permissionsNeedAttention = !accessibilityEnabled || !overlayEnabled || multiControlEnabled
+
+  if (showSettingsScreen) {
+    SettingsScreen(
+      relayPool = relayPoolState.entries,
+      profiles = profiles,
+      accessibilityEnabled = accessibilityEnabled,
+      multiControlEnabled = multiControlEnabled,
+      overlayEnabled = overlayEnabled,
+      localFingerprint = localFingerprint,
+      startWithAddRelayDraft = startSettingsWithAddDraft,
+      updateInfo = updateInfo,
+      updateChecking = updateChecking,
+      updateDownloading = updateDownloading,
+      updateProgressPct = updateProgressPct,
+      updateDownloadedBytes = updateDownloadedBytes,
+      updateTotalBytes = updateTotalBytes,
+      updateError = updateError,
+      hasDownloadedApk = downloadedApkFile?.exists() == true,
+      canInstallPackages = canInstallApks,
+      updateMirrorPrefix = updateMirrorPrefix,
+      freeP2PSyncing = freeP2PSyncing,
+      freeP2PSyncStatus = freeP2PSyncStatus,
+      freeP2PSyncIsError = freeP2PSyncIsError,
+      onSyncFreeP2PNodes = { performSyncFreeP2PNodes() },
+      onCheckUpdate = { performUpdateCheck(manual = true) },
+      onDownloadOrInstallUpdate = { performDownloadOrInstallUpdate() },
+      onOpenInstallPermissionSettings = {
+        AppUpdateRepository.launchInstallPermissionSettings(context)
+      },
+      onSaveUpdateMirror = { raw ->
+        updateRepo.saveMirrorPrefix(raw).onSuccess { saved ->
+          updateMirrorPrefix = saved
+        }
+      },
+      onSavePoolEntry = { entry ->
+        runCatching {
+          val (nextPool, nextProfiles) = repository.saveRelayPoolEntry(entry)
+          relayPoolState = nextPool
+          profiles = nextProfiles
+          startSettingsWithAddDraft = false
+          triggerProbeAndWallpaperSync(nextProfiles, forceImmediate = true)
+        }
+      },
+      onDeletePoolEntry = { id ->
+        runCatching {
+          val (nextPool, nextProfiles) = repository.deleteRelayPoolEntry(id)
+          relayPoolState = nextPool
+          profiles = nextProfiles
+          triggerProbeAndWallpaperSync(nextProfiles, forceImmediate = true)
+        }
+      },
+      onOpenAccessibilitySettings = {
+        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+      },
+      onOpenOverlaySettings = {
+        context.startActivity(
+          Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+          )
+        )
+      },
+      onManualAddHost = {
+        showSettingsScreen = false
+        startSettingsWithAddDraft = false
+        showAddDialog = true
+      },
+      onBack = {
+        showSettingsScreen = false
+        startSettingsWithAddDraft = false
+      },
+    )
+  } else {
+  BoxWithConstraints(
+    modifier = modifier
+      .fillMaxSize()
+      .background(AppBackground)
+      .safeDrawingPadding(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    val compactLayout = maxWidth < 540.dp
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .widthIn(max = 1040.dp)
+        .padding(
+          horizontal = if (compactLayout) 18.dp else 24.dp,
+          vertical = if (compactLayout) 16.dp else 20.dp,
+        ),
+      verticalArrangement = Arrangement.spacedBy(if (compactLayout) 14.dp else 16.dp),
+    ) {
+      HeaderBar(
+        warningSubtitle = engineWarning,
+        hasUpdateBadge = updateInfo?.hasUpdate == true,
+        onPairHost = { showPairDialog = true },
+        onOpenSettings = {
+          startSettingsWithAddDraft = false
+          showSettingsScreen = true
+        },
+      )
+
+      if (updateInfo?.hasUpdate == true) {
+        val updVer = updateInfo?.latestVersion.orEmpty()
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+              startSettingsWithAddDraft = false
+              showSettingsScreen = true
+            },
+          shape = RoundedCornerShape(10.dp),
+          color = StatusSuccess.copy(alpha = 0.08f),
+          border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.35f)),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 13.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              StatusDot(color = StatusSuccess)
+              Text(
+                text = "发现 Android 新版本 v$updVer · 可前往「设置」查看并更新",
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusSuccess,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Text(
+              text = "更新 →",
+              style = MaterialTheme.typography.labelMedium,
+              color = StatusSuccess,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      if (permissionsNeedAttention) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+              startSettingsWithAddDraft = false
+              showSettingsScreen = true
+            },
+          shape = RoundedCornerShape(10.dp),
+          color = StatusWarning.copy(alpha = 0.08f),
+          border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.35f)),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 13.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              StatusDot(color = StatusWarning)
+              Text(
+                text = if (multiControlEnabled) {
+                  "检测到三星「多重控制」冲突 · 请前往「设置」查看"
+                } else {
+                  "快捷键或悬浮小窗权限待开启 · 前往「设置」开启"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusWarning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Text(
+              text = "设置 →",
+              style = MaterialTheme.typography.labelMedium,
+              color = StatusWarning,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      if (!pairingSuccessMessage.isNullOrBlank()) {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(12.dp),
+          color = StatusSuccess.copy(alpha = 0.12f),
+          border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = pairingSuccessMessage.orEmpty(),
+              style = MaterialTheme.typography.bodySmall,
+              color = StatusSuccess,
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            TextButton(
+              onClick = { pairingSuccessMessage = null },
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            ) {
+              Text("知道了", style = MaterialTheme.typography.labelMedium, color = StatusSuccess, maxLines = 1, softWrap = false)
+            }
+          }
+        }
+      }
+
+      if (hasActiveSession && activeSessionProfile != null) {
+        ActiveSessionBanner(
+          profileName = activeSessionProfile?.name.orEmpty().ifBlank {
+            activeSessionProfile?.tunnelRoom.orEmpty()
+          },
+          isFloating = isFloatingMode,
+          onResume = {
+            context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+          },
+          onDisconnect = {
+            RemoteSessionCoordinator.disconnectAndClose(context)
+          },
+        )
+      }
+
+      PullToRefreshBox(
+        isRefreshing = manualRefreshing,
+        onRefresh = {
+          val reloaded = repository.loadProfiles()
+          profiles = reloaded
+          coroutineScope.launch { reloadCachedWallpapers(reloaded) }
+          triggerProbeAndWallpaperSync(reloaded, forceImmediate = true, userPullRefresh = true)
+        },
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth(),
+      ) {
+        val onlineOrPending = profiles.filter { p ->
+          val live = hasActiveSession && activeSessionProfile?.id == p.id
+          val st = hostStatuses[p.id]
+          val probed = (st?.probed == true) || live
+          val online = live || (st?.online == true)
+          !probed || online
+        }.sortedWith(
+          compareByDescending<ConnectionProfile> { hasActiveSession && activeSessionProfile?.id == it.id }
+            .thenByDescending { hostStatuses[it.id]?.online == true }
+        )
+        val offlineList = profiles.filter { p ->
+          val live = hasActiveSession && activeSessionProfile?.id == p.id
+          val st = hostStatuses[p.id]
+          !live && st?.probed == true && !st.online
+        }
+
+        LazyColumn(
+          modifier = Modifier.fillMaxSize(),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          if (profiles.isEmpty()) {
+            item(key = "empty-state") {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = SurfaceBase,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 36.dp, horizontal = 24.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = "暂无已配对设备",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary,
+                  )
+                  Text(
+                    text = "点击右上角「配对电脑」，扫码或输入配对码即可自动连接。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted,
+                  )
+                  Spacer(modifier = Modifier.height(4.dp))
+                  Button(
+                    onClick = { showPairDialog = true },
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = AccentWhite,
+                      contentColor = AccentOnWhite,
+                    ),
+                  ) {
+                    Text("立即配对电脑", fontWeight = FontWeight.SemiBold)
+                  }
+                }
+              }
+            }
+          } else {
+            if (onlineOrPending.isNotEmpty()) {
+              val onlineCount = onlineOrPending.count { p ->
+                (hasActiveSession && activeSessionProfile?.id == p.id) || (hostStatuses[p.id]?.online == true)
+              }
+              item(key = "hdr-online") {
+                Text(
+                  text = if (onlineCount > 0) "在线设备 $onlineCount" else "全部设备 ${onlineOrPending.size}",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = TextSecondary,
+                  modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
+                )
+              }
+              items(onlineOrPending, key = { it.id }) { profile ->
+                val isLive = hasActiveSession && activeSessionProfile?.id == profile.id
+                ProfileCard(
+                  profile = profile,
+                  isLiveSession = isLive,
+                  probeStatus = hostStatuses[profile.id],
+                  wallpaperBitmap = wallpapers[profile.id],
+                  compactThumb = compactLayout,
+                  onOpenDetail = { detailProfile = profile },
+                  onConnect = {
+                    context.startActivity(RemoteSessionActivity.createIntent(context, profile.id))
+                  },
+                )
+              }
+            }
+
+            if (offlineList.isNotEmpty()) {
+              item(key = "hdr-offline") {
+                Text(
+                  text = "离线设备 ${offlineList.size}",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = TextMuted,
+                  modifier = Modifier.padding(top = if (onlineOrPending.isNotEmpty()) 8.dp else 2.dp, bottom = 2.dp),
+                )
+              }
+              items(offlineList, key = { it.id }) { profile ->
+                ProfileCard(
+                  profile = profile,
+                  isLiveSession = false,
+                  probeStatus = hostStatuses[profile.id],
+                  wallpaperBitmap = wallpapers[profile.id],
+                  compactThumb = compactLayout,
+                  onOpenDetail = { detailProfile = profile },
+                  onConnect = {
+                    context.startActivity(RemoteSessionActivity.createIntent(context, profile.id))
+                  },
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  }
+
+  detailProfile?.let { currentDetail ->
+    val isLive = hasActiveSession && activeSessionProfile?.id == currentDetail.id
+    DeviceDetailDialog(
+      profile = currentDetail,
+      isLiveSession = isLive,
+      probeStatus = hostStatuses[currentDetail.id],
+      wallpaperBitmap = wallpapers[currentDetail.id],
+      wallpaperError = wallpaperErrors[currentDetail.id],
+      onDismiss = { detailProfile = null },
+      onConnect = {
+        detailProfile = null
+        if (isLive) {
+          context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+        } else {
+          context.startActivity(RemoteSessionActivity.createIntent(context, currentDetail.id))
+        }
+      },
+      onToggleProtocol = {
+        val nextProto = if (currentDetail.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+          SessionProtocol.RDP
+        } else {
+          SessionProtocol.DIRECT_STREAM
+        }
+        val updated = currentDetail.copy(sessionProtocol = nextProto)
+        val nextList = profiles.map { if (it.id == updated.id) updated else it }
+        profiles = nextList
+        repository.saveProfiles(nextList)
+        detailProfile = updated
+        if (nextProto == SessionProtocol.RDP && (updated.username.isBlank() || updated.password.isBlank())) {
+          detailProfile = null
+          editingProfile = updated
+        }
+      },
+      onEdit = {
+        detailProfile = null
+        editingProfile = currentDetail
+      },
+      onDelete = {
+        val nextList = profiles.filterNot { it.id == currentDetail.id }
+        val nextStatuses = hostStatuses - currentDetail.id
+        repository.deleteWallpaper(currentDetail.id)
+        repository.saveCachedHostStatuses(nextStatuses)
+        wallpapers = wallpapers - currentDetail.id
+        wallpaperErrors = wallpaperErrors - currentDetail.id
+        hostStatuses = nextStatuses
+        profiles = nextList
+        repository.saveProfiles(nextList)
+        detailProfile = null
+      },
+    )
+  }
+
+  if (showPairDialog) {
+    PairHostDialog(
+      relayPool = relayPoolState.entries,
+      defaultSelectedPoolIds = relayPoolState.defaultPairIds,
+      onDefaultSelectedIdsChange = { nextIds ->
+        relayPoolState = repository.saveDefaultPairRelayIds(nextIds)
+      },
+      onOpenPoolSettings = {
+        startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
+        showSettingsScreen = true
+      },
+      onDismiss = { showPairDialog = false },
+      onPaired = { result ->
+        val updated = repository.upsertPairedProfile(result)
+        relayPoolState = repository.loadRelayPoolState()
+        profiles = updated
+        showPairDialog = false
+        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { "Windows 主机" }}」，现在可直接点击「进入桌面」"
+        coroutineScope.launch { reloadCachedWallpapers(updated) }
+        triggerProbeAndWallpaperSync(updated, forceImmediate = true)
+      },
+      onOpenManualAdd = { showAddDialog = true },
+    )
+  }
+
+  if (showAddDialog) {
+    ProfileEditorDialog(
+      initial = ConnectionProfile(
+        name = "",
+        host = "",
+        width = nativeResolution.first,
+        height = nativeResolution.second,
+      ),
+      title = "添加 Windows 主机",
+      resolutionPresets = resolutionPresets,
+      relayPool = relayPoolState.entries,
+      defaultRelayIds = relayPoolState.defaultPairIds,
+      onOpenPoolSettings = {
+        startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
+        showSettingsScreen = true
+      },
+      onDismiss = { showAddDialog = false },
+      onSave = { saved ->
+        val updated = profiles + saved
+        profiles = updated
+        repository.saveProfiles(updated)
+        showAddDialog = false
+        triggerProbeAndWallpaperSync(updated, forceImmediate = true)
+      },
+    )
+  }
+
+  editingProfile?.let { current ->
+    ProfileEditorDialog(
+      initial = current,
+      title = "编辑主机配置",
+      resolutionPresets = resolutionPresets,
+      relayPool = relayPoolState.entries,
+      defaultRelayIds = relayPoolState.defaultPairIds,
+      onOpenPoolSettings = {
+        startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
+        showSettingsScreen = true
+      },
+      onDismiss = { editingProfile = null },
+      onSave = { saved ->
+        val endpointChanged = !saved.tunnelRoom.equals(current.tunnelRoom, ignoreCase = true) ||
+          (saved.peerCertFingerprint.isNotBlank() && current.peerCertFingerprint.isNotBlank() &&
+            !saved.peerCertFingerprint.equals(current.peerCertFingerprint, ignoreCase = true))
+        val cleanSaved = if (endpointChanged) saved.copy(wallpaperHash = "") else saved
+        if (endpointChanged) {
+          repository.deleteWallpaper(cleanSaved.id)
+          wallpapers = wallpapers - cleanSaved.id
+          wallpaperErrors = wallpaperErrors - cleanSaved.id
+          wallpaperAttemptHash.remove(cleanSaved.id)
+          wallpaperAttemptAt.remove(cleanSaved.id)
+        }
+        val updated = profiles.map { if (it.id == cleanSaved.id) cleanSaved else it }
+        profiles = updated
+        repository.saveProfiles(updated)
+        editingProfile = null
+        triggerProbeAndWallpaperSync(updated, forceImmediate = true)
+      },
+    )
+  }
+}
+
+@Composable
+private fun HeaderBar(
+  warningSubtitle: String?,
+  hasUpdateBadge: Boolean = false,
+  onPairHost: () -> Unit,
+  onOpenSettings: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(
+      modifier = Modifier.weight(1f).padding(end = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text = "LDQ远程",
+          style = MaterialTheme.typography.headlineMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = TextPrimary,
+        )
+        Text(
+          text = "v${BuildConfig.VERSION_NAME}",
+          style = MaterialTheme.typography.labelMedium,
+          color = TextMuted,
+          modifier = Modifier.padding(bottom = 3.dp),
+        )
+      }
+      if (!warningSubtitle.isNullOrBlank()) {
+        Text(
+          text = warningSubtitle,
+          style = MaterialTheme.typography.bodySmall,
+          color = StatusWarning,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      OutlinedButton(
+        onClick = onOpenSettings,
+        modifier = Modifier.height(38.dp),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, HairlineBorder),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (hasUpdateBadge) {
+            StatusDot(color = StatusSuccess)
+          }
+          Text(
+            text = "设置",
+            style = MaterialTheme.typography.labelLarge,
+            color = TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+
+      Button(
+        onClick = onPairHost,
+        modifier = Modifier.height(38.dp),
+        shape = RoundedCornerShape(10.dp),
+        colors = ButtonDefaults.buttonColors(
+          containerColor = AccentWhite,
+          contentColor = AccentOnWhite,
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+      ) {
+        Text(
+          text = "+ 配对电脑",
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ActiveSessionBanner(
+  profileName: String,
+  isFloating: Boolean,
+  onResume: () -> Unit,
+  onDisconnect: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(12.dp),
+    color = SurfaceBase,
+    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 11.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier.weight(1f).padding(end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        StatusDot(color = StatusSuccess)
+        Text(
+          text = if (isFloating) {
+            "小窗串流运行中 · $profileName"
+          } else {
+            "远控会话后台保活中 · $profileName"
+          },
+          style = MaterialTheme.typography.titleSmall,
+          color = TextPrimary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+          onClick = onDisconnect,
+          modifier = Modifier.height(32.dp),
+          shape = RoundedCornerShape(8.dp),
+          border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "断开",
+            style = MaterialTheme.typography.labelMedium,
+            color = StatusDanger,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        Button(
+          onClick = onResume,
+          modifier = Modifier.height(32.dp),
+          shape = RoundedCornerShape(8.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "回到全屏",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+    }
+  }
+}
+
+internal fun formatDeviceListSummary(
+  profile: ConnectionProfile,
+  isOnline: Boolean,
+  isOffline: Boolean,
+  probeStatus: HostProbeStatus?,
+): String {
+  val latencyMs = probeStatus?.latencyMs ?: 0L
+  val statusPart = when {
+    isOnline && latencyMs > 0L -> "${latencyMs}ms"
+    isOffline -> "离线"
+    else -> ""
+  }
+  val protoPart = when (profile.sessionProtocol) {
+    SessionProtocol.DIRECT_STREAM -> "串流"
+    SessionProtocol.RDP -> "RDP"
+  }
+  val transportPart = when (profile.transportMode) {
+    TransportMode.RELAY_ONLY -> "中继"
+    TransportMode.DIRECT_TCP -> "直连"
+    TransportMode.P2P_FIRST -> "P2P"
+  }
+  return buildList {
+    if (statusPart.isNotBlank()) add(statusPart)
+    add(protoPart)
+    add(transportPart)
+  }.joinToString(" · ")
+}
+
+@Composable
+private fun ProfileCard(
+  profile: ConnectionProfile,
+  isLiveSession: Boolean,
+  probeStatus: HostProbeStatus?,
+  wallpaperBitmap: ImageBitmap?,
+  compactThumb: Boolean,
+  onOpenDetail: () -> Unit,
+  onConnect: () -> Unit,
+) {
+  val isProbed = isLiveSession || (probeStatus?.probed == true)
+  val isOnline = isLiveSession || (probeStatus?.online == true)
+  val isOffline = isProbed && !isOnline
+  val summaryLine = formatDeviceListSummary(
+    profile = profile,
+    isOnline = isOnline,
+    isOffline = isOffline,
+    probeStatus = probeStatus,
+  )
+
+  val cardBg = if (isOffline) Color(0xFF0F0F12) else SurfaceBase
+  val cardBorder = when {
+    isLiveSession -> StatusSuccess.copy(alpha = 0.55f)
+    isOffline -> Color.White.copy(alpha = 0.05f)
+    else -> HairlineBorder
+  }
+  val cardRadius = 14.dp
+  val cardShape = RoundedCornerShape(cardRadius)
+  val thumbShape = RoundedCornerShape(
+    topStart = cardRadius,
+    bottomStart = cardRadius,
+    topEnd = 0.dp,
+    bottomEnd = 0.dp,
+  )
+  val thumbW = if (compactThumb) 128.dp else 156.dp
+  val cardH = if (compactThumb) 82.dp else 90.dp
+
+  Surface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(cardShape)
+      .clickable(onClick = onOpenDetail),
+    shape = cardShape,
+    color = cardBg,
+    border = BorderStroke(1.dp, cardBorder),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(cardH),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxHeight(),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        DeviceWallpaperThumbnail(
+          bitmap = wallpaperBitmap,
+          isOnline = isOnline,
+          isProbed = isProbed,
+          modifier = Modifier
+            .width(thumbW)
+            .fillMaxHeight(),
+          shape = thumbShape,
+          showBorder = false,
+        )
+        Column(
+          modifier = Modifier
+            .weight(1f)
+            .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            WindowsOsBadge(online = !isOffline)
+            Text(
+              text = profile.name.ifBlank { "Windows 主机" },
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = if (isOffline) TextSecondary.copy(alpha = 0.78f) else TextPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (isLiveSession) {
+              MinimalTag("连接中", textColor = StatusSuccess)
+            }
+          }
+          Text(
+            text = summaryLine,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isOffline) TextMuted else TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      if (isOffline) {
+        OutlinedButton(
+          onClick = onConnect,
+          modifier = Modifier
+            .padding(end = 14.dp)
+            .height(34.dp),
+          shape = RoundedCornerShape(9.dp),
+          border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.65f)),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "进入桌面",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      } else {
+        Button(
+          onClick = onConnect,
+          modifier = Modifier
+            .padding(end = 14.dp)
+            .height(36.dp),
+          shape = RoundedCornerShape(9.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = if (isLiveSession) "回到桌面" else "进入桌面",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun DeviceDetailDialog(
+  profile: ConnectionProfile,
+  isLiveSession: Boolean,
+  probeStatus: HostProbeStatus?,
+  wallpaperBitmap: ImageBitmap?,
+  wallpaperError: String?,
+  onDismiss: () -> Unit,
+  onConnect: () -> Unit,
+  onToggleProtocol: () -> Unit,
+  onEdit: () -> Unit,
+  onDelete: () -> Unit,
+) {
+  val isProbed = isLiveSession || (probeStatus?.probed == true)
+  val isOnline = isLiveSession || (probeStatus?.online == true)
+  val isOffline = isProbed && !isOnline
+  val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
+  val hasManualTunnel = profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isNotBlank()
+  val statusLabel = when {
+    isLiveSession -> "连接中"
+    isOnline && (probeStatus?.latencyMs ?: 0L) > 0L -> "在线 · ${probeStatus!!.latencyMs}ms"
+    isOnline -> "在线"
+    isOffline -> "离线"
+    profile.transportMode == TransportMode.DIRECT_TCP -> "RDP 直连"
+    isPaired -> "已配对"
+    hasManualTunnel -> "手动隧道"
+    else -> "待配对"
+  }
+  val statusColor = when {
+    isOnline -> StatusSuccess
+    isOffline -> TextMuted
+    isPaired -> StatusSuccess
+    hasManualTunnel || profile.transportMode == TransportMode.DIRECT_TCP -> StatusWarning
+    else -> TextMuted
+  }
+  var confirmDelete by remember { mutableStateOf(false) }
+
+  Dialog(onDismissRequest = onDismiss) {
+    Surface(
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(18.dp),
+      color = SurfaceBase,
+      border = BorderStroke(1.dp, BorderStrong),
+    ) {
+      Column(
+        modifier = Modifier.padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            DeviceWallpaperThumbnail(
+              bitmap = wallpaperBitmap,
+              isOnline = isOnline,
+              isProbed = isProbed,
+              modifier = Modifier.size(width = 88.dp, height = 50.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                WindowsOsBadge(online = !isOffline)
+                Text(
+                  text = profile.name.ifBlank { "Windows 主机" },
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = TextPrimary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+              }
+              MinimalTag(text = statusLabel, textColor = statusColor)
+            }
+          }
+          TextButton(
+            onClick = onDismiss,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text("关闭", color = TextSecondary)
+          }
+        }
+
+        Button(
+          onClick = onConnect,
+          modifier = Modifier.fillMaxWidth().height(46.dp),
+          shape = RoundedCornerShape(12.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text = if (isLiveSession) "回到远程桌面" else "进入桌面",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            MinimalVectorIcon(
+              glyph = MinimalGlyph.CHEVRON_RIGHT,
+              tint = AccentOnWhite,
+              modifier = Modifier.size(16.dp),
+            )
+          }
+        }
+
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(12.dp),
+          color = SurfaceElevated,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text("远控协议", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+              Text(
+                text = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+                  "串流 · ${profile.streamFps}fps"
+                } else {
+                  "RDP 桌面"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text("目标分辨率", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+              Text(
+                text = "${profile.width}×${profile.height}",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text("传输通道", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+              Text(
+                text = profile.transportMode.displayName,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+              )
+            }
+          }
+        }
+
+        if (wallpaperBitmap == null && !wallpaperError.isNullOrBlank()) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = StatusWarning.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.40f)),
+          ) {
+            Text(
+              text = "壁纸同步失败：$wallpaperError。若连接失效或密钥变更，请在首页点「配对电脑」输入配对码重新配对。",
+              style = MaterialTheme.typography.bodySmall,
+              color = StatusWarning,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            )
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedButton(
+            onClick = onToggleProtocol,
+            modifier = Modifier.weight(1f).height(36.dp),
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, BorderStrong),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) "切至 RDP" else "切至串流",
+              style = MaterialTheme.typography.labelMedium,
+              color = TextPrimary,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+          OutlinedButton(
+            onClick = onEdit,
+            modifier = Modifier.weight(1f).height(36.dp),
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, BorderStrong),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "编辑配置",
+              style = MaterialTheme.typography.labelMedium,
+              color = TextPrimary,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+          OutlinedButton(
+            onClick = {
+              if (!confirmDelete) confirmDelete = true
+              else onDelete()
+            },
+            modifier = Modifier.weight(0.9f).height(36.dp),
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, StatusDanger.copy(alpha = if (confirmDelete) 0.9f else 0.45f)),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = if (confirmDelete) "确认删除" else "删除",
+              style = MaterialTheme.typography.labelMedium,
+              color = StatusDanger,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileEditorDialog(
+  initial: ConnectionProfile,
+  title: String,
+  resolutionPresets: List<DeviceDisplayResolver.ResolutionPreset>,
+  relayPool: List<RelayPoolEntry>,
+  defaultRelayIds: List<String>,
+  onOpenPoolSettings: () -> Unit,
+  onDismiss: () -> Unit,
+  onSave: (ConnectionProfile) -> Unit,
+) {
+  var name by remember { mutableStateOf(initial.name) }
+  var sessionProtocol by remember { mutableStateOf(initial.sessionProtocol) }
+  var transportMode by remember {
+    mutableStateOf(
+      if (initial.sessionProtocol == SessionProtocol.DIRECT_STREAM && initial.transportMode == TransportMode.DIRECT_TCP) {
+        TransportMode.P2P_FIRST
+      } else {
+        initial.transportMode
+      }
+    )
+  }
+  var autoSwitchRelay by remember { mutableStateOf(initial.autoSwitchRelay) }
+  var selectedPoolIds by remember(initial.id, relayPool) {
+    mutableStateOf(
+      matchRelayPoolIdsForProfile(initial, relayPool).ifEmpty {
+        if (initial.resolvedRelayServers().isEmpty()) {
+          filterValidRelayPoolIds(defaultRelayIds, relayPool).ifEmpty { relayPool.map { it.id } }
+        } else {
+          emptyList()
+        }
+      }
+    )
+  }
+  var tunnelRoom by remember { mutableStateOf(initial.tunnelRoom) }
+  var tunnelToken by remember { mutableStateOf(initial.tunnelToken) }
+  var peerCertFingerprint by remember { mutableStateOf(initial.peerCertFingerprint) }
+  var showAdvancedTunnel by remember {
+    mutableStateOf(
+      initial.transportMode != TransportMode.DIRECT_TCP &&
+        (selectedPoolIds.isEmpty() ||
+          initial.tunnelToken.isBlank() ||
+          initial.peerCertFingerprint.isBlank())
+    )
+  }
+  var host by remember {
+    mutableStateOf(
+      if (
+        initial.transportMode != TransportMode.DIRECT_TCP &&
+        ConnectionProfile.isDirectTargetMirroringTunnelServer(
+          initial.host,
+          initial.tunnelServer,
+          initial.tunnelPort,
+          initial.resolvedRelayServers(),
+        )
+      ) {
+        ""
+      } else {
+        initial.host
+      }
+    )
+  }
+  var portText by remember { mutableStateOf(initial.port.toString()) }
+  var username by remember { mutableStateOf(initial.username) }
+  var password by remember { mutableStateOf(initial.password) }
+  var unlockPassword by remember { mutableStateOf(initial.unlockPassword) }
+  var domain by remember { mutableStateOf(initial.domain) }
+  var width by remember { mutableIntStateOf(initial.width) }
+  var height by remember { mutableIntStateOf(initial.height) }
+  var streamFps by remember { mutableIntStateOf(initial.streamFps) }
+  var unifiedScalePercent by remember { mutableIntStateOf(initial.resolvedUnifiedScale()) }
+  var codecMode by remember { mutableStateOf(initial.codecMode) }
+  var targetBitrateMbps by remember { mutableIntStateOf(initial.targetBitrateMbps) }
+  var usePointerCapture by remember { mutableStateOf(initial.usePointerCapture) }
+  var interceptSystemKeys by remember { mutableStateOf(initial.interceptSystemKeys) }
+  var redirectAudio by remember { mutableStateOf(initial.redirectAudio) }
+  var blockHostInput by remember { mutableStateOf(initial.blockHostInput) }
+  var useVirtualDisplay by remember { mutableStateOf(initial.useVirtualDisplay) }
+  var privacyScreen by remember { mutableStateOf(initial.privacyScreen) }
+  var autoUnlockWindows by remember { mutableStateOf(initial.autoUnlockWindows) }
+  var lockOnDisconnect by remember { mutableStateOf(initial.lockOnDisconnect) }
+  var touchInputMode by remember { mutableStateOf(initial.touchInputMode) }
+  var naturalScroll by remember { mutableStateOf(initial.naturalScroll) }
+  var mouseSensitivity by remember { mutableStateOf(initial.mouseSensitivity.coerceIn(0.2f, 2.5f)) }
+
+  val textFieldColors = minimalTextFieldColors()
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = SurfaceBase,
+    titleContentColor = TextPrimary,
+    textContentColor = TextPrimary,
+    shape = RoundedCornerShape(16.dp),
+    title = {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .heightIn(max = 520.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        MinimalSectionTitle("基本配置")
+        OutlinedTextField(
+          value = name,
+          onValueChange = { name = it },
+          label = { Text("备注名称") },
+          singleLine = true,
+          colors = textFieldColors,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          SessionProtocol.entries.forEach { proto ->
+            MinimalChip(
+              label = proto.displayName,
+              selected = sessionProtocol == proto,
+              onClick = {
+                sessionProtocol = proto
+                if (proto == SessionProtocol.DIRECT_STREAM && transportMode == TransportMode.DIRECT_TCP) {
+                  transportMode = TransportMode.P2P_FIRST
+                }
+              },
+            )
+          }
+        }
+
+        HorizontalDivider(color = HairlineBorder)
+        MinimalSectionTitle("连接与传输")
+        Text("传输模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          TransportMode.availableFor(sessionProtocol).forEach { mode ->
+            MinimalChip(
+              label = mode.displayName,
+              selected = transportMode == mode,
+              onClick = {
+                transportMode = mode
+                val currentRelays = expandRelayPoolIds(relayPool, selectedPoolIds)
+                if (
+                  mode == TransportMode.DIRECT_TCP &&
+                  ConnectionProfile.isDirectTargetMirroringTunnelServer(
+                    host,
+                    currentRelays.joinToString(",") { it.addr },
+                    initial.tunnelPort,
+                    currentRelays,
+                  )
+                ) {
+                  host = ""
+                }
+              },
+            )
+          }
+        }
+        if (transportMode == TransportMode.P2P_FIRST) {
+          MinimalSwitchRow(
+            title = "自动切换中继",
+            subtitle = "网络质量劣化切中继线路更优时自动切换中继模式，关闭则保持手动选择",
+            checked = autoSwitchRelay,
+            onCheckedChange = { autoSwitchRelay = it },
+          )
+        }
+        if (transportMode != TransportMode.DIRECT_TCP) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = SurfaceElevated,
+            border = BorderStroke(1.dp, HairlineBorder),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                Text(
+                  text = if (peerCertFingerprint.isNotBlank()) "已自动绑定配对凭据与 mTLS 证书" else "隧道连接凭据",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = TextPrimary,
+                )
+                Text(
+                  text = "房间名、密钥、中转地址与证书指纹已自动托管",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
+                )
+              }
+              TextButton(onClick = { showAdvancedTunnel = !showAdvancedTunnel }) {
+                Text(
+                  text = if (showAdvancedTunnel) "收起凭据与节点" else "选择节点与凭据",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = TextSecondary,
+                )
+              }
+            }
+          }
+          if (showAdvancedTunnel) {
+            RelayPoolChipSelector(
+              title = "连接使用的中转节点",
+              subtitle = "从中转服务器列表按名称勾选；配对时自动匹配或加入全局列表",
+              pool = relayPool,
+              selectedIds = selectedPoolIds,
+              onToggle = { id ->
+                selectedPoolIds = if (selectedPoolIds.contains(id)) {
+                  selectedPoolIds - id
+                } else {
+                  selectedPoolIds + id
+                }
+              },
+              onManagePool = {
+                onDismiss()
+                onOpenPoolSettings()
+              },
+              emptyHint = "暂无可选节点，点击前往「设置」添加中转节点",
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedTextField(
+                value = tunnelRoom,
+                onValueChange = { tunnelRoom = it },
+                label = { Text("房间标识") },
+                singleLine = true,
+                colors = textFieldColors,
+                modifier = Modifier.weight(1f),
+              )
+              OutlinedTextField(
+                value = tunnelToken,
+                onValueChange = { tunnelToken = it },
+                label = { Text("房间密钥") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                colors = textFieldColors,
+                modifier = Modifier.weight(1f),
+              )
+            }
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedTextField(
+                value = peerCertFingerprint,
+                onValueChange = { peerCertFingerprint = it },
+                label = { Text("电脑端证书指纹（自动锁定）") },
+                singleLine = true,
+                colors = textFieldColors,
+                modifier = Modifier.weight(1f),
+              )
+              if (peerCertFingerprint.isNotBlank()) {
+                TextButton(onClick = { peerCertFingerprint = "" }) {
+                  Text("清除", color = TextSecondary)
+                }
+              }
+            }
+          }
+        } else {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = host,
+              onValueChange = { host = it },
+              label = { Text("被控电脑 IP / 域名") },
+              placeholder = { Text("例如 192.168.1.10（非中转服务器）") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(3f),
+            )
+            OutlinedTextField(
+              value = portText,
+              onValueChange = { portText = it.filter(Char::isDigit) },
+              label = { Text("RDP 端口") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+        if (sessionProtocol == SessionProtocol.RDP) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = username,
+              onValueChange = { username = it },
+              label = { Text("RDP 用户名") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+              value = domain,
+              onValueChange = { domain = it },
+              label = { Text("域（可选）") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+          }
+          OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("RDP 密码") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            colors = textFieldColors,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          if (username.isBlank() || password.isBlank()) {
+            Text(
+              text = "RDP 模式需填写 Windows 用户名和登录密码，否则 NLA 认证会被取消",
+              style = MaterialTheme.typography.bodySmall,
+              color = StatusWarning,
+            )
+          }
+        }
+
+        HorizontalDivider(color = HairlineBorder)
+        MinimalSectionTitle("画质与显示")
+        Text("分辨率", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          resolutionPresets.forEach { preset ->
+            MinimalChip(
+              label = preset.editorLabel,
+              selected = width == preset.width && height == preset.height,
+              onClick = {
+                width = preset.width
+                height = preset.height
+              },
+            )
+          }
+        }
+        if (sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+          Text("目标帧率", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            ConnectionProfile.FPS_PRESETS.forEach { fps ->
+              MinimalChip(
+                label = "$fps fps",
+                selected = streamFps == fps,
+                onClick = { streamFps = fps },
+              )
+            }
+          }
+        } else {
+          Text("图形编码模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            CodecMode.entries.forEach { mode ->
+              MinimalChip(
+                label = mode.displayName,
+                selected = codecMode == mode,
+                onClick = { codecMode = mode },
+              )
+            }
+          }
+        }
+        Text(
+          text = if (unifiedScalePercent <= 0) {
+            if (sessionProtocol == SessionProtocol.RDP) {
+              "显示缩放：默认 (100%)"
+            } else {
+              "显示缩放：默认（保持电脑设置）"
+            }
+          } else {
+            "显示缩放：$unifiedScalePercent%"
+          },
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
+            MinimalChip(
+              label = if (preset == 0) "默认" else "$preset%",
+              selected = unifiedScalePercent == preset,
+              onClick = { unifiedScalePercent = preset },
+            )
+          }
+        }
+        Text(
+          text = if (targetBitrateMbps <= 0) "目标码率：自动" else "目标码率：$targetBitrateMbps Mbps",
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          ConnectionProfile.BITRATE_PRESETS_MBPS.forEach { mbps ->
+            MinimalChip(
+              label = if (mbps == 0) "自动" else "${mbps}M",
+              selected = targetBitrateMbps == mbps,
+              onClick = { targetBitrateMbps = mbps },
+            )
+          }
+        }
+        MinimalSlider(
+          value = targetBitrateMbps.coerceIn(1, 100).toFloat(),
+          onValueChange = { targetBitrateMbps = it.roundToInt().coerceIn(1, 100) },
+          valueRange = 1f..100f,
+        )
+
+        HorizontalDivider(color = HairlineBorder)
+        MinimalSectionTitle("输入与外设")
+        Text("触控手势模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          TouchInputMode.entries.forEach { mode ->
+            MinimalChip(
+              label = mode.displayName,
+              selected = touchInputMode == mode,
+              onClick = { touchInputMode = mode },
+            )
+          }
+        }
+        Text(
+          text = if (touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+            "单指移动 · 轻触左键 · 长按左键拖拽 · 双指轻触右键 / 滑动滚轮 / 捏合缩放 · 三指轻触中键 / 滑动切窗"
+          } else {
+            "指尖点击画面即左键绝对定位"
+          },
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+        )
+        val sensTenths = (mouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
+        Text(
+          text = "指针移动灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+        )
+        MinimalSlider(
+          value = mouseSensitivity,
+          onValueChange = { mouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
+          valueRange = 0.2f..2.5f,
+        )
+        MinimalSwitchRow(
+          title = "沉浸式鼠标",
+          subtitle = "锁定鼠标光标，防止滑至屏幕边缘误触系统手势",
+          checked = usePointerCapture,
+          onCheckedChange = { usePointerCapture = it },
+        )
+        MinimalSwitchRow(
+          title = "全键盘按键拦截",
+          subtitle = "远控焦点下接管 Win / Alt+Tab 组合键",
+          checked = interceptSystemKeys,
+          onCheckedChange = { interceptSystemKeys = it },
+        )
+        MinimalSwitchRow(
+          title = "音频重定向",
+          subtitle = "远控时被控端自动静音，声音转发到本机播放",
+          checked = redirectAudio,
+          onCheckedChange = { redirectAudio = it },
+        )
+        if (sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+          MinimalSwitchRow(
+            title = "虚拟屏模式",
+            subtitle = "按本机屏幕比例创建虚拟屏以 1:1 匹配画面",
+            checked = useVirtualDisplay,
+            onCheckedChange = { useVirtualDisplay = it },
+          )
+          MinimalSwitchRow(
+            title = "隐私屏模式",
+            subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
+            checked = privacyScreen && useVirtualDisplay,
+            enabled = useVirtualDisplay,
+            onCheckedChange = { privacyScreen = it },
+          )
+          MinimalSwitchRow(
+            title = "自动解锁 Windows",
+            subtitle = "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码",
+            checked = autoUnlockWindows,
+            onCheckedChange = { autoUnlockWindows = it },
+          )
+          if (autoUnlockWindows) {
+            OutlinedTextField(
+              value = unlockPassword,
+              onValueChange = { unlockPassword = it },
+              label = { Text("Windows 锁屏 PIN / 解锁密码") },
+              supportingText = {
+                Text(
+                  if (unlockPassword.isBlank()) {
+                    "未填写锁屏 PIN / 解锁密码，锁屏时需手动解锁"
+                  } else {
+                    "仅在直连加密隧道内发送，不在电脑端保存"
+                  }
+                )
+              },
+              visualTransformation = PasswordVisualTransformation(),
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+          MinimalSwitchRow(
+            title = "断开连接后自动锁屏",
+            subtitle = "主动断开或异常掉线后恢复屏幕并锁定 Windows",
+            checked = lockOnDisconnect,
+            onCheckedChange = { lockOnDisconnect = it },
+          )
+          MinimalSwitchRow(
+            title = "阻止被控端输入",
+            subtitle = "开启后远控时不响应被控端物理键鼠输入",
+            checked = blockHostInput,
+            onCheckedChange = { blockHostInput = it },
+          )
+        }
+      }
+    },
+    confirmButton = {
+      val hasCredsIfRdp = sessionProtocol != SessionProtocol.RDP ||
+        (username.isNotBlank() && password.isNotBlank())
+      val expandedPoolEntries = expandRelayPoolIds(relayPool, selectedPoolIds)
+      val canSave = hasCredsIfRdp && if (transportMode == TransportMode.DIRECT_TCP) {
+        host.isNotBlank()
+      } else {
+        selectedPoolIds.isNotEmpty() || (relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty())
+      }
+      Button(
+        enabled = canSave,
+        shape = RoundedCornerShape(9.dp),
+        colors = ButtonDefaults.buttonColors(
+          containerColor = AccentWhite,
+          contentColor = AccentOnWhite,
+        ),
+        onClick = {
+          val effectiveTransport = if (sessionProtocol == SessionProtocol.DIRECT_STREAM && transportMode == TransportMode.DIRECT_TCP) {
+            TransportMode.P2P_FIRST
+          } else {
+            transportMode
+          }
+          val resolvedTunnelPort = initial.tunnelPort.coerceIn(1, 65535)
+          val fallbackServerStr = initial.resolvedRelayServers().joinToString(",") { it.addr }
+          val resolvedServer = expandedPoolEntries.joinToString(",") { it.addr }.ifBlank { fallbackServerStr }
+          val resolvedHost = if (effectiveTransport == TransportMode.DIRECT_TCP) {
+            host.trim()
+          } else {
+            host.trim().takeUnless {
+              ConnectionProfile.isDirectTargetMirroringTunnelServer(
+                it,
+                resolvedServer,
+                resolvedTunnelPort,
+                expandedPoolEntries,
+              )
+            }.orEmpty()
+          }
+          val baseSaved = initial.copy(
+            name = name.ifBlank {
+              if (effectiveTransport == TransportMode.DIRECT_TCP) resolvedHost else resolvedServer.ifBlank { resolvedHost }
+            },
+            host = resolvedHost,
+            port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 3389,
+            username = username.trim(),
+            password = password,
+            unlockPassword = unlockPassword,
+            domain = domain.trim(),
+            sessionProtocol = sessionProtocol,
+            width = width,
+            height = height,
+            streamFps = streamFps,
+            codecMode = codecMode,
+            targetBitrateMbps = targetBitrateMbps,
+            transportMode = effectiveTransport,
+            autoSwitchRelay = autoSwitchRelay,
+            tunnelPort = resolvedTunnelPort,
+            tunnelRoom = tunnelRoom.trim().ifBlank { "win-pc" },
+            tunnelToken = tunnelToken,
+            peerCertFingerprint = peerCertFingerprint.trim(),
+            usePointerCapture = usePointerCapture,
+            interceptSystemKeys = interceptSystemKeys,
+            redirectAudio = redirectAudio,
+            blockHostInput = blockHostInput,
+            useVirtualDisplay = useVirtualDisplay,
+            privacyScreen = privacyScreen,
+            autoUnlockWindows = autoUnlockWindows,
+            lockOnDisconnect = lockOnDisconnect,
+            touchInputMode = touchInputMode,
+            naturalScroll = naturalScroll,
+            mouseSensitivity = mouseSensitivity,
+          ).withUnifiedScale(unifiedScalePercent)
+          val finalSaved = if (relayPool.isNotEmpty() || selectedPoolIds.isNotEmpty()) {
+            bindProfileToRelayPool(baseSaved, selectedPoolIds, relayPool)
+          } else {
+            baseSaved
+          }
+          onSave(finalSaved)
+        },
+      ) {
+        Text("保存", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text("取消", color = TextSecondary, maxLines = 1, softWrap = false)
+      }
+    },
+  )
+}

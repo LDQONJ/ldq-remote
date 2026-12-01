@@ -1,0 +1,3166 @@
+#include "hud_overlay.hpp"
+#include "svg_icons_data.hpp"
+
+#include <iphlpapi.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+using Microsoft::WRL::ComPtr;
+using std::max;
+using std::min;
+
+namespace ldq_viewer {
+
+namespace {
+
+inline D2D1_COLOR_F rgba(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
+  return D2D1::ColorF(static_cast<float>(r) / 255.0f,
+                      static_cast<float>(g) / 255.0f,
+                      static_cast<float>(b) / 255.0f,
+                      a);
+}
+
+// Exact Android Material/Compose palette (ui/theme/Color.kt & RemoteSessionActivity.kt)
+const D2D1_COLOR_F kAppBackground    = rgba(10, 10, 12, 1.0f);     // #FF0A0A0C
+const D2D1_COLOR_F kSurfaceElevated  = rgba(27, 27, 32, 1.0f);     // #FF1B1B20
+const D2D1_COLOR_F kSurfaceSubtle    = rgba(23, 23, 27, 1.0f);     // #FF17171B
+const D2D1_COLOR_F kHairlineBorder   = rgba(39, 39, 46, 1.0f);     // #FF27272E
+const D2D1_COLOR_F kBorderStrong     = rgba(58, 58, 68, 1.0f);     // #FF3A3A44
+const D2D1_COLOR_F kTextPrimary      = rgba(244, 244, 245, 1.0f);  // #FFF4F4F5
+const D2D1_COLOR_F kTextSecondary    = rgba(161, 161, 170, 1.0f);  // #FFA1A1AA
+const D2D1_COLOR_F kTextMuted        = rgba(113, 113, 122, 1.0f);  // #FF71717A
+const D2D1_COLOR_F kAccentWhite      = rgba(250, 250, 250, 1.0f);  // #FFFAFAFA
+const D2D1_COLOR_F kAccentOnWhite    = rgba(9, 9, 11, 1.0f);       // #FF09090B
+const D2D1_COLOR_F kStatusSuccess    = rgba(52, 199, 89, 1.0f);    // #FF34C759
+const D2D1_COLOR_F kStatusWarning    = rgba(245, 158, 11, 1.0f);   // #FFF59E0B
+const D2D1_COLOR_F kStatusDanger     = rgba(239, 68, 68, 1.0f);    // #FFEF4444
+
+const D2D1_COLOR_F kPanelSurface       = rgba(17, 17, 22, 0.96f);  // #F5111116
+const D2D1_COLOR_F kPanelBorder        = rgba(58, 58, 68, 0.72f);
+const D2D1_COLOR_F kCapsuleFill        = rgba(19, 19, 22, 0.80f);
+const D2D1_COLOR_F kCapsuleFillHover   = rgba(27, 27, 32, 0.94f);
+const D2D1_COLOR_F kCapsuleBorder      = rgba(255, 255, 255, 0.30f);
+const D2D1_COLOR_F kCapsuleBorderHover = rgba(255, 255, 255, 0.55f);
+const D2D1_COLOR_F kHudTextFill        = rgba(250, 250, 250, 0.94f);  // #EFFAFAFA
+const D2D1_COLOR_F kHudOutline         = rgba(9, 9, 11, 0.54f);      // crisp thin outline
+const D2D1_COLOR_F kHudShadowDiag      = rgba(9, 9, 11, 0.16f);
+
+using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+
+struct D2DContext {
+  ComPtr<IWICImagingFactory> wicFactory;
+  ComPtr<ID2D1Factory> d2dFactory;
+  ComPtr<IDWriteFactory> dwriteFactory;
+  ComPtr<IDWriteRenderingParams> crispParams;
+  ComPtr<IDWriteRenderingParams> hudThinParams;
+  bool initialized = false;
+  bool ok = false;
+  int ownerRefs = 0;
+  std::array<ComPtr<ID2D1PathGeometry>, 12> svgIconCache;
+
+  void clearSvgCache() {
+    for (auto& g : svgIconCache) {
+      g.Reset();
+    }
+  }
+
+  bool init() {
+    if (initialized) return ok;
+    initialized = true;
+    HRESULT hrWic = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    HRESULT hrD2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.GetAddressOf());
+    HRESULT hrDw = DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(dwriteFactory.GetAddressOf()));
+    if (SUCCEEDED(hrWic) && SUCCEEDED(hrD2d) && SUCCEEDED(hrDw) && wicFactory && d2dFactory && dwriteFactory) {
+      dwriteFactory->CreateCustomRenderingParams(
+          1.8f, 0.45f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
+          DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &crispParams);
+      // Zero enhancedContrast prevents grayscale stem thickening on light transparent-HUD text.
+      dwriteFactory->CreateCustomRenderingParams(
+          1.2f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
+          DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &hudThinParams);
+      ok = true;
+    }
+    return ok;
+  }
+
+  void retain() {
+    ++ownerRefs;
+  }
+
+  void release() {
+    if (ownerRefs > 0 && --ownerRefs == 0) {
+      clearSvgCache();
+      hudThinParams.Reset();
+      crispParams.Reset();
+      dwriteFactory.Reset();
+      d2dFactory.Reset();
+      wicFactory.Reset();
+      initialized = false;
+      ok = false;
+    }
+  }
+};
+
+D2DContext& getD2D() {
+  static D2DContext ctx;
+  return ctx;
+}
+
+ComPtr<IDWriteTextFormat> createTextFormat(
+    float pxSize,
+    DWRITE_FONT_WEIGHT weight,
+    bool uiSans = true,
+    DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_PARAGRAPH_ALIGNMENT vAlign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    bool noWrap = true) {
+  D2DContext& ctx = getD2D();
+  if (!ctx.init()) return nullptr;
+  const wchar_t* family = uiSans ? L"Segoe UI" : L"Consolas";
+  ComPtr<IDWriteTextFormat> fmt;
+  HRESULT hr = ctx.dwriteFactory->CreateTextFormat(
+      family,
+      nullptr,
+      weight,
+      DWRITE_FONT_STYLE_NORMAL,
+      DWRITE_FONT_STRETCH_NORMAL,
+      pxSize,
+      L"zh-CN",
+      &fmt);
+  if (FAILED(hr) || !fmt) {
+    ctx.dwriteFactory->CreateTextFormat(
+        L"Microsoft YaHei UI",
+        nullptr,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        pxSize,
+        L"zh-CN",
+        &fmt);
+  }
+  if (!fmt) return nullptr;
+  fmt->SetTextAlignment(hAlign);
+  fmt->SetParagraphAlignment(vAlign);
+  if (noWrap) {
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+    ComPtr<IDWriteInlineObject> ellipsis;
+    if (SUCCEEDED(ctx.dwriteFactory->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis)) && ellipsis) {
+      fmt->SetTrimming(&trim, ellipsis.Get());
+    }
+  }
+  return fmt;
+}
+
+int measureTextPxDWrite(const std::wstring& txt, IDWriteTextFormat* fmt) {
+  if (!fmt || txt.empty()) return 0;
+  D2DContext& ctx = getD2D();
+  if (!ctx.init()) return 0;
+  ComPtr<IDWriteTextLayout> layout;
+  if (FAILED(ctx.dwriteFactory->CreateTextLayout(
+          txt.c_str(), static_cast<UINT32>(txt.size()), fmt, 4096.0f, 512.0f, &layout)) || !layout) {
+    return 0;
+  }
+  DWRITE_TEXT_METRICS tm{};
+  if (FAILED(layout->GetMetrics(&tm))) return 0;
+  return static_cast<int>(std::ceil(tm.widthIncludingTrailingWhitespace));
+}
+
+ComPtr<IDWriteTextFormat> createNetHudTextFormat(int dpi) {
+  // Align with Android TransparentNetworkHud (Monospace Regular/slim, ~1.30x line-height ratio).
+  return createTextFormat(
+      static_cast<float>(hud_fmt::scalePx96(13, dpi)),
+      DWRITE_FONT_WEIGHT_NORMAL,
+      /*uiSans=*/false);
+}
+
+void computeNetHudMetrics(int dpi, int& padX, int& padY, int& lineH) {
+  padX = hud_fmt::scalePx96(3, dpi);
+  padY = hud_fmt::scalePx96(2, dpi);
+  lineH = hud_fmt::scalePx96(17, dpi);
+}
+
+void fillAndStrokeRoundedRect(
+    ID2D1RenderTarget* rt,
+    D2D1_RECT_F rc,
+    float radius,
+    D2D1_COLOR_F fill,
+    D2D1_COLOR_F border,
+    float borderWidth = 1.0f) {
+  float w = rc.right - rc.left;
+  float h = rc.bottom - rc.top;
+  if (w <= 0.5f || h <= 0.5f) return;
+  float rr = min(radius, min(w * 0.5f, h * 0.5f));
+
+  if (fill.a > 0.001f) {
+    ComPtr<ID2D1SolidColorBrush> br;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(fill, &br)) && br) {
+      D2D1_ROUNDED_RECT rrc{rc, rr, rr};
+      rt->FillRoundedRectangle(&rrc, br.Get());
+    }
+  }
+  if (border.a > 0.001f && borderWidth > 0.0f) {
+    ComPtr<ID2D1SolidColorBrush> pen;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(border, &pen)) && pen) {
+      float inset = borderWidth * 0.5f;
+      D2D1_RECT_F brc{rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset};
+      float brr = max(0.0f, rr - inset);
+      D2D1_ROUNDED_RECT brrc{brc, brr, brr};
+      rt->DrawRoundedRectangle(&brrc, pen.Get(), borderWidth);
+    }
+  }
+}
+
+void fillCircle(ID2D1RenderTarget* rt, float x, float y, float diameter, D2D1_COLOR_F fill) {
+  float r = diameter * 0.5f;
+  D2D1_ELLIPSE el{D2D1::Point2F(x + r, y + r), r, r};
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(fill, &br)) && br) {
+    rt->FillEllipse(&el, br.Get());
+  }
+}
+
+void drawTextD2D(
+    ID2D1RenderTarget* rt,
+    const std::wstring& txt,
+    D2D1_RECT_F rc,
+    IDWriteTextFormat* fmt,
+    D2D1_COLOR_F color) {
+  if (!rt || !fmt || txt.empty()) return;
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(color, &br)) && br) {
+    D2D1_RECT_F snapped{
+        std::floor(rc.left),
+        std::floor(rc.top),
+        std::ceil(rc.right),
+        std::ceil(rc.bottom)};
+    rt->DrawText(
+        txt.c_str(),
+        static_cast<UINT32>(txt.size()),
+        fmt,
+        snapped,
+        br.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  }
+}
+
+struct LayeredRenderSurface {
+  ComPtr<IWICBitmap> wicBmp;
+  ComPtr<ID2D1RenderTarget> rt;
+  int width = 0;
+  int height = 0;
+
+  bool begin(int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    D2DContext& ctx = getD2D();
+    if (!ctx.init()) return false;
+    if (FAILED(ctx.wicFactory->CreateBitmap(
+            static_cast<UINT>(w), static_cast<UINT>(h),
+            GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBmp)) || !wicBmp) {
+      return false;
+    }
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(ctx.d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), &props, &rt)) || !rt) {
+      return false;
+    }
+    width = w;
+    height = h;
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if (ctx.crispParams) {
+      rt->SetTextRenderingParams(ctx.crispParams.Get());
+    }
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0, 0.0f));
+    return true;
+  }
+
+  void commit(HWND hwnd, int winX, int winY) {
+    if (!hwnd || !rt || !wicBmp) return;
+    if (FAILED(rt->EndDraw())) return;
+    rt.Reset();
+
+    WICRect lockRc{0, 0, width, height};
+    ComPtr<IWICBitmapLock> lock;
+    if (FAILED(wicBmp->Lock(&lockRc, WICBitmapLockRead, &lock)) || !lock) return;
+    UINT stride = 0;
+    UINT bufSize = 0;
+    BYTE* src = nullptr;
+    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&bufSize, &src)) || !src) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screenDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(screenDc);
+    void* bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (hbm && bits) {
+      const UINT dstStride = static_cast<UINT>(width) * 4U;
+      auto* dst = static_cast<uint8_t*>(bits);
+      if (stride == dstStride) {
+        std::memcpy(dst, src, static_cast<size_t>(dstStride) * static_cast<size_t>(height));
+      } else {
+        for (int row = 0; row < height; ++row) {
+          std::memcpy(dst + static_cast<size_t>(row) * dstStride,
+                      src + static_cast<size_t>(row) * stride,
+                      dstStride);
+        }
+      }
+      HGDIOBJ old = SelectObject(memDc, hbm);
+      POINT ptDst{winX, winY};
+      SIZE szWnd{width, height};
+      POINT ptSrc{0, 0};
+      BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+      UpdateLayeredWindow(hwnd, screenDc, &ptDst, &szWnd, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+      SelectObject(memDc, old);
+      DeleteObject(hbm);
+    }
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+  }
+};
+
+std::string queryActiveWindowsNetworkLabel() {
+  ULONG bufLen = 16 * 1024;
+  std::vector<uint8_t> buf(bufLen);
+  auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+  ULONG ret = GetAdaptersAddresses(
+      AF_UNSPEC,
+      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS,
+      nullptr,
+      addrs,
+      &bufLen);
+  if (ret == ERROR_BUFFER_OVERFLOW) {
+    buf.resize(bufLen);
+    addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ret = GetAdaptersAddresses(
+        AF_UNSPEC,
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS,
+        nullptr,
+        addrs,
+        &bufLen);
+  }
+  if (ret != NO_ERROR) return "Network";
+
+  bool anyUp = false;
+  bool hasWifi = false;
+  bool hasEth = false;
+  for (auto* p = addrs; p != nullptr; p = p->Next) {
+    if (p->IfType == IF_TYPE_SOFTWARE_LOOPBACK || p->IfType == IF_TYPE_TUNNEL) continue;
+    if (p->OperStatus != IfOperStatusUp) continue;
+    anyUp = true;
+    const bool hasGw = (p->FirstGatewayAddress != nullptr);
+    if (p->IfType == IF_TYPE_IEEE80211) {
+      if (hasGw) return "Wi-Fi";
+      hasWifi = true;
+    } else if (p->IfType == IF_TYPE_ETHERNET_CSMACD) {
+      if (hasGw) return "Ethernet";
+      hasEth = true;
+    }
+  }
+  if (hasWifi) return "Wi-Fi";
+  if (hasEth) return "Ethernet";
+  return anyUp ? "Network" : "Offline";
+}
+
+D2D1_RECT_F rectToD2D(const RECT& r, float dy = 0.0f) {
+  return D2D1::RectF(
+      static_cast<float>(r.left),
+      static_cast<float>(r.top) + dy,
+      static_cast<float>(r.right),
+      static_cast<float>(r.bottom) + dy);
+}
+
+enum HeroIconId {
+  kIconNone = 0,
+  kIconPower = 1,
+  kIconFullscreen = 2,
+  kIconAudioOn = 3,
+  kIconAudioOff = 4,
+  kIconRefresh = 5,
+  kIconReconnect = 6,
+  kIconKey = 7,
+  kIconControlPanel = 8,
+};
+
+bool parseSvgNumber(const char*& p, float& out) {
+  while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
+    ++p;
+  }
+  if (!*p) return false;
+  char* endPtr = nullptr;
+  float v = std::strtof(p, &endPtr);
+  if (endPtr == p) return false;
+  p = endPtr;
+  out = v;
+  return true;
+}
+
+bool parseSvgArcFlag(const char*& p, bool& out) {
+  while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
+    ++p;
+  }
+  if (*p != '0' && *p != '1') return false;
+  out = (*p == '1');
+  ++p;
+  return true;
+}
+
+bool appendSvgPathToSink(const char* d, ID2D1GeometrySink* sink) {
+  if (!d || !sink) return false;
+  const char* p = d;
+  char cmd = 0;
+  char prevCmd = 0;
+  float cx = 0.0f, cy = 0.0f;
+  float sx = 0.0f, sy = 0.0f;
+  float prevCp2x = 0.0f, prevCp2y = 0.0f;
+  bool figureOpen = false;
+
+  auto closeOpenFigure = [&](D2D1_FIGURE_END endType) {
+    if (figureOpen) {
+      sink->EndFigure(endType);
+      figureOpen = false;
+    }
+  };
+
+  while (*p) {
+    while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
+      ++p;
+    }
+    if (!*p) break;
+
+    if (std::isalpha(static_cast<unsigned char>(*p))) {
+      cmd = *p++;
+    } else {
+      if (cmd == 'M') cmd = 'L';
+      else if (cmd == 'm') cmd = 'l';
+    }
+
+    if (cmd == 'Z' || cmd == 'z') {
+      closeOpenFigure(D2D1_FIGURE_END_CLOSED);
+      cx = sx;
+      cy = sy;
+      prevCp2x = cx;
+      prevCp2y = cy;
+      prevCmd = cmd;
+      continue;
+    }
+
+    switch (cmd) {
+      case 'M':
+      case 'm': {
+        float x = 0.0f, y = 0.0f;
+        if (!parseSvgNumber(p, x) || !parseSvgNumber(p, y)) return false;
+        closeOpenFigure(D2D1_FIGURE_END_OPEN);
+        if (cmd == 'm') {
+          x += cx;
+          y += cy;
+        }
+        cx = sx = x;
+        cy = sy = y;
+        sink->BeginFigure(D2D1::Point2F(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+        figureOpen = true;
+        break;
+      }
+      case 'L':
+      case 'l': {
+        float x = 0.0f, y = 0.0f;
+        if (!parseSvgNumber(p, x) || !parseSvgNumber(p, y)) return false;
+        if (!figureOpen) return false;
+        if (cmd == 'l') {
+          x += cx;
+          y += cy;
+        }
+        cx = x;
+        cy = y;
+        sink->AddLine(D2D1::Point2F(cx, cy));
+        break;
+      }
+      case 'H':
+      case 'h': {
+        float x = 0.0f;
+        if (!parseSvgNumber(p, x) || !figureOpen) return false;
+        cx = (cmd == 'h') ? (cx + x) : x;
+        sink->AddLine(D2D1::Point2F(cx, cy));
+        break;
+      }
+      case 'V':
+      case 'v': {
+        float y = 0.0f;
+        if (!parseSvgNumber(p, y) || !figureOpen) return false;
+        cy = (cmd == 'v') ? (cy + y) : y;
+        sink->AddLine(D2D1::Point2F(cx, cy));
+        break;
+      }
+      case 'C':
+      case 'c': {
+        float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f, x = 0.0f, y = 0.0f;
+        if (!parseSvgNumber(p, x1) || !parseSvgNumber(p, y1) ||
+            !parseSvgNumber(p, x2) || !parseSvgNumber(p, y2) ||
+            !parseSvgNumber(p, x) || !parseSvgNumber(p, y) || !figureOpen) {
+          return false;
+        }
+        if (cmd == 'c') {
+          x1 += cx; y1 += cy;
+          x2 += cx; y2 += cy;
+          x += cx; y += cy;
+        }
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), D2D1::Point2F(x, y)));
+        prevCp2x = x2;
+        prevCp2y = y2;
+        cx = x;
+        cy = y;
+        break;
+      }
+      case 'S':
+      case 's': {
+        float x2 = 0.0f, y2 = 0.0f, x = 0.0f, y = 0.0f;
+        if (!parseSvgNumber(p, x2) || !parseSvgNumber(p, y2) ||
+            !parseSvgNumber(p, x) || !parseSvgNumber(p, y) || !figureOpen) {
+          return false;
+        }
+        float x1 = cx;
+        float y1 = cy;
+        if (prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's') {
+          x1 = 2.0f * cx - prevCp2x;
+          y1 = 2.0f * cy - prevCp2y;
+        }
+        if (cmd == 's') {
+          x2 += cx; y2 += cy;
+          x += cx; y += cy;
+        }
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), D2D1::Point2F(x, y)));
+        prevCp2x = x2;
+        prevCp2y = y2;
+        cx = x;
+        cy = y;
+        break;
+      }
+      case 'A':
+      case 'a': {
+        float rx = 0.0f, ry = 0.0f, rot = 0.0f, x = 0.0f, y = 0.0f;
+        bool largeArc = false, sweep = false;
+        if (!parseSvgNumber(p, rx) || !parseSvgNumber(p, ry) ||
+            !parseSvgNumber(p, rot) || !parseSvgArcFlag(p, largeArc) ||
+            !parseSvgArcFlag(p, sweep) || !parseSvgNumber(p, x) ||
+            !parseSvgNumber(p, y) || !figureOpen) {
+          return false;
+        }
+        if (cmd == 'a') {
+          x += cx;
+          y += cy;
+        }
+        if (rx > 0.0f && ry > 0.0f) {
+          D2D1_ARC_SEGMENT arc{};
+          arc.point = D2D1::Point2F(x, y);
+          arc.size = D2D1::SizeF(std::fabs(rx), std::fabs(ry));
+          arc.rotationAngle = rot;
+          arc.sweepDirection = sweep ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+          arc.arcSize = largeArc ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+          sink->AddArc(arc);
+        } else {
+          sink->AddLine(D2D1::Point2F(x, y));
+        }
+        cx = x;
+        cy = y;
+        break;
+      }
+      default:
+        return false;
+    }
+    prevCmd = cmd;
+  }
+
+  closeOpenFigure(D2D1_FIGURE_END_OPEN);
+  return true;
+}
+
+template <size_t N>
+ComPtr<ID2D1PathGeometry> buildCachedSvgGeometry(const char* const (&paths)[N]) {
+  D2DContext& ctx = getD2D();
+  if (!ctx.init() || !ctx.d2dFactory) return nullptr;
+  ComPtr<ID2D1PathGeometry> geom;
+  if (FAILED(ctx.d2dFactory->CreatePathGeometry(&geom)) || !geom) return nullptr;
+  ComPtr<ID2D1GeometrySink> sink;
+  if (FAILED(geom->Open(&sink)) || !sink) return nullptr;
+  sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+  for (size_t i = 0; i < N; ++i) {
+    if (!appendSvgPathToSink(paths[i], sink.Get())) {
+      sink->Close();
+      return nullptr;
+    }
+  }
+  if (FAILED(sink->Close())) return nullptr;
+  return geom;
+}
+
+ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
+  outOptScale = 1.0f;
+  D2DContext& ctx = getD2D();
+  if (iconId <= 0 || static_cast<size_t>(iconId) >= ctx.svgIconCache.size()) return nullptr;
+  auto& cached = ctx.svgIconCache[static_cast<size_t>(iconId)];
+  switch (iconId) {
+    case kIconPower:
+      outOptScale = 0.94f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsPower);
+      return cached.Get();
+    case kIconFullscreen:
+      outOptScale = 1.40f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsFullscreen);
+      return cached.Get();
+    case kIconAudioOn:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAudioOn);
+      return cached.Get();
+    case kIconAudioOff:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAudioSpeakerOnly);
+      return cached.Get();
+    case kIconRefresh:
+    case kIconReconnect:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsRefresh);
+      return cached.Get();
+    case kIconKey:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsKeyboard);
+      return cached.Get();
+    case kIconControlPanel:
+      outOptScale = 1.08f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsControlPanel);
+      return cached.Get();
+    default:
+      return nullptr;
+  }
+}
+
+void drawHeroIcon(ID2D1RenderTarget* rt, int iconId, float cx, float cy, float size, D2D1_COLOR_F color) {
+  if (!rt || iconId == kIconNone) return;
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
+
+  float optScale = 1.0f;
+  ID2D1PathGeometry* geom = resolveHeroSvgGeometry(iconId, optScale);
+  if (!geom) return;
+
+  const float s = (size / 1024.0f) * optScale;
+  const float half = 512.0f * s;
+  D2D1::Matrix3x2F oldXf{};
+  rt->GetTransform(&oldXf);
+  rt->SetTransform(
+      D2D1::Matrix3x2F::Scale(s, s) *
+      D2D1::Matrix3x2F::Translation(cx - half, cy - half) *
+      oldXf);
+  rt->FillGeometry(geom, br.Get());
+  rt->SetTransform(oldXf);
+
+  if (iconId == kIconAudioOff) {
+    const float strokeW = max(1.4f, (64.0f / 1024.0f) * size);
+    auto toPxX = [&](float u) { return cx + (u - 512.0f) * (size / 1024.0f); };
+    auto toPxY = [&](float v) { return cy + (v - 512.0f) * (size / 1024.0f); };
+    ComPtr<ID2D1StrokeStyle> roundStyle;
+    if (getD2D().d2dFactory) {
+      D2D1_STROKE_STYLE_PROPERTIES props{};
+      props.startCap = D2D1_CAP_STYLE_ROUND;
+      props.endCap = D2D1_CAP_STYLE_ROUND;
+      getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
+    }
+    rt->DrawLine(D2D1::Point2F(toPxX(672.0f), toPxY(396.0f)),
+                 D2D1::Point2F(toPxX(892.0f), toPxY(628.0f)),
+                 br.Get(), strokeW, roundStyle.Get());
+    rt->DrawLine(D2D1::Point2F(toPxX(892.0f), toPxY(396.0f)),
+                 D2D1::Point2F(toPxX(672.0f), toPxY(628.0f)),
+                 br.Get(), strokeW, roundStyle.Get());
+  }
+}
+
+void drawChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool down, D2D1_COLOR_F color) {
+  if (!rt) return;
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
+  float stroke = max(1.3f, size * 0.16f);
+  float half = size * 0.36f;
+  if (down) {
+    rt->DrawLine({cx - half * 1.15f, cy - half * 0.45f}, {cx, cy + half * 0.55f}, br.Get(), stroke);
+    rt->DrawLine({cx, cy + half * 0.55f}, {cx + half * 1.15f, cy - half * 0.45f}, br.Get(), stroke);
+  } else {
+    rt->DrawLine({cx - half * 0.45f, cy - half * 1.15f}, {cx + half * 0.55f, cy}, br.Get(), stroke);
+    rt->DrawLine({cx + half * 0.55f, cy}, {cx - half * 0.45f, cy + half * 1.15f}, br.Get(), stroke);
+  }
+}
+
+}  // namespace
+
+HudOverlay::~HudOverlay() {
+  destroy();
+}
+
+bool HudOverlay::ensureD2DResources() {
+  return getD2D().init();
+}
+
+int HudOverlay::currentDpi() const {
+  static auto pGetDpi = reinterpret_cast<GetDpiForWindowFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  if (pGetDpi && ownerHwnd_) {
+    UINT d = pGetDpi(ownerHwnd_);
+    if (d >= 96) return static_cast<int>(d);
+  }
+  return 96;
+}
+
+int64_t HudOverlay::currentElapsedSeconds() const {
+  if (telemetry_.startedAtMs > 0) {
+    auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::system_clock::now().time_since_epoch())
+                     .count();
+    if (nowMs >= telemetry_.startedAtMs) {
+      return (nowMs - telemetry_.startedAtMs) / 1000;
+    }
+  }
+  if (fallbackStartTick_ == 0) return 0;
+  ULONGLONG nowTick = GetTickCount64();
+  return nowTick >= fallbackStartTick_ ? static_cast<int64_t>((nowTick - fallbackStartTick_) / 1000ULL) : 0;
+}
+
+void HudOverlay::refreshNetworkLabelIfNeeded() {
+  ULONGLONG now = GetTickCount64();
+  if (lastNetCheckTick_ == 0 || now - lastNetCheckTick_ >= 5000ULL) {
+    lastNetCheckTick_ = now;
+    networkLabel_ = queryActiveWindowsNetworkLabel();
+  }
+}
+
+bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks) {
+  if (!d2dRetained_) {
+    getD2D().retain();
+    d2dRetained_ = true;
+  }
+  ensureD2DResources();
+  ownerHwnd_ = ownerHwnd;
+  hInst_ = hInst;
+  callbacks_ = std::move(callbacks);
+  fallbackStartTick_ = GetTickCount64();
+  refreshNetworkLabelIfNeeded();
+
+  WNDCLASSEXW wcNet{};
+  wcNet.cbSize = sizeof(wcNet);
+  wcNet.lpfnWndProc = netHudWndProc;
+  wcNet.hInstance = hInst_;
+  wcNet.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcNet.lpszClassName = L"LDQViewerNetHud";
+  RegisterClassExW(&wcNet);
+
+  WNDCLASSEXW wcCap{};
+  wcCap.cbSize = sizeof(wcCap);
+  wcCap.lpfnWndProc = capsuleWndProc;
+  wcCap.hInstance = hInst_;
+  wcCap.hCursor = LoadCursorW(nullptr, IDC_HAND);
+  wcCap.lpszClassName = L"LDQViewerCapsule";
+  RegisterClassExW(&wcCap);
+
+  WNDCLASSEXW wcPanel{};
+  wcPanel.cbSize = sizeof(wcPanel);
+  wcPanel.lpfnWndProc = panelWndProc;
+  wcPanel.hInstance = hInst_;
+  wcPanel.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcPanel.lpszClassName = L"LDQViewerHudPanel";
+  RegisterClassExW(&wcPanel);
+
+  WNDCLASSEXW wcWait{};
+  wcWait.cbSize = sizeof(wcWait);
+  wcWait.lpfnWndProc = waitWndProc;
+  wcWait.hInstance = hInst_;
+  wcWait.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcWait.lpszClassName = L"LDQViewerWaitModal";
+  RegisterClassExW(&wcWait);
+
+  netHudHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+      L"LDQViewerNetHud",
+      L"",
+      WS_POPUP,
+      0, 0, 180, 190,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!netHudHwnd_) return false;
+
+  capsuleHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      L"LDQViewerCapsule",
+      L"",
+      WS_POPUP,
+      0, 0, 80, 32,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!capsuleHwnd_) return false;
+
+  panelHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+      L"LDQViewerHudPanel",
+      L"",
+      WS_POPUP,
+      0, 0, 580, 540,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!panelHwnd_) return false;
+
+  waitHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      L"LDQViewerWaitModal",
+      L"",
+      WS_POPUP,
+      0, 0, 400, 206,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!waitHwnd_) return false;
+
+  rebuildLayouts(currentDpi());
+  reposition();
+  syncVisibility();
+  return true;
+}
+
+void HudOverlay::destroy() {
+  if (waitHwnd_) {
+    DestroyWindow(waitHwnd_);
+    waitHwnd_ = nullptr;
+  }
+  if (panelHwnd_) {
+    DestroyWindow(panelHwnd_);
+    panelHwnd_ = nullptr;
+  }
+  if (capsuleHwnd_) {
+    DestroyWindow(capsuleHwnd_);
+    capsuleHwnd_ = nullptr;
+  }
+  if (netHudHwnd_) {
+    DestroyWindow(netHudHwnd_);
+    netHudHwnd_ = nullptr;
+  }
+  if (d2dRetained_) {
+    d2dRetained_ = false;
+    getD2D().release();
+  }
+}
+
+void HudOverlay::syncVisibility() {
+  const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
+  if (!ownerShown) {
+    if (netHudHwnd_) ShowWindow(netHudHwnd_, SW_HIDE);
+    if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
+    if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
+    if (waitHwnd_) ShowWindow(waitHwnd_, SW_HIDE);
+    syncZOrder(true);
+    return;
+  }
+  const bool showNet = showStatsHud_ && (isConnected_ || isConnecting_);
+  if (netHudHwnd_) {
+    ShowWindow(netHudHwnd_, showNet ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
+  if (capsuleHwnd_) {
+    ShowWindow(capsuleHwnd_, panelOpen_ ? SW_HIDE : SW_SHOWNOACTIVATE);
+  }
+  const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  if (waitHwnd_) {
+    ShowWindow(waitHwnd_, waitActive ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
+  syncZOrder(true);
+}
+
+void HudOverlay::syncZOrder(bool force) {
+  if (!ownerHwnd_) return;
+
+  auto isOverlayHwnd = [&](HWND h) -> bool {
+    return h && (h == netHudHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_);
+  };
+  auto isTopmost = [](HWND h) -> bool {
+    return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  };
+  auto isWindowAbove = [](HWND topCandidate, HWND lowerHwnd) -> bool {
+    if (!topCandidate || !lowerHwnd || topCandidate == lowerHwnd) return false;
+    for (HWND cur = GetWindow(lowerHwnd, GW_HWNDPREV); cur != nullptr; cur = GetWindow(cur, GW_HWNDPREV)) {
+      if (cur == topCandidate) return true;
+    }
+    return false;
+  };
+  auto findVisibleNonTopmostAboveOwner = [&]() -> HWND {
+    for (HWND cur = GetWindow(ownerHwnd_, GW_HWNDPREV); cur != nullptr; cur = GetWindow(cur, GW_HWNDPREV)) {
+      if (isOverlayHwnd(cur)) continue;
+      if (!IsWindowVisible(cur) || isTopmost(cur)) continue;
+      return cur;
+    }
+    return nullptr;
+  };
+
+  auto isViewerForeground = [&]() -> bool {
+    if (!ownerVisible_ || !IsWindowVisible(ownerHwnd_) || IsIconic(ownerHwnd_)) {
+      return false;
+    }
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    if (fg == ownerHwnd_ || isOverlayHwnd(fg) || IsChild(ownerHwnd_, fg)) {
+      return true;
+    }
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return fgPid != 0 && fgPid == GetCurrentProcessId();
+  };
+
+  const bool wantTopmost = isViewerForeground();
+  const HWND aboveNonTop = wantTopmost ? nullptr : findVisibleNonTopmostAboveOwner();
+
+  const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  if (!force && topmostApplied_ == wantTopmost) {
+    bool healthy = true;
+    HWND overlays[4] = {
+        (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
+        (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
+        (panelHwnd_ && panelOpen_ && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
+        (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
+    };
+    for (HWND h : overlays) {
+      if (!h) continue;
+      if (wantTopmost) {
+        if (!isTopmost(h)) {
+          healthy = false;
+          break;
+        }
+      } else {
+        // Placing with HWND_NOTOPMOST alone puts an ex-topmost popup at the top of the non-topmost
+        // band (above the newly activated app); ensure each overlay sits strictly below aboveNonTop
+        // while staying above ownerHwnd_.
+        if (isTopmost(h) || !isWindowAbove(h, ownerHwnd_) ||
+            (aboveNonTop && isWindowAbove(h, aboveNonTop))) {
+          healthy = false;
+          break;
+        }
+      }
+    }
+    if (healthy) return;
+  }
+  topmostApplied_ = wantTopmost;
+
+  const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (wantTopmost ? 0u : SWP_NOOWNERZORDER);
+  HWND insertAfter = wantTopmost ? HWND_TOPMOST : (aboveNonTop ? aboveNonTop : HWND_NOTOPMOST);
+  auto applyZ = [&](HWND h) {
+    if (!h || !IsWindowVisible(h)) return;
+    SetWindowPos(h, insertAfter, 0, 0, 0, 0, flags);
+    if (!wantTopmost && isTopmost(h)) {
+      SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+      if (aboveNonTop) {
+        SetWindowPos(h, aboveNonTop, 0, 0, 0, 0, flags);
+      }
+    }
+  };
+  applyZ(netHudHwnd_);
+  applyZ(capsuleHwnd_);
+  if (waitActive) {
+    applyZ(waitHwnd_);
+  }
+  if (panelOpen_) {
+    applyZ(panelHwnd_);
+  }
+}
+
+void HudOverlay::setOwnerVisible(bool visible) {
+  ownerVisible_ = visible;
+  if (!visible) closePanel();
+  syncVisibility();
+}
+
+void HudOverlay::closePanel() {
+  if (!panelOpen_) return;
+  panelOpen_ = false;
+  hoverPanelIdx_ = -1;
+  draggingSlider_ = false;
+  dragSliderIdx_ = -1;
+  expandResPicker_ = false;
+  expandScalePicker_ = false;
+  if (panelHwnd_) ShowWindow(panelHwnd_, SW_HIDE);
+  syncVisibility();
+  rebuildLayouts(currentDpi());
+  reposition();
+  if (callbacks_.onPanelClosed) callbacks_.onPanelClosed();
+}
+
+void HudOverlay::openControlPanel() {
+  if (panelOpen_) closePanel();
+  else openPanel();
+}
+
+void HudOverlay::openPanel() {
+  if (!panelHwnd_) return;
+  panelOpen_ = true;
+  activeTab_ = 0;
+  expandResPicker_ = false;
+  expandScalePicker_ = false;
+  draggingSlider_ = false;
+  dragSliderIdx_ = -1;
+  panelScrollY_ = 0;
+  hoverPanelIdx_ = -1;
+  if (callbacks_.onPanelOpened) callbacks_.onPanelOpened();
+  syncVisibility();
+  rebuildPanelLayout(currentDpi());
+  reposition();
+  ShowWindow(panelHwnd_, SW_SHOW);
+  syncZOrder(true);
+  SetForegroundWindow(panelHwnd_);
+  SetFocus(panelHwnd_);
+}
+
+void HudOverlay::applyStreamSettingsRefresh() {
+  if (callbacks_.onApplyStreamSettings) {
+    callbacks_.onApplyStreamSettings(
+        cfg_.streamFps, cfg_.targetBitrateMbps, cfg_.preferHevc,
+        cfg_.useVirtualDisplay, cfg_.privacyScreen, cfg_.redirectAudio,
+        cfg_.lockOnDisconnect, cfg_.blockHostInput);
+  }
+  rebuildLayouts(currentDpi());
+  reposition();
+}
+
+bool HudOverlay::isSliderItem(int idx) const {
+  return idx >= 0 && static_cast<size_t>(idx) < panelHits_.size() &&
+         panelHits_[static_cast<size_t>(idx)].style == HitItem::Style::SLIDER &&
+         panelHits_[static_cast<size_t>(idx)].enabled;
+}
+
+int HudOverlay::evaluateSliderValueAt(int idx, int localX) const {
+  if (idx < 0 || static_cast<size_t>(idx) >= panelHits_.size()) return 0;
+  const auto& item = panelHits_[static_cast<size_t>(idx)];
+  int dpi = currentDpi();
+  int thumbR = scalePx(7, dpi);
+  int trackL = item.rc.left + thumbR;
+  int trackR = item.rc.right - thumbR;
+  int span = max(1, trackR - trackL);
+  float frac = std::clamp(static_cast<float>(localX - trackL) / static_cast<float>(span), 0.0f, 1.0f);
+  int minVal = 1;
+  int maxVal = max(minVal + 1, item.arg2);
+  return std::clamp(
+      minVal + static_cast<int>(std::lround(frac * static_cast<float>(maxVal - minVal))),
+      minVal,
+      maxVal);
+}
+
+void HudOverlay::startSliderDrag(int idx, POINT pt) {
+  if (!isSliderItem(idx) || !panelHwnd_) return;
+  draggingSlider_ = true;
+  dragSliderIdx_ = idx;
+  SetCapture(panelHwnd_);
+  updateSliderDrag(pt, false);
+}
+
+void HudOverlay::updateSliderDrag(POINT pt, bool finish) {
+  if (!draggingSlider_) return;
+  int targetIdx = dragSliderIdx_;
+  if (!isSliderItem(targetIdx)) {
+    for (size_t i = 0; i < panelHits_.size(); ++i) {
+      if (panelHits_[i].style == HitItem::Style::SLIDER && panelHits_[i].enabled) {
+        targetIdx = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (isSliderItem(targetIdx)) {
+    int val = evaluateSliderValueAt(targetIdx, pt.x);
+    if (panelHits_[static_cast<size_t>(targetIdx)].action == HitItem::Action::SET_STREAM_BITRATE_SLIDER &&
+        cfg_.targetBitrateMbps != val) {
+      cfg_.targetBitrateMbps = val;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      dragSliderIdx_ = -1;
+      for (size_t i = 0; i < panelHits_.size(); ++i) {
+        if (panelHits_[i].style == HitItem::Style::SLIDER &&
+            panelHits_[i].action == HitItem::Action::SET_STREAM_BITRATE_SLIDER) {
+          dragSliderIdx_ = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+  }
+  if (finish) {
+    draggingSlider_ = false;
+    dragSliderIdx_ = -1;
+    if (GetCapture() == panelHwnd_) {
+      ReleaseCapture();
+    }
+    applyStreamSettingsRefresh();
+  }
+}
+
+bool HudOverlay::clickPanelItemForTest(const std::wstring& exactLabel) {
+  return clickPanelItemAtFractionForTest(exactLabel, 0.5f);
+}
+
+bool HudOverlay::clickPanelItemAtFractionForTest(const std::wstring& exactLabel, float frac) {
+  float f = std::clamp(frac, 0.0f, 1.0f);
+  for (const auto& item : panelHits_) {
+    if (item.label == exactLabel && item.enabled) {
+      int cx = static_cast<int>(item.rc.left) +
+               static_cast<int>(std::lround(f * static_cast<float>(std::max<LONG>(0L, item.rc.right - item.rc.left))));
+      int cy = (item.rc.top + item.rc.bottom) / 2;
+      if (item.scrollable) {
+        int viewportH = max(1, panelFooterTop_ - panelHeaderBottom_);
+        if (cy - panelScrollY_ > panelFooterTop_ - 2 || cy - panelScrollY_ < panelHeaderBottom_ + 2) {
+          int maxScroll = max(0, panelContentH_ - panelHeaderBottom_ - viewportH);
+          panelScrollY_ = std::clamp(cy - (panelHeaderBottom_ + viewportH / 2), 0, maxScroll);
+        }
+        cy -= panelScrollY_;
+      }
+      handlePanelClick(POINT{cx, cy});
+      return true;
+    }
+  }
+  return false;
+}
+
+void HudOverlay::updateState(
+    const ViewerConfig& cfg,
+    const ViewerTelemetry& telemetry,
+    int actualW,
+    int actualH,
+    bool isConnected,
+    bool isConnecting,
+    bool isFullscreen,
+    bool isInterceptActive,
+    const std::string& statusNotice,
+    bool isInterceptTempSuspended,
+    bool isAdaptingResolution,
+    bool isHostUpdating,
+    int hostUpdatingWaitSec,
+    bool isReconnecting) {
+  cfg_ = cfg;
+  telemetry_ = telemetry;
+  actualW_ = actualW;
+  actualH_ = actualH;
+  isConnected_ = isConnected;
+  isConnecting_ = isConnecting;
+  isFullscreen_ = isFullscreen;
+  isInterceptActive_ = isInterceptActive;
+  isTempSuspended_ = cfg.interceptSystemKeys && isInterceptTempSuspended;
+  isAdaptingResolution_ = isAdaptingResolution;
+  isHostUpdating_ = isHostUpdating;
+  isReconnecting_ = !isHostUpdating && isReconnecting;
+  hostUpdatingWaitSec_ = max(0, hostUpdatingWaitSec);
+  statusNotice_ = statusNotice;
+  refreshNetworkLabelIfNeeded();
+
+  if ((isHostUpdating_ || isReconnecting_) && panelOpen_) {
+    closePanel();
+    return;
+  }
+
+  rebuildLayouts(currentDpi());
+  reposition();
+  syncVisibility();
+}
+
+void HudOverlay::updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal) {
+  streamFpsNow_ = fps;
+  streamRxMbps_ = rxMbps;
+  if (!codecTag.empty()) {
+    streamCodecTag_ = codecTag;
+  }
+  if (retransTotal >= 0) {
+    streamRetransTotal_ = retransTotal;
+  }
+  if (!netHudHwnd_ && !panelHwnd_) return;
+  rebuildLayouts(currentDpi());
+  reposition();
+}
+
+void HudOverlay::tickElapsed() {
+  if (!ownerVisible_) return;
+  int64_t sec = currentElapsedSeconds();
+  if (sec == lastRenderedElapsedSec_) return;
+  lastRenderedElapsedSec_ = sec;
+  refreshNetworkLabelIfNeeded();
+  int dpi = currentDpi();
+  rebuildNetHudLayout(dpi);
+  repositionNetHud();
+  if (panelOpen_) {
+    rebuildPanelLayout(dpi);
+    repositionPanel();
+  }
+  if (isWaitModalVisible() && !panelOpen_) {
+    rebuildWaitLayout(dpi);
+    repositionWaitModal();
+  }
+}
+
+void HudOverlay::rebuildLayouts(int dpi) {
+  rebuildNetHudLayout(dpi);
+  rebuildCapsuleLayout(dpi);
+  if (panelOpen_) {
+    rebuildPanelLayout(dpi);
+  }
+  if (isWaitModalVisible() && !panelOpen_) {
+    rebuildWaitLayout(dpi);
+  }
+}
+
+void HudOverlay::rebuildNetHudLayout(int dpi) {
+  int64_t sec = currentElapsedSeconds();
+  lastRenderedElapsedSec_ = sec;
+  netHudLines_ = hud_fmt::buildNetworkHudLines(
+      cfg_, telemetry_, actualW_, actualH_, sec, streamFpsNow_, streamRxMbps_, streamCodecTag_, networkLabel_);
+  if (isTempSuspended_) {
+    netHudLines_.push_back({L"热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Alt 恢复", true});
+  }
+  if (isAdaptingResolution_) {
+    std::wstring msg = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在适配分辨率，画面将短暂刷新...";
+    netHudLines_.push_back({msg, false, true});
+  }
+
+  auto fmt = createNetHudTextFormat(dpi);
+  int maxW = scalePx(80, dpi);
+  for (const auto& line : netHudLines_) {
+    maxW = max(maxW, measureTextPxDWrite(line.text, fmt.Get()));
+  }
+
+  int padX = 0, padY = 0, lineH = 0;
+  computeNetHudMetrics(dpi, padX, padY, lineH);
+  netHudW_ = maxW + padX * 2 + scalePx(2, dpi);
+  netHudH_ = static_cast<int>(netHudLines_.size()) * lineH + padY * 2;
+}
+
+void HudOverlay::rebuildCapsuleLayout(int dpi) {
+  if (isCompactControlIconMode()) {
+    int sz = scalePx(40, dpi);
+    capsuleW_ = sz;
+    capsuleH_ = sz;
+    return;
+  }
+  auto fmt = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  std::wstring capLabel = capsuleDisplayText();
+  int txtW = measureTextPxDWrite(capLabel, fmt.Get());
+  int padL = scalePx(11, dpi);
+  int padR = scalePx(12, dpi);
+  int dotSz = scalePx(8, dpi);
+  int gap = scalePx(7, dpi);
+  capsuleW_ = padL + dotSz + gap + txtW + padR;
+  capsuleH_ = scalePx(31, dpi);
+}
+
+void HudOverlay::rebuildPanelLayout(int dpi) {
+  panelHits_.clear();
+  panelCards_.clear();
+  panelDividers_.clear();
+  panelSegTracks_.clear();
+  panelTexts_.clear();
+  panelStaticRoutes_.clear();
+
+  int clientW = 1280;
+  int clientH = 800;
+  if (ownerHwnd_) {
+    RECT rc{};
+    GetClientRect(ownerHwnd_, &rc);
+    if (rc.right > rc.left) clientW = rc.right - rc.left;
+    if (rc.bottom > rc.top) clientH = rc.bottom - rc.top;
+  }
+
+  bool wide = clientW >= scalePx(720, dpi);
+  int targetW = wide ? scalePx(380, dpi) : scalePx(352, dpi);
+  panelW_ = std::clamp(targetW, min(scalePx(310, dpi), max(280, clientW - scalePx(20, dpi))),
+                       max(scalePx(310, dpi), clientW - scalePx(20, dpi)));
+  int pad = scalePx(12, dpi);
+  int contentW = panelW_ - pad * 2;
+  bool isStream = (cfg_.sessionProtocol == "DIRECT_STREAM");
+
+  // --- Fixed Compact Header (56dp) ---
+  {
+    int hy = scalePx(12, dpi);
+    int btnW = scalePx(48, dpi);
+    int btnH = scalePx(28, dpi);
+    HitItem closeBtn{};
+    closeBtn.rc = {panelW_ - pad - btnW, hy + scalePx(2, dpi), panelW_ - pad, hy + scalePx(2, dpi) + btnH};
+    closeBtn.action = HitItem::Action::CLOSE_PANEL;
+    closeBtn.style = HitItem::Style::TEXT_BTN;
+    closeBtn.label = L"收起";
+    closeBtn.scrollable = false;
+    panelHits_.push_back(closeBtn);
+
+    if (activeTab_ != 0) {
+      int backW = scalePx(68, dpi);
+      HitItem backBtn{};
+      backBtn.rc = {pad - scalePx(4, dpi), hy + scalePx(2, dpi), pad - scalePx(4, dpi) + backW, hy + scalePx(2, dpi) + btnH};
+      backBtn.action = HitItem::Action::NAV_PAGE;
+      backBtn.style = HitItem::Style::BACK_BTN;
+      backBtn.arg1 = 0;
+      backBtn.label = L"‹ 返回";
+      backBtn.scrollable = false;
+      panelHits_.push_back(backBtn);
+
+      const wchar_t* pageTitle = L"控制面板";
+      if (activeTab_ == 1) pageTitle = L"显示与画质";
+      else if (activeTab_ == 2) pageTitle = L"安全与隐私";
+      else if (activeTab_ == 3) pageTitle = L"网络与线路";
+      else if (activeTab_ == 4) pageTitle = L"更多设置";
+      PanelText titlePt{};
+      titlePt.rc = {pad + backW + scalePx(4, dpi), hy + scalePx(2, dpi), panelW_ - pad - btnW - scalePx(4, dpi), hy + scalePx(2, dpi) + btnH};
+      titlePt.text = pageTitle;
+      titlePt.fontRole = 0;
+      titlePt.colorRole = 0;
+      titlePt.alignCenter = true;
+      titlePt.scrollable = false;
+      panelTexts_.push_back(titlePt);
+    }
+  }
+  panelHeaderBottom_ = scalePx(56, dpi);
+
+  // --- Scrollable Content ---
+  auto fmtChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  auto fmtTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+
+  int cy = panelHeaderBottom_ + scalePx(12, dpi);
+  int secTitleH = scalePx(18, dpi);
+  int chipH = scalePx(30, dpi);
+  int chipGap = scalePx(6, dpi);
+
+  auto addSecTitle = [&](const wchar_t* title) {
+    PanelText pt{};
+    pt.rc = {pad, cy, panelW_ - pad, cy + secTitleH};
+    pt.text = title;
+    pt.fontRole = 0;
+    pt.colorRole = 1;
+    panelTexts_.push_back(pt);
+    cy += secTitleH + scalePx(7, dpi);
+  };
+
+  auto addResolutionAndScaleRows = [&](int cardPadX, int& innerY) {
+    wchar_t resVal[64];
+    if (cfg_.width == 0 && cfg_.height == 0) {
+      swprintf_s(resVal, L"跟随窗口 (%d×%d)", actualW_, actualH_);
+    } else {
+      swprintf_s(resVal, L"%d×%d", cfg_.width, cfg_.height);
+    }
+    int navH = scalePx(46, dpi);
+    {
+      HitItem row{};
+      row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+      row.action = HitItem::Action::TOGGLE_RES_PICKER;
+      row.style = HitItem::Style::NAV_ROW;
+      row.label = L"分辨率";
+      row.subLabel = resVal;
+      row.selected = expandResPicker_;
+      panelHits_.push_back(row);
+      innerY += navH;
+    }
+
+    if (expandResPicker_) {
+      innerY += scalePx(4, dpi);
+      struct ResPreset { const wchar_t* label; int w; int h; };
+      const ResPreset resList[] = {
+          {L"跟随窗口", 0, 0},
+          {L"4K 3840×2160", 3840, 2160},
+          {L"2K 2560×1440", 2560, 1440},
+          {L"1920×1200", 1920, 1200},
+          {L"1080p", 1920, 1080},
+          {L"720p", 1280, 720},
+      };
+      int cx = pad + cardPadX;
+      for (const auto& rp : resList) {
+        int cw = measureTextPxDWrite(rp.label, fmtChip.Get()) + scalePx(20, dpi);
+        if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+          cx = pad + cardPadX;
+          innerY += chipH + chipGap;
+        }
+        HitItem item{};
+        item.rc = {cx, innerY, cx + cw, innerY + chipH};
+        item.action = HitItem::Action::SET_RES;
+        item.style = HitItem::Style::CHIP;
+        item.arg1 = rp.w;
+        item.arg2 = rp.h;
+        item.label = rp.label;
+        item.selected = (cfg_.width == rp.w && cfg_.height == rp.h);
+        panelHits_.push_back(item);
+        cx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(10, dpi);
+    }
+
+    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+    wchar_t scVal[32];
+    if (cfg_.scalePercent <= 0) wcscpy_s(scVal, L"默认 (100%)");
+    else swprintf_s(scVal, L"%d%%", cfg_.scalePercent);
+    {
+      HitItem row{};
+      row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+      row.action = HitItem::Action::TOGGLE_SCALE_PICKER;
+      row.style = HitItem::Style::NAV_ROW;
+      row.label = L"显示缩放";
+      row.subLabel = scVal;
+      row.selected = expandScalePicker_;
+      panelHits_.push_back(row);
+      innerY += navH;
+    }
+
+    if (expandScalePicker_) {
+      innerY += scalePx(4, dpi);
+      const int scales[] = {0, 100, 125, 150, 175, 200, 225, 250};
+      int cx = pad + cardPadX;
+      for (int sc : scales) {
+        wchar_t buf[16];
+        if (sc == 0) wcscpy_s(buf, L"默认");
+        else swprintf_s(buf, L"%d%%", sc);
+        int cw = measureTextPxDWrite(buf, fmtChip.Get()) + scalePx(18, dpi);
+        if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+          cx = pad + cardPadX;
+          innerY += chipH + chipGap;
+        }
+        HitItem item{};
+        item.rc = {cx, innerY, cx + cw, innerY + chipH};
+        item.action = HitItem::Action::SET_SCALE;
+        item.style = HitItem::Style::CHIP;
+        item.arg1 = sc;
+        item.label = buf;
+        item.selected = (cfg_.scalePercent == sc);
+        panelHits_.push_back(item);
+        cx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(8, dpi);
+    }
+  };
+
+  if (activeTab_ == 0) {
+    // --- PAGE 0: HOME (4 Quick Hero Tiles + Core Input Card + 4 Clean Category Nav Rows) ---
+    {
+      int tileGap = scalePx(6, dpi);
+      int tileW = (contentW - tileGap * 3) / 4;
+      int tileH = scalePx(64, dpi);
+      struct HeroSpec {
+        std::wstring label;
+        HitItem::Action action;
+        int iconId;
+        bool selected;
+        bool danger;
+      };
+      HeroSpec tiles[4] = {
+          {L"退出远控", HitItem::Action::DISCONNECT, kIconPower, false, true},
+          {isFullscreen_ ? L"退出全屏" : L"全屏模式", HitItem::Action::TOGGLE_FULLSCREEN, kIconFullscreen, isFullscreen_, false},
+          isStream
+              ? HeroSpec{cfg_.redirectAudio ? L"声音开启" : L"已静音", HitItem::Action::TOGGLE_STREAM_AUDIO,
+                         cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, cfg_.redirectAudio, false}
+              : HeroSpec{L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false},
+          isStream
+              ? HeroSpec{L"刷新画面", HitItem::Action::REQUEST_IDR, kIconRefresh, false, false}
+              : HeroSpec{L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false},
+      };
+      for (int i = 0; i < 4; ++i) {
+        int tx = pad + i * (tileW + tileGap);
+        HitItem tile{};
+        tile.rc = {tx, cy, tx + tileW, cy + tileH};
+        tile.action = tiles[i].action;
+        tile.style = HitItem::Style::HERO_TILE;
+        tile.arg2 = tiles[i].iconId;
+        tile.label = tiles[i].label;
+        tile.selected = tiles[i].selected;
+        tile.danger = tiles[i].danger;
+        panelHits_.push_back(tile);
+      }
+      cy += tileH + scalePx(12, dpi);
+    }
+
+    // Core Keyboard Interception + Quick System/Clipboard Chips Card
+    {
+      int cardStart = cy;
+      int cardPadX = scalePx(10, dpi);
+      int innerY = cy + scalePx(6, dpi);
+      int swH = scalePx(46, dpi);
+
+      const wchar_t* intSub = cfg_.interceptSystemKeys
+          ? (isTempSuspended_
+                 ? L"已暂停 · 点击画面或 Ctrl+Alt 恢复"
+                 : (isInterceptActive_
+                        ? L"生效中 · 轻按 Ctrl+Alt 可临时暂停"
+                        : L"获焦自动拦截，失焦自动放行"))
+          : L"系统快捷键仅在本机生效";
+
+      HitItem sw{};
+      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + swH};
+      sw.action = HitItem::Action::TOGGLE_INTERCEPT;
+      sw.style = HitItem::Style::SWITCH_ROW;
+      sw.label = L"全键盘按键拦截";
+      sw.subLabel = intSub;
+      sw.selected = cfg_.interceptSystemKeys;
+      panelHits_.push_back(sw);
+      innerY += swH + scalePx(4, dpi);
+
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+      innerY += scalePx(8, dpi);
+
+      int btnH = scalePx(32, dpi);
+      int btnGap = scalePx(6, dpi);
+      int innerW = contentW - cardPadX * 2;
+      if (isStream) {
+        // Weighted single row matching Android HOME action card: Win 键 / Ctrl+Alt+Del / 同步剪贴板
+        int w0 = static_cast<int>(std::lround((innerW - btnGap * 2) * (0.90 / 3.20)));
+        int w1 = static_cast<int>(std::lround((innerW - btnGap * 2) * (1.25 / 3.20)));
+        int w2 = (innerW - btnGap * 2) - w0 - w1;
+        const int widths[3] = {w0, w1, w2};
+        const struct { const wchar_t* label; HitItem::Action action; } chips[3] = {
+            {L"Win 键", HitItem::Action::SEND_WIN},
+            {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
+            {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
+        };
+        int bx = pad + cardPadX;
+        for (int i = 0; i < 3; ++i) {
+          HitItem btn{};
+          btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
+          btn.action = chips[i].action;
+          btn.style = HitItem::Style::ACTION_CHIP;
+          btn.label = chips[i].label;
+          panelHits_.push_back(btn);
+          bx += widths[i] + btnGap;
+        }
+        innerY += btnH + scalePx(10, dpi);
+      } else {
+        int btnW = (innerW - btnGap) / 2;
+        const struct { const wchar_t* label; HitItem::Action action; } chips[2] = {
+            {L"Win 键", HitItem::Action::SEND_WIN},
+            {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
+        };
+        for (int i = 0; i < 2; ++i) {
+          int bx = pad + cardPadX + i * (btnW + btnGap);
+          HitItem btn{};
+          btn.rc = {bx, innerY, bx + btnW, innerY + btnH};
+          btn.action = chips[i].action;
+          btn.style = HitItem::Style::ACTION_CHIP;
+          btn.label = chips[i].label;
+          panelHits_.push_back(btn);
+        }
+        innerY += btnH + scalePx(10, dpi);
+      }
+
+      if (isTempSuspended_) {
+        HitItem resBtn{};
+        resBtn.rc = {pad + cardPadX, innerY - scalePx(2, dpi), panelW_ - pad - cardPadX, innerY - scalePx(2, dpi) + btnH};
+        resBtn.action = HitItem::Action::RESUME_TEMP_INTERCEPT;
+        resBtn.style = HitItem::Style::ACTION_CHIP;
+        resBtn.label = L"恢复全键盘拦截";
+        panelHits_.push_back(resBtn);
+        innerY += btnH + scalePx(8, dpi);
+      }
+
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    }
+
+    // Category Navigation Rows Card (Clean single-line titles synced with Android: 显示与画质 / 安全与隐私 / 网络与线路 / 更多设置)
+    {
+      int cardStart = cy;
+      int cardPadX = scalePx(12, dpi);
+      int innerY = cy + scalePx(2, dpi);
+      int navH = scalePx(44, dpi);
+
+      struct NavSpec { const wchar_t* label; int page; };
+      NavSpec navs[4] = {
+          {L"显示与画质", 1},
+          {L"安全与隐私", 2},
+          {L"网络与线路", 3},
+          {L"更多设置", 4},
+      };
+      for (int i = 0; i < 4; ++i) {
+        if (i > 0) {
+          panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+        }
+        HitItem row{};
+        row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+        row.action = HitItem::Action::NAV_PAGE;
+        row.style = HitItem::Style::NAV_ROW;
+        row.arg1 = navs[i].page;
+        row.label = navs[i].label;
+        panelHits_.push_back(row);
+        innerY += navH;
+      }
+      innerY += scalePx(2, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    }
+  } else if (activeTab_ == 1) {
+    // --- PAGE 1: 显示与画质 ---
+    int cardPadX = scalePx(12, dpi);
+
+    // Card 1: Collapsible Resolution + Display Scale Rows
+    {
+      int cardStart = cy;
+      int innerY = cy + scalePx(2, dpi);
+      addResolutionAndScaleRows(cardPadX, innerY);
+      innerY += scalePx(2, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    }
+
+    // Card 2: Stream FPS / Bitrate (Chips + Slider) / Codec Controls
+    if (isStream) {
+      addSecTitle(L"帧率与码率");
+      int cardStart = cy;
+      int innerY = cy + scalePx(10, dpi);
+      int segH = scalePx(34, dpi);
+      int innerPad = scalePx(3, dpi);
+      int gap = scalePx(3, dpi);
+      int trackW = contentW - cardPadX * 2;
+
+      auto addSegGroup = [&](const wchar_t* title, const std::vector<std::wstring>& labels,
+                             const std::vector<int>& args, int selectedArg, HitItem::Action action) {
+        if (title) {
+          panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)}, title, 1, 1, false});
+          innerY += scalePx(22, dpi);
+        }
+
+        RECT trackRc{pad + cardPadX, innerY, pad + cardPadX + trackW, innerY + segH};
+        panelSegTracks_.push_back(trackRc);
+
+        int count = static_cast<int>(labels.size());
+        int cellW = (trackW - innerPad * 2 - gap * (count - 1)) / max(1, count);
+        for (int i = 0; i < count; ++i) {
+          int x1 = trackRc.left + innerPad + i * (cellW + gap);
+          int x2 = (i == count - 1) ? (trackRc.right - innerPad) : (x1 + cellW);
+          HitItem seg{};
+          seg.rc = {x1, trackRc.top + innerPad, x2, trackRc.bottom - innerPad};
+          seg.action = action;
+          seg.style = HitItem::Style::SEG_ITEM;
+          seg.arg1 = args[static_cast<size_t>(i)];
+          seg.label = labels[static_cast<size_t>(i)];
+          seg.selected = (seg.arg1 == selectedArg);
+          panelHits_.push_back(seg);
+        }
+        innerY += segH + scalePx(12, dpi);
+      };
+
+      addSegGroup(
+          nullptr,
+          {L"30 fps", L"60 fps", L"90 fps", L"120 fps"},
+          {30, 60, 90, 120},
+          cfg_.streamFps,
+          HitItem::Action::SET_STREAM_FPS);
+
+      // Bitrate Header ("目标码率" left + "自动" / "XX Mbps" mono right)
+      {
+        wchar_t brVal[32];
+        if (cfg_.targetBitrateMbps <= 0) wcscpy_s(brVal, L"自动");
+        else swprintf_s(brVal, L"%d Mbps", cfg_.targetBitrateMbps);
+        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX - scalePx(76, dpi), innerY + scalePx(18, dpi)}, L"目标码率", 1, 0, false});
+        panelTexts_.push_back({{panelW_ - pad - cardPadX - scalePx(84, dpi), innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)}, brVal, 4, 1, true});
+        innerY += scalePx(24, dpi);
+
+        // Android BITRATE_PRESETS_MBPS = {0, 2, 5, 15, 30, 60}
+        const struct { const wchar_t* label; int mbps; } kBrPresets[6] = {
+            {L"自动", 0}, {L"2M", 2}, {L"5M", 5}, {L"15M", 15}, {L"30M", 30}, {L"60M", 60},
+        };
+        int bx = pad + cardPadX;
+        for (const auto& bp : kBrPresets) {
+          int cw = measureTextPxDWrite(bp.label, fmtChip.Get()) + scalePx(18, dpi);
+          if (bx + cw > panelW_ - pad - cardPadX && bx > pad + cardPadX) {
+            bx = pad + cardPadX;
+            innerY += chipH + chipGap;
+          }
+          HitItem chip{};
+          chip.rc = {bx, innerY, bx + cw, innerY + chipH};
+          chip.action = HitItem::Action::SET_STREAM_BITRATE;
+          chip.style = HitItem::Style::CHIP;
+          chip.arg1 = bp.mbps;
+          chip.label = bp.label;
+          chip.selected = (cfg_.targetBitrateMbps == bp.mbps);
+          panelHits_.push_back(chip);
+          bx += cw + chipGap;
+        }
+        innerY += chipH + scalePx(6, dpi);
+
+        int sliderH = scalePx(24, dpi);
+        HitItem slider{};
+        slider.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + sliderH};
+        slider.action = HitItem::Action::SET_STREAM_BITRATE_SLIDER;
+        slider.style = HitItem::Style::SLIDER;
+        slider.arg1 = std::clamp(cfg_.targetBitrateMbps, 1, 100);
+        slider.arg2 = 100;
+        slider.label = L"目标码率滑块";
+        panelHits_.push_back(slider);
+        innerY += sliderH + scalePx(10, dpi);
+      }
+
+      addSegGroup(
+          L"视频编码",
+          {L"HEVC", L"H264"},
+          {1, 0},
+          cfg_.preferHevc ? 1 : 0,
+          HitItem::Action::SET_STREAM_CODEC);
+
+      innerY -= scalePx(2, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+
+      // Card 3: Virtual Display Toggle
+      {
+        int vddStart = cy;
+        int vddY = cy + scalePx(4, dpi);
+        int rowH = scalePx(46, dpi);
+        HitItem sw{};
+        sw.rc = {pad + cardPadX, vddY, panelW_ - pad - cardPadX, vddY + rowH};
+        sw.action = HitItem::Action::TOGGLE_STREAM_VDD;
+        sw.style = HitItem::Style::SWITCH_ROW;
+        sw.label = L"虚拟屏模式";
+        sw.subLabel = L"创建虚拟屏以 1:1 匹配本机分辨率";
+        sw.selected = cfg_.useVirtualDisplay;
+        panelHits_.push_back(sw);
+        vddY += rowH + scalePx(4, dpi);
+        panelCards_.push_back({{pad, vddStart, panelW_ - pad, vddY}, scalePx(12, dpi), false});
+        cy = vddY + scalePx(12, dpi);
+      }
+    }
+  } else if (activeTab_ == 2) {
+    // --- PAGE 2: 安全与隐私 (Synced with Android: only 隐私与锁屏 switches; mTLS card removed) ---
+    addSecTitle(L"隐私与锁屏");
+    int cardStart = cy;
+    int cardPadX = scalePx(12, dpi);
+    int innerY = cy + scalePx(6, dpi);
+    int rowH = scalePx(48, dpi);
+    int rowIdx = 0;
+
+    auto addSwitchRow = [&](const wchar_t* title, const wchar_t* sub, HitItem::Action act, bool checked, bool enabled = true) {
+      if (rowIdx > 0) {
+        panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+      }
+      HitItem sw{};
+      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      sw.action = act;
+      sw.style = HitItem::Style::SWITCH_ROW;
+      sw.label = title;
+      sw.subLabel = sub;
+      sw.selected = checked;
+      sw.enabled = enabled;
+      panelHits_.push_back(sw);
+      innerY += rowH;
+      ++rowIdx;
+    };
+
+    if (isStream) {
+      addSwitchRow(
+          L"隐私屏模式",
+          cfg_.useVirtualDisplay ? L"连接时熄灭电脑物理显示器，断开自动恢复" : L"需先开启「虚拟屏模式」后可用",
+          HitItem::Action::TOGGLE_STREAM_PRIVACY,
+          cfg_.useVirtualDisplay && cfg_.privacyScreen,
+          cfg_.useVirtualDisplay);
+      addSwitchRow(
+          L"断开连接后自动锁屏",
+          L"退出远控后恢复屏幕并锁定 Windows",
+          HitItem::Action::TOGGLE_STREAM_LOCK,
+          cfg_.lockOnDisconnect);
+      innerY += scalePx(6, dpi);
+    } else {
+      innerY += scalePx(6, dpi);
+      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(20, dpi)},
+                             L"当前为传统 RDP 模式，隐私屏与自动锁屏仅串流模式可用", 2, 2, false});
+      innerY += scalePx(28, dpi);
+    }
+
+    panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+    cy = innerY + scalePx(12, dpi);
+  } else if (activeTab_ == 3) {
+    // --- PAGE 3: 网络与线路 ---
+    QuickTransportSwitch quick = hud_fmt::resolveQuickTransportSwitch(cfg_, telemetry_);
+    if (quick.available || !isStream) {
+      int ax = pad;
+      if (quick.available) {
+        int cw = measureTextPxDWrite(quick.label, fmtChip.Get()) + scalePx(26, dpi);
+        HitItem item{};
+        item.rc = {ax, cy, ax + cw, cy + chipH};
+        item.action = HitItem::Action::SWITCH_ROUTE;
+        item.style = HitItem::Style::ACTION_CHIP;
+        item.label = quick.label;
+        item.str1 = quick.targetKind;
+        item.str2 = quick.targetAddr;
+        item.arg1 = quick.relayDisabled ? 1 : 0;
+        panelHits_.push_back(item);
+        ax += cw + scalePx(8, dpi);
+      }
+      if (!isStream) {
+        int cw = measureTextPxDWrite(L"重新连接", fmtChip.Get()) + scalePx(26, dpi);
+        HitItem item{};
+        item.rc = {ax, cy, ax + cw, cy + chipH};
+        item.action = HitItem::Action::RECONNECT_SESSION;
+        item.style = HitItem::Style::ACTION_CHIP;
+        item.label = L"重新连接";
+        panelHits_.push_back(item);
+      }
+      cy += chipH + scalePx(12, dpi);
+    }
+
+    addSecTitle(L"实时连接状态");
+    int cols = 2;
+    int tileGap = scalePx(8, dpi);
+    int tileW = (contentW - tileGap) / cols;
+    int tileH = scalePx(62, dpi);
+    int rows = 3;
+
+    struct MetricSpec {
+      std::wstring label;
+      std::wstring value;
+      std::wstring detail;
+      int valColorRole = 0;
+    };
+    std::string rttStr = (telemetry_.rttMs >= 0.0)
+        ? ([&]() { char b[32]; std::snprintf(b, sizeof(b), "%.1f ms", telemetry_.rttMs); return std::string(b); }())
+        : "--";
+    std::string minRttStr = (telemetry_.minRttMs >= 0.0)
+        ? ([&]() { char b[32]; std::snprintf(b, sizeof(b), "最小 %.1f ms", telemetry_.minRttMs); return std::string(b); }())
+        : "最小 --";
+    std::string jitterLossVal = [&]() {
+      char b[48];
+      if (telemetry_.rttMs >= 0.0) {
+        std::snprintf(b, sizeof(b), "%.2f%% · ±%.1f ms", telemetry_.lossPct, telemetry_.jitterMs);
+      } else {
+        std::snprintf(b, sizeof(b), "%.2f%% · --", telemetry_.lossPct);
+      }
+      return std::string(b);
+    }();
+    uint64_t effRxBps = hud_fmt::resolveEffectiveRxBytesPerSec(cfg_, telemetry_, streamRxMbps_);
+    std::string rxRate = hud_fmt::formatBitrateSpaced(effRxBps);
+    std::string txRate = hud_fmt::formatBitrateSpaced(telemetry_.txBytesPerSec);
+    std::string rxTot = "累计 " + hud_fmt::formatBytesTotal(telemetry_.totalRxBytes);
+    std::string txTot = "累计 " + hud_fmt::formatBytesTotal(telemetry_.totalTxBytes);
+    std::string codecLbl = isStream
+        ? (streamCodecTag_.empty() ? (cfg_.preferHevc ? "HEVC" : "H264") : streamCodecTag_)
+        : "RDP";
+    std::string fpsVal = isStream
+        ? ([&]() { char b[32]; std::snprintf(b, sizeof(b), "%.0f fps", streamFpsNow_ > 0.5 ? streamFpsNow_ : static_cast<double>(cfg_.streamFps)); return std::string(b); }())
+        : "RDP 桌面";
+    std::string resDetail = [&]() {
+      char b[64];
+      std::snprintf(b, sizeof(b), "%d×%d · %s", actualW_, actualH_, codecLbl.c_str());
+      return std::string(b);
+    }();
+    std::string durNet = hud_fmt::formatElapsedHms(currentElapsedSeconds()) + " · " + networkLabel_;
+    std::string activeClean = hud_fmt::formatRouteAddrForDisplay(telemetry_.activeAddr);
+    std::string hostClean = hud_fmt::formatRouteAddrForDisplay(cfg_.host);
+    std::string peerDet = !activeClean.empty()
+        ? activeClean
+        : (telemetry_.modeLabel.empty() ? hostClean : telemetry_.modeLabel);
+
+    std::wstring retransDet = hud_fmt::formatRetransDetail(isStream ? streamRetransTotal_ : telemetry_.retransTotal, telemetry_);
+    MetricSpec metrics[6] = {
+        {L"网络延迟", utf8ToWide(rttStr), utf8ToWide(minRttStr), telemetry_.rttMs > kHudRttAlertThresholdMs ? 5 : 0},
+        {L"抖动丢包", utf8ToWide(jitterLossVal), retransDet, telemetry_.lossPct > kHudLossAlertThresholdPercent ? 5 : 0},
+        {L"实时下载", utf8ToWide(rxRate), utf8ToWide(rxTot), 0},
+        {L"实时上行", utf8ToWide(txRate), utf8ToWide(txTot), 0},
+        {L"远控参数", utf8ToWide(fpsVal), utf8ToWide(resDetail), 0},
+        {L"连接信息", utf8ToWide(durNet), utf8ToWide(peerDet), 0},
+    };
+
+    for (int idx = 0; idx < 6; ++idx) {
+      int r = idx / cols;
+      int c = idx % cols;
+      int tx = pad + c * (tileW + tileGap);
+      int ty = cy + r * (tileH + tileGap);
+      panelCards_.push_back({{tx, ty, tx + tileW, ty + tileH}, scalePx(10, dpi), true});
+
+      int inPadX = scalePx(10, dpi);
+      panelTexts_.push_back({{tx + inPadX, ty + scalePx(6, dpi), tx + tileW - inPadX, ty + scalePx(21, dpi)}, metrics[idx].label, 3, 2, false});
+      panelTexts_.push_back({{tx + inPadX, ty + scalePx(21, dpi), tx + tileW - inPadX, ty + scalePx(41, dpi)}, metrics[idx].value, 4, metrics[idx].valColorRole, false});
+      panelTexts_.push_back({{tx + inPadX, ty + scalePx(42, dpi), tx + tileW - inPadX, ty + tileH - scalePx(4, dpi)}, metrics[idx].detail, 5, 1, false});
+    }
+    cy += rows * tileH + max(0, rows - 1) * tileGap + scalePx(10, dpi);
+
+    if (!telemetry_.routes.empty()) {
+      int cardStart = cy;
+      int inPadX = scalePx(10, dpi);
+      int inY = cy + scalePx(8, dpi);
+      int reachCount = 0;
+      for (const auto& rt : telemetry_.routes) {
+        if (rt.reachable) ++reachCount;
+      }
+      panelTexts_.push_back({{pad + inPadX, inY, panelW_ - pad - scalePx(80, dpi), inY + scalePx(18, dpi)}, L"线路质量监测", 3, 2, false});
+      wchar_t reachBuf[32];
+      swprintf_s(reachBuf, L"%d 条可达", reachCount);
+      panelTexts_.push_back({{panelW_ - pad - scalePx(90, dpi), inY, panelW_ - pad - inPadX, inY + scalePx(18, dpi)}, reachBuf, 3, 1, true});
+      inY += scalePx(24, dpi);
+
+      std::vector<RouteItem> displayRoutes = hud_fmt::sortRoutesForDisplay(telemetry_.routes);
+      int rx = pad + inPadX;
+      int rowW = contentW - inPadX * 2;
+      int rH = scalePx(28, dpi);
+      int rGap = scalePx(6, dpi);
+      int maxRoutes = min<int>(static_cast<int>(displayRoutes.size()), 8);
+      for (int i = 0; i < maxRoutes; ++i) {
+        const auto& rt = displayRoutes[static_cast<size_t>(i)];
+        std::string title = rt.label.empty() ? rt.kind : rt.label;
+        std::string displayNode = hud_fmt::formatRouteNodeDisplay(rt);
+        if (!displayNode.empty()) {
+          title += " · " + displayNode;
+        }
+        char mBuf[48];
+        if (rt.relayDisabled) {
+          std::snprintf(mBuf, sizeof(mBuf), "无中继服务");
+        } else if (rt.reachable) {
+          if (rt.lossPct >= 0.1) std::snprintf(mBuf, sizeof(mBuf), "%.0fms · %.1f%%", rt.rttMs, rt.lossPct);
+          else std::snprintf(mBuf, sizeof(mBuf), "%.0fms", rt.rttMs);
+        } else {
+          std::snprintf(mBuf, sizeof(mBuf), "不可达");
+        }
+        std::wstring wTitle = utf8ToWide(title);
+        std::wstring wMet = utf8ToWide(mBuf);
+        RECT rcRow{rx, inY, rx + rowW, inY + rH};
+        if ((rt.reachable || rt.relayDisabled) && !rt.current) {
+          HitItem hit{};
+          hit.rc = rcRow;
+          hit.action = HitItem::Action::SWITCH_ROUTE;
+          hit.style = HitItem::Style::ROUTE_CHIP;
+          hit.str1 = rt.kind;
+          hit.str2 = rt.addr;
+          hit.arg1 = rt.relayDisabled ? 1 : 0;
+          hit.label = wTitle;
+          hit.subLabel = wMet;
+          hit.selected = false;
+          hit.enabled = true;
+          panelHits_.push_back(hit);
+        } else {
+          panelStaticRoutes_.push_back({rcRow, wTitle, wMet, rt.current, rt.reachable});
+        }
+        inY += rH + rGap;
+      }
+      inY += (maxRoutes > 0) ? (scalePx(10, dpi) - rGap) : scalePx(10, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, inY}, scalePx(10, dpi), true});
+      cy = inY + scalePx(12, dpi);
+    }
+  } else {
+    // --- PAGE 4: 更多设置 (Synced with Android: 左上角状态监控 + 音频重定向) ---
+    int cardStart = cy;
+    int cardPadX = scalePx(12, dpi);
+    int innerY = cy + scalePx(6, dpi);
+    int rowH = scalePx(48, dpi);
+
+    {
+      HitItem sw{};
+      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      sw.action = HitItem::Action::TOGGLE_STATS_HUD;
+      sw.style = HitItem::Style::SWITCH_ROW;
+      sw.label = L"左上角状态监控";
+      sw.subLabel = L"显示时长、帧率、带宽与网络延迟";
+      sw.selected = showStatsHud_;
+      panelHits_.push_back(sw);
+      innerY += rowH;
+    }
+
+    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+    {
+      HitItem sw{};
+      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      sw.action = HitItem::Action::TOGGLE_STREAM_AUDIO;
+      sw.style = HitItem::Style::SWITCH_ROW;
+      sw.label = L"音频重定向";
+      sw.subLabel = isStream ? L"开启时被控端静音，音频转发到本机播放" : L"传统 RDP 模式暂不支持会话内切换";
+      sw.selected = cfg_.redirectAudio;
+      sw.enabled = isStream;
+      panelHits_.push_back(sw);
+      innerY += rowH;
+    }
+
+    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+    {
+      HitItem sw{};
+      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      sw.action = HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT;
+      sw.style = HitItem::Style::SWITCH_ROW;
+      sw.label = L"阻止被控端输入";
+      sw.subLabel = isStream ? L"开启后远控时不响应被控端物理键鼠输入" : L"传统 RDP 模式暂不支持此功能";
+      sw.selected = isStream && cfg_.blockHostInput;
+      sw.enabled = isStream;
+      panelHits_.push_back(sw);
+      innerY += rowH;
+    }
+
+    innerY += scalePx(6, dpi);
+    panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+    cy = innerY + scalePx(12, dpi);
+  }
+
+  panelContentH_ = cy;
+  int maxPanelH = max(scalePx(260, dpi), clientH - scalePx(20, dpi));
+  panelH_ = min(panelContentH_, maxPanelH);
+  panelFooterTop_ = panelH_;
+
+  int viewportH = max(1, panelFooterTop_ - panelHeaderBottom_);
+  int maxScroll = max(0, panelContentH_ - panelHeaderBottom_ - viewportH);
+  panelScrollY_ = std::clamp(panelScrollY_, 0, maxScroll);
+}
+
+bool HudOverlay::queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) const {
+  if (!ownerHwnd_ || IsIconic(ownerHwnd_)) return false;
+  RECT clientRc{};
+  GetClientRect(ownerHwnd_, &clientRc);
+  POINT topLeft{clientRc.left, clientRc.top};
+  ClientToScreen(ownerHwnd_, &topLeft);
+  int cw = clientRc.right - clientRc.left;
+  int ch = clientRc.bottom - clientRc.top;
+  if (cw <= 0 || ch <= 0) return false;
+  x = topLeft.x;
+  y = topLeft.y;
+  w = cw;
+  h = ch;
+  return true;
+}
+
+void HudOverlay::repositionNetHud() {
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!netHudHwnd_ || !(showStatsHud_ && (isConnected_ || isConnecting_))) return;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  HudRect netRc = hud_fmt::computeTopLeftHudRect(cx, cy, cw, ch, netHudW_, netHudH_, currentDpi());
+  renderNetHud(netRc.x, netRc.y);
+}
+
+void HudOverlay::repositionCapsule() {
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!capsuleHwnd_ || panelOpen_) return;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, currentDpi());
+  renderCapsule(capRc.x, capRc.y);
+}
+
+void HudOverlay::repositionPanel() {
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!panelHwnd_ || !panelOpen_) return;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  HudRect panRc = hud_fmt::computeTopRightPanelRect(cx, cy, cw, ch, panelW_, panelH_, currentDpi());
+  renderPanel(panRc.x, panRc.y);
+}
+
+void HudOverlay::rebuildWaitLayout(int dpi) {
+  int clientW = 1280;
+  if (ownerHwnd_) {
+    RECT rc{};
+    GetClientRect(ownerHwnd_, &rc);
+    if (rc.right > rc.left) clientW = rc.right - rc.left;
+  }
+  const int maxAllowedW = max(scalePx(280, dpi), clientW - scalePx(32, dpi));
+  waitW_ = min(scalePx(380, dpi), maxAllowedW);
+  waitH_ = scalePx(204, dpi);
+  const int pad = scalePx(20, dpi);
+  const int btnW = scalePx(96, dpi);
+  const int btnH = scalePx(34, dpi);
+  const int gap = scalePx(8, dpi);
+  const int btnY = waitH_ - pad - btnH;
+  waitRetryRc_ = {waitW_ - pad - btnW, btnY, waitW_ - pad, btnY + btnH};
+  waitExitRc_ = {waitRetryRc_.left - gap - btnW, btnY, waitRetryRc_.left - gap, btnY + btnH};
+}
+
+void HudOverlay::repositionWaitModal() {
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!waitHwnd_ || !isWaitModalVisible() || panelOpen_) return;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  int wx = cx + max(0, (cw - waitW_) / 2);
+  int wy = cy + max(0, (ch - waitH_) / 2);
+  renderWaitModal(wx, wy);
+}
+
+int HudOverlay::hitTestWaitModal(POINT pt) const {
+  if (PtInRect(&waitExitRc_, pt)) return 0;
+  if (PtInRect(&waitRetryRc_, pt)) return 1;
+  return -1;
+}
+
+void HudOverlay::reposition() {
+  repositionNetHud();
+  repositionCapsule();
+  repositionPanel();
+  repositionWaitModal();
+}
+
+void HudOverlay::renderNetHud(int winX, int winY) {
+  if (!netHudHwnd_ || netHudW_ <= 0 || netHudH_ <= 0) return;
+  int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(netHudW_, netHudH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+  if (getD2D().hudThinParams) {
+    rt->SetTextRenderingParams(getD2D().hudThinParams.Get());
+  }
+
+  auto fmt = createNetHudTextFormat(dpi);
+  if (!fmt) return;
+
+  ComPtr<ID2D1SolidColorBrush> brOutline, brDiag, brNormal, brAlert, brWarn;
+  rt->CreateSolidColorBrush(kHudOutline, &brOutline);
+  rt->CreateSolidColorBrush(kHudShadowDiag, &brDiag);
+  rt->CreateSolidColorBrush(kHudTextFill, &brNormal);
+  rt->CreateSolidColorBrush(kStatusDanger, &brAlert);
+  rt->CreateSolidColorBrush(kStatusWarning, &brWarn);
+
+  int padXInt = 0, padYInt = 0, lineHInt = 0;
+  computeNetHudMetrics(dpi, padXInt, padYInt, lineHInt);
+  float padX = static_cast<float>(padXInt);
+  float padY = static_cast<float>(padYInt);
+  float lineH = static_cast<float>(lineHInt);
+  float maxW = static_cast<float>(netHudW_) - padX * 2.0f;
+
+  static const float kCardOffsets[4][2] = {{-0.7f, 0.0f}, {0.7f, 0.0f}, {0.0f, -0.7f}, {0.0f, 0.7f}};
+  static const float kDiagOffsets[4][2] = {{-0.7f, -0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {0.7f, 0.7f}};
+
+  for (size_t i = 0; i < netHudLines_.size(); ++i) {
+    const auto& line = netHudLines_[i];
+    if (line.text.empty()) continue;
+    float ly = std::floor(padY + static_cast<float>(i) * lineH);
+    D2D1_RECT_F baseRc{padX, ly, padX + maxW, ly + lineH};
+
+    if (brDiag) {
+      for (const auto& off : kDiagOffsets) {
+        D2D1_RECT_F r{baseRc.left + off[0], baseRc.top + off[1], baseRc.right + off[0], baseRc.bottom + off[1]};
+        rt->DrawText(line.text.c_str(), static_cast<UINT32>(line.text.size()), fmt.Get(), r, brDiag.Get());
+      }
+    }
+    if (brOutline) {
+      for (const auto& off : kCardOffsets) {
+        D2D1_RECT_F r{baseRc.left + off[0], baseRc.top + off[1], baseRc.right + off[0], baseRc.bottom + off[1]};
+        rt->DrawText(line.text.c_str(), static_cast<UINT32>(line.text.size()), fmt.Get(), r, brOutline.Get());
+      }
+    }
+    ID2D1SolidColorBrush* fg = line.isAlert ? brAlert.Get() : (line.isWarning ? brWarn.Get() : brNormal.Get());
+    if (fg) {
+      rt->DrawText(line.text.c_str(), static_cast<UINT32>(line.text.size()), fmt.Get(), baseRc, fg);
+    }
+  }
+
+  surface.commit(netHudHwnd_, winX, winY);
+}
+
+void HudOverlay::renderCapsule(int winX, int winY) {
+  if (!capsuleHwnd_ || capsuleW_ <= 0 || capsuleH_ <= 0) return;
+  int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(capsuleW_, capsuleH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(capsuleW_), static_cast<float>(capsuleH_)};
+  float radius = (box.bottom - box.top) * 0.5f;
+  if (isCompactControlIconMode()) {
+    const D2D1_COLOR_F bg = hoverCapsule_ ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
+    const D2D1_COLOR_F bd = hoverCapsule_ ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f);
+    fillAndStrokeRoundedRect(rt, box, radius, bg, bd, 1.0f);
+    drawHeroIcon(
+        rt,
+        kIconControlPanel,
+        box.right * 0.5f,
+        box.bottom * 0.5f,
+        static_cast<float>(scalePx(20, dpi)),
+        kTextPrimary);
+  } else {
+    fillAndStrokeRoundedRect(
+        rt,
+        box,
+        radius,
+        hoverCapsule_ ? kCapsuleFillHover : kCapsuleFill,
+        hoverCapsule_ ? kCapsuleBorderHover : kCapsuleBorder,
+        1.0f);
+
+    float dotSz = static_cast<float>(scalePx(8, dpi));
+    float dotX = static_cast<float>(scalePx(11, dpi));
+    float dotY = ((box.bottom - box.top) - dotSz) * 0.5f;
+    const D2D1_COLOR_F dotColor = (!isConnected_ || isTempSuspended_ || isAdaptingResolution_) ? kStatusWarning : kStatusSuccess;
+    fillCircle(rt, dotX, dotY, dotSz, dotColor);
+
+    auto fmt = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+    float txtX = dotX + dotSz + static_cast<float>(scalePx(7, dpi));
+    std::wstring capLabel = capsuleDisplayText();
+    drawTextD2D(rt, capLabel, D2D1::RectF(txtX, 0.0f, box.right - static_cast<float>(scalePx(6, dpi)), box.bottom),
+                fmt.Get(), kTextPrimary);
+  }
+
+  surface.commit(capsuleHwnd_, winX, winY);
+}
+
+void HudOverlay::renderPanel(int winX, int winY) {
+  if (!panelHwnd_ || panelW_ <= 0 || panelH_ <= 0) return;
+  int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(panelW_, panelH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  fillAndStrokeRoundedRect(
+      rt,
+      D2D1::RectF(0.0f, 0.0f, static_cast<float>(panelW_), static_cast<float>(panelH_)),
+      static_cast<float>(scalePx(18, dpi)),
+      kPanelSurface,
+      kPanelBorder,
+      1.0f);
+
+  auto fTitle = createTextFormat(static_cast<float>(scalePx(15, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+  auto fSec = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+  auto fBody = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+  auto fSub = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+  auto fMetricVal = createTextFormat(static_cast<float>(scalePx(14, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+  auto fTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+
+  auto fTagRight = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  auto fSecCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fBodyCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fTagCentered = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fSubRight = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  auto fMonoRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  auto fBodyRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+  int pad = scalePx(12, dpi);
+  auto roleFont = [&](int r, bool alignRight, bool alignCenter) -> IDWriteTextFormat* {
+    if (alignCenter && r == 0) return fSecCentered.Get();
+    if (alignRight && r == 4) return fMonoRight.Get();
+    if (alignRight && (r == 2 || r == 3 || r == 5)) return fSubRight.Get();
+    switch (r) {
+      case 0: return fSec.Get();
+      case 1: return fBody.Get();
+      case 2: case 3: case 5: return fSub.Get();
+      case 4: return fMetricVal.Get();
+      case 6: return fTag.Get();
+      default: return fBody.Get();
+    }
+  };
+  auto roleColor = [&](int r) -> D2D1_COLOR_F {
+    switch (r) {
+      case 1: return kTextSecondary;
+      case 2: return kTextMuted;
+      case 3: return kStatusSuccess;
+      case 4: return kStatusWarning;
+      case 5: return kStatusDanger;
+      default: return kTextPrimary;
+    }
+  };
+
+  // --- Fixed Compact Header ---
+  if (activeTab_ == 0) {
+    int hy = scalePx(11, dpi);
+    float dotSz = static_cast<float>(scalePx(8, dpi));
+    fillCircle(rt, static_cast<float>(pad), static_cast<float>(hy + scalePx(6, dpi)), dotSz,
+               isConnected_ ? kStatusSuccess : kStatusWarning);
+
+    std::string hostTitle = cfg_.profileName.empty() ? cfg_.host : cfg_.profileName;
+    std::wstring wHost = hostTitle.empty() ? L"控制面板" : utf8ToWide(hostTitle);
+    const bool isStream = (cfg_.sessionProtocol == "DIRECT_STREAM");
+    std::string protoBadge = isStream
+        ? (streamCodecTag_.empty() ? (cfg_.preferHevc ? "HEVC" : "H264") : streamCodecTag_)
+        : "RDP";
+    std::wstring wProto = utf8ToWide(protoBadge);
+    int badgeW = measureTextPxDWrite(wProto, fTag.Get()) + scalePx(14, dpi);
+
+    float tx = static_cast<float>(pad) + dotSz + static_cast<float>(scalePx(8, dpi));
+    float maxTitleRight = static_cast<float>(panelW_ - pad - scalePx(56, dpi) - badgeW - scalePx(8, dpi));
+    int titleMeasW = measureTextPxDWrite(wHost, fTitle.Get());
+    float titleRight = min(maxTitleRight, tx + static_cast<float>(titleMeasW + scalePx(4, dpi)));
+    drawTextD2D(rt, wHost,
+                D2D1::RectF(tx, static_cast<float>(hy), max(tx + 20.0f, titleRight), static_cast<float>(hy + scalePx(20, dpi))),
+                fTitle.Get(), kTextPrimary);
+
+    float badgeX = max(tx + 20.0f, titleRight) + static_cast<float>(scalePx(6, dpi));
+    float badgeY = static_cast<float>(hy + scalePx(1, dpi));
+    D2D1_RECT_F badgeRc{badgeX, badgeY, badgeX + static_cast<float>(badgeW), badgeY + static_cast<float>(scalePx(18, dpi))};
+    fillAndStrokeRoundedRect(rt, badgeRc, static_cast<float>(scalePx(5, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
+    drawTextD2D(rt, wProto, badgeRc, fTagCentered.Get(), kTextSecondary);
+
+    std::wstring subLine;
+    bool noticeWarning = false;
+    if (!statusNotice_.empty()) {
+      subLine = utf8ToWide(statusNotice_);
+      noticeWarning = (statusNotice_.find("暂不提供中继服务") != std::string::npos);
+    } else {
+      std::string modeTxt = telemetry_.modeLabel.empty() ? hud_fmt::resolveHudTransportModeLabel(cfg_, telemetry_) : telemetry_.modeLabel;
+      char resBuf[32];
+      std::snprintf(resBuf, sizeof(resBuf), "%d×%d", actualW_, actualH_);
+      subLine = utf8ToWide(modeTxt + " · " + resBuf);
+      if (isTempSuspended_) {
+        subLine += L" · 拦截暂停";
+      }
+    }
+    drawTextD2D(
+        rt,
+        subLine,
+        D2D1::RectF(tx, static_cast<float>(hy + scalePx(21, dpi)),
+                    static_cast<float>(panelW_ - pad - scalePx(56, dpi)), static_cast<float>(hy + scalePx(38, dpi))),
+        fSub.Get(),
+        (isAdaptingResolution_ || noticeWarning) ? kStatusWarning : kTextSecondary);
+  }
+
+  // Pixel-aligned hairline divider below fixed header
+  {
+    ComPtr<ID2D1SolidColorBrush> divBr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(kHairlineBorder, &divBr)) && divBr) {
+      float hyLine = static_cast<float>(panelHeaderBottom_) + 0.5f;
+      rt->DrawLine(D2D1::Point2F(0.0f, hyLine), D2D1::Point2F(static_cast<float>(panelW_), hyLine), divBr.Get(), 1.0f);
+    }
+  }
+
+  auto drawHitItem = [&](size_t idx, float dy) {
+    const auto& item = panelHits_[idx];
+    bool hover = (static_cast<int>(idx) == hoverPanelIdx_);
+    D2D1_RECT_F rc = rectToD2D(item.rc, dy);
+
+    switch (item.style) {
+      case HitItem::Style::TEXT_BTN:
+        if (hover) {
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
+        }
+        drawTextD2D(rt, item.label, rc, fBodyCentered.Get(), hover ? kTextPrimary : kTextSecondary);
+        break;
+      case HitItem::Style::BACK_BTN:
+        if (hover) {
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
+        }
+        {
+          ComPtr<ID2D1SolidColorBrush> cbr;
+          if (SUCCEEDED(rt->CreateSolidColorBrush(hover ? kTextPrimary : kTextSecondary, &cbr)) && cbr) {
+            float cx = rc.left + static_cast<float>(scalePx(12, dpi));
+            float cy = (rc.top + rc.bottom) * 0.5f;
+            float h = static_cast<float>(scalePx(4, dpi));
+            rt->DrawLine({cx + h * 0.5f, cy - h}, {cx - h * 0.5f, cy}, cbr.Get(), 1.5f);
+            rt->DrawLine({cx - h * 0.5f, cy}, {cx + h * 0.5f, cy + h}, cbr.Get(), 1.5f);
+          }
+          drawTextD2D(rt, L"返回",
+                      D2D1::RectF(rc.left + static_cast<float>(scalePx(20, dpi)), rc.top, rc.right, rc.bottom),
+                      fBody.Get(), hover ? kTextPrimary : kTextSecondary);
+        }
+        break;
+      case HitItem::Style::HERO_TILE: {
+        D2D1_COLOR_F bg = kSurfaceSubtle;
+        D2D1_COLOR_F bd = kHairlineBorder;
+        D2D1_COLOR_F fg = kTextSecondary;
+        if (item.danger) {
+          bg = hover ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.10f);
+          bd = rgba(239, 68, 68, 0.45f);
+          fg = kStatusDanger;
+        } else if (item.selected) {
+          bg = hover ? rgba(250, 250, 250, 0.92f) : kAccentWhite;
+          bd = kAccentWhite;
+          fg = kAccentOnWhite;
+        } else if (hover) {
+          bg = kSurfaceElevated;
+          bd = kBorderStrong;
+          fg = kTextPrimary;
+        }
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(11, dpi)), bg, bd, 1.0f);
+        float iconSz = static_cast<float>(scalePx(20, dpi));
+        float gap = static_cast<float>(scalePx(3, dpi));
+        float lblH = static_cast<float>(scalePx(14, dpi));
+        float totalH = iconSz + gap + lblH;
+        float blockTop = (rc.top + rc.bottom - totalH) * 0.5f;
+        float iconCx = (rc.left + rc.right) * 0.5f;
+        float iconCy = blockTop + iconSz * 0.5f;
+        drawHeroIcon(rt, item.arg2, iconCx, iconCy, iconSz, fg);
+        D2D1_RECT_F lblRc{rc.left + static_cast<float>(scalePx(4, dpi)), blockTop + iconSz + gap,
+                          rc.right - static_cast<float>(scalePx(4, dpi)), blockTop + totalH};
+        drawTextD2D(rt, item.label, lblRc, fTagCentered.Get(), fg);
+        break;
+      }
+      case HitItem::Style::NAV_ROW: {
+        if (hover) {
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), rgba(39, 39, 46, 0.35f), rgba(0, 0, 0, 0.0f), 0.0f);
+        }
+        float chevCx = rc.right - static_cast<float>(scalePx(8, dpi));
+        float chevCy = (rc.top + rc.bottom) * 0.5f;
+        drawChevron(rt, chevCx, chevCy, static_cast<float>(scalePx(10, dpi)), item.selected, kTextMuted);
+
+        float valRight = chevCx - static_cast<float>(scalePx(10, dpi));
+        float titleRight = rc.left + (rc.right - rc.left) * 0.42f;
+        drawTextD2D(rt, item.label,
+                    D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top, titleRight, rc.bottom),
+                    fBody.Get(), kTextPrimary);
+        if (!item.subLabel.empty()) {
+          drawTextD2D(rt, item.subLabel,
+                      D2D1::RectF(titleRight + static_cast<float>(scalePx(6, dpi)), rc.top, valRight, rc.bottom),
+                      fSubRight.Get(), hover ? kTextPrimary : kTextSecondary);
+        }
+        break;
+      }
+      case HitItem::Style::SEG_ITEM: {
+        D2D1_COLOR_F fill = item.selected ? kAccentWhite : (hover ? rgba(39, 39, 46, 0.5f) : rgba(0, 0, 0, 0.0f));
+        D2D1_COLOR_F fg = item.selected ? kAccentOnWhite : (hover ? kTextPrimary : kTextSecondary);
+        D2D1_COLOR_F border = item.selected ? kAccentWhite : rgba(0, 0, 0, 0.0f);
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(7, dpi)), fill, border, 1.0f);
+        drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fBodyCentered.Get(), fg);
+        break;
+      }
+      case HitItem::Style::SLIDER: {
+        float thumbD = static_cast<float>(scalePx(14, dpi));
+        float thumbR = thumbD * 0.5f;
+        float trackH = static_cast<float>(scalePx(4, dpi));
+        float midY = (rc.top + rc.bottom) * 0.5f;
+        float trackL = rc.left + thumbR;
+        float trackR = rc.right - thumbR;
+        float span = max(1.0f, trackR - trackL);
+        int minVal = 1;
+        int maxVal = max(minVal + 1, item.arg2);
+        float frac = std::clamp(
+            static_cast<float>(item.arg1 - minVal) / static_cast<float>(maxVal - minVal),
+            0.0f, 1.0f);
+        float thumbX = trackL + frac * span;
+
+        D2D1_RECT_F bgTrack{trackL, midY - trackH * 0.5f, trackR, midY + trackH * 0.5f};
+        fillAndStrokeRoundedRect(rt, bgTrack, trackH * 0.5f, kAppBackground, kHairlineBorder, 1.0f);
+        if (thumbX > trackL + 1.0f) {
+          D2D1_RECT_F fgTrack{trackL, midY - trackH * 0.5f, thumbX, midY + trackH * 0.5f};
+          fillAndStrokeRoundedRect(rt, fgTrack, trackH * 0.5f, kAccentWhite, rgba(0, 0, 0, 0.0f), 0.0f);
+        }
+        fillCircle(rt, thumbX - thumbR, midY - thumbR, thumbD, (hover || draggingSlider_) ? rgba(255, 255, 255, 1.0f) : kAccentWhite);
+        break;
+      }
+      case HitItem::Style::TAB: {
+        D2D1_COLOR_F fill = item.selected ? kSurfaceElevated : (hover ? rgba(27, 27, 32, 0.4f) : rgba(0, 0, 0, 0.0f));
+        D2D1_COLOR_F border = item.selected ? kBorderStrong : rgba(0, 0, 0, 0.0f);
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(7, dpi)), fill, border, 1.0f);
+        drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fBodyCentered.Get(),
+                    item.selected ? kTextPrimary : kTextSecondary);
+        break;
+      }
+      case HitItem::Style::ACTION_CHIP: {
+        D2D1_COLOR_F fill = hover ? rgba(38, 38, 46, 1.0f) : kSurfaceElevated;
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), fill,
+                                 hover ? kTextSecondary : kHairlineBorder, 1.0f);
+        drawTextD2D(rt, item.label, rc, fTagCentered.Get(), kTextPrimary);
+        break;
+      }
+      case HitItem::Style::DANGER_BTN: {
+        D2D1_COLOR_F fill = hover ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.09f);
+        D2D1_COLOR_F bd = rgba(239, 68, 68, 0.55f);
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(10, dpi)), fill, bd, 1.0f);
+        drawTextD2D(rt, item.label, rc, fSecCentered.Get(), kStatusDanger);
+        break;
+      }
+      case HitItem::Style::CHIP: {
+        D2D1_COLOR_F bg = item.selected ? kAccentWhite : (hover ? kSurfaceElevated : kAppBackground);
+        D2D1_COLOR_F fg = item.selected ? kAccentOnWhite : (hover ? kTextPrimary : kTextSecondary);
+        D2D1_COLOR_F bd = item.selected ? kAccentWhite : (hover ? kBorderStrong : kHairlineBorder);
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
+        drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fTagCentered.Get(), fg);
+        break;
+      }
+      case HitItem::Style::ROUTE_CHIP: {
+        D2D1_COLOR_F bg = hover ? rgba(36, 36, 44, 1.0f) : kSurfaceSubtle;
+        D2D1_COLOR_F bd = hover ? kBorderStrong : kHairlineBorder;
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
+        float dSz = static_cast<float>(scalePx(6, dpi));
+        float dX = rc.left + static_cast<float>(scalePx(9, dpi));
+        float dY = rc.top + ((rc.bottom - rc.top) - dSz) * 0.5f;
+        fillCircle(rt, dX, dY, dSz, kTextMuted);
+        float rightPad = static_cast<float>(scalePx(9, dpi));
+        int rightW = measureTextPxDWrite(item.subLabel, fTag.Get());
+        float metLeft = max(dX + dSz + static_cast<float>(scalePx(12, dpi)),
+                            rc.right - rightPad - static_cast<float>(rightW) - static_cast<float>(scalePx(4, dpi)));
+        D2D1_RECT_F tRc{dX + dSz + static_cast<float>(scalePx(6, dpi)), rc.top,
+                        metLeft - static_cast<float>(scalePx(6, dpi)), rc.bottom};
+        drawTextD2D(rt, item.label, tRc, fTag.Get(), hover ? kTextPrimary : kTextSecondary);
+        D2D1_RECT_F mRc{metLeft, rc.top, rc.right - rightPad, rc.bottom};
+        drawTextD2D(rt, item.subLabel, mRc, fTagRight.Get(), hover ? kTextPrimary : kTextMuted);
+        break;
+      }
+      case HitItem::Style::SWITCH_ROW: {
+        if (hover && item.enabled) {
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), rgba(39, 39, 46, 0.35f), rgba(0, 0, 0, 0.0f), 0.0f);
+        }
+        float swW = static_cast<float>(scalePx(40, dpi));
+        float swH = static_cast<float>(scalePx(22, dpi));
+        float swX = rc.right - swW - static_cast<float>(scalePx(2, dpi));
+        float swY = rc.top + ((rc.bottom - rc.top) - swH) * 0.5f;
+        float textRight = swX - static_cast<float>(scalePx(12, dpi));
+
+        drawTextD2D(rt, item.label,
+                    D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(4, dpi)),
+                                textRight, rc.top + static_cast<float>(scalePx(24, dpi))),
+                    fBody.Get(), item.enabled ? kTextPrimary : kTextMuted);
+        if (!item.subLabel.empty()) {
+          drawTextD2D(rt, item.subLabel,
+                      D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(24, dpi)),
+                                  textRight, rc.bottom - static_cast<float>(scalePx(3, dpi))),
+                      fSub.Get(), kTextMuted);
+        }
+        D2D1_COLOR_F trBg = item.enabled ? (item.selected ? kAccentWhite : kAppBackground) : kSurfaceElevated;
+        D2D1_COLOR_F trBd = item.enabled ? (item.selected ? kAccentWhite : kBorderStrong) : kHairlineBorder;
+        fillAndStrokeRoundedRect(rt, D2D1::RectF(swX, swY, swX + swW, swY + swH), swH * 0.5f, trBg, trBd, 1.0f);
+
+        float thumbD = static_cast<float>(scalePx(14, dpi));
+        float thumbY = swY + (swH - thumbD) * 0.5f;
+        float thumbX = item.selected ? (swX + swW - thumbD - static_cast<float>(scalePx(4, dpi))) : (swX + static_cast<float>(scalePx(4, dpi)));
+        D2D1_COLOR_F thumbColor = item.enabled ? (item.selected ? kAccentOnWhite : kTextSecondary) : kTextMuted;
+        fillCircle(rt, thumbX, thumbY, thumbD, thumbColor);
+        break;
+      }
+    }
+  };
+
+  // --- Scrollable Content Region ---
+  {
+    rt->PushAxisAlignedClip(
+        D2D1::RectF(0.0f, static_cast<float>(panelHeaderBottom_ + 1),
+                    static_cast<float>(panelW_), static_cast<float>(panelFooterTop_)),
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    float dy = static_cast<float>(-panelScrollY_);
+
+    for (const auto& card : panelCards_) {
+      fillAndStrokeRoundedRect(
+          rt,
+          rectToD2D(card.rc, dy),
+          static_cast<float>(card.radius),
+          card.elevated ? kSurfaceElevated : kSurfaceSubtle,
+          kHairlineBorder,
+          1.0f);
+    }
+
+    for (const auto& tr : panelSegTracks_) {
+      fillAndStrokeRoundedRect(
+          rt,
+          rectToD2D(tr, dy),
+          static_cast<float>(scalePx(9, dpi)),
+          kAppBackground,
+          kHairlineBorder,
+          1.0f);
+    }
+
+    if (!panelDividers_.empty()) {
+      ComPtr<ID2D1SolidColorBrush> dBr;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(kHairlineBorder, &dBr)) && dBr) {
+        for (const auto& dv : panelDividers_) {
+          float ly = std::floor(static_cast<float>(dv.y) + dy) + 0.5f;
+          rt->DrawLine(D2D1::Point2F(static_cast<float>(dv.x1), ly),
+                       D2D1::Point2F(static_cast<float>(dv.x2), ly), dBr.Get(), 1.0f);
+        }
+      }
+    }
+
+    for (const auto& pt : panelTexts_) {
+      if (!pt.scrollable) continue;
+      D2D1_RECT_F tr = rectToD2D(pt.rc, dy);
+      if (pt.fontRole == 6) {
+        float dotSz = static_cast<float>(scalePx(7, dpi));
+        fillCircle(rt, tr.left - static_cast<float>(scalePx(14, dpi)), tr.top + ((tr.bottom - tr.top) - dotSz) * 0.5f,
+                   dotSz, kStatusSuccess);
+      }
+      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter), roleColor(pt.colorRole));
+    }
+
+    for (const auto& sr : panelStaticRoutes_) {
+      D2D1_RECT_F rc = rectToD2D(sr.rc, dy);
+      D2D1_COLOR_F bg = sr.active ? rgba(52, 199, 89, 0.14f) : kSurfaceSubtle;
+      D2D1_COLOR_F bd = sr.active ? rgba(52, 199, 89, 0.58f) : kHairlineBorder;
+      fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
+
+      float dSz = static_cast<float>(scalePx(6, dpi));
+      float dX = rc.left + static_cast<float>(scalePx(9, dpi));
+      float dY = rc.top + ((rc.bottom - rc.top) - dSz) * 0.5f;
+      fillCircle(rt, dX, dY, dSz, sr.active ? kStatusSuccess : (sr.reachable ? kTextMuted : kStatusDanger));
+
+      std::wstring rightTxt = sr.metrics + (sr.active ? L"  当前" : L"");
+      float rightPad = static_cast<float>(scalePx(9, dpi));
+      int rightW = measureTextPxDWrite(rightTxt, fTag.Get());
+      float metLeft = max(dX + dSz + static_cast<float>(scalePx(12, dpi)),
+                          rc.right - rightPad - static_cast<float>(rightW) - static_cast<float>(scalePx(4, dpi)));
+      D2D1_RECT_F tRc{dX + dSz + static_cast<float>(scalePx(6, dpi)), rc.top,
+                      metLeft - static_cast<float>(scalePx(6, dpi)), rc.bottom};
+      drawTextD2D(rt, sr.title, tRc, fTag.Get(), sr.active ? kTextPrimary : kTextMuted);
+      D2D1_RECT_F mRc{metLeft, rc.top, rc.right - rightPad, rc.bottom};
+      drawTextD2D(rt, rightTxt, mRc, fTagRight.Get(), sr.active ? kStatusSuccess : kTextMuted);
+    }
+
+    for (size_t i = 0; i < panelHits_.size(); ++i) {
+      if (panelHits_[i].scrollable) {
+        drawHitItem(i, dy);
+      }
+    }
+    rt->PopAxisAlignedClip();
+
+    int viewportH = max(1, panelFooterTop_ - panelHeaderBottom_);
+    int scrollableSpan = max(0, panelContentH_ - panelHeaderBottom_ - viewportH);
+    if (scrollableSpan > 0) {
+      int totalSpan = max(1, panelContentH_ - panelHeaderBottom_);
+      float trackX = static_cast<float>(panelW_ - scalePx(6, dpi));
+      float thumbH = max(static_cast<float>(scalePx(24, dpi)),
+                         static_cast<float>(viewportH) * (static_cast<float>(viewportH) / static_cast<float>(totalSpan)));
+      float maxThumbTravel = max(1.0f, static_cast<float>(viewportH) - thumbH - static_cast<float>(scalePx(8, dpi)));
+      float thumbY = static_cast<float>(panelHeaderBottom_ + scalePx(4, dpi)) +
+                     maxThumbTravel * (static_cast<float>(panelScrollY_) / static_cast<float>(scrollableSpan));
+      fillAndStrokeRoundedRect(rt, D2D1::RectF(trackX, thumbY, trackX + static_cast<float>(scalePx(3, dpi)), thumbY + thumbH),
+                               2.0f, kBorderStrong, rgba(0, 0, 0, 0.0f), 0.0f);
+    }
+  }
+
+  for (const auto& pt : panelTexts_) {
+    if (!pt.scrollable) {
+      D2D1_RECT_F tr = rectToD2D(pt.rc, 0.0f);
+      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter), roleColor(pt.colorRole));
+    }
+  }
+
+  for (size_t i = 0; i < panelHits_.size(); ++i) {
+    if (!panelHits_[i].scrollable) {
+      drawHitItem(i, 0.0f);
+    }
+  }
+
+  surface.commit(panelHwnd_, winX, winY);
+}
+
+int HudOverlay::hitTestPanel(POINT pt) const {
+  for (size_t i = 0; i < panelHits_.size(); ++i) {
+    if (!panelHits_[i].scrollable && PtInRect(&panelHits_[i].rc, pt)) {
+      return static_cast<int>(i);
+    }
+  }
+  if (pt.y > panelHeaderBottom_ && pt.y < panelFooterTop_) {
+    POINT scrolled{pt.x, pt.y + panelScrollY_};
+    for (size_t i = 0; i < panelHits_.size(); ++i) {
+      if (panelHits_[i].scrollable && PtInRect(&panelHits_[i].rc, scrolled)) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  return -1;
+}
+
+void HudOverlay::handlePanelClick(POINT pt) {
+  int idx = hitTestPanel(pt);
+  if (idx < 0) return;
+  const HitItem item = panelHits_[static_cast<size_t>(idx)];
+  if (!item.enabled) return;
+
+  switch (item.action) {
+    case HitItem::Action::CLOSE_PANEL:
+      closePanel();
+      return;
+    case HitItem::Action::SELECT_TAB:
+    case HitItem::Action::NAV_PAGE:
+      if (activeTab_ != item.arg1) {
+        activeTab_ = std::clamp(item.arg1, 0, 4);
+        panelScrollY_ = 0;
+        hoverPanelIdx_ = -1;
+        draggingSlider_ = false;
+        dragSliderIdx_ = -1;
+        expandResPicker_ = false;
+        expandScalePicker_ = false;
+        rebuildPanelLayout(currentDpi());
+        repositionPanel();
+      }
+      return;
+    case HitItem::Action::TOGGLE_RES_PICKER:
+      expandResPicker_ = !expandResPicker_;
+      if (expandResPicker_) expandScalePicker_ = false;
+      hoverPanelIdx_ = -1;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::TOGGLE_SCALE_PICKER:
+      expandScalePicker_ = !expandScalePicker_;
+      if (expandScalePicker_) expandResPicker_ = false;
+      hoverPanelIdx_ = -1;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::SEND_CAD:
+      closePanel();
+      if (callbacks_.onSendCtrlAltDel) callbacks_.onSendCtrlAltDel();
+      return;
+    case HitItem::Action::SEND_WIN:
+      closePanel();
+      if (callbacks_.onSendWinKey) callbacks_.onSendWinKey();
+      return;
+    case HitItem::Action::TOGGLE_FULLSCREEN:
+      closePanel();
+      if (callbacks_.onToggleFullscreen) callbacks_.onToggleFullscreen();
+      return;
+    case HitItem::Action::REQUEST_IDR:
+      closePanel();
+      if (callbacks_.onRequestIdr) callbacks_.onRequestIdr();
+      return;
+    case HitItem::Action::SYNC_CLIPBOARD:
+      closePanel();
+      if (callbacks_.onSyncClipboard) callbacks_.onSyncClipboard();
+      return;
+    case HitItem::Action::RECONNECT_SESSION:
+      closePanel();
+      if (callbacks_.onReconnectSession) callbacks_.onReconnectSession();
+      return;
+    case HitItem::Action::DISCONNECT:
+      closePanel();
+      if (callbacks_.onDisconnect) callbacks_.onDisconnect();
+      return;
+    case HitItem::Action::SET_RES:
+      cfg_.width = item.arg1;
+      cfg_.height = item.arg2;
+      expandResPicker_ = false;
+      if (callbacks_.onApplyDisplay) callbacks_.onApplyDisplay(cfg_.width, cfg_.height, cfg_.scalePercent);
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::SET_SCALE:
+      cfg_.scalePercent = item.arg1;
+      expandScalePicker_ = false;
+      if (callbacks_.onApplyDisplay) callbacks_.onApplyDisplay(cfg_.width, cfg_.height, cfg_.scalePercent);
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::SET_STREAM_FPS:
+      cfg_.streamFps = item.arg1;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SET_STREAM_BITRATE:
+      cfg_.targetBitrateMbps = item.arg1;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SET_STREAM_BITRATE_SLIDER:
+      cfg_.targetBitrateMbps = evaluateSliderValueAt(idx, pt.x);
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SET_STREAM_CODEC:
+      cfg_.preferHevc = (item.arg1 != 0);
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_STREAM_VDD:
+      cfg_.useVirtualDisplay = !cfg_.useVirtualDisplay;
+      if (!cfg_.useVirtualDisplay) cfg_.privacyScreen = false;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_STREAM_PRIVACY:
+      if (!cfg_.useVirtualDisplay) cfg_.useVirtualDisplay = true;
+      cfg_.privacyScreen = !cfg_.privacyScreen;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_STREAM_AUDIO:
+      cfg_.redirectAudio = !cfg_.redirectAudio;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_STREAM_LOCK:
+      cfg_.lockOnDisconnect = !cfg_.lockOnDisconnect;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT:
+      cfg_.blockHostInput = !cfg_.blockHostInput;
+      applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SWITCH_ROUTE:
+      if (item.arg1 == 0) {
+        closePanel();
+      }
+      if (callbacks_.onSwitchRoute) callbacks_.onSwitchRoute(item.str1, item.str2);
+      return;
+    case HitItem::Action::TOGGLE_INTERCEPT:
+      cfg_.interceptSystemKeys = !cfg_.interceptSystemKeys;
+      isTempSuspended_ = false;
+      if (callbacks_.onToggleIntercept) callbacks_.onToggleIntercept(cfg_.interceptSystemKeys);
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::RESUME_TEMP_INTERCEPT:
+      isTempSuspended_ = false;
+      closePanel();
+      if (callbacks_.onResumeTempIntercept) callbacks_.onResumeTempIntercept();
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::TOGGLE_STATS_HUD:
+      showStatsHud_ = !showStatsHud_;
+      rebuildLayouts(currentDpi());
+      reposition();
+      syncVisibility();
+      return;
+    default:
+      return;
+  }
+}
+
+LRESULT CALLBACK HudOverlay::netHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+LRESULT CALLBACK HudOverlay::capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_MOUSEMOVE:
+      if (self) {
+        if (self->draggingCapsule_) {
+          POINT cur{};
+          GetCursorPos(&cur);
+          int dy = cur.y - self->capsuleDragStartScreen_.y;
+          int thresh = self->scalePx(5, self->currentDpi());
+          if (!self->capsuleMoved_ && std::abs(dy) > thresh) {
+            self->capsuleMoved_ = true;
+          }
+          if (self->capsuleMoved_ && self->ownerHwnd_) {
+            RECT ownerRc{};
+            GetClientRect(self->ownerHwnd_, &ownerRc);
+            int ch = ownerRc.bottom - ownerRc.top;
+            int marginV = self->scalePx(8, self->currentDpi());
+            int travel = max(1, ch - self->capsuleH_ - marginV * 2);
+            self->capsuleFraction_ = std::clamp(
+                self->capsuleFraction_ + static_cast<float>(dy) / static_cast<float>(travel),
+                0.0f, 1.0f);
+            self->capsuleDragStartScreen_ = cur;
+            self->repositionCapsule();
+          }
+          return 0;
+        }
+        if (!self->hoverCapsule_) {
+          self->hoverCapsule_ = true;
+          self->repositionCapsule();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && self->hoverCapsule_) {
+        self->hoverCapsule_ = false;
+        self->repositionCapsule();
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (self) {
+        self->draggingCapsule_ = true;
+        self->capsuleMoved_ = false;
+        GetCursorPos(&self->capsuleDragStartScreen_);
+        SetCapture(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->draggingCapsule_) {
+        bool didDrag = self->capsuleMoved_;
+        self->draggingCapsule_ = false;
+        self->capsuleMoved_ = false;
+        ReleaseCapture();
+        if (!didDrag) {
+          POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+          RECT rc{};
+          GetClientRect(hwnd, &rc);
+          if (PtInRect(&rc, pt)) {
+            self->openControlPanel();
+          }
+        }
+      }
+      return 0;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_MOUSEMOVE:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (self->draggingSlider_) {
+          self->updateSliderDrag(pt, false);
+          return 0;
+        }
+        int hit = self->hitTestPanel(pt);
+        if (hit != self->hoverPanelIdx_) {
+          self->hoverPanelIdx_ = hit;
+          self->repositionPanel();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && !self->draggingSlider_ && self->hoverPanelIdx_ != -1) {
+        self->hoverPanelIdx_ = -1;
+        self->repositionPanel();
+      }
+      return 0;
+    case WM_MOUSEWHEEL:
+      if (self) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        int viewportH = max(1, self->panelFooterTop_ - self->panelHeaderBottom_);
+        int maxScroll = max(0, self->panelContentH_ - self->panelHeaderBottom_ - viewportH);
+        if (maxScroll > 0) {
+          int step = self->scalePx(40, self->currentDpi());
+          int next = std::clamp(self->panelScrollY_ - (delta / WHEEL_DELTA) * step, 0, maxScroll);
+          if (next != self->panelScrollY_) {
+            self->panelScrollY_ = next;
+            self->hoverPanelIdx_ = -1;
+            self->repositionPanel();
+          }
+        }
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        int hit = self->hitTestPanel(pt);
+        if (self->isSliderItem(hit)) {
+          self->startSliderDrag(hit, pt);
+          return 0;
+        }
+        self->handlePanelClick(pt);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->draggingSlider_) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        self->updateSliderDrag(pt, true);
+      }
+      return 0;
+    case WM_CAPTURECHANGED:
+      if (self && self->draggingSlider_) {
+        self->draggingSlider_ = false;
+        self->dragSliderIdx_ = -1;
+        self->applyStreamSettingsRefresh();
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE && self) {
+        if (self->activeTab_ != 0) {
+          self->activeTab_ = 0;
+          self->panelScrollY_ = 0;
+          self->hoverPanelIdx_ = -1;
+          self->expandResPicker_ = false;
+          self->expandScalePicker_ = false;
+          self->rebuildPanelLayout(self->currentDpi());
+          self->repositionPanel();
+        } else {
+          self->closePanel();
+        }
+        return 0;
+      }
+      break;
+    case WM_ACTIVATE:
+      if (LOWORD(wp) == WA_INACTIVE && self && self->panelOpen_) {
+        self->closePanel();
+      }
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void HudOverlay::renderWaitModal(int winX, int winY) {
+  if (!waitHwnd_ || waitW_ <= 0 || waitH_ <= 0) return;
+  int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(waitW_, waitH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  const float w = static_cast<float>(waitW_);
+  const float h = static_cast<float>(waitH_);
+  fillAndStrokeRoundedRect(
+      rt,
+      D2D1::RectF(0.0f, 0.0f, w, h),
+      static_cast<float>(scalePx(16, dpi)),
+      kPanelSurface,
+      kPanelBorder,
+      1.2f);
+
+  auto fBadge = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+  auto fTitle = createTextFormat(static_cast<float>(scalePx(15, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+  auto fSub   = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true,
+                                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+  auto fTimer = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, false);
+  auto fBtn   = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER);
+
+  const float pad = static_cast<float>(scalePx(20, dpi));
+  const float yBadge = static_cast<float>(scalePx(18, dpi));
+  const float badgeH = static_cast<float>(scalePx(24, dpi));
+  const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_;
+  const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : 98, dpi));
+  const D2D1_COLOR_F accentColor = isConnectingOnly ? kAccentWhite : kStatusWarning;
+  const D2D1_COLOR_F badgeFill = isConnectingOnly ? rgba(250, 250, 250, 0.10f) : rgba(245, 158, 11, 0.14f);
+  const D2D1_COLOR_F badgeStroke = isConnectingOnly ? rgba(250, 250, 250, 0.30f) : rgba(245, 158, 11, 0.42f);
+
+  D2D1_RECT_F badgeRc{pad, yBadge, pad + badgeW, yBadge + badgeH};
+  fillAndStrokeRoundedRect(rt, badgeRc, badgeH * 0.5f, badgeFill, badgeStroke, 1.0f);
+  const float dotSz = static_cast<float>(scalePx(7, dpi));
+  fillCircle(rt, pad + static_cast<float>(scalePx(10, dpi)), yBadge + (badgeH - dotSz) * 0.5f, dotSz, accentColor);
+
+  const wchar_t* badgeText = isHostUpdating_ ? L"更新维护中" : (isReconnecting_ ? L"自动重连中" : L"连接中");
+  std::wstring titleText;
+  std::wstring subText;
+  if (isHostUpdating_) {
+    titleText = L"被控端更新中";
+    subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"更新完成后将自动重连";
+  } else if (isReconnecting_) {
+    titleText = L"连接中断，正在重连";
+    subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"网络波动，正在尝试恢复";
+  } else {
+    titleText = !cfg_.profileName.empty() ? (L"正在连接 " + utf8ToWide(cfg_.profileName)) : L"正在连接主机";
+    subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在建立安全连接";
+  }
+
+  drawTextD2D(
+      rt,
+      badgeText,
+      D2D1::RectF(pad + static_cast<float>(scalePx(22, dpi)), yBadge, badgeRc.right - scalePx(8, dpi), badgeRc.bottom),
+      fBadge.Get(),
+      accentColor);
+
+  const float yTitle = yBadge + badgeH + static_cast<float>(scalePx(10, dpi));
+  drawTextD2D(
+      rt,
+      titleText.c_str(),
+      D2D1::RectF(pad, yTitle, w - pad, yTitle + static_cast<float>(scalePx(22, dpi))),
+      fTitle.Get(),
+      kTextPrimary);
+
+  const float ySub = yTitle + static_cast<float>(scalePx(26, dpi));
+  drawTextD2D(
+      rt,
+      subText.c_str(),
+      D2D1::RectF(pad, ySub, w - pad, ySub + static_cast<float>(scalePx(30, dpi))),
+      fSub.Get(),
+      kTextSecondary);
+
+  const float yPill = ySub + static_cast<float>(scalePx(34, dpi));
+  const float pillH = static_cast<float>(scalePx(28, dpi));
+  D2D1_RECT_F pillRc{pad, yPill, w - pad, yPill + pillH};
+  fillAndStrokeRoundedRect(
+      rt,
+      pillRc,
+      static_cast<float>(scalePx(8, dpi)),
+      kSurfaceElevated,
+      kHairlineBorder,
+      1.0f);
+  fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
+  int sec = max(0, hostUpdatingWaitSec_);
+  wchar_t waitBuf[64]{};
+  std::swprintf(waitBuf, 64, L"已等待 %02d:%02d", sec / 60, sec % 60);
+  drawTextD2D(
+      rt,
+      waitBuf,
+      D2D1::RectF(pillRc.left + static_cast<float>(scalePx(24, dpi)), pillRc.top,
+                  pillRc.right - static_cast<float>(scalePx(10, dpi)), pillRc.bottom),
+      fTimer.Get(),
+      kTextPrimary);
+
+  // Bottom action buttons: "取消"/"退出" and "立即重试"
+  D2D1_RECT_F exitRc{
+      static_cast<float>(waitExitRc_.left), static_cast<float>(waitExitRc_.top),
+      static_cast<float>(waitExitRc_.right), static_cast<float>(waitExitRc_.bottom)};
+  if (isConnectingOnly) {
+    fillAndStrokeRoundedRect(
+        rt,
+        exitRc,
+        static_cast<float>(scalePx(9, dpi)),
+        (waitHoverBtn_ == 0) ? rgba(255, 255, 255, 0.08f) : kSurfaceElevated,
+        kPanelBorder,
+        1.0f);
+    drawTextD2D(rt, L"取消", exitRc, fBtn.Get(), kTextPrimary);
+  } else {
+    fillAndStrokeRoundedRect(
+        rt,
+        exitRc,
+        static_cast<float>(scalePx(9, dpi)),
+        (waitHoverBtn_ == 0) ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.12f),
+        rgba(239, 68, 68, 0.48f),
+        1.0f);
+    drawTextD2D(rt, L"退出", exitRc, fBtn.Get(), kStatusDanger);
+  }
+
+  D2D1_RECT_F retryRc{
+      static_cast<float>(waitRetryRc_.left), static_cast<float>(waitRetryRc_.top),
+      static_cast<float>(waitRetryRc_.right), static_cast<float>(waitRetryRc_.bottom)};
+  fillAndStrokeRoundedRect(
+      rt,
+      retryRc,
+      static_cast<float>(scalePx(9, dpi)),
+      (waitHoverBtn_ == 1) ? rgba(255, 255, 255, 1.0f) : kAccentWhite,
+      rgba(255, 255, 255, 0.2f),
+      1.0f);
+  drawTextD2D(rt, L"立即重试", retryRc, fBtn.Get(), kAccentOnWhite);
+
+  surface.commit(waitHwnd_, winX, winY);
+}
+
+LRESULT CALLBACK HudOverlay::waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_MOUSEMOVE:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        int hit = self->hitTestWaitModal(pt);
+        if (hit != self->waitHoverBtn_) {
+          self->waitHoverBtn_ = hit;
+          self->repositionWaitModal();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && self->waitHoverBtn_ != -1) {
+        self->waitHoverBtn_ = -1;
+        self->repositionWaitModal();
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        int hit = self->hitTestWaitModal(pt);
+        if (hit == 0 && self->callbacks_.onDisconnect) {
+          self->callbacks_.onDisconnect();
+        } else if (hit == 1 && self->callbacks_.onRetryReconnect) {
+          self->callbacks_.onRetryReconnect();
+        }
+      }
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+}  // namespace ldq_viewer

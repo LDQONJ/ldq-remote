@@ -1,0 +1,597 @@
+package com.ldq.rdp.rdp
+
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Binary wire protocol shared between Android [DirectStreamEngine], `ldq-tunnel`, and Windows
+ * `ldq-streamer.exe`. Every frame on TCP/QUIC control/video pipes uses:
+ * `[uint32BE totalLen (includes 1-byte type)][uint8 msgType][payload]`.
+ */
+object DirectStreamProtocol {
+  const val MSG_VIDEO_FRAME = 0x01
+  const val MSG_VIDEO_INFO = 0x02
+  const val MSG_CURSOR_STATE = 0x03
+  const val MSG_STREAM_STATS = 0x04
+  const val MSG_AUDIO_INFO = 0x05
+  const val MSG_AUDIO_FRAME = 0x06
+  const val MSG_CLIPBOARD_TEXT = 0x07
+  const val MSG_CARET_POS = 0x08
+  const val MSG_HOST_UPDATING = 0x09
+  const val MSG_EXTEND_CONTROL = 0x0A
+
+  const val MSG_HELLO = 0x10
+  const val MSG_SET_VIDEO_CONFIG = 0x11
+  const val MSG_REQUEST_IDR = 0x12
+  const val MSG_KEY_EVENT = 0x13
+  const val MSG_MOUSE_MOVE = 0x14
+  const val MSG_MOUSE_BUTTON = 0x15
+  const val MSG_MOUSE_SCROLL = 0x16
+  const val MSG_SPECIAL_ACTION = 0x17
+  const val MSG_TUNNEL_METRICS = 0x19
+  const val MSG_UNLOCK_SESSION = 0x1A
+  const val MSG_TEXT_INPUT = 0x1B
+  const val MSG_TOUCH_INPUT = 0x1C
+
+  const val VIDEO_FLAG_IDR = 0x01
+  const val VIDEO_FLAG_HEVC = 0x02
+
+  const val CFG_FLAG_HEVC = 0x01
+  const val CFG_FLAG_VIRTUAL_DISPLAY = 0x02
+  const val CFG_FLAG_PRIVACY_SCREEN = 0x04
+  const val CFG_FLAG_CURSOR_CACHE = 0x08
+  const val CFG_FLAG_AUDIO_REDIRECT = 0x10
+  const val CFG_FLAG_LOCK_ON_DISCONNECT = 0x20
+  const val CFG_FLAG_EXTEND_DISPLAY = 0x40
+  const val CFG_FLAG_BLOCK_HOST_INPUT = 0x80
+
+  const val AUDIO_CODEC_AAC = 1
+  const val AUDIO_CODEC_PCM_S16 = 2
+  const val AUDIO_FLAG_DISCONTINUITY = 0x01
+
+  const val CURSOR_FLAG_VISIBLE = 0x01
+  const val CURSOR_FLAG_HAS_SHAPE = 0x02
+  const val CURSOR_FLAG_SHAPE_REF = 0x04
+  const val CURSOR_FLAG_CACHE_STORE = 0x08
+  const val CURSOR_FLAG_NO_POS = 0x10
+
+  const val SPECIAL_WIN_TAP = 1
+  const val SPECIAL_CTRL_ALT_DEL = 2
+  const val SPECIAL_DISCONNECT_LOCK = 3
+  const val SPECIAL_EXTEND_DISCONNECT = 4
+
+  const val EXTEND_PLACEMENT_RIGHT = 0
+  const val EXTEND_PLACEMENT_LEFT = 1
+  const val EXTEND_PLACEMENT_TOP = 2
+  const val EXTEND_PLACEMENT_BOTTOM = 3
+
+  const val TOUCH_PHASE_DOWN = 0
+  const val TOUCH_PHASE_MOVE = 1
+  const val TOUCH_PHASE_UP = 2
+  const val TOUCH_PHASE_CANCEL = 3
+  const val MAX_TOUCH_CONTACTS = 10
+
+  const val CARET_FLAG_VALID = 0x01
+
+  const val MAX_CLIPBOARD_UTF8_BYTES = 512 * 1024
+  const val MAX_TEXT_INPUT_UTF8_BYTES = 64 * 1024
+  private const val MAX_PACKET_BYTES = 16 * 1024 * 1024
+
+  data class FramedPacket(
+    val msgType: Int,
+    val payload: ByteArray,
+  )
+
+  data class TouchContact(
+    val id: Int,
+    val phase: Int,
+    val x: Int,
+    val y: Int,
+  )
+
+  data class ExtendControlEvent(
+    val action: String,
+    val sessionId: String = "",
+    val width: Int? = null,
+    val height: Int? = null,
+    val fps: Int? = null,
+    val bitrateMbps: Int? = null,
+    val scalePercent: Int? = null,
+    val orientation: String? = null,
+    val placement: String? = null,
+    val adaptiveCutout: Boolean? = null,
+    val nativeMode: Boolean? = null,
+    val reason: String? = null,
+  )
+
+  data class CaretPosPacket(
+    val valid: Boolean,
+    val x: Int,
+    val y: Int,
+    val height: Int,
+  )
+
+  data class VideoInfo(
+    val captureWidth: Int,
+    val captureHeight: Int,
+    val streamWidth: Int,
+    val streamHeight: Int,
+    val fps: Int,
+    val isHevc: Boolean,
+  )
+
+  data class CursorPacket(
+    val visible: Boolean,
+    val hasShape: Boolean,
+    val x: Int,
+    val y: Int,
+    val shapeWidth: Int,
+    val shapeHeight: Int,
+    val hotX: Int,
+    val hotY: Int,
+    val rgba: ByteArray,
+    val shapeRef: Boolean = false,
+    val cacheStore: Boolean = false,
+    val shapeHash: Int = 0,
+    val shapeSeq: Int = 0,
+    val hasPosition: Boolean = true,
+  )
+
+  data class VideoFramePacket(
+    val isIdr: Boolean,
+    val isHevc: Boolean,
+    val ptsUs: Long,
+    val seq: Long,
+    val bitstream: ByteArray,
+  )
+
+  data class AudioInfo(
+    val codec: Int,
+    val sampleRate: Int,
+    val channels: Int,
+    val bitsPerSample: Int,
+    val codecConfig: ByteArray,
+  )
+
+  data class AudioFramePacket(
+    val ptsUs: Long,
+    val seq: Long,
+    val discontinuity: Boolean,
+    val data: ByteArray,
+  )
+
+  fun writePacket(out: OutputStream, msgType: Int, payload: ByteArray = ByteArray(0)) {
+    val totalLen = 1 + payload.size
+    val hdr = ByteArray(5)
+    hdr[0] = ((totalLen ushr 24) and 0xFF).toByte()
+    hdr[1] = ((totalLen ushr 16) and 0xFF).toByte()
+    hdr[2] = ((totalLen ushr 8) and 0xFF).toByte()
+    hdr[3] = (totalLen and 0xFF).toByte()
+    hdr[4] = (msgType and 0xFF).toByte()
+    out.write(hdr)
+    if (payload.isNotEmpty()) {
+      out.write(payload)
+    }
+    out.flush()
+  }
+
+  fun readPacket(inp: InputStream): FramedPacket? {
+    val dis = DataInputStream(inp)
+    val lenBytes = ByteArray(4)
+    try {
+      dis.readFully(lenBytes)
+    } catch (_: EOFException) {
+      return null
+    }
+    val totalLen = ByteBuffer.wrap(lenBytes).order(ByteOrder.BIG_ENDIAN).int
+    if (totalLen < 1 || totalLen > MAX_PACKET_BYTES) {
+      throw IllegalStateException("Invalid DirectStream packet length: $totalLen")
+    }
+    val msgType = dis.readUnsignedByte()
+    val payloadLen = totalLen - 1
+    val payload = ByteArray(payloadLen)
+    if (payloadLen > 0) {
+      dis.readFully(payload)
+    }
+    return FramedPacket(msgType = msgType, payload = payload)
+  }
+
+  fun encodeVideoConfig(
+    width: Int,
+    height: Int,
+    fps: Int,
+    bitrateMbps: Int,
+    preferHevc: Boolean,
+    useVirtualDisplay: Boolean = false,
+    privacyScreen: Boolean = false,
+    enableCursorCache: Boolean = false,
+    redirectAudio: Boolean = false,
+    lockOnDisconnect: Boolean = false,
+    streamScalePercent: Int = 0,
+    extendDisplay: Boolean = false,
+    extendPlacement: Int = EXTEND_PLACEMENT_RIGHT,
+    blockHostInput: Boolean = false,
+  ): ByteArray {
+    val sanitizedScale = if (streamScalePercent <= 0) 0 else streamScalePercent.coerceIn(100, 300)
+    val sanitizedW: Int
+    val sanitizedH: Int
+    if (extendDisplay) {
+      val ew = (width.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
+      var eh = (height.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
+      val maxPixels = 3840L * 2400L
+      if (ew.toLong() * eh > maxPixels) {
+        eh = (((maxPixels / ew).toInt()) and 1.inv()).coerceIn(480, 3840)
+      }
+      sanitizedW = ew
+      sanitizedH = eh
+    } else {
+      sanitizedW = width.coerceIn(640, 3840)
+      sanitizedH = height.coerceIn(480, 2400)
+    }
+
+    val payloadLen = if (extendDisplay) 10 else 9
+    val buf = ByteBuffer.allocate(payloadLen).order(ByteOrder.BIG_ENDIAN)
+    buf.putShort(sanitizedW.toShort())
+    buf.putShort(sanitizedH.toShort())
+    buf.put(fps.coerceIn(15, 120).toByte())
+    buf.put(bitrateMbps.coerceIn(1, 80).toByte())
+    var flags = 0
+    if (preferHevc) flags = flags or CFG_FLAG_HEVC
+    if (useVirtualDisplay || extendDisplay) {
+      flags = flags or CFG_FLAG_VIRTUAL_DISPLAY
+      if (privacyScreen && !extendDisplay) {
+        flags = flags or CFG_FLAG_PRIVACY_SCREEN
+      }
+    }
+    if (enableCursorCache) {
+      flags = flags or CFG_FLAG_CURSOR_CACHE
+    }
+    if (redirectAudio) {
+      flags = flags or CFG_FLAG_AUDIO_REDIRECT
+    }
+    if (lockOnDisconnect && !extendDisplay) {
+      flags = flags or CFG_FLAG_LOCK_ON_DISCONNECT
+    }
+    if (extendDisplay) {
+      flags = flags or CFG_FLAG_EXTEND_DISPLAY
+    }
+    if (blockHostInput && !extendDisplay) {
+      flags = flags or CFG_FLAG_BLOCK_HOST_INPUT
+    }
+    buf.put(flags.toByte())
+    buf.putShort(sanitizedScale.toShort())
+    if (extendDisplay) {
+      buf.put(extendPlacement.coerceIn(EXTEND_PLACEMENT_RIGHT, EXTEND_PLACEMENT_BOTTOM).toByte())
+    }
+    return buf.array()
+  }
+
+  fun encodeTouchFrame(contacts: List<TouchContact>): ByteArray {
+    if (contacts.isEmpty()) return ByteArray(0)
+    val capped = if (contacts.size > MAX_TOUCH_CONTACTS) contacts.subList(0, MAX_TOUCH_CONTACTS) else contacts
+    val buf = ByteBuffer.allocate(1 + capped.size * 6).order(ByteOrder.BIG_ENDIAN)
+    buf.put(capped.size.toByte())
+    for (c in capped) {
+      buf.put((c.id and 0xFF).toByte())
+      buf.put(c.phase.coerceIn(TOUCH_PHASE_DOWN, TOUCH_PHASE_CANCEL).toByte())
+      buf.putShort(c.x.coerceIn(0, 65535).toShort())
+      buf.putShort(c.y.coerceIn(0, 65535).toShort())
+    }
+    return buf.array()
+  }
+
+  fun encodeUnlockSessionPayload(password: String): ByteArray {
+    if (password.isEmpty()) return ByteArray(0)
+    val utf8 = password.toByteArray(Charsets.UTF_8)
+    return if (utf8.size <= 512) utf8 else utf8.copyOf(512)
+  }
+
+  fun encodeKeyEvent(scancode: Int, isDown: Boolean, extended: Boolean): ByteArray {
+    val buf = ByteBuffer.allocate(3).order(ByteOrder.BIG_ENDIAN)
+    buf.putShort((scancode and 0xFFFF).toShort())
+    val flags = (if (isDown) 0x01 else 0) or (if (extended) 0x02 else 0)
+    buf.put(flags.toByte())
+    return buf.array()
+  }
+
+  fun encodeMouseMove(x: Int, y: Int): ByteArray {
+    val buf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+    buf.putShort(x.coerceIn(0, 65535).toShort())
+    buf.putShort(y.coerceIn(0, 65535).toShort())
+    return buf.array()
+  }
+
+  fun encodeMouseButton(button: Int, isDown: Boolean, x: Int, y: Int): ByteArray {
+    val buf = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
+    buf.put(button.toByte())
+    buf.put(if (isDown) 1.toByte() else 0.toByte())
+    buf.putShort(x.coerceIn(0, 65535).toShort())
+    buf.putShort(y.coerceIn(0, 65535).toShort())
+    return buf.array()
+  }
+
+  fun encodeMouseScroll(deltaX: Int, deltaY: Int): ByteArray {
+    val buf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+    buf.putShort(deltaX.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+    buf.putShort(deltaY.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+    return buf.array()
+  }
+
+  fun parseVideoInfo(payload: ByteArray): VideoInfo? {
+    if (payload.size < 10) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val capW = bb.short.toInt() and 0xFFFF
+    val capH = bb.short.toInt() and 0xFFFF
+    val streamW = bb.short.toInt() and 0xFFFF
+    val streamH = bb.short.toInt() and 0xFFFF
+    val fps = bb.get().toInt() and 0xFF
+    val codec = bb.get().toInt() and 0xFF
+    return VideoInfo(
+      captureWidth = capW,
+      captureHeight = capH,
+      streamWidth = streamW,
+      streamHeight = streamH,
+      fps = fps,
+      isHevc = codec == 1,
+    )
+  }
+
+  fun parseCursorState(payload: ByteArray): CursorPacket? {
+    if (payload.size < 13) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val flags = bb.get().toInt() and 0xFF
+    val x = bb.short.toInt() and 0xFFFF
+    val y = bb.short.toInt() and 0xFFFF
+    val shapeW = bb.short.toInt() and 0xFFFF
+    val shapeH = bb.short.toInt() and 0xFFFF
+    val hotX = bb.short.toInt() and 0xFFFF
+    val hotY = bb.short.toInt() and 0xFFFF
+    val hasShape = (flags and CURSOR_FLAG_HAS_SHAPE) != 0
+    val shapeRef = (flags and CURSOR_FLAG_SHAPE_REF) != 0
+    val cacheStore = (flags and CURSOR_FLAG_CACHE_STORE) != 0
+
+    var shapeHash = 0
+    var shapeSeq = 0
+    val rgba: ByteArray = if (shapeRef && !hasShape) {
+      if (payload.size < 18) return null
+      shapeHash = bb.int
+      shapeSeq = bb.get().toInt() and 0xFF
+      ByteArray(0)
+    } else if (hasShape && cacheStore) {
+      if (payload.size < 18) return null
+      shapeHash = bb.int
+      shapeSeq = bb.get().toInt() and 0xFF
+      if (payload.size > 18) payload.copyOfRange(18, payload.size) else ByteArray(0)
+    } else if (hasShape && payload.size > 13) {
+      payload.copyOfRange(13, payload.size)
+    } else {
+      ByteArray(0)
+    }
+
+    return CursorPacket(
+      visible = (flags and CURSOR_FLAG_VISIBLE) != 0,
+      hasShape = hasShape,
+      x = x,
+      y = y,
+      shapeWidth = shapeW,
+      shapeHeight = shapeH,
+      hotX = hotX,
+      hotY = hotY,
+      rgba = rgba,
+      shapeRef = shapeRef,
+      cacheStore = cacheStore,
+      shapeHash = shapeHash,
+      shapeSeq = shapeSeq,
+      hasPosition = (flags and CURSOR_FLAG_NO_POS) == 0,
+    )
+  }
+
+  data class TunnelMetrics(
+    val hostLossPercent: Double,
+    val hostCwndKB: Int,
+    val hostRttMs: Int,
+    val hostCapKbps: Long,
+    val hostRetransTotal: Long = -1L,
+  )
+
+  fun parseTunnelMetrics(payload: ByteArray): TunnelMetrics? {
+    if (payload.size < 10) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val lossX100 = bb.short.toInt() and 0xFFFF
+    val cwndKB = bb.short.toInt() and 0xFFFF
+    val rttMs = bb.short.toInt() and 0xFFFF
+    val capKbps = bb.int.toLong() and 0xFFFFFFFFL
+    val retransTotal = if (payload.size >= 16) {
+      bb.short // skip effLossX100
+      bb.int.toLong() and 0xFFFFFFFFL
+    } else {
+      -1L
+    }
+    return TunnelMetrics(
+      hostLossPercent = lossX100 / 100.0,
+      hostCwndKB = cwndKB,
+      hostRttMs = rttMs,
+      hostCapKbps = capKbps,
+      hostRetransTotal = retransTotal,
+    )
+  }
+
+  fun parseVideoFrame(payload: ByteArray): VideoFramePacket? {
+    if (payload.size <= 13) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val flags = bb.get().toInt() and 0xFF
+    val ptsUs = bb.long
+    val seq = bb.int.toLong() and 0xFFFFFFFFL
+    val bitstream = payload.copyOfRange(13, payload.size)
+    return VideoFramePacket(
+      isIdr = (flags and VIDEO_FLAG_IDR) != 0,
+      isHevc = (flags and VIDEO_FLAG_HEVC) != 0,
+      ptsUs = ptsUs,
+      seq = seq,
+      bitstream = bitstream,
+    )
+  }
+
+  fun parseAudioInfo(payload: ByteArray): AudioInfo? {
+    if (payload.size < 8) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val codec = bb.get().toInt() and 0xFF
+    val sampleRate = bb.int
+    val channels = bb.get().toInt() and 0xFF
+    val bits = bb.get().toInt() and 0xFF
+    val cfgLen = bb.get().toInt() and 0xFF
+    if (sampleRate <= 0 || channels <= 0 || payload.size < 8 + cfgLen) return null
+    val cfg = if (cfgLen > 0) payload.copyOfRange(8, 8 + cfgLen) else ByteArray(0)
+    return AudioInfo(
+      codec = codec,
+      sampleRate = sampleRate,
+      channels = channels,
+      bitsPerSample = bits,
+      codecConfig = cfg,
+    )
+  }
+
+  fun parseAudioFrame(payload: ByteArray): AudioFramePacket? {
+    if (payload.size <= 13) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val ptsUs = bb.long
+    val seq = bb.int.toLong() and 0xFFFFFFFFL
+    val flags = bb.get().toInt() and 0xFF
+    return AudioFramePacket(
+      ptsUs = ptsUs,
+      seq = seq,
+      discontinuity = (flags and AUDIO_FLAG_DISCONTINUITY) != 0,
+      data = payload.copyOfRange(13, payload.size),
+    )
+  }
+
+  /**
+   * Encodes clipboard text into raw UTF-8 bytes truncated safely at a multi-byte UTF-8 character
+   * boundary so CJK characters and 4-byte emojis never become malformed mojibake at the tail.
+   */
+  fun encodeClipboardText(text: String, maxBytes: Int = MAX_CLIPBOARD_UTF8_BYTES): ByteArray {
+    if (text.isEmpty() || maxBytes <= 0) return ByteArray(0)
+    val cleaned = if (text.startsWith("\uFEFF")) text.substring(1) else text
+    return encodeUtf8Bounded(cleaned, maxBytes)
+  }
+
+  /**
+   * Encodes soft-keyboard committed text as UTF-8 bytes truncated safely on a multi-byte boundary
+   * for direct Unicode injection via `MSG_TEXT_INPUT`.
+   */
+  fun encodeTextInput(text: String, maxBytes: Int = MAX_TEXT_INPUT_UTF8_BYTES): ByteArray =
+    encodeUtf8Bounded(text, maxBytes)
+
+  fun parseTextInput(payload: ByteArray): String? {
+    if (payload.isEmpty()) return null
+    val text = String(payload, Charsets.UTF_8)
+    return text.ifEmpty { null }
+  }
+
+  private fun encodeUtf8Bounded(text: String, maxBytes: Int): ByteArray {
+    if (text.isEmpty() || maxBytes <= 0) return ByteArray(0)
+    val raw = text.toByteArray(Charsets.UTF_8)
+    if (raw.size <= maxBytes) return raw
+
+    var end = maxBytes
+    var cont = 0
+    while (end > 0 && (raw[end - 1].toInt() and 0xC0) == 0x80) {
+      end--
+      cont++
+      if (cont >= 4) break
+    }
+    if (end > 0 && cont < 4) {
+      val lead = raw[end - 1].toInt() and 0xFF
+      val expectedLen = when {
+        (lead and 0x80) == 0 -> 1
+        (lead and 0xE0) == 0xC0 -> 2
+        (lead and 0xF0) == 0xE0 -> 3
+        (lead and 0xF8) == 0xF0 -> 4
+        else -> 1
+      }
+      if (expectedLen > 1 + cont) {
+        end -= 1
+      } else {
+        end += cont
+      }
+    }
+    return raw.copyOf(end)
+  }
+
+  fun parseClipboardText(payload: ByteArray): String? {
+    if (payload.isEmpty()) return null
+    var offset = 0
+    if (payload.size >= 3 &&
+      payload[0] == 0xEF.toByte() &&
+      payload[1] == 0xBB.toByte() &&
+      payload[2] == 0xBF.toByte()
+    ) {
+      offset = 3
+    }
+    if (offset >= payload.size) return null
+    val text = String(payload, offset, payload.size - offset, Charsets.UTF_8)
+    return text.ifEmpty { null }
+  }
+
+  fun parseCaretPos(payload: ByteArray): CaretPosPacket? {
+    if (payload.size < 7) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val flags = bb.get().toInt() and 0xFF
+    val x = bb.short.toInt() and 0xFFFF
+    val y = bb.short.toInt() and 0xFFFF
+    val height = bb.short.toInt() and 0xFFFF
+    return CaretPosPacket(
+      valid = (flags and CARET_FLAG_VALID) != 0,
+      x = x,
+      y = y,
+      height = height,
+    )
+  }
+
+  fun parseExtendControl(payload: ByteArray): ExtendControlEvent? {
+    if (payload.isEmpty()) return null
+    val raw = String(payload, Charsets.UTF_8).trim()
+    if (!raw.startsWith("{")) return null
+    val root = runCatching { com.ldq.rdp.tunnel.TunnelClientManager.parseJsonObject(raw) }.getOrNull() ?: return null
+    val action = root["action"]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    @Suppress("UNCHECKED_CAST")
+    val opts = root["options"] as? Map<String, Any?>
+    return ExtendControlEvent(
+      action = action,
+      sessionId = root["sessionId"]?.toString().orEmpty(),
+      width = opts?.get("width")?.toString()?.toIntOrNull(),
+      height = opts?.get("height")?.toString()?.toIntOrNull(),
+      fps = opts?.get("fps")?.toString()?.toIntOrNull(),
+      bitrateMbps = opts?.get("bitrateMbps")?.toString()?.toIntOrNull(),
+      scalePercent = opts?.get("scalePercent")?.toString()?.toIntOrNull(),
+      orientation = opts?.get("orientation")?.toString()?.takeIf { it.isNotBlank() },
+      placement = opts?.get("placement")?.toString()?.takeIf { it.isNotBlank() },
+      adaptiveCutout = opts?.get("adaptiveCutout")?.toString()?.toBooleanStrictOrNull(),
+      nativeMode = opts?.get("nativeMode")?.toString()?.toBooleanStrictOrNull(),
+      reason = root["reason"]?.toString()?.takeIf { it.isNotBlank() },
+    )
+  }
+
+  fun normalizeClipboardLf(text: String): String {
+    if (text.isEmpty()) return ""
+    val sb = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+      val c = text[i]
+      if (c == '\r') {
+        sb.append('\n')
+        if (i + 1 < text.length && text[i + 1] == '\n') {
+          i++
+        }
+      } else if (c != '\u0000') {
+        sb.append(c)
+      }
+      i++
+    }
+    return sb.toString()
+  }
+}

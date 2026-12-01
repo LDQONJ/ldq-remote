@@ -1,0 +1,48 @@
+# 第三方组件与版权声明 (Third-Party Notices)
+
+本仓库中由项目作者编写的自研源代码依据 **GNU General Public License v3.0 (GPLv3)** 许可发布（详见根目录 [`LICENSE`](./LICENSE)）。
+
+本项目编译、集成或随安装包分发的以下第三方库、驱动及二进制组件各自保留其原作者版权与原许可协议，**不因随本软件一同打包而改变其原有授权性质**：
+
+---
+
+## 1. 第三方开源库
+
+| 组件 | 观测版本 | 许可协议 | 用途说明 |
+| --- | --- | --- | --- |
+| **FreeRDP** (`libfreerdp3.so`, `libfreerdp-client3.so`, `libfreerdp-android.so`, `libwinpr3.so`) | `3.33.2` | Apache-2.0 | Android 端 RDP 客户端协议与 JNI 桥接支持 |
+| **FFmpeg** (`libavcodec.so`, `libavformat.so`, `libavfilter.so`, `libavdevice.so`, `libavutil.so`, `libswresample.so`, `libswscale.so`) | `7.1.4` | LGPL-2.1-or-later | Android 端音视频解码与处理组件（构建参数 `--enable-libopenh264 --enable-libopus`，未启用 GPL 组件） |
+| **OpenSSL** (`libcrypto.so`, `libssl.so`) | `4.0.1` | Apache-2.0 | Android 原生加密与 TLS 支持库 |
+| **OpenH264** (`libopenh264.so`) | — | BSD-2-Clause | 视频编码/解码支持库（随 Android 原生库携带） |
+| **Opus** (`libopus.so`) | — | BSD-3-Clause | 音频编解码支持库（随 Android 原生库携带） |
+| **libwebp / libpng / libjpeg-turbo / cJSON / uriparser / libc++_shared** | — | BSD / MIT / Zlib 等各自原协议 | FreeRDP Android 原生依赖库 |
+| **parsec-vdd.h** ([third_party/parsec-vdd.h](./tools/ldq-remote-streamer/third_party/parsec-vdd.h)) | — | BSD-2-Clause | Windows 虚拟显示器驱动通信头文件（Copyright © 2023 Nguyen Duy） |
+| **Wails** (`github.com/wailsapp/wails/v2`) | `v2.17.1` | MIT | Windows 桌面控制台框架 |
+| **quic-go** (`github.com/quic-go/quic-go`) | `v0.65.0` | MIT | P2P / 中继 QUIC 传输与加密隧道底层 |
+| **go-qrcode** (`github.com/skip2/go-qrcode`) | — | MIT | 桌面端配对二维码生成 |
+| **golang.org/x/{crypto,sys,net,text}** | — | BSD-3-Clause | Go 标准扩展密码学与系统调用库 |
+| **AndroidX / Jetpack Compose / Kotlin / ZXing** (`com.google.zxing:core`) | `3.5.3` | Apache-2.0 | Android 界面框架与二维码解析 |
+
+---
+
+## 2. 第三方虚拟显示器驱动及命令行工具资产
+
+下列组件用于安装虚拟显示设备，受各自厂商或开源作者独立许可约束：
+
+1. **Parsec Virtual Display Driver**（`driver/mm.dll`, `driver/mm.inf`, `driver/mm.cat`，版本 `0.45.0.0`）
+   - 版权归属：`Parsec Cloud, Inc.`
+   - 获取方式：因许可性质为**专有闭源软件**，已从本项目公共 Git 源码仓库移除。使用 `tools/build.ps1` 构建 `windows-amd64` 安装包时，脚本会自动从 Parsec 官方下载地址（`https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe`）联网获取并执行严格 SHA-256 校验（亦支持通过 `-VddDir` / `LDQ_VDD_DIR` 指定离线目录）。
+   - 说明：**该驱动二进制不受本项目 GPLv3 协议授权**。若公开或商业再分发已包含该驱动的 `windows-amd64` 成品安装包，请注意遵守 Parsec 官方使用与分发条款；仓库源码作者不拥有且不授予该闭源二进制的额外再分发许可。
+2. **nefcon**（`nefconw.exe`，版本 `1.10.0.0`）
+   - 版权归属：`Copyright (C) 2022-2023 Nefarius Software Solutions e.U.`
+   - 获取方式：随 Parsec 官方安装包一并在构建 `windows-amd64` 时在线提取并做 SHA-256 校验，未直接检入公共 Git 仓库。
+   - 许可协议：MIT License（上游项目 `nefarius/nefcon`）。
+3. **MttVDD**（`tools/ldq-remote-service/assets/vdd-arm64/MttVDD.dll`, `MttVDD.inf`, `mttvdd.cat`, `vdd_settings.xml`，驱动日期版本 `10/16/2024,23.36.44.587`）
+   - 来源：MikeTheTech / 社区开源 Virtual Display Driver（Windows ARM64 适配版）
+   - 说明：遵循其上游开源许可协议（不含微软 WHQL 徽标签名）。
+
+---
+
+## 3. 二进制分发与对应源码说明
+
+根据 GNU GPLv3 第 6 条规定，本项目的 Windows 安装包在安装目录中随附本文件与 [`LICENSE`](./LICENSE)。通过本软件仓库构建分发的自研组件均遵循 GPLv3 开源，对应完整源代码均托管于本项目源代码仓库中。

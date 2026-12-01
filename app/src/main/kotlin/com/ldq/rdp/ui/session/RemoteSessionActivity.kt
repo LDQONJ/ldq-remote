@@ -1,0 +1,4365 @@
+package com.ldq.rdp.ui.session
+
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ldq.rdp.BuildConfig
+import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.input.CustomShortcutCatalog
+import com.ldq.rdp.input.CustomShortcutItem
+import com.ldq.rdp.input.ConnectedPeripheral
+import com.ldq.rdp.input.ImeViewportPanCalculator
+import com.ldq.rdp.input.PointerCaptureController
+import com.ldq.rdp.input.RdpAccessibilityService
+import com.ldq.rdp.input.RdpInputSessionBridge
+import com.ldq.rdp.input.RdpScancode
+import com.ldq.rdp.input.SoftKeyboardDispatcher
+import com.ldq.rdp.input.SoftKeyboardStickyModifiers
+import com.ldq.rdp.input.WindowsScancodeMap
+import com.ldq.rdp.input.rememberConnectedPeripherals
+import com.ldq.rdp.model.CodecMode
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TouchInputMode
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.expandRelayPoolIds
+import com.ldq.rdp.model.matchRelayPoolIdsForProfile
+import com.ldq.rdp.ui.home.RelayPoolChipSelector
+import com.ldq.rdp.rdp.CaretFocusState
+import com.ldq.rdp.rdp.ConnectionStats
+import com.ldq.rdp.rdp.CursorVisualState
+import com.ldq.rdp.rdp.DirectStreamProtocol
+import com.ldq.rdp.rdp.ExtendSessionOptions
+import com.ldq.rdp.rdp.RdpSessionState
+import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.rdp.StatsCalculator
+import com.ldq.rdp.rdp.SwitchableRdpEngine
+import com.ldq.rdp.rdp.resolveHudTransportModeLabel
+import com.ldq.rdp.rdp.resolveQuickTransportSwitch
+import com.ldq.rdp.tunnel.ExtendInvitePayload
+import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
+import com.ldq.rdp.ui.components.LocalTextInputFocusObserver
+import com.ldq.rdp.ui.components.MinimalChip
+import com.ldq.rdp.ui.components.MinimalCompactTextField
+import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalSectionTitle
+import com.ldq.rdp.ui.components.MinimalSlider
+import com.ldq.rdp.ui.components.MinimalSwitchRow
+import com.ldq.rdp.ui.components.MinimalTag
+import com.ldq.rdp.ui.components.MinimalVectorIcon
+import com.ldq.rdp.ui.components.PanelNavRow
+import com.ldq.rdp.ui.components.PanelQuickTile
+import com.ldq.rdp.ui.components.PanelQuickTileRow
+import com.ldq.rdp.ui.components.SegmentedControl
+import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.theme.AccentOnWhite
+import com.ldq.rdp.ui.theme.AccentWhite
+import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.BorderStrong
+import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LdqRemoteTheme
+import com.ldq.rdp.ui.theme.StatusDanger
+import com.ldq.rdp.ui.theme.StatusSuccess
+import com.ldq.rdp.ui.theme.StatusWarning
+import com.ldq.rdp.ui.theme.SurfaceBase
+import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.SurfaceSubtle
+import com.ldq.rdp.ui.theme.TextMuted
+import com.ldq.rdp.ui.theme.TextPrimary
+import com.ldq.rdp.ui.theme.TextSecondary
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+
+class RemoteSessionActivity : ComponentActivity() {
+  private lateinit var session: RemoteSessionCoordinator.ActiveSession
+  private val engine: SwitchableRdpEngine
+    get() = session.engine
+  private val pointerController: PointerCaptureController
+    get() = session.pointerController
+  private lateinit var profile: ConnectionProfile
+  private lateinit var profileRepository: ProfileRepository
+  private var surfaceView: RdpSurfaceView? = null
+  private var cursorOverlayView: CursorOverlayView? = null
+  private val hasPointerCaptureState = mutableStateOf(false)
+  private val renderSurfaceResetEpochState = mutableIntStateOf(0)
+  private val activeProfileState = mutableStateOf<ConnectionProfile?>(null)
+  private val hasOverlayPermissionState = mutableStateOf(false)
+  private val multiControlEnabledState = mutableStateOf(false)
+  private val liveCursorState = mutableStateOf(CursorVisualState(visible = false))
+  private val softKeyboardActiveState = mutableStateOf(false)
+  private val stickyModifiersState = mutableStateOf(SoftKeyboardStickyModifiers())
+  private val imeComposingTextState = mutableStateOf("")
+  private val customShortcutsState = mutableStateOf<List<CustomShortcutItem>>(CustomShortcutCatalog.defaultShortcuts())
+  private val extendUiState = mutableStateOf(ExtendUiState())
+  private val uiPrefs by lazy {
+    getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
+  }
+  private val softKeyboardDispatcher by lazy {
+    SoftKeyboardDispatcher(
+      sendKey = { sc, isDown -> if (!isEffectiveViewOnly()) engine.sendKey(sc, isDown) },
+      sendText = { text -> if (!isEffectiveViewOnly()) engine.sendText(text) },
+    )
+  }
+  private var manualDisconnect = false
+  private var suppressNextUserLeaveHint = false
+  @Volatile private var localTextInputFocused = false
+  private var debugNetemReceiver: BroadcastReceiver? = null
+  private val overlayBoundsRegistry = OverlayBoundsRegistry()
+
+  private fun isEffectiveViewOnly(): Boolean =
+    if (extendUiState.value.enabled) extendUiState.value.viewOnly else RemoteSessionCoordinator.isViewOnly.value
+
+  private fun disableSoftKeyboardForViewOnly() {
+    softKeyboardActiveState.value = false
+    softKeyboardDispatcher.releaseDanglingModifiers()
+    stickyModifiersState.value = SoftKeyboardStickyModifiers()
+    imeComposingTextState.value = ""
+    surfaceView?.setSoftKeyboardActive(false)
+  }
+
+  private fun applyEffectiveViewOnly(enabled: Boolean) {
+    RdpInputSessionBridge.setViewOnlyMode(enabled)
+    if (enabled) {
+      disableSoftKeyboardForViewOnly()
+    }
+    surfaceView?.setViewOnlyMode(enabled)
+  }
+
+  private fun isRemoteKeyboardBlockedByUi(): Boolean =
+    localTextInputFocused || engine.pendingCertPrompt.value != null || isEffectiveViewOnly()
+  private val finishFromOverlayCallback: () -> Unit = {
+    runOnUiThread {
+      if (!isFinishing) {
+        manualDisconnect = true
+        finish()
+      }
+    }
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+
+    profileRepository = ProfileRepository(this)
+    customShortcutsState.value =
+      CustomShortcutCatalog.decode(uiPrefs.getString(KEY_CUSTOM_IME_SHORTCUTS, null))
+    val extendRequested = intent.getBooleanExtra(EXTRA_EXTEND_MODE, false)
+    val resumeActive = intent.getBooleanExtra(EXTRA_RESUME_ACTIVE, false)
+    val existing = if (resumeActive && !extendRequested) RemoteSessionCoordinator.getActiveSession() else null
+    if (existing != null) {
+      session = existing
+      profile = existing.profile
+      if (existing.isExtendMode) {
+        applyExtendWindowConfiguration(extendUiState.value.orientation, extendUiState.value.adaptiveCutout)
+      }
+    } else {
+      val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
+      val targetProfile = profileId?.let { profileRepository.findById(it) }
+      if (targetProfile == null) {
+        Toast.makeText(this, "未找到对应的主机配置", Toast.LENGTH_SHORT).show()
+        finish()
+        return
+      }
+      val extendOptions = if (extendRequested) {
+        ExtendStandbyCoordinator.stop()
+        val initOrient = intent.getStringExtra(EXTRA_EXTEND_ORIENTATION).orEmpty().ifBlank { "landscape" }
+        val initCutout = intent.getBooleanExtra(EXTRA_EXTEND_ADAPTIVE_CUTOUT, false)
+        val initNativeMode = intent.getBooleanExtra(EXTRA_EXTEND_NATIVE_MODE, true)
+        val (natW, natH) = DeviceDisplayResolver.resolveExtendNativeSize(this, initOrient, initCutout)
+        val initW = intent.getIntExtra(EXTRA_EXTEND_WIDTH, natW).takeIf { it >= 480 } ?: natW
+        val initH = intent.getIntExtra(EXTRA_EXTEND_HEIGHT, natH).takeIf { it >= 480 } ?: natH
+        val initFps = intent.getIntExtra(EXTRA_EXTEND_FPS, 60).coerceIn(15, 120)
+        val initMbps = intent.getIntExtra(EXTRA_EXTEND_BITRATE_MBPS, 14).coerceIn(1, 80)
+        val initScale = intent.getIntExtra(EXTRA_EXTEND_SCALE_PERCENT, 125)
+        val initPlace = DeviceDisplayResolver.parseExtendPlacementCode(intent.getStringExtra(EXTRA_EXTEND_PLACEMENT))
+        val initSessionId = intent.getStringExtra(EXTRA_EXTEND_SESSION_ID).orEmpty()
+        val initHostName = intent.getStringExtra(EXTRA_EXTEND_HOST_NAME).orEmpty().ifBlank { targetProfile.name }
+        val initRoute = intent.getStringExtra(EXTRA_EXTEND_PREFERRED_ROUTE).orEmpty()
+        val initAddr = intent.getStringExtra(EXTRA_EXTEND_PREFERRED_ADDR).orEmpty()
+        extendUiState.value = ExtendUiState(
+          enabled = true,
+          sessionId = initSessionId,
+          hostName = initHostName,
+          placement = initPlace,
+          orientation = initOrient,
+          width = initW,
+          height = initH,
+          nativeWidth = natW,
+          nativeHeight = natH,
+          fps = initFps,
+          bitrateMbps = initMbps,
+          scalePercent = initScale,
+          adaptiveCutout = initCutout,
+          nativeMode = initNativeMode,
+          viewOnly = false,
+          tabletMultiTouch = true,
+          virtualMouse = false,
+          touchTab = 0,
+        )
+        applyExtendWindowConfiguration(initOrient, initCutout)
+        ExtendSessionOptions(
+          enabled = true,
+          sessionId = initSessionId,
+          placement = initPlace,
+          orientation = initOrient,
+          scalePercent = initScale,
+          fps = initFps,
+          bitrateMbps = initMbps,
+          width = initW,
+          height = initH,
+          adaptiveCutout = initCutout,
+          nativeMode = initNativeMode,
+          preferredRoute = initRoute,
+          preferredAddr = initAddr,
+        )
+      } else {
+        extendUiState.value = ExtendUiState(enabled = false)
+        null
+      }
+      session = RemoteSessionCoordinator.startOrAttach(
+        context = applicationContext,
+        requestedProfile = targetProfile,
+        resumeExistingOnly = false,
+        extendOptions = extendOptions,
+      )
+      profile = session.profile
+    }
+
+    activeProfileState.value = profile
+    hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
+    RemoteSessionCoordinator.attachActivityFinishCallback(finishFromOverlayCallback)
+
+    if (RemoteSessionCoordinator.isFloatingMode.value) {
+      RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext)
+    }
+
+    configureImmersiveFullscreen()
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+    RdpInputSessionBridge.setAccessibilityServiceRunning(RdpAccessibilityService.isServiceEnabled(this))
+    multiControlEnabledState.value = RdpAccessibilityService.isSamsungMultiControlEnabled(this)
+    RdpInputSessionBridge.attachSession(
+      engine = engine,
+      interceptKeys = profile.interceptSystemKeys,
+      isWindowFocused = { hasWindowFocus() && !isRemoteKeyboardBlockedByUi() },
+      onEmergencyRelease = {
+        runOnUiThread {
+          surfaceView?.releasePointerCaptureByUser("emergency_shortcut")
+        }
+      },
+    )
+    if (BuildConfig.DEBUG) {
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+          val spec = intent?.getStringExtra("preset")
+            ?: intent?.getStringExtra("spec")
+            ?: "off"
+          RemoteSessionCoordinator.setDebugNetem(spec)
+        }
+      }
+      debugNetemReceiver = receiver
+      ContextCompat.registerReceiver(
+        this,
+        receiver,
+        IntentFilter(ACTION_DEBUG_SET_NETEM),
+        ContextCompat.RECEIVER_EXPORTED,
+      )
+    }
+
+    setContent {
+      LdqRemoteTheme {
+        val pointerCaptured by hasPointerCaptureState
+        val renderSurfaceResetEpoch by renderSurfaceResetEpochState
+        val hasOverlayPerm by hasOverlayPermissionState
+        val syncedProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
+        val currentProfile = syncedProfile ?: activeProfileState.value ?: profile
+        val remoteDesktopSize by session.desktopSizeFlow.collectAsStateWithLifecycle()
+        val a11yRunning by RdpInputSessionBridge.accessibilityServiceRunning.collectAsStateWithLifecycle()
+        val a11yBypassed by RdpInputSessionBridge.accessibilityBypassed.collectAsStateWithLifecycle()
+        val multiControlEnabled by multiControlEnabledState
+        val sessionState by engine.sessionState.collectAsStateWithLifecycle()
+        val stats by engine.connectionStats.collectAsStateWithLifecycle()
+        val caretState by engine.caretState.collectAsStateWithLifecycle()
+        val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
+        val isMuted by RemoteSessionCoordinator.isMuted.collectAsStateWithLifecycle()
+        val sessionViewOnly by RemoteSessionCoordinator.isViewOnly.collectAsStateWithLifecycle()
+        val softKeyboardActive by softKeyboardActiveState
+        val stickyModifiers by stickyModifiersState
+        val imeComposingText by imeComposingTextState
+        val customShortcuts by customShortcutsState
+        val curExtendState by extendUiState
+        val effectiveViewOnly = if (curExtendState.enabled) curExtendState.viewOnly else sessionViewOnly
+
+        LaunchedEffect(effectiveViewOnly) {
+          applyEffectiveViewOnly(effectiveViewOnly)
+        }
+
+        LaunchedEffect(engine, curExtendState.enabled) {
+          if (!curExtendState.enabled) return@LaunchedEffect
+          engine.extendControlEvents.collect { ev ->
+            when (ev.action) {
+              "disconnect" -> {
+                Toast.makeText(this@RemoteSessionActivity, "电脑端已断开无线副屏", Toast.LENGTH_SHORT).show()
+                manualDisconnect = true
+                RemoteSessionCoordinator.disconnectAndClose(applicationContext)
+                finish()
+              }
+              "update" -> {
+                val prev = extendUiState.value
+                val nextOrient = ev.orientation ?: prev.orientation
+                val nextCutout = ev.adaptiveCutout ?: prev.adaptiveCutout
+                val nextNativeMode = ev.nativeMode ?: prev.nativeMode
+                val (natW, natH) = DeviceDisplayResolver.resolveExtendNativeSize(
+                  context = this@RemoteSessionActivity,
+                  orientation = nextOrient,
+                  adaptiveCutout = nextCutout,
+                )
+                val (nextW, nextH) = if (nextNativeMode) {
+                  natW to natH
+                } else {
+                  DeviceDisplayResolver.normalizeExtendSize(
+                    ev.width ?: prev.width,
+                    ev.height ?: prev.height,
+                    nextOrient,
+                  )
+                }
+                val nextPlace = ev.placement?.let { DeviceDisplayResolver.parseExtendPlacementCode(it) } ?: prev.placement
+                val nextFps = ev.fps?.coerceIn(15, 120) ?: prev.fps
+                val nextMbps = ev.bitrateMbps?.coerceIn(1, 80) ?: prev.bitrateMbps
+                val nextScale = ev.scalePercent?.takeIf { it == 0 || it in 100..300 } ?: prev.scalePercent
+                val updated = prev.copy(
+                  orientation = nextOrient,
+                  adaptiveCutout = nextCutout,
+                  nativeMode = nextNativeMode,
+                  nativeWidth = natW,
+                  nativeHeight = natH,
+                  width = nextW,
+                  height = nextH,
+                  placement = nextPlace,
+                  fps = nextFps,
+                  bitrateMbps = nextMbps,
+                  scalePercent = nextScale,
+                )
+                extendUiState.value = updated
+                if (nextOrient != prev.orientation || nextCutout != prev.adaptiveCutout) {
+                  applyExtendWindowConfiguration(nextOrient, nextCutout)
+                }
+                engine.updateDirectStreamConfig(
+                  width = nextW,
+                  height = nextH,
+                  fps = nextFps,
+                  bitrateMbps = nextMbps,
+                  useVirtualDisplay = true,
+                  privacyScreen = false,
+                  redirectAudio = false,
+                  lockOnDisconnect = false,
+                  streamScalePercent = nextScale,
+                  extendDisplay = true,
+                  extendPlacement = nextPlace,
+                )
+              }
+            }
+          }
+        }
+
+        RemoteSessionScreen(
+          profile = currentProfile,
+          remoteWidth = remoteDesktopSize.first,
+          remoteHeight = remoteDesktopSize.second,
+          sessionState = sessionState,
+          stats = stats,
+          extendState = curExtendState,
+          renderSurfaceResetEpoch = renderSurfaceResetEpoch,
+          pointerCaptured = pointerCaptured,
+          a11yEnabled = a11yRunning,
+          a11yBypassed = a11yBypassed,
+          multiControlEnabled = multiControlEnabled,
+          autoCaptureOnConnect = currentProfile.usePointerCapture && !curExtendState.enabled,
+          isMuted = isMuted,
+          viewOnly = effectiveViewOnly,
+          hasOverlayPermission = hasOverlayPerm,
+          overlayRegistry = overlayBoundsRegistry,
+          softKeyboardActive = softKeyboardActive,
+          stickyModifiers = stickyModifiers,
+          imeComposingText = imeComposingText,
+          customShortcuts = customShortcuts,
+          caretState = caretState,
+          liveCursorProvider = { liveCursorState.value },
+          fallbackCursorYProvider = { pointerController.cursorY },
+          onToggleSoftKeyboard = { enable ->
+            if (enable && isEffectiveViewOnly()) {
+              disableSoftKeyboardForViewOnly()
+              return@RemoteSessionScreen
+            }
+            softKeyboardActiveState.value = enable
+            if (!enable) {
+              softKeyboardDispatcher.releaseDanglingModifiers()
+              stickyModifiersState.value = SoftKeyboardStickyModifiers()
+              imeComposingTextState.value = ""
+            }
+            surfaceView?.setSoftKeyboardActive(enable)
+          },
+          onRestoreSoftKeyboardFocus = {
+            if (softKeyboardActiveState.value && !isEffectiveViewOnly()) {
+              surfaceView?.setSoftKeyboardActive(true)
+            }
+          },
+          onUpdateStickyModifiers = { next -> stickyModifiersState.value = next },
+          onDispatchAccessoryKey = { sc ->
+            if (isEffectiveViewOnly()) return@RemoteSessionScreen
+            stickyModifiersState.value = softKeyboardDispatcher.dispatchKeyTap(sc, stickyModifiersState.value)
+          },
+          onDispatchCustomShortcut = { item ->
+            if (isEffectiveViewOnly()) return@RemoteSessionScreen
+            stickyModifiersState.value = softKeyboardDispatcher.dispatchShortcut(item, stickyModifiersState.value)
+          },
+          onUpdateCustomShortcuts = { next ->
+            customShortcutsState.value = next
+            uiPrefs.edit().putString(KEY_CUSTOM_IME_SHORTCUTS, CustomShortcutCatalog.encode(next)).apply()
+          },
+          onEnsurePointerCapture = {
+            if (hasWindowFocus() && !extendUiState.value.enabled && !isEffectiveViewOnly()) {
+              surfaceView?.post {
+                surfaceView?.requestPointerCaptureByUser("ensure_capture")
+              }
+            }
+          },
+          onCreateSurfaceView = { ctx ->
+            val marginPx = 4f * ctx.resources.displayMetrics.density
+              RdpSurfaceView(
+                context = ctx,
+                engine = engine,
+                pointerController = pointerController,
+                pointerCaptureEnabled = currentProfile.usePointerCapture && !curExtendState.enabled,
+                initialTouchInputMode = if (curExtendState.enabled) {
+                  if (curExtendState.touchTab == 0 && !curExtendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
+                  else TouchInputMode.FULLSCREEN_TOUCHPAD
+                } else currentProfile.touchInputMode,
+                initialNaturalScroll = currentProfile.naturalScroll,
+                onCaptureStateChanged = { captured -> hasPointerCaptureState.value = captured },
+                isOverlayPointBlocked = { wx, wy -> overlayBoundsRegistry.contains(wx, wy, marginPx) },
+                onImeCommitText = { text ->
+                  stickyModifiersState.value = softKeyboardDispatcher.dispatchCommittedText(
+                    text = text,
+                    sticky = stickyModifiersState.value,
+                  )
+                },
+                onImeComposingChanged = { comp -> imeComposingTextState.value = comp },
+                onImeDeleteBackward = { count ->
+                  stickyModifiersState.value = softKeyboardDispatcher.dispatchDeleteBackward(
+                    count = count,
+                    sticky = stickyModifiersState.value,
+                  )
+                },
+                onImeKeyEvent = { keyCode, isDown, unicodeChar ->
+                  val (handled, next) = softKeyboardDispatcher.dispatchImeKeyEvent(
+                    keyCode = keyCode,
+                    isDown = isDown,
+                    unicodeChar = unicodeChar,
+                    sticky = stickyModifiersState.value,
+                  )
+                  stickyModifiersState.value = next
+                  handled
+                },
+                onImeActionEnter = {
+                  WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ENTER)?.let { sc ->
+                    stickyModifiersState.value = softKeyboardDispatcher.dispatchKeyTap(sc, stickyModifiersState.value)
+                  }
+                },
+              ).also { sv ->
+                surfaceView = sv
+                val curViewOnly = if (curExtendState.enabled) {
+                  curExtendState.viewOnly
+                } else {
+                  RemoteSessionCoordinator.isViewOnly.value
+                }
+                sv.setViewOnlyMode(curViewOnly)
+                if (curExtendState.enabled) {
+                  sv.setTabletMultiTouchMode(curExtendState.touchTab == 0 && curExtendState.tabletMultiTouch && !curExtendState.virtualMouse)
+                }
+                if (softKeyboardActiveState.value && !curViewOnly) {
+                  sv.setSoftKeyboardActive(true)
+                }
+              }
+          },
+          onReleaseSurfaceView = { view ->
+            if (surfaceView === view) {
+              surfaceView = null
+            }
+          },
+          onCreateCursorView = { ctx ->
+            CursorOverlayView(ctx).also { overlay ->
+              cursorOverlayView = overlay
+              attachCursorListener(overlay)
+            }
+          },
+          onSetOverlayCaptureSuspended = { suspended ->
+            surfaceView?.setCaptureSuspendedByOverlay(suspended)
+          },
+          onLocalTextInputFocusChanged = { focused ->
+            val wasFocused = localTextInputFocused
+            localTextInputFocused = focused
+            if (focused && !wasFocused) {
+              RdpInputSessionBridge.releaseAllModifiers()
+            } else if (!focused && wasFocused && !softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+              surfaceView?.post {
+                if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+                  surfaceView?.requestFocus()
+                }
+              }
+            }
+          },
+          onRestoreCanvasFocus = {
+            if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+              surfaceView?.post {
+                if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+                  surfaceView?.requestFocus()
+                }
+              }
+            }
+          },
+          onOpenAccessibilitySettings = {
+            suppressNextUserLeaveHint = true
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+          },
+          onToggleMute = { RemoteSessionCoordinator.toggleMute(applicationContext) },
+          onToggleViewOnly = {
+            val next = RemoteSessionCoordinator.toggleViewOnly()
+            applyEffectiveViewOnly(next)
+          },
+          onEnterFloatingWindow = {
+            if (Settings.canDrawOverlays(this)) {
+              if (RemoteSessionCoordinator.enterFloatingWindow(applicationContext)) {
+                moveTaskToBack(true)
+              }
+            } else {
+              suppressNextUserLeaveHint = true
+              startActivity(
+                Intent(
+                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                  Uri.parse("package:$packageName"),
+                )
+              )
+            }
+          },
+          onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
+          onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
+          onSyncClipboard = {
+            engine.forceSyncClipboardToRemote()
+            Toast.makeText(this, "已同步手机剪贴板到电脑", Toast.LENGTH_SHORT).show()
+          },
+          onApplySettings = { updated, reconnectNow ->
+            val prevProfile = profile
+            val prevProtocol = prevProfile.sessionProtocol
+            val curSession = engine.sessionState.value
+            val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
+            val relayUnavailable =
+              com.ldq.rdp.tunnel.TunnelClientManager.shouldBlockSwitchToRelay(engine.currentTunnelStatus(), isLive) ||
+                (isLive && engine.connectionStats.value.relayDisabled)
+            if (updated.transportMode == TransportMode.RELAY_ONLY &&
+              prevProfile.transportMode != TransportMode.RELAY_ONLY &&
+              relayUnavailable
+            ) {
+              Toast.makeText(
+                this,
+                com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
+                Toast.LENGTH_LONG,
+              ).show()
+            } else {
+              profile = updated
+              activeProfileState.value = updated
+              pointerController.sensitivity = updated.mouseSensitivity
+              surfaceView?.setPointerCaptureEnabled(updated.usePointerCapture)
+              surfaceView?.updateTouchConfig(updated.touchInputMode, updated.naturalScroll)
+              RdpInputSessionBridge.setInterceptSystemKeys(updated.interceptSystemKeys)
+              RemoteSessionCoordinator.updateProfile(updated)
+              profileRepository.upsertProfile(updated)
+              val streamParamsChanged =
+                updated.width != prevProfile.width ||
+                  updated.height != prevProfile.height ||
+                  updated.streamFps != prevProfile.streamFps ||
+                  updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
+                  updated.streamScalePercent != prevProfile.streamScalePercent ||
+                  updated.useVirtualDisplay != prevProfile.useVirtualDisplay ||
+                  updated.privacyScreen != prevProfile.privacyScreen ||
+                  updated.redirectAudio != prevProfile.redirectAudio ||
+                  updated.lockOnDisconnect != prevProfile.lockOnDisconnect ||
+                  updated.blockHostInput != prevProfile.blockHostInput
+              if (updated.sessionProtocol != prevProtocol || reconnectNow) {
+                engine.disconnect()
+                if (updated.sessionProtocol != prevProtocol) {
+                  engine.clearSurfaceForProtocolSwitch()
+                  renderSurfaceResetEpochState.intValue += 1
+                }
+                engine.connect(updated)
+              } else if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+                if (streamParamsChanged) {
+                  engine.updateDirectStreamConfig(
+                    width = updated.width,
+                    height = updated.height,
+                    fps = updated.streamFps,
+                    bitrateMbps = updated.targetBitrateMbps,
+                    useVirtualDisplay = updated.useVirtualDisplay,
+                    privacyScreen = updated.privacyScreen,
+                    redirectAudio = updated.redirectAudio,
+                    lockOnDisconnect = updated.lockOnDisconnect,
+                    streamScalePercent = updated.streamScalePercent,
+                    blockHostInput = updated.blockHostInput,
+                  )
+                }
+              } else {
+                val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
+                if (resolutionChanged && !engine.updateRdpDisplayLayout(updated.width, updated.height)) {
+                  engine.disconnect()
+                  engine.connect(updated)
+                } else {
+                  engine.updateBitrateCap(updated.targetBitrateMbps, updated.codecMode)
+                }
+              }
+            }
+          },
+          onSwitchTransportMode = { targetMode ->
+            val curSession = engine.sessionState.value
+            val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
+            val relayUnavailable =
+              com.ldq.rdp.tunnel.TunnelClientManager.shouldBlockSwitchToRelay(engine.currentTunnelStatus(), isLive) ||
+                (isLive && engine.connectionStats.value.relayDisabled)
+            if (targetMode == TransportMode.RELAY_ONLY && relayUnavailable) {
+              Toast.makeText(
+                this,
+                com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
+                Toast.LENGTH_LONG,
+              ).show()
+            } else {
+              val updated = profile.copy(
+                transportMode = targetMode,
+                tunnelServer = profile.tunnelServer.ifBlank { profile.host },
+              )
+              profile = updated
+              activeProfileState.value = updated
+              RemoteSessionCoordinator.updateProfile(updated)
+              profileRepository.upsertProfile(updated)
+              engine.disconnect()
+              engine.connect(updated)
+            }
+          },
+          onReconnect = {
+            engine.disconnect()
+            engine.connect(profile)
+          },
+          onUpdateExtendState = { nextState, applyStream ->
+            val prev = extendUiState.value
+            extendUiState.value = nextState
+            if (nextState.orientation != prev.orientation || nextState.adaptiveCutout != prev.adaptiveCutout) {
+              applyExtendWindowConfiguration(nextState.orientation, nextState.adaptiveCutout)
+            }
+            applyEffectiveViewOnly(if (nextState.enabled) nextState.viewOnly else RemoteSessionCoordinator.isViewOnly.value)
+            surfaceView?.setTabletMultiTouchMode(nextState.touchTab == 0 && nextState.tabletMultiTouch && !nextState.virtualMouse)
+            surfaceView?.updateTouchConfig(
+              if (nextState.touchTab == 0 && !nextState.virtualMouse) TouchInputMode.DIRECT_TOUCH
+              else TouchInputMode.FULLSCREEN_TOUCHPAD,
+              currentProfile.naturalScroll,
+            )
+            if (applyStream) {
+              engine.updateDirectStreamConfig(
+                width = nextState.width,
+                height = nextState.height,
+                fps = nextState.fps,
+                bitrateMbps = nextState.bitrateMbps,
+                useVirtualDisplay = true,
+                privacyScreen = false,
+                redirectAudio = false,
+                lockOnDisconnect = false,
+                streamScalePercent = nextState.scalePercent,
+                extendDisplay = true,
+                extendPlacement = nextState.placement,
+              )
+            }
+          },
+          onExtendSensitivityChanged = { sens ->
+            pointerController.sensitivity = sens.coerceIn(0.2f, 2.5f)
+          },
+          onExtendShowDesktop = {
+            if (isEffectiveViewOnly()) return@RemoteSessionScreen
+            val meta = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)
+            val dKey = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_D)
+            if (meta != null && dKey != null) {
+              engine.sendKey(meta, true)
+              engine.sendKey(dKey, true)
+              engine.sendKey(dKey, false)
+              engine.sendKey(meta, false)
+            }
+          },
+          onExtendTaskView = {
+            if (isEffectiveViewOnly()) return@RemoteSessionScreen
+            val meta = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)
+            val tabKey = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_TAB)
+            if (meta != null && tabKey != null) {
+              engine.sendKey(meta, true)
+              engine.sendKey(tabKey, true)
+              engine.sendKey(tabKey, false)
+              engine.sendKey(meta, false)
+            }
+          },
+          onDisconnect = {
+            manualDisconnect = true
+            RemoteSessionCoordinator.disconnectAndClose(applicationContext)
+            finish()
+          },
+        )
+        pendingCertPrompt?.let { prompt ->
+          val shortId = prompt.fingerprint.take(12)
+          val prevShortId = prompt.previousFingerprint.take(12)
+          AlertDialog(
+            onDismissRequest = { engine.respondToDirectCertPrompt(false) },
+            properties = DialogProperties(
+              dismissOnBackPress = true,
+              dismissOnClickOutside = false,
+            ),
+            title = {
+              Text(if (prompt.isChanged) "目标电脑身份发生变化" else "确认连接这台电脑")
+            },
+            text = {
+              Text(
+                if (prompt.isChanged) {
+                  "${prompt.host}:${prompt.port}\n原设备标识：$prevShortId\n新设备标识：$shortId\n\n如果该电脑刚重装过系统可继续连接，否则建议先核对再连接。"
+                } else {
+                  "${prompt.host}:${prompt.port}\n设备标识：$shortId\n\n确认这是你自己的电脑后再继续连接。"
+                }
+              )
+            },
+            confirmButton = {
+              Button(onClick = { engine.respondToDirectCertPrompt(true) }) {
+                Text(if (prompt.isChanged) "仍然连接" else "信任并连接")
+              }
+            },
+            dismissButton = {
+              TextButton(onClick = { engine.respondToDirectCertPrompt(false) }) {
+                Text("取消")
+              }
+            },
+          )
+        }
+      }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    if (!::session.isInitialized) return
+    if (RemoteSessionCoordinator.isFloatingMode.value) {
+      restoreFromFloatingToFullscreen()
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    if (!::session.isInitialized) return
+    hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
+    configureImmersiveFullscreen()
+    if (RemoteSessionCoordinator.isFloatingMode.value) {
+      restoreFromFloatingToFullscreen()
+    } else {
+      engine.setForeground(true)
+    }
+    RdpInputSessionBridge.setAccessibilityServiceRunning(RdpAccessibilityService.isServiceEnabled(this))
+    multiControlEnabledState.value = RdpAccessibilityService.isSamsungMultiControlEnabled(this)
+    if (hasWindowFocus()) {
+      RdpInputSessionBridge.updateWindowFocus(true)
+    }
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (!::session.isInitialized) return
+    if (suppressNextUserLeaveHint) {
+      suppressNextUserLeaveHint = false
+      return
+    }
+    if (!isFinishing &&
+      !manualDisconnect &&
+      !extendUiState.value.enabled &&
+      engine.sessionState.value is RdpSessionState.Connected &&
+      Settings.canDrawOverlays(this)
+    ) {
+      RemoteSessionCoordinator.enterFloatingWindow(applicationContext)
+    }
+  }
+
+  override fun onPause() {
+    if (::session.isInitialized) {
+      if (!RemoteSessionCoordinator.isFloatingMode.value) {
+        engine.setForeground(false)
+      }
+      RdpInputSessionBridge.updateWindowFocus(false)
+    }
+    super.onPause()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (!::session.isInitialized) return
+    RdpInputSessionBridge.updateWindowFocus(hasFocus)
+    if (hasFocus) {
+      configureImmersiveFullscreen()
+      engine.syncClipboardToRemote()
+      if (!extendUiState.value.enabled &&
+        !isEffectiveViewOnly() &&
+        profile.usePointerCapture &&
+        engine.sessionState.value is RdpSessionState.Connected &&
+        surfaceView?.isUserReleasedCapture() != true &&
+        !softKeyboardActiveState.value
+      ) {
+        surfaceView?.post {
+          surfaceView?.requestPointerCaptureIfEligible("window_focus")
+        }
+      }
+    }
+  }
+
+  @SuppressLint("RestrictedApi")
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    val isKeyboardSource = (event.source and InputDevice.SOURCE_KEYBOARD) != 0
+    if (::session.isInitialized && !isEffectiveViewOnly() && isKeyboardSource && event.device?.isVirtual != true) {
+      if (RdpInputSessionBridge.handlePhysicalKeyEvent(event, sourceTag = "Activity")) {
+        return true
+      }
+    }
+    return super.dispatchKeyEvent(event)
+  }
+
+  override fun onDestroy() {
+    debugNetemReceiver?.let { receiver ->
+      runCatching { unregisterReceiver(receiver) }
+    }
+    debugNetemReceiver = null
+    if (::session.isInitialized) {
+      softKeyboardDispatcher.releaseDanglingModifiers()
+      RemoteSessionCoordinator.detachActivityFinishCallback(finishFromOverlayCallback)
+      RdpInputSessionBridge.detachSession(engine)
+      if ((manualDisconnect || isFinishing) && !RemoteSessionCoordinator.isFloatingMode.value) {
+        RemoteSessionCoordinator.releaseSession(applicationContext)
+      }
+    }
+    super.onDestroy()
+  }
+
+  private fun attachCursorListener(overlay: CursorOverlayView) {
+    engine.setCursorListener { cursorState ->
+      overlay.updateCursor(cursorState)
+      liveCursorState.value = cursorState
+    }
+  }
+
+  private fun restoreFromFloatingToFullscreen() {
+    RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext)
+    cursorOverlayView?.let { overlay ->
+      attachCursorListener(overlay)
+    }
+    val sv = surfaceView
+    if (sv != null && sv.holder.surface.isValid && sv.width > 0 && sv.height > 0) {
+      engine.attachSurface(sv.holder.surface, sv.width, sv.height)
+    }
+  }
+
+  private fun applyExtendWindowConfiguration(orientation: String, adaptiveCutout: Boolean) {
+    requestedOrientation = if (orientation.equals("portrait", ignoreCase = true)) {
+      ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+    } else {
+      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = if (adaptiveCutout) {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+        } else {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+      }
+    }
+  }
+
+  private fun configureImmersiveFullscreen() {
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val avoidCutout = extendUiState.value.enabled && extendUiState.value.adaptiveCutout
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = if (avoidCutout) {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+        } else {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+      }
+    }
+    WindowInsetsControllerCompat(window, window.decorView).apply {
+      hide(WindowInsetsCompat.Type.systemBars())
+      systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+  }
+
+  companion object {
+    private const val EXTRA_PROFILE_ID = "profile_id"
+    private const val EXTRA_RESUME_ACTIVE = "resume_active"
+    private const val EXTRA_EXTEND_MODE = "extend_mode"
+    private const val EXTRA_EXTEND_SESSION_ID = "extend_session_id"
+    private const val EXTRA_EXTEND_HOST_NAME = "extend_host_name"
+    private const val EXTRA_EXTEND_PLACEMENT = "extend_placement"
+    private const val EXTRA_EXTEND_ORIENTATION = "extend_orientation"
+    private const val EXTRA_EXTEND_WIDTH = "extend_width"
+    private const val EXTRA_EXTEND_HEIGHT = "extend_height"
+    private const val EXTRA_EXTEND_FPS = "extend_fps"
+    private const val EXTRA_EXTEND_BITRATE_MBPS = "extend_bitrate_mbps"
+    private const val EXTRA_EXTEND_SCALE_PERCENT = "extend_scale_percent"
+    private const val EXTRA_EXTEND_ADAPTIVE_CUTOUT = "extend_adaptive_cutout"
+    private const val EXTRA_EXTEND_NATIVE_MODE = "extend_native_mode"
+    private const val EXTRA_EXTEND_PREFERRED_ROUTE = "extend_preferred_route"
+    private const val EXTRA_EXTEND_PREFERRED_ADDR = "extend_preferred_addr"
+    private const val KEY_CUSTOM_IME_SHORTCUTS = "custom_ime_shortcuts_v1"
+    private const val ACTION_DEBUG_SET_NETEM = "com.ldq.rdp.DEBUG_SET_NETEM"
+
+    fun createIntent(context: Context, profileId: String): Intent =
+      Intent(context, RemoteSessionActivity::class.java).putExtra(EXTRA_PROFILE_ID, profileId)
+
+    fun createExtendIntent(context: Context, invite: ExtendInvitePayload): Intent =
+      Intent(context, RemoteSessionActivity::class.java)
+        .putExtra(EXTRA_PROFILE_ID, invite.profileId)
+        .putExtra(EXTRA_EXTEND_MODE, true)
+        .putExtra(EXTRA_EXTEND_SESSION_ID, invite.sessionId)
+        .putExtra(EXTRA_EXTEND_HOST_NAME, invite.hostName)
+        .putExtra(EXTRA_EXTEND_PLACEMENT, invite.placement)
+        .putExtra(EXTRA_EXTEND_ORIENTATION, invite.orientation)
+        .putExtra(EXTRA_EXTEND_WIDTH, invite.width)
+        .putExtra(EXTRA_EXTEND_HEIGHT, invite.height)
+        .putExtra(EXTRA_EXTEND_FPS, invite.fps)
+        .putExtra(EXTRA_EXTEND_BITRATE_MBPS, invite.bitrateMbps)
+        .putExtra(EXTRA_EXTEND_SCALE_PERCENT, invite.scalePercent)
+        .putExtra(EXTRA_EXTEND_ADAPTIVE_CUTOUT, invite.adaptiveCutout)
+        .putExtra(EXTRA_EXTEND_NATIVE_MODE, invite.nativeMode)
+        .putExtra(EXTRA_EXTEND_PREFERRED_ROUTE, invite.preferredRoute)
+        .putExtra(EXTRA_EXTEND_PREFERRED_ADDR, invite.preferredAddr)
+        .addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
+        )
+
+    fun createResumeIntent(context: Context): Intent =
+      Intent(context, RemoteSessionActivity::class.java)
+        .putExtra(EXTRA_RESUME_ACTIVE, true)
+        .addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
+        )
+  }
+}
+
+private enum class ControlPanelPage(val title: String) {
+  HOME("控制面板"),
+  DISPLAY("显示与画质"),
+  INPUT("键鼠与触控"),
+  SECURITY("安全与设备"),
+  NETWORK("网络与线路"),
+  MORE("更多设置"),
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteSessionScreen(
+  profile: ConnectionProfile,
+  remoteWidth: Int,
+  remoteHeight: Int,
+  sessionState: RdpSessionState,
+  stats: ConnectionStats,
+  extendState: ExtendUiState,
+  renderSurfaceResetEpoch: Int,
+  pointerCaptured: Boolean,
+  a11yEnabled: Boolean,
+  a11yBypassed: Boolean,
+  multiControlEnabled: Boolean,
+  autoCaptureOnConnect: Boolean,
+  isMuted: Boolean,
+  viewOnly: Boolean,
+  hasOverlayPermission: Boolean,
+  overlayRegistry: OverlayBoundsRegistry,
+  softKeyboardActive: Boolean,
+  stickyModifiers: SoftKeyboardStickyModifiers,
+  imeComposingText: String,
+  customShortcuts: List<CustomShortcutItem>,
+  caretState: CaretFocusState,
+  liveCursorProvider: () -> CursorVisualState,
+  fallbackCursorYProvider: () -> Int,
+  onToggleSoftKeyboard: (Boolean) -> Unit,
+  onRestoreSoftKeyboardFocus: () -> Unit,
+  onUpdateStickyModifiers: (SoftKeyboardStickyModifiers) -> Unit,
+  onDispatchAccessoryKey: (RdpScancode) -> Unit,
+  onDispatchCustomShortcut: (CustomShortcutItem) -> Unit,
+  onUpdateCustomShortcuts: (List<CustomShortcutItem>) -> Unit,
+  onEnsurePointerCapture: () -> Unit,
+  onCreateSurfaceView: (Context) -> RdpSurfaceView,
+  onReleaseSurfaceView: (RdpSurfaceView) -> Unit,
+  onCreateCursorView: (Context) -> CursorOverlayView,
+  onSetOverlayCaptureSuspended: (Boolean) -> Unit,
+  onLocalTextInputFocusChanged: (Boolean) -> Unit,
+  onRestoreCanvasFocus: () -> Unit,
+  onOpenAccessibilitySettings: () -> Unit,
+  onToggleMute: () -> Unit,
+  onToggleViewOnly: () -> Unit,
+  onEnterFloatingWindow: () -> Unit,
+  onSendWinKey: () -> Unit,
+  onSendCtrlAltDel: () -> Unit,
+  onSyncClipboard: () -> Unit,
+  onApplySettings: (ConnectionProfile, Boolean) -> Unit,
+  onSwitchTransportMode: (TransportMode) -> Unit,
+  onReconnect: () -> Unit,
+  onUpdateExtendState: (ExtendUiState, Boolean) -> Unit,
+  onExtendSensitivityChanged: (Float) -> Unit,
+  onExtendShowDesktop: () -> Unit,
+  onExtendTaskView: () -> Unit,
+  onDisconnect: () -> Unit,
+) {
+  var toolbarExpanded by remember { mutableStateOf(false) }
+  var showShortcutEditor by remember { mutableStateOf(false) }
+  var panelPage by remember { mutableStateOf(ControlPanelPage.HOME) }
+  var expandResPicker by remember { mutableStateOf(false) }
+  var expandScalePicker by remember { mutableStateOf(false) }
+  var expandProtocolConfig by remember { mutableStateOf(false) }
+  var showStatsHud by remember { mutableStateOf(true) }
+  var wasToolbarExpanded by remember { mutableStateOf(false) }
+  val focusManager = LocalFocusManager.current
+  val activeTextInputTokens = remember { mutableSetOf<Any>() }
+  val liveOnTextInputFocusChanged = rememberUpdatedState(onLocalTextInputFocusChanged)
+  val textInputFocusObserver = remember {
+    { token: Any, focused: Boolean ->
+      val changed = if (focused) {
+        activeTextInputTokens.add(token)
+      } else {
+        activeTextInputTokens.remove(token)
+      }
+      if (changed) {
+        liveOnTextInputFocusChanged.value(activeTextInputTokens.isNotEmpty())
+      }
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      activeTextInputTokens.clear()
+      liveOnTextInputFocusChanged.value(false)
+    }
+  }
+
+  LaunchedEffect(toolbarExpanded) {
+    onSetOverlayCaptureSuspended(toolbarExpanded)
+    if (wasToolbarExpanded && !toolbarExpanded) {
+      focusManager.clearFocus(force = true)
+      onRestoreCanvasFocus()
+    }
+    wasToolbarExpanded = toolbarExpanded
+    if (!toolbarExpanded) {
+      panelPage = ControlPanelPage.HOME
+      expandResPicker = false
+      expandScalePicker = false
+      expandProtocolConfig = false
+    }
+  }
+  var pendingProtocol by remember(profile.sessionProtocol) {
+    mutableStateOf(profile.sessionProtocol)
+  }
+  var pendingUsername by remember(profile.username) {
+    mutableStateOf(profile.username)
+  }
+  var pendingDomain by remember(profile.domain) {
+    mutableStateOf(profile.domain)
+  }
+  var pendingPassword by remember(profile.password) {
+    mutableStateOf(profile.password)
+  }
+  var pendingAutoUnlockWindows by remember(profile.autoUnlockWindows) {
+    mutableStateOf(profile.autoUnlockWindows)
+  }
+  var pendingUnlockPassword by remember(profile.unlockPassword) {
+    mutableStateOf(profile.unlockPassword)
+  }
+  var pendingWidth by remember(profile.width) {
+    mutableIntStateOf(profile.width)
+  }
+  var pendingHeight by remember(profile.height) {
+    mutableIntStateOf(profile.height)
+  }
+  var pendingFps by remember(profile.streamFps) {
+    mutableIntStateOf(profile.streamFps)
+  }
+  var pendingScalePercent by remember(profile.id, profile.scalePercent, profile.streamScalePercent, profile.sessionProtocol) {
+    mutableIntStateOf(profile.resolvedUnifiedScale())
+  }
+  var pendingBitrateMbps by remember(profile.targetBitrateMbps) {
+    mutableIntStateOf(profile.targetBitrateMbps)
+  }
+  var pendingCodecMode by remember(profile.codecMode) {
+    mutableStateOf(profile.codecMode)
+  }
+  var pendingTransportMode by remember(profile.sessionProtocol, profile.transportMode) {
+    mutableStateOf(
+      if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && profile.transportMode == TransportMode.DIRECT_TCP) {
+        TransportMode.P2P_FIRST
+      } else {
+        profile.transportMode
+      }
+    )
+  }
+  var pendingAutoSwitchRelay by remember(profile.autoSwitchRelay) {
+    mutableStateOf(profile.autoSwitchRelay)
+  }
+  val sessionContext = LocalContext.current
+  val sessionRelayPool = remember(profile.id) {
+    ProfileRepository(sessionContext).loadRelayPoolState().entries
+  }
+  var pendingRelayPoolIds by remember(profile.id, profile.relayPoolIds, profile.relayServers, sessionRelayPool) {
+    mutableStateOf(matchRelayPoolIdsForProfile(profile, sessionRelayPool))
+  }
+  var pendingTunnelServer by remember(profile.tunnelServer, profile.relayServers, profile.host, profile.transportMode) {
+    val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
+    mutableStateOf(
+      if (profile.transportMode != TransportMode.DIRECT_TCP) {
+        baseServer.ifBlank { profile.host }
+      } else {
+        baseServer
+      }
+    )
+  }
+  var pendingTunnelRoom by remember(profile.tunnelRoom) {
+    mutableStateOf(profile.tunnelRoom)
+  }
+  var pendingHost by remember(profile.host, profile.tunnelServer, profile.tunnelPort, profile.transportMode) {
+    mutableStateOf(
+      if (
+        profile.transportMode != TransportMode.DIRECT_TCP &&
+        ConnectionProfile.isDirectTargetMirroringTunnelServer(
+          profile.host,
+          profile.tunnelServer,
+          profile.tunnelPort,
+          profile.resolvedRelayServers(),
+        )
+      ) {
+        ""
+      } else {
+        profile.host
+      }
+    )
+  }
+  var pendingPortText by remember(profile.port) {
+    mutableStateOf(profile.port.toString())
+  }
+  var pendingVirtualDisplay by remember(profile.useVirtualDisplay) {
+    mutableStateOf(profile.useVirtualDisplay)
+  }
+  var pendingPrivacyScreen by remember(profile.privacyScreen) {
+    mutableStateOf(profile.privacyScreen)
+  }
+  var pendingRedirectAudio by remember(profile.redirectAudio) {
+    mutableStateOf(profile.redirectAudio)
+  }
+  var pendingBlockHostInput by remember(profile.blockHostInput) {
+    mutableStateOf(profile.blockHostInput)
+  }
+  var pendingLockOnDisconnect by remember(profile.lockOnDisconnect) {
+    mutableStateOf(profile.lockOnDisconnect)
+  }
+  var pendingTouchInputMode by remember(profile.touchInputMode) {
+    mutableStateOf(profile.touchInputMode)
+  }
+  var pendingMouseSensitivity by remember(profile.mouseSensitivity) {
+    mutableStateOf(profile.mouseSensitivity.coerceIn(0.2f, 2.5f))
+  }
+  val connectedPeripherals by rememberConnectedPeripherals()
+  val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
+  val context = LocalContext.current
+  val resolutionPresets = remember(context) { DeviceDisplayResolver.buildResolutionPresets(context) }
+  val isConnected = sessionState is RdpSessionState.Connected
+  var elapsedSeconds by remember { mutableLongStateOf(0L) }
+  var networkLabel by remember { mutableStateOf(resolveActiveNetworkLabel(context)) }
+
+  LaunchedEffect(isConnected) {
+    if (!isConnected) {
+      elapsedSeconds = 0L
+      return@LaunchedEffect
+    }
+    elapsedSeconds = 0L
+    while (true) {
+      networkLabel = resolveActiveNetworkLabel(context)
+      delay(1000L)
+      elapsedSeconds += 1L
+    }
+  }
+
+  LaunchedEffect(isConnected, autoCaptureOnConnect) {
+    if (autoCaptureOnConnect && isConnected) {
+      onEnsurePointerCapture()
+    }
+  }
+
+  CompositionLocalProvider(LocalTextInputFocusObserver provides textInputFocusObserver) {
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    val imeDensity = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(imeDensity).toFloat()
+    val imeVisible = imeBottomPx > 0f
+    var pcBarHeightPx by remember { mutableIntStateOf(0) }
+    var wasImeVisible by remember { mutableStateOf(false) }
+    var wasCaretValid by remember { mutableStateOf(false) }
+    var trackedAutoPanPx by remember { mutableFloatStateOf(0f) }
+    var manualPanDeltaPx by remember { mutableFloatStateOf(0f) }
+    var maxPanPx by remember { mutableFloatStateOf(0f) }
+    var currentAutoPanPx by remember { mutableFloatStateOf(0f) }
+    var currentTargetPanPx by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(imeVisible) {
+      if (wasImeVisible && !imeVisible && !showShortcutEditor) {
+        if (softKeyboardActive) {
+          onToggleSoftKeyboard(false)
+        }
+        trackedAutoPanPx = 0f
+        manualPanDeltaPx = 0f
+        maxPanPx = 0f
+        currentAutoPanPx = 0f
+        currentTargetPanPx = 0f
+        wasCaretValid = false
+      }
+      wasImeVisible = imeVisible
+    }
+
+    LaunchedEffect(imeVisible, caretState.valid) {
+      wasCaretValid = imeVisible && caretState.valid
+    }
+
+    BoxWithConstraints(
+      modifier = Modifier.fillMaxSize(),
+      contentAlignment = Alignment.Center,
+    ) {
+      val containerW = maxWidth.value.coerceAtLeast(1f)
+      val containerH = maxHeight.value.coerceAtLeast(1f)
+      val viewAspect = containerW / containerH
+      val desktopAspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+      val fittedModifier = if (desktopAspect >= viewAspect) {
+        Modifier.fillMaxWidth().aspectRatio(desktopAspect)
+      } else {
+        Modifier.fillMaxHeight().aspectRatio(desktopAspect)
+      }
+
+      val cwPx = with(imeDensity) { maxWidth.toPx() }
+      val chPx = with(imeDensity) { maxHeight.toPx() }
+      val topSafePx = with(imeDensity) { 12.dp.toPx() }
+      val clearancePx = with(imeDensity) { 64.dp.toPx() }
+      val desktopRect = ImeViewportPanCalculator.computeDesktopViewportRect(
+        containerWidthPx = cwPx,
+        containerHeightPx = chPx,
+        desktopWidth = remoteWidth,
+        desktopHeight = remoteHeight,
+      )
+      val computedMaxPanPx = ImeViewportPanCalculator.computeMaxPanPx(
+        containerHeightPx = chPx,
+        desktopRectTopPx = desktopRect.topPx,
+        desktopRectHeightPx = desktopRect.heightPx,
+        imeBottomPx = imeBottomPx,
+        pcBarHeightPx = pcBarHeightPx.toFloat(),
+        topSafePx = topSafePx,
+      )
+      val cursorSnapshot = if (imeVisible) liveCursorProvider() else null
+      val activeCursor = cursorSnapshot?.takeIf { it.x > 0 || it.y > 0 }
+      val autoPanPx = if (imeVisible) {
+        val anchor = ImeViewportPanCalculator.resolveFocusAnchor(
+          caretValid = caretState.valid,
+          caretY = caretState.y,
+          caretDesktopHeight = caretState.desktopHeight,
+          cursorY = activeCursor?.y ?: fallbackCursorYProvider(),
+          cursorDesktopHeight = activeCursor?.desktopHeight ?: 0,
+          fallbackCursorY = fallbackCursorYProvider(),
+          remoteHeight = remoteHeight,
+        )
+        ImeViewportPanCalculator.computeTargetPanPx(
+          containerHeightPx = chPx,
+          desktopRectTopPx = desktopRect.topPx,
+          desktopRectHeightPx = desktopRect.heightPx,
+          cursorY = anchor.y,
+          desktopHeight = anchor.desktopHeight,
+          imeBottomPx = imeBottomPx,
+          pcBarHeightPx = pcBarHeightPx.toFloat(),
+          currentPanPx = trackedAutoPanPx,
+          clearancePx = clearancePx,
+          topSafePx = topSafePx,
+          forceRecenter = !wasImeVisible || (!wasCaretValid && caretState.valid),
+        )
+      } else {
+        0f
+      }
+      val targetPanPx = if (imeVisible) {
+        (autoPanPx + manualPanDeltaPx).coerceIn(0f, computedMaxPanPx)
+      } else {
+        0f
+      }
+      LaunchedEffect(imeVisible, caretState, targetPanPx, computedMaxPanPx) {
+        if (imeVisible) {
+          Log.i(
+            "LdqCaret",
+            "pan target=$targetPanPx auto=$autoPanPx manual=$manualPanDeltaPx max=$computedMaxPanPx " +
+              "ime=$imeBottomPx bar=$pcBarHeightPx caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
+              "cursor=(${cursorSnapshot?.visible},${cursorSnapshot?.y}/${cursorSnapshot?.desktopHeight}) " +
+              "fallbackY=${fallbackCursorYProvider()}",
+          )
+        }
+      }
+      LaunchedEffect(autoPanPx, targetPanPx, computedMaxPanPx) {
+        trackedAutoPanPx = autoPanPx
+        maxPanPx = computedMaxPanPx
+        currentAutoPanPx = autoPanPx
+        currentTargetPanPx = targetPanPx
+      }
+      val animatedPanY by animateFloatAsState(
+        targetValue = targetPanPx,
+        animationSpec = tween(durationMillis = 160),
+        label = "ime_viewport_pan",
+      )
+
+      Box(
+        modifier = fittedModifier.graphicsLayer {
+          translationY = -animatedPanY
+        },
+      ) {
+        key(profile.sessionProtocol, renderSurfaceResetEpoch) {
+          AndroidView(
+            factory = onCreateSurfaceView,
+            update = { view ->
+              view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled)
+              view.setViewOnlyMode(viewOnly)
+              if (extendState.enabled) {
+                view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
+                view.updateTouchConfig(
+                  if (extendState.touchTab == 0 && !extendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
+                  else TouchInputMode.FULLSCREEN_TOUCHPAD,
+                  profile.naturalScroll,
+                )
+              } else {
+                view.setTabletMultiTouchMode(false)
+                view.updateTouchConfig(profile.touchInputMode, profile.naturalScroll)
+              }
+            },
+            onRelease = onReleaseSurfaceView,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        AndroidView(
+          factory = onCreateCursorView,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+    }
+
+    var connectWaitSeconds by remember { mutableIntStateOf(0) }
+    val isConnectingState = sessionState is RdpSessionState.Connecting
+    val isReconnectingState = (sessionState as? RdpSessionState.Connecting)?.isReconnecting == true
+    LaunchedEffect(isConnectingState, isReconnectingState) {
+      connectWaitSeconds = 0
+      if (!isConnectingState) return@LaunchedEffect
+      while (true) {
+        delay(1000L)
+        connectWaitSeconds += 1
+      }
+    }
+
+    val canSwitchRelay =
+      profile.transportMode == TransportMode.P2P_FIRST && !stats.isRelayActive(profile)
+
+    when (sessionState) {
+      is RdpSessionState.Connecting -> {
+        val connectingTitle = if (sessionState.isReconnecting) {
+          "连接中断，正在重连"
+        } else if (sessionState.hostLabel.isNotBlank()) {
+          "正在连接 ${sessionState.hostLabel}"
+        } else {
+          "正在连接主机"
+        }
+        SessionStatusModalCard(
+          modifier = Modifier.align(Alignment.Center),
+          overlayKey = "connecting_card",
+          overlayRegistry = overlayRegistry,
+          badgeText = if (sessionState.isReconnecting) "自动重连中" else "连接中",
+          accentColor = if (sessionState.isReconnecting) StatusWarning else AccentWhite,
+          title = connectingTitle,
+          subtitle = sessionState.detail.ifBlank {
+            if (sessionState.isReconnecting) "网络波动，正在尝试恢复" else "正在建立安全连接"
+          },
+          waitSeconds = connectWaitSeconds,
+          dismissLabel = if (sessionState.isReconnecting) "退出" else "取消",
+          dismissDanger = sessionState.isReconnecting,
+          onDismiss = onDisconnect,
+          secondaryLabel = if (canSwitchRelay) "切换中继" else null,
+          onSecondary = if (canSwitchRelay) {
+            { onSwitchTransportMode(TransportMode.RELAY_ONLY) }
+          } else {
+            null
+          },
+          primaryLabel = "立即重试",
+          onPrimary = onReconnect,
+        )
+      }
+
+      is RdpSessionState.HostUpdating -> {
+        SessionStatusModalCard(
+          modifier = Modifier.align(Alignment.Center),
+          overlayKey = "host_updating_card",
+          overlayRegistry = overlayRegistry,
+          badgeText = "更新维护中",
+          accentColor = StatusWarning,
+          title = "被控端更新中",
+          subtitle = sessionState.detail.ifBlank { "更新完成后将自动重连" },
+          waitSeconds = sessionState.waitSeconds,
+          dismissLabel = "退出",
+          dismissDanger = true,
+          onDismiss = onDisconnect,
+          primaryLabel = "立即重试",
+          onPrimary = onReconnect,
+        )
+      }
+
+      is RdpSessionState.Error,
+      is RdpSessionState.Disconnected -> {
+        val isError = sessionState is RdpSessionState.Error
+        val message = if (sessionState is RdpSessionState.Error) {
+          sessionState.message
+        } else {
+          (sessionState as RdpSessionState.Disconnected).reason ?: "会话已断开"
+        }
+        SessionStatusModalCard(
+          modifier = Modifier.align(Alignment.Center),
+          overlayKey = "status_card",
+          overlayRegistry = overlayRegistry,
+          badgeText = if (isError) "连接失败" else "连接已断开",
+          accentColor = if (isError) StatusDanger else StatusWarning,
+          title = if (isError) "无法连接主机" else "会话已断开",
+          subtitle = message,
+          waitSeconds = null,
+          dismissLabel = "退出",
+          dismissDanger = true,
+          onDismiss = onDisconnect,
+          secondaryLabel = if (isError && canSwitchRelay) "切换中继" else null,
+          onSecondary = if (isError && canSwitchRelay) {
+            { onSwitchTransportMode(TransportMode.RELAY_ONLY) }
+          } else {
+            null
+          },
+          primaryLabel = "重新连接",
+          onPrimary = onReconnect,
+        )
+      }
+
+      RdpSessionState.Idle,
+      is RdpSessionState.Connected -> Unit
+    }
+
+    if (showStatsHud && sessionState is RdpSessionState.Connected) {
+      TransparentNetworkHud(
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(start = 8.dp, top = 6.dp),
+        profile = profile,
+        elapsedSeconds = elapsedSeconds,
+        stats = stats,
+        width = sessionState.width,
+        height = sessionState.height,
+        networkLabel = networkLabel,
+      )
+    }
+
+    if (shouldShowReleasedPointerPrompt(
+        isConnected = isConnected,
+        isExtendMode = extendState.enabled,
+        hasPhysicalMouse = hasPhysicalMouse,
+        usePointerCapture = profile.usePointerCapture,
+        pointerCaptured = pointerCaptured,
+        toolbarExpanded = toolbarExpanded,
+        softKeyboardActive = softKeyboardActive,
+        viewOnly = viewOnly,
+      )
+    ) {
+      Surface(
+        modifier = Modifier
+          .align(Alignment.TopCenter)
+          .safeDrawingPadding()
+          .padding(top = 10.dp)
+          .clickable { onEnsurePointerCapture() },
+        shape = RoundedCornerShape(999.dp),
+        color = SurfaceBase.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, HairlineBorder),
+        shadowElevation = 6.dp,
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          StatusDot(color = StatusWarning)
+          Text(
+            text = "已释放沉浸式鼠标 · 点击画面即可恢复",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+    }
+
+    if (!toolbarExpanded) {
+      DraggableSessionFloatingButtons(
+        isConnected = isConnected,
+        keyboardActive = softKeyboardActive || imeVisible,
+        viewOnly = viewOnly,
+        overlayRegistry = overlayRegistry,
+        onOpenPanel = { toolbarExpanded = true },
+        onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
+      )
+    } else if (extendState.enabled) {
+      ExtendControlPanelOverlay(
+        state = extendState,
+        isConnected = isConnected,
+        stats = stats,
+        keyboardActive = softKeyboardActive || imeVisible,
+        showStatsHud = showStatsHud,
+        mouseSensitivity = profile.mouseSensitivity,
+        overlayRegistry = overlayRegistry,
+        onDismiss = { toolbarExpanded = false },
+        onUpdateState = onUpdateExtendState,
+        onSensitivityChanged = onExtendSensitivityChanged,
+        onToggleStatsHud = { showStatsHud = it },
+        onOpenKeyboard = {
+          val next = !(softKeyboardActive || imeVisible)
+          onToggleSoftKeyboard(next)
+        },
+        onShowDesktop = onExtendShowDesktop,
+        onTaskView = onExtendTaskView,
+        onSyncClipboard = onSyncClipboard,
+        onDisconnect = onDisconnect,
+      )
+    } else {
+      val cleanServer = pendingTunnelServer.trim()
+      val cleanRoom = pendingTunnelRoom.trim().ifBlank { "win-pc" }
+      val effectivePendingTransport =
+        if (pendingProtocol == SessionProtocol.DIRECT_STREAM && pendingTransportMode == TransportMode.DIRECT_TCP) {
+          TransportMode.P2P_FIRST
+        } else {
+          pendingTransportMode
+        }
+      val cleanHost = if (effectivePendingTransport == TransportMode.DIRECT_TCP) {
+        pendingHost.trim()
+      } else {
+        pendingHost.trim().takeUnless {
+          ConnectionProfile.isDirectTargetMirroringTunnelServer(it, cleanServer, profile.tunnelPort, profile.resolvedRelayServers())
+        }.orEmpty()
+      }
+      val parsedPendingPort = pendingPortText.toIntOrNull()?.coerceIn(1, 65535) ?: profile.port
+      val protocolChanged = pendingProtocol != profile.sessionProtocol
+      val credentialsChanged =
+        pendingProtocol == SessionProtocol.RDP &&
+          (pendingUsername.trim() != profile.username ||
+            pendingDomain.trim() != profile.domain ||
+            pendingPassword != profile.password)
+      val transportChanged =
+        effectivePendingTransport != profile.transportMode ||
+          (effectivePendingTransport != TransportMode.DIRECT_TCP &&
+            (cleanServer != profile.tunnelServer || cleanRoom != profile.tunnelRoom)) ||
+          (effectivePendingTransport == TransportMode.DIRECT_TCP &&
+            (cleanHost != profile.host || parsedPendingPort != profile.port))
+      val scaleChanged = pendingScalePercent != profile.resolvedUnifiedScale()
+      val rdpEncodingChanged =
+        pendingProtocol == SessionProtocol.RDP &&
+          (pendingCodecMode != profile.codecMode ||
+            pendingBitrateMbps != profile.targetBitrateMbps ||
+            scaleChanged)
+      val needReconnect = protocolChanged || credentialsChanged || transportChanged || rdpEncodingChanged
+      val hasTargetIfDirect = effectivePendingTransport != TransportMode.DIRECT_TCP || cleanHost.isNotBlank()
+      val hasCredsIfRdp = hasTargetIfDirect && (pendingProtocol != SessionProtocol.RDP ||
+        (pendingUsername.isNotBlank() && pendingPassword.isNotBlank()))
+      val hasPendingChanges = needReconnect ||
+        pendingAutoSwitchRelay != profile.autoSwitchRelay ||
+        pendingFps != profile.streamFps ||
+        pendingBitrateMbps != profile.targetBitrateMbps ||
+        pendingWidth != profile.width ||
+        pendingHeight != profile.height ||
+        scaleChanged ||
+        pendingVirtualDisplay != profile.useVirtualDisplay ||
+        pendingPrivacyScreen != profile.privacyScreen ||
+        pendingRedirectAudio != profile.redirectAudio ||
+        pendingBlockHostInput != profile.blockHostInput ||
+        pendingAutoUnlockWindows != profile.autoUnlockWindows ||
+        pendingUnlockPassword != profile.unlockPassword ||
+        pendingLockOnDisconnect != profile.lockOnDisconnect ||
+        pendingTouchInputMode != profile.touchInputMode ||
+        abs(pendingMouseSensitivity - profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) >= 0.05f ||
+        pendingCodecMode != profile.codecMode
+      val panelSurfaceColor = Color(0xF5111116)
+
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .pointerInput(Unit) {
+            detectTapGestures(onTap = { toolbarExpanded = false })
+          },
+      )
+
+      BoxWithConstraints(
+        modifier = Modifier
+          .fillMaxSize()
+          .safeDrawingPadding(),
+      ) {
+        val panelWidth = if (maxWidth >= 520.dp) {
+          (maxWidth - 36.dp).coerceIn(300.dp, 356.dp)
+        } else {
+          (maxWidth - 52.dp).coerceIn(264.dp, 320.dp)
+        }
+        val panelMaxHeight = (maxHeight - 20.dp).coerceIn(280.dp, 640.dp)
+
+        Surface(
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(10.dp)
+            .width(panelWidth)
+            .heightIn(max = panelMaxHeight)
+            .pointerInput(Unit) {
+              detectTapGestures {
+                focusManager.clearFocus(force = true)
+              }
+            }
+            .registerBlockingOverlay(overlayRegistry, "control_panel"),
+          shape = RoundedCornerShape(18.dp),
+          color = panelSurfaceColor,
+          border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.72f)),
+          shadowElevation = 16.dp,
+        ) {
+          Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              if (panelPage == ControlPanelPage.HOME) {
+                Column(
+                  modifier = Modifier.weight(1f),
+                  verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                  ) {
+                    StatusDot(color = if (isConnected) StatusSuccess else StatusWarning)
+                    Text(
+                      text = profile.name.ifBlank { "控制面板" },
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.SemiBold,
+                      color = TextPrimary,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (stats.codecLabel != "--") {
+                      MinimalTag(text = stats.codecLabel, textColor = TextSecondary)
+                    }
+                  }
+                  Text(
+                    text = resolveControlPanelStatusSubtitle(
+                      modeHint = stats.transportLabel.ifBlank { profile.transportMode.shortLabel },
+                      hasPendingChanges = hasPendingChanges,
+                      needReconnect = needReconnect,
+                      hasPhysicalMouse = hasPhysicalMouse,
+                      usePointerCapture = profile.usePointerCapture,
+                      viewOnly = viewOnly,
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (hasPendingChanges || viewOnly) StatusWarning else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              } else {
+                Row(
+                  modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                      panelPage = ControlPanelPage.HOME
+                      expandResPicker = false
+                      expandScalePicker = false
+                    }
+                    .padding(vertical = 4.dp, horizontal = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  MinimalVectorIcon(
+                    glyph = MinimalGlyph.CHEVRON_LEFT,
+                    tint = TextPrimary,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Text(
+                    text = panelPage.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                  )
+                }
+              }
+              TextButton(
+                onClick = { toolbarExpanded = false },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              ) {
+                Text("收起", color = TextSecondary, maxLines = 1, softWrap = false)
+              }
+            }
+
+            HorizontalDivider(color = HairlineBorder)
+
+            Box(modifier = Modifier.weight(1f, fill = false)) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .verticalScroll(rememberScrollState())
+                  .padding(horizontal = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Spacer(modifier = Modifier.height(2.dp))
+                when (panelPage) {
+                  ControlPanelPage.HOME -> {
+                    PanelQuickTileRow(tileCount = 5) { tileModifier ->
+                      PanelQuickTile(
+                        label = "退出远控",
+                        glyph = MinimalGlyph.POWER,
+                        danger = true,
+                        onClick = {
+                          toolbarExpanded = false
+                          onDisconnect()
+                        },
+                        modifier = tileModifier,
+                      )
+                      PanelQuickTile(
+                        label = if (isMuted) "已静音" else "声音开启",
+                        glyph = if (isMuted) MinimalGlyph.VOLUME_OFF else MinimalGlyph.VOLUME_ON,
+                        active = !isMuted,
+                        onClick = onToggleMute,
+                        modifier = tileModifier,
+                      )
+                      PanelQuickTile(
+                        label = "仅观看",
+                        glyph = MinimalGlyph.EYE,
+                        active = viewOnly,
+                        onClick = onToggleViewOnly,
+                        modifier = tileModifier,
+                      )
+                      PanelQuickTile(
+                        label = if (softKeyboardActive || imeVisible) "收起键盘" else "屏幕键盘",
+                        glyph = MinimalGlyph.KEYBOARD,
+                        active = softKeyboardActive || imeVisible,
+                        enabled = !viewOnly,
+                        onClick = {
+                          val next = !(softKeyboardActive || imeVisible)
+                          toolbarExpanded = false
+                          onToggleSoftKeyboard(next)
+                        },
+                        modifier = tileModifier,
+                      )
+                      PanelQuickTile(
+                        label = if (hasOverlayPermission) "悬浮小窗" else "开启小窗",
+                        glyph = MinimalGlyph.FLOATING_WINDOW,
+                        onClick = {
+                          toolbarExpanded = false
+                          onEnterFloatingWindow()
+                        },
+                        modifier = tileModifier,
+                      )
+                    }
+
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Row(
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .padding(horizontal = 10.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
+                        PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
+                        PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                      }
+                    }
+
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
+                        PanelNavRow(
+                          title = "显示与画质",
+                          onClick = { panelPage = ControlPanelPage.DISPLAY },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "键鼠与触控",
+                          onClick = { panelPage = ControlPanelPage.INPUT },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "安全与设备",
+                          onClick = { panelPage = ControlPanelPage.SECURITY },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "网络与线路",
+                          onClick = { panelPage = ControlPanelPage.NETWORK },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "更多设置",
+                          onClick = { panelPage = ControlPanelPage.MORE },
+                        )
+                      }
+                    }
+                  }
+
+                  ControlPanelPage.DISPLAY -> {
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
+                        PanelNavRow(
+                          title = "分辨率",
+                          value = "${pendingWidth}×$pendingHeight",
+                          expanded = expandResPicker,
+                          onClick = {
+                            expandResPicker = !expandResPicker
+                            if (expandResPicker) expandScalePicker = false
+                          },
+                        )
+                        if (expandResPicker) {
+                          FlowRow(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                          ) {
+                            resolutionPresets.forEach { preset ->
+                              MinimalChip(
+                                label = preset.chipLabel,
+                                selected = pendingWidth == preset.width && pendingHeight == preset.height,
+                                onClick = {
+                                  pendingWidth = preset.width
+                                  pendingHeight = preset.height
+                                  expandResPicker = false
+                                },
+                              )
+                            }
+                          }
+                        }
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "显示缩放",
+                          value = if (pendingScalePercent <= 0) "默认 (100%)" else "$pendingScalePercent%",
+                          expanded = expandScalePicker,
+                          onClick = {
+                            expandScalePicker = !expandScalePicker
+                            if (expandScalePicker) expandResPicker = false
+                          },
+                        )
+                        if (expandScalePicker) {
+                          FlowRow(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                          ) {
+                            ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
+                              MinimalChip(
+                                label = if (preset == 0) "默认" else "$preset%",
+                                selected = pendingScalePercent == preset,
+                                onClick = {
+                                  pendingScalePercent = preset
+                                  expandScalePicker = false
+                                },
+                              )
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    PanelSectionCard(title = if (pendingProtocol == SessionProtocol.DIRECT_STREAM) "帧率与码率" else "编码与码率") {
+                      if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                        val fpsIdx = ConnectionProfile.FPS_PRESETS.indexOf(pendingFps).coerceAtLeast(0)
+                        SegmentedControl(
+                          options = ConnectionProfile.FPS_PRESETS.map { "${it}fps" },
+                          selectedIndex = fpsIdx,
+                          onSelect = { idx -> pendingFps = ConnectionProfile.FPS_PRESETS[idx] },
+                          modifier = Modifier.fillMaxWidth(),
+                        )
+                      } else {
+                        val codecIdx = CodecMode.entries.indexOf(pendingCodecMode).coerceAtLeast(0)
+                        SegmentedControl(
+                          options = CodecMode.entries.map { it.shortLabel },
+                          selectedIndex = codecIdx,
+                          onSelect = { idx -> pendingCodecMode = CodecMode.entries[idx] },
+                          modifier = Modifier.fillMaxWidth(),
+                        )
+                      }
+                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Text(
+                            text = "目标码率",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                          )
+                          Text(
+                            text = if (pendingBitrateMbps <= 0) "自动" else "$pendingBitrateMbps Mbps",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondary,
+                          )
+                        }
+                        FlowRow(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          ConnectionProfile.BITRATE_PRESETS_MBPS.forEach { mbps ->
+                            MinimalChip(
+                              label = if (mbps == 0) "自动" else "${mbps}M",
+                              selected = pendingBitrateMbps == mbps,
+                              onClick = { pendingBitrateMbps = mbps },
+                            )
+                          }
+                        }
+                        MinimalSlider(
+                          value = pendingBitrateMbps.coerceIn(1, 100).toFloat(),
+                          onValueChange = { pendingBitrateMbps = it.roundToInt().coerceIn(1, 100) },
+                          valueRange = 1f..100f,
+                        )
+                      }
+                      if (pendingProtocol != SessionProtocol.DIRECT_STREAM) {
+                        Text(
+                          text = "分辨率支持在线切换；调整缩放、编码或码率将自动重连 RDP",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = TextMuted,
+                        )
+                      }
+                    }
+
+                    if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                      Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceSubtle,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                      ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                          MinimalSwitchRow(
+                            title = "虚拟屏模式",
+                            subtitle = "创建虚拟屏以 1:1 匹配本机分辨率",
+                            checked = pendingVirtualDisplay,
+                            onCheckedChange = { pendingVirtualDisplay = it },
+                          )
+                        }
+                      }
+                    }
+                  }
+
+                  ControlPanelPage.INPUT -> {
+                    PanelSectionCard(title = "触控") {
+                      SegmentedControl(
+                        options = listOf("全屏触控板", "触屏直点"),
+                        selectedIndex = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) 0 else 1,
+                        onSelect = { idx ->
+                          val mode = if (idx == 0) {
+                            TouchInputMode.FULLSCREEN_TOUCHPAD
+                          } else {
+                            TouchInputMode.DIRECT_TOUCH
+                          }
+                          pendingTouchInputMode = mode
+                          onApplySettings(profile.copy(touchInputMode = mode), false)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                      )
+                      Text(
+                        text = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+                          "单指移动/点击 · 长按拖拽 · 双指右键/滚轮/缩放 · 三指切窗"
+                        } else {
+                          "点击画面即左键绝对定位"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      val sensTenths = (pendingMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
+                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Text(
+                            text = "指针移动灵敏度",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                          )
+                          Text(
+                            text = "${sensTenths / 10}.${sensTenths % 10}x",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondary,
+                          )
+                        }
+                        MinimalSlider(
+                          value = pendingMouseSensitivity,
+                          onValueChange = { pendingMouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
+                          onValueChangeFinished = {
+                            if (pendingMouseSensitivity != profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) {
+                              onApplySettings(profile.copy(mouseSensitivity = pendingMouseSensitivity), false)
+                            }
+                          },
+                          valueRange = 0.2f..2.5f,
+                        )
+                      }
+                    }
+
+                    PanelSectionCard(title = "外设") {
+                      PeripheralGroupHeader(
+                        label = "键盘",
+                        devices = connectedPeripherals.keyboards,
+                        emptyText = "未检测到有线或蓝牙键盘",
+                      )
+                      MinimalSwitchRow(
+                        title = "全键盘按键拦截",
+                        subtitle = when {
+                          !profile.interceptSystemKeys -> "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
+                          !a11yEnabled -> "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
+                          a11yBypassed || multiControlEnabled -> "已开启，待无障碍服务恢复接管"
+                          else -> "远控焦点下接管 Win / Alt+Tab 组合键"
+                        },
+                        checked = profile.interceptSystemKeys,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(interceptSystemKeys = enabled), false)
+                        },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      PeripheralGroupHeader(
+                        label = "鼠标",
+                        devices = connectedPeripherals.mice,
+                        emptyText = "未检测到有线或蓝牙鼠标",
+                      )
+                      MinimalSwitchRow(
+                        title = "沉浸式鼠标",
+                        subtitle = "锁定光标，防止滑至屏幕边缘误触系统手势",
+                        checked = profile.usePointerCapture,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(usePointerCapture = enabled), false)
+                        },
+                      )
+                    }
+
+                    if (profile.interceptSystemKeys && (!a11yEnabled || a11yBypassed || multiControlEnabled)) {
+                      val canOpenSettings = !a11yEnabled
+                      Surface(
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .clip(RoundedCornerShape(10.dp))
+                          .let { base ->
+                            if (canOpenSettings) base.clickable { onOpenAccessibilitySettings() } else base
+                          },
+                        shape = RoundedCornerShape(10.dp),
+                        color = StatusWarning.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
+                      ) {
+                        Text(
+                          text = when {
+                            !a11yEnabled -> "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                            multiControlEnabled -> "检测到三星“多重控制”已开启，其输入过滤会抢占 Alt+Tab/Win 拦截。关闭“多重控制”后请重开全部无障碍服务或重启。"
+                            else -> "检测到物理按键未经过无障碍服务，请在系统无障碍设置中将全部无障碍服务关闭再重开或重启恢复。"
+                          },
+                          style = MaterialTheme.typography.labelSmall,
+                          color = StatusWarning,
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        )
+                      }
+                    }
+                  }
+
+                  ControlPanelPage.SECURITY -> {
+                    PanelSectionCard(title = "隐私与锁屏") {
+                      if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                        MinimalSwitchRow(
+                          title = "隐私屏模式",
+                          subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
+                          checked = pendingPrivacyScreen && pendingVirtualDisplay,
+                          enabled = pendingVirtualDisplay,
+                          onCheckedChange = { pendingPrivacyScreen = it },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        MinimalSwitchRow(
+                          title = "断开连接后自动锁屏",
+                          subtitle = "退出远控后恢复屏幕并锁定 Windows",
+                          checked = profile.lockOnDisconnect,
+                          onCheckedChange = { enabled ->
+                            pendingLockOnDisconnect = enabled
+                            onApplySettings(profile.copy(lockOnDisconnect = enabled), false)
+                          },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        MinimalSwitchRow(
+                          title = "自动解锁 Windows",
+                          subtitle = "锁屏时自动注入下方的锁屏 PIN / 密码",
+                          checked = pendingAutoUnlockWindows,
+                          onCheckedChange = { pendingAutoUnlockWindows = it },
+                        )
+                        if (pendingAutoUnlockWindows) {
+                          MinimalCompactTextField(
+                            value = pendingUnlockPassword,
+                            onValueChange = { pendingUnlockPassword = it },
+                            label = "Windows 锁屏 PIN / 解锁密码",
+                            placeholder = "输入锁屏 PIN 或密码",
+                            supportingText = if (pendingUnlockPassword.isBlank()) {
+                              "未填写解锁 PIN / 密码，锁屏时需手动解锁"
+                            } else {
+                              "本地加密存储，通过加密隧道认证"
+                            },
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                          )
+                        }
+                      } else {
+                        Text(
+                          text = "当前为传统 RDP 模式，隐私屏与自动锁屏仅串流模式可用",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = TextMuted,
+                        )
+                      }
+                    }
+                  }
+
+                  ControlPanelPage.NETWORK -> {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      val quickSwitch = resolveQuickTransportSwitch(profile, stats)
+                      PanelActionChip(
+                        label = quickSwitch.label,
+                        onClick = {
+                          onSwitchTransportMode(quickSwitch.targetMode)
+                          toolbarExpanded = false
+                        },
+                        modifier = Modifier.weight(1f),
+                      )
+                      PanelActionChip(
+                        label = "重新连接",
+                        onClick = {
+                          toolbarExpanded = false
+                          onReconnect()
+                        },
+                        modifier = Modifier.weight(1f),
+                      )
+                    }
+
+                    StatsDetailGrid(
+                      stats = stats,
+                      sessionState = sessionState,
+                      elapsedSeconds = elapsedSeconds,
+                      networkLabel = networkLabel,
+                      columns = 2,
+                    )
+
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        PanelNavRow(
+                          title = "协议与通道参数",
+                          value = "${pendingProtocol.shortLabel} · ${pendingTransportMode.shortLabel}",
+                          expanded = expandProtocolConfig,
+                          onClick = { expandProtocolConfig = !expandProtocolConfig },
+                        )
+                        if (expandProtocolConfig) {
+                          Column(
+                            modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                          ) {
+                            HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                            SegmentedControl(
+                              options = SessionProtocol.entries.map { it.shortLabel },
+                              selectedIndex = SessionProtocol.entries.indexOf(pendingProtocol).coerceAtLeast(0),
+                              onSelect = { idx ->
+                                val nextProto = SessionProtocol.entries[idx]
+                                pendingProtocol = nextProto
+                                if (nextProto == SessionProtocol.DIRECT_STREAM && pendingTransportMode == TransportMode.DIRECT_TCP) {
+                                  pendingTransportMode = TransportMode.P2P_FIRST
+                                }
+                              },
+                              modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (pendingProtocol == SessionProtocol.RDP) {
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MinimalCompactTextField(
+                                  value = pendingUsername,
+                                  onValueChange = { pendingUsername = it },
+                                  label = "Windows 用户名",
+                                  modifier = Modifier.weight(1.15f),
+                                )
+                                MinimalCompactTextField(
+                                  value = pendingDomain,
+                                  onValueChange = { pendingDomain = it },
+                                  label = "域（可选）",
+                                  modifier = Modifier.weight(0.85f),
+                                )
+                              }
+                              MinimalCompactTextField(
+                                value = pendingPassword,
+                                onValueChange = { pendingPassword = it },
+                                label = "Windows RDP 登录密码",
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                              )
+                              if (pendingUsername.isBlank() || pendingPassword.isBlank()) {
+                                Text(
+                                  text = "切换为 RDP 模式前请先填写用户名和登录密码",
+                                  style = MaterialTheme.typography.bodySmall,
+                                  color = StatusWarning,
+                                )
+                              }
+                            }
+                            FlowRow(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.spacedBy(6.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              TransportMode.availableFor(pendingProtocol).forEach { mode ->
+                                MinimalChip(
+                                  label = mode.shortLabel,
+                                  selected = pendingTransportMode == mode,
+                                  onClick = {
+                                    pendingTransportMode = mode
+                                    if (
+                                      mode == TransportMode.DIRECT_TCP &&
+                                      ConnectionProfile.isDirectTargetMirroringTunnelServer(
+                                        pendingHost,
+                                        pendingTunnelServer,
+                                        profile.tunnelPort,
+                                        profile.resolvedRelayServers(),
+                                      )
+                                    ) {
+                                      pendingHost = ""
+                                    }
+                                  },
+                                )
+                              }
+                            }
+                            if (pendingTransportMode == TransportMode.P2P_FIRST) {
+                              MinimalSwitchRow(
+                                title = "卡顿时自动切中继",
+                                subtitle = "关闭后锁定 P2P 直连",
+                                checked = pendingAutoSwitchRelay,
+                                onCheckedChange = { enabled ->
+                                  pendingAutoSwitchRelay = enabled
+                                  onApplySettings(profile.copy(autoSwitchRelay = enabled), false)
+                                },
+                              )
+                            }
+                            if (pendingTransportMode != TransportMode.DIRECT_TCP) {
+                              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RelayPoolChipSelector(
+                                  title = "中转节点",
+                                  pool = sessionRelayPool,
+                                  selectedIds = pendingRelayPoolIds,
+                                  onToggle = { id ->
+                                    val next = if (pendingRelayPoolIds.contains(id)) {
+                                      pendingRelayPoolIds - id
+                                    } else {
+                                      pendingRelayPoolIds + id
+                                    }
+                                    pendingRelayPoolIds = next
+                                    pendingTunnelServer = expandRelayPoolIds(sessionRelayPool, next)
+                                      .joinToString(",") { it.addr }
+                                  },
+                                  emptyHint = "暂未配置中转节点，可返回首页「设置」中添加",
+                                )
+                                MinimalCompactTextField(
+                                  value = pendingTunnelRoom,
+                                  onValueChange = { pendingTunnelRoom = it },
+                                  label = "房间",
+                                  fontFamily = FontFamily.Monospace,
+                                  modifier = Modifier.fillMaxWidth(),
+                                )
+                              }
+                            } else {
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MinimalCompactTextField(
+                                  value = pendingHost,
+                                  onValueChange = { pendingHost = it },
+                                  label = "被控电脑 IP / 域名",
+                                  placeholder = "如 192.168.1.10",
+                                  fontFamily = FontFamily.Monospace,
+                                  modifier = Modifier.weight(2.1f),
+                                )
+                                MinimalCompactTextField(
+                                  value = pendingPortText,
+                                  onValueChange = { pendingPortText = it.filter(Char::isDigit) },
+                                  label = "RDP 端口",
+                                  fontFamily = FontFamily.Monospace,
+                                  modifier = Modifier.weight(1f),
+                                )
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  ControlPanelPage.MORE -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceSubtle,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                      ) {
+                        Column(
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                          verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                          MinimalSwitchRow(
+                            title = "左上角状态监控",
+                            subtitle = "显示时长、帧率、带宽与网络延迟",
+                            checked = showStatsHud,
+                            onCheckedChange = { showStatsHud = it },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "音频重定向",
+                            subtitle = "开启时被控端静音，音频转发到本机播放",
+                            checked = profile.redirectAudio,
+                            onCheckedChange = { enabled ->
+                              pendingRedirectAudio = enabled
+                              onApplySettings(profile.copy(redirectAudio = enabled), false)
+                            },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "阻止被控端输入",
+                            subtitle = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+                              "开启后远控时不响应被控端物理键鼠输入"
+                            } else {
+                              "传统 RDP 模式暂不支持此功能"
+                            },
+                            checked = profile.blockHostInput && profile.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+                            enabled = profile.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+                            onCheckedChange = { enabled ->
+                              pendingBlockHostInput = enabled
+                              onApplySettings(profile.copy(blockHostInput = enabled), false)
+                            },
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+              }
+
+              Box(
+                modifier = Modifier
+                  .align(Alignment.TopCenter)
+                  .fillMaxWidth()
+                  .height(8.dp)
+                  .background(
+                    Brush.verticalGradient(
+                      colors = listOf(panelSurfaceColor, panelSurfaceColor.copy(alpha = 0f)),
+                    ),
+                  ),
+              )
+              Box(
+                modifier = Modifier
+                  .align(Alignment.BottomCenter)
+                  .fillMaxWidth()
+                  .height(8.dp)
+                  .background(
+                    Brush.verticalGradient(
+                      colors = listOf(panelSurfaceColor.copy(alpha = 0f), panelSurfaceColor),
+                    ),
+                  ),
+              )
+            }
+
+            if (hasPendingChanges) {
+              HorizontalDivider(color = HairlineBorder)
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    pendingProtocol = profile.sessionProtocol
+                    pendingUsername = profile.username
+                    pendingDomain = profile.domain
+                    pendingPassword = profile.password
+                    pendingAutoUnlockWindows = profile.autoUnlockWindows
+                    pendingUnlockPassword = profile.unlockPassword
+                    pendingWidth = profile.width
+                    pendingHeight = profile.height
+                    pendingFps = profile.streamFps
+                    pendingScalePercent = profile.resolvedUnifiedScale()
+                    pendingBitrateMbps = profile.targetBitrateMbps
+                    pendingCodecMode = profile.codecMode
+                    pendingTransportMode = profile.transportMode
+                    pendingAutoSwitchRelay = profile.autoSwitchRelay
+                    val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
+                    pendingRelayPoolIds = matchRelayPoolIdsForProfile(profile, sessionRelayPool)
+                    pendingTunnelServer = if (profile.transportMode != TransportMode.DIRECT_TCP) {
+                      baseServer.ifBlank { profile.host }
+                    } else {
+                      baseServer
+                    }
+                    pendingTunnelRoom = profile.tunnelRoom
+                    pendingHost = if (
+                      profile.transportMode != TransportMode.DIRECT_TCP &&
+                      ConnectionProfile.isDirectTargetMirroringTunnelServer(
+                        profile.host,
+                        profile.tunnelServer,
+                        profile.tunnelPort,
+                        profile.resolvedRelayServers(),
+                      )
+                    ) {
+                      ""
+                    } else {
+                      profile.host
+                    }
+                    pendingPortText = profile.port.toString()
+                    pendingVirtualDisplay = profile.useVirtualDisplay
+                    pendingPrivacyScreen = profile.privacyScreen
+                    pendingRedirectAudio = profile.redirectAudio
+                    pendingBlockHostInput = profile.blockHostInput
+                    pendingLockOnDisconnect = profile.lockOnDisconnect
+                    pendingTouchInputMode = profile.touchInputMode
+                    pendingMouseSensitivity = profile.mouseSensitivity.coerceIn(0.2f, 2.5f)
+                  },
+                  modifier = Modifier.weight(0.8f).height(36.dp),
+                  shape = RoundedCornerShape(10.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = "还原",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+                Button(
+                  enabled = hasCredsIfRdp,
+                  modifier = Modifier.weight(1.4f).height(36.dp),
+                  shape = RoundedCornerShape(10.dp),
+                  colors = ButtonDefaults.buttonColors(
+                    containerColor = AccentWhite,
+                    contentColor = AccentOnWhite,
+                  ),
+                  contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                  onClick = {
+                    val baseProfile = profile.copy(
+                      host = cleanHost,
+                      port = parsedPendingPort,
+                      username = pendingUsername.trim(),
+                      domain = pendingDomain.trim(),
+                      password = pendingPassword,
+                      unlockPassword = pendingUnlockPassword,
+                      sessionProtocol = pendingProtocol,
+                      width = pendingWidth,
+                      height = pendingHeight,
+                      streamFps = pendingFps,
+                      targetBitrateMbps = pendingBitrateMbps,
+                      codecMode = pendingCodecMode,
+                      transportMode = effectivePendingTransport,
+                      autoSwitchRelay = pendingAutoSwitchRelay,
+                      tunnelServer = cleanServer,
+                      tunnelRoom = cleanRoom,
+                      useVirtualDisplay = pendingVirtualDisplay,
+                      privacyScreen = pendingPrivacyScreen,
+                      redirectAudio = pendingRedirectAudio,
+                      blockHostInput = pendingBlockHostInput,
+                      autoUnlockWindows = pendingAutoUnlockWindows,
+                      lockOnDisconnect = pendingLockOnDisconnect,
+                      touchInputMode = pendingTouchInputMode,
+                      mouseSensitivity = pendingMouseSensitivity,
+                    ).withUnifiedScale(pendingScalePercent)
+                    val updated = if (sessionRelayPool.isNotEmpty() && pendingRelayPoolIds.isNotEmpty()) {
+                      bindProfileToRelayPool(baseProfile, pendingRelayPoolIds, sessionRelayPool)
+                    } else if (cleanServer == profile.tunnelServer.trim()) {
+                      baseProfile.copy(
+                        relayServers = profile.relayServers,
+                        tunnelServerToken = profile.tunnelServerToken,
+                      )
+                    } else {
+                      val reconciled = com.ldq.rdp.tunnel.TunnelClientManager.reconcileRelayServerEntriesFromAddressList(
+                        addressList = cleanServer,
+                        existing = profile.resolvedRelayServers(),
+                        legacyFallbackToken = profile.tunnelServerToken,
+                        defaultPort = profile.tunnelPort,
+                      )
+                      baseProfile.copy(
+                        relayServers = reconciled,
+                        tunnelServerToken = reconciled.map { it.token }.distinct().singleOrNull().orEmpty(),
+                      )
+                    }
+                    onApplySettings(updated, needReconnect)
+                    toolbarExpanded = false
+                  },
+                ) {
+                  Text(
+                    text = if (needReconnect) "应用并重连" else "应用生效",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if ((softKeyboardActive || imeVisible) && !toolbarExpanded && !viewOnly) {
+      val panStepPx = with(imeDensity) { 80.dp.toPx() }
+      SoftKeyboardAccessoryBar(
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .windowInsetsPadding(WindowInsets.ime)
+          .onSizeChanged { pcBarHeightPx = it.height }
+          .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar"),
+        stickyModifiers = stickyModifiers,
+        composingPreview = imeComposingText,
+        customShortcuts = customShortcuts,
+        canPanUp = imeVisible && maxPanPx > 0f && currentTargetPanPx < maxPanPx - 1f,
+        canPanDown = imeVisible && maxPanPx > 0f && currentTargetPanPx > 1f,
+        onManualPanUp = {
+          manualPanDeltaPx = ImeViewportPanCalculator.applyManualPanStep(
+            autoPanPx = currentAutoPanPx,
+            currentManualDeltaPx = manualPanDeltaPx,
+            deltaStepPx = panStepPx,
+            maxPanPx = maxPanPx,
+          )
+        },
+        onManualPanDown = {
+          manualPanDeltaPx = ImeViewportPanCalculator.applyManualPanStep(
+            autoPanPx = currentAutoPanPx,
+            currentManualDeltaPx = manualPanDeltaPx,
+            deltaStepPx = -panStepPx,
+            maxPanPx = maxPanPx,
+          )
+        },
+        onUpdateStickyModifiers = onUpdateStickyModifiers,
+        onDispatchKey = onDispatchAccessoryKey,
+        onDispatchCustomShortcut = onDispatchCustomShortcut,
+        onOpenShortcutEditor = { showShortcutEditor = true },
+        onSyncClipboard = onSyncClipboard,
+        onDismissKeyboard = { onToggleSoftKeyboard(false) },
+      )
+    } else {
+      LaunchedEffect(Unit) {
+        pcBarHeightPx = 0
+      }
+    }
+
+    if (showShortcutEditor) {
+      CustomShortcutEditorDialog(
+        selectedItems = customShortcuts,
+        onUpdateSelected = onUpdateCustomShortcuts,
+        onDismiss = {
+          showShortcutEditor = false
+          onRestoreSoftKeyboardFocus()
+        },
+      )
+    }
+  }
+  }
+}
+
+private data class HudLine(
+  val text: String,
+  val isAlert: Boolean = false,
+)
+
+@Composable
+private fun TransparentNetworkHud(
+  modifier: Modifier = Modifier,
+  profile: ConnectionProfile,
+  elapsedSeconds: Long,
+  stats: ConnectionStats,
+  width: Int,
+  height: Int,
+  networkLabel: String,
+) {
+  val durationStr = StatsCalculator.formatElapsedHms(elapsedSeconds)
+  val hudTransportLabel = resolveHudTransportModeLabel(profile, stats)
+  val bwStr = StatsCalculator.formatBitrateSpaced(stats.rxBytesPerSec)
+  val rttStr = if (stats.rttMs >= 0) "${stats.rttMs.roundToInt()} ms" else "-- ms"
+  val jitterLine = if (stats.jitterMs >= 0) {
+    String.format(Locale.US, "%.1f ms jit.", stats.jitterMs)
+  } else {
+    null
+  }
+  val lossStr = String.format(Locale.US, "%.1f%% loss", stats.packetLossPercent)
+  val modePrefix = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) "串流" else "RDP"
+
+  val lines = buildList {
+    add(HudLine(durationStr))
+    add(HudLine(hudTransportLabel))
+    add(HudLine("$modePrefix ${stats.codecLabel}"))
+    add(HudLine("${stats.fps} fps"))
+    add(HudLine(bwStr))
+    add(HudLine(rttStr, isAlert = stats.isRttHigh()))
+    if (jitterLine != null) add(HudLine(jitterLine))
+    add(HudLine(lossStr, isAlert = stats.isPacketLossHigh()))
+    add(HudLine("${width}x$height"))
+    add(HudLine(networkLabel))
+  }
+
+  val strokeWidthPx = with(LocalDensity.current) { 1.15.dp.toPx() }
+  val baseStyle = TextStyle(
+    fontSize = 10.sp,
+    lineHeight = 13.sp,
+    letterSpacing = 0.15.sp,
+    fontFamily = FontFamily.Monospace,
+    fontWeight = FontWeight.Medium,
+  )
+  val outlineStyle = baseStyle.copy(
+    color = Color(0x9E09090B),
+    drawStyle = Stroke(
+      width = strokeWidthPx,
+      join = StrokeJoin.Round,
+    ),
+  )
+  val normalFillStyle = baseStyle.copy(
+    color = Color(0xEFFAFAFA),
+  )
+  val alertFillStyle = baseStyle.copy(
+    color = StatusDanger,
+  )
+
+  Column(
+    modifier = modifier.padding(horizontal = 2.dp, vertical = 1.dp),
+  ) {
+    lines.forEach { line ->
+      Box {
+        Text(text = line.text, style = outlineStyle, maxLines = 1)
+        Text(
+          text = line.text,
+          style = if (line.isAlert) alertFillStyle else normalFillStyle,
+          maxLines = 1,
+        )
+      }
+    }
+  }
+}
+
+private fun resolveActiveNetworkLabel(context: Context): String {
+  val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    ?: return "Network"
+  val network = cm.activeNetwork ?: return "Offline"
+  val caps = cm.getNetworkCapabilities(network) ?: return "Network"
+  return when {
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile Data"
+    else -> "Network"
+  }
+}
+
+internal fun shouldShowReleasedPointerPrompt(
+  isConnected: Boolean,
+  isExtendMode: Boolean,
+  hasPhysicalMouse: Boolean,
+  usePointerCapture: Boolean,
+  pointerCaptured: Boolean,
+  toolbarExpanded: Boolean,
+  softKeyboardActive: Boolean,
+  viewOnly: Boolean = false,
+): Boolean =
+  isConnected &&
+    !isExtendMode &&
+    !viewOnly &&
+    hasPhysicalMouse &&
+    usePointerCapture &&
+    !pointerCaptured &&
+    !toolbarExpanded &&
+    !softKeyboardActive
+
+internal fun resolveControlPanelStatusSubtitle(
+  modeHint: String,
+  hasPendingChanges: Boolean,
+  needReconnect: Boolean,
+  hasPhysicalMouse: Boolean,
+  usePointerCapture: Boolean,
+  viewOnly: Boolean = false,
+): String {
+  if (hasPendingChanges) {
+    return if (needReconnect) "参数已调整 · 点击底部应用并重连" else "参数已调整 · 点击底部应用生效"
+  }
+  if (viewOnly) {
+    return "$modeHint · 仅观看模式"
+  }
+  if (!hasPhysicalMouse) {
+    return modeHint
+  }
+  val captureHint = if (usePointerCapture) "沉浸式鼠标" else "标准鼠标"
+  return "$modeHint · $captureHint"
+}
+
+@Composable
+internal fun PanelActionChip(
+  label: String,
+  textColor: Color = TextPrimary,
+  borderColor: Color = BorderStrong,
+  enabled: Boolean = true,
+  modifier: Modifier = Modifier,
+  onClick: () -> Unit,
+) {
+  val effectiveTextColor = if (enabled) textColor else textColor.copy(alpha = 0.38f)
+  val effectiveBorderColor = if (enabled) borderColor else borderColor.copy(alpha = 0.4f)
+  OutlinedButton(
+    onClick = onClick,
+    enabled = enabled,
+    modifier = modifier.height(34.dp),
+    shape = RoundedCornerShape(9.dp),
+    border = BorderStroke(1.dp, effectiveBorderColor),
+    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      color = effectiveTextColor,
+      maxLines = 1,
+      softWrap = false,
+    )
+  }
+}
+
+@Composable
+private fun PeripheralGroupHeader(
+  label: String,
+  devices: List<ConnectedPeripheral>,
+  emptyText: String,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = TextPrimary,
+        maxLines = 1,
+      )
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        StatusDot(color = if (devices.isNotEmpty()) StatusSuccess else TextMuted)
+        Text(
+          text = if (devices.isNotEmpty()) "已连接 ${devices.size} 个" else "未连接",
+          style = MaterialTheme.typography.labelSmall,
+          color = if (devices.isNotEmpty()) StatusSuccess else TextMuted,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
+    if (devices.isEmpty()) {
+      Text(
+        text = emptyText,
+        fontSize = 11.sp,
+        color = TextMuted,
+      )
+    } else {
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        devices.forEach { dev ->
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(7.dp),
+            color = AppBackground.copy(alpha = 0.68f),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(
+                modifier = Modifier
+                  .weight(1f)
+                  .padding(end = if (dev.transport.label.isNotEmpty()) 8.dp else 0.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(5.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(StatusSuccess),
+                )
+                Text(
+                  text = dev.name,
+                  fontSize = 11.5.sp,
+                  color = TextPrimary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (dev.transport.label.isNotEmpty()) {
+                MinimalTag(
+                  text = dev.transport.label,
+                  textColor = StatusSuccess,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+internal fun PanelSectionCard(
+  title: String,
+  content: @Composable () -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    MinimalSectionTitle(title, modifier = Modifier.padding(start = 2.dp))
+    Surface(
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(12.dp),
+      color = SurfaceSubtle,
+      border = BorderStroke(1.dp, HairlineBorder),
+    ) {
+      Column(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        content()
+      }
+    }
+  }
+}
+
+private data class MetricCardSpec(
+  val label: String,
+  val value: String,
+  val detail: String,
+  val valueColor: Color = TextPrimary,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StatsDetailGrid(
+  stats: ConnectionStats,
+  sessionState: RdpSessionState,
+  elapsedSeconds: Long,
+  networkLabel: String,
+  columns: Int,
+) {
+  val rttStr = if (stats.rttMs >= 0) String.format(Locale.US, "%.1f ms", stats.rttMs) else "--"
+  val minRttStr = if (stats.minRttMs >= 0) String.format(Locale.US, "最小 %.1f ms", stats.minRttMs) else "最小 --"
+  val jitterStr = if (stats.jitterMs >= 0) String.format(Locale.US, "±%.1f ms", stats.jitterMs) else "--"
+  val lossStr = String.format(Locale.US, "%.2f%%", stats.packetLossPercent)
+  val rxRate = StatsCalculator.formatBitrateSpaced(stats.rxBytesPerSec)
+  val txRate = StatsCalculator.formatBitrateSpaced(stats.txBytesPerSec)
+  val rxTotal = StatsCalculator.formatBytesTotal(stats.totalRxBytes)
+  val txTotal = StatsCalculator.formatBytesTotal(stats.totalTxBytes)
+  val resStr = if (sessionState is RdpSessionState.Connected) {
+    "${sessionState.width}×${sessionState.height}"
+  } else {
+    "--"
+  }
+  val durationStr = StatsCalculator.formatElapsedHms(elapsedSeconds)
+  val rawPeerAddr = stats.activeAddr.ifBlank { stats.tunnelRemoteAddr }
+  val activeCand = stats.routeCandidates.firstOrNull { cand ->
+    (stats.activeRoute.isBlank() || cand.kind.equals(stats.activeRoute, ignoreCase = true)) &&
+      (rawPeerAddr.isBlank() || cand.addr.equals(rawPeerAddr, ignoreCase = true))
+  }
+  val peerDetail = (activeCand?.let { com.ldq.rdp.rdp.formatRouteNodeDisplay(it) }
+    ?: com.ldq.rdp.rdp.formatRouteAddrForDisplay(rawPeerAddr))
+    .ifBlank { networkLabel }
+
+  val cards = listOf(
+    MetricCardSpec(
+      label = "网络延迟",
+      value = rttStr,
+      detail = minRttStr,
+      valueColor = if (stats.isRttHigh()) StatusDanger else TextPrimary,
+    ),
+    MetricCardSpec(
+      label = "抖动丢包",
+      value = "$lossStr · $jitterStr",
+      detail = "重传 ${stats.retransTotal}",
+      valueColor = if (stats.isPacketLossHigh()) StatusDanger else TextPrimary,
+    ),
+    MetricCardSpec(
+      label = "实时下载",
+      value = rxRate,
+      detail = "累计 $rxTotal",
+    ),
+    MetricCardSpec(
+      label = "实时上行",
+      value = txRate,
+      detail = "累计 $txTotal",
+    ),
+    MetricCardSpec(
+      label = "远控参数",
+      value = "${stats.fps} fps",
+      detail = "$resStr · ${stats.codecLabel}",
+    ),
+    MetricCardSpec(
+      label = "连接信息",
+      value = "$durationStr · $networkLabel",
+      detail = peerDetail,
+    ),
+  )
+
+  val safeCols = columns.coerceAtLeast(1)
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    cards.chunked(safeCols).forEach { rowCards ->
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        rowCards.forEach { card ->
+          MetricTile(
+            label = card.label,
+            value = card.value,
+            detail = card.detail,
+            valueColor = card.valueColor,
+            modifier = Modifier.weight(1f),
+          )
+        }
+        repeat(safeCols - rowCards.size) {
+          Spacer(modifier = Modifier.weight(1f))
+        }
+      }
+    }
+    if (stats.routeCandidates.isNotEmpty() || stats.routeCandidatesSummary.isNotBlank()) {
+      MultiPathProbeCard(
+        activeRoute = stats.activeRoute,
+        activeAddr = stats.activeAddr.ifBlank { stats.tunnelRemoteAddr },
+        candidates = stats.routeCandidates,
+        fallbackSummary = stats.routeCandidatesSummary,
+      )
+    }
+  }
+}
+
+@Composable
+private fun MultiPathProbeCard(
+  activeRoute: String,
+  activeAddr: String,
+  candidates: List<com.ldq.rdp.tunnel.RouteQualitySnapshot>,
+  fallbackSummary: String,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(10.dp),
+    color = SurfaceElevated,
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "线路质量监测",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextMuted,
+        )
+        if (candidates.isNotEmpty()) {
+          Text(
+            text = "${candidates.size} 条可达",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+          )
+        }
+      }
+      if (candidates.isNotEmpty()) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          candidates.forEach { cand ->
+            val sameKind = activeRoute.isNotBlank() && cand.kind.equals(activeRoute, ignoreCase = true)
+            val isActive = sameKind && (
+              activeAddr.isBlank() || cand.addr.isBlank() || cand.addr.equals(activeAddr, ignoreCase = true)
+            )
+            val baseTitle = cand.label.ifBlank { cand.kind }
+            val displayNode = com.ldq.rdp.rdp.formatRouteNodeDisplay(cand)
+            val routeTitle = if (displayNode.isNotBlank()) "$baseTitle · $displayNode" else baseTitle
+            val lossText = if (cand.lossPct >= 0.1) {
+              String.format(Locale.US, " · %.1f%%", cand.lossPct)
+            } else {
+              ""
+            }
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(8.dp),
+              color = if (isActive) StatusSuccess.copy(alpha = 0.14f) else SurfaceSubtle,
+              border = BorderStroke(
+                1.dp,
+                if (isActive) StatusSuccess.copy(alpha = 0.58f) else HairlineBorder,
+              ),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  StatusDot(color = if (isActive) StatusSuccess else TextMuted)
+                  Text(
+                    text = routeTitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isActive) TextPrimary else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Text(
+                    text = "${cand.rttMs.roundToInt()}ms$lossText",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (isActive) StatusSuccess else TextMuted,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                  if (isActive) {
+                    Text(
+                      text = "当前",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.SemiBold,
+                      color = StatusSuccess,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        Text(
+          text = fallbackSummary,
+          style = MaterialTheme.typography.bodySmall,
+          color = TextPrimary,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun MetricTile(
+  label: String,
+  value: String,
+  detail: String = "",
+  valueColor: Color = TextPrimary,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(10.dp),
+    color = SurfaceElevated,
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Text(
+        text = label,
+        fontSize = 10.sp,
+        lineHeight = 13.sp,
+        color = TextMuted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = value,
+        style = MaterialTheme.typography.bodySmall,
+        fontWeight = FontWeight.SemiBold,
+        fontFamily = FontFamily.Monospace,
+        color = valueColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (detail.isNotBlank()) {
+        Text(
+          text = detail,
+          fontSize = 10.sp,
+          lineHeight = 13.sp,
+          color = TextSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+  }
+}
+
+internal enum class FloatingSessionButton {
+  CONTROL,
+  KEYBOARD,
+}
+
+internal data class FloatingButtonBoundsPx(
+  val minX: Float,
+  val maxX: Float,
+  val minY: Float,
+  val maxY: Float,
+) {
+  val travelX: Float get() = (maxX - minX).coerceAtLeast(0f)
+  val travelY: Float get() = (maxY - minY).coerceAtLeast(0f)
+
+  fun clampPoint(x: Float, y: Float): Pair<Float, Float> =
+    x.coerceIn(minX, maxX) to y.coerceIn(minY, maxY)
+
+  fun fractionToPx(xFraction: Float, yFraction: Float): Pair<Float, Float> =
+    (minX + travelX * xFraction.coerceIn(0f, 1f)) to
+      (minY + travelY * yFraction.coerceIn(0f, 1f))
+
+  fun pxToFraction(
+    xPx: Float,
+    yPx: Float,
+    fallbackXFraction: Float = 0f,
+    fallbackYFraction: Float = 0f,
+  ): Pair<Float, Float> {
+    val xf = if (travelX > 1e-3f) ((xPx - minX) / travelX).coerceIn(0f, 1f) else fallbackXFraction.coerceIn(0f, 1f)
+    val yf = if (travelY > 1e-3f) ((yPx - minY) / travelY).coerceIn(0f, 1f) else fallbackYFraction.coerceIn(0f, 1f)
+    return xf to yf
+  }
+}
+
+internal data class FloatingSessionLayoutPx(
+  val bounds: FloatingButtonBoundsPx,
+  val controlPx: Pair<Float, Float>,
+  val keyboardPx: Pair<Float, Float>,
+)
+
+internal fun computeFloatingButtonBoundsPx(
+  containerWidthPx: Float,
+  containerHeightPx: Float,
+  buttonSizePx: Float,
+  edgeMarginPx: Float,
+): FloatingButtonBoundsPx {
+  val availX = (containerWidthPx - buttonSizePx).coerceAtLeast(0f)
+  val availY = (containerHeightPx - buttonSizePx).coerceAtLeast(0f)
+  val minX = edgeMarginPx.coerceAtMost(availX * 0.5f)
+  val maxX = (availX - minX).coerceAtLeast(minX)
+  val minY = edgeMarginPx.coerceAtMost(availY * 0.5f)
+  val maxY = (availY - minY).coerceAtLeast(minY)
+  return FloatingButtonBoundsPx(minX = minX, maxX = maxX, minY = minY, maxY = maxY)
+}
+
+internal fun resolveFloatingIconOffsetPx(
+  containerWidthPx: Float,
+  containerHeightPx: Float,
+  buttonSizePx: Float,
+  edgeMarginPx: Float,
+  xFraction: Float,
+  yFraction: Float,
+): Pair<Float, Float> {
+  return computeFloatingButtonBoundsPx(
+    containerWidthPx = containerWidthPx,
+    containerHeightPx = containerHeightPx,
+    buttonSizePx = buttonSizePx,
+    edgeMarginPx = edgeMarginPx,
+  ).fractionToPx(xFraction, yFraction)
+}
+
+/**
+ * Resolves overlap between the anchor/dragged floating button and the yielding button.
+ * Keeps both inside [bounds] and maintains at least [minSeparationPx] center-to-center distance
+ * by sliding cleanly along any touched screen edge or corner.
+ */
+internal fun resolveFloatingButtonCollisionPx(
+  bounds: FloatingButtonBoundsPx,
+  primaryPx: Pair<Float, Float>,
+  secondaryPx: Pair<Float, Float>,
+  minSeparationPx: Float,
+): Pair<Pair<Float, Float>, Pair<Float, Float>> {
+  val (ax, ay) = bounds.clampPoint(primaryPx.first, primaryPx.second)
+  val (bx, by) = bounds.clampPoint(secondaryPx.first, secondaryPx.second)
+  if (minSeparationPx <= 0f) return (ax to ay) to (bx to by)
+
+  val dx = bx - ax
+  val dy = by - ay
+  val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+  if (dist >= minSeparationPx - 0.01f) {
+    return (ax to ay) to (bx to by)
+  }
+
+  val (ux, uy) = if (dist > 1e-3f) {
+    (dx / dist) to (dy / dist)
+  } else {
+    val downRoom = bounds.maxY - ay
+    val upRoom = ay - bounds.minY
+    val rightRoom = bounds.maxX - ax
+    val leftRoom = ax - bounds.minX
+    when {
+      downRoom >= minSeparationPx && downRoom >= upRoom -> 0f to 1f
+      upRoom >= minSeparationPx -> 0f to -1f
+      rightRoom >= minSeparationPx && rightRoom >= leftRoom -> 1f to 0f
+      leftRoom >= minSeparationPx -> -1f to 0f
+      maxOf(downRoom, upRoom) >= maxOf(rightRoom, leftRoom) ->
+        0f to (if (downRoom >= upRoom) 1f else -1f)
+      else -> (if (rightRoom >= leftRoom) 1f else -1f) to 0f
+    }
+  }
+
+  val rawPx = ax + ux * minSeparationPx
+  val rawPy = ay + uy * minSeparationPx
+  if (rawPx in bounds.minX..bounds.maxX && rawPy in bounds.minY..bounds.maxY) {
+    return (ax to ay) to (rawPx to rawPy)
+  }
+
+  val candidates = ArrayList<Pair<Float, Float>>(13)
+  candidates.add(bounds.clampPoint(rawPx, rawPy))
+
+  val rSq = minSeparationPx * minSeparationPx
+  for (ex in listOf(bounds.minX, bounds.maxX).distinct()) {
+    val remSq = rSq - (ex - ax) * (ex - ax)
+    if (remSq >= 0f) {
+      val remY = sqrt(remSq.toDouble()).toFloat()
+      if ((ay + remY) in bounds.minY..bounds.maxY) candidates.add(ex to (ay + remY))
+      if ((ay - remY) in bounds.minY..bounds.maxY) candidates.add(ex to (ay - remY))
+    }
+  }
+  for (ey in listOf(bounds.minY, bounds.maxY).distinct()) {
+    val remSq = rSq - (ey - ay) * (ey - ay)
+    if (remSq >= 0f) {
+      val remX = sqrt(remSq.toDouble()).toFloat()
+      if ((ax + remX) in bounds.minX..bounds.maxX) candidates.add((ax + remX) to ey)
+      if ((ax - remX) in bounds.minX..bounds.maxX) candidates.add((ax - remX) to ey)
+    }
+  }
+  candidates.add(bounds.minX to bounds.minY)
+  candidates.add(bounds.maxX to bounds.minY)
+  candidates.add(bounds.minX to bounds.maxY)
+  candidates.add(bounds.maxX to bounds.maxY)
+
+  val validCandidates = candidates.filter { (cx, cy) ->
+    hypot((cx - ax).toDouble(), (cy - ay).toDouble()).toFloat() >= minSeparationPx - 0.05f
+  }
+  if (validCandidates.isNotEmpty()) {
+    val best = validCandidates.minWith(
+      compareBy<Pair<Float, Float>>(
+        { (cx, cy) -> hypot((cx - rawPx).toDouble(), (cy - rawPy).toDouble()) },
+        { (cx, cy) -> hypot((cx - bx).toDouble(), (cy - by).toDouble()) },
+        { (cx, cy) ->
+          val edgeMargin = minOf(cx - bounds.minX, bounds.maxX - cx, cy - bounds.minY, bounds.maxY - cy)
+          -edgeMargin.toDouble()
+        },
+      ),
+    )
+    return (ax to ay) to best
+  }
+
+  val bestFallback = candidates.maxByOrNull { (cx, cy) ->
+    hypot((cx - ax).toDouble(), (cy - ay).toDouble())
+  } ?: (bx to by)
+  val fbDist = hypot((bestFallback.first - ax).toDouble(), (bestFallback.second - ay).toDouble()).toFloat()
+  if (fbDist < minSeparationPx - 0.05f) {
+    val sepDx = ax - bestFallback.first
+    val sepDy = ay - bestFallback.second
+    val sepLen = hypot(sepDx.toDouble(), sepDy.toDouble()).toFloat()
+    if (sepLen > 1e-3f) {
+      val shiftedPrimary = bounds.clampPoint(
+        bestFallback.first + (sepDx / sepLen) * minSeparationPx,
+        bestFallback.second + (sepDy / sepLen) * minSeparationPx,
+      )
+      return shiftedPrimary to bestFallback
+    }
+  }
+  return (ax to ay) to bestFallback
+}
+
+internal fun resolveFloatingSessionLayoutPx(
+  containerWidthPx: Float,
+  containerHeightPx: Float,
+  buttonSizePx: Float,
+  edgeMarginPx: Float,
+  minGapPx: Float,
+  controlXFraction: Float,
+  controlYFraction: Float,
+  keyboardXFraction: Float,
+  keyboardYFraction: Float,
+  keyboardVisible: Boolean,
+  anchorButton: FloatingSessionButton = FloatingSessionButton.CONTROL,
+): FloatingSessionLayoutPx {
+  val bounds = computeFloatingButtonBoundsPx(
+    containerWidthPx = containerWidthPx,
+    containerHeightPx = containerHeightPx,
+    buttonSizePx = buttonSizePx,
+    edgeMarginPx = edgeMarginPx,
+  )
+  val rawControl = bounds.fractionToPx(controlXFraction, controlYFraction)
+  val rawKeyboard = bounds.fractionToPx(keyboardXFraction, keyboardYFraction)
+  if (!keyboardVisible) {
+    return FloatingSessionLayoutPx(
+      bounds = bounds,
+      controlPx = rawControl,
+      keyboardPx = rawKeyboard,
+    )
+  }
+  val minSeparationPx = buttonSizePx + minGapPx.coerceAtLeast(0f)
+  return when (anchorButton) {
+    FloatingSessionButton.CONTROL -> {
+      val (resolvedControl, resolvedKeyboard) = resolveFloatingButtonCollisionPx(
+        bounds = bounds,
+        primaryPx = rawControl,
+        secondaryPx = rawKeyboard,
+        minSeparationPx = minSeparationPx,
+      )
+      FloatingSessionLayoutPx(
+        bounds = bounds,
+        controlPx = resolvedControl,
+        keyboardPx = resolvedKeyboard,
+      )
+    }
+
+    FloatingSessionButton.KEYBOARD -> {
+      val (resolvedKeyboard, resolvedControl) = resolveFloatingButtonCollisionPx(
+        bounds = bounds,
+        primaryPx = rawKeyboard,
+        secondaryPx = rawControl,
+        minSeparationPx = minSeparationPx,
+      )
+      FloatingSessionLayoutPx(
+        bounds = bounds,
+        controlPx = resolvedControl,
+        keyboardPx = resolvedKeyboard,
+      )
+    }
+  }
+}
+
+@Composable
+private fun DraggableSessionFloatingButtons(
+  isConnected: Boolean,
+  keyboardActive: Boolean,
+  viewOnly: Boolean,
+  overlayRegistry: OverlayBoundsRegistry,
+  onOpenPanel: () -> Unit,
+  onToggleKeyboard: () -> Unit,
+) {
+  val context = LocalContext.current
+  val uiPrefs = remember(context) {
+    context.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
+  }
+  val buttonBg = Color(0x943C3C44)
+  val baseBorder = Color(0x42FFFFFF)
+
+  var controlXFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat("floating_control_btn_x_fraction", 1.0f).coerceIn(0f, 1f))
+  }
+  var controlYFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat("floating_control_btn_y_fraction", 0.38f).coerceIn(0f, 1f))
+  }
+  var keyboardXFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat("floating_keyboard_btn_x_fraction", 1.0f).coerceIn(0f, 1f))
+  }
+  var keyboardYFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat("floating_keyboard_btn_y_fraction", 0.58f).coerceIn(0f, 1f))
+  }
+  var activeDragButton by remember { mutableStateOf<FloatingSessionButton?>(null) }
+  var anchorButton by remember { mutableStateOf(FloatingSessionButton.CONTROL) }
+
+  BoxWithConstraints(
+    modifier = Modifier
+      .fillMaxSize()
+      .safeDrawingPadding(),
+  ) {
+    val density = LocalDensity.current
+    val containerWidthPx = with(density) { maxWidth.toPx() }
+    val containerHeightPx = with(density) { maxHeight.toPx() }
+    val buttonSizeDp = 42.dp
+    val buttonSizePx = with(density) { buttonSizeDp.toPx() }
+    val edgeMarginPx = with(density) { 8.dp.toPx() }
+    val minGapPx = with(density) { 8.dp.toPx() }
+
+    val layout = resolveFloatingSessionLayoutPx(
+      containerWidthPx = containerWidthPx,
+      containerHeightPx = containerHeightPx,
+      buttonSizePx = buttonSizePx,
+      edgeMarginPx = edgeMarginPx,
+      minGapPx = minGapPx,
+      controlXFraction = controlXFraction,
+      controlYFraction = controlYFraction,
+      keyboardXFraction = keyboardXFraction,
+      keyboardYFraction = keyboardYFraction,
+      keyboardVisible = !viewOnly,
+      anchorButton = activeDragButton ?: anchorButton,
+    )
+
+    fun handleDragStart(button: FloatingSessionButton) {
+      activeDragButton = button
+      anchorButton = button
+    }
+
+    fun handleDragTo(button: FloatingSessionButton, targetXFraction: Float, targetYFraction: Float) {
+      val resolved = resolveFloatingSessionLayoutPx(
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        buttonSizePx = buttonSizePx,
+        edgeMarginPx = edgeMarginPx,
+        minGapPx = minGapPx,
+        controlXFraction = if (button == FloatingSessionButton.CONTROL) targetXFraction else controlXFraction,
+        controlYFraction = if (button == FloatingSessionButton.CONTROL) targetYFraction else controlYFraction,
+        keyboardXFraction = if (button == FloatingSessionButton.KEYBOARD) targetXFraction else keyboardXFraction,
+        keyboardYFraction = if (button == FloatingSessionButton.KEYBOARD) targetYFraction else keyboardYFraction,
+        keyboardVisible = !viewOnly,
+        anchorButton = button,
+      )
+      val (cXf, cYf) = resolved.bounds.pxToFraction(
+        resolved.controlPx.first,
+        resolved.controlPx.second,
+        controlXFraction,
+        controlYFraction,
+      )
+      val (kXf, kYf) = resolved.bounds.pxToFraction(
+        resolved.keyboardPx.first,
+        resolved.keyboardPx.second,
+        keyboardXFraction,
+        keyboardYFraction,
+      )
+      controlXFraction = cXf
+      controlYFraction = cYf
+      if (!viewOnly) {
+        keyboardXFraction = kXf
+        keyboardYFraction = kYf
+      }
+    }
+
+    fun handleDragEnd(button: FloatingSessionButton) {
+      if (activeDragButton == button) {
+        activeDragButton = null
+      }
+      val editor = uiPrefs.edit()
+        .putFloat("floating_control_btn_x_fraction", controlXFraction)
+        .putFloat("floating_control_btn_y_fraction", controlYFraction)
+      if (!viewOnly) {
+        editor
+          .putFloat("floating_keyboard_btn_x_fraction", keyboardXFraction)
+          .putFloat("floating_keyboard_btn_y_fraction", keyboardYFraction)
+      }
+      editor.apply()
+    }
+
+    val isAnyDragging = activeDragButton != null
+
+    DraggableFloatingIconButton(
+      buttonId = FloatingSessionButton.CONTROL,
+      bounds = layout.bounds,
+      targetLeftPx = layout.controlPx.first,
+      targetTopPx = layout.controlPx.second,
+      isAnyButtonDragging = isAnyDragging,
+      glyph = MinimalGlyph.CONTROL_PANEL,
+      overlayKey = "control_button",
+      overlayRegistry = overlayRegistry,
+      containerColor = buttonBg,
+      iconTint = if (isConnected) TextPrimary else StatusWarning,
+      borderColor = if (isConnected) baseBorder else StatusWarning.copy(alpha = 0.72f),
+      onDragStart = { handleDragStart(FloatingSessionButton.CONTROL) },
+      onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.CONTROL, xf, yf) },
+      onDragEnd = { handleDragEnd(FloatingSessionButton.CONTROL) },
+      onClick = onOpenPanel,
+    )
+
+    if (!viewOnly) {
+      DraggableFloatingIconButton(
+        buttonId = FloatingSessionButton.KEYBOARD,
+        bounds = layout.bounds,
+        targetLeftPx = layout.keyboardPx.first,
+        targetTopPx = layout.keyboardPx.second,
+        isAnyButtonDragging = isAnyDragging,
+        glyph = MinimalGlyph.KEYBOARD,
+        overlayKey = "keyboard_button",
+        overlayRegistry = overlayRegistry,
+        containerColor = buttonBg,
+        iconTint = if (keyboardActive) StatusSuccess else TextPrimary,
+        borderColor = if (keyboardActive) StatusSuccess.copy(alpha = 0.85f) else baseBorder,
+        onDragStart = { handleDragStart(FloatingSessionButton.KEYBOARD) },
+        onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.KEYBOARD, xf, yf) },
+        onDragEnd = { handleDragEnd(FloatingSessionButton.KEYBOARD) },
+        onClick = onToggleKeyboard,
+      )
+    }
+  }
+}
+
+@Composable
+private fun DraggableFloatingIconButton(
+  buttonId: FloatingSessionButton,
+  bounds: FloatingButtonBoundsPx,
+  targetLeftPx: Float,
+  targetTopPx: Float,
+  isAnyButtonDragging: Boolean,
+  glyph: MinimalGlyph,
+  overlayKey: String,
+  overlayRegistry: OverlayBoundsRegistry,
+  containerColor: Color,
+  iconTint: Color,
+  borderColor: Color,
+  onDragStart: () -> Unit,
+  onDragTo: (xFraction: Float, yFraction: Float) -> Unit,
+  onDragEnd: () -> Unit,
+  onClick: () -> Unit,
+) {
+  val touchSlop = LocalViewConfiguration.current.touchSlop
+  val targetOffset = IntOffset(targetLeftPx.roundToInt(), targetTopPx.roundToInt())
+  val animOffset = remember(buttonId) { Animatable(targetOffset, IntOffset.VectorConverter) }
+  LaunchedEffect(targetOffset, isAnyButtonDragging) {
+    if (isAnyButtonDragging) {
+      animOffset.snapTo(targetOffset)
+    } else if (animOffset.value != targetOffset) {
+      animOffset.animateTo(
+        targetValue = targetOffset,
+        animationSpec = spring(
+          dampingRatio = Spring.DampingRatioNoBouncy,
+          stiffness = Spring.StiffnessMediumLow,
+        ),
+      )
+    }
+  }
+  val placedOffset = if (isAnyButtonDragging) targetOffset else animOffset.value
+
+  val livePlacedLeftPx = rememberUpdatedState(placedOffset.x.toFloat())
+  val livePlacedTopPx = rememberUpdatedState(placedOffset.y.toFloat())
+  val liveBounds = rememberUpdatedState(bounds)
+  val liveOnDragStart = rememberUpdatedState(onDragStart)
+  val liveOnDragTo = rememberUpdatedState(onDragTo)
+  val liveOnDragEnd = rememberUpdatedState(onDragEnd)
+  val liveOnClick = rememberUpdatedState(onClick)
+
+  Surface(
+    modifier = Modifier
+      .offset { placedOffset }
+      .size(42.dp)
+      .registerBlockingOverlay(overlayRegistry, overlayKey)
+      .pointerInput(touchSlop, buttonId) {
+        while (currentCoroutineContext().isActive) {
+          var didDrag = false
+          var shouldTap = false
+          try {
+            awaitPointerEventScope {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              down.consume()
+              val startParentX = livePlacedLeftPx.value + down.position.x
+              val startParentY = livePlacedTopPx.value + down.position.y
+              var prevParentX = startParentX
+              var prevParentY = startParentY
+              var trackedLeftPx = livePlacedLeftPx.value
+              var trackedTopPx = livePlacedTopPx.value
+              var insideOnRelease = true
+
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                if (change == null) break
+                val parentX = livePlacedLeftPx.value + change.position.x
+                val parentY = livePlacedTopPx.value + change.position.y
+                if (!change.pressed) {
+                  insideOnRelease =
+                    change.position.x in -touchSlop..(size.width + touchSlop) &&
+                      change.position.y in -touchSlop..(size.height + touchSlop)
+                  change.consume()
+                  break
+                }
+                if (!didDrag && hypot((parentX - startParentX).toDouble(), (parentY - startParentY).toDouble()) > touchSlop) {
+                  didDrag = true
+                  liveOnDragStart.value()
+                }
+                if (didDrag) {
+                  val dx = parentX - prevParentX
+                  val dy = parentY - prevParentY
+                  if (dx != 0f || dy != 0f) {
+                    val b = liveBounds.value
+                    trackedLeftPx = (trackedLeftPx + dx).coerceIn(b.minX, b.maxX)
+                    trackedTopPx = (trackedTopPx + dy).coerceIn(b.minY, b.maxY)
+                    val (xf, yf) = b.pxToFraction(trackedLeftPx, trackedTopPx)
+                    liveOnDragTo.value(xf, yf)
+                  }
+                  change.consume()
+                }
+                prevParentX = parentX
+                prevParentY = parentY
+              }
+
+              shouldTap = !didDrag && insideOnRelease
+            }
+          } finally {
+            if (didDrag) {
+              liveOnDragEnd.value()
+            }
+          }
+
+          if (!didDrag && shouldTap) {
+            liveOnClick.value()
+          }
+        }
+      },
+    shape = CircleShape,
+    color = containerColor,
+    border = BorderStroke(1.dp, borderColor),
+    shadowElevation = 4.dp,
+  ) {
+    Box(
+      modifier = Modifier.fillMaxSize(),
+      contentAlignment = Alignment.Center,
+    ) {
+      MinimalVectorIcon(
+        glyph = glyph,
+        tint = iconTint,
+        modifier = Modifier.size(21.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun SoftKeyboardAccessoryBar(
+  modifier: Modifier = Modifier,
+  stickyModifiers: SoftKeyboardStickyModifiers,
+  composingPreview: String,
+  customShortcuts: List<CustomShortcutItem>,
+  canPanUp: Boolean,
+  canPanDown: Boolean,
+  onManualPanUp: () -> Unit,
+  onManualPanDown: () -> Unit,
+  onUpdateStickyModifiers: (SoftKeyboardStickyModifiers) -> Unit,
+  onDispatchKey: (RdpScancode) -> Unit,
+  onDispatchCustomShortcut: (CustomShortcutItem) -> Unit,
+  onOpenShortcutEditor: () -> Unit,
+  onSyncClipboard: () -> Unit,
+  onDismissKeyboard: () -> Unit,
+) {
+  Surface(
+    modifier = modifier.fillMaxWidth(),
+    color = Color(0xF5111116),
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 8.dp, vertical = 5.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier
+          .weight(1f)
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (composingPreview.isNotBlank()) {
+          MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
+        }
+        ImeBarChip(
+          label = "Ctrl",
+          selected = stickyModifiers.ctrl,
+          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleCtrl()) },
+        )
+        ImeBarChip(
+          label = "Alt",
+          selected = stickyModifiers.alt,
+          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleAlt()) },
+        )
+        ImeBarChip(
+          label = "Win",
+          selected = stickyModifiers.win,
+          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleWin()) },
+        )
+        ImeBarChip(
+          label = "Shift",
+          selected = stickyModifiers.shift,
+          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleShift()) },
+        )
+        Box(
+          modifier = Modifier
+            .width(1.dp)
+            .height(16.dp)
+            .background(HairlineBorder),
+        )
+        customShortcuts.forEach { item ->
+          ImeBarChip(
+            label = item.label,
+            selected = false,
+            onClick = { onDispatchCustomShortcut(item) },
+          )
+        }
+        ImeBarChip(
+          label = "+ 定制",
+          selected = false,
+          textColor = StatusSuccess,
+          borderColor = StatusSuccess.copy(alpha = 0.5f),
+          onClick = onOpenShortcutEditor,
+        )
+        Box(
+          modifier = Modifier
+            .width(1.dp)
+            .height(16.dp)
+            .background(HairlineBorder),
+        )
+        val quickKeys = remember {
+          listOf(
+            "Esc" to KeyEvent.KEYCODE_ESCAPE,
+            "Tab" to KeyEvent.KEYCODE_TAB,
+            "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
+            "←" to KeyEvent.KEYCODE_DPAD_LEFT,
+            "↑" to KeyEvent.KEYCODE_DPAD_UP,
+            "↓" to KeyEvent.KEYCODE_DPAD_DOWN,
+            "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
+            "Enter" to KeyEvent.KEYCODE_ENTER,
+          )
+        }
+        quickKeys.forEach { (label, keyCode) ->
+          ImeBarChip(
+            label = label,
+            selected = false,
+            onClick = {
+              WindowsScancodeMap.fromAndroidKeyCode(keyCode)?.let(onDispatchKey)
+            },
+          )
+        }
+        ImeBarChip(
+          label = "发送剪贴板",
+          selected = false,
+          onClick = onSyncClipboard,
+        )
+      }
+      Spacer(modifier = Modifier.width(6.dp))
+      Box(
+        modifier = Modifier
+          .width(1.dp)
+          .height(16.dp)
+          .background(HairlineBorder),
+      )
+      Spacer(modifier = Modifier.width(6.dp))
+      ImeBarChip(
+        label = "画面▲",
+        selected = false,
+        enabled = canPanUp,
+        textColor = if (canPanUp) TextPrimary else TextMuted,
+        borderColor = if (canPanUp) BorderStrong else HairlineBorder,
+        onClick = onManualPanUp,
+      )
+      Spacer(modifier = Modifier.width(4.dp))
+      ImeBarChip(
+        label = "画面▼",
+        selected = false,
+        enabled = canPanDown,
+        textColor = if (canPanDown) TextPrimary else TextMuted,
+        borderColor = if (canPanDown) BorderStrong else HairlineBorder,
+        onClick = onManualPanDown,
+      )
+      Spacer(modifier = Modifier.width(6.dp))
+      ImeBarChip(
+        label = "收起",
+        selected = false,
+        textColor = StatusWarning,
+        borderColor = StatusWarning.copy(alpha = 0.55f),
+        onClick = onDismissKeyboard,
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CustomShortcutEditorDialog(
+  selectedItems: List<CustomShortcutItem>,
+  onUpdateSelected: (List<CustomShortcutItem>) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var customInput by remember { mutableStateOf("") }
+  val selectedIds = remember(selectedItems) { selectedItems.map { it.id }.toSet() }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      modifier = Modifier
+        .fillMaxWidth(0.92f)
+        .widthIn(max = 560.dp)
+        .heightIn(max = 540.dp),
+      shape = RoundedCornerShape(16.dp),
+      color = SurfaceBase,
+      border = BorderStroke(1.dp, BorderStrong),
+    ) {
+      Column(
+        modifier = Modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "自定义键盘快捷栏",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+          )
+          MinimalChip(
+            label = "完成",
+            selected = true,
+            onClick = onDismiss,
+          )
+        }
+
+        Column(
+          modifier = Modifier
+            .weight(1f, fill = false)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            MinimalSectionTitle(text = "当前栏位（点击移除）")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Text(
+                text = "恢复默认",
+                style = MaterialTheme.typography.labelSmall,
+                color = StatusSuccess,
+                modifier = Modifier
+                  .clickable { onUpdateSelected(CustomShortcutCatalog.defaultShortcuts()) }
+                  .padding(horizontal = 4.dp, vertical = 2.dp),
+              )
+              if (selectedItems.isNotEmpty()) {
+                Text(
+                  text = "清空",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = StatusWarning,
+                  modifier = Modifier
+                    .clickable { onUpdateSelected(emptyList()) }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+              }
+            }
+          }
+
+          if (selectedItems.isEmpty()) {
+            Text(
+              text = "当前未选快捷键，可在下方点选或输入自定义符号。",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextMuted,
+            )
+          } else {
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              selectedItems.forEach { item ->
+                ImeBarChip(
+                  label = "${item.label} ×",
+                  selected = true,
+                  onClick = {
+                    onUpdateSelected(CustomShortcutCatalog.removeItem(selectedItems, item.id))
+                  },
+                )
+              }
+            }
+          }
+
+          HorizontalDivider(color = HairlineBorder)
+
+          MinimalSectionTitle(text = "自定义符号或短语")
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            MinimalCompactTextField(
+              value = customInput,
+              onValueChange = { customInput = it },
+              placeholder = "如 -、/、~/、--help",
+              fontFamily = FontFamily.Monospace,
+              modifier = Modifier.weight(1f),
+            )
+            Button(
+              onClick = {
+                val created = CustomShortcutCatalog.createCustomTextItem(customInput)
+                if (created != null) {
+                  val next = if (selectedIds.contains(created.id)) {
+                    selectedItems
+                  } else {
+                    selectedItems + created
+                  }
+                  onUpdateSelected(next)
+                  customInput = ""
+                }
+              },
+              enabled = customInput.isNotEmpty(),
+              modifier = Modifier.height(34.dp),
+              shape = RoundedCornerShape(8.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = AccentWhite,
+                contentColor = AccentOnWhite,
+              ),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            ) {
+              Text(
+                text = "添加",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+          }
+
+          CustomShortcutCatalog.presetGroups.forEach { group ->
+            MinimalSectionTitle(text = group.title)
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              group.items.forEach { preset ->
+                val isSelected = selectedIds.contains(preset.id)
+                ImeBarChip(
+                  label = preset.label,
+                  selected = isSelected,
+                  onClick = {
+                    onUpdateSelected(CustomShortcutCatalog.toggleItem(selectedItems, preset))
+                  },
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ImeBarChip(
+  label: String,
+  selected: Boolean,
+  enabled: Boolean = true,
+  textColor: Color = TextPrimary,
+  borderColor: Color = BorderStrong,
+  onClick: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier
+      .height(28.dp)
+      .clickable(enabled = enabled, onClick = onClick),
+    shape = RoundedCornerShape(7.dp),
+    color = if (selected) StatusSuccess.copy(alpha = 0.2f) else SurfaceElevated,
+    border = BorderStroke(
+      1.dp,
+      if (selected) StatusSuccess.copy(alpha = 0.7f) else borderColor,
+    ),
+  ) {
+    Box(
+      modifier = Modifier.padding(horizontal = 9.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        color = if (selected) StatusSuccess else textColor,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+  }
+}
+
+@Composable
+private fun SessionStatusModalCard(
+  modifier: Modifier = Modifier,
+  overlayKey: String,
+  overlayRegistry: OverlayBoundsRegistry,
+  badgeText: String,
+  accentColor: Color,
+  title: String,
+  subtitle: String,
+  waitSeconds: Int?,
+  dismissLabel: String,
+  dismissDanger: Boolean,
+  onDismiss: () -> Unit,
+  secondaryLabel: String? = null,
+  onSecondary: (() -> Unit)? = null,
+  primaryLabel: String,
+  onPrimary: () -> Unit,
+) {
+  Surface(
+    modifier = modifier
+      .padding(horizontal = 16.dp)
+      .widthIn(max = 380.dp)
+      .registerBlockingOverlay(overlayRegistry, overlayKey),
+    shape = RoundedCornerShape(16.dp),
+    color = SurfaceBase.copy(alpha = 0.96f),
+    border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.72f)),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(20.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = accentColor.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          StatusDot(color = accentColor)
+          Text(
+            text = badgeText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = accentColor,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = TextPrimary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+
+      if (subtitle.isNotBlank()) {
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+
+      if (waitSeconds != null) {
+        val sec = waitSeconds.coerceAtLeast(0)
+        val waitTimeStr = String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60)
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = SurfaceElevated,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(14.dp),
+              color = accentColor,
+              trackColor = BorderStrong,
+              strokeWidth = 2.dp,
+            )
+            Text(
+              text = "已等待 $waitTimeStr",
+              style = MaterialTheme.typography.bodySmall,
+              fontFamily = FontFamily.Monospace,
+              color = TextPrimary,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Spacer(modifier = Modifier.weight(1f))
+        OutlinedButton(
+          onClick = onDismiss,
+          shape = RoundedCornerShape(9.dp),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+          modifier = Modifier.height(36.dp),
+          colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (dismissDanger) StatusDanger.copy(alpha = 0.12f) else Color.Transparent,
+            contentColor = if (dismissDanger) StatusDanger else TextPrimary,
+          ),
+          border = BorderStroke(
+            1.dp,
+            if (dismissDanger) StatusDanger.copy(alpha = 0.48f) else BorderStrong,
+          ),
+        ) {
+          Text(dismissLabel, maxLines = 1, softWrap = false)
+        }
+
+        if (!secondaryLabel.isNullOrBlank() && onSecondary != null) {
+          OutlinedButton(
+            onClick = onSecondary,
+            shape = RoundedCornerShape(9.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            modifier = Modifier.height(36.dp),
+            border = BorderStroke(1.dp, BorderStrong),
+          ) {
+            Text(secondaryLabel, color = TextPrimary, maxLines = 1, softWrap = false)
+          }
+        }
+
+        Button(
+          onClick = onPrimary,
+          shape = RoundedCornerShape(9.dp),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+          modifier = Modifier.height(36.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+        ) {
+          Text(primaryLabel, maxLines = 1, softWrap = false)
+        }
+      }
+    }
+  }
+}
+
+internal class OverlayBoundsRegistry {
+  data class WindowBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+  )
+
+  private val rects = java.util.concurrent.ConcurrentHashMap<String, WindowBox>()
+
+  fun update(key: String, left: Float, top: Float, right: Float, bottom: Float) {
+    rects[key] = WindowBox(left, top, right, bottom)
+  }
+
+  fun remove(key: String) {
+    rects.remove(key)
+  }
+
+  fun contains(windowX: Float, windowY: Float, marginPx: Float = 0f): Boolean {
+    for (box in rects.values) {
+      if (
+        windowX >= box.left - marginPx &&
+        windowX <= box.right + marginPx &&
+        windowY >= box.top - marginPx &&
+        windowY <= box.bottom + marginPx
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+}
+
+@Composable
+internal fun Modifier.registerBlockingOverlay(
+  registry: OverlayBoundsRegistry,
+  key: String,
+): Modifier {
+  DisposableEffect(registry, key) {
+    onDispose { registry.remove(key) }
+  }
+  return this.onGloballyPositioned { coords ->
+    if (coords.isAttached) {
+      val bounds = coords.boundsInWindow()
+      registry.update(key, bounds.left, bounds.top, bounds.right, bounds.bottom)
+    } else {
+      registry.remove(key)
+    }
+  }
+}

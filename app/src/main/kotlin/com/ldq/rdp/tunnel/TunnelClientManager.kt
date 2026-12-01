@@ -1,0 +1,1170 @@
+package com.ldq.rdp.tunnel
+
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.RelayServerEntry
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.model.formatRelayAddrWithDefaultPort
+import com.ldq.rdp.model.normalizeRelayServerEntries
+import java.util.Base64
+
+data class RouteQualitySnapshot(
+  val kind: String = "",
+  val label: String = "",
+  val addr: String = "",
+  val reachable: Boolean = false,
+  val relayDisabled: Boolean = false,
+  val rttMs: Double = 0.0,
+  val jitterMs: Double = 0.0,
+  val lossPct: Double = 0.0,
+  val score: Double = 0.0,
+  val nodeName: String = "",
+)
+
+data class RouteSwitchTarget(
+  val route: String,
+  val addr: String = "",
+)
+
+data class TunnelEndpointConfig(
+  val serverHost: String,
+  val relayServers: List<RelayServerEntry> = emptyList(),
+  val serverPort: Int,
+  val room: String,
+  val token: String,
+  val serverToken: String = "",
+  val mode: String,
+  val allowRelayFallback: Boolean,
+  val autoSwitchRelay: Boolean = true,
+  val punchTimeoutMs: Int = 2800,
+  val dialTimeoutMs: Int = 0,
+  val maxTotalTimeoutMs: Int = 0,
+  val skipUnreachableRelays: Boolean = false,
+  val identityDir: String = "",
+  val peerFingerprint: String = "",
+  val preferredRoute: String = "",
+  val preferredAddr: String = "",
+)
+
+data class PairHostResult(
+  val hostName: String,
+  val hostFingerprint: String,
+  val localFingerprint: String,
+  val serverHost: String,
+  val serverPort: Int,
+  val room: String,
+  val token: String,
+  val serverToken: String = "",
+  val targetPort: Int = 3389,
+  val streamPort: Int = 34882,
+  val serverAddrs: List<String> = emptyList(),
+  val relayServers: List<RelayServerEntry> = emptyList(),
+  val wallpaperBase64: String = "",
+  val wallpaperHash: String = "",
+)
+
+data class HostProbeStatus(
+  val profileId: String,
+  val online: Boolean = false,
+  val probed: Boolean = false,
+  val latencyMs: Long = 0L,
+  val hostLastSeenMs: Long = 0L,
+  val hostName: String = "",
+  val wallpaperHash: String = "",
+  val peerFingerprint: String = "",
+  val error: String = "",
+)
+
+data class WallpaperFetchResult(
+  val unchanged: Boolean = false,
+  val hash: String = "",
+  val jpegBytes: ByteArray = ByteArray(0),
+)
+
+data class TunnelStartResult(
+  val handle: Long,
+  val localPort: Int,
+  val localStreamPort: Int = 0,
+  val mode: String,
+  val modeLabel: String,
+  val remoteAddr: String,
+  val observedPublic: String,
+  val peerPublic: String,
+  val localFingerprint: String = "",
+  val peerFingerprint: String = "",
+  val activeRoute: String = "",
+  val activeAddr: String = "",
+  val activeFamily: String = "",
+  val serverAddrs: List<String> = emptyList(),
+  val relayServers: List<RelayServerEntry> = emptyList(),
+  val relayDisabled: Boolean = false,
+)
+
+data class TunnelStatusSnapshot(
+  val connected: Boolean = false,
+  val mode: String = "",
+  val modeLabel: String = "",
+  val localPort: Int = 0,
+  val localStreamPort: Int = 0,
+  val remoteAddr: String = "",
+  val observedPublic: String = "",
+  val peerPublic: String = "",
+  val localFingerprint: String = "",
+  val peerFingerprint: String = "",
+  val rttMs: Double = -1.0,
+  val minRttMs: Double = -1.0,
+  val jitterMs: Double = -1.0,
+  val lossPercent: Double = 0.0,
+  val hostLossPercent: Double = 0.0,
+  val hostCwndKB: Int = 0,
+  val hostCapKbps: Long = 0L,
+  val suggestRelay: Boolean = false,
+  val bytesSent: Long = 0L,
+  val bytesReceived: Long = 0L,
+  val error: String = "",
+  val activeRoute: String = "",
+  val activeAddr: String = "",
+  val activeFamily: String = "",
+  val serverAddrs: List<String> = emptyList(),
+  val relayServers: List<RelayServerEntry> = emptyList(),
+  val suggestSwitch: Boolean = false,
+  val recommendedRoute: String = "",
+  val recommendedAddr: String = "",
+  val switchReason: String = "",
+  val candidateStats: List<RouteQualitySnapshot> = emptyList(),
+  val debugNetemPreset: String = "",
+  val relayDisabled: Boolean = false,
+  val hostUpdating: Boolean = false,
+  val hostUpdatingReason: String = "",
+)
+
+data class ExtendInvitePayload(
+  val profileId: String,
+  val room: String,
+  val hostName: String,
+  val hostFingerprint: String,
+  val sessionId: String,
+  val width: Int,
+  val height: Int,
+  val fps: Int,
+  val bitrateMbps: Int,
+  val scalePercent: Int,
+  val orientation: String,
+  val placement: String,
+  val adaptiveCutout: Boolean,
+  val nativeMode: Boolean,
+  val transport: String,
+  val preferredRoute: String,
+  val preferredAddr: String,
+  val receivedAtMs: Long,
+)
+
+interface TunnelBridge {
+  fun isAvailable(): Boolean
+  fun getLoadError(): String?
+  fun getLocalFingerprintJson(identityDir: String): String
+  fun pairHostJson(requestJson: String): String = """{"ok":false,"error":"bridge does not support pairing"}"""
+  fun probeHostsJson(requestJson: String): String = """{"ok":false,"error":"bridge does not support host probing"}"""
+  fun fetchWallpaperJson(requestJson: String): String = """{"ok":false,"error":"bridge does not support wallpaper fetch"}"""
+  fun fetchSessionWallpaperJson(handle: Long, knownHash: String): String =
+    """{"ok":false,"error":"bridge does not support wallpaper fetch"}"""
+  fun startJson(configJson: String): String
+  fun getStatusJson(handle: Long): String
+  fun setAutoSwitchRelay(handle: Long, enabled: Boolean) = Unit
+  fun setDebugNetemJson(handle: Long, spec: String): String =
+    """{"ok":false,"error":"bridge does not support netem debug"}"""
+  fun stop(handle: Long)
+  fun startExtendStandbyJson(cfgJson: String): String =
+    """{"ok":false,"error":"bridge does not support extend standby"}"""
+  fun pollExtendInviteJson(handle: Long, timeoutMs: Int): String =
+    """{"ok":false,"error":"bridge does not support extend standby"}"""
+  fun stopExtendStandby(handle: Long) = Unit
+}
+
+object JniTunnelBridge : TunnelBridge {
+  override fun isAvailable(): Boolean = NativeTunnel.isAvailable()
+  override fun getLoadError(): String? = NativeTunnel.getLoadError()
+  override fun getLocalFingerprintJson(identityDir: String): String =
+    NativeTunnel.nativeGetLocalFingerprintJson(identityDir)
+  override fun pairHostJson(requestJson: String): String =
+    NativeTunnel.nativePairHostJson(requestJson)
+  override fun probeHostsJson(requestJson: String): String =
+    NativeTunnel.nativeProbeHostsJson(requestJson)
+  override fun fetchWallpaperJson(requestJson: String): String =
+    NativeTunnel.nativeFetchWallpaperJson(requestJson)
+  override fun fetchSessionWallpaperJson(handle: Long, knownHash: String): String =
+    NativeTunnel.nativeFetchSessionWallpaperJson(handle, knownHash)
+  override fun startJson(configJson: String): String = NativeTunnel.nativeStartJson(configJson)
+  override fun getStatusJson(handle: Long): String = NativeTunnel.nativeGetStatusJson(handle)
+  override fun setAutoSwitchRelay(handle: Long, enabled: Boolean) =
+    NativeTunnel.nativeSetAutoSwitchRelay(handle, enabled)
+  override fun setDebugNetemJson(handle: Long, spec: String): String =
+    NativeTunnel.nativeSetDebugNetemJson(handle, spec)
+  override fun stop(handle: Long) = NativeTunnel.nativeStop(handle)
+  override fun startExtendStandbyJson(cfgJson: String): String =
+    NativeTunnel.nativeStartExtendStandbyJson(cfgJson)
+  override fun pollExtendInviteJson(handle: Long, timeoutMs: Int): String =
+    NativeTunnel.nativePollExtendInviteJson(handle, timeoutMs)
+  override fun stopExtendStandby(handle: Long) = NativeTunnel.nativeStopExtendStandby(handle)
+}
+
+class TunnelClientManager(
+  private val bridge: TunnelBridge = JniTunnelBridge,
+) {
+  fun getLocalFingerprint(identityDir: String): Result<String> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(IllegalStateException(bridge.getLoadError() ?: "libldqtunnel.so 未加载"))
+    }
+    return parseFingerprintResponse(bridge.getLocalFingerprintJson(identityDir))
+  }
+
+  fun pairHost(
+    identityDir: String,
+    deviceName: String,
+    qrUri: String = "",
+    pinCode: String = "",
+    serverHost: String = "",
+    serverPort: Int = 34880,
+    timeoutMs: Int = 18000,
+  ): Result<PairHostResult> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val reqJson = buildPairRequestJson(
+      identityDir = identityDir,
+      deviceName = deviceName,
+      qrUri = qrUri,
+      pinCode = pinCode,
+      serverHost = serverHost,
+      serverPort = serverPort,
+      timeoutMs = timeoutMs,
+    )
+    return parsePairResponse(bridge.pairHostJson(reqJson))
+  }
+
+  fun start(
+    profile: ConnectionProfile,
+    identityDir: String = "",
+    preferredRoute: String = "",
+    preferredAddr: String = "",
+    punchTimeoutMs: Int = 0,
+    dialTimeoutMs: Int = 0,
+    maxTotalTimeoutMs: Int = 0,
+    skipUnreachableRelays: Boolean = false,
+  ): Result<TunnelStartResult> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    var endpoint = resolveEndpointConfig(profile, identityDir, preferredRoute, preferredAddr)
+    if (punchTimeoutMs > 0 || dialTimeoutMs > 0 || maxTotalTimeoutMs > 0 || skipUnreachableRelays) {
+      endpoint = endpoint.copy(
+        punchTimeoutMs = if (punchTimeoutMs > 0) punchTimeoutMs else endpoint.punchTimeoutMs,
+        dialTimeoutMs = dialTimeoutMs,
+        maxTotalTimeoutMs = maxTotalTimeoutMs,
+        skipUnreachableRelays = skipUnreachableRelays,
+      )
+    }
+    if (endpoint.serverHost.isBlank() && endpoint.relayServers.isEmpty() && (endpoint.mode.equals("relay", ignoreCase = true) || endpoint.token.isBlank())) {
+      return Result.failure(IllegalStateException("请先在主机配置中填写中转服务器 IP 或完成局域网配对"))
+    }
+    val rawResp = bridge.startJson(buildStartConfigJson(endpoint))
+    return parseStartResponse(rawResp)
+  }
+
+  fun getStatus(handle: Long): TunnelStatusSnapshot? {
+    if (handle <= 0L || !bridge.isAvailable()) return null
+    val raw = bridge.getStatusJson(handle)
+    return parseStatusJson(raw)
+  }
+
+  fun setAutoSwitchRelay(handle: Long, enabled: Boolean) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.setAutoSwitchRelay(handle, enabled)
+    }
+  }
+
+  fun setDebugNetem(handle: Long, spec: String): Result<String> {
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("当前隧道未连接"))
+    }
+    return runCatching {
+      val map = parseFlatJsonObject(bridge.setDebugNetemJson(handle, spec))
+      if (map["ok"] != "true") {
+        throw IllegalStateException(map["error"]?.takeIf { it.isNotBlank() } ?: "设置弱网模拟失败")
+      }
+      map["preset"]?.takeIf { it.isNotBlank() } ?: "off"
+    }
+  }
+
+  fun stop(handle: Long) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.stop(handle)
+    }
+  }
+
+  fun startExtendStandby(
+    identityDir: String,
+    deviceName: String,
+    screenWidth: Int,
+    screenHeight: Int,
+    profiles: List<ConnectionProfile>,
+  ): Result<Long> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(IllegalStateException(bridge.getLoadError() ?: "libldqtunnel.so 未加载"))
+    }
+    val targets = profiles.mapNotNull { profile ->
+      val endpoint = resolveEndpointConfig(profile, identityDir)
+      if (endpoint.room.isBlank() || endpoint.token.isBlank()) {
+        null
+      } else {
+        profile to endpoint
+      }
+    }
+    if (targets.isEmpty()) {
+      return Result.failure(IllegalStateException("没有可用于副屏待机的已配对主机"))
+    }
+    val cfgJson = buildString {
+      append('{')
+      append("\"identityDir\":").append(quoteJson(identityDir)).append(',')
+      append("\"deviceName\":").append(quoteJson(deviceName)).append(',')
+      append("\"screenWidth\":").append(screenWidth.coerceIn(480, 3840)).append(',')
+      append("\"screenHeight\":").append(screenHeight.coerceIn(480, 3840)).append(',')
+      append("\"hosts\":[")
+      targets.forEachIndexed { idx, (profile, ep) ->
+        if (idx > 0) append(',')
+        append('{')
+        append("\"profileId\":").append(quoteJson(profile.id)).append(',')
+        append("\"room\":").append(quoteJson(ep.room)).append(',')
+        append("\"token\":").append(quoteJson(ep.token)).append(',')
+        if (ep.serverToken.isNotBlank()) {
+          append("\"serverToken\":").append(quoteJson(ep.serverToken)).append(',')
+        }
+        if (ep.relayServers.isNotEmpty()) {
+          append("\"relayServers\":")
+          appendRelayServersArrayJson(this, ep.relayServers)
+          append(',')
+        }
+        if (ep.serverHost.isNotBlank()) {
+          val srv = if (ep.serverHost.contains(',') || ep.serverHost.contains(':')) {
+            ep.serverHost
+          } else {
+            "${ep.serverHost}:${ep.serverPort}"
+          }
+          append("\"serverAddr\":").append(quoteJson(srv)).append(',')
+        }
+        append("\"hostFingerprint\":").append(quoteJson(ep.peerFingerprint)).append(',')
+        append("\"hostName\":").append(quoteJson(profile.name.ifBlank { ep.room }))
+        append('}')
+      }
+      append(']')
+      append('}')
+    }
+    return runCatching {
+      val map = parseFlatJsonObject(bridge.startExtendStandbyJson(cfgJson))
+      if (map["ok"] != "true") {
+        throw IllegalStateException(map["error"]?.takeIf { it.isNotBlank() } ?: "启动无线副屏待机失败")
+      }
+      map["handle"]?.toLongOrNull()?.takeIf { it > 0L }
+        ?: throw IllegalStateException("无效的副屏待机句柄")
+    }
+  }
+
+  fun pollExtendInvite(handle: Long, timeoutMs: Int = 1500): Result<ExtendInvitePayload?> {
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("副屏待机未启动"))
+    }
+    return runCatching {
+      val root = parseJsonObject(bridge.pollExtendInviteJson(handle, timeoutMs.coerceIn(50, 5000)))
+      if (root["ok"]?.toString() != "true") {
+        throw IllegalStateException(root["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "副屏待机状态异常")
+      }
+      if (root["hasInvite"]?.toString() != "true") {
+        return@runCatching null
+      }
+      @Suppress("UNCHECKED_CAST")
+      val inv = root["invite"] as? Map<String, Any?> ?: return@runCatching null
+      @Suppress("UNCHECKED_CAST")
+      val opts = inv["options"] as? Map<String, Any?>
+      ExtendInvitePayload(
+        profileId = inv["profileId"]?.toString().orEmpty(),
+        room = inv["room"]?.toString().orEmpty(),
+        hostName = inv["hostName"]?.toString().orEmpty(),
+        hostFingerprint = inv["hostFingerprint"]?.toString().orEmpty(),
+        sessionId = inv["sessionId"]?.toString().orEmpty(),
+        width = opts?.get("width")?.toString()?.toIntOrNull() ?: 1920,
+        height = opts?.get("height")?.toString()?.toIntOrNull() ?: 1080,
+        fps = opts?.get("fps")?.toString()?.toIntOrNull() ?: 60,
+        bitrateMbps = opts?.get("bitrateMbps")?.toString()?.toIntOrNull() ?: 14,
+        scalePercent = opts?.get("scalePercent")?.toString()?.toIntOrNull() ?: 125,
+        orientation = opts?.get("orientation")?.toString().orEmpty().ifBlank { "landscape" },
+        placement = opts?.get("placement")?.toString().orEmpty().ifBlank { "right" },
+        adaptiveCutout = opts?.get("adaptiveCutout")?.toString() == "true",
+        nativeMode = opts?.get("nativeMode")?.toString() != "false",
+        transport = inv["transport"]?.toString().orEmpty().ifBlank { "lan" },
+        preferredRoute = inv["preferredRoute"]?.toString().orEmpty(),
+        preferredAddr = inv["preferredAddr"]?.toString().orEmpty(),
+        receivedAtMs = inv["receivedAtMs"]?.toString()?.toLongOrNull() ?: System.currentTimeMillis(),
+      )
+    }
+  }
+
+  fun stopExtendStandby(handle: Long) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.stopExtendStandby(handle)
+    }
+  }
+
+  fun probeHosts(
+    profiles: List<ConnectionProfile>,
+    identityDir: String,
+    timeoutMs: Int = 1600,
+  ): Result<Map<String, HostProbeStatus>> {
+    if (profiles.isEmpty()) return Result.success(emptyMap())
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val reqJson = buildProbeHostsJson(profiles, identityDir, timeoutMs)
+    return parseProbeResponse(bridge.probeHostsJson(reqJson))
+  }
+
+  fun fetchWallpaper(
+    profile: ConnectionProfile,
+    identityDir: String,
+    knownHash: String = profile.wallpaperHash,
+    timeoutMs: Int = 9000,
+  ): Result<WallpaperFetchResult> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val endpoint = resolveEndpointConfig(profile, identityDir)
+    if (endpoint.serverHost.isBlank() && endpoint.relayServers.isEmpty() && (endpoint.mode.equals("relay", ignoreCase = true) || endpoint.token.isBlank())) {
+      return Result.failure(IllegalStateException("未配置中转服务器地址"))
+    }
+    val reqJson = buildFetchWallpaperJson(endpoint, knownHash, timeoutMs)
+    return parseWallpaperResponse(bridge.fetchWallpaperJson(reqJson))
+  }
+
+  fun fetchSessionWallpaper(
+    handle: Long,
+    knownHash: String = "",
+  ): Result<WallpaperFetchResult> {
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("当前会话句柄无效"))
+    }
+    return parseWallpaperResponse(bridge.fetchSessionWallpaperJson(handle, knownHash))
+  }
+
+  companion object {
+    fun shortFingerprint(fp: String): String {
+      val clean = fp.filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }.uppercase()
+      return if (clean.length <= 12) clean else "${clean.take(6)}...${clean.takeLast(6)}"
+    }
+
+    fun canonicalizeRelaySpec(raw: String, defaultPort: Int = 34880): String {
+      val port = defaultPort.coerceIn(1, 65535)
+      val trimmed = raw.trim()
+      if (trimmed.isBlank()) return ""
+      if (trimmed.startsWith("[")) {
+        val closeIdx = trimmed.indexOf(']')
+        if (closeIdx > 0) {
+          val hostPart = trimmed.substring(1, closeIdx)
+          val rest = trimmed.substring(closeIdx + 1)
+          val parsedPort = rest.removePrefix(":").toIntOrNull()?.takeIf { it in 1..65535 } ?: port
+          return "[$hostPart]:$parsedPort"
+        }
+      }
+      val firstColon = trimmed.indexOf(':')
+      val lastColon = trimmed.lastIndexOf(':')
+      if (firstColon >= 0 && firstColon == lastColon) {
+        val hostPart = trimmed.substring(0, firstColon).trim()
+        val parsedPort = trimmed.substring(firstColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: port
+        return if (hostPart.isBlank()) "" else "$hostPart:$parsedPort"
+      }
+      if (firstColon >= 0) {
+        return "[$trimmed]:$port"
+      }
+      return "$trimmed:$port"
+    }
+
+    fun appendRelayServersArrayJson(sb: StringBuilder, entries: List<RelayServerEntry>) {
+      val clean = normalizeRelayServerEntries(entries)
+      sb.append('[')
+      clean.forEachIndexed { idx, entry ->
+        if (idx > 0) sb.append(',')
+        sb.append("{\"addr\":").append(quoteJson(entry.addr))
+        sb.append(",\"token\":").append(quoteJson(entry.token))
+        if (entry.name.isNotBlank()) {
+          sb.append(",\"name\":").append(quoteJson(entry.name))
+        }
+        sb.append('}')
+      }
+      sb.append(']')
+    }
+
+    fun parseRelayServerEntries(raw: Any?): List<RelayServerEntry> {
+      val list = raw as? List<*> ?: return emptyList()
+      val parsed = mutableListOf<RelayServerEntry>()
+      for (item in list) {
+        val obj = item as? Map<*, *> ?: continue
+        val addr = (obj["addr"] as? String)?.trim().orEmpty()
+        if (addr.isEmpty()) continue
+        val token = (obj["token"] as? String)?.trim().orEmpty()
+        val name = (obj["name"] as? String)?.trim().orEmpty()
+        parsed.add(RelayServerEntry(addr = addr, token = token, name = name))
+      }
+      return normalizeRelayServerEntries(parsed)
+    }
+
+    fun mergeRelayServerEntries(
+      existing: List<RelayServerEntry>,
+      discovered: List<String>,
+      discoveredRelays: List<RelayServerEntry> = emptyList(),
+      fallbackToken: String = "",
+      defaultPort: Int = 34880,
+    ): List<RelayServerEntry> {
+      val seenKeys = linkedSetOf<String>()
+      val merged = mutableListOf<RelayServerEntry>()
+      for (entry in existing) {
+        val cleanAddr = entry.addr.trim()
+        val key = canonicalizeRelaySpec(cleanAddr, defaultPort).lowercase()
+        if (key.isNotBlank() && seenKeys.add(key)) {
+          merged.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim()))
+        }
+      }
+      for (rel in discoveredRelays) {
+        val cleanAddr = rel.addr.trim()
+        val key = canonicalizeRelaySpec(cleanAddr, defaultPort).lowercase()
+        if (key.isNotBlank() && seenKeys.add(key)) {
+          merged.add(RelayServerEntry(addr = cleanAddr, token = rel.token.trim(), name = rel.name.trim()))
+        }
+      }
+      val inheritedToken = fallbackToken.trim()
+      for (raw in discovered) {
+        for (sub in raw.split(',', ';')) {
+          val canon = canonicalizeRelaySpec(sub, defaultPort)
+          val key = canon.lowercase()
+          if (key.isNotBlank() && seenKeys.add(key)) {
+            merged.add(RelayServerEntry(addr = canon, token = inheritedToken))
+          }
+        }
+      }
+      return merged
+    }
+
+    fun reconcileRelayServerEntriesFromAddressList(
+      addressList: String,
+      existing: List<RelayServerEntry>,
+      legacyFallbackToken: String = "",
+      defaultPort: Int = 34880,
+    ): List<RelayServerEntry> {
+      val tokenByKey = linkedMapOf<String, String>()
+      val nameByKey = linkedMapOf<String, String>()
+      for (entry in existing) {
+        val key = canonicalizeRelaySpec(entry.addr, defaultPort).lowercase()
+        if (key.isNotBlank()) {
+          if (!tokenByKey.containsKey(key)) {
+            tokenByKey[key] = entry.token.trim()
+          }
+          val cleanName = entry.name.trim()
+          if (cleanName.isNotEmpty() && !nameByKey.containsKey(key)) {
+            nameByKey[key] = cleanName
+          }
+        }
+      }
+      val seen = linkedSetOf<String>()
+      val out = mutableListOf<RelayServerEntry>()
+      val fallback = legacyFallbackToken.trim()
+      for (part in addressList.split(',', ';')) {
+        val clean = part.trim()
+        val key = canonicalizeRelaySpec(clean, defaultPort).lowercase()
+        if (key.isNotBlank() && seen.add(key)) {
+          val tok = tokenByKey[key] ?: fallback
+          val name = nameByKey[key].orEmpty()
+          out.add(RelayServerEntry(addr = clean, token = tok, name = name))
+        }
+      }
+      return out
+    }
+
+    fun mergeServerAddrLists(
+      existing: String,
+      discovered: List<String>,
+      defaultPort: Int = 34880,
+    ): String {
+      val existingParts = existing.split(',', ';').map { it.trim() }.filter { it.isNotBlank() }
+      val seenKeys = linkedSetOf<String>()
+      val mergedOut = mutableListOf<String>()
+      for (part in existingParts) {
+        val key = canonicalizeRelaySpec(part, defaultPort)
+        if (key.isNotBlank() && seenKeys.add(key)) {
+          mergedOut.add(part)
+        }
+      }
+      for (raw in discovered) {
+        for (sub in raw.split(',', ';')) {
+          val clean = sub.trim()
+          val key = canonicalizeRelaySpec(clean, defaultPort)
+          if (key.isNotBlank() && seenKeys.add(key)) {
+            mergedOut.add(key)
+          }
+        }
+      }
+      return mergedOut.joinToString(",")
+    }
+
+    fun isRelayRoute(routeKind: String): Boolean =
+      routeKind.startsWith("relay", ignoreCase = true)
+
+    const val ERR_RELAY_DISABLED_BY_SERVER = "当前节点仅提供P2P打洞直连远控，暂不提供中继服务"
+
+    fun isSessionRelayDisabled(status: TunnelStatusSnapshot?): Boolean {
+      if (status == null) return false
+      if (status.relayDisabled) return true
+      val relayRoutes = status.candidateStats.filter { isRelayRoute(it.kind) }
+      return relayRoutes.isNotEmpty() && relayRoutes.all { it.relayDisabled }
+    }
+
+    fun isRouteRelayDisabled(status: TunnelStatusSnapshot?, routeKind: String, routeAddr: String): Boolean {
+      if (status == null || !isRelayRoute(routeKind)) return false
+      val cleanAddr = routeAddr.trim()
+      if (cleanAddr.isNotBlank()) {
+        val matching = status.candidateStats.filter {
+          isRelayRoute(it.kind) && it.addr.trim().equals(cleanAddr, ignoreCase = true)
+        }
+        if (matching.isNotEmpty()) {
+          return matching.all { it.relayDisabled }
+        }
+      }
+      return isSessionRelayDisabled(status)
+    }
+
+    fun shouldBlockSwitchToRelay(status: TunnelStatusSnapshot?, isLiveSession: Boolean): Boolean =
+      isLiveSession && isSessionRelayDisabled(status)
+
+    fun isRelayRttAcceptableForAutoSwitch(p2pRttMs: Double, relayRttMs: Double): Boolean {
+      if (relayRttMs <= 0.0) return false
+      if (p2pRttMs <= 0.0) return relayRttMs <= 160.0
+      if (p2pRttMs < 160.0) {
+        if (relayRttMs >= 150.0 && relayRttMs > p2pRttMs + 35.0) return false
+        if (relayRttMs > p2pRttMs + 45.0) return false
+        return true
+      }
+      return relayRttMs <= p2pRttMs + 20.0
+    }
+
+    /**
+     * Picks the validated auto-switch target route from [status] for [profile], enforcing both the
+     * user's `autoSwitchRelay` preference and the anti-regression RTT guard from P2P -> Relay.
+     */
+    fun resolveAutoSwitchTarget(
+      status: TunnelStatusSnapshot,
+      profile: ConnectionProfile,
+    ): String? = resolveAutoSwitchRouteTarget(status, profile)?.route
+
+    /**
+     * Picks the validated auto-switch target `(route, addr)` from [status] for [profile],
+     * distinguishing multiple relay endpoints sharing the same family while enforcing
+     * `autoSwitchRelay` and the Option B anti-regression RTT guard from P2P -> Relay.
+     */
+    fun resolveAutoSwitchRouteTarget(
+      status: TunnelStatusSnapshot,
+      profile: ConnectionProfile,
+    ): RouteSwitchTarget? {
+      if (profile.transportMode == TransportMode.DIRECT_TCP) return null
+      if (!status.suggestSwitch && !status.suggestRelay) return null
+      val nextRoute = status.recommendedRoute.ifBlank {
+        if (status.suggestRelay) "relay-v4" else ""
+      }
+      if (nextRoute.isBlank()) return null
+      if (profile.transportMode == TransportMode.RELAY_ONLY && !isRelayRoute(nextRoute)) {
+        return null
+      }
+      val curAddr = status.activeAddr.ifBlank { status.remoteAddr }.trim()
+      val nextAddr = status.recommendedAddr.trim()
+      val sameKind = nextRoute.equals(status.activeRoute, ignoreCase = true)
+      val sameEndpoint = sameKind && (nextAddr.isBlank() || curAddr.isBlank() || nextAddr.equals(curAddr, ignoreCase = true))
+      if (sameEndpoint) {
+        return null
+      }
+      val activeIsP2P = status.mode.equals("p2p", ignoreCase = true) && !isRelayRoute(status.activeRoute)
+      if (isRelayRoute(nextRoute) && isRouteRelayDisabled(status, nextRoute, nextAddr)) {
+        return null
+      }
+      if (activeIsP2P && isRelayRoute(nextRoute)) {
+        if (!profile.autoSwitchRelay) return null
+        val relayProbe = (if (nextAddr.isNotBlank()) {
+          status.candidateStats.firstOrNull {
+            it.kind.equals(nextRoute, ignoreCase = true) && it.addr.equals(nextAddr, ignoreCase = true)
+          }
+        } else null) ?: status.candidateStats.firstOrNull { it.kind.equals(nextRoute, ignoreCase = true) }
+        if (relayProbe != null && status.rttMs > 0.0 && relayProbe.rttMs > 0.0 &&
+          !isRelayRttAcceptableForAutoSwitch(status.rttMs, relayProbe.rttMs)
+        ) {
+          return null
+        }
+      }
+      return RouteSwitchTarget(route = nextRoute, addr = nextAddr)
+    }
+
+    fun resolveEndpointConfig(
+      profile: ConnectionProfile,
+      identityDir: String = "",
+      preferredRoute: String = "",
+      preferredAddr: String = "",
+    ): TunnelEndpointConfig {
+      val explicitRelays = normalizeRelayServerEntries(profile.relayServers)
+      val serverHost = profile.tunnelServer.trim()
+        .ifBlank { explicitRelays.joinToString(",") { it.addr } }
+        .ifBlank { profile.host.trim() }
+      val serverPort = profile.tunnelPort.coerceIn(1, 65535)
+      val room = profile.tunnelRoom.trim().ifBlank { "win-pc" }
+      val isRelayOnly = profile.transportMode == TransportMode.RELAY_ONLY
+      return TunnelEndpointConfig(
+        serverHost = serverHost,
+        serverPort = serverPort,
+        room = room,
+        token = profile.tunnelToken,
+        relayServers = explicitRelays,
+        serverToken = profile.tunnelServerToken,
+        mode = if (isRelayOnly) "relay" else "p2p",
+        allowRelayFallback = !isRelayOnly,
+        autoSwitchRelay = if (isRelayOnly) false else profile.autoSwitchRelay,
+        identityDir = identityDir,
+        peerFingerprint = profile.peerCertFingerprint.trim(),
+        preferredRoute = preferredRoute.trim(),
+        preferredAddr = preferredAddr.trim(),
+      )
+    }
+
+    fun buildStartConfigJson(cfg: TunnelEndpointConfig): String = buildString {
+      append('{')
+      append("\"serverHost\":").append(quoteJson(cfg.serverHost)).append(',')
+      if (cfg.relayServers.isNotEmpty()) {
+        append("\"relayServers\":")
+        appendRelayServersArrayJson(this, cfg.relayServers)
+        append(',')
+      }
+      append("\"serverPort\":").append(cfg.serverPort).append(',')
+      append("\"room\":").append(quoteJson(cfg.room)).append(',')
+      append("\"token\":").append(quoteJson(cfg.token)).append(',')
+      if (cfg.serverToken.isNotBlank()) {
+        append("\"serverToken\":").append(quoteJson(cfg.serverToken)).append(',')
+      }
+      append("\"mode\":").append(quoteJson(cfg.mode)).append(',')
+      if (cfg.preferredRoute.isNotBlank()) {
+        append("\"preferredRoute\":").append(quoteJson(cfg.preferredRoute)).append(',')
+      }
+      if (cfg.preferredAddr.isNotBlank()) {
+        append("\"preferredAddr\":").append(quoteJson(cfg.preferredAddr)).append(',')
+      }
+      append("\"allowRelayFallback\":").append(cfg.allowRelayFallback).append(',')
+      append("\"autoSwitchRelay\":").append(cfg.autoSwitchRelay).append(',')
+      append("\"punchTimeoutMs\":").append(cfg.punchTimeoutMs).append(',')
+      if (cfg.dialTimeoutMs > 0) {
+        append("\"dialTimeoutMs\":").append(cfg.dialTimeoutMs).append(',')
+      }
+      if (cfg.maxTotalTimeoutMs > 0) {
+        append("\"maxTotalTimeoutMs\":").append(cfg.maxTotalTimeoutMs).append(',')
+      }
+      if (cfg.skipUnreachableRelays) {
+        append("\"skipUnreachableRelays\":true,")
+      }
+      append("\"identityDir\":").append(quoteJson(cfg.identityDir)).append(',')
+      append("\"peerFingerprint\":").append(quoteJson(cfg.peerFingerprint))
+      append('}')
+    }
+
+    fun buildPairRequestJson(
+      identityDir: String,
+      deviceName: String,
+      qrUri: String = "",
+      pinCode: String = "",
+      serverHost: String = "",
+      serverPort: Int = 34880,
+      timeoutMs: Int = 18000,
+    ): String = buildString {
+      append('{')
+      append("\"identityDir\":").append(quoteJson(identityDir)).append(',')
+      append("\"deviceName\":").append(quoteJson(deviceName))
+      if (qrUri.isNotBlank()) {
+        append(",\"qrUri\":").append(quoteJson(qrUri.trim()))
+      }
+      if (pinCode.isNotBlank()) {
+        append(",\"pinCode\":").append(quoteJson(pinCode.trim()))
+      }
+      if (serverHost.isNotBlank()) {
+        append(",\"serverHost\":").append(quoteJson(serverHost.trim()))
+        append(",\"serverPort\":").append(serverPort.coerceIn(1, 65535))
+      }
+      append(",\"timeoutMs\":").append(timeoutMs.coerceIn(2000, 60000))
+      append('}')
+    }
+
+    fun parsePairResponse(rawJson: String): Result<PairHostResult> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (rawObj["ok"]?.toString() != "true") {
+        throw IllegalStateException(rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "配对失败")
+      }
+      val hostFingerprint = rawObj["hostFingerprint"]?.toString().orEmpty().trim()
+      val room = rawObj["room"]?.toString().orEmpty().trim()
+      val token = rawObj["token"]?.toString().orEmpty()
+      if (hostFingerprint.length != 64 || room.isBlank() || token.isBlank()) {
+        throw IllegalStateException("配对返回凭据不完整")
+      }
+      PairHostResult(
+        hostName = rawObj["hostName"]?.toString().orEmpty().trim(),
+        hostFingerprint = hostFingerprint,
+        localFingerprint = rawObj["localFingerprint"]?.toString().orEmpty().trim(),
+        serverHost = rawObj["serverHost"]?.toString().orEmpty().trim(),
+        serverPort = rawObj["serverPort"]?.toString()?.toIntOrNull()?.coerceIn(1, 65535) ?: 34880,
+        room = room,
+        token = token,
+        serverToken = rawObj["serverToken"]?.toString().orEmpty(),
+        targetPort = rawObj["targetPort"]?.toString()?.toIntOrNull()?.coerceIn(1, 65535) ?: 3389,
+        streamPort = rawObj["streamPort"]?.toString()?.toIntOrNull()?.coerceIn(1, 65535) ?: 34882,
+        serverAddrs = parseJsonStringList(rawObj["serverAddrs"]),
+        relayServers = parseRelayServerEntries(rawObj["relayServers"]),
+        wallpaperBase64 = rawObj["wallpaperBase64"]?.toString().orEmpty(),
+        wallpaperHash = rawObj["wallpaperHash"]?.toString().orEmpty().trim(),
+      )
+    }
+
+    fun buildProbeHostsJson(
+      profiles: List<ConnectionProfile>,
+      identityDir: String,
+      timeoutMs: Int = 1600,
+    ): String = buildString {
+      append('{')
+      append("\"timeoutMs\":").append(timeoutMs.coerceIn(400, 10000)).append(',')
+      append("\"targets\":[")
+      profiles.forEachIndexed { idx, p ->
+        if (idx > 0) append(',')
+        val serverSpec = mergeServerAddrLists(
+          existing = p.tunnelServer.trim()
+            .ifBlank { p.relayServers.joinToString(",") { it.addr } }
+            .ifBlank { p.host.trim() },
+          discovered = emptyList(),
+          defaultPort = p.tunnelPort,
+        )
+        append('{')
+        append("\"profileId\":").append(quoteJson(p.id)).append(',')
+        append("\"transportMode\":").append(quoteJson(p.transportMode.name)).append(',')
+        append("\"host\":").append(quoteJson(p.host.trim())).append(',')
+        append("\"port\":").append(p.port.coerceIn(1, 65535)).append(',')
+        append("\"serverAddr\":").append(quoteJson(serverSpec)).append(',')
+        append("\"room\":").append(quoteJson(p.tunnelRoom.trim().ifBlank { "win-pc" })).append(',')
+        append("\"token\":").append(quoteJson(p.tunnelToken))
+        if (p.relayServers.isNotEmpty()) {
+          append(",\"relayServers\":")
+          appendRelayServersArrayJson(this, p.relayServers)
+        }
+        if (p.tunnelServerToken.isNotBlank()) {
+          append(",\"serverToken\":").append(quoteJson(p.tunnelServerToken))
+        }
+        if (p.peerCertFingerprint.isNotBlank()) {
+          append(",\"peerFingerprint\":").append(quoteJson(p.peerCertFingerprint.trim()))
+        }
+        if (identityDir.isNotBlank()) {
+          append(",\"identityDir\":").append(quoteJson(identityDir))
+        }
+        append('}')
+      }
+      append("]}")
+    }
+
+    fun parseProbeResponse(rawJson: String): Result<Map<String, HostProbeStatus>> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (rawObj["ok"]?.toString() != "true") {
+        throw IllegalStateException(rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "主机在线检测失败")
+      }
+      val list = rawObj["results"] as? List<*> ?: emptyList<Any?>()
+      val out = linkedMapOf<String, HostProbeStatus>()
+      for (item in list) {
+        val obj = item as? Map<*, *> ?: continue
+        val pid = obj["profileId"]?.toString().orEmpty()
+        if (pid.isBlank()) continue
+        out[pid] = HostProbeStatus(
+          profileId = pid,
+          online = obj["online"]?.toString() == "true",
+          probed = true,
+          latencyMs = obj["latencyMs"]?.toString()?.toLongOrNull() ?: 0L,
+          hostLastSeenMs = obj["hostLastSeenMs"]?.toString()?.toLongOrNull() ?: 0L,
+          hostName = obj["hostName"]?.toString().orEmpty(),
+          wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
+          peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
+          error = obj["error"]?.toString().orEmpty(),
+        )
+      }
+      out
+    }
+
+    fun buildFetchWallpaperJson(
+      endpoint: TunnelEndpointConfig,
+      knownHash: String,
+      timeoutMs: Int = 9000,
+    ): String = buildString {
+      append('{')
+      append("\"serverHost\":").append(quoteJson(endpoint.serverHost)).append(',')
+      if (endpoint.relayServers.isNotEmpty()) {
+        append("\"relayServers\":")
+        appendRelayServersArrayJson(this, endpoint.relayServers)
+        append(',')
+      }
+      append("\"serverPort\":").append(endpoint.serverPort).append(',')
+      append("\"room\":").append(quoteJson(endpoint.room)).append(',')
+      append("\"token\":").append(quoteJson(endpoint.token)).append(',')
+      if (endpoint.serverToken.isNotBlank()) {
+        append("\"serverToken\":").append(quoteJson(endpoint.serverToken)).append(',')
+      }
+      append("\"mode\":").append(quoteJson(endpoint.mode)).append(',')
+      append("\"identityDir\":").append(quoteJson(endpoint.identityDir)).append(',')
+      append("\"peerFingerprint\":").append(quoteJson(endpoint.peerFingerprint)).append(',')
+      append("\"knownHash\":").append(quoteJson(knownHash.trim())).append(',')
+      append("\"timeoutMs\":").append(timeoutMs.coerceIn(1500, 20000))
+      append('}')
+    }
+
+    fun parseWallpaperResponse(rawJson: String): Result<WallpaperFetchResult> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (rawObj["ok"]?.toString() != "true") {
+        throw IllegalStateException(rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "拉取桌面壁纸失败")
+      }
+      val unchanged = rawObj["unchanged"]?.toString() == "true"
+      val hash = rawObj["hash"]?.toString().orEmpty().trim()
+      val b64 = rawObj["wallpaperBase64"]?.toString().orEmpty().trim()
+      val jpegBytes = if (!unchanged && b64.isNotBlank()) {
+        Base64.getDecoder().decode(b64)
+      } else {
+        ByteArray(0)
+      }
+      WallpaperFetchResult(
+        unchanged = unchanged,
+        hash = hash,
+        jpegBytes = jpegBytes,
+      )
+    }
+
+    fun parseFingerprintResponse(rawJson: String): Result<String> = runCatching {
+      val map = parseFlatJsonObject(rawJson)
+      if (map["ok"] != "true") {
+        throw IllegalStateException(map["error"]?.takeIf { it.isNotBlank() } ?: "读取本机证书指纹失败")
+      }
+      map["fingerprint"]?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("指纹为空")
+    }
+
+    fun parseStartResponse(rawJson: String): Result<TunnelStartResult> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      val ok = rawObj["ok"]?.toString() == "true"
+      if (!ok) {
+        val msg = rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "P2P/中继隧道建立失败"
+        throw IllegalStateException(msg)
+      }
+      TunnelStartResult(
+        handle = rawObj["handle"]?.toString()?.toLongOrNull() ?: throw IllegalStateException("无效隧道句柄"),
+        localPort = rawObj["localPort"]?.toString()?.toIntOrNull() ?: throw IllegalStateException("无效本地映射端口"),
+        localStreamPort = rawObj["localStreamPort"]?.toString()?.toIntOrNull() ?: 0,
+        mode = rawObj["mode"]?.toString().orEmpty().ifBlank { "p2p" },
+        modeLabel = rawObj["modeLabel"]?.toString().orEmpty().ifBlank { "UDP P2P" },
+        remoteAddr = rawObj["remoteAddr"]?.toString().orEmpty(),
+        observedPublic = rawObj["observedPublic"]?.toString().orEmpty(),
+        peerPublic = rawObj["peerPublic"]?.toString().orEmpty(),
+        localFingerprint = rawObj["localFingerprint"]?.toString().orEmpty(),
+        peerFingerprint = rawObj["peerFingerprint"]?.toString().orEmpty(),
+        activeRoute = rawObj["activeRoute"]?.toString().orEmpty(),
+        activeAddr = rawObj["activeAddr"]?.toString().orEmpty(),
+        activeFamily = rawObj["activeFamily"]?.toString().orEmpty(),
+        serverAddrs = parseJsonStringList(rawObj["serverAddrs"]),
+        relayServers = parseRelayServerEntries(rawObj["relayServers"]),
+        relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
+      )
+    }
+
+    fun parseStatusJson(rawJson: String): TunnelStatusSnapshot? = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      TunnelStatusSnapshot(
+        connected = rawObj["connected"]?.toString() == "true",
+        mode = rawObj["mode"]?.toString().orEmpty(),
+        modeLabel = rawObj["modeLabel"]?.toString().orEmpty(),
+        localPort = rawObj["localPort"]?.toString()?.toIntOrNull() ?: 0,
+        localStreamPort = rawObj["localStreamPort"]?.toString()?.toIntOrNull() ?: 0,
+        remoteAddr = rawObj["remoteAddr"]?.toString().orEmpty(),
+        observedPublic = rawObj["observedPublic"]?.toString().orEmpty(),
+        peerPublic = rawObj["peerPublic"]?.toString().orEmpty(),
+        localFingerprint = rawObj["localFingerprint"]?.toString().orEmpty(),
+        peerFingerprint = rawObj["peerFingerprint"]?.toString().orEmpty(),
+        rttMs = rawObj["rttMs"]?.toString()?.toDoubleOrNull() ?: -1.0,
+        minRttMs = rawObj["minRttMs"]?.toString()?.toDoubleOrNull() ?: -1.0,
+        jitterMs = rawObj["jitterMs"]?.toString()?.toDoubleOrNull() ?: -1.0,
+        lossPercent = rawObj["lossPercent"]?.toString()?.toDoubleOrNull() ?: 0.0,
+        hostLossPercent = rawObj["hostLossPercent"]?.toString()?.toDoubleOrNull() ?: 0.0,
+        hostCwndKB = rawObj["hostCwndKB"]?.toString()?.toIntOrNull() ?: 0,
+        hostCapKbps = rawObj["hostCapKbps"]?.toString()?.toLongOrNull() ?: 0L,
+        suggestRelay = rawObj["suggestRelay"]?.toString() == "true",
+        bytesSent = rawObj["bytesSent"]?.toString()?.toLongOrNull() ?: 0L,
+        bytesReceived = rawObj["bytesReceived"]?.toString()?.toLongOrNull() ?: 0L,
+        error = rawObj["error"]?.toString().orEmpty(),
+        activeRoute = rawObj["activeRoute"]?.toString().orEmpty(),
+        activeAddr = rawObj["activeAddr"]?.toString().orEmpty(),
+        activeFamily = rawObj["activeFamily"]?.toString().orEmpty(),
+        serverAddrs = parseJsonStringList(rawObj["serverAddrs"]),
+        relayServers = parseRelayServerEntries(rawObj["relayServers"]),
+        suggestSwitch = rawObj["suggestSwitch"]?.toString() == "true",
+        recommendedRoute = rawObj["recommendedRoute"]?.toString().orEmpty(),
+        recommendedAddr = rawObj["recommendedAddr"]?.toString().orEmpty(),
+        switchReason = rawObj["switchReason"]?.toString().orEmpty(),
+        candidateStats = parseRouteQualityList(rawObj["candidateStats"]),
+        debugNetemPreset = rawObj["debugNetemPreset"]?.toString().orEmpty(),
+        relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
+        hostUpdating = rawObj["hostUpdating"]?.toString() == "true",
+        hostUpdatingReason = rawObj["hostUpdatingReason"]?.toString().orEmpty(),
+      )
+    }.getOrNull()
+
+    internal fun quoteJson(value: String): String = buildString(value.length + 2) {
+      append('"')
+      for (ch in value) {
+        when (ch) {
+          '"' -> append("\\\"")
+          '\\' -> append("\\\\")
+          '\b' -> append("\\b")
+          '\n' -> append("\\n")
+          '\r' -> append("\\r")
+          '\t' -> append("\\t")
+          else -> if (ch.code < 0x20) {
+            append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+          } else {
+            append(ch)
+          }
+        }
+      }
+      append('"')
+    }
+
+    private fun parseFlatJsonObject(json: String): Map<String, String> {
+      val out = linkedMapOf<String, String>()
+      for ((k, v) in parseJsonObject(json)) {
+        if (v != null) {
+          out[k] = v.toString()
+        }
+      }
+      return out
+    }
+
+    private fun parseJsonStringList(raw: Any?): List<String> =
+      (raw as? List<*>)?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotBlank) }.orEmpty()
+
+    private fun parseRouteQualityList(raw: Any?): List<RouteQualitySnapshot> =
+      (raw as? List<*>)?.mapNotNull { item ->
+        val obj = item as? Map<*, *> ?: return@mapNotNull null
+        RouteQualitySnapshot(
+          kind = obj["kind"]?.toString().orEmpty(),
+          label = obj["label"]?.toString().orEmpty(),
+          addr = obj["addr"]?.toString().orEmpty(),
+          reachable = obj["reachable"]?.toString()?.toBooleanStrictOrNull() ?: false,
+          relayDisabled = obj["relayDisabled"]?.toString()?.toBooleanStrictOrNull() ?: false,
+          rttMs = obj["rttMs"]?.toString()?.toDoubleOrNull() ?: 0.0,
+          jitterMs = obj["jitterMs"]?.toString()?.toDoubleOrNull() ?: 0.0,
+          lossPct = obj["lossPct"]?.toString()?.toDoubleOrNull() ?: 0.0,
+          score = obj["score"]?.toString()?.toDoubleOrNull() ?: 0.0,
+          nodeName = obj["nodeName"]?.toString().orEmpty().trim(),
+        )
+      }.orEmpty()
+
+    internal fun parseJsonObject(json: String): Map<String, Any?> {
+      var idx = 0
+      val len = json.length
+
+      fun skipWs() {
+        while (idx < len && json[idx].isWhitespace()) idx++
+      }
+
+      fun readString(): String {
+        if (idx >= len || json[idx] != '"') throw IllegalArgumentException("Expected string at $idx")
+        idx++
+        val sb = StringBuilder()
+        while (idx < len) {
+          val c = json[idx++]
+          if (c == '"') return sb.toString()
+          if (c == '\\' && idx < len) {
+            when (val esc = json[idx++]) {
+              '"' -> sb.append('"')
+              '\\' -> sb.append('\\')
+              '/' -> sb.append('/')
+              'b' -> sb.append('\b')
+              'f' -> sb.append('\u000C')
+              'n' -> sb.append('\n')
+              'r' -> sb.append('\r')
+              't' -> sb.append('\t')
+              'u' -> if (idx + 4 <= len) {
+                sb.append(json.substring(idx, idx + 4).toInt(16).toChar())
+                idx += 4
+              }
+              else -> sb.append(esc)
+            }
+          } else {
+            sb.append(c)
+          }
+        }
+        throw IllegalArgumentException("Unterminated string")
+      }
+
+      fun readValue(): Any? {
+        skipWs()
+        if (idx >= len) throw IllegalArgumentException("Unexpected end of JSON")
+        return when (json[idx]) {
+          '"' -> readString()
+          '{' -> {
+            idx++
+            val obj = linkedMapOf<String, Any?>()
+            while (idx < len) {
+              skipWs()
+              if (idx < len && json[idx] == '}') {
+                idx++
+                return obj
+              }
+              val k = readString()
+              skipWs()
+              if (idx >= len || json[idx] != ':') throw IllegalArgumentException("Expected ':' at $idx")
+              idx++
+              obj[k] = readValue()
+              skipWs()
+              if (idx < len && json[idx] == ',') idx++
+            }
+            throw IllegalArgumentException("Unterminated object")
+          }
+          '[' -> {
+            idx++
+            val list = mutableListOf<Any?>()
+            while (idx < len) {
+              skipWs()
+              if (idx < len && json[idx] == ']') {
+                idx++
+                return list
+              }
+              list.add(readValue())
+              skipWs()
+              if (idx < len && json[idx] == ',') idx++
+            }
+            throw IllegalArgumentException("Unterminated array")
+          }
+          else -> {
+            val start = idx
+            while (idx < len && json[idx] !in charArrayOf(',', '}', ']', ' ', '\t', '\r', '\n')) idx++
+            val tok = json.substring(start, idx)
+            if (tok == "null") null else tok
+          }
+        }
+      }
+
+      @Suppress("UNCHECKED_CAST")
+      return readValue() as? Map<String, Any?> ?: throw IllegalArgumentException("Expected object")
+    }
+  }
+}

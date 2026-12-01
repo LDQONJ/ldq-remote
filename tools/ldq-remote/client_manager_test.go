@@ -1,0 +1,1540 @@
+//go:build windows
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+func TestRemoteProfilePersistenceAndPairingMerge(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+
+	snap0, err := app.GetRemoteClientSnapshot()
+	if err != nil {
+		t.Fatalf("GetRemoteClientSnapshot: %v", err)
+	}
+	if len(snap0.LocalFingerprint) != 64 || len(snap0.Profiles) != 0 {
+		t.Fatalf("unexpected initial snapshot: fpLen=%d profiles=%d", len(snap0.LocalFingerprint), len(snap0.Profiles))
+	}
+
+	paired1 := &tunnel.PairHostResult{
+		HostName:        "LDQ-ARM",
+		HostFingerprint: strings.Repeat("A", 64),
+		ServerHost:      "relay1.example.com",
+		ServerPort:      34880,
+		ServerAddrs:     []string{"relay1.example.com:34880", "[2001:db8::1]:34880"},
+		Room:            "ldq-arm",
+		Token:           "room-secret",
+		TargetPort:      3389,
+	}
+	list1, created1 := mergePairedRemoteProfile(nil, paired1)
+	if len(list1) != 1 || created1.Name != "LDQ-ARM" || !created1.Fullscreen || !created1.DynamicResolution || !created1.AutoSwitchRelay {
+		t.Fatalf("unexpected merged profile: %+v", created1)
+	}
+	if !strings.Contains(created1.TunnelServer, "[2001:db8::1]:34880") {
+		t.Fatalf("expected merged dualstack servers, got %q", created1.TunnelServer)
+	}
+
+	// Update credentials & display settings, save via App, then re-pair same fingerprint:
+	// credentials and display preferences must be preserved across re-pairing.
+	created1.Username = "ldq"
+	created1.Password = "secret"
+	created1.Width = 1920
+	created1.Height = 1200
+	created1.ScalePercent = 150
+	snap1, err := app.SaveRemoteProfile(created1)
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	if len(snap1.Profiles) != 1 || snap1.Profiles[0].ScalePercent != 150 {
+		t.Fatalf("unexpected saved profiles: %+v", snap1.Profiles)
+	}
+
+	pairedUpdated := &tunnel.PairHostResult{
+		HostName:        "LDQ-ARM-RENAMED",
+		HostFingerprint: strings.Repeat("A", 64),
+		ServerHost:      "relay2.example.com",
+		ServerPort:      34880,
+		Room:            "ldq-arm",
+		Token:           "new-secret",
+		TargetPort:      3389,
+	}
+	list2, updatedProfile := mergePairedRemoteProfile(snap1.Profiles, pairedUpdated)
+	if len(list2) != 1 {
+		t.Fatalf("expected in-place update on same fingerprint, got %d profiles", len(list2))
+	}
+	if updatedProfile.Username != "ldq" || updatedProfile.Password != "secret" || updatedProfile.Width != 1920 || updatedProfile.ScalePercent != 150 {
+		t.Fatalf("expected credentials & display settings preserved, got %+v", updatedProfile)
+	}
+	if updatedProfile.TunnelToken != "new-secret" || !strings.Contains(updatedProfile.TunnelServer, "relay2.example.com:34880") {
+		t.Fatalf("expected new token and merged relay server, got token=%q srv=%q", updatedProfile.TunnelToken, updatedProfile.TunnelServer)
+	}
+
+	if _, err := app.DeleteRemoteProfile(created1.ID); err != nil {
+		t.Fatalf("DeleteRemoteProfile: %v", err)
+	}
+	snapAfterDel, err := app.GetRemoteClientSnapshot()
+	if err != nil || len(snapAfterDel.Profiles) != 0 {
+		t.Fatalf("expected empty profiles after delete, err=%v count=%d", err, len(snapAfterDel.Profiles))
+	}
+}
+
+func TestBuildRDPFileContentAndLifecycleCleanup(t *testing.T) {
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                  "p1",
+		Name:                "Office PC",
+		Username:            "ldq",
+		Domain:              "CORP",
+		Password:            "pw123",
+		Fullscreen:          false,
+		Width:               2561,
+		Height:              1441,
+		ScalePercent:        150,
+		RedirectAudio:       true,
+		RedirectClipboard:   true,
+		DynamicResolution:   true,
+		InterceptSystemKeys: true,
+	})
+	body := BuildRDPFileContent(prof, "127.0.0.1", 51234)
+	for _, want := range []string{
+		"full address:s:127.0.0.1:51234",
+		"server port:i:51234",
+		"screen mode id:i:1",
+		"desktopwidth:i:2560",
+		"desktopheight:i:1440",
+		"desktopscalefactor:i:150",
+		"dynamic resolution:i:1",
+		"keyboardhook:i:1",
+		"audiomode:i:0",
+		"redirectclipboard:i:1",
+		"prompt for credentials:i:0",
+		"username:s:ldq",
+		"domain:s:CORP",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in RDP file:\n%s", want, body)
+		}
+	}
+
+	prof.InterceptSystemKeys = false
+	if bodyOff := BuildRDPFileContent(prof, "127.0.0.1", 51234); !strings.Contains(bodyOff, "keyboardhook:i:0") {
+		t.Fatalf("expected keyboardhook:i:0 when InterceptSystemKeys=false:\n%s", bodyOff)
+	}
+
+	// Verify UTF-16LE BOM encoding round-trip.
+	encoded := encodeUTF16LEWithBOM(body)
+	if len(encoded) < 2 || encoded[0] != 0xFF || encoded[1] != 0xFE {
+		t.Fatalf("expected UTF-16LE BOM header")
+	}
+
+	// Verify DirectTCP connect & teardown via mocked RDP launcher.
+	tmpDir := t.TempDir()
+	launchedTarget := ""
+	launchedPort := 0
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		clientLaunchRdp: func(p RemoteHostProfile, host string, port int) (rdpLaunchResult, error) {
+			launchedTarget = host
+			launchedPort = port
+			return rdpLaunchResult{
+				Cmd:         &exec.Cmd{},
+				RdpFilePath: filepath.Join(tmpDir, "mock.rdp"),
+			}, nil
+		},
+	}
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:            "direct-1",
+		Name:          "LAN PC",
+		Host:          "192.168.1.88",
+		Port:          3390,
+		TransportMode: TransportDirectTCP,
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile direct: %v", err)
+	}
+	snap, err := app.ConnectRemoteHost("direct-1")
+	if err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+	if launchedTarget != "192.168.1.88" || launchedPort != 3390 || !snap.Session.Active {
+		t.Fatalf("unexpected launch/session: target=%s port=%d session=%+v", launchedTarget, launchedPort, snap.Session)
+	}
+	afterDisc, err := app.DisconnectRemoteClient()
+	if err != nil || afterDisc.Session.Active {
+		t.Fatalf("expected clean disconnect, err=%v session=%+v", err, afterDisc.Session)
+	}
+}
+
+func TestRemoteClientValidationAndTunnelConfig(t *testing.T) {
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: t.TempDir(),
+	}
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:          "Bad Direct",
+		TransportMode: TransportDirectTCP,
+	}); err == nil {
+		t.Fatalf("expected error for blank host in DIRECT_TCP")
+	}
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:          "Bad Tunnel",
+		TransportMode: TransportP2PFirst,
+		TunnelServer:  "",
+		TunnelToken:   "",
+	}); err == nil {
+		t.Fatalf("expected error for blank tunnel server/token")
+	}
+
+	if _, err := app.SwitchRemoteRoute("relay-v4", "1.2.3.4:34880"); err == nil {
+		t.Fatalf("expected SwitchRemoteRoute error when idle")
+	}
+
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		Name:                "ARM Host",
+		TransportMode:       TransportP2PFirst,
+		AutoSwitchRelay:     false,
+		TunnelServer:        "relay1.example.com,[2001:db8::1]:34880",
+		TunnelPort:          34880,
+		TunnelRoom:          "ldq-arm",
+		TunnelToken:         "tok",
+		PeerCertFingerprint: strings.Repeat("b", 64),
+	})
+	cfgP2P := buildClientTunnelConfig(prof, app.stateDirOverride, "", "", "")
+	if cfgP2P.Mode != tunnel.ModeP2P || !cfgP2P.DisableAutoRelaySwitch || cfgP2P.ListenAddr != "127.0.0.1:0" {
+		t.Fatalf("unexpected P2P tunnel config: %+v", cfgP2P)
+	}
+	cfgRelaySwitch := buildClientTunnelConfig(prof, app.stateDirOverride, "relay-v6", "[2001:db8::1]:34880", "127.0.0.1:50000")
+	if cfgRelaySwitch.Mode != tunnel.ModeRelay || cfgRelaySwitch.PreferredRoute != "relay-v6" || cfgRelaySwitch.PreferredAddr != "[2001:db8::1]:34880" || cfgRelaySwitch.ListenAddr != "127.0.0.1:50000" {
+		t.Fatalf("unexpected relay-switch tunnel config: %+v", cfgRelaySwitch)
+	}
+}
+
+func TestViewerControlBridgeAndDisplaySync(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                  "v1",
+		Name:                "Viewer Test",
+		Host:                "10.0.0.5",
+		Port:                3389,
+		TransportMode:       TransportDirectTCP,
+		Width:               1920,
+		Height:              1080,
+		ScalePercent:        100,
+		InterceptSystemKeys: true,
+	})
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	// Verify legacy JSON lacking interceptSystemKeys unmarshals cleanly with default true,
+	// while explicit false is preserved.
+	var legacyProf, disabledProf RemoteHostProfile
+	if err := json.Unmarshal([]byte(`{"id":"leg","name":"Legacy","host":"1.2.3.4"}`), &legacyProf); err != nil {
+		t.Fatalf("unmarshal legacy profile: %v", err)
+	}
+	if !legacyProf.InterceptSystemKeys {
+		t.Fatalf("expected legacy profile missing interceptSystemKeys to default true")
+	}
+	if err := json.Unmarshal([]byte(`{"id":"off","name":"Off","host":"1.2.3.4","interceptSystemKeys":false}`), &disabledProf); err != nil {
+		t.Fatalf("unmarshal disabled profile: %v", err)
+	}
+	if disabledProf.InterceptSystemKeys {
+		t.Fatalf("expected explicit interceptSystemKeys=false to be preserved")
+	}
+
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		t.Fatalf("startViewerControlBridge: %v", err)
+	}
+	defer bridge.Close()
+
+	active := &activeClientSession{profile: prof, viewerBridge: bridge, usingBuiltIn: true}
+	app.clientMu.Lock()
+	app.activeClient = active
+	app.clientMu.Unlock()
+	bridge.bindSession(active)
+
+	initP := buildViewerInitPayload(prof, "127.0.0.1", 55000, bridge.Addr(), bridge.token)
+	if initP.Host != "127.0.0.1" || initP.Port != 55000 || initP.CtrlAddr != bridge.Addr() || !initP.InterceptSystemKeys {
+		t.Fatalf("unexpected viewer init payload: %+v", initP)
+	}
+
+	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial viewer bridge: %v", err)
+	}
+	defer conn.Close()
+
+	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+	time.Sleep(80 * time.Millisecond)
+
+	bridge.SendStats(RemoteClientSessionView{
+		Active:    true,
+		ModeLabel: "P2P v4",
+		RttMs:     21.5,
+	})
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	scanner := bufio.NewScanner(conn)
+	if !scanner.Scan() {
+		t.Fatalf("expected stats frame from bridge, err=%v", scanner.Err())
+	}
+	var stats viewerStatsPayload
+	if err := json.Unmarshal(scanner.Bytes(), &stats); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if stats.Cmd != "stats" || stats.ModeLabel != "P2P v4" || stats.RttMs != 21.5 {
+		t.Fatalf("unexpected stats payload: %+v", stats)
+	}
+
+	// Saving active profile with InterceptSystemKeys=false must push set_intercept live over the bridge.
+	profOff := prof
+	profOff.InterceptSystemKeys = false
+	if _, err := app.SaveRemoteProfile(profOff); err != nil {
+		t.Fatalf("SaveRemoteProfile off: %v", err)
+	}
+	if !scanner.Scan() {
+		t.Fatalf("expected set_intercept frame from bridge, err=%v", scanner.Err())
+	}
+	var interceptCmd struct {
+		Cmd     string `json:"cmd"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.Unmarshal(scanner.Bytes(), &interceptCmd); err != nil {
+		t.Fatalf("unmarshal set_intercept: %v", err)
+	}
+	if interceptCmd.Cmd != "set_intercept" || interceptCmd.Enabled {
+		t.Fatalf("unexpected set_intercept frame: %+v", interceptCmd)
+	}
+
+	// Send save_display from viewer (toggling intercept back ON) and verify persistence + active profile update.
+	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":2560,"height":1600,"scalePercent":150,"fullscreen":false,"interceptSystemKeys":true}` + "\n"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, err := app.GetRemoteClientSnapshot()
+		if err == nil && len(snap.Profiles) == 1 && snap.Profiles[0].ScalePercent == 150 && snap.Profiles[0].Width == 2560 {
+			if snap.Profiles[0].Fullscreen {
+				t.Fatalf("expected fullscreen=false updated from viewer")
+			}
+			if !snap.Profiles[0].InterceptSystemKeys {
+				t.Fatalf("expected interceptSystemKeys=true persisted from viewer")
+			}
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+func TestDirectStreamProfileDefaultsAndConnection(t *testing.T) {
+	tmpDir := t.TempDir()
+	launchedTarget := ""
+	launchedPort := 0
+	var launchedProto string
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		clientLaunchRdp: func(p RemoteHostProfile, host string, port int) (rdpLaunchResult, error) {
+			launchedTarget = host
+			launchedPort = port
+			launchedProto = p.SessionProtocol
+			return rdpLaunchResult{
+				Cmd:          &exec.Cmd{},
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+
+	var legacyStream RemoteHostProfile
+	if err := json.Unmarshal([]byte(`{"id":"s0","name":"StreamLeg","sessionProtocol":"DIRECT_STREAM","host":"10.0.0.2"}`), &legacyStream); err != nil {
+		t.Fatalf("unmarshal legacy stream profile: %v", err)
+	}
+	normLeg := normalizeRemoteProfile(legacyStream)
+	if normLeg.SessionProtocol != SessionProtocolDirectStream || normLeg.StreamPort != DefaultDirectStreamPort ||
+		normLeg.StreamFps != 60 || !normLeg.PreferHevc || !normLeg.UseVirtualDisplay || !normLeg.AutoUnlockWindows {
+		t.Fatalf("unexpected direct stream defaults: %+v", normLeg)
+	}
+
+	// DIRECT_STREAM must reject unauthenticated DIRECT_TCP connections (only P2P/Relay tunnels are permitted).
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "stream-direct-rejected",
+		Name:            "Bad Stream Direct",
+		Host:            "192.168.10.20",
+		SessionProtocol: SessionProtocolDirectStream,
+		TransportMode:   TransportDirectTCP,
+	}); err == nil {
+		t.Fatalf("expected error when saving DIRECT_STREAM profile with DIRECT_TCP transport")
+	}
+
+	// Paired tunnel profile must keep Host empty rather than polluting it with TunnelServer.
+	_, pairedProf := mergePairedRemoteProfile(nil, &tunnel.PairHostResult{
+		HostName:        "WorkPC",
+		HostFingerprint: strings.Repeat("a", 64),
+		ServerHost:      "203.0.113.10",
+		ServerPort:      34880,
+		Room:            "work-room",
+		Token:           "work-tok",
+		StreamPort:      34890,
+	})
+	if pairedProf.Host != "" || pairedProf.TunnelServer != "203.0.113.10:34880" {
+		t.Fatalf("expected paired tunnel profile Host to stay blank instead of copying TunnelServer, got host=%q server=%q",
+			pairedProf.Host, pairedProf.TunnelServer)
+	}
+	polluted := normalizeRemoteProfile(RemoteHostProfile{
+		Name:          "Legacy Polluted",
+		Host:          "203.0.113.10:34880",
+		TunnelServer:  "203.0.113.10:34880,[2001:db8::1]:34880",
+		TunnelPort:    34880,
+		TransportMode: TransportP2PFirst,
+	})
+	if polluted.Host != "" {
+		t.Fatalf("expected normalizeRemoteProfile to clear mirrored tunnel server from Host, got %q", polluted.Host)
+	}
+
+	// Verify DIRECT_STREAM over P2P_FIRST rejects missing stream tunnel port vs launches clean local tunnel port when configured.
+	app.clientDialFn = func(ctx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+		return nil, errors.New("mock dial reached cleanly")
+	}
+	snapStream, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:                "stream-p2p-1",
+		Name:              "Stream PC",
+		SessionProtocol:   SessionProtocolDirectStream,
+		TransportMode:     TransportP2PFirst,
+		TunnelServer:      "203.0.113.10",
+		TunnelPort:        34880,
+		TunnelRoom:        "stream-room",
+		TunnelToken:       "tok",
+		StreamFps:         120,
+		TargetBitrateMbps: 30,
+		PreferHevc:        true,
+		UseVirtualDisplay: true,
+		PrivacyScreen:     true,
+		LockOnDisconnect:  true,
+		BlockHostInput:    true,
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile stream P2P: %v", err)
+	}
+	if len(snapStream.Profiles) == 0 || !snapStream.Profiles[len(snapStream.Profiles)-1].BlockHostInput {
+		t.Fatalf("expected BlockHostInput persisted in snapshot, got %+v", snapStream.Profiles)
+	}
+	if _, err := app.ConnectRemoteHost("stream-p2p-1"); err == nil || !strings.Contains(err.Error(), "mock dial reached cleanly") {
+		t.Fatalf("expected P2P stream connect to dial tunnel, got %v", err)
+	}
+	_ = launchedTarget
+	_ = launchedPort
+	_ = launchedProto
+}
+
+func TestRemoteHostProfileSeparateRdpAndStreamUnlockCredentials(t *testing.T) {
+	var legacyStream RemoteHostProfile
+	if err := json.Unmarshal([]byte(`{"id":"s-leg","name":"StreamLeg","sessionProtocol":"DIRECT_STREAM","host":"10.0.0.2","password":"legacy-stream-pin"}`), &legacyStream); err != nil {
+		t.Fatalf("unmarshal legacy stream profile: %v", err)
+	}
+	if legacyStream.UnlockPassword != "legacy-stream-pin" {
+		t.Fatalf("expected legacy DIRECT_STREAM profile to migrate password->unlockPassword, got %q", legacyStream.UnlockPassword)
+	}
+
+	var legacyRdp RemoteHostProfile
+	if err := json.Unmarshal([]byte(`{"id":"r-leg","name":"RdpLeg","sessionProtocol":"RDP","host":"10.0.0.2","password":"ms-account-password"}`), &legacyRdp); err != nil {
+		t.Fatalf("unmarshal legacy rdp profile: %v", err)
+	}
+	if legacyRdp.Password != "ms-account-password" || legacyRdp.UnlockPassword != "" {
+		t.Fatalf("expected legacy RDP profile not to reuse RDP password as stream PIN, got pass=%q unlock=%q", legacyRdp.Password, legacyRdp.UnlockPassword)
+	}
+
+	dual := RemoteHostProfile{
+		ID:                "dual-1",
+		SessionProtocol:   SessionProtocolDirectStream,
+		Username:          "user@outlook.com",
+		Password:          "ms-account-password",
+		UnlockPassword:    "123456",
+		AutoUnlockWindows: true,
+	}
+	payload := buildViewerInitPayload(dual, "127.0.0.1", 34890, "127.0.0.1:9999", "tok")
+	if payload.Password != "ms-account-password" || payload.UnlockPassword != "123456" {
+		t.Fatalf("expected viewer payload to keep RDP password and stream unlock PIN distinct, got pass=%q unlock=%q",
+			payload.Password, payload.UnlockPassword)
+	}
+}
+
+func TestSwitchRemoteRouteMakeBeforeBreakStablePort(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Start loopback echo server acting as target host RDP port 3389.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "switch-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		Room:           "switch-room",
+		Token:          "switch-tok",
+		TargetAddr:     echoLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       t.TempDir(),
+		AutoPinClients: true,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	tmpDir := t.TempDir()
+	var (
+		launchedPort int
+		bridgeConn   net.Conn
+		failNextDial bool
+		dialMu       sync.Mutex
+	)
+
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			dialMu.Lock()
+			shouldFail := failNextDial
+			dialMu.Unlock()
+			if shouldFail {
+				return nil, errors.New("simulated dial failure")
+			}
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			launchedPort = port
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(50 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "rdp-switch-1",
+		Name:            "Switch Test",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportP2PFirst,
+		TunnelServer:    srv.Addr().String(),
+		TunnelPort:      srvPort,
+		TunnelRoom:      "switch-room",
+		TunnelToken:     "switch-tok",
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	snap1, err := app.ConnectRemoteHost("rdp-switch-1")
+	if err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+	if launchedPort <= 0 || snap1.Session.LocalPort != launchedPort {
+		t.Fatalf("unexpected local port: launched=%d snap=%d", launchedPort, snap1.Session.LocalPort)
+	}
+
+	// Drain initial stats + capture subsequent commands from viewerBridge.
+	reconnectCh := make(chan int, 8)
+	go func() {
+		sc := bufio.NewScanner(bridgeConn)
+		for sc.Scan() {
+			var msg struct {
+				Cmd  string `json:"cmd"`
+				Host string `json:"host"`
+				Port int    `json:"port"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil && msg.Cmd == "reconnect" {
+				reconnectCh <- msg.Port
+			}
+		}
+	}()
+
+	assertEcho := func(c net.Conn, payload string) {
+		t.Helper()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, wErr := c.Write([]byte(payload)); wErr != nil {
+			t.Fatalf("write %q: %v", payload, wErr)
+		}
+		buf := make([]byte, len(payload))
+		if _, rErr := io.ReadFull(c, buf); rErr != nil {
+			t.Fatalf("read %q: %v", payload, rErr)
+		}
+		if string(buf) != payload {
+			t.Fatalf("echo mismatch: got %q want %q", string(buf), payload)
+		}
+	}
+
+	// Open active RDP-like TCP connection on stable localPort before switching.
+	connBefore, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", launchedPort), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial before switch: %v", err)
+	}
+	assertEcho(connBefore, "before-switch")
+
+	// 1) Make-Before-Break guard: if next route dial fails, existing active TCP connection must stay alive!
+	dialMu.Lock()
+	failNextDial = true
+	dialMu.Unlock()
+	if _, err := app.SwitchRemoteRoute("relay-v4", srv.Addr().String()); err == nil {
+		t.Fatalf("expected SwitchRemoteRoute to return simulated dial failure")
+	}
+	assertEcho(connBefore, "still-alive-after-failed-switch")
+
+	// 2) Valid manual switch from P2P -> Relay: port must remain identical, viewer must receive reconnect,
+	// and a new client dial onto the exact same localPort must work immediately with 0 refusal.
+	dialMu.Lock()
+	failNextDial = false
+	dialMu.Unlock()
+
+	snap2, err := app.SwitchRemoteRoute("relay-v4", srv.Addr().String())
+	if err != nil {
+		t.Fatalf("SwitchRemoteRoute relay: %v", err)
+	}
+	if snap2.Session.LocalPort != launchedPort {
+		t.Fatalf("expected stable localPort=%d after switch, got %d", launchedPort, snap2.Session.LocalPort)
+	}
+	if !strings.HasPrefix(snap2.Session.ActiveRoute, "relay") {
+		t.Fatalf("expected switched active route relay, got %q (%q)", snap2.Session.ActiveRoute, snap2.Session.ModeLabel)
+	}
+
+	// Verify old proxied TCP connection closed promptly so MsTscAx knows to reconnect, and viewer got reconnect cmd.
+	_ = connBefore.SetReadDeadline(time.Now().Add(2 * time.Second))
+	one := make([]byte, 1)
+	if _, rErr := connBefore.Read(one); rErr == nil {
+		t.Fatalf("expected old TCP connection to close after route swap")
+	}
+	_ = connBefore.Close()
+
+	select {
+	case recPort := <-reconnectCh:
+		if recPort != launchedPort {
+			t.Fatalf("expected reconnect cmd port %d, got %d", launchedPort, recPort)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for reconnect IPC command on route switch")
+	}
+
+	// Immediate dial onto the exact same localPort must succeed through the new Relay session.
+	connAfter, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", launchedPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("immediate redial on stable localPort=%d failed: %v", launchedPort, err)
+	}
+	defer connAfter.Close()
+	assertEcho(connAfter, "after-switch-over-relay")
+}
+
+
+func TestDesktopProbeRemoteHostsAndWallpaperCache(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	img := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	for y := 0; y < 90; y++ {
+		for x := 0; x < 160; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 20, G: 110, B: 230, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	jpgBytes, wpHash, err := tunnel.EncodeWallpaperThumbnailJPEG(pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG: %v", err)
+	}
+
+	var (
+		fetchCalls     int
+		seenKnownEmpty = make(map[string]int)
+		fetchMu        sync.Mutex
+	)
+
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		hostProbeFn: func(ctx context.Context, targets []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+			out := make([]tunnel.HostProbeResult, len(targets))
+			for i, tg := range targets {
+				out[i] = tunnel.HostProbeResult{ProfileID: tg.ProfileID}
+				if tg.ProfileID == "online-1" || tg.ProfileID == "direct-paired-3" {
+					out[i].Online = true
+					out[i].LatencyMs = 14
+					out[i].WallpaperHash = wpHash
+				}
+			}
+			return out
+		},
+		wallpaperFetchFn: func(ctx context.Context, cfg tunnel.ClientConfig, knownHash string) (tunnel.WallpaperSnapshot, bool, error) {
+			fetchMu.Lock()
+			fetchCalls++
+			if knownHash == "" {
+				seenKnownEmpty[cfg.Room]++
+			}
+			fetchMu.Unlock()
+			if knownHash == wpHash {
+				return tunnel.WallpaperSnapshot{Hash: wpHash}, true, nil
+			}
+			return tunnel.WallpaperSnapshot{JPEG: jpgBytes, Hash: wpHash}, false, nil
+		},
+	}
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "online-1",
+		Name:            "Online PC",
+		SessionProtocol: SessionProtocolDirectStream,
+		TransportMode:   TransportP2PFirst,
+		TunnelServer:    "127.0.0.1",
+		TunnelPort:      34880,
+		TunnelRoom:      "room-a",
+		TunnelToken:     "tok-a",
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile online-1: %v", err)
+	}
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "offline-2",
+		Name:            "Offline PC",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportDirectTCP,
+		Host:            "192.0.2.10",
+		Port:            3389,
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile offline-2: %v", err)
+	}
+	// Paired DIRECT_TCP host with a stale WallpaperHash but NO cached thumbnail on disk must pass knownHash=""
+	// and sync its wallpaper via the configured tunnel credentials.
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "direct-paired-3",
+		Name:            "Direct Paired PC",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportDirectTCP,
+		Host:            "127.0.0.1",
+		Port:            3389,
+		TunnelServer:    "127.0.0.1",
+		TunnelPort:      34880,
+		TunnelRoom:      "room-b",
+		TunnelToken:     "tok-b",
+		WallpaperHash:   wpHash,
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile direct-paired-3: %v", err)
+	}
+
+	snap, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts: %v", err)
+	}
+	if !snap.HostStatuses["online-1"].Probed || !snap.HostStatuses["online-1"].Online || snap.HostStatuses["online-1"].LatencyMs != 14 {
+		t.Fatalf("expected online-1 status probed & online, got %+v", snap.HostStatuses["online-1"])
+	}
+	if !snap.HostStatuses["offline-2"].Probed || snap.HostStatuses["offline-2"].Online {
+		t.Fatalf("expected offline-2 status probed & offline, got %+v", snap.HostStatuses["offline-2"])
+	}
+	if !snap.HostStatuses["direct-paired-3"].Probed || !snap.HostStatuses["direct-paired-3"].Online {
+		t.Fatalf("expected direct-paired-3 probed & online, got %+v", snap.HostStatuses["direct-paired-3"])
+	}
+
+	// Wait for background wallpaper sync to persist thumbnails/online-1.jpg and thumbnails/direct-paired-3.jpg.
+	deadline := time.Now().Add(3 * time.Second)
+	var cachedSnap RemoteClientSnapshot
+	for time.Now().Before(deadline) {
+		cachedSnap, err = app.GetRemoteClientSnapshot()
+		if err == nil &&
+			strings.HasPrefix(cachedSnap.Wallpapers["online-1"], "data:image/jpeg;base64,") &&
+			strings.HasPrefix(cachedSnap.Wallpapers["direct-paired-3"], "data:image/jpeg;base64,") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	dataURL := cachedSnap.Wallpapers["online-1"]
+	if !strings.HasPrefix(dataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected cached wallpaper data URL for online-1, got %q", dataURL)
+	}
+	if !strings.HasPrefix(cachedSnap.Wallpapers["direct-paired-3"], "data:image/jpeg;base64,") {
+		t.Fatalf("expected cached wallpaper data URL for direct-paired-3, got %q", cachedSnap.Wallpapers["direct-paired-3"])
+	}
+	rawDecoded, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, "data:image/jpeg;base64,"))
+	if decErr != nil || !bytes.Equal(rawDecoded, jpgBytes) {
+		t.Fatalf("cached wallpaper bytes mismatch (err=%v len=%d)", decErr, len(rawDecoded))
+	}
+
+	thumbFile := wallpaperThumbnailFilePath(tmpDir, "online-1")
+	if _, statErr := os.Stat(thumbFile); statErr != nil {
+		t.Fatalf("expected persisted thumbnail file at %s: %v", thumbFile, statErr)
+	}
+	fetchMu.Lock()
+	calls := fetchCalls
+	emptyRoomBCalls := seenKnownEmpty["room-b"]
+	fetchMu.Unlock()
+	if calls != 2 || emptyRoomBCalls != 1 {
+		t.Fatalf("expected 2 wallpaper fetch calls (room-b with empty knownHash once), got calls=%d emptyRoomB=%d", calls, emptyRoomBCalls)
+	}
+
+	// Cold-restarted App with the same state dir must reuse cached HostStatuses before probing completes.
+	restartedApp := &App{stateDirOverride: tmpDir}
+	restartedSnap, err := restartedApp.GetRemoteClientSnapshot()
+	if err != nil {
+		t.Fatalf("restarted GetRemoteClientSnapshot: %v", err)
+	}
+	if !restartedSnap.HostStatuses["online-1"].Probed || !restartedSnap.HostStatuses["online-1"].Online || restartedSnap.HostStatuses["online-1"].LatencyMs != 14 {
+		t.Fatalf("expected cold restart to reuse cached online-1 status, got %+v", restartedSnap.HostStatuses["online-1"])
+	}
+	if !restartedSnap.HostStatuses["offline-2"].Probed || restartedSnap.HostStatuses["offline-2"].Online {
+		t.Fatalf("expected cold restart to reuse cached offline-2 status, got %+v", restartedSnap.HostStatuses["offline-2"])
+	}
+
+	// Deleting the profile must also remove its cached thumbnail file and cached host status.
+	afterDel, err := app.DeleteRemoteProfile("online-1")
+	if err != nil {
+		t.Fatalf("DeleteRemoteProfile: %v", err)
+	}
+	if _, stillHas := afterDel.Wallpapers["online-1"]; stillHas {
+		t.Fatalf("expected deleted profile wallpaper removed from snapshot")
+	}
+	if _, statErr := os.Stat(thumbFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected thumbnail file deleted, stat err=%v", statErr)
+	}
+	restartedAfterDel := &App{stateDirOverride: tmpDir}
+	afterDelSnap, err := restartedAfterDel.GetRemoteClientSnapshot()
+	if err != nil {
+		t.Fatalf("restartedAfterDel GetRemoteClientSnapshot: %v", err)
+	}
+	if _, stillCached := afterDelSnap.HostStatuses["online-1"]; stillCached {
+		t.Fatalf("expected deleted online-1 removed from persisted HostStatuses cache")
+	}
+}
+
+func TestDPAPIProfileEncryptionAndPlaintextMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profiles.json")
+
+	legacy := []RemoteHostProfile{
+		{
+			ID:                "host-dpapi-1",
+			Name:              "Workstation",
+			Host:              "203.0.113.50",
+			Port:              3389,
+			Username:          "Administrator",
+			Password:          "TopSecretRdpPw!",
+			UnlockPassword:    "1234",
+			SessionProtocol:   SessionProtocolRDP,
+			TransportMode:     TransportP2PFirst,
+			TunnelServer:      "203.0.113.10",
+			TunnelPort:        34880,
+			TunnelRoom:        "win-pc",
+			TunnelToken:       "room-secret-xyz",
+			TunnelServerToken: "srv-secret-uvw",
+		},
+	}
+	legacyRaw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := os.WriteFile(path, legacyRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+
+	// First load decrypts plaintext legacy secrets in memory and atomically migrates disk file to DPAPI.
+	loaded, err := loadRemoteProfilesFromPath(path)
+	if err != nil {
+		t.Fatalf("loadRemoteProfilesFromPath(legacy): %v", err)
+	}
+	if len(loaded) != 1 ||
+		loaded[0].Password != "TopSecretRdpPw!" ||
+		loaded[0].UnlockPassword != "1234" ||
+		loaded[0].TunnelToken != "room-secret-xyz" ||
+		loaded[0].TunnelServerToken != "srv-secret-uvw" {
+		t.Fatalf("unexpected decrypted loaded profile: %+v", loaded)
+	}
+
+	migratedRaw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile migrated: %v", err)
+	}
+	for _, secret := range []string{"TopSecretRdpPw!", "1234", "room-secret-xyz", "srv-secret-uvw"} {
+		if strings.Contains(string(migratedRaw), secret) {
+			t.Fatalf("expected plaintext secret %q scrubbed from migrated profiles.json", secret)
+		}
+	}
+	var diskItems []RemoteHostProfile
+	if err := json.Unmarshal(migratedRaw, &diskItems); err != nil {
+		t.Fatalf("Unmarshal migrated disk json: %v", err)
+	}
+	if len(diskItems) != 1 ||
+		!strings.HasPrefix(diskItems[0].Password, "dpapi:v1:") ||
+		!strings.HasPrefix(diskItems[0].UnlockPassword, "dpapi:v1:") ||
+		!strings.HasPrefix(diskItems[0].TunnelToken, "dpapi:v1:") ||
+		!strings.HasPrefix(diskItems[0].TunnelServerToken, "dpapi:v1:") {
+		t.Fatalf("expected dpapi:v1: prefixes on disk, got %+v", diskItems)
+	}
+
+	// Subsequent load returns exact decrypted values.
+	reloaded, err := loadRemoteProfilesFromPath(path)
+	if err != nil {
+		t.Fatalf("loadRemoteProfilesFromPath(migrated): %v", err)
+	}
+	if len(reloaded) != 1 || reloaded[0].Password != "TopSecretRdpPw!" || reloaded[0].TunnelToken != "room-secret-xyz" {
+		t.Fatalf("reload roundtrip mismatch: %+v", reloaded)
+	}
+}
+
+func TestWriteAndDeleteWindowsRdpCredential(t *testing.T) {
+	target := fmt.Sprintf("TERMSRV/ldq-unit-test-%d.invalid", time.Now().UnixNano())
+	user := `CORP\Alice`
+	pass := "P@ssw0rd-测试密钥!"
+
+	t.Cleanup(func() {
+		DeleteTemporaryRdpCredential(target)
+	})
+	if err := writeTemporaryRdpCredential(target, user, pass); err != nil {
+		t.Fatalf("writeTemporaryRdpCredential: %v", err)
+	}
+	gotUser, gotPass, gotPersist, err := readTemporaryRdpCredentialForTest(target)
+	if err != nil {
+		t.Fatalf("readTemporaryRdpCredentialForTest: %v", err)
+	}
+	if gotUser != user || gotPass != pass || gotPersist != winCredPersistSession {
+		t.Fatalf("credential roundtrip mismatch: user=%q pass=%q persist=%d", gotUser, gotPass, gotPersist)
+	}
+
+	DeleteTemporaryRdpCredential(target)
+	if _, _, _, rErr := readTemporaryRdpCredentialForTest(target); rErr == nil {
+		t.Fatalf("expected credential to be deleted after DeleteTemporaryRdpCredential")
+	}
+}
+
+func TestMonitorClientSessionEntersHostUpdatingAndAutoReconnects(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "mgr-upd-srv",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	hostDir := t.TempDir()
+	host1, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		ServerToken:    "mgr-upd-srv",
+		Room:           "mgr-upd-room",
+		Token:          "mgr-upd-tok",
+		TargetAddr:     echoLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       hostDir,
+		AutoPinClients: true,
+		LanPairPort:    -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost(1): %v", err)
+	}
+	defer host1.Close()
+	host1Ctx, host1Cancel := context.WithCancel(ctx)
+	go func() { _ = host1.Run(host1Ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	tmpDir := t.TempDir()
+	var (
+		bridgeConn net.Conn
+		onlineFlag atomic.Bool
+	)
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		hostProbeFn: func(_ context.Context, targets []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+			out := make([]tunnel.HostProbeResult, len(targets))
+			for i, tg := range targets {
+				out[i] = tunnel.HostProbeResult{ProfileID: tg.ProfileID, Online: onlineFlag.Load()}
+			}
+			return out
+		},
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(40 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "upd-test-host",
+		Name:            "Update Test Host",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportRelayOnly,
+		TunnelServer:    srv.Addr().String(),
+		TunnelPort:      srvPort,
+		TunnelRoom:      "mgr-upd-room",
+		TunnelToken:     "mgr-upd-tok",
+		TunnelServerToken: "mgr-upd-srv",
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	if _, err := app.ConnectRemoteHost("upd-test-host"); err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+
+	updatingCh := make(chan struct{}, 4)
+	reconnectCh := make(chan int, 4)
+	go func() {
+		sc := bufio.NewScanner(bridgeConn)
+		for sc.Scan() {
+			var msg struct {
+				Cmd  string `json:"cmd"`
+				Port int    `json:"port"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil {
+				if msg.Cmd == "host_updating" {
+					select {
+					case updatingCh <- struct{}{}:
+					default:
+					}
+				} else if msg.Cmd == "reconnect" && msg.Port > 0 {
+					reconnectCh <- msg.Port
+				}
+			}
+		}
+	}()
+
+	// Simulate Inno Setup calling notify-updating then stopping old host.
+	resp := host1.HandleControlPipeRequest(tunnel.PipeRequest{Action: tunnel.PipeActionHostUpdating})
+	if !resp.OK {
+		t.Fatalf("PipeActionHostUpdating failed: %s", resp.Error)
+	}
+	host1Cancel()
+	_ = host1.Close()
+
+	select {
+	case <-updatingCh:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for viewer host_updating IPC command")
+	}
+
+	// Verify session stayed alive (Active=true, HostUpdating=true, Error="") instead of failing!
+	snapWait, err := app.GetRemoteClientSnapshot()
+	if err != nil || !snapWait.Session.Active || !snapWait.Session.HostUpdating || snapWait.Session.Error != "" {
+		t.Fatalf("expected session in clean HostUpdating wait state, got snap=%+v err=%v", snapWait.Session, err)
+	}
+
+	// Start upgraded host using the same persistent host identity StateDir, then mark probe online.
+	host2, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		ServerToken:    "mgr-upd-srv",
+		Room:           "mgr-upd-room",
+		Token:          "mgr-upd-tok",
+		TargetAddr:     echoLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       hostDir,
+		AutoPinClients: true,
+		LanPairPort:    -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost(2): %v", err)
+	}
+	defer host2.Close()
+	go func() { _ = host2.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+	onlineFlag.Store(true)
+
+	select {
+	case port := <-reconnectCh:
+		if port <= 0 {
+			t.Fatalf("expected positive reconnect port, got %d", port)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for auto-reconnect after upgraded host started")
+	}
+
+	snapRecovered, err := app.GetRemoteClientSnapshot()
+	if err != nil || !snapRecovered.Session.Active || snapRecovered.Session.HostUpdating {
+		t.Fatalf("expected recovered active session with HostUpdating=false, got %+v err=%v", snapRecovered.Session, err)
+	}
+}
+
+func TestRemoteProfileRelayServersDPAPIAndPairedMerge(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+
+	paired := &tunnel.PairHostResult{
+		HostName:        "HETERO-PC",
+		HostFingerprint: strings.Repeat("B", 64),
+		ServerHost:      "relay1.example.com:34880",
+		ServerPort:      34880,
+		ServerAddrs:     []string{"relay1.example.com:34880", "relay2.example.com:34880"},
+		RelayServers: []tunnel.RelayServerEntry{
+			{Addr: "relay1.example.com:34880", Token: "tok-alpha"},
+			{Addr: "relay2.example.com:34880", Token: ""},
+		},
+		Room:  "hetero-pc",
+		Token: "room-secret-9",
+	}
+	list, created := mergePairedRemoteProfile(nil, paired)
+	if len(list) != 1 || len(created.RelayServers) != 2 {
+		t.Fatalf("expected 2 RelayServers on merged profile, got %+v", created.RelayServers)
+	}
+	if created.RelayServers[0].Token != "tok-alpha" || created.RelayServers[1].Token != "" {
+		t.Fatalf("expected distinct per-relay tokens preserved, got %+v", created.RelayServers)
+	}
+
+	if _, err := app.SaveRemoteProfile(created); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	// Verify per-relay secrets are DPAPI-encrypted on disk (plaintext never written raw).
+	rawBytes, err := os.ReadFile(filepath.Join(app.resolveClientStateDir(), clientProfilesFileName))
+	if err != nil {
+		t.Fatalf("ReadFile remote hosts: %v", err)
+	}
+	rawJSON := string(rawBytes)
+	if strings.Contains(rawJSON, "tok-alpha") {
+		t.Fatalf("expected relay token encrypted on disk, found plaintext in %s", rawJSON)
+	}
+
+	// Verify reload decrypts RelayServers transparently.
+	snap, err := app.GetRemoteClientSnapshot()
+	if err != nil || len(snap.Profiles) != 1 || len(snap.Profiles[0].RelayServers) != 2 {
+		t.Fatalf("unexpected reloaded snapshot: %+v (err=%v)", snap.Profiles, err)
+	}
+	if snap.Profiles[0].RelayServers[0].Token != "tok-alpha" || snap.Profiles[0].RelayServers[1].Token != "" {
+		t.Fatalf("unexpected decrypted RelayServers after reload: %+v", snap.Profiles[0].RelayServers)
+	}
+
+	// Verify paired profile preserves strictly paired RelayServers even if ServerAddrs has extra items.
+	pairedStrict := &tunnel.PairHostResult{
+		HostName:        "STRICT-V4-PC",
+		HostFingerprint: strings.Repeat("C", 64),
+		ServerHost:      "198.51.100.10",
+		ServerPort:      34880,
+		ServerAddrs:     []string{"198.51.100.10:34880", "[2001:db8::99]:34880"},
+		RelayServers: []tunnel.RelayServerEntry{
+			{Name: "仅IPv4", Addr: "198.51.100.10:34880", Token: "tok-v4"},
+		},
+		Room:  "strict-v4",
+		Token: "room-secret-strict",
+	}
+	_, createdStrict := mergePairedRemoteProfile(nil, pairedStrict)
+	if len(createdStrict.RelayServers) != 1 || createdStrict.RelayServers[0].Addr != "198.51.100.10:34880" || createdStrict.TunnelServer != "198.51.100.10:34880" {
+		t.Fatalf("expected paired profile to keep only configured RelayServers without extra ServerAddrs, got relays=%+v tunnelServer=%q",
+			createdStrict.RelayServers, createdStrict.TunnelServer)
+	}
+}
+
+func TestGlobalRelayPoolBootstrapPairingAndPropagation(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+
+	// 1) Legacy profile auto-bootstraps into DPAPI-encrypted relay_pool.json on GetRemoteClientSnapshot.
+	pLegacy := normalizeRemoteProfile(RemoteHostProfile{
+		ID:           "legacy-1",
+		Name:         "Office-PC",
+		TunnelRoom:   "office",
+		TunnelToken:  "room-secret",
+		RelayServers: []tunnel.RelayServerEntry{{Addr: "relay1.example.com:34880", Token: "tok-1"}},
+	})
+	if err := saveRemoteProfilesAtomic(app.clientProfilesFilePath(), []RemoteHostProfile{pLegacy}); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	snap0, err := app.GetRemoteClientSnapshot()
+	if err != nil || len(snap0.RelayPool) != 1 || snap0.RelayPool[0].Name != "relay1" {
+		t.Fatalf("expected auto-bootstrapped relay pool, got %+v err=%v", snap0.RelayPool, err)
+	}
+	if len(snap0.Profiles[0].RelayPoolIDs) != 1 || snap0.Profiles[0].RelayPoolIDs[0] != snap0.RelayPool[0].ID {
+		t.Fatalf("expected legacy profile bound to bootstrapped pool ID, got %+v", snap0.Profiles[0].RelayPoolIDs)
+	}
+	poolDiskBytes, err := os.ReadFile(app.relayPoolFilePath())
+	if err != nil {
+		t.Fatalf("ReadFile relay_pool.json: %v", err)
+	}
+	if strings.Contains(string(poolDiskBytes), "tok-1") {
+		t.Fatalf("expected pool token DPAPI-encrypted on disk, got %s", string(poolDiskBytes))
+	}
+
+	// 2) Add a second unauthenticated entry and update the first entry -> propagates to profiles.
+	resAdd, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "香港开放节点",
+		Addr:  "hk.example.com:34880",
+		Token: "",
+	})
+	if err != nil || len(resAdd.RelayPool) != 2 {
+		t.Fatalf("SaveRelayPoolEntry(add): %+v err=%v", resAdd, err)
+	}
+	hkID := resAdd.Entry.ID
+	gzID := resAdd.RelayPool[0].ID
+
+	// Duplicate canonical address with different ID must fail cleanly.
+	if _, dupErr := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name: "Dup",
+		Addr: "HK.EXAMPLE.COM:34880",
+	}); dupErr == nil {
+		t.Fatalf("expected duplicate relay addr error")
+	}
+
+	// Bind profile to both pool IDs via SaveRemoteProfile.
+	profToSave := resAdd.ClientSnapshot.Profiles[0]
+	profToSave.RelayPoolIDs = []string{gzID, hkID}
+	snapBound, err := app.SaveRemoteProfile(profToSave)
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile(with RelayPoolIDs): %v", err)
+	}
+	if len(snapBound.Profiles[0].RelayServers) != 2 || snapBound.Profiles[0].TunnelServer != "relay1.example.com:34880,hk.example.com:34880" {
+		t.Fatalf("expected profile expanded from RelayPoolIDs, got %+v", snapBound.Profiles[0])
+	}
+
+	// Updating pool entry secret/name propagates automatically to bound profiles.
+	resEdit, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		ID:    gzID,
+		Name:  "广州主节点",
+		Addr:  "gz-new.example.com:34880",
+		Token: "tok-1-rotated",
+	})
+	if err != nil {
+		t.Fatalf("SaveRelayPoolEntry(edit): %v", err)
+	}
+	if resEdit.ClientSnapshot.Profiles[0].RelayServers[0].Addr != "gz-new.example.com:34880" ||
+		resEdit.ClientSnapshot.Profiles[0].RelayServers[0].Token != "tok-1-rotated" {
+		t.Fatalf("expected pool edit propagated to profile, got %+v", resEdit.ClientSnapshot.Profiles[0].RelayServers)
+	}
+
+	// Deleting a pool entry unbinds it from profiles cleanly.
+	resDel, err := app.DeleteRelayPoolEntry(gzID)
+	if err != nil {
+		t.Fatalf("DeleteRelayPoolEntry: %v", err)
+	}
+	if len(resDel.RelayPool) != 1 || len(resDel.ClientSnapshot.Profiles[0].RelayPoolIDs) != 1 ||
+		resDel.ClientSnapshot.Profiles[0].RelayPoolIDs[0] != hkID {
+		t.Fatalf("expected deleted pool entry unbound cleanly, got pool=%+v profile=%+v",
+			resDel.RelayPool, resDel.ClientSnapshot.Profiles[0].RelayPoolIDs)
+	}
+}
+
+func TestRelayPoolPairingPreservesHostLabels(t *testing.T) {
+	st := relayPoolDiskState{
+		Entries: []RelayPoolEntry{
+			{
+				ID:    "relay-existing",
+				Name:  "控制器自定义标签",
+				Addr:  "existing.ldq.test:34880",
+				Token: "old-tok",
+			},
+		},
+		BootstrappedFromV1: true,
+	}
+	paired := []tunnel.RelayServerEntry{
+		{Name: "被控端叫广州", Addr: "existing.ldq.test:34880", Token: "rotated-tok"},
+		{Name: "腾讯云广州", Addr: "gz.ldq.test:34880", Token: "gz-tok"},
+		{Name: "", Addr: "fallback-node.ldq.test:34880", Token: ""},
+	}
+	ids, changed := ensurePoolEntriesForRelaysLocked(&st, paired, "Home-PC")
+	if !changed || len(ids) != 3 || len(st.Entries) != 3 {
+		t.Fatalf("expected 3 entries with changes, got changed=%v ids=%+v entries=%+v", changed, ids, st.Entries)
+	}
+	if st.Entries[0].Name != "控制器自定义标签" || st.Entries[0].Token != "rotated-tok" {
+		t.Fatalf("expected existing pool label preserved and token updated, got %+v", st.Entries[0])
+	}
+	if st.Entries[1].Name != "腾讯云广州" || st.Entries[1].Token != "gz-tok" {
+		t.Fatalf("expected paired host relay label preserved verbatim, got %+v", st.Entries[1])
+	}
+	if st.Entries[2].Name != "fallback-node" {
+		t.Fatalf("expected unnamed paired relay fallback suggestion, got %+v", st.Entries[2])
+	}
+
+	expanded, validIDs := expandPoolIDsToRelayServers(st.Entries, ids)
+	if len(validIDs) != 3 || expanded[1].Name != "腾讯云广州" {
+		t.Fatalf("expected expanded RelayServerEntry to carry Name, got %+v", expanded)
+	}
+}
+
+func TestSwitchRemoteRouteRejectsP2POnlyServerKeepsSessionAlive(t *testing.T) {
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		Token:        "p2p-switch-srv-tok",
+		DisableRelay: true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer nc.Close()
+				_, _ = io.Copy(nc, nc)
+			}(c)
+		}
+	}()
+
+	hostStateDir := t.TempDir()
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "p2p-switch-room",
+		Token:       "p2p-switch-tok",
+		ServerToken: "p2p-switch-srv-tok",
+		TargetAddr:  echoLn.Addr().String(),
+		BindIP:      "127.0.0.1",
+		StateDir:    hostStateDir,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	tmpDir := t.TempDir()
+	var (
+		launchedPort int
+		bridgeConn   net.Conn
+	)
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			launchedPort = port
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(50 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "p2p-only-client-prof",
+		Name:            "P2P Only Node Test",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportP2PFirst,
+		TunnelServer:    srv.Addr().String(),
+		TunnelPort:      srvPort,
+		TunnelRoom:      "p2p-switch-room",
+		TunnelToken:     "p2p-switch-tok",
+		RelayServers:    []tunnel.RelayServerEntry{{Addr: srv.Addr().String(), Token: "p2p-switch-srv-tok"}},
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	snap1, err := app.ConnectRemoteHost("p2p-only-client-prof")
+	if err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+	if !snap1.Session.Active || !snap1.Session.RelayDisabled {
+		t.Fatalf("expected active session with RelayDisabled=true, got %+v", snap1.Session)
+	}
+
+	failMsgCh := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(bridgeConn)
+		for sc.Scan() {
+			var msg struct {
+				Cmd     string `json:"cmd"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil && msg.Cmd == "route_switch_failed" {
+				failMsgCh <- msg.Message
+			}
+		}
+	}()
+
+	connLive, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", launchedPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial active P2P forwarder: %v", err)
+	}
+	defer connLive.Close()
+	assertEcho := func(payload string) {
+		t.Helper()
+		_ = connLive.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, wErr := connLive.Write([]byte(payload)); wErr != nil {
+			t.Fatalf("write %q: %v", payload, wErr)
+		}
+		buf := make([]byte, len(payload))
+		if _, rErr := io.ReadFull(connLive, buf); rErr != nil {
+			t.Fatalf("read %q: %v", payload, rErr)
+		}
+		if string(buf) != payload {
+			t.Fatalf("echo mismatch: got %q want %q", string(buf), payload)
+		}
+	}
+	assertEcho("p2p-live-before")
+
+	// Direct desktop switch to relay must immediately fail with exact message and keep live connection open.
+	if _, swErr := app.SwitchRemoteRoute("relay-v4", srv.Addr().String()); swErr == nil || !strings.Contains(swErr.Error(), tunnel.ErrRelayDisabledByServer) {
+		t.Fatalf("expected SwitchRemoteRoute error %q, got %v", tunnel.ErrRelayDisabledByServer, swErr)
+	}
+	assertEcho("p2p-live-after-desktop-reject")
+
+	// Viewer IPC switch_route must emit route_switch_failed with exact prompt while keeping session alive.
+	_, _ = bridgeConn.Write([]byte(`{"cmd":"switch_route","kind":"relay-v4","addr":"` + srv.Addr().String() + `"}` + "\n"))
+	select {
+	case m := <-failMsgCh:
+		if !strings.Contains(m, tunnel.ErrRelayDisabledByServer) {
+			t.Fatalf("expected IPC route_switch_failed containing %q, got %q", tunnel.ErrRelayDisabledByServer, m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for viewer route_switch_failed IPC message")
+	}
+	assertEcho("p2p-live-after-ipc-reject")
+}

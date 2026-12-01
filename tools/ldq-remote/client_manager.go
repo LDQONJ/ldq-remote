@@ -1,0 +1,2087 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+const (
+	TransportP2PFirst  = "P2P_FIRST"
+	TransportRelayOnly = "RELAY_ONLY"
+	TransportDirectTCP = "DIRECT_TCP"
+
+	SessionProtocolRDP          = "RDP"
+	SessionProtocolDirectStream = "DIRECT_STREAM"
+	DefaultDirectStreamPort     = 34890
+
+	clientProfilesFileName = "client_profiles.json"
+)
+
+// RemoteHostProfile stores a saved target Windows machine managed by the desktop client,
+// mirroring the Android ConnectionProfile model for tunnel, credentials, RDP display, and DirectStream settings.
+type RemoteHostProfile struct {
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Host                string `json:"host"`
+	Port                int    `json:"port"`
+	StreamPort          int    `json:"streamPort"`
+	Username            string `json:"username"`
+	Password            string `json:"password"`
+	UnlockPassword      string `json:"unlockPassword"`
+	Domain              string `json:"domain"`
+	SessionProtocol     string `json:"sessionProtocol"` // RDP | DIRECT_STREAM
+	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
+	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
+	TunnelServer        string                    `json:"tunnelServer"`
+	RelayServers        []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	RelayPoolIDs        []string                  `json:"relayPoolIds,omitempty"`
+	TunnelPort          int                       `json:"tunnelPort"`
+	TunnelRoom          string `json:"tunnelRoom"`
+	TunnelToken         string `json:"tunnelToken"`
+	TunnelServerToken   string `json:"tunnelServerToken"`
+	PeerCertFingerprint string `json:"peerCertFingerprint"`
+	WallpaperHash       string `json:"wallpaperHash,omitempty"`
+	Fullscreen          bool   `json:"fullscreen"`
+	Width               int    `json:"width"`        // 0 = native/auto
+	Height              int    `json:"height"`       // 0 = native/auto
+	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
+	RedirectAudio       bool   `json:"redirectAudio"`
+	RedirectClipboard   bool   `json:"redirectClipboard"`
+	DynamicResolution   bool   `json:"dynamicResolution"`
+	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
+	StreamFps           int    `json:"streamFps"`         // 15..120 (default 60)
+	TargetBitrateMbps   int    `json:"targetBitrateMbps"` // 0 = auto, or 1..100
+	PreferHevc          bool   `json:"preferHevc"`
+	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
+	PrivacyScreen       bool   `json:"privacyScreen"`
+	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
+	LockOnDisconnect    bool   `json:"lockOnDisconnect"`
+	BlockHostInput      bool   `json:"blockHostInput"`
+	UpdatedAtMs         int64  `json:"updatedAtMs"`
+}
+
+// UnmarshalJSON defaults InterceptSystemKeys and DirectStream convenience options when reading
+// legacy saved profiles while preserving explicit false values.
+func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
+	type alias RemoteHostProfile
+	aux := struct {
+		*alias
+		RawIntercept    *bool   `json:"interceptSystemKeys"`
+		RawPreferHevc   *bool   `json:"preferHevc"`
+		RawUseVdd       *bool   `json:"useVirtualDisplay"`
+		RawAutoUnlock   *bool   `json:"autoUnlockWindows"`
+		RawUnlockPass   *string `json:"unlockPassword"`
+	}{
+		alias: (*alias)(p),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.RawIntercept == nil {
+		p.InterceptSystemKeys = true
+	} else {
+		p.InterceptSystemKeys = *aux.RawIntercept
+	}
+	if aux.RawPreferHevc == nil {
+		p.PreferHevc = true
+	} else {
+		p.PreferHevc = *aux.RawPreferHevc
+	}
+	if aux.RawUseVdd == nil {
+		p.UseVirtualDisplay = true
+	} else {
+		p.UseVirtualDisplay = *aux.RawUseVdd
+	}
+	if aux.RawAutoUnlock == nil {
+		p.AutoUnlockWindows = true
+	} else {
+		p.AutoUnlockWindows = *aux.RawAutoUnlock
+	}
+	if aux.RawUnlockPass == nil {
+		if strings.EqualFold(strings.TrimSpace(p.SessionProtocol), SessionProtocolDirectStream) && p.Password != "" {
+			p.UnlockPassword = p.Password
+		}
+	} else {
+		p.UnlockPassword = *aux.RawUnlockPass
+	}
+	return nil
+}
+
+// PairRemoteHostRequest represents parameters from the Windows UI pairing dialog.
+type PairRemoteHostRequest struct {
+	DeviceName   string   `json:"deviceName"`
+	PinCode      string   `json:"pinCode,omitempty"`
+	QRURI        string   `json:"qrUri,omitempty"`
+	ServerAddr   string   `json:"serverAddr,omitempty"`
+	ServerPort   int      `json:"serverPort,omitempty"`
+	RelayPoolIDs []string `json:"relayPoolIds,omitempty"`
+	TimeoutMs    int      `json:"timeoutMs,omitempty"`
+}
+
+// PairRemoteHostResponse returns the updated client snapshot and newly paired profile.
+type PairRemoteHostResponse struct {
+	Profile  RemoteHostProfile   `json:"profile"`
+	Snapshot RemoteClientSnapshot `json:"snapshot"`
+}
+
+// RemoteClientSessionView summarizes live RDP / DirectStream + tunnel state for the Windows UI.
+type RemoteClientSessionView struct {
+	Active          bool                        `json:"active"`
+	Connecting      bool                        `json:"connecting"`
+	ProfileID       string                      `json:"profileId,omitempty"`
+	ProfileName     string                      `json:"profileName,omitempty"`
+	SessionProtocol string                      `json:"sessionProtocol,omitempty"`
+	TransportMode   string                      `json:"transportMode,omitempty"`
+	TargetEndpoint  string                      `json:"targetEndpoint,omitempty"`
+	ModeLabel       string                      `json:"modeLabel,omitempty"`
+	ActiveRoute     string                      `json:"activeRoute,omitempty"`
+	ActiveAddr      string                      `json:"activeAddr,omitempty"`
+	ActiveFamily    string                      `json:"activeFamily,omitempty"`
+	RemoteAddr      string                      `json:"remoteAddr,omitempty"`
+	LocalPort       int                         `json:"localPort,omitempty"`
+	LocalStreamPort int                         `json:"localStreamPort,omitempty"`
+	RdpRunning      bool                        `json:"rdpRunning"`
+	RdpPid          int                         `json:"rdpPid,omitempty"`
+	RttMs           float64                     `json:"rttMs,omitempty"`
+	MinRttMs        float64                     `json:"minRttMs,omitempty"`
+	JitterMs        float64                     `json:"jitterMs,omitempty"`
+	LossPercent     float64                     `json:"lossPercent,omitempty"`
+	BytesSent       uint64                      `json:"bytesSent,omitempty"`
+	BytesReceived   uint64                      `json:"bytesReceived,omitempty"`
+	StartedAtMs     int64                       `json:"startedAtMs,omitempty"`
+	PeerFingerprintShort string                 `json:"peerFingerprintShort,omitempty"`
+	UsingBuiltIn        bool                        `json:"usingBuiltIn"`
+	HostUpdating        bool                        `json:"hostUpdating,omitempty"`
+	HostUpdatingWaitSec int                         `json:"hostUpdatingWaitSec,omitempty"`
+	RelayDisabled       bool                        `json:"relayDisabled,omitempty"`
+	LastNotice          string                      `json:"lastNotice,omitempty"`
+	Error               string                      `json:"error,omitempty"`
+	CandidateStats      []tunnel.RouteQualityMetric `json:"candidateStats,omitempty"`
+}
+
+// RemoteClientSnapshot bundles local client identity, saved hosts, and live session state.
+type RemoteClientSnapshot struct {
+	LocalDeviceName  string                          `json:"localDeviceName"`
+	LocalFingerprint string                          `json:"localFingerprint"`
+	LocalShortFP     string                          `json:"localShortFingerprint"`
+	ProfilesPath     string                          `json:"profilesPath"`
+	SuggestedServer     string                          `json:"suggestedServer,omitempty"`
+	RelayPool           []RelayPoolEntry                `json:"relayPool"`
+	DefaultPairRelayIDs []string                        `json:"defaultPairRelayIds"`
+	Profiles            []RemoteHostProfile             `json:"profiles"`
+	Session          RemoteClientSessionView         `json:"session"`
+	HostStatuses     map[string]RemoteHostLiveStatus `json:"hostStatuses"`
+	Wallpapers       map[string]string               `json:"wallpapers"`
+}
+
+type activeClientSession struct {
+	profile         RemoteHostProfile
+	sess            *tunnel.ClientSession
+	tunnelCtx       context.Context
+	tunnelCancel    context.CancelFunc
+	localPort       int
+	localStreamPort int
+	localRdpLn      net.Listener
+	rdpCmd          *exec.Cmd
+	rdpFilePath     string
+	credTarget      string
+	viewerBridge    *viewerSessionBridge
+	usingBuiltIn    bool
+	preferredRoute  string
+	preferredAddr   string
+	startedAtMs     int64
+	lastSwitchAt    time.Time
+	lastNotice         string
+	lastError          string
+	hostUpdating       bool
+	hostUpdatingSince  time.Time
+	hostUpdatingSettle time.Time
+	lastUpdateProbeAt  time.Time
+	recoveryInFlight   atomic.Bool
+	lastForceRetryAt   time.Time
+	retryNotifyCh      chan struct{}
+	monitorCancel      context.CancelFunc
+	closed             bool
+
+	switchMu       sync.Mutex
+	activeRdpMu    sync.Mutex
+	activeRdpConns map[net.Conn]*tunnel.ClientSession
+}
+
+func (s *activeClientSession) triggerRetryNow() {
+	if s == nil || s.retryNotifyCh == nil {
+		return
+	}
+	select {
+	case s.retryNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *activeClientSession) trackRdpConn(c net.Conn, owner *tunnel.ClientSession) {
+	if s == nil || c == nil {
+		return
+	}
+	s.activeRdpMu.Lock()
+	if s.activeRdpConns == nil {
+		s.activeRdpConns = make(map[net.Conn]*tunnel.ClientSession)
+	}
+	s.activeRdpConns[c] = owner
+	s.activeRdpMu.Unlock()
+}
+
+func (s *activeClientSession) untrackRdpConn(c net.Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	s.activeRdpMu.Lock()
+	delete(s.activeRdpConns, c)
+	s.activeRdpMu.Unlock()
+}
+
+func (s *activeClientSession) closeRdpConnsForSession(target *tunnel.ClientSession) {
+	if s == nil {
+		return
+	}
+	var toClose []net.Conn
+	s.activeRdpMu.Lock()
+	for c, owner := range s.activeRdpConns {
+		if target == nil || owner == target {
+			toClose = append(toClose, c)
+			delete(s.activeRdpConns, c)
+		}
+	}
+	s.activeRdpMu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+func newRandomProfileID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("host-%d", time.Now().UnixNano())
+}
+
+func normalizeSessionProtocol(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case SessionProtocolDirectStream, "STREAM":
+		return SessionProtocolDirectStream
+	default:
+		return SessionProtocolRDP
+	}
+}
+
+func normalizeTransportMode(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case TransportRelayOnly, "RELAY":
+		return TransportRelayOnly
+	case TransportDirectTCP, "TCP":
+		return TransportDirectTCP
+	default:
+		return TransportP2PFirst
+	}
+}
+
+func stripDefaultPortFromSpec(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		if idx := strings.Index(trimmed, "]"); idx > 0 {
+			return trimmed[1:idx]
+		}
+	}
+	firstColon := strings.IndexByte(trimmed, ':')
+	lastColon := strings.LastIndexByte(trimmed, ':')
+	if firstColon >= 0 && firstColon == lastColon {
+		return trimmed[:firstColon]
+	}
+	return trimmed
+}
+
+func isHostMirroringTunnelServer(host, tunnelServer string, tunnelPort int) bool {
+	cleanHost := strings.TrimSpace(host)
+	if cleanHost == "" {
+		return false
+	}
+	cleanServer := strings.TrimSpace(tunnelServer)
+	if cleanServer == "" {
+		return false
+	}
+	if strings.EqualFold(cleanHost, cleanServer) {
+		return true
+	}
+	if tunnelPort <= 0 || tunnelPort > 65535 {
+		tunnelPort = 34880
+	}
+	bareHost := stripDefaultPortFromSpec(cleanHost)
+	for _, entry := range strings.Split(cleanServer, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		entryBare := stripDefaultPortFromSpec(entry)
+		entryWithPort := entry
+		if !strings.Contains(entry, ":") {
+			entryWithPort = fmt.Sprintf("%s:%d", entry, tunnelPort)
+		}
+		if strings.EqualFold(cleanHost, entry) ||
+			strings.EqualFold(cleanHost, entryWithPort) ||
+			strings.EqualFold(bareHost, entryBare) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
+	if strings.TrimSpace(p.ID) == "" {
+		p.ID = newRandomProfileID()
+	}
+	p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
+	p.TransportMode = normalizeTransportMode(p.TransportMode)
+	if p.Port <= 0 || p.Port > 65535 {
+		p.Port = 3389
+	}
+	if p.StreamPort <= 0 || p.StreamPort > 65535 {
+		p.StreamPort = DefaultDirectStreamPort
+	}
+	if p.StreamFps <= 0 {
+		p.StreamFps = 60
+	} else if p.StreamFps < 15 {
+		p.StreamFps = 15
+	} else if p.StreamFps > 120 {
+		p.StreamFps = 120
+	}
+	if p.TargetBitrateMbps < 0 {
+		p.TargetBitrateMbps = 0
+	} else if p.TargetBitrateMbps > 100 {
+		p.TargetBitrateMbps = 100
+	}
+	if !p.UseVirtualDisplay {
+		p.PrivacyScreen = false
+	}
+	if p.TunnelPort <= 0 || p.TunnelPort > 65535 {
+		p.TunnelPort = 34880
+	}
+	if len(p.RelayPoolIDs) > 0 {
+		seenPID := make(map[string]bool, len(p.RelayPoolIDs))
+		cleanPIDs := make([]string, 0, len(p.RelayPoolIDs))
+		for _, rawID := range p.RelayPoolIDs {
+			pid := strings.TrimSpace(rawID)
+			if pid != "" && !seenPID[pid] {
+				seenPID[pid] = true
+				cleanPIDs = append(cleanPIDs, pid)
+			}
+		}
+		p.RelayPoolIDs = cleanPIDs
+	}
+	if len(p.RelayServers) > 0 {
+		p.RelayServers = tunnel.NormalizeRelayServerEntries(p.RelayServers, p.TunnelPort)
+		if len(p.RelayServers) > 0 {
+			p.TunnelServer = tunnel.RelayServerAddrsString(p.RelayServers, p.TunnelPort)
+			commonTok := p.RelayServers[0].Token
+			uniform := true
+			for _, re := range p.RelayServers[1:] {
+				if re.Token != commonTok {
+					uniform = false
+					break
+				}
+			}
+			if uniform {
+				p.TunnelServerToken = commonTok
+			} else {
+				p.TunnelServerToken = ""
+			}
+		} else {
+			p.RelayServers = nil
+			p.TunnelServer = ""
+		}
+	} else {
+		p.TunnelServer = tunnel.MergeJNIServerAddr(strings.TrimSpace(p.TunnelServer), p.TunnelPort)
+	}
+	p.Host = strings.TrimSpace(p.Host)
+	if p.TransportMode != TransportDirectTCP && isHostMirroringTunnelServer(p.Host, p.TunnelServer, p.TunnelPort) {
+		p.Host = ""
+	}
+	p.Username = strings.TrimSpace(p.Username)
+	p.Domain = strings.TrimSpace(p.Domain)
+	p.TunnelRoom = strings.TrimSpace(p.TunnelRoom)
+	if p.TunnelRoom == "" {
+		p.TunnelRoom = "win-pc"
+	}
+	p.PeerCertFingerprint = tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
+	if p.Width < 0 {
+		p.Width = 0
+	} else if p.Width > 0 {
+		p.Width = clampEvenDimension(p.Width, 640, 3840)
+	}
+	if p.Height < 0 {
+		p.Height = 0
+	} else if p.Height > 0 {
+		p.Height = clampEvenDimension(p.Height, 480, 2400)
+	}
+	if p.Width == 0 || p.Height == 0 {
+		p.Width = 0
+		p.Height = 0
+	}
+	if p.ScalePercent <= 0 {
+		p.ScalePercent = 0
+	} else {
+		if p.ScalePercent < 100 {
+			p.ScalePercent = 100
+		} else if p.ScalePercent > 500 {
+			p.ScalePercent = 500
+		}
+	}
+	if strings.TrimSpace(p.Name) == "" {
+		switch {
+		case p.TransportMode == TransportDirectTCP && p.Host != "":
+			p.Name = p.Host
+		case p.TunnelRoom != "":
+			p.Name = p.TunnelRoom
+		default:
+			p.Name = "Windows 主机"
+		}
+	}
+	if p.UpdatedAtMs <= 0 {
+		p.UpdatedAtMs = time.Now().UnixMilli()
+	}
+	return p
+}
+
+func clampEvenDimension(v, minV, maxV int) int {
+	if v < minV {
+		v = minV
+	} else if v > maxV {
+		v = maxV
+	}
+	v &^= 1
+	if v < minV {
+		return minV
+	}
+	return v
+}
+
+func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairHostResult) ([]RemoteHostProfile, RemoteHostProfile) {
+	hostFP := tunnel.NormalizeFingerprint(paired.HostFingerprint)
+	srvPort := paired.ServerPort
+	if srvPort <= 0 || srvPort > 65535 {
+		srvPort = 34880
+	}
+	pairedRelays := tunnel.NormalizeRelayServerEntries(paired.RelayServers, srvPort)
+	var mergedSrv string
+	if len(pairedRelays) > 0 {
+		mergedSrv = tunnel.RelayServerAddrsString(pairedRelays, srvPort)
+	} else {
+		mergedSrv = tunnel.MergeServerAddrStrings(strings.TrimSpace(paired.ServerHost), paired.ServerAddrs, paired.ServerPort)
+		if mergedSrv != "" {
+			pairedRelays = tunnel.ResolveEffectiveRelayEntries(nil, mergedSrv, paired.ServerToken, "", srvPort)
+		}
+	}
+	rdpPort := paired.TargetPort
+	if rdpPort <= 0 || rdpPort > 65535 {
+		rdpPort = 3389
+	}
+
+	streamPort := paired.StreamPort
+	if streamPort <= 0 || streamPort > 65535 {
+		streamPort = DefaultDirectStreamPort
+	}
+
+	matchIdx := -1
+	if len(hostFP) == 64 {
+		for i, item := range existing {
+			if tunnel.NormalizeFingerprint(item.PeerCertFingerprint) == hostFP {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx < 0 {
+		for i, item := range existing {
+			if item.PeerCertFingerprint == "" &&
+				strings.EqualFold(item.TunnelRoom, paired.Room) &&
+				strings.EqualFold(item.TunnelServer, mergedSrv) {
+				matchIdx = i
+				break
+			}
+		}
+	}
+
+	nowMs := time.Now().UnixMilli()
+	if matchIdx >= 0 {
+		prev := existing[matchIdx]
+		name := strings.TrimSpace(prev.Name)
+		if name == "" || name == "Windows 主机" {
+			name = strings.TrimSpace(paired.HostName)
+		}
+		if name == "" {
+			name = "Windows 主机"
+		}
+		transport := prev.TransportMode
+		if transport == "" || transport == TransportDirectTCP {
+			transport = TransportP2PFirst
+		}
+		preservedDirectHost := prev.Host
+		if isHostMirroringTunnelServer(preservedDirectHost, mergedSrv, srvPort) ||
+			isHostMirroringTunnelServer(preservedDirectHost, prev.TunnelServer, prev.TunnelPort) {
+			preservedDirectHost = ""
+		}
+		next := normalizeRemoteProfile(RemoteHostProfile{
+			ID:                  prev.ID,
+			Name:                name,
+			Host:                preservedDirectHost,
+			Port:                rdpPort,
+			StreamPort:          streamPort,
+			Username:            prev.Username,
+			Password:            prev.Password,
+			Domain:              prev.Domain,
+			SessionProtocol:     prev.SessionProtocol,
+			TransportMode:       transport,
+			AutoSwitchRelay:     prev.AutoSwitchRelay,
+			TunnelServer:        mergedSrv,
+			RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
+			TunnelPort:          srvPort,
+			TunnelRoom:          paired.Room,
+			TunnelToken:         paired.Token,
+			TunnelServerToken:   paired.ServerToken,
+			PeerCertFingerprint: hostFP,
+			WallpaperHash:       firstNonEmptyStr(strings.TrimSpace(paired.WallpaperHash), prev.WallpaperHash),
+			Fullscreen:          prev.Fullscreen,
+			Width:               prev.Width,
+			Height:              prev.Height,
+			ScalePercent:        prev.ScalePercent,
+			RedirectAudio:       prev.RedirectAudio,
+			RedirectClipboard:   prev.RedirectClipboard,
+			DynamicResolution:   prev.DynamicResolution,
+			InterceptSystemKeys: prev.InterceptSystemKeys,
+			StreamFps:           prev.StreamFps,
+			TargetBitrateMbps:   prev.TargetBitrateMbps,
+			PreferHevc:          prev.PreferHevc,
+			UseVirtualDisplay:   prev.UseVirtualDisplay,
+			PrivacyScreen:       prev.PrivacyScreen,
+			AutoUnlockWindows:   prev.AutoUnlockWindows,
+			UnlockPassword:      prev.UnlockPassword,
+			LockOnDisconnect:    prev.LockOnDisconnect,
+			BlockHostInput:      prev.BlockHostInput,
+			UpdatedAtMs:         nowMs,
+		})
+		out := append([]RemoteHostProfile(nil), existing...)
+		out[matchIdx] = next
+		return out, next
+	}
+
+	hostName := strings.TrimSpace(paired.HostName)
+	if hostName == "" {
+		hostName = paired.Room
+	}
+	if hostName == "" {
+		hostName = "Windows 主机"
+	}
+	created := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                  newRandomProfileID(),
+		Name:                hostName,
+		Host:                "",
+		Port:                rdpPort,
+		StreamPort:          streamPort,
+		SessionProtocol:     SessionProtocolRDP,
+		TransportMode:       TransportP2PFirst,
+		AutoSwitchRelay:     true,
+		TunnelServer:        mergedSrv,
+		RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
+		TunnelPort:          srvPort,
+		TunnelRoom:          paired.Room,
+		TunnelToken:         paired.Token,
+		TunnelServerToken:   paired.ServerToken,
+		PeerCertFingerprint: hostFP,
+		WallpaperHash:       strings.TrimSpace(paired.WallpaperHash),
+		Fullscreen:          true,
+		Width:               0,
+		Height:              0,
+		ScalePercent:        0,
+		RedirectAudio:       true,
+		RedirectClipboard:   true,
+		DynamicResolution:   true,
+		InterceptSystemKeys: true,
+		StreamFps:           60,
+		TargetBitrateMbps:   0,
+		PreferHevc:          true,
+		UseVirtualDisplay:   true,
+		PrivacyScreen:       false,
+		AutoUnlockWindows:   true,
+		LockOnDisconnect:    false,
+		UpdatedAtMs:         nowMs,
+	})
+	out := append(append([]RemoteHostProfile(nil), existing...), created)
+	return out, created
+}
+
+func isDirWritableForClient(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(dir, ".ldq-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func (a *App) resolveClientStateDir() string {
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		return strings.TrimSpace(a.stateDirOverride)
+	}
+	userDir := tunnel.DefaultStateDir()
+	stateDir, _ := a.resolveServiceMeta()
+	if stateDir != "" {
+		if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
+			cleanProg := strings.ToLower(filepath.Clean(progData))
+			cleanState := strings.ToLower(filepath.Clean(stateDir))
+			if cleanState == cleanProg || strings.HasPrefix(cleanState, cleanProg+string(filepath.Separator)) {
+				return userDir
+			}
+		}
+		if isDirWritableForClient(stateDir) {
+			return stateDir
+		}
+	}
+	return userDir
+}
+
+func (a *App) loadClientIdentityCached(stateDir string) (fp, shortFP string) {
+	idPath := filepath.Join(stateDir, "client_identity.json")
+	if st, statErr := os.Stat(idPath); statErr == nil {
+		a.clientIDMu.Lock()
+		c := a.clientIDCache
+		a.clientIDMu.Unlock()
+		if c.path == idPath && c.modTimeNano == st.ModTime().UnixNano() && c.size == st.Size() && c.fp != "" {
+			return c.fp, c.shortFP
+		}
+	}
+	id, err := tunnel.LoadOrCreateIdentity(idPath, "ldq-rdp-client")
+	if err != nil {
+		return "", ""
+	}
+	fp = id.Fingerprint
+	shortFP = tunnel.ShortFingerprint(fp)
+	if st, err2 := os.Stat(idPath); err2 == nil {
+		a.clientIDMu.Lock()
+		a.clientIDCache = clientIDCacheEntry{
+			path:        idPath,
+			modTimeNano: st.ModTime().UnixNano(),
+			size:        st.Size(),
+			fp:          fp,
+			shortFP:     shortFP,
+		}
+		a.clientIDMu.Unlock()
+	}
+	return fp, shortFP
+}
+
+func (a *App) clientProfilesFilePath() string {
+	return filepath.Join(a.resolveClientStateDir(), clientProfilesFileName)
+}
+
+func loadRemoteProfilesFromPath(path string) ([]RemoteHostProfile, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []RemoteHostProfile{}, nil
+		}
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return []RemoteHostProfile{}, nil
+	}
+	var items []RemoteHostProfile
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	out := make([]RemoteHostProfile, 0, len(items))
+	needsMigration := false
+	for _, it := range items {
+		norm := normalizeRemoteProfile(it)
+		secretFields := []*string{
+			&norm.Password,
+			&norm.UnlockPassword,
+			&norm.TunnelToken,
+			&norm.TunnelServerToken,
+		}
+		for i := range norm.RelayServers {
+			secretFields = append(secretFields, &norm.RelayServers[i].Token)
+		}
+		for _, sp := range secretFields {
+			plain, wasPlain, decErr := unprotectProfileSecret(*sp)
+			if decErr != nil {
+				return nil, fmt.Errorf("解密设备配置凭据失败: %w", decErr)
+			}
+			if wasPlain && plain != "" {
+				needsMigration = true
+			}
+			*sp = plain
+		}
+		out = append(out, norm)
+	}
+	if needsMigration {
+		_ = saveRemoteProfilesAtomic(path, out)
+	}
+	return out, nil
+}
+
+func saveRemoteProfilesAtomic(path string, profiles []RemoteHostProfile) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	diskItems := make([]RemoteHostProfile, 0, len(profiles))
+	for _, p := range profiles {
+		norm := normalizeRemoteProfile(p)
+		secretFields := []*string{
+			&norm.Password,
+			&norm.UnlockPassword,
+			&norm.TunnelToken,
+			&norm.TunnelServerToken,
+		}
+		for i := range norm.RelayServers {
+			secretFields = append(secretFields, &norm.RelayServers[i].Token)
+		}
+		for _, sp := range secretFields {
+			enc, err := protectProfileSecret(*sp)
+			if err != nil {
+				return fmt.Errorf("加密设备配置凭据失败: %w", err)
+			}
+			*sp = enc
+		}
+		diskItems = append(diskItems, norm)
+	}
+	data, err := json.MarshalIndent(diskItems, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return tunnel.RestrictFileToCurrentUserAndAdmins(path)
+}
+
+func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
+	stateDir := a.resolveClientStateDir()
+	_, suggestedSrv := a.resolveServiceMeta()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	poolSt, _ := a.ensureRelayPoolBootstrapped(nil, false)
+
+	a.clientMu.Lock()
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	sessionView := a.buildSessionViewLocked()
+	a.clientMu.Unlock()
+
+	if loadErr != nil {
+		return RemoteClientSnapshot{}, loadErr
+	}
+
+	localFP, shortFP := a.loadClientIdentityCached(stateDir)
+	statuses := a.snapshotHostStatuses(profiles, sessionView)
+	wallpapers := a.loadHostWallpapersLocked(stateDir, profiles)
+
+	poolEntries := poolSt.Entries
+	if poolEntries == nil {
+		poolEntries = []RelayPoolEntry{}
+	}
+	return RemoteClientSnapshot{
+		LocalDeviceName:     tunnel.DefaultHostDisplayName(),
+		LocalFingerprint:    localFP,
+		LocalShortFP:        shortFP,
+		ProfilesPath:        profilesPath,
+		SuggestedServer:     suggestedSrv,
+		RelayPool:           poolEntries,
+		DefaultPairRelayIDs: poolSt.DefaultPairIDs,
+		Profiles:            profiles,
+		Session:             sessionView,
+		HostStatuses:        statuses,
+		Wallpapers:          wallpapers,
+	}, nil
+}
+
+func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, error) {
+	if len(raw.RelayPoolIDs) > 0 {
+		a.relayPoolMu.Lock()
+		st, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+		a.relayPoolMu.Unlock()
+		if poolErr != nil {
+			return RemoteClientSnapshot{}, poolErr
+		}
+		relays, validIDs := expandPoolIDsToRelayServers(st.Entries, raw.RelayPoolIDs)
+		raw.RelayPoolIDs = validIDs
+		raw.RelayServers = relays
+		raw.TunnelServer = tunnel.RelayServerAddrsString(relays, raw.TunnelPort)
+		raw.TunnelServerToken = uniformTokenFromRelayEntries(relays)
+	}
+	norm := normalizeRemoteProfile(raw)
+	norm.UpdatedAtMs = time.Now().UnixMilli()
+	if norm.TransportMode == TransportDirectTCP {
+		if norm.SessionProtocol == SessionProtocolDirectStream {
+			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
+		}
+		if norm.Host == "" {
+			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请填写被控电脑 IP 或域名")
+		}
+	} else {
+		if norm.TunnelServer == "" && len(norm.RelayServers) == 0 {
+			return RemoteClientSnapshot{}, errors.New("隧道模式请至少勾选一个中转服务器（可在「设置」中添加）")
+		}
+		if norm.TunnelToken == "" {
+			return RemoteClientSnapshot{}, errors.New("隧道模式请填写房间密钥，或使用配对自动同步密钥")
+		}
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	clearThumbForID := ""
+	a.clientMu.Lock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	replaced := false
+	for i, p := range profiles {
+		if p.ID == norm.ID {
+			endpointChanged := !strings.EqualFold(p.TunnelRoom, norm.TunnelRoom) ||
+				(p.PeerCertFingerprint != "" && norm.PeerCertFingerprint != "" &&
+					!strings.EqualFold(p.PeerCertFingerprint, norm.PeerCertFingerprint))
+			if endpointChanged {
+				norm.WallpaperHash = ""
+				clearThumbForID = p.ID
+			} else if norm.WallpaperHash == "" && p.WallpaperHash != "" {
+				norm.WallpaperHash = p.WallpaperHash
+			}
+			profiles[i] = norm
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		profiles = append(profiles, norm)
+	}
+	if err := saveRemoteProfilesAtomic(profilesPath, profiles); err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	var liveBridge *viewerSessionBridge
+	if a.activeClient != nil && a.activeClient.profile.ID == norm.ID {
+		a.activeClient.profile = norm
+		liveBridge = a.activeClient.viewerBridge
+	}
+	a.clientMu.Unlock()
+
+	if clearThumbForID != "" {
+		a.deleteHostWallpaperThumbnail(stateDir, clearThumbForID)
+	}
+
+	if liveBridge != nil {
+		liveBridge.SendSetIntercept(norm.InterceptSystemKeys)
+		if norm.SessionProtocol == SessionProtocolDirectStream {
+			liveBridge.SendStreamConfig(norm)
+		}
+	}
+
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RemoteClientSnapshot{}, errors.New("无效的设备 ID")
+	}
+
+	var toClose *activeClientSession
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	a.clientMu.Lock()
+	if a.activeClient != nil && a.activeClient.profile.ID == id {
+		toClose = a.activeClient
+		a.activeClient = nil
+	}
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		if toClose != nil {
+			a.teardownClientSession(toClose, true)
+		}
+		return RemoteClientSnapshot{}, err
+	}
+	filtered := make([]RemoteHostProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if p.ID != id {
+			filtered = append(filtered, p)
+		}
+	}
+	if err := saveRemoteProfilesAtomic(profilesPath, filtered); err != nil {
+		a.clientMu.Unlock()
+		if toClose != nil {
+			a.teardownClientSession(toClose, true)
+		}
+		return RemoteClientSnapshot{}, err
+	}
+	a.clientMu.Unlock()
+
+	a.deleteHostWallpaperThumbnail(stateDir, id)
+	if toClose != nil {
+		a.teardownClientSession(toClose, true)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse, error) {
+	pin := tunnel.NormalizePinCode(req.PinCode)
+	qr := strings.TrimSpace(req.QRURI)
+	if qr == "" && !tunnel.IsValidPinCode(pin) {
+		return PairRemoteHostResponse{}, errors.New("请输入完整的配对码或粘贴 ldq://pair 二维码链接")
+	}
+	deviceName := tunnel.SanitizeDeviceName(req.DeviceName)
+	if deviceName == "" {
+		deviceName = tunnel.DefaultHostDisplayName()
+	}
+
+	srvPort := req.ServerPort
+	if srvPort <= 0 || srvPort > 65535 {
+		srvPort = 34880
+	}
+	srvAddr := ""
+	if qr == "" && len(req.RelayPoolIDs) > 0 {
+		poolPath := a.relayPoolFilePath()
+		a.relayPoolMu.Lock()
+		st, _, poolErr := loadRelayPoolStateFromPath(poolPath)
+		if poolErr == nil {
+			relays, validIDs := expandPoolIDsToRelayServers(st.Entries, req.RelayPoolIDs)
+			srvAddr = tunnel.RelayServerAddrsString(relays, srvPort)
+			if !stringSlicesEqual(st.DefaultPairIDs, validIDs) {
+				st.DefaultPairIDs = validIDs
+				st.BootstrappedFromV1 = true
+				_ = saveRelayPoolStateAtomic(poolPath, st)
+			}
+		}
+		a.relayPoolMu.Unlock()
+	}
+	if strings.TrimSpace(req.ServerAddr) != "" {
+		mergedOverride := tunnel.MergeJNIServerAddr(req.ServerAddr, srvPort)
+		if srvAddr == "" {
+			srvAddr = mergedOverride
+		} else if mergedOverride != "" {
+			srvAddr = tunnel.MergeServerAddrStrings(srvAddr, strings.Split(mergedOverride, ","), srvPort)
+		}
+	}
+
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 18 * time.Second
+	}
+
+	stateDir := a.resolveClientStateDir()
+	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
+		IdentityDir: stateDir,
+		DeviceName:  deviceName,
+		QRURI:       qr,
+		PinCode:     pin,
+		ServerAddr:  srvAddr,
+		Timeout:     timeout,
+	})
+	if err != nil {
+		return PairRemoteHostResponse{}, err
+	}
+
+	// Guard against accidentally pairing this PC to itself and causing a recursive loop.
+	if localHostFP := a.localHostFingerprintBestEffort(stateDir); localHostFP != "" &&
+		tunnel.NormalizeFingerprint(res.HostFingerprint) == tunnel.NormalizeFingerprint(localHostFP) {
+		return PairRemoteHostResponse{}, errors.New("不能将本机配对为远控目标，请填写另一台 Windows 被控端的配对码或二维码")
+	}
+
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	poolPath := a.relayPoolFilePath()
+	a.clientMu.Lock()
+	existing, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	if loadErr != nil {
+		a.clientMu.Unlock()
+		return PairRemoteHostResponse{}, loadErr
+	}
+	updated, pairedProfile := mergePairedRemoteProfile(existing, res)
+
+	a.relayPoolMu.Lock()
+	poolSt, _, poolErr := loadRelayPoolStateFromPath(poolPath)
+	if poolErr == nil && len(pairedProfile.RelayServers) > 0 {
+		matchedIDs, poolChanged := ensurePoolEntriesForRelaysLocked(&poolSt, pairedProfile.RelayServers, pairedProfile.Name)
+		if len(matchedIDs) > 0 {
+			pairedProfile.RelayPoolIDs = matchedIDs
+			for i := range updated {
+				if updated[i].ID == pairedProfile.ID {
+					updated[i] = pairedProfile
+					break
+				}
+			}
+		}
+		if poolChanged {
+			_ = saveRelayPoolStateAtomic(poolPath, poolSt)
+		}
+	}
+	a.relayPoolMu.Unlock()
+
+	if err := saveRemoteProfilesAtomic(profilesPath, updated); err != nil {
+		a.clientMu.Unlock()
+		return PairRemoteHostResponse{}, err
+	}
+	a.clientMu.Unlock()
+
+	if res.WallpaperBase64 != "" {
+		a.savePairedWallpaperFromBase64(stateDir, pairedProfile.ID, res.WallpaperHash, res.WallpaperBase64)
+	}
+
+	snap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return PairRemoteHostResponse{}, snapErr
+	}
+	return PairRemoteHostResponse{
+		Profile:  pairedProfile,
+		Snapshot: snap,
+	}, nil
+}
+
+func (a *App) localHostFingerprintBestEffort(stateDir string) string {
+	if snap, err := a.collectSnapshot(false); err == nil && snap.HostFingerprint != "" {
+		return snap.HostFingerprint
+	}
+	if id, err := tunnel.LoadOrCreateIdentity(tunnel.HostIdentityFilePath(stateDir), "ldq-rdp-host-win-pc"); err == nil {
+		return id.Fingerprint
+	}
+	return ""
+}
+
+func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RemoteClientSnapshot{}, errors.New("请选择要连接的远端电脑")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	a.clientMu.Lock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	var targetProfile *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			cp := profiles[i]
+			targetProfile = &cp
+			break
+		}
+	}
+	if targetProfile == nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
+	}
+	prevActive := a.activeClient
+	a.activeClient = nil
+	a.clientMu.Unlock()
+
+	if prevActive != nil {
+		a.teardownClientSession(prevActive, true)
+	}
+
+	profile := normalizeRemoteProfile(*targetProfile)
+	var (
+		sess            *tunnel.ClientSession
+		tCtx            context.Context
+		tunnelCancel    context.CancelFunc
+		localRdpLn      net.Listener
+		localPort       int
+		localStreamPort int
+		rdpTargetIP     string
+		rdpPort         int
+	)
+
+	if profile.TransportMode == TransportDirectTCP {
+		if profile.SessionProtocol == SessionProtocolDirectStream {
+			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
+		}
+		if profile.Host == "" {
+			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请先填写被控电脑 IP 或域名")
+		}
+		rdpTargetIP = profile.Host
+		rdpPort = profile.Port
+	} else {
+		if profile.TunnelServer == "" || profile.TunnelToken == "" {
+			return RemoteClientSnapshot{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+		}
+		if a.clientDialFn == nil {
+			a.clientDialFn = defaultStartTunnelClient
+		}
+		tCtx, tunnelCancel = context.WithCancel(context.Background())
+		started, dialErr := a.clientDialFn(tCtx, buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0"))
+		if dialErr != nil {
+			tunnelCancel()
+			return RemoteClientSnapshot{}, dialErr
+		}
+		sess = started
+		localPort = sess.LocalPort()
+		localStreamPort = sess.LocalStreamPort()
+		rdpTargetIP = "127.0.0.1"
+		if profile.SessionProtocol == SessionProtocolDirectStream {
+			if localStreamPort <= 0 {
+				tunnelCancel()
+				_ = sess.Close()
+				return RemoteClientSnapshot{}, errors.New("当前隧道会话未启用串流端口，请升级或重启客户端")
+			}
+			rdpPort = localStreamPort
+		} else {
+			if stableLn, lnErr := net.Listen("tcp", "127.0.0.1:0"); lnErr == nil {
+				localRdpLn = stableLn
+				localPort = stableLn.Addr().(*net.TCPAddr).Port
+			}
+			rdpPort = localPort
+		}
+
+		st := sess.Status()
+		if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
+			profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+			a.persistUpdatedRemoteProfile(profilesPath, profile)
+		}
+	}
+
+	launchRes, launchErr := a.launchRemoteRdp(profile, rdpTargetIP, rdpPort)
+	if launchErr != nil {
+		if localRdpLn != nil {
+			_ = localRdpLn.Close()
+		}
+		if tunnelCancel != nil {
+			tunnelCancel()
+		}
+		if sess != nil {
+			_ = sess.Close()
+		}
+		return RemoteClientSnapshot{}, launchErr
+	}
+
+	launchNotice := "已启动 RDP 远控"
+	if profile.SessionProtocol == SessionProtocolDirectStream {
+		launchNotice = "已启动视频串流远控"
+	} else if !launchRes.UsingBuiltIn {
+		launchNotice = "已启动 RDP 远控"
+	}
+
+	monCtx, monCancel := context.WithCancel(context.Background())
+	active := &activeClientSession{
+		profile:         profile,
+		sess:            sess,
+		tunnelCtx:       tCtx,
+		tunnelCancel:    tunnelCancel,
+		localPort:       localPort,
+		localStreamPort: localStreamPort,
+		localRdpLn:      localRdpLn,
+		rdpCmd:          launchRes.Cmd,
+		rdpFilePath:     launchRes.RdpFilePath,
+		credTarget:      launchRes.CredTarget,
+		viewerBridge:    launchRes.ViewerBridge,
+		usingBuiltIn:    launchRes.UsingBuiltIn,
+		startedAtMs:     time.Now().UnixMilli(),
+		lastNotice:      launchNotice,
+		retryNotifyCh:   make(chan struct{}, 1),
+		monitorCancel:   monCancel,
+	}
+
+	a.clientMu.Lock()
+	a.activeClient = active
+	a.clientMu.Unlock()
+
+	if localRdpLn != nil {
+		go a.serveLocalRdpForwarder(active)
+	}
+
+	if launchRes.ViewerBridge != nil {
+		launchRes.ViewerBridge.bindSession(active)
+		view := a.buildSessionViewSnapshot(active)
+		launchRes.ViewerBridge.SendStats(view)
+	}
+	if launchRes.Cmd != nil {
+		go a.watchRdpProcessExit(active, launchRes.Cmd)
+	}
+	if sess != nil {
+		a.syncSessionWallpaperAsync(stateDir, profile, sess)
+		go a.monitorClientSession(monCtx, active)
+	}
+
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil || active.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	updated := active.profile
+	updated.Width = cmd.Width
+	updated.Height = cmd.Height
+	updated.ScalePercent = cmd.ScalePercent
+	updated.Fullscreen = cmd.Fullscreen
+	if cmd.InterceptSystemKeys != nil {
+		updated.InterceptSystemKeys = *cmd.InterceptSystemKeys
+	}
+	if cmd.StreamFps != nil {
+		updated.StreamFps = *cmd.StreamFps
+	}
+	if cmd.TargetBitrateMbps != nil {
+		updated.TargetBitrateMbps = *cmd.TargetBitrateMbps
+	}
+	if cmd.PreferHevc != nil {
+		updated.PreferHevc = *cmd.PreferHevc
+	}
+	if cmd.UseVirtualDisplay != nil {
+		updated.UseVirtualDisplay = *cmd.UseVirtualDisplay
+	}
+	if cmd.PrivacyScreen != nil {
+		updated.PrivacyScreen = *cmd.PrivacyScreen
+	}
+	if cmd.RedirectAudio != nil {
+		updated.RedirectAudio = *cmd.RedirectAudio
+	}
+	if cmd.LockOnDisconnect != nil {
+		updated.LockOnDisconnect = *cmd.LockOnDisconnect
+	}
+	if cmd.BlockHostInput != nil {
+		updated.BlockHostInput = *cmd.BlockHostInput
+	}
+	updated.UpdatedAtMs = time.Now().UnixMilli()
+	updated = normalizeRemoteProfile(updated)
+	active.profile = updated
+	a.clientMu.Unlock()
+
+	a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), updated)
+}
+
+func (a *App) buildSessionViewSnapshot(active *activeClientSession) RemoteClientSessionView {
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	if a.activeClient != active {
+		return RemoteClientSessionView{}
+	}
+	return a.buildSessionViewLocked()
+}
+
+func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("当前没有进行中的远控连接")
+	}
+	profile := active.profile
+	localPort := active.localPort
+	localStreamPort := active.localStreamPort
+	oldBridge := active.viewerBridge
+	oldCmd := active.rdpCmd
+	a.clientMu.Unlock()
+
+	if oldBridge != nil {
+		oldBridge.Close()
+	}
+	if oldCmd != nil && oldCmd.Process != nil {
+		_ = oldCmd.Process.Kill()
+	}
+
+	targetHost := profile.Host
+	targetPort := profile.Port
+	if profile.SessionProtocol == SessionProtocolDirectStream {
+		if profile.TransportMode == TransportDirectTCP {
+			targetPort = profile.StreamPort
+		} else {
+			if localStreamPort <= 0 {
+				return RemoteClientSnapshot{}, errors.New("隧道尚未分配串流端口")
+			}
+			targetHost = "127.0.0.1"
+			targetPort = localStreamPort
+		}
+	} else if profile.TransportMode != TransportDirectTCP {
+		if localPort <= 0 {
+			return RemoteClientSnapshot{}, errors.New("隧道尚未分配本地转发端口")
+		}
+		targetHost = "127.0.0.1"
+		targetPort = localPort
+	}
+
+	res, err := a.launchRemoteRdp(profile, targetHost, targetPort)
+	if err != nil {
+		return RemoteClientSnapshot{}, err
+	}
+
+	a.clientMu.Lock()
+	if a.activeClient == active && !active.closed {
+		if active.rdpFilePath != "" {
+			_ = os.Remove(active.rdpFilePath)
+		}
+		active.rdpCmd = res.Cmd
+		active.rdpFilePath = res.RdpFilePath
+		active.credTarget = res.CredTarget
+		active.viewerBridge = res.ViewerBridge
+		active.usingBuiltIn = res.UsingBuiltIn
+		active.lastNotice = "已重新打开远程桌面窗口"
+	} else {
+		if res.ViewerBridge != nil {
+			res.ViewerBridge.Close()
+		}
+		if res.RdpFilePath != "" {
+			_ = os.Remove(res.RdpFilePath)
+		}
+	}
+	a.clientMu.Unlock()
+
+	if res.ViewerBridge != nil && a.activeClient == active {
+		res.ViewerBridge.bindSession(active)
+		res.ViewerBridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+	if res.Cmd != nil {
+		go a.watchRdpProcessExit(active, res.Cmd)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil || active.sess == nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("当前连接未使用 P2P/中继隧道，无法切换线路")
+	}
+	sess := active.sess
+	a.clientMu.Unlock()
+
+	cleanKind := strings.TrimSpace(routeKind)
+	cleanAddr := strings.TrimSpace(routeAddr)
+	if err := sess.ValidateRouteSwitch(cleanKind, cleanAddr); err != nil {
+		return RemoteClientSnapshot{}, err
+	}
+
+	if err := a.rebuildActiveTunnel(active, cleanKind, cleanAddr, "已手动切换通信线路，RDP 会话将自动恢复"); err != nil {
+		return RemoteClientSnapshot{}, err
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) DisconnectRemoteClient() (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	active := a.activeClient
+	a.activeClient = nil
+	a.clientMu.Unlock()
+
+	if active != nil {
+		a.teardownClientSession(active, true)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) launchRemoteRdp(profile RemoteHostProfile, targetHost string, targetPort int) (rdpLaunchResult, error) {
+	if a.clientLaunchRdp != nil {
+		return a.clientLaunchRdp(profile, targetHost, targetPort)
+	}
+	return LaunchPreferredRemoteViewer(a, profile, targetHost, targetPort)
+}
+
+func defaultStartTunnelClient(ctx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+	return tunnel.StartClient(ctx, cfg)
+}
+
+func buildClientTunnelConfig(profile RemoteHostProfile, stateDir, prefRoute, prefAddr, listenAddr string) tunnel.ClientConfig {
+	return buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, "127.0.0.1:0")
+}
+
+func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr string) tunnel.ClientConfig {
+	mode := tunnel.ModeP2P
+	if profile.TransportMode == TransportRelayOnly {
+		mode = tunnel.ModeRelay
+	}
+	// If switching explicitly to a relay route during P2P_FIRST, keep mode consistent so Dial prioritizes relay.
+	if prefRoute == "relay-v4" || prefRoute == "relay-v6" {
+		mode = tunnel.ModeRelay
+	}
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+	if streamListenAddr == "" {
+		streamListenAddr = "127.0.0.1:0"
+	}
+	return tunnel.ClientConfig{
+		ServerAddr:             tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
+		RelayServers:           append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
+		Room:                   profile.TunnelRoom,
+		Token:                  profile.TunnelToken,
+		ServerToken:            profile.TunnelServerToken,
+		Mode:                   mode,
+		PreferredRoute:         prefRoute,
+		PreferredAddr:          prefAddr,
+		AllowRelayFallback:     true,
+		DisableAutoRelaySwitch: !profile.AutoSwitchRelay,
+		ListenAddr:             listenAddr,
+		StreamListenAddr:       streamListenAddr,
+		PunchTimeout:           2800 * time.Millisecond,
+		IdentityDir:            stateDir,
+		PeerFingerprint:        profile.PeerCertFingerprint,
+	}
+}
+
+func (a *App) persistUpdatedRemoteProfile(path string, updated RemoteHostProfile) {
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	profiles, err := loadRemoteProfilesFromPath(path)
+	if err != nil {
+		return
+	}
+	for i := range profiles {
+		if profiles[i].ID == updated.ID {
+			profiles[i] = normalizeRemoteProfile(updated)
+			_ = saveRemoteProfilesAtomic(path, profiles)
+			break
+		}
+	}
+}
+
+func (a *App) serveLocalRdpForwarder(active *activeClientSession) {
+	if active == nil || active.localRdpLn == nil {
+		return
+	}
+	for {
+		c, err := active.localRdpLn.Accept()
+		if err != nil {
+			return
+		}
+		a.clientMu.Lock()
+		closed := active.closed || a.activeClient != active
+		sess := active.sess
+		tCtx := active.tunnelCtx
+		a.clientMu.Unlock()
+		if closed || sess == nil {
+			_ = c.Close()
+			if closed {
+				return
+			}
+			continue
+		}
+		active.trackRdpConn(c, sess)
+		go func(conn net.Conn, targetSess *tunnel.ClientSession, ctx context.Context) {
+			defer active.untrackRdpConn(conn)
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			targetSess.ForwardTCP(ctx, conn)
+		}(c, sess, tCtx)
+	}
+}
+
+func (a *App) rebuildActiveTunnel(active *activeClientSession, prefRoute, prefAddr, notice string) error {
+	return a.rebuildActiveTunnelWithOptions(active, prefRoute, prefAddr, notice, 0, 0, 0, false)
+}
+
+func (a *App) rebuildActiveTunnelWithTimeout(active *activeClientSession, prefRoute, prefAddr, notice string, punchTimeout time.Duration) error {
+	return a.rebuildActiveTunnelWithOptions(active, prefRoute, prefAddr, notice, punchTimeout, 0, 0, false)
+}
+
+func (a *App) rebuildActiveTunnelWithOptions(
+	active *activeClientSession,
+	prefRoute, prefAddr, notice string,
+	punchTimeout, dialTimeout, totalTimeout time.Duration,
+	skipUnreachableRelays bool,
+) error {
+	if active == nil {
+		return errors.New("会话不存在")
+	}
+	active.switchMu.Lock()
+	defer active.switchMu.Unlock()
+
+	a.clientMu.Lock()
+	if a.activeClient != active || active.closed {
+		a.clientMu.Unlock()
+		return errors.New("会话已关闭")
+	}
+	profile := active.profile
+	oldSess := active.sess
+	oldCancel := active.tunnelCancel
+	fixedPort := active.localPort
+	fixedStreamPort := active.localStreamPort
+	hasStableRdpLn := active.localRdpLn != nil
+	wasUpdating := active.hostUpdating
+	a.clientMu.Unlock()
+
+	if !wasUpdating && oldSess != nil && oldSess.IsHostUpdating() {
+		a.enterHostUpdating(active)
+		return errors.New("host updating")
+	}
+	if oldSess != nil {
+		if err := oldSess.ValidateRouteSwitch(prefRoute, prefAddr); err != nil {
+			return err
+		}
+	}
+
+	oldHealthy := oldSess != nil && oldSess.Status().Connected
+	if !oldHealthy {
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if oldSess != nil {
+			_ = oldSess.Close()
+		}
+		active.closeRdpConnsForSession(oldSess)
+	}
+
+	stateDir := a.resolveClientStateDir()
+	listenAddr := "127.0.0.1:0"
+	if !hasStableRdpLn && fixedPort > 0 {
+		listenAddr = fmt.Sprintf("127.0.0.1:%d", fixedPort)
+	}
+	streamListenAddr := "127.0.0.1:0"
+	if profile.SessionProtocol == SessionProtocolDirectStream && fixedStreamPort > 0 {
+		streamListenAddr = fmt.Sprintf("127.0.0.1:%d", fixedStreamPort)
+	}
+	if a.clientDialFn == nil {
+		a.clientDialFn = defaultStartTunnelClient
+	}
+
+	newContext := func() (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.Background())
+	}
+	applyDialTimeouts := func(c *tunnel.ClientConfig) {
+		if punchTimeout > 0 {
+			c.PunchTimeout = punchTimeout
+		}
+		if dialTimeout > 0 {
+			c.DialTimeout = dialTimeout
+		}
+		if totalTimeout > 0 {
+			c.MaxTotalTimeout = totalTimeout
+		}
+		if skipUnreachableRelays {
+			c.SkipUnreachableRelays = true
+		}
+	}
+
+	dialCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr)
+	applyDialTimeouts(&dialCfg)
+	nextCtx, nextCancel := newContext()
+	nextSess, err := a.clientDialFn(nextCtx, dialCfg)
+	if err != nil && (streamListenAddr != "127.0.0.1:0" || listenAddr != "127.0.0.1:0") {
+		// Retry on ephemeral ports if old socket lingered briefly.
+		nextCancel()
+		ephemCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, "127.0.0.1:0", "127.0.0.1:0")
+		applyDialTimeouts(&ephemCfg)
+		nextCtx, nextCancel = newContext()
+		nextSess, err = a.clientDialFn(nextCtx, ephemCfg)
+	}
+	if err != nil {
+		nextCancel()
+		if oldHealthy && oldSess.Status().Connected {
+			a.clientMu.Lock()
+			if a.activeClient == active && !active.closed {
+				active.lastError = err.Error()
+			}
+			a.clientMu.Unlock()
+			return err
+		}
+		a.clientMu.Lock()
+		if a.activeClient == active && !active.closed {
+			active.sess = nil
+			active.tunnelCtx = nil
+			active.tunnelCancel = nil
+			if !active.hostUpdating {
+				active.lastError = err.Error()
+			}
+		}
+		a.clientMu.Unlock()
+		return err
+	}
+
+	a.clientMu.Lock()
+	if a.activeClient != active || active.closed {
+		a.clientMu.Unlock()
+		nextCancel()
+		_ = nextSess.Close()
+		return nil
+	}
+	newPort := nextSess.LocalPort()
+	newStreamPort := nextSess.LocalStreamPort()
+	active.sess = nextSess
+	active.tunnelCtx = nextCtx
+	active.tunnelCancel = nextCancel
+	if !hasStableRdpLn {
+		active.localPort = newPort
+	}
+	active.localStreamPort = newStreamPort
+	active.preferredRoute = prefRoute
+	active.preferredAddr = prefAddr
+	active.lastSwitchAt = time.Now()
+	active.lastError = ""
+	active.hostUpdating = false
+	active.hostUpdatingSince = time.Time{}
+	active.hostUpdatingSettle = time.Time{}
+	active.lastUpdateProbeAt = time.Time{}
+	if notice != "" {
+		active.lastNotice = notice
+	}
+	targetRdpPort := active.localPort
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if oldHealthy {
+		// Swap completed cleanly; now drop superseded QUIC tunnel and its proxied TCP sockets
+		// so MsTscAx reconnects onto the already-ready nextSess in 0ms over stable localPort.
+		active.closeRdpConnsForSession(oldSess)
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if oldSess != nil {
+			_ = oldSess.Close()
+		}
+	}
+
+	if bridge != nil {
+		if profile.SessionProtocol == SessionProtocolDirectStream {
+			if newStreamPort > 0 {
+				bridge.SendReconnect("127.0.0.1", newStreamPort)
+			}
+		} else if targetRdpPort > 0 {
+			bridge.SendReconnect("127.0.0.1", targetRdpPort)
+		}
+		bridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+	return nil
+}
+
+func (a *App) enterHostUpdating(active *activeClientSession) {
+	if active == nil {
+		return
+	}
+	a.clientMu.Lock()
+	if a.activeClient != active || active.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !active.hostUpdating {
+		active.hostUpdating = true
+		active.hostUpdatingSince = now
+		active.hostUpdatingSettle = now.Add(2000 * time.Millisecond)
+		active.lastUpdateProbeAt = time.Time{}
+	}
+	active.lastError = ""
+	active.lastNotice = "更新完成后将自动重连"
+	oldSess := active.sess
+	oldCancel := active.tunnelCancel
+	active.sess = nil
+	active.tunnelCtx = nil
+	active.tunnelCancel = nil
+	bridge := active.viewerBridge
+	notice := active.lastNotice
+	waitSec := int(now.Sub(active.hostUpdatingSince).Seconds())
+	a.clientMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldSess != nil {
+		_ = oldSess.Close()
+		active.closeRdpConnsForSession(oldSess)
+	}
+	if bridge != nil {
+		bridge.SendHostUpdating(waitSec, notice)
+		bridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+}
+
+func (a *App) probeSingleProfileForRecovery(profile RemoteHostProfile) bool {
+	stateDir := a.resolveClientStateDir()
+	target := tunnel.HostProbeTarget{
+		ProfileID:       profile.ID,
+		TransportMode:   profile.TransportMode,
+		Host:            profile.Host,
+		Port:            profile.Port,
+		ServerAddr:      tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
+		RelayServers:    append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
+		Room:            profile.TunnelRoom,
+		Token:           profile.TunnelToken,
+		ServerToken:     profile.TunnelServerToken,
+		PeerFingerprint: profile.PeerCertFingerprint,
+		IdentityDir:     stateDir,
+	}
+	probeFn := a.hostProbeFn
+	if probeFn == nil {
+		probeFn = tunnel.ProbeRemoteHosts
+	}
+	pCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	results := probeFn(pCtx, []tunnel.HostProbeTarget{target})
+	return len(results) > 0 && results[0].Online
+}
+
+func (a *App) monitorClientSession(ctx context.Context, active *activeClientSession) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	tickCount := 0
+	for {
+		forceRetry := false
+		select {
+		case <-ctx.Done():
+			return
+		case <-active.retryNotifyCh:
+			forceRetry = true
+		case <-ticker.C:
+			tickCount++
+		}
+
+		a.clientMu.Lock()
+		if a.activeClient != active || active.closed || (active.sess == nil && !active.hostUpdating) {
+			a.clientMu.Unlock()
+			return
+		}
+		sess := active.sess
+		profile := active.profile
+		lastSwitch := active.lastSwitchAt
+		bridge := active.viewerBridge
+		updating := active.hostUpdating
+		updatingSince := active.hostUpdatingSince
+		settleUntil := active.hostUpdatingSettle
+		lastProbeAt := active.lastUpdateProbeAt
+		a.clientMu.Unlock()
+
+		if updating {
+			waitSec := 0
+			if !updatingSince.IsZero() {
+				waitSec = int(time.Since(updatingSince).Seconds())
+				if waitSec < 0 {
+					waitSec = 0
+				}
+			}
+			timedOut := !updatingSince.IsZero() && time.Since(updatingSince) >= 5*time.Minute
+			msg := "更新完成后将自动重连"
+			if timedOut && !forceRetry {
+				msg = "等待超时，请点击重试"
+				a.clientMu.Lock()
+				if a.activeClient == active && !active.closed {
+					active.lastError = msg
+				}
+				a.clientMu.Unlock()
+				if bridge != nil {
+					bridge.SendHostUpdating(waitSec, msg)
+				}
+				continue
+			}
+
+			a.clientMu.Lock()
+			if a.activeClient == active && !active.closed {
+				active.lastError = ""
+				active.lastNotice = msg
+			}
+			a.clientMu.Unlock()
+			if bridge != nil {
+				bridge.SendHostUpdating(waitSec, msg)
+			}
+
+			now := time.Now()
+			if (forceRetry || (now.After(settleUntil) && (lastProbeAt.IsZero() || now.Sub(lastProbeAt) >= 1200*time.Millisecond))) &&
+				active.recoveryInFlight.CompareAndSwap(false, true) {
+				a.clientMu.Lock()
+				if a.activeClient == active && !active.closed {
+					active.lastUpdateProbeAt = now
+					if forceRetry {
+						active.hostUpdatingSince = now
+					}
+				}
+				a.clientMu.Unlock()
+
+				go func(p RemoteHostProfile, bypassProbe bool) {
+					defer active.recoveryInFlight.Store(false)
+					if bypassProbe || a.probeSingleProfileForRecovery(p) {
+						_ = a.rebuildActiveTunnelWithOptions(
+							active,
+							"",
+							"",
+							"被控端更新完成，已自动恢复远控连接",
+							900*time.Millisecond,
+							1200*time.Millisecond,
+							2800*time.Millisecond,
+							true,
+						)
+						a.clientMu.Lock()
+						if a.activeClient == active && !active.closed {
+							active.lastUpdateProbeAt = time.Now()
+						}
+						a.clientMu.Unlock()
+					}
+				}(profile, forceRetry)
+			}
+			continue
+		}
+
+		st := sess.Status()
+		if !st.Connected {
+			if st.HostUpdating {
+				a.enterHostUpdating(active)
+				continue
+			}
+			if bridge != nil {
+				a.clientMu.Lock()
+				if a.activeClient == active && !active.closed {
+					active.lastNotice = "网络波动，正在尝试恢复"
+				}
+				viewSnap := a.buildSessionViewLocked()
+				a.clientMu.Unlock()
+				bridge.SendStats(viewSnap)
+			}
+			if active.recoveryInFlight.CompareAndSwap(false, true) {
+				go func(prefR, prefA string, useFallback bool) {
+					defer active.recoveryInFlight.Store(false)
+					rErr := a.rebuildActiveTunnelWithOptions(
+						active,
+						prefR,
+						prefA,
+						"隧道连接中断，已自动重建传输链路",
+						1100*time.Millisecond,
+						1400*time.Millisecond,
+						3600*time.Millisecond,
+						!useFallback,
+					)
+					if rErr != nil && sess != nil && sess.IsHostUpdating() {
+						a.enterHostUpdating(active)
+					} else if rErr != nil && (prefR != "" || prefA != "") {
+						_ = a.rebuildActiveTunnelWithOptions(
+							active,
+							"",
+							"",
+							"隧道连接中断，已自动重建传输链路",
+							1100*time.Millisecond,
+							1500*time.Millisecond,
+							4000*time.Millisecond,
+							false,
+						)
+					}
+				}(active.preferredRoute, active.preferredAddr, forceRetry)
+			}
+			continue
+		}
+		if forceRetry && active.recoveryInFlight.CompareAndSwap(false, true) {
+			go func() {
+				defer active.recoveryInFlight.Store(false)
+				a.clientMu.Lock()
+				tooSoon := !active.lastForceRetryAt.IsZero() && time.Since(active.lastForceRetryAt) < 1800*time.Millisecond
+				if !tooSoon {
+					active.lastForceRetryAt = time.Now()
+				}
+				targetPort := active.localPort
+				if profile.SessionProtocol == SessionProtocolDirectStream && active.localStreamPort > 0 {
+					targetPort = active.localStreamPort
+				}
+				a.clientMu.Unlock()
+				if tooSoon && bridge != nil && targetPort > 0 {
+					bridge.SendReconnect("127.0.0.1", targetPort)
+					return
+				}
+				_ = a.rebuildActiveTunnelWithOptions(
+					active,
+					active.preferredRoute,
+					active.preferredAddr,
+					"已重新建立串流传输链路",
+					1100*time.Millisecond,
+					1500*time.Millisecond,
+					4000*time.Millisecond,
+					false,
+				)
+			}()
+			continue
+		}
+
+		if tickCount%2 != 0 {
+			continue
+		}
+
+		if bridge != nil {
+			bridge.SendStats(a.buildSessionViewSnapshot(active))
+		}
+
+		if profile.TransportMode == TransportP2PFirst &&
+			profile.AutoSwitchRelay &&
+			st.SuggestSwitch &&
+			st.RecommendedRoute != "" &&
+			time.Since(lastSwitch) >= 20*time.Second {
+			reason := st.SwitchReason
+			if reason == "" {
+				reason = "检测到更优传输链路，已自动切换"
+			}
+			_ = a.rebuildActiveTunnel(active, st.RecommendedRoute, st.RecommendedAddr, reason)
+		}
+	}
+}
+
+func (a *App) watchRdpProcessExit(active *activeClientSession, cmd *exec.Cmd) {
+	_ = cmd.Wait()
+	a.clientMu.Lock()
+	shouldCleanup := a.activeClient == active && !active.closed && active.rdpCmd == cmd
+	if shouldCleanup {
+		a.activeClient = nil
+	}
+	a.clientMu.Unlock()
+
+	if shouldCleanup {
+		a.teardownClientSession(active, false)
+	}
+}
+
+func (a *App) teardownClientSession(active *activeClientSession, killProcess bool) {
+	if active == nil {
+		return
+	}
+	a.clientMu.Lock()
+	if active.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	active.closed = true
+	monCancel := active.monitorCancel
+	tunCancel := active.tunnelCancel
+	sess := active.sess
+	rdpLn := active.localRdpLn
+	active.localRdpLn = nil
+	cmd := active.rdpCmd
+	rdpPath := active.rdpFilePath
+	credTarget := active.credTarget
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if rdpLn != nil {
+		_ = rdpLn.Close()
+	}
+	active.closeRdpConnsForSession(nil)
+	if monCancel != nil {
+		monCancel()
+	}
+	if bridge != nil {
+		bridge.Close()
+	}
+	if tunCancel != nil {
+		tunCancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+	if killProcess && cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if rdpPath != "" {
+		_ = os.Remove(rdpPath)
+	}
+	if credTarget != "" && strings.EqualFold(credTarget, "TERMSRV/127.0.0.1") {
+		DeleteTemporaryRdpCredential(credTarget)
+	}
+}
+
+func (a *App) buildSessionViewLocked() RemoteClientSessionView {
+	active := a.activeClient
+	if active == nil || active.closed {
+		return RemoteClientSessionView{Active: false}
+	}
+	view := RemoteClientSessionView{
+		Active:          true,
+		ProfileID:       active.profile.ID,
+		ProfileName:     active.profile.Name,
+		SessionProtocol: active.profile.SessionProtocol,
+		TransportMode:   active.profile.TransportMode,
+		LocalPort:       active.localPort,
+		LocalStreamPort: active.localStreamPort,
+		RdpRunning:      active.rdpCmd != nil && active.rdpCmd.Process != nil && active.rdpCmd.ProcessState == nil,
+		UsingBuiltIn:    active.usingBuiltIn,
+		HostUpdating:    active.hostUpdating,
+		StartedAtMs:     active.startedAtMs,
+		LastNotice:      active.lastNotice,
+		Error:           active.lastError,
+	}
+	if active.hostUpdating && !active.hostUpdatingSince.IsZero() {
+		sec := int(time.Since(active.hostUpdatingSince).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		view.HostUpdatingWaitSec = sec
+	}
+	if active.rdpCmd != nil && active.rdpCmd.Process != nil {
+		view.RdpPid = active.rdpCmd.Process.Pid
+	}
+	if active.profile.TransportMode == TransportDirectTCP {
+		view.ModeLabel = "RDP 直连"
+		p := active.profile.Port
+		if active.profile.SessionProtocol == SessionProtocolDirectStream {
+			p = active.profile.StreamPort
+		}
+		view.TargetEndpoint = fmt.Sprintf("%s:%d", active.profile.Host, p)
+	} else if active.sess != nil {
+		st := active.sess.Status()
+		view.ModeLabel = st.ModeLabel
+		view.ActiveRoute = st.ActiveRoute
+		view.ActiveAddr = st.ActiveAddr
+		view.ActiveFamily = st.ActiveFamily
+		view.RemoteAddr = st.RemoteAddr
+		if active.profile.SessionProtocol == SessionProtocolDirectStream {
+			view.TargetEndpoint = fmt.Sprintf("127.0.0.1:%d", st.LocalStreamPort)
+		} else if active.localPort > 0 {
+			view.TargetEndpoint = fmt.Sprintf("127.0.0.1:%d", active.localPort)
+		} else {
+			view.TargetEndpoint = fmt.Sprintf("127.0.0.1:%d", st.LocalPort)
+		}
+		view.RttMs = st.RttMs
+		view.MinRttMs = st.MinRttMs
+		view.JitterMs = st.JitterMs
+		view.LossPercent = st.LossPercent
+		view.BytesSent = st.BytesSent
+		view.BytesReceived = st.BytesReceived
+		view.RelayDisabled = st.RelayDisabled
+		view.CandidateStats = st.CandidateStats
+		if st.PeerFingerprint != "" {
+			view.PeerFingerprintShort = tunnel.ShortFingerprint(st.PeerFingerprint)
+		} else if active.profile.PeerCertFingerprint != "" {
+			view.PeerFingerprintShort = tunnel.ShortFingerprint(active.profile.PeerCertFingerprint)
+		}
+		if st.Error != "" && view.Error == "" {
+			view.Error = st.Error
+		}
+	}
+	return view
+}

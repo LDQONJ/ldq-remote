@@ -1,0 +1,377 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"net"
+	"testing"
+	"time"
+	"unicode/utf16"
+)
+
+func buildTestWallpaperPNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x * 255) / w),
+				G: uint8((y * 255) / h),
+				B: 180,
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func buildTestWallpaperBMP(w, h int) []byte {
+	rowStride := ((w*24 + 31) / 32) * 4
+	pixSize := rowStride * h
+	fileSize := 54 + pixSize
+	out := make([]byte, fileSize)
+	out[0], out[1] = 'B', 'M'
+	binary.LittleEndian.PutUint32(out[2:6], uint32(fileSize))
+	binary.LittleEndian.PutUint32(out[10:14], 54)
+	binary.LittleEndian.PutUint32(out[14:18], 40)
+	binary.LittleEndian.PutUint32(out[18:22], uint32(w))
+	binary.LittleEndian.PutUint32(out[22:26], uint32(h))
+	binary.LittleEndian.PutUint16(out[26:28], 1)
+	binary.LittleEndian.PutUint16(out[28:30], 24)
+	for y := 0; y < h; y++ {
+		off := 54 + y*rowStride
+		for x := 0; x < w; x++ {
+			out[off+x*3+0] = 220
+			out[off+x*3+1] = 120
+			out[off+x*3+2] = 40
+		}
+	}
+	return out
+}
+
+func TestEncodeWallpaperThumbnailJPEGScalesAndHashes(t *testing.T) {
+	pngBytes := buildTestWallpaperPNG(640, 480) // 4:3 -> 16:9 crop + scale
+	jpg, hashHex, err := EncodeWallpaperThumbnailJPEG(pngBytes)
+	if err != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG(png): %v", err)
+	}
+	if len(hashHex) != 16 {
+		t.Fatalf("expected 16-char hash, got %q", hashHex)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(jpg))
+	if err != nil {
+		t.Fatalf("decode thumbnail jpeg: %v", err)
+	}
+	if decoded.Bounds().Dx() != wallpaperThumbWidth || decoded.Bounds().Dy() != wallpaperThumbHeight {
+		t.Fatalf("unexpected scaled dimensions: %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	}
+
+	bmpBytes := buildTestWallpaperBMP(200, 120)
+	jpg2, hash2, err := EncodeWallpaperThumbnailJPEG(bmpBytes)
+	if err != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG(bmp): %v", err)
+	}
+	if len(jpg2) == 0 || hash2 == "" || hash2 == hashHex {
+		t.Fatalf("unexpected bmp thumbnail result len=%d hash=%q", len(jpg2), hash2)
+	}
+}
+
+func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "probe-srv-secret",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	dummyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer dummyLn.Close()
+	go func() {
+		for {
+			c, aErr := dummyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	wpRaw := buildTestWallpaperPNG(320, 180)
+	wpJpg, wpHash, err := EncodeWallpaperThumbnailJPEG(wpRaw)
+	if err != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG: %v", err)
+	}
+
+	hostDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		Room:           "probe-room",
+		HostName:       "DESKTOP-PROBE",
+		Token:          "probe-srv-secret",
+		TargetAddr:     dummyLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       hostDir,
+		StrictMTLS:     true,
+		AutoPinClients: false,
+		LanPairPort:    -1,
+		WallpaperProvider: func() ([]byte, string, error) {
+			return wpJpg, wpHash, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+
+	// Wait briefly for host registration to reach relay server.
+	time.Sleep(180 * time.Millisecond)
+
+	directLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct: %v", err)
+	}
+	directAddr := directLn.Addr().(*net.TCPAddr)
+	defer directLn.Close()
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed: %v", err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	// 1. Read-only probe must detect online host, offline room, fingerprint mismatch, open/closed DIRECT_TCP.
+	probes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:       "online-host",
+			TransportMode:   "P2P_FIRST",
+			ServerAddr:      srv.Addr().String(),
+			Room:            "probe-room",
+			Token:           "probe-srv-secret",
+			PeerFingerprint: hostSvc.Fingerprint(),
+			IdentityDir:     clientDir,
+		},
+		{
+			ProfileID:       "wrong-fp-host",
+			TransportMode:   "P2P_FIRST",
+			ServerAddr:      srv.Addr().String(),
+			Room:            "probe-room",
+			Token:           "probe-srv-secret",
+			PeerFingerprint: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			IdentityDir:     clientDir,
+		},
+		{
+			ProfileID:     "missing-room",
+			TransportMode: "RELAY_ONLY",
+			ServerAddr:    srv.Addr().String(),
+			Room:          "non-existent-room",
+			Token:         "probe-srv-secret",
+			IdentityDir:   clientDir,
+		},
+		{
+			ProfileID:     "direct-open",
+			TransportMode: "DIRECT_TCP",
+			Host:          "127.0.0.1",
+			Port:          directAddr.Port,
+		},
+		{
+			ProfileID:     "direct-closed",
+			TransportMode: "DIRECT_TCP",
+			Host:          "127.0.0.1",
+			Port:          closedPort,
+		},
+		{
+			ProfileID:       "direct-paired-open",
+			TransportMode:   "DIRECT_TCP",
+			Host:            "127.0.0.1",
+			Port:            directAddr.Port,
+			ServerAddr:      srv.Addr().String(),
+			Room:            "probe-room",
+			Token:           "probe-srv-secret",
+			PeerFingerprint: hostSvc.Fingerprint(),
+			IdentityDir:     clientDir,
+		},
+		{
+			ProfileID:       "direct-paired-closed",
+			TransportMode:   "DIRECT_TCP",
+			Host:            "127.0.0.1",
+			Port:            closedPort,
+			ServerAddr:      srv.Addr().String(),
+			Room:            "probe-room",
+			Token:           "probe-srv-secret",
+			PeerFingerprint: hostSvc.Fingerprint(),
+			IdentityDir:     clientDir,
+		},
+	})
+
+	if len(probes) != 7 {
+		t.Fatalf("expected 7 probe results, got %d", len(probes))
+	}
+	if !probes[0].Online || probes[0].HostName != "DESKTOP-PROBE" || probes[0].WallpaperHash != wpHash {
+		t.Fatalf("expected online-host probe online with name+wallpaper hash %q, got %+v", wpHash, probes[0])
+	}
+	if probes[1].Online {
+		t.Fatalf("expected mismatched peer fingerprint probe to report offline, got %+v", probes[1])
+	}
+	if probes[2].Online {
+		t.Fatalf("expected missing-room probe to report offline, got %+v", probes[2])
+	}
+	if !probes[3].Online || probes[3].LatencyMs <= 0 {
+		t.Fatalf("expected direct-open probe to report online, got %+v", probes[3])
+	}
+	if probes[4].Online {
+		t.Fatalf("expected direct-closed probe to report offline, got %+v", probes[4])
+	}
+	if !probes[5].Online || probes[5].LatencyMs <= 0 || probes[5].WallpaperHash != wpHash {
+		t.Fatalf("expected paired DIRECT_TCP open host to report online with relay wallpaper hash %q, got %+v", wpHash, probes[5])
+	}
+	if probes[6].Online {
+		t.Fatalf("expected paired DIRECT_TCP closed port to keep Online=false, got %+v", probes[6])
+	}
+
+	// Verify read-only probe did NOT populate rm.client on the server.
+	srv.mu.Lock()
+	rm := srv.rooms["probe-room"]
+	srvClientPresent := rm != nil && rm.client != nil
+	srv.mu.Unlock()
+	if srvClientPresent {
+		t.Fatalf("expected read-only MsgHostStatusQuery not to register rm.client")
+	}
+
+	// 2. PairHost carries wallpaper snapshot directly in PairEnrollResponse.
+	pairStatus, err := hostSvc.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	pairRes, err := PairHost(ctx, PairHostRequest{
+		IdentityDir: clientDir,
+		DeviceName:  "Tester-PC",
+		PinCode:     pairStatus.PinCode,
+		ServerAddr:  srv.Addr().String(),
+		BindIP:      "127.0.0.1",
+		Timeout:     8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost: %v", err)
+	}
+	if pairRes.WallpaperHash != wpHash || pairRes.WallpaperBase64 == "" {
+		t.Fatalf("expected PairHostResult to include wallpaper hash %q and base64, got hash=%q b64Len=%d",
+			wpHash, pairRes.WallpaperHash, len(pairRes.WallpaperBase64))
+	}
+	decodedPaired, err := base64.StdEncoding.DecodeString(pairRes.WallpaperBase64)
+	if err != nil || !bytes.Equal(decodedPaired, wpJpg) {
+		t.Fatalf("paired wallpaper bytes mismatch (err=%v len=%d)", err, len(decodedPaired))
+	}
+
+	// 3. Authenticated FetchRemoteWallpaper downloads bytes when hash is empty, skips download when matching.
+	snap1, unchanged1, err := FetchRemoteWallpaper(ctx, ClientConfig{
+		ServerAddr:      srv.Addr().String(),
+		Room:            "probe-room",
+		Token:           "probe-srv-secret",
+		Mode:            ModeRelay,
+		BindIP:          "127.0.0.1",
+		IdentityDir:     clientDir,
+		PeerFingerprint: hostSvc.Fingerprint(),
+	}, "")
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(initial): %v", err)
+	}
+	if unchanged1 || snap1.Hash != wpHash || !bytes.Equal(snap1.JPEG, wpJpg) {
+		t.Fatalf("unexpected initial wallpaper fetch: unchanged=%v hash=%q len=%d", unchanged1, snap1.Hash, len(snap1.JPEG))
+	}
+
+	snap2, unchanged2, err := FetchRemoteWallpaper(ctx, ClientConfig{
+		ServerAddr:      srv.Addr().String(),
+		Room:            "probe-room",
+		Token:           "probe-srv-secret",
+		Mode:            ModeRelay,
+		BindIP:          "127.0.0.1",
+		IdentityDir:     clientDir,
+		PeerFingerprint: hostSvc.Fingerprint(),
+	}, wpHash)
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(unchanged): %v", err)
+	}
+	if !unchanged2 || snap2.Hash != wpHash || len(snap2.JPEG) != 0 {
+		t.Fatalf("expected unchanged=true without payload, got unchanged=%v hash=%q len=%d", unchanged2, snap2.Hash, len(snap2.JPEG))
+	}
+
+	// 4. Verify end-to-end RelayRttMs aggregation on server + probe.
+	srv.mu.Lock()
+	if rmProbe := srv.rooms["probe-room"]; rmProbe != nil && rmProbe.host != nil && rmProbe.host.v4 != nil {
+		rmProbe.host.v4.hostRelayRttMs = 42
+	}
+	srv.mu.Unlock()
+
+	relayProbe := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:       "relay-e2e-host",
+			TransportMode:   "RELAY_ONLY",
+			ServerAddr:      srv.Addr().String(),
+			Room:            "probe-room",
+			Token:           "probe-srv-secret",
+			PeerFingerprint: hostSvc.Fingerprint(),
+			IdentityDir:     clientDir,
+		},
+	})
+	if len(relayProbe) != 1 || !relayProbe[0].Online || relayProbe[0].LatencyMs < 43 {
+		t.Fatalf("expected RELAY_ONLY end-to-end probe latency >= 43ms (1ms client-relay + 42ms host-relay), got %+v", relayProbe)
+	}
+}
+
+func TestWindowsWallpaperMetadataHelpers(t *testing.T) {
+	// 1. TranscodedImageCache UTF-16LE decoder (24-byte header + UTF-16LE path + NUL).
+	samplePath := `C:\Users\Administrator\AppData\Roaming\Wallpaper\sunset.jpg`
+	u16 := utf16.Encode([]rune(samplePath))
+	raw := make([]byte, 24+len(u16)*2+6)
+	for i, code := range u16 {
+		binary.LittleEndian.PutUint16(raw[24+i*2:24+i*2+2], code)
+	}
+	gotPath := parseTranscodedImageCachePath(raw)
+	if gotPath != samplePath {
+		t.Fatalf("parseTranscodedImageCachePath=%q, want %q", gotPath, samplePath)
+	}
+	if parseTranscodedImageCachePath(make([]byte, 24)) != "" {
+		t.Fatalf("expected empty result when TranscodedImageCache has no payload")
+	}
+
+	// 2. Variable expansion and .theme INI Wallpaper extraction.
+	vars := map[string]string{
+		"SYSTEMROOT": `C:\Windows`,
+		"USERPROFILE": `C:\Users\alice`,
+	}
+	themeINI := "\xef\xbb\xbf[Theme]\r\nDisplayName=Dark\r\n[Control Panel\\Desktop]\r\nWallpaper=%SystemRoot%\\web\\wallpaper\\Windows\\img19.jpg\r\n"
+	gotThemeWP := parseThemeWallpaperINI(themeINI, vars, func(string) string { return "" })
+	if gotThemeWP != `C:\Windows\web\wallpaper\Windows\img19.jpg` {
+		t.Fatalf("parseThemeWallpaperINI=%q", gotThemeWP)
+	}
+
+	// 3. Solid color RGB parser and JPEG encoder.
+	r, g, b, ok := parseRGBColorString("0 120 215")
+	if !ok || r != 0 || g != 120 || b != 215 {
+		t.Fatalf("parseRGBColorString unexpected: (%d,%d,%d,%v)", r, g, b, ok)
+	}
+	jpg, h, err := EncodeSolidColorThumbnailJPEG(r, g, b)
+	if err != nil || len(jpg) == 0 || len(h) != 16 {
+		t.Fatalf("EncodeSolidColorThumbnailJPEG failed: len=%d hash=%q err=%v", len(jpg), h, err)
+	}
+}

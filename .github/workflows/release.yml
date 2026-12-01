@@ -1,0 +1,526 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - 'windows-v[0-9]*.[0-9]*.[0-9]*'
+      - 'android-v[0-9]*.[0-9]*.[0-9]*'
+      - 'relay-v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '发布端范围（auto=按Tag前缀识别 / all / windows / android / relay）'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - all
+          - windows
+          - android
+          - relay
+      tag:
+        description: '自定义发布标签（如 v0.2.0、windows-v0.1.1；留空则按 target 读取 versions.json）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为 Pre-release（auto=含连字符自动识别 / true / false）'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
+      publish_release:
+        description: '仅手动触发时生效：是否创建/更新 GitHub Release 与更新清单（关闭则只校验 CI 产物）'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      semver: ${{ steps.meta.outputs.semver }}
+      artifact_tag: ${{ steps.meta.outputs.artifact_tag }}
+      component: ${{ steps.meta.outputs.component }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      manifest_name: ${{ steps.meta.outputs.manifest_name }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+    steps:
+      - name: Checkout version metadata
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            VERSION
+            versions.json
+          sparse-checkout-cone-mode: false
+
+      - name: Compute version, target component, and publish flags
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          read_ver_for_component() {
+            local comp="$1"
+            node -e '
+              const fs = require("fs");
+              const comp = process.argv[1];
+              if (fs.existsSync("versions.json")) {
+                const j = JSON.parse(fs.readFileSync("versions.json", "utf8"));
+                const key = comp === "all" ? "windows" : comp;
+                if (j[key]) { process.stdout.write(String(j[key]).trim().replace(/^v/, "")); process.exit(0); }
+              }
+              if (fs.existsSync("VERSION")) {
+                process.stdout.write(fs.readFileSync("VERSION", "utf8").trim().replace(/^v/, ""));
+                process.exit(0);
+              }
+              process.exit(1);
+            ' "$comp"
+          }
+
+          TARGET="${INPUT_TARGET:-auto}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            RAW_TAG="$REF_NAME"
+            PUBLISH="true"
+            TARGET="auto"
+          else
+            RAW_TAG="${INPUT_TAG:-}"
+            PUBLISH=$([[ "$INPUT_PUBLISH_RELEASE" == "true" ]] && echo "true" || echo "false")
+          fi
+
+          COMPONENT="$TARGET"
+          if [[ -z "$RAW_TAG" ]]; then
+            if [[ "$COMPONENT" == "auto" ]]; then
+              COMPONENT="all"
+            fi
+            SEMVER="$(read_ver_for_component "$COMPONENT")"
+            if [[ "$COMPONENT" == "all" ]]; then
+              RAW_TAG="v${SEMVER}"
+            else
+              RAW_TAG="${COMPONENT}-v${SEMVER}"
+            fi
+          fi
+
+          if [[ "$RAW_TAG" =~ ^windows-v(.+)$ ]]; then
+            SEMVER="${BASH_REMATCH[1]}"
+            TAG="windows-v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="windows"
+          elif [[ "$RAW_TAG" =~ ^android-v(.+)$ ]]; then
+            SEMVER="${BASH_REMATCH[1]}"
+            TAG="android-v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="android"
+          elif [[ "$RAW_TAG" =~ ^relay-v(.+)$ ]]; then
+            SEMVER="${BASH_REMATCH[1]}"
+            TAG="relay-v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="relay"
+          else
+            SEMVER="${RAW_TAG#v}"
+            TAG="v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="all"
+          fi
+
+          ARTIFACT_TAG="v${SEMVER}"
+          if [[ ! "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${RAW_TAG}'. Expected vMAJOR.MINOR.PATCH or <component>-vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+
+          PRE="${INPUT_PRERELEASE:-auto}"
+          if [[ "$PRE" == "auto" ]]; then
+            if [[ "$SEMVER" == *-* ]]; then
+              PRE="true"
+            else
+              PRE="false"
+            fi
+          fi
+
+          MANIFEST_NAME=$([[ "$PRE" == "true" ]] && echo "update-manifest-prerelease.json" || echo "update-manifest.json")
+          case "$COMPONENT" in
+            windows) TITLE="LDQ Remote Windows v${SEMVER}" ;;
+            android) TITLE="LDQ Remote Android v${SEMVER}" ;;
+            relay)   TITLE="LDQ Remote Relay v${SEMVER}" ;;
+            *)       TITLE="LDQ Remote v${SEMVER}" ;;
+          esac
+
+          {
+            echo "tag=${TAG}"
+            echo "semver=${SEMVER}"
+            echo "artifact_tag=${ARTIFACT_TAG}"
+            echo "component=${COMPONENT}"
+            echo "prerelease=${PRE}"
+            echo "should_publish=${PUBLISH}"
+            echo "manifest_name=${MANIFEST_NAME}"
+            echo "release_title=${TITLE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG}, semver=${SEMVER}, component=${COMPONENT}, prerelease=${PRE}, should_publish=${PUBLISH}, manifest=${MANIFEST_NAME}"
+
+  linux-relay:
+    name: Linux Relay (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'relay'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: tools/ldq-remote-service/go.sum
+
+      - name: Run Linux Go unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd tools/ldq-remote-service && go test -count=1 ./...)
+          (cd tools/p2p-probe && go test -count=1 ./...)
+
+      - name: Build Linux amd64 & arm64 relay binaries
+        shell: pwsh
+        env:
+          RELEASE_SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          ./tools/build.ps1 -Target linux-amd64 -VersionOverride "$env:RELEASE_SEMVER"
+          ./tools/build.ps1 -Target linux-arm64 -VersionOverride "$env:RELEASE_SEMVER"
+
+      - name: Verify relay binary architectures
+        shell: bash
+        env:
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+        run: |
+          set -euo pipefail
+          TAG="$ARTIFACT_TAG"
+          AMD64_BIN="dist/ldq-remote-relay-${TAG}-linux-amd64"
+          ARM64_BIN="dist/ldq-remote-relay-${TAG}-linux-arm64"
+          chmod +x "$AMD64_BIN" "$ARM64_BIN"
+          file "$AMD64_BIN" "$ARM64_BIN"
+          ls -lh "$AMD64_BIN" "$ARM64_BIN"
+
+      - name: Upload Linux relay artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-relay-binaries
+          path: dist/ldq-remote-relay-*
+          if-no-files-found: error
+
+  windows-build:
+    name: Windows ${{ matrix.arch }} (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'windows'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: |
+            tools/ldq-remote-service/go.sum
+            tools/ldq-remote/go.sum
+
+      - name: Install go-winres
+        shell: pwsh
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+          $goBin = Join-Path (& go env GOPATH) "bin"
+          "$goBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup MSVC x64 toolchain
+        if: matrix.arch == 'amd64'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Setup Zig toolchain for Windows ARM64 C++
+        if: matrix.arch == 'arm64'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Ensure Inno Setup 6 and 7-Zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $knownIscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $knownIscc) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          if (-not (Get-Command 7z, 7za -ErrorAction SilentlyContinue)) {
+            $known7z = @(
+              "C:\Program Files\7-Zip\7z.exe",
+              "C:\Program Files (x86)\7-Zip\7z.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $known7z) {
+              choco install 7zip -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Build Windows installer & portable zip (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          RELEASE_SEMVER: ${{ needs.prepare.outputs.semver }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          ./tools/build.ps1 -Target "windows-$env:MATRIX_ARCH" -VersionOverride "$env:RELEASE_SEMVER"
+
+      - name: Run Windows Go unit tests
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($mod in @("tools/ldq-remote-service", "tools/ldq-remote", "tools/p2p-probe")) {
+            Write-Host "==> go test ($mod)"
+            Push-Location $mod
+            try {
+              & go test -count=1 ./...
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+            }
+          }
+
+      - name: Verify expected Windows packages
+        shell: pwsh
+        env:
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          $tag = $env:ARTIFACT_TAG
+          $arch = $env:MATRIX_ARCH
+          $setupExe = "dist\ldq-remote-$tag-windows-$arch-setup.exe"
+          $portableZip = "dist\ldq-remote-$tag-windows-$arch-portable.zip"
+          foreach ($f in @($setupExe, $portableZip)) {
+            if (-not (Test-Path $f -PathType Leaf)) {
+              throw "Expected Windows release asset missing: $f"
+            }
+          }
+          Get-Item $setupExe, $portableZip | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}-packages
+          path: |
+            dist/ldq-remote-*-windows-${{ matrix.arch }}-setup.exe
+            dist/ldq-remote-*-windows-${{ matrix.arch }}-portable.zip
+          if-no-files-found: error
+
+  android-arm64:
+    name: Android arm64-v8a (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'android'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27.2.12479018
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: tools/ldq-remote-service/go.sum
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android Kotlin unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Build libldqtunnel.so & arm64-v8a APK
+        shell: bash
+        env:
+          RELEASE_SEMVER: ${{ needs.prepare.outputs.semver }}
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+          KEYSTORE_B64: ${{ secrets.LDQ_REMOTE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.LDQ_REMOTE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LDQ_REMOTE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.LDQ_REMOTE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          HAS_SIGNING="false"
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            HAS_SIGNING="true"
+          fi
+
+          if [[ "$HAS_SIGNING" == "true" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/ldq-release.jks"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_FILE"
+            export LDQ_REMOTE_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export LDQ_REMOTE_KEYSTORE_PASSWORD="$KEYSTORE_PASS"
+            export LDQ_REMOTE_KEY_ALIAS="$KEY_ALIAS"
+            export LDQ_REMOTE_KEY_PASSWORD="$KEY_PASS"
+
+            pwsh -NoProfile -File tools/build.ps1 -Target android-arm64 -AndroidVariant release -RequireAndroidNdk -VersionOverride "$RELEASE_SEMVER"
+            APK_FILE="dist/ldq-remote-${ARTIFACT_TAG}-android-arm64.apk"
+            test -f "$APK_FILE"
+
+            APKSIGNER="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$APKSIGNER" ]]; then
+              "$APKSIGNER" verify --verbose "$APK_FILE"
+            fi
+          else
+            echo "::warning title=Android Release Signing Not Configured::Secrets LDQ_REMOTE_KEYSTORE_BASE64, LDQ_REMOTE_KEYSTORE_PASSWORD, LDQ_REMOTE_KEY_ALIAS, LDQ_REMOTE_KEY_PASSWORD are not all set; falling back to installable debug APK."
+            pwsh -NoProfile -File tools/build.ps1 -Target android-arm64 -AndroidVariant debug -RequireAndroidNdk -VersionOverride "$RELEASE_SEMVER"
+            APK_FILE="dist/ldq-remote-${ARTIFACT_TAG}-android-arm64-debug.apk"
+            test -f "$APK_FILE"
+          fi
+          ls -lh dist/*.apk
+
+      - name: Cleanup temporary keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/ldq-release.jks"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-apk
+          path: dist/ldq-remote-*-android-arm64*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Release & Manifest (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, linux-relay, windows-build, android-arm64]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci
+          sparse-checkout-cone-mode: false
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ldq-remote-${{ needs.prepare.outputs.tag }}-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.release_title }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+
+      - name: Merge & Publish Hosted Update Manifest
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          COMPONENT: ${{ needs.prepare.outputs.component }}
+          MANIFEST_NAME: ${{ needs.prepare.outputs.manifest_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p manifest-prev manifest-out
+          gh release download latest-manifest -R "$REPO" --pattern "$MANIFEST_NAME" --dir manifest-prev || true
+
+          NOTES=""
+          NOTES="$(gh release view "$TAG" -R "$REPO" --json body --jq '.body // ""' 2>/dev/null || true)"
+
+          node tools/ci/build-manifest.mjs \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --component "$COMPONENT" \
+            --semver "$SEMVER" \
+            --assets-dir release-assets \
+            --sums release-assets/SHA256SUMS.txt \
+            --existing "manifest-prev/${MANIFEST_NAME}" \
+            --notes "$NOTES" \
+            --out "manifest-out/${MANIFEST_NAME}"
+
+          cat "manifest-out/${MANIFEST_NAME}"
+
+          if ! gh release view latest-manifest -R "$REPO" >/dev/null 2>&1; then
+            gh release create latest-manifest -R "$REPO" \
+              --title "Update Manifest Index" \
+              --notes "Automated multi-platform update manifest index maintained by CI."
+          fi
+          gh release upload latest-manifest "manifest-out/${MANIFEST_NAME}" -R "$REPO" --clobber

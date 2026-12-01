@@ -1,0 +1,884 @@
+//go:build windows
+
+package main
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	stdruntime "runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+const (
+	defaultUpdateManifestURL = "https://github.com/LDQONJ/ldq-remote/releases/download/latest-manifest/update-manifest.json"
+	defaultReleaseRepoURL    = "https://github.com/LDQONJ/ldq-remote/releases"
+	updatePrefsFileName      = "update_prefs.json"
+	autoUpdateCheckInterval  = 6 * time.Hour
+	maxUpdateDownloadBytes   = 512 << 20 // 512 MiB safety cap
+)
+
+type UpdateAsset struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type WindowsManifestTarget struct {
+	Version     string       `json:"version"`
+	Tag         string       `json:"tag"`
+	PublishedAt string       `json:"publishedAt"`
+	Notes       string       `json:"notes"`
+	Setup       *UpdateAsset `json:"setup,omitempty"`
+	Portable    *UpdateAsset `json:"portable,omitempty"`
+}
+
+type UpdateManifest struct {
+	SchemaVersion int                              `json:"schemaVersion"`
+	UpdatedAt     string                           `json:"updatedAt"`
+	Repository    string                           `json:"repository"`
+	Windows       map[string]WindowsManifestTarget `json:"windows"`
+}
+
+type AppUpdateStatus struct {
+	CurrentVersion  string `json:"currentVersion"`
+	Arch            string `json:"arch"`
+	InstallMode     string `json:"installMode"` // "installer" | "portable"
+	MirrorPrefix    string `json:"mirrorPrefix,omitempty"`
+	Checking        bool   `json:"checking"`
+	Downloading     bool   `json:"downloading"`
+	Installing      bool   `json:"installing"`
+	ProgressPct     int    `json:"progressPct"`
+	DownloadedBytes int64  `json:"downloadedBytes"`
+	TotalBytes      int64  `json:"totalBytes"`
+	HasUpdate       bool   `json:"hasUpdate"`
+	LatestVersion   string `json:"latestVersion,omitempty"`
+	LatestTag       string `json:"latestTag,omitempty"`
+	PublishedAt     string `json:"publishedAt,omitempty"`
+	ReleaseNotes    string `json:"releaseNotes,omitempty"`
+	PackageName     string `json:"packageName,omitempty"`
+	DownloadURL     string `json:"downloadUrl,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	PackageSize     int64  `json:"packageSize,omitempty"`
+	ReleasePageURL  string `json:"releasePageUrl,omitempty"`
+	LastCheckedAtMs int64  `json:"lastCheckedAtMs,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type updatePreferences struct {
+	MirrorPrefix    string `json:"mirrorPrefix,omitempty"`
+	LastCheckedAtMs int64  `json:"lastCheckedAtMs,omitempty"`
+}
+
+type parsedSemver struct {
+	major int
+	minor int
+	patch int
+	pre   []string
+}
+
+func stripVersionPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"windows-v", "android-v", "relay-v", "windows-", "android-", "relay-", "v", "V"} {
+		if strings.HasPrefix(strings.ToLower(s), strings.ToLower(prefix)) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V"))
+}
+
+func parseSemver(raw string) (parsedSemver, bool) {
+	clean := stripVersionPrefix(raw)
+	if idx := strings.IndexByte(clean, '+'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	if clean == "" {
+		return parsedSemver{}, false
+	}
+	var preParts []string
+	core := clean
+	if idx := strings.IndexByte(clean, '-'); idx >= 0 {
+		preStr := strings.TrimSpace(clean[idx+1:])
+		core = clean[:idx]
+		if preStr != "" {
+			preParts = strings.Split(preStr, ".")
+		}
+	}
+	segs := strings.Split(core, ".")
+	if len(segs) < 3 {
+		return parsedSemver{}, false
+	}
+	maj, err1 := strconv.Atoi(segs[0])
+	min, err2 := strconv.Atoi(segs[1])
+	pat, err3 := strconv.Atoi(segs[2])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
+		return parsedSemver{}, false
+	}
+	return parsedSemver{major: maj, minor: min, patch: pat, pre: preParts}, true
+}
+
+// CompareSemver returns -1 if current < candidate, 0 if equal, 1 if current > candidate.
+func CompareSemver(current, candidate string) int {
+	a, okA := parseSemver(current)
+	b, okB := parseSemver(candidate)
+	if !okA || !okB {
+		sa := stripVersionPrefix(current)
+		sb := stripVersionPrefix(candidate)
+		if sa < sb {
+			return -1
+		}
+		if sa > sb {
+			return 1
+		}
+		return 0
+	}
+	if a.major != b.major {
+		if a.major < b.major {
+			return -1
+		}
+		return 1
+	}
+	if a.minor != b.minor {
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	}
+	if a.patch != b.patch {
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	}
+	if len(a.pre) == 0 && len(b.pre) == 0 {
+		return 0
+	}
+	if len(a.pre) == 0 {
+		return 1
+	}
+	if len(b.pre) == 0 {
+		return -1
+	}
+	limit := len(a.pre)
+	if len(b.pre) < limit {
+		limit = len(b.pre)
+	}
+	for i := 0; i < limit; i++ {
+		ai, bi := a.pre[i], b.pre[i]
+		if ai == bi {
+			continue
+		}
+		an, errA := strconv.Atoi(ai)
+		bn, errB := strconv.Atoi(bi)
+		switch {
+		case errA == nil && errB == nil:
+			if an < bn {
+				return -1
+			}
+			return 1
+		case errA == nil && errB != nil:
+			return -1
+		case errA != nil && errB == nil:
+			return 1
+		default:
+			if ai < bi {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a.pre) < len(b.pre) {
+		return -1
+	}
+	if len(a.pre) > len(b.pre) {
+		return 1
+	}
+	return 0
+}
+
+func NormalizeUpdateMirrorPrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("镜像地址格式无效: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return "", errors.New("镜像地址必须为有效的 http/https 地址")
+	}
+	if !strings.HasSuffix(trimmed, "/") {
+		trimmed += "/"
+	}
+	return trimmed, nil
+}
+
+func resolveMirroredURL(rawURL, mirrorPrefix string) string {
+	cleanTarget := strings.TrimSpace(rawURL)
+	cleanMirror := strings.TrimSpace(mirrorPrefix)
+	if cleanTarget == "" || cleanMirror == "" {
+		return cleanTarget
+	}
+	if strings.HasPrefix(cleanTarget, cleanMirror) {
+		return cleanTarget
+	}
+	if !strings.HasSuffix(cleanMirror, "/") {
+		cleanMirror += "/"
+	}
+	return cleanMirror + cleanTarget
+}
+
+func detectInstallModeFromExePath(exePath string) string {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		return "portable"
+	}
+	dir := filepath.Dir(trimmed)
+	if st, err := os.Stat(filepath.Join(dir, "unins000.exe")); err == nil && !st.IsDir() {
+		return "installer"
+	}
+	return "portable"
+}
+
+func selectWindowsAsset(target WindowsManifestTarget, installMode string) *UpdateAsset {
+	if installMode == "installer" {
+		if target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
+			return target.Setup
+		}
+		if target.Portable != nil && strings.TrimSpace(target.Portable.URL) != "" {
+			return target.Portable
+		}
+		return nil
+	}
+	if target.Portable != nil && strings.TrimSpace(target.Portable.URL) != "" {
+		return target.Portable
+	}
+	if target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
+		return target.Setup
+	}
+	return nil
+}
+
+func buildReleasePageURL(repo, tag string) string {
+	cleanRepo := strings.TrimSpace(repo)
+	if cleanRepo == "" {
+		cleanRepo = "LDQONJ/ldq-remote"
+	}
+	cleanTag := strings.TrimSpace(tag)
+	if cleanTag == "" {
+		return fmt.Sprintf("https://github.com/%s/releases", cleanRepo)
+	}
+	return fmt.Sprintf("https://github.com/%s/releases/tag/%s", cleanRepo, url.PathEscape(cleanTag))
+}
+
+func (a *App) updatePrefsFilePath() string {
+	return filepath.Join(a.resolveClientStateDir(), updatePrefsFileName)
+}
+
+func (a *App) loadUpdatePrefsLocked() updatePreferences {
+	if a.updatePrefsLoaded {
+		return a.updatePrefs
+	}
+	a.updatePrefsLoaded = true
+	raw, err := os.ReadFile(a.updatePrefsFilePath())
+	if err != nil {
+		return a.updatePrefs
+	}
+	var prefs updatePreferences
+	if err := json.Unmarshal(raw, &prefs); err == nil {
+		if norm, nErr := NormalizeUpdateMirrorPrefix(prefs.MirrorPrefix); nErr == nil {
+			prefs.MirrorPrefix = norm
+		} else {
+			prefs.MirrorPrefix = ""
+		}
+		a.updatePrefs = prefs
+	}
+	return a.updatePrefs
+}
+
+func (a *App) saveUpdatePrefsLocked(prefs updatePreferences) error {
+	a.updatePrefs = prefs
+	a.updatePrefsLoaded = true
+	stateDir := a.resolveClientStateDir()
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(prefs, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := a.updatePrefsFilePath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (a *App) initBaseUpdateStatusLocked() {
+	prefs := a.loadUpdatePrefsLocked()
+	exePath, _ := os.Executable()
+	mode := detectInstallModeFromExePath(exePath)
+	a.updateState.CurrentVersion = stripVersionPrefix(appVersion)
+	if a.updateState.CurrentVersion == "" {
+		a.updateState.CurrentVersion = "0.1.0"
+	}
+	a.updateState.Arch = stdruntime.GOARCH
+	a.updateState.InstallMode = mode
+	a.updateState.MirrorPrefix = prefs.MirrorPrefix
+	a.updateState.LastCheckedAtMs = prefs.LastCheckedAtMs
+	if a.updateState.ReleasePageURL == "" {
+		a.updateState.ReleasePageURL = defaultReleaseRepoURL
+	}
+}
+
+func (a *App) emitUpdateStateEvent(st AppUpdateStatus) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "ldq:update-state", st)
+	}
+}
+
+func (a *App) getUpdateHTTPClient(timeout time.Duration) *http.Client {
+	if a.updateHTTPClient != nil {
+		return a.updateHTTPClient
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+func (a *App) effectiveManifestURL() string {
+	if strings.TrimSpace(a.updateManifestURL) != "" {
+		return strings.TrimSpace(a.updateManifestURL)
+	}
+	if envURL := strings.TrimSpace(os.Getenv("LDQ_UPDATE_MANIFEST_URL")); envURL != "" {
+		return envURL
+	}
+	return defaultUpdateManifestURL
+}
+
+func (a *App) GetAppUpdateStatus() AppUpdateStatus {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	a.initBaseUpdateStatusLocked()
+	return a.updateState
+}
+
+func (a *App) SetUpdateMirrorPrefix(prefix string) (AppUpdateStatus, error) {
+	norm, err := NormalizeUpdateMirrorPrefix(prefix)
+	if err != nil {
+		return AppUpdateStatus{}, err
+	}
+	a.updateMu.Lock()
+	a.initBaseUpdateStatusLocked()
+	prefs := a.loadUpdatePrefsLocked()
+	prefs.MirrorPrefix = norm
+	saveErr := a.saveUpdatePrefsLocked(prefs)
+	a.updateState.MirrorPrefix = norm
+	st := a.updateState
+	a.updateMu.Unlock()
+	if saveErr != nil {
+		return st, saveErr
+	}
+	a.emitUpdateStateEvent(st)
+	return st, nil
+}
+
+func (a *App) CheckAppUpdate(manual bool) (AppUpdateStatus, error) {
+	a.updateMu.Lock()
+	a.initBaseUpdateStatusLocked()
+	if a.updateState.Downloading || a.updateState.Installing || a.updateState.Checking {
+		st := a.updateState
+		a.updateMu.Unlock()
+		return st, nil
+	}
+	a.updateState.Checking = true
+	a.updateState.Error = ""
+	mirrorPrefix := a.updateState.MirrorPrefix
+	installMode := a.updateState.InstallMode
+	arch := a.updateState.Arch
+	currentVer := a.updateState.CurrentVersion
+	stProgress := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateStateEvent(stProgress)
+
+	fetchURL := resolveMirroredURL(a.effectiveManifestURL(), mirrorPrefix)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fetchURL, nil)
+	if err != nil {
+		return a.finishCheckWithErr(fmt.Sprintf("构建更新请求失败: %v", err), manual)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "ldq-remote/"+currentVer)
+
+	resp, err := a.getUpdateHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return a.finishCheckWithErr(fmt.Sprintf("检查更新网络请求失败: %v", err), manual)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return a.finishCheckWithErr(fmt.Sprintf("获取更新清单失败 (HTTP %d)", resp.StatusCode), manual)
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return a.finishCheckWithErr(fmt.Sprintf("读取更新清单失败: %v", err), manual)
+	}
+
+	var manifest UpdateManifest
+	if err := json.Unmarshal(bodyBytes, &manifest); err != nil {
+		return a.finishCheckWithErr(fmt.Sprintf("解析更新清单失败: %v", err), manual)
+	}
+	target, ok := manifest.Windows[arch]
+	if !ok || strings.TrimSpace(target.Version) == "" {
+		return a.finishCheckWithErr(fmt.Sprintf("更新清单未包含当前架构 (%s) 的发布信息", arch), manual)
+	}
+
+	asset := selectWindowsAsset(target, installMode)
+	nowMs := time.Now().UnixMilli()
+	latestClean := stripVersionPrefix(target.Version)
+	hasUpdate := CompareSemver(currentVer, latestClean) < 0
+
+	a.updateMu.Lock()
+	a.updateState.Checking = false
+	a.updateState.Error = ""
+	a.updateState.HasUpdate = hasUpdate
+	a.updateState.LatestVersion = latestClean
+	a.updateState.LatestTag = strings.TrimSpace(target.Tag)
+	a.updateState.PublishedAt = strings.TrimSpace(target.PublishedAt)
+	a.updateState.ReleaseNotes = strings.TrimSpace(target.Notes)
+	a.updateState.ReleasePageURL = buildReleasePageURL(manifest.Repository, target.Tag)
+	a.updateState.LastCheckedAtMs = nowMs
+	if asset != nil {
+		a.updateState.PackageName = asset.Name
+		a.updateState.DownloadURL = asset.URL
+		a.updateState.SHA256 = strings.ToLower(strings.TrimSpace(asset.SHA256))
+		a.updateState.PackageSize = asset.Size
+	} else {
+		a.updateState.PackageName = ""
+		a.updateState.DownloadURL = ""
+		a.updateState.SHA256 = ""
+		a.updateState.PackageSize = 0
+	}
+	prefs := a.loadUpdatePrefsLocked()
+	prefs.LastCheckedAtMs = nowMs
+	_ = a.saveUpdatePrefsLocked(prefs)
+	out := a.updateState
+	a.updateMu.Unlock()
+
+	a.emitUpdateStateEvent(out)
+	return out, nil
+}
+
+func (a *App) finishCheckWithErr(errMsg string, manual bool) (AppUpdateStatus, error) {
+	a.updateMu.Lock()
+	a.updateState.Checking = false
+	a.updateState.Error = errMsg
+	out := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateStateEvent(out)
+	if manual {
+		return out, errors.New(errMsg)
+	}
+	return out, nil
+}
+
+func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
+	a.updateMu.Lock()
+	a.initBaseUpdateStatusLocked()
+	if a.updateState.Downloading || a.updateState.Installing {
+		st := a.updateState
+		a.updateMu.Unlock()
+		return st, errors.New("当前正在下载或安装更新，请稍候")
+	}
+	needCheck := !a.updateState.HasUpdate || strings.TrimSpace(a.updateState.DownloadURL) == ""
+	a.updateMu.Unlock()
+
+	if needCheck {
+		st, err := a.CheckAppUpdate(true)
+		if err != nil {
+			return st, err
+		}
+		if !st.HasUpdate {
+			return st, nil
+		}
+	}
+
+	a.updateMu.Lock()
+	stSnapshot := a.updateState
+	if strings.TrimSpace(stSnapshot.DownloadURL) == "" {
+		a.updateMu.Unlock()
+		return stSnapshot, errors.New("未找到当前架构的可用安装包下载链接")
+	}
+	if len(strings.TrimSpace(stSnapshot.SHA256)) != 64 {
+		a.updateMu.Unlock()
+		return stSnapshot, errors.New("更新清单缺少有效的 SHA-256 校验值，出于安全考虑已禁止下载")
+	}
+	a.updateState.Downloading = true
+	a.updateState.Installing = false
+	a.updateState.Error = ""
+	a.updateState.ProgressPct = 0
+	a.updateState.DownloadedBytes = 0
+	a.updateState.TotalBytes = stSnapshot.PackageSize
+	dlStartState := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateStateEvent(dlStartState)
+
+	downloadURL := resolveMirroredURL(stSnapshot.DownloadURL, stSnapshot.MirrorPrefix)
+	tempDir, err := os.MkdirTemp("", "ldq-remote-update-*")
+	if err != nil {
+		return a.finishInstallWithErr(fmt.Sprintf("创建临时更新目录失败: %v", err))
+	}
+	safeName := filepath.Base(stSnapshot.PackageName)
+	if safeName == "." || safeName == "" {
+		safeName = "ldq-remote-update.bin"
+	}
+	destPath := filepath.Join(tempDir, safeName)
+
+	dlErr := a.downloadAndVerifyFile(downloadURL, destPath, stSnapshot.SHA256, stSnapshot.PackageSize)
+	if dlErr != nil {
+		_ = os.RemoveAll(tempDir)
+		return a.finishInstallWithErr(dlErr.Error())
+	}
+
+	a.updateMu.Lock()
+	a.updateState.Downloading = false
+	a.updateState.Installing = true
+	a.updateState.ProgressPct = 100
+	instState := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateStateEvent(instState)
+
+	a.notifyServiceUpdatingBestEffort()
+
+	lowerName := strings.ToLower(safeName)
+	if strings.HasSuffix(lowerName, ".zip") {
+		stagingDir := filepath.Join(tempDir, "extracted")
+		if exErr := extractPortableZip(destPath, stagingDir); exErr != nil {
+			_ = os.RemoveAll(tempDir)
+			return a.finishInstallWithErr(fmt.Sprintf("解压便携更新包失败: %v", exErr))
+		}
+		exePath, _ := os.Executable()
+		appDir := filepath.Dir(exePath)
+		applyFn := a.updateExecPortable
+		if applyFn == nil {
+			applyFn = launchPortableSelfUpdater
+		}
+		if err := applyFn(stagingDir, appDir); err != nil {
+			_ = os.RemoveAll(tempDir)
+			return a.finishInstallWithErr(fmt.Sprintf("启动便携更新程序失败: %v", err))
+		}
+		if a.updateExecPortable == nil {
+			go func() {
+				time.Sleep(350 * time.Millisecond)
+				a.QuitApp()
+			}()
+		}
+		return a.GetAppUpdateStatus(), nil
+	}
+
+	execFn := a.updateExecInstaller
+	if execFn == nil {
+		execFn = launchSilentSetupInstaller
+	}
+	if err := execFn(destPath); err != nil {
+		return a.finishInstallWithErr(fmt.Sprintf("启动安装程序失败: %v", err))
+	}
+	if a.updateExecInstaller == nil {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			a.QuitApp()
+		}()
+	}
+	return a.GetAppUpdateStatus(), nil
+}
+
+func (a *App) finishInstallWithErr(errMsg string) (AppUpdateStatus, error) {
+	a.updateMu.Lock()
+	a.updateState.Downloading = false
+	a.updateState.Installing = false
+	a.updateState.Error = errMsg
+	out := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateStateEvent(out)
+	return out, errors.New(errMsg)
+}
+
+func (a *App) downloadAndVerifyFile(fileURL, destPath, expectedSHA256 string, expectedSize int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return fmt.Errorf("构建下载请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", "ldq-remote/"+stripVersionPrefix(appVersion))
+
+	resp, err := a.getUpdateHTTPClient(10 * time.Minute).Do(req)
+	if err != nil {
+		return fmt.Errorf("下载更新包失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载更新包失败 (HTTP %d)", resp.StatusCode)
+	}
+
+	totalBytes := expectedSize
+	if resp.ContentLength > 0 {
+		totalBytes = resp.ContentLength
+	}
+
+	outFile, err := os.Create(destPath)
+	if err != nil {
+		return fmt.Errorf("创建更新缓存文件失败: %w", err)
+	}
+	defer outFile.Close()
+
+	hasher := sha256.New()
+	var downloaded int64
+	lastEmit := time.Now()
+	buf := make([]byte, 64*1024)
+	limitedReader := io.LimitReader(resp.Body, maxUpdateDownloadBytes+1)
+
+	for {
+		n, rErr := limitedReader.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if downloaded > maxUpdateDownloadBytes {
+				return errors.New("更新包大小超出安全限制")
+			}
+			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
+				return fmt.Errorf("写入更新文件失败: %w", wErr)
+			}
+			_, _ = hasher.Write(buf[:n])
+
+			if time.Since(lastEmit) >= 150*time.Millisecond || rErr == io.EOF {
+				lastEmit = time.Now()
+				pct := 0
+				if totalBytes > 0 {
+					pct = int(downloaded * 100 / totalBytes)
+					if pct > 100 {
+						pct = 100
+					}
+				}
+				a.updateMu.Lock()
+				a.updateState.DownloadedBytes = downloaded
+				a.updateState.TotalBytes = totalBytes
+				a.updateState.ProgressPct = pct
+				snap := a.updateState
+				a.updateMu.Unlock()
+				a.emitUpdateStateEvent(snap)
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return fmt.Errorf("下载更新中断: %w", rErr)
+		}
+	}
+
+	if err := outFile.Sync(); err != nil {
+		return fmt.Errorf("刷新更新文件失败: %w", err)
+	}
+
+	actualHex := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))
+	if !strings.EqualFold(actualHex, strings.TrimSpace(expectedSHA256)) {
+		return fmt.Errorf("安装包 SHA-256 校验失败（期望 %s，实际 %s），已取消更新", expectedSHA256, actualHex)
+	}
+	return nil
+}
+
+func (a *App) notifyServiceUpdatingBestEffort() {
+	if strings.TrimSpace(a.pipeName) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	_, _ = tunnel.CallControlPipe(ctx, a.pipeName, tunnel.PipeRequest{Action: tunnel.PipeActionHostUpdating})
+}
+
+func launchSilentSetupInstaller(installerPath string) error {
+	cmd := exec.Command(installerPath, "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+	return cmd.Start()
+}
+
+func extractPortableZip(zipPath, destDir string) error {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absDest, 0o755); err != nil {
+		return err
+	}
+
+	prefix := absDest + string(os.PathSeparator)
+	for _, f := range r.File {
+		cleanRel := filepath.Clean(strings.ReplaceAll(f.Name, "/", string(os.PathSeparator)))
+		if cleanRel == "." || cleanRel == "" {
+			continue
+		}
+		if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+			return fmt.Errorf("非法压缩包路径: %s", f.Name)
+		}
+		targetPath := filepath.Join(absDest, cleanRel)
+		if !strings.HasPrefix(targetPath, prefix) && targetPath != absDest {
+			return fmt.Errorf("压缩包路径越界: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(targetPath, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, f.Mode())
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, io.LimitReader(rc, maxUpdateDownloadBytes))
+		closeOutErr := out.Close()
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeOutErr != nil {
+			return closeOutErr
+		}
+	}
+	return nil
+}
+
+func locatePortablePayloadDir(stagingDir string) string {
+	if st, err := os.Stat(filepath.Join(stagingDir, "ldq-remote.exe")); err == nil && !st.IsDir() {
+		return stagingDir
+	}
+	entries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		return stagingDir
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			sub := filepath.Join(stagingDir, ent.Name())
+			if st, err := os.Stat(filepath.Join(sub, "ldq-remote.exe")); err == nil && !st.IsDir() {
+				return sub
+			}
+		}
+	}
+	return stagingDir
+}
+
+func launchPortableSelfUpdater(stagingDir, appDir string) error {
+	payloadDir := locatePortablePayloadDir(stagingDir)
+	pid := os.Getpid()
+	scriptPath := filepath.Join(filepath.Dir(stagingDir), fmt.Sprintf("apply-portable-update-%d.cmd", pid))
+	parentTemp := filepath.Dir(stagingDir)
+	desktopExe := filepath.Join(appDir, "ldq-remote.exe")
+
+	script := fmt.Sprintf(`@echo off
+setlocal
+set "PID=%d"
+set "WAIT_CNT=0"
+:waitloop
+tasklist /FI "PID eq %%PID%%" 2>NUL | find /I "%%PID%%" >NUL
+if errorlevel 1 goto afterwait
+set /a WAIT_CNT+=1
+if %%WAIT_CNT%% GEQ 30 (
+  taskkill /F /PID %%PID%% >NUL 2>&1
+  goto afterwait
+)
+timeout /t 1 /nobreak >NUL
+goto waitloop
+:afterwait
+set "WAS_SVC=0"
+sc query LdqRemoteService 2>NUL | find /I "RUNNING" >NUL
+if not errorlevel 1 (
+  set "WAS_SVC=1"
+  sc stop LdqRemoteService >NUL 2>&1
+  timeout /t 2 /nobreak >NUL
+)
+taskkill /F /IM ldq-remote-viewer.exe >NUL 2>&1
+taskkill /F /IM ldq-remote-streamer.exe >NUL 2>&1
+xcopy /E /I /Y /Q "%s\*" "%s\" >NUL
+if "%%WAS_SVC%%"=="1" (
+  sc start LdqRemoteService >NUL 2>&1
+)
+if exist "%s" (
+  start "" "%s"
+)
+rmdir /S /Q "%s" >NUL 2>&1
+del /Q "%%~f0" >NUL 2>&1
+`, pid, payloadDir, appDir, desktopExe, desktopExe, parentTemp)
+
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		return err
+	}
+	cmd := exec.Command("cmd.exe", "/C", scriptPath)
+	return cmd.Start()
+}
+
+func (a *App) OpenUpdateReleasePage() error {
+	a.updateMu.Lock()
+	a.initBaseUpdateStatusLocked()
+	targetURL := a.updateState.ReleasePageURL
+	a.updateMu.Unlock()
+	if strings.TrimSpace(targetURL) == "" {
+		targetURL = defaultReleaseRepoURL
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return errors.New("无效的发布页链接")
+	}
+	if a.ctx != nil {
+		runtime.BrowserOpenURL(a.ctx, targetURL)
+		return nil
+	}
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+}
+
+func (a *App) triggerStartupUpdateCheck() {
+	a.updateMu.Lock()
+	a.initBaseUpdateStatusLocked()
+	lastAt := a.updateState.LastCheckedAtMs
+	a.updateMu.Unlock()
+
+	if lastAt > 0 && time.Since(time.UnixMilli(lastAt)) < autoUpdateCheckInterval {
+		return
+	}
+	time.Sleep(4 * time.Second)
+	_, _ = a.CheckAppUpdate(false)
+}

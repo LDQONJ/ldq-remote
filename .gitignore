@@ -1,0 +1,45 @@
+*.iml
+.idea/
+.gradle/
+.kotlin/
+/local.properties
+local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+**/build/
+/captures
+.externalNativeBuild
+.cxx
+
+# Windows / C++ build intermediates and compiled binaries
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+/dist/
+build/obj/
+tools/**/obj/
+
+# Release artifacts & signing secrets
+app/release/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.pem
+*.key
+*.p12
+*.pfx
+.env*
+
+# Third-party Windows AMD64 Parsec VDD binaries (fetched on demand by tools/build.ps1)
+tools/ldq-remote-service/assets/vdd/nefconw.exe
+tools/ldq-remote-service/assets/vdd/driver/

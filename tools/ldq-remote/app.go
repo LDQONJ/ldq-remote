@@ -1,0 +1,1330 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	stdruntime "runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+	qrcode "github.com/skip2/go-qrcode"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+type DashboardSnapshot struct {
+	AppVersion        string                        `json:"appVersion"`
+	ServiceInstalled  bool                          `json:"serviceInstalled"`
+	ServiceRunning    bool                          `json:"serviceRunning"`
+	ServiceState      string                        `json:"serviceState"`
+	ServiceStartType  string                        `json:"serviceStartType"`
+	ServiceBinaryPath string                        `json:"serviceBinaryPath"`
+	PipeConnected     bool                          `json:"pipeConnected"`
+	HostRunning       bool                          `json:"hostRunning"`
+	RemoteControlled  bool                          `json:"remoteControlled,omitempty"`
+	ActiveSessionID   uint32                        `json:"activeSessionId"`
+	HostName          string                        `json:"hostName"`
+	StateDir          string                        `json:"stateDir"`
+	ConfigPath        string                        `json:"configPath"`
+	LogPath           string                        `json:"logPath"`
+	HostFingerprint       string                        `json:"hostFingerprint"`
+	HostShortFP           string                        `json:"hostShortFingerprint"`
+	Config                tunnel.ServiceConfig          `json:"config"`
+	TokenConfigured       bool                          `json:"tokenConfigured,omitempty"`
+	ServerTokenConfigured bool                          `json:"serverTokenConfigured,omitempty"`
+	SecretsRedacted       bool                          `json:"secretsRedacted,omitempty"`
+	AuthorizedClients     []tunnel.AuthorizedClientInfo   `json:"authorizedClients"`
+	Pairing               *tunnel.PairingStatusReply      `json:"pairing,omitempty"`
+	ExtendDisplay         *tunnel.ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
+	NetworkInterfaces     []tunnel.NetworkInterfaceInfo   `json:"networkInterfaces"`
+	VDDInstalled      bool                          `json:"vddInstalled"`
+	VDDDetail         string                        `json:"vddDetail"`
+	HostArch          string                        `json:"hostArch"`
+	AutostartEnabled    bool                          `json:"autostartEnabled"`
+	IsAdmin             bool                          `json:"isAdmin"`
+	TunnelExePath       string                        `json:"tunnelExePath"`
+	TunnelExeFound      bool                          `json:"tunnelExeFound"`
+	RelayPool           []RelayPoolEntry              `json:"relayPool"`
+	HostRelayPoolIDs    []string                      `json:"hostRelayPoolIds"`
+	DefaultPairRelayIDs []string                      `json:"defaultPairRelayIds"`
+	HostSyncPending     bool                          `json:"hostSyncPending,omitempty"`
+	RecentLogs          []string                      `json:"recentLogs"`
+}
+
+type PairingUIResult struct {
+	Status    tunnel.PairingStatusReply `json:"status"`
+	QRDataURL string                    `json:"qrDataUrl,omitempty"`
+	Snapshot  *DashboardSnapshot        `json:"snapshot,omitempty"`
+}
+
+type ApplyResult struct {
+	Method   string            `json:"method"` // "pipe" | "service_install"
+	Message  string            `json:"message"`
+	Snapshot DashboardSnapshot `json:"snapshot"`
+}
+
+type App struct {
+	ctx             context.Context
+	quitting        atomic.Bool
+	windowVisible   atomic.Bool
+	startMinimized  bool
+	initialShowDone atomic.Bool
+	showSeq         atomic.Uint64
+	tray            *TrayController
+	extendCascade   *extendCascadeController
+	pipeName        string
+	vddCache      atomic.Value
+	vddLoaded     atomic.Bool
+
+	nicCacheMu sync.Mutex
+	nicCache   []tunnel.NetworkInterfaceInfo
+	nicCacheAt time.Time
+
+	tunnelExeCache atomic.Value
+
+	serviceMetaMu sync.Mutex
+	serviceMeta   serviceMetaEntry
+
+	secretMaskMu                  sync.Mutex
+	lastSecretsRedacted           bool
+	lastRedactedTokenSet          bool
+	lastRedactedServerTokenSet    bool
+	lastRedactedRelayMap          map[string]bool
+	cachedPairMu                  sync.Mutex
+	cachedPairing                 *tunnel.PairingStatusReply
+	cachedPairQR                  string
+
+	clientIDMu    sync.Mutex
+	clientIDCache clientIDCacheEntry
+
+	clientMu         sync.Mutex
+	relayPoolMu      sync.Mutex
+	activeClient     *activeClientSession
+	stateDirOverride string
+	clientDialFn     func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
+	clientLaunchRdp  func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
+
+	hostStateMu          sync.Mutex
+	hostStatusesLoaded   bool
+	hostStatuses         map[string]RemoteHostLiveStatus
+	wallpaperCache       map[string]wallpaperCacheEntry
+	wallpaperAttemptAt   map[string]time.Time
+	wallpaperAttemptHash map[string]string
+	hostProbeMu          sync.Mutex
+	hostProbeAt        time.Time
+	hostProbeFn        func(context.Context, []tunnel.HostProbeTarget) []tunnel.HostProbeResult
+	wallpaperFetchFn   func(context.Context, tunnel.ClientConfig, string) (tunnel.WallpaperSnapshot, bool, error)
+
+	updateMu            sync.Mutex
+	updateState         AppUpdateStatus
+	updatePrefsLoaded   bool
+	updatePrefs         updatePreferences
+	updateHTTPClient    *http.Client
+	updateManifestURL   string
+	freeP2PNodesURL     string
+	updateExecInstaller func(string) error
+	updateExecPortable  func(string, string) error
+}
+
+type serviceMetaEntry struct {
+	stateDir   string
+	serverAddr string
+	checkedAt  time.Time
+}
+
+type clientIDCacheEntry struct {
+	path        string
+	modTimeNano int64
+	size        int64
+	fp          string
+	shortFP     string
+}
+
+type vddCacheEntry struct {
+	installed bool
+	detail    string
+	checkedAt time.Time
+}
+
+func NewApp() *App {
+	app := &App{
+		pipeName: tunnel.ControlPipeName,
+	}
+	app.windowVisible.Store(true)
+	return app
+}
+
+func (a *App) setWindowVisible(visible bool) {
+	prev := a.windowVisible.Swap(visible)
+	if prev != visible && a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "ldq:visibility", visible)
+	}
+}
+
+func (a *App) IsWindowVisible() bool {
+	return a.windowVisible.Load()
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	tray, err := StartTray(TrayCallbacks{
+		OnOpen:        a.ShowWindow,
+		OnRestartHost: func() { _, _ = a.ControlService("restart_host") },
+		OnRestoreDisp: func() { _, _ = a.ControlService("restore_displays") },
+		OnQuit:        a.QuitApp,
+	})
+	if err == nil {
+		a.tray = tray
+	}
+	if ec, ecErr := startExtendCascadeController(a); ecErr == nil {
+		a.extendCascade = ec
+	}
+	go func() {
+		_, _ = a.GetDashboard()
+	}()
+	go a.trayMonitorLoop(ctx)
+	go a.triggerStartupUpdateCheck()
+}
+
+func (a *App) trayMonitorLoop(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a.quitting.Load() || a.windowVisible.Load() {
+				continue
+			}
+			a.refreshTrayLightweight()
+		}
+	}
+}
+
+func (a *App) refreshTrayLightweight() {
+	if a.tray == nil {
+		return
+	}
+	svcInfo, _ := tunnel.QueryServiceStatus()
+	svcRunning := strings.Contains(svcInfo.State, "Running") || strings.Contains(svcInfo.State, "运行中")
+	snap := DashboardSnapshot{
+		ServiceInstalled: svcInfo.Installed,
+		ServiceRunning:   svcRunning,
+	}
+
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 1)
+	cancel()
+
+	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
+		snap.PipeConnected = true
+		snap.ServiceRunning = pipeReply.Status.ServiceRunning
+		snap.HostRunning = pipeReply.Status.HostRunning
+		snap.Config = pipeReply.Status.Config
+		a.storeServiceMeta(pipeReply.Status.StateDir, pipeReply.Status.Config.ServerAddr)
+	} else {
+		cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+		snap.Config = cfg
+		a.storeServiceMeta(cfg.StateDir, cfg.ServerAddr)
+	}
+	a.syncTraySummary(snap)
+}
+
+func (a *App) shutdown(_ context.Context) {
+	if a.extendCascade != nil {
+		a.extendCascade.Close()
+		a.extendCascade = nil
+	}
+	_, _ = a.DisconnectRemoteClient()
+	if a.tray != nil {
+		a.tray.Close()
+		a.tray = nil
+	}
+}
+
+func (a *App) onDomReady(_ context.Context) {
+	if a.startMinimized || a.quitting.Load() || !a.windowVisible.Load() {
+		return
+	}
+	if !a.initialShowDone.CompareAndSwap(false, true) {
+		return
+	}
+	seq := a.showSeq.Add(1)
+	go a.ensureForegroundWindowAfterShow(seq)
+}
+
+func (a *App) ensureForegroundWindowAfterShow(seq uint64) {
+	for i := 0; i < 40; i++ {
+		if a.quitting.Load() || !a.windowVisible.Load() || a.showSeq.Load() != seq {
+			return
+		}
+		hwnd := findOwnMainWindow(mainWindowTitle)
+		if hwnd != 0 && isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
+			bringWindowToForeground(hwnd)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func (a *App) ShowWindow() {
+	if a.ctx == nil {
+		return
+	}
+	a.setWindowVisible(true)
+	seq := a.showSeq.Add(1)
+	if runtime.WindowIsMinimised(a.ctx) {
+		runtime.WindowUnminimise(a.ctx)
+	}
+	runtime.WindowShow(a.ctx)
+	go a.ensureForegroundWindowAfterShow(seq)
+}
+
+func (a *App) HideToTray() {
+	a.HideExtendCascadeMenu()
+	a.showSeq.Add(1)
+	a.setWindowVisible(false)
+	if a.ctx != nil {
+		runtime.WindowHide(a.ctx)
+	}
+}
+
+func (a *App) QuitApp() {
+	a.quitting.Store(true)
+	if a.extendCascade != nil {
+		a.extendCascade.Close()
+		a.extendCascade = nil
+	}
+	_, _ = a.DisconnectRemoteClient()
+	if a.tray != nil {
+		a.tray.Close()
+		a.tray = nil
+	}
+	if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
+}
+
+func (a *App) GetDashboard() (DashboardSnapshot, error) {
+	return a.collectSnapshot(false)
+}
+
+func (a *App) RefreshDashboardFull() (DashboardSnapshot, error) {
+	return a.collectSnapshot(true)
+}
+
+func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
+	svcInfo, _ := tunnel.QueryServiceStatus()
+	svcRunning := strings.Contains(svcInfo.State, "Running") || strings.Contains(svcInfo.State, "运行中")
+
+	snap := DashboardSnapshot{
+		AppVersion:        appVersion,
+		ServiceInstalled:  svcInfo.Installed,
+		ServiceRunning:    svcRunning,
+		ServiceState:      svcInfo.State,
+		ServiceStartType:  svcInfo.StartType,
+		ServiceBinaryPath: svcInfo.BinaryPath,
+		LogPath:           svcInfo.LogPath,
+		IsAdmin:           IsProcessElevated(),
+		TunnelExePath:     a.cachedTunnelBinaryPath(),
+	}
+	snap.HostArch = stdruntime.GOARCH
+	snap.TunnelExeFound = snap.TunnelExePath != ""
+
+	// Try fast local Named Pipe RPC (admin pipe first, then read-only status pipe fallback).
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 120)
+	cancel()
+
+	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
+		st := pipeReply.Status
+		snap.PipeConnected = true
+		snap.ServiceRunning = st.ServiceRunning
+		snap.HostRunning = st.HostRunning
+		snap.ActiveSessionID = st.ActiveSessionID
+		snap.HostName = st.HostName
+		snap.StateDir = st.StateDir
+		snap.ConfigPath = st.ConfigPath
+		if st.LogPath != "" {
+			snap.LogPath = st.LogPath
+		}
+		snap.HostFingerprint = st.HostFingerprint
+		snap.HostShortFP = st.HostShortFP
+		snap.Config = st.Config
+		snap.TokenConfigured = st.TokenConfigured || strings.TrimSpace(st.Config.Token) != ""
+		snap.ServerTokenConfigured = st.ServerTokenConfigured || strings.TrimSpace(st.Config.ServerToken) != "" || anyRelayTokenConfigured(st.Config.RelayServers)
+		snap.SecretsRedacted = st.SecretsRedacted
+		snap.AuthorizedClients = st.AuthorizedClients
+		snap.Pairing = a.mergeCachedPairing(st.Pairing)
+		snap.ExtendDisplay = st.ExtendDisplay
+		snap.RemoteControlled = a.isHostRemoteControlled(st.RemoteControlled, st.ExtendDisplay)
+		if snap.ExtendDisplay != nil && snap.RemoteControlled && !snap.ExtendDisplay.RemoteControlled {
+			extCopy := *snap.ExtendDisplay
+			extCopy.RemoteControlled = true
+			snap.ExtendDisplay = &extCopy
+		}
+		snap.RecentLogs = st.RecentLogs
+		a.recordRedactedSecretFlags(st.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
+		a.recordRedactedRelayFlags(st.SecretsRedacted, snap.Config.RelayServers)
+	} else {
+		snap.RemoteControlled = a.isHostRemoteControlled(false, nil)
+		// Graceful fallback against an older/stopped service or unconfigured host.
+		cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+		snap.HostName = tunnel.DefaultHostDisplayName()
+		snap.Config = cfg
+		snap.TokenConfigured = strings.TrimSpace(cfg.Token) != ""
+		snap.ServerTokenConfigured = strings.TrimSpace(cfg.ServerToken) != "" || anyRelayTokenConfigured(cfg.RelayServers)
+		snap.StateDir = cfg.StateDir
+		snap.ConfigPath = tunnel.ServiceConfigPath(cfg.StateDir)
+		snap.AuthorizedClients = tunnel.BuildAuthorizedClientList(cfg)
+		if cfg.StateDir != "" {
+			if id, err := tunnel.LoadOrCreateIdentity(tunnel.HostIdentityFilePath(cfg.StateDir), "ldq-rdp-host-"+cfg.Room); err == nil {
+				snap.HostFingerprint = id.Fingerprint
+				snap.HostShortFP = tunnel.ShortFingerprint(id.Fingerprint)
+			} else if tunnel.IsAccessDeniedError(err) {
+				snap.SecretsRedacted = true
+				snap.TokenConfigured = true
+			}
+		}
+		if snap.LogPath != "" {
+			if lines, err := tunnel.ReadLastLogLines(snap.LogPath, 120); err == nil {
+				snap.RecentLogs = lines
+			}
+		}
+		a.recordRedactedSecretFlags(snap.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
+		a.recordRedactedRelayFlags(snap.SecretsRedacted, snap.Config.RelayServers)
+	}
+
+	a.storeServiceMeta(snap.StateDir, snap.Config.ServerAddr)
+	if poolSt, poolErr := a.ensureRelayPoolBootstrapped(&snap.Config, snap.SecretsRedacted); poolErr == nil {
+		snap.RelayPool = poolSt.Entries
+		snap.HostRelayPoolIDs = poolSt.HostRelayIDs
+		snap.DefaultPairRelayIDs = poolSt.DefaultPairIDs
+		snap.HostSyncPending = poolSt.HostSyncPending
+	} else {
+		snap.RelayPool = []RelayPoolEntry{}
+	}
+	snap.NetworkInterfaces = a.queryBindableInterfacesCached(forceVDD)
+	if auto, err := GetAutostartEnabled(); err == nil {
+		snap.AutostartEnabled = auto
+	}
+
+	snap.VDDInstalled, snap.VDDDetail = a.queryVDDCached(forceVDD)
+	a.syncTraySummary(snap)
+	return snap, nil
+}
+
+func (a *App) cachedTunnelBinaryPath() string {
+	if v, ok := a.tunnelExeCache.Load().(string); ok && v != "" {
+		return v
+	}
+	resolved := FindTunnelBinaryPath()
+	if resolved != "" {
+		a.tunnelExeCache.Store(resolved)
+	}
+	return resolved
+}
+
+func (a *App) storeServiceMeta(stateDir, serverAddr string) {
+	a.serviceMetaMu.Lock()
+	a.serviceMeta = serviceMetaEntry{
+		stateDir:   strings.TrimSpace(stateDir),
+		serverAddr: strings.TrimSpace(serverAddr),
+		checkedAt:  time.Now(),
+	}
+	a.serviceMetaMu.Unlock()
+}
+
+func (a *App) resolveServiceMeta() (stateDir, serverAddr string) {
+	a.serviceMetaMu.Lock()
+	cached := a.serviceMeta
+	a.serviceMetaMu.Unlock()
+	if !cached.checkedAt.IsZero() && time.Since(cached.checkedAt) < 15*time.Second && cached.stateDir != "" {
+		return cached.stateDir, cached.serverAddr
+	}
+
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 1)
+	cancel()
+
+	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
+		stateDir = strings.TrimSpace(pipeReply.Status.StateDir)
+		serverAddr = strings.TrimSpace(pipeReply.Status.Config.ServerAddr)
+	} else {
+		svcInfo, _ := tunnel.QueryServiceStatus()
+		cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+		stateDir = strings.TrimSpace(cfg.StateDir)
+		serverAddr = strings.TrimSpace(cfg.ServerAddr)
+	}
+	a.storeServiceMeta(stateDir, serverAddr)
+	return stateDir, serverAddr
+}
+
+func (a *App) queryBindableInterfacesCached(force bool) []tunnel.NetworkInterfaceInfo {
+	a.nicCacheMu.Lock()
+	cached := a.nicCache
+	checkedAt := a.nicCacheAt
+	a.nicCacheMu.Unlock()
+
+	if !force && !checkedAt.IsZero() && time.Since(checkedAt) < 15*time.Second {
+		return cached
+	}
+	ifaces, err := tunnel.ListBindableInterfaces()
+	if err != nil {
+		return cached
+	}
+	a.nicCacheMu.Lock()
+	a.nicCache = ifaces
+	a.nicCacheAt = time.Now()
+	a.nicCacheMu.Unlock()
+	return ifaces
+}
+
+func (a *App) queryVDDCached(force bool) (bool, string) {
+	if !force && a.vddLoaded.Load() {
+		if v, ok := a.vddCache.Load().(vddCacheEntry); ok && time.Since(v.checkedAt) < 2*time.Minute {
+			return v.installed, v.detail
+		}
+	}
+	installed, detail := tunnel.QueryParsecVDDStatus()
+	a.vddCache.Store(vddCacheEntry{
+		installed: installed,
+		detail:    detail,
+		checkedAt: time.Now(),
+	})
+	a.vddLoaded.Store(true)
+	return installed, detail
+}
+
+func (a *App) syncTraySummary(snap DashboardSnapshot) {
+	if a.tray == nil {
+		return
+	}
+	switch {
+	case snap.PipeConnected && snap.HostRunning:
+		a.tray.UpdateStatus(true, fmt.Sprintf("状态：运行中 · %s", snap.Config.Room), "LDQ远程：运行中 ("+snap.Config.Room+")")
+	case snap.ServiceRunning:
+		a.tray.UpdateStatus(true, fmt.Sprintf("状态：运行中 (%s)", snap.Config.Room), "LDQ远程：服务运行中")
+	case snap.ServiceInstalled:
+		a.tray.UpdateStatus(false, "状态：服务已停止", "LDQ远程：服务已停止")
+	default:
+		a.tray.UpdateStatus(false, "状态：未安装后台服务", "LDQ远程：未安装服务")
+	}
+}
+
+func (a *App) callStatusPipe(ctx context.Context, logLines int) (tunnel.PipeResponse, error) {
+	req := tunnel.PipeRequest{
+		Action:   tunnel.PipeActionGetStatus,
+		LogLines: logLines,
+	}
+	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+	if err == nil {
+		return resp, nil
+	}
+	if a.pipeName == tunnel.ControlPipeName && tunnel.StatusPipeName != "" {
+		return tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, req)
+	}
+	return tunnel.PipeResponse{}, err
+}
+
+func (a *App) callPairingStatusPipe(ctx context.Context) (tunnel.PipeResponse, error) {
+	req := tunnel.PipeRequest{Action: tunnel.PipeActionGetPairing}
+	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+	if err == nil {
+		return resp, nil
+	}
+	if a.pipeName == tunnel.ControlPipeName && tunnel.StatusPipeName != "" {
+		return tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, req)
+	}
+	return tunnel.PipeResponse{}, err
+}
+
+func (a *App) callInteractivePipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+	if err == nil {
+		return resp, nil
+	}
+	if a.pipeName == tunnel.ControlPipeName && tunnel.StatusPipeName != "" && tunnel.IsAccessDeniedError(err) {
+		return tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, req)
+	}
+	return tunnel.PipeResponse{}, err
+}
+
+var desktopRemoteSessionFn = isDesktopRemoteSession
+
+func (a *App) isHostRemoteControlled(pipeRemoteControlled bool, ext *tunnel.ExtendDisplayStatusReply) bool {
+	return pipeRemoteControlled || (ext != nil && ext.RemoteControlled) || desktopRemoteSessionFn()
+}
+
+func (a *App) GetExtendDisplayStatus() (tunnel.ExtendDisplayStatusReply, error) {
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{Action: tunnel.PipeActionExtendStatus})
+	if err != nil {
+		return tunnel.ExtendDisplayStatusReply{}, err
+	}
+	if !resp.OK {
+		return tunnel.ExtendDisplayStatusReply{}, fmt.Errorf("%s", resp.Error)
+	}
+	if resp.Extend != nil {
+		ext := *resp.Extend
+		ext.RemoteControlled = a.isHostRemoteControlled(false, &ext)
+		return ext, nil
+	}
+	return tunnel.ExtendDisplayStatusReply{
+		RemoteControlled: a.isHostRemoteControlled(false, nil),
+		Placement:        "right",
+	}, nil
+}
+
+func (a *App) ConnectExtendDisplay(fingerprint string, placement string) (tunnel.ExtendDisplayStatusReply, error) {
+	if a.isHostRemoteControlled(false, nil) {
+		return tunnel.ExtendDisplayStatusReply{}, errors.New(tunnel.ErrExtendBlockedByRemoteControl)
+	}
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:          tunnel.PipeActionExtendConnect,
+		Fingerprint:     fingerprint,
+		ExtendPlacement: placement,
+	})
+	if err != nil {
+		return tunnel.ExtendDisplayStatusReply{}, err
+	}
+	if !resp.OK {
+		return tunnel.ExtendDisplayStatusReply{}, fmt.Errorf("%s", resp.Error)
+	}
+	if resp.Extend != nil {
+		return *resp.Extend, nil
+	}
+	return tunnel.ExtendDisplayStatusReply{Placement: tunnel.NormalizeExtendPlacement(placement)}, nil
+}
+
+func (a *App) UpdateExtendDisplay(opts tunnel.ExtendDisplayOptions) (tunnel.ExtendDisplayStatusReply, error) {
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:          tunnel.PipeActionExtendUpdate,
+		ExtendOptions:   &opts,
+		ExtendPlacement: opts.Placement,
+	})
+	if err != nil {
+		return tunnel.ExtendDisplayStatusReply{}, err
+	}
+	if !resp.OK {
+		return tunnel.ExtendDisplayStatusReply{}, fmt.Errorf("%s", resp.Error)
+	}
+	if resp.Extend != nil {
+		return *resp.Extend, nil
+	}
+	return tunnel.ExtendDisplayStatusReply{Placement: tunnel.NormalizeExtendPlacement(opts.Placement)}, nil
+}
+
+func (a *App) DisconnectExtendDisplay() (tunnel.ExtendDisplayStatusReply, error) {
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{Action: tunnel.PipeActionExtendDisconnect})
+	if err != nil {
+		return tunnel.ExtendDisplayStatusReply{}, err
+	}
+	if !resp.OK {
+		return tunnel.ExtendDisplayStatusReply{}, fmt.Errorf("%s", resp.Error)
+	}
+	if resp.Extend != nil {
+		return *resp.Extend, nil
+	}
+	return tunnel.ExtendDisplayStatusReply{Placement: "right"}, nil
+}
+
+func (a *App) SyncExtendCascadeMenu(req ExtendCascadeMenuRequest) {
+	if a.extendCascade != nil {
+		a.extendCascade.Sync(req)
+	}
+}
+
+func (a *App) HideExtendCascadeMenu() {
+	if a.extendCascade != nil {
+		a.extendCascade.Hide()
+	}
+}
+
+func anyRelayTokenConfigured(entries []tunnel.RelayServerEntry) bool {
+	for _, e := range entries {
+		if e.TokenConfigured || strings.TrimSpace(e.Token) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) recordRedactedSecretFlags(redacted, tokSet, srvTokSet bool) {
+	a.secretMaskMu.Lock()
+	a.lastSecretsRedacted = redacted
+	a.lastRedactedTokenSet = tokSet
+	a.lastRedactedServerTokenSet = srvTokSet
+	a.secretMaskMu.Unlock()
+}
+
+func (a *App) recordRedactedRelayFlags(redacted bool, entries []tunnel.RelayServerEntry) {
+	a.secretMaskMu.Lock()
+	if !redacted {
+		a.lastRedactedRelayMap = nil
+		a.secretMaskMu.Unlock()
+		return
+	}
+	m := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if !e.TokenConfigured && strings.TrimSpace(e.Token) == "" {
+			continue
+		}
+		if norm := tunnel.MergeJNIServerAddr(e.Addr, 34880); norm != "" {
+			for _, part := range strings.Split(norm, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					m[p] = true
+				}
+			}
+		}
+	}
+	a.lastRedactedRelayMap = m
+	a.secretMaskMu.Unlock()
+}
+
+func (a *App) resolvePreserveEmptyFlags(cfg tunnel.ServiceConfig) (preserveTok, preserveSrvTok bool) {
+	a.secretMaskMu.Lock()
+	redacted := a.lastSecretsRedacted
+	tokSet := a.lastRedactedTokenSet
+	srvTokSet := a.lastRedactedServerTokenSet
+	a.secretMaskMu.Unlock()
+	if !redacted {
+		return false, false
+	}
+	preserveTok = tokSet && strings.TrimSpace(cfg.Token) == ""
+	preserveSrvTok = srvTokSet && strings.TrimSpace(cfg.ServerToken) == "" && len(cfg.RelayServers) == 0
+	return preserveTok, preserveSrvTok
+}
+
+func (a *App) resolvePreserveEmptyRelayAddrs(cfg tunnel.ServiceConfig) []string {
+	if len(cfg.RelayServers) == 0 {
+		return nil
+	}
+	a.secretMaskMu.Lock()
+	redacted := a.lastSecretsRedacted
+	srvTokSet := a.lastRedactedServerTokenSet
+	relayMap := make(map[string]bool, len(a.lastRedactedRelayMap))
+	for k, v := range a.lastRedactedRelayMap {
+		relayMap[k] = v
+	}
+	a.secretMaskMu.Unlock()
+	if !redacted {
+		return nil
+	}
+	var preserve []string
+	for _, e := range cfg.RelayServers {
+		if strings.TrimSpace(e.Token) != "" {
+			continue
+		}
+		if !e.TokenConfigured {
+			continue
+		}
+		norm := tunnel.MergeJNIServerAddr(e.Addr, 34880)
+		for _, part := range strings.Split(norm, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if relayMap[p] || (len(relayMap) == 0 && srvTokSet) {
+				preserve = append(preserve, p)
+			}
+		}
+	}
+	return preserve
+}
+
+func (a *App) cachePairingStatus(st *tunnel.PairingStatusReply, qrDataURL string) {
+	a.cachedPairMu.Lock()
+	defer a.cachedPairMu.Unlock()
+	if st == nil || !st.Active || st.Consumed {
+		a.cachedPairing = nil
+		a.cachedPairQR = ""
+		return
+	}
+	cp := *st
+	a.cachedPairing = &cp
+	if qrDataURL != "" {
+		a.cachedPairQR = qrDataURL
+	}
+}
+
+func (a *App) mergeCachedPairing(st *tunnel.PairingStatusReply) *tunnel.PairingStatusReply {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	a.cachedPairMu.Lock()
+	defer a.cachedPairMu.Unlock()
+	if !cp.Active || cp.Consumed {
+		a.cachedPairing = nil
+		a.cachedPairQR = ""
+		return &cp
+	}
+	if cp.PinCode == "" && a.cachedPairing != nil && a.cachedPairing.Active {
+		cp.PinCode = a.cachedPairing.PinCode
+		cp.FormattedPinCode = a.cachedPairing.FormattedPinCode
+		cp.URI = a.cachedPairing.URI
+	}
+	return &cp
+}
+
+func (a *App) cachedQRDataURLFor(st tunnel.PairingStatusReply) string {
+	if !st.Active || st.Consumed {
+		return ""
+	}
+	if st.URI != "" {
+		return encodeQRDataURL(st.URI)
+	}
+	a.cachedPairMu.Lock()
+	defer a.cachedPairMu.Unlock()
+	return a.cachedPairQR
+}
+
+func (a *App) execAdminPipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+	if err == nil {
+		return resp, nil
+	}
+	if a.pipeName != tunnel.ControlPipeName || !tunnel.IsAccessDeniedError(err) || IsProcessElevated() {
+		return tunnel.PipeResponse{}, err
+	}
+	return a.runElevatedPipeCtl(req)
+}
+
+func (a *App) runElevatedPipeCtl(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
+	svcExe := FindTunnelBinaryPath()
+	if svcExe == "" {
+		return tunnel.PipeResponse{}, fmt.Errorf("未找到后台服务程序 ldq-remote-service.exe")
+	}
+	reqFile, err := os.CreateTemp("", "ldq-ctl-req-*.json")
+	if err != nil {
+		return tunnel.PipeResponse{}, err
+	}
+	reqPath := reqFile.Name()
+	_ = reqFile.Close()
+	defer os.Remove(reqPath)
+
+	respFile, err := os.CreateTemp("", "ldq-ctl-resp-*.json")
+	if err != nil {
+		return tunnel.PipeResponse{}, err
+	}
+	respPath := respFile.Name()
+	_ = respFile.Close()
+	defer os.Remove(respPath)
+
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		return tunnel.PipeResponse{}, err
+	}
+	if err := os.WriteFile(reqPath, rawReq, 0o600); err != nil {
+		return tunnel.PipeResponse{}, err
+	}
+
+	_, runErr := RunElevatedCommand(svcExe, []string{"service", "ctl", "-req-file", reqPath, "-resp-file", respPath})
+	if rawResp, rErr := os.ReadFile(respPath); rErr == nil && len(bytes.TrimSpace(rawResp)) > 0 {
+		var resp tunnel.PipeResponse
+		if json.Unmarshal(rawResp, &resp) == nil {
+			if runErr == nil || !resp.OK {
+				return resp, nil
+			}
+		}
+	}
+	if runErr != nil {
+		return tunnel.PipeResponse{}, runErr
+	}
+	return tunnel.PipeResponse{OK: true}, nil
+}
+
+func (a *App) ApplyConfig(cfg tunnel.ServiceConfig) (ApplyResult, error) {
+	norm, err := cfg.Normalized()
+	if err != nil {
+		return ApplyResult{}, err
+	}
+
+	preserveTok, preserveSrvTok := a.resolvePreserveEmptyFlags(cfg)
+	preserveRelays := a.resolvePreserveEmptyRelayAddrs(cfg)
+	if len(preserveRelays) > 0 && len(norm.RelayServers) > 0 {
+		preserveSet := make(map[string]bool, len(preserveRelays))
+		for _, p := range preserveRelays {
+			preserveSet[p] = true
+		}
+		for i := range norm.RelayServers {
+			if strings.TrimSpace(norm.RelayServers[i].Token) == "" && preserveSet[norm.RelayServers[i].Addr] {
+				norm.RelayServers[i].TokenConfigured = true
+			}
+		}
+	}
+
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:                   tunnel.PipeActionApplyConfig,
+		Config:                   &norm,
+		PreserveEmptyToken:       preserveTok,
+		PreserveEmptyServerToken: preserveSrvTok,
+		PreserveEmptyRelayAddrs:  preserveRelays,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return ApplyResult{}, fmt.Errorf("%s", resp.Error)
+		}
+		snap, _ := a.collectSnapshot(false)
+		return ApplyResult{
+			Method:   "pipe",
+			Message:  "已保存并更新服务配置",
+			Snapshot: snap,
+		}, nil
+	}
+
+	// Write protected config directly only when privileged, otherwise hand off over temp file to elevated service helper.
+	if err := a.runServiceInstallWithApplyPayload(norm, preserveTok, preserveSrvTok, preserveRelays); err != nil {
+		return ApplyResult{}, err
+	}
+	snap, _ := a.collectSnapshot(true)
+	return ApplyResult{
+		Method:   "service_install",
+		Message:  "已更新并启动 LdqRemoteService 后台服务",
+		Snapshot: snap,
+	}, nil
+}
+
+func (a *App) runServiceInstallWithApplyPayload(cfg tunnel.ServiceConfig, preserveTok, preserveSrvTok bool, preserveRelays []string) error {
+	svcExe := FindTunnelBinaryPath()
+	if svcExe == "" {
+		return fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录或位于 build/stage/windows-%s", stdruntime.GOARCH)
+	}
+	a.tunnelExeCache.Store(svcExe)
+	if IsProcessElevated() {
+		if preserveTok || preserveSrvTok || len(preserveRelays) > 0 {
+			info, _ := tunnel.QueryServiceStatus()
+			existing := tunnel.ResolveInstalledServiceConfig(info)
+			tunnel.PreserveRedactedConfigSecrets(&cfg, existing, preserveTok, preserveSrvTok, preserveRelays)
+		}
+		normCfg, normErr := cfg.Normalized()
+		if normErr != nil {
+			return normErr
+		}
+		opts := normCfg.ToInstallOptions(true)
+		opts.ServiceExePath = svcExe
+		_, err := tunnel.InstallService(opts)
+		return err
+	}
+	payload := struct {
+		Config                   tunnel.ServiceConfig `json:"config"`
+		PreserveEmptyToken       bool                 `json:"preserveEmptyToken,omitempty"`
+		PreserveEmptyServerToken bool                 `json:"preserveEmptyServerToken,omitempty"`
+		PreserveEmptyRelayAddrs  []string             `json:"preserveEmptyRelayAddrs,omitempty"`
+	}{
+		Config:                   cfg,
+		PreserveEmptyToken:       preserveTok,
+		PreserveEmptyServerToken: preserveSrvTok,
+		PreserveEmptyRelayAddrs:  preserveRelays,
+	}
+	tmpFile, err := os.CreateTemp("", "ldq-apply-cfg-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		return err
+	}
+	_, err = RunElevatedCommand(svcExe, []string{"service", "apply-file", "-file", tmpPath, "-install=true"})
+	return err
+}
+
+func (a *App) runServiceInstallWithCfg(cfg tunnel.ServiceConfig) error {
+	return a.runServiceInstallWithApplyPayload(cfg, false, false, nil)
+}
+
+func (a *App) ControlService(action string) (DashboardSnapshot, error) {
+	switch action {
+	case "restart_host":
+		resp, err := a.execAdminPipeAction(tunnel.PipeRequest{Action: tunnel.PipeActionRestartHost})
+		if err == nil {
+			if !resp.OK {
+				return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+			}
+			return a.collectSnapshot(false)
+		}
+		if err := a.runTunnelServiceVerb("restart"); err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return a.collectSnapshot(false)
+
+	case "restore_displays":
+		_, _ = a.DisconnectExtendDisplay()
+		resp, err := a.execAdminPipeAction(tunnel.PipeRequest{Action: tunnel.PipeActionRestoreDisplays})
+		if err == nil {
+			if !resp.OK {
+				return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+			}
+			return a.collectSnapshot(false)
+		}
+		if err := tunnel.RestorePhysicalDisplaysViaStreamer(); err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return a.collectSnapshot(false)
+
+	case "start", "stop", "restart":
+		if err := a.runTunnelServiceVerb(action); err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return a.collectSnapshot(false)
+
+	case "install_vdd":
+		if IsProcessElevated() {
+			if err := tunnel.InstallVDD(); err != nil {
+				return DashboardSnapshot{}, err
+			}
+		} else {
+			svcExe := FindTunnelBinaryPath()
+			if svcExe == "" {
+				return DashboardSnapshot{}, fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录")
+			}
+			if _, err := RunElevatedCommand(svcExe, []string{"vdd", "install"}); err != nil {
+				return DashboardSnapshot{}, err
+			}
+		}
+		return a.collectSnapshot(true)
+
+	default:
+		return DashboardSnapshot{}, fmt.Errorf("未知操作: %s", action)
+	}
+}
+
+func (a *App) runTunnelServiceVerb(verb string) error {
+	if verb == "start" || verb == "restart" {
+		if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed && serviceBinaryNeedsRepair(info.BinaryPath) {
+			if repairedCfg, ok := buildRepairServiceConfig(info); ok {
+				return a.runServiceInstallWithCfg(repairedCfg)
+			}
+		}
+	}
+	if IsProcessElevated() {
+		switch verb {
+		case "start":
+			_, err := tunnel.StartInstalledService()
+			return err
+		case "stop":
+			return tunnel.StopInstalledService()
+		case "restart":
+			_, err := tunnel.RestartInstalledService()
+			return err
+		}
+	}
+	_, err := RunElevatedCommand(FindTunnelBinaryPath(), []string{"service", verb})
+	return err
+}
+
+func serviceBinaryNeedsRepair(binaryPath string) bool {
+	exe := tunnel.ExtractServiceBinaryExe(binaryPath)
+	if exe == "" || tunnel.IsDesktopGUIBinaryName(exe) {
+		return true
+	}
+	st, err := os.Stat(exe)
+	return err != nil || st.IsDir()
+}
+
+func buildRepairServiceConfig(info tunnel.ServiceStatusInfo) (tunnel.ServiceConfig, bool) {
+	cfg := tunnel.ResolveInstalledServiceConfig(info)
+	if strings.TrimSpace(cfg.ServerAddr) == "" {
+		return tunnel.ServiceConfig{}, false
+	}
+	if strings.Contains(info.StartType, "延迟") {
+		cfg.DelayedAutoStart = true
+	}
+	return cfg, true
+}
+
+func (a *App) AddAllowClient(rawFP string) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	if len(norm) != 64 {
+		return DashboardSnapshot{}, fmt.Errorf("请输入完整的 64 位 SHA-256 证书指纹（可带冒号/空格）")
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	cfg := snap.Config
+	for _, existing := range cfg.AllowClients {
+		if tunnel.NormalizeFingerprint(existing) == norm {
+			return snap, nil
+		}
+	}
+	cfg.AllowClients = append(cfg.AllowClients, norm)
+	res, err := a.ApplyConfig(cfg)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	return res.Snapshot, nil
+}
+
+func (a *App) RemoveClient(rawFP string) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	if len(norm) != 64 {
+		return DashboardSnapshot{}, fmt.Errorf("无效指纹")
+	}
+
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:      tunnel.PipeActionUnpinClient,
+		Fingerprint: norm,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+		}
+		return a.collectSnapshot(false)
+	}
+	if tunnel.IsAccessDeniedError(pipeErr) {
+		return DashboardSnapshot{}, pipeErr
+	}
+
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), nil)
+	store.Unpin(norm)
+
+	filtered := make([]string, 0, len(snap.Config.AllowClients))
+	removedStatic := false
+	for _, fp := range snap.Config.AllowClients {
+		if tunnel.NormalizeFingerprint(fp) == norm {
+			removedStatic = true
+			continue
+		}
+		filtered = append(filtered, fp)
+	}
+	if removedStatic {
+		snap.Config.AllowClients = filtered
+		res, err := a.ApplyConfig(snap.Config)
+		if err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return res.Snapshot, nil
+	}
+	return a.collectSnapshot(false)
+}
+
+func (a *App) RenameClient(rawFP, name string) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	cleanName := tunnel.SanitizeDeviceName(name)
+	if len(norm) != 64 || cleanName == "" {
+		return DashboardSnapshot{}, fmt.Errorf("设备名称不能为空且指纹需有效")
+	}
+
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:      tunnel.PipeActionRenameClient,
+		Fingerprint: norm,
+		ClientName:  cleanName,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+		}
+		return a.collectSnapshot(false)
+	}
+	if tunnel.IsAccessDeniedError(pipeErr) {
+		return DashboardSnapshot{}, pipeErr
+	}
+
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), snap.Config.AllowClients)
+	if !store.Rename(norm, cleanName) {
+		return DashboardSnapshot{}, fmt.Errorf("未找到要重命名的设备")
+	}
+	return a.collectSnapshot(false)
+}
+
+func encodeQRDataURL(uri string) string {
+	trimmed := strings.TrimSpace(uri)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = tunnel.CompactPairURI(trimmed)
+	q, err := qrcode.New(trimmed, qrcode.Low)
+	if err != nil {
+		return ""
+	}
+	bitmap := q.Bitmap()
+	modules := len(bitmap)
+	if modules == 0 {
+		return ""
+	}
+	// Render each QR module with an exact integer pixel block size so edges never
+	// suffer uneven scaling blur on desktop/tablet screens.
+	cellPx := 560 / modules
+	if cellPx < 8 {
+		cellPx = 8
+	}
+	size := modules * cellPx
+	img := image.NewPaletted(image.Rect(0, 0, size, size), color.Palette{color.White, color.Black})
+	for my, row := range bitmap {
+		y0 := my * cellPx
+		for mx, black := range row {
+			if !black {
+				continue
+			}
+			x0 := mx * cellPx
+			for dy := 0; dy < cellPx; dy++ {
+				rowOff := img.PixOffset(x0, y0+dy)
+				for dx := 0; dx < cellPx; dx++ {
+					img.Pix[rowOff+dx] = 1
+				}
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func (a *App) StartPairing() (PairingUIResult, error) {
+	resp, err := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action: tunnel.PipeActionStartPairing,
+	})
+	if err != nil {
+		return PairingUIResult{}, fmt.Errorf("请先启动后台服务后再开启配对: %w", err)
+	}
+	if !resp.OK || resp.Pairing == nil {
+		return PairingUIResult{}, fmt.Errorf("%s", resp.Error)
+	}
+	st := *resp.Pairing
+	qrDataURL := encodeQRDataURL(st.URI)
+	a.cachePairingStatus(&st, qrDataURL)
+	return PairingUIResult{
+		Status:    st,
+		QRDataURL: qrDataURL,
+	}, nil
+}
+
+func (a *App) GetPairingStatus() (PairingUIResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := a.callPairingStatusPipe(ctx)
+	if err != nil {
+		return PairingUIResult{}, err
+	}
+	if !resp.OK {
+		return PairingUIResult{}, fmt.Errorf("%s", resp.Error)
+	}
+	var st tunnel.PairingStatusReply
+	if resp.Pairing != nil {
+		st = *resp.Pairing
+	}
+	if merged := a.mergeCachedPairing(&st); merged != nil {
+		st = *merged
+	}
+	res := PairingUIResult{
+		Status:    st,
+		QRDataURL: a.cachedQRDataURLFor(st),
+	}
+	if st.Consumed {
+		snap, sErr := a.collectSnapshot(false)
+		if sErr == nil {
+			res.Snapshot = &snap
+		}
+	}
+	return res, nil
+}
+
+func (a *App) CancelPairing() (PairingUIResult, error) {
+	a.cachePairingStatus(nil, "")
+	resp, err := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action: tunnel.PipeActionCancelPairing,
+	})
+	if err != nil {
+		return PairingUIResult{}, err
+	}
+	if !resp.OK {
+		return PairingUIResult{}, fmt.Errorf("%s", resp.Error)
+	}
+	var st tunnel.PairingStatusReply
+	if resp.Pairing != nil {
+		st = *resp.Pairing
+	}
+	return PairingUIResult{Status: st}, nil
+}
+
+func (a *App) SetAutostart(enabled bool) (bool, error) {
+	if err := SetAutostartEnabled(enabled); err != nil {
+		return false, err
+	}
+	return GetAutostartEnabled()
+}
+
+func (a *App) GenerateRandomToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (a *App) CopyText(text string) error {
+	if a.ctx != nil {
+		return runtime.ClipboardSetText(a.ctx, text)
+	}
+	return nil
+}
+
+func (a *App) OpenLogFolder() error {
+	logPath := tunnel.DefaultServiceLogPath()
+	dir := filepath.Dir(logPath)
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+func (a *App) OpenWindowsDisplaySettings() error {
+	if err := openWindowsSettingsURI("ms-settings:display"); err != nil {
+		if fbErr := exec.Command("explorer.exe", "ms-settings:display").Start(); fbErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// BuildServiceInstallCLIArgs converts ServiceConfig into "service install <flags...>" CLI arguments.
+func BuildServiceInstallCLIArgs(cfg tunnel.ServiceConfig) ([]string, error) {
+	runArgs, err := tunnel.BuildServiceRunArgs(cfg.ToInstallOptions(true))
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"service", "install", "-vdd=false", "-start=true"}
+	if cfg.DelayedAutoStart {
+		args = append(args, "-delayed=true")
+	}
+	if len(runArgs) > 2 {
+		args = append(args, runArgs[2:]...)
+	}
+	return args, nil
+}

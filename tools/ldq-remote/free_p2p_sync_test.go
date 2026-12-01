@@ -1,0 +1,244 @@
+//go:build windows
+
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+func TestResolveFreeP2PNodesFetchURL(t *testing.T) {
+	mirror := "https://ghfast.top/"
+	ghURL := "https://github.com/LDQONJ/ldq-remote/releases/download/latest-manifest/free-p2p-nodes.json"
+	if got := resolveFreeP2PNodesFetchURL(ghURL, mirror); got != mirror+ghURL {
+		t.Fatalf("expected mirrored GitHub URL, got %s", got)
+	}
+	rawGH := "https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/nodes.json"
+	if got := resolveFreeP2PNodesFetchURL(rawGH, mirror); got != mirror+rawGH {
+		t.Fatalf("expected mirrored raw.githubusercontent.com URL, got %s", got)
+	}
+	customURL := "https://cdn.mydomain.com/ldq/free-p2p-nodes.json"
+	if got := resolveFreeP2PNodesFetchURL(customURL, mirror); got != customURL {
+		t.Fatalf("expected custom domain URL to stay direct without GitHub mirror, got %s", got)
+	}
+}
+
+func TestSyncFreeP2PNodesUpsertRotatePropagateAndRetire(t *testing.T) {
+	tmpDir := t.TempDir()
+	var phase atomic.Int32
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch phase.Load() {
+		case 1:
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"updatedAt": "2026-11-30T10:00:00Z",
+				"nodes": [
+					{
+						"presetKey": "ldq-free-p2p-main",
+						"name": "LDQ 免费 P2P 节点",
+						"addr": "p2p1.ldq.test:34880",
+						"token": "free-tok-v1",
+						"p2pOnly": true,
+						"enabled": true
+					}
+				]
+			}`))
+		case 2:
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"updatedAt": "2026-12-01T10:00:00Z",
+				"nodes": [
+					{
+						"presetKey": "ldq-free-p2p-main",
+						"name": "LDQ 免费 P2P 主节点(新)",
+						"addr": "p2p2.ldq.test:35880",
+						"token": "free-tok-v2",
+						"p2pOnly": true,
+						"enabled": true
+					},
+					{
+						"presetKey": "ldq-free-p2p-hk",
+						"name": "LDQ 免费 P2P 香港",
+						"addr": "hk-manual.ldq.test:34880",
+						"token": "hk-tok-v1",
+						"p2pOnly": true,
+						"enabled": true
+					}
+				]
+			}`))
+		default:
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"updatedAt": "2026-12-02T10:00:00Z",
+				"nodes": [
+					{
+						"presetKey": "ldq-free-p2p-main",
+						"name": "LDQ 免费 P2P 主节点(新)",
+						"addr": "p2p2.ldq.test:35880",
+						"token": "free-tok-v2",
+						"p2pOnly": true,
+						"enabled": false
+					},
+					{
+						"presetKey": "ldq-free-p2p-hk",
+						"name": "LDQ 免费 P2P 香港",
+						"addr": "hk-manual.ldq.test:34880",
+						"token": "hk-tok-v1",
+						"p2pOnly": true,
+						"enabled": true
+					}
+				]
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	// Seed one manual user node so we verify it is preserved and also test canonical-addr adoption.
+	addCustom, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "我的自建中继",
+		Addr:  "private.example.com:34880",
+		Token: "priv-tok",
+	})
+	if err != nil {
+		t.Fatalf("SaveRelayPoolEntry(private): %v", err)
+	}
+	privateID := addCustom.Entry.ID
+
+	addManualSameAddr, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "手动加的香港节点",
+		Addr:  "hk-manual.ldq.test:34880",
+		Token: "old-manual-tok",
+	})
+	if err != nil {
+		t.Fatalf("SaveRelayPoolEntry(manual hk): %v", err)
+	}
+	hkManualID := addManualSameAddr.Entry.ID
+
+	// 1) Initial sync adds ldq-free-p2p-main and preserves existing manual entries.
+	res1, err := app.SyncFreeP2PNodes()
+	if err != nil {
+		t.Fatalf("SyncFreeP2PNodes(phase 1): %v", err)
+	}
+	if res1.Added != 1 || res1.Updated != 0 || len(res1.RelayPool) != 3 {
+		t.Fatalf("unexpected phase 1 result: added=%d updated=%d poolLen=%d", res1.Added, res1.Updated, len(res1.RelayPool))
+	}
+	freeMainID := res1.SyncedIDs[0]
+	if !res1.HostSyncPending || !res1.HostAutoAdded {
+		t.Fatalf("expected initial empty host selection to auto-select synced node, got %+v", res1)
+	}
+
+	// Ensure DPAPI secret protection on disk.
+	diskRaw, err := os.ReadFile(app.relayPoolFilePath())
+	if err != nil {
+		t.Fatalf("read relay_pool.json: %v", err)
+	}
+	if strings.Contains(string(diskRaw), "free-tok-v1") {
+		t.Fatalf("expected synced token encrypted on disk, got %s", string(diskRaw))
+	}
+
+	// Bind a remote host profile to privateID + freeMainID + hkManualID.
+	_, err = app.SaveRemoteProfile(RemoteHostProfile{
+		ID:           "pc-1",
+		Name:         "工作电脑",
+		TunnelRoom:   "office-pc",
+		TunnelToken:  "room-secret",
+		RelayPoolIDs: []string{privateID, freeMainID, hkManualID},
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	// 2) Rotate freeMain domain+port+token & adopt hkManual by canonical addr without creating duplicates.
+	phase.Store(2)
+	res2, err := app.SyncFreeP2PNodes()
+	if err != nil {
+		t.Fatalf("SyncFreeP2PNodes(phase 2): %v", err)
+	}
+	if res2.Added != 0 || res2.Updated != 2 || len(res2.RelayPool) != 3 {
+		t.Fatalf("expected in-place update of 2 nodes preserving 3 total, got added=%d updated=%d len=%d",
+			res2.Added, res2.Updated, len(res2.RelayPool))
+	}
+	if res2.BoundProfilesCount != 1 {
+		t.Fatalf("expected 1 bound profile reported, got %d", res2.BoundProfilesCount)
+	}
+	// Verify local ID preserved and profile auto-propagated to new domain & rotated token.
+	prof := res2.ClientSnapshot.Profiles[0]
+	if len(prof.RelayPoolIDs) != 3 || prof.RelayPoolIDs[1] != freeMainID || prof.RelayPoolIDs[2] != hkManualID {
+		t.Fatalf("expected stable RelayPoolIDs, got %+v", prof.RelayPoolIDs)
+	}
+	if prof.RelayServers[1].Addr != "p2p2.ldq.test:35880" || prof.RelayServers[1].Token != "free-tok-v2" {
+		t.Fatalf("expected rotated free node propagated to profile, got %+v", prof.RelayServers[1])
+	}
+	if prof.RelayServers[2].Token != "hk-tok-v1" {
+		t.Fatalf("expected adopted hk node token updated, got %+v", prof.RelayServers[2])
+	}
+	if !res2.HostSyncPending {
+		t.Fatalf("expected HostSyncPending=true when active host node rotated")
+	}
+
+	// Verify ensureRelayPoolBootstrapped respects HostSyncPending and does NOT revert HostRelayIDs back to old stale addr.
+	staleSvcCfg := tunnel.ServiceConfig{
+		RelayServers: []tunnel.RelayServerEntry{{Addr: "p2p1.ldq.test:34880", Token: "free-tok-v1"}},
+		ServerAddr:   "p2p1.ldq.test:34880",
+	}
+	bootSt, err := app.ensureRelayPoolBootstrapped(&staleSvcCfg, false)
+	if err != nil {
+		t.Fatalf("ensureRelayPoolBootstrapped: %v", err)
+	}
+	if len(bootSt.Entries) != 3 || !bootSt.HostSyncPending {
+		t.Fatalf("expected pending host sync preserved without re-inserting stale address, got entries=%d pending=%v",
+			len(bootSt.Entries), bootSt.HostSyncPending)
+	}
+
+	// 3) Upstream marks ldq-free-p2p-main enabled=false -> removed cleanly, private & hk remain!
+	phase.Store(3)
+	res3, err := app.SyncFreeP2PNodes()
+	if err != nil {
+		t.Fatalf("SyncFreeP2PNodes(phase 3): %v", err)
+	}
+	if res3.Removed != 1 || len(res3.RelayPool) != 2 {
+		t.Fatalf("expected retired preset removed leaving 2 entries, got removed=%d pool=%+v", res3.Removed, res3.RelayPool)
+	}
+	if res3.RelayPool[0].ID != privateID {
+		t.Fatalf("expected private entry untouched, got %+v", res3.RelayPool)
+	}
+	if len(res3.ClientSnapshot.Profiles[0].RelayPoolIDs) != 2 {
+		t.Fatalf("expected retired node unbound from profile, got %+v", res3.ClientSnapshot.Profiles[0].RelayPoolIDs)
+	}
+}
+
+func TestSyncFreeP2PNodesPlaceholderErrorDoesNotTouchPool(t *testing.T) {
+	tmpDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.updateHTTPClient = srv.Client()
+	app.freeP2PNodesURL = srv.URL + "/missing.json"
+	if _, err := app.SyncFreeP2PNodes(); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("expected HTTP 404 error, got %v", err)
+	}
+	if !isPlaceholderHostError("https://example.com/ldq-remote/free-p2p-nodes.json") {
+		t.Fatalf("expected example.com recognized as placeholder host")
+	}
+	if isPlaceholderHostError("https://p2p-nodes.pages.dev/free-p2p-nodes.json") {
+		t.Fatalf("expected real host not treated as placeholder")
+	}
+}

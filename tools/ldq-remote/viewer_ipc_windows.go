@@ -1,0 +1,466 @@
+//go:build windows
+
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+type viewerInitPayload struct {
+	CtrlAddr            string `json:"ctrlAddr"`
+	CtrlToken           string `json:"ctrlToken"`
+	ProfileID           string `json:"profileId"`
+	ProfileName         string `json:"profileName"`
+	SessionProtocol     string `json:"sessionProtocol"`
+	Host                string `json:"host"`
+	Port                int    `json:"port"`
+	Username            string `json:"username"`
+	Domain              string `json:"domain"`
+	Password            string `json:"password"`
+	UnlockPassword      string `json:"unlockPassword"`
+	TransportMode       string `json:"transportMode"`
+	Width               int    `json:"width"`
+	Height              int    `json:"height"`
+	ScalePercent        int    `json:"scalePercent"`
+	Fullscreen          bool   `json:"fullscreen"`
+	RedirectAudio       bool   `json:"redirectAudio"`
+	RedirectClipboard   bool   `json:"redirectClipboard"`
+	DynamicResolution   bool   `json:"dynamicResolution"`
+	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
+	StreamFps           int    `json:"streamFps"`
+	TargetBitrateMbps   int    `json:"targetBitrateMbps"`
+	PreferHevc          bool   `json:"preferHevc"`
+	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
+	PrivacyScreen       bool   `json:"privacyScreen"`
+	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
+	LockOnDisconnect    bool   `json:"lockOnDisconnect"`
+	BlockHostInput      bool   `json:"blockHostInput"`
+}
+
+type viewerRoutePayload struct {
+	Kind          string  `json:"kind"`
+	Label         string  `json:"label"`
+	NodeName      string  `json:"nodeName,omitempty"`
+	Addr          string  `json:"addr"`
+	Reachable     bool    `json:"reachable"`
+	RelayDisabled bool    `json:"relayDisabled,omitempty"`
+	RttMs         float64 `json:"rttMs"`
+	LossPct       float64 `json:"lossPct"`
+	Current       bool    `json:"current"`
+}
+
+type viewerStatsPayload struct {
+	Cmd                  string               `json:"cmd"`
+	Connected            bool                 `json:"connected"`
+	ModeLabel            string               `json:"modeLabel"`
+	ActiveRoute          string               `json:"activeRoute"`
+	ActiveAddr           string               `json:"activeAddr"`
+	RttMs                float64              `json:"rttMs"`
+	MinRttMs             float64              `json:"minRttMs"`
+	JitterMs             float64              `json:"jitterMs"`
+	LossPct              float64              `json:"lossPct"`
+	RxBytesPerSec        uint64               `json:"rxBytesPerSec"`
+	TxBytesPerSec        uint64               `json:"txBytesPerSec"`
+	TotalRxBytes         uint64               `json:"totalRxBytes"`
+	TotalTxBytes         uint64               `json:"totalTxBytes"`
+	StartedAtMs          int64                `json:"startedAtMs"`
+	PeerFingerprintShort string               `json:"peerFingerprintShort,omitempty"`
+	Notice               string               `json:"notice,omitempty"`
+	RelayDisabled        bool                 `json:"relayDisabled,omitempty"`
+	Routes               []viewerRoutePayload `json:"routes,omitempty"`
+}
+
+type viewerInboundCmd struct {
+	Cmd                 string `json:"cmd"`
+	Token               string `json:"token,omitempty"`
+	Kind                string `json:"kind,omitempty"`
+	Addr                string `json:"addr,omitempty"`
+	Width               int    `json:"width,omitempty"`
+	Height              int    `json:"height,omitempty"`
+	ScalePercent        int    `json:"scalePercent,omitempty"`
+	Fullscreen          bool   `json:"fullscreen,omitempty"`
+	InterceptSystemKeys *bool  `json:"interceptSystemKeys,omitempty"`
+	StreamFps           *int   `json:"streamFps,omitempty"`
+	TargetBitrateMbps   *int   `json:"targetBitrateMbps,omitempty"`
+	PreferHevc          *bool  `json:"preferHevc,omitempty"`
+	UseVirtualDisplay   *bool  `json:"useVirtualDisplay,omitempty"`
+	PrivacyScreen       *bool  `json:"privacyScreen,omitempty"`
+	RedirectAudio       *bool  `json:"redirectAudio,omitempty"`
+	LockOnDisconnect    *bool  `json:"lockOnDisconnect,omitempty"`
+	BlockHostInput      *bool  `json:"blockHostInput,omitempty"`
+}
+
+type viewerSessionBridge struct {
+	app    *App
+	active *activeClientSession
+	token  string
+	ln     net.Listener
+
+	mu          sync.Mutex
+	conn        net.Conn
+	closed      bool
+	lastStatsAt time.Time
+	lastBytesRx uint64
+	lastBytesTx uint64
+}
+
+func newViewerControlToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func startViewerControlBridge(app *App) (*viewerSessionBridge, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	b := &viewerSessionBridge{
+		app:   app,
+		token: newViewerControlToken(),
+		ln:    ln,
+	}
+	go b.acceptLoop()
+	return b, nil
+}
+
+func (b *viewerSessionBridge) Addr() string {
+	if b == nil || b.ln == nil {
+		return ""
+	}
+	return b.ln.Addr().String()
+}
+
+func (b *viewerSessionBridge) bindSession(active *activeClientSession) {
+	b.mu.Lock()
+	b.active = active
+	b.mu.Unlock()
+}
+
+func (b *viewerSessionBridge) acceptLoop() {
+	for {
+		c, err := b.ln.Accept()
+		if err != nil {
+			return
+		}
+		go b.serveConn(c)
+	}
+}
+
+func (b *viewerSessionBridge) serveConn(c net.Conn) {
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
+	scanner := bufio.NewScanner(c)
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+
+	if !scanner.Scan() {
+		return
+	}
+	var hello viewerInboundCmd
+	if err := json.Unmarshal(scanner.Bytes(), &hello); err != nil || hello.Cmd != "hello" || hello.Token != b.token {
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	if b.conn != nil {
+		_ = b.conn.Close()
+	}
+	b.conn = c
+	b.mu.Unlock()
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var cmd viewerInboundCmd
+		if err := json.Unmarshal([]byte(line), &cmd); err != nil {
+			continue
+		}
+		b.handleCommand(cmd)
+	}
+
+	b.mu.Lock()
+	if b.conn == c {
+		b.conn = nil
+	}
+	b.mu.Unlock()
+}
+
+func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
+	if b.app == nil {
+		return
+	}
+	switch cmd.Cmd {
+	case "switch_route":
+		go func() {
+			if _, err := b.app.SwitchRemoteRoute(cmd.Kind, cmd.Addr); err != nil {
+				b.sendJSON(map[string]any{
+					"cmd":     "route_switch_failed",
+					"message": err.Error(),
+				})
+			}
+		}()
+	case "save_display":
+		b.app.applyViewerDisplayUpdate(cmd)
+	case "disconnect":
+		go func() {
+			_, _ = b.app.DisconnectRemoteClient()
+		}()
+	case "retry_reconnect":
+		b.mu.Lock()
+		active := b.active
+		b.mu.Unlock()
+		if active != nil {
+			active.triggerRetryNow()
+		}
+	}
+}
+
+func (b *viewerSessionBridge) sendJSON(v any) {
+	if b == nil {
+		return
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	b.mu.Lock()
+	c := b.conn
+	closed := b.closed
+	b.mu.Unlock()
+	if closed || c == nil {
+		return
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write(raw)
+}
+
+func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
+	if b == nil {
+		return
+	}
+	now := time.Now()
+	var rxBps, txBps uint64
+	b.mu.Lock()
+	if !b.lastStatsAt.IsZero() {
+		dt := now.Sub(b.lastStatsAt).Seconds()
+		if dt >= 0.2 {
+			if view.BytesReceived >= b.lastBytesRx {
+				rxBps = uint64(float64(view.BytesReceived-b.lastBytesRx) / dt)
+			}
+			if view.BytesSent >= b.lastBytesTx {
+				txBps = uint64(float64(view.BytesSent-b.lastBytesTx) / dt)
+			}
+		}
+	}
+	b.lastStatsAt = now
+	b.lastBytesRx = view.BytesReceived
+	b.lastBytesTx = view.BytesSent
+	b.mu.Unlock()
+
+	routes := make([]viewerRoutePayload, 0, len(view.CandidateStats))
+	for _, c := range view.CandidateStats {
+		isCur := c.Kind == view.ActiveRoute && (c.Addr == "" || view.ActiveAddr == "" || c.Addr == view.ActiveAddr)
+		routes = append(routes, viewerRoutePayload{
+			Kind:          c.Kind,
+			Label:         c.Label,
+			NodeName:      c.NodeName,
+			Addr:          c.Addr,
+			Reachable:     c.Reachable,
+			RelayDisabled: c.RelayDisabled,
+			RttMs:         c.RttMs,
+			LossPct:       c.LossPct,
+			Current:       isCur,
+		})
+	}
+	b.sendJSON(viewerStatsPayload{
+		Cmd:                  "stats",
+		Connected:            view.Active,
+		ModeLabel:            view.ModeLabel,
+		ActiveRoute:          view.ActiveRoute,
+		ActiveAddr:           view.ActiveAddr,
+		RttMs:                view.RttMs,
+		MinRttMs:             view.MinRttMs,
+		JitterMs:             view.JitterMs,
+		LossPct:              view.LossPercent,
+		RxBytesPerSec:        rxBps,
+		TxBytesPerSec:        txBps,
+		TotalRxBytes:         view.BytesReceived,
+		TotalTxBytes:         view.BytesSent,
+		StartedAtMs:          view.StartedAtMs,
+		PeerFingerprintShort: view.PeerFingerprintShort,
+		Notice:               view.LastNotice,
+		RelayDisabled:        view.RelayDisabled,
+		Routes:               routes,
+	})
+}
+
+func (b *viewerSessionBridge) SendReconnect(host string, port int) {
+	b.sendJSON(map[string]any{
+		"cmd":  "reconnect",
+		"host": host,
+		"port": port,
+	})
+}
+
+func (b *viewerSessionBridge) SendHostUpdating(waitSec int, message string) {
+	b.sendJSON(map[string]any{
+		"cmd":     "host_updating",
+		"waitSec": waitSec,
+		"message": message,
+	})
+}
+
+func (b *viewerSessionBridge) SendSetIntercept(enabled bool) {
+	b.sendJSON(map[string]any{
+		"cmd":     "set_intercept",
+		"enabled": enabled,
+	})
+}
+
+func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
+	b.sendJSON(map[string]any{
+		"cmd":               "stream_config",
+		"width":             profile.Width,
+		"height":            profile.Height,
+		"scalePercent":      profile.ScalePercent,
+		"streamFps":         profile.StreamFps,
+		"targetBitrateMbps": profile.TargetBitrateMbps,
+		"preferHevc":        profile.PreferHevc,
+		"useVirtualDisplay": profile.UseVirtualDisplay,
+		"privacyScreen":     profile.PrivacyScreen,
+		"redirectAudio":     profile.RedirectAudio,
+		"redirectClipboard": profile.RedirectClipboard,
+		"lockOnDisconnect":  profile.LockOnDisconnect,
+		"blockHostInput":    profile.BlockHostInput,
+	})
+}
+
+func (b *viewerSessionBridge) Close() {
+	if b == nil {
+		return
+	}
+	b.sendJSON(map[string]string{"cmd": "close"})
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	c := b.conn
+	b.conn = nil
+	ln := b.ln
+	b.ln = nil
+	b.mu.Unlock()
+
+	if c != nil {
+		_ = c.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func buildViewerInitPayload(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken string) viewerInitPayload {
+	cleanHost := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(targetHost, "["), "]"))
+	if targetPort <= 0 || targetPort > 65535 {
+		if profile.SessionProtocol == SessionProtocolDirectStream {
+			targetPort = DefaultDirectStreamPort
+		} else {
+			targetPort = 3389
+		}
+	}
+	return viewerInitPayload{
+		CtrlAddr:            ctrlAddr,
+		CtrlToken:           ctrlToken,
+		ProfileID:           profile.ID,
+		ProfileName:         profile.Name,
+		SessionProtocol:     normalizeSessionProtocol(profile.SessionProtocol),
+		Host:                cleanHost,
+		Port:                targetPort,
+		Username:            profile.Username,
+		Domain:              profile.Domain,
+		Password:            profile.Password,
+		UnlockPassword:      profile.UnlockPassword,
+		TransportMode:       profile.TransportMode,
+		Width:               profile.Width,
+		Height:              profile.Height,
+		ScalePercent:        profile.ScalePercent,
+		Fullscreen:          profile.Fullscreen,
+		RedirectAudio:       profile.RedirectAudio,
+		RedirectClipboard:   profile.RedirectClipboard,
+		DynamicResolution:   profile.DynamicResolution,
+		InterceptSystemKeys: profile.InterceptSystemKeys,
+		StreamFps:           profile.StreamFps,
+		TargetBitrateMbps:   profile.TargetBitrateMbps,
+		PreferHevc:          profile.PreferHevc,
+		UseVirtualDisplay:   profile.UseVirtualDisplay,
+		PrivacyScreen:       profile.PrivacyScreen,
+		AutoUnlockWindows:   profile.AutoUnlockWindows,
+		LockOnDisconnect:    profile.LockOnDisconnect,
+		BlockHostInput:      profile.BlockHostInput,
+	}
+}
+
+func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostProfile, targetHost string, targetPort int) (rdpLaunchResult, error) {
+	if strings.TrimSpace(viewerExe) == "" {
+		return rdpLaunchResult{}, errors.New("未找到内置远控查看器 ldq-remote-viewer.exe")
+	}
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		return rdpLaunchResult{}, err
+	}
+
+	payload := buildViewerInitPayload(profile, targetHost, targetPort, bridge.Addr(), bridge.token)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		bridge.Close()
+		return rdpLaunchResult{}, err
+	}
+	raw = append(raw, '\n')
+
+	cmd := exec.Command(viewerExe, "--stdin-init")
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		bridge.Close()
+		return rdpLaunchResult{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		bridge.Close()
+		return rdpLaunchResult{}, err
+	}
+
+	// Pass credentials strictly via stdin pipe rather than CLI flags or temp files.
+	_, writeErr := stdinPipe.Write(raw)
+	_ = stdinPipe.Close()
+	if writeErr != nil {
+		bridge.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return rdpLaunchResult{}, writeErr
+	}
+
+	return rdpLaunchResult{
+		Cmd:          cmd,
+		ViewerBridge: bridge,
+		UsingBuiltIn: true,
+	}, nil
+}

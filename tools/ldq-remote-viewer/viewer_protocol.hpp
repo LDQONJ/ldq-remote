@@ -1,0 +1,617 @@
+#pragma once
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ldq_viewer {
+
+struct RouteItem {
+  std::string kind;
+  std::string label;
+  std::string addr;
+  bool reachable = false;
+  double rttMs = 0.0;
+  double lossPct = 0.0;
+  bool current = false;
+  bool relayDisabled = false;
+  std::string nodeName;
+};
+
+struct ViewerTelemetry {
+  bool connected = false;
+  bool relayDisabled = false;
+  std::string modeLabel;
+  std::string activeRoute;
+  std::string activeAddr;
+  double rttMs = -1.0;
+  double minRttMs = -1.0;
+  double jitterMs = 0.0;
+  double lossPct = 0.0;
+  int64_t retransTotal = -1;
+  uint64_t rxBytesPerSec = 0;
+  uint64_t txBytesPerSec = 0;
+  uint64_t totalRxBytes = 0;
+  uint64_t totalTxBytes = 0;
+  int64_t startedAtMs = 0;
+  std::string peerFingerprintShort;
+  std::string notice;
+  std::vector<RouteItem> routes;
+};
+
+struct ViewerConfig {
+  std::string ctrlAddr;
+  std::string ctrlToken;
+  std::string profileId;
+  std::string profileName;
+  std::string sessionProtocol = "RDP";
+  std::string host;
+  int port = 3389;
+  std::string username;
+  std::string domain;
+  std::string password;
+  std::string unlockPassword;
+  std::string transportMode = "P2P_FIRST";
+  int width = 0;         // 0 = fit window / monitor
+  int height = 0;        // 0 = fit window / monitor
+  int scalePercent = 0;  // 0 = default (100%)
+  bool fullscreen = true;
+  bool redirectAudio = true;
+  bool redirectClipboard = true;
+  bool dynamicResolution = true;
+  bool interceptSystemKeys = true;
+  int streamFps = 60;
+  int targetBitrateMbps = 0;
+  bool preferHevc = true;
+  bool useVirtualDisplay = true;
+  bool privacyScreen = false;
+  bool autoUnlockWindows = true;
+  bool lockOnDisconnect = false;
+  bool blockHostInput = false;
+};
+
+namespace json_lite {
+
+inline void skipWs(const std::string& s, size_t& pos) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+    ++pos;
+  }
+}
+
+inline void appendUtf8(std::string& out, uint32_t cp) {
+  if (cp <= 0x7F) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FF) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0xFFFF) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+inline int hexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+inline bool parseString(const std::string& s, size_t& pos, std::string& out) {
+  skipWs(s, pos);
+  if (pos >= s.size() || s[pos] != '"') return false;
+  ++pos;
+  out.clear();
+  while (pos < s.size()) {
+    char c = s[pos++];
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (pos >= s.size()) return false;
+      char esc = s[pos++];
+      switch (esc) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+          if (pos + 4 > s.size()) return false;
+          uint32_t cp = 0;
+          for (int i = 0; i < 4; ++i) {
+            int d = hexDigit(s[pos++]);
+            if (d < 0) return false;
+            cp = (cp << 4) | static_cast<uint32_t>(d);
+          }
+          if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+            uint32_t lo = 0;
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+              int d = hexDigit(s[pos + 2 + i]);
+              if (d < 0) { ok = false; break; }
+              lo = (lo << 4) | static_cast<uint32_t>(d);
+            }
+            if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+              pos += 6;
+              cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+            }
+          }
+          appendUtf8(out, cp);
+          break;
+        }
+        default: out.push_back(esc); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+inline bool skipValue(const std::string& s, size_t& pos);
+
+inline bool skipContainer(const std::string& s, size_t& pos, char openCh, char closeCh) {
+  if (pos >= s.size() || s[pos] != openCh) return false;
+  ++pos;
+  int depth = 1;
+  bool inStr = false;
+  while (pos < s.size() && depth > 0) {
+    char c = s[pos++];
+    if (inStr) {
+      if (c == '\\' && pos < s.size()) {
+        ++pos;
+      } else if (c == '"') {
+        inStr = false;
+      }
+    } else {
+      if (c == '"') inStr = true;
+      else if (c == openCh) ++depth;
+      else if (c == closeCh) --depth;
+    }
+  }
+  return depth == 0;
+}
+
+inline bool skipValue(const std::string& s, size_t& pos) {
+  skipWs(s, pos);
+  if (pos >= s.size()) return false;
+  char c = s[pos];
+  if (c == '"') {
+    std::string dummy;
+    return parseString(s, pos, dummy);
+  }
+  if (c == '{') return skipContainer(s, pos, '{', '}');
+  if (c == '[') return skipContainer(s, pos, '[', ']');
+  while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+         s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+    ++pos;
+  }
+  return true;
+}
+
+inline std::string readRawScalar(const std::string& s, size_t& pos) {
+  skipWs(s, pos);
+  size_t start = pos;
+  while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+         s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+    ++pos;
+  }
+  return s.substr(start, pos - start);
+}
+
+inline std::string escapeString(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size() + 8);
+  out.push_back('"');
+  for (unsigned char ch : raw) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+template <typename Fn>
+inline bool iterateObject(const std::string& obj, Fn&& onField) {
+  size_t pos = 0;
+  skipWs(obj, pos);
+  if (pos >= obj.size() || obj[pos] != '{') return false;
+  ++pos;
+  while (pos < obj.size()) {
+    skipWs(obj, pos);
+    if (pos < obj.size() && obj[pos] == '}') {
+      ++pos;
+      return true;
+    }
+    std::string key;
+    if (!parseString(obj, pos, key)) return false;
+    skipWs(obj, pos);
+    if (pos >= obj.size() || obj[pos] != ':') return false;
+    ++pos;
+    skipWs(obj, pos);
+    if (pos >= obj.size()) return false;
+    if (obj[pos] == '"') {
+      std::string val;
+      if (!parseString(obj, pos, val)) return false;
+      onField(key, val, false, true);
+    } else if (obj[pos] == '{' || obj[pos] == '[') {
+      size_t start = pos;
+      if (!skipValue(obj, pos)) return false;
+      onField(key, obj.substr(start, pos - start), true, false);
+    } else {
+      std::string raw = readRawScalar(obj, pos);
+      onField(key, raw, false, false);
+    }
+    skipWs(obj, pos);
+    if (pos < obj.size() && obj[pos] == ',') {
+      ++pos;
+    }
+  }
+  return false;
+}
+
+}  // namespace json_lite
+
+inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
+  return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool, bool) {
+    if (k == "ctrlAddr") cfg.ctrlAddr = v;
+    else if (k == "ctrlToken") cfg.ctrlToken = v;
+    else if (k == "profileId") cfg.profileId = v;
+    else if (k == "profileName") cfg.profileName = v;
+    else if (k == "sessionProtocol") cfg.sessionProtocol = v.empty() ? "RDP" : v;
+    else if (k == "host") cfg.host = v;
+    else if (k == "port") cfg.port = std::atoi(v.c_str());
+    else if (k == "username") cfg.username = v;
+    else if (k == "domain") cfg.domain = v;
+    else if (k == "password") cfg.password = v;
+    else if (k == "unlockPassword") cfg.unlockPassword = v;
+    else if (k == "transportMode") cfg.transportMode = v;
+    else if (k == "width") cfg.width = std::atoi(v.c_str());
+    else if (k == "height") cfg.height = std::atoi(v.c_str());
+    else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
+    else if (k == "fullscreen") cfg.fullscreen = (v == "true");
+    else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
+    else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
+    else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");
+    else if (k == "interceptSystemKeys") cfg.interceptSystemKeys = (v == "true");
+    else if (k == "streamFps") cfg.streamFps = std::atoi(v.c_str());
+    else if (k == "targetBitrateMbps") cfg.targetBitrateMbps = std::atoi(v.c_str());
+    else if (k == "preferHevc") cfg.preferHevc = (v == "true");
+    else if (k == "useVirtualDisplay") cfg.useVirtualDisplay = (v == "true");
+    else if (k == "privacyScreen") cfg.privacyScreen = (v == "true");
+    else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
+    else if (k == "lockOnDisconnect") cfg.lockOnDisconnect = (v == "true");
+    else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
+  });
+}
+
+inline RouteItem parseRouteItemJson(const std::string& obj) {
+  RouteItem item;
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool, bool) {
+    if (k == "kind") item.kind = v;
+    else if (k == "label") item.label = v;
+    else if (k == "nodeName") item.nodeName = v;
+    else if (k == "addr") item.addr = v;
+    else if (k == "reachable") item.reachable = (v == "true");
+    else if (k == "relayDisabled") item.relayDisabled = (v == "true");
+    else if (k == "rttMs") item.rttMs = std::atof(v.c_str());
+    else if (k == "lossPct") item.lossPct = std::atof(v.c_str());
+    else if (k == "current") item.current = (v == "true");
+  });
+  return item;
+}
+
+inline void parseRouteArrayJson(const std::string& arr, std::vector<RouteItem>& out) {
+  out.clear();
+  size_t pos = 0;
+  json_lite::skipWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') break;
+    if (arr[pos] == '{') {
+      size_t start = pos;
+      if (!json_lite::skipContainer(arr, pos, '{', '}')) break;
+      out.push_back(parseRouteItemJson(arr.substr(start, pos - start)));
+    } else {
+      if (!json_lite::skipValue(arr, pos)) break;
+    }
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+}
+
+struct ControlMessage {
+  std::string cmd;
+  ViewerTelemetry telemetry;
+  std::string reconnectHost;
+  int reconnectPort = 0;
+  int waitSec = 0;
+  std::string message;
+  bool interceptEnabled = true;
+  bool hasInterceptEnabled = false;
+  int width = 0;
+  int height = 0;
+  int scalePercent = 0;
+  int streamFps = 60;
+  int targetBitrateMbps = 0;
+  bool preferHevc = true;
+  bool useVirtualDisplay = true;
+  bool privacyScreen = false;
+  bool redirectAudio = true;
+  bool redirectClipboard = true;
+  bool lockOnDisconnect = false;
+  bool blockHostInput = false;
+};
+
+inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg) {
+  return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
+    if (k == "cmd") msg.cmd = v;
+    else if (k == "connected") msg.telemetry.connected = (v == "true");
+    else if (k == "relayDisabled") msg.telemetry.relayDisabled = (v == "true");
+    else if (k == "modeLabel") msg.telemetry.modeLabel = v;
+    else if (k == "activeRoute") msg.telemetry.activeRoute = v;
+    else if (k == "activeAddr") msg.telemetry.activeAddr = v;
+    else if (k == "rttMs") msg.telemetry.rttMs = std::atof(v.c_str());
+    else if (k == "minRttMs") msg.telemetry.minRttMs = std::atof(v.c_str());
+    else if (k == "jitterMs") msg.telemetry.jitterMs = std::atof(v.c_str());
+    else if (k == "lossPct") msg.telemetry.lossPct = std::atof(v.c_str());
+    else if (k == "retransTotal") msg.telemetry.retransTotal = std::strtoll(v.c_str(), nullptr, 10);
+    else if (k == "rxBytesPerSec") msg.telemetry.rxBytesPerSec = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "txBytesPerSec") msg.telemetry.txBytesPerSec = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "totalRxBytes") msg.telemetry.totalRxBytes = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "totalTxBytes") msg.telemetry.totalTxBytes = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "startedAtMs") msg.telemetry.startedAtMs = std::strtoll(v.c_str(), nullptr, 10);
+    else if (k == "peerFingerprintShort") msg.telemetry.peerFingerprintShort = v;
+    else if (k == "notice") msg.telemetry.notice = v;
+    else if (k == "routes" && isCont) parseRouteArrayJson(v, msg.telemetry.routes);
+    else if (k == "host") msg.reconnectHost = v;
+    else if (k == "port") msg.reconnectPort = std::atoi(v.c_str());
+    else if (k == "waitSec") msg.waitSec = std::atoi(v.c_str());
+    else if (k == "message") msg.message = v;
+    else if (k == "enabled") {
+      msg.interceptEnabled = (v == "true");
+      msg.hasInterceptEnabled = true;
+    }
+    else if (k == "width") msg.width = std::atoi(v.c_str());
+    else if (k == "height") msg.height = std::atoi(v.c_str());
+    else if (k == "scalePercent") msg.scalePercent = std::atoi(v.c_str());
+    else if (k == "streamFps") msg.streamFps = std::atoi(v.c_str());
+    else if (k == "targetBitrateMbps") msg.targetBitrateMbps = std::atoi(v.c_str());
+    else if (k == "preferHevc") msg.preferHevc = (v == "true");
+    else if (k == "useVirtualDisplay") msg.useVirtualDisplay = (v == "true");
+    else if (k == "privacyScreen") msg.privacyScreen = (v == "true");
+    else if (k == "redirectAudio") msg.redirectAudio = (v == "true");
+    else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
+    else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
+    else if (k == "blockHostInput") msg.blockHostInput = (v == "true");
+  });
+}
+
+inline std::wstring utf8ToWide(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring out(static_cast<size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], n);
+  return out;
+}
+
+inline std::string wideToUtf8(const std::wstring& ws) {
+  if (ws.empty()) return {};
+  int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return {};
+  std::string out(static_cast<size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), &out[0], n, nullptr, nullptr);
+  return out;
+}
+
+class DesktopControlClient {
+ public:
+  DesktopControlClient() = default;
+  ~DesktopControlClient() { close(); }
+
+  using MsgCallback = void (*)(const ControlMessage& msg, void* user);
+
+  bool start(const std::string& addr, const std::string& token, MsgCallback cb, void* user) {
+    if (addr.empty()) return false;
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+    wsaInitialized_ = true;
+
+    std::string host = addr;
+    std::string portStr;
+    size_t colon = addr.rfind(':');
+    if (colon != std::string::npos) {
+      host = addr.substr(0, colon);
+      portStr = addr.substr(colon + 1);
+    }
+    if (!host.empty() && host.front() == '[' && host.back() == ']') {
+      host = host.substr(1, host.size() - 2);
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+      return false;
+    }
+
+    SOCKET s = INVALID_SOCKET;
+    for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+      s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+      if (s == INVALID_SOCKET) continue;
+      if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+        break;
+      }
+      ::closesocket(s);
+      s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET) return false;
+
+    sock_ = s;
+    cb_ = cb;
+    user_ = user;
+    stop_.store(false);
+
+    std::string hello = "{\"cmd\":\"hello\",\"token\":" + json_lite::escapeString(token) + "}";
+    sendLine(hello);
+
+    readerThread_ = std::thread([this]() { readLoop(); });
+    return true;
+  }
+
+  void sendLine(const std::string& jsonLine) {
+    std::lock_guard<std::mutex> lk(writeMu_);
+    if (sock_ == INVALID_SOCKET) return;
+    std::string msg = jsonLine + "\n";
+    size_t off = 0;
+    while (off < msg.size()) {
+      int n = ::send(sock_, msg.data() + off, static_cast<int>(msg.size() - off), 0);
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
+  }
+
+  void sendSwitchRoute(const std::string& kind, const std::string& addr) {
+    sendLine("{\"cmd\":\"switch_route\",\"kind\":" + json_lite::escapeString(kind) +
+             ",\"addr\":" + json_lite::escapeString(addr) + "}");
+  }
+
+  void sendSaveDisplay(int width, int height, int scalePercent, bool fullscreen, bool interceptSystemKeys) {
+    char buf[240];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,\"interceptSystemKeys\":%s}",
+        width,
+        height,
+        scalePercent,
+        fullscreen ? "true" : "false",
+        interceptSystemKeys ? "true" : "false");
+    sendLine(buf);
+  }
+
+  void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
+    char buf[576];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,"
+        "\"interceptSystemKeys\":%s,\"streamFps\":%d,\"targetBitrateMbps\":%d,\"preferHevc\":%s,"
+        "\"useVirtualDisplay\":%s,\"privacyScreen\":%s,\"redirectAudio\":%s,\"lockOnDisconnect\":%s,"
+        "\"blockHostInput\":%s}",
+        cfg.width,
+        cfg.height,
+        cfg.scalePercent,
+        fullscreen ? "true" : "false",
+        cfg.interceptSystemKeys ? "true" : "false",
+        cfg.streamFps,
+        cfg.targetBitrateMbps,
+        cfg.preferHevc ? "true" : "false",
+        cfg.useVirtualDisplay ? "true" : "false",
+        cfg.privacyScreen ? "true" : "false",
+        cfg.redirectAudio ? "true" : "false",
+        cfg.lockOnDisconnect ? "true" : "false",
+        cfg.blockHostInput ? "true" : "false");
+    sendLine(buf);
+  }
+
+  void sendDisconnect() {
+    sendLine("{\"cmd\":\"disconnect\"}");
+  }
+
+  void sendRetryReconnect() {
+    sendLine("{\"cmd\":\"retry_reconnect\"}");
+  }
+
+  void close() {
+    stop_.store(true);
+    {
+      std::lock_guard<std::mutex> lk(writeMu_);
+      if (sock_ != INVALID_SOCKET) {
+        ::shutdown(sock_, SD_BOTH);
+        ::closesocket(sock_);
+        sock_ = INVALID_SOCKET;
+      }
+    }
+    if (readerThread_.joinable()) {
+      readerThread_.join();
+    }
+    if (wsaInitialized_) {
+      WSACleanup();
+      wsaInitialized_ = false;
+    }
+  }
+
+ private:
+  void readLoop() {
+    std::string accum;
+    char buf[4096];
+    while (!stop_.load()) {
+      int n = ::recv(sock_, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      accum.append(buf, static_cast<size_t>(n));
+      size_t nl;
+      while ((nl = accum.find('\n')) != std::string::npos) {
+        std::string line = accum.substr(0, nl);
+        accum.erase(0, nl + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        ControlMessage msg;
+        if (parseControlMessageJson(line, msg) && cb_) {
+          cb_(msg, user_);
+        }
+      }
+    }
+  }
+
+  SOCKET sock_ = INVALID_SOCKET;
+  std::mutex writeMu_;
+  std::thread readerThread_;
+  std::atomic<bool> stop_{false};
+  bool wsaInitialized_ = false;
+  MsgCallback cb_ = nullptr;
+  void* user_ = nullptr;
+};
+
+}  // namespace ldq_viewer

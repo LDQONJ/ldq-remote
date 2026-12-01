@@ -1,0 +1,369 @@
+﻿; LDQ Remote Windows Installer Script (Inno Setup 6 Unicode)
+
+#ifndef MyRepoRoot
+  #define MyRepoRoot "..\.."
+#endif
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+#ifndef MyAppVersionTag
+  #define MyAppVersionTag "v0.1.0"
+#endif
+#ifndef MyWinVer
+  #define MyWinVer MyAppVersion + ".0"
+#endif
+#ifndef MyArch
+  #define MyArch "amd64"
+#endif
+#ifndef MyStageDir
+  #define MyStageDir MyRepoRoot + "\build\stage\windows-" + MyArch
+#endif
+
+[Setup]
+AppId={{6F5A2E4C-9E3B-4B4A-9A91-2B7F8D6A4C10}
+AppName=LDQ远程
+AppVersion={#MyAppVersion}
+AppVerName=LDQ远程 {#MyAppVersionTag}
+AppPublisher=LDQ
+DefaultDirName={code:GetDefaultInstallDir}
+DirExistsWarning=no
+DefaultGroupName=LDQ远程
+AllowNoIcons=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+UsedUserAreasWarning=no
+#if MyArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+#endif
+SetupIconFile={#MyRepoRoot}\tools\ldq-remote\assets\ldq-remote.ico
+UninstallDisplayIcon={app}\ldq-remote.exe
+UninstallDisplayName=LDQ远程 {#MyAppVersionTag}
+OutputDir={#MyRepoRoot}\dist
+OutputBaseFilename=ldq-remote-{#MyAppVersionTag}-windows-{#MyArch}-setup
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+VersionInfoVersion={#MyWinVer}
+VersionInfoCompany=LDQ
+VersionInfoProductName=LDQ远程
+VersionInfoDescription=LDQ远程安装程序
+CloseApplications=force
+CloseApplicationsFilter=ldq-remote.exe,ldq-remote-viewer.exe,ldq-remote-streamer.exe
+RestartApplications=no
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,{#MyRepoRoot}\tools\installer\ChineseSimplified.isl"
+
+[Messages]
+BeveledLabel=LDQ远程 {#MyAppVersionTag}
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"
+Name: "autostart"; Description: "开机后自动运行"; Flags: unchecked
+
+[Files]
+Source: "{#MyRepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyRepoRoot}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\ldq-remote.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\ldq-remote-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\ldq-remote-streamer.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\ldq-remote-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
+#if MyArch == "amd64"
+Source: "{#MyStageDir}\vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
+
+[Icons]
+Name: "{group}\LDQ远程"; Filename: "{app}\ldq-remote.exe"
+Name: "{group}\卸载 LDQ远程"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\LDQ远程"; Filename: "{app}\ldq-remote.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LdqRemoteDesktop"; ValueData: """{app}\ldq-remote.exe"" -minimized"; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\ldq-remote.exe"; Description: "打开 LDQ远程主界面"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[Code]
+var
+  WasServiceInstalled: Boolean;
+  WasServiceRunning: Boolean;
+  WasTrayRunning: Boolean;
+  HadAutostartBefore: Boolean;
+  DetectedPortableDir: string;
+
+function ExtractExePathFromCommandLine(const RawCmd: string): string;
+var
+  S, LowerS: string;
+  QuoteEnd, ExePos, ScanPos: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  S := Trim(RawCmd);
+  if S = '' then
+    Exit;
+
+  if S[1] = '"' then
+  begin
+    Delete(S, 1, 1);
+    QuoteEnd := Pos('"', S);
+    if QuoteEnd > 1 then
+      Result := Trim(Copy(S, 1, QuoteEnd - 1));
+    Exit;
+  end;
+
+  LowerS := Lowercase(S);
+  ScanPos := 1;
+  while ScanPos <= Length(LowerS) do
+  begin
+    ExePos := Pos('.exe', Copy(LowerS, ScanPos, Length(LowerS) - ScanPos + 1));
+    if ExePos = 0 then
+      Break;
+    ExePos := ScanPos + ExePos - 1;
+    if ExePos + 3 = Length(S) then
+    begin
+      Result := S;
+      Exit;
+    end;
+    Ch := S[ExePos + 4];
+    if (Ch = ' ') or (Ch = #9) then
+    begin
+      Result := Trim(Copy(S, 1, ExePos + 3));
+      Exit;
+    end;
+    ScanPos := ExePos + 4;
+  end;
+  Result := S;
+end;
+
+function TryDetectPortableDirFromService(const ServiceKeyName: string): string;
+var
+  RawImagePath, ExePath, DirPath: string;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\' + ServiceKeyName, 'ImagePath', RawImagePath) then
+    Exit;
+  ExePath := ExtractExePathFromCommandLine(RawImagePath);
+  if ExePath = '' then
+    Exit;
+  DirPath := RemoveBackslashUnlessRoot(ExtractFileDir(ExePath));
+  if (DirPath <> '') and DirExists(DirPath) then
+  begin
+    if FileExists(DirPath + '\ldq-remote-service.exe') or FileExists(DirPath + '\ldq-remote.exe') or FileExists(DirPath + '\ldq-tunnel.exe') then
+      Result := DirPath;
+  end;
+end;
+
+function TryDetectPortableDirFromAutostart: string;
+var
+  RawCmd, ExePath, DirPath: string;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop', RawCmd) then
+    Exit;
+  ExePath := ExtractExePathFromCommandLine(RawCmd);
+  if ExePath = '' then
+    Exit;
+  DirPath := RemoveBackslashUnlessRoot(ExtractFileDir(ExePath));
+  if (DirPath <> '') and DirExists(DirPath) and FileExists(DirPath + '\ldq-remote.exe') then
+    Result := DirPath;
+end;
+
+function GetDefaultInstallDir(Param: string): string;
+var
+  Cand: string;
+begin
+  if DetectedPortableDir = '' then
+  begin
+    Cand := TryDetectPortableDirFromService('LdqRemoteService');
+    if Cand = '' then
+      Cand := TryDetectPortableDirFromService('LdqTunnelService');
+    if Cand = '' then
+      Cand := TryDetectPortableDirFromAutostart;
+    DetectedPortableDir := Cand;
+  end;
+
+  if DetectedPortableDir <> '' then
+    Result := DetectedPortableDir
+  else
+    Result := ExpandConstant('{autopf}\LDQ Remote');
+end;
+
+function IsProcessRunning(const ExeName: string): Boolean;
+var
+  Rc: Integer;
+begin
+  Result := Exec('cmd.exe', '/c tasklist /FI "IMAGENAME eq ' + ExeName + '" /NH | find /I "' + ExeName + '"', '', SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0);
+end;
+
+function IsServiceActive(const SvcName: string): Boolean;
+var
+  Rc: Integer;
+begin
+  Result := Exec('cmd.exe', '/c sc query ' + SvcName + ' | findstr /C:"RUNNING" /C:"START_PENDING" /C:"STOP_PENDING"', '', SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0);
+end;
+
+procedure StopServiceBestEffort(const SvcName: string);
+var
+  Rc, Tries: Integer;
+begin
+  Exec('sc.exe', 'stop ' + SvcName, '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  for Tries := 1 to 40 do
+  begin
+    if not IsServiceActive(SvcName) then
+      Break;
+    Sleep(500);
+  end;
+  Sleep(400);
+end;
+
+procedure KillDesktopAndChildProcesses;
+var
+  Rc: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM ldq-remote.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  Exec('taskkill.exe', '/F /IM ldq-remote-viewer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  Exec('taskkill.exe', '/F /IM ldq-remote-streamer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  if (not IsServiceActive('LdqRemoteService')) and IsProcessRunning('ldq-remote-service.exe') then
+    Exec('taskkill.exe', '/F /IM ldq-remote-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  Sleep(300);
+end;
+
+function LaunchDesktopClient(const Params: string): Boolean;
+var
+  Rc: Integer;
+  SvcExe, LaunchArgs, AppDir: string;
+begin
+  SvcExe := ExpandConstant('{app}\ldq-remote-service.exe');
+  AppDir := ExpandConstant('{app}');
+  if Trim(Params) <> '' then
+    LaunchArgs := 'desktop-launch ' + Params
+  else
+    LaunchArgs := 'desktop-launch';
+  Result := ExecAsOriginalUser(SvcExe, LaunchArgs, AppDir, SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0);
+  if not Result then
+    Result := Exec(SvcExe, LaunchArgs, AppDir, SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Rc: Integer;
+  OldRunVal, OldSvcExe: string;
+begin
+  WasServiceInstalled := False;
+  WasServiceRunning := False;
+  WasTrayRunning := IsProcessRunning('ldq-remote.exe');
+  HadAutostartBefore := RegQueryStringValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop', OldRunVal) and (Trim(OldRunVal) <> '');
+
+  OldSvcExe := ExpandConstant('{app}\ldq-remote-service.exe');
+  if FileExists(OldSvcExe) and (IsServiceActive('LdqRemoteService') or IsProcessRunning('ldq-remote-service.exe')) then
+    Exec(OldSvcExe, 'service notify-updating', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+
+  if Exec('sc.exe', 'query LdqRemoteService', '', SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0) then
+  begin
+    WasServiceInstalled := True;
+    if IsServiceActive('LdqRemoteService') then
+      WasServiceRunning := True;
+    StopServiceBestEffort('LdqRemoteService');
+  end;
+
+  if Exec('sc.exe', 'query LdqTunnelService', '', SW_HIDE, ewWaitUntilTerminated, Rc) and (Rc = 0) then
+  begin
+    if not WasServiceInstalled then
+      WasServiceInstalled := True;
+    if IsServiceActive('LdqTunnelService') then
+      WasServiceRunning := True;
+    StopServiceBestEffort('LdqTunnelService');
+  end;
+
+  KillDesktopAndChildProcesses;
+  Result := '';
+end;
+
+function IsLaunchGuiChecked: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if WizardForm = nil then
+    Exit;
+  if WizardForm.RunList = nil then
+    Exit;
+  for I := 0 to WizardForm.RunList.Items.Count - 1 do
+  begin
+    if WizardForm.RunList.Checked[I] then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Rc: Integer;
+  SyncArgs, RunVal: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if (not Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'vdd install -if-missing', '', SW_HIDE, ewWaitUntilTerminated, Rc)) or (Rc <> 0) then
+    begin
+      if not WizardSilent then
+        MsgBox('主程序已安装完成，但虚拟显示器驱动未能自动安装（部分环境如 Windows ARM64 需开启测试模式或禁用驱动强制签名）。' #13#10 '您稍后可在「LDQ远程 -> 高级设置」中点击「安装 / 修复驱动」按向导完成授权。', mbInformation, MB_OK);
+    end;
+
+    if HadAutostartBefore and (not WizardIsTaskSelected('autostart')) then
+    begin
+      RunVal := '"' + ExpandConstant('{app}\ldq-remote.exe') + '" -minimized';
+      RegWriteStringValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop', RunVal);
+    end;
+
+    if WasServiceInstalled then
+    begin
+      if WasServiceRunning then
+        SyncArgs := 'service sync-installed -start=true'
+      else
+        SyncArgs := 'service sync-installed -start=false';
+      if (not Exec(ExpandConstant('{app}\ldq-remote-service.exe'), SyncArgs, '', SW_HIDE, ewWaitUntilTerminated, Rc)) or (Rc <> 0) then
+      begin
+        if not WizardSilent then
+          MsgBox('后台服务配置同步或启动未完成（错误码 ' + IntToStr(Rc) + '），请在打开 LDQ远程 后点击「启动服务」。', mbError, MB_OK);
+      end;
+    end;
+
+    if WizardSilent then
+      LaunchDesktopClient('-minimized');
+  end
+  else if CurStep = ssDone then
+  begin
+    if (not WizardSilent) and WasTrayRunning and (not IsLaunchGuiChecked) and (not IsProcessRunning('ldq-remote.exe')) then
+      LaunchDesktopClient('-minimized');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Rc: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+    KillDesktopAndChildProcesses;
+    RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop');
+
+    if not UninstallSilent then
+    begin
+      if MsgBox('是否同时清除已保存的配对设备、安全证书、连接配置与日志？' #13#10 '选择"否"可在下次重装后免扫码直接连接。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        DelTree(ExpandConstant('{commonappdata}\ldq-remote'), True, True, True);
+        DelTree(ExpandConstant('{userappdata}\ldq-remote'), True, True, True);
+      end;
+
+      if MsgBox('是否同时卸载虚拟显示器驱动（VDD）？' #13#10 '若暂无其他工具使用它，可选择"是"一并移除。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'vdd uninstall', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+    end;
+  end;
+end;

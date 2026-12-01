@@ -1,0 +1,399 @@
+package tunnel
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+var (
+	mediaMagic       = [4]byte{0x1E, 'L', 'D', 'M'}
+	mediaNonceHost   = [4]byte{'L', 'H', '2', 'C'}
+	mediaNonceClient = [4]byte{'L', 'C', '2', 'H'}
+)
+
+const (
+	mediaHeaderBytes  = 20 // [4B magic][8B sessionID][8B counter]
+	mediaGCMTagBytes  = 16
+	mediaMinWireBytes = mediaHeaderBytes + mediaGCMTagBytes + 1
+	mediaEKMLabel     = "ldq-media-aead-v1"
+	mediaRxChanCap    = 2048
+	ctrlRxChanCap     = 256
+)
+
+func isMediaPacket(b []byte) bool {
+	return len(b) >= mediaHeaderBytes &&
+		b[0] == mediaMagic[0] &&
+		b[1] == mediaMagic[1] &&
+		b[2] == mediaMagic[2] &&
+		b[3] == mediaMagic[3]
+}
+
+type mediaCipher struct {
+	sessionID uint64
+	isHost    bool
+	txAEAD    cipher.AEAD
+	rxAEAD    cipher.AEAD
+	txPrefix  [4]byte
+	rxPrefix  [4]byte
+
+	txCounter atomic.Uint64
+
+	rxMu     sync.Mutex
+	rxMax    uint64
+	rxBitmap [4]uint64 // 256-packet sliding anti-replay window
+}
+
+func newMediaCipherFromEKM(conn *quic.Conn, isHost bool) (*mediaCipher, error) {
+	if conn == nil {
+		return nil, errors.New("nil QUIC connection for media cipher")
+	}
+	tlsState := conn.ConnectionState().TLS
+	ekm, err := tlsState.ExportKeyingMaterial(mediaEKMLabel, nil, 72)
+	if err != nil {
+		return nil, err
+	}
+	var txKey, rxKey []byte
+	var txPrefix, rxPrefix [4]byte
+	if isHost {
+		txKey, rxKey = ekm[0:32], ekm[32:64]
+		txPrefix, rxPrefix = mediaNonceHost, mediaNonceClient
+	} else {
+		txKey, rxKey = ekm[32:64], ekm[0:32]
+		txPrefix, rxPrefix = mediaNonceClient, mediaNonceHost
+	}
+	txBlock, err := aes.NewCipher(txKey)
+	if err != nil {
+		return nil, err
+	}
+	txAEAD, err := cipher.NewGCM(txBlock)
+	if err != nil {
+		return nil, err
+	}
+	rxBlock, err := aes.NewCipher(rxKey)
+	if err != nil {
+		return nil, err
+	}
+	rxAEAD, err := cipher.NewGCM(rxBlock)
+	if err != nil {
+		return nil, err
+	}
+	sessID := binary.BigEndian.Uint64(ekm[64:72])
+	if sessID == 0 {
+		sessID = 1
+	}
+	return &mediaCipher{
+		sessionID: sessID,
+		isHost:    isHost,
+		txAEAD:    txAEAD,
+		rxAEAD:    rxAEAD,
+		txPrefix:  txPrefix,
+		rxPrefix:  rxPrefix,
+	}, nil
+}
+
+func (c *mediaCipher) Seal(plaintext []byte) (counter uint64, wire []byte) {
+	counter = c.txCounter.Add(1)
+	wire = make([]byte, mediaHeaderBytes+len(plaintext)+mediaGCMTagBytes)
+	copy(wire[0:4], mediaMagic[:])
+	binary.BigEndian.PutUint64(wire[4:12], c.sessionID)
+	binary.BigEndian.PutUint64(wire[12:20], counter)
+
+	var nonce [12]byte
+	copy(nonce[0:4], c.txPrefix[:])
+	binary.BigEndian.PutUint64(nonce[4:12], counter)
+	c.txAEAD.Seal(wire[mediaHeaderBytes:mediaHeaderBytes], nonce[:], plaintext, wire[:mediaHeaderBytes])
+	return counter, wire
+}
+
+func (c *mediaCipher) Open(wire []byte, dst []byte) (counter uint64, plaintext []byte, ok bool) {
+	if len(wire) < mediaMinWireBytes || !isMediaPacket(wire) {
+		return 0, nil, false
+	}
+	if binary.BigEndian.Uint64(wire[4:12]) != c.sessionID {
+		return 0, nil, false
+	}
+	counter = binary.BigEndian.Uint64(wire[12:20])
+	if counter == 0 {
+		return 0, nil, false
+	}
+
+	var nonce [12]byte
+	copy(nonce[0:4], c.rxPrefix[:])
+	binary.BigEndian.PutUint64(nonce[4:12], counter)
+
+	plain, err := c.rxAEAD.Open(dst[:0], nonce[:], wire[mediaHeaderBytes:], wire[:mediaHeaderBytes])
+	if err != nil {
+		return 0, nil, false
+	}
+	if !c.acceptCounter(counter) {
+		return 0, nil, false
+	}
+	return counter, plain, true
+}
+
+func (c *mediaCipher) acceptCounter(counter uint64) bool {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+
+	if counter > c.rxMax {
+		shift := counter - c.rxMax
+		if c.rxMax == 0 || shift >= 256 {
+			c.rxBitmap = [4]uint64{1, 0, 0, 0}
+		} else {
+			wordShift := int(shift / 64)
+			bitShift := uint(shift % 64)
+			for i := 3; i >= 0; i-- {
+				var v uint64
+				if i >= wordShift {
+					v = c.rxBitmap[i-wordShift] << bitShift
+					if bitShift > 0 && i-wordShift-1 >= 0 {
+						v |= c.rxBitmap[i-wordShift-1] >> (64 - bitShift)
+					}
+				}
+				c.rxBitmap[i] = v
+			}
+			c.rxBitmap[0] |= 1
+		}
+		c.rxMax = counter
+		return true
+	}
+
+	d := c.rxMax - counter
+	if d >= 256 {
+		return false
+	}
+	word := d / 64
+	mask := uint64(1) << (d % 64)
+	if (c.rxBitmap[word] & mask) != 0 {
+		return false
+	}
+	c.rxBitmap[word] |= mask
+	return true
+}
+
+type mediaRawPacket struct {
+	data []byte
+	addr *net.UDPAddr
+}
+
+// mediaMuxPacketConn wraps *net.UDPConn so quic.Transport reads QUIC & control packets
+// normally while encrypted 0x1E 'L' 'D' 'M' P2P media datagrams bypass quic-go's 32-pkt
+// non-QUIC queue and Reno congestion window completely.
+type mediaMuxPacketConn struct {
+	udp *net.UDPConn
+
+	mu       sync.RWMutex
+	sessions map[uint64]chan mediaRawPacket
+	dropped  atomic.Uint64
+
+	ctrlEnabled atomic.Bool
+	ctrlCh      chan mediaRawPacket
+	ctrlDropped atomic.Uint64
+	netem       atomic.Pointer[mediaNetemController]
+	closeOnce   sync.Once
+	closedCh    chan struct{}
+}
+
+func newMediaMuxPacketConn(udp *net.UDPConn) *mediaMuxPacketConn {
+	if udp != nil {
+		_ = udp.SetReadBuffer(4 << 20)
+		_ = udp.SetWriteBuffer(4 << 20)
+	}
+	return &mediaMuxPacketConn{
+		udp:      udp,
+		sessions: make(map[uint64]chan mediaRawPacket),
+		ctrlCh:   make(chan mediaRawPacket, ctrlRxChanCap),
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (m *mediaMuxPacketConn) EnableControlChannel() {
+	m.ctrlEnabled.Store(true)
+}
+
+func (m *mediaMuxPacketConn) CtrlChan() <-chan mediaRawPacket {
+	return m.ctrlCh
+}
+
+func (m *mediaMuxPacketConn) ClosedChan() <-chan struct{} {
+	return m.closedCh
+}
+
+func (m *mediaMuxPacketConn) dispatchControl(raw []byte, addr *net.UDPAddr) {
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	var addrCopy *net.UDPAddr
+	if addr != nil {
+		addrCopy = copyUDPAddr(addr)
+	}
+	select {
+	case m.ctrlCh <- mediaRawPacket{data: cp, addr: addrCopy}:
+	case <-m.closedCh:
+	default:
+		m.ctrlDropped.Add(1)
+	}
+}
+
+func (m *mediaMuxPacketConn) Register(sessionID uint64) <-chan mediaRawPacket {
+	ch := make(chan mediaRawPacket, mediaRxChanCap)
+	m.mu.Lock()
+	m.sessions[sessionID] = ch
+	m.mu.Unlock()
+	return ch
+}
+
+func (m *mediaMuxPacketConn) Unregister(sessionID uint64) {
+	m.mu.Lock()
+	delete(m.sessions, sessionID)
+	m.mu.Unlock()
+}
+
+func (m *mediaMuxPacketConn) dispatch(raw []byte, addr *net.UDPAddr) {
+	sessID := binary.BigEndian.Uint64(raw[4:12])
+	m.mu.RLock()
+	ch := m.sessions[sessID]
+	m.mu.RUnlock()
+	if ch == nil {
+		return
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	var addrCopy *net.UDPAddr
+	if addr != nil {
+		addrCopy = copyUDPAddr(addr)
+	}
+	select {
+	case ch <- mediaRawPacket{data: cp, addr: addrCopy}:
+	default:
+		m.dropped.Add(1)
+	}
+}
+
+func (m *mediaMuxPacketConn) SetNetem(profile NetemProfile, peer *net.UDPAddr) {
+	if m == nil {
+		return
+	}
+	clean := sanitizeNetemProfile(profile)
+	var next *mediaNetemController
+	if clean.IsEnabled() {
+		next = newMediaNetemController(clean, peer)
+	}
+	prev := m.netem.Swap(next)
+	if prev != nil {
+		prev.Close()
+	}
+}
+
+func (m *mediaMuxPacketConn) SendRaw(wire []byte, addr *net.UDPAddr) error {
+	if m == nil || m.udp == nil || addr == nil {
+		return net.ErrClosed
+	}
+	if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) {
+		cp := make([]byte, len(wire))
+		copy(cp, wire)
+		to := copyUDPAddr(addr)
+		nc.uplink.Submit(cp, to, func(b []byte, dst *net.UDPAddr) {
+			_, _ = m.udp.WriteToUDP(b, dst)
+		})
+		return nil
+	}
+	_, err := m.udp.WriteToUDP(wire, addr)
+	return err
+}
+
+func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	// Read with a 4KB buffer so control packets > quic-go's 1452B buffer are never truncated.
+	var rxBuf [4096]byte
+	for {
+		n, addr, err := m.udp.ReadFromUDP(rxBuf[:])
+		if err != nil {
+			if addr != nil && n > 0 {
+				copyLen := copy(p, rxBuf[:n])
+				return copyLen, addr, err
+			}
+			return 0, nil, err
+		}
+		if n >= mediaHeaderBytes && isMediaPacket(rxBuf[:n]) {
+			if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) {
+				cp := make([]byte, n)
+				copy(cp, rxBuf[:n])
+				from := copyUDPAddr(addr)
+				nc.downlink.Submit(cp, from, m.dispatch)
+				continue
+			}
+			m.dispatch(rxBuf[:n], addr)
+			continue
+		}
+		if m.ctrlEnabled.Load() && isControlPacket(rxBuf[:n]) {
+			m.dispatchControl(rxBuf[:n], addr)
+			continue
+		}
+		if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) && nc.shouldDropInboundQuic() {
+			continue
+		}
+		copyLen := copy(p, rxBuf[:n])
+		return copyLen, addr, nil
+	}
+}
+
+func (m *mediaMuxPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if ua, ok := addr.(*net.UDPAddr); ok && !isControlPacket(p) {
+		if nc := m.netem.Load(); nc != nil && nc.matchesPeer(ua) {
+			cp := make([]byte, len(p))
+			copy(cp, p)
+			to := copyUDPAddr(ua)
+			nc.uplink.Submit(cp, to, func(b []byte, dst *net.UDPAddr) {
+				_, _ = m.udp.WriteToUDP(b, dst)
+			})
+			return len(p), nil
+		}
+	}
+	return m.udp.WriteTo(p, addr)
+}
+
+func (m *mediaMuxPacketConn) Close() error {
+	if prev := m.netem.Swap(nil); prev != nil {
+		prev.Close()
+	}
+	m.closeOnce.Do(func() {
+		close(m.closedCh)
+	})
+	return m.udp.Close()
+}
+
+func (m *mediaMuxPacketConn) LocalAddr() net.Addr {
+	return m.udp.LocalAddr()
+}
+
+func (m *mediaMuxPacketConn) SetDeadline(t time.Time) error {
+	return m.udp.SetDeadline(t)
+}
+
+func (m *mediaMuxPacketConn) SetReadDeadline(t time.Time) error {
+	return m.udp.SetReadDeadline(t)
+}
+
+func (m *mediaMuxPacketConn) SetWriteDeadline(t time.Time) error {
+	return m.udp.SetWriteDeadline(t)
+}
+
+func (m *mediaMuxPacketConn) SetReadBuffer(bytes int) error {
+	return m.udp.SetReadBuffer(bytes)
+}
+
+func (m *mediaMuxPacketConn) SetWriteBuffer(bytes int) error {
+	return m.udp.SetWriteBuffer(bytes)
+}
+
+func (m *mediaMuxPacketConn) SyscallConn() (syscall.RawConn, error) {
+	return m.udp.SyscallConn()
+}

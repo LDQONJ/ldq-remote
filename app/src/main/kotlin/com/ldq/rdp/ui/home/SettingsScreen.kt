@@ -1,0 +1,1061 @@
+package com.ldq.rdp.ui.home
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.ldq.rdp.BuildConfig
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.RelayPoolEntry
+import com.ldq.rdp.update.AndroidUpdateInfo
+import com.ldq.rdp.update.DEFAULT_RELEASE_REPO_URL
+import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalTag
+import com.ldq.rdp.ui.components.MinimalVectorIcon
+import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.theme.AccentOnWhite
+import com.ldq.rdp.ui.theme.AccentWhite
+import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.BorderStrong
+import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.StatusDanger
+import com.ldq.rdp.ui.theme.StatusSuccess
+import com.ldq.rdp.ui.theme.StatusWarning
+import com.ldq.rdp.ui.theme.SurfaceBase
+import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.TextMuted
+import com.ldq.rdp.ui.theme.TextPrimary
+import com.ldq.rdp.ui.theme.TextSecondary
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RelayPoolChipSelector(
+  title: String,
+  subtitle: String? = null,
+  pool: List<RelayPoolEntry>,
+  selectedIds: List<String>,
+  onToggle: (String) -> Unit,
+  onManagePool: (() -> Unit)? = null,
+  emptyHint: String = "暂无全局中转节点，请先前往「设置」添加",
+  modifier: Modifier = Modifier,
+) {
+  Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+        Text(
+          text = title,
+          style = MaterialTheme.typography.labelLarge,
+          color = TextSecondary,
+        )
+        if (!subtitle.isNullOrBlank()) {
+          Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextMuted,
+          )
+        }
+      }
+      if (onManagePool != null) {
+        TextButton(
+          onClick = onManagePool,
+          contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "管理中转节点",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+    }
+
+    if (pool.isEmpty()) {
+      Surface(
+        modifier = Modifier
+          .fillMaxWidth()
+          .let { base -> if (onManagePool != null) base.clickable(onClick = onManagePool) else base },
+        shape = RoundedCornerShape(9.dp),
+        color = SurfaceElevated,
+        border = BorderStroke(1.dp, HairlineBorder),
+      ) {
+        Text(
+          text = emptyHint,
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+      }
+    } else {
+      val selectedSet = selectedIds.toHashSet()
+      FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        pool.forEach { entry ->
+          val selected = selectedSet.contains(entry.id)
+          Surface(
+            modifier = Modifier
+              .clip(RoundedCornerShape(9.dp))
+              .clickable { onToggle(entry.id) },
+            shape = RoundedCornerShape(9.dp),
+            color = if (selected) SurfaceElevated else SurfaceBase,
+            border = BorderStroke(1.dp, if (selected) AccentWhite.copy(alpha = 0.65f) else HairlineBorder),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = if (selected) "✓" else "+",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) StatusSuccess else TextMuted,
+              )
+              Text(
+                text = entry.name,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) TextPrimary else TextSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+  relayPool: List<RelayPoolEntry>,
+  profiles: List<ConnectionProfile>,
+  accessibilityEnabled: Boolean,
+  multiControlEnabled: Boolean,
+  overlayEnabled: Boolean,
+  localFingerprint: String,
+  startWithAddRelayDraft: Boolean = false,
+  updateInfo: AndroidUpdateInfo? = null,
+  updateChecking: Boolean = false,
+  updateDownloading: Boolean = false,
+  updateProgressPct: Int = 0,
+  updateDownloadedBytes: Long = 0L,
+  updateTotalBytes: Long = 0L,
+  updateError: String? = null,
+  hasDownloadedApk: Boolean = false,
+  canInstallPackages: Boolean = true,
+  updateMirrorPrefix: String = "",
+  freeP2PSyncing: Boolean = false,
+  freeP2PSyncStatus: String? = null,
+  freeP2PSyncIsError: Boolean = false,
+  onSyncFreeP2PNodes: () -> Unit = {},
+  onCheckUpdate: () -> Unit = {},
+  onDownloadOrInstallUpdate: () -> Unit = {},
+  onOpenInstallPermissionSettings: () -> Unit = {},
+  onSaveUpdateMirror: (String) -> Result<String> = { Result.success(it) },
+  onSavePoolEntry: (RelayPoolEntry) -> Result<Unit>,
+  onDeletePoolEntry: (String) -> Result<Unit>,
+  onOpenAccessibilitySettings: () -> Unit,
+  onOpenOverlaySettings: () -> Unit,
+  onManualAddHost: () -> Unit,
+  onBack: () -> Unit,
+) {
+  BackHandler(onBack = onBack)
+  val context = LocalContext.current
+  val textFieldColors = minimalTextFieldColors()
+
+  var draftVisible by remember(startWithAddRelayDraft) { mutableStateOf(startWithAddRelayDraft) }
+  var editingEntryId by remember { mutableStateOf("") }
+  var draftName by remember { mutableStateOf("") }
+  var draftAddr by remember { mutableStateOf("") }
+  var draftToken by remember { mutableStateOf("") }
+  var poolError by remember { mutableStateOf<String?>(null) }
+  var pendingDeleteId by remember { mutableStateOf("") }
+  var copiedFingerprint by remember { mutableStateOf(false) }
+  var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
+  var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
+  var mirrorIsError by remember { mutableStateOf(false) }
+
+  fun resetDraft() {
+    draftVisible = false
+    editingEntryId = ""
+    draftName = ""
+    draftAddr = ""
+    draftToken = ""
+    poolError = null
+  }
+
+  BoxWithConstraints(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(AppBackground)
+      .safeDrawingPadding(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    val compactLayout = maxWidth < 540.dp
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .widthIn(max = 1040.dp)
+        .padding(
+          horizontal = if (compactLayout) 18.dp else 24.dp,
+          vertical = if (compactLayout) 16.dp else 20.dp,
+        ),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        OutlinedButton(
+          onClick = onBack,
+          modifier = Modifier.height(36.dp),
+          shape = RoundedCornerShape(9.dp),
+          border = BorderStroke(1.dp, HairlineBorder),
+          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            MinimalVectorIcon(
+              glyph = MinimalGlyph.CHEVRON_LEFT,
+              tint = TextSecondary,
+              modifier = Modifier.size(15.dp),
+            )
+            Text(
+              text = "返回",
+              style = MaterialTheme.typography.labelLarge,
+              color = TextSecondary,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+        Text(
+          text = "设置",
+          style = MaterialTheme.typography.headlineSmall,
+          fontWeight = FontWeight.SemiBold,
+          color = TextPrimary,
+        )
+      }
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        // Section 1: Global Named Relay Pool
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Column(
+              modifier = Modifier.fillMaxWidth(),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = "中转服务器列表",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = TextPrimary,
+                )
+                Text(
+                  text = "统一维护名称标签、地址与密钥；设备连接与配对码寻址均通过名称选择",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
+                )
+              }
+              FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedButton(
+                  onClick = onSyncFreeP2PNodes,
+                  enabled = !freeP2PSyncing,
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                ) {
+                  Text(
+                    text = if (freeP2PSyncing) "同步中..." else "同步LDQ免费P2P节点",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+                OutlinedButton(
+                  onClick = {
+                    pendingDeleteId = ""
+                    editingEntryId = ""
+                    draftName = ""
+                    draftAddr = ""
+                    draftToken = ""
+                    poolError = null
+                    draftVisible = true
+                  },
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                ) {
+                  Text(
+                    text = "+ 添加",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+              if (!freeP2PSyncStatus.isNullOrBlank()) {
+                Text(
+                  text = freeP2PSyncStatus,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (freeP2PSyncIsError) StatusDanger else StatusSuccess,
+                )
+              }
+            }
+
+            if (draftVisible) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = SurfaceElevated,
+                border = BorderStroke(1.dp, BorderStrong),
+              ) {
+                Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = if (editingEntryId.isNotBlank()) "编辑中转节点" else "新增中转节点",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextPrimary,
+                  )
+                  OutlinedTextField(
+                    value = draftName,
+                    onValueChange = { draftName = it.take(32); poolError = null },
+                    label = { Text("名称标签") },
+                    placeholder = { Text("例如 广州节点 / 香港CN2") },
+                    singleLine = true,
+                    colors = textFieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                  )
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                      value = draftAddr,
+                      onValueChange = { draftAddr = it; poolError = null },
+                      label = { Text("中转地址") },
+                      placeholder = { Text("relay.example.com:34880") },
+                      singleLine = true,
+                      colors = textFieldColors,
+                      modifier = Modifier.weight(1.2f),
+                    )
+                    OutlinedTextField(
+                      value = draftToken,
+                      onValueChange = { draftToken = it; poolError = null },
+                      label = { Text("服务端密钥 (可选)") },
+                      placeholder = { Text("无鉴权留空") },
+                      visualTransformation = PasswordVisualTransformation(),
+                      singleLine = true,
+                      colors = textFieldColors,
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
+                  if (!poolError.isNullOrBlank()) {
+                    Text(
+                      text = poolError.orEmpty(),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = StatusDanger,
+                    )
+                  }
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                  ) {
+                    TextButton(onClick = ::resetDraft) {
+                      Text("取消", color = TextSecondary)
+                    }
+                    Button(
+                      enabled = draftName.isNotBlank() && draftAddr.isNotBlank(),
+                      shape = RoundedCornerShape(8.dp),
+                      colors = ButtonDefaults.buttonColors(
+                        containerColor = AccentWhite,
+                        contentColor = AccentOnWhite,
+                      ),
+                      onClick = {
+                        val candidate = RelayPoolEntry(
+                          id = editingEntryId,
+                          name = draftName.trim(),
+                          addr = draftAddr.trim(),
+                          token = draftToken.trim(),
+                        )
+                        onSavePoolEntry(candidate).onSuccess {
+                          resetDraft()
+                        }.onFailure { err ->
+                          poolError = err.message ?: "保存中转节点失败"
+                        }
+                      },
+                    ) {
+                      Text("确认", fontWeight = FontWeight.SemiBold)
+                    }
+                  }
+                }
+              }
+            }
+
+            if (relayPool.isEmpty() && !draftVisible) {
+              Surface(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable {
+                    draftVisible = true
+                    poolError = null
+                  },
+                shape = RoundedCornerShape(10.dp),
+                color = SurfaceElevated,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Text(
+                  text = "暂未配置全局中转节点，可点击「同步LDQ免费P2P节点」或「+ 添加」新建节点",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                )
+              }
+            } else {
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                relayPool.forEach { entry ->
+                  val usedBy = profiles
+                    .filter { it.relayPoolIds.contains(entry.id) }
+                    .map { it.name.ifBlank { it.tunnelRoom } }
+                  val confirmingDel = pendingDeleteId == entry.id
+                  Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = SurfaceElevated,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                          Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          ) {
+                            Text(
+                              text = entry.name,
+                              style = MaterialTheme.typography.titleSmall,
+                              fontWeight = FontWeight.SemiBold,
+                              color = TextPrimary,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                              modifier = Modifier.weight(1f, fill = false),
+                            )
+                            MinimalTag(
+                              text = if (entry.token.isNotBlank()) "已设密钥" else "无密钥",
+                              textColor = if (entry.token.isNotBlank()) StatusSuccess else TextMuted,
+                            )
+                            if (entry.p2pOnly) {
+                              MinimalTag(
+                                text = "仅P2P",
+                                textColor = TextSecondary,
+                              )
+                            }
+                          }
+                          Text(
+                            text = entry.addr,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                        }
+                        TextButton(
+                          onClick = {
+                            pendingDeleteId = ""
+                            editingEntryId = entry.id
+                            draftName = entry.name
+                            draftAddr = entry.addr
+                            draftToken = entry.token
+                            poolError = null
+                            draftVisible = true
+                          },
+                          contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                          Text("编辑", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        }
+                        TextButton(
+                          onClick = {
+                            if (!confirmingDel) {
+                              pendingDeleteId = entry.id
+                            } else {
+                              onDeletePoolEntry(entry.id)
+                              pendingDeleteId = ""
+                            }
+                          },
+                          contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                          Text(
+                            text = if (confirmingDel) "确认删除" else "删除",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusDanger,
+                          )
+                        }
+                      }
+                      if (confirmingDel) {
+                        Text(
+                          text = if (usedBy.isNotEmpty()) {
+                            "正被「${usedBy.joinToString("、")}」使用；再次点击「确认删除」将解除关联并移除"
+                          } else {
+                            "再次点击「确认删除」移除此中转节点"
+                          },
+                          style = MaterialTheme.typography.bodySmall,
+                          color = StatusWarning,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Section 2: System Permissions (moved off Home screen)
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = "系统权限与快捷键",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = TextPrimary,
+            )
+            SettingsPermissionRow(
+              title = "全局快捷键拦截",
+              enabled = accessibilityEnabled,
+              subtitle = when {
+                multiControlEnabled -> "已开启，但三星「多重控制」会覆盖输入拦截，需关闭多重控制后重开无障碍"
+                accessibilityEnabled -> "远控焦点下自动透传 Win / Alt+Tab"
+                else -> "无障碍设置中开启「LDQ远程」"
+              },
+              isWarning = multiControlEnabled,
+              onOpenSettings = onOpenAccessibilitySettings,
+            )
+            HorizontalDivider(color = HairlineBorder)
+            SettingsPermissionRow(
+              title = "悬浮小窗",
+              enabled = overlayEnabled,
+              subtitle = if (overlayEnabled) "切回桌面或切换应用时保持小窗" else "需授权「显示在其他应用上层」",
+              onOpenSettings = onOpenOverlaySettings,
+            )
+          }
+        }
+
+        // Section 3: Local Identity Fingerprint & Manual Add
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = "本机安全指纹与手动配置",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = TextPrimary,
+            )
+            if (localFingerprint.isNotBlank()) {
+              Text(
+                text = "mTLS 双向身份证书 SHA-256 指纹（扫码或配对码配对会自动交换）",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = SurfaceElevated,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Text(
+                    text = localFingerprint,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  OutlinedButton(
+                    onClick = {
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                      cm?.setPrimaryClip(ClipData.newPlainText("ldq-remote Fingerprint", localFingerprint))
+                      copiedFingerprint = true
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderStrong),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                  ) {
+                    Text(
+                      text = if (copiedFingerprint) "已复制" else "复制指纹",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = TextPrimary,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                }
+              }
+            }
+            HorizontalDivider(color = HairlineBorder)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                  text = "手动添加 Windows 主机",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = TextPrimary,
+                )
+                Text(
+                  text = "不使用二维码/配对码时，直接填写房间或直连 IP 创建主机",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
+                )
+              }
+              OutlinedButton(
+                onClick = onManualAddHost,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, BorderStrong),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("手动添加", style = MaterialTheme.typography.labelMedium, color = TextPrimary)
+              }
+            }
+          }
+        }
+
+        // Section 4: Version & GitHub Release Update Check
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                  text = "版本与检查更新",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = TextPrimary,
+                )
+                Text(
+                  text = "当前版本 v${BuildConfig.VERSION_NAME} (arm64-v8a)",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
+                )
+              }
+              val tagLabel: String
+              val tagColor = when {
+                updateChecking -> StatusWarning
+                !updateError.isNullOrBlank() -> StatusDanger
+                updateInfo?.hasUpdate == true -> StatusSuccess
+                updateInfo != null -> StatusSuccess
+                else -> TextSecondary
+              }
+              tagLabel = when {
+                updateChecking -> "检查中"
+                updateDownloading -> "下载中 $updateProgressPct%"
+                !updateError.isNullOrBlank() -> "检查失败"
+                updateInfo?.hasUpdate == true -> "发现 v${updateInfo.latestVersion}"
+                updateInfo != null -> "已是最新"
+                else -> "待检查"
+              }
+              MinimalTag(text = tagLabel, textColor = tagColor)
+            }
+
+            if (!updateError.isNullOrBlank()) {
+              Text(
+                text = updateError,
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusDanger,
+              )
+            } else if (updateInfo?.hasUpdate == true) {
+              val dateSuffix = updateInfo.publishedAt.take(10).takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+              val apkName = updateInfo.apk?.name?.let { "（$it）" }.orEmpty()
+              Text(
+                text = "检测到新版本 v${updateInfo.latestVersion}$dateSuffix$apkName",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+              )
+              if (updateInfo.notes.isNotBlank()) {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(10.dp),
+                  color = SurfaceElevated,
+                  border = BorderStroke(1.dp, HairlineBorder),
+                ) {
+                  Text(
+                    text = updateInfo.notes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(10.dp),
+                  )
+                }
+              }
+            } else if (updateInfo != null) {
+              Text(
+                text = "当前已是最新稳定版（基于 GitHub Release 清单）",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            } else {
+              Text(
+                text = "基于 GitHub Release 清单检查 Android 端独立更新",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            }
+
+            if (updateDownloading) {
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LinearProgressIndicator(
+                  progress = { (updateProgressPct.coerceIn(0, 100) / 100f) },
+                  modifier = Modifier.fillMaxWidth(),
+                  color = AccentWhite,
+                  trackColor = SurfaceElevated,
+                )
+                val sizeInfo = if (updateTotalBytes > 0L) {
+                  val dlMb = updateDownloadedBytes / (1024f * 1024f)
+                  val totMb = updateTotalBytes / (1024f * 1024f)
+                  String.format("%.1f MB / %.1f MB (%d%%)", dlMb, totMb, updateProgressPct)
+                } else {
+                  "$updateProgressPct%"
+                }
+                Text(
+                  text = "正在下载并校验 APK：$sizeInfo",
+                  style = MaterialTheme.typography.bodySmall,
+                  fontFamily = FontFamily.Monospace,
+                  color = TextMuted,
+                )
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedButton(
+                onClick = onCheckUpdate,
+                enabled = !updateChecking && !updateDownloading,
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, BorderStrong),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              ) {
+                Text(
+                  text = if (updateChecking) "检查中..." else "检查更新",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = TextPrimary,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+
+              if (updateInfo?.hasUpdate == true) {
+                if (hasDownloadedApk && !canInstallPackages) {
+                  Button(
+                    onClick = onOpenInstallPermissionSettings,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = AccentWhite,
+                      contentColor = AccentOnWhite,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                  ) {
+                    Text(
+                      text = "授权安装应用",
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                } else {
+                  Button(
+                    onClick = onDownloadOrInstallUpdate,
+                    enabled = !updateDownloading && !updateChecking && updateInfo.apk != null,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = AccentWhite,
+                      contentColor = AccentOnWhite,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                  ) {
+                    val btnText = when {
+                      updateDownloading -> "下载中..."
+                      hasDownloadedApk -> "安装更新"
+                      else -> "下载并更新"
+                    }
+                    Text(
+                      text = btnText,
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.weight(1f))
+              TextButton(
+                onClick = {
+                  val url = updateInfo?.releasePageUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_RELEASE_REPO_URL
+                  runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                  }
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+              ) {
+                Text(
+                  text = "发布页",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = TextSecondary,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+            }
+
+            HorizontalDivider(color = HairlineBorder)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                OutlinedTextField(
+                  value = mirrorDraft,
+                  onValueChange = {
+                    mirrorDraft = it
+                    mirrorStatusMsg = null
+                  },
+                  label = { Text("GitHub 加速镜像前缀（可选）") },
+                  placeholder = { Text("留空直连；如 https://ghfast.top/") },
+                  singleLine = true,
+                  colors = textFieldColors,
+                  modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                  onClick = {
+                    onSaveUpdateMirror(mirrorDraft).onSuccess { saved ->
+                      mirrorDraft = saved
+                      mirrorIsError = false
+                      mirrorStatusMsg = if (saved.isBlank()) "已切换为直连 GitHub" else "已保存镜像：$saved"
+                    }.onFailure { err ->
+                      mirrorIsError = true
+                      mirrorStatusMsg = err.message ?: "镜像格式无效"
+                    }
+                  },
+                  shape = RoundedCornerShape(9.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                  Text(
+                    text = "应用",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+              if (!mirrorStatusMsg.isNullOrBlank()) {
+                Text(
+                  text = mirrorStatusMsg.orEmpty(),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (mirrorIsError) StatusDanger else StatusSuccess,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsPermissionRow(
+  title: String,
+  enabled: Boolean,
+  subtitle: String,
+  isWarning: Boolean = false,
+  onOpenSettings: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(
+      modifier = Modifier.weight(1f).padding(end = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        StatusDot(color = if (enabled && !isWarning) StatusSuccess else StatusWarning)
+        Text(
+          text = title,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Medium,
+          color = TextPrimary,
+        )
+        MinimalTag(
+          text = if (enabled) "已开启" else "未开启",
+          textColor = if (enabled && !isWarning) StatusSuccess else StatusWarning,
+        )
+      }
+      Text(
+        text = subtitle,
+        style = MaterialTheme.typography.bodySmall,
+        color = TextMuted,
+      )
+    }
+    if (enabled) {
+      OutlinedButton(
+        onClick = onOpenSettings,
+        modifier = Modifier.height(32.dp),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, HairlineBorder),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+      ) {
+        Text("前往修改", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+      }
+    } else {
+      Button(
+        onClick = onOpenSettings,
+        modifier = Modifier.height(32.dp),
+        shape = RoundedCornerShape(8.dp),
+        colors = ButtonDefaults.buttonColors(
+          containerColor = AccentWhite,
+          contentColor = AccentOnWhite,
+        ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+      ) {
+        Text("去开启", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+      }
+    }
+  }
+}

@@ -1,0 +1,206 @@
+#pragma once
+
+#include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ldq {
+
+struct CursorUpdate {
+  bool position_changed = false;
+  bool shape_changed = false;
+  bool visible = true;
+  uint16_t x = 0;
+  uint16_t y = 0;
+  uint16_t shape_w = 0;
+  uint16_t shape_h = 0;
+  uint16_t hot_x = 0;
+  uint16_t hot_y = 0;
+  uint64_t shape_hash = 0;
+  std::vector<uint8_t> rgba;
+};
+
+struct DesktopRect {
+  int left = 0;
+  int top = 0;
+  int width = 1920;
+  int height = 1080;
+};
+
+void fit_preserving_aspect(
+    uint32_t cap_w,
+    uint32_t cap_h,
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t& out_w,
+    uint32_t& out_h);
+
+void dxgi_position_to_hotspot_stream(
+    int pos_x,
+    int pos_y,
+    uint16_t hot_x,
+    uint16_t hot_y,
+    uint32_t capture_w,
+    uint32_t capture_h,
+    uint32_t stream_w,
+    uint32_t stream_h,
+    uint16_t& out_x,
+    uint16_t& out_y);
+
+bool convert_dxgi_pointer_shape_to_rgba(
+    UINT shape_type,
+    uint32_t width,
+    uint32_t height,
+    uint32_t pitch,
+    const uint8_t* src_bytes,
+    size_t src_len,
+    std::vector<uint8_t>& out_rgba);
+
+/// Returns true when the active input desktop differs from the desktop bound to DXGI/D3D capture.
+bool should_reinit_for_desktop_change(
+    const std::wstring& bound_desktop,
+    const std::wstring& active_desktop,
+    bool using_gdi_fallback,
+    bool requested_force_gdi);
+
+/// Returns percentage of strided BGRA pixels whose RGB channels differ by >8 (ignoring alpha).
+double compute_bgra_rgb_divergence_pct(
+    const uint8_t* a,
+    size_t a_pitch,
+    const uint8_t* b,
+    size_t b_pitch,
+    uint32_t width,
+    uint32_t height,
+    uint32_t sample_step = 8);
+
+class DxgiCapturer {
+ public:
+  DxgiCapturer();
+  ~DxgiCapturer();
+
+  bool init(uint32_t stream_w, uint32_t stream_h, bool force_gdi = false, const wchar_t* preferred_gdi_device = nullptr);
+  bool update_output_size(uint32_t stream_w, uint32_t stream_h);
+  void release_capture_resources();
+
+  // Acquires and GPU-scales next frame into internal NV12 texture.
+  // Returns: 1 = frame captured/ready, 0 = timeout (no visual change), -1 = error.
+  int acquire_nv12_frame(
+      uint32_t timeout_ms,
+      bool force_reuse_cached,
+      CursorUpdate* cursor_out,
+      bool render_nv12 = true);
+  bool prime_initial_frame_from_gdi();
+
+  ID3D11Device* device() const { return device_.Get(); }
+  ID3D11DeviceContext* context() const { return ctx_.Get(); }
+  ID3D11Texture2D* nv12_texture() const { return nv12_tex_.Get(); }
+  bool uses_cpu_pipeline() const { return use_cpu_pipeline_; }
+  bool is_ready() const { return capture_w_ > 0 && stream_w_ > 0 && (static_cast<bool>(nv12_tex_) || use_cpu_pipeline_); }
+  bool has_cached_frame() const { return has_cached_frame_; }
+  bool has_pending_dirty_frame() const { return has_pending_dirty_frame_; }
+  bool is_gdi_fallback() const { return use_gdi_fallback_; }
+  bool copy_nv12_to_cpu(std::vector<uint8_t>& out_buf);
+
+  uint32_t capture_width() const { return capture_w_; }
+  uint32_t capture_height() const { return capture_h_; }
+  uint32_t stream_width() const { return stream_w_; }
+  uint32_t stream_height() const { return stream_h_; }
+  uint64_t capture_generation() const { return capture_generation_; }
+  DesktopRect desktop_rect() const { return desktop_rect_; }
+  const std::wstring& bound_desktop_name() const { return bound_desktop_name_; }
+
+  static int run_cursor_conversion_self_test();
+  static int run_cpu_pipeline_self_test();
+
+ private:
+  struct CpuWorkerPool;
+
+  bool init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t stream_w, uint32_t stream_h);
+  void release_gdi_fallback();
+  int acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached, CursorUpdate* cursor_out, bool render_nv12);
+  bool create_duplication(bool quick = false);
+  bool create_video_processor(uint32_t stream_w, uint32_t stream_h);
+  bool create_cpu_pipeline(uint32_t stream_w, uint32_t stream_h, bool need_d3d_staging);
+  void release_cpu_pipeline();
+  bool convert_bgra_to_cpu_nv12(const uint8_t* src_bgra, uint32_t src_pitch, bool detect_dirty_rows);
+  bool convert_texture_to_cpu_nv12();
+  void release_duplication();
+  void extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out);
+  bool reinit_for_desktop_transition(const wchar_t* reason, const std::wstring& active_desktop);
+  bool check_desktop_transition_or_stale(bool force_check = false);
+  void arm_desktop_transition_tracking();
+  double sample_gdi_divergence_pct() const;
+
+  std::wstring preferred_gdi_device_;
+  std::wstring bound_desktop_name_;
+  bool requested_force_gdi_ = false;
+  bool is_software_adapter_ = false;
+  bool saw_non_default_desktop_ = false;
+  std::chrono::steady_clock::time_point last_desktop_check_at_{};
+  int post_unlock_recheck_stage_ = 0;
+  bool post_unlock_confirm_pending_ = false;
+  std::chrono::steady_clock::time_point post_unlock_recheck_at_{};
+
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
+  Microsoft::WRL::ComPtr<IDXGIOutput> output_;
+  Microsoft::WRL::ComPtr<IDXGIOutput1> output1_;
+  Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup_;
+  uint32_t dup_fail_streak_ = 0;
+
+  bool use_gdi_fallback_ = false;
+  HDC gdi_screen_dc_ = nullptr;
+  HDC gdi_mem_dc_ = nullptr;
+  HBITMAP gdi_dib_ = nullptr;
+  HGDIOBJ gdi_old_obj_ = nullptr;
+  uint8_t* gdi_bits_ = nullptr;
+  int last_cursor_x_ = -1;
+  int last_cursor_y_ = -1;
+  bool last_cursor_visible_ = false;
+  bool gdi_bitblt_blocked_ = false;
+  int gdi_blocked_tick_ = 0;
+
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> last_bgra_tex_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra_staging_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12_tex_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12_staging_;
+
+  bool use_cpu_pipeline_ = false;
+  bool cpu_nv12_valid_ = false;
+  bool last_gdi_blocked_ = false;
+  std::vector<uint8_t> prev_bgra_buf_;
+  std::vector<uint8_t> cpu_nv12_buf_;
+  std::unique_ptr<CpuWorkerPool> cpu_pool_;
+
+  Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_dev_;
+  Microsoft::WRL::ComPtr<ID3D11VideoContext> video_ctx_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vp_out_view_;
+
+  DesktopRect desktop_rect_{};
+  uint32_t capture_w_ = 0;
+  uint32_t capture_h_ = 0;
+  uint32_t requested_w_ = 0;
+  uint32_t requested_h_ = 0;
+  uint32_t stream_w_ = 0;
+  uint32_t stream_h_ = 0;
+  uint64_t capture_generation_ = 0;
+  bool has_cached_frame_ = false;
+  bool has_pending_dirty_frame_ = false;
+  uint64_t last_shape_hash_ = 0;
+  uint16_t last_hot_x_ = 0;
+  uint16_t last_hot_y_ = 0;
+  uint16_t last_shape_w_ = 0;
+  uint16_t last_shape_h_ = 0;
+  std::vector<uint8_t> cursor_raw_buf_;
+};
+
+}  // namespace ldq

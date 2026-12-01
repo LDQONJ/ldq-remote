@@ -1,0 +1,509 @@
+//go:build android && cgo
+
+package main
+
+/*
+#include <jni.h>
+#include <stdlib.h>
+
+static const char* ldq_jni_get_utf(JNIEnv* env, jstring s) {
+    if (!s) return NULL;
+    return (*env)->GetStringUTFChars(env, s, NULL);
+}
+static void ldq_jni_release_utf(JNIEnv* env, jstring s, const char* c) {
+    if (s && c) (*env)->ReleaseStringUTFChars(env, s, c);
+}
+static jstring ldq_jni_new_utf(JNIEnv* env, const char* c) {
+    return (*env)->NewStringUTF(env, c ? c : "");
+}
+*/
+import "C"
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+type jniStartRequest struct {
+	ServerHost            string                    `json:"serverHost"`
+	ServerPort            int                       `json:"serverPort"`
+	RelayServers          []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room                  string                    `json:"room"`
+	Token              string `json:"token"`
+	ServerToken        string `json:"serverToken"`
+	Mode               string `json:"mode"` // "p2p" | "relay"
+	PreferredRoute     string `json:"preferredRoute,omitempty"`
+	PreferredAddr      string `json:"preferredAddr,omitempty"`
+	AllowRelayFallback bool   `json:"allowRelayFallback"`
+	AutoSwitchRelay       *bool  `json:"autoSwitchRelay,omitempty"`
+	PunchTimeoutMs        int    `json:"punchTimeoutMs"`
+	DialTimeoutMs         int    `json:"dialTimeoutMs,omitempty"`
+	MaxTotalTimeoutMs     int    `json:"maxTotalTimeoutMs,omitempty"`
+	SkipUnreachableRelays bool   `json:"skipUnreachableRelays,omitempty"`
+	IdentityDir           string `json:"identityDir"`
+	PeerFingerprint       string `json:"peerFingerprint"`
+}
+
+type jniStartResponse struct {
+	Ok               bool     `json:"ok"`
+	Handle           int64    `json:"handle,omitempty"`
+	LocalPort        int      `json:"localPort,omitempty"`
+	LocalStreamPort  int      `json:"localStreamPort,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
+	ModeLabel        string   `json:"modeLabel,omitempty"`
+	ActiveRoute      string   `json:"activeRoute,omitempty"`
+	ActiveAddr       string   `json:"activeAddr,omitempty"`
+	ActiveFamily     string   `json:"activeFamily,omitempty"`
+	RemoteAddr       string   `json:"remoteAddr,omitempty"`
+	ObservedPublic   string   `json:"observedPublic,omitempty"`
+	PeerPublic       string   `json:"peerPublic,omitempty"`
+	LocalFingerprint string                    `json:"localFingerprint,omitempty"`
+	PeerFingerprint  string                    `json:"peerFingerprint,omitempty"`
+	ServerAddrs      []string                  `json:"serverAddrs,omitempty"`
+	RelayServers     []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	RelayDisabled    bool                      `json:"relayDisabled,omitempty"`
+	Error            string                    `json:"error,omitempty"`
+}
+
+type jniFingerprintResponse struct {
+	Ok          bool   `json:"ok"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type jniPairRequest struct {
+	IdentityDir string `json:"identityDir"`
+	DeviceName  string `json:"deviceName"`
+	QRURI       string `json:"qrUri,omitempty"`
+	PinCode     string `json:"pinCode,omitempty"`
+	ServerHost  string `json:"serverHost,omitempty"`
+	ServerPort  int    `json:"serverPort,omitempty"`
+	TimeoutMs   int    `json:"timeoutMs,omitempty"`
+}
+
+type jniPairResponse struct {
+	Ok              bool     `json:"ok"`
+	HostName        string   `json:"hostName,omitempty"`
+	HostFingerprint string   `json:"hostFingerprint,omitempty"`
+	LocalFP         string   `json:"localFingerprint,omitempty"`
+	ServerHost      string                    `json:"serverHost,omitempty"`
+	ServerPort      int                       `json:"serverPort,omitempty"`
+	ServerAddrs     []string                  `json:"serverAddrs,omitempty"`
+	RelayServers    []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room            string                    `json:"room,omitempty"`
+	Token           string   `json:"token,omitempty"`
+	ServerToken     string   `json:"serverToken,omitempty"`
+	TargetPort      int      `json:"targetPort,omitempty"`
+	StreamPort      int      `json:"streamPort,omitempty"`
+	WallpaperBase64 string   `json:"wallpaperBase64,omitempty"`
+	WallpaperHash   string   `json:"wallpaperHash,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+type jniProbeHostsRequest struct {
+	TimeoutMs int                      `json:"timeoutMs,omitempty"`
+	Targets   []tunnel.HostProbeTarget `json:"targets"`
+}
+
+type jniProbeHostsResponse struct {
+	Ok      bool                     `json:"ok"`
+	Results []tunnel.HostProbeResult `json:"results,omitempty"`
+	Error   string                   `json:"error,omitempty"`
+}
+
+type jniFetchWallpaperRequest struct {
+	ServerHost      string                    `json:"serverHost"`
+	ServerPort      int                       `json:"serverPort"`
+	RelayServers    []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room            string                    `json:"room"`
+	Token           string `json:"token"`
+	ServerToken     string `json:"serverToken,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	IdentityDir     string `json:"identityDir"`
+	PeerFingerprint string `json:"peerFingerprint,omitempty"`
+	KnownHash       string `json:"knownHash,omitempty"`
+	TimeoutMs       int    `json:"timeoutMs,omitempty"`
+}
+
+type jniFetchWallpaperResponse struct {
+	Ok              bool   `json:"ok"`
+	Unchanged       bool   `json:"unchanged,omitempty"`
+	Hash            string `json:"hash,omitempty"`
+	WallpaperBase64 string `json:"wallpaperBase64,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+var (
+	handleSeq atomic.Int64
+	sessions  sync.Map // int64 -> *tunnel.ClientSession
+)
+
+func main() {}
+
+func toJSONCString(env *C.JNIEnv, v any) C.jstring {
+	b, _ := json.Marshal(v)
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	return C.ldq_jni_new_utf(env, cs)
+}
+
+func fromJString(env *C.JNIEnv, js C.jstring) string {
+	cStr := C.ldq_jni_get_utf(env, js)
+	if cStr == nil {
+		return ""
+	}
+	defer C.ldq_jni_release_utf(env, js, cStr)
+	return C.GoString(cStr)
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetLocalFingerprintJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetLocalFingerprintJson(env *C.JNIEnv, cls C.jclass, jdir C.jstring) C.jstring {
+	dir := fromJString(env, jdir)
+	if dir == "" {
+		dir = tunnel.DefaultStateDir()
+	}
+	id, err := tunnel.LoadOrCreateIdentity(filepath.Join(dir, "client_identity.json"), "ldq-rdp-client")
+	if err != nil {
+		return toJSONCString(env, jniFingerprintResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniFingerprintResponse{Ok: true, Fingerprint: id.Fingerprint})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniPairRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniPairResponse{Ok: false, Error: "配对参数解析失败: " + err.Error()})
+	}
+	srvAddr := ""
+	if req.ServerHost != "" {
+		port := req.ServerPort
+		if port <= 0 || port > 65535 {
+			port = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
+		IdentityDir: req.IdentityDir,
+		DeviceName:  req.DeviceName,
+		QRURI:       req.QRURI,
+		PinCode:     req.PinCode,
+		ServerAddr:  srvAddr,
+		Timeout:     timeout,
+	})
+	if err != nil {
+		return toJSONCString(env, jniPairResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniPairResponse{
+		Ok:              true,
+		HostName:        res.HostName,
+		HostFingerprint: res.HostFingerprint,
+		LocalFP:         res.LocalFP,
+		ServerHost:      res.ServerHost,
+		ServerPort:      res.ServerPort,
+		ServerAddrs:     res.ServerAddrs,
+		RelayServers:    res.RelayServers,
+		Room:            res.Room,
+		Token:           res.Token,
+		ServerToken:     res.ServerToken,
+		TargetPort:      res.TargetPort,
+		StreamPort:      res.StreamPort,
+		WallpaperBase64: res.WallpaperBase64,
+		WallpaperHash:   res.WallpaperHash,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeProbeHostsJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeProbeHostsJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniProbeHostsRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniProbeHostsResponse{Ok: false, Error: "探测参数解析失败: " + err.Error()})
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 1600 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	results := tunnel.ProbeRemoteHosts(ctx, req.Targets)
+	return toJSONCString(env, jniProbeHostsResponse{
+		Ok:      true,
+		Results: results,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniFetchWallpaperRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: "拉取参数解析失败: " + err.Error()})
+	}
+	mode := tunnel.ModeP2P
+	if strings.EqualFold(strings.TrimSpace(req.Mode), tunnel.ModeRelay) || strings.EqualFold(strings.TrimSpace(req.Mode), "RELAY_ONLY") {
+		mode = tunnel.ModeRelay
+	}
+	if strings.TrimSpace(req.ServerHost) == "" && len(req.RelayServers) == 0 && (mode == tunnel.ModeRelay || strings.TrimSpace(req.Token) == "") {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: "未配置中转服务器地址"})
+	}
+	srvAddr := ""
+	if strings.TrimSpace(req.ServerHost) != "" {
+		port := req.ServerPort
+		if port <= 0 || port > 65535 {
+			port = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 9 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	snap, unchanged, err := tunnel.FetchRemoteWallpaper(ctx, tunnel.ClientConfig{
+		ServerAddr:         srvAddr,
+		RelayServers:       req.RelayServers,
+		Room:               req.Room,
+		Token:              req.Token,
+		ServerToken:        req.ServerToken,
+		Mode:               mode,
+		AllowRelayFallback: true,
+		PunchTimeout:       1100 * time.Millisecond,
+		IdentityDir:        req.IdentityDir,
+		PeerFingerprint:    req.PeerFingerprint,
+	}, req.KnownHash)
+	if err != nil {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: err.Error()})
+	}
+	var b64 string
+	if !unchanged && len(snap.JPEG) > 0 {
+		b64 = base64.StdEncoding.EncodeToString(snap.JPEG)
+	}
+	return toJSONCString(env, jniFetchWallpaperResponse{
+		Ok:              true,
+		Unchanged:       unchanged,
+		Hash:            snap.Hash,
+		WallpaperBase64: b64,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchSessionWallpaperJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchSessionWallpaperJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jknownHash C.jstring) C.jstring {
+	v, ok := sessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: "tunnel stopped"})
+	}
+	knownHash := fromJString(env, jknownHash)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	snap, unchanged, err := v.(*tunnel.ClientSession).FetchWallpaper(ctx, knownHash)
+	if err != nil {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: err.Error()})
+	}
+	var b64 string
+	if !unchanged && len(snap.JPEG) > 0 {
+		b64 = base64.StdEncoding.EncodeToString(snap.JPEG)
+	}
+	return toJSONCString(env, jniFetchWallpaperResponse{
+		Ok:              true,
+		Unchanged:       unchanged,
+		Hash:            snap.Hash,
+		WallpaperBase64: b64,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.jclass, jcfg C.jstring) C.jstring {
+	cfgJSON := fromJString(env, jcfg)
+
+	var req jniStartRequest
+	if err := json.Unmarshal([]byte(cfgJSON), &req); err != nil {
+		return toJSONCString(env, jniStartResponse{Ok: false, Error: "参数解析失败: " + err.Error()})
+	}
+	isRelayMode := strings.EqualFold(strings.TrimSpace(req.Mode), tunnel.ModeRelay) || strings.EqualFold(strings.TrimSpace(req.Mode), "RELAY_ONLY")
+	if strings.TrimSpace(req.ServerHost) == "" && len(req.RelayServers) == 0 && (isRelayMode || strings.TrimSpace(req.Token) == "") {
+		return toJSONCString(env, jniStartResponse{Ok: false, Error: "未配置中转服务器地址"})
+	}
+	srvAddr := ""
+	if strings.TrimSpace(req.ServerHost) != "" {
+		if req.ServerPort <= 0 {
+			req.ServerPort = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, req.ServerPort)
+	}
+	timeout := time.Duration(req.PunchTimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 2800 * time.Millisecond
+	}
+	dialTimeout := time.Duration(req.DialTimeoutMs) * time.Millisecond
+	maxTotalTimeout := time.Duration(req.MaxTotalTimeoutMs) * time.Millisecond
+
+	sess, err := tunnel.StartClient(context.Background(), tunnel.ClientConfig{
+		ServerAddr:             srvAddr,
+		RelayServers:           req.RelayServers,
+		Room:                   req.Room,
+		Token:                  req.Token,
+		ServerToken:            req.ServerToken,
+		Mode:                   req.Mode,
+		PreferredRoute:         req.PreferredRoute,
+		PreferredAddr:          req.PreferredAddr,
+		AllowRelayFallback:     req.AllowRelayFallback,
+		DisableAutoRelaySwitch: req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
+		PunchTimeout:           timeout,
+		DialTimeout:            dialTimeout,
+		MaxTotalTimeout:        maxTotalTimeout,
+		SkipUnreachableRelays:  req.SkipUnreachableRelays,
+		IdentityDir:            req.IdentityDir,
+		PeerFingerprint:        req.PeerFingerprint,
+	})
+	if err != nil {
+		return toJSONCString(env, jniStartResponse{Ok: false, Error: err.Error()})
+	}
+
+	h := handleSeq.Add(1)
+	sessions.Store(h, sess)
+	st := sess.Status()
+	return toJSONCString(env, jniStartResponse{
+		Ok:               true,
+		Handle:           h,
+		LocalPort:        st.LocalPort,
+		LocalStreamPort:  st.LocalStreamPort,
+		Mode:             st.Mode,
+		ModeLabel:        st.ModeLabel,
+		ActiveRoute:      st.ActiveRoute,
+		ActiveAddr:       st.ActiveAddr,
+		ActiveFamily:     st.ActiveFamily,
+		RemoteAddr:       st.RemoteAddr,
+		ObservedPublic:   st.ObservedPublic,
+		PeerPublic:       st.PeerPublic,
+		LocalFingerprint: st.LocalFingerprint,
+		PeerFingerprint:  st.PeerFingerprint,
+		ServerAddrs:      st.ServerAddrs,
+		RelayServers:     st.RelayServers,
+		RelayDisabled:    st.RelayDisabled,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) C.jstring {
+	v, ok := sessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, tunnel.TunnelStatus{Connected: false, Error: "tunnel stopped"})
+	}
+	sess := v.(*tunnel.ClientSession)
+	return toJSONCString(env, sess.Status())
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jenabled C.jboolean) {
+	if v, ok := sessions.Load(int64(jhandle)); ok {
+		v.(*tunnel.ClientSession).SetAutoSwitchRelay(jenabled != 0)
+	}
+}
+
+type jniDebugNetemResponse struct {
+	Ok     bool   `json:"ok"`
+	Preset string `json:"preset,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jspec C.jstring) C.jstring {
+	spec := fromJString(env, jspec)
+	v, ok := sessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, jniDebugNetemResponse{Ok: false, Error: "tunnel stopped"})
+	}
+	prof, err := v.(*tunnel.ClientSession).SetDebugNetem(spec)
+	if err != nil {
+		return toJSONCString(env, jniDebugNetemResponse{Ok: false, Error: err.Error()})
+	}
+	preset := prof.Preset
+	if !prof.IsEnabled() {
+		preset = "off"
+	}
+	return toJSONCString(env, jniDebugNetemResponse{Ok: true, Preset: preset})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
+	if v, ok := sessions.LoadAndDelete(int64(jhandle)); ok {
+		_ = v.(*tunnel.ClientSession).Close()
+	}
+}
+
+var standbySessions sync.Map
+
+type jniExtendStandbyResponse struct {
+	Ok     bool   `json:"ok"`
+	Handle int64  `json:"handle,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type jniPollExtendInviteResponse struct {
+	Ok        bool                      `json:"ok"`
+	HasInvite bool                      `json:"hasInvite"`
+	Invite    *tunnel.ExtendInviteEvent `json:"invite,omitempty"`
+	Error     string                    `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson(env *C.JNIEnv, cls C.jclass, jcfg C.jstring) C.jstring {
+	cfgJSON := fromJString(env, jcfg)
+	var cfg tunnel.ExtendStandbyConfig
+	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
+		return toJSONCString(env, jniExtendStandbyResponse{Ok: false, Error: "待机参数解析失败: " + err.Error()})
+	}
+	client, err := tunnel.StartExtendStandby(context.Background(), cfg)
+	if err != nil {
+		return toJSONCString(env, jniExtendStandbyResponse{Ok: false, Error: err.Error()})
+	}
+	h := handleSeq.Add(1)
+	standbySessions.Store(h, client)
+	return toJSONCString(env, jniExtendStandbyResponse{Ok: true, Handle: h})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jtimeoutMs C.jint) C.jstring {
+	v, ok := standbySessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, jniPollExtendInviteResponse{Ok: false, Error: "standby stopped"})
+	}
+	timeoutMs := int(jtimeoutMs)
+	if timeoutMs < 50 {
+		timeoutMs = 50
+	} else if timeoutMs > 5000 {
+		timeoutMs = 5000
+	}
+	ev, has, err := v.(*tunnel.ExtendStandbyClient).PollInvite(time.Duration(timeoutMs) * time.Millisecond)
+	if err != nil {
+		return toJSONCString(env, jniPollExtendInviteResponse{Ok: false, Error: err.Error()})
+	}
+	if !has {
+		return toJSONCString(env, jniPollExtendInviteResponse{Ok: true, HasInvite: false})
+	}
+	return toJSONCString(env, jniPollExtendInviteResponse{Ok: true, HasInvite: true, Invite: &ev})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
+	if v, ok := standbySessions.LoadAndDelete(int64(jhandle)); ok {
+		_ = v.(*tunnel.ExtendStandbyClient).Close()
+	}
+}

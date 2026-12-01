@@ -1,0 +1,588 @@
+package com.ldq.rdp.model
+
+import java.util.UUID
+
+enum class CodecMode(val displayName: String, val shortLabel: String) {
+  AVC420("AVC420 流畅", "AVC420"),
+  AVC444("AVC444 原画", "AVC444"),
+  RFX("RFX 渐进瓦片", "RFX"),
+  AUTO("自动", "AUTO"),
+}
+
+enum class TransportMode(val displayName: String, val shortLabel: String) {
+  P2P_FIRST("P2P", "UDP P2P"),
+  RELAY_ONLY("中继模式", "服务器中继"),
+  DIRECT_TCP("RDP 直连", "RDP 直连");
+
+  companion object {
+    fun availableFor(protocol: SessionProtocol): List<TransportMode> =
+      if (protocol == SessionProtocol.DIRECT_STREAM) {
+        listOf(P2P_FIRST, RELAY_ONLY)
+      } else {
+        entries
+      }
+  }
+}
+
+enum class SessionProtocol(val displayName: String, val shortLabel: String) {
+  RDP("Windows RDP 桌面", "RDP"),
+  DIRECT_STREAM("串流模式", "串流模式"),
+}
+
+enum class TouchInputMode(val displayName: String, val shortLabel: String) {
+  FULLSCREEN_TOUCHPAD("全屏触控板", "全屏触控板"),
+  DIRECT_TOUCH("触屏模式", "触屏模式"),
+}
+
+/**
+ * Relay server address paired with its optional authentication token.
+ * Empty [token] represents an unauthenticated relay without implicit fallback to room token.
+ */
+data class RelayServerEntry(
+  val addr: String,
+  val token: String = "",
+  val name: String = "",
+)
+
+/**
+ * Named global relay server entry managed in Settings -> Relay Server Pool
+ * and referenced by immutable [id] from connection profiles and PIN pairing.
+ */
+data class RelayPoolEntry(
+  val id: String = UUID.randomUUID().toString(),
+  val name: String,
+  val addr: String,
+  val token: String = "",
+  val presetKey: String = "",
+  val p2pOnly: Boolean = false,
+)
+
+data class RelayPoolState(
+  val entries: List<RelayPoolEntry> = emptyList(),
+  val defaultPairIds: List<String> = emptyList(),
+  val bootstrappedFromV1: Boolean = false,
+)
+
+/**
+ * Formats [raw] with [defaultPort] only when [defaultPort] is non-default (not 34880)
+ * and [raw] does not already specify a port.
+ */
+fun formatRelayAddrWithDefaultPort(raw: String, defaultPort: Int = 34880): String {
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return ""
+  val port = defaultPort.coerceIn(1, 65535)
+  if (trimmed.startsWith("[")) {
+    val closeIdx = trimmed.indexOf(']')
+    if (closeIdx > 0) {
+      val rest = trimmed.substring(closeIdx + 1)
+      if (rest.startsWith(":")) return trimmed
+      return if (port == 34880) trimmed else "$trimmed:$port"
+    }
+  }
+  val firstColon = trimmed.indexOf(':')
+  val lastColon = trimmed.lastIndexOf(':')
+  if (firstColon >= 0 && firstColon == lastColon) {
+    return trimmed
+  }
+  if (firstColon >= 0) {
+    return if (port == 34880) trimmed else "[$trimmed]:$port"
+  }
+  return if (port == 34880) trimmed else "$trimmed:$port"
+}
+
+/**
+ * Trims, filters blanks, and case-insensitively deduplicates relay server entries by address.
+ */
+fun normalizeRelayServerEntries(entries: List<RelayServerEntry>): List<RelayServerEntry> {
+  if (entries.isEmpty()) return emptyList()
+  val seen = linkedSetOf<String>()
+  val out = mutableListOf<RelayServerEntry>()
+  for (entry in entries) {
+    val cleanAddr = entry.addr.trim()
+    if (cleanAddr.isEmpty()) continue
+    val key = cleanAddr.lowercase()
+    if (seen.add(key)) {
+      out.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim()))
+    }
+  }
+  return out
+}
+
+fun canonicalRelayPoolKey(rawAddr: String, defaultPort: Int = 34880): String {
+  val port = defaultPort.coerceIn(1, 65535)
+  val trimmed = rawAddr.trim()
+  if (trimmed.isEmpty()) return ""
+  if (trimmed.startsWith("[")) {
+    val closeIdx = trimmed.indexOf(']')
+    if (closeIdx > 0) {
+      val hostPart = trimmed.substring(1, closeIdx).lowercase()
+      val rest = trimmed.substring(closeIdx + 1)
+      val parsedPort = rest.removePrefix(":").toIntOrNull()?.takeIf { it in 1..65535 } ?: port
+      return "[$hostPart]:$parsedPort"
+    }
+  }
+  val firstColon = trimmed.indexOf(':')
+  val lastColon = trimmed.lastIndexOf(':')
+  if (firstColon >= 0 && firstColon == lastColon) {
+    val hostPart = trimmed.substring(0, firstColon).trim().lowercase()
+    val parsedPort = trimmed.substring(firstColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: port
+    return if (hostPart.isBlank()) "" else "$hostPart:$parsedPort"
+  }
+  if (firstColon >= 0) {
+    return "[${trimmed.lowercase()}]:$port"
+  }
+  return "${trimmed.lowercase()}:$port"
+}
+
+fun formatCompactRelayAddrDisplay(rawAddr: String): String {
+  val trimmed = rawAddr.trim()
+  return if (trimmed.endsWith(":34880")) trimmed.removeSuffix(":34880") else trimmed
+}
+
+fun suggestRelayPoolName(
+  rawAddr: String,
+  sourceHostName: String = "",
+  usedNames: Set<String> = emptySet(),
+): String {
+  val clean = rawAddr.trim()
+  var hostPart = clean
+  if (clean.startsWith("[")) {
+    val closeIdx = clean.indexOf(']')
+    if (closeIdx > 0) hostPart = clean.substring(1, closeIdx)
+  } else {
+    val firstColon = clean.indexOf(':')
+    val lastColon = clean.lastIndexOf(':')
+    if (firstColon >= 0 && firstColon == lastColon) {
+      hostPart = clean.substring(0, firstColon).trim()
+    }
+  }
+  val looksIpv4 = hostPart.count { it == '.' } == 3 && hostPart.all { it in '0'..'9' || it == '.' }
+  val looksIpv6 = hostPart.contains(':')
+  var base = if (!looksIpv4 && !looksIpv6 && hostPart.contains('.')) {
+    hostPart.substringBefore('.').trim().ifBlank { hostPart }
+  } else {
+    hostPart
+  }
+  if (base.isBlank()) base = sourceHostName.trim()
+  if (base.isBlank()) base = "中转节点"
+  if (base.length > 24) base = base.take(24)
+
+  val lowerUsed = usedNames.map { it.lowercase() }.toHashSet()
+  var cand = base
+  var n = 2
+  while (lowerUsed.contains(cand.lowercase())) {
+    cand = "$base ($n)"
+    n++
+  }
+  return cand
+}
+
+fun normalizeRelayPoolEntries(entries: List<RelayPoolEntry>): List<RelayPoolEntry> {
+  if (entries.isEmpty()) return emptyList()
+  val seenIds = linkedSetOf<String>()
+  val seenAddrs = linkedSetOf<String>()
+  val seenPresets = linkedSetOf<String>()
+  val usedNames = linkedSetOf<String>()
+  val out = mutableListOf<RelayPoolEntry>()
+  for (entry in entries) {
+    val cleanAddr = entry.addr.trim()
+    val addrKey = canonicalRelayPoolKey(cleanAddr)
+    if (addrKey.isEmpty() || !seenAddrs.add(addrKey)) continue
+    val id = entry.id.trim().takeIf { it.isNotEmpty() && seenIds.add(it) }
+      ?: UUID.randomUUID().toString().also { seenIds.add(it) }
+    val name = entry.name.trim().ifBlank { suggestRelayPoolName(cleanAddr, usedNames = usedNames) }
+    usedNames.add(name)
+    val rawPreset = entry.presetKey.trim()
+    val presetKey = if (rawPreset.isNotEmpty() && seenPresets.add(rawPreset)) rawPreset else ""
+    out.add(
+      RelayPoolEntry(
+        id = id,
+        name = name,
+        addr = cleanAddr,
+        token = entry.token.trim(),
+        presetKey = presetKey,
+        p2pOnly = entry.p2pOnly,
+      )
+    )
+  }
+  return out
+}
+
+fun filterValidRelayPoolIds(ids: List<String>, pool: List<RelayPoolEntry>): List<String> {
+  val validSet = pool.mapTo(hashSetOf()) { it.id }
+  return ids.map { it.trim() }.filter { it.isNotEmpty() && validSet.contains(it) }.distinct()
+}
+
+fun expandRelayPoolIds(pool: List<RelayPoolEntry>, ids: List<String>): List<RelayServerEntry> {
+  val byId = pool.associateBy { it.id }
+  val entries = ids.mapNotNull { id ->
+    val item = byId[id.trim()] ?: return@mapNotNull null
+    RelayServerEntry(addr = item.addr, token = item.token, name = item.name)
+  }
+  return normalizeRelayServerEntries(entries)
+}
+
+fun bindProfileToRelayPool(
+  profile: ConnectionProfile,
+  selectedIds: List<String>,
+  pool: List<RelayPoolEntry>,
+): ConnectionProfile {
+  val validIds = filterValidRelayPoolIds(selectedIds, pool)
+  val expanded = expandRelayPoolIds(pool, validIds)
+  val uniformToken = expanded.map { it.token }.distinct().singleOrNull().orEmpty()
+  return profile.copy(
+    relayPoolIds = validIds,
+    relayServers = expanded,
+    tunnelServer = expanded.joinToString(",") { it.addr },
+    tunnelServerToken = uniformToken,
+  )
+}
+
+fun propagateRelayPoolToProfiles(
+  pool: List<RelayPoolEntry>,
+  profiles: List<ConnectionProfile>,
+): List<ConnectionProfile> {
+  return profiles.map { profile ->
+    if (profile.relayPoolIds.isEmpty()) {
+      profile
+    } else {
+      bindProfileToRelayPool(profile, profile.relayPoolIds, pool)
+    }
+  }
+}
+
+fun backfillRelayNamesIntoProfiles(
+  pool: List<RelayPoolEntry>,
+  profiles: List<ConnectionProfile>,
+): List<ConnectionProfile> {
+  if (pool.isEmpty() || profiles.isEmpty()) return profiles
+  val entryById = pool.associateBy { it.id }
+  val nameByKey = linkedMapOf<String, String>()
+  pool.forEach { e ->
+    val cleanName = e.name.trim()
+    val k = canonicalRelayPoolKey(e.addr)
+    if (cleanName.isNotEmpty() && k.isNotEmpty() && !nameByKey.containsKey(k)) {
+      nameByKey[k] = cleanName
+    }
+  }
+  if (nameByKey.isEmpty()) return profiles
+  return profiles.map { profile ->
+    if (profile.relayServers.isEmpty()) {
+      profile
+    } else {
+      val boundNameByKey = linkedMapOf<String, String>()
+      profile.relayPoolIds.forEach { id ->
+        val e = entryById[id] ?: return@forEach
+        val n = e.name.trim()
+        val k = canonicalRelayPoolKey(e.addr)
+        if (n.isNotEmpty() && k.isNotEmpty()) boundNameByKey[k] = n
+      }
+      var profChanged = false
+      val nextRelays = profile.relayServers.map { rel ->
+        val k = canonicalRelayPoolKey(rel.addr, profile.tunnelPort)
+        val wantName = boundNameByKey[k] ?: nameByKey[k].orEmpty()
+        if (wantName.isNotEmpty() && rel.name.trim() != wantName) {
+          profChanged = true
+          rel.copy(name = wantName)
+        } else {
+          rel
+        }
+      }
+      if (profChanged) profile.copy(relayServers = nextRelays) else profile
+    }
+  }
+}
+
+fun bootstrapRelayPoolFromProfiles(
+  existingPool: RelayPoolState,
+  profiles: List<ConnectionProfile>,
+): Pair<RelayPoolState, List<ConnectionProfile>> {
+  if (existingPool.bootstrappedFromV1) {
+    return existingPool to profiles
+  }
+  val mutablePool = normalizeRelayPoolEntries(existingPool.entries).toMutableList()
+  val usedNames = mutablePool.mapTo(linkedSetOf()) { it.name }
+  val keyToIdx = linkedMapOf<String, Int>()
+  mutablePool.forEachIndexed { idx, e -> keyToIdx[canonicalRelayPoolKey(e.addr)] = idx }
+
+  val updatedProfiles = profiles.map { p ->
+    if (p.relayPoolIds.isNotEmpty()) {
+      p
+    } else {
+      val resolved = p.resolvedRelayServers()
+      if (resolved.isEmpty()) {
+        p
+      } else {
+        val ids = mutableListOf<String>()
+        for (rel in resolved) {
+          val key = canonicalRelayPoolKey(rel.addr, p.tunnelPort)
+          if (key.isEmpty()) continue
+          val existingIdx = keyToIdx[key]
+          if (existingIdx != null) {
+            val cur = mutablePool[existingIdx]
+            if (rel.token.isNotEmpty() && cur.token.isEmpty()) {
+              mutablePool[existingIdx] = cur.copy(token = rel.token)
+            }
+            ids.add(cur.id)
+          } else {
+            val name = rel.name.trim().ifBlank { suggestRelayPoolName(rel.addr, p.name, usedNames) }
+            usedNames.add(name)
+            val created = RelayPoolEntry(
+              id = UUID.randomUUID().toString(),
+              name = name,
+              addr = rel.addr,
+              token = rel.token,
+            )
+            keyToIdx[key] = mutablePool.size
+            mutablePool.add(created)
+            ids.add(created.id)
+          }
+        }
+        p.copy(relayPoolIds = ids.distinct())
+      }
+    }
+  }
+
+  val defaultIds = existingPool.defaultPairIds
+    .ifEmpty { mutablePool.map { it.id } }
+    .let { filterValidRelayPoolIds(it, mutablePool) }
+  val nextPool = RelayPoolState(
+    entries = mutablePool,
+    defaultPairIds = defaultIds,
+    bootstrappedFromV1 = true,
+  )
+  return nextPool to updatedProfiles
+}
+
+fun syncPairedRelaysIntoPool(
+  existingPool: RelayPoolState,
+  pairedEntries: List<RelayServerEntry>,
+  sourceHostName: String,
+): Pair<RelayPoolState, List<String>> {
+  val mutablePool = normalizeRelayPoolEntries(existingPool.entries).toMutableList()
+  val usedNames = mutablePool.mapTo(linkedSetOf()) { it.name }
+  val keyToIdx = linkedMapOf<String, Int>()
+  mutablePool.forEachIndexed { idx, e -> keyToIdx[canonicalRelayPoolKey(e.addr)] = idx }
+
+  val matchedIds = mutableListOf<String>()
+  for (rel in pairedEntries) {
+    val cleanAddr = rel.addr.trim()
+    val key = canonicalRelayPoolKey(cleanAddr)
+    if (key.isEmpty()) continue
+    val existingIdx = keyToIdx[key]
+    if (existingIdx != null) {
+      val cur = mutablePool[existingIdx]
+      if (rel.token.isNotEmpty() && cur.token != rel.token) {
+        mutablePool[existingIdx] = cur.copy(token = rel.token)
+      }
+      matchedIds.add(cur.id)
+    } else {
+      val name = rel.name.trim().ifBlank { suggestRelayPoolName(cleanAddr, sourceHostName, usedNames) }
+      usedNames.add(name)
+      val created = RelayPoolEntry(
+        id = UUID.randomUUID().toString(),
+        name = name,
+        addr = cleanAddr,
+        token = rel.token,
+      )
+      keyToIdx[key] = mutablePool.size
+      mutablePool.add(created)
+      matchedIds.add(created.id)
+    }
+  }
+  val nextPool = existingPool.copy(
+    entries = mutablePool,
+    defaultPairIds = filterValidRelayPoolIds(existingPool.defaultPairIds, mutablePool),
+    bootstrappedFromV1 = true,
+  )
+  return nextPool to filterValidRelayPoolIds(matchedIds, mutablePool)
+}
+
+fun matchRelayPoolIdsForProfile(
+  profile: ConnectionProfile,
+  pool: List<RelayPoolEntry>,
+): List<String> {
+  if (profile.relayPoolIds.isNotEmpty()) {
+    val valid = filterValidRelayPoolIds(profile.relayPoolIds, pool)
+    if (valid.isNotEmpty()) return valid
+  }
+  val resolved = profile.resolvedRelayServers()
+  if (resolved.isEmpty() || pool.isEmpty()) return emptyList()
+  val keyToId = linkedMapOf<String, String>()
+  pool.forEach { e ->
+    val k = canonicalRelayPoolKey(e.addr)
+    if (k.isNotEmpty() && !keyToId.containsKey(k)) {
+      keyToId[k] = e.id
+    }
+  }
+  return resolved.mapNotNull { rel ->
+    keyToId[canonicalRelayPoolKey(rel.addr, profile.tunnelPort)]
+  }.distinct()
+}
+
+/**
+ * Saved Windows remote desktop connection profile.
+ */
+data class ConnectionProfile(
+  val id: String = UUID.randomUUID().toString(),
+  val name: String,
+  val host: String,
+  val port: Int = 3389,
+  val username: String = "",
+  val password: String = "",
+  val unlockPassword: String = "",
+  val domain: String = "",
+  val sessionProtocol: SessionProtocol = SessionProtocol.RDP,
+  val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
+  val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
+  val streamFps: Int = 60,
+  val scalePercent: Int = 100,
+  val streamScalePercent: Int = 0, // 0 = keep Windows current/default DPI scaling
+  val codecMode: CodecMode = CodecMode.AVC420,
+  val targetBitrateMbps: Int = 0, // 0 = auto / unlimited
+  val transportMode: TransportMode = TransportMode.P2P_FIRST,
+  val autoSwitchRelay: Boolean = true,
+  val tunnelServer: String = "",
+  val tunnelPort: Int = 34880,
+  val tunnelRoom: String = "win-pc",
+  val tunnelToken: String = "",
+  val tunnelServerToken: String = "",
+  val relayServers: List<RelayServerEntry> = emptyList(),
+  val relayPoolIds: List<String> = emptyList(),
+  val peerCertFingerprint: String = "",
+  val directCertFingerprint: String = "",
+  val wallpaperHash: String = "",
+  val usePointerCapture: Boolean = true,
+  val interceptSystemKeys: Boolean = true,
+  val redirectAudio: Boolean = true,
+  val blockHostInput: Boolean = false,
+  val useVirtualDisplay: Boolean = true,
+  val privacyScreen: Boolean = true,
+  val autoUnlockWindows: Boolean = false,
+  val lockOnDisconnect: Boolean = false,
+  val touchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,
+  val naturalScroll: Boolean = true,
+  val mouseSensitivity: Float = 1.0f,
+) {
+  /**
+   * Returns the unified Windows DPI scaling preference across RDP and DirectStream
+   * (`0` = default 100%/host native, otherwise `100..500`).
+   */
+  fun resolvedUnifiedScale(): Int {
+    if (streamScalePercent > 0) return streamScalePercent.coerceIn(100, 500)
+    return if (scalePercent in 100..500 && scalePercent != 100) scalePercent else 0
+  }
+
+  /**
+   * Returns the concrete Windows DesktopScaleFactor percentage passed to FreeRDP (`100..500`).
+   */
+  fun resolvedRdpScalePercent(): Int =
+    effectiveRdpDesktopScale(resolvedUnifiedScale())
+
+  /**
+   * Returns a copy with both [streamScalePercent] and [scalePercent] synchronized so switching
+   * between RDP and DirectStream keeps identical Windows DPI scaling.
+   */
+  fun withUnifiedScale(scale: Int): ConnectionProfile {
+    val normalized = normalizeUnifiedScale(scale)
+    return copy(
+      streamScalePercent = normalized,
+      scalePercent = effectiveRdpDesktopScale(normalized),
+    )
+  }
+
+  /**
+   * Returns normalized explicit [relayServers] when configured, or synthesizes entries
+   * from legacy [tunnelServer]/[tunnelPort]/[tunnelServerToken] fields.
+   */
+  fun resolvedRelayServers(): List<RelayServerEntry> {
+    val explicit = normalizeRelayServerEntries(relayServers)
+    if (explicit.isNotEmpty()) return explicit
+    val rawParts = tunnelServer.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+    if (rawParts.isEmpty()) return emptyList()
+    return normalizeRelayServerEntries(
+      rawParts.map { part ->
+        RelayServerEntry(
+          addr = formatRelayAddrWithDefaultPort(part, tunnelPort),
+          token = tunnelServerToken.trim(),
+        )
+      }
+    )
+  }
+
+  /**
+   * Returns whether at least one relay server address is configured.
+   */
+  fun hasConfiguredRelayServer(): Boolean =
+    resolvedRelayServers().isNotEmpty() || tunnelServer.isNotBlank()
+
+  companion object {
+    val RESOLUTION_PRESETS: List<Pair<String, Pair<Int, Int>>> =
+      DeviceDisplayResolver.buildResolutionPresets(
+        DeviceDisplayResolver.FALLBACK_WIDTH,
+        DeviceDisplayResolver.FALLBACK_HEIGHT,
+      ).map { it.editorLabel to (it.width to it.height) }
+
+    val UNIFIED_SCALE_PRESETS: List<Int> = listOf(0, 100, 125, 150, 175, 200, 225, 250)
+
+    val SCALE_PRESETS: List<Int> = UNIFIED_SCALE_PRESETS
+
+    val STREAM_SCALE_PRESETS: List<Int> = UNIFIED_SCALE_PRESETS
+
+    fun normalizeUnifiedScale(rawScale: Int): Int =
+      if (rawScale <= 0) 0 else rawScale.coerceIn(100, 500)
+
+    fun effectiveRdpDesktopScale(unifiedScale: Int): Int =
+      if (unifiedScale <= 0) 100 else unifiedScale.coerceIn(100, 500)
+
+    val FPS_PRESETS: List<Int> = listOf(30, 60, 90, 120)
+
+    val BITRATE_PRESETS_MBPS: List<Int> = listOf(0, 2, 5, 15, 30, 60)
+
+    private fun stripDefaultPortFromSpec(raw: String): String {
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty()) return ""
+      if (trimmed.startsWith("[")) {
+        val closeIdx = trimmed.indexOf(']')
+        if (closeIdx > 0) {
+          return trimmed.substring(1, closeIdx)
+        }
+      }
+      val firstColon = trimmed.indexOf(':')
+      val lastColon = trimmed.lastIndexOf(':')
+      return if (firstColon >= 0 && firstColon == lastColon) {
+        trimmed.substring(0, firstColon)
+      } else {
+        trimmed
+      }
+    }
+
+    fun isDirectTargetMirroringTunnelServer(
+      host: String,
+      tunnelServer: String,
+      tunnelPort: Int = 34880,
+      relayServers: List<RelayServerEntry> = emptyList(),
+    ): Boolean {
+      val cleanHost = host.trim()
+      if (cleanHost.isEmpty()) return false
+      val cleanServer = tunnelServer.trim()
+      if (cleanServer.isNotEmpty() && cleanHost.equals(cleanServer, ignoreCase = true)) return true
+      val resolved = normalizeRelayServerEntries(relayServers)
+      if (cleanServer.isEmpty() && resolved.isEmpty()) return false
+
+      val bareHost = stripDefaultPortFromSpec(cleanHost)
+      val entries = if (resolved.isNotEmpty()) {
+        resolved.map { it.addr }
+      } else {
+        cleanServer.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+      }
+      return entries.any { entry ->
+        val entryBare = stripDefaultPortFromSpec(entry)
+        val entryWithPort = if (entry.contains(':')) entry else "$entry:$tunnelPort"
+        cleanHost.equals(entry, ignoreCase = true) ||
+          cleanHost.equals(entryWithPort, ignoreCase = true) ||
+          bareHost.equals(entryBare, ignoreCase = true)
+      }
+    }
+  }
+}

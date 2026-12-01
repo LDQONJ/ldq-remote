@@ -1,0 +1,278 @@
+package com.ldq.rdp.ui.session
+
+import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
+import kotlin.math.hypot
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PointerCapturePromptPolicyTest {
+  @Test
+  fun releasedPromptOnlyShownWhenPhysicalMouseConnectedInNormalSession() {
+    assertFalse(
+      shouldShowReleasedPointerPrompt(
+        isConnected = true,
+        isExtendMode = false,
+        hasPhysicalMouse = false,
+        usePointerCapture = true,
+        pointerCaptured = false,
+        toolbarExpanded = false,
+        softKeyboardActive = false,
+      )
+    )
+    assertTrue(
+      shouldShowReleasedPointerPrompt(
+        isConnected = true,
+        isExtendMode = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+        pointerCaptured = false,
+        toolbarExpanded = false,
+        softKeyboardActive = false,
+      )
+    )
+    assertFalse(
+      shouldShowReleasedPointerPrompt(
+        isConnected = true,
+        isExtendMode = true,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+        pointerCaptured = false,
+        toolbarExpanded = false,
+        softKeyboardActive = false,
+      )
+    )
+    assertFalse(
+      shouldShowReleasedPointerPrompt(
+        isConnected = true,
+        isExtendMode = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+        pointerCaptured = true,
+        toolbarExpanded = false,
+        softKeyboardActive = false,
+      )
+    )
+  }
+
+  @Test
+  fun controlPanelSubtitleOmitsMouseCaptureHintWithoutPhysicalMouse() {
+    assertEquals(
+      "P2P 直连",
+      resolveControlPanelStatusSubtitle(
+        modeHint = "P2P 直连",
+        hasPendingChanges = false,
+        needReconnect = false,
+        hasPhysicalMouse = false,
+        usePointerCapture = true,
+      ),
+    )
+    assertEquals(
+      "P2P 直连 · 沉浸式鼠标",
+      resolveControlPanelStatusSubtitle(
+        modeHint = "P2P 直连",
+        hasPendingChanges = false,
+        needReconnect = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+      ),
+    )
+    assertEquals(
+      "P2P 直连 · 标准鼠标",
+      resolveControlPanelStatusSubtitle(
+        modeHint = "P2P 直连",
+        hasPendingChanges = false,
+        needReconnect = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = false,
+      ),
+    )
+    assertEquals(
+      "P2P 直连 · 仅观看模式",
+      resolveControlPanelStatusSubtitle(
+        modeHint = "P2P 直连",
+        hasPendingChanges = false,
+        needReconnect = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+        viewOnly = true,
+      ),
+    )
+    assertFalse(
+      shouldShowReleasedPointerPrompt(
+        isConnected = true,
+        isExtendMode = false,
+        hasPhysicalMouse = true,
+        usePointerCapture = true,
+        pointerCaptured = false,
+        toolbarExpanded = false,
+        softKeyboardActive = false,
+        viewOnly = true,
+      )
+    )
+  }
+
+  @Test
+  fun panelQuickTileRowFillsAvailableWidthWhenFittingAndScrollsWhenMoreTilesAdded() {
+    val fourTileWidth = computePanelQuickTileWidthDp(
+      availableWidthDp = 332f,
+      tileCount = 4,
+      spacingDp = 6f,
+      minTileWidthDp = 68f,
+    )
+    assertEquals(78.5f, fourTileWidth, 0.01f)
+
+    val fiveTileWidth = computePanelQuickTileWidthDp(
+      availableWidthDp = 332f,
+      tileCount = 5,
+      spacingDp = 6f,
+      minTileWidthDp = 68f,
+    )
+    assertEquals(68f, fiveTileWidth, 0.01f)
+    val totalRowWidth = fiveTileWidth * 5 + 6f * 4
+    assertTrue("Expected 5 tiles to exceed 332dp so horizontal scroll activates", totalRowWidth > 332f)
+  }
+
+  @Test
+  fun floatingControlAndKeyboardButtonsStayWithinBoundsAndNeverOverlapByDefault() {
+    val containerW = 800f
+    val containerH = 360f
+    val buttonSize = 42f
+    val margin = 10f
+
+    val (ctrlX, ctrlY) = resolveFloatingIconOffsetPx(
+      containerWidthPx = containerW,
+      containerHeightPx = containerH,
+      buttonSizePx = buttonSize,
+      edgeMarginPx = margin,
+      xFraction = 1f,
+      yFraction = 0.38f,
+    )
+    val (kbX, kbY) = resolveFloatingIconOffsetPx(
+      containerWidthPx = containerW,
+      containerHeightPx = containerH,
+      buttonSizePx = buttonSize,
+      edgeMarginPx = margin,
+      xFraction = 1f,
+      yFraction = 0.58f,
+    )
+    val (clampedLeftX, clampedTopY) = resolveFloatingIconOffsetPx(
+      containerWidthPx = containerW,
+      containerHeightPx = containerH,
+      buttonSizePx = buttonSize,
+      edgeMarginPx = margin,
+      xFraction = -0.5f,
+      yFraction = 1.5f,
+    )
+
+    assertEquals(ctrlX, kbX, 0.01f)
+    assertTrue(ctrlX in (containerW - buttonSize - margin - 0.1f)..(containerW - buttonSize))
+    assertTrue(kbY - ctrlY >= buttonSize)
+    assertTrue(clampedLeftX >= 0f && clampedLeftX < ctrlX)
+    assertTrue(clampedTopY <= containerH - buttonSize && clampedTopY > kbY)
+  }
+
+  @Test
+  fun draggingKeyboardOrControlIntoEachOtherAutoDodgesInOpenSpaceEdgesAndCorners() {
+    val w = 800f
+    val h = 360f
+    val size = 42f
+    val margin = 8f
+    val minGap = 8f
+    val minSep = size + minGap
+
+    fun distance(a: Pair<Float, Float>, b: Pair<Float, Float>): Float =
+      hypot((b.first - a.first).toDouble(), (b.second - a.second).toDouble()).toFloat()
+
+    // 1. Dragging KEYBOARD onto CONTROL in open center pushes CONTROL aside while KEYBOARD stays anchored.
+    val centerDrag = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 0.50f,
+      controlYFraction = 0.50f,
+      keyboardXFraction = 0.51f,
+      keyboardYFraction = 0.50f,
+      keyboardVisible = true,
+      anchorButton = FloatingSessionButton.KEYBOARD,
+    )
+    val expectedKbCenter = centerDrag.bounds.fractionToPx(0.51f, 0.50f)
+    assertEquals(expectedKbCenter.first, centerDrag.keyboardPx.first, 0.01f)
+    assertEquals(expectedKbCenter.second, centerDrag.keyboardPx.second, 0.01f)
+    assertTrue(distance(centerDrag.controlPx, centerDrag.keyboardPx) >= minSep - 0.05f)
+    assertTrue(centerDrag.controlPx.first in centerDrag.bounds.minX..centerDrag.bounds.maxX)
+    assertTrue(centerDrag.controlPx.second in centerDrag.bounds.minY..centerDrag.bounds.maxY)
+
+    // 2. Pushing CONTROL straight right into KEYBOARD parked at right edge slides KEYBOARD along the edge.
+    val rightEdgePush = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 0.97f,
+      controlYFraction = 0.50f,
+      keyboardXFraction = 1.0f,
+      keyboardYFraction = 0.49f,
+      keyboardVisible = true,
+      anchorButton = FloatingSessionButton.CONTROL,
+    )
+    assertTrue(distance(rightEdgePush.controlPx, rightEdgePush.keyboardPx) >= minSep - 0.05f)
+    assertEquals(rightEdgePush.bounds.maxX, rightEdgePush.keyboardPx.first, 0.5f)
+    assertTrue(rightEdgePush.keyboardPx.second in rightEdgePush.bounds.minY..rightEdgePush.bounds.maxY)
+
+    // 3. Pushing KEYBOARD all the way into the top-right corner yields CONTROL along adjacent edge cleanly.
+    val cornerPush = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 1.0f,
+      controlYFraction = 0.0f,
+      keyboardXFraction = 0.99f,
+      keyboardYFraction = 0.01f,
+      keyboardVisible = true,
+      anchorButton = FloatingSessionButton.KEYBOARD,
+    )
+    assertTrue(distance(cornerPush.controlPx, cornerPush.keyboardPx) >= minSep - 0.05f)
+    assertTrue(cornerPush.controlPx.first in cornerPush.bounds.minX..cornerPush.bounds.maxX)
+    assertTrue(cornerPush.controlPx.second in cornerPush.bounds.minY..cornerPush.bounds.maxY)
+
+    // 4. Identical saved coordinates or IME-compressed height still separate cleanly, and view-only leaves CONTROL intact.
+    val identical = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = 150f,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 1.0f,
+      controlYFraction = 0.50f,
+      keyboardXFraction = 1.0f,
+      keyboardYFraction = 0.50f,
+      keyboardVisible = true,
+      anchorButton = FloatingSessionButton.CONTROL,
+    )
+    assertTrue(distance(identical.controlPx, identical.keyboardPx) >= minSep - 0.05f)
+
+    val viewOnlyUntouched = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 0.50f,
+      controlYFraction = 0.50f,
+      keyboardXFraction = 0.50f,
+      keyboardYFraction = 0.50f,
+      keyboardVisible = false,
+      anchorButton = FloatingSessionButton.KEYBOARD,
+    )
+    val expectedUntouchedCtrl = viewOnlyUntouched.bounds.fractionToPx(0.50f, 0.50f)
+    assertEquals(expectedUntouchedCtrl.first, viewOnlyUntouched.controlPx.first, 0.01f)
+    assertEquals(expectedUntouchedCtrl.second, viewOnlyUntouched.controlPx.second, 0.01f)
+  }
+}

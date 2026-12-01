@@ -1,0 +1,221 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <list>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "mf_video_decoder.hpp"
+#include "remote_audio_player.hpp"
+#include "remote_cursor.hpp"
+#include "stream_protocol.hpp"
+#include "stream_renderer.hpp"
+#include "viewer_protocol.hpp"
+
+namespace ldq_viewer {
+
+struct DirectStreamCallbacks {
+  std::function<void(int width, int height, const std::string& codecTag)> onConnected;
+  std::function<void(int width, int height)> onResolutionChanging;
+  std::function<void()> onHostUpdating;
+  std::function<void()> onDisconnected;
+  std::function<void(const std::string& message)> onFatalError;
+  std::function<void(double fps, double rxMbps, const std::string& codecTag, const stream::TunnelMetrics& tm)> onStats;
+};
+
+class DirectStreamHost {
+ public:
+  DirectStreamHost() = default;
+  ~DirectStreamHost();
+
+  DirectStreamHost(const DirectStreamHost&) = delete;
+  DirectStreamHost& operator=(const DirectStreamHost&) = delete;
+
+  bool createAndConnect(
+      HWND hwnd,
+      const ViewerConfig& cfg,
+      DirectStreamCallbacks callbacks,
+      std::string& errOut);
+
+  void reconnect(const std::string& host, int port);
+  void disconnect(bool sendLockIfConfigured = true);
+
+  void updateDisplaySettings(int width, int height, int scalePercent);
+  void updateStreamSettings(
+      int fps,
+      int bitrateMbps,
+      bool preferHevc,
+      bool useVirtualDisplay,
+      bool privacyScreen,
+      bool redirectAudio,
+      bool redirectClipboard,
+      bool lockOnDisconnect,
+      bool blockHostInput);
+  void applyControlStreamConfig(const ControlMessage& msg);
+
+  void onWindowResized(int clientW, int clientH, bool syncDynamicNow = false);
+  void syncWindowResolutionIfDynamic(bool forceResync = false);
+  void setFullscreen(bool fullscreen) { cfg_.fullscreen = fullscreen; }
+  void onPaint();
+  void onFocusChanged(bool focused);
+  void onHookScanCode(uint16_t scanCode, bool extended, bool isDown);
+  bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen);
+
+  void sendCtrlAltDel();
+  void sendWinKeyTap();
+  void requestIdr();
+  bool syncClipboardNow();
+  void releaseAllHeldKeys();
+
+  int currentWidth() const { return streamW_.load(); }
+  int currentHeight() const { return streamH_.load(); }
+  bool isVideoReady() const { return videoInfoReceived_.load(); }
+  std::string currentCodecTag() const;
+
+ private:
+  struct OutboundPacket {
+    uint8_t type = 0;
+    std::vector<uint8_t> payload;
+  };
+
+  struct CachedCursorShape {
+    uint16_t w = 0;
+    uint16_t h = 0;
+    uint16_t hotX = 0;
+    uint16_t hotY = 0;
+    uint64_t uiKey = 0;
+    std::vector<uint8_t> rgba;
+  };
+
+  static constexpr UINT kMsgSyncRemoteCursor = WM_APP + 65;
+
+  bool connectSocket(const std::string& host, int port, std::string& errOut);
+  void stopNetworkThreads(bool sendLockIfConfigured);
+  void startNetworkThreads();
+  void sendThreadLoop();
+  void recvThreadLoop();
+
+  void enqueuePacket(uint8_t type, std::vector<uint8_t> payload);
+  void enqueueMouseMove(uint16_t x, uint16_t y);
+  void enqueueKeyEvent(uint16_t scan, bool isDown, bool extended);
+  std::vector<uint8_t> buildVideoConfigPayload(bool hevcAllowed) const;
+
+  void handleCursorPacket(const stream::CursorPacket& cur);
+  HCURSOR resolveActiveUiCursor(bool panelOpen);
+  void applyCursorIfInsideClient(bool panelOpen);
+  void resetRemoteCursorState();
+  void invalidateUiCursorCacheAndNotify();
+  void handleRemoteClipboardPacket(const uint8_t* data, size_t len);
+  bool syncLocalClipboardToRemote(bool force);
+  bool readLocalClipboardUtf8(std::string& out);
+  bool writeLocalClipboardUtf8(const std::string& utf8);
+  void maybeEmitStatsTick();
+  void computeTargetStreamDimensions(uint32_t& outW, uint32_t& outH) const;
+  void fallbackToH264();
+
+  HWND hwnd_ = nullptr;
+  ViewerConfig cfg_{};
+  DirectStreamCallbacks callbacks_{};
+  bool wsaStarted_ = false;
+  bool clipboardRegistered_ = false;
+  bool hevcSupported_ = false;
+
+  stream::StreamRenderer renderer_;
+  stream::MfVideoDecoder decoder_;
+  stream::RemoteAudioPlayer audioPlayer_;
+
+  std::mutex sockMu_;
+  SOCKET sock_ = INVALID_SOCKET;
+  std::atomic<bool> stopRequested_{false};
+  std::atomic<uint64_t> connGeneration_{0};
+  std::thread recvThread_;
+  std::thread sendThread_;
+
+  std::mutex sendMu_;
+  std::condition_variable sendCv_;
+  std::deque<OutboundPacket> sendQueue_;
+  std::atomic<uint32_t> pendingMovePacked_{0};
+  std::atomic<bool> hasPendingMove_{false};
+
+  std::atomic<uint32_t> streamW_{1920};
+  std::atomic<uint32_t> streamH_{1080};
+  std::atomic<uint32_t> captureW_{1920};
+  std::atomic<uint32_t> captureH_{1080};
+  std::atomic<bool> videoInfoReceived_{false};
+  std::atomic<bool> activeIsHevc_{false};
+  uint32_t lastDynTargetW_ = 0;
+  uint32_t lastDynTargetH_ = 0;
+  bool needIdrAfterConfig_ = true;
+  bool hasLastFedSeq_ = false;
+  uint32_t lastFedSeq_ = 0;
+  bool h264FallbackAttempted_ = false;
+
+  std::mutex statsMu_;
+  stream::TunnelMetrics lastTunnelMetrics_{};
+  std::atomic<uint64_t> rxBytes_{0};
+  std::atomic<uint64_t> decodedFrames_{0};
+  uint64_t lastStatsTickMs_ = 0;
+  uint64_t lastStatsBytes_ = 0;
+  uint64_t lastStatsFrames_ = 0;
+  uint64_t lastIdrReqMs_ = 0;
+
+  std::mutex keyMu_;
+  std::vector<uint32_t> heldKeys_;  // encoded as (scan << 1) | (ext ? 1 : 0)
+
+  std::mutex clipMu_;
+  std::string lastRemoteClipKey_;
+  std::string lastSyncedLocalClipKey_;
+
+  std::mutex cursorMu_;
+  std::unordered_map<uint32_t, CachedCursorShape> cursorCache_;
+  std::list<uint32_t> cursorLru_;
+  CachedCursorShape activeCursor_{};
+  uint64_t activeCursorKey_ = 0;
+  uint64_t activeCursorVersion_ = 0;
+  bool hasActiveCursorShape_ = false;
+  bool cursorVisible_ = true;
+  bool hasCursorUpdate_ = false;
+  int cursorX_ = 0;
+  int cursorY_ = 0;
+  int latestCursorShapeSeq_ = -1;
+  uint32_t pendingMissingHash_ = 0;
+  bool hasLocalMove_ = false;
+  bool awaitingLocalEchoSync_ = false;
+  int lastLocalTargetX_ = 0;
+  int lastLocalTargetY_ = 0;
+  int64_t lastLocalMoveMs_ = 0;
+  int64_t lastFastPosMs_ = 0;
+  int64_t lastRxPacketMs_ = 0;
+  double rxSpikeMs_ = 0.0;
+  int64_t rxSpikeAtMs_ = 0;
+  bool mouseCaptured_ = false;
+  bool pointerInsideCanvas_ = false;
+
+  // UI-thread-only native HCURSOR state (replaces SetCursor(nullptr) + D3D11 software cursor).
+  UiRemoteCursorCache uiCursorCache_;
+  HCURSOR uiActiveHcursor_ = nullptr;
+  HCURSOR uiBlankHcursor_ = nullptr;
+  uint64_t uiSyncedCursorVersion_ = 0;
+  bool uiSyncedCursorBlank_ = false;
+  bool uiClearedSoftwareCursor_ = false;
+  std::atomic<bool> uiNativeCursorFailed_{false};
+};
+
+}  // namespace ldq_viewer

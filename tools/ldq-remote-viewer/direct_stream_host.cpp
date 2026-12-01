@@ -1,0 +1,1465 @@
+#include "direct_stream_host.hpp"
+#include "viewer_log.hpp"
+
+#include <ws2tcpip.h>
+#include <imm.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+namespace ldq_viewer {
+
+namespace {
+
+int64_t steadyMsNow() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+double computeDecayedSpikeMs(double baseMs, int64_t atMs, int64_t nowMs) {
+  if (baseMs <= 0.0 || atMs <= 0) return 0.0;
+  int64_t ageMs = nowMs - atMs;
+  if (ageMs <= 0) return baseMs;
+  if (ageMs >= 4000) return 0.0;
+  return baseMs * (1.0 - static_cast<double>(ageMs) / 4000.0);
+}
+
+int64_t computeCursorHoldMs(double rttMs) {
+  double holdMs = std::clamp(std::max(0.0, rttMs) * 2.0 + 400.0, 1200.0, 3500.0);
+  return static_cast<int64_t>(holdMs);
+}
+
+int64_t computeMinConfirmMs(double rttMs) {
+  double ms = std::clamp(std::max(0.0, rttMs) * 0.9, 25.0, 1200.0);
+  return static_cast<int64_t>(ms);
+}
+
+int64_t computeFastGuardMs(double rttMs) {
+  double ms = std::clamp(std::max(0.0, rttMs) * 1.5, 250.0, 2000.0);
+  return static_cast<int64_t>(ms);
+}
+
+uint16_t extractScanCode(WPARAM vk, LPARAM lp, bool& outExtended) {
+  outExtended = (lp & (1LL << 24)) != 0;
+  uint16_t sc = static_cast<uint16_t>((lp >> 16) & 0xFF);
+  if (sc == 0) {
+    sc = static_cast<uint16_t>(::MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC));
+  }
+  return sc;
+}
+
+}  // namespace
+
+DirectStreamHost::~DirectStreamHost() {
+  disconnect(false);
+  if (wsaStarted_) {
+    ::WSACleanup();
+    wsaStarted_ = false;
+  }
+}
+
+void DirectStreamHost::computeTargetStreamDimensions(uint32_t& outW, uint32_t& outH) const {
+  int monW = 1920;
+  int monH = 1080;
+  int clientW = 0;
+  int clientH = 0;
+  if (hwnd_) {
+    if (cfg_.fullscreen) {
+      HMONITOR hm = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{sizeof(mi)};
+      if (::GetMonitorInfoW(hm, &mi)) {
+        monW = mi.rcMonitor.right - mi.rcMonitor.left;
+        monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+      }
+    } else {
+      RECT rc{};
+      if (::GetClientRect(hwnd_, &rc)) {
+        clientW = rc.right - rc.left;
+        clientH = rc.bottom - rc.top;
+      }
+    }
+  }
+  int fallbackW = 1920;
+  int fallbackH = 1080;
+  stream::resolveWindowFallbackDimensions(cfg_.fullscreen, monW, monH, clientW, clientH, fallbackW, fallbackH);
+  stream::resolveStreamDimensions(cfg_.width, cfg_.height, fallbackW, fallbackH, outW, outH);
+}
+
+std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed) const {
+  uint32_t tw = 1920, th = 1080;
+  computeTargetStreamDimensions(tw, th);
+  const int effBps = stream::effectiveBitrateMbps(cfg_.targetBitrateMbps);
+  const bool wantHevc = hevcAllowed && cfg_.preferHevc && hevcSupported_;
+  return stream::encodeVideoConfig(
+      tw,
+      th,
+      cfg_.streamFps,
+      effBps,
+      wantHevc,
+      cfg_.useVirtualDisplay,
+      cfg_.privacyScreen,
+      true,  // cursor cache
+      cfg_.redirectAudio,
+      cfg_.lockOnDisconnect,
+      cfg_.scalePercent,
+      cfg_.blockHostInput);
+}
+
+bool DirectStreamHost::createAndConnect(
+    HWND hwnd,
+    const ViewerConfig& cfg,
+    DirectStreamCallbacks callbacks,
+    std::string& errOut) {
+  disconnect(false);
+
+  hwnd_ = hwnd;
+  cfg_ = cfg;
+  callbacks_ = std::move(callbacks);
+  h264FallbackAttempted_ = false;
+
+  if (!wsaStarted_) {
+    WSADATA wsa{};
+    if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+      errOut = "初始化网络子系统 WSAStartup 失败";
+      return false;
+    }
+    wsaStarted_ = true;
+  }
+
+  RECT rc{};
+  ::GetClientRect(hwnd_, &rc);
+  uint32_t cw = static_cast<uint32_t>(std::max<LONG>(1, rc.right - rc.left));
+  uint32_t ch = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
+  if (!renderer_.initialize(hwnd_, cw, ch)) {
+    errOut = "初始化 Direct3D11 视频渲染器失败";
+    return false;
+  }
+
+  hevcSupported_ = stream::MfVideoDecoder::isHevcSupported();
+  logViewer("DirectStreamHost: hevcSupported=%d preferHevc=%d", hevcSupported_ ? 1 : 0, cfg_.preferHevc ? 1 : 0);
+
+  if (hwnd_ && !clipboardRegistered_) {
+    clipboardRegistered_ = (::AddClipboardFormatListener(hwnd_) == TRUE);
+  }
+
+  if (!connectSocket(cfg_.host, cfg_.port, errOut)) {
+    if (clipboardRegistered_ && hwnd_) {
+      ::RemoveClipboardFormatListener(hwnd_);
+      clipboardRegistered_ = false;
+    }
+    renderer_.shutdown();
+    return false;
+  }
+
+  startNetworkThreads();
+  return true;
+}
+
+bool DirectStreamHost::connectSocket(const std::string& host, int port, std::string& errOut) {
+  std::string cleanHost = host;
+  if (!cleanHost.empty() && cleanHost.front() == '[' && cleanHost.back() == ']') {
+    cleanHost = cleanHost.substr(1, cleanHost.size() - 2);
+  }
+  if (cleanHost.empty()) {
+    errOut = "目标串流主机地址为空";
+    return false;
+  }
+  int p = (port > 0 && port <= 65535) ? port : 34890;
+  char portBuf[16];
+  std::snprintf(portBuf, sizeof(portBuf), "%d", p);
+
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+  addrinfo* res = nullptr;
+  if (::getaddrinfo(cleanHost.c_str(), portBuf, &hints, &res) != 0 || !res) {
+    errOut = "无法解析串流目标地址: " + cleanHost;
+    return false;
+  }
+
+  SOCKET s = INVALID_SOCKET;
+  for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+    s = ::socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+    if (s == INVALID_SOCKET) continue;
+    int nodelay = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int rcvBuf = 2 * 1024 * 1024;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
+    DWORD timeoutMs = 0;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    if (::connect(s, cur->ai_addr, static_cast<int>(cur->ai_addrlen)) == 0) {
+      break;
+    }
+    ::closesocket(s);
+    s = INVALID_SOCKET;
+  }
+  ::freeaddrinfo(res);
+
+  if (s == INVALID_SOCKET) {
+    errOut = "连接串流失败";
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lk(sockMu_);
+  sock_ = s;
+  return true;
+}
+
+void DirectStreamHost::startNetworkThreads() {
+  stopRequested_.store(false);
+  videoInfoReceived_.store(false);
+  needIdrAfterConfig_ = true;
+  hasLastFedSeq_ = false;
+  lastFedSeq_ = 0;
+  rxBytes_.store(0);
+  decodedFrames_.store(0);
+  {
+    std::lock_guard<std::mutex> lk(statsMu_);
+    lastStatsTickMs_ = steadyMsNow();
+    lastStatsBytes_ = 0;
+    lastStatsFrames_ = 0;
+    lastTunnelMetrics_ = {};
+  }
+
+  // Enqueue initial HELLO (+ optional Windows unlock password) right at start.
+  uint32_t initW = 1920, initH = 1080;
+  computeTargetStreamDimensions(initW, initH);
+  streamW_.store(initW);
+  streamH_.store(initH);
+  lastDynTargetW_ = (cfg_.width == 0 && cfg_.height == 0) ? initW : 0;
+  lastDynTargetH_ = (cfg_.width == 0 && cfg_.height == 0) ? initH : 0;
+  enqueuePacket(stream::MSG_HELLO, buildVideoConfigPayload(true));
+  if (cfg_.autoUnlockWindows && !cfg_.unlockPassword.empty()) {
+    auto pw = stream::encodeUnlockPayload(cfg_.unlockPassword);
+    if (!pw.empty()) {
+      enqueuePacket(stream::MSG_UNLOCK_SESSION, std::move(pw));
+    }
+  }
+
+  sendThread_ = std::thread([this]() { sendThreadLoop(); });
+  recvThread_ = std::thread([this]() { recvThreadLoop(); });
+}
+
+void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
+  if (sendLockIfConfigured && cfg_.lockOnDisconnect && videoInfoReceived_.load()) {
+    SOCKET s = INVALID_SOCKET;
+    {
+      std::lock_guard<std::mutex> lk(sockMu_);
+      s = sock_;
+    }
+    if (s != INVALID_SOCKET) {
+      const uint8_t act = stream::SPECIAL_DISCONNECT_LOCK;
+      stream::sendFramedPacket(s, stream::MSG_SPECIAL_ACTION, &act, 1);
+      ::Sleep(50);
+    }
+  }
+
+  stopRequested_.store(true);
+  sendCv_.notify_all();
+  {
+    std::lock_guard<std::mutex> lk(sockMu_);
+    if (sock_ != INVALID_SOCKET) {
+      ::shutdown(sock_, SD_BOTH);
+      ::closesocket(sock_);
+      sock_ = INVALID_SOCKET;
+    }
+  }
+
+  if (recvThread_.joinable() && recvThread_.get_id() != std::this_thread::get_id()) {
+    recvThread_.join();
+  }
+  if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) {
+    sendThread_.join();
+  }
+
+  std::lock_guard<std::mutex> lk(sendMu_);
+  sendQueue_.clear();
+  hasPendingMove_.store(false);
+}
+
+void DirectStreamHost::reconnect(const std::string& host, int port) {
+  ++connGeneration_;
+  releaseAllHeldKeys();
+  stopNetworkThreads(false);
+  videoInfoReceived_.store(false);
+  lastDynTargetW_ = 0;
+  lastDynTargetH_ = 0;
+  resetRemoteCursorState();
+  audioPlayer_.reset();
+  decoder_.shutdown();
+  cfg_.host = host;
+  cfg_.port = port;
+  std::string err;
+  if (!connectSocket(cfg_.host, cfg_.port, err)) {
+    if (callbacks_.onDisconnected) callbacks_.onDisconnected();
+    return;
+  }
+  startNetworkThreads();
+}
+
+void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
+  ++connGeneration_;
+  releaseAllHeldKeys();
+  if (mouseCaptured_) {
+    ::ReleaseCapture();
+    mouseCaptured_ = false;
+  }
+  if (clipboardRegistered_ && hwnd_) {
+    ::RemoveClipboardFormatListener(hwnd_);
+    clipboardRegistered_ = false;
+  }
+  stopNetworkThreads(sendLockIfConfigured);
+  videoInfoReceived_.store(false);
+  lastDynTargetW_ = 0;
+  lastDynTargetH_ = 0;
+  resetRemoteCursorState();
+  audioPlayer_.reset();
+  decoder_.shutdown();
+  renderer_.shutdown();
+}
+
+void DirectStreamHost::enqueuePacket(uint8_t type, std::vector<uint8_t> payload) {
+  if (stopRequested_.load()) return;
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (sendQueue_.size() >= 256) {
+      sendQueue_.pop_front();
+    }
+    sendQueue_.push_back(OutboundPacket{type, std::move(payload)});
+  }
+  sendCv_.notify_one();
+}
+
+void DirectStreamHost::enqueueMouseMove(uint16_t x, uint16_t y) {
+  pendingMovePacked_.store(stream::packMoveCoords(x, y));
+  hasPendingMove_.store(true);
+  sendCv_.notify_one();
+}
+
+void DirectStreamHost::enqueueKeyEvent(uint16_t scan, bool isDown, bool extended) {
+  if (scan == 0) return;
+  const uint32_t keyTag = (static_cast<uint32_t>(scan) << 1) | (extended ? 1U : 0U);
+  {
+    std::lock_guard<std::mutex> lk(keyMu_);
+    if (isDown) {
+      if (std::find(heldKeys_.begin(), heldKeys_.end(), keyTag) == heldKeys_.end()) {
+        heldKeys_.push_back(keyTag);
+      }
+    } else {
+      heldKeys_.erase(std::remove(heldKeys_.begin(), heldKeys_.end(), keyTag), heldKeys_.end());
+    }
+  }
+  enqueuePacket(stream::MSG_KEY_EVENT, stream::encodeKeyEvent(scan, isDown, extended));
+}
+
+void DirectStreamHost::releaseAllHeldKeys() {
+  std::vector<uint32_t> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(keyMu_);
+    snapshot.swap(heldKeys_);
+  }
+  for (uint32_t tag : snapshot) {
+    uint16_t scan = static_cast<uint16_t>(tag >> 1);
+    bool ext = (tag & 1U) != 0;
+    enqueuePacket(stream::MSG_KEY_EVENT, stream::encodeKeyEvent(scan, false, ext));
+  }
+}
+
+void DirectStreamHost::sendThreadLoop() {
+  for (;;) {
+    OutboundPacket pkt;
+    bool hasMove = false;
+    uint32_t packedMove = 0;
+
+    {
+      std::unique_lock<std::mutex> lk(sendMu_);
+      sendCv_.wait(lk, [&]() {
+        return stopRequested_.load() || hasPendingMove_.load() || !sendQueue_.empty();
+      });
+      if (stopRequested_.load()) break;
+      if (hasPendingMove_.exchange(false)) {
+        packedMove = pendingMovePacked_.load();
+        hasMove = true;
+      } else if (!sendQueue_.empty()) {
+        pkt = std::move(sendQueue_.front());
+        sendQueue_.pop_front();
+      } else {
+        continue;
+      }
+    }
+
+    SOCKET s = INVALID_SOCKET;
+    {
+      std::lock_guard<std::mutex> lk(sockMu_);
+      s = sock_;
+    }
+    if (s == INVALID_SOCKET) break;
+
+    if (hasMove) {
+      auto mv = stream::encodeMouseMove(stream::unpackMoveX(packedMove), stream::unpackMoveY(packedMove));
+      if (!stream::sendFramedPacket(s, stream::MSG_MOUSE_MOVE, mv.data(), mv.size())) {
+        break;
+      }
+    } else {
+      if (!stream::sendFramedPacket(s, pkt.type, pkt.payload.data(), pkt.payload.size())) {
+        break;
+      }
+    }
+  }
+}
+
+void DirectStreamHost::fallbackToH264() {
+  if (h264FallbackAttempted_) return;
+  h264FallbackAttempted_ = true;
+  cfg_.preferHevc = false;
+  needIdrAfterConfig_ = true;
+  hasLastFedSeq_ = false;
+  lastFedSeq_ = 0;
+  logViewer("DirectStreamHost: falling back from HEVC to H.264");
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(false));
+}
+
+void DirectStreamHost::recvThreadLoop() {
+  const uint64_t myGen = connGeneration_.load();
+  HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+  SOCKET s = INVALID_SOCKET;
+  {
+    std::lock_guard<std::mutex> lk(sockMu_);
+    s = sock_;
+  }
+
+  uint8_t msgType = 0;
+  std::vector<uint8_t> body;
+  std::vector<stream::DecodedVideoFrame> decodedBatch;
+  bool everGotVideoInfo = false;
+  bool hostUpdatingSeen = false;
+  const int64_t handshakeStartMs = steadyMsNow();
+
+  while (!stopRequested_.load() && s != INVALID_SOCKET) {
+    fd_set rfds{};
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{0, 500000};
+    int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+    if (sel < 0) {
+      break;
+    }
+    if (sel == 0) {
+      if (!everGotVideoInfo && (steadyMsNow() - handshakeStartMs) >= 12000) {
+        logViewer("DirectStreamHost: initial handshake timed out waiting for MSG_VIDEO_INFO");
+        break;
+      }
+      maybeEmitStatsTick();
+      continue;
+    }
+
+    if (!stream::recvFramedPacket(s, msgType, body)) {
+      break;
+    }
+    rxBytes_.fetch_add(5ULL + body.size(), std::memory_order_relaxed);
+    if (everGotVideoInfo) {
+      const int64_t pktNowMs = steadyMsNow();
+      std::lock_guard<std::mutex> lk(cursorMu_);
+      if (lastRxPacketMs_ > 0) {
+        const int64_t gapMs = pktNowMs - lastRxPacketMs_;
+        if (gapMs >= 260) {
+          const double curDecayed = computeDecayedSpikeMs(rxSpikeMs_, rxSpikeAtMs_, pktNowMs);
+          rxSpikeMs_ = std::max(curDecayed, static_cast<double>(std::min<int64_t>(gapMs, 2500)));
+          rxSpikeAtMs_ = pktNowMs;
+        }
+      }
+      lastRxPacketMs_ = pktNowMs;
+    }
+
+    switch (msgType) {
+      case stream::MSG_VIDEO_INFO: {
+        stream::VideoInfo info{};
+        if (!stream::parseVideoInfo(body.data(), body.size(), info)) break;
+
+        logViewer("DirectStreamHost: recv MSG_VIDEO_INFO cap=%ux%u stream=%ux%u fps=%u codec=%s",
+                  info.captureWidth, info.captureHeight, info.streamWidth, info.streamHeight,
+                  info.fps, info.isHevc ? "HEVC" : "H264");
+
+        const bool firstInfo = !everGotVideoInfo;
+        everGotVideoInfo = true;
+        videoInfoReceived_.store(true);
+        streamW_.store(info.streamWidth);
+        streamH_.store(info.streamHeight);
+        captureW_.store(info.captureWidth);
+        captureH_.store(info.captureHeight);
+        activeIsHevc_.store(info.isHevc);
+        needIdrAfterConfig_ = true;
+        hasLastFedSeq_ = false;
+        lastFedSeq_ = 0;
+
+        if (!decoder_.init(renderer_.device(), renderer_.dxgiManager(), info.streamWidth, info.streamHeight, info.isHevc)) {
+          if (info.isHevc && !h264FallbackAttempted_) {
+            fallbackToH264();
+            break;
+          }
+        }
+
+        if (callbacks_.onConnected) {
+          callbacks_.onConnected(static_cast<int>(info.streamWidth),
+                                 static_cast<int>(info.streamHeight),
+                                 info.isHevc ? "HEVC" : "H.264");
+        }
+        if (firstInfo && cfg_.redirectClipboard) {
+          std::string initClip;
+          if (readLocalClipboardUtf8(initClip) && !initClip.empty()) {
+            std::string key = stream::normalizeClipboardLf(initClip);
+            {
+              std::lock_guard<std::mutex> lk(clipMu_);
+              lastSyncedLocalClipKey_ = key;
+            }
+          }
+        }
+        break;
+      }
+
+      case stream::MSG_VIDEO_FRAME: {
+        stream::VideoFrameView vf{};
+        if (!stream::parseVideoFrame(body.data(), body.size(), vf)) break;
+        if (!decoder_.isInitialized()) {
+          if (!decoder_.init(renderer_.device(), renderer_.dxgiManager(),
+                             streamW_.load(), streamH_.load(), vf.isHevc)) {
+            if (vf.isHevc && !h264FallbackAttempted_) {
+              fallbackToH264();
+            }
+            break;
+          }
+        }
+        if (vf.isIdr) {
+          needIdrAfterConfig_ = false;
+          hasLastFedSeq_ = true;
+          lastFedSeq_ = vf.seq;
+        } else if (needIdrAfterConfig_) {
+          int64_t nowMs = steadyMsNow();
+          if (nowMs - static_cast<int64_t>(lastIdrReqMs_) >= 450) {
+            lastIdrReqMs_ = static_cast<uint64_t>(nowMs);
+            enqueuePacket(stream::MSG_REQUEST_IDR, {});
+          }
+          break;
+        } else if (hasLastFedSeq_ && vf.seq != static_cast<uint32_t>(lastFedSeq_ + 1U)) {
+          logViewer("DirectStreamHost: frame seq gap (expected=%u got=%u), requesting IDR",
+                    static_cast<unsigned>(lastFedSeq_ + 1U),
+                    static_cast<unsigned>(vf.seq));
+          needIdrAfterConfig_ = true;
+          int64_t nowMs = steadyMsNow();
+          if (nowMs - static_cast<int64_t>(lastIdrReqMs_) >= 280) {
+            lastIdrReqMs_ = static_cast<uint64_t>(nowMs);
+            enqueuePacket(stream::MSG_REQUEST_IDR, {});
+          }
+          break;
+        } else {
+          hasLastFedSeq_ = true;
+          lastFedSeq_ = vf.seq;
+        }
+        if (!decoder_.decodeFrame(vf.bitstream, vf.bitstreamLen, vf.ptsUs, vf.isIdr, decodedBatch)) {
+          if (vf.isHevc && !h264FallbackAttempted_) {
+            fallbackToH264();
+            break;
+          }
+          needIdrAfterConfig_ = true;
+          hasLastFedSeq_ = false;
+          enqueuePacket(stream::MSG_REQUEST_IDR, {});
+          break;
+        }
+        if (!decodedBatch.empty()) {
+          const uint64_t totalDec = decodedFrames_.fetch_add(decodedBatch.size(), std::memory_order_relaxed) + decodedBatch.size();
+          const auto& latest = decodedBatch.back();
+          bool rendered = renderer_.presentFrame(latest, streamW_.load(), streamH_.load(), captureW_.load(), captureH_.load());
+          if (totalDec <= 3) {
+            logViewer("DirectStreamHost: decoded frame #%llu (%ux%u gpu=%d) present=%d",
+                      static_cast<unsigned long long>(totalDec),
+                      latest.visibleWidth, latest.visibleHeight,
+                      latest.gpuTex ? 1 : 0, rendered ? 1 : 0);
+          }
+        }
+        break;
+      }
+
+      case stream::MSG_CURSOR_STATE: {
+        stream::CursorPacket cur{};
+        if (stream::parseCursorState(body.data(), body.size(), cur)) {
+          handleCursorPacket(cur);
+        }
+        break;
+      }
+
+      case stream::MSG_AUDIO_INFO: {
+        stream::AudioInfo ainfo{};
+        if (stream::parseAudioInfo(body.data(), body.size(), ainfo)) {
+          audioPlayer_.setMuted(!cfg_.redirectAudio);
+          if (cfg_.redirectAudio) {
+            audioPlayer_.configure(ainfo);
+          }
+        }
+        break;
+      }
+
+      case stream::MSG_AUDIO_FRAME: {
+        if (!cfg_.redirectAudio) break;
+        stream::AudioFramePacket aframe{};
+        if (stream::parseAudioFrame(body.data(), body.size(), aframe)) {
+          audioPlayer_.enqueue(std::move(aframe));
+        }
+        break;
+      }
+
+      case stream::MSG_CLIPBOARD_TEXT: {
+        if (cfg_.redirectClipboard && !body.empty()) {
+          handleRemoteClipboardPacket(body.data(), body.size());
+        }
+        break;
+      }
+
+      case stream::MSG_TUNNEL_METRICS: {
+        stream::TunnelMetrics tm{};
+        if (stream::parseTunnelMetrics(body.data(), body.size(), tm)) {
+          std::lock_guard<std::mutex> lk(statsMu_);
+          if (tm.hostRetransTotal < 0 && lastTunnelMetrics_.hostRetransTotal >= 0) {
+            tm.hostRetransTotal = lastTunnelMetrics_.hostRetransTotal;
+          }
+          lastTunnelMetrics_ = tm;
+        }
+        break;
+      }
+
+      case stream::MSG_HOST_UPDATING: {
+        if (!hostUpdatingSeen) {
+          hostUpdatingSeen = true;
+          logViewer("DirectStreamHost: recv MSG_HOST_UPDATING");
+          if (callbacks_.onHostUpdating) {
+            callbacks_.onHostUpdating();
+          }
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+
+    maybeEmitStatsTick();
+  }
+
+  // Also check if recv failed on SO_RCVTIMEO (WSAETIMEDOUT) after videoInfoReceived_ — in Windows a blocking recv timeout closes or returns -1 and marks socket! Wait: if SO_RCVTIMEO triggers on idle static desktop with zero frames/cursor/stats!
+  // WAIT: Windows Winsock marks nothing bad on SO_RCVTIMEO unless we break! Handle WSAETIMEDOUT cleanly above!
+  if (SUCCEEDED(coHr)) {
+    ::CoUninitialize();
+  }
+
+  if (!stopRequested_.load() && myGen == connGeneration_.load()) {
+    if (hostUpdatingSeen) {
+      if (callbacks_.onHostUpdating) {
+        callbacks_.onHostUpdating();
+      }
+      return;
+    }
+    if (!everGotVideoInfo) {
+      if (callbacks_.onFatalError) {
+        callbacks_.onFatalError("视频编码器响应超时");
+      }
+    } else {
+      if (callbacks_.onDisconnected) {
+        callbacks_.onDisconnected();
+      }
+    }
+  }
+}
+
+void DirectStreamHost::maybeEmitStatsTick() {
+  int64_t nowMs = steadyMsNow();
+  uint64_t dtMs = 0;
+  uint64_t curBytes = rxBytes_.load(std::memory_order_relaxed);
+  uint64_t curFrames = decodedFrames_.load(std::memory_order_relaxed);
+  uint64_t dBytes = 0;
+  uint64_t dFrames = 0;
+  stream::TunnelMetrics tm{};
+  {
+    std::lock_guard<std::mutex> lk(statsMu_);
+    if (lastStatsTickMs_ == 0 || static_cast<uint64_t>(nowMs) <= lastStatsTickMs_) return;
+    dtMs = static_cast<uint64_t>(nowMs) - lastStatsTickMs_;
+    if (dtMs < 1000) return;
+    dBytes = curBytes - lastStatsBytes_;
+    dFrames = curFrames - lastStatsFrames_;
+    lastStatsTickMs_ = static_cast<uint64_t>(nowMs);
+    lastStatsBytes_ = curBytes;
+    lastStatsFrames_ = curFrames;
+    tm = lastTunnelMetrics_;
+  }
+  double dtSec = static_cast<double>(dtMs) / 1000.0;
+  double fps = static_cast<double>(dFrames) / dtSec;
+  double mbps = (static_cast<double>(dBytes) * 8.0 / dtSec) / 1000000.0;
+  if (callbacks_.onStats) {
+    callbacks_.onStats(fps, mbps, currentCodecTag(), tm);
+  }
+}
+
+void DirectStreamHost::resetRemoteCursorState() {
+  {
+    std::lock_guard<std::mutex> lk(cursorMu_);
+    cursorCache_.clear();
+    cursorLru_.clear();
+    activeCursor_ = {};
+    activeCursorKey_ = 0;
+    activeCursorVersion_ = 0;
+    hasActiveCursorShape_ = false;
+    cursorVisible_ = true;
+    hasCursorUpdate_ = false;
+    cursorX_ = 0;
+    cursorY_ = 0;
+    latestCursorShapeSeq_ = -1;
+    pendingMissingHash_ = 0;
+    hasLocalMove_ = false;
+    awaitingLocalEchoSync_ = false;
+    lastLocalTargetX_ = 0;
+    lastLocalTargetY_ = 0;
+    lastLocalMoveMs_ = 0;
+    lastFastPosMs_ = 0;
+    lastRxPacketMs_ = 0;
+    rxSpikeMs_ = 0.0;
+    rxSpikeAtMs_ = 0;
+  }
+  const DWORD wndTid = (hwnd_ && ::IsWindow(hwnd_)) ? ::GetWindowThreadProcessId(hwnd_, nullptr) : 0;
+  if (wndTid == 0 || ::GetCurrentThreadId() == wndTid) {
+    uiCursorCache_.clear();
+    if (uiBlankHcursor_) {
+      ::DestroyIcon(uiBlankHcursor_);
+      uiBlankHcursor_ = nullptr;
+    }
+    uiActiveHcursor_ = nullptr;
+    uiSyncedCursorVersion_ = 0;
+    uiSyncedCursorBlank_ = false;
+    uiClearedSoftwareCursor_ = false;
+  }
+  uiNativeCursorFailed_.store(false);
+}
+
+void DirectStreamHost::invalidateUiCursorCacheAndNotify() {
+  uiNativeCursorFailed_.store(false);
+  if (hwnd_) {
+    ::PostMessageW(hwnd_, kMsgSyncRemoteCursor, 1, 0);
+  }
+}
+
+HCURSOR DirectStreamHost::resolveActiveUiCursor(bool panelOpen) {
+  if (!videoInfoReceived_.load() || panelOpen || uiNativeCursorFailed_.load()) {
+    return nullptr;
+  }
+
+  CachedCursorShape shapeCopy;
+  uint64_t shapeKey = 0;
+  uint64_t shapeVer = 0;
+  bool hasShape = false;
+  bool visible = true;
+  int64_t sinceLocalMove = 999999;
+  {
+    std::lock_guard<std::mutex> lk(cursorMu_);
+    hasShape = hasActiveCursorShape_ && !activeCursor_.rgba.empty() && activeCursor_.w > 0 && activeCursor_.h > 0;
+    visible = cursorVisible_;
+    sinceLocalMove = steadyMsNow() - lastLocalMoveMs_;
+    if (hasShape) {
+      shapeKey = activeCursorKey_;
+      shapeVer = activeCursorVersion_;
+      if (shapeVer != uiSyncedCursorVersion_ || !uiActiveHcursor_) {
+        shapeCopy = activeCursor_;
+      }
+    }
+  }
+
+  if (!hasShape) {
+    return nullptr;
+  }
+
+  const bool effectiveVisible = visible || (sinceLocalMove >= 0 && sinceLocalMove < 180);
+  if (!effectiveVisible) {
+    if (!uiBlankHcursor_) {
+      uiBlankHcursor_ = createTransparentBlankCursor();
+    }
+    if (uiBlankHcursor_) {
+      uiSyncedCursorBlank_ = true;
+      if (!uiClearedSoftwareCursor_) {
+        renderer_.updateCursorShape(nullptr, 0, 0);
+        uiClearedSoftwareCursor_ = true;
+      }
+      return uiBlankHcursor_;
+    }
+    uiNativeCursorFailed_.store(true);
+    return nullptr;
+  }
+  uiSyncedCursorBlank_ = false;
+
+  if (shapeVer != uiSyncedCursorVersion_ || !uiActiveHcursor_) {
+    const UINT localDpi = queryWindowDpiOrDefault(hwnd_);
+    const int localSmCursor = queryLocalCursorMetricForWindow(hwnd_);
+    const uint32_t remoteScale = (cfg_.scalePercent > 0) ? static_cast<uint32_t>(cfg_.scalePercent) : 0U;
+    HCURSOR hc = uiCursorCache_.getOrCreate(
+        shapeKey,
+        shapeCopy.rgba.data(),
+        shapeCopy.w,
+        shapeCopy.h,
+        shapeCopy.hotX,
+        shapeCopy.hotY,
+        remoteScale,
+        localDpi,
+        localSmCursor);
+    if (hc) {
+      uiActiveHcursor_ = hc;
+      uiSyncedCursorVersion_ = shapeVer;
+    } else {
+      uiActiveHcursor_ = nullptr;
+      uiSyncedCursorVersion_ = 0;
+      uiNativeCursorFailed_.store(true);
+      if (!shapeCopy.rgba.empty()) {
+        uiClearedSoftwareCursor_ = false;
+        renderer_.updateCursorShape(shapeCopy.rgba.data(), shapeCopy.w, shapeCopy.h);
+      }
+      return nullptr;
+    }
+  }
+
+  if (uiActiveHcursor_ && !uiClearedSoftwareCursor_) {
+    renderer_.updateCursorShape(nullptr, 0, 0);
+    uiClearedSoftwareCursor_ = true;
+  }
+  return uiActiveHcursor_;
+}
+
+void DirectStreamHost::applyCursorIfInsideClient(bool panelOpen) {
+  if (!hwnd_ || panelOpen) return;
+  POINT pt{};
+  if (!::GetCursorPos(&pt)) return;
+  const bool captured = (::GetCapture() == hwnd_);
+  const HWND under = ::WindowFromPoint(pt);
+  const LRESULT hit = ::SendMessageW(hwnd_, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+  if (captured || (under == hwnd_ && hit == HTCLIENT)) {
+    if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
+      ::SetCursor(hc);
+    }
+  }
+}
+
+void DirectStreamHost::handleCursorPacket(const stream::CursorPacket& cur) {
+  const int64_t nowMs = steadyMsNow();
+  double tunnelRttMs = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(statsMu_);
+    tunnelRttMs = static_cast<double>(lastTunnelMetrics_.rttMs);
+  }
+  bool shapeChangedForRenderer = false;
+  bool uiCursorDirty = false;
+  CachedCursorShape shapeToApply{};
+  int outX = 0, outY = 0, outHotX = 0, outHotY = 0;
+  bool outVisible = true;
+
+  {
+    std::lock_guard<std::mutex> lk(cursorMu_);
+    if (stream::shouldIgnoreIdleOriginCursor(cur, hasCursorUpdate_, hasActiveCursorShape_, cursorX_, cursorY_)) {
+      return;
+    }
+
+    const bool hadPrevActive = hasActiveCursorShape_;
+    const bool prevVisible = cursorVisible_;
+    cursorVisible_ = cur.visible;
+    hasCursorUpdate_ = true;
+
+    const double effRttMs = std::max(tunnelRttMs, computeDecayedSpikeMs(rxSpikeMs_, rxSpikeAtMs_, nowMs));
+    const int64_t holdMs = computeCursorHoldMs(effRttMs);
+    const int64_t minConfirmMs = computeMinConfirmMs(effRttMs);
+    const int64_t fastGuardMs = computeFastGuardMs(effRttMs);
+
+    const bool isFastPos = !cur.hasShape;
+    const bool fastRecentlyActive = (nowMs - lastFastPosMs_) < fastGuardMs;
+    if (cur.hasPosition) {
+      if (isFastPos) {
+        lastFastPosMs_ = nowMs;
+      }
+      bool applyPos = false;
+      if (!hasLocalMove_) {
+        applyPos = true;
+      } else if (awaitingLocalEchoSync_) {
+        const int64_t elapsedMs = std::max<int64_t>(0, nowMs - lastLocalMoveMs_);
+        const bool converged =
+            std::abs(static_cast<int>(cur.x) - lastLocalTargetX_) <= 4 &&
+            std::abs(static_cast<int>(cur.y) - lastLocalTargetY_) <= 4;
+        if (converged && elapsedMs >= minConfirmMs) {
+          awaitingLocalEchoSync_ = false;
+        } else if (elapsedMs >= holdMs) {
+          awaitingLocalEchoSync_ = false;
+          applyPos = isFastPos || !fastRecentlyActive;
+        }
+      } else {
+        applyPos = isFastPos || !fastRecentlyActive;
+      }
+      if (applyPos) {
+        cursorX_ = cur.x;
+        cursorY_ = cur.y;
+      }
+    }
+
+    if (cur.hasShape || cur.shapeRef) {
+      const bool cachedProto = cur.shapeRef || cur.cacheStore;
+      if (cur.hasShape && cur.cacheStore && cur.shapeHash != 0 && cur.rgba && cur.rgbaLen > 0) {
+        CachedCursorShape entry{};
+        entry.w = cur.shapeWidth;
+        entry.h = cur.shapeHeight;
+        entry.hotX = cur.hotX;
+        entry.hotY = cur.hotY;
+        entry.rgba.assign(cur.rgba, cur.rgba + cur.rgbaLen);
+        entry.uiKey = computeCursorRgbaCacheKey(entry.rgba, entry.w, entry.h, entry.hotX, entry.hotY);
+        if (cursorCache_.find(cur.shapeHash) == cursorCache_.end() && cursorLru_.size() >= 32) {
+          uint32_t evictKey = cursorLru_.back();
+          cursorLru_.pop_back();
+          cursorCache_.erase(evictKey);
+        } else {
+          cursorLru_.remove(cur.shapeHash);
+        }
+        cursorLru_.push_front(cur.shapeHash);
+        cursorCache_[cur.shapeHash] = std::move(entry);
+      }
+
+      if (!cachedProto) {
+        if (cur.hasShape && cur.rgba && cur.rgbaLen > 0) {
+          activeCursor_.w = cur.shapeWidth;
+          activeCursor_.h = cur.shapeHeight;
+          activeCursor_.hotX = cur.hotX;
+          activeCursor_.hotY = cur.hotY;
+          activeCursor_.rgba.assign(cur.rgba, cur.rgba + cur.rgbaLen);
+          activeCursor_.uiKey = computeCursorRgbaCacheKey(
+              activeCursor_.rgba, activeCursor_.w, activeCursor_.h, activeCursor_.hotX, activeCursor_.hotY);
+          activeCursorKey_ = activeCursor_.uiKey;
+          ++activeCursorVersion_;
+          hasActiveCursorShape_ = true;
+          shapeChangedForRenderer = true;
+          shapeToApply = activeCursor_;
+        }
+      } else {
+        const bool seqNewer = latestCursorShapeSeq_ < 0 || stream::seqDiffU8(cur.shapeSeq, latestCursorShapeSeq_) > 0;
+        if (seqNewer) {
+          latestCursorShapeSeq_ = cur.shapeSeq;
+          if (cur.hasShape && cur.rgba && cur.rgbaLen > 0) {
+            activeCursor_.w = cur.shapeWidth;
+            activeCursor_.h = cur.shapeHeight;
+            activeCursor_.hotX = cur.hotX;
+            activeCursor_.hotY = cur.hotY;
+            activeCursor_.rgba.assign(cur.rgba, cur.rgba + cur.rgbaLen);
+            activeCursor_.uiKey = computeCursorRgbaCacheKey(
+                activeCursor_.rgba, activeCursor_.w, activeCursor_.h, activeCursor_.hotX, activeCursor_.hotY);
+            activeCursorKey_ = activeCursor_.uiKey;
+            ++activeCursorVersion_;
+            hasActiveCursorShape_ = true;
+            pendingMissingHash_ = 0;
+            shapeChangedForRenderer = true;
+            shapeToApply = activeCursor_;
+          } else if (cur.shapeRef && cur.shapeHash != 0) {
+            auto it = cursorCache_.find(cur.shapeHash);
+            if (it != cursorCache_.end()) {
+              activeCursor_ = it->second;
+              if (activeCursor_.uiKey == 0) {
+                activeCursor_.uiKey = computeCursorRgbaCacheKey(
+                    activeCursor_.rgba, activeCursor_.w, activeCursor_.h, activeCursor_.hotX, activeCursor_.hotY);
+              }
+              activeCursorKey_ = activeCursor_.uiKey;
+              ++activeCursorVersion_;
+              hasActiveCursorShape_ = true;
+              pendingMissingHash_ = 0;
+              shapeChangedForRenderer = true;
+              shapeToApply = activeCursor_;
+            } else {
+              pendingMissingHash_ = cur.shapeHash;
+            }
+          }
+        } else if (cur.hasShape && cur.rgba && pendingMissingHash_ != 0 && cur.shapeHash == pendingMissingHash_) {
+          activeCursor_.w = cur.shapeWidth;
+          activeCursor_.h = cur.shapeHeight;
+          activeCursor_.hotX = cur.hotX;
+          activeCursor_.hotY = cur.hotY;
+          activeCursor_.rgba.assign(cur.rgba, cur.rgba + cur.rgbaLen);
+          activeCursor_.uiKey = computeCursorRgbaCacheKey(
+              activeCursor_.rgba, activeCursor_.w, activeCursor_.h, activeCursor_.hotX, activeCursor_.hotY);
+          activeCursorKey_ = activeCursor_.uiKey;
+          ++activeCursorVersion_;
+          hasActiveCursorShape_ = true;
+          pendingMissingHash_ = 0;
+          shapeChangedForRenderer = true;
+          shapeToApply = activeCursor_;
+        }
+      }
+    }
+
+    uiCursorDirty = shapeChangedForRenderer || (prevVisible != cursorVisible_) || (hasActiveCursorShape_ && !hadPrevActive);
+    outX = cursorX_;
+    outY = cursorY_;
+    outHotX = activeCursor_.hotX;
+    outHotY = activeCursor_.hotY;
+    outVisible = cursorVisible_;
+  }
+
+  if (!uiNativeCursorFailed_.load()) {
+    if (uiCursorDirty && hwnd_) {
+      ::PostMessageW(hwnd_, kMsgSyncRemoteCursor, 0, 0);
+    }
+    return;
+  }
+
+  if (shapeChangedForRenderer) {
+    renderer_.updateCursorShape(shapeToApply.rgba.data(), shapeToApply.w, shapeToApply.h);
+  }
+  renderer_.setCursorState(outX, outY, outHotX, outHotY, outVisible,
+                           streamW_.load(), streamH_.load(), captureW_.load(), captureH_.load());
+  renderer_.presentCursorOrRepaint();
+}
+
+void DirectStreamHost::updateDisplaySettings(int width, int height, int scalePercent) {
+  const bool scaleChanged = (cfg_.scalePercent != scalePercent);
+  cfg_.width = width;
+  cfg_.height = height;
+  if (width == 0 && height == 0) {
+    cfg_.dynamicResolution = true;
+  }
+  cfg_.scalePercent = scalePercent;
+  if (scaleChanged) {
+    invalidateUiCursorCacheAndNotify();
+  }
+  uint32_t tw = 1920, th = 1080;
+  computeTargetStreamDimensions(tw, th);
+  if (cfg_.width == 0 && cfg_.height == 0) {
+    lastDynTargetW_ = tw;
+    lastDynTargetH_ = th;
+  } else {
+    lastDynTargetW_ = 0;
+    lastDynTargetH_ = 0;
+  }
+  const bool resChanged =
+      (tw != streamW_.load() || th != streamH_.load() || tw != captureW_.load() || th != captureH_.load());
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+  if (resChanged && videoInfoReceived_.load() && callbacks_.onResolutionChanging) {
+    callbacks_.onResolutionChanging(static_cast<int>(tw), static_cast<int>(th));
+  }
+}
+
+void DirectStreamHost::updateStreamSettings(
+    int fps,
+    int bitrateMbps,
+    bool preferHevc,
+    bool useVirtualDisplay,
+    bool privacyScreen,
+    bool redirectAudio,
+    bool redirectClipboard,
+    bool lockOnDisconnect,
+    bool blockHostInput) {
+  cfg_.streamFps = std::clamp(fps, 15, 120);
+  cfg_.targetBitrateMbps = std::clamp(bitrateMbps, 0, 100);
+  cfg_.preferHevc = preferHevc;
+  cfg_.useVirtualDisplay = useVirtualDisplay;
+  cfg_.privacyScreen = useVirtualDisplay && privacyScreen;
+  cfg_.redirectAudio = redirectAudio;
+  cfg_.redirectClipboard = redirectClipboard;
+  cfg_.lockOnDisconnect = lockOnDisconnect;
+  cfg_.blockHostInput = blockHostInput;
+  audioPlayer_.setMuted(!cfg_.redirectAudio);
+  if (!cfg_.redirectAudio) {
+    audioPlayer_.reset();
+  }
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+}
+
+void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
+  if (msg.width >= 0 && msg.height >= 0) {
+    cfg_.width = msg.width;
+    cfg_.height = msg.height;
+    if (cfg_.width == 0 && cfg_.height == 0) {
+      cfg_.dynamicResolution = true;
+      uint32_t tw = 1920, th = 1080;
+      computeTargetStreamDimensions(tw, th);
+      lastDynTargetW_ = tw;
+      lastDynTargetH_ = th;
+    } else {
+      lastDynTargetW_ = 0;
+      lastDynTargetH_ = 0;
+    }
+  }
+  if (msg.scalePercent >= 0 && cfg_.scalePercent != msg.scalePercent) {
+    cfg_.scalePercent = msg.scalePercent;
+    invalidateUiCursorCacheAndNotify();
+  }
+  updateStreamSettings(
+      msg.streamFps > 0 ? msg.streamFps : cfg_.streamFps,
+      msg.targetBitrateMbps,
+      msg.preferHevc,
+      msg.useVirtualDisplay,
+      msg.privacyScreen,
+      msg.redirectAudio,
+      msg.redirectClipboard,
+      msg.lockOnDisconnect,
+      msg.blockHostInput);
+}
+
+void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
+  if (stopRequested_.load() || cfg_.width != 0 || cfg_.height != 0 ||
+      !cfg_.dynamicResolution || !videoInfoReceived_.load()) {
+    return;
+  }
+  uint32_t wantW = 1920, wantH = 1080;
+  computeTargetStreamDimensions(wantW, wantH);
+  const uint32_t prevReqW = forceResync ? 0U : lastDynTargetW_;
+  const uint32_t prevReqH = forceResync ? 0U : lastDynTargetH_;
+  if (!stream::shouldSyncDynamicStreamResize(
+          true,
+          true,
+          wantW,
+          wantH,
+          streamW_.load(),
+          streamH_.load(),
+          captureW_.load(),
+          captureH_.load(),
+          prevReqW,
+          prevReqH)) {
+    return;
+  }
+  lastDynTargetW_ = wantW;
+  lastDynTargetH_ = wantH;
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+  if (callbacks_.onResolutionChanging) {
+    callbacks_.onResolutionChanging(static_cast<int>(wantW), static_cast<int>(wantH));
+  }
+}
+
+void DirectStreamHost::onWindowResized(int clientW, int clientH, bool syncDynamicNow) {
+  if (clientW <= 0 || clientH <= 0) return;
+  renderer_.resizeSwapChain(static_cast<uint32_t>(clientW), static_cast<uint32_t>(clientH));
+  if (syncDynamicNow) {
+    syncWindowResolutionIfDynamic();
+  }
+}
+
+void DirectStreamHost::onPaint() {
+  renderer_.presentCursorOrRepaint();
+}
+
+void DirectStreamHost::onFocusChanged(bool focused) {
+  if (!focused) {
+    releaseAllHeldKeys();
+  }
+}
+
+void DirectStreamHost::onHookScanCode(uint16_t scanCode, bool extended, bool isDown) {
+  enqueueKeyEvent(scanCode, isDown, extended);
+}
+
+void DirectStreamHost::sendCtrlAltDel() {
+  enqueuePacket(stream::MSG_SPECIAL_ACTION, {stream::SPECIAL_CTRL_ALT_DEL});
+}
+
+void DirectStreamHost::sendWinKeyTap() {
+  enqueuePacket(stream::MSG_SPECIAL_ACTION, {stream::SPECIAL_WIN_TAP});
+}
+
+void DirectStreamHost::requestIdr() {
+  needIdrAfterConfig_ = true;
+  enqueuePacket(stream::MSG_REQUEST_IDR, {});
+}
+
+bool DirectStreamHost::syncClipboardNow() {
+  return syncLocalClipboardToRemote(true);
+}
+
+std::string DirectStreamHost::currentCodecTag() const {
+  return activeIsHevc_.load() ? "HEVC" : "H.264";
+}
+
+bool DirectStreamHost::readLocalClipboardUtf8(std::string& out) {
+  out.clear();
+  if (!::OpenClipboard(hwnd_)) return false;
+  HANDLE hMem = ::GetClipboardData(CF_UNICODETEXT);
+  bool ok = false;
+  if (hMem) {
+    const auto* ws = static_cast<const wchar_t*>(::GlobalLock(hMem));
+    if (ws) {
+      int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+      if (n > 1) {
+        out.resize(static_cast<size_t>(n - 1));
+        ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+      }
+      ::GlobalUnlock(hMem);
+      ok = true;
+    }
+  }
+  ::CloseClipboard();
+  return ok;
+}
+
+bool DirectStreamHost::writeLocalClipboardUtf8(const std::string& utf8) {
+  std::string crlf = stream::normalizeClipboardCrLf(utf8);
+  int wlen = ::MultiByteToWideChar(CP_UTF8, 0, crlf.data(), static_cast<int>(crlf.size()), nullptr, 0);
+  if (wlen < 0) return false;
+  HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(wlen + 1) * sizeof(wchar_t));
+  if (!hMem) return false;
+  auto* dst = static_cast<wchar_t*>(::GlobalLock(hMem));
+  if (!dst) {
+    ::GlobalFree(hMem);
+    return false;
+  }
+  if (wlen > 0) {
+    ::MultiByteToWideChar(CP_UTF8, 0, crlf.data(), static_cast<int>(crlf.size()), dst, wlen);
+  }
+  dst[wlen] = L'\0';
+  ::GlobalUnlock(hMem);
+
+  if (!::OpenClipboard(hwnd_)) {
+    ::GlobalFree(hMem);
+    return false;
+  }
+  ::EmptyClipboard();
+  if (!::SetClipboardData(CF_UNICODETEXT, hMem)) {
+    ::CloseClipboard();
+    ::GlobalFree(hMem);
+    return false;
+  }
+  ::CloseClipboard();
+  return true;
+}
+
+void DirectStreamHost::handleRemoteClipboardPacket(const uint8_t* data, size_t len) {
+  std::string text(reinterpret_cast<const char*>(data), len);
+  std::string key = stream::normalizeClipboardLf(text);
+  if (key.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    if (key == lastRemoteClipKey_) return;
+    lastRemoteClipKey_ = key;
+    lastSyncedLocalClipKey_ = key;
+  }
+  writeLocalClipboardUtf8(text);
+}
+
+bool DirectStreamHost::syncLocalClipboardToRemote(bool force) {
+  if (!cfg_.redirectClipboard || !videoInfoReceived_.load()) return false;
+  std::string text;
+  if (!readLocalClipboardUtf8(text) || text.empty()) return false;
+  std::string key = stream::normalizeClipboardLf(text);
+  if (key.empty()) return false;
+  {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    if (!force && (key == lastRemoteClipKey_ || key == lastSyncedLocalClipKey_)) return false;
+    lastSyncedLocalClipKey_ = key;
+  }
+  enqueuePacket(stream::MSG_CLIPBOARD_TEXT, stream::encodeClipboardPayload(text));
+  return true;
+}
+
+bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen) {
+  switch (msg) {
+    case WM_CLIPBOARDUPDATE:
+      syncLocalClipboardToRemote(false);
+      lres = 0;
+      return true;
+
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+      bool ext = false;
+      uint16_t scan = extractScanCode(wp, lp, ext);
+      enqueueKeyEvent(scan, true, ext);
+      lres = 0;
+      return true;
+    }
+
+    case WM_KEYUP:
+    case WM_SYSKEYUP: {
+      bool ext = false;
+      uint16_t scan = extractScanCode(wp, lp, ext);
+      enqueueKeyEvent(scan, false, ext);
+      lres = 0;
+      return true;
+    }
+
+    case WM_SYSCHAR:
+    case WM_CHAR:
+    case WM_DEADCHAR:
+    case WM_SYSDEADCHAR:
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_COMPOSITION:
+    case WM_IME_ENDCOMPOSITION:
+    case WM_IME_NOTIFY:
+    case WM_IME_REQUEST:
+      lres = 0;
+      return true;
+
+    case WM_IME_SETCONTEXT:
+      lres = ::DefWindowProcW(
+          hwnd, msg, wp, lp & ~static_cast<LPARAM>(ISC_SHOWUIALL));
+      return true;
+
+    case kMsgSyncRemoteCursor:
+      if (wp != 0) {
+        uiCursorCache_.clear();
+        uiActiveHcursor_ = nullptr;
+        uiSyncedCursorVersion_ = 0;
+      }
+      applyCursorIfInsideClient(panelOpen);
+      lres = 0;
+      return true;
+
+    case WM_DPICHANGED:
+      uiCursorCache_.clear();
+      uiActiveHcursor_ = nullptr;
+      uiSyncedCursorVersion_ = 0;
+      applyCursorIfInsideClient(panelOpen);
+      return false;
+
+    case WM_SETCURSOR:
+      if (LOWORD(lp) == HTCLIENT && !panelOpen && videoInfoReceived_.load()) {
+        if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
+          ::SetCursor(hc);
+          lres = TRUE;
+          return true;
+        }
+        std::lock_guard<std::mutex> lk(cursorMu_);
+        if (hasActiveCursorShape_ && uiNativeCursorFailed_.load()) {
+          ::SetCursor(nullptr);
+          lres = TRUE;
+          return true;
+        }
+      }
+      return false;
+
+    case WM_MOUSEMOVE: {
+      if (panelOpen) return false;
+      int cx = static_cast<short>(LOWORD(lp));
+      int cy = static_cast<short>(HIWORD(lp));
+      uint16_t sx = 0, sy = 0;
+      uint32_t sw = streamW_.load();
+      uint32_t sh = streamH_.load();
+      auto fit = renderer_.currentFitRect();
+      stream::mapClientToStreamCoords(cx, cy, fit, sw, sh, sx, sy);
+
+      bool shouldRenderLocalCursor = false;
+      int hotX = 0, hotY = 0;
+      bool vis = true;
+      {
+        std::lock_guard<std::mutex> lk(cursorMu_);
+        const int64_t nowMoveMs = steadyMsNow();
+        hasLocalMove_ = true;
+        awaitingLocalEchoSync_ = true;
+        lastLocalTargetX_ = sx;
+        lastLocalTargetY_ = sy;
+        lastLocalMoveMs_ = nowMoveMs;
+        lastFastPosMs_ = nowMoveMs;
+        cursorX_ = sx;
+        cursorY_ = sy;
+        hasCursorUpdate_ = true;
+        if (uiNativeCursorFailed_.load()) {
+          shouldRenderLocalCursor = hasActiveCursorShape_;
+          hotX = activeCursor_.hotX;
+          hotY = activeCursor_.hotY;
+          vis = cursorVisible_;
+        }
+      }
+      enqueueMouseMove(sx, sy);
+      if (uiSyncedCursorBlank_) {
+        if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
+          ::SetCursor(hc);
+        }
+      }
+      if (shouldRenderLocalCursor) {
+        renderer_.setCursorState(sx, sy, hotX, hotY, vis, sw, sh, captureW_.load(), captureH_.load());
+        renderer_.presentCursorOrRepaint();
+      }
+      lres = 0;
+      return true;
+    }
+
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP: {
+      if (panelOpen) return false;
+      bool isDown = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+                     msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK ||
+                     msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK ||
+                     msg == WM_XBUTTONDOWN);
+      uint8_t btn = 1;
+      if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_RBUTTONUP) btn = 2;
+      else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK || msg == WM_MBUTTONUP) btn = 3;
+      else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON2) ? 5 : 4;
+
+      if (isDown) {
+        ::SetFocus(hwnd);
+        if (!mouseCaptured_) {
+          ::SetCapture(hwnd);
+          mouseCaptured_ = true;
+        }
+      } else if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) == 0 && mouseCaptured_) {
+        ::ReleaseCapture();
+        mouseCaptured_ = false;
+      }
+
+      int cx = static_cast<short>(LOWORD(lp));
+      int cy = static_cast<short>(HIWORD(lp));
+      uint16_t sx = 0, sy = 0;
+      stream::mapClientToStreamCoords(cx, cy, renderer_.currentFitRect(), streamW_.load(), streamH_.load(), sx, sy);
+      {
+        std::lock_guard<std::mutex> lk(cursorMu_);
+        const int64_t nowBtnMs = steadyMsNow();
+        hasLocalMove_ = true;
+        awaitingLocalEchoSync_ = true;
+        lastLocalTargetX_ = sx;
+        lastLocalTargetY_ = sy;
+        lastLocalMoveMs_ = nowBtnMs;
+        lastFastPosMs_ = nowBtnMs;
+        cursorX_ = sx;
+        cursorY_ = sy;
+        hasCursorUpdate_ = true;
+      }
+      enqueuePacket(stream::MSG_MOUSE_BUTTON, stream::encodeMouseButton(btn, isDown, sx, sy));
+      if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) {
+        lres = TRUE;
+      } else {
+        lres = 0;
+      }
+      return true;
+    }
+
+    case WM_CAPTURECHANGED:
+      mouseCaptured_ = false;
+      return false;
+
+    case WM_MOUSEWHEEL: {
+      if (panelOpen) return false;
+      int16_t dy = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wp));
+      if (dy != 0) {
+        enqueuePacket(stream::MSG_MOUSE_SCROLL, stream::encodeMouseScroll(0, dy));
+      }
+      lres = 0;
+      return true;
+    }
+
+    case WM_MOUSEHWHEEL: {
+      if (panelOpen) return false;
+      int16_t dx = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wp));
+      if (dx != 0) {
+        enqueuePacket(stream::MSG_MOUSE_SCROLL, stream::encodeMouseScroll(dx, 0));
+      }
+      lres = 0;
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+}  // namespace ldq_viewer
