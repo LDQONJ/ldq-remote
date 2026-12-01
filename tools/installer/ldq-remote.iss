@@ -93,7 +93,13 @@ var
   WasServiceRunning: Boolean;
   WasTrayRunning: Boolean;
   HadAutostartBefore: Boolean;
+  VddNeedsRestart: Boolean;
   DetectedPortableDir: string;
+
+function NeedRestart(): Boolean;
+begin
+  Result := VddNeedsRestart;
+end;
 
 function ExtractExePathFromCommandLine(const RawCmd: string): string;
 var
@@ -257,6 +263,7 @@ begin
   WasServiceRunning := False;
   WasTrayRunning := IsProcessRunning('ldq-remote.exe');
   HadAutostartBefore := RegQueryStringValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop', OldRunVal) and (Trim(OldRunVal) <> '');
+  VddNeedsRestart := False;
 
   OldSvcExe := ExpandConstant('{app}\ldq-remote-service.exe');
   if FileExists(OldSvcExe) and (IsServiceActive('LdqRemoteService') or IsProcessRunning('ldq-remote-service.exe')) then
@@ -309,10 +316,25 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    if (not Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'vdd install -if-missing', '', SW_HIDE, ewWaitUntilTerminated, Rc)) or (Rc <> 0) then
+    if not Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'vdd install -if-missing', '', SW_HIDE, ewWaitUntilTerminated, Rc) then
     begin
       if not WizardSilent then
-        MsgBox('主程序已安装完成，但虚拟显示器驱动未能自动安装（部分环境如 Windows ARM64 需开启测试模式或禁用驱动强制签名）。' #13#10 '您稍后可在「LDQ远程 -> 高级设置」中点击「安装 / 修复驱动」按向导完成授权。', mbInformation, MB_OK);
+        MsgBox('主程序已安装完成，但未能自动启动虚拟显示器驱动安装。' #13#10 '您稍后可在「LDQ远程 -> 高级设置」中点击「安装 / 修复驱动」完成安装。', mbInformation, MB_OK);
+    end
+    else if Rc = 3010 then
+    begin
+      VddNeedsRestart := True;
+    end
+    else if Rc <> 0 then
+    begin
+      if not WizardSilent then
+      begin
+        #if MyArch == "arm64"
+        MsgBox('主程序已安装完成，但虚拟显示器驱动未能自动安装（错误码 ' + IntToStr(Rc) + '，Windows ARM64 需开启测试模式或禁用驱动强制签名）。' #13#10 '您稍后可在「LDQ远程 -> 高级设置」中点击「安装 / 修复驱动」按向导完成授权。', mbInformation, MB_OK);
+        #else
+        MsgBox('主程序已安装完成，但虚拟显示器驱动未能自动安装（错误码 ' + IntToStr(Rc) + '）。' #13#10 '若此前刚卸载过旧版驱动或正在等待系统更新，请先重启一次电脑，再打开「LDQ远程 -> 高级设置」点击「安装 / 修复驱动」。', mbInformation, MB_OK);
+        #endif
+      end;
     end;
 
     if HadAutostartBefore and (not WizardIsTaskSelected('autostart')) then
@@ -339,17 +361,98 @@ begin
   end
   else if CurStep = ssDone then
   begin
-    if (not WizardSilent) and WasTrayRunning and (not IsLaunchGuiChecked) and (not IsProcessRunning('ldq-remote.exe')) then
+    if (not WizardSilent) and (not VddNeedsRestart) and WasTrayRunning and (not IsLaunchGuiChecked) and (not IsProcessRunning('ldq-remote.exe')) then
       LaunchDesktopClient('-minimized');
+  end;
+end;
+
+function ExtractStateDirFromServiceImagePath(const RawCmd: string): string;
+var
+  LowerS, Rest: string;
+  FlagPos, QuotePos, SpacePos: Integer;
+begin
+  Result := '';
+  LowerS := Lowercase(RawCmd);
+  FlagPos := Pos('-state-dir=', LowerS);
+  if FlagPos = 0 then
+    Exit;
+  Rest := Trim(Copy(RawCmd, FlagPos + Length('-state-dir='), Length(RawCmd) - FlagPos - Length('-state-dir=') + 1));
+  if Rest = '' then
+    Exit;
+  if Rest[1] = '"' then
+  begin
+    Delete(Rest, 1, 1);
+    QuotePos := Pos('"', Rest);
+    if QuotePos > 1 then
+      Result := Trim(Copy(Rest, 1, QuotePos - 1));
+    Exit;
+  end;
+  SpacePos := Pos(' ', Rest);
+  if SpacePos > 0 then
+    Result := Trim(Copy(Rest, 1, SpacePos - 1))
+  else
+    Result := Rest;
+end;
+
+function TryDetectServiceStateDir(const ServiceKeyName: string): string;
+var
+  RawImagePath: string;
+begin
+  Result := '';
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\' + ServiceKeyName, 'ImagePath', RawImagePath) then
+    Result := ExtractStateDirFromServiceImagePath(RawImagePath);
+end;
+
+function IsSafeLdqDataDir(const DirPath: string): Boolean;
+var
+  Clean, LowerName: string;
+begin
+  Result := False;
+  Clean := RemoveBackslashUnlessRoot(Trim(DirPath));
+  if (Length(Clean) < 8) or (not DirExists(Clean)) then
+    Exit;
+  LowerName := Lowercase(ExtractFileName(Clean));
+  Result := (LowerName = 'ldq-remote') or (LowerName = 'ldq-tunnel') or
+            (LowerName = 'ldq-remote.exe') or (LowerName = 'ldq-tunnel.exe');
+end;
+
+procedure TryDeleteLdqDataDir(const DirPath: string);
+var
+  Clean: string;
+begin
+  Clean := RemoveBackslashUnlessRoot(Trim(DirPath));
+  if IsSafeLdqDataDir(Clean) then
+    DelTree(Clean, True, True, True);
+end;
+
+procedure TryDeleteStateDirAndSiblings(const StateDir: string);
+var
+  Clean, ParentDir: string;
+begin
+  Clean := RemoveBackslashUnlessRoot(Trim(StateDir));
+  if Clean = '' then
+    Exit;
+  TryDeleteLdqDataDir(Clean);
+  ParentDir := RemoveBackslashUnlessRoot(ExtractFileDir(Clean));
+  if (ParentDir <> '') and (Length(ParentDir) >= 3) then
+  begin
+    TryDeleteLdqDataDir(ParentDir + '\ldq-remote');
+    TryDeleteLdqDataDir(ParentDir + '\ldq-tunnel');
+    TryDeleteLdqDataDir(ParentDir + '\ldq-remote.exe');
+    TryDeleteLdqDataDir(ParentDir + '\ldq-tunnel.exe');
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Rc: Integer;
+  SvcStateDir1, SvcStateDir2: string;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    SvcStateDir1 := TryDetectServiceStateDir('LdqRemoteService');
+    SvcStateDir2 := TryDetectServiceStateDir('LdqTunnelService');
+
     Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, Rc);
     KillDesktopAndChildProcesses;
     RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop');
@@ -358,8 +461,11 @@ begin
     begin
       if MsgBox('是否同时清除已保存的配对设备、安全证书、连接配置与日志？' #13#10 '选择"否"可在下次重装后免扫码直接连接。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        DelTree(ExpandConstant('{commonappdata}\ldq-remote'), True, True, True);
-        DelTree(ExpandConstant('{userappdata}\ldq-remote'), True, True, True);
+        TryDeleteStateDirAndSiblings(SvcStateDir1);
+        TryDeleteStateDirAndSiblings(SvcStateDir2);
+        TryDeleteStateDirAndSiblings(ExpandConstant('{commonappdata}\ldq-remote'));
+        TryDeleteStateDirAndSiblings(ExpandConstant('{userappdata}\ldq-remote'));
+        TryDeleteStateDirAndSiblings(ExpandConstant('{localappdata}\ldq-remote'));
       end;
 
       if MsgBox('是否同时卸载虚拟显示器驱动（VDD）？' #13#10 '若暂无其他工具使用它，可选择"是"一并移除。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
