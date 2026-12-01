@@ -7,6 +7,7 @@ let toastTimer = null;
 let pairingPollTimer = null;
 let pairingOpen = false;
 let renameTargetFp = "";
+let renameSelectedDeviceType = "";
 let pairRemoteMode = "pin";
 let pairRemoteInFlight = false;
 let editingRemoteProfileId = "";
@@ -245,9 +246,64 @@ function renderStatusOverview(snap) {
   }
 }
 
+const PC_EXACT_OEM_NAMES = new Set([
+  "huawei", "lenovo", "asus", "dell", "hp", "acer", "msi", "gigabyte", "razer", "alienware", "pc", "win",
+]);
+const PC_PREFIX_HINTS = [
+  "desktop-", "laptop-", "win-", "win10-", "win11-", "rog-", "rog ",
+];
+const PC_SUBSTRING_HINTS = [
+  "-pc", "_pc", " pc", "-win", "_win", "workstation", "computer",
+  "macbook", "imac", "thinkpad", "surface", "matebook", "magicbook", "legion",
+  "电脑", "台式", "笔记本", "主机", "工作站",
+];
+const TABLET_SUBSTRING_HINTS = ["ipad", "tablet", "matepad", "sm-x", "sm-t", "sm-p", "平板"];
+
+function normalizeDeviceKind(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "pc" || s === "desktop" || s === "windows" || s === "laptop" || s === "computer" || s === "mac") return "pc";
+  if (s === "tablet" || s === "pad") return "tablet";
+  if (s === "mobile" || s === "phone" || s === "android") return "mobile";
+  return "";
+}
+
+function hasDelimitedWord(s, word) {
+  if (s === word) return true;
+  for (const sep of [" ", "-", "_", "/"]) {
+    if (s.startsWith(word + sep) || s.endsWith(sep + word) || s.includes(sep + word + sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inferDeviceKindFromName(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower) return "mobile";
+  if (TABLET_SUBSTRING_HINTS.some((h) => lower.includes(h))) return "tablet";
+  if (hasDelimitedWord(lower, "pad") || hasDelimitedWord(lower, "tab")) return "tablet";
+  if (PC_EXACT_OEM_NAMES.has(lower)) return "pc";
+  if (PC_PREFIX_HINTS.some((p) => lower.startsWith(p))) return "pc";
+  if (PC_SUBSTRING_HINTS.some((h) => lower.includes(h))) return "pc";
+  if (hasDelimitedWord(lower, "desktop") || hasDelimitedWord(lower, "laptop")) return "pc";
+  return "mobile";
+}
+
+function resolveClientDeviceKind(item) {
+  return (
+    normalizeDeviceKind(item?.deviceType) ||
+    normalizeDeviceKind(item?.effectiveDeviceType) ||
+    inferDeviceKindFromName(item?.name)
+  );
+}
+
 function deviceSvgIcon(kind = "pc") {
-  if (kind === "mobile") {
+  const norm = normalizeDeviceKind(kind) || "pc";
+  if (norm === "mobile") {
     return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2.5"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>`;
+  }
+  if (norm === "tablet") {
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><line x1="17.5" y1="12" x2="17.51" y2="12"></line></svg>`;
   }
   return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="18" x2="12" y2="21"></line></svg>`;
 }
@@ -281,7 +337,7 @@ function renderClients(clients) {
 
     const avatar = document.createElement("div");
     avatar.className = "device-avatar";
-    avatar.innerHTML = `${deviceSvgIcon("mobile")}<span class="device-avatar-dot dot-success"></span>`;
+    avatar.innerHTML = `${deviceSvgIcon(resolveClientDeviceKind(item))}<span class="device-avatar-dot dot-success"></span>`;
     leftWrap.appendChild(avatar);
 
     const info = document.createElement("div");
@@ -328,7 +384,7 @@ function renderClients(clients) {
 
     const renameBtn = document.createElement("button");
     renameBtn.className = "btn btn-xs btn-outline";
-    renameBtn.textContent = "重命名";
+    renameBtn.textContent = "编辑";
     renameBtn.onclick = () => openRenameModal(item);
 
     const rmBtn = document.createElement("button");
@@ -357,17 +413,29 @@ function renderClients(clients) {
   });
 }
 
+function syncRenameTypeChips() {
+  const wrap = document.getElementById("renameDeviceTypeChips");
+  if (!wrap) return;
+  wrap.querySelectorAll(".chip[data-type]").forEach((btn) => {
+    const val = btn.dataset.type || "";
+    btn.classList.toggle("selected", val === renameSelectedDeviceType);
+  });
+}
+
 function openRenameModal(item) {
   renameTargetFp = item.fingerprint;
+  renameSelectedDeviceType = normalizeDeviceKind(item.deviceType);
   document.getElementById("renameModalSub").textContent = item.shortFingerprint;
   const inp = document.getElementById("renameModalInput");
   inp.value = item.name || "";
+  syncRenameTypeChips();
   document.getElementById("renameModal").classList.remove("hidden");
   setTimeout(() => inp.focus(), 30);
 }
 
 function closeRenameModal() {
   renameTargetFp = "";
+  renameSelectedDeviceType = "";
   document.getElementById("renameModal").classList.add("hidden");
 }
 
@@ -1208,6 +1276,13 @@ function wireEvents() {
     }
   });
 
+  document.getElementById("renameDeviceTypeChips")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".chip[data-type]");
+    if (!btn) return;
+    renameSelectedDeviceType = btn.dataset.type || "";
+    syncRenameTypeChips();
+  });
+
   document.getElementById("renameCancelBtn").onclick = closeRenameModal;
   document.getElementById("renameConfirmBtn").onclick = async () => {
     const newName = document.getElementById("renameModalInput").value.trim();
@@ -1216,14 +1291,17 @@ function wireEvents() {
       return;
     }
     try {
-      const snap = await appApi().RenameClient(renameTargetFp, newName);
+      const api = appApi();
+      const snap = typeof api.UpdateClientMeta === "function"
+        ? await api.UpdateClientMeta(renameTargetFp, newName, renameSelectedDeviceType)
+        : await api.RenameClient(renameTargetFp, newName);
       currentSnapshot = snap;
       syncFormFromSnapshot(snap);
       renderStatusOverview(snap);
       closeRenameModal();
-      showToast(`已更名为 ${newName}`);
+      showToast(`已保存设备设置：${newName}`);
     } catch (err) {
-      showToast(`重命名失败：${err?.message || err}`, true);
+      showToast(`保存失败：${err?.message || err}`, true);
     }
   };
   document.getElementById("renameModalInput").addEventListener("keydown", (ev) => {
@@ -3195,7 +3273,7 @@ function renderExtendPopover() {
 
         const left = document.createElement("div");
         left.className = "extend-dev-left";
-        left.innerHTML = `<span class="device-os-badge">${deviceSvgIcon("mobile")}</span>`;
+        left.innerHTML = `<span class="device-os-badge">${deviceSvgIcon(resolveClientDeviceKind(dev))}</span>`;
         const nameEl = document.createElement("span");
         nameEl.className = "extend-dev-name";
         nameEl.textContent = dev.name || dev.shortFingerprint;
@@ -3250,7 +3328,7 @@ function renderExtendPopover() {
           row.disabled = true;
           const left = document.createElement("div");
           left.className = "extend-dev-left";
-          left.innerHTML = `<span class="device-os-badge">${deviceSvgIcon("mobile")}</span>`;
+          left.innerHTML = `<span class="device-os-badge">${deviceSvgIcon(resolveClientDeviceKind(dev))}</span>`;
           const nameEl = document.createElement("span");
           nameEl.className = "extend-dev-name";
           nameEl.textContent = dev.name || dev.shortFingerprint;

@@ -592,7 +592,7 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		curCfg, _ := h.currentConfig()
 		store := NewTrustedClientStore(AuthorizedClientsFilePath(curCfg.StateDir), curCfg.AllowClients)
-		if !store.Rename(targetFP, cleanName) {
+		if !store.UpdateMetadata(targetFP, cleanName, req.ClientDeviceType, req.UpdateDeviceType) {
 			return PipeResponse{OK: false, Error: "未找到该已授权设备"}
 		}
 		h.syncRunningHostClients()

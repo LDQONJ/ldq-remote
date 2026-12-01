@@ -225,6 +225,7 @@ class TunnelClientManager(
     serverHost: String = "",
     serverPort: Int = 34880,
     timeoutMs: Int = 18000,
+    deviceType: String = "mobile",
   ): Result<PairHostResult> {
     if (!bridge.isAvailable()) {
       return Result.failure(
@@ -239,6 +240,7 @@ class TunnelClientManager(
       serverHost = serverHost,
       serverPort = serverPort,
       timeoutMs = timeoutMs,
+      deviceType = deviceType,
     )
     return parsePairResponse(bridge.pairHostJson(reqJson))
   }
@@ -789,10 +791,15 @@ class TunnelClientManager(
       serverHost: String = "",
       serverPort: Int = 34880,
       timeoutMs: Int = 18000,
+      deviceType: String = "mobile",
     ): String = buildString {
       append('{')
       append("\"identityDir\":").append(quoteJson(identityDir)).append(',')
       append("\"deviceName\":").append(quoteJson(deviceName))
+      val cleanType = deviceType.trim().lowercase()
+      if (cleanType == "pc" || cleanType == "tablet" || cleanType == "mobile") {
+        append(",\"deviceType\":").append(quoteJson(cleanType))
+      }
       if (qrUri.isNotBlank()) {
         append(",\"qrUri\":").append(quoteJson(qrUri.trim()))
       }

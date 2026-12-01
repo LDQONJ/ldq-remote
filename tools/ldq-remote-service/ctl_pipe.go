@@ -39,6 +39,7 @@ type ExtendDeviceInfo struct {
 	Fingerprint      string `json:"fingerprint"`
 	ShortFingerprint string `json:"shortFingerprint"`
 	Name             string `json:"name"`
+	DeviceType       string `json:"deviceType,omitempty"`
 	ScreenWidth      int    `json:"screenWidth"`
 	ScreenHeight     int    `json:"screenHeight"`
 	Transport        string `json:"transport"` // "lan" | "relay"
@@ -72,6 +73,8 @@ type PipeRequest struct {
 	Config                   *ServiceConfig        `json:"config,omitempty"`
 	Fingerprint              string                `json:"fingerprint,omitempty"`
 	ClientName               string                `json:"clientName,omitempty"`
+	ClientDeviceType         string                `json:"clientDeviceType,omitempty"`
+	UpdateDeviceType         bool                  `json:"updateDeviceType,omitempty"`
 	ServerAddr               string                `json:"serverAddr,omitempty"`
 	LogLines                 int                   `json:"logLines,omitempty"`
 	ShowWindow               bool                  `json:"showWindow,omitempty"`
@@ -91,12 +94,14 @@ type PipeResponse struct {
 }
 
 type AuthorizedClientInfo struct {
-	Fingerprint      string `json:"fingerprint"`
-	ShortFingerprint string `json:"shortFingerprint"`
-	Name             string `json:"name,omitempty"`
-	PairedAtMs       int64  `json:"pairedAtMs,omitempty"`
-	LastSeenMs       int64  `json:"lastSeenMs,omitempty"`
-	Source           string `json:"source"` // "static" | "pinned" | "both"
+	Fingerprint         string `json:"fingerprint"`
+	ShortFingerprint    string `json:"shortFingerprint"`
+	Name                string `json:"name,omitempty"`
+	DeviceType          string `json:"deviceType,omitempty"`          // Explicit type: "" (auto) | "pc" | "tablet" | "mobile"
+	EffectiveDeviceType string `json:"effectiveDeviceType,omitempty"` // Resolved type: "pc" | "tablet" | "mobile"
+	PairedAtMs          int64  `json:"pairedAtMs,omitempty"`
+	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
+	Source              string `json:"source"` // "static" | "pinned" | "both"
 }
 
 type PipeStatusReply struct {
@@ -173,12 +178,14 @@ func BuildAuthorizedClientList(cfg ServiceConfig) []AuthorizedClientInfo {
 			src = "static"
 		}
 		out = append(out, AuthorizedClientInfo{
-			Fingerprint:      fp,
-			ShortFingerprint: ShortFingerprint(fp),
-			Name:             rec.Name,
-			PairedAtMs:       rec.PairedAtMs,
-			LastSeenMs:       rec.LastSeenMs,
-			Source:           src,
+			Fingerprint:         fp,
+			ShortFingerprint:    ShortFingerprint(fp),
+			Name:                rec.Name,
+			DeviceType:          NormalizeDeviceType(rec.DeviceType),
+			EffectiveDeviceType: ResolveClientDeviceType(rec.Name, rec.DeviceType),
+			PairedAtMs:          rec.PairedAtMs,
+			LastSeenMs:          rec.LastSeenMs,
+			Source:              src,
 		})
 	}
 	return out

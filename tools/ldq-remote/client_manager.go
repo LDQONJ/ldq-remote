@@ -1013,6 +1013,7 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
 		IdentityDir: stateDir,
 		DeviceName:  deviceName,
+		DeviceType:  "pc",
 		QRURI:       qr,
 		PinCode:     pin,
 		ServerAddr:  srvAddr,

@@ -799,6 +799,10 @@ func (a *App) cachedQRDataURLFor(st tunnel.PairingStatusReply) string {
 	return a.cachedPairQR
 }
 
+func (a *App) usesCustomTestPipe() bool {
+	return a.pipeName != "" && a.pipeName != tunnel.ControlPipeName
+}
+
 func (a *App) execAdminPipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -894,6 +898,9 @@ func (a *App) ApplyConfig(cfg tunnel.ServiceConfig) (ApplyResult, error) {
 			Snapshot: snap,
 		}, nil
 	}
+	if a.usesCustomTestPipe() {
+		return ApplyResult{}, pipeErr
+	}
 
 	// Write protected config directly only when privileged, otherwise hand off over temp file to elevated service helper.
 	if err := a.runServiceInstallWithApplyPayload(norm, preserveTok, preserveSrvTok, preserveRelays); err != nil {
@@ -972,6 +979,9 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 			}
 			return a.collectSnapshot(false)
 		}
+		if a.usesCustomTestPipe() {
+			return DashboardSnapshot{}, err
+		}
 		if err := a.runTunnelServiceVerb("restart"); err != nil {
 			return DashboardSnapshot{}, err
 		}
@@ -985,6 +995,9 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 				return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
 			}
 			return a.collectSnapshot(false)
+		}
+		if a.usesCustomTestPipe() {
+			return DashboardSnapshot{}, err
 		}
 		if err := tunnel.RestorePhysicalDisplaysViaStreamer(); err != nil {
 			return DashboardSnapshot{}, err
@@ -1133,16 +1146,27 @@ func (a *App) RemoveClient(rawFP string) (DashboardSnapshot, error) {
 }
 
 func (a *App) RenameClient(rawFP, name string) (DashboardSnapshot, error) {
+	return a.updateClientMetadata(rawFP, name, "", false)
+}
+
+func (a *App) UpdateClientMeta(rawFP, name, deviceType string) (DashboardSnapshot, error) {
+	return a.updateClientMetadata(rawFP, name, deviceType, true)
+}
+
+func (a *App) updateClientMetadata(rawFP, name, deviceType string, updateType bool) (DashboardSnapshot, error) {
 	norm := tunnel.NormalizeFingerprint(rawFP)
 	cleanName := tunnel.SanitizeDeviceName(name)
 	if len(norm) != 64 || cleanName == "" {
 		return DashboardSnapshot{}, fmt.Errorf("设备名称不能为空且指纹需有效")
 	}
+	cleanType := tunnel.NormalizeDeviceType(deviceType)
 
 	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
-		Action:      tunnel.PipeActionRenameClient,
-		Fingerprint: norm,
-		ClientName:  cleanName,
+		Action:           tunnel.PipeActionRenameClient,
+		Fingerprint:      norm,
+		ClientName:       cleanName,
+		ClientDeviceType: cleanType,
+		UpdateDeviceType: updateType,
 	})
 	if pipeErr == nil {
 		if !resp.OK {
@@ -1159,8 +1183,8 @@ func (a *App) RenameClient(rawFP, name string) (DashboardSnapshot, error) {
 		return DashboardSnapshot{}, err
 	}
 	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), snap.Config.AllowClients)
-	if !store.Rename(norm, cleanName) {
-		return DashboardSnapshot{}, fmt.Errorf("未找到要重命名的设备")
+	if !store.UpdateMetadata(norm, cleanName, cleanType, updateType) {
+		return DashboardSnapshot{}, fmt.Errorf("未找到要编辑的设备")
 	}
 	return a.collectSnapshot(false)
 }

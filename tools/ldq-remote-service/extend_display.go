@@ -406,6 +406,7 @@ func (m *ExtendDisplayManager) Status() ExtendDisplayStatusReply {
 			Fingerprint:      fp,
 			ShortFingerprint: ShortFingerprint(fp),
 			Name:             name,
+			DeviceType:       ResolveClientDeviceType(name, tInfo.DeviceType),
 			ScreenWidth:      w,
 			ScreenHeight:     h,
 			Transport:        tran,

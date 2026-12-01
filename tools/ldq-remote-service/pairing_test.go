@@ -801,3 +801,107 @@ func TestPairingPreservesRelayServerNames(t *testing.T) {
 		t.Fatalf("expected relay 1 name 'LDQ免费P2P节点-1', got %+v", res.RelayServers[1])
 	}
 }
+
+func TestResolveAndPersistClientDeviceType(t *testing.T) {
+	cases := []struct {
+		name     string
+		explicit string
+		want     string
+	}{
+		{name: "HUAWEI", explicit: "", want: "pc"},
+		{name: "DESKTOP-8K29LA", explicit: "", want: "pc"},
+		{name: "LAPTOP-OFFICE", explicit: "", want: "pc"},
+		{name: "HUAWEI MateBook X Pro", explicit: "", want: "pc"},
+		{name: "samsung SM-X800", explicit: "", want: "tablet"},
+		{name: "Xiaomi Pad 7", explicit: "", want: "tablet"},
+		{name: "HUAWEI MatePad Pro", explicit: "", want: "tablet"},
+		{name: "samsung SM-S9080", explicit: "", want: "mobile"},
+		{name: "HUAWEI ALN-AL00", explicit: "", want: "mobile"},
+		{name: "我的设备", explicit: "pc", want: "pc"},
+		{name: "HUAWEI", explicit: "mobile", want: "mobile"},
+	}
+	for _, tc := range cases {
+		if got := ResolveClientDeviceType(tc.name, tc.explicit); got != tc.want {
+			t.Fatalf("ResolveClientDeviceType(%q, %q) = %q, want %q", tc.name, tc.explicit, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	store := NewTrustedClientStore(AuthorizedClientsFilePath(dir), nil)
+	fpPC := strings.Repeat("A", 64)
+	fpTab := strings.Repeat("B", 64)
+	if !store.PinWithDeviceMeta(fpPC, "HUAWEI", "pc") {
+		t.Fatalf("expected PinWithDeviceMeta to insert new pc record")
+	}
+	if !store.PinWithDeviceMeta(fpTab, "samsung SM-X800", "") {
+		t.Fatalf("expected PinWithDeviceMeta to insert legacy/empty type record")
+	}
+
+	list := BuildAuthorizedClientList(ServiceConfig{StateDir: dir})
+	if len(list) != 2 {
+		t.Fatalf("expected 2 authorized clients, got %+v", list)
+	}
+	byFP := map[string]AuthorizedClientInfo{}
+	for _, item := range list {
+		byFP[item.Fingerprint] = item
+	}
+	if byFP[fpPC].DeviceType != "pc" || byFP[fpPC].EffectiveDeviceType != "pc" {
+		t.Fatalf("expected explicit pc type preserved, got %+v", byFP[fpPC])
+	}
+	if byFP[fpTab].DeviceType != "" || byFP[fpTab].EffectiveDeviceType != "tablet" {
+		t.Fatalf("expected inferred tablet type for SM-X800, got %+v", byFP[fpTab])
+	}
+
+	if !store.UpdateMetadata(fpPC, "办公室电脑", "pc", true) {
+		t.Fatalf("expected UpdateMetadata to succeed")
+	}
+	storeReloaded := NewTrustedClientStore(AuthorizedClientsFilePath(dir), nil)
+	if got := storeReloaded.DynamicRecords()[fpPC]; got.Name != "办公室电脑" || got.DeviceType != "pc" {
+		t.Fatalf("expected persisted name and deviceType, got %+v", got)
+	}
+}
+
+func TestPairHostPersistsClientDeviceType(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		Room:                "type-pair-room",
+		HostName:            "Host-PC",
+		Token:               "room-secret-type",
+		TargetAddr:          "127.0.0.1:3389",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         34886,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+	time.Sleep(120 * time.Millisecond)
+
+	pairSt, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	if _, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "MyWorkPC",
+		DeviceType:       "pc",
+		PinCode:          pairSt.PinCode,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: 34886,
+		Timeout:          8 * time.Second,
+	}); err != nil {
+		t.Fatalf("PairHost: %v", err)
+	}
+
+	list := BuildAuthorizedClientList(ServiceConfig{StateDir: hostDir})
+	if len(list) != 1 || list[0].Name != "MyWorkPC" || list[0].DeviceType != "pc" || list[0].EffectiveDeviceType != "pc" {
+		t.Fatalf("expected paired deviceType=pc persisted, got %+v", list)
+	}
+}

@@ -309,12 +309,108 @@ func VerifyLeafCertificate(rawCerts [][]byte) (*x509.Certificate, string, error)
 	return leaf, CertFingerprint(rawCerts[0]), nil
 }
 
-// AuthorizedClientRecord persists metadata for an authorized mobile/tablet peer.
+// AuthorizedClientRecord persists metadata for an authorized peer device.
 type AuthorizedClientRecord struct {
 	Fingerprint string `json:"fingerprint"`
 	Name        string `json:"name,omitempty"`
+	DeviceType  string `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
 	PairedAtMs  int64  `json:"pairedAtMs,omitempty"`
 	LastSeenMs  int64  `json:"lastSeenMs,omitempty"`
+}
+
+// NormalizeDeviceType maps a raw device type identifier into "", "pc", "tablet", or "mobile".
+func NormalizeDeviceType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pc", "desktop", "windows", "laptop", "computer", "workstation", "mac", "电脑":
+		return "pc"
+	case "tablet", "pad", "平板":
+		return "tablet"
+	case "mobile", "phone", "android", "手机":
+		return "mobile"
+	default:
+		return ""
+	}
+}
+
+var (
+	pcExactHostNames = map[string]bool{
+		"huawei":    true,
+		"lenovo":    true,
+		"asus":      true,
+		"dell":      true,
+		"hp":        true,
+		"acer":      true,
+		"msi":       true,
+		"gigabyte":  true,
+		"razer":     true,
+		"alienware": true,
+		"pc":        true,
+		"win":       true,
+	}
+	pcPrefixHints = []string{
+		"desktop-", "laptop-", "win-", "win10-", "win11-", "rog-", "rog ",
+	}
+	pcSubstringHints = []string{
+		"-pc", "_pc", " pc", "-win", "_win", "workstation", "computer",
+		"macbook", "imac", "thinkpad", "surface", "matebook", "magicbook", "legion",
+		"电脑", "台式", "笔记本", "主机", "工作站",
+	}
+	tabletSubstringHints = []string{
+		"ipad", "tablet", "matepad", "sm-x", "sm-t", "sm-p", "平板",
+	}
+	tabletWordHints = []string{
+		"pad", "tab",
+	}
+)
+
+func hasDelimitedWord(s, word string) bool {
+	if s == word {
+		return true
+	}
+	for _, sep := range []string{" ", "-", "_", "/"} {
+		if strings.HasPrefix(s, word+sep) || strings.HasSuffix(s, sep+word) || strings.Contains(s, sep+word+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveClientDeviceType returns an explicit type when valid, or infers "pc", "tablet", or "mobile" from name.
+func ResolveClientDeviceType(name, explicitType string) string {
+	if norm := NormalizeDeviceType(explicitType); norm != "" {
+		return norm
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return "mobile"
+	}
+	for _, hint := range tabletSubstringHints {
+		if strings.Contains(lower, hint) {
+			return "tablet"
+		}
+	}
+	for _, w := range tabletWordHints {
+		if hasDelimitedWord(lower, w) {
+			return "tablet"
+		}
+	}
+	if pcExactHostNames[lower] {
+		return "pc"
+	}
+	for _, prefix := range pcPrefixHints {
+		if strings.HasPrefix(lower, prefix) {
+			return "pc"
+		}
+	}
+	for _, hint := range pcSubstringHints {
+		if strings.Contains(lower, hint) {
+			return "pc"
+		}
+	}
+	if hasDelimitedWord(lower, "desktop") || hasDelimitedWord(lower, "laptop") {
+		return "pc"
+	}
+	return "mobile"
 }
 
 func SanitizeDeviceName(raw string) string {
@@ -387,6 +483,7 @@ func (s *TrustedClientStore) loadDynamicLocked() {
 			if len(norm) == 64 {
 				rec.Fingerprint = norm
 				rec.Name = SanitizeDeviceName(rec.Name)
+				rec.DeviceType = NormalizeDeviceType(rec.DeviceType)
 				s.dynamic[norm] = rec
 				validStruct = true
 			}
@@ -584,15 +681,20 @@ func (s *TrustedClientStore) DynamicRecords() map[string]AuthorizedClientRecord 
 }
 
 func (s *TrustedClientStore) Pin(fp string) bool {
-	return s.PinWithMetadata(fp, "")
+	return s.PinWithDeviceMeta(fp, "", "")
 }
 
 func (s *TrustedClientStore) PinWithMetadata(fp, deviceName string) bool {
+	return s.PinWithDeviceMeta(fp, deviceName, "")
+}
+
+func (s *TrustedClientStore) PinWithDeviceMeta(fp, deviceName, deviceType string) bool {
 	norm := NormalizeFingerprint(fp)
 	if len(norm) != 64 {
 		return false
 	}
 	cleanName := SanitizeDeviceName(deviceName)
+	cleanType := NormalizeDeviceType(deviceType)
 	nowMs := time.Now().UnixMilli()
 
 	s.mu.Lock()
@@ -600,9 +702,17 @@ func (s *TrustedClientStore) PinWithMetadata(fp, deviceName string) bool {
 	existing, hasDyn := s.dynamic[norm]
 	isStatic := s.static[norm]
 	if hasDyn || isStatic {
+		changed := false
 		if cleanName != "" && existing.Name != cleanName {
-			existing.Fingerprint = norm
 			existing.Name = cleanName
+			changed = true
+		}
+		if cleanType != "" && existing.DeviceType != cleanType {
+			existing.DeviceType = cleanType
+			changed = true
+		}
+		if changed {
+			existing.Fingerprint = norm
 			if existing.PairedAtMs == 0 {
 				existing.PairedAtMs = nowMs
 			}
@@ -615,6 +725,7 @@ func (s *TrustedClientStore) PinWithMetadata(fp, deviceName string) bool {
 	s.dynamic[norm] = AuthorizedClientRecord{
 		Fingerprint: norm,
 		Name:        cleanName,
+		DeviceType:  cleanType,
 		PairedAtMs:  nowMs,
 	}
 	s.persistDynamicLocked()
@@ -622,11 +733,16 @@ func (s *TrustedClientStore) PinWithMetadata(fp, deviceName string) bool {
 }
 
 func (s *TrustedClientStore) Rename(fp, newName string) bool {
+	return s.UpdateMetadata(fp, newName, "", false)
+}
+
+func (s *TrustedClientStore) UpdateMetadata(fp, newName, deviceType string, updateType bool) bool {
 	norm := NormalizeFingerprint(fp)
 	cleanName := SanitizeDeviceName(newName)
 	if len(norm) != 64 || cleanName == "" {
 		return false
 	}
+	cleanType := NormalizeDeviceType(deviceType)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing, hasDyn := s.dynamic[norm]
@@ -635,6 +751,9 @@ func (s *TrustedClientStore) Rename(fp, newName string) bool {
 	}
 	existing.Fingerprint = norm
 	existing.Name = cleanName
+	if updateType {
+		existing.DeviceType = cleanType
+	}
 	if existing.PairedAtMs == 0 {
 		existing.PairedAtMs = time.Now().UnixMilli()
 	}

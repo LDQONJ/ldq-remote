@@ -82,6 +82,7 @@ type jniFingerprintResponse struct {
 type jniPairRequest struct {
 	IdentityDir string `json:"identityDir"`
 	DeviceName  string `json:"deviceName"`
+	DeviceType  string `json:"deviceType,omitempty"`
 	QRURI       string `json:"qrUri,omitempty"`
 	PinCode     string `json:"pinCode,omitempty"`
 	ServerHost  string `json:"serverHost,omitempty"`
@@ -200,6 +201,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
 		IdentityDir: req.IdentityDir,
 		DeviceName:  req.DeviceName,
+		DeviceType:  req.DeviceType,
 		QRURI:       req.QRURI,
 		PinCode:     req.PinCode,
 		ServerAddr:  srvAddr,

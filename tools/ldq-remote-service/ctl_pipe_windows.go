@@ -81,11 +81,14 @@ func StartControlPipeServerWithSDDL(ctx context.Context, pipeName, sddl string, 
 		return nil, fmt.Errorf("create pipe stop event: %w", err)
 	}
 
-	firstPipe, err := createControlPipeInstance(pipePtr, sa)
+	curSlot, err := startPipeAcceptSlot(pipePtr, sa)
 	if err != nil {
 		_ = windows.CloseHandle(stopEvt)
 		return nil, err
 	}
+	// Pre-arm a standby ConnectNamedPipe instance in the kernel before returning so the
+	// very first caller and rapid back-to-back callers always hit a listening pipe handle.
+	standbySlot, _ := startPipeAcceptSlot(pipePtr, sa)
 
 	srvCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -101,44 +104,53 @@ func StartControlPipeServerWithSDDL(ctx context.Context, pipeName, sddl string, 
 	go func() {
 		defer wg.Done()
 		defer windows.CloseHandle(stopEvt)
+		defer func() {
+			discardPipeAcceptSlot(curSlot)
+			discardPipeAcceptSlot(standbySlot)
+		}()
 
-		nextPipe := firstPipe
 		for {
-			if nextPipe == 0 {
-				var cErr error
-				nextPipe, cErr = createControlPipeInstance(pipePtr, sa)
-				if cErr != nil {
-					select {
-					case <-srvCtx.Done():
-						return
-					default:
-						log.Printf("[pipe] ⚠️ 创建控制管道失败: %v", cErr)
-						time.Sleep(250 * time.Millisecond)
-						continue
+			if curSlot == nil {
+				if standbySlot != nil {
+					curSlot = standbySlot
+					standbySlot = nil
+				} else {
+					var sErr error
+					curSlot, sErr = startPipeAcceptSlot(pipePtr, sa)
+					if sErr != nil {
+						select {
+						case <-srvCtx.Done():
+							return
+						default:
+							log.Printf("[pipe] ⚠️ 创建控制管道失败: %v", sErr)
+							time.Sleep(250 * time.Millisecond)
+							continue
+						}
 					}
 				}
 			}
+			if standbySlot == nil {
+				standbySlot, _ = startPipeAcceptSlot(pipePtr, sa)
+			}
 
-			accepted, ok := acceptControlPipeClient(nextPipe, stopEvt)
+			acceptedPipe, ok := awaitPipeAcceptSlot(curSlot, stopEvt)
+			curSlot = standbySlot
+			standbySlot = nil
 			if !ok {
-				_ = windows.CloseHandle(nextPipe)
-				nextPipe = 0
 				if srvCtx.Err() != nil {
 					return
 				}
 				continue
 			}
-
-			// Prepare the following listening instance immediately while serving this client.
-			connPipe := nextPipe
-			nextPipe = 0
-			_ = accepted
+			if standbySlot == nil {
+				standbySlot, _ = startPipeAcceptSlot(pipePtr, sa)
+			}
 
 			wg.Add(1)
 			go func(h windows.Handle) {
 				defer wg.Done()
 				handleControlPipeConn(srvCtx, h, handler)
-			}(connPipe)
+			}(acceptedPipe)
 		}
 	}()
 
@@ -186,7 +198,7 @@ func CallControlPipe(ctx context.Context, pipeName string, req PipeRequest) (Pip
 			_, _, _ = procWaitNamedPipeW.Call(uintptr(unsafe.Pointer(pipePtr)), 300)
 			continue
 		}
-		return PipeResponse{}, cErr
+		return PipeResponse{}, fmt.Errorf("pipe CreateFile: %w", cErr)
 	}
 	defer windows.CloseHandle(h)
 
@@ -195,11 +207,11 @@ func CallControlPipe(ctx context.Context, pipeName string, req PipeRequest) (Pip
 		return PipeResponse{}, err
 	}
 	if err := writePipeAll(ctx, h, payload); err != nil {
-		return PipeResponse{}, err
+		return PipeResponse{}, fmt.Errorf("pipe write: %w", err)
 	}
 	line, err := readPipeLine(ctx, h)
 	if err != nil {
-		return PipeResponse{}, err
+		return PipeResponse{}, fmt.Errorf("pipe read: %w", err)
 	}
 	var resp PipeResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
@@ -225,34 +237,102 @@ func createControlPipeInstance(pipePtr *uint16, sa *windows.SecurityAttributes) 
 	return h, nil
 }
 
-func acceptControlPipeClient(h windows.Handle, stopEvt windows.Handle) (windows.Handle, bool) {
+type pipeAcceptSlot struct {
+	h          windows.Handle
+	connectEvt windows.Handle
+	ov         windows.Overlapped
+	immediate  bool
+	pending    bool
+}
+
+func startPipeAcceptSlot(pipePtr *uint16, sa *windows.SecurityAttributes) (*pipeAcceptSlot, error) {
+	h, err := createControlPipeInstance(pipePtr, sa)
+	if err != nil {
+		return nil, err
+	}
 	connectEvt, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	slot := &pipeAcceptSlot{
+		h:          h,
+		connectEvt: connectEvt,
+		ov:         windows.Overlapped{HEvent: connectEvt},
+	}
+	cErr := windows.ConnectNamedPipe(h, &slot.ov)
+	switch {
+	case cErr == nil || errors.Is(cErr, windows.ERROR_PIPE_CONNECTED):
+		slot.immediate = true
+	case errors.Is(cErr, windows.ERROR_IO_PENDING):
+		slot.pending = true
+	default:
+		_ = windows.CloseHandle(connectEvt)
+		_ = windows.CloseHandle(h)
+		return nil, cErr
+	}
+	return slot, nil
+}
+
+func awaitPipeAcceptSlot(slot *pipeAcceptSlot, stopEvt windows.Handle) (windows.Handle, bool) {
+	if slot == nil || slot.h == 0 {
 		return 0, false
 	}
-	defer windows.CloseHandle(connectEvt)
+	h := slot.h
+	evt := slot.connectEvt
+	slot.h = 0
+	slot.connectEvt = 0
 
-	ov := windows.Overlapped{HEvent: connectEvt}
-	err = windows.ConnectNamedPipe(h, &ov)
-	switch {
-	case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
-		return h, true
-	case errors.Is(err, windows.ERROR_IO_PENDING):
-		waitHandles := []windows.Handle{connectEvt, stopEvt}
-		idx, wErr := windows.WaitForMultipleObjects(waitHandles, false, windows.INFINITE)
-		if wErr != nil || idx != windows.WAIT_OBJECT_0 {
-			_ = windows.CancelIoEx(h, &ov)
-			var ignored uint32
-			_ = windows.GetOverlappedResult(h, &ov, &ignored, true)
-			return 0, false
-		}
-		var transferred uint32
-		if rErr := windows.GetOverlappedResult(h, &ov, &transferred, false); rErr != nil {
-			return 0, false
+	if slot.immediate {
+		if evt != 0 {
+			_ = windows.CloseHandle(evt)
 		}
 		return h, true
-	default:
+	}
+	if !slot.pending {
+		if evt != 0 {
+			_ = windows.CloseHandle(evt)
+		}
+		_ = windows.CloseHandle(h)
 		return 0, false
+	}
+
+	waitHandles := []windows.Handle{evt, stopEvt}
+	idx, wErr := windows.WaitForMultipleObjects(waitHandles, false, windows.INFINITE)
+	if wErr != nil || idx != windows.WAIT_OBJECT_0 {
+		_ = windows.CancelIoEx(h, &slot.ov)
+		var ignored uint32
+		_ = windows.GetOverlappedResult(h, &slot.ov, &ignored, true)
+		_ = windows.CloseHandle(evt)
+		_ = windows.CloseHandle(h)
+		return 0, false
+	}
+	var transferred uint32
+	rErr := windows.GetOverlappedResult(h, &slot.ov, &transferred, false)
+	_ = windows.CloseHandle(evt)
+	if rErr != nil {
+		_ = windows.CloseHandle(h)
+		return 0, false
+	}
+	return h, true
+}
+
+func discardPipeAcceptSlot(slot *pipeAcceptSlot) {
+	if slot == nil {
+		return
+	}
+	if slot.h != 0 {
+		if slot.pending {
+			_ = windows.CancelIoEx(slot.h, &slot.ov)
+			var ignored uint32
+			_ = windows.GetOverlappedResult(slot.h, &slot.ov, &ignored, true)
+		}
+		_ = windows.CloseHandle(slot.h)
+		slot.h = 0
+	}
+	if slot.connectEvt != 0 {
+		_ = windows.CloseHandle(slot.connectEvt)
+		slot.connectEvt = 0
 	}
 }
 

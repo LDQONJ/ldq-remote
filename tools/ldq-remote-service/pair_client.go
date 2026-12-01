@@ -16,6 +16,7 @@ import (
 type PairHostRequest struct {
 	IdentityDir      string `json:"identityDir"`
 	DeviceName       string `json:"deviceName"`
+	DeviceType       string `json:"deviceType,omitempty"`
 	QRURI            string `json:"qrUri,omitempty"`
 	PinCode          string `json:"pinCode,omitempty"`
 	ServerAddr       string `json:"serverAddr,omitempty"`
@@ -447,6 +448,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				AuthKind:    "pin",
 				Protocol:    pairProtocolSPAKE2,
 				DeviceName:  SanitizeDeviceName(req.DeviceName),
+				DeviceType:  NormalizeDeviceType(req.DeviceType),
 				ClientFP:    identity.Fingerprint,
 				ClientNonce: clientNonce,
 				PakeMsgAHex: hex.EncodeToString(msgA),
@@ -496,6 +498,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			reqFrame := PairEnrollRequest{
 				AuthKind:    authKind,
 				DeviceName:  SanitizeDeviceName(req.DeviceName),
+				DeviceType:  NormalizeDeviceType(req.DeviceType),
 				ClientFP:    identity.Fingerprint,
 				ClientNonce: clientNonce,
 				ProofHex:    hex.EncodeToString(proof),

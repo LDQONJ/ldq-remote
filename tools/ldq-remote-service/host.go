@@ -2285,7 +2285,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		if cErr != nil {
 			gotClientConfirm = nil
 		}
-		usedKey, fErr := h.pairing.FinishPinSPAKE2(gotClientConfirm, wantClientConfirm, req.DeviceName, clientFP)
+		usedKey, fErr := h.pairing.FinishPinSPAKE2WithMeta(gotClientConfirm, wantClientConfirm, req.DeviceName, req.DeviceType, clientFP)
 		if fErr != nil {
 			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
 			log.Printf("[host] ❌ 设备配对确认失败 (remote=%s fp=%s err=%v)",
@@ -2299,8 +2299,8 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		if hErr != nil {
 			gotProof = nil
 		}
-		usedSecret, vErr := h.pairing.VerifyAndConsumeEnroll(
-			req.AuthKind, ekm, clientFP, h.identity.Fingerprint, req.ClientNonce, gotProof, req.DeviceName,
+		usedSecret, vErr := h.pairing.VerifyAndConsumeEnrollWithMeta(
+			req.AuthKind, ekm, clientFP, h.identity.Fingerprint, req.ClientNonce, gotProof, req.DeviceName, req.DeviceType,
 		)
 		if vErr != nil {
 			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
@@ -2315,7 +2315,8 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 
 	h.recordAuthSuccess(conn.RemoteAddr(), clientFP)
 	cleanName := SanitizeDeviceName(req.DeviceName)
-	h.trusted.PinWithMetadata(clientFP, cleanName)
+	cleanType := NormalizeDeviceType(req.DeviceType)
+	h.trusted.PinWithDeviceMeta(clientFP, cleanName, cleanType)
 
 	if cancelLookupKey != "" && h.hasServerTargets() {
 		h.sendPairRegisterPacket(cancelLookupKey, 0)

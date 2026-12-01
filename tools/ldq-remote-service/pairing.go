@@ -56,6 +56,7 @@ type PairingStatusReply struct {
 	FailedAttempts    int    `json:"failedAttempts"`
 	MaxAttempts       int    `json:"maxAttempts"`
 	PairedDeviceName  string `json:"pairedDeviceName,omitempty"`
+	PairedDeviceType  string `json:"pairedDeviceType,omitempty"`
 	PairedFingerprint string `json:"pairedFingerprint,omitempty"`
 }
 
@@ -77,6 +78,7 @@ type PairEnrollRequest struct {
 	AuthKind    string `json:"authKind"` // "qr" | "pin"
 	Protocol    string `json:"protocol,omitempty"`
 	DeviceName  string `json:"deviceName"`
+	DeviceType  string `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
 	ClientFP    string `json:"clientFingerprint"`
 	ClientNonce string `json:"clientNonce"`
 	ProofHex    string `json:"proofHex,omitempty"`
@@ -652,6 +654,7 @@ type pairingSession struct {
 	failedAttempts    int
 	maxAttempts       int
 	pairedDeviceName  string
+	pairedDeviceType  string
 	pairedFingerprint string
 }
 
@@ -854,6 +857,17 @@ func (m *PairingManager) FinishPinSPAKE2(
 	deviceName string,
 	clientFP string,
 ) (pairLookupKey string, err error) {
+	return m.FinishPinSPAKE2WithMeta(gotClientConfirm, wantClientConfirm, deviceName, "", clientFP)
+}
+
+// FinishPinSPAKE2WithMeta verifies Round 2 client confirmation MAC, stores device type, and consumes the session.
+func (m *PairingManager) FinishPinSPAKE2WithMeta(
+	gotClientConfirm []byte,
+	wantClientConfirm []byte,
+	deviceName string,
+	deviceType string,
+	clientFP string,
+) (pairLookupKey string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -879,6 +893,7 @@ func (m *PairingManager) FinishPinSPAKE2(
 	m.cur.consumed = true
 	m.cur.active = false
 	m.cur.pairedDeviceName = cleanName
+	m.cur.pairedDeviceType = NormalizeDeviceType(deviceType)
 	m.cur.pairedFingerprint = NormalizeFingerprint(clientFP)
 	m.cur.invalidReason = ""
 	return m.cur.pairLookupKey, nil
@@ -894,6 +909,20 @@ func (m *PairingManager) VerifyAndConsumeEnroll(
 	clientNonceHex string,
 	gotProof []byte,
 	deviceName string,
+) (usedSecret string, err error) {
+	return m.VerifyAndConsumeEnrollWithMeta(authKind, ekm, clientFP, hostFP, clientNonceHex, gotProof, deviceName, "")
+}
+
+// VerifyAndConsumeEnrollWithMeta verifies the pairing proof, stores device type, and marks the session consumed.
+func (m *PairingManager) VerifyAndConsumeEnrollWithMeta(
+	authKind string,
+	ekm []byte,
+	clientFP string,
+	hostFP string,
+	clientNonceHex string,
+	gotProof []byte,
+	deviceName string,
+	deviceType string,
 ) (usedSecret string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -933,6 +962,7 @@ func (m *PairingManager) VerifyAndConsumeEnroll(
 	m.cur.consumed = true
 	m.cur.active = false
 	m.cur.pairedDeviceName = cleanName
+	m.cur.pairedDeviceType = NormalizeDeviceType(deviceType)
 	m.cur.pairedFingerprint = NormalizeFingerprint(clientFP)
 	m.cur.invalidReason = ""
 	return secret, nil
@@ -975,6 +1005,7 @@ func (m *PairingManager) snapshotLocked(now time.Time) PairingStatusReply {
 		FailedAttempts:    m.cur.failedAttempts,
 		MaxAttempts:       m.cur.maxAttempts,
 		PairedDeviceName:  m.cur.pairedDeviceName,
+		PairedDeviceType:  m.cur.pairedDeviceType,
 		PairedFingerprint: m.cur.pairedFingerprint,
 	}
 }

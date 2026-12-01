@@ -886,4 +886,23 @@ class TunnelClientManagerTest {
       merged[0].relayServers,
     )
   }
+
+  @Test
+  fun buildPairRequestJsonIncludesDeviceType() {
+    val tabletJson = TunnelClientManager.buildPairRequestJson(
+      identityDir = "/data/user/0/com.ldq.rdp/files/ldq-tunnel",
+      deviceName = "samsung SM-X800",
+      pinCode = "ABCDE12345",
+      deviceType = "tablet",
+    )
+    assertTrue(tabletJson.contains(""""deviceType":"tablet""""))
+
+    val phoneJson = TunnelClientManager.buildPairRequestJson(
+      identityDir = "/data/user/0/com.ldq.rdp/files/ldq-tunnel",
+      deviceName = "samsung SM-S9080",
+      pinCode = "ABCDE12345",
+      deviceType = "mobile",
+    )
+    assertTrue(phoneJson.contains(""""deviceType":"mobile""""))
+  }
 }

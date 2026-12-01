@@ -138,6 +138,9 @@ func (m *mockPipeHandler) HandleControlPipeRequest(req tunnel.PipeRequest) tunne
 		for i := range m.clients {
 			if m.clients[i].Fingerprint == target {
 				m.clients[i].Name = req.ClientName
+				if req.UpdateDeviceType {
+					m.clients[i].DeviceType = tunnel.NormalizeDeviceType(req.ClientDeviceType)
+				}
 			}
 		}
 		return tunnel.PipeResponse{OK: true, Status: m.statusLocked()}
@@ -263,11 +266,13 @@ func (m *mockPipeHandler) statusLocked() *tunnel.PipeStatusReply {
 	clients := make([]tunnel.AuthorizedClientInfo, 0, len(m.clients))
 	for _, rec := range m.clients {
 		clients = append(clients, tunnel.AuthorizedClientInfo{
-			Fingerprint:      rec.Fingerprint,
-			ShortFingerprint: tunnel.ShortFingerprint(rec.Fingerprint),
-			Name:             rec.Name,
-			PairedAtMs:       rec.PairedAtMs,
-			Source:           "pinned",
+			Fingerprint:         rec.Fingerprint,
+			ShortFingerprint:    tunnel.ShortFingerprint(rec.Fingerprint),
+			Name:                rec.Name,
+			DeviceType:          tunnel.NormalizeDeviceType(rec.DeviceType),
+			EffectiveDeviceType: tunnel.ResolveClientDeviceType(rec.Name, rec.DeviceType),
+			PairedAtMs:          rec.PairedAtMs,
+			Source:              "pinned",
 		})
 	}
 	return &tunnel.PipeStatusReply{
@@ -326,6 +331,15 @@ func TestAppApplyConfigAndRemoveClientOverPipe(t *testing.T) {
 	}
 	if len(renamedSnap.AuthorizedClients) != 1 || renamedSnap.AuthorizedClients[0].Name != "Xiaomi Pad 7" {
 		t.Fatalf("expected renamed client, got %+v", renamedSnap.AuthorizedClients)
+	}
+
+	// Update device metadata including explicit deviceType override.
+	typedSnap, err := app.UpdateClientMeta(fp, "华为笔记本", "pc")
+	if err != nil {
+		t.Fatalf("UpdateClientMeta: %v", err)
+	}
+	if typedSnap.AuthorizedClients[0].DeviceType != "pc" || typedSnap.AuthorizedClients[0].EffectiveDeviceType != "pc" {
+		t.Fatalf("expected explicit deviceType=pc, got %+v", typedSnap.AuthorizedClients[0])
 	}
 
 	// Start/status/cancel pairing & QR DataURL encoding.

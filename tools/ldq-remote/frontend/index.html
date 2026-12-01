@@ -356,15 +356,27 @@
     </main>
   </div>
 
-  <!-- Clean Rename Modal -->
+  <!-- Clean Rename & Device Type Modal -->
   <div id="renameModal" class="modal-backdrop hidden">
     <div class="card modal-card">
-      <div class="card-title">重命名已配对设备</div>
+      <div class="card-title">编辑已配对设备</div>
       <p id="renameModalSub" class="muted mono-small"></p>
-      <input id="renameModalInput" type="text" maxlength="48" placeholder="例如：小米平板 7 / 主力手机" />
+      <label class="field">
+        <span>设备名称</span>
+        <input id="renameModalInput" type="text" maxlength="48" placeholder="例如：小米平板 7 / 主力手机 / 办公电脑" />
+      </label>
+      <div class="field">
+        <span>设备图标类型</span>
+        <div id="renameDeviceTypeChips" class="chip-group">
+          <button type="button" class="chip selected" data-type="">自动识别</button>
+          <button type="button" class="chip" data-type="pc">电脑</button>
+          <button type="button" class="chip" data-type="tablet">平板</button>
+          <button type="button" class="chip" data-type="mobile">手机</button>
+        </div>
+      </div>
       <div class="inline-end btn-row">
         <button id="renameCancelBtn" class="btn btn-outline">取消</button>
-        <button id="renameConfirmBtn" class="btn btn-primary">确定</button>
+        <button id="renameConfirmBtn" class="btn btn-primary">保存</button>
       </div>
     </div>
   </div>
