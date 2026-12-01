@@ -595,6 +595,12 @@ func TestPreDialP2PQualityFallbackAndDatagramCursor(t *testing.T) {
 	if stDisabled := cli.Status(); stDisabled.SuggestRelay || stDisabled.SuggestSwitch {
 		t.Fatalf("expected SetAutoSwitchRelay(false) to clear relay suggestion, got %+v", stDisabled)
 	}
+	if !isRelayRttAcceptableForSwitch(90.0, 0.0) {
+		t.Fatalf("expected reachable 0ms sub-tick relay probe RTT to be acceptable for relay fallback")
+	}
+	if isRelayRttAcceptableForSwitch(90.0, -1.0) || isRelayRttAcceptableForSwitch(90.0, 200.0) {
+		t.Fatalf("expected negative or slow relay RTT to stay rejected")
+	}
 }
 
 func TestProxyStreamHostRecoversWhenIDRAborts(t *testing.T) {

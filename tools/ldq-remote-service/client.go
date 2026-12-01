@@ -1790,8 +1790,9 @@ func applyMonitorBurstOutcome(st *routeMonitorState, got, total int) {
 
 // isRelayRttAcceptableForSwitch guards against sacrificing a responsive P2P session
 // (e.g. ~90ms) for a much slower relay (e.g. 150ms+/200ms+).
+// Note: reachable loopback/LAN probes can legitimately measure 0ms on coarse OS clocks.
 func isRelayRttAcceptableForSwitch(p2pRttMs, relayRttMs float64) bool {
-	if relayRttMs <= 0 {
+	if relayRttMs < 0 || math.IsNaN(relayRttMs) || math.IsInf(relayRttMs, 0) {
 		return false
 	}
 	if p2pRttMs <= 0 {
