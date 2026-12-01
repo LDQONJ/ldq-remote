@@ -105,6 +105,7 @@ struct ViewerApp {
   int sizingCornerWidthDrives = -1;
   WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
   std::string statusNotice;
+  bool transientNoticeActive = false;
 
   std::mutex msgMu;
   std::vector<ControlMessage> pendingMsgs;
@@ -208,6 +209,16 @@ void refreshHudState(ViewerApp* app) {
       app->isHostUpdating,
       app->hostUpdatingWaitSec,
       app->isReconnecting);
+}
+
+void setTransientStatusNotice(ViewerApp* app, std::string msg, UINT durationMs = 5000) {
+  if (!app) return;
+  app->statusNotice = std::move(msg);
+  app->transientNoticeActive = true;
+  if (app->mainHwnd) {
+    SetTimer(app->mainHwnd, kTimerResizeNoticeClear, durationMs, nullptr);
+  }
+  refreshHudState(app);
 }
 
 void syncRdpViewport(ViewerApp* app) {
@@ -362,6 +373,7 @@ void enterHostUpdatingState(ViewerApp* app, int waitSec, const std::string& msg)
   app->isConnected = false;
   app->isConnecting = false;
   app->isAdaptingResolution = false;
+  app->transientNoticeActive = false;
   if (app->mainHwnd) {
     KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
     KillTimer(app->mainHwnd, kTimerResizeNoticeClear);
@@ -387,6 +399,7 @@ void enterReconnectingState(ViewerApp* app, const std::string& msg) {
   app->isConnected = false;
   app->isConnecting = true;
   app->isAdaptingResolution = false;
+  app->transientNoticeActive = false;
   if (app->mainHwnd) {
     KillTimer(app->mainHwnd, kTimerResizeNoticeClear);
   }
@@ -413,6 +426,10 @@ void setTempInterceptSuspended(ViewerApp* app, bool suspend, const char* reason)
     app->tempInterceptSuspended = true;
     app->suspendedLostFocus = false;
     releaseRemoteModifiersOnTempSuspend(app);
+    if (app->mainHwnd) {
+      KillTimer(app->mainHwnd, kTimerResizeNoticeClear);
+    }
+    app->transientNoticeActive = false;
     app->statusNotice = "已按 Ctrl+Alt 临时暂停快捷键拦截（点击画面、切回获焦或再按 Ctrl+Alt 恢复）";
     logViewer("[hook] temporary intercept suspended reason=%s", reason ? reason : "unknown");
     syncInterceptAndHud(app);
@@ -425,15 +442,16 @@ void setTempInterceptSuspended(ViewerApp* app, bool suspend, const char* reason)
   if (!app->tempInterceptSuspended) return;
   app->tempInterceptSuspended = false;
   app->suspendedLostFocus = false;
-  if (app->cfg.interceptSystemKeys) {
-    app->statusNotice = "已恢复前台焦点快捷键拦截";
-  }
   logViewer("[hook] temporary intercept resumed reason=%s", reason ? reason : "unknown");
   syncInterceptAndHud(app);
   if (!app->isDirectStream) {
     app->interceptor.promoteHookToFront();
   }
-  refreshHudState(app);
+  if (app->cfg.interceptSystemKeys) {
+    setTransientStatusNotice(app, "已恢复前台焦点快捷键拦截", 4000);
+  } else {
+    refreshHudState(app);
+  }
 }
 
 void applyInterceptToggle(ViewerApp* app, bool enabled, bool persistToDesktop) {
@@ -441,13 +459,14 @@ void applyInterceptToggle(ViewerApp* app, bool enabled, bool persistToDesktop) {
   app->cfg.interceptSystemKeys = enabled;
   app->tempInterceptSuspended = false;
   app->suspendedLostFocus = false;
+  std::string notice;
   if (!app->isDirectStream) {
     app->rdp.updateKeyboardHookMode(enabled);
   }
   if (!app->isDirectStream && enabled && app->isConnected && app->rdp.appliedKeyboardHookMode() == 0) {
-    app->statusNotice = "已开启快捷键拦截（当前会话启动时未启用系统钩子，重连后 Win/Alt+Tab 生效）";
+    notice = "已开启快捷键拦截（当前会话启动时未启用系统钩子，重连后 Win/Alt+Tab 生效）";
   } else {
-    app->statusNotice = enabled
+    notice = enabled
         ? "已开启前台焦点快捷键拦截"
         : "已关闭快捷键拦截（系统快捷键仅在本机生效）";
   }
@@ -455,7 +474,7 @@ void applyInterceptToggle(ViewerApp* app, bool enabled, bool persistToDesktop) {
     persistViewerConfigToDesktop(app);
   }
   syncInterceptAndHud(app);
-  refreshHudState(app);
+  setTransientStatusNotice(app, std::move(notice), 4000);
 }
 
 void applyFullscreenMode(ViewerApp* app, bool wantFullscreen) {
@@ -890,10 +909,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               app->statusNotice.clear();
             }
             cleared = true;
-          } else if (!app->statusNotice.empty() &&
-                     app->statusNotice.find("暂不提供中继服务") != std::string::npos) {
-            app->statusNotice.clear();
-            cleared = true;
+          }
+          if (app->transientNoticeActive) {
+            app->transientNoticeActive = false;
+            if (!app->isHostUpdating && !app->isReconnecting && !app->statusNotice.empty()) {
+              app->statusNotice.clear();
+              cleared = true;
+            }
           }
           if (cleared) {
             refreshHudState(app);
@@ -974,6 +996,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               app->isConnected = true;
               app->isAdaptingResolution = false;
               KillTimer(hwnd, kTimerResizeNoticeClear);
+              app->transientNoticeActive = false;
               app->statusNotice.clear();
               app->directStream.syncWindowResolutionIfDynamic();
               int aw = 0, ah = 0;
@@ -992,6 +1015,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             case StreamUiEvent::Kind::RESIZING: {
               app->isAdaptingResolution = true;
+              app->transientNoticeActive = false;
               char buf[96];
               std::snprintf(buf, sizeof(buf), "正在适配分辨率 %d×%d，画面将短暂刷新...", ev.width, ev.height);
               app->statusNotice = buf;
@@ -1026,19 +1050,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (const auto& m : batch) {
           if (m.cmd == "stats") {
             app->telemetry = m.telemetry;
-            if (!m.telemetry.notice.empty() &&
-                app->statusNotice.find("暂不提供中继服务") == std::string::npos) {
+            if (!m.telemetry.notice.empty() && !app->transientNoticeActive) {
               app->statusNotice = m.telemetry.notice;
             }
             refreshHudState(app);
           } else if (m.cmd == "route_switch_failed") {
-            app->statusNotice = m.message.empty() ? "切换线路失败" : m.message;
-            SetTimer(hwnd, kTimerResizeNoticeClear, 5000, nullptr);
-            refreshHudState(app);
+            setTransientStatusNotice(app, m.message.empty() ? "切换线路失败" : m.message, 5000);
           } else if (m.cmd == "host_updating") {
             enterHostUpdatingState(app, m.waitSec, m.message);
           } else if (m.cmd == "reconnect" && !m.reconnectHost.empty() && m.reconnectPort > 0) {
             clearHostUpdatingState(app);
+            app->transientNoticeActive = false;
             app->cfg.host = m.reconnectHost;
             app->cfg.port = m.reconnectPort;
             KillTimer(hwnd, kTimerRdpAutoRecover);
@@ -1300,8 +1322,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   hudCb.onSyncClipboard = [&]() {
     if (app->isDirectStream) {
       if (app->directStream.syncClipboardNow()) {
-        app->statusNotice = "已同步本地剪贴板到远程主机";
-        refreshHudState(app.get());
+        setTransientStatusNotice(app.get(), "已同步本地剪贴板到远程主机", 4000);
       }
       ::SetFocus(app->mainHwnd);
     }
@@ -1345,13 +1366,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   };
   hudCb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
     if (ldq_viewer::hud_fmt::isTargetRouteRelayDisabled(app->telemetry, kind, addr)) {
-      app->statusNotice = "当前节点仅提供P2P打洞直连远控，暂不提供中继服务";
-      SetTimer(app->mainHwnd, kTimerResizeNoticeClear, 5000, nullptr);
-      refreshHudState(app.get());
+      setTransientStatusNotice(app.get(), "当前节点仅提供P2P打洞直连远控，暂不提供中继服务", 5000);
       return;
     }
-    app->statusNotice = "正在切换传输线路";
-    refreshHudState(app.get());
+    setTransientStatusNotice(app.get(), "正在切换传输线路", 5000);
     app->ctrl.sendSwitchRoute(kind, addr);
   };
   hudCb.onToggleIntercept = [&](bool enabled) {

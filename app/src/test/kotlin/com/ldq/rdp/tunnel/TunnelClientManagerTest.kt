@@ -321,11 +321,18 @@ class TunnelClientManagerTest {
       autoSwitchRelay = true,
     )
     assertTrue(TunnelClientManager.buildStartConfigJson(TunnelClientManager.resolveEndpointConfig(p2pProfile)).contains("\"autoSwitchRelay\":true"))
-    assertTrue(
-      TunnelClientManager.buildStartConfigJson(
-        TunnelClientManager.resolveEndpointConfig(p2pProfile.copy(autoSwitchRelay = false)),
-      ).contains("\"autoSwitchRelay\":false"),
+    val lockedP2pCfg = TunnelClientManager.resolveEndpointConfig(p2pProfile.copy(autoSwitchRelay = false))
+    assertFalse(lockedP2pCfg.allowRelayFallback)
+    assertFalse(lockedP2pCfg.autoSwitchRelay)
+    assertEquals("p2p", lockedP2pCfg.mode)
+    assertTrue(TunnelClientManager.buildStartConfigJson(lockedP2pCfg).contains("\"autoSwitchRelay\":false"))
+
+    val manualRelayOverrideCfg = TunnelClientManager.resolveEndpointConfig(
+      p2pProfile.copy(autoSwitchRelay = false),
+      preferredRoute = "relay-v4",
     )
+    assertEquals("relay", manualRelayOverrideCfg.mode)
+    assertTrue(manualRelayOverrideCfg.allowRelayFallback)
 
     // 1. 90ms P2P must NEVER auto-switch onto 205ms relay even if tunnel suggests it.
     val slowRelaySnap = TunnelStatusSnapshot(
@@ -367,6 +374,27 @@ class TunnelClientManagerTest {
       ),
     )
     assertEquals("p2p-v6", TunnelClientManager.resolveAutoSwitchTarget(dualStackSnap, p2pProfile.copy(autoSwitchRelay = false)))
+
+    // 4. Failover route selection after disconnect must stay on P2P when autoSwitchRelay=false.
+    val relayRecommendedSnap = TunnelStatusSnapshot(
+      connected = false,
+      mode = "p2p",
+      activeRoute = "p2p-v4",
+      recommendedRoute = "relay-v4",
+      recommendedAddr = "203.0.113.10:34880",
+      candidateStats = listOf(
+        RouteQualitySnapshot(kind = "relay-v4", addr = "203.0.113.10:34880", reachable = true, rttMs = 40.0),
+      ),
+    )
+    val lockedFailover = com.ldq.rdp.rdp.DirectStreamEngine.selectFailoverRouteTarget(
+      profile = p2pProfile.copy(autoSwitchRelay = false),
+      tunnelSnap = relayRecommendedSnap,
+      currentPreferredRoute = "",
+      currentPreferredAddr = "",
+      forceSwitchAltRelay = false,
+      clearPinnedWhenUnavailable = false,
+    )
+    assertEquals("", lockedFailover.route)
   }
 
   @Test

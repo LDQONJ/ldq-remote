@@ -84,6 +84,19 @@ class HudOverlay {
     }
     return false;
   }
+  bool hasVisibleSubpageNoticeForTest(const std::wstring& exactText) const {
+    if (activeTab_ == 0) return false;
+    for (const auto& pt : panelTexts_) {
+      if (!pt.scrollable && pt.text == exactText &&
+          pt.rc.top >= panelTitleDividerY_ && pt.rc.bottom <= panelHeaderBottom_ &&
+          pt.rc.bottom <= panelFooterTop_ && pt.rc.bottom > pt.rc.top) {
+        return true;
+      }
+    }
+    return false;
+  }
+  int panelHeaderBottomForTest() const { return panelHeaderBottom_; }
+  int panelTitleDividerYForTest() const { return panelTitleDividerY_; }
   bool hasPanelHitLabel(const std::wstring& exactLabel) const {
     for (const auto& item : panelHits_) {
       if (item.label == exactLabel) return true;
@@ -183,9 +196,18 @@ class HudOverlay {
   };
 
   struct PanelCard {
+    enum class Tone {
+      DEFAULT = 0,
+      INFO = 1,
+      WARNING = 2,
+      DANGER = 3,
+    };
     RECT rc{};
     int radius = 12;
     bool elevated = false;
+    Tone tone = Tone::DEFAULT;
+    bool scrollable = true;
+    bool accentDot = false;
   };
 
   struct PanelDivider {
@@ -202,6 +224,7 @@ class HudOverlay {
     bool alignRight = false;
     bool alignCenter = false;
     bool scrollable = true;
+    bool wrapText = false;
   };
 
   struct PanelRouteBadge {
@@ -306,6 +329,7 @@ class HudOverlay {
   int panelW_ = 432;
   int panelH_ = 520;
   int panelContentH_ = 0;
+  int panelTitleDividerY_ = 0;
   int panelHeaderBottom_ = 0;
   int panelFooterTop_ = 0;
   int panelScrollY_ = 0;

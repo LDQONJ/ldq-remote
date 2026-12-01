@@ -171,9 +171,9 @@ inline bool isRelayRouteActive(const ViewerConfig& cfg, const ViewerTelemetry& t
 
 inline std::string resolveHudTransportModeLabel(const ViewerConfig& cfg, const ViewerTelemetry& telemetry) {
   if (isRelayRouteActive(cfg, telemetry)) {
-    bool isAuto = (cfg.transportMode == "P2P_FIRST") ||
-                  (telemetry.modeLabel.find("自动") != std::string::npos) ||
-                  containsIgnoreCase(telemetry.modeLabel, "auto");
+    bool isAuto = !telemetry.modeLabel.empty()
+        ? (telemetry.modeLabel.find("自动") != std::string::npos || containsIgnoreCase(telemetry.modeLabel, "auto"))
+        : (cfg.transportMode == "P2P_FIRST");
     return isAuto ? "Relay (Auto)" : "Relay";
   }
   if (cfg.transportMode == "DIRECT_TCP" &&
@@ -269,6 +269,37 @@ inline uint64_t resolveEffectiveRxBytesPerSec(
     return static_cast<uint64_t>(streamRxMbps * 125000.0);
   }
   return 0;
+}
+
+enum class HudNoticeTone {
+  Info = 0,
+  Warning = 1,
+  Danger = 2,
+};
+
+inline HudNoticeTone classifyStatusNoticeTone(
+    const std::string& statusNotice,
+    bool isAdaptingResolution,
+    bool isTempSuspended) {
+  if (isAdaptingResolution || isTempSuspended) {
+    return HudNoticeTone::Warning;
+  }
+  if (statusNotice.empty()) {
+    return HudNoticeTone::Info;
+  }
+  if (statusNotice.find("\xE6\x9A\x82\xE4\xB8\x8D\xE6\x8F\x90\xE4\xBE\x9B\xE4\xB8\xAD\xE7\xBB\xA7\xE6\x9C\x8D\xE5\x8A\xA1") != std::string::npos ||
+      statusNotice.find("\xE4\xBB\x85\xE6\x8F\x90\xE4\xBE\x9BP2P") != std::string::npos ||
+      statusNotice.find("\xE6\x9A\x82\xE5\x81\x9C") != std::string::npos ||
+      statusNotice.find("\xE6\xAD\xA3\xE5\x9C\xA8\xE9\x80\x82\xE9\x85\x8D\xE5\x88\x86\xE8\xBE\xA8\xE7\x8E\x87") != std::string::npos) {
+    return HudNoticeTone::Warning;
+  }
+  if (statusNotice.find("\xE5\xA4\xB1\xE8\xB4\xA5") != std::string::npos ||
+      statusNotice.find("\xE9\x94\x99\xE8\xAF\xAF") != std::string::npos ||
+      statusNotice.find("\xE4\xB8\x8D\xE5\x8F\xAF\xE8\xBE\xBE") != std::string::npos ||
+      statusNotice.find("\xE4\xB8\x8D\xE5\x8F\xAF\xE7\x94\xA8") != std::string::npos) {
+    return HudNoticeTone::Danger;
+  }
+  return HudNoticeTone::Info;
 }
 
 inline int64_t resolveEffectiveRetransTotal(int64_t streamRetransTotal, const ViewerTelemetry& telemetry) {

@@ -766,6 +766,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
                 Toast.LENGTH_LONG,
               ).show()
+              false
             } else {
               val updated = profile.copy(
                 transportMode = targetMode,
@@ -777,6 +778,7 @@ class RemoteSessionActivity : ComponentActivity() {
               profileRepository.upsertProfile(updated)
               engine.disconnect()
               engine.connect(updated)
+              true
             }
           },
           onReconnect = {
@@ -1148,7 +1150,7 @@ private fun RemoteSessionScreen(
   onSendCtrlAltDel: () -> Unit,
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
-  onSwitchTransportMode: (TransportMode) -> Unit,
+  onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
   onUpdateExtendState: (ExtendUiState, Boolean) -> Unit,
   onExtendSensitivityChanged: (Float) -> Unit,
@@ -1174,6 +1176,7 @@ private fun RemoteSessionScreen(
   var expandResPicker by remember { mutableStateOf(false) }
   var expandScalePicker by remember { mutableStateOf(false) }
   var expandProtocolConfig by remember { mutableStateOf(false) }
+  var networkInlineNotice by remember { mutableStateOf<String?>(null) }
   var showStatsHud by remember { mutableStateOf(true) }
   var wasToolbarExpanded by remember { mutableStateOf(false) }
   val focusManager = LocalFocusManager.current
@@ -1211,6 +1214,18 @@ private fun RemoteSessionScreen(
       expandResPicker = false
       expandScalePicker = false
       expandProtocolConfig = false
+      networkInlineNotice = null
+    }
+  }
+  LaunchedEffect(panelPage) {
+    if (panelPage != ControlPanelPage.NETWORK) {
+      networkInlineNotice = null
+    }
+  }
+  LaunchedEffect(networkInlineNotice) {
+    if (networkInlineNotice != null) {
+      delay(5000L)
+      networkInlineNotice = null
     }
   }
   var pendingProtocol by remember(profile.sessionProtocol) {
@@ -1653,7 +1668,10 @@ private fun RemoteSessionScreen(
           onDismiss = onDisconnect,
           secondaryLabel = if (canSwitchRelay) "切换中继" else null,
           onSecondary = if (canSwitchRelay) {
-            { onSwitchTransportMode(TransportMode.RELAY_ONLY) }
+            {
+              onSwitchTransportMode(TransportMode.RELAY_ONLY)
+              Unit
+            }
           } else {
             null
           },
@@ -1702,7 +1720,10 @@ private fun RemoteSessionScreen(
           onDismiss = onDisconnect,
           secondaryLabel = if (isError && canSwitchRelay) "切换中继" else null,
           onSecondary = if (isError && canSwitchRelay) {
-            { onSwitchTransportMode(TransportMode.RELAY_ONLY) }
+            {
+              onSwitchTransportMode(TransportMode.RELAY_ONLY)
+              Unit
+            }
           } else {
             null
           },
@@ -1977,6 +1998,34 @@ private fun RemoteSessionScreen(
             }
 
             HorizontalDivider(color = HairlineBorder)
+
+            val activeInlineNotice = if (panelPage == ControlPanelPage.NETWORK) networkInlineNotice else null
+            if (!activeInlineNotice.isNullOrBlank()) {
+              Surface(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 12.dp)
+                  .padding(top = 8.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = StatusWarning.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.55f)),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                  StatusDot(color = StatusWarning)
+                  Text(
+                    text = activeInlineNotice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusWarning,
+                  )
+                }
+              }
+            }
 
             Box(modifier = Modifier.weight(1f, fill = false)) {
               Column(
@@ -2446,8 +2495,13 @@ private fun RemoteSessionScreen(
                       PanelActionChip(
                         label = quickSwitch.label,
                         onClick = {
-                          onSwitchTransportMode(quickSwitch.targetMode)
-                          toolbarExpanded = false
+                          if (onSwitchTransportMode(quickSwitch.targetMode)) {
+                            networkInlineNotice = null
+                            toolbarExpanded = false
+                          } else {
+                            networkInlineNotice =
+                              com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER
+                          }
                         },
                         modifier = Modifier.weight(1f),
                       )

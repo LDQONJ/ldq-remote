@@ -227,11 +227,11 @@ func TestRemoteClientValidationAndTunnelConfig(t *testing.T) {
 		PeerCertFingerprint: strings.Repeat("b", 64),
 	})
 	cfgP2P := buildClientTunnelConfig(prof, app.stateDirOverride, "", "", "")
-	if cfgP2P.Mode != tunnel.ModeP2P || !cfgP2P.DisableAutoRelaySwitch || cfgP2P.ListenAddr != "127.0.0.1:0" {
+	if cfgP2P.Mode != tunnel.ModeP2P || !cfgP2P.DisableAutoRelaySwitch || cfgP2P.AllowRelayFallback || cfgP2P.ListenAddr != "127.0.0.1:0" {
 		t.Fatalf("unexpected P2P tunnel config: %+v", cfgP2P)
 	}
 	cfgRelaySwitch := buildClientTunnelConfig(prof, app.stateDirOverride, "relay-v6", "[2001:db8::1]:34880", "127.0.0.1:50000")
-	if cfgRelaySwitch.Mode != tunnel.ModeRelay || cfgRelaySwitch.PreferredRoute != "relay-v6" || cfgRelaySwitch.PreferredAddr != "[2001:db8::1]:34880" || cfgRelaySwitch.ListenAddr != "127.0.0.1:50000" {
+	if cfgRelaySwitch.Mode != tunnel.ModeRelay || !cfgRelaySwitch.AllowRelayFallback || cfgRelaySwitch.PreferredRoute != "relay-v6" || cfgRelaySwitch.PreferredAddr != "[2001:db8::1]:34880" || cfgRelaySwitch.ListenAddr != "127.0.0.1:50000" {
 		t.Fatalf("unexpected relay-switch tunnel config: %+v", cfgRelaySwitch)
 	}
 }

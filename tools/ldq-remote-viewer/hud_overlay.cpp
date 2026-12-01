@@ -179,6 +179,20 @@ int measureTextPxDWrite(const std::wstring& txt, IDWriteTextFormat* fmt) {
   return static_cast<int>(std::ceil(tm.widthIncludingTrailingWhitespace));
 }
 
+int measureWrappedTextHeightPxDWrite(const std::wstring& txt, IDWriteTextFormat* fmt, float maxWidth) {
+  if (!fmt || txt.empty() || maxWidth <= 1.0f) return 0;
+  D2DContext& ctx = getD2D();
+  if (!ctx.init()) return 0;
+  ComPtr<IDWriteTextLayout> layout;
+  if (FAILED(ctx.dwriteFactory->CreateTextLayout(
+          txt.c_str(), static_cast<UINT32>(txt.size()), fmt, maxWidth, 512.0f, &layout)) || !layout) {
+    return 0;
+  }
+  DWRITE_TEXT_METRICS tm{};
+  if (FAILED(layout->GetMetrics(&tm))) return 0;
+  return static_cast<int>(std::ceil(tm.height));
+}
+
 ComPtr<IDWriteTextFormat> createNetHudTextFormat(int dpi) {
   // Align with Android TransparentNetworkHud (Monospace Regular/slim, ~1.30x line-height ratio).
   return createTextFormat(
@@ -1339,13 +1353,68 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelTexts_.push_back(titlePt);
     }
   }
-  panelHeaderBottom_ = scalePx(56, dpi);
+  panelTitleDividerY_ = scalePx(56, dpi);
+  panelHeaderBottom_ = panelTitleDividerY_;
+
+  if (activeTab_ != 0 && !statusNotice_.empty()) {
+    std::wstring wNotice = utf8ToWide(statusNotice_);
+    if (!wNotice.empty()) {
+      auto fmtNoticeWrap = createTextFormat(
+          static_cast<float>(scalePx(12, dpi)),
+          DWRITE_FONT_WEIGHT_MEDIUM,
+          true,
+          DWRITE_TEXT_ALIGNMENT_LEADING,
+          DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+          /*noWrap=*/false);
+      int padX = scalePx(11, dpi);
+      int padY = scalePx(8, dpi);
+      int dotSz = scalePx(6, dpi);
+      int dotGap = scalePx(7, dpi);
+      int textLeft = pad + padX + dotSz + dotGap;
+      int textRight = panelW_ - pad - padX;
+      float maxTextW = static_cast<float>(max(scalePx(80, dpi), textRight - textLeft));
+      int measuredH = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(wNotice, fmtNoticeWrap.Get(), maxTextW));
+      int bannerTop = panelTitleDividerY_ + scalePx(8, dpi);
+      int bannerBottom = bannerTop + padY * 2 + measuredH;
+
+      const auto noticeTone = hud_fmt::classifyStatusNoticeTone(statusNotice_, isAdaptingResolution_, isTempSuspended_);
+      PanelCard::Tone cardTone = PanelCard::Tone::INFO;
+      int textColorRole = 0;
+      if (noticeTone == hud_fmt::HudNoticeTone::Warning) {
+        cardTone = PanelCard::Tone::WARNING;
+        textColorRole = 4;
+      } else if (noticeTone == hud_fmt::HudNoticeTone::Danger) {
+        cardTone = PanelCard::Tone::DANGER;
+        textColorRole = 5;
+      }
+
+      PanelCard bannerCard{};
+      bannerCard.rc = {pad, bannerTop, panelW_ - pad, bannerBottom};
+      bannerCard.radius = scalePx(10, dpi);
+      bannerCard.elevated = true;
+      bannerCard.tone = cardTone;
+      bannerCard.scrollable = false;
+      bannerCard.accentDot = true;
+      panelCards_.push_back(bannerCard);
+
+      PanelText bannerPt{};
+      bannerPt.rc = {textLeft, bannerTop + padY, textRight, bannerBottom - padY};
+      bannerPt.text = std::move(wNotice);
+      bannerPt.fontRole = 1;
+      bannerPt.colorRole = textColorRole;
+      bannerPt.scrollable = false;
+      bannerPt.wrapText = true;
+      panelTexts_.push_back(std::move(bannerPt));
+
+      panelHeaderBottom_ = bannerBottom + scalePx(4, dpi);
+    }
+  }
 
   // --- Scrollable Content ---
   auto fmtChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
   auto fmtTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
 
-  int cy = panelHeaderBottom_ + scalePx(12, dpi);
+  int cy = panelHeaderBottom_ + (panelHeaderBottom_ > panelTitleDividerY_ ? scalePx(8, dpi) : scalePx(12, dpi));
   int secTitleH = scalePx(18, dpi);
   int chipH = scalePx(30, dpi);
   int chipGap = scalePx(6, dpi);
@@ -2232,9 +2301,17 @@ void HudOverlay::renderPanel(int winX, int winY) {
   auto fSubRight = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
   auto fMonoRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
   auto fBodyRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  auto fBodyWrap = createTextFormat(
+      static_cast<float>(scalePx(12, dpi)),
+      DWRITE_FONT_WEIGHT_MEDIUM,
+      true,
+      DWRITE_TEXT_ALIGNMENT_LEADING,
+      DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+      /*noWrap=*/false);
 
   int pad = scalePx(12, dpi);
-  auto roleFont = [&](int r, bool alignRight, bool alignCenter) -> IDWriteTextFormat* {
+  auto roleFont = [&](int r, bool alignRight, bool alignCenter, bool wrapText = false) -> IDWriteTextFormat* {
+    if (wrapText) return fBodyWrap.Get();
     if (alignCenter && r == 0) return fSecCentered.Get();
     if (alignRight && r == 4) return fMonoRight.Get();
     if (alignRight && (r == 2 || r == 3 || r == 5)) return fSubRight.Get();
@@ -2255,6 +2332,39 @@ void HudOverlay::renderPanel(int winX, int winY) {
       case 4: return kStatusWarning;
       case 5: return kStatusDanger;
       default: return kTextPrimary;
+    }
+  };
+  auto drawPanelCard = [&](const PanelCard& card, float dy) {
+    D2D1_RECT_F rc = rectToD2D(card.rc, dy);
+    D2D1_COLOR_F fill = card.elevated ? kSurfaceElevated : kSurfaceSubtle;
+    D2D1_COLOR_F border = kHairlineBorder;
+    D2D1_COLOR_F dotColor = kAccentWhite;
+    switch (card.tone) {
+      case PanelCard::Tone::INFO:
+        fill = kSurfaceElevated;
+        border = kBorderStrong;
+        dotColor = kAccentWhite;
+        break;
+      case PanelCard::Tone::WARNING:
+        fill = rgba(245, 158, 11, 0.14f);
+        border = rgba(245, 158, 11, 0.55f);
+        dotColor = kStatusWarning;
+        break;
+      case PanelCard::Tone::DANGER:
+        fill = rgba(239, 68, 68, 0.14f);
+        border = rgba(239, 68, 68, 0.55f);
+        dotColor = kStatusDanger;
+        break;
+      case PanelCard::Tone::DEFAULT:
+      default:
+        break;
+    }
+    fillAndStrokeRoundedRect(rt, rc, static_cast<float>(card.radius), fill, border, 1.0f);
+    if (card.accentDot) {
+      float dotSz = static_cast<float>(scalePx(6, dpi));
+      float dotX = rc.left + static_cast<float>(scalePx(11, dpi));
+      float dotY = rc.top + ((rc.bottom - rc.top) - dotSz) * 0.5f;
+      fillCircle(rt, dotX, dotY, dotSz, dotColor);
     }
   };
 
@@ -2289,10 +2399,15 @@ void HudOverlay::renderPanel(int winX, int winY) {
     drawTextD2D(rt, wProto, badgeRc, fTagCentered.Get(), kTextSecondary);
 
     std::wstring subLine;
-    bool noticeWarning = false;
+    D2D1_COLOR_F subColor = kTextSecondary;
     if (!statusNotice_.empty()) {
       subLine = utf8ToWide(statusNotice_);
-      noticeWarning = (statusNotice_.find("暂不提供中继服务") != std::string::npos);
+      auto tone = hud_fmt::classifyStatusNoticeTone(statusNotice_, isAdaptingResolution_, isTempSuspended_);
+      if (tone == hud_fmt::HudNoticeTone::Warning) {
+        subColor = kStatusWarning;
+      } else if (tone == hud_fmt::HudNoticeTone::Danger) {
+        subColor = kStatusDanger;
+      }
     } else {
       std::string modeTxt = telemetry_.modeLabel.empty() ? hud_fmt::resolveHudTransportModeLabel(cfg_, telemetry_) : telemetry_.modeLabel;
       char resBuf[32];
@@ -2300,6 +2415,9 @@ void HudOverlay::renderPanel(int winX, int winY) {
       subLine = utf8ToWide(modeTxt + " · " + resBuf);
       if (isTempSuspended_) {
         subLine += L" · 拦截暂停";
+        subColor = kStatusWarning;
+      } else if (isAdaptingResolution_) {
+        subColor = kStatusWarning;
       }
     }
     drawTextD2D(
@@ -2308,14 +2426,14 @@ void HudOverlay::renderPanel(int winX, int winY) {
         D2D1::RectF(tx, static_cast<float>(hy + scalePx(21, dpi)),
                     static_cast<float>(panelW_ - pad - scalePx(56, dpi)), static_cast<float>(hy + scalePx(38, dpi))),
         fSub.Get(),
-        (isAdaptingResolution_ || noticeWarning) ? kStatusWarning : kTextSecondary);
+        subColor);
   }
 
   // Pixel-aligned hairline divider below fixed header
   {
     ComPtr<ID2D1SolidColorBrush> divBr;
     if (SUCCEEDED(rt->CreateSolidColorBrush(kHairlineBorder, &divBr)) && divBr) {
-      float hyLine = static_cast<float>(panelHeaderBottom_) + 0.5f;
+      float hyLine = static_cast<float>(panelTitleDividerY_) + 0.5f;
       rt->DrawLine(D2D1::Point2F(0.0f, hyLine), D2D1::Point2F(static_cast<float>(panelW_), hyLine), divBr.Get(), 1.0f);
     }
   }
@@ -2525,13 +2643,9 @@ void HudOverlay::renderPanel(int winX, int winY) {
     float dy = static_cast<float>(-panelScrollY_);
 
     for (const auto& card : panelCards_) {
-      fillAndStrokeRoundedRect(
-          rt,
-          rectToD2D(card.rc, dy),
-          static_cast<float>(card.radius),
-          card.elevated ? kSurfaceElevated : kSurfaceSubtle,
-          kHairlineBorder,
-          1.0f);
+      if (card.scrollable) {
+        drawPanelCard(card, dy);
+      }
     }
 
     for (const auto& tr : panelSegTracks_) {
@@ -2563,7 +2677,7 @@ void HudOverlay::renderPanel(int winX, int winY) {
         fillCircle(rt, tr.left - static_cast<float>(scalePx(14, dpi)), tr.top + ((tr.bottom - tr.top) - dotSz) * 0.5f,
                    dotSz, kStatusSuccess);
       }
-      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter), roleColor(pt.colorRole));
+      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter, pt.wrapText), roleColor(pt.colorRole));
     }
 
     for (const auto& sr : panelStaticRoutes_) {
@@ -2611,10 +2725,16 @@ void HudOverlay::renderPanel(int winX, int winY) {
     }
   }
 
+  for (const auto& card : panelCards_) {
+    if (!card.scrollable) {
+      drawPanelCard(card, 0.0f);
+    }
+  }
+
   for (const auto& pt : panelTexts_) {
     if (!pt.scrollable) {
       D2D1_RECT_F tr = rectToD2D(pt.rc, 0.0f);
-      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter), roleColor(pt.colorRole));
+      drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter, pt.wrapText), roleColor(pt.colorRole));
     }
   }
 

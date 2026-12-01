@@ -728,6 +728,7 @@ class TunnelClientManager(
       val serverPort = profile.tunnelPort.coerceIn(1, 65535)
       val room = profile.tunnelRoom.trim().ifBlank { "win-pc" }
       val isRelayOnly = profile.transportMode == TransportMode.RELAY_ONLY
+      val isExplicitRelay = isRelayRoute(preferredRoute)
       return TunnelEndpointConfig(
         serverHost = serverHost,
         serverPort = serverPort,
@@ -735,8 +736,8 @@ class TunnelClientManager(
         token = profile.tunnelToken,
         relayServers = explicitRelays,
         serverToken = profile.tunnelServerToken,
-        mode = if (isRelayOnly) "relay" else "p2p",
-        allowRelayFallback = !isRelayOnly,
+        mode = if (isRelayOnly || isExplicitRelay) "relay" else "p2p",
+        allowRelayFallback = if (isRelayOnly) false else (profile.autoSwitchRelay || isExplicitRelay),
         autoSwitchRelay = if (isRelayOnly) false else profile.autoSwitchRelay,
         identityDir = identityDir,
         peerFingerprint = profile.peerCertFingerprint.trim(),

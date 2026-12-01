@@ -856,6 +856,7 @@ havePeer:
 		prefRouteCheck = strings.TrimSpace(prefRouteCheck[:idx])
 	}
 	isExplicitRelayReq := cfg.Mode == ModeRelay || isRelayRoute(prefRouteCheck)
+	allowRelayDial := isExplicitRelayReq || (cfg.AllowRelayFallback && !cfg.DisableAutoRelaySwitch)
 	if isExplicitRelayReq {
 		if prefAddrCheck != "" {
 			if isAddrInBoolMap(prefAddrCheck, relayDisabledSnap) {
@@ -947,21 +948,21 @@ havePeer:
 		disabledSeen[key] = true
 		disabledRelays = append(disabledRelays, CandidateEndpoint{Kind: kind, Addr: addr.String()})
 	}
-	if cfg.Mode == ModeRelay || cfg.AllowRelayFallback {
-		for _, a := range sigSrv6 {
-			if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
-				recordDisabledRelay(RouteRelayV6, a)
-				continue
-			}
-			addCand(RouteRelayV6, a)
+	// Collect relay candidates whenever signaling servers exist so route telemetry and manual switch
+	// remain aware of relay health/capability; dialOrder decides whether relay dialing is permitted.
+	for _, a := range sigSrv6 {
+		if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
+			recordDisabledRelay(RouteRelayV6, a)
+			continue
 		}
-		for _, a := range sigSrv4 {
-			if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
-				recordDisabledRelay(RouteRelayV4, a)
-				continue
-			}
-			addCand(RouteRelayV4, a)
+		addCand(RouteRelayV6, a)
+	}
+	for _, a := range sigSrv4 {
+		if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
+			recordDisabledRelay(RouteRelayV4, a)
+			continue
 		}
+		addCand(RouteRelayV4, a)
 	}
 
 	// Send multi-candidate hole-punch & RTT quality probes concurrently.
@@ -1072,8 +1073,10 @@ havePeer:
 				relayCount++
 			}
 		}
-		if cfg.SkipUnreachableRelays {
+		if cfg.SkipUnreachableRelays || !allowRelayDial {
 			if len(directPunched) > 0 {
+				lateWait = 120 * time.Millisecond
+			} else if !allowRelayDial {
 				lateWait = 120 * time.Millisecond
 			} else {
 				lateWait = 200 * time.Millisecond
@@ -1162,17 +1165,21 @@ havePeer:
 		dialOrder      []probedRoute
 	)
 
-	// Build dial priority: reachable routes by score first, then unreachable relays as final safety net.
+	// Build dial priority: reachable routes by score first, then unreachable relays as final safety net
+	// only when automatic relay fallback or explicit relay mode is permitted.
 	for _, c := range candidates {
+		if isRelayRoute(c.cand.Kind) && !allowRelayDial {
+			continue
+		}
 		if c.reachable {
-			if cfg.Mode == ModeP2P && !isRelayRoute(c.cand.Kind) && len(c.rttsMs) == 1 && c.sent >= 6 && cfg.AllowRelayFallback {
+			if cfg.Mode == ModeP2P && !isRelayRoute(c.cand.Kind) && len(c.rttsMs) == 1 && c.sent >= 6 && allowRelayDial {
 				// Severely broken P2P (>83% burst loss): push behind healthy relays.
 				continue
 			}
 			dialOrder = append(dialOrder, c)
 		}
 	}
-	if !cfg.SkipUnreachableRelays {
+	if !cfg.SkipUnreachableRelays && allowRelayDial {
 		for _, c := range candidates {
 			already := false
 			for _, d := range dialOrder {
@@ -1181,7 +1188,7 @@ havePeer:
 					break
 				}
 			}
-			if !already && isRelayRoute(c.cand.Kind) && (cfg.Mode == ModeRelay || cfg.AllowRelayFallback) {
+			if !already && isRelayRoute(c.cand.Kind) {
 				dialOrder = append(dialOrder, c)
 			}
 		}
@@ -1243,8 +1250,8 @@ havePeer:
 		if cfg.Mode == ModeP2P && allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) {
 			return nil, fmt.Errorf("UDP P2P 打洞或握手超时，且%s", ErrRelayDisabledByServer)
 		}
-		if cfg.Mode == ModeP2P && !cfg.AllowRelayFallback {
-			return nil, fmt.Errorf("UDP P2P 打洞或握手超时（候选 %d 条均未连通）", len(candidates))
+		if cfg.Mode == ModeP2P && !allowRelayDial {
+			return nil, fmt.Errorf("UDP P2P 打洞或握手超时（已锁定 P2P 直连，候选 %d 条直连线路均未连通）", len(dialOrder))
 		}
 		return nil, fmt.Errorf("连接主机失败（%s 全部直连与中继线路均不可达）", cfg.ServerAddr)
 	}
@@ -2193,6 +2200,9 @@ func (s *ClientSession) SetAutoSwitchRelay(enabled bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cfg.DisableAutoRelaySwitch = !enabled
+	if s.cfg.Mode == ModeP2P {
+		s.cfg.AllowRelayFallback = enabled
+	}
 	if !enabled {
 		s.badP2PStreak = 0
 		s.badP2PSince = time.Time{}

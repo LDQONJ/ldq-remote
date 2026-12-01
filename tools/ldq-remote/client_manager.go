@@ -1454,7 +1454,7 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 		Mode:                   mode,
 		PreferredRoute:         prefRoute,
 		PreferredAddr:          prefAddr,
-		AllowRelayFallback:     true,
+		AllowRelayFallback:     profile.AutoSwitchRelay || mode == tunnel.ModeRelay,
 		DisableAutoRelaySwitch: !profile.AutoSwitchRelay,
 		ListenAddr:             listenAddr,
 		StreamListenAddr:       streamListenAddr,

@@ -152,5 +152,12 @@ class ConnectionStatsCalculatorTest {
         ConnectionStats(activeTunnelMode = "relay", activeRoute = "relay-v4", transportLabel = "Relay v4 (自动)"),
       ),
     )
+    assertEquals(
+      "Relay",
+      resolveHudTransportModeLabel(
+        p2pProfile.copy(autoSwitchRelay = false),
+        ConnectionStats(activeTunnelMode = "relay", activeRoute = "relay-v4", transportLabel = "Relay v4"),
+      ),
+    )
   }
 }

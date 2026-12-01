@@ -173,7 +173,7 @@ fun resolveHudTransportModeLabel(
   if (!isRelay) {
     return "P2P"
   }
-  val isAuto = profile.transportMode == TransportMode.P2P_FIRST ||
+  val isAuto = (profile.transportMode == TransportMode.P2P_FIRST && profile.autoSwitchRelay) ||
     stats.transportLabel.contains("自动") ||
     stats.transportLabel.contains("Auto", ignoreCase = true)
   return if (isAuto) "Relay (Auto)" else "Relay"

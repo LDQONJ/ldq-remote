@@ -1903,7 +1903,7 @@ class DirectStreamEngine(
             tunnelSnap = tunnelSnap,
             currentPreferredRoute = preferredTunnelRoute,
             currentPreferredAddr = preferredTunnelAddr,
-            forceSwitchAltRelay = tunnelDisconnected || curProf.autoSwitchRelay,
+            forceSwitchAltRelay = curProf.autoSwitchRelay,
             clearPinnedWhenUnavailable = false,
           )
           routeSwitchInFlight = true
@@ -2141,7 +2141,7 @@ class DirectStreamEngine(
           tunnelSnap = tunnelSnap,
           currentPreferredRoute = currentPreferredRoute,
           currentPreferredAddr = currentPreferredAddr,
-          forceSwitchAltRelay = true,
+          forceSwitchAltRelay = profile.autoSwitchRelay,
           clearPinnedWhenUnavailable = true,
         )
         // In P2P_FIRST mode, avoid pinning onto a relay after disconnect so reconnect can re-punch P2P.

@@ -1615,3 +1615,129 @@ func TestHostActiveConnSuppressesHeartbeatRebindAndIPChangeHealsV6Only(t *testin
 			initialPort4, host.LocalPort())
 	}
 }
+
+func TestP2PLockedSuppressesInitialRelayFallbackUntilManualRelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "lock-srv-tok"})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	// 1. Register a host peer via signaling only while ignoring direct P2P punch pings.
+	// When AllowRelayFallback=false (autoSwitchRelay=false), client must fail with P2P lock error
+	// instead of silently falling back to srv relay; ModeRelay still accepts manual selection.
+	hostSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP hostSock: %v", err)
+	}
+	defer hostSock.Close()
+	deadP2P, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP deadP2P: %v", err)
+	}
+	deadAddr := deadP2P.LocalAddr().String()
+	_ = deadP2P.Close()
+
+	reg := ControlPacket{
+		Type:       MsgRegister,
+		Room:       "p2p-lock-room",
+		Role:       "host",
+		CertFP:     strings.Repeat("ab", 32),
+		LocalAddrs: []string{deadAddr},
+	}
+	SignControlPacket(&reg, "ldq-server", "lock-srv-tok")
+	rawReg, _ := encodeControlPacket(reg)
+	if _, err := hostSock.WriteToUDP(rawReg, srv.Addr()); err != nil {
+		t.Fatalf("send MsgRegister: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	_, lockedErr := StartClient(ctx, ClientConfig{
+		ServerAddr:             srv.Addr().String(),
+		Room:                   "p2p-lock-room",
+		Token:                  "room-secret",
+		ServerToken:            "lock-srv-tok",
+		Mode:                   ModeP2P,
+		AllowRelayFallback:     false,
+		DisableAutoRelaySwitch: true,
+		BindIP:                 "127.0.0.1",
+		IdentityDir:            t.TempDir(),
+		PunchTimeout:           350 * time.Millisecond,
+		DialTimeout:            300 * time.Millisecond,
+	})
+	if lockedErr == nil || !strings.Contains(lockedErr.Error(), "已锁定 P2P 直连") {
+		t.Fatalf("expected P2P-locked timeout error without relay fallback, got %v", lockedErr)
+	}
+
+	// 2. With a real host, P2P-locked session connects over P2P while keeping relay probe telemetry
+	// visible for manual "switch to relay", and SetAutoSwitchRelay(false) keeps AllowRelayFallback=false.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	host, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "p2p-lock-live",
+		Token:               "room-secret",
+		ServerToken:         "lock-srv-tok",
+		TargetAddr:          ln.Addr().String(),
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	cli, err := StartClient(ctx, ClientConfig{
+		ServerAddr:             srv.Addr().String(),
+		Room:                   "p2p-lock-live",
+		Token:                  "room-secret",
+		ServerToken:            "lock-srv-tok",
+		Mode:                   ModeP2P,
+		AllowRelayFallback:     false,
+		DisableAutoRelaySwitch: true,
+		BindIP:                 "127.0.0.1",
+		IdentityDir:            t.TempDir(),
+		PunchTimeout:           time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartClient P2P-locked live: %v", err)
+	}
+	defer cli.Close()
+
+	st := cli.Status()
+	if st.Mode != ModeP2P || isRelayRoute(st.ActiveRoute) {
+		t.Fatalf("expected active P2P connection, got mode=%s route=%s", st.Mode, st.ActiveRoute)
+	}
+	sawRelayCand := false
+	for _, cand := range st.CandidateStats {
+		if isRelayRoute(cand.Kind) {
+			sawRelayCand = true
+			break
+		}
+	}
+	if !sawRelayCand {
+		t.Fatalf("expected relay candidate to remain probed for manual switching, got %+v", st.CandidateStats)
+	}
+
+	cli.SetAutoSwitchRelay(true)
+	cli.SetAutoSwitchRelay(false)
+	cli.mu.Lock()
+	allowFallbackAfterDisable := cli.cfg.AllowRelayFallback
+	disableAutoAfterDisable := cli.cfg.DisableAutoRelaySwitch
+	cli.mu.Unlock()
+	if allowFallbackAfterDisable || !disableAutoAfterDisable {
+		t.Fatalf("expected SetAutoSwitchRelay(false) to disable both AllowRelayFallback and auto-switch, got allow=%v disable=%v",
+			allowFallbackAfterDisable, disableAutoAfterDisable)
+	}
+}

@@ -244,6 +244,11 @@ void testHudFormatAndGeometry() {
   tRelayAuto.modeLabel = "Relay v4 (自动)";
   assert(hud_fmt::resolveHudTransportModeLabel(cfg, tRelayAuto) == "Relay (Auto)");
 
+  ViewerTelemetry tRelayManual{};
+  tRelayManual.activeRoute = "relay-v4";
+  tRelayManual.modeLabel = "Relay v4";
+  assert(hud_fmt::resolveHudTransportModeLabel(cfg, tRelayManual) == "Relay");
+
   ViewerConfig directTcpCfg{};
   directTcpCfg.sessionProtocol = "RDP";
   directTcpCfg.transportMode = "DIRECT_TCP";
@@ -348,6 +353,14 @@ void testHudFormatAndGeometry() {
   assert(sortedRoutes[2].kind == "p2p-v6");
   assert(sortedRoutes[3].kind == "relay-v6");
   assert(sortedRoutes[4].kind == "relay-v4");
+
+  assert(hud_fmt::classifyStatusNoticeTone("", false, false) == hud_fmt::HudNoticeTone::Info);
+  assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", false, false) == hud_fmt::HudNoticeTone::Info);
+  assert(hud_fmt::classifyStatusNoticeTone("当前节点仅提供P2P打洞直连远控，暂不提供中继服务", false, false) ==
+         hud_fmt::HudNoticeTone::Warning);
+  assert(hud_fmt::classifyStatusNoticeTone("切换线路失败", false, false) == hud_fmt::HudNoticeTone::Danger);
+  assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", true, false) == hud_fmt::HudNoticeTone::Warning);
+  assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", false, true) == hud_fmt::HudNoticeTone::Warning);
 }
 
 void testH264DecoderInitialization() {
@@ -812,14 +825,36 @@ void testHudControlPanelSubLabels() {
   bool syncedClip = false;
   int appliedBitrate = -1;
   bool lastBlockHostInput = false;
+  std::string switchedRouteKind;
+  std::string switchedRouteAddr;
+  HudOverlay* hudPtr = nullptr;
   HudCallbacks cb{};
   cb.onSyncClipboard = [&]() { syncedClip = true; };
   cb.onApplyStreamSettings = [&](int, int br, bool, bool, bool, bool, bool, bool blockInput) {
     appliedBitrate = br;
     lastBlockHostInput = blockInput;
   };
+  cb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
+    switchedRouteKind = kind;
+    switchedRouteAddr = addr;
+    if (hudPtr) {
+      ViewerTelemetry tRelayDisabled{};
+      tRelayDisabled.connected = true;
+      tRelayDisabled.activeRoute = "p2p-v4";
+      tRelayDisabled.activeAddr = "198.51.100.2:50000";
+      tRelayDisabled.relayDisabled = true;
+      tRelayDisabled.routes = {
+          {"p2p-v4", "P2P v4", "198.51.100.2:50000", true, 17.0, 14.5, true, false},
+          {"relay-v4", "Relay v4", "203.0.113.10:34880", false, -1.0, 0.0, false, true, "LDQ免费P2P节点-1"},
+      };
+      hudPtr->updateState(
+          cfg, tRelayDisabled, 1920, 1080, true, false, false, false,
+          "当前节点仅提供P2P打洞直连远控，暂不提供中继服务", false);
+    }
+  };
 
   HudOverlay hud;
+  hudPtr = &hud;
   assert(hud.create(owner, hInst, std::move(cb)));
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
@@ -917,6 +952,34 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelText(L"重传 42"));
   hud.updateStreamStats(0.0, 0.0, "HEVC", 0);
   assert(hud.hasPanelText(L"重传 0"));
+
+  // Page 3 quick relay switch on a P2P-only node keeps the panel open on Page 3
+  // and renders the warning notice banner directly inside the current page.
+  ViewerTelemetry tP2pOnly{};
+  tP2pOnly.connected = true;
+  tP2pOnly.activeRoute = "p2p-v4";
+  tP2pOnly.activeAddr = "198.51.100.2:50000";
+  tP2pOnly.relayDisabled = true;
+  tP2pOnly.routes = {
+      {"p2p-v4", "P2P v4", "198.51.100.2:50000", true, 17.0, 14.5, true, false},
+      {"relay-v4", "Relay v4", "203.0.113.10:34880", false, -1.0, 0.0, false, true, "LDQ免费P2P节点-1"},
+  };
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false);
+  assert(hud.hasPanelHitLabel(L"切至中继"));
+  assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
+  assert(hud.clickPanelItemForTest(L"切至中继"));
+  assert(switchedRouteKind == "relay-v4");
+  assert(hud.isPanelOpen());
+  assert(hud.activePage() == 3);
+  assert(hud.hasVisibleSubpageNoticeForTest(L"当前节点仅提供P2P打洞直连远控，暂不提供中继服务"));
+  assert(hud.panelHeaderBottomForTest() > hud.panelTitleDividerYForTest());
+
+  // Transient route_switch_failed notice also renders inside Page 3 and clears cleanly.
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, "切换线路失败", false);
+  assert(hud.hasVisibleSubpageNoticeForTest(L"切换线路失败"));
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false);
+  assert(!hud.hasVisibleSubpageNoticeForTest(L"切换线路失败"));
+  assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
 
   assert(hud.clickPanelItemForTest(L"‹ 返回"));
   assert(hud.clickPanelItemForTest(L"更多设置"));
