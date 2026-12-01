@@ -135,6 +135,8 @@ type ClientSession struct {
 	cfg            ClientConfig
 	identity       *DeviceIdentity
 	ds             *dualStackTransport
+	lanDS          *dualStackTransport
+	wifiHint       AndroidWifiHint
 	activeMux      *mediaMuxPacketConn
 	qConn          *quic.Conn
 	tcpLn          net.Listener
@@ -402,10 +404,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		cancel()
 		return nil, fmt.Errorf("创建本地 UDP Socket 失败: %w", err)
 	}
+	lanDS, wifiHint := newAndroidWifiCompanionTransport(cfg.BindIP, true, true)
 
 	cleanupOnErr := func() {
 		cancel()
 		ds.close()
+		if lanDS != nil {
+			lanDS.close()
+		}
 	}
 
 	replay := NewReplayGuard()
@@ -428,10 +434,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		probeResults   = make(map[string][]float64)
 		peerInfoCh     = make(chan struct{}, 4)
 		punchReadyCh   = make(chan struct{}, 8)
-		localAddrs     = collectLocalDualStackAddrs(ds.port4(), ds.port6())
+		localAddrs     = collectCombinedLocalDualStackAddrs(ds, lanDS)
 	)
+	lanSendDS := ds
+	if lanDS != nil && lanDS.tr4 != nil {
+		lanSendDS = lanDS
+	}
 	var lanTargets []*net.UDPAddr
-	if lanDiscEnabled && ds.tr4 != nil {
+	if lanDiscEnabled && lanSendDS.tr4 != nil {
 		lanTargets = collectBroadcastTargets(lanPort, cfg.BindIP)
 	}
 
@@ -471,7 +481,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	var activeSess *ClientSession
 	var sessMu sync.RWMutex
 
-	ds.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+	handleClientPacket := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
 		if !isControlPacket(raw) {
 			return
 		}
@@ -632,7 +642,11 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			}
 			sigMu.Unlock()
 		}
-	})
+	}
+	ds.startControlLoops(ctx, handleClientPacket)
+	if lanDS != nil {
+		lanDS.startControlLoops(ctx, handleClientPacket)
+	}
 
 	sendJoinTo := func(mode string, targets []*net.UDPAddr) {
 		for _, sa := range targets {
@@ -682,7 +696,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 	sendLanDiscover := func() {
-		if !lanDiscEnabled || ds.tr4 == nil || len(lanTargets) == 0 {
+		if !lanDiscEnabled || lanSendDS.tr4 == nil || len(lanTargets) == 0 {
 			return
 		}
 		sigMu.Lock()
@@ -704,7 +718,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		}
 		SignControlPacket(&pkt, "ldq-lan-discover", cfg.Token)
 		for _, target := range lanTargets {
-			_ = ds.writeControl(pkt, target)
+			_ = lanSendDS.writeControl(pkt, target)
 		}
 	}
 
@@ -897,7 +911,7 @@ havePeer:
 		if addr == nil {
 			return
 		}
-		if tr, _, _ := ds.forAddr(addr); tr == nil {
+		if tr, _, _ := selectTransportForTarget(ds, lanDS, addr, kind, wifiHint).forAddr(addr); tr == nil {
 			return
 		}
 		key := kind + "|" + addr.String()
@@ -938,7 +952,7 @@ havePeer:
 		if addr == nil {
 			return
 		}
-		if tr, _, _ := ds.forAddr(addr); tr == nil {
+		if tr, _, _ := selectTransportForTarget(ds, lanDS, addr, kind, wifiHint).forAddr(addr); tr == nil {
 			return
 		}
 		key := kind + "|" + addr.String()
@@ -993,7 +1007,7 @@ havePeer:
 		sigMu.Lock()
 		probeInFlight[seq] = pendingProbe{routeKey: routeKey, sentAt: now}
 		sigMu.Unlock()
-		if err := ds.writeControl(ping, pr.addr); err == nil {
+		if err := selectTransportForTarget(ds, lanDS, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr); err == nil {
 			pr.sent++
 		}
 	}
@@ -1207,8 +1221,9 @@ havePeer:
 		if cfg.DialTimeout > 0 {
 			timeoutDur = cfg.DialTimeout
 		}
+		dialDS := selectTransportForTarget(ds, lanDS, cand.addr, cand.cand.Kind, wifiHint)
 		dialCtx, dialCancel := context.WithTimeout(dialPhaseCtx, timeoutDur)
-		c, mux, dialErr := ds.dial(dialCtx, cand.addr, tlsCfg, defaultQUICConfig())
+		c, mux, dialErr := dialDS.dial(dialCtx, cand.addr, tlsCfg, defaultQUICConfig())
 		dialCancel()
 		if dialErr == nil {
 			qConn = c
@@ -1317,6 +1332,8 @@ havePeer:
 		cfg:            cfg,
 		identity:       identity,
 		ds:             ds,
+		lanDS:          lanDS,
+		wifiHint:       wifiHint,
 		activeMux:      activeMux,
 		qConn:          qConn,
 		tcpLn:          tcpLn,
@@ -1371,6 +1388,13 @@ havePeer:
 	go sess.acceptLocalStreamTCP(ctx)
 	go sess.routeMonitorLoop(ctx)
 	return sess, nil
+}
+
+func (s *ClientSession) transportForRoute(kind string, addr *net.UDPAddr) *dualStackTransport {
+	if s == nil {
+		return nil
+	}
+	return selectTransportForTarget(s.ds, s.lanDS, addr, kind, s.wifiHint)
 }
 
 func (s *ClientSession) recordServerRelayCapability(remote *net.UDPAddr, relayDisabled bool) {
@@ -1495,7 +1519,7 @@ func (s *ClientSession) ingestPeerCandidates(cands []CandidateEndpoint, peerPub 
 		if !isRelayRoute(kind) {
 			kind = classifyDirectCandidateKind(kind, ua)
 		}
-		if tr, _, _ := s.ds.forAddr(ua); tr == nil {
+		if tr, _, _ := s.transportForRoute(kind, ua).forAddr(ua); tr == nil {
 			return
 		}
 		rk := kind + "|" + ua.String()
@@ -1593,7 +1617,7 @@ func (s *ClientSession) sendKeepaliveJoin() {
 	if len(s.srvAddrs4) == 0 && len(s.srvAddrs6) == 0 {
 		return
 	}
-	localAddrs := collectLocalDualStackAddrs(s.ds.port4(), s.ds.port6())
+	localAddrs := collectCombinedLocalDualStackAddrs(s.ds, s.lanDS)
 	sendTo := func(list []*net.UDPAddr) {
 		for _, sa := range list {
 			if sa == nil {
@@ -1703,7 +1727,7 @@ func (s *ClientSession) probeAlternativeRoutes(ctx context.Context) {
 				SentNs:     sentAt.UnixNano(),
 			}
 			SignControlPacket(&ping, "ldq-punch", s.cfg.Token)
-			_ = s.ds.writeControl(ping, t.addr)
+			_ = s.transportForRoute(t.cand.Kind, t.addr).writeControl(ping, t.addr)
 		}
 		if round < monitorBurst-1 {
 			select {
@@ -2534,6 +2558,9 @@ func (s *ClientSession) Close() error {
 		}
 		_ = s.qConn.CloseWithError(0, "client closed")
 		s.ds.close()
+		if s.lanDS != nil {
+			s.lanDS.close()
+		}
 	})
 	return nil
 }

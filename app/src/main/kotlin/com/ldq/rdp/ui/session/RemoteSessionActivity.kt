@@ -156,6 +156,7 @@ import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.matchRelayPoolIdsForProfile
+import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.ui.home.RelayPoolChipSelector
 import com.ldq.rdp.rdp.CaretFocusState
 import com.ldq.rdp.rdp.ConnectionStats
@@ -283,6 +284,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    com.ldq.rdp.tunnel.AndroidWifiNetworkHelper.register(this)
 
     profileRepository = ProfileRepository(this)
     customShortcutsState.value =
@@ -1400,10 +1402,10 @@ private fun RemoteSessionScreen(
   var pendingRelayPoolIds by remember(profile.id, profile.relayPoolIds, profile.relayServers, sessionRelayPool) {
     mutableStateOf(matchRelayPoolIdsForProfile(profile, sessionRelayPool))
   }
-  var pendingTunnelServer by remember(profile.tunnelServer, profile.relayServers, profile.host, profile.transportMode) {
+  var pendingTunnelServer by remember(profile.tunnelServer, profile.relayServers, profile.host, profile.transportMode, profile.tunnelToken) {
     val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
     mutableStateOf(
-      if (profile.transportMode != TransportMode.DIRECT_TCP) {
+      if (profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isBlank()) {
         baseServer.ifBlank { profile.host }
       } else {
         baseServer
@@ -2006,9 +2008,17 @@ private fun RemoteSessionScreen(
             pendingBitrateMbps != profile.targetBitrateMbps ||
             scaleChanged)
       val needReconnect = protocolChanged || credentialsChanged || transportChanged || rdpEncodingChanged
-      val hasTargetIfDirect = effectivePendingTransport != TransportMode.DIRECT_TCP || cleanHost.isNotBlank()
-      val hasCredsIfRdp = hasTargetIfDirect && (pendingProtocol != SessionProtocol.RDP ||
-        (pendingUsername.isNotBlank() && pendingPassword.isNotBlank()))
+      val sessionSaveBlocker = profileSaveBlockerMessage(
+        sessionProtocol = pendingProtocol,
+        transportMode = pendingTransportMode,
+        host = cleanHost,
+        username = pendingUsername,
+        password = pendingPassword,
+        selectedRelayCount = pendingRelayPoolIds.size,
+        hasLegacyFallbackRelay = sessionRelayPool.isEmpty() && cleanServer.isNotBlank(),
+        tunnelToken = profile.tunnelToken,
+      )
+      val hasCredsIfRdp = sessionSaveBlocker == null
       val hasPendingChanges = needReconnect ||
         pendingAutoSwitchRelay != profile.autoSwitchRelay ||
         pendingFps != profile.streamFps ||
@@ -2799,6 +2809,11 @@ private fun RemoteSessionScreen(
                               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 RelayPoolChipSelector(
                                   title = "中转节点",
+                                  subtitle = if (effectivePendingTransport == TransportMode.P2P_FIRST) {
+                                    "可全不选以仅局域网直连（需已配对）"
+                                  } else {
+                                    "中继模式需至少选择一个节点"
+                                  },
                                   pool = sessionRelayPool,
                                   selectedIds = pendingRelayPoolIds,
                                   onToggle = { id ->
@@ -2811,8 +2826,30 @@ private fun RemoteSessionScreen(
                                     pendingTunnelServer = expandRelayPoolIds(sessionRelayPool, next)
                                       .joinToString(",") { it.addr }
                                   },
-                                  emptyHint = "暂未配置中转节点，可返回首页「设置」中添加",
+                                  emptyHint = if (effectivePendingTransport == TransportMode.P2P_FIRST && profile.tunnelToken.isNotBlank()) {
+                                    "暂未配置中转节点（已配对主机可保持仅局域网，或返回首页「设置」添加）"
+                                  } else {
+                                    "暂未配置中转节点，可返回首页「设置」中添加"
+                                  },
                                 )
+                                if (pendingRelayPoolIds.isEmpty() && !(sessionRelayPool.isEmpty() && cleanServer.isNotBlank())) {
+                                  Text(
+                                    text = when {
+                                      effectivePendingTransport == TransportMode.RELAY_ONLY ->
+                                        "当前为「中继模式」，请至少选择一个中转节点"
+                                      profile.tunnelToken.isNotBlank() ->
+                                        "未选中转节点：将作为「仅局域网」直连应用"
+                                      else ->
+                                        "未配对主机需至少选择一个中转节点"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (effectivePendingTransport == TransportMode.RELAY_ONLY || profile.tunnelToken.isBlank()) {
+                                      Color(0xFFFFD580)
+                                    } else {
+                                      TextSecondary
+                                    },
+                                  )
+                                }
                                 MinimalCompactTextField(
                                   value = pendingTunnelRoom,
                                   onValueChange = { pendingTunnelRoom = it },
@@ -2923,6 +2960,14 @@ private fun RemoteSessionScreen(
 
             if (hasPendingChanges) {
               HorizontalDivider(color = HairlineBorder)
+              sessionSaveBlocker?.let { blocker ->
+                Text(
+                  text = blocker,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color(0xFFFFD580),
+                  modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp),
+                )
+              }
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -2947,7 +2992,7 @@ private fun RemoteSessionScreen(
                     pendingAutoSwitchRelay = profile.autoSwitchRelay
                     val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
                     pendingRelayPoolIds = matchRelayPoolIdsForProfile(profile, sessionRelayPool)
-                    pendingTunnelServer = if (profile.transportMode != TransportMode.DIRECT_TCP) {
+                    pendingTunnelServer = if (profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isBlank()) {
                       baseServer.ifBlank { profile.host }
                     } else {
                       baseServer
@@ -3024,7 +3069,7 @@ private fun RemoteSessionScreen(
                       touchInputMode = pendingTouchInputMode,
                       mouseSensitivity = pendingMouseSensitivity,
                     ).withUnifiedScale(pendingScalePercent)
-                    val updated = if (sessionRelayPool.isNotEmpty() && pendingRelayPoolIds.isNotEmpty()) {
+                    val updated = if (sessionRelayPool.isNotEmpty() && (pendingRelayPoolIds.isNotEmpty() || cleanServer.isBlank())) {
                       bindProfileToRelayPool(baseProfile, pendingRelayPoolIds, sessionRelayPool)
                     } else if (cleanServer == profile.tunnelServer.trim()) {
                       baseProfile.copy(

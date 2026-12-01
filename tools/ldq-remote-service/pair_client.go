@@ -126,6 +126,10 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		return nil, fmt.Errorf("创建配对 UDP Socket 失败: %w", err)
 	}
 	defer ds.close()
+	lanDS, wifiHint := newAndroidWifiCompanionTransport(req.BindIP, true, true)
+	if lanDS != nil {
+		defer lanDS.close()
+	}
 
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
@@ -197,7 +201,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if na == nil {
 				continue
 			}
-			if tr, _, _ := ds.forAddr(na); tr == nil {
+			if tr, _, _ := selectTransportForTarget(ds, lanDS, na, "", wifiHint).forAddr(na); tr == nil {
 				continue
 			}
 			k := na.String()
@@ -287,7 +291,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					SentNs: sentNs,
 				}
 				SignControlPacket(&ping, "ldq-pair-punch", udpPairSecret)
-				_ = ds.writeControl(ping, dst)
+				_ = selectTransportForTarget(ds, lanDS, dst, "", wifiHint).writeControl(ping, dst)
 			}
 			seq++
 
@@ -307,7 +311,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 	}()
 
-	ds.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, _ string) {
+	handlePairPacket := func(raw []byte, udpRemote *net.UDPAddr, _ string, rxDS *dualStackTransport) {
 		if !isControlPacket(raw) {
 			return
 		}
@@ -440,16 +444,28 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					SentNs: pkt.SentNs,
 				}
 				SignControlPacket(&pong, "ldq-pair-punch", udpPairSecret)
-				_ = ds.writeControl(pong, udpRemote)
+				_ = rxDS.writeControl(pong, udpRemote)
 			}
 			select {
 			case punchReadyCh <- copyUDPAddr(udpRemote):
 			default:
 			}
 		}
+	}
+	ds.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+		handlePairPacket(raw, udpRemote, fam, ds)
 	})
+	if lanDS != nil {
+		lanDS.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+			handlePairPacket(raw, udpRemote, fam, lanDS)
+		})
+	}
 
-	if authKind == "pin" && lanPort > 0 && ds.conn4 != nil {
+	lanSendDS := ds
+	if lanDS != nil && lanDS.conn4 != nil {
+		lanSendDS = lanDS
+	}
+	if authKind == "pin" && lanPort > 0 && lanSendDS.conn4 != nil {
 		go func() {
 			bcasts := collectBroadcastTargets(lanPort, req.BindIP)
 			for i := 0; i < 4; i++ {
@@ -467,7 +483,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				}
 				if raw, e := encodeControlPacket(disc); e == nil {
 					for _, dst := range bcasts {
-						_, _ = ds.conn4.WriteToUDP(raw, dst)
+						_, _ = lanSendDS.conn4.WriteToUDP(raw, dst)
 					}
 				}
 				select {
@@ -497,7 +513,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 							Mode:       ModeP2P,
 							CertFP:     identity.Fingerprint,
 							PeerFP:     expectedHostFP,
-							LocalAddrs: collectLocalDualStackAddrs(ds.port4(), ds.port6()),
+							LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
 						}
 						signServerControlPacket(&join, srvSecrets[sa.String()])
 						_ = ds.writeControl(join, sa)
@@ -508,7 +524,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 						Role:       "client",
 						Mode:       ModeP2P,
 						CertFP:     identity.Fingerprint,
-						LocalAddrs: collectLocalDualStackAddrs(ds.port4(), ds.port6()),
+						LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
 						PairKey:    lookupKey,
 						Timestamp:  time.Now().UnixMilli(),
 						Nonce:      NewNonceHex(),
@@ -531,7 +547,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		tlsCfg := clientMutualTLSConfig(identity, pinHostFP, func(fp string) {
 			actualHostFP = fp
 		})
-		qConn, _, dErr := ds.dial(dialCtx, dst, tlsCfg, defaultQUICConfig())
+		dialDS := selectTransportForTarget(ds, lanDS, dst, "", wifiHint)
+		qConn, _, dErr := dialDS.dial(dialCtx, dst, tlsCfg, defaultQUICConfig())
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -700,7 +717,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		if dst == nil {
 			return
 		}
-		if tr, _, _ := ds.forAddr(dst); tr == nil {
+		if tr, _, _ := selectTransportForTarget(ds, lanDS, dst, "", wifiHint).forAddr(dst); tr == nil {
 			return
 		}
 		key := dst.String()
@@ -883,8 +900,18 @@ func collectBroadcastTargets(port int, bindIP string) []*net.UDPAddr {
 		return out
 	}
 
-	add(net.IPv4bcast)
 	subnetAdded := false
+	for _, rawBcast := range getAndroidWifiHint().BroadcastIPv4s {
+		if ip := net.ParseIP(rawBcast); ip != nil {
+			prevLen := len(out)
+			add(ip)
+			if len(out) > prevLen {
+				subnetAdded = true
+			}
+		}
+	}
+
+	add(net.IPv4bcast)
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
 			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || isVirtualInterfaceName(iface.Name) {

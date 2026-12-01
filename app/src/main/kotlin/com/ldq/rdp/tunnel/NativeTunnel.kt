@@ -45,4 +45,6 @@ object NativeTunnel {
   @JvmStatic external fun nativePollExtendInviteJson(handle: Long, timeoutMs: Int): String
 
   @JvmStatic external fun nativeStopExtendStandby(handle: Long)
+
+  @JvmStatic external fun nativeSetWifiNetworkHintJson(hintJson: String)
 }

@@ -255,7 +255,7 @@ func TestLanOfflineProbeRemoteHosts(t *testing.T) {
 		t.Fatalf("expected 2 results, got %d", len(results))
 	}
 	rLan := results[0]
-	if !rLan.Online || rLan.LatencyMs <= 0 || rLan.HostName != "STUDIO-LAN" || rLan.WallpaperHash != wantHash || rLan.PeerFP != host.Fingerprint() {
+	if !rLan.Online || rLan.ProbeRoute != "lan" || rLan.LatencyMs <= 0 || rLan.HostName != "STUDIO-LAN" || rLan.WallpaperHash != wantHash || rLan.PeerFP != host.Fingerprint() {
 		t.Fatalf("unexpected offline LAN probe result: %+v", rLan)
 	}
 	if results[1].Online || results[1].Error == "" {
@@ -569,5 +569,125 @@ func TestLanMediaOptimizationsAndWeakNetFallback(t *testing.T) {
 	mu.Unlock()
 	if gotCount < 25 {
 		t.Fatalf("expected >= 25 video frames delivered across LAN session, got %d", gotCount)
+	}
+}
+
+func TestAndroidWifiHintSanitizationAndTransportSelection(t *testing.T) {
+	t.Cleanup(func() {
+		SetAndroidWifiHint(AndroidWifiHint{})
+	})
+
+	err := SetAndroidWifiHintJson(`{
+		"networkHandle": 987654321,
+		"localIPv4s": ["192.168.50.9", "198.18.0.1", "28.0.0.1", "127.0.0.1", "10.20.0.15", "10.20.0.15"],
+		"broadcastIPv4s": ["192.168.50.255", "10.20.1.255", "198.18.0.3", "invalid"],
+		"subnets": ["192.168.50.9/24", "10.20.0.15/23", "198.18.0.1/30"],
+		"localIPv6s": ["2001:db8:50::9", "fe80::1", "::1"]
+	}`)
+	if err != nil {
+		t.Fatalf("SetAndroidWifiHintJson: %v", err)
+	}
+
+	hint := getAndroidWifiHint()
+	if hint.NetworkHandle != 987654321 {
+		t.Fatalf("expected networkHandle=987654321, got %d", hint.NetworkHandle)
+	}
+	if len(hint.LocalIPv4s) != 2 || hint.LocalIPv4s[0] != "192.168.50.9" || hint.LocalIPv4s[1] != "10.20.0.15" {
+		t.Fatalf("unexpected sanitized LocalIPv4s: %v", hint.LocalIPv4s)
+	}
+	if len(hint.BroadcastIPv4s) != 2 || hint.BroadcastIPv4s[0] != "192.168.50.255" || hint.BroadcastIPv4s[1] != "10.20.1.255" {
+		t.Fatalf("unexpected sanitized BroadcastIPv4s: %v", hint.BroadcastIPv4s)
+	}
+	if len(hint.Subnets) != 2 || hint.Subnets[0] != "192.168.50.0/24" || hint.Subnets[1] != "10.20.0.0/23" {
+		t.Fatalf("unexpected sanitized Subnets: %v", hint.Subnets)
+	}
+	if len(hint.LocalIPv6s) != 1 || hint.LocalIPv6s[0] != "2001:db8:50::9" {
+		t.Fatalf("unexpected sanitized LocalIPv6s: %v", hint.LocalIPv6s)
+	}
+
+	// Loopback bindIP must stay strictly isolated to 127.0.0.1.
+	loopBcasts := collectBroadcastTargets(34881, "127.0.0.1")
+	if len(loopBcasts) != 1 || loopBcasts[0].String() != "127.0.0.1:34881" {
+		t.Fatalf("expected loopback-only broadcast target, got %v", loopBcasts)
+	}
+
+	// Non-loopback broadcast targets must prioritize injected directed subnet broadcasts.
+	bcasts := collectBroadcastTargets(34881, "")
+	if len(bcasts) < 2 || bcasts[0].String() != "192.168.50.255:34881" || bcasts[1].String() != "10.20.1.255:34881" {
+		t.Fatalf("expected injected subnet broadcasts first, got %v", bcasts)
+	}
+
+	// Merged local IPv4s must retain injected Wi-Fi IPs even on SELinux-restricted devices.
+	localV4 := collectLocalIPv4s(45678)
+	has50 := false
+	has20 := false
+	for _, s := range localV4 {
+		if s == "192.168.50.9:45678" {
+			has50 = true
+		}
+		if s == "10.20.0.15:45678" {
+			has20 = true
+		}
+	}
+	if !has50 || !has20 {
+		t.Fatalf("expected injected Wi-Fi IPv4s in %v", localV4)
+	}
+
+	// Transport selector: match same-Wi-Fi subnets & /64 IPv6, leave overlay VPN & WAN on primary ds.
+	p4, err := newFamilyTransportSlot("v4", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("newFamilyTransportSlot p4: %v", err)
+	}
+	p6, p6Err := newFamilyTransportSlot("v6", "::1")
+	primaryDS := buildDualStackSnapshot(p4, p6)
+	defer primaryDS.close()
+
+	l4, err := newFamilyTransportSlot("v4", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("newFamilyTransportSlot l4: %v", err)
+	}
+	var l6 *familyTransportSlot
+	if p6Err == nil {
+		l6, _ = newFamilyTransportSlot("v6", "::1")
+	}
+	lanDS := buildDualStackSnapshot(l4, l6)
+	defer lanDS.close()
+
+	cases := []struct {
+		name      string
+		addr      string
+		routeKind string
+		wantLanDS bool
+		needV6    bool
+	}{
+		{name: "wifi /24 host", addr: "192.168.50.3:58178", routeKind: RouteLanV4, wantLanDS: true},
+		{name: "wifi /23 upper half host", addr: "10.20.1.44:58178", routeKind: RouteLanV4, wantLanDS: true},
+		{name: "vpn overlay different subnet", addr: "10.144.0.8:58178", routeKind: RouteP2PV4, wantLanDS: false},
+		{name: "clash fake-ip rejected", addr: "198.18.0.1:58178", routeKind: RouteLanV4, wantLanDS: false},
+		{name: "wan public p2p", addr: "203.0.113.5:58178", routeKind: RouteP2PV4, wantLanDS: false},
+		{name: "relay route stays on primary", addr: "192.168.50.3:34880", routeKind: RouteRelayV4, wantLanDS: false},
+		{name: "wifi /64 ipv6", addr: "[2001:db8:50::100]:58178", routeKind: RouteLanV6, wantLanDS: true, needV6: true},
+		{name: "other public ipv6", addr: "[2001:db8:99::100]:58178", routeKind: RouteP2PV6, wantLanDS: false, needV6: true},
+	}
+	for _, tc := range cases {
+		if tc.needV6 && lanDS.tr6 == nil {
+			continue
+		}
+		ua, uErr := net.ResolveUDPAddr("udp", tc.addr)
+		if uErr != nil {
+			t.Fatalf("%s resolve: %v", tc.name, uErr)
+		}
+		got := selectTransportForTarget(primaryDS, lanDS, ua, tc.routeKind, hint)
+		isLan := got == lanDS
+		if isLan != tc.wantLanDS {
+			t.Fatalf("%s: wantLanDS=%v, got=%v", tc.name, tc.wantLanDS, isLan)
+		}
+	}
+
+	if err := SetAndroidWifiHintJson(""); err != nil {
+		t.Fatalf("clear hint: %v", err)
+	}
+	if cleared := getAndroidWifiHint(); cleared.NetworkHandle != 0 || len(cleared.BroadcastIPv4s) != 0 {
+		t.Fatalf("expected hint cleared, got %+v", cleared)
 	}
 }

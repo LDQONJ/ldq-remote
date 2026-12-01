@@ -171,6 +171,12 @@ fun resolveHudTransportModeLabel(
     stats.transportLabel.contains("中继") ||
     stats.transportLabel.contains("Relay", ignoreCase = true)
   if (!isRelay) {
+    if (
+      stats.activeRoute.startsWith("lan", ignoreCase = true) ||
+      stats.transportLabel.contains("LAN", ignoreCase = true)
+    ) {
+      return "LAN"
+    }
     return "P2P"
   }
   val isAuto = (profile.transportMode == TransportMode.P2P_FIRST && profile.autoSwitchRelay) ||

@@ -421,6 +421,72 @@ fun matchRelayPoolIdsForProfile(
 }
 
 /**
+ * Resolves the initial checked relay pool IDs when opening a host configuration editor.
+ *
+ * Already-paired/tokenized profiles with no configured relay servers preserve an empty
+ * selection (LAN-only mode) instead of auto-checking global defaults.
+ */
+fun initialEditorRelayPoolIds(
+  profile: ConnectionProfile,
+  pool: List<RelayPoolEntry>,
+  defaultRelayIds: List<String>,
+): List<String> {
+  val matched = matchRelayPoolIdsForProfile(profile, pool)
+  if (matched.isNotEmpty()) return matched
+  if (profile.resolvedRelayServers().isNotEmpty()) return emptyList()
+  if (profile.tunnelToken.isNotBlank()) return emptyList()
+  return filterValidRelayPoolIds(defaultRelayIds, pool).ifEmpty { pool.map { it.id } }
+}
+
+/**
+ * Normalizes transport mode when DIRECT_STREAM disables DIRECT_TCP.
+ */
+fun effectiveProfileTransportMode(
+  sessionProtocol: SessionProtocol,
+  transportMode: TransportMode,
+): TransportMode =
+  if (sessionProtocol == SessionProtocol.DIRECT_STREAM && transportMode == TransportMode.DIRECT_TCP) {
+    TransportMode.P2P_FIRST
+  } else {
+    transportMode
+  }
+
+/**
+ * Returns a user-facing reason when a profile configuration cannot be saved or applied yet,
+ * or null when valid.
+ *
+ * P2P_FIRST profiles with a configured/paired tunnel token may omit all relay nodes (LAN-only),
+ * whereas RELAY_ONLY requires at least one relay node.
+ */
+fun profileSaveBlockerMessage(
+  sessionProtocol: SessionProtocol,
+  transportMode: TransportMode,
+  host: String,
+  username: String,
+  password: String,
+  selectedRelayCount: Int,
+  hasLegacyFallbackRelay: Boolean,
+  tunnelToken: String,
+): String? {
+  val effectiveTransport = effectiveProfileTransportMode(sessionProtocol, transportMode)
+  val hasRelayNode = selectedRelayCount > 0 || hasLegacyFallbackRelay
+  when (effectiveTransport) {
+    TransportMode.DIRECT_TCP ->
+      if (host.isBlank()) return "直连模式需填写主机 IP 或域名"
+    TransportMode.RELAY_ONLY ->
+      if (!hasRelayNode) return "中继模式需至少选择一个中转节点"
+    TransportMode.P2P_FIRST ->
+      if (!hasRelayNode && tunnelToken.isBlank()) {
+        return "未配对主机需至少选择一个中转节点（或填写隧道密钥后以仅局域网保存）"
+      }
+  }
+  if (sessionProtocol == SessionProtocol.RDP && (username.isBlank() || password.isBlank())) {
+    return "RDP 模式需填写 Windows 用户名与密码"
+  }
+  return null
+}
+
+/**
  * Saved Windows remote desktop connection profile.
  */
 data class ConnectionProfile(

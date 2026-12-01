@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"sort"
@@ -233,6 +234,12 @@ func collectLocalIPv6Prefixes() [][8]byte {
 		}
 	}
 
+	for _, raw := range getAndroidWifiHint().LocalIPv6s {
+		if ip := net.ParseIP(raw); ip != nil {
+			addIP(ip)
+		}
+	}
+
 	// Android 11+ SELinux may block net.Interfaces(); fall back to a zero-packet UDP route lookup.
 	if len(prefixes) == 0 {
 		for _, probeTarget := range []string{"[2400:3200::1]:53", "[2606:4700:4700::1111]:53"} {
@@ -250,6 +257,13 @@ func collectLocalIPv6Prefixes() [][8]byte {
 	localV6PrefixCache = append([][8]byte(nil), prefixes...)
 	localV6PrefixMu.Unlock()
 	return prefixes
+}
+
+func invalidateLocalIPv6PrefixCache() {
+	localV6PrefixMu.Lock()
+	localV6PrefixAt = time.Time{}
+	localV6PrefixCache = nil
+	localV6PrefixMu.Unlock()
 }
 
 func ipv6HasSame64Prefix(ip net.IP, prefixes [][8]byte) bool {
@@ -1020,9 +1034,37 @@ func buildDualStackSnapshot(s4, s6 *familyTransportSlot) *dualStackTransport {
 }
 
 func newDualStackTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransport, error) {
+	return newDualStackTransportWithNetHandle(bindIP, wantV4, wantV6, 0)
+}
+
+func newDualStackTransportWithNetHandle(bindIP string, wantV4, wantV6 bool, netHandle uint64) (*dualStackTransport, error) {
 	conn4, conn6, boundV4, boundV6, err := listenDualStackWithBind(bindIP, wantV4, wantV6)
 	if err != nil {
 		return nil, err
+	}
+	if netHandle != 0 && strings.TrimSpace(bindIP) != "127.0.0.1" {
+		var firstBindErr error
+		if conn4 != nil {
+			if err4 := bindUDPConnToAndroidNetwork(conn4, netHandle); err4 != nil {
+				firstBindErr = err4
+				_ = conn4.Close()
+				conn4 = nil
+				boundV4 = ""
+			}
+		}
+		if conn6 != nil {
+			if err6 := bindUDPConnToAndroidNetwork(conn6, netHandle); err6 != nil {
+				if firstBindErr == nil {
+					firstBindErr = err6
+				}
+				_ = conn6.Close()
+				conn6 = nil
+				boundV6 = ""
+			}
+		}
+		if conn4 == nil && conn6 == nil {
+			return nil, fmt.Errorf("bind udp transport to android network %d: %w", netHandle, firstBindErr)
+		}
 	}
 	dt := &dualStackTransport{
 		conn4:   conn4,
@@ -1039,6 +1081,54 @@ func newDualStackTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransp
 		dt.tr6 = &quic.Transport{Conn: dt.mux6}
 	}
 	return dt, nil
+}
+
+func newAndroidWifiCompanionTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransport, AndroidWifiHint) {
+	hint := getAndroidWifiHint()
+	if hint.NetworkHandle == 0 || strings.TrimSpace(bindIP) == "127.0.0.1" {
+		return nil, AndroidWifiHint{}
+	}
+	dt, err := newDualStackTransportWithNetHandle(bindIP, wantV4, wantV6, hint.NetworkHandle)
+	if err != nil {
+		log.Printf("[net] ⚠️ 绑定 Wi-Fi 物理网络套接字失败 (handle=%d): %v", hint.NetworkHandle, err)
+		return nil, AndroidWifiHint{}
+	}
+	return dt, hint
+}
+
+func selectTransportForTarget(
+	primary *dualStackTransport,
+	lanDS *dualStackTransport,
+	dst *net.UDPAddr,
+	routeKind string,
+	hint AndroidWifiHint,
+) *dualStackTransport {
+	if dst != nil && shouldUseAndroidWifiTransport(dst, routeKind, lanDS, hint) {
+		if tr, _, _ := lanDS.forAddr(dst); tr != nil {
+			return lanDS
+		}
+	}
+	return primary
+}
+
+func collectCombinedLocalDualStackAddrs(primary, companion *dualStackTransport) []string {
+	seen := make(map[string]struct{}, 8)
+	var out []string
+	appendFrom := func(d *dualStackTransport) {
+		if d == nil {
+			return
+		}
+		for _, a := range collectLocalDualStackAddrs(d.port4(), d.port6()) {
+			if _, ok := seen[a]; ok {
+				continue
+			}
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	appendFrom(companion)
+	appendFrom(primary)
+	return out
 }
 
 func (d *dualStackTransport) port4() int {

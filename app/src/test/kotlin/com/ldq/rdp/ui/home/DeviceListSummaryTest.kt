@@ -47,7 +47,27 @@ class DeviceListSummaryTest {
         profile = streamP2p,
         isOnline = true,
         isOffline = false,
-        probeStatus = HostProbeStatus(profileId = "3", online = true, probed = true, latencyMs = 12L),
+        probeStatus = HostProbeStatus(profileId = "3", online = true, probed = true, latencyMs = 12L, probeRoute = "p2p"),
+      ),
+    )
+
+    assertEquals(
+      "8ms · 串流 · LAN",
+      formatDeviceListSummary(
+        profile = streamP2p,
+        isOnline = true,
+        isOffline = false,
+        probeStatus = HostProbeStatus(profileId = "3-lan", online = true, probed = true, latencyMs = 8L, probeRoute = "lan"),
+      ),
+    )
+
+    assertEquals(
+      "在线 · 串流 · P2P",
+      formatDeviceListSummary(
+        profile = streamP2p,
+        isOnline = true,
+        isOffline = false,
+        probeStatus = HostProbeStatus(profileId = "3-unmeasured", online = true, probed = true, latencyMs = 0L, probeRoute = "p2p"),
       ),
     )
 

@@ -86,9 +86,10 @@ import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
-import com.ldq.rdp.model.filterValidRelayPoolIds
-import com.ldq.rdp.model.matchRelayPoolIdsForProfile
+import com.ldq.rdp.model.initialEditorRelayPoolIds
+import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
@@ -1161,8 +1162,10 @@ internal fun formatDeviceListSummary(
   probeStatus: HostProbeStatus?,
 ): String {
   val latencyMs = probeStatus?.latencyMs ?: 0L
+  val isLanResolved = isOnline && probeStatus?.probeRoute.equals("lan", ignoreCase = true)
   val statusPart = when {
     isOnline && latencyMs > 0L -> "${latencyMs}ms"
+    isOnline && profile.transportMode != TransportMode.DIRECT_TCP -> "在线"
     isOffline -> "离线"
     else -> ""
   }
@@ -1170,10 +1173,11 @@ internal fun formatDeviceListSummary(
     SessionProtocol.DIRECT_STREAM -> "串流"
     SessionProtocol.RDP -> "RDP"
   }
-  val transportPart = when (profile.transportMode) {
-    TransportMode.RELAY_ONLY -> "中继"
-    TransportMode.DIRECT_TCP -> "直连"
-    TransportMode.P2P_FIRST -> "P2P"
+  val transportPart = when {
+    isLanResolved -> "LAN"
+    profile.transportMode == TransportMode.RELAY_ONLY -> "中继"
+    profile.transportMode == TransportMode.DIRECT_TCP -> "直连"
+    else -> "P2P"
   }
   return buildList {
     if (statusPart.isNotBlank()) add(statusPart)
@@ -1313,10 +1317,16 @@ private fun DeviceDetailDialog(
   val isOffline = isProbed && !isOnline
   val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
   val hasManualTunnel = profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isNotBlank()
+  val routeBadge = when {
+    probeStatus?.probeRoute.equals("lan", ignoreCase = true) -> "LAN"
+    profile.transportMode == TransportMode.RELAY_ONLY -> "中继"
+    profile.transportMode == TransportMode.DIRECT_TCP -> "直连"
+    else -> "P2P"
+  }
   val statusLabel = when {
     isLiveSession -> "连接中"
-    isOnline && (probeStatus?.latencyMs ?: 0L) > 0L -> "在线 · ${probeStatus!!.latencyMs}ms"
-    isOnline -> "在线"
+    isOnline && (probeStatus?.latencyMs ?: 0L) > 0L -> "在线 · $routeBadge · ${probeStatus!!.latencyMs}ms"
+    isOnline -> "在线 · $routeBadge"
     isOffline -> "离线"
     profile.transportMode == TransportMode.DIRECT_TCP -> "RDP 直连"
     isPaired -> "已配对"
@@ -1565,15 +1575,7 @@ private fun ProfileEditorDialog(
   }
   var autoSwitchRelay by remember { mutableStateOf(initial.autoSwitchRelay) }
   var selectedPoolIds by remember(initial.id, relayPool) {
-    mutableStateOf(
-      matchRelayPoolIdsForProfile(initial, relayPool).ifEmpty {
-        if (initial.resolvedRelayServers().isEmpty()) {
-          filterValidRelayPoolIds(defaultRelayIds, relayPool).ifEmpty { relayPool.map { it.id } }
-        } else {
-          emptyList()
-        }
-      }
-    )
+    mutableStateOf(initialEditorRelayPoolIds(initial, relayPool, defaultRelayIds))
   }
   var tunnelRoom by remember { mutableStateOf(initial.tunnelRoom) }
   var tunnelToken by remember { mutableStateOf(initial.tunnelToken) }
@@ -1581,8 +1583,7 @@ private fun ProfileEditorDialog(
   var showAdvancedTunnel by remember {
     mutableStateOf(
       initial.transportMode != TransportMode.DIRECT_TCP &&
-        (selectedPoolIds.isEmpty() ||
-          initial.tunnelToken.isBlank() ||
+        (initial.tunnelToken.isBlank() ||
           initial.peerCertFingerprint.isBlank())
     )
   }
@@ -1634,6 +1635,24 @@ private fun ProfileEditorDialog(
   }
 
   val textFieldColors = minimalTextFieldColors()
+  val effectiveTransport = effectiveProfileTransportMode(sessionProtocol, transportMode)
+  val hasLegacyFallbackRelay = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
+  val selectedNodeCount = selectedPoolIds.size
+  val saveBlocker = profileSaveBlockerMessage(
+    sessionProtocol = sessionProtocol,
+    transportMode = transportMode,
+    host = host,
+    username = username,
+    password = password,
+    selectedRelayCount = selectedNodeCount,
+    hasLegacyFallbackRelay = hasLegacyFallbackRelay,
+    tunnelToken = tunnelToken,
+  )
+  val isLanOnlySelection =
+    effectiveTransport == TransportMode.P2P_FIRST &&
+      selectedNodeCount == 0 &&
+      !hasLegacyFallbackRelay &&
+      tunnelToken.isNotBlank()
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1650,11 +1669,15 @@ private fun ProfileEditorDialog(
     },
     text = {
       Column(
-        modifier = Modifier
-          .heightIn(max = 520.dp)
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.heightIn(max = 520.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        Column(
+          modifier = Modifier
+            .weight(1f, fill = false)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         MinimalSectionTitle("基本配置")
         OutlinedTextField(
           value = name,
@@ -1746,7 +1769,12 @@ private fun ProfileEditorDialog(
                   color = TextPrimary,
                 )
                 Text(
-                  text = "房间名、密钥、中转地址与证书指纹已自动托管",
+                  text = when {
+                    isLanOnlySelection -> "当前未选中转节点，仅能通过局域网直连（房间、密钥与证书已保存）"
+                    selectedNodeCount > 0 -> "已选 $selectedNodeCount 个中转节点 · 房间名、密钥与证书指纹已保存"
+                    hasLegacyFallbackRelay -> "沿用已保存中转节点 · 房间名、密钥与证书指纹已保存"
+                    else -> "未选择中转节点 · 请选择节点或填写配对密钥"
+                  },
                   style = MaterialTheme.typography.bodySmall,
                   color = TextMuted,
                 )
@@ -1762,8 +1790,12 @@ private fun ProfileEditorDialog(
           }
           if (showAdvancedTunnel) {
             RelayPoolChipSelector(
-              title = "连接使用的中转节点",
-              subtitle = "从中转服务器列表按名称勾选；配对时自动匹配或加入全局列表",
+              title = "中转节点",
+              subtitle = if (effectiveTransport == TransportMode.P2P_FIRST) {
+                "选择中转节点协助P2P打洞直连，未选择时仅能通过局域网连接"
+              } else {
+                "当前为中继模式，请至少勾选一个中转节点"
+              },
               pool = relayPool,
               selectedIds = selectedPoolIds,
               onToggle = { id ->
@@ -1777,8 +1809,31 @@ private fun ProfileEditorDialog(
                 onDismiss()
                 onOpenPoolSettings()
               },
-              emptyHint = "暂无可选节点，点击前往「设置」添加中转节点",
+              emptyHint = if (effectiveTransport == TransportMode.P2P_FIRST && tunnelToken.isNotBlank()) {
+                "暂无中转节点（已配对主机可直接以「仅局域网」保存，也可点击前往「设置」添加）"
+              } else {
+                "暂无可选节点，点击前往「设置」添加中转节点"
+              },
             )
+            if (selectedNodeCount == 0 && !hasLegacyFallbackRelay) {
+              val nodeHintText = when {
+                effectiveTransport == TransportMode.RELAY_ONLY ->
+                  "「中继模式」下至少选择一个中转节点"
+                tunnelToken.isNotBlank() ->
+                  "当前未选择中转节点，仅能通过局域网连接本机"
+                else ->
+                  "提示：未配对主机需至少选择一个中转节点，或填写下方房间密钥后以「仅局域网」保存"
+              }
+              Text(
+                text = nodeHintText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (effectiveTransport == TransportMode.RELAY_ONLY || tunnelToken.isBlank()) {
+                  Color(0xFFFFD580)
+                } else {
+                  TextSecondary
+                },
+              )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
               OutlinedTextField(
                 value = tunnelRoom,
@@ -2125,33 +2180,34 @@ private fun ProfileEditorDialog(
             onCheckedChange = { blockHostInput = it },
           )
         }
+        }
+        saveBlocker?.let { blocker ->
+          Text(
+            text = blocker,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xFFFFD580),
+          )
+        }
       }
     },
     confirmButton = {
-      val hasCredsIfRdp = sessionProtocol != SessionProtocol.RDP ||
-        (username.isNotBlank() && password.isNotBlank())
       val expandedPoolEntries = expandRelayPoolIds(relayPool, selectedPoolIds)
-      val canSave = hasCredsIfRdp && if (transportMode == TransportMode.DIRECT_TCP) {
-        host.isNotBlank()
-      } else {
-        selectedPoolIds.isNotEmpty() || (relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty())
-      }
       Button(
-        enabled = canSave,
+        enabled = saveBlocker == null,
         shape = RoundedCornerShape(9.dp),
         colors = ButtonDefaults.buttonColors(
           containerColor = AccentWhite,
           contentColor = AccentOnWhite,
         ),
         onClick = {
-          val effectiveTransport = if (sessionProtocol == SessionProtocol.DIRECT_STREAM && transportMode == TransportMode.DIRECT_TCP) {
-            TransportMode.P2P_FIRST
-          } else {
-            transportMode
-          }
           val resolvedTunnelPort = initial.tunnelPort.coerceIn(1, 65535)
-          val fallbackServerStr = initial.resolvedRelayServers().joinToString(",") { it.addr }
+          val fallbackServerStr = if (hasLegacyFallbackRelay) {
+            initial.resolvedRelayServers().joinToString(",") { it.addr }
+          } else {
+            ""
+          }
           val resolvedServer = expandedPoolEntries.joinToString(",") { it.addr }.ifBlank { fallbackServerStr }
+          val resolvedRoom = tunnelRoom.trim().ifBlank { "win-pc" }
           val resolvedHost = if (effectiveTransport == TransportMode.DIRECT_TCP) {
             host.trim()
           } else {
@@ -2166,7 +2222,11 @@ private fun ProfileEditorDialog(
           }
           val baseSaved = initial.copy(
             name = name.ifBlank {
-              if (effectiveTransport == TransportMode.DIRECT_TCP) resolvedHost else resolvedServer.ifBlank { resolvedHost }
+              if (effectiveTransport == TransportMode.DIRECT_TCP) {
+                resolvedHost
+              } else {
+                resolvedServer.ifBlank { resolvedHost }.ifBlank { resolvedRoom }
+              }
             },
             host = resolvedHost,
             port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 3389,
@@ -2183,7 +2243,7 @@ private fun ProfileEditorDialog(
             transportMode = effectiveTransport,
             autoSwitchRelay = autoSwitchRelay,
             tunnelPort = resolvedTunnelPort,
-            tunnelRoom = tunnelRoom.trim().ifBlank { "win-pc" },
+            tunnelRoom = resolvedRoom,
             tunnelToken = tunnelToken,
             peerCertFingerprint = peerCertFingerprint.trim(),
             usePointerCapture = usePointerCapture,
@@ -2198,7 +2258,7 @@ private fun ProfileEditorDialog(
             naturalScroll = naturalScroll,
             mouseSensitivity = mouseSensitivity,
           ).withUnifiedScale(unifiedScalePercent)
-          val finalSaved = if (relayPool.isNotEmpty() || selectedPoolIds.isNotEmpty()) {
+          val finalSaved = if (relayPool.isNotEmpty() || selectedPoolIds.isNotEmpty() || !hasLegacyFallbackRelay) {
             bindProfileToRelayPool(baseSaved, selectedPoolIds, relayPool)
           } else {
             baseSaved

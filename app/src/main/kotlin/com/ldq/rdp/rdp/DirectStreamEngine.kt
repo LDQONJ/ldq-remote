@@ -412,6 +412,15 @@ class DirectStreamEngine(
             relayServers = started.relayServers,
             relayDisabled = started.relayDisabled,
           )
+          _connectionStats.value = _connectionStats.value.copy(
+            transportLabel = started.modeLabel.ifBlank { _connectionStats.value.transportLabel },
+            activeTunnelMode = started.mode.ifBlank { _connectionStats.value.activeTunnelMode },
+            activeRoute = started.activeRoute.ifBlank { _connectionStats.value.activeRoute },
+            activeAddr = started.activeAddr.ifBlank { started.remoteAddr },
+            activeFamily = started.activeFamily,
+            tunnelRemoteAddr = started.remoteAddr,
+            relayDisabled = started.relayDisabled,
+          )
           if (started.peerFingerprint.isNotBlank() &&
             !started.peerFingerprint.equals(profile.peerCertFingerprint, ignoreCase = true)
           ) {

@@ -45,6 +45,7 @@ object ExtendStandbyCoordinator {
       return
     }
     val appCtx = context.applicationContext
+    AndroidWifiNetworkHelper.register(appCtx)
     val (natW, natH) = DeviceDisplayResolver.resolveExtendNativeSize(
       context = appCtx,
       orientation = "landscape",

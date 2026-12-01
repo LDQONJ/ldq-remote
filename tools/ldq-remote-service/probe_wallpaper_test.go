@@ -333,8 +333,154 @@ func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {
 			IdentityDir:     clientDir,
 		},
 	})
-	if len(relayProbe) != 1 || !relayProbe[0].Online || relayProbe[0].LatencyMs < 43 {
-		t.Fatalf("expected RELAY_ONLY end-to-end probe latency >= 43ms (1ms client-relay + 42ms host-relay), got %+v", relayProbe)
+	if len(relayProbe) != 1 || !relayProbe[0].Online || relayProbe[0].ProbeRoute != "relay" || relayProbe[0].LatencyMs < 43 {
+		t.Fatalf("expected RELAY_ONLY end-to-end probe route=relay & latency >= 43ms (client-relay + 42ms host-relay), got %+v", relayProbe)
+	}
+
+	// 5. Verify P2P_FIRST with non-responding direct P2P & P2P-only node does NOT leak signaling RTT (~200ms) into LatencyMs.
+	srvNoRelay, err := StartServer(ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		Token:        "p2p-only-secret",
+		DisableRelay: true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer(p2p-only): %v", err)
+	}
+	defer srvNoRelay.Close()
+	go func() { _ = srvNoRelay.Run(ctx) }()
+
+	blockDirectHost, err := StartHost(HostConfig{
+		ServerAddr:     srvNoRelay.Addr().String(),
+		Room:           "p2p-unpunched-room",
+		HostName:       "NAT-BLOCKED-HOST",
+		Token:          "p2p-only-secret",
+		TargetAddr:     dummyLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       t.TempDir(),
+		StrictMTLS:     true,
+		AutoPinClients: false,
+		LanPairPort:    -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost(IgnorePunch): %v", err)
+	}
+	blockDirectHost.ignorePunch = true
+	defer blockDirectHost.Close()
+	go func() { _ = blockDirectHost.Run(ctx) }()
+
+	regDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(regDeadline) {
+		srvNoRelay.mu.Lock()
+		rmBlocked := srvNoRelay.rooms["p2p-unpunched-room"]
+		ready := rmBlocked != nil && rmBlocked.host != nil && rmBlocked.host.v4 != nil
+		if ready {
+			rmBlocked.host.v4.hostRelayRttMs = 180
+		}
+		srvNoRelay.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	p2pBlockedRes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:       "p2p-unpunched",
+			TransportMode:   "P2P_FIRST",
+			ServerAddr:      srvNoRelay.Addr().String(),
+			Room:            "p2p-unpunched-room",
+			Token:           "p2p-only-secret",
+			PeerFingerprint: blockDirectHost.Fingerprint(),
+			IdentityDir:     clientDir,
+			BindIP:          "127.0.0.1",
+		},
+	})
+	if len(p2pBlockedRes) != 1 || !p2pBlockedRes[0].Online || !p2pBlockedRes[0].RelayDisabled || p2pBlockedRes[0].ProbeRoute != "p2p" || p2pBlockedRes[0].LatencyMs != 0 {
+		t.Fatalf("expected P2P_FIRST unpunched probe to report online=true relayDisabled=true route=p2p latencyMs=0 (never 180+ms signaling RTT), got %+v", p2pBlockedRes)
+	}
+}
+
+func TestResolveProbeLatencyAndRouteByMode(t *testing.T) {
+	cases := []struct {
+		name              string
+		mode              string
+		relayDisabled     bool
+		bestLanMs         int64
+		bestWanP2PMs      int64
+		bestRelayE2EMs    int64
+		bestRelayClientMs int64
+		wantLat           int64
+		wantRoute         string
+	}{
+		{
+			name:              "P2P_FIRST prefers LAN over WAN P2P and Relay",
+			mode:              "P2P_FIRST",
+			bestLanMs:         6,
+			bestWanP2PMs:      28,
+			bestRelayE2EMs:    195,
+			bestRelayClientMs: 95,
+			wantLat:           6,
+			wantRoute:         "lan",
+		},
+		{
+			name:              "P2P_FIRST uses direct WAN P2P when LAN unavailable",
+			mode:              "P2P_FIRST",
+			bestWanP2PMs:      31,
+			bestRelayE2EMs:    210,
+			bestRelayClientMs: 110,
+			wantLat:           31,
+			wantRoute:         "p2p",
+		},
+		{
+			name:              "P2P_FIRST omits relay RTT when direct P2P unmeasured",
+			mode:              "P2P_FIRST",
+			relayDisabled:     false,
+			bestRelayE2EMs:    200,
+			bestRelayClientMs: 100,
+			wantLat:           0,
+			wantRoute:         "p2p",
+		},
+		{
+			name:              "P2P_FIRST omits signaling RTT for P2P-only node",
+			mode:              "P2P_FIRST",
+			relayDisabled:     true,
+			bestRelayE2EMs:    205,
+			bestRelayClientMs: 105,
+			wantLat:           0,
+			wantRoute:         "p2p",
+		},
+		{
+			name:              "RELAY_ONLY sums both relay legs and ignores LAN/P2P",
+			mode:              "RELAY_ONLY",
+			bestLanMs:         4,
+			bestWanP2PMs:      20,
+			bestRelayE2EMs:    145,
+			bestRelayClientMs: 70,
+			wantLat:           145,
+			wantRoute:         "relay",
+		},
+		{
+			name:              "RELAY_ONLY reports 0 when all servers disable relay",
+			mode:              "RELAY_ONLY",
+			relayDisabled:     true,
+			bestRelayE2EMs:    145,
+			bestRelayClientMs: 70,
+			wantLat:           0,
+			wantRoute:         "relay",
+		},
+	}
+	for _, tc := range cases {
+		gotLat, gotRoute := resolveProbeLatencyAndRoute(
+			tc.mode,
+			tc.relayDisabled,
+			tc.bestLanMs,
+			tc.bestWanP2PMs,
+			tc.bestRelayE2EMs,
+			tc.bestRelayClientMs,
+		)
+		if gotLat != tc.wantLat || gotRoute != tc.wantRoute {
+			t.Fatalf("%s: got (%d, %q), want (%d, %q)", tc.name, gotLat, gotRoute, tc.wantLat, tc.wantRoute)
+		}
 	}
 }
 

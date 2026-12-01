@@ -908,6 +908,8 @@ type ExtendStandbyClient struct {
 	cfg      ExtendStandbyConfig
 	identity *DeviceIdentity
 	conn4    *net.UDPConn
+	lanConn4 *net.UDPConn
+	wifiHint AndroidWifiHint
 	replay   *ReplayGuard
 	hostsByR map[string]ExtendStandbyHostTarget
 
@@ -957,6 +959,17 @@ func StartExtendStandby(parent context.Context, cfg ExtendStandbyConfig) (*Exten
 	if err != nil {
 		return nil, fmt.Errorf("listen standby udp4: %w", err)
 	}
+	var lanConn4 *net.UDPConn
+	wifiHint := getAndroidWifiHint()
+	if wifiHint.NetworkHandle != 0 && strings.TrimSpace(cfg.BindIP) != "127.0.0.1" {
+		if lc4, lErr := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0}); lErr == nil {
+			if bErr := bindUDPConnToAndroidNetwork(lc4, wifiHint.NetworkHandle); bErr == nil {
+				lanConn4 = lc4
+			} else {
+				_ = lc4.Close()
+			}
+		}
+	}
 
 	ctx, cancel := context.WithCancel(parent)
 	hostsByR := make(map[string]ExtendStandbyHostTarget, len(cfg.Hosts))
@@ -972,6 +985,8 @@ func StartExtendStandby(parent context.Context, cfg ExtendStandbyConfig) (*Exten
 		cfg:         cfg,
 		identity:    identity,
 		conn4:       conn4,
+		lanConn4:    lanConn4,
+		wifiHint:    wifiHint,
 		replay:      NewReplayGuard(),
 		hostsByR:    hostsByR,
 		ctx:         ctx,
@@ -980,7 +995,10 @@ func StartExtendStandby(parent context.Context, cfg ExtendStandbyConfig) (*Exten
 		seenInvites: make(map[string]int64),
 	}
 
-	go c.recvLoop()
+	go c.recvLoopOn(c.conn4)
+	if c.lanConn4 != nil {
+		go c.recvLoopOn(c.lanConn4)
+	}
 	go c.beaconLoop()
 	return c, nil
 }
@@ -990,6 +1008,9 @@ func (c *ExtendStandbyClient) Close() error {
 		c.cancel()
 		if c.conn4 != nil {
 			_ = c.conn4.Close()
+		}
+		if c.lanConn4 != nil {
+			_ = c.lanConn4.Close()
 		}
 	})
 	return nil
@@ -1032,6 +1053,15 @@ func (c *ExtendStandbyClient) localPort() int {
 	return 0
 }
 
+func (c *ExtendStandbyClient) lanLocalPort() int {
+	if c.lanConn4 != nil {
+		if ua, ok := c.lanConn4.LocalAddr().(*net.UDPAddr); ok {
+			return ua.Port
+		}
+	}
+	return c.localPort()
+}
+
 func (c *ExtendStandbyClient) beaconLoop() {
 	c.sendAllBeacons()
 	ticker := time.NewTicker(extendBeaconInterval)
@@ -1047,7 +1077,11 @@ func (c *ExtendStandbyClient) beaconLoop() {
 }
 
 func (c *ExtendStandbyClient) sendAllBeacons() {
-	locals := collectLocalDualStackAddrs(c.localPort(), 0)
+	lanTx := c.conn4
+	if c.lanConn4 != nil {
+		lanTx = c.lanConn4
+	}
+	locals := collectLocalDualStackAddrs(c.lanLocalPort(), 0)
 	for _, target := range c.cfg.Hosts {
 		room := strings.TrimSpace(target.Room)
 		if room == "" || target.Token == "" {
@@ -1071,11 +1105,15 @@ func (c *ExtendStandbyClient) sendAllBeacons() {
 				lanPort = c.cfg.LanPort
 			}
 			for _, dst := range collectBroadcastTargets(lanPort, c.cfg.BindIP) {
-				_, _ = c.conn4.WriteToUDP(lanRaw, dst)
+				_, _ = lanTx.WriteToUDP(lanRaw, dst)
 			}
 			for _, rawAddr := range target.LanDirectAddrs {
 				if ua, rErr := net.ResolveUDPAddr("udp4", strings.TrimSpace(rawAddr)); rErr == nil {
-					_, _ = c.conn4.WriteToUDP(lanRaw, ua)
+					tx := c.conn4
+					if c.lanConn4 != nil && isIPv4InWifiHint(ua.IP.To4(), c.wifiHint) {
+						tx = c.lanConn4
+					}
+					_, _ = tx.WriteToUDP(lanRaw, ua)
 				}
 			}
 		}
@@ -1097,10 +1135,13 @@ func (c *ExtendStandbyClient) sendAllBeacons() {
 	}
 }
 
-func (c *ExtendStandbyClient) recvLoop() {
+func (c *ExtendStandbyClient) recvLoopOn(conn *net.UDPConn) {
+	if conn == nil {
+		return
+	}
 	buf := make([]byte, 8192)
 	for {
-		n, remote, err := c.conn4.ReadFromUDP(buf)
+		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if c.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -1114,11 +1155,11 @@ func (c *ExtendStandbyClient) recvLoop() {
 		if decErr != nil || pkt.Type != MsgExtendInvite {
 			continue
 		}
-		c.handleInvitePacket(pkt, normalizeUDPAddr(remote))
+		c.handleInvitePacket(pkt, normalizeUDPAddr(remote), conn)
 	}
 }
 
-func (c *ExtendStandbyClient) handleInvitePacket(pkt ControlPacket, remote *net.UDPAddr) {
+func (c *ExtendStandbyClient) handleInvitePacket(pkt ControlPacket, remote *net.UDPAddr, rxConn *net.UDPConn) {
 	target, ok := c.hostsByR[strings.TrimSpace(pkt.Room)]
 	if !ok {
 		return
@@ -1186,8 +1227,8 @@ func (c *ExtendStandbyClient) handleInvitePacket(pkt ControlPacket, remote *net.
 		}
 		signServerControlPacket(&ack, ackSecret)
 	}
-	if ackRaw, err := encodeControlPacket(ack); err == nil && remote != nil {
-		_, _ = c.conn4.WriteToUDP(ackRaw, remote)
+	if ackRaw, err := encodeControlPacket(ack); err == nil && remote != nil && rxConn != nil {
+		_, _ = rxConn.WriteToUDP(ackRaw, remote)
 	}
 	if dup {
 		return

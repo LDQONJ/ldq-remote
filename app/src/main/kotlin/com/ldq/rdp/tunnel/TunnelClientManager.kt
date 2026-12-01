@@ -67,6 +67,7 @@ data class HostProbeStatus(
   val online: Boolean = false,
   val probed: Boolean = false,
   val latencyMs: Long = 0L,
+  val probeRoute: String = "",
   val hostLastSeenMs: Long = 0L,
   val hostName: String = "",
   val wallpaperHash: String = "",
@@ -178,6 +179,7 @@ interface TunnelBridge {
   fun pollExtendInviteJson(handle: Long, timeoutMs: Int): String =
     """{"ok":false,"error":"bridge does not support extend standby"}"""
   fun stopExtendStandby(handle: Long) = Unit
+  fun setWifiNetworkHintJson(hintJson: String) = Unit
 }
 
 object JniTunnelBridge : TunnelBridge {
@@ -205,11 +207,18 @@ object JniTunnelBridge : TunnelBridge {
   override fun pollExtendInviteJson(handle: Long, timeoutMs: Int): String =
     NativeTunnel.nativePollExtendInviteJson(handle, timeoutMs)
   override fun stopExtendStandby(handle: Long) = NativeTunnel.nativeStopExtendStandby(handle)
+  override fun setWifiNetworkHintJson(hintJson: String) =
+    NativeTunnel.nativeSetWifiNetworkHintJson(hintJson)
 }
 
 class TunnelClientManager(
   private val bridge: TunnelBridge = JniTunnelBridge,
+  private val wifiHintJsonProvider: () -> String = { AndroidWifiNetworkHelper.snapshotHintJson() },
 ) {
+  private fun syncWifiNetworkHint() {
+    val hintJson = runCatching { wifiHintJsonProvider() }.getOrDefault("{}")
+    bridge.setWifiNetworkHintJson(hintJson)
+  }
   fun getLocalFingerprint(identityDir: String): Result<String> {
     if (!bridge.isAvailable()) {
       return Result.failure(IllegalStateException(bridge.getLoadError() ?: "libldqtunnel.so 未加载"))
@@ -242,6 +251,7 @@ class TunnelClientManager(
       timeoutMs = timeoutMs,
       deviceType = deviceType,
     )
+    syncWifiNetworkHint()
     return parsePairResponse(bridge.pairHostJson(reqJson))
   }
 
@@ -272,6 +282,7 @@ class TunnelClientManager(
     if (endpoint.serverHost.isBlank() && endpoint.relayServers.isEmpty() && (endpoint.mode.equals("relay", ignoreCase = true) || endpoint.token.isBlank())) {
       return Result.failure(IllegalStateException("请先在主机配置中填写中转服务器 IP 或完成局域网配对"))
     }
+    syncWifiNetworkHint()
     val rawResp = bridge.startJson(buildStartConfigJson(endpoint))
     return parseStartResponse(rawResp)
   }
@@ -364,6 +375,7 @@ class TunnelClientManager(
       append(']')
       append('}')
     }
+    syncWifiNetworkHint()
     return runCatching {
       val map = parseFlatJsonObject(bridge.startExtendStandbyJson(cfgJson))
       if (map["ok"] != "true") {
@@ -431,6 +443,7 @@ class TunnelClientManager(
       )
     }
     val reqJson = buildProbeHostsJson(profiles, identityDir, timeoutMs)
+    syncWifiNetworkHint()
     return parseProbeResponse(bridge.probeHostsJson(reqJson))
   }
 
@@ -450,6 +463,7 @@ class TunnelClientManager(
       return Result.failure(IllegalStateException("未配置中转服务器地址"))
     }
     val reqJson = buildFetchWallpaperJson(endpoint, knownHash, timeoutMs)
+    syncWifiNetworkHint()
     return parseWallpaperResponse(bridge.fetchWallpaperJson(reqJson))
   }
 
@@ -903,6 +917,7 @@ class TunnelClientManager(
           online = obj["online"]?.toString() == "true",
           probed = true,
           latencyMs = obj["latencyMs"]?.toString()?.toLongOrNull() ?: 0L,
+          probeRoute = obj["probeRoute"]?.toString().orEmpty(),
           hostLastSeenMs = obj["hostLastSeenMs"]?.toString()?.toLongOrNull() ?: 0L,
           hostName = obj["hostName"]?.toString().orEmpty(),
           wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),

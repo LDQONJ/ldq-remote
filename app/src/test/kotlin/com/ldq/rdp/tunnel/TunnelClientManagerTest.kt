@@ -933,4 +933,25 @@ class TunnelClientManagerTest {
     )
     assertTrue(phoneJson.contains(""""deviceType":"mobile""""))
   }
+
+  @Test
+  fun parseProbeResponsePreservesProbeRoute() {
+    val raw = """
+      {
+        "ok": true,
+        "results": [
+          {"profileId": "lan-1", "online": true, "latencyMs": 7, "probeRoute": "lan"},
+          {"profileId": "p2p-1", "online": true, "latencyMs": 0, "probeRoute": "p2p"},
+          {"profileId": "rel-1", "online": true, "latencyMs": 145, "probeRoute": "relay"}
+        ]
+      }
+    """.trimIndent()
+    val parsed = TunnelClientManager.parseProbeResponse(raw).getOrThrow()
+    assertEquals("lan", parsed["lan-1"]?.probeRoute)
+    assertEquals(7L, parsed["lan-1"]?.latencyMs)
+    assertEquals("p2p", parsed["p2p-1"]?.probeRoute)
+    assertEquals(0L, parsed["p2p-1"]?.latencyMs)
+    assertEquals("relay", parsed["rel-1"]?.probeRoute)
+    assertEquals(145L, parsed["rel-1"]?.latencyMs)
+  }
 }

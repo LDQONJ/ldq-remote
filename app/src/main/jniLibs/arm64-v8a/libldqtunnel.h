@@ -39,6 +39,12 @@ static jstring ldq_jni_new_utf(JNIEnv* env, const char* c) {
 
 #line 1 "cgo-generated-wrapper"
 
+#line 5 "wifi_hint.go"
+
+#include <jni.h>
+
+#line 1 "cgo-generated-wrapper"
+
 
 /* End of preamble from import "C" comments.  */
 
@@ -112,6 +118,7 @@ extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(JNIEnv* env, jclass 
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson(JNIEnv* env, jclass cls, jstring jcfg);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(JNIEnv* env, jclass cls, jlong jhandle);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetWifiNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
 
 #ifdef __cplusplus
 }

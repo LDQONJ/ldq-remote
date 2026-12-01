@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // controlMagic prefixes every non-QUIC control/hole-punch datagram.
@@ -206,28 +207,31 @@ func collectLocalIPv4s(port int) []string {
 	if port <= 0 {
 		return nil
 	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	var ips []net.IP
-	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
-			continue
-		}
-		if isVirtualInterfaceName(iface.Name) {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 				continue
 			}
-			ips = append(ips, ipNet.IP)
+			if isVirtualInterfaceName(iface.Name) {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ips = append(ips, ipNet.IP)
+			}
+		}
+	}
+	for _, raw := range getAndroidWifiHint().LocalIPv4s {
+		if ip := net.ParseIP(raw); ip != nil {
+			ips = append(ips, ip)
 		}
 	}
 	return selectLocalLANIPv4s(ips, port)
@@ -237,40 +241,46 @@ func collectLocalGlobalIPv6s(port int) []string {
 	if port <= 0 {
 		return nil
 	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	seen := make(map[string]struct{})
 	var out []string
-	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
-			continue
+	appendIPv6 := func(ip net.IP) bool {
+		if !isGlobalUnicastIPv6(ip) {
+			return false
 		}
-		if isVirtualInterfaceName(iface.Name) {
-			continue
+		addr := formatHostPort(ip.String(), port)
+		if _, exists := seen[addr]; exists {
+			return false
 		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+		return len(out) >= 2
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 				continue
 			}
-			if !isGlobalUnicastIPv6(ipNet.IP) {
+			if isVirtualInterfaceName(iface.Name) {
 				continue
 			}
-			addr := formatHostPort(ipNet.IP.String(), port)
-			if _, exists := seen[addr]; exists {
+			addrs, err := iface.Addrs()
+			if err != nil {
 				continue
 			}
-			seen[addr] = struct{}{}
-			out = append(out, addr)
-			if len(out) >= 2 {
-				return out
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				if appendIPv6(ipNet.IP) {
+					return out
+				}
 			}
+		}
+	}
+	for _, raw := range getAndroidWifiHint().LocalIPv6s {
+		if ip := net.ParseIP(raw); ip != nil && appendIPv6(ip) {
+			return out
 		}
 	}
 	return out
@@ -308,4 +318,208 @@ func isVirtualClashOrCGNATRange(ip net.IP) bool {
 		return true
 	}
 	return v4.IsLoopback() || v4.IsLinkLocalUnicast()
+}
+
+// AndroidWifiHint carries active Wi-Fi interface addresses and Android NetworkHandle
+// pushed from Java ConnectivityManager so Go sockets can bind past VPN TUN routes and
+// discover LAN subnets even when Android SELinux blocks net.Interfaces().
+type AndroidWifiHint struct {
+	NetworkHandle  uint64   `json:"networkHandle,omitempty"`
+	LocalIPv4s     []string `json:"localIPv4s,omitempty"`
+	BroadcastIPv4s []string `json:"broadcastIPv4s,omitempty"`
+	Subnets        []string `json:"subnets,omitempty"`
+	LocalIPv6s     []string `json:"localIPv6s,omitempty"`
+}
+
+var (
+	androidWifiHintMu sync.RWMutex
+	androidWifiHint   AndroidWifiHint
+)
+
+func sanitizeHintIPv4List(raw []string, allowBroadcast bool) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsUnspecified() || v4.IsMulticast() || isVirtualClashOrCGNATRange(v4) {
+			continue
+		}
+		if !allowBroadcast && v4.Equal(net.IPv4bcast) {
+			continue
+		}
+		norm := v4.String()
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func sanitizeHintIPv6List(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		ip := net.ParseIP(strings.Trim(strings.TrimSpace(s), "[]"))
+		if !isGlobalUnicastIPv6(ip) {
+			continue
+		}
+		norm := ip.String()
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func sanitizeHintCIDRList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		ip, ipNet, err := net.ParseCIDR(strings.TrimSpace(s))
+		if err != nil || ipNet == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsUnspecified() || v4.IsMulticast() || isVirtualClashOrCGNATRange(v4) {
+			continue
+		}
+		normNet := &net.IPNet{IP: v4.Mask(ipNet.Mask), Mask: ipNet.Mask}
+		norm := normNet.String()
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// SetAndroidWifiHint stores the sanitized active Wi-Fi network snapshot from Android.
+func SetAndroidWifiHint(hint AndroidWifiHint) {
+	cleaned := AndroidWifiHint{
+		NetworkHandle:  hint.NetworkHandle,
+		LocalIPv4s:     sanitizeHintIPv4List(hint.LocalIPv4s, false),
+		BroadcastIPv4s: sanitizeHintIPv4List(hint.BroadcastIPv4s, true),
+		Subnets:        sanitizeHintCIDRList(hint.Subnets),
+		LocalIPv6s:     sanitizeHintIPv6List(hint.LocalIPv6s),
+	}
+	androidWifiHintMu.Lock()
+	androidWifiHint = cleaned
+	androidWifiHintMu.Unlock()
+	invalidateLocalIPv6PrefixCache()
+}
+
+// SetAndroidWifiHintJson parses and applies an AndroidWifiHint JSON payload (clearing when blank).
+func SetAndroidWifiHintJson(rawJson string) error {
+	trimmed := strings.TrimSpace(rawJson)
+	if trimmed == "" || trimmed == "{}" {
+		SetAndroidWifiHint(AndroidWifiHint{})
+		return nil
+	}
+	var hint AndroidWifiHint
+	if err := json.Unmarshal([]byte(trimmed), &hint); err != nil {
+		return err
+	}
+	SetAndroidWifiHint(hint)
+	return nil
+}
+
+func getAndroidWifiHint() AndroidWifiHint {
+	androidWifiHintMu.RLock()
+	h := androidWifiHint
+	androidWifiHintMu.RUnlock()
+	if len(h.LocalIPv4s) > 0 {
+		h.LocalIPv4s = append([]string(nil), h.LocalIPv4s...)
+	}
+	if len(h.BroadcastIPv4s) > 0 {
+		h.BroadcastIPv4s = append([]string(nil), h.BroadcastIPv4s...)
+	}
+	if len(h.Subnets) > 0 {
+		h.Subnets = append([]string(nil), h.Subnets...)
+	}
+	if len(h.LocalIPv6s) > 0 {
+		h.LocalIPv6s = append([]string(nil), h.LocalIPv6s...)
+	}
+	return h
+}
+
+func sameIPv6Prefix64(a, b net.IP) bool {
+	a16 := a.To16()
+	b16 := b.To16()
+	if a16 == nil || b16 == nil || a.To4() != nil || b.To4() != nil {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		if a16[i] != b16[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isIPv4InWifiHint(v4 net.IP, hint AndroidWifiHint) bool {
+	if v4 == nil {
+		return false
+	}
+	if len(hint.Subnets) > 0 {
+		for _, cidr := range hint.Subnets {
+			if _, ipNet, err := net.ParseCIDR(cidr); err == nil && ipNet.Contains(v4) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(hint.LocalIPv4s) > 0 {
+		for _, raw := range hint.LocalIPv4s {
+			if wip := net.ParseIP(raw).To4(); wip != nil && wip[0] == v4[0] && wip[1] == v4[1] && wip[2] == v4[2] {
+				return true
+			}
+		}
+		return false
+	}
+	return isLocalLANOrPrivateIPv4(v4)
+}
+
+func shouldUseAndroidWifiTransport(addr *net.UDPAddr, routeKind string, lanDS *dualStackTransport, hint AndroidWifiHint) bool {
+	if lanDS == nil || addr == nil || addr.IP == nil || isRelayRoute(routeKind) {
+		return false
+	}
+	if v4 := addr.IP.To4(); v4 != nil {
+		if lanDS.tr4 == nil || v4.IsLoopback() || isVirtualClashOrCGNATRange(v4) {
+			return false
+		}
+		if len(hint.Subnets) > 0 || len(hint.LocalIPv4s) > 0 {
+			return isIPv4InWifiHint(v4, hint)
+		}
+		return isLanRoute(routeKind) || isLocalLANOrPrivateIPv4(v4)
+	}
+	if lanDS.tr6 == nil || addr.IP.IsLoopback() {
+		return false
+	}
+	if isLanRoute(routeKind) {
+		return true
+	}
+	for _, rawV6 := range hint.LocalIPv6s {
+		if wip := net.ParseIP(rawV6); wip != nil && sameIPv6Prefix64(addr.IP, wip) {
+			return true
+		}
+	}
+	return false
 }

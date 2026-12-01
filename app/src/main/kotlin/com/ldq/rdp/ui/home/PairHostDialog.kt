@@ -328,7 +328,7 @@ fun PairHostDialog(
               onDismiss()
               onOpenPoolSettings()
             },
-            emptyHint = "暂未添加中转节点，将仅通过局域网发现（点右上角「管理中转节点」添加）",
+            emptyHint = "暂未添加中转节点，仅能通过局域网发现",
           )
 
           TextButton(

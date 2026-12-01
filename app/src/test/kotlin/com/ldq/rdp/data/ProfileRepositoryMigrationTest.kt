@@ -60,6 +60,7 @@ class ProfileRepositoryMigrationTest {
         online = true,
         probed = true,
         latencyMs = 24L,
+        probeRoute = "lan",
         wallpaperHash = "abc123",
       ),
       "pc-2" to HostProbeStatus(
@@ -79,6 +80,7 @@ class ProfileRepositoryMigrationTest {
     assertEquals(2, restored.size)
     assertTrue(restored["pc-1"]!!.probed && restored["pc-1"]!!.online)
     assertEquals(24L, restored["pc-1"]!!.latencyMs)
+    assertEquals("lan", restored["pc-1"]!!.probeRoute)
     assertEquals("abc123", restored["pc-1"]!!.wallpaperHash)
     assertTrue(restored["pc-2"]!!.probed && !restored["pc-2"]!!.online)
     assertFalse(restored.containsKey("pc-pending"))

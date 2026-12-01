@@ -663,6 +663,7 @@ class ProfileRepository(
         append("\"online\":").append(st.online).append(',')
         append("\"probed\":").append(st.probed).append(',')
         append("\"latencyMs\":").append(st.latencyMs).append(',')
+        append("\"probeRoute\":").append(TunnelClientManager.quoteJson(st.probeRoute)).append(',')
         append("\"hostLastSeenMs\":").append(st.hostLastSeenMs).append(',')
         append("\"hostName\":").append(TunnelClientManager.quoteJson(st.hostName)).append(',')
         append("\"wallpaperHash\":").append(TunnelClientManager.quoteJson(st.wallpaperHash)).append(',')
@@ -692,6 +693,7 @@ class ProfileRepository(
                 online = obj["online"]?.toString()?.toBooleanStrictOrNull() ?: false,
                 probed = true,
                 latencyMs = obj["latencyMs"]?.toString()?.toLongOrNull() ?: 0L,
+                probeRoute = obj["probeRoute"]?.toString().orEmpty(),
                 hostLastSeenMs = obj["hostLastSeenMs"]?.toString()?.toLongOrNull() ?: 0L,
                 hostName = obj["hostName"]?.toString().orEmpty(),
                 wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
