@@ -19,11 +19,80 @@ type NetworkInterfaceInfo struct {
 }
 
 func ListBindableIPv4s() ([]NetworkInterfaceInfo, error) {
-	return nil, nil
+	all, err := ListBindableInterfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NetworkInterfaceInfo, 0, len(all))
+	for _, item := range all {
+		if item.Family == "ipv4" {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 func ListBindableInterfaces() ([]NetworkInterfaceInfo, error) {
-	return nil, nil
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var list []NetworkInterfaceInfo
+	rec4Idx := -1
+	rec6Idx := -1
+	for _, ifc := range ifaces {
+		if (ifc.Flags&net.FlagUp) == 0 || (ifc.Flags&net.FlagLoopback) != 0 {
+			continue
+		}
+		addrs, addrErr := ifc.Addrs()
+		if addrErr != nil {
+			continue
+		}
+		ifaceVirt := isVirtualInterfaceName(ifc.Name)
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet == nil || ipNet.IP == nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				isVirt := ifaceVirt || isVirtualClashOrCGNATRange(v4)
+				list = append(list, NetworkInterfaceInfo{
+					Name:      ifc.Name,
+					IP:        v4.String(),
+					Family:    "ipv4",
+					IsVirtual: isVirt,
+				})
+				if !isVirt && rec4Idx < 0 {
+					rec4Idx = len(list) - 1
+				}
+			} else if isGlobalUnicastIPv6(ip) {
+				ipStr := normalizeIPString(ip)
+				if ipStr == "" {
+					continue
+				}
+				list = append(list, NetworkInterfaceInfo{
+					Name:      ifc.Name,
+					IP:        ipStr,
+					Family:    "ipv6",
+					IsVirtual: ifaceVirt,
+				})
+				if !ifaceVirt && rec6Idx < 0 {
+					rec6Idx = len(list) - 1
+				}
+			}
+		}
+	}
+	if rec4Idx >= 0 {
+		list[rec4Idx].Recommended = true
+	}
+	if rec6Idx >= 0 {
+		list[rec6Idx].Recommended = true
+	}
+	return list, nil
 }
 
 func listenUDP6Strict(laddr *net.UDPAddr) (*net.UDPConn, error) {
