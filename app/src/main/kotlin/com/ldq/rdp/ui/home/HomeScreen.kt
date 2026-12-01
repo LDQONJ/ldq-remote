@@ -533,7 +533,19 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         }
       },
       onOpenAccessibilitySettings = {
-        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+      },
+      onOpenAppDetailsSettings = {
+        runCatching {
+          context.startActivity(
+            Intent(
+              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+              Uri.parse("package:${context.packageName}"),
+            )
+          )
+        }.onFailure {
+          runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
       },
       onOpenOverlaySettings = {
         context.startActivity(

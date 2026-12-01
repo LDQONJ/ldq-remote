@@ -1,6 +1,7 @@
 package com.ldq.rdp.ui.session
 
 import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
+import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import kotlin.math.hypot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -274,5 +275,14 @@ class PointerCapturePromptPolicyTest {
     val expectedUntouchedCtrl = viewOnlyUntouched.bounds.fractionToPx(0.50f, 0.50f)
     assertEquals(expectedUntouchedCtrl.first, viewOnlyUntouched.controlPx.first, 0.01f)
     assertEquals(expectedUntouchedCtrl.second, viewOnlyUntouched.controlPx.second, 0.01f)
+  }
+
+  @Test
+  fun restrictedSettingsGuideShownOnlyWhenDisabledOnAndroid13Plus() {
+    assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 32))
+    assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = true, sdkInt = 33))
+    assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = true, sdkInt = 35))
+    assertTrue(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 33))
+    assertTrue(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 36))
   }
 }

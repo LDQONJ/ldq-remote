@@ -151,6 +151,7 @@ import com.ldq.rdp.rdp.resolveHudTransportModeLabel
 import com.ldq.rdp.rdp.resolveQuickTransportSwitch
 import com.ldq.rdp.tunnel.ExtendInvitePayload
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
+import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.LocalTextInputFocusObserver
 import com.ldq.rdp.ui.components.MinimalChip
 import com.ldq.rdp.ui.components.MinimalCompactTextField
@@ -165,6 +166,7 @@ import com.ldq.rdp.ui.components.PanelQuickTile
 import com.ldq.rdp.ui.components.PanelQuickTileRow
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
@@ -638,7 +640,20 @@ class RemoteSessionActivity : ComponentActivity() {
           },
           onOpenAccessibilitySettings = {
             suppressNextUserLeaveHint = true
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+          },
+          onOpenAppDetailsSettings = {
+            suppressNextUserLeaveHint = true
+            runCatching {
+              startActivity(
+                Intent(
+                  Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                  Uri.parse("package:$packageName"),
+                )
+              )
+            }.onFailure {
+              runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            }
           },
           onToggleMute = { RemoteSessionCoordinator.toggleMute(applicationContext) },
           onToggleViewOnly = {
@@ -1122,6 +1137,7 @@ private fun RemoteSessionScreen(
   onLocalTextInputFocusChanged: (Boolean) -> Unit,
   onRestoreCanvasFocus: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
+  onOpenAppDetailsSettings: () -> Unit,
   onToggleMute: () -> Unit,
   onToggleViewOnly: () -> Unit,
   onEnterFloatingWindow: () -> Unit,
@@ -1139,6 +1155,12 @@ private fun RemoteSessionScreen(
 ) {
   var toolbarExpanded by remember { mutableStateOf(false) }
   var showShortcutEditor by remember { mutableStateOf(false) }
+  var showAccessibilityGuide by remember { mutableStateOf(false) }
+  LaunchedEffect(a11yEnabled) {
+    if (a11yEnabled) {
+      showAccessibilityGuide = false
+    }
+  }
   var panelPage by remember { mutableStateOf(ControlPanelPage.HOME) }
   var expandResPicker by remember { mutableStateOf(false) }
   var expandScalePicker by remember { mutableStateOf(false) }
@@ -2200,7 +2222,17 @@ private fun RemoteSessionScreen(
                           .fillMaxWidth()
                           .clip(RoundedCornerShape(10.dp))
                           .let { base ->
-                            if (canOpenSettings) base.clickable { onOpenAccessibilitySettings() } else base
+                            if (canOpenSettings) {
+                              base.clickable {
+                                if (shouldShowAccessibilityRestrictedSettingsGuide(a11yEnabled)) {
+                                  showAccessibilityGuide = true
+                                } else {
+                                  onOpenAccessibilitySettings()
+                                }
+                              }
+                            } else {
+                              base
+                            }
                           },
                         shape = RoundedCornerShape(10.dp),
                         color = StatusWarning.copy(alpha = 0.12f),
@@ -2208,7 +2240,11 @@ private fun RemoteSessionScreen(
                       ) {
                         Text(
                           text = when {
-                            !a11yEnabled -> "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                            !a11yEnabled -> if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
+                              "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Win / Alt+Tab。"
+                            } else {
+                              "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                            }
                             multiControlEnabled -> "检测到三星“多重控制”已开启，其输入过滤会抢占 Alt+Tab/Win 拦截。关闭“多重控制”后请重开全部无障碍服务或重启。"
                             else -> "检测到物理按键未经过无障碍服务，请在系统无障碍设置中将全部无障碍服务关闭再重开或重启恢复。"
                           },
@@ -2719,6 +2755,14 @@ private fun RemoteSessionScreen(
           showShortcutEditor = false
           onRestoreSoftKeyboardFocus()
         },
+      )
+    }
+
+    if (showAccessibilityGuide) {
+      AccessibilityPermissionGuideDialog(
+        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+        onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+        onDismiss = { showAccessibilityGuide = false },
       )
     }
   }

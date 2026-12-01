@@ -1,5 +1,6 @@
 package com.ldq.rdp.ui.components
 
+import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -33,11 +34,17 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -82,6 +89,7 @@ import com.ldq.rdp.ui.theme.AppBackground
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.StatusDanger
+import com.ldq.rdp.ui.theme.SurfaceBase
 import com.ldq.rdp.ui.theme.SurfaceElevated
 import com.ldq.rdp.ui.theme.SurfaceSubtle
 import com.ldq.rdp.ui.theme.TextMuted
@@ -980,5 +988,161 @@ private fun ThumbnailStatusPill(
         softWrap = false,
       )
     }
+  }
+}
+
+/**
+ * Android 13 (API 33)+ locks AccessibilityService switches for sideloaded APKs under
+ * "Restricted settings" until the user grants access from App Info (top-right menu).
+ */
+fun shouldShowAccessibilityRestrictedSettingsGuide(
+  accessibilityEnabled: Boolean,
+  sdkInt: Int = Build.VERSION.SDK_INT,
+): Boolean = !accessibilityEnabled && sdkInt >= Build.VERSION_CODES.TIRAMISU
+
+@Composable
+fun AccessibilityPermissionGuideDialog(
+  onOpenAccessibilitySettings: () -> Unit,
+  onOpenAppDetailsSettings: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = SurfaceBase,
+    titleContentColor = TextPrimary,
+    textContentColor = TextPrimary,
+    shape = RoundedCornerShape(16.dp),
+    title = {
+      Text(
+        text = "开启无障碍服务（全局快捷键拦截）",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .heightIn(max = 460.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+          text = "通过安装包手动安装时，Android 13 及以上系统会默认锁定无障碍开关（显示“由受限设置控制”），可按以下步骤开启：",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+        )
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(10.dp),
+          color = SurfaceSubtle,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            AccessibilityGuideStepItem(
+              step = "1",
+              text = "点击下方「前往无障碍设置」，进入已安装的服务并尝试点击「LDQ远程 全局快捷键拦截」。",
+            )
+            AccessibilityGuideStepItem(
+              step = "2",
+              text = "若提示“系统已拒绝 / 由受限设置控制”，先点“关闭”并返回此处，点击「打开应用信息」→ 右上角「⋮」→「允许受限设置」并验证锁屏密码。",
+            )
+            AccessibilityGuideStepItem(
+              step = "3",
+              text = "再点一次「前往无障碍设置」，即可正常打开开关。授权完成后返回应用，本窗口会自动关闭。",
+            )
+          }
+        }
+        Text(
+          text = "提示：部分系统需先在第 1 步触发一次受限提示后，应用信息右上角「⋮」才会显示「允许受限设置」。",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextMuted,
+        )
+      }
+    },
+    confirmButton = {
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Button(
+          onClick = onOpenAccessibilitySettings,
+          modifier = Modifier.fillMaxWidth().height(38.dp),
+          shape = RoundedCornerShape(10.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "前往无障碍设置",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        OutlinedButton(
+          onClick = onOpenAppDetailsSettings,
+          modifier = Modifier.fillMaxWidth().height(38.dp),
+          shape = RoundedCornerShape(10.dp),
+          border = BorderStroke(1.dp, HairlineBorder),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = "打开应用信息",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Box(
+          modifier = Modifier.fillMaxWidth(),
+          contentAlignment = Alignment.CenterEnd,
+        ) {
+          TextButton(onClick = onDismiss) {
+            Text("关闭", color = TextSecondary)
+          }
+        }
+      }
+    },
+  )
+}
+
+@Composable
+private fun AccessibilityGuideStepItem(
+  step: String,
+  text: String,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.Top,
+  ) {
+    Surface(
+      shape = CircleShape,
+      color = SurfaceElevated,
+      border = BorderStroke(1.dp, BorderStrong),
+      modifier = Modifier.size(20.dp),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Text(
+          text = step,
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.SemiBold,
+          color = TextPrimary,
+        )
+      }
+    }
+    Text(
+      text = text,
+      style = MaterialTheme.typography.bodySmall,
+      color = TextPrimary,
+      modifier = Modifier.weight(1f),
+    )
   }
 }

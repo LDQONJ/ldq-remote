@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -39,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,11 +59,13 @@ import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.update.AndroidUpdateInfo
 import com.ldq.rdp.update.DEFAULT_RELEASE_REPO_URL
+import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
@@ -216,6 +220,7 @@ fun SettingsScreen(
   onSavePoolEntry: (RelayPoolEntry) -> Result<Unit>,
   onDeletePoolEntry: (String) -> Result<Unit>,
   onOpenAccessibilitySettings: () -> Unit,
+  onOpenAppDetailsSettings: (() -> Unit)? = null,
   onOpenOverlaySettings: () -> Unit,
   onManualAddHost: () -> Unit,
   onBack: () -> Unit,
@@ -235,6 +240,13 @@ fun SettingsScreen(
   var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
   var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
   var mirrorIsError by remember { mutableStateOf(false) }
+  var showAccessibilityGuide by remember { mutableStateOf(false) }
+
+  LaunchedEffect(accessibilityEnabled) {
+    if (accessibilityEnabled) {
+      showAccessibilityGuide = false
+    }
+  }
 
   fun resetDraft() {
     draftVisible = false
@@ -625,10 +637,18 @@ fun SettingsScreen(
               subtitle = when {
                 multiControlEnabled -> "已开启，但三星「多重控制」会覆盖输入拦截，需关闭多重控制后重开无障碍"
                 accessibilityEnabled -> "远控焦点下自动透传 Win / Alt+Tab"
+                shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false) ->
+                  "无障碍设置中开启「LDQ远程」（侧载若提示“由受限设置控制”，点去开启查看解锁步骤）"
                 else -> "无障碍设置中开启「LDQ远程」"
               },
               isWarning = multiControlEnabled,
-              onOpenSettings = onOpenAccessibilitySettings,
+              onOpenSettings = {
+                if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled)) {
+                  showAccessibilityGuide = true
+                } else {
+                  onOpenAccessibilitySettings()
+                }
+              },
             )
             HorizontalDivider(color = HairlineBorder)
             SettingsPermissionRow(
@@ -990,6 +1010,25 @@ fun SettingsScreen(
           }
         }
       }
+    }
+
+    if (showAccessibilityGuide) {
+      val launchAppDetails: () -> Unit = onOpenAppDetailsSettings ?: {
+        runCatching {
+          context.startActivity(
+            Intent(
+              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+              Uri.parse("package:${context.packageName}"),
+            )
+          )
+        }.onFailure { onOpenAccessibilitySettings() }
+        Unit
+      }
+      AccessibilityPermissionGuideDialog(
+        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+        onOpenAppDetailsSettings = launchAppDetails,
+        onDismiss = { showAccessibilityGuide = false },
+      )
     }
   }
 }
