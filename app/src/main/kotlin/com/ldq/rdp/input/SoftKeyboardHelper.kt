@@ -345,6 +345,84 @@ object ImeViewportPanCalculator {
       else -> boundedCurrent
     }
   }
+
+  data class ImeInsetsPhase(
+    val fullImeHeightPx: Float,
+    val progress: Float,
+    val isOpening: Boolean,
+    val isClosing: Boolean,
+    val isAnimating: Boolean,
+  )
+
+  /**
+   * Resolves the effective full IME height and normalized [0, 1] slide progress from live
+   * window-inset animation values so desktop panning stays 1:1 locked to the system keyboard
+   * without deadzone pauses or restarting easing tweens on every inset frame.
+   */
+  fun resolveImeInsetsPhase(
+    imeBottomPx: Float,
+    imeTargetBottomPx: Float,
+    imeSourceBottomPx: Float,
+    rememberedOpenImeHeightPx: Float,
+    prevImeBottomPx: Float,
+  ): ImeInsetsPhase {
+    val cur = imeBottomPx.coerceAtLeast(0f)
+    val target = imeTargetBottomPx.coerceAtLeast(0f)
+    val source = imeSourceBottomPx.coerceAtLeast(0f)
+    val remembered = rememberedOpenImeHeightPx.coerceAtLeast(0f)
+    val prev = prevImeBottomPx.coerceAtLeast(0f)
+
+    if (target > 0f) {
+      val full = maxOf(target, cur)
+      val animating = cur < full - 1f || kotlin.math.abs(source - target) > 1f
+      return ImeInsetsPhase(
+        fullImeHeightPx = full,
+        progress = if (full > 0f) (cur / full).coerceIn(0f, 1f) else 0f,
+        isOpening = true,
+        isClosing = false,
+        isAnimating = animating,
+      )
+    }
+
+    if (cur > 0f) {
+      if (source > 0f) {
+        val full = maxOf(source, remembered, cur)
+        return ImeInsetsPhase(
+          fullImeHeightPx = full,
+          progress = if (full > 0f) (cur / full).coerceIn(0f, 1f) else 0f,
+          isOpening = false,
+          isClosing = true,
+          isAnimating = true,
+        )
+      }
+      if (remembered > 0f && cur < maxOf(remembered, prev) - 1f) {
+        val full = maxOf(remembered, prev, cur)
+        return ImeInsetsPhase(
+          fullImeHeightPx = full,
+          progress = if (full > 0f) (cur / full).coerceIn(0f, 1f) else 0f,
+          isOpening = false,
+          isClosing = true,
+          isAnimating = true,
+        )
+      }
+      // Targetless IME inset updates (e.g., OEMs without imeAnimationTarget): keep panning continuous.
+      return ImeInsetsPhase(
+        fullImeHeightPx = cur,
+        progress = 1f,
+        isOpening = true,
+        isClosing = false,
+        isAnimating = kotlin.math.abs(cur - prev) > 1f,
+      )
+    }
+
+    return ImeInsetsPhase(
+      fullImeHeightPx = 0f,
+      progress = 0f,
+      isOpening = false,
+      isClosing = false,
+      isAnimating = false,
+    )
+  }
 }
 
 data class CustomShortcutItem(

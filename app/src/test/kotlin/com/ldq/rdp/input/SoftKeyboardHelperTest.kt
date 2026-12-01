@@ -289,4 +289,94 @@ class SoftKeyboardHelperTest {
       sentKeys,
     )
   }
+
+  @Test
+  fun resolvesImeInsetsPhaseForSmoothMonotonicOpenAndCloseWithoutHitch() {
+    val restingPan = ImeViewportPanCalculator.computeTargetPanPx(
+      containerHeightPx = 1080f,
+      desktopRectTopPx = 0f,
+      desktopRectHeightPx = 1080f,
+      cursorY = 1300,
+      desktopHeight = 1440,
+      imeBottomPx = 600f,
+      pcBarHeightPx = 120f,
+      currentPanPx = 0f,
+      clearancePx = 192f,
+      topSafePx = 36f,
+      forceRecenter = true,
+    )
+    assertTrue(restingPan > 400f)
+
+    // 1. OS-animated open (target = 600f, source = 0f, imeBottom grows frame-by-frame)
+    val openFrames = listOf(0f, 45f, 120f, 230f, 360f, 490f, 575f, 600f)
+    var prev = 0f
+    var lastPan = -1f
+    for (cur in openFrames) {
+      val phase = ImeViewportPanCalculator.resolveImeInsetsPhase(
+        imeBottomPx = cur,
+        imeTargetBottomPx = 600f,
+        imeSourceBottomPx = 0f,
+        rememberedOpenImeHeightPx = if (prev > 0f) 600f else 0f,
+        prevImeBottomPx = prev,
+      )
+      assertTrue(phase.isOpening)
+      assertFalse(phase.isClosing)
+      assertEquals(600f, phase.fullImeHeightPx, 0.01f)
+      val framePan = restingPan * phase.progress
+      assertTrue("Expected strictly smooth progress on frame cur=$cur: prev=$lastPan next=$framePan", framePan > lastPan)
+      lastPan = framePan
+      prev = cur
+    }
+    assertEquals(restingPan, lastPan, 0.01f)
+
+    // 2. Settled open (source == target == imeBottom == 600f) -> animation finished
+    val settled = ImeViewportPanCalculator.resolveImeInsetsPhase(
+      imeBottomPx = 600f,
+      imeTargetBottomPx = 600f,
+      imeSourceBottomPx = 600f,
+      rememberedOpenImeHeightPx = 600f,
+      prevImeBottomPx = 600f,
+    )
+    assertTrue(settled.isOpening)
+    assertFalse(settled.isAnimating)
+    assertEquals(1f, settled.progress, 0.001f)
+
+    // 3. OS-animated close (target = 0f, source = 600f, imeBottom drops frame-by-frame)
+    val closeFrames = listOf(600f, 520f, 390f, 240f, 100f, 0f)
+    var closePrev = 600f
+    var lastClosePan = restingPan + 1f
+    for (cur in closeFrames) {
+      val phase = ImeViewportPanCalculator.resolveImeInsetsPhase(
+        imeBottomPx = cur,
+        imeTargetBottomPx = 0f,
+        imeSourceBottomPx = if (cur > 0f) 600f else 0f,
+        rememberedOpenImeHeightPx = 600f,
+        prevImeBottomPx = closePrev,
+      )
+      if (cur > 0f) {
+        assertTrue(phase.isClosing)
+        assertTrue(phase.isAnimating)
+      } else {
+        assertFalse(phase.isClosing)
+      }
+      val framePan = restingPan * phase.progress
+      assertTrue("Expected smooth descent on close cur=$cur: prev=$lastClosePan next=$framePan", framePan < lastClosePan)
+      lastClosePan = framePan
+      closePrev = cur
+    }
+    assertEquals(0f, lastClosePan, 0.01f)
+
+    // 4. Targetless OEM fallback: rising frames with remembered > 0 must NOT misclassify as closing
+    val oemRising = ImeViewportPanCalculator.resolveImeInsetsPhase(
+      imeBottomPx = 450f,
+      imeTargetBottomPx = 0f,
+      imeSourceBottomPx = 0f,
+      rememberedOpenImeHeightPx = 220f,
+      prevImeBottomPx = 220f,
+    )
+    assertTrue(oemRising.isOpening)
+    assertFalse(oemRising.isClosing)
+    assertTrue(oemRising.isAnimating)
+    assertEquals(1f, oemRising.progress, 0.001f)
+  }
 }

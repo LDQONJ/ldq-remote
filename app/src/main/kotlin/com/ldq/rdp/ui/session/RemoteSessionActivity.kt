@@ -22,7 +22,6 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -48,6 +47,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -1352,8 +1353,16 @@ private fun RemoteSessionScreen(
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     val imeDensity = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(imeDensity).toFloat()
+    val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(imeDensity).toFloat()
+    val imeSourceBottomPx = WindowInsets.imeAnimationSource.getBottom(imeDensity).toFloat()
     val imeVisible = imeBottomPx > 0f
-    var pcBarHeightPx by remember { mutableIntStateOf(0) }
+
+    var rememberedPcBarHeightPx by remember { mutableIntStateOf(0) }
+    var lastOpenImeHeightPx by remember { mutableFloatStateOf(0f) }
+    var prevImeBottomPx by remember { mutableFloatStateOf(0f) }
+    var hasSettledOpen by remember { mutableStateOf(false) }
+    var hasStartedOpenPan by remember { mutableStateOf(false) }
+    var hadOsAnimatedIme by remember { mutableStateOf(false) }
     var wasImeVisible by remember { mutableStateOf(false) }
     var wasCaretValid by remember { mutableStateOf(false) }
     var trackedAutoPanPx by remember { mutableFloatStateOf(0f) }
@@ -1361,24 +1370,22 @@ private fun RemoteSessionScreen(
     var maxPanPx by remember { mutableFloatStateOf(0f) }
     var currentAutoPanPx by remember { mutableFloatStateOf(0f) }
     var currentTargetPanPx by remember { mutableFloatStateOf(0f) }
+    var lastOpenRestingPanPx by remember { mutableFloatStateOf(0f) }
+    val panAnimatable = remember { Animatable(0f) }
 
-    LaunchedEffect(imeVisible) {
-      if (wasImeVisible && !imeVisible && !showShortcutEditor) {
-        if (softKeyboardActive) {
-          onToggleSoftKeyboard(false)
-        }
-        trackedAutoPanPx = 0f
-        manualPanDeltaPx = 0f
-        maxPanPx = 0f
-        currentAutoPanPx = 0f
-        currentTargetPanPx = 0f
-        wasCaretValid = false
-      }
-      wasImeVisible = imeVisible
-    }
-
-    LaunchedEffect(imeVisible, caretState.valid) {
-      wasCaretValid = imeVisible && caretState.valid
+    val imePhase = ImeViewportPanCalculator.resolveImeInsetsPhase(
+      imeBottomPx = imeBottomPx,
+      imeTargetBottomPx = imeTargetBottomPx,
+      imeSourceBottomPx = imeSourceBottomPx,
+      rememberedOpenImeHeightPx = lastOpenImeHeightPx,
+      prevImeBottomPx = prevImeBottomPx,
+    )
+    val imeEngaged = imeVisible || imePhase.isOpening
+    val defaultPcBarHeightPx = with(imeDensity) { 40.dp.roundToPx() }
+    val effectivePcBarHeightPx = if (toolbarExpanded || viewOnly) {
+      0f
+    } else {
+      rememberedPcBarHeightPx.takeIf { it > 0 }?.toFloat() ?: defaultPcBarHeightPx.toFloat()
     }
 
     BoxWithConstraints(
@@ -1405,17 +1412,21 @@ private fun RemoteSessionScreen(
         desktopWidth = remoteWidth,
         desktopHeight = remoteHeight,
       )
-      val computedMaxPanPx = ImeViewportPanCalculator.computeMaxPanPx(
-        containerHeightPx = chPx,
-        desktopRectTopPx = desktopRect.topPx,
-        desktopRectHeightPx = desktopRect.heightPx,
-        imeBottomPx = imeBottomPx,
-        pcBarHeightPx = pcBarHeightPx.toFloat(),
-        topSafePx = topSafePx,
-      )
-      val cursorSnapshot = if (imeVisible) liveCursorProvider() else null
+      val computedMaxPanPx = if (imePhase.isOpening || imePhase.isClosing) {
+        ImeViewportPanCalculator.computeMaxPanPx(
+          containerHeightPx = chPx,
+          desktopRectTopPx = desktopRect.topPx,
+          desktopRectHeightPx = desktopRect.heightPx,
+          imeBottomPx = imePhase.fullImeHeightPx,
+          pcBarHeightPx = effectivePcBarHeightPx,
+          topSafePx = topSafePx,
+        )
+      } else {
+        0f
+      }
+      val cursorSnapshot = if (imeEngaged) liveCursorProvider() else null
       val activeCursor = cursorSnapshot?.takeIf { it.x > 0 || it.y > 0 }
-      val autoPanPx = if (imeVisible) {
+      val autoPanPx = if (imePhase.isOpening) {
         val anchor = ImeViewportPanCalculator.resolveFocusAnchor(
           caretValid = caretState.valid,
           caretY = caretState.y,
@@ -1425,53 +1436,152 @@ private fun RemoteSessionScreen(
           fallbackCursorY = fallbackCursorYProvider(),
           remoteHeight = remoteHeight,
         )
+        val allowHysteresis = hasSettledOpen && !imePhase.isAnimating
         ImeViewportPanCalculator.computeTargetPanPx(
           containerHeightPx = chPx,
           desktopRectTopPx = desktopRect.topPx,
           desktopRectHeightPx = desktopRect.heightPx,
           cursorY = anchor.y,
           desktopHeight = anchor.desktopHeight,
-          imeBottomPx = imeBottomPx,
-          pcBarHeightPx = pcBarHeightPx.toFloat(),
+          imeBottomPx = imePhase.fullImeHeightPx,
+          pcBarHeightPx = effectivePcBarHeightPx,
           currentPanPx = trackedAutoPanPx,
           clearancePx = clearancePx,
           topSafePx = topSafePx,
-          forceRecenter = !wasImeVisible || (!wasCaretValid && caretState.valid),
+          forceRecenter = !allowHysteresis || (!wasCaretValid && caretState.valid),
         )
+      } else if (imePhase.isClosing) {
+        currentAutoPanPx.coerceIn(0f, computedMaxPanPx)
       } else {
         0f
       }
-      val targetPanPx = if (imeVisible) {
-        (autoPanPx + manualPanDeltaPx).coerceIn(0f, computedMaxPanPx)
-      } else {
-        0f
+      val desiredRestingPanPx = when {
+        imePhase.isOpening -> (autoPanPx + manualPanDeltaPx).coerceIn(0f, computedMaxPanPx)
+        imePhase.isClosing -> lastOpenRestingPanPx.coerceAtLeast(0f)
+        else -> 0f
       }
-      LaunchedEffect(imeVisible, caretState, targetPanPx, computedMaxPanPx) {
+
+      LaunchedEffect(
+        imeVisible,
+        imeBottomPx,
+        imePhase.isOpening,
+        imePhase.isClosing,
+        imePhase.isAnimating,
+        imePhase.fullImeHeightPx,
+        autoPanPx,
+        desiredRestingPanPx,
+        computedMaxPanPx,
+        caretState.valid,
+      ) {
+        prevImeBottomPx = imeBottomPx
+        if (imePhase.isOpening && imePhase.fullImeHeightPx > 0f) {
+          lastOpenImeHeightPx = imePhase.fullImeHeightPx
+          lastOpenRestingPanPx = desiredRestingPanPx
+          if (imePhase.isAnimating) {
+            hadOsAnimatedIme = true
+          } else {
+            hasSettledOpen = true
+          }
+        } else if (imePhase.isClosing) {
+          hadOsAnimatedIme = true
+          hasSettledOpen = false
+        }
+        trackedAutoPanPx = autoPanPx
+        maxPanPx = computedMaxPanPx
+        currentAutoPanPx = autoPanPx
+        currentTargetPanPx = desiredRestingPanPx
+        wasCaretValid = imeEngaged && caretState.valid
+
+        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor) {
+          if (softKeyboardActive) {
+            onToggleSoftKeyboard(false)
+          }
+          trackedAutoPanPx = 0f
+          manualPanDeltaPx = 0f
+          maxPanPx = 0f
+          currentAutoPanPx = 0f
+          currentTargetPanPx = 0f
+          lastOpenImeHeightPx = 0f
+          lastOpenRestingPanPx = 0f
+          wasCaretValid = false
+          hasSettledOpen = false
+        } else if (!imeVisible && !imePhase.isOpening && !imePhase.isClosing) {
+          lastOpenImeHeightPx = 0f
+          lastOpenRestingPanPx = 0f
+          wasCaretValid = false
+          hasSettledOpen = false
+        }
+        wasImeVisible = imeVisible
+      }
+
+      LaunchedEffect(imeVisible, caretState, desiredRestingPanPx, computedMaxPanPx) {
         if (imeVisible) {
           Log.i(
             "LdqCaret",
-            "pan target=$targetPanPx auto=$autoPanPx manual=$manualPanDeltaPx max=$computedMaxPanPx " +
-              "ime=$imeBottomPx bar=$pcBarHeightPx caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
+            "pan target=$desiredRestingPanPx auto=$autoPanPx manual=$manualPanDeltaPx max=$computedMaxPanPx " +
+              "ime=$imeBottomPx/${imePhase.fullImeHeightPx} prog=${imePhase.progress} anim=${imePhase.isAnimating} " +
+              "bar=$effectivePcBarHeightPx caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
               "cursor=(${cursorSnapshot?.visible},${cursorSnapshot?.y}/${cursorSnapshot?.desktopHeight}) " +
               "fallbackY=${fallbackCursorYProvider()}",
           )
         }
       }
-      LaunchedEffect(autoPanPx, targetPanPx, computedMaxPanPx) {
-        trackedAutoPanPx = autoPanPx
-        maxPanPx = computedMaxPanPx
-        currentAutoPanPx = autoPanPx
-        currentTargetPanPx = targetPanPx
+
+      LaunchedEffect(
+        imePhase.isOpening,
+        imePhase.isClosing,
+        imePhase.isAnimating,
+        desiredRestingPanPx,
+      ) {
+        when {
+          imePhase.isOpening -> {
+            if (!hasStartedOpenPan) {
+              hasStartedOpenPan = true
+              if (imePhase.isAnimating) {
+                panAnimatable.snapTo(desiredRestingPanPx)
+              } else {
+                panAnimatable.animateTo(
+                  targetValue = desiredRestingPanPx,
+                  animationSpec = tween(durationMillis = 160),
+                )
+              }
+            } else if (kotlin.math.abs(panAnimatable.targetValue - desiredRestingPanPx) > 0.5f) {
+              panAnimatable.animateTo(
+                targetValue = desiredRestingPanPx,
+                animationSpec = tween(durationMillis = 150),
+              )
+            }
+          }
+          imePhase.isClosing -> {
+            hasStartedOpenPan = true
+          }
+          else -> {
+            val animatedClose = hadOsAnimatedIme
+            hasStartedOpenPan = false
+            if (animatedClose) {
+              panAnimatable.snapTo(0f)
+              hadOsAnimatedIme = false
+            } else if (panAnimatable.value > 0.5f || panAnimatable.targetValue > 0.5f) {
+              panAnimatable.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 160),
+              )
+            }
+          }
+        }
       }
-      val animatedPanY by animateFloatAsState(
-        targetValue = targetPanPx,
-        animationSpec = tween(durationMillis = 160),
-        label = "ime_viewport_pan",
-      )
+
+      val snapBaseOnFirstFrame = imePhase.isOpening && imePhase.isAnimating && !hasStartedOpenPan
+      val effectiveImeProgress = when {
+        imeVisible || imePhase.isOpening -> imePhase.progress
+        hadOsAnimatedIme -> 0f
+        else -> 1f
+      }
 
       Box(
         modifier = fittedModifier.graphicsLayer {
-          translationY = -animatedPanY
+          val liveBasePan = if (snapBaseOnFirstFrame) desiredRestingPanPx else panAnimatable.value
+          translationY = -(liveBasePan * effectiveImeProgress).coerceAtLeast(0f)
         },
       ) {
         key(profile.sessionProtocol, renderSurfaceResetEpoch) {
@@ -2724,13 +2834,17 @@ private fun RemoteSessionScreen(
       }
     }
 
-    if ((softKeyboardActive || imeVisible) && !toolbarExpanded && !viewOnly) {
+    if ((softKeyboardActive || imeEngaged) && !toolbarExpanded && !viewOnly) {
       val panStepPx = with(imeDensity) { 80.dp.toPx() }
       SoftKeyboardAccessoryBar(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .windowInsetsPadding(WindowInsets.ime)
-          .onSizeChanged { pcBarHeightPx = it.height }
+          .onSizeChanged { size ->
+            if (size.height > 0) {
+              rememberedPcBarHeightPx = size.height
+            }
+          }
           .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar"),
         stickyModifiers = stickyModifiers,
         composingPreview = imeComposingText,
@@ -2760,10 +2874,6 @@ private fun RemoteSessionScreen(
         onSyncClipboard = onSyncClipboard,
         onDismissKeyboard = { onToggleSoftKeyboard(false) },
       )
-    } else {
-      LaunchedEffect(Unit) {
-        pcBarHeightPx = 0
-      }
     }
 
     if (showShortcutEditor) {
