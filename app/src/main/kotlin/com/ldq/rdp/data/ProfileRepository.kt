@@ -197,6 +197,7 @@ class ProfileRepository(
               autoUnlockWindows = obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
               touchInputMode = touchInputMode,
+              showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
               naturalScroll = obj.optBoolean("naturalScroll", true),
               mouseSensitivity = obj.optDouble("mouseSensitivity", 1.0).toFloat(),
             )
@@ -280,6 +281,7 @@ class ProfileRepository(
           put("autoUnlockWindows", profile.autoUnlockWindows)
           put("lockOnDisconnect", profile.lockOnDisconnect)
           put("touchInputMode", profile.touchInputMode.name)
+          put("showTouchpadMouseButtons", profile.showTouchpadMouseButtons)
           put("naturalScroll", profile.naturalScroll)
           put("mouseSensitivity", profile.mouseSensitivity.toDouble())
         }

@@ -1,5 +1,6 @@
 package com.ldq.rdp.rdp
 
+import com.ldq.rdp.model.DeviceDisplayResolver
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -217,21 +218,11 @@ object DirectStreamProtocol {
     blockHostInput: Boolean = false,
   ): ByteArray {
     val sanitizedScale = if (streamScalePercent <= 0) 0 else streamScalePercent.coerceIn(100, 300)
-    val sanitizedW: Int
-    val sanitizedH: Int
-    if (extendDisplay) {
-      val ew = (width.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
-      var eh = (height.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
-      val maxPixels = 3840L * 2400L
-      if (ew.toLong() * eh > maxPixels) {
-        eh = (((maxPixels / ew).toInt()) and 1.inv()).coerceIn(480, 3840)
-      }
-      sanitizedW = ew
-      sanitizedH = eh
-    } else {
-      sanitizedW = width.coerceIn(640, 3840)
-      sanitizedH = height.coerceIn(480, 2400)
-    }
+    val (sanitizedW, sanitizedH) = DeviceDisplayResolver.normalizeStreamDimensions(
+      width = width,
+      height = height,
+      extendDisplay = extendDisplay,
+    )
 
     val payloadLen = if (extendDisplay) 10 else 9
     val buf = ByteBuffer.allocate(payloadLen).order(ByteOrder.BIG_ENDIAN)

@@ -100,6 +100,7 @@ class VirtualTouchpadController(
   var density: Float = density.coerceAtLeast(0.75f)
   var viewWidthPx: Int = 0
   var viewHeightPx: Int = 0
+  var externalPrimaryButtonHeld: Boolean = false
 
   private var mode: ModeState = ModeState.IDLE
 
@@ -205,6 +206,9 @@ class VirtualTouchpadController(
 
       ModeState.ONE_FINGER_MOVE -> {
         if (!movedBeyondSlop) {
+          if (externalPrimaryButtonHeld) {
+            return
+          }
           val elapsed = nowMs - downTimeMs
           if (elapsed >= LONG_PRESS_DRAG_MS) {
             enterLongPressDrag(nowMs)
@@ -688,7 +692,7 @@ class VirtualTouchpadController(
   }
 
   private fun enterLongPressDrag(nowMs: Long) {
-    if (leftButtonDown) return
+    if (leftButtonDown || externalPrimaryButtonHeld) return
     mode = ModeState.LONG_PRESS_DRAG
     lastTickTimeMs = nowMs
     leftButtonDown = true

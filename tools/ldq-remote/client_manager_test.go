@@ -1538,3 +1538,18 @@ func TestSwitchRemoteRouteRejectsP2POnlyServerKeepsSessionAlive(t *testing.T) {
 	}
 	assertEcho("p2p-live-after-ipc-reject")
 }
+
+func TestNormalizeClientStreamDimensionsPreservesPortraitResolutions(t *testing.T) {
+	w, h := normalizeClientStreamDimensions(1752, 2800)
+	if w != 1752 || h != 2800 {
+		t.Fatalf("got %dx%d, want 1752x2800", w, h)
+	}
+	w, h = normalizeClientStreamDimensions(2160, 3840)
+	if w != 2160 || h != 3840 {
+		t.Fatalf("got %dx%d, want 2160x3840", w, h)
+	}
+	w, h = normalizeClientStreamDimensions(2560, 2800)
+	if w != 2560 || h != 2400 {
+		t.Fatalf("got %dx%d, want 2560x2400", w, h)
+	}
+}

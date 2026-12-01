@@ -126,6 +126,13 @@ void testCoordinateMappingAndClipboard() {
   assert(outW == 2560 && outH == 1600);
   resolveStreamDimensions(0, 0, 5120, 2880, outW, outH);
   assert(outW <= 3840 && outH <= 2400 && (outW % 2 == 0) && (outH % 2 == 0));
+  resolveStreamDimensions(1752, 2800, 1920, 1080, outW, outH);
+  assert(outW == 1752 && outH == 2800);
+  resolveStreamDimensions(2160, 3840, 1920, 1080, outW, outH);
+  assert(outW == 2160 && outH == 3840);
+  const auto portraitCfg = encodeVideoConfig(1752, 2800, 60, 15, true, true, false, true, false, false, 100);
+  assert(readU16BE(portraitCfg.data() + 0) == 1752);
+  assert(readU16BE(portraitCfg.data() + 2) == 2800);
 
   AspectFitRect fit = computeAspectFitRect(1920, 1200, 1920, 1080);
   assert(fit.w == 1920 && fit.h == 1080 && fit.x == 0 && fit.y == 60);

@@ -579,8 +579,9 @@ bool RdpAxHost::configureControlBeforeConnect(const ViewerConfig& cfg, std::stri
     w = std::max<int>(640, rc.right - rc.left);
     h = std::max<int>(480, rc.bottom - rc.top);
   }
-  w = (std::clamp(w, 640, 4096) & ~1);
-  h = (std::clamp(h, 480, 2400) & ~1);
+  const bool portrait = (h > w && w <= 2400);
+  w = (std::clamp(w, portrait ? 480 : 640, portrait ? 2400 : 4096) & ~1);
+  h = (std::clamp(h, portrait ? 640 : 480, portrait ? 4096 : 2400) & ~1);
   desktopWidth_ = w;
   desktopHeight_ = h;
 

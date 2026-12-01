@@ -648,6 +648,42 @@ void caret_probe_loop(SessionShared& s) {
   ::CoUninitialize();
 }
 
+void normalize_requested_stream_dimensions(
+    uint16_t raw_w,
+    uint16_t raw_h,
+    bool extend_display,
+    uint32_t fallback_w,
+    uint32_t fallback_h,
+    uint32_t& out_w,
+    uint32_t& out_h) {
+  const uint32_t rw = (raw_w > 0) ? (static_cast<uint32_t>(raw_w) & ~1U) : fallback_w;
+  const uint32_t rh = (raw_h > 0) ? (static_cast<uint32_t>(raw_h) & ~1U) : fallback_h;
+  if (extend_display) {
+    uint32_t ew = std::clamp<uint32_t>(rw & ~1U, 480U, 3840U);
+    uint32_t eh = std::clamp<uint32_t>(rh & ~1U, 480U, 3840U);
+    if (static_cast<uint64_t>(ew) * eh > 3840ULL * 2400ULL) {
+      eh = static_cast<uint32_t>((3840ULL * 2400ULL) / std::max<uint32_t>(480U, ew)) & ~1U;
+      eh = std::clamp<uint32_t>(eh, 480U, 3840U);
+    }
+    out_w = ew;
+    out_h = eh;
+    return;
+  }
+  const bool portrait = (rh > rw && rw <= 2400U);
+  const uint32_t min_w = portrait ? 480U : 640U;
+  const uint32_t max_w = portrait ? 2400U : 3840U;
+  const uint32_t min_h = portrait ? 640U : 480U;
+  const uint32_t max_h = portrait ? 3840U : 2400U;
+  uint32_t nw = std::clamp<uint32_t>(rw & ~1U, min_w, max_w);
+  uint32_t nh = std::clamp<uint32_t>(rh & ~1U, min_h, max_h);
+  if (portrait && static_cast<uint64_t>(nw) * nh > 3840ULL * 2400ULL) {
+    nh = static_cast<uint32_t>((3840ULL * 2400ULL) / std::max<uint32_t>(min_w, nw)) & ~1U;
+    nh = std::clamp<uint32_t>(nh, min_h, max_h);
+  }
+  out_w = nw;
+  out_h = nh;
+}
+
 void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len) {
   if (len < 7) return;
   uint16_t w = read_u16be(payload + 0);
@@ -658,14 +694,9 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
   const bool nextend = (flags & CFG_FLAG_EXTEND_DISPLAY) != 0;
 
   std::lock_guard<std::mutex> lk(s.mu);
-  const uint32_t min_w = nextend ? 480U : 640U;
-  const uint32_t max_h = nextend ? 3840U : 2400U;
-  uint32_t nw = w > 0 ? std::clamp<uint32_t>(w & ~1U, min_w, 3840) : s.cfg.width;
-  uint32_t nh = h > 0 ? std::clamp<uint32_t>(h & ~1U, 480, max_h) : s.cfg.height;
-  if (nextend && static_cast<uint64_t>(nw) * nh > 3840ULL * 2400ULL) {
-    nh = static_cast<uint32_t>((3840ULL * 2400ULL) / std::max<uint32_t>(480, nw)) & ~1U;
-    nh = std::clamp<uint32_t>(nh, 480, 3840);
-  }
+  uint32_t nw = 0;
+  uint32_t nh = 0;
+  normalize_requested_stream_dimensions(w, h, nextend, s.cfg.width, s.cfg.height, nw, nh);
   uint32_t nfps = fps > 0 ? std::clamp<uint32_t>(fps, 15, 120) : s.cfg.fps;
   uint32_t nbps = bitrate_mbps > 0 ? std::clamp<uint32_t>(bitrate_mbps, 1, 80) * 1000000U : s.cfg.bitrate_bps;
   uint32_t nscale = s.cfg.stream_scale_percent;
@@ -2038,6 +2069,24 @@ int main(int argc, char** argv) {
     rc = ldq::VirtualDisplayManager::run_extend_position_self_test();
     if (rc == 0) {
       rc = ldq::run_touch_mapping_self_test();
+    }
+    if (rc == 0) {
+      uint32_t nw = 0, nh = 0;
+      ldq::normalize_requested_stream_dimensions(1752, 2800, false, 1920, 1080, nw, nh);
+      if (nw != 1752 || nh != 2800) {
+        std::fprintf(stderr, "[stream-dim-test] FAILED 1752x2800: got %ux%u\n", nw, nh);
+        rc = 1;
+      }
+      ldq::normalize_requested_stream_dimensions(2160, 3840, false, 1920, 1080, nw, nh);
+      if (rc == 0 && (nw != 2160 || nh != 3840)) {
+        std::fprintf(stderr, "[stream-dim-test] FAILED 2160x3840: got %ux%u\n", nw, nh);
+        rc = 1;
+      }
+      ldq::normalize_requested_stream_dimensions(2560, 2800, false, 1920, 1080, nw, nh);
+      if (rc == 0 && (nw != 2560 || nh != 2400)) {
+        std::fprintf(stderr, "[stream-dim-test] FAILED 2560x2800: got %ux%u\n", nw, nh);
+        rc = 1;
+      }
     }
     ::CoUninitialize();
     return rc;

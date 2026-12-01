@@ -58,48 +58,89 @@ object DeviceDisplayResolver {
     return alignedW to alignedH
   }
 
-  fun buildResolutionPresets(context: Context): List<ResolutionPreset> {
-    val (nativeW, nativeH) = detectLandscapeResolution(context)
-    return buildResolutionPresets(nativeW, nativeH)
+  fun orientedDimensions(width: Int, height: Int, portrait: Boolean): Pair<Int, Int> {
+    if (width <= 0 || height <= 0) {
+      return if (portrait) FALLBACK_HEIGHT to FALLBACK_WIDTH else FALLBACK_WIDTH to FALLBACK_HEIGHT
+    }
+    val shortSide = minOf(width, height)
+    val longSide = maxOf(width, height)
+    return if (portrait) shortSide to longSide else longSide to shortSide
   }
 
-  fun buildResolutionPresets(nativeWidth: Int, nativeHeight: Int): List<ResolutionPreset> {
+  fun normalizeStreamDimensions(
+    width: Int,
+    height: Int,
+    extendDisplay: Boolean = false,
+  ): Pair<Int, Int> {
+    if (extendDisplay) {
+      val ew = alignEven(width.coerceIn(480, MAX_EXTEND_SIDE)).coerceAtLeast(480)
+      var eh = alignEven(height.coerceIn(480, MAX_EXTEND_SIDE)).coerceAtLeast(480)
+      if (ew.toLong() * eh > MAX_EXTEND_PIXELS) {
+        eh = alignEven((MAX_EXTEND_PIXELS / ew).toInt()).coerceIn(480, MAX_EXTEND_SIDE)
+      }
+      return ew to eh
+    }
+    val isPortrait = height > width && width <= MAX_STREAM_HEIGHT
+    val minW = if (isPortrait) MIN_STREAM_HEIGHT else MIN_STREAM_WIDTH
+    val maxW = if (isPortrait) MAX_STREAM_HEIGHT else MAX_STREAM_WIDTH
+    val minH = if (isPortrait) MIN_STREAM_WIDTH else MIN_STREAM_HEIGHT
+    val maxH = if (isPortrait) MAX_STREAM_WIDTH else MAX_STREAM_HEIGHT
+    val safeW = alignEven(width.coerceIn(minW, maxW)).coerceAtLeast(minW)
+    var safeH = alignEven(height.coerceIn(minH, maxH)).coerceAtLeast(minH)
+    if (isPortrait && safeW.toLong() * safeH > MAX_EXTEND_PIXELS) {
+      safeH = alignEven((MAX_EXTEND_PIXELS / safeW).toInt()).coerceIn(minH, maxH)
+    }
+    return safeW to safeH
+  }
+
+  fun buildResolutionPresets(
+    context: Context,
+    portrait: Boolean = false,
+  ): List<ResolutionPreset> {
+    val (nativeW, nativeH) = detectLandscapeResolution(context)
+    return buildResolutionPresets(nativeW, nativeH, portrait = portrait)
+  }
+
+  fun buildResolutionPresets(
+    nativeWidth: Int,
+    nativeHeight: Int,
+    portrait: Boolean = false,
+  ): List<ResolutionPreset> {
     val (nw, nh) = normalizeLandscapeNativeSize(nativeWidth, nativeHeight)
     val out = mutableListOf<ResolutionPreset>()
     val seen = LinkedHashSet<Pair<Int, Int>>()
 
-    fun appendUnique(preset: ResolutionPreset) {
-      if (seen.add(preset.width to preset.height)) {
-        out.add(preset)
-      }
-    }
-
-    appendUnique(
-      ResolutionPreset(
-        chipLabel = "原生 ${nw}×${nh}",
-        editorLabel = "本机原生 (${nw}×${nh})",
-        width = nw,
-        height = nh,
-      )
-    )
-
-    for (pct in PROPORTIONAL_SCALE_PERCENTAGES) {
-      val sw = alignEven((nw * (pct / 100.0)).roundToInt())
-      val sh = alignEven((nh * (pct / 100.0)).roundToInt())
-      if (sw in MIN_STREAM_WIDTH..MAX_STREAM_WIDTH && sh in MIN_STREAM_HEIGHT..MAX_STREAM_HEIGHT) {
-        appendUnique(
+    fun appendUnique(chipPrefix: String, editorPrefix: String, rawW: Int, rawH: Int) {
+      val (w, h) = orientedDimensions(rawW, rawH, portrait)
+      if (seen.add(w to h)) {
+        out.add(
           ResolutionPreset(
-            chipLabel = "$pct% ${sw}×${sh}",
-            editorLabel = "原生等比 $pct% (${sw}×${sh})",
-            width = sw,
-            height = sh,
+            chipLabel = "$chipPrefix ${w}×${h}",
+            editorLabel = "$editorPrefix (${w}×${h})",
+            width = w,
+            height = h,
           )
         )
       }
     }
 
+    appendUnique("原生", "本机原生", nw, nh)
+
+    for (pct in PROPORTIONAL_SCALE_PERCENTAGES) {
+      val sw = alignEven((nw * (pct / 100.0)).roundToInt())
+      val sh = alignEven((nh * (pct / 100.0)).roundToInt())
+      if (sw in MIN_STREAM_WIDTH..MAX_STREAM_WIDTH && sh in MIN_STREAM_HEIGHT..MAX_STREAM_HEIGHT) {
+        appendUnique("$pct%", "原生等比 $pct%", sw, sh)
+      }
+    }
+
     for (std in STANDARD_PRESETS) {
-      appendUnique(std)
+      appendUnique(
+        chipPrefix = std.chipLabel.substringBefore(' '),
+        editorPrefix = std.editorLabel.substringBefore(" ("),
+        rawW = std.width,
+        rawH = std.height,
+      )
     }
 
     return out

@@ -419,7 +419,7 @@ internal fun ExtendControlPanelOverlay(
                             expandRes = false
                           },
                         )
-                        listOf(1920 to 1080, 2560 to 1440, 2560 to 1600, 2800 to 1752).forEach { (pw, ph) ->
+                        listOf(1920 to 1080, 2560 to 1440, 2560 to 1600, 3840 to 2160).forEach { (pw, ph) ->
                           val (rw, rh) = if (state.orientation == "portrait") ph to pw else pw to ph
                           MinimalChip(
                             label = "${rw}×${rh}",

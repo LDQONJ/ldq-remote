@@ -30,4 +30,17 @@ class OverlayBoundsRegistryTest {
     assertTrue(registry.contains(2400f, 300f))
     assertFalse(registry.contains(1200f, 500f))
   }
+
+  @Test
+  fun `containsExcluding ignores specified keys while blocking remaining overlays`() {
+    val registry = OverlayBoundsRegistry()
+    registry.update("control_button", 960f, 400f, 1044f, 484f)
+    registry.update("mouse_left_button", 400f, 1800f, 504f, 1904f)
+    registry.update("mouse_right_button", 532f, 1800f, 636f, 1904f)
+
+    val excluded = setOf("mouse_left_button", "mouse_right_button")
+    assertTrue(registry.containsExcluding(1000f, 440f, marginPx = 4f, excludedKeys = excluded))
+    assertFalse(registry.containsExcluding(450f, 1850f, marginPx = 4f, excludedKeys = excluded))
+    assertFalse(registry.containsExcluding(580f, 1850f, marginPx = 4f, excludedKeys = excluded))
+  }
 }

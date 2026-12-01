@@ -1748,3 +1748,23 @@ func TestP2PMediaHostLowBitrateLargeIDRNoSelfOverflowOrStorm(t *testing.T) {
 		t.Fatalf("expected in-flight fresh IDR at txShards head to suppress redundant RequestIDR calls, got %d", idrReqs.Load())
 	}
 }
+
+func TestNormalizeMediaVideoDimensionsAllowsPortraitEnvelopes(t *testing.T) {
+	cases := []struct {
+		inW, inH, wantW, wantH int
+	}{
+		{1752, 2800, 1752, 2800},
+		{1440, 2560, 1440, 2560},
+		{2160, 3840, 2160, 3840},
+		{540, 960, 540, 960},
+		{2560, 2800, 2560, 2400},
+		{2800, 1752, 2800, 1752},
+	}
+	for _, tc := range cases {
+		gotW, gotH := normalizeMediaVideoDimensions(tc.inW, tc.inH)
+		if gotW != tc.wantW || gotH != tc.wantH {
+			t.Fatalf("normalizeMediaVideoDimensions(%d, %d) = (%d, %d), want (%d, %d)",
+				tc.inW, tc.inH, gotW, gotH, tc.wantW, tc.wantH)
+		}
+	}
+}

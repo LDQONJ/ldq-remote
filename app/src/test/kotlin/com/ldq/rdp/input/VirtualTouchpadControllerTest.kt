@@ -367,4 +367,36 @@ class VirtualTouchpadControllerTest {
     val fastMovedPx = fastPc.cursorX - afterFastSlopX
     assertEquals(slowMovedPx, fastMovedPx)
   }
+
+  @Test
+  fun externalPrimaryButtonHeldPreventsCanvasIdleLongPressFromHijackingOrReleasingLeftButton() {
+    val sink = RecordingSink()
+    val (ctrl, _) = createController(sink, mode = TouchInputMode.FULLSCREEN_TOUCHPAD)
+    ctrl.externalPrimaryButtonHeld = true
+
+    val p0 = listOf(VirtualTouchpadController.TouchPoint(0, 500f, 500f))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 100L, p0)
+    ctrl.onTick(180L)
+    ctrl.onTick(520L)
+    ctrl.onTick(800L)
+    assertFalse(ctrl.isDraggingWithLeftButton)
+    assertTrue(sink.buttons.isEmpty())
+
+    // Moving and releasing still moves cursor without emitting an extra LEFT down/up.
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      830L,
+      listOf(VirtualTouchpadController.TouchPoint(0, 560f, 520f)),
+    )
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.UP,
+      0,
+      860L,
+      listOf(VirtualTouchpadController.TouchPoint(0, 560f, 520f)),
+    )
+    assertFalse(ctrl.isDraggingWithLeftButton)
+    assertTrue(sink.buttons.isEmpty())
+    assertTrue(sink.moves.isNotEmpty())
+  }
 }

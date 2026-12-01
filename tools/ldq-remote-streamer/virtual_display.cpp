@@ -2,6 +2,7 @@
 #include "third_party/parsec-vdd.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -222,7 +223,7 @@ bool pick_best_display_mode_entry(
 
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& e = entries[i];
-    if (e.bpp != 32 || e.width < 640 || e.height < 480) continue;
+    if (e.bpp != 32 || e.width < 480 || e.height < 480 || (e.width < 640 && e.height < 640)) continue;
 
     const int hz_diff = std::abs(static_cast<int>(e.hz) - static_cast<int>(req_fps));
     if (e.width == req_w && e.height == req_h) {
@@ -313,7 +314,7 @@ bool upsert_mtt_vdd_xml_resolution(
     std::string& out_xml,
     bool& out_modified) {
   out_modified = false;
-  if (xml.empty() || req_w < 640 || req_h < 480) return false;
+  if (xml.empty() || req_w < 480 || req_h < 480 || (req_w < 640 && req_h < 640)) return false;
   const std::string needle_w = "<width>" + std::to_string(req_w) + "</width>";
   const std::string needle_h = "<height>" + std::to_string(req_h) + "</height>";
 
@@ -472,6 +473,83 @@ bool query_all_paths_vdd_info(
   return found;
 }
 
+struct CustomVddSlot {
+  bool present = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t hz = 0;
+};
+
+struct CustomVddSlotPlanResult {
+  bool modified[5]{};
+};
+
+// Ensures ParsecVDA custom registry slots (0..4) contain both (req_w, req_h) and,
+// for non-square dimensions within ParsecVDA limits, its rotated counterpart
+// (req_h, req_w) so landscape<->portrait switches avoid driver replug stalls.
+inline CustomVddSlotPlanResult plan_custom_vdd_slots(
+    std::array<CustomVddSlot, 5>& slots,
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t req_fps) {
+  CustomVddSlotPlanResult result{};
+  const uint32_t target_hz = std::max<uint32_t>(30, req_fps);
+  const bool pair_valid =
+      req_w != req_h &&
+      req_w >= 480 && req_h >= 480 &&
+      req_w <= 3840 && req_h <= 3840 &&
+      static_cast<uint64_t>(req_w) * static_cast<uint64_t>(req_h) <= 3840ULL * 2400ULL;
+
+  auto find_matching = [&](uint32_t w, uint32_t h) -> int {
+    for (int i = 0; i < 5; ++i) {
+      if (slots[i].present && slots[i].width == w && slots[i].height == h) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  auto ensure_mode = [&](uint32_t w, uint32_t h, uint32_t protect_w, uint32_t protect_h) {
+    const int existing = find_matching(w, h);
+    if (existing >= 0) {
+      if (slots[existing].hz < target_hz) {
+        slots[existing].hz = target_hz;
+        result.modified[existing] = true;
+      }
+      return;
+    }
+    int chosen = -1;
+    // Fill empty slots from index 0 upward so ParsecVDA sees contiguous keys.
+    for (int i = 0; i < 5; ++i) {
+      if (!slots[i].present) {
+        chosen = i;
+        break;
+      }
+    }
+    // Otherwise evict from highest slot down while sparing the paired orientation.
+    if (chosen < 0) {
+      for (int i = 4; i >= 0; --i) {
+        const bool is_protected = (protect_w > 0 && slots[i].width == protect_w && slots[i].height == protect_h);
+        if (!is_protected) {
+          chosen = i;
+          break;
+        }
+      }
+    }
+    if (chosen < 0) {
+      chosen = 4;
+    }
+    slots[chosen] = CustomVddSlot{true, w, h, target_hz};
+    result.modified[chosen] = true;
+  };
+
+  ensure_mode(req_w, req_h, pair_valid ? req_h : 0, pair_valid ? req_w : 0);
+  if (pair_valid) {
+    ensure_mode(req_h, req_w, req_w, req_h);
+  }
+  return result;
+}
+
 void ensure_custom_vdd_slot_for_mode(uint32_t req_w, uint32_t req_h, uint32_t req_fps) {
   HKEY base = nullptr;
   if (::RegCreateKeyExW(
@@ -487,9 +565,7 @@ void ensure_custom_vdd_slot_for_mode(uint32_t req_w, uint32_t req_h, uint32_t re
     return;
   }
 
-  // Write slots 0..3 as standard tablet presets if empty, and slot 4 dynamically if requested mode isn't listed.
-  bool already_listed = false;
-  int first_empty = -1;
+  std::array<CustomVddSlot, 5> slots{};
   for (int i = 0; i < 5; ++i) {
     wchar_t sub[4]{};
     std::swprintf(sub, 4, L"%d", i);
@@ -502,25 +578,22 @@ void ensure_custom_vdd_slot_for_mode(uint32_t req_w, uint32_t req_h, uint32_t re
       sz = sizeof(DWORD);
       bool has_hz = ::RegQueryValueExW(hk, L"hz", nullptr, nullptr, reinterpret_cast<BYTE*>(&hz), &sz) == ERROR_SUCCESS;
       ::RegCloseKey(hk);
-      if (has_w && has_h && has_hz) {
-        if (w == req_w && h == req_h && (hz == req_fps || hz >= req_fps)) {
-          already_listed = true;
-        }
-      } else if (first_empty < 0) {
-        first_empty = i;
+      if (has_w && has_h && has_hz && w > 0 && h > 0) {
+        slots[i] = CustomVddSlot{true, w, h, hz};
       }
-    } else if (first_empty < 0) {
-      first_empty = i;
     }
   }
 
-  if (!already_listed) {
-    int slot = first_empty >= 0 ? first_empty : 4;
+  const CustomVddSlotPlanResult plan = plan_custom_vdd_slots(slots, req_w, req_h, req_fps);
+  for (int i = 0; i < 5; ++i) {
+    if (!plan.modified[i] || !slots[i].present) {
+      continue;
+    }
     wchar_t sub[4]{};
-    std::swprintf(sub, 4, L"%d", slot);
+    std::swprintf(sub, 4, L"%d", i);
     HKEY hk = nullptr;
     if (::RegCreateKeyExW(base, sub, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-      DWORD dw = req_w, dh = req_h, dhz = std::max<uint32_t>(30, req_fps);
+      DWORD dw = slots[i].width, dh = slots[i].height, dhz = slots[i].hz;
       ::RegSetValueExW(hk, L"width", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
       ::RegSetValueExW(hk, L"height", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dh), sizeof(dh));
       ::RegSetValueExW(hk, L"hz", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dhz), sizeof(dhz));
@@ -2898,6 +2971,39 @@ int VirtualDisplayManager::run_vdd_restore_self_test() {
       should_replug_vdd_for_mode_change(true, true, true) ||
       should_replug_vdd_for_mode_change(true, false, false)) {
     std::fprintf(stderr, "[vdd-restore-test] FAILED: ParsecVDA mode-change replug decision mismatch\n");
+    return 1;
+  }
+
+  // Custom ParsecVDA slot pairing keeps both landscape and portrait dimensions without clobbering each other
+  // across generic tablet (e.g. 16:10 2560x1600) and phone (e.g. 20:9 2400x1080) aspect ratios.
+  std::array<CustomVddSlot, 5> slots{{
+      {true, 3840, 2160, 60},
+      {true, 2560, 1440, 120},
+      {true, 1920, 1200, 120},
+      {true, 1920, 1080, 120},
+      {true, 1280, 720, 120},
+  }};
+  const auto tablet_plan = plan_custom_vdd_slots(slots, 2560, 1600, 60);
+  if (!tablet_plan.modified[4] || !tablet_plan.modified[3] ||
+      tablet_plan.modified[0] || tablet_plan.modified[1] || tablet_plan.modified[2] ||
+      slots[4].width != 2560 || slots[4].height != 1600 ||
+      slots[3].width != 1600 || slots[3].height != 2560) {
+    std::fprintf(stderr, "[vdd-restore-test] FAILED: paired tablet portrait/landscape slot allocation mismatch\n");
+    return 1;
+  }
+  const auto rotate_plan = plan_custom_vdd_slots(slots, 1600, 2560, 60);
+  for (int i = 0; i < 5; ++i) {
+    if (rotate_plan.modified[i]) {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: rotation toggle should reuse pre-registered slot %d\n", i);
+      return 1;
+    }
+  }
+  std::array<CustomVddSlot, 5> empty_slots{};
+  const auto phone_plan = plan_custom_vdd_slots(empty_slots, 2400, 1080, 90);
+  if (!phone_plan.modified[0] || !phone_plan.modified[1] ||
+      empty_slots[0].width != 2400 || empty_slots[0].height != 1080 || empty_slots[0].hz != 90 ||
+      empty_slots[1].width != 1080 || empty_slots[1].height != 2400 || empty_slots[1].hz != 90) {
+    std::fprintf(stderr, "[vdd-restore-test] FAILED: phone empty slot paired fill mismatch\n");
     return 1;
   }
 

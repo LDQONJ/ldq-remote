@@ -20,6 +20,7 @@ import androidx.core.graphics.createBitmap
 import com.ldq.rdp.input.RdpScancode
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.tunnel.RouteSwitchTarget
@@ -465,19 +466,13 @@ class DirectStreamEngine(
         acquireLowLatencyWifiLock()
         socket = sock
         outStream = BufferedOutputStream(sock.getOutputStream(), 8192)
-        if (extendDisplayEnabled) {
-          val ew = (profile.width.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
-          var eh = (profile.height.coerceIn(480, 3840) and 1.inv()).coerceAtLeast(480)
-          val maxPixels = 3840L * 2400L
-          if (ew.toLong() * eh > maxPixels) {
-            eh = ((maxPixels / ew).toInt() and 1.inv()).coerceIn(480, 3840)
-          }
-          streamWidth = ew
-          streamHeight = eh
-        } else {
-          streamWidth = profile.width.coerceIn(640, 3840) and 1.inv()
-          streamHeight = profile.height.coerceIn(480, 2400) and 1.inv()
-        }
+        val (resolvedW, resolvedH) = DeviceDisplayResolver.normalizeStreamDimensions(
+          width = profile.width,
+          height = profile.height,
+          extendDisplay = extendDisplayEnabled,
+        )
+        streamWidth = resolvedW
+        streamHeight = resolvedH
         needIdrAfterConfig = true
         videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
         lastIdrRequestElapsedMs = 0L

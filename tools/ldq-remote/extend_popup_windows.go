@@ -619,7 +619,7 @@ func buildExtendDetailMenuItems(category string, active *tunnel.ExtendActiveSess
 				},
 			},
 		}
-		presets := [][2]int{{1920, 1080}, {2560, 1440}, {2560, 1600}, {2800, 1752}}
+		presets := [][2]int{{1920, 1080}, {2560, 1440}, {2560, 1600}, {3840, 2160}}
 		for _, p := range presets {
 			rw, rh := p[0], p[1]
 			if opts.Orientation == "portrait" {

@@ -186,6 +186,21 @@ inline int effectiveBitrateMbps(int configuredMbps) {
   return (configuredMbps <= 0) ? 15 : std::clamp(configuredMbps, 1, 80);
 }
 
+inline void clampSymmetricStreamEnvelope(int rw, int rh, uint32_t& outW, uint32_t& outH) {
+  const bool portrait = (rh > rw && rw <= 2400);
+  const int minW = 640;
+  const int maxW = portrait ? 2400 : 3840;
+  const int minH = portrait ? 640 : 480;
+  const int maxH = portrait ? 3840 : 2400;
+  int cw = std::clamp(rw & ~1, minW, maxW);
+  int ch = std::clamp(rh & ~1, minH, maxH);
+  if (portrait && static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch) > 3840ULL * 2400ULL) {
+    ch = std::clamp(static_cast<int>((3840ULL * 2400ULL) / static_cast<uint64_t>(cw)) & ~1, minH, maxH);
+  }
+  outW = static_cast<uint32_t>(cw);
+  outH = static_cast<uint32_t>(ch);
+}
+
 inline void resolveStreamDimensions(int cfgW, int cfgH, int fallbackW, int fallbackH, uint32_t& outW, uint32_t& outH) {
   int rw = (cfgW > 0 && cfgH > 0) ? cfgW : fallbackW;
   int rh = (cfgW > 0 && cfgH > 0) ? cfgH : fallbackH;
@@ -193,15 +208,14 @@ inline void resolveStreamDimensions(int cfgW, int cfgH, int fallbackW, int fallb
     rw = 1920;
     rh = 1080;
   }
-  if (rw > 3840 || rh > 2400) {
-    double s = std::min(3840.0 / rw, 2400.0 / rh);
+  const int maxSideW = (rh > rw && rw <= 2400) ? 2400 : 3840;
+  const int maxSideH = (rh > rw && rw <= 2400) ? 3840 : 2400;
+  if (rw > maxSideW || rh > maxSideH) {
+    double s = std::min(static_cast<double>(maxSideW) / rw, static_cast<double>(maxSideH) / rh);
     rw = static_cast<int>(std::lround(rw * s));
     rh = static_cast<int>(std::lround(rh * s));
   }
-  rw = std::clamp(rw & ~1, 640, 3840);
-  rh = std::clamp(rh & ~1, 480, 2400);
-  outW = static_cast<uint32_t>(rw);
-  outH = static_cast<uint32_t>(rh);
+  clampSymmetricStreamEnvelope(rw, rh, outW, outH);
 }
 
 inline void resolveWindowFallbackDimensions(
@@ -378,8 +392,9 @@ inline std::vector<uint8_t> encodeVideoConfig(
     bool lockOnDisconnect,
     int streamScalePercent,
     bool blockHostInput = false) {
-  const uint16_t cw = static_cast<uint16_t>(std::clamp<uint32_t>(width & ~1U, 640U, 3840U));
-  const uint16_t ch = static_cast<uint16_t>(std::clamp<uint32_t>(height & ~1U, 480U, 2400U));
+  uint32_t cw = 0;
+  uint32_t ch = 0;
+  clampSymmetricStreamEnvelope(static_cast<int>(width), static_cast<int>(height), cw, ch);
   const uint8_t cfps = static_cast<uint8_t>(std::clamp(fps, 15, 120));
   const uint8_t cbps = static_cast<uint8_t>(std::clamp(bitrateMbps, 1, 80));
   const uint16_t cscale = (streamScalePercent <= 0) ? 0 : static_cast<uint16_t>(std::clamp(streamScalePercent, 100, 300));
@@ -395,8 +410,8 @@ inline std::vector<uint8_t> encodeVideoConfig(
   if (blockHostInput) flags |= CFG_FLAG_BLOCK_HOST_INPUT;
 
   std::vector<uint8_t> out(9);
-  writeU16BE(out.data() + 0, cw);
-  writeU16BE(out.data() + 2, ch);
+  writeU16BE(out.data() + 0, static_cast<uint16_t>(cw));
+  writeU16BE(out.data() + 2, static_cast<uint16_t>(ch));
   out[4] = cfps;
   out[5] = cbps;
   out[6] = flags;

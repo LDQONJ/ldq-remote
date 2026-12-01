@@ -1,5 +1,6 @@
 package com.ldq.rdp.ui.session
 
+import com.ldq.rdp.input.TouchpadMouseButtonRouter
 import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import kotlin.math.hypot
@@ -284,5 +285,68 @@ class PointerCapturePromptPolicyTest {
     assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = true, sdkInt = 35))
     assertTrue(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 33))
     assertTrue(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 36))
+  }
+
+  @Test
+  fun touchpadMouseButtonsDefaultToBottomCenterAndSeparateOnCollision() {
+    val w = 1080f
+    val h = 2160f
+    val size = 104f
+    val margin = 16f
+    val minGap = 20f
+    val defaultGap = 28f
+    val bottomOffset = 36f
+
+    val defaultLayout = resolveTouchpadMouseButtonsLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      defaultGapPx = defaultGap,
+      bottomOffsetPx = bottomOffset,
+      leftXFraction = -1f,
+      leftYFraction = -1f,
+      rightXFraction = -1f,
+      rightYFraction = -1f,
+    )
+    val expectedLeftX = (w - (size * 2f + defaultGap)) * 0.5f
+    val expectedRightX = expectedLeftX + size + defaultGap
+    val expectedTopY = defaultLayout.bounds.maxY - bottomOffset
+    assertEquals(expectedLeftX, defaultLayout.leftPx.first, 0.05f)
+    assertEquals(expectedRightX, defaultLayout.rightPx.first, 0.05f)
+    assertEquals(expectedTopY, defaultLayout.leftPx.second, 0.05f)
+    assertEquals(expectedTopY, defaultLayout.rightPx.second, 0.05f)
+
+    // Dragging LEFT directly onto RIGHT keeps LEFT anchored and pushes RIGHT clear.
+    val overlap = resolveTouchpadMouseButtonsLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = h,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      defaultGapPx = defaultGap,
+      bottomOffsetPx = bottomOffset,
+      leftXFraction = 0.50f,
+      leftYFraction = 0.50f,
+      rightXFraction = 0.50f,
+      rightYFraction = 0.50f,
+      anchorButton = TouchpadMouseButtonRouter.ButtonId.LEFT,
+    )
+    val sep = hypot(
+      (overlap.rightPx.first - overlap.leftPx.first).toDouble(),
+      (overlap.rightPx.second - overlap.leftPx.second).toDouble(),
+    ).toFloat()
+    assertTrue(sep >= size + minGap - 0.05f)
+  }
+
+  @Test
+  fun touchpadGestureGuideCoversSingleTwoAndThreeFingerGroups() {
+    val groups = touchpadGestureGuideGroups()
+    assertEquals(listOf("单指操作", "双指操作", "三指操作"), groups.map { it.title })
+    assertTrue(groups.all { group -> group.items.isNotEmpty() && group.items.all { it.action.isNotBlank() && it.detail.isNotBlank() } })
+    assertEquals(3, groups[0].items.size)
+    assertEquals(3, groups[1].items.size)
+    assertEquals(4, groups[2].items.size)
   }
 }

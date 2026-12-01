@@ -6,15 +6,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -26,6 +34,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -65,6 +74,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -100,11 +110,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -117,6 +131,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
+import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.input.CustomShortcutCatalog
 import com.ldq.rdp.input.CustomShortcutItem
@@ -128,6 +143,8 @@ import com.ldq.rdp.input.RdpInputSessionBridge
 import com.ldq.rdp.input.RdpScancode
 import com.ldq.rdp.input.SoftKeyboardDispatcher
 import com.ldq.rdp.input.SoftKeyboardStickyModifiers
+import com.ldq.rdp.input.TouchpadMouseButtonRouter
+import com.ldq.rdp.input.VirtualTouchpadController
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.input.rememberConnectedPeripherals
 import com.ldq.rdp.model.CodecMode
@@ -145,6 +162,7 @@ import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.CursorVisualState
 import com.ldq.rdp.rdp.DirectStreamProtocol
 import com.ldq.rdp.rdp.ExtendSessionOptions
+import com.ldq.rdp.rdp.RdpMouseButton
 import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.rdp.StatsCalculator
@@ -186,6 +204,7 @@ import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -215,6 +234,7 @@ class RemoteSessionActivity : ComponentActivity() {
   private val imeComposingTextState = mutableStateOf("")
   private val customShortcutsState = mutableStateOf<List<CustomShortcutItem>>(CustomShortcutCatalog.defaultShortcuts())
   private val extendUiState = mutableStateOf(ExtendUiState())
+  private val isPortraitOrientationState = mutableStateOf(false)
   private val uiPrefs by lazy {
     getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
   }
@@ -229,6 +249,7 @@ class RemoteSessionActivity : ComponentActivity() {
   @Volatile private var localTextInputFocused = false
   private var debugNetemReceiver: BroadcastReceiver? = null
   private val overlayBoundsRegistry = OverlayBoundsRegistry()
+  private val profilePersistExecutor = Executors.newSingleThreadExecutor()
 
   private fun isEffectiveViewOnly(): Boolean =
     if (extendUiState.value.enabled) extendUiState.value.viewOnly else RemoteSessionCoordinator.isViewOnly.value
@@ -274,6 +295,8 @@ class RemoteSessionActivity : ComponentActivity() {
       profile = existing.profile
       if (existing.isExtendMode) {
         applyExtendWindowConfiguration(extendUiState.value.orientation, extendUiState.value.adaptiveCutout)
+      } else {
+        applyNormalOrientation(profile.height > profile.width)
       }
     } else {
       val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
@@ -346,6 +369,9 @@ class RemoteSessionActivity : ComponentActivity() {
         extendOptions = extendOptions,
       )
       profile = session.profile
+      if (!extendRequested) {
+        applyNormalOrientation(profile.height > profile.width)
+      }
     }
 
     activeProfileState.value = profile
@@ -411,6 +437,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val imeComposingText by imeComposingTextState
         val customShortcuts by customShortcutsState
         val curExtendState by extendUiState
+        val isPortraitOrientation by isPortraitOrientationState
         val effectiveViewOnly = if (curExtendState.enabled) curExtendState.viewOnly else sessionViewOnly
 
         LaunchedEffect(effectiveViewOnly) {
@@ -500,6 +527,7 @@ class RemoteSessionActivity : ComponentActivity() {
           autoCaptureOnConnect = currentProfile.usePointerCapture && !curExtendState.enabled,
           isMuted = isMuted,
           viewOnly = effectiveViewOnly,
+          isPortraitOrientation = isPortraitOrientation,
           hasOverlayPermission = hasOverlayPerm,
           overlayRegistry = overlayBoundsRegistry,
           softKeyboardActive = softKeyboardActive,
@@ -509,6 +537,38 @@ class RemoteSessionActivity : ComponentActivity() {
           caretState = caretState,
           liveCursorProvider = { liveCursorState.value },
           fallbackCursorYProvider = { pointerController.cursorY },
+          onSendMouseButton = { button, isDown ->
+            if (!isEffectiveViewOnly()) {
+              RdpInputSessionBridge.notifyPointerInteraction()
+              engine.sendPointerButton(
+                button = button,
+                isDown = isDown,
+                x = pointerController.cursorX,
+                y = pointerController.cursorY,
+              )
+            }
+          },
+          onSetExternalPrimaryButtonHeld = { held ->
+            surfaceView?.setExternalPrimaryButtonHeld(held)
+          },
+          onDispatchExternalTouchpadFrame = { action, changedPointerId, eventTimeMs, pointers ->
+            surfaceView?.dispatchExternalTouchpadFrame(
+              action = action,
+              changedPointerId = changedPointerId,
+              eventTimeMs = eventTimeMs,
+              pointers = pointers,
+            )
+          },
+          surfaceViewWindowOffsetProvider = {
+            val sv = surfaceView
+            if (sv != null && sv.isAttachedToWindow) {
+              val loc = IntArray(2)
+              sv.getLocationInWindow(loc)
+              loc[0].toFloat() to loc[1].toFloat()
+            } else {
+              0f to 0f
+            }
+          },
           onToggleSoftKeyboard = { enable ->
             if (enable && isEffectiveViewOnly()) {
               disableSoftKeyboardForViewOnly()
@@ -663,6 +723,7 @@ class RemoteSessionActivity : ComponentActivity() {
             val next = RemoteSessionCoordinator.toggleViewOnly()
             applyEffectiveViewOnly(next)
           },
+          onToggleScreenOrientation = { toggleNormalScreenOrientation() },
           onEnterFloatingWindow = {
             if (Settings.canDrawOverlays(this)) {
               if (RemoteSessionCoordinator.enterFloatingWindow(applicationContext)) {
@@ -685,74 +746,7 @@ class RemoteSessionActivity : ComponentActivity() {
             Toast.makeText(this, "已同步手机剪贴板到电脑", Toast.LENGTH_SHORT).show()
           },
           onApplySettings = { updated, reconnectNow ->
-            val prevProfile = profile
-            val prevProtocol = prevProfile.sessionProtocol
-            val curSession = engine.sessionState.value
-            val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
-            val relayUnavailable =
-              com.ldq.rdp.tunnel.TunnelClientManager.shouldBlockSwitchToRelay(engine.currentTunnelStatus(), isLive) ||
-                (isLive && engine.connectionStats.value.relayDisabled)
-            if (updated.transportMode == TransportMode.RELAY_ONLY &&
-              prevProfile.transportMode != TransportMode.RELAY_ONLY &&
-              relayUnavailable
-            ) {
-              Toast.makeText(
-                this,
-                com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
-                Toast.LENGTH_LONG,
-              ).show()
-            } else {
-              profile = updated
-              activeProfileState.value = updated
-              pointerController.sensitivity = updated.mouseSensitivity
-              surfaceView?.setPointerCaptureEnabled(updated.usePointerCapture)
-              surfaceView?.updateTouchConfig(updated.touchInputMode, updated.naturalScroll)
-              RdpInputSessionBridge.setInterceptSystemKeys(updated.interceptSystemKeys)
-              RemoteSessionCoordinator.updateProfile(updated)
-              profileRepository.upsertProfile(updated)
-              val streamParamsChanged =
-                updated.width != prevProfile.width ||
-                  updated.height != prevProfile.height ||
-                  updated.streamFps != prevProfile.streamFps ||
-                  updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
-                  updated.streamScalePercent != prevProfile.streamScalePercent ||
-                  updated.useVirtualDisplay != prevProfile.useVirtualDisplay ||
-                  updated.privacyScreen != prevProfile.privacyScreen ||
-                  updated.redirectAudio != prevProfile.redirectAudio ||
-                  updated.lockOnDisconnect != prevProfile.lockOnDisconnect ||
-                  updated.blockHostInput != prevProfile.blockHostInput
-              if (updated.sessionProtocol != prevProtocol || reconnectNow) {
-                engine.disconnect()
-                if (updated.sessionProtocol != prevProtocol) {
-                  engine.clearSurfaceForProtocolSwitch()
-                  renderSurfaceResetEpochState.intValue += 1
-                }
-                engine.connect(updated)
-              } else if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-                if (streamParamsChanged) {
-                  engine.updateDirectStreamConfig(
-                    width = updated.width,
-                    height = updated.height,
-                    fps = updated.streamFps,
-                    bitrateMbps = updated.targetBitrateMbps,
-                    useVirtualDisplay = updated.useVirtualDisplay,
-                    privacyScreen = updated.privacyScreen,
-                    redirectAudio = updated.redirectAudio,
-                    lockOnDisconnect = updated.lockOnDisconnect,
-                    streamScalePercent = updated.streamScalePercent,
-                    blockHostInput = updated.blockHostInput,
-                  )
-                }
-              } else {
-                val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
-                if (resolutionChanged && !engine.updateRdpDisplayLayout(updated.width, updated.height)) {
-                  engine.disconnect()
-                  engine.connect(updated)
-                } else {
-                  engine.updateBitrateCap(updated.targetBitrateMbps, updated.codecMode)
-                }
-              }
-            }
+            applyProfileSettings(updated, reconnectNow)
           },
           onSwitchTransportMode = { targetMode ->
             val curSession = engine.sessionState.value
@@ -889,6 +883,9 @@ class RemoteSessionActivity : ComponentActivity() {
     if (RemoteSessionCoordinator.isFloatingMode.value) {
       restoreFromFloatingToFullscreen()
     }
+    if (!extendUiState.value.enabled) {
+      applyNormalOrientation(profile.height > profile.width)
+    }
   }
 
   override fun onResume() {
@@ -967,7 +964,15 @@ class RemoteSessionActivity : ComponentActivity() {
     return super.dispatchKeyEvent(event)
   }
 
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    if (::session.isInitialized) {
+      configureImmersiveFullscreen()
+    }
+  }
+
   override fun onDestroy() {
+    profilePersistExecutor.shutdown()
     debugNetemReceiver?.let { receiver ->
       runCatching { unregisterReceiver(receiver) }
     }
@@ -998,6 +1003,106 @@ class RemoteSessionActivity : ComponentActivity() {
     val sv = surfaceView
     if (sv != null && sv.holder.surface.isValid && sv.width > 0 && sv.height > 0) {
       engine.attachSurface(sv.holder.surface, sv.width, sv.height)
+    }
+  }
+
+  private fun applyNormalOrientation(portrait: Boolean) {
+    isPortraitOrientationState.value = portrait
+    requestedOrientation = if (portrait) {
+      ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+    } else {
+      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+  }
+
+  private fun toggleNormalScreenOrientation() {
+    if (extendUiState.value.enabled) return
+    val nextPortrait = !isPortraitOrientationState.value
+    applyNormalOrientation(nextPortrait)
+    val (nextW, nextH) = DeviceDisplayResolver.orientedDimensions(
+      width = profile.width,
+      height = profile.height,
+      portrait = nextPortrait,
+    )
+    if (nextW != profile.width || nextH != profile.height) {
+      applyProfileSettings(
+        updated = profile.copy(width = nextW, height = nextH),
+        reconnectNow = false,
+      )
+    }
+  }
+
+  private fun applyProfileSettings(updated: ConnectionProfile, reconnectNow: Boolean) {
+    val prevProfile = profile
+    val prevProtocol = prevProfile.sessionProtocol
+    val curSession = engine.sessionState.value
+    val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
+    val relayUnavailable =
+      com.ldq.rdp.tunnel.TunnelClientManager.shouldBlockSwitchToRelay(engine.currentTunnelStatus(), isLive) ||
+        (isLive && engine.connectionStats.value.relayDisabled)
+    if (updated.transportMode == TransportMode.RELAY_ONLY &&
+      prevProfile.transportMode != TransportMode.RELAY_ONLY &&
+      relayUnavailable
+    ) {
+      Toast.makeText(
+        this,
+        com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
+        Toast.LENGTH_LONG,
+      ).show()
+      return
+    }
+    profile = updated
+    activeProfileState.value = updated
+    pointerController.sensitivity = updated.mouseSensitivity
+    surfaceView?.setPointerCaptureEnabled(updated.usePointerCapture)
+    surfaceView?.updateTouchConfig(updated.touchInputMode, updated.naturalScroll)
+    RdpInputSessionBridge.setInterceptSystemKeys(updated.interceptSystemKeys)
+    RemoteSessionCoordinator.updateProfile(updated)
+    profilePersistExecutor.execute {
+      runCatching { profileRepository.upsertProfile(updated) }
+        .onFailure { err -> Log.w("RemoteSessionActivity", "persist profile failed: ${err.message}") }
+    }
+    val streamParamsChanged =
+      updated.width != prevProfile.width ||
+        updated.height != prevProfile.height ||
+        updated.streamFps != prevProfile.streamFps ||
+        updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
+        updated.streamScalePercent != prevProfile.streamScalePercent ||
+        updated.useVirtualDisplay != prevProfile.useVirtualDisplay ||
+        updated.privacyScreen != prevProfile.privacyScreen ||
+        updated.redirectAudio != prevProfile.redirectAudio ||
+        updated.lockOnDisconnect != prevProfile.lockOnDisconnect ||
+        updated.blockHostInput != prevProfile.blockHostInput
+    if (updated.sessionProtocol != prevProtocol || reconnectNow) {
+      engine.disconnect()
+      if (updated.sessionProtocol != prevProtocol) {
+        engine.clearSurfaceForProtocolSwitch()
+        renderSurfaceResetEpochState.intValue += 1
+      }
+      engine.connect(updated)
+    } else if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      if (streamParamsChanged) {
+        engine.updateDirectStreamConfig(
+          width = updated.width,
+          height = updated.height,
+          fps = updated.streamFps,
+          bitrateMbps = updated.targetBitrateMbps,
+          useVirtualDisplay = updated.useVirtualDisplay,
+          privacyScreen = updated.privacyScreen,
+          redirectAudio = updated.redirectAudio,
+          lockOnDisconnect = updated.lockOnDisconnect,
+          streamScalePercent = updated.streamScalePercent,
+          blockHostInput = updated.blockHostInput,
+        )
+      }
+    } else {
+      val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
+      if (resolutionChanged && !engine.updateRdpDisplayLayout(updated.width, updated.height)) {
+        engine.disconnect()
+        engine.connect(updated)
+      } else {
+        engine.updateBitrateCap(updated.targetBitrateMbps, updated.codecMode)
+      }
     }
   }
 
@@ -1119,6 +1224,7 @@ private fun RemoteSessionScreen(
   autoCaptureOnConnect: Boolean,
   isMuted: Boolean,
   viewOnly: Boolean,
+  isPortraitOrientation: Boolean,
   hasOverlayPermission: Boolean,
   overlayRegistry: OverlayBoundsRegistry,
   softKeyboardActive: Boolean,
@@ -1128,6 +1234,15 @@ private fun RemoteSessionScreen(
   caretState: CaretFocusState,
   liveCursorProvider: () -> CursorVisualState,
   fallbackCursorYProvider: () -> Int,
+  onSendMouseButton: (RdpMouseButton, Boolean) -> Unit,
+  onSetExternalPrimaryButtonHeld: (Boolean) -> Unit,
+  onDispatchExternalTouchpadFrame: (
+    VirtualTouchpadController.TouchAction,
+    Int,
+    Long,
+    List<VirtualTouchpadController.TouchPoint>,
+  ) -> Unit,
+  surfaceViewWindowOffsetProvider: () -> Pair<Float, Float>,
   onToggleSoftKeyboard: (Boolean) -> Unit,
   onRestoreSoftKeyboardFocus: () -> Unit,
   onUpdateStickyModifiers: (SoftKeyboardStickyModifiers) -> Unit,
@@ -1145,6 +1260,7 @@ private fun RemoteSessionScreen(
   onOpenAppDetailsSettings: () -> Unit,
   onToggleMute: () -> Unit,
   onToggleViewOnly: () -> Unit,
+  onToggleScreenOrientation: () -> Unit,
   onEnterFloatingWindow: () -> Unit,
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
@@ -1162,6 +1278,7 @@ private fun RemoteSessionScreen(
   var showShortcutEditor by remember { mutableStateOf(false) }
   var showAccessibilityGuide by remember { mutableStateOf(false) }
   var showOverlayPermissionGuide by remember { mutableStateOf(false) }
+  var showTouchpadGestureGuide by remember { mutableStateOf(false) }
   LaunchedEffect(a11yEnabled) {
     if (a11yEnabled) {
       showAccessibilityGuide = false
@@ -1340,7 +1457,20 @@ private fun RemoteSessionScreen(
   val connectedPeripherals by rememberConnectedPeripherals()
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
   val context = LocalContext.current
-  val resolutionPresets = remember(context) { DeviceDisplayResolver.buildResolutionPresets(context) }
+  val resolutionPresets = remember(context, isPortraitOrientation) {
+    DeviceDisplayResolver.buildResolutionPresets(context, portrait = isPortraitOrientation)
+  }
+  LaunchedEffect(isPortraitOrientation) {
+    val (orientedW, orientedH) = DeviceDisplayResolver.orientedDimensions(
+      width = pendingWidth,
+      height = pendingHeight,
+      portrait = isPortraitOrientation,
+    )
+    if (orientedW != pendingWidth || orientedH != pendingHeight) {
+      pendingWidth = orientedW
+      pendingHeight = orientedH
+    }
+  }
   val isConnected = sessionState is RdpSessionState.Connected
   var elapsedSeconds by remember { mutableLongStateOf(0L) }
   var networkLabel by remember { mutableStateOf(resolveActiveNetworkLabel(context)) }
@@ -1766,6 +1896,7 @@ private fun RemoteSessionScreen(
           .align(Alignment.TopCenter)
           .safeDrawingPadding()
           .padding(top = 10.dp)
+          .registerBlockingOverlay(overlayRegistry, "released_pointer_pill")
           .clickable { onEnsurePointerCapture() },
         shape = RoundedCornerShape(999.dp),
         color = SurfaceBase.copy(alpha = 0.88f),
@@ -1787,6 +1918,25 @@ private fun RemoteSessionScreen(
           )
         }
       }
+    }
+
+    if (
+      isConnected &&
+      !toolbarExpanded &&
+      !viewOnly &&
+      !extendState.enabled &&
+      profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD &&
+      profile.showTouchpadMouseButtons &&
+      !softKeyboardActive &&
+      !imeEngaged
+    ) {
+      TouchpadMouseButtonsOverlay(
+        overlayRegistry = overlayRegistry,
+        onSendMouseButton = onSendMouseButton,
+        onSetExternalPrimaryButtonHeld = onSetExternalPrimaryButtonHeld,
+        onDispatchExternalTouchpadFrame = onDispatchExternalTouchpadFrame,
+        surfaceViewWindowOffsetProvider = surfaceViewWindowOffsetProvider,
+      )
     }
 
     if (!toolbarExpanded) {
@@ -2038,7 +2188,7 @@ private fun RemoteSessionScreen(
                 Spacer(modifier = Modifier.height(2.dp))
                 when (panelPage) {
                   ControlPanelPage.HOME -> {
-                    PanelQuickTileRow(tileCount = 5) { tileModifier ->
+                    PanelQuickTileRow(tileCount = 6) { tileModifier ->
                       PanelQuickTile(
                         label = "退出远控",
                         glyph = MinimalGlyph.POWER,
@@ -2086,6 +2236,13 @@ private fun RemoteSessionScreen(
                             showOverlayPermissionGuide = true
                           }
                         },
+                        modifier = tileModifier,
+                      )
+                      PanelQuickTile(
+                        label = "旋转屏幕",
+                        iconRes = R.drawable.ic_rotate_screen,
+                        active = isPortraitOrientation,
+                        onClick = onToggleScreenOrientation,
                         modifier = tileModifier,
                       )
                     }
@@ -2309,15 +2466,32 @@ private fun RemoteSessionScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                       )
-                      Text(
-                        text = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
-                          "单指移动/点击 · 长按拖拽 · 双指右键/滚轮/缩放 · 三指切窗"
-                        } else {
-                          "点击画面即左键绝对定位"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted,
-                      )
+                      if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+                        PanelNavRow(
+                          title = "操作指南",
+                          value = "查看单/双/三指手势",
+                          onClick = { showTouchpadGestureGuide = true },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        MinimalSwitchRow(
+                          title = "显示鼠标按键",
+                          subtitle = if (profile.showTouchpadMouseButtons) {
+                            "底部显示左/右键 · 按住可搭配触控板滑动 · 静止长按拖动位置"
+                          } else {
+                            "开启后在屏幕底部显示悬浮鼠标左键与右键"
+                          },
+                          checked = profile.showTouchpadMouseButtons,
+                          onCheckedChange = { enabled ->
+                            onApplySettings(profile.copy(showTouchpadMouseButtons = enabled), false)
+                          },
+                        )
+                      } else {
+                        Text(
+                          text = "点击画面即左键绝对定位",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = TextMuted,
+                        )
+                      }
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       val sensTenths = (pendingMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
                       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2894,6 +3068,7 @@ private fun RemoteSessionScreen(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .windowInsetsPadding(WindowInsets.ime)
+          .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar")
           .onSizeChanged { size ->
             if (size.height > 0) {
               rememberedPcBarHeightPx = size.height
@@ -2953,6 +3128,12 @@ private fun RemoteSessionScreen(
       OverlayPermissionGuideDialog(
         onOpenOverlaySettings = onEnterFloatingWindow,
         onDismiss = { showOverlayPermissionGuide = false },
+      )
+    }
+
+    if (showTouchpadGestureGuide) {
+      TouchpadGestureGuideDialog(
+        onDismiss = { showTouchpadGestureGuide = false },
       )
     }
   }
@@ -3747,6 +3928,614 @@ internal fun resolveFloatingSessionLayoutPx(
   }
 }
 
+internal data class TouchpadMouseButtonsLayoutPx(
+  val bounds: FloatingButtonBoundsPx,
+  val leftPx: Pair<Float, Float>,
+  val rightPx: Pair<Float, Float>,
+)
+
+internal fun resolveTouchpadMouseButtonsLayoutPx(
+  containerWidthPx: Float,
+  containerHeightPx: Float,
+  buttonSizePx: Float,
+  edgeMarginPx: Float,
+  minGapPx: Float,
+  defaultGapPx: Float,
+  bottomOffsetPx: Float,
+  leftXFraction: Float,
+  leftYFraction: Float,
+  rightXFraction: Float,
+  rightYFraction: Float,
+  anchorButton: TouchpadMouseButtonRouter.ButtonId = TouchpadMouseButtonRouter.ButtonId.LEFT,
+): TouchpadMouseButtonsLayoutPx {
+  val bounds = computeFloatingButtonBoundsPx(
+    containerWidthPx = containerWidthPx,
+    containerHeightPx = containerHeightPx,
+    buttonSizePx = buttonSizePx,
+    edgeMarginPx = edgeMarginPx,
+  )
+  val pairWidth = buttonSizePx * 2f + defaultGapPx
+  val defaultPairLeft = ((containerWidthPx - pairWidth) * 0.5f).coerceIn(bounds.minX, bounds.maxX)
+  val defaultRightLeft = (defaultPairLeft + buttonSizePx + defaultGapPx).coerceIn(bounds.minX, bounds.maxX)
+  val defaultTop = (bounds.maxY - bottomOffsetPx).coerceIn(bounds.minY, bounds.maxY)
+
+  val rawLeft = if (leftXFraction in 0f..1f && leftYFraction in 0f..1f) {
+    bounds.fractionToPx(leftXFraction, leftYFraction)
+  } else {
+    defaultPairLeft to defaultTop
+  }
+  val rawRight = if (rightXFraction in 0f..1f && rightYFraction in 0f..1f) {
+    bounds.fractionToPx(rightXFraction, rightYFraction)
+  } else {
+    defaultRightLeft to defaultTop
+  }
+
+  val minSeparationPx = buttonSizePx + minGapPx.coerceAtLeast(0f)
+  return when (anchorButton) {
+    TouchpadMouseButtonRouter.ButtonId.LEFT -> {
+      val (resolvedLeft, resolvedRight) = resolveFloatingButtonCollisionPx(
+        bounds = bounds,
+        primaryPx = rawLeft,
+        secondaryPx = rawRight,
+        minSeparationPx = minSeparationPx,
+      )
+      TouchpadMouseButtonsLayoutPx(
+        bounds = bounds,
+        leftPx = resolvedLeft,
+        rightPx = resolvedRight,
+      )
+    }
+
+    TouchpadMouseButtonRouter.ButtonId.RIGHT -> {
+      val (resolvedRight, resolvedLeft) = resolveFloatingButtonCollisionPx(
+        bounds = bounds,
+        primaryPx = rawRight,
+        secondaryPx = rawLeft,
+        minSeparationPx = minSeparationPx,
+      )
+      TouchpadMouseButtonsLayoutPx(
+        bounds = bounds,
+        leftPx = resolvedLeft,
+        rightPx = resolvedRight,
+      )
+    }
+  }
+}
+
+private const val KEY_MOUSE_LEFT_X_FRACTION = "floating_mouse_left_btn_x_fraction"
+private const val KEY_MOUSE_LEFT_Y_FRACTION = "floating_mouse_left_btn_y_fraction"
+private const val KEY_MOUSE_RIGHT_X_FRACTION = "floating_mouse_right_btn_x_fraction"
+private const val KEY_MOUSE_RIGHT_Y_FRACTION = "floating_mouse_right_btn_y_fraction"
+private const val OVERLAY_KEY_MOUSE_LEFT = "mouse_left_button"
+private const val OVERLAY_KEY_MOUSE_RIGHT = "mouse_right_button"
+private val MOUSE_BUTTON_OVERLAY_KEYS = setOf(OVERLAY_KEY_MOUSE_LEFT, OVERLAY_KEY_MOUSE_RIGHT)
+
+private class WindowCircleBounds {
+  var centerX: Float = 0f
+  var centerY: Float = 0f
+  var radiusPx: Float = 0f
+
+  fun contains(windowX: Float, windowY: Float, slopPx: Float = 0f): Boolean {
+    if (radiusPx <= 0f) return false
+    val r = radiusPx + slopPx.coerceAtLeast(0f)
+    val dx = windowX - centerX
+    val dy = windowY - centerY
+    return (dx * dx + dy * dy) <= (r * r)
+  }
+
+  fun clear() {
+    radiusPx = 0f
+  }
+}
+
+private class TouchpadMouseOverlayBridge {
+  var onSendMouseButton: (RdpMouseButton, Boolean) -> Unit = { _, _ -> }
+  var onSetExternalPrimaryHeld: (Boolean) -> Unit = {}
+  var onDispatchCanvas: (
+    VirtualTouchpadController.TouchAction,
+    Int,
+    Long,
+    List<VirtualTouchpadController.TouchPoint>,
+  ) -> Unit = { _, _, _, _ -> }
+  var surfaceViewWindowOffsetProvider: () -> Pair<Float, Float> = { 0f to 0f }
+  var onDragStart: (TouchpadMouseButtonRouter.ButtonId) -> Unit = {}
+  var onDragDelta: (TouchpadMouseButtonRouter.ButtonId, Float, Float) -> Unit = { _, _, _ -> }
+  var onDragEnd: (TouchpadMouseButtonRouter.ButtonId) -> Unit = {}
+  var onVisualStateChanged: (
+    TouchpadMouseButtonRouter.ButtonVisualState,
+    TouchpadMouseButtonRouter.ButtonVisualState,
+  ) -> Unit = { _, _ -> }
+}
+
+private class TouchpadMouseOverlayDragTracker {
+  var activeButton: TouchpadMouseButtonRouter.ButtonId? = null
+  var leftPx: Float = 0f
+  var topPx: Float = 0f
+}
+
+private class TouchpadMouseOverlayTouchView(
+  context: Context,
+  private val overlayRegistry: OverlayBoundsRegistry,
+  private val router: TouchpadMouseButtonRouter,
+) : View(context) {
+  init {
+    isFocusable = false
+    isFocusableInTouchMode = false
+    isClickable = false
+    setWillNotDraw(true)
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+      return false
+    }
+    if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+      return false
+    }
+    val action = when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> VirtualTouchpadController.TouchAction.DOWN
+      MotionEvent.ACTION_POINTER_DOWN -> VirtualTouchpadController.TouchAction.POINTER_DOWN
+      MotionEvent.ACTION_MOVE -> VirtualTouchpadController.TouchAction.MOVE
+      MotionEvent.ACTION_POINTER_UP -> VirtualTouchpadController.TouchAction.POINTER_UP
+      MotionEvent.ACTION_UP -> VirtualTouchpadController.TouchAction.UP
+      MotionEvent.ACTION_CANCEL -> VirtualTouchpadController.TouchAction.CANCEL
+      else -> return false
+    }
+    val count = event.pointerCount
+    val loc = IntArray(2)
+    getLocationInWindow(loc)
+    val pointers = ArrayList<TouchpadMouseButtonRouter.RawPointer>(count)
+    for (i in 0 until count) {
+      pointers.add(
+        TouchpadMouseButtonRouter.RawPointer(
+          id = event.getPointerId(i),
+          xPx = loc[0] + event.getX(i),
+          yPx = loc[1] + event.getY(i),
+        )
+      )
+    }
+    if (action == VirtualTouchpadController.TouchAction.DOWN && count > 0) {
+      val marginPx = 4f * resources.displayMetrics.density
+      if (
+        overlayRegistry.containsExcluding(
+          windowX = pointers[0].xPx,
+          windowY = pointers[0].yPx,
+          marginPx = marginPx,
+          excludedKeys = MOUSE_BUTTON_OVERLAY_KEYS,
+        )
+      ) {
+        return false
+      }
+    }
+    val actionIdx = event.actionIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
+    val changedId = if (count > 0) event.getPointerId(actionIdx) else -1
+    router.onTouchFrame(
+      action = action,
+      changedPointerId = changedId,
+      eventTimeMs = event.eventTime,
+      pointers = pointers,
+    )
+    return true
+  }
+}
+
+@Composable
+private fun TouchpadMouseButtonsOverlay(
+  overlayRegistry: OverlayBoundsRegistry,
+  onSendMouseButton: (RdpMouseButton, Boolean) -> Unit,
+  onSetExternalPrimaryButtonHeld: (Boolean) -> Unit,
+  onDispatchExternalTouchpadFrame: (
+    VirtualTouchpadController.TouchAction,
+    Int,
+    Long,
+    List<VirtualTouchpadController.TouchPoint>,
+  ) -> Unit,
+  surfaceViewWindowOffsetProvider: () -> Pair<Float, Float>,
+) {
+  val context = LocalContext.current
+  val density = LocalDensity.current.density
+  val touchSlopPx = remember(context) { ViewConfiguration.get(context).scaledTouchSlop.toFloat() }
+  val uiPrefs = remember(context) {
+    context.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
+  }
+
+  var leftXFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(KEY_MOUSE_LEFT_X_FRACTION, -1f).let { if (it in 0f..1f) it else -1f })
+  }
+  var leftYFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(KEY_MOUSE_LEFT_Y_FRACTION, -1f).let { if (it in 0f..1f) it else -1f })
+  }
+  var rightXFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(KEY_MOUSE_RIGHT_X_FRACTION, -1f).let { if (it in 0f..1f) it else -1f })
+  }
+  var rightYFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(KEY_MOUSE_RIGHT_Y_FRACTION, -1f).let { if (it in 0f..1f) it else -1f })
+  }
+  var activeDragButton by remember { mutableStateOf<TouchpadMouseButtonRouter.ButtonId?>(null) }
+  var anchorButton by remember { mutableStateOf(TouchpadMouseButtonRouter.ButtonId.LEFT) }
+  var leftVisualState by remember { mutableStateOf(TouchpadMouseButtonRouter.ButtonVisualState.IDLE) }
+  var rightVisualState by remember { mutableStateOf(TouchpadMouseButtonRouter.ButtonVisualState.IDLE) }
+
+  val leftBounds = remember { WindowCircleBounds() }
+  val rightBounds = remember { WindowCircleBounds() }
+  val bridge = remember { TouchpadMouseOverlayBridge() }
+  val dragTracker = remember { TouchpadMouseOverlayDragTracker() }
+  val mainHandler = remember { Handler(Looper.getMainLooper()) }
+  val overlayViewHolder = remember { arrayOfNulls<View>(1) }
+
+  val routerAndRunnable = remember(density, touchSlopPx) {
+    lateinit var router: TouchpadMouseButtonRouter
+    val timeoutRunnable = Runnable {
+      router.onLongPressTimeout(SystemClock.uptimeMillis())
+    }
+    router = TouchpadMouseButtonRouter(
+      density = density,
+      touchSlopPx = touchSlopPx,
+      sink = object : TouchpadMouseButtonRouter.Sink {
+        override fun hitTestButton(
+          windowXPx: Float,
+          windowYPx: Float,
+        ): TouchpadMouseButtonRouter.ButtonId? {
+          val slopPx = 2f * density
+          return when {
+            leftBounds.contains(windowXPx, windowYPx, slopPx) -> TouchpadMouseButtonRouter.ButtonId.LEFT
+            rightBounds.contains(windowXPx, windowYPx, slopPx) -> TouchpadMouseButtonRouter.ButtonId.RIGHT
+            else -> null
+          }
+        }
+
+        override fun sendMouseButton(button: RdpMouseButton, isDown: Boolean) {
+          bridge.onSendMouseButton(button, isDown)
+        }
+
+        override fun setExternalPrimaryButtonHeld(held: Boolean) {
+          bridge.onSetExternalPrimaryHeld(held)
+        }
+
+        override fun sendCanvasTouch(
+          action: VirtualTouchpadController.TouchAction,
+          changedPointerId: Int,
+          eventTimeMs: Long,
+          pointers: List<VirtualTouchpadController.TouchPoint>,
+        ) {
+          val (svOffX, svOffY) = bridge.surfaceViewWindowOffsetProvider()
+          val translated = if (svOffX == 0f && svOffY == 0f) {
+            pointers
+          } else {
+            pointers.map { pt ->
+              VirtualTouchpadController.TouchPoint(
+                id = pt.id,
+                xPx = pt.xPx - svOffX,
+                yPx = pt.yPx - svOffY,
+              )
+            }
+          }
+          bridge.onDispatchCanvas(action, changedPointerId, eventTimeMs, translated)
+        }
+
+        override fun onVisualStateChanged(
+          leftState: TouchpadMouseButtonRouter.ButtonVisualState,
+          rightState: TouchpadMouseButtonRouter.ButtonVisualState,
+        ) {
+          bridge.onVisualStateChanged(leftState, rightState)
+        }
+
+        override fun onRepositionReady(button: TouchpadMouseButtonRouter.ButtonId) {
+          overlayViewHolder[0]?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+
+        override fun onDragStart(button: TouchpadMouseButtonRouter.ButtonId) {
+          bridge.onDragStart(button)
+        }
+
+        override fun onDragDelta(
+          button: TouchpadMouseButtonRouter.ButtonId,
+          dxPx: Float,
+          dyPx: Float,
+        ) {
+          bridge.onDragDelta(button, dxPx, dyPx)
+        }
+
+        override fun onDragEnd(button: TouchpadMouseButtonRouter.ButtonId) {
+          bridge.onDragEnd(button)
+        }
+
+        override fun scheduleLongPressCheck(delayMs: Long) {
+          mainHandler.removeCallbacks(timeoutRunnable)
+          mainHandler.postDelayed(timeoutRunnable, delayMs)
+        }
+
+        override fun cancelLongPressCheck() {
+          mainHandler.removeCallbacks(timeoutRunnable)
+        }
+      },
+    )
+    router to timeoutRunnable
+  }
+  val router = routerAndRunnable.first
+  val timeoutRunnable = routerAndRunnable.second
+
+  bridge.onSendMouseButton = onSendMouseButton
+  bridge.onSetExternalPrimaryHeld = onSetExternalPrimaryButtonHeld
+  bridge.onDispatchCanvas = onDispatchExternalTouchpadFrame
+  bridge.surfaceViewWindowOffsetProvider = surfaceViewWindowOffsetProvider
+  bridge.onVisualStateChanged = { lState, rState ->
+    leftVisualState = lState
+    rightVisualState = rState
+  }
+
+  DisposableEffect(router) {
+    onDispose {
+      mainHandler.removeCallbacks(timeoutRunnable)
+      router.reset()
+      leftBounds.clear()
+      rightBounds.clear()
+    }
+  }
+
+  Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxSize()
+        .safeDrawingPadding(),
+    ) {
+      val localDensity = LocalDensity.current
+      val containerWidthPx = with(localDensity) { maxWidth.toPx() }
+      val containerHeightPx = with(localDensity) { maxHeight.toPx() }
+      val buttonSizeDp = 42.dp
+      val buttonSizePx = with(localDensity) { buttonSizeDp.toPx() }
+      val edgeMarginPx = with(localDensity) { 8.dp.toPx() }
+      val minGapPx = with(localDensity) { 10.dp.toPx() }
+      val defaultGapPx = with(localDensity) { 16.dp.toPx() }
+      val bottomOffsetPx = with(localDensity) { 56.dp.toPx() }
+
+      val layout = resolveTouchpadMouseButtonsLayoutPx(
+        containerWidthPx = containerWidthPx,
+        containerHeightPx = containerHeightPx,
+        buttonSizePx = buttonSizePx,
+        edgeMarginPx = edgeMarginPx,
+        minGapPx = minGapPx,
+        defaultGapPx = defaultGapPx,
+        bottomOffsetPx = bottomOffsetPx,
+        leftXFraction = leftXFraction,
+        leftYFraction = leftYFraction,
+        rightXFraction = rightXFraction,
+        rightYFraction = rightYFraction,
+        anchorButton = activeDragButton ?: anchorButton,
+      )
+      val liveLayout = rememberUpdatedState(layout)
+
+      bridge.onDragStart = { button ->
+        val cur = liveLayout.value
+        if (leftXFraction !in 0f..1f || leftYFraction !in 0f..1f) {
+          val (xf, yf) = cur.bounds.pxToFraction(cur.leftPx.first, cur.leftPx.second, 0.42f, 0.92f)
+          leftXFraction = xf
+          leftYFraction = yf
+        }
+        if (rightXFraction !in 0f..1f || rightYFraction !in 0f..1f) {
+          val (xf, yf) = cur.bounds.pxToFraction(cur.rightPx.first, cur.rightPx.second, 0.58f, 0.92f)
+          rightXFraction = xf
+          rightYFraction = yf
+        }
+        activeDragButton = button
+        anchorButton = button
+        dragTracker.activeButton = button
+        val startPx = if (button == TouchpadMouseButtonRouter.ButtonId.LEFT) cur.leftPx else cur.rightPx
+        dragTracker.leftPx = startPx.first
+        dragTracker.topPx = startPx.second
+      }
+
+      bridge.onDragDelta = { button, dxPx, dyPx ->
+        val cur = liveLayout.value
+        if (dragTracker.activeButton != button) {
+          dragTracker.activeButton = button
+          val startPx = if (button == TouchpadMouseButtonRouter.ButtonId.LEFT) cur.leftPx else cur.rightPx
+          dragTracker.leftPx = startPx.first
+          dragTracker.topPx = startPx.second
+        }
+        dragTracker.leftPx = (dragTracker.leftPx + dxPx).coerceIn(cur.bounds.minX, cur.bounds.maxX)
+        dragTracker.topPx = (dragTracker.topPx + dyPx).coerceIn(cur.bounds.minY, cur.bounds.maxY)
+        val (targetXf, targetYf) = cur.bounds.pxToFraction(dragTracker.leftPx, dragTracker.topPx)
+        val resolved = resolveTouchpadMouseButtonsLayoutPx(
+          containerWidthPx = containerWidthPx,
+          containerHeightPx = containerHeightPx,
+          buttonSizePx = buttonSizePx,
+          edgeMarginPx = edgeMarginPx,
+          minGapPx = minGapPx,
+          defaultGapPx = defaultGapPx,
+          bottomOffsetPx = bottomOffsetPx,
+          leftXFraction = if (button == TouchpadMouseButtonRouter.ButtonId.LEFT) targetXf else leftXFraction,
+          leftYFraction = if (button == TouchpadMouseButtonRouter.ButtonId.LEFT) targetYf else leftYFraction,
+          rightXFraction = if (button == TouchpadMouseButtonRouter.ButtonId.RIGHT) targetXf else rightXFraction,
+          rightYFraction = if (button == TouchpadMouseButtonRouter.ButtonId.RIGHT) targetYf else rightYFraction,
+          anchorButton = button,
+        )
+        val (lXf, lYf) = resolved.bounds.pxToFraction(
+          resolved.leftPx.first,
+          resolved.leftPx.second,
+          leftXFraction.coerceIn(0f, 1f),
+          leftYFraction.coerceIn(0f, 1f),
+        )
+        val (rXf, rYf) = resolved.bounds.pxToFraction(
+          resolved.rightPx.first,
+          resolved.rightPx.second,
+          rightXFraction.coerceIn(0f, 1f),
+          rightYFraction.coerceIn(0f, 1f),
+        )
+        leftXFraction = lXf
+        leftYFraction = lYf
+        rightXFraction = rXf
+        rightYFraction = rYf
+      }
+
+      bridge.onDragEnd = { button ->
+        if (activeDragButton == button) {
+          activeDragButton = null
+        }
+        if (dragTracker.activeButton == button) {
+          dragTracker.activeButton = null
+        }
+        if (leftXFraction in 0f..1f && leftYFraction in 0f..1f && rightXFraction in 0f..1f && rightYFraction in 0f..1f) {
+          uiPrefs.edit()
+            .putFloat(KEY_MOUSE_LEFT_X_FRACTION, leftXFraction)
+            .putFloat(KEY_MOUSE_LEFT_Y_FRACTION, leftYFraction)
+            .putFloat(KEY_MOUSE_RIGHT_X_FRACTION, rightXFraction)
+            .putFloat(KEY_MOUSE_RIGHT_Y_FRACTION, rightYFraction)
+            .apply()
+        }
+      }
+
+      val isAnyDragging = activeDragButton != null
+      TouchpadMouseButtonCircle(
+        buttonId = TouchpadMouseButtonRouter.ButtonId.LEFT,
+        targetLeftPx = layout.leftPx.first,
+        targetTopPx = layout.leftPx.second,
+        isAnyButtonDragging = isAnyDragging,
+        visualState = leftVisualState,
+        iconRes = R.drawable.ic_mouse_left,
+        contentDescription = "鼠标左键",
+        overlayKey = OVERLAY_KEY_MOUSE_LEFT,
+        overlayRegistry = overlayRegistry,
+        boundsHolder = leftBounds,
+      )
+      TouchpadMouseButtonCircle(
+        buttonId = TouchpadMouseButtonRouter.ButtonId.RIGHT,
+        targetLeftPx = layout.rightPx.first,
+        targetTopPx = layout.rightPx.second,
+        isAnyButtonDragging = isAnyDragging,
+        visualState = rightVisualState,
+        iconRes = R.drawable.ic_mouse_right,
+        contentDescription = "鼠标右键",
+        overlayKey = OVERLAY_KEY_MOUSE_RIGHT,
+        overlayRegistry = overlayRegistry,
+        boundsHolder = rightBounds,
+      )
+    }
+
+    AndroidView(
+      modifier = Modifier.fillMaxSize(),
+      factory = { ctx ->
+        TouchpadMouseOverlayTouchView(
+          context = ctx,
+          overlayRegistry = overlayRegistry,
+          router = router,
+        ).also { overlayViewHolder[0] = it }
+      },
+      onRelease = { view ->
+        if (overlayViewHolder[0] === view) {
+          overlayViewHolder[0] = null
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun TouchpadMouseButtonCircle(
+  buttonId: TouchpadMouseButtonRouter.ButtonId,
+  targetLeftPx: Float,
+  targetTopPx: Float,
+  isAnyButtonDragging: Boolean,
+  visualState: TouchpadMouseButtonRouter.ButtonVisualState,
+  iconRes: Int,
+  contentDescription: String,
+  overlayKey: String,
+  overlayRegistry: OverlayBoundsRegistry,
+  boundsHolder: WindowCircleBounds,
+) {
+  val targetOffset = IntOffset(targetLeftPx.roundToInt(), targetTopPx.roundToInt())
+  val animOffset = remember(buttonId) { Animatable(targetOffset, IntOffset.VectorConverter) }
+  LaunchedEffect(targetOffset, isAnyButtonDragging) {
+    if (isAnyButtonDragging) {
+      animOffset.snapTo(targetOffset)
+    } else if (animOffset.value != targetOffset) {
+      animOffset.animateTo(
+        targetValue = targetOffset,
+        animationSpec = spring(
+          dampingRatio = Spring.DampingRatioNoBouncy,
+          stiffness = Spring.StiffnessMediumLow,
+        ),
+      )
+    }
+  }
+  val placedOffset = if (isAnyButtonDragging) targetOffset else animOffset.value
+
+  val (containerColor, borderColor, borderWidthDp, scale) = when (visualState) {
+    TouchpadMouseButtonRouter.ButtonVisualState.IDLE ->
+      Tuple4(Color(0x943C3C44), Color(0x42FFFFFF), 1.dp, 1f)
+    TouchpadMouseButtonRouter.ButtonVisualState.PRESSED ->
+      Tuple4(Color(0xBD4B5263), Color(0xFF6B8BFF), 1.5.dp, 0.94f)
+    TouchpadMouseButtonRouter.ButtonVisualState.REPOSITION_READY ->
+      Tuple4(Color(0xCC4B5263), StatusWarning, 1.5.dp, 1.07f)
+    TouchpadMouseButtonRouter.ButtonVisualState.DRAGGING ->
+      Tuple4(Color(0xD94B5263), StatusWarning, 1.5.dp, 1.10f)
+  }
+
+  Box(
+    modifier = Modifier
+      .offset { placedOffset }
+      .size(42.dp)
+      .onGloballyPositioned { coords ->
+        if (coords.isAttached) {
+          val b = coords.boundsInWindow()
+          boundsHolder.centerX = (b.left + b.right) * 0.5f
+          boundsHolder.centerY = (b.top + b.bottom) * 0.5f
+          boundsHolder.radiusPx = minOf(b.width, b.height) * 0.5f
+        } else {
+          boundsHolder.clear()
+        }
+      }
+      .drawBehind {
+        val buttonRadius = size.minDimension / 2f
+        val outerRadius = buttonRadius + 4.dp.toPx()
+        val rimStop = (buttonRadius / outerRadius).coerceIn(0.05f, 0.96f)
+        drawCircle(
+          brush = Brush.radialGradient(
+            colorStops = arrayOf(
+              0.0f to Color.Transparent,
+              (rimStop - 0.02f).coerceAtLeast(0f) to Color.Transparent,
+              rimStop to Color(0x36000000),
+              1.0f to Color.Transparent,
+            ),
+            center = center,
+            radius = outerRadius,
+          ),
+          radius = outerRadius,
+          center = center,
+        )
+      },
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .graphicsLayer {
+          scaleX = scale
+          scaleY = scale
+        }
+        .clip(CircleShape)
+        .background(containerColor, CircleShape)
+        .border(borderWidthDp, borderColor, CircleShape)
+        .registerBlockingOverlay(overlayRegistry, overlayKey),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        painter = painterResource(id = iconRes),
+        contentDescription = contentDescription,
+        tint = Color.Unspecified,
+        modifier = Modifier.size(22.dp),
+      )
+    }
+  }
+}
+
+private data class Tuple4<A, B, C, D>(
+  val first: A,
+  val second: B,
+  val third: C,
+  val fourth: D,
+)
+
 @Composable
 private fun DraggableSessionFloatingButtons(
   isConnected: Boolean,
@@ -4375,6 +5164,145 @@ private fun CustomShortcutEditorDialog(
   }
 }
 
+internal data class TouchpadGestureGuideItem(
+  val action: String,
+  val detail: String,
+)
+
+internal data class TouchpadGestureGuideGroup(
+  val title: String,
+  val items: List<TouchpadGestureGuideItem>,
+)
+
+internal fun touchpadGestureGuideGroups(): List<TouchpadGestureGuideGroup> = listOf(
+  TouchpadGestureGuideGroup(
+    title = "单指操作",
+    items = listOf(
+      TouchpadGestureGuideItem("滑动", "移动鼠标指针"),
+      TouchpadGestureGuideItem("轻点", "点击鼠标左键（快速连点可触发双击）"),
+      TouchpadGestureGuideItem("长按后滑动", "按住左键拖拽窗口或框选内容"),
+    ),
+  ),
+  TouchpadGestureGuideGroup(
+    title = "双指操作",
+    items = listOf(
+      TouchpadGestureGuideItem("轻点", "点击鼠标右键"),
+      TouchpadGestureGuideItem("滑动", "上下 / 左右滚动鼠标滚轮"),
+      TouchpadGestureGuideItem("捏合", "缩放画面内容（Ctrl + 滚轮）"),
+    ),
+  ),
+  TouchpadGestureGuideGroup(
+    title = "三指操作",
+    items = listOf(
+      TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+      TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
+      TouchpadGestureGuideItem("下滑", "显示 / 最小化桌面（Win + D）"),
+      TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换窗口（Alt + Tab / Alt + Shift + Tab）"),
+    ),
+  ),
+)
+
+@Composable
+private fun TouchpadGestureGuideDialog(
+  onDismiss: () -> Unit,
+) {
+  val groups = remember { touchpadGestureGuideGroups() }
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      modifier = Modifier
+        .fillMaxWidth(0.90f)
+        .widthIn(max = 460.dp)
+        .heightIn(max = 560.dp),
+      shape = RoundedCornerShape(16.dp),
+      color = SurfaceBase,
+      border = BorderStroke(1.dp, BorderStrong),
+    ) {
+      Column(
+        modifier = Modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "全屏触控板手势操作指南",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+          )
+          MinimalChip(
+            label = "关闭",
+            selected = true,
+            onClick = onDismiss,
+          )
+        }
+
+        Column(
+          modifier = Modifier
+            .weight(1f, fill = false)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          groups.forEach { group ->
+            TouchpadGestureGuideSectionCard(group = group)
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TouchpadGestureGuideSectionCard(
+  group: TouchpadGestureGuideGroup,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(12.dp),
+    color = SurfaceElevated,
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+      MinimalSectionTitle(text = group.title)
+      group.items.forEach { item ->
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.Top,
+        ) {
+          Box(
+            modifier = Modifier
+              .padding(top = 7.dp)
+              .size(5.dp)
+              .background(TextSecondary, CircleShape),
+          )
+          Text(
+            text = buildAnnotatedString {
+              withStyle(SpanStyle(color = TextPrimary, fontWeight = FontWeight.SemiBold)) {
+                append(item.action)
+              }
+              withStyle(SpanStyle(color = TextSecondary)) {
+                append("：${item.detail}")
+              }
+            },
+            style = MaterialTheme.typography.bodySmall,
+            lineHeight = 19.sp,
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+    }
+  }
+}
+
 @Composable
 private fun ImeBarChip(
   label: String,
@@ -4591,8 +5519,17 @@ internal class OverlayBoundsRegistry {
     rects.remove(key)
   }
 
-  fun contains(windowX: Float, windowY: Float, marginPx: Float = 0f): Boolean {
-    for (box in rects.values) {
+  fun contains(windowX: Float, windowY: Float, marginPx: Float = 0f): Boolean =
+    containsExcluding(windowX, windowY, marginPx, emptySet())
+
+  fun containsExcluding(
+    windowX: Float,
+    windowY: Float,
+    marginPx: Float = 0f,
+    excludedKeys: Set<String> = emptySet(),
+  ): Boolean {
+    for ((key, box) in rects) {
+      if (key in excludedKeys) continue
       if (
         windowX >= box.left - marginPx &&
         windowX <= box.right + marginPx &&

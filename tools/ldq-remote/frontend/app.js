@@ -3212,7 +3212,7 @@ function renderExtendDetailMenu() {
       [1920, 1080],
       [2560, 1440],
       [2560, 1600],
-      [2800, 1752],
+      [3840, 2160],
     ];
     presets.forEach(([pw, ph]) => {
       const rw = opts.orientation === "portrait" ? ph : pw;

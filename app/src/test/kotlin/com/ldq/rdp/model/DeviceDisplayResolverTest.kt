@@ -54,4 +54,29 @@ class DeviceDisplayResolverTest {
     assertEquals(1, fhdPresets.count { it.width == 1920 && it.height == 1080 })
     assertEquals("本机原生 (1920×1080)", fhdPresets.first().editorLabel)
   }
+
+  @Test
+  fun `swaps all presets and enforces oriented dimensions in portrait mode`() {
+    val landscape = DeviceDisplayResolver.buildResolutionPresets(1440, 3088, portrait = false)
+    val portrait = DeviceDisplayResolver.buildResolutionPresets(1440, 3088, portrait = true)
+
+    assertEquals(landscape.size, portrait.size)
+    assertEquals(landscape.map { it.height to it.width }, portrait.map { it.width to it.height })
+    assertEquals("原生 1440×3088", portrait[0].chipLabel)
+    assertEquals("75% 1080×2316", portrait[1].chipLabel)
+    assertEquals("4K 2160×3840", portrait[4].chipLabel)
+    assertEquals("2K 1440×2560", portrait[5].chipLabel)
+    assertEquals("1080p 1080×1920", portrait[7].chipLabel)
+    assertEquals("720p 720×1280", portrait[8].chipLabel)
+
+    assertEquals(1440 to 2560, DeviceDisplayResolver.orientedDimensions(2560, 1440, portrait = true))
+    assertEquals(1440 to 2560, DeviceDisplayResolver.orientedDimensions(1440, 2560, portrait = true))
+    assertEquals(2560 to 1440, DeviceDisplayResolver.orientedDimensions(1440, 2560, portrait = false))
+    assertEquals(2560 to 1440, DeviceDisplayResolver.orientedDimensions(2560, 1440, portrait = false))
+
+    assertEquals(540 to 960, DeviceDisplayResolver.normalizeStreamDimensions(540, 960))
+    assertEquals(1440 to 2560, DeviceDisplayResolver.normalizeStreamDimensions(1440, 2560))
+    assertEquals(2160 to 3840, DeviceDisplayResolver.normalizeStreamDimensions(2160, 3840))
+    assertEquals(2560 to 2400, DeviceDisplayResolver.normalizeStreamDimensions(2560, 2800))
+  }
 }

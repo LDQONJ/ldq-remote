@@ -431,19 +431,11 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.TunnelRoom = "win-pc"
 	}
 	p.PeerCertFingerprint = tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
-	if p.Width < 0 {
-		p.Width = 0
-	} else if p.Width > 0 {
-		p.Width = clampEvenDimension(p.Width, 640, 3840)
-	}
-	if p.Height < 0 {
-		p.Height = 0
-	} else if p.Height > 0 {
-		p.Height = clampEvenDimension(p.Height, 480, 2400)
-	}
-	if p.Width == 0 || p.Height == 0 {
+	if p.Width <= 0 || p.Height <= 0 {
 		p.Width = 0
 		p.Height = 0
+	} else {
+		p.Width, p.Height = normalizeClientStreamDimensions(p.Width, p.Height)
 	}
 	if p.ScalePercent <= 0 {
 		p.ScalePercent = 0
@@ -468,6 +460,23 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.UpdatedAtMs = time.Now().UnixMilli()
 	}
 	return p
+}
+
+func normalizeClientStreamDimensions(width, height int) (int, int) {
+	portrait := height > width && width <= 2400
+	minW, maxW := 640, 3840
+	minH, maxH := 480, 2400
+	if portrait {
+		minW, maxW = 480, 2400
+		minH, maxH = 640, 3840
+	}
+	w := clampEvenDimension(width, minW, maxW)
+	h := clampEvenDimension(height, minH, maxH)
+	const maxPixels = 3840 * 2400
+	if portrait && w*h > maxPixels {
+		h = clampEvenDimension(maxPixels/w, minH, maxH)
+	}
+	return w, h
 }
 
 func clampEvenDimension(v, minV, maxV int) int {

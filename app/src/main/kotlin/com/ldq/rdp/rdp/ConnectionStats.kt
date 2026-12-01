@@ -182,8 +182,8 @@ fun resolveHudTransportModeLabel(
 data class CursorVisualState(
   val x: Int = 0,
   val y: Int = 0,
-  val desktopWidth: Int = 2800,
-  val desktopHeight: Int = 1752,
+  val desktopWidth: Int = 1920,
+  val desktopHeight: Int = 1080,
   val captureWidth: Int = desktopWidth,
   val captureHeight: Int = desktopHeight,
   val bitmap: Bitmap? = null,

@@ -33,6 +33,31 @@ class DirectStreamProtocolExtendTest {
   }
 
   @Test
+  fun normalPortraitVideoConfigPreservesPortrait2KAnd4KDimensions() {
+    val payload2k = DirectStreamProtocol.encodeVideoConfig(
+      width = 1440,
+      height = 2560,
+      fps = 60,
+      bitrateMbps = 15,
+      preferHevc = true,
+      useVirtualDisplay = true,
+    )
+    assertEquals(1440, ((payload2k[0].toInt() and 0xFF) shl 8) or (payload2k[1].toInt() and 0xFF))
+    assertEquals(2560, ((payload2k[2].toInt() and 0xFF) shl 8) or (payload2k[3].toInt() and 0xFF))
+
+    val payload4k = DirectStreamProtocol.encodeVideoConfig(
+      width = 2160,
+      height = 3840,
+      fps = 60,
+      bitrateMbps = 25,
+      preferHevc = true,
+      useVirtualDisplay = true,
+    )
+    assertEquals(2160, ((payload4k[0].toInt() and 0xFF) shl 8) or (payload4k[1].toInt() and 0xFF))
+    assertEquals(3840, ((payload4k[2].toInt() and 0xFF) shl 8) or (payload4k[3].toInt() and 0xFF))
+  }
+
+  @Test
   fun extendVideoConfigUsesTenBytesSupportsPortraitAndDisablesPrivacyOrLock() {
     val payload = DirectStreamProtocol.encodeVideoConfig(
       width = 1752,

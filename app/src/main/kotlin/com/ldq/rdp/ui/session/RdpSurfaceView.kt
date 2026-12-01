@@ -792,14 +792,43 @@ class RdpSurfaceView(
     }
     val actionIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
     val changedId = if (event.pointerCount > 0) event.getPointerId(actionIdx) else -1
+    dispatchTouchpadFrame(action, changedId, event.eventTime, pointers)
+    return true
+  }
+
+  fun setExternalPrimaryButtonHeld(held: Boolean) {
+    touchpadController.externalPrimaryButtonHeld = held
+  }
+
+  fun dispatchExternalTouchpadFrame(
+    action: VirtualTouchpadController.TouchAction,
+    changedPointerId: Int,
+    eventTimeMs: Long,
+    pointers: List<VirtualTouchpadController.TouchPoint>,
+  ) {
+    if (viewOnlyMode || tabletMultiTouchEnabled) return
+    if (action == VirtualTouchpadController.TouchAction.DOWN) {
+      RdpInputSessionBridge.notifyPointerInteraction()
+      requestFocus()
+    } else if (action == VirtualTouchpadController.TouchAction.POINTER_DOWN) {
+      RdpInputSessionBridge.notifyPointerInteraction()
+    }
+    dispatchTouchpadFrame(action, changedPointerId, eventTimeMs, pointers)
+  }
+
+  private fun dispatchTouchpadFrame(
+    action: VirtualTouchpadController.TouchAction,
+    changedPointerId: Int,
+    eventTimeMs: Long,
+    pointers: List<VirtualTouchpadController.TouchPoint>,
+  ) {
     touchpadController.updateViewportSize(width, height)
     touchpadController.onTouch(
       action = action,
-      changedPointerId = changedId,
-      eventTimeMs = event.eventTime,
+      changedPointerId = changedPointerId,
+      eventTimeMs = eventTimeMs,
       pointers = pointers,
     )
-    return true
   }
 
   private fun dispatchNativeMultiTouchFrame(event: MotionEvent) {

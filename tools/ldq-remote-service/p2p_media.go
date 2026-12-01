@@ -503,17 +503,40 @@ func (h *p2pMediaHost) triggerIDR(now time.Time) {
 	}
 }
 
+func normalizeMediaVideoDimensions(width, height int) (int, int) {
+	portrait := height > width && width <= 2400
+	minW, maxW := 640, 3840
+	minH, maxH := 480, 2400
+	if portrait {
+		minW, maxW = 480, 2400
+		minH, maxH = 640, 3840
+	}
+	w := (width &^ 1)
+	h := (height &^ 1)
+	if w < minW {
+		w = minW
+	} else if w > maxW {
+		w = maxW
+	}
+	if h < minH {
+		h = minH
+	} else if h > maxH {
+		h = maxH
+	}
+	const maxPixels = 3840 * 2400
+	if portrait && w*h > maxPixels {
+		h = (maxPixels / w) &^ 1
+		if h < minH {
+			h = minH
+		} else if h > maxH {
+			h = maxH
+		}
+	}
+	return w, h
+}
+
 func (h *p2pMediaHost) SetVideoProfile(width, height, fps int, userMaxBps uint32, isHevc bool) {
-	if width < 640 {
-		width = 640
-	} else if width > 3840 {
-		width = 3840
-	}
-	if height < 480 {
-		height = 480
-	} else if height > 2400 {
-		height = 2400
-	}
+	width, height = normalizeMediaVideoDimensions(width, height)
 	if fps < 15 {
 		fps = 15
 	} else if fps > 120 {

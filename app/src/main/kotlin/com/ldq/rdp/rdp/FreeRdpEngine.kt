@@ -234,8 +234,13 @@ class FreeRdpEngine(
     }
     routeSwitchInFlight = false
     activeProfile = profile
-    desktopWidth = profile.width.coerceAtLeast(640)
-    desktopHeight = profile.height.coerceAtLeast(480)
+    val (initW, initH) = DeviceDisplayResolver.normalizeStreamDimensions(
+      width = profile.width,
+      height = profile.height,
+      extendDisplay = false,
+    )
+    desktopWidth = initW
+    desktopHeight = initH
     cursorX = desktopWidth / 2
     cursorY = desktopHeight / 2
     renderedFrameCounter.set(0L)
@@ -541,15 +546,10 @@ class FreeRdpEngine(
     if (_sessionState.value !is RdpSessionState.Connected) return false
     val inst = instancePtr
     if (inst == 0L) return false
-    val safeW = sanitizeDimension(
-      width,
-      DeviceDisplayResolver.MIN_STREAM_WIDTH,
-      DeviceDisplayResolver.MAX_STREAM_WIDTH,
-    )
-    val safeH = sanitizeDimension(
-      height,
-      DeviceDisplayResolver.MIN_STREAM_HEIGHT,
-      DeviceDisplayResolver.MAX_STREAM_HEIGHT,
+    val (safeW, safeH) = DeviceDisplayResolver.normalizeStreamDimensions(
+      width = width,
+      height = height,
+      extendDisplay = false,
     )
     if (desktopWidth == safeW && desktopHeight == safeH) {
       activeProfile = current.copy(width = safeW, height = safeH)
@@ -1180,15 +1180,10 @@ class FreeRdpEngine(
       }
 
       val lowBandwidthMode = profile.targetBitrateMbps in 1..5
-      val safeWidth = sanitizeDimension(
-        profile.width,
-        DeviceDisplayResolver.MIN_STREAM_WIDTH,
-        DeviceDisplayResolver.MAX_STREAM_WIDTH,
-      )
-      val safeHeight = sanitizeDimension(
-        profile.height,
-        DeviceDisplayResolver.MIN_STREAM_HEIGHT,
-        DeviceDisplayResolver.MAX_STREAM_HEIGHT,
+      val (safeWidth, safeHeight) = DeviceDisplayResolver.normalizeStreamDimensions(
+        width = profile.width,
+        height = profile.height,
+        extendDisplay = false,
       )
       val desktopScale = profile.resolvedRdpScalePercent()
 

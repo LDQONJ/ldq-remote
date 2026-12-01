@@ -461,6 +461,7 @@ data class ConnectionProfile(
   val autoUnlockWindows: Boolean = false,
   val lockOnDisconnect: Boolean = false,
   val touchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,
+  val showTouchpadMouseButtons: Boolean = false,
   val naturalScroll: Boolean = true,
   val mouseSensitivity: Float = 1.0f,
 ) {

@@ -1,6 +1,7 @@
 package com.ldq.rdp.ui.components
 
 import android.os.Build
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -683,12 +684,13 @@ fun PanelQuickTileRow(
 @Composable
 fun PanelQuickTile(
   label: String,
-  glyph: MinimalGlyph,
+  glyph: MinimalGlyph = MinimalGlyph.MONITOR,
   active: Boolean = false,
   danger: Boolean = false,
   enabled: Boolean = true,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  @DrawableRes iconRes: Int? = null,
 ) {
   val baseBg = when {
     danger -> StatusDanger.copy(alpha = 0.11f)
@@ -724,7 +726,16 @@ fun PanelQuickTile(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
     ) {
-      MinimalVectorIcon(glyph = glyph, tint = fg, modifier = Modifier.size(20.dp))
+      if (iconRes != null) {
+        Icon(
+          painter = painterResource(id = iconRes),
+          contentDescription = label,
+          tint = fg,
+          modifier = Modifier.size(20.dp),
+        )
+      } else {
+        MinimalVectorIcon(glyph = glyph, tint = fg, modifier = Modifier.size(20.dp))
+      }
       Text(
         text = label,
         style = TextStyle(
