@@ -93,6 +93,7 @@ import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.DeviceWallpaperThumbnail
 import com.ldq.rdp.ui.components.MinimalChip
 import com.ldq.rdp.ui.components.MinimalGlyph
@@ -104,6 +105,7 @@ import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.WindowsOsBadge
 import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.session.RemoteSessionActivity
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -369,6 +371,13 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     }
   }
 
+  LaunchedEffect(freeP2PSyncStatus, freeP2PSyncIsError) {
+    if (!freeP2PSyncStatus.isNullOrBlank() && !freeP2PSyncIsError) {
+      delay(3500L)
+      freeP2PSyncStatus = null
+    }
+  }
+
   fun performDownloadOrInstallUpdate() {
     val info = updateInfo ?: return
     val existing = downloadedApkFile
@@ -480,7 +489,21 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     }
   }
 
-  val permissionsNeedAttention = !accessibilityEnabled || !overlayEnabled || multiControlEnabled
+  val openAccessibilitySettings = {
+    runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    Unit
+  }
+  val openAppDetailsSettings = {
+    runCatching {
+      context.startActivity(
+        Intent(
+          Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+          Uri.parse("package:${context.packageName}"),
+        )
+      )
+    }.onFailure { openAccessibilitySettings() }
+    Unit
+  }
 
   if (showSettingsScreen) {
     SettingsScreen(
@@ -505,6 +528,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       freeP2PSyncStatus = freeP2PSyncStatus,
       freeP2PSyncIsError = freeP2PSyncIsError,
       onSyncFreeP2PNodes = { performSyncFreeP2PNodes() },
+      onDismissFreeP2PSyncStatus = { freeP2PSyncStatus = null },
       onCheckUpdate = { performUpdateCheck(manual = true) },
       onDownloadOrInstallUpdate = { performDownloadOrInstallUpdate() },
       onOpenInstallPermissionSettings = {
@@ -563,6 +587,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       onBack = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
+        if (!freeP2PSyncIsError) {
+          freeP2PSyncStatus = null
+        }
       },
     )
   } else {
@@ -632,54 +659,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
               text = "更新 →",
               style = MaterialTheme.typography.labelMedium,
               color = StatusSuccess,
-              maxLines = 1,
-              softWrap = false,
-            )
-          }
-        }
-      }
-
-      if (permissionsNeedAttention) {
-        Surface(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable {
-              startSettingsWithAddDraft = false
-              showSettingsScreen = true
-            },
-          shape = RoundedCornerShape(10.dp),
-          color = StatusWarning.copy(alpha = 0.08f),
-          border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.35f)),
-        ) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 13.dp, vertical = 9.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Row(
-              modifier = Modifier.weight(1f).padding(end = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              StatusDot(color = StatusWarning)
-              Text(
-                text = if (multiControlEnabled) {
-                  "检测到三星「多重控制」冲突 · 请前往「设置」查看"
-                } else {
-                  "快捷键或悬浮小窗权限待开启 · 前往「设置」开启"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = StatusWarning,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            Text(
-              text = "设置 →",
-              style = MaterialTheme.typography.labelMedium,
-              color = StatusWarning,
               maxLines = 1,
               softWrap = false,
             )
@@ -826,9 +805,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
                   onOpenDetail = { detailProfile = profile },
-                  onConnect = {
-                    context.startActivity(RemoteSessionActivity.createIntent(context, profile.id))
-                  },
                 )
               }
             }
@@ -851,9 +827,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
                   onOpenDetail = { detailProfile = profile },
-                  onConnect = {
-                    context.startActivity(RemoteSessionActivity.createIntent(context, profile.id))
-                  },
                 )
               }
             }
@@ -933,7 +906,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         relayPoolState = repository.loadRelayPoolState()
         profiles = updated
         showPairDialog = false
-        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { "Windows 主机" }}」，现在可直接点击「进入桌面」"
+        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { "Windows 主机" }}」，点击设备卡片即可进入桌面"
         coroutineScope.launch { reloadCachedWallpapers(updated) }
         triggerProbeAndWallpaperSync(updated, forceImmediate = true)
       },
@@ -953,6 +926,10 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       resolutionPresets = resolutionPresets,
       relayPool = relayPoolState.entries,
       defaultRelayIds = relayPoolState.defaultPairIds,
+      accessibilityEnabled = accessibilityEnabled,
+      multiControlEnabled = multiControlEnabled,
+      onOpenAccessibilitySettings = openAccessibilitySettings,
+      onOpenAppDetailsSettings = openAppDetailsSettings,
       onOpenPoolSettings = {
         startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
         showSettingsScreen = true
@@ -975,6 +952,10 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       resolutionPresets = resolutionPresets,
       relayPool = relayPoolState.entries,
       defaultRelayIds = relayPoolState.defaultPairIds,
+      accessibilityEnabled = accessibilityEnabled,
+      multiControlEnabled = multiControlEnabled,
+      onOpenAccessibilitySettings = openAccessibilitySettings,
+      onOpenAppDetailsSettings = openAppDetailsSettings,
       onOpenPoolSettings = {
         startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
         showSettingsScreen = true
@@ -1209,7 +1190,6 @@ private fun ProfileCard(
   wallpaperBitmap: ImageBitmap?,
   compactThumb: Boolean,
   onOpenDetail: () -> Unit,
-  onConnect: () -> Unit,
 ) {
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
@@ -1235,8 +1215,8 @@ private fun ProfileCard(
     topEnd = 0.dp,
     bottomEnd = 0.dp,
   )
-  val thumbW = if (compactThumb) 128.dp else 156.dp
-  val cardH = if (compactThumb) 82.dp else 90.dp
+  val thumbW = if (compactThumb) 108.dp else 152.dp
+  val cardH = if (compactThumb) 78.dp else 90.dp
 
   Surface(
     modifier = Modifier
@@ -1273,7 +1253,7 @@ private fun ProfileCard(
         Column(
           modifier = Modifier
             .weight(1f)
-            .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
           verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
           Row(
@@ -1304,47 +1284,13 @@ private fun ProfileCard(
         }
       }
 
-      if (isOffline) {
-        OutlinedButton(
-          onClick = onConnect,
-          modifier = Modifier
-            .padding(end = 14.dp)
-            .height(34.dp),
-          shape = RoundedCornerShape(9.dp),
-          border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.65f)),
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-        ) {
-          Text(
-            text = "进入桌面",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Medium,
-            color = TextSecondary,
-            maxLines = 1,
-            softWrap = false,
-          )
-        }
-      } else {
-        Button(
-          onClick = onConnect,
-          modifier = Modifier
-            .padding(end = 14.dp)
-            .height(36.dp),
-          shape = RoundedCornerShape(9.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AccentWhite,
-            contentColor = AccentOnWhite,
-          ),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-        ) {
-          Text(
-            text = if (isLiveSession) "回到桌面" else "进入桌面",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
-          )
-        }
-      }
+      MinimalVectorIcon(
+        glyph = MinimalGlyph.CHEVRON_RIGHT,
+        tint = if (isOffline) TextMuted else TextSecondary,
+        modifier = Modifier
+          .padding(start = 4.dp, end = 14.dp)
+          .size(16.dp),
+      )
     }
   }
 }
@@ -1598,6 +1544,10 @@ private fun ProfileEditorDialog(
   resolutionPresets: List<DeviceDisplayResolver.ResolutionPreset>,
   relayPool: List<RelayPoolEntry>,
   defaultRelayIds: List<String>,
+  accessibilityEnabled: Boolean = true,
+  multiControlEnabled: Boolean = false,
+  onOpenAccessibilitySettings: () -> Unit = {},
+  onOpenAppDetailsSettings: () -> Unit = {},
   onOpenPoolSettings: () -> Unit,
   onDismiss: () -> Unit,
   onSave: (ConnectionProfile) -> Unit,
@@ -1675,6 +1625,13 @@ private fun ProfileEditorDialog(
   var touchInputMode by remember { mutableStateOf(initial.touchInputMode) }
   var naturalScroll by remember { mutableStateOf(initial.naturalScroll) }
   var mouseSensitivity by remember { mutableStateOf(initial.mouseSensitivity.coerceIn(0.2f, 2.5f)) }
+  var showA11yGuideInEditor by remember { mutableStateOf(false) }
+
+  LaunchedEffect(accessibilityEnabled) {
+    if (accessibilityEnabled) {
+      showA11yGuideInEditor = false
+    }
+  }
 
   val textFieldColors = minimalTextFieldColors()
 
@@ -2064,8 +2021,51 @@ private fun ProfileEditorDialog(
           title = "全键盘按键拦截",
           subtitle = "远控焦点下接管 Win / Alt+Tab 组合键",
           checked = interceptSystemKeys,
-          onCheckedChange = { interceptSystemKeys = it },
+          onCheckedChange = { enabled ->
+            interceptSystemKeys = enabled
+            if (enabled && !accessibilityEnabled) {
+              if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
+                showA11yGuideInEditor = true
+              } else {
+                onOpenAccessibilitySettings()
+              }
+            }
+          },
         )
+        if (interceptSystemKeys && (!accessibilityEnabled || multiControlEnabled)) {
+          Surface(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .let { base ->
+                if (!accessibilityEnabled) {
+                  base.clickable {
+                    if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
+                      showA11yGuideInEditor = true
+                    } else {
+                      onOpenAccessibilitySettings()
+                    }
+                  }
+                } else {
+                  base
+                }
+              },
+            shape = RoundedCornerShape(10.dp),
+            color = StatusWarning.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
+          ) {
+            Text(
+              text = if (!accessibilityEnabled) {
+                "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用全局快捷键拦截。"
+              } else {
+                "检测到三星「多重控制」已开启，需关闭多重控制后重开无障碍服务。"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = StatusWarning,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+          }
+        }
         MinimalSwitchRow(
           title = "音频重定向",
           subtitle = "远控时被控端自动静音，声音转发到本机播放",
@@ -2215,4 +2215,12 @@ private fun ProfileEditorDialog(
       }
     },
   )
+
+  if (showA11yGuideInEditor) {
+    AccessibilityPermissionGuideDialog(
+      onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+      onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+      onDismiss = { showA11yGuideInEditor = false },
+    )
+  }
 }

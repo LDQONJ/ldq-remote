@@ -7,6 +7,11 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -79,6 +84,7 @@ import com.ldq.rdp.ui.theme.SurfaceElevated
 import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -213,6 +219,7 @@ fun SettingsScreen(
   freeP2PSyncStatus: String? = null,
   freeP2PSyncIsError: Boolean = false,
   onSyncFreeP2PNodes: () -> Unit = {},
+  onDismissFreeP2PSyncStatus: () -> Unit = {},
   onCheckUpdate: () -> Unit = {},
   onDownloadOrInstallUpdate: () -> Unit = {},
   onOpenInstallPermissionSettings: () -> Unit = {},
@@ -237,6 +244,12 @@ fun SettingsScreen(
   var poolError by remember { mutableStateOf<String?>(null) }
   var pendingDeleteId by remember { mutableStateOf("") }
   var copiedFingerprint by remember { mutableStateOf(false) }
+  LaunchedEffect(copiedFingerprint) {
+    if (copiedFingerprint) {
+      delay(2500L)
+      copiedFingerprint = false
+    }
+  }
   var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
   var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
   var mirrorIsError by remember { mutableStateOf(false) }
@@ -348,24 +361,25 @@ fun SettingsScreen(
                   color = TextMuted,
                 )
               }
-              FlowRow(
+              Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
               ) {
                 OutlinedButton(
                   onClick = onSyncFreeP2PNodes,
                   enabled = !freeP2PSyncing,
-                  shape = RoundedCornerShape(8.dp),
+                  modifier = Modifier.weight(1f).height(36.dp),
+                  shape = RoundedCornerShape(9.dp),
                   border = BorderStroke(1.dp, BorderStrong),
-                  contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 ) {
                   Text(
-                    text = if (freeP2PSyncing) "同步中..." else "同步LDQ免费P2P节点",
+                    text = if (freeP2PSyncing) "同步中..." else "同步 LDQ 免费 P2P 节点",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextPrimary,
                     maxLines = 1,
-                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                   )
                 }
                 OutlinedButton(
@@ -378,9 +392,10 @@ fun SettingsScreen(
                     poolError = null
                     draftVisible = true
                   },
-                  shape = RoundedCornerShape(8.dp),
+                  modifier = Modifier.widthIn(min = 84.dp).height(36.dp),
+                  shape = RoundedCornerShape(9.dp),
                   border = BorderStroke(1.dp, BorderStrong),
-                  contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                  contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 ) {
                   Text(
                     text = "+ 添加",
@@ -391,12 +406,42 @@ fun SettingsScreen(
                   )
                 }
               }
-              if (!freeP2PSyncStatus.isNullOrBlank()) {
-                Text(
-                  text = freeP2PSyncStatus,
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (freeP2PSyncIsError) StatusDanger else StatusSuccess,
-                )
+              AnimatedVisibility(
+                visible = !freeP2PSyncStatus.isNullOrBlank(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+              ) {
+                val statusColor = if (freeP2PSyncIsError) StatusDanger else StatusSuccess
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(9.dp),
+                  color = statusColor.copy(alpha = 0.10f),
+                  border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+                ) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(horizontal = 11.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    Text(
+                      text = freeP2PSyncStatus.orEmpty(),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = statusColor,
+                      modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    )
+                    Text(
+                      text = "关闭",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = statusColor,
+                      modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onDismissFreeP2PSyncStatus() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
               }
             }
 
@@ -521,78 +566,107 @@ fun SettingsScreen(
                     border = BorderStroke(1.dp, HairlineBorder),
                   ) {
                     Column(
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                      Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                      ) {
+                        Text(
+                          text = entry.name.ifBlank { entry.addr },
+                          style = MaterialTheme.typography.titleSmall,
+                          fontWeight = FontWeight.SemiBold,
+                          color = TextPrimary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                          text = entry.addr,
+                          style = MaterialTheme.typography.bodySmall,
+                          fontFamily = FontFamily.Monospace,
+                          color = TextSecondary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
                       Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                       ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                          Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        FlowRow(
+                          modifier = Modifier.weight(1f).padding(end = 8.dp),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                          MinimalTag(
+                            text = if (entry.token.isNotBlank()) "已设密钥" else "无密钥",
+                            textColor = if (entry.token.isNotBlank()) StatusSuccess else TextMuted,
+                          )
+                          if (entry.p2pOnly) {
+                            MinimalTag(
+                              text = "仅P2P",
+                              textColor = TextSecondary,
+                            )
+                          }
+                        }
+                        Row(
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = SurfaceBase,
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            modifier = Modifier
+                              .clip(RoundedCornerShape(7.dp))
+                              .clickable {
+                                pendingDeleteId = ""
+                                editingEntryId = entry.id
+                                draftName = entry.name
+                                draftAddr = entry.addr
+                                draftToken = entry.token
+                                poolError = null
+                                draftVisible = true
+                              },
                           ) {
                             Text(
-                              text = entry.name,
-                              style = MaterialTheme.typography.titleSmall,
-                              fontWeight = FontWeight.SemiBold,
-                              color = TextPrimary,
+                              text = "编辑",
+                              style = MaterialTheme.typography.labelSmall,
+                              color = TextSecondary,
                               maxLines = 1,
-                              overflow = TextOverflow.Ellipsis,
-                              modifier = Modifier.weight(1f, fill = false),
+                              softWrap = false,
+                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             )
-                            MinimalTag(
-                              text = if (entry.token.isNotBlank()) "已设密钥" else "无密钥",
-                              textColor = if (entry.token.isNotBlank()) StatusSuccess else TextMuted,
-                            )
-                            if (entry.p2pOnly) {
-                              MinimalTag(
-                                text = "仅P2P",
-                                textColor = TextSecondary,
-                              )
-                            }
                           }
-                          Text(
-                            text = entry.addr,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                          )
-                        }
-                        TextButton(
-                          onClick = {
-                            pendingDeleteId = ""
-                            editingEntryId = entry.id
-                            draftName = entry.name
-                            draftAddr = entry.addr
-                            draftToken = entry.token
-                            poolError = null
-                            draftVisible = true
-                          },
-                          contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                          Text("编辑", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                        }
-                        TextButton(
-                          onClick = {
-                            if (!confirmingDel) {
-                              pendingDeleteId = entry.id
-                            } else {
-                              onDeletePoolEntry(entry.id)
-                              pendingDeleteId = ""
-                            }
-                          },
-                          contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                          Text(
-                            text = if (confirmingDel) "确认删除" else "删除",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = StatusDanger,
-                          )
+                          Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (confirmingDel) StatusDanger.copy(alpha = 0.12f) else SurfaceBase,
+                            border = BorderStroke(
+                              1.dp,
+                              if (confirmingDel) StatusDanger.copy(alpha = 0.45f) else HairlineBorder,
+                            ),
+                            modifier = Modifier
+                              .clip(RoundedCornerShape(7.dp))
+                              .clickable {
+                                if (!confirmingDel) {
+                                  pendingDeleteId = entry.id
+                                } else {
+                                  onDeletePoolEntry(entry.id)
+                                  pendingDeleteId = ""
+                                }
+                              },
+                          ) {
+                            Text(
+                              text = if (confirmingDel) "确认删除" else "删除",
+                              style = MaterialTheme.typography.labelSmall,
+                              color = StatusDanger,
+                              maxLines = 1,
+                              softWrap = false,
+                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                          }
                         }
                       }
                       if (confirmingDel) {
@@ -626,7 +700,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             Text(
-              text = "系统权限与快捷键",
+              text = "系统权限",
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
               color = TextPrimary,
@@ -671,12 +745,40 @@ fun SettingsScreen(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Text(
-              text = "本机安全指纹与手动配置",
-              style = MaterialTheme.typography.titleSmall,
-              fontWeight = FontWeight.SemiBold,
-              color = TextPrimary,
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "高级设置",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+              )
+              if (localFingerprint.isNotBlank()) {
+                OutlinedButton(
+                  onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("ldq-remote Fingerprint", localFingerprint))
+                    copiedFingerprint = true
+                  },
+                  modifier = Modifier.height(30.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = if (copiedFingerprint) "已复制" else "复制指纹",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (copiedFingerprint) StatusSuccess else TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+            }
             if (localFingerprint.isNotBlank()) {
               Text(
                 text = "mTLS 双向身份证书 SHA-256 指纹（扫码或配对码配对会自动交换）",
@@ -689,39 +791,13 @@ fun SettingsScreen(
                 color = SurfaceElevated,
                 border = BorderStroke(1.dp, HairlineBorder),
               ) {
-                Row(
+                Text(
+                  text = localFingerprint,
+                  style = MaterialTheme.typography.bodySmall,
+                  fontFamily = FontFamily.Monospace,
+                  color = TextPrimary,
                   modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                  Text(
-                    text = localFingerprint,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                  )
-                  OutlinedButton(
-                    onClick = {
-                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                      cm?.setPrimaryClip(ClipData.newPlainText("ldq-remote Fingerprint", localFingerprint))
-                      copiedFingerprint = true
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, BorderStrong),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                  ) {
-                    Text(
-                      text = if (copiedFingerprint) "已复制" else "复制指纹",
-                      style = MaterialTheme.typography.labelMedium,
-                      color = TextPrimary,
-                      maxLines = 1,
-                      softWrap = false,
-                    )
-                  }
-                }
+                )
               }
             }
             HorizontalDivider(color = HairlineBorder)
@@ -772,7 +848,7 @@ fun SettingsScreen(
             ) {
               Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                 Text(
-                  text = "版本与检查更新",
+                  text = "版本与更新",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                   color = TextPrimary,

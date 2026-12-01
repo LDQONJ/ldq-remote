@@ -83,4 +83,26 @@ class ProfileRepositoryMigrationTest {
     assertTrue(restored["pc-2"]!!.probed && !restored["pc-2"]!!.online)
     assertFalse(restored.containsKey("pc-pending"))
   }
+
+  @Test
+  fun freshEmptyProfileListPairsDirectlyWithoutPlaceholder() {
+    val fp = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    val paired = com.ldq.rdp.tunnel.PairHostResult(
+      hostName = "Studio-Desktop",
+      hostFingerprint = fp,
+      localFingerprint = fp,
+      serverHost = "203.0.113.20",
+      serverPort = 34880,
+      room = "room-1",
+      token = "tok-1",
+      serverToken = "srv-tok",
+      targetPort = 3389,
+      streamPort = 34882,
+    )
+    val next = ProfileRepository.mergePairedProfile(emptyList(), paired)
+    assertEquals(1, next.size)
+    assertEquals("Studio-Desktop", next[0].name)
+    assertEquals(SessionProtocol.DIRECT_STREAM, next[0].sessionProtocol)
+    assertEquals("room-1", next[0].tunnelRoom)
+  }
 }

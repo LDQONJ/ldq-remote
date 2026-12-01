@@ -88,31 +88,12 @@ class ProfileRepository(
 
   fun loadProfiles(): List<ConnectionProfile> = synchronized(profileIoLock) {
     if (!storageFile.exists()) {
-      val (nativeW, nativeH) = deviceNativeSize
-      val defaults = listOf(
-        ConnectionProfile(
-          id = DEFAULT_PLACEHOLDER_ID,
-          name = DEFAULT_PLACEHOLDER_NAME,
-          host = "",
-          port = 3389,
-          username = "Administrator",
-          width = nativeW,
-          height = nativeH,
-          scalePercent = 100,
-          codecMode = CodecMode.AVC420,
-          targetBitrateMbps = 0,
-          transportMode = TransportMode.P2P_FIRST,
-          tunnelServer = "",
-          tunnelPort = 34880,
-          tunnelRoom = "win-pc",
-        )
-      )
-      saveProfiles(defaults)
+      saveProfiles(emptyList())
       uiPrefs.edit()
         .putBoolean(KEY_MIGRATED_LEGACY_RES, true)
         .putBoolean(KEY_MIGRATED_UNIFIED_SCALE, true)
         .apply()
-      return defaults
+      return emptyList()
     }
 
     val (nativeW, nativeH) = deviceNativeSize

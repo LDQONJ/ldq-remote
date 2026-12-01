@@ -1146,3 +1146,59 @@ private fun AccessibilityGuideStepItem(
     )
   }
 }
+
+@Composable
+fun OverlayPermissionGuideDialog(
+  onOpenOverlaySettings: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = SurfaceBase,
+    titleContentColor = TextPrimary,
+    textContentColor = TextPrimary,
+    shape = RoundedCornerShape(16.dp),
+    title = {
+      Text(
+        text = "需要悬浮小窗权限",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          text = "开启悬浮小窗前，需授予「显示在其他应用上层」系统权限，以便在切回桌面或切换其他应用时继续保留远程桌面小窗。",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+        )
+        Text(
+          text = "授权完成后返回应用即可再次点击开启小窗。",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextMuted,
+        )
+      }
+    },
+    confirmButton = {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        TextButton(onClick = onDismiss) {
+          Text("暂不开启", color = TextSecondary)
+        }
+        Button(
+          onClick = onOpenOverlaySettings,
+          shape = RoundedCornerShape(9.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+        ) {
+          Text("前往系统设置开启", fontWeight = FontWeight.SemiBold)
+        }
+      }
+    },
+  )
+}

@@ -152,6 +152,7 @@ import com.ldq.rdp.rdp.resolveQuickTransportSwitch
 import com.ldq.rdp.tunnel.ExtendInvitePayload
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
+import com.ldq.rdp.ui.components.OverlayPermissionGuideDialog
 import com.ldq.rdp.ui.components.LocalTextInputFocusObserver
 import com.ldq.rdp.ui.components.MinimalChip
 import com.ldq.rdp.ui.components.MinimalCompactTextField
@@ -1156,9 +1157,15 @@ private fun RemoteSessionScreen(
   var toolbarExpanded by remember { mutableStateOf(false) }
   var showShortcutEditor by remember { mutableStateOf(false) }
   var showAccessibilityGuide by remember { mutableStateOf(false) }
+  var showOverlayPermissionGuide by remember { mutableStateOf(false) }
   LaunchedEffect(a11yEnabled) {
     if (a11yEnabled) {
       showAccessibilityGuide = false
+    }
+  }
+  LaunchedEffect(hasOverlayPermission) {
+    if (hasOverlayPermission) {
+      showOverlayPermissionGuide = false
     }
   }
   var panelPage by remember { mutableStateOf(ControlPanelPage.HOME) }
@@ -1912,8 +1919,12 @@ private fun RemoteSessionScreen(
                         label = if (hasOverlayPermission) "悬浮小窗" else "开启小窗",
                         glyph = MinimalGlyph.FLOATING_WINDOW,
                         onClick = {
-                          toolbarExpanded = false
-                          onEnterFloatingWindow()
+                          if (hasOverlayPermission) {
+                            toolbarExpanded = false
+                            onEnterFloatingWindow()
+                          } else {
+                            showOverlayPermissionGuide = true
+                          }
                         },
                         modifier = tileModifier,
                       )
@@ -2197,6 +2208,13 @@ private fun RemoteSessionScreen(
                         checked = profile.interceptSystemKeys,
                         onCheckedChange = { enabled ->
                           onApplySettings(profile.copy(interceptSystemKeys = enabled), false)
+                          if (enabled && !a11yEnabled) {
+                            if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
+                              showAccessibilityGuide = true
+                            } else {
+                              onOpenAccessibilitySettings()
+                            }
+                          }
                         },
                       )
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
@@ -2763,6 +2781,13 @@ private fun RemoteSessionScreen(
         onOpenAccessibilitySettings = onOpenAccessibilitySettings,
         onOpenAppDetailsSettings = onOpenAppDetailsSettings,
         onDismiss = { showAccessibilityGuide = false },
+      )
+    }
+
+    if (showOverlayPermissionGuide) {
+      OverlayPermissionGuideDialog(
+        onOpenOverlaySettings = onEnterFloatingWindow,
+        onDismiss = { showOverlayPermissionGuide = false },
       )
     }
   }
