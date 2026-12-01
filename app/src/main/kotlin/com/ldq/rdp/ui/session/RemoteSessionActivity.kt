@@ -85,6 +85,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeJoin
@@ -3780,87 +3781,113 @@ private fun DraggableFloatingIconButton(
   val liveOnDragEnd = rememberUpdatedState(onDragEnd)
   val liveOnClick = rememberUpdatedState(onClick)
 
-  Surface(
+  Box(
     modifier = Modifier
       .offset { placedOffset }
       .size(42.dp)
-      .registerBlockingOverlay(overlayRegistry, overlayKey)
-      .pointerInput(touchSlop, buttonId) {
-        while (currentCoroutineContext().isActive) {
-          var didDrag = false
-          var shouldTap = false
-          try {
-            awaitPointerEventScope {
-              val down = awaitFirstDown(requireUnconsumed = false)
-              down.consume()
-              val startParentX = livePlacedLeftPx.value + down.position.x
-              val startParentY = livePlacedTopPx.value + down.position.y
-              var prevParentX = startParentX
-              var prevParentY = startParentY
-              var trackedLeftPx = livePlacedLeftPx.value
-              var trackedTopPx = livePlacedTopPx.value
-              var insideOnRelease = true
-
-              while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                if (change == null) break
-                val parentX = livePlacedLeftPx.value + change.position.x
-                val parentY = livePlacedTopPx.value + change.position.y
-                if (!change.pressed) {
-                  insideOnRelease =
-                    change.position.x in -touchSlop..(size.width + touchSlop) &&
-                      change.position.y in -touchSlop..(size.height + touchSlop)
-                  change.consume()
-                  break
-                }
-                if (!didDrag && hypot((parentX - startParentX).toDouble(), (parentY - startParentY).toDouble()) > touchSlop) {
-                  didDrag = true
-                  liveOnDragStart.value()
-                }
-                if (didDrag) {
-                  val dx = parentX - prevParentX
-                  val dy = parentY - prevParentY
-                  if (dx != 0f || dy != 0f) {
-                    val b = liveBounds.value
-                    trackedLeftPx = (trackedLeftPx + dx).coerceIn(b.minX, b.maxX)
-                    trackedTopPx = (trackedTopPx + dy).coerceIn(b.minY, b.maxY)
-                    val (xf, yf) = b.pxToFraction(trackedLeftPx, trackedTopPx)
-                    liveOnDragTo.value(xf, yf)
-                  }
-                  change.consume()
-                }
-                prevParentX = parentX
-                prevParentY = parentY
-              }
-
-              shouldTap = !didDrag && insideOnRelease
-            }
-          } finally {
-            if (didDrag) {
-              liveOnDragEnd.value()
-            }
-          }
-
-          if (!didDrag && shouldTap) {
-            liveOnClick.value()
-          }
-        }
+      .drawBehind {
+        // Draw a pure circular outer halo outside the translucent rim instead of Surface shadowElevation,
+        // whose 8-sided Skia spot-shadow polygon bleeds through semi-transparent circles.
+        val buttonRadius = size.minDimension / 2f
+        val outerRadius = buttonRadius + 4.dp.toPx()
+        val rimStop = (buttonRadius / outerRadius).coerceIn(0.05f, 0.96f)
+        drawCircle(
+          brush = Brush.radialGradient(
+            colorStops = arrayOf(
+              0.0f to Color.Transparent,
+              (rimStop - 0.02f).coerceAtLeast(0f) to Color.Transparent,
+              rimStop to Color(0x36000000),
+              1.0f to Color.Transparent,
+            ),
+            center = center,
+            radius = outerRadius,
+          ),
+          radius = outerRadius,
+          center = center,
+        )
       },
-    shape = CircleShape,
-    color = containerColor,
-    border = BorderStroke(1.dp, borderColor),
-    shadowElevation = 4.dp,
   ) {
-    Box(
-      modifier = Modifier.fillMaxSize(),
-      contentAlignment = Alignment.Center,
+    Surface(
+      modifier = Modifier
+        .fillMaxSize()
+        .registerBlockingOverlay(overlayRegistry, overlayKey)
+        .pointerInput(touchSlop, buttonId) {
+          while (currentCoroutineContext().isActive) {
+            var didDrag = false
+            var shouldTap = false
+            try {
+              awaitPointerEventScope {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                val startParentX = livePlacedLeftPx.value + down.position.x
+                val startParentY = livePlacedTopPx.value + down.position.y
+                var prevParentX = startParentX
+                var prevParentY = startParentY
+                var trackedLeftPx = livePlacedLeftPx.value
+                var trackedTopPx = livePlacedTopPx.value
+                var insideOnRelease = true
+
+                while (true) {
+                  val event = awaitPointerEvent()
+                  val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                  if (change == null) break
+                  val parentX = livePlacedLeftPx.value + change.position.x
+                  val parentY = livePlacedTopPx.value + change.position.y
+                  if (!change.pressed) {
+                    insideOnRelease =
+                      change.position.x in -touchSlop..(size.width + touchSlop) &&
+                        change.position.y in -touchSlop..(size.height + touchSlop)
+                    change.consume()
+                    break
+                  }
+                  if (!didDrag && hypot((parentX - startParentX).toDouble(), (parentY - startParentY).toDouble()) > touchSlop) {
+                    didDrag = true
+                    liveOnDragStart.value()
+                  }
+                  if (didDrag) {
+                    val dx = parentX - prevParentX
+                    val dy = parentY - prevParentY
+                    if (dx != 0f || dy != 0f) {
+                      val b = liveBounds.value
+                      trackedLeftPx = (trackedLeftPx + dx).coerceIn(b.minX, b.maxX)
+                      trackedTopPx = (trackedTopPx + dy).coerceIn(b.minY, b.maxY)
+                      val (xf, yf) = b.pxToFraction(trackedLeftPx, trackedTopPx)
+                      liveOnDragTo.value(xf, yf)
+                    }
+                    change.consume()
+                  }
+                  prevParentX = parentX
+                  prevParentY = parentY
+                }
+
+                shouldTap = !didDrag && insideOnRelease
+              }
+            } finally {
+              if (didDrag) {
+                liveOnDragEnd.value()
+              }
+            }
+
+            if (!didDrag && shouldTap) {
+              liveOnClick.value()
+            }
+          }
+        },
+      shape = CircleShape,
+      color = containerColor,
+      border = BorderStroke(1.dp, borderColor),
+      shadowElevation = 0.dp,
     ) {
-      MinimalVectorIcon(
-        glyph = glyph,
-        tint = iconTint,
-        modifier = Modifier.size(21.dp),
-      )
+      Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+      ) {
+        MinimalVectorIcon(
+          glyph = glyph,
+          tint = iconTint,
+          modifier = Modifier.size(21.dp),
+        )
+      }
     }
   }
 }
