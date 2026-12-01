@@ -105,4 +105,80 @@ if [ "$MAX_ROOMS" != "8192" ] || [ "$MAX_REPLAY_CACHE" != "524288" ] || [ "$MAX_
   exit 1
 fi
 
+# 6. fetch_release_binary stdout must stay strictly clean (no log_info pollution) & run_install succeeds end-to-end
+INSTALL_DIR="$TMP_DIR/usr-local-bin"
+BIN_PATH="$INSTALL_DIR/ldq-remote-relay"
+ENTRY_PATH="$INSTALL_DIR/ldq-remote-relay-entry"
+CONFIG_DIR="$TMP_DIR/etc-relay"
+LOG_DIR="$TMP_DIR/var-log-relay"
+ENV_FILE="$CONFIG_DIR/relay.env"
+
+MOCK_PAYLOAD="$TMP_DIR/ldq-remote-relay-v0.1.0-linux-amd64"
+cat > "$MOCK_PAYLOAD" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "version" ]; then
+  printf 'LDQ Remote Service v0.1.0\n'
+  exit 0
+fi
+exit 0
+EOF
+chmod 755 "$MOCK_PAYLOAD"
+MOCK_SHA="$(calc_sha256 "$MOCK_PAYLOAD" || true)"
+
+cat > "$TMP_DIR/mock-manifest.json" <<EOF
+{
+  "relay": {
+    "version": "0.1.0",
+    "linuxAmd64": {
+      "url": "https://example.invalid/ldq-remote-relay-v0.1.0-linux-amd64",
+      "sha256": "${MOCK_SHA}"
+    }
+  }
+}
+EOF
+
+http_download() {
+  case "$1" in
+    *update-manifest.json) cp "$TMP_DIR/mock-manifest.json" "$2" ;;
+    *ldq-remote-relay-v0.1.0-linux-amd64) cp "$MOCK_PAYLOAD" "$2" ;;
+    *) return 1 ;;
+  esac
+}
+require_root() { :; }
+detect_arch() { printf 'amd64\n'; }
+detect_init_system() { printf 'systemd\n'; }
+detect_distro() { printf 'ubuntu 24.04\n'; }
+ensure_service_user() { :; }
+stop_service_if_active() { :; }
+install_service_unit() { :; }
+configure_firewall() { :; }
+configure_sysctl() { :; }
+
+fetched_path="$(fetch_release_binary amd64)"
+case "$fetched_path" in
+  *"
+"*|*"[ldq-relay]"*)
+    echo "FAIL: fetch_release_binary polluted stdout: $fetched_path" >&2
+    exit 1
+    ;;
+esac
+if [ ! -f "$fetched_path" ]; then
+  echo "FAIL: fetch_release_binary did not return an existing file path: $fetched_path" >&2
+  exit 1
+fi
+rm -rf "$(dirname "$fetched_path")"
+
+TOKEN=""
+TOKEN_SET="0"
+LISTEN_ADDR=""
+LISTEN_SET="0"
+PORT="34880"
+PORT_SET="0"
+NON_INTERACTIVE="1"
+run_install >/dev/null
+if [ ! -x "$BIN_PATH" ] || [ ! -x "$ENTRY_PATH" ] || [ ! -r "$ENV_FILE" ]; then
+  echo "FAIL: run_install failed to install binary, wrapper, or env file" >&2
+  exit 1
+fi
+
 echo "PASS: install-relay.sh P2P-only & capacity tuning tests succeeded"

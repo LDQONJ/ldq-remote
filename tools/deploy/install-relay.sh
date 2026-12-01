@@ -58,7 +58,7 @@ UDP_BUFFER_KB_SET="0"
 P2P_ONLY_SET="0"
 
 log_info() {
-  printf '[ldq-relay] %s\n' "$*"
+  printf '[ldq-relay] %s\n' "$*" >&2
 }
 
 log_warn() {
@@ -909,14 +909,14 @@ fetch_release_binary() {
     sums_url="https://github.com/${REPO_SLUG}/releases/download/${tag_name}/SHA256SUMS.txt"
 
     log_info "正在拉取指定版本校验文件: ${tag_name} ..."
-    if http_download "$(wrap_mirror_url "$sums_url" "$mirror")" "${tmp_dir}/SHA256SUMS.txt" 2>/dev/null; then
+    if http_download "$(wrap_mirror_url "$sums_url" "$mirror")" "${tmp_dir}/SHA256SUMS.txt" >/dev/null 2>&1; then
       expected_sha="$(awk -v name="$bin_name" '{f=$NF; sub(/^\*/, "", f); if (f == name) {print tolower($1); exit}}' "${tmp_dir}/SHA256SUMS.txt")"
     fi
     resolved_ver="$art_tag"
   else
     m_url="$(wrap_mirror_url "$MANIFEST_URL" "$mirror")"
     log_info "正在拉取中继发布清单: ${m_url}"
-    http_download "$m_url" "${tmp_dir}/update-manifest.json" || \
+    http_download "$m_url" "${tmp_dir}/update-manifest.json" >&2 || \
       die "下载更新清单失败。如国内网络受限，可加参数 --mirror https://ghfast.top/ 重试"
     parsed="$(parse_relay_from_manifest "${tmp_dir}/update-manifest.json" "$arch" || true)"
     [ -n "$parsed" ] || die "更新清单中未找到 linux-${arch} 的发布信息，请检查是否已发布过 Linux 中继产物，或使用 --tag / --binary 指定安装"
@@ -927,7 +927,7 @@ fetch_release_binary() {
 
   final_dl_url="$(wrap_mirror_url "$dl_url" "$mirror")"
   log_info "正在下载中继二进制 (${resolved_ver:-latest}, linux/${arch}): ${final_dl_url}"
-  http_download "$final_dl_url" "${tmp_dir}/relay.bin" || die "下载中继二进制失败: ${final_dl_url}"
+  http_download "$final_dl_url" "${tmp_dir}/relay.bin" >&2 || die "下载中继二进制失败: ${final_dl_url}"
   verify_sha256 "${tmp_dir}/relay.bin" "$expected_sha"
   chmod 755 "${tmp_dir}/relay.bin"
   trap - EXIT
@@ -1043,22 +1043,23 @@ run_install() {
   log_info "检测到系统: ${distro} | 架构: linux/${arch} | 服务管理器: ${init_sys}"
 
   downloaded_bin="$(fetch_release_binary "$arch")"
+  [ -n "$downloaded_bin" ] && [ -f "$downloaded_bin" ] || die "下载中继二进制失败：未获取到有效文件"
   dl_tmp_dir="$(dirname "$downloaded_bin")"
-
-  # 基本可执行性与架构自检
-  if ! "$downloaded_bin" version >/dev/null 2>&1; then
-    rm -rf "$dl_tmp_dir"
-    die "下载的二进制无法在当前系统运行，请确认架构匹配 (linux/${arch})"
-  fi
-
-  ensure_service_user
-  stop_service_if_active "$init_sys"
 
   mkdir -p "$INSTALL_DIR"
   cp "$downloaded_bin" "${BIN_PATH}.new"
   chmod 755 "${BIN_PATH}.new"
-  mv -f "${BIN_PATH}.new" "$BIN_PATH"
   rm -rf "$dl_tmp_dir"
+
+  # 基本可执行性与架构自检（在 INSTALL_DIR 中执行，避免 /tmp 挂载 noexec 导致误报）
+  if ! check_out="$("${BIN_PATH}.new" version 2>&1)"; then
+    rm -f "${BIN_PATH}.new"
+    die "下载的二进制无法在当前系统运行，请确认架构匹配 (linux/${arch}): ${check_out:-exec failed}"
+  fi
+
+  ensure_service_user
+  stop_service_if_active "$init_sys"
+  mv -f "${BIN_PATH}.new" "$BIN_PATH"
 
   write_env_and_wrapper
   configure_sysctl
