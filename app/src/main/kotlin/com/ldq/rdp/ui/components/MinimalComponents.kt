@@ -548,6 +548,12 @@ enum class MinimalGlyph {
   CHEVRON_RIGHT,
   CHEVRON_DOWN,
   CHEVRON_LEFT,
+  NAV_DISPLAY,
+  NAV_INPUT,
+  NAV_SECURITY,
+  NAV_NETWORK,
+  NAV_FILES,
+  NAV_MORE,
 }
 
 @Composable
@@ -566,6 +572,12 @@ fun MinimalVectorIcon(
     MinimalGlyph.FULLSCREEN -> R.drawable.ic_ctrl_fullscreen
     MinimalGlyph.REFRESH -> R.drawable.ic_ctrl_refresh
     MinimalGlyph.CONTROL_PANEL -> R.drawable.ic_ctrl_panel
+    MinimalGlyph.NAV_DISPLAY -> R.drawable.ic_nav_display
+    MinimalGlyph.NAV_INPUT -> R.drawable.ic_nav_input
+    MinimalGlyph.NAV_SECURITY -> R.drawable.ic_nav_security
+    MinimalGlyph.NAV_NETWORK -> R.drawable.ic_nav_network
+    MinimalGlyph.NAV_FILES -> R.drawable.ic_nav_files
+    MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
     MinimalGlyph.MONITOR,
     MinimalGlyph.CHEVRON_RIGHT,
     MinimalGlyph.CHEVRON_DOWN,
@@ -763,6 +775,7 @@ fun PanelNavRow(
   value: String = "",
   onClick: () -> Unit,
   expanded: Boolean? = null,
+  leadingGlyph: MinimalGlyph? = null,
   modifier: Modifier = Modifier,
 ) {
   val chevronGlyph = when (expanded) {
@@ -778,13 +791,25 @@ fun PanelNavRow(
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    Text(
-      text = title,
-      style = MaterialTheme.typography.bodyMedium,
-      color = TextPrimary,
-      maxLines = 1,
-      softWrap = false,
-    )
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (leadingGlyph != null) {
+        MinimalVectorIcon(
+          glyph = leadingGlyph,
+          tint = TextSecondary,
+          modifier = Modifier.size(16.dp),
+        )
+      }
+      Text(
+        text = title,
+        style = MaterialTheme.typography.bodyMedium,
+        color = TextPrimary,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
     Row(
       modifier = Modifier
         .weight(1f, fill = false)
@@ -873,6 +898,7 @@ fun DeviceWallpaperThumbnail(
   modifier: Modifier = Modifier,
   shape: Shape = RoundedCornerShape(10.dp),
   showBorder: Boolean = true,
+  showOnlineBadge: Boolean = true,
 ) {
   val isOffline = isProbed && !isOnline
   val matrix = androidx.compose.runtime.remember {
@@ -903,6 +929,7 @@ fun DeviceWallpaperThumbnail(
         bitmap = bitmap,
         contentDescription = null,
         contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
         colorFilter = offlineFilter,
         modifier = Modifier.matchParentSize(),
       )
@@ -944,7 +971,7 @@ fun DeviceWallpaperThumbnail(
       )
     }
 
-    if (isOnline) {
+    if (isOnline && showOnlineBadge) {
       ThumbnailStatusPill(
         text = "在线",
         dotColor = com.ldq.rdp.ui.theme.StatusSuccess,

@@ -1420,6 +1420,11 @@ void testFileTransferHudAndProtocolJson() {
   hud.openControlPanel();
   hud.setActiveTab(0);
   assert(hud.hasPanelHitLabel(L"文件传输"));
+  assert(hud.panelHitSubLabelForTest(L"文件传输").empty());
+  assert(hud.panelHitIndexForTest(L"网络与线路") >= 0);
+  assert(hud.panelHitIndexForTest(L"更多设置") > hud.panelHitIndexForTest(L"网络与线路"));
+  assert(hud.panelHitIndexForTest(L"文件传输") > hud.panelHitIndexForTest(L"网络与线路"));
+  assert(hud.panelHitIndexForTest(L"文件传输") < hud.panelHitIndexForTest(L"更多设置"));
   assert(hud.clickPanelItemForTest(L"文件传输"));
   assert(openCount == 1);
 

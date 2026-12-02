@@ -1262,23 +1262,15 @@ private fun FileTransferHeaderBar(
       }
     }
 
-    Column(modifier = Modifier.weight(1f)) {
-      Text(
-        text = "双向文件传输 · $hostName",
-        color = TextPrimary,
-        fontSize = 14.sp,
-        fontWeight = FontWeight.SemiBold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Text(
-        text = "支持全盘浏览与长按拖拽快速收发",
-        color = TextMuted,
-        fontSize = 11.sp,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-    }
+    Text(
+      text = "文件传输 · $hostName",
+      color = TextPrimary,
+      fontSize = 14.sp,
+      fontWeight = FontWeight.SemiBold,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
 
     Row(
       modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1291,12 +1283,12 @@ private fun FileTransferHeaderBar(
         onClick = onCycleConflictPolicy,
       )
       HeaderActionChip(
-        label = if (showHidden) "隐藏项: 显示" else "隐藏项: 隐藏",
+        label = if (showHidden) "隐藏文件: 显示" else "隐藏文件: 隐藏",
         highlighted = showHidden,
         onClick = onToggleShowHidden,
       )
       HeaderActionChip(
-        label = "系统选文件上传",
+        label = "通过系统文件选择",
         highlighted = false,
         onClick = onSystemPickerUpload,
       )
@@ -1588,7 +1580,8 @@ private fun FileExplorerPane(
             } else {
               breadcrumbs.forEachIndexed { idx, seg ->
                 if (idx > 0) {
-                  Text(text = " / ", color = TextMuted, fontSize = 11.sp)
+                  val sep = if (breadcrumbs[idx - 1].label == "/") " " else " / "
+                  Text(text = sep, color = TextMuted, fontSize = 11.sp)
                 }
                 val isLast = idx == breadcrumbs.lastIndex
                 Text(
@@ -2352,7 +2345,8 @@ private fun buildBreadcrumbs(path: String, pathSep: String): List<BreadcrumbSegm
       } else {
         "$acc\\$part"
       }
-      result.add(BreadcrumbSegment(label = if (idx == 0) acc else part, fullPath = acc))
+      val displayLabel = if (idx == 0 && parts.size == 1 && part.endsWith(':')) acc else part
+      result.add(BreadcrumbSegment(label = displayLabel, fullPath = acc))
     }
     return result
   }

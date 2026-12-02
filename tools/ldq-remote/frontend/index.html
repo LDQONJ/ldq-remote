@@ -360,7 +360,6 @@
         <header class="panel-header file-panel-header">
           <div class="utility-title-row file-title-block">
             <h1>文件传输</h1>
-            <span class="muted">支持双向全盘访问与拖放快传</span>
           </div>
           <div class="header-actions file-header-actions">
             <select id="filePeerSelect" class="file-toolbar-select file-peer-select" title="选择通信对端设备"></select>
@@ -391,12 +390,12 @@
                 <button id="fileLocalMkdirBtn" type="button" class="btn btn-xs btn-outline">新建</button>
                 <button id="fileLocalRenameBtn" type="button" class="btn btn-xs btn-outline" disabled>重命名</button>
                 <button id="fileLocalDeleteBtn" type="button" class="btn btn-xs btn-danger-outline" disabled>删除</button>
-                <button id="fileUploadBtn" type="button" class="btn btn-xs btn-primary" disabled>上传 ›</button>
+                <button id="fileUploadBtn" type="button" class="btn btn-xs btn-primary" disabled><span>上传</span><svg class="file-btn-svg" viewBox="0 0 1024 1024" aria-hidden="true"><path fill="currentColor" d="M47.104 453.632q0-43.008 20.992-57.856t66.048-14.848q20.48 0 64.512 0.512t93.696 0.512 96.768 0.512 74.752 0.512q38.912 1.024 61.44-6.656t22.528-35.328q0-20.48 1.536-48.64t1.536-48.64q1.024-35.84 20.48-45.568t49.152 14.848q30.72 24.576 71.68 58.368t84.992 69.12 86.016 69.632 74.752 59.904q29.696 24.576 30.208 46.592t-28.16 45.568q-29.696 24.576-70.144 56.32t-83.968 65.536-85.504 67.072-74.752 58.88q-35.84 28.672-58.88 21.504t-22.016-44.032l0-24.576 0-29.696q0-15.36-0.512-30.208t-0.512-27.136q0-25.6-15.36-32.256t-41.984-6.656q-29.696 0-77.824-0.512t-100.352-0.512-101.376-0.512-79.872-0.512q-13.312 0-27.648-2.56t-26.112-9.728-18.944-20.992-7.168-37.376q0-27.648-0.512-53.248t0.512-57.344z"></path></svg></button>
               </div>
             </div>
             <div id="fileLocalRoots" class="file-roots-strip"></div>
             <div class="file-nav-bar">
-              <button id="fileLocalUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录">↑ 上级</button>
+              <button id="fileLocalUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录"><svg class="file-btn-svg file-btn-svg-up" viewBox="0 0 1024 1024" aria-hidden="true"><path fill="currentColor" d="M575.936 895.936c-70.656 0-128-57.344-128-128L447.936 512l320 0L383.936 0.064 0 512l320 0 0 255.936c0 141.376 114.624 256 256 256l448 0 0-128L575.936 895.936 575.936 895.936zM575.936 895.936"></path></svg><span>上级</span></button>
               <div id="fileLocalBreadcrumb" class="file-breadcrumb mono-small">此电脑</div>
               <input id="fileLocalSearch" type="search" class="file-search-input" placeholder="筛选..." />
             </div>
@@ -420,7 +419,7 @@
                 <span id="fileRemoteRoleTag" class="tag tag-success">远控对端</span>
               </div>
               <div class="btn-row">
-                <button id="fileDownloadBtn" type="button" class="btn btn-xs btn-primary" disabled>‹ 下载</button>
+                <button id="fileDownloadBtn" type="button" class="btn btn-xs btn-primary" disabled><svg class="file-btn-svg" viewBox="0 0 1024 1024" aria-hidden="true"><path fill="currentColor" d="M966.656 567.296q0 43.008-20.48 58.368t-65.536 15.36l-64.512 0q-44.032 0-93.696 0.512t-96.768 0.512l-74.752 0q-38.912 0-61.952 7.68t-22.016 35.328q0 20.48-1.024 48.64t-1.024 49.664q0 35.84-19.456 45.568t-50.176-13.824q-30.72-24.576-72.704-57.856t-85.504-68.096-86.016-68.608-75.264-59.392q-30.72-24.576-31.232-46.592t28.16-45.568q28.672-24.576 68.608-56.832t82.944-66.56 84.48-68.096 74.24-60.416q35.84-28.672 58.88-22.016t23.04 43.52l0 25.6q0 14.336 0.512 29.696t1.024 30.208 0.512 26.112q1.024 25.6 16.384 32.256t41.984 6.656q29.696 0 77.824-0.512t100.352-0.512 101.376-0.512 79.872-0.512q13.312 0 27.648 2.048t26.112 9.728 19.456 21.504 7.68 36.352q0 27.648 0.512 53.248t0.512 57.344z"></path></svg><span>下载</span></button>
                 <button id="fileRemoteMkdirBtn" type="button" class="btn btn-xs btn-outline">新建</button>
                 <button id="fileRemoteRenameBtn" type="button" class="btn btn-xs btn-outline" disabled>重命名</button>
                 <button id="fileRemoteDeleteBtn" type="button" class="btn btn-xs btn-danger-outline" disabled>删除</button>
@@ -428,7 +427,7 @@
             </div>
             <div id="fileRemoteRoots" class="file-roots-strip"></div>
             <div class="file-nav-bar">
-              <button id="fileRemoteUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录">↑ 上级</button>
+              <button id="fileRemoteUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录"><svg class="file-btn-svg file-btn-svg-up" viewBox="0 0 1024 1024" aria-hidden="true"><path fill="currentColor" d="M575.936 895.936c-70.656 0-128-57.344-128-128L447.936 512l320 0L383.936 0.064 0 512l320 0 0 255.936c0 141.376 114.624 256 256 256l448 0 0-128L575.936 895.936 575.936 895.936zM575.936 895.936"></path></svg><span>上级</span></button>
               <div id="fileRemoteBreadcrumb" class="file-breadcrumb mono-small">加载中...</div>
               <input id="fileRemoteSearch" type="search" class="file-search-input" placeholder="筛选..." />
             </div>

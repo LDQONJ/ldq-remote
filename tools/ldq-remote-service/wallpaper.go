@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	wallpaperThumbWidth  = 320
-	wallpaperThumbHeight = 180
-	wallpaperMaxSrcBytes = 32 * 1024 * 1024
+	wallpaperThumbWidth    = 1280
+	wallpaperThumbHeight   = 720
+	wallpaperFallbackW     = 960
+	wallpaperFallbackH     = 540
+	wallpaperMaxSrcBytes   = 32 * 1024 * 1024
+	wallpaperMaxTargetJPEG = 170 * 1024 // Stays safely within 256 KiB even after Base64 + pairing JSON overhead
 )
 
 // WallpaperSnapshot carries a compressed 16:9 desktop wallpaper thumbnail and its short digest.
@@ -39,7 +42,8 @@ func ComputeWallpaperHash(data []byte) string {
 }
 
 // EncodeWallpaperThumbnailJPEG decodes an image stream (JPEG/PNG/GIF/BMP), center-crops it to 16:9,
-// scales smoothly to 320x180, and returns JPEG bytes along with its short hash.
+// downscales smoothly to 1280x720 (falling back to 960x540 if needed to fit wire limits), and returns
+// JPEG bytes along with its short hash.
 func EncodeWallpaperThumbnailJPEG(raw []byte) ([]byte, string, error) {
 	if len(raw) == 0 {
 		return nil, "", errors.New("empty wallpaper data")
@@ -86,65 +90,175 @@ func EncodeWallpaperThumbnailJPEG(raw []byte) ([]byte, string, error) {
 		cropY += (srcH - cropH) / 2
 	}
 
-	// Pre-convert crop region into RGBA for fast bilinear sampling.
+	// Pre-convert crop region into RGBA for fast sampling without repeated interface dispatch.
+	srcRGBA := imageToCropRGBA(img, cropX, cropY, cropW, cropH)
+
+	jpegBytes, err := encodeBoundedWallpaperJPEG(
+		func(dstW, dstH int) *image.RGBA {
+			return scaleCropRGBASmooth(srcRGBA, cropW, cropH, dstW, dstH)
+		},
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	return jpegBytes, ComputeWallpaperHash(jpegBytes), nil
+}
+
+func imageToCropRGBA(img image.Image, cropX, cropY, cropW, cropH int) *image.RGBA {
 	srcRGBA := image.NewRGBA(image.Rect(0, 0, cropW, cropH))
-	for y := 0; y < cropH; y++ {
-		for x := 0; x < cropW; x++ {
-			srcRGBA.Set(x, y, img.At(cropX+x, cropY+y))
+	switch typed := img.(type) {
+	case *image.RGBA:
+		for y := 0; y < cropH; y++ {
+			srcOff := typed.PixOffset(cropX, cropY+y)
+			dstOff := srcRGBA.PixOffset(0, y)
+			copy(srcRGBA.Pix[dstOff:dstOff+cropW*4], typed.Pix[srcOff:srcOff+cropW*4])
+		}
+	case *image.NRGBA:
+		for y := 0; y < cropH; y++ {
+			for x := 0; x < cropW; x++ {
+				so := typed.PixOffset(cropX+x, cropY+y)
+				do := srcRGBA.PixOffset(x, y)
+				srcRGBA.Pix[do] = typed.Pix[so]
+				srcRGBA.Pix[do+1] = typed.Pix[so+1]
+				srcRGBA.Pix[do+2] = typed.Pix[so+2]
+				srcRGBA.Pix[do+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < cropH; y++ {
+			for x := 0; x < cropW; x++ {
+				r, g, b, _ := img.At(cropX+x, cropY+y).RGBA()
+				do := srcRGBA.PixOffset(x, y)
+				srcRGBA.Pix[do] = uint8(r >> 8)
+				srcRGBA.Pix[do+1] = uint8(g >> 8)
+				srcRGBA.Pix[do+2] = uint8(b >> 8)
+				srcRGBA.Pix[do+3] = 255
+			}
 		}
 	}
+	return srcRGBA
+}
 
-	dst := image.NewRGBA(image.Rect(0, 0, wallpaperThumbWidth, wallpaperThumbHeight))
-	for dy := 0; dy < wallpaperThumbHeight; dy++ {
-		sy := (float64(dy)+0.5)*float64(cropH)/float64(wallpaperThumbHeight) - 0.5
+func scaleCropRGBASmooth(srcRGBA *image.RGBA, cropW, cropH, dstW, dstH int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	scaleX := float64(cropW) / float64(dstW)
+	scaleY := float64(cropH) / float64(dstH)
+	samplesX := 1
+	if scaleX > 1.5 {
+		samplesX = int(math.Ceil(scaleX))
+		if samplesX > 4 {
+			samplesX = 4
+		}
+	}
+	samplesY := 1
+	if scaleY > 1.5 {
+		samplesY = int(math.Ceil(scaleY))
+		if samplesY > 4 {
+			samplesY = 4
+		}
+	}
+	invSamples := 1.0 / float64(samplesX*samplesY)
+	p := srcRGBA.Pix
+
+	sampleBilinear := func(sx, sy float64) (float64, float64, float64) {
+		if sx < 0 {
+			sx = 0
+		}
 		if sy < 0 {
 			sy = 0
 		}
+		x0 := int(math.Floor(sx))
+		if x0 >= cropW {
+			x0 = cropW - 1
+		}
+		x1 := x0 + 1
+		if x1 >= cropW {
+			x1 = cropW - 1
+		}
 		y0 := int(math.Floor(sy))
+		if y0 >= cropH {
+			y0 = cropH - 1
+		}
 		y1 := y0 + 1
 		if y1 >= cropH {
 			y1 = cropH - 1
 		}
+		wx := sx - float64(x0)
 		wy := sy - float64(y0)
+		wx0 := 1.0 - wx
 		wy0 := 1.0 - wy
 
-		for dx := 0; dx < wallpaperThumbWidth; dx++ {
-			sx := (float64(dx)+0.5)*float64(cropW)/float64(wallpaperThumbWidth) - 0.5
-			if sx < 0 {
-				sx = 0
+		o00 := srcRGBA.PixOffset(x0, y0)
+		o10 := srcRGBA.PixOffset(x1, y0)
+		o01 := srcRGBA.PixOffset(x0, y1)
+		o11 := srcRGBA.PixOffset(x1, y1)
+
+		r := (float64(p[o00])*wx0+float64(p[o10])*wx)*wy0 + (float64(p[o01])*wx0+float64(p[o11])*wx)*wy
+		g := (float64(p[o00+1])*wx0+float64(p[o10+1])*wx)*wy0 + (float64(p[o01+1])*wx0+float64(p[o11+1])*wx)*wy
+		b := (float64(p[o00+2])*wx0+float64(p[o10+2])*wx)*wy0 + (float64(p[o01+2])*wx0+float64(p[o11+2])*wx)*wy
+		return r, g, b
+	}
+
+	for dy := 0; dy < dstH; dy++ {
+		baseY := float64(dy) * scaleY
+		for dx := 0; dx < dstW; dx++ {
+			baseX := float64(dx) * scaleX
+			var sumR, sumG, sumB float64
+			if samplesX == 1 && samplesY == 1 {
+				sumR, sumG, sumB = sampleBilinear((float64(dx)+0.5)*scaleX-0.5, (float64(dy)+0.5)*scaleY-0.5)
+			} else {
+				for syi := 0; syi < samplesY; syi++ {
+					sy := baseY + (float64(syi)+0.5)*scaleY/float64(samplesY) - 0.5
+					for sxi := 0; sxi < samplesX; sxi++ {
+						sx := baseX + (float64(sxi)+0.5)*scaleX/float64(samplesX) - 0.5
+						r, g, b := sampleBilinear(sx, sy)
+						sumR += r
+						sumG += g
+						sumB += b
+					}
+				}
+				sumR *= invSamples
+				sumG *= invSamples
+				sumB *= invSamples
 			}
-			x0 := int(math.Floor(sx))
-			x1 := x0 + 1
-			if x1 >= cropW {
-				x1 = cropW - 1
-			}
-			wx := sx - float64(x0)
-			wx0 := 1.0 - wx
-
-			o00 := srcRGBA.PixOffset(x0, y0)
-			o10 := srcRGBA.PixOffset(x1, y0)
-			o01 := srcRGBA.PixOffset(x0, y1)
-			o11 := srcRGBA.PixOffset(x1, y1)
-
-			p := srcRGBA.Pix
-			r := (float64(p[o00])*wx0+float64(p[o10])*wx)*wy0 + (float64(p[o01])*wx0+float64(p[o11])*wx)*wy
-			g := (float64(p[o00+1])*wx0+float64(p[o10+1])*wx)*wy0 + (float64(p[o01+1])*wx0+float64(p[o11+1])*wx)*wy
-			b := (float64(p[o00+2])*wx0+float64(p[o10+2])*wx)*wy0 + (float64(p[o01+2])*wx0+float64(p[o11+2])*wx)*wy
-
 			do := dst.PixOffset(dx, dy)
-			dst.Pix[do] = clampUint8(r)
-			dst.Pix[do+1] = clampUint8(g)
-			dst.Pix[do+2] = clampUint8(b)
+			dst.Pix[do] = clampUint8(sumR)
+			dst.Pix[do+1] = clampUint8(sumG)
+			dst.Pix[do+2] = clampUint8(sumB)
 			dst.Pix[do+3] = 255
 		}
 	}
+	return dst
+}
 
-	var out bytes.Buffer
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 78}); err != nil {
-		return nil, "", err
+func encodeBoundedWallpaperJPEG(renderFn func(dstW, dstH int) *image.RGBA) ([]byte, error) {
+	tiers := []struct {
+		w         int
+		h         int
+		qualities []int
+	}{
+		{w: wallpaperThumbWidth, h: wallpaperThumbHeight, qualities: []int{86, 78, 70, 62}},
+		{w: wallpaperFallbackW, h: wallpaperFallbackH, qualities: []int{82, 74, 64}},
 	}
-	jpegBytes := out.Bytes()
-	return jpegBytes, ComputeWallpaperHash(jpegBytes), nil
+
+	var bestBytes []byte
+	for _, tier := range tiers {
+		img := renderFn(tier.w, tier.h)
+		for _, q := range tier.qualities {
+			var out bytes.Buffer
+			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: q}); err != nil {
+				return nil, err
+			}
+			b := out.Bytes()
+			if len(bestBytes) == 0 || len(b) < len(bestBytes) {
+				bestBytes = b
+			}
+			if len(b) <= wallpaperMaxTargetJPEG {
+				return b, nil
+			}
+		}
+	}
+	return bestBytes, nil
 }
 
 func clampUint8(v float64) uint8 {
@@ -220,7 +334,7 @@ func EncodeSolidColorThumbnailJPEG(r, g, b uint8) ([]byte, string, error) {
 		}
 	}
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 78}); err != nil {
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 84}); err != nil {
 		return nil, "", err
 	}
 	jpegBytes := out.Bytes()

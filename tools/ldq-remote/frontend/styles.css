@@ -1980,6 +1980,30 @@ select.file-toolbar-select:focus {
 #tab-files .btn-xs {
   white-space: nowrap;
   flex-shrink: 0;
+  gap: 4px;
+}
+
+.file-btn-svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.file-btn-svg-up {
+  width: 11px;
+  height: 11px;
+}
+
+#tab-files .tag {
+  gap: 4px;
+}
+
+.file-tag-svg {
+  width: 10px;
+  height: 10px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .file-roots-strip,

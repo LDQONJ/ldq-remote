@@ -81,6 +81,9 @@ func TestEncodeWallpaperThumbnailJPEGScalesAndHashes(t *testing.T) {
 	if len(jpg2) == 0 || hash2 == "" || hash2 == hashHex {
 		t.Fatalf("unexpected bmp thumbnail result len=%d hash=%q", len(jpg2), hash2)
 	}
+	if len(jpg) > wallpaperMaxTargetJPEG || len(jpg2) > wallpaperMaxTargetJPEG {
+		t.Fatalf("wallpaper exceeds bounded target size: png=%d bmp=%d", len(jpg), len(jpg2))
+	}
 }
 
 func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {

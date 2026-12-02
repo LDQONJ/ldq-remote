@@ -351,6 +351,7 @@ internal fun ExtendControlPanelOverlay(
                   Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
                     PanelNavRow(
                       title = "显示与画质",
+                      leadingGlyph = MinimalGlyph.NAV_DISPLAY,
                       value = if (state.nativeMode) {
                         "跟随本机 · ${state.fps}fps"
                       } else {
@@ -361,12 +362,14 @@ internal fun ExtendControlPanelOverlay(
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     PanelNavRow(
                       title = "触控与指针",
+                      leadingGlyph = MinimalGlyph.NAV_INPUT,
                       value = touchSummary,
                       onClick = { page = ExtendPanelPage.INPUT },
                     )
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     PanelNavRow(
                       title = "更多设置",
+                      leadingGlyph = MinimalGlyph.NAV_MORE,
                       value = if (state.adaptiveCutout) "防遮挡已开" else "",
                       onClick = { page = ExtendPanelPage.MORE },
                     )

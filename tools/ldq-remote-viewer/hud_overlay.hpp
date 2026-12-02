@@ -106,6 +106,18 @@ class HudOverlay {
     }
     return false;
   }
+  int panelHitIndexForTest(const std::wstring& exactLabel) const {
+    for (size_t i = 0; i < panelHits_.size(); ++i) {
+      if (panelHits_[i].label == exactLabel) return static_cast<int>(i);
+    }
+    return -1;
+  }
+  std::wstring panelHitSubLabelForTest(const std::wstring& exactLabel) const {
+    for (const auto& item : panelHits_) {
+      if (item.label == exactLabel) return item.subLabel;
+    }
+    return {};
+  }
   bool clickPanelItemForTest(const std::wstring& exactLabel);
   bool clickPanelItemAtFractionForTest(const std::wstring& exactLabel, float frac);
   const std::vector<HudLine>& netHudLines() const { return netHudLines_; }
@@ -194,6 +206,7 @@ class HudOverlay {
     } style = Style::CHIP;
     int arg1 = 0;
     int arg2 = 0;
+    int iconId = 0;
     std::string str1;
     std::string str2;
     std::wstring label;

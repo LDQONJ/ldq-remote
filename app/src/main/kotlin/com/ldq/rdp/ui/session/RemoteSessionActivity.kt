@@ -1232,7 +1232,7 @@ private enum class ControlPanelPage(val title: String) {
   HOME("控制面板"),
   DISPLAY("显示与画质"),
   INPUT("键鼠与触控"),
-  SECURITY("安全与设备"),
+  SECURITY("安全与隐私"),
   NETWORK("网络与线路"),
   MORE("更多设置"),
 }
@@ -2347,39 +2347,44 @@ private fun RemoteSessionScreen(
                       border = BorderStroke(1.dp, HairlineBorder),
                     ) {
                       Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
-                        if (profile.transportMode != TransportMode.DIRECT_TCP && !extendState.enabled) {
-                          PanelNavRow(
-                            title = "文件传输",
-                            value = "全盘互传",
-                            onClick = {
-                              toolbarExpanded = false
-                              showFileTransferPage = true
-                            },
-                          )
-                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                        }
                         PanelNavRow(
                           title = "显示与画质",
+                          leadingGlyph = MinimalGlyph.NAV_DISPLAY,
                           onClick = { panelPage = ControlPanelPage.DISPLAY },
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         PanelNavRow(
                           title = "键鼠与触控",
+                          leadingGlyph = MinimalGlyph.NAV_INPUT,
                           onClick = { panelPage = ControlPanelPage.INPUT },
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         PanelNavRow(
-                          title = "安全与设备",
+                          title = "安全与隐私",
+                          leadingGlyph = MinimalGlyph.NAV_SECURITY,
                           onClick = { panelPage = ControlPanelPage.SECURITY },
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         PanelNavRow(
                           title = "网络与线路",
+                          leadingGlyph = MinimalGlyph.NAV_NETWORK,
                           onClick = { panelPage = ControlPanelPage.NETWORK },
                         )
+                        if (profile.transportMode != TransportMode.DIRECT_TCP && !extendState.enabled) {
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          PanelNavRow(
+                            title = "文件传输",
+                            leadingGlyph = MinimalGlyph.NAV_FILES,
+                            onClick = {
+                              toolbarExpanded = false
+                              showFileTransferPage = true
+                            },
+                          )
+                        }
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         PanelNavRow(
                           title = "更多设置",
+                          leadingGlyph = MinimalGlyph.NAV_MORE,
                           onClick = { panelPage = ControlPanelPage.MORE },
                         )
                       }

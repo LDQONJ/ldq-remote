@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./tools/ldq-remote/frontend/icon.png" alt="LDQ Remote Logo" width="88" />
+<img src="./docs/logo.svg" alt="LDQ Remote Logo" width="88" />
 
 # LDQ远程
 
@@ -20,7 +20,48 @@
 </p>
 -->
 
-**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，涵盖 **Windows 客户端/被控端**、**Android 客户端** 与 **Linux 中转服务端**。
+**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端/被控端**、**Android 客户端** 与 **Linux 中转服务端**。
+
+---
+
+### 快速上手
+
+1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包。
+2. **Windows 被控端**：打开LDQ远程设置界面，设置或随机生成房间密钥，添加自建中转服务器地址与密钥（或点击同步免费 P2P 节点），并勾选挂载到「本机被控」，仅局域网连接可以不用配置中转节点。保存应用使服务运行生效。
+3. **控制端（安卓/Windows）**：Windows 被控端点击「+ 添加配对设备」，在 Android 端或另一台 Windows 端选择「+ 配对电脑」，扫描二维码即可自动完成所有配置，配对码方式公网配对需要选择被控端挂载的中转节点，局域网配对无需选择中转节点。
+4. **自建中转服务端（可选）**：
+```sh
+curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh
+```
+<details>
+<summary>中转端常用命令</summary>
+
+- **查看已安装版本、密钥与运行状态**：
+  ```sh
+  sudo ldq-relay status
+  ```
+- **修改服务参数**（修改后会自动重启服务）：
+  ```sh
+  # 修改端口与密钥
+  sudo ldq-relay config --port 34880 --token "你的密钥"
+
+  # 1C1G 小内存仅启用 P2P 打洞并调整容量参数
+  sudo ldq-relay config --p2p-only --max-rooms 4096 --max-replay-cache 262144
+  ```
+- **启停服务 / 查看日志 / 在线升级 / 卸载**：
+  ```sh
+  sudo ldq-relay restart           # 支持 start / stop / restart
+  sudo ldq-relay logs              # 实时跟踪运行日志
+  sudo ldq-relay upgrade           # 从 GitHub 在线升级（保留密钥与配置，默认沿用已保存 --mirror）
+  sudo ldq-relay uninstall --purge # 卸载服务（加 --purge 连同 /etc/ldq-remote-relay 配置与日志移除）
+  ```
+- **防火墙注意**：如部署在云服务器，请在云控制台安全组放行对应 **UDP 端口（默认 `34880/udp`）**。
+- **安装时即指定参数**（适合自动化初始化）：
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --port 34880 --token "你的密钥" -y
+  ```
+
+</details>
 
 ---
 
@@ -37,10 +78,14 @@
 - **无线副屏**: 安卓设备可以作为windows的扩展副屏使用。
 - **悬浮小窗**: 安卓端可切换为小窗模式，支持屏幕边缘贴靠，双击缩放。
 - **仅观看模式**: 开启后不响应操作，仅播放远控画面。
-- ****:
+- **端口转发**: 支持双向端口转发映射。
+- **文件传输**: 支持双向文件访问与传输。
 ...
 
+---
+
 ### 安全性
+
 - **SPAKE2 零知识配对**：通过「二维码」或「配对码」完成设备配对，自动交换强随机房间密钥并下发主机配置。
 - **mTLS 双向证书指纹锁定**：主机与客户端各自持久化 TLS 身份证书，默认启用严格白名单模式，未绑定指纹的设备在 TLS 握手阶段直接拒绝。
 - **服务端隐身防护**：中转服务端支持 HMAC-SHA256 鉴权、180 秒窗口防重放缓存与连续失败 IP 静默拉黑机制，防止未授权扫描与重放攻击。
@@ -86,81 +131,6 @@ flowchart LR
   Svc <--> Streamer
   Svc <--> RDP
 ```
-
----
-
-### 下载与部署
-
-#### 1. Windows 与 Android 客户端
-
-前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包：
-
-- **Windows 端**：提供 `windows-amd64` 与 `windows-arm64` 的安装程序（`*-setup.exe`）及免安装便携包（`*-portable.zip`），同时包含被控端服务与控制端查看器。
-- **Android 端**：下载 `*-android-arm64.apk`（支持 Android 8.0 及以上 `arm64-v8a` 设备）。
-
-> 已安装的 Windows / Android 客户端可在应用「设置 → 版本与更新」中直接检查并下载官方最新单端更新；国内网络环境可在更新卡片中配置 GitHub 加速镜像前缀。
-
-#### 2. Linux 中转服务端一键部署
-
-提供一键部署脚本 [tools/deploy/install-relay.sh](./tools/deploy/install-relay.sh)，兼容主流 Linux 发行版，自动完成架构识别、SHA-256 校验、UDP 内核缓冲调优、`ufw` / `firewalld` 端口放行，并将 `ldq-relay` 管理命令写入 `PATH`。
-
-**默认完整中继部署：**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh
-```
-
-**使用 GitHub 加速镜像（国内服务器）：**
-
-```sh
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --mirror https://ghfast.top/
-```
-
-**仅作 P2P 打洞节点部署（关闭中继流量转发）：**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --p2p-only
-```
-
-<details>
-<summary>常用运维与调参命令（部署后可直接使用 ldq-relay，点击展开）</summary>
-
-安装脚本会自动将 `ldq-relay` 命令安装到 `/usr/local/bin/ldq-relay`（若不在 `PATH` 则额外创建 `/usr/bin/ldq-relay` 软链），部署后可直接在终端执行短命令，无需每次再贴 `curl`：
-
-- **查看已安装版本、密钥与运行状态**：
-  ```sh
-  sudo ldq-relay status
-  ```
-- **离线修改参数**（保留已有密钥，修改后自动重启服务）：
-  ```sh
-  # 修改端口与密钥
-  sudo ldq-relay config --port 34880 --token "你的密钥"
-
-  # 1C1G 小内存仅启用 P2P 打洞并调整容量参数
-  sudo ldq-relay config --p2p-only --max-rooms 4096 --max-replay-cache 262144
-  ```
-- **启停服务 / 查看日志 / 在线升级 / 卸载**：
-  ```sh
-  sudo ldq-relay restart           # 支持 start / stop / restart
-  sudo ldq-relay logs              # 实时跟踪运行日志
-  sudo ldq-relay upgrade           # 从 GitHub 在线升级（保留密钥与配置，默认沿用已保存 --mirror）
-  sudo ldq-relay uninstall --purge # 卸载服务（加 --purge 连同 /etc/ldq-remote-relay 配置与日志移除）
-  ```
-- **防火墙注意**：如部署在云服务器，请在云控制台安全组放行对应 **UDP 端口（默认 `34880/udp`）**。
-- **安装时即指定参数**（适合自动化初始化）：
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --port 34880 --token "你的密钥" -y
-  ```
-
-</details>
-
----
-
-### 快速上手
-
-1. **配置中转 / 打洞节点**：打开 Windows「设置 → 中转服务器列表」，添加自建中转服务器地址与密钥（或点击同步免费 P2P 节点），并勾选挂载到「本机被控」。
-2. **启动被控服务**：在 Windows 端「本机被控」点击「启动服务」（若需独立扩展屏/无显示器采集，可在设置中安装虚拟显示器驱动）。
-3. **配对设备**：点击「+ 添加配对设备」，在 Android 端或另一台 Windows 端选择「+ 配对电脑」，扫码或输入配对码即可自动完成双向指纹绑定并开始连接。
 
 ---
 

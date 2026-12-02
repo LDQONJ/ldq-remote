@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -69,8 +70,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.graphics.BitmapFactory
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import com.freerdp.freerdpcore.services.LibFreeRDP
 import com.ldq.rdp.BuildConfig
@@ -1350,8 +1354,10 @@ private fun DeviceDetailDialog(
       border = BorderStroke(1.dp, BorderStrong),
     ) {
       Column(
-        modifier = Modifier.padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+          .padding(18.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -1361,32 +1367,19 @@ private fun DeviceDetailDialog(
           Row(
             modifier = Modifier.weight(1f).padding(end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            DeviceWallpaperThumbnail(
-              bitmap = wallpaperBitmap,
-              isOnline = isOnline,
-              isProbed = isProbed,
-              modifier = Modifier.size(width = 88.dp, height = 50.dp),
+            WindowsOsBadge(online = !isOffline)
+            Text(
+              text = profile.name.ifBlank { "Windows 主机" },
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = TextPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
             )
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                WindowsOsBadge(online = !isOffline)
-                Text(
-                  text = profile.name.ifBlank { "Windows 主机" },
-                  style = MaterialTheme.typography.titleMedium,
-                  fontWeight = FontWeight.SemiBold,
-                  color = TextPrimary,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f, fill = false),
-                )
-              }
-              MinimalTag(text = statusLabel, textColor = statusColor)
-            }
+            MinimalTag(text = statusLabel, textColor = statusColor)
           }
           TextButton(
             onClick = onDismiss,
@@ -1396,29 +1389,67 @@ private fun DeviceDetailDialog(
           }
         }
 
-        Button(
+        val heroShape = RoundedCornerShape(14.dp)
+        Surface(
           onClick = onConnect,
-          modifier = Modifier.fillMaxWidth().height(46.dp),
-          shape = RoundedCornerShape(12.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AccentWhite,
-            contentColor = AccentOnWhite,
-          ),
+          modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(16f / 9f)
+            .heightIn(min = 138.dp, max = 196.dp),
+          shape = heroShape,
+          color = Color(0xFF0D1426),
+          border = BorderStroke(1.dp, if (isOffline) HairlineBorder else BorderStrong),
         ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Text(
-              text = if (isLiveSession) "回到远程桌面" else "进入桌面",
-              style = MaterialTheme.typography.titleSmall,
-              fontWeight = FontWeight.SemiBold,
+          Box(modifier = Modifier.fillMaxSize()) {
+            DeviceWallpaperThumbnail(
+              bitmap = wallpaperBitmap,
+              isOnline = isOnline,
+              isProbed = isProbed,
+              modifier = Modifier.fillMaxSize(),
+              shape = heroShape,
+              showBorder = false,
+              showOnlineBadge = false,
             )
-            MinimalVectorIcon(
-              glyph = MinimalGlyph.CHEVRON_RIGHT,
-              tint = AccentOnWhite,
-              modifier = Modifier.size(16.dp),
+            Box(
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.55f)
+                .background(
+                  Brush.verticalGradient(
+                    colors = listOf(
+                      Color.Transparent,
+                      Color.Black.copy(alpha = 0.42f),
+                      Color.Black.copy(alpha = 0.78f),
+                    ),
+                  ),
+                ),
             )
+            Row(
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text = if (isLiveSession) "回到远程桌面" else "进入桌面",
+                style = MaterialTheme.typography.titleSmall.copy(
+                  shadow = Shadow(
+                    color = Color.Black.copy(alpha = 0.6f),
+                    offset = Offset(0f, 1.5f),
+                    blurRadius = 4f,
+                  ),
+                ),
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+              )
+              MinimalVectorIcon(
+                glyph = MinimalGlyph.CHEVRON_RIGHT,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+              )
+            }
           }
         }
 

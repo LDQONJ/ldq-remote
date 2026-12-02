@@ -66,7 +66,7 @@ struct D2DContext {
   bool initialized = false;
   bool ok = false;
   int ownerRefs = 0;
-  std::array<ComPtr<ID2D1PathGeometry>, 12> svgIconCache;
+  std::array<ComPtr<ID2D1PathGeometry>, 20> svgIconCache;
 
   void clearSvgCache() {
     for (auto& g : svgIconCache) {
@@ -417,6 +417,12 @@ enum HeroIconId {
   kIconReconnect = 6,
   kIconKey = 7,
   kIconControlPanel = 8,
+  kIconNavDisplay = 9,
+  kIconNavInput = 10,
+  kIconNavSecurity = 11,
+  kIconNavNetwork = 12,
+  kIconNavFiles = 13,
+  kIconNavMore = 14,
 };
 
 bool parseSvgNumber(const char*& p, float& out) {
@@ -666,6 +672,30 @@ ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
     case kIconControlPanel:
       outOptScale = 1.08f;
       if (!cached) cached = buildCachedSvgGeometry(kSvgPathsControlPanel);
+      return cached.Get();
+    case kIconNavDisplay:
+      outOptScale = 0.92f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavDisplay);
+      return cached.Get();
+    case kIconNavInput:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavInput);
+      return cached.Get();
+    case kIconNavSecurity:
+      outOptScale = 0.94f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavSecurity);
+      return cached.Get();
+    case kIconNavNetwork:
+      outOptScale = 0.96f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavNetwork);
+      return cached.Get();
+    case kIconNavFiles:
+      outOptScale = 0.96f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavFiles);
+      return cached.Get();
+    case kIconNavMore:
+      outOptScale = 1.02f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavMore);
       return cached.Get();
     default:
       return nullptr;
@@ -1649,7 +1679,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       cy = innerY + scalePx(12, dpi);
     }
 
-    // Category Navigation Rows Card (Clean single-line titles synced with Android: 文件传输 / 显示与画质 / 安全与隐私 / 网络与线路 / 更多设置)
+    // Category Navigation Rows Card (显示与画质 / 安全与隐私 / 网络与线路 / [文件传输] / 更多设置)
     {
       int cardStart = cy;
       int cardPadX = scalePx(12, dpi);
@@ -1657,35 +1687,33 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       int navH = scalePx(44, dpi);
       int rowIdx = 0;
 
-      if (cfg_.transportMode != "DIRECT_TCP") {
-        HitItem ftRow{};
-        ftRow.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
-        ftRow.action = HitItem::Action::OPEN_FILE_TRANSFER;
-        ftRow.style = HitItem::Style::NAV_ROW;
-        ftRow.label = L"文件传输";
-        ftRow.subLabel = L"双向全盘 · 可拖入画面";
-        panelHits_.push_back(ftRow);
-        innerY += navH;
-        ++rowIdx;
-      }
-
-      struct NavSpec { const wchar_t* label; int page; };
-      NavSpec navs[4] = {
-          {L"显示与画质", 1},
-          {L"安全与隐私", 2},
-          {L"网络与线路", 3},
-          {L"更多设置", 4},
+      struct NavSpec {
+        const wchar_t* label;
+        HitItem::Action action;
+        int page;
+        int iconId;
       };
-      for (int i = 0; i < 4; ++i) {
+      std::vector<NavSpec> navs;
+      navs.reserve(5);
+      navs.push_back({L"显示与画质", HitItem::Action::NAV_PAGE, 1, kIconNavDisplay});
+      navs.push_back({L"安全与隐私", HitItem::Action::NAV_PAGE, 2, kIconNavSecurity});
+      navs.push_back({L"网络与线路", HitItem::Action::NAV_PAGE, 3, kIconNavNetwork});
+      if (cfg_.transportMode != "DIRECT_TCP") {
+        navs.push_back({L"文件传输", HitItem::Action::OPEN_FILE_TRANSFER, 0, kIconNavFiles});
+      }
+      navs.push_back({L"更多设置", HitItem::Action::NAV_PAGE, 4, kIconNavMore});
+
+      for (const auto& spec : navs) {
         if (rowIdx > 0) {
           panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
         }
         HitItem row{};
         row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
-        row.action = HitItem::Action::NAV_PAGE;
+        row.action = spec.action;
         row.style = HitItem::Style::NAV_ROW;
-        row.arg1 = navs[i].page;
-        row.label = navs[i].label;
+        row.arg1 = spec.page;
+        row.iconId = spec.iconId;
+        row.label = spec.label;
         panelHits_.push_back(row);
         innerY += navH;
         ++rowIdx;
@@ -2700,9 +2728,19 @@ void HudOverlay::renderPanel(int winX, int winY) {
         drawChevron(rt, chevCx, chevCy, static_cast<float>(scalePx(10, dpi)), item.selected, kTextMuted);
 
         float valRight = chevCx - static_cast<float>(scalePx(10, dpi));
-        float titleRight = rc.left + (rc.right - rc.left) * 0.42f;
+        float titleLeft = rc.left + static_cast<float>(scalePx(2, dpi));
+        if (item.iconId != kIconNone) {
+          float iconSz = static_cast<float>(scalePx(15, dpi));
+          float iconCx = titleLeft + iconSz * 0.5f;
+          float iconCy = (rc.top + rc.bottom) * 0.5f;
+          drawHeroIcon(rt, item.iconId, iconCx, iconCy, iconSz, hover ? kTextPrimary : kTextSecondary);
+          titleLeft += iconSz + static_cast<float>(scalePx(8, dpi));
+        }
+        float titleRight = item.subLabel.empty()
+                               ? valRight
+                               : (rc.left + (rc.right - rc.left) * 0.42f);
         drawTextD2D(rt, item.label,
-                    D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top, titleRight, rc.bottom),
+                    D2D1::RectF(titleLeft, rc.top, titleRight, rc.bottom),
                     fBody.Get(), kTextPrimary);
         if (!item.subLabel.empty()) {
           drawTextD2D(rt, item.subLabel,
