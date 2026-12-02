@@ -1,6 +1,7 @@
 package com.ldq.rdp.ui.session
 
 import com.ldq.rdp.input.TouchpadMouseButtonRouter
+import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import kotlin.math.hypot
@@ -426,6 +427,23 @@ class PointerCapturePromptPolicyTest {
         isAnyButtonDragging = false,
         lastBounds = imeShrunkBounds,
         currentBounds = imeShrunkBounds,
+      ),
+    )
+  }
+
+  @Test
+  fun liveStreamResolutionMismatchDetectsDriftedStreamEvenWhenProfileTargetsUnchanged() {
+    val driftedSession = RdpSessionState.Connected(width = 1920, height = 1200, label = "串流 HEVC")
+    assertTrue(hasLiveStreamResolutionMismatch(driftedSession, targetWidth = 2560, targetHeight = 1600))
+    assertFalse(hasLiveStreamResolutionMismatch(driftedSession, targetWidth = 1920, targetHeight = 1200))
+    assertFalse(hasLiveStreamResolutionMismatch(RdpSessionState.Idle, targetWidth = 2560, targetHeight = 1600))
+    assertFalse(hasLiveStreamResolutionMismatch(RdpSessionState.Disconnected(), targetWidth = 2560, targetHeight = 1600))
+    assertFalse(hasLiveStreamResolutionMismatch(RdpSessionState.Connecting(hostLabel = "test"), targetWidth = 2560, targetHeight = 1600))
+    assertFalse(
+      hasLiveStreamResolutionMismatch(
+        RdpSessionState.Connected(width = 0, height = 0, label = "串流"),
+        targetWidth = 2560,
+        targetHeight = 1600,
       ),
     )
   }

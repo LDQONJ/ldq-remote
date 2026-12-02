@@ -77,6 +77,7 @@ class VirtualDisplayManager {
   bool is_privacy_active() const { return privacy_active_; }
   bool is_extend_active() const { return extend_active_; }
   bool is_primary_active() const;
+  bool query_active_mode_size(uint32_t& out_w, uint32_t& out_h) const;
   const std::wstring& gdi_device() const { return vdd_gdi_device_; }
   const std::wstring& active_gdi_device() const { return is_active() ? vdd_gdi_device_ : fallback_gdi_device_; }
 

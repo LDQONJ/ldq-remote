@@ -1438,7 +1438,66 @@ bool VirtualDisplayManager::is_primary_active() const {
   return dm.dmPosition.x == 0 && dm.dmPosition.y == 0 && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0;
 }
 
+bool VirtualDisplayManager::query_active_mode_size(uint32_t& out_w, uint32_t& out_h) const {
+  out_w = 0;
+  out_h = 0;
+  const std::wstring& dev = active_gdi_device();
+  if (dev.empty()) return false;
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (!::EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+    return false;
+  }
+  out_w = static_cast<uint32_t>(dm.dmPelsWidth);
+  out_h = static_cast<uint32_t>(dm.dmPelsHeight);
+  return out_w > 0 && out_h > 0;
+}
+
 namespace {
+
+bool persist_active_ccd_mode_to_db(
+    const std::wstring& vdd_gdi,
+    uint32_t expected_w,
+    uint32_t expected_h) {
+  if (vdd_gdi.empty() || !VirtualDisplayManager::is_default_desktop_active()) {
+    return false;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty()) {
+    return false;
+  }
+  bool matched_vdd = false;
+  for (const auto& p : paths) {
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (_wcsicmp(gdi.c_str(), vdd_gdi.c_str()) != 0) continue;
+    if (p.sourceInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        p.sourceInfo.modeInfoIdx >= modes.size()) {
+      return false;
+    }
+    const auto& sm = modes[p.sourceInfo.modeInfoIdx];
+    if (sm.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+        sm.sourceMode.width != expected_w ||
+        sm.sourceMode.height != expected_h) {
+      return false;
+    }
+    matched_vdd = true;
+    break;
+  }
+  if (!matched_vdd) {
+    return false;
+  }
+  LONG rc = ::SetDisplayConfig(
+      static_cast<UINT32>(paths.size()),
+      paths.data(),
+      static_cast<UINT32>(modes.size()),
+      modes.data(),
+      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION | SDC_SAVE_TO_DATABASE);
+  std::printf("[vdd] persist active CCD mode (%ux%u dev=%ls) rc=%ld\n",
+              expected_w, expected_h, vdd_gdi.c_str(), rc);
+  std::fflush(stdout);
+  return rc == ERROR_SUCCESS;
+}
 
 bool make_vdd_primary_atomic(const std::wstring& vdd_gdi, const DEVMODEW& target_dm) {
   std::vector<DISPLAYCONFIG_PATH_INFO> active_paths;
@@ -2084,6 +2143,12 @@ bool VirtualDisplayManager::set_virtual_monitor_mode(
     out_rect.top = final_dm.dmPosition.y;
     out_rect.width = static_cast<int>(final_dm.dmPelsWidth);
     out_rect.height = static_cast<int>(final_dm.dmPelsHeight);
+    if ((mode_diff || pos_diff) &&
+        final_dm.dmPelsWidth == desired_dm.dmPelsWidth &&
+        final_dm.dmPelsHeight == desired_dm.dmPelsHeight) {
+      // Sync the newly applied mode into Windows' CCD database so desktop transitions never snap back to a previous custom mode.
+      (void)persist_active_ccd_mode_to_db(vdd_gdi_device_, final_dm.dmPelsWidth, final_dm.dmPelsHeight);
+    }
     return out_rect.width > 0 && out_rect.height > 0;
   }
   return false;

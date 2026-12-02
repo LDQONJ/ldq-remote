@@ -1076,9 +1076,15 @@ class RemoteSessionActivity : ComponentActivity() {
       runCatching { profileRepository.upsertProfile(updated) }
         .onFailure { err -> Log.w("RemoteSessionActivity", "persist profile failed: ${err.message}") }
     }
+    val streamResolutionMismatch = hasLiveStreamResolutionMismatch(
+      sessionState = curSession,
+      targetWidth = updated.width,
+      targetHeight = updated.height,
+    )
     val streamParamsChanged =
       updated.width != prevProfile.width ||
         updated.height != prevProfile.height ||
+        streamResolutionMismatch ||
         updated.streamFps != prevProfile.streamFps ||
         updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
         updated.streamScalePercent != prevProfile.streamScalePercent ||
@@ -2084,7 +2090,16 @@ private fun RemoteSessionScreen(
         tunnelToken = profile.tunnelToken,
       )
       val hasCredsIfRdp = sessionSaveBlocker == null
+      val liveResolutionMismatch =
+        pendingProtocol == SessionProtocol.DIRECT_STREAM &&
+          pendingVirtualDisplay &&
+          hasLiveStreamResolutionMismatch(
+            sessionState = sessionState,
+            targetWidth = pendingWidth,
+            targetHeight = pendingHeight,
+          )
       val hasPendingChanges = needReconnect ||
+        liveResolutionMismatch ||
         pendingAutoSwitchRelay != profile.autoSwitchRelay ||
         pendingFps != profile.streamFps ||
         pendingBitrateMbps != profile.targetBitrateMbps ||
@@ -2399,9 +2414,14 @@ private fun RemoteSessionScreen(
                       border = BorderStroke(1.dp, HairlineBorder),
                     ) {
                       Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
+                        val connectedRes = (sessionState as? RdpSessionState.Connected)?.takeIf { liveResolutionMismatch }
                         PanelNavRow(
                           title = "分辨率",
-                          value = "${pendingWidth}×$pendingHeight",
+                          value = if (connectedRes != null) {
+                            "${pendingWidth}×$pendingHeight (当前 ${connectedRes.width}×${connectedRes.height})"
+                          } else {
+                            "${pendingWidth}×$pendingHeight"
+                          },
                           expanded = expandResPicker,
                           onClick = {
                             expandResPicker = !expandResPicker
@@ -3585,6 +3605,18 @@ internal fun shouldShowReleasedPointerPrompt(
     !pointerCaptured &&
     !toolbarExpanded &&
     !softKeyboardActive
+
+internal fun hasLiveStreamResolutionMismatch(
+  sessionState: RdpSessionState,
+  targetWidth: Int,
+  targetHeight: Int,
+): Boolean {
+  val connected = sessionState as? RdpSessionState.Connected ?: return false
+  if (connected.width <= 0 || connected.height <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+    return false
+  }
+  return connected.width != targetWidth || connected.height != targetHeight
+}
 
 internal fun resolveControlPanelStatusSubtitle(
   modeHint: String,

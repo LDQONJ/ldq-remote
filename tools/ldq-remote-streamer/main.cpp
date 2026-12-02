@@ -340,8 +340,11 @@ struct SessionShared {
   std::mutex send_mu;
   SOCKET sock = INVALID_SOCKET;
   ClipboardSyncSession* clipboard_sync = nullptr;
+  uint32_t capture_w = 0;
+  uint32_t capture_h = 0;
   uint32_t stream_w = 1920;
   uint32_t stream_h = 1080;
+  std::atomic<bool> vdd_active{false};
   DesktopRect desktop_rect{};
   std::mutex caret_mu;
   std::condition_variable caret_cv;
@@ -684,6 +687,62 @@ void normalize_requested_stream_dimensions(
   out_h = nh;
 }
 
+bool has_effective_resolution_drift(
+    uint32_t want_w,
+    uint32_t want_h,
+    uint32_t actual_cap_w,
+    uint32_t actual_cap_h,
+    uint32_t actual_stream_w,
+    uint32_t actual_stream_h,
+    uint32_t active_display_w,
+    uint32_t active_display_h) {
+  if (want_w == 0 || want_h == 0) return false;
+  if (active_display_w > 0 && active_display_h > 0 &&
+      (active_display_w != want_w || active_display_h != want_h)) {
+    return true;
+  }
+  if (actual_cap_w > 0 && actual_cap_h > 0 &&
+      (actual_cap_w != want_w || actual_cap_h != want_h)) {
+    return true;
+  }
+  if (actual_stream_w > 0 && actual_stream_h > 0 &&
+      (actual_stream_w != want_w || actual_stream_h != want_h)) {
+    return true;
+  }
+  return false;
+}
+
+bool should_reinit_on_video_config_msg(
+    const StreamConfig& cur,
+    uint32_t nw,
+    uint32_t nh,
+    uint32_t nfps,
+    bool nhevc,
+    bool nvdd,
+    bool nextend,
+    uint8_t nplace,
+    bool npriv,
+    bool vdd_active,
+    uint32_t cap_w,
+    uint32_t cap_h,
+    uint32_t stream_w,
+    uint32_t stream_h,
+    bool explicit_non_audio_scale_reapply) {
+  if (nw != cur.width || nh != cur.height || nfps != cur.fps ||
+      nhevc != cur.prefer_hevc || nvdd != cur.use_vdd ||
+      nextend != cur.extend_display ||
+      (nextend && nplace != cur.extend_placement) ||
+      npriv != cur.privacy_screen) {
+    return true;
+  }
+  if (!has_effective_resolution_drift(nw, nh, cap_w, cap_h, stream_w, stream_h, 0, 0)) {
+    return false;
+  }
+  // If VDD is active or user explicitly re-applied Display settings without tweaking bitrate/scale/audio,
+  // allow forcing reinit to recover from Windows topology/mode drift back to target dimensions.
+  return (nvdd && vdd_active) || explicit_non_audio_scale_reapply;
+}
+
 void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len) {
   if (len < 7) return;
   uint16_t w = read_u16be(payload + 0);
@@ -718,18 +777,16 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
   bool nlock = !nextend && ((flags & CFG_FLAG_LOCK_ON_DISCONNECT) != 0);
   bool nblock_input = !nextend && ((flags & CFG_FLAG_BLOCK_HOST_INPUT) != 0);
 
-  bool need_reinit = (nw != s.cfg.width ||
-                      nh != s.cfg.height ||
-                      nfps != s.cfg.fps ||
-                      nhevc != s.cfg.prefer_hevc ||
-                      nvdd != s.cfg.use_vdd ||
-                      nextend != s.cfg.extend_display ||
-                      (nextend && nplace != s.cfg.extend_placement) ||
-                      npriv != s.cfg.privacy_screen);
   bool need_bitrate = (nbps != s.cfg.bitrate_bps);
   bool need_audio = (naudio != s.cfg.redirect_audio);
   bool need_scale = (nscale != s.cfg.stream_scale_percent);
   bool need_input_block = (nblock_input != s.cfg.block_host_input);
+  const bool explicit_non_audio_scale_reapply =
+      (!need_bitrate && !need_audio && !need_scale && !need_input_block);
+  bool need_reinit = should_reinit_on_video_config_msg(
+      s.cfg, nw, nh, nfps, nhevc, nvdd, nextend, nplace, npriv,
+      s.vdd_active.load(), s.capture_w, s.capture_h, s.stream_w, s.stream_h,
+      explicit_non_audio_scale_reapply);
   s.cfg.width = nw;
   s.cfg.height = nh;
   s.cfg.fps = nfps;
@@ -1061,6 +1118,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       dpi_pending_apply = false;
     }
   }
+  shared.vdd_active.store(vdd_mgr.is_active());
   shared.unlock_settle_ms.store(topology_just_switched ? 750U : 150U);
 
   if (is_socket_closed_nonblock(client_sock) || g_shutdown_requested.load()) {
@@ -1101,6 +1159,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
 
   {
     std::lock_guard<std::mutex> lk(shared.mu);
+    shared.capture_w = capturer.capture_width();
+    shared.capture_h = capturer.capture_height();
     shared.stream_w = capturer.stream_width();
     shared.stream_h = capturer.stream_height();
     shared.desktop_rect = capturer.desktop_rect();
@@ -1188,8 +1248,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       bound_capture_gen = capturer.capture_generation();
       configure_streamer_power_and_priority(encoder.is_hardware());
       active_cfg = cfg;
+      shared.vdd_active.store(vdd_mgr.is_active());
       {
         std::lock_guard<std::mutex> lk(shared.mu);
+        shared.capture_w = capturer.capture_width();
+        shared.capture_h = capturer.capture_height();
         shared.stream_w = capturer.stream_width();
         shared.stream_h = capturer.stream_height();
         shared.desktop_rect = capturer.desktop_rect();
@@ -1285,12 +1348,22 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       auto t_reinit_start = std::chrono::steady_clock::now();
       vdd_pending_fails = 0;
       vdd_heal_attempts = 0;
+      uint32_t cur_vdd_w = 0, cur_vdd_h = 0;
+      (void)vdd_mgr.query_active_mode_size(cur_vdd_w, cur_vdd_h);
+      const bool active_res_drifted = has_effective_resolution_drift(
+          next_cfg.width, next_cfg.height,
+          capturer.capture_width(), capturer.capture_height(),
+          capturer.stream_width(), capturer.stream_height(),
+          cur_vdd_w, cur_vdd_h);
       bool vdd_changed = (next_cfg.use_vdd != active_cfg.use_vdd) ||
                          (next_cfg.extend_display != active_cfg.extend_display) ||
                          (next_cfg.extend_display && next_cfg.extend_placement != active_cfg.extend_placement) ||
                          (next_cfg.privacy_screen != active_cfg.privacy_screen) ||
                          ((vdd_mgr.is_active() || vdd_mgr.is_fallback_active()) &&
-                          (next_cfg.width != active_cfg.width || next_cfg.height != active_cfg.height || next_cfg.fps != active_cfg.fps)) ||
+                          (next_cfg.width != active_cfg.width ||
+                           next_cfg.height != active_cfg.height ||
+                           next_cfg.fps != active_cfg.fps ||
+                           active_res_drifted)) ||
                          (next_cfg.use_vdd && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
       bool cap_ok = false;
       if (vdd_changed) {
@@ -1461,18 +1534,30 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
               (now_vdd - last_vdd_heal_at >= heal_backoff)) {
             size_t ap = 0, av = 0;
             VirtualDisplayManager::query_active_display_counts(ap, av);
+            uint32_t cur_vdd_w = 0, cur_vdd_h = 0;
+            (void)vdd_mgr.query_active_mode_size(cur_vdd_w, cur_vdd_h);
             bool privacy_broken = active_cfg.privacy_screen && ap > 0;
             bool primary_broken = !active_cfg.extend_display && !vdd_mgr.is_primary_active();
             bool extend_broken = active_cfg.extend_display && !vdd_mgr.is_extend_active();
-            if (privacy_broken || primary_broken || extend_broken) {
+            bool res_broken = has_effective_resolution_drift(
+                active_cfg.width, active_cfg.height,
+                capturer.capture_width(), capturer.capture_height(),
+                capturer.stream_width(), capturer.stream_height(),
+                cur_vdd_w, cur_vdd_h);
+            if (privacy_broken || primary_broken || extend_broken || res_broken) {
               ++vdd_drift_streak;
               if (vdd_drift_streak >= 2) {
                 vdd_drift_streak = 0;
                 if (shared.stop.load() || g_shutdown_requested.load()) break;
                 ++vdd_heal_attempts;
                 last_vdd_heal_at = std::chrono::steady_clock::now();
-                std::fprintf(stderr, "[vdd] topology drift detected (phys=%zu primary=%d extend=%d attempt=%d), re-applying virtual display\n",
-                             ap, primary_broken ? 0 : 1, extend_broken ? 0 : 1, vdd_heal_attempts);
+                std::fprintf(stderr,
+                             "[vdd] topology/resolution drift detected (phys=%zu primary=%d extend=%d res=%d cur=%ux%u want=%ux%u attempt=%d), re-applying virtual display\n",
+                             ap, primary_broken ? 0 : 1, extend_broken ? 0 : 1, res_broken ? 1 : 0,
+                             cur_vdd_w > 0 ? cur_vdd_w : capturer.capture_width(),
+                             cur_vdd_h > 0 ? cur_vdd_h : capturer.capture_height(),
+                             active_cfg.width, active_cfg.height,
+                             vdd_heal_attempts);
                 capturer.release_capture_resources();
                 DesktopRect vrect{};
                 std::wstring next_gdi;
@@ -1501,6 +1586,26 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
               }
             } else {
               vdd_drift_streak = 0;
+            }
+          }
+          if (vdd_heal_attempts > 0 &&
+              vdd_drift_streak == 0 &&
+              (now_vdd - last_vdd_heal_at >= std::chrono::seconds(10))) {
+            size_t hp = 0, hv = 0;
+            VirtualDisplayManager::query_active_display_counts(hp, hv);
+            uint32_t hw = 0, hh = 0;
+            (void)vdd_mgr.query_active_mode_size(hw, hh);
+            const bool healthy =
+                !(active_cfg.privacy_screen && hp > 0) &&
+                !(!active_cfg.extend_display && !vdd_mgr.is_primary_active()) &&
+                !(active_cfg.extend_display && !vdd_mgr.is_extend_active()) &&
+                !has_effective_resolution_drift(
+                    active_cfg.width, active_cfg.height,
+                    capturer.capture_width(), capturer.capture_height(),
+                    capturer.stream_width(), capturer.stream_height(),
+                    hw, hh);
+            if (healthy) {
+              vdd_heal_attempts = 0;
             }
           }
           if (dpi_pending_apply && active_cfg.stream_scale_percent > 0 && !shared.stop.load()) {
@@ -2086,6 +2191,36 @@ int main(int argc, char** argv) {
       if (rc == 0 && (nw != 2560 || nh != 2400)) {
         std::fprintf(stderr, "[stream-dim-test] FAILED 2560x2800: got %ux%u\n", nw, nh);
         rc = 1;
+      }
+      if (rc == 0) {
+        ldq::StreamConfig base_cfg{};
+        base_cfg.width = 2560;
+        base_cfg.height = 1600;
+        base_cfg.fps = 30;
+        base_cfg.prefer_hevc = true;
+        base_cfg.use_vdd = true;
+        base_cfg.privacy_screen = true;
+        ldq::StreamConfig phys_cfg = base_cfg;
+        phys_cfg.use_vdd = false;
+        phys_cfg.privacy_screen = false;
+        // Same target 2560x1600 when capture/stream drifted to 1920x1200 must trigger reinit.
+        if (!ldq::should_reinit_on_video_config_msg(
+                base_cfg, 2560, 1600, 30, true, true, false, 0, true,
+                true, 1920, 1200, 1920, 1200, false) ||
+            !ldq::should_reinit_on_video_config_msg(
+                base_cfg, 2560, 1600, 30, true, true, false, 0, true,
+                false, 1920, 1200, 1920, 1200, true) ||
+            // Bitrate-only tweak on physical monitor without VDD must NOT reinit unnecessarily.
+            ldq::should_reinit_on_video_config_msg(
+                phys_cfg, 2560, 1600, 30, true, false, false, 0, false,
+                false, 2560, 1440, 2560, 1440, false) ||
+            // Healthy matching 2560x1600 must NOT trigger redundant reinit.
+            ldq::should_reinit_on_video_config_msg(
+                base_cfg, 2560, 1600, 30, true, true, false, 0, true,
+                true, 2560, 1600, 2560, 1600, true)) {
+          std::fprintf(stderr, "[stream-dim-test] FAILED should_reinit_on_video_config_msg drift checks\n");
+          rc = 1;
+        }
       }
     }
     ::CoUninitialize();
