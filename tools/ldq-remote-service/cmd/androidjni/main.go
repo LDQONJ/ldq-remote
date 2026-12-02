@@ -47,9 +47,10 @@ type jniStartRequest struct {
 	PunchTimeoutMs        int    `json:"punchTimeoutMs"`
 	DialTimeoutMs         int    `json:"dialTimeoutMs,omitempty"`
 	MaxTotalTimeoutMs     int    `json:"maxTotalTimeoutMs,omitempty"`
-	SkipUnreachableRelays bool   `json:"skipUnreachableRelays,omitempty"`
-	IdentityDir           string `json:"identityDir"`
-	PeerFingerprint       string `json:"peerFingerprint"`
+	SkipUnreachableRelays bool                     `json:"skipUnreachableRelays,omitempty"`
+	IdentityDir           string                   `json:"identityDir"`
+	PeerFingerprint       string                   `json:"peerFingerprint"`
+	PortForwards          []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
 type jniStartResponse struct {
@@ -373,6 +374,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		SkipUnreachableRelays:  req.SkipUnreachableRelays,
 		IdentityDir:            req.IdentityDir,
 		PeerFingerprint:        req.PeerFingerprint,
+		PortForwardRules:       req.PortForwards,
 	})
 	if err != nil {
 		return toJSONCString(env, jniStartResponse{Ok: false, Error: err.Error()})
@@ -441,6 +443,38 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson(env *C.JNIEnv,
 		preset = "off"
 	}
 	return toJSONCString(env, jniDebugNetemResponse{Ok: true, Preset: preset})
+}
+
+type jniPortForwardsResponse struct {
+	Ok                 bool                           `json:"ok"`
+	Statuses           []tunnel.PortForwardRuleStatus `json:"statuses,omitempty"`
+	ReverseUnsupported bool                           `json:"reverseUnsupported,omitempty"`
+	Error              string                         `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jrules C.jstring) C.jstring {
+	rulesJSON := fromJString(env, jrules)
+	v, ok := sessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, jniPortForwardsResponse{Ok: false, Error: "tunnel stopped"})
+	}
+	var rules []tunnel.PortForwardRule
+	if strings.TrimSpace(rulesJSON) != "" {
+		if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+			return toJSONCString(env, jniPortForwardsResponse{Ok: false, Error: "端口转发规则解析失败: " + err.Error()})
+		}
+	}
+	sess := v.(*tunnel.ClientSession)
+	statuses, err := sess.SetPortForwardRules(rules)
+	if err != nil {
+		return toJSONCString(env, jniPortForwardsResponse{Ok: false, Statuses: statuses, Error: err.Error()})
+	}
+	return toJSONCString(env, jniPortForwardsResponse{
+		Ok:                 true,
+		Statuses:           statuses,
+		ReverseUnsupported: sess.Status().ReverseForwardUnsupported,
+	})
 }
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop

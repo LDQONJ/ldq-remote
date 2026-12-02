@@ -2,6 +2,7 @@ package com.ldq.rdp.rdp
 
 import android.graphics.Bitmap
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.PortForwardStatus
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.tunnel.RouteQualitySnapshot
 import com.ldq.rdp.tunnel.TunnelStatusSnapshot
@@ -33,6 +34,8 @@ data class ConnectionStats(
   val routeCandidatesSummary: String = "",
   val routeCandidates: List<RouteQualitySnapshot> = emptyList(),
   val relayDisabled: Boolean = false,
+  val portForwardStatuses: List<PortForwardStatus> = emptyList(),
+  val reverseForwardUnsupported: Boolean = false,
 ) {
   fun isRelayActive(profile: ConnectionProfile): Boolean =
     activeTunnelMode.equals("relay", ignoreCase = true) ||
@@ -90,6 +93,8 @@ data class ConnectionStats(
       routeCandidatesSummary = candSummary.ifBlank { routeCandidatesSummary },
       routeCandidates = if (sortedReachable.isNotEmpty()) sortedReachable else routeCandidates,
       relayDisabled = com.ldq.rdp.tunnel.TunnelClientManager.isSessionRelayDisabled(status),
+      portForwardStatuses = status.portForwardStatuses,
+      reverseForwardUnsupported = status.reverseForwardUnsupported,
     )
   }
 }

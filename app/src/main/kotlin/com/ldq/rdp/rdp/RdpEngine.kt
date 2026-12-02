@@ -118,6 +118,11 @@ interface RdpEngine {
 
   fun setAutoSwitchRelay(enabled: Boolean) = Unit
 
+  fun setPortForwards(
+    rules: List<com.ldq.rdp.model.PortForwardRule>,
+    onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit = {},
+  ) = Unit
+
   fun currentTunnelStatus(): com.ldq.rdp.tunnel.TunnelStatusSnapshot? = null
 
   fun setDebugNetem(spec: String) = Unit

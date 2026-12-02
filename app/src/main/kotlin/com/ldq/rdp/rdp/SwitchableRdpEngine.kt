@@ -289,6 +289,13 @@ class SwitchableRdpEngine(
     currentEngine().setAutoSwitchRelay(enabled)
   }
 
+  override fun setPortForwards(
+    rules: List<com.ldq.rdp.model.PortForwardRule>,
+    onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,
+  ) {
+    currentEngine().setPortForwards(rules, onResult)
+  }
+
   override fun currentTunnelStatus(): com.ldq.rdp.tunnel.TunnelStatusSnapshot? = currentEngine().currentTunnelStatus()
 
   override fun setDebugNetem(spec: String) {

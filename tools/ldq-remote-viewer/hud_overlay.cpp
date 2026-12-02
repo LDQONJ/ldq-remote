@@ -2025,6 +2025,184 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, inY}, scalePx(10, dpi), true});
       cy = inY + scalePx(12, dpi);
     }
+
+    // --- TCP Port Forwarding (Collapsible bottom section of 网络与线路) ---
+    {
+      int cardStart = cy;
+      int cardPadX = scalePx(10, dpi);
+      int inY = cy + scalePx(6, dpi);
+      int navH = scalePx(38, dpi);
+
+      size_t outerCardIdx = panelCards_.size();
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, inY}, scalePx(10, dpi), true});
+
+      int totalRules = static_cast<int>(cfg_.portForwards.size());
+      int enabledRules = 0;
+      int activeRules = 0;
+      for (const auto& r : cfg_.portForwards) {
+        if (r.enabled) ++enabledRules;
+      }
+      for (const auto& st : telemetry_.portForwardStatuses) {
+        if (st.active) ++activeRules;
+      }
+      wchar_t pfSub[64];
+      if (expandPortForward_) {
+        swprintf_s(pfSub, L"已配置 %d 条 · 收起", totalRules);
+      } else if (totalRules == 0) {
+        wcscpy_s(pfSub, L"未配置 · 点击展开");
+      } else {
+        swprintf_s(pfSub, L"运行 %d/%d 条 · 点击展开", activeRules, enabledRules);
+      }
+
+      HitItem nav{};
+      nav.rc = {pad + cardPadX, inY, panelW_ - pad - cardPadX, inY + navH};
+      nav.action = HitItem::Action::TOGGLE_PORT_FORWARD_SECTION;
+      nav.style = HitItem::Style::NAV_ROW;
+      nav.label = L"TCP 端口映射";
+      nav.subLabel = pfSub;
+      nav.selected = expandPortForward_;
+      panelHits_.push_back(nav);
+      inY += navH;
+
+      if (expandPortForward_) {
+        panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, inY + scalePx(2, dpi)});
+        inY += scalePx(10, dpi);
+        if (cfg_.transportMode == "DIRECT_TCP") {
+          panelTexts_.push_back({
+              {pad + cardPadX, inY, panelW_ - pad - cardPadX, inY + scalePx(36, dpi)},
+              L"直连 TCP 模式未使用加密隧道，暂不支持双向端口映射。",
+              2, 2, false, false, true, true});
+          inY += scalePx(36, dpi);
+        } else {
+          int addW = scalePx(84, dpi);
+          int addH = scalePx(26, dpi);
+          panelTexts_.push_back({
+              {pad + cardPadX, inY, panelW_ - pad - cardPadX - addW - scalePx(8, dpi), inY + addH},
+              L"仅绑定 127.0.0.1，修改实时热生效",
+              2, 2, false, false, true, false});
+          HitItem addBtn{};
+          addBtn.rc = {panelW_ - pad - cardPadX - addW, inY, panelW_ - pad - cardPadX, inY + addH};
+          addBtn.action = HitItem::Action::ADD_PORT_FORWARD_RULE;
+          addBtn.style = HitItem::Style::ACTION_CHIP;
+          addBtn.label = L"+ 新增规则";
+          panelHits_.push_back(addBtn);
+          inY += addH + scalePx(8, dpi);
+
+          if (telemetry_.reverseForwardUnsupported) {
+            panelTexts_.push_back({
+                {pad + cardPadX, inY, panelW_ - pad - cardPadX, inY + scalePx(34, dpi)},
+                L"提示：被控端版本较旧，暂不支持反向端口映射（正向仍可用）。",
+                2, 4, false, false, true, true});
+            inY += scalePx(36, dpi);
+          }
+
+          if (cfg_.portForwards.empty()) {
+            panelTexts_.push_back({
+                {pad + cardPadX, inY, panelW_ - pad - cardPadX, inY + scalePx(34, dpi)},
+                L"暂无映射规则，点击右上角「+ 新增规则」添加正向或反向端口映射。",
+                2, 2, false, false, true, true});
+            inY += scalePx(34, dpi);
+          } else {
+            for (size_t ri = 0; ri < cfg_.portForwards.size(); ++ri) {
+              const auto& r = cfg_.portForwards[ri];
+              const PortForwardStatus* stPtr = nullptr;
+              for (const auto& st : telemetry_.portForwardStatuses) {
+                if (st.ruleId == r.id) {
+                  stPtr = &st;
+                  break;
+                }
+              }
+              bool isRev = (r.direction == "reverse");
+              std::wstring dirTag = isRev ? L"[反向] " : L"[正向] ";
+              std::wstring rTitle = dirTag + (!r.name.empty() ? utf8ToWide(r.name) : (L"规则 " + std::to_wstring(ri + 1)));
+              std::string rHost = r.remoteHost.empty() ? "127.0.0.1" : r.remoteHost;
+              std::string lHost = r.localHost.empty() ? "127.0.0.1" : r.localHost;
+              char subBuf[192];
+              if (isRev) {
+                std::snprintf(subBuf, sizeof(subBuf), "被控端 127.0.0.1:%d -> 控制端 %s:%d",
+                              r.remotePort, lHost.c_str(), r.localPort);
+              } else {
+                std::snprintf(subBuf, sizeof(subBuf), "控制端 127.0.0.1:%d -> 被控端 %s:%d",
+                              r.localPort, rHost.c_str(), r.remotePort);
+              }
+
+              int ruleStart = inY;
+              int rPadX = scalePx(8, dpi);
+              int rLeft = pad + cardPadX;
+              int rRight = panelW_ - pad - cardPadX;
+              inY += scalePx(4, dpi);
+
+              int swH = scalePx(42, dpi);
+              HitItem sw{};
+              sw.rc = {rLeft + rPadX, inY, rRight - rPadX, inY + swH};
+              sw.action = HitItem::Action::TOGGLE_PORT_FORWARD_RULE;
+              sw.style = HitItem::Style::SWITCH_ROW;
+              sw.str1 = r.id;
+              sw.label = rTitle;
+              sw.subLabel = utf8ToWide(subBuf);
+              sw.selected = r.enabled;
+              panelHits_.push_back(sw);
+              inY += swH + scalePx(2, dpi);
+
+              int actH = scalePx(24, dpi);
+              int chipW = scalePx(44, dpi);
+              int chipGap = scalePx(6, dpi);
+              int rightBtnsW = chipW * 2 + chipGap;
+
+              std::wstring stText;
+              int stColor = 2;
+              if (!r.enabled) {
+                stText = L"已停用";
+                stColor = 2;
+              } else if (stPtr && !stPtr->error.empty()) {
+                stText = utf8ToWide(stPtr->error);
+                stColor = 5;
+              } else if (stPtr && stPtr->active) {
+                std::string txStr = hud_fmt::formatBytesTotal(stPtr->bytesTx);
+                std::string rxStr = hud_fmt::formatBytesTotal(stPtr->bytesRx);
+                char stBuf[160];
+                std::snprintf(stBuf, sizeof(stBuf), "运行中 · %d连接 · ↑%s ↓%s",
+                              stPtr->activeConns, txStr.c_str(), rxStr.c_str());
+                stText = utf8ToWide(stBuf);
+                stColor = 3;
+              } else {
+                stText = L"正在同步映射...";
+                stColor = 4;
+              }
+
+              panelTexts_.push_back({
+                  {rLeft + rPadX, inY, rRight - rPadX - rightBtnsW - scalePx(6, dpi), inY + actH},
+                  stText, 2, stColor, false, false, true, false});
+
+              HitItem editBtn{};
+              editBtn.rc = {rRight - rPadX - rightBtnsW, inY, rRight - rPadX - chipW - chipGap, inY + actH};
+              editBtn.action = HitItem::Action::EDIT_PORT_FORWARD_RULE;
+              editBtn.style = HitItem::Style::ACTION_CHIP;
+              editBtn.str1 = r.id;
+              editBtn.label = L"编辑";
+              panelHits_.push_back(editBtn);
+
+              HitItem delBtn{};
+              delBtn.rc = {rRight - rPadX - chipW, inY, rRight - rPadX, inY + actH};
+              delBtn.action = HitItem::Action::DELETE_PORT_FORWARD_RULE;
+              delBtn.style = HitItem::Style::ACTION_CHIP;
+              delBtn.str1 = r.id;
+              delBtn.label = L"删除";
+              panelHits_.push_back(delBtn);
+
+              inY += actH + scalePx(8, dpi);
+              panelCards_.push_back({{rLeft, ruleStart, rRight, inY}, scalePx(8, dpi), false, PanelCard::Tone::DEFAULT, true, false});
+              if (ri + 1 < cfg_.portForwards.size()) {
+                inY += scalePx(6, dpi);
+              }
+            }
+          }
+        }
+      }
+      inY += scalePx(8, dpi);
+      panelCards_[outerCardIdx].rc.bottom = inY;
+      cy = inY + scalePx(12, dpi);
+    }
   } else {
     // --- PAGE 4: 更多设置 (Synced with Android: 左上角状态监控 + 音频重定向) ---
     int cardStart = cy;
@@ -2909,6 +3087,64 @@ void HudOverlay::handlePanelClick(POINT pt) {
       reposition();
       syncVisibility();
       return;
+    case HitItem::Action::TOGGLE_PORT_FORWARD_SECTION:
+      expandPortForward_ = !expandPortForward_;
+      hoverPanelIdx_ = -1;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::ADD_PORT_FORWARD_RULE:
+      openPortForwardRuleDialog(nullptr);
+      return;
+    case HitItem::Action::EDIT_PORT_FORWARD_RULE:
+      for (const auto& r : cfg_.portForwards) {
+        if (r.id == item.str1) {
+          PortForwardRule copy = r;
+          openPortForwardRuleDialog(&copy);
+          return;
+        }
+      }
+      return;
+    case HitItem::Action::TOGGLE_PORT_FORWARD_RULE: {
+      auto nextRules = cfg_.portForwards;
+      bool changed = false;
+      for (auto& r : nextRules) {
+        if (r.id == item.str1) {
+          r.enabled = !r.enabled;
+          changed = true;
+          break;
+        }
+      }
+      if (changed) {
+        std::string errMsg;
+        if (!validatePortForwardRules(nextRules, errMsg)) {
+          modalDialogOpen_ = true;
+          HWND msgParent = panelHwnd_ ? panelHwnd_ : ownerHwnd_;
+          MessageBoxW(msgParent, utf8ToWide(errMsg).c_str(), L"无法启用端口映射", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+          modalDialogOpen_ = false;
+          return;
+        }
+        cfg_.portForwards = normalizePortForwardRules(std::move(nextRules));
+        if (callbacks_.onApplyPortForwards) callbacks_.onApplyPortForwards(cfg_.portForwards);
+        rebuildLayouts(currentDpi());
+        reposition();
+      }
+      return;
+    }
+    case HitItem::Action::DELETE_PORT_FORWARD_RULE: {
+      auto nextRules = cfg_.portForwards;
+      size_t oldN = nextRules.size();
+      nextRules.erase(
+          std::remove_if(nextRules.begin(), nextRules.end(), [&](const PortForwardRule& r) { return r.id == item.str1; }),
+          nextRules.end());
+      if (nextRules.size() != oldN) {
+        cfg_.portForwards = normalizePortForwardRules(std::move(nextRules));
+        if (callbacks_.onApplyPortForwards) callbacks_.onApplyPortForwards(cfg_.portForwards);
+        rebuildLayouts(currentDpi());
+        reposition();
+      }
+      return;
+    }
     default:
       return;
   }
@@ -3091,7 +3327,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       break;
     case WM_ACTIVATE:
-      if (LOWORD(wp) == WA_INACTIVE && self && self->panelOpen_) {
+      if (LOWORD(wp) == WA_INACTIVE && self && self->panelOpen_ && !self->modalDialogOpen_) {
         self->closePanel();
       }
       return 0;
@@ -3099,6 +3335,341 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return DefWindowProcW(hwnd, msg, wp, lp);
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+namespace {
+
+struct PortForwardDlgState {
+  bool done = false;
+  bool accepted = false;
+  bool isEdit = false;
+  std::string ruleId;
+  bool ruleEnabled = true;
+  std::vector<PortForwardRule> existingRules;
+  PortForwardRule result;
+  HWND edName = nullptr;
+  HWND cbDir = nullptr;
+  HWND edLocalPort = nullptr;
+  HWND edRemotePort = nullptr;
+  HWND edHost = nullptr;
+  HFONT font = nullptr;
+  std::function<void(std::vector<PortForwardRule>)> onPreviewValidate;
+};
+
+constexpr int kIdPfDirCombo = 301;
+constexpr int kIdPfNameEdit = 302;
+constexpr int kIdPfLocalPortEdit = 303;
+constexpr int kIdPfRemotePortEdit = 304;
+constexpr int kIdPfHostEdit = 305;
+
+std::string trimCopy(std::string s) {
+  auto isWs = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (!s.empty() && isWs(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+  while (!s.empty() && isWs(static_cast<unsigned char>(s.back()))) s.pop_back();
+  return s;
+}
+
+std::string readControlUtf8(HWND hwnd) {
+  if (!hwnd) return {};
+  int len = GetWindowTextLengthW(hwnd);
+  if (len <= 0) return {};
+  std::wstring buf(static_cast<size_t>(len + 1), L'\0');
+  GetWindowTextW(hwnd, &buf[0], len + 1);
+  buf.resize(static_cast<size_t>(len));
+  return trimCopy(wideToUtf8(buf));
+}
+
+LRESULT CALLBACK pfDialogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<PortForwardDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      st = static_cast<PortForwardDlgState*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+      return TRUE;
+    }
+    case WM_COMMAND: {
+      int id = LOWORD(wp);
+      if (id == IDOK && st) {
+        std::string name = readControlUtf8(st->edName);
+        int dirIdx = static_cast<int>(SendMessageW(st->cbDir, CB_GETCURSEL, 0, 0));
+        bool isRev = (dirIdx == 1);
+        std::string lpStr = readControlUtf8(st->edLocalPort);
+        std::string rpStr = readControlUtf8(st->edRemotePort);
+        std::string targetHost = readControlUtf8(st->edHost);
+        if (targetHost.empty()) targetHost = "127.0.0.1";
+
+        int localP = lpStr.empty() ? 0 : std::atoi(lpStr.c_str());
+        int remoteP = rpStr.empty() ? 0 : std::atoi(rpStr.c_str());
+        if (localP < 1 || localP > 65535 || remoteP < 1 || remoteP > 65535) {
+          MessageBoxW(hwnd, L"请填写 1 ~ 65535 之间的有效端口号。", L"端口映射参数无效", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+          return 0;
+        }
+
+        PortForwardRule rule{};
+        rule.id = st->ruleId;
+        if (rule.id.empty()) {
+          char idBuf[48];
+          std::snprintf(idBuf, sizeof(idBuf), "pf-%llu-%zu", static_cast<unsigned long long>(GetTickCount64()), st->existingRules.size() + 1);
+          rule.id = idBuf;
+        }
+        rule.name = name;
+        rule.direction = isRev ? "reverse" : "forward";
+        rule.enabled = st->isEdit ? st->ruleEnabled : true;
+        rule.localPort = localP;
+        rule.remotePort = remoteP;
+        if (isRev) {
+          rule.localHost = targetHost;
+          rule.remoteHost = "127.0.0.1";
+        } else {
+          rule.remoteHost = targetHost;
+          rule.localHost = "127.0.0.1";
+        }
+
+        std::vector<PortForwardRule> cand = st->existingRules;
+        bool updated = false;
+        if (st->isEdit) {
+          for (auto& ex : cand) {
+            if (ex.id == rule.id) {
+              ex = rule;
+              updated = true;
+              break;
+            }
+          }
+        }
+        if (!updated) {
+          cand.push_back(rule);
+        }
+        std::string errMsg;
+        if (!validatePortForwardRules(cand, errMsg)) {
+          MessageBoxW(hwnd, utf8ToWide(errMsg).c_str(), L"端口映射参数无效", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+          return 0;
+        }
+        st->result = rule;
+        st->accepted = true;
+        st->done = true;
+        return 0;
+      }
+      if (id == IDCANCEL && st) {
+        st->accepted = false;
+        st->done = true;
+        return 0;
+      }
+      break;
+    }
+    case WM_CLOSE:
+      if (st) {
+        st->accepted = false;
+        st->done = true;
+      }
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
+  if (!hInst_) return false;
+  int dpi = currentDpi();
+  auto sc = [&](int px) { return scalePx(px, dpi); };
+
+  const wchar_t* kCls = L"LdqPortForwardRuleDialog";
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  if (!GetClassInfoExW(hInst_, kCls, &wc)) {
+    wc.lpfnWndProc = pfDialogWndProc;
+    wc.hInstance = hInst_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kCls;
+    RegisterClassExW(&wc);
+  }
+
+  PortForwardDlgState st{};
+  st.isEdit = (existing != nullptr);
+  st.existingRules = cfg_.portForwards;
+  if (existing) {
+    st.ruleId = existing->id;
+    st.ruleEnabled = existing->enabled;
+  }
+
+  int dlgW = sc(420);
+  int dlgH = sc(332);
+  RECT parentRc{};
+  if (ownerHwnd_ && GetWindowRect(ownerHwnd_, &parentRc)) {
+    // centered later
+  } else {
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &parentRc, 0);
+  }
+  int dlgX = parentRc.left + ((parentRc.right - parentRc.left) - dlgW) / 2;
+  int dlgY = parentRc.top + ((parentRc.bottom - parentRc.top) - dlgH) / 2;
+
+  modalDialogOpen_ = true;
+  if (ownerHwnd_) EnableWindow(ownerHwnd_, FALSE);
+  if (panelHwnd_) EnableWindow(panelHwnd_, FALSE);
+
+  HWND dlg = CreateWindowExW(
+      WS_EX_DLGMODALFRAME | (topmostApplied_ ? WS_EX_TOPMOST : 0),
+      kCls,
+      existing ? L"编辑 TCP 端口映射规则" : L"新增 TCP 端口映射规则",
+      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+      dlgX, dlgY, dlgW, dlgH,
+      ownerHwnd_ ? ownerHwnd_ : panelHwnd_,
+      nullptr, hInst_, &st);
+  if (!dlg) {
+    if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
+    if (ownerHwnd_) EnableWindow(ownerHwnd_, TRUE);
+    modalDialogOpen_ = false;
+    return false;
+  }
+
+  st.font = CreateFontW(
+      -sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+  auto applyFont = [&](HWND h) {
+    if (h && st.font) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st.font), TRUE);
+  };
+
+  int padX = sc(18);
+  int lblW = sc(112);
+  int valX = padX + lblW + sc(8);
+  int valW = dlgW - sc(16) - valX - padX;
+  int y = sc(16);
+  int rowH = sc(26);
+  int rowGap = sc(12);
+
+  HWND lbDir = CreateWindowExW(0, L"STATIC", L"映射方向:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                               padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  st.cbDir = CreateWindowExW(0, L"COMBOBOX", L"",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                             valX, y, valW, sc(120), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfDirCombo)), hInst_, nullptr);
+  SendMessageW(st.cbDir, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"正向（控制端本地 -> 访问被控端）"));
+  SendMessageW(st.cbDir, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"反向（被控端本地 -> 访问控制端）"));
+  SendMessageW(st.cbDir, CB_SETCURSEL, (existing && existing->direction == "reverse") ? 1 : 0, 0);
+  applyFont(lbDir);
+  applyFont(st.cbDir);
+  y += rowH + rowGap;
+
+  HWND lbName = CreateWindowExW(0, L"STATIC", L"规则名称:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  st.edName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", existing ? utf8ToWide(existing->name).c_str() : L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                              valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfNameEdit)), hInst_, nullptr);
+  applyFont(lbName);
+  applyFont(st.edName);
+  y += rowH + rowGap;
+
+  HWND lbLocalP = CreateWindowExW(0, L"STATIC", L"控制端端口:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                  padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  std::wstring lpVal = (existing && existing->localPort > 0) ? std::to_wstring(existing->localPort) : L"";
+  st.edLocalPort = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", lpVal.c_str(),
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                   valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfLocalPortEdit)), hInst_, nullptr);
+  applyFont(lbLocalP);
+  applyFont(st.edLocalPort);
+  y += rowH + rowGap;
+
+  HWND lbRemoteP = CreateWindowExW(0, L"STATIC", L"被控端端口:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                   padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  std::wstring rpVal = (existing && existing->remotePort > 0) ? std::to_wstring(existing->remotePort) : L"";
+  st.edRemotePort = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", rpVal.c_str(),
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                    valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfRemotePortEdit)), hInst_, nullptr);
+  applyFont(lbRemoteP);
+  applyFont(st.edRemotePort);
+  y += rowH + rowGap;
+
+  HWND lbHost = CreateWindowExW(0, L"STATIC", L"目标地址:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  std::wstring defHost = L"127.0.0.1";
+  if (existing) {
+    const std::string& h = (existing->direction == "reverse") ? existing->localHost : existing->remoteHost;
+    if (!h.empty()) defHost = utf8ToWide(h);
+  }
+  st.edHost = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", defHost.c_str(),
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                              valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfHostEdit)), hInst_, nullptr);
+  applyFont(lbHost);
+  applyFont(st.edHost);
+  y += rowH + sc(10);
+
+  HWND lbHint = CreateWindowExW(
+      0, L"STATIC",
+      L"正向：控制端监听 127.0.0.1:控制端端口 -> 转发至被控端 目标地址:被控端端口\n"
+      L"反向：被控端监听 127.0.0.1:被控端端口 -> 转发至控制端 目标地址:控制端端口",
+      WS_CHILD | WS_VISIBLE,
+      padX, y, dlgW - sc(16) - padX * 2, sc(38), dlg, nullptr, hInst_, nullptr);
+  applyFont(lbHint);
+  y += sc(44);
+
+  int btnW = sc(84);
+  int btnH = sc(28);
+  int btnY = y;
+  int okX = dlgW - sc(16) - padX - btnW;
+  int cancelX = okX - sc(10) - btnW;
+
+  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   cancelX, btnY, btnW, btnH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst_, nullptr);
+  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"保存规则", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                               okX, btnY, btnW, btnH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst_, nullptr);
+  applyFont(btnCancel);
+  applyFont(btnOk);
+
+  SetFocus(st.edLocalPort);
+
+  MSG msg{};
+  while (!st.done) {
+    BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+    if (gm <= 0) break;
+    if (IsDialogMessageW(dlg, &msg)) continue;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  if (st.font) {
+    DeleteObject(st.font);
+    st.font = nullptr;
+  }
+  DestroyWindow(dlg);
+  if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
+  if (ownerHwnd_) {
+    EnableWindow(ownerHwnd_, TRUE);
+    SetForegroundWindow(ownerHwnd_);
+  }
+  if (panelHwnd_ && panelOpen_) {
+    SetForegroundWindow(panelHwnd_);
+  }
+  modalDialogOpen_ = false;
+
+  if (st.accepted) {
+    auto nextRules = cfg_.portForwards;
+    bool updated = false;
+    if (existing) {
+      for (auto& ex : nextRules) {
+        if (ex.id == st.result.id) {
+          ex = st.result;
+          updated = true;
+          break;
+        }
+      }
+    }
+    if (!updated) {
+      nextRules.push_back(st.result);
+    }
+    cfg_.portForwards = normalizePortForwardRules(std::move(nextRules));
+    if (callbacks_.onApplyPortForwards) {
+      callbacks_.onApplyPortForwards(cfg_.portForwards);
+    }
+    rebuildLayouts(currentDpi());
+    reposition();
+    return true;
+  }
+  return false;
 }
 
 void HudOverlay::renderWaitModal(int winX, int winY) {

@@ -208,6 +208,81 @@ fun normalizeRelayPoolEntries(entries: List<RelayPoolEntry>): List<RelayPoolEntr
   return out
 }
 
+enum class PortForwardDirection(val wireName: String, val label: String) {
+  FORWARD("forward", "正向"),
+  REVERSE("reverse", "反向");
+
+  companion object {
+    fun fromWire(raw: String?): PortForwardDirection =
+      if (raw.equals("reverse", ignoreCase = true)) REVERSE else FORWARD
+  }
+}
+
+data class PortForwardRule(
+  val id: String = "",
+  val name: String = "",
+  val direction: PortForwardDirection = PortForwardDirection.FORWARD,
+  val enabled: Boolean = true,
+  val localPort: Int = 0,
+  val remotePort: Int = 0,
+  val remoteHost: String = "127.0.0.1",
+  val localHost: String = "127.0.0.1",
+)
+
+data class PortForwardStatus(
+  val ruleId: String = "",
+  val direction: PortForwardDirection = PortForwardDirection.FORWARD,
+  val enabled: Boolean = false,
+  val active: Boolean = false,
+  val localPort: Int = 0,
+  val remotePort: Int = 0,
+  val activeConns: Int = 0,
+  val bytesTx: Long = 0L,
+  val bytesRx: Long = 0L,
+  val error: String = "",
+)
+
+val HOST_RESERVED_REVERSE_PORTS: Set<Int> = setOf(3389, 34880, 34881, 34890)
+
+fun normalizePortForwardRules(rules: List<PortForwardRule>): List<PortForwardRule> {
+  if (rules.isEmpty()) return emptyList()
+  val seenIds = linkedSetOf<String>()
+  return rules.mapIndexed { idx, r ->
+    val baseId = r.id.trim().takeIf { it.isNotEmpty() && seenIds.add(it) }
+      ?: "pf-${idx + 1}-${UUID.randomUUID().toString().take(8)}".also { seenIds.add(it) }
+    r.copy(
+      id = baseId,
+      name = r.name.trim(),
+      remoteHost = r.remoteHost.trim().ifBlank { "127.0.0.1" },
+      localHost = r.localHost.trim().ifBlank { "127.0.0.1" },
+    )
+  }
+}
+
+fun validatePortForwardRules(rules: List<PortForwardRule>): String? {
+  val usedFwdLocalPorts = hashSetOf<Int>()
+  val usedRevRemotePorts = hashSetOf<Int>()
+  for (rule in rules) {
+    if (rule.localPort !in 1..65535 || rule.remotePort !in 1..65535) {
+      return "端口号必须在 1 到 65535 之间"
+    }
+    if (!rule.enabled) continue
+    if (rule.direction == PortForwardDirection.REVERSE) {
+      if (rule.remotePort in HOST_RESERVED_REVERSE_PORTS) {
+        return "被控端端口与内置远控服务端口（3389/34880/34881/34890）冲突"
+      }
+      if (!usedRevRemotePorts.add(rule.remotePort)) {
+        return "启用中的反向映射被控端端口不能重复（:${rule.remotePort}）"
+      }
+    } else {
+      if (!usedFwdLocalPorts.add(rule.localPort)) {
+        return "启用中的正向映射本地端口不能重复（:${rule.localPort}）"
+      }
+    }
+  }
+  return null
+}
+
 fun filterValidRelayPoolIds(ids: List<String>, pool: List<RelayPoolEntry>): List<String> {
   val validSet = pool.mapTo(hashSetOf()) { it.id }
   return ids.map { it.trim() }.filter { it.isNotEmpty() && validSet.contains(it) }.distinct()
@@ -530,6 +605,7 @@ data class ConnectionProfile(
   val showTouchpadMouseButtons: Boolean = false,
   val naturalScroll: Boolean = true,
   val mouseSensitivity: Float = 1.0f,
+  val portForwards: List<PortForwardRule> = emptyList(),
 ) {
   /**
    * Returns the unified Windows DPI scaling preference across RDP and DirectStream

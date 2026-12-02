@@ -4,6 +4,9 @@ import android.content.Context
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.PortForwardDirection
+import com.ldq.rdp.model.PortForwardRule
+import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.RelayPoolState
 import com.ldq.rdp.model.RelayServerEntry
@@ -73,6 +76,49 @@ class ProfileRepository(
         item.put("name", entry.name)
       }
       arr.put(item)
+    }
+    return arr
+  }
+
+  private fun decodePortForwards(rawArray: JSONArray?): List<PortForwardRule> {
+    if (rawArray == null || rawArray.length() == 0) return emptyList()
+    val parsed = mutableListOf<PortForwardRule>()
+    for (i in 0 until rawArray.length()) {
+      val item = rawArray.optJSONObject(i) ?: continue
+      val lp = item.optInt("localPort", 0)
+      val rp = item.optInt("remotePort", 0)
+      if (lp <= 0 && rp <= 0) continue
+      parsed.add(
+        PortForwardRule(
+          id = item.optString("id", ""),
+          name = item.optString("name", ""),
+          direction = PortForwardDirection.fromWire(item.optString("direction", "forward")),
+          enabled = item.optBoolean("enabled", true),
+          localPort = lp,
+          remotePort = rp,
+          remoteHost = item.optString("remoteHost", "127.0.0.1"),
+          localHost = item.optString("localHost", "127.0.0.1"),
+        )
+      )
+    }
+    return normalizePortForwardRules(parsed)
+  }
+
+  private fun encodePortForwards(rules: List<PortForwardRule>): JSONArray {
+    val arr = JSONArray()
+    for (r in normalizePortForwardRules(rules)) {
+      arr.put(
+        JSONObject().apply {
+          put("id", r.id)
+          if (r.name.isNotBlank()) put("name", r.name)
+          put("direction", r.direction.wireName)
+          put("enabled", r.enabled)
+          put("localPort", r.localPort)
+          put("remotePort", r.remotePort)
+          put("remoteHost", r.remoteHost)
+          put("localHost", r.localHost)
+        }
+      )
     }
     return arr
   }
@@ -200,6 +246,7 @@ class ProfileRepository(
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
               naturalScroll = obj.optBoolean("naturalScroll", true),
               mouseSensitivity = obj.optDouble("mouseSensitivity", 1.0).toFloat(),
+              portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
             )
           )
         }
@@ -284,6 +331,9 @@ class ProfileRepository(
           put("showTouchpadMouseButtons", profile.showTouchpadMouseButtons)
           put("naturalScroll", profile.naturalScroll)
           put("mouseSensitivity", profile.mouseSensitivity.toDouble())
+          if (profile.portForwards.isNotEmpty()) {
+            put("portForwards", encodePortForwards(profile.portForwards))
+          }
         }
       )
     }

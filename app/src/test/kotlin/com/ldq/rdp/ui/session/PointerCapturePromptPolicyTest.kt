@@ -349,4 +349,84 @@ class PointerCapturePromptPolicyTest {
     assertEquals(3, groups[1].items.size)
     assertEquals(4, groups[2].items.size)
   }
+
+  @Test
+  fun floatingBottomInsetClearsBothImeAndAccessoryBar() {
+    assertEquals(48, resolveFloatingBottomInsetPx(baseBottomInsetPx = 48, imeBottomPx = 0, accessoryBarHeightPx = 0))
+    // Before IME starts rising (reveal fraction == 0f), buttons must NOT jump upward by accessory bar height.
+    val preImeReveal = resolveFloatingAccessoryBarRevealFraction(
+      imeVisible = false,
+      imeProgress = 0f,
+      isImeOpening = false,
+      isImeClosing = false,
+      standaloneAccessoryFallbackVisible = false,
+    )
+    assertEquals(0f, preImeReveal, 0.001f)
+    assertEquals(
+      48,
+      resolveFloatingBottomInsetPx(
+        baseBottomInsetPx = 48,
+        imeBottomPx = 0,
+        accessoryBarHeightPx = 120,
+        accessoryRevealFraction = preImeReveal,
+      ),
+    )
+    // Mid-animation at 50% IME slide smoothly lifts buttons with ime + 50% accessory bar height.
+    val midImeReveal = resolveFloatingAccessoryBarRevealFraction(
+      imeVisible = true,
+      imeProgress = 0.5f,
+      isImeOpening = true,
+      isImeClosing = false,
+      standaloneAccessoryFallbackVisible = false,
+    )
+    assertEquals(460, resolveFloatingBottomInsetPx(baseBottomInsetPx = 48, imeBottomPx = 400, accessoryBarHeightPx = 120, accessoryRevealFraction = midImeReveal))
+    assertEquals(920, resolveFloatingBottomInsetPx(baseBottomInsetPx = 48, imeBottomPx = 800, accessoryBarHeightPx = 120, accessoryRevealFraction = 1f))
+    // Hardware/DeX standalone fallback still clears full accessory bar height cleanly.
+    val fallbackReveal = resolveFloatingAccessoryBarRevealFraction(
+      imeVisible = false,
+      imeProgress = 0f,
+      isImeOpening = false,
+      isImeClosing = false,
+      standaloneAccessoryFallbackVisible = true,
+    )
+    assertEquals(120, resolveFloatingBottomInsetPx(baseBottomInsetPx = 48, imeBottomPx = 0, accessoryBarHeightPx = 120, accessoryRevealFraction = fallbackReveal))
+    assertEquals(0, resolveFloatingBottomInsetPx(baseBottomInsetPx = -10, imeBottomPx = -5, accessoryBarHeightPx = -20))
+  }
+
+  @Test
+  fun floatingButtonOffsetSnapsDuringBoundsResizeAndSpringsOnCollision() {
+    val idleBounds = computeFloatingButtonBoundsPx(
+      containerWidthPx = 1080f,
+      containerHeightPx = 2200f,
+      buttonSizePx = 126f,
+      edgeMarginPx = 24f,
+    )
+    val imeShrunkBounds = computeFloatingButtonBoundsPx(
+      containerWidthPx = 1080f,
+      containerHeightPx = 1320f,
+      buttonSizePx = 126f,
+      edgeMarginPx = 24f,
+    )
+    assertTrue(
+      shouldSnapFloatingButtonOffset(
+        isAnyButtonDragging = true,
+        lastBounds = idleBounds,
+        currentBounds = idleBounds,
+      ),
+    )
+    assertTrue(
+      shouldSnapFloatingButtonOffset(
+        isAnyButtonDragging = false,
+        lastBounds = idleBounds,
+        currentBounds = imeShrunkBounds,
+      ),
+    )
+    assertFalse(
+      shouldSnapFloatingButtonOffset(
+        isAnyButtonDragging = false,
+        lastBounds = imeShrunkBounds,
+        currentBounds = imeShrunkBounds,
+      ),
+    )
+  }
 }

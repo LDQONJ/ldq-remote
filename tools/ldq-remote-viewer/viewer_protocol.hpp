@@ -29,9 +29,35 @@ struct RouteItem {
   std::string nodeName;
 };
 
+struct PortForwardRule {
+  std::string id;
+  std::string name;
+  std::string direction = "forward";  // "forward" | "reverse"
+  bool enabled = true;
+  int localPort = 0;
+  int remotePort = 0;
+  std::string remoteHost = "127.0.0.1";
+  std::string localHost = "127.0.0.1";
+};
+
+struct PortForwardStatus {
+  std::string ruleId;
+  std::string direction;
+  bool enabled = false;
+  bool active = false;
+  int localPort = 0;
+  int remotePort = 0;
+  int activeConns = 0;
+  uint64_t bytesTx = 0;
+  uint64_t bytesRx = 0;
+  std::string error;
+};
+
 struct ViewerTelemetry {
   bool connected = false;
   bool relayDisabled = false;
+  bool reverseForwardUnsupported = false;
+  bool hasPortForwards = false;
   std::string modeLabel;
   std::string activeRoute;
   std::string activeAddr;
@@ -48,6 +74,8 @@ struct ViewerTelemetry {
   std::string peerFingerprintShort;
   std::string notice;
   std::vector<RouteItem> routes;
+  std::vector<PortForwardRule> portForwards;
+  std::vector<PortForwardStatus> portForwardStatuses;
 };
 
 struct ViewerConfig {
@@ -79,6 +107,7 @@ struct ViewerConfig {
   bool autoUnlockWindows = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
+  std::vector<PortForwardRule> portForwards;
 };
 
 namespace json_lite {
@@ -287,8 +316,160 @@ inline bool iterateObject(const std::string& obj, Fn&& onField) {
 
 }  // namespace json_lite
 
+inline bool isReservedHostPort(int port) {
+  return port == 3389 || port == 34880 || port == 34881 || port == 34890;
+}
+
+inline std::vector<PortForwardRule> normalizePortForwardRules(std::vector<PortForwardRule> rules) {
+  std::vector<PortForwardRule> out;
+  out.reserve(rules.size());
+  for (size_t i = 0; i < rules.size(); ++i) {
+    PortForwardRule r = std::move(rules[i]);
+    if (r.id.empty()) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "pf-%zu", i + 1);
+      r.id = buf;
+    }
+    if (r.direction != "reverse") {
+      r.direction = "forward";
+    }
+    if (r.remoteHost.empty()) r.remoteHost = "127.0.0.1";
+    if (r.localHost.empty()) r.localHost = "127.0.0.1";
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+inline bool validatePortForwardRules(const std::vector<PortForwardRule>& rules, std::string& errOut) {
+  errOut.clear();
+  std::vector<int> usedLocalFwd;
+  std::vector<int> usedRemoteRev;
+  for (const auto& r : rules) {
+    if (r.localPort < 1 || r.localPort > 65535 || r.remotePort < 1 || r.remotePort > 65535) {
+      errOut = "端口号必须在 1 到 65535 之间";
+      return false;
+    }
+    bool isRev = (r.direction == "reverse");
+    if (r.enabled) {
+      if (isRev) {
+        if (isReservedHostPort(r.remotePort)) {
+          errOut = "被控端端口与内置远控服务端口（3389/34880/34881/34890）冲突";
+          return false;
+        }
+        if (std::find(usedRemoteRev.begin(), usedRemoteRev.end(), r.remotePort) != usedRemoteRev.end()) {
+          errOut = "启用中的反向映射被控端端口不能重复";
+          return false;
+        }
+        usedRemoteRev.push_back(r.remotePort);
+      } else {
+        if (std::find(usedLocalFwd.begin(), usedLocalFwd.end(), r.localPort) != usedLocalFwd.end()) {
+          errOut = "启用中的正向映射本地端口不能重复";
+          return false;
+        }
+        usedLocalFwd.push_back(r.localPort);
+      }
+    }
+  }
+  return true;
+}
+
+inline PortForwardRule parsePortForwardRuleJson(const std::string& obj) {
+  PortForwardRule r;
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool, bool) {
+    if (k == "id") r.id = v;
+    else if (k == "name") r.name = v;
+    else if (k == "direction") r.direction = (v == "reverse") ? "reverse" : "forward";
+    else if (k == "enabled") r.enabled = (v == "true");
+    else if (k == "localPort") r.localPort = std::atoi(v.c_str());
+    else if (k == "remotePort") r.remotePort = std::atoi(v.c_str());
+    else if (k == "remoteHost") r.remoteHost = v;
+    else if (k == "localHost") r.localHost = v;
+  });
+  return r;
+}
+
+inline void parsePortForwardRuleArrayJson(const std::string& arr, std::vector<PortForwardRule>& out) {
+  out.clear();
+  size_t pos = 0;
+  json_lite::skipWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') break;
+    if (arr[pos] == '{') {
+      size_t start = pos;
+      if (!json_lite::skipContainer(arr, pos, '{', '}')) break;
+      out.push_back(parsePortForwardRuleJson(arr.substr(start, pos - start)));
+    } else {
+      if (!json_lite::skipValue(arr, pos)) break;
+    }
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+  out = normalizePortForwardRules(std::move(out));
+}
+
+inline PortForwardStatus parsePortForwardStatusJson(const std::string& obj) {
+  PortForwardStatus st;
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool, bool) {
+    if (k == "ruleId") st.ruleId = v;
+    else if (k == "direction") st.direction = v;
+    else if (k == "enabled") st.enabled = (v == "true");
+    else if (k == "active") st.active = (v == "true");
+    else if (k == "localPort") st.localPort = std::atoi(v.c_str());
+    else if (k == "remotePort") st.remotePort = std::atoi(v.c_str());
+    else if (k == "activeConns") st.activeConns = std::atoi(v.c_str());
+    else if (k == "bytesTx") st.bytesTx = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "bytesRx") st.bytesRx = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "error") st.error = v;
+  });
+  return st;
+}
+
+inline void parsePortForwardStatusArrayJson(const std::string& arr, std::vector<PortForwardStatus>& out) {
+  out.clear();
+  size_t pos = 0;
+  json_lite::skipWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') break;
+    if (arr[pos] == '{') {
+      size_t start = pos;
+      if (!json_lite::skipContainer(arr, pos, '{', '}')) break;
+      out.push_back(parsePortForwardStatusJson(arr.substr(start, pos - start)));
+    } else {
+      if (!json_lite::skipValue(arr, pos)) break;
+    }
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+}
+
+inline std::string serializePortForwardRulesJson(const std::vector<PortForwardRule>& rules) {
+  std::vector<PortForwardRule> norm = normalizePortForwardRules(rules);
+  std::string out = "[";
+  for (size_t i = 0; i < norm.size(); ++i) {
+    const auto& r = norm[i];
+    if (i > 0) out.push_back(',');
+    char ports[96];
+    std::snprintf(ports, sizeof(ports), ",\"localPort\":%d,\"remotePort\":%d", r.localPort, r.remotePort);
+    out += "{\"id\":" + json_lite::escapeString(r.id) +
+           ",\"name\":" + json_lite::escapeString(r.name) +
+           ",\"direction\":" + json_lite::escapeString(r.direction) +
+           ",\"enabled\":" + std::string(r.enabled ? "true" : "false") +
+           ports +
+           ",\"remoteHost\":" + json_lite::escapeString(r.remoteHost) +
+           ",\"localHost\":" + json_lite::escapeString(r.localHost) + "}";
+  }
+  out.push_back(']');
+  return out;
+}
+
 inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
-  return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool, bool) {
+  return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
     if (k == "ctrlAddr") cfg.ctrlAddr = v;
     else if (k == "ctrlToken") cfg.ctrlToken = v;
     else if (k == "profileId") cfg.profileId = v;
@@ -317,6 +498,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
     else if (k == "lockOnDisconnect") cfg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
+    else if (k == "portForwards" && isCont) parsePortForwardRuleArrayJson(v, cfg.portForwards);
   });
 }
 
@@ -401,6 +583,12 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "peerFingerprintShort") msg.telemetry.peerFingerprintShort = v;
     else if (k == "notice") msg.telemetry.notice = v;
     else if (k == "routes" && isCont) parseRouteArrayJson(v, msg.telemetry.routes);
+    else if (k == "portForwards" && isCont) {
+      msg.telemetry.hasPortForwards = true;
+      parsePortForwardRuleArrayJson(v, msg.telemetry.portForwards);
+    }
+    else if (k == "portForwardStatuses" && isCont) parsePortForwardStatusArrayJson(v, msg.telemetry.portForwardStatuses);
+    else if (k == "reverseForwardUnsupported") msg.telemetry.reverseForwardUnsupported = (v == "true");
     else if (k == "host") msg.reconnectHost = v;
     else if (k == "port") msg.reconnectPort = std::atoi(v.c_str());
     else if (k == "waitSec") msg.waitSec = std::atoi(v.c_str());
@@ -562,6 +750,10 @@ class DesktopControlClient {
 
   void sendRetryReconnect() {
     sendLine("{\"cmd\":\"retry_reconnect\"}");
+  }
+
+  void sendSetPortForwards(const std::vector<PortForwardRule>& rules) {
+    sendLine("{\"cmd\":\"set_port_forwards\",\"portForwards\":" + serializePortForwardRulesJson(rules) + "}");
   }
 
   void close() {

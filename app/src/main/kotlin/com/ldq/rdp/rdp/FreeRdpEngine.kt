@@ -694,6 +694,37 @@ class FreeRdpEngine(
     }
   }
 
+  override fun setPortForwards(
+    rules: List<com.ldq.rdp.model.PortForwardRule>,
+    onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,
+  ) {
+    val norm = com.ldq.rdp.model.normalizePortForwardRules(rules)
+    activeProfile = activeProfile?.copy(portForwards = norm)
+    val h = activeTunnelHandle
+    if (h <= 0L) {
+      onResult(Result.success(emptyList()))
+      return
+    }
+    if (tunnelExecutor.isShutdown) {
+      onResult(Result.failure(IllegalStateException("会话已关闭")))
+      return
+    }
+    tunnelExecutor.execute {
+      val res = tunnelManager.setPortForwards(h, norm)
+      res.onSuccess { statuses ->
+        val nextSnap = (latestTunnelStatus ?: com.ldq.rdp.tunnel.TunnelStatusSnapshot(connected = true)).copy(
+          portForwardStatuses = statuses,
+        )
+        latestTunnelStatus = nextSnap
+        _connectionStats.value = _connectionStats.value.copy(
+          portForwardStatuses = statuses,
+          reverseForwardUnsupported = nextSnap.reverseForwardUnsupported,
+        )
+      }
+      onResult(res)
+    }
+  }
+
   override fun currentTunnelStatus(): TunnelStatusSnapshot? = latestTunnelStatus
 
   // --- LibFreeRDP.CallbackHandler ---

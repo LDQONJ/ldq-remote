@@ -71,9 +71,10 @@ type RemoteHostProfile struct {
 	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
 	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
-	LockOnDisconnect    bool   `json:"lockOnDisconnect"`
-	BlockHostInput      bool   `json:"blockHostInput"`
-	UpdatedAtMs         int64  `json:"updatedAtMs"`
+	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
+	BlockHostInput      bool                     `json:"blockHostInput"`
+	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
+	UpdatedAtMs         int64                    `json:"updatedAtMs"`
 }
 
 // UnmarshalJSON defaults InterceptSystemKeys and DirectStream convenience options when reading
@@ -170,9 +171,12 @@ type RemoteClientSessionView struct {
 	HostUpdating        bool                        `json:"hostUpdating,omitempty"`
 	HostUpdatingWaitSec int                         `json:"hostUpdatingWaitSec,omitempty"`
 	RelayDisabled       bool                        `json:"relayDisabled,omitempty"`
-	LastNotice          string                      `json:"lastNotice,omitempty"`
-	Error               string                      `json:"error,omitempty"`
-	CandidateStats      []tunnel.RouteQualityMetric `json:"candidateStats,omitempty"`
+	LastNotice                string                         `json:"lastNotice,omitempty"`
+	Error                     string                         `json:"error,omitempty"`
+	CandidateStats            []tunnel.RouteQualityMetric    `json:"candidateStats,omitempty"`
+	PortForwards              []tunnel.PortForwardRule       `json:"portForwards,omitempty"`
+	PortForwardStatuses       []tunnel.PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
+	ReverseForwardUnsupported bool                           `json:"reverseForwardUnsupported,omitempty"`
 }
 
 // RemoteClientSnapshot bundles local client identity, saved hosts, and live session state.
@@ -202,6 +206,7 @@ type activeClientSession struct {
 	rdpFilePath     string
 	credTarget      string
 	viewerBridge    *viewerSessionBridge
+	fwdHub          *tunnel.PortForwardHub
 	usingBuiltIn    bool
 	preferredRoute  string
 	preferredAddr   string
@@ -446,6 +451,9 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 			p.ScalePercent = 500
 		}
 	}
+	if p.PortForwards != nil {
+		p.PortForwards = tunnel.NormalizePortForwardRules(p.PortForwards)
+	}
 	if strings.TrimSpace(p.Name) == "" {
 		switch {
 		case p.TransportMode == TransportDirectTCP && p.Host != "":
@@ -594,6 +602,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			UnlockPassword:      prev.UnlockPassword,
 			LockOnDisconnect:    prev.LockOnDisconnect,
 			BlockHostInput:      prev.BlockHostInput,
+			PortForwards:        append([]tunnel.PortForwardRule(nil), prev.PortForwards...),
 			UpdatedAtMs:         nowMs,
 		})
 		out := append([]RemoteHostProfile(nil), existing...)
@@ -896,6 +905,10 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			} else if norm.WallpaperHash == "" && p.WallpaperHash != "" {
 				norm.WallpaperHash = p.WallpaperHash
 			}
+			// Preserve existing port forwarding rules when callers (e.g. legacy profile form) omit the field.
+			if raw.PortForwards == nil && len(p.PortForwards) > 0 {
+				norm.PortForwards = append([]tunnel.PortForwardRule(nil), p.PortForwards...)
+			}
 			profiles[i] = norm
 			replaced = true
 			break
@@ -909,9 +922,13 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		return RemoteClientSnapshot{}, err
 	}
 	var liveBridge *viewerSessionBridge
+	var liveHub *tunnel.PortForwardHub
+	var liveActive *activeClientSession
 	if a.activeClient != nil && a.activeClient.profile.ID == norm.ID {
 		a.activeClient.profile = norm
 		liveBridge = a.activeClient.viewerBridge
+		liveHub = a.activeClient.fwdHub
+		liveActive = a.activeClient
 	}
 	a.clientMu.Unlock()
 
@@ -919,10 +936,16 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		a.deleteHostWallpaperThumbnail(stateDir, clearThumbForID)
 	}
 
+	if liveHub != nil && raw.PortForwards != nil {
+		_ = liveHub.SetRules(norm.PortForwards)
+	}
 	if liveBridge != nil {
 		liveBridge.SendSetIntercept(norm.InterceptSystemKeys)
 		if norm.SessionProtocol == SessionProtocolDirectStream {
 			liveBridge.SendStreamConfig(norm)
+		}
+		if liveActive != nil && liveHub != nil && raw.PortForwards != nil {
+			liveBridge.SendStats(a.buildSessionViewSnapshot(liveActive))
 		}
 	}
 
@@ -1144,6 +1167,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		rdpPort         int
 	)
 
+	var fwdHub *tunnel.PortForwardHub
 	if profile.TransportMode == TransportDirectTCP {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
 			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
@@ -1160,10 +1184,14 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		if a.clientDialFn == nil {
 			a.clientDialFn = defaultStartTunnelClient
 		}
+		fwdHub = tunnel.NewPortForwardHub(profile.PortForwards)
 		tCtx, tunnelCancel = context.WithCancel(context.Background())
-		started, dialErr := a.clientDialFn(tCtx, buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0"))
+		dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
+		dialCfg.ForwardHub = fwdHub
+		started, dialErr := a.clientDialFn(tCtx, dialCfg)
 		if dialErr != nil {
 			tunnelCancel()
+			fwdHub.Close()
 			return RemoteClientSnapshot{}, dialErr
 		}
 		sess = started
@@ -1173,6 +1201,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
 			if localStreamPort <= 0 {
 				tunnelCancel()
+				fwdHub.Close()
 				_ = sess.Close()
 				return RemoteClientSnapshot{}, errors.New("当前隧道会话未启用串流端口，请升级或重启客户端")
 			}
@@ -1196,6 +1225,9 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	if launchErr != nil {
 		if localRdpLn != nil {
 			_ = localRdpLn.Close()
+		}
+		if fwdHub != nil {
+			fwdHub.Close()
 		}
 		if tunnelCancel != nil {
 			tunnelCancel()
@@ -1226,6 +1258,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		rdpFilePath:     launchRes.RdpFilePath,
 		credTarget:      launchRes.CredTarget,
 		viewerBridge:    launchRes.ViewerBridge,
+		fwdHub:          fwdHub,
 		usingBuiltIn:    launchRes.UsingBuiltIn,
 		startedAtMs:     time.Now().UnixMilli(),
 		lastNotice:      launchNotice,
@@ -1236,6 +1269,21 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
 	a.activeClient = active
 	a.clientMu.Unlock()
+
+	if fwdHub != nil {
+		fwdHub.SetOnChange(func() {
+			a.clientMu.Lock()
+			cur := a.activeClient
+			var br *viewerSessionBridge
+			if cur == active && !active.closed {
+				br = active.viewerBridge
+			}
+			a.clientMu.Unlock()
+			if br != nil {
+				go br.SendStats(a.buildSessionViewSnapshot(active))
+			}
+		})
+	}
 
 	if localRdpLn != nil {
 		go a.serveLocalRdpForwarder(active)
@@ -1609,6 +1657,10 @@ func (a *App) rebuildActiveTunnelWithOptions(
 
 	dialCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr)
 	applyDialTimeouts(&dialCfg)
+	if active.fwdHub != nil {
+		dialCfg.ForwardHub = active.fwdHub
+		dialCfg.DeferForwardHubAttach = true
+	}
 	nextCtx, nextCancel := newContext()
 	nextSess, err := a.clientDialFn(nextCtx, dialCfg)
 	if err != nil && (streamListenAddr != "127.0.0.1:0" || listenAddr != "127.0.0.1:0") {
@@ -1616,6 +1668,10 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		nextCancel()
 		ephemCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, "127.0.0.1:0", "127.0.0.1:0")
 		applyDialTimeouts(&ephemCfg)
+		if active.fwdHub != nil {
+			ephemCfg.ForwardHub = active.fwdHub
+			ephemCfg.DeferForwardHubAttach = true
+		}
 		nextCtx, nextCancel = newContext()
 		nextSess, err = a.clientDialFn(nextCtx, ephemCfg)
 	}
@@ -1671,6 +1727,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	}
 	targetRdpPort := active.localPort
 	bridge := active.viewerBridge
+	fwdHub := active.fwdHub
 	a.clientMu.Unlock()
 
 	if oldHealthy {
@@ -1683,6 +1740,9 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		if oldSess != nil {
 			_ = oldSess.Close()
 		}
+	}
+	if fwdHub != nil {
+		fwdHub.AttachSession(nextSess)
 	}
 
 	if bridge != nil {
@@ -1996,10 +2056,15 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	rdpPath := active.rdpFilePath
 	credTarget := active.credTarget
 	bridge := active.viewerBridge
+	fwdHub := active.fwdHub
+	active.fwdHub = nil
 	a.clientMu.Unlock()
 
 	if rdpLn != nil {
 		_ = rdpLn.Close()
+	}
+	if fwdHub != nil {
+		fwdHub.Close()
 	}
 	active.closeRdpConnsForSession(nil)
 	if monCancel != nil {
@@ -2044,6 +2109,11 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		StartedAtMs:     active.startedAtMs,
 		LastNotice:      active.lastNotice,
 		Error:           active.lastError,
+		PortForwards:    append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...),
+	}
+	if active.fwdHub != nil {
+		view.PortForwardStatuses = active.fwdHub.Statuses()
+		view.ReverseForwardUnsupported = active.fwdHub.ReverseForwardUnsupported()
 	}
 	if active.hostUpdating && !active.hostUpdatingSince.IsZero() {
 		sec := int(time.Since(active.hostUpdatingSince).Seconds())
@@ -2084,6 +2154,10 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		view.BytesReceived = st.BytesReceived
 		view.RelayDisabled = st.RelayDisabled
 		view.CandidateStats = st.CandidateStats
+		if active.fwdHub == nil {
+			view.PortForwardStatuses = st.PortForwardStatuses
+			view.ReverseForwardUnsupported = st.ReverseForwardUnsupported
+		}
 		if st.PeerFingerprint != "" {
 			view.PeerFingerprintShort = tunnel.ShortFingerprint(st.PeerFingerprint)
 		} else if active.profile.PeerCertFingerprint != "" {
@@ -2094,4 +2168,77 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		}
 	}
 	return view
+}
+
+func (a *App) applyViewerPortForwards(rules []tunnel.PortForwardRule) error {
+	if a == nil {
+		return errors.New("app unavailable")
+	}
+	norm := tunnel.NormalizePortForwardRules(rules)
+	if norm == nil {
+		norm = []tunnel.PortForwardRule{}
+	}
+	if err := tunnel.ValidatePortForwardRules(norm); err != nil {
+		a.clientMu.Lock()
+		var bridge *viewerSessionBridge
+		if a.activeClient != nil && !a.activeClient.closed {
+			bridge = a.activeClient.viewerBridge
+		}
+		a.clientMu.Unlock()
+		if bridge != nil {
+			bridge.SendPortForwardsFailed(err.Error())
+		}
+		return err
+	}
+
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil || active.closed {
+		a.clientMu.Unlock()
+		return errors.New("当前未在远控会话中")
+	}
+	profileID := active.profile.ID
+	transport := active.profile.TransportMode
+	hub := active.fwdHub
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if transport == TransportDirectTCP || hub == nil {
+		err := errors.New("直连 TCP 模式未使用加密隧道，暂不支持端口映射")
+		if bridge != nil {
+			bridge.SendPortForwardsFailed(err.Error())
+		}
+		return err
+	}
+
+	if err := hub.SetRules(norm); err != nil {
+		if bridge != nil {
+			bridge.SendPortForwardsFailed(err.Error())
+		}
+		return err
+	}
+
+	profilesPath := a.clientProfilesFilePath()
+	a.clientMu.Lock()
+	if a.activeClient == active && !active.closed {
+		active.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+	}
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	if loadErr == nil {
+		for i := range profiles {
+			if profiles[i].ID == profileID {
+				profiles[i].PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+				profiles[i].UpdatedAtMs = time.Now().UnixMilli()
+				break
+			}
+		}
+		_ = saveRemoteProfilesAtomic(profilesPath, profiles)
+	}
+	curBridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if curBridge != nil {
+		curBridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+	return nil
 }

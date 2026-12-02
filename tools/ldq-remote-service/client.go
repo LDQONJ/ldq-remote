@@ -45,8 +45,11 @@ type ClientConfig struct {
 	DialTimeout           time.Duration // Optional per-candidate QUIC dial timeout override
 	MaxTotalTimeout       time.Duration // Optional overall dial-phase deadline (never cancels established session)
 	SkipUnreachableRelays bool          // Fail fast after Phase 1 when neither direct nor relay probes reply
-	IdentityDir           string        // Directory storing persistent client_identity.json
-	PeerFingerprint       string        // Optional pinned Windows host SHA-256 fingerprint (auto-discovered if empty)
+	IdentityDir           string            // Directory storing persistent client_identity.json
+	PeerFingerprint       string            // Optional pinned Windows host SHA-256 fingerprint (auto-discovered if empty)
+	PortForwardRules      []PortForwardRule // Initial bidirectional TCP port forwarding rules
+	ForwardHub            *PortForwardHub   // Optional shared hub managed across hot route switches
+	DeferForwardHubAttach bool              // When true with ForwardHub, caller calls AttachSession manually
 }
 
 type RouteQualityMetric struct {
@@ -95,9 +98,11 @@ type TunnelStatus struct {
 	RelayDisabled      bool                 `json:"relayDisabled,omitempty"`
 	BytesSent          uint64               `json:"bytesSent"`
 	BytesReceived      uint64               `json:"bytesReceived"`
-	HostUpdating       bool                 `json:"hostUpdating,omitempty"`
-	HostUpdatingReason string               `json:"hostUpdatingReason,omitempty"`
-	Error              string               `json:"error,omitempty"`
+	HostUpdating              bool                    `json:"hostUpdating,omitempty"`
+	HostUpdatingReason        string                  `json:"hostUpdatingReason,omitempty"`
+	PortForwardStatuses       []PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
+	ReverseForwardUnsupported bool                    `json:"reverseForwardUnsupported,omitempty"`
+	Error                     string                  `json:"error,omitempty"`
 }
 
 type probedRoute struct {
@@ -141,6 +146,8 @@ type ClientSession struct {
 	qConn          *quic.Conn
 	tcpLn          net.Listener
 	streamTcpLn    net.Listener
+	fwdHub         *PortForwardHub
+	ownsFwdHub     bool
 	activeMode     string
 	activeRoute    string
 	activeAddr     string
@@ -1328,6 +1335,13 @@ havePeer:
 		}
 	}
 
+	fwdHub := cfg.ForwardHub
+	ownsFwdHub := false
+	if fwdHub == nil {
+		fwdHub = NewPortForwardHub(cfg.PortForwardRules)
+		ownsFwdHub = true
+	}
+
 	sess := &ClientSession{
 		cfg:            cfg,
 		identity:       identity,
@@ -1338,6 +1352,8 @@ havePeer:
 		qConn:          qConn,
 		tcpLn:          tcpLn,
 		streamTcpLn:    streamTcpLn,
+		fwdHub:         fwdHub,
+		ownsFwdHub:     ownsFwdHub,
 		activeMode:     activeMode,
 		activeRoute:    activeRoute,
 		activeAddr:     activeAddr,
@@ -1387,6 +1403,9 @@ havePeer:
 	go sess.acceptLocalTCP(ctx)
 	go sess.acceptLocalStreamTCP(ctx)
 	go sess.routeMonitorLoop(ctx)
+	if !cfg.DeferForwardHubAttach {
+		fwdHub.AttachSession(sess)
+	}
 	return sess, nil
 }
 
@@ -2507,6 +2526,12 @@ func (s *ClientSession) Status() TunnelStatus {
 	if s.identity != nil {
 		localFP = s.identity.Fingerprint
 	}
+	var fwdStatuses []PortForwardRuleStatus
+	var revUnsupported bool
+	if s.fwdHub != nil {
+		fwdStatuses = s.fwdHub.Statuses()
+		revUnsupported = s.fwdHub.ReverseForwardUnsupported()
+	}
 	return TunnelStatus{
 		Connected:        connected,
 		Mode:             s.activeMode,
@@ -2535,20 +2560,48 @@ func (s *ClientSession) Status() TunnelStatus {
 		RecommendedRoute: recRoute,
 		RecommendedAddr:  recAddr,
 		SwitchReason:     switchReason,
-		CandidateStats:     candStats,
-		DebugNetemPreset:   debugNetemPreset,
-		RelayDisabled:      relayDisabled,
-		BytesSent:          qStats.BytesSent,
-		BytesReceived:      qStats.BytesReceived,
-		HostUpdating:       hostUpdating,
-		HostUpdatingReason: hostUpdatingReason,
-		Error:              errMsg,
+		CandidateStats:            candStats,
+		DebugNetemPreset:          debugNetemPreset,
+		RelayDisabled:             relayDisabled,
+		BytesSent:                 qStats.BytesSent,
+		BytesReceived:             qStats.BytesReceived,
+		HostUpdating:              hostUpdating,
+		HostUpdatingReason:        hostUpdatingReason,
+		PortForwardStatuses:       fwdStatuses,
+		ReverseForwardUnsupported: revUnsupported,
+		Error:                     errMsg,
 	}
+}
+
+// SetPortForwardRules updates forward and reverse TCP port mappings live for this session.
+func (s *ClientSession) SetPortForwardRules(rules []PortForwardRule) ([]PortForwardRuleStatus, error) {
+	if s == nil || s.fwdHub == nil {
+		return nil, errors.New("tunnel stopped")
+	}
+	if err := s.fwdHub.SetRules(rules); err != nil {
+		return s.fwdHub.Statuses(), err
+	}
+	return s.fwdHub.Statuses(), nil
+}
+
+// PortForwardStatuses returns current runtime status for all configured port forward rules.
+func (s *ClientSession) PortForwardStatuses() ([]PortForwardRuleStatus, bool) {
+	if s == nil || s.fwdHub == nil {
+		return nil, false
+	}
+	return s.fwdHub.Statuses(), s.fwdHub.ReverseForwardUnsupported()
 }
 
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
+		if s.fwdHub != nil {
+			if s.ownsFwdHub {
+				s.fwdHub.Close()
+			} else {
+				s.fwdHub.DetachSession(s)
+			}
+		}
 		if s.activeMux != nil {
 			s.activeMux.SetNetem(NetemProfile{}, nil)
 		}

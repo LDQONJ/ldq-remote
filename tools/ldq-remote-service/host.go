@@ -95,6 +95,8 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
+	revPortsMu                 sync.Mutex
+	revPorts                   map[int]*hostReverseClaim
 	activeCtrlStreams          atomic.Int32
 	streamerMu                 sync.Mutex
 	streamerProc               *managedStreamerProc
@@ -2030,6 +2032,8 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	log.Printf("[host] mTLS 握手通过: remote=%s clientFP=%s", conn.RemoteAddr(), ShortFingerprint(normFP))
 
 	var authed atomic.Bool
+	hostFwd := h.newHostForwardConn(conn, normFP)
+	defer hostFwd.Close()
 	authTimer := time.AfterFunc(5*time.Second, func() {
 		if !authed.Load() {
 			_ = conn.CloseWithError(401, "auth timeout")
@@ -2049,11 +2053,11 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 		if err != nil {
 			return
 		}
-		go h.handleStream(conn, mux, stream, normFP, &authed)
+		go h.handleStream(conn, mux, stream, normFP, &authed, hostFwd)
 	}
 }
 
-func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool) {
+func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, hostFwd *hostForwardConn) {
 	var hdr [1]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
 		_ = stream.Close()
@@ -2138,6 +2142,14 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 
 	if stype == streamTypeWallpaper {
 		h.handleWallpaperStream(stream)
+		return
+	}
+	if stype == streamTypeForwardCtrl {
+		hostFwd.handleControlStream(stream)
+		return
+	}
+	if stype == streamTypeForwardTCP {
+		h.handleForwardTCPStream(stream)
 		return
 	}
 

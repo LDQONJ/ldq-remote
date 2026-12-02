@@ -1,10 +1,15 @@
 package com.ldq.rdp.tunnel
 
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.PortForwardDirection
+import com.ldq.rdp.model.PortForwardRule
+import com.ldq.rdp.model.PortForwardStatus
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.formatRelayAddrWithDefaultPort
+import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.normalizeRelayServerEntries
+import com.ldq.rdp.model.validatePortForwardRules
 import java.util.Base64
 
 data class RouteQualitySnapshot(
@@ -43,6 +48,7 @@ data class TunnelEndpointConfig(
   val peerFingerprint: String = "",
   val preferredRoute: String = "",
   val preferredAddr: String = "",
+  val portForwards: List<PortForwardRule> = emptyList(),
 )
 
 data class PairHostResult(
@@ -136,6 +142,8 @@ data class TunnelStatusSnapshot(
   val relayDisabled: Boolean = false,
   val hostUpdating: Boolean = false,
   val hostUpdatingReason: String = "",
+  val portForwardStatuses: List<PortForwardStatus> = emptyList(),
+  val reverseForwardUnsupported: Boolean = false,
 )
 
 data class ExtendInvitePayload(
@@ -173,6 +181,8 @@ interface TunnelBridge {
   fun setAutoSwitchRelay(handle: Long, enabled: Boolean) = Unit
   fun setDebugNetemJson(handle: Long, spec: String): String =
     """{"ok":false,"error":"bridge does not support netem debug"}"""
+  fun setPortForwardsJson(handle: Long, rulesJson: String): String =
+    """{"ok":false,"error":"bridge does not support port forwards"}"""
   fun stop(handle: Long)
   fun startExtendStandbyJson(cfgJson: String): String =
     """{"ok":false,"error":"bridge does not support extend standby"}"""
@@ -201,6 +211,8 @@ object JniTunnelBridge : TunnelBridge {
     NativeTunnel.nativeSetAutoSwitchRelay(handle, enabled)
   override fun setDebugNetemJson(handle: Long, spec: String): String =
     NativeTunnel.nativeSetDebugNetemJson(handle, spec)
+  override fun setPortForwardsJson(handle: Long, rulesJson: String): String =
+    NativeTunnel.nativeSetPortForwardsJson(handle, rulesJson)
   override fun stop(handle: Long) = NativeTunnel.nativeStop(handle)
   override fun startExtendStandbyJson(cfgJson: String): String =
     NativeTunnel.nativeStartExtendStandbyJson(cfgJson)
@@ -309,6 +321,23 @@ class TunnelClientManager(
         throw IllegalStateException(map["error"]?.takeIf { it.isNotBlank() } ?: "设置弱网模拟失败")
       }
       map["preset"]?.takeIf { it.isNotBlank() } ?: "off"
+    }
+  }
+
+  fun setPortForwards(handle: Long, rules: List<PortForwardRule>): Result<List<PortForwardStatus>> {
+    val norm = normalizePortForwardRules(rules)
+    validatePortForwardRules(norm)?.let { msg ->
+      return Result.failure(IllegalArgumentException(msg))
+    }
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("当前隧道未连接"))
+    }
+    return runCatching {
+      val rawObj = parseJsonObject(bridge.setPortForwardsJson(handle, encodePortForwardRulesJson(norm)))
+      if (rawObj["ok"]?.toString() != "true") {
+        throw IllegalStateException(rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "更新端口映射失败")
+      }
+      parsePortForwardStatuses(rawObj["statuses"])
     }
   }
 
@@ -757,6 +786,7 @@ class TunnelClientManager(
         peerFingerprint = profile.peerCertFingerprint.trim(),
         preferredRoute = preferredRoute.trim(),
         preferredAddr = preferredAddr.trim(),
+        portForwards = normalizePortForwardRules(profile.portForwards),
       )
     }
 
@@ -767,6 +797,9 @@ class TunnelClientManager(
         append("\"relayServers\":")
         appendRelayServersArrayJson(this, cfg.relayServers)
         append(',')
+      }
+      if (cfg.portForwards.isNotEmpty()) {
+        append("\"portForwards\":").append(encodePortForwardRulesJson(cfg.portForwards)).append(',')
       }
       append("\"serverPort\":").append(cfg.serverPort).append(',')
       append("\"room\":").append(quoteJson(cfg.room)).append(',')
@@ -1047,8 +1080,46 @@ class TunnelClientManager(
         relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
         hostUpdating = rawObj["hostUpdating"]?.toString() == "true",
         hostUpdatingReason = rawObj["hostUpdatingReason"]?.toString().orEmpty(),
+        portForwardStatuses = parsePortForwardStatuses(rawObj["portForwardStatuses"]),
+        reverseForwardUnsupported = rawObj["reverseForwardUnsupported"]?.toString() == "true",
       )
     }.getOrNull()
+
+    fun encodePortForwardRulesJson(rules: List<PortForwardRule>): String = buildString {
+      val norm = normalizePortForwardRules(rules)
+      append('[')
+      norm.forEachIndexed { idx, r ->
+        if (idx > 0) append(',')
+        append('{')
+        append("\"id\":").append(quoteJson(r.id)).append(',')
+        append("\"name\":").append(quoteJson(r.name)).append(',')
+        append("\"direction\":").append(quoteJson(r.direction.wireName)).append(',')
+        append("\"enabled\":").append(r.enabled).append(',')
+        append("\"localPort\":").append(r.localPort).append(',')
+        append("\"remotePort\":").append(r.remotePort).append(',')
+        append("\"remoteHost\":").append(quoteJson(r.remoteHost)).append(',')
+        append("\"localHost\":").append(quoteJson(r.localHost))
+        append('}')
+      }
+      append(']')
+    }
+
+    internal fun parsePortForwardStatuses(raw: Any?): List<PortForwardStatus> =
+      (raw as? List<*>)?.mapNotNull { item ->
+        val obj = item as? Map<*, *> ?: return@mapNotNull null
+        PortForwardStatus(
+          ruleId = obj["ruleId"]?.toString().orEmpty(),
+          direction = PortForwardDirection.fromWire(obj["direction"]?.toString()),
+          enabled = obj["enabled"]?.toString()?.toBooleanStrictOrNull() ?: false,
+          active = obj["active"]?.toString()?.toBooleanStrictOrNull() ?: false,
+          localPort = obj["localPort"]?.toString()?.toIntOrNull() ?: 0,
+          remotePort = obj["remotePort"]?.toString()?.toIntOrNull() ?: 0,
+          activeConns = obj["activeConns"]?.toString()?.toIntOrNull() ?: 0,
+          bytesTx = obj["bytesTx"]?.toString()?.toLongOrNull() ?: 0L,
+          bytesRx = obj["bytesRx"]?.toString()?.toLongOrNull() ?: 0L,
+          error = obj["error"]?.toString().orEmpty(),
+        )
+      }.orEmpty()
 
     internal fun quoteJson(value: String): String = buildString(value.length + 2) {
       append('"')

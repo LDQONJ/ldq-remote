@@ -49,7 +49,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -59,9 +61,13 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationSource
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -150,13 +156,17 @@ import com.ldq.rdp.input.rememberConnectedPeripherals
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.PortForwardDirection
+import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.matchRelayPoolIdsForProfile
+import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.model.validatePortForwardRules
 import com.ldq.rdp.ui.home.RelayPoolChipSelector
 import com.ldq.rdp.rdp.CaretFocusState
 import com.ldq.rdp.rdp.ConnectionStats
@@ -1075,6 +1085,7 @@ class RemoteSessionActivity : ComponentActivity() {
         updated.redirectAudio != prevProfile.redirectAudio ||
         updated.lockOnDisconnect != prevProfile.lockOnDisconnect ||
         updated.blockHostInput != prevProfile.blockHostInput
+    val portForwardsChanged = updated.portForwards != prevProfile.portForwards
     if (updated.sessionProtocol != prevProtocol || reconnectNow) {
       engine.disconnect()
       if (updated.sessionProtocol != prevProtocol) {
@@ -1082,28 +1093,43 @@ class RemoteSessionActivity : ComponentActivity() {
         renderSurfaceResetEpochState.intValue += 1
       }
       engine.connect(updated)
-    } else if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-      if (streamParamsChanged) {
-        engine.updateDirectStreamConfig(
-          width = updated.width,
-          height = updated.height,
-          fps = updated.streamFps,
-          bitrateMbps = updated.targetBitrateMbps,
-          useVirtualDisplay = updated.useVirtualDisplay,
-          privacyScreen = updated.privacyScreen,
-          redirectAudio = updated.redirectAudio,
-          lockOnDisconnect = updated.lockOnDisconnect,
-          streamScalePercent = updated.streamScalePercent,
-          blockHostInput = updated.blockHostInput,
-        )
-      }
     } else {
-      val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
-      if (resolutionChanged && !engine.updateRdpDisplayLayout(updated.width, updated.height)) {
-        engine.disconnect()
-        engine.connect(updated)
+      if (portForwardsChanged) {
+        engine.setPortForwards(updated.portForwards) { res ->
+          res.onFailure { err ->
+            runOnUiThread {
+              Toast.makeText(
+                this,
+                err.message ?: "端口映射生效失败",
+                Toast.LENGTH_LONG,
+              ).show()
+            }
+          }
+        }
+      }
+      if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+        if (streamParamsChanged) {
+          engine.updateDirectStreamConfig(
+            width = updated.width,
+            height = updated.height,
+            fps = updated.streamFps,
+            bitrateMbps = updated.targetBitrateMbps,
+            useVirtualDisplay = updated.useVirtualDisplay,
+            privacyScreen = updated.privacyScreen,
+            redirectAudio = updated.redirectAudio,
+            lockOnDisconnect = updated.lockOnDisconnect,
+            streamScalePercent = updated.streamScalePercent,
+            blockHostInput = updated.blockHostInput,
+          )
+        }
       } else {
-        engine.updateBitrateCap(updated.targetBitrateMbps, updated.codecMode)
+        val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
+        if (resolutionChanged && !engine.updateRdpDisplayLayout(updated.width, updated.height)) {
+          engine.disconnect()
+          engine.connect(updated)
+        } else {
+          engine.updateBitrateCap(updated.targetBitrateMbps, updated.codecMode)
+        }
       }
     }
   }
@@ -1278,6 +1304,8 @@ private fun RemoteSessionScreen(
 ) {
   var toolbarExpanded by remember { mutableStateOf(false) }
   var showShortcutEditor by remember { mutableStateOf(false) }
+  var showPortForwardDialog by remember { mutableStateOf(false) }
+  var editingPortForwardRule by remember { mutableStateOf<PortForwardRule?>(null) }
   var showAccessibilityGuide by remember { mutableStateOf(false) }
   var showOverlayPermissionGuide by remember { mutableStateOf(false) }
   var showTouchpadGestureGuide by remember { mutableStateOf(false) }
@@ -1295,6 +1323,7 @@ private fun RemoteSessionScreen(
   var expandResPicker by remember { mutableStateOf(false) }
   var expandScalePicker by remember { mutableStateOf(false) }
   var expandProtocolConfig by remember { mutableStateOf(false) }
+  var expandPortForward by remember { mutableStateOf(false) }
   var networkInlineNotice by remember { mutableStateOf<String?>(null) }
   var showStatsHud by remember { mutableStateOf(true) }
   var wasToolbarExpanded by remember { mutableStateOf(false) }
@@ -1528,6 +1557,24 @@ private fun RemoteSessionScreen(
       prevImeBottomPx = prevImeBottomPx,
     )
     val imeEngaged = imeVisible || imePhase.isOpening
+    var standaloneAccessoryFallbackVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(softKeyboardActive, imeVisible, imePhase.isOpening, imePhase.isClosing) {
+      if (!softKeyboardActive || imeVisible || imePhase.isOpening || imePhase.isClosing) {
+        standaloneAccessoryFallbackVisible = false
+      } else {
+        delay(320L)
+        if (softKeyboardActive && !imeVisible && !imePhase.isOpening && !imePhase.isClosing) {
+          standaloneAccessoryFallbackVisible = true
+        }
+      }
+    }
+    val accessoryBarRevealFraction = resolveFloatingAccessoryBarRevealFraction(
+      imeVisible = imeVisible,
+      imeProgress = imePhase.progress,
+      isImeOpening = imePhase.isOpening,
+      isImeClosing = imePhase.isClosing,
+      standaloneAccessoryFallbackVisible = standaloneAccessoryFallbackVisible,
+    )
     val defaultPcBarHeightPx = with(imeDensity) { 40.dp.roundToPx() }
     val effectivePcBarHeightPx = if (toolbarExpanded || viewOnly) {
       0f
@@ -1639,7 +1686,7 @@ private fun RemoteSessionScreen(
         currentTargetPanPx = desiredRestingPanPx
         wasCaretValid = imeEngaged && caretState.valid
 
-        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor) {
+        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor && !showPortForwardDialog) {
           if (softKeyboardActive) {
             onToggleSoftKeyboard(false)
           }
@@ -1942,10 +1989,17 @@ private fun RemoteSessionScreen(
     }
 
     if (!toolbarExpanded) {
+      val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
+        rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
+      } else {
+        0
+      }
       DraggableSessionFloatingButtons(
         isConnected = isConnected,
         keyboardActive = softKeyboardActive || imeVisible,
         viewOnly = viewOnly,
+        accessoryBarHeightPx = reservedAccessoryBarHeightPx,
+        accessoryRevealFraction = accessoryBarRevealFraction,
         overlayRegistry = overlayRegistry,
         onOpenPanel = { toolbarExpanded = true },
         onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
@@ -2881,6 +2935,176 @@ private fun RemoteSessionScreen(
                         }
                       }
                     }
+
+                    // 双向 TCP 端口映射（可展开/收起，位于“网络与线路”页面最底部）
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        val enabledCount = profile.portForwards.count { it.enabled }
+                        val activeCount = stats.portForwardStatuses.count { it.active }
+                        val pfSummary = when {
+                          expandPortForward -> "已配置 ${profile.portForwards.size} 条 · 收起"
+                          profile.portForwards.isEmpty() -> "未配置"
+                          else -> "运行 $activeCount/$enabledCount 条"
+                        }
+                        PanelNavRow(
+                          title = "TCP 端口映射",
+                          value = pfSummary,
+                          expanded = expandPortForward,
+                          onClick = { expandPortForward = !expandPortForward },
+                        )
+                        if (expandPortForward) {
+                          Column(
+                            modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                          ) {
+                            HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                            if (profile.transportMode == TransportMode.DIRECT_TCP) {
+                              Text(
+                                text = "直连 TCP 模式未使用加密隧道，暂不支持双向端口映射。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted,
+                              )
+                            } else {
+                              Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                              ) {
+                                Text(
+                                  text = "仅绑定 127.0.0.1 · 实时热生效",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = TextMuted,
+                                )
+                                MinimalChip(
+                                  label = "+ 新增规则",
+                                  selected = true,
+                                  onClick = {
+                                    editingPortForwardRule = null
+                                    showPortForwardDialog = true
+                                  },
+                                )
+                              }
+                              if (stats.reverseForwardUnsupported) {
+                                Surface(
+                                  modifier = Modifier.fillMaxWidth(),
+                                  shape = RoundedCornerShape(8.dp),
+                                  color = StatusWarning.copy(alpha = 0.12f),
+                                  border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.4f)),
+                                ) {
+                                  Text(
+                                    text = "提示：当前被控端版本较旧，暂不支持反向端口映射（正向映射可用）。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StatusWarning,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                  )
+                                }
+                              }
+                              if (profile.portForwards.isEmpty()) {
+                                Text(
+                                  text = "暂无映射规则，点击右上角「+ 新增规则」添加正向或反向端口映射。",
+                                  style = MaterialTheme.typography.bodySmall,
+                                  color = TextMuted,
+                                )
+                              } else {
+                                val statusMap = remember(stats.portForwardStatuses) {
+                                  stats.portForwardStatuses.associateBy { it.ruleId }
+                                }
+                                profile.portForwards.forEachIndexed { idx, rule ->
+                                  val ruleStatus = statusMap[rule.id]
+                                  val isRev = rule.direction == PortForwardDirection.REVERSE
+                                  val title = rule.name.ifBlank { "规则 ${idx + 1}" }
+                                  val mappingDesc = if (isRev) {
+                                    "被控端 127.0.0.1:${rule.remotePort} → 本机 ${rule.localHost.ifBlank { "127.0.0.1" }}:${rule.localPort}"
+                                  } else {
+                                    "本机 127.0.0.1:${rule.localPort} → 被控端 ${rule.remoteHost.ifBlank { "127.0.0.1" }}:${rule.remotePort}"
+                                  }
+                                  val statusPair: Pair<String, Color> = when {
+                                    !rule.enabled -> "已停用" to TextMuted
+                                    ruleStatus != null && ruleStatus.error.isNotBlank() -> ruleStatus.error to StatusDanger
+                                    ruleStatus != null && ruleStatus.active -> {
+                                      val tx = StatsCalculator.formatBytesTotal(ruleStatus.bytesTx)
+                                      val rx = StatsCalculator.formatBytesTotal(ruleStatus.bytesRx)
+                                      "运行中 · ${ruleStatus.activeConns} 连接 · ↑$tx ↓$rx" to StatusSuccess
+                                    }
+                                    else -> "正在同步映射..." to StatusWarning
+                                  }
+                                  Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = AppBackground.copy(alpha = 0.55f),
+                                    border = BorderStroke(1.dp, HairlineBorder),
+                                  ) {
+                                    Column(
+                                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                      MinimalSwitchRow(
+                                        title = "[${rule.direction.label}] $title",
+                                        subtitle = mappingDesc,
+                                        checked = rule.enabled,
+                                        onCheckedChange = { checked ->
+                                          val candidate = normalizePortForwardRules(
+                                            profile.portForwards.map { r ->
+                                              if (r.id == rule.id) r.copy(enabled = checked) else r
+                                            },
+                                          )
+                                          val err = validatePortForwardRules(candidate)
+                                          if (err != null) {
+                                            networkInlineNotice = err
+                                          } else {
+                                            networkInlineNotice = null
+                                            onApplySettings(profile.copy(portForwards = candidate), false)
+                                          }
+                                        },
+                                      )
+                                      Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                      ) {
+                                        Text(
+                                          text = statusPair.first,
+                                          style = MaterialTheme.typography.labelSmall,
+                                          color = statusPair.second,
+                                          maxLines = 2,
+                                          overflow = TextOverflow.Ellipsis,
+                                          modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                          MinimalChip(
+                                            label = "编辑",
+                                            selected = false,
+                                            onClick = {
+                                              editingPortForwardRule = rule
+                                              showPortForwardDialog = true
+                                            },
+                                          )
+                                          MinimalChip(
+                                            label = "删除",
+                                            selected = false,
+                                            onClick = {
+                                              val nextRules = normalizePortForwardRules(
+                                                profile.portForwards.filterNot { it.id == rule.id },
+                                              )
+                                              onApplySettings(profile.copy(portForwards = nextRules), false)
+                                            },
+                                          )
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
 
                   ControlPanelPage.MORE -> {
@@ -3107,13 +3331,18 @@ private fun RemoteSessionScreen(
       }
     }
 
-    if ((softKeyboardActive || imeEngaged) && !toolbarExpanded && !viewOnly) {
+    if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !toolbarExpanded && !viewOnly) {
       val panStepPx = with(imeDensity) { 80.dp.toPx() }
+      val curBarHeightPx = (rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx).toFloat()
       SoftKeyboardAccessoryBar(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .windowInsetsPadding(WindowInsets.ime)
-          .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar")
+          .graphicsLayer {
+            val hidden = accessoryBarRevealFraction <= 0.001f
+            alpha = if (hidden) 0f else 1f
+            translationY = curBarHeightPx * (1f - accessoryBarRevealFraction)
+          }
           .onSizeChanged { size ->
             if (size.height > 0) {
               rememberedPcBarHeightPx = size.height
@@ -3157,6 +3386,32 @@ private fun RemoteSessionScreen(
         onDismiss = {
           showShortcutEditor = false
           onRestoreSoftKeyboardFocus()
+        },
+      )
+    }
+
+    if (showPortForwardDialog) {
+      PortForwardRuleDialog(
+        existingRule = editingPortForwardRule,
+        existingRules = profile.portForwards,
+        onSave = { savedRule ->
+          val nextRules = normalizePortForwardRules(
+            if (editingPortForwardRule != null) {
+              profile.portForwards.map { if (it.id == savedRule.id) savedRule else it }
+            } else {
+              profile.portForwards + savedRule
+            },
+          )
+          networkInlineNotice = null
+          showPortForwardDialog = false
+          editingPortForwardRule = null
+          focusManager.clearFocus(force = true)
+          onApplySettings(profile.copy(portForwards = nextRules), false)
+        },
+        onDismiss = {
+          showPortForwardDialog = false
+          editingPortForwardRule = null
+          focusManager.clearFocus(force = true)
         },
       )
     }
@@ -3973,6 +4228,37 @@ internal fun resolveFloatingSessionLayoutPx(
   }
 }
 
+internal fun resolveFloatingAccessoryBarRevealFraction(
+  imeVisible: Boolean,
+  imeProgress: Float,
+  isImeOpening: Boolean,
+  isImeClosing: Boolean,
+  standaloneAccessoryFallbackVisible: Boolean,
+): Float = when {
+  imeVisible || isImeOpening || isImeClosing -> imeProgress.coerceIn(0f, 1f)
+  standaloneAccessoryFallbackVisible -> 1f
+  else -> 0f
+}
+
+internal fun resolveFloatingBottomInsetPx(
+  baseBottomInsetPx: Int,
+  imeBottomPx: Int,
+  accessoryBarHeightPx: Int,
+  accessoryRevealFraction: Float = 1f,
+): Int {
+  val effectiveAccessoryPx = (accessoryBarHeightPx.coerceAtLeast(0).toFloat() * accessoryRevealFraction.coerceIn(0f, 1f)).roundToInt()
+  return maxOf(
+    baseBottomInsetPx.coerceAtLeast(0),
+    imeBottomPx.coerceAtLeast(0) + effectiveAccessoryPx,
+  )
+}
+
+internal fun shouldSnapFloatingButtonOffset(
+  isAnyButtonDragging: Boolean,
+  lastBounds: FloatingButtonBoundsPx,
+  currentBounds: FloatingButtonBoundsPx,
+): Boolean = isAnyButtonDragging || lastBounds != currentBounds
+
 internal data class TouchpadMouseButtonsLayoutPx(
   val bounds: FloatingButtonBoundsPx,
   val leftPx: Pair<Float, Float>,
@@ -4586,6 +4872,8 @@ private fun DraggableSessionFloatingButtons(
   isConnected: Boolean,
   keyboardActive: Boolean,
   viewOnly: Boolean,
+  accessoryBarHeightPx: Int = 0,
+  accessoryRevealFraction: Float = 1f,
   overlayRegistry: OverlayBoundsRegistry,
   onOpenPanel: () -> Unit,
   onToggleKeyboard: () -> Unit,
@@ -4612,10 +4900,26 @@ private fun DraggableSessionFloatingButtons(
   var activeDragButton by remember { mutableStateOf<FloatingSessionButton?>(null) }
   var anchorButton by remember { mutableStateOf(FloatingSessionButton.CONTROL) }
 
+  val insetDensity = LocalDensity.current
+  val topAndHorizontalInsets = WindowInsets.safeDrawing.only(
+    WindowInsetsSides.Horizontal + WindowInsetsSides.Top,
+  )
+  val baseBottomInsetPx = WindowInsets.systemBars
+    .union(WindowInsets.displayCutout)
+    .getBottom(insetDensity)
+  val imeBottomPx = WindowInsets.ime.getBottom(insetDensity)
+  val effectiveBottomInsetPx = resolveFloatingBottomInsetPx(
+    baseBottomInsetPx = baseBottomInsetPx,
+    imeBottomPx = imeBottomPx,
+    accessoryBarHeightPx = accessoryBarHeightPx,
+    accessoryRevealFraction = accessoryRevealFraction,
+  )
+
   BoxWithConstraints(
     modifier = Modifier
       .fillMaxSize()
-      .safeDrawingPadding(),
+      .windowInsetsPadding(topAndHorizontalInsets)
+      .padding(bottom = with(insetDensity) { effectiveBottomInsetPx.toDp() }),
   ) {
     val density = LocalDensity.current
     val containerWidthPx = with(density) { maxWidth.toPx() }
@@ -4756,9 +5060,16 @@ private fun DraggableFloatingIconButton(
   val touchSlop = LocalViewConfiguration.current.touchSlop
   val targetOffset = IntOffset(targetLeftPx.roundToInt(), targetTopPx.roundToInt())
   val animOffset = remember(buttonId) { Animatable(targetOffset, IntOffset.VectorConverter) }
-  LaunchedEffect(targetOffset, isAnyButtonDragging) {
-    if (isAnyButtonDragging) {
+  var lastStableBounds by remember(buttonId) { mutableStateOf(bounds) }
+  val snapImmediate = shouldSnapFloatingButtonOffset(
+    isAnyButtonDragging = isAnyButtonDragging,
+    lastBounds = lastStableBounds,
+    currentBounds = bounds,
+  )
+  LaunchedEffect(targetOffset, bounds, isAnyButtonDragging) {
+    if (shouldSnapFloatingButtonOffset(isAnyButtonDragging, lastStableBounds, bounds)) {
       animOffset.snapTo(targetOffset)
+      lastStableBounds = bounds
     } else if (animOffset.value != targetOffset) {
       animOffset.animateTo(
         targetValue = targetOffset,
@@ -4769,7 +5080,7 @@ private fun DraggableFloatingIconButton(
       )
     }
   }
-  val placedOffset = if (isAnyButtonDragging) targetOffset else animOffset.value
+  val placedOffset = if (snapImmediate) targetOffset else animOffset.value
 
   val livePlacedLeftPx = rememberUpdatedState(placedOffset.x.toFloat())
   val livePlacedTopPx = rememberUpdatedState(placedOffset.y.toFloat())
@@ -5034,6 +5345,196 @@ private fun SoftKeyboardAccessoryBar(
         borderColor = StatusWarning.copy(alpha = 0.55f),
         onClick = onDismissKeyboard,
       )
+    }
+  }
+}
+
+@Composable
+private fun PortForwardRuleDialog(
+  existingRule: PortForwardRule?,
+  existingRules: List<PortForwardRule>,
+  onSave: (PortForwardRule) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var direction by remember(existingRule) {
+    mutableStateOf(existingRule?.direction ?: PortForwardDirection.FORWARD)
+  }
+  var nameText by remember(existingRule) { mutableStateOf(existingRule?.name.orEmpty()) }
+  var localPortText by remember(existingRule) {
+    mutableStateOf(existingRule?.localPort?.takeIf { it > 0 }?.toString().orEmpty())
+  }
+  var remotePortText by remember(existingRule) {
+    mutableStateOf(existingRule?.remotePort?.takeIf { it > 0 }?.toString().orEmpty())
+  }
+  var targetHostText by remember(existingRule) {
+    mutableStateOf(
+      if (existingRule != null) {
+        if (existingRule.direction == PortForwardDirection.REVERSE) {
+          existingRule.localHost.ifBlank { "127.0.0.1" }
+        } else {
+          existingRule.remoteHost.ifBlank { "127.0.0.1" }
+        }
+      } else {
+        "127.0.0.1"
+      }
+    )
+  }
+  var validationError by remember(existingRule) { mutableStateOf<String?>(null) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      modifier = Modifier
+        .fillMaxWidth(0.92f)
+        .widthIn(max = 460.dp),
+      shape = RoundedCornerShape(16.dp),
+      color = SurfaceBase,
+      border = BorderStroke(1.dp, BorderStrong),
+    ) {
+      Column(
+        modifier = Modifier
+          .padding(16.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text = if (existingRule == null) "新增 TCP 端口映射" else "编辑 TCP 端口映射",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = TextPrimary,
+        )
+
+        SegmentedControl(
+          options = listOf("正向（访问被控端）", "反向（被控端访问我）"),
+          selectedIndex = if (direction == PortForwardDirection.REVERSE) 1 else 0,
+          onSelect = { idx ->
+            direction = if (idx == 1) PortForwardDirection.REVERSE else PortForwardDirection.FORWARD
+            validationError = null
+          },
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        MinimalCompactTextField(
+          value = nameText,
+          onValueChange = { nameText = it },
+          label = "规则名称（可选）",
+          placeholder = "如 Web 调试 / 本地服务",
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          MinimalCompactTextField(
+            value = localPortText,
+            onValueChange = {
+              localPortText = it.filter(Char::isDigit).take(5)
+              validationError = null
+            },
+            label = "控制端端口（本机）",
+            placeholder = "1-65535",
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.weight(1f),
+          )
+          MinimalCompactTextField(
+            value = remotePortText,
+            onValueChange = {
+              remotePortText = it.filter(Char::isDigit).take(5)
+              validationError = null
+            },
+            label = "被控端端口（远端）",
+            placeholder = "1-65535",
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.weight(1f),
+          )
+        }
+
+        MinimalCompactTextField(
+          value = targetHostText,
+          onValueChange = {
+            targetHostText = it
+            validationError = null
+          },
+          label = if (direction == PortForwardDirection.REVERSE) "本机目标地址" else "被控端目标地址",
+          placeholder = "默认 127.0.0.1",
+          fontFamily = FontFamily.Monospace,
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        Text(
+          text = if (direction == PortForwardDirection.REVERSE) {
+            "反向：在被控端监听 127.0.0.1:被控端端口，经加密隧道转发到控制端 目标地址:控制端端口。"
+          } else {
+            "正向：在本机监听 127.0.0.1:控制端端口，经加密隧道转发到被控端 目标地址:被控端端口。"
+          },
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+
+        if (!validationError.isNullOrBlank()) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp),
+            color = StatusDanger.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+          ) {
+            Text(
+              text = validationError.orEmpty(),
+              style = MaterialTheme.typography.bodySmall,
+              color = StatusDanger,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            )
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.End,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          TextButton(onClick = onDismiss) {
+            Text("取消")
+          }
+          Spacer(modifier = Modifier.width(6.dp))
+          Button(
+            onClick = {
+              val lp = localPortText.toIntOrNull() ?: 0
+              val rp = remotePortText.toIntOrNull() ?: 0
+              val host = targetHostText.trim().ifBlank { "127.0.0.1" }
+              val rule = PortForwardRule(
+                id = existingRule?.id?.takeIf { it.isNotBlank() } ?: "",
+                name = nameText.trim(),
+                direction = direction,
+                enabled = existingRule?.enabled ?: true,
+                localPort = lp,
+                remotePort = rp,
+                remoteHost = if (direction == PortForwardDirection.FORWARD) host else "127.0.0.1",
+                localHost = if (direction == PortForwardDirection.REVERSE) host else "127.0.0.1",
+              )
+              val candidate = normalizePortForwardRules(
+                if (existingRule != null) {
+                  existingRules.map { if (it.id == existingRule.id) rule else it }
+                } else {
+                  existingRules + rule
+                },
+              )
+              val err = validatePortForwardRules(candidate)
+              if (err != null) {
+                validationError = err
+                return@Button
+              }
+              val saved = if (existingRule != null) {
+                candidate.firstOrNull { it.id == existingRule.id } ?: rule
+              } else {
+                candidate.last()
+              }
+              onSave(saved)
+            },
+          ) {
+            Text("保存规则")
+          }
+        }
+      }
     }
   }
 }

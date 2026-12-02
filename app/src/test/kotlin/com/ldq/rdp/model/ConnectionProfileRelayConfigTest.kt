@@ -159,4 +159,41 @@ class ConnectionProfileRelayConfigTest {
       initialEditorRelayPoolIds(freshManual, samplePool, emptyList()),
     )
   }
+
+  @Test
+  fun normalizeAndValidatePortForwardRulesChecksPortsAndConflicts() {
+    val raw = listOf(
+      PortForwardRule(id = "", name = " Web ", direction = PortForwardDirection.FORWARD, enabled = true, localPort = 18080, remotePort = 8080, remoteHost = ""),
+      PortForwardRule(id = "r1", name = "API", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 9000, remotePort = 19000, localHost = " 127.0.0.1 "),
+    )
+    val norm = normalizePortForwardRules(raw)
+    assertEquals(2, norm.size)
+    assertEquals("Web", norm[0].name)
+    assertEquals("127.0.0.1", norm[0].remoteHost)
+    assertEquals("127.0.0.1", norm[1].localHost)
+    assertNull(validatePortForwardRules(norm))
+
+    val outOfRange = listOf(PortForwardRule(id = "bad", localPort = 0, remotePort = 80))
+    assertNotNull(validatePortForwardRules(outOfRange))
+
+    for (reserved in listOf(3389, 34880, 34881, 34890)) {
+      val revReserved = listOf(
+        PortForwardRule(id = "rev-$reserved", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 10000, remotePort = reserved),
+      )
+      assertNotNull(validatePortForwardRules(revReserved))
+    }
+
+    val dupFwd = listOf(
+      PortForwardRule(id = "f1", direction = PortForwardDirection.FORWARD, enabled = true, localPort = 18080, remotePort = 80),
+      PortForwardRule(id = "f2", direction = PortForwardDirection.FORWARD, enabled = true, localPort = 18080, remotePort = 81),
+    )
+    assertNotNull(validatePortForwardRules(dupFwd))
+    assertNull(validatePortForwardRules(listOf(dupFwd[0], dupFwd[1].copy(enabled = false))))
+
+    val dupRev = listOf(
+      PortForwardRule(id = "r1", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 9001, remotePort = 19001),
+      PortForwardRule(id = "r2", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 9002, remotePort = 19001),
+    )
+    assertNotNull(validatePortForwardRules(dupRev))
+  }
 }

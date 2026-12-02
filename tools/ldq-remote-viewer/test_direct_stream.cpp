@@ -1265,6 +1265,117 @@ void testHostUpdatingModalAndProtocolJson() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testPortForwardHudAndJson() {
+  // 1. JSON config + telemetry roundtrip + validation checks.
+  ViewerConfig parsedCfg{};
+  const std::string initJson =
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","transportMode":"P2P_FIRST","portForwards":[{"id":"f1","name":"Web","direction":"forward","enabled":true,"localPort":18080,"remotePort":8080,"remoteHost":"127.0.0.1"},{"id":"r1","name":"LocalAPI","direction":"reverse","enabled":true,"localPort":9000,"remotePort":19000,"localHost":"127.0.0.1"}]})";
+  assert(parseViewerConfigJson(initJson, parsedCfg));
+  assert(parsedCfg.portForwards.size() == 2);
+  assert(parsedCfg.portForwards[0].direction == "forward" && parsedCfg.portForwards[0].localPort == 18080);
+  assert(parsedCfg.portForwards[1].direction == "reverse" && parsedCfg.portForwards[1].remotePort == 19000);
+
+  std::string valErr;
+  assert(validatePortForwardRules(parsedCfg.portForwards, valErr));
+  std::vector<PortForwardRule> badReserved = {
+      {"bad", "RDP", "reverse", true, 13389, 3389, "127.0.0.1", "127.0.0.1"},
+  };
+  assert(!validatePortForwardRules(badReserved, valErr) && !valErr.empty());
+  std::vector<PortForwardRule> badDupFwd = {
+      {"f1", "A", "forward", true, 18080, 80, "127.0.0.1", "127.0.0.1"},
+      {"f2", "B", "forward", true, 18080, 81, "127.0.0.1", "127.0.0.1"},
+  };
+  assert(!validatePortForwardRules(badDupFwd, valErr));
+  badDupFwd[1].enabled = false;
+  assert(validatePortForwardRules(badDupFwd, valErr));
+
+  ControlMessage cm{};
+  const std::string statsJson =
+      R"({"cmd":"stats","connected":true,"reverseForwardUnsupported":true,"portForwards":[],"portForwardStatuses":[{"ruleId":"f1","direction":"forward","enabled":true,"active":true,"localPort":18080,"remotePort":8080,"activeConns":2,"bytesTx":1024,"bytesRx":4096,"error":""}]})";
+  assert(parseControlMessageJson(statsJson, cm));
+  assert(cm.cmd == "stats");
+  assert(cm.telemetry.hasPortForwards && cm.telemetry.portForwards.empty());
+  assert(cm.telemetry.reverseForwardUnsupported);
+  assert(cm.telemetry.portForwardStatuses.size() == 1);
+  assert(cm.telemetry.portForwardStatuses[0].active && cm.telemetry.portForwardStatuses[0].activeConns == 2);
+  assert(cm.telemetry.portForwardStatuses[0].bytesTx == 1024 && cm.telemetry.portForwardStatuses[0].bytesRx == 4096);
+
+  // 2. HUD Page 3 ("网络与线路") collapsible TCP port forwarding section & rule actions.
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQViewerPortFwdTestOwner";
+  ::RegisterClassW(&wc);
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      120, 120, 1280, 860, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  std::vector<PortForwardRule> appliedRules;
+  int applyCount = 0;
+  HudCallbacks cb{};
+  cb.onApplyPortForwards = [&](const std::vector<PortForwardRule>& rules) {
+    appliedRules = rules;
+    ++applyCount;
+  };
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, std::move(cb)));
+
+  ViewerTelemetry tel{};
+  tel.connected = true;
+  tel.reverseForwardUnsupported = true;
+  tel.routes = {{"p2p-v4", "P2P v4", "198.51.100.2:50000", true, 12.0, 0.0, true, false}};
+  tel.portForwardStatuses = {
+      {"f1", "forward", true, true, 18080, 8080, 1, 2048, 8192, ""},
+  };
+
+  hud.updateState(parsedCfg, tel, 1920, 1080, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  hud.setActiveTab(3);
+
+  // Starts collapsed by default at the bottom of "网络与线路".
+  assert(!hud.isPortForwardExpandedForTest());
+  assert(hud.hasPanelHitLabel(L"TCP 端口映射"));
+  assert(!hud.hasPanelHitLabel(L"+ 新增规则"));
+
+  // Expand cleanly.
+  assert(hud.clickPanelItemForTest(L"TCP 端口映射"));
+  assert(hud.isPortForwardExpandedForTest());
+  assert(hud.hasPanelHitLabel(L"+ 新增规则"));
+  assert(hud.hasPanelText(L"提示：被控端版本较旧，暂不支持反向端口映射（正向仍可用）。"));
+  assert(hud.hasPanelHitLabel(L"[正向] Web"));
+
+  // Toggle first rule switch -> disables rule and triggers callback.
+  assert(hud.clickPanelItemForTest(L"[正向] Web"));
+  assert(applyCount == 1);
+  assert(appliedRules.size() == 2 && !appliedRules[0].enabled);
+
+  // Delete first rule ("删除" hits the first delete chip matching rule f1).
+  assert(hud.clickPanelItemForTest(L"删除"));
+  assert(applyCount == 2);
+  assert(appliedRules.size() == 1 && appliedRules[0].id == "r1");
+
+  // DIRECT_TCP hides tunnel-only add button and shows explanation.
+  ViewerConfig directCfg = parsedCfg;
+  directCfg.transportMode = "DIRECT_TCP";
+  hud.updateState(directCfg, tel, 1920, 1080, true, false, false, false, {}, false);
+  assert(hud.isPortForwardExpandedForTest());
+  assert(!hud.hasPanelHitLabel(L"+ 新增规则"));
+  assert(hud.hasPanelText(L"直连 TCP 模式未使用加密隧道，暂不支持双向端口映射。"));
+
+  // Collapse again cleanly.
+  assert(hud.clickPanelItemForTest(L"TCP 端口映射"));
+  assert(!hud.isPortForwardExpandedForTest());
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 }  // namespace
 
 int main() {
@@ -1283,6 +1394,7 @@ int main() {
   testHudControlPanelSubLabels();
   testFixedResolutionAspectWindowLock();
   testHostUpdatingModalAndProtocolJson();
+  testPortForwardHudAndJson();
   std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, and MF H.264 decoder checks\n");
   return 0;
 }

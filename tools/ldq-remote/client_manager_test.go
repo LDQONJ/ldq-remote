@@ -1553,3 +1553,174 @@ func TestNormalizeClientStreamDimensionsPreservesPortraitResolutions(t *testing.
 		t.Fatalf("got %dx%d, want 2560x2400", w, h)
 	}
 }
+
+func TestViewerPortForwardIPCPersistenceAndValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+
+	reservePort := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reservePort: %v", err)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return p
+	}
+	fwdPort := reservePort()
+	revPort := reservePort()
+
+	initialRule := tunnel.PortForwardRule{
+		ID:         "fwd-web",
+		Name:       "Web",
+		Direction:  tunnel.PortForwardForward,
+		Enabled:    true,
+		LocalPort:  fwdPort,
+		RemotePort: 8080,
+	}
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		ID:            "pf-prof-1",
+		Name:          "PFHost",
+		TransportMode: TransportP2PFirst,
+		TunnelServer:  "relay.example.com:34880",
+		TunnelRoom:    "pf-room",
+		TunnelToken:   "pf-token",
+		PortForwards:  []tunnel.PortForwardRule{initialRule},
+	})
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile initial: %v", err)
+	}
+
+	// Saving again with PortForwards==nil (like legacy form submit) must preserve saved PortForwards.
+	withoutRules := prof
+	withoutRules.PortForwards = nil
+	snapSaved, err := app.SaveRemoteProfile(withoutRules)
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile preserve: %v", err)
+	}
+	if len(snapSaved.Profiles) != 1 || len(snapSaved.Profiles[0].PortForwards) != 1 || snapSaved.Profiles[0].PortForwards[0].LocalPort != fwdPort {
+		t.Fatalf("expected omitted PortForwards to preserve existing rules, got %+v", snapSaved.Profiles)
+	}
+
+	hub := tunnel.NewPortForwardHub(prof.PortForwards)
+	defer hub.Close()
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		t.Fatalf("startViewerControlBridge: %v", err)
+	}
+	defer bridge.Close()
+
+	active := &activeClientSession{
+		profile:      prof,
+		viewerBridge: bridge,
+		fwdHub:       hub,
+		usingBuiltIn: true,
+	}
+	app.clientMu.Lock()
+	app.activeClient = active
+	app.clientMu.Unlock()
+	bridge.bindSession(active)
+
+	initP := buildViewerInitPayload(prof, "127.0.0.1", 3389, bridge.Addr(), bridge.token)
+	if len(initP.PortForwards) != 1 || initP.PortForwards[0].ID != "fwd-web" {
+		t.Fatalf("expected viewer init payload to include portForwards, got %+v", initP.PortForwards)
+	}
+
+	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial bridge: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+	time.Sleep(60 * time.Millisecond)
+
+	bridge.SendStats(app.buildSessionViewSnapshot(active))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	scanner := bufio.NewScanner(conn)
+	if !scanner.Scan() {
+		t.Fatalf("expected initial stats frame: %v", scanner.Err())
+	}
+	var st1 viewerStatsPayload
+	if err := json.Unmarshal(scanner.Bytes(), &st1); err != nil {
+		t.Fatalf("unmarshal initial stats: %v", err)
+	}
+	if len(st1.PortForwards) != 1 || len(st1.PortForwardStatuses) != 1 || st1.PortForwardStatuses[0].LocalPort != fwdPort {
+		t.Fatalf("expected forward rule status in initial stats, got %+v", st1)
+	}
+	if c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwdPort), 200*time.Millisecond); dialErr != nil {
+		t.Fatalf("expected initial forward listener %d to accept connections: %v", fwdPort, dialErr)
+	} else {
+		_ = c.Close()
+	}
+
+	// 1) Invalid reserved reverse port (3389) via IPC must emit port_forwards_failed and keep profile intact.
+	_, _ = conn.Write([]byte(`{"cmd":"set_port_forwards","portForwards":[{"id":"bad","name":"RDP","direction":"reverse","enabled":true,"localPort":13389,"remotePort":3389}]}` + "\n"))
+	gotFailed := false
+	for !gotFailed {
+		if !scanner.Scan() {
+			t.Fatalf("expected port_forwards_failed frame, err=%v", scanner.Err())
+		}
+		var msg struct {
+			Cmd     string `json:"cmd"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) == nil && msg.Cmd == "port_forwards_failed" {
+			if msg.Message == "" {
+				t.Fatalf("expected non-empty error message in port_forwards_failed")
+			}
+			gotFailed = true
+		}
+	}
+
+	// 2) Valid live IPC update: disable fwd-web and add reverse rule; must persist & push fresh stats.
+	updatePayload := fmt.Sprintf(`{"cmd":"set_port_forwards","portForwards":[{"id":"fwd-web","name":"Web","direction":"forward","enabled":false,"localPort":%d,"remotePort":8080},{"id":"rev-api","name":"API","direction":"reverse","enabled":true,"localPort":19000,"remotePort":%d}]}`, fwdPort, revPort)
+	_, _ = conn.Write([]byte(updatePayload + "\n"))
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap, err := app.GetRemoteClientSnapshot()
+		if err == nil && len(snap.Profiles) == 1 && len(snap.Profiles[0].PortForwards) == 2 && !snap.Profiles[0].PortForwards[0].Enabled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for persisted port forwards, last snap=%+v", snap)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify fresh stats reflects 2 rules (fwd disabled, rev present) and forward listener stopped.
+	var gotStats bool
+	for !gotStats {
+		if !scanner.Scan() {
+			t.Fatalf("expected updated stats frame, err=%v", scanner.Err())
+		}
+		var msg viewerStatsPayload
+		if json.Unmarshal(scanner.Bytes(), &msg) == nil && msg.Cmd == "stats" && len(msg.PortForwards) == 2 {
+			gotStats = true
+			if msg.PortForwards[0].Enabled || !msg.PortForwards[1].Enabled || msg.PortForwards[1].Direction != tunnel.PortForwardReverse {
+				t.Fatalf("unexpected updated portForwards in stats: %+v", msg.PortForwards)
+			}
+		}
+	}
+	if c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwdPort), 200*time.Millisecond); dialErr == nil {
+		_ = c.Close()
+		t.Fatalf("expected disabled forward port %d to refuse connections", fwdPort)
+	}
+
+	// 3) Explicit empty array [] clears rules cleanly (not treated as omitted).
+	_, _ = conn.Write([]byte(`{"cmd":"set_port_forwards","portForwards":[]}` + "\n"))
+	deadline2 := time.Now().Add(3 * time.Second)
+	for {
+		snap, err := app.GetRemoteClientSnapshot()
+		if err == nil && len(snap.Profiles) == 1 && len(snap.Profiles[0].PortForwards) == 0 {
+			break
+		}
+		if time.Now().After(deadline2) {
+			t.Fatalf("timed out waiting for cleared port forwards, last snap=%+v", snap)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

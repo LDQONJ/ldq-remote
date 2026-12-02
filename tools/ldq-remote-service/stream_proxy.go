@@ -25,7 +25,12 @@ const (
 	streamTypeStreamVideoUni  byte = 4
 	streamTypeStreamCtrlMedia byte = 5
 	streamTypeWallpaper       byte = 7
+	streamTypeForwardCtrl     byte = 8
+	streamTypeForwardTCP      byte = 9
 	maxWallpaperFrameBytes         = 256 * 1024
+
+	fwdCtrlSyncReverse   byte = 0x01
+	fwdCtrlReverseStatus byte = 0x02
 
 	streamMsgVideoFrame      byte = 0x01
 	streamMsgCursorState     byte = 0x03
@@ -80,7 +85,24 @@ func resolveUDP4(addr string) (*net.UDPAddr, error) {
 	return nil, fmt.Errorf("no IPv4 address resolved for %q", addr)
 }
 
+type countingReader struct {
+	r   io.Reader
+	add func(uint64)
+}
+
+func (c countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && c.add != nil {
+		c.add(uint64(n))
+	}
+	return n, err
+}
+
 func proxyStreamTCP(stream *quic.Stream, tcpConn net.Conn) {
+	proxyStreamTCPWithCounters(stream, tcpConn, nil, nil)
+}
+
+func proxyStreamTCPWithCounters(stream *quic.Stream, tcpConn net.Conn, onRx, onTx func(uint64)) {
 	defer stream.Close()
 	defer tcpConn.Close()
 
@@ -89,7 +111,11 @@ func proxyStreamTCP(stream *quic.Stream, tcpConn net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(tcpConn, stream)
+		var src io.Reader = stream
+		if onRx != nil {
+			src = countingReader{r: stream, add: onRx}
+		}
+		_, _ = io.Copy(tcpConn, src)
 		if tc, ok := tcpConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		} else {
@@ -99,7 +125,11 @@ func proxyStreamTCP(stream *quic.Stream, tcpConn net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(stream, tcpConn)
+		var src io.Reader = tcpConn
+		if onTx != nil {
+			src = countingReader{r: tcpConn, add: onTx}
+		}
+		_, _ = io.Copy(stream, src)
 		_ = stream.Close()
 	}()
 

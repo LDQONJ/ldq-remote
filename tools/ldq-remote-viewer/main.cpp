@@ -1050,12 +1050,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (const auto& m : batch) {
           if (m.cmd == "stats") {
             app->telemetry = m.telemetry;
+            if (m.telemetry.hasPortForwards) {
+              app->cfg.portForwards = m.telemetry.portForwards;
+            }
             if (!m.telemetry.notice.empty() && !app->transientNoticeActive) {
               app->statusNotice = m.telemetry.notice;
             }
             refreshHudState(app);
           } else if (m.cmd == "route_switch_failed") {
             setTransientStatusNotice(app, m.message.empty() ? "切换线路失败" : m.message, 5000);
+          } else if (m.cmd == "port_forwards_failed") {
+            setTransientStatusNotice(app, m.message.empty() ? "端口映射设置失败" : m.message, 5000);
           } else if (m.cmd == "host_updating") {
             enterHostUpdatingState(app, m.waitSec, m.message);
           } else if (m.cmd == "reconnect" && !m.reconnectHost.empty() && m.reconnectPort > 0) {
@@ -1371,6 +1376,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     setTransientStatusNotice(app.get(), "正在切换传输线路", 5000);
     app->ctrl.sendSwitchRoute(kind, addr);
+  };
+  hudCb.onApplyPortForwards = [&](const std::vector<ldq_viewer::PortForwardRule>& rules) {
+    app->cfg.portForwards = ldq_viewer::normalizePortForwardRules(rules);
+    app->ctrl.sendSetPortForwards(app->cfg.portForwards);
+    refreshHudState(app.get());
   };
   hudCb.onToggleIntercept = [&](bool enabled) {
     applyInterceptToggle(app.get(), enabled, true);

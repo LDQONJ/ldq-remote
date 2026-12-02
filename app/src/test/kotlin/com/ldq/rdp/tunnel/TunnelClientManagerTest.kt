@@ -2,6 +2,8 @@ package com.ldq.rdp.tunnel
 
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.PortForwardDirection
+import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.RelayPoolState
 import com.ldq.rdp.model.RelayServerEntry
@@ -953,5 +955,96 @@ class TunnelClientManagerTest {
     assertEquals(0L, parsed["p2p-1"]?.latencyMs)
     assertEquals("relay", parsed["rel-1"]?.probeRoute)
     assertEquals(145L, parsed["rel-1"]?.latencyMs)
+  }
+
+  @Test
+  fun portForwardsStartConfigStatusParsingAndLiveBridgeUpdate() {
+    val rules = listOf(
+      PortForwardRule(
+        id = "f1",
+        name = "Web",
+        direction = PortForwardDirection.FORWARD,
+        enabled = true,
+        localPort = 18080,
+        remotePort = 8080,
+      ),
+      PortForwardRule(
+        id = "r1",
+        name = "LocalDbg",
+        direction = PortForwardDirection.REVERSE,
+        enabled = true,
+        localPort = 9222,
+        remotePort = 19222,
+      ),
+    )
+    val profile = ConnectionProfile(
+      id = "pf-pc",
+      name = "PF PC",
+      host = "",
+      tunnelServer = "203.0.113.10:34880",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      portForwards = rules,
+    )
+    val epCfg = TunnelClientManager.resolveEndpointConfig(profile, "/tmp/id")
+    assertEquals(2, epCfg.portForwards.size)
+    val startJson = TunnelClientManager.buildStartConfigJson(epCfg)
+    assertTrue(startJson.contains(""""portForwards":["""))
+    assertTrue(startJson.contains(""""direction":"forward""""))
+    assertTrue(startJson.contains(""""direction":"reverse""""))
+    assertTrue(startJson.contains(""""remotePort":19222"""))
+
+    val rawStatus = """
+      {
+        "connected": true,
+        "mode": "p2p",
+        "modeLabel": "UDP P2P IPv4",
+        "reverseForwardUnsupported": true,
+        "portForwardStatuses": [
+          {"ruleId":"f1","direction":"forward","enabled":true,"active":true,"localPort":18080,"remotePort":8080,"activeConns":3,"bytesTx":512,"bytesRx":2048,"error":""}
+        ]
+      }
+    """.trimIndent()
+    val snap = TunnelClientManager.parseStatusJson(rawStatus)
+      ?: throw AssertionError("expected parsed status")
+    assertTrue(snap.reverseForwardUnsupported)
+    assertEquals(1, snap.portForwardStatuses.size)
+    assertEquals(3, snap.portForwardStatuses[0].activeConns)
+    assertEquals(2048L, snap.portForwardStatuses[0].bytesRx)
+
+    val stats = ConnectionStats().withTunnelStatus(snap)
+    assertTrue(stats.reverseForwardUnsupported)
+    assertEquals(1, stats.portForwardStatuses.size)
+    assertTrue(stats.portForwardStatuses[0].active)
+
+    var capturedHandle = 0L
+    var capturedJson = ""
+    val fakeBridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true,"fingerprint":"AA"}"""
+      override fun startJson(configJson: String): String = """{"ok":false}"""
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun setPortForwardsJson(handle: Long, rulesJson: String): String {
+        capturedHandle = handle
+        capturedJson = rulesJson
+        return """{"ok":true,"statuses":[{"ruleId":"f1","direction":"forward","enabled":true,"active":true,"localPort":18080,"remotePort":8080,"activeConns":0,"bytesTx":0,"bytesRx":0,"error":""}]}"""
+      }
+      override fun stop(handle: Long) = Unit
+    }
+    val mgr = TunnelClientManager(bridge = fakeBridge, wifiHintJsonProvider = { "{}" })
+
+    val badRes = mgr.setPortForwards(
+      77L,
+      listOf(PortForwardRule(id = "bad", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 9000, remotePort = 3389)),
+    )
+    assertTrue(badRes.isFailure)
+    assertEquals(0L, capturedHandle)
+
+    val okRes = mgr.setPortForwards(77L, rules).getOrThrow()
+    assertEquals(77L, capturedHandle)
+    assertTrue(capturedJson.contains(""""localPort":18080"""))
+    assertEquals(1, okRes.size)
+    assertTrue(okRes[0].active)
   }
 }

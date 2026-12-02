@@ -38,6 +38,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeSetDebugNetemJson(handle: Long, spec: String): String
 
+  @JvmStatic external fun nativeSetPortForwardsJson(handle: Long, rulesJson: String): String
+
   @JvmStatic external fun nativeStop(handle: Long)
 
   @JvmStatic external fun nativeStartExtendStandbyJson(cfgJson: String): String

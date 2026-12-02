@@ -22,6 +22,7 @@ struct HudCallbacks {
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
   std::function<void(const std::string& kind, const std::string& addr)> onSwitchRoute;
+  std::function<void(const std::vector<PortForwardRule>& rules)> onApplyPortForwards;
   std::function<void(bool enabled)> onToggleIntercept;
   std::function<void()> onResumeTempIntercept;
   std::function<void()> onRetryReconnect;
@@ -97,6 +98,7 @@ class HudOverlay {
   }
   int panelHeaderBottomForTest() const { return panelHeaderBottom_; }
   int panelTitleDividerYForTest() const { return panelTitleDividerY_; }
+  bool isPortForwardExpandedForTest() const { return expandPortForward_; }
   bool hasPanelHitLabel(const std::wstring& exactLabel) const {
     for (const auto& item : panelHits_) {
       if (item.label == exactLabel) return true;
@@ -165,6 +167,11 @@ class HudOverlay {
       TOGGLE_STREAM_LOCK,
       TOGGLE_STREAM_BLOCK_INPUT,
       SWITCH_ROUTE,
+      TOGGLE_PORT_FORWARD_SECTION,
+      ADD_PORT_FORWARD_RULE,
+      TOGGLE_PORT_FORWARD_RULE,
+      EDIT_PORT_FORWARD_RULE,
+      DELETE_PORT_FORWARD_RULE,
       TOGGLE_INTERCEPT,
       RESUME_TEMP_INTERCEPT,
       TOGGLE_STATS_HUD,
@@ -270,6 +277,7 @@ class HudOverlay {
   void updateSliderDrag(POINT pt, bool finish);
   void handlePanelClick(POINT pt);
   int hitTestPanel(POINT pt) const;
+  bool openPortForwardRuleDialog(const PortForwardRule* existing);
 
   HWND ownerHwnd_ = nullptr;
   HWND netHudHwnd_ = nullptr;
@@ -300,6 +308,8 @@ class HudOverlay {
   int activeTab_ = 0;  // 0 = HOME, 1 = DISPLAY, 2 = SECURITY, 3 = NETWORK, 4 = MORE
   bool expandResPicker_ = false;
   bool expandScalePicker_ = false;
+  bool expandPortForward_ = false;
+  bool modalDialogOpen_ = false;
   bool draggingSlider_ = false;
   int dragSliderIdx_ = -1;
 

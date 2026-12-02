@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
 )
 
 type viewerInitPayload struct {
@@ -41,9 +43,10 @@ type viewerInitPayload struct {
 	PreferHevc          bool   `json:"preferHevc"`
 	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
-	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
-	LockOnDisconnect    bool   `json:"lockOnDisconnect"`
-	BlockHostInput      bool   `json:"blockHostInput"`
+	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
+	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
+	BlockHostInput      bool                     `json:"blockHostInput"`
+	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
 type viewerRoutePayload struct {
@@ -74,29 +77,33 @@ type viewerStatsPayload struct {
 	TotalTxBytes         uint64               `json:"totalTxBytes"`
 	StartedAtMs          int64                `json:"startedAtMs"`
 	PeerFingerprintShort string               `json:"peerFingerprintShort,omitempty"`
-	Notice               string               `json:"notice,omitempty"`
-	RelayDisabled        bool                 `json:"relayDisabled,omitempty"`
-	Routes               []viewerRoutePayload `json:"routes,omitempty"`
+	Notice                    string                         `json:"notice,omitempty"`
+	RelayDisabled             bool                           `json:"relayDisabled,omitempty"`
+	Routes                    []viewerRoutePayload           `json:"routes,omitempty"`
+	PortForwards              []tunnel.PortForwardRule       `json:"portForwards"`
+	PortForwardStatuses       []tunnel.PortForwardRuleStatus `json:"portForwardStatuses"`
+	ReverseForwardUnsupported bool                           `json:"reverseForwardUnsupported,omitempty"`
 }
 
 type viewerInboundCmd struct {
-	Cmd                 string `json:"cmd"`
-	Token               string `json:"token,omitempty"`
-	Kind                string `json:"kind,omitempty"`
-	Addr                string `json:"addr,omitempty"`
-	Width               int    `json:"width,omitempty"`
-	Height              int    `json:"height,omitempty"`
-	ScalePercent        int    `json:"scalePercent,omitempty"`
-	Fullscreen          bool   `json:"fullscreen,omitempty"`
-	InterceptSystemKeys *bool  `json:"interceptSystemKeys,omitempty"`
-	StreamFps           *int   `json:"streamFps,omitempty"`
-	TargetBitrateMbps   *int   `json:"targetBitrateMbps,omitempty"`
-	PreferHevc          *bool  `json:"preferHevc,omitempty"`
-	UseVirtualDisplay   *bool  `json:"useVirtualDisplay,omitempty"`
-	PrivacyScreen       *bool  `json:"privacyScreen,omitempty"`
-	RedirectAudio       *bool  `json:"redirectAudio,omitempty"`
-	LockOnDisconnect    *bool  `json:"lockOnDisconnect,omitempty"`
-	BlockHostInput      *bool  `json:"blockHostInput,omitempty"`
+	Cmd                 string                   `json:"cmd"`
+	Token               string                   `json:"token,omitempty"`
+	Kind                string                   `json:"kind,omitempty"`
+	Addr                string                   `json:"addr,omitempty"`
+	Width               int                      `json:"width,omitempty"`
+	Height              int                      `json:"height,omitempty"`
+	ScalePercent        int                      `json:"scalePercent,omitempty"`
+	Fullscreen          bool                     `json:"fullscreen,omitempty"`
+	InterceptSystemKeys *bool                    `json:"interceptSystemKeys,omitempty"`
+	StreamFps           *int                     `json:"streamFps,omitempty"`
+	TargetBitrateMbps   *int                     `json:"targetBitrateMbps,omitempty"`
+	PreferHevc          *bool                    `json:"preferHevc,omitempty"`
+	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
+	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
+	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
+	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
+	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
+	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
 type viewerSessionBridge struct {
@@ -228,6 +235,11 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 		if active != nil {
 			active.triggerRetryNow()
 		}
+	case "set_port_forwards":
+		rules := cmd.PortForwards
+		go func() {
+			_ = b.app.applyViewerPortForwards(rules)
+		}()
 	}
 }
 
@@ -289,25 +301,43 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 			Current:       isCur,
 		})
 	}
+	fwdRules := append([]tunnel.PortForwardRule(nil), view.PortForwards...)
+	if fwdRules == nil {
+		fwdRules = []tunnel.PortForwardRule{}
+	}
+	fwdStatuses := append([]tunnel.PortForwardRuleStatus(nil), view.PortForwardStatuses...)
+	if fwdStatuses == nil {
+		fwdStatuses = []tunnel.PortForwardRuleStatus{}
+	}
 	b.sendJSON(viewerStatsPayload{
-		Cmd:                  "stats",
-		Connected:            view.Active,
-		ModeLabel:            view.ModeLabel,
-		ActiveRoute:          view.ActiveRoute,
-		ActiveAddr:           view.ActiveAddr,
-		RttMs:                view.RttMs,
-		MinRttMs:             view.MinRttMs,
-		JitterMs:             view.JitterMs,
-		LossPct:              view.LossPercent,
-		RxBytesPerSec:        rxBps,
-		TxBytesPerSec:        txBps,
-		TotalRxBytes:         view.BytesReceived,
-		TotalTxBytes:         view.BytesSent,
-		StartedAtMs:          view.StartedAtMs,
-		PeerFingerprintShort: view.PeerFingerprintShort,
-		Notice:               view.LastNotice,
-		RelayDisabled:        view.RelayDisabled,
-		Routes:               routes,
+		Cmd:                       "stats",
+		Connected:                 view.Active,
+		ModeLabel:                 view.ModeLabel,
+		ActiveRoute:               view.ActiveRoute,
+		ActiveAddr:                view.ActiveAddr,
+		RttMs:                     view.RttMs,
+		MinRttMs:                  view.MinRttMs,
+		JitterMs:                  view.JitterMs,
+		LossPct:                   view.LossPercent,
+		RxBytesPerSec:             rxBps,
+		TxBytesPerSec:             txBps,
+		TotalRxBytes:              view.BytesReceived,
+		TotalTxBytes:              view.BytesSent,
+		StartedAtMs:               view.StartedAtMs,
+		PeerFingerprintShort:      view.PeerFingerprintShort,
+		Notice:                    view.LastNotice,
+		RelayDisabled:             view.RelayDisabled,
+		Routes:                    routes,
+		PortForwards:              fwdRules,
+		PortForwardStatuses:       fwdStatuses,
+		ReverseForwardUnsupported: view.ReverseForwardUnsupported,
+	})
+}
+
+func (b *viewerSessionBridge) SendPortForwardsFailed(message string) {
+	b.sendJSON(map[string]any{
+		"cmd":     "port_forwards_failed",
+		"message": message,
 	})
 }
 
@@ -415,6 +445,7 @@ func buildViewerInitPayload(profile RemoteHostProfile, targetHost string, target
 		AutoUnlockWindows:   profile.AutoUnlockWindows,
 		LockOnDisconnect:    profile.LockOnDisconnect,
 		BlockHostInput:      profile.BlockHostInput,
+		PortForwards:        tunnel.NormalizePortForwardRules(profile.PortForwards),
 	}
 }
 
