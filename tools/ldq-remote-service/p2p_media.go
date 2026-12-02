@@ -165,6 +165,26 @@ func newP2PMediaHost(
 	onBitrateCap func(uint32, uint16),
 	onMetrics func(p2pMediaMetrics),
 ) *p2pMediaHost {
+	return newP2PMediaHostWithRxCh(
+		parent, mux, cipher, nil, initialPeer, initialLossHintPct, userMaxBps,
+		onInputMove, onDiscreteInput, onRequestIDR, onBitrateCap, onMetrics,
+	)
+}
+
+func newP2PMediaHostWithRxCh(
+	parent context.Context,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	preRxCh <-chan mediaRawPacket,
+	initialPeer *net.UDPAddr,
+	initialLossHintPct float64,
+	userMaxBps uint32,
+	onInputMove func([]byte),
+	onDiscreteInput func(byte, []byte),
+	onRequestIDR func(),
+	onBitrateCap func(uint32, uint16),
+	onMetrics func(p2pMediaMetrics),
+) *p2pMediaHost {
 	ctx, cancel := context.WithCancel(parent)
 	if userMaxBps < 2_000_000 {
 		userMaxBps = 15_000_000
@@ -177,7 +197,10 @@ func newP2PMediaHost(
 		initBps = 20_000_000
 	}
 	now := time.Now()
-	rxCh := mux.Register(cipher.sessionID)
+	rxCh := preRxCh
+	if rxCh == nil {
+		rxCh = mux.Register(cipher.sessionID)
+	}
 	h := &p2pMediaHost{
 		ctx:             ctx,
 		cancel:          cancel,
@@ -226,7 +249,7 @@ func (h *p2pMediaHost) SetIdleTimeout(d time.Duration, fn func()) {
 func (h *p2pMediaHost) Close() {
 	h.closeOnce.Do(func() {
 		h.cancel()
-		h.mux.Unregister(h.cipher.sessionID)
+		h.mux.UnregisterIf(h.cipher.sessionID, h.rxCh)
 		h.txMu.Lock()
 		h.txClosed = true
 		h.txCtrl = nil
@@ -1903,9 +1926,24 @@ func newP2PMediaClient(
 	onVideoFrame func(payload []byte),
 	onCursor func(payload []byte),
 ) *p2pMediaClient {
+	return newP2PMediaClientWithRxCh(parent, mux, cipher, nil, peerAddr, onVideoFrame, onCursor)
+}
+
+func newP2PMediaClientWithRxCh(
+	parent context.Context,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	preRxCh <-chan mediaRawPacket,
+	peerAddr *net.UDPAddr,
+	onVideoFrame func(payload []byte),
+	onCursor func(payload []byte),
+) *p2pMediaClient {
 	ctx, cancel := context.WithCancel(parent)
 	now := time.Now()
-	rxCh := mux.Register(cipher.sessionID)
+	rxCh := preRxCh
+	if rxCh == nil {
+		rxCh = mux.Register(cipher.sessionID)
+	}
 	isLan := isSameLANPeer(peerAddr)
 	c := &p2pMediaClient{
 		ctx:              ctx,
@@ -2006,7 +2044,7 @@ func (c *p2pMediaClient) feedbackFloor() time.Duration {
 func (c *p2pMediaClient) Close() {
 	c.closeOnce.Do(func() {
 		c.cancel()
-		c.mux.Unregister(c.cipher.sessionID)
+		c.mux.UnregisterIf(c.cipher.sessionID, c.rxCh)
 	})
 }
 

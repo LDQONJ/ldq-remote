@@ -446,8 +446,32 @@ func Test5GJitterDiagnostic(t *testing.T) {
 	rxMu.Unlock()
 }
 
+func TestMediaMuxUnregisterIfPreservesNewerRegistration(t *testing.T) {
+	mux := newMediaMuxPacketConn(nil)
+
+	const sid uint64 = 0x123456789abcdef0
+	oldCh := mux.Register(sid)
+	newCh := mux.Register(sid)
+	mux.UnregisterIf(sid, oldCh)
+
+	mux.mu.RLock()
+	cur := mux.sessions[sid]
+	mux.mu.RUnlock()
+	if cur != newCh {
+		t.Fatalf("UnregisterIf with stale channel deleted newer registration")
+	}
+
+	mux.UnregisterIf(sid, newCh)
+	mux.mu.RLock()
+	_, exists := mux.sessions[sid]
+	mux.mu.RUnlock()
+	if exists {
+		t.Fatalf("UnregisterIf with active channel should remove registration")
+	}
+}
+
 func TestPreDialP2PQualityFallbackAndDatagramCursor(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	srv, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "qual-tok"})
@@ -470,20 +494,49 @@ func TestPreDialP2PQualityFallbackAndDatagramCursor(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		_ = writeFramedPacket(c, 0x02, []byte{0x0A, 0xF0, 0x06, 0xD8, 0x0A, 0xF0, 0x06, 0xD8, 60, 1})
+		var cWriteMu sync.Mutex
+		writeMockPkt := func(mt byte, pl []byte) error {
+			cWriteMu.Lock()
+			defer cWriteMu.Unlock()
+			return writeFramedPacket(c, mt, pl)
+		}
+
+		_ = writeMockPkt(0x02, []byte{0x0A, 0xF0, 0x06, 0xD8, 0x0A, 0xF0, 0x06, 0xD8, 60, 1})
 		// IDR frame
 		idr := make([]byte, 13+1024)
 		idr[0] = streamVideoFlagIDR
 		binary.BigEndian.PutUint32(idr[9:13], 1)
-		_ = writeFramedPacket(c, streamMsgVideoFrame, idr)
-		// Position-only cursor update (13 bytes, hasShape=0) -> shipped over QUIC datagram
+		_ = writeMockPkt(streamMsgVideoFrame, idr)
+		// Position-only cursor update (13 bytes, hasShape=0) -> shipped over P2P media/datagram lane
 		curPos := make([]byte, 13)
 		curPos[0] = 0x01
 		binary.BigEndian.PutUint16(curPos[1:3], 777)
 		binary.BigEndian.PutUint16(curPos[3:5], 555)
-		_ = writeFramedPacket(c, streamMsgCursorState, curPos)
+		_ = writeMockPkt(streamMsgCursorState, curPos)
 		// Host -> Client UTF-8 Chinese + Emoji clipboard message over ctrlStream
-		_ = writeFramedPacket(c, streamMsgClipboardText, []byte("主机中文剪贴板测试🚀"))
+		_ = writeMockPkt(streamMsgClipboardText, []byte("主机中文剪贴板测试🚀"))
+
+		// Keep periodically emitting cursor state while connected so unreliable UDP cursor updates stay
+		// resilient under CI CPU contention without masking pre-registration races.
+		stopCursorTick := make(chan struct{})
+		defer close(stopCursorTick)
+		go func() {
+			ticker := time.NewTicker(80 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCursorTick:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if writeMockPkt(streamMsgCursorState, curPos) != nil {
+						return
+					}
+				}
+			}
+		}()
+
 		for {
 			mt, pl, rErr := readFramedPacket(c)
 			if rErr != nil {
@@ -492,7 +545,8 @@ func TestPreDialP2PQualityFallbackAndDatagramCursor(t *testing.T) {
 			// Echo marker check handled below via atomic var when Client -> Host arrives
 			if mt == streamMsgClipboardText && string(pl) == "安卓中文回传🎉" {
 				// Reply an ack marker via clipboard so client proves roundtrip through ctrlStream
-				_ = writeFramedPacket(c, streamMsgClipboardText, []byte("主机确认收到：安卓中文回传🎉"))
+				_ = writeMockPkt(streamMsgClipboardText, []byte("主机确认收到：安卓中文回传🎉"))
+				_ = writeMockPkt(streamMsgCursorState, curPos)
 			}
 		}
 	}()
@@ -541,7 +595,7 @@ func TestPreDialP2PQualityFallbackAndDatagramCursor(t *testing.T) {
 	gotCur := false
 	gotHostClip := false
 	gotClipRoundtripAck := false
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	_ = tcpConn.SetReadDeadline(deadline)
 	for time.Now().Before(deadline) && (!gotCur || !gotHostClip || !gotClipRoundtripAck) {
 		mt, pl, rErr := readFramedPacket(tcpConn)

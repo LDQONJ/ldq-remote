@@ -2189,6 +2189,22 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 				if peerUDP != nil {
 					peerUDP = normalizeUDPAddr(peerUDP)
 				}
+				var mc *mediaCipher
+				var mediaRxCh <-chan mediaRawPacket
+				mediaOwned := false
+				if peerUDP != nil {
+					mc, _ = newMediaCipherFromEKM(s.qConn, false)
+					if mc != nil {
+						// Pre-register the client media channel before writing streamTypeStreamCtrlMedia so
+						// host UDP packets fired immediately after ack[0]=1 are buffered instead of dropped.
+						mediaRxCh = s.activeMux.Register(mc.sessionID)
+						defer func() {
+							if !mediaOwned {
+								s.activeMux.UnregisterIf(mc.sessionID, mediaRxCh)
+							}
+						}()
+					}
+				}
 				var req [3]byte
 				req[0] = streamTypeStreamCtrlMedia
 				binary.BigEndian.PutUint16(req[1:3], clampPercentX100(s.preDialLossPct))
@@ -2203,12 +2219,9 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 					_ = c.Close()
 					return
 				}
-				var mc *mediaCipher
-				if ack[0] == 1 && peerUDP != nil {
-					mc, _ = newMediaCipherFromEKM(s.qConn, false)
-				}
-				if mc != nil {
-					proxyStreamClientWithCallbacks(ctx, s.qConn, st, c, s.activeMux, mc, peerUDP,
+				if ack[0] == 1 && mc != nil && peerUDP != nil {
+					mediaOwned = true
+					proxyStreamClientWithMediaRxCh(ctx, s.qConn, st, c, s.activeMux, mc, mediaRxCh, peerUDP,
 						func(mcli *p2pMediaClient) {
 							s.setMediaClient(mcli)
 						},

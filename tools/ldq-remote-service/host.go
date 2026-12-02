@@ -2181,6 +2181,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		var initLossHintPct float64
 		var useMedia bool
 		var mediaCipher *mediaCipher
+		var mediaRxCh <-chan mediaRawPacket
+		mediaOwned := false
 		var peerUDP *net.UDPAddr
 		isRelay := h.isServerAddr(conn.RemoteAddr())
 
@@ -2197,6 +2199,14 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			if !isRelay && mux != nil && peerUDP != nil {
 				if mc, cErr := newMediaCipherFromEKM(conn, true); cErr == nil {
 					mediaCipher = mc
+					// Pre-register the host media session before writing ack[0]=1 so early client UDP
+					// packets cannot be dropped before proxyStreamHostWithExtend starts.
+					mediaRxCh = mux.Register(mc.sessionID)
+					defer func() {
+						if !mediaOwned {
+							mux.UnregisterIf(mc.sessionID, mediaRxCh)
+						}
+					}()
 					useMedia = true
 				}
 			}
@@ -2339,6 +2349,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			}
 			log.Printf("[host] ✅ P2P 已启用 AEAD+RS-FEC+NACK 抗弱网媒体通道 (peer=%s lan=%v shard=%dB initLossHint=%.1f%%)",
 				peerUDP, lanPeer, initShard, initLossHintPct)
+			extHooks.MediaRxCh = mediaRxCh
+			mediaOwned = true
 			proxyStreamHostWithExtend(conn, stream, streamerConn, false, mux, mediaCipher, peerUDP, initLossHintPct, specialHook, onStartupStall, rebindFn, registerNotifyUpdating, extHooks)
 		} else {
 			proxyStreamHostWithExtend(conn, stream, streamerConn, isRelay, nil, nil, nil, 0, specialHook, onStartupStall, rebindFn, registerNotifyUpdating, extHooks)

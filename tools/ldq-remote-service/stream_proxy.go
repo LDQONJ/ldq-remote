@@ -267,6 +267,7 @@ type ExtendStreamHooks struct {
 	OnVideoConfig     func(payload []byte)
 	OnRegisterControl func(sendToClient func(msgType byte, payload []byte) error, sendToStreamer func(msgType byte, payload []byte) error, disconnect func())
 	OnSessionClosed   func()
+	MediaRxCh         <-chan mediaRawPacket
 }
 
 func proxyStreamHostWithCallbacks(
@@ -494,10 +495,15 @@ func proxyStreamHostWithExtend(
 	}
 
 	if mediaMux != nil && mediaCipher != nil && peerUDP != nil {
-		mh := newP2PMediaHost(
+		var preMediaRxCh <-chan mediaRawPacket
+		if extendHooks != nil {
+			preMediaRxCh = extendHooks.MediaRxCh
+		}
+		mh := newP2PMediaHostWithRxCh(
 			conn.Context(),
 			mediaMux,
 			mediaCipher,
+			preMediaRxCh,
 			peerUDP,
 			initLossHintPct,
 			userMaxBps,
@@ -1146,7 +1152,7 @@ func proxyStreamClientWithMetrics(
 	tcpConn net.Conn,
 	onMetrics func(lossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, nil, nil, nil, nil, func(rawLoss, _ float64, cwndKB, rttMs uint16, capKbps uint32) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, nil, nil, nil, nil, nil, func(rawLoss, _ float64, cwndKB, rttMs uint16, capKbps uint32) {
 		if onMetrics != nil {
 			onMetrics(rawLoss, cwndKB, rttMs, capKbps)
 		}
@@ -1164,7 +1170,7 @@ func proxyStreamClientWithMedia(
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, peerUDP, onMediaSession, onMetrics, nil)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, nil)
 }
 
 func proxyStreamClientWithCallbacks(
@@ -1179,7 +1185,23 @@ func proxyStreamClientWithCallbacks(
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, peerUDP, onMediaSession, onMetrics, onHostUpdating)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating)
+}
+
+func proxyStreamClientWithMediaRxCh(
+	ctx context.Context,
+	qConn *quic.Conn,
+	ctrlStream *quic.Stream,
+	tcpConn net.Conn,
+	mediaMux *mediaMuxPacketConn,
+	mediaCipher *mediaCipher,
+	mediaRxCh <-chan mediaRawPacket,
+	peerUDP *net.UDPAddr,
+	onMediaSession func(mc *p2pMediaClient),
+	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
+	onHostUpdating func(),
+) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating)
 }
 
 func proxyStreamClientInternal(
@@ -1189,6 +1211,7 @@ func proxyStreamClientInternal(
 	tcpConn net.Conn,
 	mediaMux *mediaMuxPacketConn,
 	mediaCipher *mediaCipher,
+	mediaRxCh <-chan mediaRawPacket,
 	peerUDP *net.UDPAddr,
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
@@ -1224,10 +1247,11 @@ func proxyStreamClientInternal(
 	var mediaCli *p2pMediaClient
 	if mediaMux != nil && mediaCipher != nil && peerUDP != nil {
 		idrReqCh = make(chan struct{}, 1)
-		mc := newP2PMediaClient(
+		mc := newP2PMediaClientWithRxCh(
 			sessCtx,
 			mediaMux,
 			mediaCipher,
+			mediaRxCh,
 			peerUDP,
 			func(pl []byte) {
 				tcpWriteMu.Lock()

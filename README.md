@@ -30,9 +30,16 @@
 2. **Windows 被控端**：打开LDQ远程设置界面，设置或随机生成房间密钥，添加自建中转服务器地址与密钥（或点击同步免费 P2P 节点），并勾选挂载到「本机被控」，仅局域网连接可以不用配置中转节点。保存应用使服务运行生效。
 3. **控制端（安卓/Windows）**：Windows 被控端点击「+ 添加配对设备」，在 Android 端或另一台 Windows 端选择「+ 配对电脑」，扫描二维码即可自动完成所有配置，配对码方式公网配对需要选择被控端挂载的中转节点，局域网配对无需选择中转节点。
 4. **自建中转服务端（可选）**：
+
+**国外服务器**：
 ```sh
 curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh
 ```
+**国内服务器**：
+```sh
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --mirror https://ghfast.top/
+```
+
 <details>
 <summary>中转端常用命令</summary>
 

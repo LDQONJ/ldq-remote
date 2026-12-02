@@ -252,8 +252,14 @@ func (m *mediaMuxPacketConn) Register(sessionID uint64) <-chan mediaRawPacket {
 }
 
 func (m *mediaMuxPacketConn) Unregister(sessionID uint64) {
+	m.UnregisterIf(sessionID, nil)
+}
+
+func (m *mediaMuxPacketConn) UnregisterIf(sessionID uint64, expected <-chan mediaRawPacket) {
 	m.mu.Lock()
-	delete(m.sessions, sessionID)
+	if expected == nil || m.sessions[sessionID] == expected {
+		delete(m.sessions, sessionID)
+	}
 	m.mu.Unlock()
 }
 
