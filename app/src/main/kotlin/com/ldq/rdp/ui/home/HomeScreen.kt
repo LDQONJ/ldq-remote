@@ -1605,6 +1605,7 @@ private fun ProfileEditorDialog(
     )
   }
   var autoSwitchRelay by remember { mutableStateOf(initial.autoSwitchRelay) }
+  var aggressivePunch by remember { mutableStateOf(initial.aggressivePunch) }
   var selectedPoolIds by remember(initial.id, relayPool) {
     mutableStateOf(initialEditorRelayPoolIds(initial, relayPool, defaultRelayIds))
   }
@@ -1774,6 +1775,12 @@ private fun ProfileEditorDialog(
             subtitle = "网络质量劣化切中继线路更优时自动切换中继模式，关闭则保持手动选择",
             checked = autoSwitchRelay,
             onCheckedChange = { autoSwitchRelay = it },
+          )
+          MinimalSwitchRow(
+            title = "自动切换强力P2P打洞",
+            subtitle = "常规打洞失败后自动检测 NAT 并升级多端口穿透；无中继时前景自动穿透，有中继时后台温和升级直连",
+            checked = aggressivePunch,
+            onCheckedChange = { aggressivePunch = it },
           )
         }
         if (transportMode != TransportMode.DIRECT_TCP) {
@@ -2273,6 +2280,7 @@ private fun ProfileEditorDialog(
             targetBitrateMbps = targetBitrateMbps,
             transportMode = effectiveTransport,
             autoSwitchRelay = autoSwitchRelay,
+            aggressivePunch = aggressivePunch,
             tunnelPort = resolvedTunnelPort,
             tunnelRoom = resolvedRoom,
             tunnelToken = tunnelToken,

@@ -583,6 +583,7 @@ data class ConnectionProfile(
   val targetBitrateMbps: Int = 0, // 0 = auto / unlimited
   val transportMode: TransportMode = TransportMode.P2P_FIRST,
   val autoSwitchRelay: Boolean = true,
+  val aggressivePunch: Boolean = true,
   val tunnelServer: String = "",
   val tunnelPort: Int = 34880,
   val tunnelRoom: String = "win-pc",

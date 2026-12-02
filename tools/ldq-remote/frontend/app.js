@@ -2300,6 +2300,7 @@ function openRemoteEditorModal(existingProfile = null) {
     sessionProtocol: "RDP",
     transportMode: "P2P_FIRST",
     autoSwitchRelay: true,
+    aggressivePunch: true,
     tunnelServer: currentClientSnap?.suggestedServer || currentSnapshot?.config?.serverAddr || "",
     relayServers: currentSnapshot?.config?.relayServers || null,
     tunnelPort: 34880,
@@ -2358,6 +2359,7 @@ function openRemoteEditorModal(existingProfile = null) {
   };
 
   document.getElementById("reAutoSwitchCheck").checked = p.autoSwitchRelay !== false;
+  document.getElementById("reAggressivePunchCheck").checked = p.aggressivePunch !== false;
   if (Array.isArray(currentClientSnap?.relayPool)) {
     currentRelayPool = currentClientSnap.relayPool;
   }
@@ -2427,6 +2429,7 @@ function syncRemoteEditorUI() {
   });
   const isDirectTcp = !isStream && editorState.transportMode === "DIRECT_TCP";
   document.getElementById("reAutoSwitchRow").classList.toggle("hidden", editorState.transportMode !== "P2P_FIRST");
+  document.getElementById("reAggressivePunchRow").classList.toggle("hidden", editorState.transportMode !== "P2P_FIRST");
   document.getElementById("reTunnelSection").classList.toggle("hidden", isDirectTcp);
   document.getElementById("reDirectTcpSection").classList.toggle("hidden", !isDirectTcp);
   document.getElementById("rePortLabel").textContent = "RDP 端口 (默认 3389)";
@@ -2785,6 +2788,7 @@ function wireRemoteClientEvents() {
       sessionProtocol: editorState.sessionProtocol,
       transportMode: effectiveTransport,
       autoSwitchRelay: document.getElementById("reAutoSwitchCheck").checked,
+      aggressivePunch: document.getElementById("reAggressivePunchCheck").checked,
       tunnelServer: tunnelSrvVal,
       relayServers: relayEntries,
       relayPoolIds: [...selectedReRelayIds],

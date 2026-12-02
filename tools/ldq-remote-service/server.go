@@ -26,6 +26,7 @@ const (
 
 type ServerConfig struct {
 	ListenAddr         string
+	ProbeListenAddr    string // Optional auxiliary IPv4 UDP listener for dual-port NAT behavior detection
 	PublicV4           string
 	PublicV6           string
 	Token              string
@@ -123,6 +124,7 @@ type TunnelServer struct {
 	cfg                ServerConfig
 	conn4              *net.UDPConn
 	conn6              *net.UDPConn
+	probeConn4         *net.UDPConn
 	replay             *ReplayGuard
 	limiter            *FailLimiter
 	pairLimiter        *FailLimiter
@@ -225,10 +227,22 @@ func StartServer(cfg ServerConfig) (*TunnelServer, error) {
 		appliedBufBytes = v6Applied
 	}
 
+	var probeConn4 *net.UDPConn
+	if rawProbe := strings.TrimSpace(cfg.ProbeListenAddr); rawProbe != "" {
+		probeConn4, _ = net.ListenUDP("udp4", resolveListenUDP4Addr(rawProbe))
+	} else if c4 != nil && !isWildcard && port > 0 && port < 65535 {
+		if ua, ok := c4.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && ua.IP.To4() != nil {
+			probeConn4, _ = net.ListenUDP("udp4", &net.UDPAddr{IP: ua.IP.To4(), Port: port + 1})
+		}
+	} else if c4 != nil && isWildcard && port > 0 && port < 65535 {
+		probeConn4, _ = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port + 1})
+	}
+
 	return &TunnelServer{
 		cfg:                cfg,
 		conn4:              c4,
 		conn6:              c6,
+		probeConn4:         probeConn4,
 		replay:             NewReplayGuardWithLimits(cfg.MaxReplayEntries, cfg.MaxReplayPerScope),
 		limiter:            NewFailLimiter(8, 2*time.Minute, 3*time.Minute),
 		pairLimiter:        NewFailLimiter(5, 5*time.Minute, 10*time.Minute),
@@ -286,6 +300,26 @@ func (s *TunnelServer) Addr6() *net.UDPAddr {
 	return nil
 }
 
+func (s *TunnelServer) ProbeAddrV4() string {
+	if s == nil || s.probeConn4 == nil {
+		return ""
+	}
+	ua, ok := s.probeConn4.LocalAddr().(*net.UDPAddr)
+	if !ok || ua.Port <= 0 {
+		return ""
+	}
+	if pub := strings.TrimSpace(s.cfg.PublicV4); pub != "" {
+		h, _ := splitHostPortOrIP(pub, 34880)
+		if h != "" {
+			return formatHostPort(h, ua.Port)
+		}
+	}
+	if ua.IP != nil && !ua.IP.IsUnspecified() {
+		return ua.String()
+	}
+	return ":" + strconv.Itoa(ua.Port)
+}
+
 func (s *TunnelServer) Close() error {
 	s.closeOne.Do(func() {
 		close(s.closeCh)
@@ -295,8 +329,25 @@ func (s *TunnelServer) Close() error {
 		if s.conn6 != nil {
 			_ = s.conn6.Close()
 		}
+		if s.probeConn4 != nil {
+			_ = s.probeConn4.Close()
+		}
 	})
 	return nil
+}
+
+func resolveListenUDP4Addr(raw string) *net.UDPAddr {
+	h, p := splitHostPortOrIP(raw, 0)
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		return &net.UDPAddr{IP: net.IPv4zero, Port: p}
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")).To4(); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: p}
+	}
+	if ua, err := net.ResolveUDPAddr("udp4", raw); err == nil {
+		return ua
+	}
+	return &net.UDPAddr{IP: net.IPv4zero, Port: p}
 }
 
 func (s *TunnelServer) writePacketTo(raw []byte, dst *net.UDPAddr) {
@@ -369,8 +420,72 @@ func (s *TunnelServer) Run(ctx context.Context) error {
 			s.serveSocket(ctx, s.conn6, "v6")
 		}()
 	}
+	if s.probeConn4 != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.serveProbeSocket(ctx, s.probeConn4)
+		}()
+	}
 	wg.Wait()
 	return nil
+}
+
+func (s *TunnelServer) serveProbeSocket(ctx context.Context, conn *net.UDPConn) {
+	buf := make([]byte, 2048)
+	for {
+		n, remote, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-s.closeCh:
+				return
+			case <-ctx.Done():
+				return
+			default:
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+		}
+		normRemote := normalizeUDPAddr(remote)
+		if normRemote == nil || s.limiter.IsBlocked(normRemote) || !isControlPacket(buf[:n]) {
+			continue
+		}
+		pkt, decErr := decodeControlPacket(buf[:n])
+		if decErr != nil || pkt.Type != MsgNatProbe {
+			continue
+		}
+		if len(NormalizeFingerprint(pkt.CertFP)) != 64 || pkt.Room == "" {
+			continue
+		}
+		if err := s.replay.ValidateFreshness(pkt.Timestamp, pkt.Nonce); err != nil {
+			continue
+		}
+		if s.cfg.Token != "" && !VerifyControlHMAC(&pkt, "ldq-server", s.cfg.Token) {
+			s.limiter.RecordFailure(normRemote)
+			continue
+		}
+		if err := s.replay.CheckAndRecord("natp:"+ipKeyFromAddr(normRemote), pkt.Timestamp, pkt.Nonce); err != nil {
+			continue
+		}
+		resp := ControlPacket{
+			Type:     MsgNatProbeResp,
+			Room:     pkt.Room,
+			Observed: normRemote.String(),
+			Seq:      pkt.Seq,
+			SentNs:   pkt.SentNs,
+		}
+		if s.cfg.Token != "" {
+			SignControlPacket(&resp, "ldq-server", s.cfg.Token)
+		} else {
+			resp.Timestamp = time.Now().UnixMilli()
+			resp.Nonce = NewNonceHex()
+		}
+		if raw, eErr := encodeControlPacket(resp); eErr == nil {
+			_, _ = conn.WriteToUDP(raw, normRemote)
+		}
+	}
 }
 
 func (s *TunnelServer) serveSocket(ctx context.Context, conn *net.UDPConn, fam string) {
@@ -542,6 +657,8 @@ func buildPeerCandidates(p *peerRecord, now time.Time, maxAge time.Duration) []C
 			}
 		} else if isLocalLANOrPrivateIPv4(ua.IP) {
 			cands = append(cands, CandidateEndpoint{Kind: RouteLanV4, Addr: ua.String()})
+		} else if isPublicRoutableIPv4(ua.IP) {
+			cands = append(cands, CandidateEndpoint{Kind: RouteP2PV4, Addr: ua.String()})
 		}
 	}
 		if cands := dedupeCandidates(cands); len(cands) > 10 {
@@ -738,6 +855,23 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		return
 	}
 
+	if pkt.Type == MsgNatProbe {
+		resp := ControlPacket{
+			Type:     MsgNatProbeResp,
+			Room:     pkt.Room,
+			Observed: remote.String(),
+			Seq:      pkt.Seq,
+			SentNs:   pkt.SentNs,
+		}
+		if fam != "v6" {
+			if pa := s.ProbeAddrV4(); pa != "" {
+				resp.ServerAddrs = []string{pa}
+			}
+		}
+		s.sendSignedServerControlLocked(resp, remote)
+		return
+	}
+
 	if pkt.Type == MsgPairRegister {
 		if pkt.PairKey == "" {
 			return
@@ -822,6 +956,38 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			reply.Candidates = buildPeerCandidates(rm.host, now, 60*time.Second)
 		}
 		s.sendSignedServerControlLocked(reply, remote)
+		return
+	}
+
+	if pkt.Type == MsgPunchCoord {
+		rm := s.rooms[pkt.Room]
+		if rm == nil {
+			return
+		}
+		var dst *net.UDPAddr
+		switch {
+		case rm.client != nil && rm.client.certFP == normFP && now.Sub(rm.client.lastSeen) < 60*time.Second:
+			if fam != "v6" && rm.host != nil && rm.host.v4 != nil && now.Sub(rm.host.v4.lastSeen) < 60*time.Second {
+				dst = rm.host.v4.addr
+			} else {
+				dst = peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
+			}
+		case rm.host != nil && rm.host.certFP == normFP && now.Sub(rm.host.lastSeen) < 60*time.Second:
+			if fam != "v6" && rm.client != nil && rm.client.v4 != nil && now.Sub(rm.client.v4.lastSeen) < 60*time.Second {
+				dst = rm.client.v4.addr
+			} else {
+				dst = peerActiveSlotAddr(rm.client, fam, now, 60*time.Second)
+			}
+		default:
+			return
+		}
+		if dst == nil {
+			return
+		}
+		fwd := pkt
+		fwd.Observed = remote.String()
+		fwd.Sig = ""
+		s.sendSignedServerControlLocked(fwd, dst)
 		return
 	}
 

@@ -174,6 +174,70 @@ func VerifyExtendPeerPacket(pkt *ControlPacket, secret string) bool {
 	return hmac.Equal(mac.Sum(nil), gotBytes)
 }
 
+func canonicalPunchCoordString(p *ControlPacket) string {
+	var planTuple string
+	if p.PunchPlan != nil {
+		pl := p.PunchPlan
+		planTuple = fmt.Sprintf(
+			"%s|%s|%s|%s|%d|%d|%d|%d|%d|%d",
+			pl.Action,
+			pl.PunchID,
+			pl.ClientNat,
+			pl.PublicIP,
+			pl.BasePort,
+			pl.StepDir,
+			pl.PortSpan,
+			pl.Round,
+			pl.PortSeed,
+			pl.DurationMs,
+		)
+	}
+	return fmt.Sprintf(
+		"%s|%s|%s|%d|%s|%t|%s|%s",
+		p.Room,
+		NormalizeFingerprint(p.CertFP),
+		NormalizeFingerprint(p.PeerFP),
+		p.Timestamp,
+		p.Nonce,
+		p.AggressivePunch,
+		p.PunchID,
+		planTuple,
+	)
+}
+
+// SignPunchCoordPacket authenticates end-to-end aggressive hole-punch coordination fields
+// inside PeerSig without altering legacy canonicalControlString signatures.
+func SignPunchCoordPacket(pkt *ControlPacket, secret string) {
+	if pkt == nil {
+		return
+	}
+	if pkt.Timestamp == 0 {
+		pkt.Timestamp = time.Now().UnixMilli()
+	}
+	if pkt.Nonce == "" {
+		pkt.Nonce = NewNonceHex()
+	}
+	key := deriveHMACKey("ldq-punch-coord", pkt.Room, secret)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(canonicalPunchCoordString(pkt)))
+	pkt.PeerSig = hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyPunchCoordPacket verifies the PeerSig HMAC covering aggressive hole-punch metadata.
+func VerifyPunchCoordPacket(pkt *ControlPacket, secret string) bool {
+	if pkt == nil || pkt.PeerSig == "" {
+		return false
+	}
+	gotBytes, err := hex.DecodeString(pkt.PeerSig)
+	if err != nil {
+		return false
+	}
+	key := deriveHMACKey("ldq-punch-coord", pkt.Room, secret)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(canonicalPunchCoordString(pkt)))
+	return hmac.Equal(mac.Sum(nil), gotBytes)
+}
+
 type replayEntry struct {
 	expMs int64
 	scope string

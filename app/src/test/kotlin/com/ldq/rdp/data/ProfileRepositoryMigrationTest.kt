@@ -106,5 +106,6 @@ class ProfileRepositoryMigrationTest {
     assertEquals("Studio-Desktop", next[0].name)
     assertEquals(SessionProtocol.DIRECT_STREAM, next[0].sessionProtocol)
     assertEquals("room-1", next[0].tunnelRoom)
+    assertTrue(next[0].aggressivePunch)
   }
 }

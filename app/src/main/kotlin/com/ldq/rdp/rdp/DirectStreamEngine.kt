@@ -1049,6 +1049,15 @@ class DirectStreamEngine(
     }
   }
 
+  override fun setAggressivePunch(enabled: Boolean) {
+    activeProfile = activeProfile?.copy(aggressivePunch = enabled)
+    val h = activeTunnelHandle
+    if (h > 0L) {
+      val allow = enabled && (activeProfile?.transportMode ?: TransportMode.P2P_FIRST) == TransportMode.P2P_FIRST
+      tunnelManager.setAggressivePunch(h, allow)
+    }
+  }
+
   override fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,

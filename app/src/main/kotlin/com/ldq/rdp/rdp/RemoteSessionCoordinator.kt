@@ -415,6 +415,7 @@ object RemoteSessionCoordinator {
       _activeProfile.value = updated
       it.engine.setClientAudioMuted(_isMuted.value)
       it.engine.setAutoSwitchRelay(updated.autoSwitchRelay)
+      it.engine.setAggressivePunch(updated.aggressivePunch)
     }
   }
 

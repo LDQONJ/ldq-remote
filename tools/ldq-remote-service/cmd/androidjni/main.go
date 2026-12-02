@@ -39,11 +39,12 @@ type jniStartRequest struct {
 	Room                  string                    `json:"room"`
 	Token              string `json:"token"`
 	ServerToken        string `json:"serverToken"`
-	Mode               string `json:"mode"` // "p2p" | "relay"
-	PreferredRoute     string `json:"preferredRoute,omitempty"`
-	PreferredAddr      string `json:"preferredAddr,omitempty"`
-	AllowRelayFallback bool   `json:"allowRelayFallback"`
-	AutoSwitchRelay       *bool  `json:"autoSwitchRelay,omitempty"`
+	Mode                  string                   `json:"mode"` // "p2p" | "relay"
+	PreferredRoute        string                   `json:"preferredRoute,omitempty"`
+	PreferredAddr         string                   `json:"preferredAddr,omitempty"`
+	AllowRelayFallback    bool                     `json:"allowRelayFallback"`
+	AutoSwitchRelay       *bool                    `json:"autoSwitchRelay,omitempty"`
+	AggressivePunch       *bool                    `json:"aggressivePunch,omitempty"`
 	PunchTimeoutMs        int    `json:"punchTimeoutMs"`
 	DialTimeoutMs         int    `json:"dialTimeoutMs,omitempty"`
 	MaxTotalTimeoutMs     int    `json:"maxTotalTimeoutMs,omitempty"`
@@ -368,6 +369,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		PreferredAddr:          req.PreferredAddr,
 		AllowRelayFallback:     req.AllowRelayFallback,
 		DisableAutoRelaySwitch: req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
+		AggressivePunch:        req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
 		PunchTimeout:           timeout,
 		DialTimeout:            dialTimeout,
 		MaxTotalTimeout:        maxTotalTimeout,
@@ -418,6 +420,13 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson(env *C.JNIEnv, cls
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jenabled C.jboolean) {
 	if v, ok := sessions.Load(int64(jhandle)); ok {
 		v.(*tunnel.ClientSession).SetAutoSwitchRelay(jenabled != 0)
+	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jenabled C.jboolean) {
+	if v, ok := sessions.Load(int64(jhandle)); ok && v != nil {
+		v.(*tunnel.ClientSession).SetAggressivePunch(jenabled != 0)
 	}
 }
 

@@ -907,6 +907,8 @@ func dedupeCandidates(cands []CandidateEndpoint) []CandidateEndpoint {
 }
 
 type dualStackTransport struct {
+	mu      sync.RWMutex
+	closed  bool
 	conn4   *net.UDPConn
 	mux4    *mediaMuxPacketConn
 	tr4     *quic.Transport
@@ -1131,21 +1133,63 @@ func collectCombinedLocalDualStackAddrs(primary, companion *dualStackTransport) 
 	return out
 }
 
+func (d *dualStackTransport) hasV4() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
+	ok := d.tr4 != nil && d.conn4 != nil
+	d.mu.RUnlock()
+	return ok
+}
+
+func (d *dualStackTransport) hasV6() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
+	ok := d.tr6 != nil && d.conn6 != nil
+	d.mu.RUnlock()
+	return ok
+}
+
+func (d *dualStackTransport) boundV4Addr() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.RLock()
+	b := d.boundV4
+	d.mu.RUnlock()
+	return b
+}
+
 func (d *dualStackTransport) port4() int {
-	if d == nil || d.conn4 == nil {
+	if d == nil {
 		return 0
 	}
-	if ua, ok := d.conn4.LocalAddr().(*net.UDPAddr); ok {
+	d.mu.RLock()
+	conn := d.conn4
+	d.mu.RUnlock()
+	if conn == nil {
+		return 0
+	}
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 		return ua.Port
 	}
 	return 0
 }
 
 func (d *dualStackTransport) port6() int {
-	if d == nil || d.conn6 == nil {
+	if d == nil {
 		return 0
 	}
-	if ua, ok := d.conn6.LocalAddr().(*net.UDPAddr); ok {
+	d.mu.RLock()
+	conn := d.conn6
+	d.mu.RUnlock()
+	if conn == nil {
+		return 0
+	}
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 		return ua.Port
 	}
 	return 0
@@ -1155,6 +1199,8 @@ func (d *dualStackTransport) forFamily(fam string) (*quic.Transport, *mediaMuxPa
 	if d == nil {
 		return nil, nil, nil
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if fam == "v6" {
 		return d.tr6, d.mux6, d.conn6
 	}
@@ -1262,8 +1308,15 @@ func startControlLoopSlot(
 }
 
 func (d *dualStackTransport) startControlLoops(ctx context.Context, onPacket func(raw []byte, remote *net.UDPAddr, fam string)) {
-	startControlLoopSlot(ctx, d.tr4, d.mux4, "v4", onPacket)
-	startControlLoopSlot(ctx, d.tr6, d.mux6, "v6", onPacket)
+	if d == nil {
+		return
+	}
+	d.mu.RLock()
+	tr4, mux4 := d.tr4, d.mux4
+	tr6, mux6 := d.tr6, d.mux6
+	d.mu.RUnlock()
+	startControlLoopSlot(ctx, tr4, mux4, "v4", onPacket)
+	startControlLoopSlot(ctx, tr6, mux6, "v6", onPacket)
 }
 
 func listenAndServeQUICSlot(
@@ -1306,16 +1359,23 @@ func (d *dualStackTransport) listenAndServeQUIC(
 	qCfg *quic.Config,
 	onConn func(conn *quic.Conn, mux *mediaMuxPacketConn, fam string),
 ) (closeFn func(), err error) {
+	if d == nil {
+		return nil, fmt.Errorf("no UDP transport available to listen")
+	}
+	d.mu.RLock()
+	tr4, mux4 := d.tr4, d.mux4
+	tr6, mux6 := d.tr6, d.mux6
+	d.mu.RUnlock()
 	var stopFns []func()
-	if d.tr4 != nil {
-		stop4, lErr := listenAndServeQUICSlot(ctx, d.tr4, d.mux4, "v4", tlsCfg, qCfg, onConn)
+	if tr4 != nil {
+		stop4, lErr := listenAndServeQUICSlot(ctx, tr4, mux4, "v4", tlsCfg, qCfg, onConn)
 		if lErr != nil {
 			return nil, lErr
 		}
 		stopFns = append(stopFns, stop4)
 	}
-	if d.tr6 != nil {
-		stop6, lErr := listenAndServeQUICSlot(ctx, d.tr6, d.mux6, "v6", tlsCfg, qCfg, onConn)
+	if tr6 != nil {
+		stop6, lErr := listenAndServeQUICSlot(ctx, tr6, mux6, "v6", tlsCfg, qCfg, onConn)
 		if lErr != nil {
 			for _, s := range stopFns {
 				s()
@@ -1334,24 +1394,76 @@ func (d *dualStackTransport) listenAndServeQUIC(
 	}, nil
 }
 
+func (d *dualStackTransport) replaceV4Conn(
+	ctx context.Context,
+	newConn *net.UDPConn,
+	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
+) {
+	if d == nil || newConn == nil {
+		return
+	}
+	newMux := newMediaMuxPacketConn(newConn)
+	newTr := &quic.Transport{Conn: newMux}
+	newBoundV4 := ""
+	if ua, ok := newConn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsUnspecified() && !ua.IP.IsLoopback() {
+		newBoundV4 = normalizeIPString(ua.IP)
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = newTr.Close()
+		_ = newMux.Close()
+		return
+	}
+	oldTr, oldMux, oldConn := d.tr4, d.mux4, d.conn4
+	d.conn4 = newConn
+	d.mux4 = newMux
+	d.tr4 = newTr
+	d.boundV4 = newBoundV4
+	d.mu.Unlock()
+
+	if ctx != nil && onPacket != nil {
+		startControlLoopSlot(ctx, newTr, newMux, "v4", onPacket)
+	}
+	if oldTr != nil {
+		_ = oldTr.Close()
+	}
+	if oldMux != nil {
+		_ = oldMux.Close()
+	} else if oldConn != nil {
+		_ = oldConn.Close()
+	}
+}
+
 func (d *dualStackTransport) close() {
 	if d == nil {
 		return
 	}
-	if d.tr4 != nil {
-		_ = d.tr4.Close()
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
 	}
-	if d.tr6 != nil {
-		_ = d.tr6.Close()
+	d.closed = true
+	tr4, tr6 := d.tr4, d.tr6
+	mux4, mux6 := d.mux4, d.mux6
+	conn4, conn6 := d.conn4, d.conn6
+	d.mu.Unlock()
+
+	if tr4 != nil {
+		_ = tr4.Close()
 	}
-	if d.mux4 != nil {
-		_ = d.mux4.Close()
-	} else if d.conn4 != nil {
-		_ = d.conn4.Close()
+	if tr6 != nil {
+		_ = tr6.Close()
 	}
-	if d.mux6 != nil {
-		_ = d.mux6.Close()
-	} else if d.conn6 != nil {
-		_ = d.conn6.Close()
+	if mux4 != nil {
+		_ = mux4.Close()
+	} else if conn4 != nil {
+		_ = conn4.Close()
+	}
+	if mux6 != nil {
+		_ = mux6.Close()
+	} else if conn6 != nil {
+		_ = conn6.Close()
 	}
 }

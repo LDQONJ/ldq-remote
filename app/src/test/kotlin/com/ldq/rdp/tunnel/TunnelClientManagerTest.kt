@@ -1047,4 +1047,81 @@ class TunnelClientManagerTest {
     assertEquals(1, okRes.size)
     assertTrue(okRes[0].active)
   }
+
+  @Test
+  fun enforcesAggressivePunchConfigAndAllowsRelayToP2PUpgrade() {
+    val baseProfile = ConnectionProfile(
+      name = "Aggressive-PC",
+      host = "203.0.113.10",
+      tunnelServer = "203.0.113.10:34880",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      autoSwitchRelay = false,
+    )
+    assertTrue(baseProfile.aggressivePunch)
+    val defaultEnabledCfg = TunnelClientManager.resolveEndpointConfig(baseProfile, "/tmp/id")
+    assertTrue(defaultEnabledCfg.aggressivePunch)
+    assertTrue(TunnelClientManager.buildStartConfigJson(defaultEnabledCfg).contains("\"aggressivePunch\":true"))
+
+    val disabledProfile = baseProfile.copy(aggressivePunch = false)
+    val defCfg = TunnelClientManager.resolveEndpointConfig(disabledProfile, "/tmp/id")
+    assertFalse(defCfg.aggressivePunch)
+    assertTrue(TunnelClientManager.buildStartConfigJson(defCfg).contains("\"aggressivePunch\":false"))
+
+    val aggProfile = baseProfile
+    val aggP2pCfg = TunnelClientManager.resolveEndpointConfig(aggProfile, "/tmp/id")
+    assertTrue(aggP2pCfg.aggressivePunch)
+    assertTrue(TunnelClientManager.buildStartConfigJson(aggP2pCfg).contains("\"aggressivePunch\":true"))
+
+    val aggRelayOnlyCfg = TunnelClientManager.resolveEndpointConfig(
+      aggProfile.copy(transportMode = TransportMode.RELAY_ONLY),
+      "/tmp/id",
+    )
+    assertFalse(aggRelayOnlyCfg.aggressivePunch)
+    assertTrue(TunnelClientManager.buildStartConfigJson(aggRelayOnlyCfg).contains("\"aggressivePunch\":false"))
+
+    val aggExplicitRelayCfg = TunnelClientManager.resolveEndpointConfig(
+      aggProfile,
+      "/tmp/id",
+      preferredRoute = "relay-v4",
+    )
+    assertFalse(aggExplicitRelayCfg.aggressivePunch)
+
+    val relayToP2pSnap = TunnelStatusSnapshot(
+      connected = true,
+      mode = "relay",
+      activeRoute = "relay-v4",
+      activeAddr = "203.0.113.10:34880",
+      rttMs = 80.0,
+      suggestSwitch = true,
+      recommendedRoute = "p2p-v4",
+      recommendedAddr = "198.51.100.77:51820",
+      candidateStats = listOf(
+        RouteQualitySnapshot(kind = "relay-v4", addr = "203.0.113.10:34880", reachable = true, rttMs = 80.0),
+        RouteQualitySnapshot(kind = "p2p-v4", addr = "198.51.100.77:51820", reachable = true, rttMs = 18.0),
+      ),
+    )
+    assertEquals(
+      RouteSwitchTarget("p2p-v4", "198.51.100.77:51820"),
+      TunnelClientManager.resolveAutoSwitchRouteTarget(relayToP2pSnap, aggProfile),
+    )
+
+    var bridgedHandle = 0L
+    var bridgedEnabled = false
+    val fakeBridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = "{}"
+      override fun startJson(configJson: String): String = "{}"
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun setAggressivePunch(handle: Long, enabled: Boolean) {
+        bridgedHandle = handle
+        bridgedEnabled = enabled
+      }
+      override fun stop(handle: Long) = Unit
+    }
+    TunnelClientManager(bridge = fakeBridge, wifiHintJsonProvider = { "{}" }).setAggressivePunch(88L, true)
+    assertEquals(88L, bridgedHandle)
+    assertTrue(bridgedEnabled)
+  }
 }

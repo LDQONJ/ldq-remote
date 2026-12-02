@@ -462,10 +462,11 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	}
 
 	lanSendDS := ds
-	if lanDS != nil && lanDS.conn4 != nil {
+	if lanDS.hasV4() {
 		lanSendDS = lanDS
 	}
-	if authKind == "pin" && lanPort > 0 && lanSendDS.conn4 != nil {
+	_, _, lanSendConn4 := lanSendDS.forFamily("v4")
+	if authKind == "pin" && lanPort > 0 && lanSendConn4 != nil {
 		go func() {
 			bcasts := collectBroadcastTargets(lanPort, req.BindIP)
 			for i := 0; i < 4; i++ {
@@ -483,7 +484,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				}
 				if raw, e := encodeControlPacket(disc); e == nil {
 					for _, dst := range bcasts {
-						_, _ = lanSendDS.conn4.WriteToUDP(raw, dst)
+						_, _ = lanSendConn4.WriteToUDP(raw, dst)
 					}
 				}
 				select {

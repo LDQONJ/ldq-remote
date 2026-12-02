@@ -40,6 +40,7 @@ data class TunnelEndpointConfig(
   val mode: String,
   val allowRelayFallback: Boolean,
   val autoSwitchRelay: Boolean = true,
+  val aggressivePunch: Boolean = true,
   val punchTimeoutMs: Int = 2800,
   val dialTimeoutMs: Int = 0,
   val maxTotalTimeoutMs: Int = 0,
@@ -179,6 +180,7 @@ interface TunnelBridge {
   fun startJson(configJson: String): String
   fun getStatusJson(handle: Long): String
   fun setAutoSwitchRelay(handle: Long, enabled: Boolean) = Unit
+  fun setAggressivePunch(handle: Long, enabled: Boolean) = Unit
   fun setDebugNetemJson(handle: Long, spec: String): String =
     """{"ok":false,"error":"bridge does not support netem debug"}"""
   fun setPortForwardsJson(handle: Long, rulesJson: String): String =
@@ -212,6 +214,9 @@ object JniTunnelBridge : TunnelBridge {
   override fun getStatusJson(handle: Long): String = NativeTunnel.nativeGetStatusJson(handle)
   override fun setAutoSwitchRelay(handle: Long, enabled: Boolean) =
     NativeTunnel.nativeSetAutoSwitchRelay(handle, enabled)
+  override fun setAggressivePunch(handle: Long, enabled: Boolean) {
+    runCatching { NativeTunnel.nativeSetAggressivePunch(handle, enabled) }
+  }
   override fun setDebugNetemJson(handle: Long, spec: String): String =
     NativeTunnel.nativeSetDebugNetemJson(handle, spec)
   override fun setPortForwardsJson(handle: Long, rulesJson: String): String =
@@ -314,6 +319,12 @@ class TunnelClientManager(
   fun setAutoSwitchRelay(handle: Long, enabled: Boolean) {
     if (handle > 0L && bridge.isAvailable()) {
       bridge.setAutoSwitchRelay(handle, enabled)
+    }
+  }
+
+  fun setAggressivePunch(handle: Long, enabled: Boolean) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.setAggressivePunch(handle, enabled)
     }
   }
 
@@ -917,6 +928,7 @@ class TunnelClientManager(
         mode = if (isRelayOnly || isExplicitRelay) "relay" else "p2p",
         allowRelayFallback = if (isRelayOnly) false else (profile.autoSwitchRelay || isExplicitRelay),
         autoSwitchRelay = if (isRelayOnly) false else profile.autoSwitchRelay,
+        aggressivePunch = if (isRelayOnly || isExplicitRelay) false else profile.aggressivePunch,
         identityDir = identityDir,
         peerFingerprint = profile.peerCertFingerprint.trim(),
         preferredRoute = preferredRoute.trim(),
@@ -951,6 +963,7 @@ class TunnelClientManager(
       }
       append("\"allowRelayFallback\":").append(cfg.allowRelayFallback).append(',')
       append("\"autoSwitchRelay\":").append(cfg.autoSwitchRelay).append(',')
+      append("\"aggressivePunch\":").append(cfg.aggressivePunch).append(',')
       append("\"punchTimeoutMs\":").append(cfg.punchTimeoutMs).append(',')
       if (cfg.dialTimeoutMs > 0) {
         append("\"dialTimeoutMs\":").append(cfg.dialTimeoutMs).append(',')

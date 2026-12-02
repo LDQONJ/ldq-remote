@@ -1433,7 +1433,7 @@ run_install() {
   printf '  运行用户 : %s\n' "$SERVICE_USER"
   printf '  监听端口 : %s (UDP)\n' "$LISTEN_ADDR"
   if [ "${P2P_ONLY:-0}" = "1" ]; then
-    printf '  服务模式 : 仅 P2P 打洞信令 (-p2p-only，不提供中继服务)\n'
+    printf '  服务模式 : 仅 P2P 模式 (-p2p-only，不提供中继服务)\n'
   else
     printf '  服务模式 : 完整中继 + P2P 打洞\n'
   fi
@@ -1444,7 +1444,7 @@ run_install() {
   printf '  管理命令 : %s\n' "$CLI_PATH"
   printf '\n请务必在云服务器安全组 / 防火墙放行 UDP %s 端口！\n' "$port_num"
   printf 'Windows/Android 客户端填写此服务器 IP:%s 与上述密钥即可。\n' "$port_num"
-  printf '常用命令 (已自动加入 PATH，无需再贴 curl):\n'
+  printf '常用命令:\n'
   printf '  查看配置与状态 : sudo ldq-relay status\n'
   printf '  离线修改参数   : sudo ldq-relay config --p2p-only --max-rooms 4096\n'
   printf '  查看实时日志   : sudo ldq-relay logs\n'

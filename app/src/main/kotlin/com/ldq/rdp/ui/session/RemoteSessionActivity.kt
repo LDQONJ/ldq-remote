@@ -1438,6 +1438,9 @@ private fun RemoteSessionScreen(
   var pendingAutoSwitchRelay by remember(profile.autoSwitchRelay) {
     mutableStateOf(profile.autoSwitchRelay)
   }
+  var pendingAggressivePunch by remember(profile.aggressivePunch) {
+    mutableStateOf(profile.aggressivePunch)
+  }
   val sessionContext = LocalContext.current
   val sessionRelayPool = remember(profile.id) {
     ProfileRepository(sessionContext).loadRelayPoolState().entries
@@ -2101,6 +2104,7 @@ private fun RemoteSessionScreen(
       val hasPendingChanges = needReconnect ||
         liveResolutionMismatch ||
         pendingAutoSwitchRelay != profile.autoSwitchRelay ||
+        pendingAggressivePunch != profile.aggressivePunch ||
         pendingFps != profile.streamFps ||
         pendingBitrateMbps != profile.targetBitrateMbps ||
         pendingWidth != profile.width ||
@@ -2905,6 +2909,15 @@ private fun RemoteSessionScreen(
                                   onApplySettings(profile.copy(autoSwitchRelay = enabled), false)
                                 },
                               )
+                              MinimalSwitchRow(
+                                title = "自动切换强力P2P打洞",
+                                subtitle = "常规直连失败后自动探测 NAT 并升级穿透；中继下在后台温和尝试升级直连",
+                                checked = pendingAggressivePunch,
+                                onCheckedChange = { enabled ->
+                                  pendingAggressivePunch = enabled
+                                  onApplySettings(profile.copy(aggressivePunch = enabled), false)
+                                },
+                              )
                             }
                             if (pendingTransportMode != TransportMode.DIRECT_TCP) {
                               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3261,6 +3274,7 @@ private fun RemoteSessionScreen(
                     pendingCodecMode = profile.codecMode
                     pendingTransportMode = profile.transportMode
                     pendingAutoSwitchRelay = profile.autoSwitchRelay
+                    pendingAggressivePunch = profile.aggressivePunch
                     val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
                     pendingRelayPoolIds = matchRelayPoolIdsForProfile(profile, sessionRelayPool)
                     pendingTunnelServer = if (profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isBlank()) {
@@ -3329,6 +3343,7 @@ private fun RemoteSessionScreen(
                       codecMode = pendingCodecMode,
                       transportMode = effectivePendingTransport,
                       autoSwitchRelay = pendingAutoSwitchRelay,
+                      aggressivePunch = pendingAggressivePunch,
                       tunnelServer = cleanServer,
                       tunnelRoom = cleanRoom,
                       useVirtualDisplay = pendingVirtualDisplay,

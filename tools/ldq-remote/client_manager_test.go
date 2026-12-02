@@ -234,6 +234,80 @@ func TestRemoteClientValidationAndTunnelConfig(t *testing.T) {
 	if cfgRelaySwitch.Mode != tunnel.ModeRelay || !cfgRelaySwitch.AllowRelayFallback || cfgRelaySwitch.PreferredRoute != "relay-v6" || cfgRelaySwitch.PreferredAddr != "[2001:db8::1]:34880" || cfgRelaySwitch.ListenAddr != "127.0.0.1:50000" {
 		t.Fatalf("unexpected relay-switch tunnel config: %+v", cfgRelaySwitch)
 	}
+	if prof.AggressivePunch || cfgP2P.AggressivePunch {
+		t.Fatalf("expected explicit zero struct AggressivePunch=false, prof=%v cfg=%+v", prof.AggressivePunch, cfgP2P)
+	}
+	var legacyDefault RemoteHostProfile
+	if err := json.Unmarshal([]byte(`{"id":"legacy-1","name":"Legacy Host"}`), &legacyDefault); err != nil {
+		t.Fatalf("unmarshal legacy profile: %v", err)
+	}
+	if !legacyDefault.AggressivePunch {
+		t.Fatalf("expected unmarshaled legacy profile missing aggressivePunch to default true")
+	}
+	profManualOff := prof
+	profManualOff.ID = "agg-off-1"
+	profManualOff.AggressivePunch = false
+	if _, err := app.SaveRemoteProfile(profManualOff); err != nil {
+		t.Fatalf("SaveRemoteProfile agg-off: %v", err)
+	}
+	reloadedOff, err := loadRemoteProfilesFromPath(filepath.Join(app.stateDirOverride, clientProfilesFileName))
+	if err != nil {
+		t.Fatalf("reload profiles: %v", err)
+	}
+	foundOff := false
+	for _, rp := range reloadedOff {
+		if rp.ID == "agg-off-1" {
+			foundOff = true
+			if rp.AggressivePunch {
+				t.Fatalf("expected explicit manual AggressivePunch=false to persist across JSON save/reload, got %+v", rp)
+			}
+		}
+	}
+	if !foundOff {
+		t.Fatalf("expected saved profile agg-off-1 in %+v", reloadedOff)
+	}
+	profAgg := prof
+	profAgg.ID = "agg-1"
+	profAgg.AggressivePunch = true
+	cfgAggP2P := buildClientTunnelConfig(profAgg, app.stateDirOverride, "", "", "")
+	if !cfgAggP2P.AggressivePunch {
+		t.Fatalf("expected AggressivePunch enabled in P2P_FIRST config")
+	}
+	cfgAggExplicitRelay := buildClientTunnelConfig(profAgg, app.stateDirOverride, "relay-v4", "1.2.3.4:34880", "")
+	if cfgAggExplicitRelay.AggressivePunch {
+		t.Fatalf("expected AggressivePunch disabled when dialing explicit relay route")
+	}
+	profAggRelayOnly := profAgg
+	profAggRelayOnly.TransportMode = TransportRelayOnly
+	cfgAggRelayOnly := buildClientTunnelConfig(profAggRelayOnly, app.stateDirOverride, "", "", "")
+	if cfgAggRelayOnly.AggressivePunch {
+		t.Fatalf("expected AggressivePunch disabled in RELAY_ONLY mode")
+	}
+	if _, err := app.SaveRemoteProfile(profAgg); err != nil {
+		t.Fatalf("SaveRemoteProfile agg: %v", err)
+	}
+	rePairedList, updatedAgg := mergePairedRemoteProfile([]RemoteHostProfile{profAgg}, &tunnel.PairHostResult{
+		HostName:        "ARM Host",
+		HostFingerprint: profAgg.PeerCertFingerprint,
+		ServerHost:      "relay1.example.com",
+		ServerPort:      34880,
+		Room:            "ldq-arm",
+		Token:           "tok",
+	})
+	if len(rePairedList) != 1 || !updatedAgg.AggressivePunch {
+		t.Fatalf("expected mergePairedRemoteProfile to preserve AggressivePunch=true, got %+v", updatedAgg)
+	}
+	newPairedList, newPaired := mergePairedRemoteProfile(nil, &tunnel.PairHostResult{
+		HostName:        "Fresh Host",
+		HostFingerprint: strings.Repeat("c", 64),
+		ServerHost:      "relay1.example.com",
+		ServerPort:      34880,
+		Room:            "ldq-fresh",
+		Token:           "tok",
+	})
+	if len(newPairedList) != 1 || !newPaired.AggressivePunch {
+		t.Fatalf("expected newly paired profile AggressivePunch to default true, got %+v", newPaired)
+	}
 }
 
 func TestViewerControlBridgeAndDisplaySync(t *testing.T) {

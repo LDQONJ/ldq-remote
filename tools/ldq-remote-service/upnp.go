@@ -3,6 +3,8 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -11,12 +13,16 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const ssdpMulticastAddr = "239.255.255.250:1900"
 
 type upnpMapping struct {
+	mu            sync.Mutex
+	backend       string // "upnp" | "nat-pmp"
+	gatewayAddr   string
 	controlURL    string
 	serviceType   string
 	externalIP    string
@@ -27,26 +33,161 @@ type upnpMapping struct {
 	httpClient    *http.Client
 }
 
+func isPublicRoutableIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4.IsUnspecified() || v4.IsLoopback() || v4.IsPrivate() || v4.IsMulticast() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() {
+		return false
+	}
+	// Exclude RFC 6598 CGNAT (100.64.0.0/10) and TEST/benchmark non-public blocks.
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	return true
+}
+
+func (m *upnpMapping) ExternalAddr() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	extPort := m.externalPort
+	extIP := m.externalIP
+	m.mu.Unlock()
+	if extPort <= 0 || extPort > 65535 {
+		return ""
+	}
+	ip := net.ParseIP(strings.TrimSpace(extIP))
+	if !isPublicRoutableIPv4(ip) {
+		return ""
+	}
+	return net.JoinHostPort(ip.To4().String(), strconv.Itoa(extPort))
+}
+
+func (m *upnpMapping) ExternalPort() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	p := m.externalPort
+	m.mu.Unlock()
+	return p
+}
+
+func (m *upnpMapping) Summary() (extIP string, extPort int, intIP string, intPort int) {
+	if m == nil {
+		return "", 0, "", 0
+	}
+	m.mu.Lock()
+	extIP = m.externalIP
+	extPort = m.externalPort
+	intIP = m.internalIP
+	intPort = m.internalPort
+	m.mu.Unlock()
+	return extIP, extPort, intIP, intPort
+}
+
 func (m *upnpMapping) Renew() error {
-	if m == nil || m.controlURL == "" {
+	if m == nil {
 		return nil
 	}
-	return addUPnPPortMapping(m.httpClient, m.controlURL, m.serviceType, m.internalIP, m.internalPort, m.leaseDuration)
+	m.mu.Lock()
+	backend := m.backend
+	gatewayAddr := m.gatewayAddr
+	controlURL := m.controlURL
+	serviceType := m.serviceType
+	internalIP := m.internalIP
+	internalPort := m.internalPort
+	externalPort := m.externalPort
+	leaseDuration := m.leaseDuration
+	httpClient := m.httpClient
+	m.mu.Unlock()
+
+	if backend == "nat-pmp" {
+		if gatewayAddr == "" {
+			return nil
+		}
+		extPort, grantedLease, err := requestNATPMPMapping(gatewayAddr, internalIP, internalPort, externalPort, leaseDuration)
+		if err != nil {
+			return err
+		}
+		if extPort > 0 || grantedLease > 0 {
+			m.mu.Lock()
+			if extPort > 0 {
+				m.externalPort = extPort
+			}
+			if grantedLease > 0 {
+				m.leaseDuration = grantedLease
+			}
+			m.mu.Unlock()
+		}
+		return nil
+	}
+	if controlURL == "" {
+		return nil
+	}
+	return addUPnPPortMapping(httpClient, controlURL, serviceType, internalIP, internalPort, externalPort, leaseDuration)
 }
 
 func (m *upnpMapping) Close() error {
-	if m == nil || m.controlURL == "" {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	backend := m.backend
+	gatewayAddr := m.gatewayAddr
+	controlURL := m.controlURL
+	serviceType := m.serviceType
+	internalIP := m.internalIP
+	internalPort := m.internalPort
+	externalPort := m.externalPort
+	httpClient := m.httpClient
+	m.mu.Unlock()
+
+	if backend == "nat-pmp" {
+		if gatewayAddr == "" {
+			return nil
+		}
+		_, _, err := requestNATPMPMapping(gatewayAddr, internalIP, internalPort, 0, 0)
+		return err
+	}
+	if controlURL == "" {
 		return nil
 	}
 	body := fmt.Sprintf(
 		`<u:DeletePortMapping xmlns:u="%s"><NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>UDP</NewProtocol></u:DeletePortMapping>`,
-		m.serviceType, m.externalPort,
+		serviceType, externalPort,
 	)
-	_, err := callUPnPSoap(m.httpClient, m.controlURL, m.serviceType, "DeletePortMapping", body)
+	_, err := callUPnPSoap(httpClient, controlURL, serviceType, "DeletePortMapping", body)
 	return err
 }
 
 func setupUPnPMapping(bindIP string, internalPort int) (*upnpMapping, error) {
+	igdMapping, igdErr := setupUPnPIGDMapping(bindIP, internalPort)
+	if igdErr == nil {
+		return igdMapping, nil
+	}
+	pmpMapping, pmpErr := setupNATPMPMapping(bindIP, internalPort)
+	if pmpErr == nil {
+		return pmpMapping, nil
+	}
+	return nil, fmt.Errorf("UPnP IGD (%v); NAT-PMP (%v)", igdErr, pmpErr)
+}
+
+func randomFallbackExternalPort() int {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return 30000 + int(binary.BigEndian.Uint16(b[:]))%30000
+	}
+	return 43880
+}
+
+func setupUPnPIGDMapping(bindIP string, internalPort int) (*upnpMapping, error) {
 	location, err := discoverIGDLocation(bindIP, 2500*time.Millisecond)
 	if err != nil {
 		return nil, err
@@ -69,7 +210,7 @@ func setupUPnPMapping(bindIP string, internalPort int) (*upnpMapping, error) {
 	}
 
 	internalIP := strings.TrimSpace(bindIP)
-	if internalIP == "" {
+	if internalIP == "" || strings.EqualFold(internalIP, "auto") {
 		internalIP, err = inferLocalIPForURL(controlURL)
 		if err != nil {
 			return nil, err
@@ -78,22 +219,42 @@ func setupUPnPMapping(bindIP string, internalPort int) (*upnpMapping, error) {
 
 	extIP, _ := queryUPnPExternalIP(httpClient, controlURL, serviceType)
 
-	lease := 600
-	if err := addUPnPPortMapping(httpClient, controlURL, serviceType, internalIP, internalPort, lease); err != nil {
-		if strings.Contains(err.Error(), "725") || strings.Contains(strings.ToLower(err.Error()), "permanent") {
-			lease = 0
-			err = addUPnPPortMapping(httpClient, controlURL, serviceType, internalIP, internalPort, 0)
-		}
-		if err != nil {
-			return nil, err
+	tryExternalPorts := []int{internalPort}
+	for i := 0; i < 3; i++ {
+		cand := randomFallbackExternalPort()
+		if cand != internalPort {
+			tryExternalPorts = append(tryExternalPorts, cand)
 		}
 	}
 
+	lease := 600
+	chosenExtPort := 0
+	var lastMapErr error
+	for _, extPort := range tryExternalPorts {
+		curLease := 600
+		mapErr := addUPnPPortMapping(httpClient, controlURL, serviceType, internalIP, internalPort, extPort, curLease)
+		if mapErr != nil && (strings.Contains(mapErr.Error(), "725") || strings.Contains(strings.ToLower(mapErr.Error()), "permanent")) {
+			curLease = 0
+			mapErr = addUPnPPortMapping(httpClient, controlURL, serviceType, internalIP, internalPort, extPort, 0)
+		}
+		if mapErr == nil {
+			chosenExtPort = extPort
+			lease = curLease
+			lastMapErr = nil
+			break
+		}
+		lastMapErr = mapErr
+	}
+	if lastMapErr != nil || chosenExtPort <= 0 {
+		return nil, lastMapErr
+	}
+
 	return &upnpMapping{
+		backend:       "upnp",
 		controlURL:    controlURL,
 		serviceType:   serviceType,
 		externalIP:    extIP,
-		externalPort:  internalPort,
+		externalPort:  chosenExtPort,
 		internalIP:    internalIP,
 		internalPort:  internalPort,
 		leaseDuration: lease,
@@ -258,10 +419,13 @@ func queryUPnPExternalIP(client *http.Client, controlURL, serviceType string) (s
 	return "", nil
 }
 
-func addUPnPPortMapping(client *http.Client, controlURL, serviceType, internalIP string, port int, leaseDuration int) error {
+func addUPnPPortMapping(client *http.Client, controlURL, serviceType, internalIP string, internalPort, externalPort int, leaseDuration int) error {
+	if externalPort <= 0 || externalPort > 65535 {
+		externalPort = internalPort
+	}
 	body := fmt.Sprintf(
 		`<u:AddPortMapping xmlns:u="%s"><NewRemoteHost></NewRemoteHost><NewExternalPort>%s</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>%s</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>ldq-rdp-tunnel</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration></u:AddPortMapping>`,
-		serviceType, strconv.Itoa(port), strconv.Itoa(port), internalIP, leaseDuration,
+		serviceType, strconv.Itoa(externalPort), strconv.Itoa(internalPort), internalIP, leaseDuration,
 	)
 	_, err := callUPnPSoap(client, controlURL, serviceType, "AddPortMapping", body)
 	return err

@@ -289,6 +289,10 @@ class SwitchableRdpEngine(
     currentEngine().setAutoSwitchRelay(enabled)
   }
 
+  override fun setAggressivePunch(enabled: Boolean) {
+    currentEngine().setAggressivePunch(enabled)
+  }
+
   override fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,

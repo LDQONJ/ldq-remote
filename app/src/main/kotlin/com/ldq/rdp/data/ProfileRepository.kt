@@ -138,6 +138,7 @@ class ProfileRepository(
       uiPrefs.edit()
         .putBoolean(KEY_MIGRATED_LEGACY_RES, true)
         .putBoolean(KEY_MIGRATED_UNIFIED_SCALE, true)
+        .putBoolean(KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH, true)
         .apply()
       return emptyList()
     }
@@ -224,6 +225,7 @@ class ProfileRepository(
               targetBitrateMbps = obj.optInt("targetBitrateMbps", 0).coerceIn(0, 100),
               transportMode = effectiveTransport,
               autoSwitchRelay = obj.optBoolean("autoSwitchRelay", true),
+              aggressivePunch = obj.optBoolean("aggressivePunch", true),
               tunnelServer = resolvedTunnelServer,
               tunnelPort = tunnelPort,
               tunnelRoom = obj.optString("tunnelRoom", "win-pc").ifBlank { "win-pc" },
@@ -276,6 +278,16 @@ class ProfileRepository(
         needsSave = true
       }
     }
+    if (!uiPrefs.getBoolean(KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH, false)) {
+      uiPrefs.edit().putBoolean(KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH, true).apply()
+      val migratedPunch = result.map { p ->
+        if (!p.aggressivePunch) p.copy(aggressivePunch = true) else p
+      }
+      if (migratedPunch != result) {
+        result = migratedPunch
+        needsSave = true
+      }
+    }
     if (needsSave) {
       saveProfiles(result)
     }
@@ -305,6 +317,7 @@ class ProfileRepository(
           put("targetBitrateMbps", profile.targetBitrateMbps)
           put("transportMode", profile.transportMode.name)
           put("autoSwitchRelay", profile.autoSwitchRelay)
+          put("aggressivePunch", profile.aggressivePunch)
           put("tunnelServer", profile.tunnelServer)
           put("tunnelPort", profile.tunnelPort)
           put("tunnelRoom", profile.tunnelRoom)
@@ -698,6 +711,7 @@ class ProfileRepository(
     private const val DEFAULT_PLACEHOLDER_NAME = "主力 Windows 台式机"
     private const val KEY_MIGRATED_LEGACY_RES = "migrated_legacy_tablet_res_v1"
     private const val KEY_MIGRATED_UNIFIED_SCALE = "migrated_unified_scale_v1"
+    private const val KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH = "migrated_auto_aggressive_punch_v1"
     private const val LEGACY_HARDCODED_WIDTH = 2800
     private const val LEGACY_HARDCODED_HEIGHT = 1752
 

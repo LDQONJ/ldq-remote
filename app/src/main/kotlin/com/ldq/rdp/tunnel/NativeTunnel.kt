@@ -36,6 +36,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeSetAutoSwitchRelay(handle: Long, enabled: Boolean)
 
+  @JvmStatic external fun nativeSetAggressivePunch(handle: Long, enabled: Boolean)
+
   @JvmStatic external fun nativeSetDebugNetemJson(handle: Long, spec: String): String
 
   @JvmStatic external fun nativeSetPortForwardsJson(handle: Long, rulesJson: String): String

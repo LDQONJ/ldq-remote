@@ -29,6 +29,7 @@ const (
 	streamTypeForwardTCP      byte = 9
 	streamTypeFileCtrl        byte = 10
 	streamTypeFileData        byte = 11
+	streamTypePunchCoord      byte = 12
 	maxWallpaperFrameBytes         = 256 * 1024
 
 	fwdCtrlSyncReverse   byte = 0x01
@@ -355,8 +356,9 @@ func proxyStreamHostWithExtend(
 
 	var gotStreamerFirstPkt atomic.Bool
 	if onStartupStall != nil {
+		watchdogTimeout := streamerStartupWatchdogTimeout
 		go func() {
-			timer := time.NewTimer(streamerStartupWatchdogTimeout)
+			timer := time.NewTimer(watchdogTimeout)
 			defer timer.Stop()
 			select {
 			case <-timer.C:

@@ -48,6 +48,7 @@ type RemoteHostProfile struct {
 	SessionProtocol     string `json:"sessionProtocol"` // RDP | DIRECT_STREAM
 	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
 	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
+	AggressivePunch     bool   `json:"aggressivePunch"`
 	TunnelServer        string                    `json:"tunnelServer"`
 	RelayServers        []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
 	RelayPoolIDs        []string                  `json:"relayPoolIds,omitempty"`
@@ -87,6 +88,7 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 		RawPreferHevc   *bool   `json:"preferHevc"`
 		RawUseVdd       *bool   `json:"useVirtualDisplay"`
 		RawAutoUnlock   *bool   `json:"autoUnlockWindows"`
+		RawAggressive   *bool   `json:"aggressivePunch"`
 		RawUnlockPass   *string `json:"unlockPassword"`
 	}{
 		alias: (*alias)(p),
@@ -113,6 +115,11 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 		p.AutoUnlockWindows = true
 	} else {
 		p.AutoUnlockWindows = *aux.RawAutoUnlock
+	}
+	if aux.RawAggressive == nil {
+		p.AggressivePunch = true
+	} else {
+		p.AggressivePunch = *aux.RawAggressive
 	}
 	if aux.RawUnlockPass == nil {
 		if strings.EqualFold(strings.TrimSpace(p.SessionProtocol), SessionProtocolDirectStream) && p.Password != "" {
@@ -578,6 +585,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			SessionProtocol:     prev.SessionProtocol,
 			TransportMode:       transport,
 			AutoSwitchRelay:     prev.AutoSwitchRelay,
+			AggressivePunch:     prev.AggressivePunch,
 			TunnelServer:        mergedSrv,
 			RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
 			TunnelPort:          srvPort,
@@ -627,6 +635,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		SessionProtocol:     SessionProtocolRDP,
 		TransportMode:       TransportP2PFirst,
 		AutoSwitchRelay:     true,
+		AggressivePunch:     true,
 		TunnelServer:        mergedSrv,
 		RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
 		TunnelPort:          srvPort,
@@ -925,11 +934,13 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	var liveBridge *viewerSessionBridge
 	var liveHub *tunnel.PortForwardHub
 	var liveActive *activeClientSession
+	var liveSess *tunnel.ClientSession
 	if a.activeClient != nil && a.activeClient.profile.ID == norm.ID {
 		a.activeClient.profile = norm
 		liveBridge = a.activeClient.viewerBridge
 		liveHub = a.activeClient.fwdHub
 		liveActive = a.activeClient
+		liveSess = a.activeClient.sess
 	}
 	a.clientMu.Unlock()
 
@@ -937,6 +948,9 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		a.deleteHostWallpaperThumbnail(stateDir, clearThumbForID)
 	}
 
+	if liveSess != nil {
+		liveSess.SetAggressivePunch(norm.AggressivePunch && norm.TransportMode == TransportP2PFirst)
+	}
 	if liveHub != nil && raw.PortForwards != nil {
 		_ = liveHub.SetRules(norm.PortForwards)
 	}
@@ -1486,6 +1500,21 @@ func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapsh
 	return a.GetRemoteClientSnapshot()
 }
 
+func (a *App) SetActiveClientAggressivePunch(enabled bool) {
+	a.clientMu.Lock()
+	var liveSess *tunnel.ClientSession
+	allowLive := false
+	if a.activeClient != nil && !a.activeClient.closed {
+		a.activeClient.profile.AggressivePunch = enabled
+		liveSess = a.activeClient.sess
+		allowLive = enabled && a.activeClient.profile.TransportMode == TransportP2PFirst
+	}
+	a.clientMu.Unlock()
+	if liveSess != nil {
+		liveSess.SetAggressivePunch(allowLive)
+	}
+}
+
 func (a *App) DisconnectRemoteClient() (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
 	active := a.activeClient
@@ -1539,6 +1568,7 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 		PreferredAddr:          prefAddr,
 		AllowRelayFallback:     profile.AutoSwitchRelay || mode == tunnel.ModeRelay,
 		DisableAutoRelaySwitch: !profile.AutoSwitchRelay,
+		AggressivePunch:        profile.AggressivePunch && mode == tunnel.ModeP2P,
 		ListenAddr:             listenAddr,
 		StreamListenAddr:       streamListenAddr,
 		PunchTimeout:           2800 * time.Millisecond,
@@ -2047,8 +2077,9 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			bridge.SendStats(a.buildSessionViewSnapshot(active))
 		}
 
+		isRelayTarget := strings.HasPrefix(strings.ToLower(strings.TrimSpace(st.RecommendedRoute)), "relay")
 		if profile.TransportMode == TransportP2PFirst &&
-			profile.AutoSwitchRelay &&
+			(profile.AutoSwitchRelay || !isRelayTarget) &&
 			st.SuggestSwitch &&
 			st.RecommendedRoute != "" &&
 			time.Since(lastSwitch) >= 20*time.Second {

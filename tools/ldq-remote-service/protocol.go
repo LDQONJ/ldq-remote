@@ -38,8 +38,26 @@ const (
 	MsgExtendBeacon    MsgType = "extend_beacon"
 	MsgExtendInvite    MsgType = "extend_invite"
 	MsgExtendAck       MsgType = "extend_ack"
+	MsgPunchCoord      MsgType = "punch_coord"
+	MsgNatProbe        MsgType = "nat_probe"
+	MsgNatProbeResp    MsgType = "nat_probe_resp"
 	MsgError           MsgType = "error"
 )
+
+// AggressivePunchPlan carries peer-authenticated hole-punch coordination parameters
+// sent from an aggressive-mode client to the peer host via signaling, relay, or QUIC stream.
+type AggressivePunchPlan struct {
+	Action     string `json:"act"`            // "burst" | "easy_sym" | "hard_sym"
+	PunchID    string `json:"pid"`            // 16..32 hex transaction id
+	ClientNat  string `json:"nat,omitempty"`  // "cone" | "easy_inc" | "easy_dec" | "hard_sym" | "unknown"
+	PublicIP   string `json:"ip,omitempty"`   // client observed public IPv4
+	BasePort   int    `json:"bp,omitempty"`   // base external port observed before spray
+	StepDir    int    `json:"sd,omitempty"`   // +1 incremental, -1 decremental, 0 bidirectional
+	PortSpan   int    `json:"ps,omitempty"`   // max ports to probe (bounded server-side)
+	Round      int    `json:"rd,omitempty"`   // attempt round (1..N)
+	PortSeed   uint32 `json:"seed,omitempty"` // shuffled port table start offset
+	DurationMs int    `json:"dur,omitempty"`  // max coordination duration in ms
+}
 
 const ErrRelayDisabledByServer = "当前节点仅提供P2P打洞直连远控，暂不提供中继服务"
 
@@ -94,6 +112,9 @@ type ControlPacket struct {
 	ExtendSessionID  string                `json:"esid,omitempty"`
 	ExtendOptions    *ExtendDisplayOptions `json:"eopt,omitempty"`
 	ExtendTransport  string                `json:"etran,omitempty"`
+	AggressivePunch  bool                  `json:"ap,omitempty"`
+	PunchID          string                `json:"pid,omitempty"`
+	PunchPlan        *AggressivePunchPlan  `json:"pp,omitempty"`
 }
 
 func isControlPacket(b []byte) bool {
@@ -502,7 +523,7 @@ func shouldUseAndroidWifiTransport(addr *net.UDPAddr, routeKind string, lanDS *d
 		return false
 	}
 	if v4 := addr.IP.To4(); v4 != nil {
-		if lanDS.tr4 == nil || v4.IsLoopback() || isVirtualClashOrCGNATRange(v4) {
+		if !lanDS.hasV4() || v4.IsLoopback() || isVirtualClashOrCGNATRange(v4) {
 			return false
 		}
 		if len(hint.Subnets) > 0 || len(hint.LocalIPv4s) > 0 {
@@ -510,7 +531,7 @@ func shouldUseAndroidWifiTransport(addr *net.UDPAddr, routeKind string, lanDS *d
 		}
 		return isLanRoute(routeKind) || isLocalLANOrPrivateIPv4(v4)
 	}
-	if lanDS.tr6 == nil || addr.IP.IsLoopback() {
+	if !lanDS.hasV6() || addr.IP.IsLoopback() {
 		return false
 	}
 	if isLanRoute(routeKind) {

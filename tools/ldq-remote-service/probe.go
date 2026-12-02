@@ -850,7 +850,7 @@ func probeTunnelTargets(
 	}
 
 	lanSendDS := ds
-	if lanDS != nil && lanDS.tr4 != nil {
+	if lanDS.hasV4() {
 		lanSendDS = lanDS
 	}
 	bcastCache := make(map[int][]*net.UDPAddr)
@@ -869,7 +869,7 @@ func probeTunnelTargets(
 		fp := qm.expectedFP
 		tok := qm.token
 		cliFP := qm.cliFP
-		doLan := qm.lanEnabled && !qm.lanOfferSeen && lanSendDS.tr4 != nil
+		doLan := qm.lanEnabled && !qm.lanOfferSeen && lanSendDS.hasV4()
 		lanPort := qm.lanPort
 		var pendingSrvList []*net.UDPAddr
 		pendingSecrets := make(map[string]string)

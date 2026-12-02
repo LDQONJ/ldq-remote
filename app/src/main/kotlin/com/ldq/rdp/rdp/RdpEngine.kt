@@ -118,6 +118,8 @@ interface RdpEngine {
 
   fun setAutoSwitchRelay(enabled: Boolean) = Unit
 
+  fun setAggressivePunch(enabled: Boolean) = Unit
+
   fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit = {},

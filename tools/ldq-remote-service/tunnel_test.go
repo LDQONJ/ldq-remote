@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -567,6 +568,7 @@ func startDelayedUDPProxy(t *testing.T, target *net.UDPAddr, oneWayDelay time.Du
 	}
 	t.Cleanup(func() { _ = upConn.Close() })
 
+	var addrMu sync.Mutex
 	var clientAddr *net.UDPAddr
 	go func() {
 		buf := make([]byte, 65536)
@@ -575,7 +577,9 @@ func startDelayedUDPProxy(t *testing.T, target *net.UDPAddr, oneWayDelay time.Du
 			if err != nil {
 				return
 			}
-			clientAddr = from
+			addrMu.Lock()
+			clientAddr = copyUDPAddr(from)
+			addrMu.Unlock()
 			pkt := append([]byte(nil), buf[:n]...)
 			go func(b []byte) {
 				time.Sleep(oneWayDelay)
@@ -590,7 +594,9 @@ func startDelayedUDPProxy(t *testing.T, target *net.UDPAddr, oneWayDelay time.Du
 			if err != nil {
 				return
 			}
-			ca := clientAddr
+			addrMu.Lock()
+			ca := copyUDPAddr(clientAddr)
+			addrMu.Unlock()
 			if ca == nil {
 				continue
 			}
