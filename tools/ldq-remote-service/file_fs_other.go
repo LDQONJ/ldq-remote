@@ -1,0 +1,374 @@
+//go:build !windows
+
+package tunnel
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+func resolvePrimaryStorageRoot() string {
+	if runtime.GOOS == "android" {
+		if ext := strings.TrimSpace(os.Getenv("EXTERNAL_STORAGE")); ext != "" {
+			return filepath.Clean(ext)
+		}
+		return "/storage/emulated/0"
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Clean(home)
+	}
+	return "/"
+}
+
+func enumerateAndroidExternalVolumes(primary string) []FileRoot {
+	var out []FileRoot
+	ents, err := os.ReadDir("/storage")
+	if err != nil {
+		return out
+	}
+	for _, de := range ents {
+		if !de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if name == "emulated" || name == "self" || name == "enc_emulated" {
+			continue
+		}
+		p := filepath.Join("/storage", name)
+		if p == primary {
+			continue
+		}
+		out = append(out, FileRoot{
+			Name: "外置存储 (" + name + ")",
+			Path: p,
+			Kind: "drive",
+		})
+	}
+	return out
+}
+
+func probeDirPermission(path string) (denied bool, hint string) {
+	if path == "" {
+		return false, ""
+	}
+	_, err := os.ReadDir(path)
+	if err != nil && isPermissionError(err) {
+		if runtime.GOOS == "android" {
+			return true, "请在安卓端授予「所有文件访问权限」以浏览全盘文件"
+		}
+		return true, fmt.Sprintf("没有权限访问目录 %s", path)
+	}
+	return false, ""
+}
+
+func localFileSystemRoots() FileRootsResponse {
+	osName := runtime.GOOS
+	primary := resolvePrimaryStorageRoot()
+	denied, hint := probeDirPermission(primary)
+
+	roots := make([]FileRoot, 0, 8)
+	var defaultDrop string
+
+	if runtime.GOOS == "android" {
+		downloadDir := filepath.Join(primary, "Download")
+		if st, err := os.Stat(downloadDir); err == nil && st.IsDir() {
+			defaultDrop = downloadDir
+		} else {
+			defaultDrop = primary
+		}
+		roots = append(roots, FileRoot{Name: "内部存储", Path: primary, Kind: "shortcut"})
+		addAndroidSub := func(label, sub string) {
+			p := filepath.Join(primary, sub)
+			if st, err := os.Stat(p); err == nil && st.IsDir() {
+				roots = append(roots, FileRoot{Name: label, Path: p, Kind: "shortcut"})
+			}
+		}
+		addAndroidSub("下载", "Download")
+		addAndroidSub("相册", "DCIM")
+		addAndroidSub("文档", "Documents")
+		addAndroidSub("图片", "Pictures")
+		roots = append(roots, enumerateAndroidExternalVolumes(primary)...)
+		roots = append(roots, FileRoot{Name: "根目录 /", Path: "/", Kind: "drive"})
+	} else {
+		desktop := filepath.Join(primary, "Desktop")
+		downloads := filepath.Join(primary, "Downloads")
+		documents := filepath.Join(primary, "Documents")
+		if st, err := os.Stat(desktop); err == nil && st.IsDir() {
+			defaultDrop = desktop
+			roots = append(roots, FileRoot{Name: "桌面", Path: desktop, Kind: "shortcut"})
+		}
+		if st, err := os.Stat(downloads); err == nil && st.IsDir() {
+			if defaultDrop == "" {
+				defaultDrop = downloads
+			}
+			roots = append(roots, FileRoot{Name: "下载", Path: downloads, Kind: "shortcut"})
+		}
+		if st, err := os.Stat(documents); err == nil && st.IsDir() {
+			roots = append(roots, FileRoot{Name: "文档", Path: documents, Kind: "shortcut"})
+		}
+		if defaultDrop == "" {
+			defaultDrop = primary
+		}
+		roots = append(roots, FileRoot{Name: "用户目录", Path: primary, Kind: "shortcut"})
+		roots = append(roots, FileRoot{Name: "根目录 /", Path: "/", Kind: "drive"})
+	}
+
+	return FileRootsResponse{
+		OS:               osName,
+		PathSep:          "/",
+		HomeDir:          primary,
+		DefaultDropDir:   defaultDrop,
+		PermissionDenied: denied,
+		PermissionHint:   hint,
+		Roots:            roots,
+	}
+}
+
+func normalizeUnixBrowsePath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+func unixParentPath(cleanPath string) string {
+	if cleanPath == "" || cleanPath == "/" {
+		return ""
+	}
+	if runtime.GOOS == "android" && cleanPath == resolvePrimaryStorageRoot() {
+		// /storage/emulated is blocked by Android FUSE; step up to virtual storage overview.
+		return ""
+	}
+	parent := filepath.Dir(cleanPath)
+	if parent == cleanPath || parent == "." {
+		return ""
+	}
+	return parent
+}
+
+func virtualRootEntries() []FileEntry {
+	roots := localFileSystemRoots()
+	out := make([]FileEntry, 0, len(roots.Roots))
+	seen := make(map[string]bool)
+	for _, r := range roots.Roots {
+		if r.Path == "" || seen[r.Path] {
+			continue
+		}
+		if r.Kind != "drive" && r.Path != roots.HomeDir {
+			continue
+		}
+		seen[r.Path] = true
+		out = append(out, FileEntry{
+			Name:       r.Name,
+			Path:       r.Path,
+			IsDir:      true,
+			IsDrive:    true,
+			TotalBytes: r.TotalBytes,
+			FreeBytes:  r.FreeBytes,
+		})
+	}
+	return out
+}
+
+func localListDir(rawPath string, showHidden bool) (FileListResponse, error) {
+	clean := normalizeUnixBrowsePath(rawPath)
+	if clean == "" {
+		return FileListResponse{
+			CurrentPath: "",
+			ParentPath:  "",
+			PathSep:     "/",
+			Entries:     virtualRootEntries(),
+		}, nil
+	}
+
+	dirEntries, err := os.ReadDir(clean)
+	if err != nil {
+		if isPermissionError(err) {
+			hint := fmt.Sprintf("没有权限访问目录 %s", clean)
+			if runtime.GOOS == "android" {
+				hint = "请在安卓端授予「所有文件访问权限」以浏览此目录"
+			}
+			return FileListResponse{
+				CurrentPath:      clean,
+				ParentPath:       unixParentPath(clean),
+				PathSep:          "/",
+				PermissionDenied: true,
+				PermissionHint:   hint,
+			}, nil
+		}
+		return FileListResponse{}, fmt.Errorf("读取目录失败: %w", err)
+	}
+
+	entries := make([]FileEntry, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		hidden := strings.HasPrefix(name, ".")
+		if !showHidden && hidden {
+			continue
+		}
+		fullPath := filepath.Join(clean, name)
+		info, infoErr := de.Info()
+		if infoErr != nil {
+			continue
+		}
+		isDir := de.IsDir()
+		if !isDir && (info.Mode()&os.ModeSymlink != 0) {
+			if targetSt, sErr := os.Stat(fullPath); sErr == nil && targetSt.IsDir() {
+				isDir = true
+			}
+		}
+		size := info.Size()
+		if isDir {
+			size = 0
+		}
+		entries = append(entries, FileEntry{
+			Name:      name,
+			Path:      fullPath,
+			IsDir:     isDir,
+			Size:      size,
+			ModTimeMs: info.ModTime().UnixMilli(),
+			Hidden:    hidden,
+			ReadOnly:  info.Mode().Perm()&0200 == 0,
+		})
+	}
+
+	sortFileEntries(entries)
+	return FileListResponse{
+		CurrentPath: clean,
+		ParentPath:  unixParentPath(clean),
+		PathSep:     "/",
+		Entries:     entries,
+	}, nil
+}
+
+func localStatPath(rawPath string) (FileEntry, error) {
+	clean := normalizeUnixBrowsePath(rawPath)
+	if clean == "" {
+		return FileEntry{Name: "存储概览", Path: "", IsDir: true, IsDrive: true}, nil
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	size := info.Size()
+	if info.IsDir() {
+		size = 0
+	}
+	name := filepath.Base(clean)
+	return FileEntry{
+		Name:      name,
+		Path:      clean,
+		IsDir:     info.IsDir(),
+		IsDrive:   clean == "/",
+		Size:      size,
+		ModTimeMs: info.ModTime().UnixMilli(),
+		Hidden:    strings.HasPrefix(name, "."),
+		ReadOnly:  info.Mode().Perm()&0200 == 0,
+	}, nil
+}
+
+func localMkdir(parentOrFullPath string, name string) (FileEntry, error) {
+	var target string
+	if strings.TrimSpace(name) != "" {
+		cleanName, err := validateSingleEntryName(name, false)
+		if err != nil {
+			return FileEntry{}, err
+		}
+		parent := normalizeUnixBrowsePath(parentOrFullPath)
+		if parent == "" {
+			parent = resolvePrimaryStorageRoot()
+		}
+		target = filepath.Join(parent, cleanName)
+	} else {
+		target = normalizeUnixBrowsePath(parentOrFullPath)
+		if target == "" || target == "/" {
+			return FileEntry{}, errors.New("无效的文件夹路径")
+		}
+	}
+
+	if _, err := os.Stat(target); err == nil {
+		return FileEntry{}, errors.New("同名文件或文件夹已存在")
+	}
+	if err := os.MkdirAll(target, 0755); err != nil {
+		return FileEntry{}, fmt.Errorf("创建文件夹失败: %w", err)
+	}
+	return localStatPath(target)
+}
+
+func localRename(oldPath, newName string) (FileEntry, error) {
+	cleanOld := normalizeUnixBrowsePath(oldPath)
+	if cleanOld == "" || cleanOld == "/" || cleanOld == resolvePrimaryStorageRoot() {
+		return FileEntry{}, errors.New("不支持重命名根目录")
+	}
+	cleanName, err := validateSingleEntryName(newName, false)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	parent := filepath.Dir(cleanOld)
+	target := filepath.Join(parent, cleanName)
+	if cleanOld == target {
+		return localStatPath(cleanOld)
+	}
+	if _, sErr := os.Stat(target); sErr == nil {
+		return FileEntry{}, errors.New("目标名称已存在")
+	}
+	if err := os.Rename(cleanOld, target); err != nil {
+		return FileEntry{}, fmt.Errorf("重命名失败: %w", err)
+	}
+	return localStatPath(target)
+}
+
+func localDeletePaths(paths []string) (int, error) {
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	primary := resolvePrimaryStorageRoot()
+	deleted := 0
+	var firstErr error
+	for _, raw := range paths {
+		clean := normalizeUnixBrowsePath(raw)
+		if clean == "" || clean == "/" || clean == primary || clean == "/storage" {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("拒绝删除根目录 %q", raw)
+			}
+			continue
+		}
+		if err := os.RemoveAll(clean); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("删除 %s 失败: %w", filepath.Base(clean), err)
+			}
+			continue
+		}
+		deleted++
+	}
+	return deleted, firstErr
+}
+
+func localWalkPaths(paths []string) (fileWalkResult, error) {
+	res := fileWalkResult{}
+	seenCount := 0
+	for _, raw := range paths {
+		clean := normalizeUnixBrowsePath(raw)
+		if clean == "" {
+			return fileWalkResult{}, errors.New("请具体选择要传输的文件或文件夹")
+		}
+		if err := walkSingleSourcePath(clean, &res, &seenCount); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+func replaceFileAtomic(tmpPath, finalPath string, overwrite bool) error {
+	if !overwrite {
+		if _, err := os.Lstat(finalPath); err == nil {
+			return os.ErrExist
+		}
+	}
+	return os.Rename(tmpPath, finalPath)
+}

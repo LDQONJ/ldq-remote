@@ -20,7 +20,7 @@ const (
 	pipeBufferBytes         = 64 * 1024
 	pipeRejectRemoteClients = 0x00000008
 	pipeDefaultTimeoutMs    = 3000
-	pipeMaxMsgBytes         = 1024 * 1024
+	pipeMaxMsgBytes         = 8 * 1024 * 1024
 	systemAdminOnlyPipeSDDL = "D:(A;;GA;;;SY)(A;;GA;;;BA)"
 	statusPipeSDDL          = "D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)"
 )
@@ -343,7 +343,7 @@ func handleControlPipeConn(ctx context.Context, h windows.Handle, handler Contro
 		_ = windows.CloseHandle(h)
 	}()
 
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
 	line, err := readPipeLine(reqCtx, h)

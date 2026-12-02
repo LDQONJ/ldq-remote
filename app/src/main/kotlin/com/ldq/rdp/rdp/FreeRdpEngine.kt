@@ -727,6 +727,8 @@ class FreeRdpEngine(
 
   override fun currentTunnelStatus(): TunnelStatusSnapshot? = latestTunnelStatus
 
+  override fun activeTunnelHandle(): Long = activeTunnelHandle
+
   // --- LibFreeRDP.CallbackHandler ---
 
   override fun onPreConnect(instance: Long) = Unit

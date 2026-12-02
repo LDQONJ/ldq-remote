@@ -1082,6 +1082,8 @@ class DirectStreamEngine(
 
   override fun currentTunnelStatus(): TunnelStatusSnapshot? = latestTunnelStatus
 
+  override fun activeTunnelHandle(): Long = activeTunnelHandle
+
   override fun setDebugNetem(spec: String) {
     val clean = spec.trim().ifBlank { "off" }
     activeDebugNetemSpec = clean

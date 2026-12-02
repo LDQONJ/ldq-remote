@@ -95,6 +95,9 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
+	filePeersMu                sync.Mutex
+	filePeers                  map[string]*hostFilePeer
+	hostFileHub                *FileHub
 	revPortsMu                 sync.Mutex
 	revPorts                   map[int]*hostReverseClaim
 	activeCtrlStreams          atomic.Int32
@@ -296,6 +299,8 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		pairNotifyCh:       make(chan struct{}, 2),
 		regNotifyCh:        make(chan struct{}, 2),
 		activeConns:        make(map[*quic.Conn]string),
+		filePeers:          make(map[string]*hostFilePeer),
+		hostFileHub:        NewFileHub(),
 		regRttMs:           make(map[string]int64),
 		lastObservedPub:    make(map[string]string),
 		punchBursts:        make(map[string]time.Time),
@@ -801,6 +806,11 @@ func (h *HostService) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 			return PipeResponse{OK: false, Error: err.Error()}
 		}
 		return PipeResponse{OK: true, Extend: &st}
+	case PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
+		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
+		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
+		PipeActionFileClearTransfers, PipeActionFileTransfers:
+		return h.handleFilePipeRequest(req)
 	default:
 		return PipeResponse{OK: false, Error: fmt.Sprintf("host unsupported pipe action: %s", req.Action)}
 	}
@@ -1317,6 +1327,9 @@ func (h *HostService) Close() error {
 		close(h.closeCh)
 		if h.extend != nil {
 			h.extend.Close()
+		}
+		if h.hostFileHub != nil {
+			h.hostFileHub.Close()
 		}
 		h.killStreamerProcess()
 		h.upnpMu.Lock()
@@ -2034,6 +2047,8 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	var authed atomic.Bool
 	hostFwd := h.newHostForwardConn(conn, normFP)
 	defer hostFwd.Close()
+	filePeer := h.newHostFilePeer(conn, normFP)
+	defer h.unregisterHostFilePeer(filePeer)
 	authTimer := time.AfterFunc(5*time.Second, func() {
 		if !authed.Load() {
 			_ = conn.CloseWithError(401, "auth timeout")
@@ -2053,11 +2068,11 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 		if err != nil {
 			return
 		}
-		go h.handleStream(conn, mux, stream, normFP, &authed, hostFwd)
+		go h.handleStream(conn, mux, stream, normFP, &authed, hostFwd, filePeer)
 	}
 }
 
-func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, hostFwd *hostForwardConn) {
+func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, hostFwd *hostForwardConn, filePeer *hostFilePeer) {
 	var hdr [1]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
 		_ = stream.Close()
@@ -2114,6 +2129,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 
 		h.recordAuthSuccess(conn.RemoteAddr(), clientFP)
 		authed.Store(true)
+		h.registerHostFilePeer(filePeer)
 		if h.cfg.AutoPinClients && h.trusted.Pin(clientFP) {
 			log.Printf("[host] 📌 已自动记录受信设备指纹: %s", clientFP)
 		}
@@ -2150,6 +2166,14 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 	}
 	if stype == streamTypeForwardTCP {
 		h.handleForwardTCPStream(stream)
+		return
+	}
+	if stype == streamTypeFileCtrl {
+		h.hostFileHub.HandleControlStream(stream)
+		return
+	}
+	if stype == streamTypeFileData {
+		h.hostFileHub.HandleDataStream(stream)
 		return
 	}
 
@@ -2287,6 +2311,9 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 				countedRemoteCtrl = true
 				h.activeCtrlStreams.Add(1)
 			}
+			if filePeer != nil {
+				filePeer.remoteControl.Store(true)
+			}
 		}
 		defer func() {
 			if countedRemoteCtrl {
@@ -2332,6 +2359,9 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 	}
 	h.activeCtrlStreams.Add(1)
 	defer h.activeCtrlStreams.Add(-1)
+	if filePeer != nil {
+		filePeer.remoteControl.Store(true)
+	}
 	proxyStreamTCP(stream, tcpConn)
 }
 

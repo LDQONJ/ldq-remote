@@ -26,6 +26,7 @@
       <nav class="nav">
         <button class="nav-btn active" data-tab="remote">可控设备 <span id="navRemoteLiveDot" class="dot dot-success hidden"></span></button>
         <button class="nav-btn" data-tab="devices">本机被控</button>
+        <button id="navFilesBtn" class="nav-btn hidden" data-tab="files">文件传输 <span id="navFilesBadge" class="tag mono hidden"></span></button>
         <button class="nav-btn" data-tab="advanced">设置</button>
       </nav>
 
@@ -353,7 +354,130 @@
           </div>
         </footer>
       </section>
+
+      <!-- TAB 4: Bidirectional Full-Disk File Transfer -->
+      <section id="tab-files" class="tab-panel file-tab-panel">
+        <header class="panel-header file-panel-header">
+          <div class="utility-title-row file-title-block">
+            <h1>文件传输</h1>
+            <span class="muted">支持双向全盘访问与拖放快传</span>
+          </div>
+          <div class="header-actions file-header-actions">
+            <select id="filePeerSelect" class="file-toolbar-select file-peer-select" title="选择通信对端设备"></select>
+            <select id="fileConflictSelect" class="file-toolbar-select" title="同名文件处理策略">
+              <option value="rename">同名自动重命名</option>
+              <option value="overwrite">覆盖同名文件</option>
+              <option value="skip">跳过同名文件</option>
+            </select>
+            <label class="file-chk-inline" title="显示隐藏与系统文件">
+              <input id="fileShowHiddenCheck" type="checkbox" />
+              <span>隐藏文件</span>
+            </label>
+            <button id="fileRefreshAllBtn" type="button" class="btn btn-outline file-refresh-btn">刷新</button>
+          </div>
+        </header>
+
+        <div id="fileStatusBanner" class="inline-banner warn hidden"></div>
+
+        <div class="file-dual-pane">
+          <!-- Left Pane: Local Machine -->
+          <div class="card file-pane-card" data-pane="local">
+            <div class="file-pane-head">
+              <div class="utility-title-row">
+                <span class="card-title">本机</span>
+                <span id="fileLocalOsTag" class="tag">Windows</span>
+              </div>
+              <div class="btn-row">
+                <button id="fileLocalMkdirBtn" type="button" class="btn btn-xs btn-outline">新建</button>
+                <button id="fileLocalRenameBtn" type="button" class="btn btn-xs btn-outline" disabled>重命名</button>
+                <button id="fileLocalDeleteBtn" type="button" class="btn btn-xs btn-danger-outline" disabled>删除</button>
+                <button id="fileUploadBtn" type="button" class="btn btn-xs btn-primary" disabled>上传 ›</button>
+              </div>
+            </div>
+            <div id="fileLocalRoots" class="file-roots-strip"></div>
+            <div class="file-nav-bar">
+              <button id="fileLocalUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录">↑ 上级</button>
+              <div id="fileLocalBreadcrumb" class="file-breadcrumb mono-small">此电脑</div>
+              <input id="fileLocalSearch" type="search" class="file-search-input" placeholder="筛选..." />
+            </div>
+            <div id="fileLocalDropZone" class="file-list-wrap" data-side="local">
+              <div class="file-list-cols">
+                <label class="file-col-chk"><input id="fileLocalSelectAll" type="checkbox" /></label>
+                <span class="file-col-name">名称</span>
+                <span class="file-col-size">大小</span>
+                <span class="file-col-time">修改时间</span>
+              </div>
+              <div id="fileLocalList" class="file-entry-rows"></div>
+              <div class="file-drop-hint-overlay">松手下载到本机当前目录</div>
+            </div>
+          </div>
+
+          <!-- Right Pane: Remote Peer -->
+          <div class="card file-pane-card" data-pane="remote">
+            <div class="file-pane-head">
+              <div class="utility-title-row">
+                <span id="fileRemoteTitle" class="card-title">对端设备</span>
+                <span id="fileRemoteRoleTag" class="tag tag-success">远控对端</span>
+              </div>
+              <div class="btn-row">
+                <button id="fileDownloadBtn" type="button" class="btn btn-xs btn-primary" disabled>‹ 下载</button>
+                <button id="fileRemoteMkdirBtn" type="button" class="btn btn-xs btn-outline">新建</button>
+                <button id="fileRemoteRenameBtn" type="button" class="btn btn-xs btn-outline" disabled>重命名</button>
+                <button id="fileRemoteDeleteBtn" type="button" class="btn btn-xs btn-danger-outline" disabled>删除</button>
+              </div>
+            </div>
+            <div id="fileRemoteRoots" class="file-roots-strip"></div>
+            <div class="file-nav-bar">
+              <button id="fileRemoteUpBtn" type="button" class="btn btn-xs btn-outline" title="返回上级目录">↑ 上级</button>
+              <div id="fileRemoteBreadcrumb" class="file-breadcrumb mono-small">加载中...</div>
+              <input id="fileRemoteSearch" type="search" class="file-search-input" placeholder="筛选..." />
+            </div>
+            <div id="fileRemoteDropZone" class="file-list-wrap wails-drop-zone" data-side="remote">
+              <div class="file-list-cols">
+                <label class="file-col-chk"><input id="fileRemoteSelectAll" type="checkbox" /></label>
+                <span class="file-col-name">名称</span>
+                <span class="file-col-size">大小</span>
+                <span class="file-col-time">修改时间</span>
+              </div>
+              <div id="fileRemoteList" class="file-entry-rows"></div>
+              <div class="file-drop-hint-overlay">松手上传到对端当前目录（支持拖入本机文件）</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Transfer Queue Dock -->
+        <div id="fileTransferDock" class="card file-transfer-dock">
+          <div class="file-dock-head">
+            <div class="utility-title-row">
+              <span class="section-label">传输队列</span>
+              <span id="fileQueueSummary" class="tag">暂无任务</span>
+              <span id="fileQueueSpeed" class="muted mono-small"></span>
+            </div>
+            <div class="btn-row">
+              <button id="fileClearTransfersBtn" type="button" class="btn btn-xs btn-ghost">清空已完成</button>
+              <button id="fileToggleQueueBtn" type="button" class="btn btn-xs btn-outline">展开</button>
+            </div>
+          </div>
+          <div id="fileTransferList" class="file-transfer-list hidden"></div>
+        </div>
+      </section>
     </main>
+  </div>
+
+  <!-- File Action Prompt Modal (Mkdir / Rename / Delete Confirm) -->
+  <div id="filePromptModal" class="modal-backdrop hidden">
+    <div class="card modal-card">
+      <div id="filePromptTitle" class="card-title">操作确认</div>
+      <p id="filePromptDesc" class="muted"></p>
+      <label id="filePromptField" class="field">
+        <span id="filePromptLabel">名称</span>
+        <input id="filePromptInput" type="text" maxlength="160" />
+      </label>
+      <div class="inline-end btn-row">
+        <button id="filePromptCancelBtn" type="button" class="btn btn-outline">取消</button>
+        <button id="filePromptConfirmBtn" type="button" class="btn btn-primary">确定</button>
+      </div>
+    </div>
   </div>
 
   <!-- Clean Rename & Device Type Modal -->

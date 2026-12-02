@@ -50,6 +50,8 @@ type ClientConfig struct {
 	PortForwardRules      []PortForwardRule // Initial bidirectional TCP port forwarding rules
 	ForwardHub            *PortForwardHub   // Optional shared hub managed across hot route switches
 	DeferForwardHubAttach bool              // When true with ForwardHub, caller calls AttachSession manually
+	FileHub               *FileHub          // Optional shared bidirectional file transfer hub
+	DeferFileHubAttach    bool              // When true with FileHub, caller attaches conn manually
 }
 
 type RouteQualityMetric struct {
@@ -148,6 +150,8 @@ type ClientSession struct {
 	streamTcpLn    net.Listener
 	fwdHub         *PortForwardHub
 	ownsFwdHub     bool
+	fileHub        *FileHub
+	ownsFileHub    bool
 	activeMode     string
 	activeRoute    string
 	activeAddr     string
@@ -1342,6 +1346,13 @@ havePeer:
 		ownsFwdHub = true
 	}
 
+	fileHub := cfg.FileHub
+	ownsFileHub := false
+	if fileHub == nil {
+		fileHub = NewFileHub()
+		ownsFileHub = true
+	}
+
 	sess := &ClientSession{
 		cfg:            cfg,
 		identity:       identity,
@@ -1354,6 +1365,8 @@ havePeer:
 		streamTcpLn:    streamTcpLn,
 		fwdHub:         fwdHub,
 		ownsFwdHub:     ownsFwdHub,
+		fileHub:        fileHub,
+		ownsFileHub:    ownsFileHub,
 		activeMode:     activeMode,
 		activeRoute:    activeRoute,
 		activeAddr:     activeAddr,
@@ -1402,9 +1415,13 @@ havePeer:
 
 	go sess.acceptLocalTCP(ctx)
 	go sess.acceptLocalStreamTCP(ctx)
+	go sess.acceptIncomingStreamsLoop(ctx)
 	go sess.routeMonitorLoop(ctx)
 	if !cfg.DeferForwardHubAttach {
 		fwdHub.AttachSession(sess)
+	}
+	if !cfg.DeferFileHubAttach {
+		fileHub.AttachConn(qConn, verifiedHostFP, cfg.Room)
 	}
 	return sess, nil
 }
@@ -2592,6 +2609,61 @@ func (s *ClientSession) PortForwardStatuses() ([]PortForwardRuleStatus, bool) {
 	return s.fwdHub.Statuses(), s.fwdHub.ReverseForwardUnsupported()
 }
 
+// FileHub returns the session's bidirectional file transfer hub.
+func (s *ClientSession) FileHub() *FileHub {
+	if s == nil {
+		return nil
+	}
+	return s.fileHub
+}
+
+// QUICConn returns the session's underlying active QUIC connection.
+func (s *ClientSession) QUICConn() *quic.Conn {
+	if s == nil {
+		return nil
+	}
+	return s.qConn
+}
+
+func (s *ClientSession) acceptIncomingStreamsLoop(ctx context.Context) {
+	if s == nil || s.qConn == nil {
+		return
+	}
+	for {
+		st, err := s.qConn.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		go s.dispatchIncomingStream(st)
+	}
+}
+
+func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
+	var hdr [1]byte
+	if _, err := io.ReadFull(st, hdr[:]); err != nil {
+		_ = st.Close()
+		return
+	}
+	switch hdr[0] {
+	case streamTypeForwardTCP:
+		if s.fwdHub != nil {
+			s.fwdHub.HandleIncomingStream(s, st)
+			return
+		}
+	case streamTypeFileCtrl:
+		if s.fileHub != nil {
+			s.fileHub.HandleControlStream(st)
+			return
+		}
+	case streamTypeFileData:
+		if s.fileHub != nil {
+			s.fileHub.HandleDataStream(st)
+			return
+		}
+	}
+	_ = st.Close()
+}
+
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
@@ -2600,6 +2672,13 @@ func (s *ClientSession) Close() error {
 				s.fwdHub.Close()
 			} else {
 				s.fwdHub.DetachSession(s)
+			}
+		}
+		if s.fileHub != nil {
+			if s.ownsFileHub {
+				s.fileHub.Close()
+			} else {
+				s.fileHub.DetachConn(s.qConn)
 			}
 		}
 		if s.activeMux != nil {

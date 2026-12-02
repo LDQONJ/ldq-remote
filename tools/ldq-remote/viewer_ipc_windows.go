@@ -104,6 +104,7 @@ type viewerInboundCmd struct {
 	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
 	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
+	Paths               []string                 `json:"paths,omitempty"`
 }
 
 type viewerSessionBridge struct {
@@ -240,6 +241,25 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 		go func() {
 			_ = b.app.applyViewerPortForwards(rules)
 		}()
+	case "open_file_transfer":
+		b.mu.Lock()
+		active := b.active
+		b.mu.Unlock()
+		peerID := ""
+		if active != nil {
+			peerID = "client:" + active.profile.ID
+		}
+		go b.app.OpenFileTransferForPeer(peerID)
+	case "upload_dropped_files":
+		paths := append([]string(nil), cmd.Paths...)
+		go func() {
+			task, err := b.app.UploadDroppedFilesToActiveSession(paths)
+			if err != nil {
+				b.SendFileTransferNotice("上传失败：" + err.Error())
+				return
+			}
+			b.SendFileTransferNotice("已开始上传到桌面：" + task.DisplayName)
+		}()
 	}
 }
 
@@ -337,6 +357,13 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 func (b *viewerSessionBridge) SendPortForwardsFailed(message string) {
 	b.sendJSON(map[string]any{
 		"cmd":     "port_forwards_failed",
+		"message": message,
+	})
+}
+
+func (b *viewerSessionBridge) SendFileTransferNotice(message string) {
+	b.sendJSON(map[string]any{
+		"cmd":     "file_transfer_notice",
 		"message": message,
 	})
 }

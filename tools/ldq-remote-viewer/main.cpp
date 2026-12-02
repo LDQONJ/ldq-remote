@@ -51,6 +51,22 @@ struct StreamUiEvent {
 
 using SetDpiAwarenessCtxFn = BOOL(WINAPI*)(HANDLE);
 using DwmSetWindowAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+using ChangeWindowMsgFilterExFn = BOOL(WINAPI*)(HWND, UINT, DWORD, void*);
+
+void enableWindowFileDrop(HWND hwnd) {
+  if (!hwnd) return;
+  DragAcceptFiles(hwnd, TRUE);
+  HMODULE u32 = GetModuleHandleW(L"user32.dll");
+  if (!u32) return;
+  auto fn = reinterpret_cast<ChangeWindowMsgFilterExFn>(GetProcAddress(u32, "ChangeWindowMessageFilterEx"));
+  if (fn) {
+    constexpr DWORD kMsgFltAllow = 1;
+    constexpr UINT kWmCopyGlobalData = 0x0049;
+    fn(hwnd, WM_DROPFILES, kMsgFltAllow, nullptr);
+    fn(hwnd, WM_COPYDATA, kMsgFltAllow, nullptr);
+    fn(hwnd, kWmCopyGlobalData, kMsgFltAllow, nullptr);
+  }
+}
 
 void enablePerMonitorDpiAwareness() {
   HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -1061,6 +1077,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setTransientStatusNotice(app, m.message.empty() ? "切换线路失败" : m.message, 5000);
           } else if (m.cmd == "port_forwards_failed") {
             setTransientStatusNotice(app, m.message.empty() ? "端口映射设置失败" : m.message, 5000);
+          } else if (m.cmd == "file_transfer_notice") {
+            if (!m.message.empty()) {
+              setTransientStatusNotice(app, m.message, 4500);
+            }
           } else if (m.cmd == "host_updating") {
             enterHostUpdatingState(app, m.waitSec, m.message);
           } else if (m.cmd == "reconnect" && !m.reconnectHost.empty() && m.reconnectPort > 0) {
@@ -1107,6 +1127,32 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->userClosed = true;
             DestroyWindow(hwnd);
           }
+        }
+      }
+      return 0;
+
+    case WM_DROPFILES:
+      if (app && wp) {
+        HDROP hDrop = reinterpret_cast<HDROP>(wp);
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::string> paths;
+        paths.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+          UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+          if (len == 0) continue;
+          std::wstring wpath(static_cast<size_t>(len + 1), L'\0');
+          if (DragQueryFileW(hDrop, i, &wpath[0], len + 1) > 0) {
+            wpath.resize(len);
+            std::string u8 = wideToUtf8(wpath);
+            if (!u8.empty()) paths.push_back(std::move(u8));
+          }
+        }
+        DragFinish(hDrop);
+        if (!paths.empty() && app->cfg.transportMode != "DIRECT_TCP") {
+          app->ctrl.sendUploadDroppedFiles(paths);
+          char msgBuf[128];
+          std::snprintf(msgBuf, sizeof(msgBuf), "已开始上传 %zu 项到被控端桌面", paths.size());
+          setTransientStatusNotice(app, msgBuf, 4500);
         }
       }
       return 0;
@@ -1257,6 +1303,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   }
 
   enableDarkTitlebar(app->mainHwnd);
+  if (cfg.transportMode != "DIRECT_TCP") {
+    enableWindowFileDrop(app->mainHwnd);
+  }
   if (!app->isDirectStream) {
     ShowWindow(app->mainHwnd, SW_SHOW);
     UpdateWindow(app->mainHwnd);
@@ -1406,6 +1455,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app->interceptor.destroy();
     app->ctrl.sendDisconnect();
     DestroyWindow(app->mainHwnd);
+  };
+  hudCb.onOpenFileTransfer = [&]() {
+    app->ctrl.sendOpenFileTransfer();
   };
   hudCb.onPanelOpened = [&]() {
     if (app->isDirectStream) {

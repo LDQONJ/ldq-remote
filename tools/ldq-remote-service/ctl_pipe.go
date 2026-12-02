@@ -29,10 +29,21 @@ const (
 	PipeActionSyncClients       PipeAction = "sync_clients"
 	PipeActionLaunchDesktopTray PipeAction = "launch_desktop_tray"
 	PipeActionHostUpdating      PipeAction = "host_updating"
-	PipeActionExtendStatus      PipeAction = "extend_status"
-	PipeActionExtendConnect     PipeAction = "extend_connect"
-	PipeActionExtendUpdate      PipeAction = "extend_update"
-	PipeActionExtendDisconnect  PipeAction = "extend_disconnect"
+	PipeActionExtendStatus       PipeAction = "extend_status"
+	PipeActionExtendConnect      PipeAction = "extend_connect"
+	PipeActionExtendUpdate       PipeAction = "extend_update"
+	PipeActionExtendDisconnect   PipeAction = "extend_disconnect"
+	PipeActionFilePeers          PipeAction = "file_peers"
+	PipeActionFileRoots          PipeAction = "file_roots"
+	PipeActionFileList           PipeAction = "file_list"
+	PipeActionFileMkdir          PipeAction = "file_mkdir"
+	PipeActionFileRename         PipeAction = "file_rename"
+	PipeActionFileDelete         PipeAction = "file_delete"
+	PipeActionFileStartTransfer  PipeAction = "file_start_transfer"
+	PipeActionFileCancelTransfer PipeAction = "file_cancel_transfer"
+	PipeActionFileRetryTransfer  PipeAction = "file_retry_transfer"
+	PipeActionFileClearTransfers PipeAction = "file_clear_transfers"
+	PipeActionFileTransfers      PipeAction = "file_transfers"
 )
 
 type ExtendDeviceInfo struct {
@@ -83,14 +94,17 @@ type PipeRequest struct {
 	PreserveEmptyRelayAddrs  []string              `json:"preserveEmptyRelayAddrs,omitempty"`
 	ExtendOptions            *ExtendDisplayOptions `json:"extendOptions,omitempty"`
 	ExtendPlacement          string                `json:"extendPlacement,omitempty"`
+	FileDirection            string                `json:"fileDirection,omitempty"` // "upload" | "download"
+	FileReq                  *FilePipeRequest      `json:"fileReq,omitempty"`
 }
 
 type PipeResponse struct {
-	OK      bool                      `json:"ok"`
-	Error   string                    `json:"error,omitempty"`
-	Status  *PipeStatusReply          `json:"status,omitempty"`
-	Pairing *PairingStatusReply       `json:"pairing,omitempty"`
-	Extend  *ExtendDisplayStatusReply `json:"extend,omitempty"`
+	OK       bool                      `json:"ok"`
+	Error    string                    `json:"error,omitempty"`
+	Status   *PipeStatusReply          `json:"status,omitempty"`
+	Pairing  *PairingStatusReply       `json:"pairing,omitempty"`
+	Extend   *ExtendDisplayStatusReply `json:"extend,omitempty"`
+	FileResp *FilePipeResponse         `json:"fileResp,omitempty"`
 }
 
 type AuthorizedClientInfo struct {
@@ -123,6 +137,7 @@ type PipeStatusReply struct {
 	AuthorizedClients     []AuthorizedClientInfo    `json:"authorizedClients"`
 	Pairing               *PairingStatusReply       `json:"pairing,omitempty"`
 	ExtendDisplay         *ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
+	ActiveFilePeers       []FilePeerSummary         `json:"activeFilePeers,omitempty"`
 	RecentLogs            []string                  `json:"recentLogs"`
 	LastHostExitCode      uint32                    `json:"lastHostExitCode"`
 	UpdatedAtUnixMs       int64                     `json:"updatedAtUnixMs"`
@@ -323,7 +338,11 @@ func NewRedactedStatusPipeHandler(inner ControlPipeHandler) ControlPipeHandler {
 func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 	switch req.Action {
 	case PipeActionPing, PipeActionGetStatus, PipeActionGetPairing,
-		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect:
+		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
+		PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
+		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
+		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
+		PipeActionFileClearTransfers, PipeActionFileTransfers:
 	default:
 		return PipeResponse{OK: false, Error: "需要管理员权限"}
 	}

@@ -1376,6 +1376,66 @@ void testPortForwardHudAndJson() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testFileTransferHudAndProtocolJson() {
+  ControlMessage noticeMsg{};
+  const std::string noticeJson = R"({"cmd":"file_transfer_notice","message":"上传完成：测试文档.pdf"})";
+  assert(parseControlMessageJson(noticeJson, noticeMsg));
+  assert(noticeMsg.cmd == "file_transfer_notice");
+  assert(noticeMsg.message == "上传完成：测试文档.pdf");
+
+  assert(DesktopControlClient::buildOpenFileTransferJson() == R"({"cmd":"open_file_transfer"})");
+  std::string dropJson = DesktopControlClient::buildUploadDroppedFilesJson({
+      R"(C:\Users\Alice\Desktop\demo.txt)",
+      R"(D:\Work\folder with "quotes")",
+  });
+  assert(dropJson.find(R"("cmd":"upload_dropped_files")") != std::string::npos);
+  assert(dropJson.find(R"(C:\\Users\\Alice\\Desktop\\demo.txt)") != std::string::npos);
+  assert(dropJson.find(R"(folder with \"quotes\")") != std::string::npos);
+
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQViewerFileTransferTestOwner";
+  ::RegisterClassW(&wc);
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      120, 120, 1280, 860, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  int openCount = 0;
+  HudCallbacks cb{};
+  cb.onOpenFileTransfer = [&]() { ++openCount; };
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, std::move(cb)));
+
+  ViewerConfig cfg{};
+  cfg.sessionProtocol = "DIRECT_STREAM";
+  cfg.transportMode = "P2P_FIRST";
+  ViewerTelemetry tel{};
+  tel.connected = true;
+  hud.updateState(cfg, tel, 1920, 1080, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  hud.setActiveTab(0);
+  assert(hud.hasPanelHitLabel(L"文件传输"));
+  assert(hud.clickPanelItemForTest(L"文件传输"));
+  assert(openCount == 1);
+
+  ViewerConfig directCfg = cfg;
+  directCfg.transportMode = "DIRECT_TCP";
+  hud.updateState(directCfg, tel, 1920, 1080, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  hud.setActiveTab(0);
+  assert(!hud.hasPanelHitLabel(L"文件传输"));
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 }  // namespace
 
 int main() {
@@ -1395,6 +1455,7 @@ int main() {
   testFixedResolutionAspectWindowLock();
   testHostUpdatingModalAndProtocolJson();
   testPortForwardHudAndJson();
+  testFileTransferHudAndProtocolJson();
   std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, and MF H.264 decoder checks\n");
   return 0;
 }

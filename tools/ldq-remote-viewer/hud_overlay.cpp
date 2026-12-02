@@ -1649,12 +1649,25 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       cy = innerY + scalePx(12, dpi);
     }
 
-    // Category Navigation Rows Card (Clean single-line titles synced with Android: 显示与画质 / 安全与隐私 / 网络与线路 / 更多设置)
+    // Category Navigation Rows Card (Clean single-line titles synced with Android: 文件传输 / 显示与画质 / 安全与隐私 / 网络与线路 / 更多设置)
     {
       int cardStart = cy;
       int cardPadX = scalePx(12, dpi);
       int innerY = cy + scalePx(2, dpi);
       int navH = scalePx(44, dpi);
+      int rowIdx = 0;
+
+      if (cfg_.transportMode != "DIRECT_TCP") {
+        HitItem ftRow{};
+        ftRow.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+        ftRow.action = HitItem::Action::OPEN_FILE_TRANSFER;
+        ftRow.style = HitItem::Style::NAV_ROW;
+        ftRow.label = L"文件传输";
+        ftRow.subLabel = L"双向全盘 · 可拖入画面";
+        panelHits_.push_back(ftRow);
+        innerY += navH;
+        ++rowIdx;
+      }
 
       struct NavSpec { const wchar_t* label; int page; };
       NavSpec navs[4] = {
@@ -1664,7 +1677,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           {L"更多设置", 4},
       };
       for (int i = 0; i < 4; ++i) {
-        if (i > 0) {
+        if (rowIdx > 0) {
           panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
         }
         HitItem row{};
@@ -1675,6 +1688,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         row.label = navs[i].label;
         panelHits_.push_back(row);
         innerY += navH;
+        ++rowIdx;
       }
       innerY += scalePx(2, dpi);
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
@@ -3086,6 +3100,10 @@ void HudOverlay::handlePanelClick(POINT pt) {
       rebuildLayouts(currentDpi());
       reposition();
       syncVisibility();
+      return;
+    case HitItem::Action::OPEN_FILE_TRANSFER:
+      closePanel();
+      if (callbacks_.onOpenFileTransfer) callbacks_.onOpenFileTransfer();
       return;
     case HitItem::Action::TOGGLE_PORT_FORWARD_SECTION:
       expandPortForward_ = !expandPortForward_;

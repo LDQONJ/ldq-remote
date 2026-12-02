@@ -53,6 +53,7 @@ type DashboardSnapshot struct {
 	AuthorizedClients     []tunnel.AuthorizedClientInfo   `json:"authorizedClients"`
 	Pairing               *tunnel.PairingStatusReply      `json:"pairing,omitempty"`
 	ExtendDisplay         *tunnel.ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
+	ActiveFilePeers       []tunnel.FilePeerSummary        `json:"activeFilePeers,omitempty"`
 	NetworkInterfaces     []tunnel.NetworkInterfaceInfo   `json:"networkInterfaces"`
 	VDDInstalled      bool                          `json:"vddInstalled"`
 	VDDDetail         string                        `json:"vddDetail"`
@@ -141,6 +142,10 @@ type App struct {
 	freeP2PNodesURL     string
 	updateExecInstaller func(string) error
 	updateExecPortable  func(string, string) error
+
+	fileHelperMu    sync.Mutex
+	iconExtractor   *winShellIconCache
+	remoteFileEdits *remoteFileEditManager
 }
 
 type serviceMetaEntry struct {
@@ -196,6 +201,16 @@ func (a *App) startup(ctx context.Context) {
 	if ec, ecErr := startExtendCascadeController(a); ecErr == nil {
 		a.extendCascade = ec
 	}
+	runtime.OnFileDrop(ctx, func(x, y int, paths []string) {
+		if len(paths) == 0 || a.ctx == nil {
+			return
+		}
+		runtime.EventsEmit(a.ctx, "file_os_drop", map[string]any{
+			"x":     x,
+			"y":     y,
+			"paths": paths,
+		})
+	})
 	go func() {
 		_, _ = a.GetDashboard()
 	}()
@@ -249,6 +264,18 @@ func (a *App) refreshTrayLightweight() {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.fileHelperMu.Lock()
+	edits := a.remoteFileEdits
+	a.remoteFileEdits = nil
+	icons := a.iconExtractor
+	a.iconExtractor = nil
+	a.fileHelperMu.Unlock()
+	if edits != nil {
+		edits.Close()
+	}
+	if icons != nil {
+		icons.Close()
+	}
 	if a.extendCascade != nil {
 		a.extendCascade.Close()
 		a.extendCascade = nil
@@ -375,6 +402,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		snap.AuthorizedClients = st.AuthorizedClients
 		snap.Pairing = a.mergeCachedPairing(st.Pairing)
 		snap.ExtendDisplay = st.ExtendDisplay
+		snap.ActiveFilePeers = st.ActiveFilePeers
 		snap.RemoteControlled = a.isHostRemoteControlled(st.RemoteControlled, st.ExtendDisplay)
 		if snap.ExtendDisplay != nil && snap.RemoteControlled && !snap.ExtendDisplay.RemoteControlled {
 			extCopy := *snap.ExtendDisplay
@@ -558,7 +586,14 @@ func (a *App) callPairingStatusPipe(ctx context.Context) (tunnel.PipeResponse, e
 }
 
 func (a *App) callInteractivePipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return a.callInteractivePipeActionWithTimeout(req, 5*time.Second)
+}
+
+func (a *App) callInteractivePipeActionWithTimeout(req tunnel.PipeRequest, timeout time.Duration) (tunnel.PipeResponse, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
 	if err == nil {
@@ -568,6 +603,15 @@ func (a *App) callInteractivePipeAction(req tunnel.PipeRequest) (tunnel.PipeResp
 		return tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, req)
 	}
 	return tunnel.PipeResponse{}, err
+}
+
+func (a *App) OpenFileTransferForPeer(peerID string) {
+	a.ShowWindow()
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "open_file_transfer", map[string]any{
+			"peerId": strings.TrimSpace(peerID),
+		})
+	}
 }
 
 var desktopRemoteSessionFn = isDesktopRemoteSession

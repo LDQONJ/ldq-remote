@@ -671,6 +671,20 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		return PipeResponse{OK: extResp.OK, Error: extResp.Error, Extend: extResp.Extend}
 
+	case PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
+		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
+		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
+		PipeActionFileClearTransfers, PipeActionFileTransfers:
+		maxWait := 1200 * time.Millisecond
+		if req.Action == PipeActionFilePeers || req.Action == PipeActionFileTransfers {
+			maxWait = 350 * time.Millisecond
+		}
+		fResp, fErr := h.callActiveHostWithRetry(req, maxWait)
+		if fErr != nil {
+			return PipeResponse{OK: false, Error: fErr.Error()}
+		}
+		return PipeResponse{OK: fResp.OK, Error: fResp.Error, FileResp: fResp.FileResp}
+
 	default:
 		return PipeResponse{OK: false, Error: fmt.Sprintf("未知控制指令: %s", req.Action)}
 	}
@@ -715,6 +729,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 
 	var pairing *PairingStatusReply
 	var extendStatus *ExtendDisplayStatusReply
+	var activeFilePeers []FilePeerSummary
 	remoteControlled := false
 	if hostRunning {
 		if host := h.getActiveHost(); host != nil {
@@ -723,6 +738,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 			ext := host.ExtendDisplayStatus()
 			extendStatus = &ext
 			remoteControlled = host.IsRemoteControlled()
+			activeFilePeers = host.ActiveFilePeers()
 		}
 	}
 
@@ -744,6 +760,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		AuthorizedClients:     BuildAuthorizedClientList(cfg),
 		Pairing:               pairing,
 		ExtendDisplay:         extendStatus,
+		ActiveFilePeers:       activeFilePeers,
 		RecentLogs:            lines,
 		LastHostExitCode:      exitCode,
 		UpdatedAtUnixMs:       time.Now().UnixMilli(),

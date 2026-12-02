@@ -133,11 +133,18 @@ class RdpSurfaceView(
     }
   }
 
+  private fun clearPendingRecaptureState() {
+    pendingMouseRecapture = false
+    pendingTouchRecapture = false
+    suppressReleasedMouseAction = false
+  }
+
   fun setCaptureSuspendedByOverlay(suspended: Boolean) {
     if (captureSuspendedByOverlay == suspended) return
     captureSuspendedByOverlay = suspended
     Log.i("LdqPointer", "setCaptureSuspendedByOverlay=$suspended hasCapture=${hasPointerCapture()}")
     if (suspended) {
+      clearPendingRecaptureState()
       if (hasPointerCapture()) {
         releasePointerCapture()
       }
@@ -162,10 +169,17 @@ class RdpSurfaceView(
     }
   }
 
-  fun requestPointerCaptureByUser(reason: String = "user") {
+  fun requestPointerCaptureByUser(reason: String = "user", allowDuringOverlay: Boolean = false) {
     if (viewOnlyMode) return
+    if (captureSuspendedByOverlay && !allowDuringOverlay) {
+      clearPendingRecaptureState()
+      Log.i("LdqPointer", "Skip requestPointerCaptureByUser($reason): overlay suspended")
+      return
+    }
     userReleasedPointerCapture = false
-    captureSuspendedByOverlay = false
+    if (allowDuringOverlay) {
+      captureSuspendedByOverlay = false
+    }
     Log.i(
       "LdqPointer",
       "requestPointerCaptureByUser($reason) enabled=$pointerCaptureEnabled hasWindowFocus=${hasWindowFocus()}",
@@ -580,24 +594,28 @@ class RdpSurfaceView(
       return super.onGenericMotionEvent(event)
     }
 
+    if (captureSuspendedByOverlay) {
+      clearPendingRecaptureState()
+      return false
+    }
+
     if (pointerCaptureEnabled && !hasPointerCapture()) {
+      if (isPointInOverlay(event.x, event.y)) {
+        if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+          Log.i("LdqPointer", "Ignore generic press over overlay (${event.x}, ${event.y})")
+        }
+        clearPendingRecaptureState()
+        return false
+      }
       when (event.actionMasked) {
         MotionEvent.ACTION_BUTTON_PRESS -> {
           RdpInputSessionBridge.notifyPointerInteraction()
-          if (isPointInOverlay(event.x, event.y)) {
-            Log.i("LdqPointer", "Ignore generic press over overlay (${event.x}, ${event.y})")
-            pendingMouseRecapture = false
-            return false
-          }
           beginMouseRecaptureOnPress(event)
         }
         MotionEvent.ACTION_BUTTON_RELEASE -> {
           finishMouseRecaptureOnRelease(event, "generic_button_release")
         }
         MotionEvent.ACTION_SCROLL -> {
-          if (isPointInOverlay(event.x, event.y)) {
-            return false
-          }
           RdpInputSessionBridge.notifyPointerInteraction()
         }
       }
@@ -629,10 +647,12 @@ class RdpSurfaceView(
 
   @SuppressLint("ClickableViewAccessibility")
   override fun onTouchEvent(event: MotionEvent): Boolean {
+    if (captureSuspendedByOverlay) {
+      clearPendingRecaptureState()
+      return false
+    }
     if (event.actionMasked == MotionEvent.ACTION_DOWN && isPointInOverlay(event.x, event.y)) {
-      pendingTouchRecapture = false
-      pendingMouseRecapture = false
-      suppressReleasedMouseAction = false
+      clearPendingRecaptureState()
       Log.i("LdqPointer", "Ignore touch down over overlay (${event.x}, ${event.y})")
       return false
     }

@@ -27,6 +27,7 @@ struct HudCallbacks {
   std::function<void()> onResumeTempIntercept;
   std::function<void()> onRetryReconnect;
   std::function<void()> onDisconnect;
+  std::function<void()> onOpenFileTransfer;
   std::function<void()> onPanelOpened;
   std::function<void()> onPanelClosed;
 };
@@ -175,6 +176,7 @@ class HudOverlay {
       TOGGLE_INTERCEPT,
       RESUME_TEMP_INTERCEPT,
       TOGGLE_STATS_HUD,
+      OPEN_FILE_TRANSFER,
     } action = Action::NONE;
     enum class Style {
       CHIP,

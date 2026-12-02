@@ -445,7 +445,6 @@ func (h *PortForwardHub) AttachSession(sess *ClientSession) {
 	}
 	if sess != nil && sessCtx != nil {
 		go h.runSessionReverseControlLoop(sessCtx, sess)
-		go h.acceptReverseStreamsLoop(sessCtx, sess)
 	}
 	h.notifyChange()
 }
@@ -762,29 +761,9 @@ func (h *PortForwardHub) sendReverseRulesOnStream(st *quic.Stream, rules []PortF
 	h.sessCtrlMu.Unlock()
 }
 
-func (h *PortForwardHub) acceptReverseStreamsLoop(ctx context.Context, sess *ClientSession) {
-	if sess == nil || sess.qConn == nil {
-		return
-	}
-	for {
-		st, err := sess.qConn.AcceptStream(ctx)
-		if err != nil {
-			return
-		}
-		go h.handleIncomingHostStream(sess, st)
-	}
-}
-
-func (h *PortForwardHub) handleIncomingHostStream(sess *ClientSession, st *quic.Stream) {
-	var hdrByte [1]byte
-	if _, err := io.ReadFull(st, hdrByte[:]); err != nil {
-		_ = st.Close()
-		return
-	}
-	if hdrByte[0] != streamTypeForwardTCP {
-		_ = st.Close()
-		return
-	}
+// HandleIncomingStream processes one host-initiated stream whose leading streamTypeForwardTCP
+// byte has already been consumed by ClientSession's stream dispatcher.
+func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stream) {
 	openHdr, err := readForwardOpenHeader(st)
 	if err != nil || openHdr.Direction != PortForwardReverse {
 		_ = writeForwardOpenAck(st, errors.New("无效的反向端口转发请求"))

@@ -190,6 +190,9 @@ interface TunnelBridge {
     """{"ok":false,"error":"bridge does not support extend standby"}"""
   fun stopExtendStandby(handle: Long) = Unit
   fun setWifiNetworkHintJson(hintJson: String) = Unit
+
+  fun fileOpJson(handle: Long, requestJson: String): String =
+    """{"ok":false,"error":"bridge does not support file transfer"}"""
 }
 
 object JniTunnelBridge : TunnelBridge {
@@ -221,6 +224,9 @@ object JniTunnelBridge : TunnelBridge {
   override fun stopExtendStandby(handle: Long) = NativeTunnel.nativeStopExtendStandby(handle)
   override fun setWifiNetworkHintJson(hintJson: String) =
     NativeTunnel.nativeSetWifiNetworkHintJson(hintJson)
+
+  override fun fileOpJson(handle: Long, requestJson: String): String =
+    NativeTunnel.nativeFileOpJson(handle, requestJson)
 }
 
 class TunnelClientManager(
@@ -345,6 +351,135 @@ class TunnelClientManager(
     if (handle > 0L && bridge.isAvailable()) {
       bridge.stop(handle)
     }
+  }
+
+  fun fileRoots(handle: Long): Result<com.ldq.rdp.model.FileRootsResult> = runFileOp(
+    handle = handle,
+    requestJson = """{"op":"roots"}""",
+    parser = Companion::parseFileRootsResult,
+  )
+
+  fun fileList(handle: Long, path: String, showHidden: Boolean = false): Result<com.ldq.rdp.model.FileListResult> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"list","path":""").append(quoteJson(path))
+      append(""","showHidden":""").append(showHidden).append('}')
+    },
+    parser = Companion::parseFileListResult,
+  )
+
+  fun fileMkdir(handle: Long, parentPath: String, name: String): Result<com.ldq.rdp.model.FileEntryItem> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"mkdir","parentPath":""").append(quoteJson(parentPath))
+      append(""","name":""").append(quoteJson(name)).append('}')
+    },
+    parser = Companion::parseFileEntryResult,
+  )
+
+  fun fileRename(handle: Long, path: String, newName: String): Result<com.ldq.rdp.model.FileEntryItem> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"rename","path":""").append(quoteJson(path))
+      append(""","newName":""").append(quoteJson(newName)).append('}')
+    },
+    parser = Companion::parseFileEntryResult,
+  )
+
+  fun fileDelete(handle: Long, paths: List<String>): Result<Int> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"delete","paths":""")
+      appendStringArrayJson(this, paths)
+      append('}')
+    },
+    parser = Companion::parseFileDeleteResult,
+  )
+
+  fun fileStartUpload(
+    handle: Long,
+    paths: List<String>,
+    destDir: String,
+    conflictPolicy: com.ldq.rdp.model.FileConflictPolicy = com.ldq.rdp.model.FileConflictPolicy.RENAME,
+    peerId: String = "",
+    peerName: String = "",
+  ): Result<com.ldq.rdp.model.FileTransferTaskItem> = runFileOp(
+    handle = handle,
+    requestJson = buildFileTransferStartJson(
+      op = "start_upload",
+      peerId = peerId,
+      peerName = peerName,
+      paths = paths,
+      destDir = destDir,
+      conflictPolicy = conflictPolicy,
+    ),
+    parser = Companion::parseFileTaskResult,
+  )
+
+  fun fileStartDownload(
+    handle: Long,
+    paths: List<String>,
+    destDir: String,
+    conflictPolicy: com.ldq.rdp.model.FileConflictPolicy = com.ldq.rdp.model.FileConflictPolicy.RENAME,
+    peerId: String = "",
+    peerName: String = "",
+  ): Result<com.ldq.rdp.model.FileTransferTaskItem> = runFileOp(
+    handle = handle,
+    requestJson = buildFileTransferStartJson(
+      op = "start_download",
+      peerId = peerId,
+      peerName = peerName,
+      paths = paths,
+      destDir = destDir,
+      conflictPolicy = conflictPolicy,
+    ),
+    parser = Companion::parseFileTaskResult,
+  )
+
+  fun fileCancelTransfer(handle: Long, taskId: String): Result<Unit> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"cancel_transfer","taskId":""").append(quoteJson(taskId)).append('}')
+    },
+    parser = { Unit },
+  )
+
+  fun fileRetryTransfer(handle: Long, taskId: String): Result<com.ldq.rdp.model.FileTransferTaskItem> = runFileOp(
+    handle = handle,
+    requestJson = buildString {
+      append("""{"op":"retry_transfer","taskId":""").append(quoteJson(taskId)).append('}')
+    },
+    parser = Companion::parseFileTaskResult,
+  )
+
+  fun fileClearFinishedTransfers(handle: Long): Result<List<com.ldq.rdp.model.FileTransferTaskItem>> = runFileOp(
+    handle = handle,
+    requestJson = """{"op":"clear_transfers"}""",
+    parser = Companion::parseFileTasksResult,
+  )
+
+  fun fileListTransfers(handle: Long): Result<List<com.ldq.rdp.model.FileTransferTaskItem>> = runFileOp(
+    handle = handle,
+    requestJson = """{"op":"list_transfers"}""",
+    parser = Companion::parseFileTasksResult,
+  )
+
+  private fun <T> runFileOp(
+    handle: Long,
+    requestJson: String,
+    parser: (Map<String, Any?>) -> T,
+  ): Result<T> = runCatching {
+    if (handle <= 0L) {
+      throw IllegalStateException("P2P/中继隧道尚未连接")
+    }
+    if (!bridge.isAvailable()) {
+      val detail = bridge.getLoadError()?.takeIf { it.isNotBlank() } ?: "native libldqtunnel.so unavailable"
+      throw IllegalStateException(detail)
+    }
+    val rawJson = bridge.fileOpJson(handle, requestJson)
+    val obj = parseJsonObject(rawJson)
+    ensureFileOpSucceeded(obj)
+    parser(obj)
   }
 
   fun startExtendStandby(
@@ -1013,6 +1148,190 @@ class TunnelClientManager(
         throw IllegalStateException(map["error"]?.takeIf { it.isNotBlank() } ?: "读取本机证书指纹失败")
       }
       map["fingerprint"]?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("指纹为空")
+    }
+
+    internal fun ensureFileOpSucceeded(obj: Map<String, Any?>) {
+      if (asJsonBool(obj["ok"])) return
+      val errMsg = asJsonString(obj["error"]).trim()
+      if (asJsonBool(obj["unsupported"])) {
+        throw com.ldq.rdp.model.FileTransferUnsupportedException(
+          errMsg.ifBlank { "对端服务版本较旧，不支持文件传输，请先升级被控端服务" },
+        )
+      }
+      if (asJsonBool(obj["permissionDenied"])) {
+        val hint = asJsonString(obj["permissionHint"]).trim()
+        throw com.ldq.rdp.model.FilePermissionDeniedException(
+          hint = hint,
+          message = errMsg.ifBlank { hint.ifBlank { "无权访问目标路径" } },
+        )
+      }
+      throw IllegalStateException(errMsg.ifBlank { "文件操作失败" })
+    }
+
+    internal fun appendStringArrayJson(sb: StringBuilder, values: List<String>) {
+      sb.append('[')
+      values.forEachIndexed { idx, value ->
+        if (idx > 0) sb.append(',')
+        sb.append(quoteJson(value))
+      }
+      sb.append(']')
+    }
+
+    internal fun buildFileTransferStartJson(
+      op: String,
+      peerId: String,
+      peerName: String,
+      paths: List<String>,
+      destDir: String,
+      conflictPolicy: com.ldq.rdp.model.FileConflictPolicy,
+    ): String = buildString {
+      append('{')
+      append("\"op\":").append(quoteJson(op)).append(',')
+      if (peerId.isNotBlank()) {
+        append("\"peerId\":").append(quoteJson(peerId)).append(',')
+      }
+      if (peerName.isNotBlank()) {
+        append("\"peerName\":").append(quoteJson(peerName)).append(',')
+      }
+      append("\"paths\":")
+      appendStringArrayJson(this, paths)
+      append(',')
+      append("\"destDir\":").append(quoteJson(destDir)).append(',')
+      append("\"conflictPolicy\":").append(quoteJson(conflictPolicy.wireValue))
+      append('}')
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileRootsResult(obj: Map<String, Any?>): com.ldq.rdp.model.FileRootsResult {
+      val rootsObj = (obj["roots"] as? Map<String, Any?>) ?: emptyMap()
+      val rawRoots = (rootsObj["roots"] as? List<*>) ?: emptyList<Any?>()
+      val roots = rawRoots.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        com.ldq.rdp.model.FileRootItem(
+          name = asJsonString(m["name"]),
+          path = asJsonString(m["path"]),
+          kind = asJsonString(m["kind"]),
+          totalBytes = asJsonLong(m["totalBytes"]),
+          freeBytes = asJsonLong(m["freeBytes"]),
+        )
+      }
+      return com.ldq.rdp.model.FileRootsResult(
+        os = asJsonString(rootsObj["os"]),
+        pathSep = asJsonString(rootsObj["pathSep"]).ifBlank { "/" },
+        homeDir = asJsonString(rootsObj["homeDir"]),
+        defaultDropDir = asJsonString(rootsObj["defaultDropDir"]),
+        permissionDenied = asJsonBool(rootsObj["permissionDenied"]) || asJsonBool(obj["permissionDenied"]),
+        permissionHint = asJsonString(rootsObj["permissionHint"]).ifBlank { asJsonString(obj["permissionHint"]) },
+        roots = roots,
+      )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileEntry(m: Map<String, Any?>): com.ldq.rdp.model.FileEntryItem =
+      com.ldq.rdp.model.FileEntryItem(
+        name = asJsonString(m["name"]),
+        path = asJsonString(m["path"]),
+        isDir = asJsonBool(m["isDir"]),
+        isDrive = asJsonBool(m["isDrive"]),
+        size = asJsonLong(m["size"]),
+        modTimeMs = asJsonLong(m["modTimeMs"]),
+        hidden = asJsonBool(m["hidden"]),
+        readOnly = asJsonBool(m["readOnly"]),
+        totalBytes = asJsonLong(m["totalBytes"]),
+        freeBytes = asJsonLong(m["freeBytes"]),
+      )
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileListResult(obj: Map<String, Any?>): com.ldq.rdp.model.FileListResult {
+      val listObj = (obj["list"] as? Map<String, Any?>) ?: emptyMap()
+      val rawEntries = (listObj["entries"] as? List<*>) ?: emptyList<Any?>()
+      val entries = rawEntries.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        parseFileEntry(m)
+      }
+      return com.ldq.rdp.model.FileListResult(
+        currentPath = asJsonString(listObj["currentPath"]),
+        parentPath = asJsonString(listObj["parentPath"]),
+        pathSep = asJsonString(listObj["pathSep"]).ifBlank { "/" },
+        permissionDenied = asJsonBool(listObj["permissionDenied"]) || asJsonBool(obj["permissionDenied"]),
+        permissionHint = asJsonString(listObj["permissionHint"]).ifBlank { asJsonString(obj["permissionHint"]) },
+        entries = entries,
+      )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileEntryResult(obj: Map<String, Any?>): com.ldq.rdp.model.FileEntryItem {
+      val m = (obj["entry"] as? Map<String, Any?>)
+        ?: throw IllegalStateException("文件操作未返回条目信息")
+      return parseFileEntry(m)
+    }
+
+    internal fun parseFileDeleteResult(obj: Map<String, Any?>): Int = asJsonInt(obj["deleted"])
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileTask(m: Map<String, Any?>): com.ldq.rdp.model.FileTransferTaskItem =
+      com.ldq.rdp.model.FileTransferTaskItem(
+        id = asJsonString(m["id"]),
+        peerId = asJsonString(m["peerId"]),
+        peerName = asJsonString(m["peerName"]),
+        direction = asJsonString(m["direction"]),
+        displayName = asJsonString(m["displayName"]),
+        sourcePaths = parseJsonStringList(m["sourcePaths"]),
+        destDir = asJsonString(m["destDir"]),
+        conflictPolicy = asJsonString(m["conflictPolicy"]).ifBlank { com.ldq.rdp.model.FileConflictPolicy.RENAME.wireValue },
+        status = asJsonString(m["status"]),
+        totalFiles = asJsonInt(m["totalFiles"]),
+        doneFiles = asJsonInt(m["doneFiles"]),
+        skippedFiles = asJsonInt(m["skippedFiles"]),
+        totalBytes = asJsonLong(m["totalBytes"]),
+        transferredBytes = asJsonLong(m["transferredBytes"]),
+        speedBytesPerSec = asJsonLong(m["speedBytesPerSec"]),
+        currentFile = asJsonString(m["currentFile"]),
+        finishedPaths = parseJsonStringList(m["finishedPaths"]),
+        error = asJsonString(m["error"]),
+        permissionDenied = asJsonBool(m["permissionDenied"]),
+        createdAtMs = asJsonLong(m["createdAtMs"]),
+        updatedAtMs = asJsonLong(m["updatedAtMs"]),
+      )
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileTaskResult(obj: Map<String, Any?>): com.ldq.rdp.model.FileTransferTaskItem {
+      val m = (obj["task"] as? Map<String, Any?>)
+        ?: throw IllegalStateException("未返回传输任务详情")
+      return parseFileTask(m)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseFileTasksResult(obj: Map<String, Any?>): List<com.ldq.rdp.model.FileTransferTaskItem> {
+      val rawTasks = (obj["tasks"] as? List<*>) ?: return emptyList()
+      return rawTasks.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        parseFileTask(m)
+      }
+    }
+
+    private fun asJsonString(raw: Any?): String = when (raw) {
+      null, Unit -> ""
+      else -> raw.toString()
+    }
+
+    private fun asJsonBool(raw: Any?): Boolean = when (raw) {
+      is Boolean -> raw
+      is Number -> raw.toInt() != 0
+      is String -> raw.equals("true", ignoreCase = true)
+      else -> false
+    }
+
+    private fun asJsonLong(raw: Any?): Long = when (raw) {
+      is Number -> raw.toLong()
+      is String -> raw.toLongOrNull() ?: raw.toDoubleOrNull()?.toLong() ?: 0L
+      else -> 0L
+    }
+
+    private fun asJsonInt(raw: Any?): Int = when (raw) {
+      is Number -> raw.toInt()
+      is String -> raw.toIntOrNull() ?: raw.toDoubleOrNull()?.toInt() ?: 0
+      else -> 0
     }
 
     fun parseStartResponse(rawJson: String): Result<TunnelStartResult> = runCatching {

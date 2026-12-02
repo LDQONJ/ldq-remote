@@ -53,6 +53,11 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: subFS,
 		},
+		DragAndDrop: &options.DragAndDrop{
+			EnableFileDrop:  true,
+			CSSDropProperty: "--wails-drop-target",
+			CSSDropValue:    "drop",
+		},
 		OnStartup:  app.startup,
 		OnDomReady: app.onDomReady,
 		OnShutdown: app.shutdown,

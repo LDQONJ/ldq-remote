@@ -125,6 +125,8 @@ interface RdpEngine {
 
   fun currentTunnelStatus(): com.ldq.rdp.tunnel.TunnelStatusSnapshot? = null
 
+  fun activeTunnelHandle(): Long = 0L
+
   fun setDebugNetem(spec: String) = Unit
 
   fun respondToDirectCertPrompt(trust: Boolean) = Unit

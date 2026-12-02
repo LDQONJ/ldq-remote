@@ -115,9 +115,16 @@ function isRemoteTabActive() {
   return document.getElementById("tab-remote")?.classList.contains("active");
 }
 
+function isFilesTabActive() {
+  return document.getElementById("tab-files")?.classList.contains("active");
+}
+
 function switchTab(tabName) {
-  const validTabs = ["devices", "remote", "advanced"];
-  const target = validTabs.includes(tabName) ? tabName : "devices";
+  const validTabs = ["devices", "remote", "files", "advanced"];
+  let target = validTabs.includes(tabName) ? tabName : "devices";
+  if (target === "files" && typeof fileAvailablePeers !== "undefined" && fileAvailablePeers.length === 0) {
+    target = currentSnapshot?.pipeConnected ? "devices" : "remote";
+  }
   try {
     localStorage.setItem("ldq_active_tab", target);
   } catch {
@@ -135,6 +142,8 @@ function switchTab(tabName) {
   if (target === "remote") {
     void refreshClientSnapshot();
     void probeRemoteHosts(true);
+  } else if (target === "files") {
+    void onFilesTabActivated();
   }
 }
 
@@ -244,6 +253,7 @@ function renderStatusOverview(snap) {
   if (extendOpen && isHostRemoteControlled(snap, snap.extendDisplay)) {
     openExtendPopover(false);
   }
+  syncFileTransferAvailability();
 }
 
 const PC_EXACT_OEM_NAMES = new Set([
@@ -1229,6 +1239,7 @@ function wireEvents() {
   });
   wireExtendEvents();
   wireUpdateEvents();
+  wireFileTransferEvents();
 
   const formIds = [
     "cfgRoom", "cfgToken", "cfgBindIP",
@@ -1844,6 +1855,7 @@ function renderRemoteClientUI(snap) {
     snap.hostStatuses || {},
     snap.wallpapers || {}
   );
+  syncFileTransferAvailability();
 }
 
 function protocolBadgeLabel(proto) {
@@ -2871,6 +2883,9 @@ async function runPollCycle(forceInitial = false) {
     if (uiVisible && isRemoteTabActive()) {
       void probeRemoteHosts(forceInitial);
     }
+    if (uiVisible && (isFilesTabActive() || fileActiveTaskCount > 0)) {
+      void refreshFileTransferQueue();
+    }
   } finally {
     pollInFlight = false;
     scheduleNextPoll();
@@ -2935,6 +2950,15 @@ async function bootstrap() {
   });
   window.runtime?.EventsOn?.("ldq:update-state", (st) => {
     if (st) renderAppUpdateUI(st);
+  });
+  window.runtime?.EventsOn?.("open_file_transfer", (ev) => {
+    void handleOpenFileTransferEvent(ev?.peerId || "");
+  });
+  window.runtime?.EventsOn?.("file_os_drop", (ev) => {
+    void handleWailsOSFileDrop(ev);
+  });
+  window.runtime?.EventsOn?.("file_remote_synced", (ev) => {
+    handleRemoteFileSyncedEvent(ev);
   });
   void refreshAppUpdateStatus();
   document.addEventListener("visibilitychange", () => {
@@ -3731,3 +3755,1138 @@ function wireUpdateEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", bootstrap);
+
+
+// ---------------- Bidirectional Full-Disk File Transfer ----------------
+
+let fileAvailablePeers = [];
+let fileSelectedPeerId = "";
+let fileActiveTaskCount = 0;
+let fileQueueExpanded = false;
+let fileQueuePollTimer = null;
+let fileSeenFinishedTasks = new Set();
+let fileDragState = null; // { sourceSide: "local" | "remote", paths: string[] }
+let filePromptResolver = null;
+const fileIconCache = new Map(); // iconKey -> dataURL
+const fileOpeningRemotePaths = new Set();
+
+const filePaneState = {
+  local: {
+    initialized: false,
+    roots: [],
+    pathSep: "\\",
+    homeDir: "",
+    defaultDropDir: "",
+    path: "",
+    parentPath: "",
+    entries: [],
+    selected: new Set(),
+    search: "",
+    permissionDenied: false,
+    permissionHint: "",
+    loading: false,
+    error: "",
+  },
+  remote: {
+    initialized: false,
+    peerId: "",
+    roots: [],
+    pathSep: "\\",
+    homeDir: "",
+    defaultDropDir: "",
+    path: "",
+    parentPath: "",
+    entries: [],
+    selected: new Set(),
+    search: "",
+    permissionDenied: false,
+    permissionHint: "",
+    unsupported: false,
+    loading: false,
+    error: "",
+  },
+};
+
+function computeAvailableFilePeers() {
+  const peers = [];
+  const sess = currentClientSnap?.session;
+  if (sess?.active && sess.transportMode !== "DIRECT_TCP" && sess.profileId) {
+    peers.push({
+      peerId: `client:${sess.profileId}`,
+      mode: "controlling",
+      name: sess.profileName || "被控电脑",
+      shortFingerprint: sess.peerFingerprintShort || "",
+      deviceType: "pc",
+    });
+  }
+  const hostPeers = currentSnapshot?.activeFilePeers;
+  if (Array.isArray(hostPeers)) {
+    for (const p of hostPeers) {
+      if (p?.peerId) peers.push(p);
+    }
+  }
+  return peers;
+}
+
+function syncFileTransferAvailability() {
+  const nextPeers = computeAvailableFilePeers();
+  const prevSig = JSON.stringify(fileAvailablePeers);
+  const nextSig = JSON.stringify(nextPeers);
+  fileAvailablePeers = nextPeers;
+
+  const navBtn = document.getElementById("navFilesBtn");
+  if (navBtn) {
+    navBtn.classList.toggle("hidden", nextPeers.length === 0);
+  }
+
+  const sel = document.getElementById("filePeerSelect");
+  if (sel && prevSig !== nextSig) {
+    const keepId = nextPeers.some((p) => p.peerId === fileSelectedPeerId)
+      ? fileSelectedPeerId
+      : (nextPeers[0]?.peerId || "");
+    sel.innerHTML = "";
+    nextPeers.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.peerId;
+      const dirLabel = p.mode === "controlled" ? "控制本机" : "被控端";
+      opt.textContent = `${p.name || p.shortFingerprint} (${dirLabel})`;
+      sel.appendChild(opt);
+    });
+    fileSelectedPeerId = keepId;
+    sel.value = keepId;
+    updateRemotePeerHeader();
+    if (isFilesTabActive() && keepId && filePaneState.remote.peerId !== keepId) {
+      filePaneState.remote.initialized = false;
+      void loadFilePane("remote", "", true);
+    }
+  } else {
+    if (!nextPeers.some((p) => p.peerId === fileSelectedPeerId)) {
+      fileSelectedPeerId = nextPeers[0]?.peerId || "";
+      if (sel) sel.value = fileSelectedPeerId;
+    }
+    updateRemotePeerHeader();
+  }
+
+  if (nextPeers.length === 0) {
+    filePaneState.remote.initialized = false;
+    filePaneState.remote.peerId = "";
+    filePaneState.remote.entries = [];
+    if (isFilesTabActive()) {
+      switchTab(currentClientSnap?.profiles?.length ? "remote" : "devices");
+    }
+  }
+}
+
+function updateRemotePeerHeader() {
+  const peer = fileAvailablePeers.find((p) => p.peerId === fileSelectedPeerId) || null;
+  const titleEl = document.getElementById("fileRemoteTitle");
+  const roleEl = document.getElementById("fileRemoteRoleTag");
+  if (titleEl) {
+    titleEl.textContent = peer ? (peer.name || "对端设备") : "对端设备";
+  }
+  if (roleEl) {
+    roleEl.textContent = peer?.mode === "controlled" ? "当前控制端" : "当前被控端";
+  }
+}
+
+async function onFilesTabActivated() {
+  syncFileTransferAvailability();
+  if (fileAvailablePeers.length === 0) {
+    try {
+      const peers = await appApi()?.GetFileTransferPeers?.();
+      if (Array.isArray(peers) && peers.length > 0) {
+        fileAvailablePeers = peers;
+        fileSelectedPeerId = fileSelectedPeerId || peers[0].peerId;
+      }
+    } catch {
+      // Ignore refresh failure.
+    }
+  }
+  if (!filePaneState.local.initialized) {
+    await loadFilePane("local", "", true);
+  }
+  if (fileSelectedPeerId && (!filePaneState.remote.initialized || filePaneState.remote.peerId !== fileSelectedPeerId)) {
+    await loadFilePane("remote", "", true);
+  }
+  await refreshFileTransferQueue();
+}
+
+async function handleOpenFileTransferEvent(peerId) {
+  await Promise.allSettled([refreshClientSnapshot(), refreshSnapshot(false)]);
+  syncFileTransferAvailability();
+  if (peerId && fileAvailablePeers.some((p) => p.peerId === peerId)) {
+    fileSelectedPeerId = peerId;
+    const sel = document.getElementById("filePeerSelect");
+    if (sel) sel.value = peerId;
+  }
+  switchTab("files");
+}
+
+function showHiddenFilesEnabled() {
+  return Boolean(document.getElementById("fileShowHiddenCheck")?.checked);
+}
+
+function selectedConflictPolicy() {
+  return document.getElementById("fileConflictSelect")?.value || "rename";
+}
+
+function formatEntryTimeShort(ms) {
+  if (!ms || ms <= 0) return "--";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatSpeedHuman(bps) {
+  const n = Number(bps) || 0;
+  if (n <= 0) return "";
+  return `${formatBytesHuman(n)}/s`;
+}
+
+async function loadFilePane(side, requestedPath = "", loadRootsFirst = false) {
+  const api = appApi();
+  if (!api) return;
+  const st = filePaneState[side];
+  const isRemote = side === "remote";
+  const peerId = fileSelectedPeerId;
+  if (isRemote && !peerId) {
+    st.entries = [];
+    st.error = "暂无活跃的远控对端连接";
+    renderFilePane(side);
+    return;
+  }
+
+  st.loading = true;
+  if (isRemote) {
+    st.peerId = peerId;
+    st.unsupported = false;
+  }
+  st.error = "";
+  renderFilePane(side);
+
+  try {
+    let targetPath = requestedPath;
+    if (loadRootsFirst || !st.initialized) {
+      const roots = isRemote
+        ? await api.ListRemoteFileRoots(peerId)
+        : await api.ListLocalFileRoots();
+      st.roots = Array.isArray(roots?.roots) ? roots.roots : [];
+      st.pathSep = roots?.pathSep || (roots?.os === "windows" ? "\\" : "/");
+      st.homeDir = roots?.homeDir || "";
+      st.defaultDropDir = roots?.defaultDropDir || "";
+      st.permissionDenied = Boolean(roots?.permissionDenied);
+      st.permissionHint = roots?.permissionHint || "";
+      st.initialized = true;
+      if (!targetPath) {
+        targetPath = st.defaultDropDir || st.homeDir || "";
+      }
+    }
+
+    const listResp = isRemote
+      ? await api.ListRemoteFiles(peerId, targetPath, showHiddenFilesEnabled())
+      : await api.ListLocalFiles(targetPath, showHiddenFilesEnabled());
+
+    st.path = listResp?.currentPath ?? targetPath;
+    st.parentPath = listResp?.parentPath ?? "";
+    st.pathSep = listResp?.pathSep || st.pathSep;
+    st.entries = Array.isArray(listResp?.entries) ? listResp.entries : [];
+    st.permissionDenied = Boolean(listResp?.permissionDenied);
+    st.permissionHint = listResp?.permissionHint || st.permissionHint;
+    st.selected.clear();
+    updateRemoteStatusBanner();
+  } catch (err) {
+    const msg = String(err?.message || err || "加载目录失败");
+    st.error = msg;
+    if (isRemote && msg.includes("暂不支持文件传输")) {
+      st.unsupported = true;
+    }
+    updateRemoteStatusBanner();
+  } finally {
+    st.loading = false;
+    renderFilePane(side);
+  }
+}
+
+function updateRemoteStatusBanner() {
+  const banner = document.getElementById("fileStatusBanner");
+  if (!banner) return;
+  const rem = filePaneState.remote;
+  let text = "";
+  if (rem.unsupported) {
+    text = "当前对端版本暂不支持文件传输，请升级对方 LDQ 远程端后重试。";
+  } else if (rem.permissionDenied) {
+    text = rem.permissionHint || "对端权限不足：请在对方设备上授予所有文件访问权限。";
+  } else if (rem.error && !rem.loading) {
+    text = `读取对端目录失败：${rem.error}`;
+  }
+  banner.textContent = text;
+  banner.classList.toggle("hidden", !text);
+}
+
+function renderFileRoots(side) {
+  const st = filePaneState[side];
+  const container = document.getElementById(side === "local" ? "fileLocalRoots" : "fileRemoteRoots");
+  if (!container) return;
+  container.innerHTML = "";
+
+  const overviewChip = document.createElement("button");
+  overviewChip.type = "button";
+  overviewChip.className = `file-root-chip${st.path === "" ? " selected" : ""}`;
+  overviewChip.textContent = "全部磁盘";
+  overviewChip.onclick = () => void loadFilePane(side, "", false);
+  container.appendChild(overviewChip);
+
+  (st.roots || []).forEach((r) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const norm = (p) => String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+    const isSel = st.path !== "" && norm(st.path) === norm(r.path);
+    btn.className = `file-root-chip${isSel ? " selected" : ""}`;
+    btn.title = r.path;
+    btn.textContent = r.name || r.path;
+    btn.onclick = () => void loadFilePane(side, r.path, false);
+    container.appendChild(btn);
+  });
+}
+
+function renderFileBreadcrumb(side) {
+  const st = filePaneState[side];
+  const box = document.getElementById(side === "local" ? "fileLocalBreadcrumb" : "fileRemoteBreadcrumb");
+  const upBtn = document.getElementById(side === "local" ? "fileLocalUpBtn" : "fileRemoteUpBtn");
+  if (upBtn) {
+    upBtn.disabled = st.path === "" && st.parentPath === "";
+  }
+  if (!box) return;
+  box.innerHTML = "";
+
+  const addCrumb = (label, targetPath) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "file-crumb-btn";
+    b.textContent = label;
+    b.onclick = () => void loadFilePane(side, targetPath, false);
+    box.appendChild(b);
+  };
+  const addSep = () => {
+    const s = document.createElement("span");
+    s.className = "file-crumb-sep";
+    s.textContent = "/";
+    box.appendChild(s);
+  };
+
+  addCrumb("全部", "");
+  if (!st.path) return;
+
+  const sep = st.pathSep || "\\";
+  if (sep === "/" && st.path.startsWith("/")) {
+    const parts = st.path.split("/").filter(Boolean);
+    let acc = "";
+    parts.forEach((seg) => {
+      addSep();
+      acc += "/" + seg;
+      addCrumb(seg, acc);
+    });
+    return;
+  }
+
+  const parts = st.path.split(/[\\/]+/).filter(Boolean);
+  let acc = "";
+  parts.forEach((seg, idx) => {
+    addSep();
+    if (idx === 0 && /^[A-Za-z]:$/.test(seg)) {
+      acc = seg + "\\";
+    } else {
+      acc = acc.endsWith("\\") ? acc + seg : (acc ? acc + "\\" + seg : seg);
+    }
+    addCrumb(seg, acc);
+  });
+}
+
+function renderFilePane(side) {
+  const st = filePaneState[side];
+  renderFileRoots(side);
+  renderFileBreadcrumb(side);
+
+  const listEl = document.getElementById(side === "local" ? "fileLocalList" : "fileRemoteList");
+  const selAllEl = document.getElementById(side === "local" ? "fileLocalSelectAll" : "fileRemoteSelectAll");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+
+  const q = (st.search || "").trim().toLowerCase();
+  const visible = st.entries.filter((e) => !q || String(e.name || "").toLowerCase().includes(q));
+
+  if (selAllEl) {
+    const selectable = visible.filter((e) => !e.isDrive);
+    selAllEl.checked = selectable.length > 0 && selectable.every((e) => st.selected.has(e.path));
+  }
+
+  if (st.loading && st.entries.length === 0) {
+    listEl.innerHTML = `<div class="file-empty-state">正在读取目录...</div>`;
+    syncPaneActionButtons(side);
+    return;
+  }
+  if (st.error && st.entries.length === 0) {
+    listEl.innerHTML = `<div class="file-empty-state">${escapeHtmlSimple(st.error)}</div>`;
+    syncPaneActionButtons(side);
+    return;
+  }
+  if (st.permissionDenied && st.entries.length === 0) {
+    listEl.innerHTML = `<div class="file-empty-state">${escapeHtmlSimple(st.permissionHint || "权限不足")}</div>`;
+    syncPaneActionButtons(side);
+    return;
+  }
+  if (visible.length === 0) {
+    listEl.innerHTML = `<div class="file-empty-state">${q ? "没有匹配的文件或文件夹" : "此文件夹为空，可直接拖入文件上传"}</div>`;
+    syncPaneActionButtons(side);
+    return;
+  }
+
+  const missingIcons = new Map();
+  visible.forEach((entry) => {
+    const row = document.createElement("div");
+    const isSel = st.selected.has(entry.path);
+    row.className = `file-entry-row${isSel ? " selected" : ""}`;
+    row.dataset.side = side;
+    row.dataset.filePath = entry.path;
+    row.dataset.isDir = entry.isDir ? "true" : "false";
+    row.draggable = !entry.isDrive;
+
+    const chkCell = document.createElement("div");
+    chkCell.className = "file-col-chk";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = isSel;
+    chk.disabled = Boolean(entry.isDrive);
+    chk.onclick = (ev) => {
+      ev.stopPropagation();
+      if (chk.checked) st.selected.add(entry.path);
+      else st.selected.delete(entry.path);
+      renderFilePane(side);
+    };
+    chkCell.appendChild(chk);
+
+    const nameCell = document.createElement("div");
+    nameCell.className = "file-entry-namecell";
+    const icon = document.createElement("span");
+    icon.className = "file-entry-icon";
+    const iconKey = computeFileIconKey(side, entry);
+    icon.dataset.iconKey = iconKey;
+    const cachedUrl = fileIconCache.get(iconKey);
+    if (cachedUrl) {
+      const img = document.createElement("img");
+      img.className = "file-entry-sysicon";
+      img.alt = "";
+      img.draggable = false;
+      img.src = cachedUrl;
+      icon.appendChild(img);
+    } else {
+      icon.innerHTML = buildFileEntrySvg(entry);
+      if (!missingIcons.has(iconKey)) {
+        missingIcons.set(iconKey, {
+          key: iconKey,
+          path: entry.path || entry.name || "",
+          isDir: Boolean(entry.isDir),
+          isDrive: Boolean(entry.isDrive),
+          isLocal: side === "local",
+        });
+      }
+    }
+    const nameTxt = document.createElement("span");
+    nameTxt.className = "file-entry-name";
+    nameTxt.title = entry.path;
+    nameTxt.textContent = entry.name;
+    nameCell.appendChild(icon);
+    nameCell.appendChild(nameTxt);
+
+    const sizeCell = document.createElement("span");
+    sizeCell.className = "file-entry-size mono-small";
+    if (entry.isDrive && entry.totalBytes > 0) {
+      sizeCell.textContent = `剩 ${formatBytesHuman(entry.freeBytes)}`;
+    } else if (entry.isDir) {
+      sizeCell.textContent = "--";
+    } else {
+      sizeCell.textContent = formatBytesHuman(entry.size);
+    }
+
+    const timeCell = document.createElement("span");
+    timeCell.className = "file-entry-time mono-small";
+    timeCell.textContent = entry.isDrive ? "" : formatEntryTimeShort(entry.modTimeMs);
+
+    row.appendChild(chkCell);
+    row.appendChild(nameCell);
+    row.appendChild(sizeCell);
+    row.appendChild(timeCell);
+
+    row.onclick = (ev) => {
+      if (entry.isDrive) {
+        void loadFilePane(side, entry.path, false);
+        return;
+      }
+      if (ev.ctrlKey || ev.metaKey) {
+        if (st.selected.has(entry.path)) st.selected.delete(entry.path);
+        else st.selected.add(entry.path);
+      } else {
+        st.selected.clear();
+        st.selected.add(entry.path);
+      }
+      renderFilePane(side);
+    };
+    row.ondblclick = () => {
+      if (entry.isDir || entry.isDrive) {
+        void loadFilePane(side, entry.path, false);
+        return;
+      }
+      if (side === "local") {
+        void handleOpenLocalFile(entry);
+      } else {
+        void handleOpenRemoteFile(entry);
+      }
+    };
+
+    row.addEventListener("dragstart", (ev) => {
+      if (entry.isDrive) {
+        ev.preventDefault();
+        return;
+      }
+      const paths = st.selected.has(entry.path) ? [...st.selected] : [entry.path];
+      fileDragState = { sourceSide: side, paths };
+      try {
+        ev.dataTransfer.effectAllowed = "copy";
+        ev.dataTransfer.setData("text/plain", JSON.stringify(fileDragState));
+      } catch {
+        // Ignore drag data restrictions.
+      }
+    });
+    row.addEventListener("dragend", () => {
+      fileDragState = null;
+      clearFileDropHighlights();
+    });
+
+    listEl.appendChild(row);
+  });
+
+  syncPaneActionButtons(side);
+  if (missingIcons.size > 0) {
+    void requestMissingFileIcons([...missingIcons.values()]);
+  }
+}
+
+const perFileWindowsIconExts = new Set([".exe", ".lnk", ".ico", ".url", ".msi", ".scr", ".cur", ".ani", ".appref-ms"]);
+
+function computeFileIconKey(side, entry) {
+  const isLocal = side === "local";
+  if (entry.isDrive) {
+    return isLocal ? `drive:local:${String(entry.path || "").toLowerCase()}` : "drive:remote";
+  }
+  if (entry.isDir) {
+    return isLocal ? `dir:local:${String(entry.path || "").toLowerCase()}` : "dir:generic";
+  }
+  const name = String(entry.name || entry.path || "");
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+  if (isLocal && perFileWindowsIconExts.has(ext)) {
+    return `path:local:${String(entry.path || "").toLowerCase()}`;
+  }
+  return `ext:${ext}`;
+}
+
+async function requestMissingFileIcons(items) {
+  const api = appApi();
+  if (!api?.GetFileIcons || !Array.isArray(items) || items.length === 0) return;
+  const chunkSize = 120;
+  for (let i = 0; i < items.length; i += chunkSize) {
+    const chunk = items.slice(i, i + chunkSize);
+    try {
+      const result = await api.GetFileIcons(chunk);
+      if (!result || typeof result !== "object") continue;
+      let anyUpdated = false;
+      for (const [k, url] of Object.entries(result)) {
+        if (url) {
+          fileIconCache.set(k, url);
+          anyUpdated = true;
+        }
+      }
+      if (anyUpdated) {
+        document.querySelectorAll("#tab-files .file-entry-icon[data-icon-key]").forEach((el) => {
+          const k = el.dataset.iconKey;
+          const url = k ? (result[k] || fileIconCache.get(k)) : "";
+          if (!url) return;
+          const existingImg = el.querySelector("img.file-entry-sysicon");
+          if (existingImg && existingImg.src === url) return;
+          el.innerHTML = "";
+          const img = document.createElement("img");
+          img.className = "file-entry-sysicon";
+          img.alt = "";
+          img.draggable = false;
+          img.src = url;
+          el.appendChild(img);
+        });
+      }
+    } catch {
+      // Ignore icon lookup failure; fallback SVG stays visible.
+    }
+  }
+}
+
+async function handleOpenLocalFile(entry) {
+  const api = appApi();
+  if (!api?.OpenLocalFile || !entry?.path) return;
+  try {
+    await api.OpenLocalFile(entry.path);
+  } catch (err) {
+    showToast(`打开本地文件失败：${err?.message || err}`, true);
+  }
+}
+
+async function handleOpenRemoteFile(entry) {
+  const api = appApi();
+  if (!api?.OpenRemoteFile || !entry?.path || !fileSelectedPeerId) return;
+  if (fileOpeningRemotePaths.has(entry.path)) {
+    showToast(`正在打开 ${entry.name}，请稍候...`);
+    return;
+  }
+  const sizeBytes = Number(entry.size || 0);
+  if (sizeBytes > 200 * 1024 * 1024) {
+    const ok = await openFilePromptModal({
+      title: "打开远程大文件",
+      desc: `文件「${entry.name}」大小为 ${formatBytesHuman(sizeBytes)}，需要先下载到本地缓存目录后再打开，是否继续？`,
+      showInput: false,
+      confirmText: "下载并打开",
+    });
+    if (!ok) return;
+  }
+
+  fileOpeningRemotePaths.add(entry.path);
+  showToast(`正在下载并打开 ${entry.name}...`);
+  try {
+    const res = await api.OpenRemoteFile(fileSelectedPeerId, entry.path);
+    if (res?.autoSyncText) {
+      showToast(`已打开 ${entry.name}（保存修改后将自动同步回对端）`);
+    } else {
+      showToast(`已打开 ${entry.name}`);
+    }
+  } catch (err) {
+    showToast(`打开远程文件失败：${err?.message || err}`, true);
+  } finally {
+    fileOpeningRemotePaths.delete(entry.path);
+    void refreshFileTransferQueue();
+  }
+}
+
+function normPathCompare(p) {
+  return String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function handleRemoteFileSyncedEvent(ev) {
+  if (!ev) return;
+  if (ev.ok) {
+    showToast(`远程文件已自动保存同步：${ev.fileName || "文件"}`);
+    if (
+      isFilesTabActive() &&
+      ev.peerId === fileSelectedPeerId &&
+      normPathCompare(filePaneState.remote.path) === normPathCompare(ev.remoteDir)
+    ) {
+      void loadFilePane("remote", filePaneState.remote.path, false);
+    }
+    void refreshFileTransferQueue();
+  } else {
+    showToast(`自动同步 ${ev.fileName || "远程文件"} 失败：${ev.error || "未知错误"}`, true);
+  }
+}
+
+function buildFileEntrySvg(entry) {
+  if (entry.isDrive) {
+    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="1.75" y="4" width="12.5" height="8" rx="1.75" stroke="#60a5fa" stroke-width="1.35"/><circle cx="11.3" cy="8" r="0.95" fill="#60a5fa"/></svg>`;
+  }
+  if (entry.isDir) {
+    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M1.75 3.6c0-.55.45-1 1-1h3.15c.3 0 .58.14.77.38l.83 1.02h5.75c.55 0 1 .45 1 1v6.9c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1V3.6z" fill="rgba(245,158,11,0.18)" stroke="#f59e0b" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+  }
+  const lower = String(entry.name || "").toLowerCase();
+  const isMedia = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|mkv|mov|avi|webm)$/.test(lower);
+  const strokeColor = isMedia ? "#7dd3fc" : "#a1a1aa";
+  return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3.5 1.8h5.6L12.5 5.2v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1z" stroke="${strokeColor}" stroke-width="1.25" stroke-linejoin="round"/><path d="M8.8 1.9v3.4h3.5" stroke="${strokeColor}" stroke-width="1.15" stroke-linejoin="round"/></svg>`;
+}
+
+function escapeHtmlSimple(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function syncPaneActionButtons(side) {
+  const st = filePaneState[side];
+  const selCount = st.selected.size;
+  if (side === "local") {
+    document.getElementById("fileLocalMkdirBtn").disabled = st.path === "";
+    document.getElementById("fileLocalRenameBtn").disabled = selCount !== 1;
+    document.getElementById("fileLocalDeleteBtn").disabled = selCount === 0;
+    document.getElementById("fileUploadBtn").disabled = selCount === 0 || !fileSelectedPeerId;
+  } else {
+    document.getElementById("fileRemoteMkdirBtn").disabled = st.path === "" || !fileSelectedPeerId || st.unsupported;
+    document.getElementById("fileRemoteRenameBtn").disabled = selCount !== 1 || !fileSelectedPeerId || st.unsupported;
+    document.getElementById("fileRemoteDeleteBtn").disabled = selCount === 0 || !fileSelectedPeerId || st.unsupported;
+    document.getElementById("fileDownloadBtn").disabled = selCount === 0 || !fileSelectedPeerId || st.unsupported;
+  }
+}
+
+function openFilePromptModal({ title, desc = "", showInput = true, inputLabel = "名称", initialValue = "", danger = false, confirmText = "确定" }) {
+  const modal = document.getElementById("filePromptModal");
+  if (!modal) return Promise.resolve(null);
+  document.getElementById("filePromptTitle").textContent = title;
+  const descEl = document.getElementById("filePromptDesc");
+  descEl.textContent = desc;
+  descEl.classList.toggle("hidden", !desc);
+  const fieldEl = document.getElementById("filePromptField");
+  fieldEl.classList.toggle("hidden", !showInput);
+  document.getElementById("filePromptLabel").textContent = inputLabel;
+  const inp = document.getElementById("filePromptInput");
+  inp.value = initialValue;
+  const confirmBtn = document.getElementById("filePromptConfirmBtn");
+  confirmBtn.textContent = danger ? "确认删除" : confirmText;
+  confirmBtn.className = `btn ${danger ? "btn-danger-outline" : "btn-primary"}`;
+  modal.classList.remove("hidden");
+  if (showInput) {
+    setTimeout(() => {
+      inp.focus();
+      inp.select();
+    }, 20);
+  }
+  return new Promise((resolve) => {
+    filePromptResolver = (accepted) => {
+      modal.classList.add("hidden");
+      filePromptResolver = null;
+      if (!accepted) resolve(null);
+      else resolve(showInput ? inp.value.trim() : true);
+    };
+  });
+}
+
+async function handleCreateFolder(side) {
+  const st = filePaneState[side];
+  if (!st.path) {
+    showToast("请先进入具体目录后再新建文件夹", true);
+    return;
+  }
+  const name = await openFilePromptModal({
+    title: "新建文件夹",
+    inputLabel: `在 ${st.path} 中新建文件夹`,
+    initialValue: "新建文件夹",
+  });
+  if (!name) return;
+  try {
+    if (side === "local") {
+      await appApi().CreateLocalFolder(st.path, name);
+    } else {
+      await appApi().CreateRemoteFolder(fileSelectedPeerId, st.path, name);
+    }
+    await loadFilePane(side, st.path, false);
+    showToast(`已创建文件夹：${name}`);
+  } catch (err) {
+    showToast(`创建失败：${err?.message || err}`, true);
+  }
+}
+
+async function handleRenameEntry(side) {
+  const st = filePaneState[side];
+  const paths = [...st.selected];
+  if (paths.length !== 1) return;
+  const entry = st.entries.find((e) => e.path === paths[0]);
+  if (!entry || entry.isDrive) return;
+  const nextName = await openFilePromptModal({
+    title: "重命名",
+    inputLabel: "输入新名称",
+    initialValue: entry.name,
+  });
+  if (!nextName || nextName === entry.name) return;
+  try {
+    if (side === "local") {
+      await appApi().RenameLocalFile(entry.path, nextName);
+    } else {
+      await appApi().RenameRemoteFile(fileSelectedPeerId, entry.path, nextName);
+    }
+    await loadFilePane(side, st.path, false);
+    showToast(`已重命名为 ${nextName}`);
+  } catch (err) {
+    showToast(`重命名失败：${err?.message || err}`, true);
+  }
+}
+
+async function handleDeleteEntries(side) {
+  const st = filePaneState[side];
+  const paths = [...st.selected];
+  if (paths.length === 0) return;
+  const confirmed = await openFilePromptModal({
+    title: "确认删除",
+    desc: `确定永久删除选中的 ${paths.length} 项（含文件夹内全部内容）吗？此操作不可撤销。`,
+    showInput: false,
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    const cnt = side === "local"
+      ? await appApi().DeleteLocalFiles(paths)
+      : await appApi().DeleteRemoteFiles(fileSelectedPeerId, paths);
+    await loadFilePane(side, st.path, false);
+    showToast(`已删除 ${cnt} 项`);
+  } catch (err) {
+    showToast(`删除失败：${err?.message || err}`, true);
+  }
+}
+
+async function triggerFileUpload(localPaths, destDirOverride = "") {
+  const api = appApi();
+  if (!api || !fileSelectedPeerId || !Array.isArray(localPaths) || localPaths.length === 0) return;
+  const destDir = destDirOverride || filePaneState.remote.path || filePaneState.remote.defaultDropDir || "";
+  try {
+    const task = await api.StartFileUpload(fileSelectedPeerId, localPaths, destDir, selectedConflictPolicy());
+    fileQueueExpanded = true;
+    showToast(`已加入上传队列：${task.displayName}`);
+    await refreshFileTransferQueue();
+  } catch (err) {
+    showToast(`启动上传失败：${err?.message || err}`, true);
+  }
+}
+
+async function triggerFileDownload(remotePaths, destDirOverride = "") {
+  const api = appApi();
+  if (!api || !fileSelectedPeerId || !Array.isArray(remotePaths) || remotePaths.length === 0) return;
+  const destDir = destDirOverride || filePaneState.local.path || filePaneState.local.defaultDropDir || "";
+  try {
+    const task = await api.StartFileDownload(fileSelectedPeerId, remotePaths, destDir, selectedConflictPolicy());
+    fileQueueExpanded = true;
+    showToast(`已加入下载队列：${task.displayName}`);
+    await refreshFileTransferQueue();
+  } catch (err) {
+    showToast(`启动下载失败：${err?.message || err}`, true);
+  }
+}
+
+function clearFileDropHighlights() {
+  document.getElementById("fileLocalDropZone")?.classList.remove("drop-active");
+  document.getElementById("fileRemoteDropZone")?.classList.remove("drop-active");
+  document.querySelectorAll(".file-entry-row.row-drop-target").forEach((el) => el.classList.remove("row-drop-target"));
+}
+
+function resolveHoveredDropFolder(side, targetEl) {
+  const row = targetEl?.closest?.(`.file-entry-row[data-side="${side}"][data-is-dir="true"]`);
+  return row ? (row.dataset.filePath || "") : "";
+}
+
+async function handleWailsOSFileDrop(ev) {
+  const paths = ev?.paths;
+  if (!Array.isArray(paths) || paths.length === 0) return;
+  if (fileAvailablePeers.length === 0) {
+    showToast("当前没有活跃的远控连接，无法上传文件", true);
+    return;
+  }
+  if (!isFilesTabActive()) {
+    switchTab("files");
+  }
+  let destDir = filePaneState.remote.path || filePaneState.remote.defaultDropDir || "";
+  const x = Number(ev?.x || 0);
+  const y = Number(ev?.y || 0);
+  const dpr = window.devicePixelRatio || 1;
+  const el = document.elementFromPoint(x, y) || (dpr > 1 ? document.elementFromPoint(x / dpr, y / dpr) : null);
+  const hoveredDir = resolveHoveredDropFolder("remote", el);
+  if (hoveredDir) {
+    destDir = hoveredDir;
+  }
+  await triggerFileUpload(paths, destDir);
+}
+
+async function refreshFileTransferQueue() {
+  const api = appApi();
+  if (!api?.ListFileTransfers) return;
+  try {
+    const tasks = (await api.ListFileTransfers()) || [];
+    let runningCount = 0;
+    let totalSpeed = 0;
+    let needRefreshRemote = false;
+    let needRefreshLocal = false;
+
+    tasks.forEach((t) => {
+      if (t.status === "queued" || t.status === "running") {
+        runningCount++;
+        totalSpeed += Number(t.speedBytesPerSec || 0);
+      } else if ((t.status === "done" || t.status === "failed") && !fileSeenFinishedTasks.has(t.id)) {
+        fileSeenFinishedTasks.add(t.id);
+        if (t.status === "done") {
+          if (t.direction === "upload") needRefreshRemote = true;
+          else needRefreshLocal = true;
+        }
+      }
+    });
+
+    fileActiveTaskCount = runningCount;
+    const navBadge = document.getElementById("navFilesBadge");
+    if (navBadge) {
+      navBadge.classList.toggle("hidden", runningCount === 0);
+      if (runningCount > 0) navBadge.textContent = String(runningCount);
+    }
+
+    renderFileTransferDock(tasks, runningCount, totalSpeed);
+    if (isFilesTabActive()) {
+      if (needRefreshRemote && fileSelectedPeerId) void loadFilePane("remote", filePaneState.remote.path, false);
+      if (needRefreshLocal) void loadFilePane("local", filePaneState.local.path, false);
+    }
+
+    if (fileQueuePollTimer) {
+      clearTimeout(fileQueuePollTimer);
+      fileQueuePollTimer = null;
+    }
+    if (runningCount > 0 && isUiVisibleForPolling()) {
+      fileQueuePollTimer = setTimeout(() => { void refreshFileTransferQueue(); }, 650);
+    }
+  } catch {
+    // Ignore transient poll errors.
+  }
+}
+
+function renderFileTransferDock(tasks, runningCount, totalSpeed) {
+  const summaryEl = document.getElementById("fileQueueSummary");
+  const speedEl = document.getElementById("fileQueueSpeed");
+  const listEl = document.getElementById("fileTransferList");
+  const toggleBtn = document.getElementById("fileToggleQueueBtn");
+  if (summaryEl) {
+    if (tasks.length === 0) {
+      summaryEl.textContent = "暂无任务";
+      summaryEl.className = "tag";
+    } else if (runningCount > 0) {
+      summaryEl.textContent = `${runningCount} 进行中 / 共 ${tasks.length}`;
+      summaryEl.className = "tag tag-success";
+    } else {
+      summaryEl.textContent = `已完成 ${tasks.length} 项`;
+      summaryEl.className = "tag";
+    }
+  }
+  if (speedEl) {
+    speedEl.textContent = runningCount > 0 && totalSpeed > 0 ? formatSpeedHuman(totalSpeed) : "";
+  }
+  if (toggleBtn) {
+    toggleBtn.textContent = fileQueueExpanded ? "收起" : "展开";
+  }
+  if (!listEl) return;
+  listEl.classList.toggle("hidden", !fileQueueExpanded || tasks.length === 0);
+  listEl.innerHTML = "";
+
+  tasks.forEach((t) => {
+    const row = document.createElement("div");
+    row.className = "file-task-row";
+    const pct = t.totalBytes > 0
+      ? Math.min(100, Math.round((Number(t.transferredBytes || 0) / Number(t.totalBytes)) * 100))
+      : (t.status === "done" ? 100 : (t.totalFiles > 0 ? Math.min(100, Math.round((t.doneFiles / t.totalFiles) * 100)) : 0));
+
+    const top = document.createElement("div");
+    top.className = "file-task-top";
+
+    const meta = document.createElement("div");
+    meta.className = "file-task-meta";
+    const dirTag = document.createElement("span");
+    dirTag.className = `tag ${t.direction === "upload" ? "tag-success" : ""}`;
+    dirTag.textContent = t.direction === "upload" ? "↑ 上传" : "↓ 下载";
+    const title = document.createElement("span");
+    title.className = "file-task-title";
+    title.textContent = t.displayName || "传输任务";
+    title.title = `${t.displayName} → ${t.destDir}`;
+    meta.appendChild(dirTag);
+    meta.appendChild(title);
+
+    const right = document.createElement("div");
+    right.className = "btn-row";
+    const detail = document.createElement("span");
+    detail.className = "muted mono-small";
+    if (t.status === "running") {
+      const spd = formatSpeedHuman(t.speedBytesPerSec);
+      detail.textContent = `${pct}% · ${formatBytesHuman(t.transferredBytes)}/${formatBytesHuman(t.totalBytes || t.transferredBytes)}${spd ? ` · ${spd}` : ""}`;
+    } else if (t.status === "queued") {
+      detail.textContent = "等待中";
+    } else if (t.status === "done") {
+      detail.textContent = t.skippedFiles > 0 ? `完成 (跳过 ${t.skippedFiles})` : "已完成";
+    } else if (t.status === "canceled") {
+      detail.textContent = "已取消";
+    } else {
+      detail.textContent = t.error ? `失败: ${t.error}` : "失败";
+    }
+    right.appendChild(detail);
+
+    if (t.status === "queued" || t.status === "running") {
+      const cBtn = document.createElement("button");
+      cBtn.type = "button";
+      cBtn.className = "btn btn-xs btn-ghost";
+      cBtn.textContent = "取消";
+      cBtn.onclick = async () => {
+        await appApi()?.CancelFileTransfer?.(t.peerId || "", t.id);
+        void refreshFileTransferQueue();
+      };
+      right.appendChild(cBtn);
+    } else if (t.status === "failed" || t.status === "canceled") {
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "btn btn-xs btn-outline";
+      rBtn.textContent = "重试";
+      rBtn.onclick = async () => {
+        try {
+          await appApi()?.RetryFileTransfer?.(t.peerId || "", t.id);
+          void refreshFileTransferQueue();
+        } catch (err) {
+          showToast(`重试失败：${err?.message || err}`, true);
+        }
+      };
+      right.appendChild(rBtn);
+    }
+
+    top.appendChild(meta);
+    top.appendChild(right);
+
+    const track = document.createElement("div");
+    track.className = "file-task-prog-track";
+    const fill = document.createElement("div");
+    fill.className = `file-task-prog-fill${t.status === "done" ? " is-done" : t.status === "failed" ? " is-failed" : ""}`;
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+
+    row.appendChild(top);
+    row.appendChild(track);
+    listEl.appendChild(row);
+  });
+}
+
+function wirePaneDropZone(side) {
+  const zone = document.getElementById(side === "local" ? "fileLocalDropZone" : "fileRemoteDropZone");
+  if (!zone) return;
+
+  zone.addEventListener("dragover", (ev) => {
+    if (!fileDragState || fileDragState.sourceSide === side) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+    zone.classList.add("drop-active");
+    document.querySelectorAll(`.file-entry-row[data-side="${side}"].row-drop-target`).forEach((el) => {
+      el.classList.remove("row-drop-target");
+    });
+    const row = ev.target?.closest?.(`.file-entry-row[data-side="${side}"][data-is-dir="true"]`);
+    if (row) row.classList.add("row-drop-target");
+  });
+
+  zone.addEventListener("dragleave", (ev) => {
+    if (!zone.contains(ev.relatedTarget)) {
+      zone.classList.remove("drop-active");
+      zone.querySelectorAll(".row-drop-target").forEach((el) => el.classList.remove("row-drop-target"));
+    }
+  });
+
+  zone.addEventListener("drop", (ev) => {
+    if (!fileDragState || fileDragState.sourceSide === side) return;
+    ev.preventDefault();
+    const hoveredDir = resolveHoveredDropFolder(side, ev.target);
+    const draggedPaths = [...fileDragState.paths];
+    const fromSide = fileDragState.sourceSide;
+    fileDragState = null;
+    clearFileDropHighlights();
+    if (fromSide === "local" && side === "remote") {
+      void triggerFileUpload(draggedPaths, hoveredDir);
+    } else if (fromSide === "remote" && side === "local") {
+      void triggerFileDownload(draggedPaths, hoveredDir);
+    }
+  });
+}
+
+function wireFileTransferEvents() {
+  window.addEventListener("dragover", (ev) => {
+    if (!fileDragState) {
+      ev.preventDefault();
+    }
+  });
+  window.addEventListener("drop", (ev) => {
+    if (!fileDragState) {
+      ev.preventDefault();
+    }
+  });
+
+  document.getElementById("filePeerSelect")?.addEventListener("change", (ev) => {
+    fileSelectedPeerId = ev.target.value || "";
+    updateRemotePeerHeader();
+    filePaneState.remote.initialized = false;
+    void loadFilePane("remote", "", true);
+  });
+  document.getElementById("fileShowHiddenCheck")?.addEventListener("change", () => {
+    void loadFilePane("local", filePaneState.local.path, false);
+    if (fileSelectedPeerId) void loadFilePane("remote", filePaneState.remote.path, false);
+  });
+  document.getElementById("fileRefreshAllBtn")?.addEventListener("click", async () => {
+    fileIconCache.clear();
+    try {
+      await appApi()?.ClearFileIconCache?.();
+    } catch {
+      // Ignore cache clear failure.
+    }
+    void loadFilePane("local", filePaneState.local.path, true);
+    if (fileSelectedPeerId) void loadFilePane("remote", filePaneState.remote.path, true);
+    void refreshFileTransferQueue();
+  });
+
+  ["local", "remote"].forEach((side) => {
+    const cap = side === "local" ? "Local" : "Remote";
+    ["Roots", "Breadcrumb"].forEach((part) => {
+      const strip = document.getElementById(`file${cap}${part}`);
+      strip?.addEventListener("wheel", (ev) => {
+        if (strip.scrollWidth <= strip.clientWidth) return;
+        const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+        if (delta !== 0) {
+          ev.preventDefault();
+          strip.scrollLeft += delta;
+        }
+      }, { passive: false });
+    });
+    document.getElementById(`file${cap}UpBtn`)?.addEventListener("click", () => {
+      void loadFilePane(side, filePaneState[side].parentPath, false);
+    });
+    document.getElementById(`file${cap}Search`)?.addEventListener("input", (ev) => {
+      filePaneState[side].search = ev.target.value || "";
+      renderFilePane(side);
+    });
+    document.getElementById(`file${cap}SelectAll`)?.addEventListener("change", (ev) => {
+      const st = filePaneState[side];
+      st.selected.clear();
+      if (ev.target.checked) {
+        const q = (st.search || "").trim().toLowerCase();
+        st.entries.forEach((e) => {
+          if (!e.isDrive && (!q || e.name.toLowerCase().includes(q))) {
+            st.selected.add(e.path);
+          }
+        });
+      }
+      renderFilePane(side);
+    });
+    document.getElementById(`file${cap}MkdirBtn`)?.addEventListener("click", () => void handleCreateFolder(side));
+    document.getElementById(`file${cap}RenameBtn`)?.addEventListener("click", () => void handleRenameEntry(side));
+    document.getElementById(`file${cap}DeleteBtn`)?.addEventListener("click", () => void handleDeleteEntries(side));
+    wirePaneDropZone(side);
+  });
+
+  document.getElementById("fileUploadBtn")?.addEventListener("click", () => {
+    void triggerFileUpload([...filePaneState.local.selected]);
+  });
+  document.getElementById("fileDownloadBtn")?.addEventListener("click", () => {
+    void triggerFileDownload([...filePaneState.remote.selected]);
+  });
+
+  document.getElementById("fileToggleQueueBtn")?.addEventListener("click", () => {
+    fileQueueExpanded = !fileQueueExpanded;
+    void refreshFileTransferQueue();
+  });
+  document.getElementById("fileClearTransfersBtn")?.addEventListener("click", async () => {
+    await appApi()?.ClearFinishedFileTransfers?.();
+    await refreshFileTransferQueue();
+  });
+
+  document.getElementById("filePromptCancelBtn")?.addEventListener("click", () => filePromptResolver?.(false));
+  document.getElementById("filePromptConfirmBtn")?.addEventListener("click", () => filePromptResolver?.(true));
+  document.getElementById("filePromptInput")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") filePromptResolver?.(true);
+    else if (ev.key === "Escape") filePromptResolver?.(false);
+  });
+  document.getElementById("filePromptModal")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) filePromptResolver?.(false);
+  });
+}

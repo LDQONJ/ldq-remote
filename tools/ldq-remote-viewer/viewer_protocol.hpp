@@ -756,6 +756,29 @@ class DesktopControlClient {
     sendLine("{\"cmd\":\"set_port_forwards\",\"portForwards\":" + serializePortForwardRulesJson(rules) + "}");
   }
 
+  static std::string buildOpenFileTransferJson() {
+    return "{\"cmd\":\"open_file_transfer\"}";
+  }
+
+  static std::string buildUploadDroppedFilesJson(const std::vector<std::string>& paths) {
+    std::string out = "{\"cmd\":\"upload_dropped_files\",\"paths\":[";
+    for (size_t i = 0; i < paths.size(); ++i) {
+      if (i > 0) out.push_back(',');
+      out += json_lite::escapeString(paths[i]);
+    }
+    out += "]}";
+    return out;
+  }
+
+  void sendOpenFileTransfer() {
+    sendLine(buildOpenFileTransferJson());
+  }
+
+  void sendUploadDroppedFiles(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+    sendLine(buildUploadDroppedFilesJson(paths));
+  }
+
   void close() {
     stop_.store(true);
     {

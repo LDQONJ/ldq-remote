@@ -298,6 +298,8 @@ class SwitchableRdpEngine(
 
   override fun currentTunnelStatus(): com.ldq.rdp.tunnel.TunnelStatusSnapshot? = currentEngine().currentTunnelStatus()
 
+  override fun activeTunnelHandle(): Long = currentEngine().activeTunnelHandle()
+
   override fun setDebugNetem(spec: String) {
     currentEngine().setDebugNetem(spec)
   }

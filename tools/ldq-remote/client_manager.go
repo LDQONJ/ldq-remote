@@ -207,6 +207,7 @@ type activeClientSession struct {
 	credTarget      string
 	viewerBridge    *viewerSessionBridge
 	fwdHub          *tunnel.PortForwardHub
+	fileHub         *tunnel.FileHub
 	usingBuiltIn    bool
 	preferredRoute  string
 	preferredAddr   string
@@ -1168,6 +1169,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	)
 
 	var fwdHub *tunnel.PortForwardHub
+	var fileHub *tunnel.FileHub
 	if profile.TransportMode == TransportDirectTCP {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
 			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
@@ -1185,15 +1187,20 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			a.clientDialFn = defaultStartTunnelClient
 		}
 		fwdHub = tunnel.NewPortForwardHub(profile.PortForwards)
+		fileHub = tunnel.NewFileHub()
 		tCtx, tunnelCancel = context.WithCancel(context.Background())
 		dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
 		dialCfg.ForwardHub = fwdHub
+		dialCfg.FileHub = fileHub
+		dialCfg.DeferFileHubAttach = true
 		started, dialErr := a.clientDialFn(tCtx, dialCfg)
 		if dialErr != nil {
 			tunnelCancel()
 			fwdHub.Close()
+			fileHub.Close()
 			return RemoteClientSnapshot{}, dialErr
 		}
+		fileHub.AttachConn(started.QUICConn(), "client:"+profile.ID, profile.Name)
 		sess = started
 		localPort = sess.LocalPort()
 		localStreamPort = sess.LocalStreamPort()
@@ -1202,6 +1209,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			if localStreamPort <= 0 {
 				tunnelCancel()
 				fwdHub.Close()
+				fileHub.Close()
 				_ = sess.Close()
 				return RemoteClientSnapshot{}, errors.New("当前隧道会话未启用串流端口，请升级或重启客户端")
 			}
@@ -1228,6 +1236,9 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		}
 		if fwdHub != nil {
 			fwdHub.Close()
+		}
+		if fileHub != nil {
+			fileHub.Close()
 		}
 		if tunnelCancel != nil {
 			tunnelCancel()
@@ -1259,6 +1270,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		credTarget:      launchRes.CredTarget,
 		viewerBridge:    launchRes.ViewerBridge,
 		fwdHub:          fwdHub,
+		fileHub:         fileHub,
 		usingBuiltIn:    launchRes.UsingBuiltIn,
 		startedAtMs:     time.Now().UnixMilli(),
 		lastNotice:      launchNotice,
@@ -1281,6 +1293,20 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			a.clientMu.Unlock()
 			if br != nil {
 				go br.SendStats(a.buildSessionViewSnapshot(active))
+			}
+		})
+	}
+	if fileHub != nil {
+		fileHub.SetOnTaskEvent(func(task tunnel.FileTransferTask) {
+			a.clientMu.Lock()
+			cur := a.activeClient
+			var br *viewerSessionBridge
+			if cur == active && !active.closed {
+				br = active.viewerBridge
+			}
+			a.clientMu.Unlock()
+			if br != nil {
+				br.SendFileTransferNotice(tunnel.SummarizeFinishedTask(task))
 			}
 		})
 	}
@@ -1661,6 +1687,10 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		dialCfg.ForwardHub = active.fwdHub
 		dialCfg.DeferForwardHubAttach = true
 	}
+	if active.fileHub != nil {
+		dialCfg.FileHub = active.fileHub
+		dialCfg.DeferFileHubAttach = true
+	}
 	nextCtx, nextCancel := newContext()
 	nextSess, err := a.clientDialFn(nextCtx, dialCfg)
 	if err != nil && (streamListenAddr != "127.0.0.1:0" || listenAddr != "127.0.0.1:0") {
@@ -1671,6 +1701,10 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		if active.fwdHub != nil {
 			ephemCfg.ForwardHub = active.fwdHub
 			ephemCfg.DeferForwardHubAttach = true
+		}
+		if active.fileHub != nil {
+			ephemCfg.FileHub = active.fileHub
+			ephemCfg.DeferFileHubAttach = true
 		}
 		nextCtx, nextCancel = newContext()
 		nextSess, err = a.clientDialFn(nextCtx, ephemCfg)
@@ -1728,6 +1762,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	targetRdpPort := active.localPort
 	bridge := active.viewerBridge
 	fwdHub := active.fwdHub
+	fileHub := active.fileHub
 	a.clientMu.Unlock()
 
 	if oldHealthy {
@@ -1743,6 +1778,9 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	}
 	if fwdHub != nil {
 		fwdHub.AttachSession(nextSess)
+	}
+	if fileHub != nil {
+		fileHub.AttachConn(nextSess.QUICConn(), "client:"+profile.ID, profile.Name)
 	}
 
 	if bridge != nil {
@@ -2058,6 +2096,8 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	bridge := active.viewerBridge
 	fwdHub := active.fwdHub
 	active.fwdHub = nil
+	fileHub := active.fileHub
+	active.fileHub = nil
 	a.clientMu.Unlock()
 
 	if rdpLn != nil {
@@ -2065,6 +2105,9 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	}
 	if fwdHub != nil {
 		fwdHub.Close()
+	}
+	if fileHub != nil {
+		fileHub.Close()
 	}
 	active.closeRdpConnsForSession(nil)
 	if monCancel != nil {

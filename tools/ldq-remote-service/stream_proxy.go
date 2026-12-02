@@ -27,6 +27,8 @@ const (
 	streamTypeWallpaper       byte = 7
 	streamTypeForwardCtrl     byte = 8
 	streamTypeForwardTCP      byte = 9
+	streamTypeFileCtrl        byte = 10
+	streamTypeFileData        byte = 11
 	maxWallpaperFrameBytes         = 256 * 1024
 
 	fwdCtrlSyncReverse   byte = 0x01

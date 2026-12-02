@@ -477,6 +477,143 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson(env *C.JNIEn
 	})
 }
 
+type jniFileOpRequest struct {
+	Op             string   `json:"op"`
+	Path           string   `json:"path,omitempty"`
+	ParentPath     string   `json:"parentPath,omitempty"`
+	Name           string   `json:"name,omitempty"`
+	NewName        string   `json:"newName,omitempty"`
+	Paths          []string `json:"paths,omitempty"`
+	DestDir        string   `json:"destDir,omitempty"`
+	ShowHidden     bool     `json:"showHidden,omitempty"`
+	ConflictPolicy string   `json:"conflictPolicy,omitempty"`
+	TaskID         string   `json:"taskId,omitempty"`
+	PeerID         string   `json:"peerId,omitempty"`
+	PeerName       string   `json:"peerName,omitempty"`
+}
+
+type jniFileOpResponse struct {
+	Ok               bool                      `json:"ok"`
+	Unsupported      bool                      `json:"unsupported,omitempty"`
+	PermissionDenied bool                      `json:"permissionDenied,omitempty"`
+	PermissionHint   string                    `json:"permissionHint,omitempty"`
+	Roots            *tunnel.FileRootsResponse `json:"roots,omitempty"`
+	List             *tunnel.FileListResponse  `json:"list,omitempty"`
+	Entry            *tunnel.FileEntry         `json:"entry,omitempty"`
+	Deleted          int                       `json:"deleted,omitempty"`
+	Task             *tunnel.FileTransferTask  `json:"task,omitempty"`
+	Tasks            []tunnel.FileTransferTask `json:"tasks,omitempty"`
+	Error            string                    `json:"error,omitempty"`
+}
+
+func makeJNIFileErrResp(err error) jniFileOpResponse {
+	return jniFileOpResponse{
+		Ok:               false,
+		Unsupported:      tunnel.IsFileTransferUnsupported(err),
+		PermissionDenied: tunnel.IsFilePermissionDenied(err),
+		Error:            err.Error(),
+	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	v, ok := sessions.Load(int64(jhandle))
+	if !ok {
+		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "tunnel stopped"})
+	}
+	var req jniFileOpRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "文件操作参数解析失败: " + err.Error()})
+	}
+	sess := v.(*tunnel.ClientSession)
+	hub := sess.FileHub()
+	if hub == nil {
+		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "文件传输模块未初始化"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	switch strings.TrimSpace(req.Op) {
+	case "roots":
+		roots, err := hub.RemoteRoots(ctx)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{
+			Ok:               true,
+			PermissionDenied: roots.PermissionDenied,
+			PermissionHint:   roots.PermissionHint,
+			Roots:            &roots,
+		})
+	case "list":
+		lst, err := hub.RemoteListDir(ctx, req.Path, req.ShowHidden)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{
+			Ok:               true,
+			PermissionDenied: lst.PermissionDenied,
+			PermissionHint:   lst.PermissionHint,
+			List:             &lst,
+		})
+	case "mkdir":
+		base := req.ParentPath
+		if base == "" {
+			base = req.Path
+		}
+		ent, err := hub.RemoteMkdir(ctx, base, req.Name)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Entry: &ent})
+	case "rename":
+		ent, err := hub.RemoteRename(ctx, req.Path, req.NewName)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Entry: &ent})
+	case "delete":
+		cnt, err := hub.RemoteDelete(ctx, req.Paths)
+		if err != nil {
+			resp := makeJNIFileErrResp(err)
+			resp.Deleted = cnt
+			return toJSONCString(env, resp)
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Deleted: cnt})
+	case "start_upload":
+		task, err := hub.StartUpload(req.PeerID, req.PeerName, req.Paths, req.DestDir, req.ConflictPolicy)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Task: &task})
+	case "start_download":
+		task, err := hub.StartDownload(req.PeerID, req.PeerName, req.Paths, req.DestDir, req.ConflictPolicy)
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Task: &task})
+	case "cancel_transfer":
+		if !hub.CancelTransfer(req.TaskID) {
+			return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "未找到对应传输任务"})
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true})
+	case "retry_transfer":
+		task, err := hub.RetryTransfer(req.TaskID, sess.QUICConn())
+		if err != nil {
+			return toJSONCString(env, makeJNIFileErrResp(err))
+		}
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Task: &task})
+	case "clear_transfers":
+		hub.ClearFinishedTransfers()
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Tasks: hub.ListTransfers()})
+	case "list_transfers":
+		return toJSONCString(env, jniFileOpResponse{Ok: true, Tasks: hub.ListTransfers()})
+	default:
+		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "未知文件操作: " + req.Op})
+	}
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
 	if v, ok := sessions.LoadAndDelete(int64(jhandle)); ok {

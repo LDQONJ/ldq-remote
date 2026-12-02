@@ -845,6 +845,8 @@ class RemoteSessionActivity : ComponentActivity() {
               engine.sendKey(meta, false)
             }
           },
+          activeTunnelHandle = engine.activeTunnelHandle(),
+          onBeforeExternalActivity = { suppressNextUserLeaveHint = true },
           onDisconnect = {
             manualDisconnect = true
             RemoteSessionCoordinator.disconnectAndClose(applicationContext)
@@ -1300,9 +1302,12 @@ private fun RemoteSessionScreen(
   onExtendSensitivityChanged: (Float) -> Unit,
   onExtendShowDesktop: () -> Unit,
   onExtendTaskView: () -> Unit,
+  activeTunnelHandle: Long,
+  onBeforeExternalActivity: () -> Unit,
   onDisconnect: () -> Unit,
 ) {
   var toolbarExpanded by remember { mutableStateOf(false) }
+  var showFileTransferPage by remember { mutableStateOf(false) }
   var showShortcutEditor by remember { mutableStateOf(false) }
   var showPortForwardDialog by remember { mutableStateOf(false) }
   var editingPortForwardRule by remember { mutableStateOf<PortForwardRule?>(null) }
@@ -1350,13 +1355,16 @@ private fun RemoteSessionScreen(
     }
   }
 
-  LaunchedEffect(toolbarExpanded) {
-    onSetOverlayCaptureSuspended(toolbarExpanded)
-    if (wasToolbarExpanded && !toolbarExpanded) {
+  var wasFileTransferPageOpen by remember { mutableStateOf(false) }
+  LaunchedEffect(toolbarExpanded, showFileTransferPage) {
+    val overlaySuspended = toolbarExpanded || showFileTransferPage
+    onSetOverlayCaptureSuspended(overlaySuspended)
+    if ((wasToolbarExpanded && !toolbarExpanded) || (wasFileTransferPageOpen && !showFileTransferPage)) {
       focusManager.clearFocus(force = true)
       onRestoreCanvasFocus()
     }
     wasToolbarExpanded = toolbarExpanded
+    wasFileTransferPageOpen = showFileTransferPage
     if (!toolbarExpanded) {
       panelPage = ControlPanelPage.HOME
       expandResPicker = false
@@ -1520,7 +1528,7 @@ private fun RemoteSessionScreen(
   }
 
   LaunchedEffect(isConnected, autoCaptureOnConnect) {
-    if (autoCaptureOnConnect && isConnected) {
+    if (autoCaptureOnConnect && isConnected && !showFileTransferPage && !toolbarExpanded) {
       onEnsurePointerCapture()
     }
   }
@@ -1686,7 +1694,7 @@ private fun RemoteSessionScreen(
         currentTargetPanPx = desiredRestingPanPx
         wasCaretValid = imeEngaged && caretState.valid
 
-        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor && !showPortForwardDialog) {
+        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor && !showPortForwardDialog && !showFileTransferPage) {
           if (softKeyboardActive) {
             onToggleSoftKeyboard(false)
           }
@@ -1935,7 +1943,7 @@ private fun RemoteSessionScreen(
         hasPhysicalMouse = hasPhysicalMouse,
         usePointerCapture = profile.usePointerCapture,
         pointerCaptured = pointerCaptured,
-        toolbarExpanded = toolbarExpanded,
+        toolbarExpanded = toolbarExpanded || showFileTransferPage,
         softKeyboardActive = softKeyboardActive,
         viewOnly = viewOnly,
       )
@@ -1972,6 +1980,7 @@ private fun RemoteSessionScreen(
     if (
       isConnected &&
       !toolbarExpanded &&
+      !showFileTransferPage &&
       !viewOnly &&
       !extendState.enabled &&
       profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD &&
@@ -1989,21 +1998,23 @@ private fun RemoteSessionScreen(
     }
 
     if (!toolbarExpanded) {
-      val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
-        rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
-      } else {
-        0
+      if (!showFileTransferPage) {
+        val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
+          rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
+        } else {
+          0
+        }
+        DraggableSessionFloatingButtons(
+          isConnected = isConnected,
+          keyboardActive = softKeyboardActive || imeVisible,
+          viewOnly = viewOnly,
+          accessoryBarHeightPx = reservedAccessoryBarHeightPx,
+          accessoryRevealFraction = accessoryBarRevealFraction,
+          overlayRegistry = overlayRegistry,
+          onOpenPanel = { toolbarExpanded = true },
+          onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
+        )
       }
-      DraggableSessionFloatingButtons(
-        isConnected = isConnected,
-        keyboardActive = softKeyboardActive || imeVisible,
-        viewOnly = viewOnly,
-        accessoryBarHeightPx = reservedAccessoryBarHeightPx,
-        accessoryRevealFraction = accessoryBarRevealFraction,
-        overlayRegistry = overlayRegistry,
-        onOpenPanel = { toolbarExpanded = true },
-        onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
-      )
     } else if (extendState.enabled) {
       ExtendControlPanelOverlay(
         state = extendState,
@@ -2336,6 +2347,17 @@ private fun RemoteSessionScreen(
                       border = BorderStroke(1.dp, HairlineBorder),
                     ) {
                       Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
+                        if (profile.transportMode != TransportMode.DIRECT_TCP && !extendState.enabled) {
+                          PanelNavRow(
+                            title = "文件传输",
+                            value = "全盘互传",
+                            onClick = {
+                              toolbarExpanded = false
+                              showFileTransferPage = true
+                            },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        }
                         PanelNavRow(
                           title = "显示与画质",
                           onClick = { panelPage = ControlPanelPage.DISPLAY },
@@ -3434,6 +3456,15 @@ private fun RemoteSessionScreen(
     if (showTouchpadGestureGuide) {
       TouchpadGestureGuideDialog(
         onDismiss = { showTouchpadGestureGuide = false },
+      )
+    }
+    if (showFileTransferPage) {
+      FileTransferScreen(
+        hostName = profile.name.ifBlank { profile.tunnelRoom.ifBlank { profile.host } },
+        tunnelHandle = activeTunnelHandle,
+        overlayRegistry = overlayRegistry,
+        onBeforeExternalActivity = onBeforeExternalActivity,
+        onClose = { showFileTransferPage = false },
       )
     }
   }
