@@ -10,8 +10,23 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// pairTerminalError marks an authoritative host rejection or security failure during
+// streamTypePairEnroll so concurrent transport paths do not retry or burn PIN attempts.
+type pairTerminalError struct {
+	err error
+}
+
+func (e pairTerminalError) Error() string {
+	return e.err.Error()
+}
+
+func (e pairTerminalError) Unwrap() error {
+	return e.err
+}
 
 type PairHostRequest struct {
 	IdentityDir      string `json:"identityDir"`
@@ -543,6 +558,10 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}()
 	}
 
+	enrollSem := make(chan struct{}, 1)
+	var enrollWon atomic.Bool
+	var enrollTerminal atomic.Bool
+
 	enrollOverQUIC := func(dialCtx context.Context, dst *net.UDPAddr, pinHostFP string) (*PairHostResult, error) {
 		var actualHostFP string
 		tlsCfg := clientMutualTLSConfig(identity, pinHostFP, func(fp string) {
@@ -555,13 +574,33 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 		defer qConn.CloseWithError(0, "pair finished")
 
+		if enrollWon.Load() || enrollTerminal.Load() || ctx.Err() != nil {
+			return nil, nil
+		}
+		// Race only QUIC/mTLS reachability across IPv4/IPv6/LAN/multi-relay endpoints;
+		// serialize single-use streamTypePairEnroll so two connected paths from the same
+		// PairHost attempt cannot consume the one-time code and trigger "已被使用" on each other.
+		select {
+		case enrollSem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil
+		}
+		defer func() {
+			<-enrollSem
+		}()
+		if enrollWon.Load() || enrollTerminal.Load() || ctx.Err() != nil {
+			return nil, nil
+		}
+
 		if actualHostFP == "" {
 			if fp, fpErr := extractPeerCertFingerprint(qConn); fpErr == nil {
 				actualHostFP = fp
 			}
 		}
 
-		st, sErr := qConn.OpenStreamSync(dialCtx)
+		streamCtx, streamCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer streamCancel()
+		st, sErr := qConn.OpenStreamSync(streamCtx)
 		if sErr != nil {
 			return nil, fmt.Errorf("打开配对加密流失败: %w", sErr)
 		}
@@ -582,7 +621,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		if authKind == "pin" {
 			pakeState, msgA, pErr := StartSPAKE2Client(pairSecret, ekm, identity.Fingerprint, actualHostFP, clientNonce)
 			if pErr != nil {
-				return nil, pErr
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: pErr}
 			}
 			reqFrame := PairEnrollRequest{
 				AuthKind:    "pin",
@@ -606,16 +646,19 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				if msg == "" {
 					msg = "电脑端拒绝配对请求"
 				}
-				return nil, errors.New(msg)
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: errors.New(msg)}
 			}
 			msgB, dErr1 := hex.DecodeString(strings.TrimSpace(chal.PakeMsgBHex))
 			hostConf, dErr2 := hex.DecodeString(strings.TrimSpace(chal.HostConfirmHex))
 			if dErr1 != nil || dErr2 != nil {
-				return nil, errors.New("电脑端配对响应格式无效")
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: errors.New("电脑端配对响应格式无效")}
 			}
 			clientConf, fErr := pakeState.Finish(msgB, hostConf)
 			if fErr != nil {
-				return nil, fErr
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: fErr}
 			}
 			if wErr := writePairFrame(st, PairEnrollFinish{
 				ClientConfirmHex: hex.EncodeToString(clientConf),
@@ -631,7 +674,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				if msg == "" {
 					msg = "电脑端拒绝配对请求"
 				}
-				return nil, errors.New(msg)
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: errors.New(msg)}
 			}
 		} else {
 			proof := ComputePairEnrollProof(pairSecret, "client", ekm, identity.Fingerprint, actualHostFP, clientNonce)
@@ -655,14 +699,18 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				if msg == "" {
 					msg = "电脑端拒绝配对请求"
 				}
-				return nil, errors.New(msg)
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: errors.New(msg)}
 			}
 			gotSrvProof, hErr := hex.DecodeString(resp.ServerProofHex)
 			wantSrvProof := ComputePairEnrollProof(pairSecret, "server", ekm, identity.Fingerprint, actualHostFP, clientNonce)
 			if hErr != nil || !hmac.Equal(gotSrvProof, wantSrvProof) {
-				return nil, errors.New("电脑端配对响应签名校验失败（疑似中间人）")
+				enrollTerminal.Store(true)
+				return nil, pairTerminalError{err: errors.New("电脑端配对响应签名校验失败（疑似中间人）")}
 			}
 		}
+
+		enrollWon.Store(true)
 
 		mergedRelays := NormalizeRelayServerEntries(resp.RelayServers, 34880)
 		var allSpecs []string
@@ -784,6 +832,10 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				return win, nil
 			}
 			if dErr != nil {
+				var termErr pairTerminalError
+				if errors.As(dErr, &termErr) {
+					return nil, termErr.Unwrap()
+				}
 				msg := dErr.Error()
 				if strings.Contains(msg, "已被使用") {
 					time.Sleep(150 * time.Millisecond)

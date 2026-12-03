@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 func TestTrustedClientStoreLegacyMigrationRenameAndReload(t *testing.T) {
@@ -1132,4 +1134,222 @@ func TestPairingMultiRoundP2PPunchRecoversFromDroppedInitialPackets(t *testing.T
 		t.Fatalf("unexpected gated pairing result: fp=%q pings=%d", resGate.HostFingerprint, pingCount.Load())
 	}
 	_ = pairStBurst
+}
+
+func TestPairingMultiRelayConcurrentPathsNeverReturnsAlreadyUsed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv1, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "multi-relay-tok-1"})
+	if err != nil {
+		t.Fatalf("StartServer(1): %v", err)
+	}
+	defer srv1.Close()
+	go func() { _ = srv1.Run(ctx) }()
+
+	srv2, err := StartServer(ServerConfig{ListenAddr: "127.0.0.1:0", Token: "multi-relay-tok-2"})
+	if err != nil {
+		t.Fatalf("StartServer(2): %v", err)
+	}
+	defer srv2.Close()
+	go func() { _ = srv2.Run(ctx) }()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	slowJpg, slowHash, wpErr := EncodeWallpaperThumbnailJPEG(buildTestWallpaperPNG(64, 64))
+	if wpErr != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG: %v", wpErr)
+	}
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		HostName: "MultiRelay-Host",
+		RelayServers: []RelayServerEntry{
+			{Name: "Relay-1", Addr: srv1.Addr().String(), Token: "multi-relay-tok-1"},
+			{Name: "Relay-2", Addr: srv2.Addr().String(), Token: "multi-relay-tok-2"},
+		},
+		Room:                "multi-relay-pair-room",
+		Token:               "multi-relay-room-secret",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         -2,
+		WallpaperProvider: func() ([]byte, string, error) {
+			// Exceed the legacy 150ms error-wait window to reproduce the slow-commit race.
+			time.Sleep(250 * time.Millisecond)
+			return slowJpg, slowHash, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	var lanPort int
+	for i := 0; i < 40; i++ {
+		if p := host.BoundLanPairPort(); p > 0 {
+			lanPort = p
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lanPort == 0 {
+		t.Fatalf("expected LAN pair port to bind")
+	}
+
+	// 1) Multi-relay + LAN concurrent PairHost must never fail with "已被使用".
+	pairSt1, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing(1): %v", err)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	res1, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "Dual-Relay-ARM",
+		DeviceType:       "pc",
+		PinCode:          pairSt1.PinCode,
+		ServerAddr:       srv1.Addr().String() + "," + srv2.Addr().String(),
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: lanPort,
+		Timeout:          10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(2 relays + LAN + slow wallpaper): %v", err)
+	}
+	if res1.HostFingerprint != host.Fingerprint() || len(res1.RelayServers) != 2 || res1.WallpaperHash != slowHash {
+		t.Fatalf("unexpected 2-relay pairing result: %+v", res1)
+	}
+	if st := host.PairingStatus(); st.FailedAttempts != 0 || !st.Consumed {
+		t.Fatalf("expected clean single-flight enrollment without spurious failures, got %+v", st)
+	}
+
+	// 2) Host-side defense for older un-updated dual-path clients:
+	// Two concurrent SPAKE2 streams from the SAME mTLS fingerprint must not deliver "已被使用"
+	// on the losing stream before the winning stream finishes committing and writing PairEnrollResponse.
+	pairSt2, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing(2): %v", err)
+	}
+	oldClientDir := t.TempDir()
+	oldID, err := LoadOrCreateIdentity(filepath.Join(oldClientDir, "client_identity.json"), "legacy-dual-path")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+	ds, err := newDualStackTransport("127.0.0.1", true, false)
+	if err != nil {
+		t.Fatalf("newDualStackTransport: %v", err)
+	}
+	defer ds.close()
+
+	hostAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: host.LocalPort()}
+	type dualStreamResult struct {
+		idx        int
+		ok         bool
+		errMsg     string
+		finishedAt time.Time
+		readErr    error
+	}
+	openChallenge := func(idx int) (*quic.Conn, *quic.Stream, *SPAKE2ClientState, []byte) {
+		qConn, _, dErr := ds.dial(ctx, hostAddr, clientMutualTLSConfig(oldID, host.Fingerprint(), nil), defaultQUICConfig())
+		if dErr != nil {
+			t.Fatalf("dial %d: %v", idx, dErr)
+		}
+		st, sErr := qConn.OpenStreamSync(ctx)
+		if sErr != nil {
+			t.Fatalf("open stream %d: %v", idx, sErr)
+		}
+		if _, wErr := st.Write([]byte{streamTypePairEnroll}); wErr != nil {
+			t.Fatalf("write type %d: %v", idx, wErr)
+		}
+		tlsState := qConn.ConnectionState().TLS
+		ekm, eErr := tlsState.ExportKeyingMaterial(tlsExporterLabelPair, nil, 32)
+		if eErr != nil {
+			t.Fatalf("ekm %d: %v", idx, eErr)
+		}
+		nonce := NewNonceHex()
+		pakeState, msgA, pErr := StartSPAKE2Client(pairSt2.PinCode, ekm, oldID.Fingerprint, host.Fingerprint(), nonce)
+		if pErr != nil {
+			t.Fatalf("StartSPAKE2Client %d: %v", idx, pErr)
+		}
+		if wErr := writePairFrame(st, PairEnrollRequest{
+			AuthKind:    "pin",
+			Protocol:    pairProtocolSPAKE2,
+			DeviceName:  "Old-DualPath-Client",
+			DeviceType:  "pc",
+			ClientFP:    oldID.Fingerprint,
+			ClientNonce: nonce,
+			PakeMsgAHex: hex.EncodeToString(msgA),
+		}); wErr != nil {
+			t.Fatalf("write req %d: %v", idx, wErr)
+		}
+		var chal PairEnrollChallenge
+		_ = st.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if rErr := readPairFrame(st, &chal); rErr != nil || !chal.OK {
+			t.Fatalf("challenge %d failed: err=%v chal=%+v", idx, rErr, chal)
+		}
+		msgB, _ := hex.DecodeString(chal.PakeMsgBHex)
+		hostConf, _ := hex.DecodeString(chal.HostConfirmHex)
+		clientConf, fErr := pakeState.Finish(msgB, hostConf)
+		if fErr != nil {
+			t.Fatalf("pake finish %d: %v", idx, fErr)
+		}
+		return qConn, st, pakeState, clientConf
+	}
+
+	c0, s0, _, conf0 := openChallenge(0)
+	defer c0.CloseWithError(0, "done")
+	defer s0.Close()
+	c1, s1, _, conf1 := openChallenge(1)
+	defer c1.CloseWithError(0, "done")
+	defer s1.Close()
+
+	raceCh := make(chan dualStreamResult, 2)
+	submitFinish := func(idx int, st *quic.Stream, conf []byte, delay time.Duration) {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if wErr := writePairFrame(st, PairEnrollFinish{ClientConfirmHex: hex.EncodeToString(conf)}); wErr != nil {
+			raceCh <- dualStreamResult{idx: idx, readErr: wErr, finishedAt: time.Now()}
+			return
+		}
+		var resp PairEnrollResponse
+		_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+		rErr := readPairFrame(st, &resp)
+		raceCh <- dualStreamResult{
+			idx:        idx,
+			ok:         rErr == nil && resp.OK,
+			errMsg:     resp.Error,
+			readErr:    rErr,
+			finishedAt: time.Now(),
+		}
+	}
+	go submitFinish(0, s0, conf0, 0)
+	go submitFinish(1, s1, conf1, 25*time.Millisecond)
+
+	rA := <-raceCh
+	rB := <-raceCh
+	if rA.readErr != nil || rB.readErr != nil {
+		t.Fatalf("unexpected stream read error: rA=%+v rB=%+v", rA, rB)
+	}
+	var winner, loser dualStreamResult
+	if rA.ok && !rB.ok {
+		winner, loser = rA, rB
+	} else if rB.ok && !rA.ok {
+		winner, loser = rB, rA
+	} else {
+		t.Fatalf("expected strictly one winner and one loser: rA=%+v rB=%+v", rA, rB)
+	}
+	if !strings.Contains(loser.errMsg, "已被使用") {
+		t.Fatalf("expected loser to report consumed error, got %+v", loser)
+	}
+	if loser.finishedAt.Before(winner.finishedAt.Add(-5 * time.Millisecond)) {
+		t.Fatalf("expected host to finish writing winning PairEnrollResponse before sending consumed error to sibling stream (winner=%v loser=%v)",
+			winner.finishedAt, loser.finishedAt)
+	}
 }

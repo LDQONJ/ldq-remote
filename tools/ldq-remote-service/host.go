@@ -126,6 +126,8 @@ type HostService struct {
 	wallpaperSnap       WallpaperSnapshot
 	wallpaperCheckedAt  time.Time
 	wallpaperRefreshing atomic.Bool
+	pairCommitMu        sync.Mutex
+	activePairCommits   map[string]chan struct{}
 	regProbeMu         sync.Mutex
 	regRttMs           map[string]int64
 	regFirstDone       bool
@@ -4157,6 +4159,77 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 	proxyStreamTCP(stream, tcpConn)
 }
 
+func (h *HostService) acquirePairCommit(clientFP string, maxWait time.Duration) func() {
+	norm := NormalizeFingerprint(clientFP)
+	deadline := time.Now().Add(maxWait)
+	for {
+		h.pairCommitMu.Lock()
+		if h.activePairCommits == nil {
+			h.activePairCommits = make(map[string]chan struct{})
+		}
+		prev := h.activePairCommits[norm]
+		if prev == nil {
+			doneCh := make(chan struct{})
+			h.activePairCommits[norm] = doneCh
+			h.pairCommitMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					h.pairCommitMu.Lock()
+					if h.activePairCommits[norm] == doneCh {
+						delete(h.activePairCommits, norm)
+					}
+					h.pairCommitMu.Unlock()
+					close(doneCh)
+				})
+			}
+		}
+		h.pairCommitMu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return func() {}
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-prev:
+			timer.Stop()
+		case <-timer.C:
+			return func() {}
+		case <-h.closeCh:
+			timer.Stop()
+			return func() {}
+		}
+	}
+}
+
+func (h *HostService) waitActivePairCommit(clientFP string, maxWait time.Duration) bool {
+	norm := NormalizeFingerprint(clientFP)
+	h.pairCommitMu.Lock()
+	doneCh := h.activePairCommits[norm]
+	h.pairCommitMu.Unlock()
+	if doneCh == nil {
+		return false
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-doneCh:
+		return true
+	case <-timer.C:
+		return false
+	case <-h.closeCh:
+		return false
+	}
+}
+
+func (h *HostService) recordOrDeferPairAuthRejection(remote net.Addr, clientFP string, err error) {
+	if err != nil && strings.Contains(err.Error(), "已被使用") && h.waitActivePairCommit(clientFP, 3*time.Second) {
+		return
+	}
+	h.recordAuthFailure(remote, clientFP)
+}
+
 func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Stream, clientFP string) {
 	defer stream.Close()
 	_ = stream.SetReadDeadline(time.Now().Add(4 * time.Second))
@@ -4176,6 +4249,12 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 	authKind := strings.ToLower(strings.TrimSpace(req.AuthKind))
 	var srvProofHex string
 	var cancelLookupKey string
+	var finishCommit func()
+	defer func() {
+		if finishCommit != nil {
+			finishCommit()
+		}
+	}()
 
 	if authKind == "pin" {
 		if strings.TrimSpace(req.Protocol) != pairProtocolSPAKE2 {
@@ -4194,7 +4273,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 			ekm, clientFP, h.identity.Fingerprint, req.ClientNonce, pABytes,
 		)
 		if bErr != nil {
-			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
+			h.recordOrDeferPairAuthRejection(conn.RemoteAddr(), clientFP, bErr)
 			log.Printf("[host] ❌ 设备配对失败 (remote=%s fp=%s err=%v)",
 				conn.RemoteAddr(), ShortFingerprint(clientFP), bErr)
 			_ = writePairFrame(stream, PairEnrollChallenge{OK: false, Error: bErr.Error()})
@@ -4221,9 +4300,12 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		if cErr != nil {
 			gotClientConfirm = nil
 		}
+		finishCommit = h.acquirePairCommit(clientFP, 3*time.Second)
 		usedKey, fErr := h.pairing.FinishPinSPAKE2WithMeta(gotClientConfirm, wantClientConfirm, req.DeviceName, req.DeviceType, clientFP)
 		if fErr != nil {
-			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
+			finishCommit()
+			finishCommit = nil
+			h.recordOrDeferPairAuthRejection(conn.RemoteAddr(), clientFP, fErr)
 			log.Printf("[host] ❌ 设备配对确认失败 (remote=%s fp=%s err=%v)",
 				conn.RemoteAddr(), ShortFingerprint(clientFP), fErr)
 			_ = writePairFrame(stream, PairEnrollResponse{OK: false, Error: fErr.Error()})
@@ -4235,11 +4317,14 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		if hErr != nil {
 			gotProof = nil
 		}
+		finishCommit = h.acquirePairCommit(clientFP, 3*time.Second)
 		usedSecret, vErr := h.pairing.VerifyAndConsumeEnrollWithMeta(
 			req.AuthKind, ekm, clientFP, h.identity.Fingerprint, req.ClientNonce, gotProof, req.DeviceName, req.DeviceType,
 		)
 		if vErr != nil {
-			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
+			finishCommit()
+			finishCommit = nil
+			h.recordOrDeferPairAuthRejection(conn.RemoteAddr(), clientFP, vErr)
 			log.Printf("[host] ❌ 设备配对失败 (remote=%s fp=%s err=%v)",
 				conn.RemoteAddr(), ShortFingerprint(clientFP), vErr)
 			_ = writePairFrame(stream, PairEnrollResponse{OK: false, Error: vErr.Error()})
@@ -4267,7 +4352,10 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 	if common, ok := uniformRelayServerToken(effRelays); ok {
 		legacySrvToken = common
 	}
-	wp := h.currentWallpaperSnapshot()
+	wp := h.cachedWallpaperSnapshotNonBlocking()
+	if len(wp.JPEG) == 0 && h.cfg.WallpaperProvider == nil {
+		wp = h.currentWallpaperSnapshot()
+	}
 	var wpB64 string
 	if len(wp.JPEG) > 0 && len(wp.JPEG) <= maxWallpaperFrameBytes {
 		wpB64 = base64.StdEncoding.EncodeToString(wp.JPEG)
