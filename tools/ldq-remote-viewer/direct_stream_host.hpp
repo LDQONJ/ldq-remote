@@ -116,6 +116,7 @@ class DirectStreamHost {
   void enqueuePacket(uint8_t type, std::vector<uint8_t> payload);
   void enqueueMouseMove(uint16_t x, uint16_t y);
   void enqueueKeyEvent(uint16_t scan, bool isDown, bool extended);
+  void enqueueTextInput(const std::string& utf8);
   std::vector<uint8_t> buildVideoConfigPayload(bool hevcAllowed) const;
 
   void handleCursorPacket(const stream::CursorPacket& cur);
@@ -217,6 +218,7 @@ class DirectStreamHost {
   bool uiSyncedCursorBlank_ = false;
   bool uiClearedSoftwareCursor_ = false;
   std::atomic<bool> uiNativeCursorFailed_{false};
+  stream::Utf16TextAccumulator uiTextInputAcc_{};
 };
 
 }  // namespace ldq_viewer

@@ -184,6 +184,28 @@ void testCoordinateMappingAndClipboard() {
   mv.setPending(300, 310);
   mv.clearPending();
   assert(!mv.pollReadyToSend(20000, 65.0, mx, my, waitUs) && waitUs == 0);
+
+  // DirectStream text translation and UTF-16/UTF-8 text input forwarding
+  assert(!shouldTranslateStreamMessage(true, false, WM_KEYDOWN, 'A'));
+  assert(!shouldTranslateStreamMessage(true, false, WM_KEYDOWN, VK_BACK));
+  assert(shouldTranslateStreamMessage(true, false, WM_KEYDOWN, VK_PACKET));
+  assert(shouldTranslateStreamMessage(true, false, WM_KEYUP, VK_PACKET));
+  assert(shouldTranslateStreamMessage(true, true, WM_KEYDOWN, 'A'));
+  assert(shouldTranslateStreamMessage(false, false, WM_KEYDOWN, 'A'));
+
+  Utf16TextAccumulator txt{};
+  std::string outUtf8;
+  assert(txt.pushUtf16Unit(L'A', outUtf8) && outUtf8 == "A");
+  assert(txt.pushUtf16Unit(0x4F60, outUtf8) && outUtf8 == "\xE4\xBD\xA0");
+  assert(!txt.pushUtf16Unit(0xD83D, outUtf8) && outUtf8.empty());
+  assert(txt.pushUtf16Unit(0xDE80, outUtf8) && outUtf8 == "\xF0\x9F\x9A\x80");
+  assert(!txt.pushUtf16Unit(0xDE80, outUtf8));  // orphaned low surrogate
+  assert(!txt.pushUtf16Unit(0x0008, outUtf8));  // backspace char ignored (handled as scancode)
+  assert(!txt.pushUtf16Unit(0x0001, outUtf8));  // Ctrl+A control char ignored
+  assert(txt.pushUtf16Unit(L'\r', outUtf8) && outUtf8 == "\r");
+  assert(txt.pushCodePoint(0x1F600, outUtf8) && outUtf8 == "\xF0\x9F\x98\x80");
+  assert(encodeTextInput("\xE4\xBD\xA0\xE5\xA5\xBD").size() == 6);
+  assert(truncateUtf8Prefix("\xE4\xBD\xA0\xE5\xA5\xBD", 4) == "\xE4\xBD\xA0");
 }
 
 void testViewerJsonAndLoopbackFraming() {

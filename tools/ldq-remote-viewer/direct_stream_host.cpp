@@ -409,6 +409,12 @@ void DirectStreamHost::enqueueKeyEvent(uint16_t scan, bool isDown, bool extended
   enqueuePacket(stream::MSG_KEY_EVENT, stream::encodeKeyEvent(scan, isDown, extended));
 }
 
+void DirectStreamHost::enqueueTextInput(const std::string& utf8) {
+  auto payload = stream::encodeTextInput(utf8);
+  if (payload.empty()) return;
+  enqueuePacket(stream::MSG_TEXT_INPUT, std::move(payload));
+}
+
 void DirectStreamHost::releaseAllHeldKeys() {
   std::vector<uint32_t> snapshot;
   {
@@ -1288,6 +1294,7 @@ void DirectStreamHost::onPaint() {
 
 void DirectStreamHost::onFocusChanged(bool focused) {
   if (!focused) {
+    uiTextInputAcc_.reset();
     releaseAllHeldKeys();
   }
 }
@@ -1406,6 +1413,10 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
+      if (wp == VK_PACKET) {
+        lres = 0;
+        return true;
+      }
       bool ext = false;
       uint16_t scan = extractScanCode(wp, lp, ext);
       enqueueKeyEvent(scan, true, ext);
@@ -1415,6 +1426,10 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYUP:
     case WM_SYSKEYUP: {
+      if (wp == VK_PACKET) {
+        lres = 0;
+        return true;
+      }
       bool ext = false;
       uint16_t scan = extractScanCode(wp, lp, ext);
       enqueueKeyEvent(scan, false, ext);
@@ -1422,8 +1437,37 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return true;
     }
 
-    case WM_SYSCHAR:
     case WM_CHAR:
+    case WM_IME_CHAR: {
+      if (panelOpen) return false;
+      std::string utf8;
+      if (uiTextInputAcc_.pushUtf16Unit(static_cast<uint16_t>(wp & 0xFFFFU), utf8)) {
+        enqueueTextInput(utf8);
+      }
+      lres = 0;
+      return true;
+    }
+
+    case WM_UNICHAR: {
+      if (panelOpen) return false;
+#ifndef UNICODE_NOCHAR
+      constexpr WPARAM kUnicodeNoChar = 0xFFFF;
+#else
+      constexpr WPARAM kUnicodeNoChar = UNICODE_NOCHAR;
+#endif
+      if (wp == kUnicodeNoChar) {
+        lres = TRUE;
+        return true;
+      }
+      std::string utf8;
+      if (uiTextInputAcc_.pushCodePoint(static_cast<uint32_t>(wp), utf8)) {
+        enqueueTextInput(utf8);
+      }
+      lres = 0;
+      return true;
+    }
+
+    case WM_SYSCHAR:
     case WM_DEADCHAR:
     case WM_SYSDEADCHAR:
     case WM_IME_STARTCOMPOSITION:

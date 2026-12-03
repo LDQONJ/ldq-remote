@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ldq_viewer::stream {
@@ -550,6 +551,87 @@ inline std::vector<uint8_t> encodeClipboardPayload(const std::string& utf8) {
   size_t n = std::min(utf8.size(), kMaxClipboardUtf8Bytes);
   return std::vector<uint8_t>(utf8.begin(), utf8.begin() + static_cast<ptrdiff_t>(n));
 }
+
+inline std::string_view truncateUtf8Prefix(std::string_view utf8, size_t maxBytes) {
+  if (utf8.size() <= maxBytes) return utf8;
+  size_t cut = maxBytes;
+  while (cut > 0 && (static_cast<uint8_t>(utf8[cut]) & 0xC0U) == 0x80U) {
+    --cut;
+  }
+  return utf8.substr(0, cut);
+}
+
+inline std::vector<uint8_t> encodeTextInput(const std::string& utf8) {
+  const std::string_view bounded = truncateUtf8Prefix(utf8, kMaxTextInputUtf8Bytes);
+  return std::vector<uint8_t>(bounded.begin(), bounded.end());
+}
+
+inline bool shouldTranslateStreamMessage(bool isDirectStream, bool panelOpen, UINT message, WPARAM wParam) {
+  if (!isDirectStream || panelOpen) return true;
+  const bool isKeyMsg =
+      (message == WM_KEYDOWN || message == WM_KEYUP ||
+       message == WM_SYSKEYDOWN || message == WM_SYSKEYUP);
+  if (!isKeyMsg) return true;
+  // Regular scancode keys bypass TranslateMessage to suppress local IMM/IME/Alt chimes,
+  // while VK_PACKET (SendInput KEYEVENTF_UNICODE) must be translated so WM_CHAR arrives.
+  return static_cast<uint32_t>(wParam & 0xFFFFU) == 0xE7U;
+}
+
+class Utf16TextAccumulator {
+ public:
+  void reset() { pendingHighSurrogate_ = 0; }
+
+  bool pushUtf16Unit(uint16_t unit, std::string& outUtf8) {
+    outUtf8.clear();
+    if (unit >= 0xD800U && unit <= 0xDBFFU) {
+      pendingHighSurrogate_ = unit;
+      return false;
+    }
+    if (unit >= 0xDC00U && unit <= 0xDFFFU) {
+      if (pendingHighSurrogate_ == 0) return false;
+      const uint32_t cp =
+          0x10000U +
+          ((static_cast<uint32_t>(pendingHighSurrogate_ - 0xD800U) << 10) |
+           static_cast<uint32_t>(unit - 0xDC00U));
+      pendingHighSurrogate_ = 0;
+      return appendCodePointUtf8(cp, outUtf8);
+    }
+    pendingHighSurrogate_ = 0;
+    return pushCodePoint(unit, outUtf8);
+  }
+
+  bool pushCodePoint(uint32_t cp, std::string& outUtf8) {
+    outUtf8.clear();
+    pendingHighSurrogate_ = 0;
+    if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+    if ((cp < 0x20U && cp != '\r' && cp != '\n' && cp != '\t') || cp == 0x7FU) {
+      return false;
+    }
+    return appendCodePointUtf8(cp, outUtf8);
+  }
+
+ private:
+  static bool appendCodePointUtf8(uint32_t cp, std::string& outUtf8) {
+    if (cp <= 0x7FU) {
+      outUtf8.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+      outUtf8.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+      outUtf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+      outUtf8.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+      outUtf8.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+      outUtf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+      outUtf8.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+      outUtf8.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+      outUtf8.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+      outUtf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+    return true;
+  }
+
+  uint16_t pendingHighSurrogate_ = 0;
+};
 
 inline std::string normalizeClipboardLf(const std::string& raw) {
   std::string out;

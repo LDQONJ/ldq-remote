@@ -1779,12 +1779,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       syncInterceptAndHud(app.get());
       continue;
     }
-    const bool isStreamKeyMsg =
-        app->isDirectStream &&
-        !app->hud.isPanelOpen() &&
-        (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP ||
-         msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP);
-    if (!isStreamKeyMsg) {
+    if (ldq_viewer::stream::shouldTranslateStreamMessage(
+            app->isDirectStream,
+            app->hud.isPanelOpen() || app->isHostUpdating,
+            msg.message,
+            msg.wParam)) {
       TranslateMessage(&msg);
     }
     DispatchMessageW(&msg);
