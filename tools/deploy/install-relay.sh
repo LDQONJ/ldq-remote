@@ -37,6 +37,7 @@ INVOKED_SCRIPT_PATH="${0:-}"
 ACTION="install"
 PORT="34880"
 LISTEN_ADDR=""
+PROBE_LISTEN=""
 TOKEN=""
 PUBLIC_V4=""
 PUBLIC_V6=""
@@ -57,6 +58,7 @@ PURGE="0"
 
 PORT_SET="0"
 LISTEN_SET="0"
+PROBE_LISTEN_SET="0"
 TOKEN_SET="0"
 PUBLIC_V4_SET="0"
 PUBLIC_V6_SET="0"
@@ -97,6 +99,7 @@ LDQ Remote 中继服务自动部署脚本 (支持 systemd / OpenRC / SysVinit / 
 配置参数:
   --port <PORT>           UDP 监听端口（默认 34880；设置 --listen 后优先使用 --listen）
   --listen <ADDR>         自定义 UDP 监听地址（默认 :34880）
+  --probe-listen <ADDR>   强力打洞双端口 NAT 探测辅助 UDP 监听地址（默认主端口+1，off 禁用）
   --token <SECRET>        服务端信令 HMAC 密钥（不填且无历史配置时自动生成随机密钥）
   --public-v4 <HOST:PORT> 可选公网 IPv4 通告地址
   --public-v6 <[IP6]:PORT> 可选公网 IPv6 通告地址
@@ -144,6 +147,12 @@ parse_args() {
         [ "$#" -ge 2 ] || die "--listen 需要参数"
         LISTEN_ADDR="$2"
         LISTEN_SET="1"
+        shift 2
+        ;;
+      --probe-listen)
+        [ "$#" -ge 2 ] || die "--probe-listen 需要参数"
+        PROBE_LISTEN="$2"
+        PROBE_LISTEN_SET="1"
         shift 2
         ;;
       --token)
@@ -519,6 +528,9 @@ load_existing_env() {
         LISTEN)
           if [ "$LISTEN_SET" = "0" ] && [ "$PORT_SET" = "0" ] && [ -n "$v" ]; then LISTEN_ADDR="$v"; fi
           ;;
+        PROBE_LISTEN)
+          if [ "$PROBE_LISTEN_SET" = "0" ]; then PROBE_LISTEN="$v"; fi
+          ;;
         TOKEN)
           if [ "$TOKEN_SET" = "0" ] && [ -n "$v" ]; then TOKEN="$v"; fi
           ;;
@@ -603,6 +615,32 @@ validate_port() {
   fi
 }
 
+resolve_probe_port() {
+  main_p="$1"
+  probe_raw="${2:-}"
+  probe_lower="$(printf '%s' "$probe_raw" | tr 'A-Z' 'a-z')"
+  case "$probe_lower" in
+    off|none)
+      printf '\n'
+      return 0
+      ;;
+    "")
+      if [ "$main_p" -ge 1 ] && [ "$main_p" -lt 65535 ]; then
+        printf '%s\n' "$((main_p + 1))"
+      else
+        printf '\n'
+      fi
+      return 0
+      ;;
+  esac
+  pp="${probe_raw##*:}"
+  case "$pp" in
+    ""|*[!0-9]*) die "--probe-listen 端口无效: $probe_raw（需为 :端口、IP:端口 或 off）" ;;
+  esac
+  validate_port "$pp"
+  printf '%s\n' "$pp"
+}
+
 validate_positive_int() {
   name="$1"
   val="$2"
@@ -637,6 +675,7 @@ write_env_and_wrapper() {
   {
     printf '# LDQ Remote 中继服务配置 (修改后请重启服务生效)\n'
     printf 'LISTEN=%s\n' "$(shell_quote "$LISTEN_ADDR")"
+    printf 'PROBE_LISTEN=%s\n' "$(shell_quote "$PROBE_LISTEN")"
     printf 'TOKEN=%s\n' "$(shell_quote "$TOKEN")"
     printf 'PUBLIC_V4=%s\n' "$(shell_quote "$PUBLIC_V4")"
     printf 'PUBLIC_V6=%s\n' "$(shell_quote "$PUBLIC_V6")"
@@ -666,6 +705,9 @@ if [ -r "\$ENV_FILE" ]; then
   . "\$ENV_FILE"
 fi
 set -- server -listen "\${LISTEN:-:34880}" -max-relay-mbps "\${MAX_RELAY_MBPS:-200}"
+if [ -n "\${PROBE_LISTEN:-}" ]; then
+  set -- "\$@" -probe-listen "\$PROBE_LISTEN"
+fi
 set -- "\$@" -max-rooms "\${MAX_ROOMS:-1024}" -max-replay-cache "\${MAX_REPLAY_CACHE:-65536}" -max-replay-per-scope "\${MAX_REPLAY_PER_SCOPE:-2048}" -udp-buffer-kb "\${UDP_BUFFER_KB:-7168}"
 if [ -n "\${TOKEN:-}" ]; then
   set -- "\$@" -token "\$TOKEN"
@@ -1199,15 +1241,30 @@ EOF
 configure_firewall() {
   [ "$SKIP_FIREWALL" = "0" ] || return 0
   port_num="$(extract_port_from_listen "$LISTEN_ADDR")"
+  probe_port_num="$(resolve_probe_port "$port_num" "$PROBE_LISTEN")"
+  fw_ports="$port_num"
+  if [ -n "$probe_port_num" ] && [ "$probe_port_num" != "$port_num" ]; then
+    fw_ports="${fw_ports} ${probe_port_num}"
+  fi
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-    log_info "检测到 UFW 已开启，正在放行 ${port_num}/udp ..."
-    ufw allow "${port_num}/udp" >/dev/null 2>&1 || log_warn "UFW 添加规则失败，请手动执行: ufw allow ${port_num}/udp"
+    for fw_p in $fw_ports; do
+      log_info "检测到 UFW 已开启，正在放行 ${fw_p}/udp ..."
+      ufw allow "${fw_p}/udp" >/dev/null 2>&1 || log_warn "UFW 添加规则失败，请手动执行: ufw allow ${fw_p}/udp"
+    done
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    log_info "检测到 firewalld 运行中，正在放行 ${port_num}/udp ..."
-    firewall-cmd --permanent --add-port="${port_num}/udp" >/dev/null 2>&1 && \
-      firewall-cmd --reload >/dev/null 2>&1 || \
-      log_warn "firewalld 添加规则失败，请手动放行 ${port_num}/udp"
+    fw_changed="0"
+    for fw_p in $fw_ports; do
+      log_info "检测到 firewalld 运行中，正在放行 ${fw_p}/udp ..."
+      if firewall-cmd --permanent --add-port="${fw_p}/udp" >/dev/null 2>&1; then
+        fw_changed="1"
+      else
+        log_warn "firewalld 添加规则失败，请手动放行 ${fw_p}/udp"
+      fi
+    done
+    if [ "$fw_changed" = "1" ]; then
+      firewall-cmd --reload >/dev/null 2>&1 || log_warn "firewall-cmd --reload 执行失败"
+    fi
   fi
 }
 
@@ -1300,7 +1357,14 @@ run_status() {
   if [ -r "$ENV_FILE" ]; then
     load_existing_env
     printf '配置文件 : %s\n' "$ENV_FILE"
+    status_port="$(extract_port_from_listen "${LISTEN_ADDR:-:34880}")"
+    status_probe_port="$(resolve_probe_port "$status_port" "${PROBE_LISTEN:-}")"
     printf '监听地址 : %s\n' "${LISTEN_ADDR:-:34880}"
+    if [ -n "$status_probe_port" ]; then
+      printf '辅助探测 : :%s (UDP，强力打洞双端口 NAT 检测)\n' "$status_probe_port"
+    else
+      printf '辅助探测 : 已禁用 (-probe-listen off)\n'
+    fi
     if [ "${P2P_ONLY:-0}" = "1" ]; then
       printf '运行模式 : 仅 P2P 打洞信令模式 (-p2p-only，无中继)\n'
     else
@@ -1382,6 +1446,7 @@ run_install() {
   fi
   port_num="$(extract_port_from_listen "$LISTEN_ADDR")"
   validate_port "$port_num"
+  probe_port_num="$(resolve_probe_port "$port_num" "$PROBE_LISTEN")"
   validate_positive_int "--max-rooms" "$MAX_ROOMS"
   validate_positive_int "--max-replay-cache" "$MAX_REPLAY_CACHE"
   validate_positive_int "--max-replay-per-scope" "$MAX_REPLAY_PER_SCOPE"
@@ -1432,6 +1497,11 @@ run_install() {
   printf '  程序版本 : %s\n' "$installed_ver"
   printf '  运行用户 : %s\n' "$SERVICE_USER"
   printf '  监听端口 : %s (UDP)\n' "$LISTEN_ADDR"
+  if [ -n "${probe_port_num:-}" ]; then
+    printf '  辅助探测 : :%s (UDP，强力打洞双端口 NAT 检测)\n' "$probe_port_num"
+  else
+    printf '  辅助探测 : 已禁用 (-probe-listen off)\n'
+  fi
   if [ "${P2P_ONLY:-0}" = "1" ]; then
     printf '  服务模式 : 仅 P2P 模式 (-p2p-only，不提供中继服务)\n'
   else
@@ -1442,7 +1512,11 @@ run_install() {
     "$MAX_ROOMS" "$MAX_REPLAY_CACHE" "$MAX_REPLAY_PER_SCOPE" "$UDP_BUFFER_KB"
   printf '  配置文件 : %s\n' "$ENV_FILE"
   printf '  管理命令 : %s\n' "$CLI_PATH"
-  printf '\n请务必在云服务器安全组 / 防火墙放行 UDP %s 端口！\n' "$port_num"
+  if [ -n "${probe_port_num:-}" ] && [ "$probe_port_num" != "$port_num" ]; then
+    printf '\n请务必在云服务器安全组 / 防火墙放行 UDP %s 与 %s 端口！\n' "$port_num" "$probe_port_num"
+  else
+    printf '\n请务必在云服务器安全组 / 防火墙放行 UDP %s 端口！\n' "$port_num"
+  fi
   printf 'Windows/Android 客户端填写此服务器 IP:%s 与上述密钥即可。\n' "$port_num"
   printf '常用命令:\n'
   printf '  查看配置与状态 : sudo ldq-relay status\n'

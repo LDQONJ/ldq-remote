@@ -62,7 +62,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remot
   sudo ldq-relay upgrade           # 从 GitHub 在线升级（保留密钥与配置，默认沿用已保存 --mirror）
   sudo ldq-relay uninstall --purge # 卸载服务（加 --purge 连同 /etc/ldq-remote-relay 配置与日志移除）
   ```
-- **防火墙注意**：如部署在云服务器，请在云控制台安全组放行对应 **UDP 端口（默认 `34880/udp`）**。
+- **防火墙注意**：如部署在云服务器，请在云控制台安全组放行对应 **UDP 端口（默认 `34880/udp` 以及 `34881/udp`）**。
 - **安装时即指定参数**（适合自动化初始化）：
   ```sh
   curl -fsSL https://raw.githubusercontent.com/LDQONJ/ldq-remote/main/tools/deploy/install-relay.sh | sudo sh -s -- --port 34880 --token "你的密钥" -y

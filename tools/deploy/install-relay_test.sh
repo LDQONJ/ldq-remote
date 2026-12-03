@@ -251,7 +251,16 @@ case "\$url" in
   *) exit 1 ;;
 esac
 EOF
-chmod 755 "$FAKEBIN/id" "$FAKEBIN/uname" "$FAKEBIN/systemctl" "$FAKEBIN/journalctl" "$FAKEBIN/sysctl" "$FAKEBIN/curl"
+cat > "$FAKEBIN/ufw" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "status" ]; then
+  printf 'Status: active\n'
+  exit 0
+fi
+printf '%s\n' "\$*" >> "${TMP_DIR}/ufw.log"
+exit 0
+EOF
+chmod 755 "$FAKEBIN/id" "$FAKEBIN/uname" "$FAKEBIN/systemctl" "$FAKEBIN/journalctl" "$FAKEBIN/sysctl" "$FAKEBIN/curl" "$FAKEBIN/ufw"
 
 assert_contains() {
   case "$1" in
@@ -273,14 +282,44 @@ export LDQ_RELAY_SYSCTL_FILE="$SYSCTL_CONF_FILE"
 
 sh "$CLI_PATH" --help | grep -q 'config'
 sh "$CLI_PATH" config --help | grep -q -- '--p2p-only'
+sh "$CLI_PATH" config --help | grep -q -- '--probe-listen'
 status_out="$(sh "$CLI_PATH" status)"
 assert_contains "$status_out" ":34880"
+assert_contains "$status_out" ":34881"
 assert_contains "$status_out" "LDQ Remote Relay"
 
-sh "$CLI_PATH" config --p2p-only --max-rooms 4096 --mirror "https://ghfast.top/" >/dev/null
+# Verify real configure_firewall opens both main port and auxiliary NAT probe port (or only main port when off)
+(
+  LDQ_RELAY_SOURCE_ONLY=1
+  . "$REPO_ROOT/tools/deploy/install-relay.sh"
+  SKIP_FIREWALL="0"
+  LISTEN_ADDR=":34880"
+  PROBE_LISTEN=""
+  configure_firewall 2>/dev/null
+)
+assert_contains "$(cat "$TMP_DIR/ufw.log")" "allow 34880/udp"
+assert_contains "$(cat "$TMP_DIR/ufw.log")" "allow 34881/udp"
+
+: > "$TMP_DIR/ufw.log"
+(
+  LDQ_RELAY_SOURCE_ONLY=1
+  . "$REPO_ROOT/tools/deploy/install-relay.sh"
+  SKIP_FIREWALL="0"
+  LISTEN_ADDR=":34880"
+  PROBE_LISTEN="off"
+  configure_firewall 2>/dev/null
+)
+assert_contains "$(cat "$TMP_DIR/ufw.log")" "allow 34880/udp"
+if grep -q "34881/udp" "$TMP_DIR/ufw.log"; then
+  echo "FAIL: configure_firewall should NOT open 34881/udp when PROBE_LISTEN=off" >&2
+  exit 1
+fi
+
+sh "$CLI_PATH" config --p2p-only --max-rooms 4096 --mirror "https://ghfast.top/" --probe-listen "off" >/dev/null
 assert_contains "$(cat "$ENV_FILE")" "P2P_ONLY='1'"
 assert_contains "$(cat "$ENV_FILE")" "MAX_ROOMS='4096'"
 assert_contains "$(cat "$ENV_FILE")" "MIRROR='https://ghfast.top/'"
+assert_contains "$(cat "$ENV_FILE")" "PROBE_LISTEN='off'"
 if [ "$(awk -F= '$1=="TOKEN"{print $2}' "$ENV_FILE")" != "$saved_token" ]; then
   echo "FAIL: ldq-relay config overwrote existing TOKEN" >&2
   exit 1
@@ -297,9 +336,10 @@ assert_contains "$(cat "$TMP_DIR/curl_urls.log")" "https://ghfast.top/https://ra
 assert_contains "$(cat "$TMP_DIR/curl_urls.log")" "https://ghfast.top/https://github.com/LDQONJ/ldq-remote/releases/download/latest-manifest/update-manifest.json"
 assert_contains "$(cat "$ENV_FILE")" "MIRROR='https://ghfast.top/'"
 
-sh "$CLI_PATH" --no-p2p-only --no-mirror >/dev/null
+sh "$CLI_PATH" --no-p2p-only --no-mirror --probe-listen "" >/dev/null
 assert_contains "$(cat "$ENV_FILE")" "P2P_ONLY='0'"
 assert_contains "$(cat "$ENV_FILE")" "MIRROR=''"
+assert_contains "$(cat "$ENV_FILE")" "PROBE_LISTEN=''"
 
 sh "$CLI_PATH" restart
 logs_out="$(sh "$CLI_PATH" logs -n 5)"

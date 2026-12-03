@@ -239,14 +239,21 @@ func StartServer(cfg ServerConfig) (*TunnelServer, error) {
 	}
 
 	var probeConn4 *net.UDPConn
-	if rawProbe := strings.TrimSpace(cfg.ProbeListenAddr); rawProbe != "" {
-		probeConn4, _ = net.ListenUDP("udp4", resolveListenUDP4Addr(rawProbe))
+	var probeErr error
+	rawProbe := strings.TrimSpace(cfg.ProbeListenAddr)
+	if strings.EqualFold(rawProbe, "off") || strings.EqualFold(rawProbe, "none") {
+		probeConn4 = nil
+	} else if rawProbe != "" {
+		probeConn4, probeErr = net.ListenUDP("udp4", resolveListenUDP4Addr(rawProbe))
 	} else if c4 != nil && !isWildcard && port > 0 && port < 65535 {
 		if ua, ok := c4.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && ua.IP.To4() != nil {
-			probeConn4, _ = net.ListenUDP("udp4", &net.UDPAddr{IP: ua.IP.To4(), Port: port + 1})
+			probeConn4, probeErr = net.ListenUDP("udp4", &net.UDPAddr{IP: ua.IP.To4(), Port: port + 1})
 		}
 	} else if c4 != nil && isWildcard && port > 0 && port < 65535 {
-		probeConn4, _ = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port + 1})
+		probeConn4, probeErr = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port + 1})
+	}
+	if probeErr != nil {
+		log.Printf("[server] ⚠️ 强力打洞双端口 NAT 探测辅端口监听失败 (%v)，将仅使用主端口探测", probeErr)
 	}
 
 	return &TunnelServer{
@@ -395,6 +402,9 @@ func (s *TunnelServer) Run(ctx context.Context) error {
 	}
 	if s.conn6 != nil {
 		addrsDesc = append(addrsDesc, "v6="+s.conn6.LocalAddr().String())
+	}
+	if s.probeConn4 != nil {
+		addrsDesc = append(addrsDesc, "probe="+s.probeConn4.LocalAddr().String())
 	}
 	maxReplayEntries, maxReplayPerScope := s.replay.Limits()
 	log.Printf("[server] ldq-tunnel listening on UDP [%s] (%s | %s) | maxRooms=%d replayCache=%d replayPerScope=%d udpBufKB=%d",

@@ -1,11 +1,13 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"net"
 	"strings"
@@ -2048,5 +2050,80 @@ func TestDeferredNATDetectionSkippedWhenSimpleP2PSucceeds(t *testing.T) {
 
 	if np, cc := natProbeCount.Load(), coordCount.Load(); np != 0 || cc != 0 {
 		t.Fatalf("expected zero NAT probes or MsgPunchCoord when simple P2P succeeds, got natProbes=%d coord=%d", np, cc)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServerProbeListenDisabledAndStartupLog(t *testing.T) {
+	for _, disableVal := range []string{"off", "OFF", "none"} {
+		srv, err := StartServer(ServerConfig{
+			ListenAddr:      "127.0.0.1:0",
+			ProbeListenAddr: disableVal,
+			Token:           "probe-off-tok",
+		})
+		if err != nil {
+			t.Fatalf("StartServer(%q): %v", disableVal, err)
+		}
+		probeAddr := srv.ProbeAddrV4()
+		_ = srv.Close()
+		if probeAddr != "" {
+			t.Fatalf("expected empty ProbeAddrV4 when ProbeListenAddr=%q, got %q", disableVal, probeAddr)
+		}
+	}
+
+	logBuf := &syncLogBuffer{}
+	prevOut := log.Writer()
+	log.SetOutput(logBuf)
+	defer log.SetOutput(prevOut)
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr:      "127.0.0.1:0",
+		ProbeListenAddr: "127.0.0.1:0",
+		Token:           "probe-on-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer(enabled): %v", err)
+	}
+	probeAddr := srv.ProbeAddrV4()
+	if probeAddr == "" {
+		_ = srv.Close()
+		t.Fatal("expected non-empty ProbeAddrV4 when ProbeListenAddr=127.0.0.1:0")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- srv.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), "probe="+probeAddr) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	_ = srv.Close()
+	<-runErrCh
+
+	if !strings.Contains(logBuf.String(), "probe="+probeAddr) {
+		t.Fatalf("expected startup log to contain %q, got:\n%s", "probe="+probeAddr, logBuf.String())
 	}
 }

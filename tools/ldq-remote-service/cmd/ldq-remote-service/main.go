@@ -92,6 +92,16 @@ func parseAllowClients(raw string) []string {
 	return allowed
 }
 
+func envStringDefault(getenv func(string) string, key, fallback string) string {
+	if getenv == nil {
+		return fallback
+	}
+	if raw := strings.TrimSpace(getenv(key)); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
 func envIntDefault(getenv func(string) string, key string, fallback int) int {
 	if getenv == nil {
 		return fallback
@@ -124,6 +134,7 @@ func envBoolDefault(getenv func(string) string, key string, fallback bool) bool 
 func parseServerConfig(args []string, getenv func(string) string) (tunnel.ServerConfig, bool) {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	listen := fs.String("listen", ":34880", "公网 UDP 双栈监听地址 (如 :34880 或 0.0.0.0:34880)")
+	probeListen := fs.String("probe-listen", envStringDefault(getenv, "LDQ_PROBE_LISTEN", ""), "可选双端口 NAT 探测辅助 IPv4 UDP 监听地址 (留空默认主端口+1，off 禁用，环境变量: LDQ_PROBE_LISTEN)")
 	publicV4 := fs.String("public-v4", "", "可选公网 IPv4 通告入口 (host:port)")
 	publicV6 := fs.String("public-v6", "", "可选公网 IPv6 通告入口 ([ipv6]:port，默认自动识别公网 GUA IPv6)")
 	token := fs.String("token", "", "信令 HMAC 鉴权密钥 (强烈建议配置，未通过验签的包静默丢弃)")
@@ -168,6 +179,7 @@ func parseServerConfig(args []string, getenv func(string) string) (tunnel.Server
 
 	return tunnel.ServerConfig{
 		ListenAddr:         *listen,
+		ProbeListenAddr:    strings.TrimSpace(*probeListen),
 		PublicV4:           *publicV4,
 		PublicV6:           *publicV6,
 		Token:              effectiveToken,
