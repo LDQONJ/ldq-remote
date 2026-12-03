@@ -621,10 +621,10 @@
 
       <div class="dd-body">
         <div id="ddControlledPanel" class="controlled-card hidden">
-          <div class="controlled-card-header">
-            <div class="controlled-title-row">
-              <span class="controlled-status-icon" aria-hidden="true">
-                <svg viewBox="0 0 1024 1024" width="15" height="15" fill="currentColor">
+          <div class="controlled-card-head">
+            <div class="controlled-title-wrap">
+              <span class="controlled-icon" aria-hidden="true">
+                <svg viewBox="0 0 1024 1024" width="16" height="16" fill="currentColor">
                   <path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/>
                 </svg>
               </span>
@@ -634,7 +634,9 @@
           </div>
           <button id="ddControlledToggle" type="button" class="controlled-summary-row">
             <span id="ddControlledSummary">当前有 1 台设备正在控制此电脑</span>
-            <span id="ddControlledArrow" class="controlled-arrow">⌄</span>
+            <span id="ddControlledArrow" class="controlled-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </span>
           </button>
           <div id="ddControlledList" class="controlled-list"></div>
         </div>
@@ -755,7 +757,9 @@
           </div>
           <button id="reControlledToggle" type="button" class="controlled-summary-row">
             <span id="reControlledSummary">当前有 1 台设备正在控制此电脑</span>
-            <span id="reControlledArrow" class="controlled-arrow">⌄</span>
+            <span id="reControlledArrow" class="controlled-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </span>
           </button>
           <div id="reControlledList" class="controlled-list"></div>
         </div>

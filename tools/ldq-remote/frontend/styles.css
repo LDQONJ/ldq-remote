@@ -2474,7 +2474,8 @@ select.file-toolbar-select:focus {
   border-radius: 12px;
   background: rgba(16, 32, 51, 0.72);
   overflow: hidden;
-  margin-bottom: 14px;
+  flex-shrink: 0;
+  margin: 0;
 }
 
 .controlled-card-head {
@@ -2495,6 +2496,9 @@ select.file-toolbar-select:focus {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 16px;
+  height: 16px;
+  line-height: 0;
   color: #38bdf8;
   flex-shrink: 0;
 }
@@ -2529,8 +2533,13 @@ select.file-toolbar-select:focus {
 }
 
 .controlled-arrow {
-  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   color: #7dd3fc;
+  flex-shrink: 0;
   transition: transform 0.15s ease;
 }
 
@@ -2814,6 +2823,7 @@ select.file-toolbar-select:focus {
   border-radius: 12px;
   background: var(--elevated);
   border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .dd-summary-row {
@@ -2845,6 +2855,7 @@ select.file-toolbar-select:focus {
   align-items: stretch;
   gap: 8px;
   overflow-x: auto;
+  flex-shrink: 0;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
