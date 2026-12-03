@@ -38,6 +38,11 @@ on:
         required: false
         default: false
         type: boolean
+      notes:
+        description: '可选：自定义 Release 更新说明（留空时若存在 Annotated Tag 附注则自动读取，否则自动生成）'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -59,6 +64,8 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       manifest_name: ${{ steps.meta.outputs.manifest_name }}
       release_title: ${{ steps.meta.outputs.release_title }}
+      has_custom_notes: ${{ steps.meta.outputs.has_custom_notes }}
+      notes: ${{ steps.meta.outputs.notes }}
     steps:
       - name: Checkout version metadata
         uses: actions/checkout@v4
@@ -78,6 +85,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
 
@@ -163,6 +171,25 @@ jobs:
             *)       TITLE="LDQ Remote v${SEMVER}" ;;
           esac
 
+          CUSTOM_NOTES="$(printf '%s' "${INPUT_NOTES:-}" | node -e 'process.stdout.write(require("fs").readFileSync(0,"utf8").replace(/\r\n/g,"\n").trim())')"
+          if [[ -z "$CUSTOM_NOTES" ]]; then
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+              git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" >/dev/null 2>&1 || true
+            fi
+            if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" == "tag" ]]; then
+              CUSTOM_NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}" | node -e '
+                const raw = require("fs").readFileSync(0, "utf8").replace(/\r\n/g, "\n");
+                const cleaned = raw.replace(/\n-----BEGIN PGP SIGNATURE-----[\s\S]*$/m, "").trim();
+                process.stdout.write(cleaned);
+              ')"
+            fi
+          fi
+          HAS_CUSTOM_NOTES="false"
+          if [[ -n "$CUSTOM_NOTES" ]]; then
+            HAS_CUSTOM_NOTES="true"
+          fi
+
+          NOTES_DELIM="__LDQ_NOTES_$(date +%s)_$$__"
           {
             echo "tag=${TAG}"
             echo "semver=${SEMVER}"
@@ -172,8 +199,14 @@ jobs:
             echo "should_publish=${PUBLISH}"
             echo "manifest_name=${MANIFEST_NAME}"
             echo "release_title=${TITLE}"
+            echo "has_custom_notes=${HAS_CUSTOM_NOTES}"
+            echo "notes<<${NOTES_DELIM}"
+            if [[ -n "$CUSTOM_NOTES" ]]; then
+              printf '%s\n' "$CUSTOM_NOTES"
+            fi
+            echo "${NOTES_DELIM}"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved release metadata: tag=${TAG}, semver=${SEMVER}, component=${COMPONENT}, prerelease=${PRE}, should_publish=${PUBLISH}, manifest=${MANIFEST_NAME}"
+          echo "Resolved release metadata: tag=${TAG}, semver=${SEMVER}, component=${COMPONENT}, prerelease=${PRE}, should_publish=${PUBLISH}, manifest=${MANIFEST_NAME}, has_custom_notes=${HAS_CUSTOM_NOTES}"
 
   linux-relay:
     name: Linux Relay (${{ needs.prepare.outputs.tag }})
@@ -476,8 +509,29 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: needs.prepare.outputs.should_publish == 'true'
+      - name: Write custom release notes
+        if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.has_custom_notes == 'true'
+        shell: bash
+        env:
+          CUSTOM_NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          printf '%s\n' "$CUSTOM_NOTES" > "${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Publish GitHub Release (Custom Notes)
+        if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.has_custom_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.release_title }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: release-assets/*
+
+      - name: Publish GitHub Release (Auto Notes)
+        if: needs.prepare.outputs.should_publish == 'true' && needs.prepare.outputs.has_custom_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -497,13 +551,16 @@ jobs:
           SEMVER: ${{ needs.prepare.outputs.semver }}
           COMPONENT: ${{ needs.prepare.outputs.component }}
           MANIFEST_NAME: ${{ needs.prepare.outputs.manifest_name }}
+          HAS_CUSTOM_NOTES: ${{ needs.prepare.outputs.has_custom_notes }}
         run: |
           set -euo pipefail
           mkdir -p manifest-prev manifest-out
           gh release download latest-manifest -R "$REPO" --pattern "$MANIFEST_NAME" --dir manifest-prev || true
 
-          NOTES=""
-          NOTES="$(gh release view "$TAG" -R "$REPO" --json body --jq '.body // ""' 2>/dev/null || true)"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          if [[ "${HAS_CUSTOM_NOTES:-false}" != "true" || ! -s "$NOTES_FILE" ]]; then
+            gh release view "$TAG" -R "$REPO" --json body --jq '.body // ""' > "$NOTES_FILE" 2>/dev/null || : > "$NOTES_FILE"
+          fi
 
           node tools/ci/build-manifest.mjs \
             --repo "$REPO" \
@@ -513,7 +570,7 @@ jobs:
             --assets-dir release-assets \
             --sums release-assets/SHA256SUMS.txt \
             --existing "manifest-prev/${MANIFEST_NAME}" \
-            --notes "$NOTES" \
+            --notes-file "$NOTES_FILE" \
             --out "manifest-out/${MANIFEST_NAME}"
 
           cat "manifest-out/${MANIFEST_NAME}"
