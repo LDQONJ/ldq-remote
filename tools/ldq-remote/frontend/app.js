@@ -4486,7 +4486,11 @@ function renderAppUpdateUI(st) {
 
   if (notesBox) {
     const notes = String(st.releaseNotes || "").trim();
-    notesBox.textContent = notes;
+    if (notes && typeof renderReleaseNotesMarkdownHtml === "function") {
+      notesBox.innerHTML = renderReleaseNotesMarkdownHtml(notes);
+    } else {
+      notesBox.textContent = notes;
+    }
     notesBox.classList.toggle("hidden", !st.hasUpdate || !notes);
   }
 }
@@ -4532,6 +4536,17 @@ function wireUpdateEvents() {
       renderAppUpdateUI(st);
     } catch (err) {
       showToast(`更新失败：${err?.message || err}`, true);
+    }
+  });
+
+  document.getElementById("updateNotesBox")?.addEventListener("click", (e) => {
+    const link = e.target?.closest?.("a[data-md-href]");
+    if (!link) return;
+    e.preventDefault();
+    const href = String(link.getAttribute("data-md-href") || "").trim();
+    if (!/^https?:\/\//i.test(href)) return;
+    if (window.runtime?.BrowserOpenURL) {
+      window.runtime.BrowserOpenURL(href);
     }
   });
 

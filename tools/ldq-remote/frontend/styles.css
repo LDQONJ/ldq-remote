@@ -1825,9 +1825,105 @@ textarea.mono-input:focus {
   background: var(--elevated);
   color: var(--text-secondary);
   font-size: 12px;
-  white-space: pre-wrap;
-  max-height: 110px;
+  line-height: 1.55;
+  white-space: normal;
+  user-select: text;
+  max-height: 220px;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-notes-box .md-h {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin: 2px 0 0;
+}
+
+.update-notes-box .md-h1 { font-size: 14px; }
+.update-notes-box .md-h2 { font-size: 13px; }
+.update-notes-box .md-h3,
+.update-notes-box .md-h4 { font-size: 12.5px; }
+
+.update-notes-box .md-p {
+  margin: 0;
+}
+
+.update-notes-box .md-strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.update-notes-box .md-del {
+  color: var(--text-muted);
+}
+
+.update-notes-box .md-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.update-notes-box .md-task {
+  list-style: none;
+  margin-left: -18px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.update-notes-box .md-check {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.update-notes-box .md-check.checked {
+  color: var(--success);
+}
+
+.update-notes-box .md-quote {
+  margin: 0;
+  padding-left: 9px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.update-notes-box .md-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  background: rgba(10, 10, 12, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.update-notes-box .md-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+.update-notes-box .md-hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 2px 0;
+}
+
+.update-notes-box .md-link {
+  color: #7dd3fc;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .update-progress-wrap {

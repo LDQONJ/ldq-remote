@@ -68,6 +68,7 @@ import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
+import com.ldq.rdp.ui.components.ReleaseNotesMarkdown
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
@@ -900,11 +901,11 @@ fun SettingsScreen(
                   color = SurfaceElevated,
                   border = BorderStroke(1.dp, HairlineBorder),
                 ) {
-                  Text(
-                    text = updateInfo.notes,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(10.dp),
+                  ReleaseNotesMarkdown(
+                    markdown = updateInfo.notes,
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(10.dp),
                   )
                 }
               }
