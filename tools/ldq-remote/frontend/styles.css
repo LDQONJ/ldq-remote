@@ -279,6 +279,7 @@ html, body {
 .tag-warn { color: var(--warning); }
 .tag-danger { color: var(--danger); }
 .tag-controlled {
+  gap: 4px;
   color: #7dd3fc;
   background: rgba(56, 189, 248, 0.14);
   border-color: rgba(56, 189, 248, 0.38);
@@ -2475,12 +2476,12 @@ select.file-toolbar-select:focus {
   gap: 7px;
 }
 
-.controlled-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: #38bdf8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+.controlled-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #38bdf8;
+  flex-shrink: 0;
 }
 
 .controlled-title {
@@ -2558,6 +2559,12 @@ select.file-toolbar-select:focus {
   font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
+}
+
+.controlled-dev-badge.is-android {
+  background: rgba(61, 220, 132, 0.14);
+  border-color: rgba(61, 220, 132, 0.32);
+  color: #3ddc84;
 }
 
 .controlled-item-meta {

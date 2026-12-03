@@ -1888,7 +1888,7 @@ function formatControlledBadge(controllers, localFingerprint) {
   if (!Array.isArray(controllers) || controllers.length === 0) return "";
   const allSelf = Boolean(normalizeFpHex(localFingerprint)) &&
     controllers.every((c) => isControllerSelf(c, localFingerprint));
-  return allSelf ? "本机控中" : `被控 ${controllers.length}`;
+  return allSelf ? "本机远控中" : `${controllers.length}`;
 }
 
 function formatControllerProtocolLabel(proto) {
@@ -2019,8 +2019,8 @@ function renderControlledStatusPanel(profileId) {
     const left = document.createElement("div");
     left.className = "controlled-item-left";
 
-    const isPc = String(ctrl.deviceType || "").toLowerCase() === "pc";
-    if (isPc) {
+    const devKind = normalizeDeviceKind(ctrl.deviceType) || inferDeviceKindFromName(ctrl.deviceName);
+    if (devKind === "pc") {
       const osBadge = document.createElement("span");
       osBadge.className = "device-os-badge";
       osBadge.style.width = "24px";
@@ -2029,8 +2029,8 @@ function renderControlledStatusPanel(profileId) {
       left.appendChild(osBadge);
     } else {
       const badge = document.createElement("span");
-      badge.className = "controlled-dev-badge";
-      badge.textContent = String(ctrl.deviceType || "").toLowerCase() === "android" ? "A" : "端";
+      badge.className = "controlled-dev-badge is-android";
+      badge.innerHTML = androidOsSvgIcon(14);
       left.appendChild(badge);
     }
 
@@ -2297,6 +2297,14 @@ function windowsOsSvgIcon() {
   return `<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.5L7.4 1.6V7.5H1V2.5ZM8.5 1.45L15 0.5V7.5H8.5V1.45ZM1 8.5H7.4V14.4L1 13.5V8.5ZM8.5 8.5H15V15.5L8.5 14.55V8.5Z"/></svg>`;
 }
 
+function androidOsSvgIcon(size = 14) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M808.398269 218.955161c20.458525 11.691232 27.566623 37.753501 15.876521 58.213157l-65.330296 114.329713c119.461015 74.88989 203.198446 202.202702 217.966199 350.95283 2.492185 25.107214-17.227161 46.882472-42.457572 46.882472H85.333333c-25.230411 0-44.949757-21.775258-42.457571-46.882472 14.120124-142.220715 91.287453-264.84528 202.445704-340.790817l-71.137484-124.491726c-11.691232-20.459656-4.583135-46.521925 15.876521-58.213157 20.459656-11.691232 46.523055-4.583135 58.214287 15.876521l71.589581 125.281766c58.218808-25.812486 122.559011-40.113448 190.028856-40.113448 60.891832 0 119.233837 11.648283 172.825431 32.893457l67.465324-118.061775c11.691232-20.459656 37.754631-27.567753 58.214287-15.876521zM317.895488 554.666667c-23.563302 0-42.666667 19.102234-42.666667 42.666666s19.103364 42.666667 42.666667 42.666667c23.565563 0 42.666667-19.102234 42.666667-42.666667s-19.101104-42.666667-42.666667-42.666666z m384 0c-23.563302 0-42.666667 19.102234-42.666667 42.666666s19.103364 42.666667 42.666667 42.666667c23.565563 0 42.666667-19.102234 42.666667-42.666667s-19.101104-42.666667-42.666667-42.666666z"/></svg>`;
+}
+
+function controlledSvgIcon(size = 12) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/></svg>`;
+}
+
 function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers = {}) {
   const renderKey = JSON.stringify({
     profiles: profiles || [],
@@ -2400,7 +2408,14 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
       if (badgeText) {
         const ctrlTag = document.createElement("span");
         ctrlTag.className = "tag tag-controlled";
-        ctrlTag.textContent = badgeText;
+        const iconSpan = document.createElement("span");
+        iconSpan.style.display = "inline-flex";
+        iconSpan.style.alignItems = "center";
+        iconSpan.innerHTML = controlledSvgIcon(12);
+        const txtSpan = document.createElement("span");
+        txtSpan.textContent = badgeText;
+        ctrlTag.appendChild(iconSpan);
+        ctrlTag.appendChild(txtSpan);
         titleRow.appendChild(ctrlTag);
       }
     }

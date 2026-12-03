@@ -104,6 +104,7 @@ import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStatusSnapshot
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
+import com.ldq.rdp.ui.components.AndroidOsBadge
 import com.ldq.rdp.ui.components.DeviceWallpaperThumbnail
 import com.ldq.rdp.ui.components.MinimalChip
 import com.ldq.rdp.ui.components.MinimalGlyph
@@ -1495,7 +1496,11 @@ private fun ProfileCard(
             if (isLiveSession) {
               MinimalTag("连接中", textColor = StatusSuccess)
             } else if (controlledBadge.isNotEmpty()) {
-              MinimalTag(controlledBadge, textColor = Color(0xFF38BDF8))
+              MinimalTag(
+                text = controlledBadge,
+                textColor = Color(0xFF38BDF8),
+                leadingGlyph = MinimalGlyph.CONTROLLED,
+              )
             }
           }
           Text(
@@ -1964,7 +1969,11 @@ private fun DeviceDetailDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                   ) {
-                    StatusDot(color = Color(0xFF38BDF8))
+                    MinimalVectorIcon(
+                      glyph = MinimalGlyph.CONTROLLED,
+                      tint = Color(0xFF38BDF8),
+                      modifier = Modifier.size(16.dp),
+                    )
                     Text(
                       text = "被控中",
                       style = MaterialTheme.typography.titleSmall,
@@ -2032,25 +2041,10 @@ private fun DeviceDetailDialog(
                           verticalAlignment = Alignment.CenterVertically,
                           horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                          val isPc = ctrl.deviceType.equals("pc", ignoreCase = true)
-                          if (isPc) {
+                          if (isControllerPc(ctrl)) {
                             WindowsOsBadge(online = true, modifier = Modifier.size(24.dp))
                           } else {
-                            Surface(
-                              modifier = Modifier.size(24.dp),
-                              shape = RoundedCornerShape(6.dp),
-                              color = Color(0xFF1E3A5F),
-                              border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.35f)),
-                            ) {
-                              Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                  text = if (ctrl.deviceType.equals("android", ignoreCase = true)) "A" else "端",
-                                  style = MaterialTheme.typography.labelSmall,
-                                  fontWeight = FontWeight.Bold,
-                                  color = Color(0xFF7DD3FC),
-                                )
-                              }
-                            }
+                            AndroidOsBadge(modifier = Modifier.size(24.dp))
                           }
                           Column(
                             modifier = Modifier.weight(1f),

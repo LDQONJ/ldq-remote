@@ -61,9 +61,9 @@ class DeviceControlStatusHelperTest {
     )
 
     assertEquals("", formatDeviceControlledBadge(emptyList(), fullFp))
-    assertEquals("本机控中", formatDeviceControlledBadge(selfOnly, fullFp))
-    assertEquals("被控 2", formatDeviceControlledBadge(mixed, fullFp))
-    assertEquals("被控 1", formatDeviceControlledBadge(selfOnly, ""))
+    assertEquals("本机远控中", formatDeviceControlledBadge(selfOnly, fullFp))
+    assertEquals("2", formatDeviceControlledBadge(mixed, fullFp))
+    assertEquals("1", formatDeviceControlledBadge(selfOnly, ""))
 
     assertEquals("00:00:00", formatControllerElapsed(0L, 50_000L))
     assertEquals("00:00:00", formatControllerElapsed(60_000L, 50_000L))
@@ -77,5 +77,9 @@ class DeviceControlStatusHelperTest {
       "当前有 2 台设备（Phone、Galaxy Tab S8+）正在远控此电脑，继续进入将接管并断开对方连接。",
       formatTakeoverConfirmMessage(mixed),
     )
+
+    assertFalse(isControllerPc(RemoteControllerInfo(sessionId = "s1", clientFp = "11", deviceName = "Pixel", deviceType = "android")))
+    assertFalse(isControllerPc(RemoteControllerInfo(sessionId = "s2", clientFp = "22", deviceName = "Tab", deviceType = "tablet")))
+    assertTrue(isControllerPc(RemoteControllerInfo(sessionId = "s3", clientFp = "33", deviceName = "Office", deviceType = "pc")))
   }
 }

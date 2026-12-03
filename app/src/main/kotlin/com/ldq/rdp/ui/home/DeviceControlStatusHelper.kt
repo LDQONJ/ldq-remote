@@ -30,7 +30,7 @@ internal fun formatDeviceControlledBadge(
 ): String {
   if (controllers.isEmpty()) return ""
   val allSelf = localFingerprint.isNotBlank() && controllers.all { isControllerSelf(it, localFingerprint) }
-  return if (allSelf) "本机控中" else "被控 ${controllers.size}"
+  return if (allSelf) "本机远控中" else "${controllers.size}"
 }
 
 internal fun formatControllerElapsed(
@@ -49,6 +49,11 @@ internal fun formatControllerProtocolLabel(protocol: String): String = when (pro
   "rdp" -> "RDP"
   "stream" -> "串流"
   else -> "远程控制"
+}
+
+internal fun isControllerPc(ctrl: RemoteControllerInfo): Boolean {
+  val t = ctrl.deviceType.trim().lowercase(Locale.US)
+  return t == "pc" || t == "desktop" || t == "windows" || t == "laptop" || t == "computer" || t == "mac"
 }
 
 internal fun formatTakeoverConfirmMessage(externalControllers: List<RemoteControllerInfo>): String {

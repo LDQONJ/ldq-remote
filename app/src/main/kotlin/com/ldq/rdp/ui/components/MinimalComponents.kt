@@ -116,6 +116,7 @@ fun MinimalTag(
   text: String,
   modifier: Modifier = Modifier,
   textColor: Color = TextSecondary,
+  leadingGlyph: MinimalGlyph? = null,
 ) {
   Surface(
     modifier = modifier,
@@ -123,14 +124,26 @@ fun MinimalTag(
     color = SurfaceElevated,
     border = BorderStroke(0.5.dp, HairlineBorder),
   ) {
-    Text(
-      text = text,
+    Row(
       modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-      style = MaterialTheme.typography.labelSmall,
-      color = textColor,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis,
-    )
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      if (leadingGlyph != null) {
+        MinimalVectorIcon(
+          glyph = leadingGlyph,
+          tint = textColor,
+          modifier = Modifier.size(12.dp),
+        )
+      }
+      Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = textColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
   }
 }
 
@@ -555,6 +568,8 @@ enum class MinimalGlyph {
   NAV_NETWORK,
   NAV_FILES,
   NAV_MORE,
+  CONTROLLED,
+  OS_ANDROID,
 }
 
 @Composable
@@ -579,6 +594,8 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_NETWORK -> R.drawable.ic_nav_network
     MinimalGlyph.NAV_FILES -> R.drawable.ic_nav_files
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
+    MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
+    MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android
     MinimalGlyph.MONITOR,
     MinimalGlyph.CHEVRON_RIGHT,
     MinimalGlyph.CHEVRON_DOWN,
@@ -891,6 +908,25 @@ fun WindowsOsBadge(
       drawRect(color = fg, topLeft = Offset(0f, cellH + gap), size = Size(cellW, cellH))
       drawRect(color = fg, topLeft = Offset(cellW + gap, cellH + gap), size = Size(cellW, cellH))
     }
+  }
+}
+
+@Composable
+fun AndroidOsBadge(
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier
+      .size(24.dp)
+      .clip(RoundedCornerShape(6.dp))
+      .background(Color(0x243DDC84)),
+    contentAlignment = Alignment.Center,
+  ) {
+    MinimalVectorIcon(
+      glyph = MinimalGlyph.OS_ANDROID,
+      tint = Color(0xFF3DDC84),
+      modifier = Modifier.size(15.dp),
+    )
   }
 }
 
