@@ -173,8 +173,10 @@ jobs:
 
           CUSTOM_NOTES="$(printf '%s' "${INPUT_NOTES:-}" | node -e 'process.stdout.write(require("fs").readFileSync(0,"utf8").replace(/\r\n/g,"\n").trim())')"
           if [[ -z "$CUSTOM_NOTES" ]]; then
-            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
-              git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" >/dev/null 2>&1 || true
+            # actions/checkout fetches commit-only refs/tags/<tag> when fetch-tags is false, turning
+            # annotated tags into local commit pointers; force-fetch the actual tag ref when not a tag object.
+            if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" != "tag" ]]; then
+              git fetch --no-tags --depth=1 --force origin "+refs/tags/${TAG}:refs/tags/${TAG}" >/dev/null 2>&1 || true
             fi
             if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" == "tag" ]]; then
               CUSTOM_NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}" | node -e '
