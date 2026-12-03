@@ -193,3 +193,70 @@ func TestAppLocalFileOpsAndPipeRouting(t *testing.T) {
 		t.Fatalf("expected ErrFileTransferUnsupported, got %v", err)
 	}
 }
+
+func TestStandaloneFileTransferRouting(t *testing.T) {
+	dir := t.TempDir()
+	app := NewApp()
+	app.stateDirOverride = dir
+	app.pipeName = `\\.\pipe\ldq-nonexistent-file-test-pipe`
+
+	hub := tunnel.NewFileHub()
+	defer hub.Close()
+	app.standaloneFile = &standaloneFileSession{
+		profile: RemoteHostProfile{
+			ID:            "p-standalone",
+			Name:          "办公室电脑",
+			TransportMode: TransportP2PFirst,
+			TunnelRoom:    "office-pc",
+		},
+		fileHub: hub,
+	}
+
+	peers := app.GetFileTransferPeers()
+	if len(peers) != 1 || peers[0].PeerID != "file:p-standalone" || peers[0].Name != "办公室电脑" {
+		t.Fatalf("expected standalone file peer, got %+v", peers)
+	}
+
+	useCtrl, gotHub, effID, effName, err := app.resolveRemoteFileRoute("file:p-standalone")
+	if err != nil || !useCtrl || gotHub != hub || effID != "file:p-standalone" || effName != "办公室电脑" {
+		t.Fatalf("resolveRemoteFileRoute(file:p-standalone) = (%v,%v,%q,%q,%v)", useCtrl, gotHub, effID, effName, err)
+	}
+
+	// Connecting standalone file transfer when an activeClient already handles the profile reuses client:<id>.
+	ctrlHub := tunnel.NewFileHub()
+	defer ctrlHub.Close()
+	app.activeClient = &activeClientSession{
+		profile: RemoteHostProfile{
+			ID:            "p-active",
+			Name:          "主力工作站",
+			TransportMode: TransportP2PFirst,
+		},
+		fileHub: ctrlHub,
+	}
+	peerID, err := app.ConnectRemoteFileTransfer("p-active")
+	if err != nil || peerID != "client:p-active" {
+		t.Fatalf("expected reuse of active client peer, got peerID=%q err=%v", peerID, err)
+	}
+
+	// Direct TCP active session rejects standalone file transfer.
+	app.activeClient = &activeClientSession{
+		profile: RemoteHostProfile{
+			ID:            "p-tcp",
+			TransportMode: TransportDirectTCP,
+		},
+	}
+	if _, err := app.ConnectRemoteFileTransfer("p-tcp"); err == nil {
+		t.Fatalf("expected error for DirectTCP file transfer")
+	}
+
+	snap, err := app.DisconnectRemoteFileTransfer()
+	if err != nil {
+		t.Fatalf("DisconnectRemoteFileTransfer error: %v", err)
+	}
+	if snap.StandaloneFilePeer != nil {
+		t.Fatalf("expected standalone file peer cleared after disconnect, got %+v", snap.StandaloneFilePeer)
+	}
+	if _, _, _, _, err := app.resolveRemoteFileRoute("file:p-standalone"); err == nil {
+		t.Fatalf("expected resolved error after DisconnectRemoteFileTransfer")
+	}
+}

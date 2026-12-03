@@ -191,17 +191,18 @@ type RemoteClientSessionView struct {
 
 // RemoteClientSnapshot bundles local client identity, saved hosts, and live session state.
 type RemoteClientSnapshot struct {
-	LocalDeviceName  string                          `json:"localDeviceName"`
-	LocalFingerprint string                          `json:"localFingerprint"`
-	LocalShortFP     string                          `json:"localShortFingerprint"`
-	ProfilesPath     string                          `json:"profilesPath"`
+	LocalDeviceName     string                          `json:"localDeviceName"`
+	LocalFingerprint    string                          `json:"localFingerprint"`
+	LocalShortFP        string                          `json:"localShortFingerprint"`
+	ProfilesPath        string                          `json:"profilesPath"`
 	SuggestedServer     string                          `json:"suggestedServer,omitempty"`
 	RelayPool           []RelayPoolEntry                `json:"relayPool"`
 	DefaultPairRelayIDs []string                        `json:"defaultPairRelayIds"`
 	Profiles            []RemoteHostProfile             `json:"profiles"`
-	Session          RemoteClientSessionView         `json:"session"`
-	HostStatuses     map[string]RemoteHostLiveStatus `json:"hostStatuses"`
-	Wallpapers       map[string]string               `json:"wallpapers"`
+	Session             RemoteClientSessionView         `json:"session"`
+	StandaloneFilePeer  *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
+	HostStatuses        map[string]RemoteHostLiveStatus `json:"hostStatuses"`
+	Wallpapers          map[string]string               `json:"wallpapers"`
 }
 
 type activeClientSession struct {
@@ -839,6 +840,11 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
 	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
 	sessionView := a.buildSessionViewLocked()
+	var standalonePeer *tunnel.FilePeerSummary
+	if _, sp, ok := a.standaloneFilePeerLocked(); ok {
+		spCopy := sp
+		standalonePeer = &spCopy
+	}
 	a.clientMu.Unlock()
 
 	if loadErr != nil {
@@ -863,6 +869,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		DefaultPairRelayIDs: poolSt.DefaultPairIDs,
 		Profiles:            profiles,
 		Session:             sessionView,
+		StandaloneFilePeer:  standalonePeer,
 		HostStatuses:        statuses,
 		Wallpapers:          wallpapers,
 	}, nil
@@ -948,6 +955,9 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		liveActive = a.activeClient
 		liveSess = a.activeClient.sess
 	}
+	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == norm.ID {
+		a.standaloneFile.profile = norm
+	}
 	a.clientMu.Unlock()
 
 	if clearThumbForID != "" {
@@ -980,6 +990,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	}
 
 	var toClose *activeClientSession
+	var toCloseFile *standaloneFileSession
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
 	a.clientMu.Lock()
@@ -987,11 +998,18 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		toClose = a.activeClient
 		a.activeClient = nil
 	}
+	if a.standaloneFile != nil && a.standaloneFile.profile.ID == id {
+		toCloseFile = a.standaloneFile
+		a.standaloneFile = nil
+	}
 	profiles, err := loadRemoteProfilesFromPath(profilesPath)
 	if err != nil {
 		a.clientMu.Unlock()
 		if toClose != nil {
 			a.teardownClientSession(toClose, true)
+		}
+		if toCloseFile != nil {
+			a.teardownStandaloneFileSession(toCloseFile)
 		}
 		return RemoteClientSnapshot{}, err
 	}
@@ -1006,9 +1024,15 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		if toClose != nil {
 			a.teardownClientSession(toClose, true)
 		}
+		if toCloseFile != nil {
+			a.teardownStandaloneFileSession(toCloseFile)
+		}
 		return RemoteClientSnapshot{}, err
 	}
 	a.clientMu.Unlock()
+	if toCloseFile != nil {
+		a.teardownStandaloneFileSession(toCloseFile)
+	}
 
 	a.deleteHostWallpaperThumbnail(stateDir, id)
 	if toClose != nil {
@@ -1170,10 +1194,18 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	}
 	prevActive := a.activeClient
 	a.activeClient = nil
+	var prevStandaloneFile *standaloneFileSession
+	if a.standaloneFile != nil && a.standaloneFile.profile.ID == id {
+		prevStandaloneFile = a.standaloneFile
+		a.standaloneFile = nil
+	}
 	a.clientMu.Unlock()
 
 	if prevActive != nil {
 		a.teardownClientSession(prevActive, true)
+	}
+	if prevStandaloneFile != nil {
+		a.teardownStandaloneFileSession(prevStandaloneFile)
 	}
 
 	profile := normalizeRemoteProfile(*targetProfile)

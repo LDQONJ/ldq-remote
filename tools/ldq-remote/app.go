@@ -118,6 +118,7 @@ type App struct {
 	clientMu         sync.Mutex
 	relayPoolMu      sync.Mutex
 	activeClient     *activeClientSession
+	standaloneFile   *standaloneFileSession
 	stateDirOverride string
 	clientDialFn     func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
 	clientLaunchRdp  func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
@@ -137,6 +138,7 @@ type App struct {
 	updateState         AppUpdateStatus
 	updatePrefsLoaded   bool
 	updatePrefs         updatePreferences
+	lastGoodMirror      string
 	updateHTTPClient    *http.Client
 	updateManifestURL   string
 	freeP2PNodesURL     string
@@ -281,6 +283,7 @@ func (a *App) shutdown(_ context.Context) {
 		a.extendCascade = nil
 	}
 	_, _ = a.DisconnectRemoteClient()
+	_, _ = a.DisconnectRemoteFileTransfer()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil
@@ -341,6 +344,7 @@ func (a *App) QuitApp() {
 		a.extendCascade = nil
 	}
 	_, _ = a.DisconnectRemoteClient()
+	_, _ = a.DisconnectRemoteFileTransfer()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil

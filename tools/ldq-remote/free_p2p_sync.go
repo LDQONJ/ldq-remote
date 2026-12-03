@@ -3,12 +3,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -90,7 +87,7 @@ func isGitHubHostedURL(rawURL string) bool {
 		return false
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	return host == "github.com" || host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com"
+	return host == "github.com" || host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com")
 }
 
 func resolveFreeP2PNodesFetchURL(rawURL, mirrorPrefix string) string {
@@ -398,6 +395,7 @@ func (a *App) SyncFreeP2PNodes() (FreeP2PSyncResult, error) {
 	a.updateMu.Lock()
 	prefs := a.loadUpdatePrefsLocked()
 	mirrorPrefix := prefs.MirrorPrefix
+	preferredMirror := a.lastGoodMirror
 	currentVer := stripVersionPrefix(appVersion)
 	if currentVer == "" {
 		currentVer = "0.1.0"
@@ -405,40 +403,35 @@ func (a *App) SyncFreeP2PNodes() (FreeP2PSyncResult, error) {
 	a.updateMu.Unlock()
 
 	rawURL := a.effectiveFreeP2PNodesURL()
-	fetchURL := resolveFreeP2PNodesFetchURL(rawURL, mirrorPrefix)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
-	if err != nil {
-		return FreeP2PSyncResult{}, fmt.Errorf("构建免费 P2P 节点请求失败: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "ldq-remote/"+currentVer)
-
-	resp, err := a.getUpdateHTTPClient(15 * time.Second).Do(req)
-	if err != nil {
+	candidates := buildGitHubFetchCandidates(rawURL, mirrorPrefix, preferredMirror)
+	var enabledNodes []normalizedFreeP2PNode
+	var updatedAt string
+	_, usedCand, fetchErr := fetchWithGitHubMirrorFallback(
+		candidates,
+		a.updateHTTPClient,
+		15*time.Second,
+		"ldq-remote/"+currentVer,
+		maxFreeP2PManifestBytes,
+		func(body []byte) error {
+			parsedNodes, ts, parseErr := parseFreeP2PNodesManifest(body)
+			if parseErr != nil {
+				return parseErr
+			}
+			enabledNodes = parsedNodes
+			updatedAt = ts
+			return nil
+		},
+	)
+	if fetchErr != nil {
 		if isPlaceholderHostError(rawURL) {
 			return FreeP2PSyncResult{}, errors.New("免费 P2P 节点清单地址尚未配置（当前为占位地址 example.com）")
 		}
-		return FreeP2PSyncResult{}, fmt.Errorf("拉取免费 P2P 节点清单失败: %w", err)
+		return FreeP2PSyncResult{}, fmt.Errorf("拉取免费 P2P 节点清单失败: %w", fetchErr)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		if isPlaceholderHostError(rawURL) {
-			return FreeP2PSyncResult{}, fmt.Errorf("免费 P2P 节点清单地址尚未配置（HTTP %d）", resp.StatusCode)
-		}
-		return FreeP2PSyncResult{}, fmt.Errorf("获取免费 P2P 节点清单失败 (HTTP %d)", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFreeP2PManifestBytes))
-	if err != nil {
-		return FreeP2PSyncResult{}, fmt.Errorf("读取免费 P2P 节点清单失败: %w", err)
-	}
-	enabledNodes, updatedAt, err := parseFreeP2PNodesManifest(body)
-	if err != nil {
-		return FreeP2PSyncResult{}, err
+	if usedCand.MirrorPrefix != "" {
+		a.updateMu.Lock()
+		a.lastGoodMirror = usedCand.MirrorPrefix
+		a.updateMu.Unlock()
 	}
 
 	poolPath := a.relayPoolFilePath()

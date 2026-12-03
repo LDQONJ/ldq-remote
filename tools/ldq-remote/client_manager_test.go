@@ -948,6 +948,27 @@ func TestDesktopProbeRemoteHostsAndWallpaperCache(t *testing.T) {
 	if _, stillCached := afterDelSnap.HostStatuses["online-1"]; stillCached {
 		t.Fatalf("expected deleted online-1 removed from persisted HostStatuses cache")
 	}
+
+	// Single-host probe updates only the requested profile immediately (bypassing 400ms debounce)
+	// and preserves remaining cached statuses.
+	app.hostProbeFn = func(ctx context.Context, targets []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+		if len(targets) != 1 || targets[0].ProfileID != "offline-2" {
+			t.Fatalf("expected single target offline-2, got %+v", targets)
+		}
+		return []tunnel.HostProbeResult{
+			{ProfileID: "offline-2", Online: true, LatencyMs: 28},
+		}
+	}
+	singleSnap, singleErr := app.ProbeRemoteHost("offline-2")
+	if singleErr != nil {
+		t.Fatalf("ProbeRemoteHost(offline-2): %v", singleErr)
+	}
+	if !singleSnap.HostStatuses["offline-2"].Online || singleSnap.HostStatuses["offline-2"].LatencyMs != 28 {
+		t.Fatalf("expected offline-2 flipped online with 28ms, got %+v", singleSnap.HostStatuses["offline-2"])
+	}
+	if !singleSnap.HostStatuses["direct-paired-3"].Online {
+		t.Fatalf("expected direct-paired-3 status preserved, got %+v", singleSnap.HostStatuses["direct-paired-3"])
+	}
 }
 
 func TestDPAPIProfileEncryptionAndPlaintextMigration(t *testing.T) {

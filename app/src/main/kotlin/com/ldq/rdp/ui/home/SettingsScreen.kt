@@ -253,6 +253,7 @@ fun SettingsScreen(
   var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
   var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
   var mirrorIsError by remember { mutableStateOf(false) }
+  var showCustomMirror by remember { mutableStateOf(false) }
   var showAccessibilityGuide by remember { mutableStateOf(false) }
 
   LaunchedEffect(accessibilityEnabled) {
@@ -909,13 +910,13 @@ fun SettingsScreen(
               }
             } else if (updateInfo != null) {
               Text(
-                text = "当前已是最新稳定版（基于 GitHub Release 清单）",
+                text = "当前已是最新版本",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
               )
             } else {
               Text(
-                text = "基于 GitHub Release 清单检查 Android 端独立更新",
+                text = "已内置公共加速线路并自动切换，点击即可检查更新",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
               )
@@ -1014,6 +1015,18 @@ fun SettingsScreen(
 
               Spacer(modifier = Modifier.weight(1f))
               TextButton(
+                onClick = { showCustomMirror = !showCustomMirror },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+              ) {
+                Text(
+                  text = if (updateMirrorPrefix.isNotBlank()) "自定义源·已启用" else "自定义源",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = TextMuted,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+              TextButton(
                 onClick = {
                   val url = updateInfo?.releasePageUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_RELEASE_REPO_URL
                   runCatching {
@@ -1032,55 +1045,84 @@ fun SettingsScreen(
               }
             }
 
-            HorizontalDivider(color = HairlineBorder)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                OutlinedTextField(
-                  value = mirrorDraft,
-                  onValueChange = {
-                    mirrorDraft = it
-                    mirrorStatusMsg = null
-                  },
-                  label = { Text("GitHub 加速镜像前缀（可选）") },
-                  placeholder = { Text("留空直连；如 https://ghfast.top/") },
-                  singleLine = true,
-                  colors = textFieldColors,
-                  modifier = Modifier.weight(1f),
+            AnimatedVisibility(
+              visible = showCustomMirror,
+              enter = expandVertically() + fadeIn(),
+              exit = shrinkVertically() + fadeOut(),
+            ) {
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HorizontalDivider(color = HairlineBorder)
+                Text(
+                  text = "默认自动轮询多条免费加速源并回退直连，普通用户无需设置；仅在特殊网络环境下可填写自定义加速前缀。",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextMuted,
                 )
-                OutlinedButton(
-                  onClick = {
-                    onSaveUpdateMirror(mirrorDraft).onSuccess { saved ->
-                      mirrorDraft = saved
-                      mirrorIsError = false
-                      mirrorStatusMsg = if (saved.isBlank()) "已切换为直连 GitHub" else "已保存镜像：$saved"
-                    }.onFailure { err ->
-                      mirrorIsError = true
-                      mirrorStatusMsg = err.message ?: "镜像格式无效"
-                    }
-                  },
-                  shape = RoundedCornerShape(9.dp),
-                  border = BorderStroke(1.dp, BorderStrong),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
                 ) {
+                  OutlinedTextField(
+                    value = mirrorDraft,
+                    onValueChange = {
+                      mirrorDraft = it
+                      mirrorStatusMsg = null
+                    },
+                    label = { Text("自定义加速前缀（可选）") },
+                    placeholder = { Text("留空自动选择；如 https://ghfast.top/") },
+                    singleLine = true,
+                    colors = textFieldColors,
+                    modifier = Modifier.weight(1f),
+                  )
+                  OutlinedButton(
+                    onClick = {
+                      onSaveUpdateMirror(mirrorDraft).onSuccess { saved ->
+                        mirrorDraft = saved
+                        mirrorIsError = false
+                        mirrorStatusMsg = if (saved.isBlank()) "已恢复自动选择内置加速源" else "已优先使用：$saved"
+                      }.onFailure { err ->
+                        mirrorIsError = true
+                        mirrorStatusMsg = err.message ?: "加速源格式无效"
+                      }
+                    },
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, BorderStrong),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                  ) {
+                    Text(
+                      text = "应用",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = TextPrimary,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                }
+                if (updateMirrorPrefix.isNotBlank()) {
+                  TextButton(
+                    onClick = {
+                      onSaveUpdateMirror("").onSuccess {
+                        mirrorDraft = ""
+                        mirrorIsError = false
+                        mirrorStatusMsg = "已恢复自动选择内置加速源"
+                      }
+                    },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                  ) {
+                    Text(
+                      text = "清除自定义并恢复自动切换",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = TextSecondary,
+                    )
+                  }
+                }
+                if (!mirrorStatusMsg.isNullOrBlank()) {
                   Text(
-                    text = "应用",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    softWrap = false,
+                    text = mirrorStatusMsg.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (mirrorIsError) StatusDanger else StatusSuccess,
                   )
                 }
-              }
-              if (!mirrorStatusMsg.isNullOrBlank()) {
-                Text(
-                  text = mirrorStatusMsg.orEmpty(),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (mirrorIsError) StatusDanger else StatusSuccess,
-                )
               }
             }
           }

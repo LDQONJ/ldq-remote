@@ -51,7 +51,7 @@ data class FreeP2PSyncOutcome(
 
 fun isGitHubHostedUrl(rawUrl: String): Boolean {
   val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
-  return host == "github.com" || host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com"
+  return host == "github.com" || host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com" || host.endsWith(".githubusercontent.com")
 }
 
 fun resolveFreeP2PNodesFetchUrl(rawUrl: String, mirrorPrefix: String): String {
@@ -299,33 +299,23 @@ suspend fun fetchFreeP2PNodesManifest(
 ): Result<FreeP2PNodesManifest> = withContext(Dispatchers.IO) {
   runCatching {
     val raw = manifestUrl.trim().ifBlank { DEFAULT_FREE_P2P_NODES_URL }
-    val fetchUrl = resolveFreeP2PNodesFetchUrl(raw, mirrorPrefix)
-    val conn = (URL(fetchUrl).openConnection() as HttpURLConnection).apply {
-      connectTimeout = 15_000
-      readTimeout = 15_000
-      requestMethod = "GET"
-      setRequestProperty("Accept", "application/json")
-      setRequestProperty("User-Agent", "ldq-remote-android/${BuildConfig.VERSION_NAME}")
-    }
-    try {
-      val code = try {
-        conn.responseCode
-      } catch (t: Throwable) {
-        if (isPlaceholderFreeP2PHost(raw)) {
-          error("免费 P2P 节点清单地址尚未配置（当前为占位地址 example.com）")
-        }
-        throw t
+    val candidates = buildGitHubFetchCandidates(raw, mirrorPrefix, AppUpdateRepository.lastGoodMirror)
+    val (parsed, usedCand) = try {
+      fetchWithGitHubMirrorFallback(
+        candidates = candidates,
+        userAgent = "ldq-remote-android/${BuildConfig.VERSION_NAME}",
+      ) { body ->
+        parseFreeP2PNodesManifest(body)
       }
-      if (code !in 200..299) {
-        if (isPlaceholderFreeP2PHost(raw)) {
-          error("免费 P2P 节点清单地址尚未配置（HTTP $code）")
-        }
-        error("获取免费 P2P 节点清单失败 (HTTP $code)")
+    } catch (t: Throwable) {
+      if (isPlaceholderFreeP2PHost(raw)) {
+        error("免费 P2P 节点清单地址尚未配置（当前为占位地址 example.com）")
       }
-      val body = conn.inputStream.bufferedReader().use { it.readText() }
-      parseFreeP2PNodesManifest(body)
-    } finally {
-      conn.disconnect()
+      throw t
     }
+    if (usedCand.mirrorPrefix.isNotBlank()) {
+      AppUpdateRepository.lastGoodMirror = usedCand.mirrorPrefix
+    }
+    parsed
   }
 }

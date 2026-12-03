@@ -182,7 +182,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   }
   var wallpapers by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
   var wallpaperErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-  var probingHosts by remember { mutableStateOf(false) }
+  var activeProbeCount by remember { mutableIntStateOf(0) }
+  val probingHosts = activeProbeCount > 0
+  var probingProfileCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
   var manualRefreshing by remember { mutableStateOf(false) }
   val wallpaperAttemptAt = remember { ConcurrentHashMap<String, Long>() }
   val wallpaperAttemptHash = remember { ConcurrentHashMap<String, String>() }
@@ -253,19 +255,31 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       return
     }
     if (probingHosts && !forceImmediate && !userPullRefresh) return
+    val targetIds = targetProfiles.map { it.id }.distinct()
     coroutineScope.launch {
       if (userPullRefresh) manualRefreshing = true
-      probingHosts = true
+      activeProbeCount += 1
+      probingProfileCounts = buildMap {
+        putAll(probingProfileCounts)
+        targetIds.forEach { id -> put(id, (this[id] ?: 0) + 1) }
+      }
       val snapshotMap = try {
         withContext(Dispatchers.IO) {
           TunnelClientManager().probeHosts(targetProfiles, tunnelIdentityDir).getOrElse { emptyMap() }
         }
       } finally {
-        probingHosts = false
-        if (userPullRefresh) manualRefreshing = false
+        probingProfileCounts = buildMap {
+          putAll(probingProfileCounts)
+          targetIds.forEach { id ->
+            val next = (this[id] ?: 1) - 1
+            if (next <= 0) remove(id) else put(id, next)
+          }
+        }
+        activeProbeCount = (activeProbeCount - 1).coerceAtLeast(0)
+        if (userPullRefresh && activeProbeCount == 0) manualRefreshing = false
       }
       if (snapshotMap.isNotEmpty()) {
-        val validIds = targetProfiles.map { it.id }.toSet()
+        val validIds = profiles.map { it.id }.toSet()
         val nextStatuses = (hostStatuses + snapshotMap).filterKeys { it in validIds }
         hostStatuses = nextStatuses
         withContext(Dispatchers.IO) {
@@ -821,6 +835,14 @@ fun HomeScreen(modifier: Modifier = Modifier) {
               }
             }
           } else {
+            val openDeviceDetail: (ConnectionProfile) -> Unit = { selected ->
+              editingDetailSection = null
+              kickFeedbackMessage = null
+              kickFeedbackIsError = false
+              detailProfile = selected
+              triggerProbeAndWallpaperSync(listOf(selected), forceImmediate = true)
+            }
+
             if (onlineOrPending.isNotEmpty()) {
               val onlineCount = onlineOrPending.count { p ->
                 (hasActiveSession && activeSessionProfile?.id == p.id) || (hostStatuses[p.id]?.online == true)
@@ -834,6 +856,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
                 )
               }
+
               items(onlineOrPending, key = { it.id }) { profile ->
                 val isLive = hasActiveSession && activeSessionProfile?.id == profile.id
                 ProfileCard(
@@ -843,12 +866,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
-                  onOpenDetail = {
-                    editingDetailSection = null
-                    kickFeedbackMessage = null
-                    kickFeedbackIsError = false
-                    detailProfile = profile
-                  },
+                  onOpenDetail = { openDeviceDetail(profile) },
                 )
               }
             }
@@ -871,12 +889,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
-                  onOpenDetail = {
-                    editingDetailSection = null
-                    kickFeedbackMessage = null
-                    kickFeedbackIsError = false
-                    detailProfile = profile
-                  },
+                  onOpenDetail = { openDeviceDetail(profile) },
                 )
               }
             }
@@ -927,6 +940,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     DeviceDetailDialog(
       profile = currentDetail,
       isLiveSession = isLive,
+      isProbing = (probingProfileCounts[currentDetail.id] ?: 0) > 0,
       probeStatus = currentStatus,
       localFingerprint = localFingerprint,
       kickingSessionId = kickingSessionId,
@@ -1756,6 +1770,7 @@ private fun StandaloneFileTransferRoute(
 private fun DeviceDetailDialog(
   profile: ConnectionProfile,
   isLiveSession: Boolean,
+  isProbing: Boolean,
   probeStatus: HostProbeStatus?,
   localFingerprint: String,
   kickingSessionId: String?,
@@ -1773,6 +1788,8 @@ private fun DeviceDetailDialog(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val heroConnectEnabled = isLiveSession || isOnline
+  val isProbingNow = isProbing && !isLiveSession
   val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
   val hasManualTunnel = profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isNotBlank()
   val statusLabel = formatDeviceDetailStatusLabel(
@@ -1792,11 +1809,13 @@ private fun DeviceDetailDialog(
   )
   val statusColor = when {
     isOnline -> StatusSuccess
+    isProbingNow -> StatusWarning
     isOffline -> TextMuted
     isPaired -> StatusSuccess
     hasManualTunnel || profile.transportMode == TransportMode.DIRECT_TCP -> StatusWarning
     else -> TextMuted
   }
+  val displayStatusLabel = if (!isOnline && !isLiveSession && isProbingNow) "检测中…" else statusLabel
   var confirmDelete by remember { mutableStateOf(false) }
 
   val cardRadius = 18.dp
@@ -1824,7 +1843,7 @@ private fun DeviceDetailDialog(
             .aspectRatio(16f / 9f)
             .heightIn(min = 144.dp, max = 200.dp)
             .clip(heroShape)
-            .clickable(onClick = onConnect),
+            .clickable(enabled = heroConnectEnabled, onClick = onConnect),
         ) {
           DeviceWallpaperThumbnail(
             bitmap = wallpaperBitmap,
@@ -1895,7 +1914,7 @@ private fun DeviceDetailDialog(
               )
             }
             ThumbnailStatusPill(
-              text = statusLabel,
+              text = displayStatusLabel,
               dotColor = statusColor,
               textColor = Color(0xFFF4F4F5),
               containerColor = Color(0xB8090B0F),
@@ -1914,8 +1933,14 @@ private fun DeviceDetailDialog(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
+            val heroActionLabel = when {
+              isLiveSession -> "回到远程桌面"
+              isOnline -> "进入桌面"
+              isProbingNow -> "正在检测…"
+              else -> "设备离线"
+            }
             Text(
-              text = if (isLiveSession) "回到远程桌面" else "进入桌面",
+              text = heroActionLabel,
               style = MaterialTheme.typography.titleSmall.copy(
                 shadow = Shadow(
                   color = Color.Black.copy(alpha = 0.6f),
@@ -1923,14 +1948,16 @@ private fun DeviceDetailDialog(
                   blurRadius = 4f,
                 ),
               ),
-              fontWeight = FontWeight.SemiBold,
-              color = Color.White,
+              fontWeight = if (heroConnectEnabled) FontWeight.SemiBold else FontWeight.Medium,
+              color = if (heroConnectEnabled) Color.White else Color.White.copy(alpha = 0.62f),
             )
-            MinimalVectorIcon(
-              glyph = MinimalGlyph.CHEVRON_RIGHT,
-              tint = Color.White,
-              modifier = Modifier.size(16.dp),
-            )
+            if (heroConnectEnabled) {
+              MinimalVectorIcon(
+                glyph = MinimalGlyph.CHEVRON_RIGHT,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp),
+              )
+            }
           }
         }
 
@@ -2168,10 +2195,11 @@ private fun DeviceDetailDialog(
           ) {
             tileSpecs.forEach { spec ->
               val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
+              val fileTileEnabled = heroConnectEnabled && canOpenStandaloneFileTransfer(profile)
               PanelQuickTile(
                 label = spec.label,
                 glyph = spec.glyph,
-                enabled = !isFileTile || canOpenStandaloneFileTransfer(profile),
+                enabled = !isFileTile || fileTileEnabled,
                 onClick = {
                   if (isFileTile) {
                     onOpenFileTransfer()

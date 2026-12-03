@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,5 +204,121 @@ func TestExtractPortableZipRejectsTraversal(t *testing.T) {
 	}
 	if err := extractPortableZip(zipPath, filepath.Join(t.TempDir(), "out")); err == nil {
 		t.Fatalf("expected path traversal rejection")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestBuiltInGitHubMirrorAutoFallback(t *testing.T) {
+	origVer := appVersion
+	appVersion = "v0.1.0"
+	defer func() { appVersion = origVer }()
+
+	rawTarget := "https://github.com/LDQONJ/ldq-remote/releases/download/latest-manifest/update-manifest.json"
+	cands := buildGitHubFetchCandidates(rawTarget, "", "")
+	if len(cands) != len(builtInGitHubMirrors)+1 {
+		t.Fatalf("expected %d candidates, got %d (%+v)", len(builtInGitHubMirrors)+1, len(cands), cands)
+	}
+	if cands[len(cands)-1].URL != rawTarget || cands[len(cands)-1].MirrorPrefix != "" {
+		t.Fatalf("expected direct GitHub URL as final fallback, got %+v", cands[len(cands)-1])
+	}
+	if nonGH := buildGitHubFetchCandidates("https://cdn.example.net/manifest.json", "", ""); len(nonGH) != 1 || nonGH[0].URL != "https://cdn.example.net/manifest.json" {
+		t.Fatalf("expected non-GitHub URL to bypass built-in mirrors, got %+v", nonGH)
+	}
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	zf, err := zw.Create("ldq-remote.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = zf.Write([]byte("valid-mirror-payload"))
+	_ = zw.Close()
+	validZip := zipBuf.Bytes()
+	validSum := sha256.Sum256(validZip)
+	validSHA := hex.EncodeToString(validSum[:])
+
+	manifestBytes, _ := json.Marshal(UpdateManifest{
+		SchemaVersion: 1,
+		Repository:    "LDQONJ/ldq-remote",
+		Windows: map[string]WindowsManifestTarget{
+			stdruntime.GOARCH: {
+				Version: "0.3.0",
+				Tag:     "windows-v0.3.0",
+				Portable: &UpdateAsset{
+					Name:   "ldq-remote-portable.zip",
+					URL:    "https://github.com/LDQONJ/ldq-remote/releases/download/windows-v0.3.0/ldq-remote-portable.zip",
+					SHA256: validSHA,
+					Size:   int64(len(validZip)),
+				},
+			},
+		},
+	})
+
+	var triedManifest []string
+	var triedPackage []string
+	app := &App{
+		pipeName:          `\\.\pipe\ldq-update-fallback-nonexistent`,
+		stateDirOverride:  t.TempDir(),
+		updateManifestURL: rawTarget,
+		updateExecPortable: func(stagingDir, appDir string) error {
+			return nil
+		},
+		updateHTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				u := req.URL.String()
+				makeResp := func(status int, body []byte) *http.Response {
+					return &http.Response{
+						StatusCode:    status,
+						Body:          io.NopCloser(bytes.NewReader(body)),
+						ContentLength: int64(len(body)),
+						Header:        make(http.Header),
+					}
+				}
+				if strings.Contains(u, "update-manifest.json") {
+					triedManifest = append(triedManifest, req.URL.Host)
+					switch req.URL.Host {
+					case "gh-proxy.com":
+						return makeResp(http.StatusBadGateway, []byte("bad gateway")), nil
+					case "ghfast.top":
+						return makeResp(http.StatusOK, []byte("<html>not json</html>")), nil
+					case "githubproxy.cc":
+						return makeResp(http.StatusOK, manifestBytes), nil
+					}
+				} else if strings.Contains(u, "ldq-remote-portable.zip") {
+					triedPackage = append(triedPackage, req.URL.Host)
+					// First try should reuse githubproxy.cc; force a SHA mismatch there to ensure package failover too!
+					if req.URL.Host == "githubproxy.cc" {
+						return makeResp(http.StatusOK, []byte("corrupted-zip-data")), nil
+					}
+					if req.URL.Host == "ghfast.top" {
+						return makeResp(http.StatusOK, validZip), nil
+					}
+				}
+				return makeResp(http.StatusServiceUnavailable, []byte("unavailable")), nil
+			}),
+		},
+	}
+
+	st, err := app.CheckAppUpdate(true)
+	if err != nil {
+		t.Fatalf("CheckAppUpdate expected fallback success, got %v", err)
+	}
+	if !st.HasUpdate || st.LatestVersion != "0.3.0" {
+		t.Fatalf("unexpected manifest state after mirror fallback: %+v", st)
+	}
+	if len(triedManifest) != 3 || app.lastGoodMirror != "https://githubproxy.cc/" {
+		t.Fatalf("expected 3 manifest attempts ending on githubproxy.cc, got tried=%v lastGood=%q", triedManifest, app.lastGoodMirror)
+	}
+
+	if _, err := app.InstallAppUpdate(); err != nil {
+		t.Fatalf("InstallAppUpdate expected package failover on SHA mismatch to succeed, got %v (tried=%v)", err, triedPackage)
+	}
+	if app.lastGoodMirror != "https://ghfast.top/" {
+		t.Fatalf("expected lastGoodMirror updated to ghfast.top after package fallback, got %q", app.lastGoodMirror)
 	}
 }

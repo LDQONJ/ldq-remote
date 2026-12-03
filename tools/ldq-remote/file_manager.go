@@ -6,53 +6,259 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
+	"github.com/quic-go/quic-go"
 )
 
 const remoteFilePipeTimeout = 15 * time.Second
 
-func (a *App) activeControllingFilePeer() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
-	if a == nil {
-		return nil, tunnel.FilePeerSummary{}, false
-	}
-	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil || active.closed || active.fileHub == nil || active.profile.TransportMode == TransportDirectTCP {
-		a.clientMu.Unlock()
-		return nil, tunnel.FilePeerSummary{}, false
-	}
-	hub := active.fileHub
-	pid := "client:" + active.profile.ID
-	name := strings.TrimSpace(active.profile.Name)
+type standaloneFileSession struct {
+	profile      RemoteHostProfile
+	sess         *tunnel.ClientSession
+	tunnelCtx    context.Context
+	tunnelCancel context.CancelFunc
+	fileHub      *tunnel.FileHub
+	closed       bool
+}
+
+func formatClientFilePeerSummary(peerID string, profile RemoteHostProfile, hub *tunnel.FileHub) tunnel.FilePeerSummary {
+	name := strings.TrimSpace(profile.Name)
 	if name == "" {
-		name = active.profile.TunnelRoom
+		name = profile.TunnelRoom
 	}
 	if name == "" {
 		name = "被控电脑"
 	}
-	fp := active.profile.PeerCertFingerprint
-	a.clientMu.Unlock()
-
-	return hub, tunnel.FilePeerSummary{
-		PeerID:           pid,
+	fp := profile.PeerCertFingerprint
+	return tunnel.FilePeerSummary{
+		PeerID:           peerID,
 		Mode:             "controlling",
 		Name:             name,
 		Fingerprint:      fp,
 		ShortFingerprint: tunnel.ShortFingerprint(fp),
 		DeviceType:       "pc",
 		Unsupported:      hub.IsUnsupported(),
-	}, true
+	}
 }
 
-// GetFileTransferPeers lists all active remote-control peers (either controlled by this PC or controlling this PC).
+func (a *App) activeControllingFilePeer() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
+	if a == nil {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	active := a.activeClient
+	if active == nil || active.closed || active.fileHub == nil || active.profile.TransportMode == TransportDirectTCP {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	return active.fileHub, formatClientFilePeerSummary("client:"+active.profile.ID, active.profile, active.fileHub), true
+}
+
+func (a *App) standaloneFilePeerLocked() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
+	if a == nil {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	sf := a.standaloneFile
+	if sf == nil || sf.closed || sf.fileHub == nil || sf.profile.TransportMode == TransportDirectTCP {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	if sf.sess != nil && !sf.sess.Status().Connected {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	return sf.fileHub, formatClientFilePeerSummary("file:"+sf.profile.ID, sf.profile, sf.fileHub), true
+}
+
+func (a *App) standaloneFilePeer() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
+	if a == nil {
+		return nil, tunnel.FilePeerSummary{}, false
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	return a.standaloneFilePeerLocked()
+}
+
+func (a *App) teardownStandaloneFileSession(sf *standaloneFileSession) {
+	if sf == nil {
+		return
+	}
+	a.clientMu.Lock()
+	if sf.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	sf.closed = true
+	fileHub := sf.fileHub
+	sf.fileHub = nil
+	tunCancel := sf.tunnelCancel
+	sess := sf.sess
+	a.clientMu.Unlock()
+
+	if fileHub != nil {
+		fileHub.Close()
+	}
+	if tunCancel != nil {
+		tunCancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+}
+
+func (a *App) quicConnForFileHub(hub *tunnel.FileHub) *quic.Conn {
+	if a == nil || hub == nil {
+		return nil
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.fileHub == hub && a.activeClient.sess != nil {
+		return a.activeClient.sess.QUICConn()
+	}
+	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.fileHub == hub && a.standaloneFile.sess != nil {
+		return a.standaloneFile.sess.QUICConn()
+	}
+	return nil
+}
+
+// ConnectRemoteFileTransfer ensures a P2P/Relay file-transfer tunnel to profile id is ready without opening the remote desktop viewer.
+func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("请选择要连接文件传输的远端电脑")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	a.clientMu.Lock()
+	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.profile.ID == id {
+		if a.activeClient.profile.TransportMode == TransportDirectTCP || a.activeClient.fileHub == nil {
+			a.clientMu.Unlock()
+			return "", errors.New("IP 直连模式不支持文件传输，请改用 P2P/中继隧道模式")
+		}
+		a.clientMu.Unlock()
+		return "client:" + id, nil
+	}
+	if _, sp, ok := a.standaloneFilePeerLocked(); ok && a.standaloneFile.profile.ID == id {
+		a.clientMu.Unlock()
+		return sp.PeerID, nil
+	}
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return "", err
+	}
+	var targetProfile *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			cp := profiles[i]
+			targetProfile = &cp
+			break
+		}
+	}
+	if targetProfile == nil {
+		a.clientMu.Unlock()
+		return "", errors.New("未找到指定的远端设备配置")
+	}
+	prevStandalone := a.standaloneFile
+	a.standaloneFile = nil
+	dialFn := a.clientDialFn
+	if dialFn == nil {
+		dialFn = defaultStartTunnelClient
+	}
+	a.clientMu.Unlock()
+
+	if prevStandalone != nil {
+		a.teardownStandaloneFileSession(prevStandalone)
+	}
+
+	profile := normalizeRemoteProfile(*targetProfile)
+	if profile.TransportMode == TransportDirectTCP {
+		return "", errors.New("IP 直连模式不支持独立文件传输，请切换至 P2P 或中继模式")
+	}
+	if profile.TunnelServer == "" || profile.TunnelToken == "" {
+		return "", errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+	}
+
+	fileHub := tunnel.NewFileHub()
+	tCtx, tunnelCancel := context.WithCancel(context.Background())
+	dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
+	dialCfg.FileHub = fileHub
+	dialCfg.DeferFileHubAttach = true
+
+	started, dialErr := dialFn(tCtx, dialCfg)
+	if dialErr != nil {
+		tunnelCancel()
+		fileHub.Close()
+		return "", dialErr
+	}
+
+	st := started.Status()
+	if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
+		profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+		a.persistUpdatedRemoteProfile(profilesPath, profile)
+	}
+
+	displayName := strings.TrimSpace(profile.Name)
+	if displayName == "" {
+		displayName = profile.TunnelRoom
+	}
+	if displayName == "" {
+		displayName = "被控电脑"
+	}
+	fileHub.AttachConn(started.QUICConn(), "file:"+profile.ID, displayName)
+
+	sf := &standaloneFileSession{
+		profile:      profile,
+		sess:         started,
+		tunnelCtx:    tCtx,
+		tunnelCancel: tunnelCancel,
+		fileHub:      fileHub,
+	}
+
+	var replaced *standaloneFileSession
+	a.clientMu.Lock()
+	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.profile.ID == id &&
+		a.activeClient.fileHub != nil && a.activeClient.profile.TransportMode != TransportDirectTCP {
+		a.clientMu.Unlock()
+		a.teardownStandaloneFileSession(sf)
+		return "client:" + id, nil
+	}
+	replaced = a.standaloneFile
+	a.standaloneFile = sf
+	a.clientMu.Unlock()
+
+	if replaced != nil {
+		a.teardownStandaloneFileSession(replaced)
+	}
+	return "file:" + profile.ID, nil
+}
+
+// DisconnectRemoteFileTransfer closes any standalone file-transfer tunnel without touching the remote desktop viewer.
+func (a *App) DisconnectRemoteFileTransfer() (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	sf := a.standaloneFile
+	a.standaloneFile = nil
+	a.clientMu.Unlock()
+
+	if sf != nil {
+		a.teardownStandaloneFileSession(sf)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+// GetFileTransferPeers lists all active file-transfer peers (remote desktop, standalone file tunnel, or controlled host peers).
 func (a *App) GetFileTransferPeers() []tunnel.FilePeerSummary {
 	var peers []tunnel.FilePeerSummary
 	if _, ctrlPeer, ok := a.activeControllingFilePeer(); ok {
 		peers = append(peers, ctrlPeer)
+	}
+	if _, sfPeer, ok := a.standaloneFilePeer(); ok {
+		peers = append(peers, sfPeer)
 	}
 	if resp, err := a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFilePeers}, 700*time.Millisecond); err == nil && resp.OK && resp.FileResp != nil {
 		peers = append(peers, resp.FileResp.Peers...)
@@ -83,10 +289,28 @@ func (a *App) DeleteLocalFiles(paths []string) (int, error) {
 func (a *App) resolveRemoteFileRoute(peerID string) (useController bool, hub *tunnel.FileHub, effPeerID string, effPeerName string, err error) {
 	cleanID := strings.TrimSpace(peerID)
 	cHub, cPeer, hasCtrl := a.activeControllingFilePeer()
+	sHub, sPeer, hasStandalone := a.standaloneFilePeer()
+
+	if strings.HasPrefix(cleanID, "file:") {
+		if hasStandalone && cleanID == sPeer.PeerID {
+			return true, sHub, sPeer.PeerID, sPeer.Name, nil
+		}
+		targetProfID := strings.TrimPrefix(cleanID, "file:")
+		if hasCtrl && strings.TrimPrefix(cPeer.PeerID, "client:") == targetProfID {
+			return true, cHub, cPeer.PeerID, cPeer.Name, nil
+		}
+		return false, nil, "", "", errors.New("该文件传输连接已断开")
+	}
 
 	if cleanID == "" || strings.HasPrefix(cleanID, "client:") {
 		if hasCtrl && (cleanID == "" || cleanID == cPeer.PeerID) {
 			return true, cHub, cPeer.PeerID, cPeer.Name, nil
+		}
+		if hasStandalone {
+			targetProfID := strings.TrimPrefix(cleanID, "client:")
+			if cleanID == "" || strings.TrimPrefix(sPeer.PeerID, "file:") == targetProfID {
+				return true, sHub, sPeer.PeerID, sPeer.Name, nil
+			}
 		}
 		if cleanID != "" {
 			return false, nil, "", "", errors.New("该远控会话已断开")
@@ -312,8 +536,12 @@ func (a *App) UploadDroppedFilesToActiveSession(localPaths []string) (tunnel.Fil
 
 func (a *App) ListFileTransfers() []tunnel.FileTransferTask {
 	var all []tunnel.FileTransferTask
-	if hub, _, ok := a.activeControllingFilePeer(); ok && hub != nil {
-		all = append(all, hub.ListTransfers()...)
+	cHub, _, hasCtrl := a.activeControllingFilePeer()
+	if hasCtrl && cHub != nil {
+		all = append(all, cHub.ListTransfers()...)
+	}
+	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil && sHub != cHub {
+		all = append(all, sHub.ListTransfers()...)
 	}
 	if resp, err := a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFileTransfers}, 700*time.Millisecond); err == nil && resp.OK && resp.FileResp != nil {
 		all = append(all, resp.FileResp.Tasks...)
@@ -339,6 +567,13 @@ func (a *App) CancelFileTransfer(peerID, taskID string) error {
 			}
 		}
 	}
+	if sHub, sPeer, ok := a.standaloneFilePeer(); ok && sHub != nil {
+		if peerID == "" || peerID == sPeer.PeerID || strings.HasPrefix(peerID, "file:") {
+			if sHub.CancelTransfer(cleanTask) {
+				return nil
+			}
+		}
+	}
 	_, err := a.callControlledFilePipe(tunnel.PipeRequest{
 		Action: tunnel.PipeActionFileCancelTransfer,
 		FileReq: &tunnel.FilePipeRequest{
@@ -355,13 +590,7 @@ func (a *App) RetryFileTransfer(peerID, taskID string) (tunnel.FileTransferTask,
 		return tunnel.FileTransferTask{}, errors.New("无效的任务 ID")
 	}
 	if useCtrl, hub, _, _, err := a.resolveRemoteFileRoute(peerID); err == nil && useCtrl && hub != nil {
-		a.clientMu.Lock()
-		active := a.activeClient
-		a.clientMu.Unlock()
-		if active != nil && active.sess != nil {
-			return hub.RetryTransfer(cleanTask, active.sess.QUICConn())
-		}
-		return hub.RetryTransfer(cleanTask, nil)
+		return hub.RetryTransfer(cleanTask, a.quicConnForFileHub(hub))
 	}
 	fResp, err := a.callControlledFilePipe(tunnel.PipeRequest{
 		Action: tunnel.PipeActionFileRetryTransfer,
@@ -382,6 +611,9 @@ func (a *App) RetryFileTransfer(peerID, taskID string) (tunnel.FileTransferTask,
 func (a *App) ClearFinishedFileTransfers() error {
 	if hub, _, ok := a.activeControllingFilePeer(); ok && hub != nil {
 		hub.ClearFinishedTransfers()
+	}
+	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil {
+		sHub.ClearFinishedTransfers()
 	}
 	_, _ = a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFileClearTransfers}, 800*time.Millisecond)
 	return nil

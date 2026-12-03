@@ -235,6 +235,133 @@ func NormalizeUpdateMirrorPrefix(raw string) (string, error) {
 	return trimmed, nil
 }
 
+var builtInGitHubMirrors = []string{
+	"https://gh-proxy.com/",
+	"https://ghfast.top/",
+	"https://githubproxy.cc/",
+	"https://v6.gh-proxy.com/",
+}
+
+type githubFetchCandidate struct {
+	URL          string
+	MirrorPrefix string
+}
+
+func buildGitHubFetchCandidates(rawURL, customMirror, preferredMirror string) []githubFetchCandidate {
+	cleanTarget := strings.TrimSpace(rawURL)
+	if cleanTarget == "" {
+		return nil
+	}
+	normCustom, err := NormalizeUpdateMirrorPrefix(customMirror)
+	if err != nil {
+		normCustom = ""
+	}
+	if !isGitHubHostedURL(cleanTarget) {
+		return []githubFetchCandidate{{
+			URL:          resolveMirroredURL(cleanTarget, normCustom),
+			MirrorPrefix: normCustom,
+		}}
+	}
+
+	seen := make(map[string]bool, len(builtInGitHubMirrors)+3)
+	out := make([]githubFetchCandidate, 0, len(builtInGitHubMirrors)+3)
+	addPrefix := func(rawPrefix string) {
+		p := strings.TrimSpace(rawPrefix)
+		if p != "" {
+			norm, nErr := NormalizeUpdateMirrorPrefix(p)
+			if nErr != nil || norm == "" {
+				return
+			}
+			p = norm
+		}
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, githubFetchCandidate{
+			URL:          resolveMirroredURL(cleanTarget, p),
+			MirrorPrefix: p,
+		})
+	}
+
+	if normCustom != "" {
+		addPrefix(normCustom)
+	}
+	if strings.TrimSpace(preferredMirror) != "" {
+		addPrefix(preferredMirror)
+	}
+	for _, m := range builtInGitHubMirrors {
+		addPrefix(m)
+	}
+	addPrefix("")
+	return out
+}
+
+func fetchWithGitHubMirrorFallback(
+	candidates []githubFetchCandidate,
+	client *http.Client,
+	fallbackTimeout time.Duration,
+	userAgent string,
+	maxBytes int64,
+	validate func([]byte) error,
+) ([]byte, githubFetchCandidate, error) {
+	if len(candidates) == 0 {
+		return nil, githubFetchCandidate{}, errors.New("未提供可用的请求地址")
+	}
+	perAttemptTimeout := fallbackTimeout
+	if len(candidates) > 1 {
+		perAttemptTimeout = 6 * time.Second
+	}
+	if client == nil {
+		client = &http.Client{Timeout: perAttemptTimeout}
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		reqCtx, cancel := context.WithTimeout(context.Background(), perAttemptTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cand.URL, nil)
+		if err != nil {
+			cancel()
+			lastErr = fmt.Errorf("构建请求失败: %w", err)
+			continue
+		}
+		req.Header.Set("Accept", "application/json")
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = fmt.Errorf("网络请求失败: %w", doErr)
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("读取响应失败: %w", readErr)
+			continue
+		}
+		if validate != nil {
+			if vErr := validate(body); vErr != nil {
+				lastErr = vErr
+				continue
+			}
+		}
+		return body, cand, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("所有候选线路均不可用")
+	}
+	return nil, githubFetchCandidate{}, lastErr
+}
+
 func resolveMirroredURL(rawURL, mirrorPrefix string) string {
 	cleanTarget := strings.TrimSpace(rawURL)
 	cleanMirror := strings.TrimSpace(mirrorPrefix)
@@ -395,6 +522,7 @@ func (a *App) SetUpdateMirrorPrefix(prefix string) (AppUpdateStatus, error) {
 	prefs.MirrorPrefix = norm
 	saveErr := a.saveUpdatePrefsLocked(prefs)
 	a.updateState.MirrorPrefix = norm
+	a.lastGoodMirror = ""
 	st := a.updateState
 	a.updateMu.Unlock()
 	if saveErr != nil {
@@ -415,6 +543,7 @@ func (a *App) CheckAppUpdate(manual bool) (AppUpdateStatus, error) {
 	a.updateState.Checking = true
 	a.updateState.Error = ""
 	mirrorPrefix := a.updateState.MirrorPrefix
+	preferredMirror := a.lastGoodMirror
 	installMode := a.updateState.InstallMode
 	arch := a.updateState.Arch
 	currentVer := a.updateState.CurrentVersion
@@ -422,37 +551,31 @@ func (a *App) CheckAppUpdate(manual bool) (AppUpdateStatus, error) {
 	a.updateMu.Unlock()
 	a.emitUpdateStateEvent(stProgress)
 
-	fetchURL := resolveMirroredURL(a.effectiveManifestURL(), mirrorPrefix)
-	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fetchURL, nil)
-	if err != nil {
-		return a.finishCheckWithErr(fmt.Sprintf("构建更新请求失败: %v", err), manual)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "ldq-remote/"+currentVer)
-
-	resp, err := a.getUpdateHTTPClient(15 * time.Second).Do(req)
-	if err != nil {
-		return a.finishCheckWithErr(fmt.Sprintf("检查更新网络请求失败: %v", err), manual)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return a.finishCheckWithErr(fmt.Sprintf("获取更新清单失败 (HTTP %d)", resp.StatusCode), manual)
-	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return a.finishCheckWithErr(fmt.Sprintf("读取更新清单失败: %v", err), manual)
-	}
-
+	candidates := buildGitHubFetchCandidates(a.effectiveManifestURL(), mirrorPrefix, preferredMirror)
 	var manifest UpdateManifest
-	if err := json.Unmarshal(bodyBytes, &manifest); err != nil {
-		return a.finishCheckWithErr(fmt.Sprintf("解析更新清单失败: %v", err), manual)
-	}
-	target, ok := manifest.Windows[arch]
-	if !ok || strings.TrimSpace(target.Version) == "" {
-		return a.finishCheckWithErr(fmt.Sprintf("更新清单未包含当前架构 (%s) 的发布信息", arch), manual)
+	var target WindowsManifestTarget
+	_, usedCand, fetchErr := fetchWithGitHubMirrorFallback(
+		candidates,
+		a.updateHTTPClient,
+		15*time.Second,
+		"ldq-remote/"+currentVer,
+		2<<20,
+		func(body []byte) error {
+			var parsed UpdateManifest
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				return fmt.Errorf("解析更新清单失败: %w", err)
+			}
+			tgt, ok := parsed.Windows[arch]
+			if !ok || strings.TrimSpace(tgt.Version) == "" {
+				return fmt.Errorf("更新清单未包含当前架构 (%s) 的发布信息", arch)
+			}
+			manifest = parsed
+			target = tgt
+			return nil
+		},
+	)
+	if fetchErr != nil {
+		return a.finishCheckWithErr(fmt.Sprintf("检查更新失败: %v", fetchErr), manual)
 	}
 
 	asset := selectWindowsAsset(target, installMode)
@@ -461,6 +584,9 @@ func (a *App) CheckAppUpdate(manual bool) (AppUpdateStatus, error) {
 	hasUpdate := CompareSemver(currentVer, latestClean) < 0
 
 	a.updateMu.Lock()
+	if usedCand.MirrorPrefix != "" {
+		a.lastGoodMirror = usedCand.MirrorPrefix
+	}
 	a.updateState.Checking = false
 	a.updateState.Error = ""
 	a.updateState.HasUpdate = hasUpdate
@@ -541,11 +667,12 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	a.updateState.ProgressPct = 0
 	a.updateState.DownloadedBytes = 0
 	a.updateState.TotalBytes = stSnapshot.PackageSize
+	preferredMirror := a.lastGoodMirror
 	dlStartState := a.updateState
 	a.updateMu.Unlock()
 	a.emitUpdateStateEvent(dlStartState)
 
-	downloadURL := resolveMirroredURL(stSnapshot.DownloadURL, stSnapshot.MirrorPrefix)
+	downloadCandidates := buildGitHubFetchCandidates(stSnapshot.DownloadURL, stSnapshot.MirrorPrefix, preferredMirror)
 	tempDir, err := os.MkdirTemp("", "ldq-remote-update-*")
 	if err != nil {
 		return a.finishInstallWithErr(fmt.Sprintf("创建临时更新目录失败: %v", err))
@@ -556,10 +683,32 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	}
 	destPath := filepath.Join(tempDir, safeName)
 
-	dlErr := a.downloadAndVerifyFile(downloadURL, destPath, stSnapshot.SHA256, stSnapshot.PackageSize)
+	var dlErr error
+	var succeededCand githubFetchCandidate
+	for idx, cand := range downloadCandidates {
+		if idx > 0 {
+			_ = os.Remove(destPath)
+			a.updateMu.Lock()
+			a.updateState.ProgressPct = 0
+			a.updateState.DownloadedBytes = 0
+			resetState := a.updateState
+			a.updateMu.Unlock()
+			a.emitUpdateStateEvent(resetState)
+		}
+		dlErr = a.downloadAndVerifyFile(cand.URL, destPath, stSnapshot.SHA256, stSnapshot.PackageSize)
+		if dlErr == nil {
+			succeededCand = cand
+			break
+		}
+	}
 	if dlErr != nil {
 		_ = os.RemoveAll(tempDir)
 		return a.finishInstallWithErr(dlErr.Error())
+	}
+	if succeededCand.MirrorPrefix != "" {
+		a.updateMu.Lock()
+		a.lastGoodMirror = succeededCand.MirrorPrefix
+		a.updateMu.Unlock()
 	}
 
 	a.updateMu.Lock()

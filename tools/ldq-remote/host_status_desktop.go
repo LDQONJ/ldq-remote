@@ -343,6 +343,20 @@ type wallpaperSyncTask struct {
 // read-only relay status queries or direct TCP 3389 probes, and triggers background wallpaper
 // thumbnail synchronization whenever an online paired host lacks a cached image or updated its wallpaper.
 func (a *App) ProbeRemoteHosts() (RemoteClientSnapshot, error) {
+	return a.probeRemoteHostsInternal("", false)
+}
+
+// ProbeRemoteHost immediately probes a single saved host profile (bypassing global debounce)
+// so opening a device card refreshes live online state, latency, and active controllers right away.
+func (a *App) ProbeRemoteHost(profileID string) (RemoteClientSnapshot, error) {
+	cleanID := strings.TrimSpace(profileID)
+	if cleanID == "" {
+		return a.GetRemoteClientSnapshot()
+	}
+	return a.probeRemoteHostsInternal(cleanID, true)
+}
+
+func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool) (RemoteClientSnapshot, error) {
 	a.hostProbeMu.Lock()
 	defer a.hostProbeMu.Unlock()
 
@@ -361,15 +375,31 @@ func (a *App) ProbeRemoteHosts() (RemoteClientSnapshot, error) {
 		return a.GetRemoteClientSnapshot()
 	}
 
-	// Short debounce so rapid tab switches don't flood probes, while allowing quick manual clicks.
-	if !a.hostProbeAt.IsZero() && time.Since(a.hostProbeAt) < 400*time.Millisecond {
+	// Short debounce so rapid tab switches don't flood probes, while allowing single-card or manual clicks.
+	if !bypassDebounce && !a.hostProbeAt.IsZero() && time.Since(a.hostProbeAt) < 400*time.Millisecond {
 		return a.GetRemoteClientSnapshot()
 	}
 
-	targets := make([]tunnel.HostProbeTarget, 0, len(profiles))
+	targetProfiles := profiles
+	if onlyProfileID != "" {
+		targetProfiles = nil
+		for _, p := range profiles {
+			if p.ID == onlyProfileID {
+				targetProfiles = []RemoteHostProfile{p}
+				break
+			}
+		}
+		if len(targetProfiles) == 0 {
+			return a.GetRemoteClientSnapshot()
+		}
+	}
+
+	targets := make([]tunnel.HostProbeTarget, 0, len(targetProfiles))
 	profileByID := make(map[string]RemoteHostProfile, len(profiles))
 	for _, p := range profiles {
 		profileByID[p.ID] = p
+	}
+	for _, p := range targetProfiles {
 		targets = append(targets, tunnel.HostProbeTarget{
 			ProfileID:       p.ID,
 			TransportMode:   p.TransportMode,
@@ -465,7 +495,9 @@ func (a *App) ProbeRemoteHosts() (RemoteClientSnapshot, error) {
 			}
 		}
 	}
-	a.hostProbeAt = now
+	if onlyProfileID == "" {
+		a.hostProbeAt = now
+	}
 	persistStatuses := cloneHostStatusesMap(a.hostStatuses)
 	a.hostStateMu.Unlock()
 

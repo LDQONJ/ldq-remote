@@ -30,6 +30,98 @@ private const val KEY_MIRROR_PREFIX = "mirror_prefix"
 private const val KEY_LAST_CHECKED_MS = "last_checked_ms"
 private const val MAX_APK_BYTES = 512L * 1024L * 1024L
 
+internal val BUILT_IN_GITHUB_MIRRORS = listOf(
+  "https://gh-proxy.com/",
+  "https://ghfast.top/",
+  "https://githubproxy.cc/",
+  "https://v6.gh-proxy.com/",
+)
+
+internal data class GitHubFetchCandidate(
+  val url: String,
+  val mirrorPrefix: String,
+)
+
+internal fun buildGitHubFetchCandidates(
+  rawUrl: String,
+  customMirror: String = "",
+  preferredMirror: String = "",
+): List<GitHubFetchCandidate> {
+  val cleanTarget = rawUrl.trim()
+  if (cleanTarget.isEmpty()) return emptyList()
+  val normCustom = normalizeMirrorPrefix(customMirror).getOrDefault("")
+  if (!isGitHubHostedUrl(cleanTarget)) {
+    return listOf(
+      GitHubFetchCandidate(
+        url = resolveMirroredUrl(cleanTarget, normCustom),
+        mirrorPrefix = normCustom,
+      ),
+    )
+  }
+
+  val seen = LinkedHashSet<String>(BUILT_IN_GITHUB_MIRRORS.size + 3)
+  val out = ArrayList<GitHubFetchCandidate>(BUILT_IN_GITHUB_MIRRORS.size + 3)
+  fun addPrefix(rawPrefix: String) {
+    val clean = rawPrefix.trim()
+    val norm = if (clean.isEmpty()) "" else normalizeMirrorPrefix(clean).getOrNull() ?: return
+    if (seen.add(norm)) {
+      out.add(
+        GitHubFetchCandidate(
+          url = resolveMirroredUrl(cleanTarget, norm),
+          mirrorPrefix = norm,
+        ),
+      )
+    }
+  }
+
+  if (normCustom.isNotEmpty()) addPrefix(normCustom)
+  if (preferredMirror.isNotBlank()) addPrefix(preferredMirror)
+  BUILT_IN_GITHUB_MIRRORS.forEach { addPrefix(it) }
+  addPrefix("")
+  return out
+}
+
+internal fun <T> fetchWithGitHubMirrorFallback(
+  candidates: List<GitHubFetchCandidate>,
+  userAgent: String,
+  defaultTimeoutMs: Int = 15_000,
+  openConnection: (String) -> HttpURLConnection = { targetUrl ->
+    URL(targetUrl).openConnection() as HttpURLConnection
+  },
+  parse: (String) -> T,
+): Pair<T, GitHubFetchCandidate> {
+  if (candidates.isEmpty()) {
+    error("未提供可用的请求地址")
+  }
+  val timeoutMs = if (candidates.size > 1) 6_000 else defaultTimeoutMs
+  var lastErr: Throwable? = null
+  for (cand in candidates) {
+    var conn: HttpURLConnection? = null
+    try {
+      conn = openConnection(cand.url).apply {
+        connectTimeout = timeoutMs
+        readTimeout = timeoutMs
+        requestMethod = "GET"
+        setRequestProperty("Accept", "application/json")
+        if (userAgent.isNotBlank()) {
+          setRequestProperty("User-Agent", userAgent)
+        }
+      }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        error("HTTP $code")
+      }
+      val body = conn.inputStream.bufferedReader().use { it.readText() }
+      return parse(body) to cand
+    } catch (t: Throwable) {
+      lastErr = t
+    } finally {
+      runCatching { conn?.disconnect() }
+    }
+  }
+  throw lastErr ?: IllegalStateException("所有加速通道均不可用")
+}
+
 data class AndroidUpdateAsset(
   val name: String,
   val url: String,
@@ -226,6 +318,7 @@ class AppUpdateRepository(private val context: Context) {
 
   fun saveMirrorPrefix(raw: String): Result<String> {
     return normalizeMirrorPrefix(raw).onSuccess { normalized ->
+      lastGoodMirror = ""
       prefs.edit().putString(KEY_MIRROR_PREFIX, normalized).apply()
     }
   }
@@ -241,27 +334,18 @@ class AppUpdateRepository(private val context: Context) {
     manifestUrl: String = DEFAULT_UPDATE_MANIFEST_URL,
   ): Result<AndroidUpdateInfo> = withContext(Dispatchers.IO) {
     runCatching {
-      val mirror = loadMirrorPrefix()
-      val fetchUrl = resolveMirroredUrl(manifestUrl, mirror)
-      val conn = (URL(fetchUrl).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15_000
-        readTimeout = 15_000
-        requestMethod = "GET"
-        setRequestProperty("Accept", "application/json")
-        setRequestProperty("User-Agent", "ldq-remote-android/${BuildConfig.VERSION_NAME}")
+      val candidates = buildGitHubFetchCandidates(manifestUrl, loadMirrorPrefix(), lastGoodMirror)
+      val (parsed, usedCand) = fetchWithGitHubMirrorFallback(
+        candidates = candidates,
+        userAgent = "ldq-remote-android/${BuildConfig.VERSION_NAME}",
+      ) { body ->
+        parseAndroidUpdateManifest(body)
       }
-      try {
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          error("获取更新清单失败 (HTTP $code)")
-        }
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        val parsed = parseAndroidUpdateManifest(body)
-        prefs.edit().putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis()).apply()
-        parsed
-      } finally {
-        conn.disconnect()
+      if (usedCand.mirrorPrefix.isNotBlank()) {
+        lastGoodMirror = usedCand.mirrorPrefix
       }
+      prefs.edit().putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis()).apply()
+      parsed
     }
   }
 
@@ -280,65 +364,81 @@ class AppUpdateRepository(private val context: Context) {
       }
       val safeName = File(apk.name).name.ifBlank { "ldq-remote-update.apk" }
       val destFile = File(updatesDir, safeName)
-      val downloadUrl = resolveMirroredUrl(apk.url, loadMirrorPrefix())
-
-      val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 20_000
-        readTimeout = 60_000
-        requestMethod = "GET"
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "ldq-remote-android/${BuildConfig.VERSION_NAME}")
+      val candidates = buildGitHubFetchCandidates(apk.url, loadMirrorPrefix(), lastGoodMirror)
+      if (candidates.isEmpty()) {
+        error("未提供有效的 APK 下载链接")
       }
-      try {
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          error("下载 APK 失败 (HTTP $code)")
-        }
-        val total = conn.contentLengthLong.takeIf { it > 0 } ?: apk.size
-        val digest = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-        var lastReportAt = 0L
-        val buf = ByteArray(64 * 1024)
 
-        BufferedInputStream(conn.inputStream).use { input ->
-          FileOutputStream(destFile).use { output ->
-            while (true) {
-              val read = input.read(buf)
-              if (read < 0) break
-              downloaded += read
-              if (downloaded > MAX_APK_BYTES) {
-                error("安装包体积超出安全限制")
-              }
-              output.write(buf, 0, read)
-              digest.update(buf, 0, read)
-              val now = System.currentTimeMillis()
-              if (now - lastReportAt >= 150L) {
-                lastReportAt = now
-                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
-                withContext(Dispatchers.Main) { onProgress(pct, downloaded, total) }
-              }
-            }
-            output.fd.sync()
-          }
-        }
-        withContext(Dispatchers.Main) { onProgress(100, downloaded, total.takeIf { it > 0 } ?: downloaded) }
-
-        val actualSha = digest.digest().joinToString("") { b -> "%02x".format(b) }
-        if (!actualSha.equals(apk.sha256, ignoreCase = true)) {
+      var lastErr: Throwable? = null
+      for ((idx, cand) in candidates.withIndex()) {
+        if (idx > 0) {
           destFile.delete()
-          error("APK SHA-256 校验失败，已删除损坏文件")
+          withContext(Dispatchers.Main) { onProgress(0, 0L, apk.size) }
         }
-        destFile
-      } catch (t: Throwable) {
-        destFile.delete()
-        throw t
-      } finally {
-        conn.disconnect()
+        val conn = (URL(cand.url).openConnection() as HttpURLConnection).apply {
+          connectTimeout = 20_000
+          readTimeout = 60_000
+          requestMethod = "GET"
+          instanceFollowRedirects = true
+          setRequestProperty("User-Agent", "ldq-remote-android/${BuildConfig.VERSION_NAME}")
+        }
+        try {
+          val code = conn.responseCode
+          if (code !in 200..299) {
+            error("下载 APK 失败 (HTTP $code)")
+          }
+          val total = conn.contentLengthLong.takeIf { it > 0 } ?: apk.size
+          val digest = MessageDigest.getInstance("SHA-256")
+          var downloaded = 0L
+          var lastReportAt = 0L
+          val buf = ByteArray(64 * 1024)
+
+          BufferedInputStream(conn.inputStream).use { input ->
+            FileOutputStream(destFile).use { output ->
+              while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                downloaded += read
+                if (downloaded > MAX_APK_BYTES) {
+                  error("安装包体积超出安全限制")
+                }
+                output.write(buf, 0, read)
+                digest.update(buf, 0, read)
+                val now = System.currentTimeMillis()
+                if (now - lastReportAt >= 150L) {
+                  lastReportAt = now
+                  val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                  withContext(Dispatchers.Main) { onProgress(pct, downloaded, total) }
+                }
+              }
+              output.fd.sync()
+            }
+          }
+          withContext(Dispatchers.Main) { onProgress(100, downloaded, total.takeIf { it > 0 } ?: downloaded) }
+
+          val actualSha = digest.digest().joinToString("") { b -> "%02x".format(b) }
+          if (!actualSha.equals(apk.sha256, ignoreCase = true)) {
+            destFile.delete()
+            error("APK SHA-256 校验失败，已删除损坏文件")
+          }
+          if (cand.mirrorPrefix.isNotBlank()) {
+            lastGoodMirror = cand.mirrorPrefix
+          }
+          return@runCatching destFile
+        } catch (t: Throwable) {
+          destFile.delete()
+          lastErr = t
+        } finally {
+          conn.disconnect()
+        }
       }
+      throw lastErr ?: IllegalStateException("APK 下载失败")
     }
   }
 
   companion object {
+    @Volatile
+    internal var lastGoodMirror: String = ""
     fun canRequestPackageInstalls(context: Context): Boolean {
       return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         context.packageManager.canRequestPackageInstalls()
