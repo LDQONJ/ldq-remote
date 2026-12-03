@@ -416,6 +416,9 @@ func ipKeyFromAddr(addr net.Addr) string {
 	if addr == nil {
 		return ""
 	}
+	if rma, ok := addr.(*relayMuxAddr); ok && rma != nil && rma.server != nil {
+		addr = rma.server
+	}
 	host, _, err := net.SplitHostPort(addr.String())
 	if err != nil {
 		host = addr.String()

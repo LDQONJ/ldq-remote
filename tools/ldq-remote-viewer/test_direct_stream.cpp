@@ -1441,6 +1441,88 @@ void testFileTransferHudAndProtocolJson() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testSessionEndedProtocolAndHud() {
+  const std::string rawTakeover = R"({"reason":"taken_over","by":"Galaxy Tab S8+"})";
+  stream::SessionEndedInfo info{};
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawTakeover.data()), rawTakeover.size(), info));
+  assert(info.reason == "taken_over");
+  assert(info.by == "Galaxy Tab S8+");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) ==
+         "当前远控已被 Galaxy Tab S8+ 接管");
+
+  const std::string rawTakeoverAnon = R"({"reason":"taken_over"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawTakeoverAnon.data()), rawTakeoverAnon.size(), info));
+  assert(info.reason == "taken_over");
+  assert(info.by.empty());
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) ==
+         "当前远控已被其他设备接管");
+
+  const std::string rawKicked = R"({"reason":"kicked","by":"OFFICE-PC"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawKicked.data()), rawKicked.size(), info));
+  assert(info.reason == "kicked");
+  assert(info.by == "OFFICE-PC");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) ==
+         "当前远控已被 OFFICE-PC 远程断开");
+
+  const std::string rawFallback = R"({bad json})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawFallback.data()), rawFallback.size(), info));
+  assert(info.reason == "kicked");
+  assert(info.by.empty());
+
+  ControlMessage endMsg{};
+  assert(parseControlMessageJson(
+      R"({"cmd":"session_ended","reason":"taken_over","by":"PhoneA","message":"当前远控已被 PhoneA 接管"})",
+      endMsg));
+  assert(endMsg.cmd == "session_ended");
+  assert(endMsg.sessionEndedReason == "taken_over");
+  assert(endMsg.sessionEndedBy == "PhoneA");
+  assert(endMsg.message == "当前远控已被 PhoneA 接管");
+
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQSessionEndedTestOwner";
+  ::RegisterClassExW(&wc);
+  HWND owner = ::CreateWindowExW(0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+                                 50, 50, 1280, 720, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, HudCallbacks{}));
+  ViewerConfig cfg{};
+  cfg.sessionProtocol = "DIRECT_STREAM";
+  cfg.profileName = "TestHost";
+
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
+                  "当前远控已被 Galaxy Tab S8+ 接管", false, false, false, 0, false,
+                  true, "taken_over");
+  assert(hud.isSessionEndedVisible());
+  assert(!hud.isHostUpdatingVisible());
+  assert(!hud.isReconnectingVisible());
+  assert(hud.isWaitModalVisible());
+  assert(!hud.isCompactControlIconMode());
+  assert(hud.capsuleDisplayText() == L"连接已被接管");
+
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
+                  "当前远控已被 OFFICE-PC 远程断开", false, false, false, 0, false,
+                  true, "kicked");
+  assert(hud.isSessionEndedVisible());
+  assert(hud.capsuleDisplayText() == L"连接已被断开");
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 }  // namespace
 
 int main() {
@@ -1461,6 +1543,7 @@ int main() {
   testHostUpdatingModalAndProtocolJson();
   testPortForwardHudAndJson();
   testFileTransferHudAndProtocolJson();
+  testSessionEndedProtocolAndHud();
   std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, and MF H.264 decoder checks\n");
   return 0;
 }

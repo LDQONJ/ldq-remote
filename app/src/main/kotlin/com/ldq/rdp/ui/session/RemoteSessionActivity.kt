@@ -1913,21 +1913,35 @@ private fun RemoteSessionScreen(
       is RdpSessionState.Error,
       is RdpSessionState.Disconnected -> {
         val isError = sessionState is RdpSessionState.Error
+        val discState = sessionState as? RdpSessionState.Disconnected
+        val isTakeoverOrKick = discState?.isTakeoverOrKick == true
         val message = if (sessionState is RdpSessionState.Error) {
           sessionState.message
         } else {
-          (sessionState as RdpSessionState.Disconnected).reason ?: "会话已断开"
+          discState?.reason ?: "会话已断开"
+        }
+        val badgeText = when {
+          isError -> "连接失败"
+          isTakeoverOrKick && discState.endKind == "taken_over" -> "已被接管"
+          isTakeoverOrKick -> "已被断开"
+          else -> "连接已断开"
+        }
+        val cardTitle = when {
+          isError -> "无法连接主机"
+          isTakeoverOrKick && discState.endKind == "taken_over" -> "当前远控已被接管"
+          isTakeoverOrKick -> "远控连接已断开"
+          else -> "会话已断开"
         }
         SessionStatusModalCard(
           modifier = Modifier.align(Alignment.Center),
           overlayKey = "status_card",
           overlayRegistry = overlayRegistry,
-          badgeText = if (isError) "连接失败" else "连接已断开",
-          accentColor = if (isError) StatusDanger else StatusWarning,
-          title = if (isError) "无法连接主机" else "会话已断开",
+          badgeText = badgeText,
+          accentColor = if (isError || isTakeoverOrKick) StatusDanger else StatusWarning,
+          title = cardTitle,
           subtitle = message,
           waitSeconds = null,
-          dismissLabel = "退出",
+          dismissLabel = if (isTakeoverOrKick) "退出会话" else "退出",
           dismissDanger = true,
           onDismiss = onDisconnect,
           secondaryLabel = if (isError && canSwitchRelay) "切换中继" else null,
@@ -1939,7 +1953,7 @@ private fun RemoteSessionScreen(
           } else {
             null
           },
-          primaryLabel = "重新连接",
+          primaryLabel = if (isTakeoverOrKick) "重新接管" else "重新连接",
           onPrimary = onReconnect,
         )
       }

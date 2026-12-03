@@ -437,9 +437,10 @@ void DirectStreamHost::recvThreadLoop() {
   std::vector<stream::DecodedVideoFrame> decodedBatch;
   bool everGotVideoInfo = false;
   bool hostUpdatingSeen = false;
+  bool sessionEndedSeen = false;
   const int64_t handshakeStartMs = steadyMsNow();
 
-  while (!stopRequested_.load() && s != INVALID_SOCKET) {
+  while (!stopRequested_.load() && !sessionEndedSeen && s != INVALID_SOCKET) {
     fd_set rfds{};
     FD_ZERO(&rfds);
     FD_SET(s, &rfds);
@@ -641,10 +642,27 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_SESSION_ENDED: {
+        if (!sessionEndedSeen) {
+          sessionEndedSeen = true;
+          stream::SessionEndedInfo ended{};
+          stream::parseSessionEnded(body.data(), body.size(), ended);
+          logViewer("DirectStreamHost: recv MSG_SESSION_ENDED reason=%s by=%s",
+                    ended.reason.c_str(), ended.by.c_str());
+          if (callbacks_.onSessionEnded) {
+            callbacks_.onSessionEnded(ended.reason, ended.by);
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }
 
+    if (sessionEndedSeen) {
+      break;
+    }
     maybeEmitStatsTick();
   }
 
@@ -655,6 +673,9 @@ void DirectStreamHost::recvThreadLoop() {
   }
 
   if (!stopRequested_.load() && myGen == connGeneration_.load()) {
+    if (sessionEndedSeen) {
+      return;
+    }
     if (hostUpdatingSeen) {
       if (callbacks_.onHostUpdating) {
         callbacks_.onHostUpdating();

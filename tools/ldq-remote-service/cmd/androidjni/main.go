@@ -51,6 +51,8 @@ type jniStartRequest struct {
 	SkipUnreachableRelays bool                     `json:"skipUnreachableRelays,omitempty"`
 	IdentityDir           string                   `json:"identityDir"`
 	PeerFingerprint       string                   `json:"peerFingerprint"`
+	DeviceName            string                   `json:"deviceName,omitempty"`
+	DeviceType            string                   `json:"deviceType,omitempty"`
 	PortForwards          []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
@@ -376,6 +378,8 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		SkipUnreachableRelays:  req.SkipUnreachableRelays,
 		IdentityDir:            req.IdentityDir,
 		PeerFingerprint:        req.PeerFingerprint,
+		DeviceName:             req.DeviceName,
+		DeviceType:             req.DeviceType,
 		PortForwardRules:       req.PortForwards,
 	})
 	if err != nil {
@@ -688,4 +692,70 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(env *C.JNIEnv,
 	if v, ok := standbySessions.LoadAndDelete(int64(jhandle)); ok {
 		_ = v.(*tunnel.ExtendStandbyClient).Close()
 	}
+}
+
+type jniKickRemoteSessionRequest struct {
+	ServerHost       string                    `json:"serverHost,omitempty"`
+	ServerPort       int                       `json:"serverPort,omitempty"`
+	ServerAddr       string                    `json:"serverAddr,omitempty"`
+	RelayServers     []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room             string                    `json:"room"`
+	Token            string                    `json:"token"`
+	ServerToken      string                    `json:"serverToken,omitempty"`
+	PeerFingerprint  string                    `json:"peerFingerprint"`
+	IdentityDir      string                    `json:"identityDir"`
+	SessionID        string                    `json:"sessionId,omitempty"`
+	DeviceName       string                    `json:"deviceName,omitempty"`
+	TimeoutMs        int                       `json:"timeoutMs,omitempty"`
+	LanDiscoveryPort int                       `json:"lanDiscoveryPort,omitempty"`
+}
+
+type jniKickRemoteSessionResponse struct {
+	Ok          bool                          `json:"ok"`
+	KickedCount int                           `json:"kickedCount"`
+	Controllers []tunnel.RemoteControllerInfo `json:"controllers,omitempty"`
+	Error       string                        `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniKickRemoteSessionRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniKickRemoteSessionResponse{Ok: false, Error: "断开请求参数解析失败: " + err.Error()})
+	}
+	srvAddr := strings.TrimSpace(req.ServerAddr)
+	if srvAddr == "" && strings.TrimSpace(req.ServerHost) != "" {
+		port := req.ServerPort
+		if port <= 0 || port > 65535 {
+			port = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 2600 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := tunnel.KickRemoteSession(ctx, tunnel.KickRemoteSessionRequest{
+		ServerAddr:       srvAddr,
+		RelayServers:     req.RelayServers,
+		Room:             req.Room,
+		Token:            req.Token,
+		ServerToken:      req.ServerToken,
+		PeerFingerprint:  req.PeerFingerprint,
+		IdentityDir:      req.IdentityDir,
+		SessionID:        req.SessionID,
+		DeviceName:       req.DeviceName,
+		LanDiscoveryPort: req.LanDiscoveryPort,
+	})
+	if err != nil {
+		return toJSONCString(env, jniKickRemoteSessionResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniKickRemoteSessionResponse{
+		Ok:          true,
+		KickedCount: res.KickedCount,
+		Controllers: res.Controllers,
+	})
 }

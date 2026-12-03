@@ -546,6 +546,8 @@ struct ControlMessage {
   int reconnectPort = 0;
   int waitSec = 0;
   std::string message;
+  std::string sessionEndedReason;
+  std::string sessionEndedBy;
   bool interceptEnabled = true;
   bool hasInterceptEnabled = false;
   int width = 0;
@@ -593,6 +595,8 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "port") msg.reconnectPort = std::atoi(v.c_str());
     else if (k == "waitSec") msg.waitSec = std::atoi(v.c_str());
     else if (k == "message") msg.message = v;
+    else if (k == "reason") msg.sessionEndedReason = v;
+    else if (k == "by") msg.sessionEndedBy = v;
     else if (k == "enabled") {
       msg.interceptEnabled = (v == "true");
       msg.hasInterceptEnabled = true;

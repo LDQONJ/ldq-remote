@@ -23,15 +23,16 @@ const (
 
 // RemoteHostLiveStatus describes the latest observed online state and latency of a saved remote host.
 type RemoteHostLiveStatus struct {
-	ProfileID      string `json:"profileId"`
-	Online         bool   `json:"online"`
-	Probed         bool   `json:"probed"`
-	Checking       bool   `json:"checking"`
-	LatencyMs      int64  `json:"latencyMs,omitempty"`
-	HostLastSeenMs int64  `json:"hostLastSeenMs,omitempty"`
-	WallpaperHash  string `json:"wallpaperHash,omitempty"`
-	ProbedAtMs     int64  `json:"probedAtMs,omitempty"`
-	Error          string `json:"error,omitempty"`
+	ProfileID         string                        `json:"profileId"`
+	Online            bool                          `json:"online"`
+	Probed            bool                          `json:"probed"`
+	Checking          bool                          `json:"checking"`
+	LatencyMs         int64                         `json:"latencyMs,omitempty"`
+	HostLastSeenMs    int64                         `json:"hostLastSeenMs,omitempty"`
+	WallpaperHash     string                        `json:"wallpaperHash,omitempty"`
+	ProbedAtMs        int64                         `json:"probedAtMs,omitempty"`
+	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
+	Error             string                        `json:"error,omitempty"`
 }
 
 type wallpaperCacheEntry struct {
@@ -179,6 +180,7 @@ func loadHostStatusesCacheFromPath(path string) map[string]RemoteHostLiveStatus 
 		}
 		st.ProfileID = id
 		st.Checking = false
+		st.ActiveControllers = nil
 		out[id] = st
 	}
 	return out
@@ -196,6 +198,7 @@ func saveHostStatusesCacheAtomic(path string, statuses map[string]RemoteHostLive
 		if k != "" && st.Probed {
 			st.ProfileID = k
 			st.Checking = false
+			st.ActiveControllers = nil
 			filtered[k] = st
 		}
 	}
@@ -413,16 +416,21 @@ func (a *App) ProbeRemoteHosts() (RemoteClientSnapshot, error) {
 	for _, r := range probeResults {
 		isActive := sessionView.Active && sessionView.ProfileID == r.ProfileID
 		online := r.Online || isActive
+		var activeCtrls []tunnel.RemoteControllerInfo
+		if online && len(r.ActiveControllers) > 0 {
+			activeCtrls = append([]tunnel.RemoteControllerInfo(nil), r.ActiveControllers...)
+		}
 		st := RemoteHostLiveStatus{
-			ProfileID:      r.ProfileID,
-			Online:         online,
-			Probed:         true,
-			Checking:       false,
-			LatencyMs:      r.LatencyMs,
-			HostLastSeenMs: r.HostLastSeenMs,
-			WallpaperHash:  r.WallpaperHash,
-			ProbedAtMs:     nowMs,
-			Error:          r.Error,
+			ProfileID:         r.ProfileID,
+			Online:            online,
+			Probed:            true,
+			Checking:          false,
+			LatencyMs:         r.LatencyMs,
+			HostLastSeenMs:    r.HostLastSeenMs,
+			WallpaperHash:     r.WallpaperHash,
+			ProbedAtMs:        nowMs,
+			ActiveControllers: activeCtrls,
+			Error:             r.Error,
 		}
 		if st.LatencyMs <= 0 && isActive && sessionView.RttMs > 0 {
 			st.LatencyMs = int64(sessionView.RttMs + 0.5)

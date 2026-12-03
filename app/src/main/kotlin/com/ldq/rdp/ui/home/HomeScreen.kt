@@ -100,6 +100,7 @@ import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
+import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStatusSnapshot
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
@@ -205,6 +206,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   var freeP2PSyncing by remember { mutableStateOf(false) }
   var freeP2PSyncStatus by remember { mutableStateOf<String?>(null) }
   var freeP2PSyncIsError by remember { mutableStateOf(false) }
+  var kickingSessionId by remember { mutableStateOf<String?>(null) }
+  var kickFeedbackMessage by remember { mutableStateOf<String?>(null) }
+  var kickFeedbackIsError by remember { mutableStateOf(false) }
+  var pendingTakeoverProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+  var pendingTakeoverControllers by remember { mutableStateOf<List<RemoteControllerInfo>>(emptyList()) }
 
   val hasActiveSession by RemoteSessionCoordinator.hasActiveSession.collectAsStateWithLifecycle()
   val activeSessionProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
@@ -833,10 +839,13 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   profile = profile,
                   isLiveSession = isLive,
                   probeStatus = hostStatuses[profile.id],
+                  localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
                   onOpenDetail = {
                     editingDetailSection = null
+                    kickFeedbackMessage = null
+                    kickFeedbackIsError = false
                     detailProfile = profile
                   },
                 )
@@ -858,10 +867,13 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   profile = profile,
                   isLiveSession = false,
                   probeStatus = hostStatuses[profile.id],
+                  localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
                   onOpenDetail = {
                     editingDetailSection = null
+                    kickFeedbackMessage = null
+                    kickFeedbackIsError = false
                     detailProfile = profile
                   },
                 )
@@ -901,23 +913,82 @@ fun HomeScreen(modifier: Modifier = Modifier) {
 
   detailProfile?.let { currentDetail ->
     val isLive = hasActiveSession && activeSessionProfile?.id == currentDetail.id
+    val currentStatus = hostStatuses[currentDetail.id]
+    val launchDetailSession = {
+      editingDetailSection = null
+      detailProfile = null
+      if (isLive) {
+        context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+      } else {
+        context.startActivity(RemoteSessionActivity.createIntent(context, currentDetail.id))
+      }
+    }
     DeviceDetailDialog(
       profile = currentDetail,
       isLiveSession = isLive,
-      probeStatus = hostStatuses[currentDetail.id],
+      probeStatus = currentStatus,
+      localFingerprint = localFingerprint,
+      kickingSessionId = kickingSessionId,
+      kickFeedbackMessage = kickFeedbackMessage,
+      kickFeedbackIsError = kickFeedbackIsError,
       wallpaperBitmap = wallpapers[currentDetail.id],
       wallpaperError = wallpaperErrors[currentDetail.id],
       onDismiss = {
         editingDetailSection = null
+        kickFeedbackMessage = null
+        kickFeedbackIsError = false
         detailProfile = null
       },
       onConnect = {
-        editingDetailSection = null
-        detailProfile = null
-        if (isLive) {
-          context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+        val external = if (isLive) {
+          emptyList()
         } else {
-          context.startActivity(RemoteSessionActivity.createIntent(context, currentDetail.id))
+          findExternalControllers(currentStatus?.activeControllers.orEmpty(), localFingerprint)
+        }
+        if (external.isNotEmpty()) {
+          editingDetailSection = null
+          detailProfile = null
+          pendingTakeoverProfile = currentDetail
+          pendingTakeoverControllers = external
+        } else {
+          launchDetailSession()
+        }
+      },
+      onKickController = { sessionId ->
+        if (kickingSessionId == null) {
+          kickingSessionId = sessionId.ifBlank { "__ALL__" }
+          kickFeedbackMessage = null
+          kickFeedbackIsError = false
+          coroutineScope.launch {
+            val res = withContext(Dispatchers.IO) {
+              TunnelClientManager().kickRemoteSession(
+                profile = currentDetail,
+                identityDir = tunnelIdentityDir,
+                sessionId = sessionId,
+              )
+            }
+            res.onSuccess { kickRes ->
+              val prev = hostStatuses[currentDetail.id] ?: HostProbeStatus(
+                profileId = currentDetail.id,
+                online = true,
+                probed = true,
+              )
+              hostStatuses = hostStatuses + (
+                currentDetail.id to prev.copy(activeControllers = kickRes.controllers)
+              )
+              kickFeedbackIsError = false
+              kickFeedbackMessage = if (kickRes.kickedCount > 0) {
+                "已断开 ${kickRes.kickedCount} 个远控会话"
+              } else {
+                "目标会话已结束"
+              }
+              triggerProbeAndWallpaperSync(listOf(currentDetail), forceImmediate = true)
+            }.onFailure { err ->
+              kickFeedbackIsError = true
+              kickFeedbackMessage = err.message?.takeIf { it.isNotBlank() } ?: "断开远控失败，请稍后重试"
+            }
+            kickingSessionId = null
+          }
         }
       },
       onOpenSettingSection = { section ->
@@ -941,6 +1012,8 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         profiles = nextList
         repository.saveProfiles(nextList)
         editingDetailSection = null
+        kickFeedbackMessage = null
+        kickFeedbackIsError = false
         detailProfile = null
       },
     )
@@ -969,6 +1042,57 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         },
       )
     }
+  }
+
+  pendingTakeoverProfile?.let { takeoverTarget ->
+    AlertDialog(
+      onDismissRequest = {
+        pendingTakeoverProfile = null
+        pendingTakeoverControllers = emptyList()
+      },
+      containerColor = SurfaceBase,
+      titleContentColor = TextPrimary,
+      textContentColor = TextSecondary,
+      title = {
+        Text(
+          text = "设备正在被控制",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+      },
+      text = {
+        Text(
+          text = formatTakeoverConfirmMessage(pendingTakeoverControllers),
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            pendingTakeoverProfile = null
+            pendingTakeoverControllers = emptyList()
+          },
+        ) {
+          Text("取消", color = TextSecondary)
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val targetId = takeoverTarget.id
+            pendingTakeoverProfile = null
+            pendingTakeoverControllers = emptyList()
+            context.startActivity(RemoteSessionActivity.createIntent(context, targetId))
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+        ) {
+          Text("确认接管", fontWeight = FontWeight.SemiBold)
+        }
+      },
+    )
   }
 
   if (showPairDialog) {
@@ -1282,6 +1406,7 @@ private fun ProfileCard(
   profile: ConnectionProfile,
   isLiveSession: Boolean,
   probeStatus: HostProbeStatus?,
+  localFingerprint: String,
   wallpaperBitmap: ImageBitmap?,
   compactThumb: Boolean,
   onOpenDetail: () -> Unit,
@@ -1289,6 +1414,8 @@ private fun ProfileCard(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val activeControllers = if (isOnline) probeStatus?.activeControllers.orEmpty() else emptyList()
+  val controlledBadge = if (isLiveSession) "" else formatDeviceControlledBadge(activeControllers, localFingerprint)
   val summaryLine = formatDeviceListSummary(
     profile = profile,
     isOnline = isOnline,
@@ -1367,6 +1494,8 @@ private fun ProfileCard(
             )
             if (isLiveSession) {
               MinimalTag("连接中", textColor = StatusSuccess)
+            } else if (controlledBadge.isNotEmpty()) {
+              MinimalTag(controlledBadge, textColor = Color(0xFF38BDF8))
             }
           }
           Text(
@@ -1623,10 +1752,15 @@ private fun DeviceDetailDialog(
   profile: ConnectionProfile,
   isLiveSession: Boolean,
   probeStatus: HostProbeStatus?,
+  localFingerprint: String,
+  kickingSessionId: String?,
+  kickFeedbackMessage: String?,
+  kickFeedbackIsError: Boolean,
   wallpaperBitmap: ImageBitmap?,
   wallpaperError: String?,
   onDismiss: () -> Unit,
   onConnect: () -> Unit,
+  onKickController: (sessionId: String) -> Unit,
   onOpenSettingSection: (ProfileSettingsSection) -> Unit,
   onOpenFileTransfer: () -> Unit,
   onDelete: () -> Unit,
@@ -1799,6 +1933,187 @@ private fun DeviceDetailDialog(
           modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+          val activeControllers = if (isOnline) probeStatus?.activeControllers.orEmpty() else emptyList()
+          var controlPanelExpanded by remember(profile.id) { mutableStateOf(true) }
+          var controlTimerNowMs by remember(profile.id) { mutableLongStateOf(System.currentTimeMillis()) }
+          LaunchedEffect(activeControllers.isNotEmpty(), controlPanelExpanded) {
+            if (activeControllers.isNotEmpty() && controlPanelExpanded) {
+              while (true) {
+                controlTimerNowMs = System.currentTimeMillis()
+                delay(1000L)
+              }
+            }
+          }
+
+          if (activeControllers.isNotEmpty()) {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(12.dp),
+              color = Color(0xFF102033),
+              border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.42f)),
+            ) {
+              Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    StatusDot(color = Color(0xFF38BDF8))
+                    Text(
+                      text = "被控中",
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.SemiBold,
+                      color = Color(0xFF38BDF8),
+                    )
+                  }
+                  OutlinedButton(
+                    onClick = { onKickController("") },
+                    enabled = kickingSessionId == null,
+                    modifier = Modifier.height(28.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                  ) {
+                    Text(
+                      text = if (kickingSessionId == "__ALL__") "断开中..." else "断开全部",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = Color(0xFFE0F2FE),
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                  }
+                }
+                HorizontalDivider(color = Color(0xFF38BDF8).copy(alpha = 0.18f))
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { controlPanelExpanded = !controlPanelExpanded }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "当前有 ${activeControllers.size} 台设备正在控制此电脑",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFBAE6FD),
+                  )
+                  MinimalVectorIcon(
+                    glyph = if (controlPanelExpanded) MinimalGlyph.CHEVRON_DOWN else MinimalGlyph.CHEVRON_RIGHT,
+                    tint = Color(0xFF7DD3FC),
+                    modifier = Modifier.size(14.dp),
+                  )
+                }
+                if (controlPanelExpanded) {
+                  Column(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .background(SurfaceBase.copy(alpha = 0.88f))
+                      .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    activeControllers.forEach { ctrl ->
+                      val isSelf = isControllerSelf(ctrl, localFingerprint)
+                      val protoLabel = formatControllerProtocolLabel(ctrl.protocol)
+                      val elapsed = formatControllerElapsed(ctrl.startedAtMs, controlTimerNowMs)
+                      val isKickingThis = kickingSessionId == ctrl.sessionId || kickingSessionId == "__ALL__"
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                      ) {
+                        Row(
+                          modifier = Modifier.weight(1f),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                          val isPc = ctrl.deviceType.equals("pc", ignoreCase = true)
+                          if (isPc) {
+                            WindowsOsBadge(online = true, modifier = Modifier.size(24.dp))
+                          } else {
+                            Surface(
+                              modifier = Modifier.size(24.dp),
+                              shape = RoundedCornerShape(6.dp),
+                              color = Color(0xFF1E3A5F),
+                              border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.35f)),
+                            ) {
+                              Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                  text = if (ctrl.deviceType.equals("android", ignoreCase = true)) "A" else "端",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  fontWeight = FontWeight.Bold,
+                                  color = Color(0xFF7DD3FC),
+                                )
+                              }
+                            }
+                          }
+                          Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                          ) {
+                            Row(
+                              verticalAlignment = Alignment.CenterVertically,
+                              horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                              Text(
+                                text = ctrl.deviceName.ifBlank { "未知设备" },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                              )
+                              if (isSelf) {
+                                MinimalTag("本机", textColor = StatusSuccess)
+                              }
+                            }
+                            Text(
+                              text = "$protoLabel · 连接时长 $elapsed",
+                              style = MaterialTheme.typography.labelSmall,
+                              color = TextMuted,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                            )
+                          }
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        OutlinedButton(
+                          onClick = { onKickController(ctrl.sessionId) },
+                          enabled = kickingSessionId == null,
+                          modifier = Modifier.height(28.dp),
+                          shape = RoundedCornerShape(8.dp),
+                          border = BorderStroke(1.dp, BorderStrong),
+                          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        ) {
+                          Text(
+                            text = if (isKickingThis) "断开中" else "断开",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                          )
+                        }
+                      }
+                    }
+                    if (!kickFeedbackMessage.isNullOrBlank()) {
+                      Text(
+                        text = kickFeedbackMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (kickFeedbackIsError) StatusDanger else StatusSuccess,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),

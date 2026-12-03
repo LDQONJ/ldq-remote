@@ -34,6 +34,8 @@ enum MsgType : uint8_t {
   MSG_CLIPBOARD_TEXT = 0x07,
   MSG_CARET_POS = 0x08,
   MSG_HOST_UPDATING = 0x09,
+  MSG_EXTEND_CONTROL = 0x0A,
+  MSG_SESSION_ENDED = 0x0B,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -759,6 +761,172 @@ inline bool recvFramedPacket(SOCKET sock, uint8_t& outType, std::vector<uint8_t>
     return recvAll(sock, outBody.data(), bodyLen);
   }
   return true;
+}
+
+struct SessionEndedInfo {
+  std::string reason;
+  std::string by;
+};
+
+namespace detail {
+
+inline void skipJsonWs(const std::string& s, size_t& pos) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+    ++pos;
+  }
+}
+
+inline void appendUtf8Codepoint(std::string& out, uint32_t cp) {
+  if (cp <= 0x7FU) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFU) {
+    out.push_back(static_cast<char>(0xC0U | ((cp >> 6) & 0x1FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0xFFFFU) {
+    out.push_back(static_cast<char>(0xE0U | ((cp >> 12) & 0x0FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else {
+    out.push_back(static_cast<char>(0xF0U | ((cp >> 18) & 0x07U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  }
+}
+
+inline bool parseHex4(const std::string& s, size_t pos, uint32_t& out) {
+  if (pos + 4 > s.size()) return false;
+  uint32_t val = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    char c = s[pos + i];
+    val <<= 4;
+    if (c >= '0' && c <= '9') val |= static_cast<uint32_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') val |= static_cast<uint32_t>(10 + c - 'a');
+    else if (c >= 'A' && c <= 'F') val |= static_cast<uint32_t>(10 + c - 'A');
+    else return false;
+  }
+  out = val;
+  return true;
+}
+
+inline bool readJsonString(const std::string& s, size_t& pos, std::string& out) {
+  out.clear();
+  if (pos >= s.size() || s[pos] != '"') return false;
+  ++pos;
+  while (pos < s.size()) {
+    char c = s[pos++];
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (pos >= s.size()) return false;
+      char esc = s[pos++];
+      switch (esc) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'u': {
+          uint32_t cp = 0;
+          if (parseHex4(s, pos, cp)) {
+            pos += 4;
+            appendUtf8Codepoint(out, cp);
+          }
+          break;
+        }
+        default: out.push_back(esc); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+inline bool skipJsonValue(const std::string& s, size_t& pos) {
+  skipJsonWs(s, pos);
+  if (pos >= s.size()) return false;
+  if (s[pos] == '"') {
+    std::string dummy;
+    return readJsonString(s, pos, dummy);
+  }
+  if (s[pos] == '{' || s[pos] == '[') {
+    char open = s[pos];
+    char close = (open == '{') ? '}' : ']';
+    int depth = 0;
+    while (pos < s.size()) {
+      char c = s[pos];
+      if (c == '"') {
+        std::string dummy;
+        if (!readJsonString(s, pos, dummy)) return false;
+        continue;
+      }
+      if (c == open) ++depth;
+      else if (c == close) {
+        --depth;
+        ++pos;
+        if (depth == 0) return true;
+        continue;
+      }
+      ++pos;
+    }
+    return false;
+  }
+  while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+         s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+    ++pos;
+  }
+  return true;
+}
+
+inline std::string extractJsonStringField(const std::string& json, const char* targetKey) {
+  if (!targetKey || *targetKey == '\0') return {};
+  size_t pos = 0;
+  skipJsonWs(json, pos);
+  if (pos >= json.size() || json[pos] != '{') return {};
+  ++pos;
+  while (pos < json.size()) {
+    skipJsonWs(json, pos);
+    if (pos < json.size() && json[pos] == '}') break;
+    std::string k;
+    if (!readJsonString(json, pos, k)) break;
+    skipJsonWs(json, pos);
+    if (pos >= json.size() || json[pos] != ':') break;
+    ++pos;
+    skipJsonWs(json, pos);
+    if (pos < json.size() && json[pos] == '"') {
+      std::string val;
+      if (!readJsonString(json, pos, val)) break;
+      if (k == targetKey) return val;
+    } else {
+      if (!skipJsonValue(json, pos)) break;
+    }
+    skipJsonWs(json, pos);
+    if (pos < json.size() && json[pos] == ',') ++pos;
+  }
+  return {};
+}
+
+}  // namespace detail
+
+inline bool parseSessionEnded(const uint8_t* data, size_t len, SessionEndedInfo& out) {
+  out = {};
+  std::string raw = (data && len > 0)
+      ? std::string(reinterpret_cast<const char*>(data), len)
+      : std::string{};
+  std::string reason = detail::extractJsonStringField(raw, "reason");
+  out.reason = (reason == "taken_over") ? "taken_over" : "kicked";
+  out.by = detail::extractJsonStringField(raw, "by");
+  return true;
+}
+
+inline std::string formatSessionEndedMessage(const std::string& reason, const std::string& by) {
+  if (reason == "taken_over") {
+    return !by.empty() ? ("当前远控已被 " + by + " 接管") : "当前远控已被其他设备接管";
+  }
+  return !by.empty() ? ("当前远控已被 " + by + " 远程断开") : "当前远控已被远程断开";
 }
 
 }  // namespace ldq_viewer::stream

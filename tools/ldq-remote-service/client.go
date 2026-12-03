@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,8 @@ type ClientConfig struct {
 	SkipUnreachableRelays bool          // Fail fast after Phase 1 when neither direct nor relay probes reply
 	IdentityDir           string            // Directory storing persistent client_identity.json
 	PeerFingerprint       string            // Optional pinned Windows host SHA-256 fingerprint (auto-discovered if empty)
+	DeviceName            string            // Friendly client device name shared on host control-status display
+	DeviceType            string            // Optional device type ("android" | "pc" | "tablet" | "mobile")
 	PortForwardRules      []PortForwardRule // Initial bidirectional TCP port forwarding rules
 	ForwardHub            *PortForwardHub   // Optional shared hub managed across hot route switches
 	DeferForwardHubAttach bool              // When true with ForwardHub, caller calls AttachSession manually
@@ -104,6 +107,8 @@ type TunnelStatus struct {
 	BytesReceived      uint64               `json:"bytesReceived"`
 	HostUpdating              bool                    `json:"hostUpdating,omitempty"`
 	HostUpdatingReason        string                  `json:"hostUpdatingReason,omitempty"`
+	SessionEndedReason        string                  `json:"sessionEndedReason,omitempty"` // "taken_over" | "kicked"
+	SessionEndedBy            string                  `json:"sessionEndedBy,omitempty"`
 	PortForwardStatuses       []PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
 	ReverseForwardUnsupported bool                    `json:"reverseForwardUnsupported,omitempty"`
 	Error                     string                  `json:"error,omitempty"`
@@ -176,6 +181,8 @@ type ClientSession struct {
 	lastError          string
 	hostUpdating       bool
 	hostUpdatingReason string
+	sessionEndedReason string
+	sessionEndedBy     string
 	prevSent           uint64
 	prevLost       uint64
 	mediaCli       *p2pMediaClient
@@ -437,6 +444,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					}
 				}
 				if authErr := verifyMutualAuthOverQUIC(dialPhaseCtx, qc, cfg.Token, identity.Fingerprint, preVerifiedFP); authErr == nil {
+					sendClientMetadataOverQUIC(dialPhaseCtx, qc, cfg.DeviceName, cfg.DeviceType)
 					if sess, sErr := finishPrePunchedSession(
 						ctx, cancel, cfg, identity, preDS, lanDS, wifiHint, qMux, qc, preRemote, preRtt,
 						expectedHostFP, preVerifiedFP, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
@@ -2115,6 +2123,7 @@ havePeer:
 		cleanupOnErr()
 		return nil, err
 	}
+	sendClientMetadataOverQUIC(dialPhaseCtx, qConn, cfg.DeviceName, cfg.DeviceType)
 
 	tcpLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -2232,6 +2241,8 @@ havePeer:
 			cause := context.Cause(qConn.Context())
 			if isHostUpdatingQUICError(cause) {
 				sess.markHostUpdating(HostUpdatingReason)
+			} else if endReason, endBy, ok := isSessionEndedQUICError(cause); ok {
+				sess.markSessionEnded(endReason, endBy)
 			} else if cause != nil {
 				sess.setLastErrorIfEmpty(cause.Error())
 			}
@@ -2940,6 +2951,43 @@ func verifyMutualAuthOverQUIC(
 	return nil
 }
 
+func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) {
+	if qConn == nil {
+		return
+	}
+	cleanName := SanitizeDeviceName(deviceName)
+	rawType := strings.TrimSpace(deviceType)
+	if cleanName == "" && rawType == "" {
+		return
+	}
+	metaJSON, err := json.Marshal(hostClientMeta{
+		DeviceName: cleanName,
+		DeviceType: sanitizeControllerDeviceType(cleanName, rawType),
+	})
+	if err != nil || len(metaJSON) == 0 || len(metaJSON) > 512 {
+		return
+	}
+	metaCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+	defer cancel()
+	st, err := qConn.OpenStreamSync(metaCtx)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	_ = st.SetDeadline(time.Now().Add(600 * time.Millisecond))
+
+	pkt := make([]byte, 3+len(metaJSON))
+	pkt[0] = streamTypeClientMeta
+	binary.BigEndian.PutUint16(pkt[1:3], uint16(len(metaJSON)))
+	copy(pkt[3:], metaJSON)
+	if _, err := st.Write(pkt); err != nil {
+		return
+	}
+	// Read 1-byte ACK so host stores metadata before stream/RDP open; EOF from legacy hosts is ignored.
+	var ack [1]byte
+	_, _ = io.ReadFull(st, ack[:])
+}
+
 func (s *ClientSession) acceptLocalTCP(ctx context.Context) {
 	for {
 		tcpConn, err := s.tcpLn.Accept()
@@ -2971,6 +3019,10 @@ func (s *ClientSession) ForwardTCP(ctx context.Context, tcpConn net.Conn) {
 	if err != nil {
 		if isHostUpdatingQUICError(err) || isHostUpdatingQUICError(context.Cause(s.qConn.Context())) {
 			s.markHostUpdating(HostUpdatingReason)
+		} else if endReason, endBy, ok := isSessionEndedQUICError(err); ok {
+			s.markSessionEnded(endReason, endBy)
+		} else if endReason, endBy, ok := isSessionEndedQUICError(context.Cause(s.qConn.Context())); ok {
+			s.markSessionEnded(endReason, endBy)
 		} else {
 			s.mu.Lock()
 			s.lastError = err.Error()
@@ -3005,6 +3057,10 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 			if err != nil {
 				if isHostUpdatingQUICError(err) || isHostUpdatingQUICError(context.Cause(s.qConn.Context())) {
 					s.markHostUpdating(HostUpdatingReason)
+				} else if endReason, endBy, ok := isSessionEndedQUICError(err); ok {
+					s.markSessionEnded(endReason, endBy)
+				} else if endReason, endBy, ok := isSessionEndedQUICError(context.Cause(s.qConn.Context())); ok {
+					s.markSessionEnded(endReason, endBy)
 				} else {
 					s.mu.Lock()
 					s.lastError = err.Error()
@@ -3015,6 +3071,9 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 			}
 			onHostUpdating := func() {
 				s.markHostUpdating(HostUpdatingReason)
+			}
+			onSessionEnded := func(endReason, endBy string) {
+				s.markSessionEnded(endReason, endBy)
 			}
 			if s.activeMode == ModeP2P && s.activeMux != nil {
 				peerUDP, _ := s.qConn.RemoteAddr().(*net.UDPAddr)
@@ -3053,7 +3112,7 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 				}
 				if ack[0] == 1 && mc != nil && peerUDP != nil {
 					mediaOwned = true
-					proxyStreamClientWithMediaRxCh(ctx, s.qConn, st, c, s.activeMux, mc, mediaRxCh, peerUDP,
+					proxyStreamClientWithMediaRxChAndEnded(ctx, s.qConn, st, c, s.activeMux, mc, mediaRxCh, peerUDP,
 						func(mcli *p2pMediaClient) {
 							s.setMediaClient(mcli)
 						},
@@ -3061,6 +3120,7 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 							s.recordHostMediaMetrics(rawLossPct, effLossPct, int(cwndKB), float64(rttMs), capKbps)
 						},
 						onHostUpdating,
+						onSessionEnded,
 					)
 					return
 				}
@@ -3071,11 +3131,12 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 					return
 				}
 			}
-			proxyStreamClientWithCallbacks(ctx, s.qConn, st, c, nil, nil, nil, nil,
+			proxyStreamClientWithCallbacksAndEnded(ctx, s.qConn, st, c, nil, nil, nil, nil,
 				func(lossPct, _ float64, cwndKB uint16, rttMs uint16, capKbps uint32) {
 					s.recordHostMediaMetrics(lossPct, lossPct, int(cwndKB), float64(rttMs), capKbps)
 				},
 				onHostUpdating,
+				onSessionEnded,
 			)
 		}(tcpConn)
 	}
@@ -3176,12 +3237,52 @@ func (s *ClientSession) markHostUpdating(reason string) {
 	s.mu.Unlock()
 }
 
+func (s *ClientSession) markSessionEnded(reason, by string) {
+	if s == nil {
+		return
+	}
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason != SessionEndedReasonTakenOver {
+		cleanReason = SessionEndedReasonKicked
+	}
+	cleanBy := SanitizeDeviceName(by)
+	s.mu.Lock()
+	if s.sessionEndedReason == "" {
+		s.sessionEndedReason = cleanReason
+		s.sessionEndedBy = cleanBy
+	}
+	s.mu.Unlock()
+	// Stop route monitor / keepalive MsgJoin ticks right away so the kicked client stops contesting.
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *ClientSession) SessionEnded() (reason, by string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	reason = s.sessionEndedReason
+	by = s.sessionEndedBy
+	s.mu.Unlock()
+	if reason != "" {
+		return reason, by
+	}
+	if s.qConn != nil && s.qConn.Context().Err() != nil {
+		if r, b, ok := isSessionEndedQUICError(context.Cause(s.qConn.Context())); ok {
+			return r, b
+		}
+	}
+	return "", ""
+}
+
 func (s *ClientSession) setLastErrorIfEmpty(msg string) {
 	if s == nil || msg == "" {
 		return
 	}
 	s.mu.Lock()
-	if s.lastError == "" && !s.hostUpdating {
+	if s.lastError == "" && !s.hostUpdating && s.sessionEndedReason == "" {
 		s.lastError = msg
 	}
 	s.mu.Unlock()
@@ -3292,6 +3393,8 @@ func (s *ClientSession) Status() TunnelStatus {
 	errMsg := s.lastError
 	hostUpdating := s.hostUpdating
 	hostUpdatingReason := s.hostUpdatingReason
+	sessionEndedReason := s.sessionEndedReason
+	sessionEndedBy := s.sessionEndedBy
 	var hostLossPct float64
 	var hostCwndKB int
 	var hostCapKbps uint32
@@ -3380,6 +3483,12 @@ func (s *ClientSession) Status() TunnelStatus {
 			hostUpdating = true
 			hostUpdatingReason = HostUpdatingReason
 		}
+		if !connected && sessionEndedReason == "" {
+			if r, b, ok := isSessionEndedQUICError(context.Cause(s.qConn.Context())); ok {
+				sessionEndedReason = r
+				sessionEndedBy = b
+			}
+		}
 	}
 	if hostUpdating && hostUpdatingReason == "" {
 		hostUpdatingReason = HostUpdatingReason
@@ -3429,6 +3538,8 @@ func (s *ClientSession) Status() TunnelStatus {
 		BytesReceived:             qStats.BytesReceived,
 		HostUpdating:              hostUpdating,
 		HostUpdatingReason:        hostUpdatingReason,
+		SessionEndedReason:        sessionEndedReason,
+		SessionEndedBy:            sessionEndedBy,
 		PortForwardStatuses:       fwdStatuses,
 		ReverseForwardUnsupported: revUnsupported,
 		Error:                     errMsg,
@@ -3829,6 +3940,8 @@ func finishPrePunchedSession(
 			cause := context.Cause(qc.Context())
 			if isHostUpdatingQUICError(cause) {
 				sess.markHostUpdating(HostUpdatingReason)
+			} else if endReason, endBy, ok := isSessionEndedQUICError(cause); ok {
+				sess.markSessionEnded(endReason, endBy)
 			} else if cause != nil {
 				sess.setLastErrorIfEmpty(cause.Error())
 			}

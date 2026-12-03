@@ -30,7 +30,12 @@ sealed interface RdpSessionState {
     val height: Int,
     val label: String,
   ) : RdpSessionState
-  data class Disconnected(val reason: String? = null) : RdpSessionState
+  data class Disconnected(
+    val reason: String? = null,
+    val isTakeoverOrKick: Boolean = false,
+    val operatorName: String = "",
+    val endKind: String = "",
+  ) : RdpSessionState
   data class HostUpdating(
     val hostLabel: String,
     val waitSeconds: Int = 0,

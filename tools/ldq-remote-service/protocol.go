@@ -41,6 +41,8 @@ const (
 	MsgPunchCoord      MsgType = "punch_coord"
 	MsgNatProbe        MsgType = "nat_probe"
 	MsgNatProbeResp    MsgType = "nat_probe_resp"
+	MsgSessionKick     MsgType = "session_kick"
+	MsgSessionKickAck  MsgType = "session_kick_ack"
 	MsgError           MsgType = "error"
 )
 
@@ -78,6 +80,17 @@ type ExtendDisplayOptions struct {
 	NativeMode     bool   `json:"nativeMode"`
 }
 
+// RemoteControllerInfo describes an active remote-control session (DirectStream or RDP)
+// currently attached to a Windows host. Extended displays and standalone file transfers are excluded.
+type RemoteControllerInfo struct {
+	SessionID   string `json:"sessionId"`
+	ClientFP    string `json:"clientFp"`             // 16-char lowercase hex prefix of controller cert fingerprint
+	DeviceName  string `json:"deviceName"`           // Sanitized friendly device name
+	DeviceType  string `json:"deviceType,omitempty"` // "android" | "pc" | "tablet" | "mobile" | ""
+	Protocol    string `json:"protocol"`             // "stream" | "rdp"
+	StartedAtMs int64  `json:"startedAtMs"`
+}
+
 type ControlPacket struct {
 	Type             MsgType               `json:"t"`
 	Room             string                `json:"r,omitempty"`
@@ -106,6 +119,9 @@ type ControlPacket struct {
 	WallpaperHash    string                `json:"wh,omitempty"`
 	RelayRttMs       int64                 `json:"rrtt,omitempty"`
 	RelayDisabled    bool                  `json:"rd,omitempty"`
+	RelayMux         bool                  `json:"rmux,omitempty"`
+	CtrlStatusBlob   string                `json:"csb,omitempty"`
+	E2EBlob          string                `json:"eb,omitempty"`
 	ExtendDeviceName string                `json:"edn,omitempty"`
 	ExtendScreenW    int                   `json:"esw,omitempty"`
 	ExtendScreenH    int                   `json:"esh,omitempty"`
@@ -115,6 +131,47 @@ type ControlPacket struct {
 	AggressivePunch  bool                  `json:"ap,omitempty"`
 	PunchID          string                `json:"pid,omitempty"`
 	PunchPlan        *AggressivePunchPlan  `json:"pp,omitempty"`
+}
+
+// relayMuxMagic prefixes UDP datagrams multiplexed between a Relay server and a Host
+// so multiple clients sharing the same room on the same relay can maintain isolated
+// QUIC connections without overwriting each other's route or dropping end-of-session frames.
+// Byte 0 (0x1F) keeps QUIC Fixed Bit (0x40) clear and avoids control (0x1D) & media (0x1E).
+var relayMuxMagic = [4]byte{0x1F, 'L', 'R', 'M'}
+
+const relayMuxHeaderBytes = 8 // [4B magic][4B uint32BE slotID]
+
+func isRelayMuxPacket(b []byte) bool {
+	return len(b) > relayMuxHeaderBytes &&
+		b[0] == relayMuxMagic[0] &&
+		b[1] == relayMuxMagic[1] &&
+		b[2] == relayMuxMagic[2] &&
+		b[3] == relayMuxMagic[3]
+}
+
+func wrapRelayMuxPacket(dst, payload []byte, slotID uint32) []byte {
+	need := relayMuxHeaderBytes + len(payload)
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	copy(dst[0:4], relayMuxMagic[:])
+	binary.BigEndian.PutUint32(dst[4:8], slotID)
+	copy(dst[relayMuxHeaderBytes:], payload)
+	return dst
+}
+
+func unwrapRelayMuxPacket(raw []byte) (slotID uint32, inner []byte, ok bool) {
+	if !isRelayMuxPacket(raw) {
+		return 0, nil, false
+	}
+	slotID = binary.BigEndian.Uint32(raw[4:8])
+	inner = raw[relayMuxHeaderBytes:]
+	if slotID == 0 || len(inner) == 0 {
+		return 0, nil, false
+	}
+	return slotID, inner, true
 }
 
 func isControlPacket(b []byte) bool {

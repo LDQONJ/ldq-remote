@@ -99,6 +99,8 @@ class DirectStreamEngine(
   @Volatile private var recoveryStreamRetries: Int = 0
   @Volatile private var sessionEstablished: Boolean = false
   @Volatile private var transientReconnectAttempts: Int = 0
+  @Volatile private var sessionEndedReason: String = ""
+  @Volatile private var sessionEndedBy: String = ""
   @Volatile private var latestTunnelStatus: TunnelStatusSnapshot? = null
   @Volatile private var preferredTunnelRoute: String = ""
   @Volatile private var preferredTunnelAddr: String = ""
@@ -322,6 +324,8 @@ class DirectStreamEngine(
       recoveryStreamRetries = 0
       sessionEstablished = false
       transientReconnectAttempts = 0
+      sessionEndedReason = ""
+      sessionEndedBy = ""
       hostUpdateRecovery.cancel()
     }
     val inHostUpdateRecovery = hostUpdateRecovery.isActive()
@@ -1169,6 +1173,43 @@ class DirectStreamEngine(
     return maxOf(snapRtt, hostRtt, decayedRxSpikeMs(nowNs))
   }
 
+  private fun enterSessionEnded(reason: String, by: String) {
+    synchronized(recoveryTransitionLock) {
+      val kind = if (reason.trim() == "taken_over") "taken_over" else "kicked"
+      val cleanBy = by.trim()
+      sessionEndedReason = kind
+      sessionEndedBy = cleanBy
+      manualDisconnect = true
+      sessionEstablished = false
+      transientReconnectAttempts = 0
+      hostUpdateRecovery.cancel()
+      ioGeneration.incrementAndGet()
+      cleanupConnection()
+      _sessionState.value = RdpSessionState.Disconnected(
+        reason = DirectStreamProtocol.formatSessionEndedMessage(kind, cleanBy),
+        isTakeoverOrKick = true,
+        operatorName = cleanBy,
+        endKind = kind,
+      )
+    }
+  }
+
+  private fun checkSessionEndedFromTunnel(): Boolean {
+    val curReason = sessionEndedReason
+    if (curReason.isNotBlank()) {
+      enterSessionEnded(curReason, sessionEndedBy)
+      return true
+    }
+    val h = activeTunnelHandle
+    val snap = if (h > 0L) tunnelManager.getStatus(h) else latestTunnelStatus
+    if (snap != null && snap.sessionEndedReason.isNotBlank()) {
+      latestTunnelStatus = snap
+      enterSessionEnded(snap.sessionEndedReason, snap.sessionEndedBy)
+      return true
+    }
+    return false
+  }
+
   private fun enterHostUpdateWait(profile: ConnectionProfile) {
     ioGeneration.incrementAndGet()
     cleanupConnection()
@@ -1201,6 +1242,7 @@ class DirectStreamEngine(
   ) {
     synchronized(recoveryTransitionLock) {
       if (gen != ioGeneration.get()) return
+      if (checkSessionEndedFromTunnel()) return
       if (tunnelUpdating && !hostUpdateRecovery.isActive()) {
         activeProfile?.let { enterHostUpdateWait(it) }
         return
@@ -1268,6 +1310,7 @@ class DirectStreamEngine(
         tunnelSnap = tunnelSnap,
         currentPreferredRoute = preferredTunnelRoute,
         currentPreferredAddr = preferredTunnelAddr,
+        sessionEndedReason = sessionEndedReason,
       )
       if (!plan.shouldRetry || prof == null) {
         ioGeneration.incrementAndGet()
@@ -1438,6 +1481,12 @@ class DirectStreamEngine(
             break
           }
 
+          DirectStreamProtocol.MSG_SESSION_ENDED -> {
+            val ended = DirectStreamProtocol.parseSessionEnded(pkt.payload)
+            enterSessionEnded(ended.reason, ended.by)
+            return
+          }
+
           DirectStreamProtocol.MSG_EXTEND_CONTROL -> {
             val ev = DirectStreamProtocol.parseExtendControl(pkt.payload) ?: continue
             _extendControlEvents.tryEmit(ev)
@@ -1460,6 +1509,7 @@ class DirectStreamEngine(
         }
       }
       if (gen != ioGeneration.get()) return
+      if (checkSessionEndedFromTunnel()) return
       val tunnelUpdating = hostUpdatingSeen ||
         (activeTunnelHandle > 0L && tunnelManager.getStatus(activeTunnelHandle)?.hostUpdating == true)
       val errMsg = if (!videoInfoReceived) {
@@ -1475,6 +1525,7 @@ class DirectStreamEngine(
         errorMessage = errMsg,
       )
     } catch (_: SocketTimeoutException) {
+      if (checkSessionEndedFromTunnel()) return
       handleConnectionLossOrRecovery(
         gen = gen,
         tunnelUpdating = hostUpdatingSeen,
@@ -1483,6 +1534,7 @@ class DirectStreamEngine(
       )
     } catch (t: Throwable) {
       if (gen != ioGeneration.get()) return
+      if (checkSessionEndedFromTunnel()) return
       val tunnelUpdating = hostUpdatingSeen ||
         (activeTunnelHandle > 0L && tunnelManager.getStatus(activeTunnelHandle)?.hostUpdating == true)
       handleConnectionLossOrRecovery(
@@ -1923,6 +1975,12 @@ class DirectStreamEngine(
 
         val curProf = activeProfile
         val tunnelSnap = latestTunnelStatus
+        if (sessionEndedReason.isNotBlank() || tunnelSnap?.sessionEndedReason?.isNotBlank() == true) {
+          val reason = tunnelSnap?.sessionEndedReason?.ifBlank { sessionEndedReason } ?: sessionEndedReason
+          val by = tunnelSnap?.sessionEndedBy?.ifBlank { sessionEndedBy } ?: sessionEndedBy
+          enterSessionEnded(reason, by)
+          return@scheduleWithFixedDelay
+        }
         if (tunnelSnap?.hostUpdating == true && curProf != null) {
           enterHostUpdateWait(curProf)
           return@scheduleWithFixedDelay
@@ -2171,8 +2229,11 @@ class DirectStreamEngine(
       tunnelSnap: TunnelStatusSnapshot?,
       currentPreferredRoute: String,
       currentPreferredAddr: String,
+      sessionEndedReason: String = "",
     ): TransientReconnectPlan {
       if (manualDisconnect ||
+        sessionEndedReason.isNotBlank() ||
+        tunnelSnap?.sessionEndedReason?.isNotBlank() == true ||
         !sessionEstablished ||
         profile == null ||
         profile.transportMode == TransportMode.DIRECT_TCP ||

@@ -31,18 +31,19 @@ type HostProbeTarget struct {
 }
 
 type HostProbeResult struct {
-	ProfileID      string             `json:"profileId"`
-	Online         bool               `json:"online"`
-	LatencyMs      int64              `json:"latencyMs,omitempty"`
-	ProbeRoute     string             `json:"probeRoute,omitempty"` // "lan" | "p2p" | "relay" | "direct"
-	HostLastSeenMs int64              `json:"hostLastSeenMs,omitempty"`
-	HostName       string             `json:"hostName,omitempty"`
-	WallpaperHash  string             `json:"wallpaperHash,omitempty"`
-	PeerFP         string             `json:"peerFingerprint,omitempty"`
-	ServerAddrs    []string           `json:"serverAddrs,omitempty"`
-	RelayServers   []RelayServerEntry `json:"relayServers,omitempty"`
-	RelayDisabled  bool               `json:"relayDisabled,omitempty"`
-	Error          string             `json:"error,omitempty"`
+	ProfileID         string                 `json:"profileId"`
+	Online            bool                   `json:"online"`
+	LatencyMs         int64                  `json:"latencyMs,omitempty"`
+	ProbeRoute        string                 `json:"probeRoute,omitempty"` // "lan" | "p2p" | "relay" | "direct"
+	HostLastSeenMs    int64                  `json:"hostLastSeenMs,omitempty"`
+	HostName          string                 `json:"hostName,omitempty"`
+	WallpaperHash     string                 `json:"wallpaperHash,omitempty"`
+	ActiveControllers []RemoteControllerInfo `json:"activeControllers,omitempty"`
+	PeerFP            string                 `json:"peerFingerprint,omitempty"`
+	ServerAddrs       []string               `json:"serverAddrs,omitempty"`
+	RelayServers      []RelayServerEntry     `json:"relayServers,omitempty"`
+	RelayDisabled     bool                   `json:"relayDisabled,omitempty"`
+	Error             string                 `json:"error,omitempty"`
 }
 
 var probeIdentityCache sync.Map // stateDir -> fingerprint
@@ -306,6 +307,9 @@ func probeTunnelTargets(
 		hostLastSeenMs    int64
 		hostName          string
 		wallpaperHash     string
+		ctrlStatusSeen    bool
+		ctrlStatusGen     uint64
+		activeControllers []RemoteControllerInfo
 		peerFP            string
 		serverAddrs       []string
 		settled           bool
@@ -512,6 +516,9 @@ func probeTunnelTargets(
 			r.HostLastSeenMs = qm.hostLastSeenMs
 			r.HostName = qm.hostName
 			r.WallpaperHash = qm.wallpaperHash
+			if len(qm.activeControllers) > 0 {
+				r.ActiveControllers = append([]RemoteControllerInfo(nil), qm.activeControllers...)
+			}
 			r.PeerFP = qm.peerFP
 			r.ServerAddrs = append([]string(nil), qm.serverAddrs...)
 			r.RelayServers = append([]RelayServerEntry(nil), qm.relayEntries...)
@@ -677,6 +684,13 @@ func probeTunnelTargets(
 			if pkt.WallpaperHash != "" {
 				qm.wallpaperHash = pkt.WallpaperHash
 			}
+			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
+				if gen, ctrls, decOk := OpenHostControlStatus(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
+					qm.ctrlStatusSeen = true
+					qm.ctrlStatusGen = gen
+					qm.activeControllers = ctrls
+				}
+			}
 			qm.peerFP = offerFP
 			if len(pkt.LocalAddrs) > 0 {
 				offerCands := make([]CandidateEndpoint, 0, len(pkt.LocalAddrs))
@@ -826,8 +840,20 @@ func probeTunnelTargets(
 		if pkt.WallpaperHash != "" {
 			qm.wallpaperHash = pkt.WallpaperHash
 		}
-		if normPeer := NormalizeFingerprint(pkt.PeerFP); normPeer != "" {
+		normPeer := NormalizeFingerprint(pkt.PeerFP)
+		if normPeer != "" {
 			qm.peerFP = normPeer
+		}
+		targetHostFP := normPeer
+		if targetHostFP == "" {
+			targetHostFP = qm.expectedFP
+		}
+		if pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
+			if gen, ctrls, decOk := OpenHostControlStatus(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
+				qm.ctrlStatusSeen = true
+				qm.ctrlStatusGen = gen
+				qm.activeControllers = ctrls
+			}
 		}
 		if qm.hostLastSeenMs == 0 || pkt.HostLastSeenMs < qm.hostLastSeenMs {
 			qm.hostLastSeenMs = pkt.HostLastSeenMs

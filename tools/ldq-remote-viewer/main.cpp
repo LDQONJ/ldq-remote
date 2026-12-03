@@ -39,7 +39,7 @@ constexpr UINT_PTR kTimerResizeNoticeClear = 5;
 constexpr UINT_PTR kTimerStreamAutoRecover = 6;
 
 struct StreamUiEvent {
-  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, DISCONNECTED, FATAL_ERROR, STATS } kind = Kind::STATS;
+  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS } kind = Kind::STATS;
   int width = 0;
   int height = 0;
   double fps = 0.0;
@@ -47,6 +47,8 @@ struct StreamUiEvent {
   int64_t retransTotal = -1;
   std::string codecTag;
   std::string message;
+  std::string reason;
+  std::string by;
 };
 
 using SetDpiAwarenessCtxFn = BOOL(WINAPI*)(HANDLE);
@@ -111,6 +113,9 @@ struct ViewerApp {
   bool isAdaptingResolution = false;
   bool isHostUpdating = false;
   bool isReconnecting = false;
+  bool isSessionEnded = false;
+  std::string sessionEndedReason;
+  std::string sessionEndedBy;
   bool userClosed = false;
   int hostUpdatingWaitSec = 0;
   ULONGLONG hostUpdatingStartedTick = 0;
@@ -224,7 +229,9 @@ void refreshHudState(ViewerApp* app) {
       app->isAdaptingResolution,
       app->isHostUpdating,
       app->hostUpdatingWaitSec,
-      app->isReconnecting);
+      app->isReconnecting,
+      app->isSessionEnded,
+      app->sessionEndedReason);
 }
 
 void setTransientStatusNotice(ViewerApp* app, std::string msg, UINT durationMs = 5000) {
@@ -381,8 +388,47 @@ void clearHostUpdatingState(ViewerApp* app) {
   }
 }
 
-void enterHostUpdatingState(ViewerApp* app, int waitSec, const std::string& msg) {
+void clearSessionEndedState(ViewerApp* app) {
+  if (!app) return;
+  app->isSessionEnded = false;
+  app->sessionEndedReason.clear();
+  app->sessionEndedBy.clear();
+}
+
+void enterSessionEndedState(
+    ViewerApp* app,
+    const std::string& reason,
+    const std::string& by,
+    const std::string& msg) {
   if (!app || app->userClosed) return;
+  const bool newlyEntered = !app->isSessionEnded;
+  app->isSessionEnded = true;
+  app->sessionEndedReason = (reason == "taken_over") ? "taken_over" : "kicked";
+  app->sessionEndedBy = by;
+  app->isHostUpdating = false;
+  app->isReconnecting = false;
+  app->isConnected = false;
+  app->isConnecting = false;
+  app->isAdaptingResolution = false;
+  app->transientNoticeActive = false;
+  app->hostUpdatingWaitSec = 0;
+  app->hostUpdatingStartedTick = 0;
+  if (app->mainHwnd) {
+    KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
+    KillTimer(app->mainHwnd, kTimerResizeNoticeClear);
+    KillTimer(app->mainHwnd, kTimerStreamAutoRecover);
+    KillTimer(app->mainHwnd, kTimerPostLoginSync);
+  }
+  app->statusNotice = !msg.empty() ? msg : stream::formatSessionEndedMessage(app->sessionEndedReason, app->sessionEndedBy);
+  if (newlyEntered && app->isDirectStream) {
+    app->directStream.releaseAllHeldKeys();
+  }
+  syncInterceptAndHud(app);
+  refreshHudState(app);
+}
+
+void enterHostUpdatingState(ViewerApp* app, int waitSec, const std::string& msg) {
+  if (!app || app->userClosed || app->isSessionEnded) return;
   const bool newlyEntered = !app->isHostUpdating;
   app->isHostUpdating = true;
   app->isReconnecting = false;
@@ -409,7 +455,7 @@ void enterHostUpdatingState(ViewerApp* app, int waitSec, const std::string& msg)
 }
 
 void enterReconnectingState(ViewerApp* app, const std::string& msg) {
-  if (!app || app->userClosed || app->isHostUpdating) return;
+  if (!app || app->userClosed || app->isHostUpdating || app->isSessionEnded) return;
   const bool newlyEntered = !app->isReconnecting;
   app->isReconnecting = true;
   app->isConnected = false;
@@ -900,14 +946,14 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           app->hud.syncZOrder();
           app->hud.tickElapsed();
         } else if (wp == kTimerStreamAutoRecover) {
-          if (app && !app->userClosed && app->isReconnecting && !app->isHostUpdating && !app->isConnected) {
+          if (app && !app->userClosed && !app->isSessionEnded && app->isReconnecting && !app->isHostUpdating && !app->isConnected) {
             app->ctrl.sendRetryReconnect();
           } else {
             KillTimer(hwnd, kTimerStreamAutoRecover);
           }
         } else if (wp == kTimerRdpAutoRecover) {
           KillTimer(hwnd, kTimerRdpAutoRecover);
-          if (app && !app->isDirectStream && !app->userClosed && !app->rdp.isConnected()) {
+          if (app && !app->isDirectStream && !app->userClosed && !app->isSessionEnded && !app->rdp.isConnected()) {
             app->isConnecting = true;
             refreshHudState(app);
             app->rdp.reconnectTarget(
@@ -928,7 +974,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           }
           if (app->transientNoticeActive) {
             app->transientNoticeActive = false;
-            if (!app->isHostUpdating && !app->isReconnecting && !app->statusNotice.empty()) {
+            if (!app->isHostUpdating && !app->isReconnecting && !app->isSessionEnded && !app->statusNotice.empty()) {
               app->statusNotice.clear();
               cleared = true;
             }
@@ -1008,6 +1054,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           switch (ev.kind) {
             case StreamUiEvent::Kind::CONNECTED: {
               clearHostUpdatingState(app);
+              clearSessionEndedState(app);
               app->isConnecting = false;
               app->isConnected = true;
               app->isAdaptingResolution = false;
@@ -1029,6 +1076,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               enterHostUpdatingState(app, 0, ev.message);
               break;
             }
+            case StreamUiEvent::Kind::SESSION_ENDED: {
+              enterSessionEndedState(app, ev.reason, ev.by, ev.message);
+              break;
+            }
             case StreamUiEvent::Kind::RESIZING: {
               app->isAdaptingResolution = true;
               app->transientNoticeActive = false;
@@ -1044,7 +1095,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               break;
             case StreamUiEvent::Kind::DISCONNECTED:
             case StreamUiEvent::Kind::FATAL_ERROR:
-              if (!app->userClosed && !app->isHostUpdating) {
+              if (!app->userClosed && !app->isHostUpdating && !app->isSessionEnded) {
                 const std::string fallbackMsg = ev.message.empty()
                     ? "网络波动，正在尝试恢复"
                     : ev.message;
@@ -1083,8 +1134,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
           } else if (m.cmd == "host_updating") {
             enterHostUpdatingState(app, m.waitSec, m.message);
+          } else if (m.cmd == "session_ended") {
+            enterSessionEndedState(app, m.sessionEndedReason, m.sessionEndedBy, m.message);
           } else if (m.cmd == "reconnect" && !m.reconnectHost.empty() && m.reconnectPort > 0) {
             clearHostUpdatingState(app);
+            clearSessionEndedState(app);
             app->transientNoticeActive = false;
             app->cfg.host = m.reconnectHost;
             app->cfg.port = m.reconnectPort;
@@ -1438,6 +1492,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     setTempInterceptSuspended(app.get(), false, "panel_resume");
   };
   hudCb.onRetryReconnect = [&]() {
+    if (app->isSessionEnded) {
+      app->statusNotice = "正在重新接管...";
+      app->ctrl.sendRetryReconnect();
+      refreshHudState(app.get());
+      return;
+    }
     if (app->hostUpdatingStartedTick == 0) {
       app->hostUpdatingStartedTick = GetTickCount64();
       app->hostUpdatingWaitSec = 0;
@@ -1522,6 +1582,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       ev.message = "更新完成后将自动重连";
       pushStreamEv(std::move(ev));
     };
+    dsCb.onSessionEnded = [pushStreamEv](const std::string& reason, const std::string& by) {
+      StreamUiEvent ev{};
+      ev.kind = StreamUiEvent::Kind::SESSION_ENDED;
+      ev.reason = reason;
+      ev.by = by;
+      ev.message = stream::formatSessionEndedMessage(reason, by);
+      pushStreamEv(std::move(ev));
+    };
     dsCb.onDisconnected = [pushStreamEv]() {
       StreamUiEvent ev{};
       ev.kind = StreamUiEvent::Kind::DISCONNECTED;
@@ -1575,6 +1643,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
       app->rdpRecoverAttempts = 0;
       clearHostUpdatingState(app.get());
+      clearSessionEndedState(app.get());
       app->isConnecting = false;
       app->isConnected = true;
       app->statusNotice.clear();
@@ -1591,6 +1660,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
       app->rdpRecoverAttempts = 0;
       clearHostUpdatingState(app.get());
+      clearSessionEndedState(app.get());
       app->isConnecting = false;
       app->isConnected = true;
       app->statusNotice.clear();
@@ -1617,12 +1687,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     };
     rdpCb.onAutoReconnecting = [&](int, int) {
       KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
+      if (app->isSessionEnded) return;
       enterReconnectingState(app.get(), "网络波动，正在尝试恢复");
     };
     rdpCb.onAutoReconnected = [&]() {
       KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
       app->rdpRecoverAttempts = 0;
       clearHostUpdatingState(app.get());
+      clearSessionEndedState(app.get());
       app->isConnecting = false;
       app->isConnected = true;
       app->statusNotice.clear();
@@ -1634,7 +1706,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     rdpCb.onDisconnected = [&](int reasonCode, const std::string& reasonText) {
       app->isConnected = false;
       syncInterceptAndHud(app.get());
-      if (app->isHostUpdating) {
+      if (app->isSessionEnded || app->isHostUpdating) {
         app->isConnecting = false;
         refreshHudState(app.get());
         return;
@@ -1664,7 +1736,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       app->isConnected = false;
       app->isConnecting = false;
       syncInterceptAndHud(app.get());
-      if (app->isHostUpdating) {
+      if (app->isSessionEnded || app->isHostUpdating) {
         refreshHudState(app.get());
         return;
       }

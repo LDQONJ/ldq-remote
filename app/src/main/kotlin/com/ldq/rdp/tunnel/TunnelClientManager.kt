@@ -49,6 +49,8 @@ data class TunnelEndpointConfig(
   val peerFingerprint: String = "",
   val preferredRoute: String = "",
   val preferredAddr: String = "",
+  val deviceName: String = "",
+  val deviceType: String = "android",
   val portForwards: List<PortForwardRule> = emptyList(),
 )
 
@@ -69,6 +71,20 @@ data class PairHostResult(
   val wallpaperHash: String = "",
 )
 
+data class RemoteControllerInfo(
+  val sessionId: String,
+  val clientFp: String,
+  val deviceName: String,
+  val deviceType: String = "",
+  val protocol: String = "",
+  val startedAtMs: Long = 0L,
+)
+
+data class KickRemoteSessionResult(
+  val kickedCount: Int,
+  val controllers: List<RemoteControllerInfo> = emptyList(),
+)
+
 data class HostProbeStatus(
   val profileId: String,
   val online: Boolean = false,
@@ -79,6 +95,7 @@ data class HostProbeStatus(
   val hostName: String = "",
   val wallpaperHash: String = "",
   val peerFingerprint: String = "",
+  val activeControllers: List<RemoteControllerInfo> = emptyList(),
   val error: String = "",
 )
 
@@ -143,6 +160,8 @@ data class TunnelStatusSnapshot(
   val relayDisabled: Boolean = false,
   val hostUpdating: Boolean = false,
   val hostUpdatingReason: String = "",
+  val sessionEndedReason: String = "",
+  val sessionEndedBy: String = "",
   val portForwardStatuses: List<PortForwardStatus> = emptyList(),
   val reverseForwardUnsupported: Boolean = false,
 )
@@ -195,6 +214,9 @@ interface TunnelBridge {
 
   fun fileOpJson(handle: Long, requestJson: String): String =
     """{"ok":false,"error":"bridge does not support file transfer"}"""
+
+  fun kickRemoteSessionJson(requestJson: String): String =
+    """{"ok":false,"error":"bridge does not support remote session kick"}"""
 }
 
 object JniTunnelBridge : TunnelBridge {
@@ -232,6 +254,12 @@ object JniTunnelBridge : TunnelBridge {
 
   override fun fileOpJson(handle: Long, requestJson: String): String =
     NativeTunnel.nativeFileOpJson(handle, requestJson)
+
+  override fun kickRemoteSessionJson(requestJson: String): String = runCatching {
+    NativeTunnel.nativeKickRemoteSessionJson(requestJson)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "断开远控失败")}}"""
+  }
 }
 
 class TunnelClientManager(
@@ -622,6 +650,31 @@ class TunnelClientManager(
     return parseProbeResponse(bridge.probeHostsJson(reqJson))
   }
 
+  fun kickRemoteSession(
+    profile: ConnectionProfile,
+    identityDir: String,
+    sessionId: String = "",
+    timeoutMs: Int = 2600,
+  ): Result<KickRemoteSessionResult> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val endpoint = resolveEndpointConfig(profile, identityDir)
+    if (endpoint.serverHost.isBlank() && endpoint.relayServers.isEmpty()) {
+      return Result.failure(IllegalStateException("未配置可用的中转服务器或房间信息"))
+    }
+    val reqJson = buildKickRemoteSessionJson(
+      endpoint = endpoint,
+      sessionId = sessionId,
+      deviceName = defaultAndroidDeviceName(),
+      timeoutMs = timeoutMs,
+    )
+    syncWifiNetworkHint()
+    return parseKickRemoteSessionResponse(bridge.kickRemoteSessionJson(reqJson))
+  }
+
   fun fetchWallpaper(
     profile: ConnectionProfile,
     identityDir: String,
@@ -933,8 +986,15 @@ class TunnelClientManager(
         peerFingerprint = profile.peerCertFingerprint.trim(),
         preferredRoute = preferredRoute.trim(),
         preferredAddr = preferredAddr.trim(),
+        deviceName = defaultAndroidDeviceName(),
+        deviceType = "android",
         portForwards = normalizePortForwardRules(profile.portForwards),
       )
+    }
+
+    fun defaultAndroidDeviceName(): String {
+      val model = runCatching { android.os.Build.MODEL }.getOrNull()?.trim()
+      return if (!model.isNullOrEmpty()) model else "Android 设备"
     }
 
     fun buildStartConfigJson(cfg: TunnelEndpointConfig): String = buildString {
@@ -974,9 +1034,75 @@ class TunnelClientManager(
       if (cfg.skipUnreachableRelays) {
         append("\"skipUnreachableRelays\":true,")
       }
+      val devName = cfg.deviceName.trim().ifBlank { defaultAndroidDeviceName() }
+      val devType = cfg.deviceType.trim().ifBlank { "android" }
+      append("\"deviceName\":").append(quoteJson(devName)).append(',')
+      append("\"deviceType\":").append(quoteJson(devType)).append(',')
       append("\"identityDir\":").append(quoteJson(cfg.identityDir)).append(',')
       append("\"peerFingerprint\":").append(quoteJson(cfg.peerFingerprint))
       append('}')
+    }
+
+    fun buildKickRemoteSessionJson(
+      endpoint: TunnelEndpointConfig,
+      sessionId: String = "",
+      deviceName: String = defaultAndroidDeviceName(),
+      timeoutMs: Int = 2600,
+    ): String = buildString {
+      append('{')
+      append("\"serverHost\":").append(quoteJson(endpoint.serverHost)).append(',')
+      if (endpoint.relayServers.isNotEmpty()) {
+        append("\"relayServers\":")
+        appendRelayServersArrayJson(this, endpoint.relayServers)
+        append(',')
+      }
+      append("\"serverPort\":").append(endpoint.serverPort).append(',')
+      append("\"room\":").append(quoteJson(endpoint.room)).append(',')
+      append("\"token\":").append(quoteJson(endpoint.token)).append(',')
+      if (endpoint.serverToken.isNotBlank()) {
+        append("\"serverToken\":").append(quoteJson(endpoint.serverToken)).append(',')
+      }
+      append("\"peerFingerprint\":").append(quoteJson(endpoint.peerFingerprint)).append(',')
+      append("\"identityDir\":").append(quoteJson(endpoint.identityDir)).append(',')
+      if (sessionId.isNotBlank()) {
+        append("\"sessionId\":").append(quoteJson(sessionId.trim())).append(',')
+      }
+      append("\"deviceName\":").append(quoteJson(deviceName.trim().ifBlank { defaultAndroidDeviceName() })).append(',')
+      append("\"timeoutMs\":").append(timeoutMs.coerceIn(500, 10000))
+      append('}')
+    }
+
+    fun parseKickRemoteSessionResponse(rawJson: String): Result<KickRemoteSessionResult> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (rawObj["ok"]?.toString() != "true") {
+        throw IllegalStateException(rawObj["error"]?.toString()?.takeIf { it.isNotBlank() } ?: "断开远控会话失败")
+      }
+      KickRemoteSessionResult(
+        kickedCount = rawObj["kickedCount"]?.toString()?.toIntOrNull() ?: 0,
+        controllers = parseRemoteControllerList(rawObj["controllers"]),
+      )
+    }
+
+    private fun parseRemoteControllerList(raw: Any?): List<RemoteControllerInfo> {
+      val list = raw as? List<*> ?: return emptyList()
+      if (list.isEmpty()) return emptyList()
+      val out = mutableListOf<RemoteControllerInfo>()
+      for (entry in list) {
+        val obj = entry as? Map<*, *> ?: continue
+        val sid = obj["sessionId"]?.toString().orEmpty()
+        val fp = obj["clientFp"]?.toString().orEmpty()
+        val name = obj["deviceName"]?.toString().orEmpty().ifBlank { "未知设备" }
+        if (sid.isBlank() && fp.isBlank()) continue
+        out += RemoteControllerInfo(
+          sessionId = sid,
+          clientFp = fp,
+          deviceName = name,
+          deviceType = obj["deviceType"]?.toString().orEmpty(),
+          protocol = obj["protocol"]?.toString().orEmpty(),
+          startedAtMs = obj["startedAtMs"]?.toString()?.toLongOrNull() ?: 0L,
+        )
+      }
+      return out
     }
 
     fun buildPairRequestJson(
@@ -1103,6 +1229,7 @@ class TunnelClientManager(
           hostName = obj["hostName"]?.toString().orEmpty(),
           wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
           peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
+          activeControllers = parseRemoteControllerList(obj["activeControllers"]),
           error = obj["error"]?.toString().orEmpty(),
         )
       }
@@ -1412,6 +1539,8 @@ class TunnelClientManager(
         relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
         hostUpdating = rawObj["hostUpdating"]?.toString() == "true",
         hostUpdatingReason = rawObj["hostUpdatingReason"]?.toString().orEmpty(),
+        sessionEndedReason = rawObj["sessionEndedReason"]?.toString().orEmpty(),
+        sessionEndedBy = rawObj["sessionEndedBy"]?.toString().orEmpty(),
         portForwardStatuses = parsePortForwardStatuses(rawObj["portForwardStatuses"]),
         reverseForwardUnsupported = rawObj["reverseForwardUnsupported"]?.toString() == "true",
       )

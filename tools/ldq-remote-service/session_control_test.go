@@ -1,0 +1,675 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
+	room := "room-privacy"
+	hostFP := strings.Repeat("AB", 32)
+	roomToken := "super-secret-room-token"
+
+	blob0 := SealHostControlStatus(room, hostFP, roomToken, 1, nil)
+	if blob0 == "" {
+		t.Fatalf("expected non-empty sealed status blob even with 0 controllers")
+	}
+
+	ctrl1 := []RemoteControllerInfo{
+		{
+			SessionID:   "s1-abcd",
+			ClientFP:    strings.Repeat("12", 8),
+			DeviceName:  "Galaxy Tab S8+",
+			DeviceType:  "android",
+			Protocol:    "stream",
+			StartedAtMs: 1733180000000,
+		},
+	}
+	blob1 := SealHostControlStatus(room, hostFP, roomToken, 2, ctrl1)
+	if blob1 == "" {
+		t.Fatalf("expected non-empty sealed status blob for 1 controller")
+	}
+	// Fixed 128B+ bucket padding hides idle vs 1-controller difference from public relays.
+	if len(blob0) != len(blob1) {
+		t.Fatalf("expected equal ciphertext lengths for 0 vs 1 controller (padding leak!), got %d vs %d", len(blob0), len(blob1))
+	}
+
+	if SealHostControlStatus(room, hostFP, "", 1, ctrl1) != "" {
+		t.Fatalf("must refuse sealing without room token (no plaintext fallback)")
+	}
+	if strings.Contains(blob1, "Galaxy") || strings.Contains(blob1, "stream") {
+		t.Fatalf("ciphertext leaked plaintext substrings")
+	}
+
+	if _, _, ok := OpenHostControlStatus(room, hostFP, "wrong-token", blob1); ok {
+		t.Fatalf("expected wrong token to fail decryption")
+	}
+	if _, _, ok := OpenHostControlStatus(room, strings.Repeat("CD", 32), roomToken, blob1); ok {
+		t.Fatalf("expected wrong host fingerprint AAD to fail decryption")
+	}
+	if _, _, ok := OpenHostControlStatus("other-room", hostFP, roomToken, blob1); ok {
+		t.Fatalf("expected wrong room AAD to fail decryption")
+	}
+	tampered := blob1[:len(blob1)-1]
+	if blob1[len(blob1)-1] == 'A' {
+		tampered += "B"
+	} else {
+		tampered += "A"
+	}
+	if _, _, ok := OpenHostControlStatus(room, hostFP, roomToken, tampered); ok {
+		t.Fatalf("expected tampered ciphertext to fail AEAD auth")
+	}
+
+	gen0, out0, ok0 := OpenHostControlStatus(room, hostFP, roomToken, blob0)
+	if !ok0 || gen0 != 1 || len(out0) != 0 {
+		t.Fatalf("unexpected open result for 0 controllers: ok=%v gen=%d out=%+v", ok0, gen0, out0)
+	}
+	gen1, out1, ok1 := OpenHostControlStatus(room, hostFP, roomToken, blob1)
+	if !ok1 || gen1 != 2 || len(out1) != 1 {
+		t.Fatalf("unexpected open result for 1 controller: ok=%v gen=%d out=%+v", ok1, gen1, out1)
+	}
+	if out1[0].DeviceName != "Galaxy Tab S8+" || out1[0].Protocol != "stream" || out1[0].SessionID != "s1-abcd" {
+		t.Fatalf("decoded controller mismatch: %+v", out1[0])
+	}
+}
+
+func TestRelayMuxMultiClientConcurrent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliADir := filepath.Join(tmpDir, "cliA")
+	cliBDir := filepath.Join(tmpDir, "cliB")
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "mux-srv-secret",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	cliAID, err := LoadOrCreateIdentity(filepath.Join(cliADir, "client_identity.json"), "mux-cli-a")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity A: %v", err)
+	}
+	cliBID, err := LoadOrCreateIdentity(filepath.Join(cliBDir, "client_identity.json"), "mux-cli-b")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity B: %v", err)
+	}
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "mux-room",
+		Token:               "mux-room-tok",
+		ServerToken:         "mux-srv-secret",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		AllowClients:        []string{cliAID.Fingerprint, cliBID.Fingerprint},
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	sessA, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "mux-room",
+		Token:              "mux-room-tok",
+		ServerToken:        "mux-srv-secret",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        cliADir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		DeviceName:         "Galaxy Tab S8+",
+		DeviceType:         "android",
+		PunchTimeout:       600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartClient A: %v", err)
+	}
+	defer sessA.Close()
+
+	// Connect Client A's RDP-style proxy first so it holds a live relay control session.
+	connA, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoaPort(sessA.LocalPort())), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial sessA LocalPort: %v", err)
+	}
+	defer connA.Close()
+	if _, err := connA.Write([]byte("PING-A-1")); err != nil {
+		t.Fatalf("write connA: %v", err)
+	}
+	bufA := make([]byte, 8)
+	if _, err := io.ReadFull(connA, bufA); err != nil || string(bufA) != "PING-A-1" {
+		t.Fatalf("expected echo PING-A-1, got %q err=%v", string(bufA), err)
+	}
+
+	// While Client A is actively controlling over relay, Client B connects concurrently over the same
+	// relay for standalone file transfer / wallpaper fetch (no streamTypeTCP/streamTypeStreamCtrl opened).
+	sessB, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "mux-room",
+		Token:              "mux-room-tok",
+		ServerToken:        "mux-srv-secret",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        cliBDir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		DeviceName:         "Standalone Files Phone",
+		DeviceType:         "android",
+		PunchTimeout:       600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartClient B: %v", err)
+	}
+	defer sessB.Close()
+
+	// Both Client B file RPC AND Client A's existing relayed TCP session must stay alive concurrently!
+	roots, rErr := sessB.FileHub().RemoteRoots(ctx)
+	if rErr != nil || len(roots.Roots) == 0 {
+		t.Fatalf("expected Client B RemoteRoots to succeed concurrently over relay, got roots=%+v err=%v", roots, rErr)
+	}
+	if _, err := connA.Write([]byte("PING-A-2")); err != nil {
+		t.Fatalf("write connA after Client B joined relay: %v", err)
+	}
+	if _, err := io.ReadFull(connA, bufA); err != nil || string(bufA) != "PING-A-2" {
+		t.Fatalf("expected Client A relay session to remain uninterrupted after Client B joined, got %q err=%v", string(bufA), err)
+	}
+
+	// Probe from Client B must decrypt Host's active controller list showing Client A.
+	probeRes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:        "p1",
+			TransportMode:    "RELAY_ONLY",
+			ServerAddr:       srv.Addr().String(),
+			Room:             "mux-room",
+			Token:            "mux-room-tok",
+			ServerToken:      "mux-srv-secret",
+			PeerFingerprint:  hostSvc.Fingerprint(),
+			IdentityDir:      cliBDir,
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+		},
+	})
+	if len(probeRes) != 1 || !probeRes[0].Online {
+		t.Fatalf("expected probe online, got %+v", probeRes)
+	}
+	if len(probeRes[0].ActiveControllers) != 1 || probeRes[0].ActiveControllers[0].DeviceName != "Galaxy Tab S8+" {
+		t.Fatalf("expected probed ActiveControllers=[Galaxy Tab S8+], got %+v", probeRes[0].ActiveControllers)
+	}
+}
+
+func startMockStreamerTCPServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock streamer: %v", err)
+	}
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					msgType, _, rErr := readFramedPacket(conn)
+					if rErr != nil {
+						return
+					}
+					if msgType == streamMsgHello {
+						// Minimal 14-byte MSG_VIDEO_INFO (0x02) payload matching DirectStreamProtocol.parseVideoInfo.
+						var info [14]byte
+						binary.BigEndian.PutUint16(info[0:2], 1920)
+						binary.BigEndian.PutUint16(info[2:4], 1080)
+						binary.BigEndian.PutUint16(info[4:6], 1920)
+						binary.BigEndian.PutUint16(info[6:8], 1080)
+						binary.BigEndian.PutUint16(info[8:10], 60)
+						_ = writeFramedPacket(conn, 0x02, info[:])
+					}
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func sendStreamHelloAndWaitVideoInfo(t *testing.T, port int) (net.Conn, error) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoaPort(port)), 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var hello [12]byte
+	binary.BigEndian.PutUint16(hello[0:2], 1920)
+	binary.BigEndian.PutUint16(hello[2:4], 1080)
+	hello[4] = 60
+	hello[5] = 10
+	hello[6] = 0 // non-extend remote control
+	if wErr := writeFramedPacket(c, streamMsgHello, hello[:]); wErr != nil {
+		_ = c.Close()
+		return nil, wErr
+	}
+	_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+	msgType, _, rErr := readFramedPacket(c)
+	_ = c.SetReadDeadline(time.Time{})
+	if rErr != nil {
+		_ = c.Close()
+		return nil, rErr
+	}
+	if msgType != 0x02 {
+		_ = c.Close()
+		return nil, errors.New("unexpected first streamer message")
+	}
+	return c, nil
+}
+
+func TestSessionTakeoverAndSameDeviceReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliADir := filepath.Join(tmpDir, "cliA")
+	cliBDir := filepath.Join(tmpDir, "cliB")
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "take-srv-secret",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	cliAID, err := LoadOrCreateIdentity(filepath.Join(cliADir, "client_identity.json"), "take-cli-a")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity A: %v", err)
+	}
+	cliBID, err := LoadOrCreateIdentity(filepath.Join(cliBDir, "client_identity.json"), "take-cli-b")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity B: %v", err)
+	}
+
+	streamerAddr, stopStreamer := startMockStreamerTCPServer(t)
+	defer stopStreamer()
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "take-room",
+		Token:               "take-room-tok",
+		ServerToken:         "take-srv-secret",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    streamerAddr,
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		AllowClients:        []string{cliAID.Fingerprint, cliBID.Fingerprint},
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	sessA1, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "take-room",
+		Token:              "take-room-tok",
+		ServerToken:        "take-srv-secret",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        cliADir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		DeviceName:         "Galaxy Tab S8+",
+		DeviceType:         "android",
+		PunchTimeout:       600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartClient A1: %v", err)
+	}
+	defer sessA1.Close()
+
+	streamA1, err := sendStreamHelloAndWaitVideoInfo(t, sessA1.LocalStreamPort())
+	if err != nil {
+		t.Fatalf("sendStreamHello A1: %v", err)
+	}
+	defer streamA1.Close()
+
+	// Same-device reconnect (same cliADir fingerprint) must silently replace without TAKEN_OVER.
+	sessA2, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "take-room",
+		Token:              "take-room-tok",
+		ServerToken:        "take-srv-secret",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        cliADir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		DeviceName:         "Galaxy Tab S8+",
+		DeviceType:         "android",
+		PunchTimeout:       600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartClient A2: %v", err)
+	}
+	defer sessA2.Close()
+
+	streamA2, err := sendStreamHelloAndWaitVideoInfo(t, sessA2.LocalStreamPort())
+	if err != nil {
+		t.Fatalf("sendStreamHello A2: %v", err)
+	}
+	defer streamA2.Close()
+
+	_ = streamA1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		mt, _, rErr := readFramedPacket(streamA1)
+		if rErr != nil {
+			break
+		}
+		if mt == streamMsgSessionEnded {
+			t.Fatalf("same-device reconnect must NOT emit streamMsgSessionEnded")
+		}
+	}
+	if reasonA1, _ := sessA1.SessionEnded(); reasonA1 != "" {
+		t.Fatalf("same-device reconnect must NOT mark sessionEnded, got %q", reasonA1)
+	}
+	sessA1.Close()
+
+	// Now Client B (different device) connects and takes over DirectStream over relay!
+	sessB, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         srv.Addr().String(),
+		Room:               "take-room",
+		Token:              "take-room-tok",
+		ServerToken:        "take-srv-secret",
+		Mode:               ModeRelay,
+		AllowRelayFallback: true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        cliBDir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		DeviceName:         "Pixel 9 Pro",
+		DeviceType:         "android",
+		PunchTimeout:       600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartClient B: %v", err)
+	}
+	defer sessB.Close()
+
+	streamB, err := sendStreamHelloAndWaitVideoInfo(t, sessB.LocalStreamPort())
+	if err != nil {
+		t.Fatalf("sendStreamHello B: %v", err)
+	}
+	defer streamB.Close()
+
+	var gotStreamEnd bool
+	var gotEndReason, gotEndBy string
+	_ = streamA2.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for {
+		mt, pl, rErr := readFramedPacket(streamA2)
+		if rErr != nil {
+			break
+		}
+		if mt == streamMsgSessionEnded {
+			gotEndReason, gotEndBy = decodeSessionEndedPayload(pl)
+			gotStreamEnd = true
+			break
+		}
+	}
+	if !gotStreamEnd || gotEndReason != SessionEndedReasonTakenOver || gotEndBy != "Pixel 9 Pro" {
+		t.Fatalf("expected A2 stream to receive TAKEN_OVER by 'Pixel 9 Pro', got seen=%v reason=%q by=%q", gotStreamEnd, gotEndReason, gotEndBy)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var stReason, stBy string
+	for time.Now().Before(deadline) {
+		st := sessA2.Status()
+		if st.SessionEndedReason != "" {
+			stReason = st.SessionEndedReason
+			stBy = st.SessionEndedBy
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if stReason != SessionEndedReasonTakenOver || stBy != "Pixel 9 Pro" {
+		t.Fatalf("expected sessA2 status TAKEN_OVER by 'Pixel 9 Pro', got reason=%q by=%q", stReason, stBy)
+	}
+
+	snap := hostSvc.SnapshotControlStatus()
+	if len(snap) != 1 || snap[0].DeviceName != "Pixel 9 Pro" {
+		t.Fatalf("expected Host SnapshotControlStatus=[Pixel 9 Pro], got %+v", snap)
+	}
+}
+
+func TestSessionKickStrictSecurityAndRelayAndLan(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliADir := filepath.Join(tmpDir, "cliA")
+	cliBDir := filepath.Join(tmpDir, "cliB")
+	rogueDir := filepath.Join(tmpDir, "rogue")
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "kick-srv-secret",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	cliAID, err := LoadOrCreateIdentity(filepath.Join(cliADir, "client_identity.json"), "kick-cli-a")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity A: %v", err)
+	}
+	cliBID, err := LoadOrCreateIdentity(filepath.Join(cliBDir, "client_identity.json"), "kick-cli-b")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity B: %v", err)
+	}
+	if _, err := LoadOrCreateIdentity(filepath.Join(rogueDir, "client_identity.json"), "rogue"); err != nil {
+		t.Fatalf("LoadOrCreateIdentity Rogue: %v", err)
+	}
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "kick-room",
+		Token:               "kick-room-tok",
+		ServerToken:         "kick-srv-secret",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		AllowClients:        []string{cliAID.Fingerprint, cliBID.Fingerprint},
+		StrictMTLS:          true,
+		LanPairPort:         -2, // ephemeral loopback LAN port
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(180 * time.Millisecond)
+
+	startControlledA := func() (*ClientSession, net.Conn) {
+		sessA, sErr := StartClient(ctx, ClientConfig{
+			ServerAddr:         srv.Addr().String(),
+			Room:               "kick-room",
+			Token:              "kick-room-tok",
+			ServerToken:        "kick-srv-secret",
+			Mode:               ModeRelay,
+			AllowRelayFallback: true,
+			BindIP:             "127.0.0.1",
+			IdentityDir:        cliADir,
+			PeerFingerprint:    hostSvc.Fingerprint(),
+			DeviceName:         "Desktop A",
+			DeviceType:         "pc",
+			PunchTimeout:       600 * time.Millisecond,
+		})
+		if sErr != nil {
+			t.Fatalf("StartClient A: %v", sErr)
+		}
+		connA, cErr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoaPort(sessA.LocalPort())), 3*time.Second)
+		if cErr != nil {
+			t.Fatalf("dial A tcp: %v", cErr)
+		}
+		if _, wErr := connA.Write([]byte("HELLO")); wErr != nil {
+			t.Fatalf("write A tcp: %v", wErr)
+		}
+		var b [5]byte
+		if _, rErr := io.ReadFull(connA, b[:]); rErr != nil {
+			t.Fatalf("read A tcp: %v", rErr)
+		}
+		return sessA, connA
+	}
+
+	sessA, connA := startControlledA()
+	defer sessA.Close()
+	defer connA.Close()
+
+	// 1. Rogue untrusted device MUST be rejected even while StartPairing() window is active!
+	if _, pErr := hostSvc.StartPairing(); pErr != nil {
+		t.Fatalf("StartPairing: %v", pErr)
+	}
+	rogueCtx, rogueCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	_, rogueErr := KickRemoteSession(rogueCtx, KickRemoteSessionRequest{
+		ServerAddr:       srv.Addr().String(),
+		Room:             "kick-room",
+		Token:            "kick-room-tok",
+		ServerToken:      "kick-srv-secret",
+		PeerFingerprint:  hostSvc.Fingerprint(),
+		IdentityDir:      rogueDir,
+		SessionID:        "*",
+		DeviceName:       "Rogue Device",
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+	})
+	rogueCancel()
+	if rogueErr == nil {
+		t.Fatalf("expected untrusted rogue device to be denied even during open pairing window")
+	}
+	hostSvc.CancelPairing()
+
+	// 2. Wrong room token must fail (silent drop / timeout) without disturbing Client A.
+	badTokCtx, badTokCancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	_, badTokErr := KickRemoteSession(badTokCtx, KickRemoteSessionRequest{
+		ServerAddr:       srv.Addr().String(),
+		Room:             "kick-room",
+		Token:            "wrong-room-tok",
+		ServerToken:      "kick-srv-secret",
+		PeerFingerprint:  hostSvc.Fingerprint(),
+		IdentityDir:      cliBDir,
+		SessionID:        "*",
+		DeviceName:       "Bad Token",
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+	})
+	badTokCancel()
+	if badTokErr == nil {
+		t.Fatalf("expected wrong token kick request to fail")
+	}
+	if !sessA.Status().Connected {
+		t.Fatalf("expected Client A to remain connected after invalid kick attempts")
+	}
+
+	// 3. Trusted Client B kicks specific SessionID over Relay.
+	snap := hostSvc.SnapshotControlStatus()
+	if len(snap) != 1 {
+		t.Fatalf("expected 1 active controller before kick, got %+v", snap)
+	}
+	resRelay, kErr := KickRemoteSession(ctx, KickRemoteSessionRequest{
+		ServerAddr:       srv.Addr().String(),
+		Room:             "kick-room",
+		Token:            "kick-room-tok",
+		ServerToken:      "kick-srv-secret",
+		PeerFingerprint:  hostSvc.Fingerprint(),
+		IdentityDir:      cliBDir,
+		SessionID:        snap[0].SessionID,
+		DeviceName:       "Admin Phone",
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+	})
+	if kErr != nil {
+		t.Fatalf("KickRemoteSession over relay: %v", kErr)
+	}
+	if resRelay.KickedCount != 1 || len(resRelay.Controllers) != 0 {
+		t.Fatalf("unexpected relay kick result: %+v", resRelay)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, b := sessA.SessionEnded(); r == SessionEndedReasonKicked && b == "Admin Phone" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if r, b := sessA.SessionEnded(); r != SessionEndedReasonKicked || b != "Admin Phone" {
+		t.Fatalf("expected sessA kicked by 'Admin Phone', got reason=%q by=%q", r, b)
+	}
+	_ = connA.Close()
+	sessA.Close()
+
+	// 4. Trusted Client B kicks all ("*") directly over LAN without any relay server.
+	sessA2, connA2 := startControlledA()
+	defer sessA2.Close()
+	defer connA2.Close()
+
+	resLan, lErr := KickRemoteSession(ctx, KickRemoteSessionRequest{
+		Room:             "kick-room",
+		Token:            "kick-room-tok",
+		PeerFingerprint:  hostSvc.Fingerprint(),
+		IdentityDir:      cliBDir,
+		SessionID:        "*",
+		DeviceName:       "LAN Controller",
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: hostSvc.BoundLanPairPort(),
+	})
+	if lErr != nil {
+		t.Fatalf("KickRemoteSession over LAN: %v", lErr)
+	}
+	if resLan.KickedCount != 1 || len(resLan.Controllers) != 0 {
+		t.Fatalf("unexpected LAN kick result: %+v", resLan)
+	}
+	var unused bytes.Buffer
+	_ = unused
+}

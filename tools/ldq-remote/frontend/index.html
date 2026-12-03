@@ -606,6 +606,21 @@
       </div>
 
       <div class="modal-scroll">
+        <div id="reControlledPanel" class="controlled-card hidden">
+          <div class="controlled-card-head">
+            <div class="controlled-title-wrap">
+              <span class="controlled-dot"></span>
+              <span class="controlled-title">被控中</span>
+            </div>
+            <button id="reKickAllBtn" type="button" class="btn btn-xs btn-outline controlled-kick-all-btn">断开全部</button>
+          </div>
+          <button id="reControlledToggle" type="button" class="controlled-summary-row">
+            <span id="reControlledSummary">当前有 1 台设备正在控制此电脑</span>
+            <span id="reControlledArrow" class="controlled-arrow">⌄</span>
+          </button>
+          <div id="reControlledList" class="controlled-list"></div>
+        </div>
+
         <div class="section-label">基本配置</div>
         <label class="field">
           <span>备注名称</span>
@@ -961,6 +976,26 @@
     </div>
 
     <div id="extendDetailMenu" class="extend-cascade-card extend-detail-menu hidden"></div>
+  </div>
+
+  <!-- Takeover Confirmation Modal -->
+  <div id="takeoverConfirmModal" class="modal-backdrop hidden">
+    <div class="card modal-card" style="max-width:420px;">
+      <div class="modal-header">
+        <div>
+          <div class="card-title">设备正在被控制</div>
+        </div>
+      </div>
+      <div class="modal-scroll" style="padding-top:4px;">
+        <p id="takeoverConfirmDesc" class="subtitle" style="line-height:1.6; color: var(--text-primary);"></p>
+      </div>
+      <div class="settings-footer" style="padding-top:12px; justify-content:flex-end;">
+        <div class="btn-row">
+          <button id="takeoverCancelBtn" type="button" class="btn btn-outline">取消</button>
+          <button id="takeoverProceedBtn" type="button" class="btn btn-primary">确认接管</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>

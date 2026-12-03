@@ -57,7 +57,9 @@ class HudOverlay {
       bool isAdaptingResolution = false,
       bool isHostUpdating = false,
       int hostUpdatingWaitSec = 0,
-      bool isReconnecting = false);
+      bool isReconnecting = false,
+      bool isSessionEnded = false,
+      const std::string& sessionEndedReason = "");
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
   void tickElapsed();
   void reposition();
@@ -122,6 +124,9 @@ class HudOverlay {
   bool clickPanelItemAtFractionForTest(const std::wstring& exactLabel, float frac);
   const std::vector<HudLine>& netHudLines() const { return netHudLines_; }
   std::wstring capsuleDisplayText() const {
+    if (isSessionEnded_) {
+      return (sessionEndedReason_ == "taken_over") ? L"连接已被接管" : L"连接已被断开";
+    }
     if (isHostUpdating_) return L"被控端更新中...";
     if (isReconnecting_) return L"正在自动重连...";
     if (!isConnected_ && isConnecting_) return L"正在连接...";
@@ -129,13 +134,14 @@ class HudOverlay {
     return isTempSuspended_ ? L"控制 · 已暂停" : L"控制";
   }
   bool isCompactControlIconMode() const {
-    return !isHostUpdating_ && !isReconnecting_ && isConnected_ && !isAdaptingResolution_ && !isTempSuspended_;
+    return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ && !isAdaptingResolution_ && !isTempSuspended_;
   }
   bool isPanelOpen() const { return panelOpen_; }
-  bool isHostUpdatingVisible() const { return isHostUpdating_; }
-  bool isReconnectingVisible() const { return !isHostUpdating_ && isReconnecting_; }
-  bool isConnectingVisible() const { return !isHostUpdating_ && !isReconnecting_ && !isConnected_ && isConnecting_; }
-  bool isWaitModalVisible() const { return isHostUpdating_ || isReconnecting_ || (!isConnected_ && isConnecting_); }
+  bool isSessionEndedVisible() const { return isSessionEnded_; }
+  bool isHostUpdatingVisible() const { return !isSessionEnded_ && isHostUpdating_; }
+  bool isReconnectingVisible() const { return !isSessionEnded_ && !isHostUpdating_ && isReconnecting_; }
+  bool isConnectingVisible() const { return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && !isConnected_ && isConnecting_; }
+  bool isWaitModalVisible() const { return isSessionEnded_ || isHostUpdating_ || isReconnecting_ || (!isConnected_ && isConnecting_); }
   bool clickWaitRetryForTest() {
     if (!callbacks_.onRetryReconnect) return false;
     callbacks_.onRetryReconnect();
@@ -314,6 +320,8 @@ class HudOverlay {
   bool isAdaptingResolution_ = false;
   bool isHostUpdating_ = false;
   bool isReconnecting_ = false;
+  bool isSessionEnded_ = false;
+  std::string sessionEndedReason_;
   int hostUpdatingWaitSec_ = 0;
   bool ownerVisible_ = true;
   bool showStatsHud_ = true;

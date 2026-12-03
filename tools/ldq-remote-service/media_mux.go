@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,24 @@ import (
 
 	"github.com/quic-go/quic-go"
 )
+
+// relayMuxAddr wraps a relay UDP endpoint + server-assigned client slotID so quic-go
+// isolates connections from multiple clients routed through the same relay server IP:port.
+type relayMuxAddr struct {
+	server *net.UDPAddr
+	slotID uint32
+}
+
+func (a *relayMuxAddr) Network() string {
+	return "udp-relay-mux"
+}
+
+func (a *relayMuxAddr) String() string {
+	if a == nil || a.server == nil {
+		return "relaymux://"
+	}
+	return fmt.Sprintf("relaymux://%s#%d", a.server.String(), a.slotID)
+}
 
 var (
 	mediaMagic       = [4]byte{0x1E, 'L', 'D', 'M'}
@@ -181,8 +200,9 @@ func (c *mediaCipher) acceptCounter(counter uint64) bool {
 }
 
 type mediaRawPacket struct {
-	data []byte
-	addr *net.UDPAddr
+	data      []byte
+	addr      *net.UDPAddr
+	relaySlot uint32
 }
 
 // mediaMuxPacketConn wraps *net.UDPConn so quic.Transport reads QUIC & control packets
@@ -195,12 +215,13 @@ type mediaMuxPacketConn struct {
 	sessions map[uint64]chan mediaRawPacket
 	dropped  atomic.Uint64
 
-	ctrlEnabled atomic.Bool
-	ctrlCh      chan mediaRawPacket
-	ctrlDropped atomic.Uint64
-	netem       atomic.Pointer[mediaNetemController]
-	closeOnce   sync.Once
-	closedCh    chan struct{}
+	ctrlEnabled    atomic.Bool
+	ctrlCh         chan mediaRawPacket
+	ctrlDropped    atomic.Uint64
+	netem          atomic.Pointer[mediaNetemController]
+	relayMuxFilter atomic.Pointer[func(*net.UDPAddr) bool]
+	closeOnce      sync.Once
+	closedCh       chan struct{}
 }
 
 func newMediaMuxPacketConn(udp *net.UDPConn) *mediaMuxPacketConn {
@@ -228,7 +249,34 @@ func (m *mediaMuxPacketConn) ClosedChan() <-chan struct{} {
 	return m.closedCh
 }
 
+func (m *mediaMuxPacketConn) SetRelayMuxFilter(fn func(*net.UDPAddr) bool) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.relayMuxFilter.Store(nil)
+		return
+	}
+	f := fn
+	m.relayMuxFilter.Store(&f)
+}
+
+func (m *mediaMuxPacketConn) shouldUnwrapRelayMux(addr *net.UDPAddr) bool {
+	if m == nil || addr == nil {
+		return false
+	}
+	fnPtr := m.relayMuxFilter.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return false
+	}
+	return (*fnPtr)(addr)
+}
+
 func (m *mediaMuxPacketConn) dispatchControl(raw []byte, addr *net.UDPAddr) {
+	m.dispatchControlSlot(raw, addr, 0)
+}
+
+func (m *mediaMuxPacketConn) dispatchControlSlot(raw []byte, addr *net.UDPAddr, relaySlot uint32) {
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	var addrCopy *net.UDPAddr
@@ -236,7 +284,7 @@ func (m *mediaMuxPacketConn) dispatchControl(raw []byte, addr *net.UDPAddr) {
 		addrCopy = copyUDPAddr(addr)
 	}
 	select {
-	case m.ctrlCh <- mediaRawPacket{data: cp, addr: addrCopy}:
+	case m.ctrlCh <- mediaRawPacket{data: cp, addr: addrCopy, relaySlot: relaySlot}:
 	case <-m.closedCh:
 	default:
 		m.ctrlDropped.Add(1)
@@ -328,6 +376,16 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			}
 			return 0, nil, err
 		}
+		if n > relayMuxHeaderBytes && isRelayMuxPacket(rxBuf[:n]) && m.shouldUnwrapRelayMux(addr) {
+			if slotID, inner, ok := unwrapRelayMuxPacket(rxBuf[:n]); ok {
+				if m.ctrlEnabled.Load() && isControlPacket(inner) {
+					m.dispatchControlSlot(inner, addr, slotID)
+					continue
+				}
+				copyLen := copy(p, inner)
+				return copyLen, &relayMuxAddr{server: copyUDPAddr(addr), slotID: slotID}, nil
+			}
+		}
 		if n >= mediaHeaderBytes && isMediaPacket(rxBuf[:n]) {
 			if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) {
 				cp := make([]byte, n)
@@ -352,6 +410,16 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (m *mediaMuxPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if rma, ok := addr.(*relayMuxAddr); ok && rma != nil && rma.server != nil {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		frame := wrapRelayMuxPacket(nil, p, rma.slotID)
+		if _, err := m.udp.WriteToUDP(frame, rma.server); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	if ua, ok := addr.(*net.UDPAddr); ok && !isControlPacket(p) {
 		if nc := m.netem.Load(); nc != nil && nc.matchesPeer(ua) {
 			cp := make([]byte, len(p))

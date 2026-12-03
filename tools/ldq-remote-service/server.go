@@ -19,6 +19,8 @@ const (
 	maxPairEntriesCap         = 131072
 	maxPairRelays             = 1024
 	maxPairRelaysPerHost      = 8
+	maxClientsPerRoom         = 8
+	maxStandbyPerRoom         = 16
 	pairRelayTTL              = 45 * time.Second
 	pairRelayMaxBytes         = 1024 * 1024
 	pairRelayMaxPackets       = 1200
@@ -45,20 +47,27 @@ type endpointSlot struct {
 }
 
 type peerRecord struct {
-	v4            *endpointSlot
-	v6            *endpointSlot
-	certFP        string
-	hostName      string
-	wallpaperHash string
-	locals        []string
-	mode          string
-	lastRelayRecv string // "v4" or "v6"
-	lastSeen      time.Time
+	v4             *endpointSlot
+	v6             *endpointSlot
+	certFP         string
+	hostName       string
+	wallpaperHash  string
+	ctrlStatusBlob string
+	locals         []string
+	mode           string
+	relayMux       bool
+	slotID         uint32
+	relayActive    bool
+	lastRelayRecv  string // "v4" or "v6"
+	lastSeen       time.Time
 }
 
 type serverRoom struct {
 	host            *peerRecord
-	client          *peerRecord
+	client          *peerRecord            // Legacy single-client slot fallback for non-mux hosts
+	clients         map[string]*peerRecord // Active clients keyed by normalized CertFP
+	clientBySlot    map[uint32]*peerRecord // RelayMux reverse lookup by slotID
+	nextSlotID      uint32
 	standby         map[string]*peerRecord
 	relayActive     bool
 	relayTokens     float64
@@ -99,6 +108,8 @@ func (rm *serverRoom) allowRelayBytes(n int, now time.Time, maxBps int64) bool {
 type peerIndexEntry struct {
 	roomKey string
 	role    string
+	certFP  string
+	slotID  uint32
 }
 
 type pairDirectoryEntry struct {
@@ -510,6 +521,10 @@ func (s *TunnelServer) serveSocket(ctx context.Context, conn *net.UDPConn, fam s
 			continue
 		}
 
+		if isRelayMuxPacket(buf[:n]) {
+			s.relayHostMuxPacket(buf[:n], fam, normRemote)
+			continue
+		}
 		if isControlPacket(buf[:n]) {
 			pkt, decErr := decodeControlPacket(buf[:n])
 			if decErr == nil {
@@ -950,6 +965,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			reply.PeerFP = rm.host.certFP
 			reply.HostName = rm.host.hostName
 			reply.WallpaperHash = rm.host.wallpaperHash
+			reply.CtrlStatusBlob = rm.host.ctrlStatusBlob
 			reply.HostLastSeenMs = now.Sub(rm.host.lastSeen).Milliseconds()
 			reply.RelayRttMs = hostSlotRelayRttMs(rm.host, fam, now, 60*time.Second)
 			reply.LocalAddrs = append([]string(nil), rm.host.locals...)
@@ -959,24 +975,131 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		return
 	}
 
+	if pkt.Type == MsgSessionKick {
+		rm := s.rooms[pkt.Room]
+		if rm == nil || rm.host == nil || now.Sub(rm.host.lastSeen) >= 60*time.Second {
+			return
+		}
+		if len(pkt.E2EBlob) == 0 || len(pkt.E2EBlob) > maxE2EBlobLen || pkt.PeerSig == "" {
+			return
+		}
+		if NormalizeFingerprint(pkt.PeerFP) != rm.host.certFP {
+			return
+		}
+		if rm.standby == nil {
+			rm.standby = make(map[string]*peerRecord)
+		}
+		rec := rm.standby[normFP]
+		if rec == nil {
+			for fp, sb := range rm.standby {
+				if sb == nil || now.Sub(sb.lastSeen) >= 60*time.Second {
+					delete(rm.standby, fp)
+				}
+			}
+			if len(rm.standby) >= maxStandbyPerRoom {
+				var oldestFP string
+				var oldestTime time.Time
+				for fp, sb := range rm.standby {
+					if sb == nil || oldestFP == "" || sb.lastSeen.Before(oldestTime) {
+						oldestFP = fp
+						if sb != nil {
+							oldestTime = sb.lastSeen
+						}
+					}
+				}
+				if oldestFP != "" {
+					delete(rm.standby, oldestFP)
+				}
+			}
+			rec = &peerRecord{certFP: normFP}
+			rm.standby[normFP] = rec
+		}
+		upsertPeerSlot(rec, remote, fam, now)
+		hostDst := peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
+		if hostDst == nil {
+			hostDst = peerPrimaryAddr(rm.host, fam)
+		}
+		if hostDst == nil {
+			return
+		}
+		fwd := pkt
+		fwd.Observed = remote.String()
+		fwd.Sig = ""
+		s.sendSignedServerControlLocked(fwd, hostDst)
+		return
+	}
+
+	if pkt.Type == MsgSessionKickAck {
+		rm := s.rooms[pkt.Room]
+		if rm == nil || rm.host == nil || rm.host.certFP != normFP || now.Sub(rm.host.lastSeen) >= 60*time.Second {
+			return
+		}
+		if len(pkt.E2EBlob) == 0 || len(pkt.E2EBlob) > maxE2EBlobLen || pkt.PeerSig == "" {
+			return
+		}
+		targetFP := NormalizeFingerprint(pkt.PeerFP)
+		if len(targetFP) != 64 {
+			return
+		}
+		var target *peerRecord
+		if rm.standby != nil {
+			target = rm.standby[targetFP]
+		}
+		if (target == nil || now.Sub(target.lastSeen) >= 90*time.Second) && rm.clients != nil {
+			target = rm.clients[targetFP]
+		}
+		if (target == nil || now.Sub(target.lastSeen) >= 90*time.Second) && rm.client != nil && rm.client.certFP == targetFP {
+			target = rm.client
+		}
+		if target != nil && now.Sub(target.lastSeen) < 90*time.Second {
+			dst := peerActiveSlotAddr(target, fam, now, 90*time.Second)
+			if dst == nil {
+				dst = peerPrimaryAddr(target, fam)
+			}
+			if dst != nil {
+				fwd := pkt
+				fwd.Sig = ""
+				s.sendSignedServerControlLocked(fwd, dst)
+			}
+		}
+		return
+	}
+
 	if pkt.Type == MsgPunchCoord {
 		rm := s.rooms[pkt.Room]
 		if rm == nil {
 			return
 		}
 		var dst *net.UDPAddr
+		isSenderClient := false
+		if rm.clients != nil {
+			if c := rm.clients[normFP]; c != nil && now.Sub(c.lastSeen) < 60*time.Second {
+				isSenderClient = true
+			}
+		}
+		if !isSenderClient && rm.client != nil && rm.client.certFP == normFP && now.Sub(rm.client.lastSeen) < 60*time.Second {
+			isSenderClient = true
+		}
 		switch {
-		case rm.client != nil && rm.client.certFP == normFP && now.Sub(rm.client.lastSeen) < 60*time.Second:
+		case isSenderClient:
 			if fam != "v6" && rm.host != nil && rm.host.v4 != nil && now.Sub(rm.host.v4.lastSeen) < 60*time.Second {
 				dst = rm.host.v4.addr
 			} else {
 				dst = peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
 			}
 		case rm.host != nil && rm.host.certFP == normFP && now.Sub(rm.host.lastSeen) < 60*time.Second:
-			if fam != "v6" && rm.client != nil && rm.client.v4 != nil && now.Sub(rm.client.v4.lastSeen) < 60*time.Second {
-				dst = rm.client.v4.addr
+			targetFP := NormalizeFingerprint(pkt.PeerFP)
+			var cli *peerRecord
+			if targetFP != "" && rm.clients != nil {
+				cli = rm.clients[targetFP]
+			}
+			if cli == nil && rm.client != nil && (targetFP == "" || rm.client.certFP == targetFP) {
+				cli = rm.client
+			}
+			if fam != "v6" && cli != nil && cli.v4 != nil && now.Sub(cli.v4.lastSeen) < 60*time.Second {
+				dst = cli.v4.addr
 			} else {
-				dst = peerActiveSlotAddr(rm.client, fam, now, 60*time.Second)
+				dst = peerActiveSlotAddr(cli, fam, now, 60*time.Second)
 			}
 		default:
 			return
@@ -1029,14 +1152,18 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			rm.host.hostName = hn
 		}
 		rm.host.wallpaperHash = strings.TrimSpace(pkt.WallpaperHash)
+		rm.host.relayMux = pkt.RelayMux
+		if len(pkt.CtrlStatusBlob) <= maxCtrlStatusBlobLen {
+			rm.host.ctrlStatusBlob = pkt.CtrlStatusBlob
+		}
 		if len(pkt.LocalAddrs) > 0 {
 			rm.host.locals = capUniqueStrings(pkt.LocalAddrs, 8)
 		} else if changed {
 			rm.host.locals = nil
 		}
-		s.index[remote.String()] = peerIndexEntry{roomKey: pkt.Room, role: "host"}
+		s.index[remote.String()] = peerIndexEntry{roomKey: pkt.Room, role: "host", certFP: normFP}
 		if changed {
-			log.Printf("[server] room=%s host registered [%s] at %s (fp=%s)", pkt.Room, fam, remote, ShortFingerprint(normFP))
+			log.Printf("[server] room=%s host registered [%s] at %s (fp=%s mux=%v)", pkt.Room, fam, remote, ShortFingerprint(normFP), pkt.RelayMux)
 		}
 		s.sendSignedServerControlLocked(ControlPacket{
 			Type:     MsgRegistered,
@@ -1045,8 +1172,15 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			SentNs:   pkt.SentNs,
 		}, remote)
 
-		if rm.client != nil && now.Sub(rm.client.lastSeen) < 45*time.Second {
-			s.pushPeerPairLocked(pkt.Room, rm, now)
+		pushedAny := false
+		for _, cli := range rm.clients {
+			if cli != nil && now.Sub(cli.lastSeen) < 45*time.Second {
+				s.pushPeerPairForClientLocked(pkt.Room, rm, cli, now)
+				pushedAny = true
+			}
+		}
+		if !pushedAny && rm.client != nil && now.Sub(rm.client.lastSeen) < 45*time.Second {
+			s.pushPeerPairForClientLocked(pkt.Room, rm, rm.client, now)
 		}
 
 	case MsgJoin:
@@ -1055,36 +1189,90 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			log.Printf("[server] room=%s rejected client join with mismatched target FP from %s", pkt.Room, remote)
 			return
 		}
-		if rm.relayActive && rm.client != nil && rm.client.certFP != normFP && now.Sub(rm.client.lastSeen) < 15*time.Second {
-			if rm.host == nil || wantHostFP != rm.host.certFP {
-				log.Printf("[server] room=%s rejected blind client overwrite during active relay from %s", pkt.Room, remote)
+		if rm.host != nil && wantHostFP == "" {
+			hasOtherClient := rm.client != nil && rm.client.certFP != normFP && now.Sub(rm.client.lastSeen) < 15*time.Second
+			if !hasOtherClient {
+				for fp, c := range rm.clients {
+					if c != nil && fp != normFP && now.Sub(c.lastSeen) < 15*time.Second {
+						hasOtherClient = true
+						break
+					}
+				}
+			}
+			if hasOtherClient && (rm.relayActive || len(rm.clients) > 0) {
+				log.Printf("[server] room=%s rejected blind client overwrite during active session from %s", pkt.Room, remote)
 				return
 			}
 		}
-		if rm.client == nil || rm.client.certFP != normFP {
-			if rm.client != nil {
-				s.deleteHostIndexLocked(rm.client)
-			}
-			rm.client = &peerRecord{certFP: normFP}
+
+		if rm.clients == nil {
+			rm.clients = make(map[string]*peerRecord)
 		}
-		oldSlotAddr := peerSlotAddrExact(rm.client, fam)
-		changed := upsertPeerSlot(rm.client, remote, fam, now)
+		if rm.clientBySlot == nil {
+			rm.clientBySlot = make(map[uint32]*peerRecord)
+		}
+		for fp, c := range rm.clients {
+			if c == nil || now.Sub(c.lastSeen) > 90*time.Second {
+				if c != nil {
+					s.deleteHostIndexLocked(c)
+					delete(rm.clientBySlot, c.slotID)
+				}
+				delete(rm.clients, fp)
+				if rm.client == c {
+					rm.client = nil
+				}
+			}
+		}
+
+		cli := rm.clients[normFP]
+		if cli == nil {
+			if len(rm.clients) >= maxClientsPerRoom {
+				var oldestFP string
+				var oldest *peerRecord
+				for fp, c := range rm.clients {
+					if oldest == nil || c.lastSeen.Before(oldest.lastSeen) {
+						oldestFP = fp
+						oldest = c
+					}
+				}
+				if oldest != nil {
+					s.deleteHostIndexLocked(oldest)
+					delete(rm.clientBySlot, oldest.slotID)
+					delete(rm.clients, oldestFP)
+					if rm.client == oldest {
+						rm.client = nil
+					}
+				}
+			}
+			slotID := s.allocRoomClientSlotLocked(rm)
+			cli = &peerRecord{certFP: normFP, slotID: slotID}
+			rm.clients[normFP] = cli
+			rm.clientBySlot[slotID] = cli
+		} else if cli.slotID == 0 {
+			cli.slotID = s.allocRoomClientSlotLocked(rm)
+			rm.clientBySlot[cli.slotID] = cli
+		}
+
+		oldSlotAddr := peerSlotAddrExact(cli, fam)
+		changed := upsertPeerSlot(cli, remote, fam, now)
 		if changed && oldSlotAddr != nil && oldSlotAddr.String() != remote.String() {
 			delete(s.index, oldSlotAddr.String())
 		}
-		rm.client.mode = pkt.Mode
+		cli.mode = pkt.Mode
 		if len(pkt.LocalAddrs) > 0 {
-			rm.client.locals = capUniqueStrings(pkt.LocalAddrs, 8)
+			cli.locals = capUniqueStrings(pkt.LocalAddrs, 8)
 		} else if changed {
-			rm.client.locals = nil
+			cli.locals = nil
 		}
 		if pkt.Mode == ModeRelay && !s.cfg.DisableRelay {
+			cli.relayActive = true
 			rm.relayActive = true
 		}
-		s.index[remote.String()] = peerIndexEntry{roomKey: pkt.Room, role: "client"}
+		rm.client = cli
+		s.index[remote.String()] = peerIndexEntry{roomKey: pkt.Room, role: "client", certFP: normFP, slotID: cli.slotID}
 		if changed {
-			log.Printf("[server] room=%s client joined [%s] from %s (fp=%s mode=%s)",
-				pkt.Room, fam, remote, ShortFingerprint(normFP), pkt.Mode)
+			log.Printf("[server] room=%s client joined [%s] from %s (fp=%s slot=%d mode=%s)",
+				pkt.Room, fam, remote, ShortFingerprint(normFP), cli.slotID, pkt.Mode)
 		}
 		cands := buildPeerCandidates(rm.host, now, 60*time.Second)
 		s.sendSignedServerControlLocked(ControlPacket{
@@ -1097,7 +1285,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		}, remote)
 
 		if rm.host != nil && now.Sub(rm.host.lastSeen) < 60*time.Second {
-			s.pushPeerPairLocked(pkt.Room, rm, now)
+			s.pushPeerPairForClientLocked(pkt.Room, rm, cli, now)
 		}
 
 	case MsgExtendBeacon:
@@ -1191,6 +1379,21 @@ func (s *TunnelServer) purgePairRelaysForEntryLocked(entry *pairDirectoryEntry) 
 	}
 }
 
+func (s *TunnelServer) allocRoomClientSlotLocked(rm *serverRoom) uint32 {
+	if rm.clientBySlot == nil {
+		rm.clientBySlot = make(map[uint32]*peerRecord)
+	}
+	for {
+		rm.nextSlotID++
+		if rm.nextSlotID == 0 {
+			rm.nextSlotID = 1
+		}
+		if _, used := rm.clientBySlot[rm.nextSlotID]; !used {
+			return rm.nextSlotID
+		}
+	}
+}
+
 func (s *TunnelServer) handleRelayControlProbeLocked(
 	pkt ControlPacket,
 	raw []byte,
@@ -1200,34 +1403,51 @@ func (s *TunnelServer) handleRelayControlProbeLocked(
 	now time.Time,
 ) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	entry, ok := s.index[remote.String()]
 	if !ok || entry.roomKey != pkt.Room {
+		s.mu.Unlock()
 		return
 	}
 	rm, exists := s.rooms[entry.roomKey]
-	if !exists || rm.host == nil || rm.client == nil {
+	if !exists || rm.host == nil {
+		s.mu.Unlock()
 		return
 	}
+	var dst *net.UDPAddr
+	var outPacket []byte
 	switch entry.role {
 	case "client":
-		if rm.client.certFP != normFP {
+		var cli *peerRecord
+		if entry.certFP != "" && rm.clients != nil {
+			cli = rm.clients[entry.certFP]
+		}
+		if cli == nil && rm.client != nil && rm.client.certFP == normFP {
+			cli = rm.client
+		}
+		if cli == nil || cli.certFP != normFP {
+			s.mu.Unlock()
 			return
 		}
 		if err := s.replay.CheckAndRecord("rprobe:"+ipKeyFromAddr(remote), pkt.Timestamp, pkt.Nonce); err != nil {
+			s.mu.Unlock()
 			return
 		}
-		upsertPeerSlot(rm.client, remote, fam, now)
-		dst := peerActiveSlotAddr(rm.host, fam, now, 90*time.Second)
+		upsertPeerSlot(cli, remote, fam, now)
+		dst = peerActiveSlotAddr(rm.host, fam, now, 90*time.Second)
 		if dst != nil {
-			s.writePacketTo(raw, dst)
+			if rm.host.relayMux && cli.slotID > 0 {
+				outPacket = wrapRelayMuxPacket(nil, raw, cli.slotID)
+			} else {
+				outPacket = raw
+			}
 		}
 	case "host":
 		if rm.host.certFP != normFP {
+			s.mu.Unlock()
 			return
 		}
 		if err := s.replay.CheckAndRecord("rprobe:"+ipKeyFromAddr(remote), pkt.Timestamp, pkt.Nonce); err != nil {
+			s.mu.Unlock()
 			return
 		}
 		upsertPeerSlot(rm.host, remote, fam, now)
@@ -1235,21 +1455,37 @@ func (s *TunnelServer) handleRelayControlProbeLocked(
 		if pkt.ProbeRoute == "" {
 			preferCliFam = fam
 		}
-		dst := peerActiveSlotAddr(rm.client, preferCliFam, now, 90*time.Second)
-		if dst != nil {
-			s.writePacketTo(raw, dst)
+		var cli *peerRecord
+		if targetFP := NormalizeFingerprint(pkt.PeerFP); targetFP != "" && rm.clients != nil {
+			cli = rm.clients[targetFP]
 		}
+		if cli == nil {
+			cli = rm.client
+		}
+		if cli != nil {
+			dst = peerActiveSlotAddr(cli, preferCliFam, now, 90*time.Second)
+			outPacket = raw
+		}
+	}
+	s.mu.Unlock()
+
+	if dst != nil && len(outPacket) > 0 {
+		s.writePacketTo(outPacket, dst)
 	}
 }
 
 func (s *TunnelServer) pushPeerPairLocked(roomName string, rm *serverRoom, now time.Time) {
-	if rm.host == nil || rm.client == nil {
+	s.pushPeerPairForClientLocked(roomName, rm, rm.client, now)
+}
+
+func (s *TunnelServer) pushPeerPairForClientLocked(roomName string, rm *serverRoom, cli *peerRecord, now time.Time) {
+	if rm == nil || rm.host == nil || cli == nil {
 		return
 	}
 	hostCands := buildPeerCandidates(rm.host, now, 60*time.Second)
-	cliCands := buildPeerCandidates(rm.client, now, 60*time.Second)
+	cliCands := buildPeerCandidates(cli, now, 60*time.Second)
 
-	if rm.client.v4 != nil && now.Sub(rm.client.v4.lastSeen) < 45*time.Second {
+	if cli.v4 != nil && now.Sub(cli.v4.lastSeen) < 45*time.Second {
 		s.sendSignedServerControlLocked(ControlPacket{
 			Type:       MsgPeerInfo,
 			Room:       roomName,
@@ -1258,10 +1494,10 @@ func (s *TunnelServer) pushPeerPairLocked(roomName string, rm *serverRoom, now t
 			PeerFP:     rm.host.certFP,
 			LocalAddrs: rm.host.locals,
 			Candidates: hostCands,
-			Mode:       rm.client.mode,
-		}, rm.client.v4.addr)
+			Mode:       cli.mode,
+		}, cli.v4.addr)
 	}
-	if rm.client.v6 != nil && now.Sub(rm.client.v6.lastSeen) < 45*time.Second {
+	if cli.v6 != nil && now.Sub(cli.v6.lastSeen) < 45*time.Second {
 		s.sendSignedServerControlLocked(ControlPacket{
 			Type:       MsgPeerInfo,
 			Room:       roomName,
@@ -1270,12 +1506,12 @@ func (s *TunnelServer) pushPeerPairLocked(roomName string, rm *serverRoom, now t
 			PeerFP:     rm.host.certFP,
 			LocalAddrs: rm.host.locals,
 			Candidates: hostCands,
-			Mode:       rm.client.mode,
-		}, rm.client.v6.addr)
+			Mode:       cli.mode,
+		}, cli.v6.addr)
 	}
 
 	if rm.host.v4 != nil && now.Sub(rm.host.v4.lastSeen) < 60*time.Second {
-		cliPub := peerPrimaryAddr(rm.client, "v4")
+		cliPub := peerPrimaryAddr(cli, "v4")
 		cliPubStr := ""
 		if cliPub != nil {
 			cliPubStr = cliPub.String()
@@ -1285,14 +1521,14 @@ func (s *TunnelServer) pushPeerPairLocked(roomName string, rm *serverRoom, now t
 			Room:       roomName,
 			Role:       "client",
 			PeerPublic: cliPubStr,
-			PeerFP:     rm.client.certFP,
-			LocalAddrs: rm.client.locals,
+			PeerFP:     cli.certFP,
+			LocalAddrs: cli.locals,
 			Candidates: cliCands,
-			Mode:       rm.client.mode,
+			Mode:       cli.mode,
 		}, rm.host.v4.addr)
 	}
 	if rm.host.v6 != nil && now.Sub(rm.host.v6.lastSeen) < 60*time.Second {
-		cliPub := peerPrimaryAddr(rm.client, "v6")
+		cliPub := peerPrimaryAddr(cli, "v6")
 		cliPubStr := ""
 		if cliPub != nil {
 			cliPubStr = cliPub.String()
@@ -1302,16 +1538,87 @@ func (s *TunnelServer) pushPeerPairLocked(roomName string, rm *serverRoom, now t
 			Room:       roomName,
 			Role:       "client",
 			PeerPublic: cliPubStr,
-			PeerFP:     rm.client.certFP,
-			LocalAddrs: rm.client.locals,
+			PeerFP:     cli.certFP,
+			LocalAddrs: cli.locals,
 			Candidates: cliCands,
-			Mode:       rm.client.mode,
+			Mode:       cli.mode,
 		}, rm.host.v6.addr)
 	}
 }
 
 func isLikelyQUICPacket(data []byte) bool {
 	return len(data) >= 16 && (data[0]&0x40) != 0
+}
+
+func (s *TunnelServer) relayHostMuxPacket(raw []byte, fam string, remote *net.UDPAddr) {
+	slotID, inner, ok := unwrapRelayMuxPacket(raw)
+	if !ok {
+		return
+	}
+	isCtrl := isControlPacket(inner)
+	if !isCtrl && (s.cfg.DisableRelay || !isLikelyQUICPacket(inner)) {
+		return
+	}
+	var ctrlPkt ControlPacket
+	if isCtrl {
+		var decErr error
+		ctrlPkt, decErr = decodeControlPacket(inner)
+		if decErr != nil || (ctrlPkt.Type != MsgPunchPong && ctrlPkt.Type != MsgPunchPing) || ctrlPkt.Mode != ModeRelay {
+			return
+		}
+		if s.replay.ValidateFreshness(ctrlPkt.Timestamp, ctrlPkt.Nonce) != nil {
+			return
+		}
+	}
+
+	now := time.Now()
+	key := remote.String()
+
+	s.mu.Lock()
+	entry, exists := s.index[key]
+	if !exists || entry.role != "host" {
+		s.mu.Unlock()
+		return
+	}
+	rm, rmExists := s.rooms[entry.roomKey]
+	if !rmExists || rm.host == nil || rm.clientBySlot == nil {
+		s.mu.Unlock()
+		return
+	}
+	if isCtrl {
+		if ctrlPkt.Room != entry.roomKey || NormalizeFingerprint(ctrlPkt.CertFP) != rm.host.certFP {
+			s.mu.Unlock()
+			return
+		}
+		if err := s.replay.CheckAndRecord("rprobe:"+ipKeyFromAddr(remote), ctrlPkt.Timestamp, ctrlPkt.Nonce); err != nil {
+			s.mu.Unlock()
+			return
+		}
+	}
+	cli := rm.clientBySlot[slotID]
+	if cli == nil {
+		s.mu.Unlock()
+		return
+	}
+	if !isCtrl && !rm.allowRelayBytes(len(inner), now, s.maxRelayBpsPerRoom) {
+		s.mu.Unlock()
+		return
+	}
+	upsertPeerSlot(rm.host, remote, fam, now)
+	preferCliFam := cli.lastRelayRecv
+	if preferCliFam == "" {
+		preferCliFam = fam
+	}
+	dst := peerActiveSlotAddr(cli, preferCliFam, now, 90*time.Second)
+	if dst != nil && !isCtrl {
+		cli.relayActive = true
+		rm.relayActive = true
+	}
+	s.mu.Unlock()
+
+	if dst != nil {
+		s.writePacketTo(inner, dst)
+	}
 }
 
 func (s *TunnelServer) relayPacket(data []byte, fam string, remote *net.UDPAddr) {
@@ -1350,24 +1657,36 @@ func (s *TunnelServer) relayPacket(data []byte, fam string, remote *net.UDPAddr)
 	}
 
 	var target *net.UDPAddr
+	outPayload := data
 	switch entry.role {
 	case "client":
-		if rm.client != nil && rm.host != nil {
+		var cli *peerRecord
+		if entry.certFP != "" && rm.clients != nil {
+			cli = rm.clients[entry.certFP]
+		}
+		if cli == nil && rm.client != nil && (entry.certFP == "" || rm.client.certFP == entry.certFP) {
+			cli = rm.client
+		}
+		if cli != nil && rm.host != nil {
 			if !rm.allowRelayBytes(len(data), now, s.maxRelayBpsPerRoom) {
 				s.mu.Unlock()
 				return
 			}
-			upsertPeerSlot(rm.client, remote, fam, now)
-			rm.client.lastRelayRecv = fam
+			upsertPeerSlot(cli, remote, fam, now)
+			cli.lastRelayRecv = fam
+			cli.relayActive = true
 			rm.relayActive = true
 			target = peerActiveSlotAddr(rm.host, fam, now, 90*time.Second)
 			if target != nil {
 				rm.host.lastRelayRecv = addrFamily(target)
+				if rm.host.relayMux && cli.slotID > 0 {
+					outPayload = wrapRelayMuxPacket(nil, data, cli.slotID)
+				}
 			}
 		}
 	case "host":
 		var pairTargets []*net.UDPAddr
-		if rm.host != nil && rm.client != nil && rm.relayActive {
+		if rm.host != nil && !rm.host.relayMux && rm.client != nil && rm.relayActive {
 			if !rm.allowRelayBytes(len(data), now, s.maxRelayBpsPerRoom) {
 				s.mu.Unlock()
 				return
@@ -1414,7 +1733,7 @@ func (s *TunnelServer) relayPacket(data []byte, fam string, remote *net.UDPAddr)
 	s.mu.Unlock()
 
 	if target != nil {
-		s.writePacketTo(data, target)
+		s.writePacketTo(outPayload, target)
 	}
 }
 
@@ -1459,11 +1778,39 @@ func (s *TunnelServer) pruneExpired(maxAge time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for name, rm := range s.rooms {
+		for fp, cli := range rm.clients {
+			if cli == nil || now.Sub(cli.lastSeen) > maxAge {
+				if cli != nil {
+					s.deleteHostIndexLocked(cli)
+					if rm.clientBySlot != nil {
+						delete(rm.clientBySlot, cli.slotID)
+					}
+				}
+				delete(rm.clients, fp)
+				if rm.client == cli {
+					rm.client = nil
+				}
+			}
+		}
 		if rm.client != nil && now.Sub(rm.client.lastSeen) > maxAge {
 			s.deleteHostIndexLocked(rm.client)
+			if rm.clientBySlot != nil {
+				delete(rm.clientBySlot, rm.client.slotID)
+			}
 			rm.client = nil
-			rm.relayActive = false
 		}
+		anyRelayActive := false
+		for _, cli := range rm.clients {
+			if cli != nil && cli.relayActive {
+				anyRelayActive = true
+				break
+			}
+		}
+		if !anyRelayActive && rm.client != nil && rm.client.relayActive {
+			anyRelayActive = true
+		}
+		rm.relayActive = anyRelayActive
+
 		if rm.host != nil && now.Sub(rm.host.lastSeen) > maxAge {
 			s.deleteHostIndexLocked(rm.host)
 			rm.host = nil
@@ -1473,7 +1820,7 @@ func (s *TunnelServer) pruneExpired(maxAge time.Duration) {
 				delete(rm.standby, fp)
 			}
 		}
-		if rm.host == nil && rm.client == nil && len(rm.standby) == 0 {
+		if rm.host == nil && rm.client == nil && len(rm.clients) == 0 && len(rm.standby) == 0 {
 			delete(s.rooms, name)
 		}
 	}

@@ -947,6 +947,22 @@ func (s *familyTransportSlot) start(
 	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
 	onConn func(conn *quic.Conn, mux *mediaMuxPacketConn, fam string),
 ) error {
+	var muxHandler func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32)
+	if onPacket != nil {
+		muxHandler = func(raw []byte, remote *net.UDPAddr, fam string, _ uint32) {
+			onPacket(raw, remote, fam)
+		}
+	}
+	return s.startWithMux(parentCtx, tlsCfg, qCfg, muxHandler, onConn)
+}
+
+func (s *familyTransportSlot) startWithMux(
+	parentCtx context.Context,
+	tlsCfg *tls.Config,
+	qCfg *quic.Config,
+	onPacket func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32),
+	onConn func(conn *quic.Conn, mux *mediaMuxPacketConn, fam string),
+) error {
 	if s == nil {
 		return nil
 	}
@@ -958,7 +974,7 @@ func (s *familyTransportSlot) start(
 	}
 	s.cancel = cancel
 	s.stopListen = stopListen
-	startControlLoopSlot(slotCtx, s.tr, s.mux, s.fam, onPacket)
+	startControlLoopSlotWithMux(slotCtx, s.tr, s.mux, s.fam, onPacket)
 	return nil
 }
 
@@ -1215,15 +1231,7 @@ func (d *dualStackTransport) forAddr(addr *net.UDPAddr) (*quic.Transport, *media
 }
 
 func (d *dualStackTransport) writeRaw(raw []byte, dst *net.UDPAddr) error {
-	if len(raw) == 0 || dst == nil {
-		return net.ErrClosed
-	}
-	tr, _, _ := d.forAddr(dst)
-	if tr == nil {
-		return fmt.Errorf("no %s socket available for %s", addrFamily(dst), dst.String())
-	}
-	_, err := tr.WriteTo(raw, dst)
-	return err
+	return d.writeRawToAddr(raw, dst)
 }
 
 func (d *dualStackTransport) writeControl(pkt ControlPacket, dst *net.UDPAddr) error {
@@ -1231,7 +1239,39 @@ func (d *dualStackTransport) writeControl(pkt ControlPacket, dst *net.UDPAddr) e
 	if err != nil {
 		return err
 	}
-	return d.writeRaw(raw, dst)
+	return d.writeRawToAddr(raw, dst)
+}
+
+func (d *dualStackTransport) writeRawToAddr(raw []byte, dst net.Addr) error {
+	if len(raw) == 0 || dst == nil {
+		return net.ErrClosed
+	}
+	var ua *net.UDPAddr
+	switch v := dst.(type) {
+	case *net.UDPAddr:
+		ua = v
+	case *relayMuxAddr:
+		if v != nil {
+			ua = v.server
+		}
+	}
+	if ua == nil {
+		return net.ErrClosed
+	}
+	tr, _, _ := d.forAddr(ua)
+	if tr == nil {
+		return fmt.Errorf("no %s socket available for %s", addrFamily(ua), ua.String())
+	}
+	_, err := tr.WriteTo(raw, dst)
+	return err
+}
+
+func (d *dualStackTransport) writeControlToAddr(pkt ControlPacket, dst net.Addr) error {
+	raw, err := encodeControlPacket(pkt)
+	if err != nil {
+		return err
+	}
+	return d.writeRawToAddr(raw, dst)
 }
 
 func (d *dualStackTransport) dial(
@@ -1258,6 +1298,22 @@ func startControlLoopSlot(
 	fam string,
 	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
 ) {
+	var muxHandler func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32)
+	if onPacket != nil {
+		muxHandler = func(raw []byte, remote *net.UDPAddr, fam string, _ uint32) {
+			onPacket(raw, remote, fam)
+		}
+	}
+	startControlLoopSlotWithMux(ctx, tr, mux, fam, muxHandler)
+}
+
+func startControlLoopSlotWithMux(
+	ctx context.Context,
+	tr *quic.Transport,
+	mux *mediaMuxPacketConn,
+	fam string,
+	onPacket func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32),
+) {
 	if tr == nil || mux == nil {
 		return
 	}
@@ -1273,14 +1329,14 @@ func startControlLoopSlot(
 			case <-closedCh:
 				return
 			case pkt := <-ctrlCh:
-				if pkt.addr == nil || len(pkt.data) == 0 {
+				if pkt.addr == nil || len(pkt.data) == 0 || onPacket == nil {
 					continue
 				}
 				normRemote := normalizeUDPAddr(pkt.addr)
 				if normRemote == nil {
 					continue
 				}
-				onPacket(pkt.data, normRemote, fam)
+				onPacket(pkt.data, normRemote, fam, pkt.relaySlot)
 			}
 		}
 	}()
@@ -1292,8 +1348,18 @@ func startControlLoopSlot(
 			if err != nil {
 				return
 			}
-			udpRemote, ok := remote.(*net.UDPAddr)
-			if !ok {
+			var udpRemote *net.UDPAddr
+			var relaySlot uint32
+			switch r := remote.(type) {
+			case *net.UDPAddr:
+				udpRemote = r
+			case *relayMuxAddr:
+				if r != nil {
+					udpRemote = r.server
+					relaySlot = r.slotID
+				}
+			}
+			if udpRemote == nil || onPacket == nil {
 				continue
 			}
 			normRemote := normalizeUDPAddr(udpRemote)
@@ -1302,7 +1368,7 @@ func startControlLoopSlot(
 			}
 			pktCopy := make([]byte, n)
 			copy(pktCopy, buf[:n])
-			onPacket(pktCopy, normRemote, fam)
+			onPacket(pktCopy, normRemote, fam, relaySlot)
 		}
 	}()
 }

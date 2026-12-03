@@ -24,6 +24,7 @@ object DirectStreamProtocol {
   const val MSG_CARET_POS = 0x08
   const val MSG_HOST_UPDATING = 0x09
   const val MSG_EXTEND_CONTROL = 0x0A
+  const val MSG_SESSION_ENDED = 0x0B
 
   const val MSG_HELLO = 0x10
   const val MSG_SET_VIDEO_CONFIG = 0x11
@@ -565,6 +566,32 @@ object DirectStreamProtocol {
       nativeMode = opts?.get("nativeMode")?.toString()?.toBooleanStrictOrNull(),
       reason = root["reason"]?.toString()?.takeIf { it.isNotBlank() },
     )
+  }
+
+  data class SessionEndedEvent(
+    val reason: String,
+    val by: String = "",
+  )
+
+  fun parseSessionEnded(payload: ByteArray): SessionEndedEvent {
+    val fallback = SessionEndedEvent(reason = "kicked", by = "")
+    if (payload.isEmpty()) return fallback
+    val raw = String(payload, Charsets.UTF_8).trim()
+    if (!raw.startsWith("{")) return fallback
+    val root = runCatching { com.ldq.rdp.tunnel.TunnelClientManager.parseJsonObject(raw) }.getOrNull() ?: return fallback
+    val cleanReason = root["reason"]?.toString()?.trim()?.lowercase().orEmpty()
+    val reason = if (cleanReason == "taken_over") "taken_over" else "kicked"
+    val by = root["by"]?.toString()?.trim().orEmpty()
+    return SessionEndedEvent(reason = reason, by = by)
+  }
+
+  fun formatSessionEndedMessage(reason: String, by: String): String {
+    val cleanBy = by.trim()
+    return if (reason.trim() == "taken_over") {
+      if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 接管" else "当前远控已被其他设备接管"
+    } else {
+      if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 远程断开" else "当前远控已被远程断开"
+    }
   }
 
   fun normalizeClipboardLf(text: String): String {

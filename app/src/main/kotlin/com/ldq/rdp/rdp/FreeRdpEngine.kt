@@ -112,6 +112,8 @@ class FreeRdpEngine(
   private val recoveryInFlight = AtomicBoolean(false)
   @Volatile private var manualDisconnect = false
   @Volatile private var isFreeRdpReconnecting = false
+  @Volatile private var sessionEndedReason: String = ""
+  @Volatile private var sessionEndedBy: String = ""
   @Volatile private var lastConnectAttemptMs = 0L
   private val sessionLock = Any()
 
@@ -164,12 +166,14 @@ class FreeRdpEngine(
       val profile = activeProfile ?: return
       val state = _sessionState.value
       if (manualDisconnect ||
+        sessionEndedReason.isNotBlank() ||
         profile.transportMode == TransportMode.DIRECT_TCP ||
         tunnelDialing.get() ||
         hostUpdateRecovery.isActive() ||
         state is RdpSessionState.HostUpdating ||
         state is RdpSessionState.Error ||
-        state is RdpSessionState.Idle
+        state is RdpSessionState.Idle ||
+        (state is RdpSessionState.Disconnected && state.isTakeoverOrKick)
       ) {
         return
       }
@@ -179,6 +183,7 @@ class FreeRdpEngine(
       val reconnecting = isFreeRdpReconnecting
       val handle = activeTunnelHandle
       Thread({
+        if (checkSessionEndedFromTunnel()) return@Thread
         val tunnelDead = handle <= 0L || (tunnelManager.getStatus(handle)?.connected == false)
         if (!manualDisconnect && !tunnelDialing.get() && (tunnelDead || reconnecting)) {
           recoverWithFreshTunnel("屏幕唤醒，正在恢复连接")
@@ -201,6 +206,8 @@ class FreeRdpEngine(
       return
     }
     if (prestartedTunnel == null && !isAutoFailover) {
+      sessionEndedReason = ""
+      sessionEndedBy = ""
       hostUpdateRecovery.cancel()
     }
     val inHostUpdateRecovery = hostUpdateRecovery.isActive()
@@ -366,6 +373,7 @@ class FreeRdpEngine(
 
   private fun failFreeRdpConnectAttempt(generation: Long, errorMessage: String) {
     if (connectGeneration.get() != generation) return
+    if (checkSessionEndedFromTunnel()) return
     stopTunnel()
     if (hostUpdateRecovery.isActive() && !manualDisconnect) {
       hostUpdateRecovery.notifyAttemptFailed(HostUpdateRecoveryCoordinator.DEFAULT_STAGE2_DETAIL)
@@ -454,6 +462,7 @@ class FreeRdpEngine(
   private fun recoverWithFreshTunnel(reason: String) {
     val profile = activeProfile ?: return
     if (manualDisconnect || tunnelExecutor.isShutdown || hostUpdateRecovery.isActive()) return
+    if (checkSessionEndedFromTunnel()) return
     if (!recoveryInFlight.compareAndSet(false, true)) return
 
     connectGeneration.incrementAndGet()
@@ -766,6 +775,61 @@ class FreeRdpEngine(
     scheduleRender()
   }
 
+  private fun enterSessionEnded(reason: String, by: String) {
+    val kind = if (reason.trim() == "taken_over") "taken_over" else "kicked"
+    val cleanBy = by.trim()
+    var oldInst = 0L
+    var oldHandle = 0L
+    synchronized(sessionLock) {
+      sessionEndedReason = kind
+      sessionEndedBy = cleanBy
+      manualDisconnect = true
+      isFreeRdpReconnecting = false
+      recoveryInFlight.set(false)
+      hostUpdateRecovery.cancel()
+      connectGeneration.incrementAndGet()
+      cancelPendingCertPrompt()
+      stopStatsPolling()
+      oldInst = instancePtr
+      instancePtr = 0L
+      oldHandle = activeTunnelHandle
+      activeTunnelHandle = 0L
+      latestTunnelStatus = null
+    }
+    if (oldInst != 0L || oldHandle > 0L) {
+      Thread({
+        if (oldInst != 0L) {
+          LibFreeRDP.disconnect(oldInst)
+          LibFreeRDP.freeInstance(oldInst)
+        }
+        if (oldHandle > 0L) {
+          tunnelManager.stop(oldHandle)
+        }
+      }, "FreeRdpSessionEndedCleanup").start()
+    }
+    _sessionState.value = RdpSessionState.Disconnected(
+      reason = DirectStreamProtocol.formatSessionEndedMessage(kind, cleanBy),
+      isTakeoverOrKick = true,
+      operatorName = cleanBy,
+      endKind = kind,
+    )
+  }
+
+  private fun checkSessionEndedFromTunnel(): Boolean {
+    val curReason = sessionEndedReason
+    if (curReason.isNotBlank()) {
+      enterSessionEnded(curReason, sessionEndedBy)
+      return true
+    }
+    val h = synchronized(sessionLock) { activeTunnelHandle }
+    val snap = if (h > 0L) tunnelManager.getStatus(h) else latestTunnelStatus
+    if (snap != null && snap.sessionEndedReason.isNotBlank()) {
+      enterSessionEnded(snap.sessionEndedReason, snap.sessionEndedBy)
+      return true
+    }
+    return false
+  }
+
   private fun checkOrEnterHostUpdateWait(): Boolean {
     if (manualDisconnect) return false
     val alreadyRecovering = hostUpdateRecovery.isActive()
@@ -814,6 +878,7 @@ class FreeRdpEngine(
 
   override fun onConnectionFailure(instance: Long) {
     if (instance != instancePtr) return
+    if (checkSessionEndedFromTunnel()) return
     if (checkOrEnterHostUpdateWait()) return
     cancelPendingCertPrompt()
     stopStatsPolling()
@@ -827,6 +892,7 @@ class FreeRdpEngine(
 
   override fun onDisconnected(instance: Long) {
     if (instance != instancePtr) return
+    if (checkSessionEndedFromTunnel()) return
     if (checkOrEnterHostUpdateWait()) return
     cancelPendingCertPrompt()
     stopStatsPolling()
@@ -839,6 +905,7 @@ class FreeRdpEngine(
 
   override fun onReconnecting(instance: Long) {
     if (instance != instancePtr) return
+    if (checkSessionEndedFromTunnel()) return
     if (checkOrEnterHostUpdateWait()) return
     isFreeRdpReconnecting = true
     val profile = activeProfile
@@ -1038,6 +1105,10 @@ class FreeRdpEngine(
           if (tStatus != null) {
             latestTunnelStatus = tStatus
             stats = stats.withTunnelStatus(tStatus)
+            if (tStatus.sessionEndedReason.isNotBlank()) {
+              enterSessionEnded(tStatus.sessionEndedReason, tStatus.sessionEndedBy)
+              return@scheduleWithFixedDelay
+            }
             if (tStatus.hostUpdating && !manualDisconnect) {
               if (checkOrEnterHostUpdateWait()) {
                 return@scheduleWithFixedDelay

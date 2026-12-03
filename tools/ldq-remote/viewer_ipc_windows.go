@@ -384,6 +384,15 @@ func (b *viewerSessionBridge) SendHostUpdating(waitSec int, message string) {
 	})
 }
 
+func (b *viewerSessionBridge) SendSessionEnded(reason, by, message string) {
+	b.sendJSON(map[string]any{
+		"cmd":     "session_ended",
+		"reason":  reason,
+		"by":      by,
+		"message": message,
+	})
+}
+
 func (b *viewerSessionBridge) SendSetIntercept(enabled bool) {
 	b.sendJSON(map[string]any{
 		"cmd":     "set_intercept",

@@ -3,11 +3,13 @@ package tunnel
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,8 +18,12 @@ import (
 )
 
 const (
-	QuicAppErrHostUpdating quic.ApplicationErrorCode = 0x4C51
-	HostUpdatingReason                               = "host_updating"
+	QuicAppErrHostUpdating     quic.ApplicationErrorCode = 0x4C51
+	QuicAppErrSessionTakenOver quic.ApplicationErrorCode = 0x4C52
+	QuicAppErrSessionKicked    quic.ApplicationErrorCode = 0x4C53
+	HostUpdatingReason                                   = "host_updating"
+	SessionEndedReasonTakenOver                          = "taken_over"
+	SessionEndedReasonKicked                             = "kicked"
 
 	streamTypeTCP             byte = 1
 	streamTypeAuthPing        byte = 2
@@ -30,6 +36,7 @@ const (
 	streamTypeFileCtrl        byte = 10
 	streamTypeFileData        byte = 11
 	streamTypePunchCoord      byte = 12
+	streamTypeClientMeta      byte = 13
 	maxWallpaperFrameBytes         = 256 * 1024
 
 	fwdCtrlSyncReverse   byte = 0x01
@@ -42,6 +49,7 @@ const (
 	streamMsgClipboardText   byte = 0x07
 	streamMsgHostUpdating    byte = 0x09
 	streamMsgExtendControl   byte = 0x0A
+	streamMsgSessionEnded    byte = 0x0B
 	streamMsgHello           byte = 0x10
 	streamMsgSetVideoCfg     byte = 0x11
 	streamMsgRequestIDR      byte = 0x12
@@ -75,6 +83,85 @@ func isHostUpdatingQUICError(err error) bool {
 	}
 	var appErr *quic.ApplicationError
 	return errors.As(err, &appErr) && appErr.ErrorCode == QuicAppErrHostUpdating
+}
+
+type sessionEndedWirePayload struct {
+	Reason string `json:"reason"`
+	By     string `json:"by,omitempty"`
+}
+
+func encodeSessionEndedPayload(reason, by string) []byte {
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason != SessionEndedReasonTakenOver {
+		cleanReason = SessionEndedReasonKicked
+	}
+	b, _ := json.Marshal(sessionEndedWirePayload{
+		Reason: cleanReason,
+		By:     SanitizeDeviceName(by),
+	})
+	return b
+}
+
+func decodeSessionEndedPayload(payload []byte) (reason, by string) {
+	if len(payload) == 0 {
+		return "", ""
+	}
+	var p sessionEndedWirePayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return "", ""
+	}
+	cleanReason := strings.TrimSpace(p.Reason)
+	if cleanReason != SessionEndedReasonTakenOver && cleanReason != SessionEndedReasonKicked {
+		cleanReason = ""
+	}
+	return cleanReason, SanitizeDeviceName(p.By)
+}
+
+func encodeSessionEndedCloseReason(reason, by string) string {
+	cleanReason := SessionEndedReasonKicked
+	if strings.TrimSpace(reason) == SessionEndedReasonTakenOver {
+		cleanReason = SessionEndedReasonTakenOver
+	}
+	cleanBy := SanitizeDeviceName(by)
+	if cleanBy == "" {
+		return cleanReason
+	}
+	full := cleanReason + ":" + cleanBy
+	// Truncate cleanly on rune boundary so QUIC CONNECTION_CLOSE reason stays compact.
+	if len(full) <= 128 {
+		return full
+	}
+	var b strings.Builder
+	for _, r := range full {
+		if b.Len()+len(string(r)) > 128 {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isSessionEndedQUICError(err error) (reason, by string, ok bool) {
+	if err == nil {
+		return "", "", false
+	}
+	var appErr *quic.ApplicationError
+	if !errors.As(err, &appErr) {
+		return "", "", false
+	}
+	switch appErr.ErrorCode {
+	case QuicAppErrSessionTakenOver:
+		reason = SessionEndedReasonTakenOver
+	case QuicAppErrSessionKicked:
+		reason = SessionEndedReasonKicked
+	default:
+		return "", "", false
+	}
+	msg := strings.TrimSpace(appErr.ErrorMessage)
+	if idx := strings.IndexByte(msg, ':'); idx >= 0 {
+		by = SanitizeDeviceName(msg[idx+1:])
+	}
+	return reason, by, true
 }
 
 func resolveUDP4(addr string) (*net.UDPAddr, error) {
@@ -264,11 +351,12 @@ func proxyStreamHostWithRebind(
 }
 
 type ExtendStreamHooks struct {
-	AuthorizeExtend   func(payload []byte) bool
-	OnVideoConfig     func(payload []byte)
-	OnRegisterControl func(sendToClient func(msgType byte, payload []byte) error, sendToStreamer func(msgType byte, payload []byte) error, disconnect func())
-	OnSessionClosed   func()
-	MediaRxCh         <-chan mediaRawPacket
+	AuthorizeExtend    func(payload []byte) bool
+	OnVideoConfig      func(payload []byte)
+	OnRegisterControl  func(sendToClient func(msgType byte, payload []byte) error, sendToStreamer func(msgType byte, payload []byte) error, disconnect func())
+	OnSessionClosed    func()
+	RegisterNotifyEnded func(func(reason, by string))
+	MediaRxCh          <-chan mediaRawPacket
 }
 
 func proxyStreamHostWithCallbacks(
@@ -398,6 +486,16 @@ func proxyStreamHostWithExtend(
 			ctrlWriteMu.Lock()
 			_ = ctrlStream.SetWriteDeadline(time.Now().Add(350 * time.Millisecond))
 			_ = writeFramedPacket(ctrlStream, streamMsgHostUpdating, nil)
+			_ = ctrlStream.SetWriteDeadline(time.Time{})
+			ctrlWriteMu.Unlock()
+		})
+	}
+	if extendHooks != nil && extendHooks.RegisterNotifyEnded != nil {
+		extendHooks.RegisterNotifyEnded(func(reason, by string) {
+			clientDiscLock.Store(true)
+			ctrlWriteMu.Lock()
+			_ = ctrlStream.SetWriteDeadline(time.Now().Add(350 * time.Millisecond))
+			_ = writeFramedPacket(ctrlStream, streamMsgSessionEnded, encodeSessionEndedPayload(reason, by))
 			_ = ctrlStream.SetWriteDeadline(time.Time{})
 			ctrlWriteMu.Unlock()
 		})
@@ -1158,7 +1256,7 @@ func proxyStreamClientWithMetrics(
 		if onMetrics != nil {
 			onMetrics(rawLoss, cwndKB, rttMs, capKbps)
 		}
-	}, nil)
+	}, nil, nil)
 }
 
 func proxyStreamClientWithMedia(
@@ -1172,7 +1270,7 @@ func proxyStreamClientWithMedia(
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, nil)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, nil, nil)
 }
 
 func proxyStreamClientWithCallbacks(
@@ -1187,7 +1285,23 @@ func proxyStreamClientWithCallbacks(
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating, nil)
+}
+
+func proxyStreamClientWithCallbacksAndEnded(
+	ctx context.Context,
+	qConn *quic.Conn,
+	ctrlStream *quic.Stream,
+	tcpConn net.Conn,
+	mediaMux *mediaMuxPacketConn,
+	mediaCipher *mediaCipher,
+	peerUDP *net.UDPAddr,
+	onMediaSession func(mc *p2pMediaClient),
+	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
+	onHostUpdating func(),
+	onSessionEnded func(reason, by string),
+) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
 }
 
 func proxyStreamClientWithMediaRxCh(
@@ -1203,7 +1317,24 @@ func proxyStreamClientWithMediaRxCh(
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating, nil)
+}
+
+func proxyStreamClientWithMediaRxChAndEnded(
+	ctx context.Context,
+	qConn *quic.Conn,
+	ctrlStream *quic.Stream,
+	tcpConn net.Conn,
+	mediaMux *mediaMuxPacketConn,
+	mediaCipher *mediaCipher,
+	mediaRxCh <-chan mediaRawPacket,
+	peerUDP *net.UDPAddr,
+	onMediaSession func(mc *p2pMediaClient),
+	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
+	onHostUpdating func(),
+	onSessionEnded func(reason, by string),
+) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
 }
 
 func proxyStreamClientInternal(
@@ -1218,6 +1349,7 @@ func proxyStreamClientInternal(
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
+	onSessionEnded func(reason, by string),
 ) {
 	sessCtx, cancel := context.WithCancel(ctx)
 	var closeOnce sync.Once
@@ -1340,6 +1472,14 @@ func proxyStreamClientInternal(
 				}
 			})
 		}
+		var notifyEndOnce sync.Once
+		notifySessionEnded := func(reason, by string) {
+			notifyEndOnce.Do(func() {
+				if onSessionEnded != nil && reason != "" {
+					onSessionEnded(reason, by)
+				}
+			})
+		}
 		for {
 			msgType, payload, err := readFramedPacket(ctrlStream)
 			if err != nil {
@@ -1350,6 +1490,22 @@ func proxyStreamClientInternal(
 					_ = writeFramedPacket(tcpConn, streamMsgHostUpdating, nil)
 					_ = tcpConn.SetWriteDeadline(time.Time{})
 					tcpWriteMu.Unlock()
+				} else if endReason, endBy, ok := isSessionEndedQUICError(err); ok {
+					notifySessionEnded(endReason, endBy)
+					tcpWriteMu.Lock()
+					_ = tcpConn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+					_ = writeFramedPacket(tcpConn, streamMsgSessionEnded, encodeSessionEndedPayload(endReason, endBy))
+					_ = tcpConn.SetWriteDeadline(time.Time{})
+					tcpWriteMu.Unlock()
+				} else if qConn != nil {
+					if endReason, endBy, ok := isSessionEndedQUICError(context.Cause(qConn.Context())); ok {
+						notifySessionEnded(endReason, endBy)
+						tcpWriteMu.Lock()
+						_ = tcpConn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+						_ = writeFramedPacket(tcpConn, streamMsgSessionEnded, encodeSessionEndedPayload(endReason, endBy))
+						_ = tcpConn.SetWriteDeadline(time.Time{})
+						tcpWriteMu.Unlock()
+					}
 				}
 				return
 			}
@@ -1358,6 +1514,13 @@ func proxyStreamClientInternal(
 			}
 			if msgType == streamMsgHostUpdating {
 				notifyHostUpdating()
+			}
+			if msgType == streamMsgSessionEnded {
+				endReason, endBy := decodeSessionEndedPayload(payload)
+				if endReason == "" {
+					endReason = SessionEndedReasonKicked
+				}
+				notifySessionEnded(endReason, endBy)
 			}
 			if msgType == streamMsgTunnelMetrics && len(payload) >= 10 {
 				rawLossPct := float64(binary.BigEndian.Uint16(payload[0:2])) / 100.0

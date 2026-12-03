@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -102,6 +103,12 @@ type HostService struct {
 	revPortsMu                 sync.Mutex
 	revPorts                   map[int]*hostReverseClaim
 	activeCtrlStreams          atomic.Int32
+	ctrlSessionsMu             sync.Mutex
+	ctrlSessions               map[string]*hostControlSession
+	ctrlSessionSeq             atomic.Uint64
+	ctrlStatusGen              atomic.Uint64
+	clientMetaMu               sync.Mutex
+	clientMetaByFP             map[string]hostClientMeta
 	streamerMu                 sync.Mutex
 	streamerProc               *managedStreamerProc
 	streamerExited             atomic.Bool
@@ -110,6 +117,10 @@ type HostService struct {
 	activeStreamCancel         func()
 	activeStreamNotifyUpdating func()
 	activeStreamDone           chan struct{}
+	activeStreamOwnerFP        string
+	activeStreamIsExtend       bool
+	activeStreamNotifyEnded    func(reason, by string)
+	activeStreamConn           *quic.Conn
 	wallpaperMu         sync.Mutex
 	wallpaperSrc        wallpaperCandidateSource
 	wallpaperSnap       WallpaperSnapshot
@@ -157,6 +168,7 @@ type HostService struct {
 	runTLSCfg          *tls.Config
 	runQCfg            *quic.Config
 	runOnControl       func(raw []byte, remote *net.UDPAddr, fam string)
+	runOnControlMux    func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32)
 	runOnConn          func(conn *quic.Conn, mux *mediaMuxPacketConn, fam string)
 	closeCh            chan struct{}
 	closeOne           sync.Once
@@ -324,6 +336,8 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		pairNotifyCh:       make(chan struct{}, 2),
 		regNotifyCh:        make(chan struct{}, 2),
 		activeConns:        make(map[*quic.Conn]string),
+		ctrlSessions:       make(map[string]*hostControlSession),
+		clientMetaByFP:     make(map[string]hostClientMeta),
 		filePeers:          make(map[string]*hostFilePeer),
 		hostFileHub:        NewFileHub(),
 		regRttMs:           make(map[string]int64),
@@ -349,6 +363,12 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	svc.srvMu.Lock()
 	svc.rebuildServerTargetsLocked()
 	svc.srvMu.Unlock()
+	if s4 != nil && s4.mux != nil {
+		s4.mux.SetRelayMuxFilter(svc.isServerUDPMuxAddr)
+	}
+	if s6 != nil && s6.mux != nil {
+		s6.mux.SetRelayMuxFilter(svc.isServerUDPMuxAddr)
+	}
 	svc.extend = NewExtendDisplayManager(ExtendHostDeps{
 		HostIdentity: func() (string, string, string, string, string, []string) {
 			return svc.cfg.Room, svc.cfg.Token, svc.uniformRelaySecret(), svc.identity.Fingerprint, svc.hostName, svc.collectAdvertiseLocalAddrs()
@@ -441,9 +461,16 @@ func (h *HostService) BoundLanPairPort() int {
 	return h.lanPairPortBound
 }
 
+func (h *HostService) isServerUDPMuxAddr(addr *net.UDPAddr) bool {
+	return h.isServerAddr(addr)
+}
+
 func (h *HostService) isServerAddr(addr net.Addr) bool {
 	if addr == nil {
 		return false
+	}
+	if rma, ok := addr.(*relayMuxAddr); ok && rma != nil && rma.server != nil {
+		addr = rma.server
 	}
 	key := addr.String()
 	if ua, ok := addr.(*net.UDPAddr); ok {
@@ -775,6 +802,474 @@ func (h *HostService) BeginHostUpdate() {
 	}
 }
 
+type hostClientMeta struct {
+	DeviceName string `json:"deviceName"`
+	DeviceType string `json:"deviceType,omitempty"`
+}
+
+type hostControlSession struct {
+	id          string
+	clientFP    string
+	deviceName  string
+	deviceType  string
+	protocol    string // "stream" | "rdp"
+	startedAtMs int64
+	conn        *quic.Conn
+	cancel      func()
+	notifyEnded func(reason, by string)
+}
+
+func sanitizeControllerDeviceType(name, rawType string) string {
+	low := strings.ToLower(strings.TrimSpace(rawType))
+	switch low {
+	case "android", "mobile", "tablet", "pc":
+		return low
+	}
+	if norm := NormalizeDeviceType(rawType); norm != "" {
+		return norm
+	}
+	return ResolveClientDeviceType(name, "")
+}
+
+func (h *HostService) notifyRegisterStatusUpdate() {
+	if h == nil || h.isClosed() {
+		return
+	}
+	select {
+	case h.regNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (h *HostService) resolveClientDisplayMeta(clientFP string) (deviceName, deviceType string) {
+	normFP := NormalizeFingerprint(clientFP)
+	if h != nil {
+		h.clientMetaMu.Lock()
+		if m, ok := h.clientMetaByFP[normFP]; ok {
+			deviceName = m.DeviceName
+			deviceType = m.DeviceType
+		}
+		h.clientMetaMu.Unlock()
+
+		if h.trusted != nil && (deviceName == "" || deviceType == "") {
+			if rec, ok := h.trusted.DynamicRecords()[normFP]; ok {
+				if deviceName == "" {
+					deviceName = SanitizeDeviceName(rec.Name)
+				}
+				if deviceType == "" && rec.DeviceType != "" {
+					deviceType = sanitizeControllerDeviceType(deviceName, rec.DeviceType)
+				}
+			}
+		}
+	}
+	if deviceName == "" {
+		if normFP != "" {
+			deviceName = "设备 " + ShortFingerprint(normFP)
+		} else {
+			deviceName = "远控设备"
+		}
+	}
+	if deviceType == "" {
+		deviceType = sanitizeControllerDeviceType(deviceName, "")
+	}
+	return deviceName, deviceType
+}
+
+func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP string) {
+	if stream == nil {
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(3 * time.Second))
+
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+		return
+	}
+	sz := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if sz == 0 || sz > 512 {
+		return
+	}
+	buf := make([]byte, sz)
+	if _, err := io.ReadFull(stream, buf); err != nil {
+		return
+	}
+	var meta hostClientMeta
+	if err := json.Unmarshal(buf, &meta); err != nil {
+		return
+	}
+	cleanName := SanitizeDeviceName(meta.DeviceName)
+	cleanType := sanitizeControllerDeviceType(cleanName, meta.DeviceType)
+	normFP := NormalizeFingerprint(clientFP)
+	if len(normFP) != 64 {
+		return
+	}
+
+	h.clientMetaMu.Lock()
+	if h.clientMetaByFP == nil {
+		h.clientMetaByFP = make(map[string]hostClientMeta)
+	}
+	prev, had := h.clientMetaByFP[normFP]
+	next := hostClientMeta{
+		DeviceName: cleanName,
+		DeviceType: cleanType,
+	}
+	if next.DeviceName == "" && had {
+		next.DeviceName = prev.DeviceName
+	}
+	h.clientMetaByFP[normFP] = next
+	h.clientMetaMu.Unlock()
+
+	if h.trusted != nil && (h.trusted.IsAllowed(normFP) || !h.isStrictAllowlistActive()) && cleanName != "" {
+		h.trusted.PinWithDeviceMeta(normFP, cleanName, cleanType)
+	}
+
+	changedLive := false
+	h.ctrlSessionsMu.Lock()
+	for _, s := range h.ctrlSessions {
+		if s != nil && s.clientFP == normFP {
+			if next.DeviceName != "" && s.deviceName != next.DeviceName {
+				s.deviceName = next.DeviceName
+				changedLive = true
+			}
+			if next.DeviceType != "" && s.deviceType != next.DeviceType {
+				s.deviceType = next.DeviceType
+				changedLive = true
+			}
+		}
+	}
+	if changedLive {
+		h.ctrlStatusGen.Add(1)
+	}
+	h.ctrlSessionsMu.Unlock()
+	if changedLive {
+		h.notifyRegisterStatusUpdate()
+	}
+
+	_, _ = stream.Write([]byte{1})
+}
+
+func (h *HostService) registerControlSession(
+	conn *quic.Conn,
+	clientFP string,
+	protocol string,
+	cancel func(),
+	notifyEnded func(reason, by string),
+) string {
+	if h == nil {
+		return ""
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	devName, devType := h.resolveClientDisplayMeta(normFP)
+	sid := fmt.Sprintf("s%d-%s", h.ctrlSessionSeq.Add(1), NewNonceHex()[:4])
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if proto != "rdp" {
+		proto = "stream"
+	}
+	sess := &hostControlSession{
+		id:          sid,
+		clientFP:    normFP,
+		deviceName:  devName,
+		deviceType:  devType,
+		protocol:    proto,
+		startedAtMs: time.Now().UnixMilli(),
+		conn:        conn,
+		cancel:      cancel,
+		notifyEnded: notifyEnded,
+	}
+
+	h.ctrlSessionsMu.Lock()
+	if h.ctrlSessions == nil {
+		h.ctrlSessions = make(map[string]*hostControlSession)
+	}
+	h.ctrlSessions[sid] = sess
+	h.activeCtrlStreams.Store(int32(len(h.ctrlSessions)))
+	h.ctrlStatusGen.Add(1)
+	h.ctrlSessionsMu.Unlock()
+	h.notifyRegisterStatusUpdate()
+	return sid
+}
+
+func (h *HostService) unregisterControlSession(sid string) {
+	if h == nil || sid == "" {
+		return
+	}
+	h.ctrlSessionsMu.Lock()
+	_, existed := h.ctrlSessions[sid]
+	if existed {
+		delete(h.ctrlSessions, sid)
+		h.activeCtrlStreams.Store(int32(len(h.ctrlSessions)))
+		h.ctrlStatusGen.Add(1)
+	}
+	h.ctrlSessionsMu.Unlock()
+	if existed {
+		h.notifyRegisterStatusUpdate()
+	}
+}
+
+func (h *HostService) SnapshotControlStatus() []RemoteControllerInfo {
+	if h == nil {
+		return nil
+	}
+	h.ctrlSessionsMu.Lock()
+	out := make([]RemoteControllerInfo, 0, len(h.ctrlSessions))
+	for _, s := range h.ctrlSessions {
+		if s == nil {
+			continue
+		}
+		shortFP := strings.ToLower(NormalizeFingerprint(s.clientFP))
+		if len(shortFP) > 16 {
+			shortFP = shortFP[:16]
+		}
+		out = append(out, RemoteControllerInfo{
+			SessionID:   s.id,
+			ClientFP:    shortFP,
+			DeviceName:  s.deviceName,
+			DeviceType:  s.deviceType,
+			Protocol:    s.protocol,
+			StartedAtMs: s.startedAtMs,
+		})
+	}
+	h.ctrlSessionsMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAtMs != out[j].StartedAtMs {
+			return out[i].StartedAtMs < out[j].StartedAtMs
+		}
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out
+}
+
+func (h *HostService) sealedControlStatusBlob() string {
+	if h == nil || strings.TrimSpace(h.cfg.Token) == "" {
+		return ""
+	}
+	return SealHostControlStatus(
+		h.cfg.Room,
+		h.identity.Fingerprint,
+		h.cfg.Token,
+		h.ctrlStatusGen.Load(),
+		h.SnapshotControlStatus(),
+	)
+}
+
+func (h *HostService) terminateControlSession(sess *hostControlSession, reason, by string) {
+	if sess == nil {
+		return
+	}
+	if sess.notifyEnded != nil {
+		sess.notifyEnded(reason, by)
+		time.Sleep(100 * time.Millisecond)
+	}
+	if sess.cancel != nil {
+		sess.cancel()
+	}
+	if sess.conn != nil {
+		code := QuicAppErrSessionKicked
+		if reason == SessionEndedReasonTakenOver {
+			code = QuicAppErrSessionTakenOver
+		}
+		_ = sess.conn.CloseWithError(code, encodeSessionEndedCloseReason(reason, by))
+	}
+}
+
+func (h *HostService) terminateOtherControlSessions(newClientFP, newDeviceName string) {
+	if h == nil {
+		return
+	}
+	normNewFP := NormalizeFingerprint(newClientFP)
+	h.ctrlSessionsMu.Lock()
+	var targets []*hostControlSession
+	for _, s := range h.ctrlSessions {
+		if s != nil && s.clientFP != normNewFP {
+			targets = append(targets, s)
+		}
+	}
+	h.ctrlSessionsMu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, tgt := range targets {
+		tgt := tgt
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.terminateControlSession(tgt, SessionEndedReasonTakenOver, newDeviceName)
+		}()
+	}
+	wg.Wait()
+}
+
+func (h *HostService) sendSessionKickAckReply(ackPkt ControlPacket, udpRemote *net.UDPAddr, isLan bool) {
+	if isLan {
+		ackPkt.Sig = ""
+		h.lanPairPortMu.Lock()
+		lanConn := h.lanPairConn
+		h.lanPairPortMu.Unlock()
+		if lanConn != nil {
+			if raw, err := encodeControlPacket(ackPkt); err == nil {
+				_, _ = lanConn.WriteToUDP(raw, udpRemote)
+				return
+			}
+		}
+		if dsCur := h.currentTransport(); dsCur != nil {
+			_ = dsCur.writeControl(ackPkt, udpRemote)
+		}
+		return
+	}
+	ackPkt.Sig = ""
+	h.signServerPacketForAddr(&ackPkt, udpRemote)
+	if dsCur := h.currentTransport(); dsCur != nil {
+		_ = dsCur.writeControl(ackPkt, udpRemote)
+	}
+}
+
+func (h *HostService) handleSessionKickPacket(pkt ControlPacket, udpRemote *net.UDPAddr, _ string, isLan bool) {
+	if h == nil || h.isUpdating() || h.cfg.Token == "" || udpRemote == nil {
+		return
+	}
+	if pkt.Room != h.cfg.Room {
+		return
+	}
+	if h.isPeerBlocked(udpRemote, pkt.CertFP) {
+		return
+	}
+	if NormalizeFingerprint(pkt.PeerFP) != h.identity.Fingerprint {
+		return
+	}
+	normCallerFP := NormalizeFingerprint(pkt.CertFP)
+	if len(normCallerFP) != 64 {
+		return
+	}
+	if h.replay.ValidateFreshness(pkt.Timestamp, pkt.Nonce) != nil {
+		return
+	}
+	req, err := OpenSessionKickRequest(&pkt, h.cfg.Token)
+	if err != nil {
+		if blocked := h.recordAuthFailure(udpRemote, normCallerFP); blocked {
+			log.Printf("[host] ⛔ 远程断开信令 E2E 验签失败，已临时限流 (remote=%s fp=%s)",
+				udpRemote, ShortFingerprint(normCallerFP))
+		}
+		return
+	}
+	if h.replay.CheckAndRecord("kick:"+normCallerFP, pkt.Timestamp, pkt.Nonce) != nil {
+		return
+	}
+	h.recordAuthSuccess(udpRemote, normCallerFP)
+
+	sendAck := func(ackBody sessionKickAckWire) {
+		reply := ControlPacket{
+			Type:   MsgSessionKickAck,
+			Room:   h.cfg.Room,
+			Role:   "host",
+			CertFP: h.identity.Fingerprint,
+			PeerFP: normCallerFP,
+			Seq:    pkt.Seq,
+		}
+		if sErr := SealSessionKickAck(&reply, h.cfg.Token, ackBody); sErr != nil {
+			return
+		}
+		h.sendSessionKickAckReply(reply, udpRemote, isLan)
+	}
+
+	// Enforce strict trust allowlist without pairing-window exemption for remote session termination.
+	if h.isStrictAllowlistActive() && !h.trusted.IsAllowed(normCallerFP) {
+		log.Printf("[host] ⛔ 拒绝未授权设备的远程断开请求: fp=%s", ShortFingerprint(normCallerFP))
+		sendAck(sessionKickAckWire{
+			Ok:          false,
+			Controllers: h.SnapshotControlStatus(),
+			Error:       "该控制设备未在主机信任白名单内",
+		})
+		return
+	}
+
+	if req.Action != "kick" {
+		sendAck(sessionKickAckWire{
+			Ok:          false,
+			Controllers: h.SnapshotControlStatus(),
+			Error:       "不支持的操作类型",
+		})
+		return
+	}
+
+	targetSID := strings.TrimSpace(req.SessionID)
+	if targetSID == "" {
+		targetSID = "*"
+	}
+	byName := SanitizeDeviceName(req.ByDeviceName)
+	if byName == "" {
+		byName, _ = h.resolveClientDisplayMeta(normCallerFP)
+	}
+
+	h.ctrlSessionsMu.Lock()
+	var targets []*hostControlSession
+	for _, s := range h.ctrlSessions {
+		if s == nil {
+			continue
+		}
+		if targetSID == "*" || s.id == targetSID {
+			targets = append(targets, s)
+		}
+	}
+	h.ctrlSessionsMu.Unlock()
+
+	if len(targets) > 0 {
+		var wg sync.WaitGroup
+		kickedIDs := make(map[string]struct{}, len(targets))
+		for _, tgt := range targets {
+			tgt := tgt
+			kickedIDs[tgt.id] = struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.terminateControlSession(tgt, SessionEndedReasonKicked, byName)
+			}()
+		}
+		wg.Wait()
+
+		deadline := time.Now().Add(400 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			stillAlive := false
+			h.ctrlSessionsMu.Lock()
+			for sid := range kickedIDs {
+				if _, exists := h.ctrlSessions[sid]; exists {
+					stillAlive = true
+					break
+				}
+			}
+			h.ctrlSessionsMu.Unlock()
+			if !stillAlive {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		// Force-remove any lingering entry whose stream teardown lagged beyond 400ms.
+		removedStale := false
+		h.ctrlSessionsMu.Lock()
+		for sid := range kickedIDs {
+			if _, exists := h.ctrlSessions[sid]; exists {
+				delete(h.ctrlSessions, sid)
+				removedStale = true
+			}
+		}
+		if removedStale {
+			h.activeCtrlStreams.Store(int32(len(h.ctrlSessions)))
+			h.ctrlStatusGen.Add(1)
+		}
+		h.ctrlSessionsMu.Unlock()
+		h.notifyRegisterStatusUpdate()
+		log.Printf("[host] 🔌 已执行远程断开指令 (count=%d sid=%s by=%s fp=%s)",
+			len(targets), targetSID, byName, ShortFingerprint(normCallerFP))
+	}
+
+	sendAck(sessionKickAckWire{
+		Ok:          true,
+		KickedCount: len(targets),
+		Controllers: h.SnapshotControlStatus(),
+	})
+}
+
 // IsRemoteControlled reports whether an incoming remote-control stream (DirectStream
 // control or RDP TCP proxy, excluding wireless extended display sessions) is currently active.
 func (h *HostService) IsRemoteControlled() bool {
@@ -1104,6 +1599,7 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 	parentCtx := h.runCtx
 	tlsCfg := h.runTLSCfg
 	qCfg := h.runQCfg
+	onControlMux := h.runOnControlMux
 	onControl := h.runOnControl
 	onConn := h.runOnConn
 	curSlot := h.slot4
@@ -1112,7 +1608,7 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 	}
 	h.dsMu.RUnlock()
 
-	if h.isClosed() || parentCtx == nil || parentCtx.Err() != nil || tlsCfg == nil || qCfg == nil || onControl == nil || onConn == nil {
+	if h.isClosed() || parentCtx == nil || parentCtx.Err() != nil || tlsCfg == nil || qCfg == nil || (onControlMux == nil && onControl == nil) || onConn == nil {
 		return 0, 0, "", "", false
 	}
 	if h.isUpdating() || h.hasActiveConns() || h.pairing.HasActiveSession() {
@@ -1135,9 +1631,18 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 		log.Printf("[host] ⚠️ 自动重建 UDP %s 通道失败: %v", fam, err)
 		return oldPort, 0, oldBound, "", false
 	}
-	if err := nextSlot.start(parentCtx, tlsCfg, qCfg, onControl, onConn); err != nil {
+	if nextSlot.mux != nil {
+		nextSlot.mux.SetRelayMuxFilter(h.isServerUDPMuxAddr)
+	}
+	var startErr error
+	if onControlMux != nil {
+		startErr = nextSlot.startWithMux(parentCtx, tlsCfg, qCfg, onControlMux, onConn)
+	} else {
+		startErr = nextSlot.start(parentCtx, tlsCfg, qCfg, onControl, onConn)
+	}
+	if startErr != nil {
 		nextSlot.close()
-		log.Printf("[host] ⚠️ 启动新建 UDP %s 监听失败: %v", fam, err)
+		log.Printf("[host] ⚠️ 启动新建 UDP %s 监听失败: %v", fam, startErr)
 		return oldPort, 0, oldBound, "", false
 	}
 	newPort = nextSlot.port()
@@ -1465,7 +1970,7 @@ func (h *HostService) Run(ctx context.Context) error {
 		go h.serveQUICConn(conn, mux)
 	}
 
-	onControl := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+	onControlMux := func(raw []byte, udpRemote *net.UDPAddr, fam string, relaySlot uint32) {
 		if h.isUpdating() {
 			return
 		}
@@ -1753,7 +2258,11 @@ func (h *HostService) Run(ctx context.Context) error {
 				return
 			}
 			replayScope := "punch:" + ipKeyFromAddr(udpRemote)
-			if !isRelayedProbe && pkt.AggressivePunch && pkt.PunchID != "" {
+			if isRelayedProbe {
+				if normClientFP := NormalizeFingerprint(pkt.CertFP); normClientFP != "" {
+					replayScope = "punch:fp:" + normClientFP
+				}
+			} else if pkt.AggressivePunch && pkt.PunchID != "" {
 				if pid := sanitizePunchID(pkt.PunchID); pid != "" {
 					replayScope = "apunch:" + ipKeyFromAddr(udpRemote) + ":" + pid
 				}
@@ -1786,7 +2295,11 @@ func (h *HostService) Run(ctx context.Context) error {
 			}
 			SignControlPacket(&pong, pongPurpose, pongSecret)
 			if dsCur := h.currentTransport(); dsCur != nil {
-				_ = dsCur.writeControl(pong, udpRemote)
+				if isRelayedProbe && relaySlot > 0 {
+					_ = dsCur.writeControlToAddr(pong, &relayMuxAddr{server: udpRemote, slotID: relaySlot})
+				} else {
+					_ = dsCur.writeControl(pong, udpRemote)
+				}
 			}
 			if !isRelayedProbe && pkt.Seq <= 2 {
 				log.Printf("[host] 通过防重放与 HMAC 验签，已直连回包控制端 (真实来源=%s fp=%s)",
@@ -1832,7 +2345,24 @@ func (h *HostService) Run(ctx context.Context) error {
 			} else {
 				h.extend.HandleAck(pkt, udpRemote, tran)
 			}
+
+		case MsgSessionKick:
+			isSrv := h.isServerAddr(udpRemote)
+			if isSrv {
+				_, ok := h.verifyServerPacket(udpRemote, &pkt)
+				if !ok {
+					return
+				}
+				if h.replay.CheckAndRecord("srv:"+udpRemote.String(), pkt.Timestamp, pkt.Nonce) != nil {
+					return
+				}
+			}
+			h.handleSessionKickPacket(pkt, udpRemote, fam, !isSrv)
 		}
+	}
+
+	onControl := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+		onControlMux(raw, udpRemote, fam, 0)
 	}
 
 	h.dsMu.Lock()
@@ -1840,6 +2370,7 @@ func (h *HostService) Run(ctx context.Context) error {
 	h.runTLSCfg = tlsCfg
 	h.runQCfg = qCfg
 	h.runOnControl = onControl
+	h.runOnControlMux = onControlMux
 	h.runOnConn = onConn
 	s4 := h.slot4
 	s6 := h.slot6
@@ -1847,14 +2378,14 @@ func (h *HostService) Run(ctx context.Context) error {
 
 	startedSlots := 0
 	if s4 != nil {
-		if err := s4.start(runCtx, tlsCfg, qCfg, onControl, onConn); err != nil {
+		if err := s4.startWithMux(runCtx, tlsCfg, qCfg, onControlMux, onConn); err != nil {
 			s4.close()
 			return err
 		}
 		startedSlots++
 	}
 	if s6 != nil {
-		if err := s6.start(runCtx, tlsCfg, qCfg, onControl, onConn); err != nil {
+		if err := s6.startWithMux(runCtx, tlsCfg, qCfg, onControlMux, onConn); err != nil {
 			if s4 != nil {
 				s4.close()
 			}
@@ -1891,13 +2422,15 @@ func (h *HostService) Run(ctx context.Context) error {
 		}
 		wp := h.cachedWallpaperSnapshotNonBlocking()
 		h.sendRegisterPerServer(ControlPacket{
-			Type:          MsgRegister,
-			Room:          h.cfg.Room,
-			Role:          "host",
-			CertFP:        h.identity.Fingerprint,
-			HostName:      h.hostName,
-			WallpaperHash: wp.Hash,
-			LocalAddrs:    h.collectAdvertiseLocalAddrs(),
+			Type:           MsgRegister,
+			Room:           h.cfg.Room,
+			Role:           "host",
+			CertFP:         h.identity.Fingerprint,
+			HostName:       h.hostName,
+			WallpaperHash:  wp.Hash,
+			RelayMux:       true,
+			CtrlStatusBlob: h.sealedControlStatusBlob(),
+			LocalAddrs:     h.collectAdvertiseLocalAddrs(),
 		})
 		if active, pairKey, _, _, _, remSec := h.pairing.ActiveCredentials(); active && pairKey != "" {
 			h.sendPairRegisterPacket(pairKey, remSec)
@@ -2019,6 +2552,8 @@ func (h *HostService) startLanPairListener(ctx context.Context) {
 			switch pkt.Type {
 			case MsgLanHostDiscover:
 				h.handleLanHostDiscover(lanConn, pkt, normRemote)
+			case MsgSessionKick:
+				h.handleSessionKickPacket(pkt, normRemote, "v4", true)
 			case MsgExtendBeacon, MsgExtendAck:
 				if h.cfg.Token == "" || h.extend == nil || pkt.Room != h.cfg.Room {
 					continue
@@ -2112,16 +2647,17 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 
 	wp := h.cachedWallpaperSnapshotNonBlocking()
 	offer := ControlPacket{
-		Type:          MsgLanHostOffer,
-		Room:          h.cfg.Room,
-		Role:          "host",
-		CertFP:        h.identity.Fingerprint,
-		HostName:      h.hostName,
-		WallpaperHash: wp.Hash,
-		LocalAddrs:    h.collectAdvertiseLocalAddrs(),
-		Seq:           pkt.Seq,
-		SentNs:        pkt.SentNs,
-		Online:        true,
+		Type:           MsgLanHostOffer,
+		Room:           h.cfg.Room,
+		Role:           "host",
+		CertFP:         h.identity.Fingerprint,
+		HostName:       h.hostName,
+		WallpaperHash:  wp.Hash,
+		CtrlStatusBlob: h.sealedControlStatusBlob(),
+		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
+		Seq:            pkt.Seq,
+		SentNs:         pkt.SentNs,
+		Online:         true,
 	}
 	SignControlPacket(&offer, "ldq-lan-offer", h.cfg.Token)
 	if raw, e := encodeControlPacket(offer); e == nil {
@@ -3225,7 +3761,7 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	defer func() {
 		if h.isUpdating() {
 			_ = conn.CloseWithError(QuicAppErrHostUpdating, HostUpdatingReason)
-		} else {
+		} else if conn.Context().Err() == nil {
 			_ = conn.CloseWithError(0, "session closed")
 		}
 	}()
@@ -3323,6 +3859,10 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		return
 	}
 
+	if stype == streamTypeClientMeta {
+		h.handleClientMetaStream(stream, clientFP)
+		return
+	}
 	if stype == streamTypeWallpaper {
 		h.handleWallpaperStream(stream)
 		return
@@ -3394,19 +3934,47 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		h.activeStreamMu.Lock()
 		prevCancel := h.activeStreamCancel
 		prevDone := h.activeStreamDone
+		prevOwnerFP := h.activeStreamOwnerFP
+		prevIsExtend := h.activeStreamIsExtend
+		prevNotifyEnded := h.activeStreamNotifyEnded
+		prevConn := h.activeStreamConn
 		h.activeStreamCancel = nil
 		h.activeStreamNotifyUpdating = nil
 		h.activeStreamDone = nil
+		h.activeStreamOwnerFP = ""
+		h.activeStreamIsExtend = false
+		h.activeStreamNotifyEnded = nil
+		h.activeStreamConn = nil
 		h.activeStreamMu.Unlock()
 
 		if prevCancel != nil {
-			prevCancel()
-			if prevDone != nil {
-				select {
-				case <-prevDone:
-				case <-time.After(1500 * time.Millisecond):
-					log.Printf("[host] ⚠️ 上一个串流会话未在 1.5s 内释放，强制重启串流捕获端以避免端口拥堵")
-					h.killStreamerProcess()
+			if prevOwnerFP != "" && prevOwnerFP != clientFP && !prevIsExtend {
+				newByName, _ := h.resolveClientDisplayMeta(clientFP)
+				if prevNotifyEnded != nil {
+					prevNotifyEnded(SessionEndedReasonTakenOver, newByName)
+					time.Sleep(100 * time.Millisecond)
+				}
+				prevCancel()
+				if prevDone != nil {
+					select {
+					case <-prevDone:
+					case <-time.After(1500 * time.Millisecond):
+						log.Printf("[host] ⚠️ 上一个串流会话未在 1.5s 内释放，强制重启串流捕获端以避免端口拥堵")
+						h.killStreamerProcess()
+					}
+				}
+				if prevConn != nil && prevConn != conn {
+					_ = prevConn.CloseWithError(QuicAppErrSessionTakenOver, encodeSessionEndedCloseReason(SessionEndedReasonTakenOver, newByName))
+				}
+			} else {
+				prevCancel()
+				if prevDone != nil {
+					select {
+					case <-prevDone:
+					case <-time.After(1500 * time.Millisecond):
+						log.Printf("[host] ⚠️ 上一个串流会话未在 1.5s 内释放，强制重启串流捕获端以避免端口拥堵")
+						h.killStreamerProcess()
+					}
 				}
 			}
 		}
@@ -3431,14 +3999,34 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		h.activeStreamCancel = cancelFn
 		h.activeStreamNotifyUpdating = nil
 		h.activeStreamDone = doneCh
+		h.activeStreamOwnerFP = clientFP
+		h.activeStreamIsExtend = false
+		h.activeStreamNotifyEnded = nil
+		h.activeStreamConn = conn
 		h.activeStreamMu.Unlock()
 
+		var (
+			ctrlSessID    string
+			ctrlSessMu    sync.Mutex
+			notifyEndedFn atomic.Value // stores func(string, string)
+		)
 		defer func() {
+			ctrlSessMu.Lock()
+			sid := ctrlSessID
+			ctrlSessID = ""
+			ctrlSessMu.Unlock()
+			if sid != "" {
+				h.unregisterControlSession(sid)
+			}
 			h.activeStreamMu.Lock()
 			if h.activeStreamDone == doneCh {
 				h.activeStreamCancel = nil
 				h.activeStreamNotifyUpdating = nil
 				h.activeStreamDone = nil
+				h.activeStreamOwnerFP = ""
+				h.activeStreamIsExtend = false
+				h.activeStreamNotifyEnded = nil
+				h.activeStreamConn = nil
 			}
 			h.activeStreamMu.Unlock()
 			close(doneCh)
@@ -3486,28 +4074,43 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if extHooks == nil {
 			extHooks = &ExtendStreamHooks{}
 		}
-		var countedRemoteCtrl bool
-		markRemoteControlled := func() {
-			if !countedRemoteCtrl {
-				countedRemoteCtrl = true
-				h.activeCtrlStreams.Add(1)
+		extHooks.RegisterNotifyEnded = func(fn func(reason, by string)) {
+			notifyEndedFn.Store(fn)
+			h.activeStreamMu.Lock()
+			if h.activeStreamDone == doneCh {
+				h.activeStreamNotifyEnded = fn
 			}
+			h.activeStreamMu.Unlock()
+		}
+		markRemoteControlled := func() {
 			if filePeer != nil {
 				filePeer.remoteControl.Store(true)
 			}
-		}
-		defer func() {
-			if countedRemoteCtrl {
-				h.activeCtrlStreams.Add(-1)
+			var endedHook func(reason, by string)
+			if v := notifyEndedFn.Load(); v != nil {
+				endedHook, _ = v.(func(reason, by string))
 			}
-		}()
+			devName, _ := h.resolveClientDisplayMeta(clientFP)
+			h.terminateOtherControlSessions(clientFP, devName)
+			ctrlSessMu.Lock()
+			if ctrlSessID == "" {
+				ctrlSessID = h.registerControlSession(conn, clientFP, "stream", cancelFn, endedHook)
+			}
+			ctrlSessMu.Unlock()
+		}
 		origAuthorizeExtend := extHooks.AuthorizeExtend
 		extHooks.AuthorizeExtend = func(payload []byte) bool {
 			if origAuthorizeExtend != nil && !origAuthorizeExtend(payload) {
 				return false
 			}
 			hasExtend := len(payload) >= 7 && (payload[6]&streamCfgFlagExtend) != 0
-			if !hasExtend {
+			if hasExtend {
+				h.activeStreamMu.Lock()
+				if h.activeStreamDone == doneCh {
+					h.activeStreamIsExtend = true
+				}
+				h.activeStreamMu.Unlock()
+			} else {
 				markRemoteControlled()
 			}
 			return true
@@ -3540,11 +4143,17 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		_ = stream.Close()
 		return
 	}
-	h.activeCtrlStreams.Add(1)
-	defer h.activeCtrlStreams.Add(-1)
 	if filePeer != nil {
 		filePeer.remoteControl.Store(true)
 	}
+	byName, _ := h.resolveClientDisplayMeta(clientFP)
+	h.terminateOtherControlSessions(clientFP, byName)
+	rdpCancel := func() {
+		_ = stream.Close()
+		_ = tcpConn.Close()
+	}
+	rdpCtrlID := h.registerControlSession(conn, clientFP, "rdp", rdpCancel, nil)
+	defer h.unregisterControlSession(rdpCtrlID)
 	proxyStreamTCP(stream, tcpConn)
 }
 

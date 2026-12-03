@@ -1205,7 +1205,9 @@ void HudOverlay::updateState(
     bool isAdaptingResolution,
     bool isHostUpdating,
     int hostUpdatingWaitSec,
-    bool isReconnecting) {
+    bool isReconnecting,
+    bool isSessionEnded,
+    const std::string& sessionEndedReason) {
   cfg_ = cfg;
   telemetry_ = telemetry;
   actualW_ = actualW;
@@ -1216,13 +1218,15 @@ void HudOverlay::updateState(
   isInterceptActive_ = isInterceptActive;
   isTempSuspended_ = cfg.interceptSystemKeys && isInterceptTempSuspended;
   isAdaptingResolution_ = isAdaptingResolution;
-  isHostUpdating_ = isHostUpdating;
-  isReconnecting_ = !isHostUpdating && isReconnecting;
+  isSessionEnded_ = isSessionEnded;
+  sessionEndedReason_ = sessionEndedReason;
+  isHostUpdating_ = !isSessionEnded && isHostUpdating;
+  isReconnecting_ = !isSessionEnded && !isHostUpdating && isReconnecting;
   hostUpdatingWaitSec_ = max(0, hostUpdatingWaitSec);
   statusNotice_ = statusNotice;
   refreshNetworkLabelIfNeeded();
 
-  if ((isHostUpdating_ || isReconnecting_) && panelOpen_) {
+  if ((isSessionEnded_ || isHostUpdating_ || isReconnecting_) && panelOpen_) {
     closePanel();
     return;
   }
@@ -3756,21 +3760,33 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   const float pad = static_cast<float>(scalePx(20, dpi));
   const float yBadge = static_cast<float>(scalePx(18, dpi));
   const float badgeH = static_cast<float>(scalePx(24, dpi));
-  const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_;
-  const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : 98, dpi));
-  const D2D1_COLOR_F accentColor = isConnectingOnly ? kAccentWhite : kStatusWarning;
-  const D2D1_COLOR_F badgeFill = isConnectingOnly ? rgba(250, 250, 250, 0.10f) : rgba(245, 158, 11, 0.14f);
-  const D2D1_COLOR_F badgeStroke = isConnectingOnly ? rgba(250, 250, 250, 0.30f) : rgba(245, 158, 11, 0.42f);
+  const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_ && !isSessionEnded_;
+  const bool isTakenOver = isSessionEnded_ && sessionEndedReason_ == "taken_over";
+  const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : (isSessionEnded_ ? 86 : 98), dpi));
+  const D2D1_COLOR_F accentColor = isSessionEnded_ ? kStatusDanger : (isConnectingOnly ? kAccentWhite : kStatusWarning);
+  const D2D1_COLOR_F badgeFill = isSessionEnded_
+      ? rgba(239, 68, 68, 0.14f)
+      : (isConnectingOnly ? rgba(250, 250, 250, 0.10f) : rgba(245, 158, 11, 0.14f));
+  const D2D1_COLOR_F badgeStroke = isSessionEnded_
+      ? rgba(239, 68, 68, 0.44f)
+      : (isConnectingOnly ? rgba(250, 250, 250, 0.30f) : rgba(245, 158, 11, 0.42f));
 
   D2D1_RECT_F badgeRc{pad, yBadge, pad + badgeW, yBadge + badgeH};
   fillAndStrokeRoundedRect(rt, badgeRc, badgeH * 0.5f, badgeFill, badgeStroke, 1.0f);
   const float dotSz = static_cast<float>(scalePx(7, dpi));
   fillCircle(rt, pad + static_cast<float>(scalePx(10, dpi)), yBadge + (badgeH - dotSz) * 0.5f, dotSz, accentColor);
 
-  const wchar_t* badgeText = isHostUpdating_ ? L"更新维护中" : (isReconnecting_ ? L"自动重连中" : L"连接中");
+  const wchar_t* badgeText = isSessionEnded_
+      ? (isTakenOver ? L"已被接管" : L"已被断开")
+      : (isHostUpdating_ ? L"更新维护中" : (isReconnecting_ ? L"自动重连中" : L"连接中"));
   std::wstring titleText;
   std::wstring subText;
-  if (isHostUpdating_) {
+  if (isSessionEnded_) {
+    titleText = isTakenOver ? L"当前远控已被接管" : L"远控连接已断开";
+    subText = !statusNotice_.empty()
+        ? utf8ToWide(statusNotice_)
+        : (isTakenOver ? L"已有其他设备接管当前控制权" : L"远程会话已结束");
+  } else if (isHostUpdating_) {
     titleText = L"被控端更新中";
     subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"更新完成后将自动重连";
   } else if (isReconnecting_) {
@@ -3815,9 +3831,13 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       kHairlineBorder,
       1.0f);
   fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
-  int sec = max(0, hostUpdatingWaitSec_);
   wchar_t waitBuf[64]{};
-  std::swprintf(waitBuf, 64, L"已等待 %02d:%02d", sec / 60, sec % 60);
+  if (isSessionEnded_) {
+    std::swprintf(waitBuf, 64, L"自动重连已暂停，可手动重新接管");
+  } else {
+    int sec = max(0, hostUpdatingWaitSec_);
+    std::swprintf(waitBuf, 64, L"已等待 %02d:%02d", sec / 60, sec % 60);
+  }
   drawTextD2D(
       rt,
       waitBuf,
@@ -3860,7 +3880,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       (waitHoverBtn_ == 1) ? rgba(255, 255, 255, 1.0f) : kAccentWhite,
       rgba(255, 255, 255, 0.2f),
       1.0f);
-  drawTextD2D(rt, L"立即重试", retryRc, fBtn.Get(), kAccentOnWhite);
+  drawTextD2D(rt, isSessionEnded_ ? L"重新接管" : L"立即重试", retryRc, fBtn.Get(), kAccentOnWhite);
 
   surface.commit(waitHwnd_, winX, winY);
 }

@@ -35,6 +35,7 @@ struct DirectStreamCallbacks {
   std::function<void(int width, int height, const std::string& codecTag)> onConnected;
   std::function<void(int width, int height)> onResolutionChanging;
   std::function<void()> onHostUpdating;
+  std::function<void(const std::string& reason, const std::string& by)> onSessionEnded;
   std::function<void()> onDisconnected;
   std::function<void(const std::string& message)> onFatalError;
   std::function<void(double fps, double rxMbps, const std::string& codecTag, const stream::TunnelMetrics& tm)> onStats;

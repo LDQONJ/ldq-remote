@@ -177,6 +177,9 @@ type RemoteClientSessionView struct {
 	UsingBuiltIn        bool                        `json:"usingBuiltIn"`
 	HostUpdating        bool                        `json:"hostUpdating,omitempty"`
 	HostUpdatingWaitSec int                         `json:"hostUpdatingWaitSec,omitempty"`
+	SessionEnded        bool                        `json:"sessionEnded,omitempty"`
+	SessionEndedReason  string                      `json:"sessionEndedReason,omitempty"`
+	SessionEndedBy      string                      `json:"sessionEndedBy,omitempty"`
 	RelayDisabled       bool                        `json:"relayDisabled,omitempty"`
 	LastNotice                string                         `json:"lastNotice,omitempty"`
 	Error                     string                         `json:"error,omitempty"`
@@ -226,6 +229,9 @@ type activeClientSession struct {
 	hostUpdatingSince  time.Time
 	hostUpdatingSettle time.Time
 	lastUpdateProbeAt  time.Time
+	sessionEnded       bool
+	sessionEndedReason string
+	sessionEndedBy     string
 	recoveryInFlight   atomic.Bool
 	lastForceRetryAt   time.Time
 	retryNotifyCh      chan struct{}
@@ -1574,6 +1580,8 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 		PunchTimeout:           2800 * time.Millisecond,
 		IdentityDir:            stateDir,
 		PeerFingerprint:        profile.PeerCertFingerprint,
+		DeviceName:             tunnel.DefaultHostDisplayName(),
+		DeviceType:             "pc",
 	}
 }
 
@@ -1786,6 +1794,9 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	active.hostUpdatingSince = time.Time{}
 	active.hostUpdatingSettle = time.Time{}
 	active.lastUpdateProbeAt = time.Time{}
+	active.sessionEnded = false
+	active.sessionEndedReason = ""
+	active.sessionEndedBy = ""
 	if notice != "" {
 		active.lastNotice = notice
 	}
@@ -1824,6 +1835,151 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		bridge.SendStats(a.buildSessionViewSnapshot(active))
 	}
 	return nil
+}
+
+func formatDesktopSessionEndedNotice(reason, by string) string {
+	cleanBy := strings.TrimSpace(by)
+	if strings.TrimSpace(reason) == tunnel.SessionEndedReasonTakenOver {
+		if cleanBy != "" {
+			return fmt.Sprintf("当前远控已被 %s 接管", cleanBy)
+		}
+		return "当前远控已被其他设备接管"
+	}
+	if cleanBy != "" {
+		return fmt.Sprintf("当前远控已被 %s 远程断开", cleanBy)
+	}
+	return "当前远控已被远程断开"
+}
+
+func (a *App) enterSessionEnded(active *activeClientSession, reason, by string) {
+	if active == nil {
+		return
+	}
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason != tunnel.SessionEndedReasonTakenOver {
+		cleanReason = tunnel.SessionEndedReasonKicked
+	}
+	cleanBy := tunnel.SanitizeDeviceName(by)
+	msg := formatDesktopSessionEndedNotice(cleanReason, cleanBy)
+
+	a.clientMu.Lock()
+	if a.activeClient != active || active.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	active.sessionEnded = true
+	active.sessionEndedReason = cleanReason
+	active.sessionEndedBy = cleanBy
+	active.hostUpdating = false
+	active.hostUpdatingSince = time.Time{}
+	active.hostUpdatingSettle = time.Time{}
+	active.lastUpdateProbeAt = time.Time{}
+	active.lastError = ""
+	active.lastNotice = msg
+	oldSess := active.sess
+	oldCancel := active.tunnelCancel
+	active.sess = nil
+	active.tunnelCtx = nil
+	active.tunnelCancel = nil
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldSess != nil {
+		_ = oldSess.Close()
+		active.closeRdpConnsForSession(oldSess)
+	}
+	if bridge != nil {
+		bridge.SendSessionEnded(cleanReason, cleanBy, msg)
+		bridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+}
+
+type KickRemoteHostSessionResult struct {
+	KickedCount int                           `json:"kickedCount"`
+	Controllers []tunnel.RemoteControllerInfo `json:"controllers"`
+	Snapshot    RemoteClientSnapshot          `json:"snapshot"`
+}
+
+func (a *App) KickRemoteHostSession(profileID string, sessionID string) (KickRemoteHostSessionResult, error) {
+	profileID = strings.TrimSpace(profileID)
+	sessionID = strings.TrimSpace(sessionID)
+	if profileID == "" {
+		return KickRemoteHostSessionResult{}, errors.New("未指定远端电脑")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	a.clientMu.Lock()
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	a.clientMu.Unlock()
+	if loadErr != nil {
+		return KickRemoteHostSessionResult{}, loadErr
+	}
+	var target *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == profileID {
+			cp := profiles[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return KickRemoteHostSessionResult{}, errors.New("未找到指定的远端设备配置")
+	}
+	norm := normalizeRemoteProfile(*target)
+	if norm.TransportMode == TransportDirectTCP {
+		return KickRemoteHostSessionResult{}, errors.New("RDP 直连模式不支持远程控制状态管理")
+	}
+	if (norm.TunnelServer == "" && len(norm.RelayServers) == 0) || norm.TunnelToken == "" {
+		return KickRemoteHostSessionResult{}, errors.New("请先完善中转服务器地址和房间密钥")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2600*time.Millisecond)
+	defer cancel()
+	res, err := tunnel.KickRemoteSession(ctx, tunnel.KickRemoteSessionRequest{
+		ServerAddr:      tunnel.MergeJNIServerAddr(norm.TunnelServer, norm.TunnelPort),
+		RelayServers:    append([]tunnel.RelayServerEntry(nil), norm.RelayServers...),
+		Room:            norm.TunnelRoom,
+		Token:           norm.TunnelToken,
+		ServerToken:     norm.TunnelServerToken,
+		PeerFingerprint: norm.PeerCertFingerprint,
+		IdentityDir:     stateDir,
+		SessionID:       sessionID,
+		DeviceName:      tunnel.DefaultHostDisplayName(),
+	})
+	if err != nil {
+		return KickRemoteHostSessionResult{}, err
+	}
+
+	a.hostStateMu.Lock()
+	if a.hostStatuses == nil {
+		a.hostStatuses = make(map[string]RemoteHostLiveStatus)
+	}
+	cur := a.hostStatuses[profileID]
+	cur.ProfileID = profileID
+	cur.Online = true
+	cur.Probed = true
+	cur.ProbedAtMs = time.Now().UnixMilli()
+	cur.ActiveControllers = append([]tunnel.RemoteControllerInfo(nil), res.Controllers...)
+	a.hostStatuses[profileID] = cur
+	a.hostStateMu.Unlock()
+
+	snap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return KickRemoteHostSessionResult{}, snapErr
+	}
+	ctrls := res.Controllers
+	if ctrls == nil {
+		ctrls = []tunnel.RemoteControllerInfo{}
+	}
+	return KickRemoteHostSessionResult{
+		KickedCount: res.KickedCount,
+		Controllers: ctrls,
+		Snapshot:    snap,
+	}, nil
 }
 
 func (a *App) enterHostUpdating(active *activeClientSession) {
@@ -1899,17 +2055,27 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 	tickCount := 0
 	for {
 		forceRetry := false
+		var qDone <-chan struct{}
+		a.clientMu.Lock()
+		if a.activeClient == active && !active.closed && !active.sessionEnded && !active.hostUpdating && active.sess != nil {
+			if qc := active.sess.QUICConn(); qc != nil && qc.Context().Err() == nil {
+				qDone = qc.Context().Done()
+			}
+		}
+		a.clientMu.Unlock()
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-active.retryNotifyCh:
 			forceRetry = true
+		case <-qDone:
 		case <-ticker.C:
 			tickCount++
 		}
 
 		a.clientMu.Lock()
-		if a.activeClient != active || active.closed || (active.sess == nil && !active.hostUpdating) {
+		if a.activeClient != active || active.closed || (active.sess == nil && !active.hostUpdating && !active.sessionEnded) {
 			a.clientMu.Unlock()
 			return
 		}
@@ -1921,7 +2087,58 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		updatingSince := active.hostUpdatingSince
 		settleUntil := active.hostUpdatingSettle
 		lastProbeAt := active.lastUpdateProbeAt
+		ended := active.sessionEnded
+		endedReason := active.sessionEndedReason
+		endedBy := active.sessionEndedBy
 		a.clientMu.Unlock()
+
+		if ended {
+			if !forceRetry {
+				continue
+			}
+			if active.recoveryInFlight.CompareAndSwap(false, true) {
+				go func(prefR, prefA, prevReason, prevBy string) {
+					defer active.recoveryInFlight.Store(false)
+					rErr := a.rebuildActiveTunnelWithOptions(
+						active,
+						prefR,
+						prefA,
+						"已重新接管远控会话",
+						1100*time.Millisecond,
+						1400*time.Millisecond,
+						3600*time.Millisecond,
+						false,
+					)
+					if rErr != nil && (prefR != "" || prefA != "") {
+						rErr = a.rebuildActiveTunnelWithOptions(
+							active,
+							"",
+							"",
+							"已重新接管远控会话",
+							1100*time.Millisecond,
+							1500*time.Millisecond,
+							4000*time.Millisecond,
+							false,
+						)
+					}
+					if rErr != nil {
+						errMsg := "重新接管失败：" + rErr.Error()
+						a.clientMu.Lock()
+						if a.activeClient == active && !active.closed {
+							active.sessionEnded = true
+							active.lastNotice = errMsg
+						}
+						curBridge := active.viewerBridge
+						a.clientMu.Unlock()
+						if curBridge != nil {
+							curBridge.SendSessionEnded(prevReason, prevBy, errMsg)
+							curBridge.SendStats(a.buildSessionViewSnapshot(active))
+						}
+					}
+				}(active.preferredRoute, active.preferredAddr, endedReason, endedBy)
+			}
+			continue
+		}
 
 		if updating {
 			waitSec := 0
@@ -1993,6 +2210,14 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		}
 
 		st := sess.Status()
+		if st.SessionEndedReason != "" {
+			a.enterSessionEnded(active, st.SessionEndedReason, st.SessionEndedBy)
+			continue
+		}
+		if endR, endB := sess.SessionEnded(); endR != "" {
+			a.enterSessionEnded(active, endR, endB)
+			continue
+		}
 		if !st.Connected {
 			if st.HostUpdating {
 				a.enterHostUpdating(active)
@@ -2010,6 +2235,12 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			if active.recoveryInFlight.CompareAndSwap(false, true) {
 				go func(prefR, prefA string, useFallback bool) {
 					defer active.recoveryInFlight.Store(false)
+					if sess != nil {
+						if endR, endB := sess.SessionEnded(); endR != "" {
+							a.enterSessionEnded(active, endR, endB)
+							return
+						}
+					}
 					rErr := a.rebuildActiveTunnelWithOptions(
 						active,
 						prefR,
@@ -2020,9 +2251,17 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 						3600*time.Millisecond,
 						!useFallback,
 					)
-					if rErr != nil && sess != nil && sess.IsHostUpdating() {
-						a.enterHostUpdating(active)
-					} else if rErr != nil && (prefR != "" || prefA != "") {
+					if rErr != nil && sess != nil {
+						if endR, endB := sess.SessionEnded(); endR != "" {
+							a.enterSessionEnded(active, endR, endB)
+							return
+						}
+						if sess.IsHostUpdating() {
+							a.enterHostUpdating(active)
+							return
+						}
+					}
+					if rErr != nil && (prefR != "" || prefA != "") {
 						_ = a.rebuildActiveTunnelWithOptions(
 							active,
 							"",
@@ -2170,17 +2409,20 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		return RemoteClientSessionView{Active: false}
 	}
 	view := RemoteClientSessionView{
-		Active:          true,
-		ProfileID:       active.profile.ID,
-		ProfileName:     active.profile.Name,
-		SessionProtocol: active.profile.SessionProtocol,
-		TransportMode:   active.profile.TransportMode,
-		LocalPort:       active.localPort,
-		LocalStreamPort: active.localStreamPort,
-		RdpRunning:      active.rdpCmd != nil && active.rdpCmd.Process != nil && active.rdpCmd.ProcessState == nil,
-		UsingBuiltIn:    active.usingBuiltIn,
-		HostUpdating:    active.hostUpdating,
-		StartedAtMs:     active.startedAtMs,
+		Active:             true,
+		ProfileID:          active.profile.ID,
+		ProfileName:        active.profile.Name,
+		SessionProtocol:    active.profile.SessionProtocol,
+		TransportMode:      active.profile.TransportMode,
+		LocalPort:          active.localPort,
+		LocalStreamPort:    active.localStreamPort,
+		RdpRunning:         active.rdpCmd != nil && active.rdpCmd.Process != nil && active.rdpCmd.ProcessState == nil,
+		UsingBuiltIn:       active.usingBuiltIn,
+		HostUpdating:       active.hostUpdating,
+		SessionEnded:       active.sessionEnded,
+		SessionEndedReason: active.sessionEndedReason,
+		SessionEndedBy:     active.sessionEndedBy,
+		StartedAtMs:        active.startedAtMs,
 		LastNotice:      active.lastNotice,
 		Error:           active.lastError,
 		PortForwards:    append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...),

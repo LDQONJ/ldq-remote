@@ -11,6 +11,10 @@ let renameSelectedDeviceType = "";
 let pairRemoteMode = "pin";
 let pairRemoteInFlight = false;
 let editingRemoteProfileId = "";
+let controlledElapsedTimer = null;
+let reControlledExpanded = true;
+let kickingSessionId = "";
+let pendingTakeoverConfirmFn = null;
 let remoteDetailsExpanded = false;
 let currentRelayPool = [];
 let selectedHostRelayIds = [];
@@ -1855,7 +1859,227 @@ function renderRemoteClientUI(snap) {
     snap.hostStatuses || {},
     snap.wallpapers || {}
   );
+  if (editingRemoteProfileId) {
+    const edModal = document.getElementById("remoteEditorModal");
+    if (edModal && !edModal.classList.contains("hidden")) {
+      renderControlledStatusPanel(editingRemoteProfileId);
+    }
+  }
   syncFileTransferAvailability();
+}
+
+function normalizeFpHex(fp) {
+  return String(fp || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+}
+
+function isControllerSelf(ctrl, localFingerprint) {
+  const a = normalizeFpHex(ctrl?.clientFp);
+  const b = normalizeFpHex(localFingerprint);
+  if (a.length < 8 || b.length < 8) return false;
+  return b.startsWith(a) || a.startsWith(b);
+}
+
+function findExternalControllers(controllers, localFingerprint) {
+  if (!Array.isArray(controllers) || controllers.length === 0) return [];
+  return controllers.filter((c) => !isControllerSelf(c, localFingerprint));
+}
+
+function formatControlledBadge(controllers, localFingerprint) {
+  if (!Array.isArray(controllers) || controllers.length === 0) return "";
+  const allSelf = Boolean(normalizeFpHex(localFingerprint)) &&
+    controllers.every((c) => isControllerSelf(c, localFingerprint));
+  return allSelf ? "本机控中" : `被控 ${controllers.length}`;
+}
+
+function formatControllerProtocolLabel(proto) {
+  const clean = String(proto || "").trim().toLowerCase();
+  if (clean === "rdp") return "RDP";
+  if (clean === "stream") return "串流";
+  return "远程控制";
+}
+
+function formatControllerElapsed(startedAtMs, nowMs = Date.now()) {
+  const start = Number(startedAtMs) || 0;
+  if (start <= 0) return "00:00:00";
+  const sec = Math.max(0, Math.floor((nowMs - start) / 1000));
+  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+function formatTakeoverConfirmMessage(externalControllers) {
+  if (!Array.isArray(externalControllers) || externalControllers.length === 0) {
+    return "继续进入将接管该电脑并断开当前控制端连接。";
+  }
+  if (externalControllers.length === 1) {
+    const c = externalControllers[0];
+    const name = (c?.deviceName || "").trim() || "其他设备";
+    const proto = formatControllerProtocolLabel(c?.protocol);
+    return `当前正由 ${name} 远控（${proto}），继续进入将接管该电脑并断开对方连接。`;
+  }
+  const names = externalControllers.map((c) => (c?.deviceName || "").trim() || "未知设备").join("、");
+  return `当前有 ${externalControllers.length} 台设备（${names}）正在远控此电脑，继续进入将接管并断开对方连接。`;
+}
+
+function openTakeoverConfirmModal(externalControllers, onConfirm) {
+  const modal = document.getElementById("takeoverConfirmModal");
+  const desc = document.getElementById("takeoverConfirmDesc");
+  if (!modal || !desc) {
+    void onConfirm();
+    return;
+  }
+  desc.textContent = formatTakeoverConfirmMessage(externalControllers);
+  pendingTakeoverConfirmFn = onConfirm;
+  modal.classList.remove("hidden");
+}
+
+function closeTakeoverConfirmModal() {
+  pendingTakeoverConfirmFn = null;
+  document.getElementById("takeoverConfirmModal")?.classList.add("hidden");
+}
+
+function stopControlledElapsedTimer() {
+  if (controlledElapsedTimer) {
+    clearInterval(controlledElapsedTimer);
+    controlledElapsedTimer = null;
+  }
+}
+
+function refreshControlledTimersOnly() {
+  const listEl = document.getElementById("reControlledList");
+  if (!listEl) return;
+  const now = Date.now();
+  listEl.querySelectorAll("[data-ctrl-started-ms]").forEach((el) => {
+    const startMs = Number(el.dataset.ctrlStartedMs) || 0;
+    const protoLabel = el.dataset.ctrlProtoLabel || "远程控制";
+    el.textContent = `${protoLabel} · 连接时长 ${formatControllerElapsed(startMs, now)}`;
+  });
+}
+
+async function handleKickControlledSession(profileId, sessionId) {
+  if (!profileId || kickingSessionId) return;
+  kickingSessionId = sessionId || "__ALL__";
+  renderControlledStatusPanel(profileId);
+  try {
+    const res = await appApi().KickRemoteHostSession(profileId, sessionId || "");
+    if (res?.snapshot) {
+      currentClientSnap = res.snapshot;
+      renderRemoteClientUI(res.snapshot);
+    } else {
+      renderControlledStatusPanel(profileId);
+    }
+    const count = Number(res?.kickedCount) || 0;
+    showToast(count > 0 ? `已断开 ${count} 个远控会话` : "目标远控会话已结束");
+  } catch (err) {
+    showToast(`断开远控失败：${err?.message || err}`, true);
+  } finally {
+    kickingSessionId = "";
+    renderControlledStatusPanel(profileId);
+  }
+}
+
+function renderControlledStatusPanel(profileId) {
+  const panel = document.getElementById("reControlledPanel");
+  const summaryEl = document.getElementById("reControlledSummary");
+  const arrowEl = document.getElementById("reControlledArrow");
+  const listEl = document.getElementById("reControlledList");
+  const kickAllBtn = document.getElementById("reKickAllBtn");
+  if (!panel || !summaryEl || !arrowEl || !listEl || !kickAllBtn) return;
+
+  const st = profileId ? currentClientSnap?.hostStatuses?.[profileId] : null;
+  const isOnline = Boolean(st?.online) || Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === profileId);
+  const ctrls = isOnline && Array.isArray(st?.activeControllers) ? st.activeControllers : [];
+  if (!profileId || ctrls.length === 0) {
+    panel.classList.add("hidden");
+    stopControlledElapsedTimer();
+    return;
+  }
+
+  panel.classList.remove("hidden");
+  summaryEl.textContent = `当前有 ${ctrls.length} 台设备正在控制此电脑`;
+  arrowEl.classList.toggle("is-collapsed", !reControlledExpanded);
+  listEl.classList.toggle("hidden", !reControlledExpanded);
+  kickAllBtn.disabled = Boolean(kickingSessionId);
+  kickAllBtn.textContent = kickingSessionId === "__ALL__" ? "断开中..." : "断开全部";
+  kickAllBtn.onclick = () => handleKickControlledSession(profileId, "");
+
+  if (!reControlledExpanded) {
+    stopControlledElapsedTimer();
+    return;
+  }
+
+  const localFp = currentClientSnap?.localFingerprint || "";
+  const now = Date.now();
+  listEl.innerHTML = "";
+  ctrls.forEach((ctrl) => {
+    const row = document.createElement("div");
+    row.className = "controlled-item";
+
+    const left = document.createElement("div");
+    left.className = "controlled-item-left";
+
+    const isPc = String(ctrl.deviceType || "").toLowerCase() === "pc";
+    if (isPc) {
+      const osBadge = document.createElement("span");
+      osBadge.className = "device-os-badge";
+      osBadge.style.width = "24px";
+      osBadge.style.height = "24px";
+      osBadge.innerHTML = windowsOsSvgIcon();
+      left.appendChild(osBadge);
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "controlled-dev-badge";
+      badge.textContent = String(ctrl.deviceType || "").toLowerCase() === "android" ? "A" : "端";
+      left.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "controlled-item-meta";
+
+    const nameRow = document.createElement("div");
+    nameRow.className = "controlled-item-name-row";
+    const nameEl = document.createElement("span");
+    nameEl.className = "controlled-item-name";
+    nameEl.textContent = (ctrl.deviceName || "").trim() || "未知设备";
+    nameRow.appendChild(nameEl);
+
+    if (isControllerSelf(ctrl, localFp)) {
+      const selfTag = document.createElement("span");
+      selfTag.className = "tag tag-success";
+      selfTag.style.padding = "1px 6px";
+      selfTag.style.fontSize = "10px";
+      selfTag.textContent = "本机";
+      nameRow.appendChild(selfTag);
+    }
+
+    const protoLabel = formatControllerProtocolLabel(ctrl.protocol);
+    const subEl = document.createElement("div");
+    subEl.className = "controlled-item-sub";
+    subEl.dataset.ctrlStartedMs = String(ctrl.startedAtMs || 0);
+    subEl.dataset.ctrlProtoLabel = protoLabel;
+    subEl.textContent = `${protoLabel} · 连接时长 ${formatControllerElapsed(ctrl.startedAtMs, now)}`;
+
+    meta.appendChild(nameRow);
+    meta.appendChild(subEl);
+    left.appendChild(meta);
+
+    const kickBtn = document.createElement("button");
+    kickBtn.type = "button";
+    kickBtn.className = "btn btn-xs btn-outline";
+    const kickingThis = kickingSessionId === ctrl.sessionId || kickingSessionId === "__ALL__";
+    kickBtn.disabled = Boolean(kickingSessionId);
+    kickBtn.textContent = kickingThis ? "断开中" : "断开";
+    kickBtn.onclick = () => handleKickControlledSession(profileId, ctrl.sessionId || "");
+
+    row.appendChild(left);
+    row.appendChild(kickBtn);
+    listEl.appendChild(row);
+  });
+
+  if (!controlledElapsedTimer) {
+    controlledElapsedTimer = setInterval(refreshControlledTimersOnly, 1000);
+  }
 }
 
 function protocolBadgeLabel(proto) {
@@ -2171,6 +2395,14 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
       liveTag.className = "tag tag-success";
       liveTag.textContent = "连接中";
       titleRow.appendChild(liveTag);
+    } else if (isOnline && Array.isArray(st?.activeControllers) && st.activeControllers.length > 0) {
+      const badgeText = formatControlledBadge(st.activeControllers, currentClientSnap?.localFingerprint || "");
+      if (badgeText) {
+        const ctrlTag = document.createElement("span");
+        ctrlTag.className = "tag tag-controlled";
+        ctrlTag.textContent = badgeText;
+        titleRow.appendChild(ctrlTag);
+      }
     }
 
     const meta = document.createElement("div");
@@ -2200,8 +2432,7 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
     connBtn.type = "button";
     connBtn.className = isOffline ? "btn btn-xs btn-outline" : "btn btn-xs btn-primary";
     connBtn.textContent = isActiveHost ? "重连" : "进入桌面";
-    connBtn.onclick = async (ev) => {
-      ev.stopPropagation();
+    const runConnect = async () => {
       connBtn.disabled = true;
       const origText = connBtn.textContent;
       connBtn.textContent = "连接中...";
@@ -2216,6 +2447,17 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
         connBtn.disabled = false;
         connBtn.textContent = origText;
       }
+    };
+    connBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const external = isActiveHost
+        ? []
+        : findExternalControllers(st?.activeControllers, currentClientSnap?.localFingerprint || "");
+      if (external.length > 0) {
+        openTakeoverConfirmModal(external, runConnect);
+        return;
+      }
+      void runConnect();
     };
 
     actions.appendChild(editBtn);
@@ -2396,11 +2638,16 @@ function openRemoteEditorModal(existingProfile = null) {
   document.getElementById("reLockOnDisconnectCheck").checked = Boolean(p.lockOnDisconnect);
   document.getElementById("reBlockHostInputCheck").checked = Boolean(p.blockHostInput);
 
+  reControlledExpanded = true;
+  kickingSessionId = "";
   syncRemoteEditorUI();
+  renderControlledStatusPanel(isNew ? "" : p.id);
   document.getElementById("remoteEditorModal").classList.remove("hidden");
 }
 
 function closeRemoteEditorModal() {
+  stopControlledElapsedTimer();
+  kickingSessionId = "";
   document.getElementById("remoteEditorModal").classList.add("hidden");
 }
 
@@ -2721,6 +2968,19 @@ function wireRemoteClientEvents() {
   });
   document.getElementById("reVirtualDisplayCheck").addEventListener("change", syncRemoteEditorUI);
   document.getElementById("reAutoUnlockCheck").addEventListener("change", syncRemoteEditorUI);
+
+  document.getElementById("reControlledToggle")?.addEventListener("click", () => {
+    reControlledExpanded = !reControlledExpanded;
+    if (editingRemoteProfileId) {
+      renderControlledStatusPanel(editingRemoteProfileId);
+    }
+  });
+  document.getElementById("takeoverCancelBtn")?.addEventListener("click", closeTakeoverConfirmModal);
+  document.getElementById("takeoverProceedBtn")?.addEventListener("click", () => {
+    const fn = pendingTakeoverConfirmFn;
+    closeTakeoverConfirmModal();
+    if (fn) void fn();
+  });
 
   document.getElementById("remoteEditorCloseBtn").onclick = closeRemoteEditorModal;
   document.getElementById("remoteEditorCancelBtn").onclick = closeRemoteEditorModal;

@@ -121,6 +121,7 @@ extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(JNIEnv* env, jclass 
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson(JNIEnv* env, jclass cls, jstring jcfg);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(JNIEnv* env, jclass cls, jstring jreq);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetWifiNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
 
 #ifdef __cplusplus

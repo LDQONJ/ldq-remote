@@ -392,7 +392,13 @@ object RemoteSessionCoordinator {
               is RdpSessionState.Connecting -> overlay?.updateHostLabel(if (st.isReconnecting) "自动重连中" else "正在连接")
               is RdpSessionState.HostUpdating -> overlay?.updateHostLabel("被控端更新中 (${st.waitSeconds}s)")
               is RdpSessionState.Error -> overlay?.updateHostLabel("连接已中断")
-              is RdpSessionState.Disconnected -> overlay?.updateHostLabel("会话已断开")
+              is RdpSessionState.Disconnected -> overlay?.updateHostLabel(
+                if (st.isTakeoverOrKick) {
+                  if (st.endKind == "taken_over") "连接已被接管" else "连接已被断开"
+                } else {
+                  "会话已断开"
+                }
+              )
               is RdpSessionState.Connected -> overlay?.updateHostLabel(requestedProfile.name)
               else -> Unit
             }
