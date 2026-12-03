@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,6 +11,8 @@
 #include <windows.h>
 
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -16,6 +21,7 @@
 #include "hud_format.hpp"
 #include "hud_overlay.hpp"
 #include "mf_video_decoder.hpp"
+#include "nv12_sw_convert.hpp"
 #include "remote_cursor.hpp"
 #include "shortcut_interceptor.hpp"
 #include "stream_protocol.hpp"
@@ -375,6 +381,184 @@ void testH264DecoderInitialization() {
   MfVideoDecoder dec;
   bool ok = dec.init(nullptr, nullptr, 1280, 720, false);
   assert(ok && dec.isInitialized() && !dec.isHevc());
+  dec.shutdown();
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
+// Auto-generated 160x96 Main-profile H.264 Annex-B 10-frame (1 IDR + 9 P) test sequence.
+// Without MF_LOW_LATENCY + CODECAPI_AVLowLatencyMode, CMSH264DecoderMft buffers 10+ frames
+// and outputs 0 frames for all 10 inputs; with low latency enabled, every frame emits immediately.
+static constexpr uint8_t kTestH264Frame0[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x40, 0x0D, 0x95, 0xA0,
+  0xA3, 0x6C, 0x04, 0x40, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x75, 0x30, 0x03, 0xC7, 0x08, 0xA8, 0x00,
+  0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0xB8, 0x04, 0x0D, 0xFF,
+  0xFA, 0x60, 0xF2, 0x58, 0x13, 0x20, 0x10, 0x9C, 0x51, 0x4D, 0xC3, 0x15, 0xA3, 0x20, 0xAF, 0x42,
+  0x22, 0x7F, 0xFB, 0xD2, 0x81, 0x9E, 0x32, 0x1C, 0x1D, 0xB2, 0xAB, 0x6F, 0xD5, 0x21, 0xEC, 0xC5,
+  0xD4, 0x00, 0xAA, 0xA2, 0xE8, 0xDF, 0x72, 0x2B, 0xEE, 0x8A, 0x0E, 0xA0, 0x9D, 0x10, 0x34, 0x00,
+  0x43, 0x80, 0x00, 0xA1, 0x32, 0x01, 0xB7, 0x2B
+};
+static constexpr uint8_t kTestH264Frame1[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0x22, 0x0B, 0x7F, 0xA4,
+  0x95, 0x7F, 0xF8, 0x2E, 0x32, 0xE0, 0xAC, 0x48, 0x69, 0x33, 0x55, 0x49, 0xF7, 0x12, 0x42, 0x36,
+  0xF5, 0xC3, 0x41, 0x75, 0x65, 0x50, 0xD6, 0x75, 0x09, 0x28, 0x3D, 0xD1, 0x5E, 0xA3, 0xAF, 0x1C,
+  0x10, 0x0E, 0x38, 0x1C, 0x60, 0x62, 0x58, 0x92, 0x8C, 0x8B, 0x3E, 0xB2, 0x9F, 0x3E, 0xE8, 0x1C,
+  0x8B, 0x4A, 0x06, 0x1F, 0xCE, 0x0D, 0xC1, 0x46, 0x25, 0x69, 0xF7, 0x7E, 0x7D, 0xD3, 0x57, 0xE5,
+  0x26, 0x65, 0x23, 0x29, 0x4B, 0x9C, 0xA3, 0xDA, 0x2B, 0x95, 0xE0, 0x05, 0xB3, 0x97, 0x7D, 0xBC,
+  0x49, 0x7C, 0xA0, 0x4E, 0x5B, 0x6D, 0x23, 0x3D, 0xCA, 0x4F, 0x35, 0x1D, 0x26, 0x82, 0x77, 0xD1,
+  0x7F, 0x1D, 0x6B, 0x05, 0xFB, 0x91, 0x3B, 0x68, 0x23, 0x57, 0x21, 0x1C, 0xC0, 0xB1, 0xFB, 0x35,
+  0x11, 0xA2, 0x54, 0xD3, 0xAA, 0x55, 0xD4, 0xF8, 0x18, 0x3D, 0xB4, 0xF3, 0x30, 0xC6, 0xFD, 0x38,
+  0x16, 0xFA, 0x32, 0xCA, 0x2F, 0x7F, 0x6E, 0xDB, 0x76, 0xB0, 0x4B, 0x80, 0x11, 0xE0, 0x00, 0x90,
+  0x84, 0xA5, 0xF4
+};
+static constexpr uint8_t kTestH264Frame2[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0x42, 0x0B, 0xFF, 0xA5,
+  0x67, 0xFF, 0xF8, 0x2E, 0x68, 0x0F, 0xB9, 0x64, 0x46, 0x13, 0x29, 0xFE, 0x1B, 0x37, 0x6E, 0x42,
+  0x86, 0xE8, 0x82, 0xDC, 0x0E, 0xC3, 0x08, 0xF9, 0xF5, 0x26, 0x2D, 0x4D, 0x5E, 0x6D, 0xCB, 0xC9,
+  0xA3, 0x91, 0x83, 0xC2, 0x24, 0x75, 0xE6, 0x0E, 0xF8, 0xE0, 0x61, 0xC0, 0x5C, 0xD5, 0xF2, 0xDD,
+  0xAA, 0xA7, 0xAB, 0xCB, 0x59, 0x43, 0x24, 0xF9, 0x68, 0xDF, 0xB5, 0x92, 0xBE, 0x8E, 0x2E, 0x6E,
+  0xDE, 0x1E, 0x12, 0x27, 0xD3, 0x60, 0x13, 0xEB, 0x34, 0xFA, 0x4D, 0x56, 0xFB, 0x40, 0xA2, 0x4C,
+  0xEC, 0x88, 0x98, 0xDC, 0x3F, 0xD7, 0x24, 0x61, 0x99, 0x32, 0x2C, 0xF5, 0x68, 0x22, 0xBA, 0x20,
+  0xCB, 0xBC, 0xB9, 0x15, 0x12, 0xEC, 0x1E, 0x9D, 0x63, 0x70, 0xEE, 0x62, 0xBF, 0x35, 0xB6, 0x0C,
+  0x5C, 0x56, 0xAC, 0xFA, 0x18, 0xB2, 0x92, 0x43, 0xEA, 0xE3, 0x48, 0x53, 0xA6, 0xED, 0x7E, 0xF2,
+  0x57, 0xF4, 0x90, 0x55, 0x8C, 0xB5, 0x53, 0xD6, 0x2F, 0x9A, 0x81, 0xCD, 0xD1, 0x7E, 0x72, 0x4F,
+  0x63, 0x58, 0x1D, 0xB5, 0xE6, 0x07, 0x3A, 0xB5, 0x20, 0x60, 0x24, 0x20, 0x00, 0x69, 0x02, 0x0E,
+  0x26
+};
+static constexpr uint8_t kTestH264Frame3[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0x62, 0x0C, 0x7F, 0xA8,
+  0x6A, 0xFF, 0xFC, 0x17, 0x42, 0x8F, 0xF7, 0x2D, 0x45, 0x98, 0x9A, 0x12, 0xCC, 0x3A, 0xF4, 0x37,
+  0x59, 0x14, 0xE2, 0xCF, 0xB7, 0xB9, 0x11, 0xA4, 0x48, 0x01, 0xCC, 0xC6, 0x0B, 0xDA, 0xC5, 0xBC,
+  0xFA, 0xF9, 0xF3, 0xA3, 0x79, 0xC3, 0xA2, 0x47, 0x8B, 0x44, 0x47, 0x1F, 0x2D, 0x3B, 0x32, 0x7C,
+  0xC7, 0xEE, 0x72, 0xED, 0x8F, 0xA1, 0x51, 0x12, 0xDB, 0x38, 0x32, 0x0A, 0xB0, 0x14, 0xD7, 0x9C,
+  0xDA, 0xB2, 0xD3, 0xDE, 0x10, 0xCF, 0x65, 0x3B, 0xB3, 0x7D, 0x01, 0x8A, 0xE1, 0x17, 0xBB, 0xF3,
+  0x89, 0x13, 0xC4, 0x3D, 0x73, 0x5F, 0xDC, 0x0A, 0x90, 0xFA, 0x95, 0xD9, 0xA4, 0x2D, 0x58, 0xCA,
+  0x22, 0xFC, 0x60, 0xA2, 0xBD, 0x42, 0x51, 0xEB, 0x81, 0xEB, 0xC1, 0xAF, 0x4F, 0xF8, 0x01, 0x64,
+  0xC2, 0xC9, 0x4E, 0x73, 0xA1, 0xC1, 0xF2, 0xB1, 0x37, 0xEE, 0xAD, 0xE9, 0x49, 0xDD, 0xCC, 0x53,
+  0xBC, 0xFD, 0x68, 0xB3, 0xFF, 0xA0, 0x20, 0x05, 0x3C, 0x00, 0x32, 0xC1, 0xDE, 0x76
+};
+static constexpr uint8_t kTestH264Frame4[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0x82, 0x0C, 0x7F, 0xA8,
+  0x6A, 0xFF, 0xFC, 0x17, 0x42, 0x8F, 0xF7, 0x2D, 0x45, 0x98, 0x9A, 0x12, 0xCC, 0x3A, 0xF4, 0x37,
+  0x59, 0x14, 0xE2, 0xCF, 0xB7, 0xB9, 0x11, 0xA4, 0x48, 0x01, 0xCC, 0xC6, 0x0B, 0xDA, 0xC5, 0xBC,
+  0xFA, 0xF9, 0xF3, 0xA3, 0x79, 0xC3, 0xA2, 0x47, 0x8B, 0x44, 0x47, 0x1F, 0x2D, 0x3A, 0xA5, 0x6F,
+  0xFA, 0x8F, 0x9E, 0x28, 0x4C, 0x39, 0x11, 0xA1, 0x41, 0x3A, 0x3D, 0x84, 0x31, 0xA1, 0xFA, 0x55,
+  0x68, 0x8B, 0x60, 0x2E, 0x1C, 0xE2, 0x2C, 0x52, 0x2B, 0x32, 0xDD, 0xA5, 0xF2, 0x9A, 0xDD, 0x1C,
+  0x58, 0x09, 0xF2, 0xF9, 0x00, 0xD7, 0x10, 0x44, 0x7C, 0x5D, 0x2D, 0x28, 0xB5, 0x6B, 0xD8, 0x47,
+  0x5F, 0x8C, 0x14, 0x57, 0xA8, 0x4A, 0x3D, 0x70, 0x3D, 0x78, 0x36, 0x43, 0xCA, 0x15, 0x3D, 0x7C,
+  0xD1, 0x11, 0xCA, 0xBE, 0xA0, 0x91, 0x77, 0xB8, 0x85, 0x14, 0x50, 0xB3, 0x46, 0x56, 0xAB, 0x49,
+  0xFF, 0x83, 0x2F, 0xB6, 0xD9, 0xF8, 0xD5, 0x0F, 0xAD, 0x7D, 0xCE, 0xEA, 0x5E, 0xA3, 0xB6, 0x0D,
+  0x33, 0x90, 0x32, 0x4A, 0x9F, 0x67, 0x28, 0xBE, 0x91, 0x69, 0x53, 0x50, 0x4D, 0xD6, 0xD4, 0x2E,
+  0x00, 0x2B, 0xAD, 0x80, 0x55, 0x40, 0x01, 0x46, 0x06, 0xA6, 0x34
+};
+static constexpr uint8_t kTestH264Frame5[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0xA2, 0x0C, 0x7F, 0xA8,
+  0x6A, 0xFF, 0xFC, 0x17, 0x42, 0x8F, 0xF7, 0x2D, 0x45, 0x98, 0x9A, 0x12, 0xCC, 0x3A, 0xF4, 0x37,
+  0x59, 0x14, 0xE2, 0xCF, 0xB7, 0xB9, 0x11, 0xA4, 0x48, 0x01, 0xCC, 0xC6, 0x0B, 0xDA, 0xC5, 0xBC,
+  0xFA, 0xF9, 0xF3, 0xA3, 0x79, 0xC3, 0xA2, 0x47, 0x8B, 0x44, 0x47, 0x21, 0x0D, 0xF0, 0xCD, 0x70,
+  0x18, 0xB0, 0xB1, 0x9C, 0x67, 0xD5, 0x27, 0x3F, 0x6E, 0x96, 0x92, 0xC0, 0x83, 0x67, 0x9E, 0xBC,
+  0x73, 0xC5, 0xB5, 0x63, 0x90, 0x29, 0xA7, 0x8E, 0x5C, 0x4A, 0x8A, 0x9B, 0x5E, 0x38, 0xD6, 0xD7,
+  0x2A, 0x28, 0x6E, 0xED, 0x73, 0x9A, 0xEC, 0xAF, 0x84, 0x06, 0x76, 0xB6, 0x58, 0x74, 0x9D, 0x77,
+  0x1A, 0xFF, 0xF8, 0xE9, 0x5E, 0xA1, 0x28, 0xF5, 0xC0, 0xF5, 0xE0, 0xE1, 0x2E, 0xE6, 0xE7, 0x80,
+  0x97, 0x19, 0x2E, 0x16, 0xCC, 0x51, 0x82, 0x3D, 0x93, 0x0C, 0xD2, 0x1D, 0x40, 0x32, 0x0F, 0x58,
+  0x0B, 0x97, 0x00, 0xF5, 0xAF, 0x64, 0xA0, 0x01, 0x7C, 0x00, 0x0B, 0xF0, 0x6E, 0x75, 0x40
+};
+static constexpr uint8_t kTestH264Frame6[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0xC2, 0x0C, 0x7F, 0xE0,
+  0x43, 0xFE, 0x12, 0xA7, 0xF6, 0xBF, 0xFC, 0x16, 0x9C, 0x1F, 0xF8, 0xB4, 0x7C, 0xE7, 0xB4, 0xAD,
+  0x9E, 0x6A, 0x76, 0xA5, 0x08, 0x19, 0xD8, 0x29, 0xA0, 0xDA, 0x39, 0xA4, 0xCF, 0x16, 0x3C, 0x0B,
+  0x7B, 0x94, 0x64, 0x59, 0x8B, 0xD4, 0x9E, 0x6D, 0x3C, 0x3E, 0xBA, 0xCC, 0x57, 0xAF, 0xD8, 0x2D,
+  0x75, 0xEC, 0x2A, 0x87, 0xCD, 0xE5, 0x9F, 0xA4, 0x49, 0x01, 0xE4, 0xA5, 0xA6, 0x8D, 0x30, 0xEF,
+  0x8F, 0xA7, 0xB7, 0x57, 0x39, 0x51, 0xFE, 0x51, 0x98, 0x74, 0x60, 0xB7, 0x50, 0x96, 0xDF, 0xED,
+  0x9F, 0xB2, 0x4F, 0x15, 0xFC, 0xBA, 0xD1, 0x85, 0x7D, 0xD4, 0x69, 0x5A, 0x7E, 0xA0, 0xD2, 0xC6,
+  0xB6, 0x2C, 0x39, 0x98, 0xB8, 0xA9, 0x1F, 0x3C, 0xA6, 0x26, 0xAC, 0x22, 0x1E, 0xFC, 0xCE, 0xF9,
+  0x37, 0xAD, 0xB2, 0xD3, 0x65, 0xA2, 0xDB, 0x54, 0xF9, 0xA4, 0x03, 0x77, 0x33, 0x83, 0xD7, 0x9C,
+  0xC4, 0x44, 0x25, 0xCF, 0xA3, 0x89, 0x17, 0x91, 0x31, 0x82, 0xEA, 0x9C, 0xC0, 0x5E, 0x80, 0x01,
+  0x61, 0x08, 0x58, 0xE8
+};
+static constexpr uint8_t kTestH264Frame7[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE0, 0xE2, 0x0C, 0x7F, 0xE0,
+  0x43, 0xFE, 0x12, 0xA7, 0xF6, 0xBF, 0xFC, 0x16, 0x96, 0x37, 0xF8, 0xB4, 0x7C, 0xE9, 0x85, 0xB8,
+  0x3C, 0x06, 0x41, 0x86, 0xE5, 0xA8, 0xB7, 0x93, 0x42, 0x46, 0x07, 0x5E, 0x86, 0xEB, 0x22, 0x5C,
+  0x59, 0x8A, 0xF7, 0x28, 0xC8, 0xB3, 0x17, 0xA9, 0xBF, 0x69, 0xCB, 0xB0, 0x5E, 0x36, 0x2C, 0x67,
+  0xD7, 0xB5, 0x85, 0xFA, 0x35, 0x42, 0x7C, 0xDE, 0x59, 0xFA, 0x44, 0x8F, 0xF6, 0xE8, 0xEB, 0x27,
+  0x00, 0x5C, 0x21, 0xD8, 0x78, 0x83, 0x16, 0x8B, 0x72, 0xD7, 0x39, 0x87, 0x18, 0x6F, 0x4E, 0x53,
+  0x2B, 0x0F, 0x32, 0x4F, 0x1B, 0xAA, 0xB6, 0xC5, 0x13, 0x8C, 0xDD, 0xD2, 0x8C, 0x76, 0xB2, 0xCA,
+  0xCC, 0xDD, 0xC4, 0x98, 0x56, 0xC3, 0x65, 0xB7, 0xA4, 0x2D, 0x1E, 0x22, 0x08, 0xE1, 0x56, 0x80,
+  0x17, 0xA0, 0x00, 0xC7, 0x07, 0x19, 0x88
+};
+static constexpr uint8_t kTestH264Frame8[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE1, 0x02, 0x0C, 0x7F, 0xA8,
+  0x6A, 0xFF, 0xFC, 0x17, 0x42, 0x8F, 0xF7, 0x2D, 0x45, 0x98, 0x9A, 0x12, 0xCC, 0x3A, 0xF4, 0x37,
+  0x59, 0x14, 0xE2, 0xCF, 0xB7, 0xB9, 0x11, 0xA4, 0x48, 0x01, 0xCC, 0xC6, 0x0B, 0xDA, 0xC5, 0xBC,
+  0xFA, 0xF9, 0xF3, 0xA3, 0x79, 0xC3, 0xA2, 0x47, 0x8B, 0x44, 0x47, 0x21, 0x0D, 0xF6, 0xC1, 0x14,
+  0x53, 0xAA, 0x55, 0x7D, 0xBB, 0xDD, 0x5A, 0xA8, 0x3C, 0x2A, 0xB6, 0xB8, 0x82, 0xB0, 0x27, 0x89,
+  0x81, 0x53, 0x95, 0x82, 0x59, 0x3D, 0x64, 0x12, 0x0D, 0x73, 0x81, 0x10, 0xC1, 0x16, 0x0C, 0x57,
+  0x41, 0x8E, 0x29, 0x66, 0x6F, 0xE0, 0x97, 0xEF, 0x9C, 0x34, 0x51, 0x0F, 0x41, 0xDD, 0xC6, 0xA7,
+  0xC4, 0xEF, 0x4D, 0x0A, 0x22, 0xDB, 0x65, 0x70, 0x3D, 0x78, 0x38, 0x4D, 0x0A, 0xC8, 0xE7, 0x60,
+  0x85, 0xFB, 0x94, 0x07, 0x64, 0x99, 0xEC, 0x67, 0x61, 0x20, 0xB8, 0x60, 0xC3, 0x32, 0x33, 0x44,
+  0x84, 0xF4, 0x78, 0xF9, 0x5F, 0x73, 0xCB, 0x4A, 0x04, 0x90, 0xAA, 0x38, 0xF3, 0xDD, 0x56, 0xBB,
+  0x62, 0x2E, 0xC3, 0xC1, 0xAB, 0xD5, 0x27, 0xE7, 0x1C, 0xD3, 0xBB, 0xC8, 0xE9, 0xFE, 0x54, 0x2E,
+  0x00, 0x2B, 0xAD, 0x80, 0x55, 0x40, 0x01, 0x46, 0x06, 0xA6, 0x34
+};
+static constexpr uint8_t kTestH264Frame9[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x00, 0x01, 0x61, 0xE1, 0x22, 0x0C, 0x7F, 0xA8,
+  0x6A, 0xFF, 0xFC, 0x17, 0x42, 0x8F, 0xF7, 0x2D, 0x45, 0x98, 0x9A, 0x12, 0xCC, 0x3A, 0xF4, 0x37,
+  0x59, 0x14, 0xE2, 0xCF, 0xB7, 0xB9, 0x11, 0xA4, 0x48, 0x01, 0xCC, 0xC6, 0x0B, 0xDA, 0xC5, 0xBC,
+  0xFA, 0xF9, 0xF3, 0xA3, 0x79, 0xC3, 0xA2, 0x47, 0x8B, 0x44, 0x47, 0x21, 0x0D, 0xF6, 0xC1, 0x3B,
+  0x77, 0xD0, 0x82, 0x12, 0x36, 0x43, 0xC4, 0xAB, 0x5D, 0x22, 0x27, 0xBB, 0xEF, 0x0E, 0xC4, 0x22,
+  0x9D, 0xDB, 0xAD, 0x94, 0xE8, 0x24, 0x02, 0x79, 0x87, 0xF9, 0x6F, 0x9C, 0xB7, 0x45, 0xB7, 0xBF,
+  0x61, 0x50, 0x7D, 0x1F, 0xBD, 0x35, 0x27, 0xF6, 0xD3, 0x61, 0xAA, 0xFA, 0x05, 0x3C, 0xF4, 0x55,
+  0x9A, 0xE6, 0xD5, 0x52, 0x1D, 0xA0, 0x28, 0xF5, 0xC0, 0xF5, 0xE0, 0xE1, 0x34, 0x30, 0xC3, 0xFD,
+  0xCF, 0x0B, 0x06, 0xA5, 0xCD, 0x9C, 0x5B, 0x42, 0x85, 0xD9, 0xAA, 0x54, 0xB1, 0x2E, 0x9F, 0x48,
+  0x0E, 0x9A, 0x00, 0xF5, 0xAF, 0x64, 0xA0, 0x01, 0x7C, 0x00, 0x0B, 0xF0, 0x6E, 0x75, 0x40
+};
+struct TestH264FrameRef {
+  const uint8_t* data;
+  size_t len;
+  bool isIdr;
+};
+static constexpr TestH264FrameRef kTestH264Frames160x96[] = {
+    {kTestH264Frame0, sizeof(kTestH264Frame0), true},
+    {kTestH264Frame1, sizeof(kTestH264Frame1), false},
+    {kTestH264Frame2, sizeof(kTestH264Frame2), false},
+    {kTestH264Frame3, sizeof(kTestH264Frame3), false},
+    {kTestH264Frame4, sizeof(kTestH264Frame4), false},
+    {kTestH264Frame5, sizeof(kTestH264Frame5), false},
+    {kTestH264Frame6, sizeof(kTestH264Frame6), false},
+    {kTestH264Frame7, sizeof(kTestH264Frame7), false},
+    {kTestH264Frame8, sizeof(kTestH264Frame8), false},
+    {kTestH264Frame9, sizeof(kTestH264Frame9), false},
+};
+
+void testH264DecoderZeroBufferingLatency() {
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  MfVideoDecoder dec;
+  bool ok = dec.init(nullptr, nullptr, 160, 96, false);
+  assert(ok && dec.isInitialized() && !dec.isHevc());
+
+  std::vector<DecodedVideoFrame> outFrames;
+  constexpr size_t kNumFrames = sizeof(kTestH264Frames160x96) / sizeof(kTestH264Frames160x96[0]);
+  static_assert(kNumFrames == 10, "expected 10 test H.264 frames");
+  for (size_t i = 0; i < kNumFrames; ++i) {
+    const uint64_t expectedPtsUs = static_cast<uint64_t>(i + 1) * 16666ULL;
+    size_t decodedCount = 0;
+    bool decOk = dec.decodeFrame(
+        kTestH264Frames160x96[i].data,
+        kTestH264Frames160x96[i].len,
+        expectedPtsUs,
+        kTestH264Frames160x96[i].isIdr,
+        outFrames,
+        &decodedCount);
+    assert(decOk);
+    assert(outFrames.size() == 1);
+    assert(decodedCount == 1);
+    assert(outFrames[0].ptsUs == expectedPtsUs);
+    assert(outFrames[0].visibleWidth == 160 && outFrames[0].visibleHeight == 96);
+    assert(outFrames[0].cpuBuf != nullptr);
+  }
+
+  std::printf("[test_h264_low_latency] PASS 10/10 frames decoded with 0-frame buffering (%s)\n",
+              dec.codecName().c_str());
   dec.shutdown();
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
@@ -1523,27 +1707,545 @@ void testSessionEndedProtocolAndHud() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testSoftwareRenderAndNv12Simd(bool headless) {
+  using namespace ldq_viewer::stream;
+
+  // 1. Software back-buffer size calculation preserves aspect & eliminates upscaling waste.
+  uint32_t outW = 0, outH = 0;
+  computeSoftwareBackBufferSize(2800, 1752, 2560, 1440, 2560, 1440, outW, outH);
+  assert(outW == 2560 && outH == 1602);
+  AspectFitRect fit2k = computeAspectFitRect(static_cast<int>(outW), static_cast<int>(outH), 2560, 1440);
+  assert(fit2k.w == 2560 && fit2k.h == 1440);
+
+  computeSoftwareBackBufferSize(1280, 720, 2560, 1440, 2560, 1440, outW, outH);
+  assert(outW == 1280 && outH == 720);
+
+  computeSoftwareBackBufferSize(2800, 1752, 1920, 1080, 1920, 1080, outW, outH);
+  assert(outW == 1920 && outH >= 1201 && outH <= 1202);
+  AspectFitRect fit1080 = computeAspectFitRect(static_cast<int>(outW), static_cast<int>(outH), 1920, 1080);
+  assert(fit1080.w == 1920 && fit1080.h == 1080);
+
+  // 2. HEVC hardware capability check rejects software adapters.
+  assert(!MfVideoDecoder::isHevcHardwareSupported(nullptr, nullptr, true));
+
+  // 3. Verify SIMD (NEON/SSE2) convertNv12ToBgra matches scalar bit-for-bit and BT.709 float within <= 2 LSB.
+  auto verifyNv12Case = [](uint32_t codedW, uint32_t codedH,
+                           uint32_t cropX, uint32_t cropY,
+                           uint32_t srcW, uint32_t srcH,
+                           uint32_t yStride, uint32_t uvStride,
+                           uint32_t dstW, uint32_t dstH,
+                           uint32_t dstStride) {
+    std::vector<uint8_t> yPlane(static_cast<size_t>(yStride) * codedH, 16);
+    std::vector<uint8_t> uvPlane(static_cast<size_t>(uvStride) * (codedH / 2), 128);
+    struct Pattern { uint8_t y, u, v; };
+    const Pattern pats[] = {
+        {16, 128, 128},   // black
+        {235, 128, 128},  // white
+        {63, 102, 240},   // BT.709 red
+        {173, 42, 26},    // BT.709 green
+        {32, 240, 118},   // BT.709 blue
+        {255, 255, 255},  // high saturation clamp check
+        {0, 0, 0},        // low saturation clamp check
+    };
+    for (uint32_t y = 0; y < codedH; ++y) {
+      for (uint32_t x = 0; x < codedW; ++x) {
+        size_t idx = ((x / 2) + y * 3) % (sizeof(pats) / sizeof(pats[0]));
+        uint8_t val = static_cast<uint8_t>((pats[idx].y + (x * 5 + y * 3)) % 256);
+        if (y < 4 && x < 14) {
+          val = pats[x / 2].y;
+        }
+        yPlane[static_cast<size_t>(y) * yStride + x] = val;
+        if ((y & 1U) == 0 && (x & 1U) == 0) {
+          uint8_t u = pats[idx].u;
+          uint8_t v = pats[idx].v;
+          if (y < 4 && x < 14) {
+            u = pats[x / 2].u;
+            v = pats[x / 2].v;
+          }
+          uvPlane[static_cast<size_t>(y / 2) * uvStride + x] = u;
+          uvPlane[static_cast<size_t>(y / 2) * uvStride + x + 1] = v;
+        }
+      }
+    }
+
+    std::vector<uint8_t> dstSimd(static_cast<size_t>(dstStride) * dstH, 0xAA);
+    std::vector<uint8_t> dstScalar(static_cast<size_t>(dstStride) * dstH, 0xAA);
+    convertNv12ToBgra(
+        yPlane.data(), yStride, uvPlane.data(), uvStride,
+        cropX, cropY, srcW, srcH,
+        dstSimd.data(), dstStride, dstW, dstH);
+    convertNv12ToBgraScalar(
+        yPlane.data(), yStride, uvPlane.data(), uvStride,
+        cropX, cropY, srcW, srcH,
+        dstScalar.data(), dstStride, dstW, dstH);
+
+    for (uint32_t y = 0; y < dstH; ++y) {
+      const uint8_t* a = dstSimd.data() + static_cast<size_t>(y) * dstStride;
+      const uint8_t* b = dstScalar.data() + static_cast<size_t>(y) * dstStride;
+      assert(std::memcmp(a, b, static_cast<size_t>(dstW) * 4) == 0);
+    }
+
+    if (cropX == 0 && cropY == 0 && dstW == srcW && dstH == srcH && dstW >= 14 && dstH >= 2) {
+      for (size_t i = 0; i < 5; ++i) {
+        const double yf = (static_cast<double>(pats[i].y) - 16.0) * (255.0 / 219.0);
+        const double uf = (static_cast<double>(pats[i].u) - 128.0) * (255.0 / 224.0);
+        const double vf = (static_cast<double>(pats[i].v) - 128.0) * (255.0 / 224.0);
+        const int refR = static_cast<int>(std::clamp(std::lround(yf + 1.5748 * vf), 0L, 255L));
+        const int refG = static_cast<int>(std::clamp(std::lround(yf - 0.187324 * uf - 0.468124 * vf), 0L, 255L));
+        const int refB = static_cast<int>(std::clamp(std::lround(yf + 1.8556 * uf), 0L, 255L));
+        const uint8_t* px = dstSimd.data() + (i * 2) * 4;
+        assert(std::abs(static_cast<int>(px[0]) - refB) <= 2);
+        assert(std::abs(static_cast<int>(px[1]) - refG) <= 2);
+        assert(std::abs(static_cast<int>(px[2]) - refR) <= 2);
+        assert(px[3] == 255);
+      }
+    }
+  };
+
+  // Even 1:1 with non-16-multiple tail & padded stride
+  verifyNv12Case(64, 32, 0, 0, 38, 18, 64, 64, 38, 18, 38 * 4 + 16);
+  // Odd dimensions + non-zero even crop
+  verifyNv12Case(64, 32, 4, 2, 37, 17, 72, 72, 37, 17, 37 * 4);
+  // Odd crop fallback
+  verifyNv12Case(64, 32, 3, 1, 35, 17, 64, 64, 35, 17, 35 * 4);
+  // Downscale & upscale
+  verifyNv12Case(128, 72, 0, 0, 128, 72, 128, 128, 64, 36, 64 * 4);
+  verifyNv12Case(64, 36, 0, 0, 64, 36, 64, 64, 96, 54, 96 * 4);
+
+  // 4. Adapter/Staging verification (offscreen WARP when headless, full HWND SwapChain when interactive).
+  if (headless) {
+    using Microsoft::WRL::ComPtr;
+    const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL lvl = D3D_FEATURE_LEVEL_11_0;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    HRESULT hr = ::D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, sizeof(levels) / sizeof(levels[0]), D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+    assert(SUCCEEDED(hr) && dev && ctx);
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIAdapter1> adapter1;
+    DXGI_ADAPTER_DESC1 desc{};
+    assert(SUCCEEDED(dev.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)));
+    assert(SUCCEEDED(adapter.As(&adapter1)) && SUCCEEDED(adapter1->GetDesc1(&desc)));
+    const bool isSw = ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+                      (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C);
+    assert(isSw);
+
+    uint32_t bbW = 0, bbH = 0;
+    computeSoftwareBackBufferSize(2800, 1752, 2560, 1440, 2560, 1440, bbW, bbH);
+    assert(bbW == 2560 && bbH == 1602);
+
+    D3D11_TEXTURE2D_DESC dd{};
+    dd.Width = bbW;
+    dd.Height = bbH;
+    dd.MipLevels = 1;
+    dd.ArraySize = 1;
+    dd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    dd.SampleDesc.Count = 1;
+    dd.Usage = D3D11_USAGE_DEFAULT;
+    dd.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> defaultTex;
+    assert(SUCCEEDED(dev->CreateTexture2D(&dd, nullptr, &defaultTex)) && defaultTex);
+
+    const uint32_t vw = 2560, vh = 1440, stride = 2624;
+    std::vector<uint8_t> nv12Buf(static_cast<size_t>(stride) * (vh + vh / 2), 80);
+    std::memset(nv12Buf.data() + static_cast<size_t>(stride) * vh, 128, static_cast<size_t>(stride) * (vh / 2));
+
+    const uint32_t bgraStride = bbW * 4U;
+    std::vector<uint8_t> swFrameBgra(static_cast<size_t>(bgraStride) * bbH, 0);
+    AspectFitRect fit = computeAspectFitRect(static_cast<int>(bbW), static_cast<int>(bbH), vw, vh);
+    uint8_t* videoDst = swFrameBgra.data() +
+                        static_cast<size_t>(fit.y) * bgraStride +
+                        static_cast<size_t>(fit.x) * 4;
+    convertNv12ToBgra(nv12Buf.data(), stride, nv12Buf.data() + static_cast<size_t>(stride) * vh, stride,
+                      0, 0, vw, vh, videoDst, bgraStride,
+                      static_cast<uint32_t>(fit.w), static_cast<uint32_t>(fit.h));
+    ctx->UpdateSubresource(defaultTex.Get(), 0, nullptr, swFrameBgra.data(), bgraStride, 0);
+    ctx->Flush();
+    return;
+  }
+
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQSwRendererSmokeTest";
+  ::RegisterClassExW(&wc);
+  HWND hw = ::CreateWindowExW(
+      WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"SwTest", WS_OVERLAPPEDWINDOW,
+      40, 40, 2800, 1752, nullptr, nullptr, hInst, nullptr);
+  assert(hw != nullptr);
+
+  StreamRenderer sr;
+  assert(sr.initialize(hw, 2800, 1752, true));
+  assert(sr.isSoftwareAdapter());
+
+  const uint32_t vw = 2560, vh = 1440, stride = 2624;
+  DecodedVideoFrame frame{};
+  frame.codedWidth = vw;
+  frame.codedHeight = vh;
+  frame.visibleWidth = vw;
+  frame.visibleHeight = vh;
+  frame.cpuStride = stride;
+  frame.cpuNv12.resize(static_cast<size_t>(stride) * (vh + vh / 2), 80);
+  std::memset(frame.cpuNv12.data() + static_cast<size_t>(stride) * vh, 128, static_cast<size_t>(stride) * (vh / 2));
+
+  assert(sr.presentFrame(frame, vw, vh, vw, vh));
+  assert(sr.backBufferWidth() == 2560 && sr.backBufferHeight() == 1602);
+  AspectFitRect clientFit = sr.currentFitRect();
+  assert(clientFit.w == 2800 && clientFit.h == 1575);
+
+  std::vector<uint8_t> curRgba(16 * 16 * 4, 255);
+  sr.updateCursorShape(curRgba.data(), 16, 16);
+  sr.setCursorState(400, 300, 2, 2, true, vw, vh, vw, vh);
+  assert(sr.presentCursorOrRepaint());
+  assert(sr.presentFrame(frame, vw, vh, vw, vh));
+  sr.updateCursorShape(nullptr, 0, 0);
+  sr.resizeSwapChain(1280, 720);
+  assert(sr.backBufferWidth() == 1280 && sr.backBufferHeight() == 720);
+  assert(sr.presentFrame(frame, vw, vh, vw, vh));
+  sr.shutdown();
+
+  ::DestroyWindow(hw);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+void runSoftwareRenderBenchmark(bool headless) {
+  using namespace ldq_viewer::stream;
+  using Microsoft::WRL::ComPtr;
+  const uint32_t vw = 2560, vh = 1440, stride = 2560;
+  DecodedVideoFrame frame{};
+  frame.codedWidth = vw;
+  frame.codedHeight = vh;
+  frame.visibleWidth = vw;
+  frame.visibleHeight = vh;
+  frame.cpuStride = stride;
+  frame.cpuNv12.resize(static_cast<size_t>(stride) * (vh + vh / 2), 96);
+  for (uint32_t y = 0; y < vh; ++y) {
+    uint8_t* yr = frame.cpuNv12.data() + static_cast<size_t>(y) * stride;
+    for (uint32_t x = 0; x < vw; ++x) {
+      yr[x] = static_cast<uint8_t>(16 + ((x + y) & 127));
+    }
+  }
+  std::vector<uint8_t> bgraScratch(static_cast<size_t>(vw) * vh * 4, 0);
+  const uint8_t* yPtr = frame.cpuNv12.data();
+  const uint8_t* uvPtr = yPtr + static_cast<size_t>(stride) * vh;
+
+  // Warmup
+  convertNv12ToBgra(yPtr, stride, uvPtr, stride, 0, 0, vw, vh, bgraScratch.data(), vw * 4, vw, vh);
+
+  constexpr int kNewFrames = 60;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kNewFrames; ++i) {
+    convertNv12ToBgra(yPtr, stride, uvPtr, stride, 0, 0, vw, vh, bgraScratch.data(), vw * 4, vw, vh);
+  }
+  double convTotalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  double avgConvertMs = convTotalMs / kNewFrames;
+
+  // Offscreen Apples-to-Apples comparison on D3D11_DRIVER_TYPE_WARP (works in both Session 0 and desktop).
+  const D3D_FEATURE_LEVEL levels[] = {
+      D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+  D3D_FEATURE_LEVEL lvl = D3D_FEATURE_LEVEL_11_0;
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  HRESULT hr = ::D3D11CreateDevice(
+      nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+      levels, sizeof(levels) / sizeof(levels[0]), D3D11_SDK_VERSION, &dev, &lvl, &ctx);
+  assert(SUCCEEDED(hr) && dev && ctx);
+
+  ComPtr<IDXGIDevice> dxgiDev;
+  ComPtr<IDXGIAdapter> adapter;
+  ComPtr<IDXGIAdapter1> adapter1;
+  DXGI_ADAPTER_DESC1 desc{};
+  std::string adapterStr = "Microsoft Basic Render Driver";
+  bool isSw = true;
+  if (SUCCEEDED(dev.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
+      SUCCEEDED(adapter.As(&adapter1)) && SUCCEEDED(adapter1->GetDesc1(&desc))) {
+    char buf[256]{};
+    ::WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, buf, sizeof(buf), nullptr, nullptr);
+    adapterStr = buf;
+    isSw = ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+           (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C);
+  }
+
+  D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+  ComPtr<ID3D11Query> syncQuery;
+  assert(SUCCEEDED(dev->CreateQuery(&qd, &syncQuery)) && syncQuery);
+  auto waitGpuDone = [&]() {
+    ctx->End(syncQuery.Get());
+    ctx->Flush();
+    while (ctx->GetData(syncQuery.Get(), nullptr, 0, 0) == S_FALSE) {
+      ::SwitchToThread();
+    }
+  };
+
+  // New Path offscreen: 2560x1602 cached CPU BGRA buffer -> SIMD convert -> UpdateSubresource -> DEFAULT RT
+  uint32_t newW = 0, newH = 0;
+  computeSoftwareBackBufferSize(2800, 1752, vw, vh, vw, vh, newW, newH);
+  D3D11_TEXTURE2D_DESC ddNew{};
+  ddNew.Width = newW;
+  ddNew.Height = newH;
+  ddNew.MipLevels = 1;
+  ddNew.ArraySize = 1;
+  ddNew.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  ddNew.SampleDesc.Count = 1;
+  ddNew.Usage = D3D11_USAGE_DEFAULT;
+  ddNew.BindFlags = D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> newDst;
+  assert(SUCCEEDED(dev->CreateTexture2D(&ddNew, nullptr, &newDst)) && newDst);
+
+  const uint32_t newStride = newW * 4U;
+  std::vector<uint8_t> swFrameBgra(static_cast<size_t>(newStride) * newH, 0);
+  AspectFitRect newFit = computeAspectFitRect(static_cast<int>(newW), static_cast<int>(newH), vw, vh);
+  Nv12SwScaleScratch scBench{};
+  auto runNewOne = [&]() {
+    uint8_t* dst = swFrameBgra.data() +
+                   static_cast<size_t>(newFit.y) * newStride +
+                   static_cast<size_t>(newFit.x) * 4;
+    convertNv12ToBgra(yPtr, stride, uvPtr, stride, 0, 0, vw, vh,
+                      dst, newStride,
+                      static_cast<uint32_t>(newFit.w), static_cast<uint32_t>(newFit.h), &scBench);
+    ctx->UpdateSubresource(newDst.Get(), 0, nullptr, swFrameBgra.data(), newStride, 0);
+    waitGpuDone();
+  };
+  runNewOne();  // warmup
+  auto tNew0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kNewFrames; ++i) {
+    runNewOne();
+  }
+  double avgOffscreenNewMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tNew0).count() / kNewFrames;
+
+  // Old Path offscreen: 2560x1440 NV12 STAGING -> CopyResource -> 2800x1752 Clear + WARP bilinear kNv12PS Draw(4,0)
+  using D3DCompileFn = HRESULT(WINAPI*)(
+      LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+  HMODULE d3dComp = ::LoadLibraryW(L"d3dcompiler_47.dll");
+  assert(d3dComp != nullptr);
+  auto pCompile = reinterpret_cast<D3DCompileFn>(::GetProcAddress(d3dComp, "D3DCompile"));
+  assert(pCompile != nullptr);
+  const char* kBenchVS =
+      "cbuffer CB : register(b0){float4 p;float4 u;};"
+      "struct O{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};"
+      "O main(uint v:SV_VertexID){O o;float2 c=float2((v==1||v==3)?1.0:0.0,(v==2||v==3)?1.0:0.0);"
+      "o.pos=float4(lerp(p.x,p.z,c.x),lerp(p.y,p.w,c.y),0,1);o.uv=lerp(u.xy,u.zw,c);return o;}";
+  const char* kBenchPS =
+      "Texture2D<float> texY:register(t0);Texture2D<float2> texUV:register(t1);SamplerState s0:register(s0);"
+      "float4 main(float4 p:SV_POSITION,float2 uv:TEXCOORD0):SV_TARGET{"
+      "float y=(texY.Sample(s0,uv)-(16.0/255.0))*(255.0/219.0);"
+      "float2 c=(texUV.Sample(s0,uv)-(128.0/255.0))*(255.0/224.0);"
+      "return float4(saturate(float3(y+1.5748*c.y,y-0.187324*c.x-0.468124*c.y,y+1.8556*c.x)),1.0);}";
+  ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+  assert(SUCCEEDED(pCompile(kBenchVS, std::strlen(kBenchVS), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsBlob, &errBlob)));
+  assert(SUCCEEDED(pCompile(kBenchPS, std::strlen(kBenchPS), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &psBlob, &errBlob)));
+  ComPtr<ID3D11VertexShader> vs;
+  ComPtr<ID3D11PixelShader> ps;
+  assert(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)));
+  assert(SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps)));
+
+  D3D11_TEXTURE2D_DESC nvDesc{};
+  nvDesc.Width = vw;
+  nvDesc.Height = vh;
+  nvDesc.MipLevels = 1;
+  nvDesc.ArraySize = 1;
+  nvDesc.Format = DXGI_FORMAT_NV12;
+  nvDesc.SampleDesc.Count = 1;
+  nvDesc.Usage = D3D11_USAGE_DEFAULT;
+  nvDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  ComPtr<ID3D11Texture2D> nvTex, nvStg;
+  assert(SUCCEEDED(dev->CreateTexture2D(&nvDesc, nullptr, &nvTex)));
+  nvDesc.Usage = D3D11_USAGE_STAGING;
+  nvDesc.BindFlags = 0;
+  nvDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  assert(SUCCEEDED(dev->CreateTexture2D(&nvDesc, nullptr, &nvStg)));
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC ySrvDesc{};
+  ySrvDesc.Format = DXGI_FORMAT_R8_UNORM;
+  ySrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  ySrvDesc.Texture2D.MipLevels = 1;
+  D3D11_SHADER_RESOURCE_VIEW_DESC uvSrvDesc{};
+  uvSrvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+  uvSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  uvSrvDesc.Texture2D.MipLevels = 1;
+  ComPtr<ID3D11ShaderResourceView> srvY, srvUV;
+  assert(SUCCEEDED(dev->CreateShaderResourceView(nvTex.Get(), &ySrvDesc, &srvY)));
+  assert(SUCCEEDED(dev->CreateShaderResourceView(nvTex.Get(), &uvSrvDesc, &srvUV)));
+
+  D3D11_TEXTURE2D_DESC oldRtDesc{};
+  oldRtDesc.Width = 2800;
+  oldRtDesc.Height = 1752;
+  oldRtDesc.MipLevels = 1;
+  oldRtDesc.ArraySize = 1;
+  oldRtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  oldRtDesc.SampleDesc.Count = 1;
+  oldRtDesc.Usage = D3D11_USAGE_DEFAULT;
+  oldRtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> oldRtTex;
+  ComPtr<ID3D11RenderTargetView> oldRtv;
+  assert(SUCCEEDED(dev->CreateTexture2D(&oldRtDesc, nullptr, &oldRtTex)));
+  assert(SUCCEEDED(dev->CreateRenderTargetView(oldRtTex.Get(), nullptr, &oldRtv)));
+
+  D3D11_SAMPLER_DESC sampDesc{};
+  sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+  ComPtr<ID3D11SamplerState> samp;
+  assert(SUCCEEDED(dev->CreateSamplerState(&sampDesc, &samp)));
+
+  struct BenchCB { float pos[4]; float uv[4]; } cbData{{-1.0f, 0.8f, 1.0f, -0.8f}, {0.0f, 0.0f, 1.0f, 1.0f}};
+  D3D11_BUFFER_DESC cbd{sizeof(cbData), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+  D3D11_SUBRESOURCE_DATA cbInit{&cbData, 0, 0};
+  ComPtr<ID3D11Buffer> cb;
+  assert(SUCCEEDED(dev->CreateBuffer(&cbd, &cbInit, &cb)));
+
+  const size_t nvRows = vh + vh / 2;
+  auto runOldOne = [&]() {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    assert(SUCCEEDED(ctx->Map(nvStg.Get(), 0, D3D11_MAP_WRITE, 0, &mapped)) && mapped.pData);
+    uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
+    for (size_t r = 0; r < nvRows; ++r) {
+      std::memcpy(dst + r * mapped.RowPitch, yPtr + r * stride, vw);
+    }
+    ctx->Unmap(nvStg.Get(), 0);
+    ctx->CopyResource(nvTex.Get(), nvStg.Get());
+
+    const float clearColor[4] = {0.03f, 0.03f, 0.04f, 1.0f};
+    ctx->ClearRenderTargetView(oldRtv.Get(), clearColor);
+    D3D11_VIEWPORT vp{0.0f, 0.0f, 2800.0f, 1752.0f, 0.0f, 1.0f};
+    ctx->RSSetViewports(1, &vp);
+    ID3D11RenderTargetView* rtvs[1] = {oldRtv.Get()};
+    ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->VSSetShader(vs.Get(), nullptr, 0);
+    ID3D11Buffer* cbs[1] = {cb.Get()};
+    ctx->VSSetConstantBuffers(0, 1, cbs);
+    ctx->PSSetShader(ps.Get(), nullptr, 0);
+    ID3D11SamplerState* sams[1] = {samp.Get()};
+    ctx->PSSetSamplers(0, 1, sams);
+    ID3D11ShaderResourceView* srvs[2] = {srvY.Get(), srvUV.Get()};
+    ctx->PSSetShaderResources(0, 2, srvs);
+    ctx->Draw(4, 0);
+    waitGpuDone();
+  };
+  constexpr int kOldFrames = 30;
+  runOldOne();  // warmup
+  auto tOld0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kOldFrames; ++i) {
+    runOldOne();
+  }
+  double avgOffscreenOldMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tOld0).count() / kOldFrames;
+  vsBlob.Reset();
+  psBlob.Reset();
+  errBlob.Reset();
+  ::FreeLibrary(d3dComp);
+
+  std::printf("[bench-offscreen] adapter=\"%s\" sw=%d backBuf=%ux%u convert_2560x1440_avg=%.2fms (%.1f fps) offscreen_new_avg=%.2fms (%.1f fps) offscreen_old_warp_avg=%.2fms (%.1f fps) speedup=%.2fx\n",
+              adapterStr.c_str(),
+              isSw ? 1 : 0,
+              newW, newH,
+              avgConvertMs, 1000.0 / std::max(0.01, avgConvertMs),
+              avgOffscreenNewMs, 1000.0 / std::max(0.01, avgOffscreenNewMs),
+              avgOffscreenOldMs, 1000.0 / std::max(0.01, avgOffscreenOldMs),
+              avgOffscreenOldMs / std::max(0.01, avgOffscreenNewMs));
+  std::fflush(stdout);
+
+  if (!headless) {
+    HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"LDQSwRendererBench";
+    ::RegisterClassExW(&wc);
+    HWND hw = ::CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Bench", WS_OVERLAPPEDWINDOW,
+        0, 0, 2800, 1752, nullptr, nullptr, hInst, nullptr);
+    assert(hw != nullptr);
+
+    StreamRenderer sr;
+    if (!sr.initialize(hw, 2800, 1752, true)) {
+      std::fprintf(stderr, "[bench] StreamRenderer::initialize failed!\n");
+      ::DestroyWindow(hw);
+      ::UnregisterClassW(wc.lpszClassName, hInst);
+      std::abort();
+    }
+    if (!sr.presentFrame(frame, vw, vh, vw, vh)) {
+      std::fprintf(stderr, "[bench] StreamRenderer::presentFrame warmup failed!\n");
+      std::abort();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kNewFrames; ++i) {
+      if (!sr.presentFrame(frame, vw, vh, vw, vh)) {
+        std::fprintf(stderr, "[bench] StreamRenderer::presentFrame failed at i=%d!\n", i);
+        std::abort();
+      }
+    }
+    double presTotalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    double avgPresentMs = presTotalMs / kNewFrames;
+
+    std::printf("[bench-window] adapter=\"%s\" sw=%d backBuf=%ux%u present_2800x1752_avg=%.2fms (%.1f fps)\n",
+                sr.adapterName().c_str(),
+                sr.isSoftwareAdapter() ? 1 : 0,
+                sr.backBufferWidth(),
+                sr.backBufferHeight(),
+                avgPresentMs,
+                1000.0 / std::max(0.01, avgPresentMs));
+    std::fflush(stdout);
+
+    sr.shutdown();
+    ::DestroyWindow(hw);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  bool headless = false;
+  bool runBench = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--headless") {
+      headless = true;
+    } else if (std::string(argv[i]) == "--bench") {
+      runBench = true;
+    }
+  }
+
   testStreamConfigAndPackets();
   testCoordinateMappingAndClipboard();
-  testViewerJsonAndLoopbackFraming();
-  testHudFormatAndGeometry();
   testH264DecoderInitialization();
-  testShortcutEscapeHotkeys();
-  testCtrlAltTemporarySuspendChord();
-  testDirectStreamImeAndShiftInterception();
-  testFullscreenHudZOrderAboveOwner();
-  testHudDemotesBelowForeignWindowWhenNotForeground();
-  testRemoteCursorNormalizationAndNativeHcursor();
-  testDynamicWindowResolutionHelpers();
-  testHudControlPanelSubLabels();
-  testFixedResolutionAspectWindowLock();
-  testHostUpdatingModalAndProtocolJson();
-  testPortForwardHudAndJson();
-  testFileTransferHudAndProtocolJson();
-  testSessionEndedProtocolAndHud();
-  std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, and MF H.264 decoder checks\n");
+  testH264DecoderZeroBufferingLatency();
+  testSoftwareRenderAndNv12Simd(headless);
+  if (!headless) {
+    testViewerJsonAndLoopbackFraming();
+    testHudFormatAndGeometry();
+    testShortcutEscapeHotkeys();
+    testCtrlAltTemporarySuspendChord();
+    testDirectStreamImeAndShiftInterception();
+    testFullscreenHudZOrderAboveOwner();
+    testHudDemotesBelowForeignWindowWhenNotForeground();
+    testRemoteCursorNormalizationAndNativeHcursor();
+    testDynamicWindowResolutionHelpers();
+    testHudControlPanelSubLabels();
+    testFixedResolutionAspectWindowLock();
+    testHostUpdatingModalAndProtocolJson();
+    testPortForwardHudAndJson();
+    testFileTransferHudAndProtocolJson();
+    testSessionEndedProtocolAndHud();
+    std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
+  } else {
+    std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");
+  }
+  if (runBench) {
+    runSoftwareRenderBenchmark(headless);
+  }
   return 0;
 }

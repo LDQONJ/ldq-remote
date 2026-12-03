@@ -23,6 +23,9 @@ namespace ldq_viewer::stream {
 struct DecodedVideoFrame {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> gpuTex;
   UINT subresourceIndex = 0;
+  Microsoft::WRL::ComPtr<IMFSample> cpuSample;
+  Microsoft::WRL::ComPtr<IMFMediaBuffer> cpuBuf;
+  int32_t cpuDefaultStride = 0;
   std::vector<uint8_t> cpuNv12;
   uint32_t cpuStride = 0;
   uint32_t codedWidth = 0;
@@ -43,6 +46,10 @@ class MfVideoDecoder {
   MfVideoDecoder& operator=(const MfVideoDecoder&) = delete;
 
   static bool isHevcSupported();
+  static bool isHevcHardwareSupported(
+      ID3D11Device* d3dDevice,
+      IMFDXGIDeviceManager* dxgiManager,
+      bool isSoftwareAdapter);
 
   bool init(
       ID3D11Device* d3dDevice,
@@ -59,7 +66,8 @@ class MfVideoDecoder {
       size_t len,
       uint64_t ptsUs,
       bool isIdr,
-      std::vector<DecodedVideoFrame>& outFrames);
+      std::vector<DecodedVideoFrame>& outFrames,
+      size_t* outDecodedCount = nullptr);
 
   bool isInitialized() const { return initialized_; }
   bool isHevc() const { return isHevc_; }
@@ -81,9 +89,13 @@ class MfVideoDecoder {
   bool configureMediaTypes();
   bool selectNv12OutputType();
   void refreshOutputGeometry();
-  bool drainOneOutput(std::vector<DecodedVideoFrame>& outFrames);
+  bool drainOneOutput(std::vector<DecodedVideoFrame>& outFrames, size_t* outDecodedCount);
   bool extractSampleToFrame(IMFSample* sample, DecodedVideoFrame& out);
-  bool pumpAsyncEvents(std::vector<DecodedVideoFrame>& outFrames, bool waitForNeedInput, int waitOutputMs);
+  bool pumpAsyncEvents(
+      std::vector<DecodedVideoFrame>& outFrames,
+      size_t* outDecodedCount,
+      bool waitForNeedInput,
+      int waitOutputMs);
 
   std::mutex mu_;
   bool mfStarted_ = false;
@@ -103,7 +115,14 @@ class MfVideoDecoder {
   int needInputCredits_ = 0;
   DWORD outStreamFlags_ = 0;
   DWORD outMinSize_ = 0;
+  HRESULT lowLatencyAttrHr_ = E_NOTIMPL;
+  HRESULT lowLatencyApiHr_ = E_NOTIMPL;
   std::string codecName_;
+
+  static constexpr size_t kReusableOutSlots = 2;
+  Microsoft::WRL::ComPtr<IMFSample> reusableOutSamples_[kReusableOutSlots];
+  Microsoft::WRL::ComPtr<IMFMediaBuffer> reusableOutBufs_[kReusableOutSlots];
+  DWORD reusableOutBufCap_[kReusableOutSlots]{};
 
   Microsoft::WRL::ComPtr<IMFTransform> transform_;
   Microsoft::WRL::ComPtr<IMFMediaEventGenerator> eventGen_;

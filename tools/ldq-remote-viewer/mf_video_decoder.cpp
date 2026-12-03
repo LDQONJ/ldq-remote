@@ -20,6 +20,12 @@ namespace {
 const CLSID kClsidMsH264DecoderMft = {
     0x62ce7e72, 0x4c71, 0x4d20, {0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d}};
 
+// {9C27891A-ED7A-40e1-88E8-B22727A024EE} - MF_LOW_LATENCY / CODECAPI_AVLowLatencyMode.
+// Defined explicitly because MF_LOW_LATENCY is a DEFINE_GUID symbol (not a macro, so
+// #ifdef MF_LOW_LATENCY silently compiles out on both MSVC and Zig/MinGW).
+const GUID kMfLowLatencyGuid = {
+    0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+
 std::string activateFriendlyName(IMFActivate* act) {
   if (!act) return "DecoderMFT";
   wchar_t* wname = nullptr;
@@ -36,16 +42,25 @@ std::string activateFriendlyName(IMFActivate* act) {
   return "DecoderMFT";
 }
 
-void setCodecApiBool(IMFTransform* xf, const GUID& key, bool val) {
-  if (!xf) return;
+HRESULT setCodecApiLowLatency(IMFTransform* xf) {
+  if (!xf) return E_POINTER;
   ComPtr<ICodecAPI> api;
-  if (FAILED(xf->QueryInterface(IID_PPV_ARGS(&api))) || !api) return;
+  HRESULT hrQi = xf->QueryInterface(IID_PPV_ARGS(&api));
+  if (FAILED(hrQi) || !api) return FAILED(hrQi) ? hrQi : E_NOINTERFACE;
   VARIANT v{};
   ::VariantInit(&v);
-  v.vt = VT_BOOL;
-  v.boolVal = val ? VARIANT_TRUE : VARIANT_FALSE;
-  api->SetValue(&key, &v);
+  v.vt = VT_UI4;
+  v.ulVal = 1;
+  HRESULT hr = api->SetValue(&kMfLowLatencyGuid, &v);
   ::VariantClear(&v);
+  if (FAILED(hr)) {
+    ::VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = VARIANT_TRUE;
+    hr = api->SetValue(&kMfLowLatencyGuid, &v);
+    ::VariantClear(&v);
+  }
+  return hr;
 }
 
 void setCodecApiUi4(IMFTransform* xf, const GUID& key, ULONG val) {
@@ -100,11 +115,72 @@ bool MfVideoDecoder::isHevcSupported() {
   return found;
 }
 
+bool MfVideoDecoder::isHevcHardwareSupported(
+    ID3D11Device* d3dDevice,
+    IMFDXGIDeviceManager* dxgiManager,
+    bool isSoftwareAdapter) {
+  if (isSoftwareAdapter || !d3dDevice || !dxgiManager) {
+    return false;
+  }
+  HRESULT hrInit = ::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+  MFT_REGISTER_TYPE_INFO inInfo{MFMediaType_Video, MFVideoFormat_HEVC};
+  MFT_REGISTER_TYPE_INFO outInfo{MFMediaType_Video, MFVideoFormat_NV12};
+  IMFActivate** acts = nullptr;
+  UINT32 count = 0;
+  HRESULT hr = ::MFTEnumEx(
+      MFT_CATEGORY_VIDEO_DECODER,
+      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+      &inInfo,
+      &outInfo,
+      &acts,
+      &count);
+  bool found = false;
+  if (SUCCEEDED(hr) && acts) {
+    for (UINT32 i = 0; i < count; ++i) {
+      if (!found) {
+        ComPtr<IMFTransform> testXf;
+        if (SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&testXf))) && testXf) {
+          ComPtr<IMFAttributes> attrs;
+          testXf->GetAttributes(&attrs);
+          UINT32 asyncVal = 0;
+          bool asyncOk = true;
+          if (attrs && SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncVal)) && asyncVal != 0) {
+            asyncOk = SUCCEEDED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
+          }
+          UINT32 d3dAware = 0;
+          if (attrs) {
+            attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3dAware);
+          }
+          if (asyncOk && d3dAware != 0) {
+            if (SUCCEEDED(testXf->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                                 reinterpret_cast<ULONG_PTR>(dxgiManager)))) {
+              found = true;
+            }
+          }
+          testXf.Reset();
+          acts[i]->ShutdownObject();
+        }
+      }
+      acts[i]->Release();
+    }
+    ::CoTaskMemFree(acts);
+  }
+  if (SUCCEEDED(hrInit)) {
+    ::MFShutdown();
+  }
+  return found;
+}
+
 void MfVideoDecoder::shutdown() {
   std::lock_guard<std::mutex> lk(mu_);
   if (transform_) {
     transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+  }
+  for (size_t s = 0; s < kReusableOutSlots; ++s) {
+    reusableOutBufs_[s].Reset();
+    reusableOutSamples_[s].Reset();
+    reusableOutBufCap_[s] = 0;
   }
   eventGen_.Reset();
   transform_.Reset();
@@ -112,6 +188,8 @@ void MfVideoDecoder::shutdown() {
   isAsync_ = false;
   usesD3D11_ = false;
   needInputCredits_ = 0;
+  lowLatencyAttrHr_ = E_NOTIMPL;
+  lowLatencyApiHr_ = E_NOTIMPL;
   if (mfStarted_) {
     ::MFShutdown();
     mfStarted_ = false;
@@ -207,8 +285,10 @@ bool MfVideoDecoder::init(
   }
 
   initialized_ = true;
-  logViewer("MfVideoDecoder ready: %s d3d11=%d async=%d %ux%u",
-            codecName_.c_str(), usesD3D11_ ? 1 : 0, isAsync_ ? 1 : 0, width_, height_);
+  logViewer("MfVideoDecoder ready: %s d3d11=%d async=%d %ux%u llAttr=0x%lX llApi=0x%lX",
+            codecName_.c_str(), usesD3D11_ ? 1 : 0, isAsync_ ? 1 : 0, width_, height_,
+            static_cast<unsigned long>(lowLatencyAttrHr_),
+            static_cast<unsigned long>(lowLatencyApiHr_));
   return true;
 }
 
@@ -231,6 +311,9 @@ bool MfVideoDecoder::activateTransform(
     IMFDXGIDeviceManager* dxgiManager,
     bool tryHardware,
     bool tryD3D11) {
+  lowLatencyAttrHr_ = E_NOTIMPL;
+  lowLatencyApiHr_ = E_NOTIMPL;
+
   ComPtr<IMFAttributes> attrs;
   xf->GetAttributes(&attrs);
 
@@ -243,11 +326,10 @@ bool MfVideoDecoder::activateTransform(
     }
   }
 
-#ifdef MF_LOW_LATENCY
+  lowLatencyAttrHr_ = E_POINTER;
   if (attrs) {
-    attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+    lowLatencyAttrHr_ = attrs->SetUINT32(kMfLowLatencyGuid, TRUE);
   }
-#endif
 
   UINT32 d3dAware = 0;
   if (attrs) {
@@ -280,9 +362,7 @@ bool MfVideoDecoder::activateTransform(
     }
   }
 
-#ifdef CODECAPI_AVLowLatencyMode
-  setCodecApiBool(transform_.Get(), CODECAPI_AVLowLatencyMode, true);
-#endif
+  lowLatencyApiHr_ = setCodecApiLowLatency(transform_.Get());
   if (!isHevc_) {
     setCodecApiUi4(transform_.Get(), CODECAPI_AVDecVideoAcceleration_H264, tryHardware ? 1 : 0);
   }
@@ -293,9 +373,7 @@ bool MfVideoDecoder::activateTransform(
     return false;
   }
 
-#ifdef CODECAPI_AVLowLatencyMode
-  setCodecApiBool(transform_.Get(), CODECAPI_AVLowLatencyMode, true);
-#endif
+  lowLatencyApiHr_ = setCodecApiLowLatency(transform_.Get());
 
   MFT_OUTPUT_STREAM_INFO osi{};
   if (SUCCEEDED(transform_->GetOutputStreamInfo(0, &osi))) {
@@ -327,9 +405,7 @@ bool MfVideoDecoder::configureMediaTypes() {
   ::MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, 60, 1);
   ::MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
   inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-#ifdef MF_LOW_LATENCY
-  inType->SetUINT32(MF_LOW_LATENCY, TRUE);
-#endif
+  inType->SetUINT32(kMfLowLatencyGuid, TRUE);
 
   if (FAILED(transform_->SetInputType(0, inType.Get(), 0))) {
     return false;
@@ -407,9 +483,16 @@ bool MfVideoDecoder::extractSampleToFrame(IMFSample* sample, DecodedVideoFrame& 
     out.ptsUs = static_cast<uint64_t>(st / 10);
   }
 
+  DWORD bufCount = 0;
   ComPtr<IMFMediaBuffer> buf;
-  if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) {
-    return false;
+  if (SUCCEEDED(sample->GetBufferCount(&bufCount)) && bufCount > 1) {
+    if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) {
+      return false;
+    }
+  } else {
+    if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) {
+      return false;
+    }
   }
 
   out.cropX = cropX_;
@@ -437,52 +520,62 @@ bool MfVideoDecoder::extractSampleToFrame(IMFSample* sample, DecodedVideoFrame& 
     }
   }
 
-  ComPtr<IMF2DBuffer> buf2d;
-  if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
-    BYTE* scan0 = nullptr;
-    LONG pitch = 0;
-    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch != 0) {
-      UINT32 absPitch = static_cast<UINT32>(pitch > 0 ? pitch : -pitch);
-      const size_t uvRows = codedHeight_ / 2;
-      const size_t totalRows = codedHeight_ + uvRows;
-      out.cpuStride = std::max<uint32_t>(codedWidth_, absPitch);
-      out.cpuNv12.resize(static_cast<size_t>(out.cpuStride) * totalRows);
-      for (size_t r = 0; r < totalRows; ++r) {
-        const uint8_t* srcRow = (pitch > 0) ? (scan0 + r * absPitch) : (scan0 - r * absPitch);
-        std::memcpy(out.cpuNv12.data() + r * out.cpuStride, srcRow, std::min<size_t>(out.cpuStride, absPitch));
-      }
-      buf2d->Unlock2D();
-      return true;
-    }
-  }
-
-  BYTE* raw = nullptr;
-  DWORD curLen = 0;
-  if (SUCCEEDED(buf->Lock(&raw, nullptr, &curLen)) && raw && curLen > 0) {
-    const uint32_t stride = std::max<uint32_t>(codedWidth_, static_cast<uint32_t>(std::max<int32_t>(1, cpuDefaultStride_)));
-    const size_t needBytes = static_cast<size_t>(stride) * codedHeight_ * 3 / 2;
-    out.cpuStride = stride;
-    out.cpuNv12.assign(raw, raw + std::min<size_t>(curLen, needBytes));
-    if (out.cpuNv12.size() < needBytes) {
-      out.cpuNv12.resize(needBytes, 0);
-    }
-    buf->Unlock();
-    return true;
-  }
-  return false;
+  out.cpuSample = sample;
+  out.cpuBuf = std::move(buf);
+  out.cpuDefaultStride = cpuDefaultStride_;
+  return true;
 }
 
-bool MfVideoDecoder::drainOneOutput(std::vector<DecodedVideoFrame>& outFrames) {
+bool MfVideoDecoder::drainOneOutput(std::vector<DecodedVideoFrame>& outFrames, size_t* outDecodedCount) {
   for (;;) {
     MFT_OUTPUT_DATA_BUFFER odb{};
     ComPtr<IMFSample> allocSample;
-    const bool providerAllocates = (outStreamFlags_ & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    const bool providerAllocates =
+        (outStreamFlags_ & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
     if (!providerAllocates) {
-      if (FAILED(::MFCreateSample(&allocSample)) || !allocSample) return false;
-      ComPtr<IMFMediaBuffer> outBuf;
-      if (FAILED(::MFCreateMemoryBuffer(std::max<DWORD>(outMinSize_, 4096), &outBuf)) || !outBuf) return false;
-      allocSample->AddBuffer(outBuf.Get());
-      odb.pSample = allocSample.Get();
+      const DWORD needCap = std::max<DWORD>(outMinSize_, 4096);
+      int chosenSlot = -1;
+      for (size_t s = 0; s < kReusableOutSlots; ++s) {
+        bool inUse = false;
+        for (const auto& f : outFrames) {
+          if (f.cpuSample.Get() == reusableOutSamples_[s].Get() && reusableOutSamples_[s] != nullptr) {
+            inUse = true;
+            break;
+          }
+        }
+        if (!inUse) {
+          chosenSlot = static_cast<int>(s);
+          break;
+        }
+      }
+      if (chosenSlot >= 0) {
+        if (!reusableOutSamples_[chosenSlot] || !reusableOutBufs_[chosenSlot] ||
+            reusableOutBufCap_[chosenSlot] < needCap) {
+          reusableOutSamples_[chosenSlot].Reset();
+          reusableOutBufs_[chosenSlot].Reset();
+          reusableOutBufCap_[chosenSlot] = 0;
+          if (FAILED(::MFCreateSample(&reusableOutSamples_[chosenSlot])) || !reusableOutSamples_[chosenSlot]) {
+            return false;
+          }
+          if (FAILED(::MFCreateMemoryBuffer(needCap, &reusableOutBufs_[chosenSlot])) ||
+              !reusableOutBufs_[chosenSlot]) {
+            reusableOutSamples_[chosenSlot].Reset();
+            return false;
+          }
+          reusableOutSamples_[chosenSlot]->AddBuffer(reusableOutBufs_[chosenSlot].Get());
+          reusableOutBufCap_[chosenSlot] = needCap;
+        } else {
+          reusableOutBufs_[chosenSlot]->SetCurrentLength(0);
+        }
+        allocSample = reusableOutSamples_[chosenSlot];
+        odb.pSample = allocSample.Get();
+      } else {
+        if (FAILED(::MFCreateSample(&allocSample)) || !allocSample) return false;
+        ComPtr<IMFMediaBuffer> outBuf;
+        if (FAILED(::MFCreateMemoryBuffer(needCap, &outBuf)) || !outBuf) return false;
+        allocSample->AddBuffer(outBuf.Get());
+        odb.pSample = allocSample.Get();
+      }
     }
 
     DWORD status = 0;
@@ -516,13 +609,20 @@ bool MfVideoDecoder::drainOneOutput(std::vector<DecodedVideoFrame>& outFrames) {
     DecodedVideoFrame frame;
     if (extractSampleToFrame(sampleGuard.Get(), frame)) {
       outFrames.push_back(std::move(frame));
+      if (outDecodedCount) {
+        ++(*outDecodedCount);
+      }
       return true;
     }
     return false;
   }
 }
 
-bool MfVideoDecoder::pumpAsyncEvents(std::vector<DecodedVideoFrame>& outFrames, bool waitForNeedInput, int waitOutputMs) {
+bool MfVideoDecoder::pumpAsyncEvents(
+    std::vector<DecodedVideoFrame>& outFrames,
+    size_t* outDecodedCount,
+    bool waitForNeedInput,
+    int waitOutputMs) {
   if (!eventGen_) return false;
   auto pumpNonBlocking = [&]() {
     bool gotOut = false;
@@ -535,7 +635,7 @@ bool MfVideoDecoder::pumpAsyncEvents(std::vector<DecodedVideoFrame>& outFrames, 
       if (met == METransformNeedInput) {
         ++needInputCredits_;
       } else if (met == METransformHaveOutput) {
-        if (drainOneOutput(outFrames)) gotOut = true;
+        if (drainOneOutput(outFrames, outDecodedCount)) gotOut = true;
       }
     }
     return gotOut;
@@ -557,7 +657,7 @@ bool MfVideoDecoder::pumpAsyncEvents(std::vector<DecodedVideoFrame>& outFrames, 
       if (met == METransformNeedInput) {
         ++needInputCredits_;
       } else if (met == METransformHaveOutput) {
-        drainOneOutput(outFrames);
+        drainOneOutput(outFrames, outDecodedCount);
       }
     }
     return needInputCredits_ > 0;
@@ -578,8 +678,12 @@ bool MfVideoDecoder::decodeFrame(
     size_t len,
     uint64_t ptsUs,
     bool isIdr,
-    std::vector<DecodedVideoFrame>& outFrames) {
+    std::vector<DecodedVideoFrame>& outFrames,
+    size_t* outDecodedCount) {
   outFrames.clear();
+  if (outDecodedCount) {
+    *outDecodedCount = 0;
+  }
   std::lock_guard<std::mutex> lk(mu_);
   if (!initialized_ || !transform_ || !bitstream || len == 0) {
     return false;
@@ -602,7 +706,7 @@ bool MfVideoDecoder::decodeFrame(
   }
 
   if (isAsync_) {
-    if (!pumpAsyncEvents(outFrames, true, 0)) {
+    if (!pumpAsyncEvents(outFrames, outDecodedCount, true, 0)) {
       return false;
     }
     --needInputCredits_;
@@ -611,20 +715,20 @@ bool MfVideoDecoder::decodeFrame(
       logViewer("MfVideoDecoder async ProcessInput failed: 0x%08lX", static_cast<unsigned long>(hr));
       return false;
     }
-    pumpAsyncEvents(outFrames, false, 6);
+    pumpAsyncEvents(outFrames, outDecodedCount, false, 6);
     return true;
   }
 
   HRESULT hr = transform_->ProcessInput(0, inSample.Get(), 0);
   if (hr == MF_E_NOTACCEPTING) {
-    while (drainOneOutput(outFrames)) {}
+    while (drainOneOutput(outFrames, outDecodedCount)) {}
     hr = transform_->ProcessInput(0, inSample.Get(), 0);
   }
   if (FAILED(hr)) {
     logViewer("MfVideoDecoder sync ProcessInput failed: 0x%08lX", static_cast<unsigned long>(hr));
     return false;
   }
-  while (drainOneOutput(outFrames)) {}
+  while (drainOneOutput(outFrames, outDecodedCount)) {}
   return true;
 }
 

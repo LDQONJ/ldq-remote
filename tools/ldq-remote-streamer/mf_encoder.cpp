@@ -23,6 +23,12 @@ namespace ldq {
 
 namespace {
 
+// {9C27891A-ED7A-40e1-88E8-B22727A024EE} - MF_LOW_LATENCY / CODECAPI_AVLowLatencyMode.
+// Defined explicitly because MF_LOW_LATENCY is a DEFINE_GUID symbol (not a macro, so
+// #ifdef MF_LOW_LATENCY silently compiles out on both MSVC and Zig/MinGW).
+const GUID kMfLowLatencyGuid = {
+    0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+
 std::string wide_to_utf8(const wchar_t* ws) {
   if (!ws || !ws[0]) return {};
   int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
@@ -32,14 +38,15 @@ std::string wide_to_utf8(const wchar_t* ws) {
   return s;
 }
 
-void set_variant_bool(ICodecAPI* api, const GUID& key, bool v) {
-  if (!api) return;
+HRESULT set_variant_bool(ICodecAPI* api, const GUID& key, bool v) {
+  if (!api) return E_POINTER;
   VARIANT var;
   ::VariantInit(&var);
   var.vt = VT_BOOL;
   var.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
-  api->SetValue(&key, &var);
+  HRESULT hr = api->SetValue(&key, &var);
   ::VariantClear(&var);
+  return hr;
 }
 
 HRESULT set_variant_ui4(ICodecAPI* api, const GUID& key, ULONG v) {
@@ -228,11 +235,9 @@ bool MfEncoder::activate_and_configure(IMFActivate* activate,
   ComPtr<IMFAttributes> attrs;
   xf->GetAttributes(&attrs);
 
-#ifdef MF_LOW_LATENCY
   if (attrs) {
-    attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+    attrs->SetUINT32(kMfLowLatencyGuid, TRUE);
   }
-#endif
 
   UINT32 async_val = 0;
   bool is_async = false;
@@ -368,7 +373,9 @@ void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
 
 bool MfEncoder::configure_codec_api() {
   if (!codec_api_) return false;
-  set_variant_bool(codec_api_.Get(), CODECAPI_AVLowLatencyMode, true);
+  if (FAILED(set_variant_bool(codec_api_.Get(), CODECAPI_AVLowLatencyMode, true))) {
+    set_variant_ui4(codec_api_.Get(), CODECAPI_AVLowLatencyMode, 1);
+  }
   // CBR with long on-demand GOP strictly honors mid-stream congestion caps (unlike NVENC LowDelayVBR)
   // while eliminating the 2s periodic IDR blur flash and WAN bursts.
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);

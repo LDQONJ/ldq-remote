@@ -14,9 +14,11 @@
 
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "mf_video_decoder.hpp"
+#include "nv12_sw_convert.hpp"
 #include "stream_protocol.hpp"
 
 namespace ldq_viewer::stream {
@@ -29,7 +31,7 @@ class StreamRenderer {
   StreamRenderer(const StreamRenderer&) = delete;
   StreamRenderer& operator=(const StreamRenderer&) = delete;
 
-  bool initialize(HWND hwnd, uint32_t clientW, uint32_t clientH);
+  bool initialize(HWND hwnd, uint32_t clientW, uint32_t clientH, bool forceSoftwareAdapter = false);
   void shutdown();
   void resizeSwapChain(uint32_t clientW, uint32_t clientH);
 
@@ -40,13 +42,21 @@ class StreamRenderer {
 
   ID3D11Device* device() const { return device_.Get(); }
   IMFDXGIDeviceManager* dxgiManager() const { return dxgiMgr_.Get(); }
+  bool isSoftwareAdapter() const { return isSoftwareAdapter_; }
+  const std::string& adapterName() const { return adapterName_; }
+  uint32_t backBufferWidth() const { return backBufW_; }
+  uint32_t backBufferHeight() const { return backBufH_; }
 
   AspectFitRect currentFitRect() const;
 
  private:
-  bool createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h);
+  bool createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h, bool forceSoftwareAdapter);
   bool compileShaders();
   bool createRenderTarget();
+  bool resizeSoftwareBackBufferLocked(uint32_t targetW, uint32_t targetH);
+  void restoreSwCursorPatchLocked(uint8_t* base, UINT rowPitch);
+  void applySwCursorPatchLocked(uint8_t* base, UINT rowPitch);
+  bool presentSwFrameLocked();
   bool ensureNv12Textures(uint32_t codedW, uint32_t codedH, bool needCpuStaging);
   bool uploadFrameToNv12(const DecodedVideoFrame& frame);
   bool drawSceneLocked();
@@ -55,8 +65,14 @@ class StreamRenderer {
   HWND hwnd_ = nullptr;
   HMODULE d3dCompilerDll_ = nullptr;
   bool allowTearing_ = false;
+  bool isSoftwareAdapter_ = false;
+  std::string adapterName_;
   uint32_t clientW_ = 1280;
   uint32_t clientH_ = 720;
+  uint32_t backBufW_ = 1280;
+  uint32_t backBufH_ = 720;
+  AspectFitRect lastSwFit_{};
+  bool hasLastSwFit_ = false;
 
   uint32_t nv12CodedW_ = 0;
   uint32_t nv12CodedH_ = 0;
@@ -101,6 +117,18 @@ class StreamRenderer {
 
   Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorTex_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursorSrv_;
+
+  std::vector<uint8_t> swFrameBgra_;
+  uint32_t swFrameStride_ = 0;
+  Nv12SwScaleScratch swScaleScratch_;
+  std::vector<uint8_t> nv12PadScratch_;
+  std::vector<uint8_t> cursorRgba_;
+  bool hasSwCursorPatch_ = false;
+  int swPatchX_ = 0;
+  int swPatchY_ = 0;
+  int swPatchW_ = 0;
+  int swPatchH_ = 0;
+  std::vector<uint8_t> swCursorBackup_;
 };
 
 }  // namespace ldq_viewer::stream

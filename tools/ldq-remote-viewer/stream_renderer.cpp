@@ -71,20 +71,159 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 )";
 
+constexpr uint32_t kClearPixelBgra = 0xFF08080Au;
+
+std::string wideDescToUtf8(const WCHAR* ws) {
+  if (!ws || !ws[0]) return {};
+  int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+  if (n <= 1) return {};
+  std::string out(static_cast<size_t>(n - 1), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+  return out;
+}
+
+void fillBgraRect(uint8_t* base, UINT rowPitch, int x, int y, int w, int h, uint32_t bgraPixel) {
+  if (!base || w <= 0 || h <= 0) return;
+  for (int row = 0; row < h; ++row) {
+    uint32_t* dst = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y + row) * rowPitch) + x;
+    std::fill_n(dst, static_cast<size_t>(w), bgraPixel);
+  }
+}
+
+void clearLetterboxMarginsLocked(
+    uint8_t* base,
+    UINT rowPitch,
+    uint32_t bufW,
+    uint32_t bufH,
+    const AspectFitRect& fit) {
+  const int bw = static_cast<int>(bufW);
+  const int bh = static_cast<int>(bufH);
+  if (fit.y > 0) {
+    fillBgraRect(base, rowPitch, 0, 0, bw, fit.y, kClearPixelBgra);
+  }
+  if (fit.y + fit.h < bh) {
+    fillBgraRect(base, rowPitch, 0, fit.y + fit.h, bw, bh - (fit.y + fit.h), kClearPixelBgra);
+  }
+  if (fit.x > 0) {
+    fillBgraRect(base, rowPitch, 0, fit.y, fit.x, fit.h, kClearPixelBgra);
+  }
+  if (fit.x + fit.w < bw) {
+    fillBgraRect(base, rowPitch, fit.x + fit.w, fit.y, bw - (fit.x + fit.w), fit.h, kClearPixelBgra);
+  }
+}
+
+struct CpuNv12View {
+  const uint8_t* yPlane = nullptr;
+  uint32_t yStride = 0;
+  const uint8_t* uvPlane = nullptr;
+  uint32_t uvStride = 0;
+
+  ComPtr<IMF2DBuffer> locked2d;
+  ComPtr<IMFMediaBuffer> locked1d;
+
+  ~CpuNv12View() {
+    if (locked2d) {
+      locked2d->Unlock2D();
+    } else if (locked1d) {
+      locked1d->Unlock();
+    }
+  }
+};
+
+bool lockCpuNv12Frame(
+    const DecodedVideoFrame& frame,
+    std::vector<uint8_t>& padScratch,
+    CpuNv12View& view) {
+  const uint32_t codedW = std::max<uint32_t>(2, frame.codedWidth & ~1U);
+  const uint32_t codedH = std::max<uint32_t>(2, frame.codedHeight & ~1U);
+  const size_t minRowStride = codedW;
+  const size_t totalRows = static_cast<size_t>(codedH) + codedH / 2;
+
+  if (!frame.cpuNv12.empty()) {
+    const uint32_t stride = std::max<uint32_t>(codedW, frame.cpuStride);
+    const size_t needBytes = static_cast<size_t>(stride) * totalRows;
+    if (frame.cpuNv12.size() < needBytes) {
+      return false;
+    }
+    view.yPlane = frame.cpuNv12.data();
+    view.yStride = stride;
+    view.uvPlane = frame.cpuNv12.data() + static_cast<size_t>(stride) * codedH;
+    view.uvStride = stride;
+    return true;
+  }
+
+  if (!frame.cpuBuf) {
+    return false;
+  }
+
+  ComPtr<IMF2DBuffer> buf2d;
+  if (SUCCEEDED(frame.cpuBuf.As(&buf2d)) && buf2d) {
+    BYTE* scan0 = nullptr;
+    LONG pitch = 0;
+    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch > 0 &&
+        static_cast<size_t>(pitch) >= minRowStride) {
+      view.locked2d = std::move(buf2d);
+      view.yPlane = scan0;
+      view.yStride = static_cast<uint32_t>(pitch);
+      view.uvPlane = scan0 + static_cast<size_t>(view.yStride) * codedH;
+      view.uvStride = view.yStride;
+      return true;
+    }
+    if (scan0) {
+      buf2d->Unlock2D();
+    }
+  }
+
+  BYTE* raw = nullptr;
+  DWORD curLen = 0;
+  if (FAILED(frame.cpuBuf->Lock(&raw, nullptr, &curLen)) || !raw || curLen == 0) {
+    return false;
+  }
+  const uint32_t stride = std::max<uint32_t>(
+      codedW,
+      static_cast<uint32_t>(std::max<int32_t>(1, frame.cpuDefaultStride)));
+  const size_t needBytes = static_cast<size_t>(stride) * totalRows;
+  if (curLen >= needBytes) {
+    view.locked1d = frame.cpuBuf;
+    view.yPlane = raw;
+    view.yStride = stride;
+    view.uvPlane = raw + static_cast<size_t>(stride) * codedH;
+    view.uvStride = stride;
+    return true;
+  }
+
+  padScratch.assign(raw, raw + curLen);
+  frame.cpuBuf->Unlock();
+  padScratch.resize(needBytes, 0);
+  view.yPlane = padScratch.data();
+  view.yStride = stride;
+  view.uvPlane = padScratch.data() + static_cast<size_t>(stride) * codedH;
+  view.uvStride = stride;
+  return true;
+}
+
 }  // namespace
 
 StreamRenderer::~StreamRenderer() {
   shutdown();
 }
 
-bool StreamRenderer::initialize(HWND hwnd, uint32_t clientW, uint32_t clientH) {
+bool StreamRenderer::initialize(HWND hwnd, uint32_t clientW, uint32_t clientH, bool forceSoftwareAdapter) {
   shutdown();
   std::lock_guard<std::mutex> lk(mu_);
   hwnd_ = hwnd;
   clientW_ = std::max<uint32_t>(1, clientW);
   clientH_ = std::max<uint32_t>(1, clientH);
-  if (!createDeviceAndSwapChain(hwnd_, clientW_, clientH_)) {
+  backBufW_ = clientW_;
+  backBufH_ = clientH_;
+  if (!createDeviceAndSwapChain(hwnd_, clientW_, clientH_, forceSoftwareAdapter)) {
     return false;
+  }
+  if (isSoftwareAdapter_) {
+    if (!resizeSoftwareBackBufferLocked(clientW_, clientH_)) {
+      return false;
+    }
+    return presentSwFrameLocked();
   }
   if (!compileShaders()) {
     return false;
@@ -100,6 +239,16 @@ void StreamRenderer::shutdown() {
   std::lock_guard<std::mutex> lk(mu_);
   hasFrame_ = false;
   hasCursorShape_ = false;
+  hasLastSwFit_ = false;
+  hasSwCursorPatch_ = false;
+  isSoftwareAdapter_ = false;
+  adapterName_.clear();
+  cursorRgba_.clear();
+  swCursorBackup_.clear();
+  nv12PadScratch_.clear();
+  swScaleScratch_ = {};
+  swFrameBgra_.clear();
+  swFrameStride_ = 0;
   cursorSrv_.Reset();
   cursorTex_.Reset();
   srvY_.Reset();
@@ -123,7 +272,7 @@ void StreamRenderer::shutdown() {
   }
 }
 
-bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h) {
+bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h, bool forceSoftwareAdapter) {
   const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
   const D3D_FEATURE_LEVEL levels[] = {
       D3D_FEATURE_LEVEL_11_1,
@@ -132,31 +281,36 @@ bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h)
       D3D_FEATURE_LEVEL_10_0,
   };
   D3D_FEATURE_LEVEL actualLevel = D3D_FEATURE_LEVEL_11_0;
-  HRESULT hr = ::D3D11CreateDevice(
-      nullptr,
-      D3D_DRIVER_TYPE_HARDWARE,
-      nullptr,
-      flags,
-      levels,
-      sizeof(levels) / sizeof(levels[0]),
-      D3D11_SDK_VERSION,
-      &device_,
-      &actualLevel,
-      &ctx_);
-  if (FAILED(hr) || !device_) {
+  HRESULT hr = E_FAIL;
+  bool usedWarpDriver = false;
+  if (!forceSoftwareAdapter) {
     hr = ::D3D11CreateDevice(
         nullptr,
         D3D_DRIVER_TYPE_HARDWARE,
         nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        flags,
         levels,
         sizeof(levels) / sizeof(levels[0]),
         D3D11_SDK_VERSION,
         &device_,
         &actualLevel,
         &ctx_);
+    if (FAILED(hr) || !device_) {
+      hr = ::D3D11CreateDevice(
+          nullptr,
+          D3D_DRIVER_TYPE_HARDWARE,
+          nullptr,
+          D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+          levels,
+          sizeof(levels) / sizeof(levels[0]),
+          D3D11_SDK_VERSION,
+          &device_,
+          &actualLevel,
+          &ctx_);
+    }
   }
-  if (FAILED(hr) || !device_) {
+  if (forceSoftwareAdapter || FAILED(hr) || !device_) {
+    usedWarpDriver = true;
     hr = ::D3D11CreateDevice(
         nullptr,
         D3D_DRIVER_TYPE_WARP,
@@ -174,15 +328,6 @@ bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h)
     return false;
   }
 
-  ComPtr<ID3D10Multithread> mt;
-  if (SUCCEEDED(device_.As(&mt)) && mt) {
-    mt->SetMultithreadProtected(TRUE);
-  }
-
-  if (SUCCEEDED(::MFCreateDXGIDeviceManager(&resetToken_, &dxgiMgr_)) && dxgiMgr_) {
-    dxgiMgr_->ResetDevice(device_.Get(), resetToken_);
-  }
-
   ComPtr<IDXGIDevice> dxgiDev;
   ComPtr<IDXGIAdapter> adapter;
   ComPtr<IDXGIFactory2> factory2;
@@ -191,6 +336,32 @@ bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h)
       FAILED(adapter->GetParent(IID_PPV_ARGS(&factory2))) || !factory2) {
     logViewer("StreamRenderer: failed to obtain IDXGIFactory2");
     return false;
+  }
+
+  ComPtr<IDXGIAdapter1> adapter1;
+  DXGI_ADAPTER_DESC1 adesc{};
+  if (SUCCEEDED(adapter.As(&adapter1)) && adapter1 && SUCCEEDED(adapter1->GetDesc1(&adesc))) {
+    adapterName_ = wideDescToUtf8(adesc.Description);
+    const bool flagSoftware = (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+    const bool msBasicRender = (adesc.VendorId == 0x1414 && adesc.DeviceId == 0x008C);
+    isSoftwareAdapter_ = forceSoftwareAdapter || usedWarpDriver || flagSoftware || msBasicRender;
+    logViewer("StreamRenderer: adapter=\"%s\" vendor=0x%04X device=0x%04X software=%d",
+              adapterName_.c_str(), adesc.VendorId, adesc.DeviceId, isSoftwareAdapter_ ? 1 : 0);
+  } else {
+    adapterName_ = usedWarpDriver ? "Microsoft Basic Render Driver" : "Unknown";
+    isSoftwareAdapter_ = forceSoftwareAdapter || usedWarpDriver;
+    logViewer("StreamRenderer: adapter=\"%s\" software=%d", adapterName_.c_str(), isSoftwareAdapter_ ? 1 : 0);
+  }
+
+  if (!isSoftwareAdapter_) {
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(device_.As(&mt)) && mt) {
+      mt->SetMultithreadProtected(TRUE);
+    }
+
+    if (SUCCEEDED(::MFCreateDXGIDeviceManager(&resetToken_, &dxgiMgr_)) && dxgiMgr_) {
+      dxgiMgr_->ResetDevice(device_.Get(), resetToken_);
+    }
   }
 
   // Keep windowed flip-model swapchain synchronized with DWM composition to avoid resize tearing/flash.
@@ -296,11 +467,150 @@ bool StreamRenderer::createRenderTarget() {
   return SUCCEEDED(device_->CreateRenderTargetView(back.Get(), nullptr, &rtv_));
 }
 
+bool StreamRenderer::resizeSoftwareBackBufferLocked(uint32_t targetW, uint32_t targetH) {
+  if (!device_ || !ctx_ || !swapChain_) return false;
+  const uint32_t tw = std::max<uint32_t>(1, targetW);
+  const uint32_t th = std::max<uint32_t>(1, targetH);
+  if (!swFrameBgra_.empty() && backBufW_ == tw && backBufH_ == th) {
+    return true;
+  }
+
+  hasSwCursorPatch_ = false;
+  hasLastSwFit_ = false;
+
+  if (backBufW_ != tw || backBufH_ != th) {
+    rtv_.Reset();
+    HRESULT rhr = swapChain_->ResizeBuffers(0, tw, th, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(rhr)) {
+      logViewer("StreamRenderer: software ResizeBuffers(%ux%u) failed: 0x%08lX",
+                tw, th, static_cast<unsigned long>(rhr));
+      return false;
+    }
+    backBufW_ = tw;
+    backBufH_ = th;
+  }
+
+  swFrameStride_ = tw * 4U;
+  swFrameBgra_.resize(static_cast<size_t>(swFrameStride_) * th);
+  fillBgraRect(swFrameBgra_.data(), swFrameStride_, 0, 0,
+               static_cast<int>(tw), static_cast<int>(th), kClearPixelBgra);
+  return true;
+}
+
+void StreamRenderer::restoreSwCursorPatchLocked(uint8_t* base, UINT rowPitch) {
+  if (!hasSwCursorPatch_ || !base || swPatchW_ <= 0 || swPatchH_ <= 0) {
+    hasSwCursorPatch_ = false;
+    return;
+  }
+  if (swPatchX_ >= 0 && swPatchY_ >= 0 &&
+      swPatchX_ + swPatchW_ <= static_cast<int>(backBufW_) &&
+      swPatchY_ + swPatchH_ <= static_cast<int>(backBufH_)) {
+    const size_t rowBytes = static_cast<size_t>(swPatchW_) * 4;
+    for (int r = 0; r < swPatchH_; ++r) {
+      std::memcpy(
+          base + static_cast<size_t>(swPatchY_ + r) * rowPitch + static_cast<size_t>(swPatchX_) * 4,
+          swCursorBackup_.data() + static_cast<size_t>(r) * rowBytes,
+          rowBytes);
+    }
+  }
+  hasSwCursorPatch_ = false;
+}
+
+void StreamRenderer::applySwCursorPatchLocked(uint8_t* base, UINT rowPitch) {
+  hasSwCursorPatch_ = false;
+  if (!base || !cursorVisible_ || !hasCursorShape_ || cursorRgba_.empty() ||
+      cursorW_ == 0 || cursorH_ == 0 || backBufW_ == 0 || backBufH_ == 0) {
+    return;
+  }
+
+  const AspectFitRect fit = computeAspectFitRect(
+      static_cast<int>(backBufW_), static_cast<int>(backBufH_),
+      static_cast<int>(streamW_), static_cast<int>(streamH_));
+  const float sx = static_cast<float>(fit.w) / static_cast<float>(std::max<uint32_t>(1, streamW_));
+  const float sy = static_cast<float>(fit.h) / static_cast<float>(std::max<uint32_t>(1, streamH_));
+  const float bmpScaleX = static_cast<float>(fit.w) / static_cast<float>(std::max<uint32_t>(1, captureW_));
+  const float bmpScaleY = static_cast<float>(fit.h) / static_cast<float>(std::max<uint32_t>(1, captureH_));
+
+  const float drawX = static_cast<float>(fit.x) + static_cast<float>(cursorX_) * sx;
+  const float drawY = static_cast<float>(fit.y) + static_cast<float>(cursorY_) * sy;
+  const int left = static_cast<int>(std::lround(drawX - static_cast<float>(cursorHotX_) * bmpScaleX));
+  const int top = static_cast<int>(std::lround(drawY - static_cast<float>(cursorHotY_) * bmpScaleY));
+  const int drawW = std::max<int>(1, static_cast<int>(std::lround(static_cast<float>(cursorW_) * bmpScaleX)));
+  const int drawH = std::max<int>(1, static_cast<int>(std::lround(static_cast<float>(cursorH_) * bmpScaleY)));
+
+  const int x0 = std::max<int>(0, left);
+  const int y0 = std::max<int>(0, top);
+  const int x1 = std::min<int>(static_cast<int>(backBufW_), left + drawW);
+  const int y1 = std::min<int>(static_cast<int>(backBufH_), top + drawH);
+  if (x0 >= x1 || y0 >= y1) return;
+
+  swPatchX_ = x0;
+  swPatchY_ = y0;
+  swPatchW_ = x1 - x0;
+  swPatchH_ = y1 - y0;
+  const size_t rowBytes = static_cast<size_t>(swPatchW_) * 4;
+  swCursorBackup_.resize(static_cast<size_t>(swPatchH_) * rowBytes);
+
+  for (int y = y0; y < y1; ++y) {
+    uint8_t* dstRow = base + static_cast<size_t>(y) * rowPitch + static_cast<size_t>(x0) * 4;
+    std::memcpy(swCursorBackup_.data() + static_cast<size_t>(y - y0) * rowBytes, dstRow, rowBytes);
+
+    int cy = static_cast<int>((static_cast<int64_t>(y - top) * cursorH_) / drawH);
+    cy = std::clamp(cy, 0, static_cast<int>(cursorH_) - 1);
+    for (int x = x0; x < x1; ++x) {
+      int cx = static_cast<int>((static_cast<int64_t>(x - left) * cursorW_) / drawW);
+      cx = std::clamp(cx, 0, static_cast<int>(cursorW_) - 1);
+      const size_t srcIdx = (static_cast<size_t>(cy) * cursorW_ + static_cast<size_t>(cx)) * 4;
+      const uint32_t r = cursorRgba_[srcIdx + 0];
+      const uint32_t g = cursorRgba_[srcIdx + 1];
+      const uint32_t b = cursorRgba_[srcIdx + 2];
+      const uint32_t a = cursorRgba_[srcIdx + 3];
+      if (a == 0) continue;
+      uint8_t* p = dstRow + static_cast<size_t>(x - x0) * 4;
+      if (a == 255) {
+        p[0] = static_cast<uint8_t>(b);
+        p[1] = static_cast<uint8_t>(g);
+        p[2] = static_cast<uint8_t>(r);
+        p[3] = 255;
+      } else {
+        const uint32_t invA = 255U - a;
+        p[0] = static_cast<uint8_t>((b * a + static_cast<uint32_t>(p[0]) * invA + 127U) / 255U);
+        p[1] = static_cast<uint8_t>((g * a + static_cast<uint32_t>(p[1]) * invA + 127U) / 255U);
+        p[2] = static_cast<uint8_t>((r * a + static_cast<uint32_t>(p[2]) * invA + 127U) / 255U);
+        p[3] = 255;
+      }
+    }
+  }
+  hasSwCursorPatch_ = true;
+}
+
+bool StreamRenderer::presentSwFrameLocked() {
+  if (!swapChain_ || !ctx_ || swFrameBgra_.empty() || swFrameStride_ == 0) return false;
+  ComPtr<ID3D11Texture2D> backBuf;
+  if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuf))) || !backBuf) {
+    return false;
+  }
+  ctx_->UpdateSubresource(backBuf.Get(), 0, nullptr, swFrameBgra_.data(), swFrameStride_, 0);
+  HRESULT hr = swapChain_->Present(0, 0);
+  return SUCCEEDED(hr);
+}
+
 void StreamRenderer::resizeSwapChain(uint32_t clientW, uint32_t clientH) {
   std::lock_guard<std::mutex> lk(mu_);
   clientW_ = std::max<uint32_t>(1, clientW);
   clientH_ = std::max<uint32_t>(1, clientH);
   if (!swapChain_) return;
+  if (isSoftwareAdapter_) {
+    uint32_t targetW = clientW_;
+    uint32_t targetH = clientH_;
+    if (hasFrame_) {
+      computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH);
+    }
+    if (resizeSoftwareBackBufferLocked(targetW, targetH)) {
+      presentSwFrameLocked();
+    }
+    return;
+  }
   if (ctx_) {
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
   }
@@ -310,6 +620,8 @@ void StreamRenderer::resizeSwapChain(uint32_t clientW, uint32_t clientH) {
   if (FAILED(hr)) {
     swapChain_->ResizeBuffers(0, clientW_, clientH_, DXGI_FORMAT_UNKNOWN, 0);
   }
+  backBufW_ = clientW_;
+  backBufH_ = clientH_;
   createRenderTarget();
   drawSceneLocked();
 }
@@ -387,7 +699,8 @@ bool StreamRenderer::uploadFrameToNv12(const DecodedVideoFrame& frame) {
     return true;
   }
 
-  if (!frame.cpuNv12.empty()) {
+  CpuNv12View nv12;
+  if (lockCpuNv12Frame(frame, nv12PadScratch_, nv12)) {
     uint32_t cw = std::max<uint32_t>(2, frame.codedWidth & ~1U);
     uint32_t ch = std::max<uint32_t>(2, frame.codedHeight & ~1U);
     if (!ensureNv12Textures(cw, ch, true)) return false;
@@ -397,13 +710,15 @@ bool StreamRenderer::uploadFrameToNv12(const DecodedVideoFrame& frame) {
       return false;
     }
     const size_t uvRows = ch / 2;
-    const size_t srcRows = ch + uvRows;
-    const size_t copyBytes = std::min<size_t>(cw, frame.cpuStride);
+    const size_t copyYBytes = std::min<size_t>(cw, nv12.yStride);
+    const size_t copyUvBytes = std::min<size_t>(cw, nv12.uvStride);
     uint8_t* dstBase = static_cast<uint8_t*>(mapped.pData);
-    for (size_t r = 0; r < srcRows; ++r) {
-      size_t srcOff = r * frame.cpuStride;
-      if (srcOff + copyBytes > frame.cpuNv12.size()) break;
-      std::memcpy(dstBase + r * mapped.RowPitch, frame.cpuNv12.data() + srcOff, copyBytes);
+    for (size_t r = 0; r < ch; ++r) {
+      std::memcpy(dstBase + r * mapped.RowPitch, nv12.yPlane + r * nv12.yStride, copyYBytes);
+    }
+    for (size_t r = 0; r < uvRows; ++r) {
+      std::memcpy(dstBase + (static_cast<size_t>(ch) + r) * mapped.RowPitch,
+                  nv12.uvPlane + r * nv12.uvStride, copyUvBytes);
     }
     ctx_->Unmap(nv12CpuStaging_.Get(), 0);
     ctx_->CopyResource(nv12SrvTex_.Get(), nv12CpuStaging_.Get());
@@ -420,10 +735,18 @@ void StreamRenderer::updateCursorShape(const uint8_t* rgba, uint32_t w, uint32_t
   std::lock_guard<std::mutex> lk(mu_);
   if (!device_ || !rgba || w == 0 || h == 0) {
     hasCursorShape_ = false;
+    cursorRgba_.clear();
     cursorSrv_.Reset();
     cursorTex_.Reset();
     cursorW_ = 0;
     cursorH_ = 0;
+    return;
+  }
+  if (isSoftwareAdapter_) {
+    cursorW_ = w;
+    cursorH_ = h;
+    cursorRgba_.assign(rgba, rgba + static_cast<size_t>(w) * h * 4);
+    hasCursorShape_ = true;
     return;
   }
   if (!cursorTex_ || cursorW_ != w || cursorH_ != h) {
@@ -486,7 +809,7 @@ bool StreamRenderer::presentFrame(
     uint32_t captureW,
     uint32_t captureH) {
   std::lock_guard<std::mutex> lk(mu_);
-  if (!device_ || !ctx_ || !swapChain_ || !rtv_) return false;
+  if (!device_ || !ctx_ || !swapChain_) return false;
   if (streamW > 0 && streamH > 0) {
     streamW_ = streamW;
     streamH_ = streamH;
@@ -495,6 +818,65 @@ bool StreamRenderer::presentFrame(
     captureW_ = captureW;
     captureH_ = captureH;
   }
+
+  if (isSoftwareAdapter_) {
+    cropX_ = frame.cropX;
+    cropY_ = frame.cropY;
+    visibleW_ = std::max<uint32_t>(1, frame.visibleWidth > 0 ? frame.visibleWidth : frame.codedWidth);
+    visibleH_ = std::max<uint32_t>(1, frame.visibleHeight > 0 ? frame.visibleHeight : frame.codedHeight);
+
+    uint32_t targetW = clientW_;
+    uint32_t targetH = clientH_;
+    computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH);
+    if (swFrameBgra_.empty() || backBufW_ != targetW || backBufH_ != targetH) {
+      if (!resizeSoftwareBackBufferLocked(targetW, targetH)) return false;
+    }
+
+    CpuNv12View nv12;
+    if (!lockCpuNv12Frame(frame, nv12PadScratch_, nv12)) {
+      return false;
+    }
+
+    uint8_t* dstBase = swFrameBgra_.data();
+    restoreSwCursorPatchLocked(dstBase, swFrameStride_);
+
+    AspectFitRect fit = computeAspectFitRect(
+        static_cast<int>(backBufW_), static_cast<int>(backBufH_),
+        static_cast<int>(streamW_), static_cast<int>(streamH_));
+    fit.x = std::clamp(fit.x, 0, static_cast<int>(backBufW_) - 1);
+    fit.y = std::clamp(fit.y, 0, static_cast<int>(backBufH_) - 1);
+    fit.w = std::clamp(fit.w, 1, static_cast<int>(backBufW_) - fit.x);
+    fit.h = std::clamp(fit.h, 1, static_cast<int>(backBufH_) - fit.y);
+
+    if (!hasLastSwFit_ || lastSwFit_.x != fit.x || lastSwFit_.y != fit.y ||
+        lastSwFit_.w != fit.w || lastSwFit_.h != fit.h) {
+      clearLetterboxMarginsLocked(dstBase, swFrameStride_, backBufW_, backBufH_, fit);
+      lastSwFit_ = fit;
+      hasLastSwFit_ = true;
+    }
+
+    uint8_t* videoDst = dstBase + static_cast<size_t>(fit.y) * swFrameStride_ + static_cast<size_t>(fit.x) * 4;
+    convertNv12ToBgra(
+        nv12.yPlane,
+        nv12.yStride,
+        nv12.uvPlane,
+        nv12.uvStride,
+        cropX_,
+        cropY_,
+        visibleW_,
+        visibleH_,
+        videoDst,
+        swFrameStride_,
+        static_cast<uint32_t>(fit.w),
+        static_cast<uint32_t>(fit.h),
+        &swScaleScratch_);
+
+    applySwCursorPatchLocked(dstBase, swFrameStride_);
+    hasFrame_ = true;
+    return presentSwFrameLocked();
+  }
+
+  if (!rtv_) return false;
   if (!uploadFrameToNv12(frame)) return false;
   hasFrame_ = true;
   return drawSceneLocked();
@@ -502,7 +884,17 @@ bool StreamRenderer::presentFrame(
 
 bool StreamRenderer::presentCursorOrRepaint() {
   std::lock_guard<std::mutex> lk(mu_);
-  if (!device_ || !ctx_ || !swapChain_ || !rtv_) return false;
+  if (!device_ || !ctx_ || !swapChain_) return false;
+  if (isSoftwareAdapter_) {
+    if (swFrameBgra_.empty() && !resizeSoftwareBackBufferLocked(backBufW_, backBufH_)) {
+      return false;
+    }
+    uint8_t* dstBase = swFrameBgra_.data();
+    restoreSwCursorPatchLocked(dstBase, swFrameStride_);
+    applySwCursorPatchLocked(dstBase, swFrameStride_);
+    return presentSwFrameLocked();
+  }
+  if (!rtv_) return false;
   return drawSceneLocked();
 }
 

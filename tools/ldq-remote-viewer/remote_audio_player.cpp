@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -382,6 +383,8 @@ void RemoteAudioPlayer::playbackLoop() {
   MfAacDecoder aacDec;
   std::vector<uint8_t> pcmTemp;
   bool sinkReady = false;
+  bool hasTriedSinkInit = false;
+  std::chrono::steady_clock::time_point lastSinkInitAttempt{};
 
   for (;;) {
     AudioFramePacket frame;
@@ -405,6 +408,8 @@ void RemoteAudioPlayer::playbackLoop() {
       curInfo = nextInfo;
       sink.close();
       aacDec.reset();
+      hasTriedSinkInit = true;
+      lastSinkInitAttempt = std::chrono::steady_clock::now();
       sinkReady = sink.init(curInfo.sampleRate, curInfo.channels);
       if (sinkReady && curInfo.codec == AUDIO_CODEC_AAC) {
         if (!aacDec.init(curInfo.sampleRate, curInfo.channels, curInfo.codecConfig)) {
@@ -415,6 +420,12 @@ void RemoteAudioPlayer::playbackLoop() {
     }
 
     if (!sinkReady) {
+      const auto now = std::chrono::steady_clock::now();
+      if (hasTriedSinkInit && (now - lastSinkInitAttempt) < std::chrono::milliseconds(2000)) {
+        continue;
+      }
+      hasTriedSinkInit = true;
+      lastSinkInitAttempt = now;
       sinkReady = sink.init(curInfo.sampleRate, curInfo.channels);
       if (!sinkReady) continue;
     }

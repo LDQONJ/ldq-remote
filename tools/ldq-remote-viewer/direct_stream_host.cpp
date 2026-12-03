@@ -137,8 +137,13 @@ bool DirectStreamHost::createAndConnect(
     return false;
   }
 
-  hevcSupported_ = stream::MfVideoDecoder::isHevcSupported();
-  logViewer("DirectStreamHost: hevcSupported=%d preferHevc=%d", hevcSupported_ ? 1 : 0, cfg_.preferHevc ? 1 : 0);
+  hevcSupported_ = stream::MfVideoDecoder::isHevcHardwareSupported(
+      renderer_.device(), renderer_.dxgiManager(), renderer_.isSoftwareAdapter());
+  logViewer("DirectStreamHost: adapter=\"%s\" software=%d hevcHwSupported=%d preferHevc=%d",
+            renderer_.adapterName().c_str(),
+            renderer_.isSoftwareAdapter() ? 1 : 0,
+            hevcSupported_ ? 1 : 0,
+            cfg_.preferHevc ? 1 : 0);
 
   if (hwnd_ && !clipboardRegistered_) {
     clipboardRegistered_ = (::AddClipboardFormatListener(hwnd_) == TRUE);
@@ -438,6 +443,8 @@ void DirectStreamHost::recvThreadLoop() {
   bool everGotVideoInfo = false;
   bool hostUpdatingSeen = false;
   bool sessionEndedSeen = false;
+  int64_t lastPresentMs = 0;
+  int skippedPresentStreak = 0;
   const int64_t handshakeStartMs = steadyMsNow();
 
   while (!stopRequested_.load() && !sessionEndedSeen && s != INVALID_SOCKET) {
@@ -502,6 +509,11 @@ void DirectStreamHost::recvThreadLoop() {
             fallbackToH264();
             break;
           }
+        } else if (info.isHevc && renderer_.isSoftwareAdapter() && !decoder_.usesD3D11() && !h264FallbackAttempted_) {
+          logViewer("DirectStreamHost: software adapter with CPU HEVC decoder detected, switching to H.264");
+          decoder_.shutdown();
+          fallbackToH264();
+          break;
         }
 
         if (callbacks_.onConnected) {
@@ -525,12 +537,21 @@ void DirectStreamHost::recvThreadLoop() {
       case stream::MSG_VIDEO_FRAME: {
         stream::VideoFrameView vf{};
         if (!stream::parseVideoFrame(body.data(), body.size(), vf)) break;
+        if (h264FallbackAttempted_ && vf.isHevc) {
+          break;
+        }
         if (!decoder_.isInitialized()) {
           if (!decoder_.init(renderer_.device(), renderer_.dxgiManager(),
                              streamW_.load(), streamH_.load(), vf.isHevc)) {
             if (vf.isHevc && !h264FallbackAttempted_) {
               fallbackToH264();
             }
+            break;
+          }
+          if (vf.isHevc && renderer_.isSoftwareAdapter() && !decoder_.usesD3D11() && !h264FallbackAttempted_) {
+            logViewer("DirectStreamHost: software adapter with CPU HEVC stream detected, switching to H.264");
+            decoder_.shutdown();
+            fallbackToH264();
             break;
           }
         }
@@ -560,7 +581,10 @@ void DirectStreamHost::recvThreadLoop() {
           hasLastFedSeq_ = true;
           lastFedSeq_ = vf.seq;
         }
-        if (!decoder_.decodeFrame(vf.bitstream, vf.bitstreamLen, vf.ptsUs, vf.isIdr, decodedBatch)) {
+        const auto decT0 = std::chrono::steady_clock::now();
+        size_t decodedThisPkt = 0;
+        if (!decoder_.decodeFrame(vf.bitstream, vf.bitstreamLen, vf.ptsUs, vf.isIdr, decodedBatch, &decodedThisPkt)) {
+          decodedBatch.clear();
           if (vf.isHevc && !h264FallbackAttempted_) {
             fallbackToH264();
             break;
@@ -570,16 +594,45 @@ void DirectStreamHost::recvThreadLoop() {
           enqueuePacket(stream::MSG_REQUEST_IDR, {});
           break;
         }
+        const double decMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decT0).count();
         if (!decodedBatch.empty()) {
-          const uint64_t totalDec = decodedFrames_.fetch_add(decodedBatch.size(), std::memory_order_relaxed) + decodedBatch.size();
-          const auto& latest = decodedBatch.back();
-          bool rendered = renderer_.presentFrame(latest, streamW_.load(), streamH_.load(), captureW_.load(), captureH_.load());
-          if (totalDec <= 3) {
-            logViewer("DirectStreamHost: decoded frame #%llu (%ux%u gpu=%d) present=%d",
-                      static_cast<unsigned long long>(totalDec),
-                      latest.visibleWidth, latest.visibleHeight,
-                      latest.gpuTex ? 1 : 0, rendered ? 1 : 0);
+          const size_t addFrames = (decodedThisPkt > 0) ? decodedThisPkt : decodedBatch.size();
+          const uint64_t totalDec = decodedFrames_.fetch_add(addFrames, std::memory_order_relaxed) + addFrames;
+          const bool iconic = (hwnd_ && ::IsIconic(hwnd_));
+          u_long queuedBytes = 0;
+          if (!iconic) {
+            ::ioctlsocket(s, FIONREAD, &queuedBytes);
           }
+          const int64_t nowMs = steadyMsNow();
+          const bool skipStalePresent =
+              iconic ||
+              (queuedBytes >= 4096 && skippedPresentStreak < 2 &&
+               lastPresentMs > 0 && (nowMs - lastPresentMs) < 35);
+          if (skipStalePresent) {
+            if (!iconic) {
+              ++skippedPresentStreak;
+            }
+          } else {
+            skippedPresentStreak = 0;
+            const auto& latest = decodedBatch.back();
+            const auto presT0 = std::chrono::steady_clock::now();
+            bool rendered = renderer_.presentFrame(latest, streamW_.load(), streamH_.load(), captureW_.load(), captureH_.load());
+            const double presentMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - presT0).count();
+            lastPresentMs = steadyMsNow();
+            if (totalDec <= 5) {
+              logViewer("DirectStreamHost: decoded frame #%llu (%ux%u batch=%zu gpu=%d sw=%d) decMs=%.2f presentMs=%.2f present=%d",
+                        static_cast<unsigned long long>(totalDec),
+                        latest.visibleWidth, latest.visibleHeight,
+                        decodedBatch.size(),
+                        latest.gpuTex ? 1 : 0,
+                        renderer_.isSoftwareAdapter() ? 1 : 0,
+                        decMs, presentMs,
+                        rendered ? 1 : 0);
+            }
+          }
+          decodedBatch.clear();
         }
         break;
       }
