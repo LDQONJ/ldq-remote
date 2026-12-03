@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -138,11 +140,13 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,10 +186,12 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   }
   var wallpapers by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
   var wallpaperErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-  var activeProbeCount by remember { mutableIntStateOf(0) }
-  val probingHosts = activeProbeCount > 0
+  val probeTracker = remember { HomeProbeRefreshTracker() }
+  var probingHosts by remember { mutableStateOf(false) }
   var probingProfileCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
   var manualRefreshing by remember { mutableStateOf(false) }
+  val pullRefreshState = rememberPullToRefreshState()
+  val deviceListState = rememberLazyListState()
   val wallpaperAttemptAt = remember { ConcurrentHashMap<String, Long>() }
   val wallpaperAttemptHash = remember { ConcurrentHashMap<String, String>() }
   val wallpaperSem = remember { Semaphore(2) }
@@ -243,6 +249,22 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     }
   }
 
+  fun syncProbeUiFlags() {
+    probingHosts = probeTracker.isProbing
+    manualRefreshing = probeTracker.isUserPullRefreshing
+  }
+
+  LaunchedEffect(manualRefreshing) {
+    if (manualRefreshing) {
+      delay(8_000L)
+      if (probeTracker.isUserPullRefreshing) {
+        probeTracker.resetUserPulls()
+        syncProbeUiFlags()
+        pullRefreshState.animateToHidden()
+      }
+    }
+  }
+
   fun triggerProbeAndWallpaperSync(
     targetProfiles: List<ConnectionProfile>,
     forceImmediate: Boolean = false,
@@ -251,32 +273,39 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     if (targetProfiles.isEmpty()) {
       hostStatuses = emptyMap()
       coroutineScope.launch(Dispatchers.IO) { repository.saveCachedHostStatuses(emptyMap()) }
-      if (userPullRefresh) manualRefreshing = false
+      if (userPullRefresh) {
+        probeTracker.resetUserPulls()
+        syncProbeUiFlags()
+      }
       return
     }
     if (probingHosts && !forceImmediate && !userPullRefresh) return
     val targetIds = targetProfiles.map { it.id }.distinct()
+    val probeToken = probeTracker.begin(userPullRefresh)
+    syncProbeUiFlags()
+    probingProfileCounts = buildMap {
+      putAll(probingProfileCounts)
+      targetIds.forEach { id -> put(id, (this[id] ?: 0) + 1) }
+    }
     coroutineScope.launch {
-      if (userPullRefresh) manualRefreshing = true
-      activeProbeCount += 1
-      probingProfileCounts = buildMap {
-        putAll(probingProfileCounts)
-        targetIds.forEach { id -> put(id, (this[id] ?: 0) + 1) }
-      }
       val snapshotMap = try {
-        withContext(Dispatchers.IO) {
-          TunnelClientManager().probeHosts(targetProfiles, tunnelIdentityDir).getOrElse { emptyMap() }
-        }
-      } finally {
-        probingProfileCounts = buildMap {
-          putAll(probingProfileCounts)
-          targetIds.forEach { id ->
-            val next = (this[id] ?: 1) - 1
-            if (next <= 0) remove(id) else put(id, next)
+        withTimeoutOrNull(5_000L) {
+          withContext(Dispatchers.IO) {
+            TunnelClientManager().probeHosts(targetProfiles, tunnelIdentityDir).getOrElse { emptyMap() }
           }
+        }.orEmpty()
+      } finally {
+        withContext(NonCancellable) {
+          probingProfileCounts = buildMap {
+            putAll(probingProfileCounts)
+            targetIds.forEach { id ->
+              val next = (this[id] ?: 1) - 1
+              if (next <= 0) remove(id) else put(id, next)
+            }
+          }
+          probeTracker.finish(probeToken)
+          syncProbeUiFlags()
         }
-        activeProbeCount = (activeProbeCount - 1).coerceAtLeast(0)
-        if (userPullRefresh && activeProbeCount == 0) manualRefreshing = false
       }
       if (snapshotMap.isNotEmpty()) {
         val validIds = profiles.map { it.id }.toSet()
@@ -763,17 +792,29 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         )
       }
 
+      val performPullRefresh = {
+        val reloaded = repository.loadProfiles()
+        profiles = reloaded
+        coroutineScope.launch { reloadCachedWallpapers(reloaded) }
+        triggerProbeAndWallpaperSync(reloaded, forceImmediate = true, userPullRefresh = true)
+      }
+
       PullToRefreshBox(
+        state = pullRefreshState,
         isRefreshing = manualRefreshing,
-        onRefresh = {
-          val reloaded = repository.loadProfiles()
-          profiles = reloaded
-          coroutineScope.launch { reloadCachedWallpapers(reloaded) }
-          triggerProbeAndWallpaperSync(reloaded, forceImmediate = true, userPullRefresh = true)
-        },
+        onRefresh = performPullRefresh,
         modifier = Modifier
           .weight(1f)
-          .fillMaxWidth(),
+          .fillMaxWidth()
+          .mousePullToRefresh(
+            pullRefreshState = pullRefreshState,
+            isAtTop = {
+              deviceListState.firstVisibleItemIndex == 0 &&
+                deviceListState.firstVisibleItemScrollOffset == 0
+            },
+            isRefreshing = { manualRefreshing },
+            onRefresh = performPullRefresh,
+          ),
       ) {
         val onlineOrPending = profiles.filter { p ->
           val live = hasActiveSession && activeSessionProfile?.id == p.id
@@ -792,6 +833,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         }
 
         LazyColumn(
+          state = deviceListState,
           modifier = Modifier.fillMaxSize(),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
