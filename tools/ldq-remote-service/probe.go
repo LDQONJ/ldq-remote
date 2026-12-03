@@ -38,6 +38,7 @@ type HostProbeResult struct {
 	HostLastSeenMs    int64                  `json:"hostLastSeenMs,omitempty"`
 	HostName          string                 `json:"hostName,omitempty"`
 	WallpaperHash     string                 `json:"wallpaperHash,omitempty"`
+	HostOS            string                 `json:"hostOs,omitempty"`
 	ActiveControllers []RemoteControllerInfo `json:"activeControllers,omitempty"`
 	PeerFP            string                 `json:"peerFingerprint,omitempty"`
 	ServerAddrs       []string               `json:"serverAddrs,omitempty"`
@@ -163,6 +164,9 @@ func ProbeRemoteHosts(parentCtx context.Context, targets []HostProbeTarget) []Ho
 		if tr.Online {
 			if tr.WallpaperHash != "" {
 				results[idx].WallpaperHash = tr.WallpaperHash
+			}
+			if tr.HostOS != "" {
+				results[idx].HostOS = tr.HostOS
 			}
 			if tr.HostName != "" {
 				results[idx].HostName = tr.HostName
@@ -307,6 +311,7 @@ func probeTunnelTargets(
 		hostLastSeenMs    int64
 		hostName          string
 		wallpaperHash     string
+		hostOS            string
 		ctrlStatusSeen    bool
 		ctrlStatusGen     uint64
 		activeControllers []RemoteControllerInfo
@@ -516,6 +521,7 @@ func probeTunnelTargets(
 			r.HostLastSeenMs = qm.hostLastSeenMs
 			r.HostName = qm.hostName
 			r.WallpaperHash = qm.wallpaperHash
+			r.HostOS = qm.hostOS
 			if len(qm.activeControllers) > 0 {
 				r.ActiveControllers = append([]RemoteControllerInfo(nil), qm.activeControllers...)
 			}
@@ -684,6 +690,9 @@ func probeTunnelTargets(
 			if pkt.WallpaperHash != "" {
 				qm.wallpaperHash = pkt.WallpaperHash
 			}
+			if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
+				qm.hostOS = hos
+			}
 			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
 				if gen, ctrls, decOk := OpenHostControlStatus(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
 					qm.ctrlStatusSeen = true
@@ -839,6 +848,9 @@ func probeTunnelTargets(
 		}
 		if pkt.WallpaperHash != "" {
 			qm.wallpaperHash = pkt.WallpaperHash
+		}
+		if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
+			qm.hostOS = hos
 		}
 		normPeer := NormalizeFingerprint(pkt.PeerFP)
 		if normPeer != "" {

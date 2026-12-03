@@ -561,8 +561,16 @@ fun profileSaveBlockerMessage(
   return null
 }
 
+fun normalizeHostOs(raw: String?): String =
+  when (raw?.trim()?.lowercase()) {
+    "windows", "win", "win32" -> "windows"
+    "darwin", "mac", "macos", "osx" -> "darwin"
+    "linux" -> "linux"
+    else -> ""
+  }
+
 /**
- * Saved Windows remote desktop connection profile.
+ * Saved Windows or macOS remote desktop connection profile.
  */
 data class ConnectionProfile(
   val id: String = UUID.randomUUID().toString(),
@@ -573,6 +581,7 @@ data class ConnectionProfile(
   val password: String = "",
   val unlockPassword: String = "",
   val domain: String = "",
+  val hostOs: String = "",
   val sessionProtocol: SessionProtocol = SessionProtocol.RDP,
   val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
   val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
@@ -608,6 +617,12 @@ data class ConnectionProfile(
   val mouseSensitivity: Float = 1.0f,
   val portForwards: List<PortForwardRule> = emptyList(),
 ) {
+  val isMacOsHost: Boolean
+    get() = normalizeHostOs(hostOs) == "darwin"
+
+  fun fallbackDisplayName(): String =
+    if (isMacOsHost) "Mac 主机" else "Windows 主机"
+
   /**
    * Returns the unified Windows DPI scaling preference across RDP and DirectStream
    * (`0` = default 100%/host native, otherwise `100..500`).

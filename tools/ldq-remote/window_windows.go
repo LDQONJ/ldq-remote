@@ -14,9 +14,7 @@ import (
 )
 
 const (
-	mainWindowTitle        = "LDQ远程控制台"
-	wincFormClassName      = "winc_Form"
-	singleInstanceUniqueID = "com.ldq.rdp.desktop.control"
+	wincFormClassName = "winc_Form"
 
 	swShow          = 5
 	swRestore       = 9
@@ -79,12 +77,12 @@ func wailsSingleInstanceClassAndWindow(uniqueID string) (className, windowName s
 	return id + "-sic", id + "-siw"
 }
 
-func hasMinimizedArg(args []string) bool {
-	for _, a := range args {
-		trimmed := strings.TrimSpace(a)
-		if strings.EqualFold(trimmed, "-minimized") || strings.EqualFold(trimmed, "--minimized") {
-			return true
-		}
+func bringOwnMainWindowToForegroundIfVisible(title string, isLight bool) bool {
+	hwnd := findOwnMainWindow(title)
+	if hwnd != 0 && isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
+		applyMainWindowDWMTheme(hwnd, isLight)
+		bringWindowToForeground(hwnd)
+		return true
 	}
 	return false
 }

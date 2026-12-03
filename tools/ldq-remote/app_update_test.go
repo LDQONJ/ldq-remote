@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -91,29 +89,31 @@ func TestCheckAndInstallWindowsUpdateOverLocalHTTP(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/manifest.json":
+			tgtMap := map[string]WindowsManifestTarget{
+				stdruntime.GOARCH: {
+					Version:     "0.2.0",
+					Tag:         "windows-v0.2.0",
+					PublishedAt: "2026-12-01T10:00:00Z",
+					Notes:       "Windows 单独更新说明",
+					Setup: &UpdateAsset{
+						Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-setup.exe",
+						URL:    srvURL + "/setup.exe",
+						SHA256: setupSHA,
+						Size:   int64(len(setupPayload)),
+					},
+					Portable: &UpdateAsset{
+						Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-portable.zip",
+						URL:    srvURL + "/portable.zip",
+						SHA256: portSHA,
+						Size:   int64(len(portableBytes)),
+					},
+				},
+			}
 			m := UpdateManifest{
 				SchemaVersion: 1,
 				Repository:    "LDQONJ/ldq-remote",
-				Windows: map[string]WindowsManifestTarget{
-					stdruntime.GOARCH: {
-						Version:     "0.2.0",
-						Tag:         "windows-v0.2.0",
-						PublishedAt: "2026-12-01T10:00:00Z",
-						Notes:       "Windows 单独更新说明",
-						Setup: &UpdateAsset{
-							Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-setup.exe",
-							URL:    srvURL + "/setup.exe",
-							SHA256: setupSHA,
-							Size:   int64(len(setupPayload)),
-						},
-						Portable: &UpdateAsset{
-							Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-portable.zip",
-							URL:    srvURL + "/portable.zip",
-							SHA256: portSHA,
-							Size:   int64(len(portableBytes)),
-						},
-					},
-				},
+				Windows:       tgtMap,
+				Darwin:        tgtMap,
 			}
 			_ = json.NewEncoder(w).Encode(m)
 		case "/setup.exe":
@@ -121,21 +121,23 @@ func TestCheckAndInstallWindowsUpdateOverLocalHTTP(t *testing.T) {
 		case "/portable.zip":
 			_, _ = w.Write(portableBytes)
 		case "/bad-sha.json":
+			badMap := map[string]WindowsManifestTarget{
+				stdruntime.GOARCH: {
+					Version: "0.2.0",
+					Tag:     "windows-v0.2.0",
+					Portable: &UpdateAsset{
+						Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-portable.zip",
+						URL:    srvURL + "/portable.zip",
+						SHA256: strings.Repeat("0", 64),
+						Size:   int64(len(portableBytes)),
+					},
+				},
+			}
 			m := UpdateManifest{
 				SchemaVersion: 1,
 				Repository:    "LDQONJ/ldq-remote",
-				Windows: map[string]WindowsManifestTarget{
-					stdruntime.GOARCH: {
-						Version: "0.2.0",
-						Tag:     "windows-v0.2.0",
-						Portable: &UpdateAsset{
-							Name:   "ldq-remote-v0.2.0-windows-" + stdruntime.GOARCH + "-portable.zip",
-							URL:    srvURL + "/portable.zip",
-							SHA256: strings.Repeat("0", 64),
-							Size:   int64(len(portableBytes)),
-						},
-					},
-				},
+				Windows:       badMap,
+				Darwin:        badMap,
 			}
 			_ = json.NewEncoder(w).Encode(m)
 		default:
@@ -242,21 +244,23 @@ func TestBuiltInGitHubMirrorAutoFallback(t *testing.T) {
 	validSum := sha256.Sum256(validZip)
 	validSHA := hex.EncodeToString(validSum[:])
 
+	mirrorTargetMap := map[string]WindowsManifestTarget{
+		stdruntime.GOARCH: {
+			Version: "0.3.0",
+			Tag:     "windows-v0.3.0",
+			Portable: &UpdateAsset{
+				Name:   "ldq-remote-portable.zip",
+				URL:    "https://github.com/LDQONJ/ldq-remote/releases/download/windows-v0.3.0/ldq-remote-portable.zip",
+				SHA256: validSHA,
+				Size:   int64(len(validZip)),
+			},
+		},
+	}
 	manifestBytes, _ := json.Marshal(UpdateManifest{
 		SchemaVersion: 1,
 		Repository:    "LDQONJ/ldq-remote",
-		Windows: map[string]WindowsManifestTarget{
-			stdruntime.GOARCH: {
-				Version: "0.3.0",
-				Tag:     "windows-v0.3.0",
-				Portable: &UpdateAsset{
-					Name:   "ldq-remote-portable.zip",
-					URL:    "https://github.com/LDQONJ/ldq-remote/releases/download/windows-v0.3.0/ldq-remote-portable.zip",
-					SHA256: validSHA,
-					Size:   int64(len(validZip)),
-				},
-			},
-		},
+		Windows:       mirrorTargetMap,
+		Darwin:        mirrorTargetMap,
 	})
 
 	var triedManifest []string
@@ -320,5 +324,36 @@ func TestBuiltInGitHubMirrorAutoFallback(t *testing.T) {
 	}
 	if app.lastGoodMirror != "https://ghfast.top/" {
 		t.Fatalf("expected lastGoodMirror updated to ghfast.top after package fallback, got %q", app.lastGoodMirror)
+	}
+}
+
+func TestSelectManifestTargetAndAssetForDarwin(t *testing.T) {
+	if CompareSemver("darwin-v0.2.0", "0.2.0") != 0 {
+		t.Fatalf("expected darwin-v0.2.0 == 0.2.0")
+	}
+
+	m := UpdateManifest{
+		Darwin: map[string]WindowsManifestTarget{
+			"arm64": {
+				Version: "0.2.1",
+				Tag:     "darwin-v0.2.1",
+				DMG: &UpdateAsset{
+					Name: "ldq-remote-v0.2.1-darwin-arm64.dmg",
+					URL:  "https://example.invalid/ldq-remote-v0.2.1-darwin-arm64.dmg",
+				},
+				Portable: &UpdateAsset{
+					Name: "ldq-remote-v0.2.1-darwin-arm64.zip",
+					URL:  "https://example.invalid/ldq-remote-v0.2.1-darwin-arm64.zip",
+				},
+			},
+		},
+	}
+	tgt, ok := selectManifestTargetForOS(m, "darwin", "arm64")
+	if !ok || tgt.Version != "0.2.1" {
+		t.Fatalf("selectManifestTargetForOS(darwin/arm64) failed: ok=%v tgt=%+v", ok, tgt)
+	}
+	asset := selectPlatformUpdateAsset(tgt, "darwin", "portable")
+	if asset == nil || !strings.HasSuffix(asset.Name, ".dmg") {
+		t.Fatalf("expected darwin asset selection to prefer DMG, got %+v", asset)
 	}
 }

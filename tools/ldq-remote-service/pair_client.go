@@ -58,6 +58,7 @@ type PairHostResult struct {
 	StreamPort      int                `json:"streamPort"`
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
+	HostOS          string             `json:"hostOs,omitempty"`
 }
 
 func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, error) {
@@ -1075,6 +1076,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			StreamPort:      resp.StreamPort,
 			WallpaperBase64: resp.WallpaperBase64,
 			WallpaperHash:   resp.WallpaperHash,
+			HostOS:          NormalizeHostOS(resp.HostOS),
 		}, nil
 	}
 

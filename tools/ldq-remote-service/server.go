@@ -52,6 +52,7 @@ type peerRecord struct {
 	certFP         string
 	hostName       string
 	wallpaperHash  string
+	hostOS         string
 	ctrlStatusBlob string
 	locals         []string
 	mode           string
@@ -1021,6 +1022,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			reply.PeerFP = rm.host.certFP
 			reply.HostName = rm.host.hostName
 			reply.WallpaperHash = rm.host.wallpaperHash
+			reply.HostOS = rm.host.hostOS
 			reply.CtrlStatusBlob = rm.host.ctrlStatusBlob
 			reply.HostLastSeenMs = now.Sub(rm.host.lastSeen).Milliseconds()
 			reply.RelayRttMs = hostSlotRelayRttMs(rm.host, fam, now, 60*time.Second)
@@ -1259,6 +1261,9 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			rm.host.hostName = hn
 		}
 		rm.host.wallpaperHash = strings.TrimSpace(pkt.WallpaperHash)
+		if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
+			rm.host.hostOS = hos
+		}
 		rm.host.relayMux = pkt.RelayMux
 		if len(pkt.CtrlStatusBlob) <= maxCtrlStatusBlobLen {
 			rm.host.ctrlStatusBlob = pkt.CtrlStatusBlob

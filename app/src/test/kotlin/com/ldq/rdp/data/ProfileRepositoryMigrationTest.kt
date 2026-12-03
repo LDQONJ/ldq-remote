@@ -165,4 +165,44 @@ class ProfileRepositoryMigrationTest {
     assertEquals("room-1", next[0].tunnelRoom)
     assertTrue(next[0].aggressivePunch)
   }
+
+  @Test
+  fun mergePairedProfileHandlesDarwinMacHostAndCachedStatusRoundTrip() {
+    val fp = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+    val pairedMac = com.ldq.rdp.tunnel.PairHostResult(
+      hostName = "",
+      hostFingerprint = fp,
+      localFingerprint = fp,
+      serverHost = "203.0.113.25",
+      serverPort = 34880,
+      room = "mac-mini",
+      token = "tok-mac",
+      streamPort = 34890,
+      hostOs = "darwin",
+    )
+    val next = ProfileRepository.mergePairedProfile(emptyList(), pairedMac)
+    assertEquals(1, next.size)
+    assertEquals("darwin", next[0].hostOs)
+    assertTrue(next[0].isMacOsHost)
+    assertEquals("Mac 主机", next[0].name)
+    assertEquals(SessionProtocol.DIRECT_STREAM, next[0].sessionProtocol)
+    assertFalse(next[0].useVirtualDisplay)
+    assertFalse(next[0].privacyScreen)
+    assertFalse(next[0].autoUnlockWindows)
+
+    val cachedJson = ProfileRepository.encodeCachedHostStatusesJson(
+      mapOf(
+        "mac-1" to HostProbeStatus(
+          profileId = "mac-1",
+          online = true,
+          probed = true,
+          latencyMs = 15L,
+          probeRoute = "p2p",
+          hostOs = "darwin",
+        ),
+      ),
+    )
+    val restored = ProfileRepository.decodeCachedHostStatusesJson(cachedJson)
+    assertEquals("darwin", restored["mac-1"]?.hostOs)
+  }
 }

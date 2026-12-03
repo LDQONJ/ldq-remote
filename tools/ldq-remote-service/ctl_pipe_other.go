@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build android
 
 package tunnel
 

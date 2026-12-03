@@ -955,6 +955,23 @@ class TunnelClientManagerTest {
     assertEquals(0L, parsed["p2p-1"]?.latencyMs)
     assertEquals("relay", parsed["rel-1"]?.probeRoute)
     assertEquals(145L, parsed["rel-1"]?.latencyMs)
+
+    val macProbeRaw = """
+      {
+        "ok": true,
+        "results": [
+          {"profileId": "mac-1", "online": true, "latencyMs": 19, "probeRoute": "p2p", "hostOs": "darwin"}
+        ]
+      }
+    """.trimIndent()
+    val macParsed = TunnelClientManager.parseProbeResponse(macProbeRaw).getOrThrow()
+    assertEquals("darwin", macParsed["mac-1"]?.hostOs)
+
+    val fp = "1111111111111111111111111111111111111111111111111111111111111111"
+    val macPair = TunnelClientManager.parsePairResponse(
+      """{"ok":true,"hostFingerprint":"$fp","room":"mac-studio","token":"t","hostOs":"macOS"}"""
+    ).getOrThrow()
+    assertEquals("darwin", macPair.hostOs)
   }
 
   @Test

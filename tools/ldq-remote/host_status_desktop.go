@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -30,6 +28,7 @@ type RemoteHostLiveStatus struct {
 	LatencyMs         int64                         `json:"latencyMs,omitempty"`
 	HostLastSeenMs    int64                         `json:"hostLastSeenMs,omitempty"`
 	WallpaperHash     string                        `json:"wallpaperHash,omitempty"`
+	HostOS            string                        `json:"hostOs,omitempty"`
 	ProbedAtMs        int64                         `json:"probedAtMs,omitempty"`
 	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
 	Error             string                        `json:"error,omitempty"`
@@ -292,6 +291,33 @@ func (a *App) ensureHostStatusesLoadedLocked(stateDir, localFingerprint string) 
 	}
 }
 
+func (a *App) updateProfileHostOS(profilesPath, profileID, hostOS string) {
+	normOS := tunnel.NormalizeHostOS(hostOS)
+	if normOS == "" || strings.TrimSpace(profileID) == "" {
+		return
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		return
+	}
+	for i := range profiles {
+		if profiles[i].ID == profileID {
+			if profiles[i].HostOS == normOS {
+				return
+			}
+			profiles[i].HostOS = normOS
+			profiles[i] = normalizeRemoteProfile(profiles[i])
+			_ = saveRemoteProfilesAtomic(profilesPath, profiles)
+			if a.activeClient != nil && a.activeClient.profile.ID == profileID {
+				a.activeClient.profile.HostOS = profiles[i].HostOS
+			}
+			return
+		}
+	}
+}
+
 func (a *App) updateProfileWallpaperHash(profilesPath, profileID, hash string) {
 	hash = strings.TrimSpace(hash)
 	if hash == "" || strings.TrimSpace(profileID) == "" {
@@ -484,6 +510,10 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	nowMs := now.UnixMilli()
 	var needWallpaper []wallpaperSyncTask
 	localFP, _ := a.loadClientIdentityCached(stateDir)
+	var hostOSUpdates []struct {
+		id     string
+		hostOS string
+	}
 
 	a.hostStateMu.Lock()
 	a.ensureHostStatusesLoadedLocked(stateDir, localFP)
@@ -516,6 +546,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			LatencyMs:         r.LatencyMs,
 			HostLastSeenMs:    r.HostLastSeenMs,
 			WallpaperHash:     r.WallpaperHash,
+			HostOS:            tunnel.NormalizeHostOS(r.HostOS),
 			ProbedAtMs:        nowMs,
 			ActiveControllers: activeCtrls,
 			Error:             r.Error,
@@ -526,6 +557,13 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		a.hostStatuses[r.ProfileID] = st
 
 		p, ok := profileByID[r.ProfileID]
+		if ok && st.HostOS != "" && p.HostOS != st.HostOS {
+			hostOSUpdates = append(hostOSUpdates, struct {
+				id     string
+				hostOS string
+			}{id: p.ID, hostOS: st.HostOS})
+			p.HostOS = st.HostOS
+		}
 		if !ok || !online || isActive {
 			continue
 		}
@@ -560,6 +598,10 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	a.hostStateMu.Unlock()
 
 	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
+
+	for _, upd := range hostOSUpdates {
+		a.updateProfileHostOS(profilesPath, upd.id, upd.hostOS)
+	}
 
 	if len(needWallpaper) > 0 {
 		go a.syncWallpapersAsync(stateDir, needWallpaper)

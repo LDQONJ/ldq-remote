@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -513,9 +511,17 @@ func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost strin
 	}
 }
 
+type rdpLaunchResult struct {
+	Cmd          *exec.Cmd
+	RdpFilePath  string
+	CredTarget   string
+	ViewerBridge *viewerSessionBridge
+	UsingBuiltIn bool
+}
+
 func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostProfile, targetHost string, targetPort int) (rdpLaunchResult, error) {
 	if strings.TrimSpace(viewerExe) == "" {
-		return rdpLaunchResult{}, errors.New("未找到内置远控查看器 ldq-remote-viewer.exe")
+		return rdpLaunchResult{}, errors.New("未找到内置远控查看器 ldq-remote-viewer")
 	}
 	bridge, err := startViewerControlBridge(app)
 	if err != nil {

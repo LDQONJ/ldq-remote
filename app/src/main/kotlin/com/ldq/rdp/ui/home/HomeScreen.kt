@@ -103,6 +103,7 @@ import com.ldq.rdp.model.bindProfileToRelayPool
 import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
+import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
@@ -122,6 +123,7 @@ import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.PanelQuickTile
 import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.HostOsBadge
 import com.ldq.rdp.ui.components.ThumbnailStatusPill
 import com.ldq.rdp.ui.components.WindowsOsBadge
 import com.ldq.rdp.ui.components.minimalTextFieldColors
@@ -323,6 +325,26 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         val fpSnapshot = localFingerprint
         val nextStatuses = (hostStatuses + snapshotMap).filterKeys { it in validIds }
         hostStatuses = nextStatuses
+        var updatedProfilesList: List<ConnectionProfile>? = null
+        val nextProfiles = profiles.map { p ->
+          val discoveredOs = normalizeHostOs(snapshotMap[p.id]?.hostOs)
+          if (discoveredOs.isNotBlank() && discoveredOs != normalizeHostOs(p.hostOs)) {
+            val isMac = discoveredOs == "darwin"
+            p.copy(
+              hostOs = discoveredOs,
+              sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
+              useVirtualDisplay = if (isMac) false else p.useVirtualDisplay,
+              privacyScreen = if (isMac) false else p.privacyScreen,
+              autoUnlockWindows = if (isMac) false else p.autoUnlockWindows,
+            )
+          } else {
+            p
+          }
+        }
+        if (nextProfiles != profiles) {
+          profiles = nextProfiles
+          updatedProfilesList = nextProfiles
+        }
         withContext(Dispatchers.IO) {
           val resolvedFp = fpSnapshot.ifBlank {
             repository.readCachedClientFingerprint().ifBlank {
@@ -330,6 +352,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             }
           }
           repository.saveCachedHostStatuses(nextStatuses, resolvedFp)
+          if (updatedProfilesList != null) {
+            repository.saveProfiles(updatedProfilesList)
+          }
         }
       }
 
@@ -1528,6 +1553,7 @@ private fun ProfileCard(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val activeControllers = if (isOnline) {
     visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
   } else {
@@ -1601,9 +1627,9 @@ private fun ProfileCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            WindowsOsBadge(online = !isOffline)
+            HostOsBadge(hostOs = cardHostOs, online = !isOffline)
             Text(
-              text = profile.name.ifBlank { "Windows 主机" },
+              text = profile.name.ifBlank { if (cardHostOs == "darwin") "Mac 主机" else profile.fallbackDisplayName() },
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.SemiBold,
               color = if (isOffline) TextSecondary.copy(alpha = 0.78f) else TextPrimary,
@@ -1892,8 +1918,10 @@ private fun DeviceDetailDialog(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val heroConnectEnabled = isLiveSession || isOnline
   val isProbingNow = isProbing && !isLiveSession
+  val detailHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
   val hasManualTunnel = profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isNotBlank()
   val statusLabel = formatDeviceDetailStatusLabel(
@@ -2000,9 +2028,9 @@ private fun DeviceDetailDialog(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              WindowsOsBadge(online = !isOffline)
+              HostOsBadge(hostOs = detailHostOs, online = !isOffline)
               Text(
-                text = profile.name.ifBlank { "Windows 主机" },
+                text = profile.name.ifBlank { if (detailHostOs == "darwin") "Mac 主机" else profile.fallbackDisplayName() },
                 style = MaterialTheme.typography.titleSmall.copy(
                   shadow = Shadow(
                     color = Color.Black.copy(alpha = 0.72f),
@@ -2377,7 +2405,10 @@ private class ProfileEditorFormState(
   defaultRelayIds: List<String>,
 ) {
   var name by mutableStateOf(initial.name)
-  var sessionProtocol by mutableStateOf(initial.sessionProtocol)
+  val isMacOsHost: Boolean = initial.isMacOsHost
+  var sessionProtocol by mutableStateOf(
+    if (initial.isMacOsHost) SessionProtocol.DIRECT_STREAM else initial.sessionProtocol,
+  )
   var transportMode by mutableStateOf(
     if (initial.sessionProtocol == SessionProtocol.DIRECT_STREAM && initial.transportMode == TransportMode.DIRECT_TCP) {
       TransportMode.P2P_FIRST
@@ -2467,6 +2498,7 @@ private class ProfileEditorFormState(
     val resolvedServer = expandedPoolEntries.joinToString(",") { it.addr }.ifBlank { fallbackServerStr }
     val resolvedRoom = tunnelRoom.trim().ifBlank { "win-pc" }
     val effective = effectiveTransport()
+    val effectiveProtocol = if (isMacOsHost) SessionProtocol.DIRECT_STREAM else sessionProtocol
     val resolvedHost = if (effective == TransportMode.DIRECT_TCP) {
       host.trim()
     } else {
@@ -2493,7 +2525,7 @@ private class ProfileEditorFormState(
       password = password,
       unlockPassword = unlockPassword,
       domain = domain.trim(),
-      sessionProtocol = sessionProtocol,
+      sessionProtocol = effectiveProtocol,
       width = width,
       height = height,
       streamFps = streamFps,
@@ -2510,9 +2542,9 @@ private class ProfileEditorFormState(
       interceptSystemKeys = interceptSystemKeys,
       redirectAudio = redirectAudio,
       blockHostInput = blockHostInput,
-      useVirtualDisplay = useVirtualDisplay,
-      privacyScreen = privacyScreen,
-      autoUnlockWindows = autoUnlockWindows,
+      useVirtualDisplay = if (isMacOsHost) false else useVirtualDisplay,
+      privacyScreen = if (isMacOsHost) false else privacyScreen,
+      autoUnlockWindows = if (isMacOsHost) false else autoUnlockWindows,
       lockOnDisconnect = lockOnDisconnect,
       touchInputMode = touchInputMode,
       naturalScroll = naturalScroll,
@@ -2641,7 +2673,7 @@ private fun ProfileSectionEditorFields(
         onValueChange = { form.targetBitrateMbps = it.roundToInt().coerceIn(1, 100) },
         valueRange = 1f..100f,
       )
-      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isMacOsHost) {
         MinimalSwitchRow(
           title = "虚拟屏模式",
           subtitle = "按本机屏幕比例创建虚拟屏以 1:1 匹配画面",
@@ -2745,44 +2777,48 @@ private fun ProfileSectionEditorFields(
 
     ProfileSettingsSection.SECURITY -> {
       if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-        MinimalSwitchRow(
-          title = "隐私屏模式",
-          subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
-          checked = form.privacyScreen && form.useVirtualDisplay,
-          enabled = form.useVirtualDisplay,
-          onCheckedChange = { form.privacyScreen = it },
-        )
+        if (!form.isMacOsHost) {
+          MinimalSwitchRow(
+            title = "隐私屏模式",
+            subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
+            checked = form.privacyScreen && form.useVirtualDisplay,
+            enabled = form.useVirtualDisplay,
+            onCheckedChange = { form.privacyScreen = it },
+          )
+        }
         MinimalSwitchRow(
           title = "断开连接后自动锁屏",
-          subtitle = "主动断开或异常掉线后恢复屏幕并锁定 Windows",
+          subtitle = if (form.isMacOsHost) "主动断开或异常掉线后锁定远端主机" else "主动断开或异常掉线后恢复屏幕并锁定 Windows",
           checked = form.lockOnDisconnect,
           onCheckedChange = { form.lockOnDisconnect = it },
         )
-        MinimalSwitchRow(
-          title = "自动解锁 Windows",
-          subtitle = "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码",
-          checked = form.autoUnlockWindows,
-          onCheckedChange = { form.autoUnlockWindows = it },
-        )
-        if (form.autoUnlockWindows) {
-          OutlinedTextField(
-            value = form.unlockPassword,
-            onValueChange = { form.unlockPassword = it },
-            label = { Text("Windows 锁屏 PIN / 解锁密码") },
-            supportingText = {
-              Text(
-                if (form.unlockPassword.isBlank()) {
-                  "未填写锁屏 PIN / 解锁密码，锁屏时需手动解锁"
-                } else {
-                  "仅在直连加密隧道内发送，不在电脑端保存"
-                },
-              )
-            },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-            colors = textFieldColors,
-            modifier = Modifier.fillMaxWidth(),
+        if (!form.isMacOsHost) {
+          MinimalSwitchRow(
+            title = "自动解锁 Windows",
+            subtitle = "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码",
+            checked = form.autoUnlockWindows,
+            onCheckedChange = { form.autoUnlockWindows = it },
           )
+          if (form.autoUnlockWindows) {
+            OutlinedTextField(
+              value = form.unlockPassword,
+              onValueChange = { form.unlockPassword = it },
+              label = { Text("Windows 锁屏 PIN / 解锁密码") },
+              supportingText = {
+                Text(
+                  if (form.unlockPassword.isBlank()) {
+                    "未填写锁屏 PIN / 解锁密码，锁屏时需手动解锁"
+                  } else {
+                    "仅在直连加密隧道内发送，不在电脑端保存"
+                  },
+                )
+              },
+              visualTransformation = PasswordVisualTransformation(),
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
         }
       } else {
         Text(
@@ -2801,10 +2837,13 @@ private fun ProfileSectionEditorFields(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         SessionProtocol.entries.forEach { proto ->
+          val protoEnabled = !(form.isMacOsHost && proto == SessionProtocol.RDP)
           MinimalChip(
             label = proto.displayName,
             selected = form.sessionProtocol == proto,
+            enabled = protoEnabled,
             onClick = {
+              if (!protoEnabled) return@MinimalChip
               form.sessionProtocol = proto
               if (proto == SessionProtocol.DIRECT_STREAM && form.transportMode == TransportMode.DIRECT_TCP) {
                 form.transportMode = TransportMode.P2P_FIRST
@@ -2812,6 +2851,13 @@ private fun ProfileSectionEditorFields(
             },
           )
         }
+      }
+      if (form.isMacOsHost) {
+        Text(
+          text = "macOS 主机仅支持串流模式，不可使用 Windows RDP",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
       }
       if (form.sessionProtocol == SessionProtocol.RDP) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

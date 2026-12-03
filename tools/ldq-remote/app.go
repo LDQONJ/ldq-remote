@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -16,7 +14,6 @@ import (
 	"image/png"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	stdruntime "runtime"
 	"strings"
@@ -57,6 +54,7 @@ type DashboardSnapshot struct {
 	NetworkInterfaces     []tunnel.NetworkInterfaceInfo   `json:"networkInterfaces"`
 	VDDInstalled      bool                          `json:"vddInstalled"`
 	VDDDetail         string                        `json:"vddDetail"`
+	HostOS            string                        `json:"hostOs,omitempty"`
 	HostArch          string                        `json:"hostArch"`
 	AutostartEnabled    bool                          `json:"autostartEnabled"`
 	IsAdmin             bool                          `json:"isAdmin"`
@@ -313,10 +311,7 @@ func (a *App) ensureForegroundWindowAfterShow(seq uint64) {
 		if a.quitting.Load() || !a.windowVisible.Load() || a.showSeq.Load() != seq {
 			return
 		}
-		hwnd := findOwnMainWindow(mainWindowTitle)
-		if hwnd != 0 && isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
-			applyMainWindowDWMTheme(hwnd, a.IsLightTheme())
-			bringWindowToForeground(hwnd)
+		if bringOwnMainWindowToForegroundIfVisible(mainWindowTitle, a.IsLightTheme()) {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -387,6 +382,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		IsAdmin:           IsProcessElevated(),
 		TunnelExePath:     a.cachedTunnelBinaryPath(),
 	}
+	snap.HostOS = stdruntime.GOOS
 	snap.HostArch = stdruntime.GOARCH
 	snap.TunnelExeFound = snap.TunnelExePath != ""
 
@@ -1385,17 +1381,11 @@ func (a *App) CopyText(text string) error {
 func (a *App) OpenLogFolder() error {
 	logPath := tunnel.DefaultServiceLogPath()
 	dir := filepath.Dir(logPath)
-	return exec.Command("explorer.exe", dir).Start()
+	return openDirectoryInFileManager(dir)
 }
 
 func (a *App) OpenWindowsDisplaySettings() error {
-	if err := openWindowsSettingsURI("ms-settings:display"); err != nil {
-		if fbErr := exec.Command("explorer.exe", "ms-settings:display").Start(); fbErr == nil {
-			return nil
-		}
-		return err
-	}
-	return nil
+	return openSystemDisplaySettings()
 }
 
 // BuildServiceInstallCLIArgs converts ServiceConfig into "service install <flags...>" CLI arguments.

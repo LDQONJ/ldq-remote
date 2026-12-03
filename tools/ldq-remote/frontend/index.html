@@ -317,8 +317,8 @@
               <span class="slider-pill"></span>
             </label>
 
-            <div class="divider"></div>
-            <div class="inline-action-row">
+            <div id="hostVddDivider" class="divider"></div>
+            <div id="hostVddRow" class="inline-action-row">
               <div>
                 <div class="switch-title">虚拟显示器驱动 (VDD)</div>
                 <div id="vddSettingsDetail" class="switch-sub">检测中...</div>
@@ -996,7 +996,7 @@
           <span class="slider-pill"></span>
         </label>
         <div id="reStreamBehaviorSection" class="form-section hidden" style="padding:0; gap:10px;">
-          <label class="switch-row">
+          <label id="reVirtualDisplayRow" class="switch-row">
             <div>
               <div class="switch-title">虚拟显示器</div>
               <div class="switch-sub">创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面</div>
@@ -1012,7 +1012,7 @@
             <input id="rePrivacyScreenCheck" type="checkbox" />
             <span class="slider-pill"></span>
           </label>
-          <label class="switch-row">
+          <label id="reAutoUnlockRow" class="switch-row">
             <div>
               <div class="switch-title">连接时自动解锁 Windows</div>
               <div class="switch-sub">检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码</div>

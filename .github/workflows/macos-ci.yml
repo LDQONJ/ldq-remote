@@ -1,0 +1,80 @@
+name: macOS CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'tools/ldq-remote-service/**'
+      - 'tools/ldq-remote/**'
+      - 'tools/p2p-probe/**'
+      - 'tools/ci/**'
+      - '.github/workflows/macos-ci.yml'
+  pull_request:
+    paths:
+      - 'tools/ldq-remote-service/**'
+      - 'tools/ldq-remote/**'
+      - 'tools/p2p-probe/**'
+      - 'tools/ci/**'
+      - '.github/workflows/macos-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-verify:
+    name: macOS 15 Go & Wails Verify
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: |
+            tools/ldq-remote-service/go.sum
+            tools/ldq-remote/go.sum
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify ldq-remote-service tests and macOS builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/ldq-remote-service
+          go test -count=1 ./...
+          go build -o "$RUNNER_TEMP/ldq-remote-service-darwin-arm64" ./cmd/ldq-remote-service
+          GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-remote-service-darwin-amd64" ./cmd/ldq-remote-service
+          "$RUNNER_TEMP/ldq-remote-service-darwin-arm64" --help >/dev/null 2>&1 || true
+
+      - name: Verify p2p-probe tests and macOS build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/p2p-probe
+          go test -count=1 ./...
+          go build -o "$RUNNER_TEMP/p2p-probe-darwin-arm64" .
+
+      - name: Verify ldq-remote Wails desktop tests and macOS builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/ldq-remote
+          CGO_ENABLED=1 go test -count=1 ./...
+          CGO_ENABLED=1 go build -o "$RUNNER_TEMP/ldq-remote-darwin-arm64" .
+          CGO_ENABLED=1 GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-remote-darwin-amd64" .
+
+      - name: Verify frontend syntax and manifest script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check tools/ldq-remote/frontend/app.js
+          node --test tools/ci/build-manifest.test.mjs

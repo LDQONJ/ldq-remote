@@ -7,6 +7,7 @@ import com.ldq.rdp.model.PortForwardStatus
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.formatRelayAddrWithDefaultPort
+import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.normalizeRelayServerEntries
 import com.ldq.rdp.model.validatePortForwardRules
@@ -69,6 +70,7 @@ data class PairHostResult(
   val relayServers: List<RelayServerEntry> = emptyList(),
   val wallpaperBase64: String = "",
   val wallpaperHash: String = "",
+  val hostOs: String = "",
 )
 
 data class RemoteControllerInfo(
@@ -95,6 +97,7 @@ data class HostProbeStatus(
   val hostName: String = "",
   val wallpaperHash: String = "",
   val peerFingerprint: String = "",
+  val hostOs: String = "",
   val activeControllers: List<RemoteControllerInfo> = emptyList(),
   val error: String = "",
 )
@@ -1179,6 +1182,7 @@ class TunnelClientManager(
         relayServers = parseRelayServerEntries(rawObj["relayServers"]),
         wallpaperBase64 = rawObj["wallpaperBase64"]?.toString().orEmpty(),
         wallpaperHash = rawObj["wallpaperHash"]?.toString().orEmpty().trim(),
+        hostOs = normalizeHostOs(rawObj["hostOs"]?.toString()),
       )
     }
 
@@ -1246,6 +1250,7 @@ class TunnelClientManager(
           hostName = obj["hostName"]?.toString().orEmpty(),
           wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
           peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
+          hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
           activeControllers = parseRemoteControllerList(obj["activeControllers"]),
           error = obj["error"]?.toString().orEmpty(),
         )

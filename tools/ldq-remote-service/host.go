@@ -2460,6 +2460,7 @@ func (h *HostService) Run(ctx context.Context) error {
 			CertFP:         h.identity.Fingerprint,
 			HostName:       h.hostName,
 			WallpaperHash:  wp.Hash,
+			HostOS:         CurrentHostOS(),
 			RelayMux:       true,
 			CtrlStatusBlob: h.sealedControlStatusBlob(),
 			LocalAddrs:     h.collectAdvertiseLocalAddrs(),
@@ -2685,6 +2686,7 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 		CertFP:         h.identity.Fingerprint,
 		HostName:       h.hostName,
 		WallpaperHash:  wp.Hash,
+		HostOS:         CurrentHostOS(),
 		CtrlStatusBlob: h.sealedControlStatusBlob(),
 		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
 		Seq:            pkt.Seq,
@@ -4532,15 +4534,24 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		StreamPort:      streamPort,
 		WallpaperBase64: wpB64,
 		WallpaperHash:   wp.Hash,
+		HostOS:          CurrentHostOS(),
 	}
 	_ = writePairFrame(stream, resp)
 	log.Printf("[host] ✅ 设备扫码/配对成功并写入白名单: name=%q fp=%s remote=%s",
 		cleanName, ShortFingerprint(clientFP), conn.RemoteAddr())
 }
 
+func streamerBinaryCandidateNames(goos string) []string {
+	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+		return []string{"ldq-remote-streamer.exe", "ldq-streamer.exe"}
+	}
+	return []string{"ldq-remote-streamer", "ldq-streamer"}
+}
+
 func findStreamerBinary() (string, error) {
-	exeNames := []string{"ldq-remote-streamer.exe", "ldq-streamer.exe"}
-	candidates := make([]string, 0, 12)
+	exeNames := streamerBinaryCandidateNames(runtime.GOOS)
+	platformDir := runtime.GOOS + "-" + runtime.GOARCH
+	candidates := make([]string, 0, 16)
 	var selfDir string
 	if selfExe, err := os.Executable(); err == nil {
 		selfDir = filepath.Dir(selfExe)
@@ -4552,8 +4563,10 @@ func findStreamerBinary() (string, error) {
 		candidates = append(
 			candidates,
 			exeName,
-			filepath.Join("dist", "windows-"+runtime.GOARCH, exeName),
-			filepath.Join("..", "..", "dist", "windows-"+runtime.GOARCH, exeName),
+			filepath.Join("build", "stage", platformDir, exeName),
+			filepath.Join("..", "..", "build", "stage", platformDir, exeName),
+			filepath.Join("dist", platformDir, exeName),
+			filepath.Join("..", "..", "dist", platformDir, exeName),
 			filepath.Join("dist", exeName),
 		)
 	}
@@ -4566,7 +4579,7 @@ func findStreamerBinary() (string, error) {
 			return cand, nil
 		}
 	}
-	return "", fmt.Errorf("未找到 ldq-remote-streamer.exe")
+	return "", fmt.Errorf("未找到 %s", exeNames[0])
 }
 
 func (h *HostService) waitStreamerRetire(ctx context.Context) {

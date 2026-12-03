@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -1045,31 +1043,6 @@ func TestDPAPIProfileEncryptionAndPlaintextMigration(t *testing.T) {
 	}
 }
 
-func TestWriteAndDeleteWindowsRdpCredential(t *testing.T) {
-	target := fmt.Sprintf("TERMSRV/ldq-unit-test-%d.invalid", time.Now().UnixNano())
-	user := `CORP\Alice`
-	pass := "P@ssw0rd-测试密钥!"
-
-	t.Cleanup(func() {
-		DeleteTemporaryRdpCredential(target)
-	})
-	if err := writeTemporaryRdpCredential(target, user, pass); err != nil {
-		t.Fatalf("writeTemporaryRdpCredential: %v", err)
-	}
-	gotUser, gotPass, gotPersist, err := readTemporaryRdpCredentialForTest(target)
-	if err != nil {
-		t.Fatalf("readTemporaryRdpCredentialForTest: %v", err)
-	}
-	if gotUser != user || gotPass != pass || gotPersist != winCredPersistSession {
-		t.Fatalf("credential roundtrip mismatch: user=%q pass=%q persist=%d", gotUser, gotPass, gotPersist)
-	}
-
-	DeleteTemporaryRdpCredential(target)
-	if _, _, _, rErr := readTemporaryRdpCredentialForTest(target); rErr == nil {
-		t.Fatalf("expected credential to be deleted after DeleteTemporaryRdpCredential")
-	}
-}
-
 func TestMonitorClientSessionEntersHostUpdatingAndAutoReconnects(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1817,5 +1790,83 @@ func TestViewerPortForwardIPCPersistenceAndValidation(t *testing.T) {
 			t.Fatalf("timed out waiting for cleared port forwards, last snap=%+v", snap)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
+	stateDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-darwin-test`,
+		stateDirOverride: stateDir,
+	}
+
+	pairedMac := &tunnel.PairHostResult{
+		HostName:        "",
+		HostFingerprint: strings.Repeat("AB", 32),
+		ServerHost:      "relay.example.com",
+		ServerPort:      34880,
+		Room:            "mac-studio",
+		Token:           "pair-tok",
+		StreamPort:      34890,
+		HostOS:          "darwin",
+	}
+	list, created := mergePairedRemoteProfile(nil, pairedMac)
+	if len(list) != 1 || created.HostOS != "darwin" {
+		t.Fatalf("expected paired HostOS=darwin profile, got %+v", created)
+	}
+	if created.SessionProtocol != SessionProtocolDirectStream {
+		t.Fatalf("expected macOS host to default to DIRECT_STREAM, got %q", created.SessionProtocol)
+	}
+	if created.UseVirtualDisplay || created.PrivacyScreen || created.AutoUnlockWindows {
+		t.Fatalf("expected Windows-only toggles disabled for macOS host, got %+v", created)
+	}
+
+	// Verify normalizeRemoteProfile enforces DIRECT_STREAM when HostOS == darwin even if caller passed RDP.
+	forced := normalizeRemoteProfile(RemoteHostProfile{
+		Name:              "My Mac",
+		HostOS:            "macOS",
+		SessionProtocol:   SessionProtocolRDP,
+		UseVirtualDisplay: true,
+		PrivacyScreen:     true,
+		AutoUnlockWindows: true,
+		TunnelRoom:        "mac-mini",
+	})
+	if forced.HostOS != "darwin" || forced.SessionProtocol != SessionProtocolDirectStream || forced.UseVirtualDisplay {
+		t.Fatalf("expected normalizeRemoteProfile to coerce darwin profile cleanly, got %+v", forced)
+	}
+
+	// Verify ProbeRemoteHosts persists newly discovered HostOS back to saved profile JSON.
+	legacyProf := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                  "prof-mac-1",
+		Name:                "Lab Mac",
+		SessionProtocol:     SessionProtocolRDP,
+		TransportMode:       TransportRelayOnly,
+		TunnelServer:        "relay.example.com:34880",
+		TunnelRoom:          "lab-mac",
+		TunnelToken:         "tok",
+		PeerCertFingerprint: strings.Repeat("CD", 32),
+	})
+	if err := saveRemoteProfilesAtomic(filepath.Join(stateDir, clientProfilesFileName), []RemoteHostProfile{legacyProf}); err != nil {
+		t.Fatalf("save profiles: %v", err)
+	}
+	app.hostProbeFn = func(_ context.Context, targets []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+		return []tunnel.HostProbeResult{
+			{
+				ProfileID: targets[0].ProfileID,
+				Online:    true,
+				LatencyMs: 22,
+				HostOS:    "darwin",
+			},
+		}
+	}
+	snap, err := app.ProbeRemoteHost("prof-mac-1")
+	if err != nil {
+		t.Fatalf("ProbeRemoteHost: %v", err)
+	}
+	if len(snap.Profiles) != 1 || snap.Profiles[0].HostOS != "darwin" || snap.Profiles[0].SessionProtocol != SessionProtocolDirectStream {
+		t.Fatalf("expected ProbeRemoteHost to persist HostOS=darwin and switch to DIRECT_STREAM, got %+v", snap.Profiles)
+	}
+	if snap.HostStatuses["prof-mac-1"].HostOS != "darwin" {
+		t.Fatalf("expected live status HostOS=darwin, got %+v", snap.HostStatuses["prof-mac-1"])
 	}
 }

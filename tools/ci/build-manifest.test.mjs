@@ -93,4 +93,32 @@ test("single-component releases update only target platform and preserve others"
   assert.equal(afterWindows.windows.amd64.tag, "windows-v0.2.3");
   assert.equal(afterWindows.android.arm64.version, "0.2.1");
   assert.equal(afterWindows.relay.version, "0.2.0");
+
+  // Subsequent Darwin-only release updates macOS targets without disturbing Windows/Android/Relay.
+  const afterDarwin = mergeUpdateManifest({
+    existingManifest: afterWindows,
+    repo: REPO,
+    tag: "darwin-v0.2.4",
+    component: "darwin",
+    semver: "0.2.4",
+    publishedAt: "2026-12-03T08:00:00Z",
+    notes: "macOS release",
+    sha256SumsText: [
+      "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1  ldq-remote-darwin-v0.2.4-darwin-arm64.dmg",
+      "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2  ldq-remote-darwin-v0.2.4-darwin-arm64-portable.zip",
+      "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3  ldq-remote-darwin-v0.2.4-darwin-amd64.dmg",
+    ].join("\n"),
+    assetSizes: {
+      "ldq-remote-darwin-v0.2.4-darwin-arm64.dmg": 23456789,
+    },
+  });
+  assert.equal(afterDarwin.darwin.arm64.version, "0.2.4");
+  assert.equal(afterDarwin.darwin.arm64.tag, "darwin-v0.2.4");
+  assert.equal(afterDarwin.darwin.arm64.dmg.name, "ldq-remote-darwin-v0.2.4-darwin-arm64.dmg");
+  assert.equal(afterDarwin.darwin.arm64.dmg.size, 23456789);
+  assert.equal(afterDarwin.darwin.arm64.portable.name, "ldq-remote-darwin-v0.2.4-darwin-arm64-portable.zip");
+  assert.equal(afterDarwin.darwin.amd64.dmg.name, "ldq-remote-darwin-v0.2.4-darwin-amd64.dmg");
+  assert.equal(afterDarwin.windows.amd64.version, "0.2.3");
+  assert.equal(afterDarwin.android.arm64.version, "0.2.1");
+  assert.equal(afterDarwin.relay.version, "0.2.0");
 });

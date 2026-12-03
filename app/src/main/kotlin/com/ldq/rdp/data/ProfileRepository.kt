@@ -17,6 +17,7 @@ import com.ldq.rdp.model.backfillRelayNamesIntoProfiles
 import com.ldq.rdp.model.bootstrapRelayPoolFromProfiles
 import com.ldq.rdp.model.canonicalRelayPoolKey
 import com.ldq.rdp.model.filterValidRelayPoolIds
+import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizeRelayPoolEntries
 import com.ldq.rdp.model.normalizeRelayServerEntries
 import com.ldq.rdp.model.propagateRelayPoolToProfiles
@@ -161,6 +162,18 @@ class ProfileRepository(
           val protocolName = obj.optString("sessionProtocol", SessionProtocol.RDP.name)
           val sessionProtocol =
             runCatching { SessionProtocol.valueOf(protocolName) }.getOrDefault(SessionProtocol.RDP)
+          val hostOs = normalizeHostOs(obj.optString("hostOs"))
+          val isMacOs = hostOs == "darwin"
+          val effectiveProtocol = if (isMacOs) SessionProtocol.DIRECT_STREAM else sessionProtocol
+          if (isMacOs && (
+              sessionProtocol != SessionProtocol.DIRECT_STREAM ||
+                obj.optBoolean("useVirtualDisplay", false) ||
+                obj.optBoolean("privacyScreen", false) ||
+                obj.optBoolean("autoUnlockWindows", false)
+              )
+          ) {
+            needsSave = true
+          }
           val touchModeName = obj.optString("touchInputMode", TouchInputMode.FULLSCREEN_TOUCHPAD.name)
           val touchInputMode =
             runCatching { TouchInputMode.valueOf(touchModeName) }.getOrDefault(TouchInputMode.FULLSCREEN_TOUCHPAD)
@@ -168,7 +181,7 @@ class ProfileRepository(
           val tunnelPort = obj.optInt("tunnelPort", 34880).coerceIn(1, 65535)
           val tunnelServer = obj.optString("tunnelServer", "").ifBlank { rawHost }
           val effectiveTransport = if (
-            sessionProtocol == SessionProtocol.DIRECT_STREAM &&
+            effectiveProtocol == SessionProtocol.DIRECT_STREAM &&
             transportMode == TransportMode.DIRECT_TCP
           ) {
             TransportMode.P2P_FIRST
@@ -214,7 +227,8 @@ class ProfileRepository(
               password = rawPassword,
               unlockPassword = unlockPassword,
               domain = obj.optString("domain"),
-              sessionProtocol = sessionProtocol,
+              hostOs = hostOs,
+              sessionProtocol = effectiveProtocol,
               width = obj.optInt("width", nativeW),
               height = obj.optInt("height", nativeH),
               streamFps = obj.optInt("streamFps", 60).coerceIn(15, 120),
@@ -243,9 +257,9 @@ class ProfileRepository(
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
               blockHostInput = obj.optBoolean("blockHostInput", false),
-              useVirtualDisplay = obj.optBoolean("useVirtualDisplay", true),
-              privacyScreen = obj.optBoolean("privacyScreen", true),
-              autoUnlockWindows = obj.optBoolean("autoUnlockWindows", false),
+              useVirtualDisplay = !isMacOs && obj.optBoolean("useVirtualDisplay", true),
+              privacyScreen = !isMacOs && obj.optBoolean("privacyScreen", true),
+              autoUnlockWindows = !isMacOs && obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
               touchInputMode = touchInputMode,
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
@@ -310,6 +324,7 @@ class ProfileRepository(
           put("password", secretCipher.encrypt(profile.password))
           put("unlockPassword", secretCipher.encrypt(profile.unlockPassword))
           put("domain", profile.domain)
+          put("hostOs", profile.hostOs)
           put("sessionProtocol", profile.sessionProtocol.name)
           put("width", profile.width)
           put("height", profile.height)
@@ -790,6 +805,7 @@ class ProfileRepository(
           }
           append("],")
         }
+        append("\"hostOs\":").append(TunnelClientManager.quoteJson(st.hostOs)).append(',')
         append("\"error\":").append(TunnelClientManager.quoteJson(st.error))
         append('}')
       }
@@ -833,6 +849,7 @@ class ProfileRepository(
                 wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
                 peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
                 activeControllers = cachedControllers,
+                hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
                 error = obj["error"]?.toString().orEmpty(),
               ),
             )
@@ -914,8 +931,12 @@ class ProfileRepository(
           )
       }
 
+      val pairedHostOs = normalizeHostOs(paired.hostOs)
       if (matchIdx >= 0) {
         val prev = existing[matchIdx]
+        val resolvedHostOs = pairedHostOs.ifBlank { normalizeHostOs(prev.hostOs) }
+        val isMacOs = resolvedHostOs == "darwin"
+        val defaultHostName = if (isMacOs) "Mac 主机" else "Windows 主机"
         val keepCustomName = prev.name.isNotBlank() && prev.name != DEFAULT_PLACEHOLDER_NAME
         val (resolvedW, resolvedH) = if (
           nativeResolution != null &&
@@ -933,10 +954,11 @@ class ProfileRepository(
             ConnectionProfile.isDirectTargetMirroringTunnelServer(it, prev.tunnelServer, prev.tunnelPort)
         }.orEmpty()
         val next = prev.copy(
-          name = if (keepCustomName) prev.name else paired.hostName.ifBlank { prev.name.ifBlank { "Windows 主机" } },
+          name = if (keepCustomName) prev.name else paired.hostName.ifBlank { prev.name.ifBlank { defaultHostName } },
           host = preservedDirectHost,
           port = if (paired.targetPort > 0) paired.targetPort else prev.port,
-          sessionProtocol = if (prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank()) {
+          hostOs = resolvedHostOs,
+          sessionProtocol = if (isMacOs || (prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank())) {
             SessionProtocol.DIRECT_STREAM
           } else {
             prev.sessionProtocol
@@ -952,14 +974,19 @@ class ProfileRepository(
           relayServers = if (pairedEntries.isNotEmpty()) pairedEntries else prev.relayServers,
           peerCertFingerprint = hostFp,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
+          useVirtualDisplay = if (isMacOs) false else prev.useVirtualDisplay,
+          privacyScreen = if (isMacOs) false else prev.privacyScreen,
+          autoUnlockWindows = if (isMacOs) false else prev.autoUnlockWindows,
         )
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
       }
 
+      val isCreatedMacOs = pairedHostOs == "darwin"
       val created = ConnectionProfile(
-        name = paired.hostName.ifBlank { "Windows 主机" },
+        name = paired.hostName.ifBlank { if (isCreatedMacOs) "Mac 主机" else "Windows 主机" },
         host = "",
         port = if (paired.targetPort > 0) paired.targetPort else 3389,
+        hostOs = pairedHostOs,
         sessionProtocol = SessionProtocol.DIRECT_STREAM,
         width = nativeResolution?.first ?: DeviceDisplayResolver.FALLBACK_WIDTH,
         height = nativeResolution?.second ?: DeviceDisplayResolver.FALLBACK_HEIGHT,
@@ -972,6 +999,9 @@ class ProfileRepository(
         relayServers = pairedEntries,
         peerCertFingerprint = hostFp,
         wallpaperHash = paired.wallpaperHash,
+        useVirtualDisplay = !isCreatedMacOs,
+        privacyScreen = !isCreatedMacOs,
+        autoUnlockWindows = false,
       )
       return existing + created
     }

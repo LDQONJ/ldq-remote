@@ -66,16 +66,18 @@ export function mergeUpdateManifest({
     updatedAt: publishedAt,
     repository: repo,
     windows: prev.windows && typeof prev.windows === "object" ? structuredClone(prev.windows) : {},
+    darwin: prev.darwin && typeof prev.darwin === "object" ? structuredClone(prev.darwin) : {},
     android: prev.android && typeof prev.android === "object" ? structuredClone(prev.android) : {},
     relay: prev.relay && typeof prev.relay === "object" ? structuredClone(prev.relay) : null,
   };
 
   const cleanVer = String(semver || tag || "")
     .trim()
-    .replace(/^(windows|android|relay)-v?/i, "")
+    .replace(/^(windows|darwin|android|relay)-v?/i, "")
     .replace(/^v/i, "");
 
   const includesWindows = component === "all" || component === "windows";
+  const includesDarwin = component === "all" || component === "darwin";
   const includesAndroid = component === "all" || component === "android";
   const includesRelay = component === "all" || component === "relay";
 
@@ -101,6 +103,36 @@ export function mergeUpdateManifest({
           entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });
         }
         next.windows[arch] = entry;
+      }
+    }
+  }
+
+  if (includesDarwin) {
+    for (const arch of ["amd64", "arm64"]) {
+      const dmgFile = [...allFileNames].find((n) =>
+        new RegExp(`-darwin-${arch}\\.dmg$`, "i").test(n)
+      );
+      const portableZipFile = [...allFileNames].find((n) =>
+        new RegExp(`-darwin-${arch}-portable\\.zip$`, "i").test(n)
+      );
+      const fallbackZipFile = [...allFileNames].find((n) =>
+        new RegExp(`-darwin-${arch}\\.zip$`, "i").test(n)
+      );
+      const portableFile = portableZipFile || fallbackZipFile;
+      if (dmgFile || portableFile) {
+        const entry = {
+          version: cleanVer,
+          tag,
+          publishedAt,
+          notes,
+        };
+        if (dmgFile) {
+          entry.dmg = buildAssetEntry({ fileName: dmgFile, repo, tag, shaMap, sizeMap });
+        }
+        if (portableFile) {
+          entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });
+        }
+        next.darwin[arch] = entry;
       }
     }
   }

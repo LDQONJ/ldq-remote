@@ -984,6 +984,17 @@ input[type="checkbox"]:checked + .slider-pill::after {
   font-weight: 600;
 }
 
+.chip:disabled,
+.chip.is-disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.device-os-badge.is-mac {
+  background: rgba(244, 244, 245, 0.14);
+  color: #f4f4f5;
+}
+
 .active-remote-card {
   padding: 14px 16px;
   display: flex;

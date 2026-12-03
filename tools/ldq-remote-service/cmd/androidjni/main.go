@@ -112,6 +112,7 @@ type jniPairResponse struct {
 	StreamPort      int      `json:"streamPort,omitempty"`
 	WallpaperBase64 string   `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string   `json:"wallpaperHash,omitempty"`
+	HostOS          string   `json:"hostOs,omitempty"`
 	Error           string   `json:"error,omitempty"`
 }
 
@@ -235,6 +236,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 		StreamPort:      res.StreamPort,
 		WallpaperBase64: res.WallpaperBase64,
 		WallpaperHash:   res.WallpaperHash,
+		HostOS:          res.HostOS,
 	})
 }
 

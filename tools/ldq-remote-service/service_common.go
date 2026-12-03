@@ -119,6 +119,9 @@ func DefaultServiceLogPath() string {
 	if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
 		return filepath.Join(progData, "ldq-remote", "service.log")
 	}
+	if stateDir := strings.TrimSpace(DefaultStateDir()); stateDir != "" {
+		return filepath.Join(stateDir, "service.log")
+	}
 	return filepath.Join(os.TempDir(), "ldq-remote-service.log")
 }
 
@@ -182,7 +185,9 @@ func IsDesktopGUIBinaryName(path string) bool {
 	if base == "" {
 		return false
 	}
-	return base == "ldq-remote.exe" ||
+	return base == "ldq-remote" ||
+		base == "ldq-remote.exe" ||
+		strings.HasPrefix(base, "ldq-remote-darwin-") ||
 		(strings.HasPrefix(base, "ldq-remote-windows-") && strings.HasSuffix(base, ".exe"))
 }
 

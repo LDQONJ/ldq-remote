@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -255,6 +256,20 @@ func openWindowsSettingsURI(uri string) error {
 	)
 	if r1 <= 32 {
 		return fmt.Errorf("ShellExecuteW(%s) failed with code %d: %v", target, r1, callErr)
+	}
+	return nil
+}
+
+func openDirectoryInFileManager(dir string) error {
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+func openSystemDisplaySettings() error {
+	if err := openWindowsSettingsURI("ms-settings:display"); err != nil {
+		if fbErr := exec.Command("explorer.exe", "ms-settings:display").Start(); fbErr == nil {
+			return nil
+		}
+		return err
 	}
 	return nil
 }

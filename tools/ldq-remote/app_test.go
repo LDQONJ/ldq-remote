@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -7,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +457,9 @@ func TestGetRemoteClientSnapshotUsesLightweightMetaWithoutNICScan(t *testing.T) 
 }
 
 func TestFindRenamedDesktopCompanionBinaries(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("仅 Windows 环境预构建 .exe 随行组件")
+	}
 	svcExe := FindTunnelBinaryPath()
 	if !strings.HasSuffix(strings.ToLower(svcExe), "ldq-remote-service.exe") {
 		t.Fatalf("expected FindTunnelBinaryPath to resolve ldq-remote-service.exe, got %q", svcExe)
@@ -471,7 +473,11 @@ func TestFindRenamedDesktopCompanionBinaries(t *testing.T) {
 func TestServiceBinaryRepairDetectionAndConfig(t *testing.T) {
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
-		t.Fatalf("expected valid FindTunnelBinaryPath for test")
+		tmpSvcDir := t.TempDir()
+		svcExe = filepath.Join(tmpSvcDir, "ldq-remote-service")
+		if err := os.WriteFile(svcExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write dummy service binary: %v", err)
+		}
 	}
 	validCmd := fmt.Sprintf(`"%s" service run -server=127.0.0.1:34880 -room=arm`, svcExe)
 	if serviceBinaryNeedsRepair(validCmd) {
@@ -638,6 +644,10 @@ func TestRedactedStatusPipePreservesTokenAndPairingCache(t *testing.T) {
 }
 
 func TestExtendDisplayDesktopAppFlow(t *testing.T) {
+	origRemoteFn := desktopRemoteSessionFn
+	desktopRemoteSessionFn = func() bool { return false }
+	defer func() { desktopRemoteSessionFn = origRemoteFn }()
+
 	dir := t.TempDir()
 	fp := "98F0DD3E29444364BC48EF28B4515334E33EDE8D3252EEF3C5B2900F98F45F04"
 	handler := &mockPipeHandler{

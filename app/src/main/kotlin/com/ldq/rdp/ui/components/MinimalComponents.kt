@@ -179,17 +179,18 @@ fun MinimalChip(
   selected: Boolean,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  enabled: Boolean = true,
   contentPadding: PaddingValues = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
 ) {
   val bg = if (selected) AccentWhite else SurfaceSubtle
-  val fg = if (selected) AccentOnWhite else TextSecondary
+  val fg = if (!enabled) TextMuted.copy(alpha = 0.6f) else if (selected) AccentOnWhite else TextSecondary
   val border = if (selected) AccentWhite else HairlineBorder
   Surface(
     modifier = modifier
       .clip(RoundedCornerShape(8.dp))
-      .clickable(onClick = onClick),
+      .clickable(enabled = enabled, onClick = onClick),
     shape = RoundedCornerShape(8.dp),
-    color = bg,
+    color = bg.copy(alpha = if (enabled) 1f else 0.55f),
     border = BorderStroke(1.dp, border),
   ) {
     Text(
@@ -597,6 +598,7 @@ enum class MinimalGlyph {
   NAV_MORE,
   CONTROLLED,
   OS_ANDROID,
+  OS_MACOS,
 }
 
 @Composable
@@ -623,6 +625,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
     MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
     MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android
+    MinimalGlyph.OS_MACOS -> R.drawable.ic_os_macos
     MinimalGlyph.MONITOR,
     MinimalGlyph.CHEVRON_RIGHT,
     MinimalGlyph.CHEVRON_DOWN,
@@ -1163,6 +1166,33 @@ fun WindowsOsBadge(
       drawRect(color = fg, topLeft = Offset(cellW + gap, cellH + gap), size = Size(cellW, cellH))
     }
   }
+}
+
+@Composable
+fun HostOsBadge(
+  hostOs: String,
+  online: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  if (hostOs.equals("darwin", ignoreCase = true)) {
+    val bg = if (online) Color(0x24F4F4F5) else Color(0x14A1A1AA)
+    val fg = if (online) Color(0xFFF4F4F5) else TextMuted
+    Box(
+      modifier = modifier
+        .size(18.dp)
+        .clip(RoundedCornerShape(4.dp))
+        .background(bg),
+      contentAlignment = Alignment.Center,
+    ) {
+      MinimalVectorIcon(
+        glyph = MinimalGlyph.OS_MACOS,
+        tint = fg,
+        modifier = Modifier.size(12.dp),
+      )
+    }
+    return
+  }
+  WindowsOsBadge(online = online, modifier = modifier)
 }
 
 @Composable

@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -46,6 +44,7 @@ type RemoteHostProfile struct {
 	UnlockPassword      string `json:"unlockPassword"`
 	Domain              string `json:"domain"`
 	SessionProtocol     string `json:"sessionProtocol"` // RDP | DIRECT_STREAM
+	HostOS              string `json:"hostOs,omitempty"`
 	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
 	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
 	AggressivePunch     bool   `json:"aggressivePunch"`
@@ -378,7 +377,15 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	if strings.TrimSpace(p.ID) == "" {
 		p.ID = newRandomProfileID()
 	}
-	p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
+	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
+	if p.HostOS == "darwin" {
+		p.SessionProtocol = SessionProtocolDirectStream
+		p.UseVirtualDisplay = false
+		p.PrivacyScreen = false
+		p.AutoUnlockWindows = false
+	} else {
+		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
+	}
 	p.TransportMode = normalizeTransportMode(p.TransportMode)
 	if p.Port <= 0 || p.Port > 65535 {
 		p.Port = 3389
@@ -475,6 +482,8 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 			p.Name = p.Host
 		case p.TunnelRoom != "":
 			p.Name = p.TunnelRoom
+		case p.HostOS == "darwin":
+			p.Name = "Mac 主机"
 		default:
 			p.Name = "Windows 主机"
 		}
@@ -562,14 +571,20 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 	}
 
 	nowMs := time.Now().UnixMilli()
+	pairedOS := tunnel.NormalizeHostOS(paired.HostOS)
 	if matchIdx >= 0 {
 		prev := existing[matchIdx]
+		effOS := firstNonEmptyStr(pairedOS, tunnel.NormalizeHostOS(prev.HostOS))
+		defaultFallbackName := "Windows 主机"
+		if effOS == "darwin" {
+			defaultFallbackName = "Mac 主机"
+		}
 		name := strings.TrimSpace(prev.Name)
-		if name == "" || name == "Windows 主机" {
+		if name == "" || name == "Windows 主机" || name == "Mac 主机" {
 			name = strings.TrimSpace(paired.HostName)
 		}
 		if name == "" {
-			name = "Windows 主机"
+			name = defaultFallbackName
 		}
 		transport := prev.TransportMode
 		if transport == "" || transport == TransportDirectTCP {
@@ -586,6 +601,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			Host:                preservedDirectHost,
 			Port:                rdpPort,
 			StreamPort:          streamPort,
+			HostOS:              effOS,
 			Username:            prev.Username,
 			Password:            prev.Password,
 			Domain:              prev.Domain,
@@ -631,7 +647,15 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		hostName = paired.Room
 	}
 	if hostName == "" {
-		hostName = "Windows 主机"
+		if pairedOS == "darwin" {
+			hostName = "Mac 主机"
+		} else {
+			hostName = "Windows 主机"
+		}
+	}
+	initProto := SessionProtocolRDP
+	if pairedOS == "darwin" {
+		initProto = SessionProtocolDirectStream
 	}
 	created := normalizeRemoteProfile(RemoteHostProfile{
 		ID:                  newRandomProfileID(),
@@ -639,7 +663,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		Host:                "",
 		Port:                rdpPort,
 		StreamPort:          streamPort,
-		SessionProtocol:     SessionProtocolRDP,
+		HostOS:              pairedOS,
+		SessionProtocol:     initProto,
 		TransportMode:       TransportP2PFirst,
 		AutoSwitchRelay:     true,
 		AggressivePunch:     true,

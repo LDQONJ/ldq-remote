@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -117,6 +118,7 @@ type ControlPacket struct {
 	Online           bool                  `json:"on,omitempty"`
 	HostLastSeenMs   int64                 `json:"hls,omitempty"`
 	WallpaperHash    string                `json:"wh,omitempty"`
+	HostOS           string                `json:"hos,omitempty"`
 	RelayRttMs       int64                 `json:"rrtt,omitempty"`
 	RelayDisabled    bool                  `json:"rd,omitempty"`
 	RelayMux         bool                  `json:"rmux,omitempty"`
@@ -140,6 +142,25 @@ type ControlPacket struct {
 var relayMuxMagic = [4]byte{0x1F, 'L', 'R', 'M'}
 
 const relayMuxHeaderBytes = 8 // [4B magic][4B uint32BE slotID]
+
+// NormalizeHostOS canonicalizes a host operating system tag across Windows, macOS (darwin), and Linux.
+func NormalizeHostOS(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "windows", "win", "win32":
+		return "windows"
+	case "darwin", "mac", "macos", "osx":
+		return "darwin"
+	case "linux":
+		return "linux"
+	default:
+		return ""
+	}
+}
+
+// CurrentHostOS returns the canonical OS identifier for the current process.
+func CurrentHostOS() string {
+	return NormalizeHostOS(runtime.GOOS)
+}
 
 func isRelayMuxPacket(b []byte) bool {
 	return len(b) > relayMuxHeaderBytes &&

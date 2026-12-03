@@ -226,12 +226,18 @@ function renderStatusOverview(snap) {
   document.getElementById("hostShortFp").textContent = snap.hostShortFingerprint || "未生成";
   document.getElementById("copyHostFpBtn").disabled = !snap.hostFingerprint;
 
+  const isDarwinHost = normalizeHostOSClient(snap.hostOs) === "darwin";
   const vddBadge = document.getElementById("metricVddBadge");
-  vddBadge.textContent = snap.vddInstalled ? "虚拟屏就绪" : "未安装虚拟屏";
-  vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}`;
-  vddBadge.title = snap.vddInstalled
-    ? (snap.vddDetail || "虚拟显示器驱动已就绪")
-    : "点击自动安装虚拟显示器驱动";
+  if (vddBadge) {
+    vddBadge.classList.toggle("hidden", isDarwinHost);
+    vddBadge.textContent = snap.vddInstalled ? "虚拟屏就绪" : "未安装虚拟屏";
+    vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}${isDarwinHost ? " hidden" : ""}`;
+    vddBadge.title = snap.vddInstalled
+      ? (snap.vddDetail || "虚拟显示器驱动已就绪")
+      : "点击自动安装虚拟显示器驱动";
+  }
+  document.getElementById("hostVddDivider")?.classList.toggle("hidden", isDarwinHost);
+  document.getElementById("hostVddRow")?.classList.toggle("hidden", isDarwinHost);
 
   document.getElementById("vddSettingsDetail").textContent = snap.vddInstalled
     ? `已就绪：${snap.vddDetail}`
@@ -2408,9 +2414,13 @@ function renderDeviceDetailCard() {
   const connectText = document.getElementById("ddConnectText");
   const connectChevron = heroTrigger?.querySelector(".dd-hero-connect-chevron");
 
+  const effHostOS = resolveProfileHostOS(p, st);
   if (heroImg) heroImg.src = wallpapers[p.id] || DEFAULT_WIN_WALLPAPER_URL;
-  if (osBadge) osBadge.innerHTML = windowsOsSvgIcon();
-  if (nameEl) nameEl.textContent = p.name || p.tunnelRoom || "Windows 主机";
+  if (osBadge) {
+    osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
+    osBadge.classList.toggle("is-mac", effHostOS === "darwin");
+  }
+  if (nameEl) nameEl.textContent = p.name || p.tunnelRoom || hostOsDisplayName(effHostOS);
   applyDetailHeroStatusBadge(statusEl, p, st, isActiveHost, sess, isProbingNow);
 
   if (heroTrigger) {
@@ -2708,8 +2718,32 @@ function renderActiveRemoteCard(session) {
   });
 }
 
+function normalizeHostOSClient(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "darwin" || s === "mac" || s === "macos" || s === "osx") return "darwin";
+  if (s === "windows" || s === "win" || s === "win32") return "windows";
+  if (s === "linux") return "linux";
+  return "";
+}
+
+function resolveProfileHostOS(profile, liveStatus) {
+  return normalizeHostOSClient(liveStatus?.hostOs || profile?.hostOs || "");
+}
+
+function hostOsDisplayName(hostOs) {
+  return normalizeHostOSClient(hostOs) === "darwin" ? "Mac 主机" : "Windows 主机";
+}
+
 function windowsOsSvgIcon() {
   return `<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.5L7.4 1.6V7.5H1V2.5ZM8.5 1.45L15 0.5V7.5H8.5V1.45ZM1 8.5H7.4V14.4L1 13.5V8.5ZM8.5 8.5H15V15.5L8.5 14.55V8.5Z"/></svg>`;
+}
+
+function macosOsSvgIcon(size = 11) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>`;
+}
+
+function hostOsSvgIcon(hostOs, size = 11) {
+  return normalizeHostOSClient(hostOs) === "darwin" ? macosOsSvgIcon(size) : windowsOsSvgIcon();
 }
 
 function androidOsSvgIcon(size = 14) {
@@ -2801,14 +2835,15 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
     const titleRow = document.createElement("div");
     titleRow.className = "client-title-row";
 
+    const effHostOS = resolveProfileHostOS(p, st);
     const osBadge = document.createElement("span");
-    osBadge.className = "device-os-badge";
-    osBadge.innerHTML = windowsOsSvgIcon();
+    osBadge.className = `device-os-badge${effHostOS === "darwin" ? " is-mac" : ""}`;
+    osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
     titleRow.appendChild(osBadge);
 
     const nameEl = document.createElement("span");
     nameEl.className = "client-name";
-    nameEl.textContent = p.name || "Windows 主机";
+    nameEl.textContent = p.name || hostOsDisplayName(effHostOS);
     titleRow.appendChild(nameEl);
 
     const isStream = p.sessionProtocol === "DIRECT_STREAM";
@@ -2966,15 +3001,18 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     blockHostInput: false,
   };
 
+  const liveSt = currentClientSnap?.hostStatuses?.[p.id];
+  const resolvedHostOS = resolveProfileHostOS(p, liveSt);
+  const fallbackHostName = hostOsDisplayName(resolvedHostOS);
   editingRemoteProfileId = p.id || "";
   editingRemoteSection = isNew || !REMOTE_EDITOR_SECTION_TITLES[sectionKey] ? "ALL" : sectionKey;
   const edTitleEl = document.getElementById("remoteEditorTitle");
   if (isNew) {
     edTitleEl.textContent = "手动添加远端电脑";
   } else if (editingRemoteSection !== "ALL") {
-    edTitleEl.textContent = `${REMOTE_EDITOR_SECTION_TITLES[editingRemoteSection]} · ${p.name || p.tunnelRoom || "Windows 主机"}`;
+    edTitleEl.textContent = `${REMOTE_EDITOR_SECTION_TITLES[editingRemoteSection]} · ${p.name || p.tunnelRoom || fallbackHostName}`;
   } else {
-    edTitleEl.textContent = `编辑配置 · ${p.name || "Windows 主机"}`;
+    edTitleEl.textContent = `编辑配置 · ${p.name || fallbackHostName}`;
   }
   const delBtn = document.getElementById("remoteEditorDeleteBtn");
   const edHint = document.getElementById("remoteEditorHint");
@@ -2990,8 +3028,9 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reUnlockPasswordInput").type = "password";
   document.getElementById("reToggleUnlockPassBtn").textContent = "显示";
 
-  const initialIsStream = p.sessionProtocol === "DIRECT_STREAM";
+  const initialIsStream = resolvedHostOS === "darwin" || p.sessionProtocol === "DIRECT_STREAM";
   editorState = {
+    hostOS: resolvedHostOS,
     sessionProtocol: initialIsStream ? "DIRECT_STREAM" : "RDP",
     transportMode: (initialIsStream && p.transportMode === "DIRECT_TCP") ? "P2P_FIRST" : (p.transportMode || "P2P_FIRST"),
     fullscreen: p.fullscreen !== false,
@@ -3141,6 +3180,10 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
 }
 
 function syncRemoteEditorUI() {
+  const isMacTarget = editorState.hostOS === "darwin";
+  if (isMacTarget) {
+    editorState.sessionProtocol = "DIRECT_STREAM";
+  }
   const isStream = editorState.sessionProtocol === "DIRECT_STREAM";
   if (isStream && editorState.transportMode === "DIRECT_TCP") {
     editorState.transportMode = "P2P_FIRST";
@@ -3148,13 +3191,20 @@ function syncRemoteEditorUI() {
   const userBlank = !document.getElementById("reUsernameInput").value.trim();
   const passBlank = !document.getElementById("rePasswordInput").value;
   const unlockPassBlank = !document.getElementById("reUnlockPasswordInput").value;
-  const autoUnlock = document.getElementById("reAutoUnlockCheck").checked;
+  const autoUnlock = !isMacTarget && document.getElementById("reAutoUnlockCheck").checked;
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
-  document.getElementById("reUnlockPassField").classList.toggle("hidden", !autoUnlock);
-  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", !isStream || !(autoUnlock && unlockPassBlank));
+  document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", isMacTarget);
+  document.getElementById("rePrivacyScreenRow")?.classList.toggle("hidden", isMacTarget);
+  document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isMacTarget);
+  document.getElementById("reUnlockPassField").classList.toggle("hidden", isMacTarget || !autoUnlock);
+  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isMacTarget || !isStream || !(autoUnlock && unlockPassBlank));
 
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
+    const disabled = isMacTarget && c.dataset.val === "RDP";
+    c.disabled = disabled;
+    c.classList.toggle("is-disabled", disabled);
+    c.title = disabled ? "macOS 被控端仅支持串流模式" : "";
     c.classList.toggle("selected", c.dataset.val === editorState.sessionProtocol);
   });
   document.querySelectorAll("#reTransportChips .chip").forEach((c) => {
@@ -3183,8 +3233,12 @@ function syncRemoteEditorUI() {
     ? "将被控端声音转发至本机播放"
     : "对应 Windows RDP 音频模式 audiomode:0";
 
-  const vddOn = document.getElementById("reVirtualDisplayCheck").checked;
+  const vddOn = !isMacTarget && document.getElementById("reVirtualDisplayCheck").checked;
   const privChk = document.getElementById("rePrivacyScreenCheck");
+  if (isMacTarget) {
+    document.getElementById("reVirtualDisplayCheck").checked = false;
+    document.getElementById("reAutoUnlockCheck").checked = false;
+  }
   privChk.disabled = !vddOn;
   if (!vddOn) privChk.checked = false;
 
@@ -3382,6 +3436,10 @@ function wireRemoteClientEvents() {
   };
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
     c.onclick = () => {
+      if (editorState.hostOS === "darwin" && c.dataset.val === "RDP") {
+        showToast("macOS 被控端仅支持串流模式 (DirectStream)");
+        return;
+      }
       const prevIsStream = editorState.sessionProtocol === "DIRECT_STREAM";
       const curPort = Number(document.getElementById("rePortInput").value);
       if (curPort > 0 && !prevIsStream) {
@@ -3632,6 +3690,7 @@ function wireRemoteClientEvents() {
       unlockPassword: document.getElementById("reUnlockPasswordInput").value,
       domain: document.getElementById("reDomainInput").value.trim(),
       sessionProtocol: editorState.sessionProtocol,
+      hostOs: editorState.hostOS || "",
       transportMode: effectiveTransport,
       autoSwitchRelay: document.getElementById("reAutoSwitchCheck").checked,
       aggressivePunch: document.getElementById("reAggressivePunchCheck").checked,
