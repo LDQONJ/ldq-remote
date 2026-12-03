@@ -116,25 +116,43 @@ function Ensure-WinResTool {
         return $script:WinResExe
     }
 
-    $cachedToolDir = Join-Path (& go env GOMODCACHE) "github.com\tc-hib\go-winres@v0.3.3"
-    if (-not (Test-Path $cachedToolDir)) {
-        Write-Warning "go-winres not found in PATH or GOMODCACHE; keeping existing .syso files"
-        return $null
-    }
-
     $objDir = Join-Path $RepoRoot "build\obj"
     New-Item -ItemType Directory -Force $objDir | Out-Null
     $localExe = Join-Path $objDir "go-winres.exe"
-    Push-Location $cachedToolDir
-    try {
-        Invoke-NativeChecked "build cached go-winres helper -> build\obj\go-winres.exe" {
-            & go build -o $localExe .
-        }
-    } finally {
-        Pop-Location
+    if (Test-Path $localExe) {
+        $script:WinResExe = $localExe
+        return $script:WinResExe
     }
-    $script:WinResExe = $localExe
-    return $script:WinResExe
+
+    $cachedToolDir = Join-Path (& go env GOMODCACHE) "github.com\tc-hib\go-winres@v0.3.3"
+    if (Test-Path $cachedToolDir) {
+        Push-Location $cachedToolDir
+        try {
+            Invoke-NativeChecked "build cached go-winres helper -> build\obj\go-winres.exe" {
+                & go build -o $localExe .
+            }
+        } finally {
+            Pop-Location
+        }
+        $script:WinResExe = $localExe
+        return $script:WinResExe
+    }
+
+    $prevGoBin = $env:GOBIN
+    try {
+        $env:GOBIN = $objDir
+        & go install github.com/tc-hib/go-winres@v0.3.3
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $localExe)) {
+            $script:WinResExe = $localExe
+            return $script:WinResExe
+        }
+    } catch {
+    } finally {
+        $env:GOBIN = $prevGoBin
+    }
+
+    Write-Warning "go-winres not found in PATH or GOMODCACHE; skipping resource generation"
+    return $null
 }
 
 function Sync-WinRes {
