@@ -717,6 +717,71 @@ inline uint16_t unpackMoveY(uint32_t packed) {
   return static_cast<uint16_t>(packed & 0xFFFFU);
 }
 
+inline int64_t computeMouseMoveMinIntervalMs(double rttMs) {
+  if (rttMs > 250.0) return 25;
+  if (rttMs > 80.0) return 14;
+  if (rttMs > 20.0) return 8;
+  return 4;
+}
+
+struct MouseMoveCoalesceState {
+  bool hasPending = false;
+  uint32_t pendingPacked = 0;
+  bool hasSentMove = false;
+  int64_t lastMoveSentUs = 0;
+
+  void reset() {
+    hasPending = false;
+    pendingPacked = 0;
+    hasSentMove = false;
+    lastMoveSentUs = 0;
+  }
+
+  void setPending(uint16_t x, uint16_t y) {
+    pendingPacked = packMoveCoords(x, y);
+    hasPending = true;
+  }
+
+  bool takePending(uint16_t& outX, uint16_t& outY) {
+    if (!hasPending) return false;
+    hasPending = false;
+    outX = unpackMoveX(pendingPacked);
+    outY = unpackMoveY(pendingPacked);
+    return true;
+  }
+
+  void clearPending() {
+    hasPending = false;
+  }
+
+  void noteMoveSent(int64_t nowUs) {
+    hasSentMove = true;
+    lastMoveSentUs = nowUs;
+  }
+
+  bool pollReadyToSend(
+      int64_t nowUs,
+      double rttMs,
+      uint16_t& outX,
+      uint16_t& outY,
+      int64_t& outWaitUs) {
+    if (!hasPending) {
+      outWaitUs = 0;
+      return false;
+    }
+    const int64_t minIntervalUs = computeMouseMoveMinIntervalMs(rttMs) * 1000LL;
+    const int64_t elapsedUs = std::max<int64_t>(0, nowUs - lastMoveSentUs);
+    if (!hasSentMove || elapsedUs >= minIntervalUs) {
+      outWaitUs = 0;
+      takePending(outX, outY);
+      noteMoveSent(nowUs);
+      return true;
+    }
+    outWaitUs = minIntervalUs - elapsedUs;
+    return false;
+  }
+};
+
 inline bool sendAll(SOCKET sock, const uint8_t* data, size_t len) {
   size_t off = 0;
   while (off < len) {

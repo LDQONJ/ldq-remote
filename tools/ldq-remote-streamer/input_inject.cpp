@@ -571,15 +571,27 @@ void inject_key_scancode(uint16_t scancode, bool is_down, bool extended) {
   send_tagged_input(1, &in);
 }
 
-void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h) {
-  ensure_input_desktop();
+INPUT build_absolute_mouse_move_input(
+    const DesktopRect& rect,
+    uint16_t x,
+    uint16_t y,
+    uint32_t stream_w,
+    uint32_t stream_h) {
   LONG vx = 0, vy = 0;
   map_to_virtual_desktop(rect, x, y, stream_w, stream_h, vx, vy);
   INPUT in{};
   in.type = INPUT_MOUSE;
   in.mi.dx = vx;
   in.mi.dy = vy;
-  in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
+  // Omit MOUSEEVENTF_MOVE_NOCOALESCE so win32k can coalesce intermediate WM_MOUSEMOVE
+  // messages when slow soft-GPU/GDI windows (e.g. Explorer selection marquee) fall behind.
+  in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  return in;
+}
+
+void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h) {
+  ensure_input_desktop();
+  INPUT in = build_absolute_mouse_move_input(rect, x, y, stream_w, stream_h);
   send_tagged_input(1, &in);
 }
 
@@ -1955,6 +1967,35 @@ int run_host_input_block_self_test() {
   }
 
   std::printf("[input-block-test] PASS filter logic (remote allowed, physical blocked, no stuck modifiers) and hook lifecycle\n");
+  return 0;
+}
+
+int run_mouse_move_coalesce_self_test() {
+  const DesktopRect vscreen{
+      ::GetSystemMetrics(SM_XVIRTUALSCREEN),
+      ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+      std::max(1, ::GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+      std::max(1, ::GetSystemMetrics(SM_CYVIRTUALSCREEN))};
+  const INPUT mid = build_absolute_mouse_move_input(vscreen, 960, 600, 1920, 1200);
+  if (mid.type != INPUT_MOUSE) {
+    std::fprintf(stderr, "[mouse-move-test] FAILED expected INPUT_MOUSE\n");
+    return 1;
+  }
+  const DWORD requiredFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  if ((mid.mi.dwFlags & requiredFlags) != requiredFlags) {
+    std::fprintf(stderr, "[mouse-move-test] FAILED missing required move flags (0x%lx)\n", mid.mi.dwFlags);
+    return 1;
+  }
+  if ((mid.mi.dwFlags & MOUSEEVENTF_MOVE_NOCOALESCE) != 0) {
+    std::fprintf(stderr, "[mouse-move-test] FAILED MOUSEEVENTF_MOVE_NOCOALESCE must not be set\n");
+    return 1;
+  }
+  if (mid.mi.dx < 32000 || mid.mi.dx > 33500 || mid.mi.dy < 32000 || mid.mi.dy > 33500) {
+    std::fprintf(stderr, "[mouse-move-test] FAILED unexpected center mapping (%ld,%ld)\n", mid.mi.dx, mid.mi.dy);
+    return 1;
+  }
+
+  std::printf("[mouse-move-test] PASS absolute mouse move allows win32k coalescing and maps coordinates cleanly\n");
   return 0;
 }
 

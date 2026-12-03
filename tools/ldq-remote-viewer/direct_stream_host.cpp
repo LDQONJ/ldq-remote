@@ -18,6 +18,35 @@ int64_t steadyMsNow() {
       .count();
 }
 
+int64_t steadyUsNow() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Keep 1ms timer resolution active on the send thread so 4-8ms move coalescing
+// waits do not quantize to 15.6ms Windows system ticks when audio redirection is off.
+struct ScopedViewerTimerRes {
+  using FnPeriod = UINT(WINAPI*)(UINT);
+  HMODULE winmm = nullptr;
+  FnPeriod endPeriod = nullptr;
+  UINT periodMs = 0;
+
+  explicit ScopedViewerTimerRes(UINT ms) {
+    winmm = ::LoadLibraryW(L"winmm.dll");
+    if (!winmm) return;
+    auto beginPeriod = reinterpret_cast<FnPeriod>(::GetProcAddress(winmm, "timeBeginPeriod"));
+    endPeriod = reinterpret_cast<FnPeriod>(::GetProcAddress(winmm, "timeEndPeriod"));
+    if (beginPeriod && endPeriod && beginPeriod(ms) == 0) {
+      periodMs = ms;
+    }
+  }
+  ~ScopedViewerTimerRes() {
+    if (periodMs != 0 && endPeriod) endPeriod(periodMs);
+    if (winmm) ::FreeLibrary(winmm);
+  }
+};
+
 double computeDecayedSpikeMs(double baseMs, int64_t atMs, int64_t nowMs) {
   if (baseMs <= 0.0 || atMs <= 0) return 0.0;
   int64_t ageMs = nowMs - atMs;
@@ -228,6 +257,11 @@ void DirectStreamHost::startNetworkThreads() {
     lastStatsFrames_ = 0;
     lastTunnelMetrics_ = {};
   }
+  latestTunnelRttMs_.store(0);
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    moveState_.reset();
+  }
 
   // Enqueue initial HELLO (+ optional Windows unlock password) right at start.
   uint32_t initW = 1920, initH = 1080;
@@ -282,7 +316,7 @@ void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
 
   std::lock_guard<std::mutex> lk(sendMu_);
   sendQueue_.clear();
-  hasPendingMove_.store(false);
+  moveState_.reset();
 }
 
 void DirectStreamHost::reconnect(const std::string& host, int port) {
@@ -330,7 +364,19 @@ void DirectStreamHost::enqueuePacket(uint8_t type, std::vector<uint8_t> payload)
   if (stopRequested_.load()) return;
   {
     std::lock_guard<std::mutex> lk(sendMu_);
-    if (sendQueue_.size() >= 256) {
+    if (type == stream::MSG_MOUSE_BUTTON) {
+      // Button events carry the current stream coordinates; drop any stale move before clicking.
+      moveState_.clearPending();
+    } else if (type == stream::MSG_MOUSE_SCROLL || type == stream::MSG_KEY_EVENT) {
+      uint16_t mx = 0, my = 0;
+      if (moveState_.takePending(mx, my)) {
+        while (sendQueue_.size() >= 256) {
+          sendQueue_.pop_front();
+        }
+        sendQueue_.push_back(OutboundPacket{stream::MSG_MOUSE_MOVE, stream::encodeMouseMove(mx, my)});
+      }
+    }
+    while (sendQueue_.size() >= 256) {
       sendQueue_.pop_front();
     }
     sendQueue_.push_back(OutboundPacket{type, std::move(payload)});
@@ -339,8 +385,11 @@ void DirectStreamHost::enqueuePacket(uint8_t type, std::vector<uint8_t> payload)
 }
 
 void DirectStreamHost::enqueueMouseMove(uint16_t x, uint16_t y) {
-  pendingMovePacked_.store(stream::packMoveCoords(x, y));
-  hasPendingMove_.store(true);
+  if (stopRequested_.load()) return;
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    moveState_.setPending(x, y);
+  }
   sendCv_.notify_one();
 }
 
@@ -374,26 +423,39 @@ void DirectStreamHost::releaseAllHeldKeys() {
 }
 
 void DirectStreamHost::sendThreadLoop() {
+  ScopedViewerTimerRes timerRes1Ms(1);
   for (;;) {
     OutboundPacket pkt;
+    bool hasQueuedPkt = false;
     bool hasMove = false;
-    uint32_t packedMove = 0;
+    uint16_t moveX = 0, moveY = 0;
 
     {
       std::unique_lock<std::mutex> lk(sendMu_);
-      sendCv_.wait(lk, [&]() {
-        return stopRequested_.load() || hasPendingMove_.load() || !sendQueue_.empty();
-      });
-      if (stopRequested_.load()) break;
-      if (hasPendingMove_.exchange(false)) {
-        packedMove = pendingMovePacked_.load();
-        hasMove = true;
-      } else if (!sendQueue_.empty()) {
-        pkt = std::move(sendQueue_.front());
-        sendQueue_.pop_front();
-      } else {
-        continue;
+      for (;;) {
+        if (stopRequested_.load()) break;
+        if (!sendQueue_.empty()) {
+          pkt = std::move(sendQueue_.front());
+          sendQueue_.pop_front();
+          if (pkt.type == stream::MSG_MOUSE_MOVE) {
+            moveState_.noteMoveSent(steadyUsNow());
+          }
+          hasQueuedPkt = true;
+          break;
+        }
+        int64_t waitUs = 0;
+        const double rttMs = static_cast<double>(latestTunnelRttMs_.load());
+        if (moveState_.pollReadyToSend(steadyUsNow(), rttMs, moveX, moveY, waitUs)) {
+          hasMove = true;
+          break;
+        }
+        if (waitUs > 0) {
+          sendCv_.wait_for(lk, std::chrono::microseconds(waitUs));
+        } else {
+          sendCv_.wait(lk);
+        }
       }
+      if (stopRequested_.load()) break;
     }
 
     SOCKET s = INVALID_SOCKET;
@@ -403,13 +465,13 @@ void DirectStreamHost::sendThreadLoop() {
     }
     if (s == INVALID_SOCKET) break;
 
-    if (hasMove) {
-      auto mv = stream::encodeMouseMove(stream::unpackMoveX(packedMove), stream::unpackMoveY(packedMove));
-      if (!stream::sendFramedPacket(s, stream::MSG_MOUSE_MOVE, mv.data(), mv.size())) {
+    if (hasQueuedPkt) {
+      if (!stream::sendFramedPacket(s, pkt.type, pkt.payload.data(), pkt.payload.size())) {
         break;
       }
-    } else {
-      if (!stream::sendFramedPacket(s, pkt.type, pkt.payload.data(), pkt.payload.size())) {
+    } else if (hasMove) {
+      auto mv = stream::encodeMouseMove(moveX, moveY);
+      if (!stream::sendFramedPacket(s, stream::MSG_MOUSE_MOVE, mv.data(), mv.size())) {
         break;
       }
     }
@@ -681,6 +743,7 @@ void DirectStreamHost::recvThreadLoop() {
       case stream::MSG_TUNNEL_METRICS: {
         stream::TunnelMetrics tm{};
         if (stream::parseTunnelMetrics(body.data(), body.size(), tm)) {
+          latestTunnelRttMs_.store(tm.rttMs);
           std::lock_guard<std::mutex> lk(statsMu_);
           if (tm.hostRetransTotal < 0 && lastTunnelMetrics_.hostRetransTotal >= 0) {
             tm.hostRetransTotal = lastTunnelMetrics_.hostRetransTotal;

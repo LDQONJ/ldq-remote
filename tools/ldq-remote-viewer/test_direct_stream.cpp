@@ -163,6 +163,27 @@ void testCoordinateMappingAndClipboard() {
   idleZero.visible = true;
   assert(shouldIgnoreIdleOriginCursor(idleZero, false, false, 0, 0));
   assert(!shouldIgnoreIdleOriginCursor(idleZero, true, false, 0, 0));
+
+  assert(computeMouseMoveMinIntervalMs(5.0) == 4);
+  assert(computeMouseMoveMinIntervalMs(65.0) == 8);
+  assert(computeMouseMoveMinIntervalMs(150.0) == 14);
+  assert(computeMouseMoveMinIntervalMs(300.0) == 25);
+
+  MouseMoveCoalesceState mv{};
+  uint16_t mx = 0, my = 0;
+  int64_t waitUs = 0;
+  mv.setPending(100, 100);
+  mv.setPending(120, 130);
+  assert(mv.pollReadyToSend(1000, 65.0, mx, my, waitUs) && waitUs == 0);
+  assert(mx == 120 && my == 130);
+  mv.setPending(200, 220);
+  assert(!mv.pollReadyToSend(4000, 65.0, mx, my, waitUs) && waitUs == 5000);
+  mv.setPending(260, 280);
+  assert(mv.pollReadyToSend(9000, 65.0, mx, my, waitUs) && waitUs == 0);
+  assert(mx == 260 && my == 280);
+  mv.setPending(300, 310);
+  mv.clearPending();
+  assert(!mv.pollReadyToSend(20000, 65.0, mx, my, waitUs) && waitUs == 0);
 }
 
 void testViewerJsonAndLoopbackFraming() {

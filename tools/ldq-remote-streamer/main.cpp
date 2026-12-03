@@ -2058,6 +2058,7 @@ int main(int argc, char** argv) {
   bool caret_test = false;
   bool extend_test = false;
   bool input_block_test = false;
+  bool mouse_move_test = false;
   bool native_size = false;
   bool vdd_test = false;
   bool restore_displays = false;
@@ -2094,6 +2095,8 @@ int main(int argc, char** argv) {
       extend_test = true;
     } else if (arg == "--input-block-test") {
       input_block_test = true;
+    } else if (arg == "--mouse-move-test") {
+      mouse_move_test = true;
     } else if (arg == "--native-size") {
       native_size = true;
     } else if (arg == "--vdd-test") {
@@ -2241,6 +2244,11 @@ int main(int argc, char** argv) {
   }
   if (input_block_test) {
     rc = ldq::run_host_input_block_self_test();
+    ::CoUninitialize();
+    return rc;
+  }
+  if (mouse_move_test) {
+    rc = ldq::run_mouse_move_coalesce_self_test();
     ::CoUninitialize();
     return rc;
   }

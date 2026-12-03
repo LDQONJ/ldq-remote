@@ -152,8 +152,8 @@ class DirectStreamHost {
   std::mutex sendMu_;
   std::condition_variable sendCv_;
   std::deque<OutboundPacket> sendQueue_;
-  std::atomic<uint32_t> pendingMovePacked_{0};
-  std::atomic<bool> hasPendingMove_{false};
+  stream::MouseMoveCoalesceState moveState_{};
+  std::atomic<uint16_t> latestTunnelRttMs_{0};
 
   std::atomic<uint32_t> streamW_{1920};
   std::atomic<uint32_t> streamH_{1080};
