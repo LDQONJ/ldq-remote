@@ -12,13 +12,9 @@
 
 </div>
 
-<!--
-📸 封面与界面截图预留位（准备好图片并放入 docs/images/ 后，取消对应注释即可展示）：
-
 <p align="center">
   <img src="./docs/images/banner.png" alt="LDQ Remote Preview" width="820" />
 </p>
--->
 
 **LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端/被控端**、**Android 客户端** 与 **Linux 中转服务端**。
 
