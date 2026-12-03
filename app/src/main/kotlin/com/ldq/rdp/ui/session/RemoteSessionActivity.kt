@@ -51,6 +51,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -108,6 +109,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -115,6 +119,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
@@ -139,6 +144,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.input.AccessoryKeyAction
+import com.ldq.rdp.input.AccessoryKeyController
+import com.ldq.rdp.input.AccessoryKeyTiming
 import com.ldq.rdp.input.CustomShortcutCatalog
 import com.ldq.rdp.input.CustomShortcutItem
 import com.ldq.rdp.input.ConnectedPeripheral
@@ -146,9 +154,8 @@ import com.ldq.rdp.input.ImeViewportPanCalculator
 import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.input.RdpInputSessionBridge
-import com.ldq.rdp.input.RdpScancode
 import com.ldq.rdp.input.SoftKeyboardDispatcher
-import com.ldq.rdp.input.SoftKeyboardStickyModifiers
+import com.ldq.rdp.input.SoftKeyboardHeldModifiers
 import com.ldq.rdp.input.TouchpadMouseButtonRouter
 import com.ldq.rdp.input.VirtualTouchpadController
 import com.ldq.rdp.input.WindowsScancodeMap
@@ -199,6 +206,7 @@ import com.ldq.rdp.ui.components.PanelQuickTileRow
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
+import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
@@ -220,9 +228,11 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class RemoteSessionActivity : ComponentActivity() {
   private lateinit var session: RemoteSessionCoordinator.ActiveSession
@@ -241,7 +251,7 @@ class RemoteSessionActivity : ComponentActivity() {
   private val multiControlEnabledState = mutableStateOf(false)
   private val liveCursorState = mutableStateOf(CursorVisualState(visible = false))
   private val softKeyboardActiveState = mutableStateOf(false)
-  private val stickyModifiersState = mutableStateOf(SoftKeyboardStickyModifiers())
+  private val heldModifiersState = mutableStateOf(SoftKeyboardHeldModifiers())
   private val imeComposingTextState = mutableStateOf("")
   private val customShortcutsState = mutableStateOf<List<CustomShortcutItem>>(CustomShortcutCatalog.defaultShortcuts())
   private val extendUiState = mutableStateOf(ExtendUiState())
@@ -249,10 +259,26 @@ class RemoteSessionActivity : ComponentActivity() {
   private val uiPrefs by lazy {
     getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
   }
+  private val accessoryKeyController by lazy {
+    AccessoryKeyController(
+      sendKey = { sc, isDown -> if (!isEffectiveViewOnly()) engine.sendKey(sc, isDown) },
+      sendText = { text -> if (!isEffectiveViewOnly()) engine.sendText(text) },
+      onCtrlAltDel = {
+        if (!isEffectiveViewOnly()) {
+          engine.sendCtrlAltDel()
+        }
+      },
+      onHeldModifiersChanged = { next ->
+        heldModifiersState.value = next
+      },
+    )
+  }
   private val softKeyboardDispatcher by lazy {
     SoftKeyboardDispatcher(
       sendKey = { sc, isDown -> if (!isEffectiveViewOnly()) engine.sendKey(sc, isDown) },
       sendText = { text -> if (!isEffectiveViewOnly()) engine.sendText(text) },
+      beforeDispatch = { accessoryKeyController.flushPendingModifiers() },
+      heldModifiersProvider = { heldModifiersState.value },
     )
   }
   private var manualDisconnect = false
@@ -267,8 +293,8 @@ class RemoteSessionActivity : ComponentActivity() {
 
   private fun disableSoftKeyboardForViewOnly() {
     softKeyboardActiveState.value = false
-    softKeyboardDispatcher.releaseDanglingModifiers()
-    stickyModifiersState.value = SoftKeyboardStickyModifiers()
+    accessoryKeyController.releaseAll()
+    heldModifiersState.value = SoftKeyboardHeldModifiers()
     imeComposingTextState.value = ""
     surfaceView?.setSoftKeyboardActive(false)
   }
@@ -445,7 +471,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val isMuted by RemoteSessionCoordinator.isMuted.collectAsStateWithLifecycle()
         val sessionViewOnly by RemoteSessionCoordinator.isViewOnly.collectAsStateWithLifecycle()
         val softKeyboardActive by softKeyboardActiveState
-        val stickyModifiers by stickyModifiersState
+        val heldModifiers by heldModifiersState
         val imeComposingText by imeComposingTextState
         val customShortcuts by customShortcutsState
         val curExtendState by extendUiState
@@ -543,7 +569,8 @@ class RemoteSessionActivity : ComponentActivity() {
           hasOverlayPermission = hasOverlayPerm,
           overlayRegistry = overlayBoundsRegistry,
           softKeyboardActive = softKeyboardActive,
-          stickyModifiers = stickyModifiers,
+          heldModifiers = heldModifiers,
+          accessoryKeyController = accessoryKeyController,
           imeComposingText = imeComposingText,
           customShortcuts = customShortcuts,
           caretState = caretState,
@@ -588,8 +615,8 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             softKeyboardActiveState.value = enable
             if (!enable) {
-              softKeyboardDispatcher.releaseDanglingModifiers()
-              stickyModifiersState.value = SoftKeyboardStickyModifiers()
+              accessoryKeyController.releaseAll()
+              heldModifiersState.value = SoftKeyboardHeldModifiers()
               imeComposingTextState.value = ""
             }
             surfaceView?.setSoftKeyboardActive(enable)
@@ -598,15 +625,6 @@ class RemoteSessionActivity : ComponentActivity() {
             if (softKeyboardActiveState.value && !isEffectiveViewOnly()) {
               surfaceView?.setSoftKeyboardActive(true)
             }
-          },
-          onUpdateStickyModifiers = { next -> stickyModifiersState.value = next },
-          onDispatchAccessoryKey = { sc ->
-            if (isEffectiveViewOnly()) return@RemoteSessionScreen
-            stickyModifiersState.value = softKeyboardDispatcher.dispatchKeyTap(sc, stickyModifiersState.value)
-          },
-          onDispatchCustomShortcut = { item ->
-            if (isEffectiveViewOnly()) return@RemoteSessionScreen
-            stickyModifiersState.value = softKeyboardDispatcher.dispatchShortcut(item, stickyModifiersState.value)
           },
           onUpdateCustomShortcuts = { next ->
             customShortcutsState.value = next
@@ -634,31 +652,27 @@ class RemoteSessionActivity : ComponentActivity() {
                 onCaptureStateChanged = { captured -> hasPointerCaptureState.value = captured },
                 isOverlayPointBlocked = { wx, wy -> overlayBoundsRegistry.contains(wx, wy, marginPx) },
                 onImeCommitText = { text ->
-                  stickyModifiersState.value = softKeyboardDispatcher.dispatchCommittedText(
-                    text = text,
-                    sticky = stickyModifiersState.value,
-                  )
+                  softKeyboardDispatcher.dispatchCommittedText(text)
                 },
                 onImeComposingChanged = { comp -> imeComposingTextState.value = comp },
                 onImeDeleteBackward = { count ->
-                  stickyModifiersState.value = softKeyboardDispatcher.dispatchDeleteBackward(
-                    count = count,
-                    sticky = stickyModifiersState.value,
-                  )
+                  softKeyboardDispatcher.dispatchDeleteBackward(count)
                 },
                 onImeKeyEvent = { keyCode, isDown, unicodeChar ->
-                  val (handled, next) = softKeyboardDispatcher.dispatchImeKeyEvent(
+                  softKeyboardDispatcher.dispatchImeKeyEvent(
                     keyCode = keyCode,
                     isDown = isDown,
                     unicodeChar = unicodeChar,
-                    sticky = stickyModifiersState.value,
                   )
-                  stickyModifiersState.value = next
-                  handled
                 },
                 onImeActionEnter = {
                   WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ENTER)?.let { sc ->
-                    stickyModifiersState.value = softKeyboardDispatcher.dispatchKeyTap(sc, stickyModifiersState.value)
+                    softKeyboardDispatcher.dispatchKeyTap(sc)
+                  }
+                },
+                onBeforePointerInteraction = {
+                  if (!isEffectiveViewOnly()) {
+                    accessoryKeyController.flushPendingModifiers()
                   }
                 },
               ).also { sv ->
@@ -938,6 +952,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
   override fun onPause() {
     if (::session.isInitialized) {
+      accessoryKeyController.releaseAll()
       if (!RemoteSessionCoordinator.isFloatingMode.value) {
         engine.setForeground(false)
       }
@@ -949,6 +964,9 @@ class RemoteSessionActivity : ComponentActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (!::session.isInitialized) return
+    if (!hasFocus) {
+      accessoryKeyController.releaseAll()
+    }
     RdpInputSessionBridge.updateWindowFocus(hasFocus)
     if (hasFocus) {
       configureImmersiveFullscreen()
@@ -992,7 +1010,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
     debugNetemReceiver = null
     if (::session.isInitialized) {
-      softKeyboardDispatcher.releaseDanglingModifiers()
+      accessoryKeyController.releaseAll()
       RemoteSessionCoordinator.detachActivityFinishCallback(finishFromOverlayCallback)
       RdpInputSessionBridge.detachSession(engine)
       if ((manualDisconnect || isFinishing) && !RemoteSessionCoordinator.isFloatingMode.value) {
@@ -1264,7 +1282,8 @@ private fun RemoteSessionScreen(
   hasOverlayPermission: Boolean,
   overlayRegistry: OverlayBoundsRegistry,
   softKeyboardActive: Boolean,
-  stickyModifiers: SoftKeyboardStickyModifiers,
+  heldModifiers: SoftKeyboardHeldModifiers,
+  accessoryKeyController: AccessoryKeyController,
   imeComposingText: String,
   customShortcuts: List<CustomShortcutItem>,
   caretState: CaretFocusState,
@@ -1281,9 +1300,6 @@ private fun RemoteSessionScreen(
   surfaceViewWindowOffsetProvider: () -> Pair<Float, Float>,
   onToggleSoftKeyboard: (Boolean) -> Unit,
   onRestoreSoftKeyboardFocus: () -> Unit,
-  onUpdateStickyModifiers: (SoftKeyboardStickyModifiers) -> Unit,
-  onDispatchAccessoryKey: (RdpScancode) -> Unit,
-  onDispatchCustomShortcut: (CustomShortcutItem) -> Unit,
   onUpdateCustomShortcuts: (List<CustomShortcutItem>) -> Unit,
   onEnsurePointerCapture: () -> Unit,
   onCreateSurfaceView: (Context) -> RdpSurfaceView,
@@ -3396,6 +3412,18 @@ private fun RemoteSessionScreen(
     if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !toolbarExpanded && !viewOnly) {
       val panStepPx = with(imeDensity) { 80.dp.toPx() }
       val curBarHeightPx = (rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx).toFloat()
+      LaunchedEffect(
+        toolbarExpanded,
+        viewOnly,
+        showShortcutEditor,
+        showPortForwardDialog,
+        showFileTransferPage,
+        imePhase.isClosing,
+      ) {
+        if (toolbarExpanded || viewOnly || showShortcutEditor || showPortForwardDialog || showFileTransferPage || imePhase.isClosing) {
+          accessoryKeyController.releaseAll()
+        }
+      }
       SoftKeyboardAccessoryBar(
         modifier = Modifier
           .align(Alignment.BottomCenter)
@@ -3411,7 +3439,8 @@ private fun RemoteSessionScreen(
             }
           }
           .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar"),
-        stickyModifiers = stickyModifiers,
+        heldModifiers = heldModifiers,
+        controller = accessoryKeyController,
         composingPreview = imeComposingText,
         customShortcuts = customShortcuts,
         canPanUp = imeVisible && maxPanPx > 0f && currentTargetPanPx < maxPanPx - 1f,
@@ -3432,13 +3461,14 @@ private fun RemoteSessionScreen(
             maxPanPx = maxPanPx,
           )
         },
-        onUpdateStickyModifiers = onUpdateStickyModifiers,
-        onDispatchKey = onDispatchAccessoryKey,
-        onDispatchCustomShortcut = onDispatchCustomShortcut,
         onOpenShortcutEditor = { showShortcutEditor = true },
         onSyncClipboard = onSyncClipboard,
         onDismissKeyboard = { onToggleSoftKeyboard(false) },
       )
+    } else {
+      LaunchedEffect(accessoryKeyController) {
+        accessoryKeyController.releaseAll()
+      }
     }
 
     if (showShortcutEditor) {
@@ -5287,20 +5317,45 @@ private fun DraggableFloatingIconButton(
 @Composable
 private fun SoftKeyboardAccessoryBar(
   modifier: Modifier = Modifier,
-  stickyModifiers: SoftKeyboardStickyModifiers,
+  heldModifiers: SoftKeyboardHeldModifiers,
+  controller: AccessoryKeyController,
   composingPreview: String,
   customShortcuts: List<CustomShortcutItem>,
   canPanUp: Boolean,
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
   onManualPanDown: () -> Unit,
-  onUpdateStickyModifiers: (SoftKeyboardStickyModifiers) -> Unit,
-  onDispatchKey: (RdpScancode) -> Unit,
-  onDispatchCustomShortcut: (CustomShortcutItem) -> Unit,
   onOpenShortcutEditor: () -> Unit,
   onSyncClipboard: () -> Unit,
   onDismissKeyboard: () -> Unit,
 ) {
+  DisposableEffect(controller) {
+    onDispose {
+      controller.releaseAll()
+    }
+  }
+
+  val modifierKeys = remember {
+    listOfNotNull(
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)?.let { "Ctrl" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)?.let { "Alt" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)?.let { "Win" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let { "Shift" to it },
+    )
+  }
+  val quickKeys = remember {
+    listOfNotNull(
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ESCAPE)?.let { "Esc" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_TAB)?.let { "Tab" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_FORWARD_DEL)?.let { "Del" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_LEFT)?.let { "←" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_UP)?.let { "↑" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)?.let { "↓" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT)?.let { "→" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ENTER)?.let { "Enter" to it },
+    )
+  }
+
   Surface(
     modifier = modifier.fillMaxWidth(),
     color = Color(0xF5111116),
@@ -5316,32 +5371,28 @@ private fun SoftKeyboardAccessoryBar(
         modifier = Modifier
           .weight(1f)
           .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         if (composingPreview.isNotBlank()) {
           MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
         }
-        ImeBarChip(
-          label = "Ctrl",
-          selected = stickyModifiers.ctrl,
-          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleCtrl()) },
-        )
-        ImeBarChip(
-          label = "Alt",
-          selected = stickyModifiers.alt,
-          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleAlt()) },
-        )
-        ImeBarChip(
-          label = "Win",
-          selected = stickyModifiers.win,
-          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleWin()) },
-        )
-        ImeBarChip(
-          label = "Shift",
-          selected = stickyModifiers.shift,
-          onClick = { onUpdateStickyModifiers(stickyModifiers.toggleShift()) },
-        )
+        modifierKeys.forEach { (label, scancode) ->
+          val held = when (label) {
+            "Ctrl" -> heldModifiers.ctrl
+            "Alt" -> heldModifiers.alt
+            "Win" -> heldModifiers.win
+            "Shift" -> heldModifiers.shift
+            else -> false
+          }
+          ImeKeyboardKeyCap(
+            label = label,
+            action = AccessoryKeyAction.HardwareKey(scancode, repeatable = false),
+            controller = controller,
+            isModifierKey = true,
+            modifierHeld = held,
+          )
+        }
         Box(
           modifier = Modifier
             .width(1.dp)
@@ -5349,11 +5400,16 @@ private fun SoftKeyboardAccessoryBar(
             .background(HairlineBorder),
         )
         customShortcuts.forEach { item ->
-          ImeBarChip(
-            label = item.label,
-            selected = false,
-            onClick = { onDispatchCustomShortcut(item) },
-          )
+          key(item.id) {
+            val action = remember(item) { AccessoryKeyAction.fromCustomShortcut(item) }
+            if (action != null) {
+              ImeKeyboardKeyCap(
+                label = item.label,
+                action = action,
+                controller = controller,
+              )
+            }
+          }
         }
         ImeBarChip(
           label = "+ 定制",
@@ -5368,25 +5424,11 @@ private fun SoftKeyboardAccessoryBar(
             .height(16.dp)
             .background(HairlineBorder),
         )
-        val quickKeys = remember {
-          listOf(
-            "Esc" to KeyEvent.KEYCODE_ESCAPE,
-            "Tab" to KeyEvent.KEYCODE_TAB,
-            "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
-            "←" to KeyEvent.KEYCODE_DPAD_LEFT,
-            "↑" to KeyEvent.KEYCODE_DPAD_UP,
-            "↓" to KeyEvent.KEYCODE_DPAD_DOWN,
-            "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
-            "Enter" to KeyEvent.KEYCODE_ENTER,
-          )
-        }
-        quickKeys.forEach { (label, keyCode) ->
-          ImeBarChip(
+        quickKeys.forEach { (label, scancode) ->
+          ImeKeyboardKeyCap(
             label = label,
-            selected = false,
-            onClick = {
-              WindowsScancodeMap.fromAndroidKeyCode(keyCode)?.let(onDispatchKey)
-            },
+            action = AccessoryKeyAction.HardwareKey(scancode),
+            controller = controller,
           )
         }
         ImeBarChip(
@@ -5429,6 +5471,177 @@ private fun SoftKeyboardAccessoryBar(
         onClick = onDismissKeyboard,
       )
     }
+  }
+}
+
+@Composable
+private fun ImeKeyboardKeyCap(
+  label: String,
+  action: AccessoryKeyAction,
+  controller: AccessoryKeyController,
+  isModifierKey: Boolean = false,
+  modifierHeld: Boolean = false,
+  enabled: Boolean = true,
+) {
+  val view = LocalView.current
+  val viewConfig = LocalViewConfiguration.current
+  val currentAction by rememberUpdatedState(action)
+  val currentController by rememberUpdatedState(controller)
+  var isFingerDown by remember { mutableStateOf(false) }
+  var activeToken by remember { mutableLongStateOf(-1L) }
+
+  DisposableEffect(controller, action) {
+    onDispose {
+      val token = activeToken
+      if (token > 0L) {
+        activeToken = -1L
+        isFingerDown = false
+        controller.cancelPending(token)
+        controller.completeReleaseOrTap(token)
+      }
+    }
+  }
+
+  val gestureModifier = Modifier.pointerInput(controller, action, enabled) {
+    if (!enabled) return@pointerInput
+    coroutineScope {
+      awaitPointerEventScope {
+        while (true) {
+          val firstEvent = awaitPointerEvent(PointerEventPass.Main)
+          val downChange = firstEvent.changes.firstOrNull { it.changedToDown() && !it.isConsumed }
+            ?: continue
+          val pointerId = downChange.id
+          val downPos = downChange.position
+          val slop = viewConfig.touchSlop
+          val token = currentController.beginPending(currentAction) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+          }
+          activeToken = token
+          isFingerDown = true
+
+          val holdJob = launch {
+            delay(AccessoryKeyTiming.HOLD_COMMIT_DELAY_MS)
+            if (currentController.commitHold(token)) {
+              val repeatRemaining = (
+                AccessoryKeyTiming.REPEAT_INITIAL_DELAY_MS -
+                  AccessoryKeyTiming.HOLD_COMMIT_DELAY_MS
+                ).coerceAtLeast(0L)
+              delay(repeatRemaining)
+              while (isActive) {
+                if (!currentController.repeatTick(token)) break
+                delay(AccessoryKeyTiming.REPEAT_INTERVAL_MS)
+              }
+            }
+          }
+
+          var scrolledAway = false
+          var liftedCleanly = false
+          try {
+            while (true) {
+              val event = awaitPointerEvent(PointerEventPass.Main)
+              val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+              val committed = currentController.isTokenCommitted(token)
+              if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                if (committed || !change.isConsumed) {
+                  change.consume()
+                  liftedCleanly = true
+                }
+                break
+              }
+
+              if (committed) {
+                change.consume()
+              } else {
+                val dx = abs(change.position.x - downPos.x)
+                val dy = abs(change.position.y - downPos.y)
+                if (change.isConsumed || dx > slop || dy > slop * 2.5f) {
+                  scrolledAway = true
+                  currentController.cancelPending(token)
+                  isFingerDown = false
+                  holdJob.cancel()
+                  break
+                }
+              }
+            }
+          } finally {
+            holdJob.cancel()
+            activeToken = -1L
+            isFingerDown = false
+            val committedAfterWait = currentController.isTokenCommitted(token)
+            when {
+              committedAfterWait || liftedCleanly -> {
+                if (!scrolledAway || committedAfterWait) {
+                  currentController.completeReleaseOrTap(token)
+                } else {
+                  currentController.cancelPending(token)
+                }
+              }
+              else -> {
+                currentController.cancelPending(token)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  val downVisual = isFingerDown || (isModifierKey && modifierHeld)
+  val shape = RoundedCornerShape(7.dp)
+  val skirtColor = when {
+    downVisual && isModifierKey -> Color(0xFF154524)
+    downVisual -> Color(0xFF161822)
+    else -> Color(0xFF0A0A0E)
+  }
+  val skirtBorderColor = when {
+    downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.75f)
+    downVisual -> AccentCool.copy(alpha = 0.55f)
+    else -> Color(0xFF23242D)
+  }
+  val faceColor = when {
+    downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.24f)
+    downVisual -> Color(0xFF333645)
+    isModifierKey -> Color(0xFF1F212B)
+    else -> Color(0xFF262834)
+  }
+  val faceBorderColor = when {
+    downVisual && isModifierKey -> StatusSuccess
+    downVisual -> AccentCool.copy(alpha = 0.85f)
+    isModifierKey -> Color(0xFF474A5A)
+    else -> BorderStrong
+  }
+  val labelColor = when {
+    !enabled -> TextMuted
+    downVisual && isModifierKey -> StatusSuccess
+    downVisual -> AccentWhite
+    else -> TextPrimary
+  }
+
+  Box(
+    modifier = Modifier
+      .height(31.dp)
+      .defaultMinSize(minWidth = if (isModifierKey) 38.dp else 32.dp)
+      .then(gestureModifier)
+      .background(skirtColor, shape)
+      .border(1.dp, skirtBorderColor, shape)
+      .padding(
+        top = if (downVisual) 2.dp else 0.dp,
+        bottom = if (downVisual) 0.5.dp else 2.5.dp,
+      )
+      .background(faceColor, shape)
+      .border(1.dp, faceBorderColor, shape)
+      .padding(horizontal = if (isModifierKey) 10.dp else 9.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = FontFamily.Monospace,
+      fontWeight = if (downVisual || isModifierKey) FontWeight.SemiBold else FontWeight.Medium,
+      color = labelColor,
+      maxLines = 1,
+      softWrap = false,
+    )
   }
 }
 

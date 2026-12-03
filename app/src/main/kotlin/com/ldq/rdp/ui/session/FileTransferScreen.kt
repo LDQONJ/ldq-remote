@@ -157,9 +157,15 @@ private data class BreadcrumbSegment(
 internal fun FileTransferScreen(
   hostName: String,
   tunnelHandle: Long,
-  overlayRegistry: OverlayBoundsRegistry,
-  onBeforeExternalActivity: () -> Unit,
+  overlayRegistry: OverlayBoundsRegistry? = null,
+  onBeforeExternalActivity: () -> Unit = {},
   onClose: () -> Unit,
+  closeButtonLabel: String = "返回桌面",
+  confirmCloseWhileActive: Boolean = false,
+  tunnelConnecting: Boolean = false,
+  tunnelRouteBadge: String = "",
+  tunnelConnectError: String? = null,
+  onRetryTunnelConnect: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -195,7 +201,16 @@ internal fun FileTransferScreen(
   val completedTaskIds = remember { mutableSetOf<String>() }
   var statusBanner by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
   var modalDialog by remember { mutableStateOf<FileModalDialog?>(null) }
+  var confirmCloseDialog by remember { mutableStateOf(false) }
   var refreshSeq by remember { mutableIntStateOf(0) }
+
+  fun requestClose() {
+    if (confirmCloseWhileActive && tasks.any { it.isActive }) {
+      confirmCloseDialog = true
+    } else {
+      onClose()
+    }
+  }
 
   // Root-coordinate bounds for cross-pane drag-and-drop
   var screenRootOffset by remember { mutableStateOf(Offset.Zero) }
@@ -245,7 +260,7 @@ internal fun FileTransferScreen(
 
   fun refreshRemote(targetPath: String? = null) {
     if (tunnelHandle <= 0L) {
-      remoteError = "P2P/中继隧道尚未就绪"
+      remoteError = if (tunnelConnecting) null else (tunnelConnectError ?: "P2P/中继隧道尚未就绪")
       return
     }
     coroutineScope.launch {
@@ -470,11 +485,16 @@ internal fun FileTransferScreen(
 
   LaunchedEffect(tunnelHandle, showHidden, refreshSeq) {
     refreshLocal()
-    refreshRemote()
-    syncTransfersOnce(triggerMediaScanAndRefresh = false)
+    if (tunnelHandle > 0L) {
+      refreshRemote()
+      syncTransfersOnce(triggerMediaScanAndRefresh = false)
+    } else {
+      remoteError = if (tunnelConnecting) null else (tunnelConnectError ?: remoteError)
+    }
   }
 
   LaunchedEffect(tunnelHandle) {
+    if (tunnelHandle <= 0L) return@LaunchedEffect
     while (true) {
       val hasActive = tasks.any { it.isActive }
       delay(if (hasActive) 500L else if (queueExpanded) 1800L else 3500L)
@@ -491,6 +511,7 @@ internal fun FileTransferScreen(
 
   BackHandler(enabled = true) {
     when {
+      confirmCloseDialog -> confirmCloseDialog = false
       modalDialog != null -> modalDialog = null
       activeDrag != null -> activeDrag = null
       localSelected.isNotEmpty() || remoteSelected.isNotEmpty() -> {
@@ -498,14 +519,20 @@ internal fun FileTransferScreen(
         remoteSelected = emptySet()
       }
       queueExpanded -> queueExpanded = false
-      else -> onClose()
+      else -> requestClose()
     }
   }
 
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .registerBlockingOverlay(overlayRegistry, "file_transfer_screen")
+      .let { base ->
+        if (overlayRegistry != null) {
+          base.registerBlockingOverlay(overlayRegistry, "file_transfer_screen")
+        } else {
+          base
+        }
+      }
       .background(AppBackground)
       .clickable(
         interactionSource = remember { MutableInteractionSource() },
@@ -518,9 +545,17 @@ internal fun FileTransferScreen(
       },
   ) {
     Column(modifier = Modifier.fillMaxSize()) {
+      val headerSubtitle: Pair<String, Color>? = when {
+        tunnelHandle <= 0L && tunnelConnecting -> "通道连接中..." to StatusWarning
+        tunnelHandle <= 0L && !tunnelConnectError.isNullOrBlank() -> "未连接" to StatusDanger
+        tunnelHandle > 0L && tunnelRouteBadge.isNotBlank() -> "已连接 · $tunnelRouteBadge" to StatusSuccess
+        else -> null
+      }
       // Top header bar
       FileTransferHeaderBar(
         hostName = hostName,
+        closeButtonLabel = closeButtonLabel,
+        connectionStatus = headerSubtitle,
         conflictPolicy = conflictPolicy,
         showHidden = showHidden,
         activeTaskCount = tasks.count { it.isActive },
@@ -535,8 +570,14 @@ internal fun FileTransferScreen(
         onToggleShowHidden = { showHidden = !showHidden },
         onSystemPickerUpload = ::openSystemPickerUpload,
         onToggleQueue = { queueExpanded = !queueExpanded },
-        onRefreshAll = { refreshSeq++ },
-        onClose = onClose,
+        onRefreshAll = {
+          if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
+            onRetryTunnelConnect()
+          } else {
+            refreshSeq++
+          }
+        },
+        onClose = ::requestClose,
       )
 
       HorizontalDivider(color = HairlineBorder)
@@ -754,8 +795,17 @@ internal fun FileTransferScreen(
               listResult = remoteList,
               searchQuery = remoteSearch,
               selectedPaths = remoteSelected,
-              loading = remoteLoading,
-              errorText = remoteError,
+              loading = if (tunnelHandle <= 0L) tunnelConnecting else remoteLoading,
+              loadingLabel = if (tunnelHandle <= 0L && tunnelConnecting) {
+                "正在连接 ${hostName}（P2P / 中继通道）..."
+              } else {
+                "正在加载目录..."
+              },
+              errorText = if (tunnelHandle <= 0L) {
+                if (tunnelConnecting) null else (tunnelConnectError ?: "P2P/中继隧道尚未就绪")
+              } else {
+                remoteError
+              },
               isDragTargetHighlighted = activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE,
               hoveredFolderPath = if (activeDrag?.sourceSide == FilePaneSide.LOCAL) activeDrag?.targetDir else null,
               dropBannerText = if (activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE) {
@@ -766,7 +816,13 @@ internal fun FileTransferScreen(
               sendButtonLabel = "← 下载到本机",
               onSearchChange = { remoteSearch = it },
               onNavigate = { target -> refreshRemote(target) },
-              onRefresh = { refreshRemote() },
+              onRefresh = {
+                if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
+                  onRetryTunnelConnect()
+                } else {
+                  refreshRemote()
+                }
+              },
               onToggleSelectAll = { visibleEntries ->
                 val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
                 remoteSelected = if (remoteSelected.containsAll(selectable) && selectable.isNotEmpty()) {
@@ -974,15 +1030,30 @@ internal fun FileTransferScreen(
                 listResult = remoteList,
                 searchQuery = remoteSearch,
                 selectedPaths = remoteSelected,
-                loading = remoteLoading,
-                errorText = remoteError,
+                loading = if (tunnelHandle <= 0L) tunnelConnecting else remoteLoading,
+                loadingLabel = if (tunnelHandle <= 0L && tunnelConnecting) {
+                  "正在连接 ${hostName}（P2P / 中继通道）..."
+                } else {
+                  "正在加载目录..."
+                },
+                errorText = if (tunnelHandle <= 0L) {
+                  if (tunnelConnecting) null else (tunnelConnectError ?: "P2P/中继隧道尚未就绪")
+                } else {
+                  remoteError
+                },
                 isDragTargetHighlighted = false,
                 hoveredFolderPath = null,
                 dropBannerText = null,
                 sendButtonLabel = "下载到本机目录",
                 onSearchChange = { remoteSearch = it },
                 onNavigate = { target -> refreshRemote(target) },
-                onRefresh = { refreshRemote() },
+                onRefresh = {
+                  if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
+                    onRetryTunnelConnect()
+                  } else {
+                    refreshRemote()
+                  }
+                },
                 onToggleSelectAll = { visibleEntries ->
                   val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
                   remoteSelected = if (remoteSelected.containsAll(selectable) && selectable.isNotEmpty()) {
@@ -1220,12 +1291,46 @@ internal fun FileTransferScreen(
         }
       }
     }
+
+    if (confirmCloseDialog) {
+      val activeCount = tasks.count { it.isActive }
+      AlertDialog(
+        onDismissRequest = { confirmCloseDialog = false },
+        containerColor = SurfaceBase,
+        title = { Text("仍在传输文件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+          Text(
+            text = "当前还有 $activeCount 个传输任务正在进行，返回将断开本次独立文件传输连接并中止未完成的任务。",
+            color = TextSecondary,
+            fontSize = 13.sp,
+          )
+        },
+        confirmButton = {
+          Button(
+            colors = ButtonDefaults.buttonColors(containerColor = StatusDanger, contentColor = TextPrimary),
+            onClick = {
+              confirmCloseDialog = false
+              onClose()
+            },
+          ) {
+            Text("断开并退出")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { confirmCloseDialog = false }) {
+            Text("继续传输", color = TextSecondary)
+          }
+        },
+      )
+    }
   }
 }
 
 @Composable
 private fun FileTransferHeaderBar(
   hostName: String,
+  closeButtonLabel: String,
+  connectionStatus: Pair<String, Color>?,
   conflictPolicy: FileConflictPolicy,
   showHidden: Boolean,
   activeTaskCount: Int,
@@ -1258,19 +1363,33 @@ private fun FileTransferHeaderBar(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_LEFT, tint = TextPrimary, modifier = Modifier.size(14.dp))
-        Text(text = "返回桌面", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(text = closeButtonLabel, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
       }
     }
 
-    Text(
-      text = "文件传输 · $hostName",
-      color = TextPrimary,
-      fontSize = 14.sp,
-      fontWeight = FontWeight.SemiBold,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis,
+    Column(
       modifier = Modifier.weight(1f),
-    )
+      verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+      Text(
+        text = "文件传输 · $hostName",
+        color = TextPrimary,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (connectionStatus != null) {
+        Text(
+          text = connectionStatus.first,
+          color = connectionStatus.second,
+          fontSize = 10.sp,
+          fontWeight = FontWeight.Medium,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
 
     Row(
       modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1454,6 +1573,7 @@ private fun FileExplorerPane(
   searchQuery: String,
   selectedPaths: Set<String>,
   loading: Boolean,
+  loadingLabel: String = "正在加载目录...",
   errorText: String?,
   isDragTargetHighlighted: Boolean,
   hoveredFolderPath: String?,
@@ -1657,7 +1777,7 @@ private fun FileExplorerPane(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = AccentWhite)
-                Text("正在加载目录...", color = TextSecondary, fontSize = 12.sp)
+                Text(loadingLabel, color = TextSecondary, fontSize = 12.sp)
               }
             }
             errorText != null && filteredEntries.isEmpty() -> {

@@ -8,7 +8,7 @@ import org.junit.Test
 
 class SoftKeyboardHelperTest {
   @Test
-  fun sendsPlainUnicodeTextDirectlyWhenNoStickyModifierIsArmed() {
+  fun sendsPlainUnicodeTextDirectlyWhenNoModifierIsHeld() {
     val sentKeys = mutableListOf<Pair<Int, Boolean>>()
     val sentTexts = mutableListOf<String>()
     val dispatcher = SoftKeyboardDispatcher(
@@ -16,14 +16,13 @@ class SoftKeyboardHelperTest {
       sendText = { txt -> sentTexts.add(txt) },
     )
 
-    val next = dispatcher.dispatchCommittedText("你好世界abc123", SoftKeyboardStickyModifiers())
-    assertFalse(next.hasAny())
+    dispatcher.dispatchCommittedText("你好世界abc123", heldOverride = SoftKeyboardHeldModifiers())
     assertTrue(sentKeys.isEmpty())
     assertEquals(listOf("你好世界abc123"), sentTexts)
   }
 
   @Test
-  fun convertsStickyModifierPlusAsciiCharIntoScancodeComboAndAutoReleases() {
+  fun convertsHeldModifierPlusImeAsciiCharWithoutReleasingHeldModifier() {
     val sentKeys = mutableListOf<Pair<Int, Boolean>>()
     val sentTexts = mutableListOf<String>()
     val dispatcher = SoftKeyboardDispatcher(
@@ -31,71 +30,245 @@ class SoftKeyboardHelperTest {
       sendText = { txt -> sentTexts.add(txt) },
     )
 
-    val armed = SoftKeyboardStickyModifiers(ctrl = true)
-    val next = dispatcher.dispatchCommittedText("c", armed)
-    assertFalse(next.hasAny())
+    // Physical Ctrl is already held down on Windows; IME 'c' sends C Down/Up while keeping Ctrl down.
+    dispatcher.dispatchCommittedText("c", heldOverride = SoftKeyboardHeldModifiers(ctrl = true))
     assertTrue(sentTexts.isEmpty())
     assertEquals(
       listOf(
-        0x1D to true,  // LCtrl down
         0x2E to true,  // C down
         0x2E to false, // C up
-        0x1D to false, // LCtrl up
       ),
       sentKeys,
     )
 
-    // Ctrl+Shift+Z with uppercase 'Z' or Shift modifier should include LShift cleanly.
+    // Holding Ctrl (without Shift) + uppercase 'Z' temporarily wraps LShift without duplicating Ctrl.
     sentKeys.clear()
-    val armedCtrlShift = SoftKeyboardStickyModifiers(ctrl = true, shift = true)
-    dispatcher.dispatchCommittedText("z", armedCtrlShift)
+    dispatcher.dispatchCommittedText("Z", heldOverride = SoftKeyboardHeldModifiers(ctrl = true))
     assertEquals(
       listOf(
-        0x1D to true,  // LCtrl down
-        0x2A to true,  // LShift down
+        0x2A to true,  // temp LShift down
         0x2C to true,  // Z down
         0x2C to false, // Z up
-        0x2A to false, // LShift up
-        0x1D to false, // LCtrl up
+        0x2A to false, // temp LShift up
+      ),
+      sentKeys,
+    )
+
+    // If Shift is ALREADY physically held alongside Ctrl, no duplicate LShift down/up is emitted.
+    sentKeys.clear()
+    dispatcher.dispatchCommittedText("Z", heldOverride = SoftKeyboardHeldModifiers(ctrl = true, shift = true))
+    assertEquals(
+      listOf(
+        0x2C to true,  // Z down
+        0x2C to false, // Z up
       ),
       sentKeys,
     )
   }
 
   @Test
-  fun wrapsStickyModifiersAroundVirtualKeyDownUpEventsCleanly() {
+  fun routesVirtualKeyDownUpThroughHeldModifiersCleanly() {
     val sentKeys = mutableListOf<Pair<Int, Boolean>>()
     val dispatcher = SoftKeyboardDispatcher(
       sendKey = { sc, down -> sentKeys.add(sc.code to down) },
       sendText = {},
     )
 
-    val (downHandled, afterDown) = dispatcher.dispatchImeKeyEvent(
-      keyCode = KeyEvent.KEYCODE_TAB,
-      isDown = true,
-      unicodeChar = 0,
-      sticky = SoftKeyboardStickyModifiers(alt = true),
+    assertTrue(
+      dispatcher.dispatchImeKeyEvent(
+        keyCode = KeyEvent.KEYCODE_TAB,
+        isDown = true,
+        unicodeChar = 0,
+        heldOverride = SoftKeyboardHeldModifiers(alt = true),
+      ),
     )
-    assertTrue(downHandled)
-    assertTrue(afterDown.alt)
+    assertTrue(
+      dispatcher.dispatchImeKeyEvent(
+        keyCode = KeyEvent.KEYCODE_TAB,
+        isDown = false,
+        unicodeChar = 0,
+        heldOverride = SoftKeyboardHeldModifiers(alt = true),
+      ),
+    )
+    assertEquals(
+      listOf(
+        0x0F to true,  // Tab down (while Alt remains held on remote)
+        0x0F to false, // Tab up
+      ),
+      sentKeys,
+    )
+  }
 
-    val (upHandled, afterUp) = dispatcher.dispatchImeKeyEvent(
-      keyCode = KeyEvent.KEYCODE_TAB,
-      isDown = false,
-      unicodeChar = 0,
-      sticky = afterDown,
+  @Test
+  fun quickTapAndLongHoldSendPhysicalKeySemanticsForModifiersAndArrows() {
+    val sentKeys = mutableListOf<Pair<Int, Boolean>>()
+    val heldStates = mutableListOf<SoftKeyboardHeldModifiers>()
+    var haptics = 0
+    val controller = AccessoryKeyController(
+      sendKey = { sc, down -> sentKeys.add(sc.code to down) },
+      sendText = {},
+      onHeldModifiersChanged = { heldStates.add(it) },
     )
-    assertTrue(upHandled)
-    assertFalse(afterUp.hasAny())
+
+    // 1. Quick tap Win (<65ms) sends atomic LWin Down+Up directly (opens Start Menu; zero sticky).
+    val winTap = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)!!),
+    ) { haptics++ }
+    controller.completeReleaseOrTap(winTap)
+    assertFalse(controller.currentHeldModifiers().hasAny())
+    assertEquals(listOf(0x5B to true, 0x5B to false), sentKeys)
+    assertEquals(1, haptics)
+
+    // 2. Quick tap Ctrl also emits single Down+Up cleanly (no sticky toggle).
+    sentKeys.clear()
+    val ctrlTap = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)!!),
+    ) { haptics++ }
+    controller.completeReleaseOrTap(ctrlTap)
+    assertFalse(controller.currentHeldModifiers().hasAny())
+    assertEquals(listOf(0x1D to true, 0x1D to false), sentKeys)
+    assertEquals(2, haptics)
+
+    // 3. Long hold on Left Arrow keeps key depressed and repeats on ticks until lifted.
+    sentKeys.clear()
+    val leftAction = AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_LEFT)!!)
+    val leftHold = controller.beginPending(leftAction) { haptics++ }
+    assertTrue(controller.commitHold(leftHold))
+    assertTrue(controller.repeatTick(leftHold))
+    assertTrue(controller.repeatTick(leftHold))
+    controller.completeReleaseOrTap(leftHold)
+    assertEquals(
+      listOf(
+        0x4B to true,  // initial Down
+        0x4B to true,  // repeat 1
+        0x4B to true,  // repeat 2
+        0x4B to false, // release Up
+      ),
+      sentKeys,
+    )
+    assertEquals(3, haptics)
+
+    // 4. Modifier hold stays depressed without repeating; CapsLock/PrtSc also do not strobe on hold.
+    sentKeys.clear()
+    val altHold = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)!!),
+    )
+    assertTrue(controller.commitHold(altHold))
+    assertTrue(controller.currentHeldModifiers().alt)
+    assertFalse(controller.repeatTick(altHold))
+    controller.completeReleaseOrTap(altHold)
+    assertFalse(controller.currentHeldModifiers().hasAny())
+    assertEquals(listOf(0x38 to true, 0x38 to false), sentKeys)
+
+    val capsAction = AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CAPS_LOCK)!!)
+    assertFalse(capsAction.repeatable)
+
+    // 5. Horizontal scroll swipe cancels pending key with zero sent packets and zero haptics.
+    sentKeys.clear()
+    val hapticsBeforeScroll = haptics
+    val scrolled = controller.beginPending(leftAction) { haptics++ }
+    assertTrue(controller.cancelPending(scrolled))
+    assertTrue(sentKeys.isEmpty())
+    assertEquals(hapticsBeforeScroll, haptics)
+  }
+
+  @Test
+  fun supportsMultiFingerCombosFastFlushRefCountingAndCtrlAltDel() {
+    val sentKeys = mutableListOf<Pair<Int, Boolean>>()
+    val sentTexts = mutableListOf<String>()
+    var sasCount = 0
+    val controller = AccessoryKeyController(
+      sendKey = { sc, down -> sentKeys.add(sc.code to down) },
+      sendText = { sentTexts.add(it) },
+      onCtrlAltDel = { sasCount++ },
+    )
+    val dispatcher = SoftKeyboardDispatcher(
+      sendKey = { sc, down -> sentKeys.add(sc.code to down) },
+      sendText = { sentTexts.add(it) },
+      beforeDispatch = { controller.flushPendingModifiers() },
+      heldModifiersProvider = { controller.currentHeldModifiers() },
+    )
+
+    // 1. Hold Alt + tap Tab twice + lift Alt -> stays Down across both Tabs cleanly.
+    val alt = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)!!),
+    )
+    assertTrue(controller.commitHold(alt))
+    val tabSc = AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_TAB)!!)
+    controller.completeReleaseOrTap(controller.beginPending(tabSc))
+    controller.completeReleaseOrTap(controller.beginPending(tabSc))
+    controller.completeReleaseOrTap(alt)
     assertEquals(
       listOf(
         0x38 to true,  // LAlt down
-        0x0F to true,  // Tab down
-        0x0F to false, // Tab up
+        0x0F to true,  // Tab 1 down
+        0x0F to false, // Tab 1 up
+        0x0F to true,  // Tab 2 down
+        0x0F to false, // Tab 2 up
         0x38 to false, // LAlt up
       ),
       sentKeys,
     )
+
+    // 2. Fast two-finger Ctrl + IME 'c' (<65ms) flushes pending Ctrl before C, keeping Ctrl held until lifted.
+    sentKeys.clear()
+    val fastCtrl = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)!!),
+    )
+    dispatcher.dispatchCommittedText("c")
+    assertTrue(controller.currentHeldModifiers().ctrl)
+    // Tapping Ctrl+C chord preset while Ctrl is ALREADY held does not double-press or prematurely release LCtrl.
+    val ctrlCCustom = CustomShortcutCatalog.presetGroups.flatMap { it.items }.first { it.label == "Ctrl+C" }
+    controller.completeReleaseOrTap(controller.beginPending(AccessoryKeyAction.fromCustomShortcut(ctrlCCustom)!!))
+    assertTrue(controller.currentHeldModifiers().ctrl)
+    controller.completeReleaseOrTap(fastCtrl)
+    assertFalse(controller.currentHeldModifiers().ctrl)
+    assertEquals(
+      listOf(
+        0x1D to true,  // flushed LCtrl down
+        0x2E to true,  // IME C down
+        0x2E to false, // IME C up
+        0x2E to true,  // chord C down (LCtrl already held via refcount)
+        0x2E to false, // chord C up (LCtrl stays down!)
+        0x1D to false, // finger lifted -> LCtrl up
+      ),
+      sentKeys,
+    )
+
+    // 3. Holding Ctrl + Alt and tapping Del triggers privileged SAS and releases modifiers cleanly.
+    sentKeys.clear()
+    val holdCtrl = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)!!),
+    )
+    val holdAlt = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)!!),
+    )
+    controller.commitHold(holdCtrl)
+    controller.commitHold(holdAlt)
+    val delAction = AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_FORWARD_DEL)!!)
+    controller.completeReleaseOrTap(controller.beginPending(delAction))
+    assertEquals(1, sasCount)
+    assertFalse(controller.currentHeldModifiers().hasAny())
+    assertEquals(
+      listOf(
+        0x1D to true,
+        0x38 to true,
+        0x38 to false,
+        0x1D to false,
+      ),
+      sentKeys,
+    )
+
+    // 4. releaseAll releases every currently held key cleanly.
+    sentKeys.clear()
+    val holdShift = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)!!),
+    )
+    controller.commitHold(holdShift)
+    assertTrue(controller.currentHeldModifiers().shift)
+    controller.releaseAll()
+    assertFalse(controller.currentHeldModifiers().hasAny())
+    assertEquals(listOf(0x2A to true, 0x2A to false), sentKeys)
   }
 
   @Test
@@ -249,24 +422,37 @@ class SoftKeyboardHelperTest {
     assertEquals("| grep %s", decoded[1].text)
     assertEquals(listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_C), decoded[2].comboKeys)
 
-    // Dispatcher sends symbol text directly, combines sticky Ctrl + '/', and fires symmetric key-chords
+    // Controller sends symbol text directly on tap/hold, converts Ctrl+'/' to scancode combo,
+    // and runs combo presets without repeating multi-key chords on hold.
     val sentKeys = mutableListOf<Pair<Int, Boolean>>()
     val sentTexts = mutableListOf<String>()
-    val dispatcher = SoftKeyboardDispatcher(
+    val controller = AccessoryKeyController(
       sendKey = { sc, down -> sentKeys.add(sc.code to down) },
       sendText = { txt -> sentTexts.add(txt) },
     )
 
     val slash = defaults[1]
-    assertEquals(
-      SoftKeyboardStickyModifiers(),
-      dispatcher.dispatchShortcut(slash, SoftKeyboardStickyModifiers()),
-    )
+    val slashAction = AccessoryKeyAction.fromCustomShortcut(slash)!!
+    controller.completeReleaseOrTap(controller.beginPending(slashAction))
     assertEquals(listOf("/"), sentTexts)
 
+    // Holding '-' repeats text output cleanly while held.
+    sentTexts.clear()
+    val dashAction = AccessoryKeyAction.fromCustomShortcut(defaults[0])!!
+    val dashHold = controller.beginPending(dashAction)
+    assertTrue(controller.commitHold(dashHold))
+    assertTrue(controller.repeatTick(dashHold))
+    controller.completeReleaseOrTap(dashHold)
+    assertEquals(listOf("-", "-"), sentTexts)
+
+    // Holding Ctrl + tapping '/' emits scancode '/' while keeping Ctrl depressed until release.
     sentKeys.clear()
-    val afterCombo = dispatcher.dispatchShortcut(slash, SoftKeyboardStickyModifiers(ctrl = true))
-    assertFalse(afterCombo.hasAny())
+    val holdCtrl = controller.beginPending(
+      AccessoryKeyAction.HardwareKey(WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)!!),
+    )
+    controller.commitHold(holdCtrl)
+    controller.completeReleaseOrTap(controller.beginPending(slashAction))
+    controller.completeReleaseOrTap(holdCtrl)
     assertEquals(
       listOf(
         0x1D to true,  // LCtrl down
@@ -277,8 +463,15 @@ class SoftKeyboardHelperTest {
       sentKeys,
     )
 
+    // Single-key preset F5 becomes repeatable HardwareKey; multi-key preset Ctrl+C does NOT auto-repeat on hold.
+    val f5 = CustomShortcutCatalog.presetGroups.flatMap { it.items }.first { it.label == "F5" }
+    assertTrue((AccessoryKeyAction.fromCustomShortcut(f5) as AccessoryKeyAction.HardwareKey).repeatable)
+
     sentKeys.clear()
-    dispatcher.dispatchShortcut(ctrlC, SoftKeyboardStickyModifiers())
+    val chordHold = controller.beginPending(AccessoryKeyAction.fromCustomShortcut(ctrlC)!!)
+    assertTrue(controller.commitHold(chordHold))
+    assertFalse(controller.repeatTick(chordHold))
+    controller.completeReleaseOrTap(chordHold)
     assertEquals(
       listOf(
         0x1D to true,  // LCtrl down

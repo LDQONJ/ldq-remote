@@ -4,11 +4,9 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 
 /**
- * Sticky modifier state and text/scancode dispatch logic for the on-screen PC keyboard accessory bar.
- * When a Windows shortcut modifier (Ctrl/Alt/Win) is armed, printable ASCII characters are converted
- * to PS/2 scancode key-combos so shortcuts like Ctrl+C / Ctrl+V / Alt+F4 work reliably.
+ * Snapshot of hardware modifier keys currently physically held down from the on-screen accessory bar.
  */
-data class SoftKeyboardStickyModifiers(
+data class SoftKeyboardHeldModifiers(
   val ctrl: Boolean = false,
   val alt: Boolean = false,
   val shift: Boolean = false,
@@ -17,163 +15,557 @@ data class SoftKeyboardStickyModifiers(
   fun hasAny(): Boolean = ctrl || alt || shift || win
 
   fun hasShortcutModifier(): Boolean = ctrl || alt || win
+}
 
-  fun toggleCtrl(): SoftKeyboardStickyModifiers = copy(ctrl = !ctrl)
+object AccessoryKeyTiming {
+  /** Brief grace period letting horizontal scroll swipes on chips win before key-down commits. */
+  const val HOLD_COMMIT_DELAY_MS = 65L
 
-  fun toggleAlt(): SoftKeyboardStickyModifiers = copy(alt = !alt)
+  /** Initial hold delay from finger press before typematic auto-repeat begins. */
+  const val REPEAT_INITIAL_DELAY_MS = 350L
 
-  fun toggleShift(): SoftKeyboardStickyModifiers = copy(shift = !shift)
+  /** Typematic auto-repeat interval while holding a repeatable key (~20 keys/sec). */
+  const val REPEAT_INTERVAL_MS = 50L
+}
 
-  fun toggleWin(): SoftKeyboardStickyModifiers = copy(win = !win)
+sealed interface AccessoryKeyAction {
+  /** Single hardware key matching physical keyboard semantics (tap = Down+Up, hold = Down...Up). */
+  data class HardwareKey(
+    val scancode: RdpScancode,
+    val repeatable: Boolean = !WindowsScancodeMap.isModifier(scancode) &&
+      scancode.code != 0x3A && // CapsLock: hold should not strobe lock state
+      !(scancode.extended && scancode.code == 0x37), // PrtSc: single capture per press
+  ) : AccessoryKeyAction
 
-  fun activeScancodes(extraShift: Boolean = false): List<RdpScancode> = buildList(4) {
-    if (ctrl) WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)?.let(::add)
-    if (alt) WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)?.let(::add)
-    if (win) WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)?.let(::add)
-    if (shift || extraShift) {
-      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let(::add)
+  /** Text / symbol shortcut chip ("-", "/", "~/", etc.) supporting repeat on hold. */
+  data class TextShortcut(val text: String) : AccessoryKeyAction
+
+  /** Multi-key combo preset ("Ctrl+C", "Alt+Tab", etc.): held while pressed without repeat spam. */
+  data class KeyChord(val keyCodes: List<Int>) : AccessoryKeyAction
+
+  companion object {
+    fun fromCustomShortcut(item: CustomShortcutItem): AccessoryKeyAction? = when {
+      item.comboKeys.size == 1 ->
+        WindowsScancodeMap.fromAndroidKeyCode(item.comboKeys[0])?.let { HardwareKey(it) }
+      item.comboKeys.size > 1 -> KeyChord(item.comboKeys)
+      item.text.isNotEmpty() -> TextShortcut(item.text)
+      else -> null
     }
   }
 }
 
+/**
+ * Thread-safe, reference-counted multi-touch state machine for the on-screen keyboard accessory bar.
+ * Supports true physical key semantics: quick taps emit an atomic Down+Up press, holds keep keys
+ * depressed for multi-finger chords (and typematic repeat on repeatable keys), and any pending
+ * modifier touch is flushed before concurrent keys, IME input, or desktop clicks.
+ */
+class AccessoryKeyController(
+  private val sendKey: (RdpScancode, Boolean) -> Unit,
+  private val sendText: (String) -> Unit,
+  private val onCtrlAltDel: (() -> Unit)? = null,
+  private val onHeldModifiersChanged: (SoftKeyboardHeldModifiers) -> Unit = {},
+) {
+  private data class ScancodeIdentity(
+    val code: Int,
+    val extended: Boolean,
+  )
+
+  private data class CounterEntry(
+    val scancode: RdpScancode,
+    var count: Int,
+  )
+
+  private data class PendingEntry(
+    val token: Long,
+    val action: AccessoryKeyAction,
+    val isModifier: Boolean,
+    val onCommitted: (() -> Unit)?,
+  )
+
+  private sealed interface ActiveExecution {
+    data class Hardware(val scancode: RdpScancode, val repeatable: Boolean) : ActiveExecution
+    data class Text(val text: String) : ActiveExecution
+    data class ScancodeList(
+      val heldScancodes: List<RdpScancode>,
+      val repeatScancode: RdpScancode?,
+      val repeatable: Boolean,
+    ) : ActiveExecution
+  }
+
+  private data class ActiveEntry(
+    val token: Long,
+    val execution: ActiveExecution,
+  )
+
+  private sealed interface ActionOp {
+    data class Key(val scancode: RdpScancode, val isDown: Boolean) : ActionOp
+    data class Text(val text: String) : ActionOp
+    data object CtrlAltDel : ActionOp
+  }
+
+  private val lock = Any()
+  private var nextTokenId = 1L
+  private val pending = LinkedHashMap<Long, PendingEntry>()
+  private val active = LinkedHashMap<Long, ActiveEntry>()
+  private val heldCounts = LinkedHashMap<ScancodeIdentity, CounterEntry>()
+  private var lastReportedModifiers = SoftKeyboardHeldModifiers()
+
+  fun currentHeldModifiers(): SoftKeyboardHeldModifiers = synchronized(lock) {
+    lastReportedModifiers
+  }
+
+  fun beginPending(
+    action: AccessoryKeyAction,
+    onCommitted: (() -> Unit)? = null,
+  ): Long = synchronized(lock) {
+    val token = nextTokenId++
+    val isModifier = action is AccessoryKeyAction.HardwareKey && WindowsScancodeMap.isModifier(action.scancode)
+    pending[token] = PendingEntry(
+      token = token,
+      action = action,
+      isModifier = isModifier,
+      onCommitted = onCommitted,
+    )
+    token
+  }
+
+  fun isTokenCommitted(token: Long): Boolean = synchronized(lock) {
+    active.containsKey(token)
+  }
+
+  fun cancelPending(token: Long): Boolean = synchronized(lock) {
+    pending.remove(token) != null
+  }
+
+  /**
+   * Promotes a pending press into an active held press (emitting Down events).
+   * Returns true if the token is now actively held, false if canceled or consumed by Ctrl+Alt+Del.
+   */
+  fun commitHold(token: Long): Boolean {
+    val ops = ArrayList<ActionOp>(6)
+    val callbacks = ArrayList<() -> Unit>(2)
+    var updatedModifiers: SoftKeyboardHeldModifiers? = null
+    var isHeldNow = false
+
+    synchronized(lock) {
+      if (active.containsKey(token)) {
+        return true
+      }
+      val entry = pending.remove(token) ?: return false
+      if (!entry.isModifier) {
+        flushPendingModifiersLocked(excludeToken = token, ops = ops, callbacks = callbacks)
+      }
+      isHeldNow = executeHoldLocked(entry, ops)
+      if (entry.onCommitted != null) {
+        callbacks.add(entry.onCommitted)
+      }
+      updatedModifiers = consumeModifierChangeLocked()
+    }
+
+    dispatchOutsideLock(ops, callbacks, updatedModifiers)
+    return isHeldNow
+  }
+
+  /**
+   * Emits a typematic repeat event if [token] is still active and repeatable.
+   */
+  fun repeatTick(token: Long): Boolean {
+    val ops = ArrayList<ActionOp>(1)
+    synchronized(lock) {
+      val entry = active[token] ?: return false
+      when (val exec = entry.execution) {
+        is ActiveExecution.Hardware -> {
+          if (!exec.repeatable) return false
+          ops.add(ActionOp.Key(exec.scancode, true))
+        }
+        is ActiveExecution.ScancodeList -> {
+          if (!exec.repeatable || exec.repeatScancode == null) return false
+          ops.add(ActionOp.Key(exec.repeatScancode, true))
+        }
+        is ActiveExecution.Text -> {
+          ops.add(ActionOp.Text(exec.text))
+        }
+      }
+    }
+    dispatchOutsideLock(ops, emptyList(), null)
+    return true
+  }
+
+  /**
+   * Ends an active press (sending Up for held scancodes) or, if still pending (quick tap),
+   * fires a complete atomic Down+Up tap.
+   */
+  fun completeReleaseOrTap(token: Long) {
+    val ops = ArrayList<ActionOp>(6)
+    val callbacks = ArrayList<() -> Unit>(2)
+    var updatedModifiers: SoftKeyboardHeldModifiers? = null
+
+    synchronized(lock) {
+      val activeEntry = active.remove(token)
+      if (activeEntry != null) {
+        releaseExecutionLocked(activeEntry.execution, ops)
+      } else {
+        val pendingEntry = pending.remove(token) ?: return
+        if (!pendingEntry.isModifier) {
+          flushPendingModifiersLocked(excludeToken = token, ops = ops, callbacks = callbacks)
+        }
+        executeTapLocked(pendingEntry.action, ops)
+        if (pendingEntry.onCommitted != null) {
+          callbacks.add(pendingEntry.onCommitted)
+        }
+      }
+      updatedModifiers = consumeModifierChangeLocked()
+    }
+
+    dispatchOutsideLock(ops, callbacks, updatedModifiers)
+  }
+
+  /**
+   * Immediately commits any pending modifier touches (Ctrl/Alt/Win/Shift) so concurrent fast
+   * multi-finger combinations (key taps, IME input, or desktop clicks) see those modifiers down.
+   */
+  fun flushPendingModifiers(excludeToken: Long = -1L) {
+    val ops = ArrayList<ActionOp>(4)
+    val callbacks = ArrayList<() -> Unit>(2)
+    var updatedModifiers: SoftKeyboardHeldModifiers? = null
+
+    synchronized(lock) {
+      flushPendingModifiersLocked(excludeToken = excludeToken, ops = ops, callbacks = callbacks)
+      updatedModifiers = consumeModifierChangeLocked()
+    }
+
+    dispatchOutsideLock(ops, callbacks, updatedModifiers)
+  }
+
+  /**
+   * Cancels all pending presses and releases every currently held scancode (lifecycle / IME hide guard).
+   */
+  fun releaseAll() {
+    val ops = ArrayList<ActionOp>(8)
+    var updatedModifiers: SoftKeyboardHeldModifiers? = null
+
+    synchronized(lock) {
+      pending.clear()
+      val entries = active.values.toList().asReversed()
+      active.clear()
+      for (entry in entries) {
+        releaseExecutionLocked(entry.execution, ops)
+      }
+      if (heldCounts.isNotEmpty()) {
+        for (counter in heldCounts.values.toList().asReversed()) {
+          if (counter.count > 0) {
+            ops.add(ActionOp.Key(counter.scancode, false))
+          }
+        }
+        heldCounts.clear()
+      }
+      updatedModifiers = consumeModifierChangeLocked()
+    }
+
+    dispatchOutsideLock(ops, emptyList(), updatedModifiers)
+  }
+
+  private fun flushPendingModifiersLocked(
+    excludeToken: Long,
+    ops: MutableList<ActionOp>,
+    callbacks: MutableList<() -> Unit>,
+  ) {
+    val modEntries = pending.values.filter { it.isModifier && it.token != excludeToken }
+    for (entry in modEntries) {
+      pending.remove(entry.token)
+      executeHoldLocked(entry, ops)
+      if (entry.onCommitted != null) {
+        callbacks.add(entry.onCommitted)
+      }
+    }
+  }
+
+  private fun executeHoldLocked(entry: PendingEntry, ops: MutableList<ActionOp>): Boolean {
+    when (val action = entry.action) {
+      is AccessoryKeyAction.HardwareKey -> {
+        if (shouldTriggerCtrlAltDelLocked(action.scancode)) {
+          releaseAllLocked(ops)
+          ops.add(ActionOp.CtrlAltDel)
+          return false
+        }
+        acquireScancodeLocked(action.scancode, ops)
+        active[entry.token] = ActiveEntry(
+          token = entry.token,
+          execution = ActiveExecution.Hardware(action.scancode, action.repeatable),
+        )
+        return true
+      }
+
+      is AccessoryKeyAction.KeyChord -> {
+        val chord = action.keyCodes.mapNotNull { WindowsScancodeMap.fromAndroidKeyCode(it) }
+        if (chord.isEmpty()) return false
+        chord.forEach { acquireScancodeLocked(it, ops) }
+        active[entry.token] = ActiveEntry(
+          token = entry.token,
+          execution = ActiveExecution.ScancodeList(
+            heldScancodes = chord,
+            repeatScancode = null,
+            repeatable = false,
+          ),
+        )
+        return true
+      }
+
+      is AccessoryKeyAction.TextShortcut -> {
+        val heldNow = computeHeldModifiersLocked()
+        if (heldNow.hasAny() && action.text.length == 1) {
+          val stroke = WindowsScancodeMap.fromCharForCombo(action.text[0])
+          if (stroke != null) {
+            val needTempShift = stroke.needShift && !heldNow.shift
+            val keys = buildList(2) {
+              if (needTempShift) {
+                WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let(::add)
+              }
+              add(stroke.scancode)
+            }
+            keys.forEach { acquireScancodeLocked(it, ops) }
+            active[entry.token] = ActiveEntry(
+              token = entry.token,
+              execution = ActiveExecution.ScancodeList(
+                heldScancodes = keys,
+                repeatScancode = stroke.scancode,
+                repeatable = true,
+              ),
+            )
+            return true
+          }
+        }
+        ops.add(ActionOp.Text(action.text))
+        active[entry.token] = ActiveEntry(
+          token = entry.token,
+          execution = ActiveExecution.Text(action.text),
+        )
+        return true
+      }
+    }
+  }
+
+  private fun executeTapLocked(action: AccessoryKeyAction, ops: MutableList<ActionOp>) {
+    when (action) {
+      is AccessoryKeyAction.HardwareKey -> {
+        if (shouldTriggerCtrlAltDelLocked(action.scancode)) {
+          releaseAllLocked(ops)
+          ops.add(ActionOp.CtrlAltDel)
+          return
+        }
+        acquireScancodeLocked(action.scancode, ops)
+        releaseScancodeLocked(action.scancode, ops)
+      }
+
+      is AccessoryKeyAction.KeyChord -> {
+        val chord = action.keyCodes.mapNotNull { WindowsScancodeMap.fromAndroidKeyCode(it) }
+        if (chord.isEmpty()) return
+        chord.forEach { acquireScancodeLocked(it, ops) }
+        chord.asReversed().forEach { releaseScancodeLocked(it, ops) }
+      }
+
+      is AccessoryKeyAction.TextShortcut -> {
+        val heldNow = computeHeldModifiersLocked()
+        if (heldNow.hasAny() && action.text.length == 1) {
+          val stroke = WindowsScancodeMap.fromCharForCombo(action.text[0])
+          if (stroke != null) {
+            val needTempShift = stroke.needShift && !heldNow.shift
+            val keys = buildList(2) {
+              if (needTempShift) {
+                WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let(::add)
+              }
+              add(stroke.scancode)
+            }
+            keys.forEach { acquireScancodeLocked(it, ops) }
+            keys.asReversed().forEach { releaseScancodeLocked(it, ops) }
+            return
+          }
+        }
+        ops.add(ActionOp.Text(action.text))
+      }
+    }
+  }
+
+  private fun releaseExecutionLocked(exec: ActiveExecution, ops: MutableList<ActionOp>) {
+    when (exec) {
+      is ActiveExecution.Hardware -> releaseScancodeLocked(exec.scancode, ops)
+      is ActiveExecution.ScancodeList -> exec.heldScancodes.asReversed().forEach { releaseScancodeLocked(it, ops) }
+      is ActiveExecution.Text -> Unit
+    }
+  }
+
+  private fun releaseAllLocked(ops: MutableList<ActionOp>) {
+    pending.clear()
+    val entries = active.values.toList().asReversed()
+    active.clear()
+    for (entry in entries) {
+      releaseExecutionLocked(entry.execution, ops)
+    }
+    if (heldCounts.isNotEmpty()) {
+      for (counter in heldCounts.values.toList().asReversed()) {
+        if (counter.count > 0) {
+          ops.add(ActionOp.Key(counter.scancode, false))
+        }
+      }
+      heldCounts.clear()
+    }
+  }
+
+  private fun shouldTriggerCtrlAltDelLocked(scancode: RdpScancode): Boolean {
+    if (onCtrlAltDel == null) return false
+    if (!(scancode.extended && scancode.code == 0x53)) return false
+    val held = computeHeldModifiersLocked()
+    return held.ctrl && held.alt && !held.shift && !held.win
+  }
+
+  private fun acquireScancodeLocked(scancode: RdpScancode, ops: MutableList<ActionOp>) {
+    val id = ScancodeIdentity(scancode.code, scancode.extended)
+    val counter = heldCounts[id]
+    if (counter == null) {
+      heldCounts[id] = CounterEntry(scancode, 1)
+      ops.add(ActionOp.Key(scancode, true))
+    } else {
+      counter.count += 1
+    }
+  }
+
+  private fun releaseScancodeLocked(scancode: RdpScancode, ops: MutableList<ActionOp>) {
+    val id = ScancodeIdentity(scancode.code, scancode.extended)
+    val counter = heldCounts[id] ?: return
+    counter.count -= 1
+    if (counter.count <= 0) {
+      heldCounts.remove(id)
+      ops.add(ActionOp.Key(counter.scancode, false))
+    }
+  }
+
+  private fun computeHeldModifiersLocked(): SoftKeyboardHeldModifiers {
+    var ctrl = false
+    var alt = false
+    var shift = false
+    var win = false
+    for (id in heldCounts.keys) {
+      when (id.code) {
+        0x1D -> ctrl = true
+        0x38 -> alt = true
+        0x2A, 0x36 -> shift = true
+        0x5B, 0x5C -> win = true
+      }
+    }
+    return SoftKeyboardHeldModifiers(ctrl = ctrl, alt = alt, shift = shift, win = win)
+  }
+
+  private fun consumeModifierChangeLocked(): SoftKeyboardHeldModifiers? {
+    val next = computeHeldModifiersLocked()
+    if (next == lastReportedModifiers) return null
+    lastReportedModifiers = next
+    return next
+  }
+
+  private fun dispatchOutsideLock(
+    ops: List<ActionOp>,
+    callbacks: List<() -> Unit>,
+    updatedModifiers: SoftKeyboardHeldModifiers?,
+  ) {
+    if (updatedModifiers != null) {
+      onHeldModifiersChanged(updatedModifiers)
+    }
+    for (cb in callbacks) {
+      cb()
+    }
+    for (op in ops) {
+      when (op) {
+        is ActionOp.Key -> sendKey(op.scancode, op.isDown)
+        is ActionOp.Text -> sendText(op.text)
+        ActionOp.CtrlAltDel -> onCtrlAltDel?.invoke()
+      }
+    }
+  }
+}
+
+/**
+ * Routes soft-keyboard / IME input while honoring hardware modifiers currently physically held
+ * via [AccessoryKeyController] (without auto-clearing held modifiers until the finger lifts).
+ */
 class SoftKeyboardDispatcher(
   private val sendKey: (RdpScancode, Boolean) -> Unit,
   private val sendText: (String) -> Unit,
+  private val beforeDispatch: () -> Unit = {},
+  private val heldModifiersProvider: () -> SoftKeyboardHeldModifiers = { SoftKeyboardHeldModifiers() },
 ) {
-  private val activeDownModifiers = mutableListOf<RdpScancode>()
-  private var modifiersWerePressedForKey = false
-
   fun dispatchCommittedText(
     text: String,
-    sticky: SoftKeyboardStickyModifiers,
-  ): SoftKeyboardStickyModifiers {
-    if (text.isEmpty()) return sticky
-    if (!sticky.hasAny()) {
+    heldOverride: SoftKeyboardHeldModifiers? = null,
+  ) {
+    if (text.isEmpty()) return
+    beforeDispatch()
+    val held = heldOverride ?: heldModifiersProvider()
+    if (!held.hasAny()) {
       sendText(text)
-      return sticky
+      return
     }
 
     if (text.length == 1) {
       val stroke = WindowsScancodeMap.fromCharForCombo(text[0])
       if (stroke != null) {
-        val mods = sticky.activeScancodes(extraShift = stroke.needShift)
-        mods.forEach { sendKey(it, true) }
+        val needTempShift = stroke.needShift && !held.shift
+        val tempShift = if (needTempShift) {
+          WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)
+        } else {
+          null
+        }
+        tempShift?.let { sendKey(it, true) }
         sendKey(stroke.scancode, true)
         sendKey(stroke.scancode, false)
-        mods.asReversed().forEach { sendKey(it, false) }
-        return SoftKeyboardStickyModifiers()
+        tempShift?.let { sendKey(it, false) }
+        return
       }
     }
 
-    // Multi-char or non-ASCII text while Shift was armed: send raw text and consume sticky mods.
     sendText(text)
-    return SoftKeyboardStickyModifiers()
   }
 
-  fun dispatchDeleteBackward(
-    count: Int,
-    sticky: SoftKeyboardStickyModifiers,
-  ): SoftKeyboardStickyModifiers {
+  fun dispatchDeleteBackward(count: Int) {
     val safeCount = count.coerceIn(0, 64)
-    if (safeCount <= 0) return sticky
-    val bs = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DEL) ?: return sticky
-    val mods = sticky.activeScancodes()
-    mods.forEach { sendKey(it, true) }
+    if (safeCount <= 0) return
+    beforeDispatch()
+    val bs = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DEL) ?: return
     repeat(safeCount) {
       sendKey(bs, true)
       sendKey(bs, false)
     }
-    mods.asReversed().forEach { sendKey(it, false) }
-    return if (mods.isEmpty()) sticky else SoftKeyboardStickyModifiers()
   }
 
-  fun dispatchKeyTap(
-    scancode: RdpScancode,
-    sticky: SoftKeyboardStickyModifiers,
-  ): SoftKeyboardStickyModifiers {
-    val mods = sticky.activeScancodes()
-    mods.forEach { sendKey(it, true) }
+  fun dispatchKeyTap(scancode: RdpScancode) {
+    beforeDispatch()
     sendKey(scancode, true)
     sendKey(scancode, false)
-    mods.asReversed().forEach { sendKey(it, false) }
-    return if (mods.isEmpty()) sticky else SoftKeyboardStickyModifiers()
-  }
-
-  fun dispatchKeyChord(
-    keyCodes: List<Int>,
-    sticky: SoftKeyboardStickyModifiers,
-  ): SoftKeyboardStickyModifiers {
-    val chord = keyCodes.mapNotNull { WindowsScancodeMap.fromAndroidKeyCode(it) }
-    if (chord.isEmpty()) return sticky
-    val stickyMods = sticky.activeScancodes()
-    val stickyCodes = stickyMods.map { it.code }.toSet()
-    val filteredChord = chord.filter { !(WindowsScancodeMap.isModifier(it) && it.code in stickyCodes) }
-    if (filteredChord.isEmpty()) return sticky
-
-    stickyMods.forEach { sendKey(it, true) }
-    filteredChord.forEach { sendKey(it, true) }
-    filteredChord.asReversed().forEach { sendKey(it, false) }
-    stickyMods.asReversed().forEach { sendKey(it, false) }
-    return if (stickyMods.isEmpty()) sticky else SoftKeyboardStickyModifiers()
-  }
-
-  fun dispatchShortcut(
-    item: CustomShortcutItem,
-    sticky: SoftKeyboardStickyModifiers,
-  ): SoftKeyboardStickyModifiers = when {
-    item.comboKeys.isNotEmpty() -> dispatchKeyChord(item.comboKeys, sticky)
-    item.text.isNotEmpty() -> dispatchCommittedText(item.text, sticky)
-    else -> sticky
   }
 
   /**
    * Handles soft-keyboard / IME KeyEvents routed via View callbacks.
-   * Returns `Pair(handled, updatedStickyModifiers)`.
+   * Returns `true` if handled and forwarded to the remote desktop.
    */
   fun dispatchImeKeyEvent(
     keyCode: Int,
     isDown: Boolean,
     unicodeChar: Int,
-    sticky: SoftKeyboardStickyModifiers,
-  ): Pair<Boolean, SoftKeyboardStickyModifiers> {
+    heldOverride: SoftKeyboardHeldModifiers? = null,
+  ): Boolean {
     val sc = WindowsScancodeMap.fromAndroidKeyCode(keyCode)
     if (sc != null && !WindowsScancodeMap.isModifier(sc)) {
-      if (isDown) {
-        releaseDanglingModifiers()
-        val mods = sticky.activeScancodes()
-        if (mods.isNotEmpty()) {
-          mods.forEach { sendKey(it, true) }
-          activeDownModifiers.addAll(mods)
-          modifiersWerePressedForKey = true
-        }
-        sendKey(sc, true)
-        return true to sticky
-      } else {
-        sendKey(sc, false)
-        val updated = if (modifiersWerePressedForKey) {
-          releaseDanglingModifiers()
-          SoftKeyboardStickyModifiers()
-        } else {
-          sticky
-        }
-        return true to updated
-      }
+      beforeDispatch()
+      sendKey(sc, isDown)
+      return true
     }
 
     if (isDown && unicodeChar > 0 && (unicodeChar and KeyCharacterMap.COMBINING_ACCENT) == 0) {
       val chars = String(Character.toChars(unicodeChar))
-      val nextSticky = dispatchCommittedText(chars, sticky)
-      return true to nextSticky
+      dispatchCommittedText(chars, heldOverride = heldOverride)
+      return true
     }
-    return false to sticky
-  }
-
-  fun releaseDanglingModifiers() {
-    if (activeDownModifiers.isNotEmpty()) {
-      activeDownModifiers.asReversed().forEach { sendKey(it, false) }
-      activeDownModifiers.clear()
-    }
-    modifiersWerePressedForKey = false
+    return false
   }
 }
 

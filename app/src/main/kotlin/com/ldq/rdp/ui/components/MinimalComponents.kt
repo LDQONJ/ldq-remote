@@ -81,6 +81,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ldq.rdp.R
@@ -703,6 +704,9 @@ fun PanelQuickTile(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
   @DrawableRes iconRes: Int? = null,
+  tileHeight: Dp = 62.dp,
+  iconSize: Dp = 20.dp,
+  verticalSpacing: Dp = 2.dp,
 ) {
   val baseBg = when {
     danger -> StatusDanger.copy(alpha = 0.11f)
@@ -724,7 +728,7 @@ fun PanelQuickTile(
   val fg = if (enabled) baseFg else baseFg.copy(alpha = 0.38f)
   Surface(
     modifier = modifier
-      .height(62.dp)
+      .height(tileHeight)
       .clip(RoundedCornerShape(12.dp))
       .clickable(enabled = enabled, onClick = onClick),
     shape = RoundedCornerShape(12.dp),
@@ -736,17 +740,17 @@ fun PanelQuickTile(
         .fillMaxSize()
         .padding(horizontal = 4.dp, vertical = 4.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+      verticalArrangement = Arrangement.spacedBy(verticalSpacing, Alignment.CenterVertically),
     ) {
       if (iconRes != null) {
         Icon(
           painter = painterResource(id = iconRes),
           contentDescription = label,
           tint = fg,
-          modifier = Modifier.size(20.dp),
+          modifier = Modifier.size(iconSize),
         )
       } else {
-        MinimalVectorIcon(glyph = glyph, tint = fg, modifier = Modifier.size(20.dp))
+        MinimalVectorIcon(glyph = glyph, tint = fg, modifier = Modifier.size(iconSize))
       }
       Text(
         text = label,
@@ -986,12 +990,18 @@ fun DeviceWallpaperThumbnail(
 }
 
 @Composable
-private fun ThumbnailStatusPill(
+fun ThumbnailStatusPill(
   text: String,
   dotColor: Color,
   textColor: Color,
   containerColor: Color,
   modifier: Modifier = Modifier,
+  dotSize: Dp = 4.5.dp,
+  fontSize: TextUnit = 9.5.sp,
+  lineHeight: TextUnit = 11.sp,
+  horizontalPadding: Dp = 5.dp,
+  verticalPadding: Dp = 1.5.dp,
+  itemSpacing: Dp = 3.dp,
 ) {
   Surface(
     modifier = modifier,
@@ -999,21 +1009,21 @@ private fun ThumbnailStatusPill(
     color = containerColor,
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+      modifier = Modifier.padding(horizontal = horizontalPadding, vertical = verticalPadding),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(3.dp),
+      horizontalArrangement = Arrangement.spacedBy(itemSpacing),
     ) {
       Box(
         modifier = Modifier
-          .size(4.5.dp)
+          .size(dotSize)
           .clip(CircleShape)
           .background(dotColor),
       )
       Text(
         text = text,
         style = TextStyle(
-          fontSize = 9.5.sp,
-          lineHeight = 11.sp,
+          fontSize = fontSize,
+          lineHeight = lineHeight,
           fontWeight = FontWeight.Medium,
           color = textColor,
           platformStyle = PlatformTextStyle(includeFontPadding = false),

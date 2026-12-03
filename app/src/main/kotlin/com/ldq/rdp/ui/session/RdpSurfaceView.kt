@@ -50,6 +50,7 @@ class RdpSurfaceView(
   private val onImeDeleteBackward: (Int) -> Unit = {},
   private val onImeKeyEvent: (keyCode: Int, isDown: Boolean, unicodeChar: Int) -> Boolean = { _, _, _ -> false },
   private val onImeActionEnter: () -> Unit = {},
+  private val onBeforePointerInteraction: () -> Unit = {},
 ) : SurfaceView(context), SurfaceHolder.Callback, View.OnCapturedPointerListener {
 
   @Volatile private var viewOnlyMode: Boolean = false
@@ -74,11 +75,13 @@ class RdpSurfaceView(
 
       override fun mouseButton(button: RdpMouseButton, isDown: Boolean, x: Int, y: Int) {
         if (viewOnlyMode) return
+        if (isDown) onBeforePointerInteraction()
         engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
       }
 
       override fun scroll(deltaX: Float, deltaY: Float, x: Int, y: Int) {
         if (viewOnlyMode) return
+        onBeforePointerInteraction()
         engine.sendPointerScroll(deltaX, deltaY, x, y)
       }
 
@@ -567,6 +570,7 @@ class RdpSurfaceView(
       MotionEvent.ACTION_BUTTON_RELEASE -> {
         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
           RdpInputSessionBridge.notifyPointerInteraction()
+          onBeforePointerInteraction()
         }
         val (x, y) = pointerController.moveRelative(event.x, event.y)
         pointerController.diffButtonChanges(event.buttonState).forEach { (button, isDown) ->
@@ -575,6 +579,7 @@ class RdpSurfaceView(
       }
       MotionEvent.ACTION_SCROLL -> {
         RdpInputSessionBridge.notifyPointerInteraction()
+        onBeforePointerInteraction()
         val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
         val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
         engine.sendPointerScroll(hScroll, vScroll, pointerController.cursorX, pointerController.cursorY)
@@ -662,6 +667,9 @@ class RdpSurfaceView(
         requestFocus()
       }
       return true
+    }
+    if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+      onBeforePointerInteraction()
     }
 
     if (tabletMultiTouchEnabled && !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
