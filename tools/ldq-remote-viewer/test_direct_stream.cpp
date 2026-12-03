@@ -654,51 +654,56 @@ void testCtrlAltTemporarySuspendChord() {
   KBDLLHOOKSTRUCT kTab{VK_TAB, 0x0F, 0, 0, 0};
   KBDLLHOOKSTRUCT kHome{VK_HOME, 0x47, LLKHF_EXTENDED, 0, 0};
 
-  // 1. Clean Ctrl -> Alt -> Alt up -> Ctrl up triggers once on first key release.
+  // 1. Clean Ctrl -> Alt -> Alt up -> Ctrl up triggers once on first key release (swallows Ctrl/Alt symmetrically).
   {
     ShortcutInterceptor si;
-    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true).triggerToggleTempSuspend);
-    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true).triggerToggleTempSuspend);
-    // Repeat while holding Alt stays cleanly armed without premature trigger.
-    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, true, true, false, true, true).triggerToggleTempSuspend);
-    auto rAltUp = si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true);
-    assert(rAltUp.triggerToggleTempSuspend && !rAltUp.swallow);
+    auto cDown = si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true);
+    assert(cDown.swallow && cDown.forwardScan && !cDown.triggerToggleTempSuspend);
+    auto aDown = si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true);
+    assert(aDown.swallow && aDown.forwardScan && !aDown.triggerToggleTempSuspend);
+    // Repeat while holding Alt stays cleanly armed without premature trigger or duplicate modifier forward.
+    auto aRep = si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true);
+    assert(aRep.swallow && !aRep.forwardScan && !aRep.triggerToggleTempSuspend);
+    auto rAltUp = si.evaluateKey(WM_SYSKEYUP, kLAlt, false, false, false, true, true);
+    assert(rAltUp.triggerToggleTempSuspend && rAltUp.swallow && rAltUp.forwardScan && rAltUp.isUp);
     auto rCtrlUp = si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true);
-    assert(!rCtrlUp.triggerToggleTempSuspend && !rCtrlUp.swallow);
+    assert(!rCtrlUp.triggerToggleTempSuspend && rCtrlUp.swallow && rCtrlUp.forwardScan && rCtrlUp.isUp);
   }
 
   // 2. Reverse order Alt -> Ctrl -> Ctrl up -> Alt up triggers once cleanly.
   {
     ShortcutInterceptor si;
-    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true).triggerToggleTempSuspend);
-    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, true, false, false, true, true).triggerToggleTempSuspend);
-    auto rCtrlUp = si.evaluateKey(WM_KEYUP, kLCtrl, true, false, false, true, true);
-    assert(rCtrlUp.triggerToggleTempSuspend && !rCtrlUp.swallow);
+    assert(si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true).swallow);
+    assert(si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true).swallow);
+    auto rCtrlUp = si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true);
+    assert(rCtrlUp.triggerToggleTempSuspend && rCtrlUp.swallow && rCtrlUp.isUp);
     auto rAltUp = si.evaluateKey(WM_SYSKEYUP, kLAlt, false, false, false, true, true);
-    assert(!rAltUp.triggerToggleTempSuspend);
+    assert(!rAltUp.triggerToggleTempSuspend && rAltUp.swallow && rAltUp.isUp);
   }
 
   // 3. Ctrl+Alt+V (plus Alt auto-repeat after releasing V) must NOT trigger temporary suspend.
   {
     ShortcutInterceptor si;
     si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true);
-    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true);
-    si.evaluateKey(WM_KEYDOWN, kKeyV, true, true, false, true, true);
-    si.evaluateKey(WM_KEYUP, kKeyV, true, true, false, true, true);
-    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, true, true, false, true, true);  // repeat after V
-    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true).triggerToggleTempSuspend);
+    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true);
+    auto vDown = si.evaluateKey(WM_KEYDOWN, kKeyV, false, false, false, true, true);
+    assert(vDown.swallow && vDown.forwardScan && vDown.altDown);
+    si.evaluateKey(WM_KEYUP, kKeyV, false, false, false, true, true);
+    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true);  // repeat after V
+    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, false, false, true, true).triggerToggleTempSuspend);
     assert(!si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true).triggerToggleTempSuspend);
   }
 
-  // 4. Ctrl+Alt+Enter still toggles fullscreen cleanly and does NOT trigger suspend on release.
+  // 4. Ctrl+Alt+Enter still toggles fullscreen cleanly even when Ctrl+Alt were swallowed (ctrlDown/altDown from mask).
   {
     ShortcutInterceptor si;
     si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true);
-    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true);
-    auto dEnter = si.evaluateKey(WM_SYSKEYDOWN, kEnter, true, true, false, true, true);
-    assert(dEnter.swallow && dEnter.triggerToggleFullscreen);
-    si.evaluateKey(WM_KEYUP, kEnter, true, true, false, true, true);
-    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true).triggerToggleTempSuspend);
+    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true);
+    auto dEnter = si.evaluateKey(WM_SYSKEYDOWN, kEnter, false, false, false, true, true);
+    assert(dEnter.swallow && dEnter.triggerToggleFullscreen && !dEnter.forwardScan);
+    auto uEnter = si.evaluateKey(WM_KEYUP, kEnter, false, false, false, true, true);
+    assert(uEnter.swallow && !uEnter.triggerToggleFullscreen && !uEnter.forwardScan);
+    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, false, false, true, true).triggerToggleTempSuspend);
     assert(!si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true).triggerToggleTempSuspend);
   }
 
@@ -713,31 +718,34 @@ void testCtrlAltTemporarySuspendChord() {
     si.evaluateKey(WM_KEYUP, kShift, false, false, false, true, true);
   }
 
-  // 6. Permanent interception disabled (chordToggleEnabled=false) ignores Ctrl+Alt toggle.
+  // 6. Permanent interception disabled (chordToggleEnabled=false) ignores Ctrl+Alt toggle and bypass mode stays unswallowed for plain Ctrl+Alt.
   {
     ShortcutInterceptor si;
-    si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, false, false);
-    si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, false, false);
-    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, false, false).triggerToggleTempSuspend);
+    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, false, false, false, false).swallow);
+    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, false, false, false, false).swallow);
+    assert(!si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, false, false, false, false).triggerToggleTempSuspend);
   }
 
   // 7. Temporary suspend in DirectStream (chordToggleEnabled=true, interceptShortcuts=false):
-  //    Win and Alt+Tab pass cleanly to OS, while Ctrl+Alt+Home and Ctrl+Alt release still work.
+  //    Win, Alt+Tab, and regular keys pass cleanly to OS, while Ctrl+Alt+Home and Ctrl+Alt release still work.
   {
     ShortcutInterceptor si;
     assert(!si.evaluateKey(WM_KEYDOWN, kWin, false, false, false, true, false).swallow);
     assert(!si.evaluateKey(WM_KEYUP, kWin, false, false, false, true, false).swallow);
     assert(!si.evaluateKey(WM_SYSKEYDOWN, kTab, true, false, false, true, false).swallow);
     assert(!si.evaluateKey(WM_KEYUP, kTab, true, false, false, true, false).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kKeyV, false, false, false, true, false).swallow);
+    assert(!si.evaluateKey(WM_KEYUP, kKeyV, false, false, false, true, false).swallow);
     auto dHome = si.evaluateKey(WM_SYSKEYDOWN, kHome, true, true, false, true, false);
     assert(dHome.swallow && dHome.triggerOpenHud);
     si.evaluateKey(WM_KEYUP, kHome, true, true, false, true, false);
 
-    // Next fresh Ctrl+Alt release restores interception even while paused.
+    // Next fresh Ctrl+Alt release restores interception even while paused (and does not swallow non-swallowed Alt up).
     si.promoteHookToFront();  // no-op safe when unhooked
     si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, false);
     si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, false);
-    assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, false).triggerToggleTempSuspend);
+    auto resumeAltUp = si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, false);
+    assert(resumeAltUp.triggerToggleTempSuspend && !resumeAltUp.swallow);
     assert(!si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, false).triggerToggleTempSuspend);
 
     // Rapid simultaneous Ctrl->Alt where GetAsyncKeyState still reports altDown=false, ctrlDown=false.
@@ -755,53 +763,86 @@ void testDirectStreamImeAndShiftInterception() {
   KBDLLHOOKSTRUCT kSpace{VK_SPACE, 0x39, 0, 0, 0};
   KBDLLHOOKSTRUCT kLCtrl{VK_LCONTROL, 0x1D, 0, 0, 0};
   KBDLLHOOKSTRUCT kLAlt{VK_LMENU, 0x38, 0, 0, 0};
+  KBDLLHOOKSTRUCT kF1{VK_F1, 0x3B, 0, 0, 0};
+  KBDLLHOOKSTRUCT kKeyA{'A', 0x1E, 0, 0, 0};
+  KBDLLHOOKSTRUCT kKey1{'1', 0x02, 0, 0, 0};
+  KBDLLHOOKSTRUCT kCaps{VK_CAPITAL, 0x3A, 0, 0, 0};
 
-  // 1. DirectStream (interceptImeKeys=true) swallows LShift/RShift and forwards normalized scancodes.
+  // 1. Active full-keyboard capture swallows Shift (no repeat flood), letters, Space, F1, and custom combos
+  //    such as Ctrl+1 / Ctrl+Shift+A / Alt+A (preventing local RegisterHotKey apps like PixPin from firing).
   {
     ShortcutInterceptor si;
-    auto lsDown = si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, true);
+    auto lsDown = si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, true, true);
     assert(lsDown.swallow && lsDown.forwardScan && lsDown.scanCode == 0x2A && !lsDown.isUp);
-    // Repeat while holding Shift stays swallowed without re-sending duplicate keydown.
-    auto lsRepeat = si.evaluateKey(WM_KEYDOWN, kLShift, false, false, true, true, true, true);
+    auto lsRepeat = si.evaluateKey(WM_KEYDOWN, kLShift, false, false, true, true, true, true, true);
     assert(lsRepeat.swallow && !lsRepeat.forwardScan);
-    auto lsUp = si.evaluateKey(WM_KEYUP, kLShift, false, false, true, true, true, true);
+    auto lsUp = si.evaluateKey(WM_KEYUP, kLShift, false, false, true, true, true, true, true);
     assert(lsUp.swallow && lsUp.forwardScan && lsUp.scanCode == 0x2A && lsUp.isUp);
 
-    auto rsDown = si.evaluateKey(WM_KEYDOWN, kRShift, false, false, false, true, true, true);
+    auto rsDown = si.evaluateKey(WM_KEYDOWN, kRShift, false, false, false, true, true, true, true);
     assert(rsDown.swallow && rsDown.forwardScan && rsDown.scanCode == 0x36 && !rsDown.isUp);
-    auto rsUp = si.evaluateKey(WM_KEYUP, kRShift, false, false, true, true, true, true);
+    auto rsUp = si.evaluateKey(WM_KEYUP, kRShift, false, false, true, true, true, true, true);
     assert(rsUp.swallow && rsUp.forwardScan && rsUp.scanCode == 0x36 && rsUp.isUp);
+
+    auto spDown = si.evaluateKey(WM_KEYDOWN, kSpace, false, false, false, true, true, true, true);
+    assert(spDown.swallow && spDown.forwardScan && spDown.scanCode == 0x39 && !spDown.isUp);
+    auto spRep = si.evaluateKey(WM_KEYDOWN, kSpace, false, false, false, true, true, true, true);
+    assert(spRep.swallow && spRep.forwardScan && spRep.scanCode == 0x39 && !spRep.isUp);
+    auto spUp = si.evaluateKey(WM_KEYUP, kSpace, false, false, false, true, true, true, true);
+    assert(spUp.swallow && spUp.forwardScan && spUp.scanCode == 0x39 && spUp.isUp);
+
+    auto f1Down = si.evaluateKey(WM_KEYDOWN, kF1, false, false, false, true, true, true, true);
+    assert(f1Down.swallow && f1Down.forwardScan && f1Down.scanCode == 0x3B && !f1Down.isUp);
+    auto f1Up = si.evaluateKey(WM_KEYUP, kF1, false, false, false, true, true, true, true);
+    assert(f1Up.swallow && f1Up.forwardScan && f1Up.scanCode == 0x3B && f1Up.isUp);
+
+    // Ctrl+1 and Alt+A custom global hotkeys must be swallowed and forwarded cleanly.
+    assert(si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, false, true).swallow);
+    auto c1Down = si.evaluateKey(WM_KEYDOWN, kKey1, false, false, false, true, true, false, true);
+    assert(c1Down.swallow && c1Down.forwardScan && c1Down.scanCode == 0x02);
+    assert(si.evaluateKey(WM_KEYUP, kKey1, false, false, false, true, true, false, true).swallow);
+    assert(si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true, false, true).swallow);
+
+    assert(si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, false, false, true, true, false, true).swallow);
+    auto aADown = si.evaluateKey(WM_SYSKEYDOWN, kKeyA, false, false, false, true, true, false, true);
+    assert(aADown.swallow && aADown.forwardScan && aADown.altDown && aADown.scanCode == 0x1E);
+    assert(si.evaluateKey(WM_SYSKEYUP, kKeyA, false, false, false, true, true, false, true).swallow);
+    assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, false, false, true, true, false, true).swallow);
+
+    // CapsLock stays unswallowed in WH_KEYBOARD_LL so local LED + remote toggle stay synchronized.
+    assert(!si.evaluateKey(WM_KEYDOWN, kCaps, false, false, false, true, true, true, true).swallow);
+    assert(!si.evaluateKey(WM_KEYUP, kCaps, false, false, false, true, true, true, true).swallow);
   }
 
-  // 2. Ctrl+Space is swallowed in DirectStream mode while bare Space passes normally.
+  // 2. RDP bypass mode (interceptShortcuts=true, interceptAllKeys=false) only swallows system shortcuts,
+  //    allowing ordinary letters/Space to pass through without SendInput replay.
   {
     ShortcutInterceptor si;
-    assert(!si.evaluateKey(WM_KEYDOWN, kSpace, false, false, false, true, true, true).swallow);
-    assert(!si.evaluateKey(WM_KEYUP, kSpace, false, false, false, true, true, true).swallow);
-    auto csDown = si.evaluateKey(WM_KEYDOWN, kSpace, false, true, false, true, true, true);
-    assert(csDown.swallow && csDown.forwardScan && csDown.scanCode == 0x39 && !csDown.isUp);
-    auto csUp = si.evaluateKey(WM_KEYUP, kSpace, false, true, false, true, true, true);
-    assert(csUp.swallow && csUp.forwardScan && csUp.scanCode == 0x39 && csUp.isUp);
+    assert(!si.evaluateKey(WM_KEYDOWN, kSpace, false, false, false, true, true, false, false).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, false, false).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kKeyA, false, false, false, true, true, false, false).swallow);
+    assert(si.evaluateKey(WM_KEYDOWN, kF1, false, false, false, true, true, false, false).swallow == false);
+    assert(si.evaluateKey(WM_KEYDOWN, KBDLLHOOKSTRUCT{VK_SNAPSHOT, 0x37, LLKHF_EXTENDED, 0, 0}, false, false, false, true, true, false, false).swallow);
   }
 
-  // 3. Temporarily paused (interceptShortcuts=false) or RDP mode (interceptImeKeys=false) does not swallow Shift.
+  // 3. Temporarily paused (interceptShortcuts=false) allows all keys (except escape chords).
   {
     ShortcutInterceptor si;
-    assert(!si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, false, true).swallow);
-    assert(!si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, false).swallow);
-    assert(!si.evaluateKey(WM_KEYDOWN, kSpace, false, true, false, true, true, false).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, false, true, true).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kF1, false, false, false, true, false, true, true).swallow);
+    assert(!si.evaluateKey(WM_KEYDOWN, kSpace, false, false, false, true, false, true, true).swallow);
   }
 
-  // 4. Focus loss while holding Shift drains key-up and clears chord pollution cleanly.
+  // 4. Focus loss while holding Ctrl+Shift drains all held keys and leaves Ctrl+Alt escape clean.
   {
     ShortcutInterceptor si;
-    auto lsDown = si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, true);
-    assert(lsDown.swallow && lsDown.forwardScan);
+    assert(si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, true, true).forwardScan);
+    assert(si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, true, true).forwardScan);
     auto drained = si.drainHeldKeys();
-    assert(drained.size() == 1 && drained[0].vkCode == VK_LSHIFT && drained[0].scanCode == 0x2A);
-    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, true).triggerToggleTempSuspend);
-    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, true).triggerToggleTempSuspend);
-    assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, true).triggerToggleTempSuspend);
+    assert(drained.size() == 2);
+    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, true, true).triggerToggleTempSuspend);
+    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
+    assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
   }
 }
 

@@ -495,9 +495,7 @@ void setTempInterceptSuspended(ViewerApp* app, bool suspend, const char* reason)
     app->statusNotice = "已按 Ctrl+Alt 临时暂停快捷键拦截（点击画面、切回获焦或再按 Ctrl+Alt 恢复）";
     logViewer("[hook] temporary intercept suspended reason=%s", reason ? reason : "unknown");
     syncInterceptAndHud(app);
-    if (!app->isDirectStream) {
-      app->interceptor.promoteHookToFront();
-    }
+    app->interceptor.promoteHookToFront();
     refreshHudState(app);
     return;
   }
@@ -506,9 +504,7 @@ void setTempInterceptSuspended(ViewerApp* app, bool suspend, const char* reason)
   app->suspendedLostFocus = false;
   logViewer("[hook] temporary intercept resumed reason=%s", reason ? reason : "unknown");
   syncInterceptAndHud(app);
-  if (!app->isDirectStream) {
-    app->interceptor.promoteHookToFront();
-  }
+  app->interceptor.promoteHookToFront();
   if (app->cfg.interceptSystemKeys) {
     setTransientStatusNotice(app, "已恢复前台焦点快捷键拦截", 4000);
   } else {
@@ -729,7 +725,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           app->rdp.syncUpscalePlacement();
           syncInterceptAndHud(app);
           app->hud.syncZOrder(true);
-          PostMessageW(hwnd, kMsgResyncIntercept, app->isDirectStream ? 0 : 1, 0);
+          PostMessageW(hwnd, kMsgResyncIntercept, 1, 0);
         }
       }
       return 0;
@@ -751,7 +747,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         syncInterceptAndHud(app);
         app->hud.syncZOrder(true);
         if (wp != FALSE) {
-          PostMessageW(hwnd, kMsgResyncIntercept, app->isDirectStream ? 0 : 1, 0);
+          PostMessageW(hwnd, kMsgResyncIntercept, 1, 0);
         } else {
           PostMessageW(hwnd, kMsgResyncIntercept, 0, 0);
         }
@@ -1026,7 +1022,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kMsgResyncIntercept:
       if (app) {
         syncInterceptAndHud(app);
-        if (wp != 0 && !app->isDirectStream) {
+        if (wp != 0) {
           app->interceptor.promoteHookToFront();
         }
         app->hud.syncZOrder();

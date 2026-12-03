@@ -11,10 +11,10 @@
 
 namespace ldq_viewer {
 
-// Focus-aware low-level Win32 keyboard hook that intercepts system shortcuts
-// (Win, Win+*, Alt+Tab, Alt+Esc, Alt+Space, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc, PrtSc)
+// Focus-aware low-level Win32 keyboard hook that intercepts all regular and system keys
+// (including Win, Alt+*, Ctrl+*, Shift, F1-F24, PrintScreen, and third-party global hotkeys)
 // ONLY while the remote viewer window is enabled, connected, foreground, and focused,
-// and cleanly disarms/releases all held keys whenever focus leaves or the setting turns off.
+// preserving Ctrl+Alt escape chords and cleanly releasing held keys whenever focus leaves.
 class ShortcutInterceptor {
  public:
   ShortcutInterceptor() = default;
@@ -113,7 +113,8 @@ class ShortcutInterceptor {
       bool shiftDown = false,
       bool chordToggleEnabled = true,
       bool interceptShortcuts = true,
-      bool interceptImeKeys = false);
+      bool interceptImeKeys = false,
+      bool interceptAllKeys = true);
   std::vector<HeldRemoteKey> drainHeldKeys();
   void resetCtrlAltChord();
   void promoteHookToFront();

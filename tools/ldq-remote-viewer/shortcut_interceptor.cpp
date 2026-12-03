@@ -328,6 +328,8 @@ std::vector<ShortcutInterceptor::HeldRemoteKey> ShortcutInterceptor::drainHeldKe
   for (const auto& kv : swallowedRemoteKeys_) {
     toRelease.push_back(kv.second);
     otherHeldKeys_.erase(kv.first);
+    if (const uint8_t cb = ctrlMaskBit(kv.first, 0)) ctrlDownMask_ &= ~cb;
+    if (const uint8_t ab = altMaskBit(kv.first)) altDownMask_ &= ~ab;
   }
   if (winDownMask_ & 1) toRelease.push_back(HeldRemoteKey{VK_LWIN, 0x15B, false});
   if (winDownMask_ & 2) toRelease.push_back(HeldRemoteKey{VK_RWIN, 0x15C, false});
@@ -426,7 +428,8 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
     bool shiftDown,
     bool chordToggleEnabled,
     bool interceptShortcuts,
-    bool interceptImeKeys) {
+    bool interceptImeKeys,
+    bool interceptAllKeys) {
   KeyDecision out{};
   const bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP || (kbd.flags & LLKHF_UP) != 0);
   const DWORD vk = kbd.vkCode;
@@ -447,8 +450,20 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
     if (ctrlDownMask_ == 0 && altDownMask_ == 0 && otherHeldKeys_.empty()) {
       chordPolluted_ = false;
     }
+    const bool effAltOnUp = altDown || (altDownMask_ != 0);
     if (triggerSuspendOnRelease) {
       out.triggerToggleTempSuspend = true;
+      auto it = swallowedRemoteKeys_.find(vk);
+      if (it != swallowedRemoteKeys_.end()) {
+        HeldRemoteKey held = it->second;
+        swallowedRemoteKeys_.erase(it);
+        out.swallow = true;
+        out.forwardScan = (held.scanCode != 0);
+        out.vkCode = held.vkCode;
+        out.scanCode = held.scanCode;
+        out.isUp = true;
+        out.altDown = effAltOnUp;
+      }
       return out;
     }
     if (vk == VK_LWIN || vk == VK_RWIN) {
@@ -460,7 +475,7 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
         out.vkCode = vk;
         out.scanCode = scan;
         out.isUp = true;
-        out.altDown = altDown;
+        out.altDown = effAltOnUp;
       }
       return out;
     }
@@ -477,7 +492,7 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
       out.vkCode = held.vkCode;
       out.scanCode = held.scanCode;
       out.isUp = true;
-      out.altDown = altDown;
+      out.altDown = effAltOnUp;
       return out;
     }
     return out;
@@ -485,6 +500,11 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
 
   // Track clean Ctrl+Alt chord presses: arm temporary release only when Ctrl and Alt are both down
   // without Shift, Win, or any other non-Ctrl/Alt key pressed in the same chord.
+  const auto onlyCtrlOrAltSwallowed = [&]() {
+    return std::all_of(
+        swallowedRemoteKeys_.begin(), swallowedRemoteKeys_.end(),
+        [](const auto& kv) { return ctrlMaskBit(kv.first, 0) != 0 || altMaskBit(kv.first) != 0; });
+  };
   if (cBit != 0) {
     const bool isFresh = (ctrlDownMask_ & cBit) == 0;
     ctrlDownMask_ |= cBit;
@@ -492,7 +512,7 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
     const bool anyAlt = altDown || (altDownMask_ != 0);
     if (chordToggleEnabled && isFresh && anyAlt && !shiftDown && !chordPolluted_ &&
         winDownMask_ == 0 && otherHeldKeys_.empty() &&
-        swallowedRemoteKeys_.empty() && locallyConsumedKeys_.empty()) {
+        locallyConsumedKeys_.empty() && onlyCtrlOrAltSwallowed()) {
       pendingCtrlAltRelease_ = true;
     }
   } else if (aBit != 0) {
@@ -502,7 +522,7 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
     const bool anyCtrl = ctrlDown || (ctrlDownMask_ != 0);
     if (chordToggleEnabled && isFresh && anyCtrl && !shiftDown && !chordPolluted_ &&
         winDownMask_ == 0 && otherHeldKeys_.empty() &&
-        swallowedRemoteKeys_.empty() && locallyConsumedKeys_.empty()) {
+        locallyConsumedKeys_.empty() && onlyCtrlOrAltSwallowed()) {
       pendingCtrlAltRelease_ = true;
     }
   } else if (!isLockKey(vk)) {
@@ -516,7 +536,9 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
   // Local escape hotkeys always stay local even while shortcut interception is active:
   //   Ctrl+Alt+Enter / Ctrl+Alt+Break -> toggle fullscreen
   //   Ctrl+Alt+Home                   -> open HUD control panel (automatically yields focus/interception)
-  if (winDownMask_ == 0 && ctrlDown && altDown) {
+  const bool effCtrlDown = ctrlDown || (ctrlDownMask_ != 0);
+  const bool effAltDown = altDown || (altDownMask_ != 0);
+  if (winDownMask_ == 0 && effCtrlDown && effAltDown) {
     if (vk == VK_RETURN || vk == VK_CANCEL || vk == VK_PAUSE) {
       out.swallow = true;
       out.triggerToggleFullscreen = locallyConsumedKeys_.insert(vk).second;
@@ -543,65 +565,84 @@ ShortcutInterceptor::KeyDecision ShortcutInterceptor::evaluateKey(
       out.vkCode = vk;
       out.scanCode = scan;
       out.isUp = false;
-      out.altDown = altDown;
+      out.altDown = effAltDown;
     }
     return out;
   }
 
   if (winDownMask_ != 0 && !isLockKey(vk) && scan != 0) {
     bool alreadyHeld = swallowedRemoteKeys_.find(vk) != swallowedRemoteKeys_.end();
-    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, altDown};
+    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, effAltDown};
     out.swallow = true;
     if (!alreadyHeld || !isModifierKey(vk)) {
       out.forwardScan = true;
       out.vkCode = vk;
       out.scanCode = scan;
       out.isUp = false;
-      out.altDown = altDown;
+      out.altDown = effAltDown;
     }
     return out;
   }
 
-  // Keep standalone Shift (and Ctrl/Alt+Shift combos) and Ctrl+Space away from local Windows
-  // IME/language switchers when DirectStream scancode mode is active.
+  // Full keyboard capture mode: swallow every non-lock key with a valid scancode at the
+  // WH_KEYBOARD_LL layer so local RegisterHotKey tools (e.g. screenshot apps) and other hooks
+  // cannot fire while the remote window is focused. Lock keys keep local/remote LED sync.
+  if (interceptAllKeys) {
+    if (isLockKey(vk) || scan == 0) {
+      return out;
+    }
+    bool alreadyHeld = swallowedRemoteKeys_.find(vk) != swallowedRemoteKeys_.end();
+    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, effAltDown};
+    out.swallow = true;
+    if (!alreadyHeld || !isModifierKey(vk)) {
+      out.forwardScan = true;
+      out.vkCode = vk;
+      out.scanCode = scan;
+      out.isUp = false;
+      out.altDown = effAltDown;
+    }
+    return out;
+  }
+
+  // Fallback system-shortcut-only bypass list (used when RDP interception is paused/off while
+  // MsTscAx's own hook stays loaded).
   if (interceptImeKeys && isShiftKey(vk) && scan != 0) {
     bool alreadyHeld = swallowedRemoteKeys_.find(vk) != swallowedRemoteKeys_.end();
-    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, altDown};
+    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, effAltDown};
     out.swallow = true;
     if (!alreadyHeld) {
       out.forwardScan = true;
       out.vkCode = vk;
       out.scanCode = scan;
       out.isUp = false;
-      out.altDown = altDown;
+      out.altDown = effAltDown;
     }
     return out;
   }
 
-  // Intercept Windows desktop/window switching shortcuts and route cleanly to remote desktop.
   bool interceptShortcut = false;
-  if (vk == VK_TAB && altDown) {
-    interceptShortcut = true;  // Alt+Tab, Alt+Shift+Tab, Ctrl+Alt+Tab
-  } else if (vk == VK_ESCAPE && (altDown || ctrlDown)) {
-    interceptShortcut = true;  // Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc
-  } else if (vk == VK_SPACE && altDown && !ctrlDown) {
-    interceptShortcut = true;  // Alt+Space (remote window menu)
-  } else if (interceptImeKeys && vk == VK_SPACE && ctrlDown && !altDown) {
-    interceptShortcut = true;  // Ctrl+Space (remote IME toggle)
-  } else if (vk == VK_F4 && altDown && !ctrlDown) {
-    interceptShortcut = true;  // Alt+F4 closes remote window instead of local viewer
+  if (vk == VK_TAB && effAltDown) {
+    interceptShortcut = true;
+  } else if (vk == VK_ESCAPE && (effAltDown || effCtrlDown)) {
+    interceptShortcut = true;
+  } else if (vk == VK_SPACE && effAltDown && !effCtrlDown) {
+    interceptShortcut = true;
+  } else if (interceptImeKeys && vk == VK_SPACE && effCtrlDown && !effAltDown) {
+    interceptShortcut = true;
+  } else if (vk == VK_F4 && effAltDown && !effCtrlDown) {
+    interceptShortcut = true;
   } else if (vk == VK_SNAPSHOT) {
-    interceptShortcut = true;  // PrintScreen / Alt+PrintScreen
+    interceptShortcut = true;
   }
 
   if (interceptShortcut && scan != 0) {
-    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, altDown};
+    swallowedRemoteKeys_[vk] = HeldRemoteKey{vk, scan, effAltDown};
     out.swallow = true;
     out.forwardScan = true;
     out.vkCode = vk;
     out.scanCode = scan;
     out.isUp = false;
-    out.altDown = altDown;
+    out.altDown = effAltDown;
     return out;
   }
 
@@ -634,22 +675,38 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
     return false;
   }
 
-  const bool altDown = ((kbd.flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-  const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  const bool isUpEvent = (wp == WM_KEYUP || wp == WM_SYSKEYUP || (kbd.flags & LLKHF_UP) != 0);
+  const uint8_t curAltBit = isUpEvent ? altMaskBit(kbd.vkCode) : 0;
+  const uint8_t curCtrlBit = isUpEvent ? ctrlMaskBit(kbd.vkCode, kbd.flags) : 0;
+  const bool altDown =
+      ((kbd.flags & LLKHF_ALTDOWN) != 0) ||
+      ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+      ((altDownMask_ & ~curAltBit) != 0);
+  const bool ctrlDown =
+      ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
+      ((ctrlDownMask_ & ~curCtrlBit) != 0);
   const bool shiftHeldSwallowed =
       swallowedRemoteKeys_.find(VK_LSHIFT) != swallowedRemoteKeys_.end() ||
       swallowedRemoteKeys_.find(VK_RSHIFT) != swallowedRemoteKeys_.end() ||
       swallowedRemoteKeys_.find(VK_SHIFT) != swallowedRemoteKeys_.end();
   const bool shiftDown = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) || shiftHeldSwallowed;
-  const bool isUpEvent = (wp == WM_KEYUP || wp == WM_SYSKEYUP || (kbd.flags & LLKHF_UP) != 0);
+  const bool altSwallowed =
+      swallowedRemoteKeys_.find(VK_LMENU) != swallowedRemoteKeys_.end() ||
+      swallowedRemoteKeys_.find(VK_RMENU) != swallowedRemoteKeys_.end() ||
+      swallowedRemoteKeys_.find(VK_MENU) != swallowedRemoteKeys_.end();
+  const bool ctrlSwallowed =
+      swallowedRemoteKeys_.find(VK_LCONTROL) != swallowedRemoteKeys_.end() ||
+      swallowedRemoteKeys_.find(VK_RCONTROL) != swallowedRemoteKeys_.end() ||
+      swallowedRemoteKeys_.find(VK_CONTROL) != swallowedRemoteKeys_.end();
 
   if (!isUpEvent) {
-    // Only clear orphaned keys after a generous idle gap (>3s) so fast chords never race GetAsyncKeyState.
+    // Only clear orphaned keys after a generous idle gap (>3s) when not swallowed by our hook
+    // (swallowed modifiers do not update GetAsyncKeyState and instead drain on focus loss).
     const ULONGLONG nowMs = GetTickCount64();
-    if (ctrlDownMask_ != 0 && !ctrlDown && (nowMs - lastCtrlDownMs_) >= 3000ULL) {
+    if (ctrlDownMask_ != 0 && !ctrlDown && !ctrlSwallowed && (nowMs - lastCtrlDownMs_) >= 3000ULL) {
       ctrlDownMask_ = 0;
     }
-    if (altDownMask_ != 0 && !altDown && (nowMs - lastAltDownMs_) >= 3000ULL) {
+    if (altDownMask_ != 0 && !altDown && !altSwallowed && (nowMs - lastAltDownMs_) >= 3000ULL) {
       altDownMask_ = 0;
     }
     for (auto it = otherHeldKeys_.begin(); it != otherHeldKeys_.end();) {
@@ -690,7 +747,7 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
 
   if (!settingEnabled_) {
     KeyDecision dec = evaluateKey(
-        wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, bypassWhenDisabled_, false);
+        wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, bypassWhenDisabled_, false, false);
     logHookKey(dec);
     if (dec.triggerToggleTempSuspend && msgToggleTempSuspend_ && mainHwnd_) {
       logViewer("[hook] ctrl+alt release -> request temporary intercept toggle");
@@ -710,7 +767,7 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
   }
 
   KeyDecision dec = evaluateKey(
-      wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, true, interceptImeKeys_);
+      wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, true, interceptImeKeys_, true);
   logHookKey(dec);
   if (mainHwnd_) {
     if (dec.triggerToggleTempSuspend && msgToggleTempSuspend_) {
