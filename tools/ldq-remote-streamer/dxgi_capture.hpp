@@ -63,6 +63,14 @@ bool convert_dxgi_pointer_shape_to_rgba(
     size_t src_len,
     std::vector<uint8_t>& out_rgba);
 
+bool extract_rgba_from_hcursor(
+    HCURSOR hcursor,
+    uint16_t& out_w,
+    uint16_t& out_h,
+    uint16_t& out_hot_x,
+    uint16_t& out_hot_y,
+    std::vector<uint8_t>& out_rgba);
+
 /// Returns true when the active input desktop differs from the desktop bound to DXGI/D3D capture.
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
@@ -121,6 +129,7 @@ class DxgiCapturer {
 
  private:
   struct CpuWorkerPool;
+  struct SuppressedCursorProbe;
 
   bool init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t stream_w, uint32_t stream_h);
   void release_gdi_fallback();
@@ -132,7 +141,19 @@ class DxgiCapturer {
   bool convert_bgra_to_cpu_nv12(const uint8_t* src_bgra, uint32_t src_pitch, bool detect_dirty_rows);
   bool convert_texture_to_cpu_nv12();
   void release_duplication();
-  void extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out);
+  bool extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out);
+  void map_screen_cursor_to_stream(POINT pt, uint16_t& out_x, uint16_t& out_y) const;
+  void poll_hcursor_fallback(CursorUpdate& out);
+  void resolve_effective_cursor_from_ci(
+      const CURSORINFO& ci,
+      HCURSOR& out_hc,
+      bool& out_visible,
+      bool& out_suppressed);
+  void poll_hcursor_shape_from_ci(
+      const CURSORINFO& ci,
+      CursorUpdate& out,
+      bool immediate,
+      bool allow_pos_seed);
   bool reinit_for_desktop_transition(const wchar_t* reason, const std::wstring& active_desktop);
   bool check_desktop_transition_or_stale(bool force_check = false);
   void arm_desktop_transition_tracking();
@@ -164,6 +185,13 @@ class DxgiCapturer {
   int last_cursor_x_ = -1;
   int last_cursor_y_ = -1;
   bool last_cursor_visible_ = false;
+  bool dxgi_has_pointer_shape_ = false;
+  bool dxgi_has_pointer_pos_ = false;
+  uint32_t dxgi_poll_ticks_ = 0;
+  HCURSOR last_polled_hcursor_ = nullptr;
+  HCURSOR last_applied_hcursor_ = nullptr;
+  std::chrono::steady_clock::time_point hcursor_change_at_{};
+  bool hcursor_change_pending_ = false;
   bool gdi_bitblt_blocked_ = false;
   int gdi_blocked_tick_ = 0;
 
@@ -178,6 +206,8 @@ class DxgiCapturer {
   std::vector<uint8_t> prev_bgra_buf_;
   std::vector<uint8_t> cpu_nv12_buf_;
   std::unique_ptr<CpuWorkerPool> cpu_pool_;
+  std::unique_ptr<SuppressedCursorProbe> suppressed_cursor_probe_;
+  bool logged_cursor_suppressed_ = false;
 
   Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_dev_;
   Microsoft::WRL::ComPtr<ID3D11VideoContext> video_ctx_;

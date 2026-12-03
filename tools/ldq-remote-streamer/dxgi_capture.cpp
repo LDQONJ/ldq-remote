@@ -507,6 +507,167 @@ struct DxgiCapturer::CpuWorkerPool {
   }
 };
 
+constexpr DWORD kCursorSuppressedFlag = 0x00000002U;
+
+struct DxgiCapturer::SuppressedCursorProbe {
+  std::mutex mu;
+  std::condition_variable cv_req;
+  std::condition_variable cv_done;
+  std::thread worker;
+  bool stop = false;
+  bool has_request = false;
+  bool in_flight = false;
+  POINT req_pt{};
+  uint64_t req_seq = 0;
+  uint64_t done_seq = 0;
+  HCURSOR cached_hc = nullptr;
+  POINT last_probe_pt{LONG_MIN, LONG_MIN};
+  std::chrono::steady_clock::time_point last_probe_at{};
+
+  SuppressedCursorProbe() {
+    worker = std::thread([this]() { worker_loop(); });
+  }
+
+  ~SuppressedCursorProbe() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv_req.notify_all();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+
+  HCURSOR resolve(POINT pt) {
+    std::unique_lock<std::mutex> lk(mu);
+    const auto now = std::chrono::steady_clock::now();
+    const bool same_pt = (pt.x == last_probe_pt.x && pt.y == last_probe_pt.y);
+    const auto elapsed = now - last_probe_at;
+    if (last_probe_at.time_since_epoch().count() != 0) {
+      if ((same_pt && elapsed < std::chrono::milliseconds(60)) ||
+          (!same_pt && elapsed < std::chrono::milliseconds(8))) {
+        return cached_hc;
+      }
+    }
+    if (in_flight) {
+      return cached_hc;
+    }
+
+    last_probe_pt = pt;
+    last_probe_at = now;
+    req_pt = pt;
+    has_request = true;
+    in_flight = true;
+    const uint64_t my_seq = ++req_seq;
+    cv_req.notify_one();
+
+    cv_done.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+      return stop || done_seq >= my_seq;
+    });
+    return cached_hc;
+  }
+
+ private:
+  static HCURSOR query_thread_cursor_checked(DWORD self_tid, HWND hw) {
+    if (!hw || !::IsWindow(hw) || ::IsHungAppWindow(hw)) {
+      return nullptr;
+    }
+    HWND root = ::GetAncestor(hw, GA_ROOT);
+    if (root && ::IsHungAppWindow(root)) {
+      return nullptr;
+    }
+
+    auto read_tid = [&](DWORD tid) -> HCURSOR {
+      if (!tid) return nullptr;
+      if (tid == self_tid) return ::GetCursor();
+      if (!::AttachThreadInput(self_tid, tid, TRUE)) {
+        return nullptr;
+      }
+      HCURSOR hc = ::GetCursor();
+      ::AttachThreadInput(self_tid, tid, FALSE);
+      return hc;
+    };
+
+    HCURSOR hc = read_tid(::GetWindowThreadProcessId(hw, nullptr));
+    if (!hc && root && root != hw) {
+      hc = read_tid(::GetWindowThreadProcessId(root, nullptr));
+    }
+    if (!hc) {
+      hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(hw, GCLP_HCURSOR));
+    }
+    if (!hc && root && root != hw) {
+      hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(root, GCLP_HCURSOR));
+    }
+    return hc;
+  }
+
+  static HCURSOR probe_cursor_at(POINT pt, std::chrono::steady_clock::time_point& last_desk_sync) {
+    const auto now = std::chrono::steady_clock::now();
+    if (last_desk_sync.time_since_epoch().count() == 0 ||
+        (now - last_desk_sync) >= std::chrono::milliseconds(500)) {
+      switch_thread_to_input_desktop();
+      last_desk_sync = now;
+    }
+
+    const DWORD self_tid = ::GetCurrentThreadId();
+    HCURSOR hc = nullptr;
+
+    // Prefer the active foreground capture/resize-move window while dragging,
+    // since fast border drags can transiently leave WindowFromPoint behind the pointer.
+    if (HWND fg = ::GetForegroundWindow()) {
+      DWORD fg_tid = ::GetWindowThreadProcessId(fg, nullptr);
+      GUITHREADINFO gti{};
+      gti.cbSize = sizeof(gti);
+      if (fg_tid && ::GetGUIThreadInfo(fg_tid, &gti)) {
+        const bool in_drag_or_menu =
+            gti.hwndCapture != nullptr ||
+            (gti.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0;
+        if (in_drag_or_menu) {
+          HWND drag_hwnd = gti.hwndCapture ? gti.hwndCapture : (gti.hwndActive ? gti.hwndActive : fg);
+          hc = query_thread_cursor_checked(self_tid, drag_hwnd);
+        }
+      }
+    }
+
+    if (!hc) {
+      hc = query_thread_cursor_checked(self_tid, ::WindowFromPoint(pt));
+    }
+    if (!hc) {
+      hc = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
+    }
+    return hc;
+  }
+
+  void worker_loop() {
+    std::chrono::steady_clock::time_point last_desk_sync{};
+    for (;;) {
+      POINT pt{};
+      uint64_t seq = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_req.wait(lk, [&]() { return stop || has_request; });
+        if (stop) break;
+        pt = req_pt;
+        seq = req_seq;
+        has_request = false;
+      }
+
+      HCURSOR resolved = probe_cursor_at(pt, last_desk_sync);
+
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (resolved) {
+          cached_hc = resolved;
+        }
+        done_seq = seq;
+        in_flight = false;
+      }
+      cv_done.notify_all();
+    }
+  }
+};
+
 void fit_preserving_aspect(
     uint32_t cap_w,
     uint32_t cap_h,
@@ -674,6 +835,8 @@ void DxgiCapturer::release_capture_resources() {
   release_duplication();
   release_gdi_fallback();
   release_cpu_pipeline();
+  suppressed_cursor_probe_.reset();
+  logged_cursor_suppressed_ = false;
   nv12_staging_.Reset();
   nv12_tex_.Reset();
   vp_out_view_.Reset();
@@ -701,6 +864,13 @@ void DxgiCapturer::release_duplication() {
   last_cursor_x_ = -1;
   last_cursor_y_ = -1;
   last_cursor_visible_ = false;
+  dxgi_has_pointer_shape_ = false;
+  dxgi_has_pointer_pos_ = false;
+  dxgi_poll_ticks_ = 0;
+  last_polled_hcursor_ = nullptr;
+  last_applied_hcursor_ = nullptr;
+  hcursor_change_pending_ = false;
+  logged_cursor_suppressed_ = false;
 }
 
 void DxgiCapturer::release_gdi_fallback() {
@@ -723,6 +893,10 @@ void DxgiCapturer::release_gdi_fallback() {
   gdi_bits_ = nullptr;
   use_gdi_fallback_ = false;
   last_gdi_blocked_ = false;
+  last_polled_hcursor_ = nullptr;
+  last_applied_hcursor_ = nullptr;
+  hcursor_change_pending_ = false;
+  logged_cursor_suppressed_ = false;
 }
 
 void DxgiCapturer::release_cpu_pipeline() {
@@ -1099,18 +1273,29 @@ int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (::GetCursorInfo(&ci)) {
-      bool visible = (ci.flags & CURSOR_SHOWING) != 0;
-      int mapped_x = static_cast<int>((static_cast<int64_t>(ci.ptScreenPos.x - desktop_rect_.left) * stream_w_) / std::max<uint32_t>(1, capture_w_));
-      int mapped_y = static_cast<int>((static_cast<int64_t>(ci.ptScreenPos.y - desktop_rect_.top) * stream_h_) / std::max<uint32_t>(1, capture_h_));
-      if (mapped_x != last_cursor_x_ || mapped_y != last_cursor_y_ || visible != last_cursor_visible_) {
+      HCURSOR eff_hc = nullptr;
+      bool visible = false;
+      bool suppressed = false;
+      resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed);
+      uint16_t mapped_x = 0, mapped_y = 0;
+      map_screen_cursor_to_stream(ci.ptScreenPos, mapped_x, mapped_y);
+      if (static_cast<int>(mapped_x) != last_cursor_x_ ||
+          static_cast<int>(mapped_y) != last_cursor_y_ ||
+          visible != last_cursor_visible_) {
         last_cursor_x_ = mapped_x;
         last_cursor_y_ = mapped_y;
         last_cursor_visible_ = visible;
         cursor_out->position_changed = true;
         cursor_out->visible = visible;
-        cursor_out->x = clamp_u16(mapped_x, static_cast<int>(stream_w_));
-        cursor_out->y = clamp_u16(mapped_y, static_cast<int>(stream_h_));
+        cursor_out->x = mapped_x;
+        cursor_out->y = mapped_y;
       }
+      CURSORINFO eff_ci = ci;
+      eff_ci.hCursor = eff_hc;
+      if (visible) {
+        eff_ci.flags |= CURSOR_SHOWING;
+      }
+      poll_hcursor_shape_from_ci(eff_ci, *cursor_out, true, false);
     }
   }
 
@@ -1661,6 +1846,9 @@ int DxgiCapturer::acquire_nv12_frame(
 
   if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
     dup_fail_streak_ = 0;
+    if (cursor_out) {
+      poll_hcursor_fallback(*cursor_out);
+    }
     if (render_nv12 && force_reuse_cached && has_cached_frame_) {
       if (use_cpu_pipeline_) {
         if (cpu_nv12_valid_ || convert_texture_to_cpu_nv12()) {
@@ -1706,15 +1894,28 @@ int DxgiCapturer::acquire_nv12_frame(
   if (cursor_out) {
     // Extract shape and active hotspot first so any PointerPosition update in the same
     // frame converts from top-left sprite coordinates using the new shape's HotSpot.
+    bool got_dxgi_shape = false;
     if (info.PointerShapeBufferSize > 0) {
-      extract_cursor_shape(info, *cursor_out);
-    } else {
+      got_dxgi_shape = extract_cursor_shape(info, *cursor_out);
+      if (got_dxgi_shape) {
+        dxgi_has_pointer_shape_ = true;
+        hcursor_change_pending_ = false;
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (::GetCursorInfo(&ci)) {
+          last_polled_hcursor_ = ci.hCursor;
+          last_applied_hcursor_ = ci.hCursor;
+        }
+      }
+    }
+    if (!got_dxgi_shape) {
       cursor_out->hot_x = last_hot_x_;
       cursor_out->hot_y = last_hot_y_;
       cursor_out->shape_w = last_shape_w_;
       cursor_out->shape_h = last_shape_h_;
     }
     if (info.LastMouseUpdateTime.QuadPart != 0) {
+      dxgi_has_pointer_pos_ = true;
       cursor_out->position_changed = true;
       cursor_out->visible = info.PointerPosition.Visible != FALSE;
       dxgi_position_to_hotspot_stream(
@@ -1741,15 +1942,18 @@ int DxgiCapturer::acquire_nv12_frame(
         ci.cbSize = sizeof(ci);
         if (::GetCursorInfo(&ci)) {
           cursor_out->visible = (ci.flags & CURSOR_SHOWING) != 0;
-          int mapped_x = static_cast<int>((static_cast<int64_t>(ci.ptScreenPos.x - desktop_rect_.left) * stream_w_) / std::max<uint32_t>(1, capture_w_));
-          int mapped_y = static_cast<int>((static_cast<int64_t>(ci.ptScreenPos.y - desktop_rect_.top) * stream_h_) / std::max<uint32_t>(1, capture_h_));
-          cursor_out->x = clamp_u16(mapped_x, static_cast<int>(stream_w_));
-          cursor_out->y = clamp_u16(mapped_y, static_cast<int>(stream_h_));
-          last_cursor_x_ = cursor_out->x;
-          last_cursor_y_ = cursor_out->y;
+          uint16_t mapped_x = 0, mapped_y = 0;
+          map_screen_cursor_to_stream(ci.ptScreenPos, mapped_x, mapped_y);
+          cursor_out->x = mapped_x;
+          cursor_out->y = mapped_y;
+          last_cursor_x_ = mapped_x;
+          last_cursor_y_ = mapped_y;
           last_cursor_visible_ = cursor_out->visible;
         }
       }
+    }
+    if (!got_dxgi_shape && !cursor_out->shape_changed) {
+      poll_hcursor_fallback(*cursor_out);
     }
   }
 
@@ -1807,6 +2011,105 @@ inline void fnv1a_bytes(uint64_t& h, const uint8_t* data, size_t len) {
     h *= 1099511628211ULL;
   }
 }
+
+uint64_t compute_cursor_shape_hash(
+    uint32_t w,
+    uint32_t h,
+    uint16_t hot_x,
+    uint16_t hot_y,
+    uint32_t shape_type,
+    const uint8_t* data,
+    size_t pitch,
+    size_t row_bytes,
+    uint32_t row_count,
+    size_t safe_len,
+    bool& out_ok) {
+  out_ok = false;
+  if (!data || w == 0 || h == 0 || row_count == 0 || row_bytes == 0) {
+    return 0;
+  }
+  uint64_t h64 = 14695981039346656037ULL;
+  fnv1a_u32(h64, w);
+  fnv1a_u32(h64, h);
+  fnv1a_u32(h64, hot_x);
+  fnv1a_u32(h64, hot_y);
+  fnv1a_u32(h64, shape_type);
+  for (uint32_t y = 0; y < row_count; ++y) {
+    const size_t row_off = static_cast<size_t>(y) * pitch;
+    if (row_off + row_bytes > safe_len) {
+      return 0;
+    }
+    fnv1a_bytes(h64, data + row_off, row_bytes);
+  }
+  out_ok = true;
+  return (h64 == 0) ? 1ULL : h64;
+}
+
+inline void write_monochrome_cursor_pixel(bool and_bit, bool xor_bit, uint8_t* dst) {
+  if (!and_bit && !xor_bit) {
+    dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 255;
+  } else if (!and_bit && xor_bit) {
+    dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+  } else if (and_bit && xor_bit) {
+    dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+  } else {
+    dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+  }
+}
+
+inline void write_masked_color_cursor_pixel(uint8_t r, uint8_t g, uint8_t b, uint8_t mask_flag, uint8_t* dst) {
+  // DXGI MASKED_COLOR uses the high byte as a XOR mask flag (0x00=opaque RGB, 0xFF=XOR with screen).
+  // Therefore RGB=(0,0,0) with mask!=0 means screen^0 == screen (fully transparent), NOT opaque black.
+  if (mask_flag == 0) {
+    dst[0] = r; dst[1] = g; dst[2] = b; dst[3] = 255;
+  } else if (r == 0 && g == 0 && b == 0) {
+    dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+  } else {
+    dst[0] = r; dst[1] = g; dst[2] = b; dst[3] = 255;
+  }
+}
+
+bool read_hbitmap_topdown_bgra(
+    HDC dc,
+    HBITMAP bmp,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra) {
+  out_w = 0;
+  out_h = 0;
+  out_bgra.clear();
+  if (!dc || !bmp) return false;
+  BITMAP bm{};
+  if (::GetObjectW(bmp, sizeof(bm), &bm) != sizeof(bm)) return false;
+  const int w = bm.bmWidth;
+  const int h = std::abs(bm.bmHeight);
+  if (w <= 0 || h <= 0 || w > 256 || h > 512) return false;
+
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = w;
+  bmi.bmiHeader.biHeight = -h;
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  out_bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+  if (::GetDIBits(dc, bmp, 0, static_cast<UINT>(h), out_bgra.data(), &bmi, DIB_RGB_COLORS) <= 0) {
+    out_bgra.clear();
+    return false;
+  }
+  out_w = static_cast<uint32_t>(w);
+  out_h = static_cast<uint32_t>(h);
+  return true;
+}
+
+struct ScopedIconInfoGuard {
+  ICONINFO ii{};
+  ~ScopedIconInfoGuard() {
+    if (ii.hbmColor) ::DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) ::DeleteObject(ii.hbmMask);
+  }
+};
 }  // namespace
 
 bool convert_dxgi_pointer_shape_to_rgba(
@@ -1831,19 +2134,10 @@ bool convert_dxgi_pointer_shape_to_rgba(
       const uint8_t* and_row = src_bytes + y * pitch;
       const uint8_t* xor_row = src_bytes + (y + h) * pitch;
       for (uint32_t x = 0; x < w; ++x) {
-        uint8_t mask = static_cast<uint8_t>(0x80 >> (x & 7));
-        bool and_bit = (and_row[x >> 3] & mask) != 0;
-        bool xor_bit = (xor_row[x >> 3] & mask) != 0;
-        uint8_t* dst = &out_rgba[(static_cast<size_t>(y) * w + x) * 4];
-        if (!and_bit && !xor_bit) {
-          dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 255;
-        } else if (!and_bit && xor_bit) {
-          dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
-        } else if (and_bit && xor_bit) {
-          dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
-        } else {
-          dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
-        }
+        const uint8_t mask = static_cast<uint8_t>(0x80 >> (x & 7));
+        const bool and_bit = (and_row[x >> 3] & mask) != 0;
+        const bool xor_bit = (xor_row[x >> 3] & mask) != 0;
+        write_monochrome_cursor_pixel(and_bit, xor_bit, &out_rgba[(static_cast<size_t>(y) * w + x) * 4]);
       }
     }
     return true;
@@ -1859,15 +2153,7 @@ bool convert_dxgi_pointer_shape_to_rgba(
       const uint8_t g = s[1];
       const uint8_t b = s[0];
       if (is_masked) {
-        // DXGI MASKED_COLOR uses the high byte as a XOR mask flag (0x00=opaque RGB, 0xFF=XOR with screen).
-        // Therefore RGB=(0,0,0) with mask!=0 means screen^0 == screen (fully transparent), NOT opaque black.
-        if (s[3] == 0) {
-          d[0] = r; d[1] = g; d[2] = b; d[3] = 255;
-        } else if (r == 0 && g == 0 && b == 0) {
-          d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
-        } else {
-          d[0] = r; d[1] = g; d[2] = b; d[3] = 255;
-        }
+        write_masked_color_cursor_pixel(r, g, b, s[3], d);
       } else {
         if (s[3] == 0) {
           d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
@@ -1880,7 +2166,291 @@ bool convert_dxgi_pointer_shape_to_rgba(
   return true;
 }
 
-void DxgiCapturer::extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out) {
+bool extract_rgba_from_hcursor(
+    HCURSOR hcursor,
+    uint16_t& out_w,
+    uint16_t& out_h,
+    uint16_t& out_hot_x,
+    uint16_t& out_hot_y,
+    std::vector<uint8_t>& out_rgba) {
+  out_w = 0;
+  out_h = 0;
+  out_hot_x = 0;
+  out_hot_y = 0;
+  out_rgba.clear();
+  if (!hcursor) return false;
+
+  ScopedIconInfoGuard icon_guard{};
+  if (!::GetIconInfo(hcursor, &icon_guard.ii)) {
+    return false;
+  }
+
+  HDC dc = ::GetDC(nullptr);
+  if (!dc) return false;
+  struct DcReleaser {
+    HDC h;
+    ~DcReleaser() {
+      if (h) ::ReleaseDC(nullptr, h);
+    }
+  } dc_guard{dc};
+
+  if (icon_guard.ii.hbmColor) {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> color_bgra;
+    if (!read_hbitmap_topdown_bgra(dc, icon_guard.ii.hbmColor, w, h, color_bgra) || w > 256 || h > 256) {
+      return false;
+    }
+
+    const size_t total = static_cast<size_t>(w) * h;
+    bool has_alpha = false;
+    for (size_t i = 0; i < total; ++i) {
+      if (color_bgra[i * 4U + 3U] != 0) {
+        has_alpha = true;
+        break;
+      }
+    }
+
+    out_rgba.resize(total * 4U);
+    if (has_alpha) {
+      for (size_t i = 0; i < total; ++i) {
+        const uint8_t* s = &color_bgra[i * 4U];
+        uint8_t* d = &out_rgba[i * 4U];
+        if (s[3] == 0) {
+          d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+        } else {
+          d[0] = s[2];
+          d[1] = s[1];
+          d[2] = s[0];
+          d[3] = s[3];
+        }
+      }
+    } else {
+      uint32_t mw = 0, mh = 0;
+      std::vector<uint8_t> mask_bgra;
+      const bool have_mask = icon_guard.ii.hbmMask &&
+                             read_hbitmap_topdown_bgra(dc, icon_guard.ii.hbmMask, mw, mh, mask_bgra) &&
+                             mw == w && mh == h;
+      for (size_t i = 0; i < total; ++i) {
+        const uint8_t* s = &color_bgra[i * 4U];
+        uint8_t* d = &out_rgba[i * 4U];
+        const uint8_t mask_flag = (have_mask && (mask_bgra[i * 4U] != 0 || mask_bgra[i * 4U + 1U] != 0 || mask_bgra[i * 4U + 2U] != 0))
+                                      ? 0xFFU
+                                      : 0x00U;
+        write_masked_color_cursor_pixel(s[2], s[1], s[0], mask_flag, d);
+      }
+    }
+
+    out_w = static_cast<uint16_t>(w);
+    out_h = static_cast<uint16_t>(h);
+    out_hot_x = static_cast<uint16_t>(std::min<DWORD>(icon_guard.ii.xHotspot, w - 1));
+    out_hot_y = static_cast<uint16_t>(std::min<DWORD>(icon_guard.ii.yHotspot, h - 1));
+    return true;
+  }
+
+  if (!icon_guard.ii.hbmMask) {
+    return false;
+  }
+
+  uint32_t w = 0, full_h = 0;
+  std::vector<uint8_t> mask_bgra;
+  if (!read_hbitmap_topdown_bgra(dc, icon_guard.ii.hbmMask, w, full_h, mask_bgra)) {
+    return false;
+  }
+  if (w == 0 || w > 256 || full_h < 2 || (full_h % 2) != 0 || (full_h / 2) > 256) {
+    return false;
+  }
+
+  const uint32_t h = full_h / 2;
+  out_rgba.resize(static_cast<size_t>(w) * h * 4U);
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      const size_t and_off = (static_cast<size_t>(y) * w + x) * 4U;
+      const size_t xor_off = (static_cast<size_t>(y + h) * w + x) * 4U;
+      const bool and_bit = (mask_bgra[and_off] != 0 || mask_bgra[and_off + 1U] != 0 || mask_bgra[and_off + 2U] != 0);
+      const bool xor_bit = (mask_bgra[xor_off] != 0 || mask_bgra[xor_off + 1U] != 0 || mask_bgra[xor_off + 2U] != 0);
+      write_monochrome_cursor_pixel(and_bit, xor_bit, &out_rgba[(static_cast<size_t>(y) * w + x) * 4U]);
+    }
+  }
+
+  out_w = static_cast<uint16_t>(w);
+  out_h = static_cast<uint16_t>(h);
+  out_hot_x = static_cast<uint16_t>(std::min<DWORD>(icon_guard.ii.xHotspot, w - 1));
+  out_hot_y = static_cast<uint16_t>(std::min<DWORD>(icon_guard.ii.yHotspot, h - 1));
+  return true;
+}
+
+void DxgiCapturer::map_screen_cursor_to_stream(POINT pt, uint16_t& out_x, uint16_t& out_y) const {
+  const int mapped_x = static_cast<int>(
+      (static_cast<int64_t>(pt.x - desktop_rect_.left) * stream_w_) / std::max<uint32_t>(1, capture_w_));
+  const int mapped_y = static_cast<int>(
+      (static_cast<int64_t>(pt.y - desktop_rect_.top) * stream_h_) / std::max<uint32_t>(1, capture_h_));
+  out_x = clamp_u16(mapped_x, static_cast<int>(stream_w_));
+  out_y = clamp_u16(mapped_y, static_cast<int>(stream_h_));
+}
+
+void DxgiCapturer::resolve_effective_cursor_from_ci(
+    const CURSORINFO& ci,
+    HCURSOR& out_hc,
+    bool& out_visible,
+    bool& out_suppressed) {
+  const bool showing = (ci.flags & CURSOR_SHOWING) != 0;
+  out_suppressed = !showing && ((ci.flags & kCursorSuppressedFlag) != 0);
+  if (showing) {
+    out_hc = ci.hCursor;
+    out_visible = true;
+    return;
+  }
+  if (out_suppressed) {
+    if (ci.hCursor) {
+      out_hc = ci.hCursor;
+    } else {
+      if (!suppressed_cursor_probe_) {
+        suppressed_cursor_probe_ = std::make_unique<SuppressedCursorProbe>();
+      }
+      out_hc = suppressed_cursor_probe_->resolve(ci.ptScreenPos);
+    }
+    if (!logged_cursor_suppressed_ && out_hc) {
+      logged_cursor_suppressed_ = true;
+      std::fprintf(stderr,
+                   "[cursor] CURSOR_SUPPRESSED active (flags=0x%lX, hCursor=0x%llX); resolved thread hcursor=0x%llX\n",
+                   static_cast<unsigned long>(ci.flags),
+                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ci.hCursor)),
+                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(out_hc)));
+    }
+    out_visible = (out_hc != nullptr);
+    return;
+  }
+  out_hc = nullptr;
+  out_visible = false;
+}
+
+void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out) {
+  ++dxgi_poll_ticks_;
+  CURSORINFO ci{};
+  ci.cbSize = sizeof(ci);
+  if (!::GetCursorInfo(&ci)) {
+    return;
+  }
+  HCURSOR eff_hc = nullptr;
+  bool visible = false;
+  bool suppressed = false;
+  resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed);
+
+  if ((!dxgi_has_pointer_pos_ && dxgi_poll_ticks_ >= 4 && !out.position_changed) ||
+      (suppressed && !out.position_changed)) {
+    uint16_t sx = 0, sy = 0;
+    map_screen_cursor_to_stream(ci.ptScreenPos, sx, sy);
+    if (static_cast<int>(sx) != last_cursor_x_ ||
+        static_cast<int>(sy) != last_cursor_y_ ||
+        visible != last_cursor_visible_) {
+      last_cursor_x_ = sx;
+      last_cursor_y_ = sy;
+      last_cursor_visible_ = visible;
+      out.position_changed = true;
+      out.visible = visible;
+      out.x = sx;
+      out.y = sy;
+    }
+  } else if (suppressed && out.position_changed && !out.visible && visible) {
+    out.visible = true;
+    last_cursor_visible_ = true;
+  }
+
+  CURSORINFO eff_ci = ci;
+  eff_ci.hCursor = eff_hc;
+  if (visible) {
+    eff_ci.flags |= CURSOR_SHOWING;
+  }
+  poll_hcursor_shape_from_ci(eff_ci, out, !dxgi_has_pointer_shape_ || suppressed, true);
+}
+
+void DxgiCapturer::poll_hcursor_shape_from_ci(
+    const CURSORINFO& ci,
+    CursorUpdate& out,
+    bool immediate,
+    bool allow_pos_seed) {
+  const bool visible = (ci.flags & CURSOR_SHOWING) != 0;
+  if (!visible || !ci.hCursor) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (ci.hCursor != last_polled_hcursor_) {
+    last_polled_hcursor_ = ci.hCursor;
+    hcursor_change_at_ = now;
+    hcursor_change_pending_ = (ci.hCursor != last_applied_hcursor_) || (last_shape_hash_ == 0);
+  } else if (!hcursor_change_pending_) {
+    if (last_shape_hash_ == 0) {
+      hcursor_change_at_ = now;
+      hcursor_change_pending_ = true;
+    } else {
+      return;
+    }
+  }
+
+  if (!immediate) {
+    if ((now - hcursor_change_at_) < std::chrono::milliseconds(40)) {
+      return;
+    }
+  }
+
+  hcursor_change_pending_ = false;
+  last_applied_hcursor_ = ci.hCursor;
+
+  uint16_t sw = 0, sh = 0, hx = 0, hy = 0;
+  std::vector<uint8_t> rgba;
+  if (!extract_rgba_from_hcursor(ci.hCursor, sw, sh, hx, hy, rgba) || rgba.empty()) {
+    return;
+  }
+
+  bool hash_ok = false;
+  const uint64_t h64 = compute_cursor_shape_hash(
+      sw,
+      sh,
+      hx,
+      hy,
+      0x48435552U,  // 'HCUR' distinguishes HCURSOR RGBA payload hashes from raw DXGI hashes
+      rgba.data(),
+      static_cast<size_t>(sw) * 4U,
+      static_cast<size_t>(sw) * 4U,
+      sh,
+      rgba.size(),
+      hash_ok);
+  if (!hash_ok) {
+    return;
+  }
+
+  last_hot_x_ = hx;
+  last_hot_y_ = hy;
+  last_shape_w_ = sw;
+  last_shape_h_ = sh;
+  out.hot_x = hx;
+  out.hot_y = hy;
+  out.shape_w = sw;
+  out.shape_h = sh;
+  out.visible = visible;
+
+  if (allow_pos_seed && !out.position_changed && last_cursor_x_ < 0) {
+    uint16_t sx = 0, sy = 0;
+    map_screen_cursor_to_stream(ci.ptScreenPos, sx, sy);
+    last_cursor_x_ = sx;
+    last_cursor_y_ = sy;
+    last_cursor_visible_ = visible;
+    out.position_changed = true;
+    out.x = sx;
+    out.y = sy;
+  }
+
+  if (h64 == last_shape_hash_) {
+    return;
+  }
+  last_shape_hash_ = h64;
+  out.shape_changed = true;
+  out.shape_hash = h64;
+  out.rgba = std::move(rgba);
+}
+
+bool DxgiCapturer::extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out) {
   cursor_raw_buf_.resize(info.PointerShapeBufferSize);
   UINT req_size = 0;
   DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
@@ -1890,14 +2460,14 @@ void DxgiCapturer::extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, Cur
       &req_size,
       &shape_info);
   if (FAILED(hr) || shape_info.Width == 0 || shape_info.Height == 0) {
-    return;
+    return false;
   }
 
   const uint32_t w = shape_info.Width;
   uint32_t h = shape_info.Height;
   if (shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
     h /= 2;
-    if (h == 0) return;
+    if (h == 0) return false;
   }
 
   const uint16_t hot_x = static_cast<uint16_t>(std::min<UINT>(shape_info.HotSpot.x, w));
@@ -1917,37 +2487,38 @@ void DxgiCapturer::extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, Cur
 
   // Hash shape metadata and active pixels (excluding row stride padding) before BGRA->RGBA conversion
   // so redundant SetCursor() calls from browsers on identical icons are suppressed immediately.
-  uint64_t h64 = 14695981039346656037ULL;
-  fnv1a_u32(h64, w);
-  fnv1a_u32(h64, h);
-  fnv1a_u32(h64, hot_x);
-  fnv1a_u32(h64, hot_y);
-  fnv1a_u32(h64, shape_info.Type);
-  for (uint32_t y = 0; y < row_count; ++y) {
-    const size_t row_off = static_cast<size_t>(y) * shape_info.Pitch;
-    if (row_off + row_bytes > safe_len) {
-      return;
-    }
-    fnv1a_bytes(h64, cursor_raw_buf_.data() + row_off, row_bytes);
-  }
-  if (h64 == 0) {
-    h64 = 1;
+  bool hash_ok = false;
+  const uint64_t h64 = compute_cursor_shape_hash(
+      w,
+      h,
+      hot_x,
+      hot_y,
+      shape_info.Type,
+      cursor_raw_buf_.data(),
+      shape_info.Pitch,
+      row_bytes,
+      row_count,
+      safe_len,
+      hash_ok);
+  if (!hash_ok) {
+    return false;
   }
   if (h64 == last_shape_hash_) {
-    return;
+    return true;
   }
-  last_shape_hash_ = h64;
 
   if (!convert_dxgi_pointer_shape_to_rgba(
           shape_info.Type, w, h, shape_info.Pitch, cursor_raw_buf_.data(), safe_len, out.rgba)) {
-    return;
+    return false;
   }
+  last_shape_hash_ = h64;
   out.shape_changed = true;
   out.shape_w = static_cast<uint16_t>(w);
   out.shape_h = static_cast<uint16_t>(h);
   out.hot_x = hot_x;
   out.hot_y = hot_y;
   out.shape_hash = h64;
+  return true;
 }
 
 int DxgiCapturer::run_cursor_conversion_self_test() {
@@ -2013,6 +2584,124 @@ int DxgiCapturer::run_cursor_conversion_self_test() {
     return 1;
   }
   std::printf("[cursor-test] PASS DXGI top-left -> hotspot conversion across shapes and scaling\n");
+
+  // 4. HCURSOR extraction fallback for GDI capture and silent DXGI/MttVDD drivers.
+  {
+    const decltype(IDC_ARROW) sys_ids[] = {IDC_ARROW, IDC_IBEAM, IDC_SIZEWE, IDC_SIZENS};
+    std::vector<uint64_t> hashes;
+    for (auto id : sys_ids) {
+      HCURSOR hc = ::LoadCursor(nullptr, id);
+      if (!hc) {
+        std::fprintf(stderr, "[cursor-test] FAILED LoadCursor\n");
+        return 1;
+      }
+      uint16_t w = 0, h = 0, hx = 0, hy = 0;
+      std::vector<uint8_t> cur_rgba;
+      if (!extract_rgba_from_hcursor(hc, w, h, hx, hy, cur_rgba) ||
+          w == 0 || h == 0 || cur_rgba.size() != static_cast<size_t>(w) * h * 4U) {
+        std::fprintf(stderr, "[cursor-test] FAILED extract_rgba_from_hcursor system cursor\n");
+        return 1;
+      }
+      bool has_visible_px = false;
+      for (size_t i = 3; i < cur_rgba.size(); i += 4) {
+        if (cur_rgba[i] > 0) {
+          has_visible_px = true;
+          break;
+        }
+      }
+      if (!has_visible_px) {
+        std::fprintf(stderr, "[cursor-test] FAILED system cursor extracted all-transparent pixels\n");
+        return 1;
+      }
+      bool h_ok = false;
+      uint64_t hash = compute_cursor_shape_hash(
+          w, h, hx, hy, 0x48435552U, cur_rgba.data(),
+          static_cast<size_t>(w) * 4U, static_cast<size_t>(w) * 4U, h, cur_rgba.size(), h_ok);
+      if (!h_ok) {
+        std::fprintf(stderr, "[cursor-test] FAILED hcursor shape hash\n");
+        return 1;
+      }
+      hashes.push_back(hash);
+    }
+    for (size_t i = 0; i < hashes.size(); ++i) {
+      for (size_t j = i + 1; j < hashes.size(); ++j) {
+        if (hashes[i] == hashes[j]) {
+          std::fprintf(stderr, "[cursor-test] FAILED distinct system cursors produced identical hash\n");
+          return 1;
+        }
+      }
+    }
+
+    // Also verify synthetic 2x2 monochrome cursor (CreateBitmap + CreateIconIndirect).
+    const uint8_t mono_and[2 * 4] = {0x40, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00};  // row0: 0,1 ; row1: 1,1
+    const uint8_t mono_xor[2 * 4] = {0x40, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00};  // row0: 0,1 ; row1: 1,0
+    uint8_t combined_mono[4 * 2]{};
+    // 2x4 monochrome DDB uses WORD-aligned 2-byte rows.
+    combined_mono[0] = mono_and[0];
+    combined_mono[2] = mono_and[4];
+    combined_mono[4] = mono_xor[0];
+    combined_mono[6] = mono_xor[4];
+    HBITMAP hbm_mono = ::CreateBitmap(2, 4, 1, 1, combined_mono);
+    ICONINFO mii{};
+    mii.fIcon = FALSE;
+    mii.xHotspot = 1;
+    mii.yHotspot = 1;
+    mii.hbmMask = hbm_mono;
+    HCURSOR mono_cur = hbm_mono ? ::CreateIconIndirect(&mii) : nullptr;
+    if (hbm_mono) ::DeleteObject(hbm_mono);
+    if (!mono_cur) {
+      std::fprintf(stderr, "[cursor-test] FAILED CreateIconIndirect monochrome cursor\n");
+      return 1;
+    }
+    uint16_t mw = 0, mh = 0, mhx = 0, mhy = 0;
+    std::vector<uint8_t> mrgba;
+    const bool mok = extract_rgba_from_hcursor(mono_cur, mw, mh, mhx, mhy, mrgba);
+    ::DestroyIcon(mono_cur);
+    if (!mok || mw != 2 || mh != 2 || mhx != 1 || mhy != 1 || mrgba.size() != 16 ||
+        mrgba[0] != 0 || mrgba[3] != 255 ||     // (0,0): AND=0,XOR=0 -> opaque black
+        mrgba[4] != 255 || mrgba[7] != 255 ||   // (1,0): AND=1,XOR=1 -> XOR white
+        mrgba[8] != 255 || mrgba[11] != 255 ||  // (0,1): AND=1,XOR=1 -> XOR white
+        mrgba[15] != 0) {                       // (1,1): AND=1,XOR=0 -> transparent
+      std::fprintf(stderr, "[cursor-test] FAILED monochrome HCURSOR extraction (%ux%u hot=%u,%u)\n", mw, mh, mhx, mhy);
+      return 1;
+    }
+  }
+  std::printf("[cursor-test] PASS HCURSOR RGBA extraction (system Arrow/I-Beam/SizeWE/SizeNS + monochrome)\n");
+
+  // 5. Verify CURSOR_SHOWING, hidden (0), and CURSOR_SUPPRESSED (0x2) resolution + probe RAII shutdown.
+  {
+    DxgiCapturer cap;
+    HCURSOR arrow = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    ci.flags = CURSOR_SHOWING;
+    ci.hCursor = arrow;
+    HCURSOR eff = nullptr;
+    bool vis = false, sup = false;
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup);
+    if (!vis || sup || eff != arrow) {
+      std::fprintf(stderr, "[cursor-test] FAILED CURSOR_SHOWING resolve\n");
+      return 1;
+    }
+
+    ci.flags = 0;
+    ci.hCursor = arrow;
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup);
+    if (vis || sup || eff != nullptr) {
+      std::fprintf(stderr, "[cursor-test] FAILED hidden cursor resolve\n");
+      return 1;
+    }
+
+    ci.flags = kCursorSuppressedFlag;
+    ci.hCursor = nullptr;
+    ci.ptScreenPos = POINT{100, 100};
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup);
+    if (!vis || !sup || !eff) {
+      std::fprintf(stderr, "[cursor-test] FAILED CURSOR_SUPPRESSED thread cursor fallback\n");
+      return 1;
+    }
+  }
+  std::printf("[cursor-test] PASS CURSOR_SHOWING / hidden / CURSOR_SUPPRESSED resolution\n");
   return 0;
 }
 

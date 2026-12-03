@@ -1413,6 +1413,11 @@ class DirectStreamEngine(
             activeIsHevc = info.isHevc
             needIdrAfterConfig = true
             videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
+            synchronized(cursorLock) {
+              // Allow a migrated/rebound streamer process to restart shapeSeq from 0 cleanly.
+              latestCursorShapeSeq = -1
+              pendingMissingShapeHash = 0
+            }
             mainHandler.post { onRemoteDesktopResized(info.streamWidth, info.streamHeight) }
             initOrResetDecoder(info.streamWidth, info.streamHeight, info.isHevc)
             val codecTag = if (info.isHevc) "HEVC" else "H.264"

@@ -503,6 +503,12 @@ void DirectStreamHost::recvThreadLoop() {
         needIdrAfterConfig_ = true;
         hasLastFedSeq_ = false;
         lastFedSeq_ = 0;
+        {
+          // Allow a migrated/rebound streamer process to restart shapeSeq from 0 cleanly.
+          std::lock_guard<std::mutex> lk(cursorMu_);
+          latestCursorShapeSeq_ = -1;
+          pendingMissingHash_ = 0;
+        }
 
         if (!decoder_.init(renderer_.device(), renderer_.dxgiManager(), info.streamWidth, info.streamHeight, info.isHevc)) {
           if (info.isHevc && !h264FallbackAttempted_) {
