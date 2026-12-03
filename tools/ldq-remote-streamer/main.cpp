@@ -247,6 +247,7 @@ void trigger_graceful_shutdown() {
   if (g_shutdown_requested.exchange(true)) {
     return;
   }
+  VirtualDisplayManager::set_fast_shutdown(true);
   std::lock_guard<std::mutex> lk(g_sock_mu);
   if (g_client_sock != INVALID_SOCKET) {
     ::shutdown(g_client_sock, SD_BOTH);
@@ -1001,6 +1002,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   if (!vdd_mgr.is_active() && !vdd_mgr.is_fallback_active()) {
     VirtualDisplayManager::restore_backup_if_present();
   }
+  HostAudioMuteGuard::restore_backup_if_present();
 
   SessionShared shared;
   shared.sock = client_sock;
@@ -1476,7 +1478,10 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       auto retry_interval = (vdd_pending_fails > 0) ? std::chrono::milliseconds(1200) : std::chrono::milliseconds(300);
       if (now_vdd - last_vdd_retry >= retry_interval) {
         last_vdd_retry = now_vdd;
-        if (VirtualDisplayManager::is_default_desktop_active()) {
+        if (VirtualDisplayManager::is_open_cooldown_active()) {
+          vdd_pending_activate = false;
+          std::fprintf(stderr, "[vdd] virtual display driver open recently timed out; keeping physical/fallback capture without stall\n");
+        } else if (VirtualDisplayManager::is_default_desktop_active()) {
           capturer.release_capture_resources();
           DesktopRect vrect{};
           std::wstring next_gdi;
@@ -1502,7 +1507,10 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr)) {
               finalize_rebound_capture(active_cfg);
             }
-            if (++vdd_pending_fails >= 6) {
+            if (VirtualDisplayManager::is_open_cooldown_active()) {
+              vdd_pending_activate = false;
+              std::fprintf(stderr, "[vdd] virtual display driver open timed out during retry; staying on physical monitor\n");
+            } else if (++vdd_pending_fails >= 6) {
               vdd_pending_activate = false;
               std::fprintf(stderr, "[vdd] virtual display activation failed repeatedly on Default desktop; staying on physical primary monitor\n");
             }
@@ -2309,13 +2317,11 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // Expose the listening socket immediately so host.go does not burn startup budget
-  // waiting on crash-backup topology/audio recovery before entering accept().
+  // Expose the listening socket and enter accept() immediately so host.go does not burn startup
+  // budget waiting on SetDisplayConfig crash-backup recovery before auth handshake; handle_client
+  // (and --restore-displays) perform backup restoration cleanly once authenticated.
   std::printf("[main] ldq-streamer listening on %s:%u\n", host.c_str(), port);
   std::fflush(stdout);
-
-  ldq::VirtualDisplayManager::restore_backup_if_present();
-  ldq::HostAudioMuteGuard::restore_backup_if_present();
 
   ldq::VirtualDisplayManager persistent_vdd;
   bool pending_disconnect_lock = false;

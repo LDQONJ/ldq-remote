@@ -111,6 +111,7 @@ type HostService struct {
 	clientMetaByFP             map[string]hostClientMeta
 	streamerMu                 sync.Mutex
 	streamerProc               *managedStreamerProc
+	streamerRetireCh           chan struct{}
 	streamerExited             atomic.Bool
 	updatingUntilNano          atomic.Int64
 	activeStreamMu             sync.Mutex
@@ -4412,15 +4413,47 @@ func findStreamerBinary() (string, error) {
 	return "", fmt.Errorf("未找到 ldq-remote-streamer.exe")
 }
 
+func (h *HostService) waitStreamerRetire(ctx context.Context) {
+	for {
+		h.streamerMu.Lock()
+		ch := h.streamerRetireCh
+		h.streamerMu.Unlock()
+		if ch == nil {
+			return
+		}
+		select {
+		case <-ch:
+			return
+		case <-h.closeCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			return
+		}
+	}
+}
+
 func (h *HostService) killStreamerProcess() {
 	h.streamerMu.Lock()
 	proc := h.streamerProc
 	h.streamerProc = nil
 	h.streamerExited.Store(true)
+	var retireCh chan struct{}
+	if proc != nil {
+		retireCh = make(chan struct{})
+		h.streamerRetireCh = retireCh
+	}
 	h.streamerMu.Unlock()
 
 	if proc != nil {
 		proc.kill()
+		h.streamerMu.Lock()
+		if h.streamerRetireCh == retireCh {
+			h.streamerRetireCh = nil
+		}
+		h.streamerMu.Unlock()
+		close(retireCh)
 	}
 }
 
@@ -4460,6 +4493,7 @@ func (h *HostService) redialDirectStreamerForSwitch(ctx context.Context) (net.Co
 	case <-time.After(180 * time.Millisecond):
 	}
 	h.handleConsoleSessionSwitch()
+	h.waitStreamerRetire(ctx)
 	var lastErr error
 	for attempt := 0; attempt < 15; attempt++ {
 		if ctx.Err() != nil {
@@ -4520,6 +4554,40 @@ func authenticateStreamerConn(conn net.Conn, authToken string) error {
 	return nil
 }
 
+func pickFallbackLoopbackTarget(preferredTarget string) (string, error) {
+	hostOnly := "127.0.0.1"
+	if h, _, err := net.SplitHostPort(strings.TrimSpace(preferredTarget)); err == nil {
+		if ip := net.ParseIP(strings.TrimSpace(h)); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				hostOnly = ip4.String()
+			}
+		}
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(hostOnly, "0"))
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr, nil
+}
+
+// resolveAvailableStreamerTarget verifies whether preferredTarget can be bound
+// locally (Windows Hyper-V / WinNAT dynamic excludedportrange frequently reserves
+// blocks containing 34890 and triggers WSAEACCES 10013) and falls back cleanly
+// to an available loopback port when needed.
+func resolveAvailableStreamerTarget(preferredTarget string) string {
+	preferredTarget = strings.TrimSpace(preferredTarget)
+	if ln, err := net.Listen("tcp", preferredTarget); err == nil {
+		_ = ln.Close()
+		return preferredTarget
+	} else if fallbackAddr, fErr := pickFallbackLoopbackTarget(preferredTarget); fErr == nil {
+		log.Printf("[host] ⚠️ 默认本地串流端口 %s 不可用 (%v)，自动切换至空闲回环端口 %s", preferredTarget, err, fallbackAddr)
+		return fallbackAddr
+	}
+	return preferredTarget
+}
+
 func (h *HostService) dialDirectStreamer() (net.Conn, error) {
 	target := strings.TrimSpace(h.cfg.StreamTargetAddr)
 	if target == "" || strings.EqualFold(target, "off") || strings.EqualFold(target, "none") {
@@ -4532,17 +4600,23 @@ func (h *HostService) dialDirectStreamer() (net.Conn, error) {
 		return net.DialTimeout("tcp", target, 2*time.Second)
 	}
 
+	h.waitStreamerRetire(context.Background())
+
 	h.streamerMu.Lock()
 	defer h.streamerMu.Unlock()
 
 	if proc := h.streamerProc; proc != nil && !h.streamerExited.Load() {
 		liveSID := currentConsoleSessionID()
+		dialTarget := strings.TrimSpace(proc.listenTarget)
+		if dialTarget == "" {
+			dialTarget = target
+		}
 		if liveSID != 0 && proc.sessionID != 0 && proc.sessionID != liveSID {
 			log.Printf("[host] 🔄 检测到捕获端运行在旧 Session %d (当前 %d)，重启以对齐新会话...", proc.sessionID, liveSID)
 			h.streamerProc = nil
 			h.streamerExited.Store(true)
 			proc.kill()
-		} else if c, err := net.DialTimeout("tcp", target, 200*time.Millisecond); err == nil {
+		} else if c, err := net.DialTimeout("tcp", dialTarget, 200*time.Millisecond); err == nil {
 			if aErr := authenticateStreamerConn(c, proc.authToken); aErr == nil {
 				return c, nil
 			}
@@ -4557,10 +4631,35 @@ func (h *HostService) dialDirectStreamer() (net.Conn, error) {
 		return nil, fmt.Errorf("%w 且无法连接 %s", err, target)
 	}
 
-	if h.streamerProc == nil || h.streamerExited.Load() {
+	var lastDialErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if h.streamerProc != nil && !h.streamerExited.Load() {
+			dialTarget := strings.TrimSpace(h.streamerProc.listenTarget)
+			if dialTarget == "" {
+				dialTarget = target
+			}
+			c, dErr := waitForStreamerDial(dialTarget, binPath, directStreamerListenTimeout, h.streamerExited.Load)
+			if dErr == nil {
+				if aErr := authenticateStreamerConn(c, h.streamerProc.authToken); aErr != nil {
+					return nil, aErr
+				}
+				return c, nil
+			}
+			lastDialErr = dErr
+			break
+		}
+
+		launchTarget := resolveAvailableStreamerTarget(target)
+		if attempt > 0 {
+			if fb, fErr := pickFallbackLoopbackTarget(target); fErr == nil && fb != launchTarget {
+				log.Printf("[host] ⚠️ 端口 %s 启动竞争失败 (%v)，改用新空闲端口 %s 重试", launchTarget, lastDialErr, fb)
+				launchTarget = fb
+			}
+		}
+
 		CleanupStaleUserStreamer()
 		h.streamerExited.Store(false)
-		proc, sErr := startStreamerProcessForHost(binPath, target, func() {
+		proc, sErr := startStreamerProcessForHost(binPath, launchTarget, func() {
 			h.streamerExited.Store(true)
 		})
 		if sErr != nil {
@@ -4568,18 +4667,23 @@ func (h *HostService) dialDirectStreamer() (net.Conn, error) {
 			return nil, sErr
 		}
 		h.streamerProc = proc
-	}
 
-	c, err := waitForStreamerDial(target, binPath, directStreamerListenTimeout, h.streamerExited.Load)
-	if err != nil {
-		return nil, err
+		c, dErr := waitForStreamerDial(launchTarget, binPath, directStreamerListenTimeout, h.streamerExited.Load)
+		if dErr == nil {
+			if aErr := authenticateStreamerConn(c, proc.authToken); aErr != nil {
+				return nil, aErr
+			}
+			return c, nil
+		}
+		lastDialErr = dErr
+		// Clean up failed/exited attempt before retrying with another ephemeral loopback port.
+		h.streamerProc = nil
+		h.streamerExited.Store(true)
+		proc.kill()
+		if attempt == 0 && strings.Contains(dErr.Error(), "启动后意外提前退出") {
+			continue
+		}
+		break
 	}
-	authTok := ""
-	if h.streamerProc != nil {
-		authTok = h.streamerProc.authToken
-	}
-	if aErr := authenticateStreamerConn(c, authTok); aErr != nil {
-		return nil, aErr
-	}
-	return c, nil
+	return nil, lastDialErr
 }

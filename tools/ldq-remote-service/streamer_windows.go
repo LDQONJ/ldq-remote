@@ -38,8 +38,9 @@ func currentServiceLogHandle() windows.Handle {
 }
 
 type managedStreamerProc struct {
-	sessionID uint32
-	cmd       *exec.Cmd
+	sessionID    uint32
+	listenTarget string
+	cmd          *exec.Cmd
 	process   windows.Handle
 	job       windows.Handle
 	stdin     io.WriteCloser
@@ -129,8 +130,9 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 		}
 		doneCh := make(chan struct{})
 		p := &managedStreamerProc{
-			sessionID: selfSID,
-			cmd:       cmd,
+			sessionID:    selfSID,
+			listenTarget: target,
+			cmd:          cmd,
 			stdin:     stdinPipe,
 			authToken: authToken,
 			doneCh:    doneCh,
@@ -145,6 +147,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 		log.Printf("[host] 🎬 已按需拉起串流捕获端 (Session %d): %s --listen %s", selfSID, binPath, target)
 		return p, nil
 	}
+
+	reclaimConsoleSessionForStreamer()
 
 	targetSID := waitActiveConsoleSessionID(2500 * time.Millisecond)
 	if targetSID == 0 {
@@ -279,8 +283,9 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 
 	doneCh := make(chan struct{})
 	p := &managedStreamerProc{
-		sessionID: targetSID,
-		process:   pi.Process,
+		sessionID:    targetSID,
+		listenTarget: target,
+		process:      pi.Process,
 		job:       job,
 		stdin:     stdinFile,
 		authToken: authToken,
@@ -297,6 +302,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	return p, nil
 }
 
+const streamerGracefulKillWait = 4 * time.Second
+
 func (p *managedStreamerProc) kill() {
 	if p == nil {
 		return
@@ -308,7 +315,7 @@ func (p *managedStreamerProc) kill() {
 		if p.doneCh != nil {
 			select {
 			case <-p.doneCh:
-			case <-time.After(120 * time.Millisecond):
+			case <-time.After(streamerGracefulKillWait):
 			}
 		}
 		if p.cmd != nil && p.cmd.Process != nil {

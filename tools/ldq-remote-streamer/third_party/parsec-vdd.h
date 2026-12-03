@@ -267,50 +267,157 @@ typedef enum {
 } VddCtlCode;
 
 // Generic DeviceIoControl for all IoControl codes.
+typedef struct VddAsyncIoState {
+    BYTE InBuffer[32];
+    DWORD OutBuffer;
+    OVERLAPPED Overlapped;
+} VddAsyncIoState;
+
 static DWORD VddIoControl(HANDLE vdd, VddCtlCode code, const void *data, size_t size)
 {
     if (vdd == NULL || vdd == INVALID_HANDLE_VALUE)
         return -1;
 
-    BYTE InBuffer[32];
-    ZeroMemory(InBuffer, sizeof(InBuffer));
+    VddAsyncIoState *io = (VddAsyncIoState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VddAsyncIoState));
+    if (io == NULL) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return -1;
+    }
 
-    OVERLAPPED Overlapped;
-    ZeroMemory(&Overlapped, sizeof(OVERLAPPED));
-
-    DWORD OutBuffer = 0;
     DWORD NumberOfBytesTransferred = 0;
 
     if (data != NULL && size > 0)
-        memcpy(InBuffer, data, (size < sizeof(InBuffer)) ? size : sizeof(InBuffer));
+        memcpy(io->InBuffer, data, (size < sizeof(io->InBuffer)) ? size : sizeof(io->InBuffer));
 
-    Overlapped.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-    if (Overlapped.hEvent == NULL)
+    io->Overlapped.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (io->Overlapped.hEvent == NULL) {
+        DWORD evErr = GetLastError();
+        HeapFree(GetProcessHeap(), 0, io);
+        SetLastError(evErr);
         return -1;
+    }
 
-    BOOL ok = DeviceIoControl(vdd, (DWORD)code, InBuffer, sizeof(InBuffer), &OutBuffer, sizeof(DWORD), NULL, &Overlapped);
+    BOOL ok = DeviceIoControl(
+        vdd,
+        (DWORD)code,
+        io->InBuffer,
+        sizeof(io->InBuffer),
+        &io->OutBuffer,
+        sizeof(DWORD),
+        NULL,
+        &io->Overlapped);
     if (!ok) {
         DWORD err = GetLastError();
         if (err != ERROR_IO_PENDING) {
-            CloseHandle(Overlapped.hEvent);
+            CloseHandle(io->Overlapped.hEvent);
+            HeapFree(GetProcessHeap(), 0, io);
             SetLastError(err);
             return -1;
         }
     }
     DWORD timeout_ms = (code == VDD_IOCTL_ADD) ? 2500 : 1500;
-    if (!GetOverlappedResultEx(vdd, &Overlapped, &NumberOfBytesTransferred, timeout_ms, FALSE)) {
+    if (!GetOverlappedResultEx(vdd, &io->Overlapped, &NumberOfBytesTransferred, timeout_ms, FALSE)) {
         DWORD err = GetLastError();
-        // Cancel and drain pending async IRP before stack buffers unwind.
-        CancelIoEx(vdd, &Overlapped);
+        // Cancel pending async IRP with a bounded wait so a wedged UMDF host cannot hang forever.
+        CancelIoEx(vdd, &io->Overlapped);
         DWORD cancelledBytes = 0;
-        GetOverlappedResult(vdd, &Overlapped, &cancelledBytes, TRUE);
-        CloseHandle(Overlapped.hEvent);
+        if (GetOverlappedResultEx(vdd, &io->Overlapped, &cancelledBytes, 1500, FALSE)) {
+            CloseHandle(io->Overlapped.hEvent);
+            HeapFree(GetProcessHeap(), 0, io);
+        }
         SetLastError(err);
         return -1;
     }
 
-    CloseHandle(Overlapped.hEvent);
-    return OutBuffer;
+    DWORD result = io->OutBuffer;
+    CloseHandle(io->Overlapped.hEvent);
+    HeapFree(GetProcessHeap(), 0, io);
+    return result;
+}
+
+typedef struct VddAsyncOpenState {
+    GUID interfaceGuid;
+    HANDLE result;
+    DWORD err;
+    HANDLE doneEvent;
+    volatile LONG refs;
+} VddAsyncOpenState;
+
+static DWORD WINAPI VddOpenDeviceWorker(LPVOID param)
+{
+    VddAsyncOpenState *st = (VddAsyncOpenState *)param;
+    HANDLE h = OpenDeviceHandle(&st->interfaceGuid);
+    DWORD err = (h == NULL || h == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+    st->result = h;
+    st->err = err;
+    SetEvent(st->doneEvent);
+    if (InterlockedDecrement(&st->refs) == 0) {
+        if (st->result != NULL && st->result != INVALID_HANDLE_VALUE)
+            CloseHandle(st->result);
+        CloseHandle(st->doneEvent);
+        HeapFree(GetProcessHeap(), 0, st);
+    }
+    return 0;
+}
+
+static HANDLE OpenDeviceHandleWithTimeout(const GUID *interfaceGuid, DWORD timeout_ms)
+{
+    if (interfaceGuid == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (timeout_ms == INFINITE) {
+        return OpenDeviceHandle(interfaceGuid);
+    }
+
+    VddAsyncOpenState *st = (VddAsyncOpenState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VddAsyncOpenState));
+    if (st == NULL) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    st->interfaceGuid = *interfaceGuid;
+    st->result = INVALID_HANDLE_VALUE;
+    st->err = ERROR_TIMEOUT;
+    st->refs = 2;
+    st->doneEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (st->doneEvent == NULL) {
+        DWORD evErr = GetLastError();
+        HeapFree(GetProcessHeap(), 0, st);
+        SetLastError(evErr);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    HANDLE th = CreateThread(NULL, 0, VddOpenDeviceWorker, st, 0, NULL);
+    if (th == NULL) {
+        DWORD thErr = GetLastError();
+        CloseHandle(st->doneEvent);
+        HeapFree(GetProcessHeap(), 0, st);
+        SetLastError(thErr);
+        return INVALID_HANDLE_VALUE;
+    }
+    CloseHandle(th);
+
+    DWORD waitRc = WaitForSingleObject(st->doneEvent, timeout_ms);
+    if (waitRc == WAIT_OBJECT_0) {
+        HANDLE h = st->result;
+        DWORD err = st->err;
+        st->result = INVALID_HANDLE_VALUE;
+        if (InterlockedDecrement(&st->refs) == 0) {
+            CloseHandle(st->doneEvent);
+            HeapFree(GetProcessHeap(), 0, st);
+        }
+        SetLastError(err);
+        return h;
+    }
+
+    if (InterlockedDecrement(&st->refs) == 0) {
+        if (st->result != NULL && st->result != INVALID_HANDLE_VALUE)
+            CloseHandle(st->result);
+        CloseHandle(st->doneEvent);
+        HeapFree(GetProcessHeap(), 0, st);
+    }
+    SetLastError(ERROR_TIMEOUT);
+    return INVALID_HANDLE_VALUE;
 }
 
 /**

@@ -848,16 +848,19 @@ bool restore_topology_buffers(
             (pass > 0 ? SDC_FORCE_MODE_ENUMERATION : 0));
   };
 
+  const bool fast_shutdown = VirtualDisplayManager::is_fast_shutdown_active();
+  const int max_passes = fast_shutdown ? 1 : 5;
   bool last_rc_ok = false;
-  for (int pass = 0; pass <= 5; ++pass) {
+  for (int pass = 0; pass <= max_passes; ++pass) {
     LONG rc = ERROR_GEN_FAILURE;
     apply_candidate(pass, rc);
     last_rc_ok = (rc == ERROR_SUCCESS);
-    std::this_thread::sleep_for(std::chrono::milliseconds(pass == 0 ? 220 : 350));
+    const bool shutting_down = fast_shutdown || VirtualDisplayManager::is_fast_shutdown_active();
+    std::this_thread::sleep_for(std::chrono::milliseconds(shutting_down ? 80 : (pass == 0 ? 220 : 350)));
 
     if (expected.empty()) {
-      if (last_rc_ok) {
-        return true;
+      if (last_rc_ok || shutting_down) {
+        return last_rc_ok;
       }
       continue;
     }
@@ -882,6 +885,9 @@ bool restore_topology_buffers(
       std::fprintf(stderr, "[vdd] restore pass=%d SetDisplayConfig rc=%ld (CCD query failed)\n", pass, rc);
     }
 
+    if (shutting_down) {
+      break;
+    }
     wake_physical_displays();
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
   }
@@ -1091,15 +1097,52 @@ bool VirtualDisplayManager::restore_backup_if_present() {
   return ok;
 }
 
+namespace {
+
+std::atomic<bool> g_vdd_fast_shutdown{false};
+std::atomic<uint64_t> g_vdd_open_timeout_until_ms{0};
+
+constexpr DWORD kVddOpenDeviceTimeoutMs = 3000;
+constexpr uint64_t kVddOpenTimeoutCooldownMs = 30000;
+
+}  // namespace
+
+void VirtualDisplayManager::set_fast_shutdown(bool enabled) {
+  g_vdd_fast_shutdown.store(enabled, std::memory_order_release);
+}
+
+bool VirtualDisplayManager::is_fast_shutdown_active() {
+  return g_vdd_fast_shutdown.load(std::memory_order_acquire);
+}
+
+bool VirtualDisplayManager::is_open_cooldown_active() {
+  const uint64_t until = g_vdd_open_timeout_until_ms.load(std::memory_order_acquire);
+  if (until == 0) return false;
+  return ::GetTickCount64() < until;
+}
+
 bool VirtualDisplayManager::open_and_start_keepalive() {
   if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
     return true;
   }
-  HANDLE h = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
-  if (!h || h == INVALID_HANDLE_VALUE) {
-    std::fprintf(stderr, "[vdd] OpenDeviceHandle failed (err=%lu)\n", static_cast<unsigned long>(::GetLastError()));
+  if (is_open_cooldown_active()) {
+    std::fprintf(stderr, "[vdd] OpenDeviceHandle skipped during timeout cooldown (driver/WUDFHost recovery window)\n");
     return false;
   }
+  HANDLE h = parsec_vdd::OpenDeviceHandleWithTimeout(&parsec_vdd::VDD_ADAPTER_GUID, kVddOpenDeviceTimeoutMs);
+  if (!h || h == INVALID_HANDLE_VALUE) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_TIMEOUT) {
+      g_vdd_open_timeout_until_ms.store(::GetTickCount64() + kVddOpenTimeoutCooldownMs, std::memory_order_release);
+      std::fprintf(stderr, "[vdd] OpenDeviceHandle timed out after %lums (ParsecVDA/WUDFHost wedged); cooling down %llums and falling back\n",
+                   static_cast<unsigned long>(kVddOpenDeviceTimeoutMs),
+                   static_cast<unsigned long long>(kVddOpenTimeoutCooldownMs));
+    } else {
+      std::fprintf(stderr, "[vdd] OpenDeviceHandle failed (err=%lu)\n", static_cast<unsigned long>(err));
+    }
+    return false;
+  }
+  g_vdd_open_timeout_until_ms.store(0, std::memory_order_release);
   vdd_handle_ = h;
   {
     std::lock_guard<std::mutex> lk(ioctl_mu_);
@@ -2171,21 +2214,29 @@ bool VirtualDisplayManager::activate(
     return false;
   }
 
+  if (is_open_cooldown_active()) {
+    std::fprintf(stderr, "[vdd] Parsec Virtual Display Adapter open cooldown active; using physical display\n");
+    return false;
+  }
+
   // Prevent rapid DP audio (nvhda64v.sys) / UMDF IddCx PnP unload/reload storms after a physical restore.
   wait_topology_cooldown(1200);
   ensure_custom_vdd_slot_for_mode(req_w, req_h, req_fps);
-
-  if (backup_paths_.empty()) {
-    snapshot_physical_topology();
-  }
 
   if (!open_and_start_keepalive()) {
     return false;
   }
 
+  if (backup_paths_.empty()) {
+    snapshot_physical_topology();
+  }
+
   if (vdd_index_ < 0) {
     vdd_index_ = add_vdd_display_with_retry(static_cast<HANDLE>(vdd_handle_), ioctl_mu_, "activate");
     if (vdd_index_ < 0) {
+      delete_backup_file();
+      backup_paths_.clear();
+      backup_modes_.clear();
       stop_keepalive_and_close();
       return false;
     }
@@ -3274,11 +3325,12 @@ void VirtualDisplayManager::deactivate() {
   const std::vector<DISPLAYCONFIG_MODE_INFO> saved_modes = backup_modes_;
   const auto expected = extract_physical_targets_filtered(saved_paths, saved_modes, is_non_parsec_target);
 
+  const bool fast_exit = g_vdd_fast_shutdown.load(std::memory_order_acquire);
   bool had_topology = topology_modified_;
   if (topology_modified_) {
-    wait_topology_cooldown(1500);
-    std::printf("[vdd] restoring physical display topology (privacy=%d, expected=%zu)...\n",
-                privacy_active_ ? 1 : 0, expected.size());
+    wait_topology_cooldown(fast_exit ? 150 : 1500);
+    std::printf("[vdd] restoring physical display topology (privacy=%d, expected=%zu, fast=%d)...\n",
+                privacy_active_ ? 1 : 0, expected.size(), fast_exit ? 1 : 0);
     std::fflush(stdout);
     restore_topology_buffers(saved_paths, saved_modes);
     last_topology_change_at_ = std::chrono::steady_clock::now();
@@ -3295,7 +3347,7 @@ void VirtualDisplayManager::deactivate() {
 
   if (had_topology && vdd_index_ >= 0) {
     // Allow physical monitors and DP audio (nvhda64v) to settle before unplugging ParsecVDA.
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::this_thread::sleep_for(std::chrono::milliseconds(fast_exit ? 80 : 250));
   }
 
   if (vdd_index_ >= 0 && vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
@@ -3309,7 +3361,7 @@ void VirtualDisplayManager::deactivate() {
     vdd_index_ = -1;
   }
 
-  if (had_topology && !expected.empty()) {
+  if (had_topology && !expected.empty() && !fast_exit) {
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
     std::vector<DISPLAYCONFIG_PATH_INFO> post_paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> post_modes;

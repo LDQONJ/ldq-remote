@@ -26,6 +26,9 @@ class VirtualDisplayManager {
   static bool is_default_desktop_active();
   static bool restore_backup_if_present();
   static void query_active_display_counts(size_t& out_physical, size_t& out_vdd);
+  static void set_fast_shutdown(bool enabled);
+  static bool is_fast_shutdown_active();
+  static bool is_open_cooldown_active();
   static int run_window_clamp_self_test();
   static int run_vdd_restore_self_test();
   static int run_dpi_scale_self_test();

@@ -15,8 +15,9 @@ import (
 )
 
 type managedStreamerProc struct {
-	sessionID uint32
-	cmd       *exec.Cmd
+	sessionID    uint32
+	listenTarget string
+	cmd          *exec.Cmd
 	stdin     io.WriteCloser
 	authToken string
 	doneCh    chan struct{}
@@ -50,7 +51,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	}
 	doneCh := make(chan struct{})
 	p := &managedStreamerProc{
-		cmd:       cmd,
+		listenTarget: target,
+		cmd:          cmd,
 		stdin:     stdinPipe,
 		authToken: authToken,
 		doneCh:    doneCh,
