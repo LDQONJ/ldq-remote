@@ -302,6 +302,18 @@ inline HudNoticeTone classifyStatusNoticeTone(
   return HudNoticeTone::Info;
 }
 
+inline bool shouldShowSubpageStatusBanner(
+    int activeTab,
+    const std::string& statusNotice,
+    bool isAdaptingResolution,
+    bool isTempSuspended) {
+  if (activeTab == 0 || statusNotice.empty()) {
+    return false;
+  }
+  const HudNoticeTone tone = classifyStatusNoticeTone(statusNotice, isAdaptingResolution, isTempSuspended);
+  return activeTab == 3 || tone != HudNoticeTone::Info || isAdaptingResolution || isTempSuspended;
+}
+
 inline int64_t resolveEffectiveRetransTotal(int64_t streamRetransTotal, const ViewerTelemetry& telemetry) {
   if (streamRetransTotal >= 0) return streamRetransTotal;
   if (telemetry.retransTotal >= 0) return telemetry.retransTotal;

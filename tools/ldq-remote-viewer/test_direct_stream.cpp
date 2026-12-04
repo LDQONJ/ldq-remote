@@ -417,6 +417,12 @@ void testHudFormatAndGeometry() {
   assert(hud_fmt::classifyStatusNoticeTone("切换线路失败", false, false) == hud_fmt::HudNoticeTone::Danger);
   assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", true, false) == hud_fmt::HudNoticeTone::Warning);
   assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", false, true) == hud_fmt::HudNoticeTone::Warning);
+  assert(!hud_fmt::shouldShowSubpageStatusBanner(0, "已启动视频串流远控", false, false));
+  assert(!hud_fmt::shouldShowSubpageStatusBanner(4, "已启动视频串流远控", false, false));
+  assert(!hud_fmt::shouldShowSubpageStatusBanner(5, "已启动视频串流远控", false, false));
+  assert(hud_fmt::shouldShowSubpageStatusBanner(3, "正在切换传输线路", false, false));
+  assert(hud_fmt::shouldShowSubpageStatusBanner(4, "切换线路失败", false, false));
+  assert(hud_fmt::shouldShowSubpageStatusBanner(5, "已暂停快捷键拦截", false, true));
 }
 
 void testH264DecoderInitialization() {
@@ -1100,11 +1106,19 @@ void testHudControlPanelSubLabels() {
   bool syncedClip = false;
   int appliedBitrate = -1;
   bool lastBlockHostInput = false;
+  bool interceptToggleCalled = false;
+  bool lastInterceptEnabled = true;
+  bool resumeTempCalled = false;
   std::string switchedRouteKind;
   std::string switchedRouteAddr;
   HudOverlay* hudPtr = nullptr;
   HudCallbacks cb{};
   cb.onSyncClipboard = [&]() { syncedClip = true; };
+  cb.onToggleIntercept = [&](bool enabled) {
+    interceptToggleCalled = true;
+    lastInterceptEnabled = enabled;
+  };
+  cb.onResumeTempIntercept = [&]() { resumeTempCalled = true; };
   cb.onApplyStreamSettings = [&](int, int br, bool, bool, bool, bool, bool, bool blockInput) {
     appliedBitrate = br;
     lastBlockHostInput = blockInput;
@@ -1134,22 +1148,43 @@ void testHudControlPanelSubLabels() {
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
 
-  // Page 0 (Home): 4 hero quick tiles + keyboard interception + Win/CAD/Clipboard chips + 4 clean nav rows.
+  // Page 0 (Home): hero quick tiles + Win/CAD/Clipboard chips + clean nav rows (keyboard intercept moved into 键鼠与触控).
   assert(std::wstring(L"声音开启") == std::wstring(L"\u58F0\u97F3\u5F00\u542F"));
   assert(std::wstring(L"退出远控") == std::wstring(L"\u9000\u51FA\u8FDC\u63A7"));
   assert(hud.activePage() == 0);
   assert(hud.hasPanelHitLabel(L"退出远控"));
   assert(hud.hasPanelHitLabel(L"全屏模式"));
   assert(hud.hasPanelHitLabel(L"声音开启"));
-  assert(hud.hasPanelHitLabel(L"刷新画面"));
-  assert(hud.hasPanelHitLabel(L"全键盘按键拦截"));
+  assert(!hud.hasPanelHitLabel(L"刷新画面"));
+  assert(hud.hasPanelHitLabel(L"悬浮小窗"));
+  assert(hud.hasPanelHitLabel(L"旋转屏幕"));
+  assert(!hud.hasPanelHitLabel(L"全键盘按键拦截"));
   assert(hud.hasPanelHitLabel(L"Win 键"));
   assert(hud.hasPanelHitLabel(L"Ctrl+Alt+Del"));
   assert(hud.hasPanelHitLabel(L"同步剪贴板"));
   assert(hud.hasPanelHitLabel(L"显示与画质"));
+  assert(hud.hasPanelHitLabel(L"键鼠与触控"));
   assert(hud.hasPanelHitLabel(L"安全与隐私"));
   assert(hud.hasPanelHitLabel(L"网络与线路"));
   assert(hud.hasPanelHitLabel(L"更多设置"));
+
+  // Drill into Page 5 (Input & Touch): houses Full Keyboard Key Interception & resume action.
+  assert(hud.clickPanelItemForTest(L"键鼠与触控"));
+  assert(hud.activePage() == 5);
+  assert(hud.hasPanelText(L"键鼠与触控"));
+  assert(hud.hasPanelHitLabel(L"全键盘按键拦截"));
+  assert(hud.clickPanelItemForTest(L"全键盘按键拦截"));
+  assert(interceptToggleCalled && !lastInterceptEnabled);
+  assert(hud.clickPanelItemForTest(L"全键盘按键拦截"));
+  assert(lastInterceptEnabled);
+  cfg.interceptSystemKeys = true;
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, true);
+  assert(hud.hasPanelHitLabel(L"恢复全键盘拦截"));
+  assert(hud.clickPanelItemForTest(L"恢复全键盘拦截"));
+  assert(resumeTempCalled);
+  hud.openControlPanel();
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+  assert(hud.activePage() == 0);
 
   // Drill into Page 1 (Display & Quality): resolution & scale pickers collapsed by default.
   assert(hud.clickPanelItemForTest(L"显示与画质"));
@@ -1194,6 +1229,9 @@ void testHudControlPanelSubLabels() {
   cfg.scalePercent = 0;
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   assert(hud.hasPanelHitLabel(L"重新连接"));
+  assert(!hud.hasPanelHitLabel(L"刷新画面"));
+  assert(hud.hasPanelHitLabel(L"悬浮小窗"));
+  assert(hud.hasPanelHitLabel(L"旋转屏幕"));
   hud.setActiveTab(1);
   assert(hud.hasPanelHitLabel(L"分辨率"));
   assert(hud.hasPanelHitLabel(L"显示缩放"));
@@ -1261,6 +1299,10 @@ void testHudControlPanelSubLabels() {
   assert(hud.clickPanelItemForTest(L"‹ 返回"));
   assert(hud.clickPanelItemForTest(L"更多设置"));
   assert(hud.activePage() == 4);
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, "已启动视频串流远控", false);
+  assert(!hud.hasVisibleSubpageNoticeForTest(L"已启动视频串流远控"));
+  assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false);
   assert(hud.hasPanelText(L"更多设置"));
   assert(hud.hasPanelHitLabel(L"左上角状态监控"));
   assert(hud.hasPanelHitLabel(L"音频重定向"));
@@ -1412,6 +1454,182 @@ void testFixedResolutionAspectWindowLock() {
   sr.shutdown();
   ::DestroyWindow(hw);
   ::UnregisterClassW(rwc.lpszClassName, hInst);
+}
+
+void testFloatingWindowAndOrientationParity() {
+  // 1. Stream orientation flip helper preserves aspect and respects wantPortrait.
+  int rw = 0, rh = 0;
+  stream::computeRotatedStreamDimensions(1920, 1080, true, rw, rh);
+  assert(rw == 1080 && rh == 1920);
+  stream::computeRotatedStreamDimensions(1080, 1920, true, rw, rh);
+  assert(rw == 1080 && rh == 1920);
+  stream::computeRotatedStreamDimensions(1080, 1920, false, rw, rh);
+  assert(rw == 1920 && rh == 1080);
+  stream::computeRotatedStreamDimensions(2560, 1440, false, rw, rh);
+  assert(rw == 2560 && rh == 1440);
+
+  // 2. Floating window geometry adapts to landscape vs portrait and small vs large.
+  int smallLW = 0, smallLH = 0, largeLW = 0, largeLH = 0;
+  stream::computeFloatingWindowSize(1920, 1040, 96, 1920, 1080, false, smallLW, smallLH);
+  stream::computeFloatingWindowSize(1920, 1040, 96, 1920, 1080, true, largeLW, largeLH);
+  assert(smallLW > smallLH && largeLW > largeLH);
+  assert(largeLW > smallLW && largeLH > smallLH);
+  assert(smallLW >= 180 && largeLW <= 1920 && largeLH <= 1040);
+
+  int smallPW = 0, smallPH = 0, largePW = 0, largePH = 0;
+  stream::computeFloatingWindowSize(1920, 1040, 96, 1080, 1920, false, smallPW, smallPH);
+  stream::computeFloatingWindowSize(1920, 1040, 96, 1080, 1920, true, largePW, largePH);
+  assert(smallPH > smallPW && largePH > largePW);
+  assert(largePH > smallPH && largePH <= 1040);
+
+  int hidpiW = 0, hidpiH = 0, hidpiLargeW = 0, hidpiLargeH = 0;
+  stream::computeFloatingWindowSize(2560, 1520, 144, 1920, 1080, false, hidpiW, hidpiH);
+  stream::computeFloatingWindowSize(2560, 1520, 144, 1920, 1080, true, hidpiLargeW, hidpiLargeH);
+  assert(hidpiW >= 800 && hidpiW <= 900);
+  assert(hidpiLargeW >= 1200 && hidpiLargeW <= 1400);
+
+  // 3. Edge clamping, dock dragging & tucking release decisions.
+  int outX = 0, outY = 0;
+  stream::clampFloatingPosition(-100, -50, 400, 225, 0, 0, 1920, 1040, 12, 16, outX, outY);
+  assert(outX == 12 && outY == 12);
+  stream::clampFloatingPosition(24, 24, 400, 225, 0, 0, 1920, 1040, 12, 16, outX, outY);
+  assert(outX == 12 && outY == 12);
+  stream::clampFloatingPosition(5000, 5000, 400, 225, 0, 0, 1920, 1040, 12, 16, outX, outY);
+  assert(outX == 1920 - 400 - 12 && outY == 1040 - 225 - 12);
+
+  const int peek150 = stream::computeFloatingDockPeekWidthPx(144);
+  assert(peek150 == 45);
+  assert(stream::computeFloatingDockedX(stream::FloatingDockEdge::LEFT, 600, 0, 1920, peek150) == -(600 - 45));
+  assert(stream::computeFloatingDockedX(stream::FloatingDockEdge::RIGHT, 600, 0, 1920, peek150) == 1920 - 45);
+
+  int dragX = 0, dragY = 0;
+  stream::clampFloatingDragPosition(-800, -100, 600, 350, 0, 0, 1920, 1040, 12, peek150, true, true, dragX, dragY);
+  assert(dragX == -(600 - peek150) && dragY == 12);
+  stream::clampFloatingDragPosition(2500, 900, 600, 350, 0, 0, 1920, 1040, 12, peek150, true, true, dragX, dragY);
+  assert(dragX == 1920 - peek150 && dragY == 1040 - 350 - 12);
+
+  // Dragging >= 20% past right screen edge tucks onto RIGHT edge; pulling inward pops back out.
+  auto dockR = stream::decideFloatingReleaseTarget(
+      1920 - 600 + 130, 300, 0.0f, stream::FloatingDockEdge::NONE,
+      600, 350, 0, 0, 1920, 1040, peek150, 18, 144, true, true);
+  assert(dockR.dockEdge == stream::FloatingDockEdge::RIGHT);
+  assert(dockR.targetX == 1920 - peek150);
+
+  auto stayDockedR = stream::decideFloatingReleaseTarget(
+      1920 - peek150 - 10, 300, 0.0f, stream::FloatingDockEdge::RIGHT,
+      600, 350, 0, 0, 1920, 1040, peek150, 18, 144, true, true);
+  assert(stayDockedR.dockEdge == stream::FloatingDockEdge::RIGHT);
+  assert(stayDockedR.targetX == 1920 - peek150);
+
+  auto popOutR = stream::decideFloatingReleaseTarget(
+      1920 - peek150 - 140, 300, -900.0f, stream::FloatingDockEdge::RIGHT,
+      600, 350, 0, 0, 1920, 1040, peek150, 18, 144, true, true);
+  assert(popOutR.dockEdge == stream::FloatingDockEdge::NONE);
+  assert(popOutR.targetX <= 1920 - 600 - 18);
+
+  // Fast flick toward left edge also tucks onto LEFT edge.
+  auto dockL = stream::decideFloatingReleaseTarget(
+      120, 200, -1200.0f, stream::FloatingDockEdge::NONE,
+      600, 350, 0, 0, 1920, 1040, peek150, 18, 144, true, true);
+  assert(dockL.dockEdge == stream::FloatingDockEdge::LEFT);
+  assert(dockL.targetX == -(600 - peek150));
+
+  // 4. HUD floating overlay window + portrait preset list + callback wiring.
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQFloatingParityTestOwner";
+  ::RegisterClassW(&wc);
+
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      100, 100, 1280, 800, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  int floatingToggles = 0;
+  int floatingSizeToggles = 0;
+  int orientationToggles = 0;
+  int appliedW = -1, appliedH = -1;
+
+  HudCallbacks cb{};
+  cb.onToggleFloating = [&]() { ++floatingToggles; };
+  cb.onToggleFloatingSize = [&]() { ++floatingSizeToggles; };
+  cb.onToggleOrientation = [&]() { ++orientationToggles; };
+  cb.onApplyDisplay = [&](int w, int h, int) {
+    appliedW = w;
+    appliedH = h;
+  };
+
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, cb));
+
+  ViewerConfig cfg{};
+  cfg.host = "127.0.0.1";
+  cfg.port = 34890;
+  cfg.sessionProtocol = "DIRECT_STREAM";
+  cfg.profileName = "OfficePC";
+  cfg.redirectAudio = true;
+
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+  assert(!hud.isPortraitMode());
+  assert(!hud.isFloatingMode());
+
+  hud.openControlPanel();
+  assert(hud.isPanelOpen());
+  assert(hud.hasPanelHitLabel(L"悬浮小窗"));
+  assert(hud.hasPanelHitLabel(L"旋转屏幕"));
+  assert(!hud.hasPanelHitLabel(L"刷新画面"));
+  assert(hud.clickPanelItemForTest(L"悬浮小窗"));
+  assert(floatingToggles == 1);
+  if (!hud.isPanelOpen()) hud.openControlPanel();
+  assert(hud.clickPanelItemForTest(L"旋转屏幕"));
+  assert(orientationToggles == 1);
+
+  // Switch to portrait and check portrait resolution presets in Page 1.
+  hud.updateState(cfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false);
+  assert(hud.isPortraitMode());
+  if (!hud.isPanelOpen()) hud.openControlPanel();
+  assert(hud.clickPanelItemForTest(L"显示与画质"));
+  assert(hud.activePage() == 1);
+  assert(hud.clickPanelItemForTest(L"分辨率"));
+  assert(hud.hasPanelHitLabel(L"4K 2160×3840"));
+  assert(hud.hasPanelHitLabel(L"1080×1920"));
+  assert(hud.clickPanelItemForTest(L"1080×1920"));
+  assert(appliedW == 1080 && appliedH == 1920);
+  hud.closePanel();
+
+  // Enter floating mode: floating overlay becomes visible, capsule & net HUD hide, label flips.
+  hud.updateState(cfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false, false, false, 0, false, false, {}, true);
+  assert(hud.isFloatingMode());
+  assert(hud.floatingOverlayWindow() != nullptr);
+  assert(::IsWindowVisible(hud.floatingOverlayWindow()));
+  assert(!::IsWindowVisible(hud.capsuleWindow()));
+  assert(!::IsWindowVisible(hud.netHudWindow()));
+  hud.setFloatingControlsVisibleForTest(true);
+  hud.setFloatingControlsVisibleForTest(false);
+  hud.setFloatingDockEdgeForTest(stream::FloatingDockEdge::LEFT);
+  assert(hud.floatingDockEdge() == stream::FloatingDockEdge::LEFT);
+  hud.setFloatingDockEdgeForTest(stream::FloatingDockEdge::RIGHT);
+  assert(hud.floatingDockEdge() == stream::FloatingDockEdge::RIGHT);
+  hud.openControlPanel();
+  assert(hud.hasPanelHitLabel(L"退出小窗"));
+  hud.closePanel();
+
+  // Exit floating mode: floating overlay hides, dock edge resets, and capsule returns.
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false, false, false, 0, false, false, {}, false);
+  assert(!hud.isFloatingMode());
+  assert(hud.floatingDockEdge() == stream::FloatingDockEdge::NONE);
+  assert(!hud.isPortraitMode());
+  assert(!::IsWindowVisible(hud.floatingOverlayWindow()));
+  assert(::IsWindowVisible(hud.capsuleWindow()));
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
 void testHostUpdatingModalAndProtocolJson() {
@@ -2320,6 +2538,7 @@ int main(int argc, char** argv) {
     testDynamicWindowResolutionHelpers();
     testHudControlPanelSubLabels();
     testFixedResolutionAspectWindowLock();
+    testFloatingWindowAndOrientationParity();
     testHostUpdatingModalAndProtocolJson();
     testPortForwardHudAndJson();
     testFileTransferHudAndProtocolJson();

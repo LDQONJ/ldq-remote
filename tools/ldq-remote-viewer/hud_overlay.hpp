@@ -8,15 +8,18 @@
 #include <vector>
 
 #include "hud_format.hpp"
+#include "stream_protocol.hpp"
 #include "viewer_protocol.hpp"
 
 namespace ldq_viewer {
 
 struct HudCallbacks {
   std::function<void()> onToggleFullscreen;
+  std::function<void()> onToggleFloating;
+  std::function<void()> onToggleFloatingSize;
+  std::function<void()> onToggleOrientation;
   std::function<void()> onSendCtrlAltDel;
   std::function<void()> onSendWinKey;
-  std::function<void()> onRequestIdr;
   std::function<void()> onSyncClipboard;
   std::function<void()> onReconnectSession;
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
@@ -59,7 +62,8 @@ class HudOverlay {
       int hostUpdatingWaitSec = 0,
       bool isReconnecting = false,
       bool isSessionEnded = false,
-      const std::string& sessionEndedReason = "");
+      const std::string& sessionEndedReason = "",
+      bool isFloating = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
   void tickElapsed();
   void reposition();
@@ -69,7 +73,7 @@ class HudOverlay {
   void openControlPanel();
   void closePanel();
   void setActiveTab(int tab) {
-    activeTab_ = (tab >= 0 && tab <= 4) ? tab : 0;
+    activeTab_ = (tab >= 0 && tab <= 5) ? tab : 0;
     panelScrollY_ = 0;
     hoverPanelIdx_ = -1;
     draggingSlider_ = false;
@@ -137,6 +141,11 @@ class HudOverlay {
     return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ && !isAdaptingResolution_ && !isTempSuspended_;
   }
   bool isPanelOpen() const { return panelOpen_; }
+  bool isFloatingMode() const { return isFloating_; }
+  bool isPortraitMode() const {
+    if (actualW_ > 0 && actualH_ > 0) return actualH_ > actualW_;
+    return cfg_.width > 0 && cfg_.height > cfg_.width;
+  }
   bool isSessionEndedVisible() const { return isSessionEnded_; }
   bool isHostUpdatingVisible() const { return !isSessionEnded_ && isHostUpdating_; }
   bool isReconnectingVisible() const { return !isSessionEnded_ && !isHostUpdating_ && isReconnecting_; }
@@ -156,6 +165,23 @@ class HudOverlay {
   HWND capsuleWindow() const { return capsuleHwnd_; }
   HWND panelWindow() const { return panelHwnd_; }
   HWND waitWindow() const { return waitHwnd_; }
+  HWND floatingOverlayWindow() const { return floatingOverlayHwnd_; }
+  stream::FloatingDockEdge floatingDockEdge() const { return floatingDockEdge_; }
+  void resetFloatingDockState();
+  void setFloatingControlsVisibleForTest(bool visible) {
+    floatingControlsVisible_ = visible;
+    repositionFloatingOverlay();
+  }
+  void setFloatingDockEdgeForTest(stream::FloatingDockEdge edge) {
+    floatingDockEdge_ = edge;
+    floatingDragDockHint_ = edge;
+    floatingEdgeHandleAlpha_ = (edge == stream::FloatingDockEdge::NONE) ? 0.0f : 1.0f;
+    if (edge != stream::FloatingDockEdge::NONE) {
+      floatingControlsVisible_ = false;
+      floatingHoverBtn_ = -1;
+    }
+    repositionFloatingOverlay();
+  }
 
  private:
   struct HitItem {
@@ -168,9 +194,10 @@ class HudOverlay {
       TOGGLE_RES_PICKER,
       TOGGLE_SCALE_PICKER,
       TOGGLE_FULLSCREEN,
+      TOGGLE_FLOATING,
+      TOGGLE_ORIENTATION,
       SEND_CAD,
       SEND_WIN,
-      REQUEST_IDR,
       SYNC_CLIPBOARD,
       RECONNECT_SESSION,
       DISCONNECT,
@@ -267,17 +294,34 @@ class HudOverlay {
   static LRESULT CALLBACK capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   void renderNetHud(int winX, int winY);
   void renderCapsule(int winX, int winY);
   void renderPanel(int winX, int winY);
   void renderWaitModal(int winX, int winY);
+  void renderFloatingOverlay(int winX, int winY);
   bool ensureD2DResources();
   bool queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) const;
   void repositionNetHud();
   void repositionCapsule();
   void repositionPanel();
   void repositionWaitModal();
+  void repositionFloatingOverlay();
+  void updateFloatingOverlayHitRects(int w, int h, int dpi);
+  int hitTestFloatingButton(POINT pt) const;
+  LRESULT hitTestFloatingBorder(POINT pt, int w, int h, int dpi) const;
+  void scheduleFloatingControlsAutoHide();
+  void hideFloatingControlsNow();
+  void pushFloatingVelSample(int screenX, ULONGLONG nowTick);
+  float computeFloatingVelocityX(int curScreenX, ULONGLONG nowTick) const;
+  void updateFloatingDragEdgeHint(
+      int curX, int winW, int workX, int workW, const RECT& monRc,
+      int curScreenX, int totalDx, int dpi, bool allowLeftDock, bool allowRightDock);
+  void settleFloatingAfterDrag(float velocityX, POINT curScreen, int totalDx);
+  void popOutFloatingFromDock();
+  void startFloatingDockAnimation(int targetX, int targetY, bool poppingOut);
+  void stopFloatingDockAnimation();
 
   void rebuildLayouts(int dpi);
   void rebuildNetHudLayout(int dpi);
@@ -305,6 +349,7 @@ class HudOverlay {
   HWND capsuleHwnd_ = nullptr;
   HWND panelHwnd_ = nullptr;
   HWND waitHwnd_ = nullptr;
+  HWND floatingOverlayHwnd_ = nullptr;
   HINSTANCE hInst_ = nullptr;
   HudCallbacks callbacks_{};
 
@@ -315,6 +360,7 @@ class HudOverlay {
   bool isConnected_ = false;
   bool isConnecting_ = true;
   bool isFullscreen_ = false;
+  bool isFloating_ = false;
   bool isInterceptActive_ = false;
   bool isTempSuspended_ = false;
   bool isAdaptingResolution_ = false;
@@ -328,7 +374,7 @@ class HudOverlay {
   bool panelOpen_ = false;
   bool topmostApplied_ = false;
   bool d2dRetained_ = false;
-  int activeTab_ = 0;  // 0 = HOME, 1 = DISPLAY, 2 = SECURITY, 3 = NETWORK, 4 = MORE
+  int activeTab_ = 0;  // 0 = HOME, 1 = DISPLAY, 2 = SECURITY, 3 = NETWORK, 4 = MORE, 5 = INPUT
   bool expandResPicker_ = false;
   bool expandScalePicker_ = false;
   bool expandPortForward_ = false;
@@ -373,6 +419,40 @@ class HudOverlay {
   RECT waitRetryRc_{};
   RECT waitExitRc_{};
   int waitHoverBtn_ = -1;
+
+  int floatingW_ = 360;
+  int floatingH_ = 220;
+  bool floatingControlsVisible_ = false;
+  int floatingHoverBtn_ = -1;  // 0=close, 1=mute, 2=restore
+  bool draggingFloating_ = false;
+  bool resizingFloating_ = false;
+  LRESULT floatingResizeHit_ = HTCLIENT;
+  int floatingResizeCornerDrives_ = -1;
+  RECT floatingResizeStartOwnerRc_{};
+  bool floatingMoved_ = false;
+  POINT floatingDragStartScreen_{};
+  int floatingDragStartOwnerX_ = 0;
+  int floatingDragStartOwnerY_ = 0;
+  RECT floatingCloseRc_{};
+  RECT floatingMuteRc_{};
+  RECT floatingRestoreRc_{};
+  stream::FloatingDockEdge floatingDockEdge_ = stream::FloatingDockEdge::NONE;
+  stream::FloatingDockEdge floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
+  float floatingEdgeHandleAlpha_ = 0.0f;
+  bool floatingDockAnimActive_ = false;
+  int floatingAnimStartX_ = 0;
+  int floatingAnimStartY_ = 0;
+  int floatingAnimTargetX_ = 0;
+  int floatingAnimTargetY_ = 0;
+  ULONGLONG floatingAnimStartTick_ = 0;
+  int floatingAnimDurationMs_ = 200;
+  bool floatingAnimSpringPop_ = false;
+  struct FloatingVelSample {
+    int x = 0;
+    ULONGLONG tick = 0;
+  };
+  FloatingVelSample floatingVelSamples_[6]{};
+  int floatingVelCount_ = 0;
 
   std::vector<HitItem> panelHits_;
   std::vector<PanelCard> panelCards_;

@@ -93,6 +93,37 @@ void enableDarkTitlebar(HWND hwnd) {
   FreeLibrary(dwm);
 }
 
+void setWindowCornerPreference(HWND hwnd, bool rounded) {
+  if (!hwnd) return;
+  HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+  if (!dwm) return;
+  auto fn = reinterpret_cast<DwmSetWindowAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+  if (fn) {
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33; DWMWCP_ROUND = 2, DWMWCP_DEFAULT = 0.
+    DWORD pref = rounded ? 2u : 0u;
+    fn(hwnd, 33, &pref, sizeof(pref));
+  }
+  FreeLibrary(dwm);
+}
+
+int queryDpiForWindow(HWND hwnd) {
+  if (hwnd) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+      using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+      auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+      if (fn) {
+        UINT dpi = fn(hwnd);
+        if (dpi > 0) return static_cast<int>(dpi);
+      }
+    }
+  }
+  HDC hdc = GetDC(hwnd);
+  int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+  if (hdc) ReleaseDC(hwnd, hdc);
+  return (dpi > 0) ? dpi : 96;
+}
+
 struct ViewerApp {
   HWND mainHwnd = nullptr;
   HINSTANCE hInst = nullptr;
@@ -108,6 +139,10 @@ struct ViewerApp {
   bool isConnected = false;
   bool isConnecting = true;
   bool isFullscreen = false;
+  bool isFloating = false;
+  bool isFloatingLarge = false;
+  bool preFloatingFullscreen = false;
+  WINDOWPLACEMENT preFloatingPlacement{sizeof(WINDOWPLACEMENT)};
   bool tempInterceptSuspended = false;
   bool suspendedLostFocus = false;
   bool isAdaptingResolution = false;
@@ -126,6 +161,7 @@ struct ViewerApp {
   int sizingCornerWidthDrives = -1;
   WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
   std::string statusNotice;
+  std::string lastTelemetryNotice;
   bool transientNoticeActive = false;
 
   std::mutex msgMu;
@@ -231,7 +267,8 @@ void refreshHudState(ViewerApp* app) {
       app->hostUpdatingWaitSec,
       app->isReconnecting,
       app->isSessionEnded,
-      app->sessionEndedReason);
+      app->sessionEndedReason,
+      app->isFloating);
 }
 
 void setTransientStatusNotice(ViewerApp* app, std::string msg, UINT durationMs = 5000) {
@@ -250,7 +287,8 @@ void syncRdpViewport(ViewerApp* app) {
 }
 
 bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAspectH) {
-  if (!app || app->cfg.width <= 0 || app->cfg.height <= 0) {
+  if (!app) return false;
+  if (!app->isFloating && (app->cfg.width <= 0 || app->cfg.height <= 0)) {
     return false;
   }
   if (app->isDirectStream && !app->isAdaptingResolution && app->directStream.isVideoReady()) {
@@ -270,14 +308,19 @@ bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAs
       return true;
     }
   }
-  outAspectW = app->cfg.width;
-  outAspectH = app->cfg.height;
-  return true;
+  if (app->cfg.width > 0 && app->cfg.height > 0) {
+    outAspectW = app->cfg.width;
+    outAspectH = app->cfg.height;
+    return true;
+  }
+  outAspectW = 16;
+  outAspectH = 9;
+  return app->isFloating;
 }
 
 void snapWindowToFixedAspect(ViewerApp* app, int aspectW, int aspectH) {
   if (!app || !app->mainHwnd || aspectW <= 0 || aspectH <= 0 ||
-      app->isFullscreen || IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
+      app->isFullscreen || app->isFloating || IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
     return;
   }
   RECT wr{}, cr{};
@@ -328,7 +371,8 @@ bool isInternalHudWindow(const ViewerApp* app, HWND target) {
          target == app->hud.panelWindow() ||
          target == app->hud.capsuleWindow() ||
          target == app->hud.netHudWindow() ||
-         target == app->hud.waitWindow();
+         target == app->hud.waitWindow() ||
+         target == app->hud.floatingOverlayWindow();
 }
 
 void releaseRemoteModifiersOnTempSuspend(ViewerApp* app) {
@@ -360,10 +404,16 @@ void syncInterceptAndHud(ViewerApp* app) {
     logViewer("[state] rdp.isConnected() promoted app->isConnected=true");
     app->isConnected = true;
     app->isConnecting = false;
+    if (!app->transientNoticeActive &&
+        ldq_viewer::hud_fmt::classifyStatusNoticeTone(
+            app->statusNotice, app->isAdaptingResolution, app->tempInterceptSuspended) ==
+            ldq_viewer::hud_fmt::HudNoticeTone::Info) {
+      app->statusNotice.clear();
+    }
     refreshHudState(app);
   }
   const bool mstscHookBypass = !app->isDirectStream && (app->rdp.appliedKeyboardHookMode() == 1);
-  const bool effectiveIntercept = app->cfg.interceptSystemKeys && !app->tempInterceptSuspended;
+  const bool effectiveIntercept = app->cfg.interceptSystemKeys && !app->tempInterceptSuspended && !app->isFloating;
   bool changed = app->interceptor.syncState(
       effectiveIntercept,
       app->isConnected,
@@ -537,6 +587,20 @@ void applyInterceptToggle(ViewerApp* app, bool enabled, bool persistToDesktop) {
 
 void applyFullscreenMode(ViewerApp* app, bool wantFullscreen) {
   if (!app || !app->mainHwnd || app->isFullscreen == wantFullscreen) return;
+  if (wantFullscreen && app->isFloating) {
+    app->hud.resetFloatingDockState();
+    WINDOWPLACEMENT restorePl = app->preFloatingFullscreen ? app->savedPlacement : app->preFloatingPlacement;
+    app->isFloating = false;
+    setWindowCornerPreference(app->mainHwnd, false);
+    const DWORD clipFlagRestore = (!app->isDirectStream) ? WS_CLIPCHILDREN : 0;
+    LONG styleRestore = GetWindowLongW(app->mainHwnd, GWL_STYLE);
+    SetWindowLongW(app->mainHwnd, GWL_STYLE, (styleRestore & ~WS_POPUP) | WS_OVERLAPPEDWINDOW | clipFlagRestore);
+    SetWindowPos(app->mainHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+    SetWindowPlacement(app->mainHwnd, &restorePl);
+    if (!app->isDirectStream) {
+      app->rdp.setSmartSizing(stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
+    }
+  }
   app->isFullscreen = wantFullscreen;
   app->cfg.fullscreen = wantFullscreen;
 
@@ -593,6 +657,177 @@ void applyFullscreenMode(ViewerApp* app, bool wantFullscreen) {
   app->hud.syncZOrder(true);
 }
 
+void fitAndMoveFloatingWindow(ViewerApp* app, int aspectW, int aspectH, bool keepCenter) {
+  if (!app || !app->mainHwnd || !app->isFloating) return;
+  if (aspectW <= 0 || aspectH <= 0) {
+    aspectW = 16;
+    aspectH = 9;
+  }
+  HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (GetMonitorInfoW(hMon, &mi)) {
+    workRc = mi.rcWork;
+  }
+  const int workX = static_cast<int>(workRc.left);
+  const int workY = static_cast<int>(workRc.top);
+  const int workW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left));
+  const int workH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top));
+  const int dpi = queryDpiForWindow(app->mainHwnd);
+
+  int targetW = 320;
+  int targetH = 180;
+  stream::computeFloatingWindowSize(workW, workH, dpi, aspectW, aspectH, app->isFloatingLarge, targetW, targetH);
+
+  const int marginPx = MulDiv(12, dpi, 96);
+  const int snapPx = keepCenter ? MulDiv(18, dpi, 96) : 0;
+  int desiredX = workX + workW - targetW - marginPx;
+  int desiredY = workY + workH - targetH - marginPx;
+  RECT wr{};
+  if (keepCenter && GetWindowRect(app->mainHwnd, &wr)) {
+    const int cx = (wr.left + wr.right) / 2;
+    const int cy = (wr.top + wr.bottom) / 2;
+    desiredX = cx - targetW / 2;
+    desiredY = cy - targetH / 2;
+  }
+
+  int nextX = desiredX;
+  int nextY = desiredY;
+  const stream::FloatingDockEdge dockEdge = app->hud.floatingDockEdge();
+  if (dockEdge != stream::FloatingDockEdge::NONE) {
+    const int peekW = stream::computeFloatingDockPeekWidthPx(dpi);
+    nextX = stream::computeFloatingDockedX(dockEdge, targetW, workX, workW, peekW);
+    int curY = desiredY;
+    if (GetWindowRect(app->mainHwnd, &wr)) {
+      curY = wr.top;
+    }
+    int unusedX = 0;
+    stream::clampFloatingPosition(workX + marginPx, curY, targetW, targetH, workX, workY, workW, workH, marginPx, 0, unusedX, nextY);
+  } else {
+    stream::clampFloatingPosition(desiredX, desiredY, targetW, targetH, workX, workY, workW, workH, marginPx, snapPx, nextX, nextY);
+  }
+
+  SetWindowPos(app->mainHwnd, HWND_TOPMOST, nextX, nextY, targetW, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  if (app->isDirectStream) {
+    KillTimer(app->mainHwnd, kTimerResizeDebounce);
+    app->directStream.setFullscreen(false);
+    app->directStream.onWindowResized(targetW, targetH, false);
+  } else {
+    syncRdpViewport(app);
+  }
+  app->hud.reposition();
+}
+
+void applyFloatingMode(ViewerApp* app, bool wantFloating) {
+  if (!app || !app->mainHwnd || app->isFloating == wantFloating) return;
+  if (wantFloating) {
+    app->hud.closePanel();
+    if (app->isDirectStream) {
+      app->directStream.releaseAllHeldKeys();
+    } else {
+      releaseRemoteModifiersOnTempSuspend(app);
+    }
+    KillTimer(app->mainHwnd, kTimerResizeDebounce);
+
+    app->preFloatingFullscreen = app->isFullscreen;
+    if (!app->preFloatingFullscreen) {
+      app->preFloatingPlacement.length = sizeof(WINDOWPLACEMENT);
+      GetWindowPlacement(app->mainHwnd, &app->preFloatingPlacement);
+    }
+    if (IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
+      ShowWindow(app->mainHwnd, SW_RESTORE);
+    }
+    app->isFullscreen = false;
+    app->isFloatingLarge = false;
+    app->isFloating = true;
+    app->hud.resetFloatingDockState();
+
+    if (!app->isDirectStream) {
+      app->rdp.setSmartSizing(true);
+    }
+    const DWORD clipFlag = (!app->isDirectStream) ? WS_CLIPCHILDREN : 0;
+    LONG style = GetWindowLongW(app->mainHwnd, GWL_STYLE);
+    SetWindowLongW(app->mainHwnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | clipFlag);
+    setWindowCornerPreference(app->mainHwnd, true);
+
+    int aw = 16;
+    int ah = 9;
+    resolveLockedWindowAspect(app, aw, ah);
+    fitAndMoveFloatingWindow(app, aw, ah, false);
+
+    syncInterceptAndHud(app);
+    refreshHudState(app);
+    app->hud.syncVisibility();
+    app->hud.syncZOrder(true);
+    return;
+  }
+
+  app->isFloating = false;
+  app->hud.resetFloatingDockState();
+  setWindowCornerPreference(app->mainHwnd, false);
+  if (app->preFloatingFullscreen) {
+    WINDOWPLACEMENT origSaved = app->savedPlacement;
+    SetWindowPos(app->mainHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!app->isDirectStream) {
+      app->rdp.setSmartSizing(stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
+    }
+    applyFullscreenMode(app, true);
+    app->savedPlacement = origSaved;
+    app->hud.syncVisibility();
+    app->hud.syncZOrder(true);
+    return;
+  }
+
+  const DWORD clipFlag = (!app->isDirectStream) ? WS_CLIPCHILDREN : 0;
+  LONG style = GetWindowLongW(app->mainHwnd, GWL_STYLE);
+  SetWindowLongW(app->mainHwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW | clipFlag);
+  SetWindowPos(app->mainHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+  if (app->preFloatingPlacement.length == sizeof(WINDOWPLACEMENT)) {
+    SetWindowPlacement(app->mainHwnd, &app->preFloatingPlacement);
+  }
+  int aw = 0;
+  int ah = 0;
+  if (resolveLockedWindowAspect(app, aw, ah)) {
+    snapWindowToFixedAspect(app, aw, ah);
+  }
+
+  RECT rc{};
+  GetClientRect(app->mainHwnd, &rc);
+  const int cw = std::max<int>(1, rc.right - rc.left);
+  const int ch = std::max<int>(1, rc.bottom - rc.top);
+  if (app->isDirectStream) {
+    KillTimer(app->mainHwnd, kTimerResizeDebounce);
+    app->directStream.onWindowResized(cw, ch, IsZoomed(app->mainHwnd) != FALSE);
+    if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+      app->directStream.syncWindowResolutionIfDynamic();
+    }
+    ::SetFocus(app->mainHwnd);
+  } else {
+    app->rdp.setSmartSizing(stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
+    syncRdpViewport(app);
+    if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+      SetTimer(app->mainHwnd, kTimerResizeDebounce, 250, nullptr);
+    }
+    app->rdp.focusControl();
+  }
+  syncInterceptAndHud(app);
+  refreshHudState(app);
+  app->hud.syncVisibility();
+  app->hud.syncZOrder(true);
+}
+
+void toggleFloatingWindowSize(ViewerApp* app) {
+  if (!app || !app->mainHwnd || !app->isFloating) return;
+  app->hud.resetFloatingDockState();
+  app->isFloatingLarge = !app->isFloatingLarge;
+  int aw = 16;
+  int ah = 9;
+  resolveLockedWindowAspect(app, aw, ah);
+  fitAndMoveFloatingWindow(app, aw, ah, true);
+  refreshHudState(app);
+  app->hud.syncZOrder(true);
+}
+
 void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePercent) {
   if (!app) return;
   app->cfg.width = width;
@@ -604,7 +839,12 @@ void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePerce
 
   if (app->isDirectStream) {
     app->directStream.updateDisplaySettings(width, height, scalePercent);
-    if (width > 0 && height > 0) {
+    if (app->isFloating) {
+      int aw = width;
+      int ah = height;
+      if (aw <= 0 || ah <= 0) resolveLockedWindowAspect(app, aw, ah);
+      fitAndMoveFloatingWindow(app, aw, ah, true);
+    } else if (width > 0 && height > 0) {
       snapWindowToFixedAspect(app, width, height);
     }
     persistViewerConfigToDesktop(app);
@@ -612,17 +852,23 @@ void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePerce
     return;
   }
 
-  const bool wantSmartSizing = stream::shouldUseRdpSmartSizing(width, height, app->cfg.dynamicResolution);
+  const bool wantSmartSizing =
+      app->isFloating || stream::shouldUseRdpSmartSizing(width, height, app->cfg.dynamicResolution);
   app->rdp.setDisplayPreferences(width, height, scalePercent, app->cfg.dynamicResolution);
   app->rdp.setSmartSizing(wantSmartSizing);
 
   uint32_t targetW = static_cast<uint32_t>(width);
   uint32_t targetH = static_cast<uint32_t>(height);
   if (width <= 0 || height <= 0) {
-    RECT rc{};
-    GetClientRect(app->mainHwnd, &rc);
-    targetW = static_cast<uint32_t>(std::max<int>(640, rc.right - rc.left));
-    targetH = static_cast<uint32_t>(std::max<int>(480, rc.bottom - rc.top));
+    if (app->isFloating) {
+      targetW = static_cast<uint32_t>(std::max<int>(640, app->rdp.currentWidth()));
+      targetH = static_cast<uint32_t>(std::max<int>(480, app->rdp.currentHeight()));
+    } else {
+      RECT rc{};
+      GetClientRect(app->mainHwnd, &rc);
+      targetW = static_cast<uint32_t>(std::max<int>(640, rc.right - rc.left));
+      targetH = static_cast<uint32_t>(std::max<int>(480, rc.bottom - rc.top));
+    }
   }
   uint32_t effScale = (scalePercent >= 100) ? static_cast<uint32_t>(scalePercent) : 100u;
 
@@ -631,7 +877,12 @@ void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePerce
       app->rdp.reconnect(targetW, targetH);
     }
   }
-  if (width > 0 && height > 0) {
+  if (app->isFloating) {
+    int aw = width;
+    int ah = height;
+    if (aw <= 0 || ah <= 0) resolveLockedWindowAspect(app, aw, ah);
+    fitAndMoveFloatingWindow(app, aw, ah, true);
+  } else if (width > 0 && height > 0) {
     snapWindowToFixedAspect(app, width, height);
   }
   syncRdpViewport(app);
@@ -639,16 +890,108 @@ void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePerce
   refreshHudState(app);
 }
 
+void applyToggleOrientation(ViewerApp* app) {
+  if (!app || !app->mainHwnd) return;
+  const int curStreamW = app->isDirectStream ? app->directStream.currentWidth() : app->rdp.currentWidth();
+  const int curStreamH = app->isDirectStream ? app->directStream.currentHeight() : app->rdp.currentHeight();
+  int curW = (curStreamW > 0) ? curStreamW : app->cfg.width;
+  int curH = (curStreamH > 0) ? curStreamH : app->cfg.height;
+  if (curW <= 0 || curH <= 0) {
+    RECT cr{};
+    if (GetClientRect(app->mainHwnd, &cr)) {
+      curW = std::max<int>(640, cr.right - cr.left);
+      curH = std::max<int>(480, cr.bottom - cr.top);
+    } else {
+      curW = 1920;
+      curH = 1080;
+    }
+  }
+  const bool wantPortrait = !(curH > curW);
+  int nextW = curW;
+  int nextH = curH;
+  stream::computeRotatedStreamDimensions(curW, curH, wantPortrait, nextW, nextH);
+
+  if ((app->cfg.width > 0 && app->cfg.height > 0) || app->isFullscreen || app->isFloating) {
+    applyRequestedDisplay(app, nextW, nextH, app->cfg.scalePercent);
+    return;
+  }
+
+  if (IsZoomed(app->mainHwnd)) {
+    ShowWindow(app->mainHwnd, SW_RESTORE);
+  }
+  RECT wr{}, cr{};
+  if (!GetWindowRect(app->mainHwnd, &wr) || !GetClientRect(app->mainHwnd, &cr)) {
+    applyRequestedDisplay(app, nextW, nextH, app->cfg.scalePercent);
+    return;
+  }
+  const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
+  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+  const int curCW = std::max<int>(1, cr.right - cr.left);
+  const int curCH = std::max<int>(1, cr.bottom - cr.top);
+
+  HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (GetMonitorInfoW(hMon, &mi)) {
+    workRc = mi.rcWork;
+  }
+  const int maxClientW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left) - frameW);
+  const int maxClientH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top) - frameH);
+
+  int aspectW = nextW;
+  int aspectH = nextH;
+  if ((curCH > curCW) == wantPortrait && curCW != curCH) {
+    aspectW = curCH;
+    aspectH = curCW;
+  }
+  const double ratio = static_cast<double>(aspectW) / static_cast<double>(aspectH);
+  const int desiredCW = static_cast<int>(std::lround(std::sqrt(static_cast<double>(curCW) * curCH * ratio)));
+  int nextCW = curCW;
+  int nextCH = curCH;
+  stream::fitClientSizeToAspectInBounds(desiredCW, 0, aspectW, aspectH, maxClientW, maxClientH, nextCW, nextCH);
+
+  const int nextWinW = nextCW + frameW;
+  const int nextWinH = nextCH + frameH;
+  const int cx = (wr.left + wr.right) / 2;
+  const int cy = (wr.top + wr.bottom) / 2;
+  const int minX = static_cast<int>(workRc.left);
+  const int minY = static_cast<int>(workRc.top);
+  const int maxX = std::max<int>(minX, static_cast<int>(workRc.right) - nextWinW);
+  const int maxY = std::max<int>(minY, static_cast<int>(workRc.bottom) - nextWinH);
+  const int nextX = std::clamp(cx - nextWinW / 2, minX, maxX);
+  const int nextY = std::clamp(cy - nextWinH / 2, minY, maxY);
+  SetWindowPos(app->mainHwnd, nullptr, nextX, nextY, nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
+
+  if (app->isDirectStream) {
+    KillTimer(app->mainHwnd, kTimerResizeDebounce);
+    app->directStream.onWindowResized(nextCW, nextCH, false);
+    if (app->isConnected) {
+      app->directStream.syncWindowResolutionIfDynamic();
+    }
+  } else {
+    syncRdpViewport(app);
+    if (app->isConnected) {
+      const uint32_t effScale = (app->cfg.scalePercent >= 100) ? static_cast<uint32_t>(app->cfg.scalePercent) : 100u;
+      app->rdp.updateDisplaySettings(
+          static_cast<uint32_t>(std::max<int>(640, nextCW)),
+          static_cast<uint32_t>(std::max<int>(480, nextCH)),
+          effScale,
+          100);
+    }
+  }
+  refreshHudState(app);
+}
+
 LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   ViewerApp* app = g_app;
   if (app && app->isDirectStream) {
     LRESULT dsRes = 0;
-    if (app->directStream.handleWindowMessage(hwnd, msg, wp, lp, dsRes, app->hud.isPanelOpen() || app->isHostUpdating)) {
+    if (app->directStream.handleWindowMessage(hwnd, msg, wp, lp, dsRes, app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating)) {
       return dsRes;
     }
   } else if (app && app->rdp.isUpscaling()) {
     LRESULT rdpRes = 0;
-    if (app->rdp.handleUpscaleWindowMessage(hwnd, msg, wp, lp, rdpRes, app->hud.isPanelOpen() || app->isHostUpdating)) {
+    if (app->rdp.handleUpscaleWindowMessage(hwnd, msg, wp, lp, rdpRes, app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating)) {
       return rdpRes;
     }
   }
@@ -682,14 +1025,14 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (app->isDirectStream) {
             const bool maximizedNow = (wp == SIZE_MAXIMIZED);
             app->directStream.onWindowResized(w, h, maximizedNow);
-            if (maximizedNow) {
+            if (maximizedNow || app->isFloating) {
               KillTimer(hwnd, kTimerResizeDebounce);
             } else if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
               SetTimer(hwnd, kTimerResizeDebounce, 260, nullptr);
             }
           } else {
             syncRdpViewport(app);
-            if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+            if (!app->isFloating && app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
               SetTimer(hwnd, kTimerResizeDebounce, 350, nullptr);
             }
           }
@@ -718,7 +1061,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (app->tempInterceptSuspended && app->suspendedLostFocus && !app->hud.isPanelOpen()) {
             setTempInterceptSuspended(app, false, "wm_activate");
           }
-          if (!app->hud.isPanelOpen() && !app->isHostUpdating && !app->isReconnecting) {
+          if (!app->isFloating && !app->hud.isPanelOpen() && !app->isHostUpdating && !app->isReconnecting) {
             if (app->isDirectStream) ::SetFocus(hwnd);
             else app->rdp.focusControl();
           }
@@ -759,7 +1102,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (app->tempInterceptSuspended && app->suspendedLostFocus && !app->hud.isPanelOpen()) {
           setTempInterceptSuspended(app, false, "wm_setfocus");
         }
-        if (!app->hud.isPanelOpen() && !app->isHostUpdating && !app->isReconnecting) {
+        if (!app->isFloating && !app->hud.isPanelOpen() && !app->isHostUpdating && !app->isReconnecting) {
           if (app->isDirectStream) app->directStream.onFocusChanged(true);
           else app->rdp.focusControl();
         }
@@ -839,7 +1182,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->sizingStartCW = 0;
         app->sizingStartCH = 0;
         app->sizingCornerWidthDrives = -1;
-        if (app->isDirectStream && app->isConnected &&
+        if (!app->isFloating && app->isDirectStream && app->isConnected &&
             app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution) {
           KillTimer(hwnd, kTimerResizeDebounce);
           app->directStream.syncWindowResolutionIfDynamic();
@@ -883,7 +1226,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (app) {
         if (wp == kTimerResizeDebounce) {
           KillTimer(hwnd, kTimerResizeDebounce);
-          if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+          if (!app->isFloating && app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
             if (app->isDirectStream) {
               app->directStream.syncWindowResolutionIfDynamic();
             } else {
@@ -904,7 +1247,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->cfg.width > 0 && app->cfg.height > 0) {
               targetW = static_cast<uint32_t>(app->cfg.width);
               targetH = static_cast<uint32_t>(app->cfg.height);
-            } else if (app->cfg.dynamicResolution) {
+            } else if (!app->isFloating && app->cfg.dynamicResolution) {
               RECT rc{};
               GetClientRect(hwnd, &rc);
               targetW = static_cast<uint32_t>(std::max<int>(640, rc.right - rc.left));
@@ -912,7 +1255,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             uint32_t effScale = (app->cfg.scalePercent >= 100) ? static_cast<uint32_t>(app->cfg.scalePercent) : 100u;
             app->rdp.updateDisplaySettings(targetW, targetH, effScale, 100);
-            app->rdp.setSmartSizing(stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
+            app->rdp.setSmartSizing(app->isFloating || stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
             syncRdpViewport(app);
             syncInterceptAndHud(app);
             if (!app->isDirectStream) {
@@ -1057,10 +1400,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               KillTimer(hwnd, kTimerResizeNoticeClear);
               app->transientNoticeActive = false;
               app->statusNotice.clear();
-              app->directStream.syncWindowResolutionIfDynamic();
-              int aw = 0, ah = 0;
-              if (resolveLockedWindowAspect(app, aw, ah)) {
-                snapWindowToFixedAspect(app, aw, ah);
+              if (!app->isFloating) {
+                app->directStream.syncWindowResolutionIfDynamic();
+                int aw = 0, ah = 0;
+                if (resolveLockedWindowAspect(app, aw, ah)) {
+                  snapWindowToFixedAspect(app, aw, ah);
+                }
+              } else {
+                int aw = 16, ah = 9;
+                if (resolveLockedWindowAspect(app, aw, ah)) {
+                  fitAndMoveFloatingWindow(app, aw, ah, true);
+                }
               }
               syncInterceptAndHud(app);
               refreshHudState(app);
@@ -1083,6 +1433,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               std::snprintf(buf, sizeof(buf), "正在适配分辨率 %d×%d，画面将短暂刷新...", ev.width, ev.height);
               app->statusNotice = buf;
               SetTimer(hwnd, kTimerResizeNoticeClear, 8000, nullptr);
+              if (app->isFloating && ev.width > 0 && ev.height > 0) {
+                fitAndMoveFloatingWindow(app, ev.width, ev.height, true);
+              }
               refreshHudState(app);
               break;
             }
@@ -1116,8 +1469,19 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (m.telemetry.hasPortForwards) {
               app->cfg.portForwards = m.telemetry.portForwards;
             }
-            if (!m.telemetry.notice.empty() && !app->transientNoticeActive) {
-              app->statusNotice = m.telemetry.notice;
+            if (m.telemetry.notice != app->lastTelemetryNotice) {
+              app->lastTelemetryNotice = m.telemetry.notice;
+              if (!m.telemetry.notice.empty() && !app->transientNoticeActive) {
+                const bool isLaunchNotice =
+                    (m.telemetry.notice == "已启动视频串流远控" || m.telemetry.notice == "已启动 RDP 远控");
+                const auto tone = ldq_viewer::hud_fmt::classifyStatusNoticeTone(
+                    m.telemetry.notice, app->isAdaptingResolution, app->tempInterceptSuspended);
+                if (tone != ldq_viewer::hud_fmt::HudNoticeTone::Info || !app->isConnected) {
+                  app->statusNotice = m.telemetry.notice;
+                } else if (!isLaunchNotice) {
+                  setTransientStatusNotice(app, m.telemetry.notice, 3500);
+                }
+              }
             }
             refreshHudState(app);
           } else if (m.cmd == "route_switch_failed") {
@@ -1417,11 +1781,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       app->rdp.focusControl();
     }
   };
-  hudCb.onRequestIdr = [&]() {
-    if (app->isDirectStream) {
-      app->directStream.requestIdr();
-      ::SetFocus(app->mainHwnd);
-    }
+  hudCb.onToggleFloating = [&]() {
+    applyFloatingMode(app.get(), !app->isFloating);
+  };
+  hudCb.onToggleFloatingSize = [&]() {
+    toggleFloatingWindowSize(app.get());
+  };
+  hudCb.onToggleOrientation = [&]() {
+    applyToggleOrientation(app.get());
   };
   hudCb.onSyncClipboard = [&]() {
     if (app->isDirectStream) {

@@ -1,4 +1,5 @@
 #include "hud_overlay.hpp"
+#include "stream_protocol.hpp"
 #include "svg_icons_data.hpp"
 
 #include <iphlpapi.h>
@@ -423,7 +424,12 @@ enum HeroIconId {
   kIconNavNetwork = 12,
   kIconNavFiles = 13,
   kIconNavMore = 14,
+  kIconPip = 15,
+  kIconRotateScreen = 16,
 };
+
+constexpr UINT_PTR kTimerFloatingAutoHide = 41;
+constexpr UINT_PTR kTimerFloatingAnim = 42;
 
 bool parseSvgNumber(const char*& p, float& out) {
   while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -697,6 +703,14 @@ ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
       outOptScale = 1.02f;
       if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavMore);
       return cached.Get();
+    case kIconPip:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsPip);
+      return cached.Get();
+    case kIconRotateScreen:
+      outOptScale = 0.96f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsRotateScreen);
+      return cached.Get();
     default:
       return nullptr;
   }
@@ -755,6 +769,32 @@ void drawChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool dow
     rt->DrawLine({cx - half * 0.45f, cy - half * 1.15f}, {cx + half * 0.55f, cy}, br.Get(), stroke);
     rt->DrawLine({cx + half * 0.55f, cy}, {cx - half * 0.45f, cy + half * 1.15f}, br.Get(), stroke);
   }
+}
+
+void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool pointingRight, D2D1_COLOR_F color) {
+  if (!rt) return;
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
+  ComPtr<ID2D1StrokeStyle> roundStyle;
+  if (getD2D().d2dFactory) {
+    D2D1_STROKE_STYLE_PROPERTIES props{};
+    props.startCap = D2D1_CAP_STYLE_ROUND;
+    props.endCap = D2D1_CAP_STYLE_ROUND;
+    props.lineJoin = D2D1_LINE_JOIN_ROUND;
+    getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
+  }
+  const float stroke = max(1.8f, size * 0.22f);
+  const float dx = size * 0.26f;
+  const float dy = size * 0.44f;
+  const float dir = pointingRight ? 1.0f : -1.0f;
+  rt->DrawLine({cx - dir * dx, cy - dy}, {cx + dir * dx, cy}, br.Get(), stroke, roundStyle.Get());
+  rt->DrawLine({cx + dir * dx, cy}, {cx - dir * dx, cy + dy}, br.Get(), stroke, roundStyle.Get());
+}
+
+void queryMonitorDockAllowance(const MONITORINFO& mi, bool& allowLeft, bool& allowRight) {
+  const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+  allowLeft = (MonitorFromPoint(POINT{mi.rcMonitor.left - 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
+  allowRight = (MonitorFromPoint(POINT{mi.rcMonitor.right + 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
 }
 
 }  // namespace
@@ -843,6 +883,15 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   wcWait.lpszClassName = L"LDQViewerWaitModal";
   RegisterClassExW(&wcWait);
 
+  WNDCLASSEXW wcFloat{};
+  wcFloat.cbSize = sizeof(wcFloat);
+  wcFloat.style = CS_DBLCLKS;
+  wcFloat.lpfnWndProc = floatingWndProc;
+  wcFloat.hInstance = hInst_;
+  wcFloat.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcFloat.lpszClassName = L"LDQViewerFloatingOverlay";
+  RegisterClassExW(&wcFloat);
+
   netHudHwnd_ = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
       L"LDQViewerNetHud",
@@ -891,6 +940,18 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
       this);
   if (!waitHwnd_) return false;
 
+  floatingOverlayHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      L"LDQViewerFloatingOverlay",
+      L"",
+      WS_POPUP,
+      0, 0, 360, 220,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!floatingOverlayHwnd_) return false;
+
   rebuildLayouts(currentDpi());
   reposition();
   syncVisibility();
@@ -898,6 +959,12 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
 }
 
 void HudOverlay::destroy() {
+  if (floatingOverlayHwnd_) {
+    KillTimer(floatingOverlayHwnd_, kTimerFloatingAutoHide);
+    KillTimer(floatingOverlayHwnd_, kTimerFloatingAnim);
+    DestroyWindow(floatingOverlayHwnd_);
+    floatingOverlayHwnd_ = nullptr;
+  }
   if (waitHwnd_) {
     DestroyWindow(waitHwnd_);
     waitHwnd_ = nullptr;
@@ -925,19 +992,23 @@ void HudOverlay::syncVisibility() {
   if (!ownerShown) {
     if (netHudHwnd_) ShowWindow(netHudHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
+    if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
     if (waitHwnd_) ShowWindow(waitHwnd_, SW_HIDE);
     syncZOrder(true);
     return;
   }
-  const bool showNet = showStatsHud_ && (isConnected_ || isConnecting_);
+  const bool showNet = !isFloating_ && showStatsHud_ && (isConnected_ || isConnecting_);
   if (netHudHwnd_) {
     ShowWindow(netHudHwnd_, showNet ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
   if (capsuleHwnd_) {
-    ShowWindow(capsuleHwnd_, panelOpen_ ? SW_HIDE : SW_SHOWNOACTIVATE);
+    ShowWindow(capsuleHwnd_, (panelOpen_ || isFloating_) ? SW_HIDE : SW_SHOWNOACTIVATE);
   }
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  if (floatingOverlayHwnd_) {
+    ShowWindow(floatingOverlayHwnd_, (isFloating_ && !panelOpen_ && !waitActive) ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
   if (waitHwnd_) {
     ShowWindow(waitHwnd_, waitActive ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
@@ -948,7 +1019,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (!ownerHwnd_) return;
 
   auto isOverlayHwnd = [&](HWND h) -> bool {
-    return h && (h == netHudHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_);
+    return h && (h == netHudHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
   };
   auto isTopmost = [](HWND h) -> bool {
     return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -983,22 +1054,23 @@ void HudOverlay::syncZOrder(bool force) {
     return fgPid != 0 && fgPid == GetCurrentProcessId();
   };
 
-  const bool wantTopmost = isViewerForeground();
+  const bool wantTopmost = isFloating_ || isViewerForeground();
   const HWND aboveNonTop = wantTopmost ? nullptr : findVisibleNonTopmostAboveOwner();
 
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (!force && topmostApplied_ == wantTopmost) {
     bool healthy = true;
-    HWND overlays[4] = {
+    HWND overlays[5] = {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
+        (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
         (panelHwnd_ && panelOpen_ && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
         (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
     };
     for (HWND h : overlays) {
       if (!h) continue;
       if (wantTopmost) {
-        if (!isTopmost(h)) {
+        if (!isTopmost(h) || !isWindowAbove(h, ownerHwnd_)) {
           healthy = false;
           break;
         }
@@ -1031,6 +1103,7 @@ void HudOverlay::syncZOrder(bool force) {
   };
   applyZ(netHudHwnd_);
   applyZ(capsuleHwnd_);
+  applyZ(floatingOverlayHwnd_);
   if (waitActive) {
     applyZ(waitHwnd_);
   }
@@ -1207,7 +1280,8 @@ void HudOverlay::updateState(
     int hostUpdatingWaitSec,
     bool isReconnecting,
     bool isSessionEnded,
-    const std::string& sessionEndedReason) {
+    const std::string& sessionEndedReason,
+    bool isFloating) {
   cfg_ = cfg;
   telemetry_ = telemetry;
   actualW_ = actualW;
@@ -1215,6 +1289,13 @@ void HudOverlay::updateState(
   isConnected_ = isConnected;
   isConnecting_ = isConnecting;
   isFullscreen_ = isFullscreen;
+  if (isFloating_ != isFloating) {
+    isFloating_ = isFloating;
+    if (!isFloating_) {
+      resetFloatingDockState();
+      hideFloatingControlsNow();
+    }
+  }
   isInterceptActive_ = isInterceptActive;
   isTempSuspended_ = cfg.interceptSystemKeys && isInterceptTempSuspended;
   isAdaptingResolution_ = isAdaptingResolution;
@@ -1377,6 +1458,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       else if (activeTab_ == 2) pageTitle = L"安全与隐私";
       else if (activeTab_ == 3) pageTitle = L"网络与线路";
       else if (activeTab_ == 4) pageTitle = L"更多设置";
+      else if (activeTab_ == 5) pageTitle = L"键鼠与触控";
       PanelText titlePt{};
       titlePt.rc = {pad + backW + scalePx(4, dpi), hy + scalePx(2, dpi), panelW_ - pad - btnW - scalePx(4, dpi), hy + scalePx(2, dpi) + btnH};
       titlePt.text = pageTitle;
@@ -1390,7 +1472,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   panelTitleDividerY_ = scalePx(56, dpi);
   panelHeaderBottom_ = panelTitleDividerY_;
 
-  if (activeTab_ != 0 && !statusNotice_.empty()) {
+  if (hud_fmt::shouldShowSubpageStatusBanner(activeTab_, statusNotice_, isAdaptingResolution_, isTempSuspended_)) {
     std::wstring wNotice = utf8ToWide(statusNotice_);
     if (!wNotice.empty()) {
       auto fmtNoticeWrap = createTextFormat(
@@ -1486,13 +1568,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     if (expandResPicker_) {
       innerY += scalePx(4, dpi);
       struct ResPreset { const wchar_t* label; int w; int h; };
+      const bool portraitRes = isPortraitMode();
       const ResPreset resList[] = {
           {L"跟随窗口", 0, 0},
-          {L"4K 3840×2160", 3840, 2160},
-          {L"2K 2560×1440", 2560, 1440},
-          {L"1920×1200", 1920, 1200},
-          {L"1080p", 1920, 1080},
-          {L"720p", 1280, 720},
+          portraitRes ? ResPreset{L"4K 2160×3840", 2160, 3840} : ResPreset{L"4K 3840×2160", 3840, 2160},
+          portraitRes ? ResPreset{L"2K 1440×2560", 1440, 2560} : ResPreset{L"2K 2560×1440", 2560, 1440},
+          portraitRes ? ResPreset{L"1200×1920", 1200, 1920} : ResPreset{L"1920×1200", 1920, 1200},
+          portraitRes ? ResPreset{L"1080×1920", 1080, 1920} : ResPreset{L"1080p", 1920, 1080},
+          portraitRes ? ResPreset{L"720×1280", 720, 1280} : ResPreset{L"720p", 1280, 720},
       };
       int cx = pad + cardPadX;
       for (const auto& rp : resList) {
@@ -1560,11 +1643,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   };
 
   if (activeTab_ == 0) {
-    // --- PAGE 0: HOME (4 Quick Hero Tiles + Core Input Card + 4 Clean Category Nav Rows) ---
+    // --- PAGE 0: HOME (Quick Hero Tiles + Core Input Card + Category Nav Rows) ---
     {
       int tileGap = scalePx(6, dpi);
-      int tileW = (contentW - tileGap * 3) / 4;
-      int tileH = scalePx(64, dpi);
       struct HeroSpec {
         std::wstring label;
         HitItem::Action action;
@@ -1572,60 +1653,48 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         bool selected;
         bool danger;
       };
-      HeroSpec tiles[4] = {
-          {L"退出远控", HitItem::Action::DISCONNECT, kIconPower, false, true},
-          {isFullscreen_ ? L"退出全屏" : L"全屏模式", HitItem::Action::TOGGLE_FULLSCREEN, kIconFullscreen, isFullscreen_, false},
-          isStream
-              ? HeroSpec{cfg_.redirectAudio ? L"声音开启" : L"已静音", HitItem::Action::TOGGLE_STREAM_AUDIO,
-                         cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, cfg_.redirectAudio, false}
-              : HeroSpec{L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false},
-          isStream
-              ? HeroSpec{L"刷新画面", HitItem::Action::REQUEST_IDR, kIconRefresh, false, false}
-              : HeroSpec{L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false},
-      };
-      for (int i = 0; i < 4; ++i) {
-        int tx = pad + i * (tileW + tileGap);
+      const bool portraitNow = isPortraitMode();
+      std::vector<HeroSpec> tiles;
+      tiles.push_back({L"退出远控", HitItem::Action::DISCONNECT, kIconPower, false, true});
+      tiles.push_back({isFullscreen_ ? L"退出全屏" : L"全屏模式", HitItem::Action::TOGGLE_FULLSCREEN, kIconFullscreen, isFullscreen_, false});
+      if (isStream) {
+        tiles.push_back({cfg_.redirectAudio ? L"声音开启" : L"已静音", HitItem::Action::TOGGLE_STREAM_AUDIO,
+                         cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, cfg_.redirectAudio, false});
+      } else {
+        tiles.push_back({L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false});
+        tiles.push_back({L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false});
+      }
+      tiles.push_back({isFloating_ ? L"退出小窗" : L"悬浮小窗", HitItem::Action::TOGGLE_FLOATING, kIconPip, isFloating_, false});
+      tiles.push_back({L"旋转屏幕", HitItem::Action::TOGGLE_ORIENTATION, kIconRotateScreen, portraitNow, false});
+
+      const int totalTiles = static_cast<int>(tiles.size());
+      const int cols = (totalTiles <= 5) ? totalTiles : 3;
+      const int rows = (totalTiles + cols - 1) / cols;
+      const int tileW = (contentW - tileGap * (cols - 1)) / cols;
+      const int tileH = scalePx((rows > 1) ? 58 : 64, dpi);
+      for (int i = 0; i < totalTiles; ++i) {
+        const int r = i / cols;
+        const int c = i % cols;
+        const int tx = pad + c * (tileW + tileGap);
+        const int ty = cy + r * (tileH + tileGap);
         HitItem tile{};
-        tile.rc = {tx, cy, tx + tileW, cy + tileH};
-        tile.action = tiles[i].action;
+        tile.rc = {tx, ty, tx + tileW, ty + tileH};
+        tile.action = tiles[static_cast<size_t>(i)].action;
         tile.style = HitItem::Style::HERO_TILE;
-        tile.arg2 = tiles[i].iconId;
-        tile.label = tiles[i].label;
-        tile.selected = tiles[i].selected;
-        tile.danger = tiles[i].danger;
+        tile.arg2 = tiles[static_cast<size_t>(i)].iconId;
+        tile.label = tiles[static_cast<size_t>(i)].label;
+        tile.selected = tiles[static_cast<size_t>(i)].selected;
+        tile.danger = tiles[static_cast<size_t>(i)].danger;
         panelHits_.push_back(tile);
       }
-      cy += tileH + scalePx(12, dpi);
+      cy += rows * tileH + (rows - 1) * tileGap + scalePx(12, dpi);
     }
 
-    // Core Keyboard Interception + Quick System/Clipboard Chips Card
+    // Quick System/Clipboard Chips Card (aligned with Android HOME action card)
     {
       int cardStart = cy;
       int cardPadX = scalePx(10, dpi);
-      int innerY = cy + scalePx(6, dpi);
-      int swH = scalePx(46, dpi);
-
-      const wchar_t* intSub = cfg_.interceptSystemKeys
-          ? (isTempSuspended_
-                 ? L"已暂停 · 点击画面或 Ctrl+Alt 恢复"
-                 : (isInterceptActive_
-                        ? L"生效中 · 轻按 Ctrl+Alt 可临时暂停"
-                        : L"获焦自动拦截，失焦自动放行"))
-          : L"系统快捷键仅在本机生效";
-
-      HitItem sw{};
-      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + swH};
-      sw.action = HitItem::Action::TOGGLE_INTERCEPT;
-      sw.style = HitItem::Style::SWITCH_ROW;
-      sw.label = L"全键盘按键拦截";
-      sw.subLabel = intSub;
-      sw.selected = cfg_.interceptSystemKeys;
-      panelHits_.push_back(sw);
-      innerY += swH + scalePx(4, dpi);
-
-      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
-      innerY += scalePx(8, dpi);
-
+      int innerY = cy + scalePx(10, dpi);
       int btnH = scalePx(32, dpi);
       int btnGap = scalePx(6, dpi);
       int innerW = contentW - cardPadX * 2;
@@ -1669,21 +1738,11 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         innerY += btnH + scalePx(10, dpi);
       }
 
-      if (isTempSuspended_) {
-        HitItem resBtn{};
-        resBtn.rc = {pad + cardPadX, innerY - scalePx(2, dpi), panelW_ - pad - cardPadX, innerY - scalePx(2, dpi) + btnH};
-        resBtn.action = HitItem::Action::RESUME_TEMP_INTERCEPT;
-        resBtn.style = HitItem::Style::ACTION_CHIP;
-        resBtn.label = L"恢复全键盘拦截";
-        panelHits_.push_back(resBtn);
-        innerY += btnH + scalePx(8, dpi);
-      }
-
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
     }
 
-    // Category Navigation Rows Card (显示与画质 / 安全与隐私 / 网络与线路 / [文件传输] / 更多设置)
+    // Category Navigation Rows Card (显示与画质 / 键鼠与触控 / 安全与隐私 / 网络与线路 / [文件传输] / 更多设置)
     {
       int cardStart = cy;
       int cardPadX = scalePx(12, dpi);
@@ -1698,8 +1757,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         int iconId;
       };
       std::vector<NavSpec> navs;
-      navs.reserve(5);
+      navs.reserve(6);
       navs.push_back({L"显示与画质", HitItem::Action::NAV_PAGE, 1, kIconNavDisplay});
+      navs.push_back({L"键鼠与触控", HitItem::Action::NAV_PAGE, 5, kIconNavInput});
       navs.push_back({L"安全与隐私", HitItem::Action::NAV_PAGE, 2, kIconNavSecurity});
       navs.push_back({L"网络与线路", HitItem::Action::NAV_PAGE, 3, kIconNavNetwork});
       if (cfg_.transportMode != "DIRECT_TCP") {
@@ -2249,6 +2309,47 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelCards_[outerCardIdx].rc.bottom = inY;
       cy = inY + scalePx(12, dpi);
     }
+  } else if (activeTab_ == 5) {
+    // --- PAGE 5: 键鼠与触控 ---
+    addSecTitle(L"外设与快捷键");
+    int cardStart = cy;
+    int cardPadX = scalePx(12, dpi);
+    int innerY = cy + scalePx(6, dpi);
+    int rowH = scalePx(50, dpi);
+
+    const wchar_t* intSub = cfg_.interceptSystemKeys
+        ? (isTempSuspended_
+               ? L"已按 Ctrl+Alt 暂停 · 点击画面或再按 Ctrl+Alt 恢复"
+               : (isInterceptActive_
+                      ? L"生效中 · 获焦拦截全部非锁定快捷键，Ctrl+Alt 暂停"
+                      : L"获焦自动拦截全部快捷键，失焦自动放行"))
+        : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机";
+
+    HitItem sw{};
+    sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+    sw.action = HitItem::Action::TOGGLE_INTERCEPT;
+    sw.style = HitItem::Style::SWITCH_ROW;
+    sw.label = L"全键盘按键拦截";
+    sw.subLabel = intSub;
+    sw.selected = cfg_.interceptSystemKeys;
+    panelHits_.push_back(sw);
+    innerY += rowH + scalePx(6, dpi);
+
+    if (isTempSuspended_) {
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+      innerY += scalePx(8, dpi);
+      int btnH = scalePx(34, dpi);
+      HitItem resBtn{};
+      resBtn.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + btnH};
+      resBtn.action = HitItem::Action::RESUME_TEMP_INTERCEPT;
+      resBtn.style = HitItem::Style::ACTION_CHIP;
+      resBtn.label = L"恢复全键盘拦截";
+      panelHits_.push_back(resBtn);
+      innerY += btnH + scalePx(10, dpi);
+    }
+
+    panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+    cy = innerY + scalePx(12, dpi);
   } else {
     // --- PAGE 4: 更多设置 (Synced with Android: 左上角状态监控 + 音频重定向) ---
     int cardStart = cy;
@@ -2392,6 +2493,411 @@ void HudOverlay::reposition() {
   repositionCapsule();
   repositionPanel();
   repositionWaitModal();
+  repositionFloatingOverlay();
+}
+
+void HudOverlay::updateFloatingOverlayHitRects(int w, int h, int dpi) {
+  floatingW_ = w;
+  floatingH_ = h;
+  const int margin = scalePx(12, dpi);
+  const int gap = scalePx(10, dpi);
+  const int desiredBtn = std::clamp(min(scalePx(44, dpi), h / 4), scalePx(28, dpi), scalePx(50, dpi));
+  const int maxRowW = max(24, w - margin * 2 - gap * 2);
+  const int btnSz = min(desiredBtn, max(scalePx(22, dpi), maxRowW / 3));
+  floatingCloseRc_ = {margin, margin, margin + btnSz, margin + btnSz};
+  floatingRestoreRc_ = {max(margin, w - margin - btnSz), margin, max(margin + btnSz, w - margin), margin + btnSz};
+  if (cfg_.sessionProtocol == "DIRECT_STREAM") {
+    floatingMuteRc_ = {
+        floatingRestoreRc_.left - gap - btnSz,
+        margin,
+        floatingRestoreRc_.left - gap,
+        margin + btnSz};
+  } else {
+    floatingMuteRc_ = {};
+  }
+}
+
+int HudOverlay::hitTestFloatingButton(POINT pt) const {
+  if (!floatingControlsVisible_ || floatingDockEdge_ != stream::FloatingDockEdge::NONE) return -1;
+  if (PtInRect(&floatingCloseRc_, pt)) return 0;
+  if (floatingMuteRc_.right > floatingMuteRc_.left && PtInRect(&floatingMuteRc_, pt)) return 1;
+  if (PtInRect(&floatingRestoreRc_, pt)) return 2;
+  return -1;
+}
+
+LRESULT HudOverlay::hitTestFloatingBorder(POINT pt, int w, int h, int dpi) const {
+  if (floatingDockEdge_ != stream::FloatingDockEdge::NONE) return HTCLIENT;
+  const int edge = scalePx(8, dpi);
+  const bool left = pt.x >= 0 && pt.x < edge;
+  const bool right = pt.x >= max(0, w - edge) && pt.x < w;
+  const bool top = pt.y >= 0 && pt.y < edge;
+  const bool bottom = pt.y >= max(0, h - edge) && pt.y < h;
+  if (top && left) return HTTOPLEFT;
+  if (top && right) return HTTOPRIGHT;
+  if (bottom && left) return HTBOTTOMLEFT;
+  if (bottom && right) return HTBOTTOMRIGHT;
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
+  if (top) return HTTOP;
+  if (bottom) return HTBOTTOM;
+  return HTCLIENT;
+}
+
+void HudOverlay::resetFloatingDockState() {
+  stopFloatingDockAnimation();
+  floatingDockEdge_ = stream::FloatingDockEdge::NONE;
+  floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
+  floatingEdgeHandleAlpha_ = 0.0f;
+  floatingVelCount_ = 0;
+}
+
+void HudOverlay::pushFloatingVelSample(int screenX, ULONGLONG nowTick) {
+  if (floatingVelCount_ > 0 && floatingVelSamples_[floatingVelCount_ - 1].tick == nowTick) {
+    floatingVelSamples_[floatingVelCount_ - 1].x = screenX;
+    return;
+  }
+  constexpr int kCap = static_cast<int>(sizeof(floatingVelSamples_) / sizeof(floatingVelSamples_[0]));
+  if (floatingVelCount_ < kCap) {
+    floatingVelSamples_[floatingVelCount_++] = {screenX, nowTick};
+  } else {
+    for (int i = 1; i < kCap; ++i) {
+      floatingVelSamples_[i - 1] = floatingVelSamples_[i];
+    }
+    floatingVelSamples_[kCap - 1] = {screenX, nowTick};
+  }
+}
+
+float HudOverlay::computeFloatingVelocityX(int curScreenX, ULONGLONG nowTick) const {
+  if (floatingVelCount_ <= 0) return 0.0f;
+  int refIdx = 0;
+  for (int i = floatingVelCount_ - 1; i >= 0; --i) {
+    if (nowTick >= floatingVelSamples_[i].tick && (nowTick - floatingVelSamples_[i].tick) <= 120ULL) {
+      refIdx = i;
+    } else if (nowTick - floatingVelSamples_[i].tick > 120ULL) {
+      break;
+    }
+  }
+  const ULONGLONG dtMs = (nowTick > floatingVelSamples_[refIdx].tick)
+      ? (nowTick - floatingVelSamples_[refIdx].tick)
+      : 0ULL;
+  if (dtMs < 8ULL) return 0.0f;
+  return static_cast<float>(curScreenX - floatingVelSamples_[refIdx].x) * 1000.0f / static_cast<float>(dtMs);
+}
+
+void HudOverlay::updateFloatingDragEdgeHint(
+    int curX,
+    int winW,
+    int workX,
+    int workW,
+    const RECT& monRc,
+    int curScreenX,
+    int totalDx,
+    int dpi,
+    bool allowLeftDock,
+    bool allowRightDock) {
+  const int overlapThreshold = static_cast<int>(std::lround(winW * 0.20));
+  const int bezelTol = scalePx(6, dpi);
+  const int minBezelDrag = scalePx(18, dpi);
+  const bool bezelLeft = allowLeftDock && (curScreenX <= monRc.left + bezelTol) && (totalDx <= -minBezelDrag);
+  const bool bezelRight = allowRightDock && (curScreenX >= monRc.right - bezelTol) && (totalDx >= minBezelDrag);
+
+  stream::FloatingDockEdge nextHint = stream::FloatingDockEdge::NONE;
+  float nextAlpha = 0.0f;
+  if (allowLeftDock && (curX <= workX - overlapThreshold || bezelLeft)) {
+    nextHint = stream::FloatingDockEdge::LEFT;
+    nextAlpha = 0.78f;
+  } else if (allowRightDock && ((curX + winW) >= (workX + workW + overlapThreshold) || bezelRight)) {
+    nextHint = stream::FloatingDockEdge::RIGHT;
+    nextAlpha = 0.78f;
+  } else if (floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+    nextHint = floatingDockEdge_;
+    nextAlpha = 0.45f;
+  }
+  if (nextHint != floatingDragDockHint_ || std::abs(nextAlpha - floatingEdgeHandleAlpha_) > 0.01f) {
+    floatingDragDockHint_ = nextHint;
+    floatingEdgeHandleAlpha_ = nextAlpha;
+    repositionFloatingOverlay();
+  }
+}
+
+void HudOverlay::settleFloatingAfterDrag(float velocityX, POINT curScreen, int totalDx) {
+  if (!ownerHwnd_) return;
+  RECT wr{};
+  if (!GetWindowRect(ownerHwnd_, &wr)) return;
+  const int ow = max(1, static_cast<int>(wr.right - wr.left));
+  const int oh = max(1, static_cast<int>(wr.bottom - wr.top));
+  const POINT probe{(wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2};
+  HMONITOR hm = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  if (!GetMonitorInfoW(hm, &mi)) return;
+
+  bool allowLeftDock = true;
+  bool allowRightDock = true;
+  queryMonitorDockAllowance(mi, allowLeftDock, allowRightDock);
+
+  const int dpi = currentDpi();
+  const int workX = mi.rcWork.left;
+  const int workY = mi.rcWork.top;
+  const int workW = max(320, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+  const int workH = max(240, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+  const int peekW = stream::computeFloatingDockPeekWidthPx(dpi);
+  const int margin = scalePx(12, dpi);
+
+  const stream::FloatingDockEdge prevDock = floatingDockEdge_;
+  stream::FloatingDockDecision decision = stream::decideFloatingReleaseTarget(
+      wr.left, wr.top, velocityX, prevDock,
+      ow, oh, workX, workY, workW, workH, peekW, margin, dpi, allowLeftDock, allowRightDock);
+
+  if (prevDock == stream::FloatingDockEdge::NONE && decision.dockEdge == stream::FloatingDockEdge::NONE) {
+    const int bezelTol = scalePx(6, dpi);
+    const int minBezelDrag = scalePx(18, dpi);
+    if (allowLeftDock && curScreen.x <= mi.rcMonitor.left + bezelTol && totalDx <= -minBezelDrag) {
+      decision.dockEdge = stream::FloatingDockEdge::LEFT;
+      decision.targetX = stream::computeFloatingDockedX(stream::FloatingDockEdge::LEFT, ow, workX, workW, peekW);
+    } else if (allowRightDock && curScreen.x >= mi.rcMonitor.right - bezelTol && totalDx >= minBezelDrag) {
+      decision.dockEdge = stream::FloatingDockEdge::RIGHT;
+      decision.targetX = stream::computeFloatingDockedX(stream::FloatingDockEdge::RIGHT, ow, workX, workW, peekW);
+    }
+  }
+
+  floatingDockEdge_ = decision.dockEdge;
+  floatingDragDockHint_ = decision.dockEdge;
+  floatingEdgeHandleAlpha_ = (decision.dockEdge != stream::FloatingDockEdge::NONE) ? 1.0f : 0.0f;
+  if (decision.dockEdge != stream::FloatingDockEdge::NONE) {
+    floatingControlsVisible_ = false;
+    floatingHoverBtn_ = -1;
+    if (floatingOverlayHwnd_) {
+      KillTimer(floatingOverlayHwnd_, kTimerFloatingAutoHide);
+    }
+  }
+  const bool poppingOut = (prevDock != stream::FloatingDockEdge::NONE && decision.dockEdge == stream::FloatingDockEdge::NONE);
+  repositionFloatingOverlay();
+  startFloatingDockAnimation(decision.targetX, decision.targetY, poppingOut);
+}
+
+void HudOverlay::popOutFloatingFromDock() {
+  if (!ownerHwnd_ || floatingDockEdge_ == stream::FloatingDockEdge::NONE) return;
+  RECT wr{};
+  if (!GetWindowRect(ownerHwnd_, &wr)) return;
+  const int ow = max(1, static_cast<int>(wr.right - wr.left));
+  const int oh = max(1, static_cast<int>(wr.bottom - wr.top));
+  HMONITOR hm = MonitorFromWindow(ownerHwnd_, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  if (!GetMonitorInfoW(hm, &mi)) return;
+
+  const int dpi = currentDpi();
+  const int margin = scalePx(12, dpi);
+  const int minY = mi.rcWork.top + margin;
+  const int maxY = max(minY, static_cast<int>(mi.rcWork.bottom) - oh - margin);
+  const int targetY = std::clamp(static_cast<int>(wr.top), minY, maxY);
+  const int targetX = (floatingDockEdge_ == stream::FloatingDockEdge::RIGHT)
+      ? max(static_cast<int>(mi.rcWork.left) + margin, static_cast<int>(mi.rcWork.right) - ow - margin)
+      : (static_cast<int>(mi.rcWork.left) + margin);
+
+  floatingDockEdge_ = stream::FloatingDockEdge::NONE;
+  floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
+  floatingEdgeHandleAlpha_ = 0.0f;
+  repositionFloatingOverlay();
+  startFloatingDockAnimation(targetX, targetY, true);
+}
+
+void HudOverlay::startFloatingDockAnimation(int targetX, int targetY, bool poppingOut) {
+  if (!ownerHwnd_ || !floatingOverlayHwnd_) return;
+  RECT wr{};
+  if (!GetWindowRect(ownerHwnd_, &wr)) return;
+  stopFloatingDockAnimation();
+  if (wr.left == targetX && wr.top == targetY) {
+    repositionFloatingOverlay();
+    return;
+  }
+  floatingDockAnimActive_ = true;
+  floatingAnimStartX_ = wr.left;
+  floatingAnimStartY_ = wr.top;
+  floatingAnimTargetX_ = targetX;
+  floatingAnimTargetY_ = targetY;
+  floatingAnimStartTick_ = GetTickCount64();
+  floatingAnimDurationMs_ = poppingOut ? 250 : 190;
+  floatingAnimSpringPop_ = poppingOut;
+  SetTimer(floatingOverlayHwnd_, kTimerFloatingAnim, 15, nullptr);
+}
+
+void HudOverlay::stopFloatingDockAnimation() {
+  floatingDockAnimActive_ = false;
+  if (floatingOverlayHwnd_) {
+    KillTimer(floatingOverlayHwnd_, kTimerFloatingAnim);
+  }
+}
+
+void HudOverlay::scheduleFloatingControlsAutoHide() {
+  if (floatingOverlayHwnd_) {
+    SetTimer(floatingOverlayHwnd_, kTimerFloatingAutoHide, 3000, nullptr);
+  }
+}
+
+void HudOverlay::hideFloatingControlsNow() {
+  if (floatingOverlayHwnd_) {
+    KillTimer(floatingOverlayHwnd_, kTimerFloatingAutoHide);
+  }
+  const bool changed = floatingControlsVisible_ || (floatingHoverBtn_ != -1);
+  floatingControlsVisible_ = false;
+  floatingHoverBtn_ = -1;
+  if (changed && isFloating_) {
+    repositionFloatingOverlay();
+  }
+}
+
+void HudOverlay::repositionFloatingOverlay() {
+  if (!floatingOverlayHwnd_ || !isFloating_ || panelOpen_ || isWaitModalVisible()) return;
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  updateFloatingOverlayHitRects(cw, ch, currentDpi());
+  renderFloatingOverlay(cx, cy);
+}
+
+void HudOverlay::renderFloatingOverlay(int winX, int winY) {
+  if (!floatingOverlayHwnd_ || floatingW_ <= 0 || floatingH_ <= 0) return;
+  const int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(floatingW_, floatingH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  const float w = static_cast<float>(floatingW_);
+  const float h = static_cast<float>(floatingH_);
+  const float radius = static_cast<float>(scalePx(10, dpi));
+  const D2D1_RECT_F box{0.0f, 0.0f, w, h};
+  const bool showControls = floatingControlsVisible_ && (floatingDockEdge_ == stream::FloatingDockEdge::NONE);
+  // Maintain 1/255 alpha hit surface even when controls are hidden so edge-resize,
+  // drag-to-move, hover reveal, dock-tucking, and double-click resize work uniformly.
+  const D2D1_COLOR_F scrimFill = showControls ? rgba(0, 0, 0, 0.36f) : rgba(0, 0, 0, 0.004f);
+  const D2D1_COLOR_F frameBorder = showControls ? rgba(255, 255, 255, 0.30f) : rgba(255, 255, 255, 0.18f);
+  fillAndStrokeRoundedRect(rt, box, radius, scrimFill, frameBorder, max(1.0f, static_cast<float>(scalePx(1, dpi))));
+
+  if (showControls) {
+    auto drawCircleBtn = [&](const RECT& rc, int idx, bool danger) {
+      if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+      const bool hover = (floatingHoverBtn_ == idx);
+      const D2D1_COLOR_F fill = danger
+          ? (hover ? rgba(239, 68, 68, 0.78f) : rgba(10, 10, 12, 0.50f))
+          : (hover ? rgba(36, 36, 42, 0.84f) : rgba(10, 10, 12, 0.50f));
+      const D2D1_COLOR_F bd = hover ? rgba(255, 255, 255, 0.52f) : rgba(255, 255, 255, 0.24f);
+      D2D1_RECT_F rcf{
+          static_cast<float>(rc.left), static_cast<float>(rc.top),
+          static_cast<float>(rc.right), static_cast<float>(rc.bottom)};
+      fillAndStrokeRoundedRect(rt, rcf, (rcf.bottom - rcf.top) * 0.5f, fill, bd, max(1.0f, static_cast<float>(scalePx(1, dpi))));
+    };
+
+    // 1. Top-left Close / Disconnect button (matches Android FloatingSessionOverlay)
+    drawCircleBtn(floatingCloseRc_, 0, true);
+    {
+      ComPtr<ID2D1SolidColorBrush> br;
+      ComPtr<ID2D1StrokeStyle> roundStyle;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(kTextPrimary, &br)) && br) {
+        if (getD2D().d2dFactory) {
+          D2D1_STROKE_STYLE_PROPERTIES props{};
+          props.startCap = D2D1_CAP_STYLE_ROUND;
+          props.endCap = D2D1_CAP_STYLE_ROUND;
+          getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
+        }
+        const float btnW = static_cast<float>(floatingCloseRc_.right - floatingCloseRc_.left);
+        const float cx = (floatingCloseRc_.left + floatingCloseRc_.right) * 0.5f;
+        const float cy = (floatingCloseRc_.top + floatingCloseRc_.bottom) * 0.5f;
+        const float arm = btnW * 0.22f;
+        const float sw = max(2.0f, btnW * 0.065f);
+        rt->DrawLine({cx - arm, cy - arm}, {cx + arm, cy + arm}, br.Get(), sw, roundStyle.Get());
+        rt->DrawLine({cx + arm, cy - arm}, {cx - arm, cy + arm}, br.Get(), sw, roundStyle.Get());
+      }
+    }
+
+    // 2. Top-right Mute toggle (DirectStream) + Restore window
+    if (floatingMuteRc_.right > floatingMuteRc_.left) {
+      drawCircleBtn(floatingMuteRc_, 1, false);
+      const float mcx = (floatingMuteRc_.left + floatingMuteRc_.right) * 0.5f;
+      const float mcy = (floatingMuteRc_.top + floatingMuteRc_.bottom) * 0.5f;
+      const float msz = static_cast<float>(floatingMuteRc_.right - floatingMuteRc_.left) * 0.54f;
+      drawHeroIcon(rt, cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, mcx, mcy, msz, kTextPrimary);
+    }
+
+    drawCircleBtn(floatingRestoreRc_, 2, false);
+    {
+      ComPtr<ID2D1SolidColorBrush> br;
+      ComPtr<ID2D1StrokeStyle> roundStyle;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(kTextPrimary, &br)) && br) {
+        if (getD2D().d2dFactory) {
+          D2D1_STROKE_STYLE_PROPERTIES props{};
+          props.startCap = D2D1_CAP_STYLE_ROUND;
+          props.endCap = D2D1_CAP_STYLE_ROUND;
+          props.lineJoin = D2D1_LINE_JOIN_ROUND;
+          getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
+        }
+        // Matches Android FloatingSessionOverlay::createFullscreenDrawable()
+        const float rcx = (floatingRestoreRc_.left + floatingRestoreRc_.right) * 0.5f;
+        const float rcy = (floatingRestoreRc_.top + floatingRestoreRc_.bottom) * 0.5f;
+        const float s = static_cast<float>(floatingRestoreRc_.right - floatingRestoreRc_.left) * 0.62f;
+        const float x0 = rcx - s * 0.5f;
+        const float y0 = rcy - s * 0.5f;
+        const float sw = max(1.6f, s * 0.09f);
+        D2D1_ROUNDED_RECT outerRr{
+            {x0 + s * 0.14f, y0 + s * 0.20f, x0 + s * 0.86f, y0 + s * 0.74f},
+            s * 0.08f, s * 0.08f};
+        rt->DrawRoundedRectangle(&outerRr, br.Get(), sw, roundStyle.Get());
+        D2D1_ROUNDED_RECT pipRr{
+            {x0 + s * 0.50f, y0 + s * 0.46f, x0 + s * 0.90f, y0 + s * 0.84f},
+            s * 0.07f, s * 0.07f};
+        rt->FillRoundedRectangle(&pipRr, br.Get());
+        rt->DrawLine({x0 + s * 0.27f, y0 + s * 0.33f}, {x0 + s * 0.45f, y0 + s * 0.50f}, br.Get(), sw, roundStyle.Get());
+        rt->DrawLine({x0 + s * 0.27f, y0 + s * 0.33f}, {x0 + s * 0.40f, y0 + s * 0.33f}, br.Get(), sw, roundStyle.Get());
+        rt->DrawLine({x0 + s * 0.27f, y0 + s * 0.33f}, {x0 + s * 0.27f, y0 + s * 0.46f}, br.Get(), sw, roundStyle.Get());
+      }
+    }
+
+    // 3. Bottom-left Host Label with subtle drop shadow (scaled cleanly for tablet/high-DPI)
+    std::wstring hostName = utf8ToWide(!cfg_.profileName.empty() ? cfg_.profileName : cfg_.host);
+    if (!hostName.empty()) {
+      const int fontPx = std::clamp(min(scalePx(17, dpi), floatingH_ / 8), scalePx(13, dpi), scalePx(20, dpi));
+      auto fmtHost = createTextFormat(static_cast<float>(fontPx), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
+      const float padX = static_cast<float>(scalePx(14, dpi));
+      const float padB = static_cast<float>(scalePx(11, dpi));
+      const float lblH = max(static_cast<float>(scalePx(24, dpi)), static_cast<float>(fontPx) * 1.45f);
+      const float shadowDy = max(1.0f, static_cast<float>(scalePx(1, dpi)));
+      D2D1_RECT_F shadowRc{padX, h - padB - lblH + shadowDy, max(padX + 24.0f, w - padX), h - padB + shadowDy};
+      D2D1_RECT_F textRc{padX, h - padB - lblH, max(padX + 24.0f, w - padX), h - padB};
+      drawTextD2D(rt, hostName, shadowRc, fmtHost.Get(), rgba(0, 0, 0, 0.82f));
+      drawTextD2D(rt, hostName, textRc, fmtHost.Get(), kTextPrimary);
+    }
+  }
+
+  // 4. Exposed edge peek pill handle (when tucked to left/right screen edge or dragging past edge)
+  const stream::FloatingDockEdge activeEdge =
+      (floatingDragDockHint_ != stream::FloatingDockEdge::NONE) ? floatingDragDockHint_ : floatingDockEdge_;
+  const float handleAlpha =
+      (floatingDragDockHint_ != stream::FloatingDockEdge::NONE)
+          ? floatingEdgeHandleAlpha_
+          : ((floatingDockEdge_ != stream::FloatingDockEdge::NONE) ? 1.0f : 0.0f);
+  if (activeEdge != stream::FloatingDockEdge::NONE && handleAlpha > 0.01f) {
+    const float pillW = static_cast<float>(scalePx(20, dpi));
+    const float pillH = static_cast<float>(
+        std::clamp(scalePx(64, dpi), scalePx(34, dpi), max(scalePx(34, dpi), floatingH_ * 2 / 3)));
+    const float pillInset = static_cast<float>(scalePx(5, dpi));
+    const float pillY = (h - pillH) * 0.5f;
+    const float pillX = (activeEdge == stream::FloatingDockEdge::LEFT)
+        ? max(0.0f, w - pillInset - pillW)
+        : min(max(0.0f, w - pillW), pillInset);
+    D2D1_RECT_F pillRc{pillX, pillY, pillX + pillW, pillY + pillH};
+    fillAndStrokeRoundedRect(
+        rt, pillRc, pillW * 0.5f,
+        rgba(16, 16, 20, 0.80f * handleAlpha),
+        rgba(255, 255, 255, 0.36f * handleAlpha),
+        max(1.0f, static_cast<float>(scalePx(1, dpi))));
+    drawSideChevron(
+        rt,
+        (pillRc.left + pillRc.right) * 0.5f,
+        (pillRc.top + pillRc.bottom) * 0.5f,
+        static_cast<float>(scalePx(11, dpi)),
+        activeEdge == stream::FloatingDockEdge::LEFT,
+        rgba(255, 255, 255, 0.95f * handleAlpha));
+  }
+
+  surface.commit(floatingOverlayHwnd_, winX, winY);
 }
 
 void HudOverlay::renderNetHud(int winX, int winY) {
@@ -3011,7 +3517,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SELECT_TAB:
     case HitItem::Action::NAV_PAGE:
       if (activeTab_ != item.arg1) {
-        activeTab_ = std::clamp(item.arg1, 0, 4);
+        activeTab_ = std::clamp(item.arg1, 0, 5);
         panelScrollY_ = 0;
         hoverPanelIdx_ = -1;
         draggingSlider_ = false;
@@ -3048,9 +3554,13 @@ void HudOverlay::handlePanelClick(POINT pt) {
       closePanel();
       if (callbacks_.onToggleFullscreen) callbacks_.onToggleFullscreen();
       return;
-    case HitItem::Action::REQUEST_IDR:
+    case HitItem::Action::TOGGLE_FLOATING:
       closePanel();
-      if (callbacks_.onRequestIdr) callbacks_.onRequestIdr();
+      if (callbacks_.onToggleFloating) callbacks_.onToggleFloating();
+      return;
+    case HitItem::Action::TOGGLE_ORIENTATION:
+      closePanel();
+      if (callbacks_.onToggleOrientation) callbacks_.onToggleOrientation();
       return;
     case HitItem::Action::SYNC_CLIPBOARD:
       closePanel();
@@ -3928,6 +4438,337 @@ LRESULT CALLBACK HudOverlay::waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     default:
       return DefWindowProcW(hwnd, msg, wp, lp);
   }
+}
+
+LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_SETCURSOR:
+      if (self && LOWORD(lp) == HTCLIENT) {
+        if (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        if (self->hitTestFloatingButton(pt) >= 0) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        LRESULT borderHit = self->hitTestFloatingBorder(pt, self->floatingW_, self->floatingH_, self->currentDpi());
+        LPCWSTR curId = IDC_ARROW;
+        switch (borderHit) {
+          case HTTOPLEFT:
+          case HTBOTTOMRIGHT: curId = IDC_SIZENWSE; break;
+          case HTTOPRIGHT:
+          case HTBOTTOMLEFT: curId = IDC_SIZENESW; break;
+          case HTLEFT:
+          case HTRIGHT: curId = IDC_SIZEWE; break;
+          case HTTOP:
+          case HTBOTTOM: curId = IDC_SIZENS; break;
+          default: break;
+        }
+        SetCursor(LoadCursorW(nullptr, curId));
+        return TRUE;
+      }
+      break;
+    case WM_MOUSEMOVE:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (self->resizingFloating_ && self->ownerHwnd_) {
+          POINT curScreen{};
+          GetCursorPos(&curScreen);
+          const int dx = curScreen.x - self->floatingDragStartScreen_.x;
+          const int dy = curScreen.y - self->floatingDragStartScreen_.y;
+          RECT rc = self->floatingResizeStartOwnerRc_;
+          const int startW = std::max<int>(1, static_cast<int>(rc.right - rc.left));
+          const int startH = std::max<int>(1, static_cast<int>(rc.bottom - rc.top));
+          const LRESULT ht = self->floatingResizeHit_;
+          if (ht == HTLEFT || ht == HTTOPLEFT || ht == HTBOTTOMLEFT) rc.left += dx;
+          if (ht == HTRIGHT || ht == HTTOPRIGHT || ht == HTBOTTOMRIGHT) rc.right += dx;
+          if (ht == HTTOP || ht == HTTOPLEFT || ht == HTTOPRIGHT) rc.top += dy;
+          if (ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT) rc.bottom += dy;
+
+          HMONITOR hm = MonitorFromRect(&self->floatingResizeStartOwnerRc_, MONITOR_DEFAULTTONEAREST);
+          MONITORINFO mi{sizeof(mi)};
+          int maxWorkW = 0;
+          int maxWorkH = 0;
+          if (GetMonitorInfoW(hm, &mi)) {
+            maxWorkW = mi.rcWork.right - mi.rcWork.left;
+            maxWorkH = mi.rcWork.bottom - mi.rcWork.top;
+          }
+          const int dpi = self->currentDpi();
+          const int aspectW = (self->actualW_ > 0) ? self->actualW_ : ((self->cfg_.width > 0) ? self->cfg_.width : 1920);
+          const int aspectH = (self->actualH_ > 0) ? self->actualH_ : ((self->cfg_.height > 0) ? self->cfg_.height : 1080);
+          stream::adjustWindowRectForAspectRatio(
+              static_cast<int>(ht - 9),
+              rc.left, rc.top, rc.right, rc.bottom,
+              aspectW, aspectH,
+              0, 0,
+              startW, startH,
+              self->floatingResizeCornerDrives_,
+              maxWorkW, maxWorkH,
+              self->scalePx(160, dpi),
+              self->scalePx(100, dpi));
+          SetWindowPos(
+              self->ownerHwnd_,
+              HWND_TOPMOST,
+              rc.left,
+              rc.top,
+              std::max<int>(1, static_cast<int>(rc.right - rc.left)),
+              std::max<int>(1, static_cast<int>(rc.bottom - rc.top)),
+              SWP_NOACTIVATE);
+          return 0;
+        }
+        if (self->draggingFloating_ && self->ownerHwnd_) {
+          POINT curScreen{};
+          GetCursorPos(&curScreen);
+          self->pushFloatingVelSample(curScreen.x, GetTickCount64());
+          const int dx = curScreen.x - self->floatingDragStartScreen_.x;
+          const int dy = curScreen.y - self->floatingDragStartScreen_.y;
+          const int dpi = self->currentDpi();
+          const int thresh = self->scalePx(4, dpi);
+          if (!self->floatingMoved_ && (dx * dx + dy * dy) > (thresh * thresh)) {
+            self->floatingMoved_ = true;
+            self->stopFloatingDockAnimation();
+            if (self->floatingControlsVisible_) {
+              self->floatingControlsVisible_ = false;
+              self->floatingHoverBtn_ = -1;
+              self->repositionFloatingOverlay();
+            }
+          }
+          if (self->floatingMoved_) {
+            RECT ownerWr{};
+            GetWindowRect(self->ownerHwnd_, &ownerWr);
+            const int ow = std::max<int>(1, static_cast<int>(ownerWr.right - ownerWr.left));
+            const int oh = std::max<int>(1, static_cast<int>(ownerWr.bottom - ownerWr.top));
+            const int rawX = self->floatingDragStartOwnerX_ + dx;
+            const int rawY = self->floatingDragStartOwnerY_ + dy;
+            POINT probe{rawX + ow / 2, rawY + oh / 2};
+            HMONITOR hm = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(mi)};
+            int clampX = rawX;
+            int clampY = rawY;
+            bool allowLeftDock = true;
+            bool allowRightDock = true;
+            if (GetMonitorInfoW(hm, &mi)) {
+              queryMonitorDockAllowance(mi, allowLeftDock, allowRightDock);
+              const int workX = mi.rcWork.left;
+              const int workY = mi.rcWork.top;
+              const int workW = std::max<int>(320, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+              const int workH = std::max<int>(240, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+              const int peekW = stream::computeFloatingDockPeekWidthPx(dpi);
+              const int margin = self->scalePx(12, dpi);
+              stream::clampFloatingDragPosition(
+                  rawX, rawY, ow, oh,
+                  workX, workY, workW, workH,
+                  margin, peekW, allowLeftDock, allowRightDock,
+                  clampX, clampY);
+              self->updateFloatingDragEdgeHint(
+                  clampX, ow, workX, workW, mi.rcMonitor,
+                  curScreen.x, dx, dpi, allowLeftDock, allowRightDock);
+            }
+            SetWindowPos(self->ownerHwnd_, HWND_TOPMOST, clampX, clampY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+          }
+          return 0;
+        }
+        if (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+          if (self->floatingControlsVisible_) {
+            self->hideFloatingControlsNow();
+          }
+          return 0;
+        }
+        const bool wasVisible = self->floatingControlsVisible_;
+        self->floatingControlsVisible_ = true;
+        self->scheduleFloatingControlsAutoHide();
+        const int hit = self->hitTestFloatingButton(pt);
+        if (!wasVisible || hit != self->floatingHoverBtn_) {
+          self->floatingHoverBtn_ = hit;
+          self->repositionFloatingOverlay();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && !self->draggingFloating_ && !self->resizingFloating_) {
+        self->hideFloatingControlsNow();
+      }
+      return 0;
+    case WM_TIMER:
+      if (self && wp == kTimerFloatingAnim) {
+        if (!self->floatingDockAnimActive_ || !self->ownerHwnd_) {
+          self->stopFloatingDockAnimation();
+          return 0;
+        }
+        const ULONGLONG now = GetTickCount64();
+        const double dur = static_cast<double>(max(1, self->floatingAnimDurationMs_));
+        const double rawT = static_cast<double>(now - self->floatingAnimStartTick_) / dur;
+        const double t = std::clamp(rawT, 0.0, 1.0);
+        double ease = t;
+        if (self->floatingAnimSpringPop_) {
+          const double u = t - 1.0;
+          constexpr double kTension = 0.85;
+          ease = u * u * ((kTension + 1.0) * u + kTension) + 1.0;
+        } else {
+          const double inv = 1.0 - t;
+          ease = 1.0 - inv * inv * inv;
+        }
+        const int curX = self->floatingAnimStartX_ + static_cast<int>(std::lround((self->floatingAnimTargetX_ - self->floatingAnimStartX_) * ease));
+        const int curY = self->floatingAnimStartY_ + static_cast<int>(std::lround((self->floatingAnimTargetY_ - self->floatingAnimStartY_) * t));
+        SetWindowPos(self->ownerHwnd_, HWND_TOPMOST, curX, curY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        if (t >= 1.0) {
+          self->stopFloatingDockAnimation();
+          self->repositionFloatingOverlay();
+        }
+        return 0;
+      }
+      if (self && wp == kTimerFloatingAutoHide && !self->draggingFloating_ && !self->resizingFloating_) {
+        self->hideFloatingControlsNow();
+        return 0;
+      }
+      break;
+    case WM_LBUTTONDOWN:
+      if (self && self->ownerHwnd_) {
+        self->stopFloatingDockAnimation();
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (self->floatingDockEdge_ == stream::FloatingDockEdge::NONE) {
+          const int btn = self->hitTestFloatingButton(pt);
+          if (btn == 0) {
+            if (self->callbacks_.onDisconnect) self->callbacks_.onDisconnect();
+            return 0;
+          }
+          if (btn == 1) {
+            if (self->cfg_.sessionProtocol == "DIRECT_STREAM") {
+              self->cfg_.redirectAudio = !self->cfg_.redirectAudio;
+              self->applyStreamSettingsRefresh();
+              self->scheduleFloatingControlsAutoHide();
+              self->repositionFloatingOverlay();
+            }
+            return 0;
+          }
+          if (btn == 2) {
+            self->hideFloatingControlsNow();
+            if (self->callbacks_.onToggleFloating) self->callbacks_.onToggleFloating();
+            return 0;
+          }
+          const LRESULT borderHit = self->hitTestFloatingBorder(pt, self->floatingW_, self->floatingH_, self->currentDpi());
+          if (borderHit != HTCLIENT) {
+            GetWindowRect(self->ownerHwnd_, &self->floatingResizeStartOwnerRc_);
+            GetCursorPos(&self->floatingDragStartScreen_);
+            self->resizingFloating_ = true;
+            self->floatingResizeHit_ = borderHit;
+            self->floatingResizeCornerDrives_ = -1;
+            self->hideFloatingControlsNow();
+            SetCapture(hwnd);
+            return 0;
+          }
+        }
+        RECT wr{};
+        GetWindowRect(self->ownerHwnd_, &wr);
+        self->draggingFloating_ = true;
+        self->floatingMoved_ = false;
+        GetCursorPos(&self->floatingDragStartScreen_);
+        self->floatingVelCount_ = 0;
+        self->pushFloatingVelSample(self->floatingDragStartScreen_.x, GetTickCount64());
+        self->floatingDragStartOwnerX_ = wr.left;
+        self->floatingDragStartOwnerY_ = wr.top;
+        SetCapture(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->resizingFloating_) {
+        self->resizingFloating_ = false;
+        self->floatingResizeHit_ = HTCLIENT;
+        self->floatingResizeCornerDrives_ = -1;
+        ReleaseCapture();
+        return 0;
+      }
+      if (self && self->draggingFloating_) {
+        const bool didDrag = self->floatingMoved_;
+        POINT curScreen{};
+        GetCursorPos(&curScreen);
+        const int totalDx = curScreen.x - self->floatingDragStartScreen_.x;
+        const float vx = didDrag ? self->computeFloatingVelocityX(curScreen.x, GetTickCount64()) : 0.0f;
+        self->draggingFloating_ = false;
+        self->floatingMoved_ = false;
+        ReleaseCapture();
+        if (didDrag) {
+          self->settleFloatingAfterDrag(vx, curScreen, totalDx);
+        } else if (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+          self->popOutFloatingFromDock();
+        } else {
+          self->floatingControlsVisible_ = !self->floatingControlsVisible_;
+          if (self->floatingControlsVisible_) {
+            self->scheduleFloatingControlsAutoHide();
+          } else {
+            KillTimer(hwnd, kTimerFloatingAutoHide);
+          }
+          self->repositionFloatingOverlay();
+        }
+      }
+      return 0;
+    case WM_LBUTTONDBLCLK:
+      if (self) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        const bool onDock = (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE);
+        if ((onDock || (self->hitTestFloatingButton(pt) < 0 &&
+                        self->hitTestFloatingBorder(pt, self->floatingW_, self->floatingH_, self->currentDpi()) == HTCLIENT)) &&
+            self->callbacks_.onToggleFloatingSize) {
+          self->resetFloatingDockState();
+          self->hideFloatingControlsNow();
+          self->callbacks_.onToggleFloatingSize();
+        }
+      }
+      return 0;
+    case WM_CAPTURECHANGED:
+      if (self) {
+        self->draggingFloating_ = false;
+        self->resizingFloating_ = false;
+        self->floatingResizeHit_ = HTCLIENT;
+        self->floatingResizeCornerDrives_ = -1;
+        self->floatingMoved_ = false;
+      }
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool pointingRight, D2D1_COLOR_F color) {
+  if (!rt) return;
+  ComPtr<ID2D1SolidColorBrush> br;
+  if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
+  ComPtr<ID2D1StrokeStyle> roundStyle;
+  if (getD2D().d2dFactory) {
+    D2D1_STROKE_STYLE_PROPERTIES props{};
+    props.startCap = D2D1_CAP_STYLE_ROUND;
+    props.endCap = D2D1_CAP_STYLE_ROUND;
+    props.lineJoin = D2D1_LINE_JOIN_ROUND;
+    getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
+  }
+  const float stroke = max(1.8f, size * 0.22f);
+  const float dx = size * 0.26f;
+  const float dy = size * 0.44f;
+  const float dir = pointingRight ? 1.0f : -1.0f;
+  rt->DrawLine({cx - dir * dx, cy - dy}, {cx + dir * dx, cy}, br.Get(), stroke, roundStyle.Get());
+  rt->DrawLine({cx + dir * dx, cy}, {cx - dir * dx, cy + dy}, br.Get(), stroke, roundStyle.Get());
+}
+
+void queryMonitorDockAllowance(const MONITORINFO& mi, bool& allowLeft, bool& allowRight) {
+  const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+  allowLeft = (MonitorFromPoint(POINT{mi.rcMonitor.left - 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
+  allowRight = (MonitorFromPoint(POINT{mi.rcMonitor.right + 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
 }
 
 }  // namespace ldq_viewer
