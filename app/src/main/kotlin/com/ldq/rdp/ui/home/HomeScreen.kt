@@ -120,6 +120,7 @@ import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.ThumbnailStatusPill
 import com.ldq.rdp.ui.components.WindowsOsBadge
 import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.session.FileTransferScreen
 import com.ldq.rdp.ui.session.RemoteSessionActivity
@@ -2277,10 +2278,12 @@ private fun DeviceDetailDialog(
           }
 
           val tileSpecs = remember { buildDeviceDetailTileSpecs() }
+          val tileScrollState = rememberScrollState()
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .horizontalScroll(rememberScrollState()),
+              .mouseHorizontalScroll(tileScrollState)
+              .horizontalScroll(tileScrollState),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             tileSpecs.forEach { spec ->

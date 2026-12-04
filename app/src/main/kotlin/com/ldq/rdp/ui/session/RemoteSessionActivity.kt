@@ -209,6 +209,7 @@ import com.ldq.rdp.ui.components.PanelQuickTile
 import com.ldq.rdp.ui.components.PanelQuickTileRow
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.AccentOnWhite
@@ -5553,10 +5554,12 @@ private fun SoftKeyboardAccessoryBar(
           .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        val accessoryScrollState = rememberScrollState()
         Row(
           modifier = Modifier
             .weight(1f)
-            .horizontalScroll(rememberScrollState()),
+            .mouseHorizontalScroll(accessoryScrollState)
+            .horizontalScroll(accessoryScrollState),
           horizontalArrangement = Arrangement.spacedBy(5.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {

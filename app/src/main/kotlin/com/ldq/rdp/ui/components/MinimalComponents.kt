@@ -1,12 +1,16 @@
 package com.ldq.rdp.ui.components
 
 import android.os.Build
+import android.view.View
+import android.view.ViewConfiguration
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,8 +74,17 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.PlatformTextStyle
@@ -80,10 +94,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.sign
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import com.ldq.rdp.R
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -676,6 +701,229 @@ fun MinimalVectorIcon(
   }
 }
 
+internal enum class MouseDragStartDecision {
+  PENDING,
+  START,
+  IGNORE_VERTICAL,
+}
+
+/** Converts vertical mouse wheel scroll delta into horizontal scroll delta when vertical wheel input dominates. */
+internal fun resolveMouseWheelHorizontalScrollDeltaPx(
+  scrollDeltaX: Float,
+  scrollDeltaY: Float,
+  verticalStepPx: Float,
+): Float {
+  if (verticalStepPx <= 0f) return 0f
+  if (abs(scrollDeltaY) <= abs(scrollDeltaX) || scrollDeltaY == 0f) return 0f
+  return scrollDeltaY * verticalStepPx
+}
+
+/** Decides whether a physical mouse movement exceeds touch slop horizontally or turns vertical. */
+internal fun resolveMouseHorizontalDragStart(
+  totalDx: Float,
+  totalDy: Float,
+  touchSlop: Float,
+): MouseDragStartDecision {
+  val slop = touchSlop.coerceAtLeast(0f)
+  val absX = abs(totalDx)
+  val absY = abs(totalDy)
+  if (absY > slop && absY > absX) {
+    return MouseDragStartDecision.IGNORE_VERTICAL
+  }
+  if (absX > slop && absX >= absY) {
+    return MouseDragStartDecision.START
+  }
+  return MouseDragStartDecision.PENDING
+}
+
+/** Subtracts the initial touch slop distance when entering mouse drag so content does not jump forward. */
+internal fun consumeInitialMouseDragSlopDelta(
+  totalDx: Float,
+  touchSlop: Float,
+): Float {
+  val slop = touchSlop.coerceAtLeast(0f)
+  if (abs(totalDx) <= slop) return 0f
+  return totalDx - sign(totalDx) * slop
+}
+
+private fun resolveMouseWheelStepPx(
+  view: View,
+  density: Density,
+): Float {
+  val configured = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    ViewConfiguration.get(view.context).scaledVerticalScrollFactor
+  } else {
+    0f
+  }
+  return if (configured > 0f) configured else with(density) { 64.dp.toPx() }
+}
+
+private suspend fun drainAndApplyMouseWheelHorizontalScroll(
+  scrollState: ScrollState,
+  wheelChannel: Channel<Float>,
+) {
+  while (true) {
+    var pendingDelta = wheelChannel.receive()
+    try {
+      scrollState.scroll(MutatePriority.Default) {
+        var lastFrameNanos = 0L
+        while (abs(pendingDelta) > 0.5f) {
+          while (true) {
+            val queued = wheelChannel.tryReceive().getOrNull() ?: break
+            pendingDelta += queued
+          }
+          val minRemaining = -scrollState.value.toFloat()
+          val maxRemaining = (scrollState.maxValue - scrollState.value).toFloat()
+          pendingDelta = pendingDelta.coerceIn(minRemaining, maxRemaining)
+          if (abs(pendingDelta) <= 0.5f) break
+
+          val frameFraction = withFrameNanos { frameNanos ->
+            if (lastFrameNanos == 0L) {
+              lastFrameNanos = frameNanos
+              0.35f
+            } else {
+              val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                .coerceIn(0.004f, 0.05f)
+              lastFrameNanos = frameNanos
+              (1f - exp(-20f * dtSeconds)).coerceIn(0.15f, 1f)
+            }
+          }
+          val step = if (abs(pendingDelta) <= 2f) pendingDelta else pendingDelta * frameFraction
+          val consumed = scrollBy(step)
+          pendingDelta -= step
+          if (consumed == 0f) break
+        }
+      }
+    } catch (_: CancellationException) {
+      currentCoroutineContext().ensureActive()
+    }
+  }
+}
+
+/** Enables physical mouse wheel scrolling and primary-button dragging for horizontally scrollable bars. */
+@Composable
+fun Modifier.mouseHorizontalScroll(
+  scrollState: ScrollState,
+): Modifier {
+  val view = LocalView.current
+  val density = LocalDensity.current
+  val stepPx = remember(view, density) { resolveMouseWheelStepPx(view, density) }
+
+  return this.pointerInput(scrollState, stepPx) {
+    val wheelChannel = Channel<Float>(Channel.UNLIMITED)
+    coroutineScope {
+      var wheelJob: Job? = null
+      fun ensureWheelJobRunning() {
+        if (wheelJob?.isActive == true) return
+        wheelJob = launch {
+          drainAndApplyMouseWheelHorizontalScroll(scrollState, wheelChannel)
+        }
+      }
+
+      // Inspect Initial pass so overflowing horizontal bars intercept mouse wheel/drag before parent
+      // vertical scrolling or child click handlers consume/trigger on the same pointer stream.
+      awaitPointerEventScope {
+        var activePointerId: PointerId? = null
+        var startX = 0f
+        var startY = 0f
+        var lastX = 0f
+        var dragging = false
+        var ignoredVertical = false
+
+        while (true) {
+          val event = awaitPointerEvent(PointerEventPass.Initial)
+          if (event.type == PointerEventType.Scroll) {
+            if (scrollState.maxValue > 0 && event.changes.none { it.isConsumed }) {
+              var sumX = 0f
+              var sumY = 0f
+              event.changes.forEach { change ->
+                sumX += change.scrollDelta.x
+                sumY += change.scrollDelta.y
+              }
+              val deltaPx = resolveMouseWheelHorizontalScrollDeltaPx(
+                scrollDeltaX = sumX,
+                scrollDeltaY = sumY,
+                verticalStepPx = stepPx,
+              )
+              if (deltaPx != 0f) {
+                ensureWheelJobRunning()
+                wheelChannel.trySend(deltaPx)
+                event.changes.forEach { it.consume() }
+              }
+            }
+            continue
+          }
+
+          if (event.type == PointerEventType.Enter || event.type == PointerEventType.Exit) {
+            continue
+          }
+
+          val currentId = activePointerId
+          if (currentId == null) {
+            val candidate = event.changes.firstOrNull {
+              it.type == PointerType.Mouse && !it.isConsumed && it.changedToDown()
+            }
+            if (candidate != null && scrollState.maxValue > 0 && event.buttons.isPrimaryPressed) {
+              activePointerId = candidate.id
+              startX = candidate.position.x
+              startY = candidate.position.y
+              lastX = startX
+              dragging = false
+              ignoredVertical = false
+            }
+            continue
+          }
+
+          val tracked = event.changes.firstOrNull { it.id == currentId }
+          if (tracked == null || !tracked.pressed || tracked.changedToUpIgnoreConsumed()) {
+            if (dragging && tracked != null) {
+              tracked.consume()
+            }
+            activePointerId = null
+            dragging = false
+            ignoredVertical = false
+            continue
+          }
+
+          if (ignoredVertical) continue
+
+          if (dragging) {
+            val deltaX = tracked.position.x - lastX
+            lastX = tracked.position.x
+            if (deltaX != 0f) {
+              scrollState.dispatchRawDelta(-deltaX)
+            }
+            tracked.consume()
+          } else {
+            val totalDx = tracked.position.x - startX
+            val totalDy = tracked.position.y - startY
+            val slop = viewConfiguration.touchSlop
+            when (resolveMouseHorizontalDragStart(totalDx, totalDy, slop)) {
+              MouseDragStartDecision.START -> {
+                wheelJob?.cancel()
+                while (wheelChannel.tryReceive().isSuccess) {
+                  // Discard pending wheel momentum once a manual mouse drag takes over.
+                }
+                dragging = true
+                val initialDrag = consumeInitialMouseDragSlopDelta(totalDx, slop)
+                if (initialDrag != 0f) {
+                  scrollState.dispatchRawDelta(-initialDrag)
+                }
+                lastX = tracked.position.x
+                tracked.consume()
+              }
+              MouseDragStartDecision.IGNORE_VERTICAL -> {
+                ignoredVertical = true
+              }
+              MouseDragStartDecision.PENDING -> Unit
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 internal fun computePanelQuickTileWidthDp(
   availableWidthDp: Float,
   tileCount: Int,
@@ -702,10 +950,12 @@ fun PanelQuickTileRow(
       spacingDp = spacing.value,
       minTileWidthDp = minTileWidth.value,
     ).dp
+    val horizontalScrollState = rememberScrollState()
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .horizontalScroll(rememberScrollState()),
+        .mouseHorizontalScroll(horizontalScrollState)
+        .horizontalScroll(horizontalScrollState),
       horizontalArrangement = Arrangement.spacedBy(spacing),
     ) {
       content(Modifier.width(tileWidth))
