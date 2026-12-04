@@ -31,23 +31,143 @@ inline D2D1_COLOR_F rgba(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
                       a);
 }
 
-// Exact Android Material/Compose palette (ui/theme/Color.kt & RemoteSessionActivity.kt)
-const D2D1_COLOR_F kAppBackground    = rgba(10, 10, 12, 1.0f);     // #FF0A0A0C
-const D2D1_COLOR_F kSurfaceElevated  = rgba(27, 27, 32, 1.0f);     // #FF1B1B20
-const D2D1_COLOR_F kSurfaceSubtle    = rgba(23, 23, 27, 1.0f);     // #FF17171B
-const D2D1_COLOR_F kHairlineBorder   = rgba(39, 39, 46, 1.0f);     // #FF27272E
-const D2D1_COLOR_F kBorderStrong     = rgba(58, 58, 68, 1.0f);     // #FF3A3A44
-const D2D1_COLOR_F kTextPrimary      = rgba(244, 244, 245, 1.0f);  // #FFF4F4F5
-const D2D1_COLOR_F kTextSecondary    = rgba(161, 161, 170, 1.0f);  // #FFA1A1AA
-const D2D1_COLOR_F kTextMuted        = rgba(113, 113, 122, 1.0f);  // #FF71717A
-const D2D1_COLOR_F kAccentWhite      = rgba(250, 250, 250, 1.0f);  // #FFFAFAFA
-const D2D1_COLOR_F kAccentOnWhite    = rgba(9, 9, 11, 1.0f);       // #FF09090B
-const D2D1_COLOR_F kStatusSuccess    = rgba(52, 199, 89, 1.0f);    // #FF34C759
-const D2D1_COLOR_F kStatusWarning    = rgba(245, 158, 11, 1.0f);   // #FFF59E0B
-const D2D1_COLOR_F kStatusDanger     = rgba(239, 68, 68, 1.0f);    // #FFEF4444
+struct HudThemeColors {
+  D2D1_COLOR_F appBackground;
+  D2D1_COLOR_F surfaceElevated;
+  D2D1_COLOR_F surfaceSubtle;
+  D2D1_COLOR_F hairlineBorder;
+  D2D1_COLOR_F borderStrong;
+  D2D1_COLOR_F textPrimary;
+  D2D1_COLOR_F textSecondary;
+  D2D1_COLOR_F textMuted;
+  D2D1_COLOR_F accentPrimary;
+  D2D1_COLOR_F accentPrimaryHover;
+  D2D1_COLOR_F accentOnPrimary;
+  D2D1_COLOR_F statusSuccess;
+  D2D1_COLOR_F statusWarning;
+  D2D1_COLOR_F statusDanger;
+  D2D1_COLOR_F panelSurface;
+  D2D1_COLOR_F panelBorder;
+  D2D1_COLOR_F rowHoverBg;
+  D2D1_COLOR_F segHoverBg;
+  D2D1_COLOR_F tabHoverBg;
+  D2D1_COLOR_F chipHoverBg;
+  D2D1_COLOR_F routeHoverBg;
+  D2D1_COLOR_F routeActiveBg;
+  D2D1_COLOR_F routeActiveBorder;
+  D2D1_COLOR_F warnCardBg;
+  D2D1_COLOR_F warnCardBorder;
+  D2D1_COLOR_F dangerCardBg;
+  D2D1_COLOR_F dangerCardBorder;
+  D2D1_COLOR_F dangerBtnBg;
+  D2D1_COLOR_F dangerBtnHoverBg;
+  D2D1_COLOR_F waitConnectingBadgeBg;
+  D2D1_COLOR_F waitConnectingBadgeBd;
+  D2D1_COLOR_F waitCancelHoverBg;
+  D2D1_COLOR_F selectedTileHoverBg;
+};
 
-const D2D1_COLOR_F kPanelSurface       = rgba(17, 17, 22, 0.96f);  // #F5111116
-const D2D1_COLOR_F kPanelBorder        = rgba(58, 58, 68, 0.72f);
+inline const HudThemeColors& darkHudTheme() {
+  static const HudThemeColors kDark{
+      rgba(10, 10, 12, 1.0f),       // appBackground (#0A0A0C)
+      rgba(27, 27, 32, 1.0f),       // surfaceElevated (#1B1B20)
+      rgba(23, 23, 27, 1.0f),       // surfaceSubtle (#17171B)
+      rgba(39, 39, 46, 1.0f),       // hairlineBorder (#27272E)
+      rgba(58, 58, 68, 1.0f),       // borderStrong (#3A3A44)
+      rgba(244, 244, 245, 1.0f),    // textPrimary (#F4F4F5)
+      rgba(161, 161, 170, 1.0f),    // textSecondary (#A1A1AA)
+      rgba(113, 113, 122, 1.0f),    // textMuted (#71717A)
+      rgba(250, 250, 250, 1.0f),    // accentPrimary (#FAFAFA)
+      rgba(255, 255, 255, 1.0f),    // accentPrimaryHover (#FFFFFF)
+      rgba(9, 9, 11, 1.0f),         // accentOnPrimary (#09090B)
+      rgba(52, 199, 89, 1.0f),      // statusSuccess (#34C759)
+      rgba(245, 158, 11, 1.0f),     // statusWarning (#F59E0B)
+      rgba(239, 68, 68, 1.0f),      // statusDanger (#EF4444)
+      rgba(17, 17, 22, 0.96f),      // panelSurface (#F5111116)
+      rgba(58, 58, 68, 0.72f),      // panelBorder
+      rgba(39, 39, 46, 0.35f),      // rowHoverBg
+      rgba(39, 39, 46, 0.50f),      // segHoverBg
+      rgba(27, 27, 32, 0.40f),      // tabHoverBg
+      rgba(38, 38, 46, 1.0f),       // chipHoverBg
+      rgba(36, 36, 44, 1.0f),       // routeHoverBg
+      rgba(52, 199, 89, 0.14f),     // routeActiveBg
+      rgba(52, 199, 89, 0.58f),     // routeActiveBorder
+      rgba(245, 158, 11, 0.14f),    // warnCardBg
+      rgba(245, 158, 11, 0.55f),    // warnCardBorder
+      rgba(239, 68, 68, 0.14f),     // dangerCardBg
+      rgba(239, 68, 68, 0.55f),     // dangerCardBorder
+      rgba(239, 68, 68, 0.10f),     // dangerBtnBg
+      rgba(239, 68, 68, 0.22f),     // dangerBtnHoverBg
+      rgba(250, 250, 250, 0.10f),   // waitConnectingBadgeBg
+      rgba(250, 250, 250, 0.30f),   // waitConnectingBadgeBd
+      rgba(255, 255, 255, 0.08f),   // waitCancelHoverBg
+      rgba(250, 250, 250, 0.92f),   // selectedTileHoverBg
+  };
+  return kDark;
+}
+
+inline const HudThemeColors& lightHudTheme() {
+  static const HudThemeColors kLight{
+      rgba(244, 245, 247, 1.0f),    // appBackground (#F4F5F7)
+      rgba(241, 243, 246, 1.0f),    // surfaceElevated (#F1F3F6)
+      rgba(248, 249, 251, 1.0f),    // surfaceSubtle (#F8F9FB)
+      rgba(226, 229, 235, 1.0f),    // hairlineBorder (#E2E5EB)
+      rgba(203, 208, 216, 1.0f),    // borderStrong (#CBD0D8)
+      rgba(17, 24, 39, 1.0f),       // textPrimary (#111827)
+      rgba(75, 85, 99, 1.0f),       // textSecondary (#4B5563)
+      rgba(107, 114, 128, 1.0f),    // textMuted (#6B7280)
+      rgba(24, 24, 27, 1.0f),       // accentPrimary (#18181B)
+      rgba(39, 39, 42, 1.0f),       // accentPrimaryHover (#27272A)
+      rgba(255, 255, 255, 1.0f),    // accentOnPrimary (#FFFFFF)
+      rgba(22, 163, 74, 1.0f),      // statusSuccess (#16A34A)
+      rgba(217, 119, 6, 1.0f),      // statusWarning (#D97706)
+      rgba(220, 38, 38, 1.0f),      // statusDanger (#DC2626)
+      rgba(255, 255, 255, 0.97f),   // panelSurface (#F7FFFFFF)
+      rgba(203, 208, 216, 0.92f),   // panelBorder
+      rgba(15, 23, 42, 0.05f),      // rowHoverBg
+      rgba(15, 23, 42, 0.07f),      // segHoverBg
+      rgba(15, 23, 42, 0.05f),      // tabHoverBg
+      rgba(229, 231, 235, 1.0f),    // chipHoverBg
+      rgba(235, 238, 243, 1.0f),    // routeHoverBg
+      rgba(22, 163, 74, 0.10f),     // routeActiveBg
+      rgba(22, 163, 74, 0.45f),     // routeActiveBorder
+      rgba(217, 119, 6, 0.10f),     // warnCardBg
+      rgba(217, 119, 6, 0.42f),     // warnCardBorder
+      rgba(220, 38, 38, 0.08f),     // dangerCardBg
+      rgba(220, 38, 38, 0.42f),     // dangerCardBorder
+      rgba(220, 38, 38, 0.08f),     // dangerBtnBg
+      rgba(220, 38, 38, 0.16f),     // dangerBtnHoverBg
+      rgba(24, 24, 27, 0.07f),      // waitConnectingBadgeBg
+      rgba(24, 24, 27, 0.22f),      // waitConnectingBadgeBd
+      rgba(229, 231, 235, 1.0f),    // waitCancelHoverBg
+      rgba(39, 39, 42, 0.92f),      // selectedTileHoverBg
+  };
+  return kLight;
+}
+
+inline const HudThemeColors& activeHudTheme(bool lightTheme) {
+  return lightTheme ? lightHudTheme() : darkHudTheme();
+}
+
+void applyDialogDwmTheme(HWND hwnd, bool lightTheme) {
+  if (!hwnd) return;
+  HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
+  if (!dwm) return;
+  using DwmSetWindowAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  auto fn = reinterpret_cast<DwmSetWindowAttrFn>(::GetProcAddress(dwm, "DwmSetWindowAttribute"));
+  if (fn) {
+    BOOL dark = lightTheme ? FALSE : TRUE;
+    fn(hwnd, 20, &dark, sizeof(dark));
+    fn(hwnd, 19, &dark, sizeof(dark));
+  }
+  ::FreeLibrary(dwm);
+}
+
+// Fixed high-contrast constants for video-stream HUD overlays (capsule, PiP frame, top-left stats).
+const D2D1_COLOR_F kOverlayTextPrimary = rgba(244, 244, 245, 1.0f);  // #FFF4F4F5
+const D2D1_COLOR_F kOverlaySuccess     = rgba(52, 199, 89, 1.0f);    // #FF34C759
+const D2D1_COLOR_F kOverlayWarning     = rgba(245, 158, 11, 1.0f);   // #FFF59E0B
+const D2D1_COLOR_F kOverlayDanger      = rgba(239, 68, 68, 1.0f);    // #FFEF4444
 const D2D1_COLOR_F kCapsuleFill        = rgba(19, 19, 22, 0.80f);
 const D2D1_COLOR_F kCapsuleFillHover   = rgba(27, 27, 32, 0.94f);
 const D2D1_COLOR_F kCapsuleBorder      = rgba(255, 255, 255, 0.30f);
@@ -1126,6 +1246,18 @@ void HudOverlay::setOwnerVisible(bool visible) {
   syncVisibility();
 }
 
+void HudOverlay::setLightTheme(bool light) {
+  cfg_.lightTheme = light;
+  if (lightTheme_ == light) return;
+  lightTheme_ = light;
+  if (panelHwnd_ && (panelOpen_ || panelAnimActive_)) {
+    repositionPanel();
+  }
+  if (waitHwnd_ && isWaitModalVisible() && !panelOpen_) {
+    repositionWaitModal();
+  }
+}
+
 void HudOverlay::stopPanelDockAnimation() {
   panelAnimActive_ = false;
   panelAnimClosing_ = false;
@@ -1353,6 +1485,7 @@ void HudOverlay::updateState(
     const std::string& sessionEndedReason,
     bool isFloating) {
   cfg_ = cfg;
+  lightTheme_ = cfg.lightTheme;
   telemetry_ = telemetry;
   actualW_ = actualW;
   actualH_ = actualH;
@@ -2871,7 +3004,7 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
     {
       ComPtr<ID2D1SolidColorBrush> br;
       ComPtr<ID2D1StrokeStyle> roundStyle;
-      if (SUCCEEDED(rt->CreateSolidColorBrush(kTextPrimary, &br)) && br) {
+      if (SUCCEEDED(rt->CreateSolidColorBrush(kOverlayTextPrimary, &br)) && br) {
         if (getD2D().d2dFactory) {
           D2D1_STROKE_STYLE_PROPERTIES props{};
           props.startCap = D2D1_CAP_STYLE_ROUND;
@@ -2894,14 +3027,14 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
       const float mcx = (floatingMuteRc_.left + floatingMuteRc_.right) * 0.5f;
       const float mcy = (floatingMuteRc_.top + floatingMuteRc_.bottom) * 0.5f;
       const float msz = static_cast<float>(floatingMuteRc_.right - floatingMuteRc_.left) * 0.54f;
-      drawHeroIcon(rt, cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, mcx, mcy, msz, kTextPrimary);
+      drawHeroIcon(rt, cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, mcx, mcy, msz, kOverlayTextPrimary);
     }
 
     drawCircleBtn(floatingRestoreRc_, 2, false);
     {
       ComPtr<ID2D1SolidColorBrush> br;
       ComPtr<ID2D1StrokeStyle> roundStyle;
-      if (SUCCEEDED(rt->CreateSolidColorBrush(kTextPrimary, &br)) && br) {
+      if (SUCCEEDED(rt->CreateSolidColorBrush(kOverlayTextPrimary, &br)) && br) {
         if (getD2D().d2dFactory) {
           D2D1_STROKE_STYLE_PROPERTIES props{};
           props.startCap = D2D1_CAP_STYLE_ROUND;
@@ -2942,7 +3075,7 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
       D2D1_RECT_F shadowRc{padX, h - padB - lblH + shadowDy, max(padX + 24.0f, w - padX), h - padB + shadowDy};
       D2D1_RECT_F textRc{padX, h - padB - lblH, max(padX + 24.0f, w - padX), h - padB};
       drawTextD2D(rt, hostName, shadowRc, fmtHost.Get(), rgba(0, 0, 0, 0.82f));
-      drawTextD2D(rt, hostName, textRc, fmtHost.Get(), kTextPrimary);
+      drawTextD2D(rt, hostName, textRc, fmtHost.Get(), kOverlayTextPrimary);
     }
   }
 
@@ -2997,8 +3130,8 @@ void HudOverlay::renderNetHud(int winX, int winY) {
   rt->CreateSolidColorBrush(kHudOutline, &brOutline);
   rt->CreateSolidColorBrush(kHudShadowDiag, &brDiag);
   rt->CreateSolidColorBrush(kHudTextFill, &brNormal);
-  rt->CreateSolidColorBrush(kStatusDanger, &brAlert);
-  rt->CreateSolidColorBrush(kStatusWarning, &brWarn);
+  rt->CreateSolidColorBrush(kOverlayDanger, &brAlert);
+  rt->CreateSolidColorBrush(kOverlayWarning, &brWarn);
 
   int padXInt = 0, padYInt = 0, lineHInt = 0;
   computeNetHudMetrics(dpi, padXInt, padYInt, lineHInt);
@@ -3056,7 +3189,7 @@ void HudOverlay::renderCapsule(int winX, int winY) {
         box.right * 0.5f,
         box.bottom * 0.5f,
         static_cast<float>(scalePx(20, dpi)),
-        kTextPrimary);
+        kOverlayTextPrimary);
   } else {
     fillAndStrokeRoundedRect(
         rt,
@@ -3069,14 +3202,14 @@ void HudOverlay::renderCapsule(int winX, int winY) {
     float dotSz = static_cast<float>(scalePx(8, dpi));
     float dotX = static_cast<float>(scalePx(11, dpi));
     float dotY = ((box.bottom - box.top) - dotSz) * 0.5f;
-    const D2D1_COLOR_F dotColor = (!isConnected_ || isTempSuspended_ || isAdaptingResolution_) ? kStatusWarning : kStatusSuccess;
+    const D2D1_COLOR_F dotColor = (!isConnected_ || isTempSuspended_ || isAdaptingResolution_) ? kOverlayWarning : kOverlaySuccess;
     fillCircle(rt, dotX, dotY, dotSz, dotColor);
 
     auto fmt = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
     float txtX = dotX + dotSz + static_cast<float>(scalePx(7, dpi));
     std::wstring capLabel = capsuleDisplayText();
     drawTextD2D(rt, capLabel, D2D1::RectF(txtX, 0.0f, box.right - static_cast<float>(scalePx(6, dpi)), box.bottom),
-                fmt.Get(), kTextPrimary);
+                fmt.Get(), kOverlayTextPrimary);
   }
 
   surface.commit(capsuleHwnd_, winX, winY);
@@ -3099,12 +3232,14 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         D2D1::Matrix3x2F::Translation(static_cast<float>(padPx), static_cast<float>(padPx)));
   }
 
+  const HudThemeColors& th = activeHudTheme(lightTheme_);
+
   fillAndStrokeRoundedRect(
       rt,
       D2D1::RectF(0.0f, 0.0f, static_cast<float>(panelW_), static_cast<float>(panelH_)),
       static_cast<float>(scalePx(18, dpi)),
-      kPanelSurface,
-      kPanelBorder,
+      th.panelSurface,
+      th.panelBorder,
       1.0f);
 
   auto fTitle = createTextFormat(static_cast<float>(scalePx(15, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
@@ -3146,34 +3281,34 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
   };
   auto roleColor = [&](int r) -> D2D1_COLOR_F {
     switch (r) {
-      case 1: return kTextSecondary;
-      case 2: return kTextMuted;
-      case 3: return kStatusSuccess;
-      case 4: return kStatusWarning;
-      case 5: return kStatusDanger;
-      default: return kTextPrimary;
+      case 1: return th.textSecondary;
+      case 2: return th.textMuted;
+      case 3: return th.statusSuccess;
+      case 4: return th.statusWarning;
+      case 5: return th.statusDanger;
+      default: return th.textPrimary;
     }
   };
   auto drawPanelCard = [&](const PanelCard& card, float dy) {
     D2D1_RECT_F rc = rectToD2D(card.rc, dy);
-    D2D1_COLOR_F fill = card.elevated ? kSurfaceElevated : kSurfaceSubtle;
-    D2D1_COLOR_F border = kHairlineBorder;
-    D2D1_COLOR_F dotColor = kAccentWhite;
+    D2D1_COLOR_F fill = card.elevated ? th.surfaceElevated : th.surfaceSubtle;
+    D2D1_COLOR_F border = th.hairlineBorder;
+    D2D1_COLOR_F dotColor = th.accentPrimary;
     switch (card.tone) {
       case PanelCard::Tone::INFO:
-        fill = kSurfaceElevated;
-        border = kBorderStrong;
-        dotColor = kAccentWhite;
+        fill = th.surfaceElevated;
+        border = th.borderStrong;
+        dotColor = th.accentPrimary;
         break;
       case PanelCard::Tone::WARNING:
-        fill = rgba(245, 158, 11, 0.14f);
-        border = rgba(245, 158, 11, 0.55f);
-        dotColor = kStatusWarning;
+        fill = th.warnCardBg;
+        border = th.warnCardBorder;
+        dotColor = th.statusWarning;
         break;
       case PanelCard::Tone::DANGER:
-        fill = rgba(239, 68, 68, 0.14f);
-        border = rgba(239, 68, 68, 0.55f);
-        dotColor = kStatusDanger;
+        fill = th.dangerCardBg;
+        border = th.dangerCardBorder;
+        dotColor = th.statusDanger;
         break;
       case PanelCard::Tone::DEFAULT:
       default:
@@ -3193,7 +3328,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     int hy = scalePx(11, dpi);
     float dotSz = static_cast<float>(scalePx(8, dpi));
     fillCircle(rt, static_cast<float>(pad), static_cast<float>(hy + scalePx(6, dpi)), dotSz,
-               isConnected_ ? kStatusSuccess : kStatusWarning);
+               isConnected_ ? th.statusSuccess : th.statusWarning);
 
     std::string hostTitle = cfg_.profileName.empty() ? cfg_.host : cfg_.profileName;
     std::wstring wHost = hostTitle.empty() ? L"控制面板" : utf8ToWide(hostTitle);
@@ -3210,23 +3345,23 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     float titleRight = min(maxTitleRight, tx + static_cast<float>(titleMeasW + scalePx(4, dpi)));
     drawTextD2D(rt, wHost,
                 D2D1::RectF(tx, static_cast<float>(hy), max(tx + 20.0f, titleRight), static_cast<float>(hy + scalePx(20, dpi))),
-                fTitle.Get(), kTextPrimary);
+                fTitle.Get(), th.textPrimary);
 
     float badgeX = max(tx + 20.0f, titleRight) + static_cast<float>(scalePx(6, dpi));
     float badgeY = static_cast<float>(hy + scalePx(1, dpi));
     D2D1_RECT_F badgeRc{badgeX, badgeY, badgeX + static_cast<float>(badgeW), badgeY + static_cast<float>(scalePx(18, dpi))};
-    fillAndStrokeRoundedRect(rt, badgeRc, static_cast<float>(scalePx(5, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
-    drawTextD2D(rt, wProto, badgeRc, fTagCentered.Get(), kTextSecondary);
+    fillAndStrokeRoundedRect(rt, badgeRc, static_cast<float>(scalePx(5, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
+    drawTextD2D(rt, wProto, badgeRc, fTagCentered.Get(), th.textSecondary);
 
     std::wstring subLine;
-    D2D1_COLOR_F subColor = kTextSecondary;
+    D2D1_COLOR_F subColor = th.textSecondary;
     if (!statusNotice_.empty()) {
       subLine = utf8ToWide(statusNotice_);
       auto tone = hud_fmt::classifyStatusNoticeTone(statusNotice_, isAdaptingResolution_, isTempSuspended_);
       if (tone == hud_fmt::HudNoticeTone::Warning) {
-        subColor = kStatusWarning;
+        subColor = th.statusWarning;
       } else if (tone == hud_fmt::HudNoticeTone::Danger) {
-        subColor = kStatusDanger;
+        subColor = th.statusDanger;
       }
     } else {
       std::string modeTxt = telemetry_.modeLabel.empty() ? hud_fmt::resolveHudTransportModeLabel(cfg_, telemetry_) : telemetry_.modeLabel;
@@ -3235,9 +3370,9 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
       subLine = utf8ToWide(modeTxt + " · " + resBuf);
       if (isTempSuspended_) {
         subLine += L" · 拦截暂停";
-        subColor = kStatusWarning;
+        subColor = th.statusWarning;
       } else if (isAdaptingResolution_) {
-        subColor = kStatusWarning;
+        subColor = th.statusWarning;
       }
     }
     drawTextD2D(
@@ -3252,7 +3387,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
   // Pixel-aligned hairline divider below fixed header
   {
     ComPtr<ID2D1SolidColorBrush> divBr;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(kHairlineBorder, &divBr)) && divBr) {
+    if (SUCCEEDED(rt->CreateSolidColorBrush(th.hairlineBorder, &divBr)) && divBr) {
       float hyLine = static_cast<float>(panelTitleDividerY_) + 0.5f;
       rt->DrawLine(D2D1::Point2F(0.0f, hyLine), D2D1::Point2F(static_cast<float>(panelW_), hyLine), divBr.Get(), 1.0f);
     }
@@ -3266,17 +3401,17 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     switch (item.style) {
       case HitItem::Style::TEXT_BTN:
         if (hover) {
-          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
         }
-        drawTextD2D(rt, item.label, rc, fBodyCentered.Get(), hover ? kTextPrimary : kTextSecondary);
+        drawTextD2D(rt, item.label, rc, fBodyCentered.Get(), hover ? th.textPrimary : th.textSecondary);
         break;
       case HitItem::Style::BACK_BTN:
         if (hover) {
-          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), kSurfaceElevated, kHairlineBorder, 1.0f);
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
         }
         {
           ComPtr<ID2D1SolidColorBrush> cbr;
-          if (SUCCEEDED(rt->CreateSolidColorBrush(hover ? kTextPrimary : kTextSecondary, &cbr)) && cbr) {
+          if (SUCCEEDED(rt->CreateSolidColorBrush(hover ? th.textPrimary : th.textSecondary, &cbr)) && cbr) {
             float cx = rc.left + static_cast<float>(scalePx(12, dpi));
             float cy = (rc.top + rc.bottom) * 0.5f;
             float h = static_cast<float>(scalePx(4, dpi));
@@ -3285,25 +3420,25 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
           }
           drawTextD2D(rt, L"返回",
                       D2D1::RectF(rc.left + static_cast<float>(scalePx(20, dpi)), rc.top, rc.right, rc.bottom),
-                      fBody.Get(), hover ? kTextPrimary : kTextSecondary);
+                      fBody.Get(), hover ? th.textPrimary : th.textSecondary);
         }
         break;
       case HitItem::Style::HERO_TILE: {
-        D2D1_COLOR_F bg = kSurfaceSubtle;
-        D2D1_COLOR_F bd = kHairlineBorder;
-        D2D1_COLOR_F fg = kTextSecondary;
+        D2D1_COLOR_F bg = th.surfaceSubtle;
+        D2D1_COLOR_F bd = th.hairlineBorder;
+        D2D1_COLOR_F fg = th.textSecondary;
         if (item.danger) {
-          bg = hover ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.10f);
-          bd = rgba(239, 68, 68, 0.45f);
-          fg = kStatusDanger;
+          bg = hover ? th.dangerBtnHoverBg : th.dangerBtnBg;
+          bd = th.dangerCardBorder;
+          fg = th.statusDanger;
         } else if (item.selected) {
-          bg = hover ? rgba(250, 250, 250, 0.92f) : kAccentWhite;
-          bd = kAccentWhite;
-          fg = kAccentOnWhite;
+          bg = hover ? th.selectedTileHoverBg : th.accentPrimary;
+          bd = th.accentPrimary;
+          fg = th.accentOnPrimary;
         } else if (hover) {
-          bg = kSurfaceElevated;
-          bd = kBorderStrong;
-          fg = kTextPrimary;
+          bg = th.surfaceElevated;
+          bd = th.borderStrong;
+          fg = th.textPrimary;
         }
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(11, dpi)), bg, bd, 1.0f);
         float iconSz = static_cast<float>(scalePx(20, dpi));
@@ -3321,11 +3456,11 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
       }
       case HitItem::Style::NAV_ROW: {
         if (hover) {
-          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), rgba(39, 39, 46, 0.35f), rgba(0, 0, 0, 0.0f), 0.0f);
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), th.rowHoverBg, rgba(0, 0, 0, 0.0f), 0.0f);
         }
         float chevCx = rc.right - static_cast<float>(scalePx(8, dpi));
         float chevCy = (rc.top + rc.bottom) * 0.5f;
-        drawChevron(rt, chevCx, chevCy, static_cast<float>(scalePx(10, dpi)), item.selected, kTextMuted);
+        drawChevron(rt, chevCx, chevCy, static_cast<float>(scalePx(10, dpi)), item.selected, th.textMuted);
 
         float valRight = chevCx - static_cast<float>(scalePx(10, dpi));
         float titleLeft = rc.left + static_cast<float>(scalePx(2, dpi));
@@ -3333,7 +3468,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
           float iconSz = static_cast<float>(scalePx(15, dpi));
           float iconCx = titleLeft + iconSz * 0.5f;
           float iconCy = (rc.top + rc.bottom) * 0.5f;
-          drawHeroIcon(rt, item.iconId, iconCx, iconCy, iconSz, hover ? kTextPrimary : kTextSecondary);
+          drawHeroIcon(rt, item.iconId, iconCx, iconCy, iconSz, hover ? th.textPrimary : th.textSecondary);
           titleLeft += iconSz + static_cast<float>(scalePx(8, dpi));
         }
         float titleRight = item.subLabel.empty()
@@ -3341,18 +3476,18 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
                                : (rc.left + (rc.right - rc.left) * 0.42f);
         drawTextD2D(rt, item.label,
                     D2D1::RectF(titleLeft, rc.top, titleRight, rc.bottom),
-                    fBody.Get(), kTextPrimary);
+                    fBody.Get(), th.textPrimary);
         if (!item.subLabel.empty()) {
           drawTextD2D(rt, item.subLabel,
                       D2D1::RectF(titleRight + static_cast<float>(scalePx(6, dpi)), rc.top, valRight, rc.bottom),
-                      fSubRight.Get(), hover ? kTextPrimary : kTextSecondary);
+                      fSubRight.Get(), hover ? th.textPrimary : th.textSecondary);
         }
         break;
       }
       case HitItem::Style::SEG_ITEM: {
-        D2D1_COLOR_F fill = item.selected ? kAccentWhite : (hover ? rgba(39, 39, 46, 0.5f) : rgba(0, 0, 0, 0.0f));
-        D2D1_COLOR_F fg = item.selected ? kAccentOnWhite : (hover ? kTextPrimary : kTextSecondary);
-        D2D1_COLOR_F border = item.selected ? kAccentWhite : rgba(0, 0, 0, 0.0f);
+        D2D1_COLOR_F fill = item.selected ? th.accentPrimary : (hover ? th.segHoverBg : rgba(0, 0, 0, 0.0f));
+        D2D1_COLOR_F fg = item.selected ? th.accentOnPrimary : (hover ? th.textPrimary : th.textSecondary);
+        D2D1_COLOR_F border = item.selected ? th.accentPrimary : rgba(0, 0, 0, 0.0f);
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(7, dpi)), fill, border, 1.0f);
         drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fBodyCentered.Get(), fg);
         break;
@@ -3373,66 +3508,66 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         float thumbX = trackL + frac * span;
 
         D2D1_RECT_F bgTrack{trackL, midY - trackH * 0.5f, trackR, midY + trackH * 0.5f};
-        fillAndStrokeRoundedRect(rt, bgTrack, trackH * 0.5f, kAppBackground, kHairlineBorder, 1.0f);
+        fillAndStrokeRoundedRect(rt, bgTrack, trackH * 0.5f, th.appBackground, th.hairlineBorder, 1.0f);
         if (thumbX > trackL + 1.0f) {
           D2D1_RECT_F fgTrack{trackL, midY - trackH * 0.5f, thumbX, midY + trackH * 0.5f};
-          fillAndStrokeRoundedRect(rt, fgTrack, trackH * 0.5f, kAccentWhite, rgba(0, 0, 0, 0.0f), 0.0f);
+          fillAndStrokeRoundedRect(rt, fgTrack, trackH * 0.5f, th.accentPrimary, rgba(0, 0, 0, 0.0f), 0.0f);
         }
-        fillCircle(rt, thumbX - thumbR, midY - thumbR, thumbD, (hover || draggingSlider_) ? rgba(255, 255, 255, 1.0f) : kAccentWhite);
+        fillCircle(rt, thumbX - thumbR, midY - thumbR, thumbD, (hover || draggingSlider_) ? th.accentPrimaryHover : th.accentPrimary);
         break;
       }
       case HitItem::Style::TAB: {
-        D2D1_COLOR_F fill = item.selected ? kSurfaceElevated : (hover ? rgba(27, 27, 32, 0.4f) : rgba(0, 0, 0, 0.0f));
-        D2D1_COLOR_F border = item.selected ? kBorderStrong : rgba(0, 0, 0, 0.0f);
+        D2D1_COLOR_F fill = item.selected ? th.surfaceElevated : (hover ? th.tabHoverBg : rgba(0, 0, 0, 0.0f));
+        D2D1_COLOR_F border = item.selected ? th.borderStrong : rgba(0, 0, 0, 0.0f);
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(7, dpi)), fill, border, 1.0f);
         drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fBodyCentered.Get(),
-                    item.selected ? kTextPrimary : kTextSecondary);
+                    item.selected ? th.textPrimary : th.textSecondary);
         break;
       }
       case HitItem::Style::ACTION_CHIP: {
-        D2D1_COLOR_F fill = hover ? rgba(38, 38, 46, 1.0f) : kSurfaceElevated;
+        D2D1_COLOR_F fill = hover ? th.chipHoverBg : th.surfaceElevated;
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), fill,
-                                 hover ? kTextSecondary : kHairlineBorder, 1.0f);
-        drawTextD2D(rt, item.label, rc, fTagCentered.Get(), kTextPrimary);
+                                 hover ? th.textSecondary : th.hairlineBorder, 1.0f);
+        drawTextD2D(rt, item.label, rc, fTagCentered.Get(), th.textPrimary);
         break;
       }
       case HitItem::Style::DANGER_BTN: {
-        D2D1_COLOR_F fill = hover ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.09f);
-        D2D1_COLOR_F bd = rgba(239, 68, 68, 0.55f);
+        D2D1_COLOR_F fill = hover ? th.dangerBtnHoverBg : th.dangerBtnBg;
+        D2D1_COLOR_F bd = th.dangerCardBorder;
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(10, dpi)), fill, bd, 1.0f);
-        drawTextD2D(rt, item.label, rc, fSecCentered.Get(), kStatusDanger);
+        drawTextD2D(rt, item.label, rc, fSecCentered.Get(), th.statusDanger);
         break;
       }
       case HitItem::Style::CHIP: {
-        D2D1_COLOR_F bg = item.selected ? kAccentWhite : (hover ? kSurfaceElevated : kAppBackground);
-        D2D1_COLOR_F fg = item.selected ? kAccentOnWhite : (hover ? kTextPrimary : kTextSecondary);
-        D2D1_COLOR_F bd = item.selected ? kAccentWhite : (hover ? kBorderStrong : kHairlineBorder);
+        D2D1_COLOR_F bg = item.selected ? th.accentPrimary : (hover ? th.surfaceElevated : th.appBackground);
+        D2D1_COLOR_F fg = item.selected ? th.accentOnPrimary : (hover ? th.textPrimary : th.textSecondary);
+        D2D1_COLOR_F bd = item.selected ? th.accentPrimary : (hover ? th.borderStrong : th.hairlineBorder);
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
         drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fTagCentered.Get(), fg);
         break;
       }
       case HitItem::Style::ROUTE_CHIP: {
-        D2D1_COLOR_F bg = hover ? rgba(36, 36, 44, 1.0f) : kSurfaceSubtle;
-        D2D1_COLOR_F bd = hover ? kBorderStrong : kHairlineBorder;
+        D2D1_COLOR_F bg = hover ? th.routeHoverBg : th.surfaceSubtle;
+        D2D1_COLOR_F bd = hover ? th.borderStrong : th.hairlineBorder;
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
         float dSz = static_cast<float>(scalePx(6, dpi));
         float dX = rc.left + static_cast<float>(scalePx(9, dpi));
         float dY = rc.top + ((rc.bottom - rc.top) - dSz) * 0.5f;
-        fillCircle(rt, dX, dY, dSz, kTextMuted);
+        fillCircle(rt, dX, dY, dSz, th.textMuted);
         float rightPad = static_cast<float>(scalePx(9, dpi));
         int rightW = measureTextPxDWrite(item.subLabel, fTag.Get());
         float metLeft = max(dX + dSz + static_cast<float>(scalePx(12, dpi)),
                             rc.right - rightPad - static_cast<float>(rightW) - static_cast<float>(scalePx(4, dpi)));
         D2D1_RECT_F tRc{dX + dSz + static_cast<float>(scalePx(6, dpi)), rc.top,
                         metLeft - static_cast<float>(scalePx(6, dpi)), rc.bottom};
-        drawTextD2D(rt, item.label, tRc, fTag.Get(), hover ? kTextPrimary : kTextSecondary);
+        drawTextD2D(rt, item.label, tRc, fTag.Get(), hover ? th.textPrimary : th.textSecondary);
         D2D1_RECT_F mRc{metLeft, rc.top, rc.right - rightPad, rc.bottom};
-        drawTextD2D(rt, item.subLabel, mRc, fTagRight.Get(), hover ? kTextPrimary : kTextMuted);
+        drawTextD2D(rt, item.subLabel, mRc, fTagRight.Get(), hover ? th.textPrimary : th.textMuted);
         break;
       }
       case HitItem::Style::SWITCH_ROW: {
         if (hover && item.enabled) {
-          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), rgba(39, 39, 46, 0.35f), rgba(0, 0, 0, 0.0f), 0.0f);
+          fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), th.rowHoverBg, rgba(0, 0, 0, 0.0f), 0.0f);
         }
         float swW = static_cast<float>(scalePx(40, dpi));
         float swH = static_cast<float>(scalePx(22, dpi));
@@ -3443,21 +3578,21 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         drawTextD2D(rt, item.label,
                     D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(4, dpi)),
                                 textRight, rc.top + static_cast<float>(scalePx(24, dpi))),
-                    fBody.Get(), item.enabled ? kTextPrimary : kTextMuted);
+                    fBody.Get(), item.enabled ? th.textPrimary : th.textMuted);
         if (!item.subLabel.empty()) {
           drawTextD2D(rt, item.subLabel,
                       D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(24, dpi)),
                                   textRight, rc.bottom - static_cast<float>(scalePx(3, dpi))),
-                      fSub.Get(), kTextMuted);
+                      fSub.Get(), th.textMuted);
         }
-        D2D1_COLOR_F trBg = item.enabled ? (item.selected ? kAccentWhite : kAppBackground) : kSurfaceElevated;
-        D2D1_COLOR_F trBd = item.enabled ? (item.selected ? kAccentWhite : kBorderStrong) : kHairlineBorder;
+        D2D1_COLOR_F trBg = item.enabled ? (item.selected ? th.accentPrimary : th.appBackground) : th.surfaceElevated;
+        D2D1_COLOR_F trBd = item.enabled ? (item.selected ? th.accentPrimary : th.borderStrong) : th.hairlineBorder;
         fillAndStrokeRoundedRect(rt, D2D1::RectF(swX, swY, swX + swW, swY + swH), swH * 0.5f, trBg, trBd, 1.0f);
 
         float thumbD = static_cast<float>(scalePx(14, dpi));
         float thumbY = swY + (swH - thumbD) * 0.5f;
         float thumbX = item.selected ? (swX + swW - thumbD - static_cast<float>(scalePx(4, dpi))) : (swX + static_cast<float>(scalePx(4, dpi)));
-        D2D1_COLOR_F thumbColor = item.enabled ? (item.selected ? kAccentOnWhite : kTextSecondary) : kTextMuted;
+        D2D1_COLOR_F thumbColor = item.enabled ? (item.selected ? th.accentOnPrimary : th.textSecondary) : th.textMuted;
         fillCircle(rt, thumbX, thumbY, thumbD, thumbColor);
         break;
       }
@@ -3483,14 +3618,14 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
           rt,
           rectToD2D(tr, dy),
           static_cast<float>(scalePx(9, dpi)),
-          kAppBackground,
-          kHairlineBorder,
+          th.appBackground,
+          th.hairlineBorder,
           1.0f);
     }
 
     if (!panelDividers_.empty()) {
       ComPtr<ID2D1SolidColorBrush> dBr;
-      if (SUCCEEDED(rt->CreateSolidColorBrush(kHairlineBorder, &dBr)) && dBr) {
+      if (SUCCEEDED(rt->CreateSolidColorBrush(th.hairlineBorder, &dBr)) && dBr) {
         for (const auto& dv : panelDividers_) {
           float ly = std::floor(static_cast<float>(dv.y) + dy) + 0.5f;
           rt->DrawLine(D2D1::Point2F(static_cast<float>(dv.x1), ly),
@@ -3505,21 +3640,21 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
       if (pt.fontRole == 6) {
         float dotSz = static_cast<float>(scalePx(7, dpi));
         fillCircle(rt, tr.left - static_cast<float>(scalePx(14, dpi)), tr.top + ((tr.bottom - tr.top) - dotSz) * 0.5f,
-                   dotSz, kStatusSuccess);
+                   dotSz, th.statusSuccess);
       }
       drawTextD2D(rt, pt.text, tr, roleFont(pt.fontRole, pt.alignRight, pt.alignCenter, pt.wrapText), roleColor(pt.colorRole));
     }
 
     for (const auto& sr : panelStaticRoutes_) {
       D2D1_RECT_F rc = rectToD2D(sr.rc, dy);
-      D2D1_COLOR_F bg = sr.active ? rgba(52, 199, 89, 0.14f) : kSurfaceSubtle;
-      D2D1_COLOR_F bd = sr.active ? rgba(52, 199, 89, 0.58f) : kHairlineBorder;
+      D2D1_COLOR_F bg = sr.active ? th.routeActiveBg : th.surfaceSubtle;
+      D2D1_COLOR_F bd = sr.active ? th.routeActiveBorder : th.hairlineBorder;
       fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
 
       float dSz = static_cast<float>(scalePx(6, dpi));
       float dX = rc.left + static_cast<float>(scalePx(9, dpi));
       float dY = rc.top + ((rc.bottom - rc.top) - dSz) * 0.5f;
-      fillCircle(rt, dX, dY, dSz, sr.active ? kStatusSuccess : (sr.reachable ? kTextMuted : kStatusDanger));
+      fillCircle(rt, dX, dY, dSz, sr.active ? th.statusSuccess : (sr.reachable ? th.textMuted : th.statusDanger));
 
       std::wstring rightTxt = sr.metrics + (sr.active ? L"  当前" : L"");
       float rightPad = static_cast<float>(scalePx(9, dpi));
@@ -3528,9 +3663,9 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
                           rc.right - rightPad - static_cast<float>(rightW) - static_cast<float>(scalePx(4, dpi)));
       D2D1_RECT_F tRc{dX + dSz + static_cast<float>(scalePx(6, dpi)), rc.top,
                       metLeft - static_cast<float>(scalePx(6, dpi)), rc.bottom};
-      drawTextD2D(rt, sr.title, tRc, fTag.Get(), sr.active ? kTextPrimary : kTextMuted);
+      drawTextD2D(rt, sr.title, tRc, fTag.Get(), sr.active ? th.textPrimary : th.textMuted);
       D2D1_RECT_F mRc{metLeft, rc.top, rc.right - rightPad, rc.bottom};
-      drawTextD2D(rt, rightTxt, mRc, fTagRight.Get(), sr.active ? kStatusSuccess : kTextMuted);
+      drawTextD2D(rt, rightTxt, mRc, fTagRight.Get(), sr.active ? th.statusSuccess : th.textMuted);
     }
 
     for (size_t i = 0; i < panelHits_.size(); ++i) {
@@ -3551,7 +3686,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
       float thumbY = static_cast<float>(panelHeaderBottom_ + scalePx(4, dpi)) +
                      maxThumbTravel * (static_cast<float>(panelScrollY_) / static_cast<float>(scrollableSpan));
       fillAndStrokeRoundedRect(rt, D2D1::RectF(trackX, thumbY, trackX + static_cast<float>(scalePx(3, dpi)), thumbY + thumbH),
-                               2.0f, kBorderStrong, rgba(0, 0, 0, 0.0f), 0.0f);
+                               2.0f, th.borderStrong, rgba(0, 0, 0, 0.0f), 0.0f);
     }
   }
 
@@ -4230,6 +4365,7 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
     modalDialogOpen_ = false;
     return false;
   }
+  applyDialogDwmTheme(dlg, lightTheme_);
 
   st.font = CreateFontW(
       -sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -4383,6 +4519,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   LayeredRenderSurface surface;
   if (!surface.begin(waitW_, waitH_)) return;
   ID2D1RenderTarget* rt = surface.rt.Get();
+  const HudThemeColors& th = activeHudTheme(lightTheme_);
 
   const float w = static_cast<float>(waitW_);
   const float h = static_cast<float>(waitH_);
@@ -4390,8 +4527,8 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       rt,
       D2D1::RectF(0.0f, 0.0f, w, h),
       static_cast<float>(scalePx(16, dpi)),
-      kPanelSurface,
-      kPanelBorder,
+      th.panelSurface,
+      th.panelBorder,
       1.2f);
 
   auto fBadge = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
@@ -4408,13 +4545,13 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_ && !isSessionEnded_;
   const bool isTakenOver = isSessionEnded_ && sessionEndedReason_ == "taken_over";
   const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : (isSessionEnded_ ? 86 : 98), dpi));
-  const D2D1_COLOR_F accentColor = isSessionEnded_ ? kStatusDanger : (isConnectingOnly ? kAccentWhite : kStatusWarning);
+  const D2D1_COLOR_F accentColor = isSessionEnded_ ? th.statusDanger : (isConnectingOnly ? th.accentPrimary : th.statusWarning);
   const D2D1_COLOR_F badgeFill = isSessionEnded_
-      ? rgba(239, 68, 68, 0.14f)
-      : (isConnectingOnly ? rgba(250, 250, 250, 0.10f) : rgba(245, 158, 11, 0.14f));
+      ? th.dangerCardBg
+      : (isConnectingOnly ? th.waitConnectingBadgeBg : th.warnCardBg);
   const D2D1_COLOR_F badgeStroke = isSessionEnded_
-      ? rgba(239, 68, 68, 0.44f)
-      : (isConnectingOnly ? rgba(250, 250, 250, 0.30f) : rgba(245, 158, 11, 0.42f));
+      ? th.dangerCardBorder
+      : (isConnectingOnly ? th.waitConnectingBadgeBd : th.warnCardBorder);
 
   D2D1_RECT_F badgeRc{pad, yBadge, pad + badgeW, yBadge + badgeH};
   fillAndStrokeRoundedRect(rt, badgeRc, badgeH * 0.5f, badgeFill, badgeStroke, 1.0f);
@@ -4455,7 +4592,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       titleText.c_str(),
       D2D1::RectF(pad, yTitle, w - pad, yTitle + static_cast<float>(scalePx(22, dpi))),
       fTitle.Get(),
-      kTextPrimary);
+      th.textPrimary);
 
   const float ySub = yTitle + static_cast<float>(scalePx(26, dpi));
   drawTextD2D(
@@ -4463,7 +4600,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       subText.c_str(),
       D2D1::RectF(pad, ySub, w - pad, ySub + static_cast<float>(scalePx(30, dpi))),
       fSub.Get(),
-      kTextSecondary);
+      th.textSecondary);
 
   const float yPill = ySub + static_cast<float>(scalePx(34, dpi));
   const float pillH = static_cast<float>(scalePx(28, dpi));
@@ -4472,8 +4609,8 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       rt,
       pillRc,
       static_cast<float>(scalePx(8, dpi)),
-      kSurfaceElevated,
-      kHairlineBorder,
+      th.surfaceElevated,
+      th.hairlineBorder,
       1.0f);
   fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
   wchar_t waitBuf[64]{};
@@ -4489,7 +4626,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       D2D1::RectF(pillRc.left + static_cast<float>(scalePx(24, dpi)), pillRc.top,
                   pillRc.right - static_cast<float>(scalePx(10, dpi)), pillRc.bottom),
       fTimer.Get(),
-      kTextPrimary);
+      th.textPrimary);
 
   // Bottom action buttons: "取消"/"退出" and "立即重试"
   D2D1_RECT_F exitRc{
@@ -4500,19 +4637,19 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
         rt,
         exitRc,
         static_cast<float>(scalePx(9, dpi)),
-        (waitHoverBtn_ == 0) ? rgba(255, 255, 255, 0.08f) : kSurfaceElevated,
-        kPanelBorder,
+        (waitHoverBtn_ == 0) ? th.waitCancelHoverBg : th.surfaceElevated,
+        th.panelBorder,
         1.0f);
-    drawTextD2D(rt, L"取消", exitRc, fBtn.Get(), kTextPrimary);
+    drawTextD2D(rt, L"取消", exitRc, fBtn.Get(), th.textPrimary);
   } else {
     fillAndStrokeRoundedRect(
         rt,
         exitRc,
         static_cast<float>(scalePx(9, dpi)),
-        (waitHoverBtn_ == 0) ? rgba(239, 68, 68, 0.22f) : rgba(239, 68, 68, 0.12f),
-        rgba(239, 68, 68, 0.48f),
+        (waitHoverBtn_ == 0) ? th.dangerBtnHoverBg : th.dangerBtnBg,
+        th.dangerCardBorder,
         1.0f);
-    drawTextD2D(rt, L"退出", exitRc, fBtn.Get(), kStatusDanger);
+    drawTextD2D(rt, L"退出", exitRc, fBtn.Get(), th.statusDanger);
   }
 
   D2D1_RECT_F retryRc{
@@ -4522,10 +4659,10 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       rt,
       retryRc,
       static_cast<float>(scalePx(9, dpi)),
-      (waitHoverBtn_ == 1) ? rgba(255, 255, 255, 1.0f) : kAccentWhite,
-      rgba(255, 255, 255, 0.2f),
+      (waitHoverBtn_ == 1) ? th.accentPrimaryHover : th.accentPrimary,
+      th.borderStrong,
       1.0f);
-  drawTextD2D(rt, isSessionEnded_ ? L"重新接管" : L"立即重试", retryRc, fBtn.Get(), kAccentOnWhite);
+  drawTextD2D(rt, isSessionEnded_ ? L"重新接管" : L"立即重试", retryRc, fBtn.Get(), th.accentOnPrimary);
 
   surface.commit(waitHwnd_, winX, winY);
 }

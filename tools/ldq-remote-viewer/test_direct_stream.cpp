@@ -236,6 +236,21 @@ void testViewerJsonAndLoopbackFraming() {
   assert(cm.cmd == "stream_config" && cm.width == 2560 && cm.height == 1440 && cm.scalePercent == 125);
   assert(cm.streamFps == 90 && cm.targetBitrateMbps == 15 && cm.preferHevc && !cm.redirectAudio && cm.lockOnDisconnect && cm.blockHostInput);
 
+  ViewerConfig themeCfg{};
+  const std::string initThemeJson =
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","host":"127.0.0.1","port":34890,"themeMode":"light","lightTheme":true})";
+  assert(parseViewerConfigJson(initThemeJson, themeCfg));
+  assert(themeCfg.themeMode == "light" && themeCfg.lightTheme);
+  assert(resolveViewerEffectiveLightTheme("light", false, false));
+  assert(!resolveViewerEffectiveLightTheme("dark", true, true));
+  assert(resolveViewerEffectiveLightTheme("system", false, true));
+  assert(!resolveViewerEffectiveLightTheme("system", true, false));
+
+  ControlMessage themeMsg{};
+  assert(parseControlMessageJson(R"({"cmd":"set_theme","themeMode":"system","lightTheme":true})", themeMsg));
+  assert(themeMsg.cmd == "set_theme" && themeMsg.hasTheme && themeMsg.lightTheme && themeMsg.themeMode == "system");
+  assert(themeMsg.telemetry.hasTheme && themeMsg.telemetry.lightTheme && themeMsg.telemetry.themeMode == "system");
+
   WSADATA wsa{};
   assert(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
   SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1662,6 +1677,14 @@ void testFloatingWindowAndOrientationParity() {
   hud.openControlPanel();
 
   assert(hud.hasPanelHitLabel(L"退出小窗"));
+  hud.setLightTheme(true);
+  assert(hud.isLightThemeForTest());
+  hud.setLightTheme(false);
+  assert(!hud.isLightThemeForTest());
+  ViewerConfig lightCfg = cfg;
+  lightCfg.lightTheme = true;
+  hud.updateState(lightCfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false, false, false, 0, false, false, {}, true);
+  assert(hud.isLightThemeForTest());
   hud.closePanel();
 
   // Exit floating mode: floating overlay hides, dock edge resets, and capsule returns.

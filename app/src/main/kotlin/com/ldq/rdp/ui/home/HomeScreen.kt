@@ -128,6 +128,7 @@ import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
@@ -1521,10 +1522,11 @@ private fun ProfileCard(
     probeStatus = probeStatus,
   )
 
-  val cardBg = if (isOffline) Color(0xFF0F0F12) else SurfaceBase
+  val palette = LocalLdqPalette.current
+  val cardBg = if (isOffline) palette.cardOfflineBg else SurfaceBase
   val cardBorder = when {
     isLiveSession -> StatusSuccess.copy(alpha = 0.55f)
-    isOffline -> Color.White.copy(alpha = 0.05f)
+    isOffline -> palette.cardOfflineBorder
     else -> HairlineBorder
   }
   val cardRadius = 14.dp
@@ -1595,7 +1597,7 @@ private fun ProfileCard(
             } else if (controlledBadge.isNotEmpty()) {
               MinimalTag(
                 text = controlledBadge,
-                textColor = Color(0xFF38BDF8),
+                textColor = palette.controlledAccent,
                 leadingGlyph = MinimalGlyph.CONTROLLED,
               )
             }
@@ -2065,11 +2067,12 @@ private fun DeviceDetailDialog(
           }
 
           if (activeControllers.isNotEmpty()) {
+            val palette = LocalLdqPalette.current
             Surface(
               modifier = Modifier.fillMaxWidth(),
               shape = RoundedCornerShape(12.dp),
-              color = Color(0xFF102033),
-              border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.42f)),
+              color = palette.controlledPanelBg,
+              border = BorderStroke(1.dp, palette.controlledPanelBorder),
             ) {
               Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -2085,14 +2088,14 @@ private fun DeviceDetailDialog(
                   ) {
                     MinimalVectorIcon(
                       glyph = MinimalGlyph.CONTROLLED,
-                      tint = Color(0xFF38BDF8),
+                      tint = palette.controlledAccent,
                       modifier = Modifier.size(16.dp),
                     )
                     Text(
                       text = "被控中",
                       style = MaterialTheme.typography.titleSmall,
                       fontWeight = FontWeight.SemiBold,
-                      color = Color(0xFF38BDF8),
+                      color = palette.controlledAccent,
                     )
                   }
                   OutlinedButton(
@@ -2100,19 +2103,19 @@ private fun DeviceDetailDialog(
                     enabled = kickingSessionId == null,
                     modifier = Modifier.height(28.dp),
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, palette.controlledAccent.copy(alpha = 0.55f)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                   ) {
                     Text(
                       text = if (kickingSessionId == "__ALL__") "断开中..." else "断开全部",
                       style = MaterialTheme.typography.labelSmall,
-                      color = Color(0xFFE0F2FE),
+                      color = palette.controlledBtnText,
                       maxLines = 1,
                       softWrap = false,
                     )
                   }
                 }
-                HorizontalDivider(color = Color(0xFF38BDF8).copy(alpha = 0.18f))
+                HorizontalDivider(color = palette.controlledAccent.copy(alpha = 0.18f))
                 Row(
                   modifier = Modifier
                     .fillMaxWidth()
@@ -2124,11 +2127,11 @@ private fun DeviceDetailDialog(
                   Text(
                     text = "当前有 ${activeControllers.size} 台设备正在控制此电脑",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFBAE6FD),
+                    color = palette.controlledSummaryText,
                   )
                   MinimalVectorIcon(
                     glyph = if (controlPanelExpanded) MinimalGlyph.CHEVRON_DOWN else MinimalGlyph.CHEVRON_RIGHT,
-                    tint = Color(0xFF7DD3FC),
+                    tint = palette.controlledChevronTint,
                     modifier = Modifier.size(14.dp),
                   )
                 }
@@ -2952,7 +2955,7 @@ private fun ProfileSectionEditorFields(
               text = nodeHintText,
               style = MaterialTheme.typography.bodySmall,
               color = if (effectiveTransport == TransportMode.RELAY_ONLY || form.tunnelToken.isBlank()) {
-                Color(0xFFFFD580)
+                LocalLdqPalette.current.bannerWarningText
               } else {
                 TextSecondary
               },
@@ -3121,7 +3124,7 @@ private fun ProfileSectionEditorDialog(
           Text(
             text = blocker,
             style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFFFFD580),
+            color = LocalLdqPalette.current.bannerWarningText,
           )
         }
       }
@@ -3298,7 +3301,7 @@ private fun ProfileEditorDialog(
           Text(
             text = blocker,
             style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFFFFD580),
+            color = LocalLdqPalette.current.bannerWarningText,
           )
         }
       }

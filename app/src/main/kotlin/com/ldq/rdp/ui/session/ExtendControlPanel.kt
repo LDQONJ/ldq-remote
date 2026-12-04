@@ -62,6 +62,7 @@ import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
 import com.ldq.rdp.ui.theme.SurfaceSubtle
@@ -125,7 +126,8 @@ internal fun ExtendControlPanelOverlay(
   onDisconnect: () -> Unit,
 ) {
   val context = LocalContext.current
-  val panelSurfaceColor = Color(0xF5111116)
+  val palette = LocalLdqPalette.current
+  val panelSurfaceColor = if (palette.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
   var page by remember { mutableStateOf(ExtendPanelPage.HOME) }
   var expandRes by remember { mutableStateOf(false) }
   var expandScale by remember { mutableStateOf(false) }

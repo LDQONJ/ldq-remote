@@ -70,6 +70,8 @@ class HudOverlay {
   void syncVisibility();
   void syncZOrder(bool force = false);
   void setOwnerVisible(bool visible);
+  void setLightTheme(bool light);
+  bool isLightThemeForTest() const { return lightTheme_; }
   void openControlPanel();
   void closePanel();
   void closePanelAnimated();
@@ -379,6 +381,7 @@ class HudOverlay {
   std::string sessionEndedReason_;
   int hostUpdatingWaitSec_ = 0;
   bool ownerVisible_ = true;
+  bool lightTheme_ = false;
   bool showStatsHud_ = true;
   bool panelOpen_ = false;
   bool topmostApplied_ = false;

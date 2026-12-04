@@ -214,9 +214,11 @@ import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.AppThemeMode
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.LdqRemoteTheme
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
@@ -2206,7 +2208,7 @@ private fun RemoteSessionScreen(
         pendingTouchInputMode != profile.touchInputMode ||
         abs(pendingMouseSensitivity - profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) >= 0.05f ||
         pendingCodecMode != profile.codecMode
-      val panelSurfaceColor = Color(0xF5111116)
+      val panelSurfaceColor = if (LocalLdqPalette.current.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
 
       if (toolbarExpanded) {
         Box(
@@ -3046,7 +3048,7 @@ private fun RemoteSessionScreen(
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (effectivePendingTransport == TransportMode.RELAY_ONLY || profile.tunnelToken.isBlank()) {
-                                      Color(0xFFFFD580)
+                                      LocalLdqPalette.current.bannerWarningText
                                     } else {
                                       TextSecondary
                                     },
@@ -3336,7 +3338,7 @@ private fun RemoteSessionScreen(
                 Text(
                   text = blocker,
                   style = MaterialTheme.typography.bodySmall,
-                  color = Color(0xFFFFD580),
+                  color = LocalLdqPalette.current.bannerWarningText,
                   modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp),
                 )
               }
@@ -3901,7 +3903,7 @@ private data class MetricCardSpec(
   val label: String,
   val value: String,
   val detail: String,
-  val valueColor: Color = TextPrimary,
+  val valueColor: Color? = null,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -3983,7 +3985,7 @@ private fun StatsDetailGrid(
             label = card.label,
             value = card.value,
             detail = card.detail,
-            valueColor = card.valueColor,
+            valueColor = card.valueColor ?: TextPrimary,
             modifier = Modifier.weight(1f),
           )
         }
@@ -5167,6 +5169,10 @@ private fun DraggableSessionFloatingButtons(
   }
   val buttonBg = Color(0x943C3C44)
   val baseBorder = Color(0x42FFFFFF)
+  // Keep video-overlay orbs legible on dark translucent glass even when the app uses light mode.
+  val overlayIconTint = Color(0xFFF4F4F5)
+  val overlayWarningColor = Color(0xFFF59E0B)
+  val overlaySuccessColor = Color(0xFF34C759)
 
   var controlXFraction by remember {
     mutableFloatStateOf(uiPrefs.getFloat("floating_control_btn_x_fraction", 1.0f).coerceIn(0f, 1f))
@@ -5292,8 +5298,8 @@ private fun DraggableSessionFloatingButtons(
       overlayKey = "control_button",
       overlayRegistry = overlayRegistry,
       containerColor = buttonBg,
-      iconTint = if (isConnected) TextPrimary else StatusWarning,
-      borderColor = if (isConnected) baseBorder else StatusWarning.copy(alpha = 0.72f),
+      iconTint = if (isConnected) overlayIconTint else overlayWarningColor,
+      borderColor = if (isConnected) baseBorder else overlayWarningColor.copy(alpha = 0.72f),
       onDragStart = { handleDragStart(FloatingSessionButton.CONTROL) },
       onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.CONTROL, xf, yf) },
       onDragEnd = { handleDragEnd(FloatingSessionButton.CONTROL) },
@@ -5319,8 +5325,8 @@ private fun DraggableSessionFloatingButtons(
         overlayKey = "keyboard_button",
         overlayRegistry = overlayRegistry,
         containerColor = buttonBg,
-        iconTint = if (keyboardActive) StatusSuccess else TextPrimary,
-        borderColor = if (keyboardActive) StatusSuccess.copy(alpha = 0.85f) else baseBorder,
+        iconTint = if (keyboardActive) overlaySuccessColor else overlayIconTint,
+        borderColor = if (keyboardActive) overlaySuccessColor.copy(alpha = 0.85f) else baseBorder,
         onDragStart = { handleDragStart(FloatingSessionButton.KEYBOARD) },
         onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.KEYBOARD, xf, yf) },
         onDragEnd = { handleDragEnd(FloatingSessionButton.KEYBOARD) },
@@ -5534,120 +5540,123 @@ private fun SoftKeyboardAccessoryBar(
     )
   }
 
-  Surface(
-    modifier = modifier.fillMaxWidth(),
-    color = Color(0xF5111116),
-    border = BorderStroke(1.dp, HairlineBorder),
-  ) {
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 5.dp),
-      verticalAlignment = Alignment.CenterVertically,
+  // Follow the OS dark/light mode so the docked shortcut bar always matches the system IME keyboard.
+  LdqRemoteTheme(themeMode = AppThemeMode.SYSTEM) {
+    Surface(
+      modifier = modifier.fillMaxWidth(),
+      color = if (LocalLdqPalette.current.isLight) SurfaceBase.copy(alpha = 0.97f) else Color(0xF5111116),
+      border = BorderStroke(1.dp, HairlineBorder),
     ) {
       Row(
         modifier = Modifier
-          .weight(1f)
-          .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+          .fillMaxWidth()
+          .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        if (composingPreview.isNotBlank()) {
-          MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
-        }
-        modifierKeys.forEach { (label, scancode) ->
-          val held = when (label) {
-            "Ctrl" -> heldModifiers.ctrl
-            "Alt" -> heldModifiers.alt
-            "Win" -> heldModifiers.win
-            "Shift" -> heldModifiers.shift
-            else -> false
-          }
-          ImeKeyboardKeyCap(
-            label = label,
-            action = AccessoryKeyAction.HardwareKey(scancode, repeatable = false),
-            controller = controller,
-            isModifierKey = true,
-            modifierHeld = held,
-          )
-        }
-        Box(
+        Row(
           modifier = Modifier
-            .width(1.dp)
-            .height(16.dp)
-            .background(HairlineBorder),
-        )
-        customShortcuts.forEach { item ->
-          key(item.id) {
-            val action = remember(item) { AccessoryKeyAction.fromCustomShortcut(item) }
-            if (action != null) {
-              ImeKeyboardKeyCap(
-                label = item.label,
-                action = action,
-                controller = controller,
-              )
+            .weight(1f)
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          if (composingPreview.isNotBlank()) {
+            MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
+          }
+          modifierKeys.forEach { (label, scancode) ->
+            val held = when (label) {
+              "Ctrl" -> heldModifiers.ctrl
+              "Alt" -> heldModifiers.alt
+              "Win" -> heldModifiers.win
+              "Shift" -> heldModifiers.shift
+              else -> false
+            }
+            ImeKeyboardKeyCap(
+              label = label,
+              action = AccessoryKeyAction.HardwareKey(scancode, repeatable = false),
+              controller = controller,
+              isModifierKey = true,
+              modifierHeld = held,
+            )
+          }
+          Box(
+            modifier = Modifier
+              .width(1.dp)
+              .height(16.dp)
+              .background(HairlineBorder),
+          )
+          customShortcuts.forEach { item ->
+            key(item.id) {
+              val action = remember(item) { AccessoryKeyAction.fromCustomShortcut(item) }
+              if (action != null) {
+                ImeKeyboardKeyCap(
+                  label = item.label,
+                  action = action,
+                  controller = controller,
+                )
+              }
             }
           }
+          ImeBarChip(
+            label = "+ 定制",
+            selected = false,
+            textColor = StatusSuccess,
+            borderColor = StatusSuccess.copy(alpha = 0.5f),
+            onClick = onOpenShortcutEditor,
+          )
+          Box(
+            modifier = Modifier
+              .width(1.dp)
+              .height(16.dp)
+              .background(HairlineBorder),
+          )
+          quickKeys.forEach { (label, scancode) ->
+            ImeKeyboardKeyCap(
+              label = label,
+              action = AccessoryKeyAction.HardwareKey(scancode),
+              controller = controller,
+            )
+          }
+          ImeBarChip(
+            label = "发送剪贴板",
+            selected = false,
+            onClick = onSyncClipboard,
+          )
         }
-        ImeBarChip(
-          label = "+ 定制",
-          selected = false,
-          textColor = StatusSuccess,
-          borderColor = StatusSuccess.copy(alpha = 0.5f),
-          onClick = onOpenShortcutEditor,
-        )
+        Spacer(modifier = Modifier.width(6.dp))
         Box(
           modifier = Modifier
             .width(1.dp)
             .height(16.dp)
             .background(HairlineBorder),
         )
-        quickKeys.forEach { (label, scancode) ->
-          ImeKeyboardKeyCap(
-            label = label,
-            action = AccessoryKeyAction.HardwareKey(scancode),
-            controller = controller,
-          )
-        }
+        Spacer(modifier = Modifier.width(6.dp))
         ImeBarChip(
-          label = "发送剪贴板",
+          label = "画面▲",
           selected = false,
-          onClick = onSyncClipboard,
+          enabled = canPanUp,
+          textColor = if (canPanUp) TextPrimary else TextMuted,
+          borderColor = if (canPanUp) BorderStrong else HairlineBorder,
+          onClick = onManualPanUp,
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        ImeBarChip(
+          label = "画面▼",
+          selected = false,
+          enabled = canPanDown,
+          textColor = if (canPanDown) TextPrimary else TextMuted,
+          borderColor = if (canPanDown) BorderStrong else HairlineBorder,
+          onClick = onManualPanDown,
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        ImeBarChip(
+          label = "收起",
+          selected = false,
+          textColor = StatusWarning,
+          borderColor = StatusWarning.copy(alpha = 0.55f),
+          onClick = onDismissKeyboard,
         )
       }
-      Spacer(modifier = Modifier.width(6.dp))
-      Box(
-        modifier = Modifier
-          .width(1.dp)
-          .height(16.dp)
-          .background(HairlineBorder),
-      )
-      Spacer(modifier = Modifier.width(6.dp))
-      ImeBarChip(
-        label = "画面▲",
-        selected = false,
-        enabled = canPanUp,
-        textColor = if (canPanUp) TextPrimary else TextMuted,
-        borderColor = if (canPanUp) BorderStrong else HairlineBorder,
-        onClick = onManualPanUp,
-      )
-      Spacer(modifier = Modifier.width(4.dp))
-      ImeBarChip(
-        label = "画面▼",
-        selected = false,
-        enabled = canPanDown,
-        textColor = if (canPanDown) TextPrimary else TextMuted,
-        borderColor = if (canPanDown) BorderStrong else HairlineBorder,
-        onClick = onManualPanDown,
-      )
-      Spacer(modifier = Modifier.width(6.dp))
-      ImeBarChip(
-        label = "收起",
-        selected = false,
-        textColor = StatusWarning,
-        borderColor = StatusWarning.copy(alpha = 0.55f),
-        onClick = onDismissKeyboard,
-      )
     }
   }
 }
@@ -5765,32 +5774,53 @@ private fun ImeKeyboardKeyCap(
   }
 
   val downVisual = isFingerDown || (isModifierKey && modifierHeld)
+  val isLightTheme = LocalLdqPalette.current.isLight
   val shape = RoundedCornerShape(7.dp)
-  val skirtColor = when {
-    downVisual && isModifierKey -> Color(0xFF154524)
-    downVisual -> Color(0xFF161822)
-    else -> Color(0xFF0A0A0E)
+  val skirtColor = if (isLightTheme) {
+    when {
+      downVisual && isModifierKey -> Color(0xFFBBF7D0)
+      downVisual -> Color(0xFFC7CDD8)
+      else -> Color(0xFFD5DAE3)
+    }
+  } else {
+    when {
+      downVisual && isModifierKey -> Color(0xFF154524)
+      downVisual -> Color(0xFF161822)
+      else -> Color(0xFF0A0A0E)
+    }
   }
   val skirtBorderColor = when {
     downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.75f)
     downVisual -> AccentCool.copy(alpha = 0.55f)
+    isLightTheme -> BorderStrong
     else -> Color(0xFF23242D)
   }
-  val faceColor = when {
-    downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.24f)
-    downVisual -> Color(0xFF333645)
-    isModifierKey -> Color(0xFF1F212B)
-    else -> Color(0xFF262834)
+  val faceColor = if (isLightTheme) {
+    when {
+      downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.16f)
+      downVisual -> Color(0xFFE5E7EB)
+      isModifierKey -> Color(0xFFEEF0F5)
+      else -> Color(0xFFFFFFFF)
+    }
+  } else {
+    when {
+      downVisual && isModifierKey -> StatusSuccess.copy(alpha = 0.24f)
+      downVisual -> Color(0xFF333645)
+      isModifierKey -> Color(0xFF1F212B)
+      else -> Color(0xFF262834)
+    }
   }
   val faceBorderColor = when {
     downVisual && isModifierKey -> StatusSuccess
     downVisual -> AccentCool.copy(alpha = 0.85f)
+    isModifierKey && isLightTheme -> Color(0xFFBAC0CC)
     isModifierKey -> Color(0xFF474A5A)
     else -> BorderStrong
   }
   val labelColor = when {
     !enabled -> TextMuted
     downVisual && isModifierKey -> StatusSuccess
+    downVisual && isLightTheme -> TextPrimary
     downVisual -> AccentWhite
     else -> TextPrimary
   }
@@ -6304,12 +6334,14 @@ private fun TouchpadGestureGuideSectionCard(
               .size(5.dp)
               .background(TextSecondary, CircleShape),
           )
+          val actionColor = TextPrimary
+          val detailColor = TextSecondary
           Text(
             text = buildAnnotatedString {
-              withStyle(SpanStyle(color = TextPrimary, fontWeight = FontWeight.SemiBold)) {
+              withStyle(SpanStyle(color = actionColor, fontWeight = FontWeight.SemiBold)) {
                 append(item.action)
               }
-              withStyle(SpanStyle(color = TextSecondary)) {
+              withStyle(SpanStyle(color = detailColor)) {
                 append("：${item.detail}")
               }
             },

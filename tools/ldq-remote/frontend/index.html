@@ -4,6 +4,19 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LDQ远程</title>
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem("ldq_ui_theme") || "dark";
+        var effective = mode === "system"
+          ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : (mode === "light" ? "light" : "dark");
+        document.documentElement.dataset.theme = effective;
+        document.documentElement.dataset.themeMode = mode;
+        document.documentElement.style.colorScheme = effective;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -195,6 +208,20 @@
         </header>
 
         <div class="settings-scroll">
+          <div class="card form-section">
+            <div class="utility-head">
+              <div>
+                <div class="section-label">外观与主题</div>
+                <div class="switch-sub">切换应用的浅色 / 深色界面，或自动跟随系统深浅色模式</div>
+              </div>
+              <div id="uiThemeSegmented" class="theme-segmented" role="radiogroup" aria-label="外观与主题">
+                <button type="button" class="theme-seg-btn" data-theme-mode="light" role="radio" aria-checked="false">浅色</button>
+                <button type="button" class="theme-seg-btn active" data-theme-mode="dark" role="radio" aria-checked="true">深色</button>
+                <button type="button" class="theme-seg-btn" data-theme-mode="system" role="radio" aria-checked="false">跟随系统</button>
+              </div>
+            </div>
+          </div>
+
           <div class="card form-section">
             <div class="relay-list-block">
               <div class="utility-head relay-head-wrap">

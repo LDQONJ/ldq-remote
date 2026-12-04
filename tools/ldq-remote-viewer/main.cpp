@@ -80,15 +80,23 @@ void enablePerMonitorDpiAwareness() {
   }
 }
 
-void enableDarkTitlebar(HWND hwnd) {
+void applyViewerWindowTheme(HWND hwnd, bool lightTheme) {
+  if (!hwnd) return;
   HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
   if (!dwm) return;
   auto fn = reinterpret_cast<DwmSetWindowAttrFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
   if (fn) {
-    BOOL dark = TRUE;
+    BOOL dark = lightTheme ? FALSE : TRUE;
     // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+)
     fn(hwnd, 20, &dark, sizeof(dark));
     fn(hwnd, 19, &dark, sizeof(dark));
+    // DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35, DWMWA_TEXT_COLOR = 36 (Win11+)
+    COLORREF captionCol = lightTheme ? RGB(244, 245, 247) : RGB(10, 10, 12);
+    COLORREF textCol = lightTheme ? RGB(17, 24, 39) : RGB(250, 250, 250);
+    COLORREF borderCol = lightTheme ? RGB(226, 228, 234) : RGB(39, 39, 46);
+    fn(hwnd, 35, &captionCol, sizeof(captionCol));
+    fn(hwnd, 36, &textCol, sizeof(textCol));
+    fn(hwnd, 34, &borderCol, sizeof(borderCol));
   }
   FreeLibrary(dwm);
 }
@@ -1466,6 +1474,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (const auto& m : batch) {
           if (m.cmd == "stats") {
             app->telemetry = m.telemetry;
+            if (m.telemetry.hasTheme) {
+              if (!m.telemetry.themeMode.empty()) {
+                app->cfg.themeMode = ldq_viewer::normalizeViewerThemeMode(m.telemetry.themeMode);
+              }
+              const bool nextLight = m.telemetry.lightTheme;
+              if (nextLight != app->cfg.lightTheme) {
+                app->cfg.lightTheme = nextLight;
+                applyViewerWindowTheme(hwnd, nextLight);
+                app->hud.setLightTheme(nextLight);
+              }
+            }
             if (m.telemetry.hasPortForwards) {
               app->cfg.portForwards = m.telemetry.portForwards;
             }
@@ -1537,6 +1556,19 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refreshHudState(app);
           } else if (m.cmd == "set_intercept" && m.hasInterceptEnabled) {
             applyInterceptToggle(app, m.interceptEnabled, false);
+          } else if (m.cmd == "set_theme") {
+            if (!m.themeMode.empty()) {
+              app->cfg.themeMode = ldq_viewer::normalizeViewerThemeMode(m.themeMode);
+            }
+            const bool nextLight = m.hasTheme
+                ? m.lightTheme
+                : ldq_viewer::resolveViewerEffectiveLightTheme(
+                      app->cfg.themeMode, app->cfg.lightTheme, ldq_viewer::detectWindowsAppsUseLightTheme());
+            if (nextLight != app->cfg.lightTheme) {
+              app->cfg.lightTheme = nextLight;
+              applyViewerWindowTheme(hwnd, nextLight);
+              app->hud.setLightTheme(nextLight);
+            }
           } else if (m.cmd == "close") {
             app->userClosed = true;
             DestroyWindow(hwnd);
@@ -1570,6 +1602,19 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
       }
       return 0;
+
+    case WM_SETTINGCHANGE:
+      if (app && lp != 0 &&
+          lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0 &&
+          ldq_viewer::normalizeViewerThemeMode(app->cfg.themeMode) == "system") {
+        const bool nextLight = ldq_viewer::detectWindowsAppsUseLightTheme();
+        if (nextLight != app->cfg.lightTheme) {
+          app->cfg.lightTheme = nextLight;
+          applyViewerWindowTheme(hwnd, nextLight);
+          app->hud.setLightTheme(nextLight);
+        }
+      }
+      return DefWindowProcW(hwnd, msg, wp, lp);
 
     case WM_CLOSE:
       if (app) {
@@ -1632,6 +1677,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       return 3;
     }
   }
+  cfg.themeMode = ldq_viewer::normalizeViewerThemeMode(cfg.themeMode);
+  cfg.lightTheme = ldq_viewer::resolveViewerEffectiveLightTheme(
+      cfg.themeMode, cfg.lightTheme, ldq_viewer::detectWindowsAppsUseLightTheme());
 
   auto app = std::make_unique<ViewerApp>();
   app->hInst = hInst;
@@ -1654,7 +1702,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
       GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  wc.hbrBackground = CreateSolidBrush(RGB(10, 10, 12));
+  wc.hbrBackground = CreateSolidBrush(app->cfg.lightTheme ? RGB(244, 245, 247) : RGB(10, 10, 12));
   wc.lpszClassName = L"LDQRemoteViewerWnd";
   RegisterClassExW(&wc);
 
@@ -1716,7 +1764,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
   }
 
-  enableDarkTitlebar(app->mainHwnd);
+  applyViewerWindowTheme(app->mainHwnd, app->cfg.lightTheme);
   if (cfg.transportMode != "DIRECT_TCP") {
     enableWindowFileDrop(app->mainHwnd);
   }
@@ -1901,6 +1949,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     PostMessageW(app->mainHwnd, kMsgResyncIntercept, app->isDirectStream ? 0 : 1, 0);
   };
   app->hud.create(app->mainHwnd, hInst, std::move(hudCb));
+  app->hud.setLightTheme(app->cfg.lightTheme);
   app->interceptor.setClickResumeExcludeWindows(
       {app->hud.capsuleWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
 

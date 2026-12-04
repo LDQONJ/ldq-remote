@@ -46,6 +46,8 @@ type viewerInitPayload struct {
 	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
+	ThemeMode           string                   `json:"themeMode,omitempty"`
+	LightTheme          bool                     `json:"lightTheme"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
@@ -83,6 +85,8 @@ type viewerStatsPayload struct {
 	PortForwards              []tunnel.PortForwardRule       `json:"portForwards"`
 	PortForwardStatuses       []tunnel.PortForwardRuleStatus `json:"portForwardStatuses"`
 	ReverseForwardUnsupported bool                           `json:"reverseForwardUnsupported,omitempty"`
+	ThemeMode                 string                         `json:"themeMode,omitempty"`
+	LightTheme                *bool                          `json:"lightTheme,omitempty"`
 }
 
 type viewerInboundCmd struct {
@@ -329,6 +333,14 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 	if fwdStatuses == nil {
 		fwdStatuses = []tunnel.PortForwardRuleStatus{}
 	}
+	var themeMode string
+	var lightTheme *bool
+	if b.app != nil {
+		m := b.app.GetUITheme()
+		lt := b.app.ResolveEffectiveIsLightTheme(m)
+		themeMode = m
+		lightTheme = &lt
+	}
 	b.sendJSON(viewerStatsPayload{
 		Cmd:                       "stats",
 		Connected:                 view.Active,
@@ -351,6 +363,8 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 		PortForwards:              fwdRules,
 		PortForwardStatuses:       fwdStatuses,
 		ReverseForwardUnsupported: view.ReverseForwardUnsupported,
+		ThemeMode:                 themeMode,
+		LightTheme:                lightTheme,
 	})
 }
 
@@ -400,6 +414,14 @@ func (b *viewerSessionBridge) SendSetIntercept(enabled bool) {
 	})
 }
 
+func (b *viewerSessionBridge) SendTheme(mode string, isLight bool) {
+	b.sendJSON(map[string]any{
+		"cmd":        "set_theme",
+		"themeMode":  normalizeUIThemeMode(mode),
+		"lightTheme": isLight,
+	})
+}
+
 func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 	b.sendJSON(map[string]any{
 		"cmd":               "stream_config",
@@ -444,6 +466,10 @@ func (b *viewerSessionBridge) Close() {
 }
 
 func buildViewerInitPayload(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken string) viewerInitPayload {
+	return buildViewerInitPayloadWithTheme(profile, targetHost, targetPort, ctrlAddr, ctrlToken, uiThemeDark, false)
+}
+
+func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken, themeMode string, lightTheme bool) viewerInitPayload {
 	cleanHost := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(targetHost, "["), "]"))
 	if targetPort <= 0 || targetPort > 65535 {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
@@ -481,6 +507,8 @@ func buildViewerInitPayload(profile RemoteHostProfile, targetHost string, target
 		AutoUnlockWindows:   profile.AutoUnlockWindows,
 		LockOnDisconnect:    profile.LockOnDisconnect,
 		BlockHostInput:      profile.BlockHostInput,
+		ThemeMode:           normalizeUIThemeMode(themeMode),
+		LightTheme:          lightTheme,
 		PortForwards:        tunnel.NormalizePortForwardRules(profile.PortForwards),
 	}
 }
@@ -494,7 +522,13 @@ func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostPr
 		return rdpLaunchResult{}, err
 	}
 
-	payload := buildViewerInitPayload(profile, targetHost, targetPort, bridge.Addr(), bridge.token)
+	themeMode := uiThemeDark
+	isLight := false
+	if app != nil {
+		themeMode = app.GetUITheme()
+		isLight = app.ResolveEffectiveIsLightTheme(themeMode)
+	}
+	payload := buildViewerInitPayloadWithTheme(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		bridge.Close()

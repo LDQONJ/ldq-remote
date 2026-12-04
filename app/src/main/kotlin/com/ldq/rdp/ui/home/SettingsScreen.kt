@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayPoolEntry
@@ -69,12 +70,15 @@ import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.ReleaseNotesMarkdown
+import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
+import com.ldq.rdp.ui.theme.AppThemeMode
+import com.ldq.rdp.ui.theme.AppThemePreferences
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.StatusDanger
@@ -235,6 +239,7 @@ fun SettingsScreen(
 ) {
   BackHandler(onBack = onBack)
   val context = LocalContext.current
+  val currentThemeMode by AppThemePreferences.themeFlow(context).collectAsStateWithLifecycle()
   val textFieldColors = minimalTextFieldColors()
 
   var draftVisible by remember(startWithAddRelayDraft) { mutableStateOf(startWithAddRelayDraft) }
@@ -335,6 +340,43 @@ fun SettingsScreen(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
+        // Section 0: Appearance & Theme
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "外观与主题",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+              )
+              Text(
+                text = "切换应用的浅色 / 深色界面，或自动跟随系统深浅色模式",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            }
+            val themeModes = AppThemeMode.entries
+            val selectedThemeIndex = themeModes.indexOf(currentThemeMode).coerceAtLeast(0)
+            SegmentedControl(
+              options = themeModes.map { it.displayLabel },
+              selectedIndex = selectedThemeIndex,
+              onSelect = { idx ->
+                val target = themeModes.getOrElse(idx) { AppThemeMode.DARK }
+                AppThemePreferences.setThemeMode(context, target)
+              },
+            )
+          }
+        }
+
         // Section 1: Global Named Relay Pool
         Surface(
           modifier = Modifier.fillMaxWidth(),

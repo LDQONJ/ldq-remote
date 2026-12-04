@@ -148,6 +148,11 @@ type App struct {
 	fileHelperMu    sync.Mutex
 	iconExtractor   *winShellIconCache
 	remoteFileEdits *remoteFileEditManager
+
+	uiMu               sync.Mutex
+	uiPrefsLoaded      bool
+	uiPrefs            uiPreferences
+	systemLightThemeFn func() bool
 }
 
 type serviceMetaEntry struct {
@@ -291,6 +296,8 @@ func (a *App) shutdown(_ context.Context) {
 }
 
 func (a *App) onDomReady(_ context.Context) {
+	mode := a.GetUITheme()
+	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	if a.startMinimized || a.quitting.Load() || !a.windowVisible.Load() {
 		return
 	}
@@ -308,6 +315,7 @@ func (a *App) ensureForegroundWindowAfterShow(seq uint64) {
 		}
 		hwnd := findOwnMainWindow(mainWindowTitle)
 		if hwnd != 0 && isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
+			applyMainWindowDWMTheme(hwnd, a.IsLightTheme())
 			bringWindowToForeground(hwnd)
 			return
 		}
@@ -325,6 +333,8 @@ func (a *App) ShowWindow() {
 		runtime.WindowUnminimise(a.ctx)
 	}
 	runtime.WindowShow(a.ctx)
+	mode := a.GetUITheme()
+	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	go a.ensureForegroundWindowAfterShow(seq)
 }
 

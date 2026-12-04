@@ -25,9 +25,10 @@ const (
 	wmMouseMove      = 0x0200
 	wmLButtonDown    = 0x0201
 	wmMouseLeave     = 0x02A3
-	wmAppSyncCascade = 0x8000 + 61
-	wmAppHideCascade = 0x8000 + 62
-	wmAppQuitCascade = 0x8000 + 63
+	wmAppSyncCascade  = 0x8000 + 61
+	wmAppHideCascade  = 0x8000 + 62
+	wmAppQuitCascade  = 0x8000 + 63
+	wmAppRefreshTheme = 0x8000 + 64
 
 	csVRedraw    = 0x0001
 	csHRedraw    = 0x0002
@@ -269,6 +270,22 @@ func (c *extendCascadeController) Close() {
 	}
 }
 
+func (c *extendCascadeController) isLightTheme() bool {
+	return c != nil && c.app != nil && c.app.IsLightTheme()
+}
+
+func (c *extendCascadeController) RefreshTheme() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	hwnd := c.subHwnd
+	c.mu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppRefreshTheme, 0, 0)
+	}
+}
+
 func (c *extendCascadeController) runLoop(readyCh chan<- error) {
 	stdruntime.LockOSThread()
 	defer stdruntime.UnlockOSThread()
@@ -317,8 +334,9 @@ func (c *extendCascadeController) runLoop(readyCh chan<- error) {
 
 	subH := windows.Handle(subRaw)
 	detH := windows.Handle(detailRaw)
-	applyCascadeWindowChrome(subH)
-	applyCascadeWindowChrome(detH)
+	isLight := c.isLightTheme()
+	applyCascadeWindowChrome(subH, isLight)
+	applyCascadeWindowChrome(detH, isLight)
 
 	cascadeCtrlMapMu.Lock()
 	cascadeCtrlByWnd[subH] = c
@@ -353,12 +371,18 @@ func (c *extendCascadeController) runLoop(readyCh chan<- error) {
 	c.mu.Unlock()
 }
 
-func applyCascadeWindowChrome(hwnd windows.Handle) {
+func applyCascadeWindowChrome(hwnd windows.Handle, isLight bool) {
 	if hwnd == 0 {
 		return
 	}
 	corner := uint32(dwmCornerRound)
 	borderCol := colorRGB(63, 63, 70)
+	darkMode := uint32(1)
+	if isLight {
+		borderCol = colorRGB(212, 216, 224)
+		darkMode = 0
+	}
+	_, _, _ = procDwmSetWindowAttr.Call(uintptr(hwnd), dwmAttrUseImmersiveDarkMode, uintptr(unsafe.Pointer(&darkMode)), 4)
 	_, _, _ = procDwmSetWindowAttr.Call(uintptr(hwnd), dwmAttrCornerPreference, uintptr(unsafe.Pointer(&corner)), 4)
 	_, _, _ = procDwmSetWindowAttr.Call(uintptr(hwnd), dwmAttrBorderColor, uintptr(unsafe.Pointer(&borderCol)), 4)
 }
@@ -379,6 +403,9 @@ func (c *extendCascadeController) handleMsg(hwnd windows.Handle, msg uint32, wPa
 		}
 	case wmAppSyncCascade:
 		c.syncOnUIThread()
+		return 0
+	case wmAppRefreshTheme:
+		c.refreshThemeOnUIThread()
 		return 0
 	case wmAppHideCascade:
 		c.hideOnUIThread()
@@ -436,6 +463,22 @@ func (c *extendCascadeController) hideOnUIThread() {
 	}
 }
 
+func (c *extendCascadeController) refreshThemeOnUIThread() {
+	c.mu.Lock()
+	subH := c.subHwnd
+	detH := c.detailHwnd
+	c.mu.Unlock()
+	isLight := c.isLightTheme()
+	if subH != 0 {
+		applyCascadeWindowChrome(subH, isLight)
+		_, _, _ = procInvalidate.Call(uintptr(subH), 0, 0)
+	}
+	if detH != 0 {
+		applyCascadeWindowChrome(detH, isLight)
+		_, _, _ = procInvalidate.Call(uintptr(detH), 0, 0)
+	}
+}
+
 func (c *extendCascadeController) syncOnUIThread() {
 	c.mu.Lock()
 	req := c.req
@@ -489,7 +532,9 @@ func (c *extendCascadeController) syncOnUIThread() {
 	}
 	c.mu.Unlock()
 
+	isLight := c.isLightTheme()
 	if subH != 0 {
+		applyCascadeWindowChrome(subH, isLight)
 		_, _, _ = procSetWindowPos.Call(
 			uintptr(subH),
 			hwndTopmost,
@@ -500,6 +545,7 @@ func (c *extendCascadeController) syncOnUIThread() {
 	}
 	if detH != 0 {
 		if detW > 0 && detHpx > 0 {
+			applyCascadeWindowChrome(detH, isLight)
 			_, _, _ = procSetWindowPos.Call(
 				uintptr(detH),
 				hwndTopmost,
@@ -794,7 +840,29 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 	bmpRaw, _, _ := procCreateCompatBitmap.Call(uintptr(hdc), uintptr(w), uintptr(h))
 	oldBmp, _, _ := procSelectObject.Call(memDCRaw, bmpRaw)
 
-	bgBrush, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(23, 23, 28)))
+	isLight := c.isLightTheme()
+	bgRGB := colorRGB(23, 23, 28)
+	hoverRGB := colorRGB(39, 39, 46)
+	dangerHoverRGB := colorRGB(58, 25, 31)
+	divRGB := colorRGB(39, 39, 42)
+	dotRGB := colorRGB(96, 165, 250)
+	baseTextRGB := colorRGB(250, 250, 250)
+	dangerTextRGB := colorRGB(252, 165, 165)
+	arrowTextRGB := colorRGB(161, 161, 170)
+	borderRGB := colorRGB(63, 63, 70)
+	if isLight {
+		bgRGB = colorRGB(255, 255, 255)
+		hoverRGB = colorRGB(238, 240, 245)
+		dangerHoverRGB = colorRGB(254, 226, 226)
+		divRGB = colorRGB(226, 228, 234)
+		dotRGB = colorRGB(37, 99, 235)
+		baseTextRGB = colorRGB(17, 24, 39)
+		dangerTextRGB = colorRGB(220, 38, 38)
+		arrowTextRGB = colorRGB(100, 116, 139)
+		borderRGB = colorRGB(212, 216, 224)
+	}
+
+	bgBrush, _, _ := procCreateSolidBrush.Call(uintptr(bgRGB))
 	_, _, _ = procFillRect.Call(memDCRaw, uintptr(unsafe.Pointer(&rc)), bgBrush)
 	_, _, _ = procDeleteObject.Call(bgBrush)
 
@@ -820,10 +888,10 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 	oldFont, _, _ := procSelectObject.Call(memDCRaw, fontRaw)
 	_, _, _ = procSetBkMode.Call(memDCRaw, transparentMode)
 
-	hoverBrush, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(39, 39, 46)))
-	dangerHoverBrush, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(58, 25, 31)))
-	divBrush, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(39, 39, 42)))
-	dotBrush, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(96, 165, 250)))
+	hoverBrush, _, _ := procCreateSolidBrush.Call(uintptr(hoverRGB))
+	dangerHoverBrush, _, _ := procCreateSolidBrush.Call(uintptr(dangerHoverRGB))
+	divBrush, _, _ := procCreateSolidBrush.Call(uintptr(divRGB))
+	dotBrush, _, _ := procCreateSolidBrush.Call(uintptr(dotRGB))
 	nullPenObj, _, _ := procGetStockObject.Call(nullPen)
 	oldPen, _, _ := procSelectObject.Call(memDCRaw, nullPenObj)
 	roundR := int32(math.Round(12 * scale))
@@ -861,9 +929,9 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 			_, _, _ = procSelectObject.Call(memDCRaw, oldBr)
 		}
 
-		textColor := colorRGB(250, 250, 250)
+		textColor := baseTextRGB
 		if it.Danger && isHovered {
-			textColor = colorRGB(252, 165, 165)
+			textColor = dangerTextRGB
 		}
 		_, _, _ = procSetTextColor.Call(memDCRaw, uintptr(textColor))
 		labelLeft := r.Left + int32(math.Round(10*scale))
@@ -885,7 +953,7 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 		)
 
 		if it.HasArrow {
-			_, _, _ = procSetTextColor.Call(memDCRaw, uintptr(colorRGB(161, 161, 170)))
+			_, _, _ = procSetTextColor.Call(memDCRaw, uintptr(arrowTextRGB))
 			arrRc := winRect{Left: r.Right - int32(math.Round(18*scale)), Top: r.Top, Right: r.Right - int32(math.Round(8*scale)), Bottom: r.Bottom}
 			arrPtr, _ := windows.UTF16PtrFromString("›")
 			_, _, _ = procDrawTextW.Call(
@@ -907,7 +975,7 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 	_, _, _ = procDeleteObject.Call(fontRaw)
 
 	// Draw subtle 1px border around full popup rect (fallback for Win10 / crisp outline).
-	borderBr, _, _ := procCreateSolidBrush.Call(uintptr(colorRGB(63, 63, 70)))
+	borderBr, _, _ := procCreateSolidBrush.Call(uintptr(borderRGB))
 	_, _, _ = procFrameRect.Call(memDCRaw, uintptr(unsafe.Pointer(&rc)), borderBr)
 	_, _, _ = procDeleteObject.Call(borderBr)
 

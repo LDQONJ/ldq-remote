@@ -37,13 +37,12 @@ import androidx.compose.ui.unit.sp
 import com.ldq.rdp.ui.theme.AppBackground
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LdqColorPalette
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
-
-private val MarkdownLinkColor = Color(0xFF7DD3FC)
-private val MarkdownInlineCodeBg = Color(0xFF121216)
 
 internal sealed interface MarkdownBlock {
   data class Heading(val level: Int, val inlines: List<MarkdownInline>) : MarkdownBlock
@@ -489,53 +488,60 @@ private fun scanBareUrl(text: String, startIdx: Int): Pair<String, Int> {
 private fun buildMarkdownAnnotatedString(
   inlines: List<MarkdownInline>,
   baseColor: Color,
-  inlineCodeColor: Color = TextPrimary,
-): AnnotatedString = buildAnnotatedString {
-  fun appendInlines(items: List<MarkdownInline>) {
-    for (node in items) {
-      when (node) {
-        is MarkdownInline.Text -> append(node.value)
-        is MarkdownInline.Strong -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = TextPrimary)) {
-          appendInlines(node.children)
-        }
-        is MarkdownInline.Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-          appendInlines(node.children)
-        }
-        is MarkdownInline.Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = TextMuted)) {
-          appendInlines(node.children)
-        }
-        is MarkdownInline.Code -> {
-          withStyle(
-            SpanStyle(
-              fontFamily = FontFamily.Monospace,
-              color = inlineCodeColor,
-              background = MarkdownInlineCodeBg,
-            )
-          ) {
-            append(" ${node.value} ")
-          }
-        }
-        is MarkdownInline.Link -> {
-          withLink(
-            LinkAnnotation.Url(
-              url = node.url,
-              styles = TextLinkStyles(
-                style = SpanStyle(
-                  color = MarkdownLinkColor,
-                  textDecoration = TextDecoration.Underline,
-                ),
-              ),
-            )
-          ) {
+  palette: LdqColorPalette,
+  inlineCodeColor: Color = palette.textPrimary,
+): AnnotatedString {
+  val strongColor = palette.textPrimary
+  val strikeColor = palette.textMuted
+  val inlineCodeBg = palette.markdownInlineCodeBg
+  val linkColor = palette.markdownLink
+  return buildAnnotatedString {
+    fun appendInlines(items: List<MarkdownInline>) {
+      for (node in items) {
+        when (node) {
+          is MarkdownInline.Text -> append(node.value)
+          is MarkdownInline.Strong -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = strongColor)) {
             appendInlines(node.children)
+          }
+          is MarkdownInline.Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+            appendInlines(node.children)
+          }
+          is MarkdownInline.Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = strikeColor)) {
+            appendInlines(node.children)
+          }
+          is MarkdownInline.Code -> {
+            withStyle(
+              SpanStyle(
+                fontFamily = FontFamily.Monospace,
+                color = inlineCodeColor,
+                background = inlineCodeBg,
+              )
+            ) {
+              append(" ${node.value} ")
+            }
+          }
+          is MarkdownInline.Link -> {
+            withLink(
+              LinkAnnotation.Url(
+                url = node.url,
+                styles = TextLinkStyles(
+                  style = SpanStyle(
+                    color = linkColor,
+                    textDecoration = TextDecoration.Underline,
+                  ),
+                ),
+              )
+            ) {
+              appendInlines(node.children)
+            }
           }
         }
       }
     }
-  }
 
-  withStyle(SpanStyle(color = baseColor)) {
-    appendInlines(inlines)
+    withStyle(SpanStyle(color = baseColor)) {
+      appendInlines(inlines)
+    }
   }
 }
 
@@ -546,6 +552,7 @@ fun ReleaseNotesMarkdown(
 ) {
   val blocks = remember(markdown) { parseReleaseNotesMarkdown(markdown) }
   if (blocks.isEmpty()) return
+  val palette = LocalLdqPalette.current
 
   SelectionContainer {
     Column(
@@ -561,7 +568,7 @@ fun ReleaseNotesMarkdown(
               else -> MaterialTheme.typography.bodyMedium.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             }
             Text(
-              text = buildMarkdownAnnotatedString(block.inlines, TextPrimary),
+              text = buildMarkdownAnnotatedString(block.inlines, TextPrimary, palette),
               style = style,
               color = TextPrimary,
               modifier = Modifier.padding(top = 2.dp),
@@ -570,7 +577,7 @@ fun ReleaseNotesMarkdown(
 
           is MarkdownBlock.Paragraph -> {
             Text(
-              text = buildMarkdownAnnotatedString(block.inlines, TextSecondary),
+              text = buildMarkdownAnnotatedString(block.inlines, TextSecondary, palette),
               style = MaterialTheme.typography.bodySmall,
               lineHeight = 18.sp,
             )
@@ -595,7 +602,7 @@ fun ReleaseNotesMarkdown(
                 color = markerColor,
               )
               Text(
-                text = buildMarkdownAnnotatedString(block.inlines, TextSecondary),
+                text = buildMarkdownAnnotatedString(block.inlines, TextSecondary, palette),
                 style = MaterialTheme.typography.bodySmall,
                 lineHeight = 18.sp,
                 modifier = Modifier.weight(1f),
@@ -616,7 +623,7 @@ fun ReleaseNotesMarkdown(
                 color = TextMuted,
               )
               Text(
-                text = buildMarkdownAnnotatedString(block.inlines, TextSecondary),
+                text = buildMarkdownAnnotatedString(block.inlines, TextSecondary, palette),
                 style = MaterialTheme.typography.bodySmall,
                 lineHeight = 18.sp,
                 modifier = Modifier.weight(1f),
@@ -640,7 +647,7 @@ fun ReleaseNotesMarkdown(
               Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 block.lines.forEach { quoteLine ->
                   Text(
-                    text = buildMarkdownAnnotatedString(quoteLine, TextMuted),
+                    text = buildMarkdownAnnotatedString(quoteLine, TextMuted, palette),
                     style = MaterialTheme.typography.bodySmall,
                     lineHeight = 17.sp,
                   )

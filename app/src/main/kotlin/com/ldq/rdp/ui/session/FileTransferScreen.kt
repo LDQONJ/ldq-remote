@@ -108,6 +108,7 @@ import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
@@ -1131,8 +1132,9 @@ internal fun FileTransferScreen(
     activeDrag?.let { drag ->
       val localOffset = drag.currentRootPos - screenRootOffset
       val readyToDrop = drag.targetSide != null
+      val palette = LocalLdqPalette.current
       Surface(
-        color = if (readyToDrop) Color(0xEE183223) else Color(0xEE1D1D24),
+        color = if (readyToDrop) palette.dragGhostBgReady else palette.dragGhostBgIdle,
         border = BorderStroke(1.dp, if (readyToDrop) StatusSuccess else AccentWhite),
         shape = RoundedCornerShape(12.dp),
         shadowElevation = 12.dp,
@@ -1853,7 +1855,7 @@ private fun FileExplorerPane(
       // Drop target overlay banner at bottom of highlighted pane
       if (isDragTargetHighlighted && !dropBannerText.isNullOrBlank()) {
         Surface(
-          color = Color(0xD9102A1C),
+          color = LocalLdqPalette.current.dragGhostBgReady,
           border = BorderStroke(1.dp, StatusSuccess),
           shape = RoundedCornerShape(9.dp),
           modifier = Modifier
@@ -2037,6 +2039,7 @@ private fun SelectionCheckBox(
     contentAlignment = Alignment.Center,
   ) {
     if (checked) {
+      val checkTint = AccentOnWhite
       Canvas(modifier = Modifier.size(11.dp)) {
         val p = Path().apply {
           moveTo(size.width * 0.14f, size.height * 0.52f)
@@ -2045,7 +2048,7 @@ private fun SelectionCheckBox(
         }
         drawPath(
           path = p,
-          color = AccentOnWhite,
+          color = checkTint,
           style = Stroke(width = 2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
       }
@@ -2059,6 +2062,12 @@ private fun FileTypeVectorIcon(
   isDir: Boolean,
   modifier: Modifier = Modifier,
 ) {
+  val palette = LocalLdqPalette.current
+  val driveTint = palette.driveAccent
+  val dirFillTint = palette.dirFill
+  val dirStrokeTint = palette.dirStroke
+  val docStrokeTint = TextSecondary
+  val docLineTint = TextMuted
   Canvas(modifier = modifier) {
     val w = size.width
     val h = size.height
@@ -2066,14 +2075,14 @@ private fun FileTypeVectorIcon(
       isDrive -> {
         val stroke = Stroke(width = 1.6f)
         drawRoundRect(
-          color = Color(0xFF60A5FA),
+          color = driveTint,
           topLeft = Offset(w * 0.1f, h * 0.24f),
           size = Size(w * 0.8f, h * 0.52f),
           cornerRadius = CornerRadius(3f, 3f),
           style = stroke,
         )
         drawCircle(
-          color = Color(0xFF60A5FA),
+          color = driveTint,
           radius = w * 0.06f,
           center = Offset(w * 0.72f, h * 0.5f),
         )
@@ -2088,10 +2097,10 @@ private fun FileTypeVectorIcon(
           lineTo(w * 0.08f, h * 0.82f)
           close()
         }
-        drawPath(path = path, color = Color(0xFFF59E0B).copy(alpha = 0.22f))
+        drawPath(path = path, color = dirFillTint)
         drawPath(
           path = path,
-          color = Color(0xFFFBBF24),
+          color = dirStrokeTint,
           style = Stroke(width = 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
       }
@@ -2106,17 +2115,17 @@ private fun FileTypeVectorIcon(
         }
         drawPath(
           path = docPath,
-          color = TextSecondary,
+          color = docStrokeTint,
           style = Stroke(width = 1.6f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
         drawLine(
-          color = TextMuted,
+          color = docLineTint,
           start = Offset(w * 0.33f, h * 0.50f),
           end = Offset(w * 0.68f, h * 0.50f),
           strokeWidth = 1.4f,
         )
         drawLine(
-          color = TextMuted,
+          color = docLineTint,
           start = Offset(w * 0.33f, h * 0.67f),
           end = Offset(w * 0.62f, h * 0.67f),
           strokeWidth = 1.4f,

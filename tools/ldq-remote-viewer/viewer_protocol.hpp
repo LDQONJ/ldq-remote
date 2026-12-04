@@ -58,6 +58,9 @@ struct ViewerTelemetry {
   bool relayDisabled = false;
   bool reverseForwardUnsupported = false;
   bool hasPortForwards = false;
+  bool hasTheme = false;
+  bool lightTheme = false;
+  std::string themeMode;
   std::string modeLabel;
   std::string activeRoute;
   std::string activeAddr;
@@ -107,6 +110,8 @@ struct ViewerConfig {
   bool autoUnlockWindows = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
+  std::string themeMode = "dark";
+  bool lightTheme = false;
   std::vector<PortForwardRule> portForwards;
 };
 
@@ -498,6 +503,8 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
     else if (k == "lockOnDisconnect") cfg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
+    else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
+    else if (k == "lightTheme") cfg.lightTheme = (v == "true");
     else if (k == "portForwards" && isCont) parsePortForwardRuleArrayJson(v, cfg.portForwards);
   });
 }
@@ -562,6 +569,9 @@ struct ControlMessage {
   bool redirectClipboard = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
+  bool hasTheme = false;
+  std::string themeMode;
+  bool lightTheme = false;
 };
 
 inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg) {
@@ -613,7 +623,66 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
     else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") msg.blockHostInput = (v == "true");
+    else if (k == "themeMode") {
+      msg.themeMode = v;
+      msg.telemetry.themeMode = v;
+    } else if (k == "lightTheme") {
+      const bool lt = (v == "true");
+      msg.lightTheme = lt;
+      msg.hasTheme = true;
+      msg.telemetry.lightTheme = lt;
+      msg.telemetry.hasTheme = true;
+    }
   });
+}
+
+inline std::string normalizeViewerThemeMode(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (s == "light") return "light";
+  if (s == "system" || s == "auto") return "system";
+  return "dark";
+}
+
+inline bool detectWindowsAppsUseLightTheme() {
+  HMODULE adv = ::LoadLibraryW(L"advapi32.dll");
+  if (!adv) return true;
+  using RegOpenKeyExWFn = LONG(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+  using RegQueryValueExWFn = LONG(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+  using RegCloseKeyFn = LONG(WINAPI*)(HKEY);
+  auto openFn = reinterpret_cast<RegOpenKeyExWFn>(::GetProcAddress(adv, "RegOpenKeyExW"));
+  auto queryFn = reinterpret_cast<RegQueryValueExWFn>(::GetProcAddress(adv, "RegQueryValueExW"));
+  auto closeFn = reinterpret_cast<RegCloseKeyFn>(::GetProcAddress(adv, "RegCloseKey"));
+  bool isLight = true;
+  if (openFn && queryFn && closeFn) {
+    HKEY key = nullptr;
+    if (openFn(HKEY_CURRENT_USER,
+               L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+               0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS && key) {
+      DWORD val = 1;
+      DWORD type = 0;
+      DWORD size = sizeof(val);
+      if (queryFn(key, L"AppsUseLightTheme", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size) == ERROR_SUCCESS &&
+          (type == REG_DWORD || type == REG_BINARY) && size >= sizeof(DWORD)) {
+        isLight = (val != 0);
+      }
+      closeFn(key);
+    }
+  }
+  ::FreeLibrary(adv);
+  return isLight;
+}
+
+inline bool resolveViewerEffectiveLightTheme(const std::string& mode, bool fallbackLight, bool systemLight) {
+  if (mode.empty()) return fallbackLight;
+  const std::string norm = normalizeViewerThemeMode(mode);
+  if (norm == "light") return true;
+  if (norm == "system") return systemLight;
+  return false;
 }
 
 inline std::wstring utf8ToWide(const std::string& s) {

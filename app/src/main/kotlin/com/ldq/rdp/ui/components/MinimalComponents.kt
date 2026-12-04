@@ -90,6 +90,7 @@ import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
 import com.ldq.rdp.ui.theme.BorderStrong
 import com.ldq.rdp.ui.theme.HairlineBorder
+import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.SurfaceBase
 import com.ldq.rdp.ui.theme.SurfaceElevated
@@ -395,6 +396,9 @@ fun MinimalSlider(
       },
     contentAlignment = Alignment.Center,
   ) {
+    val inactiveColor = BorderStrong.copy(alpha = if (enabled) 0.72f else 0.35f)
+    val activeColor = if (enabled) AccentWhite else TextMuted
+    val thumbHaloColor = AppBackground
     Canvas(modifier = Modifier.fillMaxWidth().height(24.dp)) {
       val padPx = 7.dp.toPx()
       val centerY = size.height / 2f
@@ -402,8 +406,6 @@ fun MinimalSlider(
       val endX = (size.width - padPx).coerceAtLeast(startX)
       val activeX = startX + (endX - startX) * fraction
       val trackHeightPx = 3.5.dp.toPx()
-      val inactiveColor = BorderStrong.copy(alpha = if (enabled) 0.72f else 0.35f)
-      val activeColor = if (enabled) AccentWhite else TextMuted
 
       drawLine(
         color = inactiveColor,
@@ -429,7 +431,7 @@ fun MinimalSlider(
         )
       }
       drawCircle(
-        color = AppBackground,
+        color = thumbHaloColor,
         radius = 7.dp.toPx(),
         center = Offset(activeX, centerY),
       )
@@ -890,8 +892,10 @@ fun WindowsOsBadge(
   online: Boolean,
   modifier: Modifier = Modifier,
 ) {
-  val bg = if (online) Color(0x263B82F6) else Color(0x14A1A1AA)
-  val fg = if (online) Color(0xFF60A5FA) else TextMuted
+  val palette = LocalLdqPalette.current
+  val offlineBg = if (palette.isLight) Color(0x146B7280) else Color(0x14A1A1AA)
+  val bg = if (online) palette.osWindowsBgOnline else offlineBg
+  val fg = if (online) palette.osWindowsFgOnline else TextMuted
   Box(
     modifier = modifier
       .size(18.dp)
@@ -915,16 +919,17 @@ fun WindowsOsBadge(
 fun AndroidOsBadge(
   modifier: Modifier = Modifier,
 ) {
+  val palette = LocalLdqPalette.current
   Box(
     modifier = modifier
       .size(24.dp)
       .clip(RoundedCornerShape(6.dp))
-      .background(Color(0x243DDC84)),
+      .background(palette.osAndroidBg),
     contentAlignment = Alignment.Center,
   ) {
     MinimalVectorIcon(
       glyph = MinimalGlyph.OS_ANDROID,
-      tint = Color(0xFF3DDC84),
+      tint = palette.osAndroidFg,
       modifier = Modifier.size(15.dp),
     )
   }
@@ -946,6 +951,7 @@ fun DeviceWallpaperThumbnail(
   }
   val offlineFilter = if (isOffline) androidx.compose.ui.graphics.ColorFilter.colorMatrix(matrix) else null
 
+  val palette = LocalLdqPalette.current
   val styledModifier = modifier
     .clip(shape)
     .background(Color(0xFF0D1426))
@@ -953,7 +959,13 @@ fun DeviceWallpaperThumbnail(
       if (showBorder) {
         base.border(
           width = 1.dp,
-          color = if (isOffline) Color.White.copy(alpha = 0.05f) else Color.White.copy(alpha = 0.10f),
+          color = if (isOffline) {
+            palette.cardOfflineBorder
+          } else if (palette.isLight) {
+            palette.hairlineBorder
+          } else {
+            Color.White.copy(alpha = 0.10f)
+          },
           shape = shape,
         )
       } else {

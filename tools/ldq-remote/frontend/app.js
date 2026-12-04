@@ -1254,6 +1254,7 @@ function wireEvents() {
   wireExtendEvents();
   wireUpdateEvents();
   wireFileTransferEvents();
+  wireThemeEvents();
 
   const formIds = [
     "cfgRoom", "cfgToken", "cfgBindIP",
@@ -3711,6 +3712,7 @@ async function bootstrap() {
     setTimeout(bootstrap, 30);
     return;
   }
+  await initUITheme(api);
   wireEvents();
   try {
     const savedTab = localStorage.getItem("ldq_active_tab");
@@ -4602,6 +4604,112 @@ function wireUpdateEvents() {
   document.getElementById("resetUpdateMirrorBtn")?.addEventListener("click", () => {
     void applyUpdateMirror("");
   });
+}
+
+const UI_THEME_STORAGE_KEY = "ldq_ui_theme";
+let uiThemeSystemListenerAttached = false;
+
+function normalizeUIThemeMode(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "light") return "light";
+  if (clean === "system" || clean === "auto") return "system";
+  return "dark";
+}
+
+function resolveEffectiveUITheme(mode) {
+  const normalized = normalizeUIThemeMode(mode);
+  if (normalized === "system") {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
+  }
+  return normalized;
+}
+
+function renderUIThemeSelector(mode) {
+  const normalized = normalizeUIThemeMode(mode);
+  const group = document.getElementById("uiThemeSegmented");
+  if (!group) return;
+  group.querySelectorAll(".theme-seg-btn[data-theme-mode]").forEach((btn) => {
+    const active = btn.dataset.themeMode === normalized;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  });
+}
+
+function applyUIThemeLocally(mode) {
+  const normalized = normalizeUIThemeMode(mode);
+  const effective = resolveEffectiveUITheme(normalized);
+  document.documentElement.dataset.theme = effective;
+  document.documentElement.dataset.themeMode = normalized;
+  document.documentElement.style.colorScheme = effective;
+  try {
+    localStorage.setItem(UI_THEME_STORAGE_KEY, normalized);
+  } catch {
+    // Ignore storage error.
+  }
+  renderUIThemeSelector(normalized);
+  return normalized;
+}
+
+async function applyUIThemeMode(mode) {
+  const normalized = applyUIThemeLocally(mode);
+  const api = appApi();
+  if (api?.SetUITheme) {
+    try {
+      await api.SetUITheme(normalized);
+    } catch {
+      // Native theme refresh failure should not block CSS theme switch.
+    }
+  }
+}
+
+function wireThemeEvents() {
+  const group = document.getElementById("uiThemeSegmented");
+  if (group) {
+    group.querySelectorAll(".theme-seg-btn[data-theme-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.themeMode || "dark";
+        void applyUIThemeMode(target);
+      });
+    });
+  }
+  renderUIThemeSelector(document.documentElement.dataset.themeMode || "dark");
+}
+
+async function initUITheme(api) {
+  let saved = "dark";
+  try {
+    saved = localStorage.getItem(UI_THEME_STORAGE_KEY) || "dark";
+  } catch {
+    saved = "dark";
+  }
+  if (api?.GetUITheme) {
+    try {
+      const remoteMode = await api.GetUITheme();
+      if (remoteMode) {
+        saved = remoteMode;
+      }
+    } catch {
+      // Fallback to localStorage value.
+    }
+  }
+  applyUIThemeLocally(saved);
+  if (!uiThemeSystemListenerAttached && window.matchMedia) {
+    uiThemeSystemListenerAttached = true;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSystemThemeChange = () => {
+      if (normalizeUIThemeMode(document.documentElement.dataset.themeMode) === "system") {
+        applyUIThemeLocally("system");
+        void appApi()?.SetUITheme?.("system");
+      }
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onSystemThemeChange);
+    } else if (typeof mq.addListener === "function") {
+      mq.addListener(onSystemThemeChange);
+    }
+  }
 }
 
 document.addEventListener("DOMContentLoaded", bootstrap);

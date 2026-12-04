@@ -1,5 +1,6 @@
 :root {
   --bg: #0a0a0c;
+  --sidebar-bg: #0d0d10;
   --surface: #131316;
   --elevated: #1b1b20;
   --subtle: #16161a;
@@ -13,8 +14,28 @@
   --success: #34c759;
   --warning: #f59e0b;
   --danger: #ef4444;
+  color-scheme: dark;
   --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+}
+
+:root[data-theme="light"] {
+  --bg: #f4f5f7;
+  --sidebar-bg: #eceef2;
+  --surface: #ffffff;
+  --elevated: #f3f4f6;
+  --subtle: #f8f9fb;
+  --border: #e2e4ea;
+  --border-strong: #cbd0da;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --accent-white: #18181b;
+  --accent-on-white: #ffffff;
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+  color-scheme: light;
 }
 
 * {
@@ -41,7 +62,7 @@ html, body {
 }
 
 .sidebar {
-  background: #0d0d10;
+  background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
   padding: 20px 14px 16px;
   display: flex;
@@ -3077,4 +3098,346 @@ select.file-toolbar-select:focus {
   gap: 8px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+}
+
+/* Appearance theme segmented switcher */
+.theme-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.theme-seg-btn {
+  min-width: 68px;
+  height: 28px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.theme-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.theme-seg-btn.active {
+  background: var(--accent-white);
+  color: var(--accent-on-white);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+/* Porcelain Minimalist Light Theme Overrides */
+:root[data-theme="light"] .brand-update-pill {
+  border-color: rgba(22, 163, 74, 0.38);
+  background: rgba(22, 163, 74, 0.10);
+  color: #15803d;
+}
+
+:root[data-theme="light"] .brand-update-pill:hover {
+  background: rgba(22, 163, 74, 0.18);
+}
+
+:root[data-theme="light"] .tag-controlled {
+  color: #0284c7;
+  background: rgba(2, 132, 199, 0.10);
+  border-color: rgba(2, 132, 199, 0.30);
+}
+
+:root[data-theme="light"] .log-box,
+:root[data-theme="light"] .fp-box,
+:root[data-theme="light"] .vdd-cmd-box,
+:root[data-theme="light"] .pin-digits {
+  background: #f8fafc;
+  color: #1e293b;
+}
+
+:root[data-theme="light"] input:focus,
+:root[data-theme="light"] select:focus,
+:root[data-theme="light"] textarea.mono-input:focus {
+  border-color: #94a3b8;
+}
+
+:root[data-theme="light"] .slider-pill {
+  background: #d1d5db;
+  border-color: #c4c9d4;
+}
+
+:root[data-theme="light"] .slider-pill::after {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+:root[data-theme="light"] .btn-danger-outline:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.08);
+}
+
+:root[data-theme="light"] .toast {
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme="light"] .toast.toast-error {
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #b91c1c;
+}
+
+:root[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+}
+
+:root[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+:root[data-theme="light"] .pairing-card {
+  background: #ffffff;
+}
+
+:root[data-theme="light"] .qr-frame {
+  border-color: var(--border);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] .pairing-success {
+  background: rgba(22, 163, 74, 0.10);
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+:root[data-theme="light"] .modal-backdrop {
+  background: rgba(15, 23, 42, 0.40);
+}
+
+:root[data-theme="light"] .modal-card {
+  box-shadow: 0 24px 56px rgba(15, 23, 42, 0.18);
+}
+
+:root[data-theme="light"] .active-remote-card {
+  border-color: rgba(22, 163, 74, 0.42);
+  background: #f0fdf4;
+}
+
+:root[data-theme="light"] .remote-metric-cell,
+:root[data-theme="light"] .route-row {
+  background: rgba(255, 255, 255, 0.88);
+}
+
+:root[data-theme="light"] .inline-banner.warn {
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #92400e;
+  background: rgba(217, 119, 6, 0.10);
+}
+
+:root[data-theme="light"] .inline-banner.error {
+  border-color: rgba(220, 38, 38, 0.40);
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+:root[data-theme="light"] .remote-details {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] .device-card:hover {
+  background: #f9fafb;
+}
+
+:root[data-theme="light"] .device-card.is-active {
+  border-color: rgba(22, 163, 74, 0.48);
+  background: #f0fdf4;
+}
+
+:root[data-theme="light"] .device-card.is-offline {
+  background: #f9fafc;
+  border-color: #e6e8ee;
+}
+
+:root[data-theme="light"] .device-card.is-offline:hover {
+  background: #f2f4f8;
+  border-color: #d5d9e2;
+}
+
+:root[data-theme="light"] .device-os-badge {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+:root[data-theme="light"] .device-card.is-offline .device-os-badge {
+  background: rgba(107, 114, 128, 0.10);
+  color: var(--text-muted);
+}
+
+:root[data-theme="light"] .device-avatar {
+  background: #f3f4f6;
+}
+
+:root[data-theme="light"] .extend-hdr-btn.is-active-pop {
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.36);
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .extend-popover-card,
+:root[data-theme="light"] .extend-cascade-card {
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme="light"] .extend-vdd-banner {
+  background: rgba(217, 119, 6, 0.10);
+  border-color: rgba(217, 119, 6, 0.32);
+  color: #b45309;
+}
+
+:root[data-theme="light"] .extend-dev-route {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+:root[data-theme="light"] .extend-connected-label,
+:root[data-theme="light"] .extend-dot-slot {
+  color: #2563eb;
+}
+
+:root[data-theme="light"] .extend-menu-danger:hover {
+  background: rgba(220, 38, 38, 0.10);
+  color: #dc2626;
+}
+
+:root[data-theme="light"] .relay-sel-chip.selected {
+  border-color: #18181b;
+  background: rgba(24, 24, 27, 0.08);
+  color: var(--text-primary);
+}
+
+:root[data-theme="light"] .update-notes-box .md-code {
+  background: #edf0f5;
+}
+
+:root[data-theme="light"] .update-notes-box .md-link {
+  color: #0284c7;
+}
+
+:root[data-theme="light"] #tab-files input[type="checkbox"] {
+  background: #ffffff;
+}
+
+:root[data-theme="light"] #tab-files input[type="checkbox"]:hover:not(:disabled) {
+  background: #f3f4f6;
+}
+
+:root[data-theme="light"] #tab-files input[type="checkbox"]:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.3 6.2 4.8 8.7 9.7 3.3' fill='none' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+:root[data-theme="light"] .file-list-wrap.drop-active {
+  border-color: #2563eb;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.45);
+}
+
+:root[data-theme="light"] .file-drop-hint-overlay {
+  background: rgba(239, 246, 255, 0.88);
+  color: #1e3a8a;
+}
+
+:root[data-theme="light"] .file-entry-row {
+  border-bottom-color: rgba(15, 23, 42, 0.05);
+}
+
+:root[data-theme="light"] .file-entry-row:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme="light"] .file-entry-row.selected {
+  background: rgba(37, 99, 235, 0.11);
+}
+
+:root[data-theme="light"] .file-entry-row.row-drop-target {
+  background: rgba(22, 163, 74, 0.14);
+  outline-color: rgba(22, 163, 74, 0.65);
+}
+
+:root[data-theme="light"] .controlled-card {
+  border-color: rgba(2, 132, 199, 0.35);
+  background: #f0f9ff;
+}
+
+:root[data-theme="light"] .controlled-card-head {
+  border-bottom-color: rgba(2, 132, 199, 0.18);
+}
+
+:root[data-theme="light"] .controlled-icon,
+:root[data-theme="light"] .controlled-title {
+  color: #0284c7;
+}
+
+:root[data-theme="light"] .controlled-kick-all-btn {
+  border-color: rgba(2, 132, 199, 0.45) !important;
+  color: #0369a1 !important;
+}
+
+:root[data-theme="light"] .controlled-summary-row {
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .controlled-summary-row:hover {
+  background: rgba(2, 132, 199, 0.08);
+}
+
+:root[data-theme="light"] .controlled-arrow {
+  color: #0284c7;
+}
+
+:root[data-theme="light"] .controlled-list {
+  background: rgba(255, 255, 255, 0.90);
+}
+
+:root[data-theme="light"] .controlled-dev-badge {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.30);
+  color: #0284c7;
+}
+
+:root[data-theme="light"] .controlled-dev-badge.is-android {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.30);
+  color: #16a34a;
+}
+
+:root[data-theme="light"] .device-detail-modal-card {
+  border-color: var(--border-strong);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+
+:root[data-theme="light"] .dd-tile:hover:not(:disabled) {
+  background: #e5e7eb;
+}
+
+:root[data-theme="light"] .dd-delete-btn {
+  border-color: rgba(220, 38, 38, 0.38);
+}
+
+:root[data-theme="light"] .dd-delete-btn:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.60);
+}
+
+:root[data-theme="light"] .dd-close-btn {
+  border-color: var(--border-strong);
+}
+
+:root[data-theme="light"] .dd-close-btn:hover:not(:disabled) {
+  background: #f3f4f6;
+  border-color: #9ca3af;
 }
