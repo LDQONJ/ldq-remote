@@ -44,6 +44,7 @@ class SwitchableRdpEngine(
   @Volatile private var lastWidth: Int = 0
   @Volatile private var lastHeight: Int = 0
   @Volatile private var lastCursorListener: ((CursorVisualState) -> Unit)? = null
+  @Volatile private var lastSurfaceFrameRenderedListener: ((Surface) -> Unit)? = null
 
   init {
     scope.launch {
@@ -120,6 +121,12 @@ class SwitchableRdpEngine(
     currentEngine().detachSurface(ownerSurface)
   }
 
+  override fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) {
+    lastSurfaceFrameRenderedListener = listener
+    freeRdpEngine.setSurfaceFrameRenderedListener(listener)
+    directStreamEngine.setSurfaceFrameRenderedListener(listener)
+  }
+
   override fun setCursorListener(listener: ((CursorVisualState) -> Unit)?) {
     lastCursorListener = listener
     currentEngine().setCursorListener(listener)
@@ -156,6 +163,7 @@ class SwitchableRdpEngine(
     val target = currentEngine()
     _caretState.value = target.caretState.value
     target.setCursorListener(lastCursorListener)
+    target.setSurfaceFrameRenderedListener(lastSurfaceFrameRenderedListener)
     val surfaceToAttach = lastSurface
     if (surfaceToAttach != null && surfaceToAttach.isValid) {
       target.attachSurface(surfaceToAttach, lastWidth, lastHeight)
@@ -177,6 +185,7 @@ class SwitchableRdpEngine(
     }
     _caretState.value = directStreamEngine.caretState.value
     directStreamEngine.setCursorListener(lastCursorListener)
+    directStreamEngine.setSurfaceFrameRenderedListener(lastSurfaceFrameRenderedListener)
     val surfaceToAttach = lastSurface
     if (surfaceToAttach != null && surfaceToAttach.isValid) {
       directStreamEngine.attachSurface(surfaceToAttach, lastWidth, lastHeight)

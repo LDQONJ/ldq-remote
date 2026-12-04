@@ -51,6 +51,7 @@ class RdpSurfaceView(
   private val onImeKeyEvent: (keyCode: Int, isDown: Boolean, unicodeChar: Int) -> Boolean = { _, _, _ -> false },
   private val onImeActionEnter: () -> Unit = {},
   private val onBeforePointerInteraction: () -> Unit = {},
+  private val onSurfaceAttached: () -> Unit = {},
 ) : SurfaceView(context), SurfaceHolder.Callback, View.OnCapturedPointerListener {
 
   @Volatile private var viewOnlyMode: Boolean = false
@@ -451,6 +452,7 @@ class RdpSurfaceView(
 
   override fun surfaceCreated(holder: SurfaceHolder) {
     engine.attachSurface(holder.surface, width, height)
+    onSurfaceAttached()
     touchpadController.updateViewportSize(width, height)
     if (pointerCaptureEnabled && hasWindowFocus() && !userReleasedPointerCapture && !captureSuspendedByOverlay && !imeInputEnabled && !viewOnlyMode) {
       post {

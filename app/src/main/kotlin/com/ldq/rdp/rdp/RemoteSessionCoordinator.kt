@@ -1,6 +1,7 @@
 package com.ldq.rdp.rdp
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
@@ -12,7 +13,9 @@ import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.ui.session.FloatingSessionOverlay
 import com.ldq.rdp.ui.session.FloatingSessionService
+import com.ldq.rdp.ui.session.FullscreenTransitionBridgeOverlay
 import com.ldq.rdp.ui.session.RemoteSessionActivity
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -217,14 +220,32 @@ object RemoteSessionCoordinator {
     val isExtendMode: Boolean = false,
   )
 
+  data class TransitionSnapshot(
+    val id: Long,
+    val bitmap: Bitmap,
+  )
+
   private val mainHandler = Handler(Looper.getMainLooper())
   private val lock = Any()
 
   @Volatile private var currentSession: ActiveSession? = null
   @Volatile private var overlay: FloatingSessionOverlay? = null
+  @Volatile private var pendingHandoffOverlay: FloatingSessionOverlay? = null
+  @Volatile private var fullscreenBridgeOverlay: FullscreenTransitionBridgeOverlay? = null
+  @Volatile private var handoffSurfaceAttached = false
   @Volatile private var activityFinishCallback: (() -> Unit)? = null
   @Volatile private var stateForwardJob: Job? = null
   @Volatile private var mutedBySession = false
+  private val transitionSnapshotSeq = AtomicLong(0L)
+  private val handoffTimeoutRunnable = Runnable {
+    forceFinalizeFloatingHandoff()
+  }
+  private val launchWatchdogRunnable = Runnable {
+    if (_isFloatingMode.value) {
+      dismissFullscreenTransitionBridge()
+      overlay?.cancelFullscreenLaunch()
+    }
+  }
 
   private val _hasActiveSession = MutableStateFlow(false)
   val hasActiveSession: StateFlow<Boolean> = _hasActiveSession.asStateFlow()
@@ -240,6 +261,25 @@ object RemoteSessionCoordinator {
 
   private val _isViewOnly = MutableStateFlow(false)
   val isViewOnly: StateFlow<Boolean> = _isViewOnly.asStateFlow()
+
+  private val _fullscreenTransitionSnapshot = MutableStateFlow<TransitionSnapshot?>(null)
+  val fullscreenTransitionSnapshot: StateFlow<TransitionSnapshot?> =
+    _fullscreenTransitionSnapshot.asStateFlow()
+
+  private val _pausedSessionBackdrop = MutableStateFlow<TransitionSnapshot?>(null)
+  val pausedSessionBackdrop: StateFlow<TransitionSnapshot?> =
+    _pausedSessionBackdrop.asStateFlow()
+
+  fun setPausedSessionBackdrop(snapshot: Bitmap?) {
+    if (snapshot != null && !snapshot.isRecycled) {
+      _pausedSessionBackdrop.value = TransitionSnapshot(
+        id = transitionSnapshotSeq.incrementAndGet(),
+        bitmap = snapshot,
+      )
+    } else if (snapshot == null) {
+      _pausedSessionBackdrop.value = null
+    }
+  }
 
   fun setDebugNetem(spec: String) {
     val normalized = spec.trim().ifBlank { "off" }
@@ -435,7 +475,10 @@ object RemoteSessionCoordinator {
     }
   }
 
-  fun enterFloatingWindow(context: Context): Boolean {
+  fun enterFloatingWindow(
+    context: Context,
+    initialSnapshot: Bitmap? = null,
+  ): Boolean {
     val appCtx = context.applicationContext
     if (!Settings.canDrawOverlays(appCtx)) {
       return false
@@ -445,6 +488,10 @@ object RemoteSessionCoordinator {
       return true
     }
 
+    mainHandler.removeCallbacks(launchWatchdogRunnable)
+    dismissFullscreenTransitionBridge()
+    forceFinalizeFloatingHandoff()
+    _fullscreenTransitionSnapshot.value = null
     _isFloatingMode.value = true
     val hostTitle = session.profile.name.ifBlank {
       session.profile.tunnelRoom.ifBlank { session.profile.host }
@@ -454,9 +501,7 @@ object RemoteSessionCoordinator {
       context = appCtx,
       onCloseSession = { disconnectAndClose(appCtx) },
       onToggleMute = { toggleMute(appCtx) },
-      onReturnFullscreen = {
-        appCtx.startActivity(RemoteSessionActivity.createResumeIntent(appCtx))
-      },
+      onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
     ).also { overlay = it }
 
     val (rw, rh) = session.desktopSizeFlow.value
@@ -466,18 +511,118 @@ object RemoteSessionCoordinator {
       remoteWidth = rw,
       remoteHeight = rh,
       muted = _isMuted.value,
+      initialSnapshot = initialSnapshot,
     )
     FloatingSessionService.start(appCtx, hostTitle)
     return true
   }
 
-  fun exitFloatingOverlayToFullscreen(context: Context) {
+  fun launchFullscreenFromFloating(context: Context) {
     val appCtx = context.applicationContext
-    overlay?.dismiss()
+    val existingOverlay = overlay ?: pendingHandoffOverlay
+    val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+      ?: _pausedSessionBackdrop.value?.bitmap?.takeIf { !it.isRecycled }
+    if (captured != null) {
+      _fullscreenTransitionSnapshot.value = TransitionSnapshot(
+        id = transitionSnapshotSeq.incrementAndGet(),
+        bitmap = captured,
+      )
+    }
+    val session = currentSession
+    if (captured != null && session != null && !session.isExtendMode && Settings.canDrawOverlays(appCtx)) {
+      val (rw, rh) = session.desktopSizeFlow.value
+      val targetPortrait = session.profile.height > session.profile.width
+      val bridge = fullscreenBridgeOverlay ?: FullscreenTransitionBridgeOverlay(appCtx)
+      if (bridge.show(captured, rw, rh, targetPortrait)) {
+        fullscreenBridgeOverlay = bridge
+      } else {
+        fullscreenBridgeOverlay = null
+      }
+    }
+    if (existingOverlay != null && existingOverlay === overlay) {
+      existingOverlay.prepareForFullscreenLaunch()
+      mainHandler.removeCallbacks(launchWatchdogRunnable)
+      mainHandler.postDelayed(launchWatchdogRunnable, FULLSCREEN_LAUNCH_WATCHDOG_MS)
+    }
+    appCtx.startActivity(
+      RemoteSessionActivity.createResumeIntent(appCtx),
+      RemoteSessionActivity.createSmoothTransitionBundle(appCtx),
+    )
+  }
+
+  fun updateFloatingTransitionCover(snapshot: Bitmap?) {
+    if (_isFloatingMode.value) {
+      overlay?.updateTransitionCover(snapshot)
+    }
+  }
+
+  fun beginRestoreFromFloatingToFullscreen(context: Context) {
+    val appCtx = context.applicationContext
+    mainHandler.removeCallbacks(launchWatchdogRunnable)
+    val existingOverlay = overlay ?: pendingHandoffOverlay
+    val existingSnapshot = _fullscreenTransitionSnapshot.value?.takeIf { !it.bitmap.isRecycled }
+    if (existingSnapshot == null) {
+      val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+        ?: _pausedSessionBackdrop.value?.bitmap?.takeIf { !it.isRecycled }
+      if (captured != null) {
+        _fullscreenTransitionSnapshot.value = TransitionSnapshot(
+          id = transitionSnapshotSeq.incrementAndGet(),
+          bitmap = captured,
+        )
+      }
+    }
+    _pausedSessionBackdrop.value = null
     overlay = null
     _isFloatingMode.value = false
     FloatingSessionService.stop(appCtx)
+    if (existingOverlay != null && existingOverlay !== pendingHandoffOverlay) {
+      pendingHandoffOverlay = existingOverlay
+      handoffSurfaceAttached = false
+      mainHandler.removeCallbacks(handoffTimeoutRunnable)
+      mainHandler.postDelayed(handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+      existingOverlay.hideImmediatelyForFullscreenHandoff()
+    } else if (pendingHandoffOverlay != null) {
+      mainHandler.removeCallbacks(handoffTimeoutRunnable)
+      mainHandler.postDelayed(handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+      pendingHandoffOverlay?.hideImmediatelyForFullscreenHandoff()
+    }
     currentSession?.engine?.setForeground(true)
+  }
+
+  fun completeFloatingOverlayHandoff() {
+    handoffSurfaceAttached = true
+    forceFinalizeFloatingHandoff()
+  }
+
+  fun exitFloatingOverlayToFullscreen(context: Context) {
+    beginRestoreFromFloatingToFullscreen(context)
+    forceFinalizeFloatingHandoff()
+  }
+
+  private fun forceFinalizeFloatingHandoff() {
+    mainHandler.removeCallbacks(handoffTimeoutRunnable)
+    val pending = pendingHandoffOverlay ?: return
+    pendingHandoffOverlay = null
+    handoffSurfaceAttached = false
+    pending.dismiss()
+  }
+
+  private const val FLOATING_HANDOFF_TIMEOUT_MS = 600L
+  private const val FULLSCREEN_LAUNCH_WATCHDOG_MS = 650L
+
+  fun hasPendingFullscreenBridge(): Boolean = fullscreenBridgeOverlay?.isShowing == true
+
+  fun dismissFullscreenTransitionBridge() {
+    val bridge = fullscreenBridgeOverlay ?: return
+    fullscreenBridgeOverlay = null
+    bridge.dismiss()
+  }
+
+  fun clearFullscreenTransitionSnapshot(expectedId: Long? = null) {
+    val cur = _fullscreenTransitionSnapshot.value ?: return
+    if (expectedId == null || cur.id == expectedId) {
+      _fullscreenTransitionSnapshot.value = null
+    }
   }
 
   fun toggleMute(context: Context): Boolean {
@@ -547,8 +692,15 @@ object RemoteSessionCoordinator {
   }
 
   private fun releaseSessionLocked(appCtx: Context) {
+    mainHandler.removeCallbacks(launchWatchdogRunnable)
+    mainHandler.removeCallbacks(handoffTimeoutRunnable)
+    dismissFullscreenTransitionBridge()
     overlay?.dismiss()
     overlay = null
+    pendingHandoffOverlay?.dismiss()
+    pendingHandoffOverlay = null
+    _fullscreenTransitionSnapshot.value = null
+    _pausedSessionBackdrop.value = null
     _isFloatingMode.value = false
     FloatingSessionService.stop(appCtx)
 

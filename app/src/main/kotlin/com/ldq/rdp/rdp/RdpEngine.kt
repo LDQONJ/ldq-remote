@@ -89,6 +89,9 @@ interface RdpEngine {
 
   fun detachSurface(ownerSurface: Surface)
 
+  /** Registers a callback invoked once a frame renders onto the active attached [Surface]. */
+  fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) = Unit
+
   fun setCursorListener(listener: ((CursorVisualState) -> Unit)?)
 
   fun setForeground(foreground: Boolean)

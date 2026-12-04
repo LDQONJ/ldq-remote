@@ -66,6 +66,8 @@ class FreeRdpEngine(
   override val pendingCertPrompt: StateFlow<DirectCertPrompt?> = _pendingCertPrompt.asStateFlow()
 
   @Volatile private var cursorListener: ((CursorVisualState) -> Unit)? = null
+  @Volatile private var surfaceFrameRenderedListener: ((Surface) -> Unit)? = null
+  @Volatile private var lastNotifiedRenderedSurface: Surface? = null
 
   private val bitmapLock = Any()
   private var desktopBitmap: Bitmap? = null
@@ -127,6 +129,9 @@ class FreeRdpEngine(
 
   override fun attachSurface(surface: Surface?, width: Int, height: Int) {
     synchronized(surfaceLock) {
+      if (this.surface !== surface) {
+        lastNotifiedRenderedSurface = null
+      }
       this.surface = surface
       this.surfaceWidth = width
       this.surfaceHeight = height
@@ -142,6 +147,7 @@ class FreeRdpEngine(
         this.surface = null
         this.surfaceWidth = 0
         this.surfaceHeight = 0
+        lastNotifiedRenderedSurface = null
         true
       } else {
         false
@@ -150,6 +156,10 @@ class FreeRdpEngine(
     if (shouldClear) {
       renderPending.set(false)
     }
+  }
+
+  override fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) {
+    surfaceFrameRenderedListener = listener
   }
 
   override fun setCursorListener(listener: ((CursorVisualState) -> Unit)?) {
@@ -1204,12 +1214,14 @@ class FreeRdpEngine(
         return
       }
 
+      var drewLiveFrame = false
       try {
         val dstRect = Rect(0, 0, canvas.width, canvas.height)
         synchronized(bitmapLock) {
           val bmp = desktopBitmap
           if (bmp != null && !bmp.isRecycled) {
             canvas.drawBitmap(bmp, null, dstRect, framePaint)
+            drewLiveFrame = true
           } else {
             canvas.drawColor(Color.rgb(15, 23, 42))
           }
@@ -1217,6 +1229,10 @@ class FreeRdpEngine(
       } finally {
         try {
           targetSurface.unlockCanvasAndPost(canvas)
+          if (drewLiveFrame && targetSurface !== lastNotifiedRenderedSurface) {
+            lastNotifiedRenderedSurface = targetSurface
+            surfaceFrameRenderedListener?.invoke(targetSurface)
+          }
         } catch (_: Throwable) {
           // Surface destroyed concurrently
         }

@@ -121,6 +121,8 @@ class DirectStreamEngine(
 
   @Volatile private var surface: Surface? = null
   @Volatile private var boundCodecSurface: Surface? = null
+  @Volatile private var surfaceFrameRenderedListener: ((Surface) -> Unit)? = null
+  @Volatile private var lastNotifiedRenderedSurface: Surface? = null
   @Volatile private var streamWidth: Int = 1920
   @Volatile private var streamHeight: Int = 1080
   @Volatile private var captureWidth: Int = 1920
@@ -203,10 +205,15 @@ class DirectStreamEngine(
 
   override fun attachSurface(surface: Surface?, width: Int, height: Int) {
     synchronized(decoderLock) {
+      val prevBound = boundCodecSurface
       this.surface = surface
       if (surface == null) {
+        lastNotifiedRenderedSurface = null
         releaseDecoder()
         return
+      }
+      if (prevBound !== surface) {
+        lastNotifiedRenderedSurface = null
       }
       val infoW = streamWidth
       val infoH = streamHeight
@@ -232,6 +239,10 @@ class DirectStreamEngine(
     if (this.surface === ownerSurface || this.boundCodecSurface === ownerSurface) {
       attachSurface(null, 0, 0)
     }
+  }
+
+  override fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) {
+    surfaceFrameRenderedListener = listener
   }
 
   override fun setCursorListener(listener: ((CursorVisualState) -> Unit)?) {
@@ -263,7 +274,9 @@ class DirectStreamEngine(
   override fun setForeground(foreground: Boolean) {
     foregroundActive = foreground
     updateClipboardListenerRegistration(register = foreground && socket?.isConnected == true)
-    if (foreground && socket?.isConnected == true) {
+    // Only force a CBR IDR keyframe when the decoder actually reset or stopped; hot-swapped live
+    // decoders preserve sharp reference buffers across floating <-> fullscreen transitions.
+    if (foreground && socket?.isConnected == true && (mediaCodec == null || decoderNeedsReset.get())) {
       requestIdr()
     }
   }
@@ -1862,6 +1875,11 @@ class DirectStreamEngine(
           }
         }
         codec.releaseOutputBuffer(latestIdx, System.nanoTime())
+        val renderedTarget = boundCodecSurface
+        if (renderedTarget != null && renderedTarget !== lastNotifiedRenderedSurface) {
+          lastNotifiedRenderedSurface = renderedTarget
+          surfaceFrameRenderedListener?.invoke(renderedTarget)
+        }
         val renderNowMs = SystemClock.elapsedRealtime()
         val prevRenderMs = lastRenderElapsedMs
         if (prevRenderMs > 0L) {

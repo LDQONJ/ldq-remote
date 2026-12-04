@@ -31,7 +31,7 @@ class FloatingSessionService : Service() {
         return START_NOT_STICKY
       }
       ACTION_RESUME_FULLSCREEN -> {
-        startActivity(RemoteSessionActivity.createResumeIntent(applicationContext))
+        RemoteSessionCoordinator.launchFullscreenFromFloating(applicationContext)
         return START_NOT_STICKY
       }
     }

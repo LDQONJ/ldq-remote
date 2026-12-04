@@ -1,12 +1,14 @@
 package com.ldq.rdp.ui.session
 
 import android.annotation.SuppressLint
+import android.app.ActivityOptions
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -21,19 +23,25 @@ import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -92,6 +100,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -107,14 +116,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -141,12 +153,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.R
+import com.ldq.rdp.ui.MainActivity
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.input.AccessoryKeyAction
 import com.ldq.rdp.input.AccessoryKeyController
@@ -231,6 +245,7 @@ import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
@@ -291,8 +306,15 @@ class RemoteSessionActivity : ComponentActivity() {
   }
   private var manualDisconnect = false
   private var suppressNextUserLeaveHint = false
+  @Volatile private var floatingTransitionInFlight = false
   @Volatile private var localTextInputFocused = false
+  private var pendingBridgeDismiss = false
   private var debugNetemReceiver: BroadcastReceiver? = null
+  private val renderedTransitionSnapshotIdState = mutableLongStateOf(0L)
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val bridgeDismissRunnable = Runnable {
+    RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
+  }
   private val overlayBoundsRegistry = OverlayBoundsRegistry()
   private val profilePersistExecutor = Executors.newSingleThreadExecutor()
 
@@ -328,6 +350,11 @@ class RemoteSessionActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    configureImmersiveFullscreen()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+      overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+    }
     com.ldq.rdp.tunnel.AndroidWifiNetworkHelper.register(this)
 
     profileRepository = ProfileRepository(this)
@@ -425,7 +452,7 @@ class RemoteSessionActivity : ComponentActivity() {
     RemoteSessionCoordinator.attachActivityFinishCallback(finishFromOverlayCallback)
 
     if (RemoteSessionCoordinator.isFloatingMode.value) {
-      RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext)
+      RemoteSessionCoordinator.beginRestoreFromFloatingToFullscreen(applicationContext)
     }
 
     configureImmersiveFullscreen()
@@ -443,6 +470,7 @@ class RemoteSessionActivity : ComponentActivity() {
         }
       },
     )
+    installSurfaceFrameRenderedListener()
     if (BuildConfig.DEBUG) {
       val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -478,6 +506,10 @@ class RemoteSessionActivity : ComponentActivity() {
         val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
         val isMuted by RemoteSessionCoordinator.isMuted.collectAsStateWithLifecycle()
         val sessionViewOnly by RemoteSessionCoordinator.isViewOnly.collectAsStateWithLifecycle()
+        val isFloatingMode by RemoteSessionCoordinator.isFloatingMode.collectAsState()
+        val fullscreenTransitionSnapshot by RemoteSessionCoordinator.fullscreenTransitionSnapshot.collectAsState()
+        val pausedSessionBackdrop by RemoteSessionCoordinator.pausedSessionBackdrop.collectAsState()
+        val renderedTransitionSnapshotId by renderedTransitionSnapshotIdState
         val softKeyboardActive by softKeyboardActiveState
         val heldModifiers by heldModifiersState
         val imeComposingText by imeComposingTextState
@@ -572,6 +604,7 @@ class RemoteSessionActivity : ComponentActivity() {
           multiControlEnabled = multiControlEnabled,
           autoCaptureOnConnect = currentProfile.usePointerCapture && !curExtendState.enabled,
           isMuted = isMuted,
+          isFloatingMode = isFloatingMode,
           viewOnly = effectiveViewOnly,
           isPortraitOrientation = isPortraitOrientation,
           hasOverlayPermission = hasOverlayPerm,
@@ -683,6 +716,9 @@ class RemoteSessionActivity : ComponentActivity() {
                     accessoryKeyController.flushPendingModifiers()
                   }
                 },
+                onSurfaceAttached = {
+                  RemoteSessionCoordinator.completeFloatingOverlayHandoff()
+                },
               ).also { sv ->
                 surfaceView = sv
                 val curViewOnly = if (curExtendState.enabled) {
@@ -760,9 +796,7 @@ class RemoteSessionActivity : ComponentActivity() {
           onToggleScreenOrientation = { toggleNormalScreenOrientation() },
           onEnterFloatingWindow = {
             if (Settings.canDrawOverlays(this)) {
-              if (RemoteSessionCoordinator.enterFloatingWindow(applicationContext)) {
-                moveTaskToBack(true)
-              }
+              enterFloatingAndNavigateHome(showNoPermissionNotice = false)
             } else {
               suppressNextUserLeaveHint = true
               startActivity(
@@ -772,6 +806,21 @@ class RemoteSessionActivity : ComponentActivity() {
                 )
               )
             }
+          },
+          onReturnHomeWithFloating = {
+            enterFloatingAndNavigateHome(showNoPermissionNotice = true)
+          },
+          onReturnHomeAndDisconnectEnded = {
+            manualDisconnect = true
+            RemoteSessionCoordinator.disconnectAndClose(applicationContext)
+            navigateToHomeActivity()
+            finish()
+          },
+          fullscreenTransitionSnapshot = fullscreenTransitionSnapshot,
+          pausedSessionBackdrop = pausedSessionBackdrop,
+          renderedTransitionSnapshotId = renderedTransitionSnapshotId,
+          onClearTransitionSnapshot = { snapId ->
+            RemoteSessionCoordinator.clearFullscreenTransitionSnapshot(snapId)
           },
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
@@ -912,10 +961,39 @@ class RemoteSessionActivity : ComponentActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    if (::session.isInitialized) {
+      configureImmersiveFullscreen()
+    }
+  }
+
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
     if (!::session.isInitialized) return
+    configureImmersiveFullscreen()
+    val extendRequested = intent.getBooleanExtra(EXTRA_EXTEND_MODE, false)
+    val resumeActive = intent.getBooleanExtra(EXTRA_RESUME_ACTIVE, false)
+    val requestedProfileId = intent.getStringExtra(EXTRA_PROFILE_ID)
+    val sessionEndedOrError = engine.sessionState.value is RdpSessionState.Disconnected ||
+      engine.sessionState.value is RdpSessionState.Error
+    if (
+      shouldRecreateSessionOnNewIntent(
+        resumeActive = resumeActive,
+        extendRequested = extendRequested,
+        currentIsExtend = extendUiState.value.enabled,
+        requestedProfileId = requestedProfileId,
+        currentProfileId = profile.id,
+        sessionEndedOrError = sessionEndedOrError,
+      )
+    ) {
+      if (RemoteSessionCoordinator.isFloatingMode.value) {
+        RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext)
+      }
+      recreate()
+      return
+    }
     if (RemoteSessionCoordinator.isFloatingMode.value) {
       restoreFromFloatingToFullscreen()
     }
@@ -926,6 +1004,7 @@ class RemoteSessionActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    floatingTransitionInFlight = false
     if (!::session.isInitialized) return
     hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
     configureImmersiveFullscreen()
@@ -936,6 +1015,10 @@ class RemoteSessionActivity : ComponentActivity() {
     }
     RdpInputSessionBridge.setAccessibilityServiceRunning(RdpAccessibilityService.isServiceEnabled(this))
     multiControlEnabledState.value = RdpAccessibilityService.isSamsungMultiControlEnabled(this)
+    if (RemoteSessionCoordinator.hasPendingFullscreenBridge()) {
+      pendingBridgeDismiss = true
+      scheduleDismissFullscreenBridgeIfFocused()
+    }
     if (hasWindowFocus()) {
       RdpInputSessionBridge.updateWindowFocus(true)
     }
@@ -954,11 +1037,21 @@ class RemoteSessionActivity : ComponentActivity() {
       engine.sessionState.value is RdpSessionState.Connected &&
       Settings.canDrawOverlays(this)
     ) {
-      RemoteSessionCoordinator.enterFloatingWindow(applicationContext)
+      if (RemoteSessionCoordinator.enterFloatingWindow(applicationContext)) {
+        captureFullscreenSnapshotForFloating { snapshot ->
+          if (snapshot != null) {
+            RemoteSessionCoordinator.setPausedSessionBackdrop(snapshot)
+            RemoteSessionCoordinator.updateFloatingTransitionCover(snapshot)
+          }
+        }
+      }
     }
   }
 
   override fun onPause() {
+    pendingBridgeDismiss = false
+    mainHandler.removeCallbacks(bridgeDismissRunnable)
+    RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
     if (::session.isInitialized) {
       accessoryKeyController.releaseAll()
       if (!RemoteSessionCoordinator.isFloatingMode.value) {
@@ -977,6 +1070,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
     RdpInputSessionBridge.updateWindowFocus(hasFocus)
     if (hasFocus) {
+      scheduleDismissFullscreenBridgeIfFocused()
       configureImmersiveFullscreen()
       engine.syncClipboardToRemote()
       if (!extendUiState.value.enabled &&
@@ -1012,6 +1106,9 @@ class RemoteSessionActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    pendingBridgeDismiss = false
+    mainHandler.removeCallbacks(bridgeDismissRunnable)
+    RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
     profilePersistExecutor.shutdown()
     debugNetemReceiver?.let { receiver ->
       runCatching { unregisterReceiver(receiver) }
@@ -1019,12 +1116,14 @@ class RemoteSessionActivity : ComponentActivity() {
     debugNetemReceiver = null
     if (::session.isInitialized) {
       accessoryKeyController.releaseAll()
+      engine.setSurfaceFrameRenderedListener(null)
       RemoteSessionCoordinator.detachActivityFinishCallback(finishFromOverlayCallback)
       RdpInputSessionBridge.detachSession(engine)
       if ((manualDisconnect || isFinishing) && !RemoteSessionCoordinator.isFloatingMode.value) {
         RemoteSessionCoordinator.releaseSession(applicationContext)
       }
     }
+    floatingTransitionInFlight = false
     super.onDestroy()
   }
 
@@ -1035,23 +1134,165 @@ class RemoteSessionActivity : ComponentActivity() {
     }
   }
 
+  private fun installSurfaceFrameRenderedListener() {
+    engine.setSurfaceFrameRenderedListener { renderedSurface ->
+      runOnUiThread {
+        val sv = surfaceView ?: return@runOnUiThread
+        val snap = RemoteSessionCoordinator.fullscreenTransitionSnapshot.value ?: return@runOnUiThread
+        if (sv.holder.surface === renderedSurface) {
+          sv.postOnAnimation {
+            if (RemoteSessionCoordinator.fullscreenTransitionSnapshot.value?.id == snap.id) {
+              renderedTransitionSnapshotIdState.longValue = snap.id
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun captureFullscreenSnapshotForFloating(onReady: (Bitmap?) -> Unit) {
+    val sv = surfaceView
+    if (
+      sv == null ||
+      !sv.isAttachedToWindow ||
+      !sv.holder.surface.isValid ||
+      sv.width <= 0 ||
+      sv.height <= 0 ||
+      engine.sessionState.value !is RdpSessionState.Connected
+    ) {
+      onReady(null)
+      return
+    }
+    val (snapW, snapH) = computeCompactTransitionSnapshotSize(sv.width, sv.height, maxEdgePx = 1600)
+    val dest = runCatching { createBitmap(snapW, snapH) }.getOrNull() ?: run {
+      onReady(null)
+      return
+    }
+    val finished = AtomicBoolean(false)
+    val timeoutRunnable = Runnable {
+      if (finished.compareAndSet(false, true)) {
+        onReady(null)
+      }
+    }
+    mainHandler.postDelayed(timeoutRunnable, FLOATING_SNAPSHOT_COPY_TIMEOUT_MS)
+    try {
+      PixelCopy.request(
+        sv,
+        dest,
+        { result ->
+          if (finished.compareAndSet(false, true)) {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            onReady(if (result == PixelCopy.SUCCESS && !dest.isRecycled) dest else null)
+          }
+        },
+        mainHandler,
+      )
+    } catch (_: Throwable) {
+      if (finished.compareAndSet(false, true)) {
+        mainHandler.removeCallbacks(timeoutRunnable)
+        onReady(null)
+      }
+    }
+  }
+
+  private fun enterFloatingAndNavigateHome(showNoPermissionNotice: Boolean) {
+    if (floatingTransitionInFlight) return
+    val canDrawOverlay = Settings.canDrawOverlays(this)
+    if (!canDrawOverlay) {
+      accessoryKeyController.releaseAll()
+      if (softKeyboardActiveState.value) {
+        disableSoftKeyboardForViewOnly()
+      }
+      if (showNoPermissionNotice) {
+        Toast.makeText(this, "未开启悬浮窗权限，已后台保持连接并返回首页", Toast.LENGTH_SHORT).show()
+      }
+      navigateToHomeActivity()
+      return
+    }
+    floatingTransitionInFlight = true
+    captureFullscreenSnapshotForFloating { snapshot ->
+      if (isFinishing || isDestroyed || manualDisconnect) {
+        floatingTransitionInFlight = false
+        return@captureFullscreenSnapshotForFloating
+      }
+      accessoryKeyController.releaseAll()
+      if (softKeyboardActiveState.value) {
+        disableSoftKeyboardForViewOnly()
+      }
+      RemoteSessionCoordinator.setPausedSessionBackdrop(snapshot)
+      val floatingShown = RemoteSessionCoordinator.enterFloatingWindow(
+        context = applicationContext,
+        initialSnapshot = snapshot,
+      )
+      floatingTransitionInFlight = false
+      if (!floatingShown) {
+        RemoteSessionCoordinator.setPausedSessionBackdrop(null)
+        Toast.makeText(this, "无法开启悬浮小窗，已后台保持连接并返回首页", Toast.LENGTH_SHORT).show()
+      }
+      navigateToHomeActivity()
+    }
+  }
+
+  private fun navigateToHomeActivity() {
+    suppressNextUserLeaveHint = true
+    startActivity(
+      MainActivity.createHomeIntent(this),
+      createSmoothTransitionBundle(this),
+    )
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
+  }
+
   private fun restoreFromFloatingToFullscreen() {
-    RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext)
+    val validSv = surfaceView?.takeIf {
+      it.holder.surface.isValid && it.width > 0 && it.height > 0
+    }
+    RemoteSessionCoordinator.beginRestoreFromFloatingToFullscreen(applicationContext)
     cursorOverlayView?.let { overlay ->
       attachCursorListener(overlay)
     }
-    val sv = surfaceView
-    if (sv != null && sv.holder.surface.isValid && sv.width > 0 && sv.height > 0) {
-      engine.attachSurface(sv.holder.surface, sv.width, sv.height)
+    if (validSv != null) {
+      engine.attachSurface(validSv.holder.surface, validSv.width, validSv.height)
+      RemoteSessionCoordinator.completeFloatingOverlayHandoff()
+    }
+    if (RemoteSessionCoordinator.hasPendingFullscreenBridge()) {
+      pendingBridgeDismiss = true
+      scheduleDismissFullscreenBridgeIfFocused()
+    }
+  }
+
+  private fun scheduleDismissFullscreenBridgeIfFocused() {
+    if (!pendingBridgeDismiss) return
+    if (!RemoteSessionCoordinator.hasPendingFullscreenBridge()) {
+      pendingBridgeDismiss = false
+      return
+    }
+    if (!hasWindowFocus()) return
+    pendingBridgeDismiss = false
+    mainHandler.removeCallbacks(bridgeDismissRunnable)
+    val decor = window.decorView
+    if (decor.isAttachedToWindow) {
+      decor.postOnAnimation {
+        if (!isFinishing && !isDestroyed) {
+          mainHandler.postDelayed(bridgeDismissRunnable, FULLSCREEN_BRIDGE_SETTLE_DELAY_MS)
+        }
+      }
+    } else {
+      mainHandler.postDelayed(bridgeDismissRunnable, FULLSCREEN_BRIDGE_SETTLE_DELAY_MS)
     }
   }
 
   private fun applyNormalOrientation(portrait: Boolean) {
     isPortraitOrientationState.value = portrait
-    requestedOrientation = if (portrait) {
+    val targetOrientation = if (portrait) {
       ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
     } else {
       ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+    if (requestedOrientation != targetOrientation) {
+      requestedOrientation = targetOrientation
     }
   }
 
@@ -1222,9 +1463,13 @@ class RemoteSessionActivity : ComponentActivity() {
     private const val EXTRA_EXTEND_PREFERRED_ADDR = "extend_preferred_addr"
     private const val KEY_CUSTOM_IME_SHORTCUTS = "custom_ime_shortcuts_v1"
     private const val ACTION_DEBUG_SET_NETEM = "com.ldq.rdp.DEBUG_SET_NETEM"
+    private const val FLOATING_SNAPSHOT_COPY_TIMEOUT_MS = 90L
+    private const val FULLSCREEN_BRIDGE_SETTLE_DELAY_MS = 85L
 
     fun createIntent(context: Context, profileId: String): Intent =
-      Intent(context, RemoteSessionActivity::class.java).putExtra(EXTRA_PROFILE_ID, profileId)
+      Intent(context, RemoteSessionActivity::class.java)
+        .putExtra(EXTRA_PROFILE_ID, profileId)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
 
     fun createExtendIntent(context: Context, invite: ExtendInvitePayload): Intent =
       Intent(context, RemoteSessionActivity::class.java)
@@ -1246,7 +1491,8 @@ class RemoteSessionActivity : ComponentActivity() {
         .addFlags(
           Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-            Intent.FLAG_ACTIVITY_SINGLE_TOP
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_NO_ANIMATION
         )
 
     fun createResumeIntent(context: Context): Intent =
@@ -1255,8 +1501,12 @@ class RemoteSessionActivity : ComponentActivity() {
         .addFlags(
           Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-            Intent.FLAG_ACTIVITY_SINGLE_TOP
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_NO_ANIMATION
         )
+
+    fun createSmoothTransitionBundle(context: Context): Bundle =
+      ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle()
   }
 }
 
@@ -1285,6 +1535,7 @@ private fun RemoteSessionScreen(
   multiControlEnabled: Boolean,
   autoCaptureOnConnect: Boolean,
   isMuted: Boolean,
+  isFloatingMode: Boolean,
   viewOnly: Boolean,
   isPortraitOrientation: Boolean,
   hasOverlayPermission: Boolean,
@@ -1322,6 +1573,12 @@ private fun RemoteSessionScreen(
   onToggleViewOnly: () -> Unit,
   onToggleScreenOrientation: () -> Unit,
   onEnterFloatingWindow: () -> Unit,
+  onReturnHomeWithFloating: () -> Unit,
+  onReturnHomeAndDisconnectEnded: () -> Unit,
+  fullscreenTransitionSnapshot: RemoteSessionCoordinator.TransitionSnapshot?,
+  pausedSessionBackdrop: RemoteSessionCoordinator.TransitionSnapshot?,
+  renderedTransitionSnapshotId: Long,
+  onClearTransitionSnapshot: (Long) -> Unit,
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
   onSyncClipboard: () -> Unit,
@@ -1358,6 +1615,15 @@ private fun RemoteSessionScreen(
   var showAccessibilityGuide by remember { mutableStateOf(false) }
   var showOverlayPermissionGuide by remember { mutableStateOf(false) }
   var showTouchpadGestureGuide by remember { mutableStateOf(false) }
+  var lastBackPressElapsedMs by remember { mutableLongStateOf(0L) }
+  var backHintVisible by remember { mutableStateOf(false) }
+  var backHintToken by remember { mutableIntStateOf(0) }
+  LaunchedEffect(backHintToken) {
+    if (backHintToken <= 0) return@LaunchedEffect
+    delay(SESSION_BACK_CONFIRM_WINDOW_MS)
+    backHintVisible = false
+    lastBackPressElapsedMs = 0L
+  }
   LaunchedEffect(a11yEnabled) {
     if (a11yEnabled) {
       showAccessibilityGuide = false
@@ -1410,8 +1676,20 @@ private fun RemoteSessionScreen(
     wasToolbarExpanded = toolbarExpanded
     wasFileTransferPageOpen = showFileTransferPage
   }
+  LaunchedEffect(isFloatingMode) {
+    if (isFloatingMode) {
+      delay(160L)
+      panelRevealAnim.snapTo(0f)
+      panelClosingAnim = false
+      toolbarExpanded = false
+      backHintVisible = false
+      lastBackPressElapsedMs = 0L
+    }
+  }
   LaunchedEffect(toolbarExpanded) {
     if (toolbarExpanded) {
+      backHintVisible = false
+      lastBackPressElapsedMs = 0L
       panelClosingAnim = false
       panelExtendMode = extendState.enabled
       panelRevealAnim.animateTo(
@@ -1613,6 +1891,43 @@ private fun RemoteSessionScreen(
     val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(imeDensity).toFloat()
     val imeSourceBottomPx = WindowInsets.imeAnimationSource.getBottom(imeDensity).toFloat()
     val imeVisible = imeBottomPx > 0f
+    val isSessionEndedOrError = sessionState is RdpSessionState.Disconnected || sessionState is RdpSessionState.Error
+
+    BackHandler(enabled = !showFileTransferPage) {
+      val now = SystemClock.elapsedRealtime()
+      when (
+        resolveRemoteSessionBackDecision(
+          toolbarExpanded = toolbarExpanded,
+          keyboardOrImeVisible = softKeyboardActive || imeVisible,
+          nowElapsedMs = now,
+          lastBackPressElapsedMs = lastBackPressElapsedMs,
+          hasConfirmWindowOpen = backHintVisible,
+          isSessionEndedOrError = isSessionEndedOrError,
+        )
+      ) {
+        RemoteSessionBackDecision.CLOSE_TOOLBAR -> {
+          toolbarExpanded = false
+        }
+        RemoteSessionBackDecision.HIDE_KEYBOARD -> {
+          onToggleSoftKeyboard(false)
+        }
+        RemoteSessionBackDecision.SHOW_BACK_TO_HOME_HINT -> {
+          lastBackPressElapsedMs = now
+          backHintVisible = true
+          backHintToken += 1
+        }
+        RemoteSessionBackDecision.ENTER_FLOATING_AND_GO_HOME -> {
+          backHintVisible = false
+          lastBackPressElapsedMs = 0L
+          onReturnHomeWithFloating()
+        }
+        RemoteSessionBackDecision.DISCONNECT_ENDED_SESSION_AND_GO_HOME -> {
+          backHintVisible = false
+          lastBackPressElapsedMs = 0L
+          onReturnHomeAndDisconnectEnded()
+        }
+      }
+    }
 
     var rememberedPcBarHeightPx by remember { mutableIntStateOf(0) }
     var lastOpenImeHeightPx by remember { mutableFloatStateOf(0f) }
@@ -1852,6 +2167,28 @@ private fun RemoteSessionScreen(
         hadOsAnimatedIme -> 0f
         else -> 1f
       }
+      val transitionCoverAlpha = remember(fullscreenTransitionSnapshot?.id) { Animatable(1f) }
+      LaunchedEffect(fullscreenTransitionSnapshot?.id, renderedTransitionSnapshotId, isSessionEndedOrError) {
+        val snap = fullscreenTransitionSnapshot ?: return@LaunchedEffect
+        if (renderedTransitionSnapshotId == snap.id || isSessionEndedOrError) {
+          transitionCoverAlpha.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = 45),
+          )
+          onClearTransitionSnapshot(snap.id)
+        }
+      }
+      LaunchedEffect(fullscreenTransitionSnapshot?.id) {
+        val snap = fullscreenTransitionSnapshot ?: return@LaunchedEffect
+        delay(800L)
+        if (RemoteSessionCoordinator.fullscreenTransitionSnapshot.value?.id == snap.id) {
+          transitionCoverAlpha.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = 60),
+          )
+          onClearTransitionSnapshot(snap.id)
+        }
+      }
 
       Box(
         modifier = fittedModifier.graphicsLayer {
@@ -1885,6 +2222,23 @@ private fun RemoteSessionScreen(
           factory = onCreateCursorView,
           modifier = Modifier.fillMaxSize(),
         )
+        val activeTransitionSnap = fullscreenTransitionSnapshot?.takeIf { !it.bitmap.isRecycled }
+        val activeBackdropSnap = if (isFloatingMode) pausedSessionBackdrop?.takeIf { !it.bitmap.isRecycled } else null
+        val activeCoverSnap = activeTransitionSnap ?: activeBackdropSnap
+        if (activeCoverSnap != null) {
+          val coverImageBitmap = remember(activeCoverSnap.id) { activeCoverSnap.bitmap.asImageBitmap() }
+          Image(
+            bitmap = coverImageBitmap,
+            contentDescription = null,
+            contentScale = ContentScale.FillBounds,
+            filterQuality = FilterQuality.High,
+            modifier = Modifier
+              .fillMaxSize()
+              .graphicsLayer {
+                alpha = if (activeTransitionSnap != null) transitionCoverAlpha.value else 1f
+              },
+          )
+        }
       }
     }
 
@@ -2024,17 +2378,27 @@ private fun RemoteSessionScreen(
       )
     }
 
-    if (shouldShowReleasedPointerPrompt(
-        isConnected = isConnected,
-        isExtendMode = extendState.enabled,
-        hasPhysicalMouse = hasPhysicalMouse,
-        usePointerCapture = profile.usePointerCapture,
-        pointerCaptured = pointerCaptured,
-        toolbarExpanded = toolbarExpanded || showFileTransferPage,
-        softKeyboardActive = softKeyboardActive,
-        viewOnly = viewOnly,
-      )
-    ) {
+    val rawShowReleasedPointerPrompt = !isFloatingMode && shouldShowReleasedPointerPrompt(
+      isConnected = isConnected,
+      isExtendMode = extendState.enabled,
+      hasPhysicalMouse = hasPhysicalMouse,
+      usePointerCapture = profile.usePointerCapture,
+      pointerCaptured = pointerCaptured,
+      toolbarExpanded = toolbarExpanded || showFileTransferPage,
+      softKeyboardActive = softKeyboardActive,
+      viewOnly = viewOnly,
+    )
+    var showReleasedPointerPrompt by remember { mutableStateOf(false) }
+    LaunchedEffect(rawShowReleasedPointerPrompt) {
+      if (!rawShowReleasedPointerPrompt) {
+        showReleasedPointerPrompt = false
+      } else {
+        delay(RELEASED_POINTER_PROMPT_DELAY_MS)
+        showReleasedPointerPrompt = true
+      }
+    }
+
+    if (showReleasedPointerPrompt) {
       Surface(
         modifier = Modifier
           .align(Alignment.TopCenter)
@@ -2084,7 +2448,7 @@ private fun RemoteSessionScreen(
       )
     }
 
-    if (!toolbarExpanded && !showFileTransferPage) {
+    if (!isFloatingMode && !toolbarExpanded && !showFileTransferPage) {
       val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
         rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
       } else {
@@ -2415,7 +2779,6 @@ private fun RemoteSessionScreen(
                         glyph = MinimalGlyph.FLOATING_WINDOW,
                         onClick = {
                           if (hasOverlayPermission) {
-                            toolbarExpanded = false
                             onEnterFloatingWindow()
                           } else {
                             showOverlayPermissionGuide = true
@@ -3543,6 +3906,39 @@ private fun RemoteSessionScreen(
     } else {
       LaunchedEffect(accessoryKeyController) {
         accessoryKeyController.releaseAll()
+      }
+    }
+
+    AnimatedVisibility(
+      visible = backHintVisible && !isFloatingMode,
+      enter = fadeIn(animationSpec = tween(140)),
+      exit = fadeOut(animationSpec = tween(180)),
+      modifier = Modifier
+        .align(Alignment.BottomCenter)
+        .safeDrawingPadding()
+        .padding(bottom = 28.dp),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = SurfaceBase.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.7f)),
+        shadowElevation = 8.dp,
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          StatusDot(color = AccentCool)
+          Text(
+            text = SESSION_BACK_TO_HOME_HINT_TEXT,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
       }
     }
 
@@ -5191,12 +5587,10 @@ private fun DraggableSessionFloatingButtons(
   var anchorButton by remember { mutableStateOf(FloatingSessionButton.CONTROL) }
 
   val insetDensity = LocalDensity.current
-  val topAndHorizontalInsets = WindowInsets.safeDrawing.only(
+  val topAndHorizontalInsets = WindowInsets.displayCutout.only(
     WindowInsetsSides.Horizontal + WindowInsetsSides.Top,
   )
-  val baseBottomInsetPx = WindowInsets.systemBars
-    .union(WindowInsets.displayCutout)
-    .getBottom(insetDensity)
+  val baseBottomInsetPx = WindowInsets.displayCutout.getBottom(insetDensity)
   val imeBottomPx = WindowInsets.ime.getBottom(insetDensity)
   val effectiveBottomInsetPx = resolveFloatingBottomInsetPx(
     baseBottomInsetPx = baseBottomInsetPx,
@@ -6614,4 +7008,75 @@ internal fun Modifier.registerBlockingOverlay(
       registry.remove(key)
     }
   }
+}
+
+internal const val SESSION_BACK_CONFIRM_WINDOW_MS = 2200L
+internal const val SESSION_BACK_TO_HOME_HINT_TEXT = "再次返回时将回到首页"
+private const val RELEASED_POINTER_PROMPT_DELAY_MS = 450L
+
+internal enum class RemoteSessionBackDecision {
+  CLOSE_TOOLBAR,
+  HIDE_KEYBOARD,
+  SHOW_BACK_TO_HOME_HINT,
+  ENTER_FLOATING_AND_GO_HOME,
+  DISCONNECT_ENDED_SESSION_AND_GO_HOME,
+}
+
+/** Resolves system back action during remote control: collapse overlays first, then confirm twice before entering floating home flow. */
+internal fun resolveRemoteSessionBackDecision(
+  toolbarExpanded: Boolean,
+  keyboardOrImeVisible: Boolean,
+  nowElapsedMs: Long,
+  lastBackPressElapsedMs: Long,
+  hasConfirmWindowOpen: Boolean,
+  isSessionEndedOrError: Boolean,
+  confirmWindowMs: Long = SESSION_BACK_CONFIRM_WINDOW_MS,
+): RemoteSessionBackDecision {
+  if (toolbarExpanded) return RemoteSessionBackDecision.CLOSE_TOOLBAR
+  if (keyboardOrImeVisible) return RemoteSessionBackDecision.HIDE_KEYBOARD
+
+  val withinWindow = hasConfirmWindowOpen &&
+    lastBackPressElapsedMs > 0L &&
+    (nowElapsedMs - lastBackPressElapsedMs) in 0L..confirmWindowMs
+  if (!withinWindow) {
+    return RemoteSessionBackDecision.SHOW_BACK_TO_HOME_HINT
+  }
+  return if (isSessionEndedOrError) {
+    RemoteSessionBackDecision.DISCONNECT_ENDED_SESSION_AND_GO_HOME
+  } else {
+    RemoteSessionBackDecision.ENTER_FLOATING_AND_GO_HOME
+  }
+}
+
+/** Determines whether a new Intent delivered to singleTask RemoteSessionActivity targets a different or ended session. */
+internal fun shouldRecreateSessionOnNewIntent(
+  resumeActive: Boolean,
+  extendRequested: Boolean,
+  currentIsExtend: Boolean,
+  requestedProfileId: String?,
+  currentProfileId: String,
+  sessionEndedOrError: Boolean,
+): Boolean {
+  if (resumeActive && !extendRequested) return false
+  if (extendRequested != currentIsExtend) return true
+  if (extendRequested) return true
+  if (!requestedProfileId.isNullOrBlank() && requestedProfileId != currentProfileId) return true
+  return sessionEndedOrError
+}
+
+/** Scales down a SurfaceView viewport size for fast PixelCopy transition covers without distorting aspect ratio. */
+internal fun computeCompactTransitionSnapshotSize(
+  srcWidth: Int,
+  srcHeight: Int,
+  maxEdgePx: Int = 480,
+): Pair<Int, Int> {
+  val safeW = srcWidth.coerceAtLeast(1)
+  val safeH = srcHeight.coerceAtLeast(1)
+  val cap = maxEdgePx.coerceAtLeast(64)
+  val maxSide = maxOf(safeW, safeH)
+  if (maxSide <= cap) return safeW to safeH
+  val scale = cap.toFloat() / maxSide.toFloat()
+  val scaledW = (safeW * scale).roundToInt().coerceAtLeast(1)
+  val scaledH = (safeH * scale).roundToInt().coerceAtLeast(1)
+  return scaledW to scaledH
 }

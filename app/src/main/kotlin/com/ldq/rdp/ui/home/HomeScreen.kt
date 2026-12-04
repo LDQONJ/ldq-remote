@@ -18,17 +18,22 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -150,7 +155,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(modifier: Modifier = Modifier) {
   val context = LocalContext.current
@@ -551,7 +556,10 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   fun startStandbyFor(targetProfiles: List<ConnectionProfile>) {
     ExtendStandbyCoordinator.syncForegroundStandby(context, targetProfiles) { invite ->
       ExtendStandbyCoordinator.stop()
-      context.startActivity(RemoteSessionActivity.createExtendIntent(context, invite))
+      context.startActivity(
+        RemoteSessionActivity.createExtendIntent(context, invite),
+        RemoteSessionActivity.createSmoothTransitionBundle(context),
+      )
     }
   }
 
@@ -711,7 +719,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     modifier = modifier
       .fillMaxSize()
       .background(AppBackground)
-      .safeDrawingPadding(),
+      .windowInsetsPadding(
+        WindowInsets.systemBarsIgnoringVisibility
+          .union(WindowInsets.displayCutout)
+          .union(WindowInsets.ime)
+      ),
     contentAlignment = Alignment.TopCenter,
   ) {
     val compactLayout = maxWidth < 540.dp
@@ -817,7 +829,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
           },
           isFloating = isFloatingMode,
           onResume = {
-            context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+            RemoteSessionCoordinator.launchFullscreenFromFloating(context)
           },
           onDisconnect = {
             RemoteSessionCoordinator.disconnectAndClose(context)
@@ -1007,9 +1019,12 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       editingDetailSection = null
       detailProfile = null
       if (isLive) {
-        context.startActivity(RemoteSessionActivity.createResumeIntent(context))
+        RemoteSessionCoordinator.launchFullscreenFromFloating(context)
       } else {
-        context.startActivity(RemoteSessionActivity.createIntent(context, currentDetail.id))
+        context.startActivity(
+          RemoteSessionActivity.createIntent(context, currentDetail.id),
+          RemoteSessionActivity.createSmoothTransitionBundle(context),
+        )
       }
     }
     DeviceDetailDialog(
@@ -1178,7 +1193,10 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             val targetId = takeoverTarget.id
             pendingTakeoverProfile = null
             pendingTakeoverControllers = emptyList()
-            context.startActivity(RemoteSessionActivity.createIntent(context, targetId))
+            context.startActivity(
+              RemoteSessionActivity.createIntent(context, targetId),
+              RemoteSessionActivity.createSmoothTransitionBundle(context),
+            )
           },
           colors = ButtonDefaults.buttonColors(
             containerColor = AccentWhite,
