@@ -82,4 +82,31 @@ class DeviceControlStatusHelperTest {
     assertFalse(isControllerPc(RemoteControllerInfo(sessionId = "s2", clientFp = "22", deviceName = "Tab", deviceType = "tablet")))
     assertTrue(isControllerPc(RemoteControllerInfo(sessionId = "s3", clientFp = "33", deviceName = "Office", deviceType = "pc")))
   }
+
+  @Test
+  fun visibleControllersAndCachedFilterExcludeSelfWhenInactive() {
+    val fullFp = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+    val selfCtrl = RemoteControllerInfo(
+      sessionId = "s-self",
+      clientFp = "aabbccddeeff0011",
+      deviceName = "My Tab",
+      deviceType = "tablet",
+      protocol = "stream",
+    )
+    val extCtrl = RemoteControllerInfo(
+      sessionId = "s-ext",
+      clientFp = "9988776655443322",
+      deviceName = "WorkPC",
+      deviceType = "pc",
+      protocol = "rdp",
+    )
+    val combined = listOf(selfCtrl, extCtrl)
+
+    val cached = filterCachedExternalControllers(combined, fullFp)
+    assertEquals(listOf(extCtrl), cached)
+    assertTrue(filterCachedExternalControllers(combined, "").isEmpty())
+
+    assertEquals(listOf(extCtrl), visibleControllersForHost(combined, fullFp, hasActiveSessionForHost = false))
+    assertEquals(combined, visibleControllersForHost(combined, fullFp, hasActiveSessionForHost = true))
+  }
 }

@@ -24,6 +24,27 @@ internal fun findExternalControllers(
   localFingerprint: String,
 ): List<RemoteControllerInfo> = controllers.filterNot { isControllerSelf(it, localFingerprint) }
 
+internal fun filterCachedExternalControllers(
+  controllers: List<RemoteControllerInfo>,
+  localFingerprint: String,
+): List<RemoteControllerInfo> {
+  if (controllers.isEmpty() || normalizeFingerprintHex(localFingerprint).length < 8) {
+    return emptyList()
+  }
+  return findExternalControllers(controllers, localFingerprint)
+}
+
+internal fun visibleControllersForHost(
+  controllers: List<RemoteControllerInfo>,
+  localFingerprint: String,
+  hasActiveSessionForHost: Boolean,
+): List<RemoteControllerInfo> {
+  if (controllers.isEmpty()) return emptyList()
+  if (hasActiveSessionForHost) return controllers
+  if (normalizeFingerprintHex(localFingerprint).length < 8) return controllers
+  return findExternalControllers(controllers, localFingerprint)
+}
+
 internal fun formatDeviceControlledBadge(
   controllers: List<RemoteControllerInfo>,
   localFingerprint: String,

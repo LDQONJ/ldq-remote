@@ -177,11 +177,16 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   var showPairDialog by remember { mutableStateOf(false) }
   var showSettingsScreen by remember { mutableStateOf(false) }
   var startSettingsWithAddDraft by remember { mutableStateOf(false) }
-  var localFingerprint by remember { mutableStateOf("") }
+  val tunnelIdentityDir = remember(context) {
+    File(context.applicationContext.filesDir, "ldq-tunnel").absolutePath
+  }
+  var localFingerprint by remember(tunnelIdentityDir) {
+    mutableStateOf(repository.readCachedClientFingerprint())
+  }
   var pairingSuccessMessage by remember { mutableStateOf<String?>(null) }
   var hostStatuses by remember {
     mutableStateOf(
-      repository.loadCachedHostStatuses(profiles.map { it.id }.toSet()),
+      repository.loadCachedHostStatuses(profiles.map { it.id }.toSet(), localFingerprint),
     )
   }
   var wallpapers by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
@@ -196,9 +201,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   val wallpaperAttemptHash = remember { ConcurrentHashMap<String, String>() }
   val wallpaperSem = remember { Semaphore(2) }
   val coroutineScope = rememberCoroutineScope()
-  val tunnelIdentityDir = remember(context) {
-    File(context.applicationContext.filesDir, "ldq-tunnel").absolutePath
-  }
   val updateRepo = remember(context) { AppUpdateRepository(context) }
   var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
   var updateChecking by remember { mutableStateOf(false) }
@@ -272,7 +274,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   ) {
     if (targetProfiles.isEmpty()) {
       hostStatuses = emptyMap()
-      coroutineScope.launch(Dispatchers.IO) { repository.saveCachedHostStatuses(emptyMap()) }
+      coroutineScope.launch(Dispatchers.IO) {
+        repository.saveCachedHostStatuses(emptyMap(), localFingerprint)
+      }
       if (userPullRefresh) {
         probeTracker.resetUserPulls()
         syncProbeUiFlags()
@@ -309,10 +313,16 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       }
       if (snapshotMap.isNotEmpty()) {
         val validIds = profiles.map { it.id }.toSet()
+        val fpSnapshot = localFingerprint
         val nextStatuses = (hostStatuses + snapshotMap).filterKeys { it in validIds }
         hostStatuses = nextStatuses
         withContext(Dispatchers.IO) {
-          repository.saveCachedHostStatuses(nextStatuses)
+          val resolvedFp = fpSnapshot.ifBlank {
+            repository.readCachedClientFingerprint().ifBlank {
+              TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
+            }
+          }
+          repository.saveCachedHostStatuses(nextStatuses, resolvedFp)
         }
       }
 
@@ -389,7 +399,28 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val fp = withContext(Dispatchers.IO) {
       TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
     }
-    localFingerprint = fp
+    if (fp.isNotBlank()) {
+      localFingerprint = fp
+      val cached = withContext(Dispatchers.IO) {
+        repository.loadCachedHostStatuses(profiles.map { it.id }.toSet(), fp)
+      }
+      hostStatuses = buildMap {
+        hostStatuses.forEach { (id, st) ->
+          val isLive = hasActiveSession && activeSessionProfile?.id == id
+          put(
+            id,
+            st.copy(
+              activeControllers = visibleControllersForHost(st.activeControllers, fp, isLive),
+            ),
+          )
+        }
+        cached.forEach { (id, st) ->
+          if (!containsKey(id)) {
+            put(id, st)
+          }
+        }
+      }
+    }
   }
 
   fun performUpdateCheck(manual: Boolean) {
@@ -1030,9 +1061,13 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                 online = true,
                 probed = true,
               )
-              hostStatuses = hostStatuses + (
+              val nextStatuses = hostStatuses + (
                 currentDetail.id to prev.copy(activeControllers = kickRes.controllers)
               )
+              hostStatuses = nextStatuses
+              coroutineScope.launch(Dispatchers.IO) {
+                repository.saveCachedHostStatuses(nextStatuses, localFingerprint)
+              }
               kickFeedbackIsError = false
               kickFeedbackMessage = if (kickRes.kickedCount > 0) {
                 "已断开 ${kickRes.kickedCount} 个远控会话"
@@ -1062,7 +1097,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         val nextList = profiles.filterNot { it.id == currentDetail.id }
         val nextStatuses = hostStatuses - currentDetail.id
         repository.deleteWallpaper(currentDetail.id)
-        repository.saveCachedHostStatuses(nextStatuses)
+        coroutineScope.launch(Dispatchers.IO) {
+          repository.saveCachedHostStatuses(nextStatuses, localFingerprint)
+        }
         wallpapers = wallpapers - currentDetail.id
         wallpaperErrors = wallpaperErrors - currentDetail.id
         hostStatuses = nextStatuses
@@ -1471,7 +1508,11 @@ private fun ProfileCard(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
-  val activeControllers = if (isOnline) probeStatus?.activeControllers.orEmpty() else emptyList()
+  val activeControllers = if (isOnline) {
+    visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
+  } else {
+    emptyList()
+  }
   val controlledBadge = if (isLiveSession) "" else formatDeviceControlledBadge(activeControllers, localFingerprint)
   val summaryLine = formatDeviceListSummary(
     profile = profile,
@@ -2007,7 +2048,11 @@ private fun DeviceDetailDialog(
           modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          val activeControllers = if (isOnline) probeStatus?.activeControllers.orEmpty() else emptyList()
+          val activeControllers = if (isOnline) {
+            visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
+          } else {
+            emptyList()
+          }
           var controlPanelExpanded by remember(profile.id) { mutableStateOf(true) }
           var controlTimerNowMs by remember(profile.id) { mutableLongStateOf(System.currentTimeMillis()) }
           LaunchedEffect(activeControllers.isNotEmpty(), controlPanelExpanded) {

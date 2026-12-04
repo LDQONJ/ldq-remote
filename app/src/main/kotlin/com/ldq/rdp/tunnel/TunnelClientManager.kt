@@ -1083,7 +1083,7 @@ class TunnelClientManager(
       )
     }
 
-    private fun parseRemoteControllerList(raw: Any?): List<RemoteControllerInfo> {
+    internal fun parseRemoteControllerList(raw: Any?): List<RemoteControllerInfo> {
       val list = raw as? List<*> ?: return emptyList()
       if (list.isEmpty()) return emptyList()
       val out = mutableListOf<RemoteControllerInfo>()

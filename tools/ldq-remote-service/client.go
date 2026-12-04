@@ -3644,7 +3644,14 @@ func (s *ClientSession) Close() error {
 		if s.streamTcpLn != nil {
 			_ = s.streamTcpLn.Close()
 		}
-		_ = s.qConn.CloseWithError(0, "client closed")
+		if s.qConn != nil {
+			wasOpen := s.qConn.Context().Err() == nil
+			_ = s.qConn.CloseWithError(0, "client closed")
+			if wasOpen {
+				// Let quic-go write the CONNECTION_CLOSE datagram before closing underlying UDP sockets.
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		s.ds.close()
 		if s.lanDS != nil {
 			s.lanDS.close()

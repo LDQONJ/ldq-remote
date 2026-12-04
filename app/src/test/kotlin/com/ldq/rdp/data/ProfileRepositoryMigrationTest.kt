@@ -2,6 +2,7 @@ package com.ldq.rdp.data
 
 import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.tunnel.HostProbeStatus
+import com.ldq.rdp.tunnel.RemoteControllerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -84,6 +85,62 @@ class ProfileRepositoryMigrationTest {
     assertEquals("abc123", restored["pc-1"]!!.wallpaperHash)
     assertTrue(restored["pc-2"]!!.probed && !restored["pc-2"]!!.online)
     assertFalse(restored.containsKey("pc-pending"))
+  }
+
+  @Test
+  fun cachedHostStatusesRoundTripKeepsExternalControllersAndDropsSelf() {
+    val localFp = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+    val selfCtrl = RemoteControllerInfo(
+      sessionId = "s-self",
+      clientFp = "aabbccddeeff0011",
+      deviceName = "My Tab",
+      deviceType = "tablet",
+      protocol = "stream",
+      startedAtMs = 1_700_000_000_000L,
+    )
+    val externalCtrl = RemoteControllerInfo(
+      sessionId = "s-ext",
+      clientFp = "1122334455667788",
+      deviceName = "Office PC",
+      deviceType = "pc",
+      protocol = "rdp",
+      startedAtMs = 1_700_000_050_000L,
+    )
+    val input = mapOf(
+      "pc-self-only" to HostProbeStatus(
+        profileId = "pc-self-only",
+        online = true,
+        probed = true,
+        latencyMs = 18L,
+        activeControllers = listOf(selfCtrl),
+      ),
+      "pc-ext" to HostProbeStatus(
+        profileId = "pc-ext",
+        online = true,
+        probed = true,
+        latencyMs = 22L,
+        activeControllers = listOf(selfCtrl, externalCtrl),
+      ),
+      "pc-offline" to HostProbeStatus(
+        profileId = "pc-offline",
+        online = false,
+        probed = true,
+        activeControllers = listOf(externalCtrl),
+      ),
+    )
+
+    val json = ProfileRepository.encodeCachedHostStatusesJson(input, localFp)
+    val restored = ProfileRepository.decodeCachedHostStatusesJson(json, localFp)
+    assertTrue(restored["pc-self-only"]!!.online)
+    assertTrue(restored["pc-self-only"]!!.activeControllers.isEmpty())
+    assertEquals(1, restored["pc-ext"]!!.activeControllers.size)
+    assertEquals("s-ext", restored["pc-ext"]!!.activeControllers[0].sessionId)
+    assertEquals("Office PC", restored["pc-ext"]!!.activeControllers[0].deviceName)
+    assertTrue(restored["pc-offline"]!!.activeControllers.isEmpty())
+
+    // Decoding an external-only entry without a valid local fingerprint must fail closed.
+    val restoredWithoutFp = ProfileRepository.decodeCachedHostStatusesJson(json, "")
+    assertTrue(restoredWithoutFp["pc-ext"]!!.activeControllers.isEmpty())
   }
 
   @Test

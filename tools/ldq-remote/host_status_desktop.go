@@ -133,19 +133,62 @@ func (a *App) savePairedWallpaperFromBase64(stateDir, profileID, hash, b64 strin
 	a.saveHostWallpaperBytes(stateDir, profileID, strings.TrimSpace(hash), raw)
 }
 
+func normalizeFingerprintHexDesktop(fp string) string {
+	return strings.ToLower(tunnel.NormalizeFingerprint(fp))
+}
+
+func isControllerSelfDesktop(ctrl tunnel.RemoteControllerInfo, localFingerprint string) bool {
+	a := normalizeFingerprintHexDesktop(ctrl.ClientFP)
+	b := normalizeFingerprintHexDesktop(localFingerprint)
+	if len(a) < 8 || len(b) < 8 {
+		return false
+	}
+	return strings.HasPrefix(b, a) || strings.HasPrefix(a, b)
+}
+
+func filterCachedExternalControllersDesktop(controllers []tunnel.RemoteControllerInfo, localFingerprint string) []tunnel.RemoteControllerInfo {
+	if len(controllers) == 0 || len(normalizeFingerprintHexDesktop(localFingerprint)) < 8 {
+		return nil
+	}
+	var out []tunnel.RemoteControllerInfo
+	for _, c := range controllers {
+		if !isControllerSelfDesktop(c, localFingerprint) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func visibleControllersForDesktopHost(controllers []tunnel.RemoteControllerInfo, localFingerprint string, hasActiveSessionForHost bool) []tunnel.RemoteControllerInfo {
+	if len(controllers) == 0 {
+		return nil
+	}
+	if hasActiveSessionForHost || len(normalizeFingerprintHexDesktop(localFingerprint)) < 8 {
+		return append([]tunnel.RemoteControllerInfo(nil), controllers...)
+	}
+	var out []tunnel.RemoteControllerInfo
+	for _, c := range controllers {
+		if !isControllerSelfDesktop(c, localFingerprint) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func (a *App) deleteHostWallpaperThumbnail(stateDir, profileID string) {
 	p := wallpaperThumbnailFilePath(stateDir, profileID)
 	_ = os.Remove(p)
+	localFP, _ := a.loadClientIdentityCached(stateDir)
 	var persistCopy map[string]RemoteHostLiveStatus
 	a.hostStateMu.Lock()
-	a.ensureHostStatusesLoadedLocked(stateDir)
+	a.ensureHostStatusesLoadedLocked(stateDir, localFP)
 	delete(a.wallpaperCache, profileID)
 	delete(a.hostStatuses, profileID)
 	delete(a.wallpaperAttemptAt, profileID)
 	delete(a.wallpaperAttemptHash, profileID)
 	persistCopy = cloneHostStatusesMap(a.hostStatuses)
 	a.hostStateMu.Unlock()
-	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistCopy)
+	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistCopy, localFP)
 }
 
 func hostStatusesCacheFilePath(stateDir string) string {
@@ -160,7 +203,7 @@ func cloneHostStatusesMap(src map[string]RemoteHostLiveStatus) map[string]Remote
 	return out
 }
 
-func loadHostStatusesCacheFromPath(path string) map[string]RemoteHostLiveStatus {
+func loadHostStatusesCacheFromPath(path, localFingerprint string) map[string]RemoteHostLiveStatus {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
 		return nil
@@ -180,13 +223,17 @@ func loadHostStatusesCacheFromPath(path string) map[string]RemoteHostLiveStatus 
 		}
 		st.ProfileID = id
 		st.Checking = false
-		st.ActiveControllers = nil
+		if st.Online {
+			st.ActiveControllers = filterCachedExternalControllersDesktop(st.ActiveControllers, localFingerprint)
+		} else {
+			st.ActiveControllers = nil
+		}
 		out[id] = st
 	}
 	return out
 }
 
-func saveHostStatusesCacheAtomic(path string, statuses map[string]RemoteHostLiveStatus) error {
+func saveHostStatusesCacheAtomic(path string, statuses map[string]RemoteHostLiveStatus, localFingerprint string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
@@ -198,7 +245,11 @@ func saveHostStatusesCacheAtomic(path string, statuses map[string]RemoteHostLive
 		if k != "" && st.Probed {
 			st.ProfileID = k
 			st.Checking = false
-			st.ActiveControllers = nil
+			if st.Online {
+				st.ActiveControllers = filterCachedExternalControllersDesktop(st.ActiveControllers, localFingerprint)
+			} else {
+				st.ActiveControllers = nil
+			}
 			filtered[k] = st
 		}
 	}
@@ -220,7 +271,7 @@ func saveHostStatusesCacheAtomic(path string, statuses map[string]RemoteHostLive
 	return nil
 }
 
-func (a *App) ensureHostStatusesLoadedLocked(stateDir string) {
+func (a *App) ensureHostStatusesLoadedLocked(stateDir, localFingerprint string) {
 	if a.hostStatusesLoaded {
 		return
 	}
@@ -228,7 +279,7 @@ func (a *App) ensureHostStatusesLoadedLocked(stateDir string) {
 	if strings.TrimSpace(stateDir) == "" {
 		return
 	}
-	if cached := loadHostStatusesCacheFromPath(hostStatusesCacheFilePath(stateDir)); len(cached) > 0 {
+	if cached := loadHostStatusesCacheFromPath(hostStatusesCacheFilePath(stateDir), localFingerprint); len(cached) > 0 {
 		if a.hostStatuses == nil {
 			a.hostStatuses = cached
 		} else {
@@ -306,14 +357,20 @@ func (a *App) loadHostWallpapersLocked(stateDir string, profiles []RemoteHostPro
 	return out
 }
 
-func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSession RemoteClientSessionView) map[string]RemoteHostLiveStatus {
+func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSession RemoteClientSessionView, localFingerprint string) map[string]RemoteHostLiveStatus {
 	out := make(map[string]RemoteHostLiveStatus, len(profiles))
 	stateDir := a.resolveClientStateDir()
 	a.hostStateMu.Lock()
 	defer a.hostStateMu.Unlock()
-	a.ensureHostStatusesLoadedLocked(stateDir)
+	a.ensureHostStatusesLoadedLocked(stateDir, localFingerprint)
 	for _, p := range profiles {
 		if st, ok := a.hostStatuses[p.ID]; ok {
+			isActive := activeSession.Active && activeSession.ProfileID == p.ID
+			if st.Online {
+				st.ActiveControllers = visibleControllersForDesktopHost(st.ActiveControllers, localFingerprint, isActive)
+			} else {
+				st.ActiveControllers = nil
+			}
 			out[p.ID] = st
 		}
 	}
@@ -426,9 +483,10 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	var needWallpaper []wallpaperSyncTask
+	localFP, _ := a.loadClientIdentityCached(stateDir)
 
 	a.hostStateMu.Lock()
-	a.ensureHostStatusesLoadedLocked(stateDir)
+	a.ensureHostStatusesLoadedLocked(stateDir, localFP)
 	if a.hostStatuses == nil {
 		a.hostStatuses = make(map[string]RemoteHostLiveStatus, len(profiles))
 	}
@@ -448,7 +506,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		online := r.Online || isActive
 		var activeCtrls []tunnel.RemoteControllerInfo
 		if online && len(r.ActiveControllers) > 0 {
-			activeCtrls = append([]tunnel.RemoteControllerInfo(nil), r.ActiveControllers...)
+			activeCtrls = visibleControllersForDesktopHost(r.ActiveControllers, localFP, isActive)
 		}
 		st := RemoteHostLiveStatus{
 			ProfileID:         r.ProfileID,
@@ -501,7 +559,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	persistStatuses := cloneHostStatusesMap(a.hostStatuses)
 	a.hostStateMu.Unlock()
 
-	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses)
+	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
 
 	if len(needWallpaper) > 0 {
 		go a.syncWallpapersAsync(stateDir, needWallpaper)

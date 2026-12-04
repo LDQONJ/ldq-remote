@@ -1900,6 +1900,14 @@ function findExternalControllers(controllers, localFingerprint) {
   return controllers.filter((c) => !isControllerSelf(c, localFingerprint));
 }
 
+function visibleControllersForHost(controllers, localFingerprint, hasActiveSessionForHost) {
+  if (!Array.isArray(controllers) || controllers.length === 0) return [];
+  if (hasActiveSessionForHost || normalizeFpHex(localFingerprint).length < 8) {
+    return controllers;
+  }
+  return findExternalControllers(controllers, localFingerprint);
+}
+
 function formatControlledBadge(controllers, localFingerprint) {
   if (!Array.isArray(controllers) || controllers.length === 0) return "";
   const allSelf = Boolean(normalizeFpHex(localFingerprint)) &&
@@ -2011,8 +2019,11 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
   if (!panel || !summaryEl || !arrowEl || !listEl || !kickAllBtn) return;
 
   const st = profileId ? currentClientSnap?.hostStatuses?.[profileId] : null;
-  const isOnline = Boolean(st?.online) || Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === profileId);
-  const ctrls = isOnline && Array.isArray(st?.activeControllers) ? st.activeControllers : [];
+  const isActiveHost = Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === profileId);
+  const isOnline = Boolean(st?.online) || isActiveHost;
+  const ctrls = isOnline
+    ? visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost)
+    : [];
   if (!profileId || ctrls.length === 0) {
     panel.classList.add("hidden");
     stopControlledElapsedTimer();
@@ -2156,7 +2167,9 @@ function applyDetailHeroStatusBadge(el, p, st, isActiveHost, sess, isProbing = f
   const isOffline = Boolean(st?.probed || isActiveHost) && !isOnline;
   const isPaired = p?.transportMode !== "DIRECT_TCP" && Boolean((p?.peerCertFingerprint || "").trim());
   const hasManualTunnel = p?.transportMode !== "DIRECT_TCP" && Boolean((p?.tunnelToken || "").trim());
-  const ctrls = isOnline && Array.isArray(st?.activeControllers) ? st.activeControllers : [];
+  const ctrls = isOnline
+    ? visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost)
+    : [];
   if (isActiveHost && sess?.connecting) {
     el.classList.add("is-reconnecting");
     el.innerHTML = `<span class="dot dot-warn"></span><span>正在重连…</span>`;
@@ -2757,8 +2770,9 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
       liveTag.className = "tag tag-success";
       liveTag.textContent = "连接中";
       titleRow.appendChild(liveTag);
-    } else if (isOnline && Array.isArray(st?.activeControllers) && st.activeControllers.length > 0) {
-      const badgeText = formatControlledBadge(st.activeControllers, currentClientSnap?.localFingerprint || "");
+    } else if (isOnline) {
+      const visibleCtrls = visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost);
+      const badgeText = formatControlledBadge(visibleCtrls, currentClientSnap?.localFingerprint || "");
       if (badgeText) {
         const ctrlTag = document.createElement("span");
         ctrlTag.className = "tag tag-controlled";

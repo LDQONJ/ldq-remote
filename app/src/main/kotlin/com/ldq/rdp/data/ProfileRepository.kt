@@ -24,11 +24,13 @@ import com.ldq.rdp.model.syncPairedRelaysIntoPool
 import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.PairHostResult
 import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.ui.home.filterCachedExternalControllers
 import com.ldq.rdp.update.DEFAULT_FREE_P2P_NODES_URL
 import com.ldq.rdp.update.FreeP2PSyncOutcome
 import com.ldq.rdp.update.fetchFreeP2PNodesManifest
 import com.ldq.rdp.update.mergeFreeP2PNodes
 import java.io.File
+import java.security.MessageDigest
 import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,6 +46,7 @@ class ProfileRepository(
   private val storageFile = File(appContext.filesDir, "profiles.json")
   private val relayPoolFile = File(appContext.filesDir, "relay_pool.json")
   private val hostStatusCacheFile = File(appContext.filesDir, "host_statuses_cache.json")
+  private val clientIdentityFile = File(appContext.filesDir, "ldq-tunnel/client_identity.json")
   private val uiPrefs = appContext.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
   private val deviceNativeSize: Pair<Int, Int> by lazy {
     DeviceDisplayResolver.detectLandscapeResolution(appContext)
@@ -681,16 +684,33 @@ class ProfileRepository(
   fun findById(id: String): ConnectionProfile? =
     loadProfiles().firstOrNull { it.id == id }
 
-  fun loadCachedHostStatuses(validProfileIds: Set<String>? = null): Map<String, HostProbeStatus> =
+  fun readCachedClientFingerprint(): String = synchronized(profileIoLock) {
+    if (!clientIdentityFile.isFile) return@synchronized ""
+    runCatching {
+      val root = JSONObject(clientIdentityFile.readText())
+      fingerprintFromPemCertificate(root.optString("certPem", ""))
+    }.getOrDefault("")
+  }
+
+  fun loadCachedHostStatuses(
+    validProfileIds: Set<String>? = null,
+    localFingerprint: String = "",
+  ): Map<String, HostProbeStatus> =
     synchronized(profileIoLock) {
       if (!hostStatusCacheFile.exists()) return@synchronized emptyMap()
-      val parsed = runCatching { decodeCachedHostStatusesJson(hostStatusCacheFile.readText()) }
-        .getOrDefault(emptyMap())
+      val resolvedFp = localFingerprint.ifBlank { readCachedClientFingerprint() }
+      val parsed = runCatching {
+        decodeCachedHostStatusesJson(hostStatusCacheFile.readText(), resolvedFp)
+      }.getOrDefault(emptyMap())
       if (validProfileIds == null) parsed else parsed.filterKeys { it in validProfileIds }
     }
 
-  fun saveCachedHostStatuses(statuses: Map<String, HostProbeStatus>) = synchronized(profileIoLock) {
-    val jsonText = encodeCachedHostStatusesJson(statuses)
+  fun saveCachedHostStatuses(
+    statuses: Map<String, HostProbeStatus>,
+    localFingerprint: String = "",
+  ) = synchronized(profileIoLock) {
+    val resolvedFp = localFingerprint.ifBlank { readCachedClientFingerprint() }
+    val jsonText = encodeCachedHostStatusesJson(statuses, resolvedFp)
     hostStatusCacheFile.parentFile?.mkdirs()
     val tmp = File(hostStatusCacheFile.parentFile, "${hostStatusCacheFile.name}.tmp")
     runCatching {
@@ -715,7 +735,25 @@ class ProfileRepository(
     private const val LEGACY_HARDCODED_WIDTH = 2800
     private const val LEGACY_HARDCODED_HEIGHT = 1752
 
-    fun encodeCachedHostStatusesJson(statuses: Map<String, HostProbeStatus>): String = buildString {
+    fun fingerprintFromPemCertificate(certPem: String): String {
+      val startMarker = "-----BEGIN CERTIFICATE-----"
+      val endMarker = "-----END CERTIFICATE-----"
+      val startIdx = certPem.indexOf(startMarker)
+      if (startIdx < 0) return ""
+      val bodyStart = startIdx + startMarker.length
+      val endIdx = certPem.indexOf(endMarker, bodyStart)
+      if (endIdx <= bodyStart) return ""
+      val b64 = certPem.substring(bodyStart, endIdx).filterNot { it.isWhitespace() }
+      if (b64.isEmpty()) return ""
+      val der = Base64.getDecoder().decode(b64)
+      val digest = MessageDigest.getInstance("SHA-256").digest(der)
+      return digest.joinToString("") { "%02X".format(it) }
+    }
+
+    fun encodeCachedHostStatusesJson(
+      statuses: Map<String, HostProbeStatus>,
+      localFingerprint: String = "",
+    ): String = buildString {
       append("{\"statuses\":[")
       var first = true
       statuses.values.forEach { st ->
@@ -732,13 +770,36 @@ class ProfileRepository(
         append("\"hostName\":").append(TunnelClientManager.quoteJson(st.hostName)).append(',')
         append("\"wallpaperHash\":").append(TunnelClientManager.quoteJson(st.wallpaperHash)).append(',')
         append("\"peerFingerprint\":").append(TunnelClientManager.quoteJson(st.peerFingerprint)).append(',')
+        val cachedControllers = if (st.online) {
+          filterCachedExternalControllers(st.activeControllers, localFingerprint)
+        } else {
+          emptyList()
+        }
+        if (cachedControllers.isNotEmpty()) {
+          append("\"activeControllers\":[")
+          cachedControllers.forEachIndexed { idx, ctrl ->
+            if (idx > 0) append(',')
+            append('{')
+            append("\"sessionId\":").append(TunnelClientManager.quoteJson(ctrl.sessionId)).append(',')
+            append("\"clientFp\":").append(TunnelClientManager.quoteJson(ctrl.clientFp)).append(',')
+            append("\"deviceName\":").append(TunnelClientManager.quoteJson(ctrl.deviceName)).append(',')
+            append("\"deviceType\":").append(TunnelClientManager.quoteJson(ctrl.deviceType)).append(',')
+            append("\"protocol\":").append(TunnelClientManager.quoteJson(ctrl.protocol)).append(',')
+            append("\"startedAtMs\":").append(ctrl.startedAtMs)
+            append('}')
+          }
+          append("],")
+        }
         append("\"error\":").append(TunnelClientManager.quoteJson(st.error))
         append('}')
       }
       append("]}")
     }
 
-    fun decodeCachedHostStatusesJson(raw: String): Map<String, HostProbeStatus> {
+    fun decodeCachedHostStatusesJson(
+      raw: String,
+      localFingerprint: String = "",
+    ): Map<String, HostProbeStatus> {
       if (raw.isBlank()) return emptyMap()
       return runCatching {
         val root = TunnelClientManager.parseJsonObject(raw)
@@ -750,11 +811,20 @@ class ProfileRepository(
             if (id.isEmpty()) continue
             val probed = obj["probed"]?.toString()?.toBooleanStrictOrNull() ?: true
             if (!probed) continue
+            val online = obj["online"]?.toString()?.toBooleanStrictOrNull() ?: false
+            val cachedControllers = if (online) {
+              filterCachedExternalControllers(
+                TunnelClientManager.parseRemoteControllerList(obj["activeControllers"]),
+                localFingerprint,
+              )
+            } else {
+              emptyList()
+            }
             put(
               id,
               HostProbeStatus(
                 profileId = id,
-                online = obj["online"]?.toString()?.toBooleanStrictOrNull() ?: false,
+                online = online,
                 probed = true,
                 latencyMs = obj["latencyMs"]?.toString()?.toLongOrNull() ?: 0L,
                 probeRoute = obj["probeRoute"]?.toString().orEmpty(),
@@ -762,6 +832,7 @@ class ProfileRepository(
                 hostName = obj["hostName"]?.toString().orEmpty(),
                 wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
                 peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
+                activeControllers = cachedControllers,
                 error = obj["error"]?.toString().orEmpty(),
               ),
             )

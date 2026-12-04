@@ -852,7 +852,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 	}
 
 	localFP, shortFP := a.loadClientIdentityCached(stateDir)
-	statuses := a.snapshotHostStatuses(profiles, sessionView)
+	statuses := a.snapshotHostStatuses(profiles, sessionView, localFP)
 	wallpapers := a.loadHostWallpapersLocked(stateDir, profiles)
 
 	poolEntries := poolSt.Entries
@@ -1986,7 +1986,9 @@ func (a *App) KickRemoteHostSession(profileID string, sessionID string) (KickRem
 		return KickRemoteHostSessionResult{}, err
 	}
 
+	localFP, _ := a.loadClientIdentityCached(stateDir)
 	a.hostStateMu.Lock()
+	a.ensureHostStatusesLoadedLocked(stateDir, localFP)
 	if a.hostStatuses == nil {
 		a.hostStatuses = make(map[string]RemoteHostLiveStatus)
 	}
@@ -1995,9 +1997,11 @@ func (a *App) KickRemoteHostSession(profileID string, sessionID string) (KickRem
 	cur.Online = true
 	cur.Probed = true
 	cur.ProbedAtMs = time.Now().UnixMilli()
-	cur.ActiveControllers = append([]tunnel.RemoteControllerInfo(nil), res.Controllers...)
+	cur.ActiveControllers = visibleControllersForDesktopHost(res.Controllers, localFP, false)
 	a.hostStatuses[profileID] = cur
+	persistCopy := cloneHostStatusesMap(a.hostStatuses)
 	a.hostStateMu.Unlock()
+	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistCopy, localFP)
 
 	snap, snapErr := a.GetRemoteClientSnapshot()
 	if snapErr != nil {
@@ -2432,6 +2436,23 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	}
 	if credTarget != "" && strings.EqualFold(credTarget, "TERMSRV/127.0.0.1") {
 		DeleteTemporaryRdpCredential(credTarget)
+	}
+	if pid := strings.TrimSpace(active.profile.ID); pid != "" {
+		stateDir := a.resolveClientStateDir()
+		localFP, _ := a.loadClientIdentityCached(stateDir)
+		var persistCopy map[string]RemoteHostLiveStatus
+		changed := false
+		a.hostStateMu.Lock()
+		if cur, ok := a.hostStatuses[pid]; ok && len(cur.ActiveControllers) > 0 {
+			cur.ActiveControllers = filterCachedExternalControllersDesktop(cur.ActiveControllers, localFP)
+			a.hostStatuses[pid] = cur
+			persistCopy = cloneHostStatusesMap(a.hostStatuses)
+			changed = true
+		}
+		a.hostStateMu.Unlock()
+		if changed {
+			_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistCopy, localFP)
+		}
 	}
 }
 
