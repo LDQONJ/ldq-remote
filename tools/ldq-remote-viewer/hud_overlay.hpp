@@ -72,6 +72,8 @@ class HudOverlay {
   void setOwnerVisible(bool visible);
   void openControlPanel();
   void closePanel();
+  void closePanelAnimated();
+  bool isPanelAnimatingForTest() const { return panelAnimActive_; }
   void setActiveTab(int tab) {
     activeTab_ = (tab >= 0 && tab <= 5) ? tab : 0;
     panelScrollY_ = 0;
@@ -166,6 +168,12 @@ class HudOverlay {
   HWND panelWindow() const { return panelHwnd_; }
   HWND waitWindow() const { return waitHwnd_; }
   HWND floatingOverlayWindow() const { return floatingOverlayHwnd_; }
+  float capsuleFraction() const { return capsuleFraction_; }
+  void setCapsuleFractionForTest(float fraction) {
+    capsuleFraction_ = std::clamp(fraction, 0.0f, 1.0f);
+    repositionCapsule();
+    if (panelOpen_) repositionPanel();
+  }
   stream::FloatingDockEdge floatingDockEdge() const { return floatingDockEdge_; }
   void resetFloatingDockState();
   void setFloatingControlsVisibleForTest(bool visible) {
@@ -298,7 +306,7 @@ class HudOverlay {
 
   void renderNetHud(int winX, int winY);
   void renderCapsule(int winX, int winY);
-  void renderPanel(int winX, int winY);
+  void renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY);
   void renderWaitModal(int winX, int winY);
   void renderFloatingOverlay(int winX, int winY);
   bool ensureD2DResources();
@@ -335,6 +343,7 @@ class HudOverlay {
   int64_t currentElapsedSeconds() const;
   void refreshNetworkLabelIfNeeded();
   void openPanel();
+  void stopPanelDockAnimation();
   void applyStreamSettingsRefresh();
   bool isSliderItem(int idx) const;
   int evaluateSliderValueAt(int idx, int localX) const;
@@ -413,6 +422,14 @@ class HudOverlay {
   int panelFooterTop_ = 0;
   int panelScrollY_ = 0;
   int hoverPanelIdx_ = -1;
+  bool panelAnimActive_ = false;
+  bool panelAnimClosing_ = false;
+  ULONGLONG panelAnimStartTick_ = 0;
+  int panelAnimDurationMs_ = 235;
+  int panelAnimPadPx_ = 0;
+  float panelAnimScaleX_ = 1.0f;
+  float panelAnimScaleY_ = 1.0f;
+  float panelAnimAlpha_ = 1.0f;
 
   int waitW_ = 400;
   int waitH_ = 206;

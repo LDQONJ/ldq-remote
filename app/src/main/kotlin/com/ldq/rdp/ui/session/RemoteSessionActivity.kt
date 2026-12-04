@@ -28,6 +28,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
@@ -107,12 +108,14 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -130,6 +133,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -226,6 +230,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.coroutineScope
@@ -1328,7 +1333,21 @@ private fun RemoteSessionScreen(
   onBeforeExternalActivity: () -> Unit,
   onDisconnect: () -> Unit,
 ) {
+  val panelContext = LocalContext.current
+  val panelPrefs = remember(panelContext) {
+    panelContext.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
+  }
+  var panelAnchorXFraction by remember {
+    mutableFloatStateOf(panelPrefs.getFloat("floating_control_btn_x_fraction", 1.0f).coerceIn(0f, 1f))
+  }
+  var panelAnchorYFraction by remember {
+    mutableFloatStateOf(panelPrefs.getFloat("floating_control_btn_y_fraction", 0.38f).coerceIn(0f, 1f))
+  }
   var toolbarExpanded by remember { mutableStateOf(false) }
+  val panelRevealAnim = remember { Animatable(0f) }
+  var panelClosingAnim by remember { mutableStateOf(false) }
+  var panelExtendMode by remember { mutableStateOf(extendState.enabled) }
+  val panelVisible = toolbarExpanded || panelRevealAnim.value > 0.005f
   var showFileTransferPage by remember { mutableStateOf(false) }
   var showShortcutEditor by remember { mutableStateOf(false) }
   var showPortForwardDialog by remember { mutableStateOf(false) }
@@ -1387,7 +1406,33 @@ private fun RemoteSessionScreen(
     }
     wasToolbarExpanded = toolbarExpanded
     wasFileTransferPageOpen = showFileTransferPage
-    if (!toolbarExpanded) {
+  }
+  LaunchedEffect(toolbarExpanded) {
+    if (toolbarExpanded) {
+      panelClosingAnim = false
+      panelExtendMode = extendState.enabled
+      panelRevealAnim.animateTo(
+        targetValue = 1f,
+        animationSpec = spring(
+          dampingRatio = 0.74f,
+          stiffness = 480f,
+          visibilityThreshold = 0.002f,
+        ),
+      )
+    } else if (panelRevealAnim.value > 0f) {
+      panelClosingAnim = true
+      panelRevealAnim.animateTo(
+        targetValue = 0f,
+        animationSpec = tween(
+          durationMillis = 185,
+          easing = FastOutSlowInEasing,
+        ),
+      )
+      panelClosingAnim = false
+    }
+  }
+  LaunchedEffect(panelVisible) {
+    if (!panelVisible) {
       panelPage = ControlPanelPage.HOME
       expandResPicker = false
       expandScalePicker = false
@@ -2036,25 +2081,31 @@ private fun RemoteSessionScreen(
       )
     }
 
-    if (!toolbarExpanded) {
-      if (!showFileTransferPage) {
-        val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
-          rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
-        } else {
-          0
-        }
-        DraggableSessionFloatingButtons(
-          isConnected = isConnected,
-          keyboardActive = softKeyboardActive || imeVisible,
-          viewOnly = viewOnly,
-          accessoryBarHeightPx = reservedAccessoryBarHeightPx,
-          accessoryRevealFraction = accessoryBarRevealFraction,
-          overlayRegistry = overlayRegistry,
-          onOpenPanel = { toolbarExpanded = true },
-          onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
-        )
+    if (!toolbarExpanded && !showFileTransferPage) {
+      val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
+        rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
+      } else {
+        0
       }
-    } else if (extendState.enabled) {
+      DraggableSessionFloatingButtons(
+        isConnected = isConnected,
+        keyboardActive = softKeyboardActive || imeVisible,
+        viewOnly = viewOnly,
+        accessoryBarHeightPx = reservedAccessoryBarHeightPx,
+        accessoryRevealFraction = accessoryBarRevealFraction,
+        overlayRegistry = overlayRegistry,
+        onOpenPanel = { xf, yf ->
+          panelAnchorXFraction = xf
+          panelAnchorYFraction = yf
+          toolbarExpanded = true
+        },
+        onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
+      )
+    }
+
+    if (!panelVisible) {
+      // Panel hidden and dock animation complete.
+    } else if (panelExtendMode) {
       ExtendControlPanelOverlay(
         state = extendState,
         isConnected = isConnected,
@@ -2062,6 +2113,11 @@ private fun RemoteSessionScreen(
         keyboardActive = softKeyboardActive || imeVisible,
         showStatsHud = showStatsHud,
         mouseSensitivity = profile.mouseSensitivity,
+        anchorXFraction = panelAnchorXFraction,
+        anchorYFraction = panelAnchorYFraction,
+        revealProgress = panelRevealAnim.value,
+        isClosing = panelClosingAnim,
+        isInteractive = toolbarExpanded,
         overlayRegistry = overlayRegistry,
         onDismiss = { toolbarExpanded = false },
         onUpdateState = onUpdateExtendState,
@@ -2152,38 +2208,40 @@ private fun RemoteSessionScreen(
         pendingCodecMode != profile.codecMode
       val panelSurfaceColor = Color(0xF5111116)
 
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .pointerInput(Unit) {
-            detectTapGestures(onTap = { toolbarExpanded = false })
-          },
-      )
+      if (toolbarExpanded) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+              detectTapGestures(onTap = { toolbarExpanded = false })
+            },
+        )
+      }
 
-      BoxWithConstraints(
-        modifier = Modifier
-          .fillMaxSize()
-          .safeDrawingPadding(),
-      ) {
-        val panelWidth = if (maxWidth >= 520.dp) {
-          (maxWidth - 36.dp).coerceIn(300.dp, 356.dp)
-        } else {
-          (maxWidth - 52.dp).coerceIn(264.dp, 320.dp)
-        }
-        val panelMaxHeight = (maxHeight - 20.dp).coerceIn(280.dp, 640.dp)
-
+      AnchoredControlPanelBox(
+        anchorXFraction = panelAnchorXFraction,
+        anchorYFraction = panelAnchorYFraction,
+        revealProgress = panelRevealAnim.value,
+        isClosing = panelClosingAnim,
+      ) { panelWidth, panelMaxHeight ->
         Surface(
           modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(10.dp)
             .width(panelWidth)
             .heightIn(max = panelMaxHeight)
-            .pointerInput(Unit) {
-              detectTapGestures {
-                focusManager.clearFocus(force = true)
+            .pointerInput(toolbarExpanded) {
+              if (toolbarExpanded) {
+                detectTapGestures {
+                  focusManager.clearFocus(force = true)
+                }
               }
             }
-            .registerBlockingOverlay(overlayRegistry, "control_panel"),
+            .then(
+              if (toolbarExpanded) {
+                Modifier.registerBlockingOverlay(overlayRegistry, "control_panel")
+              } else {
+                Modifier
+              },
+            ),
           shape = RoundedCornerShape(18.dp),
           color = panelSurfaceColor,
           border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.72f)),
@@ -4367,6 +4425,104 @@ internal fun resolveFloatingAccessoryBarRevealFraction(
   else -> 0f
 }
 
+internal data class ControlPanelDockTransform(
+  val scaleX: Float,
+  val scaleY: Float,
+  val alpha: Float,
+)
+
+internal fun resolveControlPanelDockTransform(
+  progress: Float,
+  closing: Boolean = false,
+): ControlPanelDockTransform {
+  val p = progress.coerceIn(0f, 1.15f)
+  val t = progress.coerceIn(0f, 1f)
+  val scaleX = (0.16f + (1.0f - 0.16f) * p).coerceIn(0.12f, 1.06f)
+  val scaleY = (0.10f + (1.0f - 0.10f) * p).coerceIn(0.08f, 1.06f)
+  val alpha = if (!closing) {
+    (0.18f + t * 2.6f).coerceIn(0f, 1f)
+  } else {
+    t.pow(0.75f).coerceIn(0f, 1f)
+  }
+  return ControlPanelDockTransform(scaleX = scaleX, scaleY = scaleY, alpha = alpha)
+}
+
+internal fun resolveAnchoredControlPanelOffsetPx(
+  containerWidthPx: Int,
+  containerHeightPx: Int,
+  panelWidthPx: Int,
+  panelHeightPx: Int,
+  marginPx: Int,
+  anchorXFraction: Float,
+  anchorYFraction: Float,
+): Pair<Int, Int> {
+  val safeMargin = marginPx.coerceAtLeast(0)
+  val xFrac = anchorXFraction.coerceIn(0f, 1f)
+  val yFrac = anchorYFraction.coerceIn(0f, 1f)
+  val minX = safeMargin
+  val maxX = (containerWidthPx - panelWidthPx - safeMargin).coerceAtLeast(minX)
+  val x = (minX + (maxX - minX) * xFrac).roundToInt().coerceIn(minX, maxX)
+  val minY = safeMargin
+  val maxY = (containerHeightPx - panelHeightPx - safeMargin).coerceAtLeast(minY)
+  val y = (minY + (maxY - minY) * yFrac).roundToInt().coerceIn(minY, maxY)
+  return x to y
+}
+
+@Composable
+internal fun AnchoredControlPanelBox(
+  anchorXFraction: Float,
+  anchorYFraction: Float,
+  revealProgress: Float = 1f,
+  isClosing: Boolean = false,
+  content: @Composable (panelWidth: Dp, panelMaxHeight: Dp) -> Unit,
+) {
+  val density = LocalDensity.current
+  val marginPx = with(density) { 10.dp.roundToPx() }
+  val dockTransform = resolveControlPanelDockTransform(revealProgress, closing = isClosing)
+  val pivotX = anchorXFraction.coerceIn(0.04f, 0.96f)
+  val pivotY = anchorYFraction.coerceIn(0.04f, 0.96f)
+  BoxWithConstraints(
+    modifier = Modifier
+      .fillMaxSize()
+      .safeDrawingPadding(),
+  ) {
+    val panelWidth = if (maxWidth >= 520.dp) {
+      (maxWidth - 36.dp).coerceIn(300.dp, 356.dp)
+    } else {
+      (maxWidth - 52.dp).coerceIn(264.dp, 320.dp)
+    }
+    val panelMaxHeight = (maxHeight - 20.dp).coerceIn(280.dp, 640.dp)
+    Layout(
+      modifier = Modifier.fillMaxSize(),
+      content = { content(panelWidth, panelMaxHeight) },
+    ) { measurables, constraints ->
+      val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+      val placeable = measurables.firstOrNull()?.measure(childConstraints)
+      val w = constraints.maxWidth
+      val h = constraints.maxHeight
+      layout(w, h) {
+        if (placeable != null) {
+          val (x, y) = resolveAnchoredControlPanelOffsetPx(
+            containerWidthPx = w,
+            containerHeightPx = h,
+            panelWidthPx = placeable.width,
+            panelHeightPx = placeable.height,
+            marginPx = marginPx,
+            anchorXFraction = anchorXFraction,
+            anchorYFraction = anchorYFraction,
+          )
+          placeable.placeRelativeWithLayer(x, y) {
+            transformOrigin = TransformOrigin(pivotFractionX = pivotX, pivotFractionY = pivotY)
+            scaleX = dockTransform.scaleX
+            scaleY = dockTransform.scaleY
+            alpha = dockTransform.alpha
+          }
+        }
+      }
+    }
+  }
+}
+
 internal fun resolveFloatingBottomInsetPx(
   baseBottomInsetPx: Int,
   imeBottomPx: Int,
@@ -5002,7 +5158,7 @@ private fun DraggableSessionFloatingButtons(
   accessoryBarHeightPx: Int = 0,
   accessoryRevealFraction: Float = 1f,
   overlayRegistry: OverlayBoundsRegistry,
-  onOpenPanel: () -> Unit,
+  onOpenPanel: (anchorXFraction: Float, anchorYFraction: Float) -> Unit,
   onToggleKeyboard: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -5141,7 +5297,15 @@ private fun DraggableSessionFloatingButtons(
       onDragStart = { handleDragStart(FloatingSessionButton.CONTROL) },
       onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.CONTROL, xf, yf) },
       onDragEnd = { handleDragEnd(FloatingSessionButton.CONTROL) },
-      onClick = onOpenPanel,
+      onClick = {
+        val (ax, ay) = layout.bounds.pxToFraction(
+          layout.controlPx.first,
+          layout.controlPx.second,
+          controlXFraction,
+          controlYFraction,
+        )
+        onOpenPanel(ax, ay)
+      },
     )
 
     if (!viewOnly) {

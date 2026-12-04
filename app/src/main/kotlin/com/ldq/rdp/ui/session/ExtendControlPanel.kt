@@ -108,6 +108,11 @@ internal fun ExtendControlPanelOverlay(
   keyboardActive: Boolean,
   showStatsHud: Boolean,
   mouseSensitivity: Float,
+  anchorXFraction: Float = 1.0f,
+  anchorYFraction: Float = 0.0f,
+  revealProgress: Float = 1f,
+  isClosing: Boolean = false,
+  isInteractive: Boolean = true,
   overlayRegistry: OverlayBoundsRegistry,
   onDismiss: () -> Unit,
   onUpdateState: (ExtendUiState, Boolean) -> Unit,
@@ -134,36 +139,38 @@ internal fun ExtendControlPanelOverlay(
     else -> "屏幕触控"
   }
 
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .pointerInput(Unit) {
-        detectTapGestures(onTap = { onDismiss() })
-      },
-  )
+  if (isInteractive) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .pointerInput(Unit) {
+          detectTapGestures(onTap = { onDismiss() })
+        },
+    )
+  }
 
-  BoxWithConstraints(
-    modifier = Modifier
-      .fillMaxSize()
-      .safeDrawingPadding(),
-  ) {
-    val panelWidth = if (maxWidth >= 520.dp) {
-      (maxWidth - 36.dp).coerceIn(300.dp, 356.dp)
-    } else {
-      (maxWidth - 52.dp).coerceIn(264.dp, 320.dp)
-    }
-    val panelMaxHeight = (maxHeight - 20.dp).coerceIn(280.dp, 640.dp)
-
+  AnchoredControlPanelBox(
+    anchorXFraction = anchorXFraction,
+    anchorYFraction = anchorYFraction,
+    revealProgress = revealProgress,
+    isClosing = isClosing,
+  ) { panelWidth, panelMaxHeight ->
     Surface(
       modifier = Modifier
-        .align(Alignment.TopEnd)
-        .padding(10.dp)
         .width(panelWidth)
         .heightIn(max = panelMaxHeight)
-        .pointerInput(Unit) {
-          detectTapGestures { }
+        .pointerInput(isInteractive) {
+          if (isInteractive) {
+            detectTapGestures { }
+          }
         }
-        .registerBlockingOverlay(overlayRegistry, "extend_control_panel"),
+        .then(
+          if (isInteractive) {
+            Modifier.registerBlockingOverlay(overlayRegistry, "extend_control_panel")
+          } else {
+            Modifier
+          },
+        ),
       shape = RoundedCornerShape(18.dp),
       color = panelSurfaceColor,
       border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.72f)),

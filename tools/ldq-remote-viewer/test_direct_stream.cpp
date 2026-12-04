@@ -387,6 +387,29 @@ void testHudFormatAndGeometry() {
   HudRect pan = hud_fmt::computeTopRightPanelRect(0, 0, 1920, 1080, 560, 620, 96);
   assert(pan.x == 1920 - 560 - 10 && pan.y == 10 && pan.h == 620);
 
+  HudRect panMid = hud_fmt::computeAnchoredRightPanelRect(0, 0, 1920, 1080, 380, 440, 31, 0.5f, 96);
+  assert(panMid.x == 1920 - 380 - 10);
+  assert(std::abs(panMid.y - 320) <= 1 && panMid.h == 440);
+
+  HudRect panBot = hud_fmt::computeAnchoredRightPanelRect(0, 0, 1920, 1080, 380, 440, 31, 1.0f, 96);
+  assert(panBot.x == 1920 - 380 - 10);
+  assert(panBot.y == 1080 - 440 - 10 && panBot.h == 440);
+
+  // macOS Dock style open/close spring curve checks
+  auto openStart = hud_fmt::evaluatePanelDockAnimation(false, 0.0);
+  auto openPeak = hud_fmt::evaluatePanelDockAnimation(false, 0.70);
+  auto openEnd = hud_fmt::evaluatePanelDockAnimation(false, 1.0);
+  assert(openStart.scaleX < 0.25f && openStart.scaleY < 0.20f && openStart.alpha < 0.25f);
+  assert(openPeak.scaleX > 1.0f && openPeak.scaleY > 1.0f && openPeak.alpha == 1.0f);
+  assert(openEnd.scaleX == 1.0f && openEnd.scaleY == 1.0f && openEnd.alpha == 1.0f);
+
+  auto closeStart = hud_fmt::evaluatePanelDockAnimation(true, 0.0);
+  auto closeMid = hud_fmt::evaluatePanelDockAnimation(true, 0.5);
+  auto closeEnd = hud_fmt::evaluatePanelDockAnimation(true, 1.0);
+  assert(closeStart.scaleX == 1.0f && closeStart.alpha == 1.0f);
+  assert(closeMid.scaleX < 1.0f && closeMid.scaleX > 0.16f);
+  assert(closeEnd.scaleX <= 0.20f && closeEnd.alpha == 0.0f);
+
   assert(hud_fmt::formatRouteAddrForDisplay("203.0.113.10:34880") == "203.0.113.10");
   assert(hud_fmt::formatRouteAddrForDisplay("[2001:db8::2]:50000") == "2001:db8::2");
   assert(hud_fmt::formatRouteAddrForDisplay("[2001:db8::2]") == "2001:db8::2");
@@ -1147,6 +1170,26 @@ void testHudControlPanelSubLabels() {
   assert(hud.create(owner, hInst, std::move(cb)));
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
+  assert(hud.isPanelOpen());
+  assert(hud.isPanelAnimatingForTest());
+  hud.closePanelAnimated();
+  assert(!hud.isPanelOpen());
+  assert(hud.isPanelAnimatingForTest());
+  assert(::IsWindowVisible(hud.capsuleWindow()));
+  hud.closePanel();
+  assert(!hud.isPanelAnimatingForTest());
+  hud.openControlPanel();
+
+  // Panel follows capsule vertical position so dragging capsule to bottom opens panel near bottom.
+  hud.setCapsuleFractionForTest(0.0f);
+  RECT panTopRc{};
+  assert(::GetWindowRect(hud.panelWindow(), &panTopRc));
+  hud.setCapsuleFractionForTest(1.0f);
+  RECT panBotRc{};
+  assert(::GetWindowRect(hud.panelWindow(), &panBotRc));
+  assert(panBotRc.top > panTopRc.top);
+  hud.setCapsuleFractionForTest(0.5f);
+
 
   // Page 0 (Home): hero quick tiles + Win/CAD/Clipboard chips + clean nav rows (keyboard intercept moved into 键鼠与触控).
   assert(std::wstring(L"声音开启") == std::wstring(L"\u58F0\u97F3\u5F00\u542F"));
@@ -1183,6 +1226,7 @@ void testHudControlPanelSubLabels() {
   assert(hud.clickPanelItemForTest(L"恢复全键盘拦截"));
   assert(resumeTempCalled);
   hud.openControlPanel();
+
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   assert(hud.activePage() == 0);
 
@@ -1578,6 +1622,7 @@ void testFloatingWindowAndOrientationParity() {
   assert(!hud.isFloatingMode());
 
   hud.openControlPanel();
+
   assert(hud.isPanelOpen());
   assert(hud.hasPanelHitLabel(L"悬浮小窗"));
   assert(hud.hasPanelHitLabel(L"旋转屏幕"));
@@ -1615,6 +1660,7 @@ void testFloatingWindowAndOrientationParity() {
   hud.setFloatingDockEdgeForTest(stream::FloatingDockEdge::RIGHT);
   assert(hud.floatingDockEdge() == stream::FloatingDockEdge::RIGHT);
   hud.openControlPanel();
+
   assert(hud.hasPanelHitLabel(L"退出小窗"));
   hud.closePanel();
 
@@ -1820,6 +1866,7 @@ void testPortForwardHudAndJson() {
 
   hud.updateState(parsedCfg, tel, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
+
   hud.setActiveTab(3);
 
   // Starts collapsed by default at the bottom of "网络与线路".
@@ -1904,6 +1951,7 @@ void testFileTransferHudAndProtocolJson() {
   tel.connected = true;
   hud.updateState(cfg, tel, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
+
   hud.setActiveTab(0);
   assert(hud.hasPanelHitLabel(L"文件传输"));
   assert(hud.panelHitSubLabelForTest(L"文件传输").empty());
@@ -1918,6 +1966,7 @@ void testFileTransferHudAndProtocolJson() {
   directCfg.transportMode = "DIRECT_TCP";
   hud.updateState(directCfg, tel, 1920, 1080, true, false, false, false, {}, false);
   hud.openControlPanel();
+
   hud.setActiveTab(0);
   assert(!hud.hasPanelHitLabel(L"文件传输"));
 

@@ -280,6 +280,51 @@ class PointerCapturePromptPolicyTest {
   }
 
   @Test
+  fun controlPanelAnchorsNearDraggedControlButtonPosition() {
+    val w = 1200
+    val h = 800
+    val panW = 356
+    val panH = 440
+    val margin = 10
+
+    assertEquals(
+      (w - panW - margin) to margin,
+      resolveAnchoredControlPanelOffsetPx(w, h, panW, panH, margin, 1.0f, 0.0f),
+    )
+    assertEquals(
+      (w - panW - margin) to (h - panH - margin),
+      resolveAnchoredControlPanelOffsetPx(w, h, panW, panH, margin, 1.0f, 1.0f),
+    )
+    assertEquals(
+      margin to (h - panH - margin),
+      resolveAnchoredControlPanelOffsetPx(w, h, panW, panH, margin, 0.0f, 1.0f),
+    )
+    val mid = resolveAnchoredControlPanelOffsetPx(w, h, panW, panH, margin, 1.0f, 0.75f)
+    assertEquals(w - panW - margin, mid.first)
+    assertTrue(mid.second in margin..(h - panH - margin))
+    assertTrue(mid.second > margin + (h - panH - margin * 2) / 2)
+
+    assertEquals(
+      margin to margin,
+      resolveAnchoredControlPanelOffsetPx(300, 320, 356, 440, margin, 1.0f, 1.0f),
+    )
+
+    val openZero = resolveControlPanelDockTransform(0f, closing = false)
+    val openOvershoot = resolveControlPanelDockTransform(1.03f, closing = false)
+    val openSettled = resolveControlPanelDockTransform(1.0f, closing = false)
+    assertTrue(openZero.scaleX < 0.25f && openZero.scaleY < 0.20f)
+    assertTrue(openOvershoot.scaleX > 1.0f && openOvershoot.scaleY > 1.0f && openOvershoot.alpha == 1.0f)
+    assertEquals(1.0f, openSettled.scaleX, 0.001f)
+    assertEquals(1.0f, openSettled.scaleY, 0.001f)
+    assertEquals(1.0f, openSettled.alpha, 0.001f)
+
+    val closeMid = resolveControlPanelDockTransform(0.5f, closing = true)
+    val closeEnd = resolveControlPanelDockTransform(0f, closing = true)
+    assertTrue(closeMid.scaleX < 1.0f && closeMid.alpha in 0.4f..0.8f)
+    assertTrue(closeEnd.scaleX <= 0.2f && closeEnd.alpha == 0f)
+  }
+
+  @Test
   fun restrictedSettingsGuideShownOnlyWhenDisabledOnAndroid13Plus() {
     assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false, sdkInt = 32))
     assertFalse(shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = true, sdkInt = 33))

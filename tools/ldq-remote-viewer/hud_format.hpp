@@ -416,6 +416,61 @@ inline HudRect computeRightCapsuleRect(
   return {x, y, capW, capH};
 }
 
+inline HudRect computeAnchoredRightPanelRect(
+    int clientX,
+    int clientY,
+    int clientW,
+    int clientH,
+    int panW,
+    int panH,
+    int capH,
+    float yFraction,
+    int dpi) {
+  int margin = scalePx96(10, dpi);
+  int capMarginV = scalePx96(8, dpi);
+  int x = std::max(clientX + margin, clientX + clientW - panW - margin);
+  int maxH = std::max(scalePx96(180, dpi), clientH - margin * 2);
+  int h = std::min(panH, maxH);
+  int minY = clientY + margin;
+  int maxY = std::max(minY, clientY + clientH - h - margin);
+
+  float clampedFrac = std::clamp(yFraction, 0.0f, 1.0f);
+  int capMinY = clientY + capMarginV;
+  int capMaxY = std::max(capMinY, clientY + clientH - capH - capMarginV);
+  int capY = capMinY + static_cast<int>(std::lround(static_cast<float>(capMaxY - capMinY) * clampedFrac));
+  double anchorOnCapsuleY = static_cast<double>(capY) + static_cast<double>(std::max(1, capH)) * clampedFrac;
+  int desiredY = static_cast<int>(std::lround(anchorOnCapsuleY - static_cast<double>(h) * clampedFrac));
+  int y = std::clamp(desiredY, minY, maxY);
+  return {x, y, panW, h};
+}
+
+struct PanelDockAnimFrame {
+  float scaleX = 1.0f;
+  float scaleY = 1.0f;
+  float alpha = 1.0f;
+};
+
+inline PanelDockAnimFrame evaluatePanelDockAnimation(bool closing, double rawProgress) {
+  const double t = std::clamp(rawProgress, 0.0, 1.0);
+  if (!closing) {
+    if (t >= 1.0) return {1.0f, 1.0f, 1.0f};
+    const double u = t - 1.0;
+    constexpr double c1 = 0.85;
+    constexpr double c3 = c1 + 1.0;
+    const double spring = 1.0 + c3 * u * u * u + c1 * u * u;
+    const float sx = static_cast<float>(std::clamp(0.16 + (1.0 - 0.16) * spring, 0.12, 1.05));
+    const float sy = static_cast<float>(std::clamp(0.10 + (1.0 - 0.10) * spring, 0.08, 1.05));
+    const float alpha = std::clamp(static_cast<float>(0.18 + t * 2.6), 0.0f, 1.0f);
+    return {sx, sy, alpha};
+  }
+  if (t >= 1.0) return {0.16f, 0.10f, 0.0f};
+  const double ease = 1.0 - std::pow(1.0 - t, 2.15);
+  const float sx = static_cast<float>(std::clamp(1.0 - (1.0 - 0.16) * ease, 0.12, 1.0));
+  const float sy = static_cast<float>(std::clamp(1.0 - (1.0 - 0.10) * ease, 0.08, 1.0));
+  const float alpha = std::clamp(static_cast<float>(1.0 - std::pow(t, 1.65)), 0.0f, 1.0f);
+  return {sx, sy, alpha};
+}
+
 inline HudRect computeTopRightPanelRect(
     int clientX,
     int clientY,
@@ -424,12 +479,7 @@ inline HudRect computeTopRightPanelRect(
     int panW,
     int panH,
     int dpi) {
-  int margin = scalePx96(10, dpi);
-  int x = std::max(clientX + margin, clientX + clientW - panW - margin);
-  int y = clientY + margin;
-  int maxH = std::max(scalePx96(180, dpi), clientH - margin * 2);
-  int h = std::min(panH, maxH);
-  return {x, y, panW, h};
+  return computeAnchoredRightPanelRect(clientX, clientY, clientW, clientH, panW, panH, 0, 0.0f, dpi);
 }
 
 }  // namespace hud_fmt

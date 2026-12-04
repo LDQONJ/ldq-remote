@@ -306,7 +306,7 @@ struct LayeredRenderSurface {
     return true;
   }
 
-  void commit(HWND hwnd, int winX, int winY) {
+  void commit(HWND hwnd, int winX, int winY, float alpha = 1.0f) {
     if (!hwnd || !rt || !wicBmp) return;
     if (FAILED(rt->EndDraw())) return;
     rt.Reset();
@@ -347,7 +347,9 @@ struct LayeredRenderSurface {
       POINT ptDst{winX, winY};
       SIZE szWnd{width, height};
       POINT ptSrc{0, 0};
-      BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+      const BYTE constAlpha = static_cast<BYTE>(
+          std::clamp(std::lround(static_cast<double>(alpha) * 255.0), 0L, 255L));
+      BLENDFUNCTION bf{AC_SRC_OVER, 0, constAlpha, AC_SRC_ALPHA};
       UpdateLayeredWindow(hwnd, screenDc, &ptDst, &szWnd, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
       SelectObject(memDc, old);
       DeleteObject(hbm);
@@ -430,6 +432,7 @@ enum HeroIconId {
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
 constexpr UINT_PTR kTimerFloatingAnim = 42;
+constexpr UINT_PTR kTimerPanelAnim = 43;
 
 bool parseSvgNumber(const char*& p, float& out) {
   while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -970,6 +973,7 @@ void HudOverlay::destroy() {
     waitHwnd_ = nullptr;
   }
   if (panelHwnd_) {
+    KillTimer(panelHwnd_, kTimerPanelAnim);
     DestroyWindow(panelHwnd_);
     panelHwnd_ = nullptr;
   }
@@ -990,6 +994,7 @@ void HudOverlay::destroy() {
 void HudOverlay::syncVisibility() {
   const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
   if (!ownerShown) {
+    stopPanelDockAnimation();
     if (netHudHwnd_) ShowWindow(netHudHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
@@ -1008,6 +1013,9 @@ void HudOverlay::syncVisibility() {
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (floatingOverlayHwnd_) {
     ShowWindow(floatingOverlayHwnd_, (isFloating_ && !panelOpen_ && !waitActive) ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
+  if (panelHwnd_ && !panelOpen_ && !(panelAnimActive_ && panelAnimClosing_)) {
+    ShowWindow(panelHwnd_, SW_HIDE);
   }
   if (waitHwnd_) {
     ShowWindow(waitHwnd_, waitActive ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -1064,7 +1072,7 @@ void HudOverlay::syncZOrder(bool force) {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
         (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
-        (panelHwnd_ && panelOpen_ && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
+        (panelHwnd_ && (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
         (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
     };
     for (HWND h : overlays) {
@@ -1107,7 +1115,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (waitActive) {
     applyZ(waitHwnd_);
   }
-  if (panelOpen_) {
+  if (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) {
     applyZ(panelHwnd_);
   }
 }
@@ -1118,8 +1126,27 @@ void HudOverlay::setOwnerVisible(bool visible) {
   syncVisibility();
 }
 
+void HudOverlay::stopPanelDockAnimation() {
+  panelAnimActive_ = false;
+  panelAnimClosing_ = false;
+  panelAnimPadPx_ = 0;
+  panelAnimScaleX_ = 1.0f;
+  panelAnimScaleY_ = 1.0f;
+  panelAnimAlpha_ = 1.0f;
+  if (panelHwnd_) {
+    KillTimer(panelHwnd_, kTimerPanelAnim);
+    LONG_PTR ex = GetWindowLongPtrW(panelHwnd_, GWL_EXSTYLE);
+    if (ex & WS_EX_TRANSPARENT) {
+      SetWindowLongPtrW(panelHwnd_, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+    }
+  }
+}
+
 void HudOverlay::closePanel() {
-  if (!panelOpen_) return;
+  const bool wasOpenOrAnim = panelOpen_ || panelAnimActive_;
+  if (!wasOpenOrAnim) return;
+  stopPanelDockAnimation();
+  const bool wasOpen = panelOpen_;
   panelOpen_ = false;
   hoverPanelIdx_ = -1;
   draggingSlider_ = false;
@@ -1130,16 +1157,50 @@ void HudOverlay::closePanel() {
   syncVisibility();
   rebuildLayouts(currentDpi());
   reposition();
+  if (wasOpen && callbacks_.onPanelClosed) callbacks_.onPanelClosed();
+}
+
+void HudOverlay::closePanelAnimated() {
+  if (!panelOpen_) return;
+  if (!panelHwnd_ || !IsWindowVisible(panelHwnd_) || isFloating_ || !ownerHwnd_ || IsIconic(ownerHwnd_)) {
+    closePanel();
+    return;
+  }
+  panelOpen_ = false;
+  hoverPanelIdx_ = -1;
+  draggingSlider_ = false;
+  dragSliderIdx_ = -1;
+  expandResPicker_ = false;
+  expandScalePicker_ = false;
+
+  LONG_PTR ex = GetWindowLongPtrW(panelHwnd_, GWL_EXSTYLE);
+  if ((ex & WS_EX_TRANSPARENT) == 0) {
+    SetWindowLongPtrW(panelHwnd_, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+  }
+  panelAnimActive_ = true;
+  panelAnimClosing_ = true;
+  panelAnimStartTick_ = GetTickCount64();
+  panelAnimDurationMs_ = 185;
+  const auto initFrame = hud_fmt::evaluatePanelDockAnimation(true, 0.0);
+  panelAnimScaleX_ = initFrame.scaleX;
+  panelAnimScaleY_ = initFrame.scaleY;
+  panelAnimAlpha_ = initFrame.alpha;
+
+  syncVisibility();
+  rebuildLayouts(currentDpi());
+  reposition();
+  SetTimer(panelHwnd_, kTimerPanelAnim, 12, nullptr);
   if (callbacks_.onPanelClosed) callbacks_.onPanelClosed();
 }
 
 void HudOverlay::openControlPanel() {
-  if (panelOpen_) closePanel();
+  if (panelOpen_) closePanelAnimated();
   else openPanel();
 }
 
 void HudOverlay::openPanel() {
   if (!panelHwnd_) return;
+  stopPanelDockAnimation();
   panelOpen_ = true;
   activeTab_ = 0;
   expandResPicker_ = false;
@@ -1148,6 +1209,14 @@ void HudOverlay::openPanel() {
   dragSliderIdx_ = -1;
   panelScrollY_ = 0;
   hoverPanelIdx_ = -1;
+  panelAnimActive_ = true;
+  panelAnimClosing_ = false;
+  panelAnimStartTick_ = GetTickCount64();
+  panelAnimDurationMs_ = 235;
+  const auto initFrame = hud_fmt::evaluatePanelDockAnimation(false, 0.0);
+  panelAnimScaleX_ = initFrame.scaleX;
+  panelAnimScaleY_ = initFrame.scaleY;
+  panelAnimAlpha_ = initFrame.alpha;
   if (callbacks_.onPanelOpened) callbacks_.onPanelOpened();
   syncVisibility();
   rebuildPanelLayout(currentDpi());
@@ -1156,6 +1225,7 @@ void HudOverlay::openPanel() {
   syncZOrder(true);
   SetForegroundWindow(panelHwnd_);
   SetFocus(panelHwnd_);
+  SetTimer(panelHwnd_, kTimerPanelAnim, 12, nullptr);
 }
 
 void HudOverlay::applyStreamSettingsRefresh() {
@@ -2448,10 +2518,20 @@ void HudOverlay::repositionCapsule() {
 
 void HudOverlay::repositionPanel() {
   int cx = 0, cy = 0, cw = 0, ch = 0;
-  if (!panelHwnd_ || !panelOpen_) return;
+  if (!panelHwnd_ || (!panelOpen_ && !(panelAnimActive_ && panelAnimClosing_))) return;
   if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
-  HudRect panRc = hud_fmt::computeTopRightPanelRect(cx, cy, cw, ch, panelW_, panelH_, currentDpi());
-  renderPanel(panRc.x, panRc.y);
+  const int dpi = currentDpi();
+  HudRect panRc = hud_fmt::computeAnchoredRightPanelRect(
+      cx, cy, cw, ch, panelW_, panelH_, capsuleH_, capsuleFraction_, dpi);
+  HudRect capRc = hud_fmt::computeRightCapsuleRect(
+      cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
+  const int anchorLocalX = max(scalePx(16, dpi), panelW_ - scalePx(18, dpi));
+  const int capCenterY = capRc.y + capsuleH_ / 2;
+  const int anchorLocalY = std::clamp(
+      capCenterY - panRc.y,
+      scalePx(16, dpi),
+      max(scalePx(16, dpi), panelH_ - scalePx(16, dpi)));
+  renderPanel(panRc.x, panRc.y, anchorLocalX, anchorLocalY);
 }
 
 void HudOverlay::rebuildWaitLayout(int dpi) {
@@ -3002,12 +3082,22 @@ void HudOverlay::renderCapsule(int winX, int winY) {
   surface.commit(capsuleHwnd_, winX, winY);
 }
 
-void HudOverlay::renderPanel(int winX, int winY) {
+void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY) {
   if (!panelHwnd_ || panelW_ <= 0 || panelH_ <= 0) return;
   int dpi = currentDpi();
+  const int padPx = panelAnimActive_ ? scalePx(18, dpi) : 0;
+  panelAnimPadPx_ = padPx;
   LayeredRenderSurface surface;
-  if (!surface.begin(panelW_, panelH_)) return;
+  if (!surface.begin(panelW_ + padPx * 2, panelH_ + padPx * 2)) return;
   ID2D1RenderTarget* rt = surface.rt.Get();
+  if (panelAnimActive_) {
+    rt->SetTransform(
+        D2D1::Matrix3x2F::Scale(
+            panelAnimScaleX_,
+            panelAnimScaleY_,
+            D2D1::Point2F(static_cast<float>(anchorLocalX), static_cast<float>(anchorLocalY))) *
+        D2D1::Matrix3x2F::Translation(static_cast<float>(padPx), static_cast<float>(padPx)));
+  }
 
   fillAndStrokeRoundedRect(
       rt,
@@ -3484,7 +3574,11 @@ void HudOverlay::renderPanel(int winX, int winY) {
     }
   }
 
-  surface.commit(panelHwnd_, winX, winY);
+  surface.commit(
+      panelHwnd_,
+      winX - padPx,
+      winY - padPx,
+      panelAnimActive_ ? panelAnimAlpha_ : 1.0f);
 }
 
 int HudOverlay::hitTestPanel(POINT pt) const {
@@ -3512,7 +3606,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
 
   switch (item.action) {
     case HitItem::Action::CLOSE_PANEL:
-      closePanel();
+      closePanelAnimated();
       return;
     case HitItem::Action::SELECT_TAB:
     case HitItem::Action::NAV_PAGE:
@@ -3543,11 +3637,11 @@ void HudOverlay::handlePanelClick(POINT pt) {
       repositionPanel();
       return;
     case HitItem::Action::SEND_CAD:
-      closePanel();
+      closePanelAnimated();
       if (callbacks_.onSendCtrlAltDel) callbacks_.onSendCtrlAltDel();
       return;
     case HitItem::Action::SEND_WIN:
-      closePanel();
+      closePanelAnimated();
       if (callbacks_.onSendWinKey) callbacks_.onSendWinKey();
       return;
     case HitItem::Action::TOGGLE_FULLSCREEN:
@@ -3629,7 +3723,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
       return;
     case HitItem::Action::SWITCH_ROUTE:
       if (item.arg1 == 0) {
-        closePanel();
+        closePanelAnimated();
       }
       if (callbacks_.onSwitchRoute) callbacks_.onSwitchRoute(item.str1, item.str2);
       return;
@@ -3642,7 +3736,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
       return;
     case HitItem::Action::RESUME_TEMP_INTERCEPT:
       isTempSuspended_ = false;
-      closePanel();
+      closePanelAnimated();
       if (callbacks_.onResumeTempIntercept) callbacks_.onResumeTempIntercept();
       rebuildLayouts(currentDpi());
       reposition();
@@ -3654,7 +3748,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
       syncVisibility();
       return;
     case HitItem::Action::OPEN_FILE_TRANSFER:
-      closePanel();
+      closePanelAnimated();
       if (callbacks_.onOpenFileTransfer) callbacks_.onOpenFileTransfer();
       return;
     case HitItem::Action::TOGGLE_PORT_FORWARD_SECTION:
@@ -3819,8 +3913,9 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return TRUE;
     }
     case WM_MOUSEMOVE:
-      if (self) {
-        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      if (self && !self->panelAnimClosing_) {
+        POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
+                 static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
         if (self->draggingSlider_) {
           self->updateSliderDrag(pt, false);
           return 0;
@@ -3856,9 +3951,48 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
       }
       return 0;
+    case WM_TIMER:
+      if (self && wp == kTimerPanelAnim) {
+        if (!self->panelAnimActive_) {
+          KillTimer(hwnd, kTimerPanelAnim);
+          return 0;
+        }
+        const ULONGLONG now = GetTickCount64();
+        const double dur = static_cast<double>(max(1, self->panelAnimDurationMs_));
+        const double t = std::clamp(static_cast<double>(now - self->panelAnimStartTick_) / dur, 0.0, 1.0);
+        const auto frame = hud_fmt::evaluatePanelDockAnimation(self->panelAnimClosing_, t);
+        self->panelAnimScaleX_ = frame.scaleX;
+        self->panelAnimScaleY_ = frame.scaleY;
+        self->panelAnimAlpha_ = frame.alpha;
+        if (t >= 1.0) {
+          KillTimer(hwnd, kTimerPanelAnim);
+          const bool wasClosing = self->panelAnimClosing_;
+          self->panelAnimActive_ = false;
+          self->panelAnimClosing_ = false;
+          self->panelAnimPadPx_ = 0;
+          self->panelAnimScaleX_ = 1.0f;
+          self->panelAnimScaleY_ = 1.0f;
+          self->panelAnimAlpha_ = 1.0f;
+          LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+          if (ex & WS_EX_TRANSPARENT) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+          }
+          if (wasClosing) {
+            ShowWindow(hwnd, SW_HIDE);
+            self->syncZOrder();
+          } else {
+            self->repositionPanel();
+          }
+        } else {
+          self->repositionPanel();
+        }
+        return 0;
+      }
+      break;
     case WM_LBUTTONDOWN:
-      if (self) {
-        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      if (self && !self->panelAnimClosing_) {
+        POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
+                 static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
         int hit = self->hitTestPanel(pt);
         if (self->isSliderItem(hit)) {
           self->startSliderDrag(hit, pt);
@@ -3869,7 +4003,8 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return 0;
     case WM_LBUTTONUP:
       if (self && self->draggingSlider_) {
-        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
+                 static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
         self->updateSliderDrag(pt, true);
       }
       return 0;
@@ -3881,7 +4016,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_KEYDOWN:
-      if (wp == VK_ESCAPE && self) {
+      if (wp == VK_ESCAPE && self && self->panelOpen_) {
         if (self->activeTab_ != 0) {
           self->activeTab_ = 0;
           self->panelScrollY_ = 0;
@@ -3891,14 +4026,14 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
           self->rebuildPanelLayout(self->currentDpi());
           self->repositionPanel();
         } else {
-          self->closePanel();
+          self->closePanelAnimated();
         }
         return 0;
       }
       break;
     case WM_ACTIVATE:
       if (LOWORD(wp) == WA_INACTIVE && self && self->panelOpen_ && !self->modalDialogOpen_) {
-        self->closePanel();
+        self->closePanelAnimated();
       }
       return 0;
     default:
