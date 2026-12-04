@@ -284,7 +284,9 @@ class TunnelClientManager(
     pinCode: String = "",
     serverHost: String = "",
     serverPort: Int = 34880,
-    timeoutMs: Int = 18000,
+    relayServers: List<RelayServerEntry> = emptyList(),
+    serverToken: String = "",
+    timeoutMs: Int = 20000,
     deviceType: String = "mobile",
   ): Result<PairHostResult> {
     if (!bridge.isAvailable()) {
@@ -299,6 +301,8 @@ class TunnelClientManager(
       pinCode = pinCode,
       serverHost = serverHost,
       serverPort = serverPort,
+      relayServers = relayServers,
+      serverToken = serverToken,
       timeoutMs = timeoutMs,
       deviceType = deviceType,
     )
@@ -1112,9 +1116,15 @@ class TunnelClientManager(
       pinCode: String = "",
       serverHost: String = "",
       serverPort: Int = 34880,
-      timeoutMs: Int = 18000,
+      relayServers: List<RelayServerEntry> = emptyList(),
+      serverToken: String = "",
+      timeoutMs: Int = 20000,
       deviceType: String = "mobile",
     ): String = buildString {
+      val normRelays = normalizeRelayServerEntries(relayServers)
+      val effServerHost = serverHost.trim().ifBlank {
+        normRelays.joinToString(",") { it.addr }
+      }
       append('{')
       append("\"identityDir\":").append(quoteJson(identityDir)).append(',')
       append("\"deviceName\":").append(quoteJson(deviceName))
@@ -1128,8 +1138,15 @@ class TunnelClientManager(
       if (pinCode.isNotBlank()) {
         append(",\"pinCode\":").append(quoteJson(pinCode.trim()))
       }
-      if (serverHost.isNotBlank()) {
-        append(",\"serverHost\":").append(quoteJson(serverHost.trim()))
+      if (normRelays.isNotEmpty()) {
+        append(",\"relayServers\":")
+        appendRelayServersArrayJson(this, normRelays)
+      }
+      if (serverToken.isNotBlank()) {
+        append(",\"serverToken\":").append(quoteJson(serverToken))
+      }
+      if (effServerHost.isNotBlank()) {
+        append(",\"serverHost\":").append(quoteJson(effServerHost))
         append(",\"serverPort\":").append(serverPort.coerceIn(1, 65535))
       }
       append(",\"timeoutMs\":").append(timeoutMs.coerceIn(2000, 60000))

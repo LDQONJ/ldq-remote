@@ -1353,3 +1353,486 @@ func TestPairingMultiRelayConcurrentPathsNeverReturnsAlreadyUsed(t *testing.T) {
 			winner.finishedAt, loser.finishedAt)
 	}
 }
+
+func TestPairingAggressivePunchThroughSymNATOnP2POnlyServer(t *testing.T) {
+	srvToken := "pair-agg-srv-tok"
+	room := "pair-agg-room"
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr:      "127.0.0.1:0",
+		ProbeListenAddr: "127.0.0.1:0",
+		Token:           srvToken,
+		DisableRelay:    true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	srvMainAddr := normalizeUDPAddr(srv.Addr())
+	echoAddr := "127.0.0.1:3389"
+
+	// P_host proxy: forwards only host <-> server signaling (strips LocalAddrs so client only sees P_host's WAN addr)
+	// and drops ALL non-server inbound datagrams to host's main socket, forcing aggressive host_pool + serveEphemeralPunchedSocket.
+	pHostIn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen pHostIn: %v", err)
+	}
+	defer pHostIn.Close()
+	pHostWan, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen pHostWan: %v", err)
+	}
+	defer pHostWan.Close()
+
+	var pHostMu sync.Mutex
+	var hostRealAddr *net.UDPAddr
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := pHostIn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			norm := normalizeUDPAddr(remote)
+			pHostMu.Lock()
+			hostRealAddr = copyUDPAddr(norm)
+			pHostMu.Unlock()
+			if isControlPacket(buf[:n]) {
+				if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil {
+					if (pkt.Type == MsgPunchPing || pkt.Type == MsgPunchPong) && pkt.Mode != ModeRelay {
+						continue
+					}
+					if pkt.Type == MsgRegister || pkt.Type == MsgPairRegister {
+						pkt.LocalAddrs = nil
+						SignControlPacket(&pkt, "ldq-server", srvToken)
+						if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+							_, _ = pHostWan.WriteToUDP(raw, srvMainAddr)
+						}
+						continue
+					}
+				}
+			}
+			_, _ = pHostWan.WriteToUDP(buf[:n], srvMainAddr)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := pHostWan.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			norm := normalizeUDPAddr(remote)
+			if norm == nil || !sameUDPAddrString(norm.String(), srvMainAddr.String()) {
+				continue // Strictly block all direct Phase-1 client packets to host main socket.
+			}
+			pHostMu.Lock()
+			dst := copyUDPAddr(hostRealAddr)
+			pHostMu.Unlock()
+			if dst != nil {
+				_, _ = pHostIn.WriteToUDP(buf[:n], dst)
+			}
+		}
+	}()
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		ServerAddr:          pHostIn.LocalAddr().String(),
+		Room:                room,
+		Token:               "host-room-tok",
+		ServerToken:         srvToken,
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		UseUPnP:             false,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	regDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(regDeadline) {
+		srv.mu.Lock()
+		rm := srv.rooms[room]
+		regOK := rm != nil && rm.host != nil
+		srv.mu.Unlock()
+		if regOK {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Per-subtest symmetric NAT proxy in front of client signaling + NAT probes.
+	startClientSymProxy := func() (srvProxyAddr string, stopFn func()) {
+		pSrv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen pSrv: %v", err)
+		}
+		pSrvProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen pSrvProbe: %v", err)
+		}
+		natUp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen natUp: %v", err)
+		}
+
+		var proxyMu sync.Mutex
+		var clientMainAddr *net.UDPAddr
+		seenProbePorts := make(map[int]string)
+
+		handleSigRelay := func(pkt *ControlPacket, raw []byte, norm *net.UDPAddr) {
+			if pkt.Type == MsgJoin || pkt.Type == MsgPairQuery {
+				proxyMu.Lock()
+				clientMainAddr = copyUDPAddr(norm)
+				proxyMu.Unlock()
+				pkt.LocalAddrs = nil
+				if pkt.Type == MsgJoin {
+					SignControlPacket(pkt, "ldq-server", srvToken)
+				}
+				if out, eErr := encodeControlPacket(*pkt); eErr == nil {
+					_, _ = natUp.WriteToUDP(out, srvMainAddr)
+					return
+				}
+			}
+			_, _ = natUp.WriteToUDP(raw, srvMainAddr)
+		}
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := pSrv.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				norm := normalizeUDPAddr(remote)
+				if !isControlPacket(buf[:n]) {
+					continue
+				}
+				pkt, dErr := decodeControlPacket(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				switch pkt.Type {
+				case MsgJoin, MsgPairQuery, MsgPunchCoord:
+					handleSigRelay(&pkt, buf[:n], norm)
+				case MsgNatProbe:
+					proxyMu.Lock()
+					isMain := clientMainAddr != nil && norm.Port == clientMainAddr.Port
+					obs := norm.String()
+					if isMain || clientMainAddr == nil {
+						clientMainAddr = copyUDPAddr(norm)
+						obs = "127.0.0.1:20010"
+					}
+					proxyMu.Unlock()
+					resp := ControlPacket{
+						Type:        MsgNatProbeResp,
+						Room:        pkt.Room,
+						Observed:    obs,
+						ServerAddrs: []string{pSrvProbe.LocalAddr().String()},
+						Seq:         pkt.Seq,
+						SentNs:      pkt.SentNs,
+					}
+					SignControlPacket(&resp, "ldq-server", srvToken)
+					if raw, eErr := encodeControlPacket(resp); eErr == nil {
+						_, _ = pSrv.WriteToUDP(raw, norm)
+					}
+				}
+			}
+		}()
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := pSrvProbe.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				norm := normalizeUDPAddr(remote)
+				if !isControlPacket(buf[:n]) {
+					continue
+				}
+				pkt, dErr := decodeControlPacket(buf[:n])
+				if dErr != nil || pkt.Type != MsgNatProbe {
+					continue
+				}
+				proxyMu.Lock()
+				isMain := clientMainAddr != nil && norm.Port == clientMainAddr.Port
+				var obs string
+				if isMain {
+					obs = "127.0.0.1:20035"
+				} else if existing, ok := seenProbePorts[norm.Port]; ok {
+					obs = existing
+				} else if len(seenProbePorts) == 0 {
+					// Extra step socket during detectNATWithFallback: non-sequential step => NATHardSym.
+					obs = "127.0.0.1:20091"
+					seenProbePorts[norm.Port] = obs
+				} else {
+					obs = norm.String()
+					seenProbePorts[norm.Port] = obs
+				}
+				proxyMu.Unlock()
+				resp := ControlPacket{
+					Type:     MsgNatProbeResp,
+					Room:     pkt.Room,
+					Observed: obs,
+					Seq:      pkt.Seq,
+					SentNs:   pkt.SentNs,
+				}
+				SignControlPacket(&resp, "ldq-server", srvToken)
+				if raw, eErr := encodeControlPacket(resp); eErr == nil {
+					_, _ = pSrvProbe.WriteToUDP(raw, norm)
+				}
+			}
+		}()
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := natUp.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				norm := normalizeUDPAddr(remote)
+				if norm == nil || !sameUDPAddrString(norm.String(), srvMainAddr.String()) {
+					continue
+				}
+				proxyMu.Lock()
+				dst := copyUDPAddr(clientMainAddr)
+				proxyMu.Unlock()
+				if dst == nil {
+					continue
+				}
+				if isControlPacket(buf[:n]) {
+					if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil &&
+						(pkt.Type == MsgRegistered || pkt.Type == MsgPeerInfo || pkt.Type == MsgPairPeerInfo) {
+						pkt.Observed = "127.0.0.1:20010"
+						pkt.ServerAddrs = []string{pSrvProbe.LocalAddr().String()}
+						SignControlPacket(&pkt, "ldq-server", srvToken)
+						if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+							_, _ = pSrv.WriteToUDP(raw, dst)
+						}
+						continue
+					}
+				}
+				_, _ = pSrv.WriteToUDP(buf[:n], dst)
+			}
+		}()
+
+		return pSrv.LocalAddr().String(), func() {
+			_ = pSrv.Close()
+			_ = pSrvProbe.Close()
+			_ = natUp.Close()
+		}
+	}
+
+	t.Run("PIN_Over_SymNAT_P2POnly_HostPool", func(t *testing.T) {
+		proxyAddr, stopProxy := startClientSymProxy()
+		defer stopProxy()
+
+		pairSt, err := host.StartPairing()
+		if err != nil {
+			t.Fatalf("StartPairing(PIN): %v", err)
+		}
+		res, pErr := PairHost(ctx, PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "SymNAT-PIN-Phone",
+			DeviceType:       "mobile",
+			PinCode:          pairSt.PinCode,
+			RelayServers:     []RelayServerEntry{{Addr: proxyAddr, Token: srvToken}},
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          12 * time.Second,
+		})
+		if pErr != nil {
+			t.Fatalf("PairHost(PIN over symNAT + p2p-only) failed: %v", pErr)
+		}
+		if res.HostFingerprint != host.Fingerprint() || res.Room != room {
+			t.Fatalf("unexpected PIN aggressive pairing result: fp=%q room=%q", res.HostFingerprint, res.Room)
+		}
+	})
+
+	t.Run("QR_Over_SymNAT_P2POnly_HostPool", func(t *testing.T) {
+		proxyAddr, stopProxy := startClientSymProxy()
+		defer stopProxy()
+
+		pairSt, err := host.StartPairing()
+		if err != nil {
+			t.Fatalf("StartPairing(QR): %v", err)
+		}
+		parsed, pErr := ParsePairURI(pairSt.URI)
+		if pErr != nil {
+			t.Fatalf("ParsePairURI: %v", pErr)
+		}
+		qrWithProxy := BuildPairURI(PairingStartOptions{
+			HostName:        parsed.HostName,
+			ServerAddr:      proxyAddr,
+			Room:            parsed.Room,
+			ServerToken:     parsed.ServerToken,
+			HostFingerprint: parsed.HostFingerprint,
+		}, parsed.QRSecret)
+		res, err := PairHost(ctx, PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "SymNAT-QR-Phone",
+			DeviceType:       "mobile",
+			QRURI:            qrWithProxy,
+			ServerToken:      srvToken,
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          12 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("PairHost(QR over symNAT + p2p-only) failed: %v", err)
+		}
+		if res.HostFingerprint != host.Fingerprint() || res.Room != room {
+			t.Fatalf("unexpected QR aggressive pairing result: fp=%q room=%q", res.HostFingerprint, res.Room)
+		}
+	})
+}
+
+func TestPairingTimeoutFriendlyErrorsNoDeadlineLeak(t *testing.T) {
+	assertFriendlyNoDeadline := func(t *testing.T, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected non-nil error containing %q", wantSubstr)
+		}
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "context deadline exceeded") || strings.Contains(low, "i/o timeout") {
+			t.Fatalf("raw timeout error leaked to user: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("expected error containing %q, got %q", wantSubstr, err.Error())
+		}
+	}
+
+	t.Run("NoServerConfigured", func(t *testing.T) {
+		_, err := PairHost(context.Background(), PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "Offline-Phone",
+			PinCode:          "AB12CD34",
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          350 * time.Millisecond,
+		})
+		assertFriendlyNoDeadline(t, err, "未配置公网信令服务器")
+	})
+
+	t.Run("UnreachableServer", func(t *testing.T) {
+		closedConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		closedAddr := closedConn.LocalAddr().String()
+		_ = closedConn.Close()
+
+		_, pErr := PairHost(context.Background(), PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "Phone",
+			PinCode:          "AB12CD34",
+			RelayServers:     []RelayServerEntry{{Addr: closedAddr, Token: "tok"}},
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          450 * time.Millisecond,
+		})
+		assertFriendlyNoDeadline(t, pErr, "无法连接配对信令服务器")
+	})
+
+	t.Run("ServerReachablePinNotFound", func(t *testing.T) {
+		srvToken := "tok-pair-err-check"
+		srv, err := StartServer(ServerConfig{
+			ListenAddr:      "127.0.0.1:0",
+			ProbeListenAddr: "127.0.0.1:0",
+			Token:           srvToken,
+			DisableRelay:    true,
+		})
+		if err != nil {
+			t.Fatalf("StartServer: %v", err)
+		}
+		defer srv.Close()
+		srvCtx, srvCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer srvCancel()
+		go func() { _ = srv.Run(srvCtx) }()
+
+		_, pErr := PairHost(context.Background(), PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "Phone",
+			PinCode:          "ZX98CV76",
+			RelayServers:     []RelayServerEntry{{Addr: srv.Addr().String(), Token: srvToken}},
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          700 * time.Millisecond,
+		})
+		assertFriendlyNoDeadline(t, pErr, "未找到匹配该配对码的电脑")
+	})
+
+	t.Run("P2POnlyNodeWithBlockedDirectUDP", func(t *testing.T) {
+		blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(blackhole): %v", err)
+		}
+		defer blackhole.Close()
+
+		srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(srvConn): %v", err)
+		}
+		defer srvConn.Close()
+		srvToken := "p2p-only-err-tok"
+		hostFP := strings.Repeat("E", 64)
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := srvConn.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				if !isControlPacket(buf[:n]) {
+					continue
+				}
+				pkt, dErr := decodeControlPacket(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				if pkt.Type == MsgPairQuery {
+					resp := ControlPacket{
+						Type:          MsgPairPeerInfo,
+						Room:          "err-room",
+						Role:          "host",
+						Observed:      remote.String(),
+						PeerPublic:    blackhole.LocalAddr().String(),
+						PeerFP:        hostFP,
+						Candidates:    []CandidateEndpoint{{Kind: RouteP2PV4, Addr: blackhole.LocalAddr().String()}},
+						RelayDisabled: true,
+						PairKey:       pkt.PairKey,
+					}
+					SignControlPacket(&resp, "ldq-server", srvToken)
+					if out, eErr := encodeControlPacket(resp); eErr == nil {
+						_, _ = srvConn.WriteToUDP(out, remote)
+					}
+				}
+			}
+		}()
+
+		_, pErr := PairHost(context.Background(), PairHostRequest{
+			IdentityDir:      t.TempDir(),
+			DeviceName:       "Phone",
+			PinCode:          "QWER1234",
+			RelayServers:     []RelayServerEntry{{Addr: srvConn.LocalAddr().String(), Token: srvToken}},
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+			Timeout:          2400 * time.Millisecond,
+		})
+		assertFriendlyNoDeadline(t, pErr, "禁中继")
+	})
+}

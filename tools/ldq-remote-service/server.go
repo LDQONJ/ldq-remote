@@ -120,6 +120,7 @@ type pairDirectoryEntry struct {
 	room      string
 	hostName  string
 	locals    []string
+	clients   map[string]*peerRecord
 	expiresAt time.Time
 }
 
@@ -783,6 +784,31 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			return
 		}
 		s.pairLimiter.RecordSuccess(remote)
+		if entry.clients == nil {
+			entry.clients = make(map[string]*peerRecord)
+		}
+		if cli := entry.clients[normFP]; cli != nil {
+			upsertPeerSlot(cli, remote, fam, now)
+		} else {
+			if len(entry.clients) >= maxClientsPerRoom {
+				var oldestFP string
+				var oldestTime time.Time
+				for fp, c := range entry.clients {
+					if c == nil || oldestFP == "" || c.lastSeen.Before(oldestTime) {
+						oldestFP = fp
+						if c != nil {
+							oldestTime = c.lastSeen
+						}
+					}
+				}
+				if oldestFP != "" {
+					delete(entry.clients, oldestFP)
+				}
+			}
+			cli := &peerRecord{certFP: normFP}
+			upsertPeerSlot(cli, remote, fam, now)
+			entry.clients[normFP] = cli
+		}
 		hostRec := &peerRecord{
 			certFP: entry.certFP,
 			locals: append([]string(nil), entry.locals...),
@@ -834,10 +860,11 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			}
 		}
 		candsForClient := buildPeerCandidates(hostRec, now, 60*time.Second)
-		s.sendSignedServerControlLocked(ControlPacket{
+		pairPeerForClient := ControlPacket{
 			Type:       MsgPairPeerInfo,
 			Room:       entry.room,
 			Role:       "host",
+			Observed:   remote.String(),
 			PeerPublic: relayHost.String(),
 			PeerFP:     entry.certFP,
 			LocalAddrs: hostRec.locals,
@@ -845,7 +872,13 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			HostName:   entry.hostName,
 			Mode:       pkt.Mode,
 			PairKey:    entry.pairKey,
-		}, remote)
+		}
+		if fam != "v6" {
+			if pa := s.ProbeAddrV4(); pa != "" {
+				pairPeerForClient.ServerAddrs = []string{pa}
+			}
+		}
+		s.sendSignedServerControlLocked(pairPeerForClient, remote)
 
 		var candsForHost []CandidateEndpoint
 		if fam == "v6" {
@@ -867,8 +900,21 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		return
 	}
 
-	if s.cfg.Token != "" {
-		if !VerifyControlHMAC(&pkt, "ldq-server", s.cfg.Token) {
+	allowUnauthPairCoord := false
+	if s.cfg.Token != "" && !VerifyControlHMAC(&pkt, "ldq-server", s.cfg.Token) {
+		if pkt.Type == MsgPunchCoord && pkt.PairKey != "" && pkt.Room != "" && !s.pairLimiter.IsBlocked(remote) && !s.pairQueryRate.IsBlocked(remote) {
+			s.mu.Lock()
+			entry, ok := s.pairEntries[pkt.PairKey]
+			if ok && !now.After(entry.expiresAt) && entry.room == pkt.Room &&
+				(entry.certFP == normFP || (entry.clients != nil && entry.clients[normFP] != nil)) {
+				allowUnauthPairCoord = true
+			}
+			s.mu.Unlock()
+		}
+		if !allowUnauthPairCoord {
+			if pkt.Type == MsgPunchCoord && pkt.PairKey != "" {
+				s.pairLimiter.RecordFailure(remote)
+			}
 			if blocked := s.limiter.RecordFailure(remote); blocked {
 				log.Printf("[server] blocked repeated invalid HMAC source %s", remote)
 			}
@@ -1077,43 +1123,94 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 
 	if pkt.Type == MsgPunchCoord {
 		rm := s.rooms[pkt.Room]
-		if rm == nil {
-			return
-		}
 		var dst *net.UDPAddr
 		isSenderClient := false
-		if rm.clients != nil {
-			if c := rm.clients[normFP]; c != nil && now.Sub(c.lastSeen) < 60*time.Second {
+		if rm != nil {
+			if rm.clients != nil {
+				if c := rm.clients[normFP]; c != nil && now.Sub(c.lastSeen) < 60*time.Second {
+					isSenderClient = true
+				}
+			}
+			if !isSenderClient && rm.client != nil && rm.client.certFP == normFP && now.Sub(rm.client.lastSeen) < 60*time.Second {
 				isSenderClient = true
 			}
-		}
-		if !isSenderClient && rm.client != nil && rm.client.certFP == normFP && now.Sub(rm.client.lastSeen) < 60*time.Second {
-			isSenderClient = true
-		}
-		switch {
-		case isSenderClient:
-			if fam != "v6" && rm.host != nil && rm.host.v4 != nil && now.Sub(rm.host.v4.lastSeen) < 60*time.Second {
-				dst = rm.host.v4.addr
-			} else {
-				dst = peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
+			switch {
+			case isSenderClient:
+				if fam != "v6" && rm.host != nil && rm.host.v4 != nil && now.Sub(rm.host.v4.lastSeen) < 60*time.Second {
+					dst = rm.host.v4.addr
+				} else {
+					dst = peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
+				}
+			case rm.host != nil && rm.host.certFP == normFP && now.Sub(rm.host.lastSeen) < 60*time.Second:
+				targetFP := NormalizeFingerprint(pkt.PeerFP)
+				var cli *peerRecord
+				if targetFP != "" && rm.clients != nil {
+					cli = rm.clients[targetFP]
+				}
+				if cli == nil && rm.client != nil && (targetFP == "" || rm.client.certFP == targetFP) {
+					cli = rm.client
+				}
+				if fam != "v6" && cli != nil && cli.v4 != nil && now.Sub(cli.v4.lastSeen) < 60*time.Second {
+					dst = cli.v4.addr
+				} else {
+					dst = peerActiveSlotAddr(cli, fam, now, 60*time.Second)
+				}
 			}
-		case rm.host != nil && rm.host.certFP == normFP && now.Sub(rm.host.lastSeen) < 60*time.Second:
+		}
+
+		// PIN pairing uses PairKey directory entries rather than MsgJoin room client slots;
+		// route PunchCoord / host_nat through active matching pairEntries as well.
+		if dst == nil {
 			targetFP := NormalizeFingerprint(pkt.PeerFP)
-			var cli *peerRecord
-			if targetFP != "" && rm.clients != nil {
-				cli = rm.clients[targetFP]
+			var pe *pairDirectoryEntry
+			if pkt.PairKey != "" {
+				if cand, ok := s.pairEntries[pkt.PairKey]; ok && cand != nil && !now.After(cand.expiresAt) && cand.room == pkt.Room {
+					pe = cand
+				}
+			} else if targetFP != "" {
+				for _, cand := range s.pairEntries {
+					if cand != nil && !now.After(cand.expiresAt) && cand.room == pkt.Room && cand.certFP == normFP &&
+						cand.clients != nil && cand.clients[targetFP] != nil {
+						pe = cand
+						break
+					}
+				}
 			}
-			if cli == nil && rm.client != nil && (targetFP == "" || rm.client.certFP == targetFP) {
-				cli = rm.client
+			if pe != nil {
+				if pe.certFP == normFP {
+					var cli *peerRecord
+					if targetFP != "" && pe.clients != nil {
+						cli = pe.clients[targetFP]
+					}
+					if cli != nil {
+						if fam != "v6" && cli.v4 != nil && now.Sub(cli.v4.lastSeen) < 60*time.Second {
+							dst = cli.v4.addr
+						} else {
+							dst = peerActiveSlotAddr(cli, fam, now, 60*time.Second)
+						}
+					}
+				} else if pe.clients != nil && pe.clients[normFP] != nil {
+					upsertPeerSlot(pe.clients[normFP], remote, fam, now)
+					if rm != nil && rm.host != nil && now.Sub(rm.host.lastSeen) < 60*time.Second {
+						if fam != "v6" && rm.host.v4 != nil {
+							dst = rm.host.v4.addr
+						} else {
+							dst = peerActiveSlotAddr(rm.host, fam, now, 60*time.Second)
+						}
+					}
+					if dst == nil {
+						if fam != "v6" && pe.hostV4 != nil {
+							dst = pe.hostV4
+						} else if pe.hostV4 != nil {
+							dst = pe.hostV4
+						} else {
+							dst = pe.hostV6
+						}
+					}
+				}
 			}
-			if fam != "v6" && cli != nil && cli.v4 != nil && now.Sub(cli.v4.lastSeen) < 60*time.Second {
-				dst = cli.v4.addr
-			} else {
-				dst = peerActiveSlotAddr(cli, fam, now, 60*time.Second)
-			}
-		default:
-			return
 		}
+
 		if dst == nil {
 			return
 		}

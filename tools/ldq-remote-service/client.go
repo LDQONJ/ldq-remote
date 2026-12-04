@@ -1446,16 +1446,35 @@ havePeer:
 			if !cfg.AggressivePunch || cfg.Mode != ModeP2P || !noUsableRelay || gotFirstDirect {
 				return false
 			}
-			if round < probeRounds || time.Since(phase1Start) < 1100*time.Millisecond {
+			if round < probeRounds || time.Since(phase1Start) < 1000*time.Millisecond {
 				return false
 			}
-			if clientNAT.Kind == NATHardSym {
+			if clientNAT.Kind == NATHardSym || clientNAT.Kind == NATEasySymInc || clientNAT.Kind == NATEasySymDec {
 				return true
 			}
 			sigMu.Lock()
 			hk := hostNAT.Kind
+			obsCount := len(natObsByTarget)
+			var obs []*net.UDPAddr
+			if obsCount >= 2 {
+				obs = make([]*net.UDPAddr, 0, obsCount)
+				for _, ua := range natObsByTarget {
+					if ua != nil {
+						obs = append(obs, ua)
+					}
+				}
+			}
 			sigMu.Unlock()
-			return hk == NATHardSym
+			if hk == NATHardSym || hk == NATEasySymInc || hk == NATEasySymDec {
+				return true
+			}
+			if len(obs) >= 2 {
+				det := classifyNATObservations(obs, nil)
+				if det.Kind != "" && det.Kind != NATUnknown && det.Kind != NATCone {
+					return true
+				}
+			}
+			return false
 		}
 
 		for time.Now().Before(punchEnd) {
@@ -1574,11 +1593,13 @@ havePeer:
 				}
 			}
 		}
-		curHostNAT := hostNAT
 		sigMu.Unlock()
 		shouldRunForegroundPool := cfg.AggressivePunch && cfg.Mode == ModeP2P && !hasReachableDirectAfterPhase1 && noUsableRelay
 		if shouldRunForegroundPool && ds.hasV4() {
-			if len(srv4) >= 1 {
+			sigMu.Lock()
+			needInitialNatProbe := len(natObsByTarget) < 2
+			sigMu.Unlock()
+			if len(srv4) >= 1 && needInitialNatProbe {
 				sendNatProbes()
 				waitNat := time.NewTimer(260 * time.Millisecond)
 			waitDeferredNatLoop:
@@ -1630,49 +1651,7 @@ havePeer:
 				srvExtraSec,
 				cfg.STUNProbeAddrs,
 			)
-			if clientNAT.PublicIP == "" {
-				if pubV4 := strings.TrimSpace(observedByFam["v4"]); pubV4 != "" {
-					if ua, uErr := net.ResolveUDPAddr("udp4", pubV4); uErr == nil {
-						clientNAT.PublicIP = ua.IP.String()
-						clientNAT.BasePort = ua.Port
-					}
-				}
-			}
-			log.Printf("[client] 🔥 常规 P2P 未命中，自动切换强力 P2P 打洞: NAT=%s pub=%s basePort=%d obs=%v pid=%s",
-				clientNAT.Kind, clientNAT.PublicIP, clientNAT.BasePort, clientNAT.ObservedAddrs, aggressivePID)
-
-			sigMu.Lock()
-			curHostNAT = hostNAT
-			sigMu.Unlock()
-			if (curHostNAT.Kind == "" || curHostNAT.Kind == NATUnknown) && len(sigSrv4) > 0 {
-				sendPunchCoord(AggressivePunchPlan{
-					Action:     "burst",
-					PunchID:    aggressivePID,
-					ClientNat:  clientNAT.Kind,
-					PublicIP:   clientNAT.PublicIP,
-					BasePort:   clientNAT.BasePort,
-					StepDir:    clientNAT.StepDir,
-					DurationMs: 1800,
-				}, allowRelayDial)
-				waitHostNat := time.NewTimer(350 * time.Millisecond)
-				select {
-				case <-hostNatCh:
-					sigMu.Lock()
-					curHostNAT = hostNAT
-					sigMu.Unlock()
-				case <-waitHostNat.C:
-				case <-dialPhaseCtx.Done():
-				}
-				waitHostNat.Stop()
-			}
-
-			hostIsEasySym := curHostNAT.Kind == NATEasySymInc || curHostNAT.Kind == NATEasySymDec
-			hostIsHardSym := curHostNAT.Kind == NATHardSym
-			clientIsEasySym := clientNAT.Kind == NATEasySymInc || clientNAT.Kind == NATEasySymDec
-			clientIsHardSym := clientNAT.Kind == NATHardSym
-
-			directV4Targets := collectDirectV4TargetsFromProbed(candidates)
-			if len(directV4Targets) > 0 {
+			if len(collectDirectV4TargetsFromProbed(candidates)) > 0 {
 				var srvProbe *net.UDPAddr
 				if len(sigSrv4) > 0 {
 					srvProbe = sigSrv4[0]
@@ -1681,245 +1660,43 @@ havePeer:
 				if srvProbe != nil {
 					srvProbeSec = srvSecrets[normUDPAddrKey(srvProbe)]
 				}
-				resolveEffectiveClientAddr := func(pubIP string, basePort int) (string, int) {
-					effPub := pubIP
-					if effPub == "" {
-						effPub = clientNAT.PublicIP
-					}
-					if effPub == "" {
+				poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, aggressiveOrchestratorConfig{
+					BindIP:             cfg.BindIP,
+					Room:               cfg.Room,
+					ClientFP:           identity.Fingerprint,
+					ExpectedHostFP:     expectedHostFP,
+					PunchPurpose:       "ldq-punch",
+					PunchSecret:        cfg.Token,
+					PunchID:            aggressivePID,
+					DirectV4Targets:    collectDirectV4TargetsFromProbed(candidates),
+					NoUsableRelay:      noUsableRelay,
+					AllowRelayDial:     allowRelayDial,
+					ClientNAT:          clientNAT,
+					SrvProbe:           srvProbe,
+					SrvProbeSecret:     srvProbeSec,
+					ObservedV4Fallback: strings.TrimSpace(observedByFam["v4"]),
+					STUNSpecs:          cfg.STUNProbeAddrs,
+					HasServerV4:        len(sigSrv4) > 0,
+					GetHostNAT: func() NATDetectionResult {
 						sigMu.Lock()
-						obsV4 := observedByFam["v4"]
-						sigMu.Unlock()
-						effPub = extractIPv4FromObserved(obsV4)
-					}
-					if effPub == "" {
-						effPub = extractIPv4FromObserved(curObserved)
-					}
-					effBase := basePort
-					if effBase <= 0 {
-						effBase = clientNAT.BasePort
-					}
-					return effPub, effBase
-				}
-
-				var poolWon *aggressivePoolResult
-				tryPoolStep := func(act string, poolSz, span, stepDir, rd int, dur time.Duration) *aggressivePoolResult {
-					if dialPhaseCtx.Err() != nil {
-						return nil
-					}
-					pid := NewNonceHex()[:16]
-					var seedBytes [4]byte
-					_, _ = rand.Read(seedBytes[:])
-					seed := binary.BigEndian.Uint32(seedBytes[:])
-					res, err := runAggressivePunchPool(
-						dialPhaseCtx,
-						cfg.BindIP,
-						poolSz,
-						dur,
-						cfg.Room,
-						identity.Fingerprint,
-						expectedHostFP,
-						cfg.Token,
-						pid,
-						directV4Targets,
-						srvProbe,
-						srvProbeSec,
-						func(pubIP string, basePort int) {
-							effPub, effBase := resolveEffectiveClientAddr(pubIP, basePort)
-							sendPunchCoord(AggressivePunchPlan{
-								Action:     act,
-								PunchID:    pid,
-								ClientNat:  clientNAT.Kind,
-								PublicIP:   effPub,
-								BasePort:   effBase,
-								StepDir:    stepDir,
-								PortSpan:   span,
-								Round:      rd,
-								PortSeed:   seed,
-								DurationMs: int(dur.Milliseconds()),
-							}, allowRelayDial)
-						},
-					)
-					if err != nil {
-						return nil
-					}
-					return res
-				}
-
-				tryReverseStep := func(act string, span, stepDir, rd int, dur time.Duration) *aggressivePoolResult {
-					if dialPhaseCtx.Err() != nil {
-						return nil
-					}
-					var hostIP net.IP
-					if curHostNAT.PublicIP != "" {
-						if p := net.ParseIP(strings.Trim(curHostNAT.PublicIP, "[]")); p != nil {
-							hostIP = p.To4()
-						}
-					}
-					if hostIP == nil {
-						hostIP = directV4Targets[0].IP.To4()
-					}
-					hostBasePort := curHostNAT.BasePort
-					if hostBasePort <= 0 || hostBasePort > 65535 {
-						hostBasePort = directV4Targets[0].Port
-					}
-					if hostIP == nil || hostBasePort <= 0 {
-						return nil
-					}
-
-					pid := NewNonceHex()[:16]
-					var seedBytes [4]byte
-					_, _ = rand.Read(seedBytes[:])
-					seed := binary.BigEndian.Uint32(seedBytes[:])
-					scanAct := "easy_sym"
-					if act == "host_pool" {
-						scanAct = "hard_sym"
-					}
-					scanPorts := buildAggressiveScanPorts(&AggressivePunchPlan{
-						Action:   scanAct,
-						BasePort: hostBasePort,
-						StepDir:  stepDir,
-						PortSpan: span,
-						PortSeed: seed,
-					})
-					if len(scanPorts) == 0 {
-						return nil
-					}
-					res, err := runReverseAggressiveScan(
-						dialPhaseCtx,
-						cfg.BindIP,
-						dur,
-						cfg.Room,
-						identity.Fingerprint,
-						expectedHostFP,
-						cfg.Token,
-						pid,
-						hostIP,
-						scanPorts,
-						act == "host_pool",
-						srvProbe,
-						srvProbeSec,
-						cfg.STUNProbeAddrs,
-						func(pubIP string, extPort int) {
-							effPub, effBase := resolveEffectiveClientAddr(pubIP, extPort)
-							if effBase <= 0 || (extPort <= 0 && pubIP == "") {
-								log.Printf("[client] ⚠️ 反向探测未能获取当前 socket 外网端口 (extPort=%d fallbackBase=%d host=%s) pid=%s",
-									extPort, effBase, hostIP.String(), pid)
-							} else {
-								log.Printf("[client] 🔁 发起 %s 反向协同 (round=%d self=%s:%d extPort=%d -> host=%s:%d ports=%d pid=%s)",
-									act, rd, effPub, effBase, extPort, hostIP.String(), hostBasePort, len(scanPorts), pid)
-							}
-							effPortSpan := span
-							if act == "host_pool" {
-								effPortSpan = aggressiveHostPoolMaxSize
-							}
-							sendPunchCoord(AggressivePunchPlan{
-								Action:     act,
-								PunchID:    pid,
-								ClientNat:  clientNAT.Kind,
-								PublicIP:   effPub,
-								BasePort:   effBase,
-								StepDir:    stepDir,
-								PortSpan:   effPortSpan,
-								Round:      rd,
-								PortSeed:   seed,
-								DurationMs: int(dur.Milliseconds()),
-							}, allowRelayDial)
-						},
-					)
-					if err != nil {
-						return nil
-					}
-					return res
-				}
-
-				if hostIsEasySym && !clientIsHardSym {
-					dur := 1200 * time.Millisecond
-					if noUsableRelay {
-						dur = 1000 * time.Millisecond
-					}
-					poolWon = tryReverseStep("reverse_easy", 96, curHostNAT.StepDir, 1, dur)
-				}
-				if poolWon == nil && clientIsEasySym {
-					dur := 1200 * time.Millisecond
-					if noUsableRelay {
-						dur = 1800 * time.Millisecond
-					}
-					poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, 64, clientNAT.StepDir, 1, dur)
-				}
-				if poolWon == nil && noUsableRelay {
-					const hostPoolScanSpan = 800
-					const hostPoolRoundDur = 1850 * time.Millisecond
-					const interRoundPause = 90 * time.Millisecond
-					pauseBetweenRounds := func() {
-						t := time.NewTimer(interRoundPause)
-						defer t.Stop()
+						defer sigMu.Unlock()
+						return hostNAT
+					},
+					WaitHostNAT: func(waitCtx context.Context, maxWait time.Duration) NATDetectionResult {
+						waitHostNat := time.NewTimer(maxWait)
+						defer waitHostNat.Stop()
 						select {
-						case <-dialPhaseCtx.Done():
-						case <-t.C:
+						case <-hostNatCh:
+						case <-waitHostNat.C:
+						case <-waitCtx.Done():
 						}
-					}
-					refreshHostNat := func() {
 						sigMu.Lock()
-						if hostNAT.Kind != "" && hostNAT.Kind != NATUnknown {
-							curHostNAT = hostNAT
-							hostIsEasySym = curHostNAT.Kind == NATEasySymInc || curHostNAT.Kind == NATEasySymDec
-							hostIsHardSym = curHostNAT.Kind == NATHardSym
-						}
-						sigMu.Unlock()
-					}
-					runHostPoolRounds := func(rounds int) {
-						for rd := 1; rd <= rounds && poolWon == nil; rd++ {
-							if rd > 1 {
-								pauseBetweenRounds()
-								refreshHostNat()
-							}
-							poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
-						}
-					}
-					refreshHostNat()
-					switch {
-					case (hostIsHardSym || hostIsEasySym) && !clientIsHardSym:
-						// If reverse_easy missed an easy_inc/easy_dec host (stale basePort or multi-tier NAT),
-						// execute the full 3-round host_pool budget just like a hard_sym host.
-						runHostPoolRounds(3)
-					case hostIsHardSym && clientIsHardSym:
-						// Avoid opening 128 simultaneous Client sockets targeting Host's single blocked registration port
-						// when Host is confirmed hard_sym (which also exhausts narrow mobile CGNAT port blocks);
-						// execute 4 clean host_pool rounds instead.
-						runHostPoolRounds(4)
-					case clientIsHardSym || clientIsEasySym:
-						for rd := 1; rd <= 2 && poolWon == nil; rd++ {
-							if rd > 1 {
-								pauseBetweenRounds()
-							}
-							poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hostPoolScanSpan, 0, rd, hostPoolRoundDur)
-							if poolWon == nil {
-								pauseBetweenRounds()
-								poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
-							}
-						}
-					default:
-						poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, 64, 0, 1, 1000*time.Millisecond)
-						if poolWon == nil {
-							poolWon = tryReverseStep("reverse_easy", 96, 0, 1, 1000*time.Millisecond)
-						}
-						refreshHostNat()
-						if poolWon == nil && hostIsHardSym {
-							runHostPoolRounds(2)
-						} else if poolWon == nil {
-							poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur)
-							if poolWon == nil {
-								pauseBetweenRounds()
-								poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hostPoolScanSpan, 0, 1, hostPoolRoundDur)
-							}
-							if poolWon == nil {
-								pauseBetweenRounds()
-								poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
-							}
-						}
-					}
-				}
+						defer sigMu.Unlock()
+						return hostNAT
+					},
+					SendPunchCoord: sendPunchCoord,
+					LogPrefix:      "[client]",
+				})
 				coordResendCancel()
 				if poolWon != nil && poolWon.conn != nil && poolWon.remote != nil {
 					ds.replaceV4Conn(ctx, poolWon.conn, handleClientPacket)
@@ -2012,22 +1789,31 @@ havePeer:
 		dialOrder      []probedRoute
 	)
 
+	sigMu.Lock()
+	relayDisabledSnap = copyBoolMap(relayDisabledSrvs)
+	relayEnabledSnap = copyBoolMap(relayEnabledSrvs)
+	sigMu.Unlock()
+	allowRelayDialNow := allowRelayDial && !allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap)
+
 	// Build dial priority: reachable routes by score first, then unreachable relays as final safety net
 	// only when automatic relay fallback or explicit relay mode is permitted.
 	for _, c := range candidates {
-		if isRelayRoute(c.cand.Kind) && !allowRelayDial {
+		if isRelayRoute(c.cand.Kind) && (!allowRelayDialNow || isAddrInBoolMap(c.addr.String(), relayDisabledSnap)) {
 			continue
 		}
 		if c.reachable {
-			if cfg.Mode == ModeP2P && !isRelayRoute(c.cand.Kind) && len(c.rttsMs) == 1 && c.sent >= 6 && allowRelayDial {
+			if cfg.Mode == ModeP2P && !isRelayRoute(c.cand.Kind) && len(c.rttsMs) == 1 && c.sent >= 6 && allowRelayDialNow {
 				// Severely broken P2P (>83% burst loss): push behind healthy relays.
 				continue
 			}
 			dialOrder = append(dialOrder, c)
 		}
 	}
-	if !cfg.SkipUnreachableRelays && allowRelayDial {
+	if !cfg.SkipUnreachableRelays && allowRelayDialNow {
 		for _, c := range candidates {
+			if !isRelayRoute(c.cand.Kind) || isAddrInBoolMap(c.addr.String(), relayDisabledSnap) {
+				continue
+			}
 			already := false
 			for _, d := range dialOrder {
 				if d.cand.Kind == c.cand.Kind && d.addr.String() == c.addr.String() {
@@ -2035,12 +1821,12 @@ havePeer:
 					break
 				}
 			}
-			if !already && isRelayRoute(c.cand.Kind) {
+			if !already {
 				dialOrder = append(dialOrder, c)
 			}
 		}
 	}
-	if cfg.AggressivePunch && cfg.Mode == ModeP2P && !allowRelayDial && len(dialOrder) == 0 {
+	if cfg.AggressivePunch && cfg.Mode == ModeP2P && !allowRelayDialNow && len(dialOrder) == 0 {
 		for _, c := range candidates {
 			if !isRelayRoute(c.cand.Kind) {
 				dialOrder = append(dialOrder, c)
@@ -2051,6 +1837,13 @@ havePeer:
 
 	for _, cand := range dialOrder {
 		if isRelayRoute(cand.cand.Kind) {
+			sigMu.Lock()
+			relayDisabledNow := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs) ||
+				isAddrInBoolMap(cand.addr.String(), relayDisabledSrvs)
+			sigMu.Unlock()
+			if relayDisabledNow {
+				continue
+			}
 			sendJoinTo(ModeRelay, []*net.UDPAddr{cand.addr})
 			time.Sleep(60 * time.Millisecond)
 			sendJoinTo(ModeRelay, []*net.UDPAddr{cand.addr})
@@ -2099,6 +1892,10 @@ havePeer:
 	}
 
 	if qConn == nil {
+		sigMu.Lock()
+		relayDisabledSnap = copyBoolMap(relayDisabledSrvs)
+		relayEnabledSnap = copyBoolMap(relayEnabledSrvs)
+		sigMu.Unlock()
 		cleanupOnErr()
 		if isExplicitRelayReq && (allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) || (prefAddrCheck != "" && isAddrInBoolMap(prefAddrCheck, relayDisabledSnap))) {
 			return nil, errors.New(ErrRelayDisabledByServer)

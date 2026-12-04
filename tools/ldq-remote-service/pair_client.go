@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"path/filepath"
 	"strings"
@@ -29,14 +30,16 @@ func (e pairTerminalError) Unwrap() error {
 }
 
 type PairHostRequest struct {
-	IdentityDir      string `json:"identityDir"`
-	DeviceName       string `json:"deviceName"`
-	DeviceType       string `json:"deviceType,omitempty"`
-	QRURI            string `json:"qrUri,omitempty"`
-	PinCode          string `json:"pinCode,omitempty"`
-	ServerAddr       string `json:"serverAddr,omitempty"`
-	BindIP           string `json:"bindIP,omitempty"`
-	LanDiscoveryPort int    `json:"lanDiscoveryPort,omitempty"`
+	IdentityDir      string             `json:"identityDir"`
+	DeviceName       string             `json:"deviceName"`
+	DeviceType       string             `json:"deviceType,omitempty"`
+	QRURI            string             `json:"qrUri,omitempty"`
+	PinCode          string             `json:"pinCode,omitempty"`
+	ServerAddr       string             `json:"serverAddr,omitempty"`
+	RelayServers     []RelayServerEntry `json:"relayServers,omitempty"`
+	ServerToken      string             `json:"serverToken,omitempty"`
+	BindIP           string             `json:"bindIP,omitempty"`
+	LanDiscoveryPort int                `json:"lanDiscoveryPort,omitempty"`
 	Timeout          time.Duration
 }
 
@@ -60,7 +63,7 @@ type PairHostResult struct {
 func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, error) {
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = 12 * time.Second
+		timeout = 18 * time.Second
 	}
 
 	idDir := strings.TrimSpace(req.IdentityDir)
@@ -81,6 +84,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		relayEntries   []RelayServerEntry
 		initialLan     []string
 	)
+	reqRelays := NormalizeRelayServerEntries(req.RelayServers, 34880)
+	reqServerToken := strings.TrimSpace(req.ServerToken)
 
 	if strings.TrimSpace(req.QRURI) != "" {
 		parsed, pErr := ParsePairURI(req.QRURI)
@@ -92,14 +97,18 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		expectedHostFP = parsed.HostFingerprint
 		room = parsed.Room
 		serverAddrStr = strings.TrimSpace(parsed.ServerAddr)
-		relayEntries = NormalizeRelayServerEntries(parsed.RelayServers, 34880)
-		if serverAddrStr == "" {
-			serverAddrStr = strings.TrimSpace(req.ServerAddr)
-		} else if strings.TrimSpace(req.ServerAddr) != "" {
-			serverAddrStr = mergeServerAddrStrings(serverAddrStr, []string{req.ServerAddr}, 34880)
+		fallbackTok := strings.TrimSpace(parsed.ServerToken)
+		if fallbackTok == "" {
+			fallbackTok = reqServerToken
 		}
-		if extra := splitServerSpecs(req.ServerAddr); len(extra) > 0 {
-			relayEntries = MergeDiscoveredRelayEntries(relayEntries, extra, parsed.ServerToken, 34880)
+		relayEntries = mergePairRelayEntries(parsed.RelayServers, reqRelays, parsed.ServerAddr, fallbackTok)
+		if extraStr := strings.TrimSpace(req.ServerAddr); extraStr != "" {
+			if serverAddrStr == "" {
+				serverAddrStr = extraStr
+			} else {
+				serverAddrStr = mergeServerAddrStrings(serverAddrStr, []string{extraStr}, 34880)
+			}
+			relayEntries = mergePairRelayEntries(relayEntries, nil, extraStr, fallbackTok)
 		}
 		initialLan = parsed.LocalAddrs
 	} else {
@@ -110,7 +119,10 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		authKind = "pin"
 		pairSecret = pin
 		serverAddrStr = strings.TrimSpace(req.ServerAddr)
-		relayEntries = ResolveEffectiveRelayEntries(nil, serverAddrStr, "", "", 34880)
+		if serverAddrStr == "" && len(reqRelays) > 0 {
+			serverAddrStr = RelayServerAddrsString(reqRelays, 34880)
+		}
+		relayEntries = mergePairRelayEntries(reqRelays, nil, serverAddrStr, reqServerToken)
 	}
 
 	var srv4, srv6 []*net.UDPAddr
@@ -129,10 +141,19 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 	}
 	srvAddrs := append(append([]*net.UDPAddr(nil), srv4...), srv6...)
-	srvAddrSet := make(map[string]bool, len(srvAddrs))
+	srvAddrSet := make(map[string]bool, len(srvAddrs)*2)
 	for _, sa := range srvAddrs {
-		if sa != nil {
-			srvAddrSet[sa.String()] = true
+		if sa == nil {
+			continue
+		}
+		k := sa.String()
+		nk := normUDPAddrKey(sa)
+		srvAddrSet[k] = true
+		if nk != "" {
+			srvAddrSet[nk] = true
+			if sec := srvSecrets[k]; sec != "" && srvSecrets[nk] == "" {
+				srvSecrets[nk] = sec
+			}
 		}
 	}
 
@@ -179,12 +200,20 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	punchReadyCh := make(chan *net.UDPAddr, 16)
 	punchSignalCh := make(chan struct{}, 8)
 	unconfirmedDialCh := make(chan struct{}, 2)
+	aggStartCh := make(chan struct{}, 1)
+	natObsCh := make(chan struct{}, 8)
+	hostNatCh := make(chan struct{}, 4)
 	replay := NewReplayGuard()
+
+	aggressivePID := NewNonceHex()[:16]
 
 	var (
 		stateMu             sync.Mutex
 		discoveredFP        = NormalizeFingerprint(expectedHostFP)
 		serverReady         bool
+		natProbeResponded   bool
+		gotServerPeerInfo   bool
+		gotLanOffer         bool
 		activeSrvAddr       *net.UDPAddr
 		inFlightDialKeys    = make(map[string]bool)
 		dialedOnceKeys      = make(map[string]bool)
@@ -192,7 +221,140 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		punchTargetIdx      = make(map[string]int)
 		gotDirectAck        bool
 		fallbackScheduled   bool
+		aggScheduled        bool
+		aggStarted          bool
+		pinCompatJoinSent   bool
+		relayDisabledSrvs   = make(map[string]bool)
+		relayEnabledSrvs    = make(map[string]bool)
+		srvUnknownToken     = make(map[string]bool)
+		natObsByTarget      = make(map[string]*net.UDPAddr)
+		natProbeTargetSeen  = make(map[string]bool)
+		natProbeSecrets     = make(map[string]string)
+		natProbeTargets     []*net.UDPAddr
+		natProbeSeqGen      int
+		observedV4          string
+		hostNAT             NATDetectionResult
 	)
+
+	secretForServer := func(addr *net.UDPAddr) (string, bool) {
+		if addr == nil {
+			return "", false
+		}
+		k := addr.String()
+		nk := normUDPAddrKey(addr)
+		if srvAddrSet[k] || (nk != "" && srvAddrSet[nk]) {
+			sec := srvSecrets[k]
+			if sec == "" && nk != "" {
+				sec = srvSecrets[nk]
+			}
+			return sec, true
+		}
+		return "", false
+	}
+
+	effectiveProbeRoomLocked := func() string {
+		if room != "" {
+			return room
+		}
+		if lookupKey != "" {
+			return "pair:" + lookupKey
+		}
+		return "pair-probe"
+	}
+
+	ingestNatObsAndFollowUpsLocked := func(
+		udpRemote *net.UDPAddr,
+		fam string,
+		observed string,
+		extraSpecs []string,
+		sec string,
+		allowTokenlessProbe bool,
+	) []*net.UDPAddr {
+		srcKey := normUDPAddrKey(udpRemote)
+		if fam != "v6" && observed != "" {
+			observedV4 = observed
+			if ua, uErr := net.ResolveUDPAddr("udp4", observed); uErr == nil {
+				if nu := normalizeUDPAddr(ua); nu != nil {
+					if srcKey != "" {
+						natObsByTarget[srcKey] = nu
+					}
+					select {
+					case natObsCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+		if sec == "" && !allowTokenlessProbe {
+			return nil
+		}
+		var followUpTargets []*net.UDPAddr
+		for _, spec := range extraSpecs {
+			if pa := resolveNATProbeAddrSpec(spec, udpRemote); pa != nil {
+				pk := normUDPAddrKey(pa)
+				if pk == "" {
+					pk = pa.String()
+				}
+				if !natProbeTargetSeen[pk] {
+					natProbeTargetSeen[pk] = true
+					natProbeSecrets[pk] = sec
+					natProbeTargets = append(natProbeTargets, pa)
+					followUpTargets = append(followUpTargets, pa)
+				}
+			}
+		}
+		return followUpTargets
+	}
+
+	sendNatProbeList := func(targets []*net.UDPAddr, secOverride string, useOverride bool) {
+		if !ds.hasV4() || len(targets) == 0 {
+			return
+		}
+		for _, ft := range targets {
+			if ft == nil {
+				continue
+			}
+			sec := secOverride
+			if !useOverride {
+				var known bool
+				sec, known = secretForServer(ft)
+				if !known {
+					stateMu.Lock()
+					sec = natProbeSecrets[normUDPAddrKey(ft)]
+					stateMu.Unlock()
+				}
+			}
+			stateMu.Lock()
+			fk := normUDPAddrKey(ft)
+			if fk == "" {
+				fk = ft.String()
+			}
+			if srvUnknownToken[fk] {
+				stateMu.Unlock()
+				continue
+			}
+			natProbeSeqGen++
+			pSeq := natProbeSeqGen
+			pRoom := effectiveProbeRoomLocked()
+			stateMu.Unlock()
+
+			probe := ControlPacket{
+				Type:   MsgNatProbe,
+				Room:   pRoom,
+				Role:   "client",
+				CertFP: identity.Fingerprint,
+				Seq:    pSeq,
+				SentNs: time.Now().UnixNano(),
+			}
+			if sec != "" {
+				SignControlPacket(&probe, "ldq-server", sec)
+			} else {
+				probe.Timestamp = time.Now().UnixMilli()
+				probe.Nonce = NewNonceHex()
+			}
+			_ = ds.writeControl(probe, ft)
+		}
+	}
 
 	pushOffer := func(o peerOffer) {
 		select {
@@ -326,7 +488,27 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 	}()
 
-	handlePairPacket := func(raw []byte, udpRemote *net.UDPAddr, _ string, rxDS *dualStackTransport) {
+	enrollSem := make(chan struct{}, 1)
+	var enrollWon atomic.Bool
+	var enrollTerminal atomic.Bool
+
+	sendPairPunchPong := func(rxDS *dualStackTransport, dst *net.UDPAddr, pRoom string, seq int, sentNs int64) {
+		if rxDS == nil || dst == nil {
+			return
+		}
+		pong := ControlPacket{
+			Type:   MsgPunchPong,
+			Room:   pRoom,
+			Role:   "client",
+			CertFP: identity.Fingerprint,
+			Seq:    seq,
+			SentNs: sentNs,
+		}
+		SignControlPacket(&pong, "ldq-pair-punch", udpPairSecret)
+		_ = rxDS.writeControl(pong, dst)
+	}
+
+	handlePairPacket := func(raw []byte, udpRemote *net.UDPAddr, fam string, rxDS *dualStackTransport) {
 		if !isControlPacket(raw) {
 			return
 		}
@@ -365,17 +547,15 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if discoveredFP == "" {
 				discoveredFP = fp
 			}
+			gotLanOffer = true
 			stateMu.Unlock()
 			addDirectTargets(addrs, false)
 			pushOffer(peerOffer{hostFP: fp, addrs: addrs})
 
 		case MsgRegistered, MsgPairPeerInfo, MsgPeerInfo:
-			if !srvAddrSet[udpRemote.String()] {
+			sec, knownSrv := secretForServer(udpRemote)
+			if !knownSrv {
 				return
-			}
-			sec := ""
-			if srvSecrets != nil {
-				sec = srvSecrets[udpRemote.String()]
 			}
 			if (pkt.Type == MsgPeerInfo || pkt.Type == MsgRegistered) && sec != "" && !VerifyControlHMAC(&pkt, "ldq-server", sec) {
 				return
@@ -407,7 +587,19 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 			addTarget(pkt.PeerPublic)
 
+			var (
+				followUpTargets []*net.UDPAddr
+				compatJoinRoom  string
+				compatJoinFP    string
+				scheduleAgg     bool
+			)
 			stateMu.Lock()
+			recordRelayCapability(relayDisabledSrvs, relayEnabledSrvs, udpRemote, pkt.RelayDisabled)
+			if sec == "" && pkt.Sig != "" {
+				if nk := normUDPAddrKey(udpRemote); nk != "" {
+					srvUnknownToken[nk] = true
+				}
+			}
 			if fp != "" && discoveredFP == "" {
 				discoveredFP = fp
 			}
@@ -418,11 +610,117 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if activeSrvAddr == nil {
 				activeSrvAddr = copyUDPAddr(udpRemote)
 			}
+			if len(targets) > 0 {
+				gotServerPeerInfo = true
+			}
+			followUpTargets = ingestNatObsAndFollowUpsLocked(udpRemote, fam, pkt.Observed, pkt.ServerAddrs, sec, pkt.Sig == "")
+			if authKind == "pin" && pkt.Type == MsgPairPeerInfo && discoveredFP != "" && room != "" && sec != "" && !pinCompatJoinSent {
+				pinCompatJoinSent = true
+				compatJoinRoom = room
+				compatJoinFP = discoveredFP
+			}
+			if len(srv4) > 0 && ds.hasV4() && !aggScheduled && len(collectDirectV4TargetsFromAddrs(targets)) > 0 {
+				aggScheduled = true
+				scheduleAgg = true
+			}
 			stateMu.Unlock()
 
+			if len(followUpTargets) > 0 {
+				sendNatProbeList(followUpTargets, sec, true)
+			}
+			if compatJoinRoom != "" && compatJoinFP != "" {
+				// Backwards compatibility for pre-existing signaling servers that only forward MsgPunchCoord via rm.clients.
+				compatJoin := ControlPacket{
+					Type:       MsgJoin,
+					Room:       compatJoinRoom,
+					Role:       "client",
+					Mode:       ModeP2P,
+					CertFP:     identity.Fingerprint,
+					PeerFP:     compatJoinFP,
+					LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
+				}
+				signServerControlPacket(&compatJoin, sec)
+				_ = ds.writeControl(compatJoin, udpRemote)
+			}
 			if len(targets) > 0 {
 				addDirectTargets(targets, true)
 				pushOffer(peerOffer{hostFP: fp, addrs: targets, fromServer: true})
+			}
+			if scheduleAgg {
+				time.AfterFunc(1050*time.Millisecond, func() {
+					if ctx.Err() == nil && !enrollWon.Load() && !enrollTerminal.Load() {
+						select {
+						case aggStartCh <- struct{}{}:
+						default:
+						}
+					}
+				})
+			}
+
+		case MsgNatProbeResp:
+			srcKey := normUDPAddrKey(udpRemote)
+			sec, knownSrv := secretForServer(udpRemote)
+			if !knownSrv {
+				stateMu.Lock()
+				s, ok := natProbeSecrets[srcKey]
+				stateMu.Unlock()
+				if !ok {
+					return
+				}
+				sec = s
+			}
+			if sec != "" && !VerifyControlHMAC(&pkt, "ldq-server", sec) {
+				return
+			}
+			if replay.CheckAndRecord("pairnatp:"+udpRemote.String(), pkt.Timestamp, pkt.Nonce) != nil {
+				return
+			}
+			stateMu.Lock()
+			natProbeResponded = true
+			if sec == "" && pkt.Sig != "" && srcKey != "" {
+				srvUnknownToken[srcKey] = true
+			}
+			followUpTargets := ingestNatObsAndFollowUpsLocked(udpRemote, fam, pkt.Observed, pkt.ServerAddrs, sec, pkt.Sig == "")
+			stateMu.Unlock()
+			if len(followUpTargets) > 0 {
+				sendNatProbeList(followUpTargets, sec, true)
+			}
+
+		case MsgPunchCoord:
+			if _, knownSrv := secretForServer(udpRemote); !knownSrv {
+				return
+			}
+			sec, _ := secretForServer(udpRemote)
+			if sec != "" && !VerifyControlHMAC(&pkt, "ldq-server", sec) {
+				return
+			}
+			if replay.CheckAndRecord("paircoord:"+udpRemote.String(), pkt.Timestamp, pkt.Nonce) != nil {
+				return
+			}
+			stateMu.Lock()
+			wantFP := discoveredFP
+			stateMu.Unlock()
+			if wantFP != "" && NormalizeFingerprint(pkt.CertFP) != wantFP {
+				return
+			}
+			if !VerifyPunchCoordPacket(&pkt, udpPairSecret) {
+				return
+			}
+			if pkt.PunchPlan != nil && pkt.PunchPlan.Action == "host_nat" &&
+				pkt.PunchPlan.ClientNat != "" && pkt.PunchPlan.ClientNat != NATUnknown {
+				det := NATDetectionResult{
+					Kind:     pkt.PunchPlan.ClientNat,
+					PublicIP: pkt.PunchPlan.PublicIP,
+					BasePort: pkt.PunchPlan.BasePort,
+					StepDir:  pkt.PunchPlan.StepDir,
+				}
+				stateMu.Lock()
+				hostNAT = det
+				stateMu.Unlock()
+				select {
+				case hostNatCh <- struct{}{}:
+				default:
+				}
 			}
 
 		case MsgPunchPing, MsgPunchPong:
@@ -450,16 +748,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				return
 			}
 			if pkt.Type == MsgPunchPing {
-				pong := ControlPacket{
-					Type:   MsgPunchPong,
-					Room:   pkt.Room,
-					Role:   "client",
-					CertFP: identity.Fingerprint,
-					Seq:    pkt.Seq,
-					SentNs: pkt.SentNs,
-				}
-				SignControlPacket(&pong, "ldq-pair-punch", udpPairSecret)
-				_ = rxDS.writeControl(pong, udpRemote)
+				sendPairPunchPong(rxDS, udpRemote, pkt.Room, pkt.Seq, pkt.SentNs)
 			}
 			select {
 			case punchReadyCh <- copyUDPAddr(udpRemote):
@@ -512,10 +801,40 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	}
 
 	if len(srvAddrs) > 0 {
+		// Probe NAT in parallel during Phase 1 for servers with known tokens so aggressive escalation has zero cold-start RTT.
+		var authSrv4 []*net.UDPAddr
+		stateMu.Lock()
+		for _, sa := range srv4 {
+			if sa == nil {
+				continue
+			}
+			nk := normUDPAddrKey(sa)
+			if nk == "" {
+				nk = sa.String()
+			}
+			if sec, _ := secretForServer(sa); sec != "" {
+				natProbeTargetSeen[nk] = true
+				natProbeSecrets[nk] = sec
+				authSrv4 = append(authSrv4, sa)
+			}
+		}
+		stateMu.Unlock()
+		if len(authSrv4) > 0 {
+			sendNatProbeList(authSrv4, "", false)
+		}
+
 		go func() {
 			for i := 0; i < 4; i++ {
 				if ctx.Err() != nil {
 					return
+				}
+				if authKind == "pin" {
+					stateMu.Lock()
+					doneLookup := gotServerPeerInfo
+					stateMu.Unlock()
+					if doneLookup {
+						return
+					}
 				}
 				if authKind == "qr" {
 					for _, sa := range srvAddrs {
@@ -531,7 +850,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 							PeerFP:     expectedHostFP,
 							LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
 						}
-						signServerControlPacket(&join, srvSecrets[sa.String()])
+						sec, _ := secretForServer(sa)
+						signServerControlPacket(&join, sec)
 						_ = ds.writeControl(join, sa)
 					}
 				} else {
@@ -558,16 +878,15 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}()
 	}
 
-	enrollSem := make(chan struct{}, 1)
-	var enrollWon atomic.Bool
-	var enrollTerminal atomic.Bool
-
-	enrollOverQUIC := func(dialCtx context.Context, dst *net.UDPAddr, pinHostFP string) (*PairHostResult, error) {
+	enrollOverQUICWithDS := func(dialCtx context.Context, customDS *dualStackTransport, dst *net.UDPAddr, pinHostFP string) (*PairHostResult, error) {
 		var actualHostFP string
 		tlsCfg := clientMutualTLSConfig(identity, pinHostFP, func(fp string) {
 			actualHostFP = fp
 		})
-		dialDS := selectTransportForTarget(ds, lanDS, dst, "", wifiHint)
+		dialDS := customDS
+		if dialDS == nil {
+			dialDS = selectTransportForTarget(ds, lanDS, dst, "", wifiHint)
+		}
 		qConn, _, dErr := dialDS.dial(dialCtx, dst, tlsCfg, defaultQUICConfig())
 		if dErr != nil {
 			return nil, dErr
@@ -788,7 +1107,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}()
 			dCtx, dCancel := context.WithTimeout(ctx, waitDur)
 			defer dCancel()
-			res, dErr := enrollOverQUIC(dCtx, dst, fp)
+			res, dErr := enrollOverQUICWithDS(dCtx, nil, dst, fp)
 			if dErr == nil && res != nil {
 				select {
 				case resultCh <- res:
@@ -805,8 +1124,337 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}()
 	}
 
+	startAggressivePunch := func() {
+		stateMu.Lock()
+		if aggStarted {
+			stateMu.Unlock()
+			return
+		}
+		aggStarted = true
+		directAckNow := gotDirectAck
+		stateMu.Unlock()
+
+		// If direct pong already succeeded near Phase 1 end, allow in-flight QUIC/SPAKE2 a short grace window first.
+		if directAckNow {
+			grace := time.NewTimer(650 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				grace.Stop()
+				return
+			case <-grace.C:
+			}
+			if enrollWon.Load() || enrollTerminal.Load() || ctx.Err() != nil {
+				return
+			}
+		}
+
+		// Probe additional server NAT endpoints if fewer than 2 same-socket observations have arrived.
+		stateMu.Lock()
+		needMoreObs := len(natObsByTarget) < 2 && len(srv4) >= 1
+		var probeList []*net.UDPAddr
+		if needMoreObs {
+			probeList = append(probeList, srv4...)
+			probeList = append(probeList, natProbeTargets...)
+		}
+		stateMu.Unlock()
+		if len(probeList) > 0 {
+			sendNatProbeList(probeList, "", false)
+			waitNat := time.NewTimer(260 * time.Millisecond)
+		waitPairNatLoop:
+			for {
+				stateMu.Lock()
+				enough := len(natObsByTarget) >= 2
+				stateMu.Unlock()
+				if enough {
+					break waitPairNatLoop
+				}
+				select {
+				case <-natObsCh:
+				case <-waitNat.C:
+					break waitPairNatLoop
+				case <-ctx.Done():
+					waitNat.Stop()
+					return
+				}
+			}
+			waitNat.Stop()
+		}
+
+		stateMu.Lock()
+		allAddrs := make([]*net.UDPAddr, 0, len(punchTargets))
+		for _, pt := range punchTargets {
+			if pt != nil && pt.addr != nil {
+				allAddrs = append(allAddrs, copyUDPAddr(pt.addr))
+			}
+		}
+		directV4Targets := collectDirectV4TargetsFromAddrs(allAddrs)
+		curRoom := room
+		curHostFP := discoveredFP
+		if curHostFP == "" {
+			curHostFP = expectedHostFP
+		}
+		sameSockObs := make([]*net.UDPAddr, 0, len(natObsByTarget))
+		for _, ua := range natObsByTarget {
+			if ua != nil {
+				sameSockObs = append(sameSockObs, ua)
+			}
+		}
+		var srvTargetForExtra *net.UDPAddr
+		if len(natProbeTargets) > 0 {
+			srvTargetForExtra = natProbeTargets[0]
+		} else if len(srv4) > 0 {
+			srvTargetForExtra = srv4[0]
+		}
+		srvExtraSec := ""
+		if srvTargetForExtra != nil {
+			ek := normUDPAddrKey(srvTargetForExtra)
+			if srvUnknownToken[ek] {
+				srvTargetForExtra = nil
+			} else {
+				srvExtraSec, _ = secretForServer(srvTargetForExtra)
+				if srvExtraSec == "" {
+					srvExtraSec = natProbeSecrets[ek]
+				}
+			}
+		}
+		var srvProbe *net.UDPAddr
+		if len(srv4) > 0 {
+			srvProbe = srv4[0]
+		}
+		srvProbeSec := ""
+		if srvProbe != nil {
+			pk := normUDPAddrKey(srvProbe)
+			if srvUnknownToken[pk] {
+				srvProbe = nil
+			} else {
+				srvProbeSec, _ = secretForServer(srvProbe)
+			}
+		}
+		obsV4Fallback := strings.TrimSpace(observedV4)
+		noUsableRelay := len(srvAddrs) == 0 || allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs)
+		allowRelayDial := !noUsableRelay
+		stateMu.Unlock()
+
+		if len(directV4Targets) == 0 || curRoom == "" || udpPairSecret == "" {
+			return
+		}
+
+		clientNAT := detectNATWithFallback(
+			ctx,
+			req.BindIP,
+			sameSockObs,
+			srvTargetForExtra,
+			curRoom,
+			identity.Fingerprint,
+			srvExtraSec,
+			defaultSTUNProbeAddrs,
+		)
+
+		var coordSeq int
+		var coordMu sync.Mutex
+		sendCoord := func(plan AggressivePunchPlan, sendViaRelayPing bool) {
+			if ctx.Err() != nil || enrollWon.Load() || enrollTerminal.Load() {
+				return
+			}
+			stateMu.Lock()
+			cRoom := room
+			if cRoom == "" {
+				cRoom = curRoom
+			}
+			cHostFP := discoveredFP
+			if cHostFP == "" {
+				cHostFP = curHostFP
+			}
+			disabledSnap := copyBoolMap(relayDisabledSrvs)
+			enabledSnap := copyBoolMap(relayEnabledSrvs)
+			stateMu.Unlock()
+
+			pid := plan.PunchID
+			if pid == "" {
+				pid = aggressivePID
+			}
+			sendCoordTargets := func(targets []*net.UDPAddr) {
+				for _, sa := range targets {
+					if sa == nil {
+						continue
+					}
+					planCopy := plan
+					coord := ControlPacket{
+						Type:            MsgPunchCoord,
+						Room:            cRoom,
+						Role:            "client",
+						Mode:            ModeP2P,
+						CertFP:          identity.Fingerprint,
+						PeerFP:          cHostFP,
+						PairKey:         lookupKey,
+						AggressivePunch: true,
+						PunchID:         pid,
+						PunchPlan:       &planCopy,
+					}
+					SignPunchCoordPacket(&coord, udpPairSecret)
+					if sec, _ := secretForServer(sa); sec != "" {
+						SignControlPacket(&coord, "ldq-server", sec)
+					} else {
+						coord.Timestamp = time.Now().UnixMilli()
+						coord.Nonce = NewNonceHex()
+					}
+					_ = ds.writeControl(coord, sa)
+				}
+			}
+
+			var t4, t6 []*net.UDPAddr
+			if ds.hasV4() {
+				t4 = srv4
+			}
+			if ds.hasV6() {
+				t6 = srv6
+			}
+			sendCoordTargets(t4)
+			sendCoordTargets(t6)
+			if (len(t4) > 0 || len(t6) > 0) &&
+				(plan.Action == "host_pool" || plan.Action == "reverse_easy" || plan.Action == "easy_sym" || plan.Action == "hard_sym") {
+				time.AfterFunc(45*time.Millisecond, func() {
+					if ctx.Err() != nil || enrollWon.Load() || enrollTerminal.Load() {
+						return
+					}
+					sendCoordTargets(t4)
+					sendCoordTargets(t6)
+				})
+			}
+
+			if sendViaRelayPing && !allRespondingRelaysDisabled(disabledSnap, enabledSnap) {
+				targets := srv4
+				if !ds.hasV4() {
+					targets = srv6
+				}
+				for _, sa := range targets {
+					if sa == nil || isAddrInBoolMap(sa.String(), disabledSnap) {
+						continue
+					}
+					coordMu.Lock()
+					coordSeq++
+					pSeq := coordSeq
+					coordMu.Unlock()
+					planCopy := plan
+					ping := ControlPacket{
+						Type:            MsgPunchPing,
+						Room:            cRoom,
+						Role:            "client",
+						Mode:            ModeRelay,
+						ProbeRoute:      RouteRelayV4,
+						CertFP:          identity.Fingerprint,
+						PeerFP:          cHostFP,
+						PairKey:         lookupKey,
+						Seq:             pSeq,
+						SentNs:          time.Now().UnixNano(),
+						AggressivePunch: true,
+						PunchID:         pid,
+						PunchPlan:       &planCopy,
+					}
+					SignPunchCoordPacket(&ping, udpPairSecret)
+					SignControlPacket(&ping, "ldq-pair-punch", udpPairSecret)
+					_ = ds.writeControl(ping, sa)
+				}
+			}
+		}
+
+		poolWon, _ := orchestrateAggressivePunchV4(ctx, aggressiveOrchestratorConfig{
+			BindIP:             req.BindIP,
+			Room:               curRoom,
+			ClientFP:           identity.Fingerprint,
+			ExpectedHostFP:     curHostFP,
+			PunchPurpose:       "ldq-pair-punch",
+			PunchSecret:        udpPairSecret,
+			PunchID:            aggressivePID,
+			DirectV4Targets:    directV4Targets,
+			NoUsableRelay:      noUsableRelay,
+			AllowRelayDial:     allowRelayDial,
+			ClientNAT:          clientNAT,
+			SrvProbe:           srvProbe,
+			SrvProbeSecret:     srvProbeSec,
+			ObservedV4Fallback: obsV4Fallback,
+			STUNSpecs:          defaultSTUNProbeAddrs,
+			HasServerV4:        len(srv4) > 0 && ds.hasV4(),
+			GetHostNAT: func() NATDetectionResult {
+				stateMu.Lock()
+				defer stateMu.Unlock()
+				return hostNAT
+			},
+			WaitHostNAT: func(waitCtx context.Context, maxWait time.Duration) NATDetectionResult {
+				waitT := time.NewTimer(maxWait)
+				defer waitT.Stop()
+				select {
+				case <-hostNatCh:
+				case <-waitT.C:
+				case <-waitCtx.Done():
+				}
+				stateMu.Lock()
+				defer stateMu.Unlock()
+				return hostNAT
+			},
+			SendPunchCoord: sendCoord,
+			ShouldAbort: func() bool {
+				return enrollWon.Load() || enrollTerminal.Load()
+			},
+			LogPrefix: "[pair]",
+		})
+
+		if poolWon == nil || poolWon.conn == nil || poolWon.remote == nil {
+			if noUsableRelay && ctx.Err() == nil && !enrollWon.Load() {
+				log.Printf("[pair] ⚠️ 强力 P2P 打洞未命中且节点不支持中继 (pid=%s)", aggressivePID)
+			}
+			return
+		}
+		if ctx.Err() != nil || enrollWon.Load() || enrollTerminal.Load() {
+			_ = poolWon.conn.Close()
+			return
+		}
+
+		log.Printf("[pair] 🚀 强力 P2P 打洞命中，建立配对 QUIC 通道 (%s)", poolWon.remote.String())
+		singleDS := newDualStackTransportFromV4Conn(poolWon.conn)
+		if singleDS == nil {
+			_ = poolWon.conn.Close()
+			return
+		}
+		defer singleDS.close()
+		singleDS.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, _ string) {
+			if udpRemote == nil || !isControlPacket(raw) {
+				return
+			}
+			pkt, decErr := decodeControlPacket(raw)
+			if decErr != nil || pkt.Type != MsgPunchPing || !VerifyControlHMAC(&pkt, "ldq-pair-punch", udpPairSecret) {
+				return
+			}
+			sendPairPunchPong(singleDS, udpRemote, pkt.Room, pkt.Seq, pkt.SentNs)
+		})
+
+		stateMu.Lock()
+		fp := discoveredFP
+		if fp == "" {
+			fp = curHostFP
+		}
+		stateMu.Unlock()
+
+		dCtx, dCancel := context.WithTimeout(ctx, 5*time.Second)
+		res, dErr := enrollOverQUICWithDS(dCtx, singleDS, poolWon.remote, fp)
+		dCancel()
+		if dErr == nil && res != nil {
+			select {
+			case resultCh <- res:
+			default:
+			}
+			return
+		}
+		if dErr != nil {
+			select {
+			case errCh <- dErr:
+			default:
+			}
+		}
+	}
+
 	relayStarted := false
-	relayTimer := time.NewTimer(1800 * time.Millisecond)
+	relayTimer := time.NewTimer(2000 * time.Millisecond)
 	defer relayTimer.Stop()
 
 	drainWin := func() *PairHostResult {
@@ -818,7 +1466,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 	}
 
-	var lastFatalErr error
+	var lastNonTimeoutErr error
 	for {
 		if win := drainWin(); win != nil {
 			return win, nil
@@ -849,7 +1497,9 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					strings.Contains(msg, "中间人") {
 					return nil, dErr
 				}
-				lastFatalErr = dErr
+				if !isTransientPairDialErr(dErr) {
+					lastNonTimeoutErr = dErr
+				}
 			}
 
 		case off := <-offerCh:
@@ -875,17 +1525,21 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				tryDial(a, 3*time.Second, false)
 			}
 
+		case <-aggStartCh:
+			go startAggressivePunch()
+
 		case <-relayTimer.C:
 			if !relayStarted && len(srvAddrs) > 0 {
 				stateMu.Lock()
 				srvUp := serverReady
 				curRoom := room
-				relayTarget := activeSrvAddr
+				relayTarget := selectEnabledRelayAddr(srvAddrs, activeSrvAddr, relayDisabledSrvs, relayEnabledSrvs)
+				allDisabled := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs)
 				stateMu.Unlock()
-				if srvUp {
-					if relayTarget == nil {
-						relayTarget = srvAddrs[0]
-					}
+				if allDisabled {
+					relayStarted = true
+					log.Printf("[pair] ⚠️ 所有已响应节点均为仅 P2P（禁中继）模式，跳过配对中继回退")
+				} else if srvUp && relayTarget != nil {
 					relayStarted = true
 					if authKind == "qr" {
 						join := ControlPacket{
@@ -896,7 +1550,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 							CertFP: identity.Fingerprint,
 							PeerFP: expectedHostFP,
 						}
-						signServerControlPacket(&join, srvSecrets[relayTarget.String()])
+						sec, _ := secretForServer(relayTarget)
+						signServerControlPacket(&join, sec)
 						_ = ds.writeControl(join, relayTarget)
 					} else {
 						q := ControlPacket{
@@ -915,21 +1570,141 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 							tryDial(relayTarget, 5*time.Second, false)
 						}
 					})
-				} else if authKind == "pin" {
+				} else if !srvUp {
 					relayTimer.Reset(1200 * time.Millisecond)
 				}
 			}
 
 		case <-ctx.Done():
-			if lastFatalErr != nil {
-				return nil, lastFatalErr
-			}
-			if authKind == "pin" {
-				return nil, errors.New("未找到匹配该配对码的电脑。请确认电脑已打开配对页面，且处于同一 Wi-Fi（或公网服务器已支持配对码路由），也可直接使用扫二维码配对")
-			}
-			return nil, errors.New("配对连接超时，请确认电脑端服务正在运行且二维码未过期")
+			stateMu.Lock()
+			srvUp := serverReady
+			natUp := natProbeResponded
+			peerFromSrv := gotServerPeerInfo
+			lanOffer := gotLanOffer
+			directAck := gotDirectAck
+			relayDisabledAll := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs)
+			stateMu.Unlock()
+			return nil, classifyPairTimeoutError(
+				authKind,
+				parentCtx.Err(),
+				len(srvAddrs),
+				srvUp,
+				natUp,
+				peerFromSrv,
+				lanOffer,
+				directAck,
+				relayDisabledAll,
+				lastNonTimeoutErr,
+			)
 		}
 	}
+}
+
+func mergePairRelayEntries(base, extra []RelayServerEntry, extraAddrsStr, fallbackToken string) []RelayServerEntry {
+	out := NormalizeRelayServerEntries(base, 34880)
+	idxByAddr := make(map[string]int, len(out))
+	for i, e := range out {
+		idxByAddr[e.Addr] = i
+	}
+	for _, e := range NormalizeRelayServerEntries(extra, 34880) {
+		if idx, exists := idxByAddr[e.Addr]; exists {
+			if out[idx].Token == "" && e.Token != "" {
+				out[idx].Token = e.Token
+			}
+			continue
+		}
+		idxByAddr[e.Addr] = len(out)
+		out = append(out, e)
+	}
+	if strings.TrimSpace(extraAddrsStr) != "" {
+		out = MergeDiscoveredRelayEntries(out, splitServerSpecs(extraAddrsStr), strings.TrimSpace(fallbackToken), 34880)
+	}
+	return out
+}
+
+func selectEnabledRelayAddr(
+	srvAddrs []*net.UDPAddr,
+	preferred *net.UDPAddr,
+	disabledMap, enabledMap map[string]bool,
+) *net.UDPAddr {
+	if allRespondingRelaysDisabled(disabledMap, enabledMap) {
+		return nil
+	}
+	if preferred != nil && isAddrInBoolMap(preferred.String(), enabledMap) {
+		return preferred
+	}
+	for _, sa := range srvAddrs {
+		if sa != nil && isAddrInBoolMap(sa.String(), enabledMap) {
+			return sa
+		}
+	}
+	if preferred != nil && !isAddrInBoolMap(preferred.String(), disabledMap) {
+		return preferred
+	}
+	for _, sa := range srvAddrs {
+		if sa != nil && !isAddrInBoolMap(sa.String(), disabledMap) {
+			return sa
+		}
+	}
+	return nil
+}
+
+func isTransientPairDialErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "i/o timeout") ||
+		strings.Contains(low, "no recent network activity") ||
+		strings.Contains(low, "timed out") ||
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "closed network connection")
+}
+
+func classifyPairTimeoutError(
+	authKind string,
+	parentErr error,
+	srvCount int,
+	serverReady, natProbeResponded, gotServerPeerInfo, gotLanOffer, gotDirectAck, relayDisabledAll bool,
+	lastNonTimeoutErr error,
+) error {
+	if errors.Is(parentErr, context.Canceled) {
+		return errors.New("配对已取消")
+	}
+	if lastNonTimeoutErr != nil && !isTransientPairDialErr(lastNonTimeoutErr) {
+		return lastNonTimeoutErr
+	}
+	if srvCount == 0 {
+		if authKind == "pin" {
+			return errors.New("未配置公网信令服务器，且局域网内未发现该配对码对应的电脑。请确认电脑与本设备处于同一 Wi-Fi，或在设置中配置信令服务器")
+		}
+		return errors.New("未配置可用信令服务器，且局域网直连超时。请确认手机与电脑处于同一 Wi-Fi，或重新生成包含服务器信息的二维码")
+	}
+	if !serverReady && !natProbeResponded && !gotDirectAck {
+		return errors.New("无法连接配对信令服务器（或服务器口令不匹配），且局域网内未收到电脑响应。请检查网络状态、服务器地址及口令后重试")
+	}
+	if (serverReady || natProbeResponded) && !gotServerPeerInfo && !gotDirectAck {
+		if authKind == "pin" {
+			return errors.New("已连接信令服务器，但未找到匹配该配对码的电脑。请确认电脑已打开配对弹窗（配对码未过期）且输入无误")
+		}
+		return errors.New("已连接信令服务器，但电脑端暂未在线或二维码已过期，请在电脑端确认服务运行并重新扫码")
+	}
+	if relayDisabledAll {
+		return errors.New("已发现配对电脑并尝试常规及强力 P2P 打洞，但当前节点均为仅 P2P（禁中继）模式且直连建立超时。请确认电脑防火墙放行 UDP，或切换支持中继的节点 / 同一局域网后重试")
+	}
+	if !gotDirectAck && !gotServerPeerInfo && gotLanOffer {
+		return errors.New("局域网配对连接超时，请确认双方处于同一 Wi-Fi 且电脑防火墙放行 UDP")
+	}
+	if authKind == "pin" {
+		return errors.New("已发现配对电脑，但 P2P 打洞与服务器中继握手均超时。请检查电脑防火墙是否拦截 UDP 流量，或稍后重试")
+	}
+	return errors.New("已发现配对电脑，但 P2P 打洞与中继建立配对加密通道均超时。请确认电脑端配对弹窗保持开启并允许 UDP 通信后重试")
 }
 
 func collectBroadcastTargets(port int, bindIP string) []*net.UDPAddr {

@@ -2127,3 +2127,552 @@ func TestServerProbeListenDisabledAndStartupLog(t *testing.T) {
 		t.Fatalf("expected startup log to contain %q, got:\n%s", "probe="+probeAddr, logBuf.String())
 	}
 }
+
+func TestBuildAggressiveScanPortsHardSymHotZoneAndDistinct(t *testing.T) {
+	testHardSymPortTable = nil
+
+	p1 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "hard_sym",
+		BasePort: 27539,
+		PortSpan: 800,
+		Round:    1,
+		PortSeed: 42,
+	})
+	if len(p1) != 800 {
+		t.Fatalf("expected 800 ports for round 1, got %d", len(p1))
+	}
+	if p1[0] != 27539 {
+		t.Fatalf("expected first hot-zone port to be basePort 27539, got %d", p1[0])
+	}
+	seen1 := make(map[int]bool, len(p1))
+	for _, p := range p1 {
+		if p < 1024 || p > 65535 {
+			t.Fatalf("port %d out of range [1024..65535]", p)
+		}
+		if seen1[p] {
+			t.Fatalf("duplicate port %d in round 1 scan list", p)
+		}
+		seen1[p] = true
+	}
+	for target := 27540; target <= 27819; target++ {
+		if !seen1[target] {
+			t.Fatalf("expected forward hot-zone port %d in round 1", target)
+		}
+	}
+	for target := 27459; target <= 27538; target++ {
+		if !seen1[target] {
+			t.Fatalf("expected backward hot-zone port %d in round 1", target)
+		}
+	}
+
+	p2 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "hard_sym",
+		BasePort: 27539,
+		PortSpan: 800,
+		Round:    2,
+		PortSeed: 42,
+	})
+	if len(p2) != 800 {
+		t.Fatalf("expected 800 ports for round 2, got %d", len(p2))
+	}
+	seen2 := make(map[int]bool, len(p2))
+	for _, p := range p2 {
+		if p < 1024 || p > 65535 || seen2[p] {
+			t.Fatalf("invalid or duplicate port %d in round 2", p)
+		}
+		seen2[p] = true
+	}
+	// Round 2 retains near forward [base+1..base+182] and shifts outer band [base+281..base+378].
+	for _, must := range []int{27539, 27545, 27820, 27917, 27460} {
+		if !seen2[must] {
+			t.Fatalf("expected port %d in round 2 shifted hot-zone", must)
+		}
+	}
+
+	custom := []uint16{41001, 41002, 41003, 41004}
+	testHardSymPortTable = func() []uint16 { return custom }
+	defer func() { testHardSymPortTable = nil }()
+	pCustom := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "hard_sym",
+		BasePort: 27539,
+		PortSpan: 4,
+		Round:    1,
+		PortSeed: 0,
+	})
+	if len(pCustom) != 4 || pCustom[0] != 41001 || pCustom[3] != 41004 {
+		t.Fatalf("expected testHardSymPortTable override preserved cleanly, got %v", pCustom)
+	}
+}
+
+func TestAggressivePunchConeHostJumpStepCGNATFirstRoundHit(t *testing.T) {
+	srvToken := "jump-cgnat-srv-tok"
+	roomToken := "jump-cgnat-room-tok"
+	room := "jump-cgnat-room"
+
+	srv1, err := StartServer(ServerConfig{
+		ListenAddr:      "127.0.0.1:0",
+		ProbeListenAddr: "127.0.0.1:0",
+		Token:           srvToken,
+		DisableRelay:    true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer(1): %v", err)
+	}
+	defer srv1.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	go func() { _ = srv1.Run(ctx) }()
+
+	echoAddr, stopEcho := startLoopbackEchoServer(t)
+	defer stopEcho()
+
+	srv1Addr := normalizeUDPAddr(srv1.Addr())
+
+	// Host Cone NAT proxy:
+	//   - pHostWan is the only WAN address Client initially learns from signaling; it drops all non-server inbound packets
+	//     so neither Phase 1 nor client pool sendRound(1) can succeed directly.
+	//   - pHostIn + pHostProbe return identical Observed=pHostWan so Host detects NATCone.
+	//   - When Host responds to MsgPunchCoord("hard_sym"), Host.conn4 sprays buildAggressiveScanPorts directly to Client.
+	pHostIn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen pHostIn: %v", err)
+	}
+	defer pHostIn.Close()
+	pHostProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen pHostProbe: %v", err)
+	}
+	defer pHostProbe.Close()
+	pHostWan, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen pHostWan: %v", err)
+	}
+	defer pHostWan.Close()
+
+	var pHostMu sync.Mutex
+	var hostRealAddr *net.UDPAddr
+	var hostPoolCoords atomic.Int32
+	var hardSymCoords atomic.Int32
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := pHostIn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			norm := normalizeUDPAddr(remote)
+			pHostMu.Lock()
+			hostRealAddr = copyUDPAddr(norm)
+			pHostMu.Unlock()
+
+			if isControlPacket(buf[:n]) {
+				if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil {
+					switch pkt.Type {
+					case MsgNatProbe:
+						resp := ControlPacket{
+							Type:        MsgNatProbeResp,
+							Room:        pkt.Room,
+							Observed:    pHostWan.LocalAddr().String(),
+							ServerAddrs: []string{pHostProbe.LocalAddr().String()},
+							Seq:         pkt.Seq,
+							SentNs:      pkt.SentNs,
+						}
+						SignControlPacket(&resp, "ldq-server", srvToken)
+						if raw, eErr := encodeControlPacket(resp); eErr == nil {
+							_, _ = pHostIn.WriteToUDP(raw, norm)
+						}
+						continue
+					case MsgRegister:
+						pkt.LocalAddrs = nil
+						SignControlPacket(&pkt, "ldq-server", srvToken)
+						if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+							_, _ = pHostWan.WriteToUDP(raw, srv1Addr)
+						}
+						continue
+					}
+				}
+			}
+			_, _ = pHostWan.WriteToUDP(buf[:n], srv1Addr)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := pHostProbe.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			norm := normalizeUDPAddr(remote)
+			if !isControlPacket(buf[:n]) {
+				continue
+			}
+			pkt, dErr := decodeControlPacket(buf[:n])
+			if dErr != nil || pkt.Type != MsgNatProbe {
+				continue
+			}
+			resp := ControlPacket{
+				Type:     MsgNatProbeResp,
+				Room:     pkt.Room,
+				Observed: pHostWan.LocalAddr().String(),
+				Seq:      pkt.Seq,
+				SentNs:   pkt.SentNs,
+			}
+			SignControlPacket(&resp, "ldq-server", srvToken)
+			if raw, eErr := encodeControlPacket(resp); eErr == nil {
+				_, _ = pHostProbe.WriteToUDP(raw, norm)
+			}
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := pHostWan.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			norm := normalizeUDPAddr(remote)
+			if norm == nil || !sameUDPAddrString(norm.String(), srv1Addr.String()) {
+				continue // Strictly drop uninvited direct packets hitting pHostWan.
+			}
+			pHostMu.Lock()
+			dst := copyUDPAddr(hostRealAddr)
+			pHostMu.Unlock()
+			if dst == nil {
+				continue
+			}
+			if isControlPacket(buf[:n]) {
+				if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil && (pkt.Type == MsgRegistered || pkt.Type == MsgPeerInfo) {
+					pkt.Observed = pHostWan.LocalAddr().String()
+					pkt.ServerAddrs = []string{pHostProbe.LocalAddr().String()}
+					SignControlPacket(&pkt, "ldq-server", srvToken)
+					if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+						_, _ = pHostIn.WriteToUDP(raw, dst)
+					}
+					continue
+				}
+			}
+			_, _ = pHostIn.WriteToUDP(buf[:n], dst)
+		}
+	}()
+
+	host, err := StartHost(HostConfig{
+		ServerAddr:          pHostIn.LocalAddr().String(),
+		Room:                room,
+		Token:               roomToken,
+		ServerToken:         srvToken,
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            t.TempDir(),
+		StrictMTLS:          false,
+		UseUPnP:             false,
+		LanPairPort:         -1,
+		STUNProbeAddrs:      []string{},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	regDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(regDeadline) {
+		srv1.mu.Lock()
+		rm := srv1.rooms[room]
+		regOK := rm != nil && rm.host != nil
+		srv1.mu.Unlock()
+		if regOK {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Ensure Host NAT cache is already settled as NATCone before Client connects.
+	natCheckCtx, natCheckCancel := context.WithTimeout(ctx, 2*time.Second)
+	hostNat := host.detectHostNAT(natCheckCtx)
+	natCheckCancel()
+	if hostNat.Kind != NATCone {
+		t.Fatalf("expected Host proxy to classify as NATCone, got %+v", hostNat)
+	}
+
+	// Two signaling proxies for client simulating China Telecom jump-step CGNAT:
+	//   - pSrv1 reports Observed = 127.0.0.1:27539 (main sock), and for pool firstConn probes reports firstConn.Port - 7!
+	//   - pSrv2 reports Observed = 127.0.0.1:27547 (+8 diff => NATHardSym detected immediately from 2-server MsgRegistered!).
+	//   - Client main sock natUp1/natUp2 drop ALL non-server packets => Phase 1 fails 100% until hard_sym hot-zone hits +7!
+	makeJumpProxy := func(realSrv *net.UDPAddr, mainObs string, reportJumpOnFirstPoolProbe bool) (string, func()) {
+		pCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen pCli: %v", err)
+		}
+		natUp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen natUp: %v", err)
+		}
+		var mu sync.Mutex
+		var clientMain *net.UDPAddr
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := pCli.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				norm := normalizeUDPAddr(remote)
+				if !isControlPacket(buf[:n]) {
+					continue
+				}
+				pkt, dErr := decodeControlPacket(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				switch pkt.Type {
+				case MsgJoin:
+					mu.Lock()
+					clientMain = copyUDPAddr(norm)
+					mu.Unlock()
+					pkt.LocalAddrs = nil
+					SignControlPacket(&pkt, "ldq-server", srvToken)
+					if out, eErr := encodeControlPacket(pkt); eErr == nil {
+						_, _ = natUp.WriteToUDP(out, realSrv)
+					}
+				case MsgNatProbe:
+					mu.Lock()
+					isMain := clientMain != nil && norm.Port == clientMain.Port
+					mu.Unlock()
+					obs := mainObs
+					if !isMain && reportJumpOnFirstPoolProbe {
+						// Simulate +7 CGNAT jump: real socket port = reported BasePort + 7!
+						reportedPort := norm.Port - 7
+						if reportedPort < 1024 {
+							reportedPort = norm.Port + 7
+						}
+						obs = fmt.Sprintf("127.0.0.1:%d", reportedPort)
+					}
+					resp := ControlPacket{
+						Type:     MsgNatProbeResp,
+						Room:     pkt.Room,
+						Observed: obs,
+						Seq:      pkt.Seq,
+						SentNs:   pkt.SentNs,
+					}
+					SignControlPacket(&resp, "ldq-server", srvToken)
+					if out, eErr := encodeControlPacket(resp); eErr == nil {
+						_, _ = pCli.WriteToUDP(out, norm)
+					}
+				case MsgPunchCoord:
+					if pkt.PunchPlan != nil {
+						switch pkt.PunchPlan.Action {
+						case "hard_sym":
+							hardSymCoords.Add(1)
+						case "host_pool":
+							hostPoolCoords.Add(1)
+						}
+					}
+					_, _ = natUp.WriteToUDP(buf[:n], realSrv)
+				}
+			}
+		}()
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, remote, rErr := natUp.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				norm := normalizeUDPAddr(remote)
+				if norm == nil || !sameUDPAddrString(norm.String(), realSrv.String()) {
+					continue
+				}
+				mu.Lock()
+				dst := copyUDPAddr(clientMain)
+				mu.Unlock()
+				if dst == nil {
+					continue
+				}
+				if isControlPacket(buf[:n]) {
+					if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil && (pkt.Type == MsgRegistered || pkt.Type == MsgPeerInfo) {
+						pkt.Observed = mainObs
+						SignControlPacket(&pkt, "ldq-server", srvToken)
+						if out, eErr := encodeControlPacket(pkt); eErr == nil {
+							_, _ = pCli.WriteToUDP(out, dst)
+						}
+						continue
+					}
+				}
+				_, _ = pCli.WriteToUDP(buf[:n], dst)
+			}
+		}()
+
+		return pCli.LocalAddr().String(), func() {
+			_ = pCli.Close()
+			_ = natUp.Close()
+		}
+	}
+
+	pSrv1Addr, stop1 := makeJumpProxy(srv1Addr, "127.0.0.1:27539", true)
+	defer stop1()
+	pSrv2Addr, stop2 := makeJumpProxy(srv1Addr, "127.0.0.1:27547", false)
+	defer stop2()
+
+	startAt := time.Now()
+	sess, err := StartClient(ctx, ClientConfig{
+		ServerAddr:         pSrv1Addr + "," + pSrv2Addr,
+		Room:               room,
+		Token:              roomToken,
+		ServerToken:        srvToken,
+		Mode:               ModeP2P,
+		AllowRelayFallback: true,
+		AggressivePunch:    true,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        t.TempDir(),
+		PeerFingerprint:    host.Fingerprint(),
+		PunchTimeout:       2800 * time.Millisecond,
+		DialTimeout:        3000 * time.Millisecond,
+		MaxTotalTimeout:    12000 * time.Millisecond,
+		LanDiscoveryPort:   -1,
+		STUNProbeAddrs:     []string{},
+	})
+	elapsed := time.Since(startAt)
+	if err != nil {
+		t.Fatalf("expected jump-step CGNAT + Cone Host to connect via hard_sym hot-zone in round 1, got err: %v", err)
+	}
+	defer sess.Close()
+
+	st := sess.Status()
+	if st.Mode != ModeP2P || isRelayRoute(st.ActiveRoute) {
+		t.Fatalf("expected direct P2P session, got mode=%s route=%s", st.Mode, st.ActiveRoute)
+	}
+	if hardSymCoords.Load() == 0 {
+		t.Fatalf("expected hard_sym aggressive punch to run and hit +7 CGNAT jump")
+	}
+	if hp := hostPoolCoords.Load(); hp != 0 {
+		t.Fatalf("expected Cone host NOT to waste rounds on host_pool before hard_sym rounds, got hostPoolCoords=%d", hp)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("expected Phase 1 early exit + round 1 hot-zone hit to complete quickly (<5s), took %v", elapsed)
+	}
+	verifyEchoOverLocalPort(t, sess.LocalPort(), "jump-step-cgnat-round1-ok")
+}
+
+func TestStartClientSkipsLateDetectedP2POnlyRelayInDialOrder(t *testing.T) {
+	srvToken := "late-p2p-only-tok"
+	room := "late-p2p-only-room"
+	hostFP := strings.Repeat("D", 64)
+
+	blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	defer blackhole.Close()
+
+	srv1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen srv1: %v", err)
+	}
+	defer srv1.Close()
+
+	srv2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen srv2: %v", err)
+	}
+	defer srv2.Close()
+
+	var relayJoinToSrv2 atomic.Int32
+	serveMockP2POnly := func(conn *net.UDPConn, delayBeforeReply time.Duration, trackRelayJoin bool) {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, rErr := conn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if !isControlPacket(buf[:n]) {
+				continue
+			}
+			pkt, dErr := decodeControlPacket(buf[:n])
+			if dErr != nil || pkt.Type != MsgJoin {
+				continue
+			}
+			if trackRelayJoin && pkt.Mode == ModeRelay {
+				relayJoinToSrv2.Add(1)
+				continue
+			}
+			go func(addr *net.UDPAddr, cliFP string) {
+				if delayBeforeReply > 0 {
+					time.Sleep(delayBeforeReply)
+				}
+				reg := ControlPacket{
+					Type:          MsgRegistered,
+					Room:          room,
+					Role:          "client",
+					Observed:      addr.String(),
+					RelayDisabled: true,
+				}
+				SignControlPacket(&reg, "ldq-server", srvToken)
+				if raw, eErr := encodeControlPacket(reg); eErr == nil {
+					_, _ = conn.WriteToUDP(raw, addr)
+				}
+				peer := ControlPacket{
+					Type:          MsgPeerInfo,
+					Room:          room,
+					Role:          "host",
+					Observed:      addr.String(),
+					PeerPublic:    blackhole.LocalAddr().String(),
+					PeerFP:        hostFP,
+					Candidates:    []CandidateEndpoint{{Kind: RouteP2PV4, Addr: blackhole.LocalAddr().String()}},
+					RelayDisabled: true,
+				}
+				SignControlPacket(&peer, "ldq-server", srvToken)
+				if raw, eErr := encodeControlPacket(peer); eErr == nil {
+					_, _ = conn.WriteToUDP(raw, addr)
+				}
+			}(copyUDPAddr(remote), pkt.CertFP)
+		}
+	}
+
+	// srv1 answers immediately; srv2 stalls past havePeer (~180ms) and replies during Phase 1 (350ms).
+	go serveMockP2POnly(srv1, 0, false)
+	go serveMockP2POnly(srv2, 350*time.Millisecond, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	startAt := time.Now()
+	_, cErr := StartClient(ctx, ClientConfig{
+		ServerAddr:            srv1.LocalAddr().String() + "," + srv2.LocalAddr().String(),
+		Room:                  room,
+		Token:                 "unused-room-tok",
+		ServerToken:           srvToken,
+		Mode:                  ModeP2P,
+		AllowRelayFallback:    true,
+		AggressivePunch:       false,
+		SkipUnreachableRelays: false,
+		BindIP:                "127.0.0.1",
+		IdentityDir:           t.TempDir(),
+		PeerFingerprint:       hostFP,
+		PunchTimeout:          650 * time.Millisecond,
+		DialTimeout:           800 * time.Millisecond,
+		MaxTotalTimeout:       4500 * time.Millisecond,
+		LanDiscoveryPort:      -1,
+		STUNProbeAddrs:        []string{},
+	})
+	elapsed := time.Since(startAt)
+	if cErr == nil {
+		t.Fatalf("expected failure when all servers are -p2p-only and direct UDP is blackholed")
+	}
+	if !strings.Contains(cErr.Error(), ErrRelayDisabledByServer) {
+		t.Fatalf("expected error containing %q, got: %v", ErrRelayDisabledByServer, cErr)
+	}
+	if cnt := relayJoinToSrv2.Load(); cnt != 0 {
+		t.Fatalf("expected late -p2p-only srv2 to be skipped in dialOrder, got %d ModeRelay MsgJoin attempts", cnt)
+	}
+	// If 4.5s relay fallback had been dialed, elapsed would exceed 4.5s.
+	if elapsed >= 2800*time.Millisecond {
+		t.Fatalf("expected fast exit without dialing late -p2p-only relay, took %v", elapsed)
+	}
+}

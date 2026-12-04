@@ -3271,7 +3271,7 @@ function wireRemoteClientEvents() {
       serverAddr: "",
       serverPort: Number(document.getElementById("pairPortInput").value) || 34880,
       relayPoolIds: [],
-      timeoutMs: 18000,
+      timeoutMs: 20000,
     };
     if (pairRemoteMode === "qr") {
       req.qrUri = document.getElementById("pairQrInput").value.trim();

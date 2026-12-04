@@ -84,14 +84,16 @@ type jniFingerprintResponse struct {
 }
 
 type jniPairRequest struct {
-	IdentityDir string `json:"identityDir"`
-	DeviceName  string `json:"deviceName"`
-	DeviceType  string `json:"deviceType,omitempty"`
-	QRURI       string `json:"qrUri,omitempty"`
-	PinCode     string `json:"pinCode,omitempty"`
-	ServerHost  string `json:"serverHost,omitempty"`
-	ServerPort  int    `json:"serverPort,omitempty"`
-	TimeoutMs   int    `json:"timeoutMs,omitempty"`
+	IdentityDir  string                    `json:"identityDir"`
+	DeviceName   string                    `json:"deviceName"`
+	DeviceType   string                    `json:"deviceType,omitempty"`
+	QRURI        string                    `json:"qrUri,omitempty"`
+	PinCode      string                    `json:"pinCode,omitempty"`
+	ServerHost   string                    `json:"serverHost,omitempty"`
+	ServerPort   int                       `json:"serverPort,omitempty"`
+	RelayServers []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	ServerToken  string                    `json:"serverToken,omitempty"`
+	TimeoutMs    int                       `json:"timeoutMs,omitempty"`
 }
 
 type jniPairResponse struct {
@@ -189,27 +191,30 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return toJSONCString(env, jniPairResponse{Ok: false, Error: "配对参数解析失败: " + err.Error()})
 	}
+	port := req.ServerPort
+	if port <= 0 || port > 65535 {
+		port = 34880
+	}
 	srvAddr := ""
 	if req.ServerHost != "" {
-		port := req.ServerPort
-		if port <= 0 || port > 65535 {
-			port = 34880
-		}
 		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
 	}
+	normRelays := tunnel.NormalizeRelayServerEntries(req.RelayServers, port)
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
-		timeout = 10 * time.Second
+		timeout = 18 * time.Second
 	}
 
 	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
-		IdentityDir: req.IdentityDir,
-		DeviceName:  req.DeviceName,
-		DeviceType:  req.DeviceType,
-		QRURI:       req.QRURI,
-		PinCode:     req.PinCode,
-		ServerAddr:  srvAddr,
-		Timeout:     timeout,
+		IdentityDir:  req.IdentityDir,
+		DeviceName:   req.DeviceName,
+		DeviceType:   req.DeviceType,
+		QRURI:        req.QRURI,
+		PinCode:      req.PinCode,
+		ServerAddr:   srvAddr,
+		RelayServers: normRelays,
+		ServerToken:  req.ServerToken,
+		Timeout:      timeout,
 	})
 	if err != nil {
 		return toJSONCString(env, jniPairResponse{Ok: false, Error: err.Error()})

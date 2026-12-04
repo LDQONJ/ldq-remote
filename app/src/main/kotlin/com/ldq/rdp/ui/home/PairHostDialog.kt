@@ -166,18 +166,23 @@ fun PairHostDialog(
   fun submitPair(qrUri: String = "", pin: String = "") {
     if (isPairing) return
     errorText = null
-    statusHint = "正在协商加密身份并交换凭据..."
+    statusHint = "正在进行 P2P 打洞穿透并协商加密配对..."
     isPairing = true
     val cleanName = deviceName.trim().ifBlank { defaultAndroidDeviceName() }
     val detectedType = if (context.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "mobile"
     val port = serverPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 34880
-    val selectedAddrs = expandRelayPoolIds(relayPool, selectedPoolIds).map { it.addr }
+    val selectedRelays = expandRelayPoolIds(relayPool, selectedPoolIds)
     val overrideAddr = if (showServerOverride) serverHost.trim() else ""
-    val combinedServer = (selectedAddrs + overrideAddr)
-      .map { it.trim() }
-      .filter { it.isNotEmpty() }
-      .distinct()
-      .joinToString(",")
+    val combinedRelays = if (qrUri.isNotBlank()) {
+      emptyList()
+    } else {
+      TunnelClientManager.mergeRelayServerEntries(
+        existing = selectedRelays,
+        discovered = listOfNotNull(overrideAddr.takeIf { it.isNotEmpty() }),
+        defaultPort = port,
+      )
+    }
+    val combinedServer = if (qrUri.isNotBlank()) "" else combinedRelays.joinToString(",") { it.addr }
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         tunnelManager.pairHost(
@@ -185,8 +190,9 @@ fun PairHostDialog(
           deviceName = cleanName,
           qrUri = qrUri,
           pinCode = pin,
-          serverHost = if (qrUri.isNotBlank()) "" else combinedServer,
+          serverHost = combinedServer,
           serverPort = port,
+          relayServers = combinedRelays,
           timeoutMs = 20_000,
           deviceType = detectedType,
         )

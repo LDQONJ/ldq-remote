@@ -1101,6 +1101,25 @@ func newDualStackTransportWithNetHandle(bindIP string, wantV4, wantV6 bool, netH
 	return dt, nil
 }
 
+// newDualStackTransportFromV4Conn wraps a single already-bound UDPv4 socket (such as a
+// NAT-punched socket returned by aggressive punching) without replacing the caller's primary socket.
+func newDualStackTransportFromV4Conn(conn *net.UDPConn) *dualStackTransport {
+	if conn == nil {
+		return nil
+	}
+	boundV4 := ""
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsUnspecified() && !ua.IP.IsLoopback() {
+		boundV4 = normalizeIPString(ua.IP)
+	}
+	dt := &dualStackTransport{
+		conn4:   conn,
+		boundV4: boundV4,
+	}
+	dt.mux4 = newMediaMuxPacketConn(conn)
+	dt.tr4 = &quic.Transport{Conn: dt.mux4}
+	return dt
+}
+
 func newAndroidWifiCompanionTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransport, AndroidWifiHint) {
 	hint := getAndroidWifiHint()
 	if hint.NetworkHandle == 0 || strings.TrimSpace(bindIP) == "127.0.0.1" {

@@ -157,6 +157,8 @@ type HostService struct {
 	hostNatRefreshing   atomic.Bool
 	hostNatSent         map[string]time.Time
 	hostNatLastLog      string
+	pairPunchSecretsMu  sync.Mutex
+	pairPunchSecrets    map[string]string
 	ephemMu             sync.Mutex
 	ephemClosers        map[uint64]func()
 	ephemSeq            atomic.Uint64
@@ -717,6 +719,7 @@ func (h *HostService) StartPairing() (PairingStatusReply, error) {
 	if err != nil {
 		return reply, err
 	}
+	h.clearPairPunchSecrets()
 	log.Printf("[host] 🔗 已开启设备配对窗口 (host=%s, expires=%ds)",
 		h.hostName, reply.RemainingSec)
 	h.notifyPairServerSync()
@@ -1998,12 +2001,14 @@ func (h *HostService) Run(ctx context.Context) error {
 				return
 			}
 			if pkt.Type == MsgPunchCoord {
-				peerAllowed := h.trusted.IsAllowed(pkt.CertFP)
+				peerAllowed := !h.isStrictAllowlistActive() || h.trusted.IsAllowed(pkt.CertFP)
 				pairingOpen := h.pairing.HasActiveSession()
-				if h.isStrictAllowlistActive() && !peerAllowed && !pairingOpen {
+				if !peerAllowed && !pairingOpen {
 					return
 				}
-				if !VerifyPunchCoordPacket(&pkt, h.cfg.Token) {
+				coordSecret, _, coordOK := h.verifyPunchCoordForPeer(&pkt, pkt.CertFP)
+				if !coordOK {
+					h.recordAuthFailure(udpRemote, pkt.CertFP)
 					return
 				}
 				var fb *net.UDPAddr
@@ -2014,7 +2019,7 @@ func (h *HostService) Run(ctx context.Context) error {
 				}
 				if pkt.PunchPlan != nil {
 					planCopy := *pkt.PunchPlan
-					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb)
+					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSecret)
 				}
 				return
 			}
@@ -2083,8 +2088,23 @@ func (h *HostService) Run(ctx context.Context) error {
 					log.Printf("[host] 收到控制端信令加入: peer=%s fp=%s mode=%s cands=%d pair=%v",
 						pkt.PeerPublic, ShortFingerprint(pkt.PeerFP), pkt.Mode, len(pkt.Candidates), pkt.Type == MsgPairPeerInfo)
 				}
-				if !h.ignorePunch && pkt.Mode != ModeRelay && peerAllowed && pkt.Type != MsgPairPeerInfo {
-					go h.sendHostNATCoordReply(pkt.PeerFP, "")
+				if !h.ignorePunch && pkt.Mode != ModeRelay {
+					if peerAllowed {
+						go h.sendHostNATCoordReply(pkt.PeerFP, "", h.cfg.Token)
+					} else if pairingOpen {
+						if active, lanKeyHex, _, qr, _ := h.pairing.ActiveLanPairKeys(); active {
+							coordSecret := qr
+							if pkt.Type == MsgPairPeerInfo && lanKeyHex != "" {
+								coordSecret = lanKeyHex
+								h.setPairPunchSecret(pkt.PeerFP, lanKeyHex)
+							} else if prevSec := h.getPairPunchSecret(pkt.PeerFP); prevSec != "" {
+								coordSecret = prevSec
+							}
+							if coordSecret != "" {
+								go h.sendHostNATCoordReply(pkt.PeerFP, "", coordSecret)
+							}
+						}
+					}
 				}
 				if !h.ignorePunch && pkt.Mode != ModeRelay {
 					var punchTargets []*net.UDPAddr
@@ -2121,6 +2141,8 @@ func (h *HostService) Run(ctx context.Context) error {
 							punchSecret = qr
 							if pkt.Type == MsgPairPeerInfo && lanKeyHex != "" {
 								punchSecret = lanKeyHex
+							} else if prevSec := h.getPairPunchSecret(pkt.PeerFP); prevSec != "" {
+								punchSecret = prevSec
 							}
 							punchPurpose = "ldq-pair-punch"
 							sessionKey = punchSecret
@@ -2276,14 +2298,21 @@ func (h *HostService) Run(ctx context.Context) error {
 			if (!strictNow || peerTrusted) && pongPurpose == "ldq-punch" {
 				h.recordAuthSuccess(udpRemote, pkt.CertFP)
 			}
-			if !h.ignorePunch && pongPurpose == "ldq-punch" && (pkt.AggressivePunch || pkt.PunchPlan != nil) && pkt.PeerSig != "" {
-				if VerifyPunchCoordPacket(&pkt, h.cfg.Token) && pkt.PunchPlan != nil {
+			if !h.ignorePunch && (pkt.AggressivePunch || pkt.PunchPlan != nil) && pkt.PeerSig != "" && pkt.PunchPlan != nil {
+				coordSec := pongSecret
+				if pongPurpose == "ldq-punch" {
+					coordSec = h.cfg.Token
+				}
+				if coordSec != "" && VerifyPunchCoordPacket(&pkt, coordSec) {
+					if !peerTrusted {
+						h.setPairPunchSecret(pkt.CertFP, coordSec)
+					}
 					planCopy := *pkt.PunchPlan
 					var fb *net.UDPAddr
 					if !isRelayedProbe {
 						fb = udpRemote
 					}
-					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb)
+					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSec)
 				}
 			}
 			pong := ControlPacket{
@@ -2942,6 +2971,10 @@ func (h *HostService) isHostNatCacheFreshLocked() bool {
 }
 
 func (h *HostService) maybeRefreshStaleEasyHostNAT(clientFP, punchID string) {
+	h.maybeRefreshStaleEasyHostNATWithSecret(clientFP, punchID, "")
+}
+
+func (h *HostService) maybeRefreshStaleEasyHostNATWithSecret(clientFP, punchID, coordSecret string) {
 	if h == nil || h.isClosed() || h.isUpdating() || !h.hasServerTargets() {
 		return
 	}
@@ -2953,7 +2986,7 @@ func (h *HostService) maybeRefreshStaleEasyHostNAT(clientFP, punchID string) {
 	}
 	h.hostNatMu.Unlock()
 	if shouldRefresh {
-		go h.sendHostNATCoordReply(clientFP, punchID)
+		go h.sendHostNATCoordReply(clientFP, punchID, coordSecret)
 	}
 }
 
@@ -3089,9 +3122,107 @@ func (h *HostService) maybeRefreshHostNATAsync(force bool) {
 	}()
 }
 
-func (h *HostService) sendHostNATCoordReply(clientFP, punchID string) {
+func (h *HostService) clearPairPunchSecrets() {
+	if h == nil {
+		return
+	}
+	h.pairPunchSecretsMu.Lock()
+	h.pairPunchSecrets = nil
+	h.pairPunchSecretsMu.Unlock()
+}
+
+func (h *HostService) setPairPunchSecret(clientFP, secret string) {
+	if h == nil || secret == "" {
+		return
+	}
+	norm := NormalizeFingerprint(clientFP)
+	if norm == "" {
+		return
+	}
+	h.pairPunchSecretsMu.Lock()
+	if h.pairPunchSecrets == nil {
+		h.pairPunchSecrets = make(map[string]string)
+	}
+	if len(h.pairPunchSecrets) >= 32 {
+		for k := range h.pairPunchSecrets {
+			delete(h.pairPunchSecrets, k)
+			break
+		}
+	}
+	h.pairPunchSecrets[norm] = secret
+	h.pairPunchSecretsMu.Unlock()
+}
+
+func (h *HostService) getPairPunchSecret(clientFP string) string {
+	if h == nil {
+		return ""
+	}
+	norm := NormalizeFingerprint(clientFP)
+	h.pairPunchSecretsMu.Lock()
+	sec := h.pairPunchSecrets[norm]
+	h.pairPunchSecretsMu.Unlock()
+	return sec
+}
+
+func (h *HostService) verifyPunchCoordForPeer(pkt *ControlPacket, clientFP string) (coordSecret string, peerAllowed bool, ok bool) {
+	if h == nil || pkt == nil {
+		return "", false, false
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	trusted := !h.isStrictAllowlistActive() || h.trusted.IsAllowed(normFP)
+	if trusted && VerifyPunchCoordPacket(pkt, h.cfg.Token) {
+		return h.cfg.Token, true, true
+	}
+	if active, lanKeyHex, altLanKeyHex, qr, _ := h.pairing.ActiveLanPairKeys(); active {
+		for _, cand := range []string{qr, lanKeyHex, altLanKeyHex} {
+			if cand != "" && VerifyPunchCoordPacket(pkt, cand) {
+				h.setPairPunchSecret(normFP, cand)
+				return cand, false, true
+			}
+		}
+	}
+	return "", trusted, false
+}
+
+func (h *HostService) resolveAggressivePunchAuth(clientFP, explicitSecret string) (purpose, secret string, isPairing bool, ok bool) {
+	if h == nil {
+		return "", "", false, false
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	if !h.isStrictAllowlistActive() || h.trusted.IsAllowed(normFP) {
+		return "ldq-punch", h.cfg.Token, false, h.cfg.Token != ""
+	}
+	if active, lanKeyHex, altLanKeyHex, qr, _ := h.pairing.ActiveLanPairKeys(); active {
+		sec := explicitSecret
+		if sec == "" {
+			sec = h.getPairPunchSecret(normFP)
+		}
+		if sec != "" && (sec == qr || sec == lanKeyHex || sec == altLanKeyHex) {
+			return "ldq-pair-punch", sec, true, true
+		}
+		if qr != "" {
+			return "ldq-pair-punch", qr, true, true
+		}
+		if lanKeyHex != "" {
+			return "ldq-pair-punch", lanKeyHex, true, true
+		}
+	}
+	return "", "", false, false
+}
+
+func (h *HostService) sendHostNATCoordReply(clientFP, punchID, coordSecret string) {
 	if h == nil || h.isClosed() || !h.hasServerTargets() {
 		return
+	}
+	_, signSec, isPairing, ok := h.resolveAggressivePunchAuth(clientFP, coordSecret)
+	if !ok || signSec == "" {
+		return
+	}
+	pairKey := ""
+	if isPairing {
+		if active, lk, _, _, _, _ := h.pairing.ActiveCredentials(); active {
+			pairKey = lk
+		}
 	}
 	normFP := NormalizeFingerprint(clientFP)
 	pid := sanitizePunchID(punchID)
@@ -3148,6 +3279,7 @@ func (h *HostService) sendHostNATCoordReply(clientFP, punchID string) {
 		Mode:            ModeP2P,
 		CertFP:          h.identity.Fingerprint,
 		PeerFP:          NormalizeFingerprint(clientFP),
+		PairKey:         pairKey,
 		AggressivePunch: true,
 		PunchID:         pid,
 		PunchPlan: &AggressivePunchPlan{
@@ -3159,7 +3291,7 @@ func (h *HostService) sendHostNATCoordReply(clientFP, punchID string) {
 			StepDir:   nat.StepDir,
 		},
 	}
-	SignPunchCoordPacket(&basePkt, h.cfg.Token)
+	SignPunchCoordPacket(&basePkt, signSec)
 	for _, sa := range targets {
 		if sa == nil {
 			continue
@@ -3208,11 +3340,17 @@ func (h *HostService) handlePunchCoordStream(conn *quic.Conn, stream *quic.Strea
 		}
 	}
 	planCopy := req.Plan
-	go h.handleAggressivePunchPlan(&planCopy, clientFP, fb)
+	go h.handleAggressivePunchPlan(&planCopy, clientFP, fb, h.cfg.Token)
 }
 
-func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, peerFP, punchID string) {
-	if h == nil || len(targets) == 0 || h.ignorePunch || h.isUpdating() || h.isClosed() {
+func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, peerFP, punchID, purpose, secret string) {
+	if purpose == "" {
+		purpose = "ldq-punch"
+	}
+	if secret == "" {
+		secret = h.cfg.Token
+	}
+	if h == nil || len(targets) == 0 || secret == "" || h.ignorePunch || h.isUpdating() || h.isClosed() {
 		return
 	}
 	normPeer := NormalizeFingerprint(peerFP)
@@ -3273,7 +3411,7 @@ func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, pee
 				AggressivePunch: true,
 				PunchID:         pid,
 			}
-			SignControlPacket(&ping, "ldq-punch", h.cfg.Token)
+			SignControlPacket(&ping, purpose, secret)
 			_ = dsCur.writeControl(ping, dst)
 		}
 	}
@@ -3300,7 +3438,7 @@ func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, pee
 	}()
 }
 
-func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clientFP string, fallbackRemote *net.UDPAddr) {
+func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clientFP string, fallbackRemote *net.UDPAddr, coordSecret string) {
 	if h == nil || plan == nil || h.ignorePunch || h.isUpdating() || h.isClosed() {
 		return
 	}
@@ -3308,7 +3446,8 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		return
 	}
 	normFP := NormalizeFingerprint(clientFP)
-	if h.isStrictAllowlistActive() && !h.trusted.IsAllowed(normFP) && !h.pairing.HasActiveSession() {
+	purpose, punchSecret, isPairing, ok := h.resolveAggressivePunchAuth(normFP, coordSecret)
+	if !ok {
 		return
 	}
 
@@ -3336,7 +3475,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	h.aggPunchMu.Unlock()
 
 	if plan.Action == "burst" {
-		go h.sendHostNATCoordReply(normFP, pid)
+		go h.sendHostNATCoordReply(normFP, pid, punchSecret)
 	}
 
 	targetIP := validateAggressiveTargetIP(plan.PublicIP, fallbackRemote, h.allowsLoopbackAggressiveTarget(fallbackRemote))
@@ -3346,14 +3485,14 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 
 	if plan.Action == "reverse_easy" {
 		if plan.BasePort >= 1 && plan.BasePort <= 65535 {
-			h.launchHostPunchBurstAggressive([]*net.UDPAddr{{IP: targetIP, Port: plan.BasePort}}, normFP, pid)
+			h.launchHostPunchBurstAggressive([]*net.UDPAddr{{IP: targetIP, Port: plan.BasePort}}, normFP, pid, purpose, punchSecret)
 		}
 		return
 	}
 
 	if plan.Action == "host_pool" {
-		h.maybeRefreshStaleEasyHostNAT(normFP, pid)
-		h.handleHostPoolPunchPlan(plan, normFP, pid, targetIP)
+		h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
+		h.handleHostPoolPunchPlan(plan, normFP, pid, targetIP, purpose, punchSecret, isPairing)
 		return
 	}
 
@@ -3370,7 +3509,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 				}
 			}
 		}
-		h.launchHostPunchBurstAggressive(targets, normFP, pid)
+		h.launchHostPunchBurstAggressive(targets, normFP, pid, purpose, punchSecret)
 		return
 	}
 
@@ -3399,12 +3538,19 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	}
 	deadline := time.Now().Add(time.Duration(maxDurMs) * time.Millisecond)
 
-	log.Printf("[host] 🔥 响应控制端强力 P2P 打洞协同: act=%s nat=%s target=%s ports=%d round=%d pid=%s",
-		plan.Action, plan.ClientNat, targetIP.String(), len(ports), plan.Round, pid)
+	log.Printf("[host] 🔥 响应控制端强力 P2P 打洞协同: act=%s nat=%s target=%s ports=%d round=%d pairing=%v pid=%s",
+		plan.Action, plan.ClientNat, targetIP.String(), len(ports), plan.Round, isPairing, pid)
 
 	seq := 200
-	for pass := 0; pass < 2; pass++ {
+	passes := 2
+	if plan.Action == "easy_sym" {
+		passes = 3
+	}
+	for pass := 0; pass < passes; pass++ {
 		if slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch {
+			return
+		}
+		if isPairing && !h.pairing.HasActiveSession() {
 			return
 		}
 		for idx, port := range ports {
@@ -3427,7 +3573,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 				AggressivePunch: true,
 				PunchID:         pid,
 			}
-			SignControlPacket(&ping, "ldq-punch", h.cfg.Token)
+			SignControlPacket(&ping, purpose, punchSecret)
 			_ = dsCur.writeControl(ping, dst)
 
 			if plan.Action == "easy_sym" {
@@ -3438,8 +3584,8 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 				return
 			}
 		}
-		if pass == 0 {
-			if !sleepWithContext(slotCtx, 60*time.Millisecond) {
+		if pass+1 < passes {
+			if !sleepWithContext(slotCtx, 90*time.Millisecond) {
 				return
 			}
 		}
@@ -3531,11 +3677,14 @@ func (h *HostService) acquireAggressivePunchSlot(parentCtx context.Context, norm
 
 const hostMaxEphemSockets = 6
 
-func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP, pid string, targetIP net.IP) {
+func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP, pid string, targetIP net.IP, purpose, punchSecret string, isPairing bool) {
 	if plan.BasePort < 1 || plan.BasePort > 65535 {
 		return
 	}
 	if h.ephemCount.Load() >= hostMaxEphemSockets {
+		return
+	}
+	if isPairing && !h.pairing.HasActiveSession() {
 		return
 	}
 	h.dsMu.RLock()
@@ -3562,10 +3711,10 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 		maxDurMs -= 150
 	}
 	target := &net.UDPAddr{IP: targetIP, Port: plan.BasePort}
-	log.Printf("[host] 🔥 响应控制端主机侧对称打洞池协同: pool=%d target=%s round=%d pid=%s",
-		poolSize, target.String(), plan.Round, pid)
+	log.Printf("[host] 🔥 响应控制端主机侧对称打洞池协同: pool=%d target=%s round=%d pairing=%v pid=%s",
+		poolSize, target.String(), plan.Round, isPairing, pid)
 
-	win, err := runHostPunchPool(
+	win, err := runHostPunchPoolWithPurpose(
 		slotCtx,
 		h.cfg.BindIP,
 		poolSize,
@@ -3573,17 +3722,24 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		normFP,
-		h.cfg.Token,
+		purpose,
+		punchSecret,
 		pid,
 		target,
 	)
 	if err != nil || win == nil || win.conn == nil {
 		return
 	}
-	go h.serveEphemeralPunchedSocket(win.conn, normFP, pid, win.remote, win.seq, win.sentNs)
+	go h.serveEphemeralPunchedSocket(win.conn, normFP, pid, purpose, punchSecret, win.remote, win.seq, win.sentNs)
 }
 
-func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClientFP, punchID string, clientAddr *net.UDPAddr, hitSeq int, hitSentNs int64) {
+func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClientFP, punchID, purpose, punchSecret string, clientAddr *net.UDPAddr, hitSeq int, hitSentNs int64) {
+	if purpose == "" {
+		purpose = "ldq-punch"
+	}
+	if punchSecret == "" {
+		punchSecret = h.cfg.Token
+	}
 	if winConn == nil || clientAddr == nil {
 		if winConn != nil {
 			_ = winConn.Close()
@@ -3659,7 +3815,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 		if normClientFP != "" && NormalizeFingerprint(pkt.CertFP) != normClientFP {
 			return
 		}
-		if !VerifyControlHMAC(&pkt, "ldq-punch", h.cfg.Token) {
+		if !VerifyControlHMAC(&pkt, purpose, punchSecret) {
 			return
 		}
 		scope := "ephem:" + ipKeyFromAddr(udpRemote)
@@ -3681,7 +3837,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			AggressivePunch: true,
 			PunchID:         punchID,
 		}
-		SignControlPacket(&pong, "ldq-punch", h.cfg.Token)
+		SignControlPacket(&pong, purpose, punchSecret)
 		if rawPong, eErr := encodeControlPacket(pong); eErr == nil {
 			_, _ = tr.WriteTo(rawPong, udpRemote)
 		}
@@ -3701,7 +3857,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			AggressivePunch: true,
 			PunchID:         punchID,
 		}
-		SignControlPacket(&pong, "ldq-punch", h.cfg.Token)
+		SignControlPacket(&pong, purpose, punchSecret)
 		if rawPong, eErr := encodeControlPacket(pong); eErr == nil {
 			_, _ = tr.WriteTo(rawPong, clientAddr)
 		}

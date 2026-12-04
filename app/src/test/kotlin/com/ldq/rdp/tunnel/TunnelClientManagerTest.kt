@@ -1124,4 +1124,52 @@ class TunnelClientManagerTest {
     assertEquals(88L, bridgedHandle)
     assertTrue(bridgedEnabled)
   }
+
+  @Test
+  fun pairHostRequestPreservesRelayServerTokensAndServerToken() {
+    val pairJson = TunnelClientManager.buildPairRequestJson(
+      identityDir = "/tmp/id",
+      deviceName = "S22U",
+      pinCode = "AB12CD34",
+      serverHost = "p2p-1.ldqio.com",
+      serverPort = 34880,
+      relayServers = listOf(
+        RelayServerEntry(addr = "p2p-1.ldqio.com:34880", token = "uusflzdjd"),
+        RelayServerEntry(addr = "p2p-2.ldqio.com:34880", token = "custom-tok"),
+      ),
+      serverToken = "fallback-tok",
+    )
+    assertTrue(pairJson.contains("\"pinCode\":\"AB12CD34\""))
+    assertTrue(pairJson.contains("\"relayServers\":["))
+    assertTrue(pairJson.contains("\"addr\":\"p2p-1.ldqio.com:34880\",\"token\":\"uusflzdjd\""))
+    assertTrue(pairJson.contains("\"addr\":\"p2p-2.ldqio.com:34880\",\"token\":\"custom-tok\""))
+    assertTrue(pairJson.contains("\"serverToken\":\"fallback-tok\""))
+    assertTrue(pairJson.contains("\"timeoutMs\":20000"))
+
+    var capturedPairJson = ""
+    val fakePairBridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = "{}"
+      override fun startJson(configJson: String): String = "{}"
+      override fun pairHostJson(requestJson: String): String {
+        capturedPairJson = requestJson
+        return """{"ok":false,"error":"已连接信令服务器，但未找到匹配该配对码的电脑"}"""
+      }
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun stop(handle: Long) = Unit
+    }
+    val mgr = TunnelClientManager(bridge = fakePairBridge, wifiHintJsonProvider = { "{}" })
+    val res = mgr.pairHost(
+      identityDir = "/tmp/id",
+      deviceName = "S22U",
+      pinCode = "AB12CD34",
+      relayServers = listOf(RelayServerEntry(addr = "p2p-1.ldqio.com:34880", token = "uusflzdjd")),
+      serverToken = "fallback-tok",
+    )
+    assertTrue(res.isFailure)
+    assertTrue(capturedPairJson.contains("\"token\":\"uusflzdjd\""))
+    assertTrue(capturedPairJson.contains("\"serverToken\":\"fallback-tok\""))
+    assertEquals("已连接信令服务器，但未找到匹配该配对码的电脑", res.exceptionOrNull()?.message)
+  }
 }

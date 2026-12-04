@@ -1056,6 +1056,7 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 	if srvPort <= 0 || srvPort > 65535 {
 		srvPort = 34880
 	}
+	var pairRelays []tunnel.RelayServerEntry
 	srvAddr := ""
 	if qr == "" && len(req.RelayPoolIDs) > 0 {
 		poolPath := a.relayPoolFilePath()
@@ -1063,7 +1064,8 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 		st, _, poolErr := loadRelayPoolStateFromPath(poolPath)
 		if poolErr == nil {
 			relays, validIDs := expandPoolIDsToRelayServers(st.Entries, req.RelayPoolIDs)
-			srvAddr = tunnel.RelayServerAddrsString(relays, srvPort)
+			pairRelays = tunnel.NormalizeRelayServerEntries(relays, srvPort)
+			srvAddr = tunnel.RelayServerAddrsString(pairRelays, srvPort)
 			if !stringSlicesEqual(st.DefaultPairIDs, validIDs) {
 				st.DefaultPairIDs = validIDs
 				st.BootstrappedFromV1 = true
@@ -1079,6 +1081,9 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 		} else if mergedOverride != "" {
 			srvAddr = tunnel.MergeServerAddrStrings(srvAddr, strings.Split(mergedOverride, ","), srvPort)
 		}
+		if qr == "" && mergedOverride != "" {
+			pairRelays = tunnel.MergeDiscoveredRelayEntries(pairRelays, strings.Split(mergedOverride, ","), "", srvPort)
+		}
 	}
 
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
@@ -1088,13 +1093,14 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 
 	stateDir := a.resolveClientStateDir()
 	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
-		IdentityDir: stateDir,
-		DeviceName:  deviceName,
-		DeviceType:  "pc",
-		QRURI:       qr,
-		PinCode:     pin,
-		ServerAddr:  srvAddr,
-		Timeout:     timeout,
+		IdentityDir:  stateDir,
+		DeviceName:   deviceName,
+		DeviceType:   "pc",
+		QRURI:        qr,
+		PinCode:      pin,
+		ServerAddr:   srvAddr,
+		RelayServers: pairRelays,
+		Timeout:      timeout,
 	})
 	if err != nil {
 		return PairRemoteHostResponse{}, err
