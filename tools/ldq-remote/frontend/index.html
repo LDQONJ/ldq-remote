@@ -1168,6 +1168,26 @@
     </div>
   </div>
 
+  <!-- Stop Service Confirmation Modal -->
+  <div id="stopServiceConfirmModal" class="modal-backdrop hidden">
+    <div class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="stopServiceConfirmTitle" style="max-width:420px;">
+      <div class="modal-header">
+        <div>
+          <div id="stopServiceConfirmTitle" class="card-title">确认停止后台服务</div>
+        </div>
+      </div>
+      <div class="modal-scroll" style="padding-top:4px;">
+        <p id="stopServiceConfirmDesc" class="subtitle" style="line-height:1.6; color: var(--text-primary);"></p>
+      </div>
+      <div class="settings-footer" style="padding-top:12px; justify-content:flex-end;">
+        <div class="btn-row">
+          <button id="stopServiceCancelBtn" type="button" class="btn btn-outline">取消</button>
+          <button id="stopServiceProceedBtn" type="button" class="btn btn-danger-outline">确认停止</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="markdown.js"></script>
   <script src="app.js"></script>

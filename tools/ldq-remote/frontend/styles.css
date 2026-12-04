@@ -2741,7 +2741,8 @@ select.file-toolbar-select:focus {
   z-index: 1020;
 }
 
-#takeoverConfirmModal {
+#takeoverConfirmModal,
+#stopServiceConfirmModal {
   z-index: 1030;
 }
 

@@ -24,6 +24,8 @@ let ddDetailProbeInFlight = false;
 let ddDetailProbeSeq = 0;
 let kickingSessionId = "";
 let pendingTakeoverConfirmFn = null;
+let pendingStopServiceConfirmFn = null;
+let stopServiceInFlight = false;
 let remoteDetailsExpanded = false;
 let currentRelayPool = [];
 let selectedHostRelayIds = [];
@@ -1399,10 +1401,12 @@ function wireEvents() {
     }
   };
 
-  document.getElementById("svcStopBtn").onclick = async (e) => {
-    const btn = e.currentTarget;
+  async function executeStopService() {
+    const btn = document.getElementById("svcStopBtn");
+    if (!btn || stopServiceInFlight) return;
+    stopServiceInFlight = true;
+    btn.disabled = true;
     try {
-      btn.disabled = true;
       const snap = await appApi().ControlService("stop");
       currentSnapshot = snap;
       renderStatusOverview(snap);
@@ -1410,9 +1414,28 @@ function wireEvents() {
     } catch (err) {
       showToast(`停止失败：${err?.message || err}`, true);
     } finally {
+      stopServiceInFlight = false;
       btn.disabled = false;
     }
+  }
+
+  document.getElementById("svcStopBtn").onclick = (e) => {
+    const btn = e.currentTarget;
+    if (!btn || btn.disabled || stopServiceInFlight) return;
+    openStopServiceConfirmModal(executeStopService);
   };
+
+  document.getElementById("stopServiceCancelBtn")?.addEventListener("click", closeStopServiceConfirmModal);
+  document.getElementById("stopServiceProceedBtn")?.addEventListener("click", () => {
+    const fn = pendingStopServiceConfirmFn;
+    closeStopServiceConfirmModal();
+    if (fn) void fn();
+  });
+  document.getElementById("stopServiceConfirmModal")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) {
+      closeStopServiceConfirmModal();
+    }
+  });
 
   async function copyPlainText(text, successMsg) {
     if (!text) return;
@@ -1962,6 +1985,30 @@ function openTakeoverConfirmModal(externalControllers, onConfirm) {
 function closeTakeoverConfirmModal() {
   pendingTakeoverConfirmFn = null;
   document.getElementById("takeoverConfirmModal")?.classList.add("hidden");
+}
+
+function formatStopServiceConfirmMessage() {
+  if (isHostRemoteControlled()) {
+    return "当前主机正在被远程控制。停止后台服务会立即中断远程桌面与文件传输，且远程端将无法重新连接，必须在主机端手动再次启动服务。是否确认停止？";
+  }
+  return "停止后台服务后，本机将不再响应其他设备的远程桌面连接与文件传输请求，直到再次手动启动服务。是否确认停止？";
+}
+
+function openStopServiceConfirmModal(onConfirm) {
+  const modal = document.getElementById("stopServiceConfirmModal");
+  const desc = document.getElementById("stopServiceConfirmDesc");
+  if (!modal || !desc) {
+    return;
+  }
+  desc.textContent = formatStopServiceConfirmMessage();
+  pendingStopServiceConfirmFn = onConfirm;
+  modal.classList.remove("hidden");
+  document.getElementById("stopServiceCancelBtn")?.focus({ preventScroll: true });
+}
+
+function closeStopServiceConfirmModal() {
+  pendingStopServiceConfirmFn = null;
+  document.getElementById("stopServiceConfirmModal")?.classList.add("hidden");
 }
 
 function stopControlledElapsedTimer() {
@@ -3629,6 +3676,10 @@ function wireRemoteClientEvents() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (!document.getElementById("stopServiceConfirmModal")?.classList.contains("hidden")) {
+        closeStopServiceConfirmModal();
+        return;
+      }
       if (!document.getElementById("takeoverConfirmModal")?.classList.contains("hidden")) {
         closeTakeoverConfirmModal();
         return;
