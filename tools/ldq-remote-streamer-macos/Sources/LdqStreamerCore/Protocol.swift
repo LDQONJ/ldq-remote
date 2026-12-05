@@ -257,6 +257,20 @@ public enum StreamProtocol {
         return payload
     }
 
+    public static func encodeCaretPos(
+        valid: Bool,
+        x: UInt16,
+        y: UInt16,
+        height: UInt16
+    ) -> Data {
+        var payload = Data(capacity: 7)
+        payload.append(valid ? 1 : 0)
+        writeUInt16BE(valid ? x : 0, into: &payload)
+        writeUInt16BE(valid ? y : 0, into: &payload)
+        writeUInt16BE(valid ? height : 0, into: &payload)
+        return payload
+    }
+
     public static func parseTouchFrame(_ payload: Data) -> [TouchContactEvent]? {
         guard !payload.isEmpty else { return nil }
         let start = payload.startIndex

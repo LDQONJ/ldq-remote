@@ -313,6 +313,7 @@ func EnsureDarwinAquaAgentPlistSynced() {
 	if runtime.GOOS != "darwin" {
 		return
 	}
+	EnsureDarwinInstalledServiceSyncedOnStartup()
 	if _, err := os.Stat("/Library/LaunchDaemons/" + tunnel.LaunchdAgentLabel + ".plist"); err != nil {
 		return
 	}
@@ -353,8 +354,7 @@ func EnsureDarwinAquaAgentPlistSynced() {
 	_ = tunnel.EnableLaunchdAgent(tunnel.LaunchdSessionAgentLabel)
 	uidDomain := fmt.Sprintf("gui/%d", os.Getuid())
 	target := uidDomain + "/" + tunnel.LaunchdSessionAgentLabel
-	_ = exec.Command("/bin/launchctl", "bootout", target).Run()
-	_ = exec.Command("/bin/launchctl", "bootstrap", uidDomain, plistPath).Run()
+	_, _ = tunnel.RebootstrapLaunchdJob(uidDomain, tunnel.LaunchdSessionAgentLabel, plistPath)
 	_ = exec.Command("/bin/launchctl", "kickstart", "-k", target).Run()
 }
 

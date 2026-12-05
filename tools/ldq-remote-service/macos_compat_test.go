@@ -3,6 +3,8 @@ package tunnel
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -497,5 +499,49 @@ func TestLaunchdPlistAssociatedBundlesAndNoLogPath(t *testing.T) {
 	}
 	if !reflect.DeepEqual(meta.LimitLoadToSessionTypes, []string{"LoginWindow"}) {
 		t.Fatalf("LimitLoadToSessionTypes = %#v, want [LoginWindow]", meta.LimitLoadToSessionTypes)
+	}
+}
+
+func TestResolveDarwinInstallAppDir(t *testing.T) {
+	root := t.TempDir()
+	newMacOSDir := filepath.Join(root, "Applications", "LDQ远程.app", "Contents", "MacOS")
+	oldMacOSDir := filepath.Join(root, "Downloads", "LDQ远程.app", "Contents", "MacOS")
+	sysBinDir := filepath.Join(root, "Library", "Application Support", "ldq-remote", "bin")
+	if err := os.MkdirAll(newMacOSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(oldMacOSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sysBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDummy := func(path string) {
+		if err := os.WriteFile(path, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDummy(filepath.Join(newMacOSDir, "ldq-remote"))
+	newSvcExe := filepath.Join(newMacOSDir, "ldq-remote-service")
+	writeDummy(newSvcExe)
+	writeDummy(filepath.Join(oldMacOSDir, "ldq-remote"))
+	sysSvcExe := filepath.Join(sysBinDir, "ldq-remote-service")
+	writeDummy(sysSvcExe)
+
+	// 1. Invoked from the relocated/upgraded .app bundle -> overrides stale old Downloads path.
+	if got := resolveDarwinInstallAppDir(oldMacOSDir, newSvcExe, oldMacOSDir); got != newMacOSDir {
+		t.Fatalf("resolveDarwinInstallAppDir(bundle selfExe) = %q, want %q", got, newMacOSDir)
+	}
+
+	// 2. Invoked from system /Library bin dir -> keeps valid explicit .app directory.
+	if got := resolveDarwinInstallAppDir(oldMacOSDir, sysSvcExe, ""); got != oldMacOSDir {
+		t.Fatalf("resolveDarwinInstallAppDir(system selfExe, valid explicit) = %q, want %q", got, oldMacOSDir)
+	}
+
+	// 3. Deleted explicit directory -> falls back to discoveredDir.
+	deletedDir := filepath.Join(root, "Deleted", "LDQ远程.app", "Contents", "MacOS")
+	if got := resolveDarwinInstallAppDir(deletedDir, sysSvcExe, newMacOSDir); got != newMacOSDir {
+		t.Fatalf("resolveDarwinInstallAppDir(deleted explicit) = %q, want %q", got, newMacOSDir)
 	}
 }

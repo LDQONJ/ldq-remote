@@ -440,4 +440,125 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(MacKeymap.asciiCharToMacKeyStroke("\n"), MacAnsiKeyStroke(keyCode: 0x24, needShift: false))
         XCTAssertNil(MacKeymap.asciiCharToMacKeyStroke("中"))
     }
+
+    func testCaretPacketAndCoordinateMapping() {
+        let validPkt = StreamProtocol.encodeCaretPos(valid: true, x: 960, y: 540, height: 28)
+        XCTAssertEqual(validPkt.count, 7)
+        XCTAssertEqual(validPkt[0], 1)
+        XCTAssertEqual(readUInt16BE(validPkt, offset: 1), 960)
+        XCTAssertEqual(readUInt16BE(validPkt, offset: 3), 540)
+        XCTAssertEqual(readUInt16BE(validPkt, offset: 5), 28)
+
+        let invalidPkt = StreamProtocol.encodeCaretPos(valid: false, x: 100, y: 200, height: 20)
+        XCTAssertEqual(invalidPkt, Data([0, 0, 0, 0, 0, 0, 0]))
+
+        // Retina secondary display offset (origin = 1920, 0; size = 1920x1080 pts -> stream = 2560x1440 px).
+        let display = CaretRect(x: 1920, y: 0, width: 1920, height: 1080)
+        let caretRect = CaretRect(x: 2880, y: 500, width: 1, height: 18)
+        XCTAssertTrue(CaretMath.isPlausibleCaretRect(
+            caretRect,
+            focusedBox: CaretRect(x: 2500, y: 495, width: 500, height: 28),
+            displayBounds: display,
+            streamW: 2560,
+            streamH: 1440
+        ))
+        let sample = CaretMath.mapDisplayRectToCaretSample(
+            caretRect,
+            displayBounds: display,
+            streamW: 2560,
+            streamH: 1440,
+            source: "ax-caret"
+        )
+        XCTAssertNotNil(sample)
+        XCTAssertTrue(sample?.valid == true)
+        XCTAssertEqual(sample?.x, 1281) // midX=2880.5 -> ((960.5)/1920)*2560 = 1280.66 -> 1281
+        XCTAssertEqual(sample?.y, 691)  // bottom=518 -> (518/1080)*1440 = 690.66 -> 691
+        XCTAssertEqual(sample?.height, 24) // (18/1080)*1440 = 24
+
+        // Off-display caret on another monitor must be rejected.
+        let offDisplay = CaretRect(x: 400, y: 300, width: 1, height: 18)
+        XCTAssertFalse(CaretMath.isPlausibleCaretRect(
+            offDisplay,
+            focusedBox: nil,
+            displayBounds: display,
+            streamW: 2560,
+            streamH: 1440
+        ))
+
+        // Compact secure text field fallback & bottom composer anchor fallback.
+        let passwordBox = CaretRect(x: 2400, y: 600, width: 260, height: 26)
+        let compact = CaretMath.tryMapFocusedInputBox(
+            passwordBox,
+            isInputRoleOrEditable: true,
+            displayBounds: display,
+            streamW: 1920,
+            streamH: 1080
+        )
+        XCTAssertNotNil(compact)
+        XCTAssertEqual(compact?.source, "ax-edit-compact")
+        XCTAssertEqual(compact?.y, 626)
+
+        let composerBox = CaretRect(x: 2200, y: 520, width: 700, height: 320)
+        let composer = CaretMath.tryMapFocusedInputBox(
+            composerBox,
+            isInputRoleOrEditable: true,
+            displayBounds: display,
+            streamW: 1920,
+            streamH: 1080
+        )
+        XCTAssertNotNil(composer)
+        XCTAssertEqual(composer?.source, "ax-composer")
+        XCTAssertEqual(composer?.y, 664) // 520 + floor/round(320*0.45)=144 => 664
+
+        // Non-editable giant container rejected.
+        XCTAssertNil(CaretMath.tryMapFocusedInputBox(
+            CaretRect(x: 1920, y: 0, width: 1920, height: 1080),
+            isInputRoleOrEditable: false,
+            displayBounds: display,
+            streamW: 1920,
+            streamH: 1080
+        ))
+
+        let a = CaretFocusSample(valid: true, x: 500, y: 400, height: 24)
+        let b = CaretFocusSample(valid: true, x: 503, y: 402, height: 24)
+        let c = CaretFocusSample(valid: true, x: 506, y: 402, height: 24)
+        XCTAssertFalse(a.isMeaningfullyDifferent(from: b, tolerancePx: 4))
+        XCTAssertTrue(a.isMeaningfullyDifferent(from: c, tolerancePx: 4))
+    }
+
+    func testAudioMuteBackupCodecAndPolicy() throws {
+        XCTAssertFalse(AudioMutePolicy.shouldManageDevice(hasOutputStreams: false, transportType: 0x626c746e))
+        XCTAssertFalse(AudioMutePolicy.shouldManageDevice(hasOutputStreams: true, transportType: AudioMutePolicy.virtualTransportType))
+        XCTAssertTrue(AudioMutePolicy.shouldManageDevice(hasOutputStreams: true, transportType: 0x626c746e))
+
+        let first = AudioMuteBackupEntry(
+            deviceUID: "BuiltInSpeakerDevice",
+            deviceID: 81,
+            kind: .mute,
+            elements: [AudioMuteElementBackup(element: 0, muteValue: 0, volumeValue: nil)]
+        )
+        let duplicateWithDifferentVal = AudioMuteBackupEntry(
+            deviceUID: "BuiltInSpeakerDevice",
+            deviceID: 81,
+            kind: .mute,
+            elements: [AudioMuteElementBackup(element: 0, muteValue: 1, volumeValue: nil)]
+        )
+        let usbHeadset = AudioMuteBackupEntry(
+            deviceUID: "USB-DAC-01",
+            deviceID: 95,
+            kind: .volumeScalar,
+            elements: [AudioMuteElementBackup(element: 1, muteValue: nil, volumeValue: 0.65)]
+        )
+
+        var merged = AudioMutePolicy.mergeBackupEntries(existing: [], adding: first)
+        merged = AudioMutePolicy.mergeBackupEntries(existing: merged, adding: duplicateWithDifferentVal)
+        merged = AudioMutePolicy.mergeBackupEntries(existing: merged, adding: usbHeadset)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].elements[0].muteValue, 0)
+
+        let record = AudioMuteBackupRecord(pid: 4242, createdUnixMs: 1_700_000_000_000, entries: merged)
+        let data = try record.encodePrettyJSON()
+        let decoded = try AudioMuteBackupRecord.decodeJSON(data)
+        XCTAssertEqual(decoded, record)
+    }
 }

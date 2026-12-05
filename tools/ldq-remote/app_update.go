@@ -755,6 +755,7 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 		}
 		exePath, _ := os.Executable()
 		appDir := filepath.Dir(exePath)
+		updateRelaunchMinimized.Store(!a.windowVisible.Load())
 		applyFn := a.updateExecPortable
 		if applyFn == nil {
 			applyFn = launchPortableSelfUpdater
@@ -772,6 +773,7 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 		return a.GetAppUpdateStatus(), nil
 	}
 
+	updateRelaunchMinimized.Store(!a.windowVisible.Load())
 	execFn := a.updateExecInstaller
 	if execFn == nil {
 		execFn = launchSilentSetupInstaller
@@ -929,6 +931,31 @@ func extractPortableZip(zipPath, destDir string) error {
 		}
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 			return err
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			rc, err := f.Open()
+			if err != nil {
+				return err
+			}
+			linkBytes, readErr := io.ReadAll(io.LimitReader(rc, 4096))
+			_ = rc.Close()
+			if readErr != nil {
+				return readErr
+			}
+			linkRaw := string(linkBytes)
+			linkTarget := strings.ReplaceAll(linkRaw, "/", string(os.PathSeparator))
+			if strings.TrimSpace(linkRaw) == "" || filepath.IsAbs(linkTarget) {
+				return fmt.Errorf("非法压缩包符号链接: %s -> %s", f.Name, linkRaw)
+			}
+			resolvedTarget := filepath.Clean(filepath.Join(filepath.Dir(targetPath), linkTarget))
+			if !strings.HasPrefix(resolvedTarget, prefix) && resolvedTarget != absDest {
+				return fmt.Errorf("压缩包符号链接越界: %s -> %s", f.Name, linkRaw)
+			}
+			_ = os.Remove(targetPath)
+			if err := os.Symlink(linkRaw, targetPath); err != nil {
+				return err
+			}
+			continue
 		}
 		rc, err := f.Open()
 		if err != nil {

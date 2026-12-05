@@ -357,3 +357,160 @@ func TestSelectManifestTargetAndAssetForDarwin(t *testing.T) {
 		t.Fatalf("expected darwin asset selection to prefer DMG, got %+v", asset)
 	}
 }
+
+func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
+	if got := classifyDarwinUpdatePackage("/tmp/ldq-remote-v0.2.0-darwin-arm64.dmg"); got != "dmg" {
+		t.Fatalf("classify .dmg = %q", got)
+	}
+	if got := classifyDarwinUpdatePackage("/tmp/ldq-remote-v0.2.0-darwin-arm64.tar.gz"); got != "tar.gz" {
+		t.Fatalf("classify .tar.gz = %q", got)
+	}
+	if got := classifyDarwinUpdatePackage("/tmp/ldq-remote-v0.2.0-darwin-arm64.pkg"); got != "pkg" {
+		t.Fatalf("classify .pkg = %q", got)
+	}
+	if got := classifyDarwinUpdatePackage("/tmp/ldq-remote-portable.zip"); got != "zip" {
+		t.Fatalf("classify .zip = %q", got)
+	}
+
+	wantApp := filepath.Join(string(filepath.Separator), "Applications", "LDQ远程.app")
+	if got := resolveDarwinEnclosingAppBundle(filepath.Join(wantApp, "Contents", "MacOS", "ldq-remote")); got != wantApp {
+		t.Fatalf("resolveDarwinEnclosingAppBundle(exe) = %q, want %q", got, wantApp)
+	}
+	if got := resolveDarwinEnclosingAppBundle("/usr/local/bin/ldq-remote"); got != "" {
+		t.Fatalf("expected non-bundle binary to return empty, got %q", got)
+	}
+
+	if shouldRequireAdminForDarwinUpdate("dmg", 501, false, false, true) {
+		t.Fatalf("standalone user-writable dmg update should not require admin")
+	}
+	if !shouldRequireAdminForDarwinUpdate("dmg", 501, true, false, true) {
+		t.Fatalf("system daemon present must require admin")
+	}
+	if !shouldRequireAdminForDarwinUpdate("pkg", 501, false, false, true) {
+		t.Fatalf("pkg installer must require admin")
+	}
+	if !shouldRequireAdminForDarwinUpdate("zip", 501, false, false, false) {
+		t.Fatalf("non-writable target bundle must require admin")
+	}
+
+	script := buildDarwinSelfUpdateScript(darwinUpdatePlan{
+		PkgKind:       "dmg",
+		PkgPath:       "/tmp/upd/LDQ远程'test.dmg",
+		CleanupDir:    "/tmp/upd",
+		TargetAppPath: "/Applications/LDQ远程.app",
+		AppPID:        4321,
+		ConsoleUID:    501,
+		ConsoleUser:   "alice",
+		ConsoleHome:   "/Users/alice",
+		WasMinimized:  true,
+		NeedsAdmin:    true,
+		LogPath:       "/Library/Logs/ldq-remote/update.log",
+	}, "/tmp/work")
+
+	for _, needle := range []string{
+		`PKG_PATH='/tmp/upd/LDQ远程'\''test.dmg'`,
+		`TARGET_APP='/Applications/LDQ远程.app'`,
+		`WAS_MINIMIZED='1'`,
+		`service notify-updating`,
+		`--restore-audio --restore-displays`,
+		`codesign --verify --deep --strict`,
+		`service sync-installed -notify-updating=false -start="$START_FLAG"`,
+		`/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "${OPEN_ARGS[@]}"`,
+	} {
+		if !strings.Contains(script, needle) {
+			t.Fatalf("expected generated update script to contain %q", needle)
+		}
+	}
+}
+
+func TestEvaluateDarwinStartupServiceSync(t *testing.T) {
+	base := darwinStartupSyncInput{
+		ServiceInstalled:     true,
+		ServiceRunning:       true,
+		ServerAddr:           "p2p-1.example.com:34880",
+		SavedAppExeDir:       "/Applications/LDQ远程.app/Contents/MacOS",
+		SavedAppDirValid:     true,
+		BundleServiceExe:     "/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service",
+		InstalledServiceExe:  "/Library/Application Support/ldq-remote/bin/ldq-remote-service",
+		BundleVersion:        "v0.2.0",
+		InstalledVersion:     "v0.1.9",
+		BundleSvcModTimeUnix: 1000,
+		InstSvcModTimeUnix:   900,
+		BundleSvcSHA256:      "aaa",
+		InstSvcSHA256:        "bbb",
+		BundleStrModTimeUnix: 1000,
+		InstStrModTimeUnix:   900,
+		BundleStrSHA256:      "ccc",
+		InstStrSHA256:        "ddd",
+	}
+
+	sync, start, reason := evaluateDarwinStartupServiceSync(base)
+	if !sync || !start || !strings.HasPrefix(reason, "version_upgrade") {
+		t.Fatalf("expected version_upgrade sync+start, got sync=%v start=%v reason=%q", sync, start, reason)
+	}
+
+	// Older .app must never downgrade system daemon.
+	older := base
+	older.BundleVersion = "v0.1.8"
+	if sync, _, reason := evaluateDarwinStartupServiceSync(older); sync || reason != "bundle_older" {
+		t.Fatalf("expected older bundle skip, got sync=%v reason=%q", sync, reason)
+	}
+
+	// Same semver + older bundle mtime (dev hotpatch installed directly into /Library) must stay untouched.
+	hotpatched := base
+	hotpatched.BundleVersion = "v0.1.0"
+	hotpatched.InstalledVersion = "v0.1.0"
+	hotpatched.BundleSvcModTimeUnix = 1000
+	hotpatched.InstSvcModTimeUnix = 2000
+	hotpatched.BundleStrModTimeUnix = 1000
+	hotpatched.InstStrModTimeUnix = 2000
+	if sync, _, reason := evaluateDarwinStartupServiceSync(hotpatched); sync {
+		t.Fatalf("expected dev hotpatch newer system bin not to be overwritten, got reason=%q", reason)
+	}
+
+	// Same semver + newer bundle streamer binary (e.g. CI preview / Finder overwrite) must sync.
+	previewOverwrite := hotpatched
+	previewOverwrite.BundleSvcSHA256 = hotpatched.InstSvcSHA256
+	previewOverwrite.BundleStrModTimeUnix = 3000
+	if sync, _, reason := evaluateDarwinStartupServiceSync(previewOverwrite); !sync || reason != "streamer_binary_newer" {
+		t.Fatalf("expected streamer_binary_newer sync, got sync=%v reason=%q", sync, reason)
+	}
+
+	// Same binaries, user relocated .app from Downloads -> Applications and removed old Downloads copy.
+	relocated := base
+	relocated.BundleVersion = "v0.1.9"
+	relocated.InstSvcSHA256 = relocated.BundleSvcSHA256
+	relocated.InstStrSHA256 = relocated.BundleStrSHA256
+	relocated.SavedAppExeDir = "/Users/alice/Downloads/LDQ远程.app/Contents/MacOS"
+	relocated.SavedAppDirValid = false
+	relocated.ServiceRunning = false
+	relocated.DisableBootAutostart = true
+	syncReloc, startReloc, reasonReloc := evaluateDarwinStartupServiceSync(relocated)
+	if !syncReloc || startReloc || reasonReloc != "bundle_relocated" {
+		t.Fatalf("expected bundle_relocated sync without autostart, got sync=%v start=%v reason=%q", syncReloc, startReloc, reasonReloc)
+	}
+}
+
+func TestExtractPortableZipRejectsEscapingSymlink(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{
+		Name:   "LDQ远程.app/Contents/badlink",
+		Method: zip.Deflate,
+	}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	zf, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = zf.Write([]byte("../../../../etc/passwd"))
+	_ = zw.Close()
+
+	zipPath := filepath.Join(t.TempDir(), "symlink-escape.zip")
+	if err := os.WriteFile(zipPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractPortableZip(zipPath, filepath.Join(t.TempDir(), "out")); err == nil {
+		t.Fatalf("expected escaping symlink in zip to be rejected")
+	}
+}

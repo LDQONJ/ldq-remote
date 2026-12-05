@@ -418,6 +418,7 @@ func runServiceApplyFile(args []string) {
 func runServiceSyncInstalled(args []string) {
 	fs := flag.NewFlagSet("service sync-installed", flag.ExitOnError)
 	startNow := fs.Bool("start", false, "同步服务路径后是否启动服务")
+	notifyUpdating := fs.Bool("notify-updating", true, "更新替换前先通知在线主控端进入无感重连等待")
 	_ = fs.Parse(args)
 
 	info, err := tunnel.QueryServiceStatus()
@@ -426,6 +427,13 @@ func runServiceSyncInstalled(args []string) {
 	}
 	if !info.Installed {
 		return
+	}
+	if *notifyUpdating {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		if tunnel.NotifyServiceHostUpdating(ctx) == nil {
+			time.Sleep(200 * time.Millisecond)
+		}
+		cancel()
 	}
 	cfg := tunnel.ResolveInstalledServiceConfig(info)
 	if strings.TrimSpace(cfg.ServerAddr) == "" {

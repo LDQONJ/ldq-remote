@@ -469,14 +469,12 @@ func bootstrapActiveConsoleSessionAgent() {
 			target := launchdDomainTarget(domain, LaunchdSessionAgentLabel)
 			_ = EnableLaunchdJob(domain, LaunchdSessionAgentLabel)
 			if plistPath := darwinSessionAgentPlistPathForUID(uid); plistPath != "" {
-				_, _ = runLaunchctl("bootout", target)
-				_, _ = runLaunchctl("bootstrap", domain, plistPath)
+				_, _ = RebootstrapLaunchdJob(domain, LaunchdSessionAgentLabel, plistPath)
 				_, _ = runLaunchctl("kickstart", "-k", target)
 			}
 		} else if fileExistsRegular(darwinLoginWindowAgentPlistPath) {
 			lwTarget := launchdDomainTarget("loginwindow", LaunchdLoginWindowAgentLabel)
-			_, _ = runLaunchctl("bootout", lwTarget)
-			_, _ = runLaunchctl("bootstrap", "loginwindow", darwinLoginWindowAgentPlistPath)
+			_, _ = RebootstrapLaunchdJob("loginwindow", LaunchdLoginWindowAgentLabel, darwinLoginWindowAgentPlistPath)
 			_, _ = runLaunchctl("kickstart", "-k", lwTarget)
 		}
 	}
@@ -584,8 +582,7 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 			return ServiceStatusInfo{}, err
 		}
 		if opts.StartNow {
-			_, _ = runLaunchctl("bootout", launchdTargetForLabel(LaunchdAgentLabel))
-			if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
+			if out, bErr := RebootstrapLaunchdJob(launchdDomain(), LaunchdAgentLabel, plistPath); bErr != nil {
 				return ServiceStatusInfo{}, fmt.Errorf("加载 LaunchAgent 失败 (%s): %w", out, bErr)
 			}
 			_, _ = runLaunchctl("kickstart", "-k", launchdTargetForLabel(LaunchdAgentLabel))
@@ -635,16 +632,25 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 		}
 	}
 
-	appDir := strings.TrimSpace(opts.DarwinAppExeDir)
-	if appDir == "" {
-		appDir = discoveredAppDir
-	}
+	selfExe, _ := os.Executable()
+	appDir := resolveDarwinInstallAppDir(opts.DarwinAppExeDir, selfExe, discoveredAppDir)
 	opts.StateDir = stateDir
 	opts.DefaultLoginUser = loginUser
 	opts.DarwinAppExeDir = appDir
 	opts.UserAgentOnly = false
 
 	norm, err := ServiceConfigFromInstallOptions(opts).Normalized()
+	if err != nil {
+		return ServiceStatusInfo{}, err
+	}
+
+	if isDarwinSystemSocketActive(ControlPipeName) {
+		nCtx, nCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		if NotifyServiceHostUpdating(nCtx) == nil {
+			time.Sleep(180 * time.Millisecond)
+		}
+		nCancel()
+	}
 	if err != nil {
 		return ServiceStatusInfo{}, err
 	}
@@ -660,8 +666,7 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 
 	if opts.StartNow {
 		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
-		_, _ = runLaunchctl("bootout", sysTarget)
-		if out, bErr := runLaunchctl("bootstrap", launchdSystemDomain(), darwinSystemDaemonPlistPath); bErr != nil {
+		if out, bErr := RebootstrapLaunchdJob(launchdSystemDomain(), LaunchdAgentLabel, darwinSystemDaemonPlistPath); bErr != nil {
 			return ServiceStatusInfo{}, fmt.Errorf("加载系统 LaunchDaemon 失败 (%s): %w", out, bErr)
 		}
 		_, _ = runLaunchctl("kickstart", "-k", sysTarget)
@@ -726,7 +731,7 @@ func StartInstalledService() (ServiceStatusInfo, error) {
 		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
 		_ = EnableLaunchdJob(launchdSystemDomain(), LaunchdAgentLabel)
 		if loaded, _, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel); !loaded {
-			if out, bErr := runLaunchctl("bootstrap", launchdSystemDomain(), darwinSystemDaemonPlistPath); bErr != nil {
+			if out, bErr := BootstrapLaunchdJobWithRetry(launchdSystemDomain(), LaunchdAgentLabel, darwinSystemDaemonPlistPath); bErr != nil {
 				return ServiceStatusInfo{}, fmt.Errorf("启动系统 LaunchDaemon 失败 (%s): %w", out, bErr)
 			}
 		}
@@ -744,7 +749,7 @@ func StartInstalledService() (ServiceStatusInfo, error) {
 	}
 	_ = EnableLaunchdAgent(LaunchdAgentLabel)
 	if loaded, _, _ := LaunchdJobInfo(LaunchdAgentLabel); !loaded {
-		if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
+		if out, bErr := BootstrapLaunchdJobWithRetry(launchdDomain(), LaunchdAgentLabel, plistPath); bErr != nil {
 			return ServiceStatusInfo{}, fmt.Errorf("启动 LaunchAgent 失败 (%s): %w", out, bErr)
 		}
 	}
@@ -783,8 +788,10 @@ func StopInstalledService() error {
 		if os.Geteuid() != 0 {
 			return fmt.Errorf("停止系统级 macOS 服务需要管理员权限: %w", os.ErrPermission)
 		}
+		wasLoaded, _, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel)
 		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
 		_, err := runLaunchctl("bootout", sysTarget)
+		waitLaunchdJobUnloaded(launchdSystemDomain(), LaunchdAgentLabel, wasLoaded, 5*time.Second)
 		if err != nil {
 			if loaded, _, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel); !loaded {
 				return nil
@@ -794,7 +801,9 @@ func StopInstalledService() error {
 		return nil
 	}
 
+	wasLoaded, _, _ := LaunchdJobInfo(LaunchdAgentLabel)
 	_, err := runLaunchctl("bootout", launchdTargetForLabel(LaunchdAgentLabel))
+	waitLaunchdJobUnloaded(launchdDomain(), LaunchdAgentLabel, wasLoaded, 5*time.Second)
 	if err != nil {
 		if loaded, _, _ := LaunchdJobInfo(LaunchdAgentLabel); !loaded {
 			return nil

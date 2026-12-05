@@ -82,6 +82,7 @@ private func printUsage() {
       --session-mode <mode>   GUI bootstrap session mode: aqua (default) or loginwindow
       --login-user <user>     Default macOS login username hint for LoginWindow unlock
       --restore-displays      Restore display state and exit 0
+      --restore-audio         Restore backed-up host audio mute/volume state and exit 0
       --self-test-vdd         Verify CGVirtualDisplay + ScreenCaptureKit capture & cleanup
       --check-permissions     Print Screen Recording & Accessibility TCC permission status
       --request-permissions   Trigger macOS Screen Recording & Accessibility prompt if missing
@@ -273,6 +274,7 @@ private func runCLI() -> Int32 {
     var sessionMode: StreamSessionMode = .aqua
     var loginUser: String?
     var restoreDisplays = false
+    var restoreAudio = false
     var selfTestVDD = false
     var checkPermissions = false
     var requestPermissions = false
@@ -306,6 +308,8 @@ private func runCLI() -> Int32 {
             requireAuthStdin = true
         case "--restore-displays":
             restoreDisplays = true
+        case "--restore-audio":
+            restoreAudio = true
         case "--self-test-vdd":
             selfTestVDD = true
         case "--check-permissions":
@@ -318,9 +322,11 @@ private func runCLI() -> Int32 {
         i += 1
     }
 
-    if restoreDisplays {
+    if restoreDisplays || restoreAudio {
+        _ = HostAudioMuteGuard.restoreBackupIfPresent()
         return 0
     }
+    _ = HostAudioMuteGuard.restoreBackupIfPresent()
     if selfTestVDD {
         return runVirtualDisplaySelfTest()
     }

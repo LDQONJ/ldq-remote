@@ -202,9 +202,13 @@ final class StreamServerRuntime {
         let powerGuard = DisplayPowerGuard()
         powerGuard.beginKeepAwake()
         defer { powerGuard.endKeepAwake() }
+        let audioMuteGuard = HostAudioMuteGuard()
+        defer { audioMuteGuard.restoreAll() }
         let unlockManager = UnlockManager()
         let clipboard = ClipboardSync()
         let cursor = CursorTracker()
+        let caretProbe = CaretProbeSession()
+        defer { caretProbe.stop() }
         let state = ActiveSessionContext(cfg: initialCfg)
 
         let sendPacket: (_ type: UInt8, _ payload: Data) -> Bool = { type, payload in
@@ -218,6 +222,10 @@ final class StreamServerRuntime {
             state.teardownMedia()
             let sessSnap = SessionState.current(mode: self.sessionMode)
             let lockedOrPreLogin = sessSnap.isLockedOrPreLogin
+            let wantAudioMute = curCfg.redirectAudio && self.sessionMode != .loginWindow && !lockedOrPreLogin
+            if !wantAudioMute {
+                audioMuteGuard.setMutedForRemote(false)
+            }
             DisplayPowerGuard.wakeDisplay()
 
             do {
@@ -272,6 +280,7 @@ final class StreamServerRuntime {
                 }
 
                 let startFallbackCanvas: (_ reason: String) -> Bool = { reason in
+                    audioMuteGuard.setMutedForRemote(false)
                     fputs("[session] ⚠️ \(reason); starting login wait canvas stream so auto-unlock stays reachable\n", stderr)
                     fflush(stderr)
                     do {
@@ -415,6 +424,7 @@ final class StreamServerRuntime {
                         return false
                     }
                     try cap.start()
+                    audioMuteGuard.setMutedForRemote(wantAudioMute)
 
                     state.lock.lock()
                     state.activeGeometry = geom
@@ -442,9 +452,30 @@ final class StreamServerRuntime {
         }
 
         guard startMedia(initialCfg) else {
+            audioMuteGuard.restoreAll()
             state.teardownAll()
             return
         }
+
+        caretProbe.start(
+            sessionMode: self.sessionMode,
+            geometryProvider: {
+                state.lock.lock()
+                let g = state.activeGeometry
+                let fb = state.startedWithFallbackCanvas
+                state.lock.unlock()
+                return (g, fb)
+            },
+            onSampleChanged: { sample in
+                let payload = StreamProtocol.encodeCaretPos(
+                    valid: sample.valid,
+                    x: sample.x,
+                    y: sample.y,
+                    height: sample.height
+                )
+                _ = sendPacket(MsgType.caretPos.rawValue, payload)
+            }
+        )
 
         if let unlockPw = pendingUnlockPw {
             pendingUnlockPw = nil
@@ -520,6 +551,7 @@ final class StreamServerRuntime {
                         let sc = readUInt16BE(body, offset: 0)
                         let kf = body[body.startIndex + 2]
                         input.injectKeyScancode(scancode: sc, isDown: (kf & 0x01) != 0, extended: (kf & 0x02) != 0)
+                        caretProbe.notifyInputActivity()
                     }
 
                 case MsgType.mouseMove.rawValue:
@@ -541,6 +573,7 @@ final class StreamServerRuntime {
                             x: readUInt16BE(body, offset: 2),
                             y: readUInt16BE(body, offset: 4)
                         )
+                        caretProbe.notifyInputActivity()
                     }
 
                 case MsgType.mouseScroll.rawValue:
@@ -560,6 +593,7 @@ final class StreamServerRuntime {
                             state.requestStop(extendDisconnectExplicit: true)
                         } else {
                             input.injectSpecialAction(act)
+                            caretProbe.notifyInputActivity()
                         }
                     }
 
@@ -572,6 +606,7 @@ final class StreamServerRuntime {
                     if !body.isEmpty, body.count <= ProtocolLimits.maxTextInputUtf8Bytes,
                        let txt = String(data: body, encoding: .utf8) {
                         input.injectUnicodeText(txt)
+                        caretProbe.notifyInputActivity()
                     }
 
                 case MsgType.unlockSession.rawValue:
@@ -588,6 +623,7 @@ final class StreamServerRuntime {
                 case MsgType.touchInput.rawValue:
                     if let geom, let contacts = StreamProtocol.parseTouchFrame(body) {
                         input.injectTouchFrame(geometry: geom, contacts: contacts)
+                        caretProbe.notifyInputActivity()
                     }
 
                 default:
@@ -649,6 +685,9 @@ final class StreamServerRuntime {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             if nowNs >= lastLockCheckNs, (nowNs - lastLockCheckNs) >= 250_000_000 {
                 lastLockCheckNs = nowNs
+                if curCfg.redirectAudio && self.sessionMode != .loginWindow && !startedLocked && !usingFallback {
+                    audioMuteGuard.syncActiveEndpoints()
+                }
                 if startedLocked {
                     let curSessSnap = SessionState.current(mode: self.sessionMode)
                     if !curSessSnap.isLockedOrPreLogin {
@@ -701,6 +740,8 @@ final class StreamServerRuntime {
             && (state.cfg.lockOnDisconnect || state.explicitDisconnectLock)
         state.lock.unlock()
 
+        caretProbe.stop()
+        audioMuteGuard.restoreAll()
         state.teardownAll()
         input.releaseAllModifiers()
 
