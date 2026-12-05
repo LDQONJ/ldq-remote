@@ -18,7 +18,7 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 	hostFP := strings.Repeat("AB", 32)
 	roomToken := "super-secret-room-token"
 
-	blob0 := SealHostControlStatus(room, hostFP, roomToken, 1, nil)
+	blob0 := SealHostControlStatusWithMeta(room, hostFP, roomToken, 1, "darwin", nil)
 	if blob0 == "" {
 		t.Fatalf("expected non-empty sealed status blob even with 0 controllers")
 	}
@@ -27,13 +27,14 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 		{
 			SessionID:   "s1-abcd",
 			ClientFP:    strings.Repeat("12", 8),
-			DeviceName:  "Galaxy Tab S8+",
-			DeviceType:  "android",
+			DeviceName:  "MacBook-Pro",
+			DeviceType:  "pc",
+			HostOS:      "darwin",
 			Protocol:    "stream",
 			StartedAtMs: 1733180000000,
 		},
 	}
-	blob1 := SealHostControlStatus(room, hostFP, roomToken, 2, ctrl1)
+	blob1 := SealHostControlStatusWithMeta(room, hostFP, roomToken, 2, "darwin", ctrl1)
 	if blob1 == "" {
 		t.Fatalf("expected non-empty sealed status blob for 1 controller")
 	}
@@ -45,7 +46,7 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 	if SealHostControlStatus(room, hostFP, "", 1, ctrl1) != "" {
 		t.Fatalf("must refuse sealing without room token (no plaintext fallback)")
 	}
-	if strings.Contains(blob1, "Galaxy") || strings.Contains(blob1, "stream") {
+	if strings.Contains(blob1, "MacBook") || strings.Contains(blob1, "stream") {
 		t.Fatalf("ciphertext leaked plaintext substrings")
 	}
 
@@ -68,15 +69,15 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 		t.Fatalf("expected tampered ciphertext to fail AEAD auth")
 	}
 
-	gen0, out0, ok0 := OpenHostControlStatus(room, hostFP, roomToken, blob0)
-	if !ok0 || gen0 != 1 || len(out0) != 0 {
-		t.Fatalf("unexpected open result for 0 controllers: ok=%v gen=%d out=%+v", ok0, gen0, out0)
+	gen0, metaOS0, out0, ok0 := OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob0)
+	if !ok0 || gen0 != 1 || metaOS0 != "darwin" || len(out0) != 0 {
+		t.Fatalf("unexpected open result for 0 controllers: ok=%v gen=%d os=%q out=%+v", ok0, gen0, metaOS0, out0)
 	}
-	gen1, out1, ok1 := OpenHostControlStatus(room, hostFP, roomToken, blob1)
-	if !ok1 || gen1 != 2 || len(out1) != 1 {
-		t.Fatalf("unexpected open result for 1 controller: ok=%v gen=%d out=%+v", ok1, gen1, out1)
+	gen1, metaOS1, out1, ok1 := OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob1)
+	if !ok1 || gen1 != 2 || metaOS1 != "darwin" || len(out1) != 1 {
+		t.Fatalf("unexpected open result for 1 controller: ok=%v gen=%d os=%q out=%+v", ok1, gen1, metaOS1, out1)
 	}
-	if out1[0].DeviceName != "Galaxy Tab S8+" || out1[0].Protocol != "stream" || out1[0].SessionID != "s1-abcd" {
+	if out1[0].DeviceName != "MacBook-Pro" || out1[0].Protocol != "stream" || out1[0].SessionID != "s1-abcd" || out1[0].HostOS != "darwin" {
 		t.Fatalf("decoded controller mismatch: %+v", out1[0])
 	}
 }

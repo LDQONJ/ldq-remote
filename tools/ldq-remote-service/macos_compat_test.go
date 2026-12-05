@@ -181,6 +181,81 @@ func TestHostOSPropagationAcrossProbePairAndPrivacy(t *testing.T) {
 	if pairRes.HostOS != CurrentHostOS() {
 		t.Fatalf("PairHostResult.HostOS = %q, want %q", pairRes.HostOS, CurrentHostOS())
 	}
+
+	// Verify MsgPunchPong reply carries CurrentHostOS() and RemoteControllerInfo preserves HostOS.
+	info := RemoteControllerInfo{
+		SessionID:  "s-mac",
+		ClientFP:   "0011223344556677",
+		DeviceName: "MacBook-Pro",
+		DeviceType: "pc",
+		HostOS:     "darwin",
+		Protocol:   "stream",
+	}
+	ctrlID := "mac-ctrl-fp"
+	hostSvc.clientMetaMu.Lock()
+	if hostSvc.clientMetaByFP == nil {
+		hostSvc.clientMetaByFP = make(map[string]hostClientMeta)
+	}
+	hostSvc.clientMetaByFP[NormalizeFingerprint(ctrlID)] = hostClientMeta{
+		DeviceName: info.DeviceName,
+		DeviceType: info.DeviceType,
+		HostOS:     info.HostOS,
+	}
+	hostSvc.clientMetaMu.Unlock()
+	sid := hostSvc.registerControlSession(nil, ctrlID, "stream", nil, nil)
+	snap := hostSvc.SnapshotControlStatus()
+	hostSvc.unregisterControlSession(sid)
+	if len(snap) != 1 || snap[0].HostOS != "darwin" {
+		t.Fatalf("expected SnapshotControlStatus to preserve HostOS=darwin, got %+v", snap)
+	}
+
+	// Verify ClientSession.Status().PeerHostOS + Relay-only ProbeRemoteHosts via CtrlStatusBlob E2E metadata.
+	cliSess, err := StartClient(ctx, ClientConfig{
+		ServerAddr:       srv.Addr().String(),
+		Room:             "live-hos-room",
+		Token:            "hos-srv-secret",
+		Mode:             ModeRelay,
+		IdentityDir:      clientDir,
+		PeerFingerprint:  pairRes.HostFingerprint,
+		DeviceName:       "Tab-Tester",
+		DeviceType:       "android",
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		PunchTimeout:     1500 * time.Millisecond,
+		STUNProbeAddrs:   []string{},
+	})
+	if err != nil {
+		t.Fatalf("StartClient relay: %v", err)
+	}
+	if st := cliSess.Status(); st.PeerHostOS != CurrentHostOS() {
+		_ = cliSess.Close()
+		t.Fatalf("ClientSession.Status().PeerHostOS = %q, want %q", st.PeerHostOS, CurrentHostOS())
+	}
+	_ = cliSess.Close()
+
+	// Verify ProbeRemoteHosts recovers HostOS via CtrlStatusBlob even in Mode=RELAY_ONLY
+	// and when srv HostStatusReply.HostOS was stripped by a legacy relay node.
+	srv.mu.Lock()
+	if rm := srv.rooms["live-hos-room"]; rm != nil && rm.host != nil {
+		rm.host.hostOS = ""
+	}
+	srv.mu.Unlock()
+	relayProbes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:        "probe-csb",
+			TransportMode:    "RELAY_ONLY",
+			ServerAddr:       srv.Addr().String(),
+			Room:             "live-hos-room",
+			Token:            "hos-srv-secret",
+			PeerFingerprint:  pairRes.HostFingerprint,
+			IdentityDir:      clientDir,
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+		},
+	})
+	if len(relayProbes) != 1 || !relayProbes[0].Online || relayProbes[0].HostOS != CurrentHostOS() {
+		t.Fatalf("expected CtrlStatusBlob probe to recover HostOS=%q even with legacy relay, got %+v", CurrentHostOS(), relayProbes)
+	}
 }
 
 func TestLaunchdPlistRoundTripWithSpecialChars(t *testing.T) {

@@ -707,10 +707,13 @@ func probeTunnelTargets(
 				qm.hostOS = hos
 			}
 			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
-				if gen, ctrls, decOk := OpenHostControlStatus(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
+				if gen, metaOS, ctrls, decOk := OpenHostControlStatusWithMeta(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
 					qm.ctrlStatusSeen = true
 					qm.ctrlStatusGen = gen
 					qm.activeControllers = ctrls
+					if hos := NormalizeHostOS(metaOS); hos != "" {
+						qm.hostOS = hos
+					}
 				}
 			}
 			qm.peerFP = offerFP
@@ -815,6 +818,9 @@ func probeTunnelTargets(
 					}
 				}
 			}
+			if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
+				qm.hostOS = hos
+			}
 			if canSettleOnlineEarlyLocked(qm) {
 				finalizeLocked(qm, false)
 			}
@@ -915,10 +921,15 @@ func probeTunnelTargets(
 			targetHostFP = qm.expectedFP
 		}
 		if pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
-			if gen, ctrls, decOk := OpenHostControlStatus(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
+			if gen, metaOS, ctrls, decOk := OpenHostControlStatusWithMeta(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
 				qm.ctrlStatusSeen = true
 				qm.ctrlStatusGen = gen
 				qm.activeControllers = ctrls
+				if qm.hostOS == "" {
+					if hos := NormalizeHostOS(metaOS); hos != "" {
+						qm.hostOS = hos
+					}
+				}
 			}
 		}
 		if qm.hostLastSeenMs == 0 || pkt.HostLastSeenMs < qm.hostLastSeenMs {

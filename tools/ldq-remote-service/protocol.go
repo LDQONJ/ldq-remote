@@ -82,12 +82,13 @@ type ExtendDisplayOptions struct {
 }
 
 // RemoteControllerInfo describes an active remote-control session (DirectStream or RDP)
-// currently attached to a Windows host. Extended displays and standalone file transfers are excluded.
+// currently attached to a remote host. Extended displays and standalone file transfers are excluded.
 type RemoteControllerInfo struct {
 	SessionID   string `json:"sessionId"`
 	ClientFP    string `json:"clientFp"`             // 16-char lowercase hex prefix of controller cert fingerprint
 	DeviceName  string `json:"deviceName"`           // Sanitized friendly device name
 	DeviceType  string `json:"deviceType,omitempty"` // "android" | "pc" | "tablet" | "mobile" | ""
+	HostOS      string `json:"hostOs,omitempty"`     // Controller OS ("windows" | "darwin" | "linux") when available
 	Protocol    string `json:"protocol"`             // "stream" | "rdp"
 	StartedAtMs int64  `json:"startedAtMs"`
 }

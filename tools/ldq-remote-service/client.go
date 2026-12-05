@@ -87,6 +87,7 @@ type TunnelStatus struct {
 	PeerPublic       string               `json:"peerPublic"`
 	LocalFingerprint string               `json:"localFingerprint"`
 	PeerFingerprint  string               `json:"peerFingerprint"`
+	PeerHostOS       string               `json:"peerHostOs,omitempty"`
 	ServerAddrs      []string             `json:"serverAddrs,omitempty"`
 	RelayServers     []RelayServerEntry   `json:"relayServers,omitempty"`
 	RttMs            float64              `json:"rttMs"`
@@ -171,6 +172,7 @@ type ClientSession struct {
 	observedPublic string
 	peerPublic     string
 	hostFP         string
+	peerHostOS     string
 	serverAddrs    []string
 	relayEntries   []RelayServerEntry
 	srvAddrs4      []*net.UDPAddr
@@ -448,10 +450,10 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					}
 				}
 				if authErr := verifyMutualAuthOverQUIC(dialPhaseCtx, qc, cfg.Token, identity.Fingerprint, preVerifiedFP); authErr == nil {
-					sendClientMetadataOverQUIC(dialPhaseCtx, qc, cfg.DeviceName, cfg.DeviceType)
+					peerHostOS := sendClientMetadataOverQUIC(dialPhaseCtx, qc, cfg.DeviceName, cfg.DeviceType)
 					if sess, sErr := finishPrePunchedSession(
 						ctx, cancel, cfg, identity, preDS, lanDS, wifiHint, qMux, qc, preRemote, preRtt,
-						expectedHostFP, preVerifiedFP, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
+						expectedHostFP, preVerifiedFP, peerHostOS, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
 						initialRelayOrder, initialRelayNames, replay,
 					); sErr == nil {
 						log.Printf("[client] ⚡ 复用后台强力 P2P 预打洞通道秒连成功 (%s, RTT=%.1fms)", preRemote.String(), preRtt)
@@ -2445,7 +2447,7 @@ havePeer:
 		cleanupOnErr()
 		return nil, err
 	}
-	sendClientMetadataOverQUIC(dialPhaseCtx, qConn, cfg.DeviceName, cfg.DeviceType)
+	peerHostOS := sendClientMetadataOverQUIC(dialPhaseCtx, qConn, cfg.DeviceName, cfg.DeviceType)
 
 	tcpLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -2532,6 +2534,7 @@ havePeer:
 		observedPublic:     curObserved,
 		peerPublic:         qConn.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
+		peerHostOS:         peerHostOS,
 		serverAddrs:        allSrvNames,
 		relayEntries:       relayEntriesSnap,
 		srvAddrs4:          sigSrv4,
@@ -3278,27 +3281,29 @@ func verifyMutualAuthOverQUIC(
 	return nil
 }
 
-func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) {
+func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) string {
 	if qConn == nil {
-		return
+		return ""
 	}
 	cleanName := SanitizeDeviceName(deviceName)
 	rawType := strings.TrimSpace(deviceType)
-	if cleanName == "" && rawType == "" {
-		return
+	hostOS := CurrentHostOS()
+	if cleanName == "" && rawType == "" && hostOS == "" {
+		return ""
 	}
 	metaJSON, err := json.Marshal(hostClientMeta{
 		DeviceName: cleanName,
 		DeviceType: sanitizeControllerDeviceType(cleanName, rawType),
+		HostOS:     hostOS,
 	})
 	if err != nil || len(metaJSON) == 0 || len(metaJSON) > 512 {
-		return
+		return ""
 	}
 	metaCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer cancel()
 	st, err := qConn.OpenStreamSync(metaCtx)
 	if err != nil {
-		return
+		return ""
 	}
 	defer st.Close()
 	_ = st.SetDeadline(time.Now().Add(600 * time.Millisecond))
@@ -3308,11 +3313,30 @@ func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceNam
 	binary.BigEndian.PutUint16(pkt[1:3], uint16(len(metaJSON)))
 	copy(pkt[3:], metaJSON)
 	if _, err := st.Write(pkt); err != nil {
-		return
+		return ""
 	}
-	// Read 1-byte ACK so host stores metadata before stream/RDP open; EOF from legacy hosts is ignored.
+	// Read 1-byte ACK followed by optional JSON host metadata; EOF from legacy hosts is ignored.
 	var ack [1]byte
-	_, _ = io.ReadFull(st, ack[:])
+	if _, err := io.ReadFull(st, ack[:]); err != nil {
+		return ""
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(st, lenBuf[:]); err != nil {
+		return ""
+	}
+	sz := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if sz == 0 || sz > 512 {
+		return ""
+	}
+	replyBuf := make([]byte, sz)
+	if _, err := io.ReadFull(st, replyBuf); err != nil {
+		return ""
+	}
+	var reply hostClientMetaReply
+	if err := json.Unmarshal(replyBuf, &reply); err != nil {
+		return ""
+	}
+	return NormalizeHostOS(reply.HostOS)
 }
 
 func (s *ClientSession) acceptLocalTCP(ctx context.Context) {
@@ -3844,6 +3868,7 @@ func (s *ClientSession) Status() TunnelStatus {
 		PeerPublic:       s.peerPublic,
 		LocalFingerprint: localFP,
 		PeerFingerprint:  s.hostFP,
+		PeerHostOS:       s.peerHostOS,
 		ServerAddrs:      append([]string(nil), s.serverAddrs...),
 		RelayServers:     relayEntriesCopy,
 		RttMs:            rttOutMs,
@@ -4045,6 +4070,7 @@ func finishPrePunchedSession(
 	preRtt float64,
 	expectedHostFP string,
 	verifiedHostFP string,
+	peerHostOS string,
 	allSrvNames []string,
 	effRelays []RelayServerEntry,
 	srv4 []*net.UDPAddr,
@@ -4159,6 +4185,7 @@ func finishPrePunchedSession(
 		modeLabel:          modeLabel,
 		peerPublic:         qc.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
+		peerHostOS:         peerHostOS,
 		serverAddrs:        append([]string(nil), allSrvNames...),
 		relayEntries:       append([]RelayServerEntry(nil), effRelays...),
 		srvAddrs4:          append([]*net.UDPAddr(nil), srv4...),

@@ -71,6 +71,7 @@ type jniStartResponse struct {
 	PeerPublic       string   `json:"peerPublic,omitempty"`
 	LocalFingerprint string                    `json:"localFingerprint,omitempty"`
 	PeerFingerprint  string                    `json:"peerFingerprint,omitempty"`
+	PeerHostOS       string                    `json:"peerHostOs,omitempty"`
 	ServerAddrs      []string                  `json:"serverAddrs,omitempty"`
 	RelayServers     []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
 	RelayDisabled    bool                      `json:"relayDisabled,omitempty"`
@@ -484,6 +485,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		PeerPublic:       st.PeerPublic,
 		LocalFingerprint: st.LocalFingerprint,
 		PeerFingerprint:  st.PeerFingerprint,
+		PeerHostOS:       st.PeerHostOS,
 		ServerAddrs:      st.ServerAddrs,
 		RelayServers:     st.RelayServers,
 		RelayDisabled:    st.RelayDisabled,

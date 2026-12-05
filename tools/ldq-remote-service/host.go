@@ -1102,6 +1102,11 @@ func (h *HostService) BeginHostUpdate() {
 type hostClientMeta struct {
 	DeviceName string `json:"deviceName"`
 	DeviceType string `json:"deviceType,omitempty"`
+	HostOS     string `json:"hostOs,omitempty"`
+}
+
+type hostClientMetaReply struct {
+	HostOS string `json:"hostOs,omitempty"`
 }
 
 type hostControlSession struct {
@@ -1109,6 +1114,7 @@ type hostControlSession struct {
 	clientFP    string
 	deviceName  string
 	deviceType  string
+	hostOS      string
 	protocol    string // "stream" | "rdp"
 	startedAtMs int64
 	conn        *quic.Conn
@@ -1172,6 +1178,19 @@ func (h *HostService) resolveClientDisplayMeta(clientFP string) (deviceName, dev
 	return deviceName, deviceType
 }
 
+func (h *HostService) resolveClientHostOS(clientFP string) string {
+	if h == nil {
+		return ""
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	h.clientMetaMu.Lock()
+	defer h.clientMetaMu.Unlock()
+	if m, ok := h.clientMetaByFP[normFP]; ok {
+		return NormalizeHostOS(m.HostOS)
+	}
+	return ""
+}
+
 func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP string) {
 	if stream == nil {
 		return
@@ -1197,6 +1216,7 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 	}
 	cleanName := SanitizeDeviceName(meta.DeviceName)
 	cleanType := sanitizeControllerDeviceType(cleanName, meta.DeviceType)
+	cleanHostOS := NormalizeHostOS(meta.HostOS)
 	normFP := NormalizeFingerprint(clientFP)
 	if len(normFP) != 64 {
 		return
@@ -1210,9 +1230,13 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 	next := hostClientMeta{
 		DeviceName: cleanName,
 		DeviceType: cleanType,
+		HostOS:     cleanHostOS,
 	}
 	if next.DeviceName == "" && had {
 		next.DeviceName = prev.DeviceName
+	}
+	if next.HostOS == "" && had {
+		next.HostOS = prev.HostOS
 	}
 	h.clientMetaByFP[normFP] = next
 	h.clientMetaMu.Unlock()
@@ -1233,6 +1257,10 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 				s.deviceType = next.DeviceType
 				changedLive = true
 			}
+			if next.HostOS != "" && s.hostOS != next.HostOS {
+				s.hostOS = next.HostOS
+				changedLive = true
+			}
 		}
 	}
 	if changedLive {
@@ -1243,7 +1271,15 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 		h.notifyRegisterStatusUpdate()
 	}
 
-	_, _ = stream.Write([]byte{1})
+	replyBytes := []byte{1}
+	if replyJSON, jErr := json.Marshal(hostClientMetaReply{HostOS: CurrentHostOS()}); jErr == nil && len(replyJSON) > 0 && len(replyJSON) <= 512 {
+		buf := make([]byte, 3+len(replyJSON))
+		buf[0] = 1
+		binary.BigEndian.PutUint16(buf[1:3], uint16(len(replyJSON)))
+		copy(buf[3:], replyJSON)
+		replyBytes = buf
+	}
+	_, _ = stream.Write(replyBytes)
 }
 
 func (h *HostService) registerControlSession(
@@ -1258,6 +1294,7 @@ func (h *HostService) registerControlSession(
 	}
 	normFP := NormalizeFingerprint(clientFP)
 	devName, devType := h.resolveClientDisplayMeta(normFP)
+	hostOS := h.resolveClientHostOS(normFP)
 	sid := fmt.Sprintf("s%d-%s", h.ctrlSessionSeq.Add(1), NewNonceHex()[:4])
 	proto := strings.ToLower(strings.TrimSpace(protocol))
 	if proto != "rdp" {
@@ -1268,6 +1305,7 @@ func (h *HostService) registerControlSession(
 		clientFP:    normFP,
 		deviceName:  devName,
 		deviceType:  devType,
+		hostOS:      hostOS,
 		protocol:    proto,
 		startedAtMs: time.Now().UnixMilli(),
 		conn:        conn,
@@ -1323,6 +1361,7 @@ func (h *HostService) SnapshotControlStatus() []RemoteControllerInfo {
 			ClientFP:    shortFP,
 			DeviceName:  s.deviceName,
 			DeviceType:  s.deviceType,
+			HostOS:      s.hostOS,
 			Protocol:    s.protocol,
 			StartedAtMs: s.startedAtMs,
 		})
@@ -1341,11 +1380,12 @@ func (h *HostService) sealedControlStatusBlob() string {
 	if h == nil || strings.TrimSpace(h.cfg.Token) == "" {
 		return ""
 	}
-	return SealHostControlStatus(
+	return SealHostControlStatusWithMeta(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
 		h.ctrlStatusGen.Load(),
+		CurrentHostOS(),
 		h.SnapshotControlStatus(),
 	)
 }
@@ -2642,6 +2682,7 @@ func (h *HostService) Run(ctx context.Context) error {
 				Mode:       pkt.Mode,
 				ProbeRoute: pkt.ProbeRoute,
 				CertFP:     h.identity.Fingerprint,
+				HostOS:     CurrentHostOS(),
 				Seq:        pkt.Seq,
 				SentNs:     pkt.SentNs,
 			}
@@ -4473,6 +4514,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			Mode:            pkt.Mode,
 			ProbeRoute:      pkt.ProbeRoute,
 			CertFP:          h.identity.Fingerprint,
+			HostOS:          CurrentHostOS(),
 			Seq:             pkt.Seq,
 			SentNs:          pkt.SentNs,
 			AggressivePunch: true,
@@ -4493,6 +4535,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			Mode:            ModeP2P,
 			ProbeRoute:      RouteP2PV4,
 			CertFP:          h.identity.Fingerprint,
+			HostOS:          CurrentHostOS(),
 			Seq:             hitSeq,
 			SentNs:          hitSentNs,
 			AggressivePunch: true,

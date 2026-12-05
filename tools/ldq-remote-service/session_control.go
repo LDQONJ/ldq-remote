@@ -31,6 +31,7 @@ const (
 type hostControlStatusWire struct {
 	V uint8                  `json:"v"`
 	G uint64                 `json:"g"`
+	H string                 `json:"hos,omitempty"`
 	S []RemoteControllerInfo `json:"s"`
 }
 
@@ -56,10 +57,17 @@ func deriveCtrlStatusAEAD(room, hostFP, roomToken string) (cipher.AEAD, []byte, 
 // and pads the plaintext to fixed buckets so public relays cannot distinguish idle vs controlled hosts
 // or infer controller count/device names. Returns "" when roomToken or hostFP is unavailable.
 func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controllers []RemoteControllerInfo) string {
+	return SealHostControlStatusWithMeta(room, hostFP, roomToken, gen, "", controllers)
+}
+
+// SealHostControlStatusWithMeta end-to-end encrypts host OS metadata and the active controller
+// list using the room token, padded to fixed 256-byte buckets so relays cannot infer state.
+func SealHostControlStatusWithMeta(room, hostFP, roomToken string, gen uint64, hostOS string, controllers []RemoteControllerInfo) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
 	}
+	normHostOS := NormalizeHostOS(hostOS)
 	trimmed := make([]RemoteControllerInfo, 0, minInt(len(controllers), maxReportedControllers))
 	for _, c := range controllers {
 		if len(trimmed) >= maxReportedControllers {
@@ -78,6 +86,7 @@ func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controlle
 			ClientFP:    cleanFP,
 			DeviceName:  SanitizeDeviceName(c.DeviceName),
 			DeviceType:  strings.ToLower(strings.TrimSpace(c.DeviceType)),
+			HostOS:      NormalizeHostOS(c.HostOS),
 			Protocol:    proto,
 			StartedAtMs: c.StartedAtMs,
 		})
@@ -86,6 +95,7 @@ func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controlle
 	rawJSON, err := json.Marshal(hostControlStatusWire{
 		V: 1,
 		G: gen,
+		H: normHostOS,
 		S: trimmed,
 	})
 	if err != nil {
@@ -93,7 +103,7 @@ func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controlle
 	}
 	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = json.Marshal(hostControlStatusWire{V: 1, G: gen, S: trimmed})
+		rawJSON, err = json.Marshal(hostControlStatusWire{V: 1, G: gen, H: normHostOS, S: trimmed})
 		if err != nil {
 			return ""
 		}
@@ -127,28 +137,35 @@ func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controlle
 // OpenHostControlStatus decrypts and authenticates an opaque CtrlStatusBlob from a host status reply
 // or LAN offer. Returns (0, nil, false) on any authentication, padding, or format error.
 func OpenHostControlStatus(room, hostFP, roomToken, blob string) (gen uint64, controllers []RemoteControllerInfo, ok bool) {
+	g, _, ctrls, decOk := OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob)
+	return g, ctrls, decOk
+}
+
+// OpenHostControlStatusWithMeta decrypts and authenticates an opaque CtrlStatusBlob from a host status
+// reply or LAN offer, returning hostOS and active controllers when valid.
+func OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, controllers []RemoteControllerInfo, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	wire, err := base64.RawStdEncoding.DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, nil, false
+		return 0, "", nil, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -168,11 +185,12 @@ func OpenHostControlStatus(room, hostFP, roomToken, blob string) (gen uint64, co
 			ClientFP:    cleanFP,
 			DeviceName:  SanitizeDeviceName(c.DeviceName),
 			DeviceType:  strings.ToLower(strings.TrimSpace(c.DeviceType)),
+			HostOS:      NormalizeHostOS(c.HostOS),
 			Protocol:    proto,
 			StartedAtMs: c.StartedAtMs,
 		})
 	}
-	return payload.G, out, true
+	return payload.G, NormalizeHostOS(payload.H), out, true
 }
 
 func minInt(a, b int) int {
