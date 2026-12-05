@@ -214,6 +214,7 @@ type ClientSession struct {
 	replay                 *ReplayGuard
 	clientNAT              NATDetectionResult
 	hostNAT                NATDetectionResult
+	stunLocalAddrs         []string
 	aggressiveNotifyCh     chan struct{}
 	aggressiveUpgradeReady bool
 	closeOnce              sync.Once
@@ -510,6 +511,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		signaledHostFP       string
 		hostNAT              NATDetectionResult
 		hostNatCh            = make(chan struct{}, 4)
+		clientStunAddrs      []string
 		lanDiscovered        bool
 		lanSeqGen            = 9000
 		natProbeSeqGen       = 70000
@@ -748,7 +750,16 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			sessMu.RUnlock()
 			if s != nil {
 				s.recordServerRelayCapability(udpRemote, pkt.RelayDisabled)
-				s.ingestPeerCandidates(pkt.Candidates, pkt.PeerPublic)
+				extraCands := make([]CandidateEndpoint, 0, len(pkt.Candidates)+len(pkt.LocalAddrs))
+				extraCands = append(extraCands, pkt.Candidates...)
+				for _, l := range pkt.LocalAddrs {
+					if ua, err := net.ResolveUDPAddr("udp4", l); err == nil {
+						if nu := normalizeUDPAddr(ua); nu != nil && isPublicRoutableIPv4(nu.IP) {
+							extraCands = append(extraCands, CandidateEndpoint{Kind: RouteP2PV4, Addr: nu.String()})
+						}
+					}
+				}
+				s.ingestPeerCandidates(extraCands, pkt.PeerPublic)
 			}
 
 		case MsgPunchCoord:
@@ -771,25 +782,72 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			if pkt.PunchPlan != nil && pkt.PunchPlan.Action == "host_nat" &&
 				pkt.PunchPlan.ClientNat != "" && pkt.PunchPlan.ClientNat != NATUnknown {
 				det := NATDetectionResult{
-					Kind:     pkt.PunchPlan.ClientNat,
-					PublicIP: pkt.PunchPlan.PublicIP,
-					BasePort: pkt.PunchPlan.BasePort,
-					StepDir:  pkt.PunchPlan.StepDir,
+					Kind:          pkt.PunchPlan.ClientNat,
+					PublicIP:      pkt.PunchPlan.PublicIP,
+					BasePort:      pkt.PunchPlan.BasePort,
+					StepDir:       pkt.PunchPlan.StepDir,
+					ObservedAddrs: collectDistinctPublicEndpointStrings(pkt.LocalAddrs, 8),
 				}
+				var coordPings []preparedDirectPing
+				nowCoord := time.Now()
+				sessMu.RLock()
+				s := activeSess
+				sessMu.RUnlock()
+				dialPhaseActive := s == nil
+
 				sigMu.Lock()
 				hostNAT = det
+				ingestAddr := func(kind, raw string) {
+					ua, uErr := net.ResolveUDPAddr("udp", strings.TrimSpace(raw))
+					if uErr != nil {
+						return
+					}
+					nu := normalizeUDPAddr(ua)
+					if nu == nil || nu.Port <= 0 {
+						return
+					}
+					effKind := kind
+					if effKind == "" || !isRelayRoute(effKind) {
+						effKind = classifyDirectCandidateKind(RouteP2PV4, nu)
+					}
+					mergeCandidateAddr(&rawCandidates, seenCands, effKind, nu.String())
+					if dialPhaseActive && cfg.Mode == ModeP2P && !isRelayRoute(strings.TrimSpace(cfg.PreferredRoute)) {
+						ek := effKind + "|" + nu.String()
+						if !earlyDirectPunched[ek] && len(earlyDirectPunched) < 40 {
+							earlyDirectPunched[ek] = true
+							if pp, ok := queueDirectPingLocked(nu, effKind, nowCoord); ok {
+								coordPings = append(coordPings, pp)
+							}
+						}
+					}
+				}
+				for _, l := range pkt.LocalAddrs {
+					ingestAddr(RouteP2PV4, l)
+				}
+				for _, c := range pkt.Candidates {
+					if !isRelayRoute(c.Kind) {
+						ingestAddr(c.Kind, c.Addr)
+					}
+				}
 				sigMu.Unlock()
+				for _, pp := range coordPings {
+					sendPreparedDirectPing(pp)
+				}
 				select {
 				case hostNatCh <- struct{}{}:
 				default:
 				}
-				sessMu.RLock()
-				s := activeSess
-				sessMu.RUnlock()
 				if s != nil {
 					s.mu.Lock()
 					s.hostNAT = det
 					s.mu.Unlock()
+					allSessCands := append([]CandidateEndpoint(nil), pkt.Candidates...)
+					for _, l := range pkt.LocalAddrs {
+						if l != "" {
+							allSessCands = append(allSessCands, CandidateEndpoint{Kind: RouteP2PV4, Addr: l})
+						}
+					}
+					s.ingestPeerCandidates(allSessCands, "")
 				}
 			}
 
@@ -1014,6 +1072,26 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if len(curLocalAddrs) == 0 {
 			curLocalAddrs = localAddrs
 		}
+		sigMu.Lock()
+		stunSnapshot := append([]string(nil), clientStunAddrs...)
+		sigMu.Unlock()
+		if len(stunSnapshot) > 0 {
+			seenJ := make(map[string]bool, len(stunSnapshot)+len(curLocalAddrs))
+			merged := make([]string, 0, len(stunSnapshot)+len(curLocalAddrs))
+			for _, s := range stunSnapshot {
+				if s != "" && !seenJ[s] {
+					seenJ[s] = true
+					merged = append(merged, s)
+				}
+			}
+			for _, a := range curLocalAddrs {
+				if a != "" && !seenJ[a] {
+					seenJ[a] = true
+					merged = append(merged, a)
+				}
+			}
+			curLocalAddrs = merged
+		}
 		for _, sa := range targets {
 			if sa == nil {
 				continue
@@ -1192,6 +1270,67 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			fastJoin = 1100 * time.Millisecond
 		}
 		joinDeadline = time.Now().Add(fastJoin)
+	}
+	sigMu.Lock()
+	srv4Init := append([]*net.UDPAddr(nil), srv4...)
+	sigMu.Unlock()
+	if cfg.Mode == ModeP2P && cfg.AggressivePunch && ds.hasV4() && len(srv4Init) > 0 && !hasLoopbackUDPAddr(srv4Init) {
+		stunSpecsInit := cfg.STUNProbeAddrs
+		if stunSpecsInit == nil {
+			stunSpecsInit = defaultSTUNProbeAddrs
+		}
+		if len(stunSpecsInit) > 0 {
+			go func() {
+				stunCtx, stunCancel := context.WithTimeout(dialPhaseCtx, 750*time.Millisecond)
+				defer stunCancel()
+				obs, _, _ := probeSTUNTargetsViaMux(stunCtx, ds, cfg.BindIP, stunSpecsInit, nil, 480*time.Millisecond)
+				if len(obs) == 0 {
+					return
+				}
+				var raw []string
+				for _, o := range obs {
+					if o != nil {
+						raw = append(raw, o.String())
+					}
+				}
+				eps := collectDistinctPublicEndpointStrings(raw, 6)
+				if len(eps) == 0 {
+					return
+				}
+				sigMu.Lock()
+				clientStunAddrs = eps
+				obsPrimary := observedByFam["v4"]
+				srvCopy := append([]*net.UDPAddr(nil), srv4...)
+				sigMu.Unlock()
+
+				sessMu.RLock()
+				s := activeSess
+				sessMu.RUnlock()
+				if s != nil {
+					s.mu.Lock()
+					s.stunLocalAddrs = append([]string(nil), eps...)
+					s.mu.Unlock()
+					return
+				}
+				// Re-send MsgJoin once if STUN revealed an egress IP different from primary relay observation.
+				primaryIP := ""
+				if obsPrimary != "" {
+					if ua, uErr := net.ResolveUDPAddr("udp4", obsPrimary); uErr == nil && ua.IP != nil {
+						primaryIP = ua.IP.String()
+					}
+				}
+				hasDiff := false
+				for _, ep := range eps {
+					if ua, uErr := net.ResolveUDPAddr("udp4", ep); uErr == nil && ua.IP != nil && ua.IP.String() != primaryIP {
+						hasDiff = true
+						break
+					}
+				}
+				if hasDiff && dialPhaseCtx.Err() == nil && len(srvCopy) > 0 {
+					sendJoinTo(cfg.Mode, srvCopy)
+				}
+			}()
+		}
 	}
 	for time.Now().Before(joinDeadline) {
 		sendJoinAll(cfg.Mode, false)
@@ -1517,7 +1656,7 @@ havePeer:
 	var aggressivePID string
 	coordResendCtx, coordResendCancel := context.WithCancel(dialPhaseCtx)
 	defer coordResendCancel()
-	sendPunchCoord := func(plan AggressivePunchPlan, sendViaRelayPing bool) {
+	sendPunchCoordWithLocalAddrs := func(plan AggressivePunchPlan, extraLocalAddrs []string, sendViaRelayPing bool) {
 		if cfg.Mode != ModeP2P {
 			return
 		}
@@ -1529,7 +1668,14 @@ havePeer:
 		sigMu.Lock()
 		all4 := append([]*net.UDPAddr(nil), srv4...)
 		all6 := append([]*net.UDPAddr(nil), srv6...)
+		stunSnap := append([]string(nil), clientStunAddrs...)
 		sigMu.Unlock()
+
+		var rawCoordAddrs []string
+		rawCoordAddrs = append(rawCoordAddrs, extraLocalAddrs...)
+		rawCoordAddrs = append(rawCoordAddrs, stunSnap...)
+		rawCoordAddrs = append(rawCoordAddrs, clientNAT.ObservedAddrs...)
+		coordLocalAddrs := collectDistinctPublicEndpointStrings(rawCoordAddrs, 8)
 
 		type coordTarget struct {
 			addr *net.UDPAddr
@@ -1566,6 +1712,7 @@ havePeer:
 					AggressivePunch: true,
 					PunchID:         pid,
 					PunchPlan:       &planCopy,
+					LocalAddrs:      coordLocalAddrs,
 				}
 				SignPunchCoordPacket(&coord, cfg.Token)
 				if ct.sec != "" {
@@ -1973,6 +2120,24 @@ havePeer:
 			if srvProbe != nil {
 				srvProbeSec = srvSecrets[normUDPAddrKey(srvProbe)]
 			}
+			getLiveDirectV4Targets := func() []*net.UDPAddr {
+				sigMu.Lock()
+				rawSnap := append([]CandidateEndpoint(nil), rawCandidates...)
+				sigMu.Unlock()
+				combined := make([]probedRoute, 0, len(rawSnap)+len(candidates))
+				combined = append(combined, candidates...)
+				for _, c := range rawSnap {
+					if isRelayRoute(c.Kind) {
+						continue
+					}
+					if ua, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
+						if nu := normalizeUDPAddr(ua); nu != nil && nu.Port > 0 {
+							combined = append(combined, probedRoute{cand: c, addr: nu})
+						}
+					}
+				}
+				return collectDirectV4TargetsFromProbed(combined)
+			}
 			poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, aggressiveOrchestratorConfig{
 				BindIP:             cfg.BindIP,
 				Room:               cfg.Room,
@@ -1982,6 +2147,18 @@ havePeer:
 				PunchSecret:        cfg.Token,
 				PunchID:            aggressivePID,
 				DirectV4Targets:    collectDirectV4TargetsFromProbed(candidates),
+				GetDirectV4Targets: getLiveDirectV4Targets,
+				GetClientLocalAddrs: func() []string {
+					sigMu.Lock()
+					defer sigMu.Unlock()
+					out := append([]string(nil), clientStunAddrs...)
+					for _, ua := range natObsByTarget {
+						if ua != nil {
+							out = append(out, ua.String())
+						}
+					}
+					return out
+				},
 				NoUsableRelay:      noUsableRelay,
 				AllowRelayDial:     allowRelayDial,
 				ClientNAT:          clientNAT,
@@ -2007,8 +2184,8 @@ havePeer:
 					defer sigMu.Unlock()
 					return hostNAT
 				},
-				SendPunchCoord: sendPunchCoord,
-				LogPrefix:      "[client]",
+				SendPunchCoordWithLocalAddrs: sendPunchCoordWithLocalAddrs,
+				LogPrefix:                    "[client]",
 			})
 			coordResendCancel()
 			if poolWon == nil || poolWon.conn == nil || poolWon.remote == nil {
@@ -2373,6 +2550,11 @@ havePeer:
 		replay:             replay,
 		clientNAT:          clientNAT,
 		hostNAT:            sessHostNAT,
+		stunLocalAddrs: func() []string {
+			sigMu.Lock()
+			defer sigMu.Unlock()
+			return append([]string(nil), clientStunAddrs...)
+		}(),
 		aggressiveNotifyCh: make(chan struct{}, 2),
 	}
 
@@ -4286,6 +4468,28 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	if stunSpecs == nil {
 		stunSpecs = defaultSTUNProbeAddrs
 	}
+	s.mu.Lock()
+	stunLocalCopy := append([]string(nil), s.stunLocalAddrs...)
+	s.mu.Unlock()
+	if len(stunLocalCopy) == 0 && ds != nil && ds.hasV4() && len(stunSpecs) > 0 && !hasLoopbackUDPAddr(srv4Copy) {
+		muxCtx, muxCancel := context.WithTimeout(ctx, 480*time.Millisecond)
+		obs, _, _ := probeSTUNTargetsViaMux(muxCtx, ds, cfg.BindIP, stunSpecs, nil, 380*time.Millisecond)
+		muxCancel()
+		if len(obs) > 0 {
+			var raw []string
+			for _, o := range obs {
+				if o != nil {
+					raw = append(raw, o.String())
+				}
+			}
+			stunLocalCopy = collectDistinctPublicEndpointStrings(raw, 6)
+			if len(stunLocalCopy) > 0 {
+				s.mu.Lock()
+				s.stunLocalAddrs = append([]string(nil), stunLocalCopy...)
+				s.mu.Unlock()
+			}
+		}
+	}
 	if natRes.Kind == "" || natRes.Kind == NATUnknown {
 		var extraSrv *net.UDPAddr
 		extraSec := ""
@@ -4299,7 +4503,15 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		s.mu.Unlock()
 	}
 
-	sendStreamCoord := func(plan AggressivePunchPlan) ([]CandidateEndpoint, *NATDetectionResult, bool) {
+	buildCoordLocalAddrs := func(extra []string) []string {
+		var raw []string
+		raw = append(raw, extra...)
+		raw = append(raw, stunLocalCopy...)
+		raw = append(raw, natRes.ObservedAddrs...)
+		return collectDistinctPublicEndpointStrings(raw, 8)
+	}
+
+	sendStreamCoord := func(plan AggressivePunchPlan, coordLocalAddrs []string) ([]CandidateEndpoint, *NATDetectionResult, bool) {
 		if qConn == nil || qConn.Context().Err() != nil {
 			return nil, nil, false
 		}
@@ -4314,7 +4526,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		if _, err := st.Write([]byte{streamTypePunchCoord}); err != nil {
 			return nil, nil, false
 		}
-		if err := writeLenPrefixedJSON(st, punchCoordStreamReq{Plan: plan}); err != nil {
+		if err := writeLenPrefixedJSON(st, punchCoordStreamReq{Plan: plan, LocalAddrs: coordLocalAddrs}); err != nil {
 			return nil, nil, false
 		}
 		var resp punchCoordStreamResp
@@ -4324,7 +4536,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		return resp.Candidates, resp.HostNat, resp.Ok
 	}
 
-	sendUDPCoord := func(plan AggressivePunchPlan) {
+	sendUDPCoord := func(plan AggressivePunchPlan, coordLocalAddrs []string) {
 		if ds == nil || len(srv4Copy) == 0 {
 			return
 		}
@@ -4343,6 +4555,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 				PunchID:         plan.PunchID,
 				PunchPlan:       &plan,
 				AggressivePunch: true,
+				LocalAddrs:      coordLocalAddrs,
 			}
 			signServerControlPacket(&pkt, sec)
 			SignPunchCoordPacket(&pkt, cfg.Token)
@@ -4354,7 +4567,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	if freshCands, discHostNAT, ok := sendStreamCoord(AggressivePunchPlan{
 		Action:  "discover",
 		PunchID: NewNonceHex()[:16],
-	}); ok {
+	}, buildCoordLocalAddrs(nil)); ok {
 		if len(freshCands) > 0 {
 			s.ingestPeerCandidates(freshCands, "")
 		}
@@ -4366,17 +4579,20 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		}
 	}
 
-	s.mu.Lock()
-	var probed []probedRoute
-	for _, st := range s.probeRoutes {
-		if st == nil || st.addr == nil {
-			continue
+	collectSessionDirectV4Targets := func() []*net.UDPAddr {
+		s.mu.Lock()
+		var probed []probedRoute
+		for _, st := range s.probeRoutes {
+			if st == nil || st.addr == nil {
+				continue
+			}
+			probed = append(probed, probedRoute{cand: st.cand, addr: st.addr})
 		}
-		probed = append(probed, probedRoute{cand: st.cand, addr: st.addr})
+		s.mu.Unlock()
+		return collectDirectV4TargetsFromProbed(probed)
 	}
-	s.mu.Unlock()
 
-	directTargets := collectDirectV4TargetsFromProbed(probed)
+	directTargets := collectSessionDirectV4Targets()
 	if len(directTargets) == 0 {
 		return
 	}
@@ -4398,29 +4614,46 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		dur     time.Duration
 	}
 	var steps []stepSpec
+	hostHasMultiEgress := len(collectHostSeedsForReverse(curHostNAT, directTargets)) > 1
 	switch {
 	case (curHostNAT.Kind == NATEasySymInc || curHostNAT.Kind == NATEasySymDec) && natRes.Kind != NATHardSym:
 		steps = []stepSpec{
 			{act: "reverse_easy", reverse: true, span: 120, stepDir: curHostNAT.StepDir, round: 1, dur: 2400 * time.Millisecond},
 			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 800, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
 		}
 	case curHostNAT.Kind == NATHardSym:
 		steps = []stepSpec{
-			{act: "host_pool", reverse: true, span: 800, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 800, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 		}
 	case natRes.Kind == NATEasySymInc:
-		steps = []stepSpec{
-			{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
-			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+		if hostHasMultiEgress {
+			steps = []stepSpec{
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+			}
+		} else {
+			steps = []stepSpec{
+				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+			}
 		}
 	case natRes.Kind == NATEasySymDec:
-		steps = []stepSpec{
-			{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
-			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+		if hostHasMultiEgress {
+			steps = []stepSpec{
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+			}
+		} else {
+			steps = []stepSpec{
+				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+			}
 		}
 	case natRes.Kind == NATCone:
 		steps = []stepSpec{
@@ -4429,14 +4662,22 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			{act: "easy_sym", poolSz: 24, span: 160, stepDir: 1, round: 3, dur: 2800 * time.Millisecond},
 		}
 	default:
-		steps = []stepSpec{
-			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond},
-			{act: "hard_sym", poolSz: 64, span: 480, stepDir: 0, round: 2, dur: 4800 * time.Millisecond},
+		if hostHasMultiEgress {
+			steps = []stepSpec{
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 480, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+			}
+		} else {
+			steps = []stepSpec{
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 480, stepDir: 0, round: 2, dur: 4800 * time.Millisecond},
+			}
 		}
 	}
 
-	buildCoordSender := func(pid string, stp stepSpec, seed uint32, coordSpan int) func(pubIP string, basePort int) {
-		return func(pubIP string, basePort int) {
+	buildCoordSender := func(pid string, stp stepSpec, seed uint32, coordSpan int) func(pubIP string, basePort int, extraAddrs []string) {
+		return func(pubIP string, basePort int, extraAddrs []string) {
 			effPub := pubIP
 			if effPub == "" {
 				effPub = natRes.PublicIP
@@ -4460,8 +4701,9 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 				PortSeed:   seed,
 				DurationMs: int(stp.dur.Milliseconds()),
 			}
-			go sendStreamCoord(plan)
-			sendUDPCoord(plan)
+			coordLocalAddrs := buildCoordLocalAddrs(extraAddrs)
+			go sendStreamCoord(plan, coordLocalAddrs)
+			sendUDPCoord(plan, coordLocalAddrs)
 		}
 	}
 
@@ -4471,9 +4713,15 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		}
 		s.mu.Lock()
 		stillOn := s.cfg.AggressivePunch && isRelayRoute(s.activeRoute)
+		if s.hostNAT.Kind != "" && s.hostNAT.Kind != NATUnknown {
+			curHostNAT = s.hostNAT
+		}
 		s.mu.Unlock()
 		if !stillOn {
 			return
+		}
+		if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
+			directTargets = latest
 		}
 
 		pid := NewNonceHex()[:16]
@@ -4484,57 +4732,57 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		var res *aggressivePoolResult
 		var err error
 		if stp.reverse {
-			var hostIP net.IP
-			if curHostNAT.PublicIP != "" {
-				if p := net.ParseIP(strings.Trim(curHostNAT.PublicIP, "[]")); p != nil {
-					hostIP = p.To4()
-				}
-			}
-			if hostIP == nil {
-				hostIP = directTargets[0].IP.To4()
-			}
-			hostBasePort := curHostNAT.BasePort
-			if hostBasePort <= 0 || hostBasePort > 65535 {
-				hostBasePort = directTargets[0].Port
-			}
-			if hostIP == nil || hostBasePort <= 0 {
-				continue
-			}
 			scanAct := "easy_sym"
 			coordSpan := stp.span
 			if stp.act == "host_pool" {
-				scanAct = "hard_sym"
+				scanAct = "host_pool"
 				coordSpan = aggressiveHostPoolMaxSize
 			}
-			scanPorts := buildAggressiveScanPorts(&AggressivePunchPlan{
-				Action:   scanAct,
-				BasePort: hostBasePort,
-				StepDir:  stp.stepDir,
-				PortSpan: stp.span,
-				PortSeed: seed,
-			})
-			if len(scanPorts) == 0 {
+			buildUpgradeScan := func() ([]*net.UDPAddr, string) {
+				s.mu.Lock()
+				hn := s.hostNAT
+				s.mu.Unlock()
+				if hn.Kind != "" && hn.Kind != NATUnknown {
+					curHostNAT = hn
+				}
+				if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
+					directTargets = latest
+				}
+				seeds := collectHostSeedsForReverse(curHostNAT, directTargets)
+				if len(seeds) == 0 {
+					return nil, ""
+				}
+				addrs, uSeeds := buildMultiTargetReverseScanAddrs(seeds, scanAct, stp.stepDir, stp.span, stp.round, seed)
+				return addrs, joinHostSeedSig(uSeeds)
+			}
+			scanAddrs, _ := buildUpgradeScan()
+			if len(scanAddrs) == 0 {
 				continue
 			}
-			res, err = runReverseAggressiveScan(
+			var refreshFn func() ([]*net.UDPAddr, string)
+			if stp.act == "host_pool" {
+				refreshFn = buildUpgradeScan
+			}
+			res, err = runReverseAggressiveScanTargetsDynamicWithPurpose(
 				ctx,
 				cfg.BindIP,
 				stp.dur,
 				cfg.Room,
 				s.identity.Fingerprint,
 				hostFP,
+				"ldq-punch",
 				cfg.Token,
 				pid,
-				hostIP,
-				scanPorts,
+				scanAddrs,
 				stp.act == "host_pool",
 				srvProbe,
 				srvProbeSec,
 				stunSpecs,
 				buildCoordSender(pid, stp, seed, coordSpan),
+				refreshFn,
 			)
 		} else {
-			res, err = runAggressivePunchPool(
+			res, err = runAggressivePunchPoolMultiMappedWithPurpose(
 				ctx,
 				cfg.BindIP,
 				stp.poolSz,
@@ -4542,11 +4790,13 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 				cfg.Room,
 				s.identity.Fingerprint,
 				hostFP,
+				"ldq-punch",
 				cfg.Token,
 				pid,
 				directTargets,
 				srvProbe,
 				srvProbeSec,
+				stunSpecs,
 				buildCoordSender(pid, stp, seed, stp.span),
 			)
 		}

@@ -146,19 +146,27 @@ type HostService struct {
 	aggSlotDone         chan struct{}
 	aggSlotFP           string
 	aggPunchSeen        map[string]time.Time
-	hostNatMu           sync.Mutex
-	hostNatProbeMu      sync.Mutex
-	hostNatObsByTarget  map[string]*net.UDPAddr
-	hostNatSecrets      map[string]string
-	hostNatProbeTargets []*net.UDPAddr
-	hostNatProbeSeen    map[string]bool
-	hostNatProbeSeqGen  int
-	hostNatObsCh        chan struct{}
-	hostNatResult       NATDetectionResult
-	hostNatUpdatedAt    time.Time
-	hostNatRefreshing   atomic.Bool
-	hostNatSent         map[string]time.Time
-	hostNatLastLog      string
+	hostNatMu              sync.Mutex
+	hostNatProbeMu         sync.Mutex
+	hostNatObsByTarget     map[string]*net.UDPAddr
+	hostNatSecrets         map[string]string
+	hostNatProbeTargets    []*net.UDPAddr
+	hostNatProbeSeen       map[string]bool
+	hostNatProbeSeqGen     int
+	hostNatObsCh           chan struct{}
+	hostNatResult          NATDetectionResult
+	hostNatUpdatedAt       time.Time
+	hostNatRefreshing      atomic.Bool
+	hostNatSent            map[string]time.Time
+	hostNatLastLog         string
+	hostStunEgress             []string
+	hostExtraEgressObs         []EgressNATObservation
+	hostNatHasDynamicExtra     bool
+	hostStunSecondaryUpdatedAt time.Time
+	hostSecondarySTUNTargets   map[string]*net.UDPAddr
+	hostStunLastIPSet          string
+	clientPubMu            sync.Mutex
+	clientPublicEPs        map[string][]clientRecordedPubEP
 	pairPunchSecretsMu  sync.Mutex
 	pairPunchSecrets    map[string]string
 	ephemMu             sync.Mutex
@@ -355,6 +363,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		hostNatSecrets:     make(map[string]string),
 		hostNatProbeSeen:   make(map[string]bool),
 		hostNatObsCh:       make(chan struct{}, 8),
+		clientPublicEPs:    make(map[string][]clientRecordedPubEP),
 		ephemClosers:       make(map[uint64]func()),
 		famHealth: map[string]*familyRegHealth{
 			"v4": {createdAt: now},
@@ -671,33 +680,313 @@ func (h *HostService) effectiveServerAddrString() string {
 	return RelayServerAddrsString(h.effectiveRelayEntries(), 34880)
 }
 
-func (h *HostService) collectAdvertiseLocalAddrs() []string {
-	ds := h.currentTransport()
-	addrs := ds.localAddrs()
-	if ds != nil {
-		if ds.boundV4 == "127.0.0.1" && ds.port4() > 0 {
-			addrs = append(addrs, net.JoinHostPort("127.0.0.1", strconv.Itoa(ds.port4())))
+type clientRecordedPubEP struct {
+	addr       *net.UDPAddr
+	recordedAt time.Time
+}
+
+func (h *HostService) recordClientPublicAddrs(clientFP string, rawAddrs ...string) {
+	if h == nil || len(rawAddrs) == 0 {
+		return
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	if normFP == "" {
+		return
+	}
+	eps := collectDistinctPublicEndpointsFromStrings(rawAddrs, 8)
+	if len(eps) == 0 {
+		return
+	}
+	now := time.Now()
+	h.clientPubMu.Lock()
+	if h.clientPublicEPs == nil {
+		h.clientPublicEPs = make(map[string][]clientRecordedPubEP)
+	}
+	for fp, list := range h.clientPublicEPs {
+		var kept []clientRecordedPubEP
+		for _, item := range list {
+			if item.addr != nil && now.Sub(item.recordedAt) <= 90*time.Second {
+				kept = append(kept, item)
+			}
 		}
-		if ds.boundV6 == "::1" && ds.port6() > 0 {
-			addrs = append(addrs, formatHostPort("::1", ds.port6()))
+		if len(kept) == 0 {
+			delete(h.clientPublicEPs, fp)
+		} else {
+			h.clientPublicEPs[fp] = kept
 		}
 	}
+	if _, exists := h.clientPublicEPs[normFP]; !exists && len(h.clientPublicEPs) >= 16 {
+		for fp := range h.clientPublicEPs {
+			delete(h.clientPublicEPs, fp)
+			break
+		}
+	}
+	cur := h.clientPublicEPs[normFP]
+	// Merge newly observed endpoints at the front, preserving latest port per distinct public IP.
+	byIP := make(map[string]clientRecordedPubEP, len(cur)+len(eps))
+	var order []string
+	for i := len(eps) - 1; i >= 0; i-- {
+		ep := eps[i]
+		if ep == nil || ep.IP == nil {
+			continue
+		}
+		ipStr := ep.IP.String()
+		byIP[ipStr] = clientRecordedPubEP{addr: copyUDPAddr(ep), recordedAt: now}
+	}
+	for _, ep := range eps {
+		if ep == nil || ep.IP == nil {
+			continue
+		}
+		ipStr := ep.IP.String()
+		found := false
+		for _, k := range order {
+			if k == ipStr {
+				found = true
+				break
+			}
+		}
+		if !found {
+			order = append(order, ipStr)
+		}
+	}
+	for _, item := range cur {
+		if item.addr == nil || item.addr.IP == nil {
+			continue
+		}
+		ipStr := item.addr.IP.String()
+		if _, hasNew := byIP[ipStr]; !hasNew {
+			byIP[ipStr] = item
+			order = append(order, ipStr)
+		}
+	}
+	if len(order) > 6 {
+		order = order[:6]
+	}
+	merged := make([]clientRecordedPubEP, 0, len(order))
+	for _, ipStr := range order {
+		merged = append(merged, byIP[ipStr])
+	}
+	h.clientPublicEPs[normFP] = merged
+	h.clientPubMu.Unlock()
+}
+
+func (h *HostService) getClientPublicEndpoints(clientFP string) []*net.UDPAddr {
+	if h == nil {
+		return nil
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	if normFP == "" {
+		return nil
+	}
+	now := time.Now()
+	h.clientPubMu.Lock()
+	list := h.clientPublicEPs[normFP]
+	out := make([]*net.UDPAddr, 0, len(list))
+	for _, item := range list {
+		if item.addr != nil && now.Sub(item.recordedAt) <= 90*time.Second {
+			out = append(out, copyUDPAddr(item.addr))
+		}
+	}
+	h.clientPubMu.Unlock()
+	return out
+}
+
+func (h *HostService) collectAdvertiseLocalAddrs() []string {
+	ds := h.currentTransport()
+	rawLocal := ds.localAddrs()
+	if ds != nil {
+		if ds.boundV4 == "127.0.0.1" && ds.port4() > 0 {
+			rawLocal = append(rawLocal, net.JoinHostPort("127.0.0.1", strconv.Itoa(ds.port4())))
+		}
+		if ds.boundV6 == "::1" && ds.port6() > 0 {
+			rawLocal = append(rawLocal, formatHostPort("::1", ds.port6()))
+		}
+	}
+
+	h.healthMu.Lock()
+	pubV4 := h.lastObservedPub["v4"]
+	h.healthMu.Unlock()
+	primaryIP := ""
+	if pubV4 != "" {
+		if ua, err := net.ResolveUDPAddr("udp4", pubV4); err == nil && ua.IP != nil {
+			primaryIP = ua.IP.String()
+		}
+	}
+
+	h.upnpMu.Lock()
+	u := h.upnp
+	h.upnpMu.Unlock()
+	upnpExt := u.ExternalAddr()
+
+	h.hostNatMu.Lock()
+	stunEgress := append([]string(nil), h.hostStunEgress...)
+	h.hostNatMu.Unlock()
+
+	var secondaryWAN []string
+	var primaryWAN []string
+	seen := make(map[string]bool)
+	appendUnique := func(dst *[]string, raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || seen[trimmed] {
+			return
+		}
+		for k := range seen {
+			if sameUDPAddrString(k, trimmed) {
+				return
+			}
+		}
+		seen[trimmed] = true
+		*dst = append(*dst, trimmed)
+	}
+
+	for _, ep := range stunEgress {
+		ua, err := net.ResolveUDPAddr("udp4", ep)
+		if err != nil || ua == nil || ua.IP == nil || !isPublicRoutableIPv4(ua.IP) {
+			continue
+		}
+		if primaryIP != "" && ua.IP.String() == primaryIP {
+			appendUnique(&primaryWAN, ep)
+		} else {
+			appendUnique(&secondaryWAN, ep)
+		}
+	}
+	if upnpExt != "" {
+		appendUnique(&primaryWAN, upnpExt)
+	}
+
+	addrs := make([]string, 0, len(secondaryWAN)+len(primaryWAN)+len(rawLocal))
+	// Prioritize secondary policy-routed WAN endpoints ahead of private LAN addresses so
+	// server.go's 8-entry LocalAddrs cap never truncates secondary ISP egresses.
+	addrs = append(addrs, secondaryWAN...)
+	addrs = append(addrs, primaryWAN...)
+	for _, a := range rawLocal {
+		appendUnique(&addrs, a)
+	}
+	return addrs
+}
+
+func (h *HostService) collectHostCoordLocalAddrs(nat NATDetectionResult) []string {
+	var raw []string
+	h.hostNatMu.Lock()
+	for _, ex := range h.hostExtraEgressObs {
+		if ex.PublicIP != "" && ex.BasePort > 0 && ex.PublicIP != nat.PublicIP {
+			raw = append(raw, net.JoinHostPort(ex.PublicIP, strconv.Itoa(ex.BasePort)))
+		}
+	}
+	for _, ep := range h.hostStunEgress {
+		raw = append(raw, ep)
+	}
+	h.hostNatMu.Unlock()
+	raw = append(raw, nat.ObservedAddrs...)
 	h.upnpMu.Lock()
 	u := h.upnp
 	h.upnpMu.Unlock()
 	if ext := u.ExternalAddr(); ext != "" {
-		dup := false
-		for _, a := range addrs {
-			if sameUDPAddrString(a, ext) {
-				dup = true
-				break
+		raw = append(raw, ext)
+	}
+	return collectDistinctPublicEndpointStrings(raw, 8)
+}
+
+func (h *HostService) collectClientAggressiveTargets(
+	normFP string,
+	plan *AggressivePunchPlan,
+	fallbackRemote *net.UDPAddr,
+	extraLocalAddrs []string,
+) []*net.UDPAddr {
+	if len(extraLocalAddrs) > 0 {
+		h.recordClientPublicAddrs(normFP, extraLocalAddrs...)
+	}
+	allowLoop := h.allowsLoopbackAggressiveTarget(fallbackRemote)
+	targetIP := validateAggressiveTargetIP(plan.PublicIP, fallbackRemote, allowLoop)
+	singlePortPerIP := plan.Action == "host_pool" || plan.Action == "reverse_easy"
+	const maxDistinctIPs = 4
+
+	var out []*net.UDPAddr
+	seenAddr := make(map[string]bool)
+	seenIP := make(map[string]bool)
+	addEP := func(ep *net.UDPAddr) {
+		norm := normalizeUDPAddr(ep)
+		if norm == nil || norm.IP == nil || norm.Port <= 0 || norm.Port > 65535 {
+			return
+		}
+		v4 := norm.IP.To4()
+		if v4 == nil {
+			return
+		}
+		if !isPublicRoutableIPv4(v4) && !(allowLoop && v4.IsLoopback()) && !(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return
+		}
+		ipStr := v4.String()
+		if seenIP[ipStr] && singlePortPerIP {
+			return
+		}
+		if !seenIP[ipStr] && len(seenIP) >= maxDistinctIPs {
+			return
+		}
+		k := norm.String()
+		if seenAddr[k] {
+			return
+		}
+		seenIP[ipStr] = true
+		seenAddr[k] = true
+		out = append(out, norm)
+	}
+
+	if targetIP != nil && plan.BasePort > 0 && plan.BasePort <= 65535 {
+		addEP(&net.UDPAddr{IP: targetIP, Port: plan.BasePort})
+	}
+	extraEPs := collectDistinctPublicEndpointsFromStrings(extraLocalAddrs, 8)
+	var deferredExtra []*net.UDPAddr
+	for _, ep := range extraEPs {
+		if singlePortPerIP && plan.BasePort > 0 && plan.BasePort <= 65535 {
+			diff := ep.Port - plan.BasePort
+			if diff < -32 || diff > 32 {
+				// Likely came from firstConn (clientNAT/natObsByTarget) merged into LocalAddrs; remap its IP to revConn BasePort after fresh revConn entries.
+				deferredExtra = append(deferredExtra, ep)
+				continue
 			}
 		}
-		if !dup {
-			addrs = append(addrs, ext)
+		addEP(ep)
+	}
+
+	addHistorical := func(ep *net.UDPAddr) {
+		norm := normalizeUDPAddr(ep)
+		if norm == nil || norm.IP == nil {
+			return
+		}
+		v4 := norm.IP.To4()
+		if v4 == nil {
+			return
+		}
+		if singlePortPerIP && plan.BasePort > 0 && plan.BasePort <= 65535 {
+			// Single revConn preserves source port across destinations, so prefer active BasePort over stale historical ports.
+			addEP(&net.UDPAddr{IP: net.IPv4(v4[0], v4[1], v4[2], v4[3]).To4(), Port: plan.BasePort})
+			return
+		}
+		addEP(norm)
+	}
+	for _, ep := range deferredExtra {
+		addHistorical(ep)
+	}
+	if fallbackRemote != nil && fallbackRemote.Port > 0 {
+		addHistorical(fallbackRemote)
+	}
+	for _, ep := range h.getClientPublicEndpoints(normFP) {
+		addHistorical(ep)
+	}
+	if !singlePortPerIP && plan.BasePort > 0 && plan.BasePort <= 65535 {
+		ips := make([]string, 0, len(seenIP))
+		for k := range seenIP {
+			ips = append(ips, k)
+		}
+		sort.Strings(ips)
+		for _, ipStr := range ips {
+			if p := net.ParseIP(ipStr).To4(); p != nil {
+				addEP(&net.UDPAddr{IP: p, Port: plan.BasePort})
+			}
 		}
 	}
-	return addrs
+	return out
 }
 
 func (h *HostService) StartPairing() (PairingStatusReply, error) {
@@ -2042,7 +2331,9 @@ func (h *HostService) Run(ctx context.Context) error {
 				}
 				if pkt.PunchPlan != nil {
 					planCopy := *pkt.PunchPlan
-					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSecret)
+					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSecret, pkt.LocalAddrs...)
+				} else if len(pkt.LocalAddrs) > 0 {
+					h.recordClientPublicAddrs(pkt.CertFP, pkt.LocalAddrs...)
 				}
 				return
 			}
@@ -2130,6 +2421,18 @@ func (h *HostService) Run(ctx context.Context) error {
 					}
 				}
 				if !h.ignorePunch && pkt.Mode != ModeRelay {
+					var rawPeerPubs []string
+					for _, c := range pkt.Candidates {
+						if !isRelayRoute(c.Kind) && c.Addr != "" {
+							rawPeerPubs = append(rawPeerPubs, c.Addr)
+						}
+					}
+					rawPeerPubs = append(rawPeerPubs, pkt.LocalAddrs...)
+					if pkt.PeerPublic != "" {
+						rawPeerPubs = append(rawPeerPubs, pkt.PeerPublic)
+					}
+					h.recordClientPublicAddrs(pkt.PeerFP, rawPeerPubs...)
+
 					var punchTargets []*net.UDPAddr
 					seenPunch := make(map[string]bool)
 					addTarget := func(rawAddr string) {
@@ -2144,15 +2447,9 @@ func (h *HostService) Run(ctx context.Context) error {
 							}
 						}
 					}
-					for _, c := range pkt.Candidates {
-						if !isRelayRoute(c.Kind) {
-							addTarget(c.Addr)
-						}
+					for _, r := range rawPeerPubs {
+						addTarget(r)
 					}
-					for _, l := range pkt.LocalAddrs {
-						addTarget(l)
-					}
-					addTarget(pkt.PeerPublic)
 
 					if len(punchTargets) > 0 {
 						var punchPurpose, punchSecret, sessionKey string
@@ -2335,7 +2632,7 @@ func (h *HostService) Run(ctx context.Context) error {
 					if !isRelayedProbe {
 						fb = udpRemote
 					}
-					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSec)
+					go h.handleAggressivePunchPlan(&planCopy, pkt.CertFP, fb, coordSec, pkt.LocalAddrs...)
 				}
 			}
 			pong := ControlPacket{
@@ -2992,7 +3289,11 @@ func (h *HostService) isHostNatCacheFreshLocked() bool {
 	if h.hostNatResult.Kind == "" || h.hostNatResult.Kind == NATUnknown || h.hostNatUpdatedAt.IsZero() {
 		return false
 	}
-	return time.Since(h.hostNatUpdatedAt) < hostNatCacheTTL(h.hostNatResult.Kind)
+	ttl := hostNatCacheTTL(h.hostNatResult.Kind)
+	if h.hostNatHasDynamicExtra && ttl > 25*time.Second {
+		ttl = 25 * time.Second
+	}
+	return time.Since(h.hostNatUpdatedAt) < ttl
 }
 
 func (h *HostService) maybeRefreshStaleEasyHostNAT(clientFP, punchID string) {
@@ -3004,8 +3305,14 @@ func (h *HostService) maybeRefreshStaleEasyHostNATWithSecret(clientFP, punchID, 
 		return
 	}
 	h.hostNatMu.Lock()
-	shouldRefresh := (h.hostNatResult.Kind == NATEasySymInc || h.hostNatResult.Kind == NATEasySymDec) &&
-		(h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 4*time.Second)
+	isDynamic := h.hostNatResult.Kind == NATEasySymInc || h.hostNatResult.Kind == NATEasySymDec || h.hostNatHasDynamicExtra
+	missingMultiEgress := len(h.hostStunEgress) < 2
+	shouldRefresh := false
+	if isDynamic {
+		shouldRefresh = h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 1200*time.Millisecond
+	} else if missingMultiEgress {
+		shouldRefresh = h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 4*time.Second
+	}
 	if shouldRefresh {
 		h.hostNatUpdatedAt = time.Time{}
 	}
@@ -3041,6 +3348,10 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 		return cached
 	}
 	staleFallback := h.hostNatResult
+	prevStunEgress := append([]string(nil), h.hostStunEgress...)
+	prevExtraObs := append([]EgressNATObservation(nil), h.hostExtraEgressObs...)
+	prevHasDynamicExtra := h.hostNatHasDynamicExtra
+	prevSecondaryAt := h.hostStunSecondaryUpdatedAt
 	obsCount := len(h.hostNatObsByTarget)
 	h.hostNatMu.Unlock()
 
@@ -3079,7 +3390,55 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 	if h.identity != nil {
 		hostFP = h.identity.Fingerprint
 	}
-	res := detectNATWithFallback(ctx, h.cfg.BindIP, sameSockObs, extraSrv, h.cfg.Room, hostFP, extraSec, stunSpecs)
+	dsCur := h.currentTransport()
+	fallbackSTUNSpecs := stunSpecs
+	if dsCur != nil && dsCur.hasV4() && len(stunSpecs) > 0 && len(sameSockObs) >= 2 && !hasLoopbackUDPAddr(sameSockObs) {
+		// mux4 STUN probing + analyzePerEgressNAT immediately follows; skip duplicate 480ms STUN socket probe here.
+		fallbackSTUNSpecs = nil
+	}
+	res := detectNATWithFallback(ctx, h.cfg.BindIP, sameSockObs, extraSrv, h.cfg.Room, hostFP, extraSec, fallbackSTUNSpecs)
+	var stunEgress []string
+	var extraEgress []EgressNATObservation
+	hasDynamicExtra := false
+	freshSecondaryTargets := make(map[string]*net.UDPAddr)
+	if dsCur != nil && dsCur.hasV4() && len(stunSpecs) > 0 && !hasLoopbackUDPAddr(sameSockObs) {
+		muxCtx, muxCancel := context.WithTimeout(ctx, 950*time.Millisecond)
+		muxObs, obsByIP, firstTargetByIP := probeSTUNTargetsViaMux(muxCtx, dsCur, h.cfg.BindIP, stunSpecs, nil, 520*time.Millisecond)
+		if len(obsByIP) > 0 {
+			extraEgress = analyzePerEgressNAT(muxCtx, h.cfg.BindIP, obsByIP, firstTargetByIP, res.PublicIP)
+		}
+		muxCancel()
+
+		for ipStr, ft := range firstTargetByIP {
+			if ipStr != "" && ipStr != res.PublicIP && ft != nil {
+				freshSecondaryTargets[ipStr] = copyUDPAddr(ft)
+			}
+		}
+		freshDynamicEP := make(map[string]bool)
+		var rawEgress []*net.UDPAddr
+		for _, ex := range extraEgress {
+			if ex.PublicIP != "" && ex.PublicIP != res.PublicIP && ex.Kind != NATCone {
+				hasDynamicExtra = true
+			}
+			if ip := net.ParseIP(ex.PublicIP).To4(); ip != nil && ex.BasePort > 0 && ex.BasePort <= 65535 {
+				rawEgress = append(rawEgress, &net.UDPAddr{IP: ip, Port: ex.BasePort})
+				if ex.Kind != NATUnknown {
+					freshDynamicEP[ex.PublicIP] = true
+				}
+			}
+		}
+		// Skip stale long-lived mux4 NAT mappings when a fresh extra ephemeral socket already measured that WAN's current port.
+		for _, mo := range muxObs {
+			if mo != nil {
+				if v4 := mo.IP.To4(); v4 != nil && freshDynamicEP[v4.String()] {
+					continue
+				}
+			}
+			rawEgress = append(rawEgress, mo)
+		}
+		res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, rawEgress)
+		stunEgress = collectDistinctPublicEndpointStrings(res.ObservedAddrs, 8)
+	}
 	if res.Kind == "" {
 		res.Kind = NATUnknown
 	}
@@ -3095,15 +3454,65 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 		}
 	}
 	if res.Kind != NATUnknown {
-		sig := fmt.Sprintf("%s|%s|%d|%d", res.Kind, res.PublicIP, res.BasePort, res.StepDir)
+		var secondaryIPs []string
+		for _, ep := range stunEgress {
+			if ua, err := net.ResolveUDPAddr("udp4", ep); err == nil && ua.IP != nil {
+				ipStr := ua.IP.String()
+				if ipStr != res.PublicIP {
+					secondaryIPs = append(secondaryIPs, ipStr)
+				}
+			}
+		}
+		// Retain recently discovered secondary WAN endpoints across transient STUN jitter.
+		secUpdatedAt := prevSecondaryAt
+		if len(secondaryIPs) > 0 {
+			secUpdatedAt = time.Now()
+		} else if len(prevStunEgress) > 0 && !prevSecondaryAt.IsZero() && time.Since(prevSecondaryAt) < 45*time.Second {
+			var kept []*net.UDPAddr
+			for _, ep := range prevStunEgress {
+				if ua, err := net.ResolveUDPAddr("udp4", ep); err == nil && ua.IP != nil && ua.IP.String() != res.PublicIP {
+					kept = append(kept, ua)
+					secondaryIPs = append(secondaryIPs, ua.IP.String())
+				}
+			}
+			if len(kept) > 0 {
+				res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, kept)
+				stunEgress = collectDistinctPublicEndpointStrings(res.ObservedAddrs, 8)
+				if len(extraEgress) == 0 && len(prevExtraObs) > 0 {
+					extraEgress = prevExtraObs
+				}
+				if prevHasDynamicExtra {
+					hasDynamicExtra = true
+				}
+			}
+		}
+		sort.Strings(secondaryIPs)
+		ipSetSig := strings.Join(secondaryIPs, ",")
+		sig := fmt.Sprintf("%s|%s|%d|%d|%s", res.Kind, res.PublicIP, res.BasePort, res.StepDir, ipSetSig)
+
 		h.hostNatMu.Lock()
+		prevIPSet := h.hostStunLastIPSet
 		h.hostNatResult = res
 		h.hostNatUpdatedAt = time.Now()
+		h.hostStunEgress = stunEgress
+		h.hostExtraEgressObs = extraEgress
+		h.hostNatHasDynamicExtra = hasDynamicExtra
+		h.hostStunSecondaryUpdatedAt = secUpdatedAt
+		if len(freshSecondaryTargets) > 0 {
+			h.hostSecondarySTUNTargets = freshSecondaryTargets
+		}
+		h.hostStunLastIPSet = ipSetSig
 		shouldLog := sig != h.hostNatLastLog
 		if shouldLog {
 			h.hostNatLastLog = sig
 		}
 		h.hostNatMu.Unlock()
+		if ipSetSig != "" && ipSetSig != prevIPSet {
+			select {
+			case h.regNotifyCh <- struct{}{}:
+			default:
+			}
+		}
 		if shouldLog {
 			log.Printf("[host] 🔍 本机 NAT 类型已识别: kind=%s pub=%s basePort=%d step=%d obs=%v",
 				res.Kind, res.PublicIP, res.BasePort, res.StepDir, res.ObservedAddrs)
@@ -3141,7 +3550,7 @@ func (h *HostService) maybeRefreshHostNATAsync(force bool) {
 	}
 	go func() {
 		defer h.hostNatRefreshing.Store(false)
-		natCtx, cancel := context.WithTimeout(baseCtx, 1200*time.Millisecond)
+		natCtx, cancel := context.WithTimeout(baseCtx, 1800*time.Millisecond)
 		defer cancel()
 		_ = h.detectHostNAT(natCtx)
 	}()
@@ -3275,12 +3684,20 @@ func (h *HostService) sendHostNATCoordReply(clientFP, punchID, coordSecret strin
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	natCtx, natCancel := context.WithTimeout(baseCtx, 1100*time.Millisecond)
+	natCtx, natCancel := context.WithTimeout(baseCtx, 1500*time.Millisecond)
 	nat := h.detectHostNAT(natCtx)
 	natCancel()
 	if h.isClosed() || nat.Kind == "" || nat.Kind == NATUnknown {
 		return
 	}
+	h.pushHostNATPacket(clientFP, pid, signSec, pairKey, nat)
+}
+
+func (h *HostService) pushHostNATPacket(clientFP, punchID, signSec, pairKey string, nat NATDetectionResult) {
+	if h == nil || h.isClosed() || signSec == "" || nat.Kind == "" || nat.Kind == NATUnknown {
+		return
+	}
+	pid := sanitizePunchID(punchID)
 	if pid == "" {
 		pid = NewNonceHex()[:16]
 	}
@@ -3307,6 +3724,8 @@ func (h *HostService) sendHostNATCoordReply(clientFP, punchID, coordSecret strin
 		PairKey:         pairKey,
 		AggressivePunch: true,
 		PunchID:         pid,
+		LocalAddrs:      h.collectHostCoordLocalAddrs(nat),
+		Candidates:      h.collectHostAggressiveCandidates(),
 		PunchPlan: &AggressivePunchPlan{
 			Action:    "host_nat",
 			PunchID:   pid,
@@ -3365,7 +3784,7 @@ func (h *HostService) handlePunchCoordStream(conn *quic.Conn, stream *quic.Strea
 		}
 	}
 	planCopy := req.Plan
-	go h.handleAggressivePunchPlan(&planCopy, clientFP, fb, h.cfg.Token)
+	go h.handleAggressivePunchPlan(&planCopy, clientFP, fb, h.cfg.Token, req.LocalAddrs...)
 }
 
 func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, peerFP, punchID, purpose, secret string) {
@@ -3463,14 +3882,17 @@ func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, pee
 	}()
 }
 
-func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clientFP string, fallbackRemote *net.UDPAddr, coordSecret string) {
+func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clientFP string, fallbackRemote *net.UDPAddr, coordSecret string, extraLocalAddrs ...string) {
 	if h == nil || plan == nil || h.ignorePunch || h.isUpdating() || h.isClosed() {
 		return
+	}
+	normFP := NormalizeFingerprint(clientFP)
+	if len(extraLocalAddrs) > 0 {
+		h.recordClientPublicAddrs(normFP, extraLocalAddrs...)
 	}
 	if plan.Action == "discover" || plan.Action == "host_nat" {
 		return
 	}
-	normFP := NormalizeFingerprint(clientFP)
 	purpose, punchSecret, isPairing, ok := h.resolveAggressivePunchAuth(normFP, coordSecret)
 	if !ok {
 		return
@@ -3500,37 +3922,77 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	h.aggPunchMu.Unlock()
 
 	if plan.Action == "burst" {
+		h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
 		go h.sendHostNATCoordReply(normFP, pid, punchSecret)
 	}
 
-	targetIP := validateAggressiveTargetIP(plan.PublicIP, fallbackRemote, h.allowsLoopbackAggressiveTarget(fallbackRemote))
-	if targetIP == nil {
+	allClientTargets := h.collectClientAggressiveTargets(normFP, plan, fallbackRemote, extraLocalAddrs)
+	if len(allClientTargets) == 0 {
 		return
 	}
+	targetIP := allClientTargets[0].IP.To4()
 
 	if plan.Action == "reverse_easy" {
+		var revTargets []*net.UDPAddr
+		seenRev := make(map[string]bool)
 		if plan.BasePort >= 1 && plan.BasePort <= 65535 {
-			h.launchHostPunchBurstAggressive([]*net.UDPAddr{{IP: targetIP, Port: plan.BasePort}}, normFP, pid, purpose, punchSecret)
+			for _, ct := range allClientTargets {
+				if ct == nil || ct.IP == nil {
+					continue
+				}
+				ip4 := ct.IP.To4()
+				if ip4 == nil {
+					continue
+				}
+				ep := &net.UDPAddr{IP: ip4, Port: plan.BasePort}
+				if !seenRev[ep.String()] {
+					seenRev[ep.String()] = true
+					revTargets = append(revTargets, ep)
+				}
+				if ct.Port > 0 && ct.Port != plan.BasePort {
+					alt := &net.UDPAddr{IP: ip4, Port: ct.Port}
+					if !seenRev[alt.String()] {
+						seenRev[alt.String()] = true
+						revTargets = append(revTargets, alt)
+					}
+				}
+			}
+		}
+		if len(revTargets) > 0 {
+			h.launchHostPunchBurstAggressive(revTargets, normFP, pid, purpose, punchSecret)
 		}
 		return
 	}
 
 	if plan.Action == "host_pool" {
-		h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
-		h.handleHostPoolPunchPlan(plan, normFP, pid, targetIP, purpose, punchSecret, isPairing)
+		h.handleHostPoolPunchPlan(plan, normFP, pid, allClientTargets, purpose, punchSecret, isPairing)
 		return
 	}
 
 	if plan.Action == "burst" {
 		var targets []*net.UDPAddr
-		if fallbackRemote != nil && fallbackRemote.Port > 0 && fallbackRemote.IP != nil && fallbackRemote.IP.To4() != nil && fallbackRemote.IP.To4().Equal(targetIP) {
-			targets = append(targets, copyUDPAddr(fallbackRemote))
+		seenBurst := make(map[string]bool)
+		addBurst := func(ua *net.UDPAddr) {
+			if ua == nil || ua.IP == nil || ua.Port <= 0 || ua.Port > 65535 {
+				return
+			}
+			k := ua.String()
+			if !seenBurst[k] {
+				seenBurst[k] = true
+				targets = append(targets, ua)
+			}
 		}
-		if plan.BasePort > 0 && plan.BasePort <= 65535 {
-			for off := -2; off <= 2; off++ {
-				p := plan.BasePort + off
-				if p >= 1 && p <= 65535 {
-					targets = append(targets, &net.UDPAddr{IP: targetIP, Port: p})
+		if fallbackRemote != nil && fallbackRemote.Port > 0 {
+			addBurst(copyUDPAddr(fallbackRemote))
+		}
+		for _, ct := range allClientTargets {
+			addBurst(ct)
+			if ip4 := ct.IP.To4(); ip4 != nil && plan.BasePort > 0 && plan.BasePort <= 65535 {
+				for off := -2; off <= 2; off++ {
+					p := plan.BasePort + off
+					if p >= 1 && p <= 65535 {
+						addBurst(&net.UDPAddr{IP: ip4, Port: p})
+					}
 				}
 			}
 		}
@@ -3542,6 +4004,24 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	if len(ports) == 0 {
 		return
 	}
+	var scanIPs []net.IP
+	seenScanIP := make(map[string]bool)
+	for _, ct := range allClientTargets {
+		if ct == nil || ct.IP == nil {
+			continue
+		}
+		if ip4 := ct.IP.To4(); ip4 != nil && !seenScanIP[ip4.String()] {
+			seenScanIP[ip4.String()] = true
+			scanIPs = append(scanIPs, net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3]).To4())
+			if len(scanIPs) >= 4 {
+				break
+			}
+		}
+	}
+	if len(scanIPs) == 0 && targetIP != nil {
+		scanIPs = append(scanIPs, targetIP)
+	}
+
 	h.dsMu.RLock()
 	runCtx := h.runCtx
 	h.dsMu.RUnlock()
@@ -3563,14 +4043,19 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	}
 	deadline := time.Now().Add(time.Duration(maxDurMs) * time.Millisecond)
 
-	log.Printf("[host] 🔥 响应控制端强力 P2P 打洞协同: act=%s nat=%s target=%s ports=%d round=%d pairing=%v pid=%s",
-		plan.Action, plan.ClientNat, targetIP.String(), len(ports), plan.Round, isPairing, pid)
+	var ipLabels []string
+	for _, ip := range scanIPs {
+		ipLabels = append(ipLabels, ip.String())
+	}
+	log.Printf("[host] 🔥 响应控制端强力 P2P 打洞协同: act=%s nat=%s targets=%v ports=%d round=%d pairing=%v pid=%s",
+		plan.Action, plan.ClientNat, ipLabels, len(ports), plan.Round, isPairing, pid)
 
 	seq := 200
 	passes := 2
 	if plan.Action == "easy_sym" {
 		passes = 3
 	}
+	sends := 0
 	for pass := 0; pass < passes; pass++ {
 		if slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch {
 			return
@@ -3578,41 +4063,56 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		if isPairing && !h.pairing.HasActiveSession() {
 			return
 		}
-		for idx, port := range ports {
-			if idx%16 == 0 && (slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch) {
+		for _, port := range ports {
+			if sends%16 == 0 && (slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch) {
 				return
 			}
 			dsCur := h.currentTransport()
 			if dsCur == nil {
 				return
 			}
-			seq++
-			dst := &net.UDPAddr{IP: targetIP, Port: port}
-			ping := ControlPacket{
-				Type:            MsgPunchPing,
-				Room:            h.cfg.Room,
-				Role:            "host",
-				CertFP:          h.identity.Fingerprint,
-				Seq:             seq,
-				SentNs:          time.Now().UnixNano(),
-				AggressivePunch: true,
-				PunchID:         pid,
-			}
-			SignControlPacket(&ping, purpose, punchSecret)
-			_ = dsCur.writeControl(ping, dst)
+			for _, ip := range scanIPs {
+				seq++
+				sends++
+				dst := &net.UDPAddr{IP: ip, Port: port}
+				ping := ControlPacket{
+					Type:            MsgPunchPing,
+					Room:            h.cfg.Room,
+					Role:            "host",
+					CertFP:          h.identity.Fingerprint,
+					Seq:             seq,
+					SentNs:          time.Now().UnixNano(),
+					AggressivePunch: true,
+					PunchID:         pid,
+				}
+				SignControlPacket(&ping, purpose, punchSecret)
+				_ = dsCur.writeControl(ping, dst)
 
-			if plan.Action == "easy_sym" {
-				if (idx+1)%2 == 0 && !sleepWithContext(slotCtx, 1*time.Millisecond) {
+				if plan.Action == "easy_sym" {
+					if sends%3 == 0 && !sleepWithContext(slotCtx, 1*time.Millisecond) {
+						return
+					}
+				} else if sends%6 == 0 && !sleepWithContext(slotCtx, 2*time.Millisecond) {
 					return
 				}
-			} else if (idx+1)%6 == 0 && !sleepWithContext(slotCtx, 2*time.Millisecond) {
-				return
 			}
 		}
 		if pass+1 < passes {
 			if !sleepWithContext(slotCtx, 90*time.Millisecond) {
 				return
 			}
+		}
+	}
+	// Refresh Host NAT after heavy dsCur.c4 spray so symmetric secondary WAN BasePort reflects post-spray shifts.
+	if plan.Action == "hard_sym" || plan.Action == "easy_sym" {
+		h.hostNatMu.Lock()
+		isDynamic := h.hostNatResult.Kind != NATCone || h.hostNatHasDynamicExtra
+		if isDynamic {
+			h.hostNatUpdatedAt = time.Time{}
+		}
+		h.hostNatMu.Unlock()
+		if isDynamic && slotCtx.Err() == nil && !h.isClosed() && !h.isUpdating() {
+			go h.sendHostNATCoordReply(normFP, pid, punchSecret)
 		}
 	}
 }
@@ -3702,8 +4202,8 @@ func (h *HostService) acquireAggressivePunchSlot(parentCtx context.Context, norm
 
 const hostMaxEphemSockets = 6
 
-func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP, pid string, targetIP net.IP, purpose, punchSecret string, isPairing bool) {
-	if plan.BasePort < 1 || plan.BasePort > 65535 {
+func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP, pid string, clientTargets []*net.UDPAddr, purpose, punchSecret string, isPairing bool) {
+	if len(clientTargets) == 0 {
 		return
 	}
 	if h.ephemCount.Load() >= hostMaxEphemSockets {
@@ -3728,6 +4228,117 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	if poolSize <= 0 || poolSize > aggressiveHostPoolMaxSize {
 		poolSize = aggressiveHostPoolMaxSize
 	}
+	// Bound total CGNAT port allocations when probing 3-4 distinct client public IPs so pool ports stay inside client's forward scan window.
+	if len(clientTargets) >= 4 && poolSize > 64 {
+		poolSize = 64
+	} else if len(clientTargets) == 3 && poolSize > 80 {
+		poolSize = 80
+	}
+
+	// Synchronously measure the secondary WAN's live ephemeral BasePort immediately before opening pool sockets,
+	// and push updated host_nat so client retargets its active scan onto the exact current BasePort.
+	if !h.allowsLoopbackAggressiveTarget(clientTargets[0]) {
+		h.hostNatMu.Lock()
+		secCopy := make(map[string]*net.UDPAddr, len(h.hostSecondarySTUNTargets))
+		for ip, ft := range h.hostSecondarySTUNTargets {
+			if ft != nil {
+				secCopy[ip] = copyUDPAddr(ft)
+			}
+		}
+		primaryPubIP := h.hostNatResult.PublicIP
+		h.hostNatMu.Unlock()
+
+		if len(secCopy) > 0 {
+			preCtx, preCancel := context.WithTimeout(slotCtx, 240*time.Millisecond)
+			var preMu sync.Mutex
+			freshByIP := make(map[string]*net.UDPAddr)
+			var preWg sync.WaitGroup
+			for _, ft := range secCopy {
+				preWg.Add(1)
+				go func(target *net.UDPAddr) {
+					defer preWg.Done()
+					if ob := probeExtraSocketSTUN(preCtx, h.cfg.BindIP, target); ob != nil && ob.IP != nil && ob.Port > 0 {
+						if v4 := ob.IP.To4(); v4 != nil {
+							ipStr := v4.String()
+							if ipStr != primaryPubIP {
+								preMu.Lock()
+								freshByIP[ipStr] = &net.UDPAddr{IP: v4, Port: ob.Port}
+								preMu.Unlock()
+							}
+						}
+					}
+				}(ft)
+			}
+			preWg.Wait()
+			preCancel()
+
+			if len(freshByIP) > 0 {
+				var freshList []*net.UDPAddr
+				for _, ep := range freshByIP {
+					freshList = append(freshList, ep)
+				}
+				sort.Slice(freshList, func(i, j int) bool {
+					return freshList[i].IP.String() < freshList[j].IP.String()
+				})
+
+				h.hostNatMu.Lock()
+				var filteredOld []string
+				for _, oldRaw := range h.hostNatResult.ObservedAddrs {
+					if ua, uErr := net.ResolveUDPAddr("udp4", oldRaw); uErr == nil && ua != nil && ua.IP != nil {
+						if _, replaced := freshByIP[ua.IP.String()]; replaced {
+							continue
+						}
+					}
+					filteredOld = append(filteredOld, oldRaw)
+				}
+				mergedFresh := make([]string, 0, len(freshList)+len(filteredOld))
+				for _, ep := range freshList {
+					mergedFresh = append(mergedFresh, ep.String())
+				}
+				mergedFresh = append(mergedFresh, filteredOld...)
+				h.hostNatResult.ObservedAddrs = mergeObservedAddrStrings(mergedFresh, nil)
+				h.hostStunEgress = collectDistinctPublicEndpointStrings(h.hostNatResult.ObservedAddrs, 8)
+				updatedObs := make(map[string]bool, len(freshByIP))
+				for i, ex := range h.hostExtraEgressObs {
+					if ep, ok := freshByIP[ex.PublicIP]; ok {
+						h.hostExtraEgressObs[i].BasePort = ep.Port
+						updatedObs[ex.PublicIP] = true
+					}
+				}
+				for ipStr, ep := range freshByIP {
+					if !updatedObs[ipStr] {
+						h.hostExtraEgressObs = append(h.hostExtraEgressObs, EgressNATObservation{
+							PublicIP: ipStr,
+							Kind:     NATHardSym,
+							BasePort: ep.Port,
+						})
+					}
+				}
+				now := time.Now()
+				h.hostNatUpdatedAt = now
+				h.hostStunSecondaryUpdatedAt = now
+				natSnap := h.hostNatResult
+				h.hostNatMu.Unlock()
+
+				log.Printf("[host] 📍 开池前实测副线实时端口: fresh=%v round=%d pid=%s", freshList, plan.Round, pid)
+				pairKey := ""
+				if isPairing {
+					if active, lk, _, _, _, _ := h.pairing.ActiveCredentials(); active {
+						pairKey = lk
+					}
+				}
+				if h.hasServerTargets() && punchSecret != "" {
+					go h.pushHostNATPacket(normFP, pid, punchSecret, pairKey, natSnap)
+				}
+			} else {
+				log.Printf("[host] ⚠️ 开池前实测副线实时端口超时 (targets=%d round=%d pid=%s)，触发异步 NAT 重探", len(secCopy), plan.Round, pid)
+				h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
+			}
+		} else {
+			h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
+		}
+	}
+
 	maxDurMs := plan.DurationMs
 	if maxDurMs <= 0 || maxDurMs > aggressiveMaxSprayDurMs {
 		maxDurMs = aggressiveMaxSprayDurMs
@@ -3735,11 +4346,16 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	if maxDurMs > 900 {
 		maxDurMs -= 150
 	}
-	target := &net.UDPAddr{IP: targetIP, Port: plan.BasePort}
-	log.Printf("[host] 🔥 响应控制端主机侧对称打洞池协同: pool=%d target=%s round=%d pairing=%v pid=%s",
-		poolSize, target.String(), plan.Round, isPairing, pid)
+	var targetStrs []string
+	for _, t := range clientTargets {
+		if t != nil {
+			targetStrs = append(targetStrs, t.String())
+		}
+	}
+	log.Printf("[host] 🔥 响应控制端主机侧对称打洞池协同: pool=%d targets=%v round=%d pairing=%v pid=%s",
+		poolSize, targetStrs, plan.Round, isPairing, pid)
 
-	win, err := runHostPunchPoolWithPurpose(
+	win, err := runHostPunchPoolMultiWithPurpose(
 		slotCtx,
 		h.cfg.BindIP,
 		poolSize,
@@ -3750,7 +4366,7 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 		purpose,
 		punchSecret,
 		pid,
-		target,
+		clientTargets,
 	)
 	if err != nil || win == nil || win.conn == nil {
 		return

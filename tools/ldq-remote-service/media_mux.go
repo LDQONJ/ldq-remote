@@ -218,10 +218,18 @@ type mediaMuxPacketConn struct {
 	ctrlEnabled    atomic.Bool
 	ctrlCh         chan mediaRawPacket
 	ctrlDropped    atomic.Uint64
+	stunPending    atomic.Int32
+	stunMu         sync.Mutex
+	stunWaiters    map[[12]byte]chan stunRespPacket
 	netem          atomic.Pointer[mediaNetemController]
 	relayMuxFilter atomic.Pointer[func(*net.UDPAddr) bool]
 	closeOnce      sync.Once
 	closedCh       chan struct{}
+}
+
+type stunRespPacket struct {
+	txID   [12]byte
+	mapped *net.UDPAddr
 }
 
 func newMediaMuxPacketConn(udp *net.UDPConn) *mediaMuxPacketConn {
@@ -230,11 +238,43 @@ func newMediaMuxPacketConn(udp *net.UDPConn) *mediaMuxPacketConn {
 		_ = udp.SetWriteBuffer(4 << 20)
 	}
 	return &mediaMuxPacketConn{
-		udp:      udp,
-		sessions: make(map[uint64]chan mediaRawPacket),
-		ctrlCh:   make(chan mediaRawPacket, ctrlRxChanCap),
-		closedCh: make(chan struct{}),
+		udp:         udp,
+		sessions:    make(map[uint64]chan mediaRawPacket),
+		ctrlCh:      make(chan mediaRawPacket, ctrlRxChanCap),
+		stunWaiters: make(map[[12]byte]chan stunRespPacket),
+		closedCh:    make(chan struct{}),
 	}
+}
+
+func (m *mediaMuxPacketConn) RegisterSTUNWaiter(txID [12]byte, ch chan stunRespPacket) {
+	if m == nil || ch == nil {
+		return
+	}
+	m.stunMu.Lock()
+	if m.stunWaiters == nil {
+		m.stunWaiters = make(map[[12]byte]chan stunRespPacket)
+	}
+	m.stunWaiters[txID] = ch
+	m.stunPending.Store(int32(len(m.stunWaiters)))
+	m.stunMu.Unlock()
+}
+
+func (m *mediaMuxPacketConn) UnregisterSTUNWaiter(txID [12]byte) {
+	if m == nil {
+		return
+	}
+	m.stunMu.Lock()
+	delete(m.stunWaiters, txID)
+	m.stunPending.Store(int32(len(m.stunWaiters)))
+	m.stunMu.Unlock()
+}
+
+func (m *mediaMuxPacketConn) WriteRawUDP(b []byte, dst *net.UDPAddr) error {
+	if m == nil || m.udp == nil || dst == nil {
+		return net.ErrClosed
+	}
+	_, err := m.udp.WriteToUDP(b, dst)
+	return err
 }
 
 func (m *mediaMuxPacketConn) EnableControlChannel() {
@@ -400,6 +440,22 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if m.ctrlEnabled.Load() && isControlPacket(rxBuf[:n]) {
 			m.dispatchControl(rxBuf[:n], addr)
 			continue
+		}
+		if m.stunPending.Load() > 0 {
+			if txID, ok := extractSTUNBindingRespTxID(rxBuf[:n]); ok {
+				if mapped := parseSTUNBindingResponse(rxBuf[:n], txID); mapped != nil {
+					m.stunMu.Lock()
+					ch := m.stunWaiters[txID]
+					m.stunMu.Unlock()
+					if ch != nil {
+						select {
+						case ch <- stunRespPacket{txID: txID, mapped: mapped}:
+						default:
+						}
+						continue
+					}
+				}
+			}
 		}
 		if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) && nc.shouldDropInboundQuic() {
 			continue

@@ -2676,3 +2676,492 @@ func TestStartClientSkipsLateDetectedP2POnlyRelayInDialOrder(t *testing.T) {
 		t.Fatalf("expected fast exit without dialing late -p2p-only relay, took %v", elapsed)
 	}
 }
+
+func TestDNSAndMultiEgressSTUNHelpers(t *testing.T) {
+	q, err := buildDNSAQuery(0x1234, "stun.miwifi.com")
+	if err != nil || len(q) < 20 {
+		t.Fatalf("buildDNSAQuery failed: err=%v len=%d", err, len(q))
+	}
+	// Construct a synthetic DNS A response containing Fake-IP 28.0.0.25 and real 111.206.174.2.
+	resp := make([]byte, 0, len(q)+32)
+	resp = append(resp, q[:12]...)
+	binary.BigEndian.PutUint16(resp[2:4], 0x8180) // Standard response, no error
+	binary.BigEndian.PutUint16(resp[6:8], 2)      // ANCOUNT = 2
+	resp = append(resp, q[12:]...)
+	// RR 1: compressed name 0xC00C, TYPE=1 A, CLASS=1 IN, TTL=60, RDLEN=4, 28.0.0.25
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 28, 0, 0, 25)
+	// RR 2: compressed name 0xC00C, TYPE=1 A, CLASS=1 IN, TTL=60, RDLEN=4, 111.206.174.2
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 111, 206, 174, 2)
+
+	ips := parseDNSAResponse(resp, 0x1234)
+	if len(ips) != 1 || !ips[0].Equal(net.IPv4(111, 206, 174, 2)) {
+		t.Fatalf("expected Fake-IP filtered leaving only 111.206.174.2, got %v", ips)
+	}
+
+	// Truncated compression pointer should fail safely without panicking or looping.
+	if _, ok := skipDNSName([]byte{0xC0}, 0); ok {
+		t.Fatalf("expected truncated pointer at end of buffer to fail")
+	}
+	malformedLoop := make([]byte, 14)
+	malformedLoop[12] = 0xC0
+	malformedLoop[13] = 0x0C
+	if next, ok := skipDNSName(malformedLoop, 12); !ok || next != 14 {
+		t.Fatalf("unexpected skipDNSName behavior: next=%d ok=%v", next, ok)
+	}
+
+	// Verify probeSTUNTargetsViaMux receives XOR-MAPPED-ADDRESS through mediaMuxPacketConn while Read loop runs.
+	mockSTUN, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock stun: %v", err)
+	}
+	defer mockSTUN.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, raddr, rErr := mockSTUN.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 20 || binary.BigEndian.Uint16(buf[0:2]) != 0x0001 || binary.BigEndian.Uint32(buf[4:8]) != stunMagicCookie {
+				continue
+			}
+			ip4 := raddr.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			out := make([]byte, 32)
+			binary.BigEndian.PutUint16(out[0:2], 0x0101)
+			binary.BigEndian.PutUint16(out[2:4], 12)
+			binary.BigEndian.PutUint32(out[4:8], stunMagicCookie)
+			copy(out[8:20], buf[8:20])
+			binary.BigEndian.PutUint16(out[20:22], 0x0020)
+			binary.BigEndian.PutUint16(out[22:24], 8)
+			out[24] = 0
+			out[25] = 0x01
+			binary.BigEndian.PutUint16(out[26:28], uint16(raddr.Port)^uint16(stunMagicCookie>>16))
+			out[28] = ip4[0] ^ byte((stunMagicCookie>>24)&0xff)
+			out[29] = ip4[1] ^ byte((stunMagicCookie>>16)&0xff)
+			out[30] = ip4[2] ^ byte((stunMagicCookie>>8)&0xff)
+			out[31] = ip4[3] ^ byte(stunMagicCookie&0xff)
+			_, _ = mockSTUN.WriteToUDP(out, raddr)
+		}
+	}()
+
+	ds, err := newDualStackTransport("127.0.0.1", true, false)
+	if err != nil {
+		t.Fatalf("newDualStackTransport: %v", err)
+	}
+	defer ds.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ds.startControlLoops(ctx, func([]byte, *net.UDPAddr, string) {})
+
+	blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	blackholeAddr := blackhole.LocalAddr().(*net.UDPAddr)
+	_ = blackhole.Close()
+
+	start := time.Now()
+	obs, _, _ := probeSTUNTargetsViaMux(
+		ctx,
+		ds,
+		"127.0.0.1",
+		nil,
+		[]*net.UDPAddr{mockSTUN.LocalAddr().(*net.UDPAddr), blackholeAddr},
+		600*time.Millisecond,
+	)
+	elapsed := time.Since(start)
+	if len(obs) != 1 || obs[0].Port != ds.port4() {
+		t.Fatalf("expected 1 STUN obs matching ds port %d, got %+v", ds.port4(), obs)
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected early shrink after first STUN reply, took %v", elapsed)
+	}
+}
+
+func TestMultiTargetReverseScanAndHostPoolInterleaving(t *testing.T) {
+	// Verify collectHostSeedsForReverse keeps primary Cone IP + secondary EasySym IP with freshest port.
+	hostNAT := NATDetectionResult{
+		Kind:          NATCone,
+		PublicIP:      "198.51.100.10",
+		BasePort:      35366,
+		ObservedAddrs: []string{"198.51.100.20:22940", "198.51.100.20:22700", "198.51.100.10:35366"},
+	}
+	directTargets := []*net.UDPAddr{
+		{IP: net.IPv4(198, 51, 100, 10).To4(), Port: 35366},
+		{IP: net.IPv4(198, 51, 100, 20).To4(), Port: 22100}, // stale port from initial MsgPeerInfo
+	}
+	seeds := collectHostSeedsForReverse(hostNAT, directTargets)
+	if len(seeds) != 2 {
+		t.Fatalf("expected 2 distinct host seeds, got %d (%+v)", len(seeds), seeds)
+	}
+	if seeds[1].IP.String() != "198.51.100.20" || seeds[1].Port != 22940 {
+		t.Fatalf("expected freshest port 22940 on secondary IP 198.51.100.20, got %s:%d", seeds[1].IP, seeds[1].Port)
+	}
+
+	scanAddrs, _ := buildMultiTargetReverseScanAddrs(seeds, "hard_sym", 0, 12, 1, 7)
+	if len(scanAddrs) < 4 {
+		t.Fatalf("expected interleaved targets >= 4, got %d", len(scanAddrs))
+	}
+	if !scanAddrs[0].IP.Equal(net.IPv4(198, 51, 100, 10)) || !scanAddrs[1].IP.Equal(net.IPv4(198, 51, 100, 20)) {
+		t.Fatalf("expected round-robin IP interleaving at [0],[1], got %v, %v", scanAddrs[0], scanAddrs[1])
+	}
+
+	// Verify runReverseAggressiveScanTargetsWithPurpose + runHostPunchPoolMultiWithPurpose succeed even when primary target is dead.
+	deadHost, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	deadHostAddr := copyUDPAddr(deadHost.LocalAddr().(*net.UDPAddr))
+	_ = deadHost.Close()
+
+	deadClient, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	deadClientAddr := copyUDPAddr(deadClient.LocalAddr().(*net.UDPAddr))
+	_ = deadClient.Close()
+
+	room := "multi-target-test-room"
+	token := "multi-target-room-token"
+	pid := "multitgt01"
+	hostFP := strings.Repeat("AA", 32)
+	clientFP := strings.Repeat("BB", 32)
+
+	// Host listens on a live socket simulating host_pool slot; we pre-bind so Client knows its port in seeds.
+	liveHostSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen liveHostSock: %v", err)
+	}
+	liveHostAddr := copyUDPAddr(liveHostSock.LocalAddr().(*net.UDPAddr))
+
+	// Override testOpenHostPoolSocket briefly to return liveHostSock on socket #0 while Client scans [deadHostAddr, liveHostAddr].
+	prevHostOpen := testOpenHostPoolSocket
+	usedPrebound := false
+	var mu sync.Mutex
+	testOpenHostPoolSocket = func(bindIP string, sampleTarget *net.UDPAddr) (*net.UDPConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !usedPrebound {
+			usedPrebound = true
+			return liveHostSock, nil
+		}
+		return openProbeUDPSocket(bindIP, sampleTarget)
+	}
+	defer func() { testOpenHostPoolSocket = prevHostOpen }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	hostErrCh := make(chan error, 1)
+	clientAddrReady := make(chan *net.UDPAddr, 1)
+	go func() {
+		cAddr := <-clientAddrReady
+		win, hErr := runHostPunchPoolMultiWithPurpose(
+			ctx,
+			"127.0.0.1",
+			4,
+			2500*time.Millisecond,
+			room, hostFP, clientFP, "ldq-punch", token, pid,
+			[]*net.UDPAddr{deadClientAddr, cAddr},
+		)
+		if hErr != nil {
+			hostErrCh <- hErr
+			return
+		}
+		// Serve one round of 2-way confirm pings/pongs on winning host socket before closing.
+		buf := make([]byte, 2048)
+		_ = win.conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		for {
+			n, ra, rErr := win.conn.ReadFromUDP(buf)
+			if rErr != nil {
+				break
+			}
+			pkt, ok := decodeVerifiedPunchControlWithPurpose(buf[:n], room, clientFP, "ldq-punch", token)
+			if !ok {
+				continue
+			}
+			if pkt.Type == MsgPunchPing {
+				pong := ControlPacket{
+					Type: MsgPunchPong, Room: room, Role: "host", Mode: ModeP2P,
+					CertFP: hostFP, Seq: pkt.Seq, SentNs: pkt.SentNs, PunchID: pid,
+				}
+				SignControlPacket(&pong, "ldq-punch", token)
+				if raw, eErr := encodeControlPacket(pong); eErr == nil {
+					_, _ = win.conn.WriteToUDP(raw, ra)
+				}
+			}
+		}
+		_ = win.conn.Close()
+		hostErrCh <- nil
+	}()
+
+	// Mock STUN responder so revConn discovers its external mapped IP:port cleanly on loopback.
+	mockSTUN, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mockSTUN: %v", err)
+	}
+	defer mockSTUN.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, raddr, rErr := mockSTUN.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 20 || binary.BigEndian.Uint16(buf[0:2]) != 0x0001 || binary.BigEndian.Uint32(buf[4:8]) != stunMagicCookie {
+				continue
+			}
+			ip4 := raddr.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			out := make([]byte, 32)
+			binary.BigEndian.PutUint16(out[0:2], 0x0101)
+			binary.BigEndian.PutUint16(out[2:4], 12)
+			binary.BigEndian.PutUint32(out[4:8], stunMagicCookie)
+			copy(out[8:20], buf[8:20])
+			binary.BigEndian.PutUint16(out[20:22], 0x0020)
+			binary.BigEndian.PutUint16(out[22:24], 8)
+			out[24] = 0
+			out[25] = 0x01
+			binary.BigEndian.PutUint16(out[26:28], uint16(raddr.Port)^uint16(stunMagicCookie>>16))
+			out[28] = ip4[0] ^ byte((stunMagicCookie>>24)&0xff)
+			out[29] = ip4[1] ^ byte((stunMagicCookie>>16)&0xff)
+			out[30] = ip4[2] ^ byte((stunMagicCookie>>8)&0xff)
+			out[31] = ip4[3] ^ byte(stunMagicCookie&0xff)
+			_, _ = mockSTUN.WriteToUDP(out, raddr)
+		}
+	}()
+
+	interleavedScan := []*net.UDPAddr{deadHostAddr, liveHostAddr}
+	win, cErr := runReverseAggressiveScanTargetsWithPurpose(
+		ctx,
+		"127.0.0.1",
+		2500*time.Millisecond,
+		room, clientFP, hostFP, "ldq-punch", token, pid,
+		interleavedScan,
+		true,
+		nil, "", []string{mockSTUN.LocalAddr().(*net.UDPAddr).String()},
+		func(pubIP string, extPort int, _ []string) {
+			ip := net.ParseIP(pubIP)
+			if ip == nil {
+				ip = net.IPv4(127, 0, 0, 1)
+			}
+			clientAddrReady <- &net.UDPAddr{IP: ip, Port: extPort}
+		},
+	)
+	if cErr != nil || win == nil || win.conn == nil {
+		t.Fatalf("expected multi-target reverse scan + host pool punch to win, got err=%v", cErr)
+	}
+	_ = win.conn.Close()
+	cancel()
+	if hErr := <-hostErrCh; hErr != nil {
+		t.Fatalf("host pool failed: %v", hErr)
+	}
+}
+
+func TestHostMultiEgressClientTargetCollectionAndPriority(t *testing.T) {
+	h := &HostService{
+		clientPublicEPs: make(map[string][]clientRecordedPubEP),
+		hostStunEgress:  []string{"198.51.100.50:22940", "198.51.100.10:35366"},
+		lastObservedPub: map[string]string{"v4": "198.51.100.10:35366"},
+	}
+	// Verify collectAdvertiseLocalAddrs places secondary WAN IP 198.51.100.50 ahead of primary WAN 198.51.100.10.
+	adv := h.collectAdvertiseLocalAddrs()
+	if len(adv) < 2 || adv[0] != "198.51.100.50:22940" {
+		t.Fatalf("expected secondary WAN 198.51.100.50:22940 prioritized at index 0, got %v", adv)
+	}
+
+	clientFP := strings.Repeat("CC", 32)
+	// Record client endpoints discovered across relays (e.g. MsgPeerInfo from p2p-1 and p2p-2).
+	h.recordClientPublicAddrs(clientFP, "203.0.113.10:34079", "203.0.113.11:34079")
+	// Now client sends MsgPunchCoord with LocalAddrs discovering a third domestic STUN IP 203.0.113.12:48000.
+	plan := &AggressivePunchPlan{
+		Action:   "host_pool",
+		PunchID:  "pid-multi-ip",
+		PublicIP: "203.0.113.12",
+		BasePort: 48000,
+	}
+	targets := h.collectClientAggressiveTargets(clientFP, plan, nil, []string{"203.0.113.12:48000", "203.0.113.10:48000", "203.0.113.13:34079"})
+	distinctIPs := make(map[string]bool)
+	for _, tgt := range targets {
+		distinctIPs[tgt.IP.String()] = true
+	}
+	if !distinctIPs["203.0.113.12"] || !distinctIPs["203.0.113.10"] || !distinctIPs["203.0.113.11"] || !distinctIPs["203.0.113.13"] {
+		t.Fatalf("expected all 4 distinct client public IPs in collected targets, got %v", targets)
+	}
+	if len(targets) != 4 {
+		t.Fatalf("expected strictly 1 target per distinct IP for host_pool (no stale port duplicates), got %v", targets)
+	}
+	for _, tgt := range targets {
+		if tgt.Port != 48000 {
+			t.Fatalf("expected active revConn BasePort 48000 for %s, got %d", tgt.IP, tgt.Port)
+		}
+	}
+
+	hpPorts1 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "host_pool",
+		BasePort: 22829,
+		PortSpan: 720,
+		Round:    1,
+		PortSeed: 7,
+	})
+	if len(hpPorts1) != 720 {
+		t.Fatalf("expected 720 ports for host_pool round 1, got %d", len(hpPorts1))
+	}
+	seenHP := make(map[int]bool, len(hpPorts1))
+	for _, p := range hpPorts1 {
+		if p < 1024 || p > 65535 || seenHP[p] {
+			t.Fatalf("invalid or duplicate host_pool port %d", p)
+		}
+		seenHP[p] = true
+	}
+	for off := 0; off <= 519; off++ {
+		if !seenHP[22829+off] {
+			t.Fatalf("expected wide forward host_pool port %d in round 1", 22829+off)
+		}
+	}
+}
+
+func TestReverseAggressiveScanHotSwapOnUpdatedHostNAT(t *testing.T) {
+	liveHostSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen liveHostSock: %v", err)
+	}
+	defer liveHostSock.Close()
+	liveHostAddr := copyUDPAddr(liveHostSock.LocalAddr().(*net.UDPAddr))
+
+	deadSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen deadSock: %v", err)
+	}
+	deadAddr := copyUDPAddr(deadSock.LocalAddr().(*net.UDPAddr))
+	_ = deadSock.Close()
+
+	room := "hotswap-room"
+	token := "hotswap-secret"
+	pid := "hotswap01"
+	hostFP := strings.Repeat("AA", 32)
+	clientFP := strings.Repeat("BB", 32)
+
+	var switched atomic.Bool
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		switched.Store(true)
+	}()
+
+	go func() {
+		buf := make([]byte, 2048)
+		_ = liveHostSock.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			n, ra, rErr := liveHostSock.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			pkt, ok := decodeVerifiedPunchControlWithPurpose(buf[:n], room, clientFP, "ldq-punch", token)
+			if !ok {
+				continue
+			}
+			if pkt.Type == MsgPunchPing {
+				pong := ControlPacket{
+					Type: MsgPunchPong, Room: room, Role: "host", Mode: ModeP2P,
+					CertFP: hostFP, Seq: pkt.Seq, SentNs: pkt.SentNs, PunchID: pid,
+				}
+				SignControlPacket(&pong, "ldq-punch", token)
+				if raw, eErr := encodeControlPacket(pong); eErr == nil {
+					_, _ = liveHostSock.WriteToUDP(raw, ra)
+				}
+			}
+		}
+	}()
+
+	initialAddrs := make([]*net.UDPAddr, 0, 128)
+	for i := 0; i < 128; i++ {
+		initialAddrs = append(initialAddrs, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: deadAddr.Port})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	win, err := runReverseAggressiveScanTargetsDynamicWithPurpose(
+		ctx, "127.0.0.1", 2*time.Second, room, clientFP, hostFP, "ldq-punch", token, pid,
+		initialAddrs, true, nil, "", nil, nil,
+		func() ([]*net.UDPAddr, string) {
+			if !switched.Load() {
+				return initialAddrs, "stale-sig"
+			}
+			return []*net.UDPAddr{liveHostAddr}, liveHostAddr.String()
+		},
+	)
+	if err != nil || win == nil || win.conn == nil {
+		t.Fatalf("expected reverse scan hot-swap to win after updated host_nat seed, got err=%v", err)
+	}
+	_ = win.conn.Close()
+}
+
+func TestRoomDialCoordinatorKeepsEstablishedSessionAlive(t *testing.T) {
+	coord := NewRoomDialCoordinator()
+
+	// 1. Successful start must detach slot without canceling returned session context.
+	sessCtx, finish1, ok1 := coord.Acquire("room-a", context.Background(), true)
+	if !ok1 || sessCtx == nil {
+		t.Fatalf("expected initial acquire to succeed")
+	}
+	// Concurrent non-preempting wallpaper fetch must be rejected while dial is active.
+	if _, _, okBg := coord.Acquire("room-a", context.Background(), false); okBg {
+		t.Fatalf("expected non-preempting acquire to fail while start dial is active")
+	}
+	finish1(true)
+	if sessCtx.Err() != nil {
+		t.Fatalf("expected established session context to stay alive after finish(true), got %v", sessCtx.Err())
+	}
+
+	// Re-acquiring later for the same room must not cancel the previous live session context.
+	wpCtx, finishWP, okWP := coord.Acquire("room-a", context.Background(), false)
+	if !okWP || wpCtx == nil {
+		t.Fatalf("expected wallpaper acquire after dial finish to succeed")
+	}
+	if sessCtx.Err() != nil {
+		t.Fatalf("expected prior live session context to stay alive on subsequent acquire, got %v", sessCtx.Err())
+	}
+
+	// 2. Preempting an in-flight wallpaper probe must cancel wpCtx cleanly.
+	startCtx2, finish2, ok2 := coord.Acquire("room-a", context.Background(), true)
+	if !ok2 || startCtx2 == nil {
+		t.Fatalf("expected preempting acquire to succeed")
+	}
+	if wpCtx.Err() == nil {
+		t.Fatalf("expected preempted wallpaper dial context to be canceled")
+	}
+	finishWP(false)
+	finish2(false)
+	if startCtx2.Err() == nil {
+		t.Fatalf("expected failed dial calling finish(false) to cancel startCtx2")
+	}
+}
+
+func TestSTUNFallbackIPsWhenDNSCanceled(t *testing.T) {
+	stunDNSCacheMu.Lock()
+	delete(stunDNSCache, "|stun.miwifi.com")
+	delete(stunDNSCache, "|stun.chat.bilibili.com")
+	stunDNSCacheMu.Unlock()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ips := resolveDomainIPv4sForBind(canceledCtx, "", "stun.miwifi.com")
+	if len(ips) == 0 {
+		t.Fatalf("expected static fallback STUN IPs when DNS context is canceled")
+	}
+	if !ips[0].Equal(net.IPv4(111, 206, 174, 2)) {
+		t.Fatalf("expected stun.miwifi.com fallback 111.206.174.2, got %v", ips)
+	}
+
+	bili := resolveDomainIPv4sForBind(canceledCtx, "", "stun.chat.bilibili.com")
+	if len(bili) == 0 {
+		t.Fatalf("expected static fallback STUN IPs for stun.chat.bilibili.com")
+	}
+	// Verify cache hit returns independent cloned slice.
+	ips[0][3] = 99
+	ips2 := resolveDomainIPv4sForBind(canceledCtx, "", "stun.miwifi.com")
+	if len(ips2) == 0 || ips2[0][3] == 99 {
+		t.Fatalf("expected cloned slice from STUN DNS cache, got %v", ips2)
+	}
+}

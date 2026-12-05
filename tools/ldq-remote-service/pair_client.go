@@ -710,14 +710,35 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if pkt.PunchPlan != nil && pkt.PunchPlan.Action == "host_nat" &&
 				pkt.PunchPlan.ClientNat != "" && pkt.PunchPlan.ClientNat != NATUnknown {
 				det := NATDetectionResult{
-					Kind:     pkt.PunchPlan.ClientNat,
-					PublicIP: pkt.PunchPlan.PublicIP,
-					BasePort: pkt.PunchPlan.BasePort,
-					StepDir:  pkt.PunchPlan.StepDir,
+					Kind:          pkt.PunchPlan.ClientNat,
+					PublicIP:      pkt.PunchPlan.PublicIP,
+					BasePort:      pkt.PunchPlan.BasePort,
+					StepDir:       pkt.PunchPlan.StepDir,
+					ObservedAddrs: collectDistinctPublicEndpointStrings(pkt.LocalAddrs, 8),
 				}
 				stateMu.Lock()
 				hostNAT = det
 				stateMu.Unlock()
+				var coordAddrs []*net.UDPAddr
+				for _, l := range pkt.LocalAddrs {
+					if ua, uErr := net.ResolveUDPAddr("udp4", strings.TrimSpace(l)); uErr == nil {
+						if nu := normalizeUDPAddr(ua); nu != nil && nu.Port > 0 {
+							coordAddrs = append(coordAddrs, nu)
+						}
+					}
+				}
+				for _, c := range pkt.Candidates {
+					if !isRelayRoute(c.Kind) && c.Addr != "" {
+						if ua, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
+							if nu := normalizeUDPAddr(ua); nu != nil && nu.Port > 0 {
+								coordAddrs = append(coordAddrs, nu)
+							}
+						}
+					}
+				}
+				if len(coordAddrs) > 0 {
+					addDirectTargets(coordAddrs, true)
+				}
 				select {
 				case hostNatCh <- struct{}{}:
 				default:
@@ -1254,7 +1275,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 
 		var coordSeq int
 		var coordMu sync.Mutex
-		sendCoord := func(plan AggressivePunchPlan, sendViaRelayPing bool) {
+		sendCoordWithLocalAddrs := func(plan AggressivePunchPlan, localAddrs []string, sendViaRelayPing bool) {
 			if ctx.Err() != nil || enrollWon.Load() || enrollTerminal.Load() {
 				return
 			}
@@ -1275,6 +1296,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if pid == "" {
 				pid = aggressivePID
 			}
+			coordLocalAddrs := collectDistinctPublicEndpointStrings(append(append([]string(nil), localAddrs...), clientNAT.ObservedAddrs...), 8)
 			sendCoordTargets := func(targets []*net.UDPAddr) {
 				for _, sa := range targets {
 					if sa == nil {
@@ -1292,6 +1314,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 						AggressivePunch: true,
 						PunchID:         pid,
 						PunchPlan:       &planCopy,
+						LocalAddrs:      coordLocalAddrs,
 					}
 					SignPunchCoordPacket(&coord, udpPairSecret)
 					if sec, _ := secretForServer(sa); sec != "" {
@@ -1361,14 +1384,25 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 
 		poolWon, _ := orchestrateAggressivePunchV4(ctx, aggressiveOrchestratorConfig{
-			BindIP:             req.BindIP,
-			Room:               curRoom,
-			ClientFP:           identity.Fingerprint,
-			ExpectedHostFP:     curHostFP,
-			PunchPurpose:       "ldq-pair-punch",
-			PunchSecret:        udpPairSecret,
-			PunchID:            aggressivePID,
-			DirectV4Targets:    directV4Targets,
+			BindIP:          req.BindIP,
+			Room:            curRoom,
+			ClientFP:        identity.Fingerprint,
+			ExpectedHostFP:  curHostFP,
+			PunchPurpose:    "ldq-pair-punch",
+			PunchSecret:     udpPairSecret,
+			PunchID:         aggressivePID,
+			DirectV4Targets: directV4Targets,
+			GetDirectV4Targets: func() []*net.UDPAddr {
+				stateMu.Lock()
+				all := make([]*net.UDPAddr, 0, len(punchTargets))
+				for _, pt := range punchTargets {
+					if pt != nil && pt.addr != nil {
+						all = append(all, copyUDPAddr(pt.addr))
+					}
+				}
+				stateMu.Unlock()
+				return collectDirectV4TargetsFromAddrs(all)
+			},
 			NoUsableRelay:      noUsableRelay,
 			AllowRelayDial:     allowRelayDial,
 			ClientNAT:          clientNAT,
@@ -1394,7 +1428,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				defer stateMu.Unlock()
 				return hostNAT
 			},
-			SendPunchCoord: sendCoord,
+			SendPunchCoordWithLocalAddrs: sendCoordWithLocalAddrs,
 			ShouldAbort: func() bool {
 				return enrollWon.Load() || enrollTerminal.Load()
 			},

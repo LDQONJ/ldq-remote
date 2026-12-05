@@ -151,9 +151,35 @@ type jniFetchWallpaperResponse struct {
 }
 
 var (
-	handleSeq atomic.Int64
-	sessions  sync.Map // int64 -> *tunnel.ClientSession
+	handleSeq    atomic.Int64
+	sessions     sync.Map // int64 -> *tunnel.ClientSession
+	roomDialMu   sync.Mutex
+	roomDialCoord = tunnel.NewRoomDialCoordinator()
+	sessionRooms = make(map[int64]string)
 )
+
+func findActiveSessionForRoom(room string) *tunnel.ClientSession {
+	roomKey := strings.TrimSpace(room)
+	if roomKey == "" {
+		return nil
+	}
+	roomDialMu.Lock()
+	var handles []int64
+	for h, r := range sessionRooms {
+		if r == roomKey {
+			handles = append(handles, h)
+		}
+	}
+	roomDialMu.Unlock()
+	for _, h := range handles {
+		if v, ok := sessions.Load(h); ok {
+			if sess, ok2 := v.(*tunnel.ClientSession); ok2 && sess != nil && sess.Status().Connected {
+				return sess
+			}
+		}
+	}
+	return nil
+}
 
 func main() {}
 
@@ -292,7 +318,29 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson(env *C.JNIEnv
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	snap, unchanged, err := tunnel.FetchRemoteWallpaper(ctx, tunnel.ClientConfig{
+	if activeSess := findActiveSessionForRoom(req.Room); activeSess != nil {
+		snap, unchanged, err := activeSess.FetchWallpaper(ctx, req.KnownHash)
+		if err == nil {
+			var b64 string
+			if !unchanged && len(snap.JPEG) > 0 {
+				b64 = base64.StdEncoding.EncodeToString(snap.JPEG)
+			}
+			return toJSONCString(env, jniFetchWallpaperResponse{
+				Ok:              true,
+				Unchanged:       unchanged,
+				Hash:            snap.Hash,
+				WallpaperBase64: b64,
+			})
+		}
+	}
+
+	dialCtx, finishSlot, acquired := roomDialCoord.Acquire(req.Room, ctx, false)
+	if !acquired {
+		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: "连接拨号进行中，跳过并发壁纸拉取"})
+	}
+	defer finishSlot(false)
+
+	snap, unchanged, err := tunnel.FetchRemoteWallpaper(dialCtx, tunnel.ClientConfig{
 		ServerAddr:         srvAddr,
 		RelayServers:       req.RelayServers,
 		Room:               req.Room,
@@ -371,7 +419,16 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 	dialTimeout := time.Duration(req.DialTimeoutMs) * time.Millisecond
 	maxTotalTimeout := time.Duration(req.MaxTotalTimeoutMs) * time.Millisecond
 
-	sess, err := tunnel.StartClient(context.Background(), tunnel.ClientConfig{
+	dialCtx, finishDialSlot, acquired := roomDialCoord.Acquire(req.Room, context.Background(), true)
+	if !acquired {
+		return toJSONCString(env, jniStartResponse{Ok: false, Error: "拨号调度已取消"})
+	}
+	keepSessionCtx := false
+	defer func() {
+		finishDialSlot(keepSessionCtx)
+	}()
+
+	sess, err := tunnel.StartClient(dialCtx, tunnel.ClientConfig{
 		ServerAddr:             srvAddr,
 		RelayServers:           req.RelayServers,
 		Room:                   req.Room,
@@ -396,9 +453,21 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 	if err != nil {
 		return toJSONCString(env, jniStartResponse{Ok: false, Error: err.Error()})
 	}
+	// Detach dial slot before validating dialCtx so concurrent preempts cannot cancel a live session.
+	finishDialSlot(true)
+	if dialCtx.Err() != nil {
+		_ = sess.Close()
+		return toJSONCString(env, jniStartResponse{Ok: false, Error: "拨号已被新请求中断"})
+	}
+	keepSessionCtx = true
 
 	h := handleSeq.Add(1)
 	sessions.Store(h, sess)
+	if roomKey := strings.TrimSpace(req.Room); roomKey != "" {
+		roomDialMu.Lock()
+		sessionRooms[h] = roomKey
+		roomDialMu.Unlock()
+	}
 	st := sess.Status()
 	return toJSONCString(env, jniStartResponse{
 		Ok:               true,
@@ -640,6 +709,9 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson(env *C.JNIEnv, cls C.
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
+	roomDialMu.Lock()
+	delete(sessionRooms, int64(jhandle))
+	roomDialMu.Unlock()
 	if v, ok := sessions.LoadAndDelete(int64(jhandle)); ok {
 		_ = v.(*tunnel.ClientSession).Close()
 	}
