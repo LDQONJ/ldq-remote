@@ -307,6 +307,22 @@ func EnsureDesktopAutostartPlistSynced() {
 	}
 }
 
+func resolveDarwinAquaAgentExecutable() string {
+	if desktopExe, err := resolveDesktopExecutablePath(); err == nil && strings.TrimSpace(desktopExe) != "" {
+		cleanDesktop := filepath.Clean(desktopExe)
+		if filepath.Base(cleanDesktop) == "ldq-remote" && strings.EqualFold(filepath.Base(filepath.Dir(cleanDesktop)), "MacOS") {
+			if st, stErr := os.Stat(cleanDesktop); stErr == nil && !st.IsDir() {
+				return cleanDesktop
+			}
+		}
+	}
+	const canonicalAppDesktop = "/Applications/LDQ远程.app/Contents/MacOS/ldq-remote"
+	if st, err := os.Stat(canonicalAppDesktop); err == nil && !st.IsDir() {
+		return canonicalAppDesktop
+	}
+	return FindTunnelBinaryPath()
+}
+
 // EnsureDarwinAquaAgentPlistSynced keeps ~/Library/LaunchAgents/com.ldq.remote.agent.plist
 // pointing to the active LDQ远程.app bundle executable once system daemon mode is enabled.
 func EnsureDarwinAquaAgentPlistSynced() {
@@ -325,8 +341,8 @@ func EnsureDarwinAquaAgentPlistSynced() {
 	if err != nil || strings.TrimSpace(plistPath) == "" {
 		return
 	}
-	svcExe := FindTunnelBinaryPath()
-	if strings.TrimSpace(svcExe) == "" {
+	agentExe := resolveDarwinAquaAgentExecutable()
+	if strings.TrimSpace(agentExe) == "" {
 		return
 	}
 	raw, rErr := os.ReadFile(plistPath)
@@ -339,12 +355,12 @@ func EnsureDarwinAquaAgentPlistSynced() {
 			!meta.HasRunAtLoad || !meta.RunAtLoad ||
 			!meta.HasKeepAlive || !meta.KeepAlive ||
 			len(meta.ProgramArgs) == 0 ||
-			meta.ProgramArgs[0] != svcExe
+			meta.ProgramArgs[0] != agentExe
 	}
 	if !needsUpdate {
 		return
 	}
-	data, rndErr := tunnel.RenderDarwinAquaSessionAgentPlist(svcExe)
+	data, rndErr := tunnel.RenderDarwinAquaSessionAgentPlist(agentExe)
 	if rndErr != nil {
 		return
 	}

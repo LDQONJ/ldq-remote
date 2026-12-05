@@ -49,7 +49,7 @@ func darwinDirHasBundleBinaries(dir string) bool {
 	return false
 }
 
-func queryDarwinServiceBinaryMeta(path string) (version string, modTimeUnix int64, sha256Hex string) {
+func queryDarwinBinaryFileMeta(path string, queryVersionCLI bool) (version string, modTimeUnix int64, sha256Hex string) {
 	clean := strings.TrimSpace(path)
 	if clean == "" {
 		return "", 0, ""
@@ -68,16 +68,22 @@ func queryDarwinServiceBinaryMeta(path string) (version string, modTimeUnix int6
 		_ = f.Close()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	out, cmdErr := exec.CommandContext(ctx, clean, "-version").CombinedOutput()
-	if cmdErr == nil {
-		fields := strings.Fields(string(out))
-		if len(fields) > 0 {
-			version = fields[len(fields)-1]
+	if queryVersionCLI {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		out, cmdErr := exec.CommandContext(ctx, clean, "-version").CombinedOutput()
+		if cmdErr == nil {
+			fields := strings.Fields(string(out))
+			if len(fields) > 0 {
+				version = fields[len(fields)-1]
+			}
 		}
 	}
 	return version, modTimeUnix, sha256Hex
+}
+
+func queryDarwinServiceBinaryMeta(path string) (version string, modTimeUnix int64, sha256Hex string) {
+	return queryDarwinBinaryFileMeta(path, true)
 }
 
 // EnsureDarwinInstalledServiceSyncedOnStartup repairs or upgrades the installed LaunchDaemon /
@@ -112,8 +118,9 @@ func EnsureDarwinInstalledServiceSyncedOnStartup() {
 
 	bundleVer, bundleSvcMod, bundleSvcSHA := queryDarwinServiceBinaryMeta(bundleSvc)
 	instVer, instSvcMod, instSvcSHA := queryDarwinServiceBinaryMeta(installedSvc)
-	_, bundleStrMod, bundleStrSHA := queryDarwinServiceBinaryMeta(bundleStreamer)
-	_, instStrMod, instStrSHA := queryDarwinServiceBinaryMeta(installedStreamer)
+	// Avoid spawning ldq-remote-streamer on GUI startup; mtime + SHA-256 already detect changes.
+	_, bundleStrMod, bundleStrSHA := queryDarwinBinaryFileMeta(bundleStreamer, false)
+	_, instStrMod, instStrSHA := queryDarwinBinaryFileMeta(installedStreamer, false)
 
 	shouldSync, startNow, reason := evaluateDarwinStartupServiceSync(darwinStartupSyncInput{
 		ServiceInstalled:     info.Installed,

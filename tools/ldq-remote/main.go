@@ -7,9 +7,12 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"os/signal"
 	stdruntime "runtime"
 	"strings"
+	"syscall"
 
+	tunnel "com.ldq/ldq-tunnel"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -19,6 +22,30 @@ var appVersion = "v0.1.0"
 
 //go:embed all:frontend
 var frontendFS embed.FS
+
+func tryRunDarwinSessionAgentCLI(args []string) bool {
+	var flagArgs []string
+	switch {
+	case len(args) > 1 && strings.TrimSpace(args[1]) == "session-agent":
+		flagArgs = args[2:]
+	case len(args) > 1 && (strings.TrimSpace(args[1]) == "-session-agent" || strings.TrimSpace(args[1]) == "--session-agent"):
+		flagArgs = args[2:]
+	default:
+		return false
+	}
+
+	fs := flag.NewFlagSet("session-agent", flag.ExitOnError)
+	stateDir := fs.String("state-dir", "", "系统状态目录")
+	sessionType := fs.String("session-type", "", "会话类型 (LoginWindow | Aqua)")
+	_ = fs.Parse(flagArgs)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := tunnel.RunDarwinSessionAgentWithType(ctx, strings.TrimSpace(*stateDir), strings.TrimSpace(*sessionType)); err != nil {
+		log.Fatalf("macOS 会话代理退出失败: %v", err)
+	}
+	return true
+}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -31,6 +58,9 @@ func main() {
 			filtered = append(filtered, arg)
 		}
 		os.Args = filtered
+	}
+	if tryRunDarwinSessionAgentCLI(os.Args) {
+		return
 	}
 	showVersion := flag.Bool("version", false, "输出版本号并退出")
 	minimized := flag.Bool("minimized", false, "启动后直接隐藏到系统托盘")

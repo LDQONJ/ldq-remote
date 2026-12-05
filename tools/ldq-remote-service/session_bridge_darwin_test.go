@@ -5,6 +5,8 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -56,5 +58,31 @@ func TestAgentLogForwarderBuffersAndStreams(t *testing.T) {
 	defer mu.Unlock()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("forwarded lines = %#v, want %#v", got, want)
+	}
+}
+
+func TestResolveDarwinAquaSessionAgentExePrefersAppBundle(t *testing.T) {
+	appMacOS := filepath.Join(t.TempDir(), "LDQ远程.app", "Contents", "MacOS")
+	if err := os.MkdirAll(appMacOS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	desktopExe := filepath.Join(appMacOS, "ldq-remote")
+	svcExe := filepath.Join(appMacOS, "ldq-remote-service")
+	if err := os.WriteFile(desktopExe, []byte("desktop"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(svcExe, []byte("service"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := resolveDarwinAquaSessionAgentExe(appMacOS, "/Library/Application Support/ldq-remote/bin/ldq-remote-service")
+	if got != desktopExe {
+		t.Fatalf("resolveDarwinAquaSessionAgentExe = %q, want %q", got, desktopExe)
+	}
+
+	_ = os.Remove(desktopExe)
+	gotFallback := resolveDarwinAquaSessionAgentExe(appMacOS, "/Library/Application Support/ldq-remote/bin/ldq-remote-service")
+	if gotFallback != svcExe {
+		t.Fatalf("resolveDarwinAquaSessionAgentExe without ldq-remote = %q, want %q", gotFallback, svcExe)
 	}
 }

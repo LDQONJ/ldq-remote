@@ -433,7 +433,7 @@ jobs:
             --version "$RELEASE_SEMVER" \
             --tag "$ARTIFACT_TAG" \
             --out-dir dist \
-            --formats dmg,zip
+            --formats dmg,pkg,zip
 
       - name: Verify expected macOS packages
         shell: bash
@@ -443,10 +443,12 @@ jobs:
         run: |
           set -euo pipefail
           DMG="dist/ldq-remote-${ARTIFACT_TAG}-darwin-${MATRIX_ARCH}.dmg"
+          PKG="dist/ldq-remote-${ARTIFACT_TAG}-darwin-${MATRIX_ARCH}.pkg"
           ZIP="dist/ldq-remote-${ARTIFACT_TAG}-darwin-${MATRIX_ARCH}-portable.zip"
           test -f "$DMG"
+          test -f "$PKG"
           test -f "$ZIP"
-          ls -lh "$DMG" "$ZIP"
+          ls -lh "$DMG" "$PKG" "$ZIP"
 
       - name: Upload macOS artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
@@ -454,6 +456,7 @@ jobs:
           name: darwin-${{ matrix.arch }}-packages
           path: |
             dist/ldq-remote-*-darwin-${{ matrix.arch }}.dmg
+            dist/ldq-remote-*-darwin-${{ matrix.arch }}.pkg
             dist/ldq-remote-*-darwin-${{ matrix.arch }}-portable.zip
           if-no-files-found: error
 

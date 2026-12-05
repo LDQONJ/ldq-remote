@@ -112,6 +112,11 @@ final class StreamServerRuntime {
         let listenerFD = try SocketIO.createTCPListener(address: listenAddr)
         defer { Darwin.close(listenerFD) }
 
+        // Recover stale crash backups only after this single-instance listener owns the port,
+        // preventing accidental invocations from resetting an active session's virtual display.
+        _ = MacVirtualDisplayManager.restoreBackupIfPresent()
+        _ = HostAudioMuteGuard.restoreBackupIfPresent()
+
         fputs("[main] listening on \(listenAddr)\n", stdout)
         fflush(stdout)
 
@@ -247,6 +252,8 @@ final class StreamServerRuntime {
                 var expectedLogicalH: Int?
 
                 if wantVirtual {
+                    // Stage virtual display topology & window migration first; engage black privacy
+                    // curtains / local input locks only after SCStream startCapture succeeds.
                     if let activated = state.vddManager.activateOrReconfigure(
                         requestedW: curCfg.requestedWidth,
                         requestedH: curCfg.requestedHeight,
@@ -254,9 +261,9 @@ final class StreamServerRuntime {
                         scalePercent: curCfg.streamScalePercent,
                         extendDisplay: curCfg.extendDisplay,
                         extendPlacement: curCfg.extendPlacement,
-                        privacyScreen: curCfg.privacyScreen,
+                        privacyScreen: false,
                         headlessFallback: headlessFallback,
-                        blockHostInput: curCfg.blockHostInput
+                        blockHostInput: false
                     ) {
                         targetDisplayID = activated.displayID
                         exactStreamW = activated.spec.streamWidth
@@ -424,6 +431,13 @@ final class StreamServerRuntime {
                         return false
                     }
                     try cap.start()
+                    if wantVirtual {
+                        state.vddManager.updateInputAndPrivacyGuards(
+                            blockHostInput: curCfg.blockHostInput,
+                            extendDisplay: curCfg.extendDisplay,
+                            privacyScreen: curCfg.privacyScreen
+                        )
+                    }
                     audioMuteGuard.setMutedForRemote(wantAudioMute)
 
                     state.lock.lock()
@@ -445,6 +459,7 @@ final class StreamServerRuntime {
                     throw error
                 }
             } catch {
+                state.vddManager.deactivate()
                 fputs("[session] failed to start macOS capture/encode: \(error.localizedDescription)\n", stderr)
                 fflush(stderr)
                 return false
@@ -456,6 +471,8 @@ final class StreamServerRuntime {
             state.teardownAll()
             return
         }
+
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
 
         caretProbe.start(
             sessionMode: self.sessionMode,
@@ -489,6 +506,7 @@ final class StreamServerRuntime {
         }
 
         let recvThread = Thread { [weak self] in
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
             guard let self else { return }
             while !state.shouldStop(globalShutdown: self.shutdownFlag) {
                 if !SocketIO.waitReadable(fd: clientFD, timeoutMs: 100) {

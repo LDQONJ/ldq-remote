@@ -90,7 +90,7 @@ public enum CursorFlags {
 
 public enum ProtocolLimits {
     public static let maxPacketBytes: Int = 16 * 1024 * 1024
-    public static let maxClipboardUtf8Bytes: Int = 64 * 1024
+    public static let maxClipboardUtf8Bytes: Int = 512 * 1024
     public static let maxTextInputUtf8Bytes: Int = 64 * 1024
 }
 

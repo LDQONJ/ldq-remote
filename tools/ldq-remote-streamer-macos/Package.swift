@@ -1,5 +1,11 @@
 // swift-tools-version: 5.9
+import Foundation
 import PackageDescription
+
+private let streamerInfoPlistPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Support/StreamerInfo.plist")
+    .path
 
 let package = Package(
     name: "LdqRemoteStreamerMacOS",
@@ -47,6 +53,12 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Carbon"),
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", streamerInfoPlistPath,
+                ]),
             ]
         ),
         .testTarget(

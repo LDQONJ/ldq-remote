@@ -372,9 +372,15 @@ func RenderDarwinAquaSessionAgentPlist(exePath string) ([]byte, error) {
 func resolveDarwinAquaSessionAgentExe(appExeDir, fallbackDaemonExe string) string {
 	var cands []string
 	if clean := strings.TrimSpace(appExeDir); clean != "" {
-		cands = append(cands, filepath.Join(clean, "ldq-remote-service"))
+		// Prefer the signed .app desktop binary so TCC and ScreenCaptureKit alerts
+		// attribute screen/input access directly to "LDQ远程" (com.ldq.remote.desktop).
+		cands = append(cands,
+			filepath.Join(clean, "ldq-remote"),
+			filepath.Join(clean, "ldq-remote-service"),
+		)
 	}
 	cands = append(cands,
+		"/Applications/LDQ远程.app/Contents/MacOS/ldq-remote",
 		"/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service",
 		fallbackDaemonExe,
 	)
@@ -1051,7 +1057,10 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		return PipeResponse{OK: true, Status: &reply}
 
 	case PipeActionRestoreDisplays:
-		return PipeResponse{OK: false, Error: "显示器恢复仅支持 Windows"}
+		if err := RestorePhysicalDisplaysViaStreamer(); err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		return PipeResponse{OK: true}
 
 	case PipeActionUnpinClient:
 		targetFP := NormalizeFingerprint(req.Fingerprint)
@@ -1156,6 +1165,7 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 }
 
 func RunService(hostArgs []string) error {
+	defer EnableHostRealtimeScheduling()()
 	parsed := ServiceConfigFromInstallOptions(ParseServiceRunArgs(hostArgs))
 	stateDir, err := ResolveServiceStateDir(parsed.StateDir)
 	if err != nil {

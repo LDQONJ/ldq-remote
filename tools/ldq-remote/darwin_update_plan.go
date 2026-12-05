@@ -295,7 +295,7 @@ fi
 # 5) Install .app atomically (with backup rollback) or execute .pkg installer.
 FINAL_APP="$TARGET_APP"
 if [ -n "$FOUND_PKG" ] && [ -f "$FOUND_PKG" ]; then
-  if ! /usr/sbin/installer -pkg "$FOUND_PKG" -target /; then
+  if ! LDQ_PKG_FROM_SELF_UPDATER=1 /usr/sbin/installer -pkg "$FOUND_PKG" -target /; then
     echo "ERROR: pkg installer failed for $FOUND_PKG"
     exit 1
   fi

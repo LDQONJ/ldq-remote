@@ -561,4 +561,64 @@ final class CoreTests: XCTestCase {
         let decoded = try AudioMuteBackupRecord.decodeJSON(data)
         XCTAssertEqual(decoded, record)
     }
+
+    func testClipboard512KBLimitAndDisplayTopologyRestore() throws {
+        XCTAssertEqual(ProtocolLimits.maxClipboardUtf8Bytes, 512 * 1024)
+        // 128 KB text must survive without 64 KB truncation.
+        let large128K = String(repeating: "A", count: 128 * 1024)
+        XCTAssertEqual(boundedUTF8Data(large128K).count, 128 * 1024)
+        // Over 512 KB text truncates safely on UTF-8 boundaries to <= 512 KB.
+        let over600K = String(repeating: "中", count: 220 * 1024)
+        let capped = boundedUTF8Data(over600K)
+        XCTAssertLessThanOrEqual(capped.count, 512 * 1024)
+        XCTAssertGreaterThan(capped.count, 500 * 1024)
+        XCTAssertNotNil(String(data: capped, encoding: .utf8))
+
+        // Display topology backup round-trip and hardware/ID matching restore.
+        let saved = [
+            DisplayOriginSnapshot(
+                displayID: 1,
+                vendorNumber: 0x0610,
+                modelNumber: 0xA050,
+                serialNumber: 111,
+                isBuiltin: true,
+                x: 0,
+                y: 0,
+                isMain: true
+            ),
+            DisplayOriginSnapshot(
+                displayID: 2,
+                vendorNumber: 0x1E6D,
+                modelNumber: 0x5B11,
+                serialNumber: 222,
+                isBuiltin: false,
+                x: 1920,
+                y: 0,
+                isMain: false
+            ),
+        ]
+        let backup = DisplayTopologyBackupRecord(pid: 99, createdUnixMs: 1_700_000_001_000, entries: saved)
+        let decoded = try DisplayTopologyBackupRecord.decodeJSON(backup.encodePrettyJSON())
+        XCTAssertEqual(decoded, backup)
+
+        // Even if CoreGraphics assigned new displayIDs after crash/replug, hardware match restores origins.
+        let liveReordered = [
+            LivePhysicalDisplayInfo(displayID: 42, vendorNumber: 0x1E6D, modelNumber: 0x5B11, serialNumber: 222, isBuiltin: false),
+            LivePhysicalDisplayInfo(displayID: 41, vendorNumber: 0x0610, modelNumber: 0xA050, serialNumber: 111, isBuiltin: true),
+        ]
+        let matched = DisplayTopologyPolicy.matchRestoreTargets(saved: saved, live: liveReordered)
+        XCTAssertEqual(matched, [
+            DisplayTopologyTarget(displayID: 41, x: 0, y: 0, isMain: true),
+            DisplayTopologyTarget(displayID: 42, x: 1920, y: 0, isMain: false),
+        ])
+
+        // If original (0,0) primary monitor was unplugged, remaining monitor is normalized to (0,0).
+        let onlySecondary = [
+            LivePhysicalDisplayInfo(displayID: 42, vendorNumber: 0x1E6D, modelNumber: 0x5B11, serialNumber: 222, isBuiltin: false),
+        ]
+        let normalized = DisplayTopologyPolicy.matchRestoreTargets(saved: saved, live: onlySecondary)
+        XCTAssertEqual(normalized, [
+            DisplayTopologyTarget(displayID: 42, x: 0, y: 0, isMain: true),
+        ])
+    }
 }

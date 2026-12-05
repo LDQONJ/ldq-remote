@@ -283,13 +283,18 @@ final class PrivacyCurtainController {
         curtainWindows.removeAll()
 
         guard virtualDisplayID != 0 else { return }
+        guard CGMainDisplayID() == virtualDisplayID else {
+            // Never keep physical monitors blacked out if virtual display lost primary status.
+            closeAllOnMain()
+            return
+        }
         let level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
         for screen in NSScreen.screens {
             guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                 continue
             }
             let sid = CGDirectDisplayID(num.uint32Value)
-            if sid == 0 || sid == virtualDisplayID {
+            if sid == 0 || sid == virtualDisplayID || CGDisplayVendorNumber(sid) == DisplayTopologyPolicy.virtualVendorID {
                 continue
             }
             let win = NSWindow(
@@ -323,6 +328,9 @@ final class MacVirtualDisplayManager {
     private var activeExtendPlacement: ExtendPlacement = .right
     private var activePrivacyMode = false
     private var activeHeadlessFallback = false
+    private var topologyObserver: NSObjectProtocol?
+    private var lastPrimaryReassertNs: UInt64 = 0
+    private var primaryReassertCount = 0
     private let lockSerialBase: UInt32 = 0x4C440000
 
     private let curtain = PrivacyCurtainController()
@@ -340,13 +348,104 @@ final class MacVirtualDisplayManager {
         return activePrivacyMode
     }
 
+    static func backupFileURL() -> URL {
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let dir = appSupport.appendingPathComponent("ldq-remote", isDirectory: true)
+            return dir.appendingPathComponent("display_topology_backup.json", isDirectory: false)
+        }
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ldq-remote-display-topology-backup.json", isDirectory: false)
+    }
+
+    private static let backupLock = NSLock()
+
     static func activePhysicalDisplayIDs(excluding excludedID: CGDirectDisplayID = 0) -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &count)
         guard count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetActiveDisplayList(count, &ids, &count)
-        return ids.prefix(Int(count)).filter { $0 != 0 && $0 != excludedID }
+        return ids.prefix(Int(count)).filter {
+            $0 != 0 && $0 != excludedID && CGDisplayVendorNumber($0) != DisplayTopologyPolicy.virtualVendorID
+        }
+    }
+
+    static func onlinePhysicalDisplays() -> [LivePhysicalDisplayInfo] {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        guard count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+        return ids.prefix(Int(count)).compactMap { did in
+            guard did != 0, CGDisplayVendorNumber(did) != DisplayTopologyPolicy.virtualVendorID else {
+                return nil
+            }
+            return LivePhysicalDisplayInfo(
+                displayID: did,
+                vendorNumber: CGDisplayVendorNumber(did),
+                modelNumber: CGDisplayModelNumber(did),
+                serialNumber: CGDisplaySerialNumber(did),
+                isBuiltin: CGDisplayIsBuiltin(did) != 0
+            )
+        }
+    }
+
+    private static func persistTopologyBackup(_ snapshots: [DisplayOriginSnapshot]) {
+        guard !snapshots.isEmpty else { return }
+        backupLock.lock()
+        defer { backupLock.unlock() }
+        let url = backupFileURL()
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let record = DisplayTopologyBackupRecord(
+                pid: getpid(),
+                createdUnixMs: Int64(Date().timeIntervalSince1970 * 1000.0),
+                entries: snapshots
+            )
+            let data = try record.encodePrettyJSON()
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            fputs("[vdd] ⚠️ failed writing display topology backup: \(error.localizedDescription)\n", stderr)
+            fflush(stderr)
+        }
+    }
+
+    private static func removeTopologyBackup() {
+        backupLock.lock()
+        defer { backupLock.unlock() }
+        try? FileManager.default.removeItem(at: backupFileURL())
+    }
+
+    @discardableResult
+    static func restoreBackupIfPresent() -> Bool {
+        backupLock.lock()
+        defer { backupLock.unlock() }
+        let url = backupFileURL()
+        guard let data = try? Data(contentsOf: url) else {
+            return false
+        }
+        guard let record = try? DisplayTopologyBackupRecord.decodeJSON(data) else {
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+
+        let live = onlinePhysicalDisplays()
+        let targets = DisplayTopologyPolicy.matchRestoreTargets(saved: record.entries, live: live)
+        var restored = false
+        if !targets.isEmpty {
+            let entries = targets.map {
+                LdqMacDisplayOriginEntry(displayID: $0.displayID, x: $0.x, y: $0.y)
+            }
+            restored = LdqMacVirtualDisplayBridge.applyDisplayOrigins(entries)
+            fputs("[vdd] recovered display topology from backup: targets=\(targets.count) applied=\(restored)\n", stdout)
+            fflush(stdout)
+        }
+        try? FileManager.default.removeItem(at: url)
+        return restored
     }
 
     func activateOrReconfigure(
@@ -384,18 +483,33 @@ final class MacVirtualDisplayManager {
         if let existing, existing.isActive {
             activeBridge = existing
         } else {
-            // Snapshot physical monitor origins before touching topology.
+            // Snapshot physical monitor origins (both in-memory and atomically on disk for SIGKILL recovery)
+            // before touching display topology.
             let physIDs = Self.activePhysicalDisplayIDs()
+            let primaryPhys = CGMainDisplayID()
             var origins: [LdqMacDisplayOriginEntry] = []
+            var backupSnaps: [DisplayOriginSnapshot] = []
             for pid in physIDs {
                 let b = CGDisplayBounds(pid)
+                let ox = Int32(b.origin.x.rounded())
+                let oy = Int32(b.origin.y.rounded())
                 origins.append(LdqMacDisplayOriginEntry(
                     displayID: pid,
-                    x: Int32(b.origin.x.rounded()),
-                    y: Int32(b.origin.y.rounded())
+                    x: ox,
+                    y: oy
+                ))
+                backupSnaps.append(DisplayOriginSnapshot(
+                    displayID: pid,
+                    vendorNumber: CGDisplayVendorNumber(pid),
+                    modelNumber: CGDisplayModelNumber(pid),
+                    serialNumber: CGDisplaySerialNumber(pid),
+                    isBuiltin: CGDisplayIsBuiltin(pid) != 0,
+                    x: ox,
+                    y: oy,
+                    isMain: pid == primaryPhys
                 ))
             }
-            let primaryPhys = CGMainDisplayID()
+            Self.persistTopologyBackup(backupSnaps)
 
             let deterministicSerial: UInt32 = lockSerialBase + (extendDisplay ? 2 : 1)
             let title = extendDisplay ? "LDQ 无线副屏" : "LDQ 虚拟显示器"
@@ -467,22 +581,34 @@ final class MacVirtualDisplayManager {
         } else if !physIDs.isEmpty {
             // Remote control virtual display: promote virtual display to Primary (0,0) and move
             // physical monitors to its right so Menu Bar, Dock, and new windows land cleanly inside.
-            originEntries.append(LdqMacDisplayOriginEntry(displayID: did, x: 0, y: 0))
-            var nextX = Int32(spec.logicalWidth)
-            for pid in physIDs {
-                let pb = CGDisplayBounds(pid)
-                originEntries.append(LdqMacDisplayOriginEntry(displayID: pid, x: nextX, y: 0))
-                nextX &+= Int32(max(1.0, pb.size.width.rounded()))
-            }
+            originEntries = Self.primaryVirtualOriginEntries(
+                virtualDisplayID: did,
+                logicalWidth: spec.logicalWidth,
+                physicalIDs: physIDs
+            )
         } else {
             originEntries.append(LdqMacDisplayOriginEntry(displayID: did, x: 0, y: 0))
         }
         if !originEntries.isEmpty {
             _ = LdqMacVirtualDisplayBridge.applyDisplayOrigins(originEntries)
+            if !extendDisplay && !physIDs.isEmpty && !Self.isDisplayPrimaryOrigin(did) {
+                Thread.sleep(forTimeInterval: 0.06)
+                _ = LdqMacVirtualDisplayBridge.applyDisplayOrigins(originEntries)
+            }
         }
 
         let finalBounds = CGDisplayBounds(did)
-        let effPrivacy = privacyScreen && !extendDisplay && !physIDs.isEmpty
+        let privacyGate = Self.canEngagePrivacyCurtain(
+            requestedPrivacy: privacyScreen,
+            extendDisplay: extendDisplay,
+            virtualDisplayID: did,
+            physicalIDs: physIDs
+        )
+        let effPrivacy = privacyGate.allowed
+        if let denyReason = privacyGate.denyReason {
+            fputs("[vdd] ⚠️ 隐私屏暂不遮黑物理屏 (\(denyReason))，请确认辅助功能权限已授予 LDQ远程 且虚拟屏为主显示器\n", stdout)
+            fflush(stdout)
+        }
 
         lock.lock()
         activeSpec = spec
@@ -490,7 +616,14 @@ final class MacVirtualDisplayManager {
         activeExtendPlacement = extendPlacement
         activePrivacyMode = effPrivacy
         activeHeadlessFallback = headlessFallback
+        primaryReassertCount = 0
         lock.unlock()
+
+        if !extendDisplay && !physIDs.isEmpty {
+            ensureTopologyObserverRegistered()
+        } else {
+            removeTopologyObserver()
+        }
 
         curtain.update(enabled: effPrivacy, virtualDisplayID: did)
         if !extendDisplay && !physIDs.isEmpty {
@@ -513,7 +646,7 @@ final class MacVirtualDisplayManager {
             }
         )
 
-        fputs("[vdd] ✅ active id=\(did) stream=\(spec.streamWidth)x\(spec.streamHeight) logical=\(spec.logicalWidth)x\(spec.logicalHeight) hiDPI=\(spec.hiDPI) @\(spec.fps)Hz extend=\(extendDisplay) privacy=\(effPrivacy) headless=\(headlessFallback) bounds=\(finalBounds)\n", stdout)
+        fputs("[vdd] ✅ active id=\(did) stream=\(spec.streamWidth)x\(spec.streamHeight) logical=\(spec.logicalWidth)x\(spec.logicalHeight) hiDPI=\(spec.hiDPI) @\(spec.fps)Hz extend=\(extendDisplay) privacy=\(effPrivacy) headless=\(headlessFallback) main=\(CGMainDisplayID()) bounds=\(finalBounds)\n", stdout)
         fflush(stdout)
         return (did, spec, finalBounds)
     }
@@ -521,12 +654,28 @@ final class MacVirtualDisplayManager {
     func updateInputAndPrivacyGuards(blockHostInput: Bool, extendDisplay: Bool, privacyScreen: Bool) {
         lock.lock()
         let did = bridge?.displayID ?? 0
-        let physEmpty = Self.activePhysicalDisplayIDs(excluding: did).isEmpty
-        let effPrivacy = privacyScreen && !extendDisplay && did != 0 && !physEmpty
+        let wasPrivacy = activePrivacyMode
+        let physIDs = Self.activePhysicalDisplayIDs(excluding: did)
+        let privacyGate = Self.canEngagePrivacyCurtain(
+            requestedPrivacy: privacyScreen,
+            extendDisplay: extendDisplay,
+            virtualDisplayID: did,
+            physicalIDs: physIDs
+        )
+        let effPrivacy = privacyGate.allowed
         activePrivacyMode = effPrivacy
         lock.unlock()
 
+        if let denyReason = privacyGate.denyReason {
+            fputs("[vdd] ⚠️ 隐私屏暂不遮黑物理屏 (\(denyReason))，请确认辅助功能权限已授予 LDQ远程 且虚拟屏为主显示器\n", stdout)
+            fflush(stdout)
+        }
+
         let bounds = did != 0 ? CGDisplayBounds(did) : .zero
+        if !wasPrivacy && effPrivacy && did != 0 {
+            clampOpenWindowsToVirtualBounds(virtualBounds: bounds)
+            CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+        }
         curtain.update(enabled: effPrivacy, virtualDisplayID: did)
         inputGuard.configure(
             blockLocalInput: blockHostInput && !extendDisplay,
@@ -537,7 +686,133 @@ final class MacVirtualDisplayManager {
         )
     }
 
+    private static func isDisplayPrimaryOrigin(_ did: CGDirectDisplayID) -> Bool {
+        guard did != 0, CGMainDisplayID() == did else { return false }
+        let b = CGDisplayBounds(did)
+        return abs(b.origin.x) <= 1.0 && abs(b.origin.y) <= 1.0
+    }
+
+    private static func primaryVirtualOriginEntries(
+        virtualDisplayID did: CGDirectDisplayID,
+        logicalWidth: Int,
+        physicalIDs: [CGDirectDisplayID]
+    ) -> [LdqMacDisplayOriginEntry] {
+        var entries: [LdqMacDisplayOriginEntry] = [
+            LdqMacDisplayOriginEntry(displayID: did, x: 0, y: 0),
+        ]
+        var nextX = Int32(logicalWidth)
+        for pid in physicalIDs {
+            let pb = CGDisplayBounds(pid)
+            entries.append(LdqMacDisplayOriginEntry(displayID: pid, x: nextX, y: 0))
+            nextX &+= Int32(max(1.0, pb.size.width.rounded()))
+        }
+        return entries
+    }
+
+    private static func canEngagePrivacyCurtain(
+        requestedPrivacy: Bool,
+        extendDisplay: Bool,
+        virtualDisplayID did: CGDirectDisplayID,
+        physicalIDs: [CGDirectDisplayID]
+    ) -> (allowed: Bool, denyReason: String?) {
+        guard requestedPrivacy && !extendDisplay && did != 0 && !physicalIDs.isEmpty else {
+            return (false, nil)
+        }
+        guard isDisplayPrimaryOrigin(did) else {
+            return (false, "virtual_display_not_primary(main=\(CGMainDisplayID()) bounds=\(CGDisplayBounds(did)))")
+        }
+        guard AXIsProcessTrusted() else {
+            return (false, "accessibility_ungranted")
+        }
+        return (true, nil)
+    }
+
+    private func ensureTopologyObserverRegistered() {
+        let reg = { [weak self] in
+            guard let self, self.topologyObserver == nil else { return }
+            self.topologyObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.reassertPrimaryTopologyIfDrifted()
+                }
+            }
+        }
+        if Thread.isMainThread {
+            reg()
+        } else {
+            DispatchQueue.main.async(execute: reg)
+        }
+    }
+
+    private func removeTopologyObserver() {
+        let unreg = { [weak self] in
+            guard let self, let obs = self.topologyObserver else { return }
+            NotificationCenter.default.removeObserver(obs)
+            self.topologyObserver = nil
+        }
+        if Thread.isMainThread {
+            unreg()
+        } else {
+            DispatchQueue.main.sync(execute: unreg)
+        }
+    }
+
+    private func reassertPrimaryTopologyIfDrifted() {
+        lock.lock()
+        guard let b = bridge, b.isActive, !activeExtendMode, let spec = activeSpec else {
+            lock.unlock()
+            return
+        }
+        let did = b.displayID
+        let physIDs = Self.activePhysicalDisplayIDs(excluding: did)
+        guard did != 0, !physIDs.isEmpty else {
+            lock.unlock()
+            return
+        }
+        if Self.isDisplayPrimaryOrigin(did) {
+            let wantCurtain = activePrivacyMode
+            lock.unlock()
+            if wantCurtain {
+                curtain.update(enabled: true, virtualDisplayID: did)
+            }
+            return
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowNs &- lastPrimaryReassertNs < 500_000_000 || primaryReassertCount >= 5 {
+            lock.unlock()
+            return
+        }
+        lastPrimaryReassertNs = nowNs
+        primaryReassertCount += 1
+        let privacyDesired = activePrivacyMode
+        lock.unlock()
+
+        let entries = Self.primaryVirtualOriginEntries(
+            virtualDisplayID: did,
+            logicalWidth: spec.logicalWidth,
+            physicalIDs: physIDs
+        )
+        let applied = LdqMacVirtualDisplayBridge.applyDisplayOrigins(entries)
+        fputs("[vdd] ⚠️ detected virtual display shifted from primary (0,0); re-applied primary arrangement (applied=\(applied) main=\(CGMainDisplayID()))\n", stdout)
+        fflush(stdout)
+
+        let bounds = CGDisplayBounds(did)
+        clampOpenWindowsToVirtualBounds(virtualBounds: bounds)
+        if privacyDesired && Self.canEngagePrivacyCurtain(
+            requestedPrivacy: true,
+            extendDisplay: false,
+            virtualDisplayID: did,
+            physicalIDs: physIDs
+        ).allowed {
+            curtain.update(enabled: true, virtualDisplayID: did)
+        }
+    }
+
     func deactivate() {
+        removeTopologyObserver()
         curtain.close()
         inputGuard.stop()
 
@@ -559,12 +834,15 @@ final class MacVirtualDisplayManager {
             if !origins.isEmpty {
                 _ = LdqMacVirtualDisplayBridge.applyDisplayOrigins(origins)
             }
+            Self.removeTopologyBackup()
             if wasPrivacy {
                 let mainB = CGDisplayBounds(CGMainDisplayID())
                 CGWarpMouseCursorPosition(CGPoint(x: mainB.midX, y: mainB.midY))
             }
             fputs("[vdd] deactivated macOS virtual display cleanly\n", stdout)
             fflush(stdout)
+        } else {
+            Self.removeTopologyBackup()
         }
     }
 

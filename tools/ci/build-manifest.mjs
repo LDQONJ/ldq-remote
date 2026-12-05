@@ -112,6 +112,9 @@ export function mergeUpdateManifest({
       const dmgFile = [...allFileNames].find((n) =>
         new RegExp(`-darwin-${arch}\\.dmg$`, "i").test(n)
       );
+      const pkgFile = [...allFileNames].find((n) =>
+        new RegExp(`-darwin-${arch}\\.pkg$`, "i").test(n)
+      );
       const portableZipFile = [...allFileNames].find((n) =>
         new RegExp(`-darwin-${arch}-portable\\.zip$`, "i").test(n)
       );
@@ -119,13 +122,16 @@ export function mergeUpdateManifest({
         new RegExp(`-darwin-${arch}\\.zip$`, "i").test(n)
       );
       const portableFile = portableZipFile || fallbackZipFile;
-      if (dmgFile || portableFile) {
+      if (dmgFile || pkgFile || portableFile) {
         const entry = {
           version: cleanVer,
           tag,
           publishedAt,
           notes,
         };
+        if (pkgFile) {
+          entry.setup = buildAssetEntry({ fileName: pkgFile, repo, tag, shaMap, sizeMap });
+        }
         if (dmgFile) {
           entry.dmg = buildAssetEntry({ fileName: dmgFile, repo, tag, shaMap, sizeMap });
         }

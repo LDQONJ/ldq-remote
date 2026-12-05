@@ -107,6 +107,7 @@ test("single-component releases update only target platform and preserve others"
       "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1  ldq-remote-darwin-v0.2.4-darwin-arm64.dmg",
       "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2  ldq-remote-darwin-v0.2.4-darwin-arm64-portable.zip",
       "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3  ldq-remote-darwin-v0.2.4-darwin-amd64.dmg",
+      "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4  ldq-remote-darwin-v0.2.4-darwin-arm64.pkg",
     ].join("\n"),
     assetSizes: {
       "ldq-remote-darwin-v0.2.4-darwin-arm64.dmg": 23456789,
@@ -114,6 +115,7 @@ test("single-component releases update only target platform and preserve others"
   });
   assert.equal(afterDarwin.darwin.arm64.version, "0.2.4");
   assert.equal(afterDarwin.darwin.arm64.tag, "darwin-v0.2.4");
+  assert.equal(afterDarwin.darwin.arm64.setup.name, "ldq-remote-darwin-v0.2.4-darwin-arm64.pkg");
   assert.equal(afterDarwin.darwin.arm64.dmg.name, "ldq-remote-darwin-v0.2.4-darwin-arm64.dmg");
   assert.equal(afterDarwin.darwin.arm64.dmg.size, 23456789);
   assert.equal(afterDarwin.darwin.arm64.portable.name, "ldq-remote-darwin-v0.2.4-darwin-arm64-portable.zip");

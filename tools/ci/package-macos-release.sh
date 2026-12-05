@@ -11,7 +11,7 @@ ARCH="arm64"
 SEMVER="0.1.9"
 ARTIFACT_TAG=""
 OUT_DIR="${REPO_ROOT}/dist"
-FORMATS="dmg,zip"
+FORMATS="dmg,pkg,zip"
 P12_PATH=""
 IDENTITY="${APPLE_CODESIGN_IDENTITY:-}"
 EXPECTED_SHA1="${LDQ_MACOS_CERT_SHA1:-}"
@@ -27,7 +27,7 @@ Options:
   --version <semver>         Semantic version e.g. 0.2.0 (default: 0.1.9)
   --tag <artifact_tag>       Filename version tag (default: v<version>)
   --out-dir <dir>            Output directory (default: dist)
-  --formats <list>           Comma-separated: dmg,zip,tar (default: dmg,zip)
+  --formats <list>           Comma-separated: dmg,pkg,zip,tar (default: dmg,pkg,zip)
   --prebuilt-bin-dir <dir>   Optional dir with ldq-remote, ldq-remote-service, ldq-remote-streamer
   --p12 <file>               Optional .p12 file (otherwise reads LDQ_MACOS_P12_BASE64 env)
   --identity <name|sha1>     Optional Keychain identity
@@ -185,6 +185,218 @@ if [[ ",${FORMATS}," == *",dmg,"* ]]; then
   rm -f "$DMG_OUT"
   /usr/bin/hdiutil create -volname "LDQ远程" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
   echo "[pkg] Created disk image: ${DMG_OUT}"
+fi
+
+if [[ ",${FORMATS}," == *",pkg,"* ]]; then
+  PKG_STAGE="${STAGE_ROOT}/pkg"
+  PKG_ROOT="${PKG_STAGE}/root"
+  PKG_SCRIPTS="${PKG_STAGE}/scripts"
+  mkdir -p "$PKG_ROOT" "$PKG_SCRIPTS"
+  /usr/bin/ditto "$APP_DIR" "${PKG_ROOT}/LDQ远程.app"
+
+  COMP_PLIST="${PKG_STAGE}/components.plist"
+  /usr/bin/pkgbuild --analyze --root "$PKG_ROOT" "$COMP_PLIST" >/dev/null
+  /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$COMP_PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Set :0:BundleOverwriteAction upgrade" "$COMP_PLIST" >/dev/null 2>&1 || true
+
+  cat > "${PKG_SCRIPTS}/preinstall" << 'EOF'
+#!/bin/bash
+set -u
+if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ]; then
+  exit 0
+fi
+
+STATE_FILE="/var/run/ldq-remote-pkg-state.env"
+rm -f "$STATE_FILE"
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
+  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+fi
+
+SYS_DAEMON_PLIST="/Library/LaunchDaemons/com.ldq.remote.service.plist"
+SYS_SVC_BIN="/Library/Application Support/ldq-remote/bin/ldq-remote-service"
+USER_SVC_PLIST=""
+if [ -n "$CONSOLE_HOME" ]; then
+  USER_SVC_PLIST="$CONSOLE_HOME/Library/LaunchAgents/com.ldq.remote.service.plist"
+fi
+
+WAS_INSTALLED=0
+if [ -f "$SYS_DAEMON_PLIST" ] || { [ -n "$USER_SVC_PLIST" ] && [ -f "$USER_SVC_PLIST" ]; }; then
+  WAS_INSTALLED=1
+fi
+WAS_RUNNING=0
+if /bin/launchctl print "system/com.ldq.remote.service" 2>/dev/null | /usr/bin/grep -q "state = running"; then
+  WAS_RUNNING=1
+fi
+if [ -n "$CONSOLE_UID" ] && /bin/launchctl print "gui/$CONSOLE_UID/com.ldq.remote.service" 2>/dev/null | /usr/bin/grep -q "state = running"; then
+  WAS_RUNNING=1
+fi
+if /usr/bin/pgrep -x "ldq-remote-service" >/dev/null 2>&1; then
+  WAS_RUNNING=1
+fi
+
+{
+  printf 'WAS_INSTALLED=%s\n' "$WAS_INSTALLED"
+  printf 'WAS_RUNNING=%s\n' "$WAS_RUNNING"
+  printf 'CONSOLE_UID=%s\n' "$CONSOLE_UID"
+  printf 'CONSOLE_HOME=%s\n' "$CONSOLE_HOME"
+} > "$STATE_FILE"
+chmod 600 "$STATE_FILE"
+
+OLD_SVC_BIN=""
+if [ -x "$SYS_SVC_BIN" ]; then
+  OLD_SVC_BIN="$SYS_SVC_BIN"
+elif [ -x "/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service"
+fi
+
+if [ "$WAS_RUNNING" = "1" ] && [ -n "$OLD_SVC_BIN" ]; then
+  "$OLD_SVC_BIN" service notify-updating >/dev/null 2>&1 || true
+  /bin/sleep 0.35
+fi
+
+if [ -n "$CONSOLE_UID" ]; then
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.agent" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.service" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.desktop" >/dev/null 2>&1 || true
+fi
+/bin/launchctl bootout "loginwindow/com.ldq.remote.agent" >/dev/null 2>&1 || true
+/bin/launchctl bootout "system/com.ldq.remote.agent" >/dev/null 2>&1 || true
+/bin/launchctl bootout "system/com.ldq.remote.service" >/dev/null 2>&1 || true
+
+/usr/bin/pkill -TERM -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
+/bin/sleep 0.5
+/usr/bin/pkill -KILL -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
+
+/bin/rm -rf "/Applications/LDQ远程.app"
+exit 0
+EOF
+
+  cat > "${PKG_SCRIPTS}/postinstall" << 'EOF'
+#!/bin/bash
+set -u
+TARGET_APP="/Applications/LDQ远程.app"
+/usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+/bin/chmod +x "$TARGET_APP/Contents/MacOS/"* >/dev/null 2>&1 || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+
+if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ]; then
+  exit 0
+fi
+
+WAS_INSTALLED=0
+WAS_RUNNING=0
+CONSOLE_UID=""
+CONSOLE_HOME=""
+STATE_FILE="/var/run/ldq-remote-pkg-state.env"
+if [ -f "$STATE_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$STATE_FILE"
+  rm -f "$STATE_FILE"
+else
+  CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
+  if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+  fi
+  [ -f "/Library/LaunchDaemons/com.ldq.remote.service.plist" ] && WAS_INSTALLED=1
+  [ "$WAS_INSTALLED" = "1" ] && WAS_RUNNING=1
+fi
+
+if [ -n "$CONSOLE_UID" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" ]; then
+  if [ -n "$CONSOLE_HOME" ]; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env HOME="$CONSOLE_HOME" "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" --restore-displays --restore-audio >/dev/null 2>&1 || true
+  else
+    /bin/launchctl asuser "$CONSOLE_UID" "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" --restore-displays --restore-audio >/dev/null 2>&1 || true
+  fi
+fi
+
+if [ "$WAS_INSTALLED" = "1" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+  START_FLAG="false"
+  [ "$WAS_RUNNING" = "1" ] && START_FLAG="true"
+  "$TARGET_APP/Contents/MacOS/ldq-remote-service" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
+fi
+
+if [ -n "$CONSOLE_UID" ]; then
+  DOCK_TMP="/tmp/ldq-dock-$$.plist"
+  if /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults export com.apple.dock "$DOCK_TMP" >/dev/null 2>&1; then
+    LDQ_MATCHES=()
+    DOCK_IDX=0
+    while /usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}" "$DOCK_TMP" >/dev/null 2>&1; do
+      BID="$(/usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}:tile-data:bundle-identifier" "$DOCK_TMP" 2>/dev/null || echo "")"
+      LBL="$(/usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}:tile-data:file-label" "$DOCK_TMP" 2>/dev/null || echo "")"
+      if [ "$BID" = "com.ldq.remote.desktop" ] || [ "$LBL" = "LDQ远程" ]; then
+        LDQ_MATCHES+=("$DOCK_IDX")
+      fi
+      DOCK_IDX=$((DOCK_IDX + 1))
+    done
+    if [ "${#LDQ_MATCHES[@]}" -gt 1 ]; then
+      K=$((${#LDQ_MATCHES[@]} - 1))
+      while [ "$K" -ge 1 ]; do
+        /usr/libexec/PlistBuddy -c "Delete :recent-apps:${LDQ_MATCHES[$K]}" "$DOCK_TMP" >/dev/null 2>&1 || true
+        K=$((K - 1))
+      done
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults import com.apple.dock "$DOCK_TMP" >/dev/null 2>&1 || true
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/killall Dock >/dev/null 2>&1 || true
+    fi
+    rm -f "$DOCK_TMP"
+  fi
+  if [ "$WAS_RUNNING" = "1" ]; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$TARGET_APP" --args -minimized >/dev/null 2>&1 || true
+  else
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+fi
+exit 0
+EOF
+
+  chmod 755 "${PKG_SCRIPTS}/preinstall" "${PKG_SCRIPTS}/postinstall"
+
+  COMPONENT_PKG="${PKG_STAGE}/component.pkg"
+  /usr/bin/pkgbuild \
+    --root "$PKG_ROOT" \
+    --component-plist "$COMP_PLIST" \
+    --scripts "$PKG_SCRIPTS" \
+    --identifier "com.ldq.remote.desktop.pkg" \
+    --version "${CLEAN_SEMVER}" \
+    --install-location "/Applications" \
+    "$COMPONENT_PKG" >/dev/null
+
+  DIST_XML="${PKG_STAGE}/distribution.xml"
+  cat > "$DIST_XML" << EOF
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>LDQ远程 v${CLEAN_SEMVER}</title>
+  <options customize="never" require-scripts="false" hostArchitectures="${SWIFT_ARCH}"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="com.ldq.remote.desktop.pkg"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="com.ldq.remote.desktop.pkg" visible="false">
+    <pkg-ref id="com.ldq.remote.desktop.pkg"/>
+  </choice>
+  <pkg-ref id="com.ldq.remote.desktop.pkg" version="${CLEAN_SEMVER}" onConclusion="none">component.pkg</pkg-ref>
+</installer-gui-script>
+EOF
+
+  PKG_OUT="${OUT_DIR}/ldq-remote-${ARTIFACT_TAG}-darwin-${ARCH}.pkg"
+  rm -f "$PKG_OUT"
+  /usr/bin/productbuild \
+    --distribution "$DIST_XML" \
+    --package-path "$PKG_STAGE" \
+    "$PKG_OUT" >/dev/null
+  echo "[pkg] Created installer pkg: ${PKG_OUT}"
 fi
 
 if [[ ",${FORMATS}," == *",tar,"* ]]; then

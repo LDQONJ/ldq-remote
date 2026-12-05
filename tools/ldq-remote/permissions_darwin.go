@@ -86,6 +86,28 @@ func cachedFileSHA256(path string) (string, error) {
 	return sum, nil
 }
 
+func resolveDarwinDesktopBundleExeIfPresent() string {
+	if exe, err := resolveDesktopExecutablePath(); err == nil && strings.TrimSpace(exe) != "" {
+		clean := filepath.Clean(exe)
+		if filepath.Base(clean) == "ldq-remote" && strings.EqualFold(filepath.Base(filepath.Dir(clean)), "MacOS") {
+			if st, stErr := os.Stat(clean); stErr == nil && !st.IsDir() {
+				return clean
+			}
+		}
+	}
+	if bundleSvc := FindTunnelBinaryPath(); bundleSvc != "" {
+		cand := filepath.Join(filepath.Dir(bundleSvc), "ldq-remote")
+		if st, stErr := os.Stat(cand); stErr == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	const canonicalAppDesktop = "/Applications/LDQ远程.app/Contents/MacOS/ldq-remote"
+	if st, err := os.Stat(canonicalAppDesktop); err == nil && !st.IsDir() {
+		return canonicalAppDesktop
+	}
+	return ""
+}
+
 func darwinSystemDaemonNeedsRepair() bool {
 	// Legacy shared /Library/LaunchAgents/com.ldq.remote.agent.plist must be migrated.
 	if _, err := os.Stat(tunnel.DarwinSystemSessionAgentPlistPath); err == nil {
@@ -111,6 +133,9 @@ func darwinSystemDaemonNeedsRepair() bool {
 			return true
 		}
 		if _, stErr := os.Stat(uMeta.ProgramArgs[0]); stErr != nil {
+			return true
+		}
+		if desktopExe := resolveDarwinDesktopBundleExeIfPresent(); desktopExe != "" && filepath.Clean(uMeta.ProgramArgs[0]) != filepath.Clean(desktopExe) {
 			return true
 		}
 	}

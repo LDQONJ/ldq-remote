@@ -317,14 +317,23 @@
     if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess || !cfg) {
         return NO;
     }
+    BOOL anyConfigured = NO;
     for (LdqMacDisplayOriginEntry *entry in entries) {
         if (entry.displayID == 0) {
+            continue;
+        }
+        if (!CGDisplayIsOnline(entry.displayID) && !CGDisplayIsActive(entry.displayID)) {
             continue;
         }
         // Always disable implicit/cached display mirroring so virtual and physical displays
         // never show duplicated/scaled desktops that cross-react to pointer events.
         CGConfigureDisplayMirrorOfDisplay(cfg, entry.displayID, kCGNullDirectDisplay);
         CGConfigureDisplayOrigin(cfg, entry.displayID, entry.x, entry.y);
+        anyConfigured = YES;
+    }
+    if (!anyConfigured) {
+        CGCancelDisplayConfiguration(cfg);
+        return NO;
     }
     CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
     if (err != kCGErrorSuccess) {

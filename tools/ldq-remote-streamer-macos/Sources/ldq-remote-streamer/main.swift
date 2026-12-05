@@ -267,6 +267,12 @@ private func runVirtualDisplaySelfTest() -> Int32 {
 
 private func runCLI() -> Int32 {
     installSignalHandlers()
+    // Raise scheduler priority, clear any Darwin background QoS bit, and opt out of App Nap.
+    Darwin.setpriority(4 /* PRIO_DARWIN_PROCESS */, 0, 0)
+    if Darwin.setpriority(PRIO_PROCESS, 0, -10) != 0 {
+        _ = Darwin.setpriority(PRIO_PROCESS, 0, -5)
+    }
+    _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
 
     var listenAddr = "127.0.0.1:34890"
     var watchStdin = false
@@ -284,6 +290,9 @@ private func runCLI() -> Int32 {
     while i < args.count {
         let arg = args[i]
         switch arg {
+        case "-v", "-version", "--version":
+            print("LDQ Remote macOS Streamer")
+            return 0
         case "--help", "-h", "-help":
             printUsage()
             return 0
@@ -323,10 +332,12 @@ private func runCLI() -> Int32 {
     }
 
     if restoreDisplays || restoreAudio {
+        if restoreDisplays {
+            _ = MacVirtualDisplayManager.restoreBackupIfPresent()
+        }
         _ = HostAudioMuteGuard.restoreBackupIfPresent()
         return 0
     }
-    _ = HostAudioMuteGuard.restoreBackupIfPresent()
     if selfTestVDD {
         return runVirtualDisplaySelfTest()
     }
@@ -377,8 +388,17 @@ private func runCLI() -> Int32 {
     app.setActivationPolicy(.accessory)
     app.finishLaunching()
 
+    let latencyActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiated, .latencyCritical],
+        reason: "LDQ low-latency remote desktop streaming"
+    )
+    defer {
+        ProcessInfo.processInfo.endActivity(latencyActivity)
+    }
+
     var exitCode: Int32 = 0
     let serverThread = Thread {
+        _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
         do {
             let runtime = StreamServerRuntime(
                 listenAddr: listenAddr,
