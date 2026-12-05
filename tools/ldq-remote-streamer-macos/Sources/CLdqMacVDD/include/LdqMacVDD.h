@@ -53,6 +53,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)applyDisplayOrigins:(NSArray<LdqMacDisplayOriginEntry *> *)entries;
 
++ (BOOL)isDisplayInMirrorSet:(CGDirectDisplayID)displayID;
+
 @end
 
 NS_ASSUME_NONNULL_END

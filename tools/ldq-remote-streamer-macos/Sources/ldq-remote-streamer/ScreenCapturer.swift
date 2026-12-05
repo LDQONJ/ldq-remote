@@ -34,7 +34,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         requestedW: Int,
         requestedH: Int,
         exactStreamW: Int? = nil,
-        exactStreamH: Int? = nil
+        exactStreamH: Int? = nil,
+        expectedLogicalW: Int? = nil,
+        expectedLogicalH: Int? = nil
     ) throws -> (SCDisplay, DisplayGeometryInfo) {
         let wantedID = targetDisplayID ?? 0
         let pollAttempts = wantedID != 0 ? 15 : 1
@@ -57,20 +59,37 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if sem.wait(timeout: .now() + 5.0) == .timedOut {
                 throw NSError(domain: "LdqScreenCapturer", code: -2, userInfo: [NSLocalizedDescriptionKey: "SCShareableContent timed out (check Screen Recording permission)"])
             }
+            var candidate: SCDisplay?
             switch result! {
             case .failure(let err):
                 throw err
             case .success(let content):
                 if wantedID != 0 {
-                    if let exact = content.displays.first(where: { $0.displayID == wantedID }) {
-                        selectedDisplay = exact
-                    }
+                    candidate = content.displays.first(where: { $0.displayID == wantedID })
                 } else {
                     let mainID = CGMainDisplayID()
-                    selectedDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first
+                    candidate = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first
                 }
             }
-            if selectedDisplay != nil {
+            var settled = candidate != nil
+            if let exact = candidate, wantedID != 0 {
+                let bounds = CGDisplayBounds(exact.displayID)
+                let mirrored = CGDisplayIsInMirrorSet(exact.displayID) != 0
+                let sizeOK: Bool
+                if let elw = expectedLogicalW, let elh = expectedLogicalH, elw > 0, elh > 0 {
+                    sizeOK = abs(Int(bounds.width.rounded()) - elw) <= 2
+                        && abs(Int(bounds.height.rounded()) - elh) <= 2
+                } else {
+                    sizeOK = true
+                }
+                let frameSynced = abs(exact.frame.origin.x - bounds.origin.x) <= 2
+                    && abs(exact.frame.origin.y - bounds.origin.y) <= 2
+                    && abs(exact.frame.width - bounds.width) <= 2
+                    && abs(exact.frame.height - bounds.height) <= 2
+                settled = (!mirrored && sizeOK && frameSynced) || (attempt + 1 >= pollAttempts)
+            }
+            if settled, let exact = candidate {
+                selectedDisplay = exact
                 break
             }
             if attempt + 1 < pollAttempts {

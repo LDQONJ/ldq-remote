@@ -323,7 +323,7 @@ final class MacVirtualDisplayManager {
     private var activeExtendPlacement: ExtendPlacement = .right
     private var activePrivacyMode = false
     private var activeHeadlessFallback = false
-    private var serialCounter: UInt32 = 100
+    private let lockSerialBase: UInt32 = 0x4C440000
 
     private let curtain = PrivacyCurtainController()
     let inputGuard = LocalInputAndCursorGuard()
@@ -376,8 +376,10 @@ final class MacVirtualDisplayManager {
 
         lock.lock()
         let existing = bridge
+        let wasExtend = activeExtendMode
         lock.unlock()
 
+        let newlyCreated = !(existing?.isActive ?? false)
         let activeBridge: LdqMacVirtualDisplayBridge
         if let existing, existing.isActive {
             activeBridge = existing
@@ -395,13 +397,13 @@ final class MacVirtualDisplayManager {
             }
             let primaryPhys = CGMainDisplayID()
 
-            serialCounter &+= 1
+            let deterministicSerial: UInt32 = lockSerialBase + (extendDisplay ? 2 : 1)
             let title = extendDisplay ? "LDQ 无线副屏" : "LDQ 虚拟显示器"
             guard let created = LdqMacVirtualDisplayBridge(
                 name: title,
                 vendorID: 0x4C44,
                 productID: extendDisplay ? 0x0002 : 0x0001,
-                serialNum: serialCounter,
+                serialNum: deterministicSerial,
                 maxPixelWidth: 7680,
                 maxPixelHeight: 4320,
                 terminationHandler: {
@@ -446,8 +448,8 @@ final class MacVirtualDisplayManager {
             let anchorID = (savedPrimary != 0 && physIDs.contains(savedPrimary)) ? savedPrimary : physIDs[0]
             let anchorBounds = CGDisplayBounds(anchorID)
             let vPos = VirtualDisplayMath.computeExtendOrigin(
-                anchorOriginX: Int(anchorBounds.origin.x.rounded()),
-                anchorOriginY: Int(anchorBounds.origin.y.rounded()),
+                anchorOriginX: 0,
+                anchorOriginY: 0,
                 anchorWidthPts: Int(anchorBounds.size.width.rounded()),
                 anchorHeightPts: Int(anchorBounds.size.height.rounded()),
                 virtualWidthPts: spec.logicalWidth,
@@ -455,6 +457,12 @@ final class MacVirtualDisplayManager {
                 placement: extendPlacement
             )
             originEntries.append(LdqMacDisplayOriginEntry(displayID: anchorID, x: 0, y: 0))
+            var nextPhysX = Int32(max(1.0, anchorBounds.size.width.rounded()))
+            for pid in physIDs where pid != anchorID {
+                let pb = CGDisplayBounds(pid)
+                originEntries.append(LdqMacDisplayOriginEntry(displayID: pid, x: nextPhysX, y: 0))
+                nextPhysX &+= Int32(max(1.0, pb.size.width.rounded()))
+            }
             originEntries.append(LdqMacDisplayOriginEntry(displayID: did, x: Int32(vPos.x), y: Int32(vPos.y)))
         } else if !physIDs.isEmpty {
             // Remote control virtual display: promote virtual display to Primary (0,0) and move
@@ -466,6 +474,8 @@ final class MacVirtualDisplayManager {
                 originEntries.append(LdqMacDisplayOriginEntry(displayID: pid, x: nextX, y: 0))
                 nextX &+= Int32(max(1.0, pb.size.width.rounded()))
             }
+        } else {
+            originEntries.append(LdqMacDisplayOriginEntry(displayID: did, x: 0, y: 0))
         }
         if !originEntries.isEmpty {
             _ = LdqMacVirtualDisplayBridge.applyDisplayOrigins(originEntries)
@@ -483,7 +493,12 @@ final class MacVirtualDisplayManager {
         lock.unlock()
 
         curtain.update(enabled: effPrivacy, virtualDisplayID: did)
-        if effPrivacy {
+        if !extendDisplay && !physIDs.isEmpty {
+            clampOpenWindowsToVirtualBounds(virtualBounds: finalBounds)
+            if effPrivacy || newlyCreated || wasExtend {
+                CGWarpMouseCursorPosition(CGPoint(x: finalBounds.midX, y: finalBounds.midY))
+            }
+        } else if effPrivacy {
             clampOpenWindowsToVirtualBounds(virtualBounds: finalBounds)
             CGWarpMouseCursorPosition(CGPoint(x: finalBounds.midX, y: finalBounds.midY))
         }
@@ -582,26 +597,29 @@ final class MacVirtualDisplayManager {
                 var sz = CGSize.zero
                 AXValueGetValue(posAX as! AXValue, .cgPoint, &pt)
                 AXValueGetValue(sizeAX as! AXValue, .cgSize, &sz)
-                if sz.width < 80 || sz.height < 60 {
+                guard let adj = VirtualDisplayMath.clampWindowRectToBounds(
+                    winX: Double(pt.x),
+                    winY: Double(pt.y),
+                    winW: Double(sz.width),
+                    winH: Double(sz.height),
+                    boundsMinX: Double(virtualBounds.minX),
+                    boundsMinY: Double(virtualBounds.minY),
+                    boundsW: Double(virtualBounds.width),
+                    boundsH: Double(virtualBounds.height)
+                ) else {
                     continue
                 }
-                let winRect = CGRect(origin: pt, size: sz)
-                if virtualBounds.intersects(winRect) {
-                    continue
+                if adj.needsMove {
+                    var newPt = CGPoint(x: adj.x, y: adj.y)
+                    if let pRef = AXValueCreate(.cgPoint, &newPt) {
+                        AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pRef)
+                    }
                 }
-                let targetW = min(sz.width, max(320, virtualBounds.width - 24))
-                let targetH = min(sz.height, max(240, virtualBounds.height - 48))
-                var newPt = CGPoint(
-                    x: virtualBounds.minX + max(12, (virtualBounds.width - targetW) * 0.5),
-                    y: virtualBounds.minY + max(32, (virtualBounds.height - targetH) * 0.5)
-                )
-                var newSz = CGSize(width: targetW, height: targetH)
-                if let pRef = AXValueCreate(.cgPoint, &newPt) {
-                    AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pRef)
-                }
-                if targetW != sz.width || targetH != sz.height,
-                   let sRef = AXValueCreate(.cgSize, &newSz) {
-                    AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sRef)
+                if adj.needsResize {
+                    var newSz = CGSize(width: adj.width, height: adj.height)
+                    if let sRef = AXValueCreate(.cgSize, &newSz) {
+                        AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sRef)
+                    }
                 }
             }
         }

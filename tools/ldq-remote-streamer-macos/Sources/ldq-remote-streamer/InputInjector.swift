@@ -15,6 +15,7 @@ final class InputInjector {
     private var activeTouchID: UInt8?
     private var lastTouchStreamX: UInt16 = 0
     private var lastTouchStreamY: UInt16 = 0
+    private var lastPointerPointPts: CGPoint?
 
     private static let doubleClickMaxNs: UInt64 = 500_000_000
     private static let doubleClickMaxDistSq: Double = 25.0
@@ -93,6 +94,7 @@ final class InputInjector {
         ensureAccessibilityWarningLogged()
         let pt = mapPoint(geometry: geometry, x: x, y: y)
         lock.lock()
+        lastPointerPointPts = pt
         let flags = activeModifierFlags
         lock.unlock()
 
@@ -185,6 +187,7 @@ final class InputInjector {
             lastClickButton = button
             lastClickPoint = pt
         }
+        lastPointerPointPts = pt
         let curClickState = clickState
         let flags = activeModifierFlags
         lock.unlock()
@@ -286,9 +289,31 @@ final class InputInjector {
         }
     }
 
-    func injectMouseScroll(dx: Int16, dy: Int16) {
+    func injectMouseScroll(geometry: DisplayGeometryInfo, dx: Int16, dy: Int16) {
         ensureAccessibilityWarningLogged()
         if dx == 0 && dy == 0 { return }
+
+        lock.lock()
+        let remembered = lastPointerPointPts
+        let flags = activeModifierFlags
+        lock.unlock()
+
+        let currentLoc = CGEvent(source: nil)?.location
+        let targetPt: CGPoint
+        if let cur = currentLoc, geometry.boundsPts.contains(cur) {
+            targetPt = cur
+        } else if let rem = remembered, geometry.boundsPts.contains(rem) {
+            targetPt = rem
+        } else {
+            targetPt = CGPoint(x: geometry.boundsPts.midX, y: geometry.boundsPts.midY)
+        }
+        if currentLoc == nil || !geometry.boundsPts.contains(currentLoc!) {
+            if let moveEv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: targetPt, mouseButton: .left) {
+                moveEv.flags = flags
+                postTagged(moveEv)
+            }
+        }
+
         // DirectStream matches Windows WHEEL_DELTA (+120 = up / right).
         // Quartz wheel1 positive = scroll up; wheel2 negative = scroll right.
         let vPixels = scaleWheelDeltaToPixels(Int(dy))
@@ -303,9 +328,8 @@ final class InputInjector {
         ) else {
             return
         }
-        lock.lock()
-        ev.flags = activeModifierFlags
-        lock.unlock()
+        ev.location = targetPt
+        ev.flags = flags
         postTagged(ev)
     }
 

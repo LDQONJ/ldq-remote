@@ -283,19 +283,33 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(cfg.extendPlacement, .top)
         XCTAssertEqual(cfg.streamScalePercent, 125)
 
-        let specAutoHiDPI = VirtualDisplayMath.resolveVirtualDisplaySpec(
-            requestedW: 2800,
-            requestedH: 1752,
-            fps: 120,
+        let specDefault = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 2520,
+            requestedH: 1398,
+            fps: 60,
             scalePercent: 0,
             extendDisplay: false
         )
-        XCTAssertTrue(specAutoHiDPI.hiDPI)
-        XCTAssertEqual(specAutoHiDPI.logicalWidth, 1400)
-        XCTAssertEqual(specAutoHiDPI.logicalHeight, 876)
-        XCTAssertEqual(specAutoHiDPI.streamWidth, 2800)
-        XCTAssertEqual(specAutoHiDPI.streamHeight, 1752)
-        XCTAssertEqual(specAutoHiDPI.fps, 120)
+        XCTAssertFalse(specDefault.hiDPI)
+        XCTAssertEqual(specDefault.logicalWidth, 2520)
+        XCTAssertEqual(specDefault.logicalHeight, 1398)
+        XCTAssertEqual(specDefault.streamWidth, 2520)
+        XCTAssertEqual(specDefault.streamHeight, 1398)
+        XCTAssertEqual(specDefault.fps, 60)
+
+        let spec200 = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 2800,
+            requestedH: 1752,
+            fps: 120,
+            scalePercent: 200,
+            extendDisplay: false
+        )
+        XCTAssertTrue(spec200.hiDPI)
+        XCTAssertEqual(spec200.logicalWidth, 1400)
+        XCTAssertEqual(spec200.logicalHeight, 876)
+        XCTAssertEqual(spec200.streamWidth, 2800)
+        XCTAssertEqual(spec200.streamHeight, 1752)
+        XCTAssertEqual(spec200.fps, 120)
 
         let spec150 = VirtualDisplayMath.resolveVirtualDisplaySpec(
             requestedW: 2560,
@@ -380,5 +394,33 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(clamped.clamped)
         XCTAssertEqual(clamped.x, 1399)
         XCTAssertEqual(clamped.y, 0)
+
+        // Window already sitting inside virtual display needs no move/resize.
+        XCTAssertNil(VirtualDisplayMath.clampWindowRectToBounds(
+            winX: 88, winY: 30, winW: 740, winH: 493,
+            boundsMinX: 0, boundsMinY: 0, boundsW: 1280, boundsH: 720
+        ))
+
+        // Partially straddling window overflowing onto physical display right edge shifts inside cleanly.
+        let straddle = VirtualDisplayMath.clampWindowRectToBounds(
+            winX: 500, winY: 60, winW: 1020, winH: 600,
+            boundsMinX: 0, boundsMinY: 0, boundsW: 1280, boundsH: 720
+        )
+        XCTAssertNotNil(straddle)
+        XCTAssertTrue(straddle?.needsMove == true)
+        XCTAssertFalse(straddle?.needsResize == true)
+        XCTAssertEqual(straddle?.x, 252)
+        XCTAssertEqual(straddle?.y, 60)
+
+        // Window stranded completely on secondary physical monitor moves centered onto virtual bounds and shrinks if oversized.
+        let remoteScreen = VirtualDisplayMath.clampWindowRectToBounds(
+            winX: 1400, winY: 50, winW: 1600, winH: 900,
+            boundsMinX: 0, boundsMinY: 0, boundsW: 1280, boundsH: 720
+        )
+        XCTAssertNotNil(remoteScreen)
+        XCTAssertEqual(remoteScreen?.width, 1264)
+        XCTAssertEqual(remoteScreen?.height, 684)
+        XCTAssertEqual(remoteScreen?.x, 8)
+        XCTAssertEqual(remoteScreen?.y, 28)
     }
 }

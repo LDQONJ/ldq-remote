@@ -994,9 +994,11 @@ func proxyStreamHostWithExtend(
 	mHostMu.Unlock()
 
 	var (
-		frameSeqOffset uint32
-		maxAdjFrameSeq uint32
-		rebindCount    int
+		frameSeqOffset  uint32
+		maxAdjFrameSeq  uint32
+		prevRawFrameSeq uint32
+		hasPrevRawSeq   bool
+		rebindCount     int
 	)
 
 	replayCachedConfig := func(dst net.Conn) error {
@@ -1066,6 +1068,8 @@ func proxyStreamHostWithExtend(
 					}
 					if repErr := replayCachedConfig(nextConn); repErr == nil {
 						frameSeqOffset = maxAdjFrameSeq
+						prevRawFrameSeq = 0
+						hasPrevRawSeq = false
 						setStreamer(nextConn)
 						sConn = nextConn
 						log.Printf("[host] ✅ 已无缝迁移串流捕获端至当前控制台会话 (seqOffset=%d)", frameSeqOffset)
@@ -1081,6 +1085,11 @@ func proxyStreamHostWithExtend(
 		gotStreamerFirstPkt.Store(true)
 		if msgType == streamMsgVideoFrame && len(payload) >= 13 {
 			rawSeq := binary.BigEndian.Uint32(payload[9:13])
+			if hasPrevRawSeq && rawSeq > 0 && rawSeq <= prevRawFrameSeq {
+				frameSeqOffset = maxAdjFrameSeq
+			}
+			prevRawFrameSeq = rawSeq
+			hasPrevRawSeq = true
 			adjSeq := frameSeqOffset + rawSeq
 			binary.BigEndian.PutUint32(payload[9:13], adjSeq)
 			if adjSeq > maxAdjFrameSeq {

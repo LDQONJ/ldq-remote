@@ -302,6 +302,13 @@
     }
 }
 
++ (BOOL)isDisplayInMirrorSet:(CGDirectDisplayID)displayID {
+    if (displayID == 0) {
+        return NO;
+    }
+    return CGDisplayIsInMirrorSet(displayID) != 0;
+}
+
 + (BOOL)applyDisplayOrigins:(NSArray<LdqMacDisplayOriginEntry *> *)entries {
     if (entries.count == 0) {
         return YES;
@@ -314,6 +321,9 @@
         if (entry.displayID == 0) {
             continue;
         }
+        // Always disable implicit/cached display mirroring so virtual and physical displays
+        // never show duplicated/scaled desktops that cross-react to pointer events.
+        CGConfigureDisplayMirrorOfDisplay(cfg, entry.displayID, kCGNullDirectDisplay);
         CGConfigureDisplayOrigin(cfg, entry.displayID, entry.x, entry.y);
     }
     CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);

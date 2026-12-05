@@ -17,6 +17,7 @@ final class VideoEncoder {
 
     typealias FrameCallback = (_ isIDR: Bool, _ isHEVC: Bool, _ ptsUs: UInt64, _ seq: UInt32, _ annexB: Data) -> Void
     private let onEncodedFrame: FrameCallback
+    private let seqAllocator: (() -> UInt32)?
 
     init(
         width: Int,
@@ -24,6 +25,7 @@ final class VideoEncoder {
         fps: Int,
         bitrateBps: Int,
         preferHEVC: Bool,
+        seqAllocator: (() -> UInt32)? = nil,
         onEncodedFrame: @escaping FrameCallback
     ) throws {
         self.width = max(320, width & ~1)
@@ -31,6 +33,7 @@ final class VideoEncoder {
         self.fps = max(15, min(fps, 120))
         self.currentBitrateBps = max(500_000, bitrateBps)
         self.isHEVC = preferHEVC
+        self.seqAllocator = seqAllocator
         self.onEncodedFrame = onEncodedFrame
 
         try createSession()
@@ -234,9 +237,17 @@ final class VideoEncoder {
         let ptsSec = CMTimeGetSeconds(pts)
         let ptsUs: UInt64 = ptsSec.isFinite && ptsSec >= 0 ? UInt64(ptsSec * 1_000_000.0) : 0
 
+        let seq: UInt32
         lock.lock()
-        seqCounter &+= 1
-        let seq = seqCounter
+        if let seqAllocator {
+            seq = seqAllocator()
+        } else {
+            seqCounter &+= 1
+            if seqCounter == 0 {
+                seqCounter = 1
+            }
+            seq = seqCounter
+        }
         lock.unlock()
 
         onEncodedFrame(isIDR, isHEVC, ptsUs, seq, annexB)

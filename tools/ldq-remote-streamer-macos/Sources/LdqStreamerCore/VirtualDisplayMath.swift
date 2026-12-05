@@ -97,14 +97,9 @@ public enum VirtualDisplayMath {
         let h = dims.height
         let clampedFPS = max(15, min(120, fps > 0 ? fps : 60))
 
-        let effectiveScale: Int
-        if scalePercent > 0 {
-            effectiveScale = max(100, min(300, scalePercent))
-        } else {
-            // Auto scale: enable crisp 2x Retina on high-resolution tablets/phones/monitors.
-            let longEdge = max(w, h)
-            effectiveScale = (longEdge >= 2200 || min(w, h) >= 1200) ? 200 : 100
-        }
+        // Keep scalePercent == 0 aligned with client UI ("默认 (100%)") and Windows VDD behavior;
+        // explicit HiDPI scaling (125..300%) is applied whenever requested by the client.
+        let effectiveScale = scalePercent > 0 ? max(100, min(300, scalePercent)) : 100
 
         if effectiveScale <= 110 {
             return VirtualDisplaySpec(
@@ -182,5 +177,89 @@ public enum VirtualDisplayMath {
         let nx = max(minX, min(maxX, pointX))
         let ny = max(minY, min(maxY, pointY))
         return (nx, ny, nx != pointX || ny != pointY)
+    }
+
+    public struct WindowBoundsAdjustment: Equatable, Sendable {
+        public let x: Double
+        public let y: Double
+        public let width: Double
+        public let height: Double
+        public let needsMove: Bool
+        public let needsResize: Bool
+
+        public init(x: Double, y: Double, width: Double, height: Double, needsMove: Bool, needsResize: Bool) {
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+            self.needsMove = needsMove
+            self.needsResize = needsResize
+        }
+    }
+
+    /// Computes a clamped origin and size so a window sits cleanly inside the virtual display bounds
+    /// instead of remaining stranded or straddling across secondary physical displays.
+    public static func clampWindowRectToBounds(
+        winX: Double,
+        winY: Double,
+        winW: Double,
+        winH: Double,
+        boundsMinX: Double,
+        boundsMinY: Double,
+        boundsW: Double,
+        boundsH: Double,
+        topMenuInset: Double = 28.0,
+        margin: Double = 8.0
+    ) -> WindowBoundsAdjustment? {
+        if winW < 80.0 || winH < 60.0 || boundsW < 320.0 || boundsH < 240.0 {
+            return nil
+        }
+        let bMaxX = boundsMinX + boundsW
+        let bMaxY = boundsMinY + boundsH
+        let wMaxX = winX + winW
+        let wMaxY = winY + winH
+
+        if winX >= boundsMinX - 4.0 && wMaxX <= bMaxX + 4.0
+            && winY >= boundsMinY - 4.0 && wMaxY <= bMaxY + 4.0 {
+            return nil
+        }
+
+        let maxAvailW = Swift.max(320.0, boundsW - margin * 2.0)
+        let maxAvailH = Swift.max(240.0, boundsH - topMenuInset - margin)
+        let targetW = Swift.min(winW, maxAvailW)
+        let targetH = Swift.min(winH, maxAvailH)
+
+        let mostlyOutside = wMaxX <= boundsMinX + 48.0
+            || winX >= bMaxX - 48.0
+            || wMaxY <= boundsMinY + 48.0
+            || winY >= bMaxY - 48.0
+
+        let newX: Double
+        let newY: Double
+        if mostlyOutside {
+            newX = boundsMinX + Swift.max(margin, (boundsW - targetW) * 0.5)
+            newY = boundsMinY + Swift.max(topMenuInset, (boundsH - targetH) * 0.5)
+        } else {
+            let minValidX = boundsMinX + margin
+            let maxValidX = Swift.max(minValidX, bMaxX - targetW - margin)
+            let minValidY = boundsMinY + topMenuInset
+            let maxValidY = Swift.max(minValidY, bMaxY - targetH - margin)
+            newX = Swift.max(minValidX, Swift.min(maxValidX, winX))
+            newY = Swift.max(minValidY, Swift.min(maxValidY, winY))
+        }
+
+        let moved = abs(newX - winX) >= 1.0 || abs(newY - winY) >= 1.0
+        let resized = abs(targetW - winW) >= 1.0 || abs(targetH - winH) >= 1.0
+        if !moved && !resized {
+            return nil
+        }
+        return WindowBoundsAdjustment(
+            x: newX,
+            y: newY,
+            width: targetW,
+            height: targetH,
+            needsMove: moved,
+            needsResize: resized
+        )
     }
 }

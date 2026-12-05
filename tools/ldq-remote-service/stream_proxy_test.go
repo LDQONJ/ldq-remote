@@ -1177,3 +1177,83 @@ func TestProxyStreamHostUpdatingSignalPropagatesToClientTCP(t *testing.T) {
 		t.Fatal("expected client onHostUpdating callback to fire")
 	}
 }
+
+func TestProxyStreamEncoderSeqResetSameConnectionStaysMonotonic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	hostConn, cliConn, cleanup := setupLoopbackQUICPair(t, ctx)
+	defer cleanup()
+
+	ctrlCli, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrlCli.Write([]byte{streamTypeStreamCtrl}); err != nil {
+		t.Fatal(err)
+	}
+	ctrlHost, err := hostConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stType [1]byte
+	if _, err := io.ReadFull(ctrlHost, stType[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	hostApp, hostProxy := net.Pipe()
+	cliApp, cliProxy := net.Pipe()
+	defer hostApp.Close()
+	defer cliApp.Close()
+
+	go proxyStreamHost(hostConn, ctrlHost, hostProxy)
+	go proxyStreamClient(ctx, cliConn, ctrlCli, cliProxy)
+
+	// Send initial VIDEO_INFO + frame seq=1, seq=2.
+	if err := writeFramedPacket(hostApp, 0x02, []byte{7, 128, 4, 56, 7, 128, 4, 56, 60, 1}); err != nil {
+		t.Fatal(err)
+	}
+	for s := uint32(1); s <= 2; s++ {
+		fr := make([]byte, 13+128)
+		if s == 1 {
+			fr[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint32(fr[9:13], s)
+		if err := writeFramedPacket(hostApp, streamMsgVideoFrame, fr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate mid-session VideoEncoder recreate (e.g. toggling virtual display) resetting rawSeq back to 1.
+	if err := writeFramedPacket(hostApp, 0x02, []byte{10, 0, 5, 160, 10, 0, 5, 160, 60, 1}); err != nil {
+		t.Fatal(err)
+	}
+	for s := uint32(1); s <= 2; s++ {
+		fr := make([]byte, 13+128)
+		if s == 1 {
+			fr[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint32(fr[9:13], s)
+		if err := writeFramedPacket(hostApp, streamMsgVideoFrame, fr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = cliApp.SetReadDeadline(time.Now().Add(4 * time.Second))
+	var gotSeqs []uint32
+	for len(gotSeqs) < 4 {
+		mt, pl, rErr := readFramedPacket(cliApp)
+		if rErr != nil {
+			t.Fatalf("readFramedPacket(cliApp) failed after %v: %v", gotSeqs, rErr)
+		}
+		if mt == streamMsgVideoFrame && len(pl) >= 13 {
+			gotSeqs = append(gotSeqs, binary.BigEndian.Uint32(pl[9:13]))
+		}
+	}
+	want := []uint32{1, 2, 3, 4}
+	for i := range want {
+		if gotSeqs[i] != want[i] {
+			t.Fatalf("expected monotonic frame sequence %v, got %v", want, gotSeqs)
+		}
+	}
+}

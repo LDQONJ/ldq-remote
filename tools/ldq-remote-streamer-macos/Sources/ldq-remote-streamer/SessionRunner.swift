@@ -3,9 +3,26 @@ import Darwin
 import Foundation
 import LdqStreamerCore
 
+private final class MonotonicVideoSeqCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt32 = 0
+
+    func next() -> UInt32 {
+        lock.lock()
+        value &+= 1
+        if value == 0 {
+            value = 1
+        }
+        let v = value
+        lock.unlock()
+        return v
+    }
+}
+
 private final class ActiveSessionContext {
     let lock = NSLock()
     let sendLock = NSLock()
+    let videoSeqCounter = MonotonicVideoSeqCounter()
     var cfg: StreamSessionConfig
     var stopSession = false
     var configDirty = false
@@ -187,6 +204,8 @@ final class StreamServerRuntime {
                 var targetDisplayID: CGDirectDisplayID?
                 var exactStreamW: Int?
                 var exactStreamH: Int?
+                var expectedLogicalW: Int?
+                var expectedLogicalH: Int?
 
                 if wantVirtual {
                     if let activated = state.vddManager.activateOrReconfigure(
@@ -203,6 +222,8 @@ final class StreamServerRuntime {
                         targetDisplayID = activated.displayID
                         exactStreamW = activated.spec.streamWidth
                         exactStreamH = activated.spec.streamHeight
+                        expectedLogicalW = activated.spec.logicalWidth
+                        expectedLogicalH = activated.spec.logicalHeight
                     } else if curCfg.extendDisplay || physDisplays.isEmpty {
                         fputs("[session] failed to activate macOS virtual display\n", stderr)
                         fflush(stderr)
@@ -224,7 +245,9 @@ final class StreamServerRuntime {
                     requestedW: curCfg.requestedWidth,
                     requestedH: curCfg.requestedHeight,
                     exactStreamW: exactStreamW,
-                    exactStreamH: exactStreamH
+                    exactStreamH: exactStreamH,
+                    expectedLogicalW: expectedLogicalW,
+                    expectedLogicalH: expectedLogicalH
                 )
 
                 let vidEnc = try VideoEncoder(
@@ -233,6 +256,7 @@ final class StreamServerRuntime {
                     fps: curCfg.fps,
                     bitrateBps: curCfg.effectiveBitrateBps,
                     preferHEVC: curCfg.preferHEVC,
+                    seqAllocator: { state.videoSeqCounter.next() },
                     onEncodedFrame: { isIDR, isHEVC, ptsUs, seq, annexB in
                         let payload = StreamProtocol.encodeVideoFrame(
                             isIDR: isIDR,
@@ -277,14 +301,6 @@ final class StreamServerRuntime {
                         aEnc?.processSampleBuffer(sb)
                     } : nil
                 )
-                try cap.start()
-
-                state.lock.lock()
-                state.activeGeometry = geom
-                state.encoder = vidEnc
-                state.audioEncoder = aEnc
-                state.capturer = cap
-                state.lock.unlock()
 
                 let videoInfo = StreamProtocol.encodeVideoInfo(
                     captureW: UInt16(min(65535, geom.pixelWidth)),
@@ -294,9 +310,20 @@ final class StreamServerRuntime {
                     fps: UInt8(min(120, curCfg.fps)),
                     isHEVC: curCfg.preferHEVC
                 )
-                if !sendPacket(MsgType.videoInfo.rawValue, videoInfo) {
+                guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
+                    vidEnc.close()
+                    aEnc?.close()
                     return false
                 }
+                try cap.start()
+
+                state.lock.lock()
+                state.activeGeometry = geom
+                state.encoder = vidEnc
+                state.audioEncoder = aEnc
+                state.capturer = cap
+                state.lock.unlock()
+
                 fputs("[session] ScreenCaptureKit started: display=\(geom.pixelWidth)x\(geom.pixelHeight) stream=\(geom.streamWidth)x\(geom.streamHeight) @\(curCfg.fps)fps hevc=\(curCfg.preferHEVC) audio=\(curCfg.redirectAudio)\n", stdout)
                 fflush(stdout)
                 return true
@@ -399,8 +426,9 @@ final class StreamServerRuntime {
                     }
 
                 case MsgType.mouseScroll.rawValue:
-                    if body.count >= 4 {
+                    if body.count >= 4, let geom {
                         input.injectMouseScroll(
+                            geometry: geom,
                             dx: readInt16BE(body, offset: 0),
                             dy: readInt16BE(body, offset: 2)
                         )
