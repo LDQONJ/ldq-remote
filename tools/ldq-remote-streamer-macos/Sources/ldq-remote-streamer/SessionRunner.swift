@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreMedia
 import Darwin
 import Foundation
@@ -224,6 +225,11 @@ final class StreamServerRuntime {
                 let physDisplays = MacVirtualDisplayManager.activePhysicalDisplayIDs(excluding: currentVirtualID)
                 let headlessFallback = physDisplays.isEmpty && !curCfg.useVirtualDisplay && !curCfg.extendDisplay
                 let deferVirtualForLock = lockedOrPreLogin && !physDisplays.isEmpty
+                if self.sessionMode != .loginWindow && !lockedOrPreLogin && !CGPreflightScreenCaptureAccess() {
+                    fputs("[session] failed to start macOS capture/encode: 未授予屏幕录制 TCC 权限，请在 系统设置 -> 隐私与安全性 -> 录屏与系统录音 中开启 LDQ远程\n", stderr)
+                    fflush(stderr)
+                    return false
+                }
                 let wantVirtual = !deferVirtualForLock && (curCfg.useVirtualDisplay || curCfg.extendDisplay || headlessFallback)
 
                 var targetDisplayID: CGDirectDisplayID?

@@ -1268,3 +1268,68 @@ func TestProxyStreamEncoderSeqResetSameConnectionStaysMonotonic(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamProxyStopsRebindWhenStreamerAbortsBeforeVideoFrame(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	hostConn, cliConn, cleanup := setupLoopbackQUICPair(t, ctx)
+	defer cleanup()
+
+	ctrlCli, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrlCli.Write([]byte{streamTypeStreamCtrl}); err != nil {
+		t.Fatal(err)
+	}
+	ctrlHost, err := hostConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stType [1]byte
+	if _, err := io.ReadFull(ctrlHost, stType[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	hostApp, hostProxy := net.Pipe()
+	var rebindCalls atomic.Int32
+	doneProxy := make(chan struct{})
+	go func() {
+		defer close(doneProxy)
+		proxyStreamHostWithCallbacks(
+			hostConn,
+			ctrlHost,
+			hostProxy,
+			false,
+			nil,
+			nil,
+			nil,
+			0,
+			nil,
+			nil,
+			func(context.Context) (net.Conn, error) {
+				rebindCalls.Add(1)
+				a, b := net.Pipe()
+				_ = a.Close()
+				return b, nil
+			},
+			nil,
+		)
+	}()
+
+	// Simulate streamer emitting VIDEO_INFO and immediately closing before any video frame (e.g. macOS TCC denied).
+	if err := writeFramedPacket(hostApp, 0x02, []byte{5, 160, 3, 132, 5, 160, 3, 132, 60, 1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = hostApp.Close()
+
+	select {
+	case <-doneProxy:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("proxyStreamHostWithCallbacks did not exit cleanly after capture startup failure")
+	}
+	if got := rebindCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 rebindStreamer retries after VIDEO_INFO+EOF with 0 video frames, got %d", got)
+	}
+}

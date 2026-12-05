@@ -435,6 +435,7 @@ func proxyStreamHostWithExtend(
 		closeOnce.Do(func() {
 			closedFlag.Store(true)
 			_ = ctrlStream.Close()
+			ctrlStream.CancelRead(0)
 			if c := getStreamer(); c != nil {
 				_ = c.Close()
 			}
@@ -994,11 +995,13 @@ func proxyStreamHostWithExtend(
 	mHostMu.Unlock()
 
 	var (
-		frameSeqOffset  uint32
-		maxAdjFrameSeq  uint32
-		prevRawFrameSeq uint32
-		hasPrevRawSeq   bool
-		rebindCount     int
+		frameSeqOffset   uint32
+		maxAdjFrameSeq   uint32
+		prevRawFrameSeq  uint32
+		hasPrevRawSeq    bool
+		gotVideoFrame    bool
+		rebindCount      int
+		preFrameRebinds  int
 	)
 
 	replayCachedConfig := func(dst net.Conn) error {
@@ -1055,9 +1058,13 @@ func proxyStreamHostWithExtend(
 
 		msgType, payload, err := readFramedPacket(sConn)
 		if err != nil {
-			if rebindStreamer != nil && !clientDiscLock.Load() && !closedFlag.Load() &&
+			canRebind := gotVideoFrame || (!gotStreamerFirstPkt.Load() && preFrameRebinds < 1)
+			if canRebind && rebindStreamer != nil && !clientDiscLock.Load() && !closedFlag.Load() &&
 				conn.Context().Err() == nil && rebindCount < 8 {
 				rebindCount++
+				if !gotVideoFrame {
+					preFrameRebinds++
+				}
 				_ = sConn.Close()
 				closeGop(false)
 				awaitingIDR = false
@@ -1083,6 +1090,9 @@ func proxyStreamHostWithExtend(
 			return
 		}
 		gotStreamerFirstPkt.Store(true)
+		if msgType == streamMsgVideoFrame {
+			gotVideoFrame = true
+		}
 		if msgType == streamMsgVideoFrame && len(payload) >= 13 {
 			rawSeq := binary.BigEndian.Uint32(payload[9:13])
 			if hasPrevRawSeq && rawSeq > 0 && rawSeq <= prevRawFrameSeq {
@@ -1366,6 +1376,7 @@ func proxyStreamClientInternal(
 		closeOnce.Do(func() {
 			cancel()
 			_ = ctrlStream.Close()
+			ctrlStream.CancelRead(0)
 			_ = tcpConn.Close()
 		})
 	}
