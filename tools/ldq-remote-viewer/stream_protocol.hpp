@@ -577,6 +577,19 @@ inline bool shouldTranslateStreamMessage(bool isDirectStream, bool panelOpen, UI
   return static_cast<uint32_t>(wParam & 0xFFFFU) == 0xE7U;
 }
 
+// Guard window-message keyboard forwarding so background/minimized/unfocused viewer windows never leak local typing.
+inline bool shouldForwardWindowKeyboardInput(
+    bool panelOpen,
+    bool hwndValid,
+    bool hwndVisible,
+    bool hwndIconic,
+    bool hwndEnabled,
+    bool isForeground,
+    bool hasFocus) {
+  return !panelOpen && hwndValid && hwndVisible && !hwndIconic && hwndEnabled &&
+         isForeground && hasFocus;
+}
+
 inline void computeRotatedStreamDimensions(int curW, int curH, bool wantPortrait, int& outW, int& outH) {
   const int safeW = (curW > 0) ? curW : 1920;
   const int safeH = (curH > 0) ? curH : 1080;

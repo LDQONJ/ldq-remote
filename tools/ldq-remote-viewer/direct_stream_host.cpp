@@ -428,6 +428,37 @@ void DirectStreamHost::releaseAllHeldKeys() {
   }
 }
 
+bool DirectStreamHost::releaseHeldKeyIfPresent(uint16_t scan, bool extended) {
+  if (scan == 0) return false;
+  const uint32_t keyTag = (static_cast<uint32_t>(scan) << 1) | (extended ? 1U : 0U);
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lk(keyMu_);
+    auto it = std::remove(heldKeys_.begin(), heldKeys_.end(), keyTag);
+    if (it != heldKeys_.end()) {
+      heldKeys_.erase(it, heldKeys_.end());
+      removed = true;
+    }
+  }
+  if (removed) {
+    enqueuePacket(stream::MSG_KEY_EVENT, stream::encodeKeyEvent(scan, false, extended));
+  }
+  return removed;
+}
+
+bool DirectStreamHost::canForwardWindowKeyboard(HWND hwnd, bool panelOpen) {
+  const HWND fg = ::GetForegroundWindow();
+  const HWND focus = ::GetFocus();
+  return stream::shouldForwardWindowKeyboardInput(
+      panelOpen,
+      hwnd && ::IsWindow(hwnd),
+      hwnd && ::IsWindowVisible(hwnd),
+      hwnd && ::IsIconic(hwnd),
+      hwnd && ::IsWindowEnabled(hwnd),
+      fg == hwnd,
+      focus == hwnd);
+}
+
 void DirectStreamHost::sendThreadLoop() {
   ScopedViewerTimerRes timerRes1Ms(1);
   for (;;) {
@@ -1295,6 +1326,10 @@ void DirectStreamHost::onPaint() {
 void DirectStreamHost::onFocusChanged(bool focused) {
   if (!focused) {
     uiTextInputAcc_.reset();
+    if (hwnd_ && ::GetCapture() == hwnd_) {
+      ::ReleaseCapture();
+    }
+    mouseCaptured_ = false;
     releaseAllHeldKeys();
   }
 }
@@ -1413,6 +1448,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
       if (wp == VK_PACKET) {
         lres = 0;
         return true;
@@ -1426,12 +1462,19 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYUP:
     case WM_SYSKEYUP: {
+      const bool canForward = canForwardWindowKeyboard(hwnd, panelOpen);
       if (wp == VK_PACKET) {
+        if (!canForward) return false;
         lres = 0;
         return true;
       }
       bool ext = false;
       uint16_t scan = extractScanCode(wp, lp, ext);
+      if (!canForward) {
+        // Release cleanly if held locally while backgrounding/opening HUD, without emitting spurious ups.
+        releaseHeldKeyIfPresent(scan, ext);
+        return false;
+      }
       enqueueKeyEvent(scan, false, ext);
       lres = 0;
       return true;
@@ -1439,7 +1482,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_CHAR:
     case WM_IME_CHAR: {
-      if (panelOpen) return false;
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
       std::string utf8;
       if (uiTextInputAcc_.pushUtf16Unit(static_cast<uint16_t>(wp & 0xFFFFU), utf8)) {
         enqueueTextInput(utf8);
@@ -1449,7 +1492,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_UNICHAR: {
-      if (panelOpen) return false;
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
 #ifndef UNICODE_NOCHAR
       constexpr WPARAM kUnicodeNoChar = 0xFFFF;
 #else
@@ -1475,6 +1518,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     case WM_IME_ENDCOMPOSITION:
     case WM_IME_NOTIFY:
     case WM_IME_REQUEST:
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
       lres = 0;
       return true;
 
@@ -1619,6 +1663,10 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       }
       return true;
     }
+
+    case WM_CANCELMODE:
+      onFocusChanged(false);
+      return false;
 
     case WM_CAPTURECHANGED:
       mouseCaptured_ = false;

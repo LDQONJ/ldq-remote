@@ -2,6 +2,7 @@
 #include "viewer_log.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 #ifndef MAPVK_VK_TO_VSC_EX
 #define MAPVK_VK_TO_VSC_EX 4
@@ -91,6 +92,8 @@ void ShortcutInterceptor::destroy() {
     instance_ = nullptr;
   }
   mainHwnd_ = nullptr;
+  lastBlockReason_.clear();
+  lastLoggedFgHwnd_ = nullptr;
 }
 
 void ShortcutInterceptor::setClickResumeExcludeWindows(std::vector<HWND> hwnds) {
@@ -129,6 +132,32 @@ bool ShortcutInterceptor::isCanvasClickToResume(
   return mainPid != 0 && hitPid == mainPid;
 }
 
+bool ShortcutInterceptor::isGuiThreadFocusEligible(
+    HWND mainHwnd,
+    DWORD gtiFlags,
+    HWND hwndActive,
+    HWND hwndFocus,
+    const char** reasonOut) {
+  auto fail = [&](const char* r) {
+    if (reasonOut) *reasonOut = r;
+    return false;
+  };
+  if (gtiFlags & (GUI_INMENUMODE | GUI_INMOVESIZE)) {
+    return fail("menu_or_sizemove");
+  }
+  if (hwndActive != nullptr && hwndActive != mainHwnd) {
+    return fail("inactive_thread_window");
+  }
+  if (hwndFocus == nullptr) {
+    return fail("no_focus_hwnd");
+  }
+  if (hwndFocus != mainHwnd && !IsChild(mainHwnd, hwndFocus)) {
+    return fail("foreign_focus");
+  }
+  if (reasonOut) *reasonOut = "ok";
+  return true;
+}
+
 bool ShortcutInterceptor::isWindowFocusEligible(
     HWND mainHwnd,
     bool connected,
@@ -150,12 +179,7 @@ bool ShortcutInterceptor::isWindowFocusEligible(
   DWORD tid = GetWindowThreadProcessId(mainHwnd, nullptr);
   GUITHREADINFO gti{sizeof(GUITHREADINFO)};
   if (tid != 0 && GetGUIThreadInfo(tid, &gti)) {
-    if (gti.flags & (GUI_INMENUMODE | GUI_INMOVESIZE)) {
-      return fail("menu_or_sizemove");
-    }
-    if (gti.hwndFocus != nullptr && gti.hwndFocus != mainHwnd && !IsChild(mainHwnd, gti.hwndFocus)) {
-      return fail("foreign_focus");
-    }
+    return isGuiThreadFocusEligible(mainHwnd, gti.flags, gti.hwndActive, gti.hwndFocus, reasonOut);
   }
   if (reasonOut) *reasonOut = "ok";
   return true;
@@ -270,17 +294,24 @@ bool ShortcutInterceptor::syncState(
   }
 
   active_ = shouldBeActive && (hook_ != nullptr);
-  if (shouldBeActive && !wasActive) {
+  if (shouldBeActive) {
     lastBlockReason_.clear();
-  } else if (!shouldBeActive && reason != lastBlockReason_) {
-    lastBlockReason_ = reason;
+    lastLoggedFgHwnd_ = nullptr;
+  } else {
     HWND fg = GetForegroundWindow();
-    wchar_t cls[96]{};
-    if (fg) GetClassNameW(fg, cls, 96);
-    char clsUtf8[192]{};
-    WideCharToMultiByte(CP_UTF8, 0, cls, -1, clsUtf8, sizeof(clsUtf8), nullptr, nullptr);
-    logViewer("[hook] ineligible reason=%s main=%p fg=%p(%s) setting=%d conn=%d panel=%d",
-              reason, (void*)mainHwnd_, (void*)fg, clsUtf8, settingEnabled ? 1 : 0, connected ? 1 : 0, panelOpen ? 1 : 0);
+    const bool isNotForeground = (std::strcmp(reason, "not_foreground") == 0);
+    const bool reasonChanged = (reason != lastBlockReason_);
+    const bool bgFgChanged = (!reasonChanged && isNotForeground && fg != lastLoggedFgHwnd_);
+    if (reasonChanged || bgFgChanged) {
+      lastBlockReason_ = reason;
+      lastLoggedFgHwnd_ = isNotForeground ? fg : nullptr;
+      wchar_t cls[96]{};
+      if (fg) GetClassNameW(fg, cls, 96);
+      char clsUtf8[192]{};
+      WideCharToMultiByte(CP_UTF8, 0, cls, -1, clsUtf8, sizeof(clsUtf8), nullptr, nullptr);
+      logViewer("[hook] ineligible reason=%s main=%p fg=%p(%s) setting=%d conn=%d panel=%d",
+                reason, (void*)mainHwnd_, (void*)fg, clsUtf8, settingEnabled ? 1 : 0, connected ? 1 : 0, panelOpen ? 1 : 0);
+    }
   }
   return active_ != wasActive;
 }
@@ -306,6 +337,13 @@ void ShortcutInterceptor::installHook() {
 
 void ShortcutInterceptor::promoteHookToFront() {
   if (!hook_) return;
+  const char* reason = "unknown";
+  if (!isWindowFocusEligible(mainHwnd_, connected_, panelOpen_, &reason)) {
+    logViewer("[hook] promoteHookToFront skipped reason=%s main=%p fg=%p",
+              reason, (void*)mainHwnd_, (void*)GetForegroundWindow());
+    uninstallHookAndRelease();
+    return;
+  }
   HHOOK oldHook = hook_;
   HHOOK newHook = SetWindowsHookExW(WH_KEYBOARD_LL, &ShortcutInterceptor::llHookProc, GetModuleHandleW(nullptr), 0);
   if (newHook) {

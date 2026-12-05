@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "direct_stream_host.hpp"
 #include "hud_format.hpp"
 #include "hud_overlay.hpp"
 #include "mf_video_decoder.hpp"
@@ -192,6 +193,16 @@ void testCoordinateMappingAndClipboard() {
   assert(shouldTranslateStreamMessage(true, false, WM_KEYUP, VK_PACKET));
   assert(shouldTranslateStreamMessage(true, true, WM_KEYDOWN, 'A'));
   assert(shouldTranslateStreamMessage(false, false, WM_KEYDOWN, 'A'));
+
+  // Window keyboard forwarding guard policy
+  assert(shouldForwardWindowKeyboardInput(false, true, true, false, true, true, true));
+  assert(!shouldForwardWindowKeyboardInput(true, true, true, false, true, true, true));
+  assert(!shouldForwardWindowKeyboardInput(false, false, true, false, true, true, true));
+  assert(!shouldForwardWindowKeyboardInput(false, true, false, false, true, true, true));
+  assert(!shouldForwardWindowKeyboardInput(false, true, true, true, true, true, true));
+  assert(!shouldForwardWindowKeyboardInput(false, true, true, false, false, true, true));
+  assert(!shouldForwardWindowKeyboardInput(false, true, true, false, true, false, true));
+  assert(!shouldForwardWindowKeyboardInput(false, true, true, false, true, true, false));
 
   Utf16TextAccumulator txt{};
   std::string outUtf8;
@@ -888,6 +899,89 @@ void testDirectStreamImeAndShiftInterception() {
     assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
     assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
   }
+}
+
+void testFocusEligibilityAndKeyboardGuard() {
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQFocusGuardTestWnd";
+  ::RegisterClassExW(&wc);
+
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"owner",
+      WS_OVERLAPPEDWINDOW, 40, 40, 640, 480,
+      nullptr, nullptr, hInst, nullptr);
+  HWND child = ::CreateWindowExW(
+      0, L"STATIC", L"child",
+      WS_CHILD | WS_VISIBLE, 10, 10, 100, 30,
+      owner, nullptr, hInst, nullptr);
+  HWND other = ::CreateWindowExW(
+      0, wc.lpszClassName, L"other",
+      WS_OVERLAPPEDWINDOW, 100, 100, 320, 240,
+      nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr && child != nullptr && other != nullptr);
+
+  const char* reason = nullptr;
+  assert(!ShortcutInterceptor::isGuiThreadFocusEligible(owner, GUI_INMENUMODE, owner, owner, &reason));
+  assert(std::strcmp(reason, "menu_or_sizemove") == 0);
+  assert(!ShortcutInterceptor::isGuiThreadFocusEligible(owner, GUI_INMOVESIZE, owner, owner, &reason));
+  assert(std::strcmp(reason, "menu_or_sizemove") == 0);
+  assert(!ShortcutInterceptor::isGuiThreadFocusEligible(owner, 0, other, owner, &reason));
+  assert(std::strcmp(reason, "inactive_thread_window") == 0);
+  assert(!ShortcutInterceptor::isGuiThreadFocusEligible(owner, 0, owner, nullptr, &reason));
+  assert(std::strcmp(reason, "no_focus_hwnd") == 0);
+  assert(!ShortcutInterceptor::isGuiThreadFocusEligible(owner, 0, owner, other, &reason));
+  assert(std::strcmp(reason, "foreign_focus") == 0);
+  assert(ShortcutInterceptor::isGuiThreadFocusEligible(owner, 0, owner, owner, &reason));
+  assert(std::strcmp(reason, "ok") == 0);
+  assert(ShortcutInterceptor::isGuiThreadFocusEligible(owner, 0, owner, child, &reason));
+  assert(std::strcmp(reason, "ok") == 0);
+
+  assert(!ShortcutInterceptor::isWindowFocusEligible(owner, false, false, &reason));
+  assert(std::strcmp(reason, "not_connected") == 0);
+  assert(!ShortcutInterceptor::isWindowFocusEligible(owner, true, true, &reason));
+  assert(std::strcmp(reason, "panel_open") == 0);
+  assert(!ShortcutInterceptor::isWindowFocusEligible(nullptr, true, false, &reason));
+  assert(std::strcmp(reason, "invalid_hwnd") == 0);
+  assert(!ShortcutInterceptor::isWindowFocusEligible(owner, true, false, &reason));
+  assert(std::strcmp(reason, "hidden") == 0);
+
+  ::ShowWindow(owner, SW_SHOWNA);
+  ::EnableWindow(owner, FALSE);
+  assert(!ShortcutInterceptor::isWindowFocusEligible(owner, true, false, &reason));
+  assert(std::strcmp(reason, "disabled_modal") == 0);
+  ::EnableWindow(owner, TRUE);
+
+  ::ShowWindow(owner, SW_MINIMIZE);
+  assert(!ShortcutInterceptor::isWindowFocusEligible(owner, true, false, &reason));
+  assert(std::strcmp(reason, "minimized") == 0);
+  ::ShowWindow(owner, SW_RESTORE);
+  ::ShowWindow(other, SW_SHOWNA);
+  if (::GetForegroundWindow() != owner) {
+    assert(!ShortcutInterceptor::isWindowFocusEligible(owner, true, false, &reason));
+    assert(std::strcmp(reason, "not_foreground") == 0);
+  }
+
+  DirectStreamHost host;
+  LRESULT lres = 99;
+  const UINT blockedMsgs[] = {
+      WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP,
+      WM_CHAR, WM_IME_CHAR, WM_UNICHAR, WM_SYSCHAR};
+  for (UINT msg : blockedMsgs) {
+    assert(!host.handleWindowMessage(owner, msg, 'A', 0x001E0001, lres, true));
+    if (::GetForegroundWindow() != owner || ::GetFocus() != owner) {
+      assert(!host.handleWindowMessage(owner, msg, 'A', 0x001E0001, lres, false));
+    }
+  }
+  assert(!host.handleWindowMessage(owner, WM_CANCELMODE, 0, 0, lres, false));
+  host.onFocusChanged(false);
+
+  ::DestroyWindow(other);
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
 bool isWindowStrictlyAbove(HWND topCandidate, HWND lowerHwnd) {
@@ -2604,6 +2698,7 @@ int main(int argc, char** argv) {
     testShortcutEscapeHotkeys();
     testCtrlAltTemporarySuspendChord();
     testDirectStreamImeAndShiftInterception();
+    testFocusEligibilityAndKeyboardGuard();
     testFullscreenHudZOrderAboveOwner();
     testHudDemotesBelowForeignWindowWhenNotForeground();
     testRemoteCursorNormalizationAndNativeHcursor();

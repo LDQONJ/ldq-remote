@@ -77,6 +77,13 @@ class ShortcutInterceptor {
       bool panelOpen,
       const char** reasonOut = nullptr);
 
+  static bool isGuiThreadFocusEligible(
+      HWND mainHwnd,
+      DWORD gtiFlags,
+      HWND hwndActive,
+      HWND hwndFocus,
+      const char** reasonOut = nullptr);
+
   // Synchronously checks whether the target viewer window still owns foreground + focus right now
   // AND remote shortcut interception setting is enabled.
   static bool isWindowEligible(
@@ -164,6 +171,7 @@ class ShortcutInterceptor {
   std::unordered_map<DWORD, HeldRemoteKey> swallowedRemoteKeys_;
   std::unordered_set<DWORD> locallyConsumedKeys_;
   std::string lastBlockReason_;
+  HWND lastLoggedFgHwnd_ = nullptr;
 };
 
 }  // namespace ldq_viewer

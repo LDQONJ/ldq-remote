@@ -116,7 +116,9 @@ class DirectStreamHost {
   void enqueuePacket(uint8_t type, std::vector<uint8_t> payload);
   void enqueueMouseMove(uint16_t x, uint16_t y);
   void enqueueKeyEvent(uint16_t scan, bool isDown, bool extended);
+  bool releaseHeldKeyIfPresent(uint16_t scan, bool extended);
   void enqueueTextInput(const std::string& utf8);
+  static bool canForwardWindowKeyboard(HWND hwnd, bool panelOpen);
   std::vector<uint8_t> buildVideoConfigPayload(bool hevcAllowed) const;
 
   void handleCursorPacket(const stream::CursorPacket& cur);
