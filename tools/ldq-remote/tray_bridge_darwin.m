@@ -1,0 +1,477 @@
+//go:build darwin && cgo
+
+#import <Cocoa/Cocoa.h>
+#import <objc/runtime.h>
+#include <stdlib.h>
+#include <string.h>
+
+#import "tray_bridge_darwin.h"
+
+extern void ldqTrayDispatchAction(int actionCode, int arg);
+
+typedef struct {
+    BOOL online;
+    BOOL serviceInstalled;
+    BOOL serviceRunning;
+    BOOL hostRunning;
+    BOOL remoteControlled;
+    BOOL windowVisible;
+    BOOL desktopAutostart;
+    BOOL serviceAutostart;
+    NSString *statusLabel;
+    NSString *tooltip;
+} LdqCachedTrayState;
+
+@interface LdqMacTrayTarget : NSObject <NSMenuDelegate>
+@end
+
+static NSStatusItem *gStatusItem = nil;
+static NSMenu *gStatusMenu = nil;
+static NSImage *gTemplateIcon = nil;
+static LdqMacTrayTarget *gMenuTarget = nil;
+static LdqCachedTrayState gCachedState;
+static BOOL gBridgeActive = NO;
+static BOOL gDesiredHidden = NO;
+static BOOL gWindowCloseHooked = NO;
+static BOOL gAppReopenHooked = NO;
+static id gLaunchObserver = nil;
+static IMP gOrigWindowShouldClose = NULL;
+static IMP gOrigAppShouldHandleReopen = NULL;
+
+static NSWindow *ldqFindWailsMainWindow(void) {
+    if (!NSApp) {
+        return nil;
+    }
+    Class wailsCls = NSClassFromString(@"WailsWindow");
+    NSWindow *mw = [NSApp mainWindow];
+    if (mw && (!wailsCls || [mw isKindOfClass:wailsCls])) {
+        return mw;
+    }
+    for (NSWindow *w in [NSApp windows]) {
+        if (wailsCls && [w isKindOfClass:wailsCls]) {
+            return w;
+        }
+    }
+    return nil;
+}
+
+static void ldqApplyHiddenAccessoryOnMain(void) {
+    NSWindow *win = ldqFindWailsMainWindow();
+    if (win) {
+        [win orderOut:nil];
+    }
+    if (NSApp && [NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
+}
+
+static void ldqApplyShownRegularOnMain(void) {
+    if (!NSApp) {
+        return;
+    }
+    if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
+    NSWindow *win = ldqFindWailsMainWindow();
+    if (win) {
+        if ([win isMiniaturized]) {
+            [win deminiaturize:nil];
+        }
+        [win makeKeyAndOrderFront:nil];
+        [win orderFrontRegardless];
+    }
+    [NSApp unhide:nil];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+static BOOL ldqHookedWindowShouldClose(id self, SEL _cmd, id sender) {
+    if (gBridgeActive) {
+        gDesiredHidden = YES;
+        gCachedState.windowVisible = NO;
+        ldqApplyHiddenAccessoryOnMain();
+        ldqTrayDispatchAction(LDQ_TRAY_ACT_CLOSE_TO_TRAY, 0);
+        return NO;
+    }
+    if (gOrigWindowShouldClose) {
+        typedef BOOL (*CloseIMP)(id, SEL, id);
+        return ((CloseIMP)gOrigWindowShouldClose)(self, _cmd, sender);
+    }
+    return YES;
+}
+
+static BOOL ldqHookedAppShouldHandleReopen(id self, SEL _cmd, NSApplication *sender, BOOL flag) {
+    if (gBridgeActive) {
+        gDesiredHidden = NO;
+        gCachedState.windowVisible = YES;
+        ldqApplyShownRegularOnMain();
+        ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+        return YES;
+    }
+    if (gOrigAppShouldHandleReopen) {
+        typedef BOOL (*ReopenIMP)(id, SEL, id, BOOL);
+        return ((ReopenIMP)gOrigAppShouldHandleReopen)(self, _cmd, sender, flag);
+    }
+    return YES;
+}
+
+static void ldqEnsureCocoaLifecycleHooks(void) {
+    if (!NSApp) {
+        return;
+    }
+    if (!gWindowCloseHooked) {
+        NSWindow *win = ldqFindWailsMainWindow();
+        id winDelegate = win ? [win delegate] : nil;
+        if (winDelegate) {
+            Class cls = [winDelegate class];
+            SEL sel = @selector(windowShouldClose:);
+            Method m = class_getInstanceMethod(cls, sel);
+            if (m) {
+                gOrigWindowShouldClose = method_setImplementation(m, (IMP)ldqHookedWindowShouldClose);
+            } else {
+                class_addMethod(cls, sel, (IMP)ldqHookedWindowShouldClose, "B@:@");
+            }
+            gWindowCloseHooked = YES;
+        }
+    }
+    if (!gAppReopenHooked) {
+        id appDelegate = [NSApp delegate];
+        if (appDelegate) {
+            Class cls = [appDelegate class];
+            SEL sel = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
+            Method m = class_getInstanceMethod(cls, sel);
+            if (m) {
+                gOrigAppShouldHandleReopen = method_setImplementation(m, (IMP)ldqHookedAppShouldHandleReopen);
+            } else {
+                class_addMethod(cls, sel, (IMP)ldqHookedAppShouldHandleReopen, "B@:@B");
+            }
+            gAppReopenHooked = YES;
+        }
+    }
+}
+
+static NSMenuItem *ldqMakeItem(NSString *title, SEL action, NSInteger tag, int arg, BOOL enabled, BOOL checked) {
+    NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:(title ?: @"") action:(enabled ? action : nil) keyEquivalent:@""] autorelease];
+    [item setTarget:(enabled ? gMenuTarget : nil)];
+    [item setTag:tag];
+    [item setRepresentedObject:@(arg)];
+    [item setEnabled:enabled];
+    if (checked) {
+        [item setState:NSControlStateValueOn];
+    }
+    return item;
+}
+
+static void ldqRebuildTrayMenuLockedOnMain(void) {
+    if (!gStatusMenu || !gMenuTarget) {
+        return;
+    }
+    [gStatusMenu removeAllItems];
+
+    if (gCachedState.windowVisible) {
+        [gStatusMenu addItem:ldqMakeItem(@"置前 LDQ远程控制台", @selector(onMenuItemClick:), LDQ_TRAY_ACT_OPEN, 0, YES, NO)];
+        [gStatusMenu addItem:ldqMakeItem(@"隐藏窗口到菜单栏", @selector(onMenuItemClick:), LDQ_TRAY_ACT_HIDE, 0, YES, NO)];
+    } else {
+        [gStatusMenu addItem:ldqMakeItem(@"打开 LDQ远程控制台", @selector(onMenuItemClick:), LDQ_TRAY_ACT_OPEN, 0, YES, NO)];
+    }
+
+    NSString *statusLine = (gCachedState.statusLabel && [gCachedState.statusLabel length] > 0)
+        ? gCachedState.statusLabel
+        : @"状态：检测中...";
+    NSString *prefix = gCachedState.online ? @"● " : @"○ ";
+    [gStatusMenu addItem:ldqMakeItem([prefix stringByAppendingString:statusLine], nil, 0, 0, NO, NO)];
+    if (gCachedState.remoteControlled) {
+        [gStatusMenu addItem:ldqMakeItem(@"● 正在被远程控制", nil, 0, 0, NO, NO)];
+    }
+
+    [gStatusMenu addItem:[NSMenuItem separatorItem]];
+
+    if (gCachedState.serviceInstalled) {
+        if (gCachedState.serviceRunning) {
+            [gStatusMenu addItem:ldqMakeItem(@"停止后台被控服务", @selector(onMenuItemClick:), LDQ_TRAY_ACT_STOP_SERVICE, 0, YES, NO)];
+            [gStatusMenu addItem:ldqMakeItem(@"重启后台被控服务", @selector(onMenuItemClick:), LDQ_TRAY_ACT_RESTART_HOST, 0, YES, NO)];
+        } else {
+            [gStatusMenu addItem:ldqMakeItem(@"启动后台被控服务", @selector(onMenuItemClick:), LDQ_TRAY_ACT_START_SERVICE, 0, YES, NO)];
+        }
+    } else {
+        [gStatusMenu addItem:ldqMakeItem(@"配置并启用本机被控服务...", @selector(onMenuItemClick:), LDQ_TRAY_ACT_CONFIG_SERVICE, 0, YES, NO)];
+    }
+
+    [gStatusMenu addItem:[NSMenuItem separatorItem]];
+
+    [gStatusMenu addItem:ldqMakeItem(
+        @"控制台开机自启（后台托盘）",
+        @selector(onMenuItemClick:),
+        LDQ_TRAY_ACT_TOGGLE_DESKTOP_AUTOSTART,
+        gCachedState.desktopAutostart ? 0 : 1,
+        YES,
+        gCachedState.desktopAutostart
+    )];
+
+    if (gCachedState.serviceInstalled) {
+        [gStatusMenu addItem:ldqMakeItem(
+            @"后台服务开机自启",
+            @selector(onMenuItemClick:),
+            LDQ_TRAY_ACT_TOGGLE_SERVICE_AUTOSTART,
+            gCachedState.serviceAutostart ? 0 : 1,
+            YES,
+            gCachedState.serviceAutostart
+        )];
+    }
+
+    [gStatusMenu addItem:[NSMenuItem separatorItem]];
+    [gStatusMenu addItem:ldqMakeItem(@"打开服务日志目录", @selector(onMenuItemClick:), LDQ_TRAY_ACT_OPEN_LOGS, 0, YES, NO)];
+    [gStatusMenu addItem:[NSMenuItem separatorItem]];
+    [gStatusMenu addItem:ldqMakeItem(@"退出控制台（保留后台服务）", @selector(onMenuItemClick:), LDQ_TRAY_ACT_QUIT, 0, YES, NO)];
+    if (gCachedState.serviceInstalled && gCachedState.serviceRunning) {
+        [gStatusMenu addItem:ldqMakeItem(@"彻底退出（停止后台服务）", @selector(onMenuItemClick:), LDQ_TRAY_ACT_QUIT_ALL, 0, YES, NO)];
+    }
+}
+
+static void ldqSyncStatusItemAppearanceOnMain(void) {
+    if (!gStatusItem) {
+        return;
+    }
+    NSStatusBarButton *btn = [gStatusItem button];
+    if (btn) {
+        if (gTemplateIcon) {
+            [btn setImage:gTemplateIcon];
+            [btn setTitle:@""];
+        } else {
+            [btn setTitle:@"LDQ"];
+        }
+        [btn setAppearsDisabled:!gCachedState.online];
+        NSString *tip = (gCachedState.tooltip && [gCachedState.tooltip length] > 0)
+            ? gCachedState.tooltip
+            : @"LDQ远程";
+        [btn setToolTip:tip];
+    }
+    ldqRebuildTrayMenuLockedOnMain();
+}
+
+@implementation LdqMacTrayTarget
+
+- (void)onMenuItemClick:(id)sender {
+    if (![sender isKindOfClass:[NSMenuItem class]]) {
+        return;
+    }
+    NSMenuItem *item = (NSMenuItem *)sender;
+    NSInteger act = [item tag];
+    int arg = 0;
+    if ([[item representedObject] respondsToSelector:@selector(intValue)]) {
+        arg = [[item representedObject] intValue];
+    }
+    if (act == LDQ_TRAY_ACT_OPEN || act == LDQ_TRAY_ACT_CONFIG_SERVICE) {
+        gDesiredHidden = NO;
+        gCachedState.windowVisible = YES;
+        ldqApplyShownRegularOnMain();
+    } else if (act == LDQ_TRAY_ACT_HIDE) {
+        gDesiredHidden = YES;
+        gCachedState.windowVisible = NO;
+        ldqApplyHiddenAccessoryOnMain();
+    }
+    ldqTrayDispatchAction((int)act, arg);
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    (void)menu;
+    ldqEnsureCocoaLifecycleHooks();
+    NSWindow *win = ldqFindWailsMainWindow();
+    if (win) {
+        gCachedState.windowVisible = [win isVisible] && !gDesiredHidden;
+    }
+    ldqRebuildTrayMenuLockedOnMain();
+}
+
+@end
+
+static NSString *ldqCopyNSStringFromUTF8(const char *s) {
+    if (!s || !s[0]) {
+        return @"";
+    }
+    NSString *ns = [NSString stringWithUTF8String:s];
+    return ns ? [ns copy] : @"";
+}
+
+void ldqDarwinTrayInit(const void *icon1xPNG, size_t icon1xLen, const void *icon2xPNG, size_t icon2xLen) {
+    NSData *data1x = (icon1xPNG && icon1xLen > 0) ? [[NSData alloc] initWithBytes:icon1xPNG length:icon1xLen] : nil;
+    NSData *data2x = (icon2xPNG && icon2xLen > 0) ? [[NSData alloc] initWithBytes:icon2xPNG length:icon2xLen] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gBridgeActive = YES;
+            if (!gMenuTarget) {
+                gMenuTarget = [[LdqMacTrayTarget alloc] init];
+            }
+            if (!gStatusMenu) {
+                gStatusMenu = [[NSMenu alloc] initWithTitle:@"LDQ远程"];
+                [gStatusMenu setAutoenablesItems:NO];
+                [gStatusMenu setDelegate:gMenuTarget];
+            }
+            if (data1x || data2x) {
+                NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(18.0, 18.0)];
+                if (data1x) {
+                    NSBitmapImageRep *rep1x = [NSBitmapImageRep imageRepWithData:data1x];
+                    if (rep1x) {
+                        [rep1x setSize:NSMakeSize(18.0, 18.0)];
+                        [img addRepresentation:rep1x];
+                    }
+                }
+                if (data2x) {
+                    NSBitmapImageRep *rep2x = [NSBitmapImageRep imageRepWithData:data2x];
+                    if (rep2x) {
+                        [rep2x setSize:NSMakeSize(18.0, 18.0)];
+                        [img addRepresentation:rep2x];
+                    }
+                }
+                if ([[img representations] count] > 0) {
+                    [img setTemplate:YES];
+                    [gTemplateIcon release];
+                    gTemplateIcon = img;
+                } else {
+                    [img release];
+                }
+            }
+            if (!gStatusItem) {
+                gStatusItem = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength] retain];
+                [gStatusItem setAutosaveName:@"LDQRemoteStatusItem"];
+                [gStatusItem setMenu:gStatusMenu];
+            }
+            if (!gLaunchObserver) {
+                gLaunchObserver = [[[NSNotificationCenter defaultCenter]
+                    addObserverForName:NSApplicationDidFinishLaunchingNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification *note) {
+                                (void)note;
+                                ldqEnsureCocoaLifecycleHooks();
+                                if (gDesiredHidden) {
+                                    ldqApplyHiddenAccessoryOnMain();
+                                }
+                            }] retain];
+            }
+            gCachedState.windowVisible = !gDesiredHidden;
+            ldqEnsureCocoaLifecycleHooks();
+            if (gDesiredHidden) {
+                ldqApplyHiddenAccessoryOnMain();
+            }
+            ldqSyncStatusItemAppearanceOnMain();
+            fprintf(stderr, "[tray] macOS status item ready: visible=%d desiredHidden=%d closeHooked=%d reopenHooked=%d\n",
+                gStatusItem ? (int)[gStatusItem isVisible] : 0,
+                gDesiredHidden ? 1 : 0,
+                gWindowCloseHooked ? 1 : 0,
+                gAppReopenHooked ? 1 : 0);
+            fflush(stderr);
+            [data1x release];
+            [data2x release];
+        }
+    });
+}
+
+void ldqDarwinTrayUpdateState(LdqDarwinTrayState st) {
+    NSString *labelCopy = ldqCopyNSStringFromUTF8(st.statusLabel);
+    NSString *tipCopy = ldqCopyNSStringFromUTF8(st.tooltip);
+    BOOL online = st.online ? YES : NO;
+    BOOL svcInst = st.serviceInstalled ? YES : NO;
+    BOOL svcRun = st.serviceRunning ? YES : NO;
+    BOOL hostRun = st.hostRunning ? YES : NO;
+    BOOL remoteCtrl = st.remoteControlled ? YES : NO;
+    BOOL winVis = st.windowVisible ? YES : NO;
+    BOOL deskAuto = st.desktopAutostart ? YES : NO;
+    BOOL svcAuto = st.serviceAutostart ? YES : NO;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gCachedState.online = online;
+            gCachedState.serviceInstalled = svcInst;
+            gCachedState.serviceRunning = svcRun;
+            gCachedState.hostRunning = hostRun;
+            gCachedState.remoteControlled = remoteCtrl;
+            gCachedState.windowVisible = winVis;
+            gCachedState.desktopAutostart = deskAuto;
+            gCachedState.serviceAutostart = svcAuto;
+            [gCachedState.statusLabel release];
+            gCachedState.statusLabel = labelCopy;
+            [gCachedState.tooltip release];
+            gCachedState.tooltip = tipCopy;
+            ldqEnsureCocoaLifecycleHooks();
+            ldqSyncStatusItemAppearanceOnMain();
+        }
+    });
+}
+
+void ldqDarwinTrayClose(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gBridgeActive = NO;
+            if (gLaunchObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:gLaunchObserver];
+                [gLaunchObserver release];
+                gLaunchObserver = nil;
+            }
+            if (gStatusItem) {
+                [[NSStatusBar systemStatusBar] removeStatusItem:gStatusItem];
+                [gStatusItem release];
+                gStatusItem = nil;
+            }
+            [gStatusMenu setDelegate:nil];
+            [gStatusMenu release];
+            gStatusMenu = nil;
+            [gMenuTarget release];
+            gMenuTarget = nil;
+            [gTemplateIcon release];
+            gTemplateIcon = nil;
+            [gCachedState.statusLabel release];
+            gCachedState.statusLabel = nil;
+            [gCachedState.tooltip release];
+            gCachedState.tooltip = nil;
+        }
+    });
+}
+
+void ldqDarwinHideToTray(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gDesiredHidden = YES;
+            gCachedState.windowVisible = NO;
+            ldqEnsureCocoaLifecycleHooks();
+            ldqApplyHiddenAccessoryOnMain();
+            ldqRebuildTrayMenuLockedOnMain();
+        }
+    });
+}
+
+void ldqDarwinShowMainWindow(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gDesiredHidden = NO;
+            gCachedState.windowVisible = YES;
+            ldqEnsureCocoaLifecycleHooks();
+            ldqApplyShownRegularOnMain();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    if (!gDesiredHidden) {
+                        ldqApplyShownRegularOnMain();
+                    }
+                }
+            });
+            ldqRebuildTrayMenuLockedOnMain();
+        }
+    });
+}
+
+void ldqDarwinInitWindowVisibility(bool startMinimized) {
+    BOOL hidden = startMinimized ? YES : NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gDesiredHidden = hidden;
+            gCachedState.windowVisible = !hidden;
+            ldqEnsureCocoaLifecycleHooks();
+            if (hidden) {
+                ldqApplyHiddenAccessoryOnMain();
+            }
+        }
+    });
+}

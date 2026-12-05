@@ -60,6 +60,7 @@ type familyRegHealth struct {
 	missingDesiredSince time.Time
 	sendCountSinceAck   int
 	consecutiveTimeouts int
+	unackedLogOnce      bool
 }
 
 type HostService struct {
@@ -122,6 +123,7 @@ type HostService struct {
 	activeStreamIsExtend       bool
 	activeStreamNotifyEnded    func(reason, by string)
 	activeStreamConn           *quic.Conn
+	wallpaperFetchMu    sync.Mutex
 	wallpaperMu         sync.Mutex
 	wallpaperSrc        wallpaperCandidateSource
 	wallpaperSnap       WallpaperSnapshot
@@ -671,7 +673,7 @@ func (h *HostService) effectiveServerAddrString() string {
 
 func (h *HostService) collectAdvertiseLocalAddrs() []string {
 	ds := h.currentTransport()
-	addrs := collectLocalDualStackAddrs(ds.port4(), ds.port6())
+	addrs := ds.localAddrs()
 	if ds != nil {
 		if ds.boundV4 == "127.0.0.1" && ds.port4() > 0 {
 			addrs = append(addrs, net.JoinHostPort("127.0.0.1", strconv.Itoa(ds.port4())))
@@ -1836,6 +1838,14 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 	// Watchdog for router/CGNAT UDP blackholes where packets leave the same port cleanly
 	// without server MsgRegistered ACKs coming back.
 	srv4, srv6 := h.getServerTargets()
+	v4AckedRecently := false
+	if hasV4 && len(srv4) > 0 {
+		h.healthMu.Lock()
+		if fh4 := h.famHealth["v4"]; fh4 != nil && !fh4.lastAckAt.IsZero() && now.Sub(fh4.lastAckAt) < ackTimeout {
+			v4AckedRecently = true
+		}
+		h.healthMu.Unlock()
+	}
 	checkHeartbeatTimeout := func(fam string, hasSlot bool, targetCount int) {
 		if !hasSlot || targetCount == 0 || reboundFam[fam] {
 			return
@@ -1853,9 +1863,22 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 		sends := fh.sendCountSinceAck
 		timeouts := fh.consecutiveTimeouts
 		lastRebind := fh.lastRebindAt
+		neverAcked := fh.lastAckAt.IsZero()
+		alreadyLoggedUnacked := fh.unackedLogOnce
+		skipV6Churn := fam == "v6" && neverAcked && v4AckedRecently
+		if skipV6Churn && sends >= 3 && now.Sub(ref) >= ackTimeout && !alreadyLoggedUnacked {
+			fh.unackedLogOnce = true
+		}
 		h.healthMu.Unlock()
 
 		if sends < 3 || now.Sub(ref) < ackTimeout {
+			return
+		}
+		if skipV6Churn {
+			if !alreadyLoggedUnacked {
+				log.Printf("[host] ⚠️ UDP v6 暂未收到中转站回执，但 IPv4 注册通道正常；保留当前 IPv6 端口 :%d 以保持直连打洞稳定性",
+					h.LocalPort6())
+			}
 			return
 		}
 		var cd time.Duration

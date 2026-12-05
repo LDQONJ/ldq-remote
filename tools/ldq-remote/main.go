@@ -6,11 +6,13 @@ import (
 	"flag"
 	"io/fs"
 	"log"
+	"os"
+	stdruntime "runtime"
+	"strings"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 var appVersion = "v0.1.0"
@@ -19,6 +21,17 @@ var appVersion = "v0.1.0"
 var frontendFS embed.FS
 
 func main() {
+	if len(os.Args) > 1 {
+		filtered := make([]string, 0, len(os.Args))
+		filtered = append(filtered, os.Args[0])
+		for _, arg := range os.Args[1:] {
+			if strings.HasPrefix(arg, "-psn_") {
+				continue
+			}
+			filtered = append(filtered, arg)
+		}
+		os.Args = filtered
+	}
 	showVersion := flag.Bool("version", false, "输出版本号并退出")
 	minimized := flag.Bool("minimized", false, "启动后直接隐藏到系统托盘")
 	flag.Parse()
@@ -52,7 +65,7 @@ func main() {
 		MinWidth:          840,
 		MinHeight:         560,
 		StartHidden:       *minimized,
-		HideWindowOnClose: true,
+		HideWindowOnClose: stdruntime.GOOS == "windows",
 		BackgroundColour:  bgCol,
 		AssetServer: &assetserver.Options{
 			Assets: subFS,
@@ -66,13 +79,10 @@ func main() {
 		OnDomReady: app.onDomReady,
 		OnShutdown: app.shutdown,
 		OnBeforeClose: func(ctx context.Context) bool {
-			if app.quitting.Load() {
+			if app.quitting.Load() || stdruntime.GOOS != "windows" {
 				return false
 			}
-			app.HideExtendCascadeMenu()
-			app.showSeq.Add(1)
-			app.setWindowVisible(false)
-			runtime.WindowHide(ctx)
+			app.HideToTray()
 			return true
 		},
 		SingleInstanceLock: &options.SingleInstanceLock{

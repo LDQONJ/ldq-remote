@@ -105,4 +105,11 @@ func TestUnixControlPipeRoundTripRedactionAndStaleCleanup(t *testing.T) {
 	if _, statErr := os.Stat(sockPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected socket file %q removed after stop, err=%v", sockPath, statErr)
 	}
+
+	// Long Windows-style pipe names used in desktop tests must shorten within macOS sun_path limits.
+	longPipe := `\\.\pipe\ldq-desktop-lightweight-very-long-test-pipe-name-1234567890-9876543210`
+	resolvedLong := resolveUnixControlSocketPath(longPipe)
+	if len(resolvedLong) > unixSocketMaxPathLen {
+		t.Fatalf("expected resolved socket path <= %d bytes, got %d (%q)", unixSocketMaxPathLen, len(resolvedLong), resolvedLong)
+	}
 }

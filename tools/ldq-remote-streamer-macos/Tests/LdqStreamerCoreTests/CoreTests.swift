@@ -1,0 +1,384 @@
+import XCTest
+@testable import LdqStreamerCore
+
+final class CoreTests: XCTestCase {
+    func testPacketEncodingAndBigEndianHelpers() {
+        let info = StreamProtocol.encodeVideoInfo(
+            captureW: 2560,
+            captureH: 1600,
+            streamW: 1920,
+            streamH: 1200,
+            fps: 60,
+            isHEVC: true
+        )
+        XCTAssertEqual(info.count, 10)
+        XCTAssertEqual(readUInt16BE(info, offset: 0), 2560)
+        XCTAssertEqual(readUInt16BE(info, offset: 2), 1600)
+        XCTAssertEqual(readUInt16BE(info, offset: 4), 1920)
+        XCTAssertEqual(readUInt16BE(info, offset: 6), 1200)
+        XCTAssertEqual(info[8], 60)
+        XCTAssertEqual(info[9], 1)
+
+        let pkt = StreamProtocol.encodePacket(type: MsgType.videoInfo.rawValue, payload: info)
+        XCTAssertEqual(pkt.count, 15)
+        XCTAssertEqual(readUInt32BE(pkt, offset: 0), 11)
+        XCTAssertEqual(pkt[4], MsgType.videoInfo.rawValue)
+    }
+
+    func testVideoFrameAndAudioEncodingLayouts() {
+        let vf = StreamProtocol.encodeVideoFrame(
+            isIDR: true,
+            isHEVC: false,
+            ptsUs: 0x0102030405060708,
+            seq: 42,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x65])
+        )
+        XCTAssertEqual(vf.count, 18)
+        XCTAssertEqual(vf[0], VideoFlags.idr)
+        XCTAssertEqual(readUInt32BE(vf, offset: 9), 42)
+
+        let ai = StreamProtocol.encodeAudioInfo(
+            codec: AudioCodec.aac,
+            sampleRate: 48_000,
+            channels: 2,
+            bitsPerSample: 16,
+            codecConfig: Data([0x11, 0x90])
+        )
+        XCTAssertEqual(ai, Data([1, 0x00, 0x00, 0xBB, 0x80, 2, 16, 2, 0x11, 0x90]))
+
+        let af = StreamProtocol.encodeAudioFrame(
+            ptsUs: 123_456,
+            seq: 7,
+            discontinuity: true,
+            data: Data([0xAA, 0xBB])
+        )
+        XCTAssertEqual(af.count, 15)
+        XCTAssertEqual(readUInt32BE(af, offset: 8), 7)
+        XCTAssertEqual(af[12], AudioFlags.discontinuity)
+    }
+
+    func testVideoConfigAndBitrateCapParsing() {
+        var cfg = StreamSessionConfig()
+        var payload = Data()
+        writeUInt16BE(1921, into: &payload)
+        writeUInt16BE(1081, into: &payload)
+        payload.append(90)
+        payload.append(25)
+        payload.append(ConfigFlags.hevc | ConfigFlags.audioRedirect | ConfigFlags.cursorCache | ConfigFlags.lockOnDisconnect)
+
+        let delta = cfg.applyVideoConfigPayload(payload)
+        XCTAssertTrue(delta.reinitVideo)
+        XCTAssertTrue(delta.bitrateChanged)
+        XCTAssertTrue(delta.audioChanged)
+        XCTAssertEqual(cfg.requestedWidth, 1920)
+        XCTAssertEqual(cfg.requestedHeight, 1080)
+        XCTAssertEqual(cfg.fps, 90)
+        XCTAssertEqual(cfg.bitrateBps, 25_000_000)
+        XCTAssertTrue(cfg.preferHEVC)
+        XCTAssertTrue(cfg.redirectAudio)
+        XCTAssertTrue(cfg.enableCursorCache)
+        XCTAssertTrue(cfg.lockOnDisconnect)
+
+        var capPayload = Data()
+        writeUInt32BE(6_000_000, into: &capPayload)
+        writeUInt16BE(12, into: &capPayload)
+        let capRes = cfg.applyBitrateCapPayload(capPayload)
+        XCTAssertTrue(capRes.changed)
+        XCTAssertEqual(capRes.paceDelayMs, 12)
+        XCTAssertEqual(cfg.effectiveBitrateBps, 6_000_000)
+    }
+
+    func testAuthHelpersAndUTF8Truncation() {
+        XCTAssertEqual(AuthHelper.parseStdinAuthLine("AUTH abcdef123\r\n"), "abcdef123")
+        XCTAssertNil(AuthHelper.parseStdinAuthLine("NOPE abc"))
+        XCTAssertNil(AuthHelper.parseStdinAuthLine("AUTH   "))
+        XCTAssertTrue(AuthHelper.constantTimeEquals(Data("secret".utf8), Data("secret".utf8)))
+        XCTAssertFalse(AuthHelper.constantTimeEquals(Data("secret".utf8), Data("Secret".utf8)))
+
+        let text = "你好世界🌍abc"
+        let truncated = boundedUTF8Data(text, maxBytes: 8)
+        XCTAssertLessThanOrEqual(truncated.count, 8)
+        XCTAssertNotNil(String(data: truncated, encoding: .utf8))
+    }
+
+    func testAnnexBConverterForH264AndHEVC() {
+        let sps = Data([0x67, 0x64, 0x00, 0x28])
+        let pps = Data([0x68, 0xEB, 0xEF, 0x2C])
+        let idrSlice = Data([0x65, 0x88, 0x84, 0x21])
+
+        var avcc = Data()
+        writeUInt32BE(UInt32(idrSlice.count), into: &avcc)
+        avcc.append(idrSlice)
+
+        let out = AnnexBConverter.convertLengthPrefixedNALUs(
+            avcc,
+            nalLengthFieldBytes: 4,
+            parameterSets: [sps, pps],
+            isIDR: true,
+            isHEVC: false
+        )
+        var expected = Data([0x00, 0x00, 0x00, 0x01])
+        expected.append(sps)
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(pps)
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(idrSlice)
+        XCTAssertEqual(out, expected)
+
+        // If AVCC already includes SPS before slice, avoid duplicating parameter sets.
+        var avccWithSPS = Data()
+        writeUInt32BE(UInt32(sps.count), into: &avccWithSPS)
+        avccWithSPS.append(sps)
+        writeUInt32BE(UInt32(idrSlice.count), into: &avccWithSPS)
+        avccWithSPS.append(idrSlice)
+
+        let outNoDup = AnnexBConverter.convertLengthPrefixedNALUs(
+            avccWithSPS,
+            nalLengthFieldBytes: 4,
+            parameterSets: [sps, pps],
+            isIDR: true,
+            isHEVC: false
+        )
+        var expectedNoDup = Data([0x00, 0x00, 0x00, 0x01])
+        expectedNoDup.append(sps)
+        expectedNoDup.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expectedNoDup.append(idrSlice)
+        XCTAssertEqual(outNoDup, expectedNoDup)
+    }
+
+    func testKeymapAndDisplayMath() {
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x1E, extended: false), 0x00) // A
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x1D, extended: false, swapCmdCtrl: false), 0x3B) // LCtrl
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x1D, extended: false, swapCmdCtrl: true), 0x37) // LCtrl -> Command
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x5B, extended: true, swapCmdCtrl: true), 0x3B) // LWin -> Ctrl
+
+        // 16:10 Retina (3024x1964) capped to 1920x1080 bounding box keeps aspect ratio & even numbers.
+        let fitted = DisplayMath.resolveStreamDimensions(
+            displayPixelW: 3024,
+            displayPixelH: 1964,
+            requestedW: 1920,
+            requestedH: 1080
+        )
+        XCTAssertEqual(fitted.width % 2, 0)
+        XCTAssertEqual(fitted.height % 2, 0)
+        XCTAssertLessThanOrEqual(fitted.width, 1920)
+        XCTAssertLessThanOrEqual(fitted.height, 1080)
+        XCTAssertGreaterThan(fitted.width, 1600)
+
+        let pt = DisplayMath.mapStreamPointToDisplayPoint(
+            x: 960,
+            y: 540,
+            streamW: 1920,
+            streamH: 1080,
+            displayOriginX: 0,
+            displayOriginY: 0,
+            displayWidthPts: 1440,
+            displayHeightPts: 900
+        )
+        XCTAssertEqual(pt.x, 720, accuracy: 0.5)
+        XCTAssertEqual(pt.y, 450, accuracy: 0.5)
+    }
+
+    func testParseTouchFrame() {
+        XCTAssertNil(StreamProtocol.parseTouchFrame(Data()))
+        XCTAssertNil(StreamProtocol.parseTouchFrame(Data([0])))
+        XCTAssertNil(StreamProtocol.parseTouchFrame(Data([1, 0, 0, 0]))) // truncated
+
+        var payload = Data([2])
+        // Contact 0: id=3, phase=down(0), x=1280, y=720
+        payload.append(3)
+        payload.append(TouchPhase.down)
+        writeUInt16BE(1280, into: &payload)
+        writeUInt16BE(720, into: &payload)
+        // Contact 1: id=4, phase=up(2), x=1400, y=800
+        payload.append(4)
+        payload.append(TouchPhase.up)
+        writeUInt16BE(1400, into: &payload)
+        writeUInt16BE(800, into: &payload)
+
+        let contacts = StreamProtocol.parseTouchFrame(payload)
+        XCTAssertEqual(contacts?.count, 2)
+        XCTAssertEqual(contacts?[0], TouchContactEvent(id: 3, phase: TouchPhase.down, x: 1280, y: 720))
+        XCTAssertEqual(contacts?[1], TouchContactEvent(id: 4, phase: TouchPhase.up, x: 1400, y: 800))
+
+        // Caps contact count at 10 per protocol specification.
+        var bigPayload = Data([12])
+        for idx: UInt8 in 0..<12 {
+            bigPayload.append(idx)
+            bigPayload.append(TouchPhase.move)
+            writeUInt16BE(UInt16(idx) * 10, into: &bigPayload)
+            writeUInt16BE(UInt16(idx) * 20, into: &bigPayload)
+        }
+        let capped = StreamProtocol.parseTouchFrame(bigPayload)
+        XCTAssertEqual(capped?.count, 10)
+        XCTAssertEqual(capped?.last, TouchContactEvent(id: 9, phase: TouchPhase.move, x: 90, y: 180))
+    }
+
+    func testCursorPixelMetricsScalesHiDPI() {
+        // 4K display (3840px) running @2x HiDPI (1920pt) scales 28x40 arrow to 56x80 pixels.
+        let hi = DisplayMath.resolveCursorPixelMetrics(
+            pointWidth: 28,
+            pointHeight: 40,
+            hotSpotX: 5,
+            hotSpotY: 5,
+            displayPixelW: 3840,
+            displayBoundsWidthPts: 1920
+        )
+        XCTAssertEqual(hi.width, 56)
+        XCTAssertEqual(hi.height, 80)
+        XCTAssertEqual(hi.hotX, 10)
+        XCTAssertEqual(hi.hotY, 10)
+
+        // Large accessibility pointer is scaled down proportionally when exceeding maxDimension.
+        let clamped = DisplayMath.resolveCursorPixelMetrics(
+            pointWidth: 160,
+            pointHeight: 200,
+            hotSpotX: 20,
+            hotSpotY: 20,
+            displayPixelW: 3840,
+            displayBoundsWidthPts: 1920,
+            maxDimension: 255
+        )
+        XCTAssertEqual(clamped.height, 255)
+        XCTAssertEqual(clamped.width, 204)
+    }
+
+    func testVirtualDisplayConfigParsingAndScaleResolution() {
+        var cfg = StreamSessionConfig()
+        var p1 = Data()
+        writeUInt16BE(2560, into: &p1)
+        writeUInt16BE(1600, into: &p1)
+        p1.append(120)
+        p1.append(20)
+        p1.append(ConfigFlags.hevc | ConfigFlags.virtualDisplay | ConfigFlags.privacyScreen | ConfigFlags.blockHostInput)
+        writeUInt16BE(150, into: &p1)
+        p1.append(ExtendPlacement.left.rawValue)
+
+        let d1 = cfg.applyVideoConfigPayload(p1)
+        XCTAssertTrue(d1.reinitVideo)
+        XCTAssertTrue(d1.inputBlockChanged)
+        XCTAssertTrue(cfg.useVirtualDisplay)
+        XCTAssertTrue(cfg.privacyScreen)
+        XCTAssertFalse(cfg.extendDisplay)
+        XCTAssertTrue(cfg.blockHostInput)
+        XCTAssertEqual(cfg.streamScalePercent, 150)
+
+        // Extend mode clears privacyScreen, lockOnDisconnect, and blockHostInput while forcing useVirtualDisplay.
+        var p2 = Data()
+        writeUInt16BE(1600, into: &p2)
+        writeUInt16BE(2560, into: &p2)
+        p2.append(60)
+        p2.append(14)
+        p2.append(ConfigFlags.extendDisplay | ConfigFlags.privacyScreen | ConfigFlags.lockOnDisconnect | ConfigFlags.blockHostInput)
+        writeUInt16BE(125, into: &p2)
+        p2.append(ExtendPlacement.top.rawValue)
+
+        let d2 = cfg.applyVideoConfigPayload(p2)
+        XCTAssertTrue(d2.reinitVideo)
+        XCTAssertTrue(cfg.useVirtualDisplay)
+        XCTAssertTrue(cfg.extendDisplay)
+        XCTAssertFalse(cfg.privacyScreen)
+        XCTAssertFalse(cfg.lockOnDisconnect)
+        XCTAssertFalse(cfg.blockHostInput)
+        XCTAssertEqual(cfg.extendPlacement, .top)
+        XCTAssertEqual(cfg.streamScalePercent, 125)
+
+        let specAutoHiDPI = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 2800,
+            requestedH: 1752,
+            fps: 120,
+            scalePercent: 0,
+            extendDisplay: false
+        )
+        XCTAssertTrue(specAutoHiDPI.hiDPI)
+        XCTAssertEqual(specAutoHiDPI.logicalWidth, 1400)
+        XCTAssertEqual(specAutoHiDPI.logicalHeight, 876)
+        XCTAssertEqual(specAutoHiDPI.streamWidth, 2800)
+        XCTAssertEqual(specAutoHiDPI.streamHeight, 1752)
+        XCTAssertEqual(specAutoHiDPI.fps, 120)
+
+        let spec150 = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 2560,
+            requestedH: 1600,
+            fps: 60,
+            scalePercent: 150,
+            extendDisplay: true
+        )
+        XCTAssertTrue(spec150.hiDPI)
+        XCTAssertEqual(spec150.logicalWidth, 1706)
+        XCTAssertEqual(spec150.logicalHeight, 1066)
+        XCTAssertEqual(spec150.streamWidth, 2560)
+        XCTAssertEqual(spec150.streamHeight, 1600)
+
+        let spec100 = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 1920,
+            requestedH: 1080,
+            fps: 60,
+            scalePercent: 100,
+            extendDisplay: false
+        )
+        XCTAssertFalse(spec100.hiDPI)
+        XCTAssertEqual(spec100.logicalWidth, 1920)
+        XCTAssertEqual(spec100.logicalHeight, 1080)
+
+        let portrait = VirtualDisplayMath.resolveVirtualDisplaySpec(
+            requestedW: 1080,
+            requestedH: 2400,
+            fps: 60,
+            scalePercent: 200,
+            extendDisplay: false
+        )
+        XCTAssertTrue(portrait.hiDPI)
+        XCTAssertEqual(portrait.logicalWidth, 540)
+        XCTAssertEqual(portrait.logicalHeight, 1200)
+        XCTAssertEqual(portrait.streamWidth, 1080)
+        XCTAssertEqual(portrait.streamHeight, 2400)
+    }
+
+    func testExtendOriginsAndCursorBoundsClamp() {
+        let r = VirtualDisplayMath.computeExtendOrigin(
+            anchorOriginX: 0, anchorOriginY: 0,
+            anchorWidthPts: 1920, anchorHeightPts: 1080,
+            virtualWidthPts: 1400, virtualHeightPts: 876,
+            placement: .right
+        )
+        XCTAssertEqual(r.x, 1920)
+        XCTAssertEqual(r.y, 102)
+
+        let l = VirtualDisplayMath.computeExtendOrigin(
+            anchorOriginX: 0, anchorOriginY: 0,
+            anchorWidthPts: 1920, anchorHeightPts: 1080,
+            virtualWidthPts: 1400, virtualHeightPts: 876,
+            placement: .left
+        )
+        XCTAssertEqual(l.x, -1400)
+        XCTAssertEqual(l.y, 102)
+
+        let t = VirtualDisplayMath.computeExtendOrigin(
+            anchorOriginX: 0, anchorOriginY: 0,
+            anchorWidthPts: 1920, anchorHeightPts: 1080,
+            virtualWidthPts: 1400, virtualHeightPts: 876,
+            placement: .top
+        )
+        XCTAssertEqual(t.x, 260)
+        XCTAssertEqual(t.y, -876)
+
+        let b = VirtualDisplayMath.computeExtendOrigin(
+            anchorOriginX: 0, anchorOriginY: 0,
+            anchorWidthPts: 1920, anchorHeightPts: 1080,
+            virtualWidthPts: 1400, virtualHeightPts: 876,
+            placement: .bottom
+        )
+        XCTAssertEqual(b.x, 260)
+        XCTAssertEqual(b.y, 1080)
+
+        let clamped = VirtualDisplayMath.clampPointToDisplayBounds(
+            pointX: 1950, pointY: -10,
+            originX: 0, originY: 0,
+            widthPts: 1400, heightPts: 876
+        )
+        XCTAssertTrue(clamped.clamped)
+        XCTAssertEqual(clamped.x, 1399)
+        XCTAssertEqual(clamped.y, 0)
+    }
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -114,7 +115,7 @@ func TestAppLocalFileOpsAndPipeRouting(t *testing.T) {
 	app := NewApp()
 
 	roots, err := app.ListLocalFileRoots()
-	if err != nil || roots.OS != "windows" || len(roots.Roots) == 0 {
+	if err != nil || roots.OS != runtime.GOOS || len(roots.Roots) == 0 {
 		t.Fatalf("ListLocalFileRoots unexpected: %+v err=%v", roots, err)
 	}
 

@@ -26,3 +26,5 @@ func (c *extendCascadeController) Sync(_ ExtendCascadeMenuRequest) {}
 func (c *extendCascadeController) Hide() {}
 
 func (c *extendCascadeController) Close() {}
+
+func (c *extendCascadeController) RefreshTheme() {}

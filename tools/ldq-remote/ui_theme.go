@@ -137,3 +137,15 @@ func (a *App) applyNativeWindowTheme(mode string, isLight bool) {
 	}
 	applyOwnMainWindowDWMTheme(isLight)
 }
+
+func (a *App) syncActiveViewerTheme(mode string, isLight bool) {
+	a.clientMu.Lock()
+	var br *viewerSessionBridge
+	if a.activeClient != nil && !a.activeClient.closed {
+		br = a.activeClient.viewerBridge
+	}
+	a.clientMu.Unlock()
+	if br != nil {
+		br.SendTheme(mode, isLight)
+	}
+}

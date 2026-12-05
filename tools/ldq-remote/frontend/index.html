@@ -70,6 +70,7 @@
               <span class="card-title">服务状态</span>
               <span id="svcStateTag" class="tag">--</span>
               <span id="metricVddBadge" class="tag">--</span>
+              <span id="metricMacPermBadge" class="tag hidden">--</span>
             </div>
           </div>
           <div class="btn-row">
@@ -302,10 +303,18 @@
             <div class="section-label">更多设置</div>
             <label class="switch-row">
               <div>
-                <div class="switch-title">开机自启</div>
-                <div class="switch-sub">开机后自动运行</div>
+                <div class="switch-title">控制台开机自启</div>
+                <div id="autostartSubLabel" class="switch-sub">开机登录后自动在后台托盘运行（不弹出主窗口）</div>
               </div>
               <input id="autostartToggle" type="checkbox" />
+              <span class="slider-pill"></span>
+            </label>
+            <label id="serviceAutostartRow" class="switch-row">
+              <div>
+                <div class="switch-title">后台被控服务开机自启</div>
+                <div id="serviceAutostartSubLabel" class="switch-sub">开机登录后自动在后台启动被控端服务（无需打开控制台）</div>
+              </div>
+              <input id="serviceAutostartToggle" type="checkbox" />
               <span class="slider-pill"></span>
             </label>
             <label class="switch-row">
@@ -324,6 +333,17 @@
                 <div id="vddSettingsDetail" class="switch-sub">检测中...</div>
               </div>
               <button id="installVddBtn" class="btn btn-outline">安装 / 修复驱动</button>
+            </div>
+            <div id="hostMacPermDivider" class="divider hidden"></div>
+            <div id="hostMacPermRow" class="inline-action-row hidden">
+              <div>
+                <div class="switch-title">macOS 隐私与远控权限</div>
+                <div id="macPermSettingsDetail" class="switch-sub">检测中...</div>
+              </div>
+              <div class="btn-row">
+                <button id="reqMacScreenBtn" type="button" class="btn btn-outline">屏幕录制</button>
+                <button id="reqMacAccessBtn" type="button" class="btn btn-outline">辅助功能</button>
+              </div>
             </div>
             <div class="divider"></div>
             <div class="section-label">手动粘贴指纹添加白名单</div>
@@ -999,7 +1019,7 @@
           <label id="reVirtualDisplayRow" class="switch-row">
             <div>
               <div class="switch-title">虚拟显示器</div>
-              <div class="switch-sub">创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面</div>
+              <div id="reVirtualDisplaySub" class="switch-sub">创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面</div>
             </div>
             <input id="reVirtualDisplayCheck" type="checkbox" checked />
             <span class="slider-pill"></span>
@@ -1007,7 +1027,7 @@
           <label id="rePrivacyScreenRow" class="switch-row">
             <div>
               <div class="switch-title">隐私屏模式</div>
-              <div class="switch-sub">串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）</div>
+              <div id="rePrivacyScreenSub" class="switch-sub">串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）</div>
             </div>
             <input id="rePrivacyScreenCheck" type="checkbox" />
             <span class="slider-pill"></span>
@@ -1131,7 +1151,7 @@
 
       <div class="extend-divider"></div>
 
-      <button id="extendDisplaySettingsBtn" type="button" class="extend-layout-btn" title="打开 Windows 系统屏幕设置">
+      <button id="extendDisplaySettingsBtn" type="button" class="extend-layout-btn" title="打开系统显示设置">
         <span>布局方向</span>
         <span class="extend-arrow">›</span>
       </button>

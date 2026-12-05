@@ -54,10 +54,12 @@ type DashboardSnapshot struct {
 	NetworkInterfaces     []tunnel.NetworkInterfaceInfo   `json:"networkInterfaces"`
 	VDDInstalled      bool                          `json:"vddInstalled"`
 	VDDDetail         string                        `json:"vddDetail"`
-	HostOS            string                        `json:"hostOs,omitempty"`
-	HostArch          string                        `json:"hostArch"`
-	AutostartEnabled    bool                          `json:"autostartEnabled"`
-	IsAdmin             bool                          `json:"isAdmin"`
+	MacPermissions    *MacPermissionsStatus         `json:"macPermissions,omitempty"`
+	HostOS           string `json:"hostOs,omitempty"`
+	HostArch         string `json:"hostArch"`
+	AutostartEnabled bool   `json:"autostartEnabled"`
+	ServiceAutostart bool   `json:"serviceAutostart"`
+	IsAdmin          bool   `json:"isAdmin"`
 	TunnelExePath       string                        `json:"tunnelExePath"`
 	TunnelExeFound      bool                          `json:"tunnelExeFound"`
 	RelayPool           []RelayPoolEntry              `json:"relayPool"`
@@ -194,11 +196,21 @@ func (a *App) IsWindowVisible() bool {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	platformInitWindowVisibility(a.startMinimized)
 	tray, err := StartTray(TrayCallbacks{
-		OnOpen:        a.ShowWindow,
-		OnRestartHost: func() { _, _ = a.ControlService("restart_host") },
-		OnRestoreDisp: func() { _, _ = a.ControlService("restore_displays") },
-		OnQuit:        a.QuitApp,
+		OnOpen:                   a.ShowWindow,
+		OnHide:                   a.HideToTray,
+		OnCloseToTray:            a.onDarwinWindowClosedToTray,
+		OnStartService:           func() { a.controlServiceFromTray("start") },
+		OnStopService:            func() { a.controlServiceFromTray("stop") },
+		OnRestartHost:            func() { a.controlServiceFromTray("restart_host") },
+		OnRestoreDisp:            func() { a.controlServiceFromTray("restore_displays") },
+		OnToggleDesktopAutostart: a.toggleDesktopAutostartFromTray,
+		OnToggleServiceAutostart: a.toggleServiceAutostartFromTray,
+		OnOpenLogFolder:          func() { _ = a.OpenLogFolder() },
+		OnOpenDevicesTab:         a.openDevicesTabFromTray,
+		OnQuit:                   a.QuitApp,
+		OnQuitAll:                a.QuitAll,
 	})
 	if err == nil {
 		a.tray = tray
@@ -216,6 +228,9 @@ func (a *App) startup(ctx context.Context) {
 			"paths": paths,
 		})
 	})
+	if stdruntime.GOOS == "darwin" {
+		go EnsureDesktopAutostartPlistSynced()
+	}
 	go func() {
 		_, _ = a.GetDashboard()
 	}()
@@ -248,6 +263,7 @@ func (a *App) refreshTrayLightweight() {
 	snap := DashboardSnapshot{
 		ServiceInstalled: svcInfo.Installed,
 		ServiceRunning:   svcRunning,
+		ServiceStartType: svcInfo.StartType,
 	}
 
 	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
@@ -258,6 +274,7 @@ func (a *App) refreshTrayLightweight() {
 		snap.PipeConnected = true
 		snap.ServiceRunning = pipeReply.Status.ServiceRunning
 		snap.HostRunning = pipeReply.Status.HostRunning
+		snap.RemoteControlled = a.isHostRemoteControlled(pipeReply.Status.RemoteControlled, pipeReply.Status.ExtendDisplay)
 		snap.Config = pipeReply.Status.Config
 		a.storeServiceMeta(pipeReply.Status.StateDir, pipeReply.Status.Config.ServerAddr)
 	} else {
@@ -265,6 +282,10 @@ func (a *App) refreshTrayLightweight() {
 		snap.Config = cfg
 		a.storeServiceMeta(cfg.StateDir, cfg.ServerAddr)
 	}
+	if auto, err := GetAutostartEnabled(); err == nil {
+		snap.AutostartEnabled = auto
+	}
+	snap.ServiceAutostart = resolveServiceBootAutostart(snap.ServiceInstalled, snap.ServiceStartType, snap.Config)
 	a.syncTraySummary(snap)
 }
 
@@ -297,6 +318,7 @@ func (a *App) onDomReady(_ context.Context) {
 	mode := a.GetUITheme()
 	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	if a.startMinimized || a.quitting.Load() || !a.windowVisible.Load() {
+		platformHideToTray()
 		return
 	}
 	if !a.initialShowDone.CompareAndSwap(false, true) {
@@ -324,6 +346,7 @@ func (a *App) ShowWindow() {
 	}
 	a.setWindowVisible(true)
 	seq := a.showSeq.Add(1)
+	platformShowMainWindow()
 	if runtime.WindowIsMinimised(a.ctx) {
 		runtime.WindowUnminimise(a.ctx)
 	}
@@ -331,6 +354,7 @@ func (a *App) ShowWindow() {
 	mode := a.GetUITheme()
 	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	go a.ensureForegroundWindowAfterShow(seq)
+	go a.refreshTrayLightweight()
 }
 
 func (a *App) HideToTray() {
@@ -340,6 +364,80 @@ func (a *App) HideToTray() {
 	if a.ctx != nil {
 		runtime.WindowHide(a.ctx)
 	}
+	platformHideToTray()
+	go a.refreshTrayLightweight()
+}
+
+func (a *App) onDarwinWindowClosedToTray() {
+	a.HideExtendCascadeMenu()
+	a.showSeq.Add(1)
+	a.setWindowVisible(false)
+	go a.refreshTrayLightweight()
+}
+
+func (a *App) openDevicesTabFromTray() {
+	a.ShowWindow()
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "ldq:switch_tab", "devices")
+	}
+}
+
+func (a *App) controlServiceFromTray(action string) {
+	if _, err := a.ControlService(action); err != nil {
+		a.emitTrayToast(fmt.Sprintf("操作失败：%v", err), true)
+	} else {
+		switch action {
+		case "start":
+			a.emitTrayToast("后台被控服务已启动", false)
+		case "stop":
+			a.emitTrayToast("后台被控服务已停止", false)
+		case "restart_host":
+			a.emitTrayToast("后台被控服务已重启", false)
+		}
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
+		}
+	}
+	a.refreshTrayLightweight()
+}
+
+func (a *App) toggleDesktopAutostartFromTray(want bool) {
+	if actual, err := a.SetAutostart(want); err != nil {
+		a.emitTrayToast(fmt.Sprintf("切换控制台开机自启失败：%v", err), true)
+	} else {
+		a.emitTrayToast(map[bool]string{true: "已开启控制台开机自启", false: "已关闭控制台开机自启"}[actual], false)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
+		}
+	}
+	a.refreshTrayLightweight()
+}
+
+func (a *App) toggleServiceAutostartFromTray(want bool) {
+	if _, err := a.SetServiceAutostart(want); err != nil {
+		a.emitTrayToast(fmt.Sprintf("切换后台服务开机自启失败：%v", err), true)
+	} else {
+		a.emitTrayToast(map[bool]string{true: "已开启后台服务开机自启", false: "已关闭后台服务开机自启"}[want], false)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
+		}
+	}
+	a.refreshTrayLightweight()
+}
+
+func (a *App) emitTrayToast(msg string, isErr bool) {
+	if a.ctx != nil && strings.TrimSpace(msg) != "" {
+		runtime.EventsEmit(a.ctx, "ldq:tray-toast", map[string]any{
+			"message": msg,
+			"isError": isErr,
+		})
+	}
+}
+
+func (a *App) QuitAll() {
+	a.quitting.Store(true)
+	_ = a.runTunnelServiceVerb("stop")
+	a.QuitApp()
 }
 
 func (a *App) QuitApp() {
@@ -464,8 +562,13 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 	if auto, err := GetAutostartEnabled(); err == nil {
 		snap.AutostartEnabled = auto
 	}
+	snap.ServiceAutostart = resolveServiceBootAutostart(snap.ServiceInstalled, snap.ServiceStartType, snap.Config)
 
 	snap.VDDInstalled, snap.VDDDetail = a.queryVDDCached(forceVDD)
+	if stdruntime.GOOS == "darwin" {
+		perms := QueryMacPermissions()
+		snap.MacPermissions = &perms
+	}
 	a.syncTraySummary(snap)
 	return snap, nil
 }
@@ -552,20 +655,51 @@ func (a *App) queryVDDCached(force bool) (bool, string) {
 	return installed, detail
 }
 
+func resolveServiceBootAutostart(installed bool, startType string, cfg tunnel.ServiceConfig) bool {
+	if !installed {
+		return false
+	}
+	if cfg.DisableBootAutostart {
+		return false
+	}
+	if strings.Contains(startType, "手动") || strings.Contains(startType, "禁用") {
+		return false
+	}
+	return true
+}
+
 func (a *App) syncTraySummary(snap DashboardSnapshot) {
 	if a.tray == nil {
 		return
 	}
+	online := snap.ServiceRunning || (snap.PipeConnected && snap.HostRunning)
+	var label, tip string
 	switch {
 	case snap.PipeConnected && snap.HostRunning:
-		a.tray.UpdateStatus(true, fmt.Sprintf("状态：运行中 · %s", snap.Config.Room), "LDQ远程：运行中 ("+snap.Config.Room+")")
+		label = fmt.Sprintf("状态：运行中 · %s", snap.Config.Room)
+		tip = "LDQ远程：运行中 (" + snap.Config.Room + ")"
 	case snap.ServiceRunning:
-		a.tray.UpdateStatus(true, fmt.Sprintf("状态：运行中 (%s)", snap.Config.Room), "LDQ远程：服务运行中")
+		label = fmt.Sprintf("状态：运行中 (%s)", snap.Config.Room)
+		tip = "LDQ远程：服务运行中"
 	case snap.ServiceInstalled:
-		a.tray.UpdateStatus(false, "状态：服务已停止", "LDQ远程：服务已停止")
+		label = "状态：服务已停止"
+		tip = "LDQ远程：服务已停止"
 	default:
-		a.tray.UpdateStatus(false, "状态：未安装后台服务", "LDQ远程：未安装服务")
+		label = "状态：未安装后台服务"
+		tip = "LDQ远程：未安装服务"
 	}
+	a.tray.UpdateState(TrayState{
+		Online:           online,
+		ServiceInstalled: snap.ServiceInstalled,
+		ServiceRunning:   snap.ServiceRunning,
+		HostRunning:      snap.HostRunning,
+		RemoteControlled: snap.RemoteControlled,
+		WindowVisible:    a.windowVisible.Load(),
+		DesktopAutostart: snap.AutostartEnabled,
+		ServiceAutostart: snap.ServiceAutostart,
+		StatusLabel:      label,
+		Tooltip:          tip,
+	})
 }
 
 func (a *App) callStatusPipe(ctx context.Context, logLines int) (tunnel.PipeResponse, error) {
@@ -1362,7 +1496,59 @@ func (a *App) SetAutostart(enabled bool) (bool, error) {
 	if err := SetAutostartEnabled(enabled); err != nil {
 		return false, err
 	}
-	return GetAutostartEnabled()
+	actual, err := GetAutostartEnabled()
+	go a.refreshTrayLightweight()
+	return actual, err
+}
+
+func (a *App) SetServiceAutostart(enabled bool) (DashboardSnapshot, error) {
+	svcInfo, err := tunnel.QueryServiceStatus()
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	if !svcInfo.Installed {
+		return DashboardSnapshot{}, errors.New("请先在「本机被控」保存配置并启动一次后台服务")
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	cfg := snap.Config
+	cfg.DisableBootAutostart = !enabled
+	preserveTok, preserveSrvTok := a.resolvePreserveEmptyFlags(cfg)
+	preserveRelays := a.resolvePreserveEmptyRelayAddrs(cfg)
+
+	if snap.PipeConnected {
+		resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+			Action:                   tunnel.PipeActionApplyConfig,
+			Config:                   &cfg,
+			PreserveEmptyToken:       preserveTok,
+			PreserveEmptyServerToken: preserveSrvTok,
+			PreserveEmptyRelayAddrs:  preserveRelays,
+		})
+		if pipeErr == nil {
+			if !resp.OK {
+				return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+			}
+			return a.collectSnapshot(false)
+		}
+	}
+
+	if IsProcessElevated() || stdruntime.GOOS == "darwin" {
+		if err := tunnel.SetInstalledServiceAutostart(enabled); err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return a.collectSnapshot(false)
+	}
+
+	svcExe := FindTunnelBinaryPath()
+	if svcExe == "" {
+		return DashboardSnapshot{}, errors.New("未找到 ldq-remote-service，请确保与控制台位于同目录")
+	}
+	if _, err := RunElevatedCommand(svcExe, []string{"service", "boot-autostart", fmt.Sprintf("-enabled=%v", enabled)}); err != nil {
+		return DashboardSnapshot{}, err
+	}
+	return a.collectSnapshot(false)
 }
 
 func (a *App) GenerateRandomToken() string {
@@ -1386,6 +1572,37 @@ func (a *App) OpenLogFolder() error {
 
 func (a *App) OpenWindowsDisplaySettings() error {
 	return openSystemDisplaySettings()
+}
+
+func (a *App) GetMacPermissionsStatus() MacPermissionsStatus {
+	return QueryMacPermissions()
+}
+
+func (a *App) RequestMacPermission(kind string) (MacPermissionsStatus, error) {
+	if stdruntime.GOOS != "darwin" {
+		return QueryMacPermissions(), nil
+	}
+	perms := QueryMacPermissions()
+	clean := strings.ToLower(strings.TrimSpace(kind))
+	switch clean {
+	case "screen", "screen_recording", "screenrecording":
+		if !perms.ScreenRecordingGranted {
+			if err := OpenMacPrivacySettingsPane("screen"); err != nil {
+				return QueryMacPermissions(), err
+			}
+		}
+	default:
+		if !perms.AccessibilityGranted {
+			if err := OpenMacPrivacySettingsPane("accessibility"); err != nil {
+				return QueryMacPermissions(), err
+			}
+		}
+	}
+	return QueryMacPermissions(), nil
+}
+
+func (a *App) OpenMacPrivacySettings(kind string) error {
+	return OpenMacPrivacySettingsPane(kind)
 }
 
 // BuildServiceInstallCLIArgs converts ServiceConfig into "service install <flags...>" CLI arguments.

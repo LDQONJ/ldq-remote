@@ -233,6 +233,8 @@ func SetAutostartEnabled(enabled bool) error {
 	return k.SetStringValue(autostartValueName, cmd)
 }
 
+func EnsureDesktopAutostartPlistSynced() {}
+
 func openWindowsSettingsURI(uri string) error {
 	target := strings.TrimSpace(uri)
 	if target == "" {

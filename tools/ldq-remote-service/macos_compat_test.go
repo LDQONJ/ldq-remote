@@ -256,3 +256,100 @@ func TestMacKeymapBijectionAndSwapCmdCtrl(t *testing.T) {
 		t.Fatalf("kVK_Control with swapCmdCtrl should map to LWin (0x5B, true), got (0x%02X, %v, %v)", code, ext, ok)
 	}
 }
+
+func TestLaunchdPlistOptionsAndParseFull(t *testing.T) {
+	exe := `/Applications/LDQ远程.app/Contents/MacOS/ldq-remote`
+	rawDesktop, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                  "com.ldq.remote.desktop",
+		ExePath:                exe,
+		Args:                   []string{"-minimized"},
+		RunAtLoad:              true,
+		KeepAlive:              false,
+		LimitLoadToSessionType: "Aqua",
+	})
+	if err != nil {
+		t.Fatalf("RenderLaunchAgentPlistWithOptions(desktop): %v", err)
+	}
+	metaDesktop, err := ParseLaunchAgentPlistFull(rawDesktop)
+	if err != nil {
+		t.Fatalf("ParseLaunchAgentPlistFull(desktop): %v\n%s", err, string(rawDesktop))
+	}
+	if !metaDesktop.HasRunAtLoad || !metaDesktop.RunAtLoad {
+		t.Fatalf("expected RunAtLoad=true, got %+v", metaDesktop)
+	}
+	if !metaDesktop.HasKeepAlive || metaDesktop.KeepAlive {
+		t.Fatalf("expected KeepAlive=false for desktop tray app, got %+v", metaDesktop)
+	}
+	if metaDesktop.LimitLoadToSessionType != "Aqua" {
+		t.Fatalf("expected LimitLoadToSessionType=Aqua, got %q", metaDesktop.LimitLoadToSessionType)
+	}
+	if want := []string{exe, "-minimized"}; !reflect.DeepEqual(metaDesktop.ProgramArgs, want) {
+		t.Fatalf("ProgramArgs = %#v, want %#v", metaDesktop.ProgramArgs, want)
+	}
+
+	rawManualSvc, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                  LaunchdAgentLabel,
+		ExePath:                `/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service`,
+		Args:                   []string{"service", "run"},
+		RunAtLoad:              false,
+		KeepAlive:              false,
+		LimitLoadToSessionType: "Aqua",
+	})
+	if err != nil {
+		t.Fatalf("RenderLaunchAgentPlistWithOptions(manual svc): %v", err)
+	}
+	metaSvc, err := ParseLaunchAgentPlistFull(rawManualSvc)
+	if err != nil {
+		t.Fatalf("ParseLaunchAgentPlistFull(manual svc): %v", err)
+	}
+	if !metaSvc.HasRunAtLoad || metaSvc.RunAtLoad || !metaSvc.HasKeepAlive || metaSvc.KeepAlive {
+		t.Fatalf("expected RunAtLoad=false KeepAlive=false, got %+v", metaSvc)
+	}
+}
+
+func TestParseLaunchdPrintDisabledAndJobPID(t *testing.T) {
+	disabledSample := `
+disabled services = {
+	"com.ldq.remote.desktop" => disabled
+	"com.ldq.remote.service" => enabled
+}
+`
+	if found, disabled := ParseLaunchdPrintDisabled(disabledSample, "com.ldq.remote.desktop"); !found || !disabled {
+		t.Fatalf("expected desktop agent found+disabled, got found=%v disabled=%v", found, disabled)
+	}
+	if found, disabled := ParseLaunchdPrintDisabled(disabledSample, "com.ldq.remote.service"); !found || disabled {
+		t.Fatalf("expected service agent found+enabled, got found=%v disabled=%v", found, disabled)
+	}
+	if found, disabled := ParseLaunchdPrintDisabled(disabledSample, "com.example.other"); found || disabled {
+		t.Fatalf("expected missing agent not found, got found=%v disabled=%v", found, disabled)
+	}
+
+	printSample := `
+gui/502/com.ldq.remote.service = {
+	state = running
+	pid = 55562
+}
+`
+	if got := ParseLaunchdJobPID(printSample); got != 55562 {
+		t.Fatalf("ParseLaunchdJobPID = %d, want 55562", got)
+	}
+}
+
+func TestServiceRuntimeConfigEqual(t *testing.T) {
+	base := ServiceConfig{
+		ServerAddr: "203.0.113.10:34880",
+		Room:       "mac-host",
+		Token:      "secret",
+	}
+	bootChanged := base
+	bootChanged.DisableBootAutostart = true
+	bootChanged.DelayedAutoStart = true
+	if !ServiceRuntimeConfigEqual(base, bootChanged) {
+		t.Fatalf("expected boot autostart/delay flags not to count as runtime config drift")
+	}
+	roomChanged := base
+	roomChanged.Room = "mac-host-2"
+	if ServiceRuntimeConfigEqual(base, roomChanged) {
+		t.Fatalf("expected different Room to return false")
+	}
+}

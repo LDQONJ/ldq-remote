@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -29,10 +30,11 @@ type ServiceInstallOptions struct {
 	UseUPnP             bool
 	StateDir            string
 	AllowClients        []string
-	StrictMTLS          bool
-	AutoPinClients      bool
-	DelayedAutoStart    bool
-	StartNow            bool
+	StrictMTLS           bool
+	AutoPinClients       bool
+	DelayedAutoStart     bool
+	DisableBootAutostart bool
+	StartNow             bool
 }
 
 type ServiceStatusInfo struct {
@@ -88,6 +90,23 @@ func ResolveInstalledServiceConfig(info ServiceStatusInfo) ServiceConfig {
 		}
 	}
 	return parsed
+}
+
+// ServiceRuntimeConfigEqual reports whether two ServiceConfig values share the same
+// host runtime/tunnel parameters, ignoring service boot autostart/delay settings.
+func ServiceRuntimeConfigEqual(a, b ServiceConfig) bool {
+	na := applyServiceConfigDefaults(a)
+	nb := applyServiceConfigDefaults(b)
+	na.DelayedAutoStart = false
+	nb.DelayedAutoStart = false
+	na.DisableBootAutostart = false
+	nb.DisableBootAutostart = false
+	ja, errA := json.Marshal(na)
+	jb, errB := json.Marshal(nb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return string(ja) == string(jb)
 }
 
 // ResolveServiceStateDir picks a persistent absolute state directory for SYSTEM service execution.

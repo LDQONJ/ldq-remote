@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1025,12 +1026,16 @@ func TestDPAPIProfileEncryptionAndPlaintextMigration(t *testing.T) {
 	if err := json.Unmarshal(migratedRaw, &diskItems); err != nil {
 		t.Fatalf("Unmarshal migrated disk json: %v", err)
 	}
+	expectedPrefix := "dpapi:v1:"
+	if stdruntime.GOOS != "windows" {
+		expectedPrefix = "aesgcm:v1:"
+	}
 	if len(diskItems) != 1 ||
-		!strings.HasPrefix(diskItems[0].Password, "dpapi:v1:") ||
-		!strings.HasPrefix(diskItems[0].UnlockPassword, "dpapi:v1:") ||
-		!strings.HasPrefix(diskItems[0].TunnelToken, "dpapi:v1:") ||
-		!strings.HasPrefix(diskItems[0].TunnelServerToken, "dpapi:v1:") {
-		t.Fatalf("expected dpapi:v1: prefixes on disk, got %+v", diskItems)
+		!strings.HasPrefix(diskItems[0].Password, expectedPrefix) ||
+		!strings.HasPrefix(diskItems[0].UnlockPassword, expectedPrefix) ||
+		!strings.HasPrefix(diskItems[0].TunnelToken, expectedPrefix) ||
+		!strings.HasPrefix(diskItems[0].TunnelServerToken, expectedPrefix) {
+		t.Fatalf("expected %s prefixes on disk, got %+v", expectedPrefix, diskItems)
 	}
 
 	// Subsequent load returns exact decrypted values.
@@ -1817,8 +1822,8 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 	if created.SessionProtocol != SessionProtocolDirectStream {
 		t.Fatalf("expected macOS host to default to DIRECT_STREAM, got %q", created.SessionProtocol)
 	}
-	if created.UseVirtualDisplay || created.PrivacyScreen || created.AutoUnlockWindows {
-		t.Fatalf("expected Windows-only toggles disabled for macOS host, got %+v", created)
+	if !created.UseVirtualDisplay || created.PrivacyScreen || created.AutoUnlockWindows {
+		t.Fatalf("expected UseVirtualDisplay=true and PrivacyScreen/AutoUnlockWindows=false for paired macOS host, got %+v", created)
 	}
 
 	// Verify normalizeRemoteProfile enforces DIRECT_STREAM when HostOS == darwin even if caller passed RDP.
@@ -1831,8 +1836,8 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 		AutoUnlockWindows: true,
 		TunnelRoom:        "mac-mini",
 	})
-	if forced.HostOS != "darwin" || forced.SessionProtocol != SessionProtocolDirectStream || forced.UseVirtualDisplay {
-		t.Fatalf("expected normalizeRemoteProfile to coerce darwin profile cleanly, got %+v", forced)
+	if forced.HostOS != "darwin" || forced.SessionProtocol != SessionProtocolDirectStream || !forced.UseVirtualDisplay || !forced.PrivacyScreen || forced.AutoUnlockWindows {
+		t.Fatalf("expected normalizeRemoteProfile to preserve darwin virtual/privacy display toggles while coercing protocol and AutoUnlockWindows, got %+v", forced)
 	}
 
 	// Verify ProbeRemoteHosts persists newly discovered HostOS back to saved profile JSON.

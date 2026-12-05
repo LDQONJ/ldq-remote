@@ -1,13 +1,6 @@
-//go:build !windows
+//go:build !windows && !(darwin && cgo)
 
 package main
-
-type TrayCallbacks struct {
-	OnOpen        func()
-	OnRestartHost func()
-	OnRestoreDisp func()
-	OnQuit        func()
-}
 
 type TrayController struct{}
 
@@ -17,4 +10,12 @@ func StartTray(_ TrayCallbacks) (*TrayController, error) {
 
 func (t *TrayController) UpdateStatus(_ bool, _, _ string) {}
 
+func (t *TrayController) UpdateState(_ TrayState) {}
+
 func (t *TrayController) Close() {}
+
+func platformHideToTray() {}
+
+func platformShowMainWindow() {}
+
+func platformInitWindowVisibility(_ bool) {}

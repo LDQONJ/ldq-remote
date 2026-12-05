@@ -34,8 +34,9 @@ type ClientConfig struct {
 	Token              string
 	ServerToken        string // Optional separate server HMAC token; defaults to Token when empty
 	Mode                   string // "p2p" (default) or "relay"
-	PreferredRoute         string // Optional route preference: "lan-v4" | "p2p-v6" | "p2p-v4" | "relay-v6" | "relay-v4" (or "kind|addr")
-	PreferredAddr          string // Optional exact remote endpoint ("ip:port" or "[ipv6]:port") when multiple servers share a route kind
+	PreferredRoute         string   // Optional route preference: "lan-v4" | "p2p-v6" | "p2p-v4" | "relay-v6" | "relay-v4" (or "kind|addr")
+	PreferredAddr          string   // Optional exact remote endpoint ("ip:port" or "[ipv6]:port") when multiple servers share a route kind
+	DirectHintAddrs        []string // Optional recently probed direct endpoints ("ip:port" or "[ipv6]:port") used to pre-open firewall pinholes before MsgJoin
 	AllowRelayFallback     bool
 	DisableAutoRelaySwitch bool // Disable runtime P2P -> Relay auto-failover during an active P2P session
 	AggressivePunch        bool // Enable STUN NAT classification, port prediction, and multi-socket birthday-paradox punch + auto-coordination
@@ -141,8 +142,10 @@ type routeMonitorState struct {
 }
 
 type pendingProbe struct {
-	routeKey string
-	sentAt   time.Time
+	routeKey   string
+	targetAddr *net.UDPAddr
+	isDirect   bool
+	sentAt     time.Time
 }
 
 type ClientSession struct {
@@ -520,6 +523,12 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		directPunched        = make(map[string]*net.UDPAddr)
 		probeInFlight        = make(map[int]pendingProbe)
 		probeResults         = make(map[string][]float64)
+		directSentCounts     = make(map[string]int)
+		altPongProbed        = make(map[string]bool)
+		earlyDirectPunched   = make(map[string]bool)
+		v6FirstProbeAt       time.Time
+		altProbeSeq          = 900000
+		localV6Prefixes      = collectLocalIPv6Prefixes()
 		peerInfoCh           = make(chan struct{}, 4)
 		punchReadyCh         = make(chan struct{}, 8)
 		localAddrs           = collectCombinedLocalDualStackAddrs(ds, lanDS)
@@ -569,6 +578,62 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	var activeSess *ClientSession
 	var sessMu sync.RWMutex
 
+	type preparedDirectPing struct {
+		dst  *net.UDPAddr
+		kind string
+		ping ControlPacket
+		rk   string
+	}
+	queueDirectPingLocked := func(dst *net.UDPAddr, kind string, now time.Time) (preparedDirectPing, bool) {
+		if dst == nil || kind == "" || isRelayRoute(kind) {
+			return preparedDirectPing{}, false
+		}
+		if tr, _, _ := selectTransportForTarget(ds, lanDS, dst, kind, wifiHint).forAddr(dst); tr == nil {
+			return preparedDirectPing{}, false
+		}
+		altProbeSeq++
+		seq := altProbeSeq
+		rk := routeKey(kind, dst.String())
+		ping := ControlPacket{
+			Type:       MsgPunchPing,
+			Room:       cfg.Room,
+			Role:       "client",
+			Mode:       ModeP2P,
+			ProbeRoute: kind,
+			CertFP:     identity.Fingerprint,
+			Seq:        seq,
+			SentNs:     now.UnixNano(),
+		}
+		SignControlPacket(&ping, "ldq-punch", cfg.Token)
+		probeInFlight[seq] = pendingProbe{
+			routeKey:   rk,
+			targetAddr: copyUDPAddr(dst),
+			isDirect:   true,
+			sentAt:     now,
+		}
+		return preparedDirectPing{
+			dst:  copyUDPAddr(dst),
+			kind: kind,
+			ping: ping,
+			rk:   rk,
+		}, true
+	}
+	sendPreparedDirectPing := func(p preparedDirectPing) bool {
+		if p.dst == nil {
+			return false
+		}
+		if wErr := selectTransportForTarget(ds, lanDS, p.dst, p.kind, wifiHint).writeControl(p.ping, p.dst); wErr == nil {
+			sigMu.Lock()
+			directSentCounts[p.rk]++
+			if !isRelayRoute(p.kind) && p.dst.IP != nil && p.dst.IP.To4() == nil && v6FirstProbeAt.IsZero() {
+				v6FirstProbeAt = time.Now()
+			}
+			sigMu.Unlock()
+			return true
+		}
+		return false
+	}
+
 	handleClientPacket := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
 		if !isControlPacket(raw) {
 			return
@@ -591,6 +656,11 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				return
 			}
 
+			sessMu.RLock()
+			dialPhaseActive := activeSess == nil
+			sessMu.RUnlock()
+			var earlyPings []preparedDirectPing
+			nowEarly := time.Now()
 			sigMu.Lock()
 			recordRelayCapability(relayDisabledSrvs, relayEnabledSrvs, udpRemote, pkt.RelayDisabled)
 			if pkt.Observed != "" {
@@ -644,7 +714,33 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				default:
 				}
 			}
+			if dialPhaseActive && cfg.Mode == ModeP2P && !isRelayRoute(strings.TrimSpace(cfg.PreferredRoute)) {
+				for _, c := range rawCandidates {
+					if isRelayRoute(c.Kind) {
+						continue
+					}
+					ek := c.Kind + "|" + c.Addr
+					if earlyDirectPunched[ek] || len(earlyDirectPunched) >= 32 {
+						continue
+					}
+					ua, uErr := net.ResolveUDPAddr("udp", c.Addr)
+					if uErr != nil {
+						continue
+					}
+					nu := normalizeUDPAddr(ua)
+					if nu == nil {
+						continue
+					}
+					earlyDirectPunched[ek] = true
+					if pp, ok := queueDirectPingLocked(nu, c.Kind, nowEarly); ok {
+						earlyPings = append(earlyPings, pp)
+					}
+				}
+			}
 			sigMu.Unlock()
+			for _, pp := range earlyPings {
+				sendPreparedDirectPing(pp)
+			}
 
 			// Notify active RouteMonitor & capability state if peer/server replied mid-session
 			sessMu.RLock()
@@ -839,10 +935,13 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				return
 			}
 
+			normRemote := normalizeUDPAddr(udpRemote)
+			var confirmPing *preparedDirectPing
+
 			sigMu.Lock()
 			knownSrv := isKnownServerLocked(udpRemote)
-			if !knownSrv {
-				directPunched[udpRemote.String()] = copyUDPAddr(udpRemote)
+			if !knownSrv && normRemote != nil {
+				directPunched[normRemote.String()] = copyUDPAddr(normRemote)
 				select {
 				case punchReadyCh <- struct{}{}:
 				default:
@@ -850,6 +949,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			}
 			if pkt.Type == MsgPunchPong {
 				if pend, ok := probeInFlight[pkt.Seq]; ok {
+					delete(probeInFlight, pkt.Seq)
 					rtt := float64(now.Sub(pend.sentAt).Microseconds()) / 1000.0
 					if pkt.SentNs > 0 {
 						nsRtt := float64(now.UnixNano()-pkt.SentNs) / 1e6
@@ -857,11 +957,28 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 							rtt = nsRtt
 						}
 					}
-					probeResults[pend.routeKey] = append(probeResults[pend.routeKey], rtt)
-					delete(probeInFlight, pkt.Seq)
+					if !pend.isDirect || pend.targetAddr == nil || normRemote == nil || sameUDPAddr(pend.targetAddr, normRemote) {
+						probeResults[pend.routeKey] = append(probeResults[pend.routeKey], rtt)
+					} else if !knownSrv {
+						// Responder replied from a different IP/port than probed (e.g. dual-IPv6 [::] source
+						// mismatch or NAT port remap). Do not credit the unconfirmed target tuple; send
+						// an immediate confirmation ping directly to the actual responder tuple instead.
+						respKind := classifyObservedDirectKind(normRemote, localV6Prefixes)
+						respKey := routeKey(respKind, normRemote.String())
+						if !altPongProbed[respKey] && len(altPongProbed) < 16 {
+							altPongProbed[respKey] = true
+							if pp, ok := queueDirectPingLocked(normRemote, respKind, now); ok {
+								confirmPing = &pp
+							}
+						}
+					}
 				}
 			}
 			sigMu.Unlock()
+
+			if confirmPing != nil {
+				sendPreparedDirectPing(*confirmPing)
+			}
 
 			if pkt.Type == MsgPunchPing && !knownSrv {
 				pong := ControlPacket{
@@ -893,6 +1010,10 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 	sendJoinTo := func(mode string, targets []*net.UDPAddr) {
+		curLocalAddrs := collectCombinedLocalDualStackAddrs(ds, lanDS)
+		if len(curLocalAddrs) == 0 {
+			curLocalAddrs = localAddrs
+		}
 		for _, sa := range targets {
 			if sa == nil {
 				continue
@@ -904,7 +1025,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				Mode:       mode,
 				CertFP:     identity.Fingerprint,
 				PeerFP:     NormalizeFingerprint(cfg.PeerFingerprint),
-				LocalAddrs: localAddrs,
+				LocalAddrs: curLocalAddrs,
 			}
 			sec, _ := secretForServer(sa)
 			signServerControlPacket(&pkt, sec)
@@ -1001,6 +1122,59 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		SignControlPacket(&pkt, "ldq-lan-discover", cfg.Token)
 		for _, target := range lanTargets {
 			_ = lanSendDS.writeControl(pkt, target)
+		}
+	}
+
+	// Pre-open stateful firewall IPv6/direct pinholes for known literal direct hints BEFORE MsgJoin,
+	// so host launchHostPunchBurst cannot beat client outbound traffic and poison the IPv6 4-tuple.
+	if cfg.Mode == ModeP2P && !isRelayRoute(strings.TrimSpace(cfg.PreferredRoute)) {
+		hintSpecs := make([]string, 0, len(cfg.DirectHintAddrs)+1)
+		hintSpecs = append(hintSpecs, cfg.DirectHintAddrs...)
+		if pref := strings.TrimSpace(cfg.PreferredAddr); pref != "" {
+			hintSpecs = append(hintSpecs, pref)
+		}
+		var hintPings []preparedDirectPing
+		hintNow := time.Now()
+		sigMu.Lock()
+		for _, spec := range hintSpecs {
+			clean := strings.TrimSpace(spec)
+			if clean == "" {
+				continue
+			}
+			hostStr, portStr, sErr := net.SplitHostPort(clean)
+			if sErr != nil || net.ParseIP(hostStr) == nil {
+				continue
+			}
+			ua, rErr := net.ResolveUDPAddr("udp", net.JoinHostPort(hostStr, portStr))
+			if rErr != nil {
+				continue
+			}
+			nu := normalizeUDPAddr(ua)
+			if nu == nil {
+				continue
+			}
+			kind := classifyObservedDirectKind(nu, localV6Prefixes)
+			if nu.IP.To4() != nil || isRelayRoute(kind) {
+				continue
+			}
+			ek := kind + "|" + nu.String()
+			if earlyDirectPunched[ek] {
+				continue
+			}
+			earlyDirectPunched[ek] = true
+			if pp, ok := queueDirectPingLocked(nu, kind, hintNow); ok {
+				hintPings = append(hintPings, pp)
+			}
+		}
+		sigMu.Unlock()
+		sentV6Hint := false
+		for _, pp := range hintPings {
+			if sendPreparedDirectPing(pp) && pp.dst != nil && pp.dst.IP.To4() == nil {
+				sentV6Hint = true
+			}
+		}
+		if sentV6Hint {
+			time.Sleep(15 * time.Millisecond)
 		}
 	}
 
@@ -1263,6 +1437,30 @@ havePeer:
 
 	// Send multi-candidate hole-punch & RTT quality probes concurrently.
 	seqCounter := 100
+	syncDirectPunchedToCandidates := func() {
+		if cfg.Mode != ModeP2P || isExplicitRelayReq {
+			return
+		}
+		sigMu.Lock()
+		rawSnap := append([]CandidateEndpoint(nil), rawCandidates...)
+		discovered := make([]*net.UDPAddr, 0, len(directPunched))
+		for _, dpAddr := range directPunched {
+			if dpAddr != nil {
+				discovered = append(discovered, copyUDPAddr(dpAddr))
+			}
+		}
+		sigMu.Unlock()
+		for _, c := range rawSnap {
+			if !isRelayRoute(c.Kind) {
+				if ua, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
+					addCand(c.Kind, ua)
+				}
+			}
+		}
+		for _, dpAddr := range discovered {
+			addCand(classifyObservedDirectKind(dpAddr, localV6Prefixes), dpAddr)
+		}
+	}
 	sendProbeFor := func(pr *probedRoute) {
 		if pr == nil || pr.addr == nil {
 			return
@@ -1287,10 +1485,22 @@ havePeer:
 		}
 		SignControlPacket(&ping, "ldq-punch", cfg.Token)
 		sigMu.Lock()
-		probeInFlight[seq] = pendingProbe{routeKey: routeKey, sentAt: now}
+		probeInFlight[seq] = pendingProbe{
+			routeKey:   routeKey,
+			targetAddr: copyUDPAddr(pr.addr),
+			isDirect:   !isRelayRoute(pr.cand.Kind),
+			sentAt:     now,
+		}
 		sigMu.Unlock()
-		if err := selectTransportForTarget(ds, lanDS, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr); err == nil {
+		wErr := selectTransportForTarget(ds, lanDS, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr)
+		if wErr == nil {
 			pr.sent++
+			sigMu.Lock()
+			directSentCounts[routeKey]++
+			if !isRelayRoute(pr.cand.Kind) && pr.addr != nil && pr.addr.IP.To4() == nil && v6FirstProbeAt.IsZero() {
+				v6FirstProbeAt = now
+			}
+			sigMu.Unlock()
 		}
 	}
 
@@ -1419,6 +1629,9 @@ havePeer:
 		aggressivePID = NewNonceHex()[:16]
 	}
 
+	var runForegroundAggressivePool func() *probedRoute
+	aggressivePoolAttempted := false
+
 	if len(candidates) > 0 {
 		relayCount := 0
 		for i := range candidates {
@@ -1477,11 +1690,101 @@ havePeer:
 			return false
 		}
 
+		isDirectV6Cand := func(pr probedRoute) bool {
+			return !isRelayRoute(pr.cand.Kind) && pr.addr != nil && pr.addr.IP != nil && pr.addr.IP.To4() == nil
+		}
+		hasRotatableP2PV6 := false
+		for i := range candidates {
+			if isDirectV6Cand(candidates[i]) && (!candidates[i].addr.IP.IsLoopback() || strings.TrimSpace(cfg.BindIP) == "::1") {
+				if candidates[i].cand.Kind == RouteP2PV6 || strings.TrimSpace(cfg.BindIP) == "::1" {
+					hasRotatableP2PV6 = true
+					break
+				}
+			}
+		}
+		hasDirectV6Pong := func() bool {
+			sigMu.Lock()
+			defer sigMu.Unlock()
+			for i := range candidates {
+				if isDirectV6Cand(candidates[i]) {
+					rk := routeKey(candidates[i].cand.Kind, candidates[i].addr.String())
+					if len(probeResults[rk]) > 0 {
+						return true
+					}
+				}
+			}
+			for _, dpAddr := range directPunched {
+				if dpAddr != nil && dpAddr.IP != nil && dpAddr.IP.To4() == nil {
+					rk := classifyObservedDirectKind(dpAddr, localV6Prefixes) + "|" + dpAddr.String()
+					if len(probeResults[rk]) > 0 {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		v6Rotated := false
+		var v6RotatedAt time.Time
+		v6PostRotateJoined := false
+		rotatePoisonedV6Socket := func() {
+			if v6Rotated || cfg.Mode != ModeP2P || !ds.hasV6() || !hasRotatableP2PV6 {
+				return
+			}
+			sigMu.Lock()
+			firstAt := v6FirstProbeAt
+			sigMu.Unlock()
+			if firstAt.IsZero() || time.Since(firstAt) < 220*time.Millisecond || hasDirectV6Pong() {
+				return
+			}
+			_, freshC6, _, _, fErr := listenDualStackWithBind(cfg.BindIP, false, true)
+			v6Rotated = true
+			if fErr != nil || freshC6 == nil {
+				return
+			}
+			ds.replaceV6Conn(ctx, freshC6, handleClientPacket)
+			v6RotatedAt = time.Now()
+			// Reset stale send counters from the poisoned socket so route loss metrics reflect the new socket.
+			sigMu.Lock()
+			for i := range candidates {
+				if isDirectV6Cand(candidates[i]) {
+					delete(directSentCounts, routeKey(candidates[i].cand.Kind, candidates[i].addr.String()))
+				}
+			}
+			sigMu.Unlock()
+			for i := range candidates {
+				if isDirectV6Cand(candidates[i]) {
+					candidates[i].sent = 0
+					sendProbeFor(&candidates[i])
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			for i := range candidates {
+				if isDirectV6Cand(candidates[i]) {
+					sendProbeFor(&candidates[i])
+				}
+			}
+			if extEnd := time.Now().Add(600 * time.Millisecond); extEnd.After(punchEnd) {
+				if dl, hasDL := dialPhaseCtx.Deadline(); !hasDL || extEnd.Before(dl) {
+					punchEnd = extEnd
+				} else {
+					punchEnd = dl
+				}
+			}
+		}
+
 		for time.Now().Before(punchEnd) {
+			syncDirectPunchedToCandidates()
 			for i := range candidates {
 				sendProbeFor(&candidates[i])
 			}
 			round++
+			if !v6Rotated && round >= 3 && (!gotFirstDirect || strings.TrimSpace(cfg.PreferredRoute) == RouteP2PV6) {
+				rotatePoisonedV6Socket()
+			} else if v6Rotated && !v6PostRotateJoined && !hasDirectV6Pong() && !gotFirstDirect && !v6RotatedAt.IsZero() && time.Since(v6RotatedAt) >= 150*time.Millisecond {
+				// Fresh v6 socket has already opened client pinhole; notify host once in case host also runs an SPI firewall.
+				v6PostRotateJoined = true
+				sendJoinAll(cfg.Mode, false)
+			}
 			if shouldEarlyExitHardSymPhase1() {
 				hardSymEarlyExit = true
 				break
@@ -1492,10 +1795,14 @@ havePeer:
 					break
 				}
 				waitMs = 30 * time.Millisecond
+			} else if v6Rotated && time.Since(v6RotatedAt) < 300*time.Millisecond {
+				waitMs = 45 * time.Millisecond
 			} else if cfg.AggressivePunch {
 				waitMs = 60 * time.Millisecond
+			} else if round < 3 {
+				waitMs = 75 * time.Millisecond
 			} else {
-				waitMs = 150 * time.Millisecond
+				waitMs = 130 * time.Millisecond
 			}
 			select {
 			case <-punchReadyCh:
@@ -1519,6 +1826,7 @@ havePeer:
 
 		// Finish remaining quality burst probes if a direct candidate answered on its very first round.
 		for !hardSymEarlyExit && round < probeRounds {
+			syncDirectPunchedToCandidates()
 			for i := range candidates {
 				sendProbeFor(&candidates[i])
 			}
@@ -1569,6 +1877,7 @@ havePeer:
 
 		// Foreground multi-socket aggressive hole punch if conventional direct punch failed
 		// (only skip when at least one direct candidate completed a 2-way Pong RTT check).
+		syncDirectPunchedToCandidates()
 		hasReachableDirectAfterPhase1 := false
 		sigMu.Lock()
 		for i := range candidates {
@@ -1586,7 +1895,7 @@ havePeer:
 				if dpAddr == nil {
 					continue
 				}
-				rk := classifyDirectCandidateKind(RouteP2PV4, dpAddr) + "|" + dpAddr.String()
+				rk := classifyObservedDirectKind(dpAddr, localV6Prefixes) + "|" + dpAddr.String()
 				if len(probeResults[rk]) > 0 {
 					hasReachableDirectAfterPhase1 = true
 					break
@@ -1594,8 +1903,11 @@ havePeer:
 			}
 		}
 		sigMu.Unlock()
-		shouldRunForegroundPool := cfg.AggressivePunch && cfg.Mode == ModeP2P && !hasReachableDirectAfterPhase1 && noUsableRelay
-		if shouldRunForegroundPool && ds.hasV4() {
+		runForegroundAggressivePool = func() *probedRoute {
+			if aggressivePoolAttempted || !cfg.AggressivePunch || cfg.Mode != ModeP2P || !noUsableRelay || !ds.hasV4() || dialPhaseCtx.Err() != nil {
+				return nil
+			}
+			aggressivePoolAttempted = true
 			sigMu.Lock()
 			needInitialNatProbe := len(natObsByTarget) < 2
 			sigMu.Unlock()
@@ -1616,8 +1928,7 @@ havePeer:
 						break waitDeferredNatLoop
 					case <-dialPhaseCtx.Done():
 						waitNat.Stop()
-						cleanupOnErr()
-						return nil, dialPhaseCtx.Err()
+						return nil
 					}
 				}
 				waitNat.Stop()
@@ -1651,86 +1962,101 @@ havePeer:
 				srvExtraSec,
 				cfg.STUNProbeAddrs,
 			)
-			if len(collectDirectV4TargetsFromProbed(candidates)) > 0 {
-				var srvProbe *net.UDPAddr
-				if len(sigSrv4) > 0 {
-					srvProbe = sigSrv4[0]
-				}
-				srvProbeSec := ""
-				if srvProbe != nil {
-					srvProbeSec = srvSecrets[normUDPAddrKey(srvProbe)]
-				}
-				poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, aggressiveOrchestratorConfig{
-					BindIP:             cfg.BindIP,
-					Room:               cfg.Room,
-					ClientFP:           identity.Fingerprint,
-					ExpectedHostFP:     expectedHostFP,
-					PunchPurpose:       "ldq-punch",
-					PunchSecret:        cfg.Token,
-					PunchID:            aggressivePID,
-					DirectV4Targets:    collectDirectV4TargetsFromProbed(candidates),
-					NoUsableRelay:      noUsableRelay,
-					AllowRelayDial:     allowRelayDial,
-					ClientNAT:          clientNAT,
-					SrvProbe:           srvProbe,
-					SrvProbeSecret:     srvProbeSec,
-					ObservedV4Fallback: strings.TrimSpace(observedByFam["v4"]),
-					STUNSpecs:          cfg.STUNProbeAddrs,
-					HasServerV4:        len(sigSrv4) > 0,
-					GetHostNAT: func() NATDetectionResult {
-						sigMu.Lock()
-						defer sigMu.Unlock()
-						return hostNAT
-					},
-					WaitHostNAT: func(waitCtx context.Context, maxWait time.Duration) NATDetectionResult {
-						waitHostNat := time.NewTimer(maxWait)
-						defer waitHostNat.Stop()
-						select {
-						case <-hostNatCh:
-						case <-waitHostNat.C:
-						case <-waitCtx.Done():
-						}
-						sigMu.Lock()
-						defer sigMu.Unlock()
-						return hostNAT
-					},
-					SendPunchCoord: sendPunchCoord,
-					LogPrefix:      "[client]",
-				})
-				coordResendCancel()
-				if poolWon != nil && poolWon.conn != nil && poolWon.remote != nil {
-					ds.replaceV4Conn(ctx, poolWon.conn, handleClientPacket)
-					addCand(RouteP2PV4, poolWon.remote)
-					rk := RouteP2PV4 + "|" + poolWon.remote.String()
+			if len(collectDirectV4TargetsFromProbed(candidates)) == 0 {
+				return nil
+			}
+			var srvProbe *net.UDPAddr
+			if len(sigSrv4) > 0 {
+				srvProbe = sigSrv4[0]
+			}
+			srvProbeSec := ""
+			if srvProbe != nil {
+				srvProbeSec = srvSecrets[normUDPAddrKey(srvProbe)]
+			}
+			poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, aggressiveOrchestratorConfig{
+				BindIP:             cfg.BindIP,
+				Room:               cfg.Room,
+				ClientFP:           identity.Fingerprint,
+				ExpectedHostFP:     expectedHostFP,
+				PunchPurpose:       "ldq-punch",
+				PunchSecret:        cfg.Token,
+				PunchID:            aggressivePID,
+				DirectV4Targets:    collectDirectV4TargetsFromProbed(candidates),
+				NoUsableRelay:      noUsableRelay,
+				AllowRelayDial:     allowRelayDial,
+				ClientNAT:          clientNAT,
+				SrvProbe:           srvProbe,
+				SrvProbeSecret:     srvProbeSec,
+				ObservedV4Fallback: strings.TrimSpace(observedByFam["v4"]),
+				STUNSpecs:          cfg.STUNProbeAddrs,
+				HasServerV4:        len(sigSrv4) > 0,
+				GetHostNAT: func() NATDetectionResult {
 					sigMu.Lock()
-					directPunched[poolWon.remote.String()] = copyUDPAddr(poolWon.remote)
-					probeResults[rk] = append(probeResults[rk], poolWon.rttMs)
-					sigMu.Unlock()
-					for i := range candidates {
-						if candidates[i].cand.Kind == RouteP2PV4 && candidates[i].addr.String() == poolWon.remote.String() {
-							candidates[i].sent++
-						}
+					defer sigMu.Unlock()
+					return hostNAT
+				},
+				WaitHostNAT: func(waitCtx context.Context, maxWait time.Duration) NATDetectionResult {
+					waitHostNat := time.NewTimer(maxWait)
+					defer waitHostNat.Stop()
+					select {
+					case <-hostNatCh:
+					case <-waitHostNat.C:
+					case <-waitCtx.Done():
 					}
-					log.Printf("[client] ✅ 强力多端口 P2P 打洞命中对端 %s (RTT=%.1fms)", poolWon.remote.String(), poolWon.rttMs)
+					sigMu.Lock()
+					defer sigMu.Unlock()
+					return hostNAT
+				},
+				SendPunchCoord: sendPunchCoord,
+				LogPrefix:      "[client]",
+			})
+			coordResendCancel()
+			if poolWon == nil || poolWon.conn == nil || poolWon.remote == nil {
+				return nil
+			}
+			ds.replaceV4Conn(ctx, poolWon.conn, handleClientPacket)
+			addCand(RouteP2PV4, poolWon.remote)
+			rk := RouteP2PV4 + "|" + poolWon.remote.String()
+			sigMu.Lock()
+			directPunched[poolWon.remote.String()] = copyUDPAddr(poolWon.remote)
+			probeResults[rk] = append(probeResults[rk], poolWon.rttMs)
+			sigMu.Unlock()
+			for i := range candidates {
+				if candidates[i].cand.Kind == RouteP2PV4 && candidates[i].addr.String() == poolWon.remote.String() {
+					candidates[i].sent++
 				}
 			}
+			log.Printf("[client] ✅ 强力多端口 P2P 打洞命中对端 %s (RTT=%.1fms)", poolWon.remote.String(), poolWon.rttMs)
+			return &probedRoute{
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: poolWon.remote.String()},
+				addr:      poolWon.remote,
+				sent:      1,
+				rttsMs:    []float64{poolWon.rttMs},
+				reachable: true,
+				medianRtt: poolWon.rttMs,
+			}
+		}
+
+		if !hasReachableDirectAfterPhase1 {
+			_ = runForegroundAggressivePool()
+		}
+		if dialPhaseCtx.Err() != nil {
+			cleanupOnErr()
+			return nil, dialPhaseCtx.Err()
 		}
 	}
 
 	// Ensure any authenticated direct source observed in directPunched (including NAT-remapped ports)
 	// is present in candidates before route scoring and dialOrder construction.
-	sigMu.Lock()
-	for _, dpAddr := range directPunched {
-		if dpAddr != nil {
-			addCand(classifyDirectCandidateKind(RouteP2PV4, dpAddr), dpAddr)
-		}
-	}
-	sigMu.Unlock()
+	syncDirectPunchedToCandidates()
 
 	// Score all probed routes.
 	sigMu.Lock()
 	for i := range candidates {
 		rk := candidates[i].cand.Kind + "|" + candidates[i].addr.String()
+		if cnt := directSentCounts[rk]; cnt > candidates[i].sent {
+			candidates[i].sent = cnt
+		}
 		rtts := probeResults[rk]
 		candidates[i].rttsMs = append([]float64(nil), rtts...)
 		candidates[i].reachable, candidates[i].medianRtt, candidates[i].jitterMs, candidates[i].lossPct, candidates[i].score =
@@ -1835,14 +2161,14 @@ havePeer:
 		}
 	}
 
-	for _, cand := range dialOrder {
+	dialCandidate := func(cand probedRoute) (bool, error) {
 		if isRelayRoute(cand.cand.Kind) {
 			sigMu.Lock()
 			relayDisabledNow := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs) ||
 				isAddrInBoolMap(cand.addr.String(), relayDisabledSrvs)
 			sigMu.Unlock()
 			if relayDisabledNow {
-				continue
+				return false, nil
 			}
 			sendJoinTo(ModeRelay, []*net.UDPAddr{cand.addr})
 			time.Sleep(60 * time.Millisecond)
@@ -1882,13 +2208,35 @@ havePeer:
 			}
 			log.Printf("[client] ✅ 选用线路 %s (%s) | RTT=%.1fms 抖动=%.1fms 丢包=%.1f%% 评分=%s",
 				cand.cand.Kind, cand.addr.String(), cand.medianRtt, cand.jitterMs, cand.lossPct, scoreStr)
-			break
+			return true, nil
 		}
 		if pinFP != "" && strings.Contains(dialErr.Error(), "指纹不匹配") {
 			cleanupOnErr()
-			return nil, dialErr
+			return false, dialErr
 		}
 		log.Printf("[client] 尝试线路 %s (%s) QUIC 握手失败: %v", cand.cand.Kind, cand.addr.String(), dialErr)
+		return false, nil
+	}
+
+	for _, cand := range dialOrder {
+		won, fatalErr := dialCandidate(cand)
+		if fatalErr != nil {
+			return nil, fatalErr
+		}
+		if won {
+			break
+		}
+	}
+
+	if qConn == nil && runForegroundAggressivePool != nil && !aggressivePoolAttempted && dialPhaseCtx.Err() == nil {
+		// Rescue when Phase 1 saw a misleading tiny UDP pong (e.g. MTU blackhole or stale NAT mapping)
+		// and skipped multi-socket hole punching, only for direct QUIC dial to time out.
+		if wonCand := runForegroundAggressivePool(); wonCand != nil {
+			_, fatalErr := dialCandidate(*wonCand)
+			if fatalErr != nil {
+				return nil, fatalErr
+			}
+		}
 	}
 
 	if qConn == nil {

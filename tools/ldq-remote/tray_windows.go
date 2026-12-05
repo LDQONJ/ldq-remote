@@ -111,13 +111,6 @@ type notifyIconDataW struct {
 	hBalloonIcon     windows.Handle
 }
 
-type TrayCallbacks struct {
-	OnOpen        func()
-	OnRestartHost func()
-	OnRestoreDisp func()
-	OnQuit        func()
-}
-
 type TrayController struct {
 	mu          sync.RWMutex
 	hwnd        windows.Handle
@@ -170,6 +163,19 @@ func (t *TrayController) UpdateStatus(online bool, statusLabel, tooltip string) 
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppTrayUpdate, 0, 0)
 	}
 }
+
+func (t *TrayController) UpdateState(st TrayState) {
+	if t == nil {
+		return
+	}
+	t.UpdateStatus(st.Online, st.StatusLabel, st.Tooltip)
+}
+
+func platformHideToTray() {}
+
+func platformShowMainWindow() {}
+
+func platformInitWindowVisibility(_ bool) {}
 
 func (t *TrayController) Close() {
 	t.mu.RLock()

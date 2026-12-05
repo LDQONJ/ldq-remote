@@ -5,9 +5,11 @@ on:
     branches:
       - main
       - master
+      - 'feat/macos-*'
     paths:
       - 'tools/ldq-remote-service/**'
       - 'tools/ldq-remote/**'
+      - 'tools/ldq-remote-streamer-macos/**'
       - 'tools/p2p-probe/**'
       - 'tools/ci/**'
       - '.github/workflows/macos-ci.yml'
@@ -15,6 +17,7 @@ on:
     paths:
       - 'tools/ldq-remote-service/**'
       - 'tools/ldq-remote/**'
+      - 'tools/ldq-remote-streamer-macos/**'
       - 'tools/p2p-probe/**'
       - 'tools/ci/**'
       - '.github/workflows/macos-ci.yml'
@@ -26,7 +29,7 @@ concurrency:
 
 jobs:
   macos-verify:
-    name: macOS 15 Go & Wails Verify
+    name: macOS 15 Go, Swift & Wails Verify
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -55,6 +58,21 @@ jobs:
           GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-remote-service-darwin-amd64" ./cmd/ldq-remote-service
           "$RUNNER_TEMP/ldq-remote-service-darwin-arm64" --help >/dev/null 2>&1 || true
 
+      - name: Verify macOS Swift streamer tests and builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/ldq-remote-streamer-macos
+          swift test
+          swift build -c release --arch arm64
+          ARM64_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
+          cp "$ARM64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64"
+          swift build -c release --arch x86_64
+          AMD64_BIN_DIR="$(swift build -c release --arch x86_64 --show-bin-path)"
+          cp "$AMD64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-amd64"
+          "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --help >/dev/null
+          "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --restore-displays
+
       - name: Verify p2p-probe tests and macOS build
         shell: bash
         run: |
@@ -69,12 +87,82 @@ jobs:
           set -euo pipefail
           cd tools/ldq-remote
           CGO_ENABLED=1 go test -count=1 ./...
-          CGO_ENABLED=1 go build -o "$RUNNER_TEMP/ldq-remote-darwin-arm64" .
-          CGO_ENABLED=1 GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-remote-darwin-amd64" .
+          CGO_ENABLED=1 go build -tags desktop,production -ldflags="-s -w" -o "$RUNNER_TEMP/ldq-remote-darwin-arm64" .
+          CGO_ENABLED=1 GOARCH=amd64 go build -tags desktop,production -ldflags="-s -w" -o "$RUNNER_TEMP/ldq-remote-darwin-amd64" .
 
       - name: Verify frontend syntax and manifest script tests
         shell: bash
         run: |
           set -euo pipefail
           node --check tools/ldq-remote/frontend/app.js
+          node tools/ldq-remote/frontend/markdown_test.mjs
           node --test tools/ci/build-manifest.test.mjs
+
+      - name: Package macOS app test bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/macos-artifacts"
+          mkdir -p "$OUT_DIR"
+          for ARCH in arm64 amd64; do
+            STAGE="$RUNNER_TEMP/stage-darwin-$ARCH"
+            APP_DIR="$STAGE/LDQ远程.app"
+            MACOS_DIR="$APP_DIR/Contents/MacOS"
+            RES_DIR="$APP_DIR/Contents/Resources"
+            mkdir -p "$MACOS_DIR" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj"
+            cp "$RUNNER_TEMP/ldq-remote-darwin-$ARCH" "$MACOS_DIR/ldq-remote"
+            cp "$RUNNER_TEMP/ldq-remote-service-darwin-$ARCH" "$MACOS_DIR/ldq-remote-service"
+            cp "$RUNNER_TEMP/ldq-remote-streamer-darwin-$ARCH" "$MACOS_DIR/ldq-remote-streamer"
+            cp tools/ldq-remote/assets/appicon.icns "$RES_DIR/appicon.icns"
+            chmod +x "$MACOS_DIR/ldq-remote" "$MACOS_DIR/ldq-remote-service" "$MACOS_DIR/ldq-remote-streamer"
+            cat > "$RES_DIR/zh_CN.lproj/InfoPlist.strings" << 'EOF'
+CFBundleName = "LDQ远程";
+CFBundleDisplayName = "LDQ远程";
+EOF
+            cp "$RES_DIR/zh_CN.lproj/InfoPlist.strings" "$RES_DIR/en.lproj/InfoPlist.strings"
+            cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>zh_CN</string>
+            <key>CFBundleDisplayName</key>
+            <string>LDQ远程</string>
+            <key>CFBundleExecutable</key>
+            <string>ldq-remote</string>
+            <key>CFBundleIconFile</key>
+            <string>appicon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.ldq.remote.desktop</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>LDQ远程</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.9-macos-preview</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>LDQ远程 需要屏幕录制权限以便远控端实时查看桌面画面并捕获系统音频。</string>
+          </dict>
+          </plist>
+          EOF
+            codesign --force --sign - -i com.ldq.remote.service "$MACOS_DIR/ldq-remote-service"
+            codesign --force --sign - -i com.ldq.remote.streamer "$MACOS_DIR/ldq-remote-streamer"
+            codesign --force --sign - "$APP_DIR"
+            tar -czf "$OUT_DIR/ldq-remote-darwin-$ARCH.tar.gz" -C "$STAGE" "LDQ远程.app"
+          done
+
+      - name: Upload macOS test bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: ldq-remote-macos-preview
+          path: ${{ runner.temp }}/macos-artifacts/*.tar.gz
+          retention-days: 14

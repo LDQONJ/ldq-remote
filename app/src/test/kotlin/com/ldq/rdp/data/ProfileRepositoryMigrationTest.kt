@@ -186,7 +186,7 @@ class ProfileRepositoryMigrationTest {
     assertTrue(next[0].isMacOsHost)
     assertEquals("Mac 主机", next[0].name)
     assertEquals(SessionProtocol.DIRECT_STREAM, next[0].sessionProtocol)
-    assertFalse(next[0].useVirtualDisplay)
+    assertTrue(next[0].useVirtualDisplay)
     assertFalse(next[0].privacyScreen)
     assertFalse(next[0].autoUnlockWindows)
 

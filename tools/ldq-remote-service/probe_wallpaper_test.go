@@ -524,3 +524,94 @@ func TestWindowsWallpaperMetadataHelpers(t *testing.T) {
 		t.Fatalf("EncodeSolidColorThumbnailJPEG failed: len=%d hash=%q err=%v", len(jpg), h, err)
 	}
 }
+
+func TestFetchRemoteWallpaperOverP2POnlyServer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srvNoRelay, err := StartServer(ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		Token:        "p2p-wp-secret",
+		DisableRelay: true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer(p2p-only): %v", err)
+	}
+	defer srvNoRelay.Close()
+	go func() { _ = srvNoRelay.Run(ctx) }()
+
+	dummyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer dummyLn.Close()
+	go func() {
+		for {
+			c, aErr := dummyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	wpRaw := buildTestWallpaperPNG(320, 180)
+	wpJpg, wpHash, err := EncodeWallpaperThumbnailJPEG(wpRaw)
+	if err != nil {
+		t.Fatalf("EncodeWallpaperThumbnailJPEG: %v", err)
+	}
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:     srvNoRelay.Addr().String(),
+		Room:           "p2p-wp-room",
+		HostName:       "P2P-WP-HOST",
+		Token:          "p2p-wp-secret",
+		TargetAddr:     dummyLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       t.TempDir(),
+		AutoPinClients: true,
+		LanPairPort:    -1,
+		WallpaperProvider: func() ([]byte, string, error) {
+			return wpJpg, wpHash, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+
+	// Wait until host finishes registering on signaling server.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srvNoRelay.mu.Lock()
+		rm := srvNoRelay.rooms["p2p-wp-room"]
+		ready := rm != nil && rm.host != nil && rm.host.v4 != nil
+		srvNoRelay.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	clientDir := t.TempDir()
+	snap, unchanged, err := FetchRemoteWallpaper(ctx, ClientConfig{
+		ServerAddr:         srvNoRelay.Addr().String(),
+		Room:               "p2p-wp-room",
+		Token:              "p2p-wp-secret",
+		Mode:               ModeP2P,
+		AllowRelayFallback: true,
+		AggressivePunch:    true,
+		PunchTimeout:       1100 * time.Millisecond,
+		BindIP:             "127.0.0.1",
+		IdentityDir:        clientDir,
+		PeerFingerprint:    hostSvc.Fingerprint(),
+		STUNProbeAddrs:     []string{},
+	}, "")
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(P2P-only): %v", err)
+	}
+	if unchanged || snap.Hash != wpHash || !bytes.Equal(snap.JPEG, wpJpg) {
+		t.Fatalf("unexpected P2P-only wallpaper fetch: unchanged=%v hash=%q len=%d", unchanged, snap.Hash, len(snap.JPEG))
+	}
+}

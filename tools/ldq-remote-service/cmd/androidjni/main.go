@@ -137,6 +137,7 @@ type jniFetchWallpaperRequest struct {
 	Mode            string `json:"mode,omitempty"`
 	IdentityDir     string `json:"identityDir"`
 	PeerFingerprint string `json:"peerFingerprint,omitempty"`
+	AggressivePunch *bool  `json:"aggressivePunch,omitempty"`
 	KnownHash       string `json:"knownHash,omitempty"`
 	TimeoutMs       int    `json:"timeoutMs,omitempty"`
 }
@@ -282,9 +283,11 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson(env *C.JNIEnv
 		}
 		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
 	}
+	aggPunch := mode == tunnel.ModeP2P && (req.AggressivePunch == nil || *req.AggressivePunch)
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 9 * time.Second
+	if timeout <= 0 || (aggPunch && timeout < 15*time.Second) {
+		// Allow multi-round aggressive hole punching + mTLS + wallpaper stream on P2P-only relays.
+		timeout = 15 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -297,6 +300,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson(env *C.JNIEnv
 		ServerToken:        req.ServerToken,
 		Mode:               mode,
 		AllowRelayFallback: true,
+		AggressivePunch:    aggPunch,
 		PunchTimeout:       1100 * time.Millisecond,
 		IdentityDir:        req.IdentityDir,
 		PeerFingerprint:    req.PeerFingerprint,

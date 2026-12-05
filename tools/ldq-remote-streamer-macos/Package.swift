@@ -1,0 +1,54 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "LdqRemoteStreamerMacOS",
+    platforms: [
+        .macOS(.v13),
+    ],
+    products: [
+        .library(
+            name: "LdqStreamerCore",
+            targets: ["LdqStreamerCore"]
+        ),
+        .executable(
+            name: "ldq-remote-streamer",
+            targets: ["ldq-remote-streamer"]
+        ),
+    ],
+    targets: [
+        .target(
+            name: "LdqStreamerCore"
+        ),
+        .target(
+            name: "CLdqMacVDD",
+            publicHeadersPath: "include",
+            cSettings: [
+                .unsafeFlags(["-fobjc-arc"]),
+            ],
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("AppKit"),
+            ]
+        ),
+        .executableTarget(
+            name: "ldq-remote-streamer",
+            dependencies: ["LdqStreamerCore", "CLdqMacVDD"],
+            linkerSettings: [
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AppKit"),
+            ]
+        ),
+        .testTarget(
+            name: "LdqStreamerCoreTests",
+            dependencies: ["LdqStreamerCore"]
+        ),
+    ]
+)

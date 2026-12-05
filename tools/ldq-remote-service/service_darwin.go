@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func launchdPlistPath() (string, error) {
@@ -26,12 +28,8 @@ func launchdPlistPath() (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", LaunchdAgentLabel+".plist"), nil
 }
 
-func launchdDomain() string {
-	return "gui/" + strconv.Itoa(os.Getuid())
-}
-
 func launchdServiceTarget() string {
-	return launchdDomain() + "/" + LaunchdAgentLabel
+	return launchdTargetForLabel(LaunchdAgentLabel)
 }
 
 func resolveDarwinServiceExecutable(explicit string) (string, error) {
@@ -66,21 +64,76 @@ func resolveDarwinServiceExecutable(explicit string) (string, error) {
 	return abs, nil
 }
 
-func runLaunchctl(args ...string) (string, error) {
-	cmd := exec.Command("/bin/launchctl", args...)
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+func isLaunchdAgentLoaded() (loaded bool, running bool) {
+	l, r, _ := LaunchdJobInfo(LaunchdAgentLabel)
+	return l, r
 }
 
-func isLaunchdAgentLoaded() (loaded bool, running bool) {
-	out, err := runLaunchctl("print", launchdServiceTarget())
+func resolveExistingOrPreferredDarwinServiceExe(plistPath, explicitExe string) (string, error) {
+	if clean := strings.TrimSpace(explicitExe); clean != "" {
+		return resolveDarwinServiceExecutable(clean)
+	}
+	if exe, err := resolveDarwinServiceExecutable(""); err == nil && exe != "" {
+		return exe, nil
+	}
+	if raw, err := os.ReadFile(plistPath); err == nil {
+		if _, progArgs, _, pErr := ParseLaunchAgentPlist(raw); pErr == nil && len(progArgs) > 0 {
+			return resolveDarwinServiceExecutable(progArgs[0])
+		}
+	}
+	return "", errors.New("无法定位 ldq-remote-service 可执行文件")
+}
+
+func writeDarwinServicePlist(exePath string, cfg ServiceConfig) (string, error) {
+	runArgs, err := BuildServiceRunArgs(cfg.ToInstallOptions(!cfg.DisableBootAutostart))
 	if err != nil {
-		return false, false
+		return "", err
 	}
-	if strings.Contains(out, "state = running") {
-		return true, true
+	plistPath, err := launchdPlistPath()
+	if err != nil {
+		return "", err
 	}
-	return true, false
+	if mkErr := os.MkdirAll(filepath.Dir(plistPath), 0o755); mkErr != nil {
+		return "", fmt.Errorf("创建 LaunchAgents 目录失败: %w", mkErr)
+	}
+	logPath := DefaultServiceLogPath()
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+	bootAuto := !cfg.DisableBootAutostart
+	plistBytes, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                  LaunchdAgentLabel,
+		ExePath:                exePath,
+		Args:                   runArgs,
+		LogPath:                logPath,
+		RunAtLoad:              bootAuto,
+		KeepAlive:              bootAuto,
+		LimitLoadToSessionType: "Aqua",
+	})
+	if err != nil {
+		return "", err
+	}
+	if wErr := os.WriteFile(plistPath, plistBytes, 0o644); wErr != nil {
+		return "", fmt.Errorf("写入 LaunchAgent 配置失败: %w", wErr)
+	}
+	if bootAuto {
+		_ = EnableLaunchdAgent(LaunchdAgentLabel)
+	}
+	return plistPath, nil
+}
+
+func syncDarwinServicePlist(cfg ServiceConfig, explicitExe string) error {
+	plistPath, err := launchdPlistPath()
+	if err != nil {
+		return err
+	}
+	if _, statErr := os.Stat(plistPath); errors.Is(statErr, os.ErrNotExist) {
+		return nil
+	}
+	exePath, err := resolveExistingOrPreferredDarwinServiceExe(plistPath, explicitExe)
+	if err != nil {
+		return err
+	}
+	_, err = writeDarwinServicePlist(exePath, cfg)
+	return err
 }
 
 func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
@@ -105,27 +158,9 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 		return ServiceStatusInfo{}, fmt.Errorf("保存服务配置失败: %w", sErr)
 	}
 
-	runArgs, err := BuildServiceRunArgs(norm.ToInstallOptions(true))
+	plistPath, err := writeDarwinServicePlist(exePath, norm)
 	if err != nil {
 		return ServiceStatusInfo{}, err
-	}
-
-	plistPath, err := launchdPlistPath()
-	if err != nil {
-		return ServiceStatusInfo{}, err
-	}
-	if mkErr := os.MkdirAll(filepath.Dir(plistPath), 0o755); mkErr != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("创建 LaunchAgents 目录失败: %w", mkErr)
-	}
-
-	logPath := DefaultServiceLogPath()
-	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
-	plistBytes, err := RenderLaunchAgentPlist(LaunchdAgentLabel, exePath, runArgs, logPath)
-	if err != nil {
-		return ServiceStatusInfo{}, err
-	}
-	if wErr := os.WriteFile(plistPath, plistBytes, 0o644); wErr != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("写入 LaunchAgent 配置失败: %w", wErr)
 	}
 
 	if opts.StartNow {
@@ -159,6 +194,7 @@ func StartInstalledService() (ServiceStatusInfo, error) {
 	if _, statErr := os.Stat(plistPath); statErr != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("未安装 macOS LaunchAgent 服务 (%s)", plistPath)
 	}
+	_ = EnableLaunchdAgent(LaunchdAgentLabel)
 	if loaded, _ := isLaunchdAgentLoaded(); !loaded {
 		if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
 			return ServiceStatusInfo{}, fmt.Errorf("启动 LaunchAgent 失败 (%s): %w", out, bErr)
@@ -166,6 +202,29 @@ func StartInstalledService() (ServiceStatusInfo, error) {
 	}
 	_, _ = runLaunchctl("kickstart", "-k", launchdServiceTarget())
 	return QueryServiceStatus()
+}
+
+func SetInstalledServiceAutostart(enabled bool) error {
+	info, err := QueryServiceStatus()
+	if err != nil {
+		return err
+	}
+	if !info.Installed {
+		return errors.New("请先保存并配置一次本机被控服务，再切换开机自启")
+	}
+	cfg := ResolveInstalledServiceConfig(info)
+	if cfg.ServerAddr == "" {
+		return errors.New("服务配置不完整，请先在控制台应用一次配置")
+	}
+	cfg.DisableBootAutostart = !enabled
+	norm, err := cfg.Normalized()
+	if err != nil {
+		return err
+	}
+	if err := SaveServiceConfigAtomic(ServiceConfigPath(norm.StateDir), norm); err != nil {
+		return fmt.Errorf("保存服务配置失败: %w", err)
+	}
+	return syncDarwinServicePlist(norm, "")
 }
 
 func StopInstalledService() error {
@@ -204,11 +263,26 @@ func QueryServiceStatus() (ServiceStatusInfo, error) {
 	}
 	info.Installed = true
 	info.StartType = "登录自启 (LaunchAgent)"
-	if _, progArgs, parsedLog, pErr := ParseLaunchAgentPlist(raw); pErr == nil {
-		info.BinaryPath = FormatServiceCommandLine(progArgs)
-		if parsedLog != "" {
-			info.LogPath = parsedLog
+	var delayedBoot bool
+	if stateDir, sErr := ResolveServiceStateDir(""); sErr == nil {
+		if diskCfg, dErr := LoadServiceConfig(ServiceConfigPath(stateDir)); dErr == nil {
+			delayedBoot = diskCfg.DelayedAutoStart
 		}
+	}
+	if meta, pErr := ParseLaunchAgentPlistFull(raw); pErr == nil {
+		info.BinaryPath = FormatServiceCommandLine(meta.ProgramArgs)
+		if meta.LogPath != "" {
+			info.LogPath = meta.LogPath
+		}
+		if IsLaunchdJobDisabled(LaunchdAgentLabel) {
+			info.StartType = "已禁用 (LaunchAgent)"
+		} else if meta.HasRunAtLoad && !meta.RunAtLoad {
+			info.StartType = "手动启动 (LaunchAgent)"
+		} else if delayedBoot {
+			info.StartType = "延迟登录自启 (LaunchAgent)"
+		}
+	} else if IsLaunchdJobDisabled(LaunchdAgentLabel) {
+		info.StartType = "已禁用 (LaunchAgent)"
 	}
 	if _, running := isLaunchdAgentLoaded(); running {
 		info.State = "运行中"
@@ -327,9 +401,24 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		h.cfg = norm
 		h.configPath = cfgPath
 		h.mu.Unlock()
-		h.triggerReload()
+		if sErr := syncDarwinServicePlist(norm, ""); sErr != nil {
+			log.Printf("[service] ⚠️ 同步 macOS LaunchAgent 配置失败: %v", sErr)
+		}
+		if !ServiceRuntimeConfigEqual(norm, curCfg) {
+			h.triggerReload()
+		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionLaunchDesktopTray:
+		var args []string
+		if !req.ShowWindow {
+			args = []string{"-minimized"}
+		}
+		if lErr := LaunchDesktopDetached(args); lErr != nil {
+			return PipeResponse{OK: false, Error: lErr.Error()}
+		}
+		return PipeResponse{OK: true}
 
 	case PipeActionRestartHost:
 		h.triggerReload()
@@ -481,6 +570,8 @@ func RunService(hostArgs []string) error {
 		log.Printf("[service] ⚠️ 状态只读通道启动失败: %v", stErr)
 	}
 
+	waitDarwinBootNetworkIfDelayed(ctx, norm, handler.reloadCh)
+
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -577,6 +668,118 @@ func SignalEventHandle(_ uint64) error {
 
 func CleanupStaleUserStreamer() {}
 
-func LaunchDesktopDetached(_ []string) error {
-	return errors.New("detached desktop launch is only supported on Windows")
+func LaunchDesktopDetached(args []string) error {
+	selfExe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if abs, aErr := filepath.Abs(selfExe); aErr == nil {
+		selfExe = abs
+	}
+	dir := filepath.Dir(selfExe)
+	guiExe := ""
+	for _, cand := range []string{
+		filepath.Join(dir, "ldq-remote"),
+		filepath.Join(dir, "ldq-remote-darwin-arm64"),
+		filepath.Join(dir, "ldq-remote-darwin-amd64"),
+	} {
+		if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
+			guiExe = cand
+			break
+		}
+	}
+	if guiExe == "" {
+		return fmt.Errorf("未找到桌面控制台二进制 (%s/ldq-remote)", dir)
+	}
+	cmd := exec.Command(guiExe, args...)
+	cmd.Dir = dir
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动 macOS 桌面控制台失败: %w", err)
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+func macSystemUptime() (time.Duration, bool) {
+	tv, err := unix.SysctlTimeval("kern.boottime")
+	if err != nil || tv == nil || tv.Sec <= 0 {
+		return 0, false
+	}
+	bootAt := time.Unix(int64(tv.Sec), int64(tv.Usec)*1000)
+	up := time.Since(bootAt)
+	if up < 0 {
+		return 0, false
+	}
+	return up, true
+}
+
+func hasReadyDarwinPhysicalIP() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualInterfaceName(ifc.Name) {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet == nil || ipNet.IP == nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if ip.To4() != nil || (ip.IsGlobalUnicast() && !ip.IsPrivate()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func waitDarwinBootNetworkIfDelayed(ctx context.Context, cfg ServiceConfig, reloadCh <-chan struct{}) {
+	if !cfg.DelayedAutoStart {
+		return
+	}
+	uptime, ok := macSystemUptime()
+	if !ok || uptime >= 45*time.Second {
+		return
+	}
+	if hasReadyDarwinPhysicalIP() {
+		return
+	}
+	log.Printf("[service] ⏳ 系统刚开机 (uptime=%s) 且已启用延迟启动，等待物理网卡就绪后再上线...", uptime.Round(time.Second))
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-reloadCh:
+			return
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+			if hasReadyDarwinPhysicalIP() {
+				return
+			}
+		}
+	}
 }

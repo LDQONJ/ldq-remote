@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"unicode/utf16"
 )
 
 // BuildRDPFileContent generates standard Microsoft RDP (.rdp) settings matching the profile.
@@ -85,4 +86,17 @@ func BuildRDPFileContent(profile RemoteHostProfile, targetHost string, targetPor
 	}
 
 	return strings.Join(lines, "\r\n") + "\r\n"
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	runes := []rune(s)
+	u16 := utf16.Encode(runes)
+	out := make([]byte, 2+len(u16)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
+	for i, v := range u16 {
+		out[2+i*2] = byte(v)
+		out[2+i*2+1] = byte(v >> 8)
+	}
+	return out
 }

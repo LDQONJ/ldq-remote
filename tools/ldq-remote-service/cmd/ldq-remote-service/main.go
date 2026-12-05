@@ -310,6 +310,8 @@ func runServiceCmd(args []string) {
 		runServiceNotifyUpdating(args[1:])
 	case "ctl":
 		runServiceCtlFile(args[1:])
+	case "boot-autostart":
+		runServiceBootAutostart(args[1:])
 	default:
 		printServiceUsage()
 		os.Exit(2)
@@ -477,6 +479,15 @@ func runServiceCtlFile(args []string) {
 	}
 }
 
+func runServiceBootAutostart(args []string) {
+	fs := flag.NewFlagSet("service boot-autostart", flag.ExitOnError)
+	enabled := fs.Bool("enabled", true, "是否开机自启后台服务")
+	_ = fs.Parse(args)
+	if err := tunnel.SetInstalledServiceAutostart(*enabled); err != nil {
+		log.Fatalf("设置服务开机自启失败: %v", err)
+	}
+}
+
 func runServiceInstall(args []string) {
 	fs := flag.NewFlagSet("service install", flag.ExitOnError)
 	hf := registerHostFlags(fs)
@@ -599,7 +610,7 @@ func runDesktopLaunch(args []string) {
 			break
 		}
 	}
-	if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed && strings.Contains(info.State, "Running") {
+	if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed && (strings.Contains(info.State, "Running") || strings.Contains(info.State, "运行中")) {
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)

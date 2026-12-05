@@ -29,10 +29,21 @@ func (h *HostService) currentWallpaperSnapshot() WallpaperSnapshot {
 		h.wallpaperMu.Unlock()
 		return snap
 	}
+	h.wallpaperMu.Unlock()
+
+	h.wallpaperFetchMu.Lock()
+	defer h.wallpaperFetchMu.Unlock()
+
+	now = time.Now()
+	h.wallpaperMu.Lock()
+	if !h.wallpaperCheckedAt.IsZero() && now.Sub(h.wallpaperCheckedAt) < wallpaperCacheTTL {
+		snap := h.wallpaperSnap
+		h.wallpaperMu.Unlock()
+		return snap
+	}
 	prevSrc := h.wallpaperSrc
 	prevSnap := h.wallpaperSnap
 	provider := h.cfg.WallpaperProvider
-	h.wallpaperCheckedAt = now
 	h.wallpaperMu.Unlock()
 
 	if provider != nil {
@@ -53,10 +64,14 @@ func (h *HostService) currentWallpaperSnapshot() WallpaperSnapshot {
 			if len(nextSnap.JPEG) > 0 {
 				h.wallpaperMu.Lock()
 				h.wallpaperSnap = nextSnap
+				h.wallpaperCheckedAt = time.Now()
 				h.wallpaperMu.Unlock()
 				return nextSnap
 			}
 		}
+		h.wallpaperMu.Lock()
+		h.wallpaperCheckedAt = time.Now()
+		h.wallpaperMu.Unlock()
 		return prevSnap
 	}
 
@@ -66,12 +81,16 @@ func (h *HostService) currentWallpaperSnapshot() WallpaperSnapshot {
 		changed := snap.Hash != h.wallpaperSnap.Hash || nextSrc.path != h.wallpaperSrc.path
 		h.wallpaperSrc = nextSrc
 		h.wallpaperSnap = snap
+		h.wallpaperCheckedAt = time.Now()
 		h.wallpaperMu.Unlock()
 		if changed {
 			log.Printf("[host] 🖼️ 桌面壁纸缩略图已更新: source=%s hash=%s (%dB)", nextSrc.path, snap.Hash, len(snap.JPEG))
 		}
 		return snap
 	}
+	h.wallpaperMu.Lock()
+	h.wallpaperCheckedAt = time.Now()
+	h.wallpaperMu.Unlock()
 	return prevSnap
 }
 

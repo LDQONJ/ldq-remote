@@ -380,8 +380,6 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
 	if p.HostOS == "darwin" {
 		p.SessionProtocol = SessionProtocolDirectStream
-		p.UseVirtualDisplay = false
-		p.PrivacyScreen = false
 		p.AutoUnlockWindows = false
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
@@ -1273,6 +1271,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		fileHub = tunnel.NewFileHub()
 		tCtx, tunnelCancel = context.WithCancel(context.Background())
 		dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
+		dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
 		dialCfg.ForwardHub = fwdHub
 		dialCfg.FileHub = fileHub
 		dialCfg.DeferFileHubAttach = true
@@ -1607,6 +1606,24 @@ func defaultStartTunnelClient(ctx context.Context, cfg tunnel.ClientConfig) (*tu
 	return tunnel.StartClient(ctx, cfg)
 }
 
+func (a *App) cachedDirectHintsForProfile(profileID string) []string {
+	cleanID := strings.TrimSpace(profileID)
+	if a == nil || cleanID == "" {
+		return nil
+	}
+	a.hostStateMu.Lock()
+	st, ok := a.hostStatuses[cleanID]
+	a.hostStateMu.Unlock()
+	if !ok || !st.Online {
+		return nil
+	}
+	addr := strings.TrimSpace(st.DirectAddr)
+	if addr == "" {
+		return nil
+	}
+	return []string{addr}
+}
+
 func buildClientTunnelConfig(profile RemoteHostProfile, stateDir, prefRoute, prefAddr, listenAddr string) tunnel.ClientConfig {
 	return buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, "127.0.0.1:0")
 }
@@ -1783,6 +1800,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	}
 
 	dialCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr)
+	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
 	applyDialTimeouts(&dialCfg)
 	if active.fwdHub != nil {
 		dialCfg.ForwardHub = active.fwdHub
@@ -1798,6 +1816,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		// Retry on ephemeral ports if old socket lingered briefly.
 		nextCancel()
 		ephemCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, "127.0.0.1:0", "127.0.0.1:0")
+		ephemCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
 		applyDialTimeouts(&ephemCfg)
 		if active.fwdHub != nil {
 			ephemCfg.ForwardHub = active.fwdHub

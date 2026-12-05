@@ -8,6 +8,3 @@ func detectSystemAppsUseLightTheme() bool {
 
 func applyOwnMainWindowDWMTheme(_ bool) {
 }
-
-func (a *App) syncActiveViewerTheme(_ string, _ bool) {
-}

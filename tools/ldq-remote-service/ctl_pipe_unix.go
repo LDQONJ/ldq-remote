@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,14 +54,23 @@ func resolveUnixControlSocketPath(pipeName string) string {
 		if safe == "" {
 			safe = "ctl"
 		}
-		sockName = safe + ".sock"
+		if len(safe) > 20 {
+			sum := sha256.Sum256([]byte(trimmed))
+			sockName = "p-" + hex.EncodeToString(sum[:8]) + ".sock"
+		} else {
+			sockName = safe + ".sock"
+		}
 	}
 
 	cand := filepath.Join(DefaultStateDir(), "run", sockName)
 	if len(cand) <= unixSocketMaxPathLen {
 		return cand
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("ldq-remote-%d", os.Getuid()), sockName)
+	tmpCand := filepath.Join(os.TempDir(), fmt.Sprintf("ldq-%d", os.Getuid()), sockName)
+	if len(tmpCand) <= unixSocketMaxPathLen {
+		return tmpCand
+	}
+	return filepath.Join("/tmp", fmt.Sprintf("ldq-%d", os.Getuid()), sockName)
 }
 
 func StartControlPipeServer(ctx context.Context, pipeName string, handler ControlPipeHandler) (func(), error) {

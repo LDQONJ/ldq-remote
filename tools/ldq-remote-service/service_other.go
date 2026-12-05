@@ -48,3 +48,7 @@ func CleanupStaleUserStreamer() {}
 func LaunchDesktopDetached(_ []string) error {
 	return fmt.Errorf("detached desktop launch is only supported on Windows")
 }
+
+func SetInstalledServiceAutostart(_ bool) error {
+	return fmt.Errorf("当前平台不支持修改服务开机自启")
+}

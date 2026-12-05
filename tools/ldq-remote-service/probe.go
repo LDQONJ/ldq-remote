@@ -44,6 +44,7 @@ type HostProbeResult struct {
 	ServerAddrs       []string               `json:"serverAddrs,omitempty"`
 	RelayServers      []RelayServerEntry     `json:"relayServers,omitempty"`
 	RelayDisabled     bool                   `json:"relayDisabled,omitempty"`
+	DirectAddr        string                 `json:"directAddr,omitempty"`
 	Error             string                 `json:"error,omitempty"`
 }
 
@@ -308,6 +309,8 @@ func probeTunnelTargets(
 		bestLanMs         int64
 		bestLanUnicastMs  int64
 		bestWanP2PMs      int64
+		bestLanAddr       string
+		bestWanP2PAddr    string
 		hostLastSeenMs    int64
 		hostName          string
 		wallpaperHash     string
@@ -320,8 +323,9 @@ func probeTunnelTargets(
 		settled           bool
 	}
 	type p2pPingMeta struct {
-		qm    *queryMeta
-		isLan bool
+		qm         *queryMeta
+		targetAddr *net.UDPAddr
+		isLan      bool
 	}
 
 	metas := make(map[int]*queryMeta, len(indices))
@@ -518,6 +522,12 @@ func probeTunnelTargets(
 		if online {
 			r.LatencyMs = bestLat
 			r.ProbeRoute = probeRoute
+			switch probeRoute {
+			case "lan":
+				r.DirectAddr = qm.bestLanAddr
+			case "p2p":
+				r.DirectAddr = qm.bestWanP2PAddr
+			}
 			r.HostLastSeenMs = qm.hostLastSeenMs
 			r.HostName = qm.hostName
 			r.WallpaperHash = qm.wallpaperHash
@@ -596,7 +606,7 @@ func probeTunnelTargets(
 				shouldUseAndroidWifiTransport(ua, c.Kind, lanDS, wifiHint)
 			p2pSeqGen++
 			pSeq := p2pSeqGen
-			p2pMetas[pSeq] = p2pPingMeta{qm: qm, isLan: isLanCand}
+			p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(ua), isLan: isLanCand}
 			task := directPingTask{
 				addr:  ua,
 				kind:  c.Kind,
@@ -683,6 +693,9 @@ func probeTunnelTargets(
 			}
 			if qm.bestLanMs == 0 || lanMs < qm.bestLanMs {
 				qm.bestLanMs = lanMs
+				if qm.bestLanAddr == "" {
+					qm.bestLanAddr = udpRemote.String()
+				}
 			}
 			if pkt.HostName != "" {
 				qm.hostName = pkt.HostName
@@ -730,7 +743,10 @@ func probeTunnelTargets(
 		}
 
 		if pkt.Type == MsgPunchPong {
-			nowNs := time.Now().UnixNano()
+			now := time.Now()
+			nowNs := now.UnixNano()
+			normRemote := normalizeUDPAddr(udpRemote)
+			var followUpTasks []directPingTask
 			stateMu.Lock()
 			pmeta, ok := p2pMetas[pkt.Seq]
 			qm := pmeta.qm
@@ -740,6 +756,42 @@ func probeTunnelTargets(
 			}
 			if !VerifyControlHMAC(&pkt, "ldq-punch", qm.token) {
 				stateMu.Unlock()
+				return
+			}
+			delete(p2pMetas, pkt.Seq)
+			if pmeta.targetAddr != nil && normRemote != nil && !sameUDPAddr(pmeta.targetAddr, normRemote) {
+				// Responder IP/port differs from queried target (e.g. dual-IPv6 [::] source mismatch
+				// or NAT port shift). Do not report unverified direct latency on a non-matching tuple;
+				// instead send one follow-up direct ping to the actual responder tuple.
+				if !qm.p2pPinged[normRemote.String()] && len(qm.p2pPinged) < 16 {
+					followKind := classifyObservedDirectKind(normRemote, localV6Prefixes)
+					if tr, _, _ := selectTransportForTarget(ds, lanDS, normRemote, followKind, wifiHint).forAddr(normRemote); tr != nil {
+						qm.p2pPinged[normRemote.String()] = true
+						isLanAlt := isLanRoute(followKind) ||
+							isLocalLANOrPrivateIPv4(normRemote.IP) ||
+							isSameLANIPWithPrefixes(normRemote.IP, localV6Prefixes) ||
+							shouldUseAndroidWifiTransport(normRemote, followKind, lanDS, wifiHint)
+						p2pSeqGen++
+						followSeq := p2pSeqGen
+						p2pMetas[followSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(normRemote), isLan: isLanAlt}
+						followTask := directPingTask{
+							addr:  copyUDPAddr(normRemote),
+							kind:  followKind,
+							isLan: isLanAlt,
+							seq:   followSeq,
+							room:  qm.room,
+							token: qm.token,
+							cliFP: qm.cliFP,
+						}
+						followUpTasks = append(followUpTasks, followTask)
+						qm.retryP2PTasks = append(qm.retryP2PTasks, followTask)
+						if minDeadline := now.Add(260 * time.Millisecond); qm.gatherDeadline.IsZero() || qm.gatherDeadline.Before(minDeadline) {
+							qm.gatherDeadline = minDeadline
+						}
+					}
+				}
+				stateMu.Unlock()
+				sendDirectPings(followUpTasks)
 				return
 			}
 			if pkt.SentNs > 0 {
@@ -752,12 +804,14 @@ func probeTunnelTargets(
 					if pmeta.isLan {
 						if qm.bestLanUnicastMs == 0 || p2pMs < qm.bestLanUnicastMs {
 							qm.bestLanUnicastMs = p2pMs
+							qm.bestLanAddr = normRemote.String()
 						}
 						if qm.bestLanMs == 0 || p2pMs < qm.bestLanMs {
 							qm.bestLanMs = p2pMs
 						}
 					} else if qm.bestWanP2PMs == 0 || p2pMs < qm.bestWanP2PMs {
 						qm.bestWanP2PMs = p2pMs
+						qm.bestWanP2PAddr = normRemote.String()
 					}
 				}
 			}
@@ -1039,7 +1093,7 @@ func probeTunnelTargets(
 			for _, tpl := range qm.retryP2PTasks {
 				p2pSeqGen++
 				pSeq := p2pSeqGen
-				p2pMetas[pSeq] = p2pPingMeta{qm: qm, isLan: tpl.isLan}
+				p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(tpl.addr), isLan: tpl.isLan}
 				tpl.seq = pSeq
 				due = append(due, tpl)
 			}
@@ -1177,7 +1231,7 @@ func FetchRemoteWallpaper(parentCtx context.Context, cfg ClientConfig, knownHash
 	ctx := parentCtx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(parentCtx, 9*time.Second)
+		ctx, cancel = context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
 	}
 	if cfg.PunchTimeout <= 0 {

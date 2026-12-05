@@ -26,6 +26,8 @@ type RemoteHostLiveStatus struct {
 	Probed            bool                          `json:"probed"`
 	Checking          bool                          `json:"checking"`
 	LatencyMs         int64                         `json:"latencyMs,omitempty"`
+	ProbeRoute        string                        `json:"probeRoute,omitempty"`
+	DirectAddr        string                        `json:"directAddr,omitempty"`
 	HostLastSeenMs    int64                         `json:"hostLastSeenMs,omitempty"`
 	WallpaperHash     string                        `json:"wallpaperHash,omitempty"`
 	HostOS            string                        `json:"hostOs,omitempty"`
@@ -544,6 +546,8 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			Probed:            true,
 			Checking:          false,
 			LatencyMs:         r.LatencyMs,
+			ProbeRoute:        r.ProbeRoute,
+			DirectAddr:        r.DirectAddr,
 			HostLastSeenMs:    r.HostLastSeenMs,
 			WallpaperHash:     r.WallpaperHash,
 			HostOS:            tunnel.NormalizeHostOS(r.HostOS),
@@ -628,7 +632,7 @@ func (a *App) syncWallpapersAsync(stateDir string, list []wallpaperSyncTask) {
 			wallpaperFetchSem <- struct{}{}
 			defer func() { <-wallpaperFetchSem }()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			cfg := buildClientTunnelConfig(p, stateDir, "", "", "127.0.0.1:0")
 			cfg.PunchTimeout = 1100 * time.Millisecond

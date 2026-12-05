@@ -58,15 +58,3 @@ func applyMainWindowDWMTheme(hwnd windows.Handle, isLight bool) {
 	_, _, _ = procDwmSetWindowAttr.Call(uintptr(hwnd), dwmAttrTextColor, uintptr(unsafe.Pointer(&textCol)), 4)
 	_, _, _ = procDwmSetWindowAttr.Call(uintptr(hwnd), dwmAttrBorderColor, uintptr(unsafe.Pointer(&borderCol)), 4)
 }
-
-func (a *App) syncActiveViewerTheme(mode string, isLight bool) {
-	a.clientMu.Lock()
-	var br *viewerSessionBridge
-	if a.activeClient != nil && !a.activeClient.closed {
-		br = a.activeClient.viewerBridge
-	}
-	a.clientMu.Unlock()
-	if br != nil {
-		br.SendTheme(mode, isLight)
-	}
-}

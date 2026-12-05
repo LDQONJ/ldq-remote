@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package tunnel
 
@@ -39,5 +39,5 @@ func QueryParsecVDDStatus() (bool, string) {
 }
 
 func RestorePhysicalDisplaysViaStreamer() error {
-	return fmt.Errorf("显示器恢复仅支持 Windows")
+	return nil
 }

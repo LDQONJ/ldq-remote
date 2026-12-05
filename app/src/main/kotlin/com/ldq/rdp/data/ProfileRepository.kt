@@ -167,8 +167,6 @@ class ProfileRepository(
           val effectiveProtocol = if (isMacOs) SessionProtocol.DIRECT_STREAM else sessionProtocol
           if (isMacOs && (
               sessionProtocol != SessionProtocol.DIRECT_STREAM ||
-                obj.optBoolean("useVirtualDisplay", false) ||
-                obj.optBoolean("privacyScreen", false) ||
                 obj.optBoolean("autoUnlockWindows", false)
               )
           ) {
@@ -257,8 +255,8 @@ class ProfileRepository(
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
               blockHostInput = obj.optBoolean("blockHostInput", false),
-              useVirtualDisplay = !isMacOs && obj.optBoolean("useVirtualDisplay", true),
-              privacyScreen = !isMacOs && obj.optBoolean("privacyScreen", true),
+              useVirtualDisplay = obj.optBoolean("useVirtualDisplay", true),
+              privacyScreen = obj.optBoolean("privacyScreen", !isMacOs),
               autoUnlockWindows = !isMacOs && obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
               touchInputMode = touchInputMode,
@@ -974,8 +972,8 @@ class ProfileRepository(
           relayServers = if (pairedEntries.isNotEmpty()) pairedEntries else prev.relayServers,
           peerCertFingerprint = hostFp,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
-          useVirtualDisplay = if (isMacOs) false else prev.useVirtualDisplay,
-          privacyScreen = if (isMacOs) false else prev.privacyScreen,
+          useVirtualDisplay = prev.useVirtualDisplay,
+          privacyScreen = prev.privacyScreen,
           autoUnlockWindows = if (isMacOs) false else prev.autoUnlockWindows,
         )
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
@@ -999,7 +997,7 @@ class ProfileRepository(
         relayServers = pairedEntries,
         peerCertFingerprint = hostFp,
         wallpaperHash = paired.wallpaperHash,
-        useVirtualDisplay = !isCreatedMacOs,
+        useVirtualDisplay = true,
         privacyScreen = !isCreatedMacOs,
         autoUnlockWindows = false,
       )

@@ -72,6 +72,9 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 
 	binCmd := buildEscapedCommandLine(exePath, runArgs)
 	startType := uint32(mgr.StartAutomatic)
+	if opts.DisableBootAutostart {
+		startType = mgr.StartManual
+	}
 	svcCfg := mgr.Config{
 		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
 		StartType:        startType,
@@ -80,7 +83,7 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 		DisplayName:      ServiceDisplayName,
 		Description:      ServiceDescription,
 		ServiceStartName: "LocalSystem",
-		DelayedAutoStart: opts.DelayedAutoStart,
+		DelayedAutoStart: !opts.DisableBootAutostart && opts.DelayedAutoStart,
 	}
 
 	// Clean up legacy LdqTunnelService before registering LdqRemoteService so they do not conflict.
@@ -238,6 +241,43 @@ func RestartInstalledService() (ServiceStatusInfo, error) {
 		return ServiceStatusInfo{}, err
 	}
 	return StartInstalledService()
+}
+
+func updateWindowsServiceBootConfig(autostart, delayed bool) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return wrapAdminPrivilegeError("连接 Windows 服务管理器失败", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		return wrapServiceOpenError(err)
+	}
+	defer s.Close()
+
+	cfg, err := s.Config()
+	if err != nil {
+		return err
+	}
+	if autostart {
+		cfg.StartType = mgr.StartAutomatic
+		cfg.DelayedAutoStart = delayed
+	} else {
+		cfg.StartType = mgr.StartManual
+		cfg.DelayedAutoStart = false
+	}
+	return s.UpdateConfig(cfg)
+}
+
+func SetInstalledServiceAutostart(enabled bool) error {
+	info, _ := QueryServiceStatus()
+	cfg := ResolveInstalledServiceConfig(info)
+	if cfg.StateDir != "" {
+		cfg.DisableBootAutostart = !enabled
+		_ = SaveServiceConfigAtomic(ServiceConfigPath(cfg.StateDir), cfg)
+	}
+	return updateWindowsServiceBootConfig(enabled, cfg.DelayedAutoStart)
 }
 
 func QueryServiceStatus() (ServiceStatusInfo, error) {
@@ -533,9 +573,16 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		h.mu.Unlock()
 
-		log.Printf("[service] 🔄 收到桌面控制台配置热更新 (room=%s server=%s strictMTLS=%v)，准备重启 host 子进程...",
-			norm.Room, norm.ServerAddr, norm.StrictMTLS)
-		h.triggerReload()
+		log.Printf("[service] 🔄 收到桌面控制台配置热更新 (room=%s server=%s strictMTLS=%v bootAuto=%v delayed=%v)",
+			norm.Room, norm.ServerAddr, norm.StrictMTLS, !norm.DisableBootAutostart, norm.DelayedAutoStart)
+		if norm.DisableBootAutostart != curCfg.DisableBootAutostart || norm.DelayedAutoStart != curCfg.DelayedAutoStart {
+			if sErr := updateWindowsServiceBootConfig(!norm.DisableBootAutostart, norm.DelayedAutoStart); sErr != nil {
+				log.Printf("[service] ⚠️ 更新服务启动类型失败: %v", sErr)
+			}
+		}
+		if !ServiceRuntimeConfigEqual(norm, curCfg) {
+			h.triggerReload()
+		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 

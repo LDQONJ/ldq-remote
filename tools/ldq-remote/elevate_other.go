@@ -123,6 +123,46 @@ func desktopAutostartPlistPath() (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", darwinDesktopAutostartLabel+".plist"), nil
 }
 
+func resolveDesktopExecutablePath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && strings.TrimSpace(resolved) != "" {
+		exe = resolved
+	}
+	if abs, aErr := filepath.Abs(exe); aErr == nil && strings.TrimSpace(abs) != "" {
+		exe = abs
+	}
+	return exe, nil
+}
+
+func renderDesktopAutostartPlistBytes(exePath string) ([]byte, error) {
+	return tunnel.RenderLaunchAgentPlistWithOptions(tunnel.LaunchAgentOptions{
+		Label:                  darwinDesktopAutostartLabel,
+		ExePath:                exePath,
+		Args:                   []string{"-minimized"},
+		RunAtLoad:              true,
+		KeepAlive:              false,
+		LimitLoadToSessionType: "Aqua",
+	})
+}
+
+func writeFileAtomic0644(path string, data []byte) error {
+	if mkErr := os.MkdirAll(filepath.Dir(path), 0o755); mkErr != nil {
+		return mkErr
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, data, 0o644)
+	}
+	return nil
+}
+
 func GetAutostartEnabled() (bool, error) {
 	if runtime.GOOS != "darwin" {
 		return false, nil
@@ -131,8 +171,13 @@ func GetAutostartEnabled() (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	_, statErr := os.Stat(plistPath)
-	return statErr == nil, nil
+	if _, statErr := os.Stat(plistPath); statErr != nil {
+		return false, nil
+	}
+	if tunnel.IsLaunchdJobDisabled(darwinDesktopAutostartLabel) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func SetAutostartEnabled(enabled bool) error {
@@ -144,26 +189,62 @@ func SetAutostartEnabled(enabled bool) error {
 		return err
 	}
 	if !enabled {
+		_ = tunnel.BootoutLaunchdAgentIfNotSelf(darwinDesktopAutostartLabel, os.Getpid())
 		if rmErr := os.Remove(plistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return rmErr
 		}
 		return nil
 	}
-	exe, err := os.Executable()
+	exe, err := resolveDesktopExecutablePath()
 	if err != nil {
 		return err
 	}
-	if abs, aErr := filepath.Abs(exe); aErr == nil {
-		exe = abs
-	}
-	if mkErr := os.MkdirAll(filepath.Dir(plistPath), 0o755); mkErr != nil {
-		return mkErr
-	}
-	data, err := tunnel.RenderLaunchAgentPlist(darwinDesktopAutostartLabel, exe, []string{"-minimized"}, "")
+	data, err := renderDesktopAutostartPlistBytes(exe)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(plistPath, data, 0o644)
+	if wErr := writeFileAtomic0644(plistPath, data); wErr != nil {
+		return wErr
+	}
+	_ = tunnel.EnableLaunchdAgent(darwinDesktopAutostartLabel)
+	_ = tunnel.BootoutLaunchdAgentIfNotSelf(darwinDesktopAutostartLabel, os.Getpid())
+	return nil
+}
+
+// EnsureDesktopAutostartPlistSynced repairs legacy KeepAlive=true or moved-bundle desktop plists cleanly.
+func EnsureDesktopAutostartPlistSynced() {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	plistPath, err := desktopAutostartPlistPath()
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(plistPath)
+	if err != nil {
+		return
+	}
+	if tunnel.IsLaunchdJobDisabled(darwinDesktopAutostartLabel) {
+		return
+	}
+	exe, err := resolveDesktopExecutablePath()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return
+	}
+	meta, pErr := tunnel.ParseLaunchAgentPlistFull(raw)
+	needsUpdate := pErr != nil ||
+		!meta.HasKeepAlive || meta.KeepAlive ||
+		!meta.HasRunAtLoad || !meta.RunAtLoad ||
+		meta.LimitLoadToSessionType != "Aqua" ||
+		len(meta.ProgramArgs) == 0 ||
+		meta.ProgramArgs[0] != exe ||
+		!hasMinimizedArg(meta.ProgramArgs[1:])
+	if !needsUpdate {
+		return
+	}
+	if data, rErr := renderDesktopAutostartPlistBytes(exe); rErr == nil {
+		_ = writeFileAtomic0644(plistPath, data)
+	}
 }
 
 func openDirectoryInFileManager(dir string) error {

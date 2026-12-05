@@ -343,6 +343,29 @@ func classifyDirectCandidateKind(rawKind string, addr *net.UDPAddr) string {
 	return classifyDirectCandidateKindWithPrefixes(rawKind, addr, collectLocalIPv6Prefixes())
 }
 
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	na := normalizeUDPAddr(a)
+	nb := normalizeUDPAddr(b)
+	if na == nil || nb == nil {
+		return false
+	}
+	return na.Port == nb.Port && na.IP.Equal(nb.IP)
+}
+
+func classifyObservedDirectKind(addr *net.UDPAddr, localV6Prefixes [][8]byte) string {
+	norm := normalizeUDPAddr(addr)
+	if norm == nil {
+		return RouteP2PV4
+	}
+	fallback := RouteP2PV4
+	if addrFamily(norm) == "v6" {
+		fallback = RouteP2PV6
+	} else if isLocalLANOrPrivateIPv4(norm.IP) {
+		fallback = RouteLanV4
+	}
+	return classifyDirectCandidateKindWithPrefixes(fallback, norm, localV6Prefixes)
+}
+
 func formatHostPort(host string, port int) string {
 	trimmed := strings.TrimSpace(host)
 	trimmed = strings.TrimPrefix(trimmed, "[")
@@ -1148,6 +1171,45 @@ func selectTransportForTarget(
 	return primary
 }
 
+func (d *dualStackTransport) localAddrs() []string {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	b4, b6 := d.boundV4, d.boundV6
+	p4, p6 := 0, 0
+	if d.conn4 != nil {
+		if ua, ok := d.conn4.LocalAddr().(*net.UDPAddr); ok {
+			p4 = ua.Port
+		}
+	}
+	if d.conn6 != nil {
+		if ua, ok := d.conn6.LocalAddr().(*net.UDPAddr); ok {
+			p6 = ua.Port
+		}
+	}
+	d.mu.RUnlock()
+
+	var out []string
+	if p4 > 0 {
+		if ip4 := net.ParseIP(b4); ip4 != nil && ip4.To4() != nil && !ip4.IsUnspecified() && !ip4.IsLoopback() {
+			out = append(out, net.JoinHostPort(ip4.To4().String(), strconv.Itoa(p4)))
+		} else {
+			out = append(out, collectLocalIPv4s(p4)...)
+		}
+	}
+	if p6 > 0 {
+		// When bound to a specific non-loopback GUA (e.g. primary physical NIC or Windows BindIP),
+		// do not advertise unrelated/temporary SLAAC addresses that the bound socket cannot receive on.
+		if ip6 := net.ParseIP(b6); ip6 != nil && ip6.To4() == nil && !ip6.IsUnspecified() && !ip6.IsLoopback() {
+			out = append(out, formatHostPort(ip6.String(), p6))
+		} else {
+			out = append(out, collectLocalGlobalIPv6s(p6)...)
+		}
+	}
+	return out
+}
+
 func collectCombinedLocalDualStackAddrs(primary, companion *dualStackTransport) []string {
 	seen := make(map[string]struct{}, 8)
 	var out []string
@@ -1155,7 +1217,7 @@ func collectCombinedLocalDualStackAddrs(primary, companion *dualStackTransport) 
 		if d == nil {
 			return
 		}
-		for _, a := range collectLocalDualStackAddrs(d.port4(), d.port6()) {
+		for _, a := range d.localAddrs() {
 			if _, ok := seen[a]; ok {
 				continue
 			}
@@ -1479,19 +1541,20 @@ func (d *dualStackTransport) listenAndServeQUIC(
 	}, nil
 }
 
-func (d *dualStackTransport) replaceV4Conn(
+func (d *dualStackTransport) replaceFamilyConn(
 	ctx context.Context,
+	fam string,
 	newConn *net.UDPConn,
 	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
 ) {
-	if d == nil || newConn == nil {
+	if d == nil || newConn == nil || (fam != "v4" && fam != "v6") {
 		return
 	}
 	newMux := newMediaMuxPacketConn(newConn)
 	newTr := &quic.Transport{Conn: newMux}
-	newBoundV4 := ""
+	newBound := ""
 	if ua, ok := newConn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsUnspecified() && !ua.IP.IsLoopback() {
-		newBoundV4 = normalizeIPString(ua.IP)
+		newBound = normalizeIPString(ua.IP)
 	}
 	d.mu.Lock()
 	if d.closed {
@@ -1500,15 +1563,26 @@ func (d *dualStackTransport) replaceV4Conn(
 		_ = newMux.Close()
 		return
 	}
-	oldTr, oldMux, oldConn := d.tr4, d.mux4, d.conn4
-	d.conn4 = newConn
-	d.mux4 = newMux
-	d.tr4 = newTr
-	d.boundV4 = newBoundV4
+	var oldTr *quic.Transport
+	var oldMux *mediaMuxPacketConn
+	var oldConn *net.UDPConn
+	if fam == "v6" {
+		oldTr, oldMux, oldConn = d.tr6, d.mux6, d.conn6
+		d.conn6 = newConn
+		d.mux6 = newMux
+		d.tr6 = newTr
+		d.boundV6 = newBound
+	} else {
+		oldTr, oldMux, oldConn = d.tr4, d.mux4, d.conn4
+		d.conn4 = newConn
+		d.mux4 = newMux
+		d.tr4 = newTr
+		d.boundV4 = newBound
+	}
 	d.mu.Unlock()
 
 	if ctx != nil && onPacket != nil {
-		startControlLoopSlot(ctx, newTr, newMux, "v4", onPacket)
+		startControlLoopSlot(ctx, newTr, newMux, fam, onPacket)
 	}
 	if oldTr != nil {
 		_ = oldTr.Close()
@@ -1518,6 +1592,22 @@ func (d *dualStackTransport) replaceV4Conn(
 	} else if oldConn != nil {
 		_ = oldConn.Close()
 	}
+}
+
+func (d *dualStackTransport) replaceV4Conn(
+	ctx context.Context,
+	newConn *net.UDPConn,
+	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
+) {
+	d.replaceFamilyConn(ctx, "v4", newConn, onPacket)
+}
+
+func (d *dualStackTransport) replaceV6Conn(
+	ctx context.Context,
+	newConn *net.UDPConn,
+	onPacket func(raw []byte, remote *net.UDPAddr, fam string),
+) {
+	d.replaceFamilyConn(ctx, "v6", newConn, onPacket)
 }
 
 func (d *dualStackTransport) close() {

@@ -3010,7 +3010,11 @@ private fun RemoteSessionScreen(
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                           MinimalSwitchRow(
                             title = "虚拟屏模式",
-                            subtitle = "创建虚拟屏以 1:1 匹配本机分辨率",
+                            subtitle = if (profile.isMacOsHost) {
+                              "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
+                            } else {
+                              "创建虚拟屏以 1:1 匹配本机分辨率"
+                            },
                             checked = pendingVirtualDisplay,
                             onCheckedChange = { pendingVirtualDisplay = it },
                           )
@@ -3182,7 +3186,11 @@ private fun RemoteSessionScreen(
                       if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
                         MinimalSwitchRow(
                           title = "隐私屏模式",
-                          subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
+                          subtitle = if (profile.isMacOsHost) {
+                            "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
+                          } else {
+                            "连接时熄灭电脑物理显示器，断开自动恢复"
+                          },
                           checked = pendingPrivacyScreen && pendingVirtualDisplay,
                           enabled = pendingVirtualDisplay,
                           onCheckedChange = { pendingPrivacyScreen = it },
@@ -3190,7 +3198,11 @@ private fun RemoteSessionScreen(
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         MinimalSwitchRow(
                           title = "断开连接后自动锁屏",
-                          subtitle = "退出远控后恢复屏幕并锁定 Windows",
+                          subtitle = if (profile.isMacOsHost) {
+                            "退出远控后恢复屏幕并锁定 Mac"
+                          } else {
+                            "退出远控后恢复屏幕并锁定 Windows"
+                          },
                           checked = profile.lockOnDisconnect,
                           onCheckedChange = { enabled ->
                             pendingLockOnDisconnect = enabled

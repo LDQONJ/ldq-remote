@@ -227,23 +227,80 @@ function renderStatusOverview(snap) {
   document.getElementById("copyHostFpBtn").disabled = !snap.hostFingerprint;
 
   const isDarwinHost = normalizeHostOSClient(snap.hostOs) === "darwin";
+  const hideBtn = document.getElementById("hideToTrayBtn");
+  if (hideBtn) {
+    hideBtn.textContent = isDarwinHost ? "隐藏到菜单栏" : "隐藏到托盘";
+    hideBtn.title = isDarwinHost ? "隐藏窗口并在顶部菜单栏常驻" : "隐藏到系统托盘";
+  }
   const vddBadge = document.getElementById("metricVddBadge");
   if (vddBadge) {
-    vddBadge.classList.toggle("hidden", isDarwinHost);
+    vddBadge.classList.remove("hidden");
     vddBadge.textContent = snap.vddInstalled ? "虚拟屏就绪" : "未安装虚拟屏";
-    vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}${isDarwinHost ? " hidden" : ""}`;
-    vddBadge.title = snap.vddInstalled
-      ? (snap.vddDetail || "虚拟显示器驱动已就绪")
-      : "点击自动安装虚拟显示器驱动";
+    vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}`;
+    if (isDarwinHost) {
+      vddBadge.title = snap.vddDetail || "macOS 原生虚拟显示 (CGVirtualDisplay) 已就绪，无需额外驱动";
+    } else {
+      vddBadge.title = snap.vddInstalled
+        ? (snap.vddDetail || "虚拟显示器驱动已就绪")
+        : "点击自动安装虚拟显示器驱动";
+    }
   }
   document.getElementById("hostVddDivider")?.classList.toggle("hidden", isDarwinHost);
   document.getElementById("hostVddRow")?.classList.toggle("hidden", isDarwinHost);
+
+  const macPerms = snap.macPermissions || null;
+  const macBadge = document.getElementById("metricMacPermBadge");
+  if (macBadge) {
+    macBadge.classList.toggle("hidden", !isDarwinHost);
+    if (isDarwinHost && macPerms) {
+      const screenOk = Boolean(macPerms.screenRecordingGranted);
+      const axOk = Boolean(macPerms.accessibilityGranted);
+      if (screenOk && axOk) {
+        macBadge.textContent = "控制权限就绪";
+        macBadge.className = "tag tag-success";
+        macBadge.title = "屏幕录制与辅助功能(键鼠控制)权限均已授予";
+      } else {
+        macBadge.textContent = !axOk && !screenOk
+          ? "需授录屏与辅助功能"
+          : !axOk
+            ? "待授辅助功能(键鼠)"
+            : "待授屏幕录制";
+        macBadge.className = "tag tag-warn tag-clickable";
+        macBadge.title = "点击请求授权并打开 系统设置 -> 隐私与安全性";
+      }
+    }
+  }
+  document.getElementById("hostMacPermDivider")?.classList.toggle("hidden", !isDarwinHost);
+  document.getElementById("hostMacPermRow")?.classList.toggle("hidden", !isDarwinHost);
+  const macDetailEl = document.getElementById("macPermSettingsDetail");
+  if (macDetailEl && isDarwinHost && macPerms) {
+    const sText = macPerms.screenRecordingGranted ? "已授权" : "未授权";
+    const aText = macPerms.accessibilityGranted ? "已授权" : "未授权（不授权无法响应键鼠点击）";
+    macDetailEl.textContent = `屏幕录制：${sText} · 辅助功能：${aText}`;
+  }
 
   document.getElementById("vddSettingsDetail").textContent = snap.vddInstalled
     ? `已就绪：${snap.vddDetail}`
     : "未安装（串流自适应分辨率与隐私屏需此驱动）";
 
   document.getElementById("autostartToggle").checked = Boolean(snap.autostartEnabled);
+  const autoSub = document.getElementById("autostartSubLabel");
+  if (autoSub) {
+    autoSub.textContent = isDarwinHost
+      ? "登录系统后自动在顶部菜单栏托盘运行（不弹出主窗口）"
+      : "开机登录后自动在后台托盘运行（不弹出主窗口）";
+  }
+  const svcAutoToggle = document.getElementById("serviceAutostartToggle");
+  const svcAutoSub = document.getElementById("serviceAutostartSubLabel");
+  if (svcAutoToggle) {
+    svcAutoToggle.disabled = !snap.serviceInstalled;
+    svcAutoToggle.checked = Boolean(snap.serviceAutostart);
+  }
+  if (svcAutoSub) {
+    svcAutoSub.textContent = !snap.serviceInstalled
+      ? "尚未安装后台服务，保存并应用下方配置后即可开启"
+      : "开启后系统登录时自动在后台启动被控端服务（即使未打开控制台）";
+  }
   document.getElementById("logPathLabel").textContent = snap.logPath || "";
 
   const logBox = document.getElementById("logOutput");
@@ -1737,9 +1794,40 @@ function wireEvents() {
   }
 
   document.getElementById("metricVddBadge").onclick = async () => {
+    if (normalizeHostOSClient(currentSnapshot?.hostOs) === "darwin") return;
     if (currentSnapshot?.vddInstalled) return;
     await installVirtualDisplayDriver(document.getElementById("installVddBtn"));
   };
+
+  async function requestDarwinPermission(kind) {
+    try {
+      const perms = await appApi().RequestMacPermission(kind);
+      if (currentSnapshot) {
+        currentSnapshot.macPermissions = perms;
+        renderStatusOverview(currentSnapshot);
+      }
+      const targetName = kind === "screen" ? "屏幕录制" : "辅助功能";
+      const ok = kind === "screen" ? perms?.screenRecordingGranted : perms?.accessibilityGranted;
+      showToast(ok ? `${targetName}权限已开启` : `请在系统设置中勾选 LDQ远程 的「${targetName}」权限`, !ok);
+    } catch (err) {
+      showToast(`打开隐私设置失败：${err?.message || err}`, true);
+    }
+  }
+
+  document.getElementById("metricMacPermBadge")?.addEventListener("click", async () => {
+    const p = currentSnapshot?.macPermissions;
+    if (!p || (p.screenRecordingGranted && p.accessibilityGranted)) return;
+    const kind = !p.accessibilityGranted ? "accessibility" : "screen";
+    await requestDarwinPermission(kind);
+  });
+
+  document.getElementById("reqMacScreenBtn")?.addEventListener("click", async () => {
+    await requestDarwinPermission("screen");
+  });
+
+  document.getElementById("reqMacAccessBtn")?.addEventListener("click", async () => {
+    await requestDarwinPermission("accessibility");
+  });
 
   document.getElementById("installVddBtn").onclick = async (e) => {
     await installVirtualDisplayDriver(e.currentTarget);
@@ -1770,10 +1858,28 @@ function wireEvents() {
     try {
       const actual = await appApi().SetAutostart(want);
       e.currentTarget.checked = actual;
-      showToast(actual ? "已开启开机托盘自启" : "已关闭开机托盘自启");
+      showToast(actual ? "已开启控制台开机托盘自启" : "已关闭控制台开机托盘自启");
     } catch (err) {
       e.currentTarget.checked = !want;
       showToast(`设置自启失败：${err?.message || err}`, true);
+    }
+  };
+
+  document.getElementById("serviceAutostartToggle").onchange = async (e) => {
+    const chk = e.currentTarget;
+    const want = chk.checked;
+    try {
+      chk.disabled = true;
+      const snap = await appApi().SetServiceAutostart(want);
+      currentSnapshot = snap;
+      syncFormFromSnapshot(snap);
+      renderStatusOverview(snap);
+      showToast(snap.serviceAutostart ? "已开启后台被控服务开机自启" : "已关闭后台被控服务开机自启");
+    } catch (err) {
+      chk.checked = !want;
+      showToast(`设置后台服务自启失败：${err?.message || err}`, true);
+    } finally {
+      chk.disabled = !(currentSnapshot?.serviceInstalled);
     }
   };
 
@@ -3194,11 +3300,23 @@ function syncRemoteEditorUI() {
   const autoUnlock = !isMacTarget && document.getElementById("reAutoUnlockCheck").checked;
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
-  document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", isMacTarget);
-  document.getElementById("rePrivacyScreenRow")?.classList.toggle("hidden", isMacTarget);
+  document.getElementById("reVirtualDisplayRow")?.classList.remove("hidden");
+  document.getElementById("rePrivacyScreenRow")?.classList.remove("hidden");
   document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isMacTarget);
   document.getElementById("reUnlockPassField").classList.toggle("hidden", isMacTarget || !autoUnlock);
   document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isMacTarget || !isStream || !(autoUnlock && unlockPassBlank));
+  const vddSub = document.getElementById("reVirtualDisplaySub");
+  if (vddSub) {
+    vddSub.textContent = isMacTarget
+      ? "通过 macOS 原生虚拟显示器创建匹配目标比例的 HiDPI 桌面，断开自动销毁"
+      : "创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面";
+  }
+  const privSub = document.getElementById("rePrivacyScreenSub");
+  if (privSub) {
+    privSub.textContent = isMacTarget
+      ? "串流时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复（需开启虚拟显示器）"
+      : "串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）";
+  }
 
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
     const disabled = isMacTarget && c.dataset.val === "RDP";
@@ -3233,10 +3351,9 @@ function syncRemoteEditorUI() {
     ? "将被控端声音转发至本机播放"
     : "对应 Windows RDP 音频模式 audiomode:0";
 
-  const vddOn = !isMacTarget && document.getElementById("reVirtualDisplayCheck").checked;
+  const vddOn = document.getElementById("reVirtualDisplayCheck").checked;
   const privChk = document.getElementById("rePrivacyScreenCheck");
   if (isMacTarget) {
-    document.getElementById("reVirtualDisplayCheck").checked = false;
     document.getElementById("reAutoUnlockCheck").checked = false;
   }
   privChk.disabled = !vddOn;
@@ -3876,6 +3993,15 @@ async function bootstrap() {
   window.runtime?.EventsOn?.("ldq:update-state", (st) => {
     if (st) renderAppUpdateUI(st);
   });
+  window.runtime?.EventsOn?.("ldq:dashboard-refresh", () => {
+    void refreshSnapshot(false);
+  });
+  window.runtime?.EventsOn?.("ldq:switch_tab", (tab) => {
+    if (tab) switchTab(String(tab));
+  });
+  window.runtime?.EventsOn?.("ldq:tray-toast", (ev) => {
+    if (ev?.message) showToast(String(ev.message), Boolean(ev.isError));
+  });
   window.runtime?.EventsOn?.("open_file_transfer", (ev) => {
     void handleOpenFileTransferEvent(ev?.peerId || "");
   });
@@ -3958,6 +4084,9 @@ function positionExtendPopover() {
 }
 
 function syncNativeExtendCascade(ext) {
+  if (normalizeHostOSClient(currentSnapshot?.hostOs) !== "windows") {
+    return false;
+  }
   const api = appApi();
   if (!api?.SyncExtendCascadeMenu) {
     return false;
@@ -4461,7 +4590,7 @@ function wireExtendEvents() {
     try {
       await api.OpenWindowsDisplaySettings();
     } catch (err) {
-      showToast(`打开 Windows 显示设置失败：${err?.message || err}`, true);
+      showToast(`打开系统显示设置失败：${err?.message || err}`, true);
     }
   });
   document.querySelectorAll("#extendSubmenu .extend-menu-item[data-sub]").forEach((btn) => {

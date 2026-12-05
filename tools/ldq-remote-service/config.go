@@ -36,9 +36,10 @@ type ServiceConfig struct {
 	UseUPnP             bool               `json:"useUPnP"`
 	StateDir            string             `json:"stateDir"`
 	AllowClients        []string           `json:"allowClients"`
-	StrictMTLS          bool               `json:"strictMTLS"`
-	AutoPinClients      bool               `json:"autoPinClients"`
-	DelayedAutoStart    bool               `json:"delayedAutoStart"`
+	StrictMTLS           bool               `json:"strictMTLS"`
+	AutoPinClients       bool               `json:"autoPinClients"`
+	DelayedAutoStart     bool               `json:"delayedAutoStart"`
+	DisableBootAutostart bool               `json:"disableBootAutostart,omitempty"`
 }
 
 func ServiceConfigPath(stateDir string) string {
@@ -63,9 +64,10 @@ func ServiceConfigFromInstallOptions(opts ServiceInstallOptions) ServiceConfig {
 		UseUPnP:             opts.UseUPnP,
 		StateDir:            strings.TrimSpace(opts.StateDir),
 		AllowClients:        normalizeFingerprintList(opts.AllowClients),
-		StrictMTLS:          opts.StrictMTLS,
-		AutoPinClients:      opts.AutoPinClients,
-		DelayedAutoStart:    opts.DelayedAutoStart,
+		StrictMTLS:           opts.StrictMTLS,
+		AutoPinClients:       opts.AutoPinClients,
+		DelayedAutoStart:     opts.DelayedAutoStart,
+		DisableBootAutostart: opts.DisableBootAutostart,
 	}
 	return applyServiceConfigDefaults(cfg)
 }
@@ -117,10 +119,11 @@ func (c ServiceConfig) ToInstallOptions(startNow bool) ServiceInstallOptions {
 		UseUPnP:             norm.UseUPnP,
 		StateDir:            norm.StateDir,
 		AllowClients:        append([]string(nil), norm.AllowClients...),
-		StrictMTLS:          norm.StrictMTLS,
-		AutoPinClients:      norm.AutoPinClients,
-		DelayedAutoStart:    norm.DelayedAutoStart,
-		StartNow:            startNow,
+		StrictMTLS:           norm.StrictMTLS,
+		AutoPinClients:       norm.AutoPinClients,
+		DelayedAutoStart:     norm.DelayedAutoStart,
+		DisableBootAutostart: norm.DisableBootAutostart,
+		StartNow:             startNow,
 	}
 }
 

@@ -21,8 +21,9 @@ func configurePlatformWailsOptions(app *App, appOpts *options.App) {
 		}
 	}
 	appOpts.Mac = &mac.Options{
-		TitleBar:    mac.TitleBarDefault(),
-		Appearance:  appearance,
-		DisableZoom: true,
+		TitleBar:                     mac.TitleBarDefault(),
+		Appearance:                   appearance,
+		DisableZoom:                  true,
+		DisableEscapeExitsFullscreen: true,
 	}
 }

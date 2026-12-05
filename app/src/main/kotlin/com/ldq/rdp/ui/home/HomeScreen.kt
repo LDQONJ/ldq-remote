@@ -333,8 +333,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             p.copy(
               hostOs = discoveredOs,
               sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
-              useVirtualDisplay = if (isMac) false else p.useVirtualDisplay,
-              privacyScreen = if (isMac) false else p.privacyScreen,
               autoUnlockWindows = if (isMac) false else p.autoUnlockWindows,
             )
           } else {
@@ -2542,8 +2540,8 @@ private class ProfileEditorFormState(
       interceptSystemKeys = interceptSystemKeys,
       redirectAudio = redirectAudio,
       blockHostInput = blockHostInput,
-      useVirtualDisplay = if (isMacOsHost) false else useVirtualDisplay,
-      privacyScreen = if (isMacOsHost) false else privacyScreen,
+      useVirtualDisplay = useVirtualDisplay,
+      privacyScreen = privacyScreen && useVirtualDisplay,
       autoUnlockWindows = if (isMacOsHost) false else autoUnlockWindows,
       lockOnDisconnect = lockOnDisconnect,
       touchInputMode = touchInputMode,
@@ -2673,10 +2671,14 @@ private fun ProfileSectionEditorFields(
         onValueChange = { form.targetBitrateMbps = it.roundToInt().coerceIn(1, 100) },
         valueRange = 1f..100f,
       )
-      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isMacOsHost) {
+      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
         MinimalSwitchRow(
           title = "虚拟屏模式",
-          subtitle = "按本机屏幕比例创建虚拟屏以 1:1 匹配画面",
+          subtitle = if (form.isMacOsHost) {
+            "通过 macOS 原生虚拟显示器创建匹配比例的 HiDPI 桌面"
+          } else {
+            "按本机屏幕比例创建虚拟屏以 1:1 匹配画面"
+          },
           checked = form.useVirtualDisplay,
           onCheckedChange = { form.useVirtualDisplay = it },
         )
@@ -2777,15 +2779,17 @@ private fun ProfileSectionEditorFields(
 
     ProfileSettingsSection.SECURITY -> {
       if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-        if (!form.isMacOsHost) {
-          MinimalSwitchRow(
-            title = "隐私屏模式",
-            subtitle = "连接时熄灭电脑物理显示器，断开自动恢复",
-            checked = form.privacyScreen && form.useVirtualDisplay,
-            enabled = form.useVirtualDisplay,
-            onCheckedChange = { form.privacyScreen = it },
-          )
-        }
+        MinimalSwitchRow(
+          title = "隐私屏模式",
+          subtitle = if (form.isMacOsHost) {
+            "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
+          } else {
+            "连接时熄灭电脑物理显示器，断开自动恢复"
+          },
+          checked = form.privacyScreen && form.useVirtualDisplay,
+          enabled = form.useVirtualDisplay,
+          onCheckedChange = { form.privacyScreen = it },
+        )
         MinimalSwitchRow(
           title = "断开连接后自动锁屏",
           subtitle = if (form.isMacOsHost) "主动断开或异常掉线后锁定远端主机" else "主动断开或异常掉线后恢复屏幕并锁定 Windows",

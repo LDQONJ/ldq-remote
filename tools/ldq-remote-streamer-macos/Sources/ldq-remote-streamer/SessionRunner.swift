@@ -1,0 +1,530 @@
+import CoreMedia
+import Darwin
+import Foundation
+import LdqStreamerCore
+
+private final class ActiveSessionContext {
+    let lock = NSLock()
+    let sendLock = NSLock()
+    var cfg: StreamSessionConfig
+    var stopSession = false
+    var configDirty = false
+    var forceIDR = true
+    var bitrateDirty = false
+    var inputBlockDirty = false
+    var paceDelayMs = 0
+    var explicitDisconnectLock = false
+    var explicitExtendDisconnect = false
+
+    var capturer: ScreenCapturer?
+    var encoder: VideoEncoder?
+    var audioEncoder: AudioStreamEncoder?
+    var activeGeometry: DisplayGeometryInfo?
+    let vddManager = MacVirtualDisplayManager()
+
+    init(cfg: StreamSessionConfig) {
+        self.cfg = cfg
+    }
+
+    func shouldStop(globalShutdown: () -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopSession || globalShutdown()
+    }
+
+    func requestStop(lockOnDisconnectExplicit: Bool = false, extendDisconnectExplicit: Bool = false) {
+        lock.lock()
+        if lockOnDisconnectExplicit {
+            explicitDisconnectLock = true
+        }
+        if extendDisconnectExplicit {
+            explicitExtendDisconnect = true
+        }
+        stopSession = true
+        lock.unlock()
+    }
+
+    func teardownMedia() {
+        lock.lock()
+        let cap = capturer
+        let enc = encoder
+        let aEnc = audioEncoder
+        capturer = nil
+        encoder = nil
+        audioEncoder = nil
+        activeGeometry = nil
+        lock.unlock()
+
+        cap?.stop()
+        enc?.close()
+        aEnc?.close()
+    }
+
+    func teardownAll() {
+        teardownMedia()
+        vddManager.deactivate()
+    }
+}
+
+final class StreamServerRuntime {
+    private let listenAddr: String
+    private let requiredAuthToken: String?
+    private let shutdownFlag: () -> Bool
+
+    init(listenAddr: String, requiredAuthToken: String?, shutdownFlag: @escaping () -> Bool) {
+        self.listenAddr = listenAddr
+        self.requiredAuthToken = requiredAuthToken
+        self.shutdownFlag = shutdownFlag
+    }
+
+    func run() throws {
+        let listenerFD = try SocketIO.createTCPListener(address: listenAddr)
+        defer { Darwin.close(listenerFD) }
+
+        fputs("[main] listening on \(listenAddr)\n", stdout)
+        fflush(stdout)
+
+        while !shutdownFlag() {
+            guard let clientFD = SocketIO.acceptClient(listenerFD: listenerFD, timeoutMs: 250) else {
+                continue
+            }
+            handleClient(clientFD: clientFD)
+        }
+    }
+
+    private func verifyClientAuth(fd: Int32) -> Bool {
+        guard let token = requiredAuthToken, !token.isEmpty else {
+            return true
+        }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
+        while !shutdownFlag() {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs {
+                return false
+            }
+            let remMs = Int32(min(250, max(1, (deadlineNs - nowNs) / 1_000_000)))
+            if !SocketIO.waitReadable(fd: fd, timeoutMs: remMs) {
+                continue
+            }
+            guard let hdr = SocketIO.recvExact(fd: fd, count: 5) else {
+                return false
+            }
+            let msgLen = Int(readUInt32BE(hdr, offset: 0))
+            let msgType = hdr[4]
+            guard msgType == MsgType.auth.rawValue, msgLen >= 33, msgLen <= 256 else {
+                return false
+            }
+            guard let payload = SocketIO.recvExact(fd: fd, count: msgLen - 1) else {
+                return false
+            }
+            return AuthHelper.constantTimeEquals(payload, Data(token.utf8))
+        }
+        return false
+    }
+
+    private func handleClient(clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+        if !verifyClientAuth(fd: clientFD) {
+            fputs("[auth] rejected unauthenticated local client\n", stderr)
+            fflush(stderr)
+            return
+        }
+        fputs("[main] client connected\n", stdout)
+        fflush(stdout)
+
+        var initialCfg = StreamSessionConfig()
+
+        // Drain initial MSG_HELLO / MSG_SET_VIDEO_CONFIG (wait up to 800ms for first packet, 30ms thereafter).
+        for idx in 0..<8 {
+            if !SocketIO.waitReadable(fd: clientFD, timeoutMs: idx == 0 ? 800 : 30) {
+                break
+            }
+            guard let hdr = SocketIO.recvExact(fd: clientFD, count: 5) else {
+                return
+            }
+            let msgLen = Int(readUInt32BE(hdr, offset: 0))
+            guard msgLen >= 1 && msgLen <= 4096 else { break }
+            let bodyLen = msgLen - 1
+            guard let body = SocketIO.recvExact(fd: clientFD, count: bodyLen) else {
+                return
+            }
+            let msgType = hdr[4]
+            if msgType == MsgType.hello.rawValue || msgType == MsgType.setVideoConfig.rawValue {
+                _ = initialCfg.applyVideoConfigPayload(body)
+            } else if msgType == MsgType.specialAction.rawValue, let act = body.first, act == SpecialAction.disconnectLock {
+                InputInjector().lockMacScreen()
+                return
+            } else if msgType == MsgType.specialAction.rawValue, let act = body.first, act == SpecialAction.extendDisconnect {
+                return
+            }
+        }
+
+        if SocketIO.isClosedNonBlocking(fd: clientFD) || shutdownFlag() {
+            return
+        }
+
+        let input = InputInjector()
+        input.ensureAccessibilityWarningLogged()
+        let clipboard = ClipboardSync()
+        let cursor = CursorTracker()
+        let state = ActiveSessionContext(cfg: initialCfg)
+
+        let sendPacket: (_ type: UInt8, _ payload: Data) -> Bool = { type, payload in
+            let framed = StreamProtocol.encodePacket(type: type, payload: payload)
+            state.sendLock.lock()
+            defer { state.sendLock.unlock() }
+            return SocketIO.sendExact(fd: clientFD, data: framed)
+        }
+
+        func startMedia(_ curCfg: StreamSessionConfig) -> Bool {
+            state.teardownMedia()
+            do {
+                let currentVirtualID = state.vddManager.currentDisplayID
+                let physDisplays = MacVirtualDisplayManager.activePhysicalDisplayIDs(excluding: currentVirtualID)
+                let headlessFallback = physDisplays.isEmpty && !curCfg.useVirtualDisplay && !curCfg.extendDisplay
+                let wantVirtual = curCfg.useVirtualDisplay || curCfg.extendDisplay || headlessFallback
+
+                var targetDisplayID: CGDirectDisplayID?
+                var exactStreamW: Int?
+                var exactStreamH: Int?
+
+                if wantVirtual {
+                    if let activated = state.vddManager.activateOrReconfigure(
+                        requestedW: curCfg.requestedWidth,
+                        requestedH: curCfg.requestedHeight,
+                        fps: curCfg.fps,
+                        scalePercent: curCfg.streamScalePercent,
+                        extendDisplay: curCfg.extendDisplay,
+                        extendPlacement: curCfg.extendPlacement,
+                        privacyScreen: curCfg.privacyScreen,
+                        headlessFallback: headlessFallback,
+                        blockHostInput: curCfg.blockHostInput
+                    ) {
+                        targetDisplayID = activated.displayID
+                        exactStreamW = activated.spec.streamWidth
+                        exactStreamH = activated.spec.streamHeight
+                    } else if curCfg.extendDisplay || physDisplays.isEmpty {
+                        fputs("[session] failed to activate macOS virtual display\n", stderr)
+                        fflush(stderr)
+                        return false
+                    } else {
+                        state.vddManager.deactivate()
+                    }
+                } else {
+                    state.vddManager.deactivate()
+                    state.vddManager.inputGuard.configure(
+                        blockLocalInput: curCfg.blockHostInput,
+                        confineToVirtualBoundsPts: nil,
+                        onEmergencyPanic: {}
+                    )
+                }
+
+                let (scDisplay, geom) = try ScreenCapturer.queryDisplayGeometry(
+                    targetDisplayID: targetDisplayID,
+                    requestedW: curCfg.requestedWidth,
+                    requestedH: curCfg.requestedHeight,
+                    exactStreamW: exactStreamW,
+                    exactStreamH: exactStreamH
+                )
+
+                let vidEnc = try VideoEncoder(
+                    width: geom.streamWidth,
+                    height: geom.streamHeight,
+                    fps: curCfg.fps,
+                    bitrateBps: curCfg.effectiveBitrateBps,
+                    preferHEVC: curCfg.preferHEVC,
+                    onEncodedFrame: { isIDR, isHEVC, ptsUs, seq, annexB in
+                        let payload = StreamProtocol.encodeVideoFrame(
+                            isIDR: isIDR,
+                            isHEVC: isHEVC,
+                            ptsUs: ptsUs,
+                            seq: seq,
+                            annexBData: annexB
+                        )
+                        if !sendPacket(MsgType.videoFrame.rawValue, payload) {
+                            state.requestStop()
+                        }
+                    }
+                )
+
+                var aEnc: AudioStreamEncoder?
+                if curCfg.redirectAudio {
+                    let enc = AudioStreamEncoder { msgType, payload in
+                        _ = sendPacket(msgType, payload)
+                    }
+                    enc.sendAudioInfoIfNeeded()
+                    aEnc = enc
+                }
+
+                let cap = try ScreenCapturer(
+                    display: scDisplay,
+                    geometry: geom,
+                    fps: curCfg.fps,
+                    captureAudio: curCfg.redirectAudio,
+                    onVideoFrame: { pb, pts in
+                        state.lock.lock()
+                        let needIDR = state.forceIDR
+                        if state.forceIDR { state.forceIDR = false }
+                        let delayMs = state.paceDelayMs
+                        state.lock.unlock()
+
+                        if delayMs > 0 {
+                            usleep(useconds_t(min(80, delayMs) * 1000))
+                        }
+                        vidEnc.encode(pixelBuffer: pb, pts: pts, forceKeyFrame: needIDR)
+                    },
+                    onAudioSample: curCfg.redirectAudio ? { sb in
+                        aEnc?.processSampleBuffer(sb)
+                    } : nil
+                )
+                try cap.start()
+
+                state.lock.lock()
+                state.activeGeometry = geom
+                state.encoder = vidEnc
+                state.audioEncoder = aEnc
+                state.capturer = cap
+                state.lock.unlock()
+
+                let videoInfo = StreamProtocol.encodeVideoInfo(
+                    captureW: UInt16(min(65535, geom.pixelWidth)),
+                    captureH: UInt16(min(65535, geom.pixelHeight)),
+                    streamW: UInt16(min(65535, geom.streamWidth)),
+                    streamH: UInt16(min(65535, geom.streamHeight)),
+                    fps: UInt8(min(120, curCfg.fps)),
+                    isHEVC: curCfg.preferHEVC
+                )
+                if !sendPacket(MsgType.videoInfo.rawValue, videoInfo) {
+                    return false
+                }
+                fputs("[session] ScreenCaptureKit started: display=\(geom.pixelWidth)x\(geom.pixelHeight) stream=\(geom.streamWidth)x\(geom.streamHeight) @\(curCfg.fps)fps hevc=\(curCfg.preferHEVC) audio=\(curCfg.redirectAudio)\n", stdout)
+                fflush(stdout)
+                return true
+            } catch {
+                fputs("[session] failed to start macOS capture/encode: \(error.localizedDescription)\n", stderr)
+                fflush(stderr)
+                return false
+            }
+        }
+
+        guard startMedia(initialCfg) else {
+            state.teardownAll()
+            return
+        }
+
+        let recvThread = Thread { [weak self] in
+            guard let self else { return }
+            while !state.shouldStop(globalShutdown: self.shutdownFlag) {
+                if !SocketIO.waitReadable(fd: clientFD, timeoutMs: 100) {
+                    continue
+                }
+                guard let hdr = SocketIO.recvExact(fd: clientFD, count: 5) else {
+                    state.requestStop()
+                    break
+                }
+                let msgLen = Int(readUInt32BE(hdr, offset: 0))
+                let msgType = hdr[4]
+                if msgLen <= 0 || msgLen > ProtocolLimits.maxPacketBytes {
+                    state.requestStop()
+                    break
+                }
+                guard let body = SocketIO.recvExact(fd: clientFD, count: msgLen - 1) else {
+                    state.requestStop()
+                    break
+                }
+
+                state.lock.lock()
+                let geom = state.activeGeometry
+                let curCap = state.capturer
+                state.lock.unlock()
+
+                switch msgType {
+                case MsgType.hello.rawValue, MsgType.setVideoConfig.rawValue:
+                    state.lock.lock()
+                    let delta = state.cfg.applyVideoConfigPayload(body)
+                    if delta.reinitVideo || delta.audioChanged {
+                        state.configDirty = true
+                        state.forceIDR = true
+                    } else {
+                        if delta.bitrateChanged {
+                            state.bitrateDirty = true
+                        }
+                        if delta.inputBlockChanged {
+                            state.inputBlockDirty = true
+                        }
+                    }
+                    state.lock.unlock()
+
+                case MsgType.requestIDR.rawValue:
+                    state.lock.lock()
+                    state.forceIDR = true
+                    state.lock.unlock()
+                    _ = curCap?.replayCachedFrameIfAvailable()
+
+                case MsgType.setBitrateCap.rawValue:
+                    state.lock.lock()
+                    let capRes = state.cfg.applyBitrateCapPayload(body)
+                    if capRes.changed {
+                        state.bitrateDirty = true
+                    }
+                    state.paceDelayMs = capRes.paceDelayMs
+                    state.lock.unlock()
+
+                case MsgType.keyEvent.rawValue:
+                    if body.count >= 3 {
+                        let sc = readUInt16BE(body, offset: 0)
+                        let kf = body[body.startIndex + 2]
+                        input.injectKeyScancode(scancode: sc, isDown: (kf & 0x01) != 0, extended: (kf & 0x02) != 0)
+                    }
+
+                case MsgType.mouseMove.rawValue:
+                    if body.count >= 4, let geom {
+                        input.injectMouseMove(
+                            geometry: geom,
+                            x: readUInt16BE(body, offset: 0),
+                            y: readUInt16BE(body, offset: 2)
+                        )
+                    }
+
+                case MsgType.mouseButton.rawValue:
+                    if body.count >= 6, let geom {
+                        let i = body.startIndex
+                        input.injectMouseButton(
+                            geometry: geom,
+                            button: body[i],
+                            isDown: body[i + 1] != 0,
+                            x: readUInt16BE(body, offset: 2),
+                            y: readUInt16BE(body, offset: 4)
+                        )
+                    }
+
+                case MsgType.mouseScroll.rawValue:
+                    if body.count >= 4 {
+                        input.injectMouseScroll(
+                            dx: readInt16BE(body, offset: 0),
+                            dy: readInt16BE(body, offset: 2)
+                        )
+                    }
+
+                case MsgType.specialAction.rawValue:
+                    if let act = body.first {
+                        if act == SpecialAction.disconnectLock {
+                            state.requestStop(lockOnDisconnectExplicit: true)
+                        } else if act == SpecialAction.extendDisconnect {
+                            state.requestStop(extendDisconnectExplicit: true)
+                        } else {
+                            input.injectSpecialAction(act)
+                        }
+                    }
+
+                case MsgType.clipboardText.rawValue:
+                    if !body.isEmpty, let txt = String(data: body, encoding: .utf8) {
+                        clipboard.applyRemoteClipboardText(txt)
+                    }
+
+                case MsgType.textInput.rawValue:
+                    if !body.isEmpty, body.count <= ProtocolLimits.maxTextInputUtf8Bytes,
+                       let txt = String(data: body, encoding: .utf8) {
+                        input.injectUnicodeText(txt)
+                    }
+
+                case MsgType.touchInput.rawValue:
+                    if let geom, let contacts = StreamProtocol.parseTouchFrame(body) {
+                        input.injectTouchFrame(geometry: geom, contacts: contacts)
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+        recvThread.name = "ldq-streamer-recv"
+        recvThread.start()
+
+        var lastClipCheckNs: UInt64 = 0
+        var lastIdleRetryNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+        while true {
+            state.lock.lock()
+            let done = state.stopSession || shutdownFlag()
+            let needReinit = state.configDirty
+            let needBitrate = state.bitrateDirty
+            let needInputBlock = state.inputBlockDirty
+            let needIDR = state.forceIDR
+            let curCfg = state.cfg
+            let curGeom = state.activeGeometry
+            let curEnc = state.encoder
+            let curCap = state.capturer
+            if needReinit {
+                state.configDirty = false
+                state.bitrateDirty = false
+                state.inputBlockDirty = false
+            } else {
+                if needBitrate { state.bitrateDirty = false }
+                if needInputBlock { state.inputBlockDirty = false }
+            }
+            state.lock.unlock()
+
+            if done || SocketIO.isClosedNonBlocking(fd: clientFD) {
+                break
+            }
+
+            if needReinit {
+                if !startMedia(curCfg) {
+                    break
+                }
+                continue
+            }
+            if needBitrate {
+                curEnc?.setBitrate(curCfg.effectiveBitrateBps)
+            }
+            if needInputBlock {
+                state.vddManager.updateInputAndPrivacyGuards(
+                    blockHostInput: curCfg.blockHostInput,
+                    extendDisplay: curCfg.extendDisplay,
+                    privacyScreen: curCfg.privacyScreen
+                )
+            }
+
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if needIDR, nowNs >= lastIdleRetryNs, (nowNs - lastIdleRetryNs) >= 120_000_000 {
+                lastIdleRetryNs = nowNs
+                if let cap = curCap, cap.hasEmittedAnyFrame() {
+                    _ = cap.replayCachedFrameIfAvailable()
+                }
+            }
+
+            if let curGeom, let cursorPkt = cursor.poll(geometry: curGeom, enableCache: curCfg.enableCursorCache) {
+                if !sendPacket(MsgType.cursorState.rawValue, cursorPkt) {
+                    break
+                }
+            }
+
+            if nowNs >= lastClipCheckNs, (nowNs - lastClipCheckNs) >= 250_000_000 {
+                lastClipCheckNs = nowNs
+                if let clipData = clipboard.pollLocalChange() {
+                    if !sendPacket(MsgType.clipboardText.rawValue, clipData) {
+                        break
+                    }
+                }
+            }
+
+            usleep(12_000)
+        }
+
+        state.lock.lock()
+        state.stopSession = true
+        let shouldLock = !state.cfg.extendDisplay && !state.explicitExtendDisconnect
+            && (state.cfg.lockOnDisconnect || state.explicitDisconnectLock)
+        state.lock.unlock()
+
+        state.teardownAll()
+        input.releaseAllModifiers()
+
+        if shouldLock {
+            input.lockMacScreen()
+        }
+        fputs("[main] client disconnected\n", stdout)
+        fflush(stdout)
+    }
+}

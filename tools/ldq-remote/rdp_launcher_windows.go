@@ -137,19 +137,6 @@ func LaunchPreferredRemoteViewer(app *App, profile RemoteHostProfile, targetHost
 	return LaunchWindowsRDP(profile, targetHost, targetPort)
 }
 
-func encodeUTF16LEWithBOM(s string) []byte {
-	runes := []rune(s)
-	u16 := utf16.Encode(runes)
-	out := make([]byte, 2+len(u16)*2)
-	out[0] = 0xFF
-	out[1] = 0xFE
-	for i, v := range u16 {
-		out[2+i*2] = byte(v)
-		out[2+i*2+1] = byte(v >> 8)
-	}
-	return out
-}
-
 func formatCmdkeyUsername(username, domain string) string {
 	u := strings.TrimSpace(username)
 	d := strings.TrimSpace(domain)
