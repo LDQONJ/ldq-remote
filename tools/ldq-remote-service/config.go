@@ -24,22 +24,25 @@ type RelayServerEntry struct {
 // ServiceConfig is the canonical JSON configuration persisted inside stateDir
 // and exchanged between LdqTunnelService and the desktop control UI.
 type ServiceConfig struct {
-	ServerAddr          string             `json:"serverAddr"`
-	RelayServers        []RelayServerEntry `json:"relayServers,omitempty"`
-	Room                string             `json:"room"`
-	Token               string             `json:"token"`
-	ServerToken         string             `json:"serverToken,omitempty"`
-	TargetAddr          string             `json:"targetAddr"`
-	StreamTargetAddr    string             `json:"streamTargetAddr"`
-	DisableAutoStreamer bool               `json:"disableAutoStreamer"`
-	BindIP              string             `json:"bindIP"`
-	UseUPnP             bool               `json:"useUPnP"`
-	StateDir            string             `json:"stateDir"`
-	AllowClients        []string           `json:"allowClients"`
+	ServerAddr           string             `json:"serverAddr"`
+	RelayServers         []RelayServerEntry `json:"relayServers,omitempty"`
+	Room                 string             `json:"room"`
+	Token                string             `json:"token"`
+	ServerToken          string             `json:"serverToken,omitempty"`
+	TargetAddr           string             `json:"targetAddr"`
+	StreamTargetAddr     string             `json:"streamTargetAddr"`
+	DisableAutoStreamer  bool               `json:"disableAutoStreamer"`
+	BindIP               string             `json:"bindIP"`
+	UseUPnP              bool               `json:"useUPnP"`
+	StateDir             string             `json:"stateDir"`
+	AllowClients         []string           `json:"allowClients"`
 	StrictMTLS           bool               `json:"strictMTLS"`
 	AutoPinClients       bool               `json:"autoPinClients"`
 	DelayedAutoStart     bool               `json:"delayedAutoStart"`
 	DisableBootAutostart bool               `json:"disableBootAutostart,omitempty"`
+	DefaultLoginUser     string             `json:"defaultLoginUser,omitempty"`
+	DarwinAppExeDir      string             `json:"darwinAppExeDir,omitempty"`
+	UserAgentOnly        bool               `json:"userAgentOnly,omitempty"`
 }
 
 func ServiceConfigPath(stateDir string) string {
@@ -68,6 +71,9 @@ func ServiceConfigFromInstallOptions(opts ServiceInstallOptions) ServiceConfig {
 		AutoPinClients:       opts.AutoPinClients,
 		DelayedAutoStart:     opts.DelayedAutoStart,
 		DisableBootAutostart: opts.DisableBootAutostart,
+		DefaultLoginUser:     strings.TrimSpace(opts.DefaultLoginUser),
+		DarwinAppExeDir:      strings.TrimSpace(opts.DarwinAppExeDir),
+		UserAgentOnly:        opts.UserAgentOnly,
 	}
 	return applyServiceConfigDefaults(cfg)
 }
@@ -123,6 +129,9 @@ func (c ServiceConfig) ToInstallOptions(startNow bool) ServiceInstallOptions {
 		AutoPinClients:       norm.AutoPinClients,
 		DelayedAutoStart:     norm.DelayedAutoStart,
 		DisableBootAutostart: norm.DisableBootAutostart,
+		DefaultLoginUser:     norm.DefaultLoginUser,
+		DarwinAppExeDir:      norm.DarwinAppExeDir,
+		UserAgentOnly:        norm.UserAgentOnly,
 		StartNow:             startNow,
 	}
 }
@@ -208,6 +217,8 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 	allowClient := fs.String("allow-client", "", "")
 	strictMTLS := fs.Bool("strict-mtls", true, "")
 	autoPin := fs.Bool("auto-pin", false, "")
+	loginUser := fs.String("login-user", "", "")
+	appExeDir := fs.String("app-exe-dir", "", "")
 
 	_ = fs.Parse(args)
 
@@ -225,6 +236,8 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 		AllowClients:        splitAllowClientCSV(*allowClient),
 		StrictMTLS:          *strictMTLS,
 		AutoPinClients:      *autoPin,
+		DefaultLoginUser:    strings.TrimSpace(*loginUser),
+		DarwinAppExeDir:     strings.TrimSpace(*appExeDir),
 	}
 }
 
@@ -336,6 +349,8 @@ func applyServiceConfigDefaults(cfg ServiceConfig) ServiceConfig {
 		cfg.BindIP = "auto"
 	}
 	cfg.StateDir = strings.TrimSpace(cfg.StateDir)
+	cfg.DefaultLoginUser = strings.TrimSpace(cfg.DefaultLoginUser)
+	cfg.DarwinAppExeDir = strings.TrimSpace(cfg.DarwinAppExeDir)
 	cfg.AllowClients = normalizeFingerprintList(cfg.AllowClients)
 	return cfg
 }

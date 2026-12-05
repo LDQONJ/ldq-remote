@@ -10,29 +10,42 @@ import (
 	"strings"
 )
 
-const LaunchdAgentLabel = "com.ldq.remote.service"
+const (
+	LaunchdAgentLabel            = "com.ldq.remote.service"
+	LaunchdSessionAgentLabel     = "com.ldq.remote.agent"
+	LaunchdLoginWindowAgentLabel = "com.ldq.remote.loginagent"
+	DarwinDesktopBundleID        = "com.ldq.remote.desktop"
+	DarwinSystemStateDir         = "/Library/Application Support/ldq-remote"
+	DarwinSystemRunDir           = "/var/run/ldq-remote"
+	DarwinSystemLogPath          = "/Library/Logs/ldq-remote/service.log"
+	DarwinSystemAgentLogPath     = "/Library/Logs/ldq-remote/agent.log"
+)
 
-// LaunchAgentOptions controls launchd property-list rendering for macOS LaunchAgents.
+// LaunchAgentOptions controls launchd property-list rendering for macOS LaunchAgents/LaunchDaemons.
 type LaunchAgentOptions struct {
-	Label                  string
-	ExePath                string
-	Args                   []string
-	LogPath                string
-	RunAtLoad              bool
-	KeepAlive              bool
-	LimitLoadToSessionType string
+	Label                       string
+	ExePath                     string
+	Args                        []string
+	LogPath                     string
+	RunAtLoad                   bool
+	KeepAlive                   bool
+	LimitLoadToSessionType      string
+	LimitLoadToSessionTypes     []string
+	AssociatedBundleIdentifiers []string
 }
 
 // LaunchAgentPlistMeta captures the parsed fields of a macOS launchd plist.
 type LaunchAgentPlistMeta struct {
-	Label                  string
-	ProgramArgs            []string
-	LogPath                string
-	RunAtLoad              bool
-	HasRunAtLoad           bool
-	KeepAlive              bool
-	HasKeepAlive           bool
-	LimitLoadToSessionType string
+	Label                       string
+	ProgramArgs                 []string
+	LogPath                     string
+	RunAtLoad                   bool
+	HasRunAtLoad                bool
+	KeepAlive                   bool
+	HasKeepAlive                bool
+	LimitLoadToSessionType      string
+	LimitLoadToSessionTypes     []string
+	AssociatedBundleIdentifiers []string
 }
 
 // FormatServiceCommandLine encodes argv tokens into a command string compatible with SplitWindowsCommandLine.
@@ -109,9 +122,41 @@ func RenderLaunchAgentPlistWithOptions(opts LaunchAgentOptions) ([]byte, error) 
 	b.WriteString(boolTag(opts.KeepAlive) + "\n")
 	b.WriteString("  <key>ProcessType</key>\n")
 	b.WriteString("  <string>Interactive</string>\n")
-	if cleanSess := strings.TrimSpace(opts.LimitLoadToSessionType); cleanSess != "" {
+	var sessionTypes []string
+	for _, st := range opts.LimitLoadToSessionTypes {
+		if trimmed := strings.TrimSpace(st); trimmed != "" {
+			sessionTypes = append(sessionTypes, trimmed)
+		}
+	}
+	if len(sessionTypes) == 0 {
+		if cleanSess := strings.TrimSpace(opts.LimitLoadToSessionType); cleanSess != "" {
+			sessionTypes = []string{cleanSess}
+		}
+	}
+	if len(sessionTypes) == 1 {
 		b.WriteString("  <key>LimitLoadToSessionType</key>\n")
-		b.WriteString("  <string>" + escapePlistXML(cleanSess) + "</string>\n")
+		b.WriteString("  <string>" + escapePlistXML(sessionTypes[0]) + "</string>\n")
+	} else if len(sessionTypes) > 1 {
+		b.WriteString("  <key>LimitLoadToSessionType</key>\n")
+		b.WriteString("  <array>\n")
+		for _, st := range sessionTypes {
+			b.WriteString("    <string>" + escapePlistXML(st) + "</string>\n")
+		}
+		b.WriteString("  </array>\n")
+	}
+	var assocIDs []string
+	for _, bid := range opts.AssociatedBundleIdentifiers {
+		if trimmed := strings.TrimSpace(bid); trimmed != "" {
+			assocIDs = append(assocIDs, trimmed)
+		}
+	}
+	if len(assocIDs) > 0 {
+		b.WriteString("  <key>AssociatedBundleIdentifiers</key>\n")
+		b.WriteString("  <array>\n")
+		for _, bid := range assocIDs {
+			b.WriteString("    <string>" + escapePlistXML(bid) + "</string>\n")
+		}
+		b.WriteString("  </array>\n")
 	}
 	if cleanLog := strings.TrimSpace(opts.LogPath); cleanLog != "" {
 		b.WriteString("  <key>StandardOutPath</key>\n")
@@ -142,6 +187,7 @@ func ParseLaunchAgentPlistFull(raw []byte) (LaunchAgentPlistMeta, error) {
 	inTopDict := false
 	curKey := ""
 	expectKey := false
+	arrayKey := ""
 	inArray := false
 
 	for {
@@ -172,8 +218,9 @@ func ParseLaunchAgentPlistFull(raw []byte) (LaunchAgentPlistMeta, error) {
 					expectKey = true
 				}
 			case "array":
-				if inTopDict && expectKey && curKey == "ProgramArguments" && depth == dictDepth+1 {
+				if inTopDict && expectKey && (curKey == "ProgramArguments" || curKey == "LimitLoadToSessionType" || curKey == "AssociatedBundleIdentifiers") && depth == dictDepth+1 {
 					inArray = true
+					arrayKey = curKey
 				}
 			case "true", "false":
 				if inTopDict && expectKey && !inArray && depth == dictDepth+1 {
@@ -199,13 +246,33 @@ func ParseLaunchAgentPlistFull(raw []byte) (LaunchAgentPlistMeta, error) {
 				}
 				depth--
 				if inArray {
-					meta.ProgramArgs = append(meta.ProgramArgs, val)
+					switch arrayKey {
+					case "ProgramArguments":
+						meta.ProgramArgs = append(meta.ProgramArgs, val)
+					case "LimitLoadToSessionType":
+						if trimmed := strings.TrimSpace(val); trimmed != "" {
+							meta.LimitLoadToSessionTypes = append(meta.LimitLoadToSessionTypes, trimmed)
+							if meta.LimitLoadToSessionType == "" {
+								meta.LimitLoadToSessionType = trimmed
+							} else {
+								meta.LimitLoadToSessionType += "," + trimmed
+							}
+						}
+					case "AssociatedBundleIdentifiers":
+						if trimmed := strings.TrimSpace(val); trimmed != "" {
+							meta.AssociatedBundleIdentifiers = append(meta.AssociatedBundleIdentifiers, trimmed)
+						}
+					}
 				} else if inTopDict && expectKey && depth == dictDepth {
 					switch curKey {
 					case "Label":
 						meta.Label = strings.TrimSpace(val)
 					case "LimitLoadToSessionType":
-						meta.LimitLoadToSessionType = strings.TrimSpace(val)
+						trimmed := strings.TrimSpace(val)
+						meta.LimitLoadToSessionType = trimmed
+						if trimmed != "" {
+							meta.LimitLoadToSessionTypes = []string{trimmed}
+						}
 					case "StandardOutPath":
 						meta.LogPath = strings.TrimSpace(val)
 					case "StandardErrorPath":
@@ -227,6 +294,7 @@ func ParseLaunchAgentPlistFull(raw []byte) (LaunchAgentPlistMeta, error) {
 		case xml.EndElement:
 			if el.Name.Local == "array" && inArray && depth == dictDepth+1 {
 				inArray = false
+				arrayKey = ""
 				expectKey = false
 			} else if el.Name.Local == "dict" && inTopDict && depth == dictDepth {
 				inTopDict = false

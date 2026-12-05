@@ -229,7 +229,10 @@ func (a *App) startup(ctx context.Context) {
 		})
 	})
 	if stdruntime.GOOS == "darwin" {
-		go EnsureDesktopAutostartPlistSynced()
+		go func() {
+			EnsureDesktopAutostartPlistSynced()
+			EnsureDarwinAquaAgentPlistSynced()
+		}()
 	}
 	go func() {
 		_, _ = a.GetDashboard()
@@ -1103,11 +1106,31 @@ func (a *App) ApplyConfig(cfg tunnel.ServiceConfig) (ApplyResult, error) {
 }
 
 func (a *App) runServiceInstallWithApplyPayload(cfg tunnel.ServiceConfig, preserveTok, preserveSrvTok bool, preserveRelays []string) error {
+	return a.runServiceInstallWithApplyPayloadMode(cfg, preserveTok, preserveSrvTok, preserveRelays, false)
+}
+
+func (a *App) runServiceInstallWithApplyPayloadMode(cfg tunnel.ServiceConfig, preserveTok, preserveSrvTok bool, preserveRelays []string, forceReinstall bool) error {
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
 		return fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录或位于 build/stage/windows-%s", stdruntime.GOARCH)
 	}
 	a.tunnelExeCache.Store(svcExe)
+	if stdruntime.GOOS == "darwin" {
+		if strings.TrimSpace(cfg.DefaultLoginUser) == "" {
+			cfg.DefaultLoginUser = currentHostUserShortName()
+		}
+		if strings.TrimSpace(cfg.DarwinAppExeDir) == "" {
+			if selfExe, err := os.Executable(); err == nil {
+				if resolved, rErr := filepath.EvalSymlinks(selfExe); rErr == nil && strings.TrimSpace(resolved) != "" {
+					selfExe = resolved
+				}
+				cfg.DarwinAppExeDir = filepath.Dir(selfExe)
+			}
+		}
+		if strings.TrimSpace(cfg.StateDir) == "" {
+			cfg.StateDir = tunnel.DefaultStateDir()
+		}
+	}
 	if IsProcessElevated() {
 		if preserveTok || preserveSrvTok || len(preserveRelays) > 0 {
 			info, _ := tunnel.QueryServiceStatus()
@@ -1149,7 +1172,11 @@ func (a *App) runServiceInstallWithApplyPayload(cfg tunnel.ServiceConfig, preser
 	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
 		return err
 	}
-	_, err = RunElevatedCommand(svcExe, []string{"service", "apply-file", "-file", tmpPath, "-install=true"})
+	args := []string{"service", "apply-file", "-file", tmpPath, "-install=true"}
+	if forceReinstall {
+		args = append(args, "-force-reinstall=true")
+	}
+	_, err = RunElevatedCommand(svcExe, args)
 	return err
 }
 
@@ -1192,6 +1219,9 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 		}
 		return a.collectSnapshot(false)
 
+	case "upgrade_system_daemon":
+		return a.upgradeOrRepairDarwinSystemDaemon()
+
 	case "start", "stop", "restart":
 		if err := a.runTunnelServiceVerb(action); err != nil {
 			return DashboardSnapshot{}, err
@@ -1222,8 +1252,32 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 	}
 }
 
+func (a *App) upgradeOrRepairDarwinSystemDaemon() (DashboardSnapshot, error) {
+	if stdruntime.GOOS != "darwin" {
+		return DashboardSnapshot{}, errors.New("仅 macOS 支持系统级后台服务升级")
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	cfg := snap.Config
+	if strings.TrimSpace(cfg.ServerAddr) == "" {
+		return DashboardSnapshot{}, errors.New("请先保存一次服务器与房间配置，再安装系统级后台服务")
+	}
+	preserveTok, preserveSrvTok := a.resolvePreserveEmptyFlags(cfg)
+	preserveRelays := a.resolvePreserveEmptyRelayAddrs(cfg)
+	if err := a.runServiceInstallWithApplyPayloadMode(cfg, preserveTok, preserveSrvTok, preserveRelays, true); err != nil {
+		return DashboardSnapshot{}, err
+	}
+	return a.collectSnapshot(false)
+}
+
 func (a *App) runTunnelServiceVerb(verb string) error {
 	if verb == "start" || verb == "restart" {
+		if stdruntime.GOOS == "darwin" && QueryMacPermissions().SystemDaemonNeedsRepair {
+			_, err := a.upgradeOrRepairDarwinSystemDaemon()
+			return err
+		}
 		if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed && serviceBinaryNeedsRepair(info.BinaryPath) {
 			if repairedCfg, ok := buildRepairServiceConfig(info); ok {
 				return a.runServiceInstallWithCfg(repairedCfg)
@@ -1534,11 +1588,18 @@ func (a *App) SetServiceAutostart(enabled bool) (DashboardSnapshot, error) {
 		}
 	}
 
-	if IsProcessElevated() || stdruntime.GOOS == "darwin" {
+	if IsProcessElevated() {
 		if err := tunnel.SetInstalledServiceAutostart(enabled); err != nil {
 			return DashboardSnapshot{}, err
 		}
 		return a.collectSnapshot(false)
+	}
+	if stdruntime.GOOS == "darwin" {
+		if err := tunnel.SetInstalledServiceAutostart(enabled); err == nil {
+			return a.collectSnapshot(false)
+		} else if !tunnel.IsAccessDeniedError(err) {
+			return DashboardSnapshot{}, err
+		}
 	}
 
 	svcExe := FindTunnelBinaryPath()

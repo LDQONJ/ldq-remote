@@ -380,7 +380,6 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
 	if p.HostOS == "darwin" {
 		p.SessionProtocol = SessionProtocolDirectStream
-		p.AutoUnlockWindows = false
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
 	}

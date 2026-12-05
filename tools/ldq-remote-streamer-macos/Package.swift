@@ -44,6 +44,8 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("Carbon"),
             ]
         ),
         .testTarget(

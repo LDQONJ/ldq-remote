@@ -38,6 +38,8 @@ func main() {
 		runServiceCmd(os.Args[2:])
 	case "vdd":
 		runVddCmd(os.Args[2:])
+	case "session-agent":
+		runSessionAgent(ctx, os.Args[2:])
 	case "desktop-launch":
 		runDesktopLaunch(os.Args[2:])
 	case "client":
@@ -329,6 +331,7 @@ func runServiceApplyFile(args []string) {
 	fs := flag.NewFlagSet("service apply-file", flag.ExitOnError)
 	filePath := fs.String("file", "", "配置 JSON 文件路径")
 	installIfOffline := fs.Bool("install", true, "服务未就绪时自动安装或更新服务")
+	forceReinstall := fs.Bool("force-reinstall", false, "跳过在线热更新通道并重新部署服务与配置")
 	_ = fs.Parse(args)
 
 	cleanPath := strings.TrimSpace(*filePath)
@@ -362,23 +365,25 @@ func runServiceApplyFile(args []string) {
 		log.Fatalf("配置校验失败: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	resp, pipeErr := tunnel.CallControlPipe(ctx, tunnel.ControlPipeName, tunnel.PipeRequest{
-		Action:                   tunnel.PipeActionApplyConfig,
-		Config:                   &rawCfg,
-		PreserveEmptyToken:       wrapped.PreserveEmptyToken,
-		PreserveEmptyServerToken: wrapped.PreserveEmptyServerToken,
-		PreserveEmptyRelayAddrs:  wrapped.PreserveEmptyRelayAddrs,
-	})
-	if pipeErr == nil {
-		if !resp.OK {
-			log.Fatalf("应用配置失败: %s", resp.Error)
+	if !*forceReinstall {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		resp, pipeErr := tunnel.CallControlPipe(ctx, tunnel.ControlPipeName, tunnel.PipeRequest{
+			Action:                   tunnel.PipeActionApplyConfig,
+			Config:                   &rawCfg,
+			PreserveEmptyToken:       wrapped.PreserveEmptyToken,
+			PreserveEmptyServerToken: wrapped.PreserveEmptyServerToken,
+			PreserveEmptyRelayAddrs:  wrapped.PreserveEmptyRelayAddrs,
+		})
+		cancel()
+		if pipeErr == nil {
+			if !resp.OK {
+				log.Fatalf("应用配置失败: %s", resp.Error)
+			}
+			return
 		}
-		return
-	}
-	if !*installIfOffline {
-		log.Fatalf("连接服务控制通道失败: %v", pipeErr)
+		if !*installIfOffline {
+			log.Fatalf("连接服务控制通道失败: %v", pipeErr)
+		}
 	}
 
 	if wrapped.PreserveEmptyToken || wrapped.PreserveEmptyServerToken || len(wrapped.PreserveEmptyRelayAddrs) > 0 {
@@ -389,6 +394,10 @@ func runServiceApplyFile(args []string) {
 		}
 		if diskCfg, dErr := tunnel.LoadServiceConfig(tunnel.ServiceConfigPath(existing.StateDir)); dErr == nil {
 			existing = diskCfg
+		} else if strings.TrimSpace(rawCfg.StateDir) != "" && filepath.Clean(rawCfg.StateDir) != filepath.Clean(existing.StateDir) {
+			if userCfg, uErr := tunnel.LoadServiceConfig(tunnel.ServiceConfigPath(rawCfg.StateDir)); uErr == nil {
+				existing = userCfg
+			}
 		}
 		tunnel.PreserveRedactedConfigSecrets(&rawCfg, existing, wrapped.PreserveEmptyToken, wrapped.PreserveEmptyServerToken, wrapped.PreserveEmptyRelayAddrs)
 	}
@@ -397,7 +406,11 @@ func runServiceApplyFile(args []string) {
 		log.Fatalf("配置校验失败: %v", err)
 	}
 
-	if _, err := tunnel.InstallService(norm.ToInstallOptions(true)); err != nil {
+	opts := norm.ToInstallOptions(true)
+	if strings.TrimSpace(rawCfg.StateDir) != "" {
+		opts.SourceUserStateDir = rawCfg.StateDir
+	}
+	if _, err := tunnel.InstallService(opts); err != nil {
 		log.Fatalf("更新并启动服务失败: %v", err)
 	}
 }
@@ -494,6 +507,7 @@ func runServiceInstall(args []string) {
 	delayed := fs.Bool("delayed", false, "延迟开机自启动 (等待网络就绪)")
 	startNow := fs.Bool("start", true, "安装完成后立即启动服务")
 	installVDD := fs.Bool("vdd", true, "若未安装虚拟屏驱动则一并安装 (x64 用 ParsecVDA，ARM64 用 MttVDD)")
+	userAgentOnly := fs.Bool("user-agent", false, "macOS 仅安装当前用户登录态 LaunchAgent（不安装系统级 LaunchDaemon）")
 	_ = fs.Parse(args)
 
 	if *hf.server == "" {
@@ -542,14 +556,15 @@ func runServiceInstall(args []string) {
 		AutoPinClients:      *hf.autoPin,
 		DelayedAutoStart:    *delayed,
 		StartNow:            *startNow,
+		UserAgentOnly:       *userAgentOnly,
 	}
 
 	info, err := tunnel.InstallService(opts)
 	if err != nil {
-		log.Fatalf("安装 Windows 服务失败: %v", err)
+		log.Fatalf("安装后台服务失败: %v", err)
 	}
 
-	fmt.Printf("✅ 已安装 Windows SYSTEM 服务: %s (%s)\n", info.Name, info.State)
+	fmt.Printf("✅ 已安装后台服务: %s (%s)\n", info.Name, info.State)
 	fmt.Printf("   启动类型: %s\n", info.StartType)
 	fmt.Printf("   状态目录: %s\n", resolvedStateDir)
 	fmt.Printf("   服务日志: %s\n", info.LogPath)
@@ -600,6 +615,16 @@ func printServiceUsage() {
     ldq-remote-service service stop            停止服务
     ldq-remote-service service restart         重启服务
     ldq-remote-service service uninstall       停止并卸载服务`)
+}
+
+func runSessionAgent(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("session-agent", flag.ExitOnError)
+	stateDir := fs.String("state-dir", "", "系统状态目录")
+	sessionType := fs.String("session-type", "", "会话类型 (LoginWindow | Aqua)")
+	_ = fs.Parse(args)
+	if err := tunnel.RunDarwinSessionAgentWithType(ctx, strings.TrimSpace(*stateDir), strings.TrimSpace(*sessionType)); err != nil {
+		log.Fatalf("macOS 会话代理退出失败: %v", err)
+	}
 }
 
 func runDesktopLaunch(args []string) {

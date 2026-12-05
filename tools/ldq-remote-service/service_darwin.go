@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,76 +23,471 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func launchdPlistPath() (string, error) {
+const (
+	darwinSystemDaemonPlistPath       = "/Library/LaunchDaemons/" + LaunchdAgentLabel + ".plist"
+	darwinLoginWindowAgentPlistPath   = "/Library/LaunchAgents/" + LaunchdLoginWindowAgentLabel + ".plist"
+	darwinSystemSessionAgentPlistPath = "/Library/LaunchAgents/" + LaunchdSessionAgentLabel + ".plist"
+	DarwinSystemSessionAgentPlistPath = darwinSystemSessionAgentPlistPath
+	DarwinLoginWindowAgentPlistPath   = darwinLoginWindowAgentPlistPath
+)
+
+func fileExistsRegular(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func isDarwinSystemDaemonInstalled() bool {
+	return fileExistsRegular(darwinSystemDaemonPlistPath)
+}
+
+func isDarwinDaemonRunning() bool {
+	if !isDarwinSystemDaemonInstalled() {
+		return false
+	}
+	_, running, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel)
+	return running
+}
+
+func resolveDarwinPreferredStateDir() string {
+	if os.Geteuid() == 0 || isDarwinSystemDaemonInstalled() {
+		return DarwinSystemStateDir
+	}
+	return ""
+}
+
+func resolveDarwinPreferredLogPath() string {
+	if os.Geteuid() == 0 || isDarwinSystemDaemonInstalled() {
+		return DarwinSystemLogPath
+	}
+	return ""
+}
+
+func legacyUserLaunchdPlistPathForHome(home string) string {
+	if strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", LaunchdAgentLabel+".plist")
+}
+
+func legacyUserLaunchdPlistPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", fmt.Errorf("无法获取用户主目录: %w", err)
 	}
-	return filepath.Join(home, "Library", "LaunchAgents", LaunchdAgentLabel+".plist"), nil
+	return legacyUserLaunchdPlistPathForHome(home), nil
 }
 
-func launchdServiceTarget() string {
-	return launchdTargetForLabel(LaunchdAgentLabel)
+func resolveDarwinConfiguredLoginUser(explicit string) string {
+	if clean := strings.TrimSpace(explicit); clean != "" && clean != "root" {
+		return clean
+	}
+	if cfg, err := LoadServiceConfig(ServiceConfigPath(DarwinSystemStateDir)); err == nil {
+		if clean := strings.TrimSpace(cfg.DefaultLoginUser); clean != "" && clean != "root" {
+			return clean
+		}
+	}
+	if su := strings.TrimSpace(os.Getenv("SUDO_USER")); su != "" && su != "root" {
+		return su
+	}
+	if uid, ok := currentDarwinConsoleUID(); ok && uid > 0 {
+		if u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); err == nil && u != nil && u.Username != "" && u.Username != "root" {
+			return u.Username
+		}
+	}
+	if u, err := user.Current(); err == nil && u != nil && u.Username != "" && u.Username != "root" {
+		return u.Username
+	}
+	return ""
 }
 
-func resolveDarwinServiceExecutable(explicit string) (string, error) {
+func QueryDarwinFileVaultActive() bool {
+	cmd := exec.Command("/usr/bin/fdesetup", "isactive")
+	err := cmd.Run()
+	return err == nil
+}
+
+func copyFileAtomicMode(srcPath, dstPath string, perm os.FileMode) error {
+	srcClean := filepath.Clean(strings.TrimSpace(srcPath))
+	dstClean := filepath.Clean(strings.TrimSpace(dstPath))
+	if srcClean == "" || dstClean == "" {
+		return errors.New("源路径或目标路径为空")
+	}
+	if srcClean == dstClean {
+		_ = os.Chmod(dstClean, perm)
+		return nil
+	}
+	in, err := os.Open(srcClean)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dstClean), 0o755); err != nil {
+		return err
+	}
+	tmpPath := dstClean + ".tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	_ = os.Chmod(tmpPath, perm)
+	_ = os.Chown(tmpPath, 0, 0)
+	if err := os.Rename(tmpPath, dstClean); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func resolveDarwinSourceBinaryPaths(explicit string) (svcExe, streamerExe, appExeDir string, err error) {
 	if clean := strings.TrimSpace(explicit); clean != "" {
-		abs, err := filepath.Abs(clean)
-		if err != nil {
-			return "", err
+		abs, aErr := filepath.Abs(clean)
+		if aErr != nil {
+			return "", "", "", aErr
 		}
 		if IsDesktopGUIBinaryName(abs) {
-			return "", fmt.Errorf("拒绝将桌面端 GUI 程序注册为后台服务 (%s)，请使用 ldq-remote-service", filepath.Base(abs))
+			return "", "", "", fmt.Errorf("拒绝将桌面端 GUI 程序注册为后台服务 (%s)，请使用 ldq-remote-service", filepath.Base(abs))
 		}
-		if st, err := os.Stat(abs); err != nil || st.IsDir() {
-			return "", fmt.Errorf("后台服务程序不存在: %s", abs)
+		if !fileExistsRegular(abs) {
+			return "", "", "", fmt.Errorf("后台服务程序不存在: %s", abs)
 		}
-		return abs, nil
+		svcExe = abs
+	} else {
+		exe, eErr := os.Executable()
+		if eErr != nil {
+			return "", "", "", eErr
+		}
+		abs, _ := filepath.Abs(exe)
+		if IsDesktopGUIBinaryName(abs) {
+			cand := filepath.Join(filepath.Dir(abs), "ldq-remote-service")
+			if fileExistsRegular(cand) {
+				abs = cand
+			} else {
+				return "", "", "", errors.New("请使用 ldq-remote-service 安装后台服务")
+			}
+		}
+		svcExe = abs
 	}
-	exe, err := os.Executable()
+
+	dir := filepath.Dir(svcExe)
+	sysBinDir := filepath.Join(DarwinSystemStateDir, "bin")
+	if filepath.Clean(dir) != filepath.Clean(sysBinDir) {
+		appExeDir = dir
+	}
+	for _, cand := range []string{
+		filepath.Join(dir, "ldq-remote-streamer"),
+		filepath.Join(appExeDir, "ldq-remote-streamer"),
+		"/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-streamer",
+		filepath.Join(sysBinDir, "ldq-remote-streamer"),
+	} {
+		if strings.TrimSpace(cand) != "" && fileExistsRegular(cand) {
+			streamerExe = cand
+			break
+		}
+	}
+	return svcExe, streamerExe, appExeDir, nil
+}
+
+func migrateUserStateToSystemDirOnce(srcDir, dstDir string) {
+	if strings.TrimSpace(dstDir) == "" || strings.TrimSpace(srcDir) == "" {
+		return
+	}
+	if filepath.Clean(srcDir) == filepath.Clean(dstDir) {
+		return
+	}
+	// Preserve existing system host identity if already initialized.
+	if fileExistsRegular(filepath.Join(dstDir, "host_identity.json")) {
+		return
+	}
+	migrateLegacyStateDir(srcDir, dstDir)
+	if entries, err := os.ReadDir(dstDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			_ = RestrictFileToServiceAdmins(filepath.Join(dstDir, e.Name()))
+		}
+	}
+}
+
+func cleanupLegacyUserLaunchAgentForUser(loginUser, explicitUserDir string) {
+	var candidates []string
+	var targetUID string
+
+	if strings.TrimSpace(explicitUserDir) != "" {
+		clean := filepath.Clean(explicitUserDir)
+		// ~/Library/Application Support/ldq-remote -> ~
+		home := filepath.Dir(filepath.Dir(filepath.Dir(clean)))
+		if p := legacyUserLaunchdPlistPathForHome(home); p != "" {
+			candidates = append(candidates, p)
+		}
+	}
+	if cleanUser := strings.TrimSpace(loginUser); cleanUser != "" && cleanUser != "root" {
+		if u, err := user.Lookup(cleanUser); err == nil && u != nil {
+			targetUID = u.Uid
+			if p := legacyUserLaunchdPlistPathForHome(u.HomeDir); p != "" {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	if uid, ok := currentDarwinConsoleUID(); ok && uid > 0 && targetUID == "" {
+		targetUID = strconv.FormatUint(uint64(uid), 10)
+		if u, err := user.LookupId(targetUID); err == nil && u != nil {
+			if p := legacyUserLaunchdPlistPathForHome(u.HomeDir); p != "" {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+
+	seen := make(map[string]bool)
+	for _, plistPath := range candidates {
+		if plistPath == "" || seen[plistPath] {
+			continue
+		}
+		seen[plistPath] = true
+		if fileExistsRegular(plistPath) {
+			if targetUID != "" {
+				_, _ = runLaunchctl("bootout", "gui/"+targetUID+"/"+LaunchdAgentLabel)
+			}
+			_ = os.Remove(plistPath)
+		}
+	}
+}
+
+func resolveDarwinSysDaemonServiceExe(explicit string) (string, error) {
+	sysSvc := filepath.Join(DarwinSystemStateDir, "bin", "ldq-remote-service")
+	if clean := strings.TrimSpace(explicit); clean != "" && filepath.Clean(clean) != filepath.Clean(sysSvc) {
+		return clean, nil
+	}
+	if fileExistsRegular(sysSvc) {
+		return sysSvc, nil
+	}
+	svcExe, _, _, err := resolveDarwinSourceBinaryPaths(explicit)
+	return svcExe, err
+}
+
+func writeDarwinSystemPlists(daemonExePath string, cfg ServiceConfig) error {
+	if err := os.MkdirAll(filepath.Dir(darwinSystemDaemonPlistPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(darwinLoginWindowAgentPlistPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(DarwinSystemLogPath), 0o755); err != nil {
+		return err
+	}
+	_ = os.Chown(filepath.Dir(DarwinSystemLogPath), 0, macAdminGroupID)
+	_ = os.Chmod(filepath.Dir(DarwinSystemLogPath), 0o755)
+
+	runArgs, err := BuildServiceRunArgs(cfg.ToInstallOptions(!cfg.DisableBootAutostart))
 	if err != nil {
-		return "", err
+		return err
 	}
-	abs, err := filepath.Abs(exe)
+	bootAuto := !cfg.DisableBootAutostart
+	daemonBytes, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                       LaunchdAgentLabel,
+		ExePath:                     daemonExePath,
+		Args:                        runArgs,
+		LogPath:                     DarwinSystemLogPath,
+		RunAtLoad:                   bootAuto,
+		KeepAlive:                   bootAuto,
+		AssociatedBundleIdentifiers: []string{DarwinDesktopBundleID},
+	})
 	if err != nil {
-		return "", err
+		return err
 	}
-	if IsDesktopGUIBinaryName(abs) {
-		cand := filepath.Join(filepath.Dir(abs), "ldq-remote-service")
-		if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
-			return cand, nil
+	if wErr := os.WriteFile(darwinSystemDaemonPlistPath, daemonBytes, 0o644); wErr != nil {
+		return fmt.Errorf("写入系统 LaunchDaemon 配置失败: %w", wErr)
+	}
+	_ = os.Chown(darwinSystemDaemonPlistPath, 0, 0)
+
+	// Clean up legacy shared /Library/LaunchAgents/com.ldq.remote.agent.plist which conflicted across UIDs on log paths and TCC.
+	if fileExistsRegular(darwinSystemSessionAgentPlistPath) {
+		if uid, ok := currentDarwinConsoleUID(); ok && uid > 0 {
+			_, _ = runLaunchctl("bootout", "gui/"+strconv.FormatUint(uint64(uid), 10)+"/"+LaunchdSessionAgentLabel)
 		}
-		return "", fmt.Errorf("请使用 ldq-remote-service 安装后台服务")
+		_ = os.Remove(darwinSystemSessionAgentPlistPath)
 	}
-	return abs, nil
+
+	loginAgentBytes, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                       LaunchdLoginWindowAgentLabel,
+		ExePath:                     daemonExePath,
+		Args:                        []string{"session-agent", "-session-type=LoginWindow", "-state-dir=" + DarwinSystemStateDir},
+		RunAtLoad:                   true,
+		KeepAlive:                   true,
+		LimitLoadToSessionTypes:     []string{"LoginWindow"},
+		AssociatedBundleIdentifiers: []string{DarwinDesktopBundleID},
+	})
+	if err != nil {
+		return err
+	}
+	if wErr := os.WriteFile(darwinLoginWindowAgentPlistPath, loginAgentBytes, 0o644); wErr != nil {
+		return fmt.Errorf("写入 LoginWindow 会话代理配置失败: %w", wErr)
+	}
+	_ = os.Chown(darwinLoginWindowAgentPlistPath, 0, 0)
+
+	loginUser := resolveDarwinConfiguredLoginUser(cfg.DefaultLoginUser)
+	aquaExe := resolveDarwinAquaSessionAgentExe(cfg.DarwinAppExeDir, daemonExePath)
+	if uErr := writeUserAquaSessionAgentPlist(loginUser, aquaExe); uErr != nil {
+		log.Printf("[service] ⚠️ 写入用户 Aqua 会话代理配置失败 (user=%q): %v", loginUser, uErr)
+	}
+
+	if bootAuto {
+		_ = EnableLaunchdJob(launchdSystemDomain(), LaunchdAgentLabel)
+	}
+	return nil
 }
 
-func isLaunchdAgentLoaded() (loaded bool, running bool) {
-	l, r, _ := LaunchdJobInfo(LaunchdAgentLabel)
-	return l, r
+// DarwinUserSessionAgentPlistPath returns ~/Library/LaunchAgents/com.ldq.remote.agent.plist for the current user.
+func DarwinUserSessionAgentPlistPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("无法获取用户主目录: %w", err)
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", LaunchdSessionAgentLabel+".plist"), nil
 }
 
-func resolveExistingOrPreferredDarwinServiceExe(plistPath, explicitExe string) (string, error) {
-	if clean := strings.TrimSpace(explicitExe); clean != "" {
-		return resolveDarwinServiceExecutable(clean)
+// RenderDarwinAquaSessionAgentPlist renders the per-user Aqua LaunchAgent plist for com.ldq.remote.agent.
+func RenderDarwinAquaSessionAgentPlist(exePath string) ([]byte, error) {
+	return RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                       LaunchdSessionAgentLabel,
+		ExePath:                     strings.TrimSpace(exePath),
+		Args:                        []string{"session-agent", "-session-type=Aqua", "-state-dir=" + DarwinSystemStateDir},
+		RunAtLoad:                   true,
+		KeepAlive:                   true,
+		LimitLoadToSessionType:      "Aqua",
+		AssociatedBundleIdentifiers: []string{DarwinDesktopBundleID},
+	})
+}
+
+func resolveDarwinAquaSessionAgentExe(appExeDir, fallbackDaemonExe string) string {
+	var cands []string
+	if clean := strings.TrimSpace(appExeDir); clean != "" {
+		cands = append(cands, filepath.Join(clean, "ldq-remote-service"))
 	}
-	if exe, err := resolveDarwinServiceExecutable(""); err == nil && exe != "" {
-		return exe, nil
-	}
-	if raw, err := os.ReadFile(plistPath); err == nil {
-		if _, progArgs, _, pErr := ParseLaunchAgentPlist(raw); pErr == nil && len(progArgs) > 0 {
-			return resolveDarwinServiceExecutable(progArgs[0])
+	cands = append(cands,
+		"/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service",
+		fallbackDaemonExe,
+	)
+	for _, c := range cands {
+		if strings.TrimSpace(c) != "" && fileExistsRegular(c) {
+			return c
 		}
 	}
-	return "", errors.New("无法定位 ldq-remote-service 可执行文件")
+	return fallbackDaemonExe
 }
 
-func writeDarwinServicePlist(exePath string, cfg ServiceConfig) (string, error) {
+func darwinSessionAgentPlistPathForUID(uid uint32) string {
+	if u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); err == nil && u != nil && strings.TrimSpace(u.HomeDir) != "" {
+		cand := filepath.Join(u.HomeDir, "Library", "LaunchAgents", LaunchdSessionAgentLabel+".plist")
+		if fileExistsRegular(cand) {
+			return cand
+		}
+	}
+	if fileExistsRegular(darwinSystemSessionAgentPlistPath) {
+		return darwinSystemSessionAgentPlistPath
+	}
+	return ""
+}
+
+func ensureDirOwnedByUser(dir string, uid, gid int) error {
+	var missing []string
+	cur := dir
+	for cur != "" && cur != "/" && cur != "." {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+		cur = filepath.Dir(cur)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		_ = os.Chown(missing[i], uid, gid)
+		_ = os.Chmod(missing[i], 0o755)
+	}
+	return nil
+}
+
+func writeUserAquaSessionAgentPlist(loginUser, exePath string) error {
+	cleanUser := strings.TrimSpace(loginUser)
+	var u *user.User
+	var err error
+	if cleanUser != "" && cleanUser != "root" {
+		u, err = user.Lookup(cleanUser)
+	} else if cid, ok := currentDarwinConsoleUID(); ok && cid > 0 {
+		u, err = user.LookupId(strconv.FormatUint(uint64(cid), 10))
+	}
+	if err != nil || u == nil || strings.TrimSpace(u.HomeDir) == "" {
+		if err != nil {
+			return err
+		}
+		return errors.New("未识别到桌面登录用户")
+	}
+
+	uid, _ := strconv.Atoi(u.Uid)
+	gid, _ := strconv.Atoi(u.Gid)
+	launchAgentsDir := filepath.Join(u.HomeDir, "Library", "LaunchAgents")
+	if os.Geteuid() == 0 && uid > 0 {
+		if mkErr := ensureDirOwnedByUser(launchAgentsDir, uid, gid); mkErr != nil {
+			return mkErr
+		}
+	} else if mkErr := os.MkdirAll(launchAgentsDir, 0o755); mkErr != nil {
+		return mkErr
+	}
+
+	data, err := RenderDarwinAquaSessionAgentPlist(exePath)
+	if err != nil {
+		return err
+	}
+	plistPath := filepath.Join(launchAgentsDir, LaunchdSessionAgentLabel+".plist")
+	if wErr := os.WriteFile(plistPath, data, 0o644); wErr != nil {
+		return wErr
+	}
+	if os.Geteuid() == 0 && uid > 0 {
+		_ = os.Chown(plistPath, uid, gid)
+		_ = os.Chmod(plistPath, 0o644)
+	}
+	_ = EnableLaunchdJob("gui/"+u.Uid, LaunchdSessionAgentLabel)
+	return nil
+}
+
+func bootstrapActiveConsoleSessionAgent() {
+	if uid, ok := currentDarwinConsoleUID(); ok {
+		if uid > 0 {
+			domain := "gui/" + strconv.FormatUint(uint64(uid), 10)
+			target := launchdDomainTarget(domain, LaunchdSessionAgentLabel)
+			_ = EnableLaunchdJob(domain, LaunchdSessionAgentLabel)
+			if plistPath := darwinSessionAgentPlistPathForUID(uid); plistPath != "" {
+				_, _ = runLaunchctl("bootout", target)
+				_, _ = runLaunchctl("bootstrap", domain, plistPath)
+				_, _ = runLaunchctl("kickstart", "-k", target)
+			}
+		} else if fileExistsRegular(darwinLoginWindowAgentPlistPath) {
+			lwTarget := launchdDomainTarget("loginwindow", LaunchdLoginWindowAgentLabel)
+			_, _ = runLaunchctl("bootout", lwTarget)
+			_, _ = runLaunchctl("bootstrap", "loginwindow", darwinLoginWindowAgentPlistPath)
+			_, _ = runLaunchctl("kickstart", "-k", lwTarget)
+		}
+	}
+}
+
+func writeLegacyUserServicePlist(exePath string, cfg ServiceConfig) (string, error) {
 	runArgs, err := BuildServiceRunArgs(cfg.ToInstallOptions(!cfg.DisableBootAutostart))
 	if err != nil {
 		return "", err
 	}
-	plistPath, err := launchdPlistPath()
+	plistPath, err := legacyUserLaunchdPlistPath()
 	if err != nil {
 		return "", err
 	}
@@ -121,86 +519,236 @@ func writeDarwinServicePlist(exePath string, cfg ServiceConfig) (string, error) 
 }
 
 func syncDarwinServicePlist(cfg ServiceConfig, explicitExe string) error {
-	plistPath, err := launchdPlistPath()
+	if isDarwinSystemDaemonInstalled() || os.Geteuid() == 0 {
+		daemonExe, err := resolveDarwinSysDaemonServiceExe(explicitExe)
+		if err != nil {
+			return err
+		}
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("修改系统级 Daemon 启动配置需要管理员权限: %w", os.ErrPermission)
+		}
+		return writeDarwinSystemPlists(daemonExe, cfg)
+	}
+	plistPath, err := legacyUserLaunchdPlistPath()
 	if err != nil {
 		return err
 	}
-	if _, statErr := os.Stat(plistPath); errors.Is(statErr, os.ErrNotExist) {
+	if !fileExistsRegular(plistPath) {
 		return nil
 	}
-	exePath, err := resolveExistingOrPreferredDarwinServiceExe(plistPath, explicitExe)
-	if err != nil {
-		return err
+	svcExe := strings.TrimSpace(explicitExe)
+	if svcExe == "" {
+		if raw, rErr := os.ReadFile(plistPath); rErr == nil {
+			if _, progArgs, _, pErr := ParseLaunchAgentPlist(raw); pErr == nil && len(progArgs) > 0 {
+				svcExe = progArgs[0]
+			}
+		}
 	}
-	_, err = writeDarwinServicePlist(exePath, cfg)
+	if svcExe == "" {
+		resolved, _, _, rErr := resolveDarwinSourceBinaryPaths("")
+		if rErr != nil {
+			return rErr
+		}
+		svcExe = resolved
+	}
+	_, err = writeLegacyUserServicePlist(svcExe, cfg)
 	return err
 }
 
 func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
-	exePath, err := resolveDarwinServiceExecutable(opts.ServiceExePath)
-	if err != nil {
-		return ServiceStatusInfo{}, err
-	}
-	stateDir, err := ResolveServiceStateDir(opts.StateDir)
-	if err != nil {
-		return ServiceStatusInfo{}, err
-	}
-	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
-		return ServiceStatusInfo{}, mkErr
+	if opts.UserAgentOnly && os.Geteuid() != 0 {
+		svcExe, _, appExeDir, err := resolveDarwinSourceBinaryPaths(opts.ServiceExePath)
+		if err != nil {
+			return ServiceStatusInfo{}, err
+		}
+		stateDir, err := ResolveServiceStateDir(opts.StateDir)
+		if err != nil {
+			return ServiceStatusInfo{}, err
+		}
+		if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+			return ServiceStatusInfo{}, mkErr
+		}
+		opts.StateDir = stateDir
+		if strings.TrimSpace(opts.DarwinAppExeDir) == "" {
+			opts.DarwinAppExeDir = appExeDir
+		}
+		norm, err := ServiceConfigFromInstallOptions(opts).Normalized()
+		if err != nil {
+			return ServiceStatusInfo{}, err
+		}
+		if sErr := SaveServiceConfigAtomic(ServiceConfigPath(stateDir), norm); sErr != nil {
+			return ServiceStatusInfo{}, fmt.Errorf("保存服务配置失败: %w", sErr)
+		}
+		plistPath, err := writeLegacyUserServicePlist(svcExe, norm)
+		if err != nil {
+			return ServiceStatusInfo{}, err
+		}
+		if opts.StartNow {
+			_, _ = runLaunchctl("bootout", launchdTargetForLabel(LaunchdAgentLabel))
+			if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
+				return ServiceStatusInfo{}, fmt.Errorf("加载 LaunchAgent 失败 (%s): %w", out, bErr)
+			}
+			_, _ = runLaunchctl("kickstart", "-k", launchdTargetForLabel(LaunchdAgentLabel))
+		}
+		return QueryServiceStatus()
 	}
 
+	if os.Geteuid() != 0 {
+		return ServiceStatusInfo{}, fmt.Errorf("安装系统级 macOS 后台服务（支持开机未登录可控）需要管理员权限: %w", os.ErrPermission)
+	}
+
+	srcSvcExe, srcStreamerExe, discoveredAppDir, err := resolveDarwinSourceBinaryPaths(opts.ServiceExePath)
+	if err != nil {
+		return ServiceStatusInfo{}, err
+	}
+
+	loginUser := resolveDarwinConfiguredLoginUser(opts.DefaultLoginUser)
+	srcUserDir := strings.TrimSpace(opts.SourceUserStateDir)
+	if srcUserDir == "" && strings.TrimSpace(opts.StateDir) != "" &&
+		filepath.Clean(opts.StateDir) != filepath.Clean(DarwinSystemStateDir) {
+		srcUserDir = strings.TrimSpace(opts.StateDir)
+	}
+	if srcUserDir == "" && loginUser != "" {
+		if u, uErr := user.Lookup(loginUser); uErr == nil && u != nil {
+			srcUserDir = filepath.Join(u.HomeDir, "Library", "Application Support", "ldq-remote")
+		}
+	}
+
+	stateDir := DarwinSystemStateDir
+	if mkErr := os.MkdirAll(stateDir, 0o751); mkErr != nil {
+		return ServiceStatusInfo{}, mkErr
+	}
+	_ = os.Chown(stateDir, 0, macAdminGroupID)
+	_ = os.Chmod(stateDir, 0o751)
+
+	migrateUserStateToSystemDirOnce(srcUserDir, stateDir)
+
+	sysBinDir := filepath.Join(stateDir, "bin")
+	sysSvcExe := filepath.Join(sysBinDir, "ldq-remote-service")
+	if cErr := copyFileAtomicMode(srcSvcExe, sysSvcExe, 0o755); cErr != nil {
+		return ServiceStatusInfo{}, fmt.Errorf("同步系统服务二进制失败: %w", cErr)
+	}
+	if srcStreamerExe != "" {
+		sysStreamerExe := filepath.Join(sysBinDir, "ldq-remote-streamer")
+		if cErr := copyFileAtomicMode(srcStreamerExe, sysStreamerExe, 0o755); cErr != nil {
+			log.Printf("[service] ⚠️ 同步系统串流端二进制失败: %v", cErr)
+		}
+	}
+
+	appDir := strings.TrimSpace(opts.DarwinAppExeDir)
+	if appDir == "" {
+		appDir = discoveredAppDir
+	}
 	opts.StateDir = stateDir
+	opts.DefaultLoginUser = loginUser
+	opts.DarwinAppExeDir = appDir
+	opts.UserAgentOnly = false
+
 	norm, err := ServiceConfigFromInstallOptions(opts).Normalized()
 	if err != nil {
 		return ServiceStatusInfo{}, err
 	}
 	if sErr := SaveServiceConfigAtomic(ServiceConfigPath(stateDir), norm); sErr != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("保存服务配置失败: %w", sErr)
+		return ServiceStatusInfo{}, fmt.Errorf("保存系统服务配置失败: %w", sErr)
 	}
 
-	plistPath, err := writeDarwinServicePlist(exePath, norm)
-	if err != nil {
+	cleanupLegacyUserLaunchAgentForUser(loginUser, srcUserDir)
+
+	if err := writeDarwinSystemPlists(sysSvcExe, norm); err != nil {
 		return ServiceStatusInfo{}, err
 	}
 
 	if opts.StartNow {
-		_, _ = runLaunchctl("bootout", launchdServiceTarget())
-		if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
-			return ServiceStatusInfo{}, fmt.Errorf("加载 LaunchAgent 失败 (%s): %w", out, bErr)
+		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
+		_, _ = runLaunchctl("bootout", sysTarget)
+		if out, bErr := runLaunchctl("bootstrap", launchdSystemDomain(), darwinSystemDaemonPlistPath); bErr != nil {
+			return ServiceStatusInfo{}, fmt.Errorf("加载系统 LaunchDaemon 失败 (%s): %w", out, bErr)
 		}
-		_, _ = runLaunchctl("kickstart", "-k", launchdServiceTarget())
+		_, _ = runLaunchctl("kickstart", "-k", sysTarget)
+		bootstrapActiveConsoleSessionAgent()
 	}
 
 	return QueryServiceStatus()
 }
 
 func UninstallService() error {
-	plistPath, err := launchdPlistPath()
+	if isDarwinSystemDaemonInstalled() || isDarwinSessionAgentInstalled() {
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("卸载系统级 macOS 服务需要管理员权限: %w", os.ErrPermission)
+		}
+		if uid, ok := currentDarwinConsoleUID(); ok && uid > 0 {
+			uidStr := strconv.FormatUint(uint64(uid), 10)
+			_, _ = runLaunchctl("bootout", "gui/"+uidStr+"/"+LaunchdSessionAgentLabel)
+			if u, uErr := user.LookupId(uidStr); uErr == nil && u != nil && u.HomeDir != "" {
+				_ = os.Remove(filepath.Join(u.HomeDir, "Library", "LaunchAgents", LaunchdSessionAgentLabel+".plist"))
+			}
+		}
+		if loginUser := resolveDarwinConfiguredLoginUser(""); loginUser != "" {
+			if u, uErr := user.Lookup(loginUser); uErr == nil && u != nil {
+				_, _ = runLaunchctl("bootout", "gui/"+u.Uid+"/"+LaunchdSessionAgentLabel)
+				_ = os.Remove(filepath.Join(u.HomeDir, "Library", "LaunchAgents", LaunchdSessionAgentLabel+".plist"))
+			}
+		}
+		_, _ = runLaunchctl("bootout", "loginwindow/"+LaunchdLoginWindowAgentLabel)
+		_, _ = runLaunchctl("bootout", launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel))
+		if rmErr := os.Remove(darwinLoginWindowAgentPlistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("删除 LoginWindow LaunchAgent 配置失败: %w", rmErr)
+		}
+		if rmErr := os.Remove(darwinSystemSessionAgentPlistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("删除遗留会话 LaunchAgent 配置失败: %w", rmErr)
+		}
+		if rmErr := os.Remove(darwinSystemDaemonPlistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("删除系统 LaunchDaemon 配置失败: %w", rmErr)
+		}
+		return nil
+	}
+
+	plistPath, err := legacyUserLaunchdPlistPath()
 	if err != nil {
 		return err
 	}
-	_, _ = runLaunchctl("bootout", launchdServiceTarget())
+	_, _ = runLaunchctl("bootout", launchdTargetForLabel(LaunchdAgentLabel))
 	if rmErr := os.Remove(plistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 		return fmt.Errorf("删除 LaunchAgent 配置失败: %w", rmErr)
 	}
 	return nil
 }
 
+func isDarwinSessionAgentInstalled() bool {
+	return fileExistsRegular(darwinLoginWindowAgentPlistPath) || fileExistsRegular(darwinSystemSessionAgentPlistPath)
+}
+
 func StartInstalledService() (ServiceStatusInfo, error) {
-	plistPath, err := launchdPlistPath()
+	if isDarwinSystemDaemonInstalled() {
+		if os.Geteuid() != 0 {
+			return ServiceStatusInfo{}, fmt.Errorf("启动系统级 macOS 服务需要管理员权限: %w", os.ErrPermission)
+		}
+		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
+		_ = EnableLaunchdJob(launchdSystemDomain(), LaunchdAgentLabel)
+		if loaded, _, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel); !loaded {
+			if out, bErr := runLaunchctl("bootstrap", launchdSystemDomain(), darwinSystemDaemonPlistPath); bErr != nil {
+				return ServiceStatusInfo{}, fmt.Errorf("启动系统 LaunchDaemon 失败 (%s): %w", out, bErr)
+			}
+		}
+		_, _ = runLaunchctl("kickstart", "-k", sysTarget)
+		bootstrapActiveConsoleSessionAgent()
+		return QueryServiceStatus()
+	}
+
+	plistPath, err := legacyUserLaunchdPlistPath()
 	if err != nil {
 		return ServiceStatusInfo{}, err
 	}
-	if _, statErr := os.Stat(plistPath); statErr != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("未安装 macOS LaunchAgent 服务 (%s)", plistPath)
+	if !fileExistsRegular(plistPath) {
+		return ServiceStatusInfo{}, fmt.Errorf("未安装 macOS 后台服务 (%s)", plistPath)
 	}
 	_ = EnableLaunchdAgent(LaunchdAgentLabel)
-	if loaded, _ := isLaunchdAgentLoaded(); !loaded {
+	if loaded, _, _ := LaunchdJobInfo(LaunchdAgentLabel); !loaded {
 		if out, bErr := runLaunchctl("bootstrap", launchdDomain(), plistPath); bErr != nil {
 			return ServiceStatusInfo{}, fmt.Errorf("启动 LaunchAgent 失败 (%s): %w", out, bErr)
 		}
 	}
-	_, _ = runLaunchctl("kickstart", "-k", launchdServiceTarget())
+	_, _ = runLaunchctl("kickstart", "-k", launchdTargetForLabel(LaunchdAgentLabel))
 	return QueryServiceStatus()
 }
 
@@ -211,6 +759,9 @@ func SetInstalledServiceAutostart(enabled bool) error {
 	}
 	if !info.Installed {
 		return errors.New("请先保存并配置一次本机被控服务，再切换开机自启")
+	}
+	if isDarwinSystemDaemonInstalled() && os.Geteuid() != 0 {
+		return fmt.Errorf("修改系统级 macOS 服务开机自启需要管理员权限: %w", os.ErrPermission)
 	}
 	cfg := ResolveInstalledServiceConfig(info)
 	if cfg.ServerAddr == "" {
@@ -228,9 +779,24 @@ func SetInstalledServiceAutostart(enabled bool) error {
 }
 
 func StopInstalledService() error {
-	_, err := runLaunchctl("bootout", launchdServiceTarget())
+	if isDarwinSystemDaemonInstalled() {
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("停止系统级 macOS 服务需要管理员权限: %w", os.ErrPermission)
+		}
+		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
+		_, err := runLaunchctl("bootout", sysTarget)
+		if err != nil {
+			if loaded, _, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel); !loaded {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+
+	_, err := runLaunchctl("bootout", launchdTargetForLabel(LaunchdAgentLabel))
 	if err != nil {
-		if loaded, _ := isLaunchdAgentLoaded(); !loaded {
+		if loaded, _, _ := LaunchdJobInfo(LaunchdAgentLabel); !loaded {
 			return nil
 		}
 		return err
@@ -239,13 +805,52 @@ func StopInstalledService() error {
 }
 
 func RestartInstalledService() (ServiceStatusInfo, error) {
-	_ = StopInstalledService()
+	if err := StopInstalledService(); err != nil {
+		return ServiceStatusInfo{}, err
+	}
 	time.Sleep(150 * time.Millisecond)
 	return StartInstalledService()
 }
 
 func QueryServiceStatus() (ServiceStatusInfo, error) {
-	plistPath, err := launchdPlistPath()
+	if isDarwinSystemDaemonInstalled() {
+		info := ServiceStatusInfo{
+			Name:      LaunchdAgentLabel,
+			Installed: true,
+			LogPath:   DarwinSystemLogPath,
+			StartType: "系统级自启 (开机未登录可控)",
+		}
+		raw, _ := os.ReadFile(darwinSystemDaemonPlistPath)
+		var delayedBoot bool
+		if diskCfg, dErr := LoadServiceConfig(ServiceConfigPath(DarwinSystemStateDir)); dErr == nil {
+			delayedBoot = diskCfg.DelayedAutoStart
+		}
+		if len(raw) > 0 {
+			if meta, pErr := ParseLaunchAgentPlistFull(raw); pErr == nil {
+				info.BinaryPath = FormatServiceCommandLine(meta.ProgramArgs)
+				if meta.LogPath != "" {
+					info.LogPath = meta.LogPath
+				}
+				if IsLaunchdJobDisabledInDomain(launchdSystemDomain(), LaunchdAgentLabel) {
+					info.StartType = "已禁用 (系统级 Daemon)"
+				} else if meta.HasRunAtLoad && !meta.RunAtLoad {
+					info.StartType = "手动启动 (系统级 Daemon)"
+				} else if delayedBoot {
+					info.StartType = "系统级延迟自启 (开机未登录可控)"
+				}
+			}
+		} else if IsLaunchdJobDisabledInDomain(launchdSystemDomain(), LaunchdAgentLabel) {
+			info.StartType = "已禁用 (系统级 Daemon)"
+		}
+		if _, running, _ := LaunchdJobInfoInDomain(launchdSystemDomain(), LaunchdAgentLabel); running {
+			info.State = "运行中"
+		} else {
+			info.State = "已停止"
+		}
+		return info, nil
+	}
+
+	plistPath, err := legacyUserLaunchdPlistPath()
 	if err != nil {
 		return ServiceStatusInfo{}, err
 	}
@@ -262,7 +867,7 @@ func QueryServiceStatus() (ServiceStatusInfo, error) {
 		return ServiceStatusInfo{}, readErr
 	}
 	info.Installed = true
-	info.StartType = "登录自启 (LaunchAgent)"
+	info.StartType = "登录自启 (仅登录后 · LaunchAgent)"
 	var delayedBoot bool
 	if stateDir, sErr := ResolveServiceStateDir(""); sErr == nil {
 		if diskCfg, dErr := LoadServiceConfig(ServiceConfigPath(stateDir)); dErr == nil {
@@ -279,12 +884,12 @@ func QueryServiceStatus() (ServiceStatusInfo, error) {
 		} else if meta.HasRunAtLoad && !meta.RunAtLoad {
 			info.StartType = "手动启动 (LaunchAgent)"
 		} else if delayedBoot {
-			info.StartType = "延迟登录自启 (LaunchAgent)"
+			info.StartType = "延迟登录自启 (仅登录后 · LaunchAgent)"
 		}
 	} else if IsLaunchdJobDisabled(LaunchdAgentLabel) {
 		info.StartType = "已禁用 (LaunchAgent)"
 	}
-	if _, running := isLaunchdAgentLoaded(); running {
+	if _, running, _ := LaunchdJobInfo(LaunchdAgentLabel); running {
 		info.State = "运行中"
 	} else {
 		info.State = "已停止"
@@ -298,6 +903,7 @@ type darwinSvcHandler struct {
 	configPath  string
 	hostRunning bool
 	activeHost  *HostService
+	bridge      *DarwinSessionBridge
 	reloadCh    chan struct{}
 }
 
@@ -355,6 +961,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ServiceRunning:        true,
 		HostRunning:           hostRunning,
 		RemoteControlled:      remoteControlled,
+		ActiveSessionID:       currentConsoleSessionID(),
 		HostName:              DefaultHostDisplayName(),
 		StateDir:              cfg.StateDir,
 		ConfigPath:            cfgPath,
@@ -386,8 +993,14 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		curCfg, _ := h.currentConfig()
 		incoming := *req.Config
 		PreserveRedactedConfigSecrets(&incoming, curCfg, req.PreserveEmptyToken, req.PreserveEmptyServerToken, req.PreserveEmptyRelayAddrs)
-		if strings.TrimSpace(incoming.StateDir) == "" {
+		if strings.TrimSpace(incoming.StateDir) == "" || (os.Geteuid() == 0 && filepath.Clean(curCfg.StateDir) == filepath.Clean(DarwinSystemStateDir)) {
 			incoming.StateDir = curCfg.StateDir
+		}
+		if strings.TrimSpace(incoming.DefaultLoginUser) == "" {
+			incoming.DefaultLoginUser = curCfg.DefaultLoginUser
+		}
+		if strings.TrimSpace(incoming.DarwinAppExeDir) == "" {
+			incoming.DarwinAppExeDir = curCfg.DarwinAppExeDir
 		}
 		norm, err := incoming.Normalized()
 		if err != nil {
@@ -400,9 +1013,12 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		h.mu.Lock()
 		h.cfg = norm
 		h.configPath = cfgPath
+		if h.bridge != nil {
+			h.bridge.UpdateMeta(norm.DefaultLoginUser, norm.DarwinAppExeDir)
+		}
 		h.mu.Unlock()
 		if sErr := syncDarwinServicePlist(norm, ""); sErr != nil {
-			log.Printf("[service] ⚠️ 同步 macOS LaunchAgent 配置失败: %v", sErr)
+			log.Printf("[service] ⚠️ 同步 macOS 启动配置失败: %v", sErr)
 		}
 		if !ServiceRuntimeConfigEqual(norm, curCfg) {
 			h.triggerReload()
@@ -552,9 +1168,21 @@ func RunService(hostArgs []string) error {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	var bridge *DarwinSessionBridge
+	if os.Geteuid() == 0 {
+		var bErr error
+		bridge, bErr = StartDarwinSessionBridge(ctx, norm.DefaultLoginUser, norm.DarwinAppExeDir)
+		if bErr != nil {
+			log.Printf("[service] ⚠️ 启动 macOS 会话桥接服务失败: %v", bErr)
+		} else {
+			defer bridge.Stop()
+		}
+	}
+
 	handler := &darwinSvcHandler{
 		cfg:        norm,
 		configPath: cfgPath,
+		bridge:     bridge,
 		reloadCh:   make(chan struct{}, 4),
 	}
 
@@ -568,6 +1196,46 @@ func RunService(hostArgs []string) error {
 		defer stopStatus()
 	} else {
 		log.Printf("[service] ⚠️ 状态只读通道启动失败: %v", stErr)
+	}
+
+	// Watch /dev/console ownership transitions (LoginWindow <-> Aqua) so active Remote Desktop
+	// sessions rebind cleanly to the new interactive session without dropping QUIC tunnels.
+	if os.Geteuid() == 0 {
+		go func() {
+			lastUID, hasLast := currentDarwinConsoleUID()
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					curUID, ok := currentDarwinConsoleUID()
+					if !ok {
+						continue
+					}
+					if !hasLast {
+						lastUID = curUID
+						hasLast = true
+						continue
+					}
+					if curUID != lastUID {
+						prevUID := lastUID
+						prevSID := darwinSessionIDForConsoleUID(prevUID)
+						newSID := darwinSessionIDForConsoleUID(curUID)
+						lastUID = curUID
+						log.Printf("[service] 🔄 控制台会话切换 (uid %d/sid %d -> uid %d/sid %d)，无缝迁移串流捕获端...",
+							prevUID, prevSID, curUID, newSID)
+						if curUID > 0 {
+							bootstrapActiveConsoleSessionAgent()
+						}
+						if host := handler.getActiveHost(); host != nil {
+							go host.NotifyConsoleSessionChanged()
+						}
+					}
+				}
+			}
+		}()
 	}
 
 	waitDarwinBootNetworkIfDelayed(ctx, norm, handler.reloadCh)
@@ -677,14 +1345,25 @@ func LaunchDesktopDetached(args []string) error {
 		selfExe = abs
 	}
 	dir := filepath.Dir(selfExe)
+	candDirs := []string{dir}
+	if cfg, cErr := LoadServiceConfig(ServiceConfigPath(DarwinSystemStateDir)); cErr == nil && cfg.DarwinAppExeDir != "" {
+		candDirs = append(candDirs, cfg.DarwinAppExeDir)
+	}
+	candDirs = append(candDirs, "/Applications/LDQ远程.app/Contents/MacOS")
+
 	guiExe := ""
-	for _, cand := range []string{
-		filepath.Join(dir, "ldq-remote"),
-		filepath.Join(dir, "ldq-remote-darwin-arm64"),
-		filepath.Join(dir, "ldq-remote-darwin-amd64"),
-	} {
-		if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
-			guiExe = cand
+	for _, d := range candDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		for _, name := range []string{"ldq-remote", "ldq-remote-darwin-arm64", "ldq-remote-darwin-amd64"} {
+			cand := filepath.Join(d, name)
+			if fileExistsRegular(cand) {
+				guiExe = cand
+				break
+			}
+		}
+		if guiExe != "" {
 			break
 		}
 	}
@@ -692,7 +1371,7 @@ func LaunchDesktopDetached(args []string) error {
 		return fmt.Errorf("未找到桌面控制台二进制 (%s/ldq-remote)", dir)
 	}
 	cmd := exec.Command(guiExe, args...)
-	cmd.Dir = dir
+	cmd.Dir = filepath.Dir(guiExe)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil

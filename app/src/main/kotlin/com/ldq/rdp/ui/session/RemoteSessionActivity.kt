@@ -3211,8 +3211,8 @@ private fun RemoteSessionScreen(
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         MinimalSwitchRow(
-                          title = "自动解锁 Windows",
-                          subtitle = "锁屏时自动注入下方的锁屏 PIN / 密码",
+                          title = if (profile.isMacOsHost) "自动解锁 Mac" else "自动解锁 Windows",
+                          subtitle = if (profile.isMacOsHost) "锁屏或未登录时自动注入下方的 Mac 密码" else "锁屏时自动注入下方的锁屏 PIN / 密码",
                           checked = pendingAutoUnlockWindows,
                           onCheckedChange = { pendingAutoUnlockWindows = it },
                         )
@@ -3220,8 +3220,8 @@ private fun RemoteSessionScreen(
                           MinimalCompactTextField(
                             value = pendingUnlockPassword,
                             onValueChange = { pendingUnlockPassword = it },
-                            label = "Windows 锁屏 PIN / 解锁密码",
-                            placeholder = "输入锁屏 PIN 或密码",
+                            label = if (profile.isMacOsHost) "Mac 登录 / 锁屏密码" else "Windows 锁屏 PIN / 解锁密码",
+                            placeholder = if (profile.isMacOsHost) "输入 Mac 登录或锁屏密码" else "输入锁屏 PIN 或密码",
                             supportingText = if (pendingUnlockPassword.isBlank()) {
                               "未填写解锁 PIN / 密码，锁屏时需手动解锁"
                             } else {

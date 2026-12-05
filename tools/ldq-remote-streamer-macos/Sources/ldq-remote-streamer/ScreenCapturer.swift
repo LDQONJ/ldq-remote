@@ -14,7 +14,15 @@ struct DisplayGeometryInfo: Sendable {
     let streamHeight: Int
 }
 
-final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
+protocol VideoCaptureSource: AnyObject {
+    var geometry: DisplayGeometryInfo { get }
+    func start() throws
+    func stop()
+    func hasEmittedAnyFrame() -> Bool
+    func replayCachedFrameIfAvailable() -> Bool
+}
+
+final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, VideoCaptureSource {
     private let videoQueue = DispatchQueue(label: "com.ldq.streamer.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.ldq.streamer.audio", qos: .userInteractive)
 

@@ -810,7 +810,7 @@ func TestMacPermissionsStatusHelper(t *testing.T) {
 		return
 	}
 	raw, err := json.Marshal(st)
-	if err != nil || !strings.Contains(string(raw), "accessibilityGranted") {
+	if err != nil || !strings.Contains(string(raw), "accessibilityGranted") || !strings.Contains(string(raw), "systemDaemonNeedsRepair") {
 		t.Fatalf("unexpected darwin MacPermissionsStatus JSON %s err=%v", raw, err)
 	}
 }

@@ -257,7 +257,7 @@ class ProfileRepository(
               blockHostInput = obj.optBoolean("blockHostInput", false),
               useVirtualDisplay = obj.optBoolean("useVirtualDisplay", true),
               privacyScreen = obj.optBoolean("privacyScreen", !isMacOs),
-              autoUnlockWindows = !isMacOs && obj.optBoolean("autoUnlockWindows", false),
+              autoUnlockWindows = obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
               touchInputMode = touchInputMode,
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
@@ -974,7 +974,7 @@ class ProfileRepository(
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
           useVirtualDisplay = prev.useVirtualDisplay,
           privacyScreen = prev.privacyScreen,
-          autoUnlockWindows = if (isMacOs) false else prev.autoUnlockWindows,
+          autoUnlockWindows = prev.autoUnlockWindows,
         )
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
       }

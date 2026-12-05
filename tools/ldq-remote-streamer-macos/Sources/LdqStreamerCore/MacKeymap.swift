@@ -10,6 +10,16 @@ public struct WinScancode: Hashable, Sendable {
     }
 }
 
+public struct MacAnsiKeyStroke: Equatable, Sendable {
+    public let keyCode: UInt16
+    public let needShift: Bool
+
+    public init(keyCode: UInt16, needShift: Bool) {
+        self.keyCode = keyCode
+        self.needShift = needShift
+    }
+}
+
 public enum MacKeymap {
     // Keep 1:1 parity with tools/ldq-remote-service/keymap_macos.go (Carbon HIToolbox ANSI kVK_*).
     public static let winToMacTable: [WinScancode: UInt16] = [
@@ -136,5 +146,117 @@ public enum MacKeymap {
             if code == 0x5C && extended { return 0x3E }  // RWin -> RCtrl
         }
         return winToMacTable[WinScancode(code: code, extended: extended)]
+    }
+
+    private static let asciiToMacAnsiTable: [Character: MacAnsiKeyStroke] = [
+        // Letters (lower)
+        "a": MacAnsiKeyStroke(keyCode: 0x00, needShift: false),
+        "b": MacAnsiKeyStroke(keyCode: 0x0B, needShift: false),
+        "c": MacAnsiKeyStroke(keyCode: 0x08, needShift: false),
+        "d": MacAnsiKeyStroke(keyCode: 0x02, needShift: false),
+        "e": MacAnsiKeyStroke(keyCode: 0x0E, needShift: false),
+        "f": MacAnsiKeyStroke(keyCode: 0x03, needShift: false),
+        "g": MacAnsiKeyStroke(keyCode: 0x05, needShift: false),
+        "h": MacAnsiKeyStroke(keyCode: 0x04, needShift: false),
+        "i": MacAnsiKeyStroke(keyCode: 0x22, needShift: false),
+        "j": MacAnsiKeyStroke(keyCode: 0x26, needShift: false),
+        "k": MacAnsiKeyStroke(keyCode: 0x28, needShift: false),
+        "l": MacAnsiKeyStroke(keyCode: 0x25, needShift: false),
+        "m": MacAnsiKeyStroke(keyCode: 0x2E, needShift: false),
+        "n": MacAnsiKeyStroke(keyCode: 0x2D, needShift: false),
+        "o": MacAnsiKeyStroke(keyCode: 0x1F, needShift: false),
+        "p": MacAnsiKeyStroke(keyCode: 0x23, needShift: false),
+        "q": MacAnsiKeyStroke(keyCode: 0x0C, needShift: false),
+        "r": MacAnsiKeyStroke(keyCode: 0x0F, needShift: false),
+        "s": MacAnsiKeyStroke(keyCode: 0x01, needShift: false),
+        "t": MacAnsiKeyStroke(keyCode: 0x11, needShift: false),
+        "u": MacAnsiKeyStroke(keyCode: 0x20, needShift: false),
+        "v": MacAnsiKeyStroke(keyCode: 0x09, needShift: false),
+        "w": MacAnsiKeyStroke(keyCode: 0x0D, needShift: false),
+        "x": MacAnsiKeyStroke(keyCode: 0x07, needShift: false),
+        "y": MacAnsiKeyStroke(keyCode: 0x10, needShift: false),
+        "z": MacAnsiKeyStroke(keyCode: 0x06, needShift: false),
+
+        // Letters (upper)
+        "A": MacAnsiKeyStroke(keyCode: 0x00, needShift: true),
+        "B": MacAnsiKeyStroke(keyCode: 0x0B, needShift: true),
+        "C": MacAnsiKeyStroke(keyCode: 0x08, needShift: true),
+        "D": MacAnsiKeyStroke(keyCode: 0x02, needShift: true),
+        "E": MacAnsiKeyStroke(keyCode: 0x0E, needShift: true),
+        "F": MacAnsiKeyStroke(keyCode: 0x03, needShift: true),
+        "G": MacAnsiKeyStroke(keyCode: 0x05, needShift: true),
+        "H": MacAnsiKeyStroke(keyCode: 0x04, needShift: true),
+        "I": MacAnsiKeyStroke(keyCode: 0x22, needShift: true),
+        "J": MacAnsiKeyStroke(keyCode: 0x26, needShift: true),
+        "K": MacAnsiKeyStroke(keyCode: 0x28, needShift: true),
+        "L": MacAnsiKeyStroke(keyCode: 0x25, needShift: true),
+        "M": MacAnsiKeyStroke(keyCode: 0x2E, needShift: true),
+        "N": MacAnsiKeyStroke(keyCode: 0x2D, needShift: true),
+        "O": MacAnsiKeyStroke(keyCode: 0x1F, needShift: true),
+        "P": MacAnsiKeyStroke(keyCode: 0x23, needShift: true),
+        "Q": MacAnsiKeyStroke(keyCode: 0x0C, needShift: true),
+        "R": MacAnsiKeyStroke(keyCode: 0x0F, needShift: true),
+        "S": MacAnsiKeyStroke(keyCode: 0x01, needShift: true),
+        "T": MacAnsiKeyStroke(keyCode: 0x11, needShift: true),
+        "U": MacAnsiKeyStroke(keyCode: 0x20, needShift: true),
+        "V": MacAnsiKeyStroke(keyCode: 0x09, needShift: true),
+        "W": MacAnsiKeyStroke(keyCode: 0x0D, needShift: true),
+        "X": MacAnsiKeyStroke(keyCode: 0x07, needShift: true),
+        "Y": MacAnsiKeyStroke(keyCode: 0x10, needShift: true),
+        "Z": MacAnsiKeyStroke(keyCode: 0x06, needShift: true),
+
+        // Digits & shifted number row symbols
+        "1": MacAnsiKeyStroke(keyCode: 0x12, needShift: false),
+        "!": MacAnsiKeyStroke(keyCode: 0x12, needShift: true),
+        "2": MacAnsiKeyStroke(keyCode: 0x13, needShift: false),
+        "@": MacAnsiKeyStroke(keyCode: 0x13, needShift: true),
+        "3": MacAnsiKeyStroke(keyCode: 0x14, needShift: false),
+        "#": MacAnsiKeyStroke(keyCode: 0x14, needShift: true),
+        "4": MacAnsiKeyStroke(keyCode: 0x15, needShift: false),
+        "$": MacAnsiKeyStroke(keyCode: 0x15, needShift: true),
+        "5": MacAnsiKeyStroke(keyCode: 0x17, needShift: false),
+        "%": MacAnsiKeyStroke(keyCode: 0x17, needShift: true),
+        "6": MacAnsiKeyStroke(keyCode: 0x16, needShift: false),
+        "^": MacAnsiKeyStroke(keyCode: 0x16, needShift: true),
+        "7": MacAnsiKeyStroke(keyCode: 0x1A, needShift: false),
+        "&": MacAnsiKeyStroke(keyCode: 0x1A, needShift: true),
+        "8": MacAnsiKeyStroke(keyCode: 0x1C, needShift: false),
+        "*": MacAnsiKeyStroke(keyCode: 0x1C, needShift: true),
+        "9": MacAnsiKeyStroke(keyCode: 0x19, needShift: false),
+        "(": MacAnsiKeyStroke(keyCode: 0x19, needShift: true),
+        "0": MacAnsiKeyStroke(keyCode: 0x1D, needShift: false),
+        ")": MacAnsiKeyStroke(keyCode: 0x1D, needShift: true),
+
+        // Punctuation & whitespace
+        " ": MacAnsiKeyStroke(keyCode: 0x31, needShift: false),
+        "-": MacAnsiKeyStroke(keyCode: 0x1B, needShift: false),
+        "_": MacAnsiKeyStroke(keyCode: 0x1B, needShift: true),
+        "=": MacAnsiKeyStroke(keyCode: 0x18, needShift: false),
+        "+": MacAnsiKeyStroke(keyCode: 0x18, needShift: true),
+        "[": MacAnsiKeyStroke(keyCode: 0x21, needShift: false),
+        "{": MacAnsiKeyStroke(keyCode: 0x21, needShift: true),
+        "]": MacAnsiKeyStroke(keyCode: 0x1E, needShift: false),
+        "}": MacAnsiKeyStroke(keyCode: 0x1E, needShift: true),
+        "\\": MacAnsiKeyStroke(keyCode: 0x2A, needShift: false),
+        "|": MacAnsiKeyStroke(keyCode: 0x2A, needShift: true),
+        ";": MacAnsiKeyStroke(keyCode: 0x29, needShift: false),
+        ":": MacAnsiKeyStroke(keyCode: 0x29, needShift: true),
+        "'": MacAnsiKeyStroke(keyCode: 0x27, needShift: false),
+        "\"": MacAnsiKeyStroke(keyCode: 0x27, needShift: true),
+        ",": MacAnsiKeyStroke(keyCode: 0x2B, needShift: false),
+        "<": MacAnsiKeyStroke(keyCode: 0x2B, needShift: true),
+        ".": MacAnsiKeyStroke(keyCode: 0x2F, needShift: false),
+        ">": MacAnsiKeyStroke(keyCode: 0x2F, needShift: true),
+        "/": MacAnsiKeyStroke(keyCode: 0x2C, needShift: false),
+        "?": MacAnsiKeyStroke(keyCode: 0x2C, needShift: true),
+        "`": MacAnsiKeyStroke(keyCode: 0x32, needShift: false),
+        "~": MacAnsiKeyStroke(keyCode: 0x32, needShift: true),
+        "\t": MacAnsiKeyStroke(keyCode: 0x30, needShift: false),
+        "\n": MacAnsiKeyStroke(keyCode: 0x24, needShift: false),
+        "\r": MacAnsiKeyStroke(keyCode: 0x24, needShift: false),
+    ]
+
+    public static func asciiCharToMacKeyStroke(_ ch: Character) -> MacAnsiKeyStroke? {
+        asciiToMacAnsiTable[ch]
     }
 }

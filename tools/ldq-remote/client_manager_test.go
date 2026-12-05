@@ -1822,11 +1822,11 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 	if created.SessionProtocol != SessionProtocolDirectStream {
 		t.Fatalf("expected macOS host to default to DIRECT_STREAM, got %q", created.SessionProtocol)
 	}
-	if !created.UseVirtualDisplay || created.PrivacyScreen || created.AutoUnlockWindows {
-		t.Fatalf("expected UseVirtualDisplay=true and PrivacyScreen/AutoUnlockWindows=false for paired macOS host, got %+v", created)
+	if !created.UseVirtualDisplay || created.PrivacyScreen || !created.AutoUnlockWindows {
+		t.Fatalf("expected UseVirtualDisplay/AutoUnlockWindows=true and PrivacyScreen=false for paired macOS host, got %+v", created)
 	}
 
-	// Verify normalizeRemoteProfile enforces DIRECT_STREAM when HostOS == darwin even if caller passed RDP.
+	// Verify normalizeRemoteProfile enforces DIRECT_STREAM when HostOS == darwin while preserving display & unlock toggles.
 	forced := normalizeRemoteProfile(RemoteHostProfile{
 		Name:              "My Mac",
 		HostOS:            "macOS",
@@ -1836,8 +1836,8 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 		AutoUnlockWindows: true,
 		TunnelRoom:        "mac-mini",
 	})
-	if forced.HostOS != "darwin" || forced.SessionProtocol != SessionProtocolDirectStream || !forced.UseVirtualDisplay || !forced.PrivacyScreen || forced.AutoUnlockWindows {
-		t.Fatalf("expected normalizeRemoteProfile to preserve darwin virtual/privacy display toggles while coercing protocol and AutoUnlockWindows, got %+v", forced)
+	if forced.HostOS != "darwin" || forced.SessionProtocol != SessionProtocolDirectStream || !forced.UseVirtualDisplay || !forced.PrivacyScreen || !forced.AutoUnlockWindows {
+		t.Fatalf("expected normalizeRemoteProfile to preserve darwin virtual/privacy/unlock toggles while coercing protocol, got %+v", forced)
 	}
 
 	// Verify ProbeRemoteHosts persists newly discovered HostOS back to saved profile JSON.

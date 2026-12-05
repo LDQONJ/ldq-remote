@@ -571,6 +571,7 @@ final class MacVirtualDisplayManager {
     /// Best-effort moves normal user windows onto the primary virtual display when privacy mode
     /// blanks out physical displays so existing open windows are accessible remotely.
     private func clampOpenWindowsToVirtualBounds(virtualBounds: CGRect) {
+        guard !SessionState.current().isLockedOrPreLogin else { return }
         guard AXIsProcessTrusted() else { return }
         let myPID = getpid()
         for app in NSWorkspace.shared.runningApplications {

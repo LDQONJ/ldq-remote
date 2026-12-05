@@ -333,7 +333,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             p.copy(
               hostOs = discoveredOs,
               sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
-              autoUnlockWindows = if (isMac) false else p.autoUnlockWindows,
             )
           } else {
             p
@@ -2542,7 +2541,7 @@ private class ProfileEditorFormState(
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
       privacyScreen = privacyScreen && useVirtualDisplay,
-      autoUnlockWindows = if (isMacOsHost) false else autoUnlockWindows,
+      autoUnlockWindows = autoUnlockWindows,
       lockOnDisconnect = lockOnDisconnect,
       touchInputMode = touchInputMode,
       naturalScroll = naturalScroll,
@@ -2796,33 +2795,35 @@ private fun ProfileSectionEditorFields(
           checked = form.lockOnDisconnect,
           onCheckedChange = { form.lockOnDisconnect = it },
         )
-        if (!form.isMacOsHost) {
-          MinimalSwitchRow(
-            title = "自动解锁 Windows",
-            subtitle = "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码",
-            checked = form.autoUnlockWindows,
-            onCheckedChange = { form.autoUnlockWindows = it },
+        MinimalSwitchRow(
+          title = if (form.isMacOsHost) "自动解锁 Mac" else "自动解锁 Windows",
+          subtitle = if (form.isMacOsHost) {
+            "检测到锁屏或未登录界面时自动输入下方的 Mac 密码"
+          } else {
+            "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码"
+          },
+          checked = form.autoUnlockWindows,
+          onCheckedChange = { form.autoUnlockWindows = it },
+        )
+        if (form.autoUnlockWindows) {
+          OutlinedTextField(
+            value = form.unlockPassword,
+            onValueChange = { form.unlockPassword = it },
+            label = { Text(if (form.isMacOsHost) "Mac 登录 / 锁屏密码" else "Windows 锁屏 PIN / 解锁密码") },
+            supportingText = {
+              Text(
+                if (form.unlockPassword.isBlank()) {
+                  "未填写解锁密码，锁屏时需手动解锁"
+                } else {
+                  "仅在直连加密隧道内发送，不在电脑端保存"
+                },
+              )
+            },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            colors = textFieldColors,
+            modifier = Modifier.fillMaxWidth(),
           )
-          if (form.autoUnlockWindows) {
-            OutlinedTextField(
-              value = form.unlockPassword,
-              onValueChange = { form.unlockPassword = it },
-              label = { Text("Windows 锁屏 PIN / 解锁密码") },
-              supportingText = {
-                Text(
-                  if (form.unlockPassword.isBlank()) {
-                    "未填写锁屏 PIN / 解锁密码，锁屏时需手动解锁"
-                  } else {
-                    "仅在直连加密隧道内发送，不在电脑端保存"
-                  },
-                )
-              },
-              visualTransformation = PasswordVisualTransformation(),
-              singleLine = true,
-              colors = textFieldColors,
-              modifier = Modifier.fillMaxWidth(),
-            )
-          }
         }
       } else {
         Text(

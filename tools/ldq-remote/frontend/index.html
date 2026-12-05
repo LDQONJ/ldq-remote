@@ -341,6 +341,7 @@
                 <div id="macPermSettingsDetail" class="switch-sub">检测中...</div>
               </div>
               <div class="btn-row">
+                <button id="upgradeMacDaemonBtn" type="button" class="btn btn-primary hidden">启用未登录可控 (系统服务)</button>
                 <button id="reqMacScreenBtn" type="button" class="btn btn-outline">屏幕录制</button>
                 <button id="reqMacAccessBtn" type="button" class="btn btn-outline">辅助功能</button>
               </div>
@@ -1034,14 +1035,14 @@
           </label>
           <label id="reAutoUnlockRow" class="switch-row">
             <div>
-              <div class="switch-title">连接时自动解锁 Windows</div>
-              <div class="switch-sub">检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码</div>
+              <div id="reAutoUnlockTitle" class="switch-title">连接时自动解锁 Windows</div>
+              <div id="reAutoUnlockSub" class="switch-sub">检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码</div>
             </div>
             <input id="reAutoUnlockCheck" type="checkbox" checked />
             <span class="slider-pill"></span>
           </label>
           <label id="reUnlockPassField" class="field">
-            <span>Windows 锁屏解锁 PIN / 密码</span>
+            <span id="reUnlockPassLabel">Windows 锁屏解锁 PIN / 密码</span>
             <div class="input-with-btn">
               <input id="reUnlockPasswordInput" type="password" placeholder="填写 Windows Hello PIN 或锁屏密码" />
               <button id="reToggleUnlockPassBtn" type="button" class="btn btn-xs btn-outline">显示</button>
@@ -1051,7 +1052,7 @@
           <label class="switch-row">
             <div>
               <div class="switch-title">断开连接后自动锁屏</div>
-              <div class="switch-sub">主动关闭或掉线超时后恢复屏幕并锁定被控端 Windows</div>
+              <div id="reLockOnDiscSub" class="switch-sub">主动关闭或掉线超时后恢复屏幕并锁定被控端 Windows</div>
             </div>
             <input id="reLockOnDisconnectCheck" type="checkbox" />
             <span class="slider-pill"></span>

@@ -44,6 +44,14 @@ var (
 	procDestroyEnvBlock        = modUserenvDLL.NewProc("DestroyEnvironmentBlock")
 )
 
+func resolveDarwinPreferredStateDir() string {
+	return ""
+}
+
+func resolveDarwinPreferredLogPath() string {
+	return ""
+}
+
 func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 	runArgs, err := BuildServiceRunArgs(opts)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -95,10 +96,68 @@ func FindViewerBinaryPath() string {
 	return findFirstBinaryCandidate(appendDistBinaryCandidates(make([]string, 0, 24), names))
 }
 
+func shellQuotePOSIX(arg string) string {
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
+func appleScriptDoubleQuotedLiteral(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw) + 8)
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(raw[i])
+		}
+	}
+	return `"` + b.String() + `"`
+}
+
+func currentHostUserShortName() string {
+	if u, err := user.Current(); err == nil && u != nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username)
+	}
+	return strings.TrimSpace(os.Getenv("USER"))
+}
+
 func RunElevatedCommand(exePath string, args []string) (int, error) {
 	if strings.TrimSpace(exePath) == "" {
 		return -1, fmt.Errorf("未找到 ldq-remote-service，请确保与控制台位于同目录")
 	}
+	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
+		parts := make([]string, 0, len(args)+1)
+		parts = append(parts, shellQuotePOSIX(exePath))
+		for _, a := range args {
+			parts = append(parts, shellQuotePOSIX(a))
+		}
+		shellCmd := strings.Join(parts, " ")
+		script := fmt.Sprintf("do shell script %s with administrator privileges", appleScriptDoubleQuotedLiteral(shellCmd))
+		cmd := exec.Command("/usr/bin/osascript", "-e", script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			exitCode := -1
+			if cmd.ProcessState != nil {
+				exitCode = cmd.ProcessState.ExitCode()
+			}
+			trimmed := strings.TrimSpace(string(out))
+			if strings.Contains(trimmed, "-128") || strings.Contains(strings.ToLower(trimmed), "user canceled") {
+				return exitCode, errors.New("已取消管理员密码授权")
+			}
+			if trimmed != "" {
+				return exitCode, fmt.Errorf("%s: %w", trimmed, err)
+			}
+			return exitCode, err
+		}
+		return 0, nil
+	}
+
 	cmd := exec.Command(exePath, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -139,12 +198,13 @@ func resolveDesktopExecutablePath() (string, error) {
 
 func renderDesktopAutostartPlistBytes(exePath string) ([]byte, error) {
 	return tunnel.RenderLaunchAgentPlistWithOptions(tunnel.LaunchAgentOptions{
-		Label:                  darwinDesktopAutostartLabel,
-		ExePath:                exePath,
-		Args:                   []string{"-minimized"},
-		RunAtLoad:              true,
-		KeepAlive:              false,
-		LimitLoadToSessionType: "Aqua",
+		Label:                       darwinDesktopAutostartLabel,
+		ExePath:                     exePath,
+		Args:                        []string{"-minimized"},
+		RunAtLoad:                   true,
+		KeepAlive:                   false,
+		LimitLoadToSessionType:      "Aqua",
+		AssociatedBundleIdentifiers: []string{tunnel.DarwinDesktopBundleID},
 	})
 }
 
@@ -245,6 +305,57 @@ func EnsureDesktopAutostartPlistSynced() {
 	if data, rErr := renderDesktopAutostartPlistBytes(exe); rErr == nil {
 		_ = writeFileAtomic0644(plistPath, data)
 	}
+}
+
+// EnsureDarwinAquaAgentPlistSynced keeps ~/Library/LaunchAgents/com.ldq.remote.agent.plist
+// pointing to the active LDQ远程.app bundle executable once system daemon mode is enabled.
+func EnsureDarwinAquaAgentPlistSynced() {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	if _, err := os.Stat("/Library/LaunchDaemons/" + tunnel.LaunchdAgentLabel + ".plist"); err != nil {
+		return
+	}
+	// If legacy root-owned system agent plist is still present, let explicit admin repair migrate both cleanly.
+	if _, err := os.Stat(tunnel.DarwinSystemSessionAgentPlistPath); err == nil {
+		return
+	}
+	plistPath, err := tunnel.DarwinUserSessionAgentPlistPath()
+	if err != nil || strings.TrimSpace(plistPath) == "" {
+		return
+	}
+	svcExe := FindTunnelBinaryPath()
+	if strings.TrimSpace(svcExe) == "" {
+		return
+	}
+	raw, rErr := os.ReadFile(plistPath)
+	needsUpdate := rErr != nil
+	if !needsUpdate {
+		meta, pErr := tunnel.ParseLaunchAgentPlistFull(raw)
+		needsUpdate = pErr != nil ||
+			meta.LogPath != "" ||
+			meta.LimitLoadToSessionType != "Aqua" ||
+			!meta.HasRunAtLoad || !meta.RunAtLoad ||
+			!meta.HasKeepAlive || !meta.KeepAlive ||
+			len(meta.ProgramArgs) == 0 ||
+			meta.ProgramArgs[0] != svcExe
+	}
+	if !needsUpdate {
+		return
+	}
+	data, rndErr := tunnel.RenderDarwinAquaSessionAgentPlist(svcExe)
+	if rndErr != nil {
+		return
+	}
+	if wErr := writeFileAtomic0644(plistPath, data); wErr != nil {
+		return
+	}
+	_ = tunnel.EnableLaunchdAgent(tunnel.LaunchdSessionAgentLabel)
+	uidDomain := fmt.Sprintf("gui/%d", os.Getuid())
+	target := uidDomain + "/" + tunnel.LaunchdSessionAgentLabel
+	_ = exec.Command("/bin/launchctl", "bootout", target).Run()
+	_ = exec.Command("/bin/launchctl", "bootstrap", uidDomain, plistPath).Run()
+	_ = exec.Command("/bin/launchctl", "kickstart", "-k", target).Run()
 }
 
 func openDirectoryInFileManager(dir string) error {

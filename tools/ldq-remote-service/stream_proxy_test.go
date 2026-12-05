@@ -1224,6 +1224,18 @@ func TestProxyStreamEncoderSeqResetSameConnectionStaysMonotonic(t *testing.T) {
 		}
 	}
 
+	_ = cliApp.SetReadDeadline(time.Now().Add(4 * time.Second))
+	var gotSeqs []uint32
+	for len(gotSeqs) < 2 {
+		mt, pl, rErr := readFramedPacket(cliApp)
+		if rErr != nil {
+			t.Fatalf("readFramedPacket(cliApp) before reset failed after %v: %v", gotSeqs, rErr)
+		}
+		if mt == streamMsgVideoFrame && len(pl) >= 13 {
+			gotSeqs = append(gotSeqs, binary.BigEndian.Uint32(pl[9:13]))
+		}
+	}
+
 	// Simulate mid-session VideoEncoder recreate (e.g. toggling virtual display) resetting rawSeq back to 1.
 	if err := writeFramedPacket(hostApp, 0x02, []byte{10, 0, 5, 160, 10, 0, 5, 160, 60, 1}); err != nil {
 		t.Fatal(err)
@@ -1240,7 +1252,6 @@ func TestProxyStreamEncoderSeqResetSameConnectionStaysMonotonic(t *testing.T) {
 	}
 
 	_ = cliApp.SetReadDeadline(time.Now().Add(4 * time.Second))
-	var gotSeqs []uint32
 	for len(gotSeqs) < 4 {
 		mt, pl, rErr := readFramedPacket(cliApp)
 		if rErr != nil {

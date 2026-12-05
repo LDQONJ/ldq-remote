@@ -2,10 +2,13 @@
 
 package main
 
-// MacPermissionsStatus describes macOS TCC grants needed by LDQRemote host streaming and input injection.
+// MacPermissionsStatus describes macOS TCC grants and system daemon capabilities.
 type MacPermissionsStatus struct {
-	ScreenRecordingGranted bool `json:"screenRecordingGranted"`
-	AccessibilityGranted   bool `json:"accessibilityGranted"`
+	ScreenRecordingGranted  bool `json:"screenRecordingGranted"`
+	AccessibilityGranted    bool `json:"accessibilityGranted"`
+	SystemDaemonInstalled   bool `json:"systemDaemonInstalled"`
+	SystemDaemonNeedsRepair bool `json:"systemDaemonNeedsRepair"`
+	FileVaultEnabled        bool `json:"fileVaultEnabled"`
 }
 
 // QueryMacPermissions returns granted=true on platforms without macOS TCC gates.

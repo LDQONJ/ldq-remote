@@ -423,4 +423,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(remoteScreen?.x, 8)
         XCTAssertEqual(remoteScreen?.y, 28)
     }
+
+    func testAsciiPasswordAnsiKeymapCoverage() {
+        for scalarVal in 0x20...0x7E {
+            guard let scalar = UnicodeScalar(scalarVal) else {
+                XCTFail("invalid scalar \(scalarVal)")
+                continue
+            }
+            let ch = Character(scalar)
+            let mapped = MacKeymap.asciiCharToMacKeyStroke(ch)
+            XCTAssertNotNil(mapped, "missing ANSI mapping for printable ASCII '\(ch)' (0x\(String(scalarVal, radix: 16)))")
+        }
+        XCTAssertEqual(MacKeymap.asciiCharToMacKeyStroke("a"), MacAnsiKeyStroke(keyCode: 0x00, needShift: false))
+        XCTAssertEqual(MacKeymap.asciiCharToMacKeyStroke("A"), MacAnsiKeyStroke(keyCode: 0x00, needShift: true))
+        XCTAssertEqual(MacKeymap.asciiCharToMacKeyStroke("@"), MacAnsiKeyStroke(keyCode: 0x13, needShift: true))
+        XCTAssertEqual(MacKeymap.asciiCharToMacKeyStroke("\n"), MacAnsiKeyStroke(keyCode: 0x24, needShift: false))
+        XCTAssertNil(MacKeymap.asciiCharToMacKeyStroke("中"))
+    }
 }

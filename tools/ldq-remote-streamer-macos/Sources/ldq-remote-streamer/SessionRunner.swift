@@ -33,10 +33,12 @@ private final class ActiveSessionContext {
     var explicitDisconnectLock = false
     var explicitExtendDisconnect = false
 
-    var capturer: ScreenCapturer?
+    var capturer: VideoCaptureSource?
     var encoder: VideoEncoder?
     var audioEncoder: AudioStreamEncoder?
     var activeGeometry: DisplayGeometryInfo?
+    var startedLockedOrPreLogin = false
+    var startedWithFallbackCanvas = false
     let vddManager = MacVirtualDisplayManager()
 
     init(cfg: StreamSessionConfig) {
@@ -86,11 +88,22 @@ private final class ActiveSessionContext {
 final class StreamServerRuntime {
     private let listenAddr: String
     private let requiredAuthToken: String?
+    private let sessionMode: StreamSessionMode
+    private let loginUser: String?
     private let shutdownFlag: () -> Bool
 
-    init(listenAddr: String, requiredAuthToken: String?, shutdownFlag: @escaping () -> Bool) {
+    init(
+        listenAddr: String,
+        requiredAuthToken: String?,
+        sessionMode: StreamSessionMode = .aqua,
+        loginUser: String? = nil,
+        shutdownFlag: @escaping () -> Bool
+    ) {
         self.listenAddr = listenAddr
         self.requiredAuthToken = requiredAuthToken
+        self.sessionMode = sessionMode
+        let cleanUser = (loginUser ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.loginUser = cleanUser.isEmpty ? nil : cleanUser
         self.shutdownFlag = shutdownFlag
     }
 
@@ -150,8 +163,9 @@ final class StreamServerRuntime {
         fflush(stdout)
 
         var initialCfg = StreamSessionConfig()
+        var pendingUnlockPw: Data?
 
-        // Drain initial MSG_HELLO / MSG_SET_VIDEO_CONFIG (wait up to 800ms for first packet, 30ms thereafter).
+        // Drain initial MSG_HELLO / MSG_SET_VIDEO_CONFIG / MSG_UNLOCK_SESSION (wait up to 800ms for first packet, 30ms thereafter).
         for idx in 0..<8 {
             if !SocketIO.waitReadable(fd: clientFD, timeoutMs: idx == 0 ? 800 : 30) {
                 break
@@ -168,6 +182,8 @@ final class StreamServerRuntime {
             let msgType = hdr[4]
             if msgType == MsgType.hello.rawValue || msgType == MsgType.setVideoConfig.rawValue {
                 _ = initialCfg.applyVideoConfigPayload(body)
+            } else if msgType == MsgType.unlockSession.rawValue, !body.isEmpty {
+                pendingUnlockPw = body
             } else if msgType == MsgType.specialAction.rawValue, let act = body.first, act == SpecialAction.disconnectLock {
                 InputInjector().lockMacScreen()
                 return
@@ -182,6 +198,10 @@ final class StreamServerRuntime {
 
         let input = InputInjector()
         input.ensureAccessibilityWarningLogged()
+        let powerGuard = DisplayPowerGuard()
+        powerGuard.beginKeepAwake()
+        defer { powerGuard.endKeepAwake() }
+        let unlockManager = UnlockManager()
         let clipboard = ClipboardSync()
         let cursor = CursorTracker()
         let state = ActiveSessionContext(cfg: initialCfg)
@@ -195,11 +215,16 @@ final class StreamServerRuntime {
 
         func startMedia(_ curCfg: StreamSessionConfig) -> Bool {
             state.teardownMedia()
+            let sessSnap = SessionState.current(mode: self.sessionMode)
+            let lockedOrPreLogin = sessSnap.isLockedOrPreLogin
+            DisplayPowerGuard.wakeDisplay()
+
             do {
                 let currentVirtualID = state.vddManager.currentDisplayID
                 let physDisplays = MacVirtualDisplayManager.activePhysicalDisplayIDs(excluding: currentVirtualID)
                 let headlessFallback = physDisplays.isEmpty && !curCfg.useVirtualDisplay && !curCfg.extendDisplay
-                let wantVirtual = curCfg.useVirtualDisplay || curCfg.extendDisplay || headlessFallback
+                let deferVirtualForLock = lockedOrPreLogin && !physDisplays.isEmpty
+                let wantVirtual = !deferVirtualForLock && (curCfg.useVirtualDisplay || curCfg.extendDisplay || headlessFallback)
 
                 var targetDisplayID: CGDirectDisplayID?
                 var exactStreamW: Int?
@@ -234,99 +259,175 @@ final class StreamServerRuntime {
                 } else {
                     state.vddManager.deactivate()
                     state.vddManager.inputGuard.configure(
-                        blockLocalInput: curCfg.blockHostInput,
+                        blockLocalInput: !lockedOrPreLogin && curCfg.blockHostInput,
                         confineToVirtualBoundsPts: nil,
                         onEmergencyPanic: {}
                     )
                 }
 
-                let (scDisplay, geom) = try ScreenCapturer.queryDisplayGeometry(
-                    targetDisplayID: targetDisplayID,
-                    requestedW: curCfg.requestedWidth,
-                    requestedH: curCfg.requestedHeight,
-                    exactStreamW: exactStreamW,
-                    exactStreamH: exactStreamH,
-                    expectedLogicalW: expectedLogicalW,
-                    expectedLogicalH: expectedLogicalH
-                )
-
-                let vidEnc = try VideoEncoder(
-                    width: geom.streamWidth,
-                    height: geom.streamHeight,
-                    fps: curCfg.fps,
-                    bitrateBps: curCfg.effectiveBitrateBps,
-                    preferHEVC: curCfg.preferHEVC,
-                    seqAllocator: { state.videoSeqCounter.next() },
-                    onEncodedFrame: { isIDR, isHEVC, ptsUs, seq, annexB in
-                        let payload = StreamProtocol.encodeVideoFrame(
-                            isIDR: isIDR,
-                            isHEVC: isHEVC,
-                            ptsUs: ptsUs,
-                            seq: seq,
-                            annexBData: annexB
+                let startFallbackCanvas: (_ reason: String) -> Bool = { reason in
+                    fputs("[session] ⚠️ \(reason); starting login wait canvas stream so auto-unlock stays reachable\n", stderr)
+                    fflush(stderr)
+                    do {
+                        let title = self.sessionMode == .loginWindow
+                            ? "macOS 处于开机未登录界面"
+                            : "macOS 锁屏等待中"
+                        var vidEncRef: VideoEncoder?
+                        let fallbackCap = FallbackStatusCapturer(titleText: title) { pb, pts in
+                            state.lock.lock()
+                            let needIDR = state.forceIDR
+                            if state.forceIDR { state.forceIDR = false }
+                            state.lock.unlock()
+                            vidEncRef?.encode(pixelBuffer: pb, pts: pts, forceKeyFrame: needIDR)
+                        }
+                        let geom = fallbackCap.geometry
+                        let vidEnc = try VideoEncoder(
+                            width: geom.streamWidth,
+                            height: geom.streamHeight,
+                            fps: 15,
+                            bitrateBps: min(4_000_000, curCfg.effectiveBitrateBps),
+                            preferHEVC: curCfg.preferHEVC,
+                            seqAllocator: { state.videoSeqCounter.next() },
+                            onEncodedFrame: { isIDR, isHEVC, ptsUs, seq, annexB in
+                                let payload = StreamProtocol.encodeVideoFrame(
+                                    isIDR: isIDR,
+                                    isHEVC: isHEVC,
+                                    ptsUs: ptsUs,
+                                    seq: seq,
+                                    annexBData: annexB
+                                )
+                                if !sendPacket(MsgType.videoFrame.rawValue, payload) {
+                                    state.requestStop()
+                                }
+                            }
                         )
-                        if !sendPacket(MsgType.videoFrame.rawValue, payload) {
-                            state.requestStop()
+                        vidEncRef = vidEnc
+                        let videoInfo = StreamProtocol.encodeVideoInfo(
+                            captureW: UInt16(geom.pixelWidth),
+                            captureH: UInt16(geom.pixelHeight),
+                            streamW: UInt16(geom.streamWidth),
+                            streamH: UInt16(geom.streamHeight),
+                            fps: 15,
+                            isHEVC: curCfg.preferHEVC
+                        )
+                        guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
+                            vidEnc.close()
+                            return false
                         }
-                    }
-                )
+                        try fallbackCap.start()
 
-                var aEnc: AudioStreamEncoder?
-                if curCfg.redirectAudio {
-                    let enc = AudioStreamEncoder { msgType, payload in
-                        _ = sendPacket(msgType, payload)
-                    }
-                    enc.sendAudioInfoIfNeeded()
-                    aEnc = enc
-                }
-
-                let cap = try ScreenCapturer(
-                    display: scDisplay,
-                    geometry: geom,
-                    fps: curCfg.fps,
-                    captureAudio: curCfg.redirectAudio,
-                    onVideoFrame: { pb, pts in
                         state.lock.lock()
-                        let needIDR = state.forceIDR
-                        if state.forceIDR { state.forceIDR = false }
-                        let delayMs = state.paceDelayMs
+                        state.activeGeometry = geom
+                        state.encoder = vidEnc
+                        state.audioEncoder = nil
+                        state.capturer = fallbackCap
+                        state.startedLockedOrPreLogin = lockedOrPreLogin
+                        state.startedWithFallbackCanvas = true
                         state.lock.unlock()
-
-                        if delayMs > 0 {
-                            usleep(useconds_t(min(80, delayMs) * 1000))
-                        }
-                        vidEnc.encode(pixelBuffer: pb, pts: pts, forceKeyFrame: needIDR)
-                    },
-                    onAudioSample: curCfg.redirectAudio ? { sb in
-                        aEnc?.processSampleBuffer(sb)
-                    } : nil
-                )
-
-                let videoInfo = StreamProtocol.encodeVideoInfo(
-                    captureW: UInt16(min(65535, geom.pixelWidth)),
-                    captureH: UInt16(min(65535, geom.pixelHeight)),
-                    streamW: UInt16(min(65535, geom.streamWidth)),
-                    streamH: UInt16(min(65535, geom.streamHeight)),
-                    fps: UInt8(min(120, curCfg.fps)),
-                    isHEVC: curCfg.preferHEVC
-                )
-                guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
-                    vidEnc.close()
-                    aEnc?.close()
-                    return false
+                        return true
+                    } catch {
+                        fputs("[session] failed to start fallback canvas: \(error.localizedDescription)\n", stderr)
+                        fflush(stderr)
+                        return false
+                    }
                 }
-                try cap.start()
 
-                state.lock.lock()
-                state.activeGeometry = geom
-                state.encoder = vidEnc
-                state.audioEncoder = aEnc
-                state.capturer = cap
-                state.lock.unlock()
+                do {
+                    let (scDisplay, geom) = try ScreenCapturer.queryDisplayGeometry(
+                        targetDisplayID: targetDisplayID,
+                        requestedW: curCfg.requestedWidth,
+                        requestedH: curCfg.requestedHeight,
+                        exactStreamW: exactStreamW,
+                        exactStreamH: exactStreamH,
+                        expectedLogicalW: expectedLogicalW,
+                        expectedLogicalH: expectedLogicalH
+                    )
 
-                fputs("[session] ScreenCaptureKit started: display=\(geom.pixelWidth)x\(geom.pixelHeight) stream=\(geom.streamWidth)x\(geom.streamHeight) @\(curCfg.fps)fps hevc=\(curCfg.preferHEVC) audio=\(curCfg.redirectAudio)\n", stdout)
-                fflush(stdout)
-                return true
+                    let vidEnc = try VideoEncoder(
+                        width: geom.streamWidth,
+                        height: geom.streamHeight,
+                        fps: curCfg.fps,
+                        bitrateBps: curCfg.effectiveBitrateBps,
+                        preferHEVC: curCfg.preferHEVC,
+                        seqAllocator: { state.videoSeqCounter.next() },
+                        onEncodedFrame: { isIDR, isHEVC, ptsUs, seq, annexB in
+                            let payload = StreamProtocol.encodeVideoFrame(
+                                isIDR: isIDR,
+                                isHEVC: isHEVC,
+                                ptsUs: ptsUs,
+                                seq: seq,
+                                annexBData: annexB
+                            )
+                            if !sendPacket(MsgType.videoFrame.rawValue, payload) {
+                                state.requestStop()
+                            }
+                        }
+                    )
+
+                    var aEnc: AudioStreamEncoder?
+                    if curCfg.redirectAudio && self.sessionMode != .loginWindow {
+                        let enc = AudioStreamEncoder { msgType, payload in
+                            _ = sendPacket(msgType, payload)
+                        }
+                        enc.sendAudioInfoIfNeeded()
+                        aEnc = enc
+                    }
+
+                    let cap = try ScreenCapturer(
+                        display: scDisplay,
+                        geometry: geom,
+                        fps: curCfg.fps,
+                        captureAudio: curCfg.redirectAudio && self.sessionMode != .loginWindow,
+                        onVideoFrame: { pb, pts in
+                            state.lock.lock()
+                            let needIDR = state.forceIDR
+                            if state.forceIDR { state.forceIDR = false }
+                            let delayMs = state.paceDelayMs
+                            state.lock.unlock()
+
+                            if delayMs > 0 {
+                                usleep(useconds_t(min(80, delayMs) * 1000))
+                            }
+                            vidEnc.encode(pixelBuffer: pb, pts: pts, forceKeyFrame: needIDR)
+                        },
+                        onAudioSample: (curCfg.redirectAudio && self.sessionMode != .loginWindow) ? { sb in
+                            aEnc?.processSampleBuffer(sb)
+                        } : nil
+                    )
+
+                    let videoInfo = StreamProtocol.encodeVideoInfo(
+                        captureW: UInt16(min(65535, geom.pixelWidth)),
+                        captureH: UInt16(min(65535, geom.pixelHeight)),
+                        streamW: UInt16(min(65535, geom.streamWidth)),
+                        streamH: UInt16(min(65535, geom.streamHeight)),
+                        fps: UInt8(min(120, curCfg.fps)),
+                        isHEVC: curCfg.preferHEVC
+                    )
+                    guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
+                        vidEnc.close()
+                        aEnc?.close()
+                        return false
+                    }
+                    try cap.start()
+
+                    state.lock.lock()
+                    state.activeGeometry = geom
+                    state.encoder = vidEnc
+                    state.audioEncoder = aEnc
+                    state.capturer = cap
+                    state.startedLockedOrPreLogin = lockedOrPreLogin
+                    state.startedWithFallbackCanvas = false
+                    state.lock.unlock()
+
+                    fputs("[session] ScreenCaptureKit started: display=\(geom.pixelWidth)x\(geom.pixelHeight) stream=\(geom.streamWidth)x\(geom.streamHeight) @\(curCfg.fps)fps hevc=\(curCfg.preferHEVC) audio=\(curCfg.redirectAudio && self.sessionMode != .loginWindow) lockedOrPreLogin=\(lockedOrPreLogin)\n", stdout)
+                    fflush(stdout)
+                    return true
+                } catch {
+                    if self.sessionMode == .loginWindow || lockedOrPreLogin {
+                        return startFallbackCanvas(error.localizedDescription)
+                    }
+                    throw error
+                }
             } catch {
                 fputs("[session] failed to start macOS capture/encode: \(error.localizedDescription)\n", stderr)
                 fflush(stderr)
@@ -337,6 +438,17 @@ final class StreamServerRuntime {
         guard startMedia(initialCfg) else {
             state.teardownAll()
             return
+        }
+
+        if let unlockPw = pendingUnlockPw {
+            pendingUnlockPw = nil
+            unlockManager.dispatchOnce(
+                passwordData: unlockPw,
+                sessionMode: sessionMode,
+                loginUser: loginUser,
+                input: input,
+                initialDelayMs: 120
+            )
         }
 
         let recvThread = Thread { [weak self] in
@@ -456,6 +568,17 @@ final class StreamServerRuntime {
                         input.injectUnicodeText(txt)
                     }
 
+                case MsgType.unlockSession.rawValue:
+                    if !body.isEmpty {
+                        unlockManager.dispatchOnce(
+                            passwordData: body,
+                            sessionMode: self.sessionMode,
+                            loginUser: self.loginUser,
+                            input: input,
+                            initialDelayMs: 60
+                        )
+                    }
+
                 case MsgType.touchInput.rawValue:
                     if let geom, let contacts = StreamProtocol.parseTouchFrame(body) {
                         input.injectTouchFrame(geometry: geom, contacts: contacts)
@@ -471,6 +594,7 @@ final class StreamServerRuntime {
 
         var lastClipCheckNs: UInt64 = 0
         var lastIdleRetryNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var lastLockCheckNs: UInt64 = 0
 
         while true {
             state.lock.lock()
@@ -483,6 +607,8 @@ final class StreamServerRuntime {
             let curGeom = state.activeGeometry
             let curEnc = state.encoder
             let curCap = state.capturer
+            let startedLocked = state.startedLockedOrPreLogin
+            let usingFallback = state.startedWithFallbackCanvas
             if needReinit {
                 state.configDirty = false
                 state.bitrateDirty = false
@@ -515,6 +641,29 @@ final class StreamServerRuntime {
             }
 
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= lastLockCheckNs, (nowNs - lastLockCheckNs) >= 250_000_000 {
+                lastLockCheckNs = nowNs
+                if startedLocked {
+                    let curSessSnap = SessionState.current(mode: self.sessionMode)
+                    if !curSessSnap.isLockedOrPreLogin {
+                        let wantsVirtualOrFallbackUpgrade = usingFallback || curCfg.useVirtualDisplay || curCfg.extendDisplay || curCfg.privacyScreen
+                        if wantsVirtualOrFallbackUpgrade {
+                            fputs("[session] 🔓 macOS unlocked; reconfiguring capture and virtual display topology\n", stdout)
+                            fflush(stdout)
+                            state.lock.lock()
+                            state.configDirty = true
+                            state.forceIDR = true
+                            state.startedLockedOrPreLogin = false
+                            state.lock.unlock()
+                            continue
+                        } else {
+                            state.lock.lock()
+                            state.startedLockedOrPreLogin = false
+                            state.lock.unlock()
+                        }
+                    }
+                }
+            }
             if needIDR, nowNs >= lastIdleRetryNs, (nowNs - lastIdleRetryNs) >= 120_000_000 {
                 lastIdleRetryNs = nowNs
                 if let cap = curCap, cap.hasEmittedAnyFrame() {

@@ -102,6 +102,10 @@ func appendDistBinaryCandidates(dst []string, names []string) []string {
 	return dst
 }
 
+func currentHostUserShortName() string {
+	return ""
+}
+
 // FindTunnelBinaryPath locates the Windows service/host executable (ldq-remote-service.exe).
 func FindTunnelBinaryPath() string {
 	names := []string{"ldq-remote-service.exe", "ldq-tunnel.exe", "ldq-tunnel-windows-amd64.exe"}
@@ -234,6 +238,8 @@ func SetAutostartEnabled(enabled bool) error {
 }
 
 func EnsureDesktopAutostartPlistSynced() {}
+
+func EnsureDarwinAquaAgentPlistSynced() {}
 
 func openWindowsSettingsURI(uri string) error {
 	target := strings.TrimSpace(uri)

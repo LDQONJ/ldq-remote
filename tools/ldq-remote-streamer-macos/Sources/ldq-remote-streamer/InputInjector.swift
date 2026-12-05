@@ -413,6 +413,77 @@ final class InputInjector {
         }
     }
 
+    func releaseStandardModifiers() {
+        lock.lock()
+        activeModifierFlags = []
+        lock.unlock()
+
+        let modKeys: [CGKeyCode] = [
+            0x38, 0x3C, // LShift / RShift
+            0x3B, 0x3E, // LCtrl / RCtrl
+            0x3A, 0x3D, // LOpt / ROpt
+            0x37, 0x36, // LCmd / RCmd
+        ]
+        for kc in modKeys {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) {
+                ev.flags = []
+                postTagged(ev)
+            }
+        }
+    }
+
+    func pressKey(keyCode: CGKeyCode, flags: CGEventFlags = [], holdUs: useconds_t = 15_000) {
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+            down.flags = flags
+            postTagged(down)
+        }
+        if holdUs > 0 {
+            usleep(holdUs)
+        }
+        if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            up.flags = flags
+            postTagged(up)
+        }
+    }
+
+    func pressAnsiStroke(_ stroke: MacAnsiKeyStroke, holdUs: useconds_t = 14_000) {
+        if stroke.needShift, let sd = CGEvent(keyboardEventSource: nil, virtualKey: 0x38, keyDown: true) {
+            sd.flags = .maskShift
+            postTagged(sd)
+            usleep(8_000)
+        }
+        pressKey(keyCode: CGKeyCode(stroke.keyCode), flags: stroke.needShift ? .maskShift : [], holdUs: holdUs)
+        if stroke.needShift, let su = CGEvent(keyboardEventSource: nil, virtualKey: 0x38, keyDown: false) {
+            usleep(8_000)
+            su.flags = []
+            postTagged(su)
+        }
+    }
+
+    func clickPointPts(_ point: CGPoint) {
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            postTagged(mv)
+            usleep(20_000)
+        }
+        if let dn = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            postTagged(dn)
+        }
+        usleep(25_000)
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+            postTagged(up)
+        }
+    }
+
+    func nudgePrimaryPointerOnce() {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let pt = bounds.isEmpty
+            ? CGPoint(x: 200, y: 200)
+            : CGPoint(x: bounds.midX + 1, y: bounds.midY)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            postTagged(ev)
+        }
+    }
+
     func lockMacScreen() {
         ensureAccessibilityWarningLogged()
         // Ctrl+Cmd+Q locks macOS screen natively on Ventura / Sonoma / Sequoia.
@@ -426,7 +497,7 @@ final class InputInjector {
         }
     }
 
-    private func postTagged(_ ev: CGEvent) {
+    func postTagged(_ ev: CGEvent) {
         ev.setIntegerValueField(.eventSourceUserData, value: VirtualDisplayMath.injectedEventUserDataTag)
         ev.post(tap: .cghidEventTap)
     }

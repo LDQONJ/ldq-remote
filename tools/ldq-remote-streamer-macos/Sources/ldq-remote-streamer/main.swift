@@ -79,6 +79,8 @@ private func printUsage() {
       --listen <addr>         Listen address (default: 127.0.0.1:34890)
       --watch-stdin           Exit automatically when stdin closes
       --require-auth-stdin    Read "AUTH <token>" from stdin before accepting sessions
+      --session-mode <mode>   GUI bootstrap session mode: aqua (default) or loginwindow
+      --login-user <user>     Default macOS login username hint for LoginWindow unlock
       --restore-displays      Restore display state and exit 0
       --self-test-vdd         Verify CGVirtualDisplay + ScreenCaptureKit capture & cleanup
       --check-permissions     Print Screen Recording & Accessibility TCC permission status
@@ -268,6 +270,8 @@ private func runCLI() -> Int32 {
     var listenAddr = "127.0.0.1:34890"
     var watchStdin = false
     var requireAuthStdin = false
+    var sessionMode: StreamSessionMode = .aqua
+    var loginUser: String?
     var restoreDisplays = false
     var selfTestVDD = false
     var checkPermissions = false
@@ -284,6 +288,16 @@ private func runCLI() -> Int32 {
         case "--listen":
             if i + 1 < args.count {
                 listenAddr = args[i + 1]
+                i += 1
+            }
+        case "--session-mode":
+            if i + 1 < args.count {
+                sessionMode = StreamSessionMode(rawValue: args[i + 1].lowercased()) ?? .aqua
+                i += 1
+            }
+        case "--login-user":
+            if i + 1 < args.count {
+                loginUser = args[i + 1]
                 i += 1
             }
         case "--watch-stdin":
@@ -363,6 +377,8 @@ private func runCLI() -> Int32 {
             let runtime = StreamServerRuntime(
                 listenAddr: listenAddr,
                 requiredAuthToken: authToken,
+                sessionMode: sessionMode,
+                loginUser: loginUser,
                 shutdownFlag: { globalShutdown.isRequested() }
             )
             try runtime.run()

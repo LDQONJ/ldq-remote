@@ -52,3 +52,11 @@ func LaunchDesktopDetached(_ []string) error {
 func SetInstalledServiceAutostart(_ bool) error {
 	return fmt.Errorf("当前平台不支持修改服务开机自启")
 }
+
+func resolveDarwinPreferredStateDir() string {
+	return ""
+}
+
+func resolveDarwinPreferredLogPath() string {
+	return ""
+}

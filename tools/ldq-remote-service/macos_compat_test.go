@@ -217,6 +217,46 @@ func TestLaunchdPlistRoundTripWithSpecialChars(t *testing.T) {
 	if parsed, ok := ParseServiceBinaryCommand(cmdLine); !ok || parsed.Room != "team <alpha>" {
 		t.Fatalf("ParseServiceBinaryCommand roundtrip failed: ok=%v parsed=%+v cmd=%q", ok, parsed, cmdLine)
 	}
+
+	multiRaw, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                   LaunchdSessionAgentLabel,
+		ExePath:                 "/Library/Application Support/ldq-remote/bin/ldq-remote-service",
+		Args:                    []string{"session-agent", "-state-dir=" + DarwinSystemStateDir},
+		LogPath:                 DarwinSystemAgentLogPath,
+		RunAtLoad:               true,
+		KeepAlive:               true,
+		LimitLoadToSessionTypes: []string{"LoginWindow", "Aqua"},
+	})
+	if err != nil {
+		t.Fatalf("RenderLaunchAgentPlistWithOptions multi-session: %v", err)
+	}
+	multiMeta, err := ParseLaunchAgentPlistFull(multiRaw)
+	if err != nil {
+		t.Fatalf("ParseLaunchAgentPlistFull multi-session: %v\n%s", err, string(multiRaw))
+	}
+	if !reflect.DeepEqual(multiMeta.LimitLoadToSessionTypes, []string{"LoginWindow", "Aqua"}) {
+		t.Fatalf("LimitLoadToSessionTypes = %#v, want [LoginWindow Aqua]", multiMeta.LimitLoadToSessionTypes)
+	}
+	if !multiMeta.RunAtLoad || !multiMeta.KeepAlive {
+		t.Fatalf("expected RunAtLoad=true KeepAlive=true, got %+v", multiMeta)
+	}
+
+	opts := ServiceInstallOptions{
+		ServerAddr:       "relay.example.com:34880",
+		Room:             "mac-mini",
+		Token:            "tok",
+		StateDir:         DarwinSystemStateDir,
+		DefaultLoginUser: "demo-user",
+		DarwinAppExeDir:  "/Applications/LDQ远程.app/Contents/MacOS",
+	}
+	builtArgs, err := BuildServiceRunArgs(opts)
+	if err != nil {
+		t.Fatalf("BuildServiceRunArgs: %v", err)
+	}
+	parsedBack := ParseServiceRunArgs(builtArgs[2:])
+	if parsedBack.DefaultLoginUser != "demo-user" || parsedBack.DarwinAppExeDir != "/Applications/LDQ远程.app/Contents/MacOS" {
+		t.Fatalf("darwin meta roundtrip mismatch: %+v", parsedBack)
+	}
 }
 
 func TestMacKeymapBijectionAndSwapCmdCtrl(t *testing.T) {
@@ -351,5 +391,36 @@ func TestServiceRuntimeConfigEqual(t *testing.T) {
 	roomChanged.Room = "mac-host-2"
 	if ServiceRuntimeConfigEqual(base, roomChanged) {
 		t.Fatalf("expected different Room to return false")
+	}
+}
+
+func TestLaunchdPlistAssociatedBundlesAndNoLogPath(t *testing.T) {
+	loginRaw, err := RenderLaunchAgentPlistWithOptions(LaunchAgentOptions{
+		Label:                       LaunchdLoginWindowAgentLabel,
+		ExePath:                     "/Library/Application Support/ldq-remote/bin/ldq-remote-service",
+		Args:                        []string{"session-agent", "-session-type=LoginWindow", "-state-dir=" + DarwinSystemStateDir},
+		RunAtLoad:                   true,
+		KeepAlive:                   true,
+		LimitLoadToSessionTypes:     []string{"LoginWindow"},
+		AssociatedBundleIdentifiers: []string{DarwinDesktopBundleID},
+	})
+	if err != nil {
+		t.Fatalf("RenderLaunchAgentPlistWithOptions(loginagent): %v", err)
+	}
+	if strings.Contains(string(loginRaw), "StandardOutPath") || strings.Contains(string(loginRaw), "StandardErrorPath") {
+		t.Fatalf("expected loginagent plist to omit stdout/stderr paths to avoid EX_CONFIG across UIDs:\n%s", string(loginRaw))
+	}
+	meta, err := ParseLaunchAgentPlistFull(loginRaw)
+	if err != nil {
+		t.Fatalf("ParseLaunchAgentPlistFull(loginagent): %v", err)
+	}
+	if meta.LogPath != "" {
+		t.Fatalf("expected empty LogPath, got %q", meta.LogPath)
+	}
+	if !reflect.DeepEqual(meta.AssociatedBundleIdentifiers, []string{DarwinDesktopBundleID}) {
+		t.Fatalf("AssociatedBundleIdentifiers = %#v, want [%s]", meta.AssociatedBundleIdentifiers, DarwinDesktopBundleID)
+	}
+	if !reflect.DeepEqual(meta.LimitLoadToSessionTypes, []string{"LoginWindow"}) {
+		t.Fatalf("LimitLoadToSessionTypes = %#v, want [LoginWindow]", meta.LimitLoadToSessionTypes)
 	}
 }

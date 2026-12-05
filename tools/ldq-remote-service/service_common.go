@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -35,6 +36,10 @@ type ServiceInstallOptions struct {
 	DelayedAutoStart     bool
 	DisableBootAutostart bool
 	StartNow             bool
+	DefaultLoginUser     string
+	DarwinAppExeDir      string
+	SourceUserStateDir   string
+	UserAgentOnly        bool
 }
 
 type ServiceStatusInfo struct {
@@ -119,6 +124,12 @@ func ResolveServiceStateDir(explicitDir string) (string, error) {
 	}
 
 	def := DefaultStateDir()
+	if runtime.GOOS == "darwin" {
+		if sysDir := resolveDarwinPreferredStateDir(); sysDir != "" {
+			return filepath.Abs(sysDir)
+		}
+		return filepath.Abs(def)
+	}
 	lowerDef := strings.ToLower(def)
 	if def != "" && !strings.Contains(lowerDef, "systemprofile") {
 		return filepath.Abs(def)
@@ -135,6 +146,11 @@ func ResolveServiceStateDir(explicitDir string) (string, error) {
 
 // DefaultServiceLogPath returns the canonical log file path used by LdqRemoteService.
 func DefaultServiceLogPath() string {
+	if runtime.GOOS == "darwin" {
+		if logPath := resolveDarwinPreferredLogPath(); logPath != "" {
+			return logPath
+		}
+	}
 	if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
 		return filepath.Join(progData, "ldq-remote", "service.log")
 	}
@@ -193,6 +209,12 @@ func BuildServiceRunArgs(opts ServiceInstallOptions) ([]string, error) {
 	}
 	if len(opts.AllowClients) > 0 {
 		args = append(args, "-allow-client="+strings.Join(opts.AllowClients, ","))
+	}
+	if loginUser := strings.TrimSpace(opts.DefaultLoginUser); loginUser != "" {
+		args = append(args, "-login-user="+loginUser)
+	}
+	if appExeDir := strings.TrimSpace(opts.DarwinAppExeDir); appExeDir != "" {
+		args = append(args, "-app-exe-dir="+appExeDir)
 	}
 	return args, nil
 }

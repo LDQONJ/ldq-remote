@@ -273,10 +273,23 @@ function renderStatusOverview(snap) {
   document.getElementById("hostMacPermDivider")?.classList.toggle("hidden", !isDarwinHost);
   document.getElementById("hostMacPermRow")?.classList.toggle("hidden", !isDarwinHost);
   const macDetailEl = document.getElementById("macPermSettingsDetail");
+  const upgDaemonBtn = document.getElementById("upgradeMacDaemonBtn");
+  const daemonInstalled = Boolean(macPerms?.systemDaemonInstalled);
+  const daemonNeedsRepair = daemonInstalled && Boolean(macPerms?.systemDaemonNeedsRepair);
   if (macDetailEl && isDarwinHost && macPerms) {
     const sText = macPerms.screenRecordingGranted ? "已授权" : "未授权";
     const aText = macPerms.accessibilityGranted ? "已授权" : "未授权（不授权无法响应键鼠点击）";
-    macDetailEl.textContent = `屏幕录制：${sText} · 辅助功能：${aText}`;
+    const daemonText = daemonNeedsRepair
+      ? "系统级 Daemon（需修复会话代理配置）"
+      : daemonInstalled
+        ? "系统级 Daemon（未登录可控）"
+        : "用户级 LaunchAgent（需登录后可控）";
+    const fvText = macPerms.fileVaultEnabled ? " · FileVault 已开启（冷开机需先本地解锁）" : "";
+    macDetailEl.textContent = `屏幕录制：${sText} · 辅助功能：${aText} · 服务模式：${daemonText}${fvText}`;
+  }
+  if (upgDaemonBtn) {
+    upgDaemonBtn.classList.toggle("hidden", !isDarwinHost || (daemonInstalled && !daemonNeedsRepair));
+    upgDaemonBtn.textContent = daemonNeedsRepair ? "修复系统服务 (需授权)" : "启用未登录可控 (系统服务)";
   }
 
   document.getElementById("vddSettingsDetail").textContent = snap.vddInstalled
@@ -297,9 +310,17 @@ function renderStatusOverview(snap) {
     svcAutoToggle.checked = Boolean(snap.serviceAutostart);
   }
   if (svcAutoSub) {
-    svcAutoSub.textContent = !snap.serviceInstalled
-      ? "尚未安装后台服务，保存并应用下方配置后即可开启"
-      : "开启后系统登录时自动在后台启动被控端服务（即使未打开控制台）";
+    if (!snap.serviceInstalled) {
+      svcAutoSub.textContent = "尚未安装后台服务，保存并应用下方配置后即可开启";
+    } else if (isDarwinHost) {
+      svcAutoSub.textContent = daemonNeedsRepair
+        ? "检测到系统级会话代理配置需要修复，请点击上方“修复系统服务 (需授权)”"
+        : daemonInstalled
+          ? "已开启系统级 Daemon（开机未登录状态也可连接控制，无需打开控制台）"
+          : "当前为登录态 LaunchAgent（点击上方“启用未登录可控”可升级为开机即在线）";
+    } else {
+      svcAutoSub.textContent = "开启后系统登录时自动在后台启动被控端服务（即使未打开控制台）";
+    }
   }
   document.getElementById("logPathLabel").textContent = snap.logPath || "";
 
@@ -1829,6 +1850,23 @@ function wireEvents() {
     await requestDarwinPermission("accessibility");
   });
 
+  document.getElementById("upgradeMacDaemonBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const wasRepair = Boolean(currentSnapshot?.macPermissions?.systemDaemonNeedsRepair);
+    try {
+      btn.disabled = true;
+      const snap = await appApi().ControlService("upgrade_system_daemon");
+      currentSnapshot = snap;
+      syncFormFromSnapshot(snap);
+      renderStatusOverview(snap);
+      showToast(wasRepair ? "已修复并更新 macOS 系统级服务（开机未登录也可控）" : "已升级为 macOS 系统级服务（开机未登录也可控）");
+    } catch (err) {
+      showToast(`${wasRepair ? "修复" : "升级"}系统服务失败：${err?.message || err}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById("installVddBtn").onclick = async (e) => {
     await installVirtualDisplayDriver(e.currentTarget);
   };
@@ -3297,14 +3335,32 @@ function syncRemoteEditorUI() {
   const userBlank = !document.getElementById("reUsernameInput").value.trim();
   const passBlank = !document.getElementById("rePasswordInput").value;
   const unlockPassBlank = !document.getElementById("reUnlockPasswordInput").value;
-  const autoUnlock = !isMacTarget && document.getElementById("reAutoUnlockCheck").checked;
+  const autoUnlock = document.getElementById("reAutoUnlockCheck").checked;
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
   document.getElementById("reVirtualDisplayRow")?.classList.remove("hidden");
   document.getElementById("rePrivacyScreenRow")?.classList.remove("hidden");
-  document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isMacTarget);
-  document.getElementById("reUnlockPassField").classList.toggle("hidden", isMacTarget || !autoUnlock);
-  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isMacTarget || !isStream || !(autoUnlock && unlockPassBlank));
+  document.getElementById("reAutoUnlockRow")?.classList.remove("hidden");
+  document.getElementById("reUnlockPassField").classList.toggle("hidden", !autoUnlock);
+  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", !isStream || !(autoUnlock && unlockPassBlank));
+  const auTitle = document.getElementById("reAutoUnlockTitle");
+  const auSub = document.getElementById("reAutoUnlockSub");
+  const auLbl = document.getElementById("reUnlockPassLabel");
+  const auInp = document.getElementById("reUnlockPasswordInput");
+  const lockSub = document.getElementById("reLockOnDiscSub");
+  if (auTitle) auTitle.textContent = isMacTarget ? "连接时自动解锁 Mac" : "连接时自动解锁 Windows";
+  if (auSub) {
+    auSub.textContent = isMacTarget
+      ? "检测到 Mac 锁屏或开机未登录界面时自动输入下方登录密码解锁"
+      : "检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码";
+  }
+  if (auLbl) auLbl.textContent = isMacTarget ? "Mac 登录 / 锁屏密码" : "Windows 锁屏解锁 PIN / 密码";
+  if (auInp) auInp.placeholder = isMacTarget ? "填写 Mac 系统登录或锁屏密码" : "填写 Windows Hello PIN 或锁屏密码";
+  if (lockSub) {
+    lockSub.textContent = isMacTarget
+      ? "主动关闭或掉线超时后恢复屏幕并锁定被控端 Mac"
+      : "主动关闭或掉线超时后恢复屏幕并锁定被控端 Windows";
+  }
   const vddSub = document.getElementById("reVirtualDisplaySub");
   if (vddSub) {
     vddSub.textContent = isMacTarget

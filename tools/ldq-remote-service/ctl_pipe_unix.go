@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,29 @@ const (
 	unixPipeDefaultDial  = 5 * time.Second
 	unixSocketMaxPathLen = 95 // Leave margin under macOS 104-byte sockaddr_un.sun_path limit.
 )
+
+func isDarwinCanonicalPipeName(trimmed string) bool {
+	return trimmed == "" ||
+		trimmed == ControlPipeName ||
+		trimmed == StatusPipeName ||
+		trimmed == HostControlPipeName
+}
+
+func isDarwinSystemSocketActive(trimmedPipe string) bool {
+	if runtime.GOOS != "darwin" || !isDarwinCanonicalPipeName(trimmedPipe) {
+		return false
+	}
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(DarwinSystemRunDir, "status.sock")); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/Library/LaunchDaemons/" + LaunchdAgentLabel + ".plist"); err == nil {
+		return true
+	}
+	return false
+}
 
 func resolveUnixControlSocketPath(pipeName string) string {
 	trimmed := strings.TrimSpace(pipeName)
@@ -62,6 +86,10 @@ func resolveUnixControlSocketPath(pipeName string) string {
 		}
 	}
 
+	if isDarwinSystemSocketActive(trimmed) {
+		return filepath.Join(DarwinSystemRunDir, sockName)
+	}
+
 	cand := filepath.Join(DefaultStateDir(), "run", sockName)
 	if len(cand) <= unixSocketMaxPathLen {
 		return cand
@@ -74,21 +102,25 @@ func resolveUnixControlSocketPath(pipeName string) string {
 }
 
 func StartControlPipeServer(ctx context.Context, pipeName string, handler ControlPipeHandler) (func(), error) {
-	return StartControlPipeServerWithSDDL(ctx, pipeName, "", handler)
+	return startUnixControlPipeServer(ctx, pipeName, false, handler)
 }
 
 func StartAdminControlPipeServer(ctx context.Context, pipeName string, handler ControlPipeHandler) (func(), error) {
-	return StartControlPipeServerWithSDDL(ctx, pipeName, "", handler)
+	return startUnixControlPipeServer(ctx, pipeName, false, handler)
 }
 
 func StartStatusPipeServer(ctx context.Context, pipeName string, handler ControlPipeHandler) (func(), error) {
 	if pipeName == "" {
 		pipeName = StatusPipeName
 	}
-	return StartControlPipeServerWithSDDL(ctx, pipeName, "", handler)
+	return startUnixControlPipeServer(ctx, pipeName, true, handler)
 }
 
 func StartControlPipeServerWithSDDL(ctx context.Context, pipeName, _ string, handler ControlPipeHandler) (func(), error) {
+	return startUnixControlPipeServer(ctx, pipeName, false, handler)
+}
+
+func startUnixControlPipeServer(ctx context.Context, pipeName string, readOnlyStatus bool, handler ControlPipeHandler) (func(), error) {
 	if handler == nil {
 		return nil, errors.New("nil control pipe handler")
 	}
@@ -96,12 +128,18 @@ func StartControlPipeServerWithSDDL(ctx context.Context, pipeName, _ string, han
 		ctx = context.Background()
 	}
 
+	trimmed := strings.TrimSpace(pipeName)
+	isSysDaemonSock := isDarwinSystemSocketActive(trimmed)
 	sockPath := resolveUnixControlSocketPath(pipeName)
 	sockDir := filepath.Dir(sockPath)
-	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+	dirPerm := os.FileMode(0o700)
+	if isSysDaemonSock {
+		dirPerm = 0o755
+	}
+	if err := os.MkdirAll(sockDir, dirPerm); err != nil {
 		return nil, fmt.Errorf("创建 Unix Socket 目录失败: %w", err)
 	}
-	_ = os.Chmod(sockDir, 0o700)
+	_ = os.Chmod(sockDir, dirPerm)
 
 	// Check if another active daemon owns sockPath before removing a stale socket file.
 	if _, statErr := os.Lstat(sockPath); statErr == nil {
@@ -118,7 +156,16 @@ func StartControlPipeServerWithSDDL(ctx context.Context, pipeName, _ string, han
 	if err != nil {
 		return nil, fmt.Errorf("监听 Unix Socket 失败 (%s): %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if isSysDaemonSock && os.Geteuid() == 0 {
+		if readOnlyStatus {
+			_ = os.Chmod(sockPath, 0o666)
+		} else {
+			_ = os.Chown(sockPath, 0, macAdminGroupID)
+			_ = os.Chmod(sockPath, 0o660)
+		}
+	} else {
+		_ = os.Chmod(sockPath, 0o600)
+	}
 
 	srvCtx, cancel := context.WithCancel(ctx)
 	var stopOnce sync.Once
