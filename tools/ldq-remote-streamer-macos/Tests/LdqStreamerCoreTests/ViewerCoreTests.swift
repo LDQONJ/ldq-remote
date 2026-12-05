@@ -434,4 +434,202 @@ final class ViewerCoreTests: XCTestCase {
             }
         }
     }
+
+    func testClassifyKeyDownHandlesSyntheticUnicodeAndHardwareScancodes() {
+        // 1. Explicitly tagged synthetic Unicode always forwards as UTF-8 text regardless of layout/IME.
+        for layout in ["com.apple.keylayout.ABC", "com.apple.keylayout.Russian", nil] as [String?] {
+            XCTAssertEqual(
+                ViewerKeymap.classifyKeyDown(
+                    keyCode: 0x00,
+                    characters: "a",
+                    hasHotkeyModifier: false,
+                    hasShiftModifier: false,
+                    hasCapsLockModifier: false,
+                    isNonTextControlKey: false,
+                    hasMarkedText: false,
+                    isPlainAsciiSource: layout != nil,
+                    keyboardLayoutID: layout,
+                    isTaggedSyntheticUnicode: true
+                ),
+                .directTextInput("a")
+            )
+        }
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x0B,
+                characters: "B",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: true
+            ),
+            .directTextInput("B")
+        )
+
+        // 2. Untagged synthetic Unicode on keyCode 0 under ABC/US (e.g. legacy streamer, Dictation, Emoji)
+        // must not fall into hardware scancode 0x1E ('A').
+        for txt in ["你", "b", "A", "你好", "😀"] {
+            XCTAssertEqual(
+                ViewerKeymap.classifyKeyDown(
+                    keyCode: 0x00,
+                    characters: txt,
+                    hasHotkeyModifier: false,
+                    hasShiftModifier: false,
+                    hasCapsLockModifier: false,
+                    isNonTextControlKey: false,
+                    hasMarkedText: false,
+                    isPlainAsciiSource: true,
+                    keyboardLayoutID: "com.apple.keylayout.ABC",
+                    isTaggedSyntheticUnicode: false
+                ),
+                .directTextInput(txt),
+                "Expected directTextInput for synthetic '\(txt)'"
+            )
+        }
+
+        // 3. Normal physical hardware keys under ABC remain hardware scancodes.
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "a",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x1E, extended: false))
+        )
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "A",
+                hasHotkeyModifier: false,
+                hasShiftModifier: true,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x1E, extended: false))
+        )
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "A",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: true,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x1E, extended: false))
+        )
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x12,
+                characters: "!",
+                hasHotkeyModifier: false,
+                hasShiftModifier: true,
+                hasCapsLockModifier: true,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x02, extended: false))
+        )
+        // Numpad & PUA function keys stay hardware scancodes.
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x53,
+                characters: "1",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x4F, extended: false))
+        )
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x76,
+                characters: "\u{F707}",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x3E, extended: false))
+        )
+        // Russian layout physical keyCode 0 stays hardware scancode.
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "ф",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.Russian",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x1E, extended: false))
+        )
+        // Local Chinese IME routes regular untagged physical key presses to NSTextInputClient.
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "a",
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: false,
+                keyboardLayoutID: "com.apple.inputmethod.SCIM.ITABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .macInputMethod
+        )
+        // Hotkeys always win.
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x00,
+                characters: "a",
+                hasHotkeyModifier: true,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: false,
+                keyboardLayoutID: "com.apple.inputmethod.SCIM.ITABC",
+                isTaggedSyntheticUnicode: true
+            ),
+            .hardwareScancode(WinScancode(code: 0x1E, extended: false))
+        )
+    }
 }

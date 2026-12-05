@@ -40,6 +40,11 @@ public enum VirtualDisplayMath {
     public static let defaultHeadlessWidth = 1920
     public static let defaultHeadlessHeight = 1080
     public static let injectedEventUserDataTag: Int64 = 0x4C445152 // 'LDQR'
+    public static let injectedUnicodeEventUserDataTag: Int64 = 0x4C445155 // 'LDQU'
+
+    public static func isInjectedEventTag(_ tag: Int64) -> Bool {
+        tag == injectedEventUserDataTag || tag == injectedUnicodeEventUserDataTag
+    }
 
     /// Normalizes client-requested virtual display dimensions consistently with Windows VDD rules
     /// (supports portrait clients up to 2400x3840 and square/extend layouts up to 3840x2400 area).

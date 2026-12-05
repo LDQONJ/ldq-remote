@@ -377,24 +377,28 @@ final class InputInjector {
 
     func injectUnicodeText(_ text: String) {
         ensureAccessibilityWarningLogged()
-        let utf16 = Array(text.utf16)
-        guard !utf16.isEmpty else { return }
+        let ops = MacKeymap.planTextInjectionOps(text)
+        guard !ops.isEmpty else { return }
 
-        // CoreGraphics caps keyboardSetUnicodeString near ~20 UTF-16 units per event; send in 16-unit chunks.
-        let chunkSize = 16
-        var idx = 0
-        while idx < utf16.count {
-            let end = min(utf16.count, idx + chunkSize)
-            var slice = Array(utf16[idx..<end])
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                postTagged(down)
+        lock.lock()
+        let flags = activeModifierFlags
+        lock.unlock()
+
+        for op in ops {
+            switch op {
+            case .controlKey(let keyCode):
+                pressKey(keyCode: CGKeyCode(keyCode), flags: flags, holdUs: 0)
+            case .unicodeChunk(var utf16, let virtualKey, let needShift):
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(virtualKey), keyDown: true) {
+                    down.flags = needShift ? .maskShift : []
+                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                    postTaggedUnicode(down)
+                }
+                if let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(virtualKey), keyDown: false) {
+                    up.flags = []
+                    postTaggedUnicode(up)
+                }
             }
-            if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                postTagged(up)
-            }
-            idx = end
         }
     }
 
@@ -499,6 +503,11 @@ final class InputInjector {
 
     func postTagged(_ ev: CGEvent) {
         ev.setIntegerValueField(.eventSourceUserData, value: VirtualDisplayMath.injectedEventUserDataTag)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func postTaggedUnicode(_ ev: CGEvent) {
+        ev.setIntegerValueField(.eventSourceUserData, value: VirtualDisplayMath.injectedUnicodeEventUserDataTag)
         ev.post(tap: .cghidEventTap)
     }
 

@@ -20,6 +20,11 @@ public struct MacAnsiKeyStroke: Equatable, Sendable {
     }
 }
 
+public enum MacTextInjectionOp: Equatable, Sendable {
+    case controlKey(UInt16)
+    case unicodeChunk(utf16: [UInt16], virtualKey: UInt16, needShift: Bool)
+}
+
 public enum MacKeymap {
     // Keep 1:1 parity with tools/ldq-remote-service/keymap_macos.go (Carbon HIToolbox ANSI kVK_*).
     public static let winToMacTable: [WinScancode: UInt16] = [
@@ -258,5 +263,56 @@ public enum MacKeymap {
 
     public static func asciiCharToMacKeyStroke(_ ch: Character) -> MacAnsiKeyStroke? {
         asciiToMacAnsiTable[ch]
+    }
+
+    /// Splits committed text into native control key strokes (`\r\n`/`\r`/`\n` -> Return,
+    /// `\t` -> Tab, `\b` -> Delete) and intact grapheme UTF-16 chunks (`<= maxChunkUtf16Units`,
+    /// never splitting UTF-16 surrogate pairs) for cross-app macOS text injection.
+    public static func planTextInjectionOps(
+        _ text: String,
+        maxChunkUtf16Units: Int = 16
+    ) -> [MacTextInjectionOp] {
+        guard !text.isEmpty else { return [] }
+        let chunkLimit = max(2, maxChunkUtf16Units)
+        var ops: [MacTextInjectionOp] = []
+        ops.reserveCapacity(text.count)
+
+        for ch in text {
+            switch ch {
+            case "\r\n", "\r", "\n":
+                ops.append(.controlKey(0x24)) // kVK_Return
+            case "\t":
+                ops.append(.controlKey(0x30)) // kVK_Tab
+            case "\u{0008}":
+                ops.append(.controlKey(0x33)) // kVK_Delete (Backspace)
+            default:
+                let scalars = ch.unicodeScalars
+                let stroke = asciiCharToMacKeyStroke(ch)
+                var pending: [UInt16] = []
+                pending.reserveCapacity(min(chunkLimit, ch.utf16.count))
+                var firstChunk = true
+                for scalar in scalars {
+                    let sUtf16 = Array(scalar.utf16)
+                    if !pending.isEmpty && pending.count + sUtf16.count > chunkLimit {
+                        ops.append(.unicodeChunk(
+                            utf16: pending,
+                            virtualKey: firstChunk ? (stroke?.keyCode ?? 0) : 0,
+                            needShift: firstChunk ? (stroke?.needShift ?? false) : false
+                        ))
+                        pending.removeAll(keepingCapacity: true)
+                        firstChunk = false
+                    }
+                    pending.append(contentsOf: sUtf16)
+                }
+                if !pending.isEmpty {
+                    ops.append(.unicodeChunk(
+                        utf16: pending,
+                        virtualKey: firstChunk ? (stroke?.keyCode ?? 0) : 0,
+                        needShift: firstChunk ? (stroke?.needShift ?? false) : false
+                    ))
+                }
+            }
+        }
+        return ops
     }
 }

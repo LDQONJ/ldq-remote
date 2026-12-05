@@ -154,7 +154,7 @@ final class LocalInputAndCursorGuard {
         }
 
         // Allow every event injected by our own InputInjector cleanly.
-        if event.getIntegerValueField(.eventSourceUserData) == VirtualDisplayMath.injectedEventUserDataTag {
+        if VirtualDisplayMath.isInjectedEventTag(event.getIntegerValueField(.eventSourceUserData)) {
             return Unmanaged.passUnretained(event)
         }
 

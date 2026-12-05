@@ -621,4 +621,35 @@ final class CoreTests: XCTestCase {
             DisplayTopologyTarget(displayID: 42, x: 0, y: 0, isMain: true),
         ])
     }
+
+    func testTextInjectionOpPlanningAndInjectedTag() {
+        XCTAssertTrue(VirtualDisplayMath.isInjectedEventTag(VirtualDisplayMath.injectedEventUserDataTag))
+        XCTAssertTrue(VirtualDisplayMath.isInjectedEventTag(VirtualDisplayMath.injectedUnicodeEventUserDataTag))
+        XCTAssertFalse(VirtualDisplayMath.isInjectedEventTag(0))
+
+        let ops = MacKeymap.planTextInjectionOps("你好bB@\r\n😀\t\u{0008}")
+        XCTAssertEqual(ops, [
+            .unicodeChunk(utf16: Array("你".utf16), virtualKey: 0, needShift: false),
+            .unicodeChunk(utf16: Array("好".utf16), virtualKey: 0, needShift: false),
+            .unicodeChunk(utf16: Array("b".utf16), virtualKey: 0x0B, needShift: false),
+            .unicodeChunk(utf16: Array("B".utf16), virtualKey: 0x0B, needShift: true),
+            .unicodeChunk(utf16: Array("@".utf16), virtualKey: 0x13, needShift: true),
+            .controlKey(0x24), // \r\n folded to single Return
+            .unicodeChunk(utf16: Array("😀".utf16), virtualKey: 0, needShift: false),
+            .controlKey(0x30), // Tab
+            .controlKey(0x33), // Backspace
+        ])
+
+        XCTAssertEqual(
+            MacKeymap.planTextInjectionOps("a\rb\nc"),
+            [
+                .unicodeChunk(utf16: Array("a".utf16), virtualKey: 0x00, needShift: false),
+                .controlKey(0x24),
+                .unicodeChunk(utf16: Array("b".utf16), virtualKey: 0x0B, needShift: false),
+                .controlKey(0x24),
+                .unicodeChunk(utf16: Array("c".utf16), virtualKey: 0x08, needShift: false),
+            ]
+        )
+        XCTAssertTrue(MacKeymap.planTextInjectionOps("").isEmpty)
+    }
 }

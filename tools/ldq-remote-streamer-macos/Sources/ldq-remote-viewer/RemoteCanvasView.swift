@@ -327,32 +327,45 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         }
         let mods = event.modifierFlags
         let swap = client.currentConfigSnapshot().swapCmdCtrl
-        let scOpt = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: event.keyCode, swapCmdCtrl: swap)
+        let inputInfo = Self.currentKeyboardInputSourceInfo()
+        let userDataTag = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+        let routing = ViewerKeymap.classifyKeyDown(
+            keyCode: event.keyCode,
+            characters: event.characters ?? "",
+            hasHotkeyModifier: mods.contains(.command) || mods.contains(.control) || mods.contains(.option),
+            hasShiftModifier: mods.contains(.shift),
+            hasCapsLockModifier: mods.contains(.capsLock),
+            isNonTextControlKey: isNonTextControlKey(event.keyCode),
+            hasMarkedText: hasMarkedText(),
+            isPlainAsciiSource: inputInfo.isPlainAscii,
+            keyboardLayoutID: inputInfo.layoutID,
+            isTaggedSyntheticUnicode: userDataTag == VirtualDisplayMath.injectedUnicodeEventUserDataTag,
+            swapCmdCtrl: swap
+        )
 
-        // Force direct scancode mode for Control/Command/Option chords, non-character/navigation keys,
-        // or when plain ASCII keyboard source is active without an open IME preedit buffer.
-        let hasHotkeyModifier = mods.contains(.command) || mods.contains(.control) || mods.contains(.option)
-        let forceScancode = hasHotkeyModifier
-            || isNonTextControlKey(event.keyCode)
-            || (!hasMarkedText() && Self.isPlainAsciiKeyboardSourceSelected())
-
-        if forceScancode, let sc = scOpt {
+        switch routing {
+        case .hardwareScancode(let sc):
             scancodeDownByMacKeyCode[event.keyCode] = sc
             client.sendKey(scancode: sc, isDown: true)
-            return
-        }
-
-        // Let macOS Input Method (Pinyin/Wubi/Japanese/Korean) drive NSTextInputClient.
-        imeDidConsumeCurrentEvent = false
-        interpretKeyEvents([event])
-        if !imeDidConsumeCurrentEvent, let sc = scOpt {
-            scancodeDownByMacKeyCode[event.keyCode] = sc
-            client.sendKey(scancode: sc, isDown: true)
+        case .directTextInput(let text):
+            client.sendTextInput(text)
+        case .macInputMethod:
+            // Let macOS Input Method (Pinyin/Wubi/Japanese/Korean) drive NSTextInputClient.
+            imeDidConsumeCurrentEvent = false
+            interpretKeyEvents([event])
+            if !imeDidConsumeCurrentEvent,
+               let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: event.keyCode, swapCmdCtrl: swap) {
+                scancodeDownByMacKeyCode[event.keyCode] = sc
+                client.sendKey(scancode: sc, isDown: true)
+            }
         }
     }
 
     override func keyUp(with event: NSEvent) {
         guard let client = streamClient else { return }
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualDisplayMath.injectedUnicodeEventUserDataTag {
+            return
+        }
         if let sc = scancodeDownByMacKeyCode.removeValue(forKey: event.keyCode) {
             client.sendKey(scancode: sc, isDown: false)
         }
@@ -556,24 +569,28 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             return true
         case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x6D, 0x6F: // F5, F6, F7, F3, F8, F9, F11, F10, F12
             return true
-        case 0x7A, 0x78: // F1, F2
+        case 0x7A, 0x78, 0x76: // F1, F2, F4
             return true
         default:
             return false
         }
     }
 
-    private static func isPlainAsciiKeyboardSourceSelected() -> Bool {
+    private static func currentKeyboardInputSourceInfo() -> (isPlainAscii: Bool, layoutID: String?) {
         guard let sourceRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            return true
+            return (true, nil)
+        }
+        var layoutID: String?
+        if let idRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceID) {
+            layoutID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
         }
         if let typeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceType) {
             let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
             if typeStr == (kTISTypeKeyboardLayout as String) {
-                return true
+                return (true, layoutID)
             }
         }
-        return false
+        return (false, layoutID)
     }
 
     private func buildCursorNSImage(

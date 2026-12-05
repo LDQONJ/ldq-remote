@@ -1,5 +1,11 @@
 import Foundation
 
+public enum ViewerKeyDownRouting: Equatable, Sendable {
+    case hardwareScancode(WinScancode)
+    case directTextInput(String)
+    case macInputMethod
+}
+
 /// Bidirectional Carbon virtual keycode (`kVK_*`) <-> Windows hardware scancode conversion
 /// and modifier state helpers for `ldq-remote-viewer`.
 public enum ViewerKeymap {
@@ -150,5 +156,98 @@ public enum ViewerKeymap {
             return (flags & devMask) != 0
         }
         return (flags & agg) != 0
+    }
+
+    /// Classifies an incoming macOS `keyDown` event for `RemoteCanvasView` into hardware scancode,
+    /// direct UTF-8 text pass-through (`MSG_TEXT_INPUT`), or local macOS IME handling.
+    public static func classifyKeyDown(
+        keyCode: UInt16,
+        characters: String,
+        hasHotkeyModifier: Bool,
+        hasShiftModifier: Bool,
+        hasCapsLockModifier: Bool,
+        isNonTextControlKey: Bool,
+        hasMarkedText: Bool,
+        isPlainAsciiSource: Bool,
+        keyboardLayoutID: String?,
+        isTaggedSyntheticUnicode: Bool,
+        swapCmdCtrl: Bool = false
+    ) -> ViewerKeyDownRouting {
+        let scOpt = macKeyCodeToWindowsScancode(keyCode: keyCode, swapCmdCtrl: swapCmdCtrl)
+
+        if hasHotkeyModifier || isNonTextControlKey {
+            if let sc = scOpt {
+                return .hardwareScancode(sc)
+            }
+            return .macInputMethod
+        }
+
+        if isTaggedSyntheticUnicode, !hasMarkedText, !characters.isEmpty {
+            return .directTextInput(characters)
+        }
+
+        if !hasMarkedText, isPlainAsciiSource, !characters.isEmpty,
+           isSyntheticUnicodeMismatch(
+               keyCode: keyCode,
+               characters: characters,
+               hasShiftModifier: hasShiftModifier,
+               hasCapsLockModifier: hasCapsLockModifier,
+               keyboardLayoutID: keyboardLayoutID,
+               mappedScancode: scOpt
+           ) {
+            return .directTextInput(characters)
+        }
+
+        if !hasMarkedText, isPlainAsciiSource, let sc = scOpt {
+            return .hardwareScancode(sc)
+        }
+
+        return .macInputMethod
+    }
+
+    private static func isNumpadKeyCode(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x41, 0x43, 0x45, 0x47, 0x4B, 0x4C, 0x4E, 0x51, 0x52...0x59, 0x5B, 0x5C:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSyntheticUnicodeMismatch(
+        keyCode: UInt16,
+        characters: String,
+        hasShiftModifier: Bool,
+        hasCapsLockModifier: Bool,
+        keyboardLayoutID: String?,
+        mappedScancode: WinScancode?
+    ) -> Bool {
+        if mappedScancode == nil {
+            return true
+        }
+        if characters.count > 1 {
+            return true
+        }
+        guard let ch = characters.first else {
+            return false
+        }
+        if isNumpadKeyCode(keyCode), ch.isASCII {
+            return false
+        }
+        // Apple maps hardware function keys (e.g. F4 = U+F707, Clear, etc.) into the Unicode PUA 0xF700..0xF8FF.
+        if ch.unicodeScalars.allSatisfy({ $0.value < 0x20 || $0.value == 0x7F || (0xF700...0xF8FF).contains($0.value) }) {
+            return false
+        }
+        if keyboardLayoutID == "com.apple.keylayout.ABC" || keyboardLayoutID == "com.apple.keylayout.US" {
+            guard let expectedStroke = MacKeymap.asciiCharToMacKeyStroke(ch) else {
+                return true
+            }
+            let isAsciiLetter = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")
+            let effectiveShift = isAsciiLetter ? (hasShiftModifier != hasCapsLockModifier) : hasShiftModifier
+            if expectedStroke.keyCode != keyCode || expectedStroke.needShift != effectiveShift {
+                return true
+            }
+        }
+        return false
     }
 }
