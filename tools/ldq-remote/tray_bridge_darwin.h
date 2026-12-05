@@ -18,7 +18,8 @@ enum {
     LDQ_TRAY_ACT_TOGGLE_SERVICE_AUTOSTART = 9,
     LDQ_TRAY_ACT_OPEN_LOGS = 10,
     LDQ_TRAY_ACT_QUIT = 11,
-    LDQ_TRAY_ACT_QUIT_ALL = 12
+    LDQ_TRAY_ACT_QUIT_ALL = 12,
+    LDQ_TRAY_ACT_FOCUS_VIEWER = 13
 };
 
 typedef struct {
@@ -27,6 +28,7 @@ typedef struct {
     bool serviceRunning;
     bool hostRunning;
     bool remoteControlled;
+    bool activeViewer;
     bool windowVisible;
     bool desktopAutostart;
     bool serviceAutostart;

@@ -1400,6 +1400,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		launchRes.ViewerBridge.bindSession(active)
 		view := a.buildSessionViewSnapshot(active)
 		launchRes.ViewerBridge.SendStats(view)
+		go a.refreshTrayLightweight()
 	}
 	if launchRes.Cmd != nil {
 		go a.watchRdpProcessExit(active, launchRes.Cmd)
@@ -2480,6 +2481,7 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	if killProcess && cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+	go a.refreshTrayLightweight()
 	if rdpPath != "" {
 		_ = os.Remove(rdpPath)
 	}

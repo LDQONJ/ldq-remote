@@ -266,6 +266,11 @@ for wait_idx in $(/usr/bin/seq 1 30); do
   fi
   /bin/sleep 0.1
 done
+if /usr/bin/pgrep -x "ldq-remote-viewer" >/dev/null 2>&1; then
+  /usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+  /bin/sleep 0.4
+  /usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+fi
 if /usr/bin/pgrep -x "ldq-remote-streamer" >/dev/null 2>&1; then
   /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
   /bin/sleep 0.4

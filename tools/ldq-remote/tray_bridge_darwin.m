@@ -15,6 +15,7 @@ typedef struct {
     BOOL serviceRunning;
     BOOL hostRunning;
     BOOL remoteControlled;
+    BOOL activeViewer;
     BOOL windowVisible;
     BOOL desktopAutostart;
     BOOL serviceAutostart;
@@ -34,6 +35,7 @@ static BOOL gBridgeActive = NO;
 static BOOL gDesiredHidden = NO;
 static BOOL gWindowCloseHooked = NO;
 static BOOL gAppReopenHooked = NO;
+static BOOL gAppleEventReopenHooked = NO;
 static id gLaunchObserver = nil;
 static IMP gOrigWindowShouldClose = NULL;
 static IMP gOrigAppShouldHandleReopen = NULL;
@@ -147,9 +149,22 @@ static void ldqEnsureCocoaLifecycleHooks(void) {
                 gOrigAppShouldHandleReopen = method_setImplementation(m, (IMP)ldqHookedAppShouldHandleReopen);
             } else {
                 class_addMethod(cls, sel, (IMP)ldqHookedAppShouldHandleReopen, "B@:@B");
+                // Invalidate NSApplication's cached delegate selector flags so reopen calls take effect.
+                [appDelegate retain];
+                [NSApp setDelegate:nil];
+                [NSApp setDelegate:appDelegate];
+                [appDelegate release];
             }
             gAppReopenHooked = YES;
         }
+    }
+    if (!gAppleEventReopenHooked && gMenuTarget) {
+        [[NSAppleEventManager sharedAppleEventManager]
+            setEventHandler:gMenuTarget
+                andSelector:@selector(handleReopenAppleEvent:withReplyEvent:)
+              forEventClass:kCoreEventClass
+                 andEventID:kAEReopenApplication];
+        gAppleEventReopenHooked = YES;
     }
 }
 
@@ -171,6 +186,9 @@ static void ldqRebuildTrayMenuLockedOnMain(void) {
     }
     [gStatusMenu removeAllItems];
 
+    if (gCachedState.activeViewer) {
+        [gStatusMenu addItem:ldqMakeItem(@"置前当前远控窗口", @selector(onMenuItemClick:), LDQ_TRAY_ACT_FOCUS_VIEWER, 0, YES, NO)];
+    }
     if (gCachedState.windowVisible) {
         [gStatusMenu addItem:ldqMakeItem(@"置前 LDQ远程控制台", @selector(onMenuItemClick:), LDQ_TRAY_ACT_OPEN, 0, YES, NO)];
         [gStatusMenu addItem:ldqMakeItem(@"隐藏窗口到菜单栏", @selector(onMenuItemClick:), LDQ_TRAY_ACT_HIDE, 0, YES, NO)];
@@ -286,6 +304,18 @@ static void ldqSyncStatusItemAppearanceOnMain(void) {
     ldqRebuildTrayMenuLockedOnMain();
 }
 
+- (void)handleReopenAppleEvent:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
+    if (!gBridgeActive) {
+        return;
+    }
+    gDesiredHidden = NO;
+    gCachedState.windowVisible = YES;
+    ldqApplyShownRegularOnMain();
+    ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+}
+
 @end
 
 static NSString *ldqCopyNSStringFromUTF8(const char *s) {
@@ -378,6 +408,7 @@ void ldqDarwinTrayUpdateState(LdqDarwinTrayState st) {
     BOOL svcRun = st.serviceRunning ? YES : NO;
     BOOL hostRun = st.hostRunning ? YES : NO;
     BOOL remoteCtrl = st.remoteControlled ? YES : NO;
+    BOOL activeViewer = st.activeViewer ? YES : NO;
     BOOL winVis = st.windowVisible ? YES : NO;
     BOOL deskAuto = st.desktopAutostart ? YES : NO;
     BOOL svcAuto = st.serviceAutostart ? YES : NO;
@@ -389,6 +420,7 @@ void ldqDarwinTrayUpdateState(LdqDarwinTrayState st) {
             gCachedState.serviceRunning = svcRun;
             gCachedState.hostRunning = hostRun;
             gCachedState.remoteControlled = remoteCtrl;
+            gCachedState.activeViewer = activeViewer;
             gCachedState.windowVisible = winVis;
             gCachedState.desktopAutostart = deskAuto;
             gCachedState.serviceAutostart = svcAuto;
@@ -415,6 +447,12 @@ void ldqDarwinTrayClose(void) {
                 [[NSStatusBar systemStatusBar] removeStatusItem:gStatusItem];
                 [gStatusItem release];
                 gStatusItem = nil;
+            }
+            if (gAppleEventReopenHooked) {
+                [[NSAppleEventManager sharedAppleEventManager]
+                    removeEventHandlerForEventClass:kCoreEventClass
+                                         andEventID:kAEReopenApplication];
+                gAppleEventReopenHooked = NO;
             }
             [gStatusMenu setDelegate:nil];
             [gStatusMenu release];

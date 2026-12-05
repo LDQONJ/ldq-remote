@@ -28,7 +28,7 @@ Options:
   --tag <artifact_tag>       Filename version tag (default: v<version>)
   --out-dir <dir>            Output directory (default: dist)
   --formats <list>           Comma-separated: dmg,pkg,zip,tar (default: dmg,pkg,zip)
-  --prebuilt-bin-dir <dir>   Optional dir with ldq-remote, ldq-remote-service, ldq-remote-streamer
+  --prebuilt-bin-dir <dir>   Optional dir with ldq-remote, ldq-remote-service, ldq-remote-streamer, ldq-remote-viewer
   --p12 <file>               Optional .p12 file (otherwise reads LDQ_MACOS_P12_BASE64 env)
   --identity <name|sha1>     Optional Keychain identity
   --expected-sha1 <hex>      Optional expected cert SHA-1
@@ -93,6 +93,9 @@ if [[ -n "$PREBUILT_BIN_DIR" ]]; then
   cp "${PREBUILT_BIN_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote"
   cp "${PREBUILT_BIN_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-service"
   cp "${PREBUILT_BIN_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-streamer"
+  if [[ -f "${PREBUILT_BIN_DIR}/ldq-remote-viewer" ]]; then
+    cp "${PREBUILT_BIN_DIR}/ldq-remote-viewer" "${MACOS_DIR}/ldq-remote-viewer"
+  fi
 else
   echo "[pkg] Building ldq-remote-service (darwin/${GO_ARCH} ${VERSION_TAG})..."
   (
@@ -100,12 +103,13 @@ else
     CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="$GO_LDFLAGS" -o "${MACOS_DIR}/ldq-remote-service" ./cmd/ldq-remote-service
   )
 
-  echo "[pkg] Building ldq-remote-streamer (darwin/${SWIFT_ARCH})..."
+  echo "[pkg] Building ldq-remote-streamer & ldq-remote-viewer (darwin/${SWIFT_ARCH})..."
   (
     cd "${REPO_ROOT}/tools/ldq-remote-streamer-macos"
     swift build -c release --arch "$SWIFT_ARCH"
     BIN_DIR="$(swift build -c release --arch "$SWIFT_ARCH" --show-bin-path)"
     cp "${BIN_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-streamer"
+    cp "${BIN_DIR}/ldq-remote-viewer" "${MACOS_DIR}/ldq-remote-viewer"
   )
 
   echo "[pkg] Building ldq-remote desktop app (darwin/${GO_ARCH} ${VERSION_TAG})..."
@@ -116,7 +120,11 @@ else
 fi
 
 chmod +x "${MACOS_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-streamer"
+if [[ -f "${MACOS_DIR}/ldq-remote-viewer" ]]; then
+  chmod +x "${MACOS_DIR}/ldq-remote-viewer"
+fi
 cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${RES_DIR}/appicon.icns"
+cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/viewericon.icns" "${RES_DIR}/viewericon.icns"
 
 cat > "${RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'
 CFBundleName = "LDQ远程";
@@ -269,10 +277,12 @@ fi
 /bin/launchctl bootout "system/com.ldq.remote.service" >/dev/null 2>&1 || true
 
 /usr/bin/pkill -TERM -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
 /bin/sleep 0.5
 /usr/bin/pkill -KILL -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
 

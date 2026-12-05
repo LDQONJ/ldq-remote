@@ -24,6 +24,7 @@ func TestMacTrayUpdateStateDeduplicated(t *testing.T) {
 		ServiceInstalled: true,
 		ServiceRunning:   true,
 		HostRunning:      true,
+		ActiveViewer:     true,
 		WindowVisible:    false,
 		DesktopAutostart: true,
 		ServiceAutostart: true,

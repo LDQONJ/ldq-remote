@@ -155,7 +155,7 @@ fi
 sign_item() {
   local ident="$1"
   local target="$2"
-  local args=("${KEYCHAIN_ARGS[@]}" --force --sign "$SIGN_TARGET" -i "$ident")
+  local args=(${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --force --sign "$SIGN_TARGET" -i "$ident")
   if [[ "$HARDENED_RUNTIME" == "1" ]]; then
     args+=(--options runtime)
   fi
@@ -176,6 +176,10 @@ if [[ -f "${MACOS_DIR}/ldq-remote-streamer" ]]; then
   chmod +x "${MACOS_DIR}/ldq-remote-streamer"
   sign_item "com.ldq.remote.streamer" "${MACOS_DIR}/ldq-remote-streamer"
 fi
+if [[ -f "${MACOS_DIR}/ldq-remote-viewer" ]]; then
+  chmod +x "${MACOS_DIR}/ldq-remote-viewer"
+  sign_item "com.ldq.remote.viewer" "${MACOS_DIR}/ldq-remote-viewer"
+fi
 
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || echo 'com.ldq.remote.desktop')"
 if [[ -f "${MACOS_DIR}/ldq-remote" ]]; then
@@ -186,7 +190,7 @@ sign_item "$BUNDLE_ID" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
-  for check_target in "${MACOS_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-streamer" "$APP_DIR"; do
+  for check_target in "${MACOS_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-viewer" "$APP_DIR"; do
     [[ -e "$check_target" ]] || continue
     REQ_OUT="$(codesign -d -r- "$check_target" 2>&1)"
     if ! printf '%s' "$REQ_OUT" | grep -qi "certificate leaf = H\"${LEAF_SHA1}\""; then

@@ -1,0 +1,631 @@
+import AppKit
+import Carbon
+import Foundation
+import LdqStreamerCore
+import MetalKit
+import UniformTypeIdentifiers
+
+/// Interactive Metal remote display canvas implementing Retina cursor rendering,
+/// mouse/wheel forwarding, hybrid hardware scancode + `NSTextInputClient` IME input, and drag-and-drop file upload.
+final class RemoteCanvasView: MTKView, NSTextInputClient {
+    weak var streamClient: DirectStreamClient?
+    var hudHitTest: ((NSPoint) -> Bool)?
+    var isPanelOpenProvider: (() -> Bool)?
+    var isInterceptActiveProvider: (() -> Bool)?
+    var onFilesDropped: (([String]) -> Void)?
+    var onLocalCursorActivity: (() -> Void)?
+    var onCanvasClicked: (() -> Void)?
+
+    // Cursor state
+    private var trackingArea: NSTrackingArea?
+    private var activeNSCursor: NSCursor = .arrow
+    private var cursorCacheKey: UInt64 = 0
+    private var cursorHidden: Bool = false
+    private var pointerInsideCanvas: Bool = false
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 2, height: 2))
+        img.lockFocus()
+        NSColor.clear.set()
+        NSRect(origin: .zero, size: img.size).fill()
+        img.unlockFocus()
+        return NSCursor(image: img, hotSpot: NSPoint(x: 1, y: 1))
+    }()
+
+    // Drag-and-drop visual highlight
+    private var isDragTargeted: Bool = false {
+        didSet { needsDisplay = true }
+    }
+
+    // Keyboard & IME state
+    private var scancodeDownByMacKeyCode: [UInt16: WinScancode] = [:]
+    private var modifierDownState: [UInt16: Bool] = [:]
+    private var markedTextStorage = NSMutableAttributedString()
+    private var selectedRangeStorage = NSRange(location: 0, length: 0)
+    private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+    private var remoteCaret: DirectStreamCaretPos = DirectStreamCaretPos(valid: false, x: 0, y: 0, height: 18)
+    private var imeDidConsumeCurrentEvent: Bool = false
+
+    // Fractional smooth scroll accumulators for precision trackpads
+    private var scrollAccumX: Double = 0
+    private var scrollAccumY: Double = 0
+
+    override init(frame frameRect: NSRect, device: MTLDevice?) {
+        super.init(frame: frameRect, device: device ?? MTLCreateSystemDefaultDevice())
+        commonInit()
+    }
+
+    required init(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        wantsLayer = true
+        registerForDraggedTypes([.fileURL])
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        let targetCursor = cursorHidden ? Self.invisibleCursor : activeNSCursor
+        addCursorRect(bounds, cursor: targetCursor)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? 2.0
+        drawableSize = NSSize(
+            width: max(1.0, bounds.width * scale),
+            height: max(1.0, bounds.height * scale)
+        )
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let scale = window?.backingScaleFactor ?? 2.0
+        drawableSize = NSSize(
+            width: max(1.0, newSize.width * scale),
+            height: max(1.0, newSize.height * scale)
+        )
+    }
+
+    // MARK: - Remote Cursor & Caret Updates
+
+    func applyRemoteCursorState(_ state: CursorSpriteRenderState, remoteScalePercent: Int) {
+        if !state.visible {
+            if !cursorHidden {
+                cursorHidden = true
+                window?.invalidateCursorRects(for: self)
+            }
+            return
+        }
+        if cursorHidden {
+            cursorHidden = false
+            window?.invalidateCursorRects(for: self)
+        }
+
+        guard state.width > 0, state.height > 0, !state.rgba.isEmpty else {
+            return
+        }
+        let backing = Double(window?.backingScaleFactor ?? 2.0)
+        let key = state.cacheKey ^ UInt64(max(0, remoteScalePercent)) ^ UInt64(backing * 100)
+        guard key != cursorCacheKey else { return }
+        cursorCacheKey = key
+
+        let layout = computeNormalizedCursorLayout(
+            srcWidth: state.width,
+            srcHeight: state.height,
+            hotX: state.hotX,
+            hotY: state.hotY,
+            localBackingScale: backing,
+            remoteScalePercent: remoteScalePercent
+        )
+
+        if let image = buildCursorNSImage(
+            rgba: state.rgba,
+            pixelWidth: state.width,
+            pixelHeight: state.height,
+            pointWidth: layout.width,
+            pointHeight: layout.height
+        ) {
+            activeNSCursor = NSCursor(
+                image: image,
+                hotSpot: NSPoint(x: layout.hotX, y: layout.hotY)
+            )
+            window?.invalidateCursorRects(for: self)
+            if pointerInsideCanvas, let win = window, win.isKeyWindow {
+                activeNSCursor.set()
+            }
+        }
+    }
+
+    func updateRemoteCaret(_ caret: DirectStreamCaretPos) {
+        remoteCaret = caret
+    }
+
+    func clearAllInputState() {
+        scancodeDownByMacKeyCode.removeAll()
+        modifierDownState.removeAll()
+        markedTextStorage = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+        inputContext?.discardMarkedText()
+        scrollAccumX = 0
+        scrollAccumY = 0
+        streamClient?.releaseAllHeldInputs()
+    }
+
+    func handleInterceptedCGKey(keyCode: UInt16, isDown: Bool, isRepeat: Bool) {
+        _ = isRepeat
+        guard !panelIsBlockingInput(), let client = streamClient else { return }
+        let swap = client.currentConfigSnapshot().swapCmdCtrl
+        guard let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: keyCode, swapCmdCtrl: swap) else {
+            return
+        }
+        if isDown {
+            scancodeDownByMacKeyCode[keyCode] = sc
+        } else {
+            scancodeDownByMacKeyCode.removeValue(forKey: keyCode)
+        }
+        client.sendKey(scancode: sc, isDown: isDown)
+    }
+
+    func handleInterceptedCGFlags(keyCode: UInt16, flagsRaw: UInt64) {
+        syncModifierKeyChange(keyCode: keyCode, flagsRaw: flagsRaw)
+    }
+
+    // MARK: - Mouse & Scroll Events
+
+    override func mouseEntered(with event: NSEvent) {
+        pointerInsideCanvas = true
+        window?.invalidateCursorRects(for: self)
+        forwardMouseMove(event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        _ = event
+        pointerInsideCanvas = false
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onLocalCursorActivity?()
+        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        forwardMouseMove(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        forwardMouseMove(event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        forwardMouseMove(event)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        forwardMouseMove(event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        onCanvasClicked?()
+        forwardMouseButton(button: 1, isDown: true, event: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        forwardMouseButton(button: 1, isDown: false, event: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        forwardMouseButton(button: 2, isDown: true, event: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        forwardMouseButton(button: 2, isDown: false, event: event)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        if let btn = mapOtherMouseButton(event.buttonNumber) {
+            forwardMouseButton(button: btn, isDown: true, event: event)
+        }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard !panelIsBlockingInput() else { return }
+        if let btn = mapOtherMouseButton(event.buttonNumber) {
+            forwardMouseButton(button: btn, isDown: false, event: event)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        // DirectStream scroll uses +dy = up, +dx = right; NSEvent reports +scrollingDeltaX = left!
+        if event.hasPreciseScrollingDeltas {
+            scrollAccumY += event.scrollingDeltaY * 4.0
+            scrollAccumX += (-event.scrollingDeltaX) * 4.0
+            let dy = Int16(clamping: Int(scrollAccumY.rounded(.towardZero)))
+            let dx = Int16(clamping: Int(scrollAccumX.rounded(.towardZero)))
+            scrollAccumY -= Double(dy)
+            scrollAccumX -= Double(dx)
+            streamClient?.sendMouseScroll(dx: dx, dy: dy)
+        } else {
+            let dy = Int16(clamping: Int((event.scrollingDeltaY * 120.0).rounded()))
+            let dx = Int16(clamping: Int(((-event.scrollingDeltaX) * 120.0).rounded()))
+            streamClient?.sendMouseScroll(dx: dx, dy: dy)
+        }
+    }
+
+    // MARK: - Keyboard & Hybrid IME Input
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard !panelIsBlockingInput(),
+              let client = streamClient,
+              window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: event)
+        }
+        // Only intercept Command/Control key equivalents when intercept mode is enabled & unpaused;
+        // otherwise keep native macOS Cmd+Q/Cmd+W/Ctrl+Cmd+F local window shortcuts intact.
+        let interceptActive = isInterceptActiveProvider?() ?? client.currentConfigSnapshot().interceptSystemKeys
+        guard interceptActive else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let swap = client.currentConfigSnapshot().swapCmdCtrl
+        if let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: event.keyCode, swapCmdCtrl: swap) {
+            scancodeDownByMacKeyCode[event.keyCode] = sc
+            client.sendKey(scancode: sc, isDown: true)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        guard !panelIsBlockingInput() else {
+            super.flagsChanged(with: event)
+            return
+        }
+        let prevCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
+        syncModifierKeyChange(keyCode: event.keyCode, flagsRaw: UInt64(event.modifierFlags.rawValue))
+        let nowCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
+        // macOS Cocoa suppresses keyUp events for keys pressed while Command is held; flush any pending non-modifier keys when Command lifts.
+        if prevCmdDown && !nowCmdDown, let client = streamClient {
+            let heldKeys = Array(scancodeDownByMacKeyCode)
+            for (k, sc) in heldKeys {
+                scancodeDownByMacKeyCode.removeValue(forKey: k)
+                client.sendKey(scancode: sc, isDown: false)
+            }
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard !panelIsBlockingInput(), let client = streamClient else {
+            return
+        }
+        let mods = event.modifierFlags
+        let swap = client.currentConfigSnapshot().swapCmdCtrl
+        let scOpt = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: event.keyCode, swapCmdCtrl: swap)
+
+        // Force direct scancode mode for Control/Command/Option chords, non-character/navigation keys,
+        // or when plain ASCII keyboard source is active without an open IME preedit buffer.
+        let hasHotkeyModifier = mods.contains(.command) || mods.contains(.control) || mods.contains(.option)
+        let forceScancode = hasHotkeyModifier
+            || isNonTextControlKey(event.keyCode)
+            || (!hasMarkedText() && Self.isPlainAsciiKeyboardSourceSelected())
+
+        if forceScancode, let sc = scOpt {
+            scancodeDownByMacKeyCode[event.keyCode] = sc
+            client.sendKey(scancode: sc, isDown: true)
+            return
+        }
+
+        // Let macOS Input Method (Pinyin/Wubi/Japanese/Korean) drive NSTextInputClient.
+        imeDidConsumeCurrentEvent = false
+        interpretKeyEvents([event])
+        if !imeDidConsumeCurrentEvent, let sc = scOpt {
+            scancodeDownByMacKeyCode[event.keyCode] = sc
+            client.sendKey(scancode: sc, isDown: true)
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard let client = streamClient else { return }
+        if let sc = scancodeDownByMacKeyCode.removeValue(forKey: event.keyCode) {
+            client.sendKey(scancode: sc, isDown: false)
+        }
+    }
+
+    // MARK: - NSTextInputClient
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        _ = replacementRange
+        imeDidConsumeCurrentEvent = true
+        markedTextStorage = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+
+        let text: String
+        if let attr = string as? NSAttributedString {
+            text = attr.string
+        } else if let str = string as? String {
+            text = str
+        } else {
+            return
+        }
+        guard !text.isEmpty, !panelIsBlockingInput() else { return }
+        streamClient?.sendTextInput(text)
+    }
+
+    override func doCommand(by selector: Selector) {
+        _ = selector
+        // Leaving imeDidConsumeCurrentEvent = false lets keyDown dispatch hardware scancodes (Enter/Backspace/Arrows).
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        _ = replacementRange
+        imeDidConsumeCurrentEvent = true
+        if let attr = string as? NSAttributedString {
+            markedTextStorage = NSMutableAttributedString(attributedString: attr)
+        } else if let str = string as? String {
+            markedTextStorage = NSMutableAttributedString(string: str)
+        } else {
+            markedTextStorage = NSMutableAttributedString()
+        }
+        if markedTextStorage.length > 0 {
+            markedRangeStorage = NSRange(location: 0, length: markedTextStorage.length)
+            selectedRangeStorage = selectedRange
+        } else {
+            markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+            selectedRangeStorage = NSRange(location: 0, length: 0)
+        }
+    }
+
+    func unmarkText() {
+        markedTextStorage = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+    }
+
+    func selectedRange() -> NSRange { selectedRangeStorage }
+    func markedRange() -> NSRange { markedRangeStorage }
+    func hasMarkedText() -> Bool { markedRangeStorage.location != NSNotFound && markedTextStorage.length > 0 }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        _ = range
+        _ = actualRange
+        return nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        _ = range
+        _ = actualRange
+        guard let window else { return .zero }
+        let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
+        let viewRect: NSRect
+        if remoteCaret.valid {
+            let pt = mapStreamToClientPoint(
+                streamX: remoteCaret.x,
+                streamY: remoteCaret.y,
+                containerWidth: Double(bounds.width),
+                containerHeight: Double(bounds.height),
+                streamWidth: dims.width,
+                streamHeight: dims.height
+            )
+            let appKitY = bounds.height - pt.y - Double(max(12, Int(remoteCaret.height))) * pt.scaleY
+            viewRect = NSRect(x: pt.x, y: max(8.0, appKitY), width: 2.0, height: max(16.0, Double(remoteCaret.height) * pt.scaleY))
+        } else {
+            viewRect = NSRect(x: bounds.midX, y: max(20.0, bounds.height * 0.25), width: 2.0, height: 20.0)
+        }
+        let winRect = convert(viewRect, to: nil)
+        return window.convertToScreen(winRect)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        _ = point
+        return 0
+    }
+
+    // MARK: - Drag and Drop Upload
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        isDragTargeted = !urls.isEmpty
+        return urls.isEmpty ? [] : .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        _ = sender
+        isDragTargeted = false
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDragTargeted = false
+        let paths = extractFileURLs(from: sender.draggingPasteboard).map(\.path)
+        guard !paths.isEmpty else { return false }
+        onFilesDropped?(paths)
+        return true
+    }
+
+    // MARK: - Private Helpers
+
+    private func extractFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        guard let objs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] else {
+            return []
+        }
+        return objs.filter { $0.isFileURL }
+    }
+
+    private func panelIsBlockingInput() -> Bool {
+        isPanelOpenProvider?() ?? false
+    }
+
+    private func pointHitsHud(_ event: NSEvent) -> Bool {
+        guard let hudHitTest else { return false }
+        let pt = convert(event.locationInWindow, from: nil)
+        return hudHitTest(pt)
+    }
+
+    private func mappedEventPoint(_ event: NSEvent) -> (x: UInt16, y: UInt16) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
+        return mapClientToStreamCoords(
+            clientX: Double(pt.x),
+            clientY: Double(bounds.height - pt.y),
+            clientWidth: Double(bounds.width),
+            clientHeight: Double(bounds.height),
+            streamWidth: dims.width,
+            streamHeight: dims.height
+        )
+    }
+
+    private func forwardMouseMove(_ event: NSEvent) {
+        let coords = mappedEventPoint(event)
+        streamClient?.sendMouseMove(normX: coords.x, normY: coords.y)
+    }
+
+    private func forwardMouseButton(button: UInt8, isDown: Bool, event: NSEvent) {
+        let coords = mappedEventPoint(event)
+        streamClient?.sendMouseButton(button: button, isDown: isDown, normX: coords.x, normY: coords.y)
+    }
+
+    private func mapOtherMouseButton(_ buttonNumber: Int) -> UInt8? {
+        switch buttonNumber {
+        case 2: return 3 // Middle button
+        case 3: return 4 // Side back (X1)
+        case 4: return 5 // Side forward (X2)
+        default: return nil
+        }
+    }
+
+    private func syncModifierKeyChange(keyCode: UInt16, flagsRaw: UInt64) {
+        guard let client = streamClient,
+              let newDown = ViewerKeymap.modifierKeyIsDown(keyCode: keyCode, modifierFlagsRawValue: flagsRaw) else {
+            return
+        }
+        let swap = client.currentConfigSnapshot().swapCmdCtrl
+        guard let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: keyCode, swapCmdCtrl: swap) else {
+            return
+        }
+        if keyCode == 0x39 {
+            // CapsLock on macOS flagsChanged triggers state transitions; tap remote CapsLock down+up on transition.
+            if modifierDownState[keyCode] != newDown {
+                modifierDownState[keyCode] = newDown
+                client.sendKey(scancode: sc, isDown: true)
+                client.sendKey(scancode: sc, isDown: false)
+            }
+            return
+        }
+        if modifierDownState[keyCode] == newDown {
+            return
+        }
+        modifierDownState[keyCode] = newDown
+        client.sendKey(scancode: sc, isDown: newDown)
+    }
+
+    private func isNonTextControlKey(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x24, 0x30, 0x33, 0x35, 0x4C, 0x72...0x7E: // Return, Tab, Delete, Esc, KP Enter, Nav/Arrows/Fn
+            return true
+        case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x6D, 0x6F: // F5, F6, F7, F3, F8, F9, F11, F10, F12
+            return true
+        case 0x7A, 0x78: // F1, F2
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isPlainAsciiKeyboardSourceSelected() -> Bool {
+        guard let sourceRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return true
+        }
+        if let typeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceType) {
+            let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
+            if typeStr == (kTISTypeKeyboardLayout as String) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func buildCursorNSImage(
+        rgba: Data,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pointWidth: Int,
+        pointHeight: Int
+    ) -> NSImage? {
+        let expected = pixelWidth * pixelHeight * 4
+        guard rgba.count >= expected else { return nil }
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: pixelWidth * 4,
+            bitsPerPixel: 32
+        ), let dst = rep.bitmapData else {
+            return nil
+        }
+
+        // Convert straight RGBA8 pixels to premultiplied RGBA8 expected by AppKit NSBitmapImageRep.
+        rgba.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in stride(from: 0, to: expected, by: 4) {
+                let a = Int(src[i + 3])
+                if a == 255 {
+                    dst[i + 0] = src[i + 0]
+                    dst[i + 1] = src[i + 1]
+                    dst[i + 2] = src[i + 2]
+                    dst[i + 3] = 255
+                } else if a == 0 {
+                    dst[i + 0] = 0
+                    dst[i + 1] = 0
+                    dst[i + 2] = 0
+                    dst[i + 3] = 0
+                } else {
+                    dst[i + 0] = UInt8((Int(src[i + 0]) * a + 127) / 255)
+                    dst[i + 1] = UInt8((Int(src[i + 1]) * a + 127) / 255)
+                    dst[i + 2] = UInt8((Int(src[i + 2]) * a + 127) / 255)
+                    dst[i + 3] = UInt8(a)
+                }
+            }
+        }
+
+        let image = NSImage(size: NSSize(width: pointWidth, height: pointHeight))
+        image.addRepresentation(rep)
+        return image
+    }
+}

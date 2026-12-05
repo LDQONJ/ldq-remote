@@ -209,6 +209,7 @@ func (a *App) startup(ctx context.Context) {
 		OnToggleServiceAutostart: a.toggleServiceAutostartFromTray,
 		OnOpenLogFolder:          func() { _ = a.OpenLogFolder() },
 		OnOpenDevicesTab:         a.openDevicesTabFromTray,
+		OnFocusViewer:            func() { _ = a.FocusActiveRemoteViewer() },
 		OnQuit:                   a.QuitApp,
 		OnQuitAll:                a.QuitAll,
 	})
@@ -671,6 +672,35 @@ func resolveServiceBootAutostart(installed bool, startType string, cfg tunnel.Se
 	return true
 }
 
+func (a *App) hasActiveBuiltInViewer() bool {
+	if a == nil {
+		return false
+	}
+	a.clientMu.Lock()
+	active := a.activeClient
+	has := active != nil && !active.closed && active.viewerBridge != nil
+	a.clientMu.Unlock()
+	return has
+}
+
+func (a *App) FocusActiveRemoteViewer() bool {
+	if a == nil {
+		return false
+	}
+	a.clientMu.Lock()
+	active := a.activeClient
+	var br *viewerSessionBridge
+	if active != nil && !active.closed {
+		br = active.viewerBridge
+	}
+	a.clientMu.Unlock()
+	if br == nil {
+		return false
+	}
+	br.SendFocus()
+	return true
+}
+
 func (a *App) syncTraySummary(snap DashboardSnapshot) {
 	if a.tray == nil {
 		return
@@ -697,6 +727,7 @@ func (a *App) syncTraySummary(snap DashboardSnapshot) {
 		ServiceRunning:   snap.ServiceRunning,
 		HostRunning:      snap.HostRunning,
 		RemoteControlled: snap.RemoteControlled,
+		ActiveViewer:     a.hasActiveBuiltInViewer(),
 		WindowVisible:    a.windowVisible.Load(),
 		DesktopAutostart: snap.AutostartEnabled,
 		ServiceAutostart: snap.ServiceAutostart,

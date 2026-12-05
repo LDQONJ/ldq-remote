@@ -1,0 +1,731 @@
+import AppKit
+import Foundation
+import LdqStreamerCore
+import MetalKit
+import Network
+
+/// Primary NSApplicationDelegate and window coordinator for `ldq-remote-viewer`.
+final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelegate, ViewerHudActionDelegate {
+    private var config: ViewerConfig
+    private var mainWindow: NSWindow!
+    private var rootView: NSView!
+    private var canvasView: RemoteCanvasView!
+    private var primaryRenderer: MetalVideoRenderer?
+
+    private var streamClient: DirectStreamClient!
+    private var controlClient: DesktopControlClient?
+    private let shortcutInterceptor = ShortcutInterceptor()
+    private let hudController: ViewerHudController
+    private let floatingController = ViewerFloatingWindowController()
+    private var pathMonitor: NWPathMonitor?
+
+    private var isFullscreenMode: Bool = false
+    private var windowedFrame: NSRect?
+    private let windowedStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+    private var inPipMode: Bool = false
+    private var currentStreamW: Int = 1920
+    private var currentStreamH: Int = 1080
+    private var hasReceivedFirstFrame: Bool = false
+    private var shuttingDown: Bool = false
+
+    init(config: ViewerConfig) {
+        self.config = config
+        self.hudController = ViewerHudController(config: config)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = notification
+        signal(SIGPIPE, SIG_IGN)
+        loadAppIconIfPresent()
+        setupAppMenu()
+        buildMainWindow()
+        wireCallbacks()
+
+        controlClient = config.ctrlAddr.isEmpty
+            ? nil
+            : DesktopControlClient(ctrlAddr: config.ctrlAddr, ctrlToken: config.ctrlToken)
+        wireControlClient()
+
+        NSApp.setActivationPolicy(.accessory)
+        loadAppIconIfPresent()
+        mainWindow.makeKeyAndOrderFront(nil)
+        mainWindow.makeFirstResponder(canvasView)
+        NSApp.activate(ignoringOtherApps: true)
+
+        streamClient.start()
+        controlClient?.start()
+        startNetworkPathMonitor()
+        syncInterceptorAndWindowSize()
+
+        if config.fullscreen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.toggleBorderlessFullscreen()
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        _ = sender
+        return !inPipMode
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        _ = sender
+        if !shuttingDown {
+            performShutdownAndTerminate(notifyBridge: true)
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        _ = notification
+        performShutdown(notifyBridge: !shuttingDown)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidResize(_ notification: Notification) {
+        _ = notification
+        hudController.layoutOverlaySubviews()
+        reportCanvasViewportSize()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        _ = notification
+        canvasView.viewDidChangeBackingProperties()
+        reportCanvasViewportSize()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        _ = notification
+        if isFullscreenMode {
+            NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        }
+        mainWindow.makeFirstResponder(canvasView)
+        if shortcutInterceptor.isTempBypassed {
+            shortcutInterceptor.setTempBypassed(false)
+        }
+        streamClient.syncLocalClipboardNow(force: false)
+        syncInterceptorAndWindowSize()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        _ = notification
+        if isFullscreenMode {
+            NSApp.presentationOptions = []
+        }
+        canvasView.clearAllInputState()
+        syncInterceptorAndWindowSize()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        _ = notification
+        isFullscreenMode = true
+        hudController.setFullscreenState(true)
+        reportCanvasViewportSize()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        _ = notification
+        isFullscreenMode = false
+        hudController.setFullscreenState(false)
+        reportCanvasViewportSize()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        _ = sender
+        performShutdownAndTerminate(notifyBridge: true)
+        return false
+    }
+
+    // MARK: - ViewerHudActionDelegate
+
+    func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool) {
+        config = newConfig
+        if sendToRemote {
+            streamClient.applyConfig(newConfig)
+        }
+        if saveToBridge {
+            controlClient?.sendSaveDisplay(newConfig)
+        }
+        updateWindowAspectConstraint()
+        syncInterceptorAndWindowSize()
+    }
+
+    func hudDidRequestSwitchRoute(kind: String, addr: String) {
+        controlClient?.sendSwitchRoute(kind: kind, addr: addr)
+    }
+
+    func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule]) {
+        controlClient?.sendSetPortForwards(rules)
+    }
+
+    func hudDidRequestToggleFullscreen() {
+        toggleBorderlessFullscreen()
+    }
+
+    func hudDidRequestEnterFloatingPip() {
+        enterFloatingPipMode()
+    }
+
+    func hudDidRequestOpenFileTransfer() {
+        controlClient?.sendOpenFileTransfer()
+    }
+
+    func hudDidRequestSpecialAction(_ action: UInt8) {
+        streamClient.sendSpecialAction(action)
+    }
+
+    func hudDidRequestDarwinSpotlight() {
+        // Remote Command+Space (Command down + Space tap + Command up)
+        let lCmd = WinScancode(code: 0x5B, extended: true)
+        let space = WinScancode(code: 0x39, extended: false)
+        streamClient.sendKey(scancode: lCmd, isDown: true)
+        streamClient.sendKey(scancode: space, isDown: true)
+        streamClient.sendKey(scancode: space, isDown: false)
+        streamClient.sendKey(scancode: lCmd, isDown: false)
+    }
+
+    func hudDidRequestDarwinAppSwitch() {
+        let lCmd = WinScancode(code: 0x5B, extended: true)
+        let tab = WinScancode(code: 0x0F, extended: false)
+        streamClient.sendKey(scancode: lCmd, isDown: true)
+        streamClient.sendKey(scancode: tab, isDown: true)
+        streamClient.sendKey(scancode: tab, isDown: false)
+        streamClient.sendKey(scancode: lCmd, isDown: false)
+    }
+
+    func hudDidRequestIDR() {
+        streamClient.requestIDR()
+    }
+
+    func hudDidRequestSyncClipboard() {
+        streamClient.syncLocalClipboardNow(force: true)
+    }
+
+    func hudDidRequestRetryReconnect() {
+        controlClient?.sendRetryReconnect()
+        if !config.host.isEmpty && config.port > 0 {
+            streamClient.reconnect(host: config.host, port: config.port)
+        }
+    }
+
+    func hudDidRequestDisconnect() {
+        performShutdownAndTerminate(notifyBridge: true)
+    }
+
+    func hudDidRequestRotateResolution() {
+        let baseW = (config.width > 0 && config.height > 0) ? config.width : currentStreamW
+        let baseH = (config.width > 0 && config.height > 0) ? config.height : currentStreamH
+        let clamped = clampSymmetricStreamEnvelope(width: max(640, baseH), height: max(480, baseW))
+        config.width = clamped.width
+        config.height = clamped.height
+        config.dynamicResolution = false
+        streamClient.applyConfig(config)
+        controlClient?.sendSaveDisplay(config)
+        hudController.setAdaptingResolution(true)
+        hudController.updateConfig(config, rebuildPanelIfOpen: true)
+        updateWindowAspectConstraint()
+        hudController.showToast("已请求切换为 \(clamped.width)×\(clamped.height)")
+    }
+
+    func hudDidResumeTempIntercept() {
+        shortcutInterceptor.setTempBypassed(false)
+        syncInterceptorAndWindowSize()
+    }
+
+    func hudDidSelectThemeMode(_ mode: String) {
+        let isLight: Bool
+        switch mode {
+        case "light":
+            isLight = true
+        case "dark":
+            isLight = false
+        default:
+            let appearanceName = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            isLight = (appearanceName == .aqua)
+        }
+        config.themeMode = mode
+        config.lightTheme = isLight
+        hudController.updateTheme(mode: mode, lightTheme: isLight)
+    }
+
+    func hudDidTogglePanel(open: Bool) {
+        if open {
+            canvasView.clearAllInputState()
+        } else {
+            mainWindow.makeFirstResponder(canvasView)
+        }
+        syncInterceptorAndWindowSize()
+    }
+
+    // MARK: - Private Construction & Wiring
+
+    private func buildMainWindow() {
+        let screenWork = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let desiredW = min(max(960, screenWork.width * 0.80), 1440)
+        let desiredH = min(max(600, screenWork.height * 0.80), 920)
+        let frame = NSRect(
+            x: screenWork.midX - desiredW * 0.5,
+            y: screenWork.midY - desiredH * 0.5,
+            width: desiredW,
+            height: desiredH
+        )
+
+        let win = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
+        win.minSize = NSSize(width: 640, height: 420)
+        win.collectionBehavior = [.fullScreenPrimary]
+        win.backgroundColor = .black
+        win.delegate = self
+
+        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        container.wantsLayer = true
+        container.autoresizingMask = [.width, .height]
+
+        let canvas = RemoteCanvasView(frame: container.bounds, device: MTLCreateSystemDefaultDevice())
+        canvas.autoresizingMask = [.width, .height]
+        container.addSubview(canvas)
+
+        hudController.overlayView.frame = container.bounds
+        container.addSubview(hudController.overlayView)
+
+        win.contentView = container
+        self.mainWindow = win
+        self.rootView = container
+        self.canvasView = canvas
+        self.primaryRenderer = MetalVideoRenderer(mtkView: canvas)
+        self.streamClient = DirectStreamClient(config: config, renderer: primaryRenderer)
+        canvas.streamClient = streamClient
+        hudController.delegate = self
+        hudController.layoutOverlaySubviews()
+    }
+
+    private func wireCallbacks() {
+        canvasView.hudHitTest = { [weak self] pt in
+            guard let self else { return false }
+            let hudPt = self.hudController.overlayView.convert(pt, from: self.canvasView)
+            return self.hudController.overlayView.hitsInteractiveElement(at: hudPt)
+        }
+        canvasView.isPanelOpenProvider = { [weak self] in
+            self?.hudController.isPanelOpen ?? false
+        }
+        canvasView.isInterceptActiveProvider = { [weak self] in
+            self?.config.interceptSystemKeys ?? false
+        }
+        canvasView.onFilesDropped = { [weak self] paths in
+            self?.controlClient?.sendUploadDroppedFiles(paths: paths)
+            self?.hudController.showToast("正在上传 \(paths.count) 个项目到远程桌面...")
+        }
+        canvasView.onCanvasClicked = { [weak self] in
+            guard let self, self.shortcutInterceptor.isTempBypassed else { return }
+            self.shortcutInterceptor.setTempBypassed(false)
+            self.syncInterceptorAndWindowSize()
+        }
+
+        shortcutInterceptor.onRawKeyIntercepted = { [weak self] keyCode, isDown, isRepeat in
+            self?.canvasView.handleInterceptedCGKey(keyCode: keyCode, isDown: isDown, isRepeat: isRepeat)
+        }
+        shortcutInterceptor.onFlagsIntercepted = { [weak self] keyCode, flagsRaw in
+            self?.canvasView.handleInterceptedCGFlags(keyCode: keyCode, flagsRaw: flagsRaw)
+        }
+        shortcutInterceptor.onTempBypassChanged = { [weak self] bypassed in
+            self?.hudController.setInterceptTempBypassed(bypassed)
+        }
+
+        streamClient.onConnectionStateChanged = { [weak self] connected, text in
+            guard let self else { return }
+            if !connected {
+                self.hasReceivedFirstFrame = false
+                self.hudController.setModalState(.reconnecting(message: text))
+            } else if !self.hasReceivedFirstFrame {
+                self.hudController.setModalState(.connecting(message: text))
+            }
+        }
+        streamClient.onVideoInfoChanged = { [weak self] info in
+            guard let self else { return }
+            self.currentStreamW = info.streamWidth
+            self.currentStreamH = info.streamHeight
+            self.hudController.setAdaptingResolution(false)
+            self.hudController.updateDecodeStats(
+                fps: 0,
+                mbps: 0,
+                streamW: info.streamWidth,
+                streamH: info.streamHeight,
+                captureW: info.captureWidth,
+                captureH: info.captureHeight,
+                isHevc: info.isHevc
+            )
+            self.floatingController.updateVideoAspect(width: info.streamWidth, height: info.streamHeight)
+            self.updateWindowAspectConstraint()
+        }
+        streamClient.onFirstFrameRendered = { [weak self] in
+            guard let self else { return }
+            self.hasReceivedFirstFrame = true
+            self.hudController.setAdaptingResolution(false)
+            self.hudController.setModalState(.hidden)
+        }
+        streamClient.onCursorStateChanged = { [weak self] state in
+            guard let self else { return }
+            self.canvasView.applyRemoteCursorState(state, remoteScalePercent: self.config.scalePercent)
+        }
+        streamClient.onCaretPosChanged = { [weak self] caret in
+            self?.canvasView.updateRemoteCaret(caret)
+        }
+        streamClient.onTunnelMetrics = { [weak self] metrics in
+            self?.hudController.updateTunnelMetrics(metrics)
+        }
+        streamClient.onDecodeStats = { [weak self] fps, mbps in
+            guard let self else { return }
+            self.hudController.updateDecodeStats(
+                fps: fps,
+                mbps: mbps,
+                streamW: self.currentStreamW,
+                streamH: self.currentStreamH,
+                captureW: 0,
+                captureH: 0,
+                isHevc: self.config.preferHevc
+            )
+        }
+        streamClient.onHevcFallbackToH264 = { [weak self] in
+            guard let self else { return }
+            self.config.preferHevc = false
+            self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
+            self.hudController.showToast("HEVC 硬解异常，已自动切换到 H.264 兼容性模式")
+        }
+        streamClient.onHostUpdating = { [weak self] in
+            self?.hudController.setModalState(.hostUpdating(waitSec: 25, message: "主机正在更新组件，请稍候..."))
+        }
+        streamClient.onSessionEnded = { [weak self] reason, by in
+            self?.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
+        }
+        streamClient.onResolutionAdaptingChanged = { [weak self] adapting in
+            self?.hudController.setAdaptingResolution(adapting)
+        }
+
+        floatingController.onRestoreMainWindow = { [weak self] in
+            self?.exitFloatingPipMode()
+        }
+        floatingController.onDisconnectRequested = { [weak self] in
+            self?.hudDidRequestDisconnect()
+        }
+    }
+
+    private func wireControlClient() {
+        controlClient?.onMessage = { [weak self] msg in
+            guard let self else { return }
+            switch msg {
+            case let .stats(tm, themeMode, lightTheme):
+                self.streamClient.updateRTT(tm.rttMs)
+                self.hudController.updateTelemetry(tm)
+                if let themeMode {
+                    self.hudController.updateTheme(mode: themeMode, lightTheme: lightTheme)
+                }
+                if self.floatingController.isVisible {
+                    let rttStr = tm.rttMs > 0 ? String(format: "%.0fms", tm.rttMs) : "--"
+                    let meta = "\(tm.modeLabel.isEmpty ? "已连接" : tm.modeLabel) · \(rttStr)"
+                    self.floatingController.updateTelemetry(
+                        title: self.config.profileName,
+                        meta: meta,
+                        palette: self.hudController.currentPalette()
+                    )
+                }
+
+            case let .reconnect(host, port):
+                self.config.host = host
+                self.config.port = port
+                self.hasReceivedFirstFrame = false
+                self.hudController.setModalState(.reconnecting(message: "正在重新连接远程画面..."))
+                self.streamClient.reconnect(host: host, port: port)
+
+            case let .hostUpdating(waitSec, message):
+                self.hudController.setModalState(.hostUpdating(waitSec: waitSec, message: message))
+
+            case let .sessionEnded(reason, by, message):
+                self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: message))
+
+            case let .setIntercept(enabled):
+                self.config.interceptSystemKeys = enabled
+                self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
+                self.syncInterceptorAndWindowSize()
+
+            case let .setTheme(mode, lightTheme):
+                self.hudController.updateTheme(mode: mode, lightTheme: lightTheme)
+
+            case let .streamConfig(sc):
+                if let w = sc.width { self.config.width = w }
+                if let h = sc.height { self.config.height = h }
+                if let s = sc.scalePercent { self.config.scalePercent = s }
+                if let fps = sc.streamFps { self.config.streamFps = fps }
+                if let bps = sc.targetBitrateMbps { self.config.targetBitrateMbps = bps }
+                if let hevc = sc.preferHevc { self.config.preferHevc = hevc }
+                if let vd = sc.useVirtualDisplay { self.config.useVirtualDisplay = vd }
+                if let priv = sc.privacyScreen { self.config.privacyScreen = priv }
+                if let aud = sc.redirectAudio { self.config.redirectAudio = aud }
+                if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
+                if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
+                if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
+                self.streamClient.applyConfig(self.config)
+                self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
+                self.updateWindowAspectConstraint()
+
+            case let .noticeAlert(cmd, message):
+                self.hudController.showToast(message)
+                if cmd == "route_switch_failed" || cmd == "port_forwards_failed" {
+                    self.hudController.setTransientStatusNotice(message)
+                }
+
+            case .focus:
+                self.bringViewerWindowToFront()
+
+            case .close:
+                self.performShutdownAndTerminate(notifyBridge: false)
+
+            case .unknown:
+                break
+            }
+        }
+    }
+
+    // MARK: - Window Modes, Menus & Helpers
+
+    private func enterFloatingPipMode() {
+        inPipMode = true
+        canvasView.clearAllInputState()
+        if isFullscreenMode {
+            setBorderlessFullscreen(false)
+        }
+        mainWindow.orderOut(nil)
+        floatingController.show(
+            streamWidth: currentStreamW,
+            streamHeight: currentStreamH,
+            title: config.profileName.isEmpty ? "LDQ远程" : config.profileName,
+            meta: "小窗监控中",
+            palette: hudController.currentPalette()
+        )
+        streamClient.setRenderer(floatingController.renderer)
+        syncInterceptorAndWindowSize()
+    }
+
+    private func exitFloatingPipMode() {
+        inPipMode = false
+        floatingController.hide()
+        streamClient.setRenderer(primaryRenderer)
+        mainWindow.makeKeyAndOrderFront(nil)
+        mainWindow.makeFirstResponder(canvasView)
+        NSApp.activate(ignoringOtherApps: true)
+        reportCanvasViewportSize()
+        syncInterceptorAndWindowSize()
+    }
+
+    private func updateWindowAspectConstraint() {
+        if config.width > 0 && config.height > 0 && !isFullscreenMode {
+            mainWindow.contentAspectRatio = NSSize(
+                width: max(1, currentStreamW),
+                height: max(1, currentStreamH)
+            )
+        } else {
+            mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
+        }
+    }
+
+    private func reportCanvasViewportSize() {
+        let scale = max(1.0, Double(mainWindow.backingScaleFactor))
+        let w = Int((Double(canvasView.bounds.width) * scale).rounded())
+        let h = Int((Double(canvasView.bounds.height) * scale).rounded())
+        streamClient.updateClientViewportSize(width: w, height: h, allowDynamicSync: !inPipMode)
+    }
+
+    private func syncInterceptorAndWindowSize() {
+        let focused = mainWindow.isKeyWindow && NSApp.isActive && !inPipMode
+        shortcutInterceptor.updateState(
+            enabled: config.interceptSystemKeys,
+            focused: focused,
+            panelOpen: hudController.isPanelOpen
+        )
+        let active = config.interceptSystemKeys && focused && !hudController.isPanelOpen && shortcutInterceptor.isAccessibilityTrusted
+        hudController.setInterceptActive(active)
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let label: String
+            if path.status != .satisfied {
+                label = "Offline"
+            } else if path.usesInterfaceType(.wifi) {
+                label = "Wi-Fi"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                label = "Ethernet"
+            } else if path.usesInterfaceType(.cellular) {
+                label = "Cellular"
+            } else {
+                label = "Network"
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.hudController.setLocalNetworkLabel(label)
+            }
+        }
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        pathMonitor = monitor
+    }
+
+    private func toggleBorderlessFullscreen() {
+        if mainWindow.styleMask.contains(.fullScreen) {
+            mainWindow.toggleFullScreen(nil)
+            return
+        }
+        setBorderlessFullscreen(!isFullscreenMode)
+    }
+
+    private func setBorderlessFullscreen(_ enabled: Bool) {
+        if mainWindow.styleMask.contains(.fullScreen) {
+            if !enabled {
+                mainWindow.toggleFullScreen(nil)
+            }
+            return
+        }
+        guard enabled != isFullscreenMode else { return }
+        let targetScreen = mainWindow.screen ?? NSScreen.main
+        if enabled {
+            windowedFrame = mainWindow.frame
+            let screenFrame = targetScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            isFullscreenMode = true
+            mainWindow.styleMask = [.borderless, .resizable]
+            mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
+            mainWindow.setFrame(screenFrame, display: true)
+            if mainWindow.isKeyWindow || NSApp.isActive {
+                NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+            }
+        } else {
+            isFullscreenMode = false
+            NSApp.presentationOptions = []
+            mainWindow.level = .normal
+            mainWindow.styleMask = windowedStyleMask
+            mainWindow.collectionBehavior = [.fullScreenPrimary]
+            mainWindow.title = config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
+            let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            var restoreRect = windowedFrame ?? NSRect(
+                x: visible.midX - min(1280, visible.width * 0.80) * 0.5,
+                y: visible.midY - min(800, visible.height * 0.80) * 0.5,
+                width: min(max(960, visible.width * 0.80), 1440),
+                height: min(max(600, visible.height * 0.80), 920)
+            )
+            // Keep restored window clearly smaller than full screen and inside visibleFrame so titlebar stays accessible.
+            if let sf = targetScreen?.frame,
+               restoreRect.width >= sf.width - 2 && restoreRect.height >= sf.height - 2 {
+                let w = min(max(960, visible.width * 0.82), 1440)
+                let h = min(max(600, visible.height * 0.82), 920)
+                restoreRect = NSRect(x: visible.midX - w * 0.5, y: visible.midY - h * 0.5, width: w, height: h)
+            }
+            restoreRect.origin.x = min(max(restoreRect.origin.x, visible.minX), max(visible.minX, visible.maxX - restoreRect.width))
+            restoreRect.origin.y = min(max(restoreRect.origin.y, visible.minY), max(visible.minY, visible.maxY - restoreRect.height))
+            mainWindow.setFrame(restoreRect, display: true)
+            updateWindowAspectConstraint()
+        }
+        mainWindow.makeKeyAndOrderFront(nil)
+        if !hudController.isPanelOpen {
+            mainWindow.makeFirstResponder(canvasView)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        hudController.setFullscreenState(isFullscreenMode)
+        hudController.layoutOverlaySubviews()
+        reportCanvasViewportSize()
+    }
+
+    private func bringViewerWindowToFront() {
+        if inPipMode {
+            exitFloatingPipMode()
+            return
+        }
+        if mainWindow.isMiniaturized {
+            mainWindow.deminiaturize(nil)
+        }
+        mainWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow.makeFirstResponder(canvasView)
+    }
+
+    private func performShutdown(notifyBridge: Bool) {
+        if shuttingDown { return }
+        shuttingDown = true
+        NSApp.presentationOptions = []
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        shortcutInterceptor.stop()
+        floatingController.hide()
+        mainWindow?.orderOut(nil)
+        if notifyBridge {
+            controlClient?.sendDisconnect()
+        }
+        streamClient.stop(sendGracefulLock: true)
+        controlClient?.stop()
+    }
+
+    private func performShutdownAndTerminate(notifyBridge: Bool) {
+        performShutdown(notifyBridge: notifyBridge)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func loadAppIconIfPresent() {
+        let exeURL = URL(fileURLWithPath: CommandLine.arguments.first ?? "")
+        let candidates = [
+            exeURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/viewericon.icns"),
+            exeURL.deletingLastPathComponent().appendingPathComponent("viewericon.icns"),
+            exeURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Support/viewericon.icns"),
+            exeURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/appicon.icns"),
+            exeURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/AppIcon.icns"),
+            exeURL.deletingLastPathComponent().appendingPathComponent("appicon.icns"),
+            exeURL.deletingLastPathComponent().appendingPathComponent("AppIcon.icns"),
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let img = NSImage(contentsOf: url) {
+                NSApp.applicationIconImage = img
+                break
+            }
+        }
+    }
+
+    private func setupAppMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu(title: "LDQ远程桌面")
+        appMenu.addItem(NSMenuItem(title: "打开控制中心", action: #selector(menuTogglePanel), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "断开并退出", action: #selector(menuDisconnectQuit), keyEquivalent: "q"))
+        appItem.submenu = appMenu
+
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "显示")
+        let fullMenuItem = NSMenuItem(title: "进入/退出全屏", action: #selector(menuToggleFullscreen), keyEquivalent: "f")
+        fullMenuItem.keyEquivalentModifierMask = [.control, .command]
+        viewMenu.addItem(fullMenuItem)
+        viewItem.submenu = viewMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func menuToggleFullscreen() {
+        toggleBorderlessFullscreen()
+    }
+
+    @objc private func menuTogglePanel() {
+        hudController.togglePanel()
+    }
+
+    @objc private func menuDisconnectQuit() {
+        hudDidRequestDisconnect()
+    }
+}

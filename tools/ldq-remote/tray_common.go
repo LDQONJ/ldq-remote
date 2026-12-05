@@ -13,6 +13,7 @@ type TrayCallbacks struct {
 	OnToggleServiceAutostart func(wantEnable bool)
 	OnOpenLogFolder          func()
 	OnOpenDevicesTab         func()
+	OnFocusViewer            func()
 	OnQuit                   func()
 	OnQuitAll                func()
 }
@@ -24,6 +25,7 @@ type TrayState struct {
 	ServiceRunning   bool
 	HostRunning      bool
 	RemoteControlled bool
+	ActiveViewer     bool
 	WindowVisible    bool
 	DesktopAutostart bool
 	ServiceAutostart bool

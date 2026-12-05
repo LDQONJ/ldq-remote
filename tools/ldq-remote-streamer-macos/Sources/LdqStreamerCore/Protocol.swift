@@ -11,6 +11,7 @@ public enum MsgType: UInt8, Sendable {
     case caretPos = 0x08
     case hostUpdating = 0x09
     case extendControl = 0x0A
+    case sessionEnded = 0x0B
 
     case hello = 0x10
     case setVideoConfig = 0x11
@@ -21,6 +22,7 @@ public enum MsgType: UInt8, Sendable {
     case mouseScroll = 0x16
     case specialAction = 0x17
     case setBitrateCap = 0x18
+    case tunnelMetrics = 0x19
     case unlockSession = 0x1A
     case textInput = 0x1B
     case touchInput = 0x1C

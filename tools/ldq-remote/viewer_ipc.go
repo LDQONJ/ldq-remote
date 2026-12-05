@@ -413,6 +413,12 @@ func (b *viewerSessionBridge) SendSetIntercept(enabled bool) {
 	})
 }
 
+func (b *viewerSessionBridge) SendFocus() {
+	b.sendJSON(map[string]string{
+		"cmd": "focus",
+	})
+}
+
 func (b *viewerSessionBridge) SendTheme(mode string, isLight bool) {
 	b.sendJSON(map[string]any{
 		"cmd":        "set_theme",

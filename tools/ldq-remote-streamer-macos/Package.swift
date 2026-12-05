@@ -7,6 +7,11 @@ private let streamerInfoPlistPath = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("Support/StreamerInfo.plist")
     .path
 
+private let viewerInfoPlistPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Support/ViewerInfo.plist")
+    .path
+
 let package = Package(
     name: "LdqRemoteStreamerMacOS",
     platforms: [
@@ -20,6 +25,10 @@ let package = Package(
         .executable(
             name: "ldq-remote-streamer",
             targets: ["ldq-remote-streamer"]
+        ),
+        .executable(
+            name: "ldq-remote-viewer",
+            targets: ["ldq-remote-viewer"]
         ),
     ],
     targets: [
@@ -58,6 +67,32 @@ let package = Package(
                     "-Xlinker", "__TEXT",
                     "-Xlinker", "__info_plist",
                     "-Xlinker", streamerInfoPlistPath,
+                ]),
+            ]
+        ),
+        .executableTarget(
+            name: "ldq-remote-viewer",
+            dependencies: ["LdqStreamerCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("Carbon"),
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("Network"),
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", viewerInfoPlistPath,
                 ]),
             ]
         ),

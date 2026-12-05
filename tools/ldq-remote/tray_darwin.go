@@ -122,6 +122,7 @@ func pushDarwinTrayState(st TrayState) {
 		serviceRunning:   C.bool(st.ServiceRunning),
 		hostRunning:      C.bool(st.HostRunning),
 		remoteControlled: C.bool(st.RemoteControlled),
+		activeViewer:     C.bool(st.ActiveViewer),
 		windowVisible:    C.bool(st.WindowVisible),
 		desktopAutostart: C.bool(st.DesktopAutostart),
 		serviceAutostart: C.bool(st.ServiceAutostart),
@@ -216,6 +217,10 @@ func ldqTrayDispatchAction(actionCode C.int, arg C.int) {
 	case C.LDQ_TRAY_ACT_OPEN_LOGS:
 		if cb.OnOpenLogFolder != nil {
 			go cb.OnOpenLogFolder()
+		}
+	case C.LDQ_TRAY_ACT_FOCUS_VIEWER:
+		if cb.OnFocusViewer != nil {
+			go cb.OnFocusViewer()
 		}
 	case C.LDQ_TRAY_ACT_QUIT:
 		if cb.OnQuit != nil {

@@ -1,0 +1,1683 @@
+import Foundation
+
+// MARK: - Big-Endian Signed / 64-bit Wire Helpers
+
+@inline(__always)
+public func readUInt64BE(_ data: Data, offset: Int) -> UInt64 {
+    let i = data.startIndex + offset
+    var value: UInt64 = 0
+    for shift in 0..<8 {
+        value = (value << 8) | UInt64(data[i + shift])
+    }
+    return value
+}
+
+@inline(__always)
+public func writeInt16BE(_ v: Int16, into dst: inout Data) {
+    writeUInt16BE(UInt16(bitPattern: v), into: &dst)
+}
+
+@inline(__always)
+public func readSigned16BE(_ data: Data, offset: Int) -> Int16 {
+    Int16(bitPattern: readUInt16BE(data, offset: offset))
+}
+
+public enum ViewerProtocolLimits {
+    public static let maxUnlockPasswordBytes = 512
+    public static let defaultDynamicResizeDebounceMs = 240
+}
+
+// MARK: - Control Bridge & Init JSON Payloads (matches tools/ldq-remote/viewer_ipc.go)
+
+public struct ViewerPortForwardRule: Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String?
+    public var direction: String // "forward" | "reverse"
+    public var enabled: Bool
+    public var localPort: Int
+    public var remotePort: Int
+    public var remoteHost: String?
+    public var localHost: String?
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        name: String? = nil,
+        direction: String = "forward",
+        enabled: Bool = true,
+        localPort: Int = 0,
+        remotePort: Int = 0,
+        remoteHost: String? = nil,
+        localHost: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.direction = direction
+        self.enabled = enabled
+        self.localPort = localPort
+        self.remotePort = remotePort
+        self.remoteHost = remoteHost
+        self.localHost = localHost
+    }
+}
+
+public struct ViewerPortForwardStatus: Codable, Equatable, Sendable {
+    public var ruleId: String
+    public var direction: String
+    public var enabled: Bool
+    public var active: Bool
+    public var localPort: Int
+    public var remotePort: Int
+    public var activeConns: Int
+    public var bytesTx: UInt64
+    public var bytesRx: UInt64
+    public var error: String?
+
+    public init(
+        ruleId: String = "",
+        direction: String = "forward",
+        enabled: Bool = false,
+        active: Bool = false,
+        localPort: Int = 0,
+        remotePort: Int = 0,
+        activeConns: Int = 0,
+        bytesTx: UInt64 = 0,
+        bytesRx: UInt64 = 0,
+        error: String? = nil
+    ) {
+        self.ruleId = ruleId
+        self.direction = direction
+        self.enabled = enabled
+        self.active = active
+        self.localPort = localPort
+        self.remotePort = remotePort
+        self.activeConns = activeConns
+        self.bytesTx = bytesTx
+        self.bytesRx = bytesRx
+        self.error = error
+    }
+}
+
+public struct ViewerRouteItem: Codable, Equatable, Sendable {
+    public var kind: String
+    public var label: String
+    public var nodeName: String?
+    public var addr: String
+    public var reachable: Bool
+    public var relayDisabled: Bool?
+    public var rttMs: Double
+    public var lossPct: Double
+    public var current: Bool
+
+    public init(
+        kind: String = "",
+        label: String = "",
+        nodeName: String? = nil,
+        addr: String = "",
+        reachable: Bool = false,
+        relayDisabled: Bool? = nil,
+        rttMs: Double = 0,
+        lossPct: Double = 0,
+        current: Bool = false
+    ) {
+        self.kind = kind
+        self.label = label
+        self.nodeName = nodeName
+        self.addr = addr
+        self.reachable = reachable
+        self.relayDisabled = relayDisabled
+        self.rttMs = rttMs
+        self.lossPct = lossPct
+        self.current = current
+    }
+}
+
+public struct ViewerConfig: Codable, Equatable, Sendable {
+    public var ctrlAddr: String = ""
+    public var ctrlToken: String = ""
+    public var profileId: String = ""
+    public var profileName: String = ""
+    public var hostOs: String?
+    public var sessionProtocol: String = "stream"
+    public var host: String = ""
+    public var port: Int = 0
+    public var username: String = ""
+    public var domain: String = ""
+    public var password: String = ""
+    public var unlockPassword: String = ""
+    public var authToken: String = ""
+    public var transportMode: String = ""
+    public var width: Int = 0
+    public var height: Int = 0
+    public var scalePercent: Int = 0
+    public var fullscreen: Bool = false
+    public var redirectAudio: Bool = true
+    public var redirectClipboard: Bool = true
+    public var dynamicResolution: Bool = true
+    public var interceptSystemKeys: Bool = true
+    public var streamFps: Int = 60
+    public var targetBitrateMbps: Int = 0
+    public var preferHevc: Bool = true
+    public var useVirtualDisplay: Bool = true
+    public var privacyScreen: Bool = false
+    public var autoUnlockWindows: Bool = true
+    public var lockOnDisconnect: Bool = false
+    public var blockHostInput: Bool = false
+    public var themeMode: String?
+    public var lightTheme: Bool = false
+    public var portForwards: [ViewerPortForwardRule]?
+
+    // Local macOS viewer UX preferences (not stored by Go control server unless set in-session).
+    public var enableCursorCache: Bool = true
+    public var swapCmdCtrl: Bool = false
+
+    public init() {}
+
+    public var isHostDarwin: Bool {
+        (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "darwin"
+    }
+
+    public mutating func applyInitDefaultsIfNeeded() {
+        if streamFps < 15 || streamFps > 120 { streamFps = 60 }
+        if targetBitrateMbps < 0 { targetBitrateMbps = 0 }
+        if targetBitrateMbps > 100 { targetBitrateMbps = 100 }
+        if scalePercent != 0 {
+            scalePercent = min(max(scalePercent, 100), 300)
+        }
+        if !useVirtualDisplay {
+            privacyScreen = false
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ctrlAddr, ctrlToken, profileId, profileName, hostOs, sessionProtocol
+        case host, port, username, domain, password, unlockPassword, authToken
+        case transportMode, width, height, scalePercent, fullscreen
+        case redirectAudio, redirectClipboard, dynamicResolution, interceptSystemKeys
+        case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
+        case autoUnlockWindows, lockOnDisconnect, blockHostInput, themeMode, lightTheme
+        case portForwards
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ctrlAddr = (try? c.decodeIfPresent(String.self, forKey: .ctrlAddr)) ?? ""
+        ctrlToken = (try? c.decodeIfPresent(String.self, forKey: .ctrlToken)) ?? ""
+        profileId = (try? c.decodeIfPresent(String.self, forKey: .profileId)) ?? ""
+        profileName = (try? c.decodeIfPresent(String.self, forKey: .profileName)) ?? ""
+        hostOs = try? c.decodeIfPresent(String.self, forKey: .hostOs)
+        sessionProtocol = (try? c.decodeIfPresent(String.self, forKey: .sessionProtocol)) ?? "stream"
+        host = (try? c.decodeIfPresent(String.self, forKey: .host)) ?? ""
+        port = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? 0
+        username = (try? c.decodeIfPresent(String.self, forKey: .username)) ?? ""
+        domain = (try? c.decodeIfPresent(String.self, forKey: .domain)) ?? ""
+        password = (try? c.decodeIfPresent(String.self, forKey: .password)) ?? ""
+        unlockPassword = (try? c.decodeIfPresent(String.self, forKey: .unlockPassword)) ?? ""
+        authToken = (try? c.decodeIfPresent(String.self, forKey: .authToken)) ?? ""
+        transportMode = (try? c.decodeIfPresent(String.self, forKey: .transportMode)) ?? ""
+        width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 0
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 0
+        scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
+        fullscreen = (try? c.decodeIfPresent(Bool.self, forKey: .fullscreen)) ?? false
+        redirectAudio = (try? c.decodeIfPresent(Bool.self, forKey: .redirectAudio)) ?? true
+        redirectClipboard = (try? c.decodeIfPresent(Bool.self, forKey: .redirectClipboard)) ?? true
+        dynamicResolution = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicResolution)) ?? true
+        interceptSystemKeys = (try? c.decodeIfPresent(Bool.self, forKey: .interceptSystemKeys)) ?? true
+        streamFps = (try? c.decodeIfPresent(Int.self, forKey: .streamFps)) ?? 60
+        targetBitrateMbps = (try? c.decodeIfPresent(Int.self, forKey: .targetBitrateMbps)) ?? 0
+        preferHevc = (try? c.decodeIfPresent(Bool.self, forKey: .preferHevc)) ?? true
+        useVirtualDisplay = (try? c.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay)) ?? true
+        privacyScreen = (try? c.decodeIfPresent(Bool.self, forKey: .privacyScreen)) ?? false
+        autoUnlockWindows = (try? c.decodeIfPresent(Bool.self, forKey: .autoUnlockWindows)) ?? true
+        lockOnDisconnect = (try? c.decodeIfPresent(Bool.self, forKey: .lockOnDisconnect)) ?? false
+        blockHostInput = (try? c.decodeIfPresent(Bool.self, forKey: .blockHostInput)) ?? false
+        themeMode = try? c.decodeIfPresent(String.self, forKey: .themeMode)
+        lightTheme = (try? c.decodeIfPresent(Bool.self, forKey: .lightTheme)) ?? false
+        portForwards = try? c.decodeIfPresent([ViewerPortForwardRule].self, forKey: .portForwards)
+        applyInitDefaultsIfNeeded()
+    }
+}
+
+public struct ViewerTelemetry: Equatable, Sendable {
+    public var connected: Bool = false
+    public var modeLabel: String = "连接中"
+    public var activeRoute: String = ""
+    public var activeAddr: String = ""
+    public var peerFingerprintShort: String = ""
+    public var rttMs: Double = -1
+    public var minRttMs: Double = -1
+    public var jitterMs: Double = -1
+    public var lossPct: Double = 0
+    public var retransTotal: Int64 = -1
+    public var rxBytesPerSec: UInt64 = 0
+    public var txBytesPerSec: UInt64 = 0
+    public var totalRxBytes: UInt64 = 0
+    public var totalTxBytes: UInt64 = 0
+    public var startedAtMs: Int64 = 0
+    public var notice: String = ""
+    public var relayDisabled: Bool = false
+    public var reverseForwardUnsupported: Bool = false
+    public var routes: [ViewerRouteItem] = []
+    public var portForwards: [ViewerPortForwardRule] = []
+    public var portForwardStatuses: [ViewerPortForwardStatus] = []
+
+    // Local decode/stream metrics
+    public var hostLossPct: Double = -1
+    public var hostCwndKB: Int = 0
+    public var hostCapKbps: UInt32 = 0
+    public var hostRetransTotal: Int64 = -1
+    public var decodeFps: Double = 0
+    public var streamBitrateMbps: Double = 0
+    public var captureWidth: Int = 0
+    public var captureHeight: Int = 0
+    public var streamWidth: Int = 0
+    public var streamHeight: Int = 0
+    public var isHevc: Bool = false
+
+    public init() {}
+}
+
+public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
+    public var width: Int?
+    public var height: Int?
+    public var scalePercent: Int?
+    public var streamFps: Int?
+    public var targetBitrateMbps: Int?
+    public var preferHevc: Bool?
+    public var useVirtualDisplay: Bool?
+    public var privacyScreen: Bool?
+    public var redirectAudio: Bool?
+    public var redirectClipboard: Bool?
+    public var lockOnDisconnect: Bool?
+    public var blockHostInput: Bool?
+}
+
+public enum ViewerControlInboundMessage: Equatable, Sendable {
+    case stats(telemetry: ViewerTelemetry, themeMode: String?, lightTheme: Bool?)
+    case reconnect(host: String, port: Int)
+    case hostUpdating(waitSec: Int, message: String)
+    case sessionEnded(reason: String, by: String, message: String)
+    case setIntercept(enabled: Bool)
+    case setTheme(mode: String?, lightTheme: Bool?)
+    case streamConfig(ViewerStreamConfigPayload)
+    case noticeAlert(cmd: String, message: String)
+    case focus
+    case close
+    case unknown(String)
+}
+
+private struct RawControlEnvelope: Decodable {
+    var cmd: String
+    // stats fields
+    var connected: Bool?
+    var modeLabel: String?
+    var activeRoute: String?
+    var activeAddr: String?
+    var rttMs: Double?
+    var minRttMs: Double?
+    var jitterMs: Double?
+    var lossPct: Double?
+    var rxBytesPerSec: UInt64?
+    var txBytesPerSec: UInt64?
+    var totalRxBytes: UInt64?
+    var totalTxBytes: UInt64?
+    var startedAtMs: Int64?
+    var retransTotal: Int64?
+    var peerFingerprintShort: String?
+    var notice: String?
+    var relayDisabled: Bool?
+    var routes: [ViewerRouteItem]?
+    var portForwards: [ViewerPortForwardRule]?
+    var portForwardStatuses: [ViewerPortForwardStatus]?
+    var reverseForwardUnsupported: Bool?
+    var themeMode: String?
+    var lightTheme: Bool?
+    // reconnect
+    var host: String?
+    var port: Int?
+    // host_updating / notices / session_ended
+    var waitSec: Int?
+    var message: String?
+    var reason: String?
+    var by: String?
+    // set_intercept
+    var enabled: Bool?
+    // stream_config
+    var width: Int?
+    var height: Int?
+    var scalePercent: Int?
+    var streamFps: Int?
+    var targetBitrateMbps: Int?
+    var preferHevc: Bool?
+    var useVirtualDisplay: Bool?
+    var privacyScreen: Bool?
+    var redirectAudio: Bool?
+    var redirectClipboard: Bool?
+    var lockOnDisconnect: Bool?
+    var blockHostInput: Bool?
+}
+
+public enum ViewerControlCodec {
+    public static func parseInboundJSONLine(_ line: String) -> ViewerControlInboundMessage? {
+        guard let data = line.data(using: .utf8), !data.isEmpty else { return nil }
+        guard let raw = try? JSONDecoder().decode(RawControlEnvelope.self, from: data) else {
+            return nil
+        }
+        switch raw.cmd {
+        case "stats":
+            var tm = ViewerTelemetry()
+            tm.connected = raw.connected ?? false
+            tm.modeLabel = raw.modeLabel ?? ""
+            tm.activeRoute = raw.activeRoute ?? ""
+            tm.activeAddr = raw.activeAddr ?? ""
+            tm.rttMs = raw.rttMs ?? -1
+            tm.minRttMs = raw.minRttMs ?? -1
+            tm.jitterMs = raw.jitterMs ?? -1
+            tm.lossPct = raw.lossPct ?? 0
+            tm.retransTotal = raw.retransTotal ?? -1
+            tm.rxBytesPerSec = raw.rxBytesPerSec ?? 0
+            tm.txBytesPerSec = raw.txBytesPerSec ?? 0
+            tm.totalRxBytes = raw.totalRxBytes ?? 0
+            tm.totalTxBytes = raw.totalTxBytes ?? 0
+            tm.startedAtMs = raw.startedAtMs ?? 0
+            tm.peerFingerprintShort = raw.peerFingerprintShort ?? ""
+            tm.notice = raw.notice ?? ""
+            tm.relayDisabled = raw.relayDisabled ?? false
+            tm.reverseForwardUnsupported = raw.reverseForwardUnsupported ?? false
+            tm.routes = raw.routes ?? []
+            tm.portForwards = raw.portForwards ?? []
+            tm.portForwardStatuses = raw.portForwardStatuses ?? []
+            return .stats(telemetry: tm, themeMode: raw.themeMode, lightTheme: raw.lightTheme)
+
+        case "reconnect":
+            return .reconnect(host: raw.host ?? "", port: raw.port ?? 0)
+
+        case "host_updating":
+            return .hostUpdating(waitSec: raw.waitSec ?? 25, message: raw.message ?? "主机正在更新，请稍候...")
+
+        case "session_ended":
+            return .sessionEnded(
+                reason: raw.reason ?? "kicked",
+                by: raw.by ?? "",
+                message: raw.message ?? ""
+            )
+
+        case "set_intercept":
+            return .setIntercept(enabled: raw.enabled ?? false)
+
+        case "set_theme":
+            return .setTheme(mode: raw.themeMode, lightTheme: raw.lightTheme)
+
+        case "stream_config":
+            return .streamConfig(ViewerStreamConfigPayload(
+                width: raw.width,
+                height: raw.height,
+                scalePercent: raw.scalePercent,
+                streamFps: raw.streamFps,
+                targetBitrateMbps: raw.targetBitrateMbps,
+                preferHevc: raw.preferHevc,
+                useVirtualDisplay: raw.useVirtualDisplay,
+                privacyScreen: raw.privacyScreen,
+                redirectAudio: raw.redirectAudio,
+                redirectClipboard: raw.redirectClipboard,
+                lockOnDisconnect: raw.lockOnDisconnect,
+                blockHostInput: raw.blockHostInput
+            ))
+
+        case "route_switch_failed", "port_forwards_failed", "file_transfer_notice":
+            return .noticeAlert(cmd: raw.cmd, message: raw.message ?? "")
+
+        case "focus":
+            return .focus
+
+        case "close":
+            return .close
+
+        default:
+            return .unknown(raw.cmd)
+        }
+    }
+}
+
+// MARK: - Binary Wire Decoders & Encoders (matches stream_protocol.hpp)
+
+public struct DirectStreamVideoInfo: Equatable, Sendable {
+    public let captureWidth: Int
+    public let captureHeight: Int
+    public let streamWidth: Int
+    public let streamHeight: Int
+    public let fps: Int
+    public let isHevc: Bool
+}
+
+public struct DirectStreamVideoFrame: Equatable, Sendable {
+    public let isIdr: Bool
+    public let isHevc: Bool
+    public let ptsUs: UInt64
+    public let seq: UInt32
+    public let annexBData: Data
+}
+
+public struct DirectStreamCursorPacket: Equatable, Sendable {
+    public let visible: Bool
+    public let hasPosition: Bool
+    public let hasShape: Bool
+    public let shapeRef: Bool
+    public let cacheStore: Bool
+    public let x: UInt16
+    public let y: UInt16
+    public let shapeWidth: UInt16
+    public let shapeHeight: UInt16
+    public let hotX: UInt16
+    public let hotY: UInt16
+    public let shapeHash: UInt32
+    public let shapeSeq: UInt8
+    public let rgba: Data
+}
+
+public struct DirectStreamAudioInfo: Equatable, Sendable {
+    public let codec: UInt8
+    public let sampleRate: UInt32
+    public let channels: Int
+    public let bitsPerSample: Int
+    public let codecConfig: Data
+}
+
+public struct DirectStreamAudioFrame: Equatable, Sendable {
+    public let ptsUs: UInt64
+    public let seq: UInt32
+    public let discontinuity: Bool
+    public let data: Data
+}
+
+public struct DirectStreamTunnelMetrics: Equatable, Sendable {
+    public let hostLossPercent: Double
+    public let hostCwndKB: Int
+    public let rttMs: Int
+    public let hostCapKbps: UInt32
+    public let effLossPercent: Double
+    public let hostRetransTotal: Int64
+}
+
+public struct DirectStreamCaretPos: Equatable, Sendable {
+    public let valid: Bool
+    public let x: UInt16
+    public let y: UInt16
+    public let height: UInt16
+
+    public init(valid: Bool = false, x: UInt16 = 0, y: UInt16 = 0, height: UInt16 = 18) {
+        self.valid = valid
+        self.x = x
+        self.y = y
+        self.height = height
+    }
+}
+
+public struct ViewerSessionEndedInfo: Equatable, Sendable {
+    public let reason: String
+    public let by: String
+}
+
+public enum ViewerWireCodec {
+    public static func encodeVideoConfig(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateMbps: Int,
+        preferHevc: Bool,
+        useVirtualDisplay: Bool,
+        privacyScreen: Bool,
+        enableCursorCache: Bool,
+        redirectAudio: Bool,
+        lockOnDisconnect: Bool,
+        streamScalePercent: Int,
+        blockHostInput: Bool = false
+    ) -> Data {
+        let clamped = clampSymmetricStreamEnvelope(width: width, height: height)
+        let cfps = UInt8(min(max(fps, 15), 120))
+        let cbps = UInt8(hudEffectiveBitrateMbps(bitrateMbps))
+        let cscale: UInt16 = streamScalePercent <= 0 ? 0 : UInt16(min(max(streamScalePercent, 100), 300))
+        let effPriv = useVirtualDisplay && privacyScreen
+
+        var flags: UInt8 = 0
+        if preferHevc { flags |= ConfigFlags.hevc }
+        if useVirtualDisplay { flags |= ConfigFlags.virtualDisplay }
+        if effPriv { flags |= ConfigFlags.privacyScreen }
+        if enableCursorCache { flags |= ConfigFlags.cursorCache }
+        if redirectAudio { flags |= ConfigFlags.audioRedirect }
+        if lockOnDisconnect { flags |= ConfigFlags.lockOnDisconnect }
+        if blockHostInput { flags |= ConfigFlags.blockHostInput }
+
+        var out = Data(capacity: 9)
+        writeUInt16BE(UInt16(clamped.width), into: &out)
+        writeUInt16BE(UInt16(clamped.height), into: &out)
+        out.append(cfps)
+        out.append(cbps)
+        out.append(flags)
+        writeUInt16BE(cscale, into: &out)
+        return out
+    }
+
+    public static func parseVideoInfo(_ data: Data) -> DirectStreamVideoInfo? {
+        guard data.count >= 10 else { return nil }
+        let base = data.startIndex
+        return DirectStreamVideoInfo(
+            captureWidth: max(1, Int(readUInt16BE(data, offset: 0))),
+            captureHeight: max(1, Int(readUInt16BE(data, offset: 2))),
+            streamWidth: max(1, Int(readUInt16BE(data, offset: 4))),
+            streamHeight: max(1, Int(readUInt16BE(data, offset: 6))),
+            fps: Int(data[base + 8]),
+            isHevc: (data[base + 9] & 0x01) != 0
+        )
+    }
+
+    public static func parseVideoFrame(_ data: Data) -> DirectStreamVideoFrame? {
+        guard data.count > 13 else { return nil }
+        let base = data.startIndex
+        let flags = data[base]
+        return DirectStreamVideoFrame(
+            isIdr: (flags & VideoFlags.idr) != 0,
+            isHevc: (flags & VideoFlags.hevc) != 0,
+            ptsUs: readUInt64BE(data, offset: 1),
+            seq: readUInt32BE(data, offset: 9),
+            annexBData: data.subdata(in: (base + 13)..<data.endIndex)
+        )
+    }
+
+    public static func parseCursorState(_ data: Data) -> DirectStreamCursorPacket? {
+        guard data.count >= 13 else { return nil }
+        let base = data.startIndex
+        let flags = data[base]
+        let visible = (flags & CursorFlags.visible) != 0
+        let hasPosition = (flags & CursorFlags.noPos) == 0
+        let hasShape = (flags & CursorFlags.hasShape) != 0
+        let shapeRef = (flags & CursorFlags.shapeRef) != 0
+        let cacheStore = (flags & CursorFlags.cacheStore) != 0
+        let x = readUInt16BE(data, offset: 1)
+        let y = readUInt16BE(data, offset: 3)
+        let shapeW = readUInt16BE(data, offset: 5)
+        let shapeH = readUInt16BE(data, offset: 7)
+        let hotX = readUInt16BE(data, offset: 9)
+        let hotY = readUInt16BE(data, offset: 11)
+
+        var off = 13
+        var shapeHash: UInt32 = 0
+        var shapeSeq: UInt8 = 0
+        if shapeRef || cacheStore {
+            guard data.count >= 18 else { return nil }
+            shapeHash = readUInt32BE(data, offset: 13)
+            shapeSeq = data[base + 17]
+            off = 18
+        }
+        var rgba = Data()
+        if hasShape {
+            let expected = Int(shapeW) * Int(shapeH) * 4
+            guard expected > 0, data.count >= off + expected else { return nil }
+            rgba = data.subdata(in: (base + off)..<(base + off + expected))
+        }
+        return DirectStreamCursorPacket(
+            visible: visible,
+            hasPosition: hasPosition,
+            hasShape: hasShape,
+            shapeRef: shapeRef,
+            cacheStore: cacheStore,
+            x: x,
+            y: y,
+            shapeWidth: shapeW,
+            shapeHeight: shapeH,
+            hotX: hotX,
+            hotY: hotY,
+            shapeHash: shapeHash,
+            shapeSeq: shapeSeq,
+            rgba: rgba
+        )
+    }
+
+    public static func parseAudioInfo(_ data: Data) -> DirectStreamAudioInfo? {
+        guard data.count >= 8 else { return nil }
+        let base = data.startIndex
+        let codec = data[base]
+        var sr = readUInt32BE(data, offset: 1)
+        if sr < 8000 || sr > 192_000 { sr = 48_000 }
+        let channels = (data[base + 5] == 1) ? 1 : 2
+        let bits = data[base + 6] != 0 ? Int(data[base + 6]) : 16
+        let cfgLen = Int(data[base + 7])
+        guard data.count >= 8 + cfgLen else { return nil }
+        let cfg = cfgLen > 0 ? data.subdata(in: (base + 8)..<(base + 8 + cfgLen)) : Data()
+        return DirectStreamAudioInfo(
+            codec: codec,
+            sampleRate: sr,
+            channels: channels,
+            bitsPerSample: bits,
+            codecConfig: cfg
+        )
+    }
+
+    public static func parseAudioFrame(_ data: Data) -> DirectStreamAudioFrame? {
+        guard data.count > 13 else { return nil }
+        let base = data.startIndex
+        return DirectStreamAudioFrame(
+            ptsUs: readUInt64BE(data, offset: 0),
+            seq: readUInt32BE(data, offset: 8),
+            discontinuity: (data[base + 12] & AudioFlags.discontinuity) != 0,
+            data: data.subdata(in: (base + 13)..<data.endIndex)
+        )
+    }
+
+    public static func parseTunnelMetrics(_ data: Data) -> DirectStreamTunnelMetrics? {
+        guard data.count >= 10 else { return nil }
+        let effLoss = data.count >= 12 ? Double(readUInt16BE(data, offset: 10)) / 100.0 : -1.0
+        let retrans = data.count >= 16 ? Int64(readUInt32BE(data, offset: 12)) : -1
+        return DirectStreamTunnelMetrics(
+            hostLossPercent: Double(readUInt16BE(data, offset: 0)) / 100.0,
+            hostCwndKB: Int(readUInt16BE(data, offset: 2)),
+            rttMs: Int(readUInt16BE(data, offset: 4)),
+            hostCapKbps: readUInt32BE(data, offset: 6),
+            effLossPercent: effLoss,
+            hostRetransTotal: retrans
+        )
+    }
+
+    public static func parseCaretPos(_ data: Data) -> DirectStreamCaretPos? {
+        guard data.count >= 7 else { return nil }
+        let base = data.startIndex
+        return DirectStreamCaretPos(
+            valid: data[base] != 0,
+            x: readUInt16BE(data, offset: 1),
+            y: readUInt16BE(data, offset: 3),
+            height: readUInt16BE(data, offset: 5)
+        )
+    }
+
+    private struct RawSessionEnded: Decodable {
+        var reason: String?
+        var by: String?
+    }
+
+    public static func parseSessionEnded(_ data: Data) -> ViewerSessionEndedInfo {
+        if let decoded = try? JSONDecoder().decode(RawSessionEnded.self, from: data) {
+            let normReason = decoded.reason == "taken_over" ? "taken_over" : "kicked"
+            return ViewerSessionEndedInfo(reason: normReason, by: decoded.by ?? "")
+        }
+        return ViewerSessionEndedInfo(reason: "kicked", by: "")
+    }
+
+    public static func formatSessionEndedMessage(reason: String, by: String) -> String {
+        if reason == "taken_over" {
+            return by.isEmpty ? "当前远控已被其他设备接管" : "当前远控已被 \(by) 接管"
+        }
+        return by.isEmpty ? "当前远控已被远程断开" : "当前远控已被 \(by) 远程断开"
+    }
+
+    public static func encodeKeyEvent(scancode: UInt16, isDown: Bool, extended: Bool) -> Data {
+        var out = Data(capacity: 3)
+        writeUInt16BE(scancode, into: &out)
+        out.append(UInt8((isDown ? 0x01 : 0x00) | (extended ? 0x02 : 0x00)))
+        return out
+    }
+
+    public static func encodeMouseMove(x: UInt16, y: UInt16) -> Data {
+        var out = Data(capacity: 4)
+        writeUInt16BE(x, into: &out)
+        writeUInt16BE(y, into: &out)
+        return out
+    }
+
+    public static func encodeMouseButton(button: UInt8, isDown: Bool, x: UInt16, y: UInt16) -> Data {
+        var out = Data(capacity: 6)
+        out.append(button)
+        out.append(isDown ? 1 : 0)
+        writeUInt16BE(x, into: &out)
+        writeUInt16BE(y, into: &out)
+        return out
+    }
+
+    public static func encodeMouseScroll(dx: Int16, dy: Int16) -> Data {
+        var out = Data(capacity: 4)
+        writeInt16BE(dx, into: &out)
+        writeInt16BE(dy, into: &out)
+        return out
+    }
+
+    public static func encodeSpecialAction(_ action: UInt8) -> Data {
+        Data([action])
+    }
+
+    public static func encodeUnlockPayload(_ password: String) -> Data {
+        boundedUTF8Data(password, maxBytes: ViewerProtocolLimits.maxUnlockPasswordBytes)
+    }
+
+    public static func encodeClipboardPayload(_ utf8: String) -> Data {
+        boundedUTF8Data(utf8, maxBytes: ProtocolLimits.maxClipboardUtf8Bytes)
+    }
+
+    public static func encodeTextInput(_ utf8: String) -> Data {
+        boundedUTF8Data(utf8, maxBytes: ProtocolLimits.maxTextInputUtf8Bytes)
+    }
+}
+
+// MARK: - Clipboard Normalization & Coordinate Mapping
+
+public func normalizeClipboardLf(_ text: String) -> String {
+    text.replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+}
+
+public func normalizeClipboardCrLf(_ text: String) -> String {
+    normalizeClipboardLf(text).replacingOccurrences(of: "\n", with: "\r\n")
+}
+
+public func clampSymmetricStreamEnvelope(width rw: Int, height rh: Int) -> (width: Int, height: Int) {
+    let portrait = (rh > rw && rw <= 2400)
+    let minW = 640
+    let maxW = portrait ? 2400 : 3840
+    let minH = portrait ? 640 : 480
+    let maxH = portrait ? 3840 : 2400
+    let cw = min(max(rw & ~1, minW), maxW)
+    var ch = min(max(rh & ~1, minH), maxH)
+    if portrait && Int64(cw) * Int64(ch) > 3840 * 2400 {
+        let capH = Int((Int64(3840) * Int64(2400)) / Int64(cw)) & ~1
+        ch = min(max(capH, minH), maxH)
+    }
+    return (cw, ch)
+}
+
+public func resolveStreamDimensions(
+    cfgW: Int,
+    cfgH: Int,
+    fallbackW: Int,
+    fallbackH: Int
+) -> (width: Int, height: Int) {
+    var rw = (cfgW > 0 && cfgH > 0) ? cfgW : fallbackW
+    var rh = (cfgW > 0 && cfgH > 0) ? cfgH : fallbackH
+    if rw <= 0 || rh <= 0 {
+        rw = 1920
+        rh = 1080
+    }
+    return clampSymmetricStreamEnvelope(width: rw, height: rh)
+}
+
+public func resolveWindowFallbackDimensions(
+    fullscreen: Bool,
+    monitorW: Int,
+    monitorH: Int,
+    clientW: Int,
+    clientH: Int
+) -> (width: Int, height: Int) {
+    if fullscreen && monitorW > 0 && monitorH > 0 {
+        return (max(640, monitorW), max(480, monitorH))
+    }
+    if !fullscreen && clientW > 0 && clientH > 0 {
+        return (max(640, clientW), max(480, clientH))
+    }
+    if monitorW > 0 && monitorH > 0 {
+        return (max(640, monitorW), max(480, monitorH))
+    }
+    return (1920, 1080)
+}
+
+public struct AspectFitRect: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public func computeAspectFitRect(
+    containerWidth cw: Double,
+    containerHeight ch: Double,
+    streamWidth sw: Int,
+    streamHeight sh: Int
+) -> AspectFitRect {
+    let safeW = max(1.0, cw)
+    let safeH = max(1.0, ch)
+    let srcW = max(1.0, Double(sw))
+    let srcH = max(1.0, Double(sh))
+    let scale = min(safeW / srcW, safeH / srcH)
+    let dstW = max(1.0, (srcW * scale).rounded())
+    let dstH = max(1.0, (srcH * scale).rounded())
+    let dstX = ((safeW - dstW) * 0.5).rounded()
+    let dstY = ((safeH - dstH) * 0.5).rounded()
+    return AspectFitRect(x: dstX, y: dstY, width: dstW, height: dstH)
+}
+
+/// Maps top-left container coordinates (`clientX`, `clientY`) inside `clientW x clientH`
+/// into `0...(sw-1)` x `0...(sh-1)` stream pixel coordinates matching Windows/macOS DirectStream wire protocol.
+public func mapClientToStreamCoords(
+    clientX: Double,
+    clientY: Double,
+    clientWidth cw: Double,
+    clientHeight ch: Double,
+    streamWidth sw: Int,
+    streamHeight sh: Int
+) -> (x: UInt16, y: UInt16) {
+    let safeSW = max(1, sw)
+    let safeSH = max(1, sh)
+    let fit = computeAspectFitRect(containerWidth: cw, containerHeight: ch, streamWidth: safeSW, streamHeight: safeSH)
+    let denomX = max(1.0, fit.width - 1.0)
+    let denomY = max(1.0, fit.height - 1.0)
+    let u = min(max((clientX - fit.x) / denomX, 0.0), 1.0)
+    let v = min(max((clientY - fit.y) / denomY, 0.0), 1.0)
+    let sx = min(safeSW - 1, max(0, Int((u * Double(safeSW - 1)).rounded())))
+    let sy = min(safeSH - 1, max(0, Int((v * Double(safeSH - 1)).rounded())))
+    return (UInt16(sx), UInt16(sy))
+}
+
+/// Maps `0...(sw-1)` x `0...(sh-1)` remote caret/cursor pixel coordinates back into top-left container coordinates.
+public func mapStreamToClientPoint(
+    streamX: UInt16,
+    streamY: UInt16,
+    containerWidth cw: Double,
+    containerHeight ch: Double,
+    streamWidth sw: Int,
+    streamHeight sh: Int
+) -> (x: Double, y: Double, scaleY: Double) {
+    let safeSW = max(1, sw)
+    let safeSH = max(1, sh)
+    let fit = computeAspectFitRect(containerWidth: cw, containerHeight: ch, streamWidth: safeSW, streamHeight: safeSH)
+    let denomX = Double(max(1, safeSW - 1))
+    let denomY = Double(max(1, safeSH - 1))
+    let rx = min(max(Double(streamX) / denomX, 0.0), 1.0)
+    let ry = min(max(Double(streamY) / denomY, 0.0), 1.0)
+    let scaleY = fit.height / Double(safeSH)
+    return (fit.x + rx * max(1.0, fit.width - 1.0), fit.y + ry * max(1.0, fit.height - 1.0), scaleY)
+}
+
+public func shouldIgnoreIdleOriginCursor(
+    _ pkt: DirectStreamCursorPacket,
+    hadCursorUpdate: Bool,
+    hasCachedShape: Bool,
+    curX: Int,
+    curY: Int
+) -> Bool {
+    !hadCursorUpdate
+        && !hasCachedShape
+        && !pkt.hasShape
+        && !pkt.shapeRef
+        && pkt.visible
+        && pkt.x == 0
+        && pkt.y == 0
+        && curX == 0
+        && curY == 0
+}
+
+@inline(__always)
+public func seqDiffU8(_ a: UInt8, _ b: UInt8) -> Int {
+    Int(Int8(bitPattern: a &- b))
+}
+
+// MARK: - RTT-Adaptive Mouse Move Coalescing
+
+public struct MouseMoveCoalescer: Sendable {
+    public private(set) var lastSendMs: Int64 = 0
+    public private(set) var hasPending: Bool = false
+    public private(set) var pendingX: UInt16 = 0
+    public private(set) var pendingY: UInt16 = 0
+
+    public init() {}
+
+    public static func selectIntervalMs(rttMs: Double) -> Int64 {
+        if rttMs <= 0 || rttMs < 25 { return 4 }
+        if rttMs < 60 { return 8 }
+        if rttMs < 120 { return 14 }
+        return 25
+    }
+
+    public mutating func submit(x: UInt16, y: UInt16, nowMs: Int64, rttMs: Double) -> (x: UInt16, y: UInt16)? {
+        let interval = Self.selectIntervalMs(rttMs: rttMs)
+        if lastSendMs == 0 || (nowMs - lastSendMs) >= interval {
+            lastSendMs = nowMs
+            hasPending = false
+            pendingX = x
+            pendingY = y
+            return (x, y)
+        }
+        hasPending = true
+        pendingX = x
+        pendingY = y
+        return nil
+    }
+
+    public mutating func flushIfDue(nowMs: Int64, rttMs: Double) -> (x: UInt16, y: UInt16)? {
+        guard hasPending else { return nil }
+        let interval = Self.selectIntervalMs(rttMs: rttMs)
+        guard (nowMs - lastSendMs) >= interval else { return nil }
+        lastSendMs = nowMs
+        hasPending = false
+        return (pendingX, pendingY)
+    }
+
+    public mutating func takePendingImmediately(nowMs: Int64) -> (x: UInt16, y: UInt16)? {
+        guard hasPending else { return nil }
+        hasPending = false
+        lastSendMs = nowMs
+        return (pendingX, pendingY)
+    }
+}
+
+// MARK: - Cursor Sprite LRU Cache & DPI Normalization (matches remote_cursor.hpp)
+
+public func computeCursorCacheKeyFNV1a(
+    shapeHash: UInt32,
+    width: UInt16,
+    height: UInt16,
+    hotX: UInt16,
+    hotY: UInt16,
+    rgba: Data
+) -> UInt64 {
+    var h: UInt64 = 14695981039346656037
+    func mix(_ bytes: [UInt8]) {
+        for b in bytes {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+    }
+    mix([
+        UInt8((shapeHash >> 24) & 0xFF),
+        UInt8((shapeHash >> 16) & 0xFF),
+        UInt8((shapeHash >> 8) & 0xFF),
+        UInt8(shapeHash & 0xFF),
+        UInt8((width >> 8) & 0xFF),
+        UInt8(width & 0xFF),
+        UInt8((height >> 8) & 0xFF),
+        UInt8(height & 0xFF),
+        UInt8((hotX >> 8) & 0xFF),
+        UInt8(hotX & 0xFF),
+        UInt8((hotY >> 8) & 0xFF),
+        UInt8(hotY & 0xFF),
+    ])
+    if shapeHash == 0, !rgba.isEmpty {
+        // Sample sparsely when hash wasn't provided so identically sized/hotshifted cursors still differentiate.
+        let step = max(1, rgba.count / 256)
+        var idx = rgba.startIndex
+        while idx < rgba.endIndex {
+            h ^= UInt64(rgba[idx])
+            h &*= 1099511628211
+            idx += step
+        }
+    }
+    return h
+}
+
+public struct NormalizedCursorLayout: Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let hotX: Int
+    public let hotY: Int
+}
+
+/// Computes logical point size & hotspot for a cursor sprite so remote HiDPI/low-DPI cursors
+/// match the local display scale smoothly without microscopic or giant arrows.
+public func computeNormalizedCursorLayout(
+    srcWidth: Int,
+    srcHeight: Int,
+    hotX: Int,
+    hotY: Int,
+    localBackingScale: Double,
+    remoteScalePercent: Int
+) -> NormalizedCursorLayout {
+    let clampedW = max(1, srcWidth)
+    let clampedH = max(1, srcHeight)
+    let remoteScale = remoteScalePercent > 0 ? Double(min(max(remoteScalePercent, 100), 300)) / 100.0 : 1.0
+    let localScale = max(1.0, localBackingScale)
+    // On macOS, point size is independent of backingScale, while NSCursor can take multi-rep pixels;
+    // normalize remote physical pixel sprite to target logical points relative to remote scale.
+    var factor = 1.0 / remoteScale
+    // If stream scale wasn't specified (>0) and cursor is large (>= 48px), assume 2x HiDPI host cursor.
+    if remoteScalePercent <= 0 && max(clampedW, clampedH) >= 48 {
+        factor = 0.5
+    }
+    _ = localScale
+    var outW = max(8, Int((Double(clampedW) * factor).rounded()))
+    var outH = max(8, Int((Double(clampedH) * factor).rounded()))
+    let maxEdge = max(outW, outH)
+    if maxEdge > 64 {
+        let cap = 64.0 / Double(maxEdge)
+        outW = max(8, Int((Double(outW) * cap).rounded()))
+        outH = max(8, Int((Double(outH) * cap).rounded()))
+    }
+    let scaleX = Double(outW) / Double(clampedW)
+    let scaleY = Double(outH) / Double(clampedH)
+    let outHotX = min(max(0, Int((Double(hotX) * scaleX).rounded())), max(0, outW - 1))
+    let outHotY = min(max(0, Int((Double(hotY) * scaleY).rounded())), max(0, outH - 1))
+    return NormalizedCursorLayout(width: outW, height: outH, hotX: outHotX, hotY: outHotY)
+}
+
+public struct CachedCursorSprite: Equatable, Sendable {
+    public let shapeHash: UInt32
+    public let shapeSeq: UInt8
+    public let width: UInt16
+    public let height: UInt16
+    public let hotX: UInt16
+    public let hotY: UInt16
+    public let rgba: Data
+    public var lastUseTick: UInt64
+
+    public init(
+        shapeHash: UInt32,
+        shapeSeq: UInt8,
+        width: UInt16,
+        height: UInt16,
+        hotX: UInt16,
+        hotY: UInt16,
+        rgba: Data,
+        lastUseTick: UInt64 = 0
+    ) {
+        self.shapeHash = shapeHash
+        self.shapeSeq = shapeSeq
+        self.width = width
+        self.height = height
+        self.hotX = hotX
+        self.hotY = hotY
+        self.rgba = rgba
+        self.lastUseTick = lastUseTick
+    }
+}
+
+public struct CursorSpriteLRUCache: Sendable {
+    private var capacity: Int
+    private var tick: UInt64 = 0
+    private var entries: [CachedCursorSprite] = []
+
+    public init(capacity: Int = 32) {
+        self.capacity = max(4, capacity)
+    }
+
+    public var count: Int { entries.count }
+
+    public mutating func reset() {
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func lookup(hash: UInt32, seq: UInt8) -> CachedCursorSprite? {
+        guard hash != 0 else { return nil }
+        tick &+= 1
+        if let idx = entries.firstIndex(where: { $0.shapeHash == hash && $0.shapeSeq == seq }) {
+            entries[idx].lastUseTick = tick
+            return entries[idx]
+        }
+        return nil
+    }
+
+    public mutating func store(_ sprite: CachedCursorSprite) {
+        guard sprite.shapeHash != 0, !sprite.rgba.isEmpty else { return }
+        tick &+= 1
+        var updated = sprite
+        updated.lastUseTick = tick
+        if let idx = entries.firstIndex(where: { $0.shapeHash == sprite.shapeHash && $0.shapeSeq == sprite.shapeSeq }) {
+            entries[idx] = updated
+            return
+        }
+        if entries.count >= capacity,
+           let victimIdx = entries.indices.min(by: { entries[$0].lastUseTick < entries[$1].lastUseTick }) {
+            entries.remove(at: victimIdx)
+        }
+        entries.append(updated)
+    }
+}
+
+// MARK: - Floating PiP Window & HUD Formatting Helpers
+
+public enum FloatingDockEdge: String, Sendable {
+    case none
+    case left
+    case right
+}
+
+public struct FloatingDockDecision: Equatable, Sendable {
+    public let targetX: Double
+    public let targetY: Double
+    public let dockEdge: FloatingDockEdge
+}
+
+public func computeFloatingWindowSize(
+    workWidth: Double,
+    workHeight: Double,
+    streamAspectRatio: Double,
+    large: Bool = false
+) -> (width: Double, height: Double) {
+    let safeW = max(320.0, workWidth)
+    let safeH = max(240.0, workHeight)
+    let landscape = safeW >= safeH
+    let minW = large ? 320.0 : 220.0
+    let maxW = landscape
+        ? min(large ? 860.0 : 560.0, safeW * (large ? 0.72 : 0.50))
+        : safeW * (large ? 0.92 : 0.74)
+    let ratio = landscape ? (large ? 0.54 : 0.34) : (large ? 0.86 : 0.58)
+    var w = min(max(safeW * ratio, min(minW, maxW)), max(140.0, maxW))
+    let aspect = min(max(streamAspectRatio, 0.35), 3.2)
+    var h = w / aspect
+    let maxH = safeH * (large ? 0.82 : 0.62)
+    if h > maxH {
+        h = maxH
+        w = h * aspect
+    }
+    let minH = 120.0
+    if h < minH {
+        h = minH
+        w = min(maxW, h * aspect)
+    }
+    return (w.rounded(), h.rounded())
+}
+
+/// AppKit bottom-left screen coordinate docking helper for the borderless floating PiP window.
+public func decideFloatingReleaseTarget(
+    currentX: Double,
+    currentY: Double,
+    winW: Double,
+    winH: Double,
+    workMinX: Double,
+    workMinY: Double,
+    workW: Double,
+    workH: Double,
+    peekWidth: Double = 30.0,
+    margin: Double = 14.0,
+    allowLeftDock: Bool = true,
+    allowRightDock: Bool = true
+) -> FloatingDockDecision {
+    let safePeek = min(max(peekWidth, 16.0), max(16.0, winW * 0.5))
+    let minY = workMinY + margin
+    let maxY = max(minY, workMinY + workH - winH - margin)
+    let clampedY = min(max(currentY, minY), maxY)
+    let workMaxX = workMinX + workW
+    let snapZone = 24.0
+
+    if allowLeftDock && currentX <= workMinX + snapZone {
+        return FloatingDockDecision(
+            targetX: workMinX - (winW - safePeek),
+            targetY: clampedY,
+            dockEdge: .left
+        )
+    }
+    if allowRightDock && (currentX + winW) >= (workMaxX - snapZone) {
+        return FloatingDockDecision(
+            targetX: workMaxX - safePeek,
+            targetY: clampedY,
+            dockEdge: .right
+        )
+    }
+    let minX = workMinX + margin
+    let maxX = max(minX, workMaxX - winW - margin)
+    return FloatingDockDecision(
+        targetX: min(max(currentX, minX), maxX),
+        targetY: clampedY,
+        dockEdge: .none
+    )
+}
+
+public enum HudAlertThresholds {
+    public static let rttAlertMs: Double = 100.0
+    public static let lossAlertPercent: Double = 10.0
+}
+
+public enum HudNoticeTone: Int, Equatable, Sendable {
+    case info = 0
+    case warning = 1
+    case danger = 2
+}
+
+public struct HudTextLine: Equatable, Sendable {
+    public let text: String
+    public let isAlert: Bool
+    public let isWarning: Bool
+
+    public init(_ text: String, isAlert: Bool = false, isWarning: Bool = false) {
+        self.text = text
+        self.isAlert = isAlert
+        self.isWarning = isWarning
+    }
+}
+
+public struct QuickTransportSwitch: Equatable, Sendable {
+    public var available: Bool = false
+    public var relayDisabled: Bool = false
+    public var targetKind: String = ""
+    public var targetAddr: String = ""
+    public var label: String = ""
+
+    public init(
+        available: Bool = false,
+        relayDisabled: Bool = false,
+        targetKind: String = "",
+        targetAddr: String = "",
+        label: String = ""
+    ) {
+        self.available = available
+        self.relayDisabled = relayDisabled
+        self.targetKind = targetKind
+        self.targetAddr = targetAddr
+        self.label = label
+    }
+}
+
+public func hudEffectiveBitrateMbps(_ configuredMbps: Int) -> Int {
+    configuredMbps <= 0 ? 15 : min(max(configuredMbps, 1), 80)
+}
+
+public func hudIsStreamSession(_ config: ViewerConfig) -> Bool {
+    config.sessionProtocol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != "RDP"
+}
+
+public func hudFormatElapsedHms(_ elapsedSeconds: Int) -> String {
+    let s = max(0, elapsedSeconds)
+    let hrs = s / 3600
+    let mins = (s % 3600) / 60
+    let secs = s % 60
+    return String(format: "%02d:%02d:%02d", hrs, mins, secs)
+}
+
+public func hudFormatBitrateSpaced(_ bytesPerSec: UInt64) -> String {
+    let bps = Double(bytesPerSec) * 8.0
+    if bps >= 1_000_000.0 {
+        return String(format: "%.1f Mbps", bps / 1_000_000.0)
+    }
+    if bps >= 1_000.0 {
+        return String(format: "%.1f Kbps", bps / 1_000.0)
+    }
+    return "\(bytesPerSec) B/s"
+}
+
+public func hudFormatBytesTotal(_ bytes: UInt64) -> String {
+    let b = Double(bytes)
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        return String(format: "%.2f GB", b / (1024.0 * 1024.0 * 1024.0))
+    }
+    if b >= 1024.0 * 1024.0 {
+        return String(format: "%.1f MB", b / (1024.0 * 1024.0))
+    }
+    if b >= 1024.0 {
+        return String(format: "%.1f KB", b / 1024.0)
+    }
+    return "\(bytes) B"
+}
+
+public func hudFormatRouteAddrForDisplay(_ raw: String) -> String {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return "" }
+    if s.hasPrefix("["), let closeIdx = s.firstIndex(of: "]"), closeIdx > s.index(after: s.startIndex) {
+        return String(s[s.index(after: s.startIndex)..<closeIdx])
+    }
+    if let firstColon = s.firstIndex(of: ":"),
+       let lastColon = s.lastIndex(of: ":"),
+       firstColon == lastColon,
+       firstColon > s.startIndex,
+       s.index(after: firstColon) < s.endIndex {
+        let portPart = s[s.index(after: firstColon)...]
+        if !portPart.isEmpty && portPart.allSatisfy({ $0.isNumber }) {
+            return String(s[..<firstColon])
+        }
+    }
+    return s
+}
+
+public func hudFormatRouteNodeDisplay(_ route: ViewerRouteItem) -> String {
+    let cleanName = (route.nodeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanName.isEmpty {
+        return cleanName
+    }
+    return hudFormatRouteAddrForDisplay(route.addr)
+}
+
+private func hudRouteDisplaySortRank(_ kind: String) -> Int {
+    let lower = kind.lowercased()
+    if lower.hasPrefix("relay") { return 4 }
+    let isV6 = lower.hasSuffix("v6")
+    let isLan = lower.hasPrefix("lan-") || lower.hasPrefix("direct-")
+    if !isV6 && isLan { return 0 }
+    if !isV6 { return 1 }
+    if isLan { return 2 }
+    return 3
+}
+
+public func hudSortRoutesForDisplay(_ routes: [ViewerRouteItem]) -> [ViewerRouteItem] {
+    routes.enumerated().sorted { a, b in
+        let ra = hudRouteDisplaySortRank(a.element.kind)
+        let rb = hudRouteDisplaySortRank(b.element.kind)
+        if ra != rb { return ra < rb }
+        return a.offset < b.offset
+    }.map(\.element)
+}
+
+public func hudIsRelayRouteActive(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> Bool {
+    if telemetry.activeRoute.lowercased().hasPrefix("relay") { return true }
+    let ml = telemetry.modeLabel.lowercased()
+    if telemetry.modeLabel.contains("中继") || ml.contains("relay") { return true }
+    return telemetry.activeRoute.isEmpty && telemetry.modeLabel.isEmpty && cfg.transportMode == "RELAY_ONLY"
+}
+
+public func hudResolveTransportModeLabel(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> String {
+    if hudIsRelayRouteActive(cfg: cfg, telemetry: telemetry) {
+        let isAuto: Bool
+        if !telemetry.modeLabel.isEmpty {
+            isAuto = telemetry.modeLabel.contains("自动") || telemetry.modeLabel.lowercased().contains("auto")
+        } else {
+            isAuto = cfg.transportMode == "P2P_FIRST"
+        }
+        return isAuto ? "Relay (Auto)" : "Relay"
+    }
+    let ml = telemetry.modeLabel.lowercased()
+    if cfg.transportMode == "DIRECT_TCP" && (telemetry.activeRoute.isEmpty || ml.contains("tcp") || ml.contains("rdp")) {
+        return "RDP 直连"
+    }
+    return "P2P"
+}
+
+public func hudIsTargetRouteRelayDisabled(telemetry: ViewerTelemetry, kind: String, addr: String) -> Bool {
+    guard kind.lowercased().hasPrefix("relay") else { return false }
+    if !addr.isEmpty {
+        var matched = false
+        for r in telemetry.routes where r.kind.lowercased().hasPrefix("relay") && r.addr == addr {
+            matched = true
+            if r.relayDisabled != true { return false }
+        }
+        if matched { return true }
+    }
+    if telemetry.relayDisabled { return true }
+    var hasRelay = false
+    for r in telemetry.routes where r.kind.lowercased().hasPrefix("relay") {
+        hasRelay = true
+        if r.relayDisabled != true { return false }
+    }
+    return hasRelay
+}
+
+public func hudResolveQuickTransportSwitch(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> QuickTransportSwitch {
+    if cfg.transportMode == "DIRECT_TCP" && telemetry.routes.isEmpty {
+        return QuickTransportSwitch()
+    }
+    let relayActive = hudIsRelayRouteActive(cfg: cfg, telemetry: telemetry)
+    var bestCandidate: ViewerRouteItem?
+    var firstDisabledRelay: ViewerRouteItem?
+    for r in telemetry.routes where !r.current {
+        let isRelayCand = r.kind.lowercased().hasPrefix("relay")
+        if !relayActive && isRelayCand && r.relayDisabled == true {
+            if firstDisabledRelay == nil { firstDisabledRelay = r }
+            continue
+        }
+        guard r.reachable else { continue }
+        if relayActive ? !isRelayCand : isRelayCand {
+            if let cur = bestCandidate {
+                if r.rttMs < cur.rttMs { bestCandidate = r }
+            } else {
+                bestCandidate = r
+            }
+        }
+    }
+    guard let best = bestCandidate else {
+        let hasDisabledRelay = telemetry.relayDisabled || telemetry.routes.contains {
+            $0.kind.lowercased().hasPrefix("relay") && $0.relayDisabled == true
+        }
+        if !relayActive && (hasDisabledRelay || firstDisabledRelay != nil) {
+            return QuickTransportSwitch(
+                available: true,
+                relayDisabled: true,
+                targetKind: firstDisabledRelay?.kind ?? "relay-v4",
+                targetAddr: firstDisabledRelay?.addr ?? "",
+                label: "切至中继"
+            )
+        }
+        return QuickTransportSwitch()
+    }
+    let label: String
+    if relayActive && cfg.transportMode == "P2P_FIRST" {
+        label = "切回 P2P"
+    } else if relayActive {
+        label = "切至 P2P"
+    } else {
+        label = "切至中继"
+    }
+    return QuickTransportSwitch(
+        available: true,
+        relayDisabled: false,
+        targetKind: best.kind,
+        targetAddr: best.addr,
+        label: label
+    )
+}
+
+public func hudResolveEffectiveRxBytesPerSec(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> UInt64 {
+    if telemetry.rxBytesPerSec > 0 { return telemetry.rxBytesPerSec }
+    if hudIsStreamSession(cfg) && telemetry.streamBitrateMbps > 0.0 {
+        return UInt64(telemetry.streamBitrateMbps * 125_000.0)
+    }
+    return 0
+}
+
+public func hudResolveEffectiveRetransTotal(telemetry: ViewerTelemetry) -> Int64 {
+    if telemetry.hostRetransTotal >= 0 { return telemetry.hostRetransTotal }
+    if telemetry.retransTotal >= 0 { return telemetry.retransTotal }
+    return 0
+}
+
+public func hudClassifyStatusNoticeTone(
+    _ statusNotice: String,
+    isAdaptingResolution: Bool,
+    isTempSuspended: Bool
+) -> HudNoticeTone {
+    if isAdaptingResolution || isTempSuspended {
+        return .warning
+    }
+    if statusNotice.isEmpty {
+        return .info
+    }
+    if statusNotice.contains("暂不提供中继服务") ||
+        statusNotice.contains("仅提供P2P") ||
+        statusNotice.contains("暂停") ||
+        statusNotice.contains("正在适配分辨率") {
+        return .warning
+    }
+    if statusNotice.contains("失败") ||
+        statusNotice.contains("错误") ||
+        statusNotice.contains("不可达") ||
+        statusNotice.contains("不可用") {
+        return .danger
+    }
+    return .info
+}
+
+public func hudShouldShowSubpageStatusBanner(
+    activePage: Int,
+    statusNotice: String,
+    isAdaptingResolution: Bool,
+    isTempSuspended: Bool
+) -> Bool {
+    guard activePage != 0, !statusNotice.isEmpty else { return false }
+    let tone = hudClassifyStatusNoticeTone(
+        statusNotice,
+        isAdaptingResolution: isAdaptingResolution,
+        isTempSuspended: isTempSuspended
+    )
+    return activePage == 3 || tone != .info || isAdaptingResolution || isTempSuspended
+}
+
+public func hudResolveCodecLabel(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> String {
+    guard hudIsStreamSession(cfg) else { return "RDP" }
+    if telemetry.streamWidth > 0 || telemetry.decodeFps > 0.5 {
+        return telemetry.isHevc ? "HEVC" : "H264"
+    }
+    return cfg.preferHevc ? "HEVC" : "H264"
+}
+
+public func hudBuildNetworkLines(
+    cfg: ViewerConfig,
+    telemetry: ViewerTelemetry,
+    actualW: Int,
+    actualH: Int,
+    elapsedSeconds: Int,
+    networkLabel: String,
+    isTempSuspended: Bool = false,
+    isAdaptingResolution: Bool = false,
+    statusNotice: String = ""
+) -> [HudTextLine] {
+    var lines: [HudTextLine] = []
+    let isStream = hudIsStreamSession(cfg)
+
+    lines.append(HudTextLine(hudFormatElapsedHms(elapsedSeconds)))
+    lines.append(HudTextLine(hudResolveTransportModeLabel(cfg: cfg, telemetry: telemetry)))
+
+    let codec = hudResolveCodecLabel(cfg: cfg, telemetry: telemetry)
+    lines.append(HudTextLine(isStream ? "串流 \(codec)" : "RDP 桌面"))
+
+    if isStream {
+        let fpsVal = telemetry.decodeFps > 0.5 ? telemetry.decodeFps : Double(cfg.streamFps)
+        let fpsInt = max(0, Int(fpsVal.rounded()))
+        lines.append(HudTextLine("\(fpsInt) fps"))
+    }
+
+    let rxBps = hudResolveEffectiveRxBytesPerSec(cfg: cfg, telemetry: telemetry)
+    lines.append(HudTextLine(hudFormatBitrateSpaced(rxBps)))
+
+    if telemetry.rttMs >= 0.0 {
+        let rttInt = Int(telemetry.rttMs.rounded())
+        lines.append(HudTextLine("\(rttInt) ms", isAlert: telemetry.rttMs > HudAlertThresholds.rttAlertMs))
+        if telemetry.jitterMs >= 0.0 {
+            lines.append(HudTextLine(String(format: "%.1f ms jit.", telemetry.jitterMs)))
+        }
+    } else {
+        lines.append(HudTextLine("-- ms"))
+    }
+
+    let lossSafe = max(0.0, telemetry.lossPct)
+    lines.append(HudTextLine(
+        String(format: "%.1f%% loss", lossSafe),
+        isAlert: telemetry.lossPct > HudAlertThresholds.lossAlertPercent
+    ))
+
+    let effW = actualW > 0 ? actualW : (telemetry.streamWidth > 0 ? telemetry.streamWidth : max(0, cfg.width))
+    let effH = actualH > 0 ? actualH : (telemetry.streamHeight > 0 ? telemetry.streamHeight : max(0, cfg.height))
+    lines.append(HudTextLine("\(max(0, effW))x\(max(0, effH))"))
+
+    let net = networkLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    lines.append(HudTextLine(net.isEmpty ? "Network" : net))
+
+    if isTempSuspended {
+        lines.append(HudTextLine("热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Option 恢复", isAlert: true))
+    }
+    if isAdaptingResolution {
+        let msg = statusNotice.isEmpty ? "正在适配分辨率，画面将短暂刷新..." : statusNotice
+        lines.append(HudTextLine(msg, isAlert: false, isWarning: true))
+    }
+
+    return lines
+}
+
+public func hudComputeAnchoredPanelTopOffset(
+    containerHeight: Double,
+    panelHeight: Double,
+    capsuleHeight: Double,
+    yFraction: Double,
+    margin: Double = 10.0,
+    capsuleMarginV: Double = 8.0
+) -> Double {
+    let clampedFrac = min(max(yFraction, 0.0), 1.0)
+    let maxPanelH = max(180.0, containerHeight - margin * 2.0)
+    let effPanelH = min(panelHeight, maxPanelH)
+    let minTop = margin
+    let maxTop = max(minTop, containerHeight - effPanelH - margin)
+
+    let capMinTop = capsuleMarginV
+    let capMaxTop = max(capMinTop, containerHeight - capsuleHeight - capsuleMarginV)
+    let capTop = capMinTop + (capMaxTop - capMinTop) * clampedFrac
+    let anchorOnCapsuleY = capTop + max(1.0, capsuleHeight) * clampedFrac
+    let desiredTop = anchorOnCapsuleY - effPanelH * clampedFrac
+    return min(max(desiredTop, minTop), maxTop)
+}
+
+// MARK: - CLI & Stdin Bootstrap Parser
+
+public struct ViewerLaunchOptions: Equatable, Sendable {
+    public var config: ViewerConfig
+    public var showHelp: Bool = false
+    public var showVersion: Bool = false
+
+    public init(config: ViewerConfig = ViewerConfig(), showHelp: Bool = false, showVersion: Bool = false) {
+        self.config = config
+        self.showHelp = showHelp
+        self.showVersion = showVersion
+    }
+}
+
+public enum ViewerCliParser {
+    public static func parse(arguments: [String], stdinData: Data? = nil) throws -> ViewerLaunchOptions {
+        var opts = ViewerLaunchOptions()
+        var useStdinInit = false
+
+        var i = 1
+        while i < arguments.count {
+            let arg = arguments[i]
+            switch arg {
+            case "--help", "-h":
+                opts.showHelp = true
+            case "--version", "-v":
+                opts.showVersion = true
+            case "--stdin-init":
+                useStdinInit = true
+            case "--host":
+                i += 1; if i < arguments.count { opts.config.host = arguments[i] }
+            case "--port":
+                i += 1; if i < arguments.count { opts.config.port = Int(arguments[i]) ?? 0 }
+            case "--auth-token":
+                i += 1; if i < arguments.count { opts.config.authToken = arguments[i] }
+            case "--unlock-password":
+                i += 1; if i < arguments.count { opts.config.unlockPassword = arguments[i] }
+            case "--profile-name":
+                i += 1; if i < arguments.count { opts.config.profileName = arguments[i] }
+            case "--ctrl-addr":
+                i += 1; if i < arguments.count { opts.config.ctrlAddr = arguments[i] }
+            case "--ctrl-token":
+                i += 1; if i < arguments.count { opts.config.ctrlToken = arguments[i] }
+            case "--width":
+                i += 1; if i < arguments.count { opts.config.width = Int(arguments[i]) ?? 0 }
+            case "--height":
+                i += 1; if i < arguments.count { opts.config.height = Int(arguments[i]) ?? 0 }
+            case "--scale":
+                i += 1; if i < arguments.count { opts.config.scalePercent = Int(arguments[i]) ?? 0 }
+            case "--fps":
+                i += 1; if i < arguments.count { opts.config.streamFps = Int(arguments[i]) ?? 60 }
+            case "--bitrate":
+                i += 1; if i < arguments.count { opts.config.targetBitrateMbps = Int(arguments[i]) ?? 15 }
+            case "--fullscreen":
+                opts.config.fullscreen = true
+            case "--no-hevc":
+                opts.config.preferHevc = false
+            case "--hevc":
+                opts.config.preferHevc = true
+            case "--virtual-display":
+                opts.config.useVirtualDisplay = true
+            case "--physical-display":
+                opts.config.useVirtualDisplay = false
+            case "--privacy":
+                opts.config.privacyScreen = true
+            case "--no-audio":
+                opts.config.redirectAudio = false
+            case "--no-clipboard":
+                opts.config.redirectClipboard = false
+            case "--light-theme":
+                opts.config.lightTheme = true
+                opts.config.themeMode = "light"
+            default:
+                break
+            }
+            i += 1
+        }
+
+        if useStdinInit, let stdinData, !stdinData.isEmpty {
+            // Accept single JSON object line (strip trailing newlines/whitespace).
+            if let text = String(data: stdinData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let jsonBytes = text.data(using: .utf8),
+               !jsonBytes.isEmpty {
+                let decoded = try JSONDecoder().decode(ViewerConfig.self, from: jsonBytes)
+                opts.config = decoded
+            }
+        }
+        opts.config.applyInitDefaultsIfNeeded()
+        return opts
+    }
+}

@@ -1,0 +1,437 @@
+import XCTest
+@testable import LdqStreamerCore
+
+final class ViewerCoreTests: XCTestCase {
+    func testMacKeymapReverseAndSwapCmdCtrl() {
+        // Letters & return/enter/delete disambiguation
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x00),
+            WinScancode(code: 0x1E, extended: false)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x24),
+            WinScancode(code: 0x1C, extended: false)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x4C),
+            WinScancode(code: 0x1C, extended: true)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x33),
+            WinScancode(code: 0x0E, extended: false)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x75),
+            WinScancode(code: 0x53, extended: true)
+        )
+
+        // Default vs Swap Cmd <-> Ctrl
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x37, swapCmdCtrl: false),
+            WinScancode(code: 0x5B, extended: true)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x37, swapCmdCtrl: true),
+            WinScancode(code: 0x1D, extended: false)
+        )
+        XCTAssertEqual(
+            ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x3B, swapCmdCtrl: true),
+            WinScancode(code: 0x5B, extended: true)
+        )
+
+        // Left/Right modifier flagsChanged state decoding with device bits
+        let lShiftOnly = ViewerKeymap.shiftMask | ViewerKeymap.devLeftShiftMask
+        XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x38, modifierFlagsRawValue: lShiftOnly), true)
+        XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x3C, modifierFlagsRawValue: lShiftOnly), false)
+
+        // Fallback when synthetic event only sets aggregate shift mask
+        XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x38, modifierFlagsRawValue: ViewerKeymap.shiftMask), true)
+        XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x38, modifierFlagsRawValue: 0), false)
+    }
+
+    func testViewerBinaryCodecsRoundTrip() {
+        let cfgPayload = ViewerWireCodec.encodeVideoConfig(
+            width: 2561,
+            height: 1441,
+            fps: 120,
+            bitrateMbps: 30,
+            preferHevc: true,
+            useVirtualDisplay: true,
+            privacyScreen: true,
+            enableCursorCache: true,
+            redirectAudio: true,
+            lockOnDisconnect: true,
+            streamScalePercent: 150,
+            blockHostInput: true
+        )
+        var sess = StreamSessionConfig()
+        _ = sess.applyVideoConfigPayload(cfgPayload)
+        XCTAssertEqual(sess.requestedWidth, 2560)
+        XCTAssertEqual(sess.requestedHeight, 1440)
+        XCTAssertEqual(sess.fps, 120)
+        XCTAssertEqual(sess.bitrateBps, 30_000_000)
+        XCTAssertTrue(sess.preferHEVC)
+        XCTAssertTrue(sess.useVirtualDisplay)
+        XCTAssertTrue(sess.privacyScreen)
+        XCTAssertTrue(sess.enableCursorCache)
+        XCTAssertTrue(sess.redirectAudio)
+        XCTAssertTrue(sess.lockOnDisconnect)
+        XCTAssertEqual(sess.streamScalePercent, 150)
+        XCTAssertTrue(sess.blockHostInput)
+
+        // VideoInfo & VideoFrame
+        let rawInfo = StreamProtocol.encodeVideoInfo(
+            captureW: 3840,
+            captureH: 2160,
+            streamW: 1920,
+            streamH: 1080,
+            fps: 60,
+            isHEVC: true
+        )
+        let parsedInfo = ViewerWireCodec.parseVideoInfo(rawInfo)
+        XCTAssertEqual(parsedInfo?.captureWidth, 3840)
+        XCTAssertEqual(parsedInfo?.streamWidth, 1920)
+        XCTAssertEqual(parsedInfo?.fps, 60)
+        XCTAssertEqual(parsedInfo?.isHevc, true)
+
+        let rawFrame = StreamProtocol.encodeVideoFrame(
+            isIDR: true,
+            isHEVC: true,
+            ptsUs: 9_876_543,
+            seq: 1024,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x26, 0x01])
+        )
+        let parsedFrame = ViewerWireCodec.parseVideoFrame(rawFrame)
+        XCTAssertEqual(parsedFrame?.isIdr, true)
+        XCTAssertEqual(parsedFrame?.isHevc, true)
+        XCTAssertEqual(parsedFrame?.ptsUs, 9_876_543)
+        XCTAssertEqual(parsedFrame?.seq, 1024)
+        XCTAssertEqual(parsedFrame?.annexBData, Data([0x00, 0x00, 0x00, 0x01, 0x26, 0x01]))
+
+        // CursorState with shape & hash cache store
+        var cur = Data()
+        cur.append(CursorFlags.visible | CursorFlags.hasShape | CursorFlags.cacheStore)
+        writeUInt16BE(1234, into: &cur)
+        writeUInt16BE(5678, into: &cur)
+        writeUInt16BE(2, into: &cur)
+        writeUInt16BE(2, into: &cur)
+        writeUInt16BE(1, into: &cur)
+        writeUInt16BE(1, into: &cur)
+        writeUInt32BE(0xDEAD_BEEF, into: &cur)
+        cur.append(42)
+        cur.append(Data(repeating: 0x80, count: 16))
+        let parsedCursor = ViewerWireCodec.parseCursorState(cur)
+        XCTAssertEqual(parsedCursor?.visible, true)
+        XCTAssertEqual(parsedCursor?.hasPosition, true)
+        XCTAssertEqual(parsedCursor?.x, 1234)
+        XCTAssertEqual(parsedCursor?.y, 5678)
+        XCTAssertEqual(parsedCursor?.shapeHash, 0xDEAD_BEEF)
+        XCTAssertEqual(parsedCursor?.shapeSeq, 42)
+        XCTAssertEqual(parsedCursor?.rgba.count, 16)
+
+        // AudioInfo & AudioFrame
+        let rawAudioInfo = StreamProtocol.encodeAudioInfo(
+            codec: AudioCodec.aac,
+            sampleRate: 48_000,
+            channels: 2,
+            bitsPerSample: 16,
+            codecConfig: Data([0x11, 0x90])
+        )
+        let audioInfo = ViewerWireCodec.parseAudioInfo(rawAudioInfo)
+        XCTAssertEqual(audioInfo?.codec, AudioCodec.aac)
+        XCTAssertEqual(audioInfo?.sampleRate, 48_000)
+        XCTAssertEqual(audioInfo?.channels, 2)
+        XCTAssertEqual(audioInfo?.codecConfig, Data([0x11, 0x90]))
+
+        let rawAudioFrame = StreamProtocol.encodeAudioFrame(
+            ptsUs: 55_000,
+            seq: 8,
+            discontinuity: true,
+            data: Data([0x01, 0x02, 0x03])
+        )
+        let audioFrame = ViewerWireCodec.parseAudioFrame(rawAudioFrame)
+        XCTAssertEqual(audioFrame?.ptsUs, 55_000)
+        XCTAssertEqual(audioFrame?.seq, 8)
+        XCTAssertEqual(audioFrame?.discontinuity, true)
+        XCTAssertEqual(audioFrame?.data, Data([0x01, 0x02, 0x03]))
+
+        // Scroll & Button encoding
+        let btn = ViewerWireCodec.encodeMouseButton(button: 2, isDown: true, x: 100, y: 200)
+        XCTAssertEqual(btn, Data([2, 1, 0, 100, 0, 200]))
+        let scroll = ViewerWireCodec.encodeMouseScroll(dx: -120, dy: 120)
+        XCTAssertEqual(readSigned16BE(scroll, offset: 0), -120)
+        XCTAssertEqual(readSigned16BE(scroll, offset: 2), 120)
+    }
+
+    func testControlBridgeJSONInitAndInboundMessages() throws {
+        let initJson = """
+        {
+          "ctrlAddr": "127.0.0.1:54321",
+          "ctrlToken": "tok123",
+          "profileId": "p1",
+          "profileName": "M4-Studio",
+          "hostOs": "darwin",
+          "host": "100.64.0.2",
+          "port": 34890,
+          "width": 2560,
+          "height": 1440,
+          "scalePercent": 200,
+          "streamFps": 90,
+          "targetBitrateMbps": 30,
+          "preferHevc": true,
+          "useVirtualDisplay": true,
+          "privacyScreen": true,
+          "redirectAudio": true,
+          "redirectClipboard": true,
+          "dynamicResolution": true,
+          "interceptSystemKeys": true,
+          "lockOnDisconnect": true,
+          "blockHostInput": false,
+          "themeMode": "light",
+          "lightTheme": true,
+          "portForwards": [
+            {"id":"r1","name":"Web","direction":"forward","enabled":true,"localPort":8080,"remotePort":80}
+          ]
+        }
+        """
+        let opts = try ViewerCliParser.parse(
+            arguments: ["ldq-remote-viewer", "--stdin-init"],
+            stdinData: Data(initJson.utf8)
+        )
+        XCTAssertEqual(opts.config.ctrlAddr, "127.0.0.1:54321")
+        XCTAssertEqual(opts.config.profileName, "M4-Studio")
+        XCTAssertTrue(opts.config.isHostDarwin)
+        XCTAssertEqual(opts.config.scalePercent, 200)
+        XCTAssertEqual(opts.config.streamFps, 90)
+        XCTAssertEqual(opts.config.portForwards?.count, 1)
+
+        let statsLine = """
+        {"cmd":"stats","connected":true,"modeLabel":"UDP P2P","activeRoute":"p2p","activeAddr":"1.2.3.4:5","rttMs":12.5,"minRttMs":10,"jitterMs":1.2,"lossPct":0.1,"rxBytesPerSec":1250000,"txBytesPerSec":64000,"totalRxBytes":10485760,"totalTxBytes":2048,"startedAtMs":1000,"routes":[{"kind":"p2p","label":"UDP直连","addr":"1.2.3.4:5","reachable":true,"rttMs":12.5,"lossPct":0,"current":true}],"portForwards":[],"portForwardStatuses":[]}
+        """
+        let msg = ViewerControlCodec.parseInboundJSONLine(statsLine)
+        guard case let .stats(telemetry, _, _) = msg else {
+            return XCTFail("Expected stats message")
+        }
+        XCTAssertTrue(telemetry.connected)
+        XCTAssertEqual(telemetry.modeLabel, "UDP P2P")
+        XCTAssertEqual(telemetry.routes.count, 1)
+
+        let endedMsg = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"session_ended","reason":"taken_over","by":"MBP"}"#)
+        XCTAssertEqual(endedMsg, .sessionEnded(reason: "taken_over", by: "MBP", message: ""))
+        XCTAssertEqual(ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"focus"}"#), .focus)
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "taken_over", by: "MBP"),
+            "当前远控已被 MBP 接管"
+        )
+    }
+
+    func testMouseCoalescingCursorCacheAndDockingMath() {
+        var coalescer = MouseMoveCoalescer()
+        XCTAssertEqual(coalescer.submit(x: 10, y: 20, nowMs: 100, rttMs: 10)?.x, 10)
+        XCTAssertNil(coalescer.submit(x: 30, y: 40, nowMs: 101, rttMs: 10))
+        XCTAssertNil(coalescer.submit(x: 50, y: 60, nowMs: 102, rttMs: 10))
+        let flushed = coalescer.flushIfDue(nowMs: 104, rttMs: 10)
+        XCTAssertEqual(flushed?.x, 50)
+        XCTAssertEqual(flushed?.y, 60)
+
+        // Aspect fit coordinate mapping on letterboxed container (1920x1200 displaying 1920x1080 -> fit y=60..1140)
+        let mapped = mapClientToStreamCoords(
+            clientX: 960,
+            clientY: 600,
+            clientWidth: 1920,
+            clientHeight: 1200,
+            streamWidth: 1920,
+            streamHeight: 1080
+        )
+        XCTAssertLessThanOrEqual(abs(Int(mapped.x) - 960), 1)
+        XCTAssertLessThanOrEqual(abs(Int(mapped.y) - 540), 1)
+
+        let topLeft = mapClientToStreamCoords(
+            clientX: 0,
+            clientY: 60,
+            clientWidth: 1920,
+            clientHeight: 1200,
+            streamWidth: 1920,
+            streamHeight: 1080
+        )
+        XCTAssertEqual(topLeft.x, 0)
+        XCTAssertEqual(topLeft.y, 0)
+
+        let bottomRight = mapClientToStreamCoords(
+            clientX: 1919,
+            clientY: 1139,
+            clientWidth: 1920,
+            clientHeight: 1200,
+            streamWidth: 1920,
+            streamHeight: 1080
+        )
+        XCTAssertEqual(bottomRight.x, 1919)
+        XCTAssertEqual(bottomRight.y, 1079)
+
+        let caretPt = mapStreamToClientPoint(
+            streamX: 1919,
+            streamY: 1079,
+            containerWidth: 1920,
+            containerHeight: 1200,
+            streamWidth: 1920,
+            streamHeight: 1080
+        )
+        XCTAssertLessThanOrEqual(abs(caretPt.x - 1919), 1.0)
+        XCTAssertLessThanOrEqual(abs(caretPt.y - 1139), 1.0)
+
+        // LRU cache capacity & eviction
+        var cache = CursorSpriteLRUCache(capacity: 4)
+        for i in UInt32(1)...UInt32(5) {
+            cache.store(CachedCursorSprite(
+                shapeHash: i,
+                shapeSeq: UInt8(i),
+                width: 16,
+                height: 16,
+                hotX: 0,
+                hotY: 0,
+                rgba: Data(repeating: UInt8(i), count: 16 * 16 * 4)
+            ))
+        }
+        XCTAssertEqual(cache.count, 4)
+        XCTAssertNil(cache.lookup(hash: 1, seq: 1))
+        XCTAssertNotNil(cache.lookup(hash: 5, seq: 5))
+
+        // Floating window edge dock
+        let leftSnap = decideFloatingReleaseTarget(
+            currentX: 5,
+            currentY: 500,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080
+        )
+        XCTAssertEqual(leftSnap.dockEdge, .left)
+        XCTAssertEqual(leftSnap.targetX, -330)
+
+        let clip = normalizeClipboardLf("hello\r\nworld\r!")
+        XCTAssertEqual(clip, "hello\nworld\n!")
+        XCTAssertEqual(normalizeClipboardCrLf(clip), "hello\r\nworld\r\n!")
+    }
+
+    func testHudFormattingParityWithWindowsAndAndroid() {
+        var cfg = ViewerConfig()
+        cfg.sessionProtocol = "DIRECT_STREAM"
+        cfg.transportMode = "P2P_FIRST"
+        cfg.preferHevc = true
+        cfg.streamFps = 60
+        cfg.targetBitrateMbps = 0
+        cfg.applyInitDefaultsIfNeeded()
+        XCTAssertEqual(cfg.targetBitrateMbps, 0)
+        XCTAssertEqual(hudEffectiveBitrateMbps(0), 15)
+
+        // Ensure encodeVideoConfig uses effective 15 Mbps when targetBitrateMbps is 0 ("自动").
+        let autoCfgBytes = ViewerWireCodec.encodeVideoConfig(
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrateMbps: 0,
+            preferHevc: true,
+            useVirtualDisplay: true,
+            privacyScreen: false,
+            enableCursorCache: true,
+            redirectAudio: true,
+            lockOnDisconnect: false,
+            streamScalePercent: 0
+        )
+        var sess = StreamSessionConfig()
+        _ = sess.applyVideoConfigPayload(autoCfgBytes)
+        XCTAssertEqual(sess.bitrateBps, 15_000_000)
+
+        var tm = ViewerTelemetry()
+        tm.connected = true
+        tm.modeLabel = "P2P 直连"
+        tm.activeRoute = "lan-v4"
+        tm.activeAddr = "192.168.1.25:34890"
+        tm.rttMs = 128.4
+        tm.minRttMs = 8.2
+        tm.jitterMs = 2.4
+        tm.lossPct = 12.3
+        tm.rxBytesPerSec = 0
+        tm.streamBitrateMbps = 12.0
+        tm.decodeFps = 119.8
+        tm.streamWidth = 2560
+        tm.streamHeight = 1440
+        tm.isHevc = true
+        tm.routes = [
+            ViewerRouteItem(kind: "relay-v4", label: "中继", nodeName: "上海节点", addr: "1.2.3.4:443", reachable: true, rttMs: 42, current: false),
+            ViewerRouteItem(kind: "p2p-v4", label: "公网", addr: "8.8.8.8:34890", reachable: true, rttMs: 18, current: false),
+            ViewerRouteItem(kind: "lan-v4", label: "局域网", addr: "192.168.1.25:34890", reachable: true, rttMs: 2, current: true),
+        ]
+
+        let lines = hudBuildNetworkLines(
+            cfg: cfg,
+            telemetry: tm,
+            actualW: 2560,
+            actualH: 1440,
+            elapsedSeconds: 3661,
+            networkLabel: "Wi-Fi",
+            isTempSuspended: true,
+            isAdaptingResolution: true
+        )
+        XCTAssertEqual(lines.map(\.text), [
+            "01:01:01",
+            "P2P",
+            "串流 HEVC",
+            "120 fps",
+            "12.0 Mbps",
+            "128 ms",
+            "2.4 ms jit.",
+            "12.3% loss",
+            "2560x1440",
+            "Wi-Fi",
+            "热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Option 恢复",
+            "正在适配分辨率，画面将短暂刷新...",
+        ])
+        XCTAssertTrue(lines[5].isAlert)
+        XCTAssertTrue(lines[7].isAlert)
+        XCTAssertTrue(lines[10].isAlert)
+        XCTAssertTrue(lines[11].isWarning)
+
+        // Relay mode detection & quick transport switch
+        tm.activeRoute = "relay-v4"
+        tm.modeLabel = "中继 (自动)"
+        tm.routes[0].current = true
+        tm.routes[2].current = false
+        XCTAssertEqual(hudResolveTransportModeLabel(cfg: cfg, telemetry: tm), "Relay (Auto)")
+        let quick = hudResolveQuickTransportSwitch(cfg: cfg, telemetry: tm)
+        XCTAssertTrue(quick.available)
+        XCTAssertEqual(quick.label, "切回 P2P")
+        XCTAssertEqual(quick.targetKind, "lan-v4")
+
+        let sorted = hudSortRoutesForDisplay(tm.routes)
+        XCTAssertEqual(sorted.map(\.kind), ["lan-v4", "p2p-v4", "relay-v4"])
+        XCTAssertEqual(hudFormatRouteAddrForDisplay("[2409:8a::1]:34890"), "2409:8a::1")
+        XCTAssertEqual(hudFormatRouteNodeDisplay(tm.routes[0]), "上海节点")
+        XCTAssertEqual(hudFormatBitrateSpaced(100), "100 B/s")
+        XCTAssertEqual(hudFormatBitrateSpaced(125), "1.0 Kbps")
+
+        // Anchored right panel top clamping
+        let topMid = hudComputeAnchoredPanelTopOffset(containerHeight: 900, panelHeight: 500, capsuleHeight: 40, yFraction: 0.5)
+        XCTAssertEqual(topMid, 200, accuracy: 1.0)
+        let topBot = hudComputeAnchoredPanelTopOffset(containerHeight: 900, panelHeight: 500, capsuleHeight: 40, yFraction: 1.0)
+        XCTAssertEqual(topBot, 390, accuracy: 1.0)
+    }
+
+    func testAllSharedSvgIconsParseToValidPaths() {
+        for icon in HudIconId.allCases {
+            switch icon {
+            case .chevronLeft, .chevronRight, .chevronDown:
+                continue
+            default:
+                let resolved = HudVectorIcons.resolvedPath(for: icon)
+                XCTAssertNotNil(resolved, "Icon \(icon) failed SVG parse")
+                if let bbox = resolved?.path.boundingBoxOfPath {
+                    XCTAssertGreaterThan(bbox.width, 100, "Icon \(icon) bbox width too small")
+                    XCTAssertGreaterThan(bbox.height, 100, "Icon \(icon) bbox height too small")
+                }
+            }
+        }
+    }
+}
