@@ -5,12 +5,13 @@ on:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
       - 'windows-v[0-9]*.[0-9]*.[0-9]*'
+      - 'darwin-v[0-9]*.[0-9]*.[0-9]*'
       - 'android-v[0-9]*.[0-9]*.[0-9]*'
       - 'relay-v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       target:
-        description: '发布端范围（auto=按Tag前缀识别 / all / windows / android / relay）'
+        description: '发布端范围（auto=按Tag前缀识别 / all / windows / darwin / android / relay）'
         required: false
         default: 'auto'
         type: choice
@@ -18,6 +19,7 @@ on:
           - auto
           - all
           - windows
+          - darwin
           - android
           - relay
       tag:
@@ -134,6 +136,10 @@ jobs:
             SEMVER="${BASH_REMATCH[1]}"
             TAG="windows-v${SEMVER}"
             [[ "$COMPONENT" == "auto" ]] && COMPONENT="windows"
+          elif [[ "$RAW_TAG" =~ ^darwin-v(.+)$ ]]; then
+            SEMVER="${BASH_REMATCH[1]}"
+            TAG="darwin-v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="darwin"
           elif [[ "$RAW_TAG" =~ ^android-v(.+)$ ]]; then
             SEMVER="${BASH_REMATCH[1]}"
             TAG="android-v${SEMVER}"
@@ -166,6 +172,7 @@ jobs:
           MANIFEST_NAME=$([[ "$PRE" == "true" ]] && echo "update-manifest-prerelease.json" || echo "update-manifest.json")
           case "$COMPONENT" in
             windows) TITLE="LDQ Remote Windows v${SEMVER}" ;;
+            darwin)  TITLE="LDQ Remote macOS v${SEMVER}" ;;
             android) TITLE="LDQ Remote Android v${SEMVER}" ;;
             relay)   TITLE="LDQ Remote Relay v${SEMVER}" ;;
             *)       TITLE="LDQ Remote v${SEMVER}" ;;
@@ -376,6 +383,80 @@ jobs:
             dist/ldq-remote-*-windows-${{ matrix.arch }}-portable.zip
           if-no-files-found: error
 
+  darwin-build:
+    name: macOS ${{ matrix.arch }} (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'darwin'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: |
+            tools/ldq-remote-service/go.sum
+            tools/ldq-remote/go.sum
+
+      - name: Run macOS Swift and Go unit tests
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd tools/ldq-remote-streamer-macos && swift test)
+          (cd tools/ldq-remote-service && go test -count=1 ./...)
+          (cd tools/ldq-remote && CGO_ENABLED=1 go test -count=1 ./...)
+
+      - name: Build, sign & package macOS DMG and portable ZIP (${{ matrix.arch }})
+        shell: bash
+        env:
+          RELEASE_SEMVER: ${{ needs.prepare.outputs.semver }}
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          LDQ_MACOS_P12_BASE64: ${{ secrets.LDQ_MACOS_P12_BASE64 }}
+          LDQ_MACOS_P12_PASSWORD: ${{ secrets.LDQ_MACOS_P12_PASSWORD }}
+          LDQ_MACOS_CERT_SHA1: ${{ secrets.LDQ_MACOS_CERT_SHA1 }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${LDQ_MACOS_P12_BASE64:-}" && -z "${APPLE_CODESIGN_IDENTITY:-}" ]]; then
+            echo "::warning title=macOS Persistent Signing Not Configured::Secrets LDQ_MACOS_P12_BASE64 + LDQ_MACOS_P12_PASSWORD (or APPLE_CODESIGN_IDENTITY) are not set; falling back to ad-hoc signing where TCC permissions reset on upgrade."
+          fi
+          bash tools/ci/package-macos-release.sh \
+            --arch "$MATRIX_ARCH" \
+            --version "$RELEASE_SEMVER" \
+            --tag "$ARTIFACT_TAG" \
+            --out-dir dist \
+            --formats dmg,zip
+
+      - name: Verify expected macOS packages
+        shell: bash
+        env:
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          DMG="dist/ldq-remote-${ARTIFACT_TAG}-darwin-${MATRIX_ARCH}.dmg"
+          ZIP="dist/ldq-remote-${ARTIFACT_TAG}-darwin-${MATRIX_ARCH}-portable.zip"
+          test -f "$DMG"
+          test -f "$ZIP"
+          ls -lh "$DMG" "$ZIP"
+
+      - name: Upload macOS artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.arch }}-packages
+          path: |
+            dist/ldq-remote-*-darwin-${{ matrix.arch }}.dmg
+            dist/ldq-remote-*-darwin-${{ matrix.arch }}-portable.zip
+          if-no-files-found: error
+
   android-arm64:
     name: Android arm64-v8a (${{ needs.prepare.outputs.tag }})
     needs: prepare
@@ -474,7 +555,7 @@ jobs:
 
   publish-release:
     name: Publish Release & Manifest (${{ needs.prepare.outputs.tag }})
-    needs: [prepare, linux-relay, windows-build, android-arm64]
+    needs: [prepare, linux-relay, windows-build, darwin-build, android-arm64]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&

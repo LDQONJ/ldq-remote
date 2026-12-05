@@ -100,64 +100,29 @@ jobs:
 
       - name: Package macOS app test bundles
         shell: bash
+        env:
+          LDQ_MACOS_P12_BASE64: ${{ secrets.LDQ_MACOS_P12_BASE64 }}
+          LDQ_MACOS_P12_PASSWORD: ${{ secrets.LDQ_MACOS_P12_PASSWORD }}
+          LDQ_MACOS_CERT_SHA1: ${{ secrets.LDQ_MACOS_CERT_SHA1 }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
           set -euo pipefail
           OUT_DIR="$RUNNER_TEMP/macos-artifacts"
           mkdir -p "$OUT_DIR"
           for ARCH in arm64 amd64; do
-            STAGE="$RUNNER_TEMP/stage-darwin-$ARCH"
-            APP_DIR="$STAGE/LDQ远程.app"
-            MACOS_DIR="$APP_DIR/Contents/MacOS"
-            RES_DIR="$APP_DIR/Contents/Resources"
-            mkdir -p "$MACOS_DIR" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj"
-            cp "$RUNNER_TEMP/ldq-remote-darwin-$ARCH" "$MACOS_DIR/ldq-remote"
-            cp "$RUNNER_TEMP/ldq-remote-service-darwin-$ARCH" "$MACOS_DIR/ldq-remote-service"
-            cp "$RUNNER_TEMP/ldq-remote-streamer-darwin-$ARCH" "$MACOS_DIR/ldq-remote-streamer"
-            cp tools/ldq-remote/assets/appicon.icns "$RES_DIR/appicon.icns"
-            chmod +x "$MACOS_DIR/ldq-remote" "$MACOS_DIR/ldq-remote-service" "$MACOS_DIR/ldq-remote-streamer"
-            cat > "$RES_DIR/zh_CN.lproj/InfoPlist.strings" << 'EOF'
-CFBundleName = "LDQ远程";
-CFBundleDisplayName = "LDQ远程";
-EOF
-            cp "$RES_DIR/zh_CN.lproj/InfoPlist.strings" "$RES_DIR/en.lproj/InfoPlist.strings"
-            cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key>
-            <string>zh_CN</string>
-            <key>CFBundleDisplayName</key>
-            <string>LDQ远程</string>
-            <key>CFBundleExecutable</key>
-            <string>ldq-remote</string>
-            <key>CFBundleIconFile</key>
-            <string>appicon</string>
-            <key>CFBundleIdentifier</key>
-            <string>com.ldq.remote.desktop</string>
-            <key>CFBundleInfoDictionaryVersion</key>
-            <string>6.0</string>
-            <key>CFBundleName</key>
-            <string>LDQ远程</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>0.1.9-macos-preview</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>13.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>NSPrincipalClass</key>
-            <string>NSApplication</string>
-            <key>NSScreenCaptureUsageDescription</key>
-            <string>LDQ远程 需要屏幕录制权限以便远控端实时查看桌面画面并捕获系统音频。</string>
-          </dict>
-          </plist>
-          EOF
-            codesign --force --sign - -i com.ldq.remote.service "$MACOS_DIR/ldq-remote-service"
-            codesign --force --sign - -i com.ldq.remote.streamer "$MACOS_DIR/ldq-remote-streamer"
-            codesign --force --sign - "$APP_DIR"
-            tar -czf "$OUT_DIR/ldq-remote-darwin-$ARCH.tar.gz" -C "$STAGE" "LDQ远程.app"
+            BIN_STAGE="$RUNNER_TEMP/bin-$ARCH"
+            mkdir -p "$BIN_STAGE"
+            cp "$RUNNER_TEMP/ldq-remote-darwin-$ARCH" "$BIN_STAGE/ldq-remote"
+            cp "$RUNNER_TEMP/ldq-remote-service-darwin-$ARCH" "$BIN_STAGE/ldq-remote-service"
+            cp "$RUNNER_TEMP/ldq-remote-streamer-darwin-$ARCH" "$BIN_STAGE/ldq-remote-streamer"
+            bash tools/ci/package-macos-release.sh \
+              --arch "$ARCH" \
+              --version "0.1.9-macos-preview" \
+              --tag "preview" \
+              --out-dir "$OUT_DIR" \
+              --prebuilt-bin-dir "$BIN_STAGE" \
+              --formats tar
+            mv "$OUT_DIR/ldq-remote-preview-darwin-$ARCH.tar.gz" "$OUT_DIR/ldq-remote-darwin-$ARCH.tar.gz"
           done
 
       - name: Upload macOS test bundles
