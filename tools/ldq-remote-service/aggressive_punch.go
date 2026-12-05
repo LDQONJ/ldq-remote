@@ -152,7 +152,7 @@ func buildAggressiveScanPorts(plan *AggressivePunchPlan) []int {
 		return buildHotZonePlusShuffledPorts(plan, 480, aggressiveHardSymMaxSpan, 45, 360, 78, 65)
 
 	case "host_pool":
-		return buildHotZonePlusShuffledPorts(plan, 800, 1024, 82, 0, 88, 35)
+		return buildHotZonePlusShuffledPorts(plan, 800, 1024, 82, 0, 88, 80)
 	}
 	return nil
 }

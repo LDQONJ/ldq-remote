@@ -318,7 +318,7 @@ class FreeRdpEngine(
         val started = prestartedTunnel ?: tunnelManager.start(profile, identityDir, preferredTunnelRoute, preferredTunnelAddr).getOrElse { err ->
           if (connectGeneration.get() == gen) {
             if (hostUpdateRecovery.isActive() && !manualDisconnect) {
-              hostUpdateRecovery.notifyAttemptFailed(HostUpdateRecoveryCoordinator.DEFAULT_DETAIL)
+              hostUpdateRecovery.notifyAttemptFailed("")
             } else {
               _sessionState.value = RdpSessionState.Error(err.message?.takeIf { it.isNotBlank() } ?: "无法建立安全连接")
             }

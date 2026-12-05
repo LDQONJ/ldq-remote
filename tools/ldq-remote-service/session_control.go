@@ -32,6 +32,7 @@ type hostControlStatusWire struct {
 	V uint8                  `json:"v"`
 	G uint64                 `json:"g"`
 	H string                 `json:"hos,omitempty"`
+	U bool                   `json:"u,omitempty"`
 	S []RemoteControllerInfo `json:"s"`
 }
 
@@ -63,6 +64,12 @@ func SealHostControlStatus(room, hostFP, roomToken string, gen uint64, controlle
 // SealHostControlStatusWithMeta end-to-end encrypts host OS metadata and the active controller
 // list using the room token, padded to fixed 256-byte buckets so relays cannot infer state.
 func SealHostControlStatusWithMeta(room, hostFP, roomToken string, gen uint64, hostOS string, controllers []RemoteControllerInfo) string {
+	return SealHostControlStatusFull(room, hostFP, roomToken, gen, hostOS, false, controllers)
+}
+
+// SealHostControlStatusFull end-to-end encrypts host OS metadata, shutdown-updating status, and the
+// active controller list using the room token, padded to fixed 256-byte buckets.
+func SealHostControlStatusFull(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, controllers []RemoteControllerInfo) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
@@ -96,6 +103,7 @@ func SealHostControlStatusWithMeta(room, hostFP, roomToken string, gen uint64, h
 		V: 1,
 		G: gen,
 		H: normHostOS,
+		U: updating,
 		S: trimmed,
 	})
 	if err != nil {
@@ -103,7 +111,7 @@ func SealHostControlStatusWithMeta(room, hostFP, roomToken string, gen uint64, h
 	}
 	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = json.Marshal(hostControlStatusWire{V: 1, G: gen, H: normHostOS, S: trimmed})
+		rawJSON, err = json.Marshal(hostControlStatusWire{V: 1, G: gen, H: normHostOS, U: updating, S: trimmed})
 		if err != nil {
 			return ""
 		}
@@ -144,28 +152,35 @@ func OpenHostControlStatus(room, hostFP, roomToken, blob string) (gen uint64, co
 // OpenHostControlStatusWithMeta decrypts and authenticates an opaque CtrlStatusBlob from a host status
 // reply or LAN offer, returning hostOS and active controllers when valid.
 func OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, controllers []RemoteControllerInfo, ok bool) {
+	g, hos, _, ctrls, decOk := OpenHostControlStatusFull(room, hostFP, roomToken, blob)
+	return g, hos, ctrls, decOk
+}
+
+// OpenHostControlStatusFull decrypts and authenticates an opaque CtrlStatusBlob from a host status
+// reply or LAN offer, returning generation, hostOS, shutdown-updating state, and active controllers.
+func OpenHostControlStatusFull(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, controllers []RemoteControllerInfo, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	wire, err := base64.RawStdEncoding.DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", nil, false
+		return 0, "", false, nil, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -190,7 +205,7 @@ func OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob string) (gen ui
 			StartedAtMs: c.StartedAtMs,
 		})
 	}
-	return payload.G, NormalizeHostOS(payload.H), out, true
+	return payload.G, NormalizeHostOS(payload.H), payload.U, out, true
 }
 
 func minInt(a, b int) int {

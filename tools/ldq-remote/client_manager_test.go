@@ -1875,3 +1875,45 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 		t.Fatalf("expected live status HostOS=darwin, got %+v", snap.HostStatuses["prof-mac-1"])
 	}
 }
+
+func TestResolveDesktopRecoveryDialPolicy(t *testing.T) {
+	p2pProf := RemoteHostProfile{
+		TransportMode:   "P2P_FIRST",
+		AggressivePunch: true,
+	}
+	stale := resolveDesktopRecoveryDialPolicy(p2pProf, tunnel.HostProbeResult{
+		Online:         true,
+		HostLastSeenMs: 14000,
+	}, 12*time.Second, false)
+	if stale.HostConfirmedOnline || stale.MaxTotalTimeout != 3200*time.Millisecond || !stale.SkipUnreachableRelays {
+		t.Fatalf("expected stale pre-restart probe to stay fast, got %+v", stale)
+	}
+
+	preRestartFreshLooking := resolveDesktopRecoveryDialPolicy(p2pProf, tunnel.HostProbeResult{
+		Online:         true,
+		HostLastSeenMs: 3000,
+	}, 2500*time.Millisecond, false)
+	if preRestartFreshLooking.HostConfirmedOnline || preRestartFreshLooking.MaxTotalTimeout != 3200*time.Millisecond {
+		t.Fatalf("expected pre-restart registration <=3s ago at 2.5s elapsed to stay unconfirmed, got %+v", preRestartFreshLooking)
+	}
+
+	fresh := resolveDesktopRecoveryDialPolicy(p2pProf, tunnel.HostProbeResult{
+		Online:         true,
+		HostLastSeenMs: 600,
+	}, 5*time.Second, false)
+	if !fresh.HostConfirmedOnline || fresh.MaxTotalTimeout != 16000*time.Millisecond || fresh.SkipUnreachableRelays {
+		t.Fatalf("expected confirmed online aggressive P2P profile to get 16s headroom without skipping relays, got %+v", fresh)
+	}
+
+	relayProf := RemoteHostProfile{
+		TransportMode:   TransportRelayOnly,
+		AggressivePunch: true,
+	}
+	relayPol := resolveDesktopRecoveryDialPolicy(relayProf, tunnel.HostProbeResult{
+		Online:    true,
+		LatencyMs: 25,
+	}, 2*time.Second, false)
+	if !relayPol.HostConfirmedOnline || relayPol.MaxTotalTimeout != 5000*time.Millisecond || relayPol.SkipUnreachableRelays {
+		t.Fatalf("expected relay profile policy to get 5s budget without skipping relays, got %+v", relayPol)
+	}
+}

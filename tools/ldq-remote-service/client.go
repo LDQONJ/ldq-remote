@@ -2332,11 +2332,25 @@ havePeer:
 		}
 	}
 	if cfg.AggressivePunch && cfg.Mode == ModeP2P && !allowRelayDialNow && len(dialOrder) == 0 {
-		for _, c := range candidates {
-			if !isRelayRoute(c.cand.Kind) {
-				dialOrder = append(dialOrder, c)
+		var wanFallback *probedRoute
+		var nonRelayFallback *probedRoute
+		for i := range candidates {
+			c := candidates[i]
+			if isRelayRoute(c.cand.Kind) {
+				continue
+			}
+			if nonRelayFallback == nil {
+				nonRelayFallback = &c
+			}
+			if !isLanRoute(c.cand.Kind) && wanFallback == nil {
+				wanFallback = &c
 				break
 			}
+		}
+		if wanFallback != nil {
+			dialOrder = append(dialOrder, *wanFallback)
+		} else if nonRelayFallback != nil && !isLanRoute(nonRelayFallback.cand.Kind) {
+			dialOrder = append(dialOrder, *nonRelayFallback)
 		}
 	}
 

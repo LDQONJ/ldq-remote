@@ -2,6 +2,8 @@ package com.ldq.rdp.rdp
 
 import android.os.SystemClock
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStartResult
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,7 +25,10 @@ internal class HostUpdateRecoveryCoordinator(
   private val active = AtomicBoolean(false)
   private val attemptInFlight = AtomicBoolean(false)
   private val verifyingSinceMs = AtomicLong(0L)
+  private val onlineConfirmedSinceMs = AtomicLong(0L)
   private val lastAttemptEndMs = AtomicLong(0L)
+  private val confirmedOnlineAttempts = AtomicInteger(0)
+  private val prevHostLastSeenMs = AtomicLong(-1L)
   private val completedForGen = AtomicBoolean(false)
   private val stateLock = Any()
   private val emitLock = Any()
@@ -41,6 +46,9 @@ internal class HostUpdateRecoveryCoordinator(
       active.set(false)
       attemptInFlight.set(false)
       verifyingSinceMs.set(0L)
+      onlineConfirmedSinceMs.set(0L)
+      confirmedOnlineAttempts.set(0)
+      prevHostLastSeenMs.set(-1L)
       currentEmitState = null
     }
   }
@@ -56,6 +64,9 @@ internal class HostUpdateRecoveryCoordinator(
       active.set(false)
       attemptInFlight.set(false)
       verifyingSinceMs.set(0L)
+      onlineConfirmedSinceMs.set(0L)
+      confirmedOnlineAttempts.set(0)
+      prevHostLastSeenMs.set(-1L)
       currentEmitState = null
     }
   }
@@ -131,7 +142,10 @@ internal class HostUpdateRecoveryCoordinator(
       lastEmittedSec.set(-1)
       attemptInFlight.set(false)
       verifyingSinceMs.set(0L)
+      onlineConfirmedSinceMs.set(0L)
       lastAttemptEndMs.set(0L)
+      confirmedOnlineAttempts.set(0)
+      prevHostLastSeenMs.set(-1L)
       completedForGen.set(false)
     }
 
@@ -159,21 +173,45 @@ internal class HostUpdateRecoveryCoordinator(
           var handedOff = false
           try {
             if (waitGeneration.get() != gen || !active.get()) return@Thread
-            val online = tunnelManager.probeHosts(listOf(profile), identityDir, timeoutMs = 1200)
+            val probeStatus = tunnelManager.probeHosts(listOf(profile), identityDir, timeoutMs = 1200)
               .getOrNull()
               ?.get(profile.id)
-              ?.online == true
             if (waitGeneration.get() != gen || !active.get()) return@Thread
-            if (online) {
+            if (probeStatus?.online == true) {
+              val prevSeen = prevHostLastSeenMs.get()
+              val curSeen = probeStatus.hostLastSeenMs
+              if (curSeen > 0L) {
+                prevHostLastSeenMs.set(curSeen)
+              }
+              val refreshedHeartbeat = prevSeen > 0L && curSeen in 1L until prevSeen
+              val probeNow = clockMsFn()
+              val elapsedSinceStartMs = (probeNow - startedAtMs).coerceAtLeast(0L)
+              val policy = resolveRecoveryDialPolicy(
+                profile = profile,
+                probeStatus = probeStatus,
+                elapsedSinceStartMs = elapsedSinceStartMs,
+                refreshedHeartbeat = refreshedHeartbeat,
+              )
+              if (policy.hostConfirmedOnline) {
+                confirmedOnlineAttempts.incrementAndGet()
+                onlineConfirmedSinceMs.compareAndSet(0L, probeNow)
+                synchronized(stateLock) {
+                  if (waitGeneration.get() == gen && active.get() && !completedForGen.get()) {
+                    currentDetail = DEFAULT_ONLINE_CONNECTING_DETAIL
+                  }
+                }
+                emitStateForGen(gen)
+              }
+
               val dial = tunnelManager.start(
                 profile = profile,
                 identityDir = identityDir,
                 preferredRoute = "",
                 preferredAddr = "",
-                punchTimeoutMs = RECOVERY_PUNCH_TIMEOUT_MS,
-                dialTimeoutMs = RECOVERY_DIAL_TIMEOUT_MS,
-                maxTotalTimeoutMs = RECOVERY_MAX_TOTAL_MS,
-                skipUnreachableRelays = true,
+                punchTimeoutMs = policy.punchTimeoutMs,
+                dialTimeoutMs = policy.dialTimeoutMs,
+                maxTotalTimeoutMs = policy.maxTotalTimeoutMs,
+                skipUnreachableRelays = policy.skipUnreachableRelays,
               )
               val started = dial.getOrNull()
               if (started != null) {
@@ -198,6 +236,20 @@ internal class HostUpdateRecoveryCoordinator(
                 }
                 return@Thread
               }
+            } else {
+              onlineConfirmedSinceMs.set(0L)
+              confirmedOnlineAttempts.set(0)
+              prevHostLastSeenMs.set(-1L)
+              var detailChanged = false
+              synchronized(stateLock) {
+                if (waitGeneration.get() == gen && active.get() && !completedForGen.get() && currentDetail != DEFAULT_DETAIL) {
+                  currentDetail = DEFAULT_DETAIL
+                  detailChanged = true
+                }
+              }
+              if (detailChanged) {
+                emitStateForGen(gen)
+              }
             }
           } catch (_: Throwable) {
             // Keep recovery alive on transient probe/dial errors.
@@ -217,13 +269,25 @@ internal class HostUpdateRecoveryCoordinator(
           val nowMs = clockMsFn()
           val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(0L)
           val elapsedSec = (elapsedMs / 1000L).toInt()
-          if (elapsedSec >= MAX_WAIT_SECONDS) {
-            emitStateForGen(gen, "等待超时，请点击重试")
+          val onlineSince = onlineConfirmedSinceMs.get()
+          val onlineDialTimedOut = onlineSince > 0L &&
+            !attemptInFlight.get() &&
+            verifyingSinceMs.get() == 0L &&
+            confirmedOnlineAttempts.get() >= MIN_CONFIRMED_ONLINE_ATTEMPTS_BEFORE_TIMEOUT &&
+            (nowMs - onlineSince) >= ONLINE_RECONNECT_TIMEOUT_MS
+          if (elapsedSec >= MAX_WAIT_SECONDS || onlineDialTimedOut) {
+            val timeoutDetail = if (onlineDialTimedOut) {
+              "服务已上线，但自动重连超时，请点击立即重试"
+            } else {
+              "等待超时，请点击重试"
+            }
+            emitStateForGen(gen, timeoutDetail)
             synchronized(stateLock) {
               if (waitGeneration.get() == gen) {
                 active.set(false)
                 attemptInFlight.set(false)
                 verifyingSinceMs.set(0L)
+                onlineConfirmedSinceMs.set(0L)
               }
             }
             return@Thread
@@ -246,6 +310,7 @@ internal class HostUpdateRecoveryCoordinator(
             active.set(false)
             attemptInFlight.set(false)
             verifyingSinceMs.set(0L)
+            onlineConfirmedSinceMs.set(0L)
           }
         }
       }
@@ -253,16 +318,78 @@ internal class HostUpdateRecoveryCoordinator(
     return true
   }
 
+  internal data class RecoveryDialPolicy(
+    val hostConfirmedOnline: Boolean,
+    val punchTimeoutMs: Int,
+    val dialTimeoutMs: Int,
+    val maxTotalTimeoutMs: Int,
+    val skipUnreachableRelays: Boolean,
+  )
+
   companion object {
     const val DEFAULT_DETAIL = "更新完成后将自动重连"
+    const val DEFAULT_ONLINE_CONNECTING_DETAIL = "服务已上线，正在重新连接"
     const val DEFAULT_STAGE2_DETAIL = "服务已上线，正在等待画面"
     const val INITIAL_SETTLE_MS = 2000L
     const val PROBE_INTERVAL_MS = 1200L
     const val TICK_MS = 1000L
-    const val RECOVERY_PUNCH_TIMEOUT_MS = 900
-    const val RECOVERY_DIAL_TIMEOUT_MS = 1200
-    const val RECOVERY_MAX_TOTAL_MS = 2800
+    const val RECOVERY_PUNCH_TIMEOUT_MS = 1600
+    const val RECOVERY_DIAL_TIMEOUT_MS = 2800
+    const val RECOVERY_MAX_TOTAL_MS = 16000
+    const val RECOVERY_NON_AGGRESSIVE_MAX_TOTAL_MS = 5000
+    const val RECOVERY_FAST_PUNCH_TIMEOUT_MS = 1100
+    const val RECOVERY_FAST_DIAL_TIMEOUT_MS = 1500
+    const val RECOVERY_FAST_MAX_TOTAL_MS = 3200
+    const val STALE_REGISTER_CLOCK_SKEW_MS = 1500L
+    const val SERVER_REGISTRATION_TTL_MS = 62_000L
+    const val ONLINE_RECONNECT_TIMEOUT_MS = 75_000L
+    const val MIN_CONFIRMED_ONLINE_ATTEMPTS_BEFORE_TIMEOUT = 3
     const val VERIFY_TIMEOUT_MS = 28000L
     const val MAX_WAIT_SECONDS = 300
+
+    /**
+     * Chooses post-update tunnel dial budgets so stale pre-restart server entries fail fast,
+     * while a freshly registered P2P host receives enough aggressive punch headroom (16s vs 2.8s)
+     * to traverse symmetric / multi-egress NATs such as library Wi-Fi.
+     */
+    internal fun resolveRecoveryDialPolicy(
+      profile: ConnectionProfile,
+      probeStatus: HostProbeStatus,
+      elapsedSinceStartMs: Long,
+      refreshedHeartbeat: Boolean,
+    ): RecoveryDialPolicy {
+      val hostRegisteredAfterUpdateStart =
+        elapsedSinceStartMs > STALE_REGISTER_CLOCK_SKEW_MS &&
+          probeStatus.hostLastSeenMs + STALE_REGISTER_CLOCK_SKEW_MS < elapsedSinceStartMs
+      val hostConfirmedOnline =
+        probeStatus.latencyMs > 0L ||
+          probeStatus.probeRoute == "lan" ||
+          probeStatus.probeRoute == "relay" ||
+          refreshedHeartbeat ||
+          hostRegisteredAfterUpdateStart ||
+          elapsedSinceStartMs >= SERVER_REGISTRATION_TTL_MS
+      if (!hostConfirmedOnline) {
+        return RecoveryDialPolicy(
+          hostConfirmedOnline = false,
+          punchTimeoutMs = RECOVERY_FAST_PUNCH_TIMEOUT_MS,
+          dialTimeoutMs = RECOVERY_FAST_DIAL_TIMEOUT_MS,
+          maxTotalTimeoutMs = RECOVERY_FAST_MAX_TOTAL_MS,
+          skipUnreachableRelays = true,
+        )
+      }
+      val needsAggressivePunchBudget =
+        profile.transportMode != TransportMode.RELAY_ONLY && profile.aggressivePunch
+      return RecoveryDialPolicy(
+        hostConfirmedOnline = true,
+        punchTimeoutMs = RECOVERY_PUNCH_TIMEOUT_MS,
+        dialTimeoutMs = RECOVERY_DIAL_TIMEOUT_MS,
+        maxTotalTimeoutMs = if (needsAggressivePunchBudget) {
+          RECOVERY_MAX_TOTAL_MS
+        } else {
+          RECOVERY_NON_AGGRESSIVE_MAX_TOTAL_MS
+        },
+        skipUnreachableRelays = false,
+      )
+    }
   }
 }

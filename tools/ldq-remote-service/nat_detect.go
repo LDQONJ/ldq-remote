@@ -528,7 +528,7 @@ collectLoop:
 				byTarget[tKey] = normalizeUDPAddr(resp.mapped)
 				if !deadlineShrunk && len(txToTarget) > 1 {
 					deadlineShrunk = true
-					timer.Reset(190 * time.Millisecond)
+					timer.Reset(420 * time.Millisecond)
 				}
 			}
 		}

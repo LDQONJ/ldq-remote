@@ -376,6 +376,9 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		rebindNewSlotFn:    newFamilyTransportSlot,
 		closeCh:            make(chan struct{}),
 	}
+	if seedGen := now.UnixMicro(); seedGen > 0 {
+		svc.ctrlStatusGen.Store(uint64(seedGen))
+	}
 	svc.srvMu.Lock()
 	svc.rebuildServerTargetsLocked()
 	svc.srvMu.Unlock()
@@ -1060,6 +1063,30 @@ func (h *HostService) isUpdating() bool {
 	return until > 0 && time.Now().UnixNano() < until
 }
 
+func (h *HostService) sendRegisterNow(includePair bool) {
+	if h == nil || !h.hasServerTargets() {
+		return
+	}
+	wp := h.cachedWallpaperSnapshotNonBlocking()
+	h.sendRegisterPerServer(ControlPacket{
+		Type:           MsgRegister,
+		Room:           h.cfg.Room,
+		Role:           "host",
+		CertFP:         h.identity.Fingerprint,
+		HostName:       h.hostName,
+		WallpaperHash:  wp.Hash,
+		HostOS:         CurrentHostOS(),
+		RelayMux:       true,
+		CtrlStatusBlob: h.sealedControlStatusBlob(),
+		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
+	})
+	if includePair {
+		if active, pairKey, _, _, _, remSec := h.pairing.ActiveCredentials(); active && pairKey != "" {
+			h.sendPairRegisterPacket(pairKey, remSec)
+		}
+	}
+}
+
 // BeginHostUpdate notifies all active remote sessions that the host is shutting down for
 // an in-place upgrade/reinstall so clients switch to an updating wait state instead of failing.
 func (h *HostService) BeginHostUpdate() {
@@ -1072,6 +1099,8 @@ func (h *HostService) BeginHostUpdate() {
 	if prev == 0 || nowNano >= prev {
 		log.Printf("[host] 🔄 收到安装/升级通知，正在通知活跃远控客户端进入更新等待状态...")
 	}
+	h.ctrlStatusGen.Add(1)
+	h.sendRegisterNow(false)
 
 	h.activeStreamMu.Lock()
 	notifyStream := h.activeStreamNotifyUpdating
@@ -1380,12 +1409,13 @@ func (h *HostService) sealedControlStatusBlob() string {
 	if h == nil || strings.TrimSpace(h.cfg.Token) == "" {
 		return ""
 	}
-	return SealHostControlStatusWithMeta(
+	return SealHostControlStatusFull(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
 		h.ctrlStatusGen.Load(),
 		CurrentHostOS(),
+		h.isUpdating(),
 		h.SnapshotControlStatus(),
 	)
 }
@@ -2810,25 +2840,7 @@ func (h *HostService) Run(ctx context.Context) error {
 	}
 
 	sendRegister := func() {
-		if !h.hasServerTargets() {
-			return
-		}
-		wp := h.cachedWallpaperSnapshotNonBlocking()
-		h.sendRegisterPerServer(ControlPacket{
-			Type:           MsgRegister,
-			Room:           h.cfg.Room,
-			Role:           "host",
-			CertFP:         h.identity.Fingerprint,
-			HostName:       h.hostName,
-			WallpaperHash:  wp.Hash,
-			HostOS:         CurrentHostOS(),
-			RelayMux:       true,
-			CtrlStatusBlob: h.sealedControlStatusBlob(),
-			LocalAddrs:     h.collectAdvertiseLocalAddrs(),
-		})
-		if active, pairKey, _, _, _, remSec := h.pairing.ActiveCredentials(); active && pairKey != "" {
-			h.sendPairRegisterPacket(pairKey, remSec)
-		}
+		h.sendRegisterNow(true)
 	}
 
 	sendRegister()
@@ -3443,8 +3455,8 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 	hasDynamicExtra := false
 	freshSecondaryTargets := make(map[string]*net.UDPAddr)
 	if dsCur != nil && dsCur.hasV4() && len(stunSpecs) > 0 && !hasLoopbackUDPAddr(sameSockObs) {
-		muxCtx, muxCancel := context.WithTimeout(ctx, 950*time.Millisecond)
-		muxObs, obsByIP, firstTargetByIP := probeSTUNTargetsViaMux(muxCtx, dsCur, h.cfg.BindIP, stunSpecs, nil, 520*time.Millisecond)
+		muxCtx, muxCancel := context.WithTimeout(ctx, 1250*time.Millisecond)
+		muxObs, obsByIP, firstTargetByIP := probeSTUNTargetsViaMux(muxCtx, dsCur, h.cfg.BindIP, stunSpecs, nil, 680*time.Millisecond)
 		if len(obsByIP) > 0 {
 			extraEgress = analyzePerEgressNAT(muxCtx, h.cfg.BindIP, obsByIP, firstTargetByIP, res.PublicIP)
 		}
@@ -3591,7 +3603,7 @@ func (h *HostService) maybeRefreshHostNATAsync(force bool) {
 	}
 	go func() {
 		defer h.hostNatRefreshing.Store(false)
-		natCtx, cancel := context.WithTimeout(baseCtx, 1800*time.Millisecond)
+		natCtx, cancel := context.WithTimeout(baseCtx, 2400*time.Millisecond)
 		defer cancel()
 		_ = h.detectHostNAT(natCtx)
 	}()
@@ -4290,7 +4302,7 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 		h.hostNatMu.Unlock()
 
 		if len(secCopy) > 0 {
-			preCtx, preCancel := context.WithTimeout(slotCtx, 240*time.Millisecond)
+			preCtx, preCancel := context.WithTimeout(slotCtx, 450*time.Millisecond)
 			var preMu sync.Mutex
 			freshByIP := make(map[string]*net.UDPAddr)
 			var preWg sync.WaitGroup

@@ -673,6 +673,24 @@ func probeTunnelTargets(
 				stateMu.Unlock()
 				return
 			}
+			var (
+				lanCtrlGen   uint64
+				lanCtrlOS    string
+				lanCtrls     []RemoteControllerInfo
+				lanCtrlDecOk bool
+			)
+			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
+				if gen, metaOS, updating, ctrls, decOk := OpenHostControlStatusFull(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk {
+					if updating {
+						stateMu.Unlock()
+						return
+					}
+					lanCtrlGen = gen
+					lanCtrlOS = metaOS
+					lanCtrls = ctrls
+					lanCtrlDecOk = true
+				}
+			}
 			qm.lanOfferSeen = true
 			if !qm.onlineSeen {
 				qm.onlineSeen = true
@@ -706,14 +724,12 @@ func probeTunnelTargets(
 			if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
 				qm.hostOS = hos
 			}
-			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
-				if gen, metaOS, ctrls, decOk := OpenHostControlStatusWithMeta(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
-					qm.ctrlStatusSeen = true
-					qm.ctrlStatusGen = gen
-					qm.activeControllers = ctrls
-					if hos := NormalizeHostOS(metaOS); hos != "" {
-						qm.hostOS = hos
-					}
+			if lanCtrlDecOk && (!qm.ctrlStatusSeen || lanCtrlGen >= qm.ctrlStatusGen) {
+				qm.ctrlStatusSeen = true
+				qm.ctrlStatusGen = lanCtrlGen
+				qm.activeControllers = lanCtrls
+				if hos := NormalizeHostOS(lanCtrlOS); hos != "" {
+					qm.hostOS = hos
 				}
 			}
 			qm.peerFP = offerFP
@@ -853,6 +869,29 @@ func probeTunnelTargets(
 			NormalizeFingerprint(pkt.PeerFP) != qm.expectedFP {
 			online = false
 		}
+		normPeer := NormalizeFingerprint(pkt.PeerFP)
+		targetHostFP := normPeer
+		if targetHostFP == "" {
+			targetHostFP = qm.expectedFP
+		}
+		var (
+			ctrlGen    uint64
+			ctrlMetaOS string
+			ctrlList   []RemoteControllerInfo
+			ctrlDecOk  bool
+		)
+		if online && pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
+			if gen, metaOS, updating, ctrls, decOk := OpenHostControlStatusFull(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk {
+				if updating {
+					online = false
+				} else {
+					ctrlGen = gen
+					ctrlMetaOS = metaOS
+					ctrlList = ctrls
+					ctrlDecOk = true
+				}
+			}
+		}
 		qm.repliedAddrs[udpRemote.String()] = true
 		if qm.relayDisabledSrvs == nil {
 			qm.relayDisabledSrvs = make(map[string]bool)
@@ -912,23 +951,16 @@ func probeTunnelTargets(
 		if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
 			qm.hostOS = hos
 		}
-		normPeer := NormalizeFingerprint(pkt.PeerFP)
 		if normPeer != "" {
 			qm.peerFP = normPeer
 		}
-		targetHostFP := normPeer
-		if targetHostFP == "" {
-			targetHostFP = qm.expectedFP
-		}
-		if pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
-			if gen, metaOS, ctrls, decOk := OpenHostControlStatusWithMeta(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk && (!qm.ctrlStatusSeen || gen >= qm.ctrlStatusGen) {
-				qm.ctrlStatusSeen = true
-				qm.ctrlStatusGen = gen
-				qm.activeControllers = ctrls
-				if qm.hostOS == "" {
-					if hos := NormalizeHostOS(metaOS); hos != "" {
-						qm.hostOS = hos
-					}
+		if ctrlDecOk && (!qm.ctrlStatusSeen || ctrlGen >= qm.ctrlStatusGen) {
+			qm.ctrlStatusSeen = true
+			qm.ctrlStatusGen = ctrlGen
+			qm.activeControllers = ctrlList
+			if qm.hostOS == "" {
+				if hos := NormalizeHostOS(ctrlMetaOS); hos != "" {
+					qm.hostOS = hos
 				}
 			}
 		}

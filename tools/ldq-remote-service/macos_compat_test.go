@@ -258,6 +258,32 @@ func TestHostOSPropagationAcrossProbePairAndPrivacy(t *testing.T) {
 	if len(relayProbes) != 1 || !relayProbes[0].Online || relayProbes[0].HostOS != CurrentHostOS() {
 		t.Fatalf("expected CtrlStatusBlob probe to recover HostOS=%q even with legacy relay, got %+v", CurrentHostOS(), relayProbes)
 	}
+
+	// Verify BeginHostUpdate marks relay registration as shutting-down/updating so probes do not report false Online=true.
+	hostSvc.BeginHostUpdate()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		updatingProbes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+			{
+				ProfileID:        "probe-updating",
+				TransportMode:    "AUTO",
+				ServerAddr:       srv.Addr().String(),
+				Room:             "live-hos-room",
+				Token:            "hos-srv-secret",
+				PeerFingerprint:  pairRes.HostFingerprint,
+				IdentityDir:      clientDir,
+				BindIP:           "127.0.0.1",
+				LanDiscoveryPort: -1,
+			},
+		})
+		if len(updatingProbes) == 1 && !updatingProbes[0].Online {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected updating host probe to report Online=false, got %+v", updatingProbes)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func TestLaunchdPlistRoundTripWithSpecialChars(t *testing.T) {

@@ -80,6 +80,18 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 	if out1[0].DeviceName != "MacBook-Pro" || out1[0].Protocol != "stream" || out1[0].SessionID != "s1-abcd" || out1[0].HostOS != "darwin" {
 		t.Fatalf("decoded controller mismatch: %+v", out1[0])
 	}
+
+	blobUpd := SealHostControlStatusFull(room, hostFP, roomToken, 3, "darwin", true, nil)
+	if blobUpd == "" {
+		t.Fatalf("expected non-empty sealed updating status blob")
+	}
+	if len(blobUpd) != len(blob0) {
+		t.Fatalf("expected equal ciphertext length when updating=true, got %d vs %d", len(blobUpd), len(blob0))
+	}
+	genU, metaOSU, updatingU, outU, okU := OpenHostControlStatusFull(room, hostFP, roomToken, blobUpd)
+	if !okU || genU != 3 || metaOSU != "darwin" || !updatingU || len(outU) != 0 {
+		t.Fatalf("unexpected open result for updating=true: ok=%v gen=%d os=%q updating=%v out=%+v", okU, genU, metaOSU, updatingU, outU)
+	}
 }
 
 func TestRelayMuxMultiClientConcurrent(t *testing.T) {

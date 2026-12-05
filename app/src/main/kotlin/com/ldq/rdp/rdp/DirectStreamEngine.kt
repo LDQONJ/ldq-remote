@@ -399,7 +399,7 @@ class DirectStreamEngine(
               handleConnectionLossOrRecovery(
                 gen = gen,
                 tunnelUpdating = false,
-                recoveryDetail = HostUpdateRecoveryCoordinator.DEFAULT_DETAIL,
+                recoveryDetail = "",
                 errorMessage = err.message ?: "无法连接被控端",
               )
             }
@@ -1227,7 +1227,7 @@ class DirectStreamEngine(
     ioGeneration.incrementAndGet()
     cleanupConnection()
     if (hostUpdateRecovery.isActive()) {
-      hostUpdateRecovery.notifyAttemptFailed(HostUpdateRecoveryCoordinator.DEFAULT_DETAIL)
+      hostUpdateRecovery.notifyAttemptFailed("")
       return
     }
     val identityDir = File(appContext.filesDir, "ldq-tunnel").apply { mkdirs() }.absolutePath

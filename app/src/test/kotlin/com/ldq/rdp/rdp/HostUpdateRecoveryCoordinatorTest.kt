@@ -243,4 +243,315 @@ class HostUpdateRecoveryCoordinatorTest {
     }
     assertFalse(coord.isActive())
   }
+
+  @Test
+  fun aggressiveP2PHostRecoveryEmitsOnlineDetailAndUsesFullPunchBudget() {
+    val fakeNowMs = AtomicLong(40_000L)
+    val startCalls = AtomicInteger(0)
+    val capturedConfigs = CopyOnWriteArrayList<String>()
+    val sawOnlineNoticeBeforeDialSucceeded = java.util.concurrent.atomic.AtomicBoolean(false)
+    val states = CopyOnWriteArrayList<RdpSessionState.HostUpdating>()
+    val recoveredLatch = CountDownLatch(1)
+
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true}"""
+      override fun probeHostsJson(requestJson: String): String =
+        """{"ok":true,"results":[{"profileId":"mac-1","online":true,"hostLastSeenMs":300,"latencyMs":0,"probeRoute":"p2p"}]}"""
+
+      override fun startJson(configJson: String): String {
+        capturedConfigs.add(configJson)
+        if (states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL }) {
+          sawOnlineNoticeBeforeDialSucceeded.set(true)
+        }
+        val n = startCalls.incrementAndGet()
+        return if (n == 1) {
+          """{"ok":false,"error":"round 1 missed"}"""
+        } else {
+          """{"ok":true,"handle":301,"localPort":42110,"localStreamPort":42111,"mode":"p2p","modeLabel":"P2P直连"}"""
+        }
+      }
+
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun stop(handle: Long) = Unit
+    }
+
+    val coord = HostUpdateRecoveryCoordinator(
+      tunnelManager = TunnelClientManager(bridge),
+      sleepFn = { ms ->
+        Thread.sleep(5)
+        fakeNowMs.addAndGet(ms)
+      },
+      clockMsFn = { fakeNowMs.get() },
+    )
+
+    val profile = ConnectionProfile(
+      id = "mac-1",
+      name = "Mac-Studio.local",
+      host = "",
+      tunnelServer = "p2p-1.example.com:34880",
+      tunnelRoom = "mac-room",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      aggressivePunch = true,
+    )
+
+    assertTrue(
+      coord.startWait(
+        profile = profile,
+        identityDir = "/tmp/id",
+        preferredRoute = "",
+        preferredAddr = "",
+        emitState = { states.add(it) },
+        onRecovered = {
+          coord.complete()
+          recoveredLatch.countDown()
+        },
+      ),
+    )
+
+    assertTrue("expected P2P recovery to succeed", recoveredLatch.await(5, TimeUnit.SECONDS))
+    assertTrue("expected online notice before dial returned", sawOnlineNoticeBeforeDialSucceeded.get())
+    assertTrue(states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL })
+    assertTrue(states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_STAGE2_DETAIL })
+    val cfg = capturedConfigs.first()
+    assertTrue("expected aggressive punchTimeoutMs=1600 in $cfg", cfg.contains("\"punchTimeoutMs\":1600"))
+    assertTrue("expected aggressive dialTimeoutMs=2800 in $cfg", cfg.contains("\"dialTimeoutMs\":2800"))
+    assertTrue("expected aggressive maxTotalTimeoutMs=16000 in $cfg", cfg.contains("\"maxTotalTimeoutMs\":16000"))
+    assertFalse("expected skipUnreachableRelays omitted when host confirmed online: $cfg", cfg.contains("\"skipUnreachableRelays\":true"))
+  }
+
+  @Test
+  fun stalePreRestartOnlineEntryStaysFastUntilHeartbeatRefreshes() {
+    val fakeNowMs = AtomicLong(50_000L)
+    val probeCalls = AtomicInteger(0)
+    val capturedConfigs = CopyOnWriteArrayList<String>()
+    val sawOnlineBeforeSecondDial = java.util.concurrent.atomic.AtomicBoolean(false)
+    val states = CopyOnWriteArrayList<RdpSessionState.HostUpdating>()
+    val recoveredLatch = CountDownLatch(1)
+
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true}"""
+      override fun probeHostsJson(requestJson: String): String {
+        val n = probeCalls.incrementAndGet()
+        val lastSeen = if (n == 1) 15_000L else 600L
+        return """{"ok":true,"results":[{"profileId":"mac-2","online":true,"hostLastSeenMs":$lastSeen,"latencyMs":0,"probeRoute":"p2p"}]}"""
+      }
+
+      override fun startJson(configJson: String): String {
+        capturedConfigs.add(configJson)
+        if (capturedConfigs.size == 1) {
+          assertFalse(
+            "expected stale first probe not to emit online connecting detail yet",
+            states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL },
+          )
+          return """{"ok":false,"error":"stale host"}"""
+        }
+        sawOnlineBeforeSecondDial.set(
+          states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL },
+        )
+        return """{"ok":true,"handle":401,"localPort":42120,"localStreamPort":42121,"mode":"p2p","modeLabel":"P2P直连"}"""
+      }
+
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun stop(handle: Long) = Unit
+    }
+
+    val coord = HostUpdateRecoveryCoordinator(
+      tunnelManager = TunnelClientManager(bridge),
+      sleepFn = { ms ->
+        Thread.sleep(5)
+        fakeNowMs.addAndGet(ms)
+      },
+      clockMsFn = { fakeNowMs.get() },
+    )
+
+    val profile = ConnectionProfile(
+      id = "mac-2",
+      name = "Mac Mini",
+      host = "",
+      tunnelServer = "p2p-1.example.com:34880",
+      tunnelRoom = "mac-room-2",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      aggressivePunch = true,
+    )
+
+    assertTrue(
+      coord.startWait(
+        profile = profile,
+        identityDir = "/tmp/id",
+        preferredRoute = "",
+        preferredAddr = "",
+        emitState = { states.add(it) },
+        onRecovered = {
+          coord.complete()
+          recoveredLatch.countDown()
+        },
+      ),
+    )
+
+    assertTrue(recoveredLatch.await(5, TimeUnit.SECONDS))
+    assertEquals(2, capturedConfigs.size)
+    assertTrue("expected fast cutoff on stale probe: ${capturedConfigs[0]}", capturedConfigs[0].contains("\"maxTotalTimeoutMs\":3200"))
+    assertTrue("expected skipUnreachableRelays on stale probe: ${capturedConfigs[0]}", capturedConfigs[0].contains("\"skipUnreachableRelays\":true"))
+    assertTrue("expected online detail once heartbeat refreshed", sawOnlineBeforeSecondDial.get())
+    assertTrue("expected full aggressive budget after heartbeat refreshed: ${capturedConfigs[1]}", capturedConfigs[1].contains("\"maxTotalTimeoutMs\":16000"))
+  }
+
+  @Test
+  fun timesOutCleanlyWhenHostIsConfirmedOnlineButDialKeepsFailing() {
+    val fakeNowMs = AtomicLong(60_000L)
+    val startCalls = AtomicInteger(0)
+    val states = CopyOnWriteArrayList<RdpSessionState.HostUpdating>()
+    val timedOutLatch = CountDownLatch(1)
+
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true}"""
+      override fun probeHostsJson(requestJson: String): String =
+        """{"ok":true,"results":[{"profileId":"mac-3","online":true,"hostLastSeenMs":300,"latencyMs":0,"probeRoute":"p2p"}]}"""
+
+      override fun startJson(configJson: String): String {
+        startCalls.incrementAndGet()
+        fakeNowMs.addAndGet(16_000L)
+        return """{"ok":false,"error":"context deadline exceeded"}"""
+      }
+
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun stop(handle: Long) = Unit
+    }
+
+    val coord = HostUpdateRecoveryCoordinator(
+      tunnelManager = TunnelClientManager(bridge),
+      sleepFn = { ms ->
+        Thread.sleep(2)
+        fakeNowMs.addAndGet(ms)
+      },
+      clockMsFn = { fakeNowMs.get() },
+    )
+
+    val profile = ConnectionProfile(
+      id = "mac-3",
+      name = "MacBook",
+      host = "",
+      tunnelServer = "p2p-1.example.com:34880",
+      tunnelRoom = "mac-room-3",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      aggressivePunch = true,
+    )
+
+    assertTrue(
+      coord.startWait(
+        profile = profile,
+        identityDir = "/tmp/id",
+        preferredRoute = "",
+        preferredAddr = "",
+        emitState = { st ->
+          states.add(st)
+          if (st.detail.contains("超时")) {
+            timedOutLatch.countDown()
+          }
+        },
+        onRecovered = { },
+      ),
+    )
+
+    assertTrue("expected online dial timeout instead of 300s loop", timedOutLatch.await(5, TimeUnit.SECONDS))
+    assertTrue("expected >= 3 full attempts before timing out, got ${startCalls.get()}", startCalls.get() >= 3)
+    assertTrue("expected timeout before MAX_WAIT_SECONDS=300", (states.lastOrNull()?.waitSeconds ?: 999) < HostUpdateRecoveryCoordinator.MAX_WAIT_SECONDS)
+    assertTrue(states.any { it.detail == "服务已上线，但自动重连超时，请点击立即重试" })
+    Thread.sleep(40)
+    assertFalse(coord.isActive())
+  }
+
+  @Test
+  fun preRestartFreshLookingHeartbeatWithin6sDoesNotPromoteOnlineAt10s() {
+    val startMs = 70_000L
+    val fakeNowMs = AtomicLong(startMs)
+    val probeCalls = AtomicInteger(0)
+    val capturedConfigs = CopyOnWriteArrayList<String>()
+    val sawOnlineBeforeReboot = java.util.concurrent.atomic.AtomicBoolean(false)
+    val states = CopyOnWriteArrayList<RdpSessionState.HostUpdating>()
+    val recoveredLatch = CountDownLatch(1)
+
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true}"""
+      override fun probeHostsJson(requestJson: String): String {
+        val n = probeCalls.incrementAndGet()
+        val elapsed = (fakeNowMs.get() - startMs).coerceAtLeast(0L)
+        // Attempts 1..4 mirror a pre-restart registration from 1s before disconnect aging past 10s,
+        // before the restarted host finally re-registers on attempt 5 with a fresh 300ms lastSeen.
+        val lastSeen = if (n <= 4) elapsed + 1000L else 300L
+        return """{"ok":true,"results":[{"profileId":"mac-4","online":true,"hostLastSeenMs":$lastSeen,"latencyMs":0,"probeRoute":"p2p"}]}"""
+      }
+
+      override fun startJson(configJson: String): String {
+        val n = capturedConfigs.size + 1
+        capturedConfigs.add(configJson)
+        if (n <= 4) {
+          if (states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL }) {
+            sawOnlineBeforeReboot.set(true)
+          }
+          fakeNowMs.addAndGet(3_200L)
+          return """{"ok":false,"error":"dead pre-restart host"}"""
+        }
+        return """{"ok":true,"handle":404,"localPort":42130,"localStreamPort":42131,"mode":"p2p","modeLabel":"P2P直连"}"""
+      }
+
+      override fun getStatusJson(handle: Long): String = "{}"
+      override fun stop(handle: Long) = Unit
+    }
+
+    val coord = HostUpdateRecoveryCoordinator(
+      tunnelManager = TunnelClientManager(bridge),
+      sleepFn = { ms ->
+        Thread.sleep(2)
+        fakeNowMs.addAndGet(ms)
+      },
+      clockMsFn = { fakeNowMs.get() },
+    )
+
+    val profile = ConnectionProfile(
+      id = "mac-4",
+      name = "Mac Mini M4",
+      host = "",
+      tunnelServer = "p2p-1.example.com:34880",
+      tunnelRoom = "mac-room-4",
+      tunnelToken = "tok",
+      transportMode = TransportMode.P2P_FIRST,
+      aggressivePunch = true,
+    )
+
+    assertTrue(
+      coord.startWait(
+        profile = profile,
+        identityDir = "/tmp/id",
+        preferredRoute = "",
+        preferredAddr = "",
+        emitState = { states.add(it) },
+        onRecovered = {
+          coord.complete()
+          recoveredLatch.countDown()
+        },
+      ),
+    )
+
+    assertTrue(recoveredLatch.await(5, TimeUnit.SECONDS))
+    assertEquals(5, capturedConfigs.size)
+    assertFalse("must not emit online detail for aging pre-restart registration", sawOnlineBeforeReboot.get())
+    for (i in 0 until 4) {
+      assertTrue("attempt ${i + 1} should stay fast-cutoff: ${capturedConfigs[i]}", capturedConfigs[i].contains("\"maxTotalTimeoutMs\":3200"))
+      assertTrue("attempt ${i + 1} should skip unreachable relays: ${capturedConfigs[i]}", capturedConfigs[i].contains("\"skipUnreachableRelays\":true"))
+    }
+    assertTrue("attempt 5 should emit online detail after reboot", states.any { it.detail == HostUpdateRecoveryCoordinator.DEFAULT_ONLINE_CONNECTING_DETAIL })
+    assertTrue("attempt 5 should get 16s aggressive headroom: ${capturedConfigs[4]}", capturedConfigs[4].contains("\"maxTotalTimeoutMs\":16000"))
+  }
 }

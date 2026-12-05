@@ -225,10 +225,14 @@ type activeClientSession struct {
 	lastSwitchAt    time.Time
 	lastNotice         string
 	lastError          string
-	hostUpdating       bool
-	hostUpdatingSince  time.Time
-	hostUpdatingSettle time.Time
-	lastUpdateProbeAt  time.Time
+	hostUpdating            bool
+	hostUpdatingConfirmed   bool
+	hostUpdatingSince       time.Time
+	hostUpdatingSettle      time.Time
+	hostUpdatingOnlineSince time.Time
+	hostUpdatingOnlineTries int
+	hostUpdatingPrevSeenMs  int64
+	lastUpdateProbeAt       time.Time
 	sessionEnded       bool
 	sessionEndedReason string
 	sessionEndedBy     string
@@ -2080,8 +2084,12 @@ func (a *App) enterHostUpdating(active *activeClientSession) {
 	now := time.Now()
 	if !active.hostUpdating {
 		active.hostUpdating = true
+		active.hostUpdatingConfirmed = false
 		active.hostUpdatingSince = now
 		active.hostUpdatingSettle = now.Add(2000 * time.Millisecond)
+		active.hostUpdatingOnlineSince = time.Time{}
+		active.hostUpdatingOnlineTries = 0
+		active.hostUpdatingPrevSeenMs = -1
 		active.lastUpdateProbeAt = time.Time{}
 	}
 	active.lastError = ""
@@ -2109,7 +2117,57 @@ func (a *App) enterHostUpdating(active *activeClientSession) {
 	}
 }
 
-func (a *App) probeSingleProfileForRecovery(profile RemoteHostProfile) bool {
+type desktopRecoveryDialPolicy struct {
+	HostConfirmedOnline   bool
+	PunchTimeout          time.Duration
+	DialTimeout           time.Duration
+	MaxTotalTimeout       time.Duration
+	SkipUnreachableRelays bool
+}
+
+const (
+	desktopStaleRegisterClockSkew = 1500 * time.Millisecond
+	desktopServerRegistrationTTL  = 62 * time.Second
+)
+
+func resolveDesktopRecoveryDialPolicy(
+	profile RemoteHostProfile,
+	res tunnel.HostProbeResult,
+	elapsedSinceStart time.Duration,
+	refreshedHeartbeat bool,
+) desktopRecoveryDialPolicy {
+	registeredAfterUpdateStart := elapsedSinceStart > desktopStaleRegisterClockSkew &&
+		time.Duration(res.HostLastSeenMs)*time.Millisecond+desktopStaleRegisterClockSkew < elapsedSinceStart
+	confirmedOnline := res.LatencyMs > 0 ||
+		res.ProbeRoute == "lan" ||
+		res.ProbeRoute == "relay" ||
+		refreshedHeartbeat ||
+		registeredAfterUpdateStart ||
+		elapsedSinceStart >= desktopServerRegistrationTTL
+	if !confirmedOnline {
+		return desktopRecoveryDialPolicy{
+			HostConfirmedOnline:   false,
+			PunchTimeout:          1100 * time.Millisecond,
+			DialTimeout:           1500 * time.Millisecond,
+			MaxTotalTimeout:       3200 * time.Millisecond,
+			SkipUnreachableRelays: true,
+		}
+	}
+	mode := strings.ToUpper(strings.TrimSpace(profile.TransportMode))
+	maxTotal := 5000 * time.Millisecond
+	if mode != TransportRelayOnly && profile.AggressivePunch {
+		maxTotal = 16000 * time.Millisecond
+	}
+	return desktopRecoveryDialPolicy{
+		HostConfirmedOnline:   true,
+		PunchTimeout:          1600 * time.Millisecond,
+		DialTimeout:           2800 * time.Millisecond,
+		MaxTotalTimeout:       maxTotal,
+		SkipUnreachableRelays: false,
+	}
+}
+
+func (a *App) probeSingleProfileForRecoveryResult(profile RemoteHostProfile) (tunnel.HostProbeResult, bool) {
 	stateDir := a.resolveClientStateDir()
 	target := tunnel.HostProbeTarget{
 		ProfileID:       profile.ID,
@@ -2131,7 +2189,15 @@ func (a *App) probeSingleProfileForRecovery(profile RemoteHostProfile) bool {
 	pCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	results := probeFn(pCtx, []tunnel.HostProbeTarget{target})
-	return len(results) > 0 && results[0].Online
+	if len(results) == 0 {
+		return tunnel.HostProbeResult{}, false
+	}
+	return results[0], results[0].Online
+}
+
+func (a *App) probeSingleProfileForRecovery(profile RemoteHostProfile) bool {
+	_, ok := a.probeSingleProfileForRecoveryResult(profile)
+	return ok
 }
 
 func (a *App) monitorClientSession(ctx context.Context, active *activeClientSession) {
@@ -2170,8 +2236,11 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		lastSwitch := active.lastSwitchAt
 		bridge := active.viewerBridge
 		updating := active.hostUpdating
+		updatingConfirmed := active.hostUpdatingConfirmed
 		updatingSince := active.hostUpdatingSince
 		settleUntil := active.hostUpdatingSettle
+		updatingOnlineSince := active.hostUpdatingOnlineSince
+		updatingOnlineTries := active.hostUpdatingOnlineTries
 		lastProbeAt := active.lastUpdateProbeAt
 		ended := active.sessionEnded
 		endedReason := active.sessionEndedReason
@@ -2235,9 +2304,20 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 				}
 			}
 			timedOut := !updatingSince.IsZero() && time.Since(updatingSince) >= 5*time.Minute
+			onlineTimedOut := updatingConfirmed &&
+				!updatingOnlineSince.IsZero() &&
+				updatingOnlineTries >= 3 &&
+				!active.recoveryInFlight.Load() &&
+				time.Since(updatingOnlineSince) >= 75*time.Second
 			msg := "更新完成后将自动重连"
-			if timedOut && !forceRetry {
+			if updatingConfirmed {
+				msg = "服务已上线，正在重新连接"
+			}
+			if (timedOut || onlineTimedOut) && !forceRetry {
 				msg = "等待超时，请点击重试"
+				if onlineTimedOut {
+					msg = "服务已上线，但自动重连超时，请点击立即重试"
+				}
 				a.clientMu.Lock()
 				if a.activeClient == active && !active.closed {
 					active.lastError = msg
@@ -2267,29 +2347,100 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 					active.lastUpdateProbeAt = now
 					if forceRetry {
 						active.hostUpdatingSince = now
+						if !active.hostUpdatingOnlineSince.IsZero() {
+							active.hostUpdatingOnlineSince = now
+						}
+						active.hostUpdatingOnlineTries = 0
 					}
 				}
 				a.clientMu.Unlock()
 
 				go func(p RemoteHostProfile, bypassProbe bool) {
 					defer active.recoveryInFlight.Store(false)
-					if bypassProbe || a.probeSingleProfileForRecovery(p) {
-						_ = a.rebuildActiveTunnelWithOptions(
-							active,
-							"",
-							"",
-							"被控端更新完成，已自动恢复远控连接",
-							900*time.Millisecond,
-							1200*time.Millisecond,
-							2800*time.Millisecond,
-							true,
-						)
+					var probeRes tunnel.HostProbeResult
+					online := bypassProbe
+					if !bypassProbe {
+						probeRes, online = a.probeSingleProfileForRecoveryResult(p)
+					}
+					if !online {
 						a.clientMu.Lock()
 						if a.activeClient == active && !active.closed {
-							active.lastUpdateProbeAt = time.Now()
+							active.hostUpdatingConfirmed = false
+							active.hostUpdatingOnlineSince = time.Time{}
+							active.hostUpdatingOnlineTries = 0
+							active.hostUpdatingPrevSeenMs = -1
+							active.lastNotice = "更新完成后将自动重连"
+						}
+						curBridge := active.viewerBridge
+						waitS := 0
+						if !active.hostUpdatingSince.IsZero() {
+							waitS = int(time.Since(active.hostUpdatingSince).Seconds())
 						}
 						a.clientMu.Unlock()
+						if curBridge != nil {
+							curBridge.SendHostUpdating(waitS, "更新完成后将自动重连")
+						}
+						return
 					}
+
+					a.clientMu.Lock()
+					prevSeen := active.hostUpdatingPrevSeenMs
+					curSeen := probeRes.HostLastSeenMs
+					if curSeen > 0 {
+						active.hostUpdatingPrevSeenMs = curSeen
+					}
+					refreshed := prevSeen > 0 && curSeen > 0 && curSeen < prevSeen
+					elapsedSinceStart := time.Duration(0)
+					if !active.hostUpdatingSince.IsZero() {
+						elapsedSinceStart = time.Since(active.hostUpdatingSince)
+						if elapsedSinceStart < 0 {
+							elapsedSinceStart = 0
+						}
+					}
+					a.clientMu.Unlock()
+
+					policy := resolveDesktopRecoveryDialPolicy(p, probeRes, elapsedSinceStart, refreshed)
+					if bypassProbe {
+						policy = resolveDesktopRecoveryDialPolicy(p, tunnel.HostProbeResult{Online: true}, 0, true)
+					}
+
+					var curBridge *viewerSessionBridge
+					waitS := 0
+					a.clientMu.Lock()
+					if a.activeClient == active && !active.closed {
+						if policy.HostConfirmedOnline {
+							active.hostUpdatingConfirmed = true
+							active.hostUpdatingOnlineTries++
+							if active.hostUpdatingOnlineSince.IsZero() {
+								active.hostUpdatingOnlineSince = time.Now()
+							}
+							active.lastNotice = "服务已上线，正在重新连接"
+							curBridge = active.viewerBridge
+							if !active.hostUpdatingSince.IsZero() {
+								waitS = int(time.Since(active.hostUpdatingSince).Seconds())
+							}
+						}
+					}
+					a.clientMu.Unlock()
+					if curBridge != nil {
+						curBridge.SendHostUpdating(waitS, "服务已上线，正在重新连接")
+					}
+
+					_ = a.rebuildActiveTunnelWithOptions(
+						active,
+						"",
+						"",
+						"被控端更新完成，已自动恢复远控连接",
+						policy.PunchTimeout,
+						policy.DialTimeout,
+						policy.MaxTotalTimeout,
+						policy.SkipUnreachableRelays,
+					)
+					a.clientMu.Lock()
+					if a.activeClient == active && !active.closed {
+						active.lastUpdateProbeAt = time.Now()
+					}
+					a.clientMu.Unlock()
 				}(profile, forceRetry)
 			}
 			continue
