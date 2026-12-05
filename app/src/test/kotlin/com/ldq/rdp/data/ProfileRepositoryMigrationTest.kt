@@ -199,10 +199,23 @@ class ProfileRepositoryMigrationTest {
           latencyMs = 15L,
           probeRoute = "p2p",
           hostOs = "darwin",
+          activeControllers = listOf(
+            RemoteControllerInfo(
+              sessionId = "s-mac-ctrl",
+              clientFp = "0011223344556677",
+              deviceName = "MacBook-Air",
+              deviceType = "pc",
+              hostOs = "darwin",
+              protocol = "stream",
+              startedAtMs = 1_700_000_000_000L,
+            ),
+          ),
         ),
       ),
+      localFingerprint = fp,
     )
-    val restored = ProfileRepository.decodeCachedHostStatusesJson(cachedJson)
+    val restored = ProfileRepository.decodeCachedHostStatusesJson(cachedJson, localFingerprint = fp)
     assertEquals("darwin", restored["mac-1"]?.hostOs)
+    assertEquals("darwin", restored["mac-1"]?.activeControllers?.firstOrNull()?.hostOs)
   }
 }

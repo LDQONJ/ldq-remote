@@ -1901,28 +1901,50 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       int btnH = scalePx(32, dpi);
       int btnGap = scalePx(6, dpi);
       int innerW = contentW - cardPadX * 2;
+      const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
       if (isStream) {
-        // Weighted single row matching Android HOME action card: Win 键 / Ctrl+Alt+Del / 同步剪贴板
-        int w0 = static_cast<int>(std::lround((innerW - btnGap * 2) * (0.90 / 3.20)));
-        int w1 = static_cast<int>(std::lround((innerW - btnGap * 2) * (1.25 / 3.20)));
-        int w2 = (innerW - btnGap * 2) - w0 - w1;
-        const int widths[3] = {w0, w1, w2};
-        const struct { const wchar_t* label; HitItem::Action action; } chips[3] = {
-            {L"Win 键", HitItem::Action::SEND_WIN},
-            {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
-            {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
-        };
-        int bx = pad + cardPadX;
-        for (int i = 0; i < 3; ++i) {
-          HitItem btn{};
-          btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
-          btn.action = chips[i].action;
-          btn.style = HitItem::Style::ACTION_CHIP;
-          btn.label = chips[i].label;
-          panelHits_.push_back(btn);
-          bx += widths[i] + btnGap;
+        if (isMacHost) {
+          int w0 = (innerW - btnGap) / 2;
+          int w1 = (innerW - btnGap) - w0;
+          const int widths[2] = {w0, w1};
+          const struct { const wchar_t* label; HitItem::Action action; } chips[2] = {
+              {L"Cmd 键", HitItem::Action::SEND_WIN},
+              {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
+          };
+          int bx = pad + cardPadX;
+          for (int i = 0; i < 2; ++i) {
+            HitItem btn{};
+            btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
+            btn.action = chips[i].action;
+            btn.style = HitItem::Style::ACTION_CHIP;
+            btn.label = chips[i].label;
+            panelHits_.push_back(btn);
+            bx += widths[i] + btnGap;
+          }
+          innerY += btnH + scalePx(10, dpi);
+        } else {
+          // Weighted single row matching Android HOME action card: Win 键 / Ctrl+Alt+Del / 同步剪贴板
+          int w0 = static_cast<int>(std::lround((innerW - btnGap * 2) * (0.90 / 3.20)));
+          int w1 = static_cast<int>(std::lround((innerW - btnGap * 2) * (1.25 / 3.20)));
+          int w2 = (innerW - btnGap * 2) - w0 - w1;
+          const int widths[3] = {w0, w1, w2};
+          const struct { const wchar_t* label; HitItem::Action action; } chips[3] = {
+              {L"Win 键", HitItem::Action::SEND_WIN},
+              {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
+              {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
+          };
+          int bx = pad + cardPadX;
+          for (int i = 0; i < 3; ++i) {
+            HitItem btn{};
+            btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
+            btn.action = chips[i].action;
+            btn.style = HitItem::Style::ACTION_CHIP;
+            btn.label = chips[i].label;
+            panelHits_.push_back(btn);
+            bx += widths[i] + btnGap;
+          }
+          innerY += btnH + scalePx(10, dpi);
         }
-        innerY += btnH + scalePx(10, dpi);
       } else {
         int btnW = (innerW - btnGap) / 2;
         const struct { const wchar_t* label; HitItem::Action action; } chips[2] = {
@@ -2146,16 +2168,21 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       ++rowIdx;
     };
 
+    const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
     if (isStream) {
+      const wchar_t* privSub = cfg_.useVirtualDisplay
+          ? (isMacHost ? L"连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
+                       : L"连接时熄灭电脑物理显示器，断开自动恢复")
+          : L"需先开启「虚拟屏模式」后可用";
       addSwitchRow(
           L"隐私屏模式",
-          cfg_.useVirtualDisplay ? L"连接时熄灭电脑物理显示器，断开自动恢复" : L"需先开启「虚拟屏模式」后可用",
+          privSub,
           HitItem::Action::TOGGLE_STREAM_PRIVACY,
           cfg_.useVirtualDisplay && cfg_.privacyScreen,
           cfg_.useVirtualDisplay);
       addSwitchRow(
           L"断开连接后自动锁屏",
-          L"退出远控后恢复屏幕并锁定 Windows",
+          isMacHost ? L"退出远控后恢复屏幕并锁定 Mac" : L"退出远控后恢复屏幕并锁定 Windows",
           HitItem::Action::TOGGLE_STREAM_LOCK,
           cfg_.lockOnDisconnect);
       innerY += scalePx(6, dpi);
@@ -2520,13 +2547,15 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     int innerY = cy + scalePx(6, dpi);
     int rowH = scalePx(50, dpi);
 
+    const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
     const wchar_t* intSub = cfg_.interceptSystemKeys
         ? (isTempSuspended_
                ? L"已按 Ctrl+Alt 暂停 · 点击画面或再按 Ctrl+Alt 恢复"
                : (isInterceptActive_
                       ? L"生效中 · 获焦拦截全部非锁定快捷键，Ctrl+Alt 暂停"
                       : L"获焦自动拦截全部快捷键，失焦自动放行"))
-        : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机";
+        : (isMacHost ? L"仅发送普通按键，Cmd / 全局快捷键留在本机"
+                     : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机");
 
     HitItem sw{};
     sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};

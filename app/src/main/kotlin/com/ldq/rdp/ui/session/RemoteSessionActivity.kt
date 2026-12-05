@@ -727,6 +727,7 @@ class RemoteSessionActivity : ComponentActivity() {
                   RemoteSessionCoordinator.isViewOnly.value
                 }
                 sv.setViewOnlyMode(curViewOnly)
+                sv.setMacOsHost(currentProfile.isMacOsHost)
                 if (curExtendState.enabled) {
                   sv.setTabletMultiTouchMode(curExtendState.touchTab == 0 && curExtendState.tabletMultiTouch && !curExtendState.virtualMouse)
                 }
@@ -1732,8 +1733,10 @@ private fun RemoteSessionScreen(
       networkInlineNotice = null
     }
   }
-  var pendingProtocol by remember(profile.sessionProtocol) {
-    mutableStateOf(profile.sessionProtocol)
+  var pendingProtocol by remember(profile.sessionProtocol, profile.isMacOsHost) {
+    mutableStateOf(
+      if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol,
+    )
   }
   var pendingUsername by remember(profile.username) {
     mutableStateOf(profile.username)
@@ -2202,6 +2205,7 @@ private fun RemoteSessionScreen(
             update = { view ->
               view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled)
               view.setViewOnlyMode(viewOnly)
+              view.setMacOsHost(profile.isMacOsHost)
               if (extendState.enabled) {
                 view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
                 view.updateTouchConfig(
@@ -2807,9 +2811,14 @@ private fun RemoteSessionScreen(
                           .padding(horizontal = 10.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                       ) {
-                        PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
-                        PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
-                        PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                        if (profile.isMacOsHost) {
+                          PanelActionChip(label = "Cmd 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
+                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
+                        } else {
+                          PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
+                          PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
+                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                        }
                       }
                     }
 
@@ -3107,9 +3116,18 @@ private fun RemoteSessionScreen(
                       MinimalSwitchRow(
                         title = "全键盘按键拦截",
                         subtitle = when {
-                          !profile.interceptSystemKeys -> "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
-                          !a11yEnabled -> "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
+                          !profile.interceptSystemKeys -> if (profile.isMacOsHost) {
+                            "仅发送普通按键，Cmd / 系统快捷键交由本机系统处理"
+                          } else {
+                            "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
+                          }
+                          !a11yEnabled -> if (profile.isMacOsHost) {
+                            "已开启，需启用无障碍服务以接管 Cmd / 系统快捷键"
+                          } else {
+                            "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
+                          }
                           a11yBypassed || multiControlEnabled -> "已开启，待无障碍服务恢复接管"
+                          profile.isMacOsHost -> "远控焦点下接管 Cmd / Option+Tab 组合键"
                           else -> "远控焦点下接管 Win / Alt+Tab 组合键"
                         },
                         checked = profile.interceptSystemKeys,
@@ -3166,11 +3184,19 @@ private fun RemoteSessionScreen(
                         Text(
                           text = when {
                             !a11yEnabled -> if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
-                              "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Win / Alt+Tab。"
+                              if (profile.isMacOsHost) {
+                                "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Cmd / 系统快捷键。"
+                              } else {
+                                "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Win / Alt+Tab。"
+                              }
                             } else {
-                              "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                              if (profile.isMacOsHost) {
+                                "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Cmd / 系统快捷键。"
+                              } else {
+                                "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                              }
                             }
-                            multiControlEnabled -> "检测到三星“多重控制”已开启，其输入过滤会抢占 Alt+Tab/Win 拦截。关闭“多重控制”后请重开全部无障碍服务或重启。"
+                            multiControlEnabled -> "检测到三星“多重控制”已开启，其输入过滤会抢占全局快捷键拦截。关闭“多重控制”后请重开全部无障碍服务或重启。"
                             else -> "检测到物理按键未经过无障碍服务，请在系统无障碍设置中将全部无障碍服务关闭再重开或重启恢复。"
                           },
                           style = MaterialTheme.typography.labelSmall,
@@ -3297,47 +3323,55 @@ private fun RemoteSessionScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                           ) {
                             HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                            SegmentedControl(
-                              options = SessionProtocol.entries.map { it.shortLabel },
-                              selectedIndex = SessionProtocol.entries.indexOf(pendingProtocol).coerceAtLeast(0),
-                              onSelect = { idx ->
-                                val nextProto = SessionProtocol.entries[idx]
-                                pendingProtocol = nextProto
-                                if (nextProto == SessionProtocol.DIRECT_STREAM && pendingTransportMode == TransportMode.DIRECT_TCP) {
-                                  pendingTransportMode = TransportMode.P2P_FIRST
-                                }
-                              },
-                              modifier = Modifier.fillMaxWidth(),
-                            )
-                            if (pendingProtocol == SessionProtocol.RDP) {
-                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                MinimalCompactTextField(
-                                  value = pendingUsername,
-                                  onValueChange = { pendingUsername = it },
-                                  label = "Windows 用户名",
-                                  modifier = Modifier.weight(1.15f),
-                                )
-                                MinimalCompactTextField(
-                                  value = pendingDomain,
-                                  onValueChange = { pendingDomain = it },
-                                  label = "域（可选）",
-                                  modifier = Modifier.weight(0.85f),
-                                )
-                              }
-                              MinimalCompactTextField(
-                                value = pendingPassword,
-                                onValueChange = { pendingPassword = it },
-                                label = "Windows RDP 登录密码",
-                                visualTransformation = PasswordVisualTransformation(),
+                            if (!profile.isMacOsHost) {
+                              SegmentedControl(
+                                options = SessionProtocol.entries.map { it.shortLabel },
+                                selectedIndex = SessionProtocol.entries.indexOf(pendingProtocol).coerceAtLeast(0),
+                                onSelect = { idx ->
+                                  val nextProto = SessionProtocol.entries[idx]
+                                  pendingProtocol = nextProto
+                                  if (nextProto == SessionProtocol.DIRECT_STREAM && pendingTransportMode == TransportMode.DIRECT_TCP) {
+                                    pendingTransportMode = TransportMode.P2P_FIRST
+                                  }
+                                },
                                 modifier = Modifier.fillMaxWidth(),
                               )
-                              if (pendingUsername.isBlank() || pendingPassword.isBlank()) {
-                                Text(
-                                  text = "切换为 RDP 模式前请先填写用户名和登录密码",
-                                  style = MaterialTheme.typography.bodySmall,
-                                  color = StatusWarning,
+                              if (pendingProtocol == SessionProtocol.RDP) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  MinimalCompactTextField(
+                                    value = pendingUsername,
+                                    onValueChange = { pendingUsername = it },
+                                    label = "Windows 用户名",
+                                    modifier = Modifier.weight(1.15f),
+                                  )
+                                  MinimalCompactTextField(
+                                    value = pendingDomain,
+                                    onValueChange = { pendingDomain = it },
+                                    label = "域（可选）",
+                                    modifier = Modifier.weight(0.85f),
+                                  )
+                                }
+                                MinimalCompactTextField(
+                                  value = pendingPassword,
+                                  onValueChange = { pendingPassword = it },
+                                  label = "Windows RDP 登录密码",
+                                  visualTransformation = PasswordVisualTransformation(),
+                                  modifier = Modifier.fillMaxWidth(),
                                 )
+                                if (pendingUsername.isBlank() || pendingPassword.isBlank()) {
+                                  Text(
+                                    text = "切换为 RDP 模式前请先填写用户名和登录密码",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StatusWarning,
+                                  )
+                                }
                               }
+                            } else {
+                              Text(
+                                text = "会话协议：低延迟视频串流（macOS 原生）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                              )
                             }
                             FlowRow(
                               modifier = Modifier.fillMaxWidth(),
@@ -3726,7 +3760,7 @@ private fun RemoteSessionScreen(
               ) {
                 OutlinedButton(
                   onClick = {
-                    pendingProtocol = profile.sessionProtocol
+                    pendingProtocol = if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol
                     pendingUsername = profile.username
                     pendingDomain = profile.domain
                     pendingPassword = profile.password
@@ -3801,7 +3835,7 @@ private fun RemoteSessionScreen(
                       domain = pendingDomain.trim(),
                       password = pendingPassword,
                       unlockPassword = pendingUnlockPassword,
-                      sessionProtocol = pendingProtocol,
+                      sessionProtocol = if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else pendingProtocol,
                       width = pendingWidth,
                       height = pendingHeight,
                       streamFps = pendingFps,
@@ -3890,6 +3924,7 @@ private fun RemoteSessionScreen(
           }
           .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar"),
         heldModifiers = heldModifiers,
+        isMacOsHost = profile.isMacOsHost,
         controller = accessoryKeyController,
         composingPreview = imeComposingText,
         customShortcuts = customShortcuts,
@@ -3957,6 +3992,7 @@ private fun RemoteSessionScreen(
     if (showShortcutEditor) {
       CustomShortcutEditorDialog(
         selectedItems = customShortcuts,
+        isMacOsHost = profile.isMacOsHost,
         onUpdateSelected = onUpdateCustomShortcuts,
         onDismiss = {
           showShortcutEditor = false
@@ -4008,6 +4044,7 @@ private fun RemoteSessionScreen(
 
     if (showTouchpadGestureGuide) {
       TouchpadGestureGuideDialog(
+        isMacOsHost = profile.isMacOsHost,
         onDismiss = { showTouchpadGestureGuide = false },
       )
     }
@@ -5909,6 +5946,7 @@ private fun DraggableFloatingIconButton(
 private fun SoftKeyboardAccessoryBar(
   modifier: Modifier = Modifier,
   heldModifiers: SoftKeyboardHeldModifiers,
+  isMacOsHost: Boolean = false,
   controller: AccessoryKeyController,
   composingPreview: String,
   customShortcuts: List<CustomShortcutItem>,
@@ -5926,12 +5964,20 @@ private fun SoftKeyboardAccessoryBar(
     }
   }
 
-  val modifierKeys = remember {
+  val modifierKeys = remember(isMacOsHost) {
     listOfNotNull(
-      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)?.let { "Ctrl" to it },
-      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)?.let { "Alt" to it },
-      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)?.let { "Win" to it },
-      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let { "Shift" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)?.let {
+        Triple(KeyEvent.KEYCODE_CTRL_LEFT, "Ctrl", it)
+      },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ALT_LEFT)?.let {
+        Triple(KeyEvent.KEYCODE_ALT_LEFT, if (isMacOsHost) "Opt" else "Alt", it)
+      },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_META_LEFT)?.let {
+        Triple(KeyEvent.KEYCODE_META_LEFT, if (isMacOsHost) "Cmd" else "Win", it)
+      },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT)?.let {
+        Triple(KeyEvent.KEYCODE_SHIFT_LEFT, "Shift", it)
+      },
     )
   }
   val quickKeys = remember {
@@ -5972,12 +6018,12 @@ private fun SoftKeyboardAccessoryBar(
           if (composingPreview.isNotBlank()) {
             MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
           }
-          modifierKeys.forEach { (label, scancode) ->
-            val held = when (label) {
-              "Ctrl" -> heldModifiers.ctrl
-              "Alt" -> heldModifiers.alt
-              "Win" -> heldModifiers.win
-              "Shift" -> heldModifiers.shift
+          modifierKeys.forEach { (keyCode, label, scancode) ->
+            val held = when (keyCode) {
+              KeyEvent.KEYCODE_CTRL_LEFT -> heldModifiers.ctrl
+              KeyEvent.KEYCODE_ALT_LEFT -> heldModifiers.alt
+              KeyEvent.KEYCODE_META_LEFT -> heldModifiers.win
+              KeyEvent.KEYCODE_SHIFT_LEFT -> heldModifiers.shift
               else -> false
             }
             ImeKeyboardKeyCap(
@@ -6456,6 +6502,7 @@ private fun PortForwardRuleDialog(
 @Composable
 private fun CustomShortcutEditorDialog(
   selectedItems: List<CustomShortcutItem>,
+  isMacOsHost: Boolean = false,
   onUpdateSelected: (List<CustomShortcutItem>) -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -6599,7 +6646,7 @@ private fun CustomShortcutEditorDialog(
             }
           }
 
-          CustomShortcutCatalog.presetGroups.forEach { group ->
+          CustomShortcutCatalog.presetGroupsForHost(isMacOsHost).forEach { group ->
             MinimalSectionTitle(text = group.title)
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -6633,7 +6680,7 @@ internal data class TouchpadGestureGuideGroup(
   val items: List<TouchpadGestureGuideItem>,
 )
 
-internal fun touchpadGestureGuideGroups(): List<TouchpadGestureGuideGroup> = listOf(
+internal fun touchpadGestureGuideGroups(isMacOsHost: Boolean = false): List<TouchpadGestureGuideGroup> = listOf(
   TouchpadGestureGuideGroup(
     title = "单指操作",
     items = listOf(
@@ -6652,20 +6699,30 @@ internal fun touchpadGestureGuideGroups(): List<TouchpadGestureGuideGroup> = lis
   ),
   TouchpadGestureGuideGroup(
     title = "三指操作",
-    items = listOf(
-      TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
-      TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
-      TouchpadGestureGuideItem("下滑", "显示 / 最小化桌面（Win + D）"),
-      TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换窗口（Alt + Tab / Alt + Shift + Tab）"),
-    ),
+    items = if (isMacOsHost) {
+      listOf(
+        TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+        TouchpadGestureGuideItem("上滑", "打开调度中心（Control + ↑）"),
+        TouchpadGestureGuideItem("下滑", "显示应用窗口（Control + ↓）"),
+        TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换应用（Cmd + Tab / Cmd + Shift + Tab）"),
+      )
+    } else {
+      listOf(
+        TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+        TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
+        TouchpadGestureGuideItem("下滑", "显示 / 最小化桌面（Win + D）"),
+        TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换窗口（Alt + Tab / Alt + Shift + Tab）"),
+      )
+    },
   ),
 )
 
 @Composable
 private fun TouchpadGestureGuideDialog(
+  isMacOsHost: Boolean = false,
   onDismiss: () -> Unit,
 ) {
-  val groups = remember { touchpadGestureGuideGroups() }
+  val groups = remember(isMacOsHost) { touchpadGestureGuideGroups(isMacOsHost) }
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),

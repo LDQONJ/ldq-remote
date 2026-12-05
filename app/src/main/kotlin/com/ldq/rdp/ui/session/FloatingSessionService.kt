@@ -36,7 +36,7 @@ class FloatingSessionService : Service() {
       }
     }
 
-    val hostTitle = intent?.getStringExtra(EXTRA_HOST_TITLE).orEmpty().ifBlank { "Windows 远控" }
+    val hostTitle = intent?.getStringExtra(EXTRA_HOST_TITLE).orEmpty().ifBlank { "LDQ 远控" }
     val notification = buildNotification(hostTitle)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(

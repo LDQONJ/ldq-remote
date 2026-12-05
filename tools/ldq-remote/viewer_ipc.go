@@ -20,6 +20,7 @@ type viewerInitPayload struct {
 	CtrlToken           string `json:"ctrlToken"`
 	ProfileID           string `json:"profileId"`
 	ProfileName         string `json:"profileName"`
+	HostOS              string `json:"hostOs,omitempty"`
 	SessionProtocol     string `json:"sessionProtocol"`
 	Host                string `json:"host"`
 	Port                int    `json:"port"`
@@ -481,6 +482,7 @@ func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost strin
 		CtrlToken:           ctrlToken,
 		ProfileID:           profile.ID,
 		ProfileName:         profile.Name,
+		HostOS:              tunnel.NormalizeHostOS(profile.HostOS),
 		SessionProtocol:     normalizeSessionProtocol(profile.SessionProtocol),
 		Host:                cleanHost,
 		Port:                targetPort,

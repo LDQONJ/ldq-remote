@@ -990,8 +990,9 @@ input[type="checkbox"]:checked + .slider-pill::after {
   cursor: not-allowed;
 }
 
-.device-os-badge.is-mac {
-  background: rgba(244, 244, 245, 0.14);
+.device-os-badge.is-mac,
+.dd-os-badge.is-mac {
+  background: rgba(244, 244, 245, 0.16);
   color: #f4f4f5;
 }
 
@@ -3284,6 +3285,11 @@ select.file-toolbar-select:focus {
 :root[data-theme="light"] .device-os-badge {
   background: rgba(37, 99, 235, 0.12);
   color: #2563eb;
+}
+
+:root[data-theme="light"] .device-os-badge.is-mac {
+  background: rgba(17, 24, 39, 0.09);
+  color: #1f2937;
 }
 
 :root[data-theme="light"] .device-card.is-offline .device-os-badge {

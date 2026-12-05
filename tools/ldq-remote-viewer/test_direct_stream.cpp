@@ -1406,6 +1406,19 @@ void testHudControlPanelSubLabels() {
   assert(!hud.hasPanelHitLabel(L"左上角状态监控"));
   assert(!hud.hasPanelHitLabel(L"音频重定向"));
 
+  // macOS host HUD replaces Windows-specific Win/CAD buttons and wording.
+  assert(hud.clickPanelItemForTest(L"‹ 返回"));
+  assert(hud.activePage() == 0);
+  cfg.hostOs = "darwin";
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+  assert(hud.hasPanelHitLabel(L"Cmd 键"));
+  assert(!hud.hasPanelHitLabel(L"Win 键"));
+  assert(!hud.hasPanelHitLabel(L"Ctrl+Alt+Del"));
+  cfg.hostOs = "";
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+  assert(hud.clickPanelItemForTest(L"安全与隐私"));
+  assert(hud.activePage() == 2);
+
   // Page 3 (Network & Routes) and Page 4 (More Settings).
   assert(hud.clickPanelItemForTest(L"‹ 返回"));
   assert(hud.clickPanelItemForTest(L"网络与线路"));

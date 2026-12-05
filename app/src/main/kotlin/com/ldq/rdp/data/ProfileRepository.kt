@@ -165,11 +165,7 @@ class ProfileRepository(
           val hostOs = normalizeHostOs(obj.optString("hostOs"))
           val isMacOs = hostOs == "darwin"
           val effectiveProtocol = if (isMacOs) SessionProtocol.DIRECT_STREAM else sessionProtocol
-          if (isMacOs && (
-              sessionProtocol != SessionProtocol.DIRECT_STREAM ||
-                obj.optBoolean("autoUnlockWindows", false)
-              )
-          ) {
+          if (isMacOs && sessionProtocol != SessionProtocol.DIRECT_STREAM) {
             needsSave = true
           }
           val touchModeName = obj.optString("touchInputMode", TouchInputMode.FULLSCREEN_TOUCHPAD.name)
@@ -688,6 +684,28 @@ class ProfileRepository(
     }
   }
 
+  fun updateHostOs(profileId: String, hostOs: String) = synchronized(profileIoLock) {
+    val normOs = normalizeHostOs(hostOs)
+    if (profileId.isBlank() || normOs.isBlank()) return@synchronized
+    val isMac = normOs == "darwin"
+    val current = loadProfiles()
+    val next = current.map { p ->
+      if (p.id == profileId &&
+        (normalizeHostOs(p.hostOs) != normOs || (isMac && p.sessionProtocol != SessionProtocol.DIRECT_STREAM))
+      ) {
+        p.copy(
+          hostOs = normOs,
+          sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
+        )
+      } else {
+        p
+      }
+    }
+    if (next != current) {
+      saveProfiles(next)
+    }
+  }
+
   fun deleteWallpaper(profileId: String) = synchronized(profileIoLock) {
     if (profileId.isBlank()) return@synchronized
     runCatching { wallpaperFile(profileId).delete() }
@@ -797,6 +815,7 @@ class ProfileRepository(
             append("\"clientFp\":").append(TunnelClientManager.quoteJson(ctrl.clientFp)).append(',')
             append("\"deviceName\":").append(TunnelClientManager.quoteJson(ctrl.deviceName)).append(',')
             append("\"deviceType\":").append(TunnelClientManager.quoteJson(ctrl.deviceType)).append(',')
+            append("\"hostOs\":").append(TunnelClientManager.quoteJson(ctrl.hostOs)).append(',')
             append("\"protocol\":").append(TunnelClientManager.quoteJson(ctrl.protocol)).append(',')
             append("\"startedAtMs\":").append(ctrl.startedAtMs)
             append('}')

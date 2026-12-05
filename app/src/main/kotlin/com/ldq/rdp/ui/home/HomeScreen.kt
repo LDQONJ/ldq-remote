@@ -125,7 +125,6 @@ import com.ldq.rdp.ui.components.PanelQuickTile
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.HostOsBadge
 import com.ldq.rdp.ui.components.ThumbnailStatusPill
-import com.ldq.rdp.ui.components.WindowsOsBadge
 import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
@@ -1248,7 +1247,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         relayPoolState = repository.loadRelayPoolState()
         profiles = updated
         showPairDialog = false
-        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { "Windows 主机" }}」，点击设备卡片即可进入桌面"
+        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { if (result.hostOs == "darwin") "Mac 主机" else "Windows 主机" }}」，点击设备卡片即可进入桌面"
         coroutineScope.launch { reloadCachedWallpapers(updated) }
         triggerProbeAndWallpaperSync(updated, forceImmediate = true)
       },
@@ -1264,7 +1263,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         width = nativeResolution.first,
         height = nativeResolution.second,
       ),
-      title = "添加 Windows 主机",
+      title = "添加远程主机",
       resolutionPresets = resolutionPresets,
       relayPool = relayPoolState.entries,
       defaultRelayIds = relayPoolState.defaultPairIds,
@@ -2025,7 +2024,7 @@ private fun DeviceDetailDialog(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              HostOsBadge(hostOs = detailHostOs, online = !isOffline)
+              HostOsBadge(hostOs = detailHostOs, online = !isOffline, onDarkOverlay = true)
               Text(
                 text = profile.name.ifBlank { if (detailHostOs == "darwin") "Mac 主机" else profile.fallbackDisplayName() },
                 style = MaterialTheme.typography.titleSmall.copy(
@@ -2203,7 +2202,7 @@ private fun DeviceDetailDialog(
                           horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                           if (isControllerPc(ctrl)) {
-                            WindowsOsBadge(online = true, modifier = Modifier.size(24.dp))
+                            HostOsBadge(hostOs = ctrl.hostOs, online = true, modifier = Modifier.size(24.dp))
                           } else {
                             AndroidOsBadge(modifier = Modifier.size(24.dp))
                           }
@@ -2727,7 +2726,11 @@ private fun ProfileSectionEditorFields(
       )
       MinimalSwitchRow(
         title = "全键盘按键拦截",
-        subtitle = "远控焦点下接管 Win / Alt+Tab 组合键",
+        subtitle = if (form.isMacOsHost) {
+          "远控焦点下接管 Cmd / Option+Tab 组合键"
+        } else {
+          "远控焦点下接管 Win / Alt+Tab 组合键"
+        },
         checked = form.interceptSystemKeys,
         onCheckedChange = { enabled ->
           form.interceptSystemKeys = enabled
@@ -2791,7 +2794,7 @@ private fun ProfileSectionEditorFields(
         )
         MinimalSwitchRow(
           title = "断开连接后自动锁屏",
-          subtitle = if (form.isMacOsHost) "主动断开或异常掉线后锁定远端主机" else "主动断开或异常掉线后恢复屏幕并锁定 Windows",
+          subtitle = if (form.isMacOsHost) "主动断开或异常掉线后锁定 Mac" else "主动断开或异常掉线后恢复屏幕并锁定 Windows",
           checked = form.lockOnDisconnect,
           onCheckedChange = { form.lockOnDisconnect = it },
         )
@@ -2835,34 +2838,44 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.NETWORK -> {
-      Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-      FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        SessionProtocol.entries.forEach { proto ->
-          val protoEnabled = !(form.isMacOsHost && proto == SessionProtocol.RDP)
+      if (form.isMacOsHost) {
+        Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
           MinimalChip(
-            label = proto.displayName,
-            selected = form.sessionProtocol == proto,
-            enabled = protoEnabled,
-            onClick = {
-              if (!protoEnabled) return@MinimalChip
-              form.sessionProtocol = proto
-              if (proto == SessionProtocol.DIRECT_STREAM && form.transportMode == TransportMode.DIRECT_TCP) {
-                form.transportMode = TransportMode.P2P_FIRST
-              }
-            },
+            label = SessionProtocol.DIRECT_STREAM.displayName,
+            selected = true,
+            onClick = {},
           )
         }
-      }
-      if (form.isMacOsHost) {
         Text(
-          text = "macOS 主机仅支持串流模式，不可使用 Windows RDP",
+          text = "macOS 主机使用原生低延迟视频串流",
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )
+      } else {
+        Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          SessionProtocol.entries.forEach { proto ->
+            MinimalChip(
+              label = proto.displayName,
+              selected = form.sessionProtocol == proto,
+              onClick = {
+                form.sessionProtocol = proto
+                if (proto == SessionProtocol.DIRECT_STREAM && form.transportMode == TransportMode.DIRECT_TCP) {
+                  form.transportMode = TransportMode.P2P_FIRST
+                }
+              },
+            )
+          }
+        }
       }
       if (form.sessionProtocol == SessionProtocol.RDP) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

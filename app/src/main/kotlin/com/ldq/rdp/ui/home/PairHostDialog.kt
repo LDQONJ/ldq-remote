@@ -229,7 +229,7 @@ fun PairHostDialog(
       ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           Text(
-            text = "配对 Windows 电脑",
+            text = "配对远程电脑",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = TextPrimary,

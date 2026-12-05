@@ -56,6 +56,7 @@ class RdpSurfaceView(
 
   @Volatile private var viewOnlyMode: Boolean = false
   @Volatile private var tabletMultiTouchEnabled: Boolean = false
+  @Volatile private var macOsHostMode: Boolean = false
   private var imeInputEnabled: Boolean = false
   private val imeEditable: Editable = Editable.Factory.getInstance().newEditable("")
   private var imeBatchDepth: Int = 0
@@ -223,6 +224,10 @@ class RdpSurfaceView(
       naturalScroll = naturalScroll,
       density = resources.displayMetrics.density,
     )
+  }
+
+  fun setMacOsHost(enabled: Boolean) {
+    macOsHostMode = enabled
   }
 
   fun setViewOnlyMode(enabled: Boolean) {
@@ -907,23 +912,43 @@ class RdpSurfaceView(
       }
 
       VirtualTouchpadController.RemoteShortcut.TASK_VIEW -> {
-        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_TAB)
-        RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指上滑 -> Win+Tab")
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_DPAD_UP)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指上滑 -> 调度中心 (Ctrl+↑)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_TAB)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指上滑 -> Win+Tab")
+        }
       }
 
       VirtualTouchpadController.RemoteShortcut.SHOW_DESKTOP -> {
-        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_D)
-        RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指下滑 -> Win+D")
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_DPAD_DOWN)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指下滑 -> 应用窗口 (Ctrl+↓)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_D)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指下滑 -> Win+D")
+        }
       }
 
       VirtualTouchpadController.RemoteShortcut.ALT_TAB_NEXT -> {
-        sendCombo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB)
-        RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指右滑 -> Alt+Tab")
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_TAB)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指右滑 -> Cmd+Tab")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指右滑 -> Alt+Tab")
+        }
       }
 
       VirtualTouchpadController.RemoteShortcut.ALT_TAB_PREV -> {
-        sendCombo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_TAB)
-        RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指左滑 -> Alt+Shift+Tab")
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_TAB)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指左滑 -> Cmd+Shift+Tab")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_TAB)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指左滑 -> Alt+Shift+Tab")
+        }
       }
     }
   }

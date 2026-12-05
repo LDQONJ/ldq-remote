@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">LDQ远程</string>
     <string name="accessibility_service_label">LDQ远程 全局快捷键拦截</string>
-    <string name="accessibility_service_description">仅在 LDQ远程 远控全屏窗口处于前台激活状态时，拦截物理键盘的 Win、Alt+Tab 等系统快捷键并透传给远程 Windows，焦点切到其他应用时自动放行。</string>
+    <string name="accessibility_service_description">仅在 LDQ远程 远控全屏窗口处于前台激活状态时，拦截物理键盘的 Win / Cmd、Alt+Tab 等系统快捷键并透传给远程电脑，焦点切到其他应用时自动放行。</string>
 </resources>

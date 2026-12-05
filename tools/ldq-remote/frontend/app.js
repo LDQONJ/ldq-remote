@@ -232,6 +232,11 @@ function renderStatusOverview(snap) {
     hideBtn.textContent = isDarwinHost ? "隐藏到菜单栏" : "隐藏到托盘";
     hideBtn.title = isDarwinHost ? "隐藏窗口并在顶部菜单栏常驻" : "隐藏到系统托盘";
   }
+  const fileLocalOsTag = document.getElementById("fileLocalOsTag");
+  if (fileLocalOsTag) {
+    fileLocalOsTag.textContent = isDarwinHost ? "macOS" : "Windows";
+  }
+  document.getElementById("hostLocalRdpPortField")?.classList.toggle("hidden", isDarwinHost);
   const vddBadge = document.getElementById("metricVddBadge");
   if (vddBadge) {
     vddBadge.classList.remove("hidden");
@@ -2253,11 +2258,12 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
 
     const devKind = normalizeDeviceKind(ctrl.deviceType) || inferDeviceKindFromName(ctrl.deviceName);
     if (devKind === "pc") {
+      const ctrlOs = normalizeHostOSClient(ctrl.hostOs);
       const osBadge = document.createElement("span");
-      osBadge.className = "device-os-badge";
+      osBadge.className = `device-os-badge${ctrlOs === "darwin" ? " is-mac" : ""}`;
       osBadge.style.width = "24px";
       osBadge.style.height = "24px";
-      osBadge.innerHTML = windowsOsSvgIcon();
+      osBadge.innerHTML = hostOsSvgIcon(ctrlOs, 12);
       left.appendChild(osBadge);
     } else {
       const badge = document.createElement("span");
@@ -2883,7 +2889,7 @@ function windowsOsSvgIcon() {
 }
 
 function macosOsSvgIcon(size = 11) {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M844.710861 895.760011c-42.655239 63.982858-89.576001 123.700192-157.824383 127.965716s-89.576001-42.655239-166.35543-42.655239-102.372573 38.389715-166.355431 42.655239c-68.248382 4.265524-119.434668-68.248382-162.089907-127.965716-85.310477-127.965716-153.558859-362.569528-63.982858-516.128387 42.655239-76.77943 123.700192-123.700192 209.01067-127.965716 63.982858 0 127.965716 42.655239 166.35543 42.655238s115.169144-55.45181 196.214098-46.920762c72.513906 4.265524 145.027811 38.389715 187.68305 102.372573-68.248382 42.655239-110.90362 115.169144-110.903621 196.214097 0 89.576001 55.45181 170.620954 136.496764 204.745146-12.796572 51.186286-38.389715 102.372573-68.248382 145.027811M554.655239 76.77943c38.389715-42.655239 93.841525-72.513906 149.293335-76.77943 4.265524 59.717334-12.796572 119.434668-51.186287 162.089907-34.124191 46.920762-93.841525 72.513906-149.293335 72.513905-8.531048-55.45181 12.796572-115.169144 51.186287-157.824382z"/></svg>`;
 }
 
 function hostOsSvgIcon(hostOs, size = 11) {
@@ -3374,11 +3380,31 @@ function syncRemoteEditorUI() {
       : "串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）";
   }
 
+  const edSub = document.getElementById("remoteEditorSubtitle");
+  if (edSub) {
+    edSub.textContent = isMacTarget
+      ? "隧道凭据、显示参数与串流配置"
+      : "隧道凭据、RDP 登录信息与显示配置";
+  }
+  const intSub = document.getElementById("reInterceptKeysSub");
+  if (intSub) {
+    intSub.textContent = isMacTarget
+      ? "远控窗口位于前台并获得焦点时接管 Cmd / Option+Tab 等组合键，切出焦点或按 Ctrl+Alt 临时关闭"
+      : "远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭";
+  }
+  const clipSub = document.getElementById("reClipSub");
+  if (clipSub) {
+    clipSub.textContent = isMacTarget
+      ? "允许本机与被控端 Mac 双向同步剪贴板"
+      : "允许本机与被控端 Windows 双向同步剪贴板";
+  }
+
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
-    const disabled = isMacTarget && c.dataset.val === "RDP";
-    c.disabled = disabled;
-    c.classList.toggle("is-disabled", disabled);
-    c.title = disabled ? "macOS 被控端仅支持串流模式" : "";
+    const hidden = isMacTarget && c.dataset.val === "RDP";
+    c.classList.toggle("hidden", hidden);
+    c.disabled = hidden;
+    c.classList.toggle("is-disabled", false);
+    c.title = "";
     c.classList.toggle("selected", c.dataset.val === editorState.sessionProtocol);
   });
   document.querySelectorAll("#reTransportChips .chip").forEach((c) => {
@@ -3409,9 +3435,6 @@ function syncRemoteEditorUI() {
 
   const vddOn = document.getElementById("reVirtualDisplayCheck").checked;
   const privChk = document.getElementById("rePrivacyScreenCheck");
-  if (isMacTarget) {
-    document.getElementById("reAutoUnlockCheck").checked = false;
-  }
   privChk.disabled = !vddOn;
   if (!vddOn) privChk.checked = false;
 

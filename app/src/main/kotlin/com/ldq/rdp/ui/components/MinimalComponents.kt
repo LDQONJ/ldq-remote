@@ -1173,10 +1173,21 @@ fun HostOsBadge(
   hostOs: String,
   online: Boolean,
   modifier: Modifier = Modifier,
+  onDarkOverlay: Boolean = false,
 ) {
   if (hostOs.equals("darwin", ignoreCase = true)) {
-    val bg = if (online) Color(0x24F4F4F5) else Color(0x14A1A1AA)
-    val fg = if (online) Color(0xFFF4F4F5) else TextMuted
+    val palette = LocalLdqPalette.current
+    val bg = when {
+      onDarkOverlay -> if (online) Color(0x2CF4F4F5) else Color(0x1FA1A1AA)
+      online -> palette.osMacBgOnline
+      palette.isLight -> Color(0x146B7280)
+      else -> Color(0x14A1A1AA)
+    }
+    val fg = when {
+      onDarkOverlay -> if (online) Color(0xFFF4F4F5) else Color(0xFFA1A1AA)
+      online -> palette.osMacFgOnline
+      else -> TextMuted
+    }
     Box(
       modifier = modifier
         .size(18.dp)
@@ -1187,7 +1198,7 @@ fun HostOsBadge(
       MinimalVectorIcon(
         glyph = MinimalGlyph.OS_MACOS,
         tint = fg,
-        modifier = Modifier.size(12.dp),
+        modifier = Modifier.size(11.dp),
       )
     }
     return

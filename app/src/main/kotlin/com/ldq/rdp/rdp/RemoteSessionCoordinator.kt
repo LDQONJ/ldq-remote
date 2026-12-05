@@ -11,6 +11,7 @@ import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.ui.session.FloatingSessionOverlay
 import com.ldq.rdp.ui.session.FloatingSessionService
 import com.ldq.rdp.ui.session.FullscreenTransitionBridgeOverlay
@@ -361,9 +362,24 @@ object RemoteSessionCoordinator {
       val onTunnelHandleReady: (Long) -> Unit = { handle ->
         scope.launch(Dispatchers.IO) {
           val curProfile = sessionRef.profile
+          val tunnelMgr = com.ldq.rdp.tunnel.TunnelClientManager()
+          val discoveredHostOs = normalizeHostOs(tunnelMgr.getStatus(handle)?.peerHostOs)
+          if (discoveredHostOs.isNotBlank() && discoveredHostOs != normalizeHostOs(curProfile.hostOs)) {
+            repository.updateHostOs(curProfile.id, discoveredHostOs)
+            val isMac = discoveredHostOs == "darwin"
+            mainHandler.post {
+              val latest = sessionRef.profile
+              val updated = latest.copy(
+                hostOs = discoveredHostOs,
+                sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else latest.sessionProtocol,
+              )
+              sessionRef.profile = updated
+              _activeProfile.value = updated
+            }
+          }
           val hasCachedThumb = repository.loadWallpaperBytes(curProfile.id)?.isNotEmpty() == true
           val knownHash = if (hasCachedThumb) curProfile.wallpaperHash else ""
-          val wp = com.ldq.rdp.tunnel.TunnelClientManager()
+          val wp = tunnelMgr
             .fetchSessionWallpaper(handle, knownHash)
             .getOrNull() ?: return@launch
           if (wp.unchanged) {

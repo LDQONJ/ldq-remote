@@ -132,7 +132,7 @@
         </div>
       </section>
 
-      <!-- TAB 2: Remote Client Control (Control other Windows via P2P/Relay RDP or DirectStream) -->
+      <!-- TAB 2: Remote Client Control (Control other hosts via P2P/Relay RDP or DirectStream) -->
       <section id="tab-remote" class="tab-panel active">
         <header class="panel-header">
           <h1>可控设备</h1>
@@ -288,7 +288,7 @@
               </label>
             </div>
             <div class="form-row two-col">
-              <label class="field">
+              <label id="hostLocalRdpPortField" class="field">
                 <span>本地 RDP 服务端口</span>
                 <input id="cfgTargetAddr" type="text" placeholder="127.0.0.1:3389" />
               </label>
@@ -573,12 +573,12 @@
     </div>
   </div>
 
-  <!-- Pair Other Windows Host Modal (Android PairHostDialog style) -->
+  <!-- Pair Other Host Modal (Android PairHostDialog style) -->
   <div id="pairRemoteModal" class="modal-backdrop hidden">
     <div class="card modal-card modal-card-pair">
       <div class="modal-header">
         <div>
-          <div class="card-title">配对其他 Windows 电脑</div>
+          <div class="card-title">配对其他远程电脑</div>
           <p class="subtitle">在被控端「LDQ远程 → 本机被控」点击「添加配对设备」查看配对码</p>
         </div>
         <button id="pairRemoteCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
@@ -656,7 +656,7 @@
         <div class="dd-hero-grad-bottom"></div>
         <div class="dd-hero-top">
           <span id="ddOsBadge" class="dd-os-badge" aria-hidden="true"></span>
-          <span id="ddName" class="dd-hero-name">Windows 主机</span>
+          <span id="ddName" class="dd-hero-name">远程主机</span>
           <span id="ddStatusPill" class="dd-hero-status"></span>
         </div>
         <div class="dd-hero-bottom">
@@ -781,13 +781,13 @@
     </div>
   </div>
 
-  <!-- Edit / Add Remote Windows Profile Modal (Android ProfileEditorDialog style) -->
+  <!-- Edit / Add Remote Host Profile Modal (Android ProfileEditorDialog style) -->
   <div id="remoteEditorModal" class="modal-backdrop hidden">
     <div class="card modal-card modal-card-wide">
       <div class="modal-header">
         <div>
           <div id="remoteEditorTitle" class="card-title">编辑被控端电脑配置</div>
-          <p class="subtitle">隧道凭据、RDP 登录信息与显示配置</p>
+          <p id="remoteEditorSubtitle" class="subtitle">隧道凭据、RDP 登录信息与显示配置</p>
         </div>
         <button id="remoteEditorCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
       </div>
@@ -840,7 +840,7 @@
 
         <div class="divider"></div>
         <div class="section-label">连接方式与传输</div>
-        <div class="field">
+        <div id="reProtocolField" class="field">
           <span>远控协议</span>
           <div id="reProtocolChips" class="chip-group">
             <button type="button" class="chip selected" data-val="RDP">RDP</button>
@@ -995,7 +995,7 @@
         <label class="switch-row">
           <div>
             <div class="switch-title">全键盘按键拦截</div>
-            <div class="switch-sub">远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭</div>
+            <div id="reInterceptKeysSub" class="switch-sub">远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭</div>
           </div>
           <input id="reInterceptKeysCheck" type="checkbox" checked />
           <span class="slider-pill"></span>
@@ -1011,7 +1011,7 @@
         <label class="switch-row">
           <div>
             <div class="switch-title">剪贴板同步</div>
-            <div class="switch-sub">允许本机与被控端 Windows 双向同步剪贴板</div>
+            <div id="reClipSub" class="switch-sub">允许本机与被控端 Windows 双向同步剪贴板</div>
           </div>
           <input id="reClipCheck" type="checkbox" checked />
           <span class="slider-pill"></span>

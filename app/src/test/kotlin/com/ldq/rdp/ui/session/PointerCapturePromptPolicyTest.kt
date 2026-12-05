@@ -394,6 +394,12 @@ class PointerCapturePromptPolicyTest {
     assertEquals(3, groups[0].items.size)
     assertEquals(3, groups[1].items.size)
     assertEquals(4, groups[2].items.size)
+
+    val macGroups = touchpadGestureGuideGroups(isMacOsHost = true)
+    assertEquals(listOf("单指操作", "双指操作", "三指操作"), macGroups.map { it.title })
+    assertEquals(4, macGroups[2].items.size)
+    assertTrue(macGroups[2].items.none { it.detail.contains("Win", ignoreCase = true) })
+    assertTrue(macGroups[2].items.any { it.detail.contains("Cmd + Tab") })
   }
 
   @Test

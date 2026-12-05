@@ -86,6 +86,7 @@ struct ViewerConfig {
   std::string ctrlToken;
   std::string profileId;
   std::string profileName;
+  std::string hostOs;
   std::string sessionProtocol = "RDP";
   std::string host;
   int port = 3389;
@@ -479,6 +480,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "ctrlToken") cfg.ctrlToken = v;
     else if (k == "profileId") cfg.profileId = v;
     else if (k == "profileName") cfg.profileName = v;
+    else if (k == "hostOs") cfg.hostOs = v;
     else if (k == "sessionProtocol") cfg.sessionProtocol = v.empty() ? "RDP" : v;
     else if (k == "host") cfg.host = v;
     else if (k == "port") cfg.port = std::atoi(v.c_str());

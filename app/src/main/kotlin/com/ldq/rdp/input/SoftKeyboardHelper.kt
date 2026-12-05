@@ -909,8 +909,56 @@ object CustomShortcutCatalog {
     ),
   )
 
+  private val macComboGroup: ShortcutPresetGroup = ShortcutPresetGroup(
+    title = "功能键与组合键（macOS）",
+    items = listOf(
+      combo("home", "Home", KeyEvent.KEYCODE_MOVE_HOME),
+      combo("end", "End", KeyEvent.KEYCODE_MOVE_END),
+      combo("pgup", "PgUp", KeyEvent.KEYCODE_PAGE_UP),
+      combo("pgdn", "PgDn", KeyEvent.KEYCODE_PAGE_DOWN),
+      combo("caps", "Caps", KeyEvent.KEYCODE_CAPS_LOCK),
+      combo("f1", "F1", KeyEvent.KEYCODE_F1),
+      combo("f2", "F2", KeyEvent.KEYCODE_F2),
+      combo("f3", "F3", KeyEvent.KEYCODE_F3),
+      combo("f4", "F4", KeyEvent.KEYCODE_F4),
+      combo("f5", "F5", KeyEvent.KEYCODE_F5),
+      combo("f6", "F6", KeyEvent.KEYCODE_F6),
+      combo("f7", "F7", KeyEvent.KEYCODE_F7),
+      combo("f8", "F8", KeyEvent.KEYCODE_F8),
+      combo("f9", "F9", KeyEvent.KEYCODE_F9),
+      combo("f10", "F10", KeyEvent.KEYCODE_F10),
+      combo("f11", "F11", KeyEvent.KEYCODE_F11),
+      combo("f12", "F12", KeyEvent.KEYCODE_F12),
+      combo("cmd_c", "Cmd+C", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_C),
+      combo("cmd_v", "Cmd+V", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_V),
+      combo("cmd_x", "Cmd+X", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_X),
+      combo("cmd_a", "Cmd+A", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_A),
+      combo("cmd_z", "Cmd+Z", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_Z),
+      combo("cmd_s", "Cmd+S", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_S),
+      combo("cmd_w", "Cmd+W", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_W),
+      combo("cmd_f", "Cmd+F", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_F),
+      combo("cmd_tab", "Cmd+Tab", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_TAB),
+      combo("cmd_q", "Cmd+Q", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_Q),
+      combo("cmd_space", "聚焦搜索", KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_SPACE),
+      combo(
+        "opt_cmd_esc",
+        "强制退出",
+        KeyEvent.KEYCODE_ALT_LEFT,
+        KeyEvent.KEYCODE_META_LEFT,
+        KeyEvent.KEYCODE_ESCAPE,
+      ),
+    ),
+  )
+
+  fun presetGroupsForHost(isMacOsHost: Boolean): List<ShortcutPresetGroup> =
+    if (!isMacOsHost) {
+      presetGroups
+    } else {
+      presetGroups.dropLast(1) + macComboGroup
+    }
+
   private val presetsById: Map<String, CustomShortcutItem> =
-    presetGroups.flatMap { it.items }.associateBy { it.id }
+    (presetGroups.flatMap { it.items } + macComboGroup.items).associateBy { it.id }
 
   fun defaultShortcuts(): List<CustomShortcutItem> = listOf(
     symbol("-"),

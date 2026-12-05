@@ -754,7 +754,7 @@ fun SettingsScreen(
               enabled = accessibilityEnabled,
               subtitle = when {
                 multiControlEnabled -> "已开启，但三星「多重控制」会覆盖输入拦截，需关闭多重控制后重开无障碍"
-                accessibilityEnabled -> "远控焦点下自动透传 Win / Alt+Tab"
+                accessibilityEnabled -> "远控焦点下自动透传 Win / Cmd / Alt+Tab"
                 shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false) ->
                   "无障碍设置中开启「LDQ远程」（侧载若提示“由受限设置控制”，点去开启查看解锁步骤）"
                 else -> "无障碍设置中开启「LDQ远程」"
@@ -852,7 +852,7 @@ fun SettingsScreen(
             ) {
               Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                 Text(
-                  text = "手动添加 Windows 主机",
+                  text = "手动添加远程主机",
                   style = MaterialTheme.typography.bodyMedium,
                   color = TextPrimary,
                 )
