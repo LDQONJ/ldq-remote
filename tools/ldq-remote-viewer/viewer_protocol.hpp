@@ -716,10 +716,13 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
       msg.telemetry.hasTunnelToken = (v == "true");
     } else if (k == "hasPassword") {
       msg.telemetry.hasPassword = (v == "true");
-    } else if (k == "host" && !v.empty()) {
-      msg.telemetry.host = v;
+    } else if (k == "host") {
+      if (!v.empty()) msg.telemetry.host = v;
+      msg.reconnectHost = v;
     } else if (k == "port") {
-      msg.telemetry.port = std::atoi(v.c_str());
+      const int pv = std::atoi(v.c_str());
+      msg.telemetry.port = pv;
+      msg.reconnectPort = pv;
     } else if (k == "relayPoolIds" && isCont) {
       msg.telemetry.hasRelayPoolIds = true;
       parseStringArrayJson(v, msg.telemetry.relayPoolIds);
@@ -733,8 +736,6 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     }
     else if (k == "portForwardStatuses" && isCont) parsePortForwardStatusArrayJson(v, msg.telemetry.portForwardStatuses);
     else if (k == "reverseForwardUnsupported") msg.telemetry.reverseForwardUnsupported = (v == "true");
-    else if (k == "host") msg.reconnectHost = v;
-    else if (k == "port") msg.reconnectPort = std::atoi(v.c_str());
     else if (k == "waitSec") msg.waitSec = std::atoi(v.c_str());
     else if (k == "message") msg.message = v;
     else if (k == "reason") msg.sessionEndedReason = v;

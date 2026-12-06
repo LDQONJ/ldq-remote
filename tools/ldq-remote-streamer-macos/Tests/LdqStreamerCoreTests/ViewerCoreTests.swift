@@ -1018,5 +1018,37 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(jsonObj["transportMode"] as? String, "RELAY_ONLY")
         XCTAssertEqual(jsonObj["relayPoolIds"] as? [String], ["rp-1", "rp-2"])
         XCTAssertEqual(jsonObj["tunnelRoom"] as? String, "room-new")
+
+        // 5. Auto-retry stream recovery policy gate
+        XCTAssertTrue(hudShouldAutoRetryStreamRecovery(
+            shuttingDown: false,
+            isSessionEnded: false,
+            isHostUpdating: false,
+            hasReceivedFirstFrame: false
+        ))
+        XCTAssertFalse(hudShouldAutoRetryStreamRecovery(
+            shuttingDown: true,
+            isSessionEnded: false,
+            isHostUpdating: false,
+            hasReceivedFirstFrame: false
+        ))
+        XCTAssertFalse(hudShouldAutoRetryStreamRecovery(
+            shuttingDown: false,
+            isSessionEnded: true,
+            isHostUpdating: false,
+            hasReceivedFirstFrame: false
+        ))
+        XCTAssertFalse(hudShouldAutoRetryStreamRecovery(
+            shuttingDown: false,
+            isSessionEnded: false,
+            isHostUpdating: true,
+            hasReceivedFirstFrame: false
+        ))
+        XCTAssertFalse(hudShouldAutoRetryStreamRecovery(
+            shuttingDown: false,
+            isSessionEnded: false,
+            isHostUpdating: false,
+            hasReceivedFirstFrame: true
+        ))
     }
 }

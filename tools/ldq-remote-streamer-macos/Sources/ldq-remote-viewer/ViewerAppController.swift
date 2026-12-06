@@ -24,6 +24,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private let floatingController = ViewerFloatingWindowController()
     private var pathMonitor: NWPathMonitor?
     private var screenParamsObserver: NSObjectProtocol?
+    private var streamRecoverTimer: Timer?
 
     private var isFullscreenMode: Bool = false
     private var windowedFrame: NSRect?
@@ -281,6 +282,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hasReceivedFirstFrame = false
         hudController.setPanelOpen(false)
         hudController.setModalState(.reconnecting(message: "正在重新建立远控连接..."))
+        scheduleStreamAutoRecoverIfNeeded(delay: 8.0)
         if let ctrl = controlClient {
             ctrl.sendReconnectSession()
         } else if !config.host.isEmpty && config.port > 0 {
@@ -314,6 +316,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             hasReceivedFirstFrame = false
             hudController.setPanelOpen(false)
             hudController.setModalState(.reconnecting(message: "正在应用网络与通道配置并重连..."))
+            scheduleStreamAutoRecoverIfNeeded(delay: 8.0)
         }
         hudController.updateConfig(config, rebuildPanelIfOpen: false)
         controlClient?.sendApplyNetworkConfig(update)
@@ -473,6 +476,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onFirstFrameRendered = { [weak self] in
             guard let self else { return }
+            self.cancelStreamAutoRecover()
             self.isHostUpdatingState = false
             self.isSessionEndedState = false
             self.hasEstablishedSession = true
@@ -510,6 +514,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onHostUpdating = { [weak self] in
             guard let self, !self.isSessionEndedState else { return }
+            self.cancelStreamAutoRecover()
             self.isHostUpdatingState = true
             self.hasReceivedFirstFrame = false
             self.canvasView.clearAllInputState()
@@ -517,12 +522,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onSessionEnded = { [weak self] reason, by in
             guard let self else { return }
+            self.cancelStreamAutoRecover()
             self.isSessionEndedState = true
             self.isHostUpdatingState = false
             self.hasVideoInfo = false
             self.hasReceivedFirstFrame = false
             self.canvasView.clearAllInputState()
             self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
+        }
+        streamClient.onStreamTransportDropped = { [weak self] _ in
+            self?.scheduleStreamAutoRecoverIfNeeded(delay: 1.8)
         }
         streamClient.onResolutionAdaptingChanged = { [weak self] adapting in
             self?.hudController.setAdaptingResolution(adapting)
@@ -598,16 +607,19 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.hasVideoInfo = false
                 self.hasReceivedFirstFrame = false
                 self.hudController.setModalState(.reconnecting(message: "正在重新连接远程画面..."))
+                self.scheduleStreamAutoRecoverIfNeeded(delay: 8.0)
                 self.streamClient.reconnect(host: host, port: port)
 
             case let .hostUpdating(waitSec, message):
                 guard !self.isSessionEndedState else { break }
+                self.cancelStreamAutoRecover()
                 self.isHostUpdatingState = true
                 self.hasReceivedFirstFrame = false
                 self.canvasView.clearAllInputState()
                 self.hudController.setModalState(.hostUpdating(waitSec: waitSec, message: message))
 
             case let .sessionEnded(reason, by, message):
+                self.cancelStreamAutoRecover()
                 self.isSessionEndedState = true
                 self.isHostUpdatingState = false
                 self.hasVideoInfo = false
@@ -967,9 +979,47 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         mainWindow.makeFirstResponder(canvasView)
     }
 
+    private func scheduleStreamAutoRecoverIfNeeded(delay: TimeInterval = 1.8) {
+        guard hudShouldAutoRetryStreamRecovery(
+            shuttingDown: shuttingDown,
+            isSessionEnded: isSessionEndedState,
+            isHostUpdating: isHostUpdatingState,
+            hasReceivedFirstFrame: hasReceivedFirstFrame
+        ) else {
+            cancelStreamAutoRecover()
+            return
+        }
+        cancelStreamAutoRecover()
+        streamRecoverTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.streamRecoverTimer = nil
+            guard hudShouldAutoRetryStreamRecovery(
+                shuttingDown: self.shuttingDown,
+                isSessionEnded: self.isSessionEndedState,
+                isHostUpdating: self.isHostUpdatingState,
+                hasReceivedFirstFrame: self.hasReceivedFirstFrame
+            ) else {
+                return
+            }
+            self.hudController.setModalState(.reconnecting(message: "正在重新连接远程画面..."))
+            if let ctrl = self.controlClient {
+                ctrl.sendRetryReconnect()
+            } else if !self.config.host.isEmpty && self.config.port > 0 {
+                self.streamClient.reconnect(host: self.config.host, port: self.config.port)
+            }
+            self.scheduleStreamAutoRecoverIfNeeded(delay: 2.2)
+        }
+    }
+
+    private func cancelStreamAutoRecover() {
+        streamRecoverTimer?.invalidate()
+        streamRecoverTimer = nil
+    }
+
     private func performShutdown(notifyBridge: Bool) {
         if shuttingDown { return }
         shuttingDown = true
+        cancelStreamAutoRecover()
         NSApp.presentationOptions = []
         if let screenParamsObserver {
             NotificationCenter.default.removeObserver(screenParamsObserver)

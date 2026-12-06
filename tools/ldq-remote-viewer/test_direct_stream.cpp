@@ -233,6 +233,12 @@ void testViewerJsonAndLoopbackFraming() {
   const std::string statsJson =
       R"({"cmd":"stats","connected":true,"modeLabel":"P2P v4","activeRoute":"direct-v4","activeAddr":"192.168.1.20:42000","rttMs":12.5,"minRttMs":9.2,"jitterMs":0.7,"lossPct":0.0,"retransTotal":17,"rxBytesPerSec":1550000,"txBytesPerSec":16000,"totalRxBytes":10485760,"totalTxBytes":204800,"startedAtMs":1700000000000,"peerFingerprintShort":"A1B2:C3D4:E5F6"})";
   assert(parseControlMessageJson(statsJson, statsMsg));
+
+  ControlMessage reconMsg{};
+  assert(parseControlMessageJson(R"({"cmd":"reconnect","host":"127.0.0.1","port":36085})", reconMsg));
+  assert(reconMsg.cmd == "reconnect");
+  assert(reconMsg.reconnectHost == "127.0.0.1");
+  assert(reconMsg.reconnectPort == 36085);
   assert(statsMsg.cmd == "stats" && statsMsg.telemetry.connected);
   assert(statsMsg.telemetry.retransTotal == 17);
   assert(statsMsg.telemetry.minRttMs > 9.0 && statsMsg.telemetry.rxBytesPerSec == 1550000);

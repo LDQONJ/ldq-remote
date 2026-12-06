@@ -26,6 +26,7 @@ final class DirectStreamClient {
     private var generation: UInt64 = 0
     private var sockFD: Int32 = -1
     private var stopped: Bool = false
+    private var generationHostUpdatingOrEnded: Bool = false
 
     // Outbound send queue
     private let sendCond = NSCondition()
@@ -102,6 +103,7 @@ final class DirectStreamClient {
     var onDecodeStats: ((_ fps: Double, _ streamMbps: Double) -> Void)?
     var onHostUpdating: (() -> Void)?
     var onSessionEnded: ((_ reason: String, _ by: String) -> Void)?
+    var onStreamTransportDropped: ((_ isConnectError: Bool) -> Void)?
     var onHevcFallbackToH264: (() -> Void)?
     var onResolutionAdaptingChanged: ((_ adapting: Bool) -> Void)?
 
@@ -202,6 +204,7 @@ final class DirectStreamClient {
         let gen = generation
         let oldFD = sockFD
         sockFD = -1
+        generationHostUpdatingOrEnded = false
         hasReceivedVideoFrame = false
         hasVideoSeq = false
         cursorCache.reset()
@@ -519,6 +522,7 @@ final class DirectStreamClient {
                 self.stateLock.unlock()
                 if sameGen {
                     self.onConnectionStateChanged?(false, "等待媒体通道重连...")
+                    self.onStreamTransportDropped?(true)
                 }
             }
             return
@@ -588,15 +592,17 @@ final class DirectStreamClient {
 
         stateLock.lock()
         let sameGen = (generation == gen && !stopped)
+        let suppressDropCallback = generationHostUpdatingOrEnded
         if sockFD == fd {
             sockFD = -1
         }
         stateLock.unlock()
         Darwin.close(fd)
 
-        if sameGen {
+        if sameGen && !suppressDropCallback {
             DispatchQueue.main.async { [weak self] in
                 self?.onConnectionStateChanged?(false, "媒体流已断开，等待控制通道重连...")
+                self?.onStreamTransportDropped?(false)
             }
         }
     }
@@ -689,11 +695,17 @@ final class DirectStreamClient {
             }
 
         case MsgType.hostUpdating.rawValue:
+            stateLock.lock()
+            if generation == gen { generationHostUpdatingOrEnded = true }
+            stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
                 self?.onHostUpdating?()
             }
 
         case MsgType.sessionEnded.rawValue:
+            stateLock.lock()
+            if generation == gen { generationHostUpdatingOrEnded = true }
+            stateLock.unlock()
             let info = ViewerWireCodec.parseSessionEnded(body)
             DispatchQueue.main.async { [weak self] in
                 self?.onSessionEnded?(info.reason, info.by)

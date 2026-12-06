@@ -2205,3 +2205,12 @@ public func hudNetworkPanelRequiresRebuild(prev: ViewerTelemetry, next: ViewerTe
     }
     return false
 }
+
+public func hudShouldAutoRetryStreamRecovery(
+    shuttingDown: Bool,
+    isSessionEnded: Bool,
+    isHostUpdating: Bool,
+    hasReceivedFirstFrame: Bool
+) -> Bool {
+    !shuttingDown && !isSessionEnded && !isHostUpdating && !hasReceivedFirstFrame
+}

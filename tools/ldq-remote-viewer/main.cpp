@@ -1549,6 +1549,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           } else if (m.cmd == "session_ended") {
             enterSessionEndedState(app, m.sessionEndedReason, m.sessionEndedBy, m.message);
           } else if (m.cmd == "reconnect" && !m.reconnectHost.empty() && m.reconnectPort > 0) {
+            const bool wasDisrupted = !app->isConnected || app->isHostUpdating || app->isReconnecting;
+            const uint64_t prevWaitTick = app->hostUpdatingStartedTick;
+            const int prevWaitSec = app->hostUpdatingWaitSec;
             clearHostUpdatingState(app);
             clearSessionEndedState(app);
             app->transientNoticeActive = false;
@@ -1556,12 +1559,30 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.port = m.reconnectPort;
             KillTimer(hwnd, kTimerRdpAutoRecover);
             app->rdpRecoverAttempts = 0;
+            if (wasDisrupted) {
+              app->hostUpdatingStartedTick = (prevWaitTick > 0) ? prevWaitTick : GetTickCount64();
+              const int elapsedNow =
+                  static_cast<int>((GetTickCount64() - app->hostUpdatingStartedTick) / 1000ULL);
+              app->hostUpdatingWaitSec = (std::max)(prevWaitSec, elapsedNow);
+            }
             if (app->isDirectStream) {
-              app->statusNotice = "线路已切换，正在恢复画面";
+              if (wasDisrupted) {
+                app->isConnecting = true;
+                app->isReconnecting = true;
+                app->statusNotice = "被控端已重新上线，正在恢复画面...";
+                refreshHudState(app);
+                SetTimer(hwnd, kTimerStreamAutoRecover, 8000, nullptr);
+              } else {
+                setTransientStatusNotice(app, "线路已切换，正在恢复画面", 4000);
+              }
               app->directStream.reconnect(app->cfg.host, app->cfg.port);
             } else {
-              app->statusNotice = "线路已切换，正在恢复连接";
+              app->statusNotice = wasDisrupted ? "被控端已重新上线，正在恢复连接..." : "线路已切换，正在恢复连接";
               app->isConnecting = true;
+              if (wasDisrupted) {
+                app->isReconnecting = true;
+              }
+              refreshHudState(app);
               app->rdp.reconnectTarget(
                   app->cfg.host,
                   app->cfg.port,

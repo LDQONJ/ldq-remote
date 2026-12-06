@@ -320,6 +320,7 @@ void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
 }
 
 void DirectStreamHost::reconnect(const std::string& host, int port) {
+  logViewer("DirectStreamHost: reconnect target=%s:%d", host.c_str(), port);
   ++connGeneration_;
   releaseAllHeldKeys();
   stopNetworkThreads(false);
