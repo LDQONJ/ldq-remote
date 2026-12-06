@@ -4,6 +4,11 @@ import LdqStreamerCore
 import MetalKit
 import Network
 
+private final class ViewerMainWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 /// Primary NSApplicationDelegate and window coordinator for `ldq-remote-viewer`.
 final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelegate, ViewerHudActionDelegate {
     private var config: ViewerConfig
@@ -18,6 +23,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private let hudController: ViewerHudController
     private let floatingController = ViewerFloatingWindowController()
     private var pathMonitor: NWPathMonitor?
+    private var screenParamsObserver: NSObjectProtocol?
 
     private var isFullscreenMode: Bool = false
     private var windowedFrame: NSRect?
@@ -56,11 +62,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.start()
         controlClient?.start()
         startNetworkPathMonitor()
+        startScreenParametersObserver()
         syncInterceptorAndWindowSize()
 
         if config.fullscreen {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.toggleBorderlessFullscreen()
+                guard let self, !self.shuttingDown, !self.inPipMode else { return }
+                self.setBorderlessFullscreen(true, persistToBridge: false)
             }
         }
     }
@@ -123,14 +131,23 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowDidEnterFullScreen(_ notification: Notification) {
         _ = notification
         isFullscreenMode = true
+        config.fullscreen = true
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
         hudController.setFullscreenState(true)
+        controlClient?.sendSaveDisplay(config)
         reportCanvasViewportSize()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         _ = notification
         isFullscreenMode = false
+        config.fullscreen = false
+        mainWindow.title = resolvedWindowTitle()
+        mainWindow.titleVisibility = .visible
+        mainWindow.titlebarAppearsTransparent = false
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
         hudController.setFullscreenState(false)
+        controlClient?.sendSaveDisplay(config)
         reportCanvasViewportSize()
     }
 
@@ -163,7 +180,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestToggleFullscreen() {
-        toggleBorderlessFullscreen()
+        toggleBorderlessFullscreen(persistToBridge: true)
     }
 
     func hudDidRequestEnterFloatingPip() {
@@ -274,13 +291,15 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             height: desiredH
         )
 
-        let win = NSWindow(
+        let win = ViewerMainWindow(
             contentRect: frame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: windowedStyleMask,
             backing: .buffered,
             defer: false
         )
-        win.title = config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
+        win.title = resolvedWindowTitle()
+        win.titleVisibility = .visible
+        win.titlebarAppearsTransparent = false
         win.minSize = NSSize(width: 640, height: 420)
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .black
@@ -500,7 +519,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         inPipMode = true
         canvasView.clearAllInputState()
         if isFullscreenMode {
-            setBorderlessFullscreen(false)
+            setBorderlessFullscreen(false, persistToBridge: false)
         }
         mainWindow.orderOut(nil)
         floatingController.show(
@@ -577,15 +596,82 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         pathMonitor = monitor
     }
 
-    private func toggleBorderlessFullscreen() {
+    private func resolvedWindowTitle() -> String {
+        config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
+    }
+
+    private func activeTargetScreen() -> NSScreen? {
+        mainWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func startScreenParametersObserver() {
+        guard screenParamsObserver == nil else { return }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenParametersChanged()
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        guard !shuttingDown, mainWindow != nil, !inPipMode else { return }
+        guard let targetScreen = activeTargetScreen() else { return }
+
+        if isFullscreenMode {
+            guard !mainWindow.styleMask.contains(.fullScreen) else { return }
+            let fs = resolveBorderlessFullscreenRect(
+                screenX: Double(targetScreen.frame.origin.x),
+                screenY: Double(targetScreen.frame.origin.y),
+                screenW: Double(targetScreen.frame.width),
+                screenH: Double(targetScreen.frame.height)
+            )
+            let targetRect = NSRect(x: fs.x, y: fs.y, width: fs.width, height: fs.height)
+            if !mainWindow.frame.equalTo(targetRect) {
+                mainWindow.setFrame(targetRect, display: true)
+                hudController.layoutOverlaySubviews()
+                reportCanvasViewportSize()
+            }
+            if mainWindow.isKeyWindow || NSApp.isActive {
+                NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+            }
+            return
+        }
+
+        let visible = targetScreen.visibleFrame
+        let cur = mainWindow.frame
+        let clamped = clampWindowedFrameToVisibleScreen(
+            currentX: Double(cur.origin.x),
+            currentY: Double(cur.origin.y),
+            currentW: Double(cur.width),
+            currentH: Double(cur.height),
+            visibleMinX: Double(visible.minX),
+            visibleMinY: Double(visible.minY),
+            visibleW: Double(visible.width),
+            visibleH: Double(visible.height),
+            shrinkIfCoversScreen: false
+        )
+        let nextRect = NSRect(x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height)
+        if abs(cur.origin.x - nextRect.origin.x) >= 1.0
+            || abs(cur.origin.y - nextRect.origin.y) >= 1.0
+            || abs(cur.width - nextRect.width) >= 1.0
+            || abs(cur.height - nextRect.height) >= 1.0 {
+            mainWindow.setFrame(nextRect, display: true)
+            hudController.layoutOverlaySubviews()
+            reportCanvasViewportSize()
+        }
+    }
+
+    private func toggleBorderlessFullscreen(persistToBridge: Bool = true) {
         if mainWindow.styleMask.contains(.fullScreen) {
             mainWindow.toggleFullScreen(nil)
             return
         }
-        setBorderlessFullscreen(!isFullscreenMode)
+        setBorderlessFullscreen(!isFullscreenMode, persistToBridge: persistToBridge)
     }
 
-    private func setBorderlessFullscreen(_ enabled: Bool) {
+    private func setBorderlessFullscreen(_ enabled: Bool, persistToBridge: Bool = false) {
         if mainWindow.styleMask.contains(.fullScreen) {
             if !enabled {
                 mainWindow.toggleFullScreen(nil)
@@ -593,41 +679,56 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
         guard enabled != isFullscreenMode else { return }
-        let targetScreen = mainWindow.screen ?? NSScreen.main
+        let targetScreen = activeTargetScreen()
         if enabled {
             windowedFrame = mainWindow.frame
             let screenFrame = targetScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let fs = resolveBorderlessFullscreenRect(
+                screenX: Double(screenFrame.origin.x),
+                screenY: Double(screenFrame.origin.y),
+                screenW: Double(screenFrame.width),
+                screenH: Double(screenFrame.height)
+            )
             isFullscreenMode = true
-            mainWindow.styleMask = [.borderless, .resizable]
+            config.fullscreen = true
+            mainWindow.styleMask = [.borderless]
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
-            mainWindow.setFrame(screenFrame, display: true)
+            mainWindow.setFrame(NSRect(x: fs.x, y: fs.y, width: fs.width, height: fs.height), display: true)
             if mainWindow.isKeyWindow || NSApp.isActive {
                 NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
             }
         } else {
             isFullscreenMode = false
+            config.fullscreen = false
             NSApp.presentationOptions = []
             mainWindow.level = .normal
             mainWindow.styleMask = windowedStyleMask
             mainWindow.collectionBehavior = [.fullScreenPrimary]
-            mainWindow.title = config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
+            mainWindow.title = resolvedWindowTitle()
+            mainWindow.titleVisibility = .visible
+            mainWindow.titlebarAppearsTransparent = false
             let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            var restoreRect = windowedFrame ?? NSRect(
+            let full = targetScreen?.frame ?? visible
+            let baseRect = windowedFrame ?? NSRect(
                 x: visible.midX - min(1280, visible.width * 0.80) * 0.5,
                 y: visible.midY - min(800, visible.height * 0.80) * 0.5,
                 width: min(max(960, visible.width * 0.80), 1440),
                 height: min(max(600, visible.height * 0.80), 920)
             )
-            // Keep restored window clearly smaller than full screen and inside visibleFrame so titlebar stays accessible.
-            if let sf = targetScreen?.frame,
-               restoreRect.width >= sf.width - 2 && restoreRect.height >= sf.height - 2 {
-                let w = min(max(960, visible.width * 0.82), 1440)
-                let h = min(max(600, visible.height * 0.82), 920)
-                restoreRect = NSRect(x: visible.midX - w * 0.5, y: visible.midY - h * 0.5, width: w, height: h)
-            }
-            restoreRect.origin.x = min(max(restoreRect.origin.x, visible.minX), max(visible.minX, visible.maxX - restoreRect.width))
-            restoreRect.origin.y = min(max(restoreRect.origin.y, visible.minY), max(visible.minY, visible.maxY - restoreRect.height))
-            mainWindow.setFrame(restoreRect, display: true)
+            let clamped = clampWindowedFrameToVisibleScreen(
+                currentX: Double(baseRect.origin.x),
+                currentY: Double(baseRect.origin.y),
+                currentW: Double(baseRect.width),
+                currentH: Double(baseRect.height),
+                visibleMinX: Double(visible.minX),
+                visibleMinY: Double(visible.minY),
+                visibleW: Double(visible.width),
+                visibleH: Double(visible.height),
+                fullScreenW: Double(full.width),
+                fullScreenH: Double(full.height),
+                shrinkIfCoversScreen: true
+            )
+            mainWindow.setFrame(NSRect(x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height), display: true)
             updateWindowAspectConstraint()
         }
         mainWindow.makeKeyAndOrderFront(nil)
@@ -635,9 +736,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             mainWindow.makeFirstResponder(canvasView)
         }
         NSApp.activate(ignoringOtherApps: true)
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
         hudController.setFullscreenState(isFullscreenMode)
         hudController.layoutOverlaySubviews()
         reportCanvasViewportSize()
+        if persistToBridge {
+            controlClient?.sendSaveDisplay(config)
+        }
     }
 
     private func bringViewerWindowToFront() {
@@ -657,6 +762,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if shuttingDown { return }
         shuttingDown = true
         NSApp.presentationOptions = []
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+            self.screenParamsObserver = nil
+        }
         pathMonitor?.cancel()
         pathMonitor = nil
         shortcutInterceptor.stop()
@@ -718,7 +827,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func menuToggleFullscreen() {
-        toggleBorderlessFullscreen()
+        toggleBorderlessFullscreen(persistToBridge: true)
     }
 
     @objc private func menuTogglePanel() {

@@ -632,4 +632,51 @@ final class ViewerCoreTests: XCTestCase {
             .hardwareScancode(WinScancode(code: 0x1E, extended: false))
         )
     }
+
+    func testFullscreenAndWindowedFrameAdaptationForScreenChanges() {
+        // Virtual display grows from 1405x843 to 1866x1096: borderless fullscreen expands to full new bounds.
+        let fs = resolveBorderlessFullscreenRect(
+            screenX: 0,
+            screenY: 0,
+            screenW: 1866,
+            screenH: 1096
+        )
+        XCTAssertEqual(fs, ViewerWindowRect(x: 0, y: 0, width: 1866, height: 1096))
+
+        // Exiting borderless fullscreen when previous windowed frame was fullscreen-sized shrinks inside visibleFrame so titlebar stays accessible.
+        let restored = clampWindowedFrameToVisibleScreen(
+            currentX: 0,
+            currentY: 0,
+            currentW: 1866,
+            currentH: 1096,
+            visibleMinX: 0,
+            visibleMinY: 90,
+            visibleW: 1866,
+            visibleH: 976,
+            fullScreenW: 1866,
+            fullScreenH: 1096,
+            shrinkIfCoversScreen: true
+        )
+        XCTAssertLessThan(restored.width, 1866)
+        XCTAssertLessThan(restored.height, 976)
+        XCTAssertGreaterThanOrEqual(restored.y, 90)
+        XCTAssertLessThanOrEqual(restored.y + restored.height, 90 + 976)
+
+        // When virtual display shrinks in windowed mode, oversized frame and offscreen top edge are clamped into visibleFrame.
+        let shrunk = clampWindowedFrameToVisibleScreen(
+            currentX: 200,
+            currentY: 500,
+            currentW: 1440,
+            currentH: 900,
+            visibleMinX: 0,
+            visibleMinY: 70,
+            visibleW: 1280,
+            visibleH: 720,
+            shrinkIfCoversScreen: false
+        )
+        XCTAssertEqual(shrunk.width, 1280)
+        XCTAssertEqual(shrunk.height, 720)
+        XCTAssertEqual(shrunk.x, 0)
+        XCTAssertEqual(shrunk.y, 70)
+    }
 }

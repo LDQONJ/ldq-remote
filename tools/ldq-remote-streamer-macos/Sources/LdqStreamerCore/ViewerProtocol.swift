@@ -1211,6 +1211,89 @@ public func decideFloatingReleaseTarget(
     )
 }
 
+public struct ViewerWindowRect: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Computes the exact borderless fullscreen frame covering the target macOS screen.
+public func resolveBorderlessFullscreenRect(
+    screenX: Double,
+    screenY: Double,
+    screenW: Double,
+    screenH: Double
+) -> ViewerWindowRect {
+    ViewerWindowRect(
+        x: screenX,
+        y: screenY,
+        width: max(320.0, screenW),
+        height: max(240.0, screenH)
+    )
+}
+
+/// Keeps a titled macOS viewer window inside the active screen's visibleFrame so its titlebar and
+/// window controls remain accessible even after virtual display resolution changes or fullscreen exit.
+public func clampWindowedFrameToVisibleScreen(
+    currentX: Double,
+    currentY: Double,
+    currentW: Double,
+    currentH: Double,
+    visibleMinX: Double,
+    visibleMinY: Double,
+    visibleW: Double,
+    visibleH: Double,
+    fullScreenW: Double = 0.0,
+    fullScreenH: Double = 0.0,
+    minW: Double = 640.0,
+    minH: Double = 420.0,
+    shrinkIfCoversScreen: Bool = false
+) -> ViewerWindowRect {
+    let safeVisibleW = max(320.0, visibleW)
+    let safeVisibleH = max(240.0, visibleH)
+    let effMinW = min(minW, safeVisibleW)
+    let effMinH = min(minH, safeVisibleH)
+
+    let coversFullScreen = fullScreenW > 0.0 && fullScreenH > 0.0
+        && currentW >= fullScreenW - 2.0 && currentH >= fullScreenH - 2.0
+    let coversVisibleScreen = currentW >= safeVisibleW - 2.0 && currentH >= safeVisibleH - 2.0
+
+    var targetW: Double
+    var targetH: Double
+    var targetX = currentX
+    var targetY = currentY
+
+    if shrinkIfCoversScreen && (coversFullScreen || coversVisibleScreen) {
+        targetW = min(max(effMinW, min(1440.0, max(960.0, safeVisibleW * 0.82))), safeVisibleW)
+        targetH = min(max(effMinH, min(920.0, max(600.0, safeVisibleH * 0.82))), safeVisibleH)
+        targetX = visibleMinX + (safeVisibleW - targetW) * 0.5
+        targetY = visibleMinY + (safeVisibleH - targetH) * 0.5
+    } else {
+        targetW = min(max(currentW, effMinW), safeVisibleW)
+        targetH = min(max(currentH, effMinH), safeVisibleH)
+    }
+
+    let maxX = max(visibleMinX, visibleMinX + safeVisibleW - targetW)
+    let maxY = max(visibleMinY, visibleMinY + safeVisibleH - targetH)
+    targetX = min(max(targetX, visibleMinX), maxX)
+    targetY = min(max(targetY, visibleMinY), maxY)
+
+    return ViewerWindowRect(
+        x: targetX.rounded(),
+        y: targetY.rounded(),
+        width: targetW.rounded(),
+        height: targetH.rounded()
+    )
+}
+
 public enum HudAlertThresholds {
     public static let rttAlertMs: Double = 100.0
     public static let lossAlertPercent: Double = 10.0
