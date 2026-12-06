@@ -15,6 +15,13 @@ import (
 	tunnel "com.ldq/ldq-tunnel"
 )
 
+type viewerRelayPoolEntry struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Addr    string `json:"addr"`
+	P2POnly bool   `json:"p2pOnly,omitempty"`
+}
+
 type viewerInitPayload struct {
 	CtrlAddr            string `json:"ctrlAddr"`
 	CtrlToken           string `json:"ctrlToken"`
@@ -27,21 +34,30 @@ type viewerInitPayload struct {
 	Username            string `json:"username"`
 	Domain              string `json:"domain"`
 	Password            string `json:"password"`
+	HasPassword         bool   `json:"hasPassword"`
 	UnlockPassword      string `json:"unlockPassword"`
 	TransportMode       string `json:"transportMode"`
-	Width               int    `json:"width"`
-	Height              int    `json:"height"`
-	ScalePercent        int    `json:"scalePercent"`
-	Fullscreen          bool   `json:"fullscreen"`
-	RedirectAudio       bool   `json:"redirectAudio"`
-	RedirectClipboard   bool   `json:"redirectClipboard"`
-	DynamicResolution   bool   `json:"dynamicResolution"`
-	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
-	StreamFps           int    `json:"streamFps"`
-	TargetBitrateMbps   int    `json:"targetBitrateMbps"`
-	PreferHevc          bool   `json:"preferHevc"`
-	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
-	PrivacyScreen       bool   `json:"privacyScreen"`
+	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
+	AggressivePunch     bool   `json:"aggressivePunch"`
+	TunnelServer        string `json:"tunnelServer"`
+	TunnelPort          int    `json:"tunnelPort"`
+	TunnelRoom          string `json:"tunnelRoom"`
+	HasTunnelToken      bool   `json:"hasTunnelToken"`
+	RelayPoolIDs        []string                 `json:"relayPoolIds,omitempty"`
+	RelayPool           []viewerRelayPoolEntry   `json:"relayPool,omitempty"`
+	Width               int                      `json:"width"`
+	Height              int                      `json:"height"`
+	ScalePercent        int                      `json:"scalePercent"`
+	Fullscreen          bool                     `json:"fullscreen"`
+	RedirectAudio       bool                     `json:"redirectAudio"`
+	RedirectClipboard   bool                     `json:"redirectClipboard"`
+	DynamicResolution   bool                     `json:"dynamicResolution"`
+	InterceptSystemKeys bool                     `json:"interceptSystemKeys"`
+	StreamFps           int                      `json:"streamFps"`
+	TargetBitrateMbps   int                      `json:"targetBitrateMbps"`
+	PreferHevc          bool                     `json:"preferHevc"`
+	UseVirtualDisplay   bool                     `json:"useVirtualDisplay"`
+	PrivacyScreen       bool                     `json:"privacyScreen"`
 	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
@@ -63,21 +79,34 @@ type viewerRoutePayload struct {
 }
 
 type viewerStatsPayload struct {
-	Cmd                  string               `json:"cmd"`
-	Connected            bool                 `json:"connected"`
-	ModeLabel            string               `json:"modeLabel"`
-	ActiveRoute          string               `json:"activeRoute"`
-	ActiveAddr           string               `json:"activeAddr"`
-	RttMs                float64              `json:"rttMs"`
-	MinRttMs             float64              `json:"minRttMs"`
-	JitterMs             float64              `json:"jitterMs"`
-	LossPct              float64              `json:"lossPct"`
-	RxBytesPerSec        uint64               `json:"rxBytesPerSec"`
-	TxBytesPerSec        uint64               `json:"txBytesPerSec"`
-	TotalRxBytes         uint64               `json:"totalRxBytes"`
-	TotalTxBytes         uint64               `json:"totalTxBytes"`
-	StartedAtMs          int64                `json:"startedAtMs"`
-	PeerFingerprintShort string               `json:"peerFingerprintShort,omitempty"`
+	Cmd                       string                         `json:"cmd"`
+	Connected                 bool                           `json:"connected"`
+	SessionProtocol           string                         `json:"sessionProtocol,omitempty"`
+	TransportMode             string                         `json:"transportMode,omitempty"`
+	AutoSwitchRelay           *bool                          `json:"autoSwitchRelay,omitempty"`
+	AggressivePunch           *bool                          `json:"aggressivePunch,omitempty"`
+	TunnelServer              string                         `json:"tunnelServer,omitempty"`
+	TunnelPort                int                            `json:"tunnelPort,omitempty"`
+	TunnelRoom                string                         `json:"tunnelRoom,omitempty"`
+	HasTunnelToken            *bool                          `json:"hasTunnelToken,omitempty"`
+	HasPassword               *bool                          `json:"hasPassword,omitempty"`
+	Host                      string                         `json:"host,omitempty"`
+	Port                      int                            `json:"port,omitempty"`
+	RelayPoolIDs              []string                       `json:"relayPoolIds,omitempty"`
+	RelayPool                 []viewerRelayPoolEntry         `json:"relayPool,omitempty"`
+	ModeLabel                 string                         `json:"modeLabel"`
+	ActiveRoute               string                         `json:"activeRoute"`
+	ActiveAddr                string                         `json:"activeAddr"`
+	RttMs                     float64                        `json:"rttMs"`
+	MinRttMs                  float64                        `json:"minRttMs"`
+	JitterMs                  float64                        `json:"jitterMs"`
+	LossPct                   float64                        `json:"lossPct"`
+	RxBytesPerSec             uint64                         `json:"rxBytesPerSec"`
+	TxBytesPerSec             uint64                         `json:"txBytesPerSec"`
+	TotalRxBytes              uint64                         `json:"totalRxBytes"`
+	TotalTxBytes              uint64                         `json:"totalTxBytes"`
+	StartedAtMs               int64                          `json:"startedAtMs"`
+	PeerFingerprintShort      string                         `json:"peerFingerprintShort,omitempty"`
 	Notice                    string                         `json:"notice,omitempty"`
 	RelayDisabled             bool                           `json:"relayDisabled,omitempty"`
 	Routes                    []viewerRoutePayload           `json:"routes,omitempty"`
@@ -93,6 +122,19 @@ type viewerInboundCmd struct {
 	Token               string                   `json:"token,omitempty"`
 	Kind                string                   `json:"kind,omitempty"`
 	Addr                string                   `json:"addr,omitempty"`
+	SessionProtocol     *string                  `json:"sessionProtocol,omitempty"`
+	TransportMode       *string                  `json:"transportMode,omitempty"`
+	AutoSwitchRelay     *bool                    `json:"autoSwitchRelay,omitempty"`
+	AggressivePunch     *bool                    `json:"aggressivePunch,omitempty"`
+	TunnelServer        *string                  `json:"tunnelServer,omitempty"`
+	TunnelRoom          *string                  `json:"tunnelRoom,omitempty"`
+	RelayPoolIDs        *[]string                `json:"relayPoolIds,omitempty"`
+	Host                *string                  `json:"host,omitempty"`
+	Port                *int                     `json:"port,omitempty"`
+	Username            *string                  `json:"username,omitempty"`
+	Domain              *string                  `json:"domain,omitempty"`
+	Password            *string                  `json:"password,omitempty"`
+	ReconnectNow        bool                     `json:"reconnectNow,omitempty"`
 	Width               int                      `json:"width,omitempty"`
 	Height              int                      `json:"height,omitempty"`
 	ScalePercent        int                      `json:"scalePercent,omitempty"`
@@ -226,6 +268,24 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 				})
 			}
 		}()
+	case "reconnect_session":
+		go func() {
+			if err := b.app.ReconnectActiveSession(); err != nil {
+				b.sendJSON(map[string]any{
+					"cmd":     "route_switch_failed",
+					"message": err.Error(),
+				})
+			}
+		}()
+	case "apply_network_config":
+		go func() {
+			if err := b.app.ApplyViewerNetworkConfig(cmd); err != nil {
+				b.sendJSON(map[string]any{
+					"cmd":     "route_switch_failed",
+					"message": err.Error(),
+				})
+			}
+		}()
 	case "save_display":
 		b.app.applyViewerDisplayUpdate(cmd)
 	case "disconnect":
@@ -334,15 +394,37 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 	}
 	var themeMode string
 	var lightTheme *bool
+	var poolEntries []viewerRelayPoolEntry
 	if b.app != nil {
 		m := b.app.GetUITheme()
 		lt := b.app.ResolveEffectiveIsLightTheme(m)
 		themeMode = m
 		lightTheme = &lt
+		poolEntries = b.app.viewerRelayPoolEntries()
 	}
+	if poolEntries == nil {
+		poolEntries = []viewerRelayPoolEntry{}
+	}
+	autoSw := view.AutoSwitchRelay
+	aggPunch := view.AggressivePunch
+	hasTok := view.HasTunnelToken
+	hasPw := view.HasPassword
 	b.sendJSON(viewerStatsPayload{
 		Cmd:                       "stats",
 		Connected:                 view.Active,
+		SessionProtocol:           view.SessionProtocol,
+		TransportMode:             view.TransportMode,
+		AutoSwitchRelay:           &autoSw,
+		AggressivePunch:           &aggPunch,
+		TunnelServer:              view.TunnelServer,
+		TunnelPort:                view.TunnelPort,
+		TunnelRoom:                view.TunnelRoom,
+		HasTunnelToken:            &hasTok,
+		HasPassword:               &hasPw,
+		Host:                      view.Host,
+		Port:                      view.Port,
+		RelayPoolIDs:              append([]string(nil), view.RelayPoolIDs...),
+		RelayPool:                 poolEntries,
 		ModeLabel:                 view.ModeLabel,
 		ActiveRoute:               view.ActiveRoute,
 		ActiveAddr:                view.ActiveAddr,
@@ -471,10 +553,14 @@ func (b *viewerSessionBridge) Close() {
 }
 
 func buildViewerInitPayload(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken string) viewerInitPayload {
-	return buildViewerInitPayloadWithTheme(profile, targetHost, targetPort, ctrlAddr, ctrlToken, uiThemeDark, false)
+	return buildViewerInitPayloadWithThemeAndPool(profile, targetHost, targetPort, ctrlAddr, ctrlToken, uiThemeDark, false, nil)
 }
 
 func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken, themeMode string, lightTheme bool) viewerInitPayload {
+	return buildViewerInitPayloadWithThemeAndPool(profile, targetHost, targetPort, ctrlAddr, ctrlToken, themeMode, lightTheme, nil)
+}
+
+func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken, themeMode string, lightTheme bool, pool []viewerRelayPoolEntry) viewerInitPayload {
 	cleanHost := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(targetHost, "["), "]"))
 	if targetPort <= 0 || targetPort > 65535 {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
@@ -482,6 +568,10 @@ func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost strin
 		} else {
 			targetPort = 3389
 		}
+	}
+	poolCopy := append([]viewerRelayPoolEntry(nil), pool...)
+	if poolCopy == nil {
+		poolCopy = []viewerRelayPoolEntry{}
 	}
 	return viewerInitPayload{
 		CtrlAddr:            ctrlAddr,
@@ -495,8 +585,17 @@ func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost strin
 		Username:            profile.Username,
 		Domain:              profile.Domain,
 		Password:            profile.Password,
+		HasPassword:         strings.TrimSpace(profile.Password) != "",
 		UnlockPassword:      profile.UnlockPassword,
 		TransportMode:       profile.TransportMode,
+		AutoSwitchRelay:     profile.AutoSwitchRelay,
+		AggressivePunch:     profile.AggressivePunch,
+		TunnelServer:        profile.TunnelServer,
+		TunnelPort:          profile.TunnelPort,
+		TunnelRoom:          profile.TunnelRoom,
+		HasTunnelToken:      strings.TrimSpace(profile.TunnelToken) != "",
+		RelayPoolIDs:        append([]string(nil), profile.RelayPoolIDs...),
+		RelayPool:           poolCopy,
 		Width:               profile.Width,
 		Height:              profile.Height,
 		ScalePercent:        profile.ScalePercent,
@@ -538,11 +637,13 @@ func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostPr
 
 	themeMode := uiThemeDark
 	isLight := false
+	var poolEntries []viewerRelayPoolEntry
 	if app != nil {
 		themeMode = app.GetUITheme()
 		isLight = app.ResolveEffectiveIsLightTheme(themeMode)
+		poolEntries = app.viewerRelayPoolEntries()
 	}
-	payload := buildViewerInitPayloadWithTheme(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight)
+	payload := buildViewerInitPayloadWithThemeAndPool(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight, poolEntries)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		bridge.Close()

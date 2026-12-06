@@ -60,6 +60,18 @@ do {
     app.delegate = delegate
     app.run()
 } catch {
-    fputs("ldq-remote-viewer: initialization failed: \(error.localizedDescription)\n", stderr)
+    let errText = error.localizedDescription
+    fputs("ldq-remote-viewer: initialization failed: \(errText)\n", stderr)
+    if isatty(STDERR_FILENO) == 0 && ProcessInfo.processInfo.environment["LDQ_NO_GUI_ALERTS"] != "1" {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "LDQ远程串流启动失败"
+        alert.informativeText = errText
+        alert.addButton(withTitle: "确定")
+        alert.runModal()
+    }
     exit(2)
 }

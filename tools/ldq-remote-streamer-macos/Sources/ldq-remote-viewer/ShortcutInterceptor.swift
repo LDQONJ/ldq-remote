@@ -71,6 +71,11 @@ final class ShortcutInterceptor {
 
     func setTempBypassed(_ bypassed: Bool) {
         stateLock.lock()
+        if tempBypassed == bypassed {
+            ctrlOptChordArmed = false
+            stateLock.unlock()
+            return
+        }
         tempBypassed = bypassed
         ctrlOptChordArmed = false
         stateLock.unlock()

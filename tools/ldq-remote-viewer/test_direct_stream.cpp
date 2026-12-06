@@ -2188,6 +2188,173 @@ void testSessionEndedProtocolAndHud() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testNetworkChannelConfigHudAndJson() {
+  // 1. JSON parsing & outbound payload serialization.
+  ViewerConfig cfg{};
+  const std::string initJson =
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p-net","sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","host":"10.0.0.5","port":3389,"username":"Administrator","tunnelRoom":"room-alpha","hasTunnelToken":true,"hasPassword":true,"autoSwitchRelay":true,"aggressivePunch":true,"relayPoolIds":["rp-1"],"relayPool":[{"id":"rp-1","name":"Relay HK","addr":"203.0.113.10:11010","p2pOnly":false},{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":false}]})";
+  assert(parseViewerConfigJson(initJson, cfg));
+  assert(cfg.tunnelRoom == "room-alpha");
+  assert(cfg.hasTunnelToken && cfg.hasPassword);
+  assert(cfg.autoSwitchRelay && cfg.aggressivePunch);
+  assert(cfg.relayPoolIds.size() == 1 && cfg.relayPoolIds[0] == "rp-1");
+  assert(cfg.relayPool.size() == 2 && cfg.relayPool[1].name == "Relay SG");
+
+  ControlMessage cm{};
+  const std::string statsJson =
+      R"({"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","autoSwitchRelay":false,"aggressivePunch":false,"tunnelRoom":"room-beta","hasTunnelToken":false,"hasPassword":false,"relayPoolIds":["rp-2"],"relayPool":[{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":true}]})";
+  assert(parseControlMessageJson(statsJson, cm));
+  assert(cm.cmd == "stats");
+  assert(cm.telemetry.hasAutoSwitchRelay && !cm.telemetry.autoSwitchRelay);
+  assert(cm.telemetry.hasAggressivePunch && !cm.telemetry.aggressivePunch);
+  assert(cm.telemetry.tunnelRoom == "room-beta");
+  assert(cm.telemetry.hasRelayPoolIds && cm.telemetry.relayPoolIds.size() == 1 && cm.telemetry.relayPoolIds[0] == "rp-2");
+  assert(cm.telemetry.hasRelayPool && cm.telemetry.relayPool.size() == 1 && cm.telemetry.relayPool[0].p2pOnly);
+
+  DesktopControlClient::NetworkConfigUpdate upd{};
+  upd.hasSessionProtocol = true;
+  upd.sessionProtocol = "RDP";
+  upd.hasTransportMode = true;
+  upd.transportMode = "RELAY_ONLY";
+  upd.hasAutoSwitchRelay = true;
+  upd.autoSwitchRelay = false;
+  upd.hasAggressivePunch = true;
+  upd.aggressivePunch = false;
+  upd.hasRelayPoolIds = true;
+  upd.relayPoolIds = {"rp-1", "rp-2"};
+  upd.hasTunnelRoom = true;
+  upd.tunnelRoom = "room-gamma";
+  upd.hasHost = true;
+  upd.host = "192.168.1.99";
+  upd.port = 13389;
+  upd.reconnectNow = true;
+  const std::string built = DesktopControlClient::buildApplyNetworkConfigJson(upd);
+  assert(built.find(R"("cmd":"apply_network_config")") != std::string::npos);
+  assert(built.find(R"("reconnectNow":true)") != std::string::npos);
+  assert(built.find(R"("sessionProtocol":"RDP")") != std::string::npos);
+  assert(built.find(R"("transportMode":"RELAY_ONLY")") != std::string::npos);
+  assert(built.find(R"("autoSwitchRelay":false)") != std::string::npos);
+  assert(built.find(R"("aggressivePunch":false)") != std::string::npos);
+  assert(built.find(R"("relayPoolIds":["rp-1","rp-2"])") != std::string::npos);
+  assert(built.find(R"("tunnelRoom":"room-gamma")") != std::string::npos);
+  assert(built.find(R"("host":"192.168.1.99")") != std::string::npos);
+  assert(built.find(R"("port":13389)") != std::string::npos);
+
+  // 2. Always-available quick transport switch fallback + blocker rules.
+  ViewerTelemetry emptyTel{};
+  emptyTel.connected = true;
+  ViewerConfig p2pCfg = cfg;
+  p2pCfg.transportMode = "P2P_FIRST";
+  auto qFallback = hud_fmt::resolveQuickTransportSwitch(p2pCfg, emptyTel);
+  assert(qFallback.available && qFallback.label == L"切至中继" && qFallback.targetKind == "relay-v4");
+
+  ViewerTelemetry relayTel = emptyTel;
+  relayTel.activeRoute = "relay-v4";
+  auto qBackP2p = hud_fmt::resolveQuickTransportSwitch(p2pCfg, relayTel);
+  assert(qBackP2p.available && qBackP2p.label == L"切回 P2P" && qBackP2p.targetKind == "p2p-v4");
+
+  ViewerConfig relayOnlyCfg = cfg;
+  relayOnlyCfg.transportMode = "RELAY_ONLY";
+  auto qToP2p = hud_fmt::resolveQuickTransportSwitch(relayOnlyCfg, relayTel);
+  assert(qToP2p.available && qToP2p.label == L"切至 P2P" && qToP2p.targetKind == "p2p-v4");
+
+  assert(!hud_fmt::validateNetworkChannelBlocker("DIRECT_STREAM", "DIRECT_TCP", "10.0.0.5", "Administrator", true, 1, false, true).empty());
+  assert(!hud_fmt::validateNetworkChannelBlocker("DIRECT_STREAM", "RELAY_ONLY", "10.0.0.5", "Administrator", true, 0, false, true).empty());
+  assert(hud_fmt::validateNetworkChannelBlocker("DIRECT_STREAM", "P2P_FIRST", "10.0.0.5", "Administrator", true, 0, false, true).empty());
+  assert(!hud_fmt::validateNetworkChannelBlocker("DIRECT_STREAM", "P2P_FIRST", "10.0.0.5", "Administrator", true, 0, false, false).empty());
+
+  // 3. HUD Page 3 ("网络与线路") top bar + collapsible "协议与通道参数" card.
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQViewerNetChannelTestOwner";
+  ::RegisterClassW(&wc);
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      100, 100, 1280, 860, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  int reconnectCount = 0;
+  int applyNetCount = 0;
+  DesktopControlClient::NetworkConfigUpdate lastApplied{};
+  HudCallbacks cb{};
+  cb.onReconnectSession = [&]() { ++reconnectCount; };
+  cb.onApplyNetworkConfig = [&](const DesktopControlClient::NetworkConfigUpdate& u) {
+    lastApplied = u;
+    ++applyNetCount;
+  };
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, std::move(cb)));
+  hud.updateState(cfg, emptyTel, 1920, 1080, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  hud.setActiveTab(3);
+
+  // Top 2 buttons both present even with empty routes & DIRECT_STREAM.
+  assert(hud.hasPanelHitLabel(L"切至中继"));
+  assert(hud.hasPanelHitLabel(L"重新连接"));
+  assert(hud.clickPanelItemForTest(L"重新连接"));
+  assert(reconnectCount == 1);
+
+  // "协议与通道参数" starts collapsed and sits above "TCP 端口映射".
+  assert(!hud.isProtocolConfigExpandedForTest());
+  assert(hud.hasPanelHitLabel(L"协议与通道参数"));
+  assert(hud.panelHitIndexForTest(L"协议与通道参数") < hud.panelHitIndexForTest(L"TCP 端口映射"));
+  assert(!hud.hasPanelHitLabel(L"应用并重连"));
+
+  // Expand "协议与通道参数".
+  assert(hud.clickPanelItemForTest(L"协议与通道参数"));
+  assert(hud.isProtocolConfigExpandedForTest());
+  assert(hud.hasPanelHitLabel(L"RDP"));
+  assert(hud.hasPanelHitLabel(L"串流模式"));
+  assert(hud.hasPanelHitLabel(L"UDP P2P"));
+  assert(hud.hasPanelHitLabel(L"服务器中继"));
+  assert(hud.hasPanelHitLabel(L"卡顿时自动切中继"));
+  assert(hud.hasPanelHitLabel(L"自动切换强力P2P打洞"));
+  assert(hud.hasPanelHitLabel(L"Relay HK"));
+
+  // Switch transport to RELAY_ONLY -> P2P-only switches hide & pending bar appears.
+  assert(hud.clickPanelItemForTest(L"服务器中继"));
+  assert(!hud.hasPanelHitLabel(L"卡顿时自动切中继"));
+  assert(hud.hasPanelHitLabel(L"还原"));
+  assert(hud.hasPanelHitLabel(L"应用并重连"));
+
+  // Revert hides pending bar and brings back P2P switches.
+  assert(hud.clickPanelItemForTest(L"还原"));
+  assert(!hud.hasPanelHitLabel(L"应用并重连"));
+  assert(hud.hasPanelHitLabel(L"卡顿时自动切中继"));
+
+  // Edit protocol -> RDP, toggle immediate P2P options, add rp-2 chip, then apply & reconnect.
+  assert(hud.clickPanelItemForTest(L"RDP"));
+  assert(hud.hasPanelHitLabel(L"RDP 直连"));
+  assert(hud.clickPanelItemForTest(L"卡顿时自动切中继"));
+  assert(applyNetCount == 1);
+  assert(!lastApplied.reconnectNow);
+  assert(lastApplied.hasAutoSwitchRelay && !lastApplied.autoSwitchRelay);
+
+  assert(hud.clickPanelItemForTest(L"自动切换强力P2P打洞"));
+  assert(applyNetCount == 2);
+  assert(!lastApplied.reconnectNow);
+  assert(lastApplied.hasAggressivePunch && !lastApplied.aggressivePunch);
+
+  assert(hud.clickPanelItemForTest(L"Relay SG"));
+  assert(hud.clickPanelItemForTest(L"应用并重连"));
+  assert(applyNetCount == 3);
+  assert(lastApplied.reconnectNow);
+  assert(lastApplied.hasSessionProtocol && lastApplied.sessionProtocol == "RDP");
+  assert(lastApplied.hasTransportMode && lastApplied.transportMode == "P2P_FIRST");
+  assert(lastApplied.hasAutoSwitchRelay && !lastApplied.autoSwitchRelay);
+  assert(lastApplied.hasAggressivePunch && !lastApplied.aggressivePunch);
+  assert(lastApplied.hasRelayPoolIds && lastApplied.relayPoolIds.size() == 2);
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 void testSoftwareRenderAndNv12Simd(bool headless) {
   using namespace ldq_viewer::stream;
 
@@ -2723,6 +2890,7 @@ int main(int argc, char** argv) {
     testPortForwardHudAndJson();
     testFileTransferHudAndProtocolJson();
     testSessionEndedProtocolAndHud();
+    testNetworkChannelConfigHudAndJson();
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

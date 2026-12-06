@@ -155,6 +155,16 @@ type RemoteClientSessionView struct {
 	ProfileName     string                      `json:"profileName,omitempty"`
 	SessionProtocol string                      `json:"sessionProtocol,omitempty"`
 	TransportMode   string                      `json:"transportMode,omitempty"`
+	AutoSwitchRelay bool                        `json:"autoSwitchRelay"`
+	AggressivePunch bool                        `json:"aggressivePunch"`
+	TunnelServer    string                      `json:"tunnelServer,omitempty"`
+	TunnelPort      int                         `json:"tunnelPort,omitempty"`
+	TunnelRoom      string                      `json:"tunnelRoom,omitempty"`
+	HasTunnelToken  bool                        `json:"hasTunnelToken,omitempty"`
+	HasPassword     bool                        `json:"hasPassword,omitempty"`
+	Host            string                      `json:"host,omitempty"`
+	Port            int                         `json:"port,omitempty"`
+	RelayPoolIDs    []string                    `json:"relayPoolIds,omitempty"`
 	TargetEndpoint  string                      `json:"targetEndpoint,omitempty"`
 	ModeLabel       string                      `json:"modeLabel,omitempty"`
 	ActiveRoute     string                      `json:"activeRoute,omitempty"`
@@ -991,6 +1001,7 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	}
 
 	if liveSess != nil {
+		liveSess.SetAutoSwitchRelay(norm.AutoSwitchRelay)
 		liveSess.SetAggressivePunch(norm.AggressivePunch && norm.TransportMode == TransportP2PFirst)
 	}
 	if liveHub != nil && raw.PortForwards != nil {
@@ -1550,26 +1561,268 @@ func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
 	return a.GetRemoteClientSnapshot()
 }
 
+func (a *App) viewerRelayPoolEntries() []viewerRelayPoolEntry {
+	if a == nil {
+		return nil
+	}
+	st, err := a.ensureRelayPoolBootstrapped(nil, false)
+	if err != nil {
+		a.relayPoolMu.Lock()
+		st, _, err = loadRelayPoolStateFromPath(a.relayPoolFilePath())
+		a.relayPoolMu.Unlock()
+		if err != nil {
+			return nil
+		}
+	}
+	out := make([]viewerRelayPoolEntry, 0, len(st.Entries))
+	for _, e := range st.Entries {
+		out = append(out, viewerRelayPoolEntry{
+			ID:      e.ID,
+			Name:    e.Name,
+			Addr:    e.Addr,
+			P2POnly: e.P2POnly,
+		})
+	}
+	return out
+}
+
 func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
 	active := a.activeClient
-	if active == nil || active.sess == nil {
+	if active == nil {
 		a.clientMu.Unlock()
-		return RemoteClientSnapshot{}, errors.New("当前连接未使用 P2P/中继隧道，无法切换线路")
+		return RemoteClientSnapshot{}, errors.New("当前没有进行中的远控连接")
 	}
 	sess := active.sess
+	prof := active.profile
 	a.clientMu.Unlock()
 
 	cleanKind := strings.TrimSpace(routeKind)
 	cleanAddr := strings.TrimSpace(routeAddr)
+	lowerKind := strings.ToLower(cleanKind)
+
+	if sess == nil {
+		if prof.TransportMode == TransportDirectTCP {
+			nextMode := TransportP2PFirst
+			if strings.HasPrefix(lowerKind, "relay") {
+				nextMode = TransportRelayOnly
+			}
+			if err := a.ApplyViewerNetworkConfig(viewerInboundCmd{
+				Cmd:           "apply_network_config",
+				TransportMode: &nextMode,
+				ReconnectNow:  true,
+			}); err != nil {
+				return RemoteClientSnapshot{}, err
+			}
+			return a.GetRemoteClientSnapshot()
+		}
+		return RemoteClientSnapshot{}, errors.New("当前连接未使用 P2P/中继隧道，无法切换线路")
+	}
+
 	if err := sess.ValidateRouteSwitch(cleanKind, cleanAddr); err != nil {
 		return RemoteClientSnapshot{}, err
 	}
 
-	if err := a.rebuildActiveTunnel(active, cleanKind, cleanAddr, "已手动切换通信线路，RDP 会话将自动恢复"); err != nil {
+	if prof.TransportMode == TransportRelayOnly &&
+		(strings.HasPrefix(lowerKind, "p2p") || strings.HasPrefix(lowerKind, "lan") || strings.HasPrefix(lowerKind, "direct")) {
+		a.clientMu.Lock()
+		if a.activeClient == active && !active.closed {
+			active.profile.TransportMode = TransportP2PFirst
+			updated := active.profile
+			a.clientMu.Unlock()
+			a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), updated)
+		} else {
+			a.clientMu.Unlock()
+		}
+	}
+
+	if err := a.rebuildActiveTunnel(active, cleanKind, cleanAddr, "已手动切换通信线路，会话将自动恢复"); err != nil {
 		return RemoteClientSnapshot{}, err
 	}
 	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) ReconnectActiveSession() error {
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil || active.closed {
+		a.clientMu.Unlock()
+		return errors.New("当前没有进行中的远控连接")
+	}
+	prof := active.profile
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+
+	if prof.TransportMode == TransportDirectTCP {
+		if bridge != nil {
+			p := prof.Port
+			if p <= 0 {
+				p = 3389
+			}
+			bridge.SendReconnect(prof.Host, p)
+		}
+		return nil
+	}
+	return a.rebuildActiveTunnel(active, "", "", "正在重新连接远控会话")
+}
+
+func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
+	a.clientMu.Lock()
+	active := a.activeClient
+	if active == nil || active.closed {
+		a.clientMu.Unlock()
+		return errors.New("当前没有进行中的远控连接")
+	}
+	prev := active.profile
+	a.clientMu.Unlock()
+
+	candidate := prev
+	if cmd.SessionProtocol != nil {
+		nextProto := normalizeSessionProtocol(*cmd.SessionProtocol)
+		if tunnel.NormalizeHostOS(prev.HostOS) == "darwin" && nextProto != SessionProtocolDirectStream {
+			return errors.New("macOS 被控端仅支持视频串流模式")
+		}
+		candidate.SessionProtocol = nextProto
+	}
+	if cmd.TransportMode != nil {
+		candidate.TransportMode = normalizeTransportMode(*cmd.TransportMode)
+	}
+	if candidate.SessionProtocol == SessionProtocolDirectStream && candidate.TransportMode == TransportDirectTCP {
+		candidate.TransportMode = TransportP2PFirst
+	}
+	if cmd.AutoSwitchRelay != nil {
+		candidate.AutoSwitchRelay = *cmd.AutoSwitchRelay
+	}
+	if cmd.AggressivePunch != nil {
+		candidate.AggressivePunch = *cmd.AggressivePunch
+	}
+	if cmd.RelayPoolIDs != nil {
+		candidate.RelayPoolIDs = append([]string(nil), (*cmd.RelayPoolIDs)...)
+		if len(candidate.RelayPoolIDs) == 0 {
+			candidate.RelayServers = nil
+			candidate.TunnelServer = ""
+			candidate.TunnelServerToken = ""
+		} else {
+			a.relayPoolMu.Lock()
+			st, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+			a.relayPoolMu.Unlock()
+			if poolErr != nil {
+				return poolErr
+			}
+			relays, validIDs := expandPoolIDsToRelayServers(st.Entries, candidate.RelayPoolIDs)
+			candidate.RelayPoolIDs = validIDs
+			candidate.RelayServers = relays
+			candidate.TunnelServer = tunnel.RelayServerAddrsString(relays, candidate.TunnelPort)
+			candidate.TunnelServerToken = uniformTokenFromRelayEntries(relays)
+		}
+	} else if cmd.TunnelServer != nil {
+		candidate.TunnelServer = strings.TrimSpace(*cmd.TunnelServer)
+		candidate.RelayServers = nil
+		candidate.RelayPoolIDs = nil
+	}
+	if cmd.TunnelRoom != nil {
+		cleanRoom := strings.TrimSpace(*cmd.TunnelRoom)
+		if cleanRoom != "" {
+			candidate.TunnelRoom = cleanRoom
+		}
+	}
+	if cmd.Host != nil {
+		candidate.Host = strings.TrimSpace(*cmd.Host)
+	}
+	if cmd.Port != nil && *cmd.Port > 0 && *cmd.Port <= 65535 {
+		candidate.Port = *cmd.Port
+	}
+	if cmd.Username != nil {
+		candidate.Username = strings.TrimSpace(*cmd.Username)
+	}
+	if cmd.Domain != nil {
+		candidate.Domain = strings.TrimSpace(*cmd.Domain)
+	}
+	if cmd.Password != nil && *cmd.Password != "" {
+		candidate.Password = *cmd.Password
+	}
+
+	norm := normalizeRemoteProfile(candidate)
+	norm.UpdatedAtMs = time.Now().UnixMilli()
+
+	if norm.TransportMode == TransportDirectTCP {
+		if norm.SessionProtocol == SessionProtocolDirectStream {
+			return errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
+		}
+		if norm.Host == "" {
+			return errors.New("RDP 直连模式请填写被控电脑 IP 或域名")
+		}
+	} else {
+		if norm.TunnelToken == "" {
+			return errors.New("未配对主机请先填写房间密钥，或使用配对自动同步密钥")
+		}
+		if norm.TransportMode == TransportRelayOnly && norm.TunnelServer == "" && len(norm.RelayServers) == 0 {
+			return errors.New("当前为「中继模式」，请至少选择一个中转节点")
+		}
+		if norm.TunnelServer == "" && len(norm.RelayServers) == 0 {
+			return errors.New("隧道模式请至少选择一个中转服务器（可在「设置」中添加）")
+		}
+	}
+
+	if norm.TransportMode == TransportRelayOnly && prev.TransportMode != TransportRelayOnly {
+		a.clientMu.Lock()
+		curSess := active.sess
+		a.clientMu.Unlock()
+		if curSess != nil {
+			if err := curSess.ValidateRouteSwitch("relay-v4", ""); err != nil {
+				return err
+			}
+		}
+	}
+
+	protocolChanged := norm.SessionProtocol != prev.SessionProtocol
+	credentialsChanged := norm.SessionProtocol == SessionProtocolRDP &&
+		(norm.Username != prev.Username || norm.Domain != prev.Domain || norm.Password != prev.Password)
+	transportModeChanged := norm.TransportMode != prev.TransportMode
+	tunnelChanged := norm.TransportMode != TransportDirectTCP &&
+		(norm.TunnelServer != prev.TunnelServer || norm.TunnelRoom != prev.TunnelRoom)
+	directTargetChanged := norm.TransportMode == TransportDirectTCP &&
+		(norm.Host != prev.Host || norm.Port != prev.Port)
+
+	a.clientMu.Lock()
+	if a.activeClient != active || active.closed {
+		a.clientMu.Unlock()
+		return errors.New("会话已关闭")
+	}
+	active.profile = norm
+	liveSess := active.sess
+	liveBridge := active.viewerBridge
+	hostUpdating := active.hostUpdating
+	a.clientMu.Unlock()
+
+	a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), norm)
+
+	if liveSess != nil {
+		liveSess.SetAutoSwitchRelay(norm.AutoSwitchRelay)
+		liveSess.SetAggressivePunch(norm.AggressivePunch && norm.TransportMode == TransportP2PFirst)
+	}
+
+	needProcessRestart := protocolChanged ||
+		credentialsChanged ||
+		prev.TransportMode == TransportDirectTCP ||
+		norm.TransportMode == TransportDirectTCP ||
+		directTargetChanged
+	if needProcessRestart {
+		go func(profileID string) {
+			_, _ = a.ConnectRemoteHost(profileID)
+		}(norm.ID)
+		return nil
+	}
+
+	needTunnelRebuild := cmd.ReconnectNow || transportModeChanged || tunnelChanged
+	if needTunnelRebuild && !hostUpdating {
+		return a.rebuildActiveTunnel(active, "", "", "已应用新通道参数，正在重新连接")
+	}
+
+	if liveBridge != nil {
+		liveBridge.SendStats(a.buildSessionViewSnapshot(active))
+	}
+	return nil
 }
 
 func (a *App) SetActiveClientAggressivePunch(enabled bool) {
@@ -1637,9 +1890,12 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 	if profile.TransportMode == TransportRelayOnly {
 		mode = tunnel.ModeRelay
 	}
-	// If switching explicitly to a relay route during P2P_FIRST, keep mode consistent so Dial prioritizes relay.
-	if prefRoute == "relay-v4" || prefRoute == "relay-v6" {
+	// Honor explicit route preference so P2P <-> Relay switches override profile default mode during Dial.
+	lowerPrefRoute := strings.ToLower(strings.TrimSpace(prefRoute))
+	if lowerPrefRoute == "relay-v4" || lowerPrefRoute == "relay-v6" {
 		mode = tunnel.ModeRelay
+	} else if strings.HasPrefix(lowerPrefRoute, "p2p") || strings.HasPrefix(lowerPrefRoute, "lan") || strings.HasPrefix(lowerPrefRoute, "direct") {
+		mode = tunnel.ModeP2P
 	}
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
@@ -2669,6 +2925,16 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		ProfileName:        active.profile.Name,
 		SessionProtocol:    active.profile.SessionProtocol,
 		TransportMode:      active.profile.TransportMode,
+		AutoSwitchRelay:    active.profile.AutoSwitchRelay,
+		AggressivePunch:    active.profile.AggressivePunch,
+		TunnelServer:       active.profile.TunnelServer,
+		TunnelPort:         active.profile.TunnelPort,
+		TunnelRoom:         active.profile.TunnelRoom,
+		HasTunnelToken:     strings.TrimSpace(active.profile.TunnelToken) != "",
+		HasPassword:        strings.TrimSpace(active.profile.Password) != "",
+		Host:               active.profile.Host,
+		Port:               active.profile.Port,
+		RelayPoolIDs:       append([]string(nil), active.profile.RelayPoolIDs...),
 		LocalPort:          active.localPort,
 		LocalStreamPort:    active.localStreamPort,
 		RdpRunning:         active.rdpCmd != nil && active.rdpCmd.Process != nil && active.rdpCmd.ProcessState == nil,

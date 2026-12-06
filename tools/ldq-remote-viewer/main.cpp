@@ -1485,6 +1485,39 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->hud.setLightTheme(nextLight);
               }
             }
+            if (m.telemetry.hasNetworkConfig) {
+              app->cfg.sessionProtocol = m.telemetry.sessionProtocol;
+              app->cfg.transportMode = m.telemetry.transportMode;
+            }
+            if (m.telemetry.hasAutoSwitchRelay) {
+              app->cfg.autoSwitchRelay = m.telemetry.autoSwitchRelay;
+            }
+            if (m.telemetry.hasAggressivePunch) {
+              app->cfg.aggressivePunch = m.telemetry.aggressivePunch;
+            }
+            if (!m.telemetry.tunnelServer.empty()) {
+              app->cfg.tunnelServer = m.telemetry.tunnelServer;
+            }
+            if (m.telemetry.tunnelPort > 0) {
+              app->cfg.tunnelPort = m.telemetry.tunnelPort;
+            }
+            if (!m.telemetry.tunnelRoom.empty()) {
+              app->cfg.tunnelRoom = m.telemetry.tunnelRoom;
+            }
+            app->cfg.hasTunnelToken = app->cfg.hasTunnelToken || m.telemetry.hasTunnelToken;
+            app->cfg.hasPassword = app->cfg.hasPassword || m.telemetry.hasPassword;
+            if (!m.telemetry.host.empty() && app->cfg.transportMode == "DIRECT_TCP") {
+              app->cfg.host = m.telemetry.host;
+            }
+            if (m.telemetry.port > 0 && app->cfg.transportMode == "DIRECT_TCP") {
+              app->cfg.port = m.telemetry.port;
+            }
+            if (m.telemetry.hasRelayPoolIds) {
+              app->cfg.relayPoolIds = m.telemetry.relayPoolIds;
+            }
+            if (m.telemetry.hasRelayPool) {
+              app->cfg.relayPool = m.telemetry.relayPool;
+            }
             if (m.telemetry.hasPortForwards) {
               app->cfg.portForwards = m.telemetry.portForwards;
             }
@@ -1847,22 +1880,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
   };
   hudCb.onReconnectSession = [&]() {
-    if (!app->isDirectStream) {
-      KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
-      app->rdpRecoverAttempts = 0;
-      app->isConnecting = true;
+    if (!app->cfg.ctrlAddr.empty() && app->cfg.transportMode != "DIRECT_TCP") {
       if (app->hostUpdatingStartedTick == 0) {
         app->hostUpdatingStartedTick = GetTickCount64();
         app->hostUpdatingWaitSec = 0;
       }
-      app->statusNotice = "正在重新连接";
+      setTransientStatusNotice(app.get(), "正在重新连接", 5000);
+      app->ctrl.sendReconnectSession();
       refreshHudState(app.get());
-      app->rdp.reconnectTarget(
-          app->cfg.host,
-          app->cfg.port,
-          static_cast<uint32_t>(app->rdp.currentWidth()),
-          static_cast<uint32_t>(app->rdp.currentHeight()));
+      return;
     }
+    if (app->isDirectStream) {
+      if (!app->cfg.host.empty() && app->cfg.port > 0) {
+        if (app->hostUpdatingStartedTick == 0) {
+          app->hostUpdatingStartedTick = GetTickCount64();
+          app->hostUpdatingWaitSec = 0;
+        }
+        setTransientStatusNotice(app.get(), "正在重新连接", 5000);
+        app->directStream.reconnect(app->cfg.host, app->cfg.port);
+        refreshHudState(app.get());
+      }
+      return;
+    }
+    KillTimer(app->mainHwnd, kTimerRdpAutoRecover);
+    app->rdpRecoverAttempts = 0;
+    app->isConnecting = true;
+    if (app->hostUpdatingStartedTick == 0) {
+      app->hostUpdatingStartedTick = GetTickCount64();
+      app->hostUpdatingWaitSec = 0;
+    }
+    app->statusNotice = "正在重新连接";
+    refreshHudState(app.get());
+    app->rdp.reconnectTarget(
+        app->cfg.host,
+        app->cfg.port,
+        static_cast<uint32_t>(app->rdp.currentWidth()),
+        static_cast<uint32_t>(app->rdp.currentHeight()));
   };
   hudCb.onApplyDisplay = [&](int w, int h, int sc) {
     applyRequestedDisplay(app.get(), w, h, sc);
@@ -1890,6 +1943,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     setTransientStatusNotice(app.get(), "正在切换传输线路", 5000);
     app->ctrl.sendSwitchRoute(kind, addr);
+  };
+  hudCb.onApplyNetworkConfig = [&](const ldq_viewer::DesktopControlClient::NetworkConfigUpdate& upd) {
+    if (upd.hasAutoSwitchRelay) {
+      app->cfg.autoSwitchRelay = upd.autoSwitchRelay;
+    }
+    if (upd.hasAggressivePunch) {
+      app->cfg.aggressivePunch = upd.aggressivePunch;
+    }
+    if (!upd.reconnectNow) {
+      setTransientStatusNotice(app.get(), "通道参数已保存生效", 3500);
+    } else {
+      setTransientStatusNotice(app.get(), "正在应用协议与通道参数并重新连接...", 5000);
+    }
+    app->ctrl.sendApplyNetworkConfig(upd);
+    refreshHudState(app.get());
   };
   hudCb.onApplyPortForwards = [&](const std::vector<ldq_viewer::PortForwardRule>& rules) {
     app->cfg.portForwards = ldq_viewer::normalizePortForwardRules(rules);

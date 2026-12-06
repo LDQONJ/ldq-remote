@@ -1917,3 +1917,190 @@ func TestResolveDesktopRecoveryDialPolicy(t *testing.T) {
 		t.Fatalf("expected relay profile policy to get 5s budget without skipping relays, got %+v", relayPol)
 	}
 }
+
+func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "net-cfg-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		Room:           "room-a",
+		Token:          "net-cfg-tok",
+		TargetAddr:     echoLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       t.TempDir(),
+		AutoPinClients: true,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	tmpDir := t.TempDir()
+	var (
+		bridgeConn  net.Conn
+		initPayload viewerInitPayload
+	)
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			initPayload = buildViewerInitPayloadWithThemeAndPool(p, hostAddr, port, bridge.Addr(), bridge.token, uiThemeDark, false, app.viewerRelayPoolEntries())
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(50 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	poolRes, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "测试中转",
+		Addr:  srv.Addr().String(),
+		Token: "net-cfg-tok",
+	})
+	if err != nil || len(poolRes.RelayPool) == 0 {
+		t.Fatalf("SaveRelayPoolEntry: err=%v pool=%+v", err, poolRes.RelayPool)
+	}
+	poolID := poolRes.RelayPool[0].ID
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              "net-cfg-1",
+		Name:            "NetCfg Host",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportP2PFirst,
+		AutoSwitchRelay: true,
+		AggressivePunch: true,
+		RelayPoolIDs:    []string{poolID},
+		TunnelPort:      srvPort,
+		TunnelRoom:      "room-a",
+		TunnelToken:     "net-cfg-tok",
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	if _, err := app.ConnectRemoteHost("net-cfg-1"); err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+	if !initPayload.AutoSwitchRelay || !initPayload.AggressivePunch || !initPayload.HasTunnelToken || len(initPayload.RelayPool) == 0 {
+		t.Fatalf("expected initPayload network metadata & relayPool, got %+v", initPayload)
+	}
+
+	reconnectCh := make(chan struct{}, 8)
+	statsModeCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(bridgeConn)
+		for sc.Scan() {
+			var msg struct {
+				Cmd           string `json:"cmd"`
+				TransportMode string `json:"transportMode"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil {
+				if msg.Cmd == "reconnect" {
+					reconnectCh <- struct{}{}
+				} else if msg.Cmd == "stats" && msg.TransportMode != "" {
+					select {
+					case statsModeCh <- msg.TransportMode:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	// 1) Hot-toggle autoSwitchRelay=false and aggressivePunch=false without tunnel rebuild.
+	autoOff := false
+	aggOff := false
+	if err := app.ApplyViewerNetworkConfig(viewerInboundCmd{
+		Cmd:             "apply_network_config",
+		AutoSwitchRelay: &autoOff,
+		AggressivePunch: &aggOff,
+	}); err != nil {
+		t.Fatalf("ApplyViewerNetworkConfig toggle: %v", err)
+	}
+	snap1, err := app.GetRemoteClientSnapshot()
+	if err != nil || snap1.Session.AutoSwitchRelay || snap1.Session.AggressivePunch {
+		t.Fatalf("expected updated AutoSwitchRelay=false/AggressivePunch=false in session view, got %+v (err=%v)", snap1.Session, err)
+	}
+
+	// 2) Switch to RELAY_ONLY + ReconnectNow must persist mode, rebuild tunnel, and notify viewer reconnect.
+	relayMode := TransportRelayOnly
+	if err := app.ApplyViewerNetworkConfig(viewerInboundCmd{
+		Cmd:           "apply_network_config",
+		TransportMode: &relayMode,
+		RelayPoolIDs:  &[]string{poolID},
+		ReconnectNow:  true,
+	}); err != nil {
+		t.Fatalf("ApplyViewerNetworkConfig relay: %v", err)
+	}
+	select {
+	case <-reconnectCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected reconnect IPC after switching transport mode")
+	}
+
+	// 3) ReconnectActiveSession triggers fresh tunnel reconnect cleanly.
+	if err := app.ReconnectActiveSession(); err != nil {
+		t.Fatalf("ReconnectActiveSession: %v", err)
+	}
+	select {
+	case <-reconnectCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected reconnect IPC from ReconnectActiveSession")
+	}
+}

@@ -213,13 +213,52 @@ inline bool isTargetRouteRelayDisabled(
   return isSessionRelayDisabled(telemetry);
 }
 
+inline std::wstring formatProtocolShortLabel(const std::string& sessionProtocol) {
+  return (sessionProtocol == "DIRECT_STREAM") ? L"串流模式" : L"RDP";
+}
+
+inline std::wstring formatTransportShortLabel(const std::string& transportMode) {
+  if (transportMode == "RELAY_ONLY") return L"服务器中继";
+  if (transportMode == "DIRECT_TCP") return L"RDP 直连";
+  return L"UDP P2P";
+}
+
+inline std::wstring validateNetworkChannelBlocker(
+    const std::string& sessionProtocol,
+    const std::string& transportMode,
+    const std::string& host,
+    const std::string& username,
+    bool hasPassword,
+    size_t selectedRelayCount,
+    bool hasLegacyFallbackRelay,
+    bool hasTunnelToken) {
+  if (sessionProtocol == "RDP" && (username.empty() || !hasPassword)) {
+    return L"切换为 RDP 模式前请先填写用户名和登录密码";
+  }
+  if (transportMode == "DIRECT_TCP") {
+    if (sessionProtocol == "DIRECT_STREAM") {
+      return L"串流模式不支持无隧道 IP 直连，请选择 UDP P2P 或服务器中继";
+    }
+    if (host.empty()) {
+      return L"RDP 直连模式请先填写被控电脑 IP / 域名";
+    }
+    return {};
+  }
+  if (selectedRelayCount == 0 && !hasLegacyFallbackRelay) {
+    if (transportMode == "RELAY_ONLY") {
+      return L"当前为「中继模式」，请至少选择一个中转节点";
+    }
+    if (!hasTunnelToken) {
+      return L"未配对主机请至少选择一个中转节点";
+    }
+  }
+  return {};
+}
+
 inline QuickTransportSwitch resolveQuickTransportSwitch(
     const ViewerConfig& cfg,
     const ViewerTelemetry& telemetry) {
   QuickTransportSwitch out{};
-  if (cfg.transportMode == "DIRECT_TCP" && telemetry.routes.empty()) {
-    return out;
-  }
   bool relayActive = isRelayRouteActive(cfg, telemetry);
   const RouteItem* bestCandidate = nullptr;
   const RouteItem* firstDisabledRelay = nullptr;
@@ -238,9 +277,13 @@ inline QuickTransportSwitch resolveQuickTransportSwitch(
     }
   }
   if (!bestCandidate) {
-    if (!relayActive && (telemetry.relayDisabled || firstDisabledRelay != nullptr)) {
-      out.available = true;
-      out.relayDisabled = true;
+    out.available = true;
+    if (relayActive) {
+      out.targetKind = "p2p-v4";
+      out.targetAddr = "";
+      out.label = (cfg.transportMode == "P2P_FIRST") ? L"切回 P2P" : L"切至 P2P";
+    } else {
+      out.relayDisabled = telemetry.relayDisabled || (firstDisabledRelay != nullptr);
       out.targetKind = firstDisabledRelay ? firstDisabledRelay->kind : "relay-v4";
       out.targetAddr = firstDisabledRelay ? firstDisabledRelay->addr : "";
       out.label = L"切至中继";

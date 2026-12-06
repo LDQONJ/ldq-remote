@@ -33,6 +33,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var currentStreamH: Int = 1080
     private var hasVideoInfo: Bool = false
     private var hasReceivedFirstFrame: Bool = false
+    private var hasEstablishedSession: Bool = false
+    private var isHostUpdatingState: Bool = false
+    private var isSessionEndedState: Bool = false
     private var shuttingDown: Bool = false
 
     init(config: ViewerConfig) {
@@ -68,6 +71,18 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         startNetworkPathMonitor()
         startScreenParametersObserver()
         syncInterceptorAndWindowSize()
+
+        if (config.host.isEmpty || config.port <= 0) && controlClient == nil {
+            hudController.showAlertModal(
+                title: "LDQ远程串流启动失败",
+                message: "未提供有效的远程桌面主机地址或连接端口，请从主程序重新发起连接。",
+                badgeText: "启动失败",
+                isDanger: true,
+                buttonTitle: "退出"
+            ) { [weak self] in
+                self?.performShutdownAndTerminate(notifyBridge: true)
+            }
+        }
 
         if config.fullscreen {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -164,6 +179,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     // MARK: - ViewerHudActionDelegate
 
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool) {
+        let interceptChanged = (config.interceptSystemKeys != newConfig.interceptSystemKeys)
         config = newConfig
         if sendToRemote {
             streamClient.applyConfig(newConfig)
@@ -173,6 +189,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         updateWindowAspectConstraint()
         syncInterceptorAndWindowSize()
+        if interceptChanged && (!newConfig.interceptSystemKeys || shortcutInterceptor.isAccessibilityTrusted) {
+            hudController.notifyInterceptToggled(
+                enabled: newConfig.interceptSystemKeys,
+                accessibilityGranted: shortcutInterceptor.isAccessibilityTrusted
+            )
+        }
     }
 
     func hudDidRequestSwitchRoute(kind: String, addr: String) {
@@ -223,6 +245,25 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestRetryReconnect() {
+        if isSessionEndedState {
+            hudController.setModalRetryFeedback("正在重新接管...")
+            controlClient?.sendRetryReconnect()
+            if controlClient == nil && !config.host.isEmpty && config.port > 0 {
+                isSessionEndedState = false
+                streamClient.reconnect(host: config.host, port: config.port)
+            }
+            return
+        }
+        if isHostUpdatingState {
+            hudController.setModalRetryFeedback("正在检测服务状态")
+            controlClient?.sendRetryReconnect()
+            if controlClient == nil && !config.host.isEmpty && config.port > 0 {
+                isHostUpdatingState = false
+                streamClient.reconnect(host: config.host, port: config.port)
+            }
+            return
+        }
+        hudController.setModalRetryFeedback("正在重新连接")
         controlClient?.sendRetryReconnect()
         if !config.host.isEmpty && config.port > 0 {
             streamClient.reconnect(host: config.host, port: config.port)
@@ -231,6 +272,51 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func hudDidRequestDisconnect() {
         performShutdownAndTerminate(notifyBridge: true)
+    }
+
+    func hudDidRequestReconnectSession() {
+        isHostUpdatingState = false
+        isSessionEndedState = false
+        hasVideoInfo = false
+        hasReceivedFirstFrame = false
+        hudController.setPanelOpen(false)
+        hudController.setModalState(.reconnecting(message: "正在重新建立远控连接..."))
+        if let ctrl = controlClient {
+            ctrl.sendReconnectSession()
+        } else if !config.host.isEmpty && config.port > 0 {
+            streamClient.reconnect(host: config.host, port: config.port)
+        }
+    }
+
+    func hudDidRequestApplyNetworkConfig(_ update: ViewerNetworkConfigUpdate) {
+        if let autoSw = update.autoSwitchRelay {
+            config.autoSwitchRelay = autoSw
+        }
+        if let agg = update.aggressivePunch {
+            config.aggressivePunch = agg
+        }
+        if update.reconnectNow {
+            if let proto = update.sessionProtocol, !proto.isEmpty {
+                config.sessionProtocol = proto
+            }
+            if let mode = update.transportMode, !mode.isEmpty {
+                config.transportMode = mode
+            }
+            if let ids = update.relayPoolIds {
+                config.relayPoolIds = ids
+            }
+            if let room = update.tunnelRoom, !room.isEmpty {
+                config.tunnelRoom = room
+            }
+            isHostUpdatingState = false
+            isSessionEndedState = false
+            hasVideoInfo = false
+            hasReceivedFirstFrame = false
+            hudController.setPanelOpen(false)
+            hudController.setModalState(.reconnecting(message: "正在应用网络与通道配置并重连..."))
+        }
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
+        controlClient?.sendApplyNetworkConfig(update)
     }
 
     func hudDidRequestRotateResolution() {
@@ -324,8 +410,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self?.config.interceptSystemKeys ?? false
         }
         canvasView.onFilesDropped = { [weak self] paths in
-            self?.controlClient?.sendUploadDroppedFiles(paths: paths)
-            self?.hudController.showToast("正在上传 \(paths.count) 个项目到远程桌面...")
+            guard let self, !paths.isEmpty, self.config.transportMode != "DIRECT_TCP" else { return }
+            self.controlClient?.sendUploadDroppedFiles(paths: paths)
+            let msg = "已开始上传 \(paths.count) 项到被控端桌面"
+            self.hudController.showToast(msg, duration: 3.2)
+            self.hudController.setTransientStatusNotice(msg, duration: 4.5)
         }
         canvasView.onCanvasClicked = { [weak self] in
             guard let self, self.shortcutInterceptor.isTempBypassed else { return }
@@ -342,15 +431,26 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         shortcutInterceptor.onTempBypassChanged = { [weak self] bypassed in
             self?.hudController.setInterceptTempBypassed(bypassed)
         }
+        shortcutInterceptor.onAccessibilityMissing = { [weak self] in
+            guard let self else { return }
+            let msg = "未授予系统“辅助功能”权限，Cmd/全局快捷键拦截暂无法生效"
+            self.hudController.showToast(msg, duration: 4.0)
+            self.hudController.setTransientStatusNotice(msg, duration: 6.0)
+        }
 
         streamClient.onConnectionStateChanged = { [weak self] connected, text in
             guard let self else { return }
-            if !connected {
-                self.hasVideoInfo = false
-                self.hasReceivedFirstFrame = false
-                self.hudController.setModalState(.reconnecting(message: text))
-            } else if !self.hasReceivedFirstFrame {
-                self.hudController.setModalState(.connecting(message: text))
+            guard !self.isSessionEndedState && !self.isHostUpdatingState else { return }
+            if !connected || !self.hasReceivedFirstFrame {
+                if !connected {
+                    self.hasVideoInfo = false
+                    self.hasReceivedFirstFrame = false
+                }
+                if self.hasEstablishedSession {
+                    self.hudController.setModalState(.reconnecting(message: text))
+                } else {
+                    self.hudController.setModalState(.connecting(message: text))
+                }
             }
         }
         streamClient.onVideoInfoChanged = { [weak self] info in
@@ -373,6 +473,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onFirstFrameRendered = { [weak self] in
             guard let self else { return }
+            self.isHostUpdatingState = false
+            self.isSessionEndedState = false
+            self.hasEstablishedSession = true
             self.hasReceivedFirstFrame = true
             self.hudController.setAdaptingResolution(false)
             self.hudController.setModalState(.hidden)
@@ -406,10 +509,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.hudController.showToast("HEVC 硬解异常，已自动切换到 H.264 兼容性模式")
         }
         streamClient.onHostUpdating = { [weak self] in
-            self?.hudController.setModalState(.hostUpdating(waitSec: 25, message: "主机正在更新组件，请稍候..."))
+            guard let self, !self.isSessionEndedState else { return }
+            self.isHostUpdatingState = true
+            self.hasReceivedFirstFrame = false
+            self.canvasView.clearAllInputState()
+            self.hudController.setModalState(.hostUpdating(waitSec: 0, message: "更新完成后将自动重连"))
         }
         streamClient.onSessionEnded = { [weak self] reason, by in
-            self?.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
+            guard let self else { return }
+            self.isSessionEndedState = true
+            self.isHostUpdatingState = false
+            self.hasVideoInfo = false
+            self.hasReceivedFirstFrame = false
+            self.canvasView.clearAllInputState()
+            self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
         }
         streamClient.onResolutionAdaptingChanged = { [weak self] adapting in
             self?.hudController.setAdaptingResolution(adapting)
@@ -429,6 +542,40 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             switch msg {
             case let .stats(tm, themeMode, lightTheme):
                 self.streamClient.updateRTT(tm.rttMs)
+                if let proto = tm.sessionProtocol, !proto.isEmpty {
+                    self.config.sessionProtocol = proto
+                }
+                if let mode = tm.transportMode, !mode.isEmpty {
+                    self.config.transportMode = mode
+                }
+                if let autoSw = tm.autoSwitchRelay {
+                    self.config.autoSwitchRelay = autoSw
+                }
+                if let agg = tm.aggressivePunch {
+                    self.config.aggressivePunch = agg
+                }
+                if let srv = tm.tunnelServer {
+                    self.config.tunnelServer = srv
+                }
+                if let port = tm.tunnelPort, port > 0 {
+                    self.config.tunnelPort = port
+                }
+                if let room = tm.tunnelRoom, !room.isEmpty {
+                    self.config.tunnelRoom = room
+                }
+                if let tok = tm.hasTunnelToken {
+                    self.config.hasTunnelToken = tok
+                }
+                if let pwd = tm.hasPassword {
+                    self.config.hasPassword = pwd
+                }
+                if let ids = tm.relayPoolIds {
+                    self.config.relayPoolIds = ids
+                }
+                if let pool = tm.relayPool {
+                    self.config.relayPool = pool
+                }
+                self.hudController.updateConfig(self.config, rebuildPanelIfOpen: false)
                 self.hudController.updateTelemetry(tm)
                 if let themeMode {
                     self.hudController.updateTheme(mode: themeMode, lightTheme: lightTheme)
@@ -444,6 +591,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
 
             case let .reconnect(host, port):
+                self.isHostUpdatingState = false
+                self.isSessionEndedState = false
                 self.config.host = host
                 self.config.port = port
                 self.hasVideoInfo = false
@@ -452,15 +601,31 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.streamClient.reconnect(host: host, port: port)
 
             case let .hostUpdating(waitSec, message):
+                guard !self.isSessionEndedState else { break }
+                self.isHostUpdatingState = true
+                self.hasReceivedFirstFrame = false
+                self.canvasView.clearAllInputState()
                 self.hudController.setModalState(.hostUpdating(waitSec: waitSec, message: message))
 
             case let .sessionEnded(reason, by, message):
+                self.isSessionEndedState = true
+                self.isHostUpdatingState = false
+                self.hasVideoInfo = false
+                self.hasReceivedFirstFrame = false
+                self.canvasView.clearAllInputState()
                 self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: message))
 
             case let .setIntercept(enabled):
+                let changed = (self.config.interceptSystemKeys != enabled)
                 self.config.interceptSystemKeys = enabled
                 self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                 self.syncInterceptorAndWindowSize()
+                if changed && (!enabled || self.shortcutInterceptor.isAccessibilityTrusted) {
+                    self.hudController.notifyInterceptToggled(
+                        enabled: enabled,
+                        accessibilityGranted: self.shortcutInterceptor.isAccessibilityTrusted
+                    )
+                }
 
             case let .setTheme(mode, lightTheme):
                 self.hudController.updateTheme(mode: mode, lightTheme: lightTheme)
@@ -489,9 +654,21 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.updateWindowAspectConstraint()
 
             case let .noticeAlert(cmd, message):
-                self.hudController.showToast(message)
-                if cmd == "route_switch_failed" || cmd == "port_forwards_failed" {
-                    self.hudController.setTransientStatusNotice(message)
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved: String
+                if !trimmed.isEmpty {
+                    resolved = trimmed
+                } else if cmd == "route_switch_failed" {
+                    resolved = "切换线路失败"
+                } else if cmd == "port_forwards_failed" {
+                    resolved = "端口映射设置失败"
+                } else {
+                    resolved = ""
+                }
+                if !resolved.isEmpty {
+                    let duration: TimeInterval = (cmd == "file_transfer_notice") ? 4.5 : 5.0
+                    self.hudController.showToast(resolved)
+                    self.hudController.setTransientStatusNotice(resolved, duration: duration)
                 }
 
             case .focus:

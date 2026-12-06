@@ -40,6 +40,9 @@ struct HudPalette {
     let dangerCardBorder: NSColor
     let dangerBtnBg: NSColor
     let dangerBtnHoverBg: NSColor
+    let waitConnectingBadgeBg: NSColor
+    let waitConnectingBadgeBd: NSColor
+    let waitCancelHoverBg: NSColor
     let selectedTileHoverBg: NSColor
     let scrim: NSColor
 
@@ -106,6 +109,9 @@ struct HudPalette {
         dangerCardBorder: NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 0.55),
         dangerBtnBg: NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 0.10),
         dangerBtnHoverBg: NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 0.22),
+        waitConnectingBadgeBg: NSColor(srgbRed: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.10),
+        waitConnectingBadgeBd: NSColor(srgbRed: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.30),
+        waitCancelHoverBg: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.08),
         selectedTileHoverBg: NSColor(srgbRed: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.92),
         scrim: NSColor(srgbRed: 9 / 255, green: 9 / 255, blue: 11 / 255, alpha: 0.72)
     )
@@ -140,6 +146,9 @@ struct HudPalette {
         dangerCardBorder: NSColor(srgbRed: 220 / 255, green: 38 / 255, blue: 38 / 255, alpha: 0.42),
         dangerBtnBg: NSColor(srgbRed: 220 / 255, green: 38 / 255, blue: 38 / 255, alpha: 0.08),
         dangerBtnHoverBg: NSColor(srgbRed: 220 / 255, green: 38 / 255, blue: 38 / 255, alpha: 0.16),
+        waitConnectingBadgeBg: NSColor(srgbRed: 24 / 255, green: 24 / 255, blue: 27 / 255, alpha: 0.07),
+        waitConnectingBadgeBd: NSColor(srgbRed: 24 / 255, green: 24 / 255, blue: 27 / 255, alpha: 0.22),
+        waitCancelHoverBg: NSColor(srgbRed: 229 / 255, green: 231 / 255, blue: 235 / 255, alpha: 1.0),
         selectedTileHoverBg: NSColor(srgbRed: 39 / 255, green: 39 / 255, blue: 42 / 255, alpha: 0.92),
         scrim: NSColor(srgbRed: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 0.56)
     )
@@ -552,6 +561,7 @@ final class CallbackButton: NSButton {
         case actionChip
         case primaryFill
         case danger
+        case neutralOutline
         case text
     }
 
@@ -634,6 +644,23 @@ final class CallbackButton: NSButton {
         applyStyle()
     }
 
+    func updateAppearance(
+        title: String? = nil,
+        variant: Variant? = nil,
+        palette: HudPalette? = nil
+    ) {
+        if let title {
+            buttonTitleText = title
+        }
+        if let variant {
+            self.variant = variant
+        }
+        if let palette {
+            buttonPalette = palette
+        }
+        applyStyle()
+    }
+
     override func mouseExited(with event: NSEvent) {
         _ = event
         hovered = false
@@ -674,6 +701,11 @@ final class CallbackButton: NSButton {
             fg = p.statusDanger
             bg = hovered ? p.dangerBtnHoverBg : p.dangerBtnBg
             border = p.dangerCardBorder
+            weight = .semibold
+        case .neutralOutline:
+            fg = p.textPrimary
+            bg = hovered ? p.waitCancelHoverBg : p.surfaceElevated
+            border = p.panelBorder
             weight = .semibold
         case .text:
             fg = hovered ? p.textPrimary : p.textSecondary

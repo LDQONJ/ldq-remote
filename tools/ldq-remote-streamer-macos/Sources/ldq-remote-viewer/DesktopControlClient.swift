@@ -114,6 +114,14 @@ final class DesktopControlClient {
         sendJSONObject(["cmd": "retry_reconnect"])
     }
 
+    func sendReconnectSession() {
+        sendJSONObject(["cmd": "reconnect_session"])
+    }
+
+    func sendApplyNetworkConfig(_ update: ViewerNetworkConfigUpdate) {
+        sendJSONObject(update.toJSONObject())
+    }
+
     // MARK: - Private Transport
 
     private func sendJSONObject(_ obj: [String: Any]) {

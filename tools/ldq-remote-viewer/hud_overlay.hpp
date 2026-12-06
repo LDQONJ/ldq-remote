@@ -25,6 +25,7 @@ struct HudCallbacks {
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
   std::function<void(const std::string& kind, const std::string& addr)> onSwitchRoute;
+  std::function<void(const DesktopControlClient::NetworkConfigUpdate&)> onApplyNetworkConfig;
   std::function<void(const std::vector<PortForwardRule>& rules)> onApplyPortForwards;
   std::function<void(bool enabled)> onToggleIntercept;
   std::function<void()> onResumeTempIntercept;
@@ -84,6 +85,7 @@ class HudOverlay {
     dragSliderIdx_ = -1;
     expandResPicker_ = false;
     expandScalePicker_ = false;
+    expandProtocolConfig_ = false;
     if (panelHwnd_) {
       rebuildLayouts(currentDpi());
       reposition();
@@ -110,6 +112,7 @@ class HudOverlay {
   int panelHeaderBottomForTest() const { return panelHeaderBottom_; }
   int panelTitleDividerYForTest() const { return panelTitleDividerY_; }
   bool isPortForwardExpandedForTest() const { return expandPortForward_; }
+  bool isProtocolConfigExpandedForTest() const { return expandProtocolConfig_; }
   bool hasPanelHitLabel(const std::wstring& exactLabel) const {
     for (const auto& item : panelHits_) {
       if (item.label == exactLabel) return true;
@@ -223,6 +226,15 @@ class HudOverlay {
       TOGGLE_STREAM_LOCK,
       TOGGLE_STREAM_BLOCK_INPUT,
       SWITCH_ROUTE,
+      TOGGLE_PROTOCOL_CONFIG_SECTION,
+      SET_DRAFT_PROTOCOL,
+      SET_DRAFT_TRANSPORT,
+      TOGGLE_AUTO_SWITCH_RELAY,
+      TOGGLE_AGGRESSIVE_PUNCH,
+      TOGGLE_RELAY_POOL_NODE,
+      EDIT_NETWORK_TEXT_PARAMS,
+      RESET_NETWORK_DRAFT,
+      APPLY_NETWORK_DRAFT,
       TOGGLE_PORT_FORWARD_SECTION,
       ADD_PORT_FORWARD_RULE,
       TOGGLE_PORT_FORWARD_RULE,
@@ -240,6 +252,8 @@ class HudOverlay {
       TAB,
       SWITCH_ROW,
       ROUTE_CHIP,
+      RELAY_POOL_CHIP,
+      PRIMARY_BTN,
       DANGER_BTN,
       HERO_TILE,
       NAV_ROW,
@@ -353,7 +367,11 @@ class HudOverlay {
   void updateSliderDrag(POINT pt, bool finish);
   void handlePanelClick(POINT pt);
   int hitTestPanel(POINT pt) const;
+  void syncNetworkDraftFromConfig(bool force);
+  bool hasPendingNetworkChanges() const;
+  std::wstring currentNetworkBlockerMessage() const;
   bool openPortForwardRuleDialog(const PortForwardRule* existing);
+  bool openNetworkParamsEditDialog(int kind);
 
   HWND ownerHwnd_ = nullptr;
   HWND netHudHwnd_ = nullptr;
@@ -389,7 +407,19 @@ class HudOverlay {
   int activeTab_ = 0;  // 0 = HOME, 1 = DISPLAY, 2 = SECURITY, 3 = NETWORK, 4 = MORE, 5 = INPUT
   bool expandResPicker_ = false;
   bool expandScalePicker_ = false;
+  bool expandProtocolConfig_ = false;
   bool expandPortForward_ = false;
+  bool networkDraftDirty_ = false;
+  std::string draftProtocol_ = "DIRECT_STREAM";
+  std::string draftTransportMode_ = "P2P_FIRST";
+  std::vector<std::string> draftRelayPoolIds_;
+  std::string draftTunnelRoom_ = "win-pc";
+  std::string draftHost_;
+  int draftPort_ = 3389;
+  std::string draftUsername_;
+  std::string draftDomain_;
+  std::string draftPassword_;
+  bool draftHasPassword_ = false;
   bool modalDialogOpen_ = false;
   bool draggingSlider_ = false;
   int dragSliderIdx_ = -1;

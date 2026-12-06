@@ -1530,6 +1530,7 @@ void HudOverlay::updateState(
   hostUpdatingWaitSec_ = max(0, hostUpdatingWaitSec);
   statusNotice_ = statusNotice;
   refreshNetworkLabelIfNeeded();
+  syncNetworkDraftFromConfig(false);
 
   if ((isSessionEnded_ || isHostUpdating_ || isReconnecting_) && panelOpen_) {
     closePanel();
@@ -2218,32 +2219,31 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     cy = innerY + scalePx(12, dpi);
   } else if (activeTab_ == 3) {
     // --- PAGE 3: 网络与线路 ---
+    syncNetworkDraftFromConfig(false);
     QuickTransportSwitch quick = hud_fmt::resolveQuickTransportSwitch(cfg_, telemetry_);
-    if (quick.available || !isStream) {
-      int ax = pad;
-      if (quick.available) {
-        int cw = measureTextPxDWrite(quick.label, fmtChip.Get()) + scalePx(26, dpi);
-        HitItem item{};
-        item.rc = {ax, cy, ax + cw, cy + chipH};
-        item.action = HitItem::Action::SWITCH_ROUTE;
-        item.style = HitItem::Style::ACTION_CHIP;
-        item.label = quick.label;
-        item.str1 = quick.targetKind;
-        item.str2 = quick.targetAddr;
-        item.arg1 = quick.relayDisabled ? 1 : 0;
-        panelHits_.push_back(item);
-        ax += cw + scalePx(8, dpi);
-      }
-      if (!isStream) {
-        int cw = measureTextPxDWrite(L"重新连接", fmtChip.Get()) + scalePx(26, dpi);
-        HitItem item{};
-        item.rc = {ax, cy, ax + cw, cy + chipH};
-        item.action = HitItem::Action::RECONNECT_SESSION;
-        item.style = HitItem::Style::ACTION_CHIP;
-        item.label = L"重新连接";
-        panelHits_.push_back(item);
-      }
-      cy += chipH + scalePx(12, dpi);
+    {
+      int actGap = scalePx(8, dpi);
+      int halfW = (contentW - actGap) / 2;
+      int actH = scalePx(34, dpi);
+
+      HitItem swItem{};
+      swItem.rc = {pad, cy, pad + halfW, cy + actH};
+      swItem.action = HitItem::Action::SWITCH_ROUTE;
+      swItem.style = HitItem::Style::ACTION_CHIP;
+      swItem.label = quick.label;
+      swItem.str1 = quick.targetKind;
+      swItem.str2 = quick.targetAddr;
+      swItem.arg1 = quick.relayDisabled ? 1 : 0;
+      panelHits_.push_back(swItem);
+
+      HitItem reItem{};
+      reItem.rc = {pad + halfW + actGap, cy, panelW_ - pad, cy + actH};
+      reItem.action = HitItem::Action::RECONNECT_SESSION;
+      reItem.style = HitItem::Style::ACTION_CHIP;
+      reItem.label = L"重新连接";
+      panelHits_.push_back(reItem);
+
+      cy += actH + scalePx(12, dpi);
     }
 
     addSecTitle(L"实时连接状态");
@@ -2381,6 +2381,296 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       inY += (maxRoutes > 0) ? (scalePx(10, dpi) - rGap) : scalePx(10, dpi);
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, inY}, scalePx(10, dpi), true});
       cy = inY + scalePx(12, dpi);
+    }
+
+    // --- 协议与通道参数 (Collapsible section above TCP 端口映射, aligned with Android) ---
+    {
+      int cardStart = cy;
+      int cardPadX = scalePx(12, dpi);
+      int innerY = cy + scalePx(4, dpi);
+      int navH = scalePx(38, dpi);
+      size_t protoCardIdx = panelCards_.size();
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      std::wstring protoSummary =
+          hud_fmt::formatProtocolShortLabel(draftProtocol_) + L" · " +
+          hud_fmt::formatTransportShortLabel(draftTransportMode_);
+      HitItem nav{};
+      nav.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+      nav.action = HitItem::Action::TOGGLE_PROTOCOL_CONFIG_SECTION;
+      nav.style = HitItem::Style::NAV_ROW;
+      nav.label = L"协议与通道参数";
+      nav.subLabel = protoSummary;
+      nav.selected = expandProtocolConfig_;
+      panelHits_.push_back(nav);
+      innerY += navH;
+
+      if (expandProtocolConfig_) {
+        panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY + scalePx(2, dpi)});
+        innerY += scalePx(10, dpi);
+        const int inLeft = pad + cardPadX;
+        const int inRight = panelW_ - pad - cardPadX;
+        const int innerW = inRight - inLeft;
+        const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
+        auto fmtSubWrap = createTextFormat(
+            static_cast<float>(scalePx(11, dpi)),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        if (!isMacHost) {
+          int segH = scalePx(34, dpi);
+          int innerPad = scalePx(3, dpi);
+          int sGap = scalePx(3, dpi);
+          RECT trackRc{inLeft, innerY, inRight, innerY + segH};
+          panelSegTracks_.push_back(trackRc);
+          const struct { const wchar_t* label; int arg; const char* code; } protoOpts[2] = {
+              {L"RDP", 0, "RDP"},
+              {L"串流模式", 1, "DIRECT_STREAM"},
+          };
+          int cellW = (innerW - innerPad * 2 - sGap) / 2;
+          for (int i = 0; i < 2; ++i) {
+            int x1 = trackRc.left + innerPad + i * (cellW + sGap);
+            int x2 = (i == 1) ? (trackRc.right - innerPad) : (x1 + cellW);
+            HitItem seg{};
+            seg.rc = {x1, trackRc.top + innerPad, x2, trackRc.bottom - innerPad};
+            seg.action = HitItem::Action::SET_DRAFT_PROTOCOL;
+            seg.style = HitItem::Style::SEG_ITEM;
+            seg.arg1 = protoOpts[i].arg;
+            seg.label = protoOpts[i].label;
+            seg.selected = (draftProtocol_ == protoOpts[i].code);
+            panelHits_.push_back(seg);
+          }
+          innerY += segH + scalePx(10, dpi);
+
+          if (draftProtocol_ == "RDP") {
+            int boxTop = innerY;
+            int btnW = scalePx(76, dpi);
+            int btnH = scalePx(28, dpi);
+            std::string credSummary = draftUsername_.empty() ? "未设置用户名" : draftUsername_;
+            if (!draftDomain_.empty()) credSummary += " (" + draftDomain_ + ")";
+            credSummary += draftHasPassword_ ? " · 密码已填" : " · 密码未填";
+            panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(22, dpi)},
+                                   L"Windows RDP 登录凭据", 2, 2, false});
+            panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(23, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(41, dpi)},
+                                   utf8ToWide(credSummary), 1, 0, false});
+            HitItem credBtn{};
+            credBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
+            credBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
+            credBtn.style = HitItem::Style::ACTION_CHIP;
+            credBtn.arg1 = 1;
+            credBtn.label = L"编辑凭据";
+            panelHits_.push_back(credBtn);
+            int boxBottom = boxTop + scalePx(48, dpi);
+            panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
+            innerY = boxBottom + scalePx(8, dpi);
+
+            if (draftUsername_.empty() || !draftHasPassword_) {
+              std::wstring warnTxt = L"切换为 RDP 模式前请先填写用户名和登录密码";
+              int wh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(warnTxt, fmtSubWrap.Get(), static_cast<float>(innerW)));
+              panelTexts_.push_back({{inLeft, innerY, inRight, innerY + wh}, warnTxt, 2, 4, false, false, true, true});
+              innerY += wh + scalePx(8, dpi);
+            }
+          }
+        } else {
+          panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(20, dpi)},
+                                 L"会话协议：低延迟视频串流（macOS 原生）", 2, 2, false});
+          innerY += scalePx(24, dpi);
+        }
+
+        // Transport mode selector chips
+        {
+          struct ModeSpec { const char* code; const wchar_t* label; };
+          std::vector<ModeSpec> modes;
+          modes.push_back({"P2P_FIRST", L"UDP P2P"});
+          modes.push_back({"RELAY_ONLY", L"服务器中继"});
+          if (draftProtocol_ == "RDP") {
+            modes.push_back({"DIRECT_TCP", L"RDP 直连"});
+          }
+          int mx = inLeft;
+          for (const auto& m : modes) {
+            int cw = measureTextPxDWrite(m.label, fmtChip.Get()) + scalePx(20, dpi);
+            if (mx + cw > inRight && mx > inLeft) {
+              mx = inLeft;
+              innerY += chipH + chipGap;
+            }
+            HitItem chip{};
+            chip.rc = {mx, innerY, mx + cw, innerY + chipH};
+            chip.action = HitItem::Action::SET_DRAFT_TRANSPORT;
+            chip.style = HitItem::Style::CHIP;
+            chip.str1 = m.code;
+            chip.label = m.label;
+            chip.selected = (draftTransportMode_ == m.code);
+            panelHits_.push_back(chip);
+            mx += cw + chipGap;
+          }
+          innerY += chipH + scalePx(10, dpi);
+        }
+
+        if (draftTransportMode_ == "P2P_FIRST") {
+          HitItem swAuto{};
+          swAuto.rc = {inLeft, innerY, inRight, innerY + scalePx(44, dpi)};
+          swAuto.action = HitItem::Action::TOGGLE_AUTO_SWITCH_RELAY;
+          swAuto.style = HitItem::Style::SWITCH_ROW;
+          swAuto.label = L"卡顿时自动切中继";
+          swAuto.subLabel = L"关闭后锁定 P2P 直连";
+          swAuto.selected = cfg_.autoSwitchRelay;
+          panelHits_.push_back(swAuto);
+          innerY += scalePx(46, dpi);
+
+          std::wstring aggSub = L"常规直连失败后自动探测 NAT 并升级穿透；中继下在后台温和尝试升级直连";
+          int subMaxW = max(scalePx(80, dpi), innerW - scalePx(56, dpi));
+          int subH = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(aggSub, fmtSubWrap.Get(), static_cast<float>(subMaxW)));
+          int aggRowH = scalePx(28, dpi) + subH;
+          HitItem swAgg{};
+          swAgg.rc = {inLeft, innerY, inRight, innerY + aggRowH};
+          swAgg.action = HitItem::Action::TOGGLE_AGGRESSIVE_PUNCH;
+          swAgg.style = HitItem::Style::SWITCH_ROW;
+          swAgg.label = L"自动切换强力P2P打洞";
+          swAgg.subLabel = aggSub;
+          swAgg.selected = cfg_.aggressivePunch;
+          panelHits_.push_back(swAgg);
+          innerY += aggRowH + scalePx(8, dpi);
+        }
+
+        if (draftTransportMode_ != "DIRECT_TCP") {
+          panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(18, dpi)}, L"中转节点", 1, 1, false});
+          innerY += scalePx(19, dpi);
+          std::wstring poolSub = (draftTransportMode_ == "P2P_FIRST")
+              ? L"可全不选以仅局域网直连（需已配对）"
+              : L"中继模式需至少选择一个节点";
+          panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(16, dpi)}, poolSub, 2, 2, false});
+          innerY += scalePx(22, dpi);
+
+          if (cfg_.relayPool.empty()) {
+            int empTop = innerY;
+            std::wstring empTxt = L"暂未配置中转节点，可在桌面端「设置」中添加";
+            int eh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(empTxt, fmtSubWrap.Get(), static_cast<float>(innerW - scalePx(20, dpi))));
+            int empBot = empTop + scalePx(16, dpi) + eh;
+            panelCards_.push_back({{inLeft, empTop, inRight, empBot}, scalePx(9, dpi), true});
+            panelTexts_.push_back({{inLeft + scalePx(10, dpi), empTop + scalePx(8, dpi), inRight - scalePx(10, dpi), empBot - scalePx(8, dpi)},
+                                   empTxt, 2, 2, false, false, true, true});
+            innerY = empBot + scalePx(8, dpi);
+          } else {
+            int rx = inLeft;
+            int rChipH = scalePx(30, dpi);
+            int rGap = scalePx(8, dpi);
+            for (const auto& entry : cfg_.relayPool) {
+              bool sel = (std::find(draftRelayPoolIds_.begin(), draftRelayPoolIds_.end(), entry.id) != draftRelayPoolIds_.end());
+              std::wstring wName = utf8ToWide(entry.name.empty() ? entry.addr : entry.name);
+              int cw = measureTextPxDWrite((sel ? L"✓ " : L"+ ") + wName, fmtChip.Get()) + scalePx(22, dpi);
+              if (rx + cw > inRight && rx > inLeft) {
+                rx = inLeft;
+                innerY += rChipH + rGap;
+              }
+              HitItem rChip{};
+              rChip.rc = {rx, innerY, min(inRight, rx + cw), innerY + rChipH};
+              rChip.action = HitItem::Action::TOGGLE_RELAY_POOL_NODE;
+              rChip.style = HitItem::Style::RELAY_POOL_CHIP;
+              rChip.str1 = entry.id;
+              rChip.label = wName;
+              rChip.selected = sel;
+              panelHits_.push_back(rChip);
+              rx += cw + rGap;
+            }
+            innerY += rChipH + scalePx(8, dpi);
+          }
+
+          if (draftRelayPoolIds_.empty() && cfg_.tunnelServer.empty()) {
+            std::wstring hint;
+            int colorRole = 1;
+            if (draftTransportMode_ == "RELAY_ONLY") {
+              hint = L"当前为「中继模式」，请至少选择一个中转节点";
+              colorRole = 4;
+            } else if (cfg_.hasTunnelToken) {
+              hint = L"未选中转节点：将作为「仅局域网」直连应用";
+            } else {
+              hint = L"未配对主机需至少选择一个中转节点";
+              colorRole = 4;
+            }
+            int hh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(hint, fmtSubWrap.Get(), static_cast<float>(innerW)));
+            panelTexts_.push_back({{inLeft, innerY, inRight, innerY + hh}, hint, 2, colorRole, false, false, true, true});
+            innerY += hh + scalePx(8, dpi);
+          }
+
+          // Room row box
+          int boxTop = innerY;
+          int btnW = scalePx(68, dpi);
+          int btnH = scalePx(28, dpi);
+          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(20, dpi)},
+                                 L"房间", 2, 2, false});
+          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(21, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(40, dpi)},
+                                 utf8ToWide(draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_), 4, 0, false});
+          HitItem roomBtn{};
+          roomBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
+          roomBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
+          roomBtn.style = HitItem::Style::ACTION_CHIP;
+          roomBtn.arg1 = 0;
+          roomBtn.label = L"修改房间";
+          panelHits_.push_back(roomBtn);
+          int boxBottom = boxTop + scalePx(46, dpi);
+          panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
+          innerY = boxBottom + scalePx(6, dpi);
+        } else {
+          // DIRECT_TCP target host + port box
+          int boxTop = innerY;
+          int btnW = scalePx(76, dpi);
+          int btnH = scalePx(28, dpi);
+          std::wstring dispTarget = draftHost_.empty()
+              ? L"未填写主机地址"
+              : utf8ToWide(draftHost_ + ":" + std::to_string(draftPort_ > 0 ? draftPort_ : 3389));
+          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(20, dpi)},
+                                 L"被控电脑 IP / 域名 · RDP 端口", 2, 2, false});
+          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(21, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(40, dpi)},
+                                 dispTarget, 4, 0, false});
+          HitItem hostBtn{};
+          hostBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
+          hostBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
+          hostBtn.style = HitItem::Style::ACTION_CHIP;
+          hostBtn.arg1 = 2;
+          hostBtn.label = L"修改目标";
+          panelHits_.push_back(hostBtn);
+          int boxBottom = boxTop + scalePx(46, dpi);
+          panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
+          innerY = boxBottom + scalePx(6, dpi);
+        }
+
+        if (hasPendingNetworkChanges()) {
+          panelDividers_.push_back({inLeft, inRight, innerY + scalePx(4, dpi)});
+          innerY += scalePx(12, dpi);
+          std::wstring blocker = currentNetworkBlockerMessage();
+          if (!blocker.empty()) {
+            int bh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(blocker, fmtSubWrap.Get(), static_cast<float>(innerW)));
+            panelTexts_.push_back({{inLeft, innerY, inRight, innerY + bh}, blocker, 2, 4, false, false, true, true});
+            innerY += bh + scalePx(8, dpi);
+          }
+          int bGap = scalePx(8, dpi);
+          int wReset = (innerW - bGap) * 4 / 11;
+          int fBtnH = scalePx(34, dpi);
+
+          HitItem rstBtn{};
+          rstBtn.rc = {inLeft, innerY, inLeft + wReset, innerY + fBtnH};
+          rstBtn.action = HitItem::Action::RESET_NETWORK_DRAFT;
+          rstBtn.style = HitItem::Style::ACTION_CHIP;
+          rstBtn.label = L"还原";
+          panelHits_.push_back(rstBtn);
+
+          HitItem appBtn{};
+          appBtn.rc = {inLeft + wReset + bGap, innerY, inRight, innerY + fBtnH};
+          appBtn.action = HitItem::Action::APPLY_NETWORK_DRAFT;
+          appBtn.style = HitItem::Style::PRIMARY_BTN;
+          appBtn.label = L"应用并重连";
+          appBtn.enabled = blocker.empty();
+          panelHits_.push_back(appBtn);
+
+          innerY += fBtnH + scalePx(4, dpi);
+        }
+      }
+
+      innerY += scalePx(4, dpi);
+      panelCards_[protoCardIdx].rc.bottom = innerY;
+      cy = innerY + scalePx(12, dpi);
     }
 
     // --- TCP Port Forwarding (Collapsible bottom section of 网络与线路) ---
@@ -3303,6 +3593,13 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
   auto fSecCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER);
   auto fBodyCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
   auto fTagCentered = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fSubWrap = createTextFormat(
+      static_cast<float>(scalePx(11, dpi)),
+      DWRITE_FONT_WEIGHT_NORMAL,
+      true,
+      DWRITE_TEXT_ALIGNMENT_LEADING,
+      DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+      /*noWrap=*/false);
   auto fSubRight = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
   auto fMonoRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
   auto fBodyRight = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -3588,6 +3885,29 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         drawTextD2D(rt, item.label, rc, fSecCentered.Get(), th.statusDanger);
         break;
       }
+      case HitItem::Style::PRIMARY_BTN: {
+        D2D1_COLOR_F bg = item.enabled ? (hover ? th.accentPrimaryHover : th.accentPrimary) : th.surfaceElevated;
+        D2D1_COLOR_F bd = item.enabled ? th.accentPrimary : th.hairlineBorder;
+        D2D1_COLOR_F fg = item.enabled ? th.accentOnPrimary : th.textMuted;
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(10, dpi)), bg, bd, 1.0f);
+        drawTextD2D(rt, item.label, rc, fSecCentered.Get(), fg);
+        break;
+      }
+      case HitItem::Style::RELAY_POOL_CHIP: {
+        D2D1_COLOR_F bg = item.selected ? th.surfaceElevated : (hover ? th.surfaceElevated : th.appBackground);
+        D2D1_COLOR_F bd = item.selected ? th.accentPrimary : (hover ? th.borderStrong : th.hairlineBorder);
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(9, dpi)), bg, bd, 1.0f);
+        std::wstring prefix = item.selected ? L"✓" : L"+";
+        float px = rc.left + static_cast<float>(scalePx(9, dpi));
+        float pw = static_cast<float>(scalePx(12, dpi));
+        drawTextD2D(rt, prefix, D2D1::RectF(px, rc.top, px + pw, rc.bottom), fSecCentered.Get(),
+                    item.selected ? th.statusSuccess : th.textMuted);
+        D2D1_RECT_F txtRc{px + pw + static_cast<float>(scalePx(4, dpi)), rc.top,
+                          rc.right - static_cast<float>(scalePx(8, dpi)), rc.bottom};
+        drawTextD2D(rt, item.label, txtRc, item.selected ? fSecCentered.Get() : fTag.Get(),
+                    item.selected ? th.textPrimary : th.textSecondary);
+        break;
+      }
       case HitItem::Style::CHIP: {
         D2D1_COLOR_F bg = item.selected ? th.accentPrimary : (hover ? th.surfaceElevated : th.appBackground);
         D2D1_COLOR_F fg = item.selected ? th.accentOnPrimary : (hover ? th.textPrimary : th.textSecondary);
@@ -3630,10 +3950,11 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
                                 textRight, rc.top + static_cast<float>(scalePx(24, dpi))),
                     fBody.Get(), item.enabled ? th.textPrimary : th.textMuted);
         if (!item.subLabel.empty()) {
+          bool tallSub = (rc.bottom - rc.top) > static_cast<float>(scalePx(54, dpi));
           drawTextD2D(rt, item.subLabel,
                       D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(24, dpi)),
                                   textRight, rc.bottom - static_cast<float>(scalePx(3, dpi))),
-                      fSub.Get(), th.textMuted);
+                      tallSub ? fSubWrap.Get() : fSub.Get(), th.textMuted);
         }
         D2D1_COLOR_F trBg = item.enabled ? (item.selected ? th.accentPrimary : th.appBackground) : th.surfaceElevated;
         D2D1_COLOR_F trBd = item.enabled ? (item.selected ? th.accentPrimary : th.borderStrong) : th.hairlineBorder;
@@ -3803,6 +4124,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
         dragSliderIdx_ = -1;
         expandResPicker_ = false;
         expandScalePicker_ = false;
+        expandProtocolConfig_ = false;
         rebuildPanelLayout(currentDpi());
         repositionPanel();
       }
@@ -3936,6 +4258,107 @@ void HudOverlay::handlePanelClick(POINT pt) {
       closePanelAnimated();
       if (callbacks_.onOpenFileTransfer) callbacks_.onOpenFileTransfer();
       return;
+    case HitItem::Action::TOGGLE_PROTOCOL_CONFIG_SECTION:
+      expandProtocolConfig_ = !expandProtocolConfig_;
+      hoverPanelIdx_ = -1;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::SET_DRAFT_PROTOCOL:
+      draftProtocol_ = (item.arg1 == 0) ? "RDP" : "DIRECT_STREAM";
+      if (draftProtocol_ == "DIRECT_STREAM" && draftTransportMode_ == "DIRECT_TCP") {
+        draftTransportMode_ = "P2P_FIRST";
+      }
+      networkDraftDirty_ = true;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::SET_DRAFT_TRANSPORT:
+      draftTransportMode_ = item.str1;
+      networkDraftDirty_ = true;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::TOGGLE_AUTO_SWITCH_RELAY: {
+      cfg_.autoSwitchRelay = !cfg_.autoSwitchRelay;
+      DesktopControlClient::NetworkConfigUpdate upd{};
+      upd.hasAutoSwitchRelay = true;
+      upd.autoSwitchRelay = cfg_.autoSwitchRelay;
+      upd.reconnectNow = false;
+      if (callbacks_.onApplyNetworkConfig) callbacks_.onApplyNetworkConfig(upd);
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    }
+    case HitItem::Action::TOGGLE_AGGRESSIVE_PUNCH: {
+      cfg_.aggressivePunch = !cfg_.aggressivePunch;
+      DesktopControlClient::NetworkConfigUpdate upd{};
+      upd.hasAggressivePunch = true;
+      upd.aggressivePunch = cfg_.aggressivePunch;
+      upd.reconnectNow = false;
+      if (callbacks_.onApplyNetworkConfig) callbacks_.onApplyNetworkConfig(upd);
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    }
+    case HitItem::Action::TOGGLE_RELAY_POOL_NODE: {
+      auto it = std::find(draftRelayPoolIds_.begin(), draftRelayPoolIds_.end(), item.str1);
+      if (it != draftRelayPoolIds_.end()) {
+        draftRelayPoolIds_.erase(it);
+      } else {
+        draftRelayPoolIds_.push_back(item.str1);
+      }
+      networkDraftDirty_ = true;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    }
+    case HitItem::Action::EDIT_NETWORK_TEXT_PARAMS:
+      openNetworkParamsEditDialog(item.arg1);
+      return;
+    case HitItem::Action::RESET_NETWORK_DRAFT:
+      networkDraftDirty_ = false;
+      syncNetworkDraftFromConfig(true);
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::APPLY_NETWORK_DRAFT: {
+      if (!currentNetworkBlockerMessage().empty()) return;
+      DesktopControlClient::NetworkConfigUpdate upd{};
+      upd.hasSessionProtocol = true;
+      upd.sessionProtocol = draftProtocol_;
+      upd.hasTransportMode = true;
+      upd.transportMode = draftTransportMode_;
+      upd.hasAutoSwitchRelay = true;
+      upd.autoSwitchRelay = cfg_.autoSwitchRelay;
+      upd.hasAggressivePunch = true;
+      upd.aggressivePunch = cfg_.aggressivePunch;
+      if (draftTransportMode_ != "DIRECT_TCP") {
+        upd.hasRelayPoolIds = true;
+        upd.relayPoolIds = draftRelayPoolIds_;
+        upd.hasTunnelRoom = true;
+        upd.tunnelRoom = draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_;
+      } else {
+        upd.hasHost = true;
+        upd.host = draftHost_;
+        upd.port = draftPort_ > 0 ? draftPort_ : 3389;
+      }
+      if (draftProtocol_ == "RDP") {
+        upd.hasUsername = true;
+        upd.username = draftUsername_;
+        upd.hasDomain = true;
+        upd.domain = draftDomain_;
+        if (!draftPassword_.empty()) {
+          upd.hasPassword = true;
+          upd.password = draftPassword_;
+        }
+      }
+      upd.reconnectNow = true;
+      networkDraftDirty_ = false;
+      closePanel();
+      if (callbacks_.onApplyNetworkConfig) callbacks_.onApplyNetworkConfig(upd);
+      return;
+    }
     case HitItem::Action::TOGGLE_PORT_FORWARD_SECTION:
       expandPortForward_ = !expandPortForward_;
       hoverPanelIdx_ = -1;
@@ -5164,6 +5587,493 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
     }
     rebuildLayouts(currentDpi());
     reposition();
+    return true;
+  }
+  return false;
+}
+
+void HudOverlay::syncNetworkDraftFromConfig(bool force) {
+  if (!force && networkDraftDirty_) {
+    draftHasPassword_ = !cfg_.password.empty() || cfg_.hasPassword || !draftPassword_.empty();
+    return;
+  }
+  draftProtocol_ = cfg_.sessionProtocol.empty() ? "RDP" : cfg_.sessionProtocol;
+  draftTransportMode_ = cfg_.transportMode.empty() ? "P2P_FIRST" : cfg_.transportMode;
+  draftRelayPoolIds_ = cfg_.relayPoolIds;
+  draftTunnelRoom_ = cfg_.tunnelRoom.empty() ? "win-pc" : cfg_.tunnelRoom;
+  draftHost_ = (cfg_.transportMode == "DIRECT_TCP") ? cfg_.host : "";
+  draftPort_ = (cfg_.port > 0) ? cfg_.port : 3389;
+  draftUsername_ = cfg_.username;
+  draftDomain_ = cfg_.domain;
+  if (force) {
+    draftPassword_.clear();
+  }
+  draftHasPassword_ = !cfg_.password.empty() || cfg_.hasPassword || !draftPassword_.empty();
+}
+
+bool HudOverlay::hasPendingNetworkChanges() const {
+  if (!networkDraftDirty_) return false;
+  std::string curProto = cfg_.sessionProtocol.empty() ? "RDP" : cfg_.sessionProtocol;
+  std::string curTransport = cfg_.transportMode.empty() ? "P2P_FIRST" : cfg_.transportMode;
+  std::string curRoom = cfg_.tunnelRoom.empty() ? "win-pc" : cfg_.tunnelRoom;
+  if (draftProtocol_ != curProto || draftTransportMode_ != curTransport) return true;
+  if (draftTransportMode_ != "DIRECT_TCP") {
+    if (draftRelayPoolIds_ != cfg_.relayPoolIds) return true;
+    std::string normRoom = draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_;
+    if (normRoom != curRoom) return true;
+  } else {
+    if (draftHost_ != cfg_.host || draftPort_ != (cfg_.port > 0 ? cfg_.port : 3389)) return true;
+  }
+  if (draftProtocol_ == "RDP") {
+    if (draftUsername_ != cfg_.username || draftDomain_ != cfg_.domain || !draftPassword_.empty()) return true;
+  }
+  return false;
+}
+
+std::wstring HudOverlay::currentNetworkBlockerMessage() const {
+  bool legacyRelayOk = cfg_.relayPool.empty() && !cfg_.tunnelServer.empty();
+  return hud_fmt::validateNetworkChannelBlocker(
+      draftProtocol_,
+      draftTransportMode_,
+      draftHost_,
+      draftUsername_,
+      draftHasPassword_,
+      draftRelayPoolIds_.size(),
+      legacyRelayOk,
+      cfg_.hasTunnelToken);
+}
+
+namespace {
+
+struct NetParamsDlgState {
+  int kind = 0;  // 0=room, 1=creds, 2=direct host+port
+  bool lightTheme = false;
+  int dpi = 96;
+  bool done = false;
+  bool accepted = false;
+  int hoverHitIdx = -1;
+  bool pressedBtn = false;
+  int pressedHitIdx = -1;
+  int clientW = 390;
+  int clientH = 220;
+  int editTextH = 16;
+
+  HWND ed1 = nullptr;
+  HWND ed2 = nullptr;
+  HWND ed3 = nullptr;
+  HWND focusedEdit = nullptr;
+  HFONT font = nullptr;
+  HBRUSH editBgBrush = nullptr;
+  COLORREF editBgColorRef = RGB(10, 10, 12);
+  COLORREF editTextColorRef = RGB(244, 244, 245);
+  COLORREF editMutedColorRef = RGB(113, 113, 122);
+  ComPtr<ID2D1HwndRenderTarget> rt;
+  std::wstring errorMsg;
+
+  std::string out1;
+  std::string out2;
+  std::string out3;
+
+  RECT rcHeaderTitle{};
+  RECT rcHeaderSub{};
+  int dividerY = 0;
+  RECT rcCard{};
+  RECT rcLbl1{};
+  RECT rcBox1{};
+  RECT rcLbl2{};
+  RECT rcBox2{};
+  RECT rcLbl3{};
+  RECT rcBox3{};
+  RECT rcErrorBox{};
+  RECT rcCancelBtn{};
+  RECT rcSaveBtn{};
+};
+
+void layoutNetParamsDialog(HWND dlg, NetParamsDlgState* st, bool repositionEdits) {
+  if (!st) return;
+  auto sc = [&](int px) { return hud_fmt::scalePx96(px, st->dpi); };
+  const int W = sc(390);
+  const int padX = sc(16);
+  const int cardPadX = sc(12);
+  const int cardPadY = sc(12);
+  const int lblH = sc(16);
+  const int boxH = sc(34);
+  int y = sc(14);
+
+  st->rcHeaderTitle = {padX, y, W - padX, y + sc(22)};
+  y += sc(23);
+  st->rcHeaderSub = {padX, y, W - padX, y + sc(17)};
+  y += sc(22);
+  st->dividerY = y;
+  y += sc(10);
+
+  int cardTop = y;
+  int inX = padX + cardPadX;
+  int inW = (W - padX * 2) - cardPadX * 2;
+  int inY = cardTop + cardPadY;
+
+  st->rcLbl1 = {inX, inY, inX + inW, inY + lblH};
+  inY += lblH + sc(5);
+  st->rcBox1 = {inX, inY, inX + inW, inY + boxH};
+  inY += boxH;
+  st->rcLbl2 = {};
+  st->rcBox2 = {};
+  st->rcLbl3 = {};
+  st->rcBox3 = {};
+
+  if (st->kind == 1 || st->kind == 2) {
+    inY += sc(10);
+    st->rcLbl2 = {inX, inY, inX + inW, inY + lblH};
+    inY += lblH + sc(5);
+    st->rcBox2 = {inX, inY, inX + inW, inY + boxH};
+    inY += boxH;
+  }
+  if (st->kind == 1) {
+    inY += sc(10);
+    st->rcLbl3 = {inX, inY, inX + inW, inY + lblH};
+    inY += lblH + sc(5);
+    st->rcBox3 = {inX, inY, inX + inW, inY + boxH};
+    inY += boxH;
+  }
+
+  inY += cardPadY;
+  st->rcCard = {padX, cardTop, W - padX, inY};
+  y = inY;
+
+  if (!st->errorMsg.empty()) {
+    y += sc(10);
+    st->rcErrorBox = {padX, y, W - padX, y + sc(34)};
+    y += sc(34);
+  } else {
+    st->rcErrorBox = {};
+  }
+
+  y += sc(12);
+  int btnH = sc(34);
+  int saveW = sc(92);
+  int cancelW = sc(78);
+  int btnGap = sc(8);
+  st->rcSaveBtn = {W - padX - saveW, y, W - padX, y + btnH};
+  st->rcCancelBtn = {st->rcSaveBtn.left - btnGap - cancelW, y, st->rcSaveBtn.left - btnGap, y + btnH};
+  y += btnH + sc(14);
+  st->clientW = W;
+  st->clientH = y;
+
+  if (dlg && repositionEdits) {
+    auto placeEdit = [&](HWND ed, const RECT& rc) {
+      if (!ed) return;
+      if (rc.right <= rc.left) {
+        ::ShowWindow(ed, SW_HIDE);
+        return;
+      }
+      int eh = min(max(sc(16), st->editTextH), max(sc(16), static_cast<int>(rc.bottom - rc.top) - sc(6)));
+      int ey = static_cast<int>(rc.top) + (static_cast<int>(rc.bottom - rc.top) - eh) / 2;
+      ::MoveWindow(ed, static_cast<int>(rc.left) + sc(10), ey,
+                   max(sc(20), static_cast<int>(rc.right - rc.left) - sc(20)), eh, TRUE);
+      ::ShowWindow(ed, SW_SHOW);
+    };
+    placeEdit(st->ed1, st->rcBox1);
+    placeEdit(st->ed2, st->rcBox2);
+    placeEdit(st->ed3, st->rcBox3);
+  }
+}
+
+void renderNetParamsDialog(HWND hwnd, NetParamsDlgState* st) {
+  if (!st) return;
+  D2DContext& d2d = getD2D();
+  if (!d2d.init()) return;
+  RECT cli{};
+  ::GetClientRect(hwnd, &cli);
+  int cw = max(1, static_cast<int>(cli.right - cli.left));
+  int ch = max(1, static_cast<int>(cli.bottom - cli.top));
+  if (!st->rt) {
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(cw, ch));
+    if (FAILED(d2d.d2dFactory->CreateHwndRenderTarget(props, hprops, &st->rt)) || !st->rt) return;
+  } else {
+    st->rt->Resize(D2D1::SizeU(cw, ch));
+  }
+  ID2D1RenderTarget* rt = st->rt.Get();
+  const HudThemeColors& th = activeHudTheme(st->lightTheme);
+  auto scF = [&](int px) { return static_cast<float>(hud_fmt::scalePx96(px, st->dpi)); };
+  auto rcF = [](const RECT& r) {
+    return D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                       static_cast<float>(r.right), static_cast<float>(r.bottom));
+  };
+  auto fTitle = createTextFormat(scF(15), DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  auto fLabel = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_MEDIUM);
+  auto fSub = createTextFormat(scF(11), DWRITE_FONT_WEIGHT_NORMAL);
+  auto fBtnBold = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  auto fBtnReg = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  const wchar_t* title = (st->kind == 1) ? L"编辑 Windows RDP 凭据" : (st->kind == 2 ? L"修改 RDP 直连目标" : L"修改传输通道房间");
+  const wchar_t* sub = L"修改后将在卡片内点击「应用并重连」时生效";
+
+  rt->BeginDraw();
+  D2D1_COLOR_F bgOpaque = th.panelSurface;
+  bgOpaque.a = 1.0f;
+  rt->Clear(bgOpaque);
+
+  drawTextD2D(rt, title, rcF(st->rcHeaderTitle), fTitle.Get(), th.textPrimary);
+  drawTextD2D(rt, sub, rcF(st->rcHeaderSub), fSub.Get(), th.textMuted);
+  ComPtr<ID2D1SolidColorBrush> divBr;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(th.hairlineBorder, &divBr)) && divBr) {
+    float dy = std::floor(static_cast<float>(st->dividerY)) + 0.5f;
+    rt->DrawLine({0.0f, dy}, {static_cast<float>(cw), dy}, divBr.Get(), 1.0f);
+  }
+  fillAndStrokeRoundedRect(rt, rcF(st->rcCard), scF(11), th.surfaceSubtle, th.hairlineBorder, 1.0f);
+
+  auto drawInputBox = [&](const RECT& rc, HWND ed) {
+    bool foc = (ed != nullptr && st->focusedEdit == ed);
+    fillAndStrokeRoundedRect(rt, rcF(rc), scF(8), th.appBackground,
+                             foc ? (st->lightTheme ? rgba(113, 113, 122, 0.95f) : rgba(161, 161, 170, 0.85f)) : th.hairlineBorder,
+                             foc ? 1.25f : 1.0f);
+  };
+  if (st->kind == 0) {
+    drawTextD2D(rt, L"房间名称", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox1, st->ed1);
+  } else if (st->kind == 1) {
+    drawTextD2D(rt, L"Windows 用户名", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox1, st->ed1);
+    drawTextD2D(rt, L"域（可选）", rcF(st->rcLbl2), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox2, st->ed2);
+    drawTextD2D(rt, L"Windows RDP 登录密码（留空保持原密码）", rcF(st->rcLbl3), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox3, st->ed3);
+  } else {
+    drawTextD2D(rt, L"被控电脑 IP / 域名", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox1, st->ed1);
+    drawTextD2D(rt, L"RDP 端口", rcF(st->rcLbl2), fLabel.Get(), th.textSecondary);
+    drawInputBox(st->rcBox2, st->ed2);
+  }
+
+  fillAndStrokeRoundedRect(rt, rcF(st->rcCancelBtn), scF(8),
+                           (st->hoverHitIdx == 0) ? th.chipHoverBg : th.surfaceElevated,
+                           (st->hoverHitIdx == 0) ? th.textSecondary : th.hairlineBorder, 1.0f);
+  drawTextD2D(rt, L"取消", rcF(st->rcCancelBtn), fBtnReg.Get(), th.textPrimary);
+
+  D2D1_COLOR_F saveFill = (st->hoverHitIdx == 1) ? th.accentPrimaryHover : th.accentPrimary;
+  fillAndStrokeRoundedRect(rt, rcF(st->rcSaveBtn), scF(8), saveFill, saveFill, 1.0f);
+  drawTextD2D(rt, L"确定", rcF(st->rcSaveBtn), fBtnBold.Get(), th.accentOnPrimary);
+
+  if (rt->EndDraw() == D2DERR_RECREATE_TARGET) st->rt.Reset();
+}
+
+LRESULT CALLBACK netParamsDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<NetParamsDlgState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      st = static_cast<NetParamsDlgState*>(cs->lpCreateParams);
+      ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+      return TRUE;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      ::BeginPaint(hwnd, &ps);
+      renderNetParamsDialog(hwnd, st);
+      ::EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_CTLCOLOREDIT:
+      if (st && st->editBgBrush) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        ::SetBkColor(hdc, st->editBgColorRef);
+        ::SetTextColor(hdc, st->editTextColorRef);
+        return reinterpret_cast<LRESULT>(st->editBgBrush);
+      }
+      break;
+    case WM_MOUSEMOVE:
+      if (st) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        int hit = ::PtInRect(&st->rcCancelBtn, pt) ? 0 : (::PtInRect(&st->rcSaveBtn, pt) ? 1 : -1);
+        if (hit != st->hoverHitIdx) {
+          st->hoverHitIdx = hit;
+          ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (st) {
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (::PtInRect(&st->rcCancelBtn, pt)) {
+          st->accepted = false;
+          st->done = true;
+        } else if (::PtInRect(&st->rcSaveBtn, pt)) {
+          st->out1 = readControlUtf8(st->ed1);
+          st->out2 = readControlUtf8(st->ed2);
+          st->out3 = readControlUtf8(st->ed3);
+          st->accepted = true;
+          st->done = true;
+        }
+      }
+      return 0;
+    case WM_COMMAND: {
+      int id = LOWORD(wp);
+      int code = HIWORD(wp);
+      if (id == IDOK && st) {
+        st->out1 = readControlUtf8(st->ed1);
+        st->out2 = readControlUtf8(st->ed2);
+        st->out3 = readControlUtf8(st->ed3);
+        st->accepted = true;
+        st->done = true;
+        return 0;
+      }
+      if (id == IDCANCEL && st) {
+        st->accepted = false;
+        st->done = true;
+        return 0;
+      }
+      if (st && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+        st->focusedEdit = (code == EN_SETFOCUS) ? reinterpret_cast<HWND>(lp) : nullptr;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      break;
+    }
+    case WM_CLOSE:
+      if (st) {
+        st->accepted = false;
+        st->done = true;
+      }
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool HudOverlay::openNetworkParamsEditDialog(int kind) {
+  if (!hInst_) return false;
+  int dpi = currentDpi();
+  auto sc = [&](int px) { return scalePx(px, dpi); };
+
+  const wchar_t* kCls = L"LdqNetParamsEditDialogV1";
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  if (!GetClassInfoExW(hInst_, kCls, &wc)) {
+    wc.lpfnWndProc = netParamsDlgWndProc;
+    wc.hInstance = hInst_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kCls;
+    RegisterClassExW(&wc);
+  }
+
+  const HudThemeColors& th = activeHudTheme(lightTheme_);
+  NetParamsDlgState st{};
+  st.kind = kind;
+  st.lightTheme = lightTheme_;
+  st.dpi = dpi;
+  st.editBgColorRef = toColorRef(th.appBackground);
+  st.editTextColorRef = toColorRef(th.textPrimary);
+  st.editMutedColorRef = toColorRef(th.textMuted);
+  st.editBgBrush = ::CreateSolidBrush(st.editBgColorRef);
+  st.font = CreateFontW(-sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+  HBITMAP caretBmp = createPaddedCaretBitmap((dpi >= 192) ? 2 : 1, sc(18), sc(1), sc(16));
+  layoutNetParamsDialog(nullptr, &st, false);
+
+  DWORD dwStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+  DWORD dwExStyle = WS_EX_DLGMODALFRAME | (topmostApplied_ ? WS_EX_TOPMOST : 0);
+  RECT adj{0, 0, st.clientW, st.clientH};
+  ::AdjustWindowRectEx(&adj, dwStyle, FALSE, dwExStyle);
+  RECT parentRc{};
+  if (!ownerHwnd_ || !GetWindowRect(ownerHwnd_, &parentRc)) {
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &parentRc, 0);
+  }
+  int dlgW = adj.right - adj.left;
+  int dlgH = adj.bottom - adj.top;
+  int dlgX = parentRc.left + ((parentRc.right - parentRc.left) - dlgW) / 2;
+  int dlgY = parentRc.top + ((parentRc.bottom - parentRc.top) - dlgH) / 2;
+
+  modalDialogOpen_ = true;
+  if (ownerHwnd_) EnableWindow(ownerHwnd_, FALSE);
+  if (panelHwnd_) EnableWindow(panelHwnd_, FALSE);
+
+  HWND dlg = CreateWindowExW(
+      dwExStyle, kCls,
+      kind == 1 ? L"编辑 Windows RDP 凭据" : (kind == 2 ? L"修改 RDP 直连目标" : L"修改传输通道房间"),
+      dwStyle | WS_VISIBLE, dlgX, dlgY, dlgW, dlgH, ownerHwnd_ ? ownerHwnd_ : panelHwnd_, nullptr, hInst_, &st);
+  if (!dlg) {
+    if (caretBmp) DeleteObject(caretBmp);
+    if (st.font) DeleteObject(st.font);
+    if (st.editBgBrush) DeleteObject(st.editBgBrush);
+    if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
+    if (ownerHwnd_) EnableWindow(ownerHwnd_, TRUE);
+    modalDialogOpen_ = false;
+    return false;
+  }
+  applyDialogDwmTheme(dlg, lightTheme_);
+
+  auto createEd = [&](const std::wstring& val, DWORD extraStyle, const wchar_t* ph) {
+    HWND ed = CreateWindowExW(0, L"EDIT", val.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
+                              0, 0, 100, 20, dlg, nullptr, hInst_, nullptr);
+    if (ed && st.font) SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(st.font), TRUE);
+    attachPfEditMeta(ed, ph, st.editMutedColorRef, st.font, caretBmp, sc(2), sc(4));
+    return ed;
+  };
+  if (kind == 0) {
+    st.ed1 = createEd(utf8ToWide(draftTunnelRoom_), 0, L"win-pc");
+  } else if (kind == 1) {
+    st.ed1 = createEd(utf8ToWide(draftUsername_), 0, L"Administrator");
+    st.ed2 = createEd(utf8ToWide(draftDomain_), 0, L"可选");
+    st.ed3 = createEd(utf8ToWide(draftPassword_), ES_PASSWORD, draftHasPassword_ ? L"已配置，留空保持不变" : L"登录密码");
+  } else {
+    st.ed1 = createEd(utf8ToWide(draftHost_), 0, L"192.168.1.10");
+    st.ed2 = createEd(std::to_wstring(draftPort_ > 0 ? draftPort_ : 3389), ES_NUMBER, L"3389");
+  }
+
+  layoutNetParamsDialog(dlg, &st, true);
+  ::InvalidateRect(dlg, nullptr, FALSE);
+  SetFocus(st.ed1);
+
+  MSG msg{};
+  while (!st.done) {
+    BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+    if (gm <= 0) break;
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      st.accepted = false;
+      st.done = true;
+      break;
+    }
+    if (IsDialogMessageW(dlg, &msg)) continue;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  st.rt.Reset();
+  DestroyWindow(dlg);
+  if (caretBmp) DeleteObject(caretBmp);
+  if (st.font) DeleteObject(st.font);
+  if (st.editBgBrush) DeleteObject(st.editBgBrush);
+  if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
+  if (ownerHwnd_) {
+    EnableWindow(ownerHwnd_, TRUE);
+    SetForegroundWindow(ownerHwnd_);
+  }
+  if (panelHwnd_ && panelOpen_) SetForegroundWindow(panelHwnd_);
+  modalDialogOpen_ = false;
+
+  if (st.accepted) {
+    if (kind == 0) {
+      draftTunnelRoom_ = st.out1.empty() ? "win-pc" : st.out1;
+    } else if (kind == 1) {
+      draftUsername_ = st.out1;
+      draftDomain_ = st.out2;
+      if (!st.out3.empty()) {
+        draftPassword_ = st.out3;
+        draftHasPassword_ = true;
+      }
+    } else {
+      draftHost_ = st.out1;
+      int p = st.out2.empty() ? 3389 : std::atoi(st.out2.c_str());
+      if (p >= 1 && p <= 65535) draftPort_ = p;
+    }
+    networkDraftDirty_ = true;
+    rebuildPanelLayout(currentDpi());
+    repositionPanel();
     return true;
   }
   return false;

@@ -24,14 +24,6 @@ enum HudTab: Int, CaseIterable {
     }
 }
 
-enum HudBlockingModalState: Equatable {
-    case hidden
-    case connecting(message: String)
-    case reconnecting(message: String)
-    case hostUpdating(waitSec: Int, message: String)
-    case sessionEnded(reason: String, by: String, message: String)
-}
-
 protocol ViewerHudActionDelegate: AnyObject {
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool)
     func hudDidRequestSwitchRoute(kind: String, addr: String)
@@ -44,6 +36,8 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestDarwinAppSwitch()
     func hudDidRequestSyncClipboard()
     func hudDidRequestRetryReconnect()
+    func hudDidRequestReconnectSession()
+    func hudDidRequestApplyNetworkConfig(_ update: ViewerNetworkConfigUpdate)
     func hudDidRequestDisconnect()
     func hudDidRequestRotateResolution()
     func hudDidTogglePanel(open: Bool)
@@ -295,14 +289,25 @@ final class ViewerHudController: NSObject {
     private var localNetworkLabel: String = "Network"
     private var statusNotice: String = ""
     private var statusNoticeClearWork: DispatchWorkItem?
-    private var modalState: HudBlockingModalState = .connecting(message: "正在建立远程连接...")
+    private var modalState: HudBlockingModalState = .connecting(message: "正在建立安全连接")
+    private var modalRetryFeedback: String = ""
+    private var waitStartedTimestamp: TimeInterval? = Date().timeIntervalSince1970
+    private var waitFloorSeconds: Int = 0
+    private var lastToastTone: HudNoticeTone = .info
     private var capsuleYFraction: CGFloat = 0.50
     private var themeChoice: String = "follow" // follow | dark | light
 
     // Collapsible UI states inside subpages
     private var expandResPicker: Bool = false
     private var expandScalePicker: Bool = false
+    private var expandProtocolConfig: Bool = false
     private var expandPortForward: Bool = false
+
+    // Pending draft for Network -> "协议与通道参数"
+    private var networkDraftDirty: Bool = false
+    private var draftTransportMode: String = "P2P_FIRST"
+    private var draftRelayPoolIds: [String] = []
+    private var draftTunnelRoom: String = "win-pc"
 
     // Persistent top-level floating elements
     private var netHudView: TransparentNetHudCanvasView!
@@ -319,15 +324,27 @@ final class ViewerHudController: NSObject {
     private var lastRenderedCompactOrb: Bool?
 
     private var toastView: NSView!
+    private var toastDotView: NSView!
     private var toastLabel: NSTextField!
     private var toastHideWork: DispatchWorkItem?
 
     private var modalBackdropView: NSView!
     private var modalCardView: NSView!
+    private var modalCardWidthConstraint: NSLayoutConstraint?
+    private var modalBadgeView: NSView!
+    private var modalBadgeDotView: NSView!
+    private var modalBadgeLabel: NSTextField!
     private var modalTitleLabel: NSTextField!
     private var modalDetailLabel: NSTextField!
+    private var modalTimerPillView: NSView!
+    private var modalTimerDotView: NSView!
+    private var modalTimerLabel: NSTextField!
     private var modalPrimaryBtn: CallbackButton!
     private var modalSecondaryBtn: CallbackButton!
+
+    private var alertModalBackdropView: NSView?
+    private var alertModalCardView: NSView?
+    private var alertModalCancelHandler: (() -> Void)?
 
     // Anchored control panel + outside-click backdrop
     private var panelDismissBackdrop: PanelDismissBackdropView!
@@ -352,6 +369,10 @@ final class ViewerHudController: NSObject {
     private var liveMetricValueLabels: [NSTextField] = []
     private var liveMetricDetailLabels: [NSTextField] = []
     private var liveRouteRowViews: [String: RouteMonitorRowView] = [:]
+    private weak var liveProtocolNavRow: HudNavRowView?
+    private weak var liveNetworkPendingBar: NSView?
+    private weak var liveNetworkBlockerLabel: NSTextField?
+    private weak var liveNetworkApplyBtn: CallbackButton?
     private weak var livePortForwardNavRow: HudNavRowView?
     private var livePortForwardStatusLabels: [String: NSTextField] = [:]
 
@@ -368,16 +389,17 @@ final class ViewerHudController: NSObject {
         self.palette = isLight ? .light : .dark
         self.themeChoice = (config.themeMode?.isEmpty == false) ? (config.themeMode ?? "follow") : "follow"
         super.init()
+        syncNetworkDraftFromConfig(force: true)
 
         overlayView.hudController = self
         overlayView.wantsLayer = true
         overlayView.autoresizingMask = [.width, .height]
 
         buildTransparentNetHud()
+        buildBlockingModal()
         buildControlCapsule()
         buildDrawer()
         buildToast()
-        buildBlockingModal()
         applyPalette()
         refreshTelemetryUI()
         refreshModalUI()
@@ -399,6 +421,7 @@ final class ViewerHudController: NSObject {
     func updateConfig(_ newConfig: ViewerConfig, rebuildPanelIfOpen: Bool = true) {
         let changed = (self.config != newConfig)
         self.config = newConfig
+        syncNetworkDraftFromConfig(force: false)
         refreshTelemetryUI()
         if rebuildPanelIfOpen && isPanelOpen && changed {
             rebuildCurrentTabBody()
@@ -455,7 +478,18 @@ final class ViewerHudController: NSObject {
             startedTimestampSec = TimeInterval(tm.startedAtMs) / 1000.0
         }
         if !tm.notice.isEmpty && tm.notice != prevNotice {
-            setTransientStatusNotice(tm.notice)
+            if !hudShouldIgnoreTelemetryLaunchNotice(tm.notice) {
+                let tone = hudClassifyStatusNoticeTone(
+                    tm.notice,
+                    isAdaptingResolution: isAdaptingResolution,
+                    isTempSuspended: interceptTempBypassed
+                )
+                if tone != .info || !tm.connected {
+                    setTransientStatusNotice(tm.notice, duration: 0)
+                } else {
+                    setTransientStatusNotice(tm.notice, duration: 3.5)
+                }
+            }
         }
 
         refreshTelemetryUI()
@@ -528,12 +562,21 @@ final class ViewerHudController: NSObject {
 
     func setInterceptTempBypassed(_ bypassed: Bool) {
         let effective = config.interceptSystemKeys && bypassed
+        guard effective != interceptTempBypassed else { return }
         interceptTempBypassed = effective
-        showToast(effective ? "已临时暂停系统快捷键拦截（Ctrl+Option 恢复）" : "已恢复系统快捷键拦截")
         if effective {
-            setTransientStatusNotice("热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Option 恢复")
-        } else if statusNotice.contains("热键拦截已暂停") {
-            clearTransientStatusNotice()
+            let noticeMsg = "已按 Ctrl+Option 临时暂停快捷键拦截（点击画面、切回获焦或再按 Ctrl+Option 恢复）"
+            showToast(noticeMsg)
+            setTransientStatusNotice(noticeMsg, duration: 0)
+        } else {
+            if statusNotice.contains("临时暂停快捷键拦截") || statusNotice.contains("热键拦截已暂停") {
+                clearTransientStatusNotice()
+            }
+            if config.interceptSystemKeys {
+                let resumeMsg = "已恢复前台焦点快捷键拦截"
+                showToast(resumeMsg)
+                setTransientStatusNotice(resumeMsg, duration: 4.0)
+            }
         }
         refreshTelemetryUI()
         if isPanelOpen {
@@ -545,6 +588,23 @@ final class ViewerHudController: NSObject {
                 rebuildDrawerChrome()
             }
         }
+    }
+
+    func notifyInterceptToggled(enabled: Bool, accessibilityGranted: Bool) {
+        let msg: String
+        let duration: TimeInterval
+        if !enabled {
+            msg = "已关闭快捷键拦截（系统快捷键仅在本机生效）"
+            duration = 4.0
+        } else if !accessibilityGranted {
+            msg = "已开启拦截，但需先授予“辅助功能”权限才可拦截系统快捷键"
+            duration = 6.0
+        } else {
+            msg = "已开启前台焦点快捷键拦截"
+            duration = 4.0
+        }
+        showToast(msg)
+        setTransientStatusNotice(msg, duration: duration)
     }
 
     func setAdaptingResolution(_ adapting: Bool, notice: String? = nil) {
@@ -608,17 +668,57 @@ final class ViewerHudController: NSObject {
     }
 
     func setModalState(_ state: HudBlockingModalState) {
+        let now = Date().timeIntervalSince1970
+        switch state {
+        case .hidden:
+            waitStartedTimestamp = nil
+            waitFloorSeconds = 0
+            modalRetryFeedback = ""
+        case .sessionEnded:
+            waitStartedTimestamp = nil
+            waitFloorSeconds = 0
+            modalRetryFeedback = ""
+        case .connecting, .reconnecting:
+            if waitStartedTimestamp == nil {
+                waitStartedTimestamp = now
+            }
+            if state != modalState {
+                modalRetryFeedback = ""
+            }
+        case let .hostUpdating(waitSec, _):
+            if waitStartedTimestamp == nil {
+                waitStartedTimestamp = now
+            }
+            waitFloorSeconds = max(waitFloorSeconds, max(0, waitSec))
+            if state != modalState {
+                modalRetryFeedback = ""
+            }
+        }
         modalState = state
         refreshModalUI()
         refreshTelemetryUI()
-        if state != .hidden && isPanelOpen {
-            setPanelOpen(false)
-        }
+    }
+
+    func setModalRetryFeedback(_ message: String) {
+        modalRetryFeedback = message
+        refreshModalUI()
+    }
+
+    private func currentWaitSeconds() -> Int {
+        guard let started = waitStartedTimestamp else { return max(0, waitFloorSeconds) }
+        let elapsed = Int(max(0, Date().timeIntervalSince1970 - started))
+        return max(waitFloorSeconds, elapsed)
     }
 
     func showToast(_ message: String, duration: TimeInterval = 2.6) {
         guard !message.isEmpty else { return }
         toastHideWork?.cancel()
+        lastToastTone = hudClassifyStatusNoticeTone(
+            message,
+            isAdaptingResolution: isAdaptingResolution,
+            isTempSuspended: interceptTempBypassed
+        )
+        applyToastPalette()
         toastLabel.stringValue = message
         toastView.isHidden = false
         toastView.alphaValue = 1.0
@@ -650,18 +750,25 @@ final class ViewerHudController: NSObject {
             activeTab = .home
             expandResPicker = false
             expandScalePicker = false
+            expandProtocolConfig = false
+            syncNetworkDraftFromConfig(force: false)
             rebuildDrawerChrome()
             rebuildCurrentTabBody(preserveScroll: false)
             installEscMonitor()
         } else {
             closePortForwardRuleModal()
-            removeEscMonitor()
+            if alertModalBackdropView == nil {
+                removeEscMonitor()
+            }
         }
+        refreshModalUI()
         delegate?.hudDidTogglePanel(open: open)
     }
 
     func layoutOverlaySubviews() {
         updateCapsuleGeometry()
+        let modalW = CGFloat(hudComputeWaitModalWidth(containerWidth: Double(overlayView.bounds.width)))
+        modalCardWidthConstraint?.constant = modalW
         if isPanelOpen {
             updateDrawerGeometry()
         }
@@ -762,12 +869,23 @@ final class ViewerHudController: NSObject {
         box.wantsLayer = true
         box.layer?.cornerRadius = 16
         box.layer?.borderWidth = 1
+        box.layer?.shadowColor = NSColor.black.cgColor
+        box.layer?.shadowOpacity = 0.28
+        box.layer?.shadowRadius = 10
+        box.layer?.shadowOffset = NSSize(width: 0, height: -2)
         box.isHidden = true
         box.translatesAutoresizingMaskIntoConstraints = false
 
-        let lbl = HudUiFactory.makeLabel("", size: 12, weight: .medium, color: HudPalette.overlayTextPrimary)
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3
+        dot.translatesAutoresizingMaskIntoConstraints = false
+
+        let lbl = HudUiFactory.makeLabel("", size: 12, weight: .medium, color: palette.textPrimary)
         lbl.maximumNumberOfLines = 2
         lbl.lineBreakMode = .byTruncatingTail
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        box.addSubview(dot)
         box.addSubview(lbl)
         overlayView.addSubview(box)
 
@@ -776,13 +894,19 @@ final class ViewerHudController: NSObject {
             box.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
             box.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
 
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+            dot.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            dot.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+
             lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
             lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7),
-            lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            lbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
             lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
         ])
 
         toastView = box
+        toastDotView = dot
         toastLabel = lbl
     }
 
@@ -791,43 +915,123 @@ final class ViewerHudController: NSObject {
         backdrop.wantsLayer = true
         backdrop.translatesAutoresizingMaskIntoConstraints = false
 
-        let card = NSView()
+        let card = PanelRootView()
         card.wantsLayer = true
         card.layer?.cornerRadius = 16
-        card.layer?.borderWidth = 1
+        card.layer?.borderWidth = 1.2
+        card.layer?.shadowColor = NSColor.black.cgColor
+        card.layer?.shadowOpacity = 0.36
+        card.layer?.shadowRadius = 18
+        card.layer?.shadowOffset = NSSize(width: 0, height: -4)
         card.translatesAutoresizingMaskIntoConstraints = false
 
-        let title = HudUiFactory.makeLabel("正在连接", size: 16, weight: .semibold, color: palette.textPrimary)
-        let detail = HudUiFactory.makeWrappingLabel("", size: 12.5, color: palette.textSecondary)
-        detail.alignment = .center
+        // Badge pill
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 12
+        badge.layer?.borderWidth = 1
+        badge.translatesAutoresizingMaskIntoConstraints = false
 
-        let primary = CallbackButton.pill("立即重试", palette: palette, accentFill: true, fontSize: 12, minHeight: 32) { [weak self] in
-            guard let self else { return }
-            switch self.modalState {
-            case .sessionEnded:
-                self.delegate?.hudDidRequestDisconnect()
-            default:
-                self.delegate?.hudDidRequestRetryReconnect()
-            }
-        }
-        let secondary = CallbackButton.pill("退出远控", palette: palette, destructive: true, fontSize: 12, minHeight: 32) { [weak self] in
+        let badgeDot = NSView()
+        badgeDot.wantsLayer = true
+        badgeDot.layer?.cornerRadius = 3.5
+        badgeDot.translatesAutoresizingMaskIntoConstraints = false
+
+        let badgeLbl = HudUiFactory.makeLabel("连接中", size: 11, weight: .semibold, color: palette.accentPrimary)
+        badge.addSubview(badgeDot)
+        badge.addSubview(badgeLbl)
+        NSLayoutConstraint.activate([
+            badge.heightAnchor.constraint(equalToConstant: 24),
+            badgeDot.widthAnchor.constraint(equalToConstant: 7),
+            badgeDot.heightAnchor.constraint(equalToConstant: 7),
+            badgeDot.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 10),
+            badgeDot.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            badgeLbl.leadingAnchor.constraint(equalTo: badgeDot.trailingAnchor, constant: 5),
+            badgeLbl.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -10),
+            badgeLbl.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
+
+        let title = HudUiFactory.makeLabel("正在连接主机", size: 15, weight: .semibold, color: palette.textPrimary)
+        let detail = HudUiFactory.makeWrappingLabel("正在建立安全连接", size: 12, color: palette.textSecondary)
+        detail.maximumNumberOfLines = 2
+        detail.alignment = .left
+
+        // Timer / Status pill
+        let timerPill = NSView()
+        timerPill.wantsLayer = true
+        timerPill.layer?.cornerRadius = 8
+        timerPill.layer?.borderWidth = 1
+        timerPill.translatesAutoresizingMaskIntoConstraints = false
+
+        let timerDot = NSView()
+        timerDot.wantsLayer = true
+        timerDot.layer?.cornerRadius = 3.5
+        timerDot.translatesAutoresizingMaskIntoConstraints = false
+
+        let timerLbl = HudUiFactory.makeLabel("已等待 00:00", size: 12, weight: .medium, color: palette.textPrimary, monospaced: true)
+        timerPill.addSubview(timerDot)
+        timerPill.addSubview(timerLbl)
+        NSLayoutConstraint.activate([
+            timerPill.heightAnchor.constraint(equalToConstant: 28),
+            timerDot.widthAnchor.constraint(equalToConstant: 7),
+            timerDot.heightAnchor.constraint(equalToConstant: 7),
+            timerDot.leadingAnchor.constraint(equalTo: timerPill.leadingAnchor, constant: 10),
+            timerDot.centerYAnchor.constraint(equalTo: timerPill.centerYAnchor),
+            timerLbl.leadingAnchor.constraint(equalTo: timerDot.trailingAnchor, constant: 7),
+            timerLbl.trailingAnchor.constraint(lessThanOrEqualTo: timerPill.trailingAnchor, constant: -10),
+            timerLbl.centerYAnchor.constraint(equalTo: timerPill.centerYAnchor),
+        ])
+
+        let secondary = CallbackButton.make(
+            title: "取消",
+            palette: palette,
+            variant: .neutralOutline,
+            fontSize: 12,
+            cornerRadius: 9,
+            minHeight: 34
+        ) { [weak self] in
             self?.delegate?.hudDidRequestDisconnect()
         }
+        let primary = CallbackButton.make(
+            title: "立即重试",
+            palette: palette,
+            variant: .primaryFill,
+            fontSize: 12,
+            cornerRadius: 9,
+            minHeight: 34
+        ) { [weak self] in
+            self?.delegate?.hudDidRequestRetryReconnect()
+        }
+        secondary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+        primary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
 
-        let btnRow = NSStackView(views: [primary, secondary])
+        let btnSpacer = NSView()
+        btnSpacer.translatesAutoresizingMaskIntoConstraints = false
+        btnSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let btnRow = NSStackView(views: [btnSpacer, secondary, primary])
         btnRow.orientation = .horizontal
-        btnRow.spacing = 10
+        btnRow.alignment = .centerY
+        btnRow.spacing = 8
         btnRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [title, detail, btnRow])
+        let stack = NSStackView(views: [badge, title, detail, timerPill, btnRow])
         stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 12
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.setCustomSpacing(10, after: badge)
+        stack.setCustomSpacing(6, after: title)
+        stack.setCustomSpacing(10, after: detail)
+        stack.setCustomSpacing(14, after: timerPill)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         card.addSubview(stack)
         backdrop.addSubview(card)
         overlayView.addSubview(backdrop)
+
+        let widthCons = card.widthAnchor.constraint(equalToConstant: 380)
+        widthCons.priority = .defaultHigh
+        modalCardWidthConstraint = widthCons
 
         NSLayoutConstraint.activate([
             backdrop.topAnchor.constraint(equalTo: overlayView.topAnchor),
@@ -837,18 +1041,31 @@ final class ViewerHudController: NSObject {
 
             card.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor),
             card.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor),
-            card.widthAnchor.constraint(equalToConstant: 360),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: backdrop.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: backdrop.trailingAnchor, constant: -16),
+            widthCons,
 
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 22),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -22),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
+
+            title.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            detail.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            timerPill.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
         modalBackdropView = backdrop
         modalCardView = card
+        modalBadgeView = badge
+        modalBadgeDotView = badgeDot
+        modalBadgeLabel = badgeLbl
         modalTitleLabel = title
         modalDetailLabel = detail
+        modalTimerPillView = timerPill
+        modalTimerDotView = timerDot
+        modalTimerLabel = timerLbl
         modalPrimaryBtn = primary
         modalSecondaryBtn = secondary
     }
@@ -970,17 +1187,45 @@ final class ViewerHudController: NSObject {
         drawerBodyStack = bodyStack
     }
 
+    private func applyToastPalette() {
+        toastView.layer?.backgroundColor = palette.panelSurface.cgColor
+        toastLabel.textColor = palette.textPrimary
+        let dotColor: NSColor
+        let borderColor: NSColor
+        switch lastToastTone {
+        case .warning:
+            dotColor = palette.statusWarning
+            borderColor = palette.warnCardBorder
+        case .danger:
+            dotColor = palette.statusDanger
+            borderColor = palette.dangerCardBorder
+        case .info:
+            dotColor = palette.accentPrimary
+            borderColor = palette.panelBorder
+        }
+        toastDotView.layer?.backgroundColor = dotColor.cgColor
+        toastView.layer?.borderColor = borderColor.cgColor
+    }
+
     private func applyPalette() {
         syncCapsuleAppearance()
-
-        toastView.layer?.backgroundColor = NSColor(srgbRed: 17 / 255, green: 17 / 255, blue: 22 / 255, alpha: 0.92).cgColor
-        toastView.layer?.borderColor = HudPalette.capsuleBorder.cgColor
+        applyToastPalette()
 
         modalBackdropView.layer?.backgroundColor = palette.scrim.cgColor
         modalCardView.layer?.backgroundColor = palette.panelSurface.cgColor
         modalCardView.layer?.borderColor = palette.panelBorder.cgColor
         modalTitleLabel.textColor = palette.textPrimary
         modalDetailLabel.textColor = palette.textSecondary
+        modalTimerPillView.layer?.backgroundColor = palette.surfaceElevated.cgColor
+        modalTimerPillView.layer?.borderColor = palette.hairlineBorder.cgColor
+        modalTimerLabel.textColor = palette.textPrimary
+        refreshModalUI()
+
+        if let alertBackdrop = alertModalBackdropView, let alertCard = alertModalCardView {
+            alertBackdrop.layer?.backgroundColor = palette.scrim.cgColor
+            alertCard.layer?.backgroundColor = palette.panelSurface.cgColor
+            alertCard.layer?.borderColor = palette.panelBorder.cgColor
+        }
 
         drawerView.layer?.backgroundColor = palette.panelSurface.cgColor
         drawerView.layer?.borderColor = palette.panelBorder.cgColor
@@ -997,21 +1242,14 @@ final class ViewerHudController: NSObject {
     }
 
     private func capsuleDisplayText() -> String {
-        switch modalState {
-        case let .sessionEnded(reason, _, _):
-            return (reason == "taken_over") ? "连接已被接管" : "连接已被断开"
-        case .hostUpdating:
-            return "被控端更新中..."
-        case .reconnecting:
-            return "正在自动重连..."
-        case .connecting:
-            return "正在连接..."
-        case .hidden:
-            if isAdaptingResolution {
-                return "正在适配分辨率..."
-            }
-            return interceptTempBypassed ? "控制 · 已暂停" : "控制"
-        }
+        hudBuildWaitModalPresentation(
+            state: modalState,
+            profileName: config.profileName,
+            waitSeconds: currentWaitSeconds(),
+            retryFeedback: modalRetryFeedback,
+            isAdaptingResolution: isAdaptingResolution,
+            isTempSuspended: interceptTempBypassed
+        ).capsuleText
     }
 
     private func syncCapsuleAppearance() {
@@ -1286,9 +1524,9 @@ final class ViewerHudController: NSObject {
         let elapsedSec = Int(max(0, Date().timeIntervalSince1970 - startedTimestampSec))
         let isModalBlocking: Bool
         switch modalState {
-        case .sessionEnded, .hostUpdating, .reconnecting:
+        case .sessionEnded, .hostUpdating:
             isModalBlocking = true
-        case .hidden, .connecting:
+        case .hidden, .connecting, .reconnecting:
             isModalBlocking = false
         }
 
@@ -1350,43 +1588,73 @@ final class ViewerHudController: NSObject {
     }
 
     private func refreshModalUI() {
-        switch modalState {
-        case .hidden:
+        guard modalBackdropView != nil else { return }
+        if case .hidden = modalState {
             modalBackdropView.isHidden = true
-        case let .connecting(msg):
-            modalBackdropView.isHidden = false
-            modalTitleLabel.stringValue = "正在连接远程桌面"
-            modalDetailLabel.stringValue = msg
-            modalPrimaryBtn.isHidden = true
-            modalSecondaryBtn.isHidden = false
-        case let .reconnecting(msg):
-            modalBackdropView.isHidden = false
-            modalTitleLabel.stringValue = "连接中断，正在重试"
-            modalDetailLabel.stringValue = msg
-            modalPrimaryBtn.isHidden = false
-            modalSecondaryBtn.isHidden = false
-        case let .hostUpdating(waitSec, msg):
-            modalBackdropView.isHidden = false
-            modalTitleLabel.stringValue = "被控端正在更新"
-            modalDetailLabel.stringValue = waitSec > 0 ? "\(msg)（预计 \(waitSec)s）" : msg
-            modalPrimaryBtn.isHidden = false
-            modalSecondaryBtn.isHidden = false
-        case let .sessionEnded(reason, by, message):
-            modalBackdropView.isHidden = false
-            modalTitleLabel.stringValue = (reason == "taken_over") ? "会话已被接管" : "远控已断开"
-            modalDetailLabel.stringValue = message.isEmpty
-                ? ViewerWireCodec.formatSessionEndedMessage(reason: reason, by: by)
-                : message
-            modalPrimaryBtn.isHidden = false
-            modalPrimaryBtn.attributedTitle = NSAttributedString(
-                string: " 确定关闭 ",
-                attributes: [
-                    .foregroundColor: palette.accentOnPrimary,
-                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                ]
-            )
-            modalSecondaryBtn.isHidden = true
+            return
         }
+        if isPanelOpen || alertModalBackdropView != nil {
+            modalBackdropView.isHidden = true
+            return
+        }
+
+        modalBackdropView.isHidden = false
+        let pres = hudBuildWaitModalPresentation(
+            state: modalState,
+            profileName: config.profileName,
+            waitSeconds: currentWaitSeconds(),
+            retryFeedback: modalRetryFeedback,
+            isAdaptingResolution: isAdaptingResolution,
+            isTempSuspended: interceptTempBypassed
+        )
+
+        let accentColor: NSColor
+        let badgeBg: NSColor
+        let badgeBorder: NSColor
+        switch pres.tone {
+        case .connecting:
+            accentColor = palette.accentPrimary
+            badgeBg = palette.waitConnectingBadgeBg
+            badgeBorder = palette.waitConnectingBadgeBd
+        case .warning:
+            accentColor = palette.statusWarning
+            badgeBg = palette.warnCardBg
+            badgeBorder = palette.warnCardBorder
+        case .danger:
+            accentColor = palette.statusDanger
+            badgeBg = palette.dangerCardBg
+            badgeBorder = palette.dangerCardBorder
+        }
+
+        modalBadgeView.layer?.backgroundColor = badgeBg.cgColor
+        modalBadgeView.layer?.borderColor = badgeBorder.cgColor
+        modalBadgeDotView.layer?.backgroundColor = accentColor.cgColor
+        modalBadgeLabel.stringValue = pres.badgeText
+        modalBadgeLabel.textColor = accentColor
+
+        modalTitleLabel.stringValue = pres.titleText
+        modalTitleLabel.textColor = palette.textPrimary
+        modalDetailLabel.stringValue = pres.subtitleText
+        modalDetailLabel.textColor = palette.textSecondary
+
+        modalTimerPillView.layer?.backgroundColor = palette.surfaceElevated.cgColor
+        modalTimerPillView.layer?.borderColor = palette.hairlineBorder.cgColor
+        modalTimerDotView.layer?.backgroundColor = accentColor.cgColor
+        modalTimerLabel.stringValue = pres.statusPillText
+        modalTimerLabel.textColor = palette.textPrimary
+
+        modalSecondaryBtn.isHidden = false
+        modalSecondaryBtn.updateAppearance(
+            title: pres.secondaryButtonTitle,
+            variant: pres.secondaryButtonIsDanger ? .danger : .neutralOutline,
+            palette: palette
+        )
+        modalPrimaryBtn.isHidden = false
+        modalPrimaryBtn.updateAppearance(
+            title: pres.primaryButtonTitle,
+            variant: .primaryFill,
+            palette: palette
+        )
     }
 
     private func startElapsedTimer() {
@@ -1394,6 +1662,9 @@ final class ViewerHudController: NSObject {
         elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.refreshTelemetryUI()
+            if self.modalState != .hidden && !self.isPanelOpen {
+                self.refreshModalUI()
+            }
             if self.isPanelOpen && self.activeTab == .network {
                 self.updateLiveNetworkMetrics()
             }
@@ -1432,6 +1703,10 @@ final class ViewerHudController: NSObject {
         liveMetricValueLabels.removeAll()
         liveMetricDetailLabels.removeAll()
         liveRouteRowViews.removeAll()
+        liveProtocolNavRow = nil
+        liveNetworkPendingBar = nil
+        liveNetworkBlockerLabel = nil
+        liveNetworkApplyBtn = nil
         livePortForwardNavRow = nil
         livePortForwardStatusLabels.removeAll()
 
@@ -1508,6 +1783,7 @@ final class ViewerHudController: NSObject {
         activeTab = page
         expandResPicker = false
         expandScalePicker = false
+        expandProtocolConfig = false
         rebuildDrawerChrome()
         rebuildCurrentTabBody(preserveScroll: false)
     }
@@ -1590,7 +1866,8 @@ final class ViewerHudController: NSObject {
                 }
                 let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSyncClipboard()
-                    self?.showToast("已同步当前剪贴板文本")
+                    self?.showToast("已同步本地剪贴板到远程主机")
+                    self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
                 }
                 row.distribution = .fillProportionally
                 [cmdBtn, tabBtn, spotBtn, clipBtn].forEach {
@@ -1606,7 +1883,8 @@ final class ViewerHudController: NSObject {
                 }
                 let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSyncClipboard()
-                    self?.showToast("已同步当前剪贴板文本")
+                    self?.showToast("已同步本地剪贴板到远程主机")
+                    self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
                 }
                 row.distribution = .fill
                 [winBtn, cadBtn, clipBtn].forEach { row.addArrangedSubview($0) }
@@ -1899,30 +2177,26 @@ final class ViewerHudController: NSObject {
     // MARK: - PAGE 3: 网络与线路
 
     private func buildNetworkPage() {
-        let isStream = hudIsStreamSession(config)
         let quick = hudResolveQuickTransportSwitch(cfg: config, telemetry: telemetry)
 
-        if quick.available || !isStream {
-            let actRow = NSStackView()
-            actRow.orientation = .horizontal
-            actRow.spacing = 8
-            actRow.translatesAutoresizingMaskIntoConstraints = false
+        let actRow = NSStackView()
+        actRow.orientation = .horizontal
+        actRow.distribution = .fillEqually
+        actRow.spacing = 8
+        actRow.translatesAutoresizingMaskIntoConstraints = false
 
-            if quick.available {
-                let swBtn = CallbackButton.pill(quick.label, palette: palette, isActionChip: true, fontSize: 12, minHeight: 30) { [weak self] in
-                    guard let self else { return }
-                    self.handleRouteSelection(kind: quick.targetKind, addr: quick.targetAddr, relayDisabled: quick.relayDisabled, label: quick.label)
-                }
-                actRow.addArrangedSubview(swBtn)
-            }
-            if !isStream {
-                let reBtn = CallbackButton.pill("重新连接", palette: palette, isActionChip: true, fontSize: 12, minHeight: 30) { [weak self] in
-                    self?.delegate?.hudDidRequestRetryReconnect()
-                }
-                actRow.addArrangedSubview(reBtn)
-            }
-            drawerBodyStack.addArrangedSubview(actRow)
+        let swBtn = CallbackButton.pill(quick.label, palette: palette, isActionChip: true, fontSize: 12, cornerRadius: 9, minHeight: 32) { [weak self] in
+            guard let self else { return }
+            self.handleRouteSelection(kind: quick.targetKind, addr: quick.targetAddr, relayDisabled: quick.relayDisabled, label: quick.label)
         }
+        let reBtn = CallbackButton.pill("重新连接", palette: palette, isActionChip: true, fontSize: 12, cornerRadius: 9, minHeight: 32) { [weak self] in
+            self?.showToast("正在重新建立连接...")
+            self?.delegate?.hudDidRequestReconnectSession()
+        }
+        actRow.addArrangedSubview(swBtn)
+        actRow.addArrangedSubview(reBtn)
+        drawerBodyStack.addArrangedSubview(actRow)
+        actRow.widthAnchor.constraint(equalTo: drawerBodyStack.widthAnchor).isActive = true
 
         addSectionTitle("实时连接状态")
 
@@ -1988,6 +2262,30 @@ final class ViewerHudController: NSObject {
             }
         }
 
+        // Collapsible "协议与通道参数" card (directly above "TCP 端口映射", aligned with Android & Windows)
+        addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 6, spacing: 8) { stack in
+            let navRow = HudNavRowView(
+                title: "协议与通道参数",
+                value: formatProtocolConfigNavSummary(),
+                expandedChevron: expandProtocolConfig,
+                palette: palette,
+                height: 38
+            ) { [weak self] in
+                self?.expandProtocolConfig.toggle()
+                self?.rebuildCurrentTabBody()
+            }
+            liveProtocolNavRow = navRow
+            stack.addArrangedSubview(navRow)
+            navRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            if expandProtocolConfig {
+                let div = HudUiFactory.makeDivider(palette: palette)
+                stack.addArrangedSubview(div)
+                div.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                buildProtocolConfigExpandedContent(into: stack)
+            }
+        }
+
         addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 6, spacing: 8) { stack in
             let navRow = HudNavRowView(
                 title: "TCP 端口映射",
@@ -2010,6 +2308,326 @@ final class ViewerHudController: NSObject {
                 buildPortForwardExpandedContent(into: stack)
             }
         }
+    }
+
+    private func syncNetworkDraftFromConfig(force: Bool) {
+        guard force || !networkDraftDirty else { return }
+        let curMode = config.transportMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        draftTransportMode = (curMode.isEmpty || curMode == "DIRECT_TCP") ? "P2P_FIRST" : curMode
+        draftRelayPoolIds = config.relayPoolIds
+        let curRoom = config.tunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
+        draftTunnelRoom = curRoom.isEmpty ? "win-pc" : curRoom
+    }
+
+    private func hasPendingNetworkChanges() -> Bool {
+        guard networkDraftDirty else { return false }
+        let curMode = config.transportMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normCurMode = (curMode.isEmpty || curMode == "DIRECT_TCP") ? "P2P_FIRST" : curMode
+        if draftTransportMode != normCurMode { return true }
+        if draftRelayPoolIds != config.relayPoolIds { return true }
+        let curRoom = config.tunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normCurRoom = curRoom.isEmpty ? "win-pc" : curRoom
+        let normDraft = draftTunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effDraftRoom = normDraft.isEmpty ? "win-pc" : normDraft
+        if effDraftRoom != normCurRoom { return true }
+        return false
+    }
+
+    private func currentNetworkBlockerMessage() -> String? {
+        let legacyRelayOk = config.relayPool.isEmpty && !config.tunnelServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hudValidateNetworkChannelDraft(
+            transportMode: draftTransportMode,
+            selectedRelayCount: draftRelayPoolIds.count,
+            hasLegacyFallbackRelay: legacyRelayOk,
+            hasTunnelToken: config.hasTunnelToken
+        )
+    }
+
+    private func formatProtocolConfigNavSummary() -> String {
+        "\(hudFormatProtocolShortLabel(config.sessionProtocol)) · \(hudFormatTransportShortLabel(draftTransportMode))"
+    }
+
+    private func updateNetworkPendingBarUI() {
+        liveProtocolNavRow?.setValueText(formatProtocolConfigNavSummary())
+        let pending = hasPendingNetworkChanges()
+        let blocker = currentNetworkBlockerMessage()
+        liveNetworkPendingBar?.isHidden = !pending
+        if let blocker, !blocker.isEmpty {
+            liveNetworkBlockerLabel?.stringValue = blocker
+            liveNetworkBlockerLabel?.isHidden = false
+            liveNetworkApplyBtn?.isEnabled = false
+            liveNetworkApplyBtn?.alphaValue = 0.45
+        } else {
+            liveNetworkBlockerLabel?.stringValue = ""
+            liveNetworkBlockerLabel?.isHidden = true
+            liveNetworkApplyBtn?.isEnabled = true
+            liveNetworkApplyBtn?.alphaValue = 1.0
+        }
+    }
+
+    private func buildProtocolConfigExpandedContent(into stack: NSStackView) {
+        // 1. Session protocol header + macOS native stream capability pill
+        let protoSplit = HudUiFactory.makeSplitRow(
+            left: HudUiFactory.makeLabel("会话协议", size: 11.5, weight: .medium, color: palette.textMuted),
+            right: HudUiFactory.makeLabel("串流模式（macOS 原生）", size: 11.5, weight: .medium, color: palette.textSecondary)
+        )
+        stack.addArrangedSubview(protoSplit)
+        protoSplit.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let protoHint = HudUiFactory.makeWrappingLabel(
+            "macOS 查看端当前仅支持低延迟视频串流模式",
+            size: 11,
+            weight: .regular,
+            color: palette.textMuted
+        )
+        stack.addArrangedSubview(protoHint)
+        protoHint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 2. Transport mode selector ("UDP P2P" / "服务器中继")
+        let transHdr = HudUiFactory.makeLabel("传输通道", size: 11.5, weight: .medium, color: palette.textMuted)
+        stack.addArrangedSubview(transHdr)
+        transHdr.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let modeBar = HudSegmentedBar(
+            options: [
+                HudSegmentedBar.Option(title: "UDP P2P", selected: draftTransportMode != "RELAY_ONLY") { [weak self] in
+                    guard let self else { return }
+                    self.draftTransportMode = "P2P_FIRST"
+                    self.networkDraftDirty = true
+                    self.rebuildCurrentTabBody()
+                },
+                HudSegmentedBar.Option(title: "服务器中继", selected: draftTransportMode == "RELAY_ONLY") { [weak self] in
+                    guard let self else { return }
+                    self.draftTransportMode = "RELAY_ONLY"
+                    self.networkDraftDirty = true
+                    self.rebuildCurrentTabBody()
+                },
+            ],
+            palette: palette
+        )
+        stack.addArrangedSubview(modeBar)
+        modeBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 3. P2P-only smart switches (immediate apply, reconnectNow = false)
+        if draftTransportMode != "RELAY_ONLY" {
+            let p2pDiv = HudUiFactory.makeDivider(palette: palette)
+            stack.addArrangedSubview(p2pDiv)
+            p2pDiv.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let autoSwRow = HudUiFactory.makeToggleRow(
+                title: "卡顿时自动切中继",
+                subtitle: "UDP 直连连续丢包卡顿时平滑切入中继通道，恢复后可切回",
+                isOn: config.autoSwitchRelay,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.autoSwitchRelay = on
+                self.delegate?.hudDidRequestApplyNetworkConfig(
+                    ViewerNetworkConfigUpdate(reconnectNow: false, autoSwitchRelay: on)
+                )
+            }
+            stack.addArrangedSubview(autoSwRow)
+            autoSwRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let aggRow = HudUiFactory.makeToggleRow(
+                title: "自动切换强力P2P打洞",
+                subtitle: "常规打洞失败时自动尝试多端口并发打洞，成功率更高但耗时略长",
+                isOn: config.aggressivePunch,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.aggressivePunch = on
+                self.delegate?.hudDidRequestApplyNetworkConfig(
+                    ViewerNetworkConfigUpdate(reconnectNow: false, aggressivePunch: on)
+                )
+            }
+            stack.addArrangedSubview(aggRow)
+            aggRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        // 4. 中转节点 multi-select chip selector (matches Android RelayPoolChipSelector)
+        let poolDiv = HudUiFactory.makeDivider(palette: palette)
+        stack.addArrangedSubview(poolDiv)
+        poolDiv.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let poolHdr = HudUiFactory.makeSplitRow(
+            left: HudUiFactory.makeLabel("中转节点", size: 11.5, weight: .medium, color: palette.textMuted),
+            right: HudUiFactory.makeLabel(
+                config.relayPool.isEmpty ? "未配置" : "已选 \(draftRelayPoolIds.count)/\(config.relayPool.count)",
+                size: 11,
+                weight: .medium,
+                color: palette.textSecondary,
+                monospaced: true
+            )
+        )
+        stack.addArrangedSubview(poolHdr)
+        poolHdr.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        if config.relayPool.isEmpty {
+            let empLbl = HudUiFactory.makeWrappingLabel(
+                "暂未配置中转节点，可在桌面端「设置」中添加",
+                size: 11,
+                weight: .regular,
+                color: palette.textMuted
+            )
+            stack.addArrangedSubview(empLbl)
+            empLbl.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        } else {
+            let maxRowW = max(220, (drawerWidthConstraint?.constant ?? 336) - 48)
+            var currentRow: NSStackView?
+            var currentRowW: CGFloat = 0
+            let chipFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+
+            func flushCurrentRow() {
+                guard let row = currentRow else { return }
+                row.addArrangedSubview(NSView())
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                currentRow = nil
+                currentRowW = 0
+            }
+
+            for entry in config.relayPool {
+                let isSelected = draftRelayPoolIds.contains(entry.id)
+                let baseName = entry.name.isEmpty ? entry.addr : entry.name
+                let title = "\(isSelected ? "✓" : "+") \(baseName)"
+                let estW = ceil((title as NSString).size(withAttributes: [.font: chipFont]).width) + 24
+
+                if currentRow == nil || (currentRowW > 0 && currentRowW + 6 + estW > maxRowW) {
+                    flushCurrentRow()
+                    let row = NSStackView()
+                    row.orientation = .horizontal
+                    row.alignment = .centerY
+                    row.spacing = 6
+                    row.translatesAutoresizingMaskIntoConstraints = false
+                    currentRow = row
+                }
+
+                let entryId = entry.id
+                let chip = CallbackButton.pill(
+                    title,
+                    palette: palette,
+                    selected: isSelected,
+                    fontSize: 11.5,
+                    cornerRadius: 8,
+                    minHeight: 28
+                ) { [weak self] in
+                    guard let self else { return }
+                    if let idx = self.draftRelayPoolIds.firstIndex(of: entryId) {
+                        self.draftRelayPoolIds.remove(at: idx)
+                    } else {
+                        self.draftRelayPoolIds.append(entryId)
+                    }
+                    self.networkDraftDirty = true
+                    self.rebuildCurrentTabBody()
+                }
+                currentRow?.addArrangedSubview(chip)
+                currentRowW += (currentRowW > 0 ? 6 : 0) + estW
+            }
+            flushCurrentRow()
+
+            if draftRelayPoolIds.isEmpty {
+                let emptySelHint: String
+                let hintColor: NSColor
+                if draftTransportMode == "RELAY_ONLY" {
+                    emptySelHint = "当前为「中继模式」，请至少选择一个中转节点"
+                    hintColor = palette.statusWarning
+                } else if config.hasTunnelToken {
+                    emptySelHint = "未选中转节点：将作为「仅局域网」直连应用"
+                    hintColor = palette.textMuted
+                } else {
+                    emptySelHint = "未配对主机需至少选择一个中转节点"
+                    hintColor = palette.statusWarning
+                }
+                let hintLbl = HudUiFactory.makeWrappingLabel(emptySelHint, size: 11, weight: .regular, color: hintColor)
+                stack.addArrangedSubview(hintLbl)
+                hintLbl.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+        }
+
+        // 5. Inline "房间" input field (updates draft without destroying focus!)
+        let roomTitle = HudUiFactory.makeLabel("房间", size: 11.5, weight: .medium, color: palette.textMuted)
+        stack.addArrangedSubview(roomTitle)
+        roomTitle.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let roomField = HudMonochromeTextField(
+            text: draftTunnelRoom,
+            placeholder: "默认房间（如 win-pc）",
+            palette: palette,
+            monospaced: true,
+            height: 34
+        )
+        roomField.onTextChanged = { [weak self] val in
+            guard let self else { return }
+            self.draftTunnelRoom = val
+            self.networkDraftDirty = true
+            self.updateNetworkPendingBarUI()
+        }
+        roomField.onCancel = { [weak roomField] in
+            roomField?.window?.makeFirstResponder(nil)
+        }
+        stack.addArrangedSubview(roomField)
+        roomField.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        // 6. Pending footer bar ("还原" + "应用并重连" + blocker warning)
+        let pendingBar = NSStackView()
+        pendingBar.orientation = .vertical
+        pendingBar.alignment = .leading
+        pendingBar.spacing = 8
+        pendingBar.translatesAutoresizingMaskIntoConstraints = false
+        liveNetworkPendingBar = pendingBar
+
+        let pDiv = HudUiFactory.makeDivider(palette: palette)
+        pendingBar.addArrangedSubview(pDiv)
+        pDiv.widthAnchor.constraint(equalTo: pendingBar.widthAnchor).isActive = true
+
+        let blockerLbl = HudUiFactory.makeWrappingLabel("", size: 11, weight: .medium, color: palette.statusWarning)
+        blockerLbl.isHidden = true
+        liveNetworkBlockerLabel = blockerLbl
+        pendingBar.addArrangedSubview(blockerLbl)
+        blockerLbl.widthAnchor.constraint(equalTo: pendingBar.widthAnchor).isActive = true
+
+        let btnRow = NSStackView()
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 8
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let rstBtn = CallbackButton.pill("还原", palette: palette, isActionChip: true, fontSize: 12, cornerRadius: 9, minHeight: 34) { [weak self] in
+            guard let self else { return }
+            self.networkDraftDirty = false
+            self.syncNetworkDraftFromConfig(force: true)
+            self.rebuildCurrentTabBody()
+        }
+        let appBtn = CallbackButton.pill("应用并重连", palette: palette, accentFill: true, fontSize: 12, cornerRadius: 9, minHeight: 34) { [weak self] in
+            guard let self else { return }
+            if let blk = self.currentNetworkBlockerMessage(), !blk.isEmpty {
+                self.showToast(blk)
+                return
+            }
+            let room = self.draftTunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
+            let upd = ViewerNetworkConfigUpdate(
+                reconnectNow: true,
+                sessionProtocol: self.config.sessionProtocol.isEmpty ? "DIRECT_STREAM" : self.config.sessionProtocol,
+                transportMode: self.draftTransportMode,
+                autoSwitchRelay: self.config.autoSwitchRelay,
+                aggressivePunch: self.config.aggressivePunch,
+                relayPoolIds: self.draftRelayPoolIds,
+                tunnelRoom: room.isEmpty ? "win-pc" : room
+            )
+            self.networkDraftDirty = false
+            self.delegate?.hudDidRequestApplyNetworkConfig(upd)
+        }
+        liveNetworkApplyBtn = appBtn
+
+        btnRow.addArrangedSubview(rstBtn)
+        btnRow.addArrangedSubview(appBtn)
+        pendingBar.addArrangedSubview(btnRow)
+        btnRow.widthAnchor.constraint(equalTo: pendingBar.widthAnchor).isActive = true
+        appBtn.widthAnchor.constraint(equalTo: rstBtn.widthAnchor, multiplier: 1.55).isActive = true
+
+        stack.addArrangedSubview(pendingBar)
+        pendingBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        updateNetworkPendingBarUI()
     }
 
     private func formatPortForwardNavSummary() -> String {
@@ -2174,7 +2792,7 @@ final class ViewerHudController: NSObject {
                     let normalized = hudNormalizePortForwardRules(updated)
                     if let err = hudValidatePortForwardRules(normalized) {
                         swRowRef?.setOn(!on, animated: true)
-                        self.showToast(err)
+                        self.showAlertModal(title: "无法启用端口映射", message: err)
                         return
                     }
                     self.telemetry.portForwards = normalized
@@ -2219,6 +2837,150 @@ final class ViewerHudController: NSObject {
                 ruleCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
+    }
+
+    private func closeAlertModal() {
+        alertModalBackdropView?.removeFromSuperview()
+        alertModalBackdropView = nil
+        alertModalCardView = nil
+        alertModalCancelHandler = nil
+        if !isPanelOpen {
+            removeEscMonitor()
+        }
+        refreshModalUI()
+    }
+
+    func showAlertModal(
+        title: String,
+        message: String,
+        badgeText: String = "提示",
+        isDanger: Bool = false,
+        buttonTitle: String = "确定",
+        onConfirm: (() -> Void)? = nil
+    ) {
+        closeAlertModal()
+
+        let backdrop = NSView()
+        backdrop.wantsLayer = true
+        backdrop.layer?.backgroundColor = palette.scrim.cgColor
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+
+        let card = PanelRootView()
+        card.wantsLayer = true
+        card.layer?.backgroundColor = palette.panelSurface.cgColor
+        card.layer?.borderColor = palette.panelBorder.cgColor
+        card.layer?.borderWidth = 1.2
+        card.layer?.cornerRadius = 16
+        card.layer?.shadowColor = NSColor.black.cgColor
+        card.layer?.shadowOpacity = 0.40
+        card.layer?.shadowRadius = 18
+        card.layer?.shadowOffset = NSSize(width: 0, height: -4)
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let toneColor = isDanger ? palette.statusDanger : palette.statusWarning
+        let badgeBg = isDanger ? palette.dangerCardBg : palette.warnCardBg
+        let badgeBorder = isDanger ? palette.dangerCardBorder : palette.warnCardBorder
+
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = badgeBg.cgColor
+        badge.layer?.borderColor = badgeBorder.cgColor
+        badge.layer?.borderWidth = 1
+        badge.layer?.cornerRadius = 12
+        badge.translatesAutoresizingMaskIntoConstraints = false
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = toneColor.cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+
+        let badgeLbl = HudUiFactory.makeLabel(badgeText, size: 11, weight: .semibold, color: toneColor)
+        badge.addSubview(dot)
+        badge.addSubview(badgeLbl)
+        NSLayoutConstraint.activate([
+            badge.heightAnchor.constraint(equalToConstant: 24),
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+            dot.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 10),
+            dot.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            badgeLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+            badgeLbl.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -10),
+            badgeLbl.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
+
+        let titleLbl = HudUiFactory.makeLabel(title, size: 15, weight: .semibold, color: palette.textPrimary)
+        let msgLbl = HudUiFactory.makeWrappingLabel(message, size: 12, color: palette.textSecondary)
+        msgLbl.alignment = .left
+
+        let okBtn = CallbackButton.make(
+            title: buttonTitle,
+            palette: palette,
+            variant: .primaryFill,
+            fontSize: 12,
+            cornerRadius: 9,
+            minHeight: 34
+        ) { [weak self] in
+            self?.closeAlertModal()
+            onConfirm?()
+        }
+        okBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+
+        let btnSpacer = NSView()
+        btnSpacer.translatesAutoresizingMaskIntoConstraints = false
+        btnSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let btnRow = NSStackView(views: [btnSpacer, okBtn])
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [badge, titleLbl, msgLbl, btnRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.setCustomSpacing(10, after: badge)
+        stack.setCustomSpacing(6, after: titleLbl)
+        stack.setCustomSpacing(14, after: msgLbl)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        card.addSubview(stack)
+        backdrop.addSubview(card)
+        overlayView.addSubview(backdrop, positioned: .below, relativeTo: toastView)
+
+        let prefWidth = card.widthAnchor.constraint(equalToConstant: 360)
+        prefWidth.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: overlayView.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: overlayView.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: overlayView.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor),
+
+            card.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: backdrop.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: backdrop.trailingAnchor, constant: -16),
+            prefWidth,
+
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
+
+            titleLbl.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            msgLbl.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        alertModalBackdropView = backdrop
+        alertModalCardView = card
+        alertModalCancelHandler = { [weak self] in
+            self?.closeAlertModal()
+            onConfirm?()
+        }
+        installEscMonitor()
+        refreshModalUI()
     }
 
     private func closePortForwardRuleModal() {
@@ -2299,7 +3061,7 @@ final class ViewerHudController: NSObject {
         let nameTitleLbl = HudUiFactory.makeLabel("规则名称（可选）", size: 11.5, weight: .medium, color: palette.textSecondary)
         let nameField = HudMonochromeTextField(
             text: editing?.name ?? "",
-            placeholder: "例如 Web / SSH / MySQL",
+            placeholder: "例如 Web / SSH（可选）",
             palette: palette
         )
 
@@ -2509,7 +3271,7 @@ final class ViewerHudController: NSObject {
 
         if telemetry.reverseForwardUnsupported {
             let warnLbl = HudUiFactory.makeWrappingLabel(
-                "被控端版本较旧，仅支持正向映射（控制端 → 被控端）",
+                "提示：被控端版本较旧，仅支持正向映射（控制端 → 被控端）",
                 size: 11,
                 color: palette.statusWarning
             )
@@ -2867,7 +3629,15 @@ final class ViewerHudController: NSObject {
     private func installEscMonitor() {
         removeEscMonitor()
         escKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isPanelOpen, event.keyCode == 53 else {
+            guard let self else {
+                return event
+            }
+            if let closeAlert = self.alertModalCancelHandler,
+               (event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76) {
+                closeAlert()
+                return nil
+            }
+            guard self.isPanelOpen, event.keyCode == 53 else {
                 return event
             }
             if let cancelModal = self.pfModalCancelHandler {

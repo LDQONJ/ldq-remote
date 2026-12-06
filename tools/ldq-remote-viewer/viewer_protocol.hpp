@@ -40,6 +40,13 @@ struct PortForwardRule {
   std::string localHost = "127.0.0.1";
 };
 
+struct RelayPoolOption {
+  std::string id;
+  std::string name;
+  std::string addr;
+  bool p2pOnly = false;
+};
+
 struct PortForwardStatus {
   std::string ruleId;
   std::string direction;
@@ -58,6 +65,24 @@ struct ViewerTelemetry {
   bool relayDisabled = false;
   bool reverseForwardUnsupported = false;
   bool hasPortForwards = false;
+  bool hasNetworkConfig = false;
+  bool hasAutoSwitchRelay = false;
+  bool hasAggressivePunch = false;
+  bool hasRelayPool = false;
+  bool hasRelayPoolIds = false;
+  std::string sessionProtocol;
+  std::string transportMode;
+  bool autoSwitchRelay = true;
+  bool aggressivePunch = true;
+  std::string tunnelServer;
+  int tunnelPort = 34880;
+  std::string tunnelRoom;
+  bool hasTunnelToken = false;
+  bool hasPassword = false;
+  std::string host;
+  int port = 0;
+  std::vector<std::string> relayPoolIds;
+  std::vector<RelayPoolOption> relayPool;
   bool hasTheme = false;
   bool lightTheme = false;
   std::string themeMode;
@@ -113,6 +138,15 @@ struct ViewerConfig {
   bool blockHostInput = false;
   std::string themeMode = "dark";
   bool lightTheme = false;
+  bool autoSwitchRelay = true;
+  bool aggressivePunch = true;
+  std::string tunnelServer;
+  int tunnelPort = 34880;
+  std::string tunnelRoom = "win-pc";
+  bool hasTunnelToken = false;
+  bool hasPassword = false;
+  std::vector<std::string> relayPoolIds;
+  std::vector<RelayPoolOption> relayPool;
   std::vector<PortForwardRule> portForwards;
 };
 
@@ -474,6 +508,60 @@ inline std::string serializePortForwardRulesJson(const std::vector<PortForwardRu
   return out;
 }
 
+inline void parseStringArrayJson(const std::string& arr, std::vector<std::string>& out) {
+  out.clear();
+  size_t pos = 0;
+  json_lite::skipWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') break;
+    if (arr[pos] == '"') {
+      std::string s;
+      if (!json_lite::parseString(arr, pos, s)) break;
+      if (!s.empty()) out.push_back(std::move(s));
+    } else {
+      if (!json_lite::skipValue(arr, pos)) break;
+    }
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+}
+
+inline RelayPoolOption parseRelayPoolOptionJson(const std::string& obj) {
+  RelayPoolOption entry;
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool, bool) {
+    if (k == "id") entry.id = v;
+    else if (k == "name") entry.name = v;
+    else if (k == "addr") entry.addr = v;
+    else if (k == "p2pOnly") entry.p2pOnly = (v == "true");
+  });
+  return entry;
+}
+
+inline void parseRelayPoolArrayJson(const std::string& arr, std::vector<RelayPoolOption>& out) {
+  out.clear();
+  size_t pos = 0;
+  json_lite::skipWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') break;
+    if (arr[pos] == '{') {
+      size_t start = pos;
+      if (!json_lite::skipContainer(arr, pos, '{', '}')) break;
+      RelayPoolOption entry = parseRelayPoolOptionJson(arr.substr(start, pos - start));
+      if (!entry.id.empty()) out.push_back(std::move(entry));
+    } else {
+      if (!json_lite::skipValue(arr, pos)) break;
+    }
+    json_lite::skipWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+}
+
 inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
   return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
     if (k == "ctrlAddr") cfg.ctrlAddr = v;
@@ -507,6 +595,15 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
     else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
     else if (k == "lightTheme") cfg.lightTheme = (v == "true");
+    else if (k == "autoSwitchRelay") cfg.autoSwitchRelay = (v == "true");
+    else if (k == "aggressivePunch") cfg.aggressivePunch = (v == "true");
+    else if (k == "tunnelServer") cfg.tunnelServer = v;
+    else if (k == "tunnelPort") cfg.tunnelPort = std::atoi(v.c_str());
+    else if (k == "tunnelRoom" && !v.empty()) cfg.tunnelRoom = v;
+    else if (k == "hasTunnelToken") cfg.hasTunnelToken = (v == "true");
+    else if (k == "hasPassword") cfg.hasPassword = (v == "true");
+    else if (k == "relayPoolIds" && isCont) parseStringArrayJson(v, cfg.relayPoolIds);
+    else if (k == "relayPool" && isCont) parseRelayPoolArrayJson(v, cfg.relayPool);
     else if (k == "portForwards" && isCont) parsePortForwardRuleArrayJson(v, cfg.portForwards);
   });
 }
@@ -597,6 +694,39 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "peerFingerprintShort") msg.telemetry.peerFingerprintShort = v;
     else if (k == "notice") msg.telemetry.notice = v;
     else if (k == "routes" && isCont) parseRouteArrayJson(v, msg.telemetry.routes);
+    else if (k == "sessionProtocol" && !v.empty()) {
+      msg.telemetry.sessionProtocol = v;
+      msg.telemetry.hasNetworkConfig = true;
+    } else if (k == "transportMode" && !v.empty()) {
+      msg.telemetry.transportMode = v;
+      msg.telemetry.hasNetworkConfig = true;
+    } else if (k == "autoSwitchRelay") {
+      msg.telemetry.autoSwitchRelay = (v == "true");
+      msg.telemetry.hasAutoSwitchRelay = true;
+    } else if (k == "aggressivePunch") {
+      msg.telemetry.aggressivePunch = (v == "true");
+      msg.telemetry.hasAggressivePunch = true;
+    } else if (k == "tunnelServer") {
+      msg.telemetry.tunnelServer = v;
+    } else if (k == "tunnelPort") {
+      msg.telemetry.tunnelPort = std::atoi(v.c_str());
+    } else if (k == "tunnelRoom" && !v.empty()) {
+      msg.telemetry.tunnelRoom = v;
+    } else if (k == "hasTunnelToken") {
+      msg.telemetry.hasTunnelToken = (v == "true");
+    } else if (k == "hasPassword") {
+      msg.telemetry.hasPassword = (v == "true");
+    } else if (k == "host" && !v.empty()) {
+      msg.telemetry.host = v;
+    } else if (k == "port") {
+      msg.telemetry.port = std::atoi(v.c_str());
+    } else if (k == "relayPoolIds" && isCont) {
+      msg.telemetry.hasRelayPoolIds = true;
+      parseStringArrayJson(v, msg.telemetry.relayPoolIds);
+    } else if (k == "relayPool" && isCont) {
+      msg.telemetry.hasRelayPool = true;
+      parseRelayPoolArrayJson(v, msg.telemetry.relayPool);
+    }
     else if (k == "portForwards" && isCont) {
       msg.telemetry.hasPortForwards = true;
       parsePortForwardRuleArrayJson(v, msg.telemetry.portForwards);
@@ -825,6 +955,68 @@ class DesktopControlClient {
 
   void sendRetryReconnect() {
     sendLine("{\"cmd\":\"retry_reconnect\"}");
+  }
+
+  void sendReconnectSession() {
+    sendLine("{\"cmd\":\"reconnect_session\"}");
+  }
+
+  struct NetworkConfigUpdate {
+    bool hasSessionProtocol = false;
+    std::string sessionProtocol;
+    bool hasTransportMode = false;
+    std::string transportMode;
+    bool hasAutoSwitchRelay = false;
+    bool autoSwitchRelay = true;
+    bool hasAggressivePunch = false;
+    bool aggressivePunch = true;
+    bool hasRelayPoolIds = false;
+    std::vector<std::string> relayPoolIds;
+    bool hasTunnelRoom = false;
+    std::string tunnelRoom;
+    bool hasHost = false;
+    std::string host;
+    int port = 0;
+    bool hasUsername = false;
+    std::string username;
+    bool hasDomain = false;
+    std::string domain;
+    bool hasPassword = false;
+    std::string password;
+    bool reconnectNow = false;
+  };
+
+  static std::string buildApplyNetworkConfigJson(const NetworkConfigUpdate& u) {
+    std::string out = "{\"cmd\":\"apply_network_config\",\"reconnectNow\":";
+    out += (u.reconnectNow ? "true" : "false");
+    if (u.hasSessionProtocol) out += ",\"sessionProtocol\":" + json_lite::escapeString(u.sessionProtocol);
+    if (u.hasTransportMode) out += ",\"transportMode\":" + json_lite::escapeString(u.transportMode);
+    if (u.hasAutoSwitchRelay) out += std::string(",\"autoSwitchRelay\":") + (u.autoSwitchRelay ? "true" : "false");
+    if (u.hasAggressivePunch) out += std::string(",\"aggressivePunch\":") + (u.aggressivePunch ? "true" : "false");
+    if (u.hasRelayPoolIds) {
+      out += ",\"relayPoolIds\":[";
+      for (size_t i = 0; i < u.relayPoolIds.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += json_lite::escapeString(u.relayPoolIds[i]);
+      }
+      out.push_back(']');
+    }
+    if (u.hasTunnelRoom) out += ",\"tunnelRoom\":" + json_lite::escapeString(u.tunnelRoom);
+    if (u.hasHost) out += ",\"host\":" + json_lite::escapeString(u.host);
+    if (u.port > 0) {
+      char pbuf[32];
+      std::snprintf(pbuf, sizeof(pbuf), ",\"port\":%d", u.port);
+      out += pbuf;
+    }
+    if (u.hasUsername) out += ",\"username\":" + json_lite::escapeString(u.username);
+    if (u.hasDomain) out += ",\"domain\":" + json_lite::escapeString(u.domain);
+    if (u.hasPassword) out += ",\"password\":" + json_lite::escapeString(u.password);
+    out.push_back('}');
+    return out;
+  }
+
+  void sendApplyNetworkConfig(const NetworkConfigUpdate& u) {
+    sendLine(buildApplyNetworkConfigJson(u));
   }
 
   void sendSetPortForwards(const std::vector<PortForwardRule>& rules) {

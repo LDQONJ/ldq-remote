@@ -793,4 +793,230 @@ final class ViewerCoreTests: XCTestCase {
         tmC.routes[1].current = true
         XCTAssertTrue(hudNetworkPanelRequiresRebuild(prev: tmB, next: tmC))
     }
+
+    func testWaitModalPresentationAndNoticeAlignmentWithWindows() {
+        XCTAssertEqual(hudFormatWaitElapsed(-3), "已等待 00:00")
+        XCTAssertEqual(hudFormatWaitElapsed(65), "已等待 01:05")
+        XCTAssertEqual(hudComputeWaitModalWidth(containerWidth: 1280), 380)
+        XCTAssertEqual(hudComputeWaitModalWidth(containerWidth: 360), 328)
+        XCTAssertEqual(hudComputeWaitModalWidth(containerWidth: 260), 280)
+
+        XCTAssertTrue(hudShouldIgnoreTelemetryLaunchNotice("已启动视频串流远控"))
+        XCTAssertTrue(hudShouldIgnoreTelemetryLaunchNotice("已启动 RDP 远控"))
+        XCTAssertFalse(hudShouldIgnoreTelemetryLaunchNotice("已切换至直连线路"))
+
+        // 1) Connecting with profileName & default fallback
+        let conn = hudBuildWaitModalPresentation(
+            state: .connecting(message: ""),
+            profileName: "Work-Win",
+            waitSeconds: 5
+        )
+        XCTAssertEqual(conn.tone, .connecting)
+        XCTAssertEqual(conn.badgeText, "连接中")
+        XCTAssertEqual(conn.titleText, "正在连接 Work-Win")
+        XCTAssertEqual(conn.subtitleText, "正在建立安全连接")
+        XCTAssertEqual(conn.statusPillText, "已等待 00:05")
+        XCTAssertEqual(conn.secondaryButtonTitle, "取消")
+        XCTAssertFalse(conn.secondaryButtonIsDanger)
+        XCTAssertEqual(conn.primaryButtonTitle, "立即重试")
+        XCTAssertEqual(conn.capsuleText, "正在连接...")
+
+        // 2) Connecting without profileName falls back to host title
+        let connNoProfile = hudBuildWaitModalPresentation(
+            state: .connecting(message: "正在连接远程画面..."),
+            profileName: "",
+            waitSeconds: 0
+        )
+        XCTAssertEqual(connNoProfile.titleText, "正在连接主机")
+        XCTAssertEqual(connNoProfile.subtitleText, "正在连接远程画面...")
+
+        // 3) Reconnecting
+        let recon = hudBuildWaitModalPresentation(
+            state: .reconnecting(message: ""),
+            profileName: "Work-Win",
+            waitSeconds: 72,
+            retryFeedback: "正在重新连接"
+        )
+        XCTAssertEqual(recon.tone, .warning)
+        XCTAssertEqual(recon.badgeText, "自动重连中")
+        XCTAssertEqual(recon.titleText, "连接中断，正在重连")
+        XCTAssertEqual(recon.subtitleText, "正在重新连接")
+        XCTAssertEqual(recon.statusPillText, "已等待 01:12")
+        XCTAssertEqual(recon.secondaryButtonTitle, "退出")
+        XCTAssertTrue(recon.secondaryButtonIsDanger)
+        XCTAssertEqual(recon.primaryButtonTitle, "立即重试")
+        XCTAssertEqual(recon.capsuleText, "正在自动重连...")
+
+        // 4) Host updating
+        let upd = hudBuildWaitModalPresentation(
+            state: .hostUpdating(waitSec: 25, message: ""),
+            profileName: "Work-Win",
+            waitSeconds: 25
+        )
+        XCTAssertEqual(upd.tone, .warning)
+        XCTAssertEqual(upd.badgeText, "更新维护中")
+        XCTAssertEqual(upd.titleText, "被控端更新中")
+        XCTAssertEqual(upd.subtitleText, "更新完成后将自动重连")
+        XCTAssertEqual(upd.statusPillText, "已等待 00:25")
+        XCTAssertEqual(upd.secondaryButtonTitle, "退出")
+        XCTAssertTrue(upd.secondaryButtonIsDanger)
+        XCTAssertEqual(upd.primaryButtonTitle, "立即重试")
+        XCTAssertEqual(upd.capsuleText, "被控端更新中...")
+
+        // 5) Session ended: taken over & kicked
+        let taken = hudBuildWaitModalPresentation(
+            state: .sessionEnded(reason: "taken_over", by: "iMac-Office", message: ""),
+            profileName: "Work-Win",
+            waitSeconds: 99
+        )
+        XCTAssertEqual(taken.tone, .danger)
+        XCTAssertEqual(taken.badgeText, "已被接管")
+        XCTAssertEqual(taken.titleText, "当前远控已被接管")
+        XCTAssertEqual(taken.subtitleText, "当前远控已被 iMac-Office 接管")
+        XCTAssertEqual(taken.statusPillText, "自动重连已暂停，可手动重新接管")
+        XCTAssertEqual(taken.secondaryButtonTitle, "退出")
+        XCTAssertTrue(taken.secondaryButtonIsDanger)
+        XCTAssertEqual(taken.primaryButtonTitle, "重新接管")
+        XCTAssertEqual(taken.capsuleText, "连接已被接管")
+
+        let kickedFeedback = hudBuildWaitModalPresentation(
+            state: .sessionEnded(reason: "kicked", by: "", message: ""),
+            profileName: "Work-Win",
+            waitSeconds: 0,
+            retryFeedback: "正在重新接管..."
+        )
+        XCTAssertEqual(kickedFeedback.badgeText, "已被断开")
+        XCTAssertEqual(kickedFeedback.titleText, "远控连接已断开")
+        XCTAssertEqual(kickedFeedback.subtitleText, "正在重新接管...")
+        XCTAssertEqual(kickedFeedback.capsuleText, "连接已被断开")
+
+        // 6) Hidden state capsule text
+        let hiddenSuspended = hudBuildWaitModalPresentation(
+            state: .hidden,
+            profileName: "Work-Win",
+            waitSeconds: 0,
+            isAdaptingResolution: false,
+            isTempSuspended: true
+        )
+        XCTAssertEqual(hiddenSuspended.capsuleText, "控制 · 已暂停")
+
+        // 7) Status notice tone classification
+        XCTAssertEqual(
+            hudClassifyStatusNoticeTone("未授予系统“辅助功能”权限", isAdaptingResolution: false, isTempSuspended: false),
+            .warning
+        )
+        XCTAssertEqual(
+            hudClassifyStatusNoticeTone("端口映射设置失败", isAdaptingResolution: false, isTempSuspended: false),
+            .danger
+        )
+    }
+
+    func testNetworkProtocolConfigAndQuickSwitchFallback() throws {
+        // 1. Decode ViewerConfig with relayPool & network settings
+        let initJSON = """
+        {
+          "ctrlAddr":"127.0.0.1:5000",
+          "ctrlToken":"tok",
+          "profileId":"p1",
+          "sessionProtocol":"DIRECT_STREAM",
+          "transportMode":"P2P_FIRST",
+          "autoSwitchRelay":false,
+          "aggressivePunch":true,
+          "tunnelRoom":"room-mac",
+          "hasTunnelToken":true,
+          "relayPoolIds":["rp-1"],
+          "relayPool":[
+            {"id":"rp-1","name":"Relay HK","addr":"203.0.113.10:11010","p2pOnly":false},
+            {"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":true}
+          ]
+        }
+        """
+        let cfg = try JSONDecoder().decode(ViewerConfig.self, from: Data(initJSON.utf8))
+        XCTAssertFalse(cfg.autoSwitchRelay)
+        XCTAssertTrue(cfg.aggressivePunch)
+        XCTAssertEqual(cfg.tunnelRoom, "room-mac")
+        XCTAssertTrue(cfg.hasTunnelToken)
+        XCTAssertEqual(cfg.relayPoolIds, ["rp-1"])
+        XCTAssertEqual(cfg.relayPool.count, 2)
+        XCTAssertEqual(cfg.relayPool[1].p2pOnly, true)
+
+        // 2. Parse inbound stats message syncing network fields
+        let statsJSON = #"{"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"RELAY_ONLY","autoSwitchRelay":true,"aggressivePunch":false,"tunnelRoom":"room-next","hasTunnelToken":false,"relayPoolIds":["rp-2"]}"#
+        let msg = ViewerControlCodec.parseInboundJSONLine(statsJSON)
+        guard case let .stats(tm, _, _) = msg else {
+            return XCTFail("expected .stats")
+        }
+        XCTAssertEqual(tm.transportMode, "RELAY_ONLY")
+        XCTAssertEqual(tm.autoSwitchRelay, true)
+        XCTAssertEqual(tm.aggressivePunch, false)
+        XCTAssertEqual(tm.tunnelRoom, "room-next")
+        XCTAssertEqual(tm.hasTunnelToken, false)
+        XCTAssertEqual(tm.relayPoolIds, ["rp-2"])
+
+        // 3. Always-available quick transport switch even when routes are empty
+        var emptyTel = ViewerTelemetry()
+        emptyTel.connected = true
+        let qToRelay = hudResolveQuickTransportSwitch(cfg: cfg, telemetry: emptyTel)
+        XCTAssertTrue(qToRelay.available)
+        XCTAssertEqual(qToRelay.label, "切至中继")
+        XCTAssertEqual(qToRelay.targetKind, "relay-v4")
+
+        var relayActiveTel = emptyTel
+        relayActiveTel.activeRoute = "relay-v4"
+        let qBackP2P = hudResolveQuickTransportSwitch(cfg: cfg, telemetry: relayActiveTel)
+        XCTAssertTrue(qBackP2P.available)
+        XCTAssertEqual(qBackP2P.label, "切回 P2P")
+        XCTAssertEqual(qBackP2P.targetKind, "p2p-v4")
+
+        var relayOnlyCfg = cfg
+        relayOnlyCfg.transportMode = "RELAY_ONLY"
+        let qToP2P = hudResolveQuickTransportSwitch(cfg: relayOnlyCfg, telemetry: relayActiveTel)
+        XCTAssertTrue(qToP2P.available)
+        XCTAssertEqual(qToP2P.label, "切至 P2P")
+        XCTAssertEqual(qToP2P.targetKind, "p2p-v4")
+
+        // 4. Protocol/transport labels, blocker validation & outbound IPC dict
+        XCTAssertEqual(hudFormatProtocolShortLabel("DIRECT_STREAM"), "串流模式")
+        XCTAssertEqual(hudFormatTransportShortLabel("RELAY_ONLY"), "服务器中继")
+        XCTAssertEqual(hudFormatTransportShortLabel("P2P_FIRST"), "UDP P2P")
+
+        XCTAssertNotNil(hudValidateNetworkChannelDraft(
+            transportMode: "RELAY_ONLY",
+            selectedRelayCount: 0,
+            hasLegacyFallbackRelay: false,
+            hasTunnelToken: true
+        ))
+        XCTAssertNil(hudValidateNetworkChannelDraft(
+            transportMode: "P2P_FIRST",
+            selectedRelayCount: 0,
+            hasLegacyFallbackRelay: false,
+            hasTunnelToken: true
+        ))
+        XCTAssertNotNil(hudValidateNetworkChannelDraft(
+            transportMode: "P2P_FIRST",
+            selectedRelayCount: 0,
+            hasLegacyFallbackRelay: false,
+            hasTunnelToken: false
+        ))
+
+        var tmNext = tm
+        tmNext.tunnelRoom = "room-changed"
+        XCTAssertTrue(hudNetworkPanelRequiresRebuild(prev: tm, next: tmNext))
+
+        let upd = ViewerNetworkConfigUpdate(
+            reconnectNow: true,
+            sessionProtocol: "DIRECT_STREAM",
+            transportMode: "RELAY_ONLY",
+            autoSwitchRelay: false,
+            aggressivePunch: false,
+            relayPoolIds: ["rp-1", "rp-2"],
+            tunnelRoom: "room-new"
+        )
+        let jsonObj = upd.toJSONObject()
+        XCTAssertEqual(jsonObj["cmd"] as? String, "apply_network_config")
+        XCTAssertEqual(jsonObj["reconnectNow"] as? Bool, true)
+        XCTAssertEqual(jsonObj["transportMode"] as? String, "RELAY_ONLY")
+        XCTAssertEqual(jsonObj["relayPoolIds"] as? [String], ["rp-1", "rp-2"])
+        XCTAssertEqual(jsonObj["tunnelRoom"] as? String, "room-new")
+    }
 }

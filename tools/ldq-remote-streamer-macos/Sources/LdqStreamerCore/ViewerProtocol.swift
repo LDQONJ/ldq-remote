@@ -131,6 +131,59 @@ public struct ViewerRouteItem: Codable, Equatable, Sendable {
     }
 }
 
+public struct ViewerRelayPoolEntry: Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var addr: String
+    public var p2pOnly: Bool?
+
+    public init(id: String = "", name: String = "", addr: String = "", p2pOnly: Bool? = nil) {
+        self.id = id
+        self.name = name
+        self.addr = addr
+        self.p2pOnly = p2pOnly
+    }
+}
+
+public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
+    public var reconnectNow: Bool
+    public var sessionProtocol: String?
+    public var transportMode: String?
+    public var autoSwitchRelay: Bool?
+    public var aggressivePunch: Bool?
+    public var relayPoolIds: [String]?
+    public var tunnelRoom: String?
+
+    public init(
+        reconnectNow: Bool = false,
+        sessionProtocol: String? = nil,
+        transportMode: String? = nil,
+        autoSwitchRelay: Bool? = nil,
+        aggressivePunch: Bool? = nil,
+        relayPoolIds: [String]? = nil,
+        tunnelRoom: String? = nil
+    ) {
+        self.reconnectNow = reconnectNow
+        self.sessionProtocol = sessionProtocol
+        self.transportMode = transportMode
+        self.autoSwitchRelay = autoSwitchRelay
+        self.aggressivePunch = aggressivePunch
+        self.relayPoolIds = relayPoolIds
+        self.tunnelRoom = tunnelRoom
+    }
+
+    public func toJSONObject() -> [String: Any] {
+        var obj: [String: Any] = ["cmd": "apply_network_config", "reconnectNow": reconnectNow]
+        if let sessionProtocol { obj["sessionProtocol"] = sessionProtocol }
+        if let transportMode { obj["transportMode"] = transportMode }
+        if let autoSwitchRelay { obj["autoSwitchRelay"] = autoSwitchRelay }
+        if let aggressivePunch { obj["aggressivePunch"] = aggressivePunch }
+        if let relayPoolIds { obj["relayPoolIds"] = relayPoolIds }
+        if let tunnelRoom { obj["tunnelRoom"] = tunnelRoom }
+        return obj
+    }
+}
+
 public struct ViewerConfig: Codable, Equatable, Sendable {
     public var ctrlAddr: String = ""
     public var ctrlToken: String = ""
@@ -165,6 +218,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var themeMode: String?
     public var lightTheme: Bool = false
     public var portForwards: [ViewerPortForwardRule]?
+    public var autoSwitchRelay: Bool = true
+    public var aggressivePunch: Bool = true
+    public var tunnelServer: String = ""
+    public var tunnelPort: Int = 0
+    public var tunnelRoom: String = ""
+    public var hasTunnelToken: Bool = false
+    public var hasPassword: Bool = false
+    public var relayPoolIds: [String] = []
+    public var relayPool: [ViewerRelayPoolEntry] = []
 
     // Local macOS viewer UX preferences (not stored by Go control server unless set in-session).
     public var enableCursorCache: Bool = true
@@ -195,7 +257,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case redirectAudio, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, themeMode, lightTheme
-        case portForwards
+        case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
+        case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
     }
 
     public init(from decoder: Decoder) throws {
@@ -233,6 +296,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         themeMode = try? c.decodeIfPresent(String.self, forKey: .themeMode)
         lightTheme = (try? c.decodeIfPresent(Bool.self, forKey: .lightTheme)) ?? false
         portForwards = try? c.decodeIfPresent([ViewerPortForwardRule].self, forKey: .portForwards)
+        autoSwitchRelay = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchRelay)) ?? true
+        aggressivePunch = (try? c.decodeIfPresent(Bool.self, forKey: .aggressivePunch)) ?? true
+        tunnelServer = (try? c.decodeIfPresent(String.self, forKey: .tunnelServer)) ?? ""
+        tunnelPort = (try? c.decodeIfPresent(Int.self, forKey: .tunnelPort)) ?? 0
+        tunnelRoom = (try? c.decodeIfPresent(String.self, forKey: .tunnelRoom)) ?? ""
+        hasTunnelToken = (try? c.decodeIfPresent(Bool.self, forKey: .hasTunnelToken)) ?? false
+        hasPassword = (try? c.decodeIfPresent(Bool.self, forKey: .hasPassword)) ?? !password.isEmpty
+        relayPoolIds = (try? c.decodeIfPresent([String].self, forKey: .relayPoolIds)) ?? []
+        relayPool = (try? c.decodeIfPresent([ViewerRelayPoolEntry].self, forKey: .relayPool)) ?? []
         applyInitDefaultsIfNeeded()
     }
 }
@@ -259,6 +331,17 @@ public struct ViewerTelemetry: Equatable, Sendable {
     public var routes: [ViewerRouteItem] = []
     public var portForwards: [ViewerPortForwardRule] = []
     public var portForwardStatuses: [ViewerPortForwardStatus] = []
+    public var sessionProtocol: String?
+    public var transportMode: String?
+    public var autoSwitchRelay: Bool?
+    public var aggressivePunch: Bool?
+    public var tunnelServer: String?
+    public var tunnelPort: Int?
+    public var tunnelRoom: String?
+    public var hasTunnelToken: Bool?
+    public var hasPassword: Bool?
+    public var relayPoolIds: [String]?
+    public var relayPool: [ViewerRelayPoolEntry]?
 
     // Local decode/stream metrics
     public var hostLossPct: Double = -1
@@ -331,6 +414,17 @@ private struct RawControlEnvelope: Decodable {
     var reverseForwardUnsupported: Bool?
     var themeMode: String?
     var lightTheme: Bool?
+    var sessionProtocol: String?
+    var transportMode: String?
+    var autoSwitchRelay: Bool?
+    var aggressivePunch: Bool?
+    var tunnelServer: String?
+    var tunnelPort: Int?
+    var tunnelRoom: String?
+    var hasTunnelToken: Bool?
+    var hasPassword: Bool?
+    var relayPoolIds: [String]?
+    var relayPool: [ViewerRelayPoolEntry]?
     // reconnect
     var host: String?
     var port: Int?
@@ -386,6 +480,17 @@ public enum ViewerControlCodec {
             tm.routes = raw.routes ?? []
             tm.portForwards = raw.portForwards ?? []
             tm.portForwardStatuses = raw.portForwardStatuses ?? []
+            tm.sessionProtocol = raw.sessionProtocol
+            tm.transportMode = raw.transportMode
+            tm.autoSwitchRelay = raw.autoSwitchRelay
+            tm.aggressivePunch = raw.aggressivePunch
+            tm.tunnelServer = raw.tunnelServer
+            tm.tunnelPort = raw.tunnelPort
+            tm.tunnelRoom = raw.tunnelRoom
+            tm.hasTunnelToken = raw.hasTunnelToken
+            tm.hasPassword = raw.hasPassword
+            tm.relayPoolIds = raw.relayPoolIds
+            tm.relayPool = raw.relayPool
             return .stats(telemetry: tm, themeMode: raw.themeMode, lightTheme: raw.lightTheme)
 
         case "reconnect":
@@ -1394,6 +1499,32 @@ public enum HudNoticeTone: Int, Equatable, Sendable {
     case danger = 2
 }
 
+public enum HudBlockingModalState: Equatable, Sendable {
+    case hidden
+    case connecting(message: String)
+    case reconnecting(message: String)
+    case hostUpdating(waitSec: Int, message: String)
+    case sessionEnded(reason: String, by: String, message: String)
+}
+
+public enum HudWaitModalTone: Equatable, Sendable {
+    case connecting
+    case warning
+    case danger
+}
+
+public struct HudWaitModalPresentation: Equatable, Sendable {
+    public let tone: HudWaitModalTone
+    public let badgeText: String
+    public let titleText: String
+    public let subtitleText: String
+    public let statusPillText: String
+    public let secondaryButtonTitle: String
+    public let secondaryButtonIsDanger: Bool
+    public let primaryButtonTitle: String
+    public let capsuleText: String
+}
+
 public struct HudTextLine: Equatable, Sendable {
     public let text: String
     public let isAlert: Bool
@@ -1559,10 +1690,42 @@ public func hudIsTargetRouteRelayDisabled(telemetry: ViewerTelemetry, kind: Stri
     return hasRelay
 }
 
-public func hudResolveQuickTransportSwitch(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> QuickTransportSwitch {
-    if cfg.transportMode == "DIRECT_TCP" && telemetry.routes.isEmpty {
-        return QuickTransportSwitch()
+public func hudFormatProtocolShortLabel(_ sessionProtocol: String) -> String {
+    let norm = sessionProtocol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    if norm == "RDP" { return "RDP" }
+    return "串流模式"
+}
+
+public func hudFormatTransportShortLabel(_ transportMode: String) -> String {
+    switch transportMode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+    case "RELAY_ONLY": return "服务器中继"
+    case "DIRECT_TCP": return "RDP 直连"
+    default: return "UDP P2P"
     }
+}
+
+public func hudValidateNetworkChannelDraft(
+    transportMode: String,
+    selectedRelayCount: Int,
+    hasLegacyFallbackRelay: Bool,
+    hasTunnelToken: Bool
+) -> String? {
+    let mode = transportMode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    if mode == "DIRECT_TCP" {
+        return "串流模式不支持无隧道 IP 直连，请选择 UDP P2P 或服务器中继"
+    }
+    if selectedRelayCount == 0 && !hasLegacyFallbackRelay {
+        if mode == "RELAY_ONLY" {
+            return "当前为「中继模式」，请至少选择一个中转节点"
+        }
+        if !hasTunnelToken {
+            return "未配对主机请至少选择一个中转节点"
+        }
+    }
+    return nil
+}
+
+public func hudResolveQuickTransportSwitch(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> QuickTransportSwitch {
     let relayActive = hudIsRelayRouteActive(cfg: cfg, telemetry: telemetry)
     var bestCandidate: ViewerRouteItem?
     var firstDisabledRelay: ViewerRouteItem?
@@ -1581,6 +1744,14 @@ public func hudResolveQuickTransportSwitch(cfg: ViewerConfig, telemetry: ViewerT
             }
         }
     }
+    let fallbackLabel: String
+    if relayActive && (cfg.transportMode == "P2P_FIRST" || cfg.transportMode.isEmpty) {
+        fallbackLabel = "切回 P2P"
+    } else if relayActive {
+        fallbackLabel = "切至 P2P"
+    } else {
+        fallbackLabel = "切至中继"
+    }
     guard let best = bestCandidate else {
         let hasDisabledRelay = telemetry.relayDisabled || telemetry.routes.contains {
             $0.kind.lowercased().hasPrefix("relay") && $0.relayDisabled == true
@@ -1594,22 +1765,20 @@ public func hudResolveQuickTransportSwitch(cfg: ViewerConfig, telemetry: ViewerT
                 label: "切至中继"
             )
         }
-        return QuickTransportSwitch()
-    }
-    let label: String
-    if relayActive && cfg.transportMode == "P2P_FIRST" {
-        label = "切回 P2P"
-    } else if relayActive {
-        label = "切至 P2P"
-    } else {
-        label = "切至中继"
+        return QuickTransportSwitch(
+            available: true,
+            relayDisabled: false,
+            targetKind: relayActive ? "p2p-v4" : "relay-v4",
+            targetAddr: "",
+            label: fallbackLabel
+        )
     }
     return QuickTransportSwitch(
         available: true,
         relayDisabled: false,
         targetKind: best.kind,
         targetAddr: best.addr,
-        label: label
+        label: fallbackLabel
     )
 }
 
@@ -1627,6 +1796,113 @@ public func hudResolveEffectiveRetransTotal(telemetry: ViewerTelemetry) -> Int64
     return 0
 }
 
+public func hudFormatWaitElapsed(_ waitSeconds: Int) -> String {
+    let sec = max(0, waitSeconds)
+    return String(format: "已等待 %02d:%02d", sec / 60, sec % 60)
+}
+
+public func hudComputeWaitModalWidth(containerWidth: Double) -> Double {
+    guard containerWidth > 0 else { return 380.0 }
+    let maxAllowed = max(280.0, containerWidth - 32.0)
+    return min(380.0, maxAllowed)
+}
+
+public func hudShouldIgnoreTelemetryLaunchNotice(_ notice: String) -> Bool {
+    let clean = notice.trimmingCharacters(in: .whitespacesAndNewlines)
+    return clean == "已启动视频串流远控" || clean == "已启动 RDP 远控"
+}
+
+public func hudBuildWaitModalPresentation(
+    state: HudBlockingModalState,
+    profileName: String,
+    waitSeconds: Int,
+    retryFeedback: String = "",
+    isAdaptingResolution: Bool = false,
+    isTempSuspended: Bool = false
+) -> HudWaitModalPresentation {
+    let cleanProfile = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanFeedback = retryFeedback.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    func resolveSubtitle(_ stateMessage: String, fallback: String) -> String {
+        if !cleanFeedback.isEmpty {
+            return cleanFeedback
+        }
+        let trimmed = stateMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    switch state {
+    case .hidden:
+        let capText: String
+        if isAdaptingResolution {
+            capText = "正在适配分辨率..."
+        } else {
+            capText = isTempSuspended ? "控制 · 已暂停" : "控制"
+        }
+        return HudWaitModalPresentation(
+            tone: .connecting,
+            badgeText: "",
+            titleText: "",
+            subtitleText: "",
+            statusPillText: "",
+            secondaryButtonTitle: "取消",
+            secondaryButtonIsDanger: false,
+            primaryButtonTitle: "立即重试",
+            capsuleText: capText
+        )
+    case let .connecting(msg):
+        return HudWaitModalPresentation(
+            tone: .connecting,
+            badgeText: "连接中",
+            titleText: cleanProfile.isEmpty ? "正在连接主机" : "正在连接 \(cleanProfile)",
+            subtitleText: resolveSubtitle(msg, fallback: "正在建立安全连接"),
+            statusPillText: hudFormatWaitElapsed(waitSeconds),
+            secondaryButtonTitle: "取消",
+            secondaryButtonIsDanger: false,
+            primaryButtonTitle: "立即重试",
+            capsuleText: "正在连接..."
+        )
+    case let .reconnecting(msg):
+        return HudWaitModalPresentation(
+            tone: .warning,
+            badgeText: "自动重连中",
+            titleText: "连接中断，正在重连",
+            subtitleText: resolveSubtitle(msg, fallback: "网络波动，正在尝试恢复"),
+            statusPillText: hudFormatWaitElapsed(waitSeconds),
+            secondaryButtonTitle: "退出",
+            secondaryButtonIsDanger: true,
+            primaryButtonTitle: "立即重试",
+            capsuleText: "正在自动重连..."
+        )
+    case let .hostUpdating(_, msg):
+        return HudWaitModalPresentation(
+            tone: .warning,
+            badgeText: "更新维护中",
+            titleText: "被控端更新中",
+            subtitleText: resolveSubtitle(msg, fallback: "更新完成后将自动重连"),
+            statusPillText: hudFormatWaitElapsed(waitSeconds),
+            secondaryButtonTitle: "退出",
+            secondaryButtonIsDanger: true,
+            primaryButtonTitle: "立即重试",
+            capsuleText: "被控端更新中..."
+        )
+    case let .sessionEnded(reason, by, msg):
+        let isTakenOver = (reason == "taken_over")
+        let fallbackSub = ViewerWireCodec.formatSessionEndedMessage(reason: reason, by: by)
+        return HudWaitModalPresentation(
+            tone: .danger,
+            badgeText: isTakenOver ? "已被接管" : "已被断开",
+            titleText: isTakenOver ? "当前远控已被接管" : "远控连接已断开",
+            subtitleText: resolveSubtitle(msg, fallback: fallbackSub),
+            statusPillText: "自动重连已暂停，可手动重新接管",
+            secondaryButtonTitle: "退出",
+            secondaryButtonIsDanger: true,
+            primaryButtonTitle: "重新接管",
+            capsuleText: isTakenOver ? "连接已被接管" : "连接已被断开"
+        )
+    }
+}
+
 public func hudClassifyStatusNoticeTone(
     _ statusNotice: String,
     isAdaptingResolution: Bool,
@@ -1641,7 +1917,9 @@ public func hudClassifyStatusNoticeTone(
     if statusNotice.contains("暂不提供中继服务") ||
         statusNotice.contains("仅提供P2P") ||
         statusNotice.contains("暂停") ||
-        statusNotice.contains("正在适配分辨率") {
+        statusNotice.contains("正在适配分辨率") ||
+        statusNotice.contains("需先授予") ||
+        statusNotice.contains("未授予") {
         return .warning
     }
     if statusNotice.contains("失败") ||
@@ -1911,6 +2189,14 @@ public func hudNetworkPanelRequiresRebuild(prev: ViewerTelemetry, next: ViewerTe
     if prev.portForwards != next.portForwards { return true }
     if prev.reverseForwardUnsupported != next.reverseForwardUnsupported { return true }
     if prev.relayDisabled != next.relayDisabled { return true }
+    if prev.sessionProtocol != next.sessionProtocol { return true }
+    if prev.transportMode != next.transportMode { return true }
+    if prev.autoSwitchRelay != next.autoSwitchRelay { return true }
+    if prev.aggressivePunch != next.aggressivePunch { return true }
+    if prev.tunnelRoom != next.tunnelRoom { return true }
+    if prev.hasTunnelToken != next.hasTunnelToken { return true }
+    if prev.relayPoolIds != next.relayPoolIds { return true }
+    if prev.relayPool != next.relayPool { return true }
     if prev.routes.count != next.routes.count { return true }
     for (a, b) in zip(prev.routes, next.routes) {
         if hudRouteStructuralKey(a) != hudRouteStructuralKey(b) {
