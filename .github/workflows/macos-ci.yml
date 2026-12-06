@@ -67,11 +67,14 @@ jobs:
           swift build -c release --arch arm64
           ARM64_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
           cp "$ARM64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64"
+          cp "$ARM64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-arm64"
           swift build -c release --arch x86_64
           AMD64_BIN_DIR="$(swift build -c release --arch x86_64 --show-bin-path)"
           cp "$AMD64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-amd64"
+          cp "$AMD64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-amd64"
           "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --help >/dev/null
           "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --restore-displays
+          "$RUNNER_TEMP/ldq-remote-viewer-darwin-arm64" --help >/dev/null
 
       - name: Verify p2p-probe tests and macOS build
         shell: bash
@@ -115,6 +118,7 @@ jobs:
             cp "$RUNNER_TEMP/ldq-remote-darwin-$ARCH" "$BIN_STAGE/ldq-remote"
             cp "$RUNNER_TEMP/ldq-remote-service-darwin-$ARCH" "$BIN_STAGE/ldq-remote-service"
             cp "$RUNNER_TEMP/ldq-remote-streamer-darwin-$ARCH" "$BIN_STAGE/ldq-remote-streamer"
+            cp "$RUNNER_TEMP/ldq-remote-viewer-darwin-$ARCH" "$BIN_STAGE/ldq-remote-viewer"
             bash tools/ci/package-macos-release.sh \
               --arch "$ARCH" \
               --version "0.1.9-macos-preview" \

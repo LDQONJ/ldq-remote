@@ -17,6 +17,7 @@ struct VertexOut {
 
 struct DrawParams {
     float4 ndcRect;      // (left, bottom, right, top)
+    float4 uvRect;       // (u0, v0, u1, v1)
     float  isFullRange;  // 1.0 = full range, 0.0 = video range
     float  isBT709;      // 1.0 = BT.709, 0.0 = BT.601
     float2 _pad;
@@ -30,10 +31,10 @@ vertex VertexOut nv12Vertex(uint vid [[vertex_id]], constant DrawParams& params 
         float2(params.ndcRect.z, params.ndcRect.y)  // bottom-right
     };
     float2 uvs[4] = {
-        float2(0.0, 0.0),
-        float2(0.0, 1.0),
-        float2(1.0, 0.0),
-        float2(1.0, 1.0)
+        float2(params.uvRect.x, params.uvRect.y),
+        float2(params.uvRect.x, params.uvRect.w),
+        float2(params.uvRect.z, params.uvRect.y),
+        float2(params.uvRect.z, params.uvRect.w)
     };
     VertexOut out;
     out.position = float4(corners[vid], 0.0, 1.0);
@@ -71,6 +72,7 @@ fragment float4 nv12Fragment(
 
 private struct DrawParamsUniform {
     var ndcRect: SIMD4<Float>
+    var uvRect: SIMD4<Float>
     var isFullRange: Float
     var isBT709: Float
     var pad: SIMD2<Float> = .zero
@@ -132,14 +134,21 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         requestRenderOnMain()
     }
 
+    func snapshotCurrentPixelBuffer() -> CVPixelBuffer? {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return pendingPixelBuffer ?? currentPixelBuffer
+    }
+
     func present(pixelBuffer: CVPixelBuffer) {
         frameLock.lock()
         pendingPixelBuffer = pixelBuffer
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        if w > 0 && h > 0 {
-            streamWidth = w
-            streamHeight = h
+        let clean = Self.resolvedCleanRect(for: pixelBuffer, planeW: w, planeH: h)
+        if clean.width > 0 && clean.height > 0 {
+            streamWidth = clean.width
+            streamHeight = clean.height
         }
         let needDispatch = !renderScheduled
         renderScheduled = true
@@ -255,9 +264,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let clean = Self.resolvedCleanRect(for: pb, planeW: yW, planeH: yH)
+        let effectiveW = clean.width > 0 ? clean.width : sw
+        let effectiveH = clean.height > 0 ? clean.height : sh
+
         let viewW = max(1.0, Double(view.drawableSize.width))
         let viewH = max(1.0, Double(view.drawableSize.height))
-        let fit = computeAspectFitRect(containerWidth: viewW, containerHeight: viewH, streamWidth: sw, streamHeight: sh)
+        let fit = computeAspectFitRect(
+            containerWidth: viewW,
+            containerHeight: viewH,
+            streamWidth: effectiveW,
+            streamHeight: effectiveH
+        )
 
         let leftNDC = Float((fit.x / viewW) * 2.0 - 1.0)
         let rightNDC = Float(((fit.x + fit.width) / viewW) * 2.0 - 1.0)
@@ -277,6 +295,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         var params = DrawParamsUniform(
             ndcRect: SIMD4<Float>(leftNDC, bottomNDC, rightNDC, topNDC),
+            uvRect: clean.uvRect,
             isFullRange: isFull,
             isBT709: isBT709
         )
@@ -287,5 +306,40 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(yTex, index: 0)
         encoder.setFragmentTexture(uvTex, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private static func resolvedCleanRect(
+        for pb: CVPixelBuffer,
+        planeW: Int,
+        planeH: Int
+    ) -> (width: Int, height: Int, uvRect: SIMD4<Float>) {
+        guard planeW > 0, planeH > 0 else {
+            return (0, 0, SIMD4<Float>(0, 0, 1, 1))
+        }
+        let clean = CVImageBufferGetCleanRect(pb)
+        guard !clean.isNull, !clean.isInfinite else {
+            return (planeW, planeH, SIMD4<Float>(0, 0, 1, 1))
+        }
+        let fw = Double(planeW)
+        let fh = Double(planeH)
+        let minX = min(max(0.0, Double(clean.origin.x)), fw)
+        let minY = min(max(0.0, Double(clean.origin.y)), fh)
+        let maxX = min(max(minX, Double(clean.origin.x + clean.size.width)), fw)
+        let maxY = min(max(minY, Double(clean.origin.y + clean.size.height)), fh)
+        let cw = maxX - minX
+        let ch = maxY - minY
+        guard cw >= 1.0, ch >= 1.0 else {
+            return (planeW, planeH, SIMD4<Float>(0, 0, 1, 1))
+        }
+        return (
+            width: Int(cw.rounded()),
+            height: Int(ch.rounded()),
+            uvRect: SIMD4<Float>(
+                Float(minX / fw),
+                Float(minY / fh),
+                Float(maxX / fw),
+                Float(maxY / fh)
+            )
+        )
     }
 }

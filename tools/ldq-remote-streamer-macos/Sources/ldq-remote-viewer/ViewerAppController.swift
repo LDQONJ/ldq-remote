@@ -24,6 +24,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private let floatingController = ViewerFloatingWindowController()
     private var pathMonitor: NWPathMonitor?
     private var screenParamsObserver: NSObjectProtocol?
+    private var appResignObserver: NSObjectProtocol?
+    private var appBecomeObserver: NSObjectProtocol?
+    private var sessionResignObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
     private var streamRecoverTimer: Timer?
 
     private var isFullscreenMode: Bool = false
@@ -32,6 +36,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var inPipMode: Bool = false
     private var currentStreamW: Int = 1920
     private var currentStreamH: Int = 1080
+    private var currentStreamIsHevc: Bool = false
     private var remoteCursorRefHeightPx: Int = 0
     private var remoteHostScalePercent: Int = 0
     private var hasVideoInfo: Bool = false
@@ -42,9 +47,19 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var shuttingDown: Bool = false
 
     init(config: ViewerConfig) {
-        self.config = config
-        self.hudController = ViewerHudController(config: config)
+        var resolvedConfig = config
+        let defaultsKey = Self.swapCmdCtrlDefaultsKey(for: resolvedConfig.profileId)
+        if !resolvedConfig.isHostDarwin && !resolvedConfig.swapCmdCtrl,
+           let savedSwap = UserDefaults.standard.object(forKey: defaultsKey) as? Bool {
+            resolvedConfig.swapCmdCtrl = savedSwap
+        }
+        self.config = resolvedConfig
+        self.hudController = ViewerHudController(config: resolvedConfig)
         super.init()
+    }
+
+    private static func swapCmdCtrlDefaultsKey(for profileId: String) -> String {
+        profileId.isEmpty ? "ldq.viewer.swapCmdCtrl.default" : "ldq.viewer.swapCmdCtrl.\(profileId)"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -69,10 +84,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
 
+        if config.fullscreen, let screen = activeTargetScreen() {
+            let scale = max(1.0, Double(screen.backingScaleFactor))
+            let w = Int((Double(screen.frame.width) * scale).rounded())
+            let h = Int((Double(screen.frame.height) * scale).rounded())
+            streamClient.updateClientViewportSize(width: w, height: h, allowDynamicSync: false)
+        } else {
+            reportCanvasViewportSize(allowDynamicSync: false)
+        }
+
         streamClient.start()
         controlClient?.start()
         startNetworkPathMonitor()
         startScreenParametersObserver()
+        startFocusAndLockObservers()
         syncInterceptorAndWindowSize()
 
         if (config.host.isEmpty || config.port <= 0) && controlClient == nil {
@@ -128,12 +153,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         reportCanvasViewportSize()
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        _ = notification
+        canvasView.viewDidChangeBackingProperties()
+        reportCanvasViewportSize()
+        updateWindowAspectConstraint()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         _ = notification
         if isFullscreenMode {
             NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
         }
         mainWindow.makeFirstResponder(canvasView)
+        canvasView.syncCapsLockStateFromSystem()
         if shortcutInterceptor.isTempBypassed {
             shortcutInterceptor.setTempBypassed(false)
         }
@@ -143,11 +176,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowDidResignKey(_ notification: Notification) {
         _ = notification
-        if isFullscreenMode {
-            NSApp.presentationOptions = []
-        }
-        canvasView.clearAllInputState()
-        syncInterceptorAndWindowSize()
+        handleFocusOrSessionLost()
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -158,6 +187,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hudController.setFullscreenState(true)
         controlClient?.sendSaveDisplay(config)
         reportCanvasViewportSize()
+        syncInterceptorAndWindowSize()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
@@ -171,6 +201,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hudController.setFullscreenState(false)
         controlClient?.sendSaveDisplay(config)
         reportCanvasViewportSize()
+        syncInterceptorAndWindowSize()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -183,13 +214,18 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool) {
         let interceptChanged = (config.interceptSystemKeys != newConfig.interceptSystemKeys)
+        let swapChanged = (config.swapCmdCtrl != newConfig.swapCmdCtrl)
         config = newConfig
+        if swapChanged && !newConfig.isHostDarwin {
+            UserDefaults.standard.set(newConfig.swapCmdCtrl, forKey: Self.swapCmdCtrlDefaultsKey(for: newConfig.profileId))
+        }
         if sendToRemote {
             streamClient.applyConfig(newConfig)
         }
         if saveToBridge {
             controlClient?.sendSaveDisplay(newConfig)
         }
+        floatingController.updateAudioEnabled(newConfig.redirectAudio)
         updateWindowAspectConstraint()
         syncInterceptorAndWindowSize()
         if interceptChanged && (!newConfig.interceptSystemKeys || shortcutInterceptor.isAccessibilityTrusted) {
@@ -268,7 +304,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         hudController.setModalRetryFeedback("正在重新连接")
         controlClient?.sendRetryReconnect()
-        if !config.host.isEmpty && config.port > 0 {
+        if controlClient == nil && !config.host.isEmpty && config.port > 0 {
             streamClient.reconnect(host: config.host, port: config.port)
         }
     }
@@ -413,7 +449,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self?.hudController.isPanelOpen ?? false
         }
         canvasView.isInterceptActiveProvider = { [weak self] in
-            self?.config.interceptSystemKeys ?? false
+            guard let self else { return false }
+            return self.config.interceptSystemKeys
+                && !self.shortcutInterceptor.isTempBypassed
+                && self.shortcutInterceptor.isTapActive
+                && !self.hudController.isPanelOpen
         }
         canvasView.onFilesDropped = { [weak self] paths in
             guard let self, !paths.isEmpty, self.config.transportMode != "DIRECT_TCP" else { return }
@@ -435,13 +475,31 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self?.canvasView.handleInterceptedCGFlags(keyCode: keyCode, flagsRaw: flagsRaw)
         }
         shortcutInterceptor.onTempBypassChanged = { [weak self] bypassed in
-            self?.hudController.setInterceptTempBypassed(bypassed)
+            guard let self else { return }
+            if bypassed {
+                self.canvasView.clearAllInputState()
+            }
+            self.hudController.setInterceptTempBypassed(bypassed)
+            self.syncInterceptorAndWindowSize()
         }
         shortcutInterceptor.onAccessibilityMissing = { [weak self] in
             guard let self else { return }
             let msg = "未授予系统“辅助功能”权限，Cmd/全局快捷键拦截暂无法生效"
             self.hudController.showToast(msg, duration: 4.0)
             self.hudController.setTransientStatusNotice(msg, duration: 6.0)
+        }
+        shortcutInterceptor.onToggleFullscreenRequested = { [weak self] in
+            self?.toggleBorderlessFullscreen(persistToBridge: true)
+        }
+        shortcutInterceptor.onOpenHudRequested = { [weak self] in
+            self?.hudController.setPanelOpen(true)
+        }
+        shortcutInterceptor.onTapCreateFailed = { [weak self] in
+            guard let self else { return }
+            let msg = "系统当前阻止了全局快捷键拦截（可能处于安全输入状态）"
+            self.hudController.showToast(msg, duration: 4.0)
+            self.hudController.setTransientStatusNotice(msg, duration: 6.0)
+            self.syncInterceptorAndWindowSize()
         }
 
         streamClient.onConnectionStateChanged = { [weak self] connected, text in
@@ -463,6 +521,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             guard let self else { return }
             self.currentStreamW = info.streamWidth
             self.currentStreamH = info.streamHeight
+            self.currentStreamIsHevc = info.isHevc
             self.remoteCursorRefHeightPx = info.cursorRefHeightPx
             self.remoteHostScalePercent = info.hostScalePercent
             self.hasVideoInfo = true
@@ -528,12 +587,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 streamH: self.currentStreamH,
                 captureW: 0,
                 captureH: 0,
-                isHevc: self.config.preferHevc
+                isHevc: self.currentStreamIsHevc
             )
         }
         streamClient.onHevcFallbackToH264 = { [weak self] in
             guard let self else { return }
             self.config.preferHevc = false
+            self.currentStreamIsHevc = false
             self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
             self.hudController.showToast("HEVC 硬解异常，已自动切换到 H.264 兼容性模式")
         }
@@ -574,9 +634,30 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         floatingController.onDisconnectRequested = { [weak self] in
             self?.hudDidRequestDisconnect()
         }
+        floatingController.onToggleAudioRequested = { [weak self] in
+            guard let self else { return }
+            var updated = self.config
+            updated.redirectAudio.toggle()
+            self.hudDidUpdateConfig(updated, sendToRemote: true, saveToBridge: true)
+            self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
+        }
     }
 
     private func wireControlClient() {
+        controlClient?.onDisconnected = { [weak self] in
+            guard let self, !self.shuttingDown else { return }
+            self.controlClient = nil
+            if !self.hasReceivedFirstFrame && !self.isSessionEndedState && !self.isHostUpdatingState {
+                self.cancelStreamAutoRecover()
+                if self.config.host.isEmpty || self.config.port <= 0 {
+                    self.hudController.setModalState(.connecting(message: "主程序控制通道已断开，无法继续建立连接"))
+                } else {
+                    self.hudController.showToast("主程序控制通道已断开，尝试直连当前媒体端点")
+                }
+            } else {
+                self.hudController.showToast("主程序控制通道已断开")
+            }
+        }
         controlClient?.onMessage = { [weak self] msg in
             guard let self else { return }
             switch msg {
@@ -615,6 +696,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let pool = tm.relayPool {
                     self.config.relayPool = pool
                 }
+                self.config.portForwards = tm.portForwards
                 self.hudController.updateConfig(self.config, rebuildPanelIfOpen: false)
                 self.hudController.updateTelemetry(tm)
                 if let themeMode {
@@ -693,6 +775,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.hudController.setAdaptingResolution(true)
                 }
                 self.streamClient.applyConfig(self.config)
+                self.floatingController.updateAudioEnabled(self.config.redirectAudio)
                 self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                 self.updateWindowAspectConstraint()
 
@@ -734,22 +817,33 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if isFullscreenMode {
             setBorderlessFullscreen(false, persistToBridge: false)
         }
+        let sourceScreen = mainWindow.screen ?? activeTargetScreen()
+        let snapshot = primaryRenderer?.snapshotCurrentPixelBuffer()
         mainWindow.orderOut(nil)
         floatingController.show(
             streamWidth: currentStreamW,
             streamHeight: currentStreamH,
             title: config.profileName.isEmpty ? "LDQ远程" : config.profileName,
             meta: "小窗监控中",
-            palette: hudController.currentPalette()
+            palette: hudController.currentPalette(),
+            preferredScreen: sourceScreen
         )
+        floatingController.updateAudioEnabled(config.redirectAudio)
         streamClient.setRenderer(floatingController.renderer)
+        if let snapshot {
+            floatingController.renderer?.present(pixelBuffer: snapshot)
+        }
         syncInterceptorAndWindowSize()
     }
 
     private func exitFloatingPipMode() {
         inPipMode = false
+        let snapshot = floatingController.renderer?.snapshotCurrentPixelBuffer()
         floatingController.hide()
         streamClient.setRenderer(primaryRenderer)
+        if let snapshot {
+            primaryRenderer?.present(pixelBuffer: snapshot)
+        }
         mainWindow.makeKeyAndOrderFront(nil)
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
@@ -807,11 +901,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    private func reportCanvasViewportSize() {
+    private func reportCanvasViewportSize(allowDynamicSync: Bool? = nil) {
         let scale = max(1.0, Double(mainWindow.backingScaleFactor))
         let w = Int((Double(canvasView.bounds.width) * scale).rounded())
         let h = Int((Double(canvasView.bounds.height) * scale).rounded())
-        streamClient.updateClientViewportSize(width: w, height: h, allowDynamicSync: !inPipMode)
+        streamClient.updateClientViewportSize(width: w, height: h, allowDynamicSync: allowDynamicSync ?? !inPipMode)
     }
 
     private func syncInterceptorAndWindowSize() {
@@ -821,8 +915,60 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             focused: focused,
             panelOpen: hudController.isPanelOpen
         )
-        let active = config.interceptSystemKeys && focused && !hudController.isPanelOpen && shortcutInterceptor.isAccessibilityTrusted
+        let active = config.interceptSystemKeys
+            && focused
+            && !hudController.isPanelOpen
+            && !shortcutInterceptor.isTempBypassed
+            && shortcutInterceptor.isTapActive
         hudController.setInterceptActive(active)
+    }
+
+    private func startFocusAndLockObservers() {
+        let nc = NotificationCenter.default
+        if appResignObserver == nil {
+            appResignObserver = nc.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleFocusOrSessionLost()
+            }
+        }
+        if appBecomeObserver == nil {
+            appBecomeObserver = nc.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.syncInterceptorAndWindowSize()
+            }
+        }
+        if sessionResignObserver == nil {
+            sessionResignObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleFocusOrSessionLost()
+            }
+        }
+        if screenLockObserver == nil {
+            screenLockObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleFocusOrSessionLost()
+            }
+        }
+    }
+
+    private func handleFocusOrSessionLost() {
+        if isFullscreenMode {
+            NSApp.presentationOptions = []
+        }
+        canvasView.clearAllInputState()
+        syncInterceptorAndWindowSize()
     }
 
     private func startNetworkPathMonitor() {
@@ -868,7 +1014,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private func handleScreenParametersChanged() {
-        guard !shuttingDown, mainWindow != nil, !inPipMode else { return }
+        guard !shuttingDown else { return }
+        if inPipMode {
+            floatingController.handleScreenParametersChanged()
+            return
+        }
+        guard mainWindow != nil else { return }
         guard let targetScreen = activeTargetScreen() else { return }
 
         if isFullscreenMode {
@@ -1056,6 +1207,22 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             NotificationCenter.default.removeObserver(screenParamsObserver)
             self.screenParamsObserver = nil
         }
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+            self.appResignObserver = nil
+        }
+        if let appBecomeObserver {
+            NotificationCenter.default.removeObserver(appBecomeObserver)
+            self.appBecomeObserver = nil
+        }
+        if let sessionResignObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sessionResignObserver)
+            self.sessionResignObserver = nil
+        }
+        if let screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenLockObserver)
+            self.screenLockObserver = nil
+        }
         pathMonitor?.cancel()
         pathMonitor = nil
         shortcutInterceptor.stop()
@@ -1102,8 +1269,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let appMenu = NSMenu(title: "LDQ远程桌面")
         appMenu.addItem(NSMenuItem(title: "打开控制中心", action: #selector(menuTogglePanel), keyEquivalent: ""))
         appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "隐藏 LDQ远程桌面", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         appMenu.addItem(NSMenuItem(title: "断开并退出", action: #selector(menuDisconnectQuit), keyEquivalent: "q"))
         appItem.submenu = appMenu
+
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenu.addItem(NSMenuItem(title: "关闭并断开", action: #selector(menuDisconnectQuit), keyEquivalent: "w"))
+        windowItem.submenu = windowMenu
 
         let viewItem = NSMenuItem()
         mainMenu.addItem(viewItem)

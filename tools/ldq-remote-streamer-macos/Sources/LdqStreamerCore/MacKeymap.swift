@@ -105,6 +105,7 @@ public enum MacKeymap {
         WinScancode(code: 0x35, extended: true): 0x4B,  // Keypad /
         WinScancode(code: 0x1C, extended: true): 0x4C,  // Keypad Enter
         WinScancode(code: 0x4A, extended: false): 0x4E, // Keypad -
+        WinScancode(code: 0x59, extended: false): 0x51, // Keypad =
         WinScancode(code: 0x52, extended: false): 0x52, // Keypad 0
         WinScancode(code: 0x4F, extended: false): 0x53, // Keypad 1
         WinScancode(code: 0x50, extended: false): 0x54, // Keypad 2
@@ -115,6 +116,13 @@ public enum MacKeymap {
         WinScancode(code: 0x47, extended: false): 0x59, // Keypad 7
         WinScancode(code: 0x48, extended: false): 0x5B, // Keypad 8
         WinScancode(code: 0x49, extended: false): 0x5C, // Keypad 9
+
+        // ISO, JIS & Context Menu
+        WinScancode(code: 0x56, extended: false): 0x0A, // ISO Section / OEM 102
+        WinScancode(code: 0x5D, extended: true): 0x6E,  // Context Menu
+        WinScancode(code: 0x7D, extended: false): 0x5D, // JIS Yen
+        WinScancode(code: 0x73, extended: false): 0x5E, // JIS Underscore
+        WinScancode(code: 0x7E, extended: false): 0x5F, // JIS Keypad Comma
 
         // Function keys
         WinScancode(code: 0x3F, extended: false): 0x60, // F5
@@ -129,6 +137,14 @@ public enum MacKeymap {
         WinScancode(code: 0x3E, extended: false): 0x76, // F4
         WinScancode(code: 0x3C, extended: false): 0x78, // F2
         WinScancode(code: 0x3B, extended: false): 0x7A, // F1
+        WinScancode(code: 0x64, extended: false): 0x69, // F13
+        WinScancode(code: 0x65, extended: false): 0x6B, // F14
+        WinScancode(code: 0x66, extended: false): 0x71, // F15
+        WinScancode(code: 0x67, extended: false): 0x6A, // F16
+        WinScancode(code: 0x68, extended: false): 0x40, // F17
+        WinScancode(code: 0x69, extended: false): 0x4F, // F18
+        WinScancode(code: 0x6A, extended: false): 0x50, // F19
+        WinScancode(code: 0x6B, extended: false): 0x5A, // F20
 
         // Navigation cluster
         WinScancode(code: 0x52, extended: true): 0x72, // Insert / Help

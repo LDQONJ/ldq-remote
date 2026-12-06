@@ -1,8 +1,10 @@
 import AudioToolbox
+import CoreAudio
 import Foundation
 import LdqStreamerCore
 
-/// Low-latency AudioToolbox AAC-LC / PCM-S16 player with automatic jitter trimming and discontinuity flush.
+/// Low-latency AudioToolbox AAC-LC / PCM-S16 player with automatic jitter trimming, discontinuity flush,
+/// and CoreAudio default output device hot-swap recovery.
 final class RemoteAudioPlayer {
     private let queue = DispatchQueue(label: "com.ldq.remote.viewer.audio")
     private var enabled: Bool = true
@@ -11,15 +13,23 @@ final class RemoteAudioPlayer {
     private var audioQueue: AudioQueueRef?
     private var outputASBD = AudioStreamBasicDescription()
     private var pcmScratchBuffer: [UInt8] = Array(repeating: 0, count: 4096 * 4)
-    private var pendingDiscontinuity: Bool = false
 
     private let maxBuffers = 8
+    private let prebufferFrames = 2
     private var availableBuffers: [AudioQueueBufferRef] = []
     private var inflightCount: Int = 0
+    private var currentBufferCapacity: UInt32 = 0
+    private var queueStarted: Bool = false
     private var lastSeq: UInt32 = 0
     private var hasSeq: Bool = false
+    private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
+
+    init() {
+        installDefaultOutputDeviceListener()
+    }
 
     deinit {
+        removeDefaultOutputDeviceListener()
         stop()
     }
 
@@ -59,12 +69,11 @@ final class RemoteAudioPlayer {
             if self.audioQueue == nil {
                 self.setupLocked(info: info)
             }
-            guard let aq = self.audioQueue else { return }
+            guard var aq = self.audioQueue else { return }
 
-            let seqJump = self.hasSeq && (frame.seq > self.lastSeq + 1 || frame.seq < self.lastSeq)
-            if frame.discontinuity || seqJump || self.pendingDiscontinuity {
+            let seqJump = self.hasSeq && (frame.seq != (self.lastSeq &+ 1))
+            if frame.discontinuity || seqJump {
                 AudioQueueFlush(aq)
-                self.pendingDiscontinuity = false
             }
             self.hasSeq = true
             self.lastSeq = frame.seq
@@ -85,8 +94,16 @@ final class RemoteAudioPlayer {
             } else {
                 return
             }
+            guard !pcmBytes.isEmpty else { return }
 
-            guard !pcmBytes.isEmpty, let buf = self.availableBuffers.popLast() else {
+            if pcmBytes.count > Int(self.currentBufferCapacity) {
+                self.teardownLocked()
+                self.setupLocked(info: info, minBytes: pcmBytes.count)
+                guard let rebuilt = self.audioQueue else { return }
+                aq = rebuilt
+            }
+
+            guard let buf = self.availableBuffers.popLast() else {
                 return
             }
             let copyCount = min(pcmBytes.count, Int(buf.pointee.mAudioDataBytesCapacity))
@@ -101,11 +118,63 @@ final class RemoteAudioPlayer {
             if status != noErr {
                 self.inflightCount = max(0, self.inflightCount - 1)
                 self.availableBuffers.append(buf)
+                self.teardownLocked()
+                return
+            }
+            if !self.queueStarted && self.inflightCount >= min(self.prebufferFrames, self.maxBuffers) {
+                if AudioQueueStart(aq, nil) == noErr {
+                    self.queueStarted = true
+                } else {
+                    self.teardownLocked()
+                }
             }
         }
     }
 
     // MARK: - Private Setup & Decode
+
+    private func installDefaultOutputDeviceListener() {
+        var addr = Self.defaultOutputDeviceAddress()
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleRouteOrErrorRebuildLocked()
+        }
+        let st = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            queue,
+            block
+        )
+        if st == noErr {
+            defaultDeviceListenerBlock = block
+        }
+    }
+
+    private func removeDefaultOutputDeviceListener() {
+        guard let block = defaultDeviceListenerBlock else { return }
+        defaultDeviceListenerBlock = nil
+        var addr = Self.defaultOutputDeviceAddress()
+        _ = AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            queue,
+            block
+        )
+    }
+
+    private static func defaultOutputDeviceAddress() -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    private func handleRouteOrErrorRebuildLocked() {
+        teardownLocked()
+        if enabled, let info = currentInfo {
+            setupLocked(info: info)
+        }
+    }
 
     private func teardownLocked() {
         if let aq = audioQueue {
@@ -119,11 +188,12 @@ final class RemoteAudioPlayer {
         }
         availableBuffers.removeAll(keepingCapacity: false)
         inflightCount = 0
+        currentBufferCapacity = 0
+        queueStarted = false
         hasSeq = false
-        pendingDiscontinuity = false
     }
 
-    private func setupLocked(info: DirectStreamAudioInfo) {
+    private func setupLocked(info: DirectStreamAudioInfo, minBytes: Int = 0) {
         let channels = UInt32(max(1, min(2, info.channels)))
         let sampleRate = Float64(info.sampleRate)
         let bits: UInt32 = 16
@@ -193,7 +263,8 @@ final class RemoteAudioPlayer {
             return
         }
 
-        let bufferCapacity = UInt32(max(4096, Int(bytesPerFrame) * 2048))
+        let bufferCapacity = UInt32(max(4096, Int(bytesPerFrame) * 2048, minBytes))
+        currentBufferCapacity = bufferCapacity
         for _ in 0..<maxBuffers {
             var buf: AudioQueueBufferRef?
             if AudioQueueAllocateBuffer(aq, bufferCapacity, &buf) == noErr, let buf {
@@ -201,7 +272,7 @@ final class RemoteAudioPlayer {
             }
         }
         audioQueue = aq
-        AudioQueueStart(aq, nil)
+        queueStarted = false
     }
 
     private func recycleBuffer(_ buffer: AudioQueueBufferRef) {

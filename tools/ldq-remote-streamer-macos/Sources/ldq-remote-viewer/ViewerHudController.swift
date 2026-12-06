@@ -2065,13 +2065,13 @@ final class ViewerHudController: NSObject {
                 brWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
                 let slider = HudMonochromeSlider(
-                    value: Double(min(max(config.targetBitrateMbps, 1), 100)),
+                    value: Double(min(max(config.targetBitrateMbps, 1), 80)),
                     minValue: 1,
-                    maxValue: 100,
+                    maxValue: 80,
                     palette: palette
                 ) { [weak self] newVal, ended in
                     guard let self else { return }
-                    let mbps = min(max(Int(newVal.rounded()), 1), 100)
+                    let mbps = min(max(Int(newVal.rounded()), 1), 80)
                     self.config.targetBitrateMbps = mbps
                     self.liveBitrateValueLabel?.stringValue = "\(mbps) Mbps"
                     if ended {

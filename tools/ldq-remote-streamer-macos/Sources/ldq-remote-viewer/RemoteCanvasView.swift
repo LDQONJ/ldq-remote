@@ -26,6 +26,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     private var lastCursorState: CursorSpriteRenderState?
     private var lastRemoteScalePercent: Int = 0
     private var lastRemoteCursorRefHeightPx: Int = 0
+    private var cachedLocalCursorScale: Double = 1.0
+    private var cachedLocalArrowVisPt: Double = 18.5
+    private var lastLocalCursorMetricMs: Int64 = 0
     private static let invisibleCursor: NSCursor = {
         let img = NSImage(size: NSSize(width: 2, height: 2))
         img.lockFocus()
@@ -108,6 +111,15 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             width: max(1.0, bounds.width * scale),
             height: max(1.0, bounds.height * scale)
         )
+        invalidateLocalCursorMetricsCache()
+        if let st = lastCursorState {
+            applyRemoteCursorState(
+                st,
+                remoteScalePercent: lastRemoteScalePercent,
+                remoteCursorRefHeightPx: lastRemoteCursorRefHeightPx
+            )
+        }
+        draw()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -121,6 +133,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     // MARK: - Remote Cursor & Caret Updates
 
+    func invalidateLocalCursorMetricsCache() {
+        lastLocalCursorMetricMs = 0
+    }
+
     func resetRemoteCursorState() {
         cursorCacheKey = 0
         cursorHidden = false
@@ -128,6 +144,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         lastCursorState = nil
         lastRemoteScalePercent = 0
         lastRemoteCursorRefHeightPx = 0
+        invalidateLocalCursorMetricsCache()
         window?.invalidateCursorRects(for: self)
     }
 
@@ -174,8 +191,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             return
         }
         let backing = Double(window?.backingScaleFactor ?? 2.0)
-        let localCursorScale = Self.queryAccessibilityCursorScale()
-        let localArrowVisPt = Self.measureLocalArrowVisibleHeightPt()
+        let localMetrics = resolvedLocalCursorMetrics()
+        let localCursorScale = localMetrics.scale
+        let localArrowVisPt = localMetrics.arrowVisPt
         let scaleBucket = UInt64((localCursorScale * 100.0).rounded())
         let refBucket = UInt64(max(0, remoteCursorRefHeightPx))
         let localRefBucket = UInt64((localArrowVisPt * 10.0).rounded())
@@ -229,9 +247,17 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         remoteCaret = caret
     }
 
+    func syncCapsLockStateFromSystem() {
+        modifierDownState[0x39] = NSEvent.modifierFlags.contains(.capsLock)
+    }
+
     func clearAllInputState() {
+        let capsState = modifierDownState[0x39]
         scancodeDownByMacKeyCode.removeAll()
         modifierDownState.removeAll()
+        if let capsState {
+            modifierDownState[0x39] = capsState
+        }
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
@@ -265,6 +291,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     override func mouseEntered(with event: NSEvent) {
         pointerInsideCanvas = true
         pointerOverHud = panelIsBlockingInput() || pointHitsHud(event)
+        invalidateLocalCursorMetricsCache()
         if let st = lastCursorState {
             applyRemoteCursorState(
                 st,
@@ -325,6 +352,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         pointerInsideCanvas = true
         pointerOverHud = panelIsBlockingInput()
         guard !pointerOverHud else { return }
+        if cursorHidden, let win = window, win.isKeyWindow {
+            Self.invisibleCursor.set()
+        }
         forwardMouseMove(event)
     }
 
@@ -343,6 +373,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        onCanvasClicked?()
         forwardMouseButton(button: 2, isDown: true, event: event)
     }
 
@@ -354,6 +385,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        onCanvasClicked?()
         if let btn = mapOtherMouseButton(event.buttonNumber) {
             forwardMouseButton(button: btn, isDown: true, event: event)
         }
@@ -368,6 +400,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func scrollWheel(with event: NSEvent) {
         guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        if event.phase == .ended || event.phase == .cancelled {
+            scrollAccumX = 0
+            scrollAccumY = 0
+        }
         // DirectStream scroll uses +dy = up, +dx = right; NSEvent reports +scrollingDeltaX = left!
         if event.hasPreciseScrollingDeltas {
             scrollAccumY += event.scrollingDeltaY * 4.0
@@ -378,8 +414,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             scrollAccumX -= Double(dx)
             streamClient?.sendMouseScroll(dx: dx, dy: dy)
         } else {
-            let dy = Int16(clamping: Int((event.scrollingDeltaY * 120.0).rounded()))
-            let dx = Int16(clamping: Int(((-event.scrollingDeltaX) * 120.0).rounded()))
+            let rawY = min(1200.0, max(-1200.0, event.scrollingDeltaY * 120.0))
+            let rawX = min(1200.0, max(-1200.0, (-event.scrollingDeltaX) * 120.0))
+            let dy = Int16(clamping: Int(rawY.rounded()))
+            let dx = Int16(clamping: Int(rawX.rounded()))
             streamClient?.sendMouseScroll(dx: dx, dy: dy)
         }
     }
@@ -412,17 +450,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             super.flagsChanged(with: event)
             return
         }
-        let prevCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
         syncModifierKeyChange(keyCode: event.keyCode, flagsRaw: UInt64(event.modifierFlags.rawValue))
-        let nowCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
-        // macOS Cocoa suppresses keyUp events for keys pressed while Command is held; flush any pending non-modifier keys when Command lifts.
-        if prevCmdDown && !nowCmdDown, let client = streamClient {
-            let heldKeys = Array(scancodeDownByMacKeyCode)
-            for (k, sc) in heldKeys {
-                scancodeDownByMacKeyCode.removeValue(forKey: k)
-                client.sendKey(scancode: sc, isDown: false)
-            }
-        }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -455,9 +483,11 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             client.sendTextInput(text)
         case .macInputMethod:
             // Let macOS Input Method (Pinyin/Wubi/Japanese/Korean) drive NSTextInputClient.
+            let hadMarkedBefore = hasMarkedText()
             imeDidConsumeCurrentEvent = false
             interpretKeyEvents([event])
             if !imeDidConsumeCurrentEvent,
+               !hadMarkedBefore,
                let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: event.keyCode, swapCmdCtrl: swap) {
                 scancodeDownByMacKeyCode[event.keyCode] = sc
                 client.sendKey(scancode: sc, isDown: true)
@@ -521,6 +551,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     func unmarkText() {
+        imeDidConsumeCurrentEvent = true
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
@@ -553,8 +584,15 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                 streamWidth: dims.width,
                 streamHeight: dims.height
             )
-            let appKitY = bounds.height - pt.y - Double(max(12, Int(remoteCaret.height))) * pt.scaleY
-            viewRect = NSRect(x: pt.x, y: max(8.0, appKitY), width: 2.0, height: max(16.0, Double(remoteCaret.height) * pt.scaleY))
+            // Remote caret y represents bottom edge in top-down coords, which is the AppKit bottom-left baseline origin.
+            let caretH = max(16.0, Double(remoteCaret.height) * pt.scaleY)
+            let appKitY = bounds.height - pt.y
+            viewRect = NSRect(
+                x: pt.x,
+                y: max(8.0, min(max(8.0, bounds.height - caretH), appKitY)),
+                width: 2.0,
+                height: caretH
+            )
         } else {
             viewRect = NSRect(x: bounds.midX, y: max(20.0, bounds.height * 0.25), width: 2.0, height: 20.0)
         }
@@ -660,24 +698,44 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             }
             return
         }
-        if modifierDownState[keyCode] == newDown {
-            return
+        let prevCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
+        if modifierDownState[keyCode] != newDown {
+            modifierDownState[keyCode] = newDown
+            client.sendKey(scancode: sc, isDown: newDown)
         }
-        modifierDownState[keyCode] = newDown
-        client.sendKey(scancode: sc, isDown: newDown)
+        let nowCmdDown = (modifierDownState[0x37] ?? false) || (modifierDownState[0x36] ?? false)
+        // macOS Cocoa suppresses keyUp events for keys pressed while Command is held; flush any pending non-modifier keys when Command lifts.
+        if prevCmdDown && !nowCmdDown {
+            let heldKeys = Array(scancodeDownByMacKeyCode)
+            for (k, heldSc) in heldKeys {
+                scancodeDownByMacKeyCode.removeValue(forKey: k)
+                client.sendKey(scancode: heldSc, isDown: false)
+            }
+        }
     }
 
     private func isNonTextControlKey(_ keyCode: UInt16) -> Bool {
         switch keyCode {
-        case 0x24, 0x30, 0x33, 0x35, 0x4C, 0x72...0x7E: // Return, Tab, Delete, Esc, KP Enter, Nav/Arrows/Fn
+        case 0x24, 0x30, 0x33, 0x35, 0x4C, 0x72...0x7E: // Return, Tab, Delete, Esc, KP Enter, Nav/Arrows
             return true
-        case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x6D, 0x6F: // F5, F6, F7, F3, F8, F9, F11, F10, F12
-            return true
-        case 0x7A, 0x78, 0x76: // F1, F2, F4
+        case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x6D, 0x6F, // F1..F12
+             0x7A, 0x78, 0x76,
+             0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A: // F13..F20
             return true
         default:
             return false
         }
+    }
+
+    private func resolvedLocalCursorMetrics() -> (scale: Double, arrowVisPt: Double) {
+        let now = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        if lastLocalCursorMetricMs == 0 || now - lastLocalCursorMetricMs >= 1500 {
+            let scale = Self.queryAccessibilityCursorScale()
+            cachedLocalCursorScale = scale
+            cachedLocalArrowVisPt = Self.measureLocalArrowVisibleHeightPt(accScale: scale)
+            lastLocalCursorMetricMs = now
+        }
+        return (cachedLocalCursorScale, cachedLocalArrowVisPt)
     }
 
     private static func currentKeyboardInputSourceInfo() -> (isPlainAscii: Bool, layoutID: String?) {
@@ -712,8 +770,8 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         return 1.0
     }
 
-    private static func measureLocalArrowVisibleHeightPt() -> Double {
-        let accScale = queryAccessibilityCursorScale()
+    private static func measureLocalArrowVisibleHeightPt(accScale: Double? = nil) -> Double {
+        let accScale = accScale ?? queryAccessibilityCursorScale()
         let img = NSCursor.arrow.image
         let imgH = Double(img.size.height)
         if imgH > 0 {

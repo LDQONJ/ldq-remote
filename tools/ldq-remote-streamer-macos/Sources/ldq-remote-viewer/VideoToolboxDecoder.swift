@@ -59,6 +59,12 @@ final class VideoToolboxDecoder {
         }
     }
 
+    func markAwaitingKeyframe() {
+        lock.lock()
+        awaitingKeyframe = true
+        lock.unlock()
+    }
+
     func prepareForStream(isHevc: Bool) {
         lock.lock()
         let codecChanged = (session != nil && activeIsHevc != isHevc)
@@ -77,11 +83,27 @@ final class VideoToolboxDecoder {
 
     /// Parses an Annex-B frame, updates VPS/SPS/PPS format descriptions as needed, and decodes any slice NALUs.
     func decodeFrame(_ frame: DirectStreamVideoFrame) -> CVPixelBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
+        var obsoleteSessions: [VTDecompressionSession] = []
+        defer {
+            for oldSession in obsoleteSessions {
+                invalidateSessionUnlocked(oldSession)
+            }
+        }
 
+        lock.lock()
+        let decoded = decodeFrameLocked(frame, obsoleteSessions: &obsoleteSessions)
+        lock.unlock()
+        return decoded
+    }
+
+    private func decodeFrameLocked(
+        _ frame: DirectStreamVideoFrame,
+        obsoleteSessions: inout [VTDecompressionSession]
+    ) -> CVPixelBuffer? {
         if activeIsHevc != frame.isHevc {
-            teardownSessionLocked()
+            if let old = detachSessionLocked() {
+                obsoleteSessions.append(old)
+            }
             clearParameterSetsLocked()
             activeIsHevc = frame.isHevc
             awaitingKeyframe = true
@@ -130,7 +152,7 @@ final class VideoToolboxDecoder {
 
         if paramChanged || formatDescription == nil || session == nil {
             if hasCompleteParameterSetsLocked(isHevc: frame.isHevc) {
-                if !rebuildSessionLocked(isHevc: frame.isHevc) {
+                if !rebuildSessionLocked(isHevc: frame.isHevc, obsoleteSessions: &obsoleteSessions) {
                     handleFailureLocked(isHevc: frame.isHevc, status: kCMFormatDescriptionError_InvalidParameter)
                     return nil
                 }
@@ -247,15 +269,23 @@ final class VideoToolboxDecoder {
         return h264Sps != nil && h264Pps != nil
     }
 
-    private func teardownSessionLocked() {
-        if let old = session {
-            VTDecompressionSessionInvalidate(old)
-            session = nil
-        }
+    private func detachSessionLocked() -> VTDecompressionSession? {
+        let old = session
+        session = nil
         formatDescription = nil
+        return old
     }
 
-    private func rebuildSessionLocked(isHevc: Bool) -> Bool {
+    private func invalidateSessionUnlocked(_ old: VTDecompressionSession?) {
+        guard let old else { return }
+        VTDecompressionSessionWaitForAsynchronousFrames(old)
+        VTDecompressionSessionInvalidate(old)
+    }
+
+    private func rebuildSessionLocked(
+        isHevc: Bool,
+        obsoleteSessions: inout [VTDecompressionSession]
+    ) -> Bool {
         var newDesc: CMVideoFormatDescription?
         let descStatus: OSStatus
         if isHevc {
@@ -318,7 +348,9 @@ final class VideoToolboxDecoder {
             return true
         }
 
-        teardownSessionLocked()
+        if let old = detachSessionLocked() {
+            obsoleteSessions.append(old)
+        }
 
         let decoderSpec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,
@@ -356,11 +388,8 @@ final class VideoToolboxDecoder {
         consecutiveFailures += 1
         awaitingKeyframe = true
         if consecutiveFailures >= 3 {
+            consecutiveFailures = 0
             let cb = onDecodeFailure
-            let failCount = consecutiveFailures
-            if failCount >= 5 {
-                consecutiveFailures = 0
-            }
             DispatchQueue.global(qos: .userInteractive).async {
                 cb?(isHevc, status)
             }

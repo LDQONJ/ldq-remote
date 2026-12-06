@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -665,7 +666,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		}
 	}
 	initProto := SessionProtocolRDP
-	if pairedOS == "darwin" {
+	if pairedOS == "darwin" || runtime.GOOS == "darwin" {
 		initProto = SessionProtocolDirectStream
 	}
 	created := normalizeRemoteProfile(RemoteHostProfile{

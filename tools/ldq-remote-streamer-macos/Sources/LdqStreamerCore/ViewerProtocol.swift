@@ -241,7 +241,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public mutating func applyInitDefaultsIfNeeded() {
         if streamFps < 15 || streamFps > 120 { streamFps = 60 }
         if targetBitrateMbps < 0 { targetBitrateMbps = 0 }
-        if targetBitrateMbps > 100 { targetBitrateMbps = 100 }
+        if targetBitrateMbps > 80 { targetBitrateMbps = 80 }
         if scalePercent != 0 {
             scalePercent = min(max(scalePercent, 100), 300)
         }
@@ -259,6 +259,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, themeMode, lightTheme
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
+        case enableCursorCache, swapCmdCtrl
     }
 
     public init(from decoder: Decoder) throws {
@@ -305,6 +306,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         hasPassword = (try? c.decodeIfPresent(Bool.self, forKey: .hasPassword)) ?? !password.isEmpty
         relayPoolIds = (try? c.decodeIfPresent([String].self, forKey: .relayPoolIds)) ?? []
         relayPool = (try? c.decodeIfPresent([ViewerRelayPoolEntry].self, forKey: .relayPool)) ?? []
+        enableCursorCache = (try? c.decodeIfPresent(Bool.self, forKey: .enableCursorCache)) ?? true
+        swapCmdCtrl = (try? c.decodeIfPresent(Bool.self, forKey: .swapCmdCtrl)) ?? false
         applyInitDefaultsIfNeeded()
     }
 }
@@ -915,6 +918,112 @@ public func normalizeClipboardCrLf(_ text: String) -> String {
     normalizeClipboardLf(text).replacingOccurrences(of: "\n", with: "\r\n")
 }
 
+public func sanitizeInboundClipboardText(_ body: Data) -> String {
+    guard !body.isEmpty else { return "" }
+    var text = String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
+    if text.hasPrefix("\u{FEFF}") {
+        text.removeFirst()
+    }
+    text = text.replacingOccurrences(of: "\0", with: "")
+    return normalizeClipboardLf(text)
+}
+
+public func boundedClipboardLf(
+    _ lfText: String,
+    maxUtf8Bytes: Int = ProtocolLimits.maxClipboardUtf8Bytes
+) -> String {
+    let data = boundedUTF8Data(lfText, maxBytes: maxUtf8Bytes)
+    guard !data.isEmpty else { return "" }
+    return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+}
+
+public enum ViewerVideoFrameDecision: Equatable, Sendable {
+    case decode
+    case dropAndRequestIdr
+}
+
+public struct ViewerVideoSequenceGate: Sendable {
+    public private(set) var hasLastFedSeq: Bool = false
+    public private(set) var lastFedSeq: UInt32 = 0
+    public private(set) var awaitingIdr: Bool = true
+
+    public init() {}
+
+    public mutating func reset(awaitingIdr: Bool = true) {
+        hasLastFedSeq = false
+        lastFedSeq = 0
+        self.awaitingIdr = awaitingIdr
+    }
+
+    public mutating func evaluate(seq: UInt32, isIdr: Bool) -> ViewerVideoFrameDecision {
+        if isIdr {
+            awaitingIdr = false
+            hasLastFedSeq = true
+            lastFedSeq = seq
+            return .decode
+        }
+        if awaitingIdr {
+            return .dropAndRequestIdr
+        }
+        if hasLastFedSeq && seq != (lastFedSeq &+ 1) {
+            awaitingIdr = true
+            return .dropAndRequestIdr
+        }
+        hasLastFedSeq = true
+        lastFedSeq = seq
+        return .decode
+    }
+}
+
+/// Tracks clean `Ctrl+Option` chord press-and-release so releasing either modifier first
+/// reliably toggles temporary shortcut bypass unless polluted by another key or Shift/Cmd.
+public struct ViewerShortcutEscapeState: Sendable {
+    private var ctrlOptArmed: Bool = false
+    private var chordPolluted: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        ctrlOptArmed = false
+        chordPolluted = false
+    }
+
+    public mutating func onNonModifierKeyDown() {
+        ctrlOptArmed = false
+        chordPolluted = true
+    }
+
+    public mutating func onFlagsChanged(flagsRaw: UInt64, canToggle: Bool) -> Bool {
+        let ctrl = (flagsRaw & ViewerKeymap.controlMask) != 0
+        let opt = (flagsRaw & ViewerKeymap.optionMask) != 0
+        let cmd = (flagsRaw & ViewerKeymap.commandMask) != 0
+        let shift = (flagsRaw & ViewerKeymap.shiftMask) != 0
+
+        if cmd || shift {
+            ctrlOptArmed = false
+            chordPolluted = true
+            return false
+        }
+        if ctrl && opt {
+            if !chordPolluted && canToggle {
+                ctrlOptArmed = true
+            }
+            return false
+        }
+        if ctrlOptArmed {
+            ctrlOptArmed = false
+            if !ctrl && !opt {
+                chordPolluted = false
+            }
+            return canToggle
+        }
+        if !ctrl && !opt {
+            chordPolluted = false
+        }
+        return false
+    }
+}
+
 public func clampSymmetricStreamEnvelope(width rw: Int, height rh: Int) -> (width: Int, height: Int) {
     let portrait = (rh > rw && rw <= 2400)
     let minW = 640
@@ -941,6 +1050,14 @@ public func resolveStreamDimensions(
     if rw <= 0 || rh <= 0 {
         rw = 1920
         rh = 1080
+    }
+    let portrait = (rh > rw && rw <= 2400)
+    let maxSideW = portrait ? 2400 : 3840
+    let maxSideH = portrait ? 3840 : 2400
+    if rw > maxSideW || rh > maxSideH {
+        let s = min(Double(maxSideW) / Double(rw), Double(maxSideH) / Double(rh))
+        rw = Int((Double(rw) * s).rounded())
+        rh = Int((Double(rh) * s).rounded())
     }
     return clampSymmetricStreamEnvelope(width: rw, height: rh)
 }
@@ -1402,6 +1519,67 @@ public struct FloatingDockDecision: Equatable, Sendable {
     public let targetX: Double
     public let targetY: Double
     public let dockEdge: FloatingDockEdge
+
+    public init(targetX: Double, targetY: Double, dockEdge: FloatingDockEdge) {
+        self.targetX = targetX
+        self.targetY = targetY
+        self.dockEdge = dockEdge
+    }
+}
+
+public struct FloatingScreenFrame: Equatable, Sendable {
+    public let frameX: Double
+    public let frameY: Double
+    public let frameW: Double
+    public let frameH: Double
+    public let workX: Double
+    public let workY: Double
+    public let workW: Double
+    public let workH: Double
+
+    public init(
+        frameX: Double,
+        frameY: Double,
+        frameW: Double,
+        frameH: Double,
+        workX: Double,
+        workY: Double,
+        workW: Double,
+        workH: Double
+    ) {
+        self.frameX = frameX
+        self.frameY = frameY
+        self.frameW = frameW
+        self.frameH = frameH
+        self.workX = workX
+        self.workY = workY
+        self.workW = workW
+        self.workH = workH
+    }
+
+    public var frameMaxX: Double { frameX + frameW }
+    public var frameMaxY: Double { frameY + frameH }
+    public var workMaxX: Double { workX + workW }
+    public var workMaxY: Double { workY + workH }
+}
+
+public struct FloatingDockAllowance: Equatable, Sendable {
+    public let allowLeft: Bool
+    public let allowRight: Bool
+    public let allowTop: Bool
+    public let allowBottom: Bool
+
+    public init(
+        allowLeft: Bool,
+        allowRight: Bool,
+        allowTop: Bool = false,
+        allowBottom: Bool = false
+    ) {
+        self.allowLeft = allowLeft
+        self.allowRight = allowRight
+        self.allowTop = allowTop
+        self.allowBottom = allowBottom
+    }
 }
 
 public func computeFloatingWindowSize(
@@ -1413,7 +1591,7 @@ public func computeFloatingWindowSize(
     let safeW = max(320.0, workWidth)
     let safeH = max(240.0, workHeight)
     let landscape = safeW >= safeH
-    let minW = large ? 320.0 : 220.0
+    let minW = large ? 280.0 : 200.0
     let maxW = landscape
         ? min(large ? 860.0 : 560.0, safeW * (large ? 0.72 : 0.50))
         : safeW * (large ? 0.92 : 0.74)
@@ -1421,12 +1599,12 @@ public func computeFloatingWindowSize(
     var w = min(max(safeW * ratio, min(minW, maxW)), max(140.0, maxW))
     let aspect = min(max(streamAspectRatio, 0.35), 3.2)
     var h = w / aspect
-    let maxH = safeH * (large ? 0.82 : 0.62)
+    let maxH = safeH * (large ? 0.78 : 0.52)
     if h > maxH {
         h = maxH
         w = h * aspect
     }
-    let minH = 120.0
+    let minH = 80.0
     if h < minH {
         h = minH
         w = min(maxW, h * aspect)
@@ -1434,7 +1612,222 @@ public func computeFloatingWindowSize(
     return (w.rounded(), h.rounded())
 }
 
-/// AppKit bottom-left screen coordinate docking helper for the borderless floating PiP window.
+public func computeFloatingDockedX(
+    edge: FloatingDockEdge,
+    winW: Double,
+    workMinX: Double,
+    workW: Double,
+    peekWidth: Double = 26.0
+) -> Double {
+    let safePeek = min(max(peekWidth, 16.0), max(16.0, winW * 0.5))
+    switch edge {
+    case .left:
+        return workMinX - (winW - safePeek)
+    case .right:
+        return (workMinX + workW) - safePeek
+    case .none:
+        return workMinX
+    }
+}
+
+/// Checks whether the outer screen edges of `targetIndex` touch an adjacent monitor.
+/// Dock-to-edge hiding is suppressed along shared monitor seams so the window transitions cleanly across displays instead of disappearing mid-desktop.
+public func computeFloatingDockAllowance(
+    for targetIndex: Int,
+    in screens: [FloatingScreenFrame],
+    windowX: Double? = nil,
+    windowY: Double? = nil,
+    winW: Double? = nil,
+    winH: Double? = nil
+) -> FloatingDockAllowance {
+    guard screens.indices.contains(targetIndex) else {
+        return FloatingDockAllowance(allowLeft: true, allowRight: true, allowTop: false, allowBottom: false)
+    }
+    let target = screens[targetIndex]
+    var allowLeft = true
+    var allowRight = true
+    var allowTop = false
+    var allowBottom = false
+    let seamTolerance = 4.0
+
+    let refCenterX: Double? = if let windowX, let winW { windowX + winW * 0.5 } else { nil }
+    let refCenterY: Double? = if let windowY, let winH { windowY + winH * 0.5 } else { nil }
+
+    for (idx, other) in screens.enumerated() where idx != targetIndex {
+        let overlapY = min(target.frameMaxY, other.frameMaxY) - max(target.frameY, other.frameY)
+        let verticalAligned = refCenterY.map { $0 >= other.frameY && $0 <= other.frameMaxY } ?? true
+        if overlapY > 8.0 && verticalAligned {
+            if abs(other.frameMaxX - target.frameX) <= seamTolerance {
+                allowLeft = false
+            }
+            if abs(other.frameX - target.frameMaxX) <= seamTolerance {
+                allowRight = false
+            }
+        }
+        let overlapX = min(target.frameMaxX, other.frameMaxX) - max(target.frameX, other.frameX)
+        let horizontalAligned = refCenterX.map { $0 >= other.frameX && $0 <= other.frameMaxX } ?? true
+        if overlapX > 8.0 && horizontalAligned {
+            if abs(other.frameY - target.frameMaxY) <= seamTolerance {
+                allowTop = true
+            }
+            if abs(other.frameMaxY - target.frameY) <= seamTolerance {
+                allowBottom = true
+            }
+        }
+    }
+
+    return FloatingDockAllowance(
+        allowLeft: allowLeft,
+        allowRight: allowRight,
+        allowTop: allowTop,
+        allowBottom: allowBottom
+    )
+}
+
+/// Resolves the display during an active drag using cursor containment first so fast downward flings on staggered monitors cannot jump onto lower adjacent screens.
+public func resolveFloatingTargetScreenForDrag(
+    mouseX: Double,
+    mouseY: Double,
+    windowX: Double,
+    windowY: Double,
+    winW: Double,
+    winH: Double,
+    screens: [FloatingScreenFrame]
+) -> Int? {
+    guard !screens.isEmpty else { return nil }
+    let containing = screens.enumerated().filter { _, s in
+        mouseX >= s.frameX && mouseX <= s.frameMaxX && mouseY >= s.frameY && mouseY <= s.frameMaxY
+    }
+    if containing.count == 1 {
+        return containing[0].offset
+    }
+    if containing.count > 1 {
+        let winMaxX = windowX + winW
+        let winMaxY = windowY + winH
+        return containing.max { a, b in
+            let ixA = max(0.0, min(winMaxX, a.element.frameMaxX) - max(windowX, a.element.frameX))
+            let iyA = max(0.0, min(winMaxY, a.element.frameMaxY) - max(windowY, a.element.frameY))
+            let ixB = max(0.0, min(winMaxX, b.element.frameMaxX) - max(windowX, b.element.frameX))
+            let iyB = max(0.0, min(winMaxY, b.element.frameMaxY) - max(windowY, b.element.frameY))
+            return (ixA * iyA) < (ixB * iyB)
+        }?.offset
+    }
+    return resolveFloatingTargetScreen(
+        windowX: windowX,
+        windowY: windowY,
+        winW: winW,
+        winH: winH,
+        screens: screens
+    )
+}
+
+/// Resolves the screen owning a floating window using intersection area first (safe even when docked mostly offscreen), then nearest frame distance.
+public func resolveFloatingTargetScreen(
+    windowX: Double,
+    windowY: Double,
+    winW: Double,
+    winH: Double,
+    screens: [FloatingScreenFrame]
+) -> Int? {
+    guard !screens.isEmpty else { return nil }
+    let winMaxX = windowX + winW
+    let winMaxY = windowY + winH
+    var bestOverlapIdx: Int?
+    var bestOverlapArea = 0.0
+
+    for (idx, screen) in screens.enumerated() {
+        let ix = max(0.0, min(winMaxX, screen.frameMaxX) - max(windowX, screen.frameX))
+        let iy = max(0.0, min(winMaxY, screen.frameMaxY) - max(windowY, screen.frameY))
+        let area = ix * iy
+        if area > bestOverlapArea {
+            bestOverlapArea = area
+            bestOverlapIdx = idx
+        }
+    }
+    if let bestOverlapIdx {
+        return bestOverlapIdx
+    }
+
+    let cx = windowX + winW * 0.5
+    let cy = windowY + winH * 0.5
+    var bestDistIdx = 0
+    var bestDistSq = Double.greatestFiniteMagnitude
+    for (idx, screen) in screens.enumerated() {
+        let clampedX = min(max(cx, screen.frameX), screen.frameMaxX)
+        let clampedY = min(max(cy, screen.frameY), screen.frameMaxY)
+        let dx = cx - clampedX
+        let dy = cy - clampedY
+        let distSq = dx * dx + dy * dy
+        if distSq < bestDistSq {
+            bestDistSq = distSq
+            bestDistIdx = idx
+        }
+    }
+    return bestDistIdx
+}
+
+/// Restricts the floating PiP display pool to `"LDQ 虚拟显示器"` whenever single-screen virtual display
+/// mode is active, preventing the window from sliding onto unstreamed physical monitors.
+public func resolveActiveFloatingScreenIndices(displayNames: [String]) -> [Int] {
+    let virtualIndices = displayNames.enumerated().compactMap { idx, name in
+        name == "LDQ 虚拟显示器" ? idx : nil
+    }
+    if !virtualIndices.isEmpty {
+        return virtualIndices
+    }
+    return Array(displayNames.indices)
+}
+
+/// Clamps live floating window drag origin (AppKit bottom-left coordinates) so outer screen edges always leave at least `peekWidth` on-screen horizontally and keep the window inside the work area vertically.
+public func clampFloatingDragPosition(
+    x: Double,
+    y: Double,
+    winW: Double,
+    winH: Double,
+    workMinX: Double,
+    workMinY: Double,
+    workW: Double,
+    workH: Double,
+    peekWidth: Double = 26.0,
+    allowLeftDock: Bool = true,
+    allowRightDock: Bool = true,
+    allowTopOverflow: Bool = false,
+    allowBottomOverflow: Bool = false
+) -> (x: Double, y: Double) {
+    let safePeek = min(max(peekWidth, 16.0), max(16.0, winW * 0.5))
+    let minX = allowLeftDock ? (workMinX - (winW - safePeek)) : (workMinX - winW + safePeek)
+    let maxX = allowRightDock ? (workMinX + workW - safePeek) : (workMinX + workW - safePeek + winW)
+    let minY = allowBottomOverflow ? (workMinY - winH + safePeek) : workMinY
+    let maxY = max(minY, allowTopOverflow ? (workMinY + workH - safePeek) : (workMinY + workH - winH))
+    return (
+        x: min(max(x, minX), max(minX, maxX)),
+        y: min(max(y, minY), maxY)
+    )
+}
+
+/// Computes whether an in-progress drag has reached the outer edge dock threshold for preview pill feedback.
+public func computeFloatingDragPreviewDockEdge(
+    currentX: Double,
+    winW: Double,
+    workMinX: Double,
+    workW: Double,
+    allowLeftDock: Bool = true,
+    allowRightDock: Bool = true,
+    bezelPushedEdge: FloatingDockEdge = .none
+) -> FloatingDockEdge {
+    let overhangThreshold = max(36.0, winW * 0.20)
+    let leftOverhang = workMinX - currentX
+    let rightOverhang = (currentX + winW) - (workMinX + workW)
+    if allowLeftDock && (leftOverhang >= overhangThreshold || bezelPushedEdge == .left) {
+        return .left
+    }
+    if allowRightDock && (rightOverhang >= overhangThreshold || bezelPushedEdge == .right) {
+        return .right
+    }
+    return .none
+}
+
+/// AppKit bottom-left screen coordinate docking & release helper aligned with Windows/Android floating PiP rules.
 public func decideFloatingReleaseTarget(
     currentX: Double,
     currentY: Double,
@@ -1444,8 +1837,11 @@ public func decideFloatingReleaseTarget(
     workMinY: Double,
     workW: Double,
     workH: Double,
-    peekWidth: Double = 30.0,
-    margin: Double = 14.0,
+    wasDocked: FloatingDockEdge = .none,
+    velocityX: Double = 0.0,
+    bezelPushedEdge: FloatingDockEdge = .none,
+    peekWidth: Double = 26.0,
+    margin: Double = 12.0,
     allowLeftDock: Bool = true,
     allowRightDock: Bool = true
 ) -> FloatingDockDecision {
@@ -1454,29 +1850,282 @@ public func decideFloatingReleaseTarget(
     let maxY = max(minY, workMinY + workH - winH - margin)
     let clampedY = min(max(currentY, minY), maxY)
     let workMaxX = workMinX + workW
-    let snapZone = 24.0
+    let minX = workMinX + margin
+    let maxX = max(minX, workMaxX - winW - margin)
 
-    if allowLeftDock && currentX <= workMinX + snapZone {
+    if wasDocked == .left && allowLeftDock {
+        let dockedX = computeFloatingDockedX(
+            edge: .left,
+            winW: winW,
+            workMinX: workMinX,
+            workW: workW,
+            peekWidth: safePeek
+        )
+        let pulledInward = currentX - dockedX
+        let popThreshold = min(winW * 0.22, 56.0)
+        if pulledInward < popThreshold && velocityX < 450.0 {
+            return FloatingDockDecision(targetX: dockedX, targetY: clampedY, dockEdge: .left)
+        }
         return FloatingDockDecision(
-            targetX: workMinX - (winW - safePeek),
+            targetX: min(max(minX, currentX), maxX),
+            targetY: clampedY,
+            dockEdge: .none
+        )
+    }
+
+    if wasDocked == .right && allowRightDock {
+        let dockedX = computeFloatingDockedX(
+            edge: .right,
+            winW: winW,
+            workMinX: workMinX,
+            workW: workW,
+            peekWidth: safePeek
+        )
+        let pulledInward = dockedX - currentX
+        let popThreshold = min(winW * 0.22, 56.0)
+        if pulledInward < popThreshold && velocityX > -450.0 {
+            return FloatingDockDecision(targetX: dockedX, targetY: clampedY, dockEdge: .right)
+        }
+        return FloatingDockDecision(
+            targetX: min(max(minX, currentX), maxX),
+            targetY: clampedY,
+            dockEdge: .none
+        )
+    }
+
+    let dockOverhang = max(36.0, winW * 0.20)
+    let leftOverhang = workMinX - currentX
+    let rightOverhang = (currentX + winW) - workMaxX
+
+    if allowLeftDock && (leftOverhang >= dockOverhang || bezelPushedEdge == .left || (velocityX <= -620.0 && currentX <= workMinX + 40.0)) {
+        return FloatingDockDecision(
+            targetX: computeFloatingDockedX(
+                edge: .left,
+                winW: winW,
+                workMinX: workMinX,
+                workW: workW,
+                peekWidth: safePeek
+            ),
             targetY: clampedY,
             dockEdge: .left
         )
     }
-    if allowRightDock && (currentX + winW) >= (workMaxX - snapZone) {
+
+    if allowRightDock && (rightOverhang >= dockOverhang || bezelPushedEdge == .right || (velocityX >= 620.0 && (currentX + winW) >= workMaxX - 40.0)) {
         return FloatingDockDecision(
-            targetX: workMaxX - safePeek,
+            targetX: computeFloatingDockedX(
+                edge: .right,
+                winW: winW,
+                workMinX: workMinX,
+                workW: workW,
+                peekWidth: safePeek
+            ),
             targetY: clampedY,
             dockEdge: .right
         )
     }
-    let minX = workMinX + margin
-    let maxX = max(minX, workMaxX - winW - margin)
+
+    let innerSnapZone = 24.0
+    var snappedX = min(max(currentX, minX), maxX)
+    if currentX <= minX + innerSnapZone {
+        snappedX = minX
+    } else if currentX >= maxX - innerSnapZone {
+        snappedX = maxX
+    }
     return FloatingDockDecision(
-        targetX: min(max(currentX, minX), maxX),
+        targetX: snappedX,
         targetY: clampedY,
         dockEdge: .none
     )
+}
+
+public struct FloatingResizeEdge: OptionSet, Hashable, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static let left = FloatingResizeEdge(rawValue: 1 << 0)
+    public static let right = FloatingResizeEdge(rawValue: 1 << 1)
+    public static let top = FloatingResizeEdge(rawValue: 1 << 2)
+    public static let bottom = FloatingResizeEdge(rawValue: 1 << 3)
+
+    public static let topLeft: FloatingResizeEdge = [.top, .left]
+    public static let topRight: FloatingResizeEdge = [.top, .right]
+    public static let bottomLeft: FloatingResizeEdge = [.bottom, .left]
+    public static let bottomRight: FloatingResizeEdge = [.bottom, .right]
+}
+
+public struct FloatingRect: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var maxX: Double { x + width }
+    public var maxY: Double { y + height }
+}
+
+/// Computes an aspect-locked border resize frame in AppKit bottom-left screen coordinates, clamped inside `[workMinX, workMinX + workW] × [workMinY, workMinY + workH]`.
+public func adjustFloatingFrameForAspectResize(
+    initial: FloatingRect,
+    edge: FloatingResizeEdge,
+    dx: Double,
+    dy: Double,
+    streamAspectRatio: Double,
+    workMinX: Double,
+    workMinY: Double,
+    workW: Double,
+    workH: Double,
+    margin: Double = 8.0
+) -> FloatingRect {
+    let aspect = min(max(streamAspectRatio, 0.35), 3.2)
+    let boundMinX = workMinX + margin
+    let boundMaxX = max(boundMinX + 120.0, workMinX + workW - margin)
+    let boundMinY = workMinY + margin
+    let boundMaxY = max(boundMinY + 80.0, workMinY + workH - margin)
+    let boundW = max(120.0, boundMaxX - boundMinX)
+    let boundH = max(80.0, boundMaxY - boundMinY)
+
+    let minW = min(max(180.0, 80.0 * aspect), boundW)
+    let minH = min(max(80.0, minW / aspect), boundH)
+    var maxW = min(boundW, workW * 0.88)
+    var maxH = min(boundH, workH * 0.88)
+    if maxW / aspect > maxH {
+        maxW = maxH * aspect
+    } else {
+        maxH = maxW / aspect
+    }
+    maxW = max(minW, maxW)
+    maxH = max(minH, maxH)
+
+    let hasLeft = edge.contains(.left)
+    let hasRight = edge.contains(.right)
+    let hasTop = edge.contains(.top)
+    let hasBottom = edge.contains(.bottom)
+    let hasHorizontal = hasLeft || hasRight
+    let hasVertical = hasTop || hasBottom
+
+    guard hasHorizontal || hasVertical else {
+        return initial
+    }
+
+    // Determine available span on moving edges while keeping the anchored side fixed inside bounds.
+    var availMaxW = maxW
+    if hasLeft {
+        availMaxW = min(availMaxW, max(minW, initial.maxX - boundMinX))
+    } else if hasRight {
+        availMaxW = min(availMaxW, max(minW, boundMaxX - initial.x))
+    }
+
+    var availMaxH = maxH
+    if hasBottom {
+        availMaxH = min(availMaxH, max(minH, initial.maxY - boundMinY))
+    } else if hasTop {
+        availMaxH = min(availMaxH, max(minH, boundMaxY - initial.y))
+    }
+
+    if availMaxW / aspect > availMaxH {
+        availMaxW = availMaxH * aspect
+    } else {
+        availMaxH = availMaxW / aspect
+    }
+    availMaxW = max(minW, availMaxW)
+    availMaxH = max(minH, availMaxH)
+
+    let rawW: Double = if hasLeft {
+        initial.width - dx
+    } else if hasRight {
+        initial.width + dx
+    } else {
+        initial.width
+    }
+
+    let rawH: Double = if hasBottom {
+        initial.height - dy
+    } else if hasTop {
+        initial.height + dy
+    } else {
+        initial.height
+    }
+
+    var newW: Double
+    var newH: Double
+    if hasHorizontal && hasVertical {
+        let weightX = abs(dx) / max(1.0, initial.width)
+        let weightY = abs(dy) / max(1.0, initial.height)
+        if weightX >= weightY {
+            newW = min(max(rawW, minW), availMaxW)
+            newH = newW / aspect
+            if newH < minH {
+                newH = minH
+                newW = min(availMaxW, newH * aspect)
+            } else if newH > availMaxH {
+                newH = availMaxH
+                newW = min(availMaxW, newH * aspect)
+            }
+        } else {
+            newH = min(max(rawH, minH), availMaxH)
+            newW = newH * aspect
+            if newW < minW {
+                newW = minW
+                newH = min(availMaxH, newW / aspect)
+            } else if newW > availMaxW {
+                newW = availMaxW
+                newH = min(availMaxH, newW / aspect)
+            }
+        }
+    } else if hasHorizontal {
+        newW = min(max(rawW, minW), availMaxW)
+        newH = newW / aspect
+        if newH < minH {
+            newH = minH
+            newW = min(availMaxW, newH * aspect)
+        } else if newH > availMaxH {
+            newH = availMaxH
+            newW = min(availMaxW, newH * aspect)
+        }
+    } else {
+        newH = min(max(rawH, minH), availMaxH)
+        newW = newH * aspect
+        if newW < minW {
+            newW = minW
+            newH = min(availMaxH, newW / aspect)
+        } else if newW > availMaxW {
+            newW = availMaxW
+            newH = min(availMaxH, newW / aspect)
+        }
+    }
+
+    newW = newW.rounded()
+    newH = max(minH, (newW / aspect).rounded())
+
+    var newX: Double
+    if hasLeft {
+        newX = initial.maxX - newW
+    } else if hasRight {
+        newX = initial.x
+    } else {
+        newX = initial.x + (initial.width - newW) * 0.5
+    }
+    newX = min(max(newX, boundMinX), max(boundMinX, boundMaxX - newW))
+
+    var newY: Double
+    if hasBottom {
+        newY = initial.maxY - newH
+    } else if hasTop {
+        newY = initial.y
+    } else {
+        newY = initial.y + (initial.height - newH) * 0.5
+    }
+    newY = min(max(newY, boundMinY), max(boundMinY, boundMaxY - newH))
+
+    return FloatingRect(x: newX, y: newY, width: newW, height: newH)
 }
 
 public struct ViewerWindowRect: Equatable, Sendable {
@@ -2219,7 +2868,18 @@ public struct ViewerLaunchOptions: Equatable, Sendable {
 public enum ViewerCliParser {
     public static func parse(arguments: [String], stdinData: Data? = nil) throws -> ViewerLaunchOptions {
         var opts = ViewerLaunchOptions()
-        var useStdinInit = false
+        let useStdinInit = arguments.dropFirst().contains("--stdin-init")
+
+        if useStdinInit, let stdinData, !stdinData.isEmpty {
+            // Decode single JSON payload first so explicit CLI flags can still override individual fields.
+            if let text = String(data: stdinData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let jsonBytes = text.data(using: .utf8),
+               !jsonBytes.isEmpty {
+                let decoded = try JSONDecoder().decode(ViewerConfig.self, from: jsonBytes)
+                opts.config = decoded
+            }
+        }
 
         var i = 1
         while i < arguments.count {
@@ -2230,7 +2890,7 @@ public enum ViewerCliParser {
             case "--version", "-v":
                 opts.showVersion = true
             case "--stdin-init":
-                useStdinInit = true
+                break
             case "--host":
                 i += 1; if i < arguments.count { opts.config.host = arguments[i] }
             case "--port":
@@ -2257,6 +2917,8 @@ public enum ViewerCliParser {
                 i += 1; if i < arguments.count { opts.config.targetBitrateMbps = Int(arguments[i]) ?? 15 }
             case "--fullscreen":
                 opts.config.fullscreen = true
+            case "--windowed":
+                opts.config.fullscreen = false
             case "--no-hevc":
                 opts.config.preferHevc = false
             case "--hevc":
@@ -2271,6 +2933,12 @@ public enum ViewerCliParser {
                 opts.config.redirectAudio = false
             case "--no-clipboard":
                 opts.config.redirectClipboard = false
+            case "--no-intercept":
+                opts.config.interceptSystemKeys = false
+            case "--swap-cmd-ctrl":
+                opts.config.swapCmdCtrl = true
+            case "--no-swap-cmd-ctrl":
+                opts.config.swapCmdCtrl = false
             case "--light-theme":
                 opts.config.lightTheme = true
                 opts.config.themeMode = "light"
@@ -2278,17 +2946,6 @@ public enum ViewerCliParser {
                 break
             }
             i += 1
-        }
-
-        if useStdinInit, let stdinData, !stdinData.isEmpty {
-            // Accept single JSON object line (strip trailing newlines/whitespace).
-            if let text = String(data: stdinData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               let jsonBytes = text.data(using: .utf8),
-               !jsonBytes.isEmpty {
-                let decoded = try JSONDecoder().decode(ViewerConfig.self, from: jsonBytes)
-                opts.config = decoded
-            }
         }
         opts.config.applyInitDefaultsIfNeeded()
         return opts

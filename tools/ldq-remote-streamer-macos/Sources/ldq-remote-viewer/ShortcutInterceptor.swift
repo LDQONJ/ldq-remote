@@ -16,14 +16,17 @@ final class ShortcutInterceptor {
     private var panelOpen: Bool = false
     private var tempBypassed: Bool = false
 
-    // Ctrl+Option chord release-only escape hatch tracking
-    private var ctrlOptChordArmed: Bool = false
+    private var escapeState = ViewerShortcutEscapeState()
     private var interceptedDownKeyCodes = Set<UInt16>()
+    private var locallyConsumedKeyCodes = Set<UInt16>()
 
     var onRawKeyIntercepted: ((_ keyCode: UInt16, _ isDown: Bool, _ isRepeat: Bool) -> Void)?
     var onFlagsIntercepted: ((_ keyCode: UInt16, _ flagsRaw: UInt64) -> Void)?
     var onTempBypassChanged: ((_ bypassed: Bool) -> Void)?
     var onAccessibilityMissing: (() -> Void)?
+    var onToggleFullscreenRequested: (() -> Void)?
+    var onOpenHudRequested: (() -> Void)?
+    var onTapCreateFailed: (() -> Void)?
 
     deinit {
         stop()
@@ -33,6 +36,12 @@ final class ShortcutInterceptor {
         AXIsProcessTrusted()
     }
 
+    var isTapActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return eventTap != nil && AXIsProcessTrusted()
+    }
+
     var isTempBypassed: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -40,17 +49,22 @@ final class ShortcutInterceptor {
     }
 
     func updateState(enabled: Bool, focused: Bool, panelOpen: Bool) {
+        var heldToRelease = Set<UInt16>()
         stateLock.lock()
         let prevEnabled = featureEnabled
         featureEnabled = enabled
         windowFocused = focused
         self.panelOpen = panelOpen
         if !focused || panelOpen || !enabled {
-            ctrlOptChordArmed = false
+            escapeState.reset()
+            heldToRelease = interceptedDownKeyCodes
+            interceptedDownKeyCodes.removeAll()
+            locallyConsumedKeyCodes.removeAll()
         }
         let needTap = enabled && focused && !panelOpen
         let hasTap = (eventTap != nil)
         stateLock.unlock()
+        drainAndNotifyReleasedKeys(heldToRelease)
 
         if enabled && !prevEnabled && !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -70,21 +84,29 @@ final class ShortcutInterceptor {
     }
 
     func setTempBypassed(_ bypassed: Bool) {
+        var heldToRelease = Set<UInt16>()
         stateLock.lock()
         if tempBypassed == bypassed {
-            ctrlOptChordArmed = false
+            escapeState.reset()
             stateLock.unlock()
             return
         }
         tempBypassed = bypassed
-        ctrlOptChordArmed = false
+        escapeState.reset()
+        if bypassed {
+            heldToRelease = interceptedDownKeyCodes
+            interceptedDownKeyCodes.removeAll()
+            locallyConsumedKeyCodes.removeAll()
+        }
         stateLock.unlock()
+        drainAndNotifyReleasedKeys(heldToRelease)
         DispatchQueue.main.async { [weak self] in
             self?.onTempBypassChanged?(bypassed)
         }
     }
 
     func stop() {
+        var heldToRelease = Set<UInt16>()
         stateLock.lock()
         let tap = eventTap
         let src = runLoopSource
@@ -92,6 +114,10 @@ final class ShortcutInterceptor {
         eventTap = nil
         runLoopSource = nil
         selfPtr = nil
+        escapeState.reset()
+        heldToRelease = interceptedDownKeyCodes
+        interceptedDownKeyCodes.removeAll()
+        locallyConsumedKeyCodes.removeAll()
         stateLock.unlock()
 
         if let src {
@@ -102,6 +128,27 @@ final class ShortcutInterceptor {
             CFMachPortInvalidate(tap)
         }
         retained?.release()
+        drainAndNotifyReleasedKeys(heldToRelease)
+    }
+
+    private func drainAndNotifyReleasedKeys(_ keys: Set<UInt16>) {
+        guard !keys.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for kc in keys {
+                self.onRawKeyIntercepted?(kc, false, false)
+            }
+        }
+    }
+
+    private static func isFunctionKeyCode(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+             0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A:
+            return true
+        default:
+            return false
+        }
     }
 
     // MARK: - Private Event Tap
@@ -134,6 +181,9 @@ final class ShortcutInterceptor {
         ) else {
             stateLock.unlock()
             retained.release()
+            DispatchQueue.main.async { [weak self] in
+                self?.onTapCreateFailed?()
+            }
             return
         }
 
@@ -175,32 +225,31 @@ final class ShortcutInterceptor {
 
         // Ctrl+Option release-without-keychord acts as an instant emergency pause/resume escape hatch.
         if type == .flagsChanged {
-            let ctrlOptHeld = (flagsRaw & ViewerKeymap.controlMask) != 0
-                && (flagsRaw & ViewerKeymap.optionMask) != 0
-                && (flagsRaw & ViewerKeymap.commandMask) == 0
-                && (flagsRaw & ViewerKeymap.shiftMask) == 0
             stateLock.lock()
-            let wasArmed = ctrlOptChordArmed
-            if ctrlOptHeld {
-                ctrlOptChordArmed = true
-            } else if wasArmed && ((flagsRaw & (ViewerKeymap.controlMask | ViewerKeymap.optionMask)) == 0) {
-                ctrlOptChordArmed = false
-                if featureEnabled && windowFocused && !panelOpen {
-                    tempBypassed.toggle()
-                    let newState = tempBypassed
-                    stateLock.unlock()
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onTempBypassChanged?(newState)
-                    }
-                    return Unmanaged.passUnretained(event)
+            let canToggle = featureEnabled && windowFocused && !panelOpen
+            let toggled = escapeState.onFlagsChanged(flagsRaw: flagsRaw, canToggle: canToggle)
+            var heldToRelease = Set<UInt16>()
+            var newState = false
+            if toggled {
+                tempBypassed.toggle()
+                newState = tempBypassed
+                if newState {
+                    heldToRelease = interceptedDownKeyCodes
+                    interceptedDownKeyCodes.removeAll()
+                    locallyConsumedKeyCodes.removeAll()
                 }
-            } else if !ctrlOptHeld {
-                ctrlOptChordArmed = false
             }
             stateLock.unlock()
+            if toggled {
+                drainAndNotifyReleasedKeys(heldToRelease)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onTempBypassChanged?(newState)
+                }
+                return Unmanaged.passUnretained(event)
+            }
         } else if type == .keyDown {
             stateLock.lock()
-            ctrlOptChordArmed = false
+            escapeState.onNonModifierKeyDown()
             stateLock.unlock()
         }
 
@@ -226,7 +275,47 @@ final class ShortcutInterceptor {
         let isDown = (type == .keyDown)
         let hasCmd = (flagsRaw & ViewerKeymap.commandMask) != 0
         let hasCtrl = (flagsRaw & ViewerKeymap.controlMask) != 0
-        let isSystemShortcut = hasCmd || (hasCtrl && (keyCode == 0x31 || (0x7B...0x7E).contains(keyCode)))
+        let hasOpt = (flagsRaw & ViewerKeymap.optionMask) != 0
+        let hasShift = (flagsRaw & ViewerKeymap.shiftMask) != 0
+
+        // Emergency local hotkeys always remain available even under full keyboard interception:
+        //   Ctrl+Option+Return / KP Enter -> toggle fullscreen
+        //   Ctrl+Option+Home            -> open HUD panel
+        if isDown && hasCtrl && hasOpt && !hasCmd && !hasShift {
+            if keyCode == 0x24 || keyCode == 0x4C {
+                stateLock.lock()
+                let firstPress = locallyConsumedKeyCodes.insert(keyCode).inserted
+                stateLock.unlock()
+                if firstPress {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onToggleFullscreenRequested?()
+                    }
+                }
+                return nil
+            }
+            if keyCode == 0x73 {
+                stateLock.lock()
+                let firstPress = locallyConsumedKeyCodes.insert(keyCode).inserted
+                stateLock.unlock()
+                if firstPress {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onOpenHudRequested?()
+                    }
+                }
+                return nil
+            }
+        }
+        if !isDown {
+            stateLock.lock()
+            let wasLocal = locallyConsumedKeyCodes.remove(keyCode) != nil
+            stateLock.unlock()
+            if wasLocal {
+                return nil
+            }
+        }
+
+        let isFnRow = Self.isFunctionKeyCode(keyCode)
+        let isSystemShortcut = hasCmd || hasCtrl || hasOpt || isFnRow
 
         stateLock.lock()
         let wasInterceptedDown = !isDown && interceptedDownKeyCodes.remove(keyCode) != nil

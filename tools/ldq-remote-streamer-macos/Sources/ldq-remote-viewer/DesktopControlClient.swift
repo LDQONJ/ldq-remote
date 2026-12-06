@@ -307,6 +307,59 @@ func writeAllFD(_ fd: Int32, data: Data) -> Bool {
     }
 }
 
+enum SocketReadResult {
+    case data(Data)
+    case timeout
+    case closed
+}
+
+func readExactFD(
+    _ fd: Int32,
+    length: Int,
+    timeoutMs: Int32,
+    shouldStop: () -> Bool
+) -> SocketReadResult {
+    guard length > 0 else { return .data(Data()) }
+    var buf = [UInt8](repeating: 0, count: length)
+    var readTotal = 0
+    enum LoopOutcome { case ok, timeout, closed }
+    let outcome = buf.withUnsafeMutableBytes { raw -> LoopOutcome in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return .closed }
+        while readTotal < length {
+            if shouldStop() { return .closed }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let waitMs = readTotal == 0 ? timeoutMs : max(timeoutMs, 2000)
+            let pr = Darwin.poll(&pfd, 1, waitMs)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                return .closed
+            }
+            if pr == 0 {
+                if readTotal == 0 {
+                    return .timeout
+                }
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                return .closed
+            }
+            let n = Darwin.recv(fd, base + readTotal, length - readTotal, 0)
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                return .closed
+            }
+            if n == 0 { return .closed }
+            readTotal += n
+        }
+        return .ok
+    }
+    switch outcome {
+    case .ok: return .data(Data(buf))
+    case .timeout: return .timeout
+    case .closed: return .closed
+    }
+}
+
 func readExactFD(_ fd: Int32, length: Int) -> Data? {
     guard length > 0 else { return Data() }
     var buf = [UInt8](repeating: 0, count: length)

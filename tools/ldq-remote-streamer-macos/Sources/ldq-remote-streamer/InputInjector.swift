@@ -6,6 +6,7 @@ import LdqStreamerCore
 final class InputInjector {
     private let lock = NSLock()
     private var activeModifierFlags: CGEventFlags = []
+    private var heldModifierKeyCodes = Set<UInt16>()
     private var lastClickTimeNs: UInt64 = 0
     private var lastClickButton: UInt8 = 0
     private var lastClickPoint: CGPoint = .zero
@@ -49,16 +50,17 @@ final class InputInjector {
 
     func releaseAllModifiers() {
         lock.lock()
-        let flags = activeModifierFlags
-        activeModifierFlags = []
+        let heldMods = heldModifierKeyCodes
+        let alphaWasOn = activeModifierFlags.contains(.maskAlphaShift)
+        heldModifierKeyCodes.removeAll()
+        activeModifierFlags = alphaWasOn ? [.maskAlphaShift] : []
         let releaseLeft = leftHeld
         let releaseRight = rightHeld
-        let releaseOther = otherHeld
-        let releaseOtherNum = lastOtherButtonNum
-        let pt = lastClickPoint
+        let releaseOtherBtns = heldOtherButtons
+        let pt = lastPointerPointPts ?? lastClickPoint
         leftHeld = false
         rightHeld = false
-        otherHeld = false
+        heldOtherButtons.removeAll()
         activeTouchID = nil
         lock.unlock()
 
@@ -70,20 +72,17 @@ final class InputInjector {
             ev.flags = []
             postTagged(ev)
         }
-        if releaseOther, let ev = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
-            ev.flags = []
-            ev.setIntegerValueField(.mouseEventButtonNumber, value: releaseOtherNum)
-            postTagged(ev)
+        for btn in releaseOtherBtns {
+            if let num = otherMouseNumber(for: btn),
+               let ev = CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
+                ev.flags = []
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: num)
+                postTagged(ev)
+            }
         }
 
-        let modKeys: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
-            (.maskShift, 0x38),
-            (.maskControl, 0x3B),
-            (.maskAlternate, 0x3A),
-            (.maskCommand, 0x37),
-        ]
-        for item in modKeys where flags.contains(item.flag) {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: item.keyCode, keyDown: false) {
+        for kc in heldMods {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kc), keyDown: false) {
                 ev.flags = []
                 postTagged(ev)
             }
@@ -132,8 +131,19 @@ final class InputInjector {
     }
     private var leftHeld = false
     private var rightHeld = false
-    private var otherHeld = false
+    private var heldOtherButtons = Set<UInt8>()
     private var lastOtherButtonNum: Int64 = 2
+
+    private var otherHeld: Bool { !heldOtherButtons.isEmpty }
+
+    private func otherMouseNumber(for button: UInt8) -> Int64? {
+        switch button {
+        case 3: return 2
+        case 4: return 3
+        case 5: return 4
+        default: return nil
+        }
+    }
 
     private func currentlyPressedMouseButtonType() -> HeldMouseKind {
         lock.lock()
@@ -159,15 +169,18 @@ final class InputInjector {
         switch button {
         case 1: leftHeld = isDown
         case 2: rightHeld = isDown
-        case 3:
-            otherHeld = isDown
-            lastOtherButtonNum = 2
-        case 4:
-            otherHeld = isDown
-            lastOtherButtonNum = 3
-        case 5:
-            otherHeld = isDown
-            lastOtherButtonNum = 4
+        case 3, 4, 5:
+            if isDown {
+                heldOtherButtons.insert(button)
+                if let num = otherMouseNumber(for: button) {
+                    lastOtherButtonNum = num
+                }
+            } else {
+                heldOtherButtons.remove(button)
+                if let remaining = heldOtherButtons.first, let num = otherMouseNumber(for: remaining) {
+                    lastOtherButtonNum = num
+                }
+            }
         default: break
         }
 
@@ -352,17 +365,19 @@ final class InputInjector {
             return
         }
 
-        let modFlag = modifierFlagForMacKey(macKey)
         lock.lock()
-        if let modFlag {
+        if let modFlag = modifierFlagForMacKey(macKey) {
             if macKey == 0x39 {
                 if isDown {
                     activeModifierFlags.formSymmetricDifference(.maskAlphaShift)
                 }
-            } else if isDown {
-                activeModifierFlags.insert(modFlag)
             } else {
-                activeModifierFlags.remove(modFlag)
+                if isDown {
+                    heldModifierKeyCodes.insert(macKey)
+                } else {
+                    heldModifierKeyCodes.remove(macKey)
+                }
+                rebuildModifierFlagsLocked(keepingAlphaShiftFrom: modFlag)
             }
         }
         let flags = activeModifierFlags
@@ -389,13 +404,20 @@ final class InputInjector {
             case .controlKey(let keyCode):
                 pressKey(keyCode: CGKeyCode(keyCode), flags: flags, holdUs: 0)
             case .unicodeChunk(var utf16, let virtualKey, let needShift):
+                var downFlags = flags
+                downFlags.remove(.maskShift)
+                if needShift {
+                    downFlags.insert(.maskShift)
+                }
                 if let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(virtualKey), keyDown: true) {
-                    down.flags = needShift ? .maskShift : []
+                    down.flags = downFlags
                     down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                     postTaggedUnicode(down)
                 }
+                var upFlags = flags
+                upFlags.remove(.maskShift)
                 if let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(virtualKey), keyDown: false) {
-                    up.flags = []
+                    up.flags = upFlags
                     postTaggedUnicode(up)
                 }
             }
@@ -419,7 +441,8 @@ final class InputInjector {
 
     func releaseStandardModifiers() {
         lock.lock()
-        activeModifierFlags = []
+        heldModifierKeyCodes.removeAll()
+        activeModifierFlags = activeModifierFlags.contains(.maskAlphaShift) ? [.maskAlphaShift] : []
         lock.unlock()
 
         let modKeys: [CGKeyCode] = [
@@ -509,6 +532,16 @@ final class InputInjector {
     private func postTaggedUnicode(_ ev: CGEvent) {
         ev.setIntegerValueField(.eventSourceUserData, value: VirtualDisplayMath.injectedUnicodeEventUserDataTag)
         ev.post(tap: .cghidEventTap)
+    }
+
+    private func rebuildModifierFlagsLocked(keepingAlphaShiftFrom _: CGEventFlags) {
+        var rebuilt: CGEventFlags = activeModifierFlags.contains(.maskAlphaShift) ? [.maskAlphaShift] : []
+        for kc in heldModifierKeyCodes {
+            if let f = modifierFlagForMacKey(kc) {
+                rebuilt.insert(f)
+            }
+        }
+        activeModifierFlags = rebuilt
     }
 
     private func modifierFlagForMacKey(_ macKey: UInt16) -> CGEventFlags? {

@@ -175,7 +175,18 @@ public enum ViewerKeymap {
     ) -> ViewerKeyDownRouting {
         let scOpt = macKeyCodeToWindowsScancode(keyCode: keyCode, swapCmdCtrl: swapCmdCtrl)
 
-        if hasHotkeyModifier || isNonTextControlKey {
+        if hasHotkeyModifier {
+            if let sc = scOpt {
+                return .hardwareScancode(sc)
+            }
+            return .macInputMethod
+        }
+
+        if hasMarkedText {
+            return .macInputMethod
+        }
+
+        if isNonTextControlKey {
             if let sc = scOpt {
                 return .hardwareScancode(sc)
             }

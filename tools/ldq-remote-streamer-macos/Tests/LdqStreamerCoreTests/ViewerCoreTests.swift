@@ -457,8 +457,8 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(cmParsed?.cursorRefHeightPx, 29)
         XCTAssertEqual(cmParsed?.hostScalePercent, 125)
 
-        // Floating window edge dock
-        let leftSnap = decideFloatingReleaseTarget(
+        // Floating window near-edge magnetic inner snap (does NOT swallow off-screen accidentally)
+        let innerSnap = decideFloatingReleaseTarget(
             currentX: 5,
             currentY: 500,
             winW: 360,
@@ -468,8 +468,234 @@ final class ViewerCoreTests: XCTestCase {
             workW: 1920,
             workH: 1080
         )
-        XCTAssertEqual(leftSnap.dockEdge, .left)
-        XCTAssertEqual(leftSnap.targetX, -330)
+        XCTAssertEqual(innerSnap.dockEdge, .none)
+        XCTAssertEqual(innerSnap.targetX, 12)
+
+        // Deliberate >= 20% overhang docks left leaving 26pt peek sliver exposed
+        let leftDock = decideFloatingReleaseTarget(
+            currentX: -80,
+            currentY: 500,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080
+        )
+        XCTAssertEqual(leftDock.dockEdge, .left)
+        XCTAssertEqual(leftDock.targetX, -334)
+
+        // High-velocity flick or bezel push docks cleanly
+        let flickLeft = decideFloatingReleaseTarget(
+            currentX: 10,
+            currentY: 500,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080,
+            velocityX: -700
+        )
+        XCTAssertEqual(flickLeft.dockEdge, .left)
+        XCTAssertEqual(flickLeft.targetX, -334)
+
+        let bezelRight = decideFloatingReleaseTarget(
+            currentX: 1550,
+            currentY: 500,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080,
+            bezelPushedEdge: .right
+        )
+        XCTAssertEqual(bezelRight.dockEdge, .right)
+        XCTAssertEqual(bezelRight.targetX, 1894)
+
+        // Docked window vertical slide stays docked until pulled >= popThreshold or flicked inward
+        let stayDocked = decideFloatingReleaseTarget(
+            currentX: -320,
+            currentY: 200,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080,
+            wasDocked: .left,
+            velocityX: 40
+        )
+        XCTAssertEqual(stayDocked.dockEdge, .left)
+        XCTAssertEqual(stayDocked.targetX, -334)
+
+        let popOutFromPull = decideFloatingReleaseTarget(
+            currentX: -260,
+            currentY: 200,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080,
+            wasDocked: .left
+        )
+        XCTAssertEqual(popOutFromPull.dockEdge, .none)
+        XCTAssertEqual(popOutFromPull.targetX, 12)
+
+        let popOutFromFlick = decideFloatingReleaseTarget(
+            currentX: -334,
+            currentY: 200,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 0,
+            workW: 1920,
+            workH: 1080,
+            wasDocked: .left,
+            velocityX: 520
+        )
+        XCTAssertEqual(popOutFromFlick.dockEdge, .none)
+        XCTAssertEqual(popOutFromFlick.targetX, 12)
+
+        // Drag clamping never allows full off-screen escape horizontally or vertically
+        let extremeDrag = clampFloatingDragPosition(
+            x: -900,
+            y: 2500,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 25,
+            workW: 1920,
+            workH: 1055
+        )
+        XCTAssertEqual(extremeDrag.x, -334)
+        XCTAssertEqual(extremeDrag.y, 25 + 1055 - 202)
+
+        // Multi-monitor seam disables interior docking while preserving outer perimeter dock
+        let screens = [
+            FloatingScreenFrame(frameX: 0, frameY: 0, frameW: 1920, frameH: 1080, workX: 0, workY: 25, workW: 1920, workH: 1055),
+            FloatingScreenFrame(frameX: 1920, frameY: 0, frameW: 1920, frameH: 1080, workX: 1920, workY: 25, workW: 1920, workH: 1055),
+        ]
+        let leftAllowance = computeFloatingDockAllowance(for: 0, in: screens)
+        XCTAssertTrue(leftAllowance.allowLeft)
+        XCTAssertFalse(leftAllowance.allowRight)
+        let rightAllowance = computeFloatingDockAllowance(for: 1, in: screens)
+        XCTAssertFalse(rightAllowance.allowLeft)
+        XCTAssertTrue(rightAllowance.allowRight)
+
+        // Docked window with >85% offscreen overhang still resolves to its owning display
+        let resolvedLeftDockScreen = resolveFloatingTargetScreen(
+            windowX: -334,
+            windowY: 300,
+            winW: 360,
+            winH: 202,
+            screens: screens
+        )
+        XCTAssertEqual(resolvedLeftDockScreen, 0)
+
+        let seamDenied = decideFloatingReleaseTarget(
+            currentX: 1700,
+            currentY: 300,
+            winW: 360,
+            winH: 202,
+            workMinX: 0,
+            workMinY: 25,
+            workW: 1920,
+            workH: 1055,
+            allowLeftDock: leftAllowance.allowLeft,
+            allowRightDock: leftAllowance.allowRight
+        )
+        XCTAssertEqual(seamDenied.dockEdge, .none)
+        XCTAssertEqual(seamDenied.targetX, 1920 - 360 - 12)
+
+        // 8-way border resize preserves 16:9 aspect ratio and stays inside screen work area
+        let baseRect = FloatingRect(x: 400, y: 300, width: 320, height: 180)
+        let resizedRight = adjustFloatingFrameForAspectResize(
+            initial: baseRect,
+            edge: .right,
+            dx: 160,
+            dy: 0,
+            streamAspectRatio: 16.0 / 9.0,
+            workMinX: 0,
+            workMinY: 25,
+            workW: 1920,
+            workH: 1055
+        )
+        XCTAssertEqual(resizedRight.x, 400)
+        XCTAssertEqual(resizedRight.width, 480)
+        XCTAssertEqual(resizedRight.height, 270)
+
+        let resizedTopLeft = adjustFloatingFrameForAspectResize(
+            initial: baseRect,
+            edge: .topLeft,
+            dx: -80,
+            dy: 45,
+            streamAspectRatio: 16.0 / 9.0,
+            workMinX: 0,
+            workMinY: 25,
+            workW: 1920,
+            workH: 1055
+        )
+        XCTAssertEqual(resizedTopLeft.maxX, baseRect.maxX, accuracy: 2.0)
+        XCTAssertEqual(resizedTopLeft.y, baseRect.y, accuracy: 2.0)
+        XCTAssertEqual(resizedTopLeft.width / resizedTopLeft.height, 16.0 / 9.0, accuracy: 0.03)
+
+        // Staggered dual-monitor downward fling stays locked to cursor display instead of jumping to taller neighbor
+        let staggeredScreens = [
+            FloatingScreenFrame(frameX: 0, frameY: 0, frameW: 1706, frameH: 960, workX: 0, workY: 90, workW: 1706, workH: 840),
+            FloatingScreenFrame(frameX: 1706, frameY: -120, frameW: 1920, frameH: 1080, workX: 1706, workY: -120, workW: 1920, workH: 1080),
+        ]
+        let dragIdx = resolveFloatingTargetScreenForDrag(
+            mouseX: 1450,
+            mouseY: 5,
+            windowX: 1400,
+            windowY: -220,
+            winW: 560,
+            winH: 315,
+            screens: staggeredScreens
+        )
+        XCTAssertEqual(dragIdx, 0)
+
+        // Wide display above narrow display only enables bottom transition where narrow display actually lies beneath window
+        let stackedScreens = [
+            FloatingScreenFrame(frameX: 0, frameY: 900, frameW: 2560, frameH: 1440, workX: 0, workY: 900, workW: 2560, workH: 1415),
+            FloatingScreenFrame(frameX: 600, frameY: 0, frameW: 1440, frameH: 900, workX: 600, workY: 70, workW: 1440, workH: 830),
+        ]
+        let outerBottom = computeFloatingDockAllowance(
+            for: 0,
+            in: stackedScreens,
+            windowX: 50,
+            windowY: 910,
+            winW: 360,
+            winH: 202
+        )
+        XCTAssertFalse(outerBottom.allowBottom)
+        let centeredBottom = computeFloatingDockAllowance(
+            for: 0,
+            in: stackedScreens,
+            windowX: 1000,
+            windowY: 910,
+            winW: 360,
+            winH: 202
+        )
+        XCTAssertTrue(centeredBottom.allowBottom)
+
+        // Single-screen LDQ virtual display isolates floating PiP from adjacent unstreamed physical screens,
+        // while extended wireless display ("LDQ 无线副屏") and regular physical setups keep all screens active.
+        XCTAssertEqual(
+            resolveActiveFloatingScreenIndices(displayNames: ["LDQ 虚拟显示器", "AOC28E850.HDR"]),
+            [0]
+        )
+        XCTAssertEqual(
+            resolveActiveFloatingScreenIndices(displayNames: ["Built-in Retina Display", "LDQ 无线副屏"]),
+            [0, 1]
+        )
+        XCTAssertEqual(
+            resolveActiveFloatingScreenIndices(displayNames: ["Built-in Retina Display", "AOC28E850.HDR"]),
+            [0, 1]
+        )
 
         let clip = normalizeClipboardLf("hello\r\nworld\r!")
         XCTAssertEqual(clip, "hello\nworld\n!")
@@ -1211,5 +1437,132 @@ final class ViewerCoreTests: XCTestCase {
             isHostUpdating: false,
             hasReceivedFirstFrame: true
         ))
+    }
+
+    func testMacViewerCompatibilityFixes() throws {
+        // 1. Proportional downscaling above 3840x2400 prevents Retina aspect distortion.
+        let fiveK = resolveStreamDimensions(cfgW: 0, cfgH: 0, fallbackW: 5120, fallbackH: 2880)
+        XCTAssertEqual(fiveK.width, 3840)
+        XCTAssertEqual(fiveK.height, 2160)
+
+        let ultrawide = resolveStreamDimensions(cfgW: 0, cfgH: 0, fallbackW: 5120, fallbackH: 1440)
+        XCTAssertEqual(ultrawide.width, 3840)
+        XCTAssertEqual(ultrawide.height, 1080)
+
+        let portrait = resolveStreamDimensions(cfgW: 2400, cfgH: 4800, fallbackW: 1920, fallbackH: 1080)
+        XCTAssertEqual(portrait.width, 1920)
+        XCTAssertEqual(portrait.height, 3840)
+
+        // 2. CLI overrides after --stdin-init + swapCmdCtrl/enableCursorCache JSON persistence + 80 Mbps clamp.
+        let stdinJson = """
+        {
+          "host": "10.0.0.8",
+          "port": 34890,
+          "streamFps": 60,
+          "preferHevc": true,
+          "fullscreen": true,
+          "swapCmdCtrl": true,
+          "enableCursorCache": false
+        }
+        """
+        let opts = try ViewerCliParser.parse(
+            arguments: [
+                "ldq-remote-viewer",
+                "--stdin-init",
+                "--fps", "120",
+                "--no-hevc",
+                "--windowed",
+                "--bitrate", "99",
+            ],
+            stdinData: Data(stdinJson.utf8)
+        )
+        XCTAssertEqual(opts.config.streamFps, 120)
+        XCTAssertFalse(opts.config.preferHevc)
+        XCTAssertFalse(opts.config.fullscreen)
+        XCTAssertTrue(opts.config.swapCmdCtrl)
+        XCTAssertFalse(opts.config.enableCursorCache)
+        XCTAssertEqual(opts.config.targetBitrateMbps, 80)
+
+        // 3. Video sequence gating with UInt32 wrap-around and trailing P-frame drop until IDR.
+        var gate = ViewerVideoSequenceGate()
+        XCTAssertEqual(gate.evaluate(seq: 1, isIdr: false), .dropAndRequestIdr)
+        XCTAssertEqual(gate.evaluate(seq: 2, isIdr: true), .decode)
+        XCTAssertEqual(gate.evaluate(seq: UInt32.max - 1, isIdr: true), .decode)
+        XCTAssertEqual(gate.evaluate(seq: UInt32.max, isIdr: false), .decode)
+        XCTAssertEqual(gate.evaluate(seq: 0, isIdr: false), .decode)
+        XCTAssertEqual(gate.evaluate(seq: 1, isIdr: false), .decode)
+        XCTAssertEqual(gate.evaluate(seq: 3, isIdr: false), .dropAndRequestIdr)
+        XCTAssertEqual(gate.evaluate(seq: 4, isIdr: false), .dropAndRequestIdr)
+        XCTAssertEqual(gate.evaluate(seq: 5, isIdr: true), .decode)
+
+        // 4. Ctrl+Option escape hatch works regardless of which modifier lifts first, unless polluted.
+        var esc = ViewerShortcutEscapeState()
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: ViewerKeymap.controlMask | ViewerKeymap.optionMask, canToggle: true))
+        XCTAssertTrue(esc.onFlagsChanged(flagsRaw: ViewerKeymap.optionMask, canToggle: true))
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: 0, canToggle: true))
+
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: ViewerKeymap.controlMask | ViewerKeymap.optionMask, canToggle: true))
+        XCTAssertTrue(esc.onFlagsChanged(flagsRaw: ViewerKeymap.controlMask, canToggle: true))
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: 0, canToggle: true))
+
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: ViewerKeymap.controlMask | ViewerKeymap.optionMask, canToggle: true))
+        esc.onNonModifierKeyDown()
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: ViewerKeymap.optionMask, canToggle: true))
+        XCTAssertFalse(esc.onFlagsChanged(flagsRaw: 0, canToggle: true))
+
+        // 5. Active IME marked text preserves control keys for candidate bar instead of forwarding raw scancodes.
+        for navCode: UInt16 in [0x24, 0x33, 0x35, 0x7B] {
+            XCTAssertEqual(
+                ViewerKeymap.classifyKeyDown(
+                    keyCode: navCode,
+                    characters: "",
+                    hasHotkeyModifier: false,
+                    hasShiftModifier: false,
+                    hasCapsLockModifier: false,
+                    isNonTextControlKey: true,
+                    hasMarkedText: true,
+                    isPlainAsciiSource: false,
+                    keyboardLayoutID: "com.apple.inputmethod.SCIM.ITABC",
+                    isTaggedSyntheticUnicode: false
+                ),
+                .macInputMethod
+            )
+        }
+        XCTAssertEqual(
+            ViewerKeymap.classifyKeyDown(
+                keyCode: 0x08,
+                characters: "c",
+                hasHotkeyModifier: true,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: true,
+                isPlainAsciiSource: false,
+                keyboardLayoutID: "com.apple.inputmethod.SCIM.ITABC",
+                isTaggedSyntheticUnicode: false
+            ),
+            .hardwareScancode(WinScancode(code: 0x2E, extended: false))
+        )
+
+        // 6. Symmetrical MacKeymap & ViewerKeymap additions (F13-F20, Keypad '=', ISO/JIS, Context Menu).
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x5D, extended: true), 0x6E)
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x59, extended: false), 0x51)
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x56, extended: false), 0x0A)
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x64, extended: false), 0x69)
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x6B, extended: false), 0x5A)
+        XCTAssertEqual(MacKeymap.windowsScancodeToMacKeyCode(code: 0x7D, extended: false), 0x5D)
+        XCTAssertEqual(ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x0A), WinScancode(code: 0x56, extended: false))
+        XCTAssertEqual(ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x69), WinScancode(code: 0x64, extended: false))
+        XCTAssertEqual(ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: 0x5D), WinScancode(code: 0x7D, extended: false))
+
+        // 7. Clipboard inbound sanitization (BOM, NUL, CRLF, malformed UTF-8) & bounded deduplication.
+        var bomAndCrlf = Data([0xEF, 0xBB, 0xBF])
+        bomAndCrlf.append(Data("hello\r\nworld\0\0".utf8))
+        XCTAssertEqual(sanitizeInboundClipboardText(bomAndCrlf), "hello\nworld")
+        XCTAssertFalse(sanitizeInboundClipboardText(Data([0x61, 0xFF, 0x62])).isEmpty)
+
+        let bounded = boundedClipboardLf("a你你你", maxUtf8Bytes: 5)
+        XCTAssertEqual(bounded, "a你")
+        XCTAssertEqual(boundedClipboardLf(bounded, maxUtf8Bytes: 5), bounded)
     }
 }

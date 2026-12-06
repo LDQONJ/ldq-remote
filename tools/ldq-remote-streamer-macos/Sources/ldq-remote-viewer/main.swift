@@ -13,16 +13,30 @@ private func printUsage() {
 
     Options:
       --stdin-init              Read single-line JSON initialization payload from stdin
+      --host <ip>               Target host IP or loopback tunnel address
+      --port <port>             Target DirectStream port
+      --auth-token <token>      Session stream auth token
+      --unlock-password <pwd>   Remote session unlock password
+      --profile-name <name>     Window & telemetry display profile name
       --ctrl-addr <host:port>   Loopback desktop control IPC address
       --ctrl-token <token>      Loopback desktop control auth token
       --width <px>              Requested remote display width (0 = follow window)
       --height <px>             Requested remote display height (0 = follow window)
+      --scale <percent>         Remote display DPI scale (100..300)
       --fps <n>                 Target FPS (15..120, default 60)
-      --bitrate <mbps>          Target bitrate Mbps (1..100, default 15)
-      --fullscreen              Launch in macOS Space fullscreen
-      --no-hevc                 Disable HEVC preference (force H.264)
+      --bitrate <mbps>          Target bitrate Mbps (1..80, 0 = auto)
+      --fullscreen              Launch in borderless fullscreen
+      --windowed                Launch in windowed mode
+      --hevc / --no-hevc        Enable/disable HEVC preference
+      --virtual-display         Enable virtual display (default)
+      --physical-display        Mirror host physical display
+      --privacy                 Enable privacy screen (requires virtual display)
       --no-audio                Disable remote audio playback
       --no-clipboard            Disable clipboard synchronization
+      --no-intercept            Disable system shortcut interception
+      --swap-cmd-ctrl           Map Mac Command to remote Ctrl
+      --no-swap-cmd-ctrl        Keep 1:1 Command/Ctrl mapping
+      --light-theme             Start HUD in light appearance
       --version, -v             Show version and exit
       --help, -h                Show help and exit
     """)
