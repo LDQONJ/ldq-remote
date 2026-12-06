@@ -4749,7 +4749,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		var mediaCipher *mediaCipher
 		var mediaRxCh <-chan mediaRawPacket
 		mediaOwned := false
-		var peerUDP *net.UDPAddr
+		var peerAddr net.Addr
 		isRelay := h.isServerAddr(conn.RemoteAddr())
 
 		if stype == streamTypeStreamCtrlMedia {
@@ -4759,21 +4759,31 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 				return
 			}
 			initLossHintPct = float64(binary.BigEndian.Uint16(mediaReq[:])) / 100.0
-			if rawPeer, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
-				peerUDP = normalizeUDPAddr(rawPeer)
-			}
-			if !isRelay && mux != nil && peerUDP != nil {
+			peerAddr = normalizeMediaPeerAddr(conn.RemoteAddr())
+			if mux != nil && peerAddr != nil {
 				if mc, cErr := newMediaCipherFromEKM(conn, true); cErr == nil {
 					mediaCipher = mc
-					// Pre-register the host media session before writing ack[0]=1 so early client UDP
-					// packets cannot be dropped before proxyStreamHostWithExtend starts.
+					// Pre-register the host media session before writing ack[0]=1 (or probing relay)
+					// so early client UDP packets cannot be dropped before proxyStreamHostWithExtend starts.
 					mediaRxCh = mux.Register(mc.sessionID)
 					defer func() {
 						if !mediaOwned {
 							mux.UnregisterIf(mc.sessionID, mediaRxCh)
 						}
 					}()
-					useMedia = true
+					if !isRelay {
+						useMedia = true
+					} else {
+						probeCtx, probeCancel := context.WithTimeout(conn.Context(), 550*time.Millisecond)
+						resolvedPeer, ok := probeRelayMediaHost(probeCtx, mux, mc, mediaRxCh, peerAddr, 480*time.Millisecond)
+						probeCancel()
+						if ok {
+							peerAddr = resolvedPeer
+							useMedia = true
+						} else {
+							log.Printf("[host] ℹ️ 中继暂不支持媒体 UDP 透传或探测超时，自动回退 QUIC 传输 (peer=%v)", peerAddr)
+						}
+					}
 				}
 			}
 			ackByte := byte(0)
@@ -4971,16 +4981,20 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			return true
 		}
 		if useMedia {
-			lanPeer := isSameLANPeer(peerUDP)
+			modeTag := "P2P"
+			if isRelay {
+				modeTag = "Relay"
+			}
+			lanPeer := isMediaLANPeer(peerAddr, isRelay)
 			initShard := mediaMaxShardPayload
 			if lanPeer && initLossHintPct < 5.0 {
 				initShard = mediaLanMaxShardPayload
 			}
-			log.Printf("[host] ✅ P2P 已启用 AEAD+RS-FEC+NACK 抗弱网媒体通道 (peer=%s lan=%v shard=%dB initLossHint=%.1f%%)",
-				peerUDP, lanPeer, initShard, initLossHintPct)
+			log.Printf("[host] ✅ %s 已启用 AEAD+RS-FEC+NACK 抗弱网媒体通道 (peer=%v lan=%v shard=%dB initLossHint=%.1f%%)",
+				modeTag, peerAddr, lanPeer, initShard, initLossHintPct)
 			extHooks.MediaRxCh = mediaRxCh
 			mediaOwned = true
-			proxyStreamHostWithExtend(conn, stream, streamerConn, false, mux, mediaCipher, peerUDP, initLossHintPct, specialHook, onStartupStall, rebindFn, registerNotifyUpdating, extHooks)
+			proxyStreamHostWithExtend(conn, stream, streamerConn, isRelay, mux, mediaCipher, peerAddr, initLossHintPct, specialHook, onStartupStall, rebindFn, registerNotifyUpdating, extHooks)
 		} else {
 			proxyStreamHostWithExtend(conn, stream, streamerConn, isRelay, nil, nil, nil, 0, specialHook, onStartupStall, rebindFn, registerNotifyUpdating, extHooks)
 		}

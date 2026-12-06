@@ -19,6 +19,7 @@ const (
 	mediaPktInputMove     byte = 0x04
 	mediaPktInputDiscrete byte = 0x05
 	mediaPktInputAck      byte = 0x06
+	mediaPktProbe         byte = 0x07
 
 	mediaVideoShardHdrBytes = 25
 	mediaMaxShardPayload    = 1100
@@ -77,7 +78,8 @@ type p2pMediaHost struct {
 	closeOnce sync.Once
 
 	peerMu    sync.RWMutex
-	peerAddr  *net.UDPAddr
+	peerAddr  net.Addr
+	isRelay   atomic.Bool
 	isLanPeer atomic.Bool
 
 	onInputMove     func(payload []byte)
@@ -176,7 +178,28 @@ func newP2PMediaHostWithRxCh(
 	mux *mediaMuxPacketConn,
 	cipher *mediaCipher,
 	preRxCh <-chan mediaRawPacket,
-	initialPeer *net.UDPAddr,
+	initialPeer net.Addr,
+	initialLossHintPct float64,
+	userMaxBps uint32,
+	onInputMove func([]byte),
+	onDiscreteInput func(byte, []byte),
+	onRequestIDR func(),
+	onBitrateCap func(uint32, uint16),
+	onMetrics func(p2pMediaMetrics),
+) *p2pMediaHost {
+	return newP2PMediaHostWithMode(
+		parent, mux, cipher, preRxCh, initialPeer, false, initialLossHintPct, userMaxBps,
+		onInputMove, onDiscreteInput, onRequestIDR, onBitrateCap, onMetrics,
+	)
+}
+
+func newP2PMediaHostWithMode(
+	parent context.Context,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	preRxCh <-chan mediaRawPacket,
+	initialPeer net.Addr,
+	isRelay bool,
 	initialLossHintPct float64,
 	userMaxBps uint32,
 	onInputMove func([]byte),
@@ -186,13 +209,16 @@ func newP2PMediaHostWithRxCh(
 	onMetrics func(p2pMediaMetrics),
 ) *p2pMediaHost {
 	ctx, cancel := context.WithCancel(parent)
+	if _, ok := initialPeer.(*relayMuxAddr); ok {
+		isRelay = true
+	}
 	if userMaxBps < 2_000_000 {
 		userMaxBps = 15_000_000
 	}
 	initBps := userMaxBps
 	if initialLossHintPct >= 4.0 && initBps > 6_000_000 {
 		initBps = 6_000_000
-	} else if !isSameLANPeer(initialPeer) && initBps > 20_000_000 {
+	} else if !isMediaLANPeer(initialPeer, isRelay) && initBps > 20_000_000 {
 		// On non-LAN Wi-Fi/WAN links, start around 20 Mbps and ramp up cleanly instead of bursting 50+ Mbps on frame 1.
 		initBps = 20_000_000
 	}
@@ -208,7 +234,7 @@ func newP2PMediaHostWithRxCh(
 		cipher:          cipher,
 		startedAt:       now,
 		rxCh:            rxCh,
-		peerAddr:        copyUDPAddr(initialPeer),
+		peerAddr:        cloneMediaPeerAddr(initialPeer),
 		onInputMove:     onInputMove,
 		onDiscreteInput: onDiscreteInput,
 		onRequestIDR:    onRequestIDR,
@@ -223,12 +249,13 @@ func newP2PMediaHostWithRxCh(
 		lastSentBps:     initBps,
 		rawLossPct:      math.Max(0, math.Min(initialLossHintPct, 35.0)),
 		txNotifyCh:      make(chan struct{}, 1),
-		nackMap:    make(map[uint64]*sentFECGroup),
-		lastGrowAt: now,
-		txSampleAt: now,
-		lastPerfAt: now,
+		nackMap:         make(map[uint64]*sentFECGroup),
+		lastGrowAt:      now,
+		txSampleAt:      now,
+		lastPerfAt:      now,
 	}
-	h.isLanPeer.Store(isSameLANPeer(initialPeer))
+	h.isRelay.Store(isRelay)
+	h.isLanPeer.Store(isMediaLANPeer(initialPeer, isRelay))
 	h.lastRxUnixNs.Store(now.UnixNano())
 	if initBps < userMaxBps && onBitrateCap != nil {
 		onBitrateCap(initBps, 0)
@@ -920,14 +947,36 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 			h.txShards = append(h.txShards, outPkts...)
 		} else {
 			headIsIDR := len(h.txShards) > 0 && h.txShards[0].isIDR
+			headIDRShards := 0
+			if headIsIDR {
+				headSeq := h.txShards[0].frameSeq
+				for _, s := range h.txShards {
+					if s.isIDR && s.frameSeq == headSeq {
+						headIDRShards++
+					} else {
+						break
+					}
+				}
+			}
+			deltaQueuedShards := len(h.txShards) - headIDRShards
 			maxShards, maxAge := computeDynamicTxQueueLimitsForShard(wireBps, rttMs, headIsIDR, shardPayload)
+			if headIDRShards > 0 && wireBps > 0 {
+				idrDrain := clampDuration(
+					time.Duration((float64(headIDRShards*shardPayload)*8.0/wireBps)*1000.0)*time.Millisecond+120*time.Millisecond,
+					240*time.Millisecond,
+					900*time.Millisecond,
+				)
+				if idrDrain > maxAge {
+					maxAge = idrDrain
+				}
+			}
 			if cleanUserLowRate && !headIsIDR {
 				maxAge += 110 * time.Millisecond
 				if maxAge > 320*time.Millisecond {
 					maxAge = 320 * time.Millisecond
 				}
 			}
-			overloaded := len(h.txShards) > 0 && (len(h.txShards)+len(outPkts) > maxShards || now.Sub(h.txShards[0].queuedAt) > maxAge)
+			overloaded := len(h.txShards) > 0 && (deltaQueuedShards+len(outPkts) > maxShards || now.Sub(h.txShards[0].queuedAt) > maxAge)
 			if overloaded {
 				// Never drop an isolated middle P-frame while continuing to emit later dependent P-frames:
 				// keep only an in-flight head IDR (if any), flush broken delta tail, and recover with IDR.
@@ -1141,7 +1190,7 @@ func (h *p2pMediaHost) txLoop() {
 			h.peerMu.RLock()
 			dst := h.peerAddr
 			h.peerMu.RUnlock()
-			if dst != nil && h.mux.SendRaw(wire, dst) == nil {
+			if dst != nil && h.mux.SendRawAddr(wire, dst) == nil {
 				h.bytesSent.Add(uint64(len(wire)))
 			}
 		}
@@ -1193,16 +1242,17 @@ func (h *p2pMediaHost) rxLoop() {
 			}
 			h.lastRxUnixNs.Store(time.Now().UnixNano())
 			h.bytesRecv.Add(uint64(len(raw.data)))
-			if raw.addr != nil {
+			if incomingAddr := raw.peerNetAddr(); incomingAddr != nil {
 				h.peerMu.RLock()
 				cur := h.peerAddr
-				same := cur != nil && cur.Port == raw.addr.Port && cur.IP.Equal(raw.addr.IP)
+				same := mediaPeerAddrEqual(cur, incomingAddr)
 				h.peerMu.RUnlock()
 				if !same {
+					isRelayPath := h.isRelay.Load() || raw.relaySlot > 0
 					h.peerMu.Lock()
-					h.peerAddr = copyUDPAddr(raw.addr)
+					h.peerAddr = cloneMediaPeerAddr(incomingAddr)
 					h.peerMu.Unlock()
-					h.isLanPeer.Store(isSameLANPeer(raw.addr))
+					h.isLanPeer.Store(isMediaLANPeer(incomingAddr, isRelayPath))
 				}
 			}
 
@@ -1850,6 +1900,7 @@ type rxVideoFrame struct {
 	complete     bool
 	completeData []byte
 	firstAt      time.Time
+	lastAt       time.Time
 }
 
 type queuedDiscreteEvent struct {
@@ -1863,7 +1914,7 @@ type p2pMediaClient struct {
 	cancel    context.CancelFunc
 	mux       *mediaMuxPacketConn
 	cipher    *mediaCipher
-	peerAddr  *net.UDPAddr
+	peerAddr  net.Addr
 	isLanPeer bool
 	startedAt time.Time
 	rxCh      <-chan mediaRawPacket
@@ -1934,7 +1985,20 @@ func newP2PMediaClientWithRxCh(
 	mux *mediaMuxPacketConn,
 	cipher *mediaCipher,
 	preRxCh <-chan mediaRawPacket,
-	peerAddr *net.UDPAddr,
+	peerAddr net.Addr,
+	onVideoFrame func(payload []byte),
+	onCursor func(payload []byte),
+) *p2pMediaClient {
+	return newP2PMediaClientWithMode(parent, mux, cipher, preRxCh, peerAddr, false, onVideoFrame, onCursor)
+}
+
+func newP2PMediaClientWithMode(
+	parent context.Context,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	preRxCh <-chan mediaRawPacket,
+	peerAddr net.Addr,
+	isRelay bool,
 	onVideoFrame func(payload []byte),
 	onCursor func(payload []byte),
 ) *p2pMediaClient {
@@ -1944,13 +2008,13 @@ func newP2PMediaClientWithRxCh(
 	if rxCh == nil {
 		rxCh = mux.Register(cipher.sessionID)
 	}
-	isLan := isSameLANPeer(peerAddr)
+	isLan := isMediaLANPeer(peerAddr, isRelay)
 	c := &p2pMediaClient{
 		ctx:              ctx,
 		cancel:           cancel,
 		mux:              mux,
 		cipher:           cipher,
-		peerAddr:         copyUDPAddr(peerAddr),
+		peerAddr:         cloneMediaPeerAddr(peerAddr),
 		isLanPeer:        isLan,
 		startedAt:        now,
 		rxCh:             rxCh,
@@ -2089,7 +2153,7 @@ func (c *p2pMediaClient) SendInputMove(payload []byte) {
 	}
 	for i := 0; i < copies; i++ {
 		_, wire := c.cipher.Seal(pkt)
-		if c.mux.SendRaw(wire, c.peerAddr) == nil {
+		if c.mux.SendRawAddr(wire, c.peerAddr) == nil {
 			c.bytesSent.Add(uint64(len(wire)))
 		}
 	}
@@ -2123,7 +2187,7 @@ func (c *p2pMediaClient) SendInputDiscrete(msgType byte, payload []byte) {
 		}
 		for i := 0; i < copies; i++ {
 			_, sealed := c.cipher.Seal(wire)
-			if c.mux.SendRaw(sealed, c.peerAddr) == nil {
+			if c.mux.SendRawAddr(sealed, c.peerAddr) == nil {
 				c.bytesSent.Add(uint64(len(sealed)))
 			}
 		}
@@ -2277,7 +2341,7 @@ func (c *p2pMediaClient) runLoop() {
 			}
 			if trailingPkt != nil {
 				_, sealed := c.cipher.Seal(trailingPkt)
-				if c.mux.SendRaw(sealed, c.peerAddr) == nil {
+				if c.mux.SendRawAddr(sealed, c.peerAddr) == nil {
 					c.bytesSent.Add(uint64(len(sealed)))
 				}
 			}
@@ -2288,7 +2352,7 @@ func (c *p2pMediaClient) runLoop() {
 				c.inMu.Unlock()
 				if wire != nil {
 					_, sealed := c.cipher.Seal(wire)
-					if c.mux.SendRaw(sealed, c.peerAddr) == nil {
+					if c.mux.SendRawAddr(sealed, c.peerAddr) == nil {
 						c.bytesSent.Add(uint64(len(sealed)))
 					}
 				}
@@ -2418,6 +2482,7 @@ func (c *p2pMediaClient) handleVideoShard(plain []byte, now time.Time) {
 			groupCount: gCount,
 			groups:     make([]*rxFECGroup, gCount),
 			firstAt:    now,
+			lastAt:     now,
 		}
 		c.frames[frameSeq] = fr
 	}
@@ -2447,6 +2512,7 @@ func (c *p2pMediaClient) handleVideoShard(plain []byte, now time.Time) {
 		grp.shards[sIdx] = cp
 		grp.present++
 		grp.lastShardAt = now
+		fr.lastAt = now
 		if sIdx > grp.maxIdxSeen {
 			grp.maxIdxSeen = sIdx
 		}
@@ -2601,7 +2667,7 @@ func (c *p2pMediaClient) checkFrameTimeoutsAndDeliver(now time.Time) {
 
 	if c.awaitingIDR {
 		if c.pendingIDRSeq > 0 {
-			if fr := c.frames[c.pendingIDRSeq]; fr != nil && !fr.complete && now.Sub(fr.firstAt) > idrTimeout {
+			if fr := c.frames[c.pendingIDRSeq]; fr != nil && !fr.complete && isIDRTimedOut(fr, now, idrTimeout) {
 				c.countFailedGroups(fr)
 				delete(c.frames, c.pendingIDRSeq)
 				c.enterAwaitingIDR(c.pendingIDRSeq+1, now)
@@ -2632,15 +2698,31 @@ func (c *p2pMediaClient) checkFrameTimeoutsAndDeliver(now time.Time) {
 	}
 
 	isIDR := (fr.flags & streamVideoFlagIDR) != 0
-	limit := pTimeout
+	timedOut := false
 	if isIDR {
-		limit = idrTimeout
+		timedOut = isIDRTimedOut(fr, now, idrTimeout)
+	} else {
+		timedOut = now.Sub(fr.firstAt) > pTimeout
 	}
-	if now.Sub(fr.firstAt) > limit {
+	if timedOut {
 		c.countFailedGroups(fr)
 		delete(c.frames, c.nextDeliverSeq)
 		c.enterAwaitingIDR(c.nextDeliverSeq+1, now)
 	}
+}
+
+func isIDRTimedOut(fr *rxVideoFrame, now time.Time, idrTimeout time.Duration) bool {
+	if fr == nil {
+		return false
+	}
+	if now.Sub(fr.lastAt) > idrTimeout {
+		return true
+	}
+	extra := time.Duration(fr.groupCount) * 32 * time.Millisecond
+	if extra > 1200*time.Millisecond {
+		extra = 1200 * time.Millisecond
+	}
+	return now.Sub(fr.firstAt) > idrTimeout+extra
 }
 
 func (c *p2pMediaClient) findOldestFrameSeq(minSeq uint32) uint32 {
@@ -2945,9 +3027,94 @@ func (c *p2pMediaClient) sendFeedback(now time.Time) {
 	}
 
 	_, wire := c.cipher.Seal(pkt)
-	if c.mux.SendRaw(wire, c.peerAddr) == nil {
+	if c.mux.SendRawAddr(wire, c.peerAddr) == nil {
 		c.bytesSent.Add(uint64(len(wire)))
 	}
+}
+
+func normalizeMediaPeerAddr(addr net.Addr) net.Addr {
+	if addr == nil {
+		return nil
+	}
+	switch v := addr.(type) {
+	case *relayMuxAddr:
+		if v == nil || v.server == nil {
+			return nil
+		}
+		norm := normalizeUDPAddr(v.server)
+		if norm == nil {
+			return nil
+		}
+		return &relayMuxAddr{
+			server: norm,
+			slotID: v.slotID,
+		}
+	case *net.UDPAddr:
+		if v == nil {
+			return nil
+		}
+		return normalizeUDPAddr(v)
+	default:
+		return addr
+	}
+}
+
+func cloneMediaPeerAddr(addr net.Addr) net.Addr {
+	if addr == nil {
+		return nil
+	}
+	switch v := addr.(type) {
+	case *relayMuxAddr:
+		if v == nil || v.server == nil {
+			return nil
+		}
+		return &relayMuxAddr{
+			server: copyUDPAddr(v.server),
+			slotID: v.slotID,
+		}
+	case *net.UDPAddr:
+		if v == nil {
+			return nil
+		}
+		return copyUDPAddr(v)
+	default:
+		return addr
+	}
+}
+
+func mediaPeerAddrEqual(a, b net.Addr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	switch va := a.(type) {
+	case *relayMuxAddr:
+		vb, ok := b.(*relayMuxAddr)
+		if !ok || va == nil || vb == nil || va.server == nil || vb.server == nil {
+			return false
+		}
+		return va.slotID == vb.slotID && va.server.Port == vb.server.Port && va.server.IP.Equal(vb.server.IP)
+	case *net.UDPAddr:
+		vb, ok := b.(*net.UDPAddr)
+		if !ok || va == nil || vb == nil {
+			return false
+		}
+		return va.Port == vb.Port && va.IP.Equal(vb.IP)
+	default:
+		return a.Network() == b.Network() && a.String() == b.String()
+	}
+}
+
+func isMediaLANPeer(addr net.Addr, forceRelay bool) bool {
+	if forceRelay || addr == nil {
+		return false
+	}
+	if _, isMux := addr.(*relayMuxAddr); isMux {
+		return false
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		return isSameLANPeer(ua)
+	}
+	return false
 }
 
 func (c *p2pMediaClient) SetHostAckDiscreteSeq(seq uint32) {

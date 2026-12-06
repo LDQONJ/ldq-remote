@@ -205,6 +205,16 @@ type mediaRawPacket struct {
 	relaySlot uint32
 }
 
+func (p mediaRawPacket) peerNetAddr() net.Addr {
+	if p.addr == nil {
+		return nil
+	}
+	if p.relaySlot > 0 {
+		return &relayMuxAddr{server: copyUDPAddr(p.addr), slotID: p.relaySlot}
+	}
+	return copyUDPAddr(p.addr)
+}
+
 // mediaMuxPacketConn wraps *net.UDPConn so quic.Transport reads QUIC & control packets
 // normally while encrypted 0x1E 'L' 'D' 'M' P2P media datagrams bypass quic-go's 32-pkt
 // non-QUIC queue and Reno congestion window completely.
@@ -352,6 +362,10 @@ func (m *mediaMuxPacketConn) UnregisterIf(sessionID uint64, expected <-chan medi
 }
 
 func (m *mediaMuxPacketConn) dispatch(raw []byte, addr *net.UDPAddr) {
+	m.dispatchSlot(raw, addr, 0)
+}
+
+func (m *mediaMuxPacketConn) dispatchSlot(raw []byte, addr *net.UDPAddr, relaySlot uint32) {
 	sessID := binary.BigEndian.Uint64(raw[4:12])
 	m.mu.RLock()
 	ch := m.sessions[sessID]
@@ -366,10 +380,24 @@ func (m *mediaMuxPacketConn) dispatch(raw []byte, addr *net.UDPAddr) {
 		addrCopy = copyUDPAddr(addr)
 	}
 	select {
-	case ch <- mediaRawPacket{data: cp, addr: addrCopy}:
+	case ch <- mediaRawPacket{data: cp, addr: addrCopy, relaySlot: relaySlot}:
 	default:
 		m.dropped.Add(1)
 	}
+}
+
+func (m *mediaMuxPacketConn) submitInboundMedia(raw []byte, addr *net.UDPAddr, relaySlot uint32) {
+	if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) {
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		from := copyUDPAddr(addr)
+		slot := relaySlot
+		nc.downlink.Submit(cp, from, func(b []byte, a *net.UDPAddr) {
+			m.dispatchSlot(b, a, slot)
+		})
+		return
+	}
+	m.dispatchSlot(raw, addr, relaySlot)
 }
 
 func (m *mediaMuxPacketConn) SetNetem(profile NetemProfile, peer *net.UDPAddr) {
@@ -387,7 +415,7 @@ func (m *mediaMuxPacketConn) SetNetem(profile NetemProfile, peer *net.UDPAddr) {
 	}
 }
 
-func (m *mediaMuxPacketConn) SendRaw(wire []byte, addr *net.UDPAddr) error {
+func (m *mediaMuxPacketConn) sendUDPWithNetem(wire []byte, addr *net.UDPAddr) error {
 	if m == nil || m.udp == nil || addr == nil {
 		return net.ErrClosed
 	}
@@ -402,6 +430,30 @@ func (m *mediaMuxPacketConn) SendRaw(wire []byte, addr *net.UDPAddr) error {
 	}
 	_, err := m.udp.WriteToUDP(wire, addr)
 	return err
+}
+
+func (m *mediaMuxPacketConn) SendRaw(wire []byte, addr *net.UDPAddr) error {
+	if addr == nil {
+		return net.ErrClosed
+	}
+	return m.SendRawAddr(wire, addr)
+}
+
+func (m *mediaMuxPacketConn) SendRawAddr(wire []byte, addr net.Addr) error {
+	if m == nil || m.udp == nil || addr == nil {
+		return net.ErrClosed
+	}
+	if rma, ok := addr.(*relayMuxAddr); ok && rma != nil && rma.server != nil {
+		if len(wire) == 0 {
+			return nil
+		}
+		frame := wrapRelayMuxPacket(nil, wire, rma.slotID)
+		return m.sendUDPWithNetem(frame, rma.server)
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		return m.sendUDPWithNetem(wire, ua)
+	}
+	return errors.New("unsupported media destination address")
 }
 
 func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -422,19 +474,16 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 					m.dispatchControlSlot(inner, addr, slotID)
 					continue
 				}
+				if len(inner) >= mediaHeaderBytes && isMediaPacket(inner) {
+					m.submitInboundMedia(inner, addr, slotID)
+					continue
+				}
 				copyLen := copy(p, inner)
 				return copyLen, &relayMuxAddr{server: copyUDPAddr(addr), slotID: slotID}, nil
 			}
 		}
 		if n >= mediaHeaderBytes && isMediaPacket(rxBuf[:n]) {
-			if nc := m.netem.Load(); nc != nil && nc.matchesPeer(addr) {
-				cp := make([]byte, n)
-				copy(cp, rxBuf[:n])
-				from := copyUDPAddr(addr)
-				nc.downlink.Submit(cp, from, m.dispatch)
-				continue
-			}
-			m.dispatch(rxBuf[:n], addr)
+			m.submitInboundMedia(rxBuf[:n], addr, 0)
 			continue
 		}
 		if m.ctrlEnabled.Load() && isControlPacket(rxBuf[:n]) {

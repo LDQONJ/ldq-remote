@@ -1662,13 +1662,20 @@ func isLikelyQUICPacket(data []byte) bool {
 	return len(data) >= 16 && (data[0]&0x40) != 0
 }
 
+// isRelayForwardablePacket allows end-to-end encrypted QUIC datagrams as well as
+// authenticated 0x1E 'L' 'D' 'M' media datagrams (FEC video shards, feedback, input)
+// so relay sessions enjoy the same anti-loss transport without server decryption.
+func isRelayForwardablePacket(data []byte) bool {
+	return isLikelyQUICPacket(data) || (len(data) >= mediaMinWireBytes && isMediaPacket(data))
+}
+
 func (s *TunnelServer) relayHostMuxPacket(raw []byte, fam string, remote *net.UDPAddr) {
 	slotID, inner, ok := unwrapRelayMuxPacket(raw)
 	if !ok {
 		return
 	}
 	isCtrl := isControlPacket(inner)
-	if !isCtrl && (s.cfg.DisableRelay || !isLikelyQUICPacket(inner)) {
+	if !isCtrl && (s.cfg.DisableRelay || !isRelayForwardablePacket(inner)) {
 		return
 	}
 	var ctrlPkt ControlPacket
@@ -1737,7 +1744,7 @@ func (s *TunnelServer) relayPacket(data []byte, fam string, remote *net.UDPAddr)
 	if s.cfg.DisableRelay {
 		return
 	}
-	if !isLikelyQUICPacket(data) {
+	if !isRelayForwardablePacket(data) {
 		return
 	}
 	key := remote.String()

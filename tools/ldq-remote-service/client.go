@@ -3440,19 +3440,17 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 			onSessionEnded := func(endReason, endBy string) {
 				s.markSessionEnded(endReason, endBy)
 			}
-			if s.activeMode == ModeP2P && s.activeMux != nil {
-				peerUDP, _ := s.qConn.RemoteAddr().(*net.UDPAddr)
-				if peerUDP != nil {
-					peerUDP = normalizeUDPAddr(peerUDP)
-				}
+			if (s.activeMode == ModeP2P || s.activeMode == ModeRelay) && s.activeMux != nil {
+				peerAddr := normalizeMediaPeerAddr(s.qConn.RemoteAddr())
+				isRelay := s.activeMode == ModeRelay || isRelayRoute(s.activeRoute)
 				var mc *mediaCipher
 				var mediaRxCh <-chan mediaRawPacket
 				mediaOwned := false
-				if peerUDP != nil {
+				if peerAddr != nil {
 					mc, _ = newMediaCipherFromEKM(s.qConn, false)
 					if mc != nil {
 						// Pre-register the client media channel before writing streamTypeStreamCtrlMedia so
-						// host UDP packets fired immediately after ack[0]=1 are buffered instead of dropped.
+						// host UDP packets (including relay media probe pings) are buffered instead of dropped.
 						mediaRxCh = s.activeMux.Register(mc.sessionID)
 						defer func() {
 							if !mediaOwned {
@@ -3470,14 +3468,20 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 					return
 				}
 				var ack [1]byte
-				if _, err := io.ReadFull(st, ack[:]); err != nil {
+				var ackErr error
+				if isRelay && mc != nil && peerAddr != nil {
+					ack[0], ackErr = waitClientCtrlAckWithMediaProbe(ctx, st, s.activeMux, mc, mediaRxCh, peerAddr)
+				} else {
+					_, ackErr = io.ReadFull(st, ack[:])
+				}
+				if ackErr != nil {
 					_ = st.Close()
 					_ = c.Close()
 					return
 				}
-				if ack[0] == 1 && mc != nil && peerUDP != nil {
+				if ack[0] == 1 && mc != nil && peerAddr != nil {
 					mediaOwned = true
-					proxyStreamClientWithMediaRxChAndEnded(ctx, s.qConn, st, c, s.activeMux, mc, mediaRxCh, peerUDP,
+					proxyStreamClientWithMediaRxChModeAndEnded(ctx, s.qConn, st, c, s.activeMux, mc, mediaRxCh, peerAddr, isRelay,
 						func(mcli *p2pMediaClient) {
 							s.setMediaClient(mcli)
 						},

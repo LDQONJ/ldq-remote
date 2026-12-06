@@ -249,16 +249,17 @@ bool MfEncoder::activate_and_configure(IMFActivate* activate,
     }
   }
 
-  // Distinguish genuine hardware MFTs from Microsoft inbox software MFT when scanning hardware pass.
-  if (try_hardware &&
-      (friendly_name_.find("Microsoft H264") != std::string::npos ||
-       friendly_name_ == "H264 Encoder MFT")) {
-    return false;
-  }
-
   UINT32 d3d11_aware = 0;
   if (attrs) {
     attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware);
+  }
+  // Distinguish genuine hardware MFTs from Microsoft inbox software MFTs and Store
+  // CPU extensions when scanning the hardware pass.
+  if (try_hardware &&
+      should_skip_hardware_pass_mft(friendly_name_,
+                                    d3d11_aware != 0,
+                                    d3d11_device != nullptr)) {
+    return false;
   }
   if (try_d3d11 && (d3d11_aware == 0 || !dxgi_mgr_)) {
     return false;
@@ -357,6 +358,68 @@ bool MfEncoder::activate_and_configure(IMFActivate* activate,
   return true;
 }
 
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+  for (char& ch : s) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  return s;
+}
+
+bool contains_any(const std::string& haystack, const char* const* needles, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    if (haystack.find(needles[i]) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool should_skip_hardware_pass_mft(const std::string& friendly_name,
+                                   bool d3d11_aware,
+                                   bool has_d3d11_device) {
+  const std::string lower = to_lower_ascii(friendly_name);
+  static const char* kSoftwareMftNeedles[] = {
+      "microsoft h264",
+      "microsoft h.264",
+      "h264 encoder mft",
+      "hevcvideoextension",
+      "hevc video extension",
+      "microsoft hevc",
+      "microsoft h265",
+      "microsoft h.265",
+  };
+  if (contains_any(lower, kSoftwareMftNeedles,
+                   sizeof(kSoftwareMftNeedles) / sizeof(kSoftwareMftNeedles[0]))) {
+    return true;
+  }
+  // On GPU-less / software-adapter hosts (no hardware D3D11 device), reject
+  // unaccelerated MFTs that don't identify as known GPU hardware vendors.
+  if (!has_d3d11_device && !d3d11_aware) {
+    static const char* kHardwareVendorNeedles[] = {
+        "nvidia",
+        "nvenc",
+        "intel",
+        "quick sync",
+        "amd",
+        "amf",
+        "radeon",
+        "qualcomm",
+        "adreno",
+    };
+    if (!contains_any(lower, kHardwareVendorNeedles,
+                      sizeof(kHardwareVendorNeedles) / sizeof(kHardwareVendorNeedles[0]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
   if (!codec_api_) return;
   ULONG clamped = std::clamp<uint32_t>(target_bps, 500000, 100000000);
@@ -366,8 +429,8 @@ void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
   double scale_root = std::sqrt(std::max(pixel_scale, 0.25));
   ULONG max_vbv = std::clamp<ULONG>(static_cast<ULONG>(520000.0 * scale_root), 280000U, 900000U);
   // Keep VBV burst aligned with real-time transport pacing (~222ms of target bitrate)
-  // so low-bitrate high-res scrolling does not blast 500-600ms bursts into the pacer queue.
-  ULONG vbv_bytes = std::clamp<ULONG>(clamped / 36U, 48000U, max_vbv);
+  // while permitting tighter bursts when adapted below ~1.5 Mbps on congested links.
+  ULONG vbv_bytes = std::clamp<ULONG>(clamped / 36U, 32000U, max_vbv);
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, vbv_bytes);
 }
 

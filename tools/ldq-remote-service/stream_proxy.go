@@ -386,7 +386,7 @@ func proxyStreamHostWithExtend(
 	isRelay bool,
 	mediaMux *mediaMuxPacketConn,
 	mediaCipher *mediaCipher,
-	peerUDP *net.UDPAddr,
+	peerUDP net.Addr,
 	initLossHintPct float64,
 	specialHook func(action byte) bool,
 	onStartupStall func(),
@@ -595,17 +595,18 @@ func proxyStreamHostWithExtend(
 		_ = writeToStreamer(streamMsgRequestIDR, nil, 200*time.Millisecond)
 	}
 
-	if mediaMux != nil && mediaCipher != nil && peerUDP != nil {
+	if mediaPeer := cloneMediaPeerAddr(peerUDP); mediaMux != nil && mediaCipher != nil && mediaPeer != nil {
 		var preMediaRxCh <-chan mediaRawPacket
 		if extendHooks != nil {
 			preMediaRxCh = extendHooks.MediaRxCh
 		}
-		mh := newP2PMediaHostWithRxCh(
+		mh := newP2PMediaHostWithMode(
 			conn.Context(),
 			mediaMux,
 			mediaCipher,
 			preMediaRxCh,
-			peerUDP,
+			mediaPeer,
+			isRelay,
 			initLossHintPct,
 			userMaxBps,
 			func(pl []byte) {
@@ -731,6 +732,7 @@ func proxyStreamHostWithExtend(
 		awaitingIDR      bool
 		needImmediateIDR bool
 		lastIdrReqAt     time.Time
+		idrAbortStreak   int
 	)
 	closeGop := func(abort bool) {
 		if curGop == nil {
@@ -830,7 +832,7 @@ func proxyStreamHostWithExtend(
 		if queuedEstimate > maxQueue {
 			excess := queuedEstimate - maxQueue
 			cfgMu.Lock()
-			curBps := maxUint32(adaptiveBps, 1_500_000)
+			curBps := maxUint32(adaptiveBps, 800_000)
 			cfgMu.Unlock()
 			ms := (excess * 8000) / int64(curBps)
 			if ms < 8 {
@@ -868,13 +870,9 @@ func proxyStreamHostWithExtend(
 		prevPktsSent = st.PacketsSent
 		prevPktsLost = st.PacketsLost
 
-		lossCongestion := dPktsLost >= 2 && dPktsSent >= 10 && float64(dPktsLost)/float64(dPktsSent) > 0.02
-		if dPktsSent >= 6 {
-			instLoss := float64(dPktsLost) * 100.0 / float64(dPktsSent)
-			ewmaLossPct = ewmaLossPct*0.55 + instLoss*0.45
-		} else {
-			ewmaLossPct *= 0.85
-		}
+		lossCongestion := (dPktsLost >= 2 && dPktsSent >= 10 && float64(dPktsLost)/float64(dPktsSent) > 0.02) ||
+			(dPktsLost >= 2 && dPktsSent >= 4 && float64(dPktsLost)/float64(dPktsSent) > 0.05)
+		ewmaLossPct = updateStreamLossEWMA(ewmaLossPct, dPktsSent, dPktsLost)
 		rttBloat := st.MinRTT >= 10*time.Millisecond &&
 			st.SmoothedRTT > st.MinRTT*2+25*time.Millisecond &&
 			queuedEstimate > 32<<10
@@ -922,7 +920,10 @@ func proxyStreamHostWithExtend(
 					softCeilingBps = sc
 					softCeilingAt = now
 				}
-				const floorBps = 2_000_000
+				floorBps := uint32(1_000_000)
+				if isRelay {
+					floorBps = 800_000
+				}
 				if nextCap < floorBps {
 					nextCap = floorBps
 				}
@@ -1068,6 +1069,7 @@ func proxyStreamHostWithExtend(
 				_ = sConn.Close()
 				closeGop(false)
 				awaitingIDR = false
+				idrAbortStreak = 0
 				nextConn, rErr := rebindStreamer(conn.Context())
 				if rErr == nil && nextConn != nil {
 					if tc, ok := nextConn.(*net.TCPConn); ok {
@@ -1179,10 +1181,7 @@ func proxyStreamHostWithExtend(
 			curGop = uni
 		}
 
-		writeTimeout := 400 * time.Millisecond
-		if isIDR {
-			writeTimeout = 2200 * time.Millisecond
-		}
+		writeTimeout := computeStreamWriteTimeoutWithCwnd(isIDR, isRelay, idrAbortStreak, st.SmoothedRTT, st.CongestionWindow)
 		_ = curGop.SetWriteDeadline(time.Now().Add(writeTimeout))
 		wStart := time.Now()
 		wErr := writeFramedPacket(curGop, msgType, payload)
@@ -1191,6 +1190,9 @@ func proxyStreamHostWithExtend(
 			perfAborts++
 			closeGop(true)
 			awaitingIDR = true
+			if isIDR {
+				idrAbortStreak++
+			}
 			stAfter := refreshQueueEstimate()
 			maybeAdaptBitrate(stAfter, true, wElapsed.Milliseconds(), maxQueue)
 			triggerIDR(true)
@@ -1200,6 +1202,9 @@ func proxyStreamHostWithExtend(
 			if isIDR || curGop != nil {
 				awaitingIDR = false
 				needImmediateIDR = false
+			}
+			if isIDR {
+				idrAbortStreak = 0
 			}
 			perfFrames++
 			perfBytes += int64(len(payload))
@@ -1214,6 +1219,82 @@ func proxyStreamHostWithExtend(
 			logPerfIfDue(stAfter)
 		}
 	}
+}
+
+func computeStreamWriteTimeout(isIDR bool, isRelay bool, idrAbortStreak int, rtt time.Duration) time.Duration {
+	return computeStreamWriteTimeoutWithCwnd(isIDR, isRelay, idrAbortStreak, rtt, 0)
+}
+
+func computeStreamWriteTimeoutWithCwnd(isIDR bool, isRelay bool, idrAbortStreak int, rtt time.Duration, cwndBytes uint64) time.Duration {
+	if !isIDR {
+		timeout := 400 * time.Millisecond
+		lowCwnd := cwndBytes > 0 && cwndBytes < 20<<10
+		if isRelay || lowCwnd {
+			// On relayed paths or starved congestion windows (< 20 KB), give P-frames slightly more
+			// room for 1-2 PTO retransmissions so recoverable frames do not cascade into giant IDRs.
+			timeout = 650 * time.Millisecond
+			if rtt > 0 {
+				scaled := rtt * 8
+				if scaled > timeout {
+					timeout = scaled
+				}
+			}
+			if timeout > 1400*time.Millisecond {
+				timeout = 1400 * time.Millisecond
+			}
+		}
+		return timeout
+	}
+
+	timeout := 2200 * time.Millisecond
+	switch {
+	case idrAbortStreak >= 3:
+		timeout = 10000 * time.Millisecond
+	case idrAbortStreak == 2:
+		timeout = 7000 * time.Millisecond
+	case idrAbortStreak == 1:
+		timeout = 4500 * time.Millisecond
+	}
+	if rtt > 150*time.Millisecond {
+		maxCap := 3500 * time.Millisecond
+		scaled := rtt * 14
+		if idrAbortStreak > 0 {
+			maxCap = 12000 * time.Millisecond
+			scaled = rtt * 20
+		}
+		if scaled > maxCap {
+			scaled = maxCap
+		}
+		if scaled > timeout {
+			timeout = scaled
+		}
+	}
+	return timeout
+}
+
+func updateStreamLossEWMA(prevPct float64, dSent, dLost uint64) float64 {
+	if prevPct < 0 {
+		prevPct = 0
+	}
+	if dSent >= 6 {
+		lost := minUint64(dLost, dSent)
+		instLoss := float64(lost) * 100.0 / float64(dSent)
+		return prevPct*0.55 + instLoss*0.45
+	}
+	if dLost > 0 {
+		denom := dSent
+		if dLost > denom {
+			denom = dLost
+		}
+		instLoss := float64(dLost) * 100.0 / float64(denom)
+		alpha := 0.20 + 0.04*float64(minUint64(dSent, 5))
+		return prevPct*(1.0-alpha) + instLoss*alpha
+	}
+	if dSent > 0 {
+		return prevPct * 0.90
+	}
+	// Stalled or idle interval: preserve recent path loss instead of decaying steeply.
+	return prevPct * 0.96
 }
 
 func maxUint32(a, b uint32) uint32 {
@@ -1271,7 +1352,7 @@ func proxyStreamClientWithMetrics(
 	tcpConn net.Conn,
 	onMetrics func(lossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, nil, nil, nil, nil, nil, func(rawLoss, _ float64, cwndKB, rttMs uint16, capKbps uint32) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, nil, nil, nil, nil, false, nil, func(rawLoss, _ float64, cwndKB, rttMs uint16, capKbps uint32) {
 		if onMetrics != nil {
 			onMetrics(rawLoss, cwndKB, rttMs, capKbps)
 		}
@@ -1289,7 +1370,7 @@ func proxyStreamClientWithMedia(
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, nil, nil)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, false, onMediaSession, onMetrics, nil, nil)
 }
 
 func proxyStreamClientWithCallbacks(
@@ -1304,7 +1385,7 @@ func proxyStreamClientWithCallbacks(
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating, nil)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, false, onMediaSession, onMetrics, onHostUpdating, nil)
 }
 
 func proxyStreamClientWithCallbacksAndEnded(
@@ -1320,7 +1401,7 @@ func proxyStreamClientWithCallbacksAndEnded(
 	onHostUpdating func(),
 	onSessionEnded func(reason, by string),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, nil, peerUDP, false, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
 }
 
 func proxyStreamClientWithMediaRxCh(
@@ -1336,7 +1417,7 @@ func proxyStreamClientWithMediaRxCh(
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating, nil)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, false, onMediaSession, onMetrics, onHostUpdating, nil)
 }
 
 func proxyStreamClientWithMediaRxChAndEnded(
@@ -1347,13 +1428,31 @@ func proxyStreamClientWithMediaRxChAndEnded(
 	mediaMux *mediaMuxPacketConn,
 	mediaCipher *mediaCipher,
 	mediaRxCh <-chan mediaRawPacket,
-	peerUDP *net.UDPAddr,
+	peerUDP net.Addr,
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
 	onSessionEnded func(reason, by string),
 ) {
-	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, false, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
+}
+
+func proxyStreamClientWithMediaRxChModeAndEnded(
+	ctx context.Context,
+	qConn *quic.Conn,
+	ctrlStream *quic.Stream,
+	tcpConn net.Conn,
+	mediaMux *mediaMuxPacketConn,
+	mediaCipher *mediaCipher,
+	mediaRxCh <-chan mediaRawPacket,
+	peerUDP net.Addr,
+	isRelay bool,
+	onMediaSession func(mc *p2pMediaClient),
+	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
+	onHostUpdating func(),
+	onSessionEnded func(reason, by string),
+) {
+	proxyStreamClientInternal(ctx, qConn, ctrlStream, tcpConn, mediaMux, mediaCipher, mediaRxCh, peerUDP, isRelay, onMediaSession, onMetrics, onHostUpdating, onSessionEnded)
 }
 
 func proxyStreamClientInternal(
@@ -1364,7 +1463,8 @@ func proxyStreamClientInternal(
 	mediaMux *mediaMuxPacketConn,
 	mediaCipher *mediaCipher,
 	mediaRxCh <-chan mediaRawPacket,
-	peerUDP *net.UDPAddr,
+	peerUDP net.Addr,
+	isRelay bool,
 	onMediaSession func(mc *p2pMediaClient),
 	onMetrics func(rawLossPct, effLossPct float64, cwndKB uint16, rttMs uint16, capKbps uint32),
 	onHostUpdating func(),
@@ -1399,14 +1499,15 @@ func proxyStreamClientInternal(
 	}
 
 	var mediaCli *p2pMediaClient
-	if mediaMux != nil && mediaCipher != nil && peerUDP != nil {
+	if mediaPeer := cloneMediaPeerAddr(peerUDP); mediaMux != nil && mediaCipher != nil && mediaPeer != nil {
 		idrReqCh = make(chan struct{}, 1)
-		mc := newP2PMediaClientWithRxCh(
+		mc := newP2PMediaClientWithMode(
 			sessCtx,
 			mediaMux,
 			mediaCipher,
 			mediaRxCh,
-			peerUDP,
+			mediaPeer,
+			isRelay,
 			func(pl []byte) {
 				tcpWriteMu.Lock()
 				wErr := writeFramedPacket(tcpConn, streamMsgVideoFrame, pl)
@@ -1648,4 +1749,131 @@ func proxyStreamClientInternal(
 	}()
 
 	wg.Wait()
+}
+
+func probeRelayMediaHost(
+	ctx context.Context,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	rxCh <-chan mediaRawPacket,
+	peer net.Addr,
+	timeout time.Duration,
+) (net.Addr, bool) {
+	if mux == nil || cipher == nil || rxCh == nil || peer == nil {
+		return peer, false
+	}
+	if timeout <= 0 {
+		timeout = 480 * time.Millisecond
+	}
+	nVal := uint32(time.Now().UnixNano()) ^ uint32(cipher.sessionID) ^ uint32(cipher.sessionID>>32)
+	if nVal == 0 {
+		nVal = 0x5A3C96E1
+	}
+	var pingPlain [6]byte
+	pingPlain[0] = mediaPktProbe
+	pingPlain[1] = 0x01
+	binary.BigEndian.PutUint32(pingPlain[2:6], nVal)
+
+	sendPing := func() {
+		_, wire := cipher.Seal(pingPlain[:])
+		_ = mux.SendRawAddr(wire, peer)
+	}
+	sendPing()
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	retryTick := time.NewTicker(90 * time.Millisecond)
+	defer retryTick.Stop()
+	scratch := make([]byte, 256)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return peer, false
+		case <-deadline.C:
+			return peer, false
+		case <-retryTick.C:
+			sendPing()
+		case raw, ok := <-rxCh:
+			if !ok {
+				return peer, false
+			}
+			_, plain, decOK := cipher.Open(raw.data, scratch)
+			if !decOK || len(plain) < 6 || plain[0] != mediaPktProbe {
+				continue
+			}
+			if plain[1] == 0x02 &&
+				plain[2] == pingPlain[2] &&
+				plain[3] == pingPlain[3] &&
+				plain[4] == pingPlain[4] &&
+				plain[5] == pingPlain[5] {
+				if updated := raw.peerNetAddr(); updated != nil {
+					return updated, true
+				}
+				return peer, true
+			}
+		}
+	}
+}
+
+func waitClientCtrlAckWithMediaProbe(
+	ctx context.Context,
+	st *quic.Stream,
+	mux *mediaMuxPacketConn,
+	cipher *mediaCipher,
+	rxCh <-chan mediaRawPacket,
+	peer net.Addr,
+) (byte, error) {
+	if mux == nil || cipher == nil || rxCh == nil || peer == nil {
+		var ack [1]byte
+		_, err := io.ReadFull(st, ack[:])
+		return ack[0], err
+	}
+	type ackResult struct {
+		val byte
+		err error
+	}
+	ackCh := make(chan ackResult, 1)
+	go func() {
+		var ack [1]byte
+		_, err := io.ReadFull(st, ack[:])
+		ackCh <- ackResult{val: ack[0], err: err}
+	}()
+
+	scratch := make([]byte, 256)
+	for {
+		select {
+		case res := <-ackCh:
+			return res.val, res.err
+		case <-ctx.Done():
+			_ = st.SetReadDeadline(time.Now())
+			st.CancelRead(0)
+			res := <-ackCh
+			if res.err != nil {
+				return 0, res.err
+			}
+			return 0, ctx.Err()
+		case raw, ok := <-rxCh:
+			if !ok {
+				res := <-ackCh
+				return res.val, res.err
+			}
+			_, plain, decOK := cipher.Open(raw.data, scratch)
+			if !decOK || len(plain) < 6 || plain[0] != mediaPktProbe || plain[1] != 0x01 {
+				continue
+			}
+			var pong [6]byte
+			pong[0] = mediaPktProbe
+			pong[1] = 0x02
+			copy(pong[2:6], plain[2:6])
+			dst := raw.peerNetAddr()
+			if dst == nil {
+				dst = peer
+			}
+			for i := 0; i < 2; i++ {
+				_, sealed := cipher.Seal(pong[:])
+				_ = mux.SendRawAddr(sealed, dst)
+			}
+		}
+	}
 }

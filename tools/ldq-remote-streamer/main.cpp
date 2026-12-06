@@ -1866,6 +1866,7 @@ int run_vdd_test(bool prefer_hevc) {
   }
   DxgiCapturer capturer;
   bool cap_ok = capturer.init(2800, 1752, false, gdi.c_str());
+
   MfEncoder encoder;
   bool enc_ok = cap_ok && encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
                                        capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc);
@@ -1927,6 +1928,21 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
   if (!capturer.init(req_w, req_h, force_gdi)) {
     std::fprintf(stderr, "[self-test] FAILED: dxgi init\n");
     return 1;
+  }
+
+  {
+    if (!should_skip_hardware_pass_mft("HEVCVideoExtensionEncoder", false, false) ||
+        !should_skip_hardware_pass_mft("HEVCVideoExtensionEncoder", false, true) ||
+        !should_skip_hardware_pass_mft("HEVC Video Extension", true, true) ||
+        !should_skip_hardware_pass_mft("H264 Encoder MFT", false, false) ||
+        !should_skip_hardware_pass_mft("Microsoft H264 Encoder", false, true) ||
+        !should_skip_hardware_pass_mft("Unknown CPU Wrapper", false, false) ||
+        should_skip_hardware_pass_mft("NVIDIA HEVC Encoder MFT", true, true) ||
+        should_skip_hardware_pass_mft("Intel(R) Quick Sync Video H.265 Encoder MFT", true, true) ||
+        should_skip_hardware_pass_mft("AMD HEVC Encoder MFT", false, true)) {
+      std::fprintf(stderr, "[self-test] FAILED: hardware pass MFT filter check\n");
+      return 1;
+    }
   }
 
   MfEncoder encoder;

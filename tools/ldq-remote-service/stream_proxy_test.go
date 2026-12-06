@@ -1333,3 +1333,372 @@ func TestStreamProxyStopsRebindWhenStreamerAbortsBeforeVideoFrame(t *testing.T) 
 		t.Fatalf("expected 0 rebindStreamer retries after VIDEO_INFO+EOF with 0 video frames, got %d", got)
 	}
 }
+
+func TestComputeStreamWriteTimeoutBackoff(t *testing.T) {
+	if got := computeStreamWriteTimeout(false, false, 0, 50*time.Millisecond); got != 400*time.Millisecond {
+		t.Fatalf("non-relay P-frame timeout = %v, want 400ms", got)
+	}
+	if got := computeStreamWriteTimeoutWithCwnd(false, false, 0, 50*time.Millisecond, 64<<10); got != 400*time.Millisecond {
+		t.Fatalf("non-relay normal cwnd P-frame timeout = %v, want 400ms", got)
+	}
+	if got := computeStreamWriteTimeoutWithCwnd(false, false, 0, 60*time.Millisecond, 8<<10); got != 650*time.Millisecond {
+		t.Fatalf("low-cwnd P-frame timeout = %v, want 650ms", got)
+	}
+	if got := computeStreamWriteTimeout(false, true, 0, 60*time.Millisecond); got != 650*time.Millisecond {
+		t.Fatalf("relay P-frame (60ms RTT) timeout = %v, want 650ms", got)
+	}
+	if got := computeStreamWriteTimeout(false, true, 0, 100*time.Millisecond); got != 800*time.Millisecond {
+		t.Fatalf("relay P-frame (100ms RTT) timeout = %v, want 800ms", got)
+	}
+	if got := computeStreamWriteTimeout(false, true, 0, 350*time.Millisecond); got != 1400*time.Millisecond {
+		t.Fatalf("relay P-frame high-RTT cap = %v, want 1400ms", got)
+	}
+
+	if got := computeStreamWriteTimeout(true, true, 0, 65*time.Millisecond); got != 2200*time.Millisecond {
+		t.Fatalf("IDR streak=0 timeout = %v, want 2200ms", got)
+	}
+	if got := computeStreamWriteTimeout(true, true, 1, 65*time.Millisecond); got != 4500*time.Millisecond {
+		t.Fatalf("IDR streak=1 timeout = %v, want 4500ms", got)
+	}
+	if got := computeStreamWriteTimeout(true, true, 2, 65*time.Millisecond); got != 7000*time.Millisecond {
+		t.Fatalf("IDR streak=2 timeout = %v, want 7000ms", got)
+	}
+	if got := computeStreamWriteTimeout(true, true, 3, 65*time.Millisecond); got != 10000*time.Millisecond {
+		t.Fatalf("IDR streak=3 timeout = %v, want 10000ms", got)
+	}
+	if got := computeStreamWriteTimeout(true, true, 1, 250*time.Millisecond); got != 5000*time.Millisecond {
+		t.Fatalf("IDR streak=1 high-RTT timeout = %v, want 5000ms", got)
+	}
+}
+
+func TestUpdateStreamLossEWMA(t *testing.T) {
+	// Normal window >= 6 packets keeps standard 55/45 EWMA blend.
+	got := updateStreamLossEWMA(0, 20, 2)
+	if got < 4.4 || got > 4.6 {
+		t.Fatalf("updateStreamLossEWMA(0, 20, 2) = %.3f, want ~4.5", got)
+	}
+
+	// Small congested window (< 6 sent) with real packet loss must raise loss estimate, not decay by 0.85x.
+	lowWindow := updateStreamLossEWMA(2.0, 3, 2)
+	if lowWindow <= 2.0 {
+		t.Fatalf("expected small congested window with losses to increase ewmaLossPct above 2.0, got %.3f", lowWindow)
+	}
+
+	// Pure loss delta during a send stall (dSent == 0, dLost > 0) must still raise loss estimate.
+	stallLoss := updateStreamLossEWMA(0.0, 0, 2)
+	if stallLoss <= 0.0 {
+		t.Fatalf("expected zero-sent/non-zero-lost interval to reflect loss > 0, got %.3f", stallLoss)
+	}
+
+	// Zero-sent/zero-lost interval must only decay mildly so real loss isn't wiped across brief pauses.
+	afterIdle := updateStreamLossEWMA(10.0, 0, 0)
+	if afterIdle < 9.5 || afterIdle >= 10.0 {
+		t.Fatalf("expected mild stall decay in [9.5, 10.0), got %.3f", afterIdle)
+	}
+}
+
+func TestProxyStreamHostBreaksConsecutiveIDRAbortLoopOnConstrainedWAN(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	idHost, err := LoadOrCreateIdentity(filepath.Join(tmpDir, "h.json"), "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCli, err := LoadOrCreateIdentity(filepath.Join(tmpDir, "c.json"), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uHost.Close()
+	defer uCli.Close()
+
+	// Constrained relay-like link (80ms RTT, 1.1 Mbps) where an initial oversized IDR aborts at ~2.2s
+	// and the recovery IDR takes >2.2s (~2.5-3.2s) to clear flow control — backoff must let it complete.
+	sim, simAddr, err := startWanTestSim(40*time.Millisecond, 1.1, 0.0, uHost.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sim.close()
+
+	trHost := &quic.Transport{Conn: uHost}
+	defer trHost.Close()
+	trCli := &quic.Transport{Conn: uCli}
+	defer trCli.Close()
+
+	ts := NewTrustedClientStore("", nil)
+	_ = ts.Pin(idCli.Fingerprint)
+	hostCfg := defaultQUICConfig()
+	ln, err := trHost.Listen(serverMutualTLSConfig(idHost, ts, true), hostCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan *quic.Conn, 1)
+	go func() {
+		c, aErr := ln.Accept(ctx)
+		if aErr == nil {
+			accepted <- c
+		}
+	}()
+
+	cliCfg := defaultQUICConfig()
+	cliCfg.InitialStreamReceiveWindow = 128 << 10
+	cliCfg.MaxStreamReceiveWindow = 128 << 10
+	cliConn, err := trCli.Dial(ctx, simAddr, clientMutualTLSConfig(idCli, idHost.Fingerprint, nil), cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliConn.CloseWithError(0, "done")
+	hostConn := <-accepted
+
+	hostSideApp, hostSideProxy := net.Pipe()
+	cliSideProxy, cliSideApp := net.Pipe()
+	ctrlCli, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ctrlCli.Write([]byte{streamTypeStreamCtrl})
+	ctrlHost, err := hostConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h [1]byte
+	_, _ = ctrlHost.Read(h[:])
+
+	go proxyStreamHostWithOpts(hostConn, ctrlHost, hostSideProxy, true, nil)
+	go proxyStreamClient(ctx, cliConn, ctrlCli, cliSideProxy)
+
+	if err := writeFramedPacket(cliSideApp, streamMsgHello, []byte{0x0A, 0xF0, 0x06, 0xD8, 30, 15, 0x07}); err != nil {
+		t.Fatal(err)
+	}
+
+	var idrReqCount atomic.Int32
+	idrReqCh := make(chan struct{}, 16)
+	go func() {
+		for {
+			mt, _, rErr := readFramedPacket(hostSideApp)
+			if rErr != nil {
+				return
+			}
+			if mt == streamMsgRequestIDR {
+				idrReqCount.Add(1)
+				select {
+				case idrReqCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	rxPostRecovery := make(chan uint32, 32)
+	go func() {
+		for {
+			mt, pl, rErr := readFramedPacket(cliSideApp)
+			if rErr != nil {
+				return
+			}
+			if mt == streamMsgVideoFrame && len(pl) >= 13 {
+				seq := binary.BigEndian.Uint32(pl[9:13])
+				if seq >= 2 {
+					select {
+					case rxPostRecovery <- seq:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	sendFrame := func(seq uint32, isIDR bool, size int) {
+		pl := make([]byte, 13+size)
+		if isIDR {
+			pl[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint64(pl[1:9], uint64(time.Now().UnixNano()))
+		binary.BigEndian.PutUint32(pl[9:13], seq)
+		_ = writeFramedPacket(hostSideApp, streamMsgVideoFrame, pl)
+	}
+
+	// IDR #1 (600 KB) exceeds 2.2s on 1.1 Mbps with 128 KB stream window -> aborts at ~2.2s.
+	sendFrame(1, true, 600*1024)
+
+	select {
+	case <-idrReqCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for first IDR abort to emit streamMsgRequestIDR")
+	}
+
+	// IDR #2 (360 KB) takes ~2.5s-3.1s on 1.1 Mbps with 128 KB flow-control window:
+	// fixed 2.2s timeout would loop forever; backed-off 4.5s timeout lets it succeed.
+	sendFrame(2, true, 360*1024)
+
+	recovered := false
+	for seq := uint32(3); seq <= 30; seq++ {
+		time.Sleep(150 * time.Millisecond)
+		sendFrame(seq, false, 4*1024)
+		select {
+		case <-rxPostRecovery:
+			recovered = true
+		default:
+		}
+		if recovered {
+			break
+		}
+	}
+
+	_ = hostSideApp.Close()
+	_ = cliSideApp.Close()
+
+	if idrReqCount.Load() == 0 {
+		t.Fatalf("expected initial oversized IDR to trigger streamMsgRequestIDR")
+	}
+	if !recovered {
+		t.Fatalf("expected backed-off IDR writeTimeout to complete 360KB recovery IDR on 1.1 Mbps relay link")
+	}
+}
+
+func TestProxyStreamHostRelayFloorAdaptsBelowTwoMbps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	idHost, err := LoadOrCreateIdentity(filepath.Join(tmpDir, "h.json"), "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCli, err := LoadOrCreateIdentity(filepath.Join(tmpDir, "c.json"), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uHost.Close()
+	defer uCli.Close()
+
+	// Narrow 0.85 Mbps relayed bottleneck with 60ms RTT and 3% random packet loss so QUIC NewReno
+	// reduces cwnd and bitrate adaptation must probe below 2000 kbps down toward the 800 kbps floor.
+	sim, simAddr, err := startWanTestSim(30*time.Millisecond, 0.85, 0.03, uHost.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sim.close()
+
+	trHost := &quic.Transport{Conn: uHost}
+	defer trHost.Close()
+	trCli := &quic.Transport{Conn: uCli}
+	defer trCli.Close()
+
+	ts := NewTrustedClientStore("", nil)
+	_ = ts.Pin(idCli.Fingerprint)
+	ln, err := trHost.Listen(serverMutualTLSConfig(idHost, ts, true), defaultQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan *quic.Conn, 1)
+	go func() {
+		c, aErr := ln.Accept(ctx)
+		if aErr == nil {
+			accepted <- c
+		}
+	}()
+
+	cliConn, err := trCli.Dial(ctx, simAddr, clientMutualTLSConfig(idCli, idHost.Fingerprint, nil), defaultQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliConn.CloseWithError(0, "done")
+	hostConn := <-accepted
+
+	hostSideApp, hostSideProxy := net.Pipe()
+	cliSideProxy, cliSideApp := net.Pipe()
+	ctrlCli, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ctrlCli.Write([]byte{streamTypeStreamCtrl})
+	ctrlHost, err := hostConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h [1]byte
+	_, _ = ctrlHost.Read(h[:])
+
+	go proxyStreamHostWithOpts(hostConn, ctrlHost, hostSideProxy, true, nil)
+	go proxyStreamClient(ctx, cliConn, ctrlCli, cliSideProxy)
+
+	if err := writeFramedPacket(cliSideApp, streamMsgHello, []byte{0x07, 0x80, 0x04, 0xB0, 60, 15, 0x07}); err != nil {
+		t.Fatal(err)
+	}
+
+	minCapBps := uint32(999_999_999)
+	capDone := make(chan struct{})
+	var capMu sync.Mutex
+	go func() {
+		defer close(capDone)
+		for {
+			mt, pl, rErr := readFramedPacket(hostSideApp)
+			if rErr != nil {
+				return
+			}
+			if mt == streamMsgSetBitrateCap && len(pl) >= 4 {
+				bps := binary.BigEndian.Uint32(pl[:4])
+				capMu.Lock()
+				if bps < minCapBps {
+					minCapBps = bps
+				}
+				capMu.Unlock()
+			}
+		}
+	}()
+	go func() {
+		for {
+			if _, _, rErr := readFramedPacket(cliSideApp); rErr != nil {
+				return
+			}
+		}
+	}()
+
+	for seq := uint32(1); seq <= 35; seq++ {
+		sz := 16 * 1024
+		if seq == 1 {
+			sz = 48 * 1024
+		}
+		pl := make([]byte, 13+sz)
+		if seq == 1 {
+			pl[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint64(pl[1:9], uint64(time.Now().UnixNano()))
+		binary.BigEndian.PutUint32(pl[9:13], seq)
+		_ = writeFramedPacket(hostSideApp, streamMsgVideoFrame, pl)
+		time.Sleep(85 * time.Millisecond)
+	}
+
+	_ = hostSideApp.Close()
+	_ = cliSideApp.Close()
+	<-capDone
+
+	capMu.Lock()
+	gotMin := minCapBps
+	capMu.Unlock()
+	if gotMin >= 2_000_000 || gotMin < 800_000 {
+		t.Fatalf("expected relay QUIC bitrate adaptation to probe below 2000 kbps (floor 800 kbps), got minCap=%d bps", gotMin)
+	}
+}

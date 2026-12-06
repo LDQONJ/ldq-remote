@@ -18,6 +18,13 @@ namespace ldq {
 
 class DxgiCapturer;
 
+// Returns true when an MFT returned by hardware enumeration is actually a
+// Microsoft software/Store CPU encoder (or unaccelerated non-D3D11 wrapper)
+// that must be skipped during the hardware pass.
+bool should_skip_hardware_pass_mft(const std::string& friendly_name,
+                                   bool d3d11_aware,
+                                   bool has_d3d11_device);
+
 struct EncodedPacket {
   std::vector<uint8_t> data;
   bool is_idr = false;
