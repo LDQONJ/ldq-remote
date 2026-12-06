@@ -679,4 +679,67 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(shrunk.x, 0)
         XCTAssertEqual(shrunk.y, 70)
     }
+
+    func testFixedResolutionAspectResolveAndImmediateWindowSnap() {
+        // Dynamic mode returns nil.
+        XCTAssertNil(resolveLockedWindowAspectSize(
+            configWidth: 0, configHeight: 0,
+            streamWidth: 1920, streamHeight: 1080,
+            hasVideoInfo: true, isAdaptingResolution: false
+        ))
+
+        // While adapting resolution (user just picked 1920x1200 in HUD while stream still emits 1080p),
+        // locked aspect immediately tracks requested config dimensions (1920x1200).
+        let adaptingAspect = resolveLockedWindowAspectSize(
+            configWidth: 1920, configHeight: 1200,
+            streamWidth: 1920, streamHeight: 1080,
+            hasVideoInfo: true, isAdaptingResolution: true
+        )
+        XCTAssertEqual(adaptingAspect?.width, 1920)
+        XCTAssertEqual(adaptingAspect?.height, 1200)
+
+        // Once stream updates (isAdaptingResolution=false), locked aspect follows real stream size.
+        let liveAspect = resolveLockedWindowAspectSize(
+            configWidth: 1920, configHeight: 1200,
+            streamWidth: 1920, streamHeight: 1200,
+            hasVideoInfo: true, isAdaptingResolution: false
+        )
+        XCTAssertEqual(liveAspect?.width, 1920)
+        XCTAssertEqual(liveAspect?.height, 1200)
+
+        // Switching 16:9 (1280x720 content + 28pt titlebar) -> 16:10 snaps immediately without manual drag.
+        let snapped16x10 = snapWindowedFrameToFixedAspect(
+            currentX: 100, currentY: 120, currentW: 1280, currentH: 748,
+            chromeW: 0, chromeH: 28,
+            aspectW: 1920, aspectH: 1200,
+            visibleMinX: 0, visibleMinY: 90, visibleW: 1706, visibleH: 840
+        )
+        XCTAssertNotNil(snapped16x10)
+        if let r = snapped16x10 {
+            let contentRatio = r.width / (r.height - 28.0)
+            XCTAssertEqual(contentRatio, 1.6, accuracy: 0.01)
+            // Calling again once already snapped is a clean no-op (no jitter).
+            let second = snapWindowedFrameToFixedAspect(
+                currentX: r.x, currentY: r.y, currentW: r.width, currentH: r.height,
+                chromeW: 0, chromeH: 28,
+                aspectW: 1920, aspectH: 1200,
+                visibleMinX: 0, visibleMinY: 90, visibleW: 1706, visibleH: 840
+            )
+            XCTAssertNil(second)
+        }
+
+        // Switching landscape 16:9 -> portrait 9:16 fits within visible height with no min-width lockout.
+        let portrait = snapWindowedFrameToFixedAspect(
+            currentX: 200, currentY: 150, currentW: 1280, currentH: 748,
+            chromeW: 0, chromeH: 28,
+            aspectW: 1080, aspectH: 1920,
+            visibleMinX: 0, visibleMinY: 90, visibleW: 1706, visibleH: 840
+        )
+        XCTAssertNotNil(portrait)
+        if let p = portrait {
+            XCTAssertLessThanOrEqual(p.height, 840)
+            XCTAssertGreaterThanOrEqual(p.y, 90)
+            XCTAssertEqual(p.width / (p.height - 28.0), 1080.0 / 1920.0, accuracy: 0.01)
+        }
+    }
 }

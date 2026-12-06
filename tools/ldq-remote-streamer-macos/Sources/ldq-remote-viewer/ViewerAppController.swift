@@ -31,6 +31,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var inPipMode: Bool = false
     private var currentStreamW: Int = 1920
     private var currentStreamH: Int = 1080
+    private var hasVideoInfo: Bool = false
     private var hasReceivedFirstFrame: Bool = false
     private var shuttingDown: Bool = false
 
@@ -55,6 +56,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
         NSApp.setActivationPolicy(.accessory)
         loadAppIconIfPresent()
+        if !config.fullscreen {
+            updateWindowAspectConstraint()
+        }
         mainWindow.makeKeyAndOrderFront(nil)
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
@@ -300,7 +304,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         win.title = resolvedWindowTitle()
         win.titleVisibility = .visible
         win.titlebarAppearsTransparent = false
-        win.minSize = NSSize(width: 640, height: 420)
+        win.minSize = NSSize(width: 320, height: 268)
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .black
         win.delegate = self
@@ -362,6 +366,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.onConnectionStateChanged = { [weak self] connected, text in
             guard let self else { return }
             if !connected {
+                self.hasVideoInfo = false
                 self.hasReceivedFirstFrame = false
                 self.hudController.setModalState(.reconnecting(message: text))
             } else if !self.hasReceivedFirstFrame {
@@ -372,6 +377,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             guard let self else { return }
             self.currentStreamW = info.streamWidth
             self.currentStreamH = info.streamHeight
+            self.hasVideoInfo = true
             self.hudController.setAdaptingResolution(false)
             self.hudController.updateDecodeStats(
                 fps: 0,
@@ -460,6 +466,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             case let .reconnect(host, port):
                 self.config.host = host
                 self.config.port = port
+                self.hasVideoInfo = false
                 self.hasReceivedFirstFrame = false
                 self.hudController.setModalState(.reconnecting(message: "正在重新连接远程画面..."))
                 self.streamClient.reconnect(host: host, port: port)
@@ -479,8 +486,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.hudController.updateTheme(mode: mode, lightTheme: lightTheme)
 
             case let .streamConfig(sc):
+                let oldW = self.config.width
+                let oldH = self.config.height
                 if let w = sc.width { self.config.width = w }
                 if let h = sc.height { self.config.height = h }
+                self.config.dynamicResolution = (self.config.width <= 0 || self.config.height <= 0)
                 if let s = sc.scalePercent { self.config.scalePercent = s }
                 if let fps = sc.streamFps { self.config.streamFps = fps }
                 if let bps = sc.targetBitrateMbps { self.config.targetBitrateMbps = bps }
@@ -491,6 +501,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
                 if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
+                if self.config.width > 0 && self.config.height > 0 && (self.config.width != oldW || self.config.height != oldH) {
+                    self.hudController.setAdaptingResolution(true)
+                }
                 self.streamClient.applyConfig(self.config)
                 self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                 self.updateWindowAspectConstraint()
@@ -540,18 +553,57 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         mainWindow.makeKeyAndOrderFront(nil)
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
+        updateWindowAspectConstraint()
         reportCanvasViewportSize()
         syncInterceptorAndWindowSize()
     }
 
     private func updateWindowAspectConstraint() {
-        if config.width > 0 && config.height > 0 && !isFullscreenMode {
-            mainWindow.contentAspectRatio = NSSize(
-                width: max(1, currentStreamW),
-                height: max(1, currentStreamH)
-            )
-        } else {
+        guard mainWindow != nil else { return }
+        if isFullscreenMode || mainWindow.styleMask.contains(.fullScreen) || inPipMode {
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
+            return
+        }
+        guard let aspect = resolveLockedWindowAspectSize(
+            configWidth: config.width,
+            configHeight: config.height,
+            streamWidth: currentStreamW,
+            streamHeight: currentStreamH,
+            hasVideoInfo: hasVideoInfo,
+            isAdaptingResolution: hudController.isAdaptingResolution
+        ) else {
+            mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
+            return
+        }
+
+        mainWindow.contentAspectRatio = NSSize(width: max(1, aspect.width), height: max(1, aspect.height))
+        guard !mainWindow.isZoomed else { return }
+
+        let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
+        let frame = mainWindow.frame
+        let contentRect = mainWindow.contentLayoutRect
+        let chromeW = max(0.0, Double(frame.width - contentRect.width))
+        let chromeH = max(0.0, Double(frame.height - contentRect.height))
+        if let snapped = snapWindowedFrameToFixedAspect(
+            currentX: Double(frame.origin.x),
+            currentY: Double(frame.origin.y),
+            currentW: Double(frame.width),
+            currentH: Double(frame.height),
+            chromeW: chromeW,
+            chromeH: chromeH,
+            aspectW: aspect.width,
+            aspectH: aspect.height,
+            visibleMinX: Double(visible.minX),
+            visibleMinY: Double(visible.minY),
+            visibleW: Double(visible.width),
+            visibleH: Double(visible.height)
+        ) {
+            mainWindow.setFrame(
+                NSRect(x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height),
+                display: true
+            )
+            hudController.layoutOverlaySubviews()
+            reportCanvasViewportSize()
         }
     }
 

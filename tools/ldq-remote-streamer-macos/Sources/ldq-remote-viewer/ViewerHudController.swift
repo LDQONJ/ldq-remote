@@ -292,7 +292,7 @@ final class ViewerHudController: NSObject {
     private var isFullscreen: Bool = false
     private var interceptActive: Bool = false
     private var interceptTempBypassed: Bool = false
-    private var isAdaptingResolution: Bool = false
+    private(set) var isAdaptingResolution: Bool = false
     private var adaptingTimeoutWork: DispatchWorkItem?
     private var localNetworkLabel: String = "Network"
     private var statusNotice: String = ""

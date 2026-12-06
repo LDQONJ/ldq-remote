@@ -1294,6 +1294,95 @@ public func clampWindowedFrameToVisibleScreen(
     )
 }
 
+/// Resolves the target locked aspect ratio `(width, height)` for fixed-resolution windowed mode,
+/// returning `nil` when dynamic window resolution is active (`configWidth <= 0 || configHeight <= 0`).
+public func resolveLockedWindowAspectSize(
+    configWidth: Int,
+    configHeight: Int,
+    streamWidth: Int,
+    streamHeight: Int,
+    hasVideoInfo: Bool,
+    isAdaptingResolution: Bool
+) -> (width: Int, height: Int)? {
+    guard configWidth > 0 && configHeight > 0 else { return nil }
+    if hasVideoInfo && !isAdaptingResolution && streamWidth > 0 && streamHeight > 0 {
+        return (streamWidth, streamHeight)
+    }
+    return (configWidth, configHeight)
+}
+
+/// Snaps a windowed macOS viewer frame immediately to match the locked content aspect ratio
+/// while preserving approximate content area and keeping the entire window (including titlebar)
+/// inside `visibleFrame`. Returns `nil` if the content aspect already matches within tolerance
+/// and fits inside `visibleFrame`.
+public func snapWindowedFrameToFixedAspect(
+    currentX: Double,
+    currentY: Double,
+    currentW: Double,
+    currentH: Double,
+    chromeW: Double,
+    chromeH: Double,
+    aspectW: Int,
+    aspectH: Int,
+    visibleMinX: Double,
+    visibleMinY: Double,
+    visibleW: Double,
+    visibleH: Double,
+    minContentW: Double = 320.0,
+    minContentH: Double = 240.0
+) -> ViewerWindowRect? {
+    guard aspectW > 0 && aspectH > 0 else { return nil }
+
+    let safeChromeW = max(0.0, chromeW)
+    let safeChromeH = max(0.0, chromeH)
+    let curContentW = max(1.0, currentW - safeChromeW)
+    let curContentH = max(1.0, currentH - safeChromeH)
+
+    let safeVisibleW = max(minContentW + safeChromeW, visibleW)
+    let safeVisibleH = max(minContentH + safeChromeH, visibleH)
+    let maxContentW = max(minContentW, safeVisibleW - safeChromeW)
+    let maxContentH = max(minContentH, safeVisibleH - safeChromeH)
+
+    let ratio = Double(aspectW) / Double(aspectH)
+    let curRatio = curContentW / curContentH
+    let alreadyFits = currentW <= safeVisibleW + 0.5
+        && currentH <= safeVisibleH + 0.5
+        && currentX >= visibleMinX - 0.5
+        && currentX + currentW <= visibleMinX + safeVisibleW + 0.5
+        && currentY >= visibleMinY - 0.5
+        && currentY + currentH <= visibleMinY + safeVisibleH + 0.5
+
+    if alreadyFits && abs(curRatio - ratio) <= ratio * 0.005 {
+        return nil
+    }
+
+    let effMinW = min(maxContentW, max(minContentW, ceil(minContentH * ratio)))
+    let effMaxW = max(effMinW, min(maxContentW, floor(maxContentH * ratio)))
+    let desiredContentW = sqrt(curContentW * curContentH * ratio)
+
+    var nextContentW = min(max(desiredContentW.rounded(), effMinW), effMaxW)
+    var nextContentH = max(1.0, (nextContentW / ratio).rounded())
+    if nextContentH > maxContentH {
+        nextContentH = maxContentH
+        nextContentW = max(1.0, (nextContentH * ratio).rounded())
+    }
+
+    let nextWinW = (nextContentW + safeChromeW).rounded()
+    let nextWinH = (nextContentH + safeChromeH).rounded()
+    if alreadyFits && abs(nextWinW - currentW) < 1.5 && abs(nextWinH - currentH) < 1.5 {
+        return nil
+    }
+
+    let centerX = currentX + currentW * 0.5
+    let centerY = currentY + currentH * 0.5
+    let maxX = max(visibleMinX, visibleMinX + safeVisibleW - nextWinW)
+    let maxY = max(visibleMinY, visibleMinY + safeVisibleH - nextWinH)
+    let nextX = min(max(centerX - nextWinW * 0.5, visibleMinX), maxX).rounded()
+    let nextY = min(max(centerY - nextWinH * 0.5, visibleMinY), maxY).rounded()
+
+    return ViewerWindowRect(x: nextX, y: nextY, width: nextWinW, height: nextWinH)
+}
+
 public enum HudAlertThresholds {
     public static let rttAlertMs: Double = 100.0
     public static let lossAlertPercent: Double = 10.0
