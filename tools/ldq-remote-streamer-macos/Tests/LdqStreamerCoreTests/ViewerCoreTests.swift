@@ -47,6 +47,34 @@ final class ViewerCoreTests: XCTestCase {
         // Fallback when synthetic event only sets aggregate shift mask
         XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x38, modifierFlagsRawValue: ViewerKeymap.shiftMask), true)
         XCTAssertEqual(ViewerKeymap.modifierKeyIsDown(keyCode: 0x38, modifierFlagsRawValue: 0), false)
+
+        // Numpad digits 0..9 and decimal classify to hardware scancodes and require NumLock=ON on Windows hosts
+        let keypadMappings: [(UInt16, String, UInt16)] = [
+            (0x52, "0", 0x52), (0x53, "1", 0x4F), (0x54, "2", 0x50), (0x55, "3", 0x51),
+            (0x56, "4", 0x4B), (0x57, "5", 0x4C), (0x58, "6", 0x4D), (0x59, "7", 0x47),
+            (0x5B, "8", 0x48), (0x5C, "9", 0x49), (0x41, ".", 0x53),
+        ]
+        for (macCode, ch, winCode) in keypadMappings {
+            let routing = ViewerKeymap.classifyKeyDown(
+                keyCode: macCode,
+                characters: ch,
+                hasHotkeyModifier: false,
+                hasShiftModifier: false,
+                hasCapsLockModifier: false,
+                isNonTextControlKey: false,
+                hasMarkedText: false,
+                isPlainAsciiSource: true,
+                keyboardLayoutID: "com.apple.keylayout.ABC",
+                isTaggedSyntheticUnicode: false
+            )
+            XCTAssertEqual(routing, .hardwareScancode(WinScancode(code: winCode, extended: false)))
+            XCTAssertTrue(ViewerKeymap.isNumpadDigitOrDecimalScancode(WinScancode(code: winCode, extended: false)))
+            XCTAssertFalse(ViewerKeymap.isNumpadDigitOrDecimalScancode(WinScancode(code: winCode, extended: true)))
+        }
+        for nonToggleCode: UInt16 in [0x45, 0x37, 0x4A, 0x4E, 0x59, 0x1C, 0x35] {
+            XCTAssertFalse(ViewerKeymap.isNumpadDigitOrDecimalScancode(WinScancode(code: nonToggleCode, extended: false)))
+            XCTAssertFalse(ViewerKeymap.isNumpadDigitOrDecimalScancode(WinScancode(code: nonToggleCode, extended: true)))
+        }
     }
 
     func testViewerBinaryCodecsRoundTrip() {
@@ -155,12 +183,23 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(audioFrame?.discontinuity, true)
         XCTAssertEqual(audioFrame?.data, Data([0x01, 0x02, 0x03]))
 
-        // Scroll & Button encoding
+        // Scroll & Button & KeyEvent encoding
         let btn = ViewerWireCodec.encodeMouseButton(button: 2, isDown: true, x: 100, y: 200)
         XCTAssertEqual(btn, Data([2, 1, 0, 100, 0, 200]))
         let scroll = ViewerWireCodec.encodeMouseScroll(dx: -120, dy: 120)
         XCTAssertEqual(readSigned16BE(scroll, offset: 0), -120)
         XCTAssertEqual(readSigned16BE(scroll, offset: 2), 120)
+
+        XCTAssertEqual(ViewerWireCodec.encodeKeyEvent(scancode: 0x50, isDown: true, extended: false), Data([0x00, 0x50, 0x01]))
+        XCTAssertEqual(ViewerWireCodec.encodeKeyEvent(scancode: 0x50, isDown: true, extended: true), Data([0x00, 0x50, 0x03]))
+        XCTAssertEqual(
+            ViewerWireCodec.encodeKeyEvent(scancode: 0x50, isDown: true, extended: false, hasNumLock: true, numLockOn: true),
+            Data([0x00, 0x50, 0x0D])
+        )
+        XCTAssertEqual(
+            ViewerWireCodec.encodeKeyEvent(scancode: 0x50, isDown: true, extended: false, hasNumLock: true, numLockOn: false),
+            Data([0x00, 0x50, 0x05])
+        )
     }
 
     func testControlBridgeJSONInitAndInboundMessages() throws {

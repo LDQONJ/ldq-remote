@@ -41,13 +41,19 @@ struct TouchContactEvent {
   uint16_t y = 0;
 };
 
-void inject_key_scancode(uint16_t scancode, bool is_down, bool extended);
+void inject_key_scancode(
+    uint16_t scancode,
+    bool is_down,
+    bool extended,
+    bool has_numlock = false,
+    bool desired_numlock_on = false);
 void inject_text_utf8(std::string_view text_utf8);
 int run_text_input_self_test();
 int run_caret_probe_self_test();
 int run_touch_mapping_self_test();
 INPUT build_absolute_mouse_move_input(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 int run_mouse_move_coalesce_self_test();
+int run_numlock_sync_self_test();
 void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 void inject_mouse_button(const DesktopRect& rect, uint8_t button, bool is_down, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 void inject_mouse_scroll(int16_t dx, int16_t dy);

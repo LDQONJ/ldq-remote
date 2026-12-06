@@ -860,10 +860,28 @@ public enum ViewerWireCodec {
         return by.isEmpty ? "当前远控已被远程断开" : "当前远控已被 \(by) 远程断开"
     }
 
-    public static func encodeKeyEvent(scancode: UInt16, isDown: Bool, extended: Bool) -> Data {
+    public static let keyFlagDown: UInt8 = 0x01
+    public static let keyFlagExtended: UInt8 = 0x02
+    public static let keyFlagHasNumLock: UInt8 = 0x04
+    public static let keyFlagNumLockOn: UInt8 = 0x08
+
+    public static func encodeKeyEvent(
+        scancode: UInt16,
+        isDown: Bool,
+        extended: Bool,
+        hasNumLock: Bool = false,
+        numLockOn: Bool = false
+    ) -> Data {
         var out = Data(capacity: 3)
         writeUInt16BE(scancode, into: &out)
-        out.append(UInt8((isDown ? 0x01 : 0x00) | (extended ? 0x02 : 0x00)))
+        var flags: UInt8 = 0
+        if isDown { flags |= keyFlagDown }
+        if extended { flags |= keyFlagExtended }
+        if hasNumLock {
+            flags |= keyFlagHasNumLock
+            if numLockOn { flags |= keyFlagNumLockOn }
+        }
+        out.append(flags)
         return out
     }
 

@@ -407,7 +407,11 @@ void DirectStreamHost::enqueueKeyEvent(uint16_t scan, bool isDown, bool extended
       heldKeys_.erase(std::remove(heldKeys_.begin(), heldKeys_.end(), keyTag), heldKeys_.end());
     }
   }
-  enqueuePacket(stream::MSG_KEY_EVENT, stream::encodeKeyEvent(scan, isDown, extended));
+  const bool hasNumLock = isDown && stream::isNumpadDigitOrDecimalScancode(scan, extended);
+  const bool numLockOn = hasNumLock && ((::GetKeyState(VK_NUMLOCK) & 0x0001) != 0);
+  enqueuePacket(
+      stream::MSG_KEY_EVENT,
+      stream::encodeKeyEvent(scan, isDown, extended, hasNumLock, numLockOn));
 }
 
 void DirectStreamHost::enqueueTextInput(const std::string& utf8) {

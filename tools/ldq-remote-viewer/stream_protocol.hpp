@@ -534,10 +534,45 @@ inline bool parseTunnelMetrics(const uint8_t* p, size_t len, TunnelMetrics& out)
   return true;
 }
 
-inline std::vector<uint8_t> encodeKeyEvent(uint16_t scancode, bool isDown, bool extended) {
+constexpr uint8_t KEY_FLAG_DOWN = 0x01;
+constexpr uint8_t KEY_FLAG_EXTENDED = 0x02;
+constexpr uint8_t KEY_FLAG_HAS_NUMLOCK = 0x04;
+constexpr uint8_t KEY_FLAG_NUMLOCK_ON = 0x08;
+
+inline bool isNumpadDigitOrDecimalScancode(uint16_t scancode, bool extended) {
+  if (extended) return false;
+  switch (scancode) {
+    case 0x47:  // Keypad 7 / Home
+    case 0x48:  // Keypad 8 / Up
+    case 0x49:  // Keypad 9 / PgUp
+    case 0x4B:  // Keypad 4 / Left
+    case 0x4C:  // Keypad 5 / Clear
+    case 0x4D:  // Keypad 6 / Right
+    case 0x4F:  // Keypad 1 / End
+    case 0x50:  // Keypad 2 / Down
+    case 0x51:  // Keypad 3 / PgDn
+    case 0x52:  // Keypad 0 / Insert
+    case 0x53:  // Keypad . / Delete
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline std::vector<uint8_t> encodeKeyEvent(
+    uint16_t scancode,
+    bool isDown,
+    bool extended,
+    bool hasNumLock = false,
+    bool numLockOn = false) {
   std::vector<uint8_t> out(3);
   writeU16BE(out.data(), scancode);
-  out[2] = static_cast<uint8_t>((isDown ? 0x01 : 0x00) | (extended ? 0x02 : 0x00));
+  uint8_t flags = static_cast<uint8_t>((isDown ? KEY_FLAG_DOWN : 0x00) | (extended ? KEY_FLAG_EXTENDED : 0x00));
+  if (hasNumLock) {
+    flags |= KEY_FLAG_HAS_NUMLOCK;
+    if (numLockOn) flags |= KEY_FLAG_NUMLOCK_ON;
+  }
+  out[2] = flags;
   return out;
 }
 

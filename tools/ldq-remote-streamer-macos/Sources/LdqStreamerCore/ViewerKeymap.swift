@@ -216,6 +216,16 @@ public enum ViewerKeymap {
         return .macInputMethod
     }
 
+    public static func isNumpadDigitOrDecimalScancode(_ scancode: WinScancode) -> Bool {
+        guard !scancode.extended else { return false }
+        switch scancode.code {
+        case 0x47...0x49, 0x4B...0x4D, 0x4F...0x53:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func isNumpadKeyCode(_ keyCode: UInt16) -> Bool {
         switch keyCode {
         case 0x41, 0x43, 0x45, 0x47, 0x4B, 0x4C, 0x4E, 0x51, 0x52...0x59, 0x5B, 0x5C:

@@ -558,17 +558,83 @@ bool extract_bounding_rect_from_uia_range(IUIAutomationTextRange* range, RECT& o
   return false;
 }
 
+std::mutex g_numlock_mu;
+NumLockSyncTracker g_numlock_tracker;
+
+int64_t monotonic_ms_now() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool query_host_numlock_on() {
+  MSG msg{};
+  ::PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+
+  HWND fg = ::GetForegroundWindow();
+  if (!fg) {
+    fg = ::GetShellWindow();
+  }
+  const DWORD cur_tid = ::GetCurrentThreadId();
+  const DWORD fg_tid = (fg && !::IsHungAppWindow(fg)) ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
+  bool attached = false;
+  if (fg_tid != 0 && fg_tid != cur_tid) {
+    attached = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
+  }
+  const SHORT ks = ::GetKeyState(VK_NUMLOCK);
+  if (attached) {
+    ::AttachThreadInput(cur_tid, fg_tid, FALSE);
+  }
+  return (ks & 0x0001) != 0;
+}
+
 }  // namespace
 
-void inject_key_scancode(uint16_t scancode, bool is_down, bool extended) {
+void inject_key_scancode(
+    uint16_t scancode,
+    bool is_down,
+    bool extended,
+    bool has_numlock,
+    bool desired_numlock_on) {
   ensure_input_desktop();
-  INPUT in{};
-  in.type = INPUT_KEYBOARD;
-  in.ki.wScan = scancode;
-  in.ki.dwFlags = KEYEVENTF_SCANCODE;
-  if (extended) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-  if (!is_down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
-  send_tagged_input(1, &in);
+
+  bool need_numlock_toggle = false;
+  if (has_numlock || (scancode == 0x45 && is_down)) {
+    const bool raw_os_on = query_host_numlock_on();
+    const int64_t now_ms = monotonic_ms_now();
+    std::lock_guard<std::mutex> lk(g_numlock_mu);
+    need_numlock_toggle = g_numlock_tracker.should_toggle_before_key(
+        scancode, extended, is_down, has_numlock, desired_numlock_on, raw_os_on, now_ms);
+  }
+
+  INPUT key_in{};
+  key_in.type = INPUT_KEYBOARD;
+  key_in.ki.wScan = scancode;
+  key_in.ki.dwFlags = KEYEVENTF_SCANCODE;
+  if (extended) key_in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+  if (!is_down) key_in.ki.dwFlags |= KEYEVENTF_KEYUP;
+
+  if (need_numlock_toggle) {
+    // Inject VK_NUMLOCK down+up atomically ahead of the keypad scancode so Win32
+    // translates non-extended 0x47..0x53 according to the remote viewer's NumLock intent.
+    INPUT batch[3]{};
+    batch[0].type = INPUT_KEYBOARD;
+    batch[0].ki.wVk = VK_NUMLOCK;
+    batch[0].ki.wScan = 0x45;
+    batch[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+
+    batch[1] = batch[0];
+    batch[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+
+    batch[2] = key_in;
+    if (send_tagged_input(3, batch) != 3) {
+      std::lock_guard<std::mutex> lk(g_numlock_mu);
+      g_numlock_tracker.cancel_pending();
+    }
+    return;
+  }
+
+  send_tagged_input(1, &key_in);
 }
 
 INPUT build_absolute_mouse_move_input(
@@ -1996,6 +2062,73 @@ int run_mouse_move_coalesce_self_test() {
   }
 
   std::printf("[mouse-move-test] PASS absolute mouse move allows win32k coalescing and maps coordinates cleanly\n");
+  return 0;
+}
+
+int run_numlock_sync_self_test() {
+  // 1. Numpad digit & decimal predicate matches only non-extended 0x47..0x53 numeric/decimal keys.
+  const uint16_t numpad_codes[] = {0x47, 0x48, 0x49, 0x4B, 0x4C, 0x4D, 0x4F, 0x50, 0x51, 0x52, 0x53};
+  for (uint16_t sc : numpad_codes) {
+    if (!is_numpad_digit_or_decimal_scancode(sc, false) || is_numpad_digit_or_decimal_scancode(sc, true)) {
+      std::fprintf(stderr, "[numlock-test] FAILED predicate for scancode 0x%02X\n", sc);
+      return 1;
+    }
+  }
+  // Dedicated non-numpad / non-toggle keypad keys must never match.
+  const uint16_t non_numlock_codes[] = {0x1C, 0x35, 0x37, 0x45, 0x4A, 0x4E, 0x59, 0x1E};
+  for (uint16_t sc : non_numlock_codes) {
+    if (is_numpad_digit_or_decimal_scancode(sc, false) || is_numpad_digit_or_decimal_scancode(sc, true)) {
+      std::fprintf(stderr, "[numlock-test] FAILED unexpected match for scancode 0x%02X\n", sc);
+      return 1;
+    }
+  }
+
+  // 2. State machine toggles once when mismatch exists, coalesces within grace window, and clears on OS catch-up.
+  NumLockSyncTracker tracker;
+  if (!tracker.should_toggle_before_key(0x50, false, true, true, true, false, 1000)) {
+    std::fprintf(stderr, "[numlock-test] FAILED expected toggle when host NumLock is OFF and remote wants ON\n");
+    return 1;
+  }
+  if (tracker.should_toggle_before_key(0x4F, false, true, true, true, false, 1015)) {
+    std::fprintf(stderr, "[numlock-test] FAILED rapid repeat toggled twice before OS caught up\n");
+    return 1;
+  }
+  // Key-up never triggers toggle.
+  if (tracker.should_toggle_before_key(0x50, false, false, true, true, false, 1020)) {
+    std::fprintf(stderr, "[numlock-test] FAILED key-up must not toggle NumLock\n");
+    return 1;
+  }
+  // Once OS reflects ON, subsequent physical host flip back to OFF triggers fresh sync immediately.
+  if (tracker.should_toggle_before_key(0x48, false, true, true, true, true, 1030)) {
+    std::fprintf(stderr, "[numlock-test] FAILED toggled even though host already reached ON\n");
+    return 1;
+  }
+  if (!tracker.should_toggle_before_key(0x48, false, true, true, true, false, 1040)) {
+    std::fprintf(stderr, "[numlock-test] FAILED expected re-sync after host returned to OFF\n");
+    return 1;
+  }
+  // After grace period expires without OS update, retry cleanly.
+  if (!tracker.should_toggle_before_key(0x48, false, true, true, true, false, 1200)) {
+    std::fprintf(stderr, "[numlock-test] FAILED expected retry after pending grace expiry\n");
+    return 1;
+  }
+  // Legacy clients without has_numlock bit never trigger toggle.
+  if (tracker.should_toggle_before_key(0x50, false, true, false, true, false, 2000)) {
+    std::fprintf(stderr, "[numlock-test] FAILED legacy client without has_numlock must not toggle\n");
+    return 1;
+  }
+  // Dedicated extended arrow key (Up = 0x48, extended = true) must never trigger toggle.
+  if (tracker.should_toggle_before_key(0x48, true, true, true, true, false, 2010)) {
+    std::fprintf(stderr, "[numlock-test] FAILED extended nav key must not toggle NumLock\n");
+    return 1;
+  }
+  // Windows Viewer turning NumLock OFF forces host NumLock OFF too.
+  if (!tracker.should_toggle_before_key(0x50, false, true, true, false, true, 2020)) {
+    std::fprintf(stderr, "[numlock-test] FAILED expected toggle OFF when remote has NumLock OFF\n");
+    return 1;
+  }
+
+  std::printf("[numlock-test] PASS numpad digit/decimal NumLock sync predicate and anti-double-toggle tracker\n");
   return 0;
 }
 

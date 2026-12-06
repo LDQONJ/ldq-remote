@@ -895,7 +895,12 @@ void recv_loop(SessionShared& s) {
         if (body.size() >= 3) {
           uint16_t sc = read_u16be(body.data());
           uint8_t kf = body[2];
-          inject_key_scancode(sc, (kf & 0x01) != 0, (kf & 0x02) != 0);
+          inject_key_scancode(
+              sc,
+              (kf & KEY_FLAG_DOWN) != 0,
+              (kf & KEY_FLAG_EXTENDED) != 0,
+              (kf & KEY_FLAG_HAS_NUMLOCK) != 0,
+              (kf & KEY_FLAG_NUMLOCK_ON) != 0);
           s.notify_caret_probe();
         }
         break;
@@ -2108,6 +2113,7 @@ int main(int argc, char** argv) {
   bool extend_test = false;
   bool input_block_test = false;
   bool mouse_move_test = false;
+  bool numlock_sync_test = false;
   bool native_size = false;
   bool vdd_test = false;
   bool restore_displays = false;
@@ -2146,6 +2152,8 @@ int main(int argc, char** argv) {
       input_block_test = true;
     } else if (arg == "--mouse-move-test") {
       mouse_move_test = true;
+    } else if (arg == "--numlock-sync-test") {
+      numlock_sync_test = true;
     } else if (arg == "--native-size") {
       native_size = true;
     } else if (arg == "--vdd-test") {
@@ -2298,6 +2306,11 @@ int main(int argc, char** argv) {
   }
   if (mouse_move_test) {
     rc = ldq::run_mouse_move_coalesce_self_test();
+    ::CoUninitialize();
+    return rc;
+  }
+  if (numlock_sync_test) {
+    rc = ldq::run_numlock_sync_self_test();
     ::CoUninitialize();
     return rc;
   }

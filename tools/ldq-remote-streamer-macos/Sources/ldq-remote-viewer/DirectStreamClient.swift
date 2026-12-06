@@ -461,12 +461,17 @@ final class DirectStreamClient {
                 payload: ViewerWireCodec.encodeMouseMove(x: pendingMove.x, y: pendingMove.y)
             )
         }
+        // macOS keypads always emit digits/decimal (there is no macOS NumLock toggle state),
+        // so ask Windows hosts to align VK_NUMLOCK=ON for non-extended keypad 0..9 and '.'.
+        let syncNumLock = isDown && ViewerKeymap.isNumpadDigitOrDecimalScancode(scancode)
         enqueuePacket(
             type: MsgType.keyEvent.rawValue,
             payload: ViewerWireCodec.encodeKeyEvent(
                 scancode: scancode.code,
                 isDown: isDown,
-                extended: scancode.extended
+                extended: scancode.extended,
+                hasNumLock: syncNumLock,
+                numLockOn: syncNumLock
             )
         )
     }

@@ -301,6 +301,20 @@ void testViewerJsonAndLoopbackFraming() {
   ::closesocket(client);
   ::closesocket(ls);
   ::WSACleanup();
+
+  // Key event NumLock flags & scancode classification
+  assert((encodeKeyEvent(0x50, true, false) == std::vector<uint8_t>{0x00, 0x50, 0x01}));
+  assert((encodeKeyEvent(0x50, true, false, true, true) == std::vector<uint8_t>{0x00, 0x50, 0x0D}));
+  assert((encodeKeyEvent(0x50, true, false, true, false) == std::vector<uint8_t>{0x00, 0x50, 0x05}));
+  assert((encodeKeyEvent(0x50, false, false, false, true) == std::vector<uint8_t>{0x00, 0x50, 0x00}));
+  for (uint16_t sc : {0x47, 0x48, 0x49, 0x4B, 0x4C, 0x4D, 0x4F, 0x50, 0x51, 0x52, 0x53}) {
+    assert(isNumpadDigitOrDecimalScancode(sc, false));
+    assert(!isNumpadDigitOrDecimalScancode(sc, true));
+  }
+  for (uint16_t sc : {0x45, 0x37, 0x4A, 0x4E, 0x59, 0x1C, 0x35}) {
+    assert(!isNumpadDigitOrDecimalScancode(sc, false));
+    assert(!isNumpadDigitOrDecimalScancode(sc, true));
+  }
 }
 
 void testHudFormatAndGeometry() {

@@ -39,6 +39,83 @@ enum MsgType : uint8_t {
 constexpr size_t kMaxTextInputUtf8Bytes = 64 * 1024;
 constexpr uint8_t CARET_FLAG_VALID = 0x01;
 
+constexpr uint8_t KEY_FLAG_DOWN = 0x01;
+constexpr uint8_t KEY_FLAG_EXTENDED = 0x02;
+constexpr uint8_t KEY_FLAG_HAS_NUMLOCK = 0x04;
+constexpr uint8_t KEY_FLAG_NUMLOCK_ON = 0x08;
+
+inline bool is_numpad_digit_or_decimal_scancode(uint16_t scancode, bool extended) {
+  if (extended) return false;
+  switch (scancode) {
+    case 0x47: // Keypad 7 / Home
+    case 0x48: // Keypad 8 / Up
+    case 0x49: // Keypad 9 / PgUp
+    case 0x4B: // Keypad 4 / Left
+    case 0x4C: // Keypad 5 / Clear
+    case 0x4D: // Keypad 6 / Right
+    case 0x4F: // Keypad 1 / End
+    case 0x50: // Keypad 2 / Down
+    case 0x51: // Keypad 3 / PgDn
+    case 0x52: // Keypad 0 / Insert
+    case 0x53: // Keypad . / Delete
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Tracks recent synthetic NumLock toggles so rapid consecutive keypad presses
+ * do not double-toggle before the OS input queue reflects the state change.
+ */
+struct NumLockSyncTracker {
+  bool pending_sync = false;
+  bool pending_target_on = false;
+  int64_t pending_since_ms = 0;
+  static constexpr int64_t kPendingGraceMs = 120;
+
+  bool effective_host_numlock(bool raw_os_on, int64_t now_ms) {
+    if (!pending_sync) {
+      return raw_os_on;
+    }
+    if (raw_os_on == pending_target_on || (now_ms - pending_since_ms) >= kPendingGraceMs) {
+      pending_sync = false;
+      return raw_os_on;
+    }
+    return pending_target_on;
+  }
+
+  bool should_toggle_before_key(
+      uint16_t scancode,
+      bool extended,
+      bool is_down,
+      bool has_numlock,
+      bool desired_numlock_on,
+      bool raw_os_on,
+      int64_t now_ms) {
+    if (scancode == 0x45 && is_down) {
+      // Explicit NumLock or Pause press invalidates synthetic pending assumptions.
+      pending_sync = false;
+      return false;
+    }
+    if (!has_numlock || !is_down || !is_numpad_digit_or_decimal_scancode(scancode, extended)) {
+      return false;
+    }
+    const bool host_on = effective_host_numlock(raw_os_on, now_ms);
+    if (host_on == desired_numlock_on) {
+      return false;
+    }
+    pending_sync = true;
+    pending_target_on = desired_numlock_on;
+    pending_since_ms = now_ms;
+    return true;
+  }
+
+  void cancel_pending() {
+    pending_sync = false;
+  }
+};
+
 constexpr uint8_t VIDEO_FLAG_IDR = 0x01;
 constexpr uint8_t VIDEO_FLAG_HEVC = 0x02;
 
