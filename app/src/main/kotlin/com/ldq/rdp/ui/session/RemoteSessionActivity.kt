@@ -1803,9 +1803,6 @@ private fun RemoteSessionScreen(
       }
     )
   }
-  var pendingTunnelRoom by remember(profile.tunnelRoom) {
-    mutableStateOf(profile.tunnelRoom)
-  }
   var pendingHost by remember(profile.host, profile.tunnelServer, profile.tunnelPort, profile.transportMode) {
     mutableStateOf(
       if (
@@ -2505,7 +2502,6 @@ private fun RemoteSessionScreen(
       )
     } else {
       val cleanServer = pendingTunnelServer.trim()
-      val cleanRoom = pendingTunnelRoom.trim().ifBlank { "win-pc" }
       val effectivePendingTransport =
         if (pendingProtocol == SessionProtocol.DIRECT_STREAM && pendingTransportMode == TransportMode.DIRECT_TCP) {
           TransportMode.P2P_FIRST
@@ -2529,7 +2525,7 @@ private fun RemoteSessionScreen(
       val transportChanged =
         effectivePendingTransport != profile.transportMode ||
           (effectivePendingTransport != TransportMode.DIRECT_TCP &&
-            (cleanServer != profile.tunnelServer || cleanRoom != profile.tunnelRoom)) ||
+            cleanServer != profile.tunnelServer) ||
           (effectivePendingTransport == TransportMode.DIRECT_TCP &&
             (cleanHost != profile.host || parsedPendingPort != profile.port))
       val scaleChanged = pendingScalePercent != profile.resolvedUnifiedScale()
@@ -3464,13 +3460,6 @@ private fun RemoteSessionScreen(
                                     },
                                   )
                                 }
-                                MinimalCompactTextField(
-                                  value = pendingTunnelRoom,
-                                  onValueChange = { pendingTunnelRoom = it },
-                                  label = "房间",
-                                  fontFamily = FontFamily.Monospace,
-                                  modifier = Modifier.fillMaxWidth(),
-                                )
                               }
                             } else {
                               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3782,7 +3771,6 @@ private fun RemoteSessionScreen(
                     } else {
                       baseServer
                     }
-                    pendingTunnelRoom = profile.tunnelRoom
                     pendingHost = if (
                       profile.transportMode != TransportMode.DIRECT_TCP &&
                       ConnectionProfile.isDirectTargetMirroringTunnelServer(
@@ -3845,7 +3833,6 @@ private fun RemoteSessionScreen(
                       autoSwitchRelay = pendingAutoSwitchRelay,
                       aggressivePunch = pendingAggressivePunch,
                       tunnelServer = cleanServer,
-                      tunnelRoom = cleanRoom,
                       useVirtualDisplay = pendingVirtualDisplay,
                       privacyScreen = pendingPrivacyScreen,
                       redirectAudio = pendingRedirectAudio,

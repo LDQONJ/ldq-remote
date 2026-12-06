@@ -413,7 +413,6 @@ class HudOverlay {
   std::string draftProtocol_ = "DIRECT_STREAM";
   std::string draftTransportMode_ = "P2P_FIRST";
   std::vector<std::string> draftRelayPoolIds_;
-  std::string draftTunnelRoom_ = "win-pc";
   std::string draftHost_;
   int draftPort_ = 3389;
   std::string draftUsername_;

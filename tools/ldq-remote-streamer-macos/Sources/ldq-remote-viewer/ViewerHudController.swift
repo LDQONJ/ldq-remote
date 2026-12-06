@@ -307,7 +307,6 @@ final class ViewerHudController: NSObject {
     private var networkDraftDirty: Bool = false
     private var draftTransportMode: String = "P2P_FIRST"
     private var draftRelayPoolIds: [String] = []
-    private var draftTunnelRoom: String = "win-pc"
 
     // Persistent top-level floating elements
     private var netHudView: TransparentNetHudCanvasView!
@@ -2315,8 +2314,6 @@ final class ViewerHudController: NSObject {
         let curMode = config.transportMode.trimmingCharacters(in: .whitespacesAndNewlines)
         draftTransportMode = (curMode.isEmpty || curMode == "DIRECT_TCP") ? "P2P_FIRST" : curMode
         draftRelayPoolIds = config.relayPoolIds
-        let curRoom = config.tunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
-        draftTunnelRoom = curRoom.isEmpty ? "win-pc" : curRoom
     }
 
     private func hasPendingNetworkChanges() -> Bool {
@@ -2325,11 +2322,6 @@ final class ViewerHudController: NSObject {
         let normCurMode = (curMode.isEmpty || curMode == "DIRECT_TCP") ? "P2P_FIRST" : curMode
         if draftTransportMode != normCurMode { return true }
         if draftRelayPoolIds != config.relayPoolIds { return true }
-        let curRoom = config.tunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normCurRoom = curRoom.isEmpty ? "win-pc" : curRoom
-        let normDraft = draftTunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effDraftRoom = normDraft.isEmpty ? "win-pc" : normDraft
-        if effDraftRoom != normCurRoom { return true }
         return false
     }
 
@@ -2545,31 +2537,7 @@ final class ViewerHudController: NSObject {
             }
         }
 
-        // 5. Inline "房间" input field (updates draft without destroying focus!)
-        let roomTitle = HudUiFactory.makeLabel("房间", size: 11.5, weight: .medium, color: palette.textMuted)
-        stack.addArrangedSubview(roomTitle)
-        roomTitle.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        let roomField = HudMonochromeTextField(
-            text: draftTunnelRoom,
-            placeholder: "默认房间（如 win-pc）",
-            palette: palette,
-            monospaced: true,
-            height: 34
-        )
-        roomField.onTextChanged = { [weak self] val in
-            guard let self else { return }
-            self.draftTunnelRoom = val
-            self.networkDraftDirty = true
-            self.updateNetworkPendingBarUI()
-        }
-        roomField.onCancel = { [weak roomField] in
-            roomField?.window?.makeFirstResponder(nil)
-        }
-        stack.addArrangedSubview(roomField)
-        roomField.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        // 6. Pending footer bar ("还原" + "应用并重连" + blocker warning)
+        // 5. Pending footer bar ("还原" + "应用并重连" + blocker warning)
         let pendingBar = NSStackView()
         pendingBar.orientation = .vertical
         pendingBar.alignment = .leading
@@ -2604,15 +2572,13 @@ final class ViewerHudController: NSObject {
                 self.showToast(blk)
                 return
             }
-            let room = self.draftTunnelRoom.trimmingCharacters(in: .whitespacesAndNewlines)
             let upd = ViewerNetworkConfigUpdate(
                 reconnectNow: true,
                 sessionProtocol: self.config.sessionProtocol.isEmpty ? "DIRECT_STREAM" : self.config.sessionProtocol,
                 transportMode: self.draftTransportMode,
                 autoSwitchRelay: self.config.autoSwitchRelay,
                 aggressivePunch: self.config.aggressivePunch,
-                relayPoolIds: self.draftRelayPoolIds,
-                tunnelRoom: room.isEmpty ? "win-pc" : room
+                relayPoolIds: self.draftRelayPoolIds
             )
             self.networkDraftDirty = false
             self.delegate?.hudDidRequestApplyNetworkConfig(upd)

@@ -2593,25 +2593,6 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             panelTexts_.push_back({{inLeft, innerY, inRight, innerY + hh}, hint, 2, colorRole, false, false, true, true});
             innerY += hh + scalePx(8, dpi);
           }
-
-          // Room row box
-          int boxTop = innerY;
-          int btnW = scalePx(68, dpi);
-          int btnH = scalePx(28, dpi);
-          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(20, dpi)},
-                                 L"房间", 2, 2, false});
-          panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(21, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(40, dpi)},
-                                 utf8ToWide(draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_), 4, 0, false});
-          HitItem roomBtn{};
-          roomBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
-          roomBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
-          roomBtn.style = HitItem::Style::ACTION_CHIP;
-          roomBtn.arg1 = 0;
-          roomBtn.label = L"修改房间";
-          panelHits_.push_back(roomBtn);
-          int boxBottom = boxTop + scalePx(46, dpi);
-          panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
-          innerY = boxBottom + scalePx(6, dpi);
         } else {
           // DIRECT_TCP target host + port box
           int boxTop = innerY;
@@ -4336,8 +4317,6 @@ void HudOverlay::handlePanelClick(POINT pt) {
       if (draftTransportMode_ != "DIRECT_TCP") {
         upd.hasRelayPoolIds = true;
         upd.relayPoolIds = draftRelayPoolIds_;
-        upd.hasTunnelRoom = true;
-        upd.tunnelRoom = draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_;
       } else {
         upd.hasHost = true;
         upd.host = draftHost_;
@@ -5600,7 +5579,6 @@ void HudOverlay::syncNetworkDraftFromConfig(bool force) {
   draftProtocol_ = cfg_.sessionProtocol.empty() ? "RDP" : cfg_.sessionProtocol;
   draftTransportMode_ = cfg_.transportMode.empty() ? "P2P_FIRST" : cfg_.transportMode;
   draftRelayPoolIds_ = cfg_.relayPoolIds;
-  draftTunnelRoom_ = cfg_.tunnelRoom.empty() ? "win-pc" : cfg_.tunnelRoom;
   draftHost_ = (cfg_.transportMode == "DIRECT_TCP") ? cfg_.host : "";
   draftPort_ = (cfg_.port > 0) ? cfg_.port : 3389;
   draftUsername_ = cfg_.username;
@@ -5615,12 +5593,9 @@ bool HudOverlay::hasPendingNetworkChanges() const {
   if (!networkDraftDirty_) return false;
   std::string curProto = cfg_.sessionProtocol.empty() ? "RDP" : cfg_.sessionProtocol;
   std::string curTransport = cfg_.transportMode.empty() ? "P2P_FIRST" : cfg_.transportMode;
-  std::string curRoom = cfg_.tunnelRoom.empty() ? "win-pc" : cfg_.tunnelRoom;
   if (draftProtocol_ != curProto || draftTransportMode_ != curTransport) return true;
   if (draftTransportMode_ != "DIRECT_TCP") {
     if (draftRelayPoolIds_ != cfg_.relayPoolIds) return true;
-    std::string normRoom = draftTunnelRoom_.empty() ? "win-pc" : draftTunnelRoom_;
-    if (normRoom != curRoom) return true;
   } else {
     if (draftHost_ != cfg_.host || draftPort_ != (cfg_.port > 0 ? cfg_.port : 3389)) return true;
   }
@@ -5646,7 +5621,7 @@ std::wstring HudOverlay::currentNetworkBlockerMessage() const {
 namespace {
 
 struct NetParamsDlgState {
-  int kind = 0;  // 0=room, 1=creds, 2=direct host+port
+  int kind = 1;  // 1=creds, 2=direct host+port
   bool lightTheme = false;
   int dpi = 96;
   bool done = false;
@@ -5716,18 +5691,13 @@ void layoutNetParamsDialog(HWND dlg, NetParamsDlgState* st, bool repositionEdits
   inY += lblH + sc(5);
   st->rcBox1 = {inX, inY, inX + inW, inY + boxH};
   inY += boxH;
-  st->rcLbl2 = {};
-  st->rcBox2 = {};
+  inY += sc(10);
+  st->rcLbl2 = {inX, inY, inX + inW, inY + lblH};
+  inY += lblH + sc(5);
+  st->rcBox2 = {inX, inY, inX + inW, inY + boxH};
+  inY += boxH;
   st->rcLbl3 = {};
   st->rcBox3 = {};
-
-  if (st->kind == 1 || st->kind == 2) {
-    inY += sc(10);
-    st->rcLbl2 = {inX, inY, inX + inW, inY + lblH};
-    inY += lblH + sc(5);
-    st->rcBox2 = {inX, inY, inX + inW, inY + boxH};
-    inY += boxH;
-  }
   if (st->kind == 1) {
     inY += sc(10);
     st->rcLbl3 = {inX, inY, inX + inW, inY + lblH};
@@ -5808,7 +5778,7 @@ void renderNetParamsDialog(HWND hwnd, NetParamsDlgState* st) {
   auto fBtnBold = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   auto fBtnReg = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-  const wchar_t* title = (st->kind == 1) ? L"编辑 Windows RDP 凭据" : (st->kind == 2 ? L"修改 RDP 直连目标" : L"修改传输通道房间");
+  const wchar_t* title = (st->kind == 1) ? L"编辑 Windows RDP 凭据" : L"修改 RDP 直连目标";
   const wchar_t* sub = L"修改后将在卡片内点击「应用并重连」时生效";
 
   rt->BeginDraw();
@@ -5831,10 +5801,7 @@ void renderNetParamsDialog(HWND hwnd, NetParamsDlgState* st) {
                              foc ? (st->lightTheme ? rgba(113, 113, 122, 0.95f) : rgba(161, 161, 170, 0.85f)) : th.hairlineBorder,
                              foc ? 1.25f : 1.0f);
   };
-  if (st->kind == 0) {
-    drawTextD2D(rt, L"房间名称", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
-    drawInputBox(st->rcBox1, st->ed1);
-  } else if (st->kind == 1) {
+  if (st->kind == 1) {
     drawTextD2D(rt, L"Windows 用户名", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
     drawInputBox(st->rcBox1, st->ed1);
     drawTextD2D(rt, L"域（可选）", rcF(st->rcLbl2), fLabel.Get(), th.textSecondary);
@@ -5946,7 +5913,7 @@ LRESULT CALLBACK netParamsDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }  // namespace
 
 bool HudOverlay::openNetworkParamsEditDialog(int kind) {
-  if (!hInst_) return false;
+  if (!hInst_ || (kind != 1 && kind != 2)) return false;
   int dpi = currentDpi();
   auto sc = [&](int px) { return scalePx(px, dpi); };
 
@@ -5995,7 +5962,7 @@ bool HudOverlay::openNetworkParamsEditDialog(int kind) {
 
   HWND dlg = CreateWindowExW(
       dwExStyle, kCls,
-      kind == 1 ? L"编辑 Windows RDP 凭据" : (kind == 2 ? L"修改 RDP 直连目标" : L"修改传输通道房间"),
+      kind == 1 ? L"编辑 Windows RDP 凭据" : L"修改 RDP 直连目标",
       dwStyle | WS_VISIBLE, dlgX, dlgY, dlgW, dlgH, ownerHwnd_ ? ownerHwnd_ : panelHwnd_, nullptr, hInst_, &st);
   if (!dlg) {
     if (caretBmp) DeleteObject(caretBmp);
@@ -6015,9 +5982,7 @@ bool HudOverlay::openNetworkParamsEditDialog(int kind) {
     attachPfEditMeta(ed, ph, st.editMutedColorRef, st.font, caretBmp, sc(2), sc(4));
     return ed;
   };
-  if (kind == 0) {
-    st.ed1 = createEd(utf8ToWide(draftTunnelRoom_), 0, L"win-pc");
-  } else if (kind == 1) {
+  if (kind == 1) {
     st.ed1 = createEd(utf8ToWide(draftUsername_), 0, L"Administrator");
     st.ed2 = createEd(utf8ToWide(draftDomain_), 0, L"可选");
     st.ed3 = createEd(utf8ToWide(draftPassword_), ES_PASSWORD, draftHasPassword_ ? L"已配置，留空保持不变" : L"登录密码");
@@ -6057,9 +6022,7 @@ bool HudOverlay::openNetworkParamsEditDialog(int kind) {
   modalDialogOpen_ = false;
 
   if (st.accepted) {
-    if (kind == 0) {
-      draftTunnelRoom_ = st.out1.empty() ? "win-pc" : st.out1;
-    } else if (kind == 1) {
+    if (kind == 1) {
       draftUsername_ = st.out1;
       draftDomain_ = st.out2;
       if (!st.out3.empty()) {

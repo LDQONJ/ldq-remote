@@ -2320,6 +2320,8 @@ void testNetworkChannelConfigHudAndJson() {
   assert(hud.hasPanelHitLabel(L"卡顿时自动切中继"));
   assert(hud.hasPanelHitLabel(L"自动切换强力P2P打洞"));
   assert(hud.hasPanelHitLabel(L"Relay HK"));
+  assert(!hud.hasPanelHitLabel(L"修改房间"));
+  assert(!hud.hasPanelText(L"房间"));
 
   // Switch transport to RELAY_ONLY -> P2P-only switches hide & pending bar appears.
   assert(hud.clickPanelItemForTest(L"服务器中继"));
