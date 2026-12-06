@@ -149,6 +149,14 @@ inline const HudThemeColors& activeHudTheme(bool lightTheme) {
   return lightTheme ? lightHudTheme() : darkHudTheme();
 }
 
+COLORREF toColorRef(D2D1_COLOR_F c) {
+  auto clampByte = [](float v) -> BYTE {
+    int n = static_cast<int>(std::lround(v * 255.0f));
+    return static_cast<BYTE>(std::clamp(n, 0, 255));
+  };
+  return RGB(clampByte(c.r), clampByte(c.g), clampByte(c.b));
+}
+
 void applyDialogDwmTheme(HWND hwnd, bool lightTheme) {
   if (!hwnd) return;
   HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
@@ -159,6 +167,15 @@ void applyDialogDwmTheme(HWND hwnd, bool lightTheme) {
     BOOL dark = lightTheme ? FALSE : TRUE;
     fn(hwnd, 20, &dark, sizeof(dark));
     fn(hwnd, 19, &dark, sizeof(dark));
+    const HudThemeColors& th = activeHudTheme(lightTheme);
+    DWORD cornerPref = 2;  // DWMWCP_ROUND on Win11+
+    fn(hwnd, 33, &cornerPref, sizeof(cornerPref));
+    COLORREF borderCol = toColorRef(th.panelBorder);
+    fn(hwnd, 34, &borderCol, sizeof(borderCol));
+    COLORREF captionCol = toColorRef(th.panelSurface);
+    fn(hwnd, 35, &captionCol, sizeof(captionCol));
+    COLORREF textCol = toColorRef(th.textPrimary);
+    fn(hwnd, 36, &textCol, sizeof(textCol));
   }
   ::FreeLibrary(dwm);
 }
@@ -347,7 +364,11 @@ void fillAndStrokeRoundedRect(
       rt->FillRoundedRectangle(&rrc, br.Get());
     }
   }
-  if (border.a > 0.001f && borderWidth > 0.0f) {
+  const bool sameOpaqueFillAndBorder = (fill.a >= 0.999f && border.a >= 0.999f &&
+      std::fabs(fill.r - border.r) < 0.002f &&
+      std::fabs(fill.g - border.g) < 0.002f &&
+      std::fabs(fill.b - border.b) < 0.002f);
+  if (border.a > 0.001f && borderWidth > 0.0f && !sameOpaqueFillAndBorder) {
     ComPtr<ID2D1SolidColorBrush> pen;
     if (SUCCEEDED(rt->CreateSolidColorBrush(border, &pen)) && pen) {
       float inset = borderWidth * 0.5f;
@@ -4208,24 +4229,179 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 namespace {
 
+enum class PfHitAction {
+  NONE = 0,
+  DIR_FORWARD,
+  DIR_REVERSE,
+  CANCEL_BTN,
+  SAVE_BTN,
+};
+
+struct PfHitRect {
+  RECT rc{};
+  PfHitAction action = PfHitAction::NONE;
+  bool enabled = true;
+};
+
+struct PfEditMeta {
+  WNDPROC origProc = nullptr;
+  std::wstring placeholder;
+  COLORREF mutedColor = RGB(113, 113, 122);
+  HFONT font = nullptr;
+  HBITMAP caretBmp = nullptr;
+  int leftMargin = 2;
+  int placeholderGap = 4;
+};
+
+HBITMAP createPaddedCaretBitmap(int widthPx, int totalHeightPx, int padTopPx, int barHeightPx) {
+  int w = max(1, widthPx);
+  int h = max(2, totalHeightPx);
+  int stride = ((w + 15) / 16) * 2;  // 1bpp monochrome DDB rows are WORD-aligned
+  std::vector<BYTE> bits(static_cast<size_t>(stride * h), 0x00);
+  int y0 = std::clamp(padTopPx, 0, h - 1);
+  int y1 = std::clamp(padTopPx + max(1, barHeightPx), y0 + 1, h);
+  for (int y = y0; y < y1; ++y) {
+    BYTE* row = &bits[static_cast<size_t>(y * stride)];
+    for (int x = 0; x < w; ++x) {
+      row[x >> 3] |= static_cast<BYTE>(0x80 >> (x & 7));
+    }
+  }
+  return ::CreateBitmap(w, h, 1, 1, bits.data());
+}
+
+LRESULT CALLBACK pfEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* meta = reinterpret_cast<PfEditMeta*>(::GetPropW(hwnd, L"LdqPfEditMeta"));
+  if (!meta || !meta->origProc) {
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  if (msg == WM_NCDESTROY) {
+    WNDPROC orig = meta->origProc;
+    ::RemovePropW(hwnd, L"LdqPfEditMeta");
+    delete meta;
+    return ::CallWindowProcW(orig, hwnd, msg, wp, lp);
+  }
+  if (msg == WM_KEYDOWN) {
+    if (wp == VK_RETURN) {
+      ::PostMessageW(::GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDOK, 0), reinterpret_cast<LPARAM>(hwnd));
+      return 0;
+    }
+    if (wp == VK_ESCAPE) {
+      ::PostMessageW(::GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDCANCEL, 0), reinterpret_cast<LPARAM>(hwnd));
+      return 0;
+    }
+  }
+  if (msg == WM_CHAR && (wp == L'\r' || wp == 0x1B)) {
+    return 0;
+  }
+  LRESULT res = ::CallWindowProcW(meta->origProc, hwnd, msg, wp, lp);
+  if (msg == WM_SETFOCUS && meta->caretBmp) {
+    ::HideCaret(hwnd);
+    ::CreateCaret(hwnd, meta->caretBmp, 0, 0);
+    ::ShowCaret(hwnd);
+  }
+  if (msg == WM_PAINT && ::GetWindowTextLengthW(hwnd) == 0 && !meta->placeholder.empty()) {
+    bool focused = (::GetFocus() == hwnd);
+    if (focused) ::HideCaret(hwnd);
+    HDC hdc = ::GetDC(hwnd);
+    if (hdc) {
+      RECT rc{};
+      ::GetClientRect(hwnd, &rc);
+      DWORD m = static_cast<DWORD>(::SendMessageW(hwnd, EM_GETMARGINS, 0, 0));
+      int lm = max<int>(meta->leftMargin, static_cast<int>(LOWORD(m)));
+      rc.left += lm + (focused ? meta->placeholderGap : 0);
+      HFONT oldF = meta->font ? static_cast<HFONT>(::SelectObject(hdc, meta->font)) : nullptr;
+      int oldBk = ::SetBkMode(hdc, TRANSPARENT);
+      COLORREF oldFg = ::SetTextColor(hdc, meta->mutedColor);
+      ::DrawTextW(hdc, meta->placeholder.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+      ::SetTextColor(hdc, oldFg);
+      ::SetBkMode(hdc, oldBk);
+      if (oldF) ::SelectObject(hdc, oldF);
+      ::ReleaseDC(hwnd, hdc);
+    }
+    if (focused) ::ShowCaret(hwnd);
+  }
+  return res;
+}
+
+void attachPfEditMeta(
+    HWND hwnd,
+    const wchar_t* placeholder,
+    COLORREF mutedColor,
+    HFONT font,
+    HBITMAP caretBmp,
+    int leftMargin,
+    int placeholderGap) {
+  if (!hwnd) return;
+  ::SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(static_cast<WORD>(leftMargin), static_cast<WORD>(leftMargin)));
+  auto* meta = new PfEditMeta();
+  meta->placeholder = placeholder ? placeholder : L"";
+  meta->mutedColor = mutedColor;
+  meta->font = font;
+  meta->caretBmp = caretBmp;
+  meta->leftMargin = leftMargin;
+  meta->placeholderGap = placeholderGap;
+  meta->origProc = reinterpret_cast<WNDPROC>(
+      ::SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(pfEditSubclassProc)));
+  ::SetPropW(hwnd, L"LdqPfEditMeta", reinterpret_cast<HANDLE>(meta));
+}
+
 struct PortForwardDlgState {
   bool done = false;
   bool accepted = false;
   bool isEdit = false;
+  bool lightTheme = false;
+  bool reverseUnsupported = false;
+  bool isReverse = false;
+  int dpi = 96;
+  int hoverHitIdx = -1;
+  bool pressedBtn = false;
+  int pressedHitIdx = -1;
+  int clientW = 420;
+  int clientH = 420;
+  int editTextH = 16;
+
   std::string ruleId;
   bool ruleEnabled = true;
   std::vector<PortForwardRule> existingRules;
   PortForwardRule result;
+
   HWND edName = nullptr;
-  HWND cbDir = nullptr;
   HWND edLocalPort = nullptr;
   HWND edRemotePort = nullptr;
   HWND edHost = nullptr;
+  HWND focusedEdit = nullptr;
+
   HFONT font = nullptr;
-  std::function<void(std::vector<PortForwardRule>)> onPreviewValidate;
+  HBRUSH editBgBrush = nullptr;
+  COLORREF editBgColorRef = RGB(10, 10, 12);
+  COLORREF editTextColorRef = RGB(244, 244, 245);
+  COLORREF editMutedColorRef = RGB(113, 113, 122);
+
+  ComPtr<ID2D1HwndRenderTarget> rt;
+  std::wstring errorMsg;
+
+  RECT rcCard{};
+  RECT rcHeaderTitle{};
+  RECT rcHeaderSub{};
+  int dividerY = 0;
+  RECT rcDirLabel{};
+  RECT rcSegTrack{};
+  RECT rcRevWarn{};
+  RECT rcNameLabel{};
+  RECT rcNameBox{};
+  RECT rcLocalPortLabel{};
+  RECT rcRemotePortLabel{};
+  RECT rcLocalPortBox{};
+  RECT rcArrow{};
+  RECT rcRemotePortBox{};
+  RECT rcHostLabel{};
+  RECT rcHostBox{};
+  RECT rcPreviewBox{};
+  RECT rcErrorBox{};
+  std::vector<PfHitRect> hits;
 };
 
-constexpr int kIdPfDirCombo = 301;
 constexpr int kIdPfNameEdit = 302;
 constexpr int kIdPfLocalPortEdit = 303;
 constexpr int kIdPfRemotePortEdit = 304;
@@ -4248,81 +4424,529 @@ std::string readControlUtf8(HWND hwnd) {
   return trimCopy(wideToUtf8(buf));
 }
 
+void layoutPortForwardDialog(HWND dlg, PortForwardDlgState* st, bool repositionEdits, bool allowResizeWindow) {
+  if (!st) return;
+  auto sc = [&](int px) { return hud_fmt::scalePx96(px, st->dpi); };
+  const int W = sc(420);
+  const int padX = sc(16);
+  const int cardPadX = sc(12);
+  const int cardPadY = sc(12);
+  int y = sc(14);
+
+  st->rcHeaderTitle = {padX, y, W - padX, y + sc(22)};
+  y += sc(23);
+  st->rcHeaderSub = {padX, y, W - padX, y + sc(17)};
+  y += sc(22);
+  st->dividerY = y;
+  y += sc(10);
+
+  const int cardLeft = padX;
+  const int cardRight = W - padX;
+  const int inX = cardLeft + cardPadX;
+  const int inW = (cardRight - cardLeft) - cardPadX * 2;
+  const int boxH = sc(34);
+  const int lblH = sc(16);
+
+  int cardTop = y;
+  int inY = cardTop + cardPadY;
+
+  st->rcDirLabel = {inX, inY, inX + inW, inY + lblH};
+  inY += lblH + sc(5);
+
+  const int segH = sc(34);
+  const int segInset = sc(3);
+  const int segGap = sc(3);
+  st->rcSegTrack = {inX, inY, inX + inW, inY + segH};
+  int segW = (inW - segInset * 2 - segGap) / 2;
+  RECT rcFwd{inX + segInset, inY + segInset, inX + segInset + segW, inY + segH - segInset};
+  RECT rcRev{rcFwd.right + segGap, inY + segInset, inX + inW - segInset, inY + segH - segInset};
+  inY += segH + sc(10);
+
+  if (st->reverseUnsupported) {
+    st->rcRevWarn = {inX, inY, inX + inW, inY + sc(18)};
+    inY += sc(18) + sc(8);
+  } else {
+    st->rcRevWarn = {};
+  }
+
+  st->rcNameLabel = {inX, inY, inX + inW, inY + lblH};
+  inY += lblH + sc(5);
+  st->rcNameBox = {inX, inY, inX + inW, inY + boxH};
+  inY += boxH + sc(10);
+
+  const int arrowGap = sc(6);
+  const int arrowW = sc(18);
+  const int portW = (inW - arrowGap * 2 - arrowW) / 2;
+  const int rightPortX = inX + inW - portW;
+
+  st->rcLocalPortLabel = {inX, inY, inX + portW, inY + lblH};
+  st->rcRemotePortLabel = {rightPortX, inY, rightPortX + portW, inY + lblH};
+  inY += lblH + sc(5);
+
+  st->rcLocalPortBox = {inX, inY, inX + portW, inY + boxH};
+  st->rcArrow = {inX + portW + arrowGap, inY, rightPortX - arrowGap, inY + boxH};
+  st->rcRemotePortBox = {rightPortX, inY, rightPortX + portW, inY + boxH};
+  inY += boxH + sc(10);
+
+  st->rcHostLabel = {inX, inY, inX + inW, inY + lblH};
+  inY += lblH + sc(5);
+  st->rcHostBox = {inX, inY, inX + inW, inY + boxH};
+  inY += boxH + sc(10);
+
+  st->rcPreviewBox = {inX, inY, inX + inW, inY + sc(46)};
+  inY += sc(46) + cardPadY;
+  st->rcCard = {cardLeft, cardTop, cardRight, inY};
+  y = inY;
+
+  if (!st->errorMsg.empty()) {
+    y += sc(10);
+    st->rcErrorBox = {padX, y, W - padX, y + sc(36)};
+    y += sc(36);
+  } else {
+    st->rcErrorBox = {};
+  }
+
+  y += sc(12);
+  const int btnH = sc(34);
+  const int saveW = sc(96);
+  const int cancelW = sc(78);
+  RECT rcSave{W - padX - saveW, y, W - padX, y + btnH};
+  RECT rcCancel{rcSave.left - sc(8) - cancelW, y, rcSave.left - sc(8), y + btnH};
+  y += btnH + sc(14);
+
+  st->hits.clear();
+  st->hits.push_back({rcFwd, PfHitAction::DIR_FORWARD, true});
+  st->hits.push_back({rcRev, PfHitAction::DIR_REVERSE, st->isEdit || !st->reverseUnsupported});
+  st->hits.push_back({rcCancel, PfHitAction::CANCEL_BTN, true});
+  st->hits.push_back({rcSave, PfHitAction::SAVE_BTN, true});
+
+  st->clientW = W;
+  st->clientH = y;
+
+  if (allowResizeWindow && dlg) {
+    RECT curCli{};
+    ::GetClientRect(dlg, &curCli);
+    if ((curCli.right - curCli.left) != st->clientW || (curCli.bottom - curCli.top) != st->clientH) {
+      RECT adj{0, 0, st->clientW, st->clientH};
+      DWORD style = static_cast<DWORD>(::GetWindowLongPtrW(dlg, GWL_STYLE));
+      DWORD exStyle = static_cast<DWORD>(::GetWindowLongPtrW(dlg, GWL_EXSTYLE));
+      ::AdjustWindowRectEx(&adj, style, FALSE, exStyle);
+      ::SetWindowPos(dlg, nullptr, 0, 0, adj.right - adj.left, adj.bottom - adj.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+
+  if (repositionEdits) {
+    auto placeEdit = [&](HWND ed, const RECT& box) {
+      if (!ed) return;
+      int padEditX = sc(10);
+      int boxW = static_cast<int>(box.right - box.left);
+      int boxH = static_cast<int>(box.bottom - box.top);
+      int editH = min<int>(boxH - sc(4), max<int>(sc(14), st->editTextH + sc(2)));
+      int editY = static_cast<int>(box.top) + (boxH - editH) / 2;
+      ::MoveWindow(ed, static_cast<int>(box.left) + padEditX, editY, max<int>(sc(20), boxW - padEditX * 2), editH, TRUE);
+    };
+    placeEdit(st->edName, st->rcNameBox);
+    placeEdit(st->edLocalPort, st->rcLocalPortBox);
+    placeEdit(st->edRemotePort, st->rcRemotePortBox);
+    placeEdit(st->edHost, st->rcHostBox);
+  }
+}
+
+void renderPortForwardDialog(HWND hwnd, PortForwardDlgState* st) {
+  if (!st) return;
+  D2DContext& d2d = getD2D();
+  if (!d2d.init()) return;
+
+  RECT cli{};
+  ::GetClientRect(hwnd, &cli);
+  int cw = max(1, static_cast<int>(cli.right - cli.left));
+  int ch = max(1, static_cast<int>(cli.bottom - cli.top));
+
+  if (!st->rt) {
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f);
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hprops =
+        D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(cw), static_cast<UINT32>(ch)));
+    if (FAILED(d2d.d2dFactory->CreateHwndRenderTarget(props, hprops, &st->rt)) || !st->rt) {
+      return;
+    }
+    st->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    st->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    if (d2d.crispParams) {
+      st->rt->SetTextRenderingParams(d2d.crispParams.Get());
+    }
+  } else {
+    D2D1_SIZE_U sz = st->rt->GetPixelSize();
+    if (static_cast<int>(sz.width) != cw || static_cast<int>(sz.height) != ch) {
+      st->rt->Resize(D2D1::SizeU(static_cast<UINT32>(cw), static_cast<UINT32>(ch)));
+    }
+  }
+
+  ID2D1RenderTarget* rt = st->rt.Get();
+  const HudThemeColors& th = activeHudTheme(st->lightTheme);
+  auto scF = [&](int px) { return static_cast<float>(hud_fmt::scalePx96(px, st->dpi)); };
+  auto rcF = [](const RECT& r) {
+    return D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                       static_cast<float>(r.right), static_cast<float>(r.bottom));
+  };
+
+  auto fTitle = createTextFormat(scF(15), DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  auto fLabel = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_MEDIUM);
+  auto fSub = createTextFormat(scF(11), DWRITE_FONT_WEIGHT_NORMAL);
+  auto fWrapSub = createTextFormat(scF(11), DWRITE_FONT_WEIGHT_NORMAL, true,
+                                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  auto fBtnBold = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_SEMI_BOLD, true,
+                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  auto fBtnReg = createTextFormat(scF(12), DWRITE_FONT_WEIGHT_MEDIUM, true,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  auto fArrow = createTextFormat(scF(14), DWRITE_FONT_WEIGHT_SEMI_BOLD, true,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  rt->BeginDraw();
+  D2D1_COLOR_F bgOpaque = th.panelSurface;
+  bgOpaque.a = 1.0f;
+  rt->Clear(bgOpaque);
+
+  drawTextD2D(rt, st->isEdit ? L"编辑 TCP 端口映射规则" : L"新增 TCP 端口映射规则",
+              rcF(st->rcHeaderTitle), fTitle.Get(), th.textPrimary);
+  drawTextD2D(rt, L"仅绑定 127.0.0.1 回环地址 · 保存后实时热生效",
+              rcF(st->rcHeaderSub), fSub.Get(), th.textMuted);
+
+  {
+    ComPtr<ID2D1SolidColorBrush> divBr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(th.hairlineBorder, &divBr)) && divBr) {
+      float dy = std::floor(static_cast<float>(st->dividerY)) + 0.5f;
+      rt->DrawLine(D2D1::Point2F(0.0f, dy), D2D1::Point2F(static_cast<float>(cw), dy), divBr.Get(), 1.0f);
+    }
+  }
+
+  const float baseStroke = (st->dpi >= 120) ? max(1.0f, static_cast<float>(st->dpi) / 96.0f * 0.75f) : 1.0f;
+  const float focusStroke = max(1.25f, static_cast<float>(st->dpi) / 96.0f);
+  const D2D1_COLOR_F focusBorderColor = st->lightTheme ? rgba(113, 113, 122, 0.95f) : rgba(161, 161, 170, 0.85f);
+
+  fillAndStrokeRoundedRect(rt, rcF(st->rcCard), scF(11), th.surfaceSubtle, th.hairlineBorder, baseStroke);
+
+  drawTextD2D(rt, L"映射方向", rcF(st->rcDirLabel), fLabel.Get(), th.textSecondary);
+  fillAndStrokeRoundedRect(rt, rcF(st->rcSegTrack), scF(9), th.appBackground, th.hairlineBorder, baseStroke);
+
+  for (size_t i = 0; i < st->hits.size(); ++i) {
+    const auto& h = st->hits[i];
+    bool hover = (static_cast<int>(i) == st->hoverHitIdx);
+    D2D1_RECT_F hr = rcF(h.rc);
+    if (h.action == PfHitAction::DIR_FORWARD || h.action == PfHitAction::DIR_REVERSE) {
+      bool sel = (h.action == PfHitAction::DIR_REVERSE) ? st->isReverse : !st->isReverse;
+      D2D1_COLOR_F fill = sel ? th.accentPrimary : ((hover && h.enabled) ? th.segHoverBg : rgba(0, 0, 0, 0.0f));
+      D2D1_COLOR_F fg = sel ? th.accentOnPrimary : (!h.enabled ? th.textMuted : (hover ? th.textPrimary : th.textSecondary));
+      D2D1_COLOR_F bd = sel ? th.accentPrimary : rgba(0, 0, 0, 0.0f);
+      fillAndStrokeRoundedRect(rt, hr, scF(7), fill, bd, baseStroke);
+      const wchar_t* segTxt = (h.action == PfHitAction::DIR_REVERSE) ? L"反向（远端 → 本地）" : L"正向（本地 → 远端）";
+      drawTextD2D(rt, segTxt, hr, sel ? fBtnBold.Get() : fBtnReg.Get(), fg);
+    } else if (h.action == PfHitAction::CANCEL_BTN) {
+      D2D1_COLOR_F fill = hover ? th.chipHoverBg : th.surfaceElevated;
+      D2D1_COLOR_F bd = hover ? th.textSecondary : th.hairlineBorder;
+      fillAndStrokeRoundedRect(rt, hr, scF(8), fill, bd, baseStroke);
+      drawTextD2D(rt, L"取消", hr, fBtnReg.Get(), th.textPrimary);
+    } else if (h.action == PfHitAction::SAVE_BTN) {
+      D2D1_COLOR_F fill = hover ? th.accentPrimaryHover : th.accentPrimary;
+      fillAndStrokeRoundedRect(rt, hr, scF(8), fill, fill, baseStroke);
+      drawTextD2D(rt, L"保存规则", hr, fBtnBold.Get(), th.accentOnPrimary);
+    }
+  }
+
+  if (st->reverseUnsupported) {
+    drawTextD2D(rt, L"提示：被控端版本较旧，仅支持正向映射（控制端 → 被控端）",
+                rcF(st->rcRevWarn), fSub.Get(), th.statusWarning);
+  }
+
+  auto drawInputBox = [&](const RECT& rc, HWND ed) {
+    bool foc = (ed != nullptr && st->focusedEdit == ed);
+    fillAndStrokeRoundedRect(
+        rt, rcF(rc), scF(8), th.appBackground,
+        foc ? focusBorderColor : th.hairlineBorder,
+        foc ? focusStroke : baseStroke);
+  };
+
+  drawTextD2D(rt, L"规则名称（可选）", rcF(st->rcNameLabel), fLabel.Get(), th.textSecondary);
+  drawInputBox(st->rcNameBox, st->edName);
+
+  drawTextD2D(rt, st->isReverse ? L"控制端端口（目标）" : L"控制端端口（监听）",
+              rcF(st->rcLocalPortLabel), fLabel.Get(), th.textSecondary);
+  drawTextD2D(rt, st->isReverse ? L"被控端端口（监听）" : L"被控端端口（目标）",
+              rcF(st->rcRemotePortLabel), fLabel.Get(), th.textSecondary);
+  drawInputBox(st->rcLocalPortBox, st->edLocalPort);
+  drawTextD2D(rt, st->isReverse ? L"←" : L"→", rcF(st->rcArrow), fArrow.Get(), th.textMuted);
+  drawInputBox(st->rcRemotePortBox, st->edRemotePort);
+
+  drawTextD2D(rt, st->isReverse ? L"控制端目标地址（通常 127.0.0.1）" : L"被控端目标地址（通常 127.0.0.1）",
+              rcF(st->rcHostLabel), fLabel.Get(), th.textSecondary);
+  drawInputBox(st->rcHostBox, st->edHost);
+
+  fillAndStrokeRoundedRect(rt, rcF(st->rcPreviewBox), scF(8), th.surfaceElevated, th.hairlineBorder, baseStroke);
+  std::string lpStr = readControlUtf8(st->edLocalPort);
+  std::string rpStr = readControlUtf8(st->edRemotePort);
+  std::string hostStr = readControlUtf8(st->edHost);
+  if (lpStr.empty()) lpStr = "控制端端口";
+  if (rpStr.empty()) rpStr = "被控端端口";
+  if (hostStr.empty()) hostStr = "127.0.0.1";
+  std::string previewUtf8 = st->isReverse
+      ? ("被控端监听 127.0.0.1:" + rpStr + "  →  转发至 本机 " + hostStr + ":" + lpStr)
+      : ("控制端监听 127.0.0.1:" + lpStr + "  →  转发至 被控端 " + hostStr + ":" + rpStr);
+  RECT pvInner{
+      st->rcPreviewBox.left + hud_fmt::scalePx96(10, st->dpi),
+      st->rcPreviewBox.top + hud_fmt::scalePx96(4, st->dpi),
+      st->rcPreviewBox.right - hud_fmt::scalePx96(10, st->dpi),
+      st->rcPreviewBox.bottom - hud_fmt::scalePx96(4, st->dpi)};
+  drawTextD2D(rt, utf8ToWide(previewUtf8), rcF(pvInner), fWrapSub.Get(), th.textSecondary);
+
+  if (!st->errorMsg.empty()) {
+    fillAndStrokeRoundedRect(rt, rcF(st->rcErrorBox), scF(8), th.dangerCardBg, th.dangerCardBorder, baseStroke);
+    RECT errInner{
+        st->rcErrorBox.left + hud_fmt::scalePx96(10, st->dpi),
+        st->rcErrorBox.top + hud_fmt::scalePx96(3, st->dpi),
+        st->rcErrorBox.right - hud_fmt::scalePx96(10, st->dpi),
+        st->rcErrorBox.bottom - hud_fmt::scalePx96(3, st->dpi)};
+    drawTextD2D(rt, st->errorMsg, rcF(errInner), fWrapSub.Get(), th.statusDanger);
+  }
+
+  HRESULT hrEnd = rt->EndDraw();
+  if (hrEnd == D2DERR_RECREATE_TARGET) {
+    st->rt.Reset();
+  }
+}
+
+void submitPortForwardDialog(HWND hwnd, PortForwardDlgState* st) {
+  if (!st) return;
+  if (st->isReverse && st->reverseUnsupported && !st->isEdit) {
+    st->errorMsg = L"当前被控端版本暂不支持反向端口映射";
+    layoutPortForwardDialog(hwnd, st, false, true);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+
+  std::string name = readControlUtf8(st->edName);
+  std::string lpStr = readControlUtf8(st->edLocalPort);
+  std::string rpStr = readControlUtf8(st->edRemotePort);
+  std::string targetHost = readControlUtf8(st->edHost);
+  if (targetHost.empty()) targetHost = "127.0.0.1";
+
+  int localP = lpStr.empty() ? 0 : std::atoi(lpStr.c_str());
+  int remoteP = rpStr.empty() ? 0 : std::atoi(rpStr.c_str());
+  if (localP < 1 || localP > 65535 || remoteP < 1 || remoteP > 65535) {
+    st->errorMsg = L"请填写 1 ~ 65535 之间的有效端口号";
+    layoutPortForwardDialog(hwnd, st, false, true);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+
+  PortForwardRule rule{};
+  rule.id = st->ruleId;
+  if (rule.id.empty()) {
+    char idBuf[48];
+    std::snprintf(idBuf, sizeof(idBuf), "pf-%llu-%zu",
+                  static_cast<unsigned long long>(::GetTickCount64()), st->existingRules.size() + 1);
+    rule.id = idBuf;
+  }
+  rule.name = name;
+  rule.direction = st->isReverse ? "reverse" : "forward";
+  rule.enabled = st->isEdit ? st->ruleEnabled : true;
+  rule.localPort = localP;
+  rule.remotePort = remoteP;
+  if (st->isReverse) {
+    rule.localHost = targetHost;
+    rule.remoteHost = "127.0.0.1";
+  } else {
+    rule.remoteHost = targetHost;
+    rule.localHost = "127.0.0.1";
+  }
+
+  std::vector<PortForwardRule> cand = st->existingRules;
+  bool updated = false;
+  if (st->isEdit) {
+    for (auto& ex : cand) {
+      if (ex.id == rule.id) {
+        ex = rule;
+        updated = true;
+        break;
+      }
+    }
+  }
+  if (!updated) {
+    cand.push_back(rule);
+  }
+  std::string errMsg;
+  if (!validatePortForwardRules(cand, errMsg)) {
+    st->errorMsg = utf8ToWide(errMsg);
+    layoutPortForwardDialog(hwnd, st, false, true);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+  st->result = rule;
+  st->accepted = true;
+  st->done = true;
+}
+
+int hitTestPfDialog(const PortForwardDlgState* st, POINT pt) {
+  if (!st) return -1;
+  for (size_t i = 0; i < st->hits.size(); ++i) {
+    if (::PtInRect(&st->hits[i].rc, pt)) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
 LRESULT CALLBACK pfDialogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-  auto* st = reinterpret_cast<PortForwardDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  auto* st = reinterpret_cast<PortForwardDlgState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   switch (msg) {
     case WM_NCCREATE: {
       auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
       st = static_cast<PortForwardDlgState*>(cs->lpCreateParams);
-      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-      return TRUE;
+      ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      ::BeginPaint(hwnd, &ps);
+      renderPortForwardDialog(hwnd, st);
+      ::EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+      if (st && st->editBgBrush) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        ::SetTextColor(hdc, st->editTextColorRef);
+        ::SetBkColor(hdc, st->editBgColorRef);
+        return reinterpret_cast<LRESULT>(st->editBgBrush);
+      }
+      break;
+    }
+    case WM_MOUSEMOVE: {
+      if (!st) break;
+      POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      int idx = hitTestPfDialog(st, pt);
+      if (idx != st->hoverHitIdx) {
+        st->hoverHitIdx = idx;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+      ::TrackMouseEvent(&tme);
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      if (st && st->hoverHitIdx != -1) {
+        st->hoverHitIdx = -1;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_SETCURSOR:
+      if (st && LOWORD(lp) == HTCLIENT && st->hoverHitIdx >= 0 &&
+          st->hits[static_cast<size_t>(st->hoverHitIdx)].enabled) {
+        ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+      }
+      break;
+    case WM_LBUTTONDOWN: {
+      if (!st) break;
+      POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      int idx = hitTestPfDialog(st, pt);
+      if (idx >= 0 && st->hits[static_cast<size_t>(idx)].enabled) {
+        st->pressedBtn = true;
+        st->pressedHitIdx = idx;
+        ::SetCapture(hwnd);
+        return 0;
+      }
+      auto focusIfIn = [&](const RECT& rc, HWND ed) {
+        if (ed && ::PtInRect(&rc, pt)) {
+          ::SetFocus(ed);
+          return true;
+        }
+        return false;
+      };
+      if (!focusIfIn(st->rcNameBox, st->edName) &&
+          !focusIfIn(st->rcLocalPortBox, st->edLocalPort) &&
+          !focusIfIn(st->rcRemotePortBox, st->edRemotePort)) {
+        focusIfIn(st->rcHostBox, st->edHost);
+      }
+      return 0;
+    }
+    case WM_LBUTTONUP: {
+      if (!st || !st->pressedBtn) break;
+      int pIdx = st->pressedHitIdx;
+      st->pressedBtn = false;
+      st->pressedHitIdx = -1;
+      ::ReleaseCapture();
+      POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      int uIdx = hitTestPfDialog(st, pt);
+      if (pIdx >= 0 && uIdx == pIdx) {
+        const auto& hit = st->hits[static_cast<size_t>(uIdx)];
+        if (!hit.enabled) return 0;
+        switch (hit.action) {
+          case PfHitAction::DIR_FORWARD:
+            if (st->isReverse) {
+              st->isReverse = false;
+              st->errorMsg.clear();
+              layoutPortForwardDialog(hwnd, st, false, true);
+              ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+          case PfHitAction::DIR_REVERSE:
+            if (!st->isReverse) {
+              st->isReverse = true;
+              st->errorMsg.clear();
+              layoutPortForwardDialog(hwnd, st, false, true);
+              ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+          case PfHitAction::CANCEL_BTN:
+            st->accepted = false;
+            st->done = true;
+            return 0;
+          case PfHitAction::SAVE_BTN:
+            submitPortForwardDialog(hwnd, st);
+            return 0;
+          case PfHitAction::NONE:
+            break;
+        }
+      }
+      return 0;
     }
     case WM_COMMAND: {
       int id = LOWORD(wp);
+      int code = HIWORD(wp);
       if (id == IDOK && st) {
-        std::string name = readControlUtf8(st->edName);
-        int dirIdx = static_cast<int>(SendMessageW(st->cbDir, CB_GETCURSEL, 0, 0));
-        bool isRev = (dirIdx == 1);
-        std::string lpStr = readControlUtf8(st->edLocalPort);
-        std::string rpStr = readControlUtf8(st->edRemotePort);
-        std::string targetHost = readControlUtf8(st->edHost);
-        if (targetHost.empty()) targetHost = "127.0.0.1";
-
-        int localP = lpStr.empty() ? 0 : std::atoi(lpStr.c_str());
-        int remoteP = rpStr.empty() ? 0 : std::atoi(rpStr.c_str());
-        if (localP < 1 || localP > 65535 || remoteP < 1 || remoteP > 65535) {
-          MessageBoxW(hwnd, L"请填写 1 ~ 65535 之间的有效端口号。", L"端口映射参数无效", MB_OK | MB_ICONWARNING | MB_TOPMOST);
-          return 0;
-        }
-
-        PortForwardRule rule{};
-        rule.id = st->ruleId;
-        if (rule.id.empty()) {
-          char idBuf[48];
-          std::snprintf(idBuf, sizeof(idBuf), "pf-%llu-%zu", static_cast<unsigned long long>(GetTickCount64()), st->existingRules.size() + 1);
-          rule.id = idBuf;
-        }
-        rule.name = name;
-        rule.direction = isRev ? "reverse" : "forward";
-        rule.enabled = st->isEdit ? st->ruleEnabled : true;
-        rule.localPort = localP;
-        rule.remotePort = remoteP;
-        if (isRev) {
-          rule.localHost = targetHost;
-          rule.remoteHost = "127.0.0.1";
-        } else {
-          rule.remoteHost = targetHost;
-          rule.localHost = "127.0.0.1";
-        }
-
-        std::vector<PortForwardRule> cand = st->existingRules;
-        bool updated = false;
-        if (st->isEdit) {
-          for (auto& ex : cand) {
-            if (ex.id == rule.id) {
-              ex = rule;
-              updated = true;
-              break;
-            }
-          }
-        }
-        if (!updated) {
-          cand.push_back(rule);
-        }
-        std::string errMsg;
-        if (!validatePortForwardRules(cand, errMsg)) {
-          MessageBoxW(hwnd, utf8ToWide(errMsg).c_str(), L"端口映射参数无效", MB_OK | MB_ICONWARNING | MB_TOPMOST);
-          return 0;
-        }
-        st->result = rule;
-        st->accepted = true;
-        st->done = true;
+        submitPortForwardDialog(hwnd, st);
         return 0;
       }
       if (id == IDCANCEL && st) {
         st->accepted = false;
         st->done = true;
         return 0;
+      }
+      if (st && (id == kIdPfNameEdit || id == kIdPfLocalPortEdit || id == kIdPfRemotePortEdit || id == kIdPfHostEdit)) {
+        if (code == EN_SETFOCUS) {
+          st->focusedEdit = reinterpret_cast<HWND>(lp);
+          ::InvalidateRect(hwnd, nullptr, FALSE);
+          if (st->focusedEdit) ::InvalidateRect(st->focusedEdit, nullptr, FALSE);
+        } else if (code == EN_KILLFOCUS) {
+          if (st->focusedEdit == reinterpret_cast<HWND>(lp)) st->focusedEdit = nullptr;
+          ::InvalidateRect(hwnd, nullptr, FALSE);
+          HWND ed = reinterpret_cast<HWND>(lp);
+          if (ed) ::InvalidateRect(ed, nullptr, FALSE);
+        } else if (code == EN_CHANGE) {
+          if (!st->errorMsg.empty()) {
+            st->errorMsg.clear();
+            layoutPortForwardDialog(hwnd, st, false, true);
+          }
+          ::InvalidateRect(hwnd, nullptr, FALSE);
+          HWND ed = reinterpret_cast<HWND>(lp);
+          if (ed) ::InvalidateRect(ed, nullptr, FALSE);
+        }
       }
       break;
     }
@@ -4333,9 +4957,9 @@ LRESULT CALLBACK pfDialogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     default:
-      return DefWindowProcW(hwnd, msg, wp, lp);
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
   }
-  return DefWindowProcW(hwnd, msg, wp, lp);
+  return ::DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 }  // namespace
@@ -4345,32 +4969,78 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
   int dpi = currentDpi();
   auto sc = [&](int px) { return scalePx(px, dpi); };
 
-  const wchar_t* kCls = L"LdqPortForwardRuleDialog";
+  const wchar_t* kCls = L"LdqPortForwardRuleDialogV2";
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   if (!GetClassInfoExW(hInst_, kCls, &wc)) {
     wc.lpfnWndProc = pfDialogWndProc;
     wc.hInstance = hInst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kCls;
     RegisterClassExW(&wc);
   }
 
+  const HudThemeColors& th = activeHudTheme(lightTheme_);
   PortForwardDlgState st{};
   st.isEdit = (existing != nullptr);
+  st.lightTheme = lightTheme_;
+  st.reverseUnsupported = telemetry_.reverseForwardUnsupported;
+  st.isReverse = (existing && existing->direction == "reverse");
+  if (!st.isEdit && st.reverseUnsupported) {
+    st.isReverse = false;
+  }
+  st.dpi = dpi;
   st.existingRules = cfg_.portForwards;
   if (existing) {
     st.ruleId = existing->id;
     st.ruleEnabled = existing->enabled;
   }
+  st.editBgColorRef = toColorRef(th.appBackground);
+  st.editTextColorRef = toColorRef(th.textPrimary);
+  st.editMutedColorRef = toColorRef(th.textMuted);
+  st.editBgBrush = ::CreateSolidBrush(st.editBgColorRef);
 
-  int dlgW = sc(420);
-  int dlgH = sc(332);
+  int caretW = (dpi >= 192) ? 2 : 1;
+  int caretH = sc(16);
+  int caretY = sc(5);
+  st.font = CreateFontW(
+      -sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+  if (st.font) {
+    HDC tmpDc = ::GetDC(nullptr);
+    if (tmpDc) {
+      HFONT oldF = static_cast<HFONT>(::SelectObject(tmpDc, st.font));
+      TEXTMETRICW tm{};
+      if (::GetTextMetricsW(tmpDc, &tm)) {
+        st.editTextH = tm.tmHeight;
+        int lead = max<int>(0, static_cast<int>(tm.tmInternalLeading));
+        int capH = max<int>(sc(12), static_cast<int>(tm.tmAscent) - lead);
+        caretH = capH + max<int>(sc(2), static_cast<int>(tm.tmDescent) / 2);
+        caretY = max<int>(1, lead);
+      }
+      ::SelectObject(tmpDc, oldF);
+      ::ReleaseDC(nullptr, tmpDc);
+    }
+  }
+  HBITMAP caretBmp = createPaddedCaretBitmap(
+      caretW,
+      max<int>(sc(14), st.editTextH + sc(2)),
+      caretY,
+      caretH);
+
+  layoutPortForwardDialog(nullptr, &st, false, false);
+
+  DWORD dwStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+  DWORD dwExStyle = WS_EX_DLGMODALFRAME | (topmostApplied_ ? WS_EX_TOPMOST : 0);
+  RECT adj{0, 0, st.clientW, st.clientH};
+  ::AdjustWindowRectEx(&adj, dwStyle, FALSE, dwExStyle);
+  int dlgW = adj.right - adj.left;
+  int dlgH = adj.bottom - adj.top;
+
   RECT parentRc{};
-  if (ownerHwnd_ && GetWindowRect(ownerHwnd_, &parentRc)) {
-    // centered later
-  } else {
+  if (!ownerHwnd_ || !GetWindowRect(ownerHwnd_, &parentRc)) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &parentRc, 0);
   }
   int dlgX = parentRc.left + ((parentRc.right - parentRc.left) - dlgW) / 2;
@@ -4381,14 +5051,17 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
   if (panelHwnd_) EnableWindow(panelHwnd_, FALSE);
 
   HWND dlg = CreateWindowExW(
-      WS_EX_DLGMODALFRAME | (topmostApplied_ ? WS_EX_TOPMOST : 0),
+      dwExStyle,
       kCls,
       existing ? L"编辑 TCP 端口映射规则" : L"新增 TCP 端口映射规则",
-      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+      dwStyle | WS_VISIBLE,
       dlgX, dlgY, dlgW, dlgH,
       ownerHwnd_ ? ownerHwnd_ : panelHwnd_,
       nullptr, hInst_, &st);
   if (!dlg) {
+    if (caretBmp) DeleteObject(caretBmp);
+    if (st.font) DeleteObject(st.font);
+    if (st.editBgBrush) DeleteObject(st.editBgBrush);
     if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
     if (ownerHwnd_) EnableWindow(ownerHwnd_, TRUE);
     modalDialogOpen_ = false;
@@ -4396,116 +5069,70 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
   }
   applyDialogDwmTheme(dlg, lightTheme_);
 
-  st.font = CreateFontW(
-      -sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-  auto applyFont = [&](HWND h) {
-    if (h && st.font) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st.font), TRUE);
+  auto createInput = [&](int id, const std::wstring& val, DWORD extraStyle, const wchar_t* placeholder) {
+    HWND ed = CreateWindowExW(
+        0, L"EDIT", val.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
+        0, 0, 100, 20, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst_, nullptr);
+    if (ed && st.font) {
+      SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(st.font), TRUE);
+    }
+    attachPfEditMeta(ed, placeholder, st.editMutedColorRef, st.font, caretBmp, sc(2), sc(4));
+    return ed;
   };
 
-  int padX = sc(18);
-  int lblW = sc(112);
-  int valX = padX + lblW + sc(8);
-  int valW = dlgW - sc(16) - valX - padX;
-  int y = sc(16);
-  int rowH = sc(26);
-  int rowGap = sc(12);
-
-  HWND lbDir = CreateWindowExW(0, L"STATIC", L"映射方向:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                               padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
-  st.cbDir = CreateWindowExW(0, L"COMBOBOX", L"",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                             valX, y, valW, sc(120), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfDirCombo)), hInst_, nullptr);
-  SendMessageW(st.cbDir, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"正向（控制端本地 -> 访问被控端）"));
-  SendMessageW(st.cbDir, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"反向（被控端本地 -> 访问控制端）"));
-  SendMessageW(st.cbDir, CB_SETCURSEL, (existing && existing->direction == "reverse") ? 1 : 0, 0);
-  applyFont(lbDir);
-  applyFont(st.cbDir);
-  y += rowH + rowGap;
-
-  HWND lbName = CreateWindowExW(0, L"STATIC", L"规则名称:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                                padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
-  st.edName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", existing ? utf8ToWide(existing->name).c_str() : L"",
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                              valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfNameEdit)), hInst_, nullptr);
-  applyFont(lbName);
-  applyFont(st.edName);
-  y += rowH + rowGap;
-
-  HWND lbLocalP = CreateWindowExW(0, L"STATIC", L"控制端端口:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                                  padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
+  std::wstring nameVal = existing ? utf8ToWide(existing->name) : L"";
   std::wstring lpVal = (existing && existing->localPort > 0) ? std::to_wstring(existing->localPort) : L"";
-  st.edLocalPort = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", lpVal.c_str(),
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-                                   valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfLocalPortEdit)), hInst_, nullptr);
-  applyFont(lbLocalP);
-  applyFont(st.edLocalPort);
-  y += rowH + rowGap;
-
-  HWND lbRemoteP = CreateWindowExW(0, L"STATIC", L"被控端端口:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                                   padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
   std::wstring rpVal = (existing && existing->remotePort > 0) ? std::to_wstring(existing->remotePort) : L"";
-  st.edRemotePort = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", rpVal.c_str(),
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-                                    valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfRemotePortEdit)), hInst_, nullptr);
-  applyFont(lbRemoteP);
-  applyFont(st.edRemotePort);
-  y += rowH + rowGap;
-
-  HWND lbHost = CreateWindowExW(0, L"STATIC", L"目标地址:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                                padX, y, lblW, rowH, dlg, nullptr, hInst_, nullptr);
   std::wstring defHost = L"127.0.0.1";
   if (existing) {
     const std::string& h = (existing->direction == "reverse") ? existing->localHost : existing->remoteHost;
     if (!h.empty()) defHost = utf8ToWide(h);
   }
-  st.edHost = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", defHost.c_str(),
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                              valX, y, valW, rowH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPfHostEdit)), hInst_, nullptr);
-  applyFont(lbHost);
-  applyFont(st.edHost);
-  y += rowH + sc(10);
 
-  HWND lbHint = CreateWindowExW(
-      0, L"STATIC",
-      L"正向：控制端监听 127.0.0.1:控制端端口 -> 转发至被控端 目标地址:被控端端口\n"
-      L"反向：被控端监听 127.0.0.1:被控端端口 -> 转发至控制端 目标地址:控制端端口",
-      WS_CHILD | WS_VISIBLE,
-      padX, y, dlgW - sc(16) - padX * 2, sc(38), dlg, nullptr, hInst_, nullptr);
-  applyFont(lbHint);
-  y += sc(44);
+  st.edName = createInput(kIdPfNameEdit, nameVal, 0, L"例如 Web / SSH（可选）");
+  st.edLocalPort = createInput(kIdPfLocalPortEdit, lpVal, ES_NUMBER, L"如 18080");
+  st.edRemotePort = createInput(kIdPfRemotePortEdit, rpVal, ES_NUMBER, L"如 8080");
+  st.edHost = createInput(kIdPfHostEdit, defHost, 0, L"127.0.0.1");
 
-  int btnW = sc(84);
-  int btnH = sc(28);
-  int btnY = y;
-  int okX = dlgW - sc(16) - padX - btnW;
-  int cancelX = okX - sc(10) - btnW;
-
-  HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   cancelX, btnY, btnW, btnH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst_, nullptr);
-  HWND btnOk = CreateWindowExW(0, L"BUTTON", L"保存规则", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                               okX, btnY, btnW, btnH, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst_, nullptr);
-  applyFont(btnCancel);
-  applyFont(btnOk);
-
+  layoutPortForwardDialog(dlg, &st, true, true);
+  ::InvalidateRect(dlg, nullptr, FALSE);
   SetFocus(st.edLocalPort);
 
   MSG msg{};
   while (!st.done) {
     BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
     if (gm <= 0) break;
+    if (msg.message == WM_KEYDOWN) {
+      if (msg.wParam == VK_ESCAPE) {
+        st.accepted = false;
+        st.done = true;
+        break;
+      }
+      if (msg.wParam == VK_RETURN) {
+        submitPortForwardDialog(dlg, &st);
+        continue;
+      }
+    }
     if (IsDialogMessageW(dlg, &msg)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
 
+  st.rt.Reset();
+  DestroyWindow(dlg);
+  if (caretBmp) {
+    DeleteObject(caretBmp);
+    caretBmp = nullptr;
+  }
   if (st.font) {
     DeleteObject(st.font);
     st.font = nullptr;
   }
-  DestroyWindow(dlg);
+  if (st.editBgBrush) {
+    DeleteObject(st.editBgBrush);
+    st.editBgBrush = nullptr;
+  }
   if (panelHwnd_) EnableWindow(panelHwnd_, TRUE);
   if (ownerHwnd_) {
     EnableWindow(ownerHwnd_, TRUE);

@@ -218,10 +218,6 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.sendKey(scancode: lCmd, isDown: false)
     }
 
-    func hudDidRequestIDR() {
-        streamClient.requestIDR()
-    }
-
     func hudDidRequestSyncClipboard() {
         streamClient.syncLocalClipboardNow(force: true)
     }
@@ -255,22 +251,6 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func hudDidResumeTempIntercept() {
         shortcutInterceptor.setTempBypassed(false)
         syncInterceptorAndWindowSize()
-    }
-
-    func hudDidSelectThemeMode(_ mode: String) {
-        let isLight: Bool
-        switch mode {
-        case "light":
-            isLight = true
-        case "dark":
-            isLight = false
-        default:
-            let appearanceName = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
-            isLight = (appearanceName == .aqua)
-        }
-        config.themeMode = mode
-        config.lightTheme = isLight
-        hudController.updateTheme(mode: mode, lightTheme: isLight)
     }
 
     func hudDidTogglePanel(open: Bool) {

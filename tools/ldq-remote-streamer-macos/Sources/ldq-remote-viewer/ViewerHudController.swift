@@ -42,12 +42,10 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestSpecialAction(_ action: UInt8)
     func hudDidRequestDarwinSpotlight()
     func hudDidRequestDarwinAppSwitch()
-    func hudDidRequestIDR()
     func hudDidRequestSyncClipboard()
     func hudDidRequestRetryReconnect()
     func hudDidRequestDisconnect()
     func hudDidRequestRotateResolution()
-    func hudDidSelectThemeMode(_ mode: String)
     func hudDidTogglePanel(open: Bool)
     func hudDidResumeTempIntercept()
 }
@@ -353,13 +351,13 @@ final class ViewerHudController: NSObject {
     private weak var liveBitrateValueLabel: NSTextField?
     private var liveMetricValueLabels: [NSTextField] = []
     private var liveMetricDetailLabels: [NSTextField] = []
+    private var liveRouteRowViews: [String: RouteMonitorRowView] = [:]
+    private weak var livePortForwardNavRow: HudNavRowView?
+    private var livePortForwardStatusLabels: [String: NSTextField] = [:]
 
-    // Port forward add form inputs (kept synced when adding rules)
-    private weak var pfNameField: NSTextField?
-    private weak var pfDirPopup: NSPopUpButton?
-    private weak var pfLocalPortField: NSTextField?
-    private weak var pfRemoteHostField: NSTextField?
-    private weak var pfRemotePortField: NSTextField?
+    // Port forward add/edit monochrome modal sheet (aligned with Windows modal UX)
+    private var pfModalBackdropView: NSView?
+    private var pfModalCancelHandler: (() -> Void)?
 
     private var elapsedTimer: Timer?
     private var startedTimestampSec: TimeInterval = Date().timeIntervalSince1970
@@ -399,25 +397,35 @@ final class ViewerHudController: NSObject {
     func currentPalette() -> HudPalette { palette }
 
     func updateConfig(_ newConfig: ViewerConfig, rebuildPanelIfOpen: Bool = true) {
+        let changed = (self.config != newConfig)
         self.config = newConfig
         refreshTelemetryUI()
-        if rebuildPanelIfOpen && isPanelOpen {
+        if rebuildPanelIfOpen && isPanelOpen && changed {
             rebuildCurrentTabBody()
         }
     }
 
     func updateTheme(mode: String?, lightTheme: Bool?) {
         let modeNorm = (mode ?? "").lowercased()
+        let nextChoice: String
+        let nextPalette: HudPalette
         if modeNorm == "light" {
-            themeChoice = "light"
-            palette = .light
+            nextChoice = "light"
+            nextPalette = .light
         } else if modeNorm == "dark" {
-            themeChoice = "dark"
-            palette = .dark
+            nextChoice = "dark"
+            nextPalette = .dark
         } else if let lightTheme {
-            themeChoice = "follow"
-            palette = lightTheme ? .light : .dark
+            nextChoice = "follow"
+            nextPalette = lightTheme ? .light : .dark
+        } else {
+            return
         }
+        guard nextChoice != themeChoice || nextPalette.isLight != palette.isLight else {
+            return
+        }
+        themeChoice = nextChoice
+        palette = nextPalette
         applyPalette()
         if isPanelOpen {
             rebuildDrawerChrome()
@@ -426,11 +434,7 @@ final class ViewerHudController: NSObject {
     }
 
     func updateTelemetry(_ tm: ViewerTelemetry) {
-        let prevRoutes = telemetry.routes
-        let prevPfCount = telemetry.portForwards.count
-        let prevStatusCount = telemetry.portForwardStatuses.count
-        let prevReverseUnsup = telemetry.reverseForwardUnsupported
-        let prevRelayDisabled = telemetry.relayDisabled
+        let prevTelemetry = telemetry
         let prevNotice = telemetry.notice
 
         var merged = tm
@@ -460,12 +464,7 @@ final class ViewerHudController: NSObject {
             if activeTab == .home {
                 updateLiveHomeChrome()
             } else if activeTab == .network {
-                let structureChanged = prevPfCount != merged.portForwards.count
-                    || prevStatusCount != merged.portForwardStatuses.count
-                    || prevReverseUnsup != merged.reverseForwardUnsupported
-                    || prevRelayDisabled != merged.relayDisabled
-                    || prevRoutes != merged.routes
-                if structureChanged {
+                if hudNetworkPanelRequiresRebuild(prev: prevTelemetry, next: merged) {
                     rebuildCurrentTabBody()
                 } else {
                     updateLiveNetworkMetrics()
@@ -652,9 +651,10 @@ final class ViewerHudController: NSObject {
             expandResPicker = false
             expandScalePicker = false
             rebuildDrawerChrome()
-            rebuildCurrentTabBody()
+            rebuildCurrentTabBody(preserveScroll: false)
             installEscMonitor()
         } else {
+            closePortForwardRuleModal()
             removeEscMonitor()
         }
         delegate?.hudDidTogglePanel(open: open)
@@ -1419,10 +1419,21 @@ final class ViewerHudController: NSObject {
 
     // MARK: - Page Content Builders (Home + 5 Subpages)
 
-    private func rebuildCurrentTabBody() {
+    private func currentDrawerCardInnerWidth(cardPadX: CGFloat) -> CGFloat {
+        let cw = overlayView.bounds.width
+        let targetW: CGFloat = (cw >= 720) ? 380 : 352
+        let drawerW = (cw > 280) ? min(max(310, cw - 20), targetW) : 380
+        return max(240, drawerW - 24 - cardPadX * 2)
+    }
+
+    private func rebuildCurrentTabBody(preserveScroll: Bool = true) {
+        let savedOriginY = drawerBodyScroll.contentView.bounds.origin.y
         liveBitrateValueLabel = nil
         liveMetricValueLabels.removeAll()
         liveMetricDetailLabels.removeAll()
+        liveRouteRowViews.removeAll()
+        livePortForwardNavRow = nil
+        livePortForwardStatusLabels.removeAll()
 
         for view in drawerBodyStack.arrangedSubviews {
             drawerBodyStack.removeArrangedSubview(view)
@@ -1439,7 +1450,14 @@ final class ViewerHudController: NSObject {
         }
 
         updateDrawerGeometry()
-        drawerBodyScroll.documentView?.scroll(.zero)
+        drawerBodyScroll.layoutSubtreeIfNeeded()
+        let clipView = drawerBodyScroll.contentView
+        let docH = drawerBodyHost.bounds.height
+        let clipH = clipView.bounds.height
+        let maxY = max(0, docH - clipH)
+        let targetY = preserveScroll ? min(max(0, savedOriginY), maxY) : 0
+        clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+        drawerBodyScroll.reflectScrolledClipView(clipView)
     }
 
     private func addSectionTitle(_ title: String) {
@@ -1491,7 +1509,7 @@ final class ViewerHudController: NSObject {
         expandResPicker = false
         expandScalePicker = false
         rebuildDrawerChrome()
-        rebuildCurrentTabBody()
+        rebuildCurrentTabBody(preserveScroll: false)
     }
 
     // MARK: - PAGE 0: HOME
@@ -1575,7 +1593,10 @@ final class ViewerHudController: NSObject {
                     self?.showToast("已同步当前剪贴板文本")
                 }
                 row.distribution = .fillProportionally
-                [cmdBtn, tabBtn, spotBtn, clipBtn].forEach { row.addArrangedSubview($0) }
+                [cmdBtn, tabBtn, spotBtn, clipBtn].forEach {
+                    $0.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                    row.addArrangedSubview($0)
+                }
             } else {
                 let winBtn = CallbackButton.pill("Win 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
@@ -1587,6 +1608,7 @@ final class ViewerHudController: NSObject {
                     self?.delegate?.hudDidRequestSyncClipboard()
                     self?.showToast("已同步当前剪贴板文本")
                 }
+                row.distribution = .fill
                 [winBtn, cadBtn, clipBtn].forEach { row.addArrangedSubview($0) }
                 cadBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.25 / 0.90).isActive = true
                 clipBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.05 / 0.90).isActive = true
@@ -1681,7 +1703,7 @@ final class ViewerHudController: NSObject {
                         self.rebuildCurrentTabBody()
                     }
                 }
-                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: 332))
+                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
             }
 
             let scaleVal = (config.scalePercent <= 0) ? "默认 (100%)" : "\(config.scalePercent)%"
@@ -1714,7 +1736,7 @@ final class ViewerHudController: NSObject {
                         self.rebuildCurrentTabBody()
                     }
                 }
-                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: 332))
+                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
             }
 
             addDividedRows(items, into: stack)
@@ -1738,16 +1760,11 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(fpsBar)
                 fpsBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                let brHeader = NSStackView()
-                brHeader.orientation = .horizontal
-                brHeader.distribution = .equalSpacing
-                brHeader.translatesAutoresizingMaskIntoConstraints = false
                 let brLeft = HudUiFactory.makeLabel("目标码率", size: 12.5, weight: .regular, color: palette.textPrimary)
                 let brText = config.targetBitrateMbps <= 0 ? "自动" : "\(config.targetBitrateMbps) Mbps"
                 let brRight = HudUiFactory.makeLabel(brText, size: 12, weight: .medium, color: palette.textSecondary, monospaced: true)
                 liveBitrateValueLabel = brRight
-                brHeader.addArrangedSubview(brLeft)
-                brHeader.addArrangedSubview(brRight)
+                let brHeader = HudUiFactory.makeSplitRow(left: brLeft, right: brRight)
                 stack.addArrangedSubview(brHeader)
                 brHeader.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1766,7 +1783,7 @@ final class ViewerHudController: NSObject {
                         self.rebuildCurrentTabBody()
                     }
                 }
-                let brWrap = makeWrapChipGrid(buttons: brChips, maxWidth: 332)
+                let brWrap = makeWrapChipGrid(buttons: brChips, maxWidth: currentDrawerCardInnerWidth(cardPadX: 12))
                 stack.addArrangedSubview(brWrap)
                 brWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1825,35 +1842,7 @@ final class ViewerHudController: NSObject {
                     self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
                     self.rebuildCurrentTabBody()
                 }
-                let dynRow = HudUiFactory.makeToggleRow(
-                    title: "动态分辨率自适应窗口",
-                    subtitle: "窗口缩放或全屏切换时自动适配远程桌面尺寸",
-                    isOn: config.dynamicResolution,
-                    palette: palette
-                ) { [weak self] on in
-                    guard let self else { return }
-                    self.config.dynamicResolution = on
-                    if on {
-                        self.config.width = 0
-                        self.config.height = 0
-                    }
-                    self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                    self.rebuildCurrentTabBody()
-                }
-                let idrWrap = NSView()
-                idrWrap.translatesAutoresizingMaskIntoConstraints = false
-                let idrBtn = CallbackButton.pill("重发关键帧 (IDR)", palette: palette, isActionChip: true, fontSize: 12, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestIDR()
-                    self?.showToast("已请求刷新画面关键帧")
-                }
-                idrWrap.addSubview(idrBtn)
-                NSLayoutConstraint.activate([
-                    idrBtn.topAnchor.constraint(equalTo: idrWrap.topAnchor, constant: 8),
-                    idrBtn.bottomAnchor.constraint(equalTo: idrWrap.bottomAnchor, constant: -6),
-                    idrBtn.leadingAnchor.constraint(equalTo: idrWrap.leadingAnchor),
-                    idrBtn.trailingAnchor.constraint(equalTo: idrWrap.trailingAnchor),
-                ])
-                addDividedRows([vddRow, dynRow, idrWrap], into: stack)
+                addDividedRows([vddRow], into: stack)
             }
         }
     }
@@ -1903,21 +1892,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            let lockBtnWrap = NSView()
-            lockBtnWrap.translatesAutoresizingMaskIntoConstraints = false
-            let lockNowBtn = CallbackButton.pill("立即锁定远程桌面屏幕", palette: palette, isActionChip: true, fontSize: 12, minHeight: 32) { [weak self] in
-                self?.delegate?.hudDidRequestSpecialAction(SpecialAction.disconnectLock)
-                self?.showToast("已发送远程锁屏指令")
-            }
-            lockBtnWrap.addSubview(lockNowBtn)
-            NSLayoutConstraint.activate([
-                lockNowBtn.topAnchor.constraint(equalTo: lockBtnWrap.topAnchor, constant: 8),
-                lockNowBtn.bottomAnchor.constraint(equalTo: lockBtnWrap.bottomAnchor, constant: -6),
-                lockNowBtn.leadingAnchor.constraint(equalTo: lockBtnWrap.leadingAnchor),
-                lockNowBtn.trailingAnchor.constraint(equalTo: lockBtnWrap.trailingAnchor),
-            ])
-
-            addDividedRows([privRow, lockRow, lockBtnWrap], into: stack)
+            addDividedRows([privRow, lockRow], into: stack)
         }
     }
 
@@ -1996,18 +1971,17 @@ final class ViewerHudController: NSObject {
         if !telemetry.routes.isEmpty {
             addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 10, spacing: 6) { stack in
                 let reachCount = telemetry.routes.filter(\.reachable).count
-                let hdrRow = NSStackView()
-                hdrRow.orientation = .horizontal
-                hdrRow.distribution = .equalSpacing
-                hdrRow.translatesAutoresizingMaskIntoConstraints = false
-                hdrRow.addArrangedSubview(HudUiFactory.makeLabel("线路质量监测", size: 11.5, weight: .medium, color: palette.textMuted))
-                hdrRow.addArrangedSubview(HudUiFactory.makeLabel("\(reachCount) 条可达", size: 11.5, weight: .medium, color: palette.textSecondary))
+                let hdrRow = HudUiFactory.makeSplitRow(
+                    left: HudUiFactory.makeLabel("线路质量监测", size: 11.5, weight: .medium, color: palette.textMuted),
+                    right: HudUiFactory.makeLabel("\(reachCount) 条可达", size: 11.5, weight: .medium, color: palette.textSecondary)
+                )
                 stack.addArrangedSubview(hdrRow)
                 hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
                 let sorted = hudSortRoutesForDisplay(telemetry.routes).prefix(8)
                 for rt in sorted {
                     let rowView = makeRouteMonitorRow(rt)
+                    liveRouteRowViews[hudRouteStructuralKey(rt)] = rowView
                     stack.addArrangedSubview(rowView)
                     rowView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 }
@@ -2015,22 +1989,9 @@ final class ViewerHudController: NSObject {
         }
 
         addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 6, spacing: 8) { stack in
-            let rules = telemetry.portForwards
-            let statuses = telemetry.portForwardStatuses
-            let enabledCount = rules.filter(\.enabled).count
-            let activeCount = statuses.filter(\.active).count
-            let pfSub: String
-            if expandPortForward {
-                pfSub = "已配置 \(rules.count) 条 · 收起"
-            } else if rules.isEmpty {
-                pfSub = "未配置 · 点击展开"
-            } else {
-                pfSub = "运行 \(activeCount)/\(enabledCount) 条 · 点击展开"
-            }
-
             let navRow = HudNavRowView(
                 title: "TCP 端口映射",
-                value: pfSub,
+                value: formatPortForwardNavSummary(),
                 expandedChevron: expandPortForward,
                 palette: palette,
                 height: 38
@@ -2038,6 +1999,7 @@ final class ViewerHudController: NSObject {
                 self?.expandPortForward.toggle()
                 self?.rebuildCurrentTabBody()
             }
+            livePortForwardNavRow = navRow
             stack.addArrangedSubview(navRow)
             navRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -2050,11 +2012,21 @@ final class ViewerHudController: NSObject {
         }
     }
 
-    private func makeRouteMonitorRow(_ rt: ViewerRouteItem) -> NSView {
-        let labelPart = rt.label.isEmpty ? rt.kind : rt.label
-        let nodePart = hudFormatRouteNodeDisplay(rt)
-        let title = nodePart.isEmpty ? labelPart : "\(labelPart) · \(nodePart)"
+    private func formatPortForwardNavSummary() -> String {
+        let rules = telemetry.portForwards
+        let statuses = telemetry.portForwardStatuses
+        let enabledCount = rules.filter(\.enabled).count
+        let activeCount = statuses.filter(\.active).count
+        if expandPortForward {
+            return "已配置 \(rules.count) 条 · 收起"
+        }
+        if rules.isEmpty {
+            return "未配置 · 点击展开"
+        }
+        return "运行 \(activeCount)/\(enabledCount) 条 · 点击展开"
+    }
 
+    private func formatRouteDisplayMetrics(_ rt: ViewerRouteItem) -> (rightText: String, dotColor: NSColor) {
         let metText: String
         if rt.relayDisabled == true {
             metText = "无中继服务"
@@ -2075,12 +2047,20 @@ final class ViewerHudController: NSObject {
         } else {
             dotColor = palette.statusDanger
         }
+        return (rightText, dotColor)
+    }
+
+    private func makeRouteMonitorRow(_ rt: ViewerRouteItem) -> RouteMonitorRowView {
+        let labelPart = rt.label.isEmpty ? rt.kind : rt.label
+        let nodePart = hudFormatRouteNodeDisplay(rt)
+        let title = nodePart.isEmpty ? labelPart : "\(labelPart) · \(nodePart)"
+        let display = formatRouteDisplayMetrics(rt)
 
         let clickable = !rt.current && (rt.reachable || rt.relayDisabled == true)
         return RouteMonitorRowView(
             title: title,
-            rightText: rightText,
-            dotColor: dotColor,
+            rightText: display.rightText,
+            dotColor: display.dotColor,
             isActive: rt.current,
             isReachable: rt.reachable,
             clickable: clickable,
@@ -2106,6 +2086,21 @@ final class ViewerHudController: NSObject {
         showToast("正在切换到：\(label)")
     }
 
+    private func formatPortForwardRuleStatus(_ rule: ViewerPortForwardRule, status st: ViewerPortForwardStatus?) -> (text: String, color: NSColor) {
+        if !rule.enabled {
+            return ("已停用", palette.textMuted)
+        }
+        if let err = st?.error, !err.isEmpty {
+            return (err, palette.statusDanger)
+        }
+        if st?.active == true {
+            let tx = hudFormatBytesTotal(st?.bytesTx ?? 0)
+            let rx = hudFormatBytesTotal(st?.bytesRx ?? 0)
+            return ("运行中 · \(st?.activeConns ?? 0)连接 · ↑\(tx) ↓\(rx)", palette.statusSuccess)
+        }
+        return ("正在同步映射...", palette.statusWarning)
+    }
+
     private func buildPortForwardExpandedContent(into stack: NSStackView) {
         if config.transportMode == "DIRECT_TCP" {
             let note = HudUiFactory.makeWrappingLabel(
@@ -2114,11 +2109,17 @@ final class ViewerHudController: NSObject {
                 color: palette.textMuted
             )
             stack.addArrangedSubview(note)
+            note.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
             return
         }
 
-        let tip = HudUiFactory.makeLabel("仅绑定 127.0.0.1，修改实时热生效", size: 11, color: palette.textMuted)
-        stack.addArrangedSubview(tip)
+        let tipLbl = HudUiFactory.makeWrappingLabel("仅绑定 127.0.0.1，修改实时热生效", size: 11, color: palette.textMuted)
+        let addBtn = CallbackButton.pill("+ 新增规则", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 26) { [weak self] in
+            self?.openPortForwardRuleModal(editing: nil)
+        }
+        let headerRow = HudUiFactory.makeSplitRow(left: tipLbl, right: addBtn)
+        stack.addArrangedSubview(headerRow)
+        headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
         if telemetry.reverseForwardUnsupported {
             let warn = HudUiFactory.makeWrappingLabel(
@@ -2127,12 +2128,18 @@ final class ViewerHudController: NSObject {
                 color: palette.statusWarning
             )
             stack.addArrangedSubview(warn)
+            warn.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
         }
 
         let statuses = Dictionary(uniqueKeysWithValues: telemetry.portForwardStatuses.map { ($0.ruleId, $0) })
         if telemetry.portForwards.isEmpty {
-            let empty = HudUiFactory.makeWrappingLabel("暂无映射规则，请在下方添加正向或反向端口映射。", size: 11.5, color: palette.textMuted)
+            let empty = HudUiFactory.makeWrappingLabel(
+                "暂无映射规则，点击右上角「+ 新增规则」添加正向或反向端口映射。",
+                size: 11.5,
+                color: palette.textMuted
+            )
             stack.addArrangedSubview(empty)
+            empty.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
         } else {
             for (idx, rule) in telemetry.portForwards.enumerated() {
                 let st = statuses[rule.id]
@@ -2144,24 +2151,7 @@ final class ViewerHudController: NSObject {
                 let mappingDesc = isRev
                     ? "被控端 127.0.0.1:\(rule.remotePort) -> 控制端 \(lHost):\(rule.localPort)"
                     : "控制端 127.0.0.1:\(rule.localPort) -> 被控端 \(rHost):\(rule.remotePort)"
-
-                let statusText: String
-                let statusColor: NSColor
-                if !rule.enabled {
-                    statusText = "已停用"
-                    statusColor = palette.textMuted
-                } else if let err = st?.error, !err.isEmpty {
-                    statusText = err
-                    statusColor = palette.statusDanger
-                } else if st?.active == true {
-                    let tx = hudFormatBytesTotal(st?.bytesTx ?? 0)
-                    let rx = hudFormatBytesTotal(st?.bytesRx ?? 0)
-                    statusText = "运行中 · \(st?.activeConns ?? 0)连接 · ↑\(tx) ↓\(rx)"
-                    statusColor = palette.statusSuccess
-                } else {
-                    statusText = "正在同步映射..."
-                    statusColor = palette.statusWarning
-                }
+                let stFmt = formatPortForwardRuleStatus(rule, status: st)
 
                 let ruleCard = HudUiFactory.makeCardContainer(palette: palette, elevated: false, cornerRadius: 8)
                 let inner = NSStackView()
@@ -2170,6 +2160,7 @@ final class ViewerHudController: NSObject {
                 inner.spacing = 4
                 inner.translatesAutoresizingMaskIntoConstraints = false
 
+                var swRowRef: HudToggleRowView?
                 let swRow = HudUiFactory.makeToggleRow(
                     title: titlePrefix + ruleName,
                     subtitle: mappingDesc,
@@ -2178,30 +2169,42 @@ final class ViewerHudController: NSObject {
                 ) { [weak self] on in
                     guard let self else { return }
                     var updated = self.telemetry.portForwards
-                    if let pos = updated.firstIndex(where: { $0.id == rule.id }) {
-                        updated[pos].enabled = on
-                        self.telemetry.portForwards = updated
-                        self.delegate?.hudDidRequestPortForwards(updated)
+                    guard let pos = updated.firstIndex(where: { $0.id == rule.id }) else { return }
+                    updated[pos].enabled = on
+                    let normalized = hudNormalizePortForwardRules(updated)
+                    if let err = hudValidatePortForwardRules(normalized) {
+                        swRowRef?.setOn(!on, animated: true)
+                        self.showToast(err)
+                        return
                     }
+                    self.telemetry.portForwards = normalized
+                    self.delegate?.hudDidRequestPortForwards(normalized)
+                    self.rebuildCurrentTabBody()
                 }
+                swRowRef = swRow
                 inner.addArrangedSubview(swRow)
                 swRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
 
-                let footer = NSStackView()
-                footer.orientation = .horizontal
-                footer.distribution = .equalSpacing
-                footer.alignment = .centerY
-                footer.translatesAutoresizingMaskIntoConstraints = false
-                let stLbl = HudUiFactory.makeLabel(statusText, size: 11, color: statusColor)
-                let delBtn = CallbackButton.pill("删除", palette: palette, destructive: true, fontSize: 11, minHeight: 24) { [weak self] in
+                let stLbl = HudUiFactory.makeLabel(stFmt.text, size: 11, color: stFmt.color)
+                livePortForwardStatusLabels[rule.id] = stLbl
+
+                let editBtn = CallbackButton.pill("编辑", palette: palette, isActionChip: true, fontSize: 11, minHeight: 24) { [weak self] in
+                    self?.openPortForwardRuleModal(editing: rule)
+                }
+                let delBtn = CallbackButton.pill("删除", palette: palette, isActionChip: true, fontSize: 11, minHeight: 24) { [weak self] in
                     guard let self else { return }
-                    let updated = self.telemetry.portForwards.filter { $0.id != rule.id }
+                    let updated = hudNormalizePortForwardRules(self.telemetry.portForwards.filter { $0.id != rule.id })
                     self.telemetry.portForwards = updated
                     self.delegate?.hudDidRequestPortForwards(updated)
                     self.rebuildCurrentTabBody()
                 }
-                footer.addArrangedSubview(stLbl)
-                footer.addArrangedSubview(delBtn)
+                let actionBtns = NSStackView(views: [editBtn, delBtn])
+                actionBtns.orientation = .horizontal
+                actionBtns.alignment = .centerY
+                actionBtns.spacing = 6
+                actionBtns.translatesAutoresizingMaskIntoConstraints = false
+
+                let footer = HudUiFactory.makeSplitRow(left: stLbl, right: actionBtns)
                 inner.addArrangedSubview(footer)
                 footer.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
 
@@ -2216,76 +2219,414 @@ final class ViewerHudController: NSObject {
                 ruleCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
+    }
 
-        let nameField = NSTextField(string: "")
-        nameField.placeholderString = "名称(可选)"
-        let dirPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        dirPopup.addItem(withTitle: "正向(本地→远端)")
-        dirPopup.addItem(withTitle: "反向(远端→本地)")
-        if telemetry.reverseForwardUnsupported {
-            dirPopup.item(at: 1)?.isEnabled = false
-        }
-        let localPortField = NSTextField(string: "")
-        localPortField.placeholderString = "本地端口"
-        let remoteHostField = NSTextField(string: "127.0.0.1")
-        remoteHostField.placeholderString = "目标IP"
-        let remotePortField = NSTextField(string: "")
-        remotePortField.placeholderString = "目标端口"
+    private func closePortForwardRuleModal() {
+        pfModalBackdropView?.removeFromSuperview()
+        pfModalBackdropView = nil
+        pfModalCancelHandler = nil
+    }
 
-        [nameField, localPortField, remoteHostField, remotePortField].forEach {
-            $0.font = NSFont.systemFont(ofSize: 11)
-            $0.translatesAutoresizingMaskIntoConstraints = false
+    private func openPortForwardRuleModal(editing: ViewerPortForwardRule?) {
+        closePortForwardRuleModal()
+
+        let isEdit = (editing != nil)
+        var isReverse = (editing?.direction == "reverse")
+        if !isEdit && telemetry.reverseForwardUnsupported {
+            isReverse = false
         }
 
-        let addRow1 = NSStackView(views: [nameField, dirPopup])
-        addRow1.orientation = .horizontal
-        addRow1.spacing = 6
+        let backdrop = NSView()
+        backdrop.wantsLayer = true
+        backdrop.layer?.backgroundColor = palette.scrim.cgColor
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
 
-        let addRow2 = NSStackView(views: [localPortField, remoteHostField, remotePortField])
-        addRow2.orientation = .horizontal
-        addRow2.spacing = 6
+        let card = PanelRootView()
+        card.wantsLayer = true
+        card.layer?.backgroundColor = palette.panelSurface.cgColor
+        card.layer?.borderColor = palette.panelBorder.cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.cornerRadius = 14
+        card.layer?.shadowColor = NSColor.black.cgColor
+        card.layer?.shadowOpacity = 0.40
+        card.layer?.shadowRadius = 18
+        card.layer?.shadowOffset = NSSize(width: 0, height: -4)
+        card.translatesAutoresizingMaskIntoConstraints = false
 
-        let addBtn = CallbackButton.pill("+ 新增规则", palette: palette, accentFill: true, fontSize: 11.5, minHeight: 28) { [weak self] in
+        let titleLbl = HudUiFactory.makeLabel(
+            isEdit ? "编辑 TCP 端口映射规则" : "新增 TCP 端口映射规则",
+            size: 15,
+            weight: .semibold,
+            color: palette.textPrimary
+        )
+        let subLbl = HudUiFactory.makeLabel(
+            "仅绑定 127.0.0.1 回环地址 · 保存后实时热生效",
+            size: 11.5,
+            weight: .regular,
+            color: palette.textMuted
+        )
+        let closeXBtn = CallbackButton.make(
+            title: "取消",
+            palette: palette,
+            variant: .text,
+            fontSize: 12,
+            cornerRadius: 7,
+            minHeight: 26
+        ) { [weak self] in
+            self?.closePortForwardRuleModal()
+        }
+        let headerRow = HudUiFactory.makeSplitRow(left: titleLbl, right: closeXBtn)
+        let headerDiv = HudUiFactory.makeDivider(palette: palette)
+
+        let formCard = HudUiFactory.makeCardContainer(palette: palette, elevated: false, cornerRadius: 11)
+        let formStack = NSStackView()
+        formStack.orientation = .vertical
+        formStack.alignment = .leading
+        formStack.spacing = 10
+        formStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let dirTitleLbl = HudUiFactory.makeLabel("映射方向", size: 11.5, weight: .medium, color: palette.textSecondary)
+        let reverseAllowed = isEdit || !telemetry.reverseForwardUnsupported
+
+        let defaultHost: String
+        if let editing {
+            let h = isReverse ? (editing.localHost ?? "") : (editing.remoteHost ?? "")
+            defaultHost = h.isEmpty ? "127.0.0.1" : h
+        } else {
+            defaultHost = "127.0.0.1"
+        }
+
+        let nameTitleLbl = HudUiFactory.makeLabel("规则名称（可选）", size: 11.5, weight: .medium, color: palette.textSecondary)
+        let nameField = HudMonochromeTextField(
+            text: editing?.name ?? "",
+            placeholder: "例如 Web / SSH / MySQL",
+            palette: palette
+        )
+
+        let localPortTitleLbl = HudUiFactory.makeLabel("", size: 11.5, weight: .medium, color: palette.textSecondary)
+        let remotePortTitleLbl = HudUiFactory.makeLabel("", size: 11.5, weight: .medium, color: palette.textSecondary)
+        let arrowLbl = HudUiFactory.makeLabel("→", size: 14, weight: .semibold, color: palette.textMuted)
+        arrowLbl.alignment = .center
+
+        let lpText = (editing?.localPort ?? 0) > 0 ? "\(editing!.localPort)" : ""
+        let rpText = (editing?.remotePort ?? 0) > 0 ? "\(editing!.remotePort)" : ""
+        let localPortField = HudMonochromeTextField(
+            text: lpText,
+            placeholder: "如 18080",
+            palette: palette,
+            monospaced: true
+        )
+        let remotePortField = HudMonochromeTextField(
+            text: rpText,
+            placeholder: "如 8080",
+            palette: palette,
+            monospaced: true
+        )
+
+        let hostTitleLbl = HudUiFactory.makeLabel("", size: 11.5, weight: .medium, color: palette.textSecondary)
+        let hostField = HudMonochromeTextField(
+            text: defaultHost,
+            placeholder: "127.0.0.1",
+            palette: palette,
+            monospaced: true
+        )
+
+        let previewBox = HudUiFactory.makeCardContainer(palette: palette, elevated: true, cornerRadius: 8)
+        let previewLbl = HudUiFactory.makeWrappingLabel("", size: 11, weight: .regular, color: palette.textSecondary)
+        previewBox.addSubview(previewLbl)
+        NSLayoutConstraint.activate([
+            previewLbl.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 8),
+            previewLbl.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -8),
+            previewLbl.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 10),
+            previewLbl.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -10),
+        ])
+
+        let errBox = NSView()
+        errBox.wantsLayer = true
+        errBox.layer?.backgroundColor = palette.dangerCardBg.cgColor
+        errBox.layer?.borderColor = palette.dangerCardBorder.cgColor
+        errBox.layer?.borderWidth = 1
+        errBox.layer?.cornerRadius = 8
+        errBox.isHidden = true
+        errBox.translatesAutoresizingMaskIntoConstraints = false
+        let errLbl = HudUiFactory.makeWrappingLabel("", size: 11.5, weight: .medium, color: palette.statusDanger)
+        errBox.addSubview(errLbl)
+        NSLayoutConstraint.activate([
+            errLbl.topAnchor.constraint(equalTo: errBox.topAnchor, constant: 7),
+            errLbl.bottomAnchor.constraint(equalTo: errBox.bottomAnchor, constant: -7),
+            errLbl.leadingAnchor.constraint(equalTo: errBox.leadingAnchor, constant: 10),
+            errLbl.trailingAnchor.constraint(equalTo: errBox.trailingAnchor, constant: -10),
+        ])
+
+        let showInlineError: (String?) -> Void = { [weak errLbl, weak errBox] msg in
+            guard let errLbl, let errBox else { return }
+            if let msg, !msg.isEmpty {
+                errLbl.stringValue = msg
+                errBox.isHidden = false
+            } else {
+                errLbl.stringValue = ""
+                errBox.isHidden = true
+            }
+        }
+
+        let refreshDynamicCopy = { [weak localPortField, weak remotePortField, weak hostField, weak localPortTitleLbl, weak remotePortTitleLbl, weak arrowLbl, weak hostTitleLbl, weak previewLbl] in
+            let lpStr = localPortField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rpStr = remotePortField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hostStr = hostField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let lpDisp = lpStr.isEmpty ? "控制端端口" : lpStr
+            let rpDisp = rpStr.isEmpty ? "被控端端口" : rpStr
+            let hDisp = hostStr.isEmpty ? "127.0.0.1" : hostStr
+
+            if isReverse {
+                localPortTitleLbl?.stringValue = "控制端端口（目标）"
+                remotePortTitleLbl?.stringValue = "被控端端口（监听）"
+                arrowLbl?.stringValue = "←"
+                hostTitleLbl?.stringValue = "控制端目标地址（通常 127.0.0.1）"
+                previewLbl?.stringValue = "被控端监听 127.0.0.1:\(rpDisp)  →  转发至 本机 \(hDisp):\(lpDisp)"
+            } else {
+                localPortTitleLbl?.stringValue = "控制端端口（监听）"
+                remotePortTitleLbl?.stringValue = "被控端端口（目标）"
+                arrowLbl?.stringValue = "→"
+                hostTitleLbl?.stringValue = "被控端目标地址（通常 127.0.0.1）"
+                previewLbl?.stringValue = "控制端监听 127.0.0.1:\(lpDisp)  →  转发至 被控端 \(hDisp):\(rpDisp)"
+            }
+        }
+
+        weak var dirBarRef: HudSegmentedBar?
+        let dirBar = HudSegmentedBar(
+            options: [
+                HudSegmentedBar.Option(title: "正向（本地 → 远端）", selected: !isReverse) {
+                    isReverse = false
+                    dirBarRef?.setSelectedIndex(0)
+                    showInlineError(nil)
+                    refreshDynamicCopy()
+                },
+                HudSegmentedBar.Option(title: "反向（远端 → 本地）", selected: isReverse, enabled: reverseAllowed) {
+                    isReverse = true
+                    dirBarRef?.setSelectedIndex(1)
+                    showInlineError(nil)
+                    refreshDynamicCopy()
+                },
+            ],
+            palette: palette
+        )
+        dirBarRef = dirBar
+
+        let submitRule = { [weak self, weak nameField, weak localPortField, weak remotePortField, weak hostField] in
             guard let self else { return }
-            let lp = Int(self.pfLocalPortField?.stringValue.trimmingCharacters(in: .whitespaces) ?? "") ?? 0
-            let rp = Int(self.pfRemotePortField?.stringValue.trimmingCharacters(in: .whitespaces) ?? "") ?? 0
-            guard (1...65535).contains(lp), (1...65535).contains(rp) else {
-                self.showToast("请输入有效的端口号 (1-65535)")
+            if isReverse && self.telemetry.reverseForwardUnsupported && !isEdit {
+                showInlineError("当前被控端版本暂不支持反向端口映射")
                 return
             }
-            let isReverse = self.pfDirPopup?.indexOfSelectedItem == 1
-            let hostText = self.pfRemoteHostField?.stringValue.trimmingCharacters(in: .whitespaces)
-            let cleanHost = (hostText?.isEmpty == false) ? hostText! : "127.0.0.1"
-            let rule = ViewerPortForwardRule(
-                id: UUID().uuidString.lowercased(),
-                name: self.pfNameField?.stringValue.trimmingCharacters(in: .whitespaces),
+            let lpStr = localPortField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rpStr = remotePortField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let lp = Int(lpStr), let rp = Int(rpStr), (1...65535).contains(lp), (1...65535).contains(rp) else {
+                showInlineError("请填写 1 ~ 65535 之间的有效端口号")
+                return
+            }
+            let nameStr = nameField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hostRaw = hostField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let targetHost = hostRaw.isEmpty ? "127.0.0.1" : hostRaw
+            let ruleId = (editing?.id.isEmpty == false) ? editing!.id : "pf-\(UUID().uuidString.prefix(8).lowercased())"
+            let newRule = ViewerPortForwardRule(
+                id: ruleId,
+                name: nameStr.isEmpty ? nil : nameStr,
                 direction: isReverse ? "reverse" : "forward",
-                enabled: true,
+                enabled: editing?.enabled ?? true,
                 localPort: lp,
                 remotePort: rp,
-                remoteHost: isReverse ? nil : cleanHost,
-                localHost: isReverse ? cleanHost : nil
+                remoteHost: isReverse ? "127.0.0.1" : targetHost,
+                localHost: isReverse ? targetHost : "127.0.0.1"
             )
-            self.telemetry.portForwards.append(rule)
-            self.delegate?.hudDidRequestPortForwards(self.telemetry.portForwards)
+            var candidate = self.telemetry.portForwards
+            if isEdit, let idx = candidate.firstIndex(where: { $0.id == ruleId }) {
+                candidate[idx] = newRule
+            } else {
+                candidate.append(newRule)
+            }
+            let normalized = hudNormalizePortForwardRules(candidate)
+            if let errMsg = hudValidatePortForwardRules(normalized) {
+                showInlineError(errMsg)
+                return
+            }
+            self.telemetry.portForwards = normalized
+            self.delegate?.hudDidRequestPortForwards(normalized)
+            self.closePortForwardRuleModal()
             self.rebuildCurrentTabBody()
-            self.showToast("已下发端口映射规则 :\(lp) ↔ :\(rp)")
+            self.showToast(isEdit ? "已保存端口映射规则" : "已新增端口映射规则 :\(lp) ↔ :\(rp)")
         }
 
-        pfNameField = nameField
-        pfDirPopup = dirPopup
-        pfLocalPortField = localPortField
-        pfRemoteHostField = remoteHostField
-        pfRemotePortField = remotePortField
+        [nameField, localPortField, remotePortField, hostField].forEach { field in
+            field.onTextChanged = { _ in
+                showInlineError(nil)
+                refreshDynamicCopy()
+            }
+            field.onSubmit = submitRule
+            field.onCancel = { [weak self] in
+                self?.closePortForwardRuleModal()
+            }
+        }
+        nameField.textField.nextKeyView = localPortField.textField
+        localPortField.textField.nextKeyView = remotePortField.textField
+        remotePortField.textField.nextKeyView = hostField.textField
+        hostField.textField.nextKeyView = nameField.textField
 
-        stack.addArrangedSubview(addRow1)
-        stack.addArrangedSubview(addRow2)
-        stack.addArrangedSubview(addBtn)
-        addRow1.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        addRow2.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        // 2-column Port Grid with centered direction arrow aligned vertically to inputs
+        let portGrid = NSView()
+        portGrid.translatesAutoresizingMaskIntoConstraints = false
+        portGrid.addSubview(localPortTitleLbl)
+        portGrid.addSubview(remotePortTitleLbl)
+        portGrid.addSubview(localPortField)
+        portGrid.addSubview(arrowLbl)
+        portGrid.addSubview(remotePortField)
+        NSLayoutConstraint.activate([
+            localPortTitleLbl.topAnchor.constraint(equalTo: portGrid.topAnchor),
+            localPortTitleLbl.leadingAnchor.constraint(equalTo: localPortField.leadingAnchor),
+            localPortTitleLbl.trailingAnchor.constraint(lessThanOrEqualTo: localPortField.trailingAnchor),
+
+            remotePortTitleLbl.topAnchor.constraint(equalTo: portGrid.topAnchor),
+            remotePortTitleLbl.leadingAnchor.constraint(equalTo: remotePortField.leadingAnchor),
+            remotePortTitleLbl.trailingAnchor.constraint(lessThanOrEqualTo: remotePortField.trailingAnchor),
+
+            localPortField.topAnchor.constraint(equalTo: localPortTitleLbl.bottomAnchor, constant: 5),
+            localPortField.leadingAnchor.constraint(equalTo: portGrid.leadingAnchor),
+            localPortField.bottomAnchor.constraint(equalTo: portGrid.bottomAnchor),
+
+            arrowLbl.leadingAnchor.constraint(equalTo: localPortField.trailingAnchor, constant: 6),
+            arrowLbl.trailingAnchor.constraint(equalTo: remotePortField.leadingAnchor, constant: -6),
+            arrowLbl.widthAnchor.constraint(equalToConstant: 18),
+            arrowLbl.centerYAnchor.constraint(equalTo: localPortField.centerYAnchor),
+
+            remotePortField.topAnchor.constraint(equalTo: localPortField.topAnchor),
+            remotePortField.trailingAnchor.constraint(equalTo: portGrid.trailingAnchor),
+            remotePortField.widthAnchor.constraint(equalTo: localPortField.widthAnchor),
+            remotePortField.bottomAnchor.constraint(equalTo: portGrid.bottomAnchor),
+        ])
+
+        formStack.addArrangedSubview(dirTitleLbl)
+        formStack.addArrangedSubview(dirBar)
+        dirBar.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
+
+        if telemetry.reverseForwardUnsupported {
+            let warnLbl = HudUiFactory.makeWrappingLabel(
+                "被控端版本较旧，仅支持正向映射（控制端 → 被控端）",
+                size: 11,
+                color: palette.statusWarning
+            )
+            formStack.addArrangedSubview(warnLbl)
+            warnLbl.widthAnchor.constraint(lessThanOrEqualTo: formStack.widthAnchor).isActive = true
+        }
+
+        formStack.addArrangedSubview(nameTitleLbl)
+        formStack.addArrangedSubview(nameField)
+        nameField.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
+
+        formStack.addArrangedSubview(portGrid)
+        portGrid.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
+
+        formStack.addArrangedSubview(hostTitleLbl)
+        formStack.addArrangedSubview(hostField)
+        hostField.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
+
+        formStack.addArrangedSubview(previewBox)
+        previewBox.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
+
+        formCard.addSubview(formStack)
+        NSLayoutConstraint.activate([
+            formStack.topAnchor.constraint(equalTo: formCard.topAnchor, constant: 12),
+            formStack.bottomAnchor.constraint(equalTo: formCard.bottomAnchor, constant: -12),
+            formStack.leadingAnchor.constraint(equalTo: formCard.leadingAnchor, constant: 12),
+            formStack.trailingAnchor.constraint(equalTo: formCard.trailingAnchor, constant: -12),
+        ])
+
+        let cancelBtn = CallbackButton.pill("取消", palette: palette, isActionChip: true, fontSize: 12, minHeight: 34) { [weak self] in
+            self?.closePortForwardRuleModal()
+        }
+        let saveBtn = CallbackButton.pill("保存规则", palette: palette, accentFill: true, fontSize: 12, minHeight: 34) {
+            submitRule()
+        }
+        cancelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
+        saveBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+
+        let btnSpacer = NSView()
+        btnSpacer.translatesAutoresizingMaskIntoConstraints = false
+        btnSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let btnRow = NSStackView(views: [btnSpacer, cancelBtn, saveBtn])
+        btnRow.orientation = .horizontal
+        btnRow.distribution = .fill
+        btnRow.alignment = .centerY
+        btnRow.spacing = 8
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let outerStack = NSStackView()
+        outerStack.orientation = .vertical
+        outerStack.alignment = .leading
+        outerStack.spacing = 10
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        outerStack.addArrangedSubview(headerRow)
+        outerStack.addArrangedSubview(subLbl)
+        outerStack.addArrangedSubview(headerDiv)
+        outerStack.addArrangedSubview(formCard)
+        outerStack.addArrangedSubview(errBox)
+        outerStack.addArrangedSubview(btnRow)
+
+        [headerRow, headerDiv, formCard, errBox, btnRow].forEach {
+            $0.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+        }
+
+        card.addSubview(outerStack)
+        backdrop.addSubview(card)
+        overlayView.addSubview(backdrop, positioned: .below, relativeTo: toastView)
+
+        let prefWidth = card.widthAnchor.constraint(equalToConstant: 400)
+        prefWidth.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: overlayView.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: overlayView.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: overlayView.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor),
+
+            card.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: backdrop.leadingAnchor, constant: 14),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: backdrop.trailingAnchor, constant: -14),
+            prefWidth,
+
+            outerStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            outerStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+            outerStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            outerStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+        ])
+
+        pfModalBackdropView = backdrop
+        pfModalCancelHandler = { [weak self] in
+            self?.closePortForwardRuleModal()
+        }
+        refreshDynamicCopy()
+        overlayView.layoutSubtreeIfNeeded()
+        localPortField.focusInput()
     }
 
     private func updateLiveNetworkMetrics() {
+        for rt in telemetry.routes {
+            if let rowView = liveRouteRowViews[hudRouteStructuralKey(rt)] {
+                let display = formatRouteDisplayMetrics(rt)
+                rowView.updateMetrics(rightText: display.rightText, dotColor: display.dotColor)
+            }
+        }
+        livePortForwardNavRow?.setValueText(formatPortForwardNavSummary())
+        if !livePortForwardStatusLabels.isEmpty {
+            let statuses = Dictionary(uniqueKeysWithValues: telemetry.portForwardStatuses.map { ($0.ruleId, $0) })
+            for rule in telemetry.portForwards {
+                if let lbl = livePortForwardStatusLabels[rule.id] {
+                    let stFmt = formatPortForwardRuleStatus(rule, status: statuses[rule.id])
+                    lbl.stringValue = stFmt.text
+                    lbl.textColor = stFmt.color
+                }
+            }
+        }
         guard liveMetricValueLabels.count == 6, liveMetricDetailLabels.count == 6 else { return }
         let isStream = hudIsStreamSession(config)
 
@@ -2373,54 +2714,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            let cursorRow = HudUiFactory.makeToggleRow(
-                title: "启用光标纹理缓存",
-                subtitle: "减少重复鼠标指针形状传输",
-                isOn: config.enableCursorCache,
-                palette: palette
-            ) { [weak self] on in
-                guard let self else { return }
-                self.config.enableCursorCache = on
-                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: false)
-            }
-
-            addDividedRows([statsRow, audioRow, blockRow, cursorRow], into: stack)
-        }
-
-        addSectionTitle("界面外观")
-        addCard(paddingH: 12, paddingV: 10) { stack in
-            let seg = HudSegmentedBar(
-                options: [
-                    ("follow", "跟随主程序"),
-                    ("dark", "深色"),
-                    ("light", "浅色"),
-                ].map { mode, label in
-                    HudSegmentedBar.Option(title: label, selected: themeChoice == mode) { [weak self] in
-                        self?.delegate?.hudDidSelectThemeMode(mode)
-                    }
-                },
-                palette: palette
-            )
-            stack.addArrangedSubview(seg)
-            seg.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-
-        if config.transportMode != "DIRECT_TCP" {
-            addSectionTitle("文件传输")
-            addCard(paddingH: 12, paddingV: 10, spacing: 8) { stack in
-                let tip = HudUiFactory.makeWrappingLabel(
-                    "支持将 Finder 中的文件/文件夹直接拖拽到远控画面中上传到远程桌面。",
-                    size: 11.5,
-                    color: palette.textSecondary
-                )
-                let btn = CallbackButton.pill("打开文件管理传输窗口", palette: palette, isActionChip: true, fontSize: 12, minHeight: 32) { [weak self] in
-                    self?.setPanelOpen(false)
-                    self?.delegate?.hudDidRequestOpenFileTransfer()
-                }
-                stack.addArrangedSubview(tip)
-                stack.addArrangedSubview(btn)
-                btn.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
+            addDividedRows([statsRow, audioRow, blockRow], into: stack)
         }
     }
 
@@ -2493,14 +2787,23 @@ final class ViewerHudController: NSObject {
                 ])
                 items.append(wrap)
             } else {
+                let axWrap = NSView()
+                axWrap.translatesAutoresizingMaskIntoConstraints = false
                 let axOk = HudUiFactory.makeLabel("✓ 已获得 macOS 辅助功能拦截权限", size: 11, weight: .medium, color: palette.statusSuccess)
-                items.append(axOk)
+                axWrap.addSubview(axOk)
+                NSLayoutConstraint.activate([
+                    axOk.topAnchor.constraint(equalTo: axWrap.topAnchor, constant: 8),
+                    axOk.bottomAnchor.constraint(equalTo: axWrap.bottomAnchor, constant: -6),
+                    axOk.leadingAnchor.constraint(equalTo: axWrap.leadingAnchor, constant: 4),
+                    axOk.trailingAnchor.constraint(lessThanOrEqualTo: axWrap.trailingAnchor, constant: -4),
+                ])
+                items.append(axWrap)
             }
 
             addDividedRows(items, into: stack)
         }
 
-        addSectionTitle("键位与剪贴板")
+        addSectionTitle("Mac 键位映射")
         addCard(paddingH: 12, paddingV: 4) { stack in
             let swapRow = HudUiFactory.makeToggleRow(
                 title: "将 Mac Command (⌘) 映射为远程 Ctrl",
@@ -2515,31 +2818,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: false, saveToBridge: false)
             }
 
-            let clipRow = HudUiFactory.makeToggleRow(
-                title: "双向文本剪贴板同步",
-                isOn: config.redirectClipboard,
-                palette: palette
-            ) { [weak self] on in
-                guard let self else { return }
-                self.config.redirectClipboard = on
-                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: false, saveToBridge: true)
-            }
-
-            let pushWrap = NSView()
-            pushWrap.translatesAutoresizingMaskIntoConstraints = false
-            let pushBtn = CallbackButton.pill("立即推送本地剪贴板到远程", palette: palette, isActionChip: true, fontSize: 12, minHeight: 32) { [weak self] in
-                self?.delegate?.hudDidRequestSyncClipboard()
-                self?.showToast("已同步当前剪贴板文本")
-            }
-            pushWrap.addSubview(pushBtn)
-            NSLayoutConstraint.activate([
-                pushBtn.topAnchor.constraint(equalTo: pushWrap.topAnchor, constant: 8),
-                pushBtn.bottomAnchor.constraint(equalTo: pushWrap.bottomAnchor, constant: -6),
-                pushBtn.leadingAnchor.constraint(equalTo: pushWrap.leadingAnchor),
-                pushBtn.trailingAnchor.constraint(equalTo: pushWrap.trailingAnchor),
-            ])
-
-            addDividedRows([swapRow, clipRow, pushWrap], into: stack)
+            addDividedRows([swapRow], into: stack)
         }
     }
 
@@ -2591,6 +2870,10 @@ final class ViewerHudController: NSObject {
             guard let self, self.isPanelOpen, event.keyCode == 53 else {
                 return event
             }
+            if let cancelModal = self.pfModalCancelHandler {
+                cancelModal()
+                return nil
+            }
             if self.activeTab != .home {
                 self.navigateTo(.home)
             } else {
@@ -2613,6 +2896,8 @@ private final class RouteMonitorRowView: NSView {
     private let isActive: Bool
     private let clickable: Bool
     private let onClick: () -> Void
+    private let dotView: NSView
+    private let metLbl: NSTextField
     private var hovered: Bool = false
     private var pressed: Bool = false
     private var hoverArea: NSTrackingArea?
@@ -2631,6 +2916,24 @@ private final class RouteMonitorRowView: NSView {
         self.isActive = isActive
         self.clickable = clickable
         self.onClick = onClick
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3
+        dot.layer?.backgroundColor = dotColor.cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        self.dotView = dot
+
+        let leftColor: NSColor = isActive ? palette.textPrimary : (isReachable ? palette.textSecondary : palette.textMuted)
+        let rightColor: NSColor = isActive ? palette.statusSuccess : palette.textMuted
+        let titleLbl = HudUiFactory.makeLabel(title, size: 11.5, weight: .medium, color: leftColor)
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let met = HudUiFactory.makeLabel(rightText, size: 11, weight: .medium, color: rightColor)
+        met.alignment = .right
+        met.setContentHuggingPriority(.required, for: .horizontal)
+        met.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.metLbl = met
+
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -2638,22 +2941,9 @@ private final class RouteMonitorRowView: NSView {
         layer?.cornerRadius = 8
         layer?.borderWidth = 1
 
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
-        dot.layer?.backgroundColor = dotColor.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-
-        let leftColor: NSColor = isActive ? palette.textPrimary : (isReachable ? palette.textSecondary : palette.textMuted)
-        let rightColor: NSColor = isActive ? palette.statusSuccess : palette.textMuted
-        let titleLbl = HudUiFactory.makeLabel(title, size: 11.5, weight: .medium, color: leftColor)
-        let metLbl = HudUiFactory.makeLabel(rightText, size: 11, weight: .medium, color: rightColor)
-        metLbl.alignment = .right
-        metLbl.setContentHuggingPriority(.required, for: .horizontal)
-
         addSubview(dot)
         addSubview(titleLbl)
-        addSubview(metLbl)
+        addSubview(met)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
@@ -2665,11 +2955,16 @@ private final class RouteMonitorRowView: NSView {
             titleLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
             titleLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            metLbl.leadingAnchor.constraint(greaterThanOrEqualTo: titleLbl.trailingAnchor, constant: 6),
-            metLbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
-            metLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            met.leadingAnchor.constraint(greaterThanOrEqualTo: titleLbl.trailingAnchor, constant: 6),
+            met.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            met.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         applyColors()
+    }
+
+    func updateMetrics(rightText: String, dotColor: NSColor) {
+        metLbl.stringValue = rightText
+        dotView.layer?.backgroundColor = dotColor.cgColor
     }
 
     required init?(coder: NSCoder) {

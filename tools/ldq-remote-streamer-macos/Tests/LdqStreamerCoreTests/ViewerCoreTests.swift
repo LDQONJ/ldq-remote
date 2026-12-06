@@ -742,4 +742,55 @@ final class ViewerCoreTests: XCTestCase {
             XCTAssertEqual(p.width / (p.height - 28.0), 1080.0 / 1920.0, accuracy: 0.01)
         }
     }
+
+    func testPortForwardValidationAndNetworkPanelRebuildFiltering() {
+        let validForward = ViewerPortForwardRule(id: "f1", name: "Web", direction: "forward", enabled: true, localPort: 18080, remotePort: 8080)
+        let validReverse = ViewerPortForwardRule(id: "r1", name: "API", direction: "reverse", enabled: true, localPort: 9000, remotePort: 19000)
+        XCTAssertNil(hudValidatePortForwardRules([validForward, validReverse]))
+
+        let badRange = ViewerPortForwardRule(id: "b1", direction: "forward", enabled: true, localPort: 0, remotePort: 80)
+        XCTAssertNotNil(hudValidatePortForwardRules([badRange]))
+
+        let badReserved = ViewerPortForwardRule(id: "b2", direction: "reverse", enabled: true, localPort: 13389, remotePort: 3389)
+        XCTAssertNotNil(hudValidatePortForwardRules([badReserved]))
+
+        let dup1 = ViewerPortForwardRule(id: "d1", direction: "forward", enabled: true, localPort: 18080, remotePort: 80)
+        let dup2 = ViewerPortForwardRule(id: "d2", direction: "forward", enabled: true, localPort: 18080, remotePort: 81)
+        XCTAssertNotNil(hudValidatePortForwardRules([dup1, dup2]))
+        var dup2Disabled = dup2
+        dup2Disabled.enabled = false
+        XCTAssertNil(hudValidatePortForwardRules([dup1, dup2Disabled]))
+
+        let normalized = hudNormalizePortForwardRules([
+            ViewerPortForwardRule(id: "", name: "  ", direction: "invalid", enabled: true, localPort: 8080, remotePort: 80, remoteHost: "", localHost: "")
+        ])
+        XCTAssertEqual(normalized[0].id, "pf-1")
+        XCTAssertEqual(normalized[0].direction, "forward")
+        XCTAssertNil(normalized[0].name)
+        XCTAssertEqual(normalized[0].remoteHost, "127.0.0.1")
+        XCTAssertEqual(normalized[0].localHost, "127.0.0.1")
+
+        // Route RTT / loss changes & portForwardStatuses traffic updates should NOT trigger full panel rebuilds.
+        var tmA = ViewerTelemetry()
+        tmA.routes = [
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P", nodeName: nil, addr: "198.51.100.2:50000", reachable: true, relayDisabled: false, rttMs: 12.0, lossPct: 0.0, current: true),
+            ViewerRouteItem(kind: "relay-v4", label: "Relay", nodeName: "Tokyo", addr: "203.0.113.10:34880", reachable: true, relayDisabled: false, rttMs: 42.0, lossPct: 0.0, current: false),
+        ]
+        tmA.portForwards = [validForward]
+        tmA.portForwardStatuses = [ViewerPortForwardStatus(ruleId: "f1", direction: "forward", enabled: true, active: true, localPort: 18080, remotePort: 8080, activeConns: 1, bytesTx: 100, bytesRx: 200)]
+
+        var tmB = tmA
+        tmB.routes[0].rttMs = 15.8
+        tmB.routes[0].lossPct = 0.2
+        tmB.routes[1].rttMs = 39.4
+        tmB.portForwardStatuses[0].bytesTx = 9000
+        tmB.portForwardStatuses[0].activeConns = 3
+        XCTAssertFalse(hudNetworkPanelRequiresRebuild(prev: tmA, next: tmB))
+
+        // Route selection / reachability / rules count change DOES require rebuild.
+        var tmC = tmB
+        tmC.routes[0].current = false
+        tmC.routes[1].current = true
+        XCTAssertTrue(hudNetworkPanelRequiresRebuild(prev: tmB, next: tmC))
+    }
 }

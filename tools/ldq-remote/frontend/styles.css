@@ -985,7 +985,7 @@ input[type="checkbox"]:checked + .slider-pill::after {
 
 .chip.selected {
   background: var(--accent-white);
-  border-color: var(--accent-white);
+  border-color: transparent;
   color: var(--accent-on-white);
   font-weight: 600;
 }
@@ -1842,7 +1842,7 @@ textarea.mono-input:focus {
 }
 
 .relay-sel-chip.selected {
-  border-color: rgba(255, 255, 255, 0.55);
+  border-color: rgba(255, 255, 255, 0.38);
   background: rgba(255, 255, 255, 0.09);
   color: var(--text-primary);
 }
@@ -2279,7 +2279,7 @@ select.file-toolbar-select:focus {
 }
 
 .file-root-chip.selected {
-  border-color: var(--accent-white);
+  border-color: transparent;
   background: var(--accent-white);
   color: var(--accent-on-white);
   font-weight: 600;
@@ -3340,8 +3340,8 @@ select.file-toolbar-select:focus {
 }
 
 :root[data-theme="light"] .relay-sel-chip.selected {
-  border-color: #18181b;
-  background: rgba(24, 24, 27, 0.08);
+  border-color: rgba(24, 24, 27, 0.34);
+  background: rgba(24, 24, 27, 0.06);
   color: var(--text-primary);
 }
 

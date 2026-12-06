@@ -1853,3 +1853,69 @@ public enum ViewerCliParser {
         return opts
     }
 }
+
+public func hudIsReservedPortForwardHostPort(_ port: Int) -> Bool {
+    port == 3389 || port == 34880 || port == 34881 || port == 34890
+}
+
+public func hudNormalizePortForwardRules(_ rules: [ViewerPortForwardRule]) -> [ViewerPortForwardRule] {
+    rules.enumerated().map { idx, rule in
+        var r = rule
+        if r.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            r.id = "pf-\(idx + 1)"
+        }
+        if r.direction != "reverse" {
+            r.direction = "forward"
+        }
+        let trimName = r.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        r.name = trimName.isEmpty ? nil : trimName
+        let rh = r.remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        r.remoteHost = rh.isEmpty ? "127.0.0.1" : rh
+        let lh = r.localHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        r.localHost = lh.isEmpty ? "127.0.0.1" : lh
+        return r
+    }
+}
+
+public func hudValidatePortForwardRules(_ rules: [ViewerPortForwardRule]) -> String? {
+    var usedLocalFwd = Set<Int>()
+    var usedRemoteRev = Set<Int>()
+    for r in rules {
+        if r.localPort < 1 || r.localPort > 65535 || r.remotePort < 1 || r.remotePort > 65535 {
+            return "端口号必须在 1 到 65535 之间"
+        }
+        let isRev = (r.direction == "reverse")
+        if r.enabled {
+            if isRev {
+                if hudIsReservedPortForwardHostPort(r.remotePort) {
+                    return "被控端端口与内置远控服务端口（3389/34880/34881/34890）冲突"
+                }
+                if !usedRemoteRev.insert(r.remotePort).inserted {
+                    return "启用中的反向映射被控端端口不能重复"
+                }
+            } else {
+                if !usedLocalFwd.insert(r.localPort).inserted {
+                    return "启用中的正向映射本地端口不能重复"
+                }
+            }
+        }
+    }
+    return nil
+}
+
+public func hudRouteStructuralKey(_ route: ViewerRouteItem) -> String {
+    "\(route.kind)|\(route.label)|\(route.nodeName ?? "")|\(route.addr)|\(route.reachable)|\(route.relayDisabled == true)|\(route.current)"
+}
+
+public func hudNetworkPanelRequiresRebuild(prev: ViewerTelemetry, next: ViewerTelemetry) -> Bool {
+    if prev.portForwards != next.portForwards { return true }
+    if prev.reverseForwardUnsupported != next.reverseForwardUnsupported { return true }
+    if prev.relayDisabled != next.relayDisabled { return true }
+    if prev.routes.count != next.routes.count { return true }
+    for (a, b) in zip(prev.routes, next.routes) {
+        if hudRouteStructuralKey(a) != hudRouteStructuralKey(b) {
+            return true
+        }
+    }
+    return false
+}

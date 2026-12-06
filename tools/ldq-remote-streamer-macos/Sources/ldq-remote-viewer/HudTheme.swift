@@ -173,6 +173,7 @@ enum HudUiFactory {
         let lbl = NSTextField(wrappingLabelWithString: text)
         lbl.font = NSFont.systemFont(ofSize: size, weight: weight)
         lbl.textColor = color
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         lbl.translatesAutoresizingMaskIntoConstraints = false
         return lbl
     }
@@ -201,6 +202,52 @@ enum HudUiFactory {
         return v
     }
 
+    static func makeSplitRow(
+        left: NSView,
+        right: NSView,
+        spacing: CGFloat = 8,
+        insets: NSEdgeInsets = NSEdgeInsets()
+    ) -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        left.translatesAutoresizingMaskIntoConstraints = false
+        right.translatesAutoresizingMaskIntoConstraints = false
+        left.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        right.setContentHuggingPriority(.required, for: .horizontal)
+        right.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        row.addSubview(left)
+        row.addSubview(right)
+
+        let leftTopOpt = left.topAnchor.constraint(equalTo: row.topAnchor, constant: insets.top)
+        leftTopOpt.priority = .defaultHigh
+        let leftBotOpt = left.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -insets.bottom)
+        leftBotOpt.priority = .defaultHigh
+        let rightTopOpt = right.topAnchor.constraint(equalTo: row.topAnchor, constant: insets.top)
+        rightTopOpt.priority = .defaultHigh
+        let rightBotOpt = right.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -insets.bottom)
+        rightBotOpt.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            left.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: insets.left),
+            right.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -insets.right),
+            left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -spacing),
+
+            left.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor, constant: insets.top),
+            left.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -insets.bottom),
+            left.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            leftTopOpt,
+            leftBotOpt,
+
+            right.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor, constant: insets.top),
+            right.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -insets.bottom),
+            right.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            rightTopOpt,
+            rightBotOpt,
+        ])
+        return row
+    }
+
     static func makeToggleRow(
         title: String,
         subtitle: String? = nil,
@@ -208,46 +255,15 @@ enum HudUiFactory {
         isEnabled: Bool = true,
         palette: HudPalette,
         onToggle: @escaping (Bool) -> Void
-    ) -> NSView {
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-
-        let rowStack = NSStackView()
-        rowStack.orientation = .horizontal
-        rowStack.alignment = .centerY
-        rowStack.spacing = 10
-        rowStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let textStack = NSStackView()
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleLbl = makeLabel(
-            title,
-            size: 13,
-            weight: .regular,
-            color: isEnabled ? palette.textPrimary : palette.textMuted
+    ) -> HudToggleRowView {
+        HudToggleRowView(
+            title: title,
+            subtitle: subtitle,
+            isOn: isOn,
+            isEnabled: isEnabled,
+            palette: palette,
+            onToggle: onToggle
         )
-        textStack.addArrangedSubview(titleLbl)
-        if let subtitle, !subtitle.isEmpty {
-            let subLbl = makeWrappingLabel(subtitle, size: 11, color: palette.textMuted)
-            textStack.addArrangedSubview(subLbl)
-        }
-
-        let sw = HudPillSwitch(isOn: isOn, isEnabled: isEnabled, palette: palette, onChange: onToggle)
-        rowStack.addArrangedSubview(textStack)
-        rowStack.addArrangedSubview(sw)
-        container.addSubview(rowStack)
-
-        NSLayoutConstraint.activate([
-            rowStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-            rowStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
-            rowStack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            rowStack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-        ])
-        return container
     }
 }
 
@@ -297,6 +313,7 @@ final class HudSvgIconView: NSView {
 final class HudPillSwitch: NSView {
     private let thumbLayer = CALayer()
     private let palette: HudPalette
+    var handlesClickInternally: Bool = true
     private var isOn: Bool
     private var isEnabled: Bool
     private let onChange: (Bool) -> Void
@@ -312,6 +329,8 @@ final class HudPillSwitch: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 40, height: 22))
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
         widthAnchor.constraint(equalToConstant: 40).isActive = true
         heightAnchor.constraint(equalToConstant: 22).isActive = true
 
@@ -320,6 +339,16 @@ final class HudPillSwitch: NSView {
         thumbLayer.cornerRadius = 7
         layer?.addSublayer(thumbLayer)
         syncAppearance(animated: false)
+    }
+
+    func setOn(_ newValue: Bool, animated: Bool) {
+        guard isOn != newValue else { return }
+        isOn = newValue
+        syncAppearance(animated: animated)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        handlesClickInternally ? super.hitTest(point) : nil
     }
 
     required init?(coder: NSCoder) {
@@ -378,6 +407,141 @@ final class HudPillSwitch: NSView {
         let y: CGFloat = (22 - d) * 0.5
         let x: CGFloat = isOn ? (40 - d - 4) : 4
         thumbLayer.frame = CGRect(x: x, y: y, width: d, height: d)
+    }
+}
+
+/// Full-width interactive toggle row matching Windows `Style::SWITCH_ROW` with pinned trailing switch & row hover highlight.
+final class HudToggleRowView: NSView {
+    private let switchView: HudPillSwitch
+    private let palette: HudPalette
+    private let isEnabled: Bool
+    private var isOn: Bool
+    private let onToggle: (Bool) -> Void
+    private var hovered: Bool = false
+    private var pressed: Bool = false
+    private var hoverArea: NSTrackingArea?
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        isOn: Bool,
+        isEnabled: Bool = true,
+        palette: HudPalette,
+        onToggle: @escaping (Bool) -> Void
+    ) {
+        self.palette = palette
+        self.isEnabled = isEnabled
+        self.isOn = isOn
+        self.onToggle = onToggle
+        self.switchView = HudPillSwitch(isOn: isOn, isEnabled: isEnabled, palette: palette) { _ in }
+        super.init(frame: .zero)
+
+        switchView.handlesClickInternally = false
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 8
+
+        let textStack = NSStackView()
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let titleLbl = HudUiFactory.makeLabel(
+            title,
+            size: 13,
+            weight: .regular,
+            color: isEnabled ? palette.textPrimary : palette.textMuted
+        )
+        titleLbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textStack.addArrangedSubview(titleLbl)
+
+        if let subtitle, !subtitle.isEmpty {
+            let subLbl = HudUiFactory.makeWrappingLabel(subtitle, size: 11, color: palette.textMuted)
+            subLbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            textStack.addArrangedSubview(subLbl)
+            subLbl.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
+        }
+
+        addSubview(textStack)
+        addSubview(switchView)
+
+        let topOpt = textStack.topAnchor.constraint(equalTo: topAnchor, constant: 7)
+        topOpt.priority = .defaultHigh
+        let botOpt = textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7)
+        botOpt.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
+
+            switchView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            switchView.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            textStack.trailingAnchor.constraint(equalTo: switchView.leadingAnchor, constant: -12),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            textStack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 7),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -7),
+            topOpt,
+            botOpt,
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func setOn(_ newValue: Bool, animated: Bool) {
+        isOn = newValue
+        switchView.setOn(newValue, animated: animated)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        guard isEnabled else { return }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        _ = event
+        guard isEnabled else { return }
+        hovered = true
+        layer?.backgroundColor = palette.rowHoverBg.cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        _ = event
+        hovered = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        _ = event
+        guard isEnabled else { return }
+        pressed = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { pressed = false }
+        guard pressed, isEnabled else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            isOn.toggle()
+            switchView.setOn(isOn, animated: true)
+            onToggle(isOn)
+        }
     }
 }
 
@@ -665,8 +829,18 @@ final class HudSegmentedBar: NSView {
     struct Option {
         let title: String
         let selected: Bool
+        let enabled: Bool
         let onSelect: () -> Void
+
+        init(title: String, selected: Bool, enabled: Bool = true, onSelect: @escaping () -> Void) {
+            self.title = title
+            self.selected = selected
+            self.enabled = enabled
+            self.onSelect = onSelect
+        }
     }
+
+    private var buttons: [HudSegItemButton] = []
 
     init(options: [Option], palette: HudPalette) {
         super.init(frame: .zero)
@@ -684,7 +858,14 @@ final class HudSegmentedBar: NSView {
         row.translatesAutoresizingMaskIntoConstraints = false
 
         for opt in options {
-            let seg = HudSegItemButton(title: opt.title, selected: opt.selected, palette: palette, onPress: opt.onSelect)
+            let seg = HudSegItemButton(
+                title: opt.title,
+                selected: opt.selected,
+                enabled: opt.enabled,
+                palette: palette,
+                onPress: opt.onSelect
+            )
+            buttons.append(seg)
             row.addArrangedSubview(seg)
         }
         addSubview(row)
@@ -701,20 +882,28 @@ final class HudSegmentedBar: NSView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
     }
+
+    func setSelectedIndex(_ index: Int) {
+        for (i, btn) in buttons.enumerated() {
+            btn.setSelected(i == index)
+        }
+    }
 }
 
 private final class HudSegItemButton: NSView {
     private let titleLabel: NSTextField
     private let palette: HudPalette
-    private let selected: Bool
+    private var selected: Bool
+    private let isEnabled: Bool
     private let onPress: () -> Void
     private var hovered: Bool = false
     private var pressed: Bool = false
     private var hoverArea: NSTrackingArea?
 
-    init(title: String, selected: Bool, palette: HudPalette, onPress: @escaping () -> Void) {
+    init(title: String, selected: Bool, enabled: Bool = true, palette: HudPalette, onPress: @escaping () -> Void) {
         self.palette = palette
         self.selected = selected
+        self.isEnabled = enabled
         self.onPress = onPress
         self.titleLabel = HudUiFactory.makeLabel(title, size: 12, weight: selected ? .semibold : .medium, color: palette.textSecondary)
         super.init(frame: .zero)
@@ -735,9 +924,16 @@ private final class HudSegItemButton: NSView {
         fatalError("init(coder:) not supported")
     }
 
+    func setSelected(_ newSelected: Bool) {
+        selected = newSelected
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: newSelected ? .semibold : .medium)
+        applyColors()
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hoverArea { removeTrackingArea(hoverArea) }
+        guard isEnabled else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -750,6 +946,7 @@ private final class HudSegItemButton: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         _ = event
+        guard isEnabled else { return }
         hovered = true
         applyColors()
     }
@@ -762,12 +959,13 @@ private final class HudSegItemButton: NSView {
 
     override func mouseDown(with event: NSEvent) {
         _ = event
+        guard isEnabled else { return }
         pressed = true
     }
 
     override func mouseUp(with event: NSEvent) {
         defer { pressed = false }
-        guard pressed else { return }
+        guard pressed, isEnabled else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onPress()
@@ -778,6 +976,9 @@ private final class HudSegItemButton: NSView {
         if selected {
             layer?.backgroundColor = palette.accentPrimary.cgColor
             titleLabel.textColor = palette.accentOnPrimary
+        } else if !isEnabled {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            titleLabel.textColor = palette.textMuted
         } else if hovered {
             layer?.backgroundColor = palette.segHoverBg.cgColor
             titleLabel.textColor = palette.textPrimary
@@ -870,6 +1071,10 @@ final class HudNavRowView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
+    }
+
+    func setValueText(_ text: String) {
+        valueLabel?.stringValue = text
     }
 
     override func updateTrackingAreas() {
@@ -1001,6 +1206,158 @@ final class HudMonochromeSlider: NSView {
         currentValue = minValue + (maxValue - minValue) * frac
         needsDisplay = true
         onChange(currentValue, ended)
+    }
+}
+
+/// Monochrome rounded Zinc text input container wrapping a borderless AppKit `NSTextField`.
+final class HudMonochromeTextField: NSView, NSTextFieldDelegate {
+    let textField = NSTextField(string: "")
+    private let palette: HudPalette
+    private var focused: Bool = false
+    private var hovered: Bool = false
+    private var hoverArea: NSTrackingArea?
+    private let inputFont: NSFont
+
+    var onTextChanged: ((String) -> Void)?
+    var onSubmit: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    var stringValue: String {
+        get { textField.stringValue }
+        set { textField.stringValue = newValue }
+    }
+
+    init(
+        text: String = "",
+        placeholder: String = "",
+        palette: HudPalette,
+        monospaced: Bool = false,
+        height: CGFloat = 34
+    ) {
+        self.palette = palette
+        self.inputFont = monospaced
+            ? NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+            : NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        layer?.backgroundColor = palette.appBackground.cgColor
+        appearance = NSAppearance(named: palette.isLight ? .aqua : .darkAqua)
+
+        textField.stringValue = text
+        textField.isBordered = false
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.focusRingType = .none
+        textField.font = inputFont
+        textField.textColor = palette.textPrimary
+        textField.cell?.usesSingleLineMode = true
+        textField.cell?.isScrollable = true
+        textField.appearance = appearance
+        textField.delegate = self
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        setPlaceholder(placeholder)
+
+        addSubview(textField)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: height),
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        syncBorder()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func setPlaceholder(_ text: String) {
+        textField.placeholderAttributedString = NSAttributedString(
+            string: text,
+            attributes: [
+                .foregroundColor: palette.textMuted,
+                .font: inputFont,
+            ]
+        )
+    }
+
+    func focusInput() {
+        window?.makeFirstResponder(textField)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        _ = event
+        hovered = true
+        syncBorder()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        _ = event
+        hovered = false
+        syncBorder()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        _ = event
+        focusInput()
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        _ = obj
+        focused = true
+        syncBorder()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        _ = obj
+        focused = false
+        syncBorder()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        _ = obj
+        onTextChanged?(textField.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        _ = control
+        _ = textView
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            onSubmit?()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            onCancel?()
+            return true
+        }
+        return false
+    }
+
+    private func syncBorder() {
+        if focused {
+            layer?.borderColor = palette.accentPrimary.cgColor
+        } else if hovered {
+            layer?.borderColor = palette.borderStrong.cgColor
+        } else {
+            layer?.borderColor = palette.hairlineBorder.cgColor
+        }
     }
 }
 
