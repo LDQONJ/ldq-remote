@@ -22,6 +22,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     private var cursorCacheKey: UInt64 = 0
     private var cursorHidden: Bool = false
     private var pointerInsideCanvas: Bool = false
+    private var pointerOverHud: Bool = false
+    private var lastCursorState: CursorSpriteRenderState?
+    private var lastRemoteScalePercent: Int = 0
+    private var lastRemoteCursorRefHeightPx: Int = 0
     private static let invisibleCursor: NSCursor = {
         let img = NSImage(size: NSSize(width: 2, height: 2))
         img.lockFocus()
@@ -74,7 +78,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -85,6 +89,16 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     override func resetCursorRects() {
         let targetCursor = cursorHidden ? Self.invisibleCursor : activeNSCursor
         addCursorRect(bounds, cursor: targetCursor)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        let overHud = panelIsBlockingInput() || pointHitsHud(event)
+        pointerOverHud = overHud
+        if overHud {
+            super.cursorUpdate(with: event)
+            return
+        }
+        (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -107,34 +121,90 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     // MARK: - Remote Cursor & Caret Updates
 
-    func applyRemoteCursorState(_ state: CursorSpriteRenderState, remoteScalePercent: Int) {
+    func resetRemoteCursorState() {
+        cursorCacheKey = 0
+        cursorHidden = false
+        activeNSCursor = .arrow
+        lastCursorState = nil
+        lastRemoteScalePercent = 0
+        lastRemoteCursorRefHeightPx = 0
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func updateRemoteCursorMetrics(remoteScalePercent: Int, remoteCursorRefHeightPx: Int) {
+        let changed = (remoteScalePercent != lastRemoteScalePercent || remoteCursorRefHeightPx != lastRemoteCursorRefHeightPx)
+        lastRemoteScalePercent = remoteScalePercent
+        lastRemoteCursorRefHeightPx = remoteCursorRefHeightPx
+        if changed, let st = lastCursorState {
+            applyRemoteCursorState(
+                st,
+                remoteScalePercent: remoteScalePercent,
+                remoteCursorRefHeightPx: remoteCursorRefHeightPx
+            )
+        }
+    }
+
+    func applyRemoteCursorState(
+        _ state: CursorSpriteRenderState,
+        remoteScalePercent: Int,
+        remoteCursorRefHeightPx: Int = 0
+    ) {
+        lastCursorState = state
+        lastRemoteScalePercent = remoteScalePercent
+        lastRemoteCursorRefHeightPx = remoteCursorRefHeightPx
         if !state.visible {
             if !cursorHidden {
                 cursorHidden = true
                 window?.invalidateCursorRects(for: self)
+                if pointerInsideCanvas, !pointerOverHud, !panelIsBlockingInput(), let win = window, win.isKeyWindow {
+                    Self.invisibleCursor.set()
+                }
             }
             return
         }
         if cursorHidden {
             cursorHidden = false
             window?.invalidateCursorRects(for: self)
+            if pointerInsideCanvas, !pointerOverHud, !panelIsBlockingInput(), let win = window, win.isKeyWindow {
+                activeNSCursor.set()
+            }
         }
 
         guard state.width > 0, state.height > 0, !state.rgba.isEmpty else {
             return
         }
         let backing = Double(window?.backingScaleFactor ?? 2.0)
-        let key = state.cacheKey ^ UInt64(max(0, remoteScalePercent)) ^ UInt64(backing * 100)
+        let localCursorScale = Self.queryAccessibilityCursorScale()
+        let localArrowVisPt = Self.measureLocalArrowVisibleHeightPt()
+        let scaleBucket = UInt64((localCursorScale * 100.0).rounded())
+        let refBucket = UInt64(max(0, remoteCursorRefHeightPx))
+        let localRefBucket = UInt64((localArrowVisPt * 10.0).rounded())
+        let key = state.cacheKey
+            ^ UInt64(max(0, remoteScalePercent))
+            ^ (UInt64(backing * 100) << 8)
+            ^ (scaleBucket << 16)
+            ^ (refBucket << 28)
+            ^ (localRefBucket << 40)
         guard key != cursorCacheKey else { return }
         cursorCacheKey = key
 
+        let visBounds = measureCursorVisibleBounds(
+            rgba: state.rgba,
+            width: state.width,
+            height: state.height
+        )
         let layout = computeNormalizedCursorLayout(
             srcWidth: state.width,
             srcHeight: state.height,
             hotX: state.hotX,
             hotY: state.hotY,
             localBackingScale: backing,
-            remoteScalePercent: remoteScalePercent
+            remoteScalePercent: remoteScalePercent,
+            visibleWidth: visBounds.width,
+            visibleHeight: visBounds.height,
+            localCursorScale: localCursorScale,
+            remoteCursorRefHeightPx: remoteCursorRefHeightPx,
+            localCursorRefHeightPt: localArrowVisPt
         )
 
         if let image = buildCursorNSImage(
@@ -149,7 +219,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                 hotSpot: NSPoint(x: layout.hotX, y: layout.hotY)
             )
             window?.invalidateCursorRects(for: self)
-            if pointerInsideCanvas, let win = window, win.isKeyWindow {
+            if pointerInsideCanvas, !pointerOverHud, !panelIsBlockingInput(), let win = window, win.isKeyWindow {
                 activeNSCursor.set()
             }
         }
@@ -194,33 +264,67 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func mouseEntered(with event: NSEvent) {
         pointerInsideCanvas = true
+        pointerOverHud = panelIsBlockingInput() || pointHitsHud(event)
+        if let st = lastCursorState {
+            applyRemoteCursorState(
+                st,
+                remoteScalePercent: lastRemoteScalePercent,
+                remoteCursorRefHeightPx: lastRemoteCursorRefHeightPx
+            )
+        }
         window?.invalidateCursorRects(for: self)
+        if !pointerOverHud, let win = window, win.isKeyWindow {
+            (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
+        }
         forwardMouseMove(event)
     }
 
     override func mouseExited(with event: NSEvent) {
         _ = event
         pointerInsideCanvas = false
+        pointerOverHud = false
     }
 
     override func mouseMoved(with event: NSEvent) {
         onLocalCursorActivity?()
-        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        let wasInside = pointerInsideCanvas
+        let wasOverHud = pointerOverHud
+        pointerInsideCanvas = true
+        if panelIsBlockingInput() || pointHitsHud(event) {
+            pointerOverHud = true
+            return
+        }
+        pointerOverHud = false
+        if (!wasInside || wasOverHud), let win = window, win.isKeyWindow {
+            (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
+        }
         forwardMouseMove(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        pointerInsideCanvas = true
+        pointerOverHud = panelIsBlockingInput()
+        guard !pointerOverHud else { return }
+        if cursorHidden, let win = window, win.isKeyWindow {
+            Self.invisibleCursor.set()
+        }
         forwardMouseMove(event)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        pointerInsideCanvas = true
+        pointerOverHud = panelIsBlockingInput()
+        guard !pointerOverHud else { return }
+        if cursorHidden, let win = window, win.isKeyWindow {
+            Self.invisibleCursor.set()
+        }
         forwardMouseMove(event)
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        pointerInsideCanvas = true
+        pointerOverHud = panelIsBlockingInput()
+        guard !pointerOverHud else { return }
         forwardMouseMove(event)
     }
 
@@ -591,6 +695,60 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             }
         }
         return (false, layoutID)
+    }
+
+    private static func queryAccessibilityCursorScale() -> Double {
+        if let raw = UserDefaults(suiteName: "com.apple.universalaccess")?.double(forKey: "mouseDriverCursorSize"),
+           raw >= 1.0 && raw <= 4.0 {
+            return raw
+        }
+        if let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.universalaccess"),
+           let num = domain["mouseDriverCursorSize"] as? NSNumber {
+            let raw = num.doubleValue
+            if raw >= 1.0 && raw <= 4.0 {
+                return raw
+            }
+        }
+        return 1.0
+    }
+
+    private static func measureLocalArrowVisibleHeightPt() -> Double {
+        let accScale = queryAccessibilityCursorScale()
+        let img = NSCursor.arrow.image
+        let imgH = Double(img.size.height)
+        if imgH > 0 {
+            var rect = CGRect(origin: .zero, size: img.size)
+            if let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+               cg.width > 0, cg.height > 0 {
+                let w = cg.width
+                let h = cg.height
+                var rgba = [UInt8](repeating: 0, count: w * h * 4)
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                if let ctx = CGContext(
+                    data: &rgba,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: cs,
+                    bitmapInfo: bitmapInfo
+                ) {
+                    ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    let bounds = measureCursorVisibleBounds(rgba: Data(rgba), width: w, height: h)
+                    let measuredPt = Double(bounds.height) * (imgH / Double(h))
+                    if measuredPt > 4.0 {
+                        // Guard against double-scaling when AppKit already scales NSCursor.arrow.image.
+                        if accScale > 1.05 && measuredPt <= 22.0 {
+                            return measuredPt * accScale
+                        }
+                        return measuredPt
+                    }
+                }
+            }
+        }
+        return 18.5 * accScale
     }
 
     private func buildCursorNSImage(

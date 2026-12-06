@@ -84,11 +84,16 @@ class DirectStreamHost {
   void requestIdr();
   bool syncClipboardNow();
   void releaseAllHeldKeys();
+  void invalidateUiCursorCacheAndNotify();
 
   int currentWidth() const { return streamW_.load(); }
   int currentHeight() const { return streamH_.load(); }
   bool isVideoReady() const { return videoInfoReceived_.load(); }
   std::string currentCodecTag() const;
+
+  static bool shouldHandleSetCursor(UINT hitTest, bool captured, bool panelOpen, bool videoReady) {
+    return ((hitTest == HTCLIENT) || captured) && !panelOpen && videoReady;
+  }
 
  private:
   struct OutboundPacket {
@@ -125,7 +130,6 @@ class DirectStreamHost {
   HCURSOR resolveActiveUiCursor(bool panelOpen);
   void applyCursorIfInsideClient(bool panelOpen);
   void resetRemoteCursorState();
-  void invalidateUiCursorCacheAndNotify();
   void handleRemoteClipboardPacket(const uint8_t* data, size_t len);
   bool syncLocalClipboardToRemote(bool force);
   bool readLocalClipboardUtf8(std::string& out);
@@ -162,6 +166,8 @@ class DirectStreamHost {
   std::atomic<uint32_t> streamH_{1080};
   std::atomic<uint32_t> captureW_{1920};
   std::atomic<uint32_t> captureH_{1080};
+  std::atomic<uint32_t> remoteCursorRefHeightPx_{0};
+  std::atomic<uint32_t> remoteHostScalePercent_{0};
   std::atomic<bool> videoInfoReceived_{false};
   std::atomic<bool> activeIsHevc_{false};
   uint32_t lastDynTargetW_ = 0;

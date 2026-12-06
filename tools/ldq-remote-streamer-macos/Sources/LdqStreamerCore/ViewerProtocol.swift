@@ -552,6 +552,38 @@ public struct DirectStreamVideoInfo: Equatable, Sendable {
     public let streamHeight: Int
     public let fps: Int
     public let isHevc: Bool
+    public let cursorRefHeightPx: Int
+    public let hostScalePercent: Int
+
+    public init(
+        captureWidth: Int,
+        captureHeight: Int,
+        streamWidth: Int,
+        streamHeight: Int,
+        fps: Int,
+        isHevc: Bool,
+        cursorRefHeightPx: Int = 0,
+        hostScalePercent: Int = 0
+    ) {
+        self.captureWidth = captureWidth
+        self.captureHeight = captureHeight
+        self.streamWidth = streamWidth
+        self.streamHeight = streamHeight
+        self.fps = fps
+        self.isHevc = isHevc
+        self.cursorRefHeightPx = cursorRefHeightPx
+        self.hostScalePercent = hostScalePercent
+    }
+}
+
+public struct DirectStreamCursorMetrics: Equatable, Sendable {
+    public let cursorRefHeightPx: Int
+    public let hostScalePercent: Int
+
+    public init(cursorRefHeightPx: Int, hostScalePercent: Int) {
+        self.cursorRefHeightPx = cursorRefHeightPx
+        self.hostScalePercent = hostScalePercent
+    }
 }
 
 public struct DirectStreamVideoFrame: Equatable, Sendable {
@@ -665,13 +697,25 @@ public enum ViewerWireCodec {
     public static func parseVideoInfo(_ data: Data) -> DirectStreamVideoInfo? {
         guard data.count >= 10 else { return nil }
         let base = data.startIndex
+        let refHeightPx = data.count >= 14 ? Int(readUInt16BE(data, offset: 10)) : 0
+        let hostScale = data.count >= 14 ? Int(readUInt16BE(data, offset: 12)) : 0
         return DirectStreamVideoInfo(
             captureWidth: max(1, Int(readUInt16BE(data, offset: 0))),
             captureHeight: max(1, Int(readUInt16BE(data, offset: 2))),
             streamWidth: max(1, Int(readUInt16BE(data, offset: 4))),
             streamHeight: max(1, Int(readUInt16BE(data, offset: 6))),
             fps: Int(data[base + 8]),
-            isHevc: (data[base + 9] & 0x01) != 0
+            isHevc: (data[base + 9] & 0x01) != 0,
+            cursorRefHeightPx: refHeightPx,
+            hostScalePercent: hostScale
+        )
+    }
+
+    public static func parseCursorMetrics(_ data: Data) -> DirectStreamCursorMetrics? {
+        guard data.count >= 4 else { return nil }
+        return DirectStreamCursorMetrics(
+            cursorRefHeightPx: Int(readUInt16BE(data, offset: 0)),
+            hostScalePercent: Int(readUInt16BE(data, offset: 2))
         )
     }
 
@@ -1117,6 +1161,63 @@ public struct NormalizedCursorLayout: Equatable, Sendable {
     public let hotY: Int
 }
 
+public struct CursorVisibleBounds: Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+}
+
+public func measureCursorVisibleBounds(
+    rgba: Data,
+    width: Int,
+    height: Int,
+    alphaThreshold: UInt8 = 32
+) -> CursorVisibleBounds {
+    let w = max(1, width)
+    let h = max(1, height)
+    guard width > 0, height > 0, rgba.count >= w * h * 4 else {
+        return CursorVisibleBounds(width: w, height: h)
+    }
+    var minX = w
+    var maxX = -1
+    var minY = h
+    var maxY = -1
+    var fbMinX = w
+    var fbMaxX = -1
+    var fbMinY = h
+    var fbMaxY = -1
+    rgba.withUnsafeBytes { raw in
+        guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for y in 0..<h {
+            let rowOff = y * w * 4
+            for x in 0..<w {
+                let a = p[rowOff + x * 4 + 3]
+                if a >= alphaThreshold {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                } else if a > 0 {
+                    if x < fbMinX { fbMinX = x }
+                    if x > fbMaxX { fbMaxX = x }
+                    if y < fbMinY { fbMinY = y }
+                    if y > fbMaxY { fbMaxY = y }
+                }
+            }
+        }
+    }
+    if maxX >= minX, maxY >= minY {
+        return CursorVisibleBounds(width: maxX - minX + 1, height: maxY - minY + 1)
+    }
+    if fbMaxX >= fbMinX, fbMaxY >= fbMinY {
+        return CursorVisibleBounds(width: fbMaxX - fbMinX + 1, height: fbMaxY - fbMinY + 1)
+    }
+    return CursorVisibleBounds(width: w, height: h)
+}
+
 /// Computes logical point size & hotspot for a cursor sprite so remote HiDPI/low-DPI cursors
 /// match the local display scale smoothly without microscopic or giant arrows.
 public func computeNormalizedCursorLayout(
@@ -1125,28 +1226,83 @@ public func computeNormalizedCursorLayout(
     hotX: Int,
     hotY: Int,
     localBackingScale: Double,
-    remoteScalePercent: Int
+    remoteScalePercent: Int,
+    visibleWidth: Int = 0,
+    visibleHeight: Int = 0,
+    localCursorScale: Double = 1.0,
+    remoteCursorRefHeightPx: Int = 0,
+    localCursorRefHeightPt: Double = 0.0
 ) -> NormalizedCursorLayout {
     let clampedW = max(1, srcWidth)
     let clampedH = max(1, srcHeight)
+    let hasExplicitVis = visibleWidth > 0 && visibleHeight > 0
+    let effVisW = hasExplicitVis ? min(visibleWidth, clampedW) : clampedW
+    let effVisH = hasExplicitVis ? min(visibleHeight, clampedH) : clampedH
     let remoteScale = remoteScalePercent > 0 ? Double(min(max(remoteScalePercent, 100), 300)) / 100.0 : 1.0
+    let userScale = min(max(localCursorScale, 1.0), 4.0)
     let localScale = max(1.0, localBackingScale)
-    // On macOS, point size is independent of backingScale, while NSCursor can take multi-rep pixels;
-    // normalize remote physical pixel sprite to target logical points relative to remote scale.
-    var factor = 1.0 / remoteScale
-    // If stream scale wasn't specified (>0) and cursor is large (>= 48px), assume 2x HiDPI host cursor.
-    if remoteScalePercent <= 0 && max(clampedW, clampedH) >= 48 {
-        factor = 0.5
-    }
     _ = localScale
-    var outW = max(8, Int((Double(clampedW) * factor).rounded()))
-    var outH = max(8, Int((Double(clampedH) * factor).rounded()))
-    let maxEdge = max(outW, outH)
-    if maxEdge > 64 {
-        let cap = 64.0 / Double(maxEdge)
-        outW = max(8, Int((Double(outW) * cap).rounded()))
-        outH = max(8, Int((Double(outH) * cap).rounded()))
+
+    var scaledW: Double
+    var scaledH: Double
+    if remoteCursorRefHeightPx > 0 {
+        // Anchor all sprites to the client's actual native arrow height (points on macOS),
+        // preserving exact visual size across any remote DPI, remote pointer setting, or OS.
+        let targetArrowPt = localCursorRefHeightPt > 0 ? localCursorRefHeightPt : (18.5 * userScale)
+        let factor = min(max(targetArrowPt / Double(remoteCursorRefHeightPx), 0.2), 6.0)
+        scaledW = Double(clampedW) * factor
+        scaledH = Double(clampedH) * factor
+        let maxCanvasPt = 128.0 * userScale
+        let maxEdgePt = max(scaledW, scaledH)
+        if maxEdgePt > maxCanvasPt {
+            let canvasCap = maxCanvasPt / maxEdgePt
+            scaledW *= canvasCap
+            scaledH *= canvasCap
+        }
+    } else {
+        // On macOS, point size is independent of backingScale, while NSCursor can take multi-rep pixels;
+        // normalize remote physical pixel sprite to target logical points relative to remote scale.
+        var factor = userScale / remoteScale
+        // If stream scale wasn't specified (>0), infer 1.5x (48px) vs 2x+ (>=64px) HiDPI host cursors.
+        if remoteScalePercent <= 0 {
+            let maxSrc = max(clampedW, clampedH)
+            if maxSrc >= 64 {
+                factor = 0.5 * userScale
+            } else if maxSrc >= 48 {
+                factor = (1.0 / 1.5) * userScale
+            } else {
+                factor = userScale
+            }
+        }
+        scaledW = Double(clampedW) * factor
+        scaledH = Double(clampedH) * factor
+        if hasExplicitVis {
+            let maxVisPt = 26.0 * userScale
+            let scaledVisMax = Double(max(effVisW, effVisH)) * factor
+            if scaledVisMax > maxVisPt {
+                let cap = maxVisPt / scaledVisMax
+                scaledW *= cap
+                scaledH *= cap
+            }
+            let maxCanvasPt = 64.0 * userScale
+            let maxEdgePt = max(scaledW, scaledH)
+            if maxEdgePt > maxCanvasPt {
+                let canvasCap = maxCanvasPt / maxEdgePt
+                scaledW *= canvasCap
+                scaledH *= canvasCap
+            }
+        } else {
+            let maxCanvasPt = 36.0 * userScale
+            let maxEdgePt = max(scaledW, scaledH)
+            if maxEdgePt > maxCanvasPt {
+                let cap = maxCanvasPt / maxEdgePt
+                scaledW *= cap
+                scaledH *= cap
+            }
+        }
     }
+    let outW = max(8, Int(scaledW.rounded()))
+    let outH = max(8, Int(scaledH.rounded()))
     let scaleX = Double(outW) / Double(clampedW)
     let scaleY = Double(outH) / Double(clampedH)
     let outHotX = min(max(0, Int((Double(hotX) * scaleX).rounded())), max(0, outW - 1))
@@ -1185,6 +1341,11 @@ public struct CachedCursorSprite: Equatable, Sendable {
     }
 }
 
+public func cursorSeqDiffU8(_ a: UInt8, _ b: UInt8) -> Int {
+    let diff = Int(a &- b)
+    return diff >= 128 ? diff - 256 : diff
+}
+
 public struct CursorSpriteLRUCache: Sendable {
     private var capacity: Int
     private var tick: UInt64 = 0
@@ -1200,10 +1361,11 @@ public struct CursorSpriteLRUCache: Sendable {
         entries.removeAll(keepingCapacity: true)
     }
 
-    public mutating func lookup(hash: UInt32, seq: UInt8) -> CachedCursorSprite? {
+    public mutating func lookup(hash: UInt32, seq: UInt8 = 0) -> CachedCursorSprite? {
+        _ = seq
         guard hash != 0 else { return nil }
         tick &+= 1
-        if let idx = entries.firstIndex(where: { $0.shapeHash == hash && $0.shapeSeq == seq }) {
+        if let idx = entries.firstIndex(where: { $0.shapeHash == hash }) {
             entries[idx].lastUseTick = tick
             return entries[idx]
         }
@@ -1215,7 +1377,8 @@ public struct CursorSpriteLRUCache: Sendable {
         tick &+= 1
         var updated = sprite
         updated.lastUseTick = tick
-        if let idx = entries.firstIndex(where: { $0.shapeHash == sprite.shapeHash && $0.shapeSeq == sprite.shapeSeq }) {
+        // Key strictly by shapeHash: the streamer increments shapeSeq on every transition (including cache hits).
+        if let idx = entries.firstIndex(where: { $0.shapeHash == sprite.shapeHash }) {
             entries[idx] = updated
             return
         }

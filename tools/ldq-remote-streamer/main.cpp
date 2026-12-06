@@ -352,6 +352,8 @@ struct SessionShared {
   bool caret_wake = false;
   CursorShapeCache cursor_cache;
   uint8_t next_cursor_shape_seq = 0;
+  uint16_t last_cursor_ref_height_px = 0;
+  uint16_t last_host_scale_percent = 0;
   std::atomic<uint32_t> perf_cursor_full{0};
   std::atomic<uint32_t> perf_cursor_ref{0};
 
@@ -457,15 +459,30 @@ void dispatch_unlock_once(SessionShared& s, const uint8_t* payload, size_t len) 
 }
 
 bool send_video_info(SessionShared& s, const DxgiCapturer& cap, const MfEncoder& enc) {
-  uint8_t payload[10]{};
+  const CursorRefMetrics cur_ref = query_host_cursor_ref_metrics(cap.desktop_rect());
+  uint8_t payload[14]{};
   write_u16be(payload + 0, static_cast<uint16_t>(cap.capture_width()));
   write_u16be(payload + 2, static_cast<uint16_t>(cap.capture_height()));
   write_u16be(payload + 4, static_cast<uint16_t>(cap.stream_width()));
   write_u16be(payload + 6, static_cast<uint16_t>(cap.stream_height()));
   payload[8] = static_cast<uint8_t>(enc.fps());
   payload[9] = enc.is_hevc() ? 1 : 0;
+  write_u16be(payload + 10, cur_ref.arrow_vis_height_px);
+  write_u16be(payload + 12, cur_ref.scale_percent);
   std::lock_guard<std::mutex> lk(s.send_mu);
+  s.last_cursor_ref_height_px = cur_ref.arrow_vis_height_px;
+  s.last_host_scale_percent = cur_ref.scale_percent;
   return send_packet(s.sock, MSG_VIDEO_INFO, payload, sizeof(payload));
+}
+
+bool send_cursor_metrics(SessionShared& s, uint16_t ref_height_px, uint16_t scale_percent) {
+  uint8_t payload[4]{};
+  write_u16be(payload + 0, ref_height_px);
+  write_u16be(payload + 2, scale_percent);
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  s.last_cursor_ref_height_px = ref_height_px;
+  s.last_host_scale_percent = scale_percent;
+  return send_packet(s.sock, MSG_CURSOR_METRICS, payload, sizeof(payload));
 }
 
 inline uint32_t fold_cursor_shape_id(uint64_t h) {
@@ -1230,6 +1247,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   auto last_vdd_retry = session_start;
   auto last_vdd_heal_at = session_start - std::chrono::seconds(10);
   auto last_perf_log = session_start;
+  auto last_cursor_metrics_check = session_start;
   int vdd_pending_fails = 0;
   int vdd_heal_attempts = 0;
   int vdd_drift_streak = 0;
@@ -1717,6 +1735,21 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       if (!send_cursor_update(shared, cursor)) {
         shared.stop = true;
         break;
+      }
+    }
+
+    {
+      auto now_cur_ref = std::chrono::steady_clock::now();
+      if (now_cur_ref - last_cursor_metrics_check >= std::chrono::milliseconds(1000)) {
+        last_cursor_metrics_check = now_cur_ref;
+        const CursorRefMetrics cur_ref = query_host_cursor_ref_metrics(capturer.desktop_rect());
+        if (cur_ref.arrow_vis_height_px != shared.last_cursor_ref_height_px ||
+            cur_ref.scale_percent != shared.last_host_scale_percent) {
+          if (!send_cursor_metrics(shared, cur_ref.arrow_vis_height_px, cur_ref.scale_percent)) {
+            shared.stop = true;
+            break;
+          }
+        }
       }
     }
 

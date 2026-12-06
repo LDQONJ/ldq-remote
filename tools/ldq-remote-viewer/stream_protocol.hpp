@@ -37,6 +37,7 @@ enum MsgType : uint8_t {
   MSG_HOST_UPDATING = 0x09,
   MSG_EXTEND_CONTROL = 0x0A,
   MSG_SESSION_ENDED = 0x0B,
+  MSG_CURSOR_METRICS = 0x0C,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -133,6 +134,13 @@ struct VideoInfo {
   uint32_t streamHeight = 1080;
   uint8_t fps = 60;
   bool isHevc = false;
+  uint16_t cursorRefHeightPx = 0;
+  uint16_t hostScalePercent = 0;
+};
+
+struct CursorMetricsPacket {
+  uint16_t cursorRefHeightPx = 0;
+  uint16_t hostScalePercent = 0;
 };
 
 struct VideoFrameView {
@@ -430,6 +438,20 @@ inline bool parseVideoInfo(const uint8_t* p, size_t len, VideoInfo& out) {
   out.streamHeight = std::max<uint32_t>(1, readU16BE(p + 6));
   out.fps = p[8];
   out.isHevc = (p[9] & 0x01) != 0;
+  if (len >= 14) {
+    out.cursorRefHeightPx = readU16BE(p + 10);
+    out.hostScalePercent = readU16BE(p + 12);
+  } else {
+    out.cursorRefHeightPx = 0;
+    out.hostScalePercent = 0;
+  }
+  return true;
+}
+
+inline bool parseCursorMetrics(const uint8_t* p, size_t len, CursorMetricsPacket& out) {
+  if (!p || len < 4) return false;
+  out.cursorRefHeightPx = readU16BE(p + 0);
+  out.hostScalePercent = readU16BE(p + 2);
   return true;
 }
 

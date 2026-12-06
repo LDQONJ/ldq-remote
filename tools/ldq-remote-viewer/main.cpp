@@ -1658,14 +1658,23 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
 
     case WM_SETTINGCHANGE:
-      if (app && lp != 0 &&
-          lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0 &&
-          ldq_viewer::normalizeViewerThemeMode(app->cfg.themeMode) == "system") {
-        const bool nextLight = ldq_viewer::detectWindowsAppsUseLightTheme();
-        if (nextLight != app->cfg.lightTheme) {
-          app->cfg.lightTheme = nextLight;
-          applyViewerWindowTheme(hwnd, nextLight);
-          app->hud.setLightTheme(nextLight);
+      if (app) {
+        if (lp != 0 &&
+            lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0 &&
+            ldq_viewer::normalizeViewerThemeMode(app->cfg.themeMode) == "system") {
+          const bool nextLight = ldq_viewer::detectWindowsAppsUseLightTheme();
+          if (nextLight != app->cfg.lightTheme) {
+            app->cfg.lightTheme = nextLight;
+            applyViewerWindowTheme(hwnd, nextLight);
+            app->hud.setLightTheme(nextLight);
+          }
+        }
+        if (app->isDirectStream &&
+            (wp == SPI_SETCURSORS ||
+             (lp != 0 &&
+              (lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"Control Panel\\Cursors") == 0 ||
+               lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"Cursors") == 0)))) {
+          app->directStream.invalidateUiCursorCacheAndNotify();
         }
       }
       return DefWindowProcW(hwnd, msg, wp, lp);

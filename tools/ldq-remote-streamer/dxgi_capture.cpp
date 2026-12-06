@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <wtsapi32.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -864,8 +865,10 @@ void DxgiCapturer::release_duplication() {
   last_cursor_x_ = -1;
   last_cursor_y_ = -1;
   last_cursor_visible_ = false;
+  dxgi_pointer_visible_ = true;
   dxgi_has_pointer_shape_ = false;
   dxgi_has_pointer_pos_ = false;
+  dxgi_pointer_visible_ = true;
   dxgi_poll_ticks_ = 0;
   last_polled_hcursor_ = nullptr;
   last_applied_hcursor_ = nullptr;
@@ -923,6 +926,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
   last_cursor_x_ = -1;
   last_cursor_y_ = -1;
   last_cursor_visible_ = false;
+  dxgi_pointer_visible_ = true;
   switch_thread_to_input_desktop(nullptr, &bound_desktop_name_);
 
   if (force_gdi) {
@@ -1914,23 +1918,34 @@ int DxgiCapturer::acquire_nv12_frame(
       cursor_out->shape_w = last_shape_w_;
       cursor_out->shape_h = last_shape_h_;
     }
+    const bool was_dxgi_visible = dxgi_pointer_visible_;
     if (info.LastMouseUpdateTime.QuadPart != 0) {
       dxgi_has_pointer_pos_ = true;
+      dxgi_pointer_visible_ = (info.PointerPosition.Visible != FALSE);
       cursor_out->position_changed = true;
-      cursor_out->visible = info.PointerPosition.Visible != FALSE;
-      dxgi_position_to_hotspot_stream(
-          info.PointerPosition.Position.x,
-          info.PointerPosition.Position.y,
-          last_hot_x_,
-          last_hot_y_,
-          capture_w_,
-          capture_h_,
-          stream_w_,
-          stream_h_,
-          cursor_out->x,
-          cursor_out->y);
-      last_cursor_x_ = cursor_out->x;
-      last_cursor_y_ = cursor_out->y;
+      cursor_out->visible = dxgi_pointer_visible_;
+      if (dxgi_pointer_visible_ ||
+          info.PointerPosition.Position.x != 0 ||
+          info.PointerPosition.Position.y != 0 ||
+          last_cursor_x_ < 0 ||
+          last_cursor_y_ < 0) {
+        dxgi_position_to_hotspot_stream(
+            info.PointerPosition.Position.x,
+            info.PointerPosition.Position.y,
+            last_hot_x_,
+            last_hot_y_,
+            capture_w_,
+            capture_h_,
+            stream_w_,
+            stream_h_,
+            cursor_out->x,
+            cursor_out->y);
+        last_cursor_x_ = cursor_out->x;
+        last_cursor_y_ = cursor_out->y;
+      } else {
+        cursor_out->x = static_cast<uint16_t>(last_cursor_x_);
+        cursor_out->y = static_cast<uint16_t>(last_cursor_y_);
+      }
       last_cursor_visible_ = cursor_out->visible;
     } else if (cursor_out->shape_changed) {
       if (last_cursor_x_ >= 0 && last_cursor_y_ >= 0) {
@@ -1953,7 +1968,8 @@ int DxgiCapturer::acquire_nv12_frame(
       }
     }
     if (!got_dxgi_shape && !cursor_out->shape_changed) {
-      poll_hcursor_fallback(*cursor_out);
+      const bool became_visible = !was_dxgi_visible && dxgi_pointer_visible_;
+      poll_hcursor_fallback(*cursor_out, became_visible);
     }
   }
 
@@ -2279,6 +2295,173 @@ bool extract_rgba_from_hcursor(
   return true;
 }
 
+uint16_t measure_rgba_visible_height(
+    const uint8_t* rgba,
+    uint16_t width,
+    uint16_t height,
+    uint8_t alpha_threshold) {
+  if (!rgba || width == 0 || height == 0) {
+    return height;
+  }
+  int min_y = height;
+  int max_y = -1;
+  int fb_min_y = height;
+  int fb_max_y = -1;
+  for (int y = 0; y < static_cast<int>(height); ++y) {
+    for (int x = 0; x < static_cast<int>(width); ++x) {
+      const uint8_t a = rgba[(static_cast<size_t>(y) * width + x) * 4U + 3U];
+      if (a >= alpha_threshold) {
+        min_y = std::min(min_y, y);
+        max_y = std::max(max_y, y);
+      } else if (a > 0) {
+        fb_min_y = std::min(fb_min_y, y);
+        fb_max_y = std::max(fb_max_y, y);
+      }
+    }
+  }
+  if (max_y >= min_y) {
+    return static_cast<uint16_t>(max_y - min_y + 1);
+  }
+  if (fb_max_y >= fb_min_y) {
+    return static_cast<uint16_t>(fb_max_y - fb_min_y + 1);
+  }
+  return height;
+}
+
+CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
+  CursorRefMetrics out{};
+
+  UINT dpi = 96;
+  RECT mr{rect.left, rect.top, rect.left + std::max(1, rect.width), rect.top + std::max(1, rect.height)};
+  HMONITOR hmon = ::MonitorFromRect(&mr, MONITOR_DEFAULTTONEAREST);
+  if (hmon) {
+    if (HMODULE shcore = ::LoadLibraryW(L"shcore.dll")) {
+      using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+      auto fn = reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(shcore, "GetDpiForMonitor"));
+      if (fn) {
+        UINT dx = 0, dy = 0;
+        if (SUCCEEDED(fn(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 96) {
+          dpi = dx;
+        }
+      }
+      ::FreeLibrary(shcore);
+    }
+  }
+  if (dpi == 96) {
+    if (HMODULE u32 = ::GetModuleHandleW(L"user32.dll")) {
+      using GetDpiForSystemFn = UINT(WINAPI*)();
+      auto fn_sys = reinterpret_cast<GetDpiForSystemFn>(::GetProcAddress(u32, "GetDpiForSystem"));
+      if (fn_sys && !hmon) {
+        UINT sys_dpi = fn_sys();
+        if (sys_dpi >= 96) dpi = sys_dpi;
+      }
+    }
+  }
+  out.dpi = dpi;
+  out.scale_percent = static_cast<uint16_t>(
+      std::clamp<long>(std::lround(static_cast<double>(dpi) * 100.0 / 96.0), 100L, 500L));
+
+  int sm_cursor = 0;
+  if (HMODULE u32 = ::GetModuleHandleW(L"user32.dll")) {
+    using GetSmDpiFn = int(WINAPI*)(int, UINT);
+    auto fn_sm = reinterpret_cast<GetSmDpiFn>(::GetProcAddress(u32, "GetSystemMetricsForDpi"));
+    if (fn_sm) {
+      sm_cursor = fn_sm(SM_CXCURSOR, dpi);
+    }
+  }
+  if (sm_cursor <= 0) {
+    sm_cursor = static_cast<int>(std::lround(32.0 * static_cast<double>(dpi) / 96.0));
+  }
+  sm_cursor = std::clamp(sm_cursor, 16, 256);
+
+  uint32_t cursor_base = 32;
+  std::wstring arrow_path;
+  {
+    struct ImpersonationGuard {
+      HANDLE tok = nullptr;
+      bool active = false;
+      ImpersonationGuard() {
+        const DWORD sid = ::WTSGetActiveConsoleSessionId();
+        if (sid != 0xFFFFFFFF && ::WTSQueryUserToken(sid, &tok) && tok) {
+          if (::ImpersonateLoggedOnUser(tok)) {
+            active = true;
+          }
+        }
+      }
+      ~ImpersonationGuard() {
+        if (active) ::RevertToSelf();
+        if (tok) ::CloseHandle(tok);
+      }
+    } imp_guard;
+
+    HKEY hkcu_root = nullptr;
+    bool close_root = false;
+    if (::RegOpenCurrentUser(KEY_QUERY_VALUE, &hkcu_root) != ERROR_SUCCESS || !hkcu_root) {
+      hkcu_root = HKEY_CURRENT_USER;
+    } else {
+      close_root = true;
+    }
+
+    HKEY cursors_key = nullptr;
+    if (::RegOpenKeyExW(hkcu_root, L"Control Panel\\Cursors", 0, KEY_QUERY_VALUE, &cursors_key) == ERROR_SUCCESS &&
+        cursors_key) {
+      DWORD base_val = 32;
+      DWORD base_type = 0;
+      DWORD base_size = sizeof(base_val);
+      if (::RegQueryValueExW(cursors_key, L"CursorBaseSize", nullptr, &base_type,
+                             reinterpret_cast<LPBYTE>(&base_val), &base_size) == ERROR_SUCCESS &&
+          base_type == REG_DWORD && base_size >= sizeof(DWORD) && base_val > 0) {
+        cursor_base = std::clamp<uint32_t>(base_val, 16U, 256U);
+      }
+
+      wchar_t raw_path[MAX_PATH * 2]{};
+      DWORD path_type = 0;
+      DWORD path_bytes = sizeof(raw_path) - sizeof(wchar_t);
+      if (::RegQueryValueExW(cursors_key, L"Arrow", nullptr, &path_type,
+                             reinterpret_cast<LPBYTE>(raw_path), &path_bytes) == ERROR_SUCCESS &&
+          (path_type == REG_SZ || path_type == REG_EXPAND_SZ) && raw_path[0] != L'\0') {
+        wchar_t expanded[MAX_PATH * 2]{};
+        const DWORD n = ::ExpandEnvironmentStringsW(raw_path, expanded, static_cast<DWORD>(std::size(expanded)));
+        if (n > 0 && n < std::size(expanded)) {
+          arrow_path.assign(expanded);
+        } else {
+          arrow_path.assign(raw_path);
+        }
+      }
+      ::RegCloseKey(cursors_key);
+    }
+    if (close_root) {
+      ::RegCloseKey(hkcu_root);
+    }
+  }
+  out.cursor_base_size = cursor_base;
+
+  const int target_canvas_px = std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(sm_cursor) * static_cast<double>(cursor_base) / 32.0)),
+      16,
+      256);
+
+  uint16_t measured_vis_h = 0;
+  if (!arrow_path.empty()) {
+    HCURSOR hc = reinterpret_cast<HCURSOR>(::LoadImageW(
+        nullptr, arrow_path.c_str(), IMAGE_CURSOR, target_canvas_px, target_canvas_px, LR_LOADFROMFILE));
+    if (hc) {
+      uint16_t sw = 0, sh = 0, hx = 0, hy = 0;
+      std::vector<uint8_t> rgba;
+      if (extract_rgba_from_hcursor(hc, sw, sh, hx, hy, rgba) && !rgba.empty()) {
+        measured_vis_h = measure_rgba_visible_height(rgba.data(), sw, sh, 32);
+      }
+      ::DestroyCursor(hc);
+    }
+  }
+  if (measured_vis_h == 0) {
+    measured_vis_h = static_cast<uint16_t>(
+        std::clamp<long>(std::lround(18.5 * static_cast<double>(target_canvas_px) / 32.0), 8L, 256L));
+  }
+  out.arrow_vis_height_px = measured_vis_h;
+  return out;
+}
+
 void DxgiCapturer::map_screen_cursor_to_stream(POINT pt, uint16_t& out_x, uint16_t& out_y) const {
   const int mapped_x = static_cast<int>(
       (static_cast<int64_t>(pt.x - desktop_rect_.left) * stream_w_) / std::max<uint32_t>(1, capture_w_));
@@ -2324,7 +2507,7 @@ void DxgiCapturer::resolve_effective_cursor_from_ci(
   out_visible = false;
 }
 
-void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out) {
+void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out, bool force_immediate) {
   ++dxgi_poll_ticks_;
   CURSORINFO ci{};
   ci.cbSize = sizeof(ci);
@@ -2335,6 +2518,25 @@ void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out) {
   bool visible = false;
   bool suppressed = false;
   resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed);
+
+  // When DXGI owns cursor visibility and reports PointerPosition.Visible == FALSE while Win32 still
+  // reports CURSOR_SHOWING (e.g. DWM software-composited cursor during modal window SC_SIZE drag),
+  // keep the remote overlay cursor hidden so viewers do not paint a duplicate cursor over the baked one.
+  if (should_suppress_hcursor_fallback_visibility(dxgi_has_pointer_pos_, dxgi_pointer_visible_, suppressed)) {
+    if (last_cursor_visible_ && !out.position_changed) {
+      last_cursor_visible_ = false;
+      out.position_changed = true;
+      out.visible = false;
+      if (last_cursor_x_ >= 0 && last_cursor_y_ >= 0) {
+        out.x = static_cast<uint16_t>(last_cursor_x_);
+        out.y = static_cast<uint16_t>(last_cursor_y_);
+      }
+    } else if (!dxgi_pointer_visible_) {
+      out.visible = false;
+      last_cursor_visible_ = false;
+    }
+    return;
+  }
 
   if ((!dxgi_has_pointer_pos_ && dxgi_poll_ticks_ >= 4 && !out.position_changed) ||
       (suppressed && !out.position_changed)) {
@@ -2361,7 +2563,7 @@ void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out) {
   if (visible) {
     eff_ci.flags |= CURSOR_SHOWING;
   }
-  poll_hcursor_shape_from_ci(eff_ci, out, !dxgi_has_pointer_shape_ || suppressed, true);
+  poll_hcursor_shape_from_ci(eff_ci, out, force_immediate || !dxgi_has_pointer_shape_ || suppressed, true);
 }
 
 void DxgiCapturer::poll_hcursor_shape_from_ci(
@@ -2700,6 +2902,35 @@ int DxgiCapturer::run_cursor_conversion_self_test() {
       std::fprintf(stderr, "[cursor-test] FAILED CURSOR_SUPPRESSED thread cursor fallback\n");
       return 1;
     }
+
+    // DWM-baked cursor during SC_SIZE: DXGI Visible=FALSE + Win32 CURSOR_SHOWING (!suppressed) must stay hidden.
+    if (!DxgiCapturer::should_suppress_hcursor_fallback_visibility(true, false, false) ||
+        DxgiCapturer::should_suppress_hcursor_fallback_visibility(true, false, true) ||
+        DxgiCapturer::should_suppress_hcursor_fallback_visibility(true, true, false) ||
+        DxgiCapturer::should_suppress_hcursor_fallback_visibility(false, false, false)) {
+      std::fprintf(stderr, "[cursor-test] FAILED DXGI baked-cursor visibility suppression check\n");
+      return 1;
+    }
+
+    // 6. Verify visible-height measurement & Windows host cursor reference metrics.
+    const uint8_t box_rgba[4 * 4 * 4] = {
+        0,0,0,0,    0,0,0,0,     0,0,0,0,     0,0,0,0,
+        0,0,0,0,    255,255,255,255, 255,255,255,255, 0,0,0,0,
+        0,0,0,0,    255,255,255,180, 255,255,255,10,  0,0,0,0,
+        0,0,0,0,    0,0,0,10,    0,0,0,0,     0,0,0,0,
+    };
+    if (measure_rgba_visible_height(box_rgba, 4, 4, 32) != 2) {
+      std::fprintf(stderr, "[cursor-test] FAILED measure_rgba_visible_height\n");
+      return 1;
+    }
+    const CursorRefMetrics host_ref = query_host_cursor_ref_metrics(DesktopRect{0, 0, 1920, 1080});
+    if (host_ref.arrow_vis_height_px < 10 || host_ref.scale_percent < 100 || host_ref.cursor_base_size < 16) {
+      std::fprintf(stderr, "[cursor-test] FAILED query_host_cursor_ref_metrics (%u, %u%%, base=%u)\n",
+                   host_ref.arrow_vis_height_px, host_ref.scale_percent, host_ref.cursor_base_size);
+      return 1;
+    }
+    std::printf("[cursor-test] host ref arrow_vis=%upx scale=%u%% dpi=%u base=%u\n",
+                host_ref.arrow_vis_height_px, host_ref.scale_percent, host_ref.dpi, host_ref.cursor_base_size);
   }
   std::printf("[cursor-test] PASS CURSOR_SHOWING / hidden / CURSOR_SUPPRESSED resolution\n");
   return 0;

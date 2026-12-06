@@ -71,6 +71,21 @@ bool extract_rgba_from_hcursor(
     uint16_t& out_hot_y,
     std::vector<uint8_t>& out_rgba);
 
+struct CursorRefMetrics {
+  uint16_t arrow_vis_height_px = 0;
+  uint16_t scale_percent = 0;
+  uint32_t dpi = 96;
+  uint32_t cursor_base_size = 32;
+};
+
+uint16_t measure_rgba_visible_height(
+    const uint8_t* rgba,
+    uint16_t width,
+    uint16_t height,
+    uint8_t alpha_threshold = 32);
+
+CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect);
+
 /// Returns true when the active input desktop differs from the desktop bound to DXGI/D3D capture.
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
@@ -124,6 +139,14 @@ class DxgiCapturer {
   DesktopRect desktop_rect() const { return desktop_rect_; }
   const std::wstring& bound_desktop_name() const { return bound_desktop_name_; }
 
+  bool is_dxgi_pointer_visible() const { return dxgi_pointer_visible_; }
+  static bool should_suppress_hcursor_fallback_visibility(
+      bool dxgi_has_pointer_pos,
+      bool dxgi_pointer_visible,
+      bool suppressed) {
+    return dxgi_has_pointer_pos && !dxgi_pointer_visible && !suppressed;
+  }
+
   static int run_cursor_conversion_self_test();
   static int run_cpu_pipeline_self_test();
 
@@ -143,7 +166,7 @@ class DxgiCapturer {
   void release_duplication();
   bool extract_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& info, CursorUpdate& out);
   void map_screen_cursor_to_stream(POINT pt, uint16_t& out_x, uint16_t& out_y) const;
-  void poll_hcursor_fallback(CursorUpdate& out);
+  void poll_hcursor_fallback(CursorUpdate& out, bool force_immediate = false);
   void resolve_effective_cursor_from_ci(
       const CURSORINFO& ci,
       HCURSOR& out_hc,
@@ -187,6 +210,7 @@ class DxgiCapturer {
   bool last_cursor_visible_ = false;
   bool dxgi_has_pointer_shape_ = false;
   bool dxgi_has_pointer_pos_ = false;
+  bool dxgi_pointer_visible_ = true;
   uint32_t dxgi_poll_ticks_ = 0;
   HCURSOR last_polled_hcursor_ = nullptr;
   HCURSOR last_applied_hcursor_ = nullptr;

@@ -887,4 +887,11 @@ class DirectStreamProtocolTest {
       ).shouldRetry,
     )
   }
+
+  @Test
+  fun localMovePreservesRemoteHiddenCursorVisibilityToPreventDragOverlap() {
+    assertTrue(DirectStreamEngine.resolveLocalMoveCursorVisible(hasCursorUpdate = false, currentVisible = false))
+    assertTrue(DirectStreamEngine.resolveLocalMoveCursorVisible(hasCursorUpdate = true, currentVisible = true))
+    assertFalse(DirectStreamEngine.resolveLocalMoveCursorVisible(hasCursorUpdate = true, currentVisible = false))
+  }
 }

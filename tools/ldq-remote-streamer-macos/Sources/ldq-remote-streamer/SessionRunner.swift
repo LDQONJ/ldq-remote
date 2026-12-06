@@ -40,6 +40,8 @@ private final class ActiveSessionContext {
     var activeGeometry: DisplayGeometryInfo?
     var startedLockedOrPreLogin = false
     var startedWithFallbackCanvas = false
+    var lastCursorRefHeightPx: UInt16 = 0
+    var lastHostScalePercent: UInt16 = 0
     let vddManager = MacVirtualDisplayManager()
 
     init(cfg: StreamSessionConfig) {
@@ -324,13 +326,16 @@ final class StreamServerRuntime {
                             }
                         )
                         vidEncRef = vidEnc
+                        let curMetrics = cursor.measureReferenceCursorMetrics(geometry: geom)
                         let videoInfo = StreamProtocol.encodeVideoInfo(
                             captureW: UInt16(geom.pixelWidth),
                             captureH: UInt16(geom.pixelHeight),
                             streamW: UInt16(geom.streamWidth),
                             streamH: UInt16(geom.streamHeight),
                             fps: 15,
-                            isHEVC: curCfg.preferHEVC
+                            isHEVC: curCfg.preferHEVC,
+                            cursorRefHeightPx: curMetrics.refHeightPx,
+                            hostScalePercent: curMetrics.scalePercent
                         )
                         guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
                             vidEnc.close()
@@ -340,6 +345,8 @@ final class StreamServerRuntime {
 
                         state.lock.lock()
                         state.activeGeometry = geom
+                        state.lastCursorRefHeightPx = curMetrics.refHeightPx
+                        state.lastHostScalePercent = curMetrics.scalePercent
                         state.encoder = vidEnc
                         state.audioEncoder = nil
                         state.capturer = fallbackCap
@@ -417,13 +424,16 @@ final class StreamServerRuntime {
                         } : nil
                     )
 
+                    let curMetrics = cursor.measureReferenceCursorMetrics(geometry: geom)
                     let videoInfo = StreamProtocol.encodeVideoInfo(
                         captureW: UInt16(min(65535, geom.pixelWidth)),
                         captureH: UInt16(min(65535, geom.pixelHeight)),
                         streamW: UInt16(min(65535, geom.streamWidth)),
                         streamH: UInt16(min(65535, geom.streamHeight)),
                         fps: UInt8(min(120, curCfg.fps)),
-                        isHEVC: curCfg.preferHEVC
+                        isHEVC: curCfg.preferHEVC,
+                        cursorRefHeightPx: curMetrics.refHeightPx,
+                        hostScalePercent: curMetrics.scalePercent
                     )
                     guard sendPacket(MsgType.videoInfo.rawValue, videoInfo) else {
                         vidEnc.close()
@@ -442,6 +452,8 @@ final class StreamServerRuntime {
 
                     state.lock.lock()
                     state.activeGeometry = geom
+                    state.lastCursorRefHeightPx = curMetrics.refHeightPx
+                    state.lastHostScalePercent = curMetrics.scalePercent
                     state.encoder = vidEnc
                     state.audioEncoder = aEnc
                     state.capturer = cap
@@ -655,6 +667,7 @@ final class StreamServerRuntime {
         var lastClipCheckNs: UInt64 = 0
         var lastIdleRetryNs: UInt64 = DispatchTime.now().uptimeNanoseconds
         var lastLockCheckNs: UInt64 = 0
+        var lastCursorMetricsCheckNs: UInt64 = 0
 
         while true {
             state.lock.lock()
@@ -737,6 +750,28 @@ final class StreamServerRuntime {
             if let curGeom, let cursorPkt = cursor.poll(geometry: curGeom, enableCache: curCfg.enableCursorCache) {
                 if !sendPacket(MsgType.cursorState.rawValue, cursorPkt) {
                     break
+                }
+            }
+
+            if let curGeom, nowNs >= lastCursorMetricsCheckNs, (nowNs - lastCursorMetricsCheckNs) >= 1_000_000_000 {
+                lastCursorMetricsCheckNs = nowNs
+                let latestMetrics = cursor.measureReferenceCursorMetrics(geometry: curGeom)
+                state.lock.lock()
+                let changed = (latestMetrics.refHeightPx != state.lastCursorRefHeightPx ||
+                               latestMetrics.scalePercent != state.lastHostScalePercent)
+                if changed {
+                    state.lastCursorRefHeightPx = latestMetrics.refHeightPx
+                    state.lastHostScalePercent = latestMetrics.scalePercent
+                }
+                state.lock.unlock()
+                if changed {
+                    let pkt = StreamProtocol.encodeCursorMetrics(
+                        refHeightPx: latestMetrics.refHeightPx,
+                        hostScalePercent: latestMetrics.scalePercent
+                    )
+                    if !sendPacket(MsgType.cursorMetrics.rawValue, pkt) {
+                        break
+                    }
                 }
             }
 

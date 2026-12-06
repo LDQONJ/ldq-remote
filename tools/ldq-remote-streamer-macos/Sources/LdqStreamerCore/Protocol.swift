@@ -12,6 +12,7 @@ public enum MsgType: UInt8, Sendable {
     case hostUpdating = 0x09
     case extendControl = 0x0A
     case sessionEnded = 0x0B
+    case cursorMetrics = 0x0C
 
     case hello = 0x10
     case setVideoConfig = 0x11
@@ -153,15 +154,32 @@ public enum StreamProtocol {
         streamW: UInt16,
         streamH: UInt16,
         fps: UInt8,
-        isHEVC: Bool
+        isHEVC: Bool,
+        cursorRefHeightPx: UInt16 = 0,
+        hostScalePercent: UInt16 = 0
     ) -> Data {
-        var payload = Data(capacity: 10)
+        let includeCursorMeta = (cursorRefHeightPx > 0 || hostScalePercent > 0)
+        var payload = Data(capacity: includeCursorMeta ? 14 : 10)
         writeUInt16BE(captureW, into: &payload)
         writeUInt16BE(captureH, into: &payload)
         writeUInt16BE(streamW, into: &payload)
         writeUInt16BE(streamH, into: &payload)
         payload.append(fps)
         payload.append(isHEVC ? 1 : 0)
+        if includeCursorMeta {
+            writeUInt16BE(cursorRefHeightPx, into: &payload)
+            writeUInt16BE(hostScalePercent, into: &payload)
+        }
+        return payload
+    }
+
+    public static func encodeCursorMetrics(
+        refHeightPx: UInt16,
+        hostScalePercent: UInt16
+    ) -> Data {
+        var payload = Data(capacity: 4)
+        writeUInt16BE(refHeightPx, into: &payload)
+        writeUInt16BE(hostScalePercent, into: &payload)
         return payload
     }
 

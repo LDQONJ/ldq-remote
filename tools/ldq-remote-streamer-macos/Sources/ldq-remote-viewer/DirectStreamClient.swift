@@ -70,6 +70,8 @@ final class DirectStreamClient {
     private var cursorCache = CursorSpriteLRUCache(capacity: 32)
     private var hadCursorUpdate: Bool = false
     private var hasCachedCursorShape: Bool = false
+    private var latestCursorShapeSeq: Int = -1
+    private var pendingMissingShapeHash: UInt32 = 0
     private var curRemoteX: Int = 0
     private var curRemoteY: Int = 0
     private var activeShapeWidth: Int = 0
@@ -98,6 +100,7 @@ final class DirectStreamClient {
     var onVideoInfoChanged: ((DirectStreamVideoInfo) -> Void)?
     var onFirstFrameRendered: (() -> Void)?
     var onCursorStateChanged: ((CursorSpriteRenderState) -> Void)?
+    var onCursorMetricsChanged: ((DirectStreamCursorMetrics) -> Void)?
     var onCaretPosChanged: ((DirectStreamCaretPos) -> Void)?
     var onTunnelMetrics: ((DirectStreamTunnelMetrics) -> Void)?
     var onDecodeStats: ((_ fps: Double, _ streamMbps: Double) -> Void)?
@@ -210,6 +213,16 @@ final class DirectStreamClient {
         cursorCache.reset()
         hadCursorUpdate = false
         hasCachedCursorShape = false
+        latestCursorShapeSeq = -1
+        pendingMissingShapeHash = 0
+        curRemoteX = 0
+        curRemoteY = 0
+        activeShapeWidth = 0
+        activeShapeHeight = 0
+        activeHotX = 0
+        activeHotY = 0
+        activeShapeRGBA = Data()
+        activeShapeHash = 0
         stateLock.unlock()
 
         if oldFD >= 0 {
@@ -618,6 +631,8 @@ final class DirectStreamClient {
                 currentStreamH = info.streamHeight
                 currentVideoIsHevc = info.isHevc
                 hasVideoSeq = false
+                latestCursorShapeSeq = -1
+                pendingMissingShapeHash = 0
                 stateLock.unlock()
 
                 decoder.prepareForStream(isHevc: info.isHevc)
@@ -711,6 +726,13 @@ final class DirectStreamClient {
                 self?.onSessionEnded?(info.reason, info.by)
             }
 
+        case MsgType.cursorMetrics.rawValue:
+            if let cm = ViewerWireCodec.parseCursorMetrics(body) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCursorMetricsChanged?(cm)
+                }
+            }
+
         default:
             break
         }
@@ -735,42 +757,73 @@ final class DirectStreamClient {
             curRemoteX = Int(pkt.x)
             curRemoteY = Int(pkt.y)
         }
-        if pkt.hasShape {
-            activeShapeWidth = Int(pkt.shapeWidth)
-            activeShapeHeight = Int(pkt.shapeHeight)
-            activeHotX = Int(pkt.hotX)
-            activeHotY = Int(pkt.hotY)
-            activeShapeRGBA = pkt.rgba
-            activeShapeHash = pkt.shapeHash != 0
-                ? pkt.shapeHash
-                : UInt32(truncatingIfNeeded: computeCursorCacheKeyFNV1a(
-                    shapeHash: 0,
-                    width: pkt.shapeWidth,
-                    height: pkt.shapeHeight,
-                    hotX: pkt.hotX,
-                    hotY: pkt.hotY,
-                    rgba: pkt.rgba
-                ))
-            hasCachedCursorShape = true
-            if pkt.cacheStore && pkt.shapeHash != 0 {
-                cursorCache.store(CachedCursorSprite(
-                    shapeHash: pkt.shapeHash,
-                    shapeSeq: pkt.shapeSeq,
-                    width: pkt.shapeWidth,
-                    height: pkt.shapeHeight,
-                    hotX: pkt.hotX,
-                    hotY: pkt.hotY,
-                    rgba: pkt.rgba
-                ))
+        if pkt.hasShape || pkt.shapeRef {
+            let isCachedProtocol = pkt.shapeRef || pkt.cacheStore
+            if !isCachedProtocol {
+                if pkt.hasShape {
+                    applyCursorShapeLocked(
+                        width: pkt.shapeWidth,
+                        height: pkt.shapeHeight,
+                        hotX: pkt.hotX,
+                        hotY: pkt.hotY,
+                        rgba: pkt.rgba,
+                        wireHash: pkt.shapeHash
+                    )
+                    pendingMissingShapeHash = 0
+                }
+            } else {
+                if pkt.hasShape && pkt.cacheStore && pkt.shapeHash != 0 {
+                    cursorCache.store(CachedCursorSprite(
+                        shapeHash: pkt.shapeHash,
+                        shapeSeq: pkt.shapeSeq,
+                        width: pkt.shapeWidth,
+                        height: pkt.shapeHeight,
+                        hotX: pkt.hotX,
+                        hotY: pkt.hotY,
+                        rgba: pkt.rgba
+                    ))
+                }
+                let seqNewer = latestCursorShapeSeq < 0 ||
+                    cursorSeqDiffU8(pkt.shapeSeq, UInt8(truncatingIfNeeded: latestCursorShapeSeq)) > 0
+                if seqNewer {
+                    latestCursorShapeSeq = Int(pkt.shapeSeq)
+                    if pkt.hasShape {
+                        applyCursorShapeLocked(
+                            width: pkt.shapeWidth,
+                            height: pkt.shapeHeight,
+                            hotX: pkt.hotX,
+                            hotY: pkt.hotY,
+                            rgba: pkt.rgba,
+                            wireHash: pkt.shapeHash
+                        )
+                        pendingMissingShapeHash = 0
+                    } else if pkt.shapeRef && pkt.shapeHash != 0 {
+                        if let hit = cursorCache.lookup(hash: pkt.shapeHash, seq: pkt.shapeSeq) {
+                            applyCursorShapeLocked(
+                                width: hit.width,
+                                height: hit.height,
+                                hotX: hit.hotX,
+                                hotY: hit.hotY,
+                                rgba: hit.rgba,
+                                wireHash: hit.shapeHash
+                            )
+                            pendingMissingShapeHash = 0
+                        } else {
+                            pendingMissingShapeHash = pkt.shapeHash
+                        }
+                    }
+                } else if pkt.hasShape && pendingMissingShapeHash != 0 && pkt.shapeHash == pendingMissingShapeHash {
+                    applyCursorShapeLocked(
+                        width: pkt.shapeWidth,
+                        height: pkt.shapeHeight,
+                        hotX: pkt.hotX,
+                        hotY: pkt.hotY,
+                        rgba: pkt.rgba,
+                        wireHash: pkt.shapeHash
+                    )
+                    pendingMissingShapeHash = 0
+                }
             }
-        } else if pkt.shapeRef, let hit = cursorCache.lookup(hash: pkt.shapeHash, seq: pkt.shapeSeq) {
-            activeShapeWidth = Int(hit.width)
-            activeShapeHeight = Int(hit.height)
-            activeHotX = Int(hit.hotX)
-            activeHotY = Int(hit.hotY)
-            activeShapeRGBA = hit.rgba
-            activeShapeHash = hit.shapeHash
-            hasCachedCursorShape = true
         }
 
         let cacheKey = computeCursorCacheKeyFNV1a(
@@ -799,6 +852,32 @@ final class DirectStreamClient {
         DispatchQueue.main.async { [weak self] in
             self?.onCursorStateChanged?(state)
         }
+    }
+
+    private func applyCursorShapeLocked(
+        width: UInt16,
+        height: UInt16,
+        hotX: UInt16,
+        hotY: UInt16,
+        rgba: Data,
+        wireHash: UInt32
+    ) {
+        activeShapeWidth = Int(width)
+        activeShapeHeight = Int(height)
+        activeHotX = Int(hotX)
+        activeHotY = Int(hotY)
+        activeShapeRGBA = rgba
+        activeShapeHash = wireHash != 0
+            ? wireHash
+            : UInt32(truncatingIfNeeded: computeCursorCacheKeyFNV1a(
+                shapeHash: 0,
+                width: width,
+                height: height,
+                hotX: hotX,
+                hotY: hotY,
+                rgba: rgba
+            ))
+        hasCachedCursorShape = true
     }
 
     private func handleRemoteClipboard(_ body: Data) {

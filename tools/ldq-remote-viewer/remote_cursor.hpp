@@ -67,6 +67,219 @@ inline UINT queryWindowDpiOrDefault(HWND hwnd) {
   return 96;
 }
 
+struct CursorVisibleBounds {
+  uint16_t width = 1;
+  uint16_t height = 1;
+};
+
+inline CursorVisibleBounds measureCursorVisibleBounds(
+    const uint8_t* rgba,
+    uint16_t srcW,
+    uint16_t srcH,
+    uint8_t alphaThreshold = 32) {
+  const uint16_t w = std::max<uint16_t>(1, srcW);
+  const uint16_t h = std::max<uint16_t>(1, srcH);
+  if (!rgba || srcW == 0 || srcH == 0) {
+    return {w, h};
+  }
+  int minX = w;
+  int maxX = -1;
+  int minY = h;
+  int maxY = -1;
+  int fallbackMinX = w;
+  int fallbackMaxX = -1;
+  int fallbackMinY = h;
+  int fallbackMaxY = -1;
+  for (int y = 0; y < static_cast<int>(srcH); ++y) {
+    for (int x = 0; x < static_cast<int>(srcW); ++x) {
+      const size_t idx = (static_cast<size_t>(y) * srcW + x) * 4U;
+      const uint8_t a = rgba[idx + 3U];
+      if (a >= alphaThreshold) {
+        minX = (std::min)(minX, x);
+        maxX = (std::max)(maxX, x);
+        minY = (std::min)(minY, y);
+        maxY = (std::max)(maxY, y);
+      } else if (a > 0) {
+        fallbackMinX = (std::min)(fallbackMinX, x);
+        fallbackMaxX = (std::max)(fallbackMaxX, x);
+        fallbackMinY = (std::min)(fallbackMinY, y);
+        fallbackMaxY = (std::max)(fallbackMaxY, y);
+      }
+    }
+  }
+  if (maxX >= minX && maxY >= minY) {
+    return {static_cast<uint16_t>(maxX - minX + 1), static_cast<uint16_t>(maxY - minY + 1)};
+  }
+  if (fallbackMaxX >= fallbackMinX && fallbackMaxY >= fallbackMinY) {
+    return {static_cast<uint16_t>(fallbackMaxX - fallbackMinX + 1),
+            static_cast<uint16_t>(fallbackMaxY - fallbackMinY + 1)};
+  }
+  return {w, h};
+}
+
+inline std::pair<uint32_t, std::wstring> queryLocalCursorSettings() {
+  uint32_t baseSize = 32;
+  std::wstring arrowPath;
+  HMODULE adv = ::LoadLibraryW(L"advapi32.dll");
+  if (!adv) return {baseSize, arrowPath};
+  using RegOpenKeyExWFn = LONG(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+  using RegQueryValueExWFn = LONG(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+  using RegCloseKeyFn = LONG(WINAPI*)(HKEY);
+  auto openFn = reinterpret_cast<RegOpenKeyExWFn>(::GetProcAddress(adv, "RegOpenKeyExW"));
+  auto queryFn = reinterpret_cast<RegQueryValueExWFn>(::GetProcAddress(adv, "RegQueryValueExW"));
+  auto closeFn = reinterpret_cast<RegCloseKeyFn>(::GetProcAddress(adv, "RegCloseKey"));
+  if (openFn && queryFn && closeFn) {
+    HKEY key = nullptr;
+    if (openFn(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS && key) {
+      DWORD val = 32;
+      DWORD type = 0;
+      DWORD size = sizeof(val);
+      if (queryFn(key, L"CursorBaseSize", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size) == ERROR_SUCCESS &&
+          type == REG_DWORD && size >= sizeof(DWORD) && val > 0) {
+        baseSize = std::clamp<uint32_t>(val, 16U, 256U);
+      }
+
+      wchar_t rawPath[MAX_PATH * 2]{};
+      DWORD pathType = 0;
+      DWORD pathBytes = sizeof(rawPath) - sizeof(wchar_t);
+      if (queryFn(key, L"Arrow", nullptr, &pathType, reinterpret_cast<LPBYTE>(rawPath), &pathBytes) == ERROR_SUCCESS &&
+          (pathType == REG_SZ || pathType == REG_EXPAND_SZ) && rawPath[0] != L'\0') {
+        wchar_t expanded[MAX_PATH * 2]{};
+        const DWORD n = ::ExpandEnvironmentStringsW(rawPath, expanded, static_cast<DWORD>(std::size(expanded)));
+        arrowPath.assign((n > 0 && n < std::size(expanded)) ? expanded : rawPath);
+      }
+      closeFn(key);
+    }
+  }
+  ::FreeLibrary(adv);
+  return {baseSize, arrowPath};
+}
+
+inline uint32_t queryLocalCursorBaseSize() {
+  return queryLocalCursorSettings().first;
+}
+
+inline uint16_t measureHcursorVisibleHeight(HCURSOR hc, uint8_t alphaThreshold = 32) {
+  if (!hc) return 0;
+  ICONINFO ii{};
+  if (!::GetIconInfo(hc, &ii)) return 0;
+  struct Guard {
+    ICONINFO* p;
+    ~Guard() {
+      if (p->hbmColor) ::DeleteObject(p->hbmColor);
+      if (p->hbmMask) ::DeleteObject(p->hbmMask);
+    }
+  } guard{&ii};
+
+  HDC dc = ::GetDC(nullptr);
+  if (!dc) return 0;
+  struct DcGuard {
+    HDC h;
+    ~DcGuard() { if (h) ::ReleaseDC(nullptr, h); }
+  } dcGuard{dc};
+
+  BITMAP bm{};
+  if (ii.hbmColor && ::GetObject(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 &&
+      bm.bmWidth <= 256 && bm.bmHeight <= 256) {
+    const int w = bm.bmWidth;
+    const int h = bm.bmHeight;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4U);
+    if (::GetDIBits(dc, ii.hbmColor, 0, static_cast<UINT>(h), buf.data(), &bi, DIB_RGB_COLORS) > 0) {
+      bool hasAlpha = false;
+      for (size_t i = 3; i < buf.size(); i += 4U) {
+        if (buf[i] != 0) {
+          hasAlpha = true;
+          break;
+        }
+      }
+      if (hasAlpha) {
+        return measureCursorVisibleBounds(buf.data(), static_cast<uint16_t>(w), static_cast<uint16_t>(h), alphaThreshold).height;
+      }
+      // 32bpp color bitmap with 0 alpha relies on 1bpp hbmMask transparency (mask pixel == 0 is visible).
+      if (ii.hbmMask) {
+        std::vector<uint8_t> maskBuf(static_cast<size_t>(w) * h * 4U);
+        if (::GetDIBits(dc, ii.hbmMask, 0, static_cast<UINT>(h), maskBuf.data(), &bi, DIB_RGB_COLORS) > 0) {
+          int minY = h, maxY = -1;
+          for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+              const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+              if (maskBuf[off] == 0 && maskBuf[off + 1] == 0 && maskBuf[off + 2] == 0) {
+                minY = (std::min)(minY, y);
+                maxY = (std::max)(maxY, y);
+              }
+            }
+          }
+          if (maxY >= minY) return static_cast<uint16_t>(maxY - minY + 1);
+        }
+      }
+    }
+  }
+
+  if (ii.hbmMask && ::GetObject(ii.hbmMask, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmWidth <= 256 &&
+      bm.bmHeight >= 2 && (bm.bmHeight % 2) == 0 && (bm.bmHeight / 2) <= 256) {
+    const int w = bm.bmWidth;
+    const int h = bm.bmHeight / 2;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -bm.bmHeight;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    std::vector<uint8_t> maskBuf(static_cast<size_t>(w) * bm.bmHeight * 4U);
+    if (::GetDIBits(dc, ii.hbmMask, 0, static_cast<UINT>(bm.bmHeight), maskBuf.data(), &bi, DIB_RGB_COLORS) > 0) {
+      int minY = h, maxY = -1;
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          const size_t andOff = (static_cast<size_t>(y) * w + x) * 4U;
+          const size_t xorOff = (static_cast<size_t>(y + h) * w + x) * 4U;
+          const bool andBit = (maskBuf[andOff] != 0 || maskBuf[andOff + 1] != 0 || maskBuf[andOff + 2] != 0);
+          const bool xorBit = (maskBuf[xorOff] != 0 || maskBuf[xorOff + 1] != 0 || maskBuf[xorOff + 2] != 0);
+          if (!andBit || xorBit) {
+            minY = (std::min)(minY, y);
+            maxY = (std::max)(maxY, y);
+          }
+        }
+      }
+      if (maxY >= minY) return static_cast<uint16_t>(maxY - minY + 1);
+    }
+  }
+  return 0;
+}
+
+inline uint16_t measureLocalArrowVisibleHeightPx(UINT localDpi, int localSmCursor, uint32_t localCursorBaseSize = 0) {
+  const auto settings = queryLocalCursorSettings();
+  const uint32_t clampedBase = std::clamp<uint32_t>(
+      localCursorBaseSize == 0 ? settings.first : localCursorBaseSize, 16U, 256U);
+  const int effSm = (localSmCursor > 0)
+                        ? localSmCursor
+                        : static_cast<int>(std::lround(32.0 * static_cast<double>(std::max<UINT>(96, localDpi)) / 96.0));
+  const int targetCanvasPx = std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(effSm) * static_cast<double>(clampedBase) / 32.0)),
+      16,
+      256);
+  if (!settings.second.empty()) {
+    HCURSOR hc = reinterpret_cast<HCURSOR>(::LoadImageW(
+        nullptr, settings.second.c_str(), IMAGE_CURSOR, targetCanvasPx, targetCanvasPx, LR_LOADFROMFILE));
+    if (hc) {
+      const uint16_t visH = measureHcursorVisibleHeight(hc, 32);
+      ::DestroyCursor(hc);
+      if (visH > 0) {
+        return visH;
+      }
+    }
+  }
+  return static_cast<uint16_t>(
+      std::clamp<long>(std::lround(18.5 * static_cast<double>(targetCanvasPx) / 32.0), 8L, 256L));
+}
+
 inline int queryLocalCursorMetricForWindow(HWND hwnd) {
   HMODULE u32 = ::GetModuleHandleW(L"user32.dll");
   using GetSysMetricsForDpiFn = int(WINAPI*)(int, UINT);
@@ -88,35 +301,77 @@ inline NormalizedCursorLayout computeNormalizedCursorLayout(
     uint16_t srcHotY,
     uint32_t remoteScalePercent,
     UINT localDpi,
-    int localSmCursor) {
+    int localSmCursor,
+    uint16_t visW = 0,
+    uint16_t visH = 0,
+    uint32_t localCursorBaseSize = 32,
+    uint16_t remoteRefArrowHeightPx = 0,
+    uint16_t localRefArrowHeightPx = 0) {
   NormalizedCursorLayout out{};
   const uint16_t w = std::max<uint16_t>(1, srcW);
   const uint16_t h = std::max<uint16_t>(1, srcH);
   const uint16_t hx = std::min<uint16_t>(srcHotX, static_cast<uint16_t>(w - 1));
   const uint16_t hy = std::min<uint16_t>(srcHotY, static_cast<uint16_t>(h - 1));
+  const uint16_t effVisW = (visW > 0) ? std::min<uint16_t>(visW, w) : w;
+  const uint16_t effVisH = (visH > 0) ? std::min<uint16_t>(visH, h) : h;
 
-  const double localScale = static_cast<double>(std::max<UINT>(96, localDpi)) / 96.0;
-  const double remoteScale = (remoteScalePercent >= 100 && remoteScalePercent <= 300)
-                                 ? (static_cast<double>(remoteScalePercent) / 100.0)
-                                 : 1.0;
+  const double localDpiScale = static_cast<double>(std::max<UINT>(96, localDpi)) / 96.0;
+  const uint32_t clampedBase = std::clamp<uint32_t>(localCursorBaseSize == 0 ? 32U : localCursorBaseSize, 16U, 256U);
+  const int effSmCursor = (localSmCursor > 0)
+                              ? localSmCursor
+                              : static_cast<int>(std::lround(32.0 * localDpiScale));
+  const int targetCanvasPx = std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(effSmCursor) * static_cast<double>(clampedBase) / 32.0)),
+      16,
+      256);
+  const double userCursorScale = std::clamp(static_cast<double>(clampedBase) / 32.0, 1.0, 4.0);
+  const double localScale = (static_cast<double>(effSmCursor) / 32.0) * userCursorScale;
 
-  double ratio = (remoteScalePercent > 0) ? (localScale / remoteScale) : 1.0;
-  if (std::abs(ratio - 1.0) < 0.08) {
-    ratio = 1.0;
+  double dstW = static_cast<double>(w);
+  double dstH = static_cast<double>(h);
+  if (remoteRefArrowHeightPx > 0) {
+    // Anchor all sprites to the client's real on-screen arrow glyph height so cross-DPI,
+    // cross-pointer-size, and Win<->Mac transitions keep identical perceived physical cursor size.
+    const double effLocalArrowVis = (localRefArrowHeightPx > 0)
+                                        ? static_cast<double>(localRefArrowHeightPx)
+                                        : (18.5 * static_cast<double>(targetCanvasPx) / 32.0);
+    double ratio = effLocalArrowVis / static_cast<double>(remoteRefArrowHeightPx);
+    if (std::abs(ratio - 1.0) < 0.06) {
+      ratio = 1.0;
+    }
+    ratio = std::clamp(ratio, 0.2, 6.0);
+    dstW *= ratio;
+    dstH *= ratio;
+  } else {
+    const double remoteScale = (remoteScalePercent >= 100 && remoteScalePercent <= 300)
+                                   ? (static_cast<double>(remoteScalePercent) / 100.0)
+                                   : 1.0;
+    double ratio = (remoteScalePercent > 0) ? (localScale / remoteScale) : localScale;
+    if (std::abs(ratio - 1.0) < 0.08) {
+      ratio = 1.0;
+    }
+    ratio = std::clamp(ratio, 0.5, 4.0);
+
+    dstW *= ratio;
+    dstH *= ratio;
+    const double dstVisW = static_cast<double>(effVisW) * ratio;
+    const double dstVisH = static_cast<double>(effVisH) * ratio;
+
+    // Fallback cap when older streamer omits cursor reference height.
+    const int effectiveMetric = std::max<int>(localSmCursor, targetCanvasPx);
+    const int maxDim = std::clamp(effectiveMetric, 32, 256);
+    const double maxScaledVis = std::max(dstVisW, dstVisH);
+    if (maxScaledVis > static_cast<double>(maxDim)) {
+      const double capRatio = static_cast<double>(maxDim) / maxScaledVis;
+      dstW *= capRatio;
+      dstH *= capRatio;
+    }
   }
-  ratio = std::clamp(ratio, 0.5, 2.0);
-
-  double dstW = static_cast<double>(w) * ratio;
-  double dstH = static_cast<double>(h) * ratio;
-
-  // Cap oversized host sprites (e.g. host Ease-of-Access 105x103 at 150%) to the client's
-  // native DPI cursor metric so remote cursors match local OS / RDP cursor proportions.
-  const int maxDim = std::clamp(localSmCursor, 32, 128);
-  const double maxScaled = std::max(dstW, dstH);
-  if (maxScaled > static_cast<double>(maxDim)) {
-    const double capRatio = static_cast<double>(maxDim) / maxScaled;
-    dstW *= capRatio;
-    dstH *= capRatio;
+  const double maxCanvas = std::max(dstW, dstH);
+  if (maxCanvas > 256.0) {
+    const double canvasCap = 256.0 / maxCanvas;
+    dstW *= canvasCap;
+    dstH *= canvasCap;
   }
 
   const uint16_t finalW = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(dstW)), 1, 256));
@@ -338,11 +593,26 @@ class UiRemoteCursorCache {
       uint16_t srcHotY,
       uint32_t remoteScalePercent,
       UINT localDpi,
-      int localSmCursor) {
+      int localSmCursor,
+      uint32_t localCursorBaseSize = 32,
+      uint16_t remoteRefArrowHeightPx = 0,
+      uint16_t localRefArrowHeightPx = 0) {
     if (!rgba || srcW == 0 || srcH == 0) return nullptr;
 
+    const CursorVisibleBounds vis = measureCursorVisibleBounds(rgba, srcW, srcH);
     NormalizedCursorLayout layout = computeNormalizedCursorLayout(
-        srcW, srcH, srcHotX, srcHotY, remoteScalePercent, localDpi, localSmCursor);
+        srcW,
+        srcH,
+        srcHotX,
+        srcHotY,
+        remoteScalePercent,
+        localDpi,
+        localSmCursor,
+        vis.width,
+        vis.height,
+        localCursorBaseSize,
+        remoteRefArrowHeightPx,
+        localRefArrowHeightPx);
 
     const uint64_t fullKey = combineKey(shapeKey, layout.width, layout.height, layout.hotX, layout.hotY);
     auto it = map_.find(fullKey);

@@ -599,6 +599,8 @@ void DirectStreamHost::recvThreadLoop() {
         streamH_.store(info.streamHeight);
         captureW_.store(info.captureWidth);
         captureH_.store(info.captureHeight);
+        remoteCursorRefHeightPx_.store(info.cursorRefHeightPx);
+        remoteHostScalePercent_.store(info.hostScalePercent);
         activeIsHevc_.store(info.isHevc);
         needIdrAfterConfig_ = true;
         hasLastFedSeq_ = false;
@@ -816,6 +818,18 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_CURSOR_METRICS: {
+        stream::CursorMetricsPacket cm{};
+        if (stream::parseCursorMetrics(body.data(), body.size(), cm)) {
+          const uint32_t prevRef = remoteCursorRefHeightPx_.exchange(cm.cursorRefHeightPx);
+          const uint32_t prevScale = remoteHostScalePercent_.exchange(cm.hostScalePercent);
+          if (prevRef != cm.cursorRefHeightPx || prevScale != cm.hostScalePercent) {
+            invalidateUiCursorCacheAndNotify();
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -897,6 +911,8 @@ void DirectStreamHost::resetRemoteCursorState() {
     cursorY_ = 0;
     latestCursorShapeSeq_ = -1;
     pendingMissingHash_ = 0;
+    remoteCursorRefHeightPx_.store(0);
+    remoteHostScalePercent_.store(0);
     hasLocalMove_ = false;
     awaitingLocalEchoSync_ = false;
     lastLocalTargetX_ = 0;
@@ -939,12 +955,10 @@ HCURSOR DirectStreamHost::resolveActiveUiCursor(bool panelOpen) {
   uint64_t shapeVer = 0;
   bool hasShape = false;
   bool visible = true;
-  int64_t sinceLocalMove = 999999;
   {
     std::lock_guard<std::mutex> lk(cursorMu_);
     hasShape = hasActiveCursorShape_ && !activeCursor_.rgba.empty() && activeCursor_.w > 0 && activeCursor_.h > 0;
     visible = cursorVisible_;
-    sinceLocalMove = steadyMsNow() - lastLocalMoveMs_;
     if (hasShape) {
       shapeKey = activeCursorKey_;
       shapeVer = activeCursorVersion_;
@@ -958,7 +972,8 @@ HCURSOR DirectStreamHost::resolveActiveUiCursor(bool panelOpen) {
     return nullptr;
   }
 
-  const bool effectiveVisible = visible || (sinceLocalMove >= 0 && sinceLocalMove < 180);
+  // Respect remote cursor visibility strictly so DWM-baked drag/game cursors never leave a duplicate local HCURSOR.
+  const bool effectiveVisible = visible;
   if (!effectiveVisible) {
     if (!uiBlankHcursor_) {
       uiBlankHcursor_ = createTransparentBlankCursor();
@@ -979,7 +994,11 @@ HCURSOR DirectStreamHost::resolveActiveUiCursor(bool panelOpen) {
   if (shapeVer != uiSyncedCursorVersion_ || !uiActiveHcursor_) {
     const UINT localDpi = queryWindowDpiOrDefault(hwnd_);
     const int localSmCursor = queryLocalCursorMetricForWindow(hwnd_);
-    const uint32_t remoteScale = (cfg_.scalePercent > 0) ? static_cast<uint32_t>(cfg_.scalePercent) : 0U;
+    const uint32_t localCursorBase = queryLocalCursorBaseSize();
+    const uint16_t localArrowVis = measureLocalArrowVisibleHeightPx(localDpi, localSmCursor, localCursorBase);
+    const uint32_t hostScale = remoteHostScalePercent_.load();
+    const uint32_t remoteScale = (hostScale > 0) ? hostScale : ((cfg_.scalePercent > 0) ? static_cast<uint32_t>(cfg_.scalePercent) : 0U);
+    const uint16_t remoteRefPx = static_cast<uint16_t>(std::min<uint32_t>(65535U, remoteCursorRefHeightPx_.load()));
     HCURSOR hc = uiCursorCache_.getOrCreate(
         shapeKey,
         shapeCopy.rgba.data(),
@@ -989,7 +1008,10 @@ HCURSOR DirectStreamHost::resolveActiveUiCursor(bool panelOpen) {
         shapeCopy.hotY,
         remoteScale,
         localDpi,
-        localSmCursor);
+        localSmCursor,
+        localCursorBase,
+        remoteRefPx,
+        localArrowVis);
     if (hc) {
       uiActiveHcursor_ = hc;
       uiSyncedCursorVersion_ = shapeVer;
@@ -1545,8 +1567,9 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       applyCursorIfInsideClient(panelOpen);
       return false;
 
-    case WM_SETCURSOR:
-      if (LOWORD(lp) == HTCLIENT && !panelOpen && videoInfoReceived_.load()) {
+    case WM_SETCURSOR: {
+      const bool captured = mouseCaptured_ || (::GetCapture() == hwnd);
+      if (shouldHandleSetCursor(LOWORD(lp), captured, panelOpen, videoInfoReceived_.load())) {
         if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
           ::SetCursor(hc);
           lres = TRUE;
@@ -1560,6 +1583,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
       }
       return false;
+    }
 
     case WM_MOUSEMOVE: {
       if (panelOpen) return false;
@@ -1574,6 +1598,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       bool shouldRenderLocalCursor = false;
       int hotX = 0, hotY = 0;
       bool vis = true;
+      bool remoteVis = true;
       {
         std::lock_guard<std::mutex> lk(cursorMu_);
         const int64_t nowMoveMs = steadyMsNow();
@@ -1586,6 +1611,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         cursorX_ = sx;
         cursorY_ = sy;
         hasCursorUpdate_ = true;
+        remoteVis = cursorVisible_;
         if (uiNativeCursorFailed_.load()) {
           shouldRenderLocalCursor = hasActiveCursorShape_;
           hotX = activeCursor_.hotX;
@@ -1594,7 +1620,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
       }
       enqueueMouseMove(sx, sy);
-      if (uiSyncedCursorBlank_) {
+      if (mouseCaptured_ || uiSyncedCursorBlank_ || !remoteVis) {
         if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
           ::SetCursor(hc);
         }

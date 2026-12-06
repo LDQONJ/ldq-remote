@@ -1171,6 +1171,60 @@ void testRemoteCursorNormalizationAndNativeHcursor() {
   HCURSOR hc2 = cache.getOrCreate(k1, bigRgba.data(), 105, 103, 5, 3, 150, 144, 48);
   assert(hc1 != nullptr && hc1 == hc2);
 
+  // 4b. Local Windows CursorBaseSize=48 (Ease-of-Access 1.5x at 150% DPI -> 72px) matches local cursor proportions,
+  //     and 64x64 transparent-padded DXGI sprites keep their 18x27 visible arrow unshrunk.
+  auto eoaLocal = computeNormalizedCursorLayout(48, 48, 1, 0, 150, 144, 48, 18, 27, 48);
+  assert(eoaLocal.width == 72 && eoaLocal.height == 72 && eoaLocal.hotX == 2 && eoaLocal.hotY == 0);
+
+  std::vector<uint8_t> padded64(64 * 64 * 4, 0);
+  for (int y = 0; y < 27; ++y) {
+    for (int x = 0; x < 18; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * 64 + x) * 4U;
+      padded64[idx + 0] = 255;
+      padded64[idx + 1] = 255;
+      padded64[idx + 2] = 255;
+      padded64[idx + 3] = 255;
+    }
+  }
+  const auto padVis = measureCursorVisibleBounds(padded64.data(), 64, 64);
+  assert(padVis.width == 18 && padVis.height == 27);
+  auto padLayout = computeNormalizedCursorLayout(64, 64, 1, 0, 150, 144, 48, padVis.width, padVis.height, 32);
+  assert(padLayout.width == 64 && padLayout.height == 64);
+  HCURSOR hcPad = cache.getOrCreate(
+      computeCursorRgbaCacheKey(padded64, 64, 64, 1, 0),
+      padded64.data(), 64, 64, 1, 0, 150, 144, 48, 32);
+  assert(hcPad != nullptr);
+  ICONINFO padIi{};
+  BITMAP padBm{};
+  assert(::GetIconInfo(hcPad, &padIi) != FALSE);
+  if (padIi.hbmColor) {
+    ::GetObject(padIi.hbmColor, sizeof(padBm), &padBm);
+    ::DeleteObject(padIi.hbmColor);
+  }
+  if (padIi.hbmMask) ::DeleteObject(padIi.hbmMask);
+  assert(padBm.bmWidth == 64 && padBm.bmHeight == 64);
+
+  // 4c. Reference-height normalization guarantees invariant visual cursor size across all DPIs/OSes/pointer settings:
+  //     - 100% Win (32px, ref=18) -> 150% Win w/ CursorBaseSize=48 (localRef=42) upscales ~2.33x to 42px visible.
+  auto refLowToHigh = computeNormalizedCursorLayout(32, 32, 1, 0, 100, 144, 48, 12, 18, 48, 18, 42);
+  assert(refLowToHigh.width == 75 && refLowToHigh.height == 75);
+  //     - macOS Retina 2x (56x80, ref=37) -> 150% Win w/ CursorBaseSize=48 (localRef=42) scales to ~64x91.
+  auto refMacToWin = computeNormalizedCursorLayout(56, 80, 12, 8, 200, 144, 48, 22, 37, 48, 37, 42);
+  assert(refMacToWin.width == 64 && refMacToWin.height == 91);
+  //     - Custom oversized 120x120 brush on 150% Win (ref=29) -> 100% Win (localRef=18) stays 74x74 (not squashed to 32).
+  auto refBrush = computeNormalizedCursorLayout(120, 120, 60, 60, 150, 96, 32, 110, 110, 32, 29, 18);
+  assert(refBrush.width == 74 && refBrush.height == 74 && refBrush.hotX == 37 && refBrush.hotY == 37);
+
+  // Also check 14-byte VideoInfo & 4-byte CursorMetrics wire parsing.
+  uint8_t vi14[14] = {0x07, 0x80, 0x04, 0x38, 0x07, 0x80, 0x04, 0x38, 60, 1, 0x00, 0x2A, 0x00, 0x96};
+  stream::VideoInfo viParsed{};
+  assert(stream::parseVideoInfo(vi14, sizeof(vi14), viParsed));
+  assert(viParsed.cursorRefHeightPx == 42 && viParsed.hostScalePercent == 150);
+  uint8_t cm4[4] = {0x00, 0x1D, 0x00, 0x64};
+  stream::CursorMetricsPacket cmParsed{};
+  assert(stream::parseCursorMetrics(cm4, sizeof(cm4), cmParsed));
+  assert(cmParsed.cursorRefHeightPx == 29 && cmParsed.hostScalePercent == 100);
+
   ICONINFO ii{};
   BITMAP bm{};
   assert(::GetIconInfo(hc1, &ii) != FALSE);
@@ -1183,6 +1237,14 @@ void testRemoteCursorNormalizationAndNativeHcursor() {
   }
   assert(bm.bmWidth == 48 && bm.bmHeight == 47);
   assert(ii.xHotspot == 2 && ii.yHotspot == 1);
+
+  // 4d. Captured drags must still handle WM_SETCURSOR across non-client/outside hit tests so fast drags never flash IDC_ARROW.
+  assert(DirectStreamHost::shouldHandleSetCursor(HTCLIENT, false, false, true));
+  assert(!DirectStreamHost::shouldHandleSetCursor(HTNOWHERE, false, false, true));
+  assert(!DirectStreamHost::shouldHandleSetCursor(HTRIGHT, false, false, true));
+  assert(DirectStreamHost::shouldHandleSetCursor(HTNOWHERE, true, false, true));
+  assert(DirectStreamHost::shouldHandleSetCursor(HTRIGHT, true, false, true));
+  assert(!DirectStreamHost::shouldHandleSetCursor(HTCLIENT, true, true, true));
 
   HCURSOR blank = createTransparentBlankCursor();
   assert(blank != nullptr);

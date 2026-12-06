@@ -32,6 +32,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var inPipMode: Bool = false
     private var currentStreamW: Int = 1920
     private var currentStreamH: Int = 1080
+    private var remoteCursorRefHeightPx: Int = 0
+    private var remoteHostScalePercent: Int = 0
     private var hasVideoInfo: Bool = false
     private var hasReceivedFirstFrame: Bool = false
     private var hasEstablishedSession: Bool = false
@@ -347,6 +349,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             canvasView.clearAllInputState()
         } else {
             mainWindow.makeFirstResponder(canvasView)
+            mainWindow.invalidateCursorRects(for: canvasView)
         }
         syncInterceptorAndWindowSize()
     }
@@ -460,7 +463,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             guard let self else { return }
             self.currentStreamW = info.streamWidth
             self.currentStreamH = info.streamHeight
+            self.remoteCursorRefHeightPx = info.cursorRefHeightPx
+            self.remoteHostScalePercent = info.hostScalePercent
             self.hasVideoInfo = true
+            let effScale = self.remoteHostScalePercent > 0 ? self.remoteHostScalePercent : self.config.scalePercent
+            self.canvasView.updateRemoteCursorMetrics(
+                remoteScalePercent: effScale,
+                remoteCursorRefHeightPx: self.remoteCursorRefHeightPx
+            )
             self.hudController.setAdaptingResolution(false)
             self.hudController.updateDecodeStats(
                 fps: 0,
@@ -486,7 +496,22 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onCursorStateChanged = { [weak self] state in
             guard let self else { return }
-            self.canvasView.applyRemoteCursorState(state, remoteScalePercent: self.config.scalePercent)
+            let effScale = self.remoteHostScalePercent > 0 ? self.remoteHostScalePercent : self.config.scalePercent
+            self.canvasView.applyRemoteCursorState(
+                state,
+                remoteScalePercent: effScale,
+                remoteCursorRefHeightPx: self.remoteCursorRefHeightPx
+            )
+        }
+        streamClient.onCursorMetricsChanged = { [weak self] cm in
+            guard let self else { return }
+            self.remoteCursorRefHeightPx = cm.cursorRefHeightPx
+            self.remoteHostScalePercent = cm.hostScalePercent
+            let effScale = self.remoteHostScalePercent > 0 ? self.remoteHostScalePercent : self.config.scalePercent
+            self.canvasView.updateRemoteCursorMetrics(
+                remoteScalePercent: effScale,
+                remoteCursorRefHeightPx: self.remoteCursorRefHeightPx
+            )
         }
         streamClient.onCaretPosChanged = { [weak self] caret in
             self?.canvasView.updateRemoteCaret(caret)
@@ -518,6 +543,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.isHostUpdatingState = true
             self.hasReceivedFirstFrame = false
             self.canvasView.clearAllInputState()
+            self.remoteCursorRefHeightPx = 0
+            self.remoteHostScalePercent = 0
+            self.canvasView.resetRemoteCursorState()
             self.hudController.setModalState(.hostUpdating(waitSec: 0, message: "更新完成后将自动重连"))
         }
         streamClient.onSessionEnded = { [weak self] reason, by in
@@ -528,6 +556,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.hasVideoInfo = false
             self.hasReceivedFirstFrame = false
             self.canvasView.clearAllInputState()
+            self.remoteCursorRefHeightPx = 0
+            self.remoteHostScalePercent = 0
+            self.canvasView.resetRemoteCursorState()
             self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
         }
         streamClient.onStreamTransportDropped = { [weak self] _ in

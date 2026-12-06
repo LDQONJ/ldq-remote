@@ -295,6 +295,167 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(cache.count, 4)
         XCTAssertNil(cache.lookup(hash: 1, seq: 1))
         XCTAssertNotNil(cache.lookup(hash: 5, seq: 5))
+        // Repeated SHAPE_REF hits arrive with incremented shapeSeq values; lookup must match by shapeHash alone.
+        let hitWithNewerSeq = cache.lookup(hash: 2, seq: 99)
+        XCTAssertEqual(hitWithNewerSeq?.shapeHash, 2)
+        cache.store(CachedCursorSprite(
+            shapeHash: 2,
+            shapeSeq: 120,
+            width: 24,
+            height: 24,
+            hotX: 1,
+            hotY: 1,
+            rgba: Data(repeating: 0xAA, count: 24 * 24 * 4)
+        ))
+        XCTAssertEqual(cache.count, 4)
+        XCTAssertEqual(cache.lookup(hash: 2, seq: 121)?.width, 24)
+        XCTAssertGreaterThan(cursorSeqDiffU8(1, 254), 0)
+        XCTAssertLessThan(cursorSeqDiffU8(254, 1), 0)
+
+        // Normalized macOS cursor sizing: standard 48x48@150% stays 32pt, padded 64x64@150% with 18x27 arrow
+        // preserves visible arrow proportions, and oversized 105x103@150% / 72x72@150% sprites never blow up to 64pt.
+        let std150 = computeNormalizedCursorLayout(
+            srcWidth: 48,
+            srcHeight: 48,
+            hotX: 1,
+            hotY: 0,
+            localBackingScale: 2.0,
+            remoteScalePercent: 150,
+            visibleWidth: 18,
+            visibleHeight: 27,
+            localCursorScale: 1.0
+        )
+        XCTAssertEqual(std150.width, 32)
+        XCTAssertEqual(std150.height, 32)
+
+        var paddedRgba = Data(count: 64 * 64 * 4)
+        for y in 0..<27 {
+            for x in 0..<18 {
+                let off = (y * 64 + x) * 4
+                paddedRgba[off + 0] = 255
+                paddedRgba[off + 1] = 255
+                paddedRgba[off + 2] = 255
+                paddedRgba[off + 3] = 255
+            }
+        }
+        let padVis = measureCursorVisibleBounds(rgba: paddedRgba, width: 64, height: 64)
+        XCTAssertEqual(padVis, CursorVisibleBounds(width: 18, height: 27))
+        let padded150 = computeNormalizedCursorLayout(
+            srcWidth: 64,
+            srcHeight: 64,
+            hotX: 1,
+            hotY: 0,
+            localBackingScale: 2.0,
+            remoteScalePercent: 150,
+            visibleWidth: padVis.width,
+            visibleHeight: padVis.height,
+            localCursorScale: 1.0
+        )
+        XCTAssertEqual(padded150.width, 43)
+        XCTAssertEqual(padded150.height, 43)
+
+        let hugeHk150 = computeNormalizedCursorLayout(
+            srcWidth: 105,
+            srcHeight: 103,
+            hotX: 5,
+            hotY: 3,
+            localBackingScale: 2.0,
+            remoteScalePercent: 150,
+            visibleWidth: 70,
+            visibleHeight: 69,
+            localCursorScale: 1.0
+        )
+        XCTAssertEqual(hugeHk150.width, 39)
+        XCTAssertEqual(hugeHk150.height, 38)
+
+        let auto150 = computeNormalizedCursorLayout(
+            srcWidth: 48,
+            srcHeight: 48,
+            hotX: 1,
+            hotY: 0,
+            localBackingScale: 2.0,
+            remoteScalePercent: 0,
+            visibleWidth: 18,
+            visibleHeight: 27,
+            localCursorScale: 1.0
+        )
+        XCTAssertEqual(auto150.width, 32)
+        XCTAssertEqual(auto150.height, 32)
+
+        // Exact reference-height invariance across DPIs, Windows Ease-of-Access, and macOS <-> Windows:
+        // 1) Win 150% + CursorBaseSize=48 (72x72 canvas, 42px arrow) -> Mac native (18.5pt): scales 72 -> 32pt so arrow stays 18.5pt.
+        let winEoaToMac = computeNormalizedCursorLayout(
+            srcWidth: 72,
+            srcHeight: 72,
+            hotX: 1,
+            hotY: 0,
+            localBackingScale: 2.0,
+            remoteScalePercent: 150,
+            visibleWidth: 29,
+            visibleHeight: 42,
+            localCursorScale: 1.0,
+            remoteCursorRefHeightPx: 42,
+            localCursorRefHeightPt: 18.5
+        )
+        XCTAssertEqual(winEoaToMac.width, 32)
+        XCTAssertEqual(winEoaToMac.height, 32)
+
+        // 2) Mac Retina 2x (56x80, 37px arrow) -> Mac 18.5pt: exact 28x40pt native arrow.
+        let macToMac = computeNormalizedCursorLayout(
+            srcWidth: 56,
+            srcHeight: 80,
+            hotX: 10,
+            hotY: 6,
+            localBackingScale: 2.0,
+            remoteScalePercent: 200,
+            visibleWidth: 22,
+            visibleHeight: 37,
+            localCursorScale: 1.0,
+            remoteCursorRefHeightPx: 37,
+            localCursorRefHeightPt: 18.5
+        )
+        XCTAssertEqual(macToMac.width, 28)
+        XCTAssertEqual(macToMac.height, 40)
+        XCTAssertEqual(macToMac.hotX, 5)
+        XCTAssertEqual(macToMac.hotY, 3)
+
+        // 3) Oversized custom app brush (120x120 on 150% Win with 29px arrow) -> Mac 18.5pt: stays 77pt (proportional, not squashed).
+        let brushToMac = computeNormalizedCursorLayout(
+            srcWidth: 120,
+            srcHeight: 120,
+            hotX: 60,
+            hotY: 60,
+            localBackingScale: 2.0,
+            remoteScalePercent: 150,
+            visibleWidth: 110,
+            visibleHeight: 110,
+            localCursorScale: 1.0,
+            remoteCursorRefHeightPx: 29,
+            localCursorRefHeightPt: 18.5
+        )
+        XCTAssertEqual(brushToMac.width, 77)
+        XCTAssertEqual(brushToMac.height, 77)
+
+        // 4) 14-byte VideoInfo & 4-byte CursorMetrics codecs round-trip cleanly.
+        let viPayload = StreamProtocol.encodeVideoInfo(
+            captureW: 2560,
+            captureH: 1440,
+            streamW: 1920,
+            streamH: 1080,
+            fps: 60,
+            isHEVC: true,
+            cursorRefHeightPx: 42,
+            hostScalePercent: 150
+        )
+        XCTAssertEqual(viPayload.count, 14)
+        let viParsed = ViewerWireCodec.parseVideoInfo(viPayload)
+        XCTAssertEqual(viParsed?.cursorRefHeightPx, 42)
+        XCTAssertEqual(viParsed?.hostScalePercent, 150)
+
+        let cmPayload = StreamProtocol.encodeCursorMetrics(refHeightPx: 29, hostScalePercent: 125)
+        let cmParsed = ViewerWireCodec.parseCursorMetrics(cmPayload)
+        XCTAssertEqual(cmParsed?.cursorRefHeightPx, 29)
+        XCTAssertEqual(cmParsed?.hostScalePercent, 125)
 
         // Floating window edge dock
         let leftSnap = decideFloatingReleaseTarget(

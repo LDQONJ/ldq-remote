@@ -2221,6 +2221,11 @@ private fun RemoteSessionScreen(
         }
         AndroidView(
           factory = onCreateCursorView,
+          update = { overlay ->
+            overlay.setRemoteScalePercent(
+              if (extendState.enabled) extendState.scalePercent else profile.resolvedUnifiedScale(),
+            )
+          },
           modifier = Modifier.fillMaxSize(),
         )
         val activeTransitionSnap = fullscreenTransitionSnapshot?.takeIf { !it.bitmap.isRecycled }

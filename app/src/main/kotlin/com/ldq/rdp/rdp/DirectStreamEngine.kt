@@ -868,7 +868,7 @@ class DirectStreamEngine(
     synchronized(cursorLock) {
       cursorX = x
       cursorY = y
-      cursorVisible = true
+      cursorVisible = resolveLocalMoveCursorVisible(hasCursorUpdate, cursorVisible)
       hasCursorUpdate = true
       cursorSyncState = cursorSyncState.copy(
         hasLocalMove = true,
@@ -2535,5 +2535,15 @@ class DirectStreamEngine(
         currentX == 0 &&
         currentY == 0
     }
+
+    /**
+     * Keeps remote-hidden cursor visibility (`visible == false`, e.g. Windows DWM-baked SC_SIZE
+     * border drags or FPS mouse-look) suppressed during local pointer moves/clicks so the overlay
+     * cursor does not double-render on top of the video frame.
+     */
+    internal fun resolveLocalMoveCursorVisible(
+      hasCursorUpdate: Boolean,
+      currentVisible: Boolean,
+    ): Boolean = if (hasCursorUpdate) currentVisible else true
   }
 }
