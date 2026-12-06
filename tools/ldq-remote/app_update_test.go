@@ -64,6 +64,31 @@ func TestCompareSemverAndMirrorNormalization(t *testing.T) {
 	}
 }
 
+func TestSanitizeProcessTempDirResetsMissingOrSandboxPath(t *testing.T) {
+	if stdruntime.GOOS == "windows" {
+		return
+	}
+	origTMP := os.Getenv("TMPDIR")
+	defer func() {
+		if origTMP != "" {
+			_ = os.Setenv("TMPDIR", origTMP)
+		} else {
+			_ = os.Unsetenv("TMPDIR")
+		}
+	}()
+
+	_ = os.Setenv("TMPDIR", "/private/tmp/PKInstallSandbox.missing/tmp")
+	got := sanitizeProcessTempDir()
+	if got == "" || strings.Contains(got, "PKInstallSandbox") {
+		t.Fatalf("expected stale PKInstallSandbox TMPDIR reset, got %q", got)
+	}
+	dir, err := os.MkdirTemp("", "ldq-sanitize-test-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed after sanitizeProcessTempDir: %v", err)
+	}
+	_ = os.RemoveAll(dir)
+}
+
 func TestCheckAndInstallWindowsUpdateOverLocalHTTP(t *testing.T) {
 	origVer := appVersion
 	appVersion = "v0.1.0"
@@ -417,7 +442,7 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		`--restore-audio --restore-displays`,
 		`codesign --verify --deep --strict`,
 		`service sync-installed -notify-updating=false -start="$START_FLAG"`,
-		`/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "${OPEN_ARGS[@]}"`,
+		`/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "${OPEN_ARGS[@]}"`,
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected generated update script to contain %q", needle)

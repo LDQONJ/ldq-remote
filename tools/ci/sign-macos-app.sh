@@ -102,7 +102,7 @@ if [[ -n "$ACTIVE_P12" ]]; then
     P12_READ_FLAGS=(-legacy)
   fi
   LEAF_PEM="${WORK_DIR}/leaf.pem"
-  if ! openssl pkcs12 "${P12_READ_FLAGS[@]}" -in "$ACTIVE_P12" -clcerts -nokeys -passin "file:${PASS_FILE}" -out "$LEAF_PEM" >/dev/null 2>&1; then
+  if ! openssl pkcs12 ${P12_READ_FLAGS[@]+"${P12_READ_FLAGS[@]}"} -in "$ACTIVE_P12" -clcerts -nokeys -passin "file:${PASS_FILE}" -out "$LEAF_PEM" >/dev/null 2>&1; then
     openssl pkcs12 -in "$ACTIVE_P12" -clcerts -nokeys -passin "file:${PASS_FILE}" -out "$LEAF_PEM" >/dev/null
   fi
   LEAF_SHA1="$(openssl x509 -in "$LEAF_PEM" -noout -fingerprint -sha1 | sed 's/.*=//;s/://g' | tr 'A-F' 'a-f')"

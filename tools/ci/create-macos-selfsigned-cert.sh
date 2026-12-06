@@ -92,7 +92,7 @@ if openssl pkcs12 -help 2>&1 | grep -q -- "-legacy"; then
   P12_FLAGS=(-legacy)
 fi
 
-openssl pkcs12 -export "${P12_FLAGS[@]}" \
+openssl pkcs12 -export ${P12_FLAGS[@]+"${P12_FLAGS[@]}"} \
   -name "$CN" \
   -out "$P12_FILE" \
   -inkey "$KEY_PEM" \

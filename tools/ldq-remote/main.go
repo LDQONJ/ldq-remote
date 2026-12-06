@@ -48,6 +48,7 @@ func tryRunDarwinSessionAgentCLI(args []string) bool {
 }
 
 func main() {
+	sanitizeProcessTempDir()
 	if len(os.Args) > 1 {
 		filtered := make([]string, 0, len(os.Args))
 		filtered = append(filtered, os.Args[0])

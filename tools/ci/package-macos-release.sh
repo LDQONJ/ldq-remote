@@ -177,6 +177,11 @@ SIGN_ARGS=(--app "$APP_DIR")
 [[ "$REQUIRE_CERT" -eq 1 ]] && SIGN_ARGS+=(--require-cert)
 
 "${SCRIPT_DIR}/sign-macos-app.sh" "${SIGN_ARGS[@]}"
+/usr/bin/codesign --verify --deep --strict "$APP_DIR"
+if [[ ! -d "${APP_DIR}/Contents/_CodeSignature" ]]; then
+  echo "ERROR: signed bundle is missing Contents/_CodeSignature: ${APP_DIR}" >&2
+  exit 1
+fi
 
 if [[ ",${FORMATS}," == *",zip,"* ]]; then
   ZIP_OUT="${OUT_DIR}/ldq-remote-${ARTIFACT_TAG}-darwin-${ARCH}-portable.zip"
@@ -333,16 +338,16 @@ elif [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" ]; then
 fi
 if [ -n "$CONSOLE_UID" ] && [ -n "$RESTORE_STREAMER" ]; then
   if [ -n "$CONSOLE_HOME" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env HOME="$CONSOLE_HOME" "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR HOME="$CONSOLE_HOME" "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
   else
-    /bin/launchctl asuser "$CONSOLE_UID" "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
   fi
 fi
 
 if [ "$WAS_INSTALLED" = "1" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
   START_FLAG="false"
   [ "$WAS_RUNNING" = "1" ] && START_FLAG="true"
-  "$TARGET_APP/Contents/MacOS/ldq-remote-service" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
+  /usr/bin/env -u TMPDIR "$TARGET_APP/Contents/MacOS/ldq-remote-service" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
 fi
 
 if [ -n "$CONSOLE_UID" ]; then
@@ -385,9 +390,9 @@ if [ -n "$CONSOLE_UID" ]; then
     rm -f "$DOCK_TMP"
   fi
   if [ "$WAS_RUNNING" = "1" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$TARGET_APP" --args -minimized >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "$TARGET_APP" --args -minimized >/dev/null 2>&1 || true
   else
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
   fi
 fi
 exit 0

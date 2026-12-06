@@ -129,6 +129,7 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 		darwinPathWritableForCurrentUser(targetApp),
 	)
 
+	sanitizeProcessTempDir()
 	workDir, err := os.MkdirTemp("", "ldq-remote-upd-work-*")
 	if err != nil {
 		return fmt.Errorf("创建更新工作目录失败: %w", err)

@@ -428,12 +428,17 @@ jobs:
           if [[ -z "${LDQ_MACOS_P12_BASE64:-}" && -z "${APPLE_CODESIGN_IDENTITY:-}" ]]; then
             echo "::warning title=macOS Persistent Signing Not Configured::Secrets LDQ_MACOS_P12_BASE64 + LDQ_MACOS_P12_PASSWORD (or APPLE_CODESIGN_IDENTITY) are not set; falling back to ad-hoc signing where TCC permissions reset on upgrade."
           fi
+          EXTRA_SIGN_ARGS=()
+          if [[ -n "${LDQ_MACOS_P12_BASE64:-}" || -n "${APPLE_CODESIGN_IDENTITY:-}" ]]; then
+            EXTRA_SIGN_ARGS+=(--require-cert)
+          fi
           bash tools/ci/package-macos-release.sh \
             --arch "$MATRIX_ARCH" \
             --version "$RELEASE_SEMVER" \
             --tag "$ARTIFACT_TAG" \
             --out-dir dist \
-            --formats dmg,pkg,zip
+            --formats dmg,pkg,zip \
+            ${EXTRA_SIGN_ARGS[@]+"${EXTRA_SIGN_ARGS[@]}"}
 
       - name: Verify expected macOS packages
         shell: bash
@@ -448,6 +453,12 @@ jobs:
           test -f "$DMG"
           test -f "$PKG"
           test -f "$ZIP"
+          CHK_DIR="$RUNNER_TEMP/verify-zip"
+          rm -rf "$CHK_DIR" && mkdir -p "$CHK_DIR"
+          ditto -x -k "$ZIP" "$CHK_DIR"
+          codesign --verify --deep --strict "$CHK_DIR/LDQ远程.app"
+          codesign -d -r- "$CHK_DIR/LDQ远程.app" 2>&1
+          rm -rf "$CHK_DIR"
           ls -lh "$DMG" "$PKG" "$ZIP"
 
       - name: Upload macOS artifacts (${{ matrix.arch }})

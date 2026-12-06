@@ -376,6 +376,29 @@ func resolveMirroredURL(rawURL, mirrorPrefix string) string {
 	return cleanMirror + cleanTarget
 }
 
+func sanitizeProcessTempDir() string {
+	if stdruntime.GOOS == "windows" {
+		return os.TempDir()
+	}
+	cur := strings.TrimSpace(os.Getenv("TMPDIR"))
+	needReset := cur == "" || strings.Contains(cur, "PKInstallSandbox")
+	if !needReset {
+		if st, err := os.Stat(cur); err != nil || !st.IsDir() {
+			needReset = true
+		}
+	}
+	if needReset {
+		_ = os.Unsetenv("TMPDIR")
+		fallback := "/tmp"
+		if st, err := os.Stat(fallback); err == nil && st.IsDir() {
+			_ = os.Setenv("TMPDIR", fallback)
+			return fallback
+		}
+		return os.TempDir()
+	}
+	return cur
+}
+
 func detectInstallModeFromExePath(exePath string) string {
 	trimmed := strings.TrimSpace(exePath)
 	if trimmed == "" {
@@ -384,6 +407,12 @@ func detectInstallModeFromExePath(exePath string) string {
 	dir := filepath.Dir(trimmed)
 	if st, err := os.Stat(filepath.Join(dir, "unins000.exe")); err == nil && !st.IsDir() {
 		return "installer"
+	}
+	if stdruntime.GOOS == "darwin" {
+		clean := filepath.Clean(trimmed)
+		if strings.HasPrefix(clean, "/Applications/") {
+			return "installer"
+		}
 	}
 	return "portable"
 }
@@ -698,6 +727,7 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	a.emitUpdateStateEvent(dlStartState)
 
 	downloadCandidates := buildGitHubFetchCandidates(stSnapshot.DownloadURL, stSnapshot.MirrorPrefix, preferredMirror)
+	sanitizeProcessTempDir()
 	tempDir, err := os.MkdirTemp("", "ldq-remote-update-*")
 	if err != nil {
 		return a.finishInstallWithErr(fmt.Sprintf("创建临时更新目录失败: %v", err))
