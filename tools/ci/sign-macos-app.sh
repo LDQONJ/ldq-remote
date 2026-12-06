@@ -59,7 +59,18 @@ fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ldq-codesign-XXXXXX")"
 TMP_KEYCHAIN=""
+ORIG_KEYCHAINS=()
+ORIG_DEFAULT_KC=""
+KEYCHAIN_MODIFIED=0
 cleanup() {
+  if [[ "$KEYCHAIN_MODIFIED" -eq 1 ]]; then
+    if [[ ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
+      security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$ORIG_DEFAULT_KC" ]]; then
+      security default-keychain -d user -s "$ORIG_DEFAULT_KC" >/dev/null 2>&1 || true
+    fi
+  fi
   if [[ -n "$TMP_KEYCHAIN" ]]; then
     security delete-keychain "$TMP_KEYCHAIN" >/dev/null 2>&1 || true
   fi
@@ -113,11 +124,26 @@ if [[ -n "$ACTIVE_P12" ]]; then
 
   KC_PASS="$(openssl rand -hex 24)"
   TMP_KEYCHAIN="${WORK_DIR}/build.keychain-db"
+  while IFS= read -r kc_line; do
+    kc_trimmed="$(printf '%s' "$kc_line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+    [[ -n "$kc_trimmed" ]] && ORIG_KEYCHAINS+=("$kc_trimmed")
+  done < <(security list-keychains -d user 2>/dev/null || true)
+  ORIG_DEFAULT_KC="$(security default-keychain -d user 2>/dev/null | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' || true)"
+
+  echo "[sign] creating temporary keychain..."
   security create-keychain -p "$KC_PASS" "$TMP_KEYCHAIN"
   security set-keychain-settings -lut 3600 "$TMP_KEYCHAIN"
   security unlock-keychain -p "$KC_PASS" "$TMP_KEYCHAIN"
-  security import "$ACTIVE_P12" -k "$TMP_KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign >/dev/null
+  KEYCHAIN_MODIFIED=1
+  security list-keychains -d user -s "$TMP_KEYCHAIN" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+  security default-keychain -d user -s "$TMP_KEYCHAIN"
+
+  echo "[sign] importing PKCS#12 identity into temporary keychain..."
+  security import "$ACTIVE_P12" -f pkcs12 -k "$TMP_KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+  echo "[sign] configuring key partition list..."
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$TMP_KEYCHAIN" >/dev/null
+  echo "[sign] identities in temporary keychain:"
+  security find-identity -p codesigning "$TMP_KEYCHAIN" || true
 
   KEYCHAIN_ARGS=(--keychain "$TMP_KEYCHAIN")
   SIGN_TARGET="$(echo "$LEAF_SHA1" | tr 'a-f' 'A-F')"
@@ -162,6 +188,7 @@ sign_item() {
   if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     args+=(-r="designated => identifier \"${ident}\" and certificate leaf = H\"${LEAF_SHA1}\"")
   fi
+  echo "[sign] signing ${ident} -> ${target}"
   codesign "${args[@]}" "$target"
 }
 
