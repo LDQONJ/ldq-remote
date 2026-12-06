@@ -1346,6 +1346,7 @@ function wireEvents() {
   wireUpdateEvents();
   wireFileTransferEvents();
   wireThemeEvents();
+  wireEditContextMenu();
 
   const formIds = [
     "cfgRoom", "cfgToken", "cfgBindIP",
@@ -1525,20 +1526,6 @@ function wireEvents() {
       closeStopServiceConfirmModal();
     }
   });
-
-  async function copyPlainText(text, successMsg) {
-    if (!text) return;
-    try {
-      if (appApi()?.CopyText) {
-        await appApi().CopyText(text);
-      } else if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      }
-      if (successMsg) showToast(successMsg);
-    } catch (err) {
-      showToast(`复制失败：${err?.message || err}`, true);
-    }
-  }
 
   function isVddRebootMessage(msg) {
     const lower = String(msg || "").toLowerCase();
@@ -6173,4 +6160,472 @@ function wireFileTransferEvents() {
   document.getElementById("filePromptModal")?.addEventListener("click", (ev) => {
     if (ev.target === ev.currentTarget) filePromptResolver?.(false);
   });
+}
+
+async function writePlainClipboardText(text) {
+  if (appApi()?.CopyText) {
+    await appApi().CopyText(text);
+    return;
+  }
+  if (window.runtime?.ClipboardSetText) {
+    await window.runtime.ClipboardSetText(text);
+    return;
+  }
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+  }
+}
+
+async function copyPlainText(text, successMsg) {
+  if (!text) return;
+  try {
+    await writePlainClipboardText(text);
+    if (successMsg) showToast(successMsg);
+  } catch (err) {
+    showToast(`复制失败：${err?.message || err}`, true);
+  }
+}
+
+async function readPlainClipboardText() {
+  try {
+    if (appApi()?.GetClipboardText) {
+      return String((await appApi().GetClipboardText()) || "");
+    }
+    if (window.runtime?.ClipboardGetText) {
+      return String((await window.runtime.ClipboardGetText()) || "");
+    }
+    if (navigator.clipboard?.readText) {
+      return String((await navigator.clipboard.readText()) || "");
+    }
+  } catch {
+    // Ignore benign errors when clipboard is empty or holds non-text data.
+  }
+  return "";
+}
+
+function wireEditContextMenu() {
+  const menuEl = document.getElementById("editContextMenu");
+  const editApi = window.LdqEditMenu;
+  if (!menuEl || !editApi || menuEl.dataset.wired === "1") return;
+  menuEl.dataset.wired = "1";
+
+  const SELECTABLE_CONTAINER_SELECTOR = ".fp-box, .log-box, .vdd-cmd-box, .pin-digits, .update-notes-box";
+  let activeMenuCtx = null;
+
+  function closeEditContextMenu() {
+    activeMenuCtx = null;
+    if (!menuEl.classList.contains("hidden")) {
+      menuEl.classList.add("hidden");
+      menuEl.replaceChildren();
+    }
+  }
+
+  function isMacConsoleUI() {
+    if (currentSnapshot?.hostOs === "darwin") return true;
+    return /mac/i.test(navigator.platform || navigator.userAgent || "");
+  }
+
+  function readControlSelectionSnapshot(el) {
+    const tag = String(el.tagName || "").toUpperCase();
+    const isNativeControl = tag === "INPUT" || tag === "TEXTAREA";
+    const value = isNativeControl ? String(el.value || "") : String(el.textContent || "");
+    let selStart = null;
+    let selEnd = null;
+    let selectedText = "";
+    if (isNativeControl) {
+      try {
+        if (typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+          selStart = Math.max(0, Math.min(value.length, el.selectionStart));
+          selEnd = Math.max(selStart, Math.min(value.length, el.selectionEnd));
+          selectedText = value.slice(selStart, selEnd);
+        }
+      } catch {
+        selStart = null;
+        selEnd = null;
+      }
+    }
+    if (selStart === null) {
+      const selStr = window.getSelection()?.toString() || "";
+      selectedText = selStr;
+    }
+    return {
+      isNativeControl,
+      value,
+      selStart,
+      selEnd,
+      selectedText,
+      editable: editApi.isEditableTextElement(el),
+      password: editApi.isPasswordInputElement(el),
+      hasSelection: selectedText.length > 0,
+      hasValue: value.length > 0,
+      maxLength: typeof el.maxLength === "number" ? el.maxLength : -1,
+    };
+  }
+
+  function resolveEditMenuContext(ev) {
+    const rawTarget = ev.target;
+    const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
+    if (!targetEl) return null;
+
+    const controlEl = targetEl.closest("input, textarea, [contenteditable='true'], [contenteditable='']");
+    if (controlEl && editApi.isTextControlElement(controlEl)) {
+      if (document.activeElement !== controlEl) {
+        try {
+          controlEl.focus({ preventScroll: true });
+        } catch {
+          controlEl.focus();
+        }
+      }
+      const snap = readControlSelectionSnapshot(controlEl);
+      return {
+        kind: "control",
+        targetEl: controlEl,
+        ...snap,
+      };
+    }
+
+    const containerEl = targetEl.closest(SELECTABLE_CONTAINER_SELECTOR);
+    const winSel = window.getSelection();
+    const selectedText = winSel ? winSel.toString() : "";
+    let selectionMatchesTarget = false;
+    if (selectedText.length > 0 && winSel && winSel.rangeCount > 0) {
+      try {
+        const range = winSel.getRangeAt(0);
+        const common = range.commonAncestorContainer;
+        const host = containerEl || targetEl;
+        selectionMatchesTarget = host.contains(common) || Boolean(common?.contains?.(host)) || Boolean(winSel.containsNode?.(targetEl, true));
+      } catch {
+        selectionMatchesTarget = false;
+      }
+    }
+
+    if (!containerEl && !selectionMatchesTarget) {
+      return null;
+    }
+
+    const scopeEl = containerEl || targetEl;
+    const scopeText = String(scopeEl.textContent || "");
+    return {
+      kind: "selection",
+      targetEl: scopeEl,
+      selectedText: selectionMatchesTarget ? selectedText : "",
+      hasSelection: selectionMatchesTarget && selectedText.length > 0,
+      hasValue: scopeText.trim().length > 0,
+      canSelectContainer: Boolean(containerEl),
+    };
+  }
+
+  function selectAllElementContents(el) {
+    const sel = window.getSelection();
+    if (!sel || !el) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function restoreControlSelection(el, start, end) {
+    if (!el || !el.isConnected) return false;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    if (typeof start === "number" && typeof end === "number") {
+      try {
+        el.setSelectionRange(start, end);
+      } catch {
+        // Inputs like number might reject setSelectionRange.
+      }
+    }
+    return true;
+  }
+
+  function applyControlReplacement(el, start, end, insertedText, expectedValue, expectedCaret) {
+    if (!restoreControlSelection(el, start, end)) return;
+
+    if (typeof start === "number" && typeof end === "number") {
+      let execWorked = false;
+      try {
+        if (insertedText === "") {
+          execWorked = end > start ? Boolean(document.execCommand("delete")) : true;
+        } else {
+          execWorked = Boolean(document.execCommand("insertText", false, insertedText));
+        }
+      } catch {
+        execWorked = false;
+      }
+      if (!execWorked || String(el.value || "") !== expectedValue) {
+        try {
+          if (typeof el.setRangeText === "function") {
+            el.setRangeText(insertedText, start, end, "end");
+          }
+        } catch {
+          // Fallback below handles controls without setRangeText support.
+        }
+        if (String(el.value || "") !== expectedValue) {
+          el.value = expectedValue;
+        }
+        try {
+          el.setSelectionRange(expectedCaret, expectedCaret);
+        } catch {
+          // Ignore setSelectionRange errors.
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return;
+    }
+
+    // Fallback for contentEditable / controls without selectionStart.
+    try {
+      if (insertedText === "") {
+        document.execCommand("delete");
+      } else {
+        document.execCommand("insertText", false, insertedText);
+      }
+    } catch {
+      // Best-effort edit.
+    }
+  }
+
+  async function executeMenuAction(actionId, ctx) {
+    if (!ctx || !ctx.targetEl || !ctx.targetEl.isConnected) return;
+
+    if (ctx.kind === "selection") {
+      if (actionId === "copy") {
+        const currentSel = window.getSelection()?.toString() || "";
+        const toCopy = currentSel || ctx.selectedText;
+        if (toCopy) await copyPlainText(toCopy, "");
+      } else if (actionId === "selectAll") {
+        selectAllElementContents(ctx.targetEl);
+      }
+      return;
+    }
+
+    const el = ctx.targetEl;
+    if (!ctx.isNativeControl) {
+      if (actionId === "selectAll") {
+        el.focus({ preventScroll: true });
+        selectAllElementContents(el);
+      } else if (actionId === "copy") {
+        const text = window.getSelection()?.toString() || ctx.selectedText;
+        if (text) await copyPlainText(text, "");
+      } else if (actionId === "cut") {
+        const text = window.getSelection()?.toString() || ctx.selectedText;
+        if (text) await copyPlainText(text, "");
+        el.focus({ preventScroll: true });
+        try { document.execCommand("delete"); } catch {}
+      } else if (actionId === "paste") {
+        const clip = await readPlainClipboardText();
+        if (!clip) return;
+        el.focus({ preventScroll: true });
+        try { document.execCommand("insertText", false, clip); } catch {}
+      } else if (actionId === "clear") {
+        el.focus({ preventScroll: true });
+        selectAllElementContents(el);
+        try { document.execCommand("delete"); } catch {}
+      }
+      return;
+    }
+
+    if (actionId === "selectAll") {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+      if (typeof el.select === "function") {
+        el.select();
+      }
+      return;
+    }
+
+    if (actionId === "copy") {
+      if (!ctx.password && ctx.selectedText) {
+        await copyPlainText(ctx.selectedText, "");
+      }
+      restoreControlSelection(el, ctx.selStart, ctx.selEnd);
+      return;
+    }
+
+    if (actionId === "cut") {
+      if (!ctx.editable || ctx.password || !ctx.selectedText) return;
+      await copyPlainText(ctx.selectedText, "");
+      if (!el.isConnected) return;
+      const curVal = String(el.value || "");
+      const start = typeof ctx.selStart === "number" ? ctx.selStart : 0;
+      const end = typeof ctx.selEnd === "number" ? ctx.selEnd : start;
+      const expectedValue = curVal.slice(0, start) + curVal.slice(end);
+      applyControlReplacement(el, start, end, "", expectedValue, start);
+      return;
+    }
+
+    if (actionId === "paste") {
+      if (!ctx.editable) return;
+      const rawClip = await readPlainClipboardText();
+      if (!rawClip || !el.isConnected) return;
+      const singleLine = String(el.tagName || "").toUpperCase() === "INPUT";
+      const curVal = String(el.value || "");
+      const start = typeof ctx.selStart === "number" ? Math.min(curVal.length, ctx.selStart) : curVal.length;
+      const end = typeof ctx.selEnd === "number" ? Math.max(start, Math.min(curVal.length, ctx.selEnd)) : start;
+      const replacement = editApi.computePasteReplacement({
+        value: curVal,
+        selectionStart: start,
+        selectionEnd: end,
+        clipText: rawClip,
+        maxLength: ctx.maxLength,
+        singleLine,
+      });
+      if (!replacement.inserted && start === end) {
+        restoreControlSelection(el, start, end);
+        return;
+      }
+      applyControlReplacement(el, start, end, replacement.inserted, replacement.nextValue, replacement.nextCaret);
+      return;
+    }
+
+    if (actionId === "clear") {
+      if (!ctx.editable) return;
+      const curVal = String(el.value || "");
+      if (!curVal) {
+        restoreControlSelection(el, 0, 0);
+        return;
+      }
+      applyControlReplacement(el, 0, curVal.length, "", "", 0);
+    }
+  }
+
+  function renderAndPositionMenu(ctx, clientX, clientY) {
+    const items = editApi.buildEditMenuItems({
+      kind: ctx.kind,
+      editable: ctx.editable,
+      password: ctx.password,
+      hasSelection: ctx.hasSelection,
+      hasValue: ctx.hasValue,
+      canSelectContainer: ctx.canSelectContainer,
+      isMac: isMacConsoleUI(),
+    });
+    if (!items.length) {
+      closeEditContextMenu();
+      return;
+    }
+
+    activeMenuCtx = ctx;
+    menuEl.replaceChildren();
+    items.forEach((item) => {
+      if (item.type === "separator") {
+        const sep = document.createElement("div");
+        sep.className = "edit-context-sep";
+        sep.setAttribute("role", "separator");
+        menuEl.appendChild(sep);
+        return;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "edit-context-item";
+      btn.dataset.action = item.id;
+      btn.setAttribute("role", "menuitem");
+      btn.disabled = !item.enabled;
+
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = item.label;
+      btn.appendChild(labelSpan);
+
+      if (item.shortcut) {
+        const scSpan = document.createElement("span");
+        scSpan.className = "edit-context-shortcut";
+        scSpan.textContent = item.shortcut;
+        btn.appendChild(scSpan);
+      }
+
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (btn.disabled) return;
+        const captured = activeMenuCtx;
+        closeEditContextMenu();
+        void executeMenuAction(item.id, captured);
+      });
+      menuEl.appendChild(btn);
+    });
+
+    menuEl.style.left = "-9999px";
+    menuEl.style.top = "-9999px";
+    menuEl.classList.remove("hidden");
+    const rect = menuEl.getBoundingClientRect();
+    const pos = editApi.computeEditMenuPosition({
+      clientX,
+      clientY,
+      menuWidth: rect.width,
+      menuHeight: rect.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    menuEl.style.left = `${pos.left}px`;
+    menuEl.style.top = `${pos.top}px`;
+  }
+
+  menuEl.addEventListener("mousedown", (ev) => {
+    ev.preventDefault();
+  });
+
+  menuEl.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+
+  document.addEventListener("contextmenu", (ev) => {
+    const rawTarget = ev.target;
+    const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
+    if (targetEl && targetEl.closest("#editContextMenu")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+
+    const ctx = resolveEditMenuContext(ev);
+    if (!ctx) {
+      closeEditContextMenu();
+      return;
+    }
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    renderAndPositionMenu(ctx, ev.clientX, ev.clientY);
+  }, true);
+
+  document.addEventListener("mousedown", (ev) => {
+    if (!activeMenuCtx) return;
+    const targetEl = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
+    if (targetEl && targetEl.closest("#editContextMenu")) return;
+    closeEditContextMenu();
+  }, true);
+
+  document.addEventListener("keydown", (ev) => {
+    if (!activeMenuCtx) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation?.();
+      const target = activeMenuCtx.targetEl;
+      const capturedKind = activeMenuCtx.kind;
+      closeEditContextMenu();
+      if (target && target.isConnected && capturedKind !== "selection") {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus restore failure.
+        }
+      }
+    }
+  }, true);
+
+  document.addEventListener("scroll", (ev) => {
+    if (!activeMenuCtx) return;
+    if (ev.target === menuEl || (ev.target instanceof Node && menuEl.contains(ev.target))) return;
+    closeEditContextMenu();
+  }, true);
+
+  window.addEventListener("blur", closeEditContextMenu);
+  window.addEventListener("resize", closeEditContextMenu);
 }

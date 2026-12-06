@@ -832,3 +832,31 @@ func TestResolveServiceBootAutostart(t *testing.T) {
 		t.Fatalf("expected disabled start type to report autostart=false")
 	}
 }
+
+func TestAppGetClipboardText(t *testing.T) {
+	app := NewApp()
+	got, err := app.GetClipboardText()
+	if err != nil || got != "" {
+		t.Fatalf("expected empty clipboard when ctx is nil, got %q err=%v", got, err)
+	}
+
+	orig := clipboardGetText
+	defer func() { clipboardGetText = orig }()
+
+	app.ctx = context.Background()
+	clipboardGetText = func(context.Context) (string, error) {
+		return "K7M3P-9WQ2R", nil
+	}
+	got, err = app.GetClipboardText()
+	if err != nil || got != "K7M3P-9WQ2R" {
+		t.Fatalf("expected clipboard text, got %q err=%v", got, err)
+	}
+
+	clipboardGetText = func(context.Context) (string, error) {
+		return "", fmt.Errorf("no unicode text")
+	}
+	got, err = app.GetClipboardText()
+	if err != nil || got != "" {
+		t.Fatalf("expected benign clipboard read error to return empty text, got %q err=%v", got, err)
+	}
+}

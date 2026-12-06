@@ -1649,11 +1649,27 @@ func (a *App) GenerateRandomToken() string {
 	return hex.EncodeToString(b[:])
 }
 
+var clipboardGetText = runtime.ClipboardGetText
+
 func (a *App) CopyText(text string) error {
 	if a.ctx != nil {
 		return runtime.ClipboardSetText(a.ctx, text)
 	}
 	return nil
+}
+
+// GetClipboardText returns plain Unicode text from the system clipboard,
+// treating empty or non-text clipboard contents as an empty string rather than an error.
+func (a *App) GetClipboardText() (string, error) {
+	if a.ctx == nil {
+		return "", nil
+	}
+	text, err := clipboardGetText(a.ctx)
+	if err != nil {
+		// Ignore benign non-text/empty clipboard states (e.g. Wails win32 returning syscall.Errno(0) when CF_UNICODETEXT is absent).
+		return "", nil
+	}
+	return text, nil
 }
 
 func (a *App) OpenLogFolder() error {
