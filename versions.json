@@ -1,6 +1,6 @@
 {
-  "windows": "0.1.9",
-  "darwin": "0.1.10",
-  "android": "0.1.9",
-  "relay": "0.1.4"
+  "windows": "0.2.0",
+  "darwin": "0.2.0",
+  "android": "0.2.0",
+  "relay": "0.2.0"
 }
