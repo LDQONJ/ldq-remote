@@ -46,6 +46,27 @@ final class LocalInputAndCursorGuard {
         stopTap()
     }
 
+    private static let guardedEventMask: CGEventMask = {
+        let types: [CGEventType] = [
+            .keyDown, .keyUp, .flagsChanged, .mouseMoved,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+            .scrollWheel,
+        ]
+        return types.reduce(0) { acc, type in
+            acc | (CGEventMask(1) << type.rawValue)
+        }
+    }()
+
+    private static let eventTapCallback: CGEventTapCallBack = { _, type, event, refcon in
+        guard let refcon else {
+            return Unmanaged.passUnretained(event)
+        }
+        let guardObj = Unmanaged<LocalInputAndCursorGuard>.fromOpaque(refcon).takeUnretainedValue()
+        return guardObj.handleEvent(type: type, event: event)
+    }
+
     private func startTap() {
         guard AXIsProcessTrusted() else {
             fputs("[input-guard] ⚠️ Accessibility未授权，跳过本机输入拦截/光标锁定\n", stderr)
@@ -53,61 +74,8 @@ final class LocalInputAndCursorGuard {
             return
         }
         let sem = DispatchSemaphore(value: 0)
-        var createdTap: CFMachPort?
         let t = Thread { [weak self] in
-            guard let self else {
-                sem.signal()
-                return
-            }
-            let mask: CGEventMask =
-                (1 << CGEventType.keyDown.rawValue)
-                | (1 << CGEventType.keyUp.rawValue)
-                | (1 << CGEventType.flagsChanged.rawValue)
-                | (1 << CGEventType.mouseMoved.rawValue)
-                | (1 << CGEventType.leftMouseDown.rawValue)
-                | (1 << CGEventType.leftMouseUp.rawValue)
-                | (1 << CGEventType.leftMouseDragged.rawValue)
-                | (1 << CGEventType.rightMouseDown.rawValue)
-                | (1 << CGEventType.rightMouseUp.rawValue)
-                | (1 << CGEventType.rightMouseDragged.rawValue)
-                | (1 << CGEventType.otherMouseDown.rawValue)
-                | (1 << CGEventType.otherMouseUp.rawValue)
-                | (1 << CGEventType.otherMouseDragged.rawValue)
-                | (1 << CGEventType.scrollWheel.rawValue)
-
-            let userPtr = Unmanaged.passUnretained(self).toOpaque()
-            guard let port = CGEvent.tapCreate(
-                tap: .cghidEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
-                    guard let refcon else {
-                        return Unmanaged.passUnretained(event)
-                    }
-                    let guardObj = Unmanaged<LocalInputAndCursorGuard>.fromOpaque(refcon).takeUnretainedValue()
-                    return guardObj.handleEvent(type: type, event: event)
-                },
-                userInfo: userPtr
-            ) else {
-                sem.signal()
-                return
-            }
-
-            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-            let rl = CFRunLoopGetCurrent()
-            CFRunLoopAddSource(rl, src, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
-
-            self.lock.lock()
-            self.tap = port
-            self.runLoopSource = src
-            self.tapRunLoop = rl
-            self.lock.unlock()
-            createdTap = port
-            sem.signal()
-
-            CFRunLoopRun()
+            self?.runTapThread(readySemaphore: sem)
         }
         t.name = "ldq-local-input-guard"
         lock.lock()
@@ -115,10 +83,42 @@ final class LocalInputAndCursorGuard {
         lock.unlock()
         t.start()
         _ = sem.wait(timeout: .now() + 1.0)
-        if createdTap == nil {
+        lock.lock()
+        let created = (tap != nil)
+        lock.unlock()
+        if !created {
             fputs("[input-guard] ⚠️ CGEventTap 创建失败，已回退仅软遮罩防护\n", stderr)
             fflush(stderr)
         }
+    }
+
+    private func runTapThread(readySemaphore: DispatchSemaphore) {
+        let userPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let port = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: Self.guardedEventMask,
+            callback: Self.eventTapCallback,
+            userInfo: userPtr
+        ) else {
+            readySemaphore.signal()
+            return
+        }
+
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        let rl = CFRunLoopGetCurrent()
+        CFRunLoopAddSource(rl, src, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+
+        lock.lock()
+        tap = port
+        runLoopSource = src
+        tapRunLoop = rl
+        lock.unlock()
+        readySemaphore.signal()
+
+        CFRunLoopRun()
     }
 
     private func stopTap() {
