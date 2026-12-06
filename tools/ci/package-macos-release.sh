@@ -83,8 +83,9 @@ trap cleanup EXIT
 APP_STAGE="${STAGE_ROOT}/bundle"
 APP_DIR="${APP_STAGE}/LDQ远程.app"
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
+HELPERS_DIR="${APP_DIR}/Contents/Helpers"
 RES_DIR="${APP_DIR}/Contents/Resources"
-mkdir -p "$MACOS_DIR" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj" "$OUT_DIR"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj" "$OUT_DIR"
 
 VERSION_TAG="v${CLEAN_SEMVER}"
 GO_LDFLAGS="-s -w -X com.ldq/ldq-tunnel.AppVersion=${VERSION_TAG} -X main.appVersion=${VERSION_TAG}"
@@ -92,9 +93,9 @@ GO_LDFLAGS="-s -w -X com.ldq/ldq-tunnel.AppVersion=${VERSION_TAG} -X main.appVer
 if [[ -n "$PREBUILT_BIN_DIR" ]]; then
   cp "${PREBUILT_BIN_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote"
   cp "${PREBUILT_BIN_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-service"
-  cp "${PREBUILT_BIN_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-streamer"
+  cp "${PREBUILT_BIN_DIR}/ldq-remote-streamer" "${HELPERS_DIR}/ldq-remote-streamer"
   if [[ -f "${PREBUILT_BIN_DIR}/ldq-remote-viewer" ]]; then
-    cp "${PREBUILT_BIN_DIR}/ldq-remote-viewer" "${MACOS_DIR}/ldq-remote-viewer"
+    cp "${PREBUILT_BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
   fi
 else
   echo "[pkg] Building ldq-remote-service (darwin/${GO_ARCH} ${VERSION_TAG})..."
@@ -108,8 +109,8 @@ else
     cd "${REPO_ROOT}/tools/ldq-remote-streamer-macos"
     swift build -c release --arch "$SWIFT_ARCH"
     BIN_DIR="$(swift build -c release --arch "$SWIFT_ARCH" --show-bin-path)"
-    cp "${BIN_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-streamer"
-    cp "${BIN_DIR}/ldq-remote-viewer" "${MACOS_DIR}/ldq-remote-viewer"
+    cp "${BIN_DIR}/ldq-remote-streamer" "${HELPERS_DIR}/ldq-remote-streamer"
+    cp "${BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
   )
 
   echo "[pkg] Building ldq-remote desktop app (darwin/${GO_ARCH} ${VERSION_TAG})..."
@@ -119,9 +120,9 @@ else
   )
 fi
 
-chmod +x "${MACOS_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-streamer"
-if [[ -f "${MACOS_DIR}/ldq-remote-viewer" ]]; then
-  chmod +x "${MACOS_DIR}/ldq-remote-viewer"
+chmod +x "${MACOS_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote-service" "${HELPERS_DIR}/ldq-remote-streamer"
+if [[ -f "${HELPERS_DIR}/ldq-remote-viewer" ]]; then
+  chmod +x "${HELPERS_DIR}/ldq-remote-viewer"
 fi
 cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${RES_DIR}/appicon.icns"
 cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/viewericon.icns" "${RES_DIR}/viewericon.icns"
@@ -296,6 +297,9 @@ set -u
 TARGET_APP="/Applications/LDQ远程.app"
 /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
 /bin/chmod +x "$TARGET_APP/Contents/MacOS/"* >/dev/null 2>&1 || true
+if [ -d "$TARGET_APP/Contents/Helpers" ]; then
+  /bin/chmod +x "$TARGET_APP/Contents/Helpers/"* >/dev/null 2>&1 || true
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
 
 if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ]; then
@@ -321,11 +325,17 @@ else
   [ "$WAS_INSTALLED" = "1" ] && WAS_RUNNING=1
 fi
 
-if [ -n "$CONSOLE_UID" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" ]; then
+RESTORE_STREAMER=""
+if [ -x "$TARGET_APP/Contents/Helpers/ldq-remote-streamer" ]; then
+  RESTORE_STREAMER="$TARGET_APP/Contents/Helpers/ldq-remote-streamer"
+elif [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" ]; then
+  RESTORE_STREAMER="$TARGET_APP/Contents/MacOS/ldq-remote-streamer"
+fi
+if [ -n "$CONSOLE_UID" ] && [ -n "$RESTORE_STREAMER" ]; then
   if [ -n "$CONSOLE_HOME" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env HOME="$CONSOLE_HOME" "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" --restore-displays --restore-audio >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env HOME="$CONSOLE_HOME" "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
   else
-    /bin/launchctl asuser "$CONSOLE_UID" "$TARGET_APP/Contents/MacOS/ldq-remote-streamer" --restore-displays --restore-audio >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" "$RESTORE_STREAMER" --restore-displays --restore-audio >/dev/null 2>&1 || true
   fi
 fi
 
@@ -338,24 +348,39 @@ fi
 if [ -n "$CONSOLE_UID" ]; then
   DOCK_TMP="/tmp/ldq-dock-$$.plist"
   if /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults export com.apple.dock "$DOCK_TMP" >/dev/null 2>&1; then
-    LDQ_MATCHES=()
+    LDQ_RECENT_MATCHES=()
     DOCK_IDX=0
     while /usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}" "$DOCK_TMP" >/dev/null 2>&1; do
       BID="$(/usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}:tile-data:bundle-identifier" "$DOCK_TMP" 2>/dev/null || echo "")"
       LBL="$(/usr/libexec/PlistBuddy -c "Print :recent-apps:${DOCK_IDX}:tile-data:file-label" "$DOCK_TMP" 2>/dev/null || echo "")"
       if [ "$BID" = "com.ldq.remote.desktop" ] || [ "$LBL" = "LDQ远程" ]; then
-        LDQ_MATCHES+=("$DOCK_IDX")
+        LDQ_RECENT_MATCHES+=("$DOCK_IDX")
       fi
       DOCK_IDX=$((DOCK_IDX + 1))
     done
-    if [ "${#LDQ_MATCHES[@]}" -gt 1 ]; then
-      K=$((${#LDQ_MATCHES[@]} - 1))
+    LDQ_PERSIST_MATCH=0
+    P_IDX=0
+    while /usr/libexec/PlistBuddy -c "Print :persistent-apps:${P_IDX}" "$DOCK_TMP" >/dev/null 2>&1; do
+      PBID="$(/usr/libexec/PlistBuddy -c "Print :persistent-apps:${P_IDX}:tile-data:bundle-identifier" "$DOCK_TMP" 2>/dev/null || echo "")"
+      PLBL="$(/usr/libexec/PlistBuddy -c "Print :persistent-apps:${P_IDX}:tile-data:file-label" "$DOCK_TMP" 2>/dev/null || echo "")"
+      if [ "$PBID" = "com.ldq.remote.desktop" ] || [ "$PLBL" = "LDQ远程" ]; then
+        LDQ_PERSIST_MATCH=1
+        break
+      fi
+      P_IDX=$((P_IDX + 1))
+    done
+    if [ "${#LDQ_RECENT_MATCHES[@]}" -gt 1 ]; then
+      K=$((${#LDQ_RECENT_MATCHES[@]} - 1))
       while [ "$K" -ge 1 ]; do
-        /usr/libexec/PlistBuddy -c "Delete :recent-apps:${LDQ_MATCHES[$K]}" "$DOCK_TMP" >/dev/null 2>&1 || true
+        /usr/libexec/PlistBuddy -c "Delete :recent-apps:${LDQ_RECENT_MATCHES[$K]}" "$DOCK_TMP" >/dev/null 2>&1 || true
         K=$((K - 1))
       done
       /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults import com.apple.dock "$DOCK_TMP" >/dev/null 2>&1 || true
+    fi
+    # Restart Dock whenever an existing Dock tile was kept across rm -rf overwrite so stale bookmarks re-resolve cleanly.
+    if [ "${#LDQ_RECENT_MATCHES[@]}" -ge 1 ] || [ "$LDQ_PERSIST_MATCH" = "1" ]; then
       /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/killall Dock >/dev/null 2>&1 || true
+      /bin/sleep 0.3
     fi
     rm -f "$DOCK_TMP"
   fi

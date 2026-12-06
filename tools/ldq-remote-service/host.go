@@ -5266,6 +5266,9 @@ func findStreamerBinary() (string, error) {
 	}
 	for _, exeName := range exeNames {
 		if selfDir != "" {
+			if runtime.GOOS == "darwin" && strings.EqualFold(filepath.Base(filepath.Clean(selfDir)), "MacOS") {
+				candidates = append(candidates, filepath.Join(filepath.Dir(selfDir), "Helpers", exeName))
+			}
 			candidates = append(candidates, filepath.Join(selfDir, exeName))
 		}
 		candidates = append(

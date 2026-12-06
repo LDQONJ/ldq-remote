@@ -413,6 +413,7 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		`WAS_MINIMIZED='1'`,
 		`service notify-updating`,
 		`pkill -TERM -x "ldq-remote-viewer"`,
+		`Contents/Helpers/ldq-remote-streamer`,
 		`--restore-audio --restore-displays`,
 		`codesign --verify --deep --strict`,
 		`service sync-installed -notify-updating=false -start="$START_FLAG"`,

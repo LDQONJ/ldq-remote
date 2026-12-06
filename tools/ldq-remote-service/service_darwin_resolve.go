@@ -34,13 +34,32 @@ func isDarwinAppBundleMacOSDir(dir string) bool {
 	return darwinRegularFileExists(filepath.Join(clean, "ldq-remote"))
 }
 
+func appendDarwinHelperBinaryCandidates(dst []string, dir, binaryName string) []string {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	cleanName := strings.TrimSpace(binaryName)
+	if cleanDir == "" || cleanDir == "." || cleanName == "" {
+		return dst
+	}
+	if strings.EqualFold(filepath.Base(cleanDir), "MacOS") {
+		dst = append(dst, filepath.Join(filepath.Dir(cleanDir), "Helpers", cleanName))
+	}
+	return append(dst, filepath.Join(cleanDir, cleanName))
+}
+
 func darwinAppExeDirHasBundleBinaries(dir string) bool {
 	clean := filepath.Clean(strings.TrimSpace(dir))
 	if clean == "" || clean == "." {
 		return false
 	}
-	return darwinRegularFileExists(filepath.Join(clean, "ldq-remote")) ||
-		darwinRegularFileExists(filepath.Join(clean, "ldq-remote-streamer"))
+	if darwinRegularFileExists(filepath.Join(clean, "ldq-remote")) {
+		return true
+	}
+	for _, cand := range appendDarwinHelperBinaryCandidates(nil, clean, "ldq-remote-streamer") {
+		if darwinRegularFileExists(cand) {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveDarwinInstallAppDir picks the canonical .app/Contents/MacOS path for DarwinAppExeDir.

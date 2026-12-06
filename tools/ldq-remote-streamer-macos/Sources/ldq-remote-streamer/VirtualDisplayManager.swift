@@ -229,6 +229,7 @@ final class PrivacyCurtainController {
                 self.closeAllOnMain()
                 return
             }
+            self.ensureAccessoryAppInitializedOnMain()
             self.ensureObserverOnMain()
             self.rebuildCurtainsOnMain()
         }
@@ -248,6 +249,13 @@ final class PrivacyCurtainController {
         } else {
             DispatchQueue.main.sync(execute: closeWork)
         }
+    }
+
+    private func ensureAccessoryAppInitializedOnMain() {
+        if NSApp != nil { return }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
     }
 
     private func ensureObserverOnMain() {
@@ -328,7 +336,14 @@ final class MacVirtualDisplayManager {
     private var activeExtendPlacement: ExtendPlacement = .right
     private var activePrivacyMode = false
     private var activeHeadlessFallback = false
-    private var topologyObserver: NSObjectProtocol?
+    private final class TopologyReconfigBox {
+        weak var owner: MacVirtualDisplayManager?
+        init(owner: MacVirtualDisplayManager) {
+            self.owner = owner
+        }
+    }
+
+    private var topologyObserverBox: UnsafeMutableRawPointer?
     private var lastPrimaryReassertNs: UInt64 = 0
     private var primaryReassertCount = 0
     private let lockSerialBase: UInt32 = 0x4C440000
@@ -727,17 +742,22 @@ final class MacVirtualDisplayManager {
         return (true, nil)
     }
 
+    private static let displayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+        guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
+        let box = Unmanaged<TopologyReconfigBox>.fromOpaque(userInfo).takeUnretainedValue()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak owner = box.owner] in
+            owner?.reassertPrimaryTopologyIfDrifted()
+        }
+    }
+
     private func ensureTopologyObserverRegistered() {
         let reg = { [weak self] in
-            guard let self, self.topologyObserver == nil else { return }
-            self.topologyObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                    self?.reassertPrimaryTopologyIfDrifted()
-                }
+            guard let self, self.topologyObserverBox == nil else { return }
+            let ptr = Unmanaged.passRetained(TopologyReconfigBox(owner: self)).toOpaque()
+            if CGDisplayRegisterReconfigurationCallback(Self.displayReconfigCallback, ptr) == .success {
+                self.topologyObserverBox = ptr
+            } else {
+                Unmanaged<TopologyReconfigBox>.fromOpaque(ptr).release()
             }
         }
         if Thread.isMainThread {
@@ -749,14 +769,23 @@ final class MacVirtualDisplayManager {
 
     private func removeTopologyObserver() {
         let unreg = { [weak self] in
-            guard let self, let obs = self.topologyObserver else { return }
-            NotificationCenter.default.removeObserver(obs)
-            self.topologyObserver = nil
+            guard let self, let ptr = self.topologyObserverBox else { return }
+            self.topologyObserverBox = nil
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, ptr)
+            Unmanaged<TopologyReconfigBox>.fromOpaque(ptr).release()
         }
         if Thread.isMainThread {
             unreg()
         } else {
             DispatchQueue.main.sync(execute: unreg)
+        }
+    }
+
+    deinit {
+        if let ptr = topologyObserverBox {
+            topologyObserverBox = nil
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, ptr)
+            Unmanaged<TopologyReconfigBox>.fromOpaque(ptr).release()
         }
     }
 

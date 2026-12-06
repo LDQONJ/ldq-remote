@@ -41,12 +41,10 @@ func darwinDirHasBundleBinaries(dir string) bool {
 	if clean == "" || clean == "." {
 		return false
 	}
-	for _, name := range []string{"ldq-remote", "ldq-remote-streamer"} {
-		if st, err := os.Stat(filepath.Join(clean, name)); err == nil && !st.IsDir() {
-			return true
-		}
+	if st, err := os.Stat(filepath.Join(clean, "ldq-remote")); err == nil && !st.IsDir() {
+		return true
 	}
-	return false
+	return resolveDarwinBundleHelperPath(clean, "ldq-remote-streamer") != ""
 }
 
 func queryDarwinBinaryFileMeta(path string, queryVersionCLI bool) (version string, modTimeUnix int64, sha256Hex string) {
@@ -113,7 +111,7 @@ func EnsureDarwinInstalledServiceSyncedOnStartup() {
 		return
 	}
 
-	bundleStreamer := filepath.Join(filepath.Dir(bundleSvc), "ldq-remote-streamer")
+	bundleStreamer := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-remote-streamer")
 	installedStreamer := filepath.Join(filepath.Dir(installedSvc), "ldq-remote-streamer")
 
 	bundleVer, bundleSvcMod, bundleSvcSHA := queryDarwinServiceBinaryMeta(bundleSvc)

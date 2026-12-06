@@ -570,4 +570,24 @@ func TestResolveDarwinInstallAppDir(t *testing.T) {
 	if got := resolveDarwinInstallAppDir(deletedDir, sysSvcExe, newMacOSDir); got != newMacOSDir {
 		t.Fatalf("resolveDarwinInstallAppDir(deleted explicit) = %q, want %q", got, newMacOSDir)
 	}
+
+	// 4. Bundle with streamer placed in Contents/Helpers satisfies darwinAppExeDirHasBundleBinaries.
+	helpersBundle := filepath.Join(root, "HelpersOnly", "LDQ远程.app", "Contents")
+	helpersMacOS := filepath.Join(helpersBundle, "MacOS")
+	helpersDir := filepath.Join(helpersBundle, "Helpers")
+	if err := os.MkdirAll(helpersMacOS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(helpersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeDummy(filepath.Join(helpersDir, "ldq-remote-streamer"))
+	if !darwinAppExeDirHasBundleBinaries(helpersMacOS) {
+		t.Fatalf("expected darwinAppExeDirHasBundleBinaries(%q) to detect Contents/Helpers/ldq-remote-streamer", helpersMacOS)
+	}
+	cands := appendDarwinHelperBinaryCandidates(nil, helpersMacOS, "ldq-remote-streamer")
+	wantHelper := filepath.Join(helpersDir, "ldq-remote-streamer")
+	if len(cands) != 2 || cands[0] != wantHelper || cands[1] != filepath.Join(helpersMacOS, "ldq-remote-streamer") {
+		t.Fatalf("appendDarwinHelperBinaryCandidates = %v, want [%q %q]", cands, wantHelper, filepath.Join(helpersMacOS, "ldq-remote-streamer"))
+	}
 }

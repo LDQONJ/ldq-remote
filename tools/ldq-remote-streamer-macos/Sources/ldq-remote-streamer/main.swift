@@ -102,11 +102,26 @@ private func printPermissionDiagnostics(prompt: Bool = false) {
     """)
 }
 
-private func runVirtualDisplaySelfTest() -> Int32 {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.finishLaunching()
+private func pumpMainEventLoopIteration(timeout: TimeInterval) {
+    autoreleasepool {
+        if let app = NSApp {
+            if let ev = app.nextEvent(
+                matching: .any,
+                until: Date(timeIntervalSinceNow: timeout),
+                inMode: .default,
+                dequeue: true
+            ) {
+                app.sendEvent(ev)
+            }
+            return
+        }
+        // Keep streamer out of LaunchServices / Dock app matching unless a GUI feature
+        // (e.g. privacy shielding windows) lazily initializes NSApplication on demand.
+        CFRunLoopRunInMode(.defaultMode, timeout, true)
+    }
+}
 
+private func runVirtualDisplaySelfTest() -> Int32 {
     var initialCount: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &initialCount)
 
@@ -251,16 +266,7 @@ private func runVirtualDisplaySelfTest() -> Int32 {
     worker.start()
 
     while !workerDone.isRequested() && !globalShutdown.isRequested() {
-        autoreleasepool {
-            if let ev = app.nextEvent(
-                matching: .any,
-                until: Date(timeIntervalSinceNow: 0.1),
-                inMode: .default,
-                dequeue: true
-            ) {
-                app.sendEvent(ev)
-            }
-        }
+        pumpMainEventLoopIteration(timeout: 0.1)
     }
     return resultCode
 }
@@ -384,10 +390,6 @@ private func runCLI() -> Int32 {
         stdinThread.start()
     }
 
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.finishLaunching()
-
     let latencyActivity = ProcessInfo.processInfo.beginActivity(
         options: [.userInitiated, .latencyCritical],
         reason: "LDQ low-latency remote desktop streaming"
@@ -422,16 +424,7 @@ private func runCLI() -> Int32 {
     serverThread.start()
 
     while !globalShutdown.isRequested() {
-        autoreleasepool {
-            if let ev = app.nextEvent(
-                matching: .any,
-                until: Date(timeIntervalSinceNow: 0.25),
-                inMode: .default,
-                dequeue: true
-            ) {
-                app.sendEvent(ev)
-            }
-        }
+        pumpMainEventLoopIteration(timeout: 0.25)
     }
     return exitCode
 }

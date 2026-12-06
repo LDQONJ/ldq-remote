@@ -219,9 +219,20 @@ if [ -n "$FOUND_APP" ]; then
   fi
   /usr/bin/xattr -dr com.apple.quarantine "$STAGE_APP" >/dev/null 2>&1 || true
   /bin/chmod +x "$STAGE_APP/Contents/MacOS/"* >/dev/null 2>&1 || true
+  if [ -d "$STAGE_APP/Contents/Helpers" ]; then
+    /bin/chmod +x "$STAGE_APP/Contents/Helpers/"* >/dev/null 2>&1 || true
+  fi
   if ! /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1; then
     [ -f "$STAGE_APP/Contents/MacOS/ldq-remote-service" ] && /usr/bin/codesign --force --sign - -i com.ldq.remote.service "$STAGE_APP/Contents/MacOS/ldq-remote-service" >/dev/null 2>&1 || true
-    [ -f "$STAGE_APP/Contents/MacOS/ldq-remote-streamer" ] && /usr/bin/codesign --force --sign - -i com.ldq.remote.streamer "$STAGE_APP/Contents/MacOS/ldq-remote-streamer" >/dev/null 2>&1 || true
+    for helper_name_id in "ldq-remote-streamer:com.ldq.remote.streamer" "ldq-remote-viewer:com.ldq.remote.viewer"; do
+      h_name="${helper_name_id%%:*}"
+      h_id="${helper_name_id##*:}"
+      for h_dir in "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/MacOS"; do
+        if [ -f "$h_dir/$h_name" ]; then
+          /usr/bin/codesign --force --sign - -i "$h_id" "$h_dir/$h_name" >/dev/null 2>&1 || true
+        fi
+      done
+    done
     /usr/bin/codesign --force --sign - "$STAGE_APP" >/dev/null 2>&1 || true
   fi
 elif [ -z "$FOUND_PKG" ] || [ ! -f "$FOUND_PKG" ]; then
@@ -284,7 +295,9 @@ fi
 
 # Safety recovery of any backed-up host mute / display state in console user context.
 RESTORE_STREAMER=""
-if [ -x "$STAGE_APP/Contents/MacOS/ldq-remote-streamer" ]; then
+if [ -x "$STAGE_APP/Contents/Helpers/ldq-remote-streamer" ]; then
+  RESTORE_STREAMER="$STAGE_APP/Contents/Helpers/ldq-remote-streamer"
+elif [ -x "$STAGE_APP/Contents/MacOS/ldq-remote-streamer" ]; then
   RESTORE_STREAMER="$STAGE_APP/Contents/MacOS/ldq-remote-streamer"
 elif [ -x "/Library/Application Support/ldq-remote/bin/ldq-remote-streamer" ]; then
   RESTORE_STREAMER="/Library/Application Support/ldq-remote/bin/ldq-remote-streamer"

@@ -148,7 +148,7 @@ func darwinSystemDaemonNeedsRepair() bool {
 				return true
 			}
 		}
-		bundleStreamer := filepath.Join(filepath.Dir(bundleSvc), "ldq-remote-streamer")
+		bundleStreamer := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-remote-streamer")
 		if bStrSum, errB := cachedFileSHA256(bundleStreamer); errB == nil {
 			sysStreamer := filepath.Join(tunnel.DarwinSystemStateDir, "bin", "ldq-remote-streamer")
 			sStrSum, errS := cachedFileSHA256(sysStreamer)

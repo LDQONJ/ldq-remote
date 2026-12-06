@@ -183,12 +183,12 @@ func resolveDarwinSourceBinaryPaths(explicit string) (svcExe, streamerExe, appEx
 	if filepath.Clean(dir) != filepath.Clean(sysBinDir) {
 		appExeDir = dir
 	}
-	for _, cand := range []string{
-		filepath.Join(dir, "ldq-remote-streamer"),
-		filepath.Join(appExeDir, "ldq-remote-streamer"),
-		"/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-streamer",
-		filepath.Join(sysBinDir, "ldq-remote-streamer"),
-	} {
+	streamerCands := make([]string, 0, 8)
+	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, dir, "ldq-remote-streamer")
+	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, appExeDir, "ldq-remote-streamer")
+	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, "/Applications/LDQ远程.app/Contents/MacOS", "ldq-remote-streamer")
+	streamerCands = append(streamerCands, filepath.Join(sysBinDir, "ldq-remote-streamer"))
+	for _, cand := range streamerCands {
 		if strings.TrimSpace(cand) != "" && fileExistsRegular(cand) {
 			streamerExe = cand
 			break

@@ -545,11 +545,7 @@ func (b *DarwinSessionBridge) startStreamerViaActiveAgent(target, authToken stri
 func resolveSessionStreamerExecutable(appExeDir, sessMode string) (string, error) {
 	cands := make([]string, 0, 8)
 	addExe := func(dir string) {
-		clean := strings.TrimSpace(dir)
-		if clean == "" {
-			return
-		}
-		cands = append(cands, filepath.Join(clean, "ldq-remote-streamer"))
+		cands = appendDarwinHelperBinaryCandidates(cands, dir, "ldq-remote-streamer")
 	}
 
 	sysBinDir := filepath.Join(DarwinSystemStateDir, "bin")

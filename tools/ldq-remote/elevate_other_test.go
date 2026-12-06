@@ -47,3 +47,31 @@ func TestQueryDarwinBinaryFileMetaWithoutExec(t *testing.T) {
 		t.Fatalf("expected -minimized not to enter session-agent CLI")
 	}
 }
+
+func TestResolveDarwinBundleHelperPath(t *testing.T) {
+	appContents := filepath.Join(t.TempDir(), "LDQ远程.app", "Contents")
+	macOSDir := filepath.Join(appContents, "MacOS")
+	helpersDir := filepath.Join(appContents, "Helpers")
+	if err := os.MkdirAll(macOSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(helpersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyStreamer := filepath.Join(macOSDir, "ldq-remote-streamer")
+	if err := os.WriteFile(legacyStreamer, []byte("legacy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDarwinBundleHelperPath(macOSDir, "ldq-remote-streamer"); got != legacyStreamer {
+		t.Fatalf("fallback legacy streamer = %q, want %q", got, legacyStreamer)
+	}
+
+	helperStreamer := filepath.Join(helpersDir, "ldq-remote-streamer")
+	if err := os.WriteFile(helperStreamer, []byte("helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDarwinBundleHelperPath(macOSDir, "ldq-remote-streamer"); got != helperStreamer {
+		t.Fatalf("preferred Contents/Helpers streamer = %q, want %q", got, helperStreamer)
+	}
+}

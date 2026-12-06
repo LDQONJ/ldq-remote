@@ -45,6 +45,25 @@ func appendBinaryCandidates(dst []string, dirs []string, names []string) []strin
 	return dst
 }
 
+func resolveDarwinBundleHelperPath(baseDir, binaryName string) string {
+	cleanBase := filepath.Clean(strings.TrimSpace(baseDir))
+	cleanName := strings.TrimSpace(binaryName)
+	if cleanBase == "" || cleanBase == "." || cleanName == "" {
+		return ""
+	}
+	var candidates []string
+	if strings.EqualFold(filepath.Base(cleanBase), "MacOS") {
+		candidates = append(candidates, filepath.Join(filepath.Dir(cleanBase), "Helpers", cleanName))
+	}
+	candidates = append(candidates, filepath.Join(cleanBase, cleanName))
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
 func appendDistBinaryCandidates(dst []string, names []string) []string {
 	platformDir := runtime.GOOS + "-" + runtime.GOARCH
 	stageDir := filepath.Join("build", "stage", platformDir)
@@ -52,6 +71,7 @@ func appendDistBinaryCandidates(dst []string, names []string) []string {
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		dst = appendBinaryCandidates(dst, []string{
+			filepath.Join(dir, "..", "Helpers"),
 			dir,
 			filepath.Join(dir, "..", "Resources"),
 			filepath.Join(dir, stageDir),

@@ -168,18 +168,25 @@ sign_item() {
 xattr -cr "$APP_DIR" 2>/dev/null || true
 
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
+HELPERS_DIR="${APP_DIR}/Contents/Helpers"
 if [[ -f "${MACOS_DIR}/ldq-remote-service" ]]; then
   chmod +x "${MACOS_DIR}/ldq-remote-service"
   sign_item "com.ldq.remote.service" "${MACOS_DIR}/ldq-remote-service"
 fi
-if [[ -f "${MACOS_DIR}/ldq-remote-streamer" ]]; then
-  chmod +x "${MACOS_DIR}/ldq-remote-streamer"
-  sign_item "com.ldq.remote.streamer" "${MACOS_DIR}/ldq-remote-streamer"
-fi
-if [[ -f "${MACOS_DIR}/ldq-remote-viewer" ]]; then
-  chmod +x "${MACOS_DIR}/ldq-remote-viewer"
-  sign_item "com.ldq.remote.viewer" "${MACOS_DIR}/ldq-remote-viewer"
-fi
+
+sign_helper_if_present() {
+  local ident="$1"
+  local bin_name="$2"
+  for dir in "${HELPERS_DIR}" "${MACOS_DIR}"; do
+    if [[ -f "${dir}/${bin_name}" ]]; then
+      chmod +x "${dir}/${bin_name}"
+      sign_item "$ident" "${dir}/${bin_name}"
+    fi
+  done
+}
+
+sign_helper_if_present "com.ldq.remote.streamer" "ldq-remote-streamer"
+sign_helper_if_present "com.ldq.remote.viewer" "ldq-remote-viewer"
 
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || echo 'com.ldq.remote.desktop')"
 if [[ -f "${MACOS_DIR}/ldq-remote" ]]; then
@@ -190,7 +197,13 @@ sign_item "$BUNDLE_ID" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
-  for check_target in "${MACOS_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-streamer" "${MACOS_DIR}/ldq-remote-viewer" "$APP_DIR"; do
+  for check_target in \
+    "${MACOS_DIR}/ldq-remote-service" \
+    "${HELPERS_DIR}/ldq-remote-streamer" \
+    "${MACOS_DIR}/ldq-remote-streamer" \
+    "${HELPERS_DIR}/ldq-remote-viewer" \
+    "${MACOS_DIR}/ldq-remote-viewer" \
+    "$APP_DIR"; do
     [[ -e "$check_target" ]] || continue
     REQ_OUT="$(codesign -d -r- "$check_target" 2>&1)"
     if ! printf '%s' "$REQ_OUT" | grep -qi "certificate leaf = H\"${LEAF_SHA1}\""; then
