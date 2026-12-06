@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import LdqStreamerCore
 
@@ -856,18 +857,61 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(hudFormatBitrateSpaced(100), "100 B/s")
         XCTAssertEqual(hudFormatBitrateSpaced(125), "1.0 Kbps")
 
-        // Anchored right panel top clamping
+        // Anchored right panel top clamping & spring dock animation curve
         let topMid = hudComputeAnchoredPanelTopOffset(containerHeight: 900, panelHeight: 500, capsuleHeight: 40, yFraction: 0.5)
         XCTAssertEqual(topMid, 200, accuracy: 1.0)
         let topBot = hudComputeAnchoredPanelTopOffset(containerHeight: 900, panelHeight: 500, capsuleHeight: 40, yFraction: 1.0)
         XCTAssertEqual(topBot, 390, accuracy: 1.0)
+
+        let openStart = hudEvaluatePanelDockAnimation(closing: false, rawProgress: 0.0)
+        XCTAssertEqual(openStart.scaleX, 0.16, accuracy: 0.001)
+        XCTAssertEqual(openStart.scaleY, 0.10, accuracy: 0.001)
+        XCTAssertLessThan(openStart.alpha, 0.3)
+
+        let openPeak = hudEvaluatePanelDockAnimation(closing: false, rawProgress: 0.70)
+        XCTAssertGreaterThan(openPeak.scaleX, 1.0)
+        XCTAssertGreaterThan(openPeak.scaleY, 1.0)
+        XCTAssertEqual(openPeak.alpha, 1.0, accuracy: 0.001)
+
+        let openEnd = hudEvaluatePanelDockAnimation(closing: false, rawProgress: 1.0)
+        XCTAssertEqual(openEnd, HudPanelDockAnimFrame(scaleX: 1.0, scaleY: 1.0, alpha: 1.0))
+
+        let closeStart = hudEvaluatePanelDockAnimation(closing: true, rawProgress: 0.0)
+        XCTAssertEqual(closeStart, HudPanelDockAnimFrame(scaleX: 1.0, scaleY: 1.0, alpha: 1.0))
+        let closeMid = hudEvaluatePanelDockAnimation(closing: true, rawProgress: 0.5)
+        XCTAssertLessThan(closeMid.scaleX, 0.5)
+        XCTAssertLessThan(closeMid.alpha, 0.75)
+        let closeEnd = hudEvaluatePanelDockAnimation(closing: true, rawProgress: 1.0)
+        XCTAssertEqual(closeEnd, HudPanelDockAnimFrame(scaleX: 0.16, scaleY: 0.10, alpha: 0.0))
     }
 
     func testAllSharedSvgIconsParseToValidPaths() {
         for icon in HudIconId.allCases {
             switch icon {
-            case .chevronLeft, .chevronRight, .chevronDown:
-                continue
+            case .chevronLeft, .chevronRight, .chevronDown, .floatingClose, .floatingRestore:
+                // Procedural cross-platform icons (rendered identically on Android Canvas, Windows D2D, macOS CGContext)
+                var rgba = [UInt8](repeating: 0, count: 32 * 32 * 4)
+                let ctx = CGContext(
+                    data: &rgba,
+                    width: 32,
+                    height: 32,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 32 * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+                XCTAssertNotNil(ctx)
+                if let ctx {
+                    HudVectorIcons.draw(
+                        icon,
+                        in: ctx,
+                        rect: CGRect(x: 4, y: 4, width: 24, height: 24),
+                        color: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                        isFlipped: true
+                    )
+                    let litPixels = stride(from: 3, to: rgba.count, by: 4).filter { rgba[$0] > 0 }.count
+                    XCTAssertGreaterThan(litPixels, 20, "Procedural icon \(icon) rendered empty")
+                }
             default:
                 let resolved = HudVectorIcons.resolvedPath(for: icon)
                 XCTAssertNotNil(resolved, "Icon \(icon) failed SVG parse")

@@ -2916,6 +2916,44 @@ public func hudComputeAnchoredPanelTopOffset(
     return min(max(desiredTop, minTop), maxTop)
 }
 
+public struct HudPanelDockAnimFrame: Equatable, Sendable {
+    public var scaleX: Double
+    public var scaleY: Double
+    public var alpha: Double
+
+    public init(scaleX: Double, scaleY: Double, alpha: Double) {
+        self.scaleX = scaleX
+        self.scaleY = scaleY
+        self.alpha = alpha
+    }
+}
+
+/// Evaluates anchored spring-open / cubic-close transform matching Windows `hud_format.hpp` and Android `RemoteSessionActivity`.
+public func hudEvaluatePanelDockAnimation(closing: Bool, rawProgress: Double) -> HudPanelDockAnimFrame {
+    let t = min(max(rawProgress, 0.0), 1.0)
+    if !closing {
+        if t >= 1.0 {
+            return HudPanelDockAnimFrame(scaleX: 1.0, scaleY: 1.0, alpha: 1.0)
+        }
+        let u = t - 1.0
+        let c1 = 0.85
+        let c3 = c1 + 1.0
+        let spring = 1.0 + c3 * u * u * u + c1 * u * u
+        let sx = min(max(0.16 + (1.0 - 0.16) * spring, 0.12), 1.05)
+        let sy = min(max(0.10 + (1.0 - 0.10) * spring, 0.08), 1.05)
+        let alpha = min(max(0.18 + t * 2.6, 0.0), 1.0)
+        return HudPanelDockAnimFrame(scaleX: sx, scaleY: sy, alpha: alpha)
+    }
+    if t >= 1.0 {
+        return HudPanelDockAnimFrame(scaleX: 0.16, scaleY: 0.10, alpha: 0.0)
+    }
+    let ease = 1.0 - pow(1.0 - t, 2.15)
+    let sx = min(max(1.0 - (1.0 - 0.16) * ease, 0.12), 1.0)
+    let sy = min(max(1.0 - (1.0 - 0.10) * ease, 0.08), 1.0)
+    let alpha = min(max(1.0 - pow(t, 1.65), 0.0), 1.0)
+    return HudPanelDockAnimFrame(scaleX: sx, scaleY: sy, alpha: alpha)
+}
+
 // MARK: - CLI & Stdin Bootstrap Parser
 
 public struct ViewerLaunchOptions: Equatable, Sendable {

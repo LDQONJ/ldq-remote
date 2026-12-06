@@ -22,6 +22,8 @@ public enum HudIconId: Int, CaseIterable, Sendable {
     case chevronLeft = 100
     case chevronRight = 101
     case chevronDown = 102
+    case floatingClose = 103
+    case floatingRestore = 104
 }
 
 /// Cached 1024x1024 vector path builder & CoreGraphics renderer matching Windows `drawHeroIcon` and Android icons.
@@ -69,6 +71,12 @@ public enum HudVectorIcons {
         switch icon {
         case .chevronLeft, .chevronRight, .chevronDown:
             drawChevron(icon, in: ctx, cx: cx, cy: cy, size: size, color: color, isFlipped: isFlipped)
+            return
+        case .floatingClose:
+            drawFloatingClose(in: ctx, cx: cx, cy: cy, size: size, color: color)
+            return
+        case .floatingRestore:
+            drawFloatingRestore(in: ctx, cx: cx, cy: cy, size: size, color: color, isFlipped: isFlipped)
             return
         default:
             break
@@ -143,6 +151,77 @@ public enum HudVectorIcons {
         ctx.restoreGState()
     }
 
+    private static func drawFloatingClose(
+        in ctx: CGContext,
+        cx: CGFloat,
+        cy: CGFloat,
+        size: CGFloat,
+        color: CGColor
+    ) {
+        let arm = size * 0.30
+        let stroke = max(1.8, size * 0.095)
+        ctx.saveGState()
+        ctx.setStrokeColor(color)
+        ctx.setLineWidth(stroke)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: cx - arm, y: cy - arm))
+        ctx.addLine(to: CGPoint(x: cx + arm, y: cy + arm))
+        ctx.move(to: CGPoint(x: cx + arm, y: cy - arm))
+        ctx.addLine(to: CGPoint(x: cx - arm, y: cy + arm))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// Matches Windows `hud_overlay.cpp` & Android `FloatingSessionOverlay::createFullscreenDrawable()`.
+    private static func drawFloatingRestore(
+        in ctx: CGContext,
+        cx: CGFloat,
+        cy: CGFloat,
+        size: CGFloat,
+        color: CGColor,
+        isFlipped: Bool
+    ) {
+        let x0 = cx - size * 0.5
+        func yAt(_ frac: CGFloat) -> CGFloat {
+            isFlipped ? (cy - size * 0.5 + size * frac) : (cy + size * 0.5 - size * frac)
+        }
+        func rectAt(_ l: CGFloat, _ t: CGFloat, _ r: CGFloat, _ b: CGFloat) -> CGRect {
+            CGRect(
+                x: x0 + size * l,
+                y: isFlipped ? yAt(t) : yAt(b),
+                width: size * (r - l),
+                height: size * (b - t)
+            )
+        }
+
+        let sw = max(1.6, size * 0.09)
+        ctx.saveGState()
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
+        ctx.setLineWidth(sw)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        let outer = rectAt(0.14, 0.20, 0.86, 0.74)
+        let outerPath = CGPath(roundedRect: outer, cornerWidth: size * 0.08, cornerHeight: size * 0.08, transform: nil)
+        ctx.addPath(outerPath)
+        ctx.strokePath()
+
+        let pip = rectAt(0.50, 0.46, 0.90, 0.84)
+        let pipPath = CGPath(roundedRect: pip, cornerWidth: size * 0.07, cornerHeight: size * 0.07, transform: nil)
+        ctx.addPath(pipPath)
+        ctx.fillPath()
+
+        ctx.move(to: CGPoint(x: x0 + size * 0.27, y: yAt(0.33)))
+        ctx.addLine(to: CGPoint(x: x0 + size * 0.45, y: yAt(0.50)))
+        ctx.move(to: CGPoint(x: x0 + size * 0.27, y: yAt(0.33)))
+        ctx.addLine(to: CGPoint(x: x0 + size * 0.40, y: yAt(0.33)))
+        ctx.move(to: CGPoint(x: x0 + size * 0.27, y: yAt(0.33)))
+        ctx.addLine(to: CGPoint(x: x0 + size * 0.27, y: yAt(0.46)))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
     private static func iconSpec(for icon: HudIconId) -> (paths: [String], opticalScale: CGFloat) {
         switch icon {
         case .controlPanel:
@@ -175,7 +254,7 @@ public enum HudVectorIcons {
             return (svgPip, 1.00)
         case .rotateScreen:
             return (svgRotateScreen, 0.96)
-        case .chevronLeft, .chevronRight, .chevronDown:
+        case .chevronLeft, .chevronRight, .chevronDown, .floatingClose, .floatingRestore:
             return ([], 1.0)
         }
     }

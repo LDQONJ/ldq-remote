@@ -333,50 +333,67 @@ private final class FloatingOverlayView: NSView {
     }
 
     private func drawControlsOverlay(alpha: CGFloat, in ctx: CGContext) {
-        // Top-left Close / Disconnect button (red highlight on hover).
+        let iconColor = NSColor(calibratedRed: 250.0 / 255.0, green: 250.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.96 * alpha).cgColor
+
+        // Top-left Close / Disconnect button (aligned with Windows & Android FloatingSessionOverlay).
         let closeRect = closeButtonRect()
         let closeHot = hoverTarget == .close || pressedTarget == .close
         let closeBg = closeHot
-            ? NSColor(calibratedRed: 0.88, green: 0.24, blue: 0.24, alpha: (pressedTarget == .close ? 0.98 : 0.90) * alpha)
-            : NSColor.black.withAlphaComponent(0.50 * alpha)
+            ? NSColor(calibratedRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: (pressedTarget == .close ? 0.94 : 0.78) * alpha)
+            : NSColor(calibratedRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.50 * alpha)
         drawCircleButtonBase(
             rect: closeRect,
             fill: closeBg,
-            strokeAlpha: (closeHot ? 0.36 : 0.20) * alpha,
+            strokeAlpha: (closeHot ? 0.52 : 0.24) * alpha,
             in: ctx
         )
-        drawCloseIcon(in: closeRect, alpha: alpha, ctx: ctx)
-
-        // Top-right Audio toggle button.
-        let muteRect = muteButtonRect()
-        let muteHot = hoverTarget == .mute || pressedTarget == .mute
-        drawCircleButtonBase(
-            rect: muteRect,
-            fill: NSColor.black.withAlphaComponent((pressedTarget == .mute ? 0.82 : (muteHot ? 0.68 : 0.50)) * alpha),
-            strokeAlpha: (muteHot ? 0.40 : 0.20) * alpha,
-            in: ctx
-        )
-        let muteIconColor = audioEnabled
-            ? NSColor.white.withAlphaComponent(0.95 * alpha).cgColor
-            : NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.62, alpha: 0.95 * alpha).cgColor
         HudVectorIcons.draw(
-            audioEnabled ? .audioOn : .audioOff,
+            .floatingClose,
             in: ctx,
-            rect: muteRect.insetBy(dx: muteRect.width * 0.22, dy: muteRect.height * 0.22),
-            color: muteIconColor,
+            rect: closeRect.insetBy(dx: closeRect.width * 0.14, dy: closeRect.height * 0.14),
+            color: iconColor,
             isFlipped: true
         )
 
-        // Top-right Restore to Fullscreen button.
-        let restoreRect = restoreButtonRect()
-        let restoreHot = hoverTarget == .restore || pressedTarget == .restore
+        // Top-right Audio toggle button (same SVG glyph as Windows/Android).
+        let muteRect = muteButtonRect()
+        let muteHot = hoverTarget == .mute || pressedTarget == .mute
+        let muteFill = muteHot
+            ? NSColor(calibratedRed: 36.0 / 255.0, green: 36.0 / 255.0, blue: 42.0 / 255.0, alpha: (pressedTarget == .mute ? 0.92 : 0.84) * alpha)
+            : NSColor(calibratedRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.50 * alpha)
         drawCircleButtonBase(
-            rect: restoreRect,
-            fill: NSColor.black.withAlphaComponent((pressedTarget == .restore ? 0.82 : (restoreHot ? 0.68 : 0.50)) * alpha),
-            strokeAlpha: (restoreHot ? 0.40 : 0.20) * alpha,
+            rect: muteRect,
+            fill: muteFill,
+            strokeAlpha: (muteHot ? 0.52 : 0.24) * alpha,
             in: ctx
         )
-        drawRestoreExpandIcon(in: restoreRect, alpha: alpha, ctx: ctx)
+        HudVectorIcons.draw(
+            audioEnabled ? .audioOn : .audioOff,
+            in: ctx,
+            rect: muteRect.insetBy(dx: muteRect.width * 0.23, dy: muteRect.height * 0.23),
+            color: iconColor,
+            isFlipped: true
+        )
+
+        // Top-right Restore to Fullscreen button (Monitor + PiP mini-window icon matching Windows/Android).
+        let restoreRect = restoreButtonRect()
+        let restoreHot = hoverTarget == .restore || pressedTarget == .restore
+        let restoreFill = restoreHot
+            ? NSColor(calibratedRed: 36.0 / 255.0, green: 36.0 / 255.0, blue: 42.0 / 255.0, alpha: (pressedTarget == .restore ? 0.92 : 0.84) * alpha)
+            : NSColor(calibratedRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.50 * alpha)
+        drawCircleButtonBase(
+            rect: restoreRect,
+            fill: restoreFill,
+            strokeAlpha: (restoreHot ? 0.52 : 0.24) * alpha,
+            in: ctx
+        )
+        HudVectorIcons.draw(
+            .floatingRestore,
+            in: ctx,
+            rect: restoreRect.insetBy(dx: restoreRect.width * 0.19, dy: restoreRect.height * 0.19),
+            color: iconColor,
+            isFlipped: true
+        )
 
         // Bottom-left bold white host label with crisp drop shadow.
         let pad = buttonMetrics().pad
@@ -416,59 +433,6 @@ private final class FloatingOverlayView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawCloseIcon(in rect: NSRect, alpha: CGFloat, ctx: CGContext) {
-        let inset = rect.width * 0.31
-        let minX = rect.minX + inset
-        let maxX = rect.maxX - inset
-        let minY = rect.minY + inset
-        let maxY = rect.maxY - inset
-
-        ctx.saveGState()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96 * alpha).cgColor)
-        ctx.setLineWidth(1.65)
-        ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: minX, y: minY))
-        ctx.addLine(to: CGPoint(x: maxX, y: maxY))
-        ctx.move(to: CGPoint(x: maxX, y: minY))
-        ctx.addLine(to: CGPoint(x: minX, y: maxY))
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
-    private func drawRestoreExpandIcon(in rect: NSRect, alpha: CGFloat, ctx: CGContext) {
-        let inset = rect.width * 0.27
-        let left = rect.minX + inset
-        let right = rect.maxX - inset
-        let top = rect.minY + inset
-        let bottom = rect.maxY - inset
-        let midX = rect.midX
-        let midY = rect.midY
-        let arm: CGFloat = (right - left) * 0.38
-
-        ctx.saveGState()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96 * alpha).cgColor)
-        ctx.setLineWidth(1.6)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        // Top-right outward arrow
-        ctx.move(to: CGPoint(x: midX + 1.0, y: midY - 1.0))
-        ctx.addLine(to: CGPoint(x: right, y: top))
-        ctx.move(to: CGPoint(x: right - arm, y: top))
-        ctx.addLine(to: CGPoint(x: right, y: top))
-        ctx.addLine(to: CGPoint(x: right, y: top + arm))
-
-        // Bottom-left outward arrow
-        ctx.move(to: CGPoint(x: midX - 1.0, y: midY + 1.0))
-        ctx.addLine(to: CGPoint(x: left, y: bottom))
-        ctx.move(to: CGPoint(x: left + arm, y: bottom))
-        ctx.addLine(to: CGPoint(x: left, y: bottom))
-        ctx.addLine(to: CGPoint(x: left, y: bottom - arm))
-
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
     private func drawPeekPill(edge: FloatingDockEdge, docked: Bool, in ctx: CGContext) {
         let alpha: CGFloat = docked ? 1.0 : 0.78
         let pillW: CGFloat = 20.0
@@ -502,23 +466,14 @@ private final class FloatingOverlayView: NSView {
         NSColor.white.withAlphaComponent(0.28 * alpha).setStroke()
         strokePath.stroke()
 
-        // Inward chevron (> when docked left, < when docked right)
-        let cx = pillRect.midX
-        let cy = pillRect.midY
-        let halfSpanY: CGFloat = 5.5
-        let tipDx: CGFloat = edge == .left ? 2.8 : -2.8
-        let baseDx: CGFloat = -tipDx
-
-        ctx.saveGState()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95 * alpha).cgColor)
-        ctx.setLineWidth(1.9)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.move(to: CGPoint(x: cx + baseDx, y: cy - halfSpanY))
-        ctx.addLine(to: CGPoint(x: cx + tipDx, y: cy))
-        ctx.addLine(to: CGPoint(x: cx + baseDx, y: cy + halfSpanY))
-        ctx.strokePath()
-        ctx.restoreGState()
+        // Inward chevron (> when docked left, < when docked right), shared with Windows/Android.
+        HudVectorIcons.draw(
+            edge == .left ? .chevronRight : .chevronLeft,
+            in: ctx,
+            rect: CGRect(x: pillRect.midX - 5.5, y: pillRect.midY - 5.5, width: 11.0, height: 11.0),
+            color: NSColor.white.withAlphaComponent(0.95 * alpha).cgColor,
+            isFlipped: true
+        )
     }
 }
 

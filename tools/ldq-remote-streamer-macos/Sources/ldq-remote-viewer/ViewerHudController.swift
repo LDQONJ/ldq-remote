@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import LdqStreamerCore
+import QuartzCore
 
 /// Control panel navigation pages aligned 1:1 with Windows (`hud_overlay.cpp`) and Android (`ControlPanelPage`).
 enum HudTab: Int, CaseIterable {
@@ -159,6 +160,15 @@ private final class TransparentNetHudCanvasView: NSView {
 /// Control panel root container explicitly absorbing unhandled pointer/scroll events so clicks on non-control areas
 /// inside the drawer never bubble into the outside dismiss backdrop.
 private final class PanelRootView: NSView {
+    var ignoreHitTest: Bool = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if ignoreHitTest {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
     override func mouseDown(with event: NSEvent) { _ = event }
     override func mouseUp(with event: NSEvent) { _ = event }
     override func rightMouseDown(with event: NSEvent) { _ = event }
@@ -360,6 +370,11 @@ final class ViewerHudController: NSObject {
     private var drawerScrollTopToHeaderCons: NSLayoutConstraint?
     private var drawerScrollTopToBannerCons: NSLayoutConstraint?
     private var escKeyMonitor: Any?
+    private var panelAnimTimer: DispatchSourceTimer?
+    private var panelAnimActive: Bool = false
+    private var panelAnimClosing: Bool = false
+    private var panelAnimStartTime: CFTimeInterval = 0
+    private var panelAnimDuration: TimeInterval = 0.235
 
     // Live references refreshed in-place at 1Hz without rebuilding whole panel
     private weak var homeHeaderSubtitleLabel: NSTextField?
@@ -406,6 +421,8 @@ final class ViewerHudController: NSObject {
     }
 
     deinit {
+        panelAnimTimer?.cancel()
+        panelAnimTimer = nil
         elapsedTimer?.invalidate()
         adaptingTimeoutWork?.cancel()
         if let escKeyMonitor {
@@ -740,12 +757,15 @@ final class ViewerHudController: NSObject {
         setPanelOpen(!isPanelOpen)
     }
 
-    func setPanelOpen(_ open: Bool) {
-        isPanelOpen = open
-        panelDismissBackdrop.isHidden = !open
-        drawerView.isHidden = !open
-        controlCapsule.isHidden = open
+    func setPanelOpen(_ open: Bool, animated: Bool = true) {
+        let canAnimate = animated
+            && (overlayView.window?.isVisible ?? false)
+            && overlayView.bounds.width > 280
+            && overlayView.bounds.height > 220
+
         if open {
+            stopPanelDockAnimation(resetTransform: false)
+            isPanelOpen = true
             activeTab = .home
             expandResPicker = false
             expandScalePicker = false
@@ -753,15 +773,130 @@ final class ViewerHudController: NSObject {
             syncNetworkDraftFromConfig(force: false)
             rebuildDrawerChrome()
             rebuildCurrentTabBody(preserveScroll: false)
+            updateDrawerGeometry()
+            overlayView.layoutSubtreeIfNeeded()
+
+            drawerView.ignoreHitTest = false
+            panelDismissBackdrop.isHidden = false
+            drawerView.isHidden = false
+            controlCapsule.isHidden = true
             installEscMonitor()
-        } else {
-            closePortForwardRuleModal()
-            if alertModalBackdropView == nil {
-                removeEscMonitor()
+            refreshModalUI()
+            delegate?.hudDidTogglePanel(open: true)
+
+            if canAnimate {
+                startPanelDockAnimation(closing: false)
+            } else {
+                stopPanelDockAnimation(resetTransform: true)
             }
+            return
+        }
+
+        let wasDrawerVisible = !drawerView.isHidden && (isPanelOpen || panelAnimActive)
+        stopPanelDockAnimation(resetTransform: false)
+        isPanelOpen = false
+        panelDismissBackdrop.isHidden = true
+        closePortForwardRuleModal()
+        if alertModalBackdropView == nil {
+            removeEscMonitor()
         }
         refreshModalUI()
-        delegate?.hudDidTogglePanel(open: open)
+        delegate?.hudDidTogglePanel(open: false)
+
+        if canAnimate && wasDrawerVisible {
+            controlCapsule.isHidden = false
+            drawerView.ignoreHitTest = true
+            drawerView.isHidden = false
+            startPanelDockAnimation(closing: true)
+        } else {
+            stopPanelDockAnimation(resetTransform: true)
+            drawerView.ignoreHitTest = false
+            drawerView.isHidden = true
+            controlCapsule.isHidden = false
+        }
+    }
+
+    private func startPanelDockAnimation(closing: Bool) {
+        stopPanelDockAnimation(resetTransform: false)
+        panelAnimActive = true
+        panelAnimClosing = closing
+        panelAnimStartTime = CACurrentMediaTime()
+        panelAnimDuration = closing ? 0.185 : 0.235
+        applyPanelDockAnimationProgress(0.0)
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.stepPanelDockAnimation()
+        }
+        panelAnimTimer = timer
+        timer.resume()
+    }
+
+    private func stopPanelDockAnimation(resetTransform: Bool) {
+        panelAnimTimer?.cancel()
+        panelAnimTimer = nil
+        panelAnimActive = false
+        panelAnimClosing = false
+        if resetTransform {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawerView.layer?.transform = CATransform3DIdentity
+            drawerView.alphaValue = 1.0
+            CATransaction.commit()
+        }
+    }
+
+    private func stepPanelDockAnimation() {
+        guard panelAnimActive else {
+            stopPanelDockAnimation(resetTransform: false)
+            return
+        }
+        let elapsed = max(0.0, CACurrentMediaTime() - panelAnimStartTime)
+        let progress = panelAnimDuration > 0 ? min(1.0, elapsed / panelAnimDuration) : 1.0
+        applyPanelDockAnimationProgress(progress)
+        if progress >= 1.0 {
+            let wasClosing = panelAnimClosing
+            stopPanelDockAnimation(resetTransform: true)
+            drawerView.ignoreHitTest = false
+            if wasClosing {
+                drawerView.isHidden = true
+            }
+        }
+    }
+
+    private func applyPanelDockAnimationProgress(_ progress: Double) {
+        guard let layer = drawerView.layer else { return }
+        let frame = hudEvaluatePanelDockAnimation(closing: panelAnimClosing, rawProgress: progress)
+        let bounds = drawerView.bounds
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 1, h > 1 else { return }
+
+        let drawerTop = drawerTopConstraint?.constant ?? 10
+        let ch = max(h + 20, overlayView.bounds.height)
+        let capH = capsuleHeightConstraint?.constant ?? 40
+        let capMarginV: CGFloat = 8
+        let capSpan = max(1, ch - capH - capMarginV * 2)
+        let capTop = capMarginV + capSpan * min(max(capsuleYFraction, 0), 1)
+        let capCenterYFromTop = capTop + capH * 0.5
+        let anchorFromTopY = min(max(capCenterYFromTop - drawerTop, 16), max(16, h - 16))
+
+        let anchorX = max(16, w - 18)
+        let anchorY = h - anchorFromTopY
+        let ap = layer.anchorPoint
+        let dx = anchorX - ap.x * w
+        let dy = anchorY - ap.y * h
+
+        var xf = CATransform3DMakeTranslation(dx, dy, 0)
+        xf = CATransform3DScale(xf, CGFloat(frame.scaleX), CGFloat(frame.scaleY), 1)
+        xf = CATransform3DTranslate(xf, -dx, -dy, 0)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = xf
+        drawerView.alphaValue = CGFloat(frame.alpha)
+        CATransaction.commit()
     }
 
     func layoutOverlaySubviews() {
