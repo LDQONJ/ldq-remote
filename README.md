@@ -8,7 +8,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/LDQONJ/ldq-remote?include_prereleases&style=flat-square)](https://github.com/LDQONJ/ldq-remote/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#-下载与部署)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20MacOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#-下载与部署)
 
 </div>
 
@@ -143,21 +143,37 @@ flowchart LR
 
 ```text
 .
-├── app/                          # Android 客户端源码
+├── app/                              # Android 客户端源码
+├── docs/                             # 项目 Logo 与文档展示图片资源
+│   └── images/                       # README 横幅等静态图片资源
+├── gradle/                           # Android Gradle 依赖目录与 Wrapper
+│   └── wrapper/                      # Gradle Wrapper 启动脚本与配置
 ├── tools/
-│   ├── build.ps1                 # 全平台统一构建脚本
-│   ├── ci/                       # 发布清单生成脚本与测试
-│   ├── deploy/                   # Linux 中转服务一键部署脚本
-│   ├── installer/                # Windows Inno Setup 6 安装包脚本
-│   ├── ldq-remote/               # Windows Wails 桌面控制台与前后端资源
-│   ├── ldq-remote-service/       # Go 核心隧道、打洞、中继、配对、副屏与 Android JNI
-│   ├── ldq-remote-streamer/      # Windows C++ 串流捕获、编码、音频与输入注入服务端
-│   ├── ldq-remote-viewer/        # Windows C++ 远控窗口
-│   └── p2p-probe/                # 独立 P2P / NAT 类型探测工具
-├── .github/workflows/release.yml # 多端自动化构建、签名与清单发布流水线
-├── versions.json                 # 各端独立版本号清单
-├── THIRD_PARTY_NOTICES.md        # 第三方开源库与驱动许可声明
-└── LICENSE                       # GNU GPLv3 开源协议
+│   ├── build.ps1                     # 全平台统一构建脚本
+│   ├── ci/                           # 发布清单生成、macOS 打包签名脚本与测试
+│   ├── deploy/                       # Linux 中转服务一键部署脚本
+│   ├── installer/                    # Windows Inno Setup 6 安装包脚本
+│   ├── ldq-remote/                   # Windows / macOS Wails 桌面控制台与前后端资源
+│   ├── ldq-remote-service/           # Go 核心隧道、打洞、中继、配对、副屏与 Android JNI
+│   ├── ldq-remote-streamer/          # Windows C++ 串流捕获、编码、音频与输入注入服务端
+│   ├── ldq-remote-streamer-macos/    # macOS Swift/ObjC 原生串流支持
+│   │   ├── Sources/
+│   │   │   ├── CLdqMacVDD/           # macOS 虚拟显示器 Objective-C 桥接层
+│   │   │   ├── LdqStreamerCore/      # macOS 串流协议、键位映射与核心逻辑库
+│   │   │   ├── ldq-remote-streamer/  # macOS 原生被控串流服务端
+│   │   │   └── ldq-remote-viewer/    # macOS 原生直连远控窗口
+│   │   ├── Support/                  # macOS Bundle Info.plist 与应用图标资源
+│   │   └── Tests/                    # LdqStreamerCoreTests 单元测试
+│   ├── ldq-remote-viewer/            # Windows C++ 远控窗口
+│   └── p2p-probe/                    # 独立 P2P / NAT 类型探测工具
+├── .github/
+│   └── workflows/
+│       ├── macos-ci.yml              # macOS CI 测试、构建与预览包打包流水线
+│       └── release.yml               # 多端自动化构建、签名与清单发布流水线
+├── VERSION                           # 默认基准版本号文件
+├── versions.json                     # 各端独立版本号清单
+├── THIRD_PARTY_NOTICES.md            # 第三方开源库与驱动许可声明
+└── LICENSE                           # GNU GPLv3 开源协议
 ```
 
 ---
