@@ -1013,6 +1013,111 @@ func TestSortRouteQualityMetricsFixedPriorityAndRelayFillOrder(t *testing.T) {
 	}
 }
 
+func TestStatusDeduplicatesP2PRoutesByIPAcrossReachableAndUnreachable(t *testing.T) {
+	sess := &ClientSession{
+		activeRoute:    RouteP2PV4,
+		activeAddr:     "203.0.113.143:51003",
+		activeRouteKey: routeKey(RouteP2PV4, "203.0.113.143:51003"),
+		startedAt:      time.Now(),
+		probeRoutes: map[string]*routeMonitorState{
+			// Active IP with active, reachable non-active, and unreachable ports -> only active port remains.
+			routeKey(RouteP2PV4, "203.0.113.143:51001"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "203.0.113.143:51001"},
+				rttMs:     0,
+				lossPct:   100,
+				reachable: false,
+			},
+			routeKey(RouteP2PV4, "203.0.113.143:51002"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "203.0.113.143:51002"},
+				rttMs:     40,
+				score:     40,
+				reachable: true,
+			},
+			routeKey(RouteP2PV4, "203.0.113.143:51003"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "203.0.113.143:51003"},
+				rttMs:     60,
+				score:     60,
+				reachable: true,
+			},
+			// Reachable IP with one reachable port and multiple unreachable ports -> only reachable port remains.
+			routeKey(RouteP2PV4, "198.51.100.77:61001"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "198.51.100.77:61001"},
+				rttMs:     0,
+				lossPct:   100,
+				reachable: false,
+			},
+			routeKey(RouteP2PV4, "198.51.100.77:61002"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "198.51.100.77:61002"},
+				rttMs:     35,
+				score:     35,
+				reachable: true,
+			},
+			// All-unreachable IP across multiple ports -> collapses to at most one entry.
+			routeKey(RouteP2PV4, "198.51.100.40:41001"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "198.51.100.40:41001"},
+				lossPct:   100,
+				reachable: false,
+			},
+			routeKey(RouteP2PV4, "198.51.100.40:41002"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "198.51.100.40:41002"},
+				lossPct:   100,
+				reachable: false,
+			},
+			routeKey(RouteP2PV4, "198.51.100.40:41003"): {
+				cand:      CandidateEndpoint{Kind: RouteP2PV4, Addr: "198.51.100.40:41003"},
+				lossPct:   100,
+				reachable: false,
+			},
+			// Relay entries on same IP different ports stay distinct.
+			routeKey(RouteRelayV4, "203.0.113.10:34880"): {
+				cand:      CandidateEndpoint{Kind: RouteRelayV4, Addr: "203.0.113.10:34880"},
+				rttMs:     25,
+				score:     53,
+				reachable: true,
+			},
+			routeKey(RouteRelayV4, "203.0.113.10:34881"): {
+				cand:      CandidateEndpoint{Kind: RouteRelayV4, Addr: "203.0.113.10:34881"},
+				rttMs:     30,
+				score:     58,
+				reachable: true,
+			},
+		},
+	}
+
+	st := sess.Status()
+	if len(st.CandidateStats) != 5 {
+		t.Fatalf("expected 5 deduplicated candidates (3 unique P2P IPs + 2 relays), got %d: %+v", len(st.CandidateStats), st.CandidateStats)
+	}
+	seenAddrs := make(map[string]RouteQualityMetric, len(st.CandidateStats))
+	for _, c := range st.CandidateStats {
+		seenAddrs[c.Kind+"|"+c.Addr] = c
+	}
+	if _, ok := seenAddrs["p2p-v4|203.0.113.143:51003"]; !ok {
+		t.Fatalf("expected active 203.0.113.143:51003 to win, got %+v", st.CandidateStats)
+	}
+	if c, ok := seenAddrs["p2p-v4|198.51.100.77:61002"]; !ok || !c.Reachable {
+		t.Fatalf("expected reachable 198.51.100.77:61002 to win, got %+v", st.CandidateStats)
+	}
+	unreachCount := 0
+	for _, c := range st.CandidateStats {
+		if c.Kind == RouteP2PV4 && strings.HasPrefix(c.Addr, "198.51.100.40:") {
+			unreachCount++
+			if c.Reachable {
+				t.Fatalf("expected 198.51.100.40 entry to remain unreachable, got %+v", c)
+			}
+		}
+	}
+	if unreachCount != 1 {
+		t.Fatalf("expected exactly 1 deduplicated entry for unreachable 198.51.100.40, got %d (%+v)", unreachCount, st.CandidateStats)
+	}
+	if _, ok := seenAddrs["relay-v4|203.0.113.10:34880"]; !ok {
+		t.Fatalf("expected relay port 34880 preserved, got %+v", st.CandidateStats)
+	}
+	if _, ok := seenAddrs["relay-v4|203.0.113.10:34881"]; !ok {
+		t.Fatalf("expected relay port 34881 preserved, got %+v", st.CandidateStats)
+	}
+}
+
 func TestMultiRelayDistinctPerServerTokensAndNoRoomFallback(t *testing.T) {
 	// Verify ResolveEffectiveRelayEntries keeps empty token as unauthenticated
 	// when RelayServers is explicitly provided, never falling back to room Token.

@@ -465,6 +465,23 @@ void testHudFormatAndGeometry() {
   assert(sortedRoutes[3].kind == "relay-v6");
   assert(sortedRoutes[4].kind == "relay-v4");
 
+  std::vector<RouteItem> dupP2pRoutes = {
+      {"p2p-v4", "P2P v4", "198.51.100.40:41001", false, 0.0, 100.0, false, false, ""},
+      {"p2p-v4", "P2P v4", "198.51.100.40:41002", false, 0.0, 100.0, false, false, ""},
+      {"p2p-v4", "P2P v4", "203.0.113.143:51001", false, 0.0, 100.0, false, false, ""},
+      {"p2p-v4", "P2P v4", "203.0.113.143:51002", true, 35.0, 0.0, false, false, ""},
+      {"p2p-v4", "P2P v4", "203.0.113.143:51003", true, 60.0, 0.2, true, false, ""},
+      {"relay-v4", "Relay v4", "203.0.113.10:34880", true, 25.0, 0.0, false, false, "节点A"},
+      {"relay-v4", "Relay v4", "203.0.113.10:34881", true, 30.0, 0.0, false, false, "节点B"},
+  };
+  auto dedupSorted = hud_fmt::sortRoutesForDisplay(dupP2pRoutes);
+  assert(dedupSorted.size() == 4);
+  assert(dedupSorted[0].addr == "198.51.100.40:41001");
+  assert(dedupSorted[1].addr == "203.0.113.143:51003");
+  assert(dedupSorted[1].current);
+  assert(dedupSorted[2].kind == "relay-v4");
+  assert(dedupSorted[3].kind == "relay-v4");
+
   assert(hud_fmt::classifyStatusNoticeTone("", false, false) == hud_fmt::HudNoticeTone::Info);
   assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", false, false) == hud_fmt::HudNoticeTone::Info);
   assert(hud_fmt::classifyStatusNoticeTone("当前节点仅提供P2P打洞直连远控，暂不提供中继服务", false, false) ==

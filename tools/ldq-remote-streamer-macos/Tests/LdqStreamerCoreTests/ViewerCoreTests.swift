@@ -794,6 +794,24 @@ final class ViewerCoreTests: XCTestCase {
 
         let sorted = hudSortRoutesForDisplay(tm.routes)
         XCTAssertEqual(sorted.map(\.kind), ["lan-v4", "p2p-v4", "relay-v4"])
+
+        // Same-IP P2P duplicates collapse to at most 1 entry each (preferring current > reachable), keeping relays distinct
+        let dupRoutes: [ViewerRouteItem] = [
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P v4", nodeName: nil, addr: "198.51.100.40:41001", reachable: false, relayDisabled: false, rttMs: 0, lossPct: 100, current: false),
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P v4", nodeName: nil, addr: "198.51.100.40:41002", reachable: false, relayDisabled: false, rttMs: 0, lossPct: 100, current: false),
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P v4", nodeName: nil, addr: "203.0.113.143:51001", reachable: false, relayDisabled: false, rttMs: 0, lossPct: 100, current: false),
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P v4", nodeName: nil, addr: "203.0.113.143:51002", reachable: true, relayDisabled: false, rttMs: 35, lossPct: 0, current: false),
+            ViewerRouteItem(kind: "p2p-v4", label: "P2P v4", nodeName: nil, addr: "203.0.113.143:51003", reachable: true, relayDisabled: false, rttMs: 60, lossPct: 0.2, current: true),
+            ViewerRouteItem(kind: "relay-v4", label: "Relay v4", nodeName: "节点A", addr: "203.0.113.10:34880", reachable: true, relayDisabled: false, rttMs: 25, lossPct: 0, current: false),
+            ViewerRouteItem(kind: "relay-v4", label: "Relay v4", nodeName: "节点B", addr: "203.0.113.10:34881", reachable: true, relayDisabled: false, rttMs: 30, lossPct: 0, current: false),
+        ]
+        let dedupSorted = hudSortRoutesForDisplay(dupRoutes)
+        XCTAssertEqual(dedupSorted.map(\.addr), [
+            "198.51.100.40:41001",
+            "203.0.113.143:51003",
+            "203.0.113.10:34880",
+            "203.0.113.10:34881",
+        ])
         XCTAssertEqual(hudFormatRouteAddrForDisplay("[2409:8a::1]:34890"), "2409:8a::1")
         XCTAssertEqual(hudFormatRouteNodeDisplay(tm.routes[0]), "上海节点")
         XCTAssertEqual(hudFormatBitrateSpaced(100), "100 B/s")

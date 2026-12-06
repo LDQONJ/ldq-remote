@@ -2325,8 +2325,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       int cardStart = cy;
       int inPadX = scalePx(10, dpi);
       int inY = cy + scalePx(8, dpi);
+      std::vector<RouteItem> displayRoutes = hud_fmt::sortRoutesForDisplay(telemetry_.routes);
       int reachCount = 0;
-      for (const auto& rt : telemetry_.routes) {
+      for (const auto& rt : displayRoutes) {
         if (rt.reachable) ++reachCount;
       }
       panelTexts_.push_back({{pad + inPadX, inY, panelW_ - pad - scalePx(80, dpi), inY + scalePx(18, dpi)}, L"线路质量监测", 3, 2, false});
@@ -2335,7 +2336,6 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelTexts_.push_back({{panelW_ - pad - scalePx(90, dpi), inY, panelW_ - pad - inPadX, inY + scalePx(18, dpi)}, reachBuf, 3, 1, true});
       inY += scalePx(24, dpi);
 
-      std::vector<RouteItem> displayRoutes = hud_fmt::sortRoutesForDisplay(telemetry_.routes);
       int rx = pad + inPadX;
       int rowW = contentW - inPadX * 2;
       int rH = scalePx(28, dpi);

@@ -2450,8 +2450,55 @@ private func hudRouteDisplaySortRank(_ kind: String) -> Int {
     return 3
 }
 
+private func hudRouteOutranksForDisplay(_ cand: ViewerRouteItem, _ best: ViewerRouteItem) -> Bool {
+    if cand.current != best.current {
+        return cand.current
+    }
+    if cand.reachable != best.reachable {
+        return cand.reachable
+    }
+    if cand.reachable {
+        let candHasRtt = cand.rttMs > 0
+        let bestHasRtt = best.rttMs > 0
+        if candHasRtt != bestHasRtt {
+            return candHasRtt
+        }
+        if candHasRtt && cand.rttMs != best.rttMs {
+            return cand.rttMs < best.rttMs
+        }
+        if cand.lossPct != best.lossPct {
+            return cand.lossPct < best.lossPct
+        }
+    }
+    return false
+}
+
 public func hudSortRoutesForDisplay(_ routes: [ViewerRouteItem]) -> [ViewerRouteItem] {
-    routes.enumerated().sorted { a, b in
+    var deduped: [ViewerRouteItem] = []
+    deduped.reserveCapacity(routes.count)
+    var indexByKey: [String: Int] = [:]
+    for rt in routes {
+        let lowerKind = rt.kind.lowercased()
+        if lowerKind.hasPrefix("relay") {
+            deduped.append(rt)
+            continue
+        }
+        let hostDisp = hudFormatRouteNodeDisplay(rt).lowercased()
+        if hostDisp.isEmpty {
+            deduped.append(rt)
+            continue
+        }
+        let key = "\(lowerKind)|\(hostDisp)"
+        if let idx = indexByKey[key] {
+            if hudRouteOutranksForDisplay(rt, deduped[idx]) {
+                deduped[idx] = rt
+            }
+            continue
+        }
+        indexByKey[key] = deduped.count
+        deduped.append(rt)
+    }
+    return deduped.enumerated().sorted { a, b in
         let ra = hudRouteDisplaySortRank(a.element.kind)
         let rb = hudRouteDisplaySortRank(b.element.kind)
         if ra != rb { return ra < rb }

@@ -2243,7 +2243,8 @@ final class ViewerHudController: NSObject {
 
         if !telemetry.routes.isEmpty {
             addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 10, spacing: 6) { stack in
-                let reachCount = telemetry.routes.filter(\.reachable).count
+                let sortedAll = hudSortRoutesForDisplay(telemetry.routes)
+                let reachCount = sortedAll.filter(\.reachable).count
                 let hdrRow = HudUiFactory.makeSplitRow(
                     left: HudUiFactory.makeLabel("线路质量监测", size: 11.5, weight: .medium, color: palette.textMuted),
                     right: HudUiFactory.makeLabel("\(reachCount) 条可达", size: 11.5, weight: .medium, color: palette.textSecondary)
@@ -2251,7 +2252,7 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(hdrRow)
                 hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                let sorted = hudSortRoutesForDisplay(telemetry.routes).prefix(8)
+                let sorted = sortedAll.prefix(8)
                 for rt in sorted {
                     let rowView = makeRouteMonitorRow(rt)
                     liveRouteRowViews[hudRouteStructuralKey(rt)] = rowView

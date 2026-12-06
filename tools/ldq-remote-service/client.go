@@ -3811,8 +3811,10 @@ func (s *ClientSession) Status() TunnelStatus {
 		}
 	}
 	relayEntriesCopy := append([]RelayServerEntry(nil), s.relayEntries...)
+	activeRouteKey := s.activeRouteKey
 	s.mu.Unlock()
 
+	candStats = dedupeCandidateStatsForDisplay(candStats, activeRouteKey)
 	sortRouteQualityMetrics(candStats, relayOrderCopy)
 
 	var lossPct float64

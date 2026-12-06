@@ -2713,8 +2713,62 @@ function routeDisplaySortRank(kind) {
   return 3;
 }
 
-function sortRouteCandidatesForDisplay(cands) {
-  return [...(cands || [])].sort(
+function routeCandidateOutranksForDisplay(cand, best, activeRoute, activeAddr) {
+  const isCur = (c) =>
+    Boolean(activeRoute) &&
+    c?.kind === activeRoute &&
+    (!c?.addr || !activeAddr || c?.addr === activeAddr);
+  const candCur = isCur(cand);
+  const bestCur = isCur(best);
+  if (candCur !== bestCur) return candCur;
+
+  const candReach = Boolean(cand?.reachable);
+  const bestReach = Boolean(best?.reachable);
+  if (candReach !== bestReach) return candReach;
+
+  if (candReach) {
+    const candRtt = Number(cand?.rttMs || 0);
+    const bestRtt = Number(best?.rttMs || 0);
+    const candHasRtt = candRtt > 0;
+    const bestHasRtt = bestRtt > 0;
+    if (candHasRtt !== bestHasRtt) return candHasRtt;
+    if (candHasRtt && candRtt !== bestRtt) return candRtt < bestRtt;
+    const candLoss = Number(cand?.lossPct || 0);
+    const bestLoss = Number(best?.lossPct || 0);
+    if (candLoss !== bestLoss) return candLoss < bestLoss;
+  }
+  return false;
+}
+
+function sortRouteCandidatesForDisplay(cands, activeRoute = "", activeAddr = "") {
+  const deduped = [];
+  const indexByKey = new Map();
+  for (const cand of cands || []) {
+    const kindLower = String(cand?.kind || "").trim().toLowerCase();
+    if (kindLower.startsWith("relay")) {
+      deduped.push(cand);
+      continue;
+    }
+    const nodeDisp = (
+      (cand?.nodeName && String(cand.nodeName).trim()) ||
+      formatRouteAddrForDisplay(cand?.addr)
+    ).toLowerCase();
+    if (!nodeDisp) {
+      deduped.push(cand);
+      continue;
+    }
+    const key = `${kindLower}|${nodeDisp}`;
+    if (indexByKey.has(key)) {
+      const idx = indexByKey.get(key);
+      if (routeCandidateOutranksForDisplay(cand, deduped[idx], activeRoute, activeAddr)) {
+        deduped[idx] = cand;
+      }
+      continue;
+    }
+    indexByKey.set(key, deduped.length);
+    deduped.push(cand);
+  }
+  return deduped.sort(
     (a, b) => routeDisplaySortRank(a?.kind) - routeDisplaySortRank(b?.kind)
   );
 }
@@ -2777,7 +2831,11 @@ function renderActiveRemoteCard(session) {
 
   const routesWrap = document.getElementById("activeRemoteRoutesWrap");
   const routeList = document.getElementById("activeRemoteRouteList");
-  const cands = sortRouteCandidatesForDisplay(session.candidateStats || []);
+  const cands = sortRouteCandidatesForDisplay(
+    session.candidateStats || [],
+    session.activeRoute || "",
+    session.activeAddr || ""
+  );
   if (isDirectTcp || cands.length === 0) {
     routesWrap.classList.add("hidden");
     return;

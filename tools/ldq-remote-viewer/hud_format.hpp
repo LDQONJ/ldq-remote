@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "viewer_protocol.hpp"
@@ -154,11 +155,59 @@ inline int routeDisplaySortRank(const std::string& kind) {
   return 3;
 }
 
+inline bool routeOutranksForDisplay(const RouteItem& cand, const RouteItem& best) {
+  if (cand.current != best.current) {
+    return cand.current;
+  }
+  if (cand.reachable != best.reachable) {
+    return cand.reachable;
+  }
+  if (cand.reachable) {
+    const bool candHasRtt = cand.rttMs > 0.0;
+    const bool bestHasRtt = best.rttMs > 0.0;
+    if (candHasRtt != bestHasRtt) {
+      return candHasRtt;
+    }
+    if (candHasRtt && cand.rttMs != best.rttMs) {
+      return cand.rttMs < best.rttMs;
+    }
+    if (cand.lossPct != best.lossPct) {
+      return cand.lossPct < best.lossPct;
+    }
+  }
+  return false;
+}
+
 inline std::vector<RouteItem> sortRoutesForDisplay(std::vector<RouteItem> routes) {
-  std::stable_sort(routes.begin(), routes.end(), [](const RouteItem& a, const RouteItem& b) {
+  std::vector<RouteItem> deduped;
+  deduped.reserve(routes.size());
+  std::unordered_map<std::string, size_t> indexByKey;
+  for (const auto& rt : routes) {
+    const std::string lowerKind = toLowerAscii(rt.kind);
+    if (startsWithIgnoreCase(lowerKind, "relay")) {
+      deduped.push_back(rt);
+      continue;
+    }
+    const std::string hostDisp = toLowerAscii(formatRouteNodeDisplay(rt));
+    if (hostDisp.empty()) {
+      deduped.push_back(rt);
+      continue;
+    }
+    const std::string key = lowerKind + "|" + hostDisp;
+    auto it = indexByKey.find(key);
+    if (it != indexByKey.end()) {
+      if (routeOutranksForDisplay(rt, deduped[it->second])) {
+        deduped[it->second] = rt;
+      }
+      continue;
+    }
+    indexByKey.emplace(key, deduped.size());
+    deduped.push_back(rt);
+  }
+  std::stable_sort(deduped.begin(), deduped.end(), [](const RouteItem& a, const RouteItem& b) {
     return routeDisplaySortRank(a.kind) < routeDisplaySortRank(b.kind);
   });
-  return routes;
+  return deduped;
 }
 
 inline bool isRelayRouteActive(const ViewerConfig& cfg, const ViewerTelemetry& telemetry) {

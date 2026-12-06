@@ -117,6 +117,21 @@ class ConnectionStatsCalculatorTest {
     assertTrue(namedStats.routeCandidatesSummary.contains("中继 IPv4 · 节点-GZ 28ms"))
     assertTrue(namedStats.routeCandidatesSummary.contains("P2P IPv4 · 198.51.100.5 15ms"))
     assertEquals("节点-GZ", formatRouteNodeDisplay(namedStats.routeCandidates[1]))
+
+    val deduped = sortRouteQualitySnapshotsForDisplay(
+      listOf(
+        RouteQualitySnapshot(kind = "p2p-v4", label = "P2P v4", addr = "198.51.100.40:41001", reachable = false, lossPct = 100.0),
+        RouteQualitySnapshot(kind = "p2p-v4", label = "P2P v4", addr = "198.51.100.40:41002", reachable = false, lossPct = 100.0),
+        RouteQualitySnapshot(kind = "p2p-v4", label = "P2P v4", addr = "203.0.113.143:51001", reachable = false, lossPct = 100.0),
+        RouteQualitySnapshot(kind = "p2p-v4", label = "P2P v4", addr = "203.0.113.143:51002", reachable = true, rttMs = 35.0),
+        RouteQualitySnapshot(kind = "relay-v4", label = "Relay v4", addr = "203.0.113.10:34880", reachable = true, rttMs = 25.0, nodeName = "A"),
+        RouteQualitySnapshot(kind = "relay-v4", label = "Relay v4", addr = "203.0.113.10:34881", reachable = true, rttMs = 30.0, nodeName = "B"),
+      ),
+    )
+    assertEquals(
+      listOf("198.51.100.40:41001", "203.0.113.143:51002", "203.0.113.10:34880", "203.0.113.10:34881"),
+      deduped.map { it.addr },
+    )
   }
 
   @Test

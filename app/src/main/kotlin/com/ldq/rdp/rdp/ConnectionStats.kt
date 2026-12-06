@@ -147,12 +147,53 @@ private fun routeDisplaySortRank(kind: String): Int {
   }
 }
 
+private fun routeSnapshotOutranksForDisplay(
+  cand: RouteQualitySnapshot,
+  best: RouteQualitySnapshot,
+): Boolean {
+  if (cand.reachable != best.reachable) return cand.reachable
+  if (cand.reachable) {
+    val candHasRtt = cand.rttMs > 0.0
+    val bestHasRtt = best.rttMs > 0.0
+    if (candHasRtt != bestHasRtt) return candHasRtt
+    if (candHasRtt && cand.rttMs != best.rttMs) return cand.rttMs < best.rttMs
+    if (cand.lossPct != best.lossPct) return cand.lossPct < best.lossPct
+  }
+  return false
+}
+
 /**
- * Applies fixed display order (`p2p` before `relay`, `v4` before `v6`, while preserving incoming
+ * Deduplicates non-relay routes sharing the same displayed IP/host (keeping the best representative)
+ * and applies fixed display order (`p2p` before `relay`, `v4` before `v6`, while preserving incoming
  * relay fill order).
  */
-fun sortRouteQualitySnapshotsForDisplay(candidates: List<RouteQualitySnapshot>): List<RouteQualitySnapshot> =
-  candidates.sortedWith(compareBy { routeDisplaySortRank(it.kind) })
+fun sortRouteQualitySnapshotsForDisplay(candidates: List<RouteQualitySnapshot>): List<RouteQualitySnapshot> {
+  val deduped = ArrayList<RouteQualitySnapshot>(candidates.size)
+  val indexByKey = HashMap<String, Int>(candidates.size)
+  for (cand in candidates) {
+    val kindLower = cand.kind.trim().lowercase(Locale.US)
+    if (kindLower.startsWith("relay")) {
+      deduped.add(cand)
+      continue
+    }
+    val hostDisp = formatRouteNodeDisplay(cand).lowercase(Locale.US)
+    if (hostDisp.isEmpty()) {
+      deduped.add(cand)
+      continue
+    }
+    val key = "$kindLower|$hostDisp"
+    val existingIdx = indexByKey[key]
+    if (existingIdx != null) {
+      if (routeSnapshotOutranksForDisplay(cand, deduped[existingIdx])) {
+        deduped[existingIdx] = cand
+      }
+      continue
+    }
+    indexByKey[key] = deduped.size
+    deduped.add(cand)
+  }
+  return deduped.sortedWith(compareBy { routeDisplaySortRank(it.kind) })
+}
 
 fun resolveQuickTransportSwitch(
   profile: ConnectionProfile,

@@ -904,6 +904,90 @@ func sortRouteQualityMetrics(candStats []RouteQualityMetric, relayOrder map[stri
 	})
 }
 
+func routeStatHostKey(rawAddr string) string {
+	norm := normalizeAddrOrRaw(rawAddr)
+	if norm == "" {
+		return ""
+	}
+	host := norm
+	if h, _, err := net.SplitHostPort(norm); err == nil {
+		host = h
+	} else if strings.HasPrefix(norm, "[") && strings.HasSuffix(norm, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(norm, "["), "]")
+	}
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+func routeMetricOutranksForDisplay(cand, best RouteQualityMetric, activeRouteKey string) bool {
+	if activeRouteKey != "" {
+		candActive := routeKey(cand.Kind, cand.Addr) == activeRouteKey
+		bestActive := routeKey(best.Kind, best.Addr) == activeRouteKey
+		if candActive != bestActive {
+			return candActive
+		}
+	}
+	if cand.Reachable != best.Reachable {
+		return cand.Reachable
+	}
+	if cand.Reachable {
+		candHasScore := cand.Score > 0
+		bestHasScore := best.Score > 0
+		if candHasScore != bestHasScore {
+			return candHasScore
+		}
+		if candHasScore && cand.Score != best.Score {
+			return cand.Score < best.Score
+		}
+		candHasRtt := cand.RttMs > 0
+		bestHasRtt := best.RttMs > 0
+		if candHasRtt != bestHasRtt {
+			return candHasRtt
+		}
+		if candHasRtt && cand.RttMs != best.RttMs {
+			return cand.RttMs < best.RttMs
+		}
+		if cand.LossPct != best.LossPct {
+			return cand.LossPct < best.LossPct
+		}
+	}
+	return normalizeAddrOrRaw(cand.Addr) < normalizeAddrOrRaw(best.Addr)
+}
+
+// dedupeCandidateStatsForDisplay collapses multiple ports sharing the same non-relay IP
+// (e.g. multiple NAT-mapped P2P candidates for one peer IP) into at most one entry,
+// preferring active, then reachable, then lowest score/RTT.
+func dedupeCandidateStatsForDisplay(candStats []RouteQualityMetric, activeRouteKey string) []RouteQualityMetric {
+	if len(candStats) <= 1 {
+		return candStats
+	}
+	out := make([]RouteQualityMetric, 0, len(candStats))
+	indexByKey := make(map[string]int, len(candStats))
+	for _, c := range candStats {
+		if isRelayRoute(c.Kind) {
+			out = append(out, c)
+			continue
+		}
+		hostKey := routeStatHostKey(c.Addr)
+		if hostKey == "" {
+			out = append(out, c)
+			continue
+		}
+		dedupeKey := strings.ToLower(strings.TrimSpace(c.Kind)) + "|" + hostKey
+		if idx, exists := indexByKey[dedupeKey]; exists {
+			if routeMetricOutranksForDisplay(c, out[idx], activeRouteKey) {
+				out[idx] = c
+			}
+			continue
+		}
+		indexByKey[dedupeKey] = len(out)
+		out = append(out, c)
+	}
+	return out
+}
+
 func dedupeCandidates(cands []CandidateEndpoint) []CandidateEndpoint {
 	if len(cands) == 0 {
 		return nil
