@@ -8,7 +8,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/LDQONJ/ldq-remote?include_prereleases&style=flat-square)](https://github.com/LDQONJ/ldq-remote/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20MacOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#-下载与部署)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#-下载与部署)
 
 </div>
 
@@ -16,7 +16,7 @@
   <img src="./docs/images/banner.png" alt="LDQ Remote Preview" width="820" />
 </p>
 
-**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端/被控端**、**Mac 客户端/被控端**、**Android 客户端** 与 **Linux 中转服务端**。
+**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端/被控端**、**macOS 客户端/被控端**、**Android 客户端** 与 **Linux 中转服务端**。
 
 ---
 
@@ -24,8 +24,8 @@
 
 1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包。
 2. **Windows 被控端**：打开LDQ远程设置界面，设置或随机生成房间密钥，添加自建中转服务器地址与密钥（或点击同步免费 P2P 节点），并勾选挂载到「本机被控」，仅局域网连接可以不用配置中转节点。保存应用使服务运行生效。
-3. **Mac 被控端**：除了 **Windows 被控端** 需要执行的步骤外，还需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
-4. **控制端（安卓/Windows/Mac）**：Windows 被控端点击「+ 添加配对设备」，在 Android 端或另一台 Windows 端选择「+ 配对电脑」，扫描二维码即可自动完成所有配置，配对码方式公网配对需要选择被控端挂载的中转节点，局域网配对无需选择中转节点。
+3. **macOS 被控端**：除了 **Windows 被控端** 需要执行的步骤外，还需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
+4. **控制端（安卓/Windows/macOS）**：Windows 被控端点击「+ 添加配对设备」，在 Android 端或另一台 Windows 端选择「+ 配对电脑」，扫描二维码即可自动完成所有配置，配对码方式公网配对需要选择被控端挂载的中转节点，局域网配对无需选择中转节点。
 5. **自建中转服务端（可选）**：
 
 **国外服务器**：
@@ -71,7 +71,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remot
 
 ### 核心功能
 
-- **多平台支持**：提供安卓客户端、windows客户端/被控端、linux 中转服务端。
+- **多平台支持**：提供安卓客户端、Windows 客户端/被控端、macOS 客户端/被控端、Linux 中转服务端。
 - **双模式远控**：支持串流模式与RDP模式。
 - **快捷配对**: 可通过二维码或者配对码一键完成配对。
 - **全键盘按键拦截**: 安卓端与windows端均支持远控时接管所有快捷键，不会触发主控端快捷键。
@@ -116,23 +116,23 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remot
 flowchart LR
   subgraph Client["控制端（Windows / Android）"]
     UI["安卓客户端"]
-    Viewer["Windows 客户端"]
-    Viewer-Mac["Mac 客户端"]
+    Viewer-Windows["Windows 客户端"]
+    Viewer-macOS["macOS 客户端"]
   end
 
   subgraph Net["中转服务端（UDP 双栈 + QUIC）"]
     Relay["Linux 中继与打洞服务\n(ldq-remote-relay)"]
   end
 
-  subgraph Host["Windows/Mac 被控端"]
+  subgraph Host["Windows/macOS 被控端"]
     Svc["ldq-remote-service\n(后台常驻服务)"]
-    Streamer["ldq-remote-streamer\n(Windows/Mac 串流捕获)"]
+    Streamer["ldq-remote-streamer\n(Windows/macOS 串流捕获)"]
     RDP["Windows RDP"]
   end
 
   Client <-->|"配对 / 中转"| Relay
   Relay <-->|"注册 / 中转"| Svc
-  Client <==>|"打洞后 P2P 直连优先"| Svc
+  Client <-->|"打洞后 P2P 直连优先"| Svc
   Svc <--> Streamer
   Svc <--> RDP
 ```
