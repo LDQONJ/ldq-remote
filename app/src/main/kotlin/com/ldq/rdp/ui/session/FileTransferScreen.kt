@@ -8,6 +8,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +47,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -65,6 +70,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -149,10 +156,25 @@ private sealed class FileModalDialog {
   data class DeleteConfirm(val side: FilePaneSide, val entries: List<FileEntryItem>) : FileModalDialog()
 }
 
-private data class BreadcrumbSegment(
+internal data class BreadcrumbSegment(
   val label: String,
   val fullPath: String,
 )
+
+private enum class PaneActionGlyph {
+  SEARCH,
+  PARENT_UP,
+  NEW_FOLDER,
+  REFRESH,
+  SELECT_ALL,
+  MORE_VERT,
+  SLIDERS,
+  CLOSE,
+  RENAME,
+  DELETE,
+  UPLOAD,
+  DOWNLOAD,
+}
 
 @Composable
 internal fun FileTransferScreen(
@@ -545,438 +567,141 @@ internal fun FileTransferScreen(
         screenRootOffset = coords.boundsInRoot().topLeft
       },
   ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-      val headerSubtitle: Pair<String, Color>? = when {
-        tunnelHandle <= 0L && tunnelConnecting -> "通道连接中..." to StatusWarning
-        tunnelHandle <= 0L && !tunnelConnectError.isNullOrBlank() -> "未连接" to StatusDanger
-        tunnelHandle > 0L && tunnelRouteBadge.isNotBlank() -> "已连接 · $tunnelRouteBadge" to StatusSuccess
-        else -> null
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+      val isDualPane = maxWidth >= 700.dp
+      val isCompactHeight = maxHeight < 500.dp
+      val isCompactWidth = maxWidth < 600.dp
+
+      LaunchedEffect(isDualPane) {
+        if (!isDualPane) {
+          localFolderTargets.clear()
+          remoteFolderTargets.clear()
+        }
       }
-      // Top header bar
-      FileTransferHeaderBar(
-        hostName = hostName,
-        closeButtonLabel = closeButtonLabel,
-        connectionStatus = headerSubtitle,
-        conflictPolicy = conflictPolicy,
-        showHidden = showHidden,
-        activeTaskCount = tasks.count { it.isActive },
-        totalTaskCount = tasks.size,
-        queueExpanded = queueExpanded,
-        onCycleConflictPolicy = {
-          val values = FileConflictPolicy.entries
-          val next = values[(values.indexOf(conflictPolicy) + 1) % values.size]
-          conflictPolicy = next
-          showBanner("冲突策略已切换为：${next.label}")
-        },
-        onToggleShowHidden = { showHidden = !showHidden },
-        onSystemPickerUpload = ::openSystemPickerUpload,
-        onToggleQueue = { queueExpanded = !queueExpanded },
-        onRefreshAll = {
-          if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
-            onRetryTunnelConnect()
-          } else {
-            refreshSeq++
-          }
-        },
-        onClose = ::requestClose,
-      )
 
-      HorizontalDivider(color = HairlineBorder)
-
-      // Permission or status banners
-      if (!hasAllFilesPermission || remoteList.permissionDenied || remoteRoots.permissionDenied) {
-        PermissionGuidanceBanner(
-          localMissing = !hasAllFilesPermission,
-          localHint = localRoots.permissionHint,
-          remoteHint = remoteList.permissionHint.ifBlank { remoteRoots.permissionHint },
-          onGrantLocal = ::requestAllFilesAccess,
+      Column(modifier = Modifier.fillMaxSize()) {
+        val headerSubtitle: Pair<String, Color>? = when {
+          tunnelHandle <= 0L && tunnelConnecting -> "通道连接中..." to StatusWarning
+          tunnelHandle <= 0L && !tunnelConnectError.isNullOrBlank() -> "未连接" to StatusDanger
+          tunnelHandle > 0L && tunnelRouteBadge.isNotBlank() -> "已连接 · $tunnelRouteBadge" to StatusSuccess
+          else -> null
+        }
+        // Top header bar
+        FileTransferHeaderBar(
+          hostName = hostName,
+          closeButtonLabel = closeButtonLabel,
+          connectionStatus = headerSubtitle,
+          conflictPolicy = conflictPolicy,
+          showHidden = showHidden,
+          compactHeight = isCompactHeight,
+          compactWidth = isCompactWidth,
+          onSelectConflictPolicy = { next ->
+            conflictPolicy = next
+            showBanner("冲突策略已切换为：${next.label}")
+          },
+          onSetShowHidden = { showHidden = it },
           onSystemPickerUpload = ::openSystemPickerUpload,
+          onRefreshAll = {
+            if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
+              onRetryTunnelConnect()
+            } else {
+              refreshSeq++
+            }
+          },
+          onClose = ::requestClose,
         )
-      }
 
-      AnimatedVisibility(visible = statusBanner != null) {
-        statusBanner?.let { (msg, isError) ->
-          Surface(
-            color = if (isError) StatusDanger.copy(alpha = 0.16f) else SurfaceElevated,
-            border = BorderStroke(1.dp, if (isError) StatusDanger.copy(alpha = 0.55f) else HairlineBorder),
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 4.dp),
-            shape = RoundedCornerShape(8.dp),
-          ) {
-            Row(
+        HorizontalDivider(color = HairlineBorder)
+
+        // Permission or status banners
+        if (!hasAllFilesPermission || remoteList.permissionDenied || remoteRoots.permissionDenied) {
+          PermissionGuidanceBanner(
+            localMissing = !hasAllFilesPermission,
+            localHint = localRoots.permissionHint,
+            remoteHint = remoteList.permissionHint.ifBlank { remoteRoots.permissionHint },
+            compact = isCompactHeight,
+            onGrantLocal = ::requestAllFilesAccess,
+            onSystemPickerUpload = ::openSystemPickerUpload,
+          )
+        }
+
+        AnimatedVisibility(visible = statusBanner != null) {
+          statusBanner?.let { (msg, isError) ->
+            Surface(
+              color = if (isError) StatusDanger.copy(alpha = 0.16f) else SurfaceElevated,
+              border = BorderStroke(1.dp, if (isError) StatusDanger.copy(alpha = 0.55f) else HairlineBorder),
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = if (isCompactHeight) 8.dp else 12.dp, vertical = if (isCompactHeight) 2.dp else 4.dp),
+              shape = RoundedCornerShape(8.dp),
             ) {
-              Text(
-                text = msg,
-                color = if (isError) StatusDanger else TextPrimary,
-                fontSize = 12.sp,
-                modifier = Modifier.weight(1f),
-              )
-              Text(
-                text = "关闭",
-                color = TextSecondary,
-                fontSize = 11.sp,
+              Row(
                 modifier = Modifier
-                  .clickable { statusBanner = null }
-                  .padding(start = 12.dp),
-              )
+                  .fillMaxWidth()
+                  .padding(horizontal = 10.dp, vertical = if (isCompactHeight) 5.dp else 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                  text = msg,
+                  color = if (isError) StatusDanger else TextPrimary,
+                  fontSize = if (isCompactHeight) 11.sp else 12.sp,
+                  modifier = Modifier.weight(1f),
+                )
+                Text(
+                  text = "关闭",
+                  color = TextSecondary,
+                  fontSize = 11.sp,
+                  modifier = Modifier
+                    .clickable { statusBanner = null }
+                    .padding(start = 12.dp),
+                )
+              }
             }
           }
         }
-      }
 
-      // Main explorer body (dual-pane on tablet/wide screens, tabbed on phone portrait)
-      BoxWithConstraints(
-        modifier = Modifier
-          .weight(1f)
-          .fillMaxWidth(),
-      ) {
-        val isDualPane = maxWidth >= 700.dp
-
-        LaunchedEffect(isDualPane) {
-          if (!isDualPane) {
-            localFolderTargets.clear()
-            remoteFolderTargets.clear()
-          }
-        }
-
-        if (isDualPane) {
-          Row(
-            modifier = Modifier
-              .fillMaxSize()
-              .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            FileExplorerPane(
-              modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .onGloballyPositioned { coords -> localPaneBounds = coords.boundsInRoot() },
-              side = FilePaneSide.LOCAL,
-              paneTitle = "本机 (Android)",
-              roots = localRoots,
-              currentPath = localPath,
-              listResult = localList,
-              searchQuery = localSearch,
-              selectedPaths = localSelected,
-              loading = localLoading,
-              errorText = localError,
-              isDragTargetHighlighted = activeDrag?.sourceSide == FilePaneSide.REMOTE && activeDrag?.targetSide == FilePaneSide.LOCAL,
-              hoveredFolderPath = if (activeDrag?.sourceSide == FilePaneSide.REMOTE) activeDrag?.targetDir else null,
-              dropBannerText = if (activeDrag?.sourceSide == FilePaneSide.REMOTE && activeDrag?.targetSide == FilePaneSide.LOCAL) {
-                "松手即可下载到：${activeDrag?.targetLabel}"
-              } else {
-                null
-              },
-              sendButtonLabel = "发送到远端 →",
-              onSearchChange = { localSearch = it },
-              onNavigate = { target -> refreshLocal(target) },
-              onRefresh = { refreshLocal() },
-              onToggleSelectAll = { visibleEntries ->
-                val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
-                localSelected = if (localSelected.containsAll(selectable) && selectable.isNotEmpty()) {
-                  emptySet()
-                } else {
-                  selectable
-                }
-              },
-              onClearSelection = { localSelected = emptySet() },
-              onToggleEntrySelect = { entry ->
-                if (!entry.isDrive) {
-                  localSelected = if (entry.path in localSelected) {
-                    localSelected - entry.path
-                  } else {
-                    localSelected + entry.path
-                  }
-                }
-              },
-              onOpenMkdir = {
-                if (localPath.isNotBlank()) {
-                  modalDialog = FileModalDialog.Mkdir(FilePaneSide.LOCAL, localPath)
-                }
-              },
-              onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.LOCAL, entry) },
-              onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.LOCAL, entries) },
-              onSendSelected = {
-                startTransfer(
-                  sourceSide = FilePaneSide.LOCAL,
-                  sourcePaths = localSelected.toList(),
-                  destDir = remotePath.ifBlank { remoteRoots.defaultDropDir },
-                  destLabel = remotePath.ifBlank { "远端默认目录" },
-                )
-              },
-              onRegisterFolderBounds = { path, bounds, entry ->
-                if (bounds == null || entry == null) {
-                  localFolderTargets.remove(path)
-                } else {
-                  localFolderTargets[path] = bounds to entry
-                }
-              },
-              onStartCrossPaneDrag = { entry, startRootPos ->
-                val pathsToDrag = if (entry.path in localSelected) {
-                  localSelected.toList()
-                } else {
-                  listOf(entry.path)
-                }
-                val label = if (pathsToDrag.size > 1) "${entry.name} 等 ${pathsToDrag.size} 项" else entry.name
-                activeDrag = ActiveDragPayload(
-                  sourceSide = FilePaneSide.LOCAL,
-                  paths = pathsToDrag,
-                  displayLabel = label,
-                  currentRootPos = startRootPos,
-                  totalDelta = Offset.Zero,
-                  targetSide = null,
-                  targetDir = "",
-                  targetLabel = "",
-                )
-              },
-              onUpdateCrossPaneDrag = { delta ->
-                val cur = activeDrag ?: return@FileExplorerPane
-                val nextPos = cur.currentRootPos + delta
-                val nextTotal = cur.totalDelta + delta
-                val inRemote = remotePaneBounds?.contains(nextPos) == true
-                val hoveredFolder = if (inRemote) {
-                  remoteFolderTargets.values.firstOrNull { (rect, _) -> rect.contains(nextPos) }?.second
-                } else {
-                  null
-                }
-                val targetDir = when {
-                  hoveredFolder != null -> hoveredFolder.path
-                  inRemote -> remotePath.ifBlank { remoteRoots.defaultDropDir.ifBlank { remoteRoots.homeDir } }
-                  else -> ""
-                }
-                val targetLabel = when {
-                  hoveredFolder != null -> "文件夹「${hoveredFolder.name}」"
-                  inRemote -> remotePath.ifBlank { "远端当前目录" }
-                  else -> ""
-                }
-                activeDrag = cur.copy(
-                  currentRootPos = nextPos,
-                  totalDelta = nextTotal,
-                  targetSide = if (inRemote && targetDir.isNotBlank()) FilePaneSide.REMOTE else null,
-                  targetDir = targetDir,
-                  targetLabel = targetLabel,
-                )
-              },
-              onFinishCrossPaneDrag = { tappedEntry ->
-                val cur = activeDrag
-                activeDrag = null
-                if (cur != null && cur.targetSide == FilePaneSide.REMOTE && cur.targetDir.isNotBlank()) {
-                  startTransfer(
-                    sourceSide = FilePaneSide.LOCAL,
-                    sourcePaths = cur.paths,
-                    destDir = cur.targetDir,
-                    destLabel = cur.targetLabel,
-                  )
-                } else if (cur != null && cur.totalDelta.getDistance() < 28f && !tappedEntry.isDrive) {
-                  localSelected = if (tappedEntry.path in localSelected) {
-                    localSelected - tappedEntry.path
-                  } else {
-                    localSelected + tappedEntry.path
-                  }
-                }
-              },
-              onCancelCrossPaneDrag = { activeDrag = null },
-            )
-
-            FileExplorerPane(
-              modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .onGloballyPositioned { coords -> remotePaneBounds = coords.boundsInRoot() },
-              side = FilePaneSide.REMOTE,
-              paneTitle = "远控主机 ($hostName)",
-              roots = remoteRoots,
-              currentPath = remotePath,
-              listResult = remoteList,
-              searchQuery = remoteSearch,
-              selectedPaths = remoteSelected,
-              loading = if (tunnelHandle <= 0L) tunnelConnecting else remoteLoading,
-              loadingLabel = if (tunnelHandle <= 0L && tunnelConnecting) {
-                "正在连接 ${hostName}（P2P / 中继通道）..."
-              } else {
-                "正在加载目录..."
-              },
-              errorText = if (tunnelHandle <= 0L) {
-                if (tunnelConnecting) null else (tunnelConnectError ?: "P2P/中继隧道尚未就绪")
-              } else {
-                remoteError
-              },
-              isDragTargetHighlighted = activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE,
-              hoveredFolderPath = if (activeDrag?.sourceSide == FilePaneSide.LOCAL) activeDrag?.targetDir else null,
-              dropBannerText = if (activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE) {
-                "松手即可上传到：${activeDrag?.targetLabel}"
-              } else {
-                null
-              },
-              sendButtonLabel = "← 下载到本机",
-              onSearchChange = { remoteSearch = it },
-              onNavigate = { target -> refreshRemote(target) },
-              onRefresh = {
-                if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
-                  onRetryTunnelConnect()
-                } else {
-                  refreshRemote()
-                }
-              },
-              onToggleSelectAll = { visibleEntries ->
-                val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
-                remoteSelected = if (remoteSelected.containsAll(selectable) && selectable.isNotEmpty()) {
-                  emptySet()
-                } else {
-                  selectable
-                }
-              },
-              onClearSelection = { remoteSelected = emptySet() },
-              onToggleEntrySelect = { entry ->
-                if (!entry.isDrive) {
-                  remoteSelected = if (entry.path in remoteSelected) {
-                    remoteSelected - entry.path
-                  } else {
-                    remoteSelected + entry.path
-                  }
-                }
-              },
-              onOpenMkdir = {
-                if (remotePath.isNotBlank()) {
-                  modalDialog = FileModalDialog.Mkdir(FilePaneSide.REMOTE, remotePath)
-                }
-              },
-              onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.REMOTE, entry) },
-              onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.REMOTE, entries) },
-              onSendSelected = {
-                startTransfer(
-                  sourceSide = FilePaneSide.REMOTE,
-                  sourcePaths = remoteSelected.toList(),
-                  destDir = localPath.ifBlank { localRoots.defaultDropDir },
-                  destLabel = localPath.ifBlank { "本机下载目录" },
-                )
-              },
-              onRegisterFolderBounds = { path, bounds, entry ->
-                if (bounds == null || entry == null) {
-                  remoteFolderTargets.remove(path)
-                } else {
-                  remoteFolderTargets[path] = bounds to entry
-                }
-              },
-              onStartCrossPaneDrag = { entry, startRootPos ->
-                val pathsToDrag = if (entry.path in remoteSelected) {
-                  remoteSelected.toList()
-                } else {
-                  listOf(entry.path)
-                }
-                val label = if (pathsToDrag.size > 1) "${entry.name} 等 ${pathsToDrag.size} 项" else entry.name
-                activeDrag = ActiveDragPayload(
-                  sourceSide = FilePaneSide.REMOTE,
-                  paths = pathsToDrag,
-                  displayLabel = label,
-                  currentRootPos = startRootPos,
-                  totalDelta = Offset.Zero,
-                  targetSide = null,
-                  targetDir = "",
-                  targetLabel = "",
-                )
-              },
-              onUpdateCrossPaneDrag = { delta ->
-                val cur = activeDrag ?: return@FileExplorerPane
-                val nextPos = cur.currentRootPos + delta
-                val nextTotal = cur.totalDelta + delta
-                val inLocal = localPaneBounds?.contains(nextPos) == true
-                val hoveredFolder = if (inLocal) {
-                  localFolderTargets.values.firstOrNull { (rect, _) -> rect.contains(nextPos) }?.second
-                } else {
-                  null
-                }
-                val targetDir = when {
-                  hoveredFolder != null -> hoveredFolder.path
-                  inLocal -> localPath.ifBlank { localRoots.defaultDropDir.ifBlank { localRoots.homeDir } }
-                  else -> ""
-                }
-                val targetLabel = when {
-                  hoveredFolder != null -> "文件夹「${hoveredFolder.name}」"
-                  inLocal -> localPath.ifBlank { "本机当前目录" }
-                  else -> ""
-                }
-                activeDrag = cur.copy(
-                  currentRootPos = nextPos,
-                  totalDelta = nextTotal,
-                  targetSide = if (inLocal && targetDir.isNotBlank()) FilePaneSide.LOCAL else null,
-                  targetDir = targetDir,
-                  targetLabel = targetLabel,
-                )
-              },
-              onFinishCrossPaneDrag = { tappedEntry ->
-                val cur = activeDrag
-                activeDrag = null
-                if (cur != null && cur.targetSide == FilePaneSide.LOCAL && cur.targetDir.isNotBlank()) {
-                  startTransfer(
-                    sourceSide = FilePaneSide.REMOTE,
-                    sourcePaths = cur.paths,
-                    destDir = cur.targetDir,
-                    destLabel = cur.targetLabel,
-                  )
-                } else if (cur != null && cur.totalDelta.getDistance() < 28f && !tappedEntry.isDrive) {
-                  remoteSelected = if (tappedEntry.path in remoteSelected) {
-                    remoteSelected - tappedEntry.path
-                  } else {
-                    remoteSelected + tappedEntry.path
-                  }
-                }
-              },
-              onCancelCrossPaneDrag = { activeDrag = null },
-            )
-          }
-        } else {
-          // Compact single-pane layout for portrait phones
-          Column(
-            modifier = Modifier
-              .fillMaxSize()
-              .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
+        // Main explorer body (dual-pane on tablet/landscape phones, segmented tabbed on portrait phones)
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth(),
+        ) {
+          if (isDualPane) {
             Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                  horizontal = if (isCompactHeight) 8.dp else 10.dp,
+                  vertical = if (isCompactHeight) 4.dp else 8.dp,
+                ),
+              horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 8.dp else 10.dp),
             ) {
-              CompactSideTabButton(
-                title = "本机 (Android)",
-                selected = phoneActiveSide == FilePaneSide.LOCAL,
-                badgeCount = localSelected.size,
-                modifier = Modifier.weight(1f),
-                onClick = { phoneActiveSide = FilePaneSide.LOCAL },
-              )
-              CompactSideTabButton(
-                title = "远控主机 ($hostName)",
-                selected = phoneActiveSide == FilePaneSide.REMOTE,
-                badgeCount = remoteSelected.size,
-                modifier = Modifier.weight(1f),
-                onClick = { phoneActiveSide = FilePaneSide.REMOTE },
-              )
-            }
-
-            if (phoneActiveSide == FilePaneSide.LOCAL) {
               FileExplorerPane(
                 modifier = Modifier
                   .weight(1f)
-                  .fillMaxWidth(),
+                  .fillMaxHeight()
+                  .onGloballyPositioned { coords -> localPaneBounds = coords.boundsInRoot() },
                 side = FilePaneSide.LOCAL,
-                paneTitle = "当前目标目录：${remotePath.ifBlank { "未就绪" }}",
+                paneTitle = "本机 (Android)",
+                targetHint = null,
                 roots = localRoots,
                 currentPath = localPath,
                 listResult = localList,
                 searchQuery = localSearch,
                 selectedPaths = localSelected,
                 loading = localLoading,
+                compactHeight = isCompactHeight,
+                isDragTargetHighlighted = activeDrag?.sourceSide == FilePaneSide.REMOTE && activeDrag?.targetSide == FilePaneSide.LOCAL,
+                hoveredFolderPath = if (activeDrag?.sourceSide == FilePaneSide.REMOTE) activeDrag?.targetDir else null,
+                dropBannerText = if (activeDrag?.sourceSide == FilePaneSide.REMOTE && activeDrag?.targetSide == FilePaneSide.LOCAL) {
+                  "松手即可下载到：${activeDrag?.targetLabel}"
+                } else {
+                  null
+                },
                 errorText = localError,
-                isDragTargetHighlighted = false,
-                hoveredFolderPath = null,
-                dropBannerText = null,
-                sendButtonLabel = "上传到远端目录",
+                sendButtonLabel = "上传 →",
+                rowTransferLabel = "上传到远端",
                 onSearchChange = { localSearch = it },
                 onNavigate = { target -> refreshLocal(target) },
                 onRefresh = { refreshLocal() },
@@ -1005,33 +730,103 @@ internal fun FileTransferScreen(
                 },
                 onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.LOCAL, entry) },
                 onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.LOCAL, entries) },
-                onSendSelected = {
+                onSendPaths = { paths ->
                   startTransfer(
                     sourceSide = FilePaneSide.LOCAL,
-                    sourcePaths = localSelected.toList(),
+                    sourcePaths = paths,
                     destDir = remotePath.ifBlank { remoteRoots.defaultDropDir },
                     destLabel = remotePath.ifBlank { "远端默认目录" },
                   )
                 },
-                onRegisterFolderBounds = { _, _, _ -> },
-                onStartCrossPaneDrag = null,
-                onUpdateCrossPaneDrag = null,
-                onFinishCrossPaneDrag = null,
-                onCancelCrossPaneDrag = null,
+                onRegisterFolderBounds = { path, bounds, entry ->
+                  if (bounds == null || entry == null) {
+                    localFolderTargets.remove(path)
+                  } else {
+                    localFolderTargets[path] = bounds to entry
+                  }
+                },
+                onStartCrossPaneDrag = { entry, startRootPos ->
+                  val pathsToDrag = if (entry.path in localSelected) {
+                    localSelected.toList()
+                  } else {
+                    listOf(entry.path)
+                  }
+                  val label = if (pathsToDrag.size > 1) "${entry.name} 等 ${pathsToDrag.size} 项" else entry.name
+                  activeDrag = ActiveDragPayload(
+                    sourceSide = FilePaneSide.LOCAL,
+                    paths = pathsToDrag,
+                    displayLabel = label,
+                    currentRootPos = startRootPos,
+                    totalDelta = Offset.Zero,
+                    targetSide = null,
+                    targetDir = "",
+                    targetLabel = "",
+                  )
+                },
+                onUpdateCrossPaneDrag = { delta ->
+                  val cur = activeDrag ?: return@FileExplorerPane
+                  val nextPos = cur.currentRootPos + delta
+                  val nextTotal = cur.totalDelta + delta
+                  val inRemote = remotePaneBounds?.contains(nextPos) == true
+                  val hoveredFolder = if (inRemote) {
+                    remoteFolderTargets.values.firstOrNull { (rect, _) -> rect.contains(nextPos) }?.second
+                  } else {
+                    null
+                  }
+                  val targetDir = when {
+                    hoveredFolder != null -> hoveredFolder.path
+                    inRemote -> remotePath.ifBlank { remoteRoots.defaultDropDir.ifBlank { remoteRoots.homeDir } }
+                    else -> ""
+                  }
+                  val targetLabel = when {
+                    hoveredFolder != null -> "文件夹「${hoveredFolder.name}」"
+                    inRemote -> remotePath.ifBlank { "远端当前目录" }
+                    else -> ""
+                  }
+                  activeDrag = cur.copy(
+                    currentRootPos = nextPos,
+                    totalDelta = nextTotal,
+                    targetSide = if (inRemote && targetDir.isNotBlank()) FilePaneSide.REMOTE else null,
+                    targetDir = targetDir,
+                    targetLabel = targetLabel,
+                  )
+                },
+                onFinishCrossPaneDrag = { tappedEntry ->
+                  val cur = activeDrag
+                  activeDrag = null
+                  if (cur != null && cur.targetSide == FilePaneSide.REMOTE && cur.targetDir.isNotBlank()) {
+                    startTransfer(
+                      sourceSide = FilePaneSide.LOCAL,
+                      sourcePaths = cur.paths,
+                      destDir = cur.targetDir,
+                      destLabel = cur.targetLabel,
+                    )
+                  } else if (cur != null && cur.totalDelta.getDistance() < 28f && !tappedEntry.isDrive) {
+                    localSelected = if (tappedEntry.path in localSelected) {
+                      localSelected - tappedEntry.path
+                    } else {
+                      localSelected + tappedEntry.path
+                    }
+                  }
+                },
+                onCancelCrossPaneDrag = { activeDrag = null },
               )
-            } else {
+
               FileExplorerPane(
                 modifier = Modifier
                   .weight(1f)
-                  .fillMaxWidth(),
+                  .fillMaxHeight()
+                  .onGloballyPositioned { coords -> remotePaneBounds = coords.boundsInRoot() },
                 side = FilePaneSide.REMOTE,
-                paneTitle = "保存至本机：${localPath.ifBlank { localRoots.defaultDropDir }}",
+                paneTitle = "远控主机 ($hostName)",
+                targetHint = null,
                 roots = remoteRoots,
                 currentPath = remotePath,
                 listResult = remoteList,
                 searchQuery = remoteSearch,
                 selectedPaths = remoteSelected,
                 loading = if (tunnelHandle <= 0L) tunnelConnecting else remoteLoading,
+                compactHeight = isCompactHeight,
                 loadingLabel = if (tunnelHandle <= 0L && tunnelConnecting) {
                   "正在连接 ${hostName}（P2P / 中继通道）..."
                 } else {
@@ -1042,10 +837,15 @@ internal fun FileTransferScreen(
                 } else {
                   remoteError
                 },
-                isDragTargetHighlighted = false,
-                hoveredFolderPath = null,
-                dropBannerText = null,
-                sendButtonLabel = "下载到本机目录",
+                isDragTargetHighlighted = activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE,
+                hoveredFolderPath = if (activeDrag?.sourceSide == FilePaneSide.LOCAL) activeDrag?.targetDir else null,
+                dropBannerText = if (activeDrag?.sourceSide == FilePaneSide.LOCAL && activeDrag?.targetSide == FilePaneSide.REMOTE) {
+                  "松手即可上传到：${activeDrag?.targetLabel}"
+                } else {
+                  null
+                },
+                sendButtonLabel = "← 下载",
+                rowTransferLabel = "下载到本机",
                 onSearchChange = { remoteSearch = it },
                 onNavigate = { target -> refreshRemote(target) },
                 onRefresh = {
@@ -1080,52 +880,301 @@ internal fun FileTransferScreen(
                 },
                 onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.REMOTE, entry) },
                 onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.REMOTE, entries) },
-                onSendSelected = {
+                onSendPaths = { paths ->
                   startTransfer(
                     sourceSide = FilePaneSide.REMOTE,
-                    sourcePaths = remoteSelected.toList(),
+                    sourcePaths = paths,
                     destDir = localPath.ifBlank { localRoots.defaultDropDir },
                     destLabel = localPath.ifBlank { "本机下载目录" },
                   )
                 },
-                onRegisterFolderBounds = { _, _, _ -> },
-                onStartCrossPaneDrag = null,
-                onUpdateCrossPaneDrag = null,
-                onFinishCrossPaneDrag = null,
-                onCancelCrossPaneDrag = null,
+                onRegisterFolderBounds = { path, bounds, entry ->
+                  if (bounds == null || entry == null) {
+                    remoteFolderTargets.remove(path)
+                  } else {
+                    remoteFolderTargets[path] = bounds to entry
+                  }
+                },
+                onStartCrossPaneDrag = { entry, startRootPos ->
+                  val pathsToDrag = if (entry.path in remoteSelected) {
+                    remoteSelected.toList()
+                  } else {
+                    listOf(entry.path)
+                  }
+                  val label = if (pathsToDrag.size > 1) "${entry.name} 等 ${pathsToDrag.size} 项" else entry.name
+                  activeDrag = ActiveDragPayload(
+                    sourceSide = FilePaneSide.REMOTE,
+                    paths = pathsToDrag,
+                    displayLabel = label,
+                    currentRootPos = startRootPos,
+                    totalDelta = Offset.Zero,
+                    targetSide = null,
+                    targetDir = "",
+                    targetLabel = "",
+                  )
+                },
+                onUpdateCrossPaneDrag = { delta ->
+                  val cur = activeDrag ?: return@FileExplorerPane
+                  val nextPos = cur.currentRootPos + delta
+                  val nextTotal = cur.totalDelta + delta
+                  val inLocal = localPaneBounds?.contains(nextPos) == true
+                  val hoveredFolder = if (inLocal) {
+                    localFolderTargets.values.firstOrNull { (rect, _) -> rect.contains(nextPos) }?.second
+                  } else {
+                    null
+                  }
+                  val targetDir = when {
+                    hoveredFolder != null -> hoveredFolder.path
+                    inLocal -> localPath.ifBlank { localRoots.defaultDropDir.ifBlank { localRoots.homeDir } }
+                    else -> ""
+                  }
+                  val targetLabel = when {
+                    hoveredFolder != null -> "文件夹「${hoveredFolder.name}」"
+                    inLocal -> localPath.ifBlank { "本机当前目录" }
+                    else -> ""
+                  }
+                  activeDrag = cur.copy(
+                    currentRootPos = nextPos,
+                    totalDelta = nextTotal,
+                    targetSide = if (inLocal && targetDir.isNotBlank()) FilePaneSide.LOCAL else null,
+                    targetDir = targetDir,
+                    targetLabel = targetLabel,
+                  )
+                },
+                onFinishCrossPaneDrag = { tappedEntry ->
+                  val cur = activeDrag
+                  activeDrag = null
+                  if (cur != null && cur.targetSide == FilePaneSide.LOCAL && cur.targetDir.isNotBlank()) {
+                    startTransfer(
+                      sourceSide = FilePaneSide.REMOTE,
+                      sourcePaths = cur.paths,
+                      destDir = cur.targetDir,
+                      destLabel = cur.targetLabel,
+                    )
+                  } else if (cur != null && cur.totalDelta.getDistance() < 28f && !tappedEntry.isDrive) {
+                    remoteSelected = if (tappedEntry.path in remoteSelected) {
+                      remoteSelected - tappedEntry.path
+                    } else {
+                      remoteSelected + tappedEntry.path
+                    }
+                  }
+                },
+                onCancelCrossPaneDrag = { activeDrag = null },
               )
+            }
+          } else {
+            // Compact single-pane layout for portrait phones
+            Column(
+              modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Surface(
+                color = SurfaceSubtle,
+                border = BorderStroke(1.dp, HairlineBorder),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(3.dp),
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  CompactSideTabButton(
+                    title = "本机 (Android)",
+                    selected = phoneActiveSide == FilePaneSide.LOCAL,
+                    badgeCount = localSelected.size,
+                    modifier = Modifier.weight(1f),
+                    onClick = { phoneActiveSide = FilePaneSide.LOCAL },
+                  )
+                  CompactSideTabButton(
+                    title = "远控主机 ($hostName)",
+                    selected = phoneActiveSide == FilePaneSide.REMOTE,
+                    badgeCount = remoteSelected.size,
+                    modifier = Modifier.weight(1f),
+                    onClick = { phoneActiveSide = FilePaneSide.REMOTE },
+                  )
+                }
+              }
+
+              if (phoneActiveSide == FilePaneSide.LOCAL) {
+                FileExplorerPane(
+                  modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                  side = FilePaneSide.LOCAL,
+                  paneTitle = "本机文件",
+                  targetHint = "上传目标：${remotePath.ifBlank { remoteRoots.defaultDropDir.ifBlank { "未就绪" } }}",
+                  roots = localRoots,
+                  currentPath = localPath,
+                  listResult = localList,
+                  searchQuery = localSearch,
+                  selectedPaths = localSelected,
+                  loading = localLoading,
+                  compactHeight = isCompactHeight,
+                  errorText = localError,
+                  isDragTargetHighlighted = false,
+                  hoveredFolderPath = null,
+                  dropBannerText = null,
+                  sendButtonLabel = "上传 →",
+                  rowTransferLabel = "上传到远端",
+                  onSearchChange = { localSearch = it },
+                  onNavigate = { target -> refreshLocal(target) },
+                  onRefresh = { refreshLocal() },
+                  onToggleSelectAll = { visibleEntries ->
+                    val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
+                    localSelected = if (localSelected.containsAll(selectable) && selectable.isNotEmpty()) {
+                      emptySet()
+                    } else {
+                      selectable
+                    }
+                  },
+                  onClearSelection = { localSelected = emptySet() },
+                  onToggleEntrySelect = { entry ->
+                    if (!entry.isDrive) {
+                      localSelected = if (entry.path in localSelected) {
+                        localSelected - entry.path
+                      } else {
+                        localSelected + entry.path
+                      }
+                    }
+                  },
+                  onOpenMkdir = {
+                    if (localPath.isNotBlank()) {
+                      modalDialog = FileModalDialog.Mkdir(FilePaneSide.LOCAL, localPath)
+                    }
+                  },
+                  onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.LOCAL, entry) },
+                  onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.LOCAL, entries) },
+                  onSendPaths = { paths ->
+                    startTransfer(
+                      sourceSide = FilePaneSide.LOCAL,
+                      sourcePaths = paths,
+                      destDir = remotePath.ifBlank { remoteRoots.defaultDropDir },
+                      destLabel = remotePath.ifBlank { "远端默认目录" },
+                    )
+                  },
+                  onRegisterFolderBounds = { _, _, _ -> },
+                  onStartCrossPaneDrag = null,
+                  onUpdateCrossPaneDrag = null,
+                  onFinishCrossPaneDrag = null,
+                  onCancelCrossPaneDrag = null,
+                )
+              } else {
+                FileExplorerPane(
+                  modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                  side = FilePaneSide.REMOTE,
+                  paneTitle = "远端 ($hostName)",
+                  targetHint = "下载保存：${localPath.ifBlank { localRoots.defaultDropDir.ifBlank { "本机下载目录" } }}",
+                  roots = remoteRoots,
+                  currentPath = remotePath,
+                  listResult = remoteList,
+                  searchQuery = remoteSearch,
+                  selectedPaths = remoteSelected,
+                  loading = if (tunnelHandle <= 0L) tunnelConnecting else remoteLoading,
+                  compactHeight = isCompactHeight,
+                  loadingLabel = if (tunnelHandle <= 0L && tunnelConnecting) {
+                    "正在连接 ${hostName}（P2P / 中继通道）..."
+                  } else {
+                    "正在加载目录..."
+                  },
+                  errorText = if (tunnelHandle <= 0L) {
+                    if (tunnelConnecting) null else (tunnelConnectError ?: "P2P/中继隧道尚未就绪")
+                  } else {
+                    remoteError
+                  },
+                  isDragTargetHighlighted = false,
+                  hoveredFolderPath = null,
+                  dropBannerText = null,
+                  sendButtonLabel = "← 下载",
+                  rowTransferLabel = "下载到本机",
+                  onSearchChange = { remoteSearch = it },
+                  onNavigate = { target -> refreshRemote(target) },
+                  onRefresh = {
+                    if (tunnelHandle <= 0L && onRetryTunnelConnect != null) {
+                      onRetryTunnelConnect()
+                    } else {
+                      refreshRemote()
+                    }
+                  },
+                  onToggleSelectAll = { visibleEntries ->
+                    val selectable = visibleEntries.filter { !it.isDrive }.map { it.path }.toSet()
+                    remoteSelected = if (remoteSelected.containsAll(selectable) && selectable.isNotEmpty()) {
+                      emptySet()
+                    } else {
+                      selectable
+                    }
+                  },
+                  onClearSelection = { remoteSelected = emptySet() },
+                  onToggleEntrySelect = { entry ->
+                    if (!entry.isDrive) {
+                      remoteSelected = if (entry.path in remoteSelected) {
+                        remoteSelected - entry.path
+                      } else {
+                        remoteSelected + entry.path
+                      }
+                    }
+                  },
+                  onOpenMkdir = {
+                    if (remotePath.isNotBlank()) {
+                      modalDialog = FileModalDialog.Mkdir(FilePaneSide.REMOTE, remotePath)
+                    }
+                  },
+                  onOpenRename = { entry -> modalDialog = FileModalDialog.Rename(FilePaneSide.REMOTE, entry) },
+                  onOpenDelete = { entries -> modalDialog = FileModalDialog.DeleteConfirm(FilePaneSide.REMOTE, entries) },
+                  onSendPaths = { paths ->
+                    startTransfer(
+                      sourceSide = FilePaneSide.REMOTE,
+                      sourcePaths = paths,
+                      destDir = localPath.ifBlank { localRoots.defaultDropDir },
+                      destLabel = localPath.ifBlank { "本机下载目录" },
+                    )
+                  },
+                  onRegisterFolderBounds = { _, _, _ -> },
+                  onStartCrossPaneDrag = null,
+                  onUpdateCrossPaneDrag = null,
+                  onFinishCrossPaneDrag = null,
+                  onCancelCrossPaneDrag = null,
+                )
+              }
             }
           }
         }
-      }
 
-      // Collapsible bottom transfer queue dock
-      TransferQueueDock(
-        tasks = tasks,
-        expanded = queueExpanded,
-        onToggleExpanded = { queueExpanded = !queueExpanded },
-        onCancelTask = { taskId ->
-          coroutineScope.launch {
-            val res = withContext(Dispatchers.IO) { tunnelManager.fileCancelTransfer(tunnelHandle, taskId) }
-            res.onFailure { showBanner(it.message ?: "取消失败", isError = true) }
-            syncTransfersOnce(triggerMediaScanAndRefresh = false)
-          }
-        },
-        onRetryTask = { taskId ->
-          coroutineScope.launch {
-            val res = withContext(Dispatchers.IO) { tunnelManager.fileRetryTransfer(tunnelHandle, taskId) }
-            res.onFailure { showBanner(it.message ?: "重试失败", isError = true) }
-            syncTransfersOnce(triggerMediaScanAndRefresh = true)
-          }
-        },
-        onClearFinished = {
-          coroutineScope.launch {
-            val res = withContext(Dispatchers.IO) { tunnelManager.fileClearFinishedTransfers(tunnelHandle) }
-            res.onSuccess { remaining -> tasks = remaining }
-            res.onFailure { showBanner(it.message ?: "清理失败", isError = true) }
-          }
-        },
-      )
+        // Collapsible bottom transfer queue dock
+        TransferQueueDock(
+          tasks = tasks,
+          expanded = queueExpanded,
+          compactHeight = isCompactHeight,
+          supportsDragHint = isDualPane,
+          onToggleExpanded = { queueExpanded = !queueExpanded },
+          onCancelTask = { taskId ->
+            coroutineScope.launch {
+              val res = withContext(Dispatchers.IO) { tunnelManager.fileCancelTransfer(tunnelHandle, taskId) }
+              res.onFailure { showBanner(it.message ?: "取消失败", isError = true) }
+              syncTransfersOnce(triggerMediaScanAndRefresh = false)
+            }
+          },
+          onRetryTask = { taskId ->
+            coroutineScope.launch {
+              val res = withContext(Dispatchers.IO) { tunnelManager.fileRetryTransfer(tunnelHandle, taskId) }
+              res.onFailure { showBanner(it.message ?: "重试失败", isError = true) }
+              syncTransfersOnce(triggerMediaScanAndRefresh = true)
+            }
+          },
+          onClearFinished = {
+            coroutineScope.launch {
+              val res = withContext(Dispatchers.IO) { tunnelManager.fileClearFinishedTransfers(tunnelHandle) }
+              res.onSuccess { remaining -> tasks = remaining }
+              res.onFailure { showBanner(it.message ?: "清理失败", isError = true) }
+            }
+          },
+        )
+      }
     }
 
     // Floating drag-and-drop ghost pill following finger/cursor
@@ -1335,101 +1384,265 @@ private fun FileTransferHeaderBar(
   connectionStatus: Pair<String, Color>?,
   conflictPolicy: FileConflictPolicy,
   showHidden: Boolean,
-  activeTaskCount: Int,
-  totalTaskCount: Int,
-  queueExpanded: Boolean,
-  onCycleConflictPolicy: () -> Unit,
-  onToggleShowHidden: () -> Unit,
+  compactHeight: Boolean,
+  compactWidth: Boolean,
+  onSelectConflictPolicy: (FileConflictPolicy) -> Unit,
+  onSetShowHidden: (Boolean) -> Unit,
   onSystemPickerUpload: () -> Unit,
-  onToggleQueue: () -> Unit,
   onRefreshAll: () -> Unit,
   onClose: () -> Unit,
 ) {
+  var menuExpanded by remember { mutableStateOf(false) }
+  val hasNonDefaultPref = showHidden || conflictPolicy != FileConflictPolicy.RENAME
+
   Row(
     modifier = Modifier
       .fillMaxWidth()
       .background(SurfaceBase)
-      .padding(horizontal = 12.dp, vertical = 9.dp),
+      .padding(
+        horizontal = if (compactHeight) 10.dp else 12.dp,
+        vertical = if (compactHeight) 5.dp else 8.dp,
+      ),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     Surface(
       color = SurfaceElevated,
       border = BorderStroke(1.dp, HairlineBorder),
-      shape = RoundedCornerShape(9.dp),
+      shape = RoundedCornerShape(8.dp),
       modifier = Modifier.clickable(onClick = onClose),
     ) {
       Row(
-        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        modifier = Modifier.padding(
+          horizontal = if (compactHeight) 8.dp else 10.dp,
+          vertical = if (compactHeight) 5.dp else 6.dp,
+        ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
-        MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_LEFT, tint = TextPrimary, modifier = Modifier.size(14.dp))
-        Text(text = closeButtonLabel, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-      }
-    }
-
-    Column(
-      modifier = Modifier.weight(1f),
-      verticalArrangement = Arrangement.spacedBy(1.dp),
-    ) {
-      Text(
-        text = "文件传输 · $hostName",
-        color = TextPrimary,
-        fontSize = 14.sp,
-        fontWeight = FontWeight.SemiBold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      if (connectionStatus != null) {
+        MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_LEFT, tint = TextPrimary, modifier = Modifier.size(13.dp))
         Text(
-          text = connectionStatus.first,
-          color = connectionStatus.second,
-          fontSize = 10.sp,
+          text = closeButtonLabel,
+          color = TextPrimary,
+          fontSize = 12.sp,
           fontWeight = FontWeight.Medium,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
         )
       }
     }
 
+    if (compactHeight && !compactWidth) {
+      // Inline title + connection badge in compact landscape to reclaim vertical room
+      Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text = "文件传输 · $hostName",
+          color = TextPrimary,
+          fontSize = 13.5.sp,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (connectionStatus != null) {
+          ConnectionStatusPill(text = connectionStatus.first, tint = connectionStatus.second)
+        }
+      }
+    } else {
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Text(
+          text = "文件传输 · $hostName",
+          color = TextPrimary,
+          fontSize = 14.sp,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (connectionStatus != null) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Box(
+              modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(connectionStatus.second),
+            )
+            Text(
+              text = connectionStatus.first,
+              color = connectionStatus.second,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+      }
+    }
+
     Row(
-      modifier = Modifier.horizontalScroll(rememberScrollState()),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      HeaderActionChip(
-        label = "冲突: ${conflictPolicy.label}",
-        highlighted = false,
-        onClick = onCycleConflictPolicy,
-      )
-      HeaderActionChip(
-        label = if (showHidden) "隐藏文件: 显示" else "隐藏文件: 隐藏",
-        highlighted = showHidden,
-        onClick = onToggleShowHidden,
-      )
-      HeaderActionChip(
-        label = "通过系统文件选择",
-        highlighted = false,
-        onClick = onSystemPickerUpload,
-      )
-      HeaderActionChip(
-        label = when {
-          activeTaskCount > 0 -> "传输中 ($activeTaskCount)"
-          totalTaskCount > 0 -> "传输记录 ($totalTaskCount)"
-          else -> "传输队列"
-        },
-        highlighted = queueExpanded || activeTaskCount > 0,
-        onClick = onToggleQueue,
-      )
       Surface(
         color = SurfaceSubtle,
         border = BorderStroke(1.dp, HairlineBorder),
         shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.clickable(onClick = onRefreshAll),
+        modifier = Modifier.clickable(onClick = onSystemPickerUpload),
       ) {
-        Box(modifier = Modifier.padding(7.dp), contentAlignment = Alignment.Center) {
-          MinimalVectorIcon(glyph = MinimalGlyph.REFRESH, tint = TextPrimary, modifier = Modifier.size(15.dp))
+        Row(
+          modifier = Modifier.padding(
+            horizontal = if (compactWidth) 8.dp else 9.dp,
+            vertical = if (compactHeight) 5.dp else 6.dp,
+          ),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          PaneActionVectorIcon(glyph = PaneActionGlyph.UPLOAD, tint = TextPrimary, modifier = Modifier.size(13.dp))
+          Text(
+            text = if (compactWidth) "选文件" else "选系统文件",
+            color = TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+          )
+        }
+      }
+
+      Box {
+        Surface(
+          color = if (menuExpanded || hasNonDefaultPref) SurfaceElevated else SurfaceSubtle,
+          border = BorderStroke(
+            width = 1.dp,
+            color = if (hasNonDefaultPref) BorderStrong else HairlineBorder,
+          ),
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier.clickable { menuExpanded = true },
+        ) {
+          Row(
+            modifier = Modifier.padding(
+              horizontal = if (compactWidth) 8.dp else 9.dp,
+              vertical = if (compactHeight) 5.dp else 6.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            PaneActionVectorIcon(glyph = PaneActionGlyph.SLIDERS, tint = TextPrimary, modifier = Modifier.size(13.dp))
+            if (!compactWidth) {
+              Text(
+                text = "偏好",
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+              )
+            }
+            if (hasNonDefaultPref) {
+              Box(
+                modifier = Modifier
+                  .size(6.dp)
+                  .clip(CircleShape)
+                  .background(StatusWarning),
+              )
+            }
+          }
+        }
+
+        DropdownMenu(
+          expanded = menuExpanded,
+          onDismissRequest = { menuExpanded = false },
+          containerColor = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+          shape = RoundedCornerShape(10.dp),
+        ) {
+          Text(
+            text = "同名冲突处理",
+            color = TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+          )
+          FileConflictPolicy.entries.forEach { policy ->
+            val selected = conflictPolicy == policy
+            DropdownMenuItem(
+              text = {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = if (selected) "✓" else " ",
+                    color = AccentWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                  )
+                  Text(
+                    text = policy.label,
+                    color = if (selected) TextPrimary else TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                  )
+                }
+              },
+              onClick = {
+                menuExpanded = false
+                if (!selected) onSelectConflictPolicy(policy)
+              },
+            )
+          }
+          HorizontalDivider(color = HairlineBorder, modifier = Modifier.padding(vertical = 4.dp))
+          DropdownMenuItem(
+            text = {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Text(
+                  text = "隐藏文件",
+                  color = TextPrimary,
+                  fontSize = 12.sp,
+                  modifier = Modifier.weight(1f),
+                )
+                Surface(
+                  color = if (showHidden) AccentWhite else SurfaceElevated,
+                  shape = RoundedCornerShape(5.dp),
+                ) {
+                  Text(
+                    text = if (showHidden) "已显示" else "已隐藏",
+                    color = if (showHidden) AccentOnWhite else TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
+            },
+            onClick = {
+              menuExpanded = false
+              onSetShowHidden(!showHidden)
+            },
+          )
+          DropdownMenuItem(
+            text = {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                MinimalVectorIcon(glyph = MinimalGlyph.REFRESH, tint = TextSecondary, modifier = Modifier.size(13.dp))
+                Text(text = "刷新双端目录", color = TextPrimary, fontSize = 12.sp)
+              }
+            },
+            onClick = {
+              menuExpanded = false
+              onRefreshAll()
+            },
+          )
         }
       }
     }
@@ -1437,24 +1650,35 @@ private fun FileTransferHeaderBar(
 }
 
 @Composable
-private fun HeaderActionChip(
-  label: String,
-  highlighted: Boolean,
-  onClick: () -> Unit,
+private fun ConnectionStatusPill(
+  text: String,
+  tint: Color,
 ) {
   Surface(
-    color = if (highlighted) AccentWhite else SurfaceSubtle,
-    border = BorderStroke(1.dp, if (highlighted) AccentWhite else HairlineBorder),
-    shape = RoundedCornerShape(8.dp),
-    modifier = Modifier.clickable(onClick = onClick),
+    color = tint.copy(alpha = 0.12f),
+    border = BorderStroke(1.dp, tint.copy(alpha = 0.30f)),
+    shape = RoundedCornerShape(999.dp),
   ) {
-    Text(
-      text = label,
-      color = if (highlighted) AccentOnWhite else TextSecondary,
-      fontSize = 11.sp,
-      fontWeight = FontWeight.Medium,
-      modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-    )
+    Row(
+      modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(5.dp)
+          .clip(CircleShape)
+          .background(tint),
+      )
+      Text(
+        text = text,
+        color = tint,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
   }
 }
 
@@ -1463,55 +1687,70 @@ private fun PermissionGuidanceBanner(
   localMissing: Boolean,
   localHint: String,
   remoteHint: String,
+  compact: Boolean = false,
   onGrantLocal: () -> Unit,
   onSystemPickerUpload: () -> Unit,
 ) {
   Surface(
     color = StatusWarning.copy(alpha = 0.12f),
     border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
-    shape = RoundedCornerShape(9.dp),
+    shape = RoundedCornerShape(8.dp),
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 12.dp, vertical = 5.dp),
+      .padding(
+        horizontal = if (compact) 8.dp else 12.dp,
+        vertical = if (compact) 3.dp else 5.dp,
+      ),
   ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 8.dp),
+        .padding(
+          horizontal = if (compact) 10.dp else 12.dp,
+          vertical = if (compact) 5.dp else 8.dp,
+        ),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       Column(modifier = Modifier.weight(1f)) {
         Text(
           text = if (localMissing) {
-            localHint.ifBlank { "未授予“所有文件访问权限”，无法完整读写内部存储与外置存储" }
+            localHint.ifBlank { "未授予“所有文件访问权限”，无法完整读写内部与外置存储" }
           } else {
             remoteHint
           },
           color = StatusWarning,
-          fontSize = 12.sp,
+          fontSize = if (compact) 11.sp else 12.sp,
+          maxLines = if (compact) 1 else 2,
+          overflow = TextOverflow.Ellipsis,
         )
-        if (localMissing && remoteHint.isNotBlank()) {
+        if (!compact && localMissing && remoteHint.isNotBlank()) {
           Spacer(modifier = Modifier.height(2.dp))
-          Text(text = "远端提示：$remoteHint", color = TextSecondary, fontSize = 11.sp)
+          Text(
+            text = "远端提示：$remoteHint",
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
         }
       }
       if (localMissing) {
         OutlinedButton(
           onClick = onSystemPickerUpload,
           border = BorderStroke(1.dp, HairlineBorder),
-          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-          modifier = Modifier.height(30.dp),
+          contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
+          modifier = Modifier.height(if (compact) 26.dp else 30.dp),
         ) {
           Text("系统选文件", color = TextPrimary, fontSize = 11.sp)
         }
         Button(
           onClick = onGrantLocal,
           colors = ButtonDefaults.buttonColors(containerColor = AccentWhite, contentColor = AccentOnWhite),
-          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-          modifier = Modifier.height(30.dp),
+          contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
+          modifier = Modifier.height(if (compact) 26.dp else 30.dp),
         ) {
-          Text("授予全盘访问", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+          Text("授予权限", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
         }
       }
     }
@@ -1527,13 +1766,12 @@ private fun CompactSideTabButton(
   onClick: () -> Unit,
 ) {
   Surface(
-    color = if (selected) AccentWhite else SurfaceBase,
-    border = BorderStroke(1.dp, if (selected) AccentWhite else HairlineBorder),
-    shape = RoundedCornerShape(9.dp),
+    color = if (selected) AccentWhite else Color.Transparent,
+    shape = RoundedCornerShape(7.dp),
     modifier = modifier.clickable(onClick = onClick),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.Center,
     ) {
@@ -1548,7 +1786,7 @@ private fun CompactSideTabButton(
       if (badgeCount > 0) {
         Spacer(modifier = Modifier.width(6.dp))
         Surface(
-          color = if (selected) AccentOnWhite.copy(alpha = 0.14f) else SurfaceElevated,
+          color = if (selected) AccentOnWhite.copy(alpha = 0.16f) else SurfaceElevated,
           shape = CircleShape,
         ) {
           Text(
@@ -1569,18 +1807,21 @@ private fun FileExplorerPane(
   modifier: Modifier,
   side: FilePaneSide,
   paneTitle: String,
+  targetHint: String?,
   roots: FileRootsResult,
   currentPath: String,
   listResult: FileListResult,
   searchQuery: String,
   selectedPaths: Set<String>,
   loading: Boolean,
+  compactHeight: Boolean,
   loadingLabel: String = "正在加载目录...",
   errorText: String?,
   isDragTargetHighlighted: Boolean,
   hoveredFolderPath: String?,
   dropBannerText: String?,
   sendButtonLabel: String,
+  rowTransferLabel: String,
   onSearchChange: (String) -> Unit,
   onNavigate: (String) -> Unit,
   onRefresh: () -> Unit,
@@ -1590,13 +1831,18 @@ private fun FileExplorerPane(
   onOpenMkdir: () -> Unit,
   onOpenRename: (FileEntryItem) -> Unit,
   onOpenDelete: (List<FileEntryItem>) -> Unit,
-  onSendSelected: () -> Unit,
+  onSendPaths: (List<String>) -> Unit,
   onRegisterFolderBounds: (String, Rect?, FileEntryItem?) -> Unit,
   onStartCrossPaneDrag: ((FileEntryItem, Offset) -> Unit)?,
   onUpdateCrossPaneDrag: ((Offset) -> Unit)?,
   onFinishCrossPaneDrag: ((FileEntryItem) -> Unit)?,
   onCancelCrossPaneDrag: (() -> Unit)?,
 ) {
+  var searchExpanded by remember(side) { mutableStateOf(false) }
+  var rootMenuExpanded by remember(side) { mutableStateOf(false) }
+  val searchFocusRequester = remember { FocusRequester() }
+  val breadcrumbScrollState = rememberScrollState()
+
   val filteredEntries = remember(listResult.entries, searchQuery) {
     val q = searchQuery.trim()
     if (q.isEmpty()) {
@@ -1605,11 +1851,30 @@ private fun FileExplorerPane(
       listResult.entries.filter { it.name.contains(q, ignoreCase = true) }
     }
   }
+  val selectableFiltered = remember(filteredEntries) {
+    filteredEntries.filter { !it.isDrive }
+  }
+  val allVisibleSelected = remember(selectableFiltered, selectedPaths) {
+    selectableFiltered.isNotEmpty() && selectableFiltered.all { it.path in selectedPaths }
+  }
   val breadcrumbs = remember(currentPath, roots.pathSep) {
     buildBreadcrumbs(currentPath, roots.pathSep)
   }
+  val activeRoot = remember(roots.roots, currentPath, roots.pathSep) {
+    resolveActiveRootItem(roots.roots, currentPath, roots.pathSep)
+  }
   val selectedEntries = remember(listResult.entries, selectedPaths) {
     listResult.entries.filter { it.path in selectedPaths && !it.isDrive }
+  }
+
+  LaunchedEffect(breadcrumbs) {
+    breadcrumbScrollState.animateScrollTo(breadcrumbScrollState.maxValue)
+  }
+  LaunchedEffect(searchExpanded) {
+    if (searchExpanded) {
+      delay(60L)
+      runCatching { searchFocusRequester.requestFocus() }
+    }
   }
 
   Surface(
@@ -1618,153 +1883,234 @@ private fun FileExplorerPane(
       width = if (isDragTargetHighlighted) 1.5.dp else 1.dp,
       color = if (isDragTargetHighlighted) StatusSuccess else HairlineBorder,
     ),
-    shape = RoundedCornerShape(12.dp),
+    shape = RoundedCornerShape(if (compactHeight) 10.dp else 12.dp),
     modifier = modifier,
   ) {
     Box(modifier = Modifier.fillMaxSize()) {
       Column(modifier = Modifier.fillMaxSize()) {
-        // Pane header: title + parent/refresh/mkdir actions
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .background(SurfaceSubtle)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          Text(
-            text = paneTitle,
-            color = TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-          )
-          SmallPaneButton(
-            text = "上一级",
-            enabled = listResult.parentPath.isNotBlank() && listResult.parentPath != currentPath,
-            onClick = { onNavigate(listResult.parentPath) },
-          )
-          SmallPaneButton(
-            text = "新建",
-            enabled = currentPath.isNotBlank(),
-            onClick = onOpenMkdir,
-          )
-          SmallPaneButton(
-            text = "刷新",
-            enabled = !loading,
-            onClick = onRefresh,
-          )
-        }
-
-        // Quick root / drive / desktop chips
-        if (roots.roots.isNotEmpty()) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .horizontalScroll(rememberScrollState())
-              .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            roots.roots.forEach { root ->
-              val isActiveRoot = currentPath == root.path
-              RootQuickChip(
-                root = root,
-                selected = isActiveRoot,
-                onClick = { onNavigate(root.path) },
-              )
-            }
-          }
-        }
-
-        // Breadcrumbs + Filter row
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp)
-            .padding(bottom = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Row(
-            modifier = Modifier
-              .weight(1f)
-              .clip(RoundedCornerShape(7.dp))
-              .background(AppBackground)
-              .border(1.dp, HairlineBorder, RoundedCornerShape(7.dp))
-              .horizontalScroll(rememberScrollState())
-              .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            if (breadcrumbs.isEmpty()) {
-              Text(text = currentPath.ifBlank { "/" }, color = TextSecondary, fontSize = 11.sp)
-            } else {
-              breadcrumbs.forEachIndexed { idx, seg ->
-                if (idx > 0) {
-                  val sep = if (breadcrumbs[idx - 1].label == "/") " " else " / "
-                  Text(text = sep, color = TextMuted, fontSize = 11.sp)
-                }
-                val isLast = idx == breadcrumbs.lastIndex
-                Text(
-                  text = seg.label,
-                  color = if (isLast) TextPrimary else TextSecondary,
-                  fontSize = 11.sp,
-                  fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                  modifier = Modifier.clickable(enabled = !isLast) { onNavigate(seg.fullPath) },
-                )
-              }
-            }
-          }
-
-          PaneSearchBox(
-            query = searchQuery,
-            onQueryChange = onSearchChange,
-            modifier = Modifier.width(128.dp),
-          )
-        }
-
-        // Batch selection action bar
-        AnimatedVisibility(visible = selectedEntries.isNotEmpty()) {
+        // Row 1: contextual bar (normal icon toolbar <-> in-place selection action bar, zero height jump)
+        if (selectedEntries.isNotEmpty()) {
           Row(
             modifier = Modifier
               .fillMaxWidth()
               .background(SurfaceElevated)
-              .padding(horizontal = 10.dp, vertical = 6.dp),
+              .padding(
+                horizontal = if (compactHeight) 8.dp else 10.dp,
+                vertical = if (compactHeight) 4.dp else 6.dp,
+              ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
           ) {
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.CLOSE,
+              contentDescription = "取消选择",
+              compact = compactHeight,
+              onClick = onClearSelection,
+            )
             Text(
-              text = "已选 ${selectedEntries.size} 项",
+              text = "已选 ${selectedEntries.size}",
               color = TextPrimary,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Medium,
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
             )
             Spacer(modifier = Modifier.weight(1f))
-            SmallPaneButton(text = "全选", onClick = { onToggleSelectAll(filteredEntries) })
-            SmallPaneButton(text = "取消", onClick = onClearSelection)
-            if (selectedEntries.size == 1) {
-              SmallPaneButton(text = "重命名", onClick = { onOpenRename(selectedEntries.first()) })
-            }
             SmallPaneButton(
-              text = "删除",
+              text = if (allVisibleSelected) "全不选" else "全选",
+              compact = compactHeight,
+              onClick = { onToggleSelectAll(filteredEntries) },
+            )
+            if (selectedEntries.size == 1) {
+              PaneToolIconButton(
+                glyph = PaneActionGlyph.RENAME,
+                contentDescription = "重命名",
+                compact = compactHeight,
+                onClick = { onOpenRename(selectedEntries.first()) },
+              )
+            }
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.DELETE,
+              contentDescription = "删除",
               danger = true,
+              compact = compactHeight,
               onClick = { onOpenDelete(selectedEntries) },
             )
             Surface(
               color = AccentWhite,
               shape = RoundedCornerShape(7.dp),
-              modifier = Modifier.clickable(onClick = onSendSelected),
+              modifier = Modifier.clickable { onSendPaths(selectedEntries.map { it.path }) },
             ) {
               Text(
                 text = sendButtonLabel,
                 color = AccentOnWhite,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                modifier = Modifier.padding(
+                  horizontal = if (compactHeight) 9.dp else 10.dp,
+                  vertical = if (compactHeight) 4.dp else 5.dp,
+                ),
               )
             }
           }
+        } else {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(SurfaceSubtle)
+              .padding(
+                horizontal = if (compactHeight) 8.dp else 10.dp,
+                vertical = if (compactHeight) 4.dp else 6.dp,
+              ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = paneTitle,
+                color = TextPrimary,
+                fontSize = if (compactHeight) 12.sp else 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (!targetHint.isNullOrBlank()) {
+                Text(
+                  text = targetHint,
+                  color = TextMuted,
+                  fontSize = 10.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.SEARCH,
+              contentDescription = "过滤当前目录",
+              highlighted = searchExpanded || searchQuery.isNotEmpty(),
+              compact = compactHeight,
+              onClick = {
+                if (searchExpanded) {
+                  searchExpanded = false
+                  if (searchQuery.isNotEmpty()) onSearchChange("")
+                } else {
+                  searchExpanded = true
+                }
+              },
+            )
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.PARENT_UP,
+              contentDescription = "上一级",
+              enabled = listResult.parentPath.isNotBlank() && listResult.parentPath != currentPath,
+              compact = compactHeight,
+              onClick = { onNavigate(listResult.parentPath) },
+            )
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.NEW_FOLDER,
+              contentDescription = "新建文件夹",
+              enabled = currentPath.isNotBlank(),
+              compact = compactHeight,
+              onClick = onOpenMkdir,
+            )
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.REFRESH,
+              contentDescription = "刷新",
+              enabled = !loading,
+              compact = compactHeight,
+              onClick = onRefresh,
+            )
+            PaneToolIconButton(
+              glyph = PaneActionGlyph.SELECT_ALL,
+              contentDescription = "全选",
+              enabled = selectableFiltered.isNotEmpty(),
+              highlighted = allVisibleSelected,
+              compact = compactHeight,
+              onClick = { onToggleSelectAll(filteredEntries) },
+            )
+          }
+        }
+
+        // Row 2: Quick root switcher + breadcrumbs
+        if (compactHeight) {
+          // Unified single slim navigation row in compact landscape
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (roots.roots.isNotEmpty()) {
+              RootDropdownChip(
+                activeRoot = activeRoot,
+                roots = roots.roots,
+                expanded = rootMenuExpanded,
+                onToggle = { rootMenuExpanded = true },
+                onDismiss = { rootMenuExpanded = false },
+                onSelectRoot = { root ->
+                  rootMenuExpanded = false
+                  onNavigate(root.path)
+                },
+              )
+            }
+            BreadcrumbBar(
+              breadcrumbs = breadcrumbs,
+              currentPath = currentPath,
+              scrollState = breadcrumbScrollState,
+              compact = true,
+              onNavigate = onNavigate,
+              modifier = Modifier.weight(1f),
+            )
+          }
+        } else {
+          if (roots.roots.isNotEmpty()) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              roots.roots.forEach { root ->
+                RootQuickChip(
+                  root = root,
+                  selected = activeRoot?.path == root.path,
+                  onClick = { onNavigate(root.path) },
+                )
+              }
+            }
+          }
+          BreadcrumbBar(
+            breadcrumbs = breadcrumbs,
+            currentPath = currentPath,
+            scrollState = breadcrumbScrollState,
+            compact = false,
+            onNavigate = onNavigate,
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp)
+              .padding(bottom = 5.dp),
+          )
+        }
+
+        // Row 2.5: Expandable filter bar (shown only on demand)
+        AnimatedVisibility(
+          visible = searchExpanded || searchQuery.isNotEmpty(),
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          PaneSearchBox(
+            query = searchQuery,
+            onQueryChange = onSearchChange,
+            focusRequester = searchFocusRequester,
+            onCollapse = {
+              onSearchChange("")
+              searchExpanded = false
+            },
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = if (compactHeight) 8.dp else 10.dp)
+              .padding(bottom = if (compactHeight) 4.dp else 6.dp),
+          )
         }
 
         HorizontalDivider(color = HairlineBorder)
@@ -1796,18 +2142,19 @@ private fun FileExplorerPane(
             }
             filteredEntries.isEmpty() -> {
               Text(
-                text = if (searchQuery.isNotBlank()) "没有匹配的搜索结果" else "目录为空（可拖拽对端文件到此目录）",
+                text = if (searchQuery.isNotBlank()) "没有匹配“$searchQuery”的文件" else "目录为空（可拖拽对端文件到此目录）",
                 color = TextMuted,
                 fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.Center),
               )
             }
             else -> {
+              val lastIdx = filteredEntries.lastIndex
               LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 4.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
               ) {
-                items(items = filteredEntries, key = { it.path }) { entry ->
+                itemsIndexed(items = filteredEntries, key = { _, it -> it.path }) { idx, entry ->
                   val isSelected = entry.path in selectedPaths
                   val isDropFolderHighlighted =
                     hoveredFolderPath == entry.path && entry.isDir
@@ -1816,6 +2163,8 @@ private fun FileExplorerPane(
                     entry = entry,
                     selected = isSelected,
                     dropHighlighted = isDropFolderHighlighted,
+                    compact = compactHeight,
+                    rowTransferLabel = rowTransferLabel,
                     onClickRow = {
                       if (entry.isDir) {
                         onNavigate(entry.path)
@@ -1824,6 +2173,10 @@ private fun FileExplorerPane(
                       }
                     },
                     onToggleSelect = { onToggleEntrySelect(entry) },
+                    onQuickTransfer = { onSendPaths(listOf(entry.path)) },
+                    onQuickOpen = if (entry.isDir) ({ onNavigate(entry.path) }) else null,
+                    onQuickRename = { onOpenRename(entry) },
+                    onQuickDelete = { onOpenDelete(listOf(entry)) },
                     onRegisterFolderBounds = { bounds ->
                       if (entry.isDir) {
                         onRegisterFolderBounds(entry.path, bounds, if (bounds != null) entry else null)
@@ -1834,6 +2187,12 @@ private fun FileExplorerPane(
                     onFinishCrossPaneDrag = onFinishCrossPaneDrag,
                     onCancelCrossPaneDrag = onCancelCrossPaneDrag,
                   )
+                  if (idx < lastIdx) {
+                    HorizontalDivider(
+                      thickness = 0.5.dp,
+                      color = HairlineBorder.copy(alpha = 0.55f),
+                    )
+                  }
                 }
               }
             }
@@ -1878,13 +2237,186 @@ private fun FileExplorerPane(
 }
 
 @Composable
+private fun RootDropdownChip(
+  activeRoot: FileRootItem?,
+  roots: List<FileRootItem>,
+  expanded: Boolean,
+  onToggle: () -> Unit,
+  onDismiss: () -> Unit,
+  onSelectRoot: (FileRootItem) -> Unit,
+) {
+  Box {
+    Surface(
+      color = AccentWhite,
+      shape = RoundedCornerShape(7.dp),
+      modifier = Modifier.clickable(onClick = onToggle),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = activeRoot?.name ?: "快捷位置",
+          color = AccentOnWhite,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.widthIn(max = 104.dp),
+        )
+        MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_DOWN, tint = AccentOnWhite, modifier = Modifier.size(10.dp))
+      }
+    }
+
+    DropdownMenu(
+      expanded = expanded,
+      onDismissRequest = onDismiss,
+      containerColor = SurfaceBase,
+      border = BorderStroke(1.dp, HairlineBorder),
+      shape = RoundedCornerShape(10.dp),
+    ) {
+      roots.forEach { root ->
+        val selected = activeRoot?.path == root.path
+        DropdownMenuItem(
+          text = {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                text = if (selected) "✓" else " ",
+                color = AccentWhite,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+              )
+              Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                  text = root.name,
+                  color = if (selected) TextPrimary else TextSecondary,
+                  fontSize = 12.sp,
+                  fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                )
+                if (root.totalBytes > 0L) {
+                  Text(
+                    text = "可用 ${formatByteCount(root.freeBytes)} / ${formatByteCount(root.totalBytes)}",
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                  )
+                }
+              }
+            }
+          },
+          onClick = { onSelectRoot(root) },
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun BreadcrumbBar(
+  breadcrumbs: List<BreadcrumbSegment>,
+  currentPath: String,
+  scrollState: androidx.compose.foundation.ScrollState,
+  compact: Boolean,
+  onNavigate: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    modifier = modifier
+      .clip(RoundedCornerShape(7.dp))
+      .background(AppBackground)
+      .border(1.dp, HairlineBorder, RoundedCornerShape(7.dp))
+      .horizontalScroll(scrollState)
+      .padding(horizontal = 8.dp, vertical = if (compact) 4.dp else 5.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    if (breadcrumbs.isEmpty()) {
+      Text(
+        text = currentPath.ifBlank { "/" },
+        color = TextSecondary,
+        fontSize = 11.sp,
+        maxLines = 1,
+      )
+    } else {
+      breadcrumbs.forEachIndexed { idx, seg ->
+        if (idx > 0) {
+          val sep = if (breadcrumbs[idx - 1].label == "/") " " else " / "
+          Text(text = sep, color = TextMuted, fontSize = 11.sp)
+        }
+        val isLast = idx == breadcrumbs.lastIndex
+        Text(
+          text = seg.label,
+          color = if (isLast) TextPrimary else TextSecondary,
+          fontSize = 11.sp,
+          fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+          maxLines = 1,
+          modifier = Modifier.clickable(enabled = !isLast) { onNavigate(seg.fullPath) },
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun PaneToolIconButton(
+  glyph: PaneActionGlyph,
+  contentDescription: String,
+  enabled: Boolean = true,
+  highlighted: Boolean = false,
+  danger: Boolean = false,
+  compact: Boolean = false,
+  onClick: () -> Unit,
+) {
+  val bg = when {
+    highlighted -> AccentWhite
+    else -> SurfaceElevated
+  }
+  val borderColor = when {
+    highlighted -> AccentWhite
+    danger && enabled -> StatusDanger.copy(alpha = 0.45f)
+    else -> HairlineBorder
+  }
+  val tint = when {
+    !enabled -> TextMuted.copy(alpha = 0.45f)
+    highlighted -> AccentOnWhite
+    danger -> StatusDanger
+    else -> TextPrimary
+  }
+  val boxSize = if (compact) 26.dp else 28.dp
+  Surface(
+    color = bg,
+    border = BorderStroke(1.dp, borderColor),
+    shape = RoundedCornerShape(7.dp),
+    modifier = Modifier
+      .size(boxSize)
+      .clickable(enabled = enabled, onClick = onClick),
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      if (glyph == PaneActionGlyph.REFRESH) {
+        MinimalVectorIcon(glyph = MinimalGlyph.REFRESH, tint = tint, modifier = Modifier.size(13.dp))
+      } else {
+        PaneActionVectorIcon(glyph = glyph, tint = tint, modifier = Modifier.size(13.dp))
+      }
+    }
+  }
+}
+
+@Composable
 private fun FileEntryRowItem(
   side: FilePaneSide,
   entry: FileEntryItem,
   selected: Boolean,
   dropHighlighted: Boolean,
+  compact: Boolean,
+  rowTransferLabel: String,
   onClickRow: () -> Unit,
   onToggleSelect: () -> Unit,
+  onQuickTransfer: () -> Unit,
+  onQuickOpen: (() -> Unit)?,
+  onQuickRename: () -> Unit,
+  onQuickDelete: () -> Unit,
   onRegisterFolderBounds: (Rect?) -> Unit,
   onStartCrossPaneDrag: ((FileEntryItem, Offset) -> Unit)?,
   onUpdateCrossPaneDrag: ((Offset) -> Unit)?,
@@ -1892,6 +2424,7 @@ private fun FileEntryRowItem(
   onCancelCrossPaneDrag: (() -> Unit)?,
 ) {
   val haptic = LocalHapticFeedback.current
+  var rowMenuExpanded by remember(entry.path) { mutableStateOf(false) }
   var rowBounds by remember(entry.path) { mutableStateOf<Rect?>(null) }
   val liveRowBounds by rememberUpdatedState(rowBounds)
   val liveEntry by rememberUpdatedState(entry)
@@ -1963,30 +2496,38 @@ private fun FileEntryRowItem(
         },
       )
       .clickable(onClick = onClickRow)
-      .padding(horizontal = 10.dp, vertical = 8.dp),
+      .padding(start = 4.dp, end = 6.dp, top = if (compact) 4.dp else 6.dp, bottom = if (compact) 4.dp else 6.dp),
     verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    horizontalArrangement = Arrangement.spacedBy(4.dp),
   ) {
+    // Enlarged touch zone wrapping the visual checkbox for reliable phone taps
     if (!entry.isDrive) {
-      SelectionCheckBox(
-        checked = selected,
-        onClick = onToggleSelect,
-      )
+      Box(
+        modifier = Modifier
+          .size(if (compact) 28.dp else 32.dp)
+          .clip(RoundedCornerShape(6.dp))
+          .clickable(onClick = onToggleSelect),
+        contentAlignment = Alignment.Center,
+      ) {
+        SelectionCheckBox(checked = selected)
+      }
     } else {
-      Spacer(modifier = Modifier.width(18.dp))
+      Spacer(modifier = Modifier.width(if (compact) 28.dp else 32.dp))
     }
 
     FileTypeVectorIcon(
       isDrive = entry.isDrive,
       isDir = entry.isDir,
-      modifier = Modifier.size(18.dp),
+      modifier = Modifier.size(if (compact) 16.dp else 18.dp),
     )
+
+    Spacer(modifier = Modifier.width(4.dp))
 
     Column(modifier = Modifier.weight(1f)) {
       Text(
         text = entry.name,
         color = TextPrimary,
-        fontSize = 13.sp,
+        fontSize = if (compact) 12.5.sp else 13.sp,
         fontWeight = if (entry.isDir) FontWeight.Medium else FontWeight.Normal,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -2019,28 +2560,112 @@ private fun FileEntryRowItem(
     }
 
     if (entry.isDir) {
-      MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_RIGHT, tint = TextMuted, modifier = Modifier.size(12.dp))
+      MinimalVectorIcon(glyph = MinimalGlyph.CHEVRON_RIGHT, tint = TextMuted, modifier = Modifier.size(11.dp))
+    }
+
+    if (!entry.isDrive) {
+      Box {
+        Box(
+          modifier = Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { rowMenuExpanded = true },
+          contentAlignment = Alignment.Center,
+        ) {
+          PaneActionVectorIcon(glyph = PaneActionGlyph.MORE_VERT, tint = TextMuted, modifier = Modifier.size(14.dp))
+        }
+        DropdownMenu(
+          expanded = rowMenuExpanded,
+          onDismissRequest = { rowMenuExpanded = false },
+          containerColor = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+          shape = RoundedCornerShape(10.dp),
+        ) {
+          DropdownMenuItem(
+            text = {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                PaneActionVectorIcon(
+                  glyph = if (side == FilePaneSide.LOCAL) PaneActionGlyph.UPLOAD else PaneActionGlyph.DOWNLOAD,
+                  tint = TextPrimary,
+                  modifier = Modifier.size(13.dp),
+                )
+                Text(
+                  text = rowTransferLabel,
+                  color = TextPrimary,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+            },
+            onClick = {
+              rowMenuExpanded = false
+              onQuickTransfer()
+            },
+          )
+          if (onQuickOpen != null) {
+            DropdownMenuItem(
+              text = {
+                Text(text = "打开目录", color = TextSecondary, fontSize = 12.sp)
+              },
+              onClick = {
+                rowMenuExpanded = false
+                onQuickOpen()
+              },
+            )
+          }
+          HorizontalDivider(color = HairlineBorder, modifier = Modifier.padding(vertical = 2.dp))
+          DropdownMenuItem(
+            text = {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                PaneActionVectorIcon(glyph = PaneActionGlyph.RENAME, tint = TextSecondary, modifier = Modifier.size(13.dp))
+                Text(text = "重命名", color = TextPrimary, fontSize = 12.sp)
+              }
+            },
+            onClick = {
+              rowMenuExpanded = false
+              onQuickRename()
+            },
+          )
+          DropdownMenuItem(
+            text = {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                PaneActionVectorIcon(glyph = PaneActionGlyph.DELETE, tint = StatusDanger, modifier = Modifier.size(13.dp))
+                Text(text = "删除", color = StatusDanger, fontSize = 12.sp)
+              }
+            },
+            onClick = {
+              rowMenuExpanded = false
+              onQuickDelete()
+            },
+          )
+        }
+      }
     }
   }
 }
 
 @Composable
-private fun SelectionCheckBox(
-  checked: Boolean,
-  onClick: () -> Unit,
-) {
+private fun SelectionCheckBox(checked: Boolean) {
   Box(
     modifier = Modifier
-      .size(18.dp)
+      .size(17.dp)
       .clip(RoundedCornerShape(5.dp))
       .background(if (checked) AccentWhite else Color.Transparent)
-      .border(1.3.dp, if (checked) AccentWhite else BorderStrong, RoundedCornerShape(5.dp))
-      .clickable(onClick = onClick),
+      .border(1.3.dp, if (checked) AccentWhite else BorderStrong, RoundedCornerShape(5.dp)),
     contentAlignment = Alignment.Center,
   ) {
     if (checked) {
       val checkTint = AccentOnWhite
-      Canvas(modifier = Modifier.size(11.dp)) {
+      Canvas(modifier = Modifier.size(10.dp)) {
         val p = Path().apply {
           moveTo(size.width * 0.14f, size.height * 0.52f)
           lineTo(size.width * 0.42f, size.height * 0.82f)
@@ -2051,6 +2676,152 @@ private fun SelectionCheckBox(
           color = checkTint,
           style = Stroke(width = 2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun PaneActionVectorIcon(
+  glyph: PaneActionGlyph,
+  tint: Color,
+  modifier: Modifier = Modifier,
+) {
+  Canvas(modifier = modifier) {
+    val w = size.width
+    val h = size.height
+    val strokePx = (minOf(w, h) * 0.11f).coerceAtLeast(1.8f)
+    val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    when (glyph) {
+      PaneActionGlyph.SEARCH -> {
+        drawCircle(
+          color = tint,
+          radius = w * 0.28f,
+          center = Offset(w * 0.42f, h * 0.42f),
+          style = stroke,
+        )
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.63f, h * 0.63f),
+          end = Offset(w * 0.86f, h * 0.86f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+      }
+      PaneActionGlyph.PARENT_UP -> {
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.50f, h * 0.82f),
+          end = Offset(w * 0.50f, h * 0.22f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+        val p = Path().apply {
+          moveTo(w * 0.24f, h * 0.46f)
+          lineTo(w * 0.50f, h * 0.20f)
+          lineTo(w * 0.76f, h * 0.46f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+      PaneActionGlyph.NEW_FOLDER -> {
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.50f, h * 0.18f),
+          end = Offset(w * 0.50f, h * 0.82f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+        drawLine(
+          color = tint,
+          start = Offset(w * 0.18f, h * 0.50f),
+          end = Offset(w * 0.82f, h * 0.50f),
+          strokeWidth = strokePx,
+          cap = StrokeCap.Round,
+        )
+      }
+      PaneActionGlyph.REFRESH -> {
+        drawArc(
+          color = tint,
+          startAngle = -55f,
+          sweepAngle = 290f,
+          useCenter = false,
+          topLeft = Offset(w * 0.16f, h * 0.16f),
+          size = Size(w * 0.68f, h * 0.68f),
+          style = stroke,
+        )
+      }
+      PaneActionGlyph.SELECT_ALL -> {
+        drawRoundRect(
+          color = tint,
+          topLeft = Offset(w * 0.14f, h * 0.14f),
+          size = Size(w * 0.72f, h * 0.72f),
+          cornerRadius = CornerRadius(w * 0.14f, w * 0.14f),
+          style = stroke,
+        )
+        val p = Path().apply {
+          moveTo(w * 0.30f, h * 0.52f)
+          lineTo(w * 0.44f, h * 0.67f)
+          lineTo(w * 0.72f, h * 0.35f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+      PaneActionGlyph.MORE_VERT -> {
+        val r = w * 0.085f
+        drawCircle(color = tint, radius = r, center = Offset(w * 0.50f, h * 0.22f))
+        drawCircle(color = tint, radius = r, center = Offset(w * 0.50f, h * 0.50f))
+        drawCircle(color = tint, radius = r, center = Offset(w * 0.50f, h * 0.78f))
+      }
+      PaneActionGlyph.SLIDERS -> {
+        drawLine(color = tint, start = Offset(w * 0.14f, h * 0.30f), end = Offset(w * 0.86f, h * 0.30f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        drawCircle(color = tint, radius = w * 0.10f, center = Offset(w * 0.36f, h * 0.30f))
+        drawLine(color = tint, start = Offset(w * 0.14f, h * 0.70f), end = Offset(w * 0.86f, h * 0.70f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        drawCircle(color = tint, radius = w * 0.10f, center = Offset(w * 0.66f, h * 0.70f))
+      }
+      PaneActionGlyph.CLOSE -> {
+        drawLine(color = tint, start = Offset(w * 0.24f, h * 0.24f), end = Offset(w * 0.76f, h * 0.76f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        drawLine(color = tint, start = Offset(w * 0.76f, h * 0.24f), end = Offset(w * 0.24f, h * 0.76f), strokeWidth = strokePx, cap = StrokeCap.Round)
+      }
+      PaneActionGlyph.RENAME -> {
+        val p = Path().apply {
+          moveTo(w * 0.20f, h * 0.80f)
+          lineTo(w * 0.28f, h * 0.58f)
+          lineTo(w * 0.68f, h * 0.18f)
+          lineTo(w * 0.82f, h * 0.32f)
+          lineTo(w * 0.42f, h * 0.72f)
+          close()
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+      PaneActionGlyph.DELETE -> {
+        drawLine(color = tint, start = Offset(w * 0.18f, h * 0.28f), end = Offset(w * 0.82f, h * 0.28f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        drawLine(color = tint, start = Offset(w * 0.38f, h * 0.16f), end = Offset(w * 0.62f, h * 0.16f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        val p = Path().apply {
+          moveTo(w * 0.28f, h * 0.28f)
+          lineTo(w * 0.32f, h * 0.82f)
+          lineTo(w * 0.68f, h * 0.82f)
+          lineTo(w * 0.72f, h * 0.28f)
+        }
+        drawPath(p, color = tint, style = stroke)
+      }
+      PaneActionGlyph.UPLOAD -> {
+        drawLine(color = tint, start = Offset(w * 0.50f, h * 0.72f), end = Offset(w * 0.50f, h * 0.18f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        val p = Path().apply {
+          moveTo(w * 0.26f, h * 0.42f)
+          lineTo(w * 0.50f, h * 0.18f)
+          lineTo(w * 0.74f, h * 0.42f)
+        }
+        drawPath(p, color = tint, style = stroke)
+        drawLine(color = tint, start = Offset(w * 0.20f, h * 0.84f), end = Offset(w * 0.80f, h * 0.84f), strokeWidth = strokePx, cap = StrokeCap.Round)
+      }
+      PaneActionGlyph.DOWNLOAD -> {
+        drawLine(color = tint, start = Offset(w * 0.50f, h * 0.16f), end = Offset(w * 0.50f, h * 0.70f), strokeWidth = strokePx, cap = StrokeCap.Round)
+        val p = Path().apply {
+          moveTo(w * 0.26f, h * 0.46f)
+          lineTo(w * 0.50f, h * 0.70f)
+          lineTo(w * 0.74f, h * 0.46f)
+        }
+        drawPath(p, color = tint, style = stroke)
+        drawLine(color = tint, start = Offset(w * 0.20f, h * 0.84f), end = Offset(w * 0.80f, h * 0.84f), strokeWidth = strokePx, cap = StrokeCap.Round)
       }
     }
   }
@@ -2162,6 +2933,7 @@ private fun SmallPaneButton(
   text: String,
   enabled: Boolean = true,
   danger: Boolean = false,
+  compact: Boolean = false,
   onClick: () -> Unit,
 ) {
   val fg = when {
@@ -2181,7 +2953,10 @@ private fun SmallPaneButton(
       color = fg,
       fontSize = 11.sp,
       fontWeight = FontWeight.Medium,
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+      modifier = Modifier.padding(
+        horizontal = if (compact) 7.dp else 8.dp,
+        vertical = if (compact) 3.dp else 4.dp,
+      ),
     )
   }
 }
@@ -2190,19 +2965,23 @@ private fun SmallPaneButton(
 private fun PaneSearchBox(
   query: String,
   onQueryChange: (String) -> Unit,
+  focusRequester: FocusRequester,
+  onCollapse: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   Row(
     modifier = modifier
       .clip(RoundedCornerShape(7.dp))
       .background(AppBackground)
-      .border(1.dp, HairlineBorder, RoundedCornerShape(7.dp))
+      .border(1.dp, BorderStrong, RoundedCornerShape(7.dp))
       .padding(horizontal = 8.dp, vertical = 5.dp),
     verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
   ) {
+    PaneActionVectorIcon(glyph = PaneActionGlyph.SEARCH, tint = TextMuted, modifier = Modifier.size(12.dp))
     Box(modifier = Modifier.weight(1f)) {
       if (query.isEmpty()) {
-        Text("过滤当前目录", color = TextMuted, fontSize = 11.sp)
+        Text("输入文件名关键字过滤...", color = TextMuted, fontSize = 11.sp)
       }
       BasicTextField(
         value = query,
@@ -2210,19 +2989,29 @@ private fun PaneSearchBox(
         singleLine = true,
         textStyle = TextStyle(color = TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.SansSerif),
         cursorBrush = SolidColor(AccentWhite),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .focusRequester(focusRequester),
       )
     }
     if (query.isNotEmpty()) {
       Text(
-        text = "×",
+        text = "清空",
         color = TextSecondary,
-        fontSize = 13.sp,
+        fontSize = 10.5.sp,
         modifier = Modifier
           .clickable { onQueryChange("") }
-          .padding(start = 4.dp),
+          .padding(horizontal = 4.dp),
       )
     }
+    Text(
+      text = "收起",
+      color = TextMuted,
+      fontSize = 10.5.sp,
+      modifier = Modifier
+        .clickable(onClick = onCollapse)
+        .padding(start = 2.dp),
+    )
   }
 }
 
@@ -2230,6 +3019,8 @@ private fun PaneSearchBox(
 private fun TransferQueueDock(
   tasks: List<FileTransferTaskItem>,
   expanded: Boolean,
+  compactHeight: Boolean,
+  supportsDragHint: Boolean,
   onToggleExpanded: () -> Unit,
   onCancelTask: (String) -> Unit,
   onRetryTask: (String) -> Unit,
@@ -2237,6 +3028,13 @@ private fun TransferQueueDock(
 ) {
   val activeTasks = tasks.filter { it.isActive }
   val finishedCount = tasks.count { it.isTerminal }
+  val overallProgress = if (activeTasks.isNotEmpty()) {
+    val sumTotal = activeTasks.sumOf { it.totalBytes }
+    val sumDone = activeTasks.sumOf { it.transferredBytes }
+    if (sumTotal > 0L) (sumDone.toFloat() / sumTotal.toFloat()).coerceIn(0f, 1f) else null
+  } else {
+    null
+  }
 
   Surface(
     color = SurfaceBase,
@@ -2244,38 +3042,63 @@ private fun TransferQueueDock(
     modifier = Modifier.fillMaxWidth(),
   ) {
     Column(modifier = Modifier.fillMaxWidth()) {
+      if (activeTasks.isNotEmpty() && !expanded) {
+        if (overallProgress != null) {
+          LinearProgressIndicator(
+            progress = { overallProgress },
+            color = AccentWhite,
+            trackColor = HairlineBorder,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(2.dp),
+          )
+        } else {
+          LinearProgressIndicator(
+            color = AccentWhite,
+            trackColor = HairlineBorder,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(2.dp),
+          )
+        }
+      }
+
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .clickable(onClick = onToggleExpanded)
-          .padding(horizontal = 12.dp, vertical = 8.dp),
+          .padding(
+            horizontal = if (compactHeight) 10.dp else 12.dp,
+            vertical = if (compactHeight) 5.dp else 8.dp,
+          ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         MinimalVectorIcon(
           glyph = if (expanded) MinimalGlyph.CHEVRON_DOWN else MinimalGlyph.CHEVRON_RIGHT,
           tint = TextSecondary,
-          modifier = Modifier.size(12.dp),
+          modifier = Modifier.size(11.dp),
         )
         Text(
           text = when {
             activeTasks.isNotEmpty() -> {
               val speed = activeTasks.sumOf { it.speedBytesPerSec }
               val curName = activeTasks.first().currentFile.ifBlank { activeTasks.first().displayName }
-              "传输队列：${activeTasks.size} 个进行中 · $curName" +
-                if (speed > 0L) " (${formatByteCount(speed)}/s)" else ""
+              "传输中 (${activeTasks.size}) · $curName" +
+                if (speed > 0L) " · ${formatByteCount(speed)}/s" else ""
             }
-            tasks.isNotEmpty() -> "传输队列：共 ${tasks.size} 条记录（已完成/已结束）"
-            else -> "传输队列：暂无传输任务 · 长按文件并拖到对端面板即可快速传输"
+            tasks.isNotEmpty() -> "传输记录：${tasks.size} 项（点击查看详情）"
+            supportsDragHint -> "传输队列 · 长按拖拽至对端，或勾选 / 点右侧 ⋮ 传输"
+            else -> "传输队列 · 勾选或点文件右侧 ⋮ 即可上传/下载"
           },
           color = if (activeTasks.isNotEmpty()) TextPrimary else TextSecondary,
-          fontSize = 12.sp,
+          fontSize = if (compactHeight) 11.sp else 12.sp,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f),
         )
         if (finishedCount > 0) {
-          SmallPaneButton(text = "清空已完成", onClick = onClearFinished)
+          SmallPaneButton(text = "清空已完成", compact = compactHeight, onClick = onClearFinished)
         }
       }
 
@@ -2284,16 +3107,16 @@ private fun TransferQueueDock(
           HorizontalDivider(color = HairlineBorder)
           if (tasks.isEmpty()) {
             Text(
-              text = "暂无传输记录。可勾选文件后点击传输按钮，或长按文件跨面板拖拽。",
+              text = "暂无传输记录。可勾选文件后点击传输按钮、点击右侧 ⋮，或长按文件跨面板拖拽。",
               color = TextMuted,
               fontSize = 11.sp,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             )
           } else {
             LazyColumn(
               modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 190.dp),
+                .heightIn(max = if (compactHeight) 130.dp else 190.dp),
               contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -2456,7 +3279,50 @@ private fun NameInputModalDialog(
   )
 }
 
-private fun buildBreadcrumbs(path: String, pathSep: String): List<BreadcrumbSegment> {
+internal fun resolveActiveRootItem(
+  roots: List<FileRootItem>,
+  currentPath: String,
+  pathSep: String,
+): FileRootItem? {
+  val curTrim = currentPath.trim()
+  if (roots.isEmpty() || curTrim.isEmpty()) return null
+  val isWin = pathSep == "\\" || curTrim.contains('\\') || (curTrim.length >= 2 && curTrim[1] == ':')
+  val sepChar = if (isWin) '\\' else '/'
+
+  fun normalize(raw: String): String {
+    val unifiedRaw = if (isWin) raw.trim().replace('/', '\\') else raw.trim()
+    val unified = if (isWin && unifiedRaw.length == 2 && unifiedRaw[1] == ':') "$unifiedRaw\\" else unifiedRaw
+    val noTrail = if (isWin && unified.length == 3 && unified[1] == ':' && unified[2] == '\\') {
+      unified
+    } else if (!isWin && unified == "/") {
+      unified
+    } else {
+      unified.trimEnd(sepChar)
+    }
+    return if (isWin) noTrail.lowercase(Locale.US) else noTrail
+  }
+
+  val normCur = normalize(curTrim)
+  var best: FileRootItem? = null
+  var bestLen = -1
+  for (root in roots) {
+    if (root.path.isBlank()) continue
+    val normRoot = normalize(root.path)
+    val matches = when {
+      normCur == normRoot -> true
+      normRoot == "/" || (isWin && normRoot.length == 3 && normRoot[1] == ':' && normRoot[2] == '\\') ->
+        normCur.startsWith(normRoot)
+      else -> normCur.startsWith("$normRoot$sepChar")
+    }
+    if (matches && normRoot.length > bestLen) {
+      best = root
+      bestLen = normRoot.length
+    }
+  }
+  return best
+}
+
+internal fun buildBreadcrumbs(path: String, pathSep: String): List<BreadcrumbSegment> {
   val trimmed = path.trim()
   if (trimmed.isEmpty()) return emptyList()
   if (pathSep == "\\" || (trimmed.length >= 2 && trimmed[1] == ':')) {
