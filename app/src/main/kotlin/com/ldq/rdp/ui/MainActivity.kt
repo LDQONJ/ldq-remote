@@ -2,6 +2,7 @@ package com.ldq.rdp.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -62,6 +63,11 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    restoreSystemBars()
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
     restoreSystemBars()
   }
 

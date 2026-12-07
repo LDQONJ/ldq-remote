@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -178,13 +179,16 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   var overlayEnabled by remember {
     mutableStateOf(Settings.canDrawOverlays(context))
   }
-  var editingDetailSection by remember { mutableStateOf<ProfileSettingsSection?>(null) }
-  var detailProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
-  var standaloneFileTransferProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
-  var showAddDialog by remember { mutableStateOf(false) }
-  var showPairDialog by remember { mutableStateOf(false) }
-  var showSettingsScreen by remember { mutableStateOf(false) }
-  var startSettingsWithAddDraft by remember { mutableStateOf(false) }
+  var editingDetailSection by rememberSaveable { mutableStateOf<ProfileSettingsSection?>(null) }
+  var detailProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+  var standaloneFileTransferProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+  var showAddDialog by rememberSaveable { mutableStateOf(false) }
+  var showPairDialog by rememberSaveable { mutableStateOf(false) }
+  var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
+  var startSettingsWithAddDraft by rememberSaveable { mutableStateOf(false) }
+  val detailProfile = detailProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+  val standaloneFileTransferProfile =
+    standaloneFileTransferProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val tunnelIdentityDir = remember(context) {
     File(context.applicationContext.filesDir, "ldq-tunnel").absolutePath
   }
@@ -718,8 +722,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       },
     )
   } else if (standaloneFileTransferProfile != null) {
-    val activeTransferTarget = standaloneFileTransferProfile!!
-    val syncedTarget = profiles.firstOrNull { it.id == activeTransferTarget.id } ?: activeTransferTarget
+    val syncedTarget = standaloneFileTransferProfile
     StandaloneFileTransferRoute(
       profile = syncedTarget,
       probeStatus = hostStatuses[syncedTarget.id],
@@ -730,10 +733,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
           val nextList = profiles.map { if (it.id == updated.id) updated else it }
           profiles = nextList
           repository.saveProfiles(nextList)
-          standaloneFileTransferProfile = updated
         }
       },
-      onClose = { standaloneFileTransferProfile = null },
+      onClose = { standaloneFileTransferProfileId = null },
     )
   } else {
   BoxWithConstraints(
@@ -947,7 +949,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
               editingDetailSection = null
               kickFeedbackMessage = null
               kickFeedbackIsError = false
-              detailProfile = selected
+              detailProfileId = selected.id
               triggerProbeAndWallpaperSync(listOf(selected), forceImmediate = true)
             }
 
@@ -1011,7 +1013,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   fun applySavedProfileEdit(
     current: ConnectionProfile,
     saved: ConnectionProfile,
-    updateDetailDialog: Boolean,
   ) {
     val endpointChanged = !saved.tunnelRoom.equals(current.tunnelRoom, ignoreCase = true) ||
       (saved.peerCertFingerprint.isNotBlank() && current.peerCertFingerprint.isNotBlank() &&
@@ -1027,9 +1028,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val updated = profiles.map { if (it.id == cleanSaved.id) cleanSaved else it }
     profiles = updated
     repository.saveProfiles(updated)
-    if (updateDetailDialog && detailProfile?.id == cleanSaved.id) {
-      detailProfile = cleanSaved
-    }
     triggerProbeAndWallpaperSync(updated, forceImmediate = true)
   }
 
@@ -1038,7 +1036,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val currentStatus = hostStatuses[currentDetail.id]
     val launchDetailSession = {
       editingDetailSection = null
-      detailProfile = null
+      detailProfileId = null
       if (isLive) {
         RemoteSessionCoordinator.launchFullscreenFromFloating(context)
       } else {
@@ -1063,7 +1061,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         editingDetailSection = null
         kickFeedbackMessage = null
         kickFeedbackIsError = false
-        detailProfile = null
+        detailProfileId = null
       },
       onConnect = {
         val external = if (isLive) {
@@ -1073,7 +1071,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         }
         if (external.isNotEmpty()) {
           editingDetailSection = null
-          detailProfile = null
+          detailProfileId = null
           pendingTakeoverProfile = currentDetail
           pendingTakeoverControllers = external
         } else {
@@ -1127,8 +1125,8 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       onOpenFileTransfer = {
         if (canOpenStandaloneFileTransfer(currentDetail)) {
           editingDetailSection = null
-          detailProfile = null
-          standaloneFileTransferProfile = currentDetail
+          detailProfileId = null
+          standaloneFileTransferProfileId = currentDetail.id
         }
       },
       onDelete = {
@@ -1146,7 +1144,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         editingDetailSection = null
         kickFeedbackMessage = null
         kickFeedbackIsError = false
-        detailProfile = null
+        detailProfileId = null
       },
     )
 
@@ -1163,13 +1161,13 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         onOpenAppDetailsSettings = openAppDetailsSettings,
         onOpenPoolSettings = {
           editingDetailSection = null
-          detailProfile = null
+          detailProfileId = null
           startSettingsWithAddDraft = relayPoolState.entries.isEmpty()
           showSettingsScreen = true
         },
         onDismiss = { editingDetailSection = null },
         onSave = { saved ->
-          applySavedProfileEdit(currentDetail, saved, updateDetailDialog = true)
+          applySavedProfileEdit(currentDetail, saved)
           editingDetailSection = null
         },
       )

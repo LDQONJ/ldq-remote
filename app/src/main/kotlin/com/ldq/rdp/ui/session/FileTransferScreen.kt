@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -198,21 +199,21 @@ internal fun FileTransferScreen(
   var hasAllFilesPermission by remember {
     mutableStateOf(FileTransferLocalRepository.hasAllFilesPermission(context))
   }
-  var showHidden by remember { mutableStateOf(false) }
-  var conflictPolicy by remember { mutableStateOf(FileConflictPolicy.RENAME) }
-  var phoneActiveSide by remember { mutableStateOf(FilePaneSide.LOCAL) }
-  var queueExpanded by remember { mutableStateOf(false) }
+  var showHidden by rememberSaveable { mutableStateOf(false) }
+  var conflictPolicy by rememberSaveable { mutableStateOf(FileConflictPolicy.RENAME) }
+  var phoneActiveSide by rememberSaveable { mutableStateOf(FilePaneSide.LOCAL) }
+  var queueExpanded by rememberSaveable { mutableStateOf(false) }
 
   var localRoots by remember { mutableStateOf(FileRootsResult(os = "android", pathSep = "/")) }
-  var localPath by remember { mutableStateOf("") }
+  var localPath by rememberSaveable { mutableStateOf("") }
   var localList by remember { mutableStateOf(FileListResult(pathSep = "/")) }
-  var localSearch by remember { mutableStateOf("") }
+  var localSearch by rememberSaveable { mutableStateOf("") }
   var localSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
   var localLoading by remember { mutableStateOf(false) }
   var localError by remember { mutableStateOf<String?>(null) }
 
   var remoteRoots by remember { mutableStateOf(FileRootsResult(os = "windows", pathSep = "\\")) }
-  var remotePath by remember { mutableStateOf("") }
+  var remotePath by rememberSaveable { mutableStateOf("") }
   var remoteList by remember { mutableStateOf(FileListResult(pathSep = "\\")) }
   var remoteSearch by remember { mutableStateOf("") }
   var remoteSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
