@@ -251,11 +251,25 @@ type activeClientSession struct {
 	lastForceRetryAt   time.Time
 	retryNotifyCh      chan struct{}
 	monitorCancel      context.CancelFunc
-	closed             bool
+	closed          bool
+	closedBytesSent uint64
+	closedBytesRecv uint64
+	lastBankedSess  *tunnel.ClientSession
 
 	switchMu       sync.Mutex
 	activeRdpMu    sync.Mutex
 	activeRdpConns map[net.Conn]*tunnel.ClientSession
+}
+
+// bankRetiredSessionLocked accumulates a retired ClientSession's final traffic
+// counters at most once before it is closed or replaced. Caller must hold clientMu.
+func (s *activeClientSession) bankRetiredSessionLocked(sess *tunnel.ClientSession, st tunnel.TunnelStatus) {
+	if s == nil || sess == nil || s.lastBankedSess == sess {
+		return
+	}
+	s.closedBytesSent += st.BytesSent
+	s.closedBytesRecv += st.BytesReceived
+	s.lastBankedSess = sess
 }
 
 func (s *activeClientSession) triggerRetryNow() {
@@ -2018,8 +2032,19 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		}
 	}
 
-	oldHealthy := oldSess != nil && oldSess.Status().Connected
+	var oldStats tunnel.TunnelStatus
+	if oldSess != nil {
+		oldStats = oldSess.Status()
+	}
+	oldHealthy := oldSess != nil && oldStats.Connected
 	if !oldHealthy {
+		if oldSess != nil {
+			a.clientMu.Lock()
+			if a.activeClient == active && !active.closed {
+				active.bankRetiredSessionLocked(oldSess, oldStats)
+			}
+			a.clientMu.Unlock()
+		}
 		if oldCancel != nil {
 			oldCancel()
 		}
@@ -2100,8 +2125,13 @@ func (a *App) rebuildActiveTunnelWithOptions(
 			a.clientMu.Unlock()
 			return err
 		}
+		var retireStats tunnel.TunnelStatus
+		if oldSess != nil && oldHealthy {
+			retireStats = oldSess.Status()
+		}
 		a.clientMu.Lock()
 		if a.activeClient == active && !active.closed {
+			active.bankRetiredSessionLocked(oldSess, retireStats)
 			active.sess = nil
 			active.tunnelCtx = nil
 			active.tunnelCancel = nil
@@ -2113,6 +2143,10 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		return err
 	}
 
+	var retireStats tunnel.TunnelStatus
+	if oldSess != nil && oldHealthy {
+		retireStats = oldSess.Status()
+	}
 	a.clientMu.Lock()
 	if a.activeClient != active || active.closed {
 		a.clientMu.Unlock()
@@ -2120,6 +2154,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		_ = nextSess.Close()
 		return nil
 	}
+	active.bankRetiredSessionLocked(oldSess, retireStats)
 	newPort := nextSess.LocalPort()
 	newStreamPort := nextSess.LocalStreamPort()
 	active.sess = nextSess
@@ -2947,6 +2982,8 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		StartedAtMs:        active.startedAtMs,
 		LastNotice:      active.lastNotice,
 		Error:           active.lastError,
+		BytesSent:       active.closedBytesSent,
+		BytesReceived:   active.closedBytesRecv,
 		PortForwards:    append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...),
 	}
 	if active.fwdHub != nil {
@@ -2988,8 +3025,8 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		view.MinRttMs = st.MinRttMs
 		view.JitterMs = st.JitterMs
 		view.LossPercent = st.LossPercent
-		view.BytesSent = st.BytesSent
-		view.BytesReceived = st.BytesReceived
+		view.BytesSent += st.BytesSent
+		view.BytesReceived += st.BytesReceived
 		view.RelayDisabled = st.RelayDisabled
 		view.CandidateStats = st.CandidateStats
 		if active.fwdHub == nil {

@@ -2121,3 +2121,72 @@ func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
 		t.Fatalf("expected reconnect IPC from ReconnectActiveSession")
 	}
 }
+
+func TestViewerSessionBridgeSampleRatesPreservesWindow(t *testing.T) {
+	b := &viewerSessionBridge{}
+	t0 := time.Unix(1700000000, 0)
+
+	rx0, tx0 := b.sampleRates(t0, 0, 0)
+	if rx0 != 0 || tx0 != 0 {
+		t.Fatalf("expected 0 initial rate, got rx=%d tx=%d", rx0, tx0)
+	}
+
+	// Sub-200ms burst must not advance the baseline window or lose bytes.
+	rxDup, txDup := b.sampleRates(t0.Add(50*time.Millisecond), 120_000, 8_000)
+	if rxDup != 0 || txDup != 0 {
+		t.Fatalf("expected preserved previous rate (0) on sub-200ms burst, got rx=%d tx=%d", rxDup, txDup)
+	}
+
+	// Next valid sample at t0+1s should compute full 8 Mbps across the 1s interval.
+	rx1, tx1 := b.sampleRates(t0.Add(time.Second), 1_000_000, 50_000)
+	if rx1 != 1_000_000 || tx1 != 50_000 {
+		t.Fatalf("expected rx=1000000 tx=50000 at 1s window, got rx=%d tx=%d", rx1, tx1)
+	}
+
+	// Another sub-200ms trigger after non-zero rate must keep 1_000_000 instead of zeroing out.
+	rxBurst, txBurst := b.sampleRates(t0.Add(1100*time.Millisecond), 1_100_000, 55_000)
+	if rxBurst != 1_000_000 || txBurst != 50_000 {
+		t.Fatalf("expected previous non-zero rate preserved on <200ms call, got rx=%d tx=%d", rxBurst, txBurst)
+	}
+
+	// Subsequent 1s tick measures full 1_000_000..2_000_000 delta cleanly.
+	rx2, tx2 := b.sampleRates(t0.Add(2*time.Second), 2_000_000, 100_000)
+	if rx2 != 1_000_000 || tx2 != 50_000 {
+		t.Fatalf("expected rx=1000000 tx=50000 on second 1s window, got rx=%d tx=%d", rx2, tx2)
+	}
+}
+
+func TestBankRetiredSessionLockedAndSnapshotPreservesTraffic(t *testing.T) {
+	sess1 := &tunnel.ClientSession{}
+	sess2 := &tunnel.ClientSession{}
+	active := &activeClientSession{
+		profile: RemoteHostProfile{
+			ID:              "p-traffic",
+			Name:            "Traffic Host",
+			SessionProtocol: SessionProtocolDirectStream,
+			TransportMode:   TransportP2PFirst,
+		},
+		sess: sess1,
+	}
+
+	app := &App{activeClient: active}
+
+	// Bank once; a second bank for the same session pointer must be deduplicated.
+	active.bankRetiredSessionLocked(sess1, tunnel.TunnelStatus{BytesSent: 1_500, BytesReceived: 2_500_000})
+	active.bankRetiredSessionLocked(sess1, tunnel.TunnelStatus{BytesSent: 9_999, BytesReceived: 9_999_999})
+
+	// Simulate brief recovery window when active.sess == nil.
+	active.sess = nil
+	snapMid := app.buildSessionViewSnapshot(active)
+	if snapMid.BytesSent != 1_500 || snapMid.BytesReceived != 2_500_000 {
+		t.Fatalf("expected banked cumulative bytes while sess=nil, got sent=%d recv=%d", snapMid.BytesSent, snapMid.BytesReceived)
+	}
+
+	// Replace with sess2, then retire sess2 too; totals must accumulate monotonically.
+	active.sess = sess2
+	active.bankRetiredSessionLocked(sess2, tunnel.TunnelStatus{BytesSent: 500, BytesReceived: 1_000_000})
+	snapAfter := app.buildSessionViewSnapshot(active)
+	if snapAfter.BytesSent != 2_000 || snapAfter.BytesReceived != 3_500_000 {
+		t.Fatalf("expected cumulative bytes sent=2000 recv=3500000, got sent=%d recv=%d", snapAfter.BytesSent, snapAfter.BytesReceived)
+	}
+}

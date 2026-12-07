@@ -188,10 +188,12 @@ type ClientSession struct {
 	hostUpdatingReason string
 	sessionEndedReason string
 	sessionEndedBy     string
-	prevSent           uint64
-	prevLost       uint64
-	mediaCli       *p2pMediaClient
-	hostLossPct    float64
+	prevSent        uint64
+	prevLost        uint64
+	mediaCli        *p2pMediaClient
+	closedMediaSent uint64
+	closedMediaRecv uint64
+	hostLossPct     float64
 	hostCwndKB     int
 	hostCapKbps    uint32
 	hostRttMs      float64
@@ -3527,6 +3529,13 @@ func (s *ClientSession) LocalStreamPort() int {
 
 func (s *ClientSession) setMediaClient(mc *p2pMediaClient) {
 	s.mu.Lock()
+	if s.mediaCli != nil && s.mediaCli != mc {
+		// Bank wire bytes from retiring/replaced UDP media channels so session
+		// totals remain monotonic across DirectStream media restarts.
+		mSent, mRecv := s.mediaCli.BytesStats()
+		s.closedMediaSent += mSent
+		s.closedMediaRecv += mRecv
+	}
 	s.mediaCli = mc
 	s.mu.Unlock()
 }
@@ -3777,6 +3786,15 @@ func (s *ClientSession) Status() TunnelStatus {
 		mediaMinRttMs = s.mediaMinRttMs
 	}
 	mc := s.mediaCli
+	mediaSent := s.closedMediaSent
+	mediaRecv := s.closedMediaRecv
+	var curMediaRecv uint64
+	if mc != nil {
+		var mSent uint64
+		mSent, curMediaRecv = mc.BytesStats()
+		mediaSent += mSent
+		mediaRecv += curMediaRecv
+	}
 	suggestRelay := s.suggestRelay
 	suggestSwitch := s.suggestSwitch
 	recRoute := s.recRoute
@@ -3836,8 +3854,7 @@ func (s *ClientSession) Status() TunnelStatus {
 	rttOutMs := float64(rtt.Microseconds()) / 1000.0
 	minRttOutMs := float64(minRtt.Microseconds()) / 1000.0
 	if mc != nil && hostRttMs > 0 {
-		_, mRecv := mc.BytesStats()
-		if mRecv > 0 {
+		if curMediaRecv > 0 {
 			rttOutMs = hostRttMs
 		}
 		if mediaMinRttMs > 0 && (minRttOutMs <= 0 || mediaMinRttMs < minRttOutMs) {
@@ -3906,8 +3923,8 @@ func (s *ClientSession) Status() TunnelStatus {
 		CandidateStats:            candStats,
 		DebugNetemPreset:          debugNetemPreset,
 		RelayDisabled:             relayDisabled,
-		BytesSent:                 qStats.BytesSent,
-		BytesReceived:             qStats.BytesReceived,
+		BytesSent:                 qStats.BytesSent + mediaSent,
+		BytesReceived:             qStats.BytesReceived + mediaRecv,
 		HostUpdating:              hostUpdating,
 		HostUpdatingReason:        hostUpdatingReason,
 		SessionEndedReason:        sessionEndedReason,

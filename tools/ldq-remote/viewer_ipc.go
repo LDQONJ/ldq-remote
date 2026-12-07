@@ -164,6 +164,8 @@ type viewerSessionBridge struct {
 	lastStatsAt time.Time
 	lastBytesRx uint64
 	lastBytesTx uint64
+	lastRxBps   uint64
+	lastTxBps   uint64
 }
 
 func newViewerControlToken() string {
@@ -346,28 +348,40 @@ func (b *viewerSessionBridge) sendJSON(v any) {
 	_, _ = c.Write(raw)
 }
 
+// sampleRates computes average RX/TX byte rates since the last valid sample.
+// Sub-200ms duplicate pushes reuse the previous rate without resetting the baseline window.
+func (b *viewerSessionBridge) sampleRates(now time.Time, bytesRx, bytesTx uint64) (rxBps, txBps uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lastStatsAt.IsZero() {
+		b.lastStatsAt = now
+		b.lastBytesRx = bytesRx
+		b.lastBytesTx = bytesTx
+		return 0, 0
+	}
+	dt := now.Sub(b.lastStatsAt).Seconds()
+	if dt < 0.2 {
+		return b.lastRxBps, b.lastTxBps
+	}
+	if bytesRx >= b.lastBytesRx {
+		rxBps = uint64(float64(bytesRx-b.lastBytesRx) / dt)
+	}
+	if bytesTx >= b.lastBytesTx {
+		txBps = uint64(float64(bytesTx-b.lastBytesTx) / dt)
+	}
+	b.lastRxBps = rxBps
+	b.lastTxBps = txBps
+	b.lastStatsAt = now
+	b.lastBytesRx = bytesRx
+	b.lastBytesTx = bytesTx
+	return rxBps, txBps
+}
+
 func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 	if b == nil {
 		return
 	}
-	now := time.Now()
-	var rxBps, txBps uint64
-	b.mu.Lock()
-	if !b.lastStatsAt.IsZero() {
-		dt := now.Sub(b.lastStatsAt).Seconds()
-		if dt >= 0.2 {
-			if view.BytesReceived >= b.lastBytesRx {
-				rxBps = uint64(float64(view.BytesReceived-b.lastBytesRx) / dt)
-			}
-			if view.BytesSent >= b.lastBytesTx {
-				txBps = uint64(float64(view.BytesSent-b.lastBytesTx) / dt)
-			}
-		}
-	}
-	b.lastStatsAt = now
-	b.lastBytesRx = view.BytesReceived
-	b.lastBytesTx = view.BytesSent
-	b.mu.Unlock()
+	rxBps, txBps := b.sampleRates(time.Now(), view.BytesReceived, view.BytesSent)
 
 	routes := make([]viewerRoutePayload, 0, len(view.CandidateStats))
 	for _, c := range view.CandidateStats {
