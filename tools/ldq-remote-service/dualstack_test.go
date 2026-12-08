@@ -626,7 +626,7 @@ func TestControlPacketsOver1452BytesDeliverUntruncatedAndServerReplacesStaleLoca
 	}
 
 	srv.mu.Lock()
-	rm := srv.rooms["restart-room"]
+	rm := srv.roomByNameLocked("restart-room")
 	localsCount := 0
 	if rm != nil && rm.host != nil {
 		localsCount = len(rm.host.locals)

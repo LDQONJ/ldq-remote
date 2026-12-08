@@ -469,7 +469,7 @@ func TestAggressivePunchThroughSimulatedSymmetricNATOnP2POnlyServer(t *testing.T
 	regDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if regOK {
@@ -813,7 +813,7 @@ func TestAggressiveBackgroundUpgradeOverRelayWithPrePunchedHandover(t *testing.T
 	regDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if regOK {
@@ -1116,7 +1116,7 @@ func TestHostSymmetricNATWithConeClientOnP2POnlyServer(t *testing.T) {
 	regDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if regOK {
@@ -1960,7 +1960,7 @@ func TestDeferredNATDetectionSkippedWhenSimpleP2PSucceeds(t *testing.T) {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if regOK {
@@ -2383,7 +2383,7 @@ func TestAggressivePunchConeHostJumpStepCGNATFirstRoundHit(t *testing.T) {
 	regDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv1.mu.Lock()
-		rm := srv1.rooms[room]
+		rm := srv1.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv1.mu.Unlock()
 		if regOK {

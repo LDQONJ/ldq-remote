@@ -51,10 +51,37 @@ class AndroidResolutionPolicyTest {
       AndroidResolutionPolicy.resolveEffectiveOptionMode(AndroidResolutionPolicy.MODE_2560, 1080, 2400),
     )
 
-    // Unknown physical screen exposes all 5 generic labels.
+    // Unknown physical screen exposes all 5 generic labels for controllers.
     val optsUnknown = AndroidResolutionPolicy.buildOptions(0, 0)
     assertEquals(listOf("auto", "1280", "1920", "2560", "native"), optsUnknown.map { it.mode })
     assertEquals("手机原生", optsUnknown.last().label)
+
+    // Host device options represent output ceilings only (no "auto" chip), and migrate legacy "auto" -> "native".
+    assertEquals(
+      listOf("1280", "1920", "2560", "native"),
+      AndroidResolutionPolicy.buildOptions(1440, 3088, forHostDevice = true).map { it.mode },
+    )
+    assertEquals(
+      listOf("1280", "1920", "native"),
+      AndroidResolutionPolicy.buildOptions(1080, 2400, forHostDevice = true).map { it.mode },
+    )
+    assertEquals(
+      listOf("1280", "1920", "2560", "native"),
+      AndroidResolutionPolicy.buildOptions(0, 0, forHostDevice = true).map { it.mode },
+    )
+    assertEquals(
+      AndroidResolutionPolicy.MODE_NATIVE,
+      AndroidResolutionPolicy.normalizeHostCeilingMode("auto"),
+    )
+    assertEquals(
+      AndroidResolutionPolicy.MODE_NATIVE,
+      AndroidResolutionPolicy.resolveEffectiveOptionMode(
+        AndroidResolutionPolicy.MODE_AUTO,
+        1440,
+        3088,
+        forHostDevice = true,
+      ),
+    )
   }
 
   @Test
@@ -108,6 +135,40 @@ class AndroidResolutionPolicyTest {
       clientWireMode = AndroidResolutionPolicy.WIRE_NATIVE,
     )
     assertEquals(896 to 1920, cappedW to cappedH)
+
+    // Host setting NATIVE acts strictly as a ceiling: controller AUTO still scales to viewport.
+    val (nativeHostSmallWinW, nativeHostSmallWinH) = AndroidResolutionPolicy.computeHostTargetDimensions(
+      displayWidth = 1440,
+      displayHeight = 3088,
+      hostResolutionMode = AndroidResolutionPolicy.MODE_NATIVE,
+      clientRequestedWidth = 2560,
+      clientRequestedHeight = 1600,
+      clientWireMode = AndroidResolutionPolicy.WIRE_AUTO,
+    )
+    assertEquals(746 to 1600, nativeHostSmallWinW to nativeHostSmallWinH)
+
+    // With host AUTO, a huge 4K viewport stays capped <= MAX_AUTO_LONG_EDGE (2560) with zero distortion.
+    val (autoLargeWinW, autoLargeWinH) = AndroidResolutionPolicy.computeHostTargetDimensions(
+      displayWidth = 1440,
+      displayHeight = 3088,
+      hostResolutionMode = AndroidResolutionPolicy.MODE_AUTO,
+      clientRequestedWidth = 2160,
+      clientRequestedHeight = 3840,
+      clientWireMode = AndroidResolutionPolicy.WIRE_AUTO,
+    )
+    assertEquals(1192 to 2556, autoLargeWinW to autoLargeWinH)
+    assertTrue(autoLargeWinH <= 2560)
+
+    // With host NATIVE, a huge 4K viewport lets controller AUTO reach full native without cutting small windows.
+    val (nativeHostLargeWinW, nativeHostLargeWinH) = AndroidResolutionPolicy.computeHostTargetDimensions(
+      displayWidth = 1440,
+      displayHeight = 3088,
+      hostResolutionMode = AndroidResolutionPolicy.MODE_NATIVE,
+      clientRequestedWidth = 2160,
+      clientRequestedHeight = 3840,
+      clientWireMode = AndroidResolutionPolicy.WIRE_AUTO,
+    )
+    assertEquals(1440 to 3088, nativeHostLargeWinW to nativeHostLargeWinH)
 
     // Wire request encoding returns 0x0 for auto and exact proportional size for fixed tiers.
     assertEquals(Triple(0, 0, AndroidResolutionPolicy.WIRE_AUTO), AndroidResolutionPolicy.resolveWireRequest("auto", 1440, 3088, 0, 0))

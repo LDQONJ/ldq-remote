@@ -1336,6 +1336,8 @@ void HudOverlay::closePanel() {
   hoverPanelIdx_ = -1;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
+  draggingHeroRow_ = false;
+  heroDragged_ = false;
   expandResPicker_ = false;
   expandScalePicker_ = false;
   if (panelHwnd_) ShowWindow(panelHwnd_, SW_HIDE);
@@ -1355,6 +1357,8 @@ void HudOverlay::closePanelAnimated() {
   hoverPanelIdx_ = -1;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
+  draggingHeroRow_ = false;
+  heroDragged_ = false;
   expandResPicker_ = false;
   expandScalePicker_ = false;
 
@@ -1392,7 +1396,10 @@ void HudOverlay::openPanel() {
   expandScalePicker_ = false;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
+  draggingHeroRow_ = false;
+  heroDragged_ = false;
   panelScrollY_ = 0;
+  heroScrollX_ = 0;
   hoverPanelIdx_ = -1;
   panelAnimActive_ = true;
   panelAnimClosing_ = false;
@@ -1504,6 +1511,13 @@ bool HudOverlay::clickPanelItemAtFractionForTest(const std::wstring& exactLabel,
       int cx = static_cast<int>(item.rc.left) +
                static_cast<int>(std::lround(f * static_cast<float>(std::max<LONG>(0L, item.rc.right - item.rc.left))));
       int cy = (item.rc.top + item.rc.bottom) / 2;
+      if (item.horizontalScroll) {
+        int vpW = max(1, static_cast<int>(heroViewportRc_.right - heroViewportRc_.left));
+        if (cx - heroScrollX_ >= heroViewportRc_.right - 1 || cx - heroScrollX_ < heroViewportRc_.left + 1) {
+          heroScrollX_ = std::clamp(cx - (static_cast<int>(heroViewportRc_.left) + vpW / 2), 0, heroMaxScrollX_);
+        }
+        cx -= heroScrollX_;
+      }
       if (item.scrollable) {
         int viewportH = max(1, panelFooterTop_ - panelHeaderBottom_);
         if (cy - panelScrollY_ > panelFooterTop_ - 2 || cy - panelScrollY_ < panelHeaderBottom_ + 2) {
@@ -1676,6 +1690,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   panelSegTracks_.clear();
   panelTexts_.clear();
   panelStaticRoutes_.clear();
+  heroViewportRc_ = {};
+  heroMaxScrollX_ = 0;
 
   int clientW = 1280;
   int clientH = 800;
@@ -1686,10 +1702,10 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     if (rc.bottom > rc.top) clientH = rc.bottom - rc.top;
   }
 
-  bool wide = clientW >= scalePx(720, dpi);
-  int targetW = wide ? scalePx(380, dpi) : scalePx(352, dpi);
-  panelW_ = std::clamp(targetW, min(scalePx(310, dpi), max(280, clientW - scalePx(20, dpi))),
-                       max(scalePx(310, dpi), clientW - scalePx(20, dpi)));
+  int workX = 0, workY = 0, workW = 1920, workH = 1080;
+  queryOwnerMonitorWorkRect(workX, workY, workW, workH);
+  const bool dockOutside = isPanelDockedOutsideRight(clientW, dpi);
+  panelW_ = hud_fmt::computeControlPanelWidth(dockOutside, clientW, workW, dpi);
   int pad = scalePx(12, dpi);
   int contentW = panelW_ - pad * 2;
   bool isStream = (cfg_.sessionProtocol == "DIRECT_STREAM");
@@ -1794,6 +1810,42 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   // --- Scrollable Content ---
   auto fmtChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
   auto fmtTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+  auto fmtSubSingle = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+  auto fmtSubWrapPanel = createTextFormat(
+      static_cast<float>(scalePx(11, dpi)),
+      DWRITE_FONT_WEIGHT_NORMAL,
+      true,
+      DWRITE_TEXT_ALIGNMENT_LEADING,
+      DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+      /*noWrap=*/false);
+
+  auto buildSwitchHitItem = [&](int leftX, int rightX, int y, int minRowH,
+                                HitItem::Action action, const wchar_t* label,
+                                const wchar_t* subLabel, bool selected, bool enabled = true) -> HitItem {
+    HitItem sw{};
+    int rowH = minRowH;
+    bool wrapSub = false;
+    if (subLabel && *subLabel) {
+      const int textMaxW = max(scalePx(80, dpi), (rightX - leftX) - scalePx(56, dpi));
+      const int singleW = measureTextPxDWrite(subLabel, fmtSubSingle.Get());
+      if (singleW > textMaxW - scalePx(2, dpi)) {
+        const int subH = max(
+            scalePx(18, dpi),
+            measureWrappedTextHeightPxDWrite(subLabel, fmtSubWrapPanel.Get(), static_cast<float>(textMaxW)));
+        rowH = max(minRowH, scalePx(24, dpi) + subH + scalePx(6, dpi));
+        wrapSub = true;
+      }
+    }
+    sw.rc = {leftX, y, rightX, y + rowH};
+    sw.action = action;
+    sw.style = HitItem::Style::SWITCH_ROW;
+    sw.label = label;
+    sw.subLabel = subLabel ? subLabel : L"";
+    sw.selected = selected;
+    sw.enabled = enabled;
+    sw.wrapSubLabel = wrapSub;
+    return sw;
+  };
 
   int cy = panelHeaderBottom_ + (panelHeaderBottom_ > panelTitleDividerY_ ? scalePx(8, dpi) : scalePx(12, dpi));
   int secTitleH = scalePx(18, dpi);
@@ -2017,15 +2069,16 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       tiles.push_back({L"旋转屏幕", HitItem::Action::TOGGLE_ORIENTATION, kIconRotateScreen, portraitNow, false});
 
       const int totalTiles = static_cast<int>(tiles.size());
-      const int cols = (totalTiles <= 5) ? totalTiles : 3;
-      const int rows = (totalTiles + cols - 1) / cols;
-      const int tileW = (contentW - tileGap * (cols - 1)) / cols;
-      const int tileH = scalePx((rows > 1) ? 58 : 64, dpi);
+      const int minTileW = scalePx(hud_fmt::kHeroTileMinWidthDp, dpi);
+      const int tileW = hud_fmt::computePanelQuickTileWidth(contentW, totalTiles, tileGap, minTileW);
+      const int tileH = scalePx(64, dpi);
+      heroViewportRc_ = {pad, cy, pad + contentW, cy + tileH};
+      const int totalRowW = totalTiles * tileW + max(0, totalTiles - 1) * tileGap;
+      heroMaxScrollX_ = max(0, totalRowW - contentW);
+      heroScrollX_ = std::clamp(heroScrollX_, 0, heroMaxScrollX_);
       for (int i = 0; i < totalTiles; ++i) {
-        const int r = i / cols;
-        const int c = i % cols;
-        const int tx = pad + c * (tileW + tileGap);
-        const int ty = cy + r * (tileH + tileGap);
+        const int tx = pad + i * (tileW + tileGap);
+        const int ty = cy;
         HitItem tile{};
         tile.rc = {tx, ty, tx + tileW, ty + tileH};
         tile.action = tiles[static_cast<size_t>(i)].action;
@@ -2034,9 +2087,10 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         tile.label = tiles[static_cast<size_t>(i)].label;
         tile.selected = tiles[static_cast<size_t>(i)].selected;
         tile.danger = tiles[static_cast<size_t>(i)].danger;
+        tile.horizontalScroll = true;
         panelHits_.push_back(tile);
       }
-      cy += rows * tileH + (rows - 1) * tileGap + scalePx(12, dpi);
+      cy += tileH + scalePx(12, dpi);
     }
 
     // Quick System/Clipboard Chips Card (aligned with Android HOME action card)
@@ -2159,29 +2213,27 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       int cardStart = cy;
       int cardPadX = scalePx(12, dpi);
       int innerY = cy + scalePx(4, dpi);
-      int rowH = scalePx(48, dpi);
+      int minRowH = scalePx(48, dpi);
 
-      HitItem keepSw{};
-      keepSw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      keepSw.action = HitItem::Action::TOGGLE_ANDROID_KEEP_UNLOCKED;
-      keepSw.style = HitItem::Style::SWITCH_ROW;
-      keepSw.label = L"保持被控端解锁";
-      keepSw.subLabel = L"开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）";
-      keepSw.selected = androidKeepUnlocked_;
+      HitItem keepSw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, minRowH,
+          HitItem::Action::TOGGLE_ANDROID_KEEP_UNLOCKED,
+          L"保持被控端解锁",
+          L"防止被控端自动熄屏锁定",
+          androidKeepUnlocked_);
       panelHits_.push_back(keepSw);
-      innerY += rowH;
+      innerY = keepSw.rc.bottom;
 
       panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
 
-      HitItem dimSw{};
-      dimSw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      dimSw.action = HitItem::Action::TOGGLE_ANDROID_DIM_SCREEN;
-      dimSw.style = HitItem::Style::SWITCH_ROW;
-      dimSw.label = L"降低被控端亮度";
-      dimSw.subLabel = L"开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）";
-      dimSw.selected = androidDimScreen_;
+      HitItem dimSw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, minRowH,
+          HitItem::Action::TOGGLE_ANDROID_DIM_SCREEN,
+          L"降低被控端亮度",
+          L"将被控端的屏幕显示亮度调到最低",
+          androidDimScreen_);
       panelHits_.push_back(dimSw);
-      innerY += rowH + scalePx(4, dpi);
+      innerY = dimSw.rc.bottom + scalePx(4, dpi);
 
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
@@ -2360,16 +2412,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       if (!cfg_.isAndroidHost()) {
         int vddStart = cy;
         int vddY = cy + scalePx(4, dpi);
-        int rowH = scalePx(46, dpi);
-        HitItem sw{};
-        sw.rc = {pad + cardPadX, vddY, panelW_ - pad - cardPadX, vddY + rowH};
-        sw.action = HitItem::Action::TOGGLE_STREAM_VDD;
-        sw.style = HitItem::Style::SWITCH_ROW;
-        sw.label = L"虚拟屏模式";
-        sw.subLabel = L"创建虚拟屏以 1:1 匹配本机分辨率";
-        sw.selected = cfg_.useVirtualDisplay;
+        HitItem sw = buildSwitchHitItem(
+            pad + cardPadX, panelW_ - pad - cardPadX, vddY, scalePx(46, dpi),
+            HitItem::Action::TOGGLE_STREAM_VDD,
+            L"虚拟屏模式",
+            L"创建虚拟屏以 1:1 匹配本机分辨率",
+            cfg_.useVirtualDisplay);
         panelHits_.push_back(sw);
-        vddY += rowH + scalePx(4, dpi);
+        vddY = sw.rc.bottom + scalePx(4, dpi);
         panelCards_.push_back({{pad, vddStart, panelW_ - pad, vddY}, scalePx(12, dpi), false});
         cy = vddY + scalePx(12, dpi);
       }
@@ -2380,23 +2430,18 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     int cardStart = cy;
     int cardPadX = scalePx(12, dpi);
     int innerY = cy + scalePx(6, dpi);
-    int rowH = scalePx(48, dpi);
+    int minRowH = scalePx(48, dpi);
     int rowIdx = 0;
 
     auto addSwitchRow = [&](const wchar_t* title, const wchar_t* sub, HitItem::Action act, bool checked, bool enabled = true) {
       if (rowIdx > 0) {
         panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
       }
-      HitItem sw{};
-      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      sw.action = act;
-      sw.style = HitItem::Style::SWITCH_ROW;
-      sw.label = title;
-      sw.subLabel = sub;
-      sw.selected = checked;
-      sw.enabled = enabled;
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, minRowH,
+          act, title, sub, checked, enabled);
       panelHits_.push_back(sw);
-      innerY += rowH;
+      innerY = sw.rc.bottom;
       ++rowIdx;
     };
 
@@ -2404,9 +2449,12 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     const bool isAndroidHost = cfg_.isAndroidHost();
     if (isAndroidHost) {
       innerY += scalePx(6, dpi);
-      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(20, dpi)},
-                             L"控制权限与指点模式由 Android 被控端统一管理", 2, 2, false});
-      innerY += scalePx(28, dpi);
+      std::wstring msg = L"控制权限与指点模式由 Android 被控端统一管理";
+      int msgW = max(scalePx(80, dpi), contentW - cardPadX * 2);
+      int msgH = max(scalePx(20, dpi), measureWrappedTextHeightPxDWrite(msg, fmtSubWrapPanel.Get(), static_cast<float>(msgW)));
+      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + msgH},
+                             msg, 2, 2, false, false, true, true});
+      innerY += msgH + scalePx(8, dpi);
     } else if (isStream) {
       const wchar_t* privSub = cfg_.useVirtualDisplay
           ? (isMacHost ? L"连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
@@ -2426,9 +2474,12 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       innerY += scalePx(6, dpi);
     } else {
       innerY += scalePx(6, dpi);
-      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(20, dpi)},
-                             L"当前为传统 RDP 模式，隐私屏与自动锁屏仅串流模式可用", 2, 2, false});
-      innerY += scalePx(28, dpi);
+      std::wstring msg = L"当前为传统 RDP 模式，隐私屏与自动锁屏仅串流模式可用";
+      int msgW = max(scalePx(80, dpi), contentW - cardPadX * 2);
+      int msgH = max(scalePx(20, dpi), measureWrappedTextHeightPxDWrite(msg, fmtSubWrapPanel.Get(), static_cast<float>(msgW)));
+      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + msgH},
+                             msg, 2, 2, false, false, true, true});
+      innerY += msgH + scalePx(8, dpi);
     }
 
     panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
@@ -3069,15 +3120,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
                       ? L"仅发送普通按键，系统快捷键留在本机"
                       : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机"));
 
-    HitItem sw{};
-    sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-    sw.action = HitItem::Action::TOGGLE_INTERCEPT;
-    sw.style = HitItem::Style::SWITCH_ROW;
-    sw.label = L"全键盘按键拦截";
-    sw.subLabel = intSub;
-    sw.selected = cfg_.interceptSystemKeys;
+    HitItem sw = buildSwitchHitItem(
+        pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+        HitItem::Action::TOGGLE_INTERCEPT,
+        L"全键盘按键拦截",
+        intSub,
+        cfg_.interceptSystemKeys);
     panelHits_.push_back(sw);
-    innerY += rowH + scalePx(6, dpi);
+    innerY = sw.rc.bottom + scalePx(6, dpi);
 
     if (isTempSuspended_) {
       panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
@@ -3102,45 +3152,42 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     int rowH = scalePx(48, dpi);
 
     {
-      HitItem sw{};
-      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      sw.action = HitItem::Action::TOGGLE_STATS_HUD;
-      sw.style = HitItem::Style::SWITCH_ROW;
-      sw.label = L"左上角状态监控";
-      sw.subLabel = L"显示时长、帧率、带宽与网络延迟";
-      sw.selected = showStatsHud_;
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_STATS_HUD,
+          L"左上角状态监控",
+          L"显示时长、帧率、带宽与网络延迟",
+          showStatsHud_);
       panelHits_.push_back(sw);
-      innerY += rowH;
+      innerY = sw.rc.bottom;
     }
 
     panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
 
     {
-      HitItem sw{};
-      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      sw.action = HitItem::Action::TOGGLE_STREAM_AUDIO;
-      sw.style = HitItem::Style::SWITCH_ROW;
-      sw.label = L"音频重定向";
-      sw.subLabel = isStream ? L"开启时被控端静音，音频转发到本机播放" : L"传统 RDP 模式暂不支持会话内切换";
-      sw.selected = cfg_.redirectAudio;
-      sw.enabled = isStream;
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_STREAM_AUDIO,
+          L"音频重定向",
+          isStream ? L"开启时被控端静音，音频转发到本机播放" : L"传统 RDP 模式暂不支持会话内切换",
+          cfg_.redirectAudio,
+          isStream);
       panelHits_.push_back(sw);
-      innerY += rowH;
+      innerY = sw.rc.bottom;
     }
 
     panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
 
     {
-      HitItem sw{};
-      sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
-      sw.action = HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT;
-      sw.style = HitItem::Style::SWITCH_ROW;
-      sw.label = L"阻止被控端输入";
-      sw.subLabel = isStream ? L"开启后远控时不响应被控端物理键鼠输入" : L"传统 RDP 模式暂不支持此功能";
-      sw.selected = isStream && cfg_.blockHostInput;
-      sw.enabled = isStream;
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT,
+          L"阻止被控端输入",
+          isStream ? L"开启后远控时不响应被控端物理键鼠输入" : L"传统 RDP 模式暂不支持此功能",
+          isStream && cfg_.blockHostInput,
+          isStream);
       panelHits_.push_back(sw);
-      innerY += rowH;
+      innerY = sw.rc.bottom;
     }
 
     innerY += scalePx(6, dpi);
@@ -3149,7 +3196,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   }
 
   panelContentH_ = cy;
-  int maxPanelH = max(scalePx(260, dpi), clientH - scalePx(20, dpi));
+  int maxPanelH = dockOutside
+      ? max(scalePx(260, dpi), workH - scalePx(20, dpi))
+      : max(scalePx(260, dpi), clientH - scalePx(20, dpi));
   panelH_ = min(panelContentH_, maxPanelH);
   panelFooterTop_ = panelH_;
 
@@ -3174,6 +3223,59 @@ bool HudOverlay::queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) cons
   return true;
 }
 
+bool HudOverlay::queryOwnerMonitorWorkRect(int& x, int& y, int& w, int& h) const {
+  RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (ownerHwnd_) {
+    HMONITOR hMon = MonitorFromWindow(ownerHwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(hMon, &mi)) {
+      workRc = mi.rcWork;
+    }
+  }
+  x = static_cast<int>(workRc.left);
+  y = static_cast<int>(workRc.top);
+  w = max(320, static_cast<int>(workRc.right - workRc.left));
+  h = max(240, static_cast<int>(workRc.bottom - workRc.top));
+  return true;
+}
+
+bool HudOverlay::queryOwnerVisibleFrameRect(int& left, int& top, int& right, int& bottom) const {
+  if (!ownerHwnd_ || IsIconic(ownerHwnd_)) return false;
+  RECT rc{};
+  bool got = false;
+  HMODULE dwm = ::GetModuleHandleW(L"dwmapi.dll");
+  bool loadedHere = false;
+  if (!dwm) {
+    dwm = ::LoadLibraryW(L"dwmapi.dll");
+    loadedHere = (dwm != nullptr);
+  }
+  if (dwm) {
+    using DwmGetWindowAttrFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    auto fn = reinterpret_cast<DwmGetWindowAttrFn>(::GetProcAddress(dwm, "DwmGetWindowAttribute"));
+    if (fn && SUCCEEDED(fn(ownerHwnd_, 9 /*DWMWA_EXTENDED_FRAME_BOUNDS*/, &rc, sizeof(rc))) &&
+        rc.right > rc.left && rc.bottom > rc.top) {
+      got = true;
+    }
+    if (loadedHere) ::FreeLibrary(dwm);
+  }
+  if (!got) {
+    if (!GetWindowRect(ownerHwnd_, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+      return false;
+    }
+  }
+  left = static_cast<int>(rc.left);
+  top = static_cast<int>(rc.top);
+  right = static_cast<int>(rc.right);
+  bottom = static_cast<int>(rc.bottom);
+  return true;
+}
+
+bool HudOverlay::isPanelDockedOutsideRight(int clientW, int dpi) const {
+  const int desiredW = scalePx(hud_fmt::kDefaultControlPanelWidthDp, dpi);
+  return hud_fmt::shouldDockControlPanelOutsideRight(
+      cfg_.isAndroidHost(), isFullscreen_, isFloating_, clientW, desiredW, dpi);
+}
+
 void HudOverlay::repositionNetHud() {
   int cx = 0, cy = 0, cw = 0, ch = 0;
   if (!netHudHwnd_ || !(showStatsHud_ && (isConnected_ || isConnecting_))) return;
@@ -3195,11 +3297,33 @@ void HudOverlay::repositionPanel() {
   if (!panelHwnd_ || (!panelOpen_ && !(panelAnimActive_ && panelAnimClosing_))) return;
   if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
   const int dpi = currentDpi();
-  HudRect panRc = hud_fmt::computeAnchoredRightPanelRect(
-      cx, cy, cw, ch, panelW_, panelH_, capsuleH_, capsuleFraction_, dpi);
+  int workX = 0, workY = 0, workW = 1920, workH = 1080;
+  queryOwnerMonitorWorkRect(workX, workY, workW, workH);
+  const bool dockOutside = isPanelDockedOutsideRight(cw, dpi);
+  if (panelOpen_) {
+    const int expectedW = hud_fmt::computeControlPanelWidth(dockOutside, cw, workW, dpi);
+    const int expectedMaxH = dockOutside
+        ? max(scalePx(260, dpi), workH - scalePx(20, dpi))
+        : max(scalePx(260, dpi), ch - scalePx(20, dpi));
+    const int expectedH = min(panelContentH_, expectedMaxH);
+    if (expectedW != panelW_ || expectedH != panelH_) {
+      rebuildPanelLayout(dpi);
+    }
+  }
   HudRect capRc = hud_fmt::computeRightCapsuleRect(
       cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
-  const int anchorLocalX = max(scalePx(16, dpi), panelW_ - scalePx(18, dpi));
+  HudRect panRc{};
+  if (dockOutside) {
+    int fL = cx, fT = cy, fR = cx + cw, fB = cy + ch;
+    queryOwnerVisibleFrameRect(fL, fT, fR, fB);
+    panRc = hud_fmt::computeRightDockedPanelRect(
+        fR, cy, ch, workX, workY, workW, workH, panelW_, panelH_, capsuleH_, capsuleFraction_, dpi);
+  } else {
+    panRc = hud_fmt::computeAnchoredRightPanelRect(
+        cx, cy, cw, ch, panelW_, panelH_, capsuleH_, capsuleFraction_, dpi);
+  }
+  const int anchorLocalX = hud_fmt::computePanelAnchorLocalX(
+      panRc.x, panelW_, capRc.x, capRc.w, dpi);
   const int capCenterY = capRc.y + capsuleH_ / 2;
   const int anchorLocalY = std::clamp(
       capCenterY - panRc.y,
@@ -3939,7 +4063,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
 
   int pad = scalePx(12, dpi);
   auto roleFont = [&](int r, bool alignRight, bool alignCenter, bool wrapText = false) -> IDWriteTextFormat* {
-    if (wrapText) return fBodyWrap.Get();
+    if (wrapText) return (r == 2 || r == 3 || r == 5) ? fSubWrap.Get() : fBodyWrap.Get();
     if (alignCenter && r == 0) return fSecCentered.Get();
     if (alignRight && r == 4) return fMonoRight.Get();
     if (alignRight && (r == 2 || r == 3 || r == 5)) return fSubRight.Get();
@@ -4070,6 +4194,21 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     const auto& item = panelHits_[idx];
     bool hover = (static_cast<int>(idx) == hoverPanelIdx_);
     D2D1_RECT_F rc = rectToD2D(item.rc, dy);
+    bool pushedHeroClip = false;
+    if (item.horizontalScroll) {
+      D2D1_RECT_F heroClip{
+          static_cast<float>(heroViewportRc_.left),
+          max(static_cast<float>(panelHeaderBottom_ + 1), static_cast<float>(heroViewportRc_.top) + dy),
+          static_cast<float>(heroViewportRc_.right),
+          min(static_cast<float>(panelFooterTop_), static_cast<float>(heroViewportRc_.bottom) + dy)};
+      if (heroClip.bottom <= heroClip.top || heroClip.right <= heroClip.left) {
+        return;
+      }
+      rt->PushAxisAlignedClip(heroClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      pushedHeroClip = true;
+      rc.left -= static_cast<float>(heroScrollX_);
+      rc.right -= static_cast<float>(heroScrollX_);
+    }
 
     switch (item.style) {
       case HitItem::Style::TEXT_BTN:
@@ -4125,6 +4264,10 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         D2D1_RECT_F lblRc{rc.left + static_cast<float>(scalePx(4, dpi)), blockTop + iconSz + gap,
                           rc.right - static_cast<float>(scalePx(4, dpi)), blockTop + totalH};
         drawTextD2D(rt, item.label, lblRc, fTagCentered.Get(), fg);
+        if (pushedHeroClip) {
+          rt->PopAxisAlignedClip();
+          pushedHeroClip = false;
+        }
         break;
       }
       case HitItem::Style::NAV_ROW: {
@@ -4276,7 +4419,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
                                 textRight, rc.top + static_cast<float>(scalePx(24, dpi))),
                     fBody.Get(), item.enabled ? th.textPrimary : th.textMuted);
         if (!item.subLabel.empty()) {
-          bool tallSub = (rc.bottom - rc.top) > static_cast<float>(scalePx(54, dpi));
+          bool tallSub = item.wrapSubLabel || (rc.bottom - rc.top) > static_cast<float>(scalePx(54, dpi));
           drawTextD2D(rt, item.subLabel,
                       D2D1::RectF(rc.left + static_cast<float>(scalePx(2, dpi)), rc.top + static_cast<float>(scalePx(24, dpi)),
                                   textRight, rc.bottom - static_cast<float>(scalePx(3, dpi))),
@@ -4370,6 +4513,31 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         drawHitItem(i, dy);
       }
     }
+    if (activeTab_ == 0 && heroMaxScrollX_ > 0) {
+      float vpW = static_cast<float>(max(1L, heroViewportRc_.right - heroViewportRc_.left));
+      float totalW = vpW + static_cast<float>(heroMaxScrollX_);
+      float indW = static_cast<float>(scalePx(44, dpi));
+      float indH = static_cast<float>(scalePx(2, dpi));
+      float indX = static_cast<float>(heroViewportRc_.left) + (vpW - indW) * 0.5f;
+      float indY = static_cast<float>(heroViewportRc_.bottom) + dy + static_cast<float>(scalePx(5, dpi));
+      fillAndStrokeRoundedRect(
+          rt,
+          D2D1::RectF(indX, indY, indX + indW, indY + indH),
+          indH * 0.5f,
+          th.hairlineBorder,
+          rgba(0, 0, 0, 0.0f),
+          0.0f);
+      float thumbW = max(static_cast<float>(scalePx(14, dpi)), indW * (vpW / totalW));
+      float frac = static_cast<float>(heroScrollX_) / static_cast<float>(max(1, heroMaxScrollX_));
+      float thumbX = indX + (indW - thumbW) * frac;
+      fillAndStrokeRoundedRect(
+          rt,
+          D2D1::RectF(thumbX, indY, thumbX + thumbW, indY + indH),
+          indH * 0.5f,
+          th.textMuted,
+          rgba(0, 0, 0, 0.0f),
+          0.0f);
+    }
     rt->PopAxisAlignedClip();
 
     int viewportH = max(1, panelFooterTop_ - panelHeaderBottom_);
@@ -4422,12 +4590,35 @@ int HudOverlay::hitTestPanel(POINT pt) const {
   if (pt.y > panelHeaderBottom_ && pt.y < panelFooterTop_) {
     POINT scrolled{pt.x, pt.y + panelScrollY_};
     for (size_t i = 0; i < panelHits_.size(); ++i) {
-      if (panelHits_[i].scrollable && PtInRect(&panelHits_[i].rc, scrolled)) {
+      const auto& item = panelHits_[i];
+      if (!item.scrollable) continue;
+      if (item.horizontalScroll) {
+        if (pt.x < heroViewportRc_.left || pt.x >= heroViewportRc_.right) continue;
+        POINT hPt{pt.x + heroScrollX_, scrolled.y};
+        if (PtInRect(&item.rc, hPt)) return static_cast<int>(i);
+      } else if (PtInRect(&item.rc, scrolled)) {
         return static_cast<int>(i);
       }
     }
   }
   return -1;
+}
+
+bool HudOverlay::isPointInHeroRow(POINT pt) const {
+  if (activeTab_ != 0 || heroMaxScrollX_ <= 0) return false;
+  if (pt.y <= panelHeaderBottom_ || pt.y >= panelFooterTop_) return false;
+  POINT scrolled{pt.x, pt.y + panelScrollY_};
+  return PtInRect(&heroViewportRc_, scrolled) != FALSE;
+}
+
+void HudOverlay::scrollHeroRowBy(int deltaX) {
+  if (heroMaxScrollX_ <= 0 || deltaX == 0) return;
+  const int next = std::clamp(heroScrollX_ + deltaX, 0, heroMaxScrollX_);
+  if (next != heroScrollX_) {
+    heroScrollX_ = next;
+    hoverPanelIdx_ = -1;
+    repositionPanel();
+  }
 }
 
 void HudOverlay::handlePanelClick(POINT pt) {
@@ -4445,9 +4636,12 @@ void HudOverlay::handlePanelClick(POINT pt) {
       if (activeTab_ != item.arg1) {
         activeTab_ = std::clamp(item.arg1, 0, 5);
         panelScrollY_ = 0;
+        heroScrollX_ = 0;
         hoverPanelIdx_ = -1;
         draggingSlider_ = false;
         dragSliderIdx_ = -1;
+        draggingHeroRow_ = false;
+        heroDragged_ = false;
         expandResPicker_ = false;
         expandScalePicker_ = false;
         expandProtocolConfig_ = false;
@@ -4897,6 +5091,24 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
           self->updateSliderDrag(pt, false);
           return 0;
         }
+        if (self->draggingHeroRow_) {
+          const int dx = pt.x - self->heroDragStartClientX_;
+          const int slop = self->scalePx(5, self->currentDpi());
+          if (!self->heroDragged_ && std::abs(dx) >= slop) {
+            self->heroDragged_ = true;
+            self->hoverPanelIdx_ = -1;
+          }
+          if (self->heroDragged_) {
+            const int next = std::clamp(self->heroDragStartScrollX_ - dx, 0, self->heroMaxScrollX_);
+            if (next != self->heroScrollX_) {
+              self->heroScrollX_ = next;
+              self->repositionPanel();
+            } else {
+              self->repositionPanel();
+            }
+          }
+          return 0;
+        }
         int hit = self->hitTestPanel(pt);
         if (hit != self->hoverPanelIdx_) {
           self->hoverPanelIdx_ = hit;
@@ -4907,7 +5119,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_MOUSELEAVE:
-      if (self && !self->draggingSlider_ && self->hoverPanelIdx_ != -1) {
+      if (self && !self->draggingSlider_ && !self->draggingHeroRow_ && self->hoverPanelIdx_ != -1) {
         self->hoverPanelIdx_ = -1;
         self->repositionPanel();
       }
@@ -4915,16 +5127,37 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_MOUSEWHEEL:
       if (self) {
         short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        ScreenToClient(hwnd, &pt);
+        pt.x -= self->panelAnimPadPx_;
+        pt.y -= self->panelAnimPadPx_;
+        const int step = self->scalePx(40, self->currentDpi());
+        if (self->isPointInHeroRow(pt) && delta != 0) {
+          int deltaPx = static_cast<int>(std::lround(-static_cast<double>(delta) * step / WHEEL_DELTA));
+          if (deltaPx == 0) deltaPx = (delta > 0) ? -1 : 1;
+          self->scrollHeroRowBy(deltaPx);
+          return 0;
+        }
         int viewportH = max(1, self->panelFooterTop_ - self->panelHeaderBottom_);
         int maxScroll = max(0, self->panelContentH_ - self->panelHeaderBottom_ - viewportH);
         if (maxScroll > 0) {
-          int step = self->scalePx(40, self->currentDpi());
           int next = std::clamp(self->panelScrollY_ - (delta / WHEEL_DELTA) * step, 0, maxScroll);
           if (next != self->panelScrollY_) {
             self->panelScrollY_ = next;
             self->hoverPanelIdx_ = -1;
             self->repositionPanel();
           }
+        }
+      }
+      return 0;
+    case 0x020E:  // WM_MOUSEHWHEEL
+      if (self && self->activeTab_ == 0 && self->heroMaxScrollX_ > 0) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta != 0) {
+          const int step = self->scalePx(40, self->currentDpi());
+          int deltaPx = static_cast<int>(std::lround(static_cast<double>(delta) * step / WHEEL_DELTA));
+          if (deltaPx == 0) deltaPx = (delta > 0) ? 1 : -1;
+          self->scrollHeroRowBy(deltaPx);
         }
       }
       return 0;
@@ -4970,6 +5203,14 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       if (self && !self->panelAnimClosing_) {
         POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
                  static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
+        if (self->isPointInHeroRow(pt)) {
+          self->draggingHeroRow_ = true;
+          self->heroDragged_ = false;
+          self->heroDragStartClientX_ = pt.x;
+          self->heroDragStartScrollX_ = self->heroScrollX_;
+          SetCapture(hwnd);
+          return 0;
+        }
         int hit = self->hitTestPanel(pt);
         if (self->isSliderItem(hit)) {
           self->startSliderDrag(hit, pt);
@@ -4979,6 +5220,18 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_LBUTTONUP:
+      if (self && self->draggingHeroRow_) {
+        POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
+                 static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
+        const bool wasDragged = self->heroDragged_;
+        self->draggingHeroRow_ = false;
+        self->heroDragged_ = false;
+        ReleaseCapture();
+        if (!wasDragged) {
+          self->handlePanelClick(pt);
+        }
+        return 0;
+      }
       if (self && self->draggingSlider_) {
         POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
                  static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
@@ -4986,6 +5239,10 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_CAPTURECHANGED:
+      if (self && self->draggingHeroRow_) {
+        self->draggingHeroRow_ = false;
+        self->heroDragged_ = false;
+      }
       if (self && self->draggingSlider_) {
         self->draggingSlider_ = false;
         self->dragSliderIdx_ = -1;
@@ -4997,6 +5254,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (self->activeTab_ != 0) {
           self->activeTab_ = 0;
           self->panelScrollY_ = 0;
+          self->heroScrollX_ = 0;
           self->hoverPanelIdx_ = -1;
           self->expandResPicker_ = false;
           self->expandScalePicker_ = false;

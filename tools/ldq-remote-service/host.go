@@ -260,13 +260,14 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		stateDir = DefaultStateDir()
 	}
 
+	roomPrefix := SanitizeDeviceName(cfg.HostName)
 	cfg.Room = strings.TrimSpace(cfg.Room)
 	var identity *DeviceIdentity
 	var err error
 	if cfg.Room == "" {
 		if diskCfg, lErr := LoadServiceConfig(ServiceConfigPath(stateDir)); lErr == nil && strings.TrimSpace(diskCfg.Room) != "" {
 			cfg.Room = strings.TrimSpace(diskCfg.Room)
-		} else if defRoom, defID, rErr := LoadOrCreateHostRoom(stateDir); rErr == nil && defRoom != "" {
+		} else if defRoom, defID, rErr := LoadOrCreateHostRoom(stateDir, roomPrefix); rErr == nil && defRoom != "" {
 			cfg.Room = defRoom
 			identity = defID
 		}
@@ -284,7 +285,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		}
 	}
 	if cfg.Room == "" {
-		cfg.Room = FormatDefaultRoom("", identity.Fingerprint)
+		cfg.Room = FormatDefaultRoom(roomPrefix, identity.Fingerprint)
 	}
 
 	allowPath := filepath.Join(stateDir, "authorized_clients.json")

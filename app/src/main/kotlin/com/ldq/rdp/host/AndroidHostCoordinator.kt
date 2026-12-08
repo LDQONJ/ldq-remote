@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * In-process singleton coordinator connecting [AndroidHostService] with Compose UI screens
@@ -45,8 +46,7 @@ object AndroidHostCoordinator {
   @Volatile private var initialized = false
   @Volatile private var activeService: AndroidHostService? = null
 
-  fun initialize(context: Context) {
-    val appCtx = context.applicationContext
+  private fun ensureSettingsLoaded(appCtx: Context) {
     appContext = appCtx
     AndroidDeviceNameResolver.warmUp(appCtx)
     if (!initialized) {
@@ -54,11 +54,17 @@ object AndroidHostCoordinator {
       val loaded = AndroidHostPreferences.load(appCtx)
       _settings.value = loaded
     }
+  }
+
+  fun initialize(context: Context) {
+    val appCtx = context.applicationContext
+    ensureSettingsLoaded(appCtx)
     if (activeService == null) {
       runCatching { AndroidHostScreenDimmer.restorePendingBackupIfNeeded(appCtx) }
     }
     refreshCapabilities(appCtx)
     refreshTrustedClients(appCtx)
+    refreshHostConfig(appCtx)
   }
 
   fun isBatteryOptimizationIgnored(context: Context): Boolean {
@@ -255,6 +261,32 @@ object AndroidHostCoordinator {
   fun refreshTrustedClients(context: Context) {
     val appCtx = context.applicationContext
     ioScope.launch { AndroidHostTunnelController.refreshTrustedClientsNow(appCtx) }
+  }
+
+  fun refreshHostConfig(context: Context) {
+    val appCtx = context.applicationContext
+    ensureSettingsLoaded(appCtx)
+    val hostName = _settings.value.deviceName
+    ioScope.launch { AndroidHostTunnelController.refreshHostConfigNow(appCtx, hostName) }
+  }
+
+  fun saveHostConfig(
+    context: Context,
+    deviceName: String,
+    room: String,
+    token: String,
+    onResult: (Result<com.ldq.rdp.tunnel.HostIdentityConfig>) -> Unit,
+  ) {
+    val appCtx = context.applicationContext
+    ensureSettingsLoaded(appCtx)
+    val cleanName = deviceName.trim().ifBlank { defaultAndroidHostDeviceName(appCtx) }.take(48)
+    updateSettings(appCtx) { it.copy(deviceName = cleanName) }
+    ioScope.launch {
+      val res = AndroidHostTunnelController.saveHostConfigNow(appCtx, cleanName, room, token)
+      withContext(Dispatchers.Main) {
+        onResult(res)
+      }
+    }
   }
 
   fun startStandbyForPairingIfIdle(context: Context) {

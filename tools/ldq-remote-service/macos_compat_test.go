@@ -155,7 +155,7 @@ func TestHostOSPropagationAcrossProbePairAndPrivacy(t *testing.T) {
 	waitDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms["live-hos-room"]
+		rm := srv.roomByNameLocked("live-hos-room")
 		ready := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if ready {
@@ -238,7 +238,7 @@ func TestHostOSPropagationAcrossProbePairAndPrivacy(t *testing.T) {
 	// Verify ProbeRemoteHosts recovers HostOS via CtrlStatusBlob even in Mode=RELAY_ONLY
 	// and when srv HostStatusReply.HostOS was stripped by a legacy relay node.
 	srv.mu.Lock()
-	if rm := srv.rooms["live-hos-room"]; rm != nil && rm.host != nil {
+	if rm := srv.roomByNameLocked("live-hos-room"); rm != nil && rm.host != nil {
 		rm.host.hostOS = ""
 	}
 	srv.mu.Unlock()

@@ -536,6 +536,100 @@ inline HudRect computeAnchoredRightPanelRect(
   return {x, y, panW, h};
 }
 
+constexpr int kDefaultControlPanelWidthDp = 380;
+constexpr int kHeroTileMinWidthDp = 74;
+
+inline int computePanelQuickTileWidth(
+    int availableWidthPx,
+    int tileCount,
+    int spacingPx,
+    int minTileWidthPx) {
+  if (tileCount <= 0 || availableWidthPx <= 0) return minTileWidthPx;
+  const int totalGaps = spacingPx * std::max(0, tileCount - 1);
+  const int evenW = (availableWidthPx - totalGaps) / tileCount;
+  return std::max(evenW, minTileWidthPx);
+}
+
+inline bool shouldDockControlPanelOutsideRight(
+    bool isAndroidHost,
+    bool isFullscreen,
+    bool isFloating,
+    int clientW,
+    int desiredPanelW,
+    int dpi) {
+  if (isFullscreen || isFloating) return false;
+  if (isAndroidHost) return true;
+  return clientW > 0 && clientW < desiredPanelW + scalePx96(48, dpi);
+}
+
+inline int computeControlPanelWidth(
+    bool dockOutsideRight,
+    int clientW,
+    int workW,
+    int dpi) {
+  const int desiredW = scalePx96(kDefaultControlPanelWidthDp, dpi);
+  if (dockOutsideRight) {
+    if (workW > 0) {
+      const int maxWorkW = std::max(scalePx96(280, dpi), workW - scalePx96(20, dpi));
+      return std::min(desiredW, maxWorkW);
+    }
+    return desiredW;
+  }
+  const int safeClientW = (clientW > 0) ? clientW : scalePx96(1280, dpi);
+  const int minW = std::min(scalePx96(310, dpi), std::max(280, safeClientW - scalePx96(20, dpi)));
+  const int maxW = std::max(scalePx96(310, dpi), safeClientW - scalePx96(20, dpi));
+  return std::clamp(desiredW, minW, maxW);
+}
+
+inline HudRect computeRightDockedPanelRect(
+    int anchorRight,
+    int clientY,
+    int clientH,
+    int workX,
+    int workY,
+    int workW,
+    int workH,
+    int panW,
+    int panH,
+    int capH,
+    float yFraction,
+    int dpi) {
+  const int gap = scalePx96(8, dpi);
+  const int screenMargin = scalePx96(10, dpi);
+  const int capMarginV = scalePx96(8, dpi);
+
+  const int desiredX = anchorRight + gap;
+  const int minX = workX + screenMargin;
+  const int maxX = std::max(minX, workX + workW - panW - screenMargin);
+  const int x = std::clamp(desiredX, minX, maxX);
+
+  const int maxH = std::max(scalePx96(260, dpi), workH - screenMargin * 2);
+  const int h = std::min(panH, maxH);
+
+  const float clampedFrac = std::clamp(yFraction, 0.0f, 1.0f);
+  const int capMinY = clientY + capMarginV;
+  const int capMaxY = std::max(capMinY, clientY + clientH - capH - capMarginV);
+  const int capY = capMinY + static_cast<int>(std::lround(static_cast<float>(capMaxY - capMinY) * clampedFrac));
+  const double anchorOnCapsuleY = static_cast<double>(capY) + static_cast<double>(std::max(1, capH)) * clampedFrac;
+  const int desiredY = static_cast<int>(std::lround(anchorOnCapsuleY - static_cast<double>(h) * clampedFrac));
+
+  const int minY = workY + screenMargin;
+  const int maxY = std::max(minY, workY + workH - h - screenMargin);
+  const int y = std::clamp(desiredY, minY, maxY);
+  return {x, y, panW, h};
+}
+
+inline int computePanelAnchorLocalX(
+    int panelX,
+    int panelW,
+    int capsuleX,
+    int capsuleW,
+    int dpi) {
+  const int pad = scalePx96(16, dpi);
+  const int capCenterX = capsuleX + capsuleW / 2;
+  return std::clamp(capCenterX - panelX, pad, std::max(pad, panelW - pad));
+}
+
 struct PanelDockAnimFrame {
   float scaleX = 1.0f;
   float scaleY = 1.0f;

@@ -112,6 +112,8 @@ class AndroidHostScreenModelTest {
     val defaultSettings = AndroidHostSettings()
     assertTrue(defaultSettings.standbyWhenUnlocked)
     assertFalse(defaultSettings.standbyExplicitlyEnabled)
+    assertEquals(com.ldq.rdp.model.AndroidResolutionPolicy.MODE_NATIVE, defaultSettings.resolutionMode)
+    assertEquals(3840, defaultSettings.maxLongEdge)
 
     val defaultState = AndroidHostUiState()
     assertFalse(defaultState.standbyActive)
@@ -224,5 +226,7 @@ class AndroidHostScreenModelTest {
       accessibilityReady = true,
     )
     assertFalse(healthy.accessibilityNeedsRestart)
+    assertEquals("", healthy.hostToken)
+    assertEquals("token-1234567890", healthy.copy(hostToken = "token-1234567890").hostToken)
   }
 }

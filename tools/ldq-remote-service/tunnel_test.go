@@ -1515,6 +1515,69 @@ func TestFormatDefaultRoomAndMultiHostAutoIsolation(t *testing.T) {
 		t.Fatalf("expected persisted room reuse %q, got %q (err=%v)", roomA1, roomA2, err)
 	}
 
+	// Host-name hint generates "<device>-<fp[:8]>", remains stable across renames, and upgrades legacy "localhost-<fp[:8]>".
+	dirNamed := t.TempDir()
+	namedRoom, namedID, err := LoadOrCreateHostRoom(dirNamed, "Galaxy S23 Ultra")
+	if err != nil {
+		t.Fatalf("LoadOrCreateHostRoom(named): %v", err)
+	}
+	wantNamed := FormatDefaultRoom("Galaxy S23 Ultra", namedID.Fingerprint)
+	if namedRoom != wantNamed {
+		t.Fatalf("expected named room %q, got %q", wantNamed, namedRoom)
+	}
+	renamedRoom, _, err := LoadOrCreateHostRoom(dirNamed, "Another Device")
+	if err != nil || renamedRoom != wantNamed {
+		t.Fatalf("expected room stability across rename (%q), got %q (err=%v)", wantNamed, renamedRoom, err)
+	}
+
+	dirLegacy := t.TempDir()
+	legacyID, err := LoadOrCreateIdentity(HostIdentityFilePath(dirLegacy), "ldq-rdp-host")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity(legacy): %v", err)
+	}
+	legacyRoom := "localhost-" + defaultRoomFingerprintPrefix(legacyID.Fingerprint)
+	if err := os.WriteFile(HostRoomFilePath(dirLegacy), []byte(legacyRoom+"\n"), 0o600); err != nil {
+		t.Fatalf("write legacy host_room: %v", err)
+	}
+	if !isLegacyGenericDefaultRoom(legacyRoom, legacyID.Fingerprint) {
+		t.Fatalf("expected %q to be recognized as legacy generic room", legacyRoom)
+	}
+	upgradedRoom, _, err := LoadOrCreateHostRoom(dirLegacy, "HUAWEI S25 Ultra")
+	if err != nil {
+		t.Fatalf("LoadOrCreateHostRoom(upgrade): %v", err)
+	}
+	wantUpgraded := FormatDefaultRoom("HUAWEI S25 Ultra", legacyID.Fingerprint)
+	if upgradedRoom != wantUpgraded {
+		t.Fatalf("expected legacy localhost room upgrade to %q, got %q", wantUpgraded, upgradedRoom)
+	}
+	if rawAfter, rErr := os.ReadFile(HostRoomFilePath(dirLegacy)); rErr != nil || strings.TrimSpace(string(rawAfter)) != wantUpgraded {
+		t.Fatalf("expected persisted upgraded room %q on disk, got %q (err=%v)", wantUpgraded, strings.TrimSpace(string(rawAfter)), rErr)
+	}
+
+	// Verify LoadOrCreateHostConfig and SaveHostConfig round-trip room, token, and validation.
+	dirCfg := t.TempDir()
+	cfgRoom, cfgTok, cfgFP, err := LoadOrCreateHostConfig(dirCfg, "HUAWEI S25 Ultra")
+	if err != nil {
+		t.Fatalf("LoadOrCreateHostConfig: %v", err)
+	}
+	if len(cfgFP) != 64 || len(cfgTok) < 16 || cfgRoom != FormatDefaultRoom("HUAWEI S25 Ultra", cfgFP) {
+		t.Fatalf("unexpected initial host config: room=%q tokLen=%d fp=%q", cfgRoom, len(cfgTok), cfgFP)
+	}
+	if _, _, _, shortErr := SaveHostConfig(dirCfg, "HUAWEI S25 Ultra", "custom-room", "short"); shortErr == nil {
+		t.Fatal("expected SaveHostConfig to reject short token < 12 chars")
+	}
+	savedRoom, savedTok, savedFP, err := SaveHostConfig(dirCfg, "HUAWEI S25 Ultra", "custom-room-1", "strong-secret-token-16")
+	if err != nil || savedRoom != "custom-room-1" || savedTok != "strong-secret-token-16" || savedFP != cfgFP {
+		t.Fatalf("SaveHostConfig custom mismatch: room=%q tok=%q fp=%q err=%v", savedRoom, savedTok, savedFP, err)
+	}
+	resetRoom, regenTok, _, err := SaveHostConfig(dirCfg, "HUAWEI S25 Ultra", "", "")
+	if err != nil {
+		t.Fatalf("SaveHostConfig reset: %v", err)
+	}
+	if resetRoom != FormatDefaultRoom("HUAWEI S25 Ultra", cfgFP) || len(regenTok) < 16 || regenTok == savedTok {
+		t.Fatalf("unexpected SaveHostConfig reset result: room=%q tok=%q", resetRoom, regenTok)
+	}
+
 	// Start two hosts with empty Room against the same relay server; verify distinct rooms & concurrent reachability.
 	srv, err := StartServer(ServerConfig{
 		ListenAddr: "127.0.0.1:0",

@@ -1,11 +1,8 @@
 package com.ldq.rdp.ui.home
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -48,12 +45,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -62,13 +63,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
-import com.ldq.rdp.host.AndroidHostCoordinator
-import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.update.AndroidUpdateInfo
 import com.ldq.rdp.update.DEFAULT_RELEASE_REPO_URL
-import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
@@ -76,8 +74,6 @@ import com.ldq.rdp.ui.components.ReleaseNotesMarkdown
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.minimalTextFieldColors
-import com.ldq.rdp.ui.components.openBatteryOptimizationSettings
-import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
@@ -94,6 +90,7 @@ import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -212,7 +209,6 @@ fun SettingsScreen(
   accessibilityEnabled: Boolean,
   multiControlEnabled: Boolean,
   overlayEnabled: Boolean,
-  localFingerprint: String,
   startWithAddRelayDraft: Boolean = false,
   updateInfo: AndroidUpdateInfo? = null,
   updateChecking: Boolean = false,
@@ -239,13 +235,17 @@ fun SettingsScreen(
   onOpenAppDetailsSettings: (() -> Unit)? = null,
   onOpenOverlaySettings: () -> Unit,
   onManualAddHost: () -> Unit,
-  onOpenAndroidHost: () -> Unit = {},
+  scrollToHostOnOpen: Boolean = false,
+  onConsumeScrollToHost: () -> Unit = {},
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
   val context = LocalContext.current
   val currentThemeMode by AppThemePreferences.themeFlow(context).collectAsStateWithLifecycle()
   val textFieldColors = minimalTextFieldColors()
+  val scrollState = rememberScrollState()
+  val coroutineScope = rememberCoroutineScope()
+  var relayPoolTopY by remember { mutableIntStateOf(0) }
 
   var draftVisible by remember(startWithAddRelayDraft) { mutableStateOf(startWithAddRelayDraft) }
   var editingEntryId by remember { mutableStateOf("") }
@@ -254,22 +254,20 @@ fun SettingsScreen(
   var draftToken by remember { mutableStateOf("") }
   var poolError by remember { mutableStateOf<String?>(null) }
   var pendingDeleteId by remember { mutableStateOf("") }
-  var copiedFingerprint by remember { mutableStateOf(false) }
-  LaunchedEffect(copiedFingerprint) {
-    if (copiedFingerprint) {
-      delay(2500L)
-      copiedFingerprint = false
-    }
-  }
   var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
   var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
   var mirrorIsError by remember { mutableStateOf(false) }
   var showCustomMirror by remember { mutableStateOf(false) }
-  var showAccessibilityGuide by remember { mutableStateOf(false) }
 
-  LaunchedEffect(accessibilityEnabled) {
-    if (accessibilityEnabled) {
-      showAccessibilityGuide = false
+  LaunchedEffect(scrollToHostOnOpen) {
+    if (scrollToHostOnOpen) {
+      scrollState.animateScrollTo(0)
+      onConsumeScrollToHost()
+    }
+  }
+  LaunchedEffect(startWithAddRelayDraft, relayPoolTopY) {
+    if (startWithAddRelayDraft && relayPoolTopY > 0) {
+      scrollState.animateScrollTo(relayPoolTopY)
     }
   }
 
@@ -342,47 +340,38 @@ fun SettingsScreen(
         modifier = Modifier
           .fillMaxWidth()
           .weight(1f)
-          .verticalScroll(rememberScrollState()),
+          .verticalScroll(scrollState),
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
-        // Section 0: Appearance & Theme
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(14.dp),
-          color = SurfaceBase,
-          border = BorderStroke(1.dp, HairlineBorder),
-        ) {
-          Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "作为被控端",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
+        val launchAppDetails: () -> Unit = onOpenAppDetailsSettings ?: {
+          runCatching {
+            context.startActivity(
+              Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
               )
-              Text(
-                text = "无需 Root 或 ADB，让其他设备查看或控制本机屏幕，并支持文件互传与指点教学",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextMuted,
-              )
-            }
-            OutlinedButton(
-              onClick = onOpenAndroidHost,
-              modifier = Modifier.fillMaxWidth().height(38.dp),
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, BorderStrong),
-            ) {
-              Text(
-                text = "打开被控端管理面板 →",
-                style = MaterialTheme.typography.labelLarge,
-                color = TextPrimary,
-              )
-            }
-          }
+            )
+          }.onFailure { onOpenAccessibilitySettings() }
+          Unit
         }
+
+        // Section 0: Embedded Android Host Control & System Permissions
+        AndroidHostManagementSections(
+          relayPool = relayPool,
+          compactLayout = compactLayout,
+          multiControlEnabled = multiControlEnabled,
+          onManageRelayPool = {
+            draftVisible = true
+            if (relayPoolTopY > 0) {
+              coroutineScope.launch {
+                scrollState.animateScrollTo(relayPoolTopY)
+              }
+            }
+          },
+          onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+          onOpenAppDetailsSettings = launchAppDetails,
+          onOpenOverlaySettings = onOpenOverlaySettings,
+        )
 
         // Section 1: Appearance & Theme
         Surface(
@@ -423,7 +412,11 @@ fun SettingsScreen(
 
         // Section 1: Global Named Relay Pool
         Surface(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+              relayPoolTopY = coords.positionInParent().y.toInt()
+            },
           shape = RoundedCornerShape(14.dp),
           color = SurfaceBase,
           border = BorderStroke(1.dp, HairlineBorder),
@@ -776,7 +769,7 @@ fun SettingsScreen(
           }
         }
 
-        // Section 2: System Permissions (moved off Home screen)
+        // Section 3: Advanced Settings & Manual Add
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(14.dp),
@@ -788,121 +781,11 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             Text(
-              text = "系统权限",
+              text = "高级设置",
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
               color = TextPrimary,
             )
-            val hostUiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
-            val a11yNeedsRestart = !accessibilityEnabled &&
-              (hostUiState.accessibilitySettingEnabled ||
-                RdpAccessibilityService.isServiceEnabledInSettings(context))
-            SettingsPermissionRow(
-              title = "全局快捷键拦截",
-              enabled = accessibilityEnabled,
-              subtitle = when {
-                multiControlEnabled -> "已开启，但三星「多重控制」会覆盖输入拦截，需关闭多重控制后重开无障碍"
-                accessibilityEnabled -> "远控焦点下自动透传 Win / Cmd / Alt+Tab"
-                a11yNeedsRestart -> "无障碍开关虽开启但后台绑定已断开（常因省电强杀所致），点去重启先关再开并放开电池优化"
-                shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false) ->
-                  "无障碍设置中开启「LDQ远程」（侧载若提示“由受限设置控制”，点去开启查看解锁步骤）"
-                else -> "无障碍设置中开启「LDQ远程」"
-              },
-              isWarning = multiControlEnabled || a11yNeedsRestart,
-              statusLabel = when {
-                accessibilityEnabled -> "已开启"
-                a11yNeedsRestart -> "已掉线"
-                else -> "未开启"
-              },
-              actionLabel = when {
-                accessibilityEnabled -> "前往修改"
-                a11yNeedsRestart -> "去重启"
-                else -> "去开启"
-              },
-              onOpenSettings = {
-                if (a11yNeedsRestart || shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled)) {
-                  showAccessibilityGuide = true
-                } else {
-                  onOpenAccessibilitySettings()
-                }
-              },
-            )
-            HorizontalDivider(color = HairlineBorder)
-            SettingsPermissionRow(
-              title = "悬浮小窗",
-              enabled = overlayEnabled,
-              subtitle = if (overlayEnabled) "切回桌面或切换应用时保持小窗" else "需授权「显示在其他应用上层」",
-              onOpenSettings = onOpenOverlaySettings,
-            )
-          }
-        }
-
-        // Section 3: Local Identity Fingerprint & Manual Add
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(14.dp),
-          color = SurfaceBase,
-          border = BorderStroke(1.dp, HairlineBorder),
-        ) {
-          Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text(
-                text = "高级设置",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
-              )
-              if (localFingerprint.isNotBlank()) {
-                OutlinedButton(
-                  onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("ldq-remote Fingerprint", localFingerprint))
-                    copiedFingerprint = true
-                  },
-                  modifier = Modifier.height(30.dp),
-                  shape = RoundedCornerShape(8.dp),
-                  border = BorderStroke(1.dp, BorderStrong),
-                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                ) {
-                  Text(
-                    text = if (copiedFingerprint) "已复制" else "复制指纹",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (copiedFingerprint) StatusSuccess else TextPrimary,
-                    maxLines = 1,
-                    softWrap = false,
-                  )
-                }
-              }
-            }
-            if (localFingerprint.isNotBlank()) {
-              Text(
-                text = "mTLS 双向身份证书 SHA-256 指纹（扫码或配对码配对会自动交换）",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextMuted,
-              )
-              Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = SurfaceElevated,
-                border = BorderStroke(1.dp, HairlineBorder),
-              ) {
-                Text(
-                  text = localFingerprint,
-                  style = MaterialTheme.typography.bodySmall,
-                  fontFamily = FontFamily.Monospace,
-                  color = TextPrimary,
-                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
-              }
-            }
             HorizontalDivider(color = HairlineBorder)
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -1229,103 +1112,6 @@ fun SettingsScreen(
             }
           }
         }
-      }
-    }
-
-    if (showAccessibilityGuide) {
-      val hostUiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
-      val a11yNeedsRestart = !accessibilityEnabled &&
-        (hostUiState.accessibilitySettingEnabled ||
-          RdpAccessibilityService.isServiceEnabledInSettings(context))
-      val launchAppDetails: () -> Unit = onOpenAppDetailsSettings ?: {
-        runCatching {
-          context.startActivity(
-            Intent(
-              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-              Uri.parse("package:${context.packageName}"),
-            )
-          )
-        }.onFailure { onOpenAccessibilitySettings() }
-        Unit
-      }
-      AccessibilityPermissionGuideDialog(
-        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-        onOpenAppDetailsSettings = launchAppDetails,
-        onDismiss = { showAccessibilityGuide = false },
-        serviceNeedsRestart = a11yNeedsRestart,
-        onOpenBatteryOptimizationSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          { openBatteryOptimizationSettings(context, launchAppDetails) }
-        } else {
-          null
-        },
-      )
-    }
-  }
-}
-
-@Composable
-private fun SettingsPermissionRow(
-  title: String,
-  enabled: Boolean,
-  subtitle: String,
-  isWarning: Boolean = false,
-  statusLabel: String = if (enabled) "已开启" else "未开启",
-  actionLabel: String = if (enabled) "前往修改" else "去开启",
-  onOpenSettings: () -> Unit,
-) {
-  Row(
-    modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.SpaceBetween,
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    Column(
-      modifier = Modifier.weight(1f).padding(end = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        StatusDot(color = if (enabled && !isWarning) StatusSuccess else StatusWarning)
-        Text(
-          text = title,
-          style = MaterialTheme.typography.bodyMedium,
-          fontWeight = FontWeight.Medium,
-          color = TextPrimary,
-        )
-        MinimalTag(
-          text = statusLabel,
-          textColor = if (enabled && !isWarning) StatusSuccess else StatusWarning,
-        )
-      }
-      Text(
-        text = subtitle,
-        style = MaterialTheme.typography.bodySmall,
-        color = TextMuted,
-      )
-    }
-    if (enabled) {
-      OutlinedButton(
-        onClick = onOpenSettings,
-        modifier = Modifier.height(32.dp),
-        shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, HairlineBorder),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-      ) {
-        Text("前往修改", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-      }
-    } else {
-      Button(
-        onClick = onOpenSettings,
-        modifier = Modifier.height(32.dp),
-        shape = RoundedCornerShape(8.dp),
-        colors = ButtonDefaults.buttonColors(
-          containerColor = AccentWhite,
-          contentColor = AccentOnWhite,
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-      ) {
-        Text(actionLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
       }
     }
   }

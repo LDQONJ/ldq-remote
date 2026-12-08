@@ -3175,6 +3175,108 @@ public func hudBuildNetworkLines(
     return lines
 }
 
+public let kHudDefaultControlPanelWidth: Double = 380.0
+public let kHudHeroTileMinWidth: Double = 74.0
+
+public func hudComputePanelQuickTileWidth(
+    availableWidth: Double,
+    tileCount: Int,
+    spacing: Double = 6.0,
+    minTileWidth: Double = kHudHeroTileMinWidth
+) -> Double {
+    guard tileCount > 0, availableWidth > 0 else { return minTileWidth }
+    let totalGaps = spacing * Double(max(0, tileCount - 1))
+    let evenW = (availableWidth - totalGaps) / Double(tileCount)
+    return max(evenW, minTileWidth)
+}
+
+public func hudShouldDockControlPanelOutsideRight(
+    isAndroidHost: Bool,
+    isFullscreen: Bool,
+    isFloating: Bool,
+    containerWidth: Double,
+    desiredPanelWidth: Double = kHudDefaultControlPanelWidth
+) -> Bool {
+    if isFullscreen || isFloating {
+        return false
+    }
+    if isAndroidHost {
+        return true
+    }
+    return containerWidth > 0 && containerWidth < desiredPanelWidth + 48.0
+}
+
+public func hudComputeControlPanelWidth(
+    dockOutsideRight: Bool,
+    containerWidth: Double,
+    availableWorkWidth: Double = 0.0,
+    desiredPanelWidth: Double = kHudDefaultControlPanelWidth
+) -> Double {
+    if dockOutsideRight {
+        if availableWorkWidth > 0 {
+            let maxWorkW = max(280.0, availableWorkWidth - 20.0)
+            return min(desiredPanelWidth, maxWorkW)
+        }
+        return desiredPanelWidth
+    }
+    let safeContainerW = containerWidth > 0 ? containerWidth : 1280.0
+    let minW = min(310.0, max(280.0, safeContainerW - 20.0))
+    let maxW = max(310.0, safeContainerW - 20.0)
+    return min(max(desiredPanelWidth, minW), maxW)
+}
+
+/// Computes the screen-space frame (AppKit bottom-left origin) for a control panel docked outside the right edge
+/// of the viewer window, clamping within `visibleFrame` while preserving full panel width whenever space allows.
+public func hudComputeRightDockedPanelFrame(
+    anchorMaxX: Double,
+    clientMinY: Double,
+    clientMaxY: Double,
+    visibleMinX: Double,
+    visibleMinY: Double,
+    visibleW: Double,
+    visibleH: Double,
+    panelW: Double,
+    panelH: Double,
+    capsuleH: Double,
+    yFraction: Double,
+    gap: Double = 8.0,
+    screenMargin: Double = 10.0,
+    capsuleMarginV: Double = 8.0
+) -> ViewerWindowRect {
+    let desiredX = anchorMaxX + gap
+    let minX = visibleMinX + screenMargin
+    let maxX = max(minX, visibleMinX + visibleW - panelW - screenMargin)
+    let x = min(max(desiredX, minX), maxX)
+
+    let maxPanelH = max(260.0, visibleH - screenMargin * 2.0)
+    let effH = min(panelH, maxPanelH)
+
+    let clientH = max(0.0, clientMaxY - clientMinY)
+    let clampedFrac = min(max(yFraction, 0.0), 1.0)
+    let capSpan = max(0.0, clientH - capsuleH - capsuleMarginV * 2.0)
+    let capTopFromClientTop = capsuleMarginV + capSpan * clampedFrac
+    let capTopScreenY = clientMaxY - capTopFromClientTop
+    let anchorScreenY = capTopScreenY - max(1.0, capsuleH) * clampedFrac
+    let desiredTopScreenY = anchorScreenY + effH * clampedFrac
+    let desiredOriginY = desiredTopScreenY - effH
+
+    let minY = visibleMinY + screenMargin
+    let maxY = max(minY, visibleMinY + visibleH - effH - screenMargin)
+    let y = min(max(desiredOriginY, minY), maxY)
+    return ViewerWindowRect(x: x, y: y, width: panelW, height: effH)
+}
+
+public func hudComputePanelAnchorLocalX(
+    panelMinX: Double,
+    panelW: Double,
+    capsuleMinX: Double,
+    capsuleW: Double,
+    pad: Double = 16.0
+) -> Double {
+    let capCenterX = capsuleMinX + capsuleW * 0.5
+    return min(max(capCenterX - panelMinX, pad), max(pad, panelW - pad))
+}
+
 public func hudComputeAnchoredPanelTopOffset(
     containerHeight: Double,
     panelHeight: Double,

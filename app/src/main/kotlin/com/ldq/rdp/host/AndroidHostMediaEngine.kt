@@ -84,8 +84,8 @@ class AndroidHostMediaEngine(
   @Volatile private var wantHevc: Boolean = true
   @Volatile private var targetFps: Int = 60
   @Volatile private var targetBitrateMbps: Int = 8
-  @Volatile private var maxLongEdge: Int = 0
-  @Volatile private var hostResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO
+  @Volatile private var maxLongEdge: Int = 3840
+  @Volatile private var hostResolutionMode: String = AndroidResolutionPolicy.MODE_NATIVE
   @Volatile private var wantAudio: Boolean = true
   @Volatile private var clientReqWidth: Int = 0
   @Volatile private var clientReqHeight: Int = 0
@@ -190,7 +190,7 @@ class AndroidHostMediaEngine(
     wantAudio: Boolean,
     clientReqWidth: Int = 0,
     clientReqHeight: Int = 0,
-    hostResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
+    hostResolutionMode: String = AndroidResolutionPolicy.MODE_NATIVE,
     clientWireResMode: Int = AndroidResolutionPolicy.WIRE_NONE,
   ) {
     if (released.get()) return

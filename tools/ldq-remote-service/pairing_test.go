@@ -1464,7 +1464,7 @@ func TestPairingAggressivePunchThroughSymNATOnP2POnlyServer(t *testing.T) {
 	regDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		regOK := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if regOK {

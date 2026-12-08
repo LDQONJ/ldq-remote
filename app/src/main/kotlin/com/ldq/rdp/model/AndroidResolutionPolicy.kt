@@ -48,6 +48,17 @@ object AndroidResolutionPolicy {
     else -> MODE_AUTO
   }
 
+  /**
+   * Normalizes an Android host output-ceiling setting. Host ceilings do not expose an "auto" chip;
+   * legacy stored "auto" or blank values migrate cleanly to unrestricted [MODE_NATIVE].
+   */
+  fun normalizeHostCeilingMode(raw: String?): String = when (normalizeMode(raw)) {
+    MODE_1280 -> MODE_1280
+    MODE_1920 -> MODE_1920
+    MODE_2560 -> MODE_2560
+    else -> MODE_NATIVE
+  }
+
   fun wireCodeForMode(mode: String): Int = when (normalizeMode(mode)) {
     MODE_1280 -> WIRE_1280
     MODE_1920 -> WIRE_1920
@@ -211,8 +222,13 @@ object AndroidResolutionPolicy {
     storedMode: String,
     hostScreenWidth: Int,
     hostScreenHeight: Int,
+    forHostDevice: Boolean = false,
   ): String {
-    val norm = normalizeMode(storedMode)
+    val norm = if (forHostDevice) {
+      normalizeHostCeilingMode(storedMode)
+    } else {
+      normalizeMode(storedMode)
+    }
     if (norm != MODE_1280 && norm != MODE_1920 && norm != MODE_2560) {
       return norm
     }
@@ -233,15 +249,17 @@ object AndroidResolutionPolicy {
     val physLong = if (hasKnownScreen) max(hostScreenWidth, hostScreenHeight) else 0
     val out = ArrayList<ResolutionOption>(5)
 
-    out.add(
-      ResolutionOption(
-        mode = MODE_AUTO,
-        label = "自动",
-        detailLabel = if (forHostDevice) "自动 (跟随控制端)" else "自动 (自适应显示)",
-        width = 0,
-        height = 0,
-      ),
-    )
+    if (!forHostDevice) {
+      out.add(
+        ResolutionOption(
+          mode = MODE_AUTO,
+          label = "自动",
+          detailLabel = "自动 (自适应显示)",
+          width = 0,
+          height = 0,
+        ),
+      )
+    }
 
     val fixedTiers = listOf(
       MODE_1280 to 1280,
@@ -339,13 +357,24 @@ object AndroidResolutionPolicy {
    * Computes final Android host stream dimensions preserving physical aspect ratio and orientation.
    *
    * Precedence:
-   * 1. Explicit [hostResolutionMode] of "1280"/"1920"/"2560" acts as the host's maximum long-edge cap.
+   * 1. Host's [hostResolutionMode] acts strictly as a ceiling: "1280"/"1920"/"2560" caps long edge,
+   *    while "native" lifts the auto viewport ceiling from 2560 up to physical native resolution.
    * 2. When controller explicitly selects 1280/1920/2560/native, honor controller's tier up to host cap.
-   * 3. When controller selects AUTO ([WIRE_AUTO]), if host is explicitly set to "native" give native;
-   *    otherwise fit the controller's viewport dimensions (preserving host orientation without upscaling
-   *    and clamping within [960..2560]) or fall back to 1920 when viewport is unknown.
+   * 3. When controller selects AUTO ([WIRE_AUTO]), always fit the controller's viewport dimensions
+   *    (preserving host orientation without upscaling, clamped within [960..2560] or up to native
+   *    when host ceiling is "native") or fall back to 1920 when viewport is unknown.
    * 4. Legacy callers ([WIRE_NONE]) cap clientLong with hostSoftMaxLongEdge (default 1920).
    */
+  private fun resolveAutoCeilingLongEdge(
+    physLong: Int,
+    normHostMode: String,
+    hostHardCapLong: Int,
+  ): Int = if (normHostMode == MODE_NATIVE) {
+    physLong
+  } else {
+    min(physLong, min(MAX_AUTO_LONG_EDGE, hostHardCapLong))
+  }
+
   fun computeHostTargetDimensions(
     displayWidth: Int,
     displayHeight: Int,
@@ -381,18 +410,16 @@ object AndroidResolutionPolicy {
       WIRE_1920 -> min(min(physLong, hostHardCapLong), 1920)
       WIRE_2560 -> min(min(physLong, hostHardCapLong), 2560)
       WIRE_AUTO -> {
-        if (normHostMode == MODE_NATIVE) {
-          exactNative = true
-          physLong
-        } else if (clientRequestedWidth > 0 && clientRequestedHeight > 0) {
+        if (clientRequestedWidth > 0 && clientRequestedHeight > 0) {
           val fitScale = min(
             clientRequestedWidth.toDouble() / rawW.toDouble(),
             clientRequestedHeight.toDouble() / rawH.toDouble(),
           )
           val fittedLong = (physLong.toDouble() * fitScale).roundToInt()
           val minAuto = min(physLong, min(MIN_AUTO_LONG_EDGE, hostHardCapLong))
-          val maxAuto = min(physLong, min(MAX_AUTO_LONG_EDGE, hostHardCapLong))
-          fittedLong.coerceIn(minAuto, max(minAuto, maxAuto))
+          val maxAuto = resolveAutoCeilingLongEdge(physLong, normHostMode, hostHardCapLong)
+            .coerceAtLeast(minAuto)
+          fittedLong.coerceIn(minAuto, maxAuto)
         } else {
           min(physLong, min(DEFAULT_FALLBACK_AUTO_LONG_EDGE, hostHardCapLong))
         }
@@ -423,9 +450,10 @@ object AndroidResolutionPolicy {
     if (effectiveLong >= physLong) {
       return alignEven(rawW) to alignEven(rawH)
     }
-    val (scaledShort, scaledLong) = if (clientWireMode == WIRE_AUTO && normHostMode != MODE_NATIVE) {
+    val (scaledShort, scaledLong) = if (clientWireMode == WIRE_AUTO) {
       val minAuto = min(physLong, min(MIN_AUTO_LONG_EDGE, hostHardCapLong))
-      val maxAuto = min(physLong, min(MAX_AUTO_LONG_EDGE, hostHardCapLong)).coerceAtLeast(minAuto)
+      val maxAuto = resolveAutoCeilingLongEdge(physLong, normHostMode, hostHardCapLong)
+        .coerceAtLeast(minAuto)
       val cappedTargetLong = min(maxAuto, alignEven(effectiveLong).coerceAtLeast(minAuto))
       bestAspectAlignedShortLong(
         physShort = physShort,

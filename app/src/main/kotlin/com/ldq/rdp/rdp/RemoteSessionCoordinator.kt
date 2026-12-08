@@ -403,6 +403,7 @@ object RemoteSessionCoordinator {
   @Volatile private var handoffSurfaceAttached = false
   @Volatile private var activityFinishCallback: (() -> Unit)? = null
   @Volatile private var stateForwardJob: Job? = null
+  @Volatile private var statsForwardJob: Job? = null
   @Volatile private var mutedBySession = false
   private val transitionSnapshotSeq = AtomicLong(0L)
   private val handoffTimeoutRunnable = Runnable {
@@ -420,6 +421,12 @@ object RemoteSessionCoordinator {
 
   private val _activeProfile = MutableStateFlow<ConnectionProfile?>(null)
   val activeProfile: StateFlow<ConnectionProfile?> = _activeProfile.asStateFlow()
+
+  private val _activeSessionState = MutableStateFlow<RdpSessionState?>(null)
+  val activeSessionState: StateFlow<RdpSessionState?> = _activeSessionState.asStateFlow()
+
+  private val _activeConnectionStats = MutableStateFlow<ConnectionStats?>(null)
+  val activeConnectionStats: StateFlow<ConnectionStats?> = _activeConnectionStats.asStateFlow()
 
   private val _isFloatingMode = MutableStateFlow(false)
   val isFloatingMode: StateFlow<Boolean> = _isFloatingMode.asStateFlow()
@@ -628,6 +635,8 @@ object RemoteSessionCoordinator {
       currentSession = sessionRef
       _hasActiveSession.value = true
       _activeProfile.value = requestedProfile
+      _activeSessionState.value = engine.sessionState.value
+      _activeConnectionStats.value = engine.connectionStats.value
       val initKeepUnlocked = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidKeepUnlocked
       val initDimScreen = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidDimScreen
       _androidKeepUnlocked.value = initKeepUnlocked
@@ -641,9 +650,16 @@ object RemoteSessionCoordinator {
       }
 
       var appliedTogglesForConnection = false
+      statsForwardJob?.cancel()
+      statsForwardJob = scope.launch {
+        engine.connectionStats.collect { stats ->
+          _activeConnectionStats.value = stats
+        }
+      }
       stateForwardJob?.cancel()
       stateForwardJob = scope.launch {
         engine.sessionState.collect { st ->
+          _activeSessionState.value = st
           if (st is RdpSessionState.Connected) {
             if (!appliedTogglesForConnection) {
               appliedTogglesForConnection = true
@@ -1150,11 +1166,15 @@ object RemoteSessionCoordinator {
 
     stateForwardJob?.cancel()
     stateForwardJob = null
+    statsForwardJob?.cancel()
+    statsForwardJob = null
 
     val session = currentSession
     currentSession = null
     _hasActiveSession.value = false
     _activeProfile.value = null
+    _activeSessionState.value = null
+    _activeConnectionStats.value = null
 
     if (session != null) {
       runCatching { session.engine.setCursorListener(null) }

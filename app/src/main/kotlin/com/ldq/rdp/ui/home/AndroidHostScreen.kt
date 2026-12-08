@@ -44,7 +44,6 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -71,6 +70,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -81,17 +82,12 @@ import com.ldq.rdp.host.AndroidHostCoordinator
 import com.ldq.rdp.host.AndroidHostImeService
 import com.ldq.rdp.host.AndroidHostMode
 import com.ldq.rdp.host.AndroidHostQrGenerator
-import com.ldq.rdp.host.AndroidHostTrustedRowModel
-import com.ldq.rdp.host.buildAndroidHostClientsViewModel
 import com.ldq.rdp.host.defaultAndroidHostDeviceName
-import com.ldq.rdp.host.filterUnmergedHostTrustedRows
 import com.ldq.rdp.host.summarizeAndroidHostPermissions
 import com.ldq.rdp.model.AndroidResolutionPolicy
-import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.tunnel.HostPairingStatus
-import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.openBatteryOptimizationSettings
@@ -124,7 +120,6 @@ import kotlinx.coroutines.delay
 @Composable
 fun AndroidHostScreen(
   relayPool: List<RelayPoolEntry>,
-  profiles: List<ConnectionProfile> = emptyList(),
   onManageRelayPool: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
   onOpenAppDetailsSettings: () -> Unit,
@@ -132,161 +127,7 @@ fun AndroidHostScreen(
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
-  val context = LocalContext.current
-  val lifecycleOwner = LocalLifecycleOwner.current
-  val settings by AndroidHostCoordinator.settings.collectAsStateWithLifecycle()
   val uiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
-  val textFieldColors = minimalTextFieldColors()
-
-  LaunchedEffect(Unit) {
-    AndroidHostCoordinator.initialize(context)
-    AndroidHostCoordinator.syncStandbyOnForeground(context)
-  }
-
-  DisposableEffect(Unit) {
-    AndroidHostCoordinator.setUiScreenVisible(true)
-    onDispose {
-      AndroidHostCoordinator.setUiScreenVisible(false)
-    }
-  }
-
-  DisposableEffect(lifecycleOwner) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        AndroidHostCoordinator.refreshCapabilities(context)
-        AndroidHostCoordinator.syncStandbyOnForeground(context)
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose {
-      lifecycleOwner.lifecycle.removeObserver(observer)
-    }
-  }
-
-  val permSummary = remember(
-    uiState.accessibilityReady,
-    uiState.overlayReady,
-    uiState.writeSettingsGranted,
-    uiState.storageAllFilesGranted,
-    uiState.imeEnabled,
-    uiState.imeSelected,
-    uiState.configuredMode,
-    uiState.autoDegradedFromControl,
-  ) {
-    summarizeAndroidHostPermissions(uiState)
-  }
-
-  val clientsViewModel = remember(uiState.controllers, uiState.trustedClients) {
-    buildAndroidHostClientsViewModel(
-      controllers = uiState.controllers,
-      trustedClients = uiState.trustedClients,
-    )
-  }
-  val legacyRows = remember(clientsViewModel.trustedRows, profiles) {
-    filterUnmergedHostTrustedRows(clientsViewModel.trustedRows, profiles)
-  }
-
-  var showAccessibilityGuide by rememberSaveable { mutableStateOf(false) }
-  var permissionsExpanded by rememberSaveable { mutableStateOf(permSummary.shouldAutoExpand) }
-  var networkConfigExpanded by rememberSaveable { mutableStateOf(false) }
-  var renamingClientFp by rememberSaveable { mutableStateOf<String?>(null) }
-  var renamingClientDraft by rememberSaveable { mutableStateOf("") }
-  var deviceNameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
-  var copiedPinFeedback by remember { mutableStateOf(false) }
-  var copiedRoomFeedback by remember { mutableStateOf(false) }
-  var imePickerRefreshSeq by remember { mutableIntStateOf(0) }
-
-  LaunchedEffect(permSummary.shouldAutoExpand) {
-    if (permSummary.shouldAutoExpand) {
-      permissionsExpanded = true
-    }
-  }
-
-  LaunchedEffect(imePickerRefreshSeq) {
-    if (imePickerRefreshSeq > 0) {
-      repeat(8) {
-        delay(500L)
-        AndroidHostCoordinator.refreshCapabilities(context)
-      }
-    }
-  }
-
-  LaunchedEffect(copiedPinFeedback) {
-    if (copiedPinFeedback) {
-      delay(2000L)
-      copiedPinFeedback = false
-    }
-  }
-  LaunchedEffect(copiedRoomFeedback) {
-    if (copiedRoomFeedback) {
-      delay(2000L)
-      copiedRoomFeedback = false
-    }
-  }
-  LaunchedEffect(uiState.accessibilityReady) {
-    if (uiState.accessibilityReady) {
-      showAccessibilityGuide = false
-    }
-  }
-
-  val projectionLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.StartActivityForResult(),
-  ) { result ->
-    val data = result.data
-    if (result.resultCode == Activity.RESULT_OK && data != null) {
-      AndroidHostCoordinator.startWithMediaProjection(context, result.resultCode, data)
-    }
-  }
-
-  val audioPermLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.RequestPermission(),
-  ) { granted ->
-    AndroidHostCoordinator.refreshCapabilities(context)
-    if (!granted) {
-      Toast.makeText(context, "未授予录音权限，将仅共享屏幕画面（无声）", Toast.LENGTH_SHORT).show()
-    }
-  }
-
-  fun launchMediaProjectionRequest() {
-    val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-    runCatching {
-      projectionLauncher.launch(mpm.createScreenCaptureIntent())
-    }.onFailure { err ->
-      Toast.makeText(context, "无法拉起屏幕共享授权: ${err.message}", Toast.LENGTH_LONG).show()
-    }
-  }
-
-  fun copyPlainText(label: String, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
-  }
-
-  fun openBatteryOptimizationSettings() {
-    openBatteryOptimizationSettings(context, onOpenAppDetailsSettings)
-  }
-
-  fun openImeSelectorOrSettings() {
-    if (!uiState.imeEnabled) {
-      runCatching {
-        context.startActivity(
-          Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-      }.onFailure { onOpenAppDetailsSettings() }
-    } else {
-      val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-      if (imm != null) {
-        AndroidHostImeService.recordCurrentNonLdqImeIfApplicable(context)
-        imm.showInputMethodPicker()
-        imePickerRefreshSeq++
-      } else {
-        runCatching {
-          context.startActivity(
-            Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-          )
-        }.onFailure { onOpenAppDetailsSettings() }
-      }
-    }
-  }
 
   BoxWithConstraints(
     modifier = Modifier
@@ -385,6 +226,193 @@ fun AndroidHostScreen(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
+        AndroidHostManagementSections(
+          relayPool = relayPool,
+          compactLayout = compactLayout,
+          onManageRelayPool = onManageRelayPool,
+          onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+          onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+          onOpenOverlaySettings = onOpenOverlaySettings,
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AndroidHostManagementSections(
+  relayPool: List<RelayPoolEntry>,
+  compactLayout: Boolean,
+  multiControlEnabled: Boolean = false,
+  onManageRelayPool: () -> Unit,
+  onOpenAccessibilitySettings: () -> Unit,
+  onOpenAppDetailsSettings: () -> Unit,
+  onOpenOverlaySettings: () -> Unit,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val settings by AndroidHostCoordinator.settings.collectAsStateWithLifecycle()
+  val uiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
+  val textFieldColors = minimalTextFieldColors()
+
+  LaunchedEffect(Unit) {
+    AndroidHostCoordinator.initialize(context)
+    AndroidHostCoordinator.refreshHostConfig(context)
+    AndroidHostCoordinator.syncStandbyOnForeground(context)
+  }
+
+  DisposableEffect(Unit) {
+    AndroidHostCoordinator.setUiScreenVisible(true)
+    onDispose {
+      AndroidHostCoordinator.setUiScreenVisible(false)
+    }
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        AndroidHostCoordinator.refreshCapabilities(context)
+        AndroidHostCoordinator.refreshHostConfig(context)
+        AndroidHostCoordinator.syncStandbyOnForeground(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
+  val permSummary = remember(
+    uiState.accessibilityReady,
+    uiState.overlayReady,
+    uiState.writeSettingsGranted,
+    uiState.storageAllFilesGranted,
+    uiState.imeEnabled,
+    uiState.imeSelected,
+    uiState.configuredMode,
+    uiState.autoDegradedFromControl,
+  ) {
+    summarizeAndroidHostPermissions(uiState)
+  }
+
+  var showAccessibilityGuide by rememberSaveable { mutableStateOf(false) }
+  var permissionsExpanded by rememberSaveable {
+    mutableStateOf(permSummary.shouldAutoExpand || multiControlEnabled)
+  }
+  var deviceNameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
+  var roomDraft by remember(uiState.room) { mutableStateOf(uiState.room) }
+  var hostTokenDraft by remember(uiState.hostToken) { mutableStateOf(uiState.hostToken) }
+  var showHostToken by rememberSaveable { mutableStateOf(false) }
+  var savingHostConfig by remember { mutableStateOf(false) }
+  var copiedHostFpFeedback by remember { mutableStateOf(false) }
+  var copiedRoomFeedback by remember { mutableStateOf(false) }
+  var copiedTokenFeedback by remember { mutableStateOf(false) }
+  var imePickerRefreshSeq by remember { mutableIntStateOf(0) }
+
+  LaunchedEffect(permSummary.shouldAutoExpand, multiControlEnabled) {
+    if (permSummary.shouldAutoExpand || multiControlEnabled) {
+      permissionsExpanded = true
+    }
+  }
+
+  LaunchedEffect(imePickerRefreshSeq) {
+    if (imePickerRefreshSeq > 0) {
+      repeat(8) {
+        delay(500L)
+        AndroidHostCoordinator.refreshCapabilities(context)
+      }
+    }
+  }
+
+  LaunchedEffect(copiedHostFpFeedback) {
+    if (copiedHostFpFeedback) {
+      delay(2000L)
+      copiedHostFpFeedback = false
+    }
+  }
+  LaunchedEffect(copiedRoomFeedback) {
+    if (copiedRoomFeedback) {
+      delay(2000L)
+      copiedRoomFeedback = false
+    }
+  }
+  LaunchedEffect(copiedTokenFeedback) {
+    if (copiedTokenFeedback) {
+      delay(2000L)
+      copiedTokenFeedback = false
+    }
+  }
+  LaunchedEffect(uiState.accessibilityReady) {
+    if (uiState.accessibilityReady) {
+      showAccessibilityGuide = false
+    }
+  }
+
+  val projectionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.StartActivityForResult(),
+  ) { result ->
+    val data = result.data
+    if (result.resultCode == Activity.RESULT_OK && data != null) {
+      AndroidHostCoordinator.startWithMediaProjection(context, result.resultCode, data)
+    }
+  }
+
+  val audioPermLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    AndroidHostCoordinator.refreshCapabilities(context)
+    if (!granted) {
+      Toast.makeText(context, "未授予录音权限，将仅共享屏幕画面（无声）", Toast.LENGTH_SHORT).show()
+    }
+  }
+
+  fun launchMediaProjectionRequest() {
+    val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+    runCatching {
+      projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }.onFailure { err ->
+      Toast.makeText(context, "无法拉起屏幕共享授权: ${err.message}", Toast.LENGTH_LONG).show()
+    }
+  }
+
+  fun copyPlainText(label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+  }
+
+  fun openBatteryOptimizationSettings() {
+    openBatteryOptimizationSettings(context, onOpenAppDetailsSettings)
+  }
+
+  fun openImeSelectorOrSettings() {
+    if (!uiState.imeEnabled) {
+      runCatching {
+        context.startActivity(
+          Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+      }.onFailure { onOpenAppDetailsSettings() }
+    } else {
+      val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+      if (imm != null) {
+        AndroidHostImeService.recordCurrentNonLdqImeIfApplicable(context)
+        imm.showInputMethodPicker()
+        imePickerRefreshSeq++
+      } else {
+        runCatching {
+          context.startActivity(
+            Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+          )
+        }.onFailure { onOpenAppDetailsSettings() }
+      }
+    }
+  }
+
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
         if (uiState.lastError.isNotBlank()) {
           Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -476,7 +504,7 @@ fun AndroidHostScreen(
               ) {
                 StatusDot(color = statusBadgeColor)
                 Text(
-                  text = hostDisplay,
+                  text = "作为被控端 · $hostDisplay",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                   color = TextPrimary,
@@ -516,28 +544,6 @@ fun AndroidHostScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = if (fullWidthPrimary) Modifier.fillMaxWidth() else Modifier,
               ) {
-                if (uiState.room.isNotBlank()) {
-                  OutlinedButton(
-                    onClick = {
-                      copyPlainText("ldq-host-room", uiState.room)
-                      copiedRoomFeedback = true
-                    },
-                    modifier = Modifier
-                      .let { if (fullWidthPrimary) it.weight(1f) else it }
-                      .height(36.dp),
-                    shape = RoundedCornerShape(9.dp),
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                  ) {
-                    Text(
-                      text = if (copiedRoomFeedback) "已复制房间 ✓" else "复制房间标识",
-                      style = MaterialTheme.typography.labelMedium,
-                      color = if (copiedRoomFeedback) StatusSuccess else TextSecondary,
-                      maxLines = 1,
-                      softWrap = false,
-                    )
-                  }
-                }
                 OutlinedButton(
                   onClick = { AndroidHostCoordinator.stopHost(context) },
                   modifier = Modifier
@@ -563,26 +569,6 @@ fun AndroidHostScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = if (fullWidthPrimary) Modifier.fillMaxWidth() else Modifier,
               ) {
-                if (uiState.room.isNotBlank()) {
-                  OutlinedButton(
-                    onClick = {
-                      copyPlainText("ldq-host-room", uiState.room)
-                      copiedRoomFeedback = true
-                    },
-                    modifier = Modifier.height(36.dp),
-                    shape = RoundedCornerShape(9.dp),
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                  ) {
-                    Text(
-                      text = if (copiedRoomFeedback) "已复制房间 ✓" else "复制房间标识",
-                      style = MaterialTheme.typography.labelMedium,
-                      color = if (copiedRoomFeedback) StatusSuccess else TextSecondary,
-                      maxLines = 1,
-                      softWrap = false,
-                    )
-                  }
-                }
                 Button(
                   onClick = { launchMediaProjectionRequest() },
                   enabled = !uiState.starting,
@@ -686,173 +672,7 @@ fun AndroidHostScreen(
           }
         }
 
-        // 2. On-Demand Pairing & Legacy One-Way Client Compatibility Card.
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(14.dp),
-          color = SurfaceBase,
-          border = BorderStroke(1.dp, HairlineBorder),
-        ) {
-          Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
-              ) {
-                Text(
-                  text = if (legacyRows.isNotEmpty()) {
-                    "仅可控制本机（旧版单向） (${legacyRows.size})"
-                  } else {
-                    "本机配对码"
-                  },
-                  style = MaterialTheme.typography.titleSmall,
-                  fontWeight = FontWeight.SemiBold,
-                  color = TextPrimary,
-                )
-                if (uiState.controllers.size > 1) {
-                  TextButton(
-                    onClick = { AndroidHostCoordinator.kickController("*") },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
-                  ) {
-                    Text(
-                      text = "全部断开",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = StatusDanger,
-                      maxLines = 1,
-                      softWrap = false,
-                    )
-                  }
-                }
-              }
-
-              val pairingActive = uiState.running && uiState.pairing?.active == true
-              if (pairingActive) {
-                OutlinedButton(
-                  onClick = { AndroidHostCoordinator.cancelPairing() },
-                  modifier = Modifier.height(32.dp),
-                  shape = RoundedCornerShape(8.dp),
-                  border = BorderStroke(1.dp, HairlineBorder),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                ) {
-                  Text(
-                    text = "取消配对",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    softWrap = false,
-                  )
-                }
-              } else {
-                Button(
-                  onClick = { AndroidHostCoordinator.startPairing() },
-                  enabled = uiState.running,
-                  modifier = Modifier.height(32.dp),
-                  shape = RoundedCornerShape(8.dp),
-                  colors = ButtonDefaults.buttonColors(
-                    containerColor = AccentWhite,
-                    contentColor = AccentOnWhite,
-                  ),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                ) {
-                  Text(
-                    text = "+ 生成配对码",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                  )
-                }
-              }
-            }
-
-            val pairing = uiState.pairing
-            AnimatedVisibility(
-              visible = uiState.running &&
-                pairing != null &&
-                (pairing.active || pairing.consumed || pairing.invalidReason.isNotBlank()),
-              enter = fadeIn() + expandVertically(),
-              exit = fadeOut() + shrinkVertically(),
-            ) {
-              if (pairing != null) {
-                PairingSectionContent(
-                  pairing = pairing,
-                  copiedPinFeedback = copiedPinFeedback,
-                  onCopyPin = { pin ->
-                    copyPlainText("ldq-pair-pin", pin)
-                    copiedPinFeedback = true
-                  },
-                )
-              }
-            }
-
-            if (legacyRows.isNotEmpty() || clientsViewModel.unmatchedControllers.isNotEmpty()) {
-              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (legacyRows.isNotEmpty()) {
-                  Text(
-                    text = "在首页「+ 配对设备」与对方重新配对一次后，将自动合并至首页统一列表",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                  )
-                }
-                clientsViewModel.unmatchedControllers.forEach { ctrl ->
-                  UnmatchedActiveControllerRow(
-                    ctrl = ctrl,
-                    onKick = { AndroidHostCoordinator.kickController(ctrl.sessionId) },
-                  )
-                }
-                legacyRows.forEach { row ->
-                  PairedDeviceCardRow(
-                    row = row,
-                    onToggleControlAllowed = { allowed ->
-                      AndroidHostCoordinator.setClientControlAllowed(context, row.client.fingerprint, allowed)
-                    },
-                    onRename = {
-                      renamingClientFp = row.client.fingerprint
-                      renamingClientDraft = row.client.name
-                    },
-                    onRemove = {
-                      AndroidHostCoordinator.unpinTrustedClient(row.client.fingerprint)
-                    },
-                    onKickSession = { sessionId ->
-                      AndroidHostCoordinator.kickController(sessionId)
-                    },
-                  )
-                }
-              }
-            } else {
-              Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = SurfaceSubtle,
-                border = BorderStroke(1.dp, HairlineBorder),
-              ) {
-                val mergedCount = uiState.trustedClients.size
-                val note = when {
-                  mergedCount > 0 -> "已配对设备（$mergedCount 台）已整合至首页统一列表管理；点击右上角可生成配对码供其他设备双向绑定"
-                  !uiState.running -> "开启上方服务后，点击右上角「+ 生成配对码」或前往首页「+ 配对设备」完成双向绑定"
-                  else -> "点击右上角「+ 生成配对码」或前往首页「+ 配对设备」即可完成双向绑定"
-                }
-                Text(
-                  text = note,
-                  style = MaterialTheme.typography.bodySmall,
-                  color = TextMuted,
-                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
-              }
-            }
-          }
-        }
-
-        // 3. Mode & Behavior Card (clean separation from Permissions).
+        // 2. Mode & Behavior Card (clean separation from Permissions).
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(14.dp),
@@ -1014,6 +834,7 @@ fun AndroidHostScreen(
                 storedMode = settings.resolutionMode,
                 hostScreenWidth = hostRawScreen.first,
                 hostScreenHeight = hostRawScreen.second,
+                forHostDevice = true,
               )
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1037,23 +858,23 @@ fun AndroidHostScreen(
                       AndroidHostCoordinator.updateSettings(context) { cur ->
                         val nextEdge = AndroidResolutionPolicy.longEdgeCapForMode(opt.mode)
                           .takeIf { it in 720..3840 }
-                          ?: if (opt.mode == AndroidResolutionPolicy.MODE_NATIVE) 3840 else 0
+                          ?: 3840
                         cur.copy(resolutionMode = opt.mode, maxLongEdge = nextEdge)
                       }
                     },
                   )
                 }
               }
+              val summary = AndroidResolutionPolicy.formatSummaryLabel(
+                mode = effectiveHostResMode,
+                hostScreenWidth = hostRawScreen.first,
+                hostScreenHeight = hostRawScreen.second,
+              )
               Text(
-                text = if (effectiveHostResMode == AndroidResolutionPolicy.MODE_AUTO) {
-                  "自动按控制端窗口/屏幕匹配或跟随控制端所选挡位；选择具体挡位将限制本机最高输出"
+                text = if (effectiveHostResMode == AndroidResolutionPolicy.MODE_NATIVE) {
+                  "不限制输出上限（最高可达 $summary），控制端「自动」按窗口大小缩放"
                 } else {
-                  val summary = AndroidResolutionPolicy.formatSummaryLabel(
-                    mode = effectiveHostResMode,
-                    hostScreenWidth = hostRawScreen.first,
-                    hostScreenHeight = hostRawScreen.second,
-                  )
-                  "当前最高允许输出：$summary"
+                  "当前最高允许输出：$summary（控制端请求更高分辨率时将限制至此上限）"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
@@ -1143,19 +964,23 @@ fun AndroidHostScreen(
                 val a11yNeedsRestart = uiState.accessibilityNeedsRestart
                 HostPermissionStatusRow(
                   title = "无障碍服务",
-                  granted = uiState.accessibilityReady,
-                  subtitle = if (a11yNeedsRestart) {
-                    "开关虽打开但系统后台已断开（常因省电强杀），请关闭再重开"
-                  } else {
-                    "用于远程点击、滑动及返回桌面手势"
+                  granted = uiState.accessibilityReady && !multiControlEnabled,
+                  subtitle = when {
+                    multiControlEnabled ->
+                      "已开启，但三星「多重控制」会覆盖输入与快捷键拦截，需关闭多重控制后重开无障碍"
+                    a11yNeedsRestart ->
+                      "开关虽打开但系统后台已断开（常因省电强杀），请关闭再重开"
+                    else ->
+                      "用于远程点击、滑动与返回手势，以及远控窗口透传系统快捷键"
                   },
                   statusLabel = when {
+                    multiControlEnabled -> "被多重控制覆盖"
                     uiState.accessibilityReady -> "已开启"
                     a11yNeedsRestart -> "已掉线"
                     else -> "未开启"
                   },
                   buttonLabel = when {
-                    uiState.accessibilityReady -> "查看"
+                    uiState.accessibilityReady && !multiControlEnabled -> "查看"
                     a11yNeedsRestart -> "去重启"
                     else -> "去开启"
                   },
@@ -1202,7 +1027,7 @@ fun AndroidHostScreen(
                 HostPermissionStatusRow(
                   title = "悬浮窗权限",
                   granted = uiState.overlayReady,
-                  subtitle = "仅共享/指点模式下在屏幕显示高亮引导光圈",
+                  subtitle = "支持控制其他设备时启用悬浮小窗，以及作为被控端显示指点光圈",
                   buttonLabel = if (uiState.overlayReady) "修改" else "去开启",
                   onClick = onOpenOverlaySettings,
                 )
@@ -1247,195 +1072,285 @@ fun AndroidHostScreen(
           }
         }
 
-        // 5. Collapsible Device & Network Config Card (aligned with Desktop secondary config card).
+        // 4. Desktop-aligned Local Controlled Config Card (non-collapsible).
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(14.dp),
           color = SurfaceBase,
           border = BorderStroke(1.dp, HairlineBorder),
         ) {
-          Column(modifier = Modifier.fillMaxWidth()) {
-            val relayDesc = if (settings.relayPoolIds.isEmpty()) {
-              "仅局域网直连"
-            } else {
-              "${settings.relayPoolIds.size} 个中转节点"
-            }
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
             Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clickable { networkConfigExpanded = !networkConfigExpanded }
-                .padding(16.dp),
+              modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Column(
-                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-              ) {
+              Text(
+                text = "本机被控配置",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+              )
+              if (uiState.lanPairPort > 0) {
                 Text(
-                  text = "本机与网络配置",
-                  style = MaterialTheme.typography.titleSmall,
-                  fontWeight = FontWeight.SemiBold,
-                  color = TextPrimary,
-                )
-                Text(
-                  text = "名称 ${settings.deviceName} · $relayDesc",
-                  style = MaterialTheme.typography.bodySmall,
+                  text = "局域网端口 ${uiState.lanPairPort}",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = FontFamily.Monospace,
                   color = TextMuted,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-              ) {
-                Text(
-                  text = if (networkConfigExpanded) "收起" else "展开",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = TextSecondary,
-                  maxLines = 1,
-                  softWrap = false,
-                )
-                MinimalVectorIcon(
-                  glyph = if (networkConfigExpanded) MinimalGlyph.CHEVRON_DOWN else MinimalGlyph.CHEVRON_RIGHT,
-                  tint = TextMuted,
-                  modifier = Modifier.size(14.dp),
                 )
               }
             }
 
-            AnimatedVisibility(
-              visible = networkConfigExpanded,
-              enter = fadeIn() + expandVertically(),
-              exit = fadeOut() + shrinkVertically(),
-            ) {
-              Column(
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            HorizontalDivider(color = HairlineBorder.copy(alpha = 0.7f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "本机证书指纹",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary,
+              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
               ) {
-                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.7f))
-
-                if (uiState.running) {
-                  Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = SurfaceSubtle,
-                    border = BorderStroke(1.dp, HairlineBorder),
-                  ) {
-                    Column(
-                      modifier = Modifier.padding(12.dp),
-                      verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                      ) {
-                        Text(
-                          text = "房间标识：${uiState.room.ifBlank { "-" }}",
-                          style = MaterialTheme.typography.bodySmall,
-                          fontFamily = FontFamily.Monospace,
-                          color = TextSecondary,
-                          modifier = Modifier.weight(1f),
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
-                        if (uiState.room.isNotBlank()) {
-                          TextButton(
-                            onClick = {
-                              copyPlainText("ldq-host-room", uiState.room)
-                              copiedRoomFeedback = true
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp),
-                          ) {
-                            Text(
-                              text = if (copiedRoomFeedback) "已复制 ✓" else "复制",
-                              style = MaterialTheme.typography.labelSmall,
-                              color = if (copiedRoomFeedback) StatusSuccess else TextSecondary,
-                            )
-                          }
-                        }
-                      }
-                      Text(
-                        text = "本机指纹：${TunnelClientManager.shortFingerprint(uiState.fingerprint)}  ·  局域网端口：${if (uiState.lanPairPort > 0) uiState.lanPairPort else "自动"}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextMuted,
-                      )
-                    }
-                  }
-                }
-
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(8.dp),
+                  color = SurfaceSubtle,
+                  border = BorderStroke(1.dp, HairlineBorder),
                 ) {
-                  OutlinedTextField(
-                    value = deviceNameDraft,
-                    onValueChange = { deviceNameDraft = it.take(48) },
-                    label = { Text("本机显示名称") },
-                    singleLine = true,
-                    colors = textFieldColors,
-                    modifier = Modifier.weight(1f),
+                  val shortFp = TunnelClientManager.shortFingerprint(uiState.fingerprint)
+                  Text(
+                    text = shortFp.ifBlank { "生成中..." },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (shortFp.isNotBlank()) TextPrimary else TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                   )
-                  OutlinedButton(
-                    onClick = {
-                      val clean = deviceNameDraft.trim().ifBlank { defaultAndroidHostDeviceName(context) }.take(48)
-                      deviceNameDraft = clean
-                      AndroidHostCoordinator.updateSettings(context) { it.copy(deviceName = clean) }
-                      Toast.makeText(
-                        context,
-                        if (uiState.running) "名称已保存（下次开启被控端后生效）" else "名称已保存",
-                        Toast.LENGTH_SHORT,
-                      ).show()
-                    },
-                    modifier = Modifier.height(48.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, BorderStrong),
-                  ) {
-                    Text(
-                      text = "保存",
-                      style = MaterialTheme.typography.labelMedium,
-                      color = TextPrimary,
-                      maxLines = 1,
-                      softWrap = false,
-                    )
-                  }
                 }
-
-                RelayPoolChipSelector(
-                  title = "注册中转节点（公网穿透）",
-                  subtitle = "不选节点时仅开启局域网直连（同 Wi-Fi 下高速互连）",
-                  pool = relayPool,
-                  selectedIds = settings.relayPoolIds,
-                  onToggle = { id ->
-                    AndroidHostCoordinator.updateSettings(context) { prev ->
-                      val cur = prev.relayPoolIds
-                      val next = if (cur.contains(id)) cur.filterNot { it == id } else cur + id
-                      prev.copy(relayPoolIds = next)
+                OutlinedButton(
+                  onClick = {
+                    if (uiState.fingerprint.isNotBlank()) {
+                      copyPlainText("ldq-host-fingerprint", uiState.fingerprint)
+                      copiedHostFpFeedback = true
                     }
                   },
-                  onManagePool = onManageRelayPool,
-                  emptyHint = "暂无全局中转节点，可前往「设置」同步或添加（未配置节点仍支持同局域网直连）",
-                )
-
-                if (uiState.running) {
+                  enabled = uiState.fingerprint.isNotBlank(),
+                  modifier = Modifier.height(36.dp),
+                  shape = RoundedCornerShape(9.dp),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
                   Text(
-                    text = "提示：修改名称或中转节点后，请停止并重新开启服务使其生效。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
+                    text = if (copiedHostFpFeedback) "已复制 ✓" else "复制完整指纹",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (copiedHostFpFeedback) StatusSuccess else TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
                   )
                 }
               }
+              Text(
+                text = "扫码或配对时自动写入对端锁定，防中间人劫持",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+              )
+            }
+
+            HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+
+            RelayPoolChipSelector(
+              title = "本机挂载的中转节点",
+              subtitle = "不选节点时仅开启局域网直连（同 Wi-Fi 下高速互连）",
+              pool = relayPool,
+              selectedIds = settings.relayPoolIds,
+              onToggle = { id ->
+                AndroidHostCoordinator.updateSettings(context) { prev ->
+                  val cur = prev.relayPoolIds
+                  val next = if (cur.contains(id)) cur.filterNot { it == id } else cur + id
+                  prev.copy(relayPoolIds = next)
+                }
+              },
+              onManagePool = onManageRelayPool,
+              emptyHint = "暂无全局中转节点，可前往下方「中转节点池」同步或添加（未配置节点仍支持同局域网直连）",
+            )
+
+            HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+
+            OutlinedTextField(
+              value = deviceNameDraft,
+              onValueChange = { deviceNameDraft = it.take(48) },
+              label = { Text("本机显示名称") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+              value = roomDraft,
+              onValueChange = { roomDraft = it.take(64) },
+              label = { Text("房间标识") },
+              placeholder = { Text("留空自动生成：设备名-指纹前缀") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.fillMaxWidth(),
+              trailingIcon = {
+                val roomToCopy = roomDraft.trim().ifBlank { uiState.room }
+                if (roomToCopy.isNotBlank()) {
+                  TextButton(
+                    onClick = {
+                      copyPlainText("ldq-host-room", roomToCopy)
+                      copiedRoomFeedback = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                  ) {
+                    Text(
+                      text = if (copiedRoomFeedback) "已复制 ✓" else "复制",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = if (copiedRoomFeedback) StatusSuccess else TextSecondary,
+                    )
+                  }
+                }
+              },
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedTextField(
+                value = hostTokenDraft,
+                onValueChange = { hostTokenDraft = it.take(128) },
+                label = { Text("房间密钥（至少 12 位）") },
+                placeholder = { Text("留空保存将自动随机生成") },
+                singleLine = true,
+                visualTransformation = if (showHostToken) VisualTransformation.None else PasswordVisualTransformation(),
+                colors = textFieldColors,
+                modifier = Modifier.fillMaxWidth(),
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedButton(
+                  onClick = { showHostToken = !showHostToken },
+                  modifier = Modifier.height(34.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, HairlineBorder),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = if (showHostToken) "隐藏" else "显示",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+                OutlinedButton(
+                  onClick = {
+                    hostTokenDraft = TunnelClientManager.generateRandomHostTokenHex()
+                    showHostToken = true
+                  },
+                  modifier = Modifier.height(34.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, HairlineBorder),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = "随机",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+                val tokenToCopy = hostTokenDraft.ifBlank { uiState.hostToken }
+                OutlinedButton(
+                  onClick = {
+                    if (tokenToCopy.isNotBlank()) {
+                      copyPlainText("ldq-host-token", tokenToCopy)
+                      copiedTokenFeedback = true
+                    }
+                  },
+                  enabled = tokenToCopy.isNotBlank(),
+                  modifier = Modifier.height(34.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, HairlineBorder),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = if (copiedTokenFeedback) "已复制 ✓" else "复制",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (copiedTokenFeedback) StatusSuccess else TextSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+            }
+
+            Button(
+              onClick = {
+                val cleanName = deviceNameDraft.trim().ifBlank { defaultAndroidHostDeviceName(context) }.take(48)
+                deviceNameDraft = cleanName
+                savingHostConfig = true
+                AndroidHostCoordinator.saveHostConfig(
+                  context = context,
+                  deviceName = cleanName,
+                  room = roomDraft,
+                  token = hostTokenDraft,
+                ) { result ->
+                  savingHostConfig = false
+                  result.onSuccess { saved ->
+                    roomDraft = saved.room
+                    hostTokenDraft = saved.token
+                    val msg = if (uiState.running && uiState.hasMediaProjection) {
+                      "配置已保存（下次重新开启共享后完全生效）"
+                    } else {
+                      "配置已保存"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                  }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "保存配置失败", Toast.LENGTH_LONG).show()
+                  }
+                }
+              },
+              enabled = !savingHostConfig,
+              modifier = Modifier.fillMaxWidth().height(42.dp),
+              shape = RoundedCornerShape(10.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = AccentWhite,
+                contentColor = AccentOnWhite,
+              ),
+            ) {
+              Text(
+                text = if (savingHostConfig) "正在保存..." else "保存配置",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+
+            if (uiState.running) {
+              Text(
+                text = if (uiState.hasMediaProjection) {
+                  "提示：当前正在屏幕共享，修改中转节点、房间或密钥后请重新开启共享使其完全生效。"
+                } else {
+                  "提示：后台待机中修改中转节点后，请点击一次「保存配置」重载服务。"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+              )
             }
           }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-      }
+        Spacer(modifier = Modifier.height(2.dp))
     }
 
     if (showAccessibilityGuide) {
@@ -1451,57 +1366,6 @@ fun AndroidHostScreen(
         },
       )
     }
-
-    val renameFp = renamingClientFp
-    if (renameFp != null) {
-      AlertDialog(
-        onDismissRequest = { renamingClientFp = null },
-        containerColor = SurfaceBase,
-        titleContentColor = TextPrimary,
-        textContentColor = TextPrimary,
-        shape = RoundedCornerShape(16.dp),
-        title = {
-          Text(
-            text = "重命名已配对设备",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-          )
-        },
-        text = {
-          OutlinedTextField(
-            value = renamingClientDraft,
-            onValueChange = { renamingClientDraft = it.take(40) },
-            label = { Text("设备名称") },
-            singleLine = true,
-            colors = textFieldColors,
-            modifier = Modifier.fillMaxWidth(),
-          )
-        },
-        confirmButton = {
-          Button(
-            onClick = {
-              val clean = renamingClientDraft.trim()
-              if (clean.isNotEmpty()) {
-                AndroidHostCoordinator.renameTrustedClient(renameFp, clean)
-              }
-              renamingClientFp = null
-            },
-            colors = ButtonDefaults.buttonColors(
-              containerColor = AccentWhite,
-              contentColor = AccentOnWhite,
-            ),
-          ) {
-            Text("保存")
-          }
-        },
-        dismissButton = {
-          TextButton(onClick = { renamingClientFp = null }) {
-            Text("取消", color = TextSecondary)
-          }
-        },
-      )
-    }
-  }
 }
 
 @Composable
@@ -1601,230 +1465,6 @@ internal fun PairingSectionContent(
         style = MaterialTheme.typography.bodySmall,
         color = StatusWarning,
       )
-    }
-  }
-}
-
-@Composable
-private fun PairedDeviceCardRow(
-  row: AndroidHostTrustedRowModel,
-  onToggleControlAllowed: (Boolean) -> Unit,
-  onRename: () -> Unit,
-  onRemove: () -> Unit,
-  onKickSession: (String) -> Unit,
-) {
-  val client = row.client
-  val activeCtrl = row.activeControllers.firstOrNull()
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(11.dp),
-    color = if (row.isConnected) SurfaceElevated else SurfaceSubtle,
-    border = BorderStroke(
-      1.dp,
-      if (row.isConnected) StatusSuccess.copy(alpha = 0.45f) else HairlineBorder,
-    ),
-  ) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(
-          modifier = Modifier.weight(1f).padding(end = 8.dp),
-          verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            StatusDot(color = if (row.isConnected) StatusSuccess else TextMuted)
-            Text(
-              text = client.name.ifBlank { client.shortFingerprint.ifBlank { "已授权设备" } },
-              style = MaterialTheme.typography.bodyMedium,
-              fontWeight = FontWeight.Medium,
-              color = TextPrimary,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.weight(1f, fill = false),
-            )
-            if (row.isConnected) {
-              MinimalTag(
-                text = "连接中",
-                textColor = StatusSuccess,
-                modifier = Modifier.wrapContentWidth(),
-              )
-            } else if (client.controlDenied) {
-              MinimalTag(
-                text = "禁止控制本机",
-                textColor = StatusWarning,
-                modifier = Modifier.wrapContentWidth(),
-              )
-            }
-          }
-          Text(
-            text = client.shortFingerprint.ifBlank {
-              TunnelClientManager.shortFingerprint(client.fingerprint)
-            },
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = TextMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          OutlinedButton(
-            onClick = onRename,
-            modifier = Modifier.height(30.dp),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, HairlineBorder),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-          ) {
-            Text(
-              text = "改名",
-              style = MaterialTheme.typography.labelSmall,
-              color = TextSecondary,
-              maxLines = 1,
-              softWrap = false,
-            )
-          }
-          OutlinedButton(
-            onClick = onRemove,
-            modifier = Modifier.height(30.dp),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-          ) {
-            Text(
-              text = "移除",
-              style = MaterialTheme.typography.labelSmall,
-              color = StatusDanger,
-              maxLines = 1,
-              softWrap = false,
-            )
-          }
-        }
-      }
-
-      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
-      MinimalSwitchRow(
-        title = "允许控制本机",
-        subtitle = if (client.controlDenied) "对方可看到本机在线，但无法发起远程控制或文件传输" else "允许该设备发起远程控制与文件传输",
-        checked = !client.controlDenied,
-        onCheckedChange = onToggleControlAllowed,
-      )
-
-      if (activeCtrl != null) {
-        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          val proto = activeCtrl.protocol.ifBlank { "stream" }
-          Text(
-            text = if (row.activeControllers.size > 1) {
-              "当前共 ${row.activeControllers.size} 个连接 · $proto"
-            } else {
-              "正在查看或控制本机 · $proto"
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = StatusSuccess,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
-          )
-          OutlinedButton(
-            onClick = { onKickSession(activeCtrl.sessionId) },
-            modifier = Modifier.height(28.dp),
-            shape = RoundedCornerShape(7.dp),
-            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-          ) {
-            Text(
-              text = "断开",
-              style = MaterialTheme.typography.labelSmall,
-              color = StatusDanger,
-              maxLines = 1,
-              softWrap = false,
-            )
-          }
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun UnmatchedActiveControllerRow(
-  ctrl: RemoteControllerInfo,
-  onKick: () -> Unit,
-) {
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(11.dp),
-    color = SurfaceElevated,
-    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
-  ) {
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 10.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(
-        modifier = Modifier.weight(1f).padding(end = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-      ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          StatusDot(color = StatusSuccess)
-          Text(
-            text = ctrl.deviceName.ifBlank { "控制端" },
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-          )
-          MinimalTag(
-            text = "连接中",
-            textColor = StatusSuccess,
-            modifier = Modifier.wrapContentWidth(),
-          )
-        }
-        Text(
-          text = "指纹 ${ctrl.clientFp} · ${ctrl.protocol.ifBlank { "stream" }}",
-          style = MaterialTheme.typography.labelSmall,
-          fontFamily = FontFamily.Monospace,
-          color = TextMuted,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-      OutlinedButton(
-        onClick = onKick,
-        modifier = Modifier.height(30.dp),
-        shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-      ) {
-        Text(
-          text = "断开",
-          style = MaterialTheme.typography.labelSmall,
-          color = StatusDanger,
-          maxLines = 1,
-          softWrap = false,
-        )
-      }
     }
   }
 }

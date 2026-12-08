@@ -6,6 +6,11 @@ import android.net.Uri
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -112,8 +117,13 @@ import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.FloatingWindowGeometry
+import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.rdp.StatsCalculator
+import com.ldq.rdp.rdp.formatRouteAddrForDisplay
+import com.ldq.rdp.rdp.formatRouteNodeDisplay
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.HostTrustedClient
@@ -155,6 +165,7 @@ import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -199,7 +210,7 @@ fun HomeScreen(
   var showAddDialog by rememberSaveable { mutableStateOf(false) }
   var showPairDialog by rememberSaveable { mutableStateOf(false) }
   var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
-  var showAndroidHostScreen by rememberSaveable { mutableStateOf(false) }
+  var scrollSettingsToHostOnOpen by rememberSaveable { mutableStateOf(false) }
   var startSettingsWithAddDraft by rememberSaveable { mutableStateOf(false) }
   val detailProfile = detailProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val standaloneFileTransferProfile =
@@ -252,6 +263,8 @@ fun HomeScreen(
 
   val hasActiveSession by RemoteSessionCoordinator.hasActiveSession.collectAsStateWithLifecycle()
   val activeSessionProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
+  val activeSessionState by RemoteSessionCoordinator.activeSessionState.collectAsStateWithLifecycle()
+  val activeSessionStats by RemoteSessionCoordinator.activeConnectionStats.collectAsStateWithLifecycle()
   val isFloatingMode by RemoteSessionCoordinator.isFloatingMode.collectAsStateWithLifecycle()
   val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
   val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
@@ -302,8 +315,9 @@ fun HomeScreen(
 
   LaunchedEffect(initialOpenAndroidHost) {
     if (initialOpenAndroidHost) {
-      showSettingsScreen = false
-      showAndroidHostScreen = true
+      startSettingsWithAddDraft = false
+      scrollSettingsToHostOnOpen = true
+      showSettingsScreen = true
       onConsumeOpenAndroidHost()
     }
   }
@@ -791,29 +805,16 @@ fun HomeScreen(
     unifiedVm.devices.mapNotNull { item -> item.matchedClient?.let { item.profile.id to it } }.toMap()
   }
 
-  if (showAndroidHostScreen) {
-    AndroidHostScreen(
-      relayPool = relayPoolState.entries,
-      profiles = profiles,
-      onManageRelayPool = {
-        showAndroidHostScreen = false
-        startSettingsWithAddDraft = false
-        showSettingsScreen = true
-      },
-      onOpenAccessibilitySettings = openAccessibilitySettings,
-      onOpenAppDetailsSettings = openAppDetailsSettings,
-      onOpenOverlaySettings = openOverlaySettings,
-      onBack = { showAndroidHostScreen = false },
-    )
-  } else if (showSettingsScreen) {
+  if (showSettingsScreen) {
     SettingsScreen(
       relayPool = relayPoolState.entries,
       profiles = profiles,
       accessibilityEnabled = accessibilityEnabled,
       multiControlEnabled = multiControlEnabled,
       overlayEnabled = overlayEnabled,
-      localFingerprint = localFingerprint,
       startWithAddRelayDraft = startSettingsWithAddDraft,
+      scrollToHostOnOpen = scrollSettingsToHostOnOpen,
+      onConsumeScrollToHost = { scrollSettingsToHostOnOpen = false },
       updateInfo = updateInfo,
       updateChecking = updateChecking,
       updateDownloading = updateDownloading,
@@ -862,16 +863,13 @@ fun HomeScreen(
       onManualAddHost = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
+        scrollSettingsToHostOnOpen = false
         showAddDialog = true
-      },
-      onOpenAndroidHost = {
-        showSettingsScreen = false
-        startSettingsWithAddDraft = false
-        showAndroidHostScreen = true
       },
       onBack = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
+        scrollSettingsToHostOnOpen = false
         if (!freeP2PSyncIsError) {
           freeP2PSyncStatus = null
         }
@@ -920,11 +918,11 @@ fun HomeScreen(
         compactLayout = compactLayout,
         warningSubtitle = engineWarning,
         hasUpdateBadge = updateInfo?.hasUpdate == true,
-        hostRunning = androidHostState.running,
-        onOpenAndroidHost = { showAndroidHostScreen = true },
+        hasHostAttention = hasHostSettingsAttention(androidHostState),
         onPairHost = { showPairDialog = true },
         onOpenSettings = {
           startSettingsWithAddDraft = false
+          scrollSettingsToHostOnOpen = false
           showSettingsScreen = true
         },
       )
@@ -1004,35 +1002,6 @@ fun HomeScreen(
         }
       }
 
-      if (androidHostState.running || androidHostState.starting || androidHostState.standbyActive) {
-        ActiveHostBanner(
-          hostState = androidHostState,
-          onManage = { showAndroidHostScreen = true },
-          onStop = {
-            if (androidHostState.hasMediaProjection) {
-              AndroidHostCoordinator.stopHost(context)
-            } else {
-              AndroidHostCoordinator.disableStandby(context)
-            }
-          },
-        )
-      }
-
-      if (hasActiveSession && activeSessionProfile != null) {
-        ActiveSessionBanner(
-          profileName = activeSessionProfile?.name.orEmpty().ifBlank {
-            activeSessionProfile?.tunnelRoom.orEmpty()
-          },
-          isFloating = isFloatingMode,
-          onResume = {
-            RemoteSessionCoordinator.launchFullscreenFromFloating(context)
-          },
-          onDisconnect = {
-            RemoteSessionCoordinator.disconnectAndClose(context)
-          },
-        )
-      }
-
       val performPullRefresh = {
         val reloaded = repository.loadProfiles()
         profiles = reloaded
@@ -1074,11 +1043,51 @@ fun HomeScreen(
           !live && st?.probed == true && !st.online
         }
 
+        val showControlledCard = shouldShowLocalControlledHomeCard(androidHostState)
+        val showActiveRemoteCard = hasActiveSession && activeSessionProfile != null
+
         LazyColumn(
           state = deviceListState,
           modifier = Modifier.fillMaxSize(),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          if (showControlledCard) {
+            item(key = "local-controlled-card") {
+              LocalControlledHomeCard(
+                hostState = androidHostState,
+                localFingerprint = localFingerprint,
+                compactLayout = compactLayout,
+                onKickController = { sessionId -> AndroidHostCoordinator.kickController(sessionId) },
+                onKickAll = { AndroidHostCoordinator.kickController("*") },
+                onStopHost = { AndroidHostCoordinator.stopHost(context) },
+                onOpenHostSettings = {
+                  startSettingsWithAddDraft = false
+                  scrollSettingsToHostOnOpen = true
+                  showSettingsScreen = true
+                },
+              )
+            }
+          }
+
+          val activeTargetProfile = activeSessionProfile
+          if (showActiveRemoteCard && activeTargetProfile != null) {
+            item(key = "active-remote-card") {
+              ActiveRemoteSessionCard(
+                profile = activeTargetProfile,
+                stats = activeSessionStats,
+                sessionState = activeSessionState,
+                isFloating = isFloatingMode,
+                compactLayout = compactLayout,
+                onResume = {
+                  RemoteSessionCoordinator.launchFullscreenFromFloating(context)
+                },
+                onDisconnect = {
+                  RemoteSessionCoordinator.disconnectAndClose(context)
+                },
+              )
+            }
+          }
+
           if (profiles.isEmpty() && unifiedVm.legacyTrustedClients.isEmpty()) {
             item(key = "empty-state") {
               Surface(
@@ -1582,8 +1591,7 @@ private fun HeaderBar(
   compactLayout: Boolean,
   warningSubtitle: String?,
   hasUpdateBadge: Boolean = false,
-  hostRunning: Boolean = false,
-  onOpenAndroidHost: () -> Unit,
+  hasHostAttention: Boolean = false,
   onPairHost: () -> Unit,
   onOpenSettings: () -> Unit,
 ) {
@@ -1633,37 +1641,13 @@ private fun HeaderBar(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       OutlinedButton(
-        onClick = onOpenAndroidHost,
+        onClick = onOpenSettings,
         modifier = Modifier.height(36.dp),
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
           1.dp,
-          if (hostRunning) StatusSuccess.copy(alpha = 0.55f) else HairlineBorder,
+          if (!hasUpdateBadge && hasHostAttention) StatusWarning.copy(alpha = 0.55f) else HairlineBorder,
         ),
-        contentPadding = PaddingValues(horizontal = if (compactLayout) 10.dp else 12.dp, vertical = 0.dp),
-      ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-          if (hostRunning) {
-            StatusDot(color = StatusSuccess)
-          }
-          Text(
-            text = "被控端",
-            style = MaterialTheme.typography.labelMedium,
-            color = if (hostRunning) TextPrimary else TextSecondary,
-            maxLines = 1,
-            softWrap = false,
-          )
-        }
-      }
-
-      OutlinedButton(
-        onClick = onOpenSettings,
-        modifier = Modifier.height(36.dp),
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, HairlineBorder),
         contentPadding = PaddingValues(horizontal = if (compactLayout) 10.dp else 12.dp, vertical = 0.dp),
       ) {
         Row(
@@ -1672,6 +1656,8 @@ private fun HeaderBar(
         ) {
           if (hasUpdateBadge) {
             StatusDot(color = StatusSuccess)
+          } else if (hasHostAttention) {
+            StatusDot(color = StatusWarning)
           }
           Text(
             text = "设置",
@@ -1706,85 +1692,297 @@ private fun HeaderBar(
 }
 
 @Composable
-private fun ActiveHostBanner(
-  hostState: AndroidHostUiState,
-  onManage: () -> Unit,
-  onStop: () -> Unit,
+private fun RemoteControllerRow(
+  ctrl: RemoteControllerInfo,
+  localFingerprint: String,
+  timerNowMs: Long,
+  kickEnabled: Boolean,
+  isKicking: Boolean,
+  dangerOutline: Boolean,
+  onKick: () -> Unit,
 ) {
-  Surface(
+  val isSelf = isControllerSelf(ctrl, localFingerprint)
+  val protoLabel = formatControllerProtocolLabel(ctrl.protocol)
+  val elapsed = formatControllerElapsed(ctrl.startedAtMs, timerNowMs)
+  Row(
     modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(12.dp),
-    color = SurfaceBase,
-    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
   ) {
     Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 14.dp, vertical = 10.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
+      modifier = Modifier.weight(1f),
       verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Row(
-        modifier = Modifier.weight(1f).padding(end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      if (isControllerPc(ctrl)) {
+        HostOsBadge(hostOs = ctrl.hostOs, online = true, modifier = Modifier.size(26.dp))
+      } else {
+        AndroidOsBadge(modifier = Modifier.size(26.dp))
+      }
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
       ) {
-        StatusDot(
-          color = when {
-            hostState.awaitingConsentFrom.isNotBlank() || hostState.standbyPausedLocked || hostState.autoDegradedFromControl -> StatusWarning
-            else -> StatusSuccess
-          },
-        )
-        val detail = when {
-          hostState.awaitingConsentFrom.isNotBlank() -> "等待确认 ${hostState.awaitingConsentFrom}"
-          hostState.controllers.isNotEmpty() && hostState.autoDegradedFromControl && hostState.accessibilityNeedsRestart ->
-            "已连接 ${hostState.controllers.size} 台控制端 · 无障碍掉线(仅共享)"
-          hostState.controllers.isNotEmpty() -> "已连接 ${hostState.controllers.size} 台控制端"
-          hostState.autoDegradedFromControl && hostState.accessibilityNeedsRestart -> "无障碍掉线 · 已降级仅共享"
-          hostState.hasMediaProjection -> "${hostState.effectiveMode.label} · 共享就绪"
-          hostState.standbyPausedLocked -> "已锁屏休眠"
-          else -> "轻待机在线 · ${hostState.effectiveMode.label}"
-        }
-        val titlePrefix = when {
-          hostState.starting -> "被控端启动中..."
-          hostState.hasMediaProjection -> "本机被控端共享中 · $detail"
-          else -> "本机被控端待机中 · $detail"
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Text(
+            text = ctrl.deviceName.ifBlank { "未知设备" },
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (isSelf) {
+            MinimalTag("本机", textColor = StatusSuccess)
+          }
         }
         Text(
-          text = titlePrefix,
-          style = MaterialTheme.typography.titleSmall,
-          color = TextPrimary,
+          text = "$protoLabel · 连接时长 $elapsed",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextMuted,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
       }
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(
-          onClick = onStop,
-          modifier = Modifier.height(32.dp),
-          shape = RoundedCornerShape(8.dp),
-          border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
-          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+    }
+    Spacer(modifier = Modifier.width(6.dp))
+    OutlinedButton(
+      onClick = onKick,
+      enabled = kickEnabled,
+      modifier = Modifier.height(29.dp),
+      shape = RoundedCornerShape(8.dp),
+      colors = ButtonDefaults.outlinedButtonColors(
+        containerColor = if (dangerOutline) SurfaceBase else Color.Transparent,
+        contentColor = if (dangerOutline) StatusDanger else TextPrimary,
+      ),
+      border = BorderStroke(
+        1.dp,
+        if (dangerOutline) StatusDanger.copy(alpha = 0.45f) else BorderStrong,
+      ),
+      contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+    ) {
+      Text(
+        text = if (isKicking) "断开中" else "断开",
+        style = MaterialTheme.typography.labelSmall,
+        color = if (dangerOutline) StatusDanger else TextPrimary,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalControlledHomeCard(
+  hostState: AndroidHostUiState,
+  localFingerprint: String,
+  compactLayout: Boolean,
+  onKickController: (String) -> Unit,
+  onKickAll: () -> Unit,
+  onStopHost: () -> Unit,
+  onOpenHostSettings: () -> Unit,
+) {
+  val palette = LocalLdqPalette.current
+  val controllers = hostState.controllers
+  var timerNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(controllers.isNotEmpty()) {
+    if (controllers.isNotEmpty()) {
+      while (true) {
+        timerNowMs = System.currentTimeMillis()
+        delay(1000L)
+      }
+    }
+  }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(14.dp),
+    color = palette.controlledPanelBg,
+    border = BorderStroke(1.dp, palette.controlledPanelBorder),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        FlowRow(
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+          itemVerticalAlignment = Alignment.CenterVertically,
         ) {
+          MinimalVectorIcon(
+            glyph = MinimalGlyph.CONTROLLED,
+            tint = palette.controlledAccent,
+            modifier = Modifier.size(16.dp),
+          )
           Text(
-            text = if (hostState.hasMediaProjection) "停止" else "下线",
-            style = MaterialTheme.typography.labelMedium,
-            color = StatusDanger,
+            text = "本机正在被控",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.controlledAccent,
             maxLines = 1,
             softWrap = false,
           )
+          if (controllers.isNotEmpty()) {
+            MinimalTag(
+              text = "${controllers.size} 台设备",
+              textColor = palette.controlledAccent,
+            )
+          } else if (hostState.awaitingConsentFrom.isNotBlank()) {
+            MinimalTag(text = "等待确认", textColor = StatusWarning)
+          }
+          if (hostState.autoDegradedFromControl) {
+            MinimalTag(text = "仅共享", textColor = StatusWarning)
+          }
         }
-        Button(
-          onClick = onManage,
-          modifier = Modifier.height(32.dp),
-          shape = RoundedCornerShape(8.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AccentWhite,
-            contentColor = AccentOnWhite,
-          ),
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        if (controllers.size > 1) {
+          OutlinedButton(
+            onClick = onKickAll,
+            modifier = Modifier.height(28.dp),
+            shape = RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+              containerColor = SurfaceBase,
+              contentColor = StatusDanger,
+            ),
+            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "全部断开",
+              style = MaterialTheme.typography.labelSmall,
+              color = StatusDanger,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      if (hostState.awaitingConsentFrom.isNotBlank()) {
+        Surface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onOpenHostSettings),
+          shape = RoundedCornerShape(10.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
         ) {
-          Text("管理", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              StatusDot(color = StatusWarning)
+              Text(
+                text = "${hostState.awaitingConsentFrom} 正在请求查看屏幕，请在系统弹窗确认",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Text(
+              text = "管理 →",
+              style = MaterialTheme.typography.labelSmall,
+              color = palette.controlledBtnText,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      if (controllers.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          controllers.forEach { ctrl ->
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+              color = SurfaceBase,
+              border = BorderStroke(1.dp, palette.controlledPanelBorder.copy(alpha = 0.45f)),
+            ) {
+              Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                RemoteControllerRow(
+                  ctrl = ctrl,
+                  localFingerprint = localFingerprint,
+                  timerNowMs = timerNowMs,
+                  kickEnabled = true,
+                  isKicking = false,
+                  dangerOutline = true,
+                  onKick = { onKickController(ctrl.sessionId) },
+                )
+              }
+            }
+          }
+        }
+      } else if (hostState.streaming) {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(10.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, palette.controlledPanelBorder.copy(alpha = 0.45f)),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              StatusDot(color = StatusSuccess)
+              Text(
+                text = "正在共享本机屏幕 · ${hostState.effectiveMode.label}",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            OutlinedButton(
+              onClick = onStopHost,
+              modifier = Modifier.height(29.dp),
+              shape = RoundedCornerShape(8.dp),
+              colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = SurfaceBase,
+                contentColor = StatusDanger,
+              ),
+              border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+              contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+            ) {
+              Text(
+                text = "停止",
+                style = MaterialTheme.typography.labelSmall,
+                color = StatusDanger,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
         }
       }
     }
@@ -1792,76 +1990,390 @@ private fun ActiveHostBanner(
 }
 
 @Composable
-private fun ActiveSessionBanner(
-  profileName: String,
+private fun activeSessionToneColor(tone: ActiveSessionTone): Color = when (tone) {
+  ActiveSessionTone.SUCCESS -> StatusSuccess
+  ActiveSessionTone.WARNING -> StatusWarning
+  ActiveSessionTone.DANGER -> StatusDanger
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActiveRemoteSessionCard(
+  profile: ConnectionProfile,
+  stats: ConnectionStats?,
+  sessionState: RdpSessionState?,
   isFloating: Boolean,
+  compactLayout: Boolean,
   onResume: () -> Unit,
   onDisconnect: () -> Unit,
 ) {
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(12.dp),
-    color = SurfaceBase,
-    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
-  ) {
+  val palette = LocalLdqPalette.current
+  val cardBg = if (palette.isLight) Color(0xFFF0FDF4) else Color(0xFF0E1F16)
+  val cardBorder = StatusSuccess.copy(alpha = if (palette.isLight) 0.42f else 0.48f)
+  var detailsExpanded by rememberSaveable(profile.id) { mutableStateOf(false) }
+
+  val titleName = profile.name.ifBlank { profile.fallbackDisplayName() }
+  val protoTransportTag = formatActiveRemoteProtocolTransportTag(profile, stats)
+  val latencyBadge = resolveActiveRemoteLatencyBadge(profile, stats, sessionState)
+  val notice = resolveActiveRemoteNotice(sessionState)
+  val latencyColor = activeSessionToneColor(latencyBadge.tone)
+
+  @Composable
+  fun SessionSummaryRow(modifier: Modifier = Modifier) {
+    FlowRow(
+      modifier = modifier,
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalArrangement = Arrangement.spacedBy(5.dp),
+      itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+      StatusDot(color = latencyColor)
+      Text(
+        text = titleName,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = TextPrimary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      MinimalTag(text = protoTransportTag, textColor = StatusSuccess)
+      MinimalTag(text = latencyBadge.label, textColor = latencyColor)
+      if (isFloating) {
+        MinimalTag(text = "小窗运行中", textColor = TextSecondary)
+      }
+    }
+  }
+
+  @Composable
+  fun SessionActionButtons(fillWidthCompact: Boolean) {
     Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 11.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
+      modifier = if (fillWidthCompact) Modifier.fillMaxWidth() else Modifier,
+      horizontalArrangement = if (fillWidthCompact) Arrangement.SpaceBetween else Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Row(
-        modifier = Modifier.weight(1f).padding(end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      TextButton(
+        onClick = { detailsExpanded = !detailsExpanded },
+        modifier = Modifier.height(30.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
       ) {
-        StatusDot(color = StatusSuccess)
-        Text(
-          text = if (isFloating) {
-            "小窗串流运行中 · $profileName"
-          } else {
-            "远控会话后台保活中 · $profileName"
-          },
-          style = MaterialTheme.typography.titleSmall,
-          color = TextPrimary,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+          Text(
+            text = if (detailsExpanded) "收起详情" else "网络详情",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+          )
+          MinimalVectorIcon(
+            glyph = if (detailsExpanded) MinimalGlyph.CHEVRON_DOWN else MinimalGlyph.CHEVRON_RIGHT,
+            tint = TextMuted,
+            modifier = Modifier.size(12.dp),
+          )
+        }
       }
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
         OutlinedButton(
-          onClick = onDisconnect,
-          modifier = Modifier.height(32.dp),
+          onClick = onResume,
+          modifier = Modifier.height(30.dp),
           shape = RoundedCornerShape(8.dp),
-          border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+          colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = SurfaceBase,
+            contentColor = TextPrimary,
+          ),
+          border = BorderStroke(1.dp, BorderStrong),
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
         ) {
           Text(
+            text = "回到全屏",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        OutlinedButton(
+          onClick = onDisconnect,
+          modifier = Modifier.height(30.dp),
+          shape = RoundedCornerShape(8.dp),
+          colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = SurfaceBase,
+            contentColor = StatusDanger,
+          ),
+          border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+          contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+        ) {
+          Text(
             text = "断开",
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             color = StatusDanger,
             maxLines = 1,
             softWrap = false,
           )
         }
-        Button(
-          onClick = onResume,
-          modifier = Modifier.height(32.dp),
-          shape = RoundedCornerShape(8.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AccentWhite,
-            contentColor = AccentOnWhite,
-          ),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+      }
+    }
+  }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(14.dp),
+    color = cardBg,
+    border = BorderStroke(1.dp, cardBorder),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      if (compactLayout) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          SessionSummaryRow(modifier = Modifier.fillMaxWidth())
+          SessionActionButtons(fillWidthCompact = true)
+        }
+      } else {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          SessionSummaryRow(modifier = Modifier.weight(1f).padding(end = 10.dp))
+          SessionActionButtons(fillWidthCompact = false)
+        }
+      }
+
+      if (notice != null) {
+        val toneColor = activeSessionToneColor(notice.tone)
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(9.dp),
+          color = toneColor.copy(alpha = 0.10f),
+          border = BorderStroke(1.dp, toneColor.copy(alpha = 0.40f)),
         ) {
           Text(
-            text = "回到全屏",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
+            text = notice.label,
+            style = MaterialTheme.typography.bodySmall,
+            color = toneColor,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
           )
+        }
+      }
+
+      AnimatedVisibility(
+        visible = detailsExpanded,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+      ) {
+        ActiveRemoteNetworkDetailsPanel(
+          profile = profile,
+          stats = stats,
+          sessionState = sessionState,
+          compactLayout = compactLayout,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ActiveRemoteNetworkDetailsPanel(
+  profile: ConnectionProfile,
+  stats: ConnectionStats?,
+  sessionState: RdpSessionState?,
+  compactLayout: Boolean,
+) {
+  val isDirectTcp = profile.transportMode == TransportMode.DIRECT_TCP
+  val rawPeerAddr = stats?.activeAddr?.ifBlank { stats.tunnelRemoteAddr }.orEmpty()
+  val activeCand = stats?.routeCandidates?.firstOrNull { cand ->
+    (stats.activeRoute.isBlank() || cand.kind.equals(stats.activeRoute, ignoreCase = true)) &&
+      (rawPeerAddr.isBlank() || cand.addr.equals(rawPeerAddr, ignoreCase = true))
+  }
+  val targetEndpoint = (activeCand?.let { formatRouteNodeDisplay(it) }
+    ?: formatRouteAddrForDisplay(rawPeerAddr))
+    .ifBlank { profile.tunnelRoom.ifBlank { profile.host } }
+    .ifBlank { "--" }
+
+  val rttStr = when {
+    isDirectTcp && (stats?.rttMs ?: -1.0) < 0.0 -> "直连 TCP"
+    stats != null && stats.rttMs >= 0.0 -> String.format(Locale.US, "%.1f ms", stats.rttMs)
+    else -> "探测中"
+  }
+  val qualityStr = if (isDirectTcp) {
+    "--"
+  } else {
+    val jitter = (stats?.jitterMs ?: 0.0).coerceAtLeast(0.0)
+    val loss = (stats?.packetLossPercent ?: 0.0).coerceIn(0.0, 100.0)
+    String.format(Locale.US, "%.1f ms · %.2f%%", jitter, loss)
+  }
+  val videoStr = when {
+    sessionState is RdpSessionState.Connected && stats != null -> {
+      val fpsPart = if (stats.fps > 0) "${stats.fps} fps" else ""
+      val codecPart = stats.codecLabel.takeIf { it.isNotBlank() && it != "--" }.orEmpty()
+      val resPart = if (sessionState.width > 0 && sessionState.height > 0) {
+        "${sessionState.width}×${sessionState.height}"
+      } else {
+        ""
+      }
+      listOf(fpsPart, codecPart, resPart).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "--" }
+    }
+    stats != null && stats.fps > 0 -> "${stats.fps} fps"
+    else -> "--"
+  }
+  val trafficStr = if (stats != null) {
+    "↓${StatsCalculator.formatBytesTotal(stats.totalRxBytes)} / ↑${StatsCalculator.formatBytesTotal(stats.totalTxBytes)}"
+  } else {
+    "--"
+  }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(10.dp),
+    color = SurfaceBase,
+    border = BorderStroke(1.dp, HairlineBorder),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "目标节点",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextMuted,
+        )
+        Text(
+          text = targetEndpoint,
+          style = MaterialTheme.typography.labelSmall,
+          fontFamily = FontFamily.Monospace,
+          color = TextSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.padding(start = 8.dp),
+        )
+      }
+
+      val cells = listOf(
+        "网络延迟" to rttStr,
+        "抖动丢包" to qualityStr,
+        "远控参数" to videoStr,
+        "累计流量" to trafficStr,
+      )
+      val cols = if (compactLayout) 2 else 4
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        cells.chunked(cols).forEach { rowCells ->
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            rowCells.forEach { (label, value) ->
+              Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp),
+                color = SurfaceSubtle,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                  verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    maxLines = 1,
+                  )
+                  Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      val candidates = stats?.routeCandidates.orEmpty()
+      if (!isDirectTcp && candidates.isNotEmpty()) {
+        val reachableCount = candidates.count { it.reachable }
+        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.7f))
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "线路质量监测",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = TextSecondary,
+            )
+            Text(
+              text = "$reachableCount 条可达",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextMuted,
+            )
+          }
+          candidates.forEach { cand ->
+            val isCurrent = (stats?.activeRoute.orEmpty().isBlank() ||
+              cand.kind.equals(stats?.activeRoute, ignoreCase = true)) &&
+              (rawPeerAddr.isBlank() || cand.addr.equals(rawPeerAddr, ignoreCase = true))
+            val nodeText = formatRouteNodeDisplay(cand)
+            val routeTitle = listOf(cand.label.ifBlank { cand.kind }, nodeText)
+              .filter { it.isNotBlank() }
+              .joinToString(" · ")
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                StatusDot(color = if (cand.reachable) StatusSuccess else StatusDanger)
+                Text(
+                  text = routeTitle,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+                if (isCurrent) {
+                  MinimalTag(text = "当前", textColor = StatusSuccess)
+                }
+              }
+              Text(
+                text = if (cand.reachable) {
+                  String.format(Locale.US, "%.0f ms", cand.rttMs)
+                } else {
+                  "不可达"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = if (cand.reachable) TextSecondary else StatusDanger,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
         }
       }
     }
@@ -2640,73 +3152,16 @@ private fun DeviceDetailDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                   ) {
                     activeControllers.forEach { ctrl ->
-                      val isSelf = isControllerSelf(ctrl, localFingerprint)
-                      val protoLabel = formatControllerProtocolLabel(ctrl.protocol)
-                      val elapsed = formatControllerElapsed(ctrl.startedAtMs, controlTimerNowMs)
                       val isKickingThis = kickingSessionId == ctrl.sessionId || kickingSessionId == "__ALL__"
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                      ) {
-                        Row(
-                          modifier = Modifier.weight(1f),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                          if (isControllerPc(ctrl)) {
-                            HostOsBadge(hostOs = ctrl.hostOs, online = true, modifier = Modifier.size(24.dp))
-                          } else {
-                            AndroidOsBadge(modifier = Modifier.size(24.dp))
-                          }
-                          Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                          ) {
-                            Row(
-                              verticalAlignment = Alignment.CenterVertically,
-                              horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                              Text(
-                                text = ctrl.deviceName.ifBlank { "未知设备" },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                              )
-                              if (isSelf) {
-                                MinimalTag("本机", textColor = StatusSuccess)
-                              }
-                            }
-                            Text(
-                              text = "$protoLabel · 连接时长 $elapsed",
-                              style = MaterialTheme.typography.labelSmall,
-                              color = TextMuted,
-                              maxLines = 1,
-                              overflow = TextOverflow.Ellipsis,
-                            )
-                          }
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        OutlinedButton(
-                          onClick = { onKickController(ctrl.sessionId) },
-                          enabled = kickingSessionId == null && !peerControlDenied,
-                          modifier = Modifier.height(28.dp),
-                          shape = RoundedCornerShape(8.dp),
-                          border = BorderStroke(1.dp, BorderStrong),
-                          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        ) {
-                          Text(
-                            text = if (isKickingThis) "断开中" else "断开",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            softWrap = false,
-                          )
-                        }
-                      }
+                      RemoteControllerRow(
+                        ctrl = ctrl,
+                        localFingerprint = localFingerprint,
+                        timerNowMs = controlTimerNowMs,
+                        kickEnabled = kickingSessionId == null && !peerControlDenied,
+                        isKicking = isKickingThis,
+                        dangerOutline = false,
+                        onKick = { onKickController(ctrl.sessionId) },
+                      )
                     }
                     if (!kickFeedbackMessage.isNullOrBlank()) {
                       Text(
@@ -3336,7 +3791,7 @@ private fun ProfileSectionEditorFields(
     ProfileSettingsSection.SECURITY -> {
       if (form.isAndroidHost) {
         Text(
-          text = "Android 被控端的远程控制权限、仅共享/指点模式及悬浮窗光圈由被控端本机的「作为被控端」页面统一控制。",
+          text = "Android 被控端的远程控制权限、仅共享/指点模式及悬浮窗光圈由被控端本机的「设置 → 作为被控端」统一控制。",
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )

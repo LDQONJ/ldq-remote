@@ -99,8 +99,9 @@ func TestHostServiceDisableAutoStreamerAuthTokenAndManagement(t *testing.T) {
 	}
 	defer svc.Close()
 
-	if svc.EffectiveRoom() == "" {
-		t.Fatal("expected generated EffectiveRoom")
+	wantRoom := FormatDefaultRoom("TestPhone", svc.Fingerprint())
+	if svc.EffectiveRoom() != wantRoom {
+		t.Fatalf("expected EffectiveRoom %q, got %q", wantRoom, svc.EffectiveRoom())
 	}
 	if svc.EffectiveToken() == "" {
 		t.Fatal("expected generated EffectiveToken")
@@ -260,7 +261,7 @@ func TestAndroidScreenDimensionsBlobProbeAndPairPropagation(t *testing.T) {
 	waitDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		ready := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if ready {
@@ -368,7 +369,7 @@ func TestOnDemandStreamConsentRejectAcceptAndHeartbeatReset(t *testing.T) {
 	waitDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		ready := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if ready {

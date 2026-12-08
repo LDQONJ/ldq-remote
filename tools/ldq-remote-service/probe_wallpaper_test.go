@@ -255,7 +255,7 @@ func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {
 
 	// Verify read-only probe did NOT populate rm.client on the server.
 	srv.mu.Lock()
-	rm := srv.rooms["probe-room"]
+	rm := srv.roomByNameLocked("probe-room")
 	srvClientPresent := rm != nil && rm.client != nil
 	srv.mu.Unlock()
 	if srvClientPresent {
@@ -322,7 +322,7 @@ func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {
 
 	// 4. Verify end-to-end RelayRttMs aggregation on server + probe.
 	srv.mu.Lock()
-	if rmProbe := srv.rooms["probe-room"]; rmProbe != nil && rmProbe.host != nil && rmProbe.host.v4 != nil {
+	if rmProbe := srv.roomByNameLocked("probe-room"); rmProbe != nil && rmProbe.host != nil && rmProbe.host.v4 != nil {
 		rmProbe.host.v4.hostRelayRttMs = 42
 	}
 	srv.mu.Unlock()
@@ -376,7 +376,7 @@ func TestProbeRemoteHostsAndWallpaperSync(t *testing.T) {
 	regDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srvNoRelay.mu.Lock()
-		rmBlocked := srvNoRelay.rooms["p2p-unpunched-room"]
+		rmBlocked := srvNoRelay.roomByNameLocked("p2p-unpunched-room")
 		ready := rmBlocked != nil && rmBlocked.host != nil && rmBlocked.host.v4 != nil
 		if ready {
 			rmBlocked.host.v4.hostRelayRttMs = 180
@@ -587,7 +587,7 @@ func TestFetchRemoteWallpaperOverP2POnlyServer(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		srvNoRelay.mu.Lock()
-		rm := srvNoRelay.rooms["p2p-wp-room"]
+		rm := srvNoRelay.roomByNameLocked("p2p-wp-room")
 		ready := rm != nil && rm.host != nil && rm.host.v4 != nil
 		srvNoRelay.mu.Unlock()
 		if ready {
@@ -699,7 +699,7 @@ func TestFileWallpaperProviderPortraitPreservedAndUpdated(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		srv.mu.Lock()
-		rm := srv.rooms["portrait-wp-room"]
+		rm := srv.roomByNameLocked("portrait-wp-room")
 		ready := rm != nil && rm.host != nil && rm.host.v4 != nil
 		srv.mu.Unlock()
 		if ready {

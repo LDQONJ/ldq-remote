@@ -124,4 +124,71 @@ class TunnelClientManagerSessionControlTest {
     val resolved = TunnelClientManager.parseHostStreamConsentRespondResponse("""{"ok":true,"resolved":true}""").getOrThrow()
     assertTrue(resolved)
   }
+
+  @Test
+  fun hostIdentityConfigHelpersGenerateBuildParseAndDispatchOverBridge() {
+    val randA = TunnelClientManager.generateRandomHostTokenHex()
+    val randB = TunnelClientManager.generateRandomHostTokenHex()
+    assertEquals(32, randA.length)
+    assertTrue(randA.matches(Regex("^[0-9a-f]{32}$")))
+    assertTrue(randA != randB)
+
+    val saveJson = TunnelClientManager.buildHostConfigSaveJson(
+      stateDir = " /tmp/ldq-host ",
+      hostName = " Pixel 9 ",
+      room = " room-pixel ",
+      token = " tok-1234567890 ",
+    )
+    val saveMap = TunnelClientManager.parseJsonObject(saveJson)
+    assertEquals("/tmp/ldq-host", saveMap["stateDir"]?.toString())
+    assertEquals("Pixel 9", saveMap["hostName"]?.toString())
+    assertEquals("room-pixel", saveMap["room"]?.toString())
+    assertEquals("tok-1234567890", saveMap["token"]?.toString())
+
+    val parsed = TunnelClientManager.parseHostConfigResponse(
+      """{"ok":true,"fingerprint":"AABBCC112233","room":"Pixel_9-AABBCC11","token":"secret-token-1234"}""",
+      "fallback",
+    ).getOrThrow()
+    assertEquals("AABBCC112233", parsed.fingerprint)
+    assertEquals("Pixel_9-AABBCC11", parsed.room)
+    assertEquals("secret-token-1234", parsed.token)
+
+    val errRes = TunnelClientManager.parseHostConfigResponse(
+      """{"ok":false,"error":"token too short"}""",
+      "fallback",
+    )
+    assertTrue(errRes.isFailure)
+    assertEquals("token too short", errRes.exceptionOrNull()?.message)
+
+    var capturedGetArgs: Pair<String, String>? = null
+    var capturedSaveReq = ""
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true,"fingerprint":"AA"}"""
+      override fun startJson(configJson: String): String = """{"ok":false}"""
+      override fun getStatusJson(handle: Long): String = """{"connected":false}"""
+      override fun stop(handle: Long) = Unit
+      override fun hostGetConfigJson(stateDir: String, hostName: String): String {
+        capturedGetArgs = stateDir to hostName
+        return """{"ok":true,"fingerprint":"DEADBEEF01","room":"Pixel_9-DEADBEEF","token":"0123456789abcdef"}"""
+      }
+      override fun hostSaveConfigJson(requestJson: String): String {
+        capturedSaveReq = requestJson
+        return """{"ok":true,"fingerprint":"DEADBEEF01","room":"CustomRoom","token":"fedcba9876543210"}"""
+      }
+    }
+    val mgr = TunnelClientManager(bridge = bridge, wifiHintJsonProvider = { "" })
+    val loaded = mgr.getHostConfig("/tmp/ldq-host", "Pixel 9").getOrThrow()
+    assertEquals("/tmp/ldq-host" to "Pixel 9", capturedGetArgs)
+    assertEquals("Pixel_9-DEADBEEF", loaded.room)
+    assertEquals("0123456789abcdef", loaded.token)
+
+    val saved = mgr.saveHostConfig("/tmp/ldq-host", "Pixel 9", "CustomRoom", "fedcba9876543210").getOrThrow()
+    val sentSave = TunnelClientManager.parseJsonObject(capturedSaveReq)
+    assertEquals("CustomRoom", sentSave["room"]?.toString())
+    assertEquals("fedcba9876543210", sentSave["token"]?.toString())
+    assertEquals("CustomRoom", saved.room)
+    assertEquals("fedcba9876543210", saved.token)
+  }
 }

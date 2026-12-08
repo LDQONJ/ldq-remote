@@ -3053,7 +3053,7 @@ private fun RemoteSessionScreen(
                         ) {
                           MinimalSwitchRow(
                             title = "保持被控端解锁",
-                            subtitle = "开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）",
+                            subtitle = "防止被控端自动熄屏锁定",
                             checked = androidKeepUnlocked,
                             onCheckedChange = { enabled ->
                               onToggleAndroidKeepUnlocked(enabled)
@@ -3062,7 +3062,7 @@ private fun RemoteSessionScreen(
                           HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                           MinimalSwitchRow(
                             title = "降低被控端亮度",
-                            subtitle = "开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）",
+                            subtitle = "将被控端的屏幕显示亮度调到最低",
                             checked = androidDimScreen,
                             onCheckedChange = { enabled ->
                               onToggleAndroidDimScreen(enabled)

@@ -140,6 +140,8 @@ extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateScreenSize(JNIE
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollHostStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRespondStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jlong jreqId, jboolean jaccept, jstring jreason, jstring jtargetAddr, jstring jauthToken);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetStreamTarget(JNIEnv* env, jclass cls, jlong jhandle, jstring jtargetAddr, jstring jauthToken);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostGetConfigJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jhostName);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSaveConfigJson(JNIEnv* env, jclass cls, jstring jreq);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetWifiNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
 
 #ifdef __cplusplus

@@ -79,12 +79,18 @@ class HudOverlay {
   void closePanel();
   void closePanelAnimated();
   bool isPanelAnimatingForTest() const { return panelAnimActive_; }
+  int panelAnimPadPxForTest() const { return panelAnimPadPx_; }
+  int heroScrollXForTest() const { return heroScrollX_; }
+  int heroMaxScrollXForTest() const { return heroMaxScrollX_; }
   void setActiveTab(int tab) {
     activeTab_ = (tab >= 0 && tab <= 5) ? tab : 0;
     panelScrollY_ = 0;
+    heroScrollX_ = 0;
     hoverPanelIdx_ = -1;
     draggingSlider_ = false;
     dragSliderIdx_ = -1;
+    draggingHeroRow_ = false;
+    heroDragged_ = false;
     expandResPicker_ = false;
     expandScalePicker_ = false;
     expandProtocolConfig_ = false;
@@ -288,6 +294,8 @@ class HudOverlay {
     bool enabled = true;
     bool danger = false;
     bool scrollable = true;
+    bool wrapSubLabel = false;
+    bool horizontalScroll = false;
   };
 
   struct PanelCard {
@@ -345,6 +353,9 @@ class HudOverlay {
   void renderFloatingOverlay(int winX, int winY);
   bool ensureD2DResources();
   bool queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) const;
+  bool queryOwnerMonitorWorkRect(int& x, int& y, int& w, int& h) const;
+  bool queryOwnerVisibleFrameRect(int& left, int& top, int& right, int& bottom) const;
+  bool isPanelDockedOutsideRight(int clientW, int dpi) const;
   void repositionNetHud();
   void repositionImePill();
   void repositionCapsule();
@@ -386,6 +397,8 @@ class HudOverlay {
   void updateSliderDrag(POINT pt, bool finish);
   void handlePanelClick(POINT pt);
   int hitTestPanel(POINT pt) const;
+  bool isPointInHeroRow(POINT pt) const;
+  void scrollHeroRowBy(int deltaX);
   void syncNetworkDraftFromConfig(bool force);
   bool hasPendingNetworkChanges() const;
   std::wstring currentNetworkBlockerMessage() const;
@@ -475,13 +488,20 @@ class HudOverlay {
   int capsuleW_ = 68;
   int capsuleH_ = 28;
 
-  int panelW_ = 432;
+  int panelW_ = 380;
   int panelH_ = 520;
   int panelContentH_ = 0;
   int panelTitleDividerY_ = 0;
   int panelHeaderBottom_ = 0;
   int panelFooterTop_ = 0;
   int panelScrollY_ = 0;
+  RECT heroViewportRc_{};
+  int heroScrollX_ = 0;
+  int heroMaxScrollX_ = 0;
+  bool draggingHeroRow_ = false;
+  bool heroDragged_ = false;
+  int heroDragStartClientX_ = 0;
+  int heroDragStartScrollX_ = 0;
   int hoverPanelIdx_ = -1;
   bool panelAnimActive_ = false;
   bool panelAnimClosing_ = false;

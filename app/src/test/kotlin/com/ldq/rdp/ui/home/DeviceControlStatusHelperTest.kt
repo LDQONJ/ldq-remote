@@ -1,8 +1,15 @@
 package com.ldq.rdp.ui.home
 
+import com.ldq.rdp.host.AndroidHostUiState
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.rdp.ConnectionStats
+import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.tunnel.RemoteControllerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -108,5 +115,118 @@ class DeviceControlStatusHelperTest {
 
     assertEquals(listOf(extCtrl), visibleControllersForHost(combined, fullFp, hasActiveSessionForHost = false))
     assertEquals(combined, visibleControllersForHost(combined, fullFp, hasActiveSessionForHost = true))
+  }
+
+  @Test
+  fun homeLocalControlledCardShowsOnlyDuringActiveControlOrConsent() {
+    assertFalse(shouldShowLocalControlledHomeCard(AndroidHostUiState()))
+    assertFalse(
+      shouldShowLocalControlledHomeCard(
+        AndroidHostUiState(running = true, standbyActive = true, starting = false),
+      ),
+    )
+    assertFalse(
+      shouldShowLocalControlledHomeCard(
+        AndroidHostUiState(running = true, hasMediaProjection = true, streaming = false),
+      ),
+    )
+    assertTrue(
+      shouldShowLocalControlledHomeCard(
+        AndroidHostUiState(
+          running = true,
+          controllers = listOf(RemoteControllerInfo(sessionId = "s1", clientFp = "11", deviceName = "Tab")),
+        ),
+      ),
+    )
+    assertTrue(shouldShowLocalControlledHomeCard(AndroidHostUiState(running = true, streaming = true)))
+    assertTrue(shouldShowLocalControlledHomeCard(AndroidHostUiState(awaitingConsentFrom = "HUAWEI")))
+
+    assertFalse(hasHostSettingsAttention(AndroidHostUiState(running = true, standbyActive = true)))
+    assertTrue(hasHostSettingsAttention(AndroidHostUiState(autoDegradedFromControl = true)))
+    assertTrue(
+      hasHostSettingsAttention(
+        AndroidHostUiState(accessibilitySettingEnabled = true, accessibilityReady = false),
+      ),
+    )
+    assertTrue(hasHostSettingsAttention(AndroidHostUiState(lastError = "权限失效")))
+  }
+
+  @Test
+  fun formatsActiveRemoteSessionTagsLatencyAndNotices() {
+    val streamP2p = ConnectionProfile(
+      name = "HUAWEI S25 Ultra",
+      host = "1.2.3.4",
+      sessionProtocol = SessionProtocol.DIRECT_STREAM,
+      transportMode = TransportMode.P2P_FIRST,
+    )
+    val p2pV6Stats = ConnectionStats(
+      rttMs = 45.0,
+      transportLabel = "P2P 直连",
+      activeTunnelMode = "p2p",
+      activeRoute = "p2p-v6",
+      activeFamily = "v6",
+    )
+    assertEquals("串流 · P2P v6", formatActiveRemoteProtocolTransportTag(streamP2p, p2pV6Stats))
+    assertEquals(
+      ActiveSessionStatusBadge("45.0 ms", ActiveSessionTone.SUCCESS),
+      resolveActiveRemoteLatencyBadge(streamP2p, p2pV6Stats, RdpSessionState.Connected(1080, 2400, "HUAWEI")),
+    )
+
+    val lanV4Stats = ConnectionStats(
+      rttMs = 120.5,
+      transportLabel = "LAN 直连",
+      activeTunnelMode = "p2p",
+      activeRoute = "lan-v4",
+      activeFamily = "v4",
+    )
+    assertEquals("串流 · LAN v4", formatActiveRemoteProtocolTransportTag(streamP2p, lanV4Stats))
+    assertEquals(
+      ActiveSessionStatusBadge("120.5 ms", ActiveSessionTone.WARNING),
+      resolveActiveRemoteLatencyBadge(streamP2p, lanV4Stats, RdpSessionState.Connected(1080, 2400, "HUAWEI")),
+    )
+
+    val relayStats = ConnectionStats(
+      rttMs = -1.0,
+      transportLabel = "中继转发",
+      activeTunnelMode = "relay",
+      activeRoute = "relay-v4",
+      activeFamily = "v4",
+    )
+    assertEquals("串流 · 自动中继", formatActiveRemoteProtocolTransportTag(streamP2p, relayStats))
+    assertEquals(
+      "串流 · 中继",
+      formatActiveRemoteProtocolTransportTag(streamP2p.copy(transportMode = TransportMode.RELAY_ONLY), relayStats),
+    )
+    assertEquals(
+      ActiveSessionStatusBadge("探测中", ActiveSessionTone.SUCCESS),
+      resolveActiveRemoteLatencyBadge(streamP2p, relayStats, RdpSessionState.Connected(1080, 2400, "HUAWEI")),
+    )
+
+    assertEquals("串流 · P2P", formatActiveRemoteProtocolTransportTag(streamP2p, null))
+
+    val directTcp = streamP2p.copy(sessionProtocol = SessionProtocol.RDP, transportMode = TransportMode.DIRECT_TCP)
+    assertEquals("RDP · 直连", formatActiveRemoteProtocolTransportTag(directTcp, null))
+    assertEquals(
+      ActiveSessionStatusBadge("直连", ActiveSessionTone.SUCCESS),
+      resolveActiveRemoteLatencyBadge(directTcp, null, null),
+    )
+
+    assertNull(resolveActiveRemoteNotice(RdpSessionState.Connected(1920, 1080, "PC")))
+    assertEquals(
+      ActiveSessionStatusBadge("网络波动，正在尝试重连…", ActiveSessionTone.WARNING),
+      resolveActiveRemoteNotice(RdpSessionState.Connecting("PC", detail = "", isReconnecting = true)),
+    )
+    assertEquals(
+      ActiveSessionStatusBadge("更新完成后将自动重连 (12s)", ActiveSessionTone.WARNING),
+      resolveActiveRemoteNotice(RdpSessionState.HostUpdating("PC", waitSeconds = 12)),
+    )
+    assertEquals(
+      ActiveSessionStatusBadge("连接超时", ActiveSessionTone.DANGER),
+      resolveActiveRemoteNotice(RdpSessionState.Error("连接超时")),
+    )
+    assertEquals(
+      ActiveSessionStatusBadge("连接中断", ActiveSessionTone.DANGER),
+      resolveActiveRemoteLatencyBadge(streamP2p, p2pV6Stats, RdpSessionState.Error("连接超时")),
+    )
   }
 }

@@ -1328,7 +1328,14 @@ func buildAndroidInitiatorHostDescriptor(req jniPairRequest) (string, *tunnel.Pe
 		hostName = tunnel.DefaultHostDisplayName()
 	}
 	room := strings.TrimSpace(req.HostRoom)
-	id, err := tunnel.LoadOrCreateIdentity(tunnel.HostIdentityFilePath(dir), "ldq-rdp-host-"+room)
+	var id *tunnel.DeviceIdentity
+	var err error
+	if room == "" {
+		room, id, err = tunnel.LoadOrCreateHostRoom(dir, hostName)
+	}
+	if id == nil {
+		id, err = tunnel.LoadOrCreateIdentity(tunnel.HostIdentityFilePath(dir), "ldq-rdp-host-"+room)
+	}
 	if err != nil || id == nil {
 		return dir, nil
 	}
@@ -1467,4 +1474,68 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetStreamTarget(
 	if entry, ok := loadHostHandle(jhandle); ok {
 		entry.svc.SetStreamTarget(fromJString(env, jtargetAddr), fromJString(env, jauthToken))
 	}
+}
+
+type jniHostConfigRequest struct {
+	StateDir string `json:"stateDir"`
+	HostName string `json:"hostName"`
+	Room     string `json:"room"`
+	Token    string `json:"token"`
+}
+
+type jniHostConfigResponse struct {
+	Ok          bool   `json:"ok"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Room        string `json:"room,omitempty"`
+	Token       string `json:"token,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostGetConfigJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostGetConfigJson(
+	env *C.JNIEnv,
+	cls C.jclass,
+	jstateDir C.jstring,
+	jhostName C.jstring,
+) C.jstring {
+	dir := resolveAndroidHostStateDir(fromJString(env, jstateDir), "")
+	if dir == "" {
+		return toJSONCString(env, jniHostConfigResponse{Ok: false, Error: "host state directory required"})
+	}
+	room, tok, fp, err := tunnel.LoadOrCreateHostConfig(dir, fromJString(env, jhostName))
+	if err != nil {
+		return toJSONCString(env, jniHostConfigResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniHostConfigResponse{
+		Ok:          true,
+		Fingerprint: fp,
+		Room:        room,
+		Token:       tok,
+	})
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSaveConfigJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSaveConfigJson(
+	env *C.JNIEnv,
+	cls C.jclass,
+	jreq C.jstring,
+) C.jstring {
+	var req jniHostConfigRequest
+	if err := json.Unmarshal([]byte(fromJString(env, jreq)), &req); err != nil {
+		return toJSONCString(env, jniHostConfigResponse{Ok: false, Error: "被控配置解析失败: " + err.Error()})
+	}
+	dir := resolveAndroidHostStateDir(req.StateDir, "")
+	if dir == "" {
+		return toJSONCString(env, jniHostConfigResponse{Ok: false, Error: "host state directory required"})
+	}
+	room, tok, fp, err := tunnel.SaveHostConfig(dir, req.HostName, req.Room, req.Token)
+	if err != nil {
+		return toJSONCString(env, jniHostConfigResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniHostConfigResponse{
+		Ok:          true,
+		Fingerprint: fp,
+		Room:        room,
+		Token:       tok,
+	})
 }

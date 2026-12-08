@@ -195,6 +195,14 @@ func writeProtectedStateFile(filePath string, content []byte, restrictFn func(st
 	return nil
 }
 
+func GenerateRandomHostTokenHex() (string, error) {
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(rnd[:]), nil
+}
+
 func LoadOrCreateHostToken(filePath string) (string, error) {
 	if filePath != "" {
 		raw, err := os.ReadFile(filePath)
@@ -207,12 +215,13 @@ func LoadOrCreateHostToken(filePath string) (string, error) {
 			return "", fmt.Errorf("无权读取主机密钥文件 %s: %w", filePath, err)
 		}
 	}
-	var rnd [16]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+	tok, err := GenerateRandomHostTokenHex()
+	if err != nil {
 		return "", err
 	}
-	tok := hex.EncodeToString(rnd[:])
-	_ = writeProtectedStateFile(filePath, []byte(tok+"\n"), RestrictFileToServiceAdmins)
+	if err := writeProtectedStateFile(filePath, []byte(tok+"\n"), RestrictFileToServiceAdmins); err != nil {
+		return tok, err
+	}
 	return tok, nil
 }
 
@@ -701,6 +710,9 @@ func sanitizeRoomHostPrefix(rawHost string) string {
 			src = strings.TrimSpace(hn)
 		}
 	}
+	if runtime.GOOS == "android" && strings.EqualFold(src, "localhost") {
+		src = "android"
+	}
 	var b strings.Builder
 	lastDash := true // Skip leading dashes.
 	runes := 0
@@ -725,6 +737,9 @@ func sanitizeRoomHostPrefix(rawHost string) string {
 	}
 	slug := strings.Trim(b.String(), "-")
 	if slug == "" {
+		if runtime.GOOS == "android" {
+			return "android"
+		}
 		return "win-pc"
 	}
 	return slug
@@ -735,15 +750,11 @@ func sanitizeRoomHostPrefix(rawHost string) string {
 // host public-key SHA-256 fingerprint.
 func FormatDefaultRoom(hostName, fingerprint string) string {
 	prefix := sanitizeRoomHostPrefix(hostName)
-	normFP := NormalizeFingerprint(fingerprint)
-	if normFP == "" {
+	fpPrefix := defaultRoomFingerprintPrefix(fingerprint)
+	if fpPrefix == "" {
 		return prefix
 	}
-	n := defaultRoomFingerprintChars
-	if len(normFP) < n {
-		n = len(normFP)
-	}
-	return prefix + "-" + strings.ToLower(normFP[:n])
+	return prefix + "-" + fpPrefix
 }
 
 func sanitizePersistedRoom(raw string) string {
@@ -757,19 +768,57 @@ func sanitizePersistedRoom(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func defaultRoomFingerprintPrefix(fingerprint string) string {
+	normFP := NormalizeFingerprint(fingerprint)
+	if len(normFP) == 0 {
+		return ""
+	}
+	n := defaultRoomFingerprintChars
+	if len(normFP) < n {
+		n = len(normFP)
+	}
+	return strings.ToLower(normFP[:n])
+}
+
+func isLegacyGenericDefaultRoom(persistedRoom, fingerprint string) bool {
+	fpPrefix := defaultRoomFingerprintPrefix(fingerprint)
+	if fpPrefix == "" {
+		return false
+	}
+	if strings.EqualFold(persistedRoom, "localhost-"+fpPrefix) {
+		return true
+	}
+	return runtime.GOOS == "android" && strings.EqualFold(persistedRoom, "android-"+fpPrefix)
+}
+
 // LoadOrCreateHostRoom returns the host's persisted default room identifier from host_room under
-// stateDir, or derives "<hostname>-<fp[:8]>" from the persistent host identity on first
-// initialization and atomically persists it so the room stays stable even if the PC is renamed.
-func LoadOrCreateHostRoom(stateDir string) (string, *DeviceIdentity, error) {
+// stateDir, or derives "<hostname>-<fp[:8]>" from hostNameHint (falling back to os.Hostname()) and
+// the persistent host identity on first initialization. Legacy "localhost-<fp[:8]>" rooms on
+// sandboxed environments (such as Android) are upgraded automatically once a real device name is known.
+func LoadOrCreateHostRoom(stateDir string, hostNameHint ...string) (string, *DeviceIdentity, error) {
 	dir := strings.TrimSpace(stateDir)
 	if dir == "" {
 		dir = DefaultStateDir()
+	}
+	hint := ""
+	if len(hostNameHint) > 0 {
+		hint = SanitizeDeviceName(hostNameHint[0])
 	}
 
 	roomPath := HostRoomFilePath(dir)
 	if rawRoom, err := os.ReadFile(roomPath); err == nil {
 		if persistedRoom := sanitizePersistedRoom(string(rawRoom)); persistedRoom != "" {
 			id, idErr := LoadOrCreateIdentity(HostIdentityFilePath(dir), "ldq-rdp-host-"+persistedRoom)
+			if idErr == nil && id != nil && hint != "" &&
+				!strings.EqualFold(hint, "localhost") &&
+				isLegacyGenericDefaultRoom(persistedRoom, id.Fingerprint) &&
+				sanitizeRoomHostPrefix(hint) != "localhost" {
+				upgraded := FormatDefaultRoom(hint, id.Fingerprint)
+				if upgraded != "" && !strings.EqualFold(upgraded, persistedRoom) {
+					_ = writeProtectedStateFile(roomPath, []byte(upgraded+"\n"), RestrictFileToServiceAdmins)
+					return upgraded, id, nil
+				}
+			}
 			return persistedRoom, id, idErr
 		}
 	} else if IsAccessDeniedError(err) {
@@ -780,11 +829,69 @@ func LoadOrCreateHostRoom(stateDir string) (string, *DeviceIdentity, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	room := FormatDefaultRoom("", id.Fingerprint)
+	room := FormatDefaultRoom(hint, id.Fingerprint)
 	if wErr := writeProtectedStateFile(roomPath, []byte(room+"\n"), RestrictFileToServiceAdmins); wErr != nil {
 		return room, id, fmt.Errorf("持久化主机房间标识失败 (%s): %w", roomPath, wErr)
 	}
 	return room, id, nil
+}
+
+// LoadOrCreateHostConfig loads (or initializes) the host identity fingerprint, room identifier,
+// and persistent room token from stateDir so settings UIs can display and copy them even offline.
+func LoadOrCreateHostConfig(stateDir string, hostNameHint ...string) (room, token, fingerprint string, err error) {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		dir = DefaultStateDir()
+	}
+	hint := ""
+	if len(hostNameHint) > 0 {
+		hint = SanitizeDeviceName(hostNameHint[0])
+	}
+	resolvedRoom, id, rErr := LoadOrCreateHostRoom(dir, hint)
+	if rErr != nil {
+		return "", "", "", rErr
+	}
+	resolvedTok, tErr := LoadOrCreateHostToken(HostTokenFilePath(dir))
+	if tErr != nil {
+		return resolvedRoom, "", id.Fingerprint, tErr
+	}
+	return resolvedRoom, resolvedTok, id.Fingerprint, nil
+}
+
+// SaveHostConfig validates and atomically persists custom room/token overrides to stateDir.
+// Passing an empty room resets to "<deviceName>-<fp[:8]>"; passing an empty token generates a new random key.
+func SaveHostConfig(stateDir, hostNameHint, rawRoom, rawToken string) (savedRoom, savedToken, fingerprint string, err error) {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		dir = DefaultStateDir()
+	}
+	hint := SanitizeDeviceName(hostNameHint)
+	id, idErr := LoadOrCreateIdentity(HostIdentityFilePath(dir), "ldq-rdp-host")
+	if idErr != nil {
+		return "", "", "", idErr
+	}
+	cleanRoom := sanitizePersistedRoom(rawRoom)
+	if cleanRoom == "" {
+		cleanRoom = FormatDefaultRoom(hint, id.Fingerprint)
+	}
+	cleanTok := strings.TrimSpace(rawToken)
+	if cleanTok == "" {
+		genTok, gErr := GenerateRandomHostTokenHex()
+		if gErr != nil {
+			return "", "", id.Fingerprint, gErr
+		}
+		cleanTok = genTok
+	} else if len(cleanTok) < 12 {
+		return "", "", id.Fingerprint, fmt.Errorf("房间密钥至少需要 12 位字符（建议 16 位以上）")
+	}
+
+	if wErr := writeProtectedStateFile(HostRoomFilePath(dir), []byte(cleanRoom+"\n"), RestrictFileToServiceAdmins); wErr != nil {
+		return "", "", id.Fingerprint, fmt.Errorf("保存房间标识失败: %w", wErr)
+	}
+	if wErr := writeProtectedStateFile(HostTokenFilePath(dir), []byte(cleanTok+"\n"), RestrictFileToServiceAdmins); wErr != nil {
+		return "", "", id.Fingerprint, fmt.Errorf("保存房间密钥失败: %w", wErr)
+	}
+	return cleanRoom, cleanTok, id.Fingerprint, nil
 }
 
 func (s *TrustedClientStore) StaticList() []string {

@@ -360,6 +360,8 @@ final class HudPillSwitch: NSView {
         handlesClickInternally ? super.hitTest(point) : nil
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
     }
@@ -536,6 +538,8 @@ final class HudToggleRowView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         _ = event
         guard isEnabled else { return }
@@ -624,6 +628,8 @@ final class CallbackButton: NSButton {
         btn.applyStyle()
         return btn
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -740,6 +746,8 @@ final class HudHeroTileButton: NSView {
     private let onPress: () -> Void
     private var hovered: Bool = false
     private var pressed: Bool = false
+    private var didDragScroll: Bool = false
+    private var dragStartWinPt: NSPoint = .zero
     private var hoverArea: NSTrackingArea?
 
     init(
@@ -814,14 +822,35 @@ final class HudHeroTileButton: NSView {
         applyColors()
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        _ = event
         pressed = true
+        didDragScroll = false
+        dragStartWinPt = event.locationInWindow
+        if let scroller = enclosingScrollView as? HudHorizontalTileScrollView {
+            scroller.beginTileDragScroll(windowPoint: dragStartWinPt)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard pressed, let scroller = enclosingScrollView as? HudHorizontalTileScrollView else { return }
+        guard scroller.maxScrollX > 0.5 else { return }
+        let curPt = event.locationInWindow
+        if !didDragScroll && abs(curPt.x - dragStartWinPt.x) >= 5 {
+            didDragScroll = true
+        }
+        if didDragScroll {
+            scroller.continueTileDragScroll(windowPoint: curPt)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { pressed = false }
-        guard pressed else { return }
+        defer {
+            pressed = false
+            didDragScroll = false
+        }
+        guard pressed, !didDragScroll else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onPress()
@@ -853,6 +882,206 @@ final class HudHeroTileButton: NSView {
         layer?.borderColor = border.cgColor
         iconView.tintColor = fg
         titleLabel.textColor = fg
+    }
+}
+
+/// Horizontally scrollable container for home hero quick-action tiles supporting mouse wheel and drag scrolling.
+final class HudHorizontalTileScrollView: NSScrollView {
+    var onScrollChanged: ((CGFloat, CGFloat) -> Void)?
+    private var dragStartX: CGFloat = 0
+    private var dragStartOriginX: CGFloat = 0
+
+    var maxScrollX: CGFloat {
+        let docW = documentView?.bounds.width ?? 0
+        let clipW = contentView.bounds.width
+        return max(0, docW - clipW)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func beginTileDragScroll(windowPoint: NSPoint) {
+        dragStartX = windowPoint.x
+        dragStartOriginX = contentView.bounds.origin.x
+    }
+
+    func continueTileDragScroll(windowPoint: NSPoint) {
+        let maxX = maxScrollX
+        guard maxX > 0.5 else { return }
+        let dx = windowPoint.x - dragStartX
+        let nextX = min(max(0, dragStartOriginX - dx), maxX)
+        contentView.setBoundsOrigin(NSPoint(x: nextX, y: 0))
+        reflectScrolledClipView(contentView)
+        onScrollChanged?(nextX, maxX)
+    }
+
+    func scrollToX(_ x: CGFloat) {
+        let maxX = maxScrollX
+        let nextX = min(max(0, x), maxX)
+        contentView.setBoundsOrigin(NSPoint(x: nextX, y: 0))
+        reflectScrolledClipView(contentView)
+        onScrollChanged?(nextX, maxX)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let maxX = maxScrollX
+        guard maxX > 0.5 else {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        let dxRaw = event.scrollingDeltaX
+        let dyRaw = event.scrollingDeltaY
+        let hasH = abs(dxRaw) > 0.01
+        let hasV = abs(dyRaw) > 0.01
+        if event.hasPreciseScrollingDeltas && hasV && !hasH && abs(dyRaw) > abs(dxRaw) * 1.5 {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        let deltaPx: CGFloat
+        if hasH && (!hasV || abs(dxRaw) >= abs(dyRaw)) {
+            deltaPx = event.hasPreciseScrollingDeltas ? -dxRaw : (-dxRaw * 24)
+        } else if hasV {
+            deltaPx = event.hasPreciseScrollingDeltas ? -dyRaw : (-dyRaw * 24)
+        } else {
+            deltaPx = 0
+        }
+        guard deltaPx != 0 else { return }
+        let curX = contentView.bounds.origin.x
+        let nextX = min(max(0, curX + deltaPx), maxX)
+        if abs(nextX - curX) > 0.2 {
+            contentView.setBoundsOrigin(NSPoint(x: nextX, y: 0))
+            reflectScrolledClipView(contentView)
+            onScrollChanged?(nextX, maxX)
+        }
+    }
+}
+
+/// Wrapper pairing `HudHorizontalTileScrollView` with a subtle 2pt horizontal scroll indicator when overflowing.
+final class HudHeroTileRowView: NSView {
+    let scrollView = HudHorizontalTileScrollView()
+    private let docHost = FlippedStackHostView()
+    private let indicatorTrack = NSView()
+    private let indicatorThumb = NSView()
+    private var thumbLeadingCons: NSLayoutConstraint?
+    private var thumbWidthCons: NSLayoutConstraint?
+    private var lastScrollX: CGFloat = 0
+
+    init(
+        tiles: [HudHeroTileButton],
+        tileWidth: CGFloat,
+        spacing: CGFloat = 6,
+        tileHeight: CGFloat = 62,
+        palette: HudPalette,
+        initialScrollX: CGFloat = 0,
+        onScrollXChanged: ((CGFloat) -> Void)? = nil
+    ) {
+        self.lastScrollX = initialScrollX
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        docHost.translatesAutoresizingMaskIntoConstraints = false
+        let row = NSStackView(views: tiles)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = spacing
+        row.translatesAutoresizingMaskIntoConstraints = false
+        for tile in tiles {
+            tile.widthAnchor.constraint(equalToConstant: tileWidth).isActive = true
+        }
+        docHost.addSubview(row)
+        scrollView.documentView = docHost
+
+        indicatorTrack.wantsLayer = true
+        indicatorTrack.layer?.cornerRadius = 1
+        indicatorTrack.layer?.backgroundColor = palette.hairlineBorder.cgColor
+        indicatorTrack.translatesAutoresizingMaskIntoConstraints = false
+        indicatorTrack.isHidden = true
+
+        indicatorThumb.wantsLayer = true
+        indicatorThumb.layer?.cornerRadius = 1
+        indicatorThumb.layer?.backgroundColor = palette.textMuted.cgColor
+        indicatorThumb.translatesAutoresizingMaskIntoConstraints = false
+        indicatorTrack.addSubview(indicatorThumb)
+
+        addSubview(scrollView)
+        addSubview(indicatorTrack)
+
+        let thumbLead = indicatorThumb.leadingAnchor.constraint(equalTo: indicatorTrack.leadingAnchor)
+        let thumbW = indicatorThumb.widthAnchor.constraint(equalToConstant: 16)
+        thumbLeadingCons = thumbLead
+        thumbWidthCons = thumbW
+
+        let minDocW = docHost.widthAnchor.constraint(greaterThanOrEqualTo: scrollView.contentView.widthAnchor)
+        minDocW.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.heightAnchor.constraint(equalToConstant: tileHeight),
+
+            indicatorTrack.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 4),
+            indicatorTrack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            indicatorTrack.widthAnchor.constraint(equalToConstant: 44),
+            indicatorTrack.heightAnchor.constraint(equalToConstant: 2),
+            indicatorTrack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            indicatorThumb.topAnchor.constraint(equalTo: indicatorTrack.topAnchor),
+            indicatorThumb.bottomAnchor.constraint(equalTo: indicatorTrack.bottomAnchor),
+            thumbLead,
+            thumbW,
+
+            minDocW,
+            docHost.heightAnchor.constraint(equalTo: scrollView.contentView.heightAnchor),
+            row.topAnchor.constraint(equalTo: docHost.topAnchor),
+            row.bottomAnchor.constraint(equalTo: docHost.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: docHost.leadingAnchor),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: docHost.trailingAnchor),
+        ])
+
+        scrollView.onScrollChanged = { [weak self] curX, maxX in
+            self?.lastScrollX = curX
+            self?.updateIndicator(curX: curX, maxX: maxX)
+            onScrollXChanged?(curX)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    override func layout() {
+        super.layout()
+        let maxX = scrollView.maxScrollX
+        if maxX > 0.5 {
+            let clamped = min(max(0, lastScrollX), maxX)
+            if abs(scrollView.contentView.bounds.origin.x - clamped) > 0.5 {
+                scrollView.contentView.setBoundsOrigin(NSPoint(x: clamped, y: 0))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+            updateIndicator(curX: scrollView.contentView.bounds.origin.x, maxX: maxX)
+        } else {
+            indicatorTrack.isHidden = true
+        }
+    }
+
+    private func updateIndicator(curX: CGFloat, maxX: CGFloat) {
+        guard maxX > 0.5 else {
+            indicatorTrack.isHidden = true
+            return
+        }
+        indicatorTrack.isHidden = false
+        let vpW = max(1, scrollView.contentView.bounds.width)
+        let totalW = vpW + maxX
+        let trackW: CGFloat = 44
+        let thumbW = max(14, trackW * (vpW / totalW))
+        let frac = min(max(curX / maxX, 0), 1)
+        thumbWidthCons?.constant = thumbW
+        thumbLeadingCons?.constant = (trackW - thumbW) * frac
     }
 }
 
@@ -988,6 +1217,8 @@ private final class HudSegItemButton: NSView {
         hovered = false
         applyColors()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         _ = event
@@ -1138,6 +1369,8 @@ final class HudNavRowView: NSView {
         valueLabel?.textColor = palette.textSecondary
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         _ = event
         pressed = true
@@ -1212,6 +1445,8 @@ final class HudMonochromeSlider: NSView {
         (dragging ? palette.accentPrimaryHover : palette.accentPrimary).setFill()
         thumbPath.fill()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         dragging = true

@@ -97,7 +97,7 @@ func waitRoomHostOnline(t *testing.T, srv *TunnelServer, room string) {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		srv.mu.Lock()
-		rm := srv.rooms[room]
+		rm := srv.roomByNameLocked(room)
 		ready := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if ready {

@@ -362,6 +362,50 @@ internal object AndroidHostTunnelController {
     }
   }
 
+  fun refreshHostConfigNow(context: Context, hostName: String) {
+    val stateDir = resolveHostStateDirPath(context)
+    if (stateDir.isBlank()) return
+    tunnelManager.getHostConfig(stateDir, hostName).onSuccess { cfg ->
+      AndroidHostCoordinator.publishState { prev ->
+        prev.copy(
+          fingerprint = cfg.fingerprint.ifBlank { prev.fingerprint },
+          room = cfg.room.ifBlank { prev.room },
+          hostToken = cfg.token.ifBlank { prev.hostToken },
+        )
+      }
+    }
+  }
+
+  fun saveHostConfigNow(
+    context: Context,
+    hostName: String,
+    room: String,
+    token: String,
+  ): Result<com.ldq.rdp.tunnel.HostIdentityConfig> {
+    val appCtx = context.applicationContext
+    val stateDir = resolveHostStateDirPath(appCtx)
+    if (stateDir.isBlank()) {
+      return Result.failure(IllegalStateException("被控配置目录不可用"))
+    }
+    return tunnelManager.saveHostConfig(stateDir, hostName, room, token).onSuccess { saved ->
+      AndroidHostCoordinator.publishState { prev ->
+        prev.copy(
+          fingerprint = saved.fingerprint.ifBlank { prev.fingerprint },
+          room = saved.room,
+          hostToken = saved.token,
+          hostName = hostName.ifBlank { prev.hostName },
+          lastError = "",
+        )
+      }
+      if (hostHandle > 0L && !AndroidHostCoordinator.uiState.value.hasMediaProjection) {
+        if (AndroidHostStandbyService.isRunning() && AndroidHostCoordinator.shouldRemainOnlineInStandby(appCtx)) {
+          stopTunnelHost(appCtx, pausedLocked = false)
+          AndroidHostStandbyService.requestSync(appCtx)
+        }
+      }
+    }
+  }
+
   private fun resolveHostStateDirPath(context: Context?): String {
     val cached = hostStateDirPath.trim()
     if (cached.isNotEmpty()) return cached

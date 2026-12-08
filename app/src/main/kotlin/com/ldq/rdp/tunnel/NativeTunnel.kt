@@ -98,4 +98,8 @@ object NativeTunnel {
   ): String
 
   @JvmStatic external fun nativeHostSetStreamTarget(handle: Long, targetAddr: String, authToken: String)
+
+  @JvmStatic external fun nativeHostGetConfigJson(stateDir: String, hostName: String): String
+
+  @JvmStatic external fun nativeHostSaveConfigJson(requestJson: String): String
 }

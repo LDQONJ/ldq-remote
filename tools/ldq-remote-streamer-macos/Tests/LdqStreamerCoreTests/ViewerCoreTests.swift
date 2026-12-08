@@ -917,6 +917,87 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertLessThan(closeMid.alpha, 0.75)
         let closeEnd = hudEvaluatePanelDockAnimation(closing: true, rawProgress: 1.0)
         XCTAssertEqual(closeEnd, HudPanelDockAnimFrame(scaleX: 0.16, scaleY: 0.10, alpha: 0.0))
+
+        // Android / narrow-window external right-docked control panel sizing & placement
+        XCTAssertTrue(hudShouldDockControlPanelOutsideRight(isAndroidHost: true, isFullscreen: false, isFloating: false, containerWidth: 360))
+        XCTAssertTrue(hudShouldDockControlPanelOutsideRight(isAndroidHost: true, isFullscreen: false, isFloating: false, containerWidth: 1080))
+        XCTAssertFalse(hudShouldDockControlPanelOutsideRight(isAndroidHost: true, isFullscreen: true, isFloating: false, containerWidth: 1920))
+        XCTAssertFalse(hudShouldDockControlPanelOutsideRight(isAndroidHost: true, isFullscreen: false, isFloating: true, containerWidth: 360))
+        XCTAssertFalse(hudShouldDockControlPanelOutsideRight(isAndroidHost: false, isFullscreen: false, isFloating: false, containerWidth: 1280))
+        XCTAssertTrue(hudShouldDockControlPanelOutsideRight(isAndroidHost: false, isFullscreen: false, isFloating: false, containerWidth: 360))
+
+        XCTAssertEqual(hudComputeControlPanelWidth(dockOutsideRight: true, containerWidth: 320, availableWorkWidth: 1920), 380)
+        XCTAssertEqual(hudComputeControlPanelWidth(dockOutsideRight: true, containerWidth: 320, availableWorkWidth: 360), 340)
+        XCTAssertEqual(hudComputeControlPanelWidth(dockOutsideRight: false, containerWidth: 1280, availableWorkWidth: 1920), 380)
+
+        XCTAssertEqual(hudComputePanelQuickTileWidth(availableWidth: 356, tileCount: 4, spacing: 6, minTileWidth: 74), 84.5, accuracy: 0.1)
+        XCTAssertEqual(hudComputePanelQuickTileWidth(availableWidth: 356, tileCount: 5, spacing: 6, minTileWidth: 74), 74.0, accuracy: 0.1)
+        XCTAssertEqual(hudComputePanelQuickTileWidth(availableWidth: 356, tileCount: 6, spacing: 6, minTileWidth: 74), 74.0, accuracy: 0.1)
+
+        let dockMid = hudComputeRightDockedPanelFrame(
+            anchorMaxX: 500,
+            clientMinY: 100,
+            clientMaxY: 900,
+            visibleMinX: 0,
+            visibleMinY: 0,
+            visibleW: 1920,
+            visibleH: 1080,
+            panelW: 380,
+            panelH: 500,
+            capsuleH: 40,
+            yFraction: 0.5
+        )
+        XCTAssertEqual(dockMid.x, 508, accuracy: 0.5)
+        XCTAssertEqual(dockMid.width, 380, accuracy: 0.5)
+        XCTAssertEqual(dockMid.height, 500, accuracy: 0.5)
+        XCTAssertEqual(dockMid.y, 250, accuracy: 1.0)
+
+        let dockTop = hudComputeRightDockedPanelFrame(
+            anchorMaxX: 500,
+            clientMinY: 100,
+            clientMaxY: 900,
+            visibleMinX: 0,
+            visibleMinY: 0,
+            visibleW: 1920,
+            visibleH: 1080,
+            panelW: 380,
+            panelH: 500,
+            capsuleH: 40,
+            yFraction: 0.0
+        )
+        let dockBot = hudComputeRightDockedPanelFrame(
+            anchorMaxX: 500,
+            clientMinY: 100,
+            clientMaxY: 900,
+            visibleMinX: 0,
+            visibleMinY: 0,
+            visibleW: 1920,
+            visibleH: 1080,
+            panelW: 380,
+            panelH: 500,
+            capsuleH: 40,
+            yFraction: 1.0
+        )
+        XCTAssertGreaterThan(dockTop.y, dockBot.y)
+
+        let dockClamped = hudComputeRightDockedPanelFrame(
+            anchorMaxX: 1880,
+            clientMinY: 100,
+            clientMaxY: 900,
+            visibleMinX: 0,
+            visibleMinY: 0,
+            visibleW: 1920,
+            visibleH: 1080,
+            panelW: 380,
+            panelH: 500,
+            capsuleH: 40,
+            yFraction: 0.5
+        )
+        XCTAssertEqual(dockClamped.x, 1920 - 380 - 10, accuracy: 0.5)
+        XCTAssertEqual(dockClamped.width, 380, accuracy: 0.5)
+
+        XCTAssertEqual(hudComputePanelAnchorLocalX(panelMinX: 508, panelW: 380, capsuleMinX: 452, capsuleW: 40), 16, accuracy: 0.5)
+        XCTAssertEqual(hudComputePanelAnchorLocalX(panelMinX: 1920 - 380 - 10, panelW: 380, capsuleMinX: 1920 - 40 - 8, capsuleW: 40), 380 - 18, accuracy: 0.5)
     }
 
     func testAllSharedSvgIconsParseToValidPaths() {

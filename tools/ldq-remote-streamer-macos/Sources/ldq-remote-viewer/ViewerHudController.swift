@@ -157,10 +157,17 @@ private final class TransparentNetHudCanvasView: NSView {
     }
 }
 
+private final class ControlDrawerPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 /// Control panel root container explicitly absorbing unhandled pointer/scroll events so clicks on non-control areas
 /// inside the drawer never bubble into the outside dismiss backdrop.
 private final class PanelRootView: NSView {
     var ignoreHitTest: Bool = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         if ignoreHitTest {
@@ -255,6 +262,8 @@ private final class HudBackButtonView: NSView {
         hovered = false
         applyColors()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         _ = event
@@ -358,7 +367,10 @@ final class ViewerHudController: NSObject {
     private var alertModalCancelHandler: (() -> Void)?
 
     // Anchored control panel + outside-click backdrop
+    private let externalDrawerAnimPad: CGFloat = 22
     private var panelDismissBackdrop: PanelDismissBackdropView!
+    private var externalDrawerPanel: ControlDrawerPanel?
+    private var externalDrawerHostView: NSView?
     private var drawerView: PanelRootView!
     private var drawerHeaderView: NSView!
     private var drawerHeaderDivider: NSView!
@@ -369,8 +381,14 @@ final class ViewerHudController: NSObject {
     private var drawerTopConstraint: NSLayoutConstraint?
     private var drawerWidthConstraint: NSLayoutConstraint?
     private var drawerHeightConstraint: NSLayoutConstraint?
+    private var drawerInternalConstraints: [NSLayoutConstraint] = []
+    private var drawerExternalConstraints: [NSLayoutConstraint] = []
     private var drawerScrollTopToHeaderCons: NSLayoutConstraint?
     private var drawerScrollTopToBannerCons: NSLayoutConstraint?
+    private var isDockedOutside: Bool = false
+    private var currentDockedPanelScreenRect: NSRect?
+    private var heroRowScrollX: CGFloat = 0
+    private var appResignObserver: Any?
     private var escKeyMonitor: Any?
     private var panelAnimTimer: DispatchSourceTimer?
     private var panelAnimActive: Bool = false
@@ -422,6 +440,19 @@ final class ViewerHudController: NSObject {
         refreshTelemetryUI()
         refreshModalUI()
         startElapsedTimer()
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if self.isPanelOpen
+                && self.isDockedOutside
+                && self.pfModalBackdropView == nil
+                && self.alertModalBackdropView == nil {
+                self.setPanelOpen(false)
+            }
+        }
     }
 
     deinit {
@@ -429,9 +460,13 @@ final class ViewerHudController: NSObject {
         panelAnimTimer = nil
         elapsedTimer?.invalidate()
         adaptingTimeoutWork?.cancel()
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+        }
         if let escKeyMonitor {
             NSEvent.removeMonitor(escKeyMonitor)
         }
+        detachExternalPanel()
     }
 
     // MARK: - Public Updates
@@ -569,8 +604,12 @@ final class ViewerHudController: NSObject {
 
     func setFullscreenState(_ full: Bool) {
         isFullscreen = full
-        if isPanelOpen && activeTab == .home {
-            rebuildCurrentTabBody()
+        if isPanelOpen {
+            if activeTab == .home {
+                rebuildCurrentTabBody()
+            } else {
+                updateDrawerGeometry()
+            }
         }
     }
 
@@ -764,15 +803,17 @@ final class ViewerHudController: NSObject {
     }
 
     func setPanelOpen(_ open: Bool, animated: Bool = true) {
+        let outside = isPanelDockedOutsideRight()
         let canAnimate = animated
             && (overlayView.window?.isVisible ?? false)
-            && overlayView.bounds.width > 280
-            && overlayView.bounds.height > 220
+            && (outside || overlayView.bounds.width > 120)
+            && overlayView.bounds.height > 120
 
         if open {
             stopPanelDockAnimation(resetTransform: false)
             isPanelOpen = true
             activeTab = .home
+            heroRowScrollX = 0
             expandResPicker = false
             expandScalePicker = false
             expandProtocolConfig = false
@@ -781,8 +822,10 @@ final class ViewerHudController: NSObject {
             rebuildCurrentTabBody(preserveScroll: false)
             updateDrawerGeometry()
             overlayView.layoutSubtreeIfNeeded()
+            externalDrawerHostView?.layoutSubtreeIfNeeded()
 
             drawerView.ignoreHitTest = false
+            externalDrawerPanel?.ignoresMouseEvents = false
             panelDismissBackdrop.isHidden = false
             drawerView.isHidden = false
             controlCapsule.isHidden = true
@@ -812,12 +855,15 @@ final class ViewerHudController: NSObject {
         if canAnimate && wasDrawerVisible {
             controlCapsule.isHidden = false
             drawerView.ignoreHitTest = true
+            externalDrawerPanel?.ignoresMouseEvents = true
             drawerView.isHidden = false
             startPanelDockAnimation(closing: true)
         } else {
             stopPanelDockAnimation(resetTransform: true)
             drawerView.ignoreHitTest = false
+            externalDrawerPanel?.ignoresMouseEvents = false
             drawerView.isHidden = true
+            detachExternalPanel()
             controlCapsule.isHidden = false
         }
     }
@@ -865,8 +911,10 @@ final class ViewerHudController: NSObject {
             let wasClosing = panelAnimClosing
             stopPanelDockAnimation(resetTransform: true)
             drawerView.ignoreHitTest = false
+            externalDrawerPanel?.ignoresMouseEvents = false
             if wasClosing {
                 drawerView.isHidden = true
+                detachExternalPanel()
             }
         }
     }
@@ -879,16 +927,40 @@ final class ViewerHudController: NSObject {
         let h = bounds.height
         guard w > 1, h > 1 else { return }
 
-        let drawerTop = drawerTopConstraint?.constant ?? 10
-        let ch = max(h + 20, overlayView.bounds.height)
+        let capW = capsuleWidthConstraint?.constant ?? 40
         let capH = capsuleHeightConstraint?.constant ?? 40
         let capMarginV: CGFloat = 8
-        let capSpan = max(1, ch - capH - capMarginV * 2)
-        let capTop = capMarginV + capSpan * min(max(capsuleYFraction, 0), 1)
-        let capCenterYFromTop = capTop + capH * 0.5
-        let anchorFromTopY = min(max(capCenterYFromTop - drawerTop, 16), max(16, h - 16))
+        let capMarginR: CGFloat = 8
+        let anchorX: CGFloat
+        let anchorFromTopY: CGFloat
 
-        let anchorX = max(16, w - 18)
+        if isDockedOutside,
+           let panelScreen = currentDockedPanelScreenRect,
+           let win = overlayView.window {
+            let overlayScreen = win.convertToScreen(overlayView.convert(overlayView.bounds, to: nil))
+            let capMinXInOverlay = max(capMarginR, overlayScreen.width - capW - capMarginR)
+            let capScreenMinX = overlayScreen.minX + capMinXInOverlay
+            let capSpan = max(1, overlayScreen.height - capH - capMarginV * 2)
+            let capTopFromTop = capMarginV + capSpan * min(max(capsuleYFraction, 0), 1)
+            let capCenterScreenY = overlayScreen.maxY - (capTopFromTop + capH * 0.5)
+
+            anchorX = CGFloat(hudComputePanelAnchorLocalX(
+                panelMinX: Double(panelScreen.minX),
+                panelW: Double(w),
+                capsuleMinX: Double(capScreenMinX),
+                capsuleW: Double(capW)
+            ))
+            anchorFromTopY = min(max(panelScreen.maxY - capCenterScreenY, 16), max(16, h - 16))
+        } else {
+            let drawerTop = drawerTopConstraint?.constant ?? 10
+            let ch = max(h + 20, overlayView.bounds.height)
+            let capSpan = max(1, ch - capH - capMarginV * 2)
+            let capTop = capMarginV + capSpan * min(max(capsuleYFraction, 0), 1)
+            let capCenterYFromTop = capTop + capH * 0.5
+            anchorFromTopY = min(max(capCenterYFromTop - drawerTop, 16), max(16, h - 16))
+            anchorX = max(16, w - 18)
+        }
+
         let anchorY = h - anchorFromTopY
         let ap = layer.anchorPoint
         let dx = anchorX - ap.x * w
@@ -909,7 +981,7 @@ final class ViewerHudController: NSObject {
         updateCapsuleGeometry()
         let modalW = CGFloat(hudComputeWaitModalWidth(containerWidth: Double(overlayView.bounds.width)))
         modalCardWidthConstraint?.constant = modalW
-        if isPanelOpen {
+        if isPanelOpen || (panelAnimActive && panelAnimClosing) {
             updateDrawerGeometry()
         }
     }
@@ -1275,11 +1347,13 @@ final class ViewerHudController: NSObject {
         overlayView.addSubview(drawer)
 
         let topCons = drawer.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 10)
-        let wCons = drawer.widthAnchor.constraint(equalToConstant: 380)
+        let trailingCons = drawer.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -10)
+        let wCons = drawer.widthAnchor.constraint(equalToConstant: CGFloat(kHudDefaultControlPanelWidth))
         let hCons = drawer.heightAnchor.constraint(equalToConstant: 480)
         drawerTopConstraint = topCons
         drawerWidthConstraint = wCons
         drawerHeightConstraint = hCons
+        drawerInternalConstraints = [topCons, trailingCons]
 
         let scrollToDiv = scroll.topAnchor.constraint(equalTo: hdrDiv.bottomAnchor, constant: 10)
         let scrollToBanner = scroll.topAnchor.constraint(equalTo: bannerBox.bottomAnchor, constant: 8)
@@ -1290,7 +1364,7 @@ final class ViewerHudController: NSObject {
 
         NSLayoutConstraint.activate([
             topCons,
-            drawer.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -10),
+            trailingCons,
             wCons,
             hCons,
 
@@ -1444,32 +1518,171 @@ final class ViewerHudController: NSObject {
         capsuleTopConstraint?.constant = marginV + span * min(max(capsuleYFraction, 0), 1)
     }
 
+    private func activeScreenVisibleFrame() -> NSRect? {
+        overlayView.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+    }
+
+    private func isPanelDockedOutsideRight() -> Bool {
+        guard overlayView.window != nil else { return false }
+        return hudShouldDockControlPanelOutsideRight(
+            isAndroidHost: config.isHostAndroid,
+            isFullscreen: isFullscreen,
+            isFloating: false,
+            containerWidth: Double(overlayView.bounds.width)
+        )
+    }
+
+    private func currentDrawerTargetWidth() -> CGFloat {
+        let cw = Double(overlayView.bounds.width)
+        let outside = isPanelDockedOutsideRight()
+        let workW = Double(activeScreenVisibleFrame()?.width ?? 0)
+        return CGFloat(hudComputeControlPanelWidth(
+            dockOutsideRight: outside,
+            containerWidth: cw,
+            availableWorkWidth: workW
+        ))
+    }
+
+    private func ensureExternalDrawerPanel() -> (ControlDrawerPanel, NSView) {
+        if let panel = externalDrawerPanel, let host = externalDrawerHostView {
+            return (panel, host)
+        }
+        let panel = ControlDrawerPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 464, height: 524),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.collectionBehavior = [.moveToActiveSpace, .transient]
+        panel.acceptsMouseMovedEvents = true
+        panel.hidesOnDeactivate = false
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 464, height: 524))
+        host.wantsLayer = true
+        host.layer?.masksToBounds = false
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
+
+        externalDrawerPanel = panel
+        externalDrawerHostView = host
+        return (panel, host)
+    }
+
+    private func detachExternalPanel() {
+        if let panel = externalDrawerPanel {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
+        currentDockedPanelScreenRect = nil
+    }
+
+    private func attachDrawerToExternalPanel() {
+        let (_, host) = ensureExternalDrawerPanel()
+        if drawerView.superview !== host {
+            NSLayoutConstraint.deactivate(drawerInternalConstraints)
+            NSLayoutConstraint.deactivate(drawerExternalConstraints)
+            drawerView.removeFromSuperview()
+            host.addSubview(drawerView)
+            let cx = drawerView.centerXAnchor.constraint(equalTo: host.centerXAnchor)
+            let cy = drawerView.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+            drawerExternalConstraints = [cx, cy]
+            NSLayoutConstraint.activate(drawerExternalConstraints)
+            drawerWidthConstraint?.isActive = true
+            drawerHeightConstraint?.isActive = true
+        }
+        isDockedOutside = true
+    }
+
+    private func attachDrawerToOverlay() {
+        detachExternalPanel()
+        if drawerView.superview !== overlayView {
+            NSLayoutConstraint.deactivate(drawerExternalConstraints)
+            NSLayoutConstraint.deactivate(drawerInternalConstraints)
+            drawerView.removeFromSuperview()
+            if panelDismissBackdrop != nil && panelDismissBackdrop.superview === overlayView {
+                overlayView.addSubview(drawerView, positioned: .above, relativeTo: panelDismissBackdrop)
+            } else {
+                overlayView.addSubview(drawerView)
+            }
+            NSLayoutConstraint.activate(drawerInternalConstraints)
+            drawerWidthConstraint?.isActive = true
+            drawerHeightConstraint?.isActive = true
+        }
+        isDockedOutside = false
+    }
+
     private func updateDrawerGeometry() {
-        guard isPanelOpen else { return }
+        guard isPanelOpen || (panelAnimActive && panelAnimClosing) else { return }
         let cw = overlayView.bounds.width
         let ch = overlayView.bounds.height
-        guard cw > 280, ch > 220 else { return }
+        let outside = isPanelDockedOutsideRight()
+        guard ch > 120, (outside || cw > 120) else { return }
 
-        let targetW: CGFloat = (cw >= 720) ? 380 : 352
-        let clampedW = min(max(310, cw - 20), targetW)
-        drawerWidthConstraint?.constant = clampedW
+        let targetW = currentDrawerTargetWidth()
+        drawerWidthConstraint?.constant = targetW
+
+        if outside {
+            attachDrawerToExternalPanel()
+        } else {
+            attachDrawerToOverlay()
+        }
 
         drawerView.layoutSubtreeIfNeeded()
         drawerBodyHost.layoutSubtreeIfNeeded()
 
+        let visibleFrame = activeScreenVisibleFrame() ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let bodyFitH = drawerBodyStack.fittingSize.height + 10
         let bannerH: CGFloat = drawerBannerContainer.isHidden ? 0 : (drawerBannerContainer.fittingSize.height + 12)
-        let desiredH = min(max(240, 56 + 1 + bannerH + bodyFitH + 18), max(220, ch - 20))
+        let maxPanelH = outside
+            ? max(260, visibleFrame.height - 20)
+            : max(220, ch - 20)
+        let desiredH = min(max(240, 56 + 1 + bannerH + bodyFitH + 18), maxPanelH)
         drawerHeightConstraint?.constant = desiredH
 
-        let capH = Double(capsuleHeightConstraint?.constant ?? 40)
-        let topOffset = hudComputeAnchoredPanelTopOffset(
-            containerHeight: Double(ch),
-            panelHeight: Double(desiredH),
-            capsuleHeight: capH,
-            yFraction: Double(capsuleYFraction)
-        )
-        drawerTopConstraint?.constant = CGFloat(topOffset)
+        if outside, let parentWin = overlayView.window {
+            let winFrame = parentWin.frame
+            let overlayScreen = parentWin.convertToScreen(overlayView.convert(overlayView.bounds, to: nil))
+            let capH = Double(capsuleHeightConstraint?.constant ?? 40)
+            let rect = hudComputeRightDockedPanelFrame(
+                anchorMaxX: Double(winFrame.maxX),
+                clientMinY: Double(overlayScreen.minY),
+                clientMaxY: Double(overlayScreen.maxY),
+                visibleMinX: Double(visibleFrame.minX),
+                visibleMinY: Double(visibleFrame.minY),
+                visibleW: Double(visibleFrame.width),
+                visibleH: Double(visibleFrame.height),
+                panelW: Double(targetW),
+                panelH: Double(desiredH),
+                capsuleH: capH,
+                yFraction: Double(capsuleYFraction)
+            )
+            let panelRect = NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+            currentDockedPanelScreenRect = panelRect
+
+            let (panel, _) = ensureExternalDrawerPanel()
+            let paddedRect = panelRect.insetBy(dx: -externalDrawerAnimPad, dy: -externalDrawerAnimPad)
+            panel.setFrame(paddedRect, display: true)
+            if panel.parent !== parentWin {
+                panel.parent?.removeChildWindow(panel)
+                parentWin.addChildWindow(panel, ordered: .above)
+            }
+            if !panel.isVisible {
+                panel.orderFront(nil)
+            }
+            externalDrawerHostView?.layoutSubtreeIfNeeded()
+        } else {
+            let capH = Double(capsuleHeightConstraint?.constant ?? 40)
+            let topOffset = hudComputeAnchoredPanelTopOffset(
+                containerHeight: Double(ch),
+                panelHeight: Double(desiredH),
+                capsuleHeight: capH,
+                yFraction: Double(capsuleYFraction)
+            )
+            drawerTopConstraint?.constant = CGFloat(topOffset)
+        }
     }
 
     private func rebuildDrawerChrome() {
@@ -1831,9 +2044,7 @@ final class ViewerHudController: NSObject {
     // MARK: - Page Content Builders (Home + 5 Subpages)
 
     private func currentDrawerCardInnerWidth(cardPadX: CGFloat) -> CGFloat {
-        let cw = overlayView.bounds.width
-        let targetW: CGFloat = (cw >= 720) ? 380 : 352
-        let drawerW = (cw > 280) ? min(max(310, cw - 20), targetW) : 380
+        let drawerW = currentDrawerTargetWidth()
         return max(240, drawerW - 24 - cardPadX * 2)
     }
 
@@ -1921,6 +2132,7 @@ final class ViewerHudController: NSObject {
 
     private func navigateTo(_ page: HudTab) {
         activeTab = page
+        heroRowScrollX = 0
         expandResPicker = false
         expandScalePicker = false
         expandProtocolConfig = false
@@ -1933,7 +2145,7 @@ final class ViewerHudController: NSObject {
     private func buildHomePage() {
         let isStream = hudIsStreamSession(config)
 
-        var tiles: [NSView] = [
+        var tiles: [HudHeroTileButton] = [
             HudHeroTileButton(title: "退出远控", icon: .power, palette: palette, danger: true) { [weak self] in
                 self?.delegate?.hudDidRequestDisconnect()
             },
@@ -1979,11 +2191,22 @@ final class ViewerHudController: NSObject {
             }
         )
 
-        let heroRow = NSStackView(views: tiles)
-        heroRow.orientation = .horizontal
-        heroRow.distribution = .fillEqually
-        heroRow.spacing = 6
-        heroRow.translatesAutoresizingMaskIntoConstraints = false
+        let tileSpacing: CGFloat = 6
+        let tileW = CGFloat(hudComputePanelQuickTileWidth(
+            availableWidth: Double(currentDrawerCardInnerWidth(cardPadX: 0)),
+            tileCount: tiles.count,
+            spacing: Double(tileSpacing)
+        ))
+        let heroRow = HudHeroTileRowView(
+            tiles: tiles,
+            tileWidth: tileW,
+            spacing: tileSpacing,
+            tileHeight: 62,
+            palette: palette,
+            initialScrollX: heroRowScrollX
+        ) { [weak self] nextX in
+            self?.heroRowScrollX = nextX
+        }
         drawerBodyStack.addArrangedSubview(heroRow)
         heroRow.widthAnchor.constraint(equalTo: drawerBodyStack.widthAnchor).isActive = true
 
@@ -2078,7 +2301,7 @@ final class ViewerHudController: NSObject {
             addCard(paddingH: 12, paddingV: 4) { stack in
                 let keepRow = HudUiFactory.makeToggleRow(
                     title: "保持被控端解锁",
-                    subtitle: "开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）",
+                    subtitle: "防止被控端自动熄屏锁定",
                     isOn: androidKeepUnlocked,
                     palette: palette
                 ) { [weak self] on in
@@ -2091,7 +2314,7 @@ final class ViewerHudController: NSObject {
                 }
                 let dimRow = HudUiFactory.makeToggleRow(
                     title: "降低被控端亮度",
-                    subtitle: "开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）",
+                    subtitle: "将被控端的屏幕显示亮度调到最低",
                     isOn: androidDimScreen,
                     palette: palette
                 ) { [weak self] on in
@@ -2781,7 +3004,7 @@ final class ViewerHudController: NSObject {
             stack.addArrangedSubview(empLbl)
             empLbl.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         } else {
-            let maxRowW = max(220, (drawerWidthConstraint?.constant ?? 336) - 48)
+            let maxRowW = max(220, currentDrawerTargetWidth() - 48)
             var currentRow: NSStackView?
             var currentRowW: CGFloat = 0
             let chipFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
@@ -4052,6 +4275,8 @@ private final class RouteMonitorRowView: NSView {
         hovered = false
         applyColors()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         _ = event

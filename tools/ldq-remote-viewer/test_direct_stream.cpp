@@ -640,6 +640,37 @@ void testHudFormatAndGeometry() {
   assert(panBot.x == 1920 - 380 - 10);
   assert(panBot.y == 1080 - 440 - 10 && panBot.h == 440);
 
+  // Android / narrow-window right-docked external panel geometry & non-shrinking width checks
+  assert(hud_fmt::shouldDockControlPanelOutsideRight(true, false, false, 360, 380, 96));
+  assert(hud_fmt::shouldDockControlPanelOutsideRight(true, false, false, 1080, 380, 96));
+  assert(!hud_fmt::shouldDockControlPanelOutsideRight(true, true, false, 1920, 380, 96));
+  assert(!hud_fmt::shouldDockControlPanelOutsideRight(true, false, true, 360, 380, 96));
+  assert(!hud_fmt::shouldDockControlPanelOutsideRight(false, false, false, 1280, 380, 96));
+  assert(hud_fmt::shouldDockControlPanelOutsideRight(false, false, false, 360, 380, 96));
+
+  assert(hud_fmt::computeControlPanelWidth(true, 320, 1920, 96) == 380);
+  assert(hud_fmt::computeControlPanelWidth(true, 320, 360, 96) == 340);
+  assert(hud_fmt::computeControlPanelWidth(false, 1280, 1920, 96) == 380);
+
+  // Quick hero tile width preserves minimum readable width and enables horizontal scroll when 5+ tiles
+  assert(hud_fmt::computePanelQuickTileWidth(356, 4, 6, 74) == 84);
+  assert(hud_fmt::computePanelQuickTileWidth(356, 5, 6, 74) == 74);
+  assert(hud_fmt::computePanelQuickTileWidth(356, 6, 6, 74) == 74);
+
+  HudRect dockRight = hud_fmt::computeRightDockedPanelRect(
+      500, 100, 820, 0, 0, 1920, 1040, 380, 560, 40, 0.5f, 96);
+  assert(dockRight.x == 508 && dockRight.w == 380 && dockRight.h == 560);
+  assert(dockRight.y >= 220 && dockRight.y <= 240);
+
+  // Clamps to right edge of work area without narrowing when owner window sits near monitor edge.
+  HudRect dockClamped = hud_fmt::computeRightDockedPanelRect(
+      1880, 100, 820, 0, 0, 1920, 1040, 380, 560, 40, 0.0f, 96);
+  assert(dockClamped.x == 1920 - 380 - 10 && dockClamped.w == 380);
+
+  // Anchor X sits near left edge of external docked panel and near right edge of internal panel.
+  assert(hud_fmt::computePanelAnchorLocalX(508, 380, 452, 40, 96) == 16);
+  assert(hud_fmt::computePanelAnchorLocalX(1920 - 380 - 10, 380, 1920 - 40 - 8, 40, 96) == 380 - 18);
+
   // macOS Dock style open/close spring curve checks
   auto openStart = hud_fmt::evaluatePanelDockAnimation(false, 0.0);
   auto openPeak = hud_fmt::evaluatePanelDockAnimation(false, 0.70);
@@ -1936,6 +1967,87 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelHitLabel(L"1440×3088 原生"));
   assert(hud.clickPanelItemForTest(L"1194×2560"));
   assert(appliedAndroidMode == "2560");
+
+  // Narrow portrait Android window: panel opens outside the right edge at standard 380dp width (not shrunk, not widened),
+  // and top hero tiles overflow horizontally so they can be scrolled left/right without truncating text.
+  hud.closePanel();
+  HMONITOR hMonNarrow = ::MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO miNarrow{sizeof(miNarrow)};
+  RECT workRcNarrow{0, 0, 1920, 1080};
+  if (::GetMonitorInfoW(hMonNarrow, &miNarrow)) {
+    workRcNarrow = miNarrow.rcWork;
+  }
+  const int narrowWinX = static_cast<int>(workRcNarrow.left) + 20;
+  const int narrowWinY = static_cast<int>(workRcNarrow.top) + 40;
+  ::SetWindowPos(owner, nullptr, narrowWinX, narrowWinY, 340, 800, SWP_NOZORDER | SWP_NOACTIVATE);
+  hud.updateState(androidCfg, tAndroidConn, 470, 1008, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  assert(hud.isPanelOpen());
+  assert(hud.activePage() == 0);
+  RECT narrowOwnerRc{};
+  RECT narrowPanelRc{};
+  assert(::GetWindowRect(owner, &narrowOwnerRc));
+  assert(::GetWindowRect(hud.panelWindow(), &narrowPanelRc));
+  const int animPad = hud.panelAnimPadPxForTest();
+  const int narrowPanelLeft = narrowPanelRc.left + animPad;
+  const int narrowPanelRight = narrowPanelRc.right - animPad;
+  const int narrowPanelW = narrowPanelRight - narrowPanelLeft;
+  const int narrowOwnerW = narrowOwnerRc.right - narrowOwnerRc.left;
+  assert(narrowPanelW > narrowOwnerW);
+  const int workW = static_cast<int>(workRcNarrow.right - workRcNarrow.left);
+  if (workW >= 400) {
+    assert(narrowPanelW >= 380);
+  }
+  assert(hud.heroMaxScrollXForTest() > 0);
+  assert(hud.heroScrollXForTest() == 0);
+  assert(hud.clickPanelItemForTest(L"旋转屏幕"));
+  assert(hud.heroScrollXForTest() > 0);
+  if (workW >= narrowOwnerW + narrowPanelW + 40) {
+    POINT ownerClientRightPt{0, 0};
+    RECT ownerClientRc{};
+    ::GetClientRect(owner, &ownerClientRc);
+    ownerClientRightPt.x = ownerClientRc.right;
+    ::ClientToScreen(owner, &ownerClientRightPt);
+    assert(narrowPanelLeft > ownerClientRightPt.x);
+  }
+  assert(narrowPanelRight <= workRcNarrow.right);
+  const int narrowPanelTop = narrowPanelRc.top + animPad;
+  const int narrowPanelBottom = narrowPanelRc.bottom - animPad;
+  const int narrowPanelH = narrowPanelBottom - narrowPanelTop;
+  assert(narrowPanelTop >= workRcNarrow.top && narrowPanelBottom <= workRcNarrow.bottom);
+
+  // Verify mouse wheel over the hero row scrolls horizontally.
+  hud.openControlPanel();
+  assert(hud.heroScrollXForTest() == 0);
+  POINT heroWheelScreenPt{narrowPanelLeft + 60, narrowPanelTop + 88};
+  LPARAM wheelLp = MAKELPARAM(heroWheelScreenPt.x, heroWheelScreenPt.y);
+  ::SendMessageW(hud.panelWindow(), WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), wheelLp);
+  assert(hud.heroScrollXForTest() > 0);
+
+  const int workH = static_cast<int>(workRcNarrow.bottom - workRcNarrow.top);
+  if (workH >= narrowPanelH + 180) {
+    ::SetWindowPos(owner, nullptr, narrowWinX, static_cast<int>(workRcNarrow.top) + 20, 340, narrowPanelH + 140,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    hud.setCapsuleFractionForTest(0.0f);
+    RECT androidPanTopRc{};
+    assert(::GetWindowRect(hud.panelWindow(), &androidPanTopRc));
+    hud.setCapsuleFractionForTest(1.0f);
+    RECT androidPanBotRc{};
+    assert(::GetWindowRect(hud.panelWindow(), &androidPanBotRc));
+    assert(androidPanBotRc.top > androidPanTopRc.top);
+  }
+
+  // Move owner flush against right edge of work area: panel stays inside work area and keeps full 380dp width.
+  const int rightEdgeX = static_cast<int>(workRcNarrow.right) - 340;
+  ::SetWindowPos(owner, nullptr, rightEdgeX, narrowWinY, 340, 800, SWP_NOZORDER | SWP_NOACTIVATE);
+  hud.reposition();
+  RECT clampedPanelRc{};
+  assert(::GetWindowRect(hud.panelWindow(), &clampedPanelRc));
+  const int clampedPad = hud.panelAnimPadPxForTest();
+  const int clampedRight = clampedPanelRc.right - clampedPad;
+  const int clampedLeft = clampedPanelRc.left + clampedPad;
+  assert(clampedRight <= workRcNarrow.right);
+  assert((clampedRight - clampedLeft) == narrowPanelW);
 
   hud.destroy();
   ::DestroyWindow(owner);

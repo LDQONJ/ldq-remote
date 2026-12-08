@@ -148,6 +148,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         reportCanvasViewportSize()
     }
 
+    func windowDidMove(_ notification: Notification) {
+        _ = notification
+        hudController.layoutOverlaySubviews()
+    }
+
     func windowDidChangeBackingProperties(_ notification: Notification) {
         _ = notification
         canvasView.viewDidChangeBackingProperties()
@@ -157,6 +162,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowDidChangeScreen(_ notification: Notification) {
         _ = notification
         canvasView.viewDidChangeBackingProperties()
+        hudController.layoutOverlaySubviews()
         reportCanvasViewportSize()
         updateWindowAspectConstraint()
     }

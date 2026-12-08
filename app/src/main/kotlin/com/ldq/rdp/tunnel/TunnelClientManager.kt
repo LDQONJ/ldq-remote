@@ -13,7 +13,9 @@ import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.normalizeRelayServerEntries
 import com.ldq.rdp.model.validatePortForwardRules
+import java.security.SecureRandom
 import java.util.Base64
+import java.util.Locale
 
 data class RouteQualitySnapshot(
   val kind: String = "",
@@ -207,6 +209,12 @@ data class HostStatusSnapshot(
 data class HostClientActionResult(
   val changed: Boolean = false,
   val trustedClients: List<HostTrustedClient> = emptyList(),
+)
+
+data class HostIdentityConfig(
+  val fingerprint: String = "",
+  val room: String = "",
+  val token: String = "",
 )
 
 data class HostProbeStatus(
@@ -407,6 +415,12 @@ interface TunnelBridge {
   ): String = """{"ok":false,"error":"bridge does not support on-demand stream consent"}"""
 
   fun hostSetStreamTarget(handle: Long, targetAddr: String, authToken: String) = Unit
+
+  fun hostGetConfigJson(stateDir: String, hostName: String): String =
+    """{"ok":false,"error":"bridge does not support host config"}"""
+
+  fun hostSaveConfigJson(requestJson: String): String =
+    """{"ok":false,"error":"bridge does not support host config"}"""
 }
 
 object JniTunnelBridge : TunnelBridge {
@@ -556,6 +570,18 @@ object JniTunnelBridge : TunnelBridge {
 
   override fun hostSetStreamTarget(handle: Long, targetAddr: String, authToken: String) {
     runCatching { NativeTunnel.nativeHostSetStreamTarget(handle, targetAddr, authToken) }
+  }
+
+  override fun hostGetConfigJson(stateDir: String, hostName: String): String = runCatching {
+    NativeTunnel.nativeHostGetConfigJson(stateDir, hostName)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "读取被控配置失败")}}"""
+  }
+
+  override fun hostSaveConfigJson(requestJson: String): String = runCatching {
+    NativeTunnel.nativeHostSaveConfigJson(requestJson)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "保存被控配置失败")}}"""
   }
 }
 
@@ -1154,6 +1180,26 @@ class TunnelClientManager(
     return parseHostStreamConsentRespondResponse(
       bridge.hostRespondStreamRequestJson(handle, reqId, accept, reason, streamTargetAddr, streamAuthToken),
     )
+  }
+
+  fun getHostConfig(stateDir: String, hostName: String): Result<HostIdentityConfig> {
+    if (!bridge.isAvailable() || stateDir.isBlank()) {
+      return Result.failure(IllegalStateException("原生隧道库不可用"))
+    }
+    return parseHostConfigResponse(bridge.hostGetConfigJson(stateDir, hostName), "读取本机被控配置失败")
+  }
+
+  fun saveHostConfig(
+    stateDir: String,
+    hostName: String,
+    room: String,
+    token: String,
+  ): Result<HostIdentityConfig> {
+    if (!bridge.isAvailable() || stateDir.isBlank()) {
+      return Result.failure(IllegalStateException("原生隧道库不可用"))
+    }
+    val req = buildHostConfigSaveJson(stateDir = stateDir, hostName = hostName, room = room, token = token)
+    return parseHostConfigResponse(bridge.hostSaveConfigJson(req), "保存本机被控配置失败")
   }
 
   fun hostSetStreamTarget(handle: Long, streamTargetAddr: String, streamAuthToken: String = "") {
@@ -2030,6 +2076,38 @@ class TunnelClientManager(
         throw IllegalStateException(asJsonString(obj["error"]).ifBlank { "响应屏幕共享请求失败" })
       }
       asJsonBool(obj["resolved"])
+    }
+
+    fun generateRandomHostTokenHex(): String {
+      val bytes = ByteArray(16)
+      SecureRandom().nextBytes(bytes)
+      return bytes.joinToString("") { String.format(Locale.US, "%02x", it.toInt() and 0xFF) }
+    }
+
+    fun buildHostConfigSaveJson(
+      stateDir: String,
+      hostName: String,
+      room: String,
+      token: String,
+    ): String = buildString {
+      append('{')
+      append("\"stateDir\":").append(quoteJson(stateDir.trim())).append(',')
+      append("\"hostName\":").append(quoteJson(hostName.trim())).append(',')
+      append("\"room\":").append(quoteJson(room.trim())).append(',')
+      append("\"token\":").append(quoteJson(token.trim()))
+      append('}')
+    }
+
+    fun parseHostConfigResponse(rawJson: String, fallbackErr: String): Result<HostIdentityConfig> = runCatching {
+      val obj = parseJsonObject(rawJson)
+      if (!asJsonBool(obj["ok"])) {
+        throw IllegalStateException(asJsonString(obj["error"]).ifBlank { fallbackErr })
+      }
+      HostIdentityConfig(
+        fingerprint = asJsonString(obj["fingerprint"]).trim(),
+        room = asJsonString(obj["room"]).trim(),
+        token = asJsonString(obj["token"]).trim(),
+      )
     }
 
     internal fun ensureFileOpSucceeded(obj: Map<String, Any?>) {

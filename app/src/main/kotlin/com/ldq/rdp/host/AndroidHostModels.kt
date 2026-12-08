@@ -43,8 +43,8 @@ data class AndroidHostSettings(
   val keepStandby: Boolean = true,
   val standbyWhenUnlocked: Boolean = true,
   val standbyExplicitlyEnabled: Boolean = false,
-  val resolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
-  val maxLongEdge: Int = 0,
+  val resolutionMode: String = AndroidResolutionPolicy.MODE_NATIVE,
+  val maxLongEdge: Int = 3840,
   val maxFps: Int = 60,
 )
 
@@ -76,6 +76,7 @@ data class AndroidHostUiState(
   val room: String = "",
   val hostName: String = "",
   val fingerprint: String = "",
+  val hostToken: String = "",
   val localPort: Int = 0,
   val localPort6: Int = 0,
   val lanPairPort: Int = 0,
@@ -198,9 +199,15 @@ object AndroidHostPreferences {
       0
     }
     val mode = if (hasExplicitMode) {
-      AndroidResolutionPolicy.normalizeMode(prefs.getString(KEY_RESOLUTION_MODE, null))
+      AndroidResolutionPolicy.normalizeHostCeilingMode(prefs.getString(KEY_RESOLUTION_MODE, null))
+    } else if (legacyEdge in 720..2560) {
+      when {
+        legacyEdge <= 1280 -> AndroidResolutionPolicy.MODE_1280
+        legacyEdge <= 1920 -> AndroidResolutionPolicy.MODE_1920
+        else -> AndroidResolutionPolicy.MODE_2560
+      }
     } else {
-      AndroidResolutionPolicy.MODE_AUTO
+      AndroidResolutionPolicy.MODE_NATIVE
     }
     return AndroidHostSettings(
       deviceName = devName,
@@ -212,7 +219,7 @@ object AndroidHostPreferences {
       standbyExplicitlyEnabled = prefs.getBoolean(KEY_STANDBY_EXPLICIT, false),
       resolutionMode = mode,
       maxLongEdge = AndroidResolutionPolicy.longEdgeCapForMode(mode).takeIf { it in 720..3840 }
-        ?: if (mode == AndroidResolutionPolicy.MODE_AUTO) 0 else legacyEdge,
+        ?: if (mode == AndroidResolutionPolicy.MODE_NATIVE) 3840 else legacyEdge,
       maxFps = prefs.getInt(KEY_MAX_FPS, 60).coerceIn(15, 60),
     )
   }
@@ -224,7 +231,7 @@ object AndroidHostPreferences {
       rawInput = settings.deviceName,
       resolvedDefault = defaultAndroidHostDeviceName(appCtx),
     )
-    val normMode = AndroidResolutionPolicy.normalizeMode(settings.resolutionMode)
+    val normMode = AndroidResolutionPolicy.normalizeHostCeilingMode(settings.resolutionMode)
     val capEdge = when (normMode) {
       AndroidResolutionPolicy.MODE_1280 -> 1280
       AndroidResolutionPolicy.MODE_1920 -> 1920

@@ -100,7 +100,7 @@ func TestServerReplayCacheImmuneToUnauthPairQueryFlood(t *testing.T) {
 	srv.handleControl(reg, rawReg, "v4", legitHostAddr)
 
 	srv.mu.Lock()
-	rm := srv.rooms["legit-room"]
+	rm := srv.roomByNameLocked("legit-room")
 	srv.mu.Unlock()
 	if rm == nil || rm.host == nil || rm.host.certFP != hostFP {
 		t.Fatalf("expected legitimate host to register cleanly after flood, got %+v", rm)
@@ -312,7 +312,7 @@ func TestServerHostStatusRedactsWithoutExpectedFPAndProtectsActiveRelayClient(t 
 	time.Sleep(50 * time.Millisecond)
 
 	srv.mu.Lock()
-	curClientFP := srv.rooms["status-room"].client.certFP
+	curClientFP := srv.roomByNameLocked("status-room").client.certFP
 	srv.mu.Unlock()
 	if curClientFP != cliAFP {
 		t.Fatalf("expected active relay client %s to remain protected from blind MsgJoin, got %s", cliAFP, curClientFP)
@@ -326,7 +326,7 @@ func TestServerHostStatusRedactsWithoutExpectedFPAndProtectsActiveRelayClient(t 
 	time.Sleep(50 * time.Millisecond)
 
 	srv.mu.Lock()
-	curClientFP = srv.rooms["status-room"].client.certFP
+	curClientFP = srv.roomByNameLocked("status-room").client.certFP
 	srv.mu.Unlock()
 	if curClientFP != cliBFP {
 		t.Fatalf("expected authenticated MsgJoin with matching host FP to succeed, got %s", curClientFP)
@@ -354,7 +354,7 @@ func TestServerRelayDropsNonQUICAndEnforcesRoomLimit(t *testing.T) {
 	}
 	srv.mu.Lock()
 	roomCount := len(srv.rooms)
-	rm := srv.rooms["r1"]
+	rm := srv.roomByNameLocked("r1")
 	srv.mu.Unlock()
 	if roomCount != 2 {
 		t.Fatalf("expected MaxRooms=2 cap enforced, got %d rooms", roomCount)
@@ -422,7 +422,7 @@ func TestP2POnlyServerSignalingWorksAndRelayRejected(t *testing.T) {
 	regDeadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(regDeadline) {
 		srv.mu.Lock()
-		rm := srv.rooms["p2p-only-room"]
+		rm := srv.roomByNameLocked("p2p-only-room")
 		registered := rm != nil && rm.host != nil
 		srv.mu.Unlock()
 		if registered {
@@ -527,7 +527,7 @@ func TestP2POnlyServerSignalingWorksAndRelayRejected(t *testing.T) {
 	quicDummy[0] = 0x40
 	srv.relayPacket(quicDummy, "v4", fakeCliAddr)
 	srv.mu.Lock()
-	rm := srv.rooms["p2p-only-room"]
+	rm := srv.roomByNameLocked("p2p-only-room")
 	relayActive := rm != nil && rm.relayActive
 	srv.mu.Unlock()
 	if relayActive {
@@ -666,5 +666,176 @@ func TestServerConfigurableReplayAndRoomLimits(t *testing.T) {
 	srv.mu.Unlock()
 	if roomCount != 3 {
 		t.Fatalf("expected configurable MaxRooms=3 enforced, got %d rooms", roomCount)
+	}
+}
+
+func TestServerSameRoomDifferentFingerprintsIsolatedAndBlindFallback(t *testing.T) {
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "srv-collision-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	hostASock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer hostASock.Close()
+	hostBSock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer hostBSock.Close()
+	hostCSock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer hostCSock.Close()
+	cli1Sock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer cli1Sock.Close()
+	cli2Sock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer cli2Sock.Close()
+	cliBlindSock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer cliBlindSock.Close()
+
+	fpA := strings.Repeat("AA", 32)
+	fpB := strings.Repeat("BB", 32)
+	fpC := strings.Repeat("CC", 32)
+	cli1FP := strings.Repeat("11", 32)
+	cli2FP := strings.Repeat("22", 32)
+	blindFP := strings.Repeat("33", 32)
+
+	sendCtrl := func(sock *net.UDPConn, pkt ControlPacket) {
+		SignControlPacket(&pkt, "ldq-server", "srv-collision-tok")
+		raw, _ := encodeControlPacket(pkt)
+		if _, wErr := sock.WriteToUDP(raw, srv.Addr()); wErr != nil {
+			t.Fatalf("WriteToUDP: %v", wErr)
+		}
+	}
+	readReply := func(sock *net.UDPConn) ControlPacket {
+		buf := make([]byte, 4096)
+		_ = sock.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, rErr := sock.ReadFromUDP(buf)
+		if rErr != nil {
+			t.Fatalf("ReadFromUDP: %v", rErr)
+		}
+		rep, dErr := decodeControlPacket(buf[:n])
+		if dErr != nil {
+			t.Fatalf("decodeControlPacket: %v", dErr)
+		}
+		return rep
+	}
+
+	// 1. Two hosts register the SAME room "shared-room" with distinct certificate fingerprints.
+	sendCtrl(hostASock, ControlPacket{
+		Type:       MsgRegister,
+		Room:       "shared-room",
+		Role:       "host",
+		CertFP:     fpA,
+		HostName:   "Host-A",
+		LocalAddrs: []string{"192.168.10.11:5000"},
+	})
+	if ack := readReply(hostASock); ack.Type != MsgRegistered {
+		t.Fatalf("expected Host-A MsgRegistered, got %s", ack.Type)
+	}
+	sendCtrl(hostBSock, ControlPacket{
+		Type:       MsgRegister,
+		Room:       "shared-room",
+		Role:       "host",
+		CertFP:     fpB,
+		HostName:   "Host-B",
+		LocalAddrs: []string{"192.168.10.22:5000"},
+	})
+	if ack := readReply(hostBSock); ack.Type != MsgRegistered {
+		t.Fatalf("expected Host-B MsgRegistered, got %s", ack.Type)
+	}
+
+	srv.mu.Lock()
+	rmA := srv.rooms[roomIndexKey{room: "shared-room", hostFP: fpA}]
+	rmB := srv.rooms[roomIndexKey{room: "shared-room", hostFP: fpB}]
+	srv.mu.Unlock()
+	if rmA == nil || rmB == nil || rmA == rmB {
+		t.Fatalf("expected distinct serverRoom entries for colliding room names: rmA=%v rmB=%v", rmA, rmB)
+	}
+
+	// 2. Pinned probes resolve independently without cross-contamination.
+	sendCtrl(cli1Sock, ControlPacket{Type: MsgHostStatusQuery, Room: "shared-room", Role: "client", CertFP: cli1FP, PeerFP: fpA, Seq: 1})
+	repA := readReply(cli1Sock)
+	if !repA.Online || repA.HostName != "Host-A" || repA.PeerFP != fpA {
+		t.Fatalf("unexpected Host-A status reply: %+v", repA)
+	}
+	sendCtrl(cli2Sock, ControlPacket{Type: MsgHostStatusQuery, Room: "shared-room", Role: "client", CertFP: cli2FP, PeerFP: fpB, Seq: 2})
+	repB := readReply(cli2Sock)
+	if !repB.Online || repB.HostName != "Host-B" || repB.PeerFP != fpB {
+		t.Fatalf("unexpected Host-B status reply: %+v", repB)
+	}
+
+	// 3. Blind probe & blind join without PeerFP during ambiguity must fail safely.
+	sendCtrl(cliBlindSock, ControlPacket{Type: MsgHostStatusQuery, Room: "shared-room", Role: "client", CertFP: blindFP, Seq: 3})
+	repAmb := readReply(cliBlindSock)
+	if repAmb.Online || repAmb.HostName != "" {
+		t.Fatalf("expected ambiguous blind query to return Online=false, got %+v", repAmb)
+	}
+	sendCtrl(cliBlindSock, ControlPacket{Type: MsgJoin, Room: "shared-room", Role: "client", Mode: ModeRelay, CertFP: blindFP})
+	time.Sleep(40 * time.Millisecond)
+	srv.mu.Lock()
+	ambBlindA := rmA.clients != nil && rmA.clients[blindFP] != nil
+	ambBlindB := rmB.clients != nil && rmB.clients[blindFP] != nil
+	srv.mu.Unlock()
+	if ambBlindA || ambBlindB {
+		t.Fatalf("expected ambiguous blind MsgJoin not to attach to either colliding host")
+	}
+
+	// 4. Pinned MsgJoin & bidirectional relay QUIC traffic route cleanly without bleed.
+	sendCtrl(cli1Sock, ControlPacket{Type: MsgJoin, Room: "shared-room", Role: "client", Mode: ModeRelay, CertFP: cli1FP, PeerFP: fpA})
+	_ = readReply(cli1Sock) // MsgRegistered
+	_ = readReply(cli1Sock) // MsgPeerInfo
+	_ = readReply(hostASock) // MsgPeerInfo for Host-A
+
+	sendCtrl(cli2Sock, ControlPacket{Type: MsgJoin, Room: "shared-room", Role: "client", Mode: ModeRelay, CertFP: cli2FP, PeerFP: fpB})
+	_ = readReply(cli2Sock)
+	_ = readReply(cli2Sock)
+	_ = readReply(hostBSock)
+
+	pktA := make([]byte, 120)
+	pktA[0] = 0x43
+	copy(pktA[1:], []byte("TO-HOST-A"))
+	pktB := make([]byte, 120)
+	pktB[0] = 0x43
+	copy(pktB[1:], []byte("TO-HOST-B"))
+	_, _ = cli1Sock.WriteToUDP(pktA, srv.Addr())
+	_, _ = cli2Sock.WriteToUDP(pktB, srv.Addr())
+
+	buf := make([]byte, 2048)
+	_ = hostASock.SetReadDeadline(time.Now().Add(time.Second))
+	nA, _, errA := hostASock.ReadFromUDP(buf)
+	if errA != nil || !strings.Contains(string(buf[:nA]), "TO-HOST-A") {
+		t.Fatalf("expected Host-A to receive TO-HOST-A, err=%v data=%q", errA, string(buf[:max(0, nA)]))
+	}
+	_ = hostBSock.SetReadDeadline(time.Now().Add(time.Second))
+	nB, _, errB := hostBSock.ReadFromUDP(buf)
+	if errB != nil || !strings.Contains(string(buf[:nB]), "TO-HOST-B") {
+		t.Fatalf("expected Host-B to receive TO-HOST-B, err=%v data=%q", errB, string(buf[:max(0, nB)]))
+	}
+
+	replyA := make([]byte, 120)
+	replyA[0] = 0x43
+	copy(replyA[1:], []byte("FROM-HOST-A"))
+	_, _ = hostASock.WriteToUDP(replyA, srv.Addr())
+	_ = cli1Sock.SetReadDeadline(time.Now().Add(time.Second))
+	nrA, _, errRA := cli1Sock.ReadFromUDP(buf)
+	if errRA != nil || !strings.Contains(string(buf[:nrA]), "FROM-HOST-A") {
+		t.Fatalf("expected Client-1 to receive FROM-HOST-A, err=%v data=%q", errRA, string(buf[:max(0, nrA)]))
+	}
+
+	// 5. Blind join without PeerFP on a single-host room remains backward compatible.
+	sendCtrl(hostCSock, ControlPacket{Type: MsgRegister, Room: "legacy-single", Role: "host", CertFP: fpC, HostName: "Host-C"})
+	_ = readReply(hostCSock)
+	sendCtrl(cliBlindSock, ControlPacket{Type: MsgHostStatusQuery, Room: "legacy-single", Role: "client", CertFP: blindFP, Seq: 4})
+	repSingle := readReply(cliBlindSock)
+	if !repSingle.Online {
+		t.Fatalf("expected blind query on single-host room to remain compatible (Online=true)")
+	}
+	sendCtrl(cliBlindSock, ControlPacket{Type: MsgJoin, Room: "legacy-single", Role: "client", Mode: ModeRelay, CertFP: blindFP})
+	if regAck := readReply(cliBlindSock); regAck.Type != MsgRegistered || regAck.PeerFP != fpC {
+		t.Fatalf("expected blind join on single-host room to match Host-C, got %+v", regAck)
 	}
 }
