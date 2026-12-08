@@ -329,4 +329,274 @@ class FloatingWindowGeometryTest {
     assertEquals(2800 - expandedW - 24, restored.x)
     assertTrue(restored.y in 48..(1752 - expandedH - 48))
   }
+
+  @Test
+  fun fourCornerResizePreservesAspectAndAnchoredOppositeCorner() {
+    val chromePx = 48
+    val start = FloatingWindowGeometry.WindowBounds(
+      x = 1200,
+      y = 320,
+      width = 500,
+      height = 1111 + chromePx,
+    )
+    // Top-left drag outward (-80, -80) keeps bottom-right fixed and grows cleanly.
+    val tlGrown = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.TOP_LEFT,
+      startBounds = start,
+      deltaXPx = -80f,
+      deltaYPx = -80f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = chromePx,
+      marginPx = 24,
+    )
+    assertTrue(tlGrown.width > start.width)
+    assertTrue(tlGrown.height > start.height)
+    assertEquals(start.x + start.width, tlGrown.x + tlGrown.width)
+    assertEquals(start.y + start.height, tlGrown.y + tlGrown.height)
+
+    // Bottom-right drag inward (-100, -100) keeps top-left fixed and shrinks cleanly.
+    val brShrunk = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.BOTTOM_RIGHT,
+      startBounds = start,
+      deltaXPx = -100f,
+      deltaYPx = -100f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = chromePx,
+      marginPx = 24,
+    )
+    assertTrue(brShrunk.width < start.width)
+    assertEquals(start.x, brShrunk.x)
+    assertEquals(start.y, brShrunk.y)
+
+    // Top-right & bottom-left keep bottom-left / top-right anchored respectively.
+    val tr = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.TOP_RIGHT,
+      startBounds = start,
+      deltaXPx = 60f,
+      deltaYPx = -60f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = chromePx,
+      marginPx = 24,
+    )
+    assertEquals(start.x, tr.x)
+    assertEquals(start.y + start.height, tr.y + tr.height)
+
+    val bl = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.BOTTOM_LEFT,
+      startBounds = start,
+      deltaXPx = -60f,
+      deltaYPx = 60f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = chromePx,
+      marginPx = 24,
+    )
+    assertEquals(start.x + start.width, bl.x + bl.width)
+    assertEquals(start.y, bl.y)
+  }
+
+  @Test
+  fun edgeDockShrinksProportionallyAndTucksPeekEdgeIntoScreenBorder() {
+    val chromePx = 32
+    val expandedW = 540
+    val expandedH = 1200 + chromePx
+    val density = 2.0f
+    val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density) // 56px
+
+    // Dragging past right screen border (>= 26% overlap) triggers RIGHT dock with peek tuck.
+    val snapRight = FloatingWindowGeometry.decideAndroidPopupReleaseTarget(
+      currentX = 2800 - expandedW + 160,
+      currentY = 300,
+      velocityX = 0f,
+      wasDocked = FloatingWindowGeometry.DockEdge.NONE,
+      winWidth = expandedW,
+      winHeight = expandedH,
+      screenWidth = 2800,
+      screenHeight = 1752,
+      peekWidthPx = peekW,
+      marginPx = 24,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = density,
+    )
+    assertEquals(FloatingWindowGeometry.DockEdge.RIGHT, snapRight.dockEdge)
+
+    val miniRight = FloatingWindowGeometry.computeDockedMiniatureBounds(
+      edge = FloatingWindowGeometry.DockEdge.RIGHT,
+      anchorCenterY = 820,
+      expandedWidth = expandedW,
+      expandedHeight = expandedH,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = density,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = 0,
+      peekWidthPx = peekW,
+    )
+    assertEquals(2800 - peekW, miniRight.x)
+    assertTrue("Miniature dock must stay shrunk yet substantially larger than a button: w=${miniRight.width}", miniRight.width in 168 until expandedW)
+    assertTrue(miniRight.height <= (1752 * 0.30f).toInt())
+    val miniAspect = miniRight.width.toFloat() / miniRight.height.toFloat()
+    val expectedAspect = 1080f / 2400f
+    assertTrue(kotlin.math.abs(miniAspect - expectedAspect) < 0.03f)
+
+    // Control panel beside right-docked window opens to the LEFT; beside left-docked opens on the RIGHT.
+    val panelForRightMini = FloatingWindowGeometry.computeControlPanelBounds(
+      anchorWinBounds = miniRight,
+      panelWidth = 424,
+      panelHeight = 640,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      gapPx = 20,
+      marginPx = 24,
+    )
+    assertEquals(miniRight.x - 20 - 424, panelForRightMini.x)
+
+    val miniLeft = FloatingWindowGeometry.computeDockedMiniatureBounds(
+      edge = FloatingWindowGeometry.DockEdge.LEFT,
+      anchorCenterY = 820,
+      expandedWidth = expandedW,
+      expandedHeight = expandedH,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = density,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = 0,
+      peekWidthPx = peekW,
+    )
+    assertEquals(-(miniLeft.width - peekW), miniLeft.x)
+    val panelForLeftMini = FloatingWindowGeometry.computeControlPanelBounds(
+      anchorWinBounds = miniLeft,
+      panelWidth = 424,
+      panelHeight = 640,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      gapPx = 20,
+      marginPx = 24,
+    )
+    assertEquals(miniLeft.x + miniLeft.width + 20, panelForLeftMini.x)
+
+    // Pulling inward from dock restores to NONE.
+    val undockRight = FloatingWindowGeometry.decideAndroidPopupReleaseTarget(
+      currentX = miniRight.x - 120,
+      currentY = miniRight.y,
+      velocityX = 0f,
+      wasDocked = FloatingWindowGeometry.DockEdge.RIGHT,
+      winWidth = miniRight.width,
+      winHeight = miniRight.height,
+      screenWidth = 2800,
+      screenHeight = 1752,
+      peekWidthPx = peekW,
+      marginPx = 24,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = density,
+    )
+    assertEquals(FloatingWindowGeometry.DockEdge.NONE, undockRight.dockEdge)
+  }
+
+  @Test
+  fun cornerResizeIsContinuousWithoutSuddenJumpAcrossDiagonalCrossing() {
+    val startBounds = FloatingWindowGeometry.WindowBounds(
+      x = 400,
+      y = 200,
+      width = 540,
+      height = 1232,
+    )
+    // Sweep dx across the point where |deltaXPx| == |deltaYPx * aspect| while holding conflicting dy = -120f.
+    var prev = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.BOTTOM_RIGHT,
+      startBounds = startBounds,
+      deltaXPx = 20f,
+      deltaYPx = -120f,
+      screenWidthPx = 1440,
+      screenHeightPx = 3000,
+      topInsetPx = 64,
+      bottomInsetPx = 64,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = 32,
+      marginPx = 24,
+    )
+    for (dx in 21..100) {
+      val next = FloatingWindowGeometry.computeCornerResizedBounds(
+        corner = FloatingWindowGeometry.ResizeCorner.BOTTOM_RIGHT,
+        startBounds = startBounds,
+        deltaXPx = dx.toFloat(),
+        deltaYPx = -120f,
+        screenWidthPx = 1440,
+        screenHeightPx = 3000,
+        topInsetPx = 64,
+        bottomInsetPx = 64,
+        density = 2.0f,
+        remoteWidth = 1080,
+        remoteHeight = 2400,
+        chromeHeightPx = 32,
+        marginPx = 24,
+      )
+      val dw = kotlin.math.abs(next.width - prev.width)
+      val dh = kotlin.math.abs(next.height - prev.height)
+      assertTrue("Sudden width jump at dx=$dx: prev=${prev.width}, next=${next.width}", dw <= 4)
+      assertTrue("Sudden height jump at dx=$dx: prev=${prev.height}, next=${next.height}", dh <= 8)
+      prev = next
+    }
+
+    // Starting from a smaller bounds (< default 200dp) must not jump upward on initial 1px drag.
+    val compactStart = FloatingWindowGeometry.WindowBounds(
+      x = 200,
+      y = 300,
+      width = 270,
+      height = 632,
+    )
+    val nudged = FloatingWindowGeometry.computeCornerResizedBounds(
+      corner = FloatingWindowGeometry.ResizeCorner.BOTTOM_RIGHT,
+      startBounds = compactStart,
+      deltaXPx = 2f,
+      deltaYPx = 0f,
+      screenWidthPx = 1440,
+      screenHeightPx = 3000,
+      topInsetPx = 64,
+      bottomInsetPx = 64,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = 32,
+      marginPx = 24,
+    )
+    assertTrue("Compact resize jumped: ${compactStart.width} -> ${nudged.width}", kotlin.math.abs(nudged.width - compactStart.width) <= 4)
+  }
 }

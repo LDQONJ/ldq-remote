@@ -7,19 +7,26 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.normalizeHostOs
+import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.session.FloatingSessionOverlay
 import com.ldq.rdp.ui.session.FloatingSessionService
 import com.ldq.rdp.ui.session.FullscreenTransitionBridgeOverlay
 import com.ldq.rdp.ui.session.InteractiveAndroidFloatingWindow
 import com.ldq.rdp.ui.session.RemoteSessionActivity
+import com.ldq.rdp.ui.session.hasLiveStreamResolutionMismatch
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +60,13 @@ object FloatingWindowGeometry {
     val width: Int,
     val height: Int,
   )
+
+  enum class ResizeCorner {
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT,
+  }
 
   data class PopupWindowSize(
     val windowWidth: Int,
@@ -131,6 +145,8 @@ object FloatingWindowGeometry {
     remoteWidth: Int,
     remoteHeight: Int,
     chromeHeightPx: Int,
+    minWindowWidthPx: Int? = null,
+    minVideoHeightPx: Int? = null,
   ): PopupWindowSize {
     val safeScreenW = screenWidthPx.coerceAtLeast(320)
     val safeScreenH = screenHeightPx.coerceAtLeast(320)
@@ -138,16 +154,21 @@ object FloatingWindowGeometry {
     val safeChrome = chromeHeightPx.coerceAtLeast(0)
     val aspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
 
-    val minW = (200f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.86f).roundToInt())
+    val defaultMinW = (200f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.86f).roundToInt())
+    val minW = (minWindowWidthPx ?: defaultMinW).coerceIn(88, (safeScreenW * 0.86f).roundToInt().coerceAtLeast(88))
     val maxW = (safeScreenW * 0.86f).roundToInt().coerceAtLeast(minW)
     val usableH = (safeScreenH - (32f * safeDensity).roundToInt())
       .coerceAtLeast((260f * safeDensity).roundToInt())
       .coerceAtMost(safeScreenH)
-    val minVideoH = (160f * safeDensity).roundToInt().coerceAtMost((usableH - safeChrome).coerceAtLeast(80))
+    val defaultMinVideoH = (160f * safeDensity).roundToInt().coerceAtMost((usableH - safeChrome).coerceAtLeast(80))
+    val minVideoH = (minVideoHeightPx ?: defaultMinVideoH).coerceIn(60, (usableH - safeChrome).coerceAtLeast(60))
     val maxVideoH = (usableH - safeChrome).coerceAtLeast(minVideoH)
 
     val deltaFromH = deltaYPx * aspect
-    val effectiveDeltaW = if (kotlin.math.abs(deltaXPx) >= kotlin.math.abs(deltaFromH)) deltaXPx else deltaFromH
+    val wAbs = abs(deltaXPx)
+    val hAbs = abs(deltaFromH)
+    val denom = wAbs + hAbs
+    val effectiveDeltaW = if (denom < 0.001f) 0f else (deltaXPx * wAbs + deltaFromH * hAbs) / denom
     var videoW = (startVideoWidthPx + effectiveDeltaW).roundToInt().coerceIn(minW, maxW)
     var videoH = (videoW / aspect).roundToInt()
     if (videoH > maxVideoH) {
@@ -160,9 +181,9 @@ object FloatingWindowGeometry {
     videoH = (videoW / aspect).roundToInt().coerceIn(minVideoH, maxVideoH)
     val winH = (videoH + safeChrome).coerceAtMost(usableH)
     return PopupWindowSize(
-      windowWidth = videoW.coerceAtLeast(120),
-      windowHeight = winH.coerceAtLeast(120),
-      videoWidth = videoW.coerceAtLeast(120),
+      windowWidth = videoW.coerceAtLeast(88),
+      windowHeight = winH.coerceAtLeast(100),
+      videoWidth = videoW.coerceAtLeast(88),
       videoHeight = (winH - safeChrome).coerceAtLeast(1),
     )
   }
@@ -369,6 +390,237 @@ object FloatingWindowGeometry {
         return DockReleaseDecision(targetX, clampedY, DockEdge.NONE)
       }
     }
+  }
+
+  fun computeCornerResizedBounds(
+    corner: ResizeCorner,
+    startBounds: WindowBounds,
+    deltaXPx: Float,
+    deltaYPx: Float,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    density: Float,
+    remoteWidth: Int,
+    remoteHeight: Int,
+    chromeHeightPx: Int,
+    marginPx: Int,
+  ): WindowBounds {
+    val safeScreenW = screenWidthPx.coerceAtLeast(320)
+    val safeScreenH = screenHeightPx.coerceAtLeast(320)
+    val safeDensity = density.coerceAtLeast(1f)
+    val safeChrome = chromeHeightPx.coerceAtLeast(0)
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val aspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+
+    val isLeftCorner = (corner == ResizeCorner.TOP_LEFT || corner == ResizeCorner.BOTTOM_LEFT)
+    val isTopCorner = (corner == ResizeCorner.TOP_LEFT || corner == ResizeCorner.TOP_RIGHT)
+    val signedDx = if (isLeftCorner) -deltaXPx else deltaXPx
+    val signedDy = if (isTopCorner) -deltaYPx else deltaYPx
+
+    val defaultMinW = (200f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.86f).roundToInt())
+    val minAllowedW = min(defaultMinW, startBounds.width.coerceAtLeast(1))
+      .coerceAtLeast((112f * safeDensity).roundToInt().coerceAtMost(defaultMinW))
+    val usableH = (safeScreenH - (32f * safeDensity).roundToInt())
+      .coerceAtLeast((260f * safeDensity).roundToInt())
+      .coerceAtMost(safeScreenH)
+    val defaultMinVideoH = (160f * safeDensity).roundToInt().coerceAtMost((usableH - safeChrome).coerceAtLeast(80))
+    val minAllowedVideoH = min(defaultMinVideoH, (startBounds.height - safeChrome).coerceAtLeast(1))
+      .coerceAtLeast((80f * safeDensity).roundToInt().coerceAtMost(defaultMinVideoH))
+
+    val baseSize = computeResizedPopupSize(
+      startVideoWidthPx = startBounds.width,
+      deltaXPx = signedDx,
+      deltaYPx = signedDy,
+      screenWidthPx = safeScreenW,
+      screenHeightPx = safeScreenH,
+      density = safeDensity,
+      remoteWidth = remoteWidth,
+      remoteHeight = remoteHeight,
+      chromeHeightPx = safeChrome,
+      minWindowWidthPx = minAllowedW,
+      minVideoHeightPx = minAllowedVideoH,
+    )
+
+    val minScreenX = safeMargin
+    val maxScreenRight = (safeScreenW - safeMargin).coerceAtLeast(minScreenX + 120)
+    val minScreenY = topInsetPx.coerceAtLeast(safeMargin)
+    val maxScreenBottom = (screenHeightPx - bottomInsetPx.coerceAtLeast(safeMargin)).coerceAtLeast(minScreenY + 120)
+
+    val fixedLeft = startBounds.x
+    val fixedRight = startBounds.x + startBounds.width
+    val fixedTop = startBounds.y
+    val fixedBottom = startBounds.y + startBounds.height
+
+    val minW = minAllowedW
+    val safeUsableH = (maxScreenBottom - minScreenY).coerceAtLeast((220f * safeDensity).roundToInt().coerceAtMost(safeScreenH))
+    val minVideoH = minAllowedVideoH.coerceAtMost((safeUsableH - safeChrome).coerceAtLeast(60))
+
+    val availW = if (isLeftCorner) {
+      (fixedRight - minScreenX).coerceAtLeast(minW)
+    } else {
+      (maxScreenRight - fixedLeft).coerceAtLeast(minW)
+    }
+    val availH = if (isTopCorner) {
+      (fixedBottom - minScreenY).coerceAtLeast(safeChrome + minVideoH)
+    } else {
+      (maxScreenBottom - fixedTop).coerceAtLeast(safeChrome + minVideoH)
+    }
+
+    var finalVideoW = baseSize.windowWidth.coerceAtMost(availW)
+    var finalVideoH = (finalVideoW / aspect).roundToInt()
+    val maxVideoH = (availH - safeChrome).coerceAtLeast(minVideoH)
+    if (finalVideoH > maxVideoH) {
+      finalVideoH = maxVideoH
+      finalVideoW = (finalVideoH * aspect).roundToInt().coerceIn(minW.coerceAtMost(availW), availW)
+    } else if (finalVideoH < minVideoH) {
+      finalVideoH = minVideoH
+      finalVideoW = (finalVideoH * aspect).roundToInt().coerceIn(minW.coerceAtMost(availW), availW)
+      finalVideoH = (finalVideoW / aspect).roundToInt().coerceIn(minVideoH, maxVideoH)
+    }
+
+    val winW = finalVideoW.coerceAtLeast(88)
+    val winH = (finalVideoH + safeChrome).coerceIn(100, availH.coerceAtMost(safeUsableH))
+    val rawX = if (isLeftCorner) fixedRight - winW else fixedLeft
+    val rawY = if (isTopCorner) fixedBottom - winH else fixedTop
+
+    val maxX = (maxScreenRight - winW).coerceAtLeast(minScreenX)
+    val maxY = (maxScreenBottom - winH).coerceAtLeast(minScreenY)
+    return WindowBounds(
+      x = rawX.coerceIn(minScreenX, maxX),
+      y = rawY.coerceIn(minScreenY, maxY),
+      width = winW,
+      height = winH,
+    )
+  }
+
+  fun computeDockedMiniatureBounds(
+    edge: DockEdge,
+    anchorCenterY: Int,
+    expandedWidth: Int,
+    expandedHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    density: Float,
+    remoteWidth: Int,
+    remoteHeight: Int,
+    chromeHeightPx: Int,
+    scaleFactor: Float = 0.32f,
+    peekWidthPx: Int = defaultPeekWidthPx(density),
+  ): WindowBounds {
+    val safeScreenW = screenWidthPx.coerceAtLeast(320)
+    val safeScreenH = screenHeightPx.coerceAtLeast(320)
+    val safeDensity = density.coerceAtLeast(1f)
+    val safeChrome = chromeHeightPx.coerceAtLeast(0)
+    val edgePadY = (12f * safeDensity).roundToInt()
+    val aspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+
+    val minVideoW = (84f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.36f).roundToInt())
+    val maxVideoW = (148f * safeDensity).roundToInt().coerceAtLeast(minVideoW)
+    val baseW = expandedWidth.coerceAtLeast(minVideoW)
+    var videoW = (baseW * scaleFactor.coerceIn(0.28f, 0.70f)).roundToInt().coerceIn(minVideoW, maxVideoW)
+    var videoH = (videoW / aspect).roundToInt().coerceAtLeast((68f * safeDensity).roundToInt())
+
+    val usableScreenH = (safeScreenH - topInsetPx.coerceAtLeast(edgePadY) - bottomInsetPx.coerceAtLeast(edgePadY))
+      .coerceAtLeast((140f * safeDensity).roundToInt())
+    val maxTotalH = (safeScreenH * 0.29f).roundToInt()
+      .coerceAtLeast((140f * safeDensity).roundToInt())
+      .coerceAtMost(usableScreenH)
+    val maxVideoH = (maxTotalH - safeChrome).coerceAtLeast(60)
+    if (videoH > maxVideoH) {
+      videoH = maxVideoH
+      videoW = (videoH * aspect).roundToInt().coerceIn((72f * safeDensity).roundToInt().coerceAtMost(maxVideoW), maxVideoW)
+    }
+
+    val winW = videoW.coerceAtLeast(88)
+    val winH = (videoH + safeChrome).coerceAtMost(usableScreenH).coerceAtLeast(100)
+    val targetX = dockedX(edge, winW, safeScreenW, peekWidthPx)
+    val minY = topInsetPx.coerceAtLeast(edgePadY)
+    val maxY = (safeScreenH - winH - bottomInsetPx.coerceAtLeast(edgePadY)).coerceAtLeast(minY)
+    val targetY = (anchorCenterY - winH / 2).coerceIn(minY, maxY)
+    return WindowBounds(x = targetX, y = targetY, width = winW, height = winH)
+  }
+
+  fun detectPreviewDockEdge(
+    currentX: Int,
+    winWidth: Int,
+    screenWidth: Int,
+    density: Float,
+  ): DockEdge {
+    val threshold = (winWidth * 0.24f).roundToInt().coerceAtLeast((16f * density.coerceAtLeast(1f)).roundToInt())
+    if (currentX <= -threshold) return DockEdge.LEFT
+    if (currentX + winWidth >= screenWidth + threshold) return DockEdge.RIGHT
+    return DockEdge.NONE
+  }
+
+  fun decideAndroidPopupReleaseTarget(
+    currentX: Int,
+    currentY: Int,
+    velocityX: Float,
+    wasDocked: DockEdge,
+    winWidth: Int,
+    winHeight: Int,
+    screenWidth: Int,
+    screenHeight: Int,
+    peekWidthPx: Int,
+    marginPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    density: Float,
+  ): DockReleaseDecision = decideReleaseTarget(
+    currentX = currentX,
+    currentY = currentY,
+    velocityX = velocityX,
+    wasDocked = wasDocked,
+    winWidth = winWidth,
+    winHeight = winHeight,
+    screenWidth = screenWidth,
+    screenHeight = screenHeight,
+    peekWidthPx = peekWidthPx,
+    marginPx = marginPx,
+    topInsetPx = topInsetPx,
+    bottomInsetPx = bottomInsetPx,
+    density = density,
+  )
+
+  fun computeControlPanelBounds(
+    anchorWinBounds: WindowBounds,
+    panelWidth: Int,
+    panelHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    gapPx: Int,
+    marginPx: Int,
+  ): WindowBounds {
+    val safeW = panelWidth.coerceAtMost((screenWidthPx - marginPx * 2).coerceAtLeast(120)).coerceAtLeast(120)
+    val safeH = panelHeight.coerceAtMost((screenHeightPx - topInsetPx - bottomInsetPx).coerceAtLeast(120)).coerceAtLeast(80)
+    val minX = marginPx.coerceAtLeast(0)
+    val maxX = (screenWidthPx - safeW - minX).coerceAtLeast(minX)
+    val minY = topInsetPx.coerceAtLeast(minX)
+    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(minX)).coerceAtLeast(minY)
+
+    val leftCandidateX = anchorWinBounds.x - gapPx - safeW
+    val rightCandidateX = anchorWinBounds.x + anchorWinBounds.width + gapPx
+    val fitsLeft = leftCandidateX >= minX
+    val fitsRight = rightCandidateX + safeW <= screenWidthPx - minX
+    val winCenterX = anchorWinBounds.x + anchorWinBounds.width / 2
+
+    val chosenX = when {
+      winCenterX > screenWidthPx / 2 && fitsLeft -> leftCandidateX
+      winCenterX <= screenWidthPx / 2 && fitsRight -> rightCandidateX
+      fitsLeft -> leftCandidateX
+      fitsRight -> rightCandidateX
+      anchorWinBounds.x - minX >= (screenWidthPx - minX) - (anchorWinBounds.x + anchorWinBounds.width) -> minX
+      else -> maxX
+    }.coerceIn(minX, maxX)
+
+    val chosenY = anchorWinBounds.y.coerceIn(minY, maxY)
+    return WindowBounds(x = chosenX, y = chosenY, width = safeW, height = safeH)
   }
 }
 
@@ -961,7 +1213,38 @@ object RemoteSessionCoordinator {
     return true
   }
 
-  fun launchFullscreenFromFloating(context: Context) {
+  enum class PendingFullscreenModal {
+    NONE,
+    FILE_TRANSFER,
+    PORT_FORWARD_ADD,
+    ACCESSIBILITY_GUIDE,
+    TOUCHPAD_GUIDE,
+  }
+
+  private val _pendingFullscreenModal = MutableStateFlow(PendingFullscreenModal.NONE)
+  val pendingFullscreenModal: StateFlow<PendingFullscreenModal> = _pendingFullscreenModal.asStateFlow()
+  @Volatile
+  private var _pendingPortForwardRule: PortForwardRule? = null
+
+  fun consumePendingFullscreenModal(): PendingFullscreenModal {
+    val cur = _pendingFullscreenModal.value
+    _pendingFullscreenModal.value = PendingFullscreenModal.NONE
+    return cur
+  }
+
+  fun consumePendingPortForwardRule(): PortForwardRule? {
+    val cur = _pendingPortForwardRule
+    _pendingPortForwardRule = null
+    return cur
+  }
+
+  fun launchFullscreenFromFloating(
+    context: Context,
+    pendingModal: PendingFullscreenModal = PendingFullscreenModal.NONE,
+    portForwardRule: PortForwardRule? = null,
+  ) {
+    _pendingPortForwardRule = portForwardRule
+    _pendingFullscreenModal.value = pendingModal
     val appCtx = context.applicationContext
     val existingOverlay = overlay ?: pendingHandoffOverlay
     val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
@@ -1121,6 +1404,153 @@ object RemoteSessionCoordinator {
     val muted = am?.isStreamMute(AudioManager.STREAM_MUSIC) == true
     _isMuted.value = muted
     mutedBySession = false
+  }
+
+  fun sendAndroidNavAction(action: Int) {
+    if (_isViewOnly.value) return
+    currentSession?.engine?.sendSpecialAction(action)
+  }
+
+  fun syncClipboardToRemote(context: Context) {
+    val eng = currentSession?.engine ?: return
+    eng.forceSyncClipboardToRemote()
+    Toast.makeText(context.applicationContext, "已同步本机剪贴板到远端设备", Toast.LENGTH_SHORT).show()
+  }
+
+  fun reconnectActiveSession() {
+    val active = currentSession ?: return
+    active.engine.disconnect(lockRemoteIfEnabled = active.profile.lockOnDisconnect)
+    active.engine.connect(active.profile)
+  }
+
+  fun switchTransportMode(context: Context, targetMode: TransportMode): Boolean {
+    val appCtx = context.applicationContext
+    val active = currentSession ?: return false
+    val curSession = active.engine.sessionState.value
+    val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
+    val relayUnavailable =
+      TunnelClientManager.shouldBlockSwitchToRelay(active.engine.currentTunnelStatus(), isLive) ||
+        (isLive && active.engine.connectionStats.value.relayDisabled)
+    if (targetMode == TransportMode.RELAY_ONLY && relayUnavailable) {
+      Toast.makeText(
+        appCtx,
+        TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
+        Toast.LENGTH_LONG,
+      ).show()
+      return false
+    }
+    val updated = active.profile.copy(
+      transportMode = targetMode,
+      tunnelServer = active.profile.tunnelServer.ifBlank { active.profile.host },
+    )
+    active.profile = updated
+    _activeProfile.value = updated
+    active.scope.launch(Dispatchers.IO) {
+      active.repository.upsertProfile(updated)
+    }
+    active.engine.disconnect(lockRemoteIfEnabled = false)
+    active.engine.connect(updated)
+    return true
+  }
+
+  fun applyProfileSettings(
+    context: Context,
+    updated: ConnectionProfile,
+    reconnectNow: Boolean,
+  ): Boolean {
+    val appCtx = context.applicationContext
+    val active = currentSession ?: return false
+    val prevProfile = active.profile
+    val prevProtocol = prevProfile.sessionProtocol
+    val curSession = active.engine.sessionState.value
+    val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
+    val relayUnavailable =
+      TunnelClientManager.shouldBlockSwitchToRelay(active.engine.currentTunnelStatus(), isLive) ||
+        (isLive && active.engine.connectionStats.value.relayDisabled)
+    if (updated.transportMode == TransportMode.RELAY_ONLY &&
+      prevProfile.transportMode != TransportMode.RELAY_ONLY &&
+      relayUnavailable
+    ) {
+      Toast.makeText(
+        appCtx,
+        TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
+        Toast.LENGTH_LONG,
+      ).show()
+      return false
+    }
+    val mergedUpdated = if (
+      updated.isAndroidHost &&
+      !active.isExtendMode
+    ) {
+      updated.copy(
+        androidKeepUnlocked = _androidKeepUnlocked.value,
+        androidDimScreen = _androidDimScreen.value,
+      )
+    } else {
+      updated
+    }
+    updateProfile(mergedUpdated)
+    active.scope.launch(Dispatchers.IO) {
+      runCatching { active.repository.upsertProfile(mergedUpdated) }
+    }
+    val streamResolutionMismatch = !mergedUpdated.isAndroidHost && hasLiveStreamResolutionMismatch(
+      sessionState = curSession,
+      targetWidth = mergedUpdated.width,
+      targetHeight = mergedUpdated.height,
+    )
+    val androidResChanged = mergedUpdated.isAndroidHost &&
+      (mergedUpdated.androidResolutionMode != prevProfile.androidResolutionMode ||
+        mergedUpdated.width != prevProfile.width ||
+        mergedUpdated.height != prevProfile.height)
+    val streamParamsChanged =
+      androidResChanged ||
+        (!mergedUpdated.isAndroidHost && (mergedUpdated.width != prevProfile.width || mergedUpdated.height != prevProfile.height)) ||
+        streamResolutionMismatch ||
+        mergedUpdated.streamFps != prevProfile.streamFps ||
+        mergedUpdated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
+        mergedUpdated.streamScalePercent != prevProfile.streamScalePercent ||
+        (!mergedUpdated.isAndroidHost && mergedUpdated.useVirtualDisplay != prevProfile.useVirtualDisplay) ||
+        (!mergedUpdated.isAndroidHost && mergedUpdated.privacyScreen != prevProfile.privacyScreen) ||
+        mergedUpdated.redirectAudio != prevProfile.redirectAudio ||
+        (!mergedUpdated.isAndroidHost && mergedUpdated.lockOnDisconnect != prevProfile.lockOnDisconnect) ||
+        mergedUpdated.blockHostInput != prevProfile.blockHostInput
+    val portForwardsChanged = mergedUpdated.portForwards != prevProfile.portForwards
+    if (mergedUpdated.sessionProtocol != prevProtocol || reconnectNow) {
+      active.engine.disconnect(lockRemoteIfEnabled = false)
+      active.engine.connect(mergedUpdated)
+    } else {
+      if (portForwardsChanged) {
+        active.engine.setPortForwards(mergedUpdated.portForwards) { res ->
+          res.onFailure { err ->
+            mainHandler.post {
+              Toast.makeText(
+                appCtx,
+                err.message ?: "端口映射生效失败",
+                Toast.LENGTH_LONG,
+              ).show()
+            }
+          }
+        }
+      }
+      if (mergedUpdated.sessionProtocol == SessionProtocol.DIRECT_STREAM && streamParamsChanged) {
+        active.engine.updateDirectStreamConfig(
+          width = mergedUpdated.width,
+          height = mergedUpdated.height,
+          fps = mergedUpdated.streamFps,
+          bitrateMbps = mergedUpdated.targetBitrateMbps,
+          useVirtualDisplay = mergedUpdated.useVirtualDisplay,
+          privacyScreen = mergedUpdated.privacyScreen,
+          redirectAudio = mergedUpdated.redirectAudio,
+          lockOnDisconnect = mergedUpdated.lockOnDisconnect,
+          streamScalePercent = mergedUpdated.streamScalePercent,
+          blockHostInput = mergedUpdated.blockHostInput,
+          androidResolutionMode = mergedUpdated.androidResolutionMode,
+          hostScreenWidth = mergedUpdated.hostScreenWidth,
+          hostScreenHeight = mergedUpdated.hostScreenHeight,
+        )
+      }
+    }
+    return true
   }
 
   fun disconnectAndClose(context: Context) {

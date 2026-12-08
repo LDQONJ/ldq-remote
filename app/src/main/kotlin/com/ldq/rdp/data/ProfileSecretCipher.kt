@@ -16,22 +16,32 @@ interface SecretKeyProvider {
 class AndroidKeyStoreSecretKeyProvider(
   private val alias: String = DEFAULT_KEY_ALIAS,
 ) : SecretKeyProvider {
-  override fun getOrCreateKey(): SecretKey {
-    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-    val existing = ks.getKey(alias, null) as? SecretKey
-    if (existing != null) return existing
+  @Volatile
+  private var cachedKey: SecretKey? = null
 
-    val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-    val spec = KeyGenParameterSpec.Builder(
-      alias,
-      KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-    )
-      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-      .setKeySize(256)
-      .build()
-    keyGen.init(spec)
-    return keyGen.generateKey()
+  override fun getOrCreateKey(): SecretKey {
+    cachedKey?.let { return it }
+    return synchronized(this) {
+      cachedKey?.let { return@synchronized it }
+      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+      val existing = ks.getKey(alias, null) as? SecretKey
+      if (existing != null) {
+        cachedKey = existing
+        return@synchronized existing
+      }
+
+      val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+      val spec = KeyGenParameterSpec.Builder(
+        alias,
+        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+      )
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setKeySize(256)
+        .build()
+      keyGen.init(spec)
+      keyGen.generateKey().also { cachedKey = it }
+    }
   }
 
   companion object {

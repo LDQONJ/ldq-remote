@@ -9,10 +9,13 @@ import android.os.Looper
 import android.view.InputDevice
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 enum class PeripheralTransport(val label: String) {
   USB("有线 / USB"),
@@ -139,31 +142,43 @@ fun queryConnectedPeripherals(context: Context): ConnectedPeripheralsSnapshot {
   return ExternalPeripheralsDetector.classify(snapshots)
 }
 
+@Volatile
+private var cachedPeripheralsSnapshot: ConnectedPeripheralsSnapshot? = null
+
 @Composable
 fun rememberConnectedPeripherals(): State<ConnectedPeripheralsSnapshot> {
   val context = LocalContext.current
-  val state = remember(context) { mutableStateOf(queryConnectedPeripherals(context)) }
+  val state = remember(context) {
+    mutableStateOf(cachedPeripheralsSnapshot ?: ConnectedPeripheralsSnapshot())
+  }
   val inputManager = remember(context) {
     context.getSystemService(Context.INPUT_SERVICE) as? InputManager
   }
 
+  LaunchedEffect(context) {
+    val fresh = withContext(Dispatchers.IO) {
+      queryConnectedPeripherals(context)
+    }
+    cachedPeripheralsSnapshot = fresh
+    state.value = fresh
+  }
+
   DisposableEffect(context, inputManager) {
-    state.value = queryConnectedPeripherals(context)
     if (inputManager == null) {
       return@DisposableEffect onDispose {}
     }
     val listener = object : InputManager.InputDeviceListener {
-      override fun onInputDeviceAdded(deviceId: Int) {
-        state.value = queryConnectedPeripherals(context)
+      private fun refresh() {
+        val fresh = queryConnectedPeripherals(context)
+        cachedPeripheralsSnapshot = fresh
+        state.value = fresh
       }
 
-      override fun onInputDeviceRemoved(deviceId: Int) {
-        state.value = queryConnectedPeripherals(context)
-      }
+      override fun onInputDeviceAdded(deviceId: Int) = refresh()
 
-      override fun onInputDeviceChanged(deviceId: Int) {
-        state.value = queryConnectedPeripherals(context)
-      }
+      override fun onInputDeviceRemoved(deviceId: Int) = refresh()
+
+      override fun onInputDeviceChanged(deviceId: Int) = refresh()
     }
     inputManager.registerInputDeviceListener(listener, Handler(Looper.getMainLooper()))
     onDispose {

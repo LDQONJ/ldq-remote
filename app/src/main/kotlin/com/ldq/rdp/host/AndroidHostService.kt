@@ -309,10 +309,24 @@ class AndroidHostService : Service() {
       server.sendCaretPos(snap.valid, snap.x, snap.y, snap.height)
     }
     server.start()
+    synchronized(this) {
+      projectionAttachedToTunnel = true
+    }
 
     serviceScope.launch {
+      val stillValidBeforeMeasure = synchronized(this@AndroidHostService) {
+        !stopping && projectionAttachedToTunnel
+      }
+      if (!stillValidBeforeMeasure) {
+        return@launch
+      }
       val (initDispW, initDispH) = engine.currentDisplayDimensions()
-      projectionAttachedToTunnel = true
+      val stillValidBeforeAttach = synchronized(this@AndroidHostService) {
+        !stopping && projectionAttachedToTunnel
+      }
+      if (!stillValidBeforeAttach) {
+        return@launch
+      }
       val attached = AndroidHostTunnelController.attachMediaProjection(
         context = applicationContext,
         streamTargetAddr = server.listenAddr,
@@ -321,8 +335,21 @@ class AndroidHostService : Service() {
         dispW = initDispW,
         dispH = initDispH,
       )
+      val mustAbortAttach = synchronized(this@AndroidHostService) {
+        val abort = attached && (stopping || !projectionAttachedToTunnel)
+        if (abort) {
+          projectionAttachedToTunnel = false
+        }
+        abort
+      }
+      if (mustAbortAttach) {
+        detachProjectionFromTunnel(expectedTargetAddr = server.listenAddr)
+        return@launch
+      }
       if (!attached && !stopping) {
-        projectionAttachedToTunnel = false
+        synchronized(this@AndroidHostService) {
+          projectionAttachedToTunnel = false
+        }
         shutdownSelf()
       }
     }
@@ -366,18 +393,30 @@ class AndroidHostService : Service() {
     }
   }
 
+  private fun detachProjectionFromTunnel(expectedTargetAddr: String? = null) {
+    val keepStandby = AndroidHostCoordinator.shouldRemainOnlineInStandby(applicationContext)
+    AndroidHostTunnelController.setNotificationOwner(
+      if (keepStandby) AndroidHostTunnelController.NotificationOwner.STANDBY else null,
+    )
+    AndroidHostTunnelController.detachMediaProjection(
+      context = applicationContext,
+      keepStandbyOnline = keepStandby,
+      expectedTargetAddr = expectedTargetAddr,
+    )
+  }
+
   private fun cleanupRuntime() {
     restorePreviousImeOnDisconnect()
     AndroidHostImeService.setCaretListener(null)
     unregisterScreenOnObserver()
 
-    if (projectionAttachedToTunnel) {
+    val shouldDetach = synchronized(this) {
+      val wasAttached = projectionAttachedToTunnel
       projectionAttachedToTunnel = false
-      val keepStandby = AndroidHostCoordinator.shouldRemainOnlineInStandby(applicationContext)
-      AndroidHostTunnelController.setNotificationOwner(
-        if (keepStandby) AndroidHostTunnelController.NotificationOwner.STANDBY else null,
-      )
-      AndroidHostTunnelController.detachMediaProjection(applicationContext, keepStandbyOnline = keepStandby)
+      wasAttached
+    }
+    if (shouldDetach) {
+      detachProjectionFromTunnel()
     }
 
     runCatching { clipboardBridge?.stop() }

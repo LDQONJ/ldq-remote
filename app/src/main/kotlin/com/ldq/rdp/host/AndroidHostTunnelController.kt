@@ -18,7 +18,7 @@ import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayServerEntry
-import com.ldq.rdp.tunnel.HostStartConfig
+import com.ldq.rdp.tunnel.HostStartResult
 import com.ldq.rdp.tunnel.HostStreamConsentEvent
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.MainActivity
@@ -52,12 +52,16 @@ internal object AndroidHostTunnelController {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val tunnelManager = TunnelClientManager()
   private val lock = Any()
-  private val lifecycleLock = Any()
+  private val lifecycleCore = HostTunnelLifecycleCore(
+    tunnelManager = tunnelManager,
+    onPublishState = { transform -> AndroidHostCoordinator.publishState(transform) },
+    onLogInfo = { msg -> Log.i(TAG, msg) },
+    onLogWarn = { msg -> Log.w(TAG, msg) },
+    onLogError = { msg, err -> Log.e(TAG, msg, err) },
+  )
 
-  @Volatile private var hostHandle: Long = 0L
   @Volatile private var hostStateDirPath: String = ""
   @Volatile private var uiVisible: Boolean = false
-  @Volatile private var activeConsentReqId: Long = 0L
   @Volatile private var lastNotifSignature: String = ""
   @Volatile private var currentNotifOwner: NotificationOwner? = null
 
@@ -70,7 +74,7 @@ internal object AndroidHostTunnelController {
   @Volatile var lastCancelledConsentReqId: Long = 0L
     private set
 
-  fun isConsentRequestPending(reqId: Long): Boolean = reqId > 0L && activeConsentReqId == reqId
+  fun isConsentRequestPending(reqId: Long): Boolean = lifecycleCore.isConsentRequestPending(reqId)
 
   enum class NotificationOwner {
     STANDBY,
@@ -84,7 +88,7 @@ internal object AndroidHostTunnelController {
     }
   }
 
-  fun currentHandle(): Long = hostHandle
+  fun currentHandle(): Long = lifecycleCore.currentHandle()
 
   fun setNotificationOwner(owner: NotificationOwner?) {
     synchronized(lock) {
@@ -93,27 +97,77 @@ internal object AndroidHostTunnelController {
     }
   }
 
-  fun startOrAttachStandby(context: Context): Boolean = synchronized(lifecycleLock) {
-    val appCtx = context.applicationContext
-    val settings = AndroidHostCoordinator.settings.value
-    synchronized(lock) {
-      if (hostHandle > 0L) {
-        AndroidHostCoordinator.publishState {
-          it.copy(running = true, standbyActive = true, standbyPausedLocked = false)
-        }
-        return@synchronized true
+  private fun createHooks(appCtx: Context): HostLifecycleHooks = object : HostLifecycleHooks {
+    override fun onHostStarted(started: HostStartResult) {
+      synchronized(lock) {
+        registerWallpaperObserverLocked(appCtx)
+      }
+      startStatusPollingLoop(appCtx, started.handle)
+      startConsentPollingLoop(appCtx, started.handle)
+    }
+
+    override fun onBeforeStopHost() {
+      synchronized(lock) {
+        statusPollJob?.cancel()
+        statusPollJob = null
+        consentPollJob?.cancel()
+        consentPollJob = null
+        wallpaperRefreshJob?.cancel()
+        wallpaperRefreshJob = null
+        unregisterWallpaperObserverLocked(appCtx)
+        lastNotifSignature = ""
       }
     }
-    val (dispW, dispH) = DeviceDisplayResolver.detectRawPhysicalResolution(appCtx)
-    return@synchronized startTunnelHostLockedSafe(
-      appCtx = appCtx,
-      settings = settings,
-      streamTargetAddr = "pending",
-      streamAuthToken = "",
-      onDemandStream = true,
-      dispW = dispW,
-      dispH = dispH,
-      markStandbyActive = true,
+
+    override fun onRefreshNotification(force: Boolean) {
+      refreshNotificationIfNeeded(appCtx, force = force)
+    }
+
+    override fun onTriggerStatusRefresh() {
+      triggerImmediateStatusRefresh()
+    }
+
+    override fun onDismissConsentNotification() {
+      dismissConsentNotification(appCtx)
+    }
+  }
+
+  private fun buildLifecycleEnvironment(
+    appCtx: Context,
+    settings: AndroidHostSettings,
+    dispW: Int? = null,
+    dispH: Int? = null,
+  ): HostLifecycleEnvironment {
+    val hostStateDirFile = File(appCtx.filesDir, "ldq-host")
+    val stateDir = hostStateDirFile.absolutePath
+    val clientIdDir = File(appCtx.filesDir, "ldq-tunnel").absolutePath
+    hostStateDirPath = stateDir
+    val (resolvedW, resolvedH) = if (dispW != null && dispH != null) {
+      dispW to dispH
+    } else {
+      DeviceDisplayResolver.detectRawPhysicalResolution(appCtx)
+    }
+    return HostLifecycleEnvironment(
+      stateDir = stateDir,
+      clientIdentityDir = clientIdDir,
+      hostName = settings.deviceName,
+      relayServers = resolveSelectedHostRelays(appCtx, settings.relayPoolIds),
+      screenWidth = resolvedW,
+      screenHeight = resolvedH,
+      standbyHeartbeatSec = STANDBY_HEARTBEAT_INTERVAL_SEC,
+      activeHeartbeatSec = ACTIVE_HEARTBEAT_INTERVAL_SEC,
+      prepareBeforeStart = {
+        runCatching { AndroidHostWallpaperProvider.captureAndPersist(appCtx, hostStateDirFile) }
+      },
+    )
+  }
+
+  fun startOrAttachStandby(context: Context): Boolean {
+    val appCtx = context.applicationContext
+    val settings = AndroidHostCoordinator.settings.value
+    return lifecycleCore.startOrAttachStandby(
+      envProvider = { buildLifecycleEnvironment(appCtx, settings) },
+      hooks = createHooks(appCtx),
     )
   }
 
@@ -124,125 +178,44 @@ internal object AndroidHostTunnelController {
     consentReqId: Long,
     dispW: Int,
     dispH: Int,
-  ): Boolean = synchronized(lifecycleLock) {
+  ): Boolean {
     val appCtx = context.applicationContext
     val settings = AndroidHostCoordinator.settings.value
-    dismissConsentNotification(appCtx)
-    val existingHandle = hostHandle
-    if (existingHandle > 0L) {
-      activeConsentReqId = 0L
-      AndroidHostCoordinator.publishState { it.copy(awaitingConsentFrom = "") }
-      if (consentReqId > 0L) {
-        val responded = tunnelManager.respondHostStreamRequest(
-          handle = existingHandle,
-          reqId = consentReqId,
-          accept = true,
-          streamTargetAddr = streamTargetAddr,
-          streamAuthToken = streamAuthToken,
-        ).getOrDefault(false)
-        if (!responded) {
-          tunnelManager.hostSetStreamTarget(existingHandle, streamTargetAddr, streamAuthToken)
-        }
-      } else {
-        tunnelManager.hostSetStreamTarget(existingHandle, streamTargetAddr, streamAuthToken)
-      }
-      if (dispW > 0 && dispH > 0) {
-        tunnelManager.hostUpdateScreenSize(existingHandle, dispW, dispH)
-      }
-      AndroidHostCoordinator.publishState {
-        it.copy(
-          running = true,
-          starting = false,
-          hasMediaProjection = true,
-          standbyPausedLocked = false,
-          lastError = "",
-        )
-      }
-      refreshNotificationIfNeeded(appCtx, force = true)
-      triggerImmediateStatusRefresh()
-      return@synchronized true
-    }
-
-    return@synchronized startTunnelHostLockedSafe(
-      appCtx = appCtx,
-      settings = settings,
+    return lifecycleCore.attachMediaProjection(
       streamTargetAddr = streamTargetAddr,
       streamAuthToken = streamAuthToken,
-      onDemandStream = true,
+      consentReqId = consentReqId,
       dispW = dispW,
       dispH = dispH,
-      markStandbyActive = AndroidHostStandbyService.isRunning(),
+      markStandbyActiveWhenStarting = AndroidHostStandbyService.isRunning(),
+      envProvider = { buildLifecycleEnvironment(appCtx, settings, dispW = dispW, dispH = dispH) },
+      hooks = createHooks(appCtx),
     )
   }
 
-  fun detachMediaProjection(context: Context, keepStandbyOnline: Boolean) = synchronized(lifecycleLock) {
+  fun detachMediaProjection(
+    context: Context,
+    keepStandbyOnline: Boolean,
+    expectedTargetAddr: String? = null,
+  ) {
     val appCtx = context.applicationContext
-    if (keepStandbyOnline) {
-      val h = hostHandle
-      if (h > 0L) {
-        tunnelManager.hostSetStreamTarget(h, "pending", "")
-      }
-      AndroidHostCoordinator.publishState {
-        it.copy(
-          hasMediaProjection = false,
-          streaming = false,
-          audioCapturing = false,
-          videoCodecLabel = "",
-          streamWidth = 0,
-          streamHeight = 0,
-          streamFps = 0,
-          awaitingConsentFrom = "",
-          standbyActive = true,
-          running = h > 0L,
-        )
-      }
-      refreshNotificationIfNeeded(appCtx, force = true)
-      triggerImmediateStatusRefresh()
-    } else {
-      stopTunnelHost(appCtx, pausedLocked = false)
-    }
+    lifecycleCore.detachMediaProjection(
+      keepStandbyOnline = keepStandbyOnline,
+      expectedTargetAddr = expectedTargetAddr,
+      hooks = createHooks(appCtx),
+    )
   }
 
   fun stopForScreenLock(context: Context) {
     stopTunnelHost(context.applicationContext, pausedLocked = true)
   }
 
-  fun stopTunnelHost(context: Context, pausedLocked: Boolean = false) = synchronized(lifecycleLock) {
+  fun stopTunnelHost(context: Context, pausedLocked: Boolean = false) {
     val appCtx = context.applicationContext
-    val handleToStop: Long
-    synchronized(lock) {
-      statusPollJob?.cancel()
-      statusPollJob = null
-      consentPollJob?.cancel()
-      consentPollJob = null
-      wallpaperRefreshJob?.cancel()
-      wallpaperRefreshJob = null
-      unregisterWallpaperObserverLocked(appCtx)
-      handleToStop = hostHandle
-      hostHandle = 0L
-      activeConsentReqId = 0L
-      lastNotifSignature = ""
-    }
-    dismissConsentNotification(appCtx)
-    if (handleToStop > 0L) {
-      runCatching { tunnelManager.stopHost(handleToStop) }
-    }
-    AndroidHostCoordinator.publishState {
-      it.copy(
-        running = false,
-        starting = false,
-        streaming = false,
-        audioCapturing = false,
-        hasMediaProjection = false,
-        standbyPausedLocked = pausedLocked,
-        awaitingConsentFrom = "",
-        controllers = emptyList(),
-        pairing = null,
-      )
-    }
-    if (pausedLocked) {
-      refreshNotificationIfNeeded(appCtx, force = true)
-    }
+    lifecycleCore.stopTunnelHost(
+      pausedLocked = pausedLocked,
+      hooks = createHooks(appCtx),
+    )
   }
 
   fun respondConsent(
@@ -255,11 +228,9 @@ internal object AndroidHostTunnelController {
   ) {
     val appCtx = context.applicationContext
     dismissConsentNotification(appCtx)
-    if (activeConsentReqId == reqId) {
-      activeConsentReqId = 0L
-    }
+    lifecycleCore.clearConsentRequestIfMatching(reqId)
     AndroidHostCoordinator.publishState { it.copy(awaitingConsentFrom = "") }
-    val h = hostHandle
+    val h = currentHandle()
     if (h > 0L) {
       scope.launch {
         tunnelManager.respondHostStreamRequest(
@@ -275,7 +246,7 @@ internal object AndroidHostTunnelController {
   }
 
   fun updateScreenSize(width: Int, height: Int) {
-    val h = hostHandle
+    val h = currentHandle()
     if (h > 0L && width > 0 && height > 0) {
       tunnelManager.hostUpdateScreenSize(h, width, height)
     }
@@ -283,14 +254,14 @@ internal object AndroidHostTunnelController {
 
   fun scheduleWallpaperRefresh(context: Context, debounceMs: Long) {
     val dirPath = hostStateDirPath
-    if (dirPath.isBlank() || hostHandle <= 0L) return
+    if (dirPath.isBlank() || currentHandle() <= 0L) return
     val appCtx = context.applicationContext
     wallpaperRefreshJob?.cancel()
     wallpaperRefreshJob = scope.launch {
       if (debounceMs > 0L) {
         delay(debounceMs)
       }
-      val h = hostHandle
+      val h = currentHandle()
       if (h <= 0L) return@launch
       val outcome = runCatching {
         AndroidHostWallpaperProvider.captureAndPersist(appCtx, File(dirPath))
@@ -299,7 +270,7 @@ internal object AndroidHostTunnelController {
         outcome == AndroidHostWallpaperProvider.CaptureOutcome.UPDATED ||
         outcome == AndroidHostWallpaperProvider.CaptureOutcome.PERMISSION_DENIED
       ) {
-        if (hostHandle == h) {
+        if (currentHandle() == h) {
           runCatching { tunnelManager.hostInvalidateWallpaper(h) }
         }
       }
@@ -307,7 +278,7 @@ internal object AndroidHostTunnelController {
   }
 
   fun startPairingNow() {
-    val h = hostHandle
+    val h = currentHandle()
     if (h <= 0L) return
     val res = tunnelManager.hostStartPairing(h)
     res.onSuccess { pairing ->
@@ -319,7 +290,7 @@ internal object AndroidHostTunnelController {
   }
 
   fun cancelPairingNow() {
-    val h = hostHandle
+    val h = currentHandle()
     if (h <= 0L) return
     tunnelManager.hostCancelPairing(h).onSuccess { pairing ->
       AndroidHostCoordinator.publishState { it.copy(pairing = pairing) }
@@ -354,7 +325,7 @@ internal object AndroidHostTunnelController {
   }
 
   fun refreshTrustedClientsNow(context: Context) {
-    val h = hostHandle
+    val h = currentHandle()
     if (h > 0L) return
     val stateDir = resolveHostStateDirPath(context)
     tunnelManager.hostListTrustedClients(stateDir).onSuccess { action ->
@@ -397,7 +368,7 @@ internal object AndroidHostTunnelController {
           lastError = "",
         )
       }
-      if (hostHandle > 0L && !AndroidHostCoordinator.uiState.value.hasMediaProjection) {
+      if (currentHandle() > 0L && !AndroidHostCoordinator.uiState.value.hasMediaProjection) {
         if (AndroidHostStandbyService.isRunning() && AndroidHostCoordinator.shouldRemainOnlineInStandby(appCtx)) {
           stopTunnelHost(appCtx, pausedLocked = false)
           AndroidHostStandbyService.requestSync(appCtx)
@@ -418,7 +389,7 @@ internal object AndroidHostTunnelController {
     onlineCall: (Long) -> Result<com.ldq.rdp.tunnel.HostClientActionResult>,
     offlineCall: (String) -> Result<com.ldq.rdp.tunnel.HostClientActionResult>,
   ) {
-    val h = hostHandle
+    val h = currentHandle()
     val res = if (h > 0L) {
       onlineCall(h)
     } else {
@@ -434,7 +405,7 @@ internal object AndroidHostTunnelController {
   }
 
   fun kickControllerNow(context: Context, sessionId: String) {
-    val h = hostHandle
+    val h = currentHandle()
     if (h <= 0L) return
     tunnelManager.hostKickController(h, sessionId).onSuccess { kicked ->
       AndroidHostCoordinator.publishState { it.copy(controllers = kicked.controllers, lastError = "") }
@@ -546,79 +517,6 @@ internal object AndroidHostTunnelController {
     }
   }
 
-  private fun startTunnelHostLockedSafe(
-    appCtx: Context,
-    settings: AndroidHostSettings,
-    streamTargetAddr: String,
-    streamAuthToken: String,
-    onDemandStream: Boolean,
-    dispW: Int,
-    dispH: Int,
-    markStandbyActive: Boolean,
-  ): Boolean {
-    val hostStateDirFile = File(appCtx.filesDir, "ldq-host")
-    val stateDir = hostStateDirFile.absolutePath
-    val clientIdDir = File(appCtx.filesDir, "ldq-tunnel").absolutePath
-    hostStateDirPath = stateDir
-    runCatching { AndroidHostWallpaperProvider.captureAndPersist(appCtx, hostStateDirFile) }
-    val selectedRelays = resolveSelectedHostRelays(appCtx, settings.relayPoolIds)
-    val res = tunnelManager.startHost(
-      HostStartConfig(
-        stateDir = stateDir,
-        hostName = settings.deviceName,
-        relayServers = selectedRelays,
-        streamTargetAddr = streamTargetAddr,
-        streamAuthToken = streamAuthToken,
-        lanPairPort = 0,
-        screenWidth = dispW,
-        screenHeight = dispH,
-        onDemandStream = onDemandStream,
-        registerIntervalSec = ACTIVE_HEARTBEAT_INTERVAL_SEC,
-        standbyRegisterIntervalSec = STANDBY_HEARTBEAT_INTERVAL_SEC,
-        clientIdentityDir = clientIdDir,
-      ),
-    )
-    return res.fold(
-      onSuccess = { started ->
-        synchronized(lock) {
-          hostHandle = started.handle
-          registerWallpaperObserverLocked(appCtx)
-        }
-        AndroidHostCoordinator.publishState {
-          it.copy(
-            running = true,
-            starting = false,
-            standbyActive = markStandbyActive,
-            standbyPausedLocked = false,
-            hasMediaProjection = streamTargetAddr != "pending",
-            room = started.room,
-            hostName = started.hostName,
-            fingerprint = started.fingerprint,
-            localPort = started.localPort,
-            localPort6 = started.localPort6,
-            lanPairPort = started.lanPairPort,
-            lastError = "",
-          )
-        }
-        refreshNotificationIfNeeded(appCtx, force = true)
-        startStatusPollingLoop(appCtx, started.handle)
-        startConsentPollingLoop(appCtx, started.handle)
-        true
-      },
-      onFailure = { err ->
-        Log.e(TAG, "Go HostService start failed: ${err.message}", err)
-        AndroidHostCoordinator.publishState {
-          it.copy(
-            running = false,
-            starting = false,
-            lastError = err.message ?: "启动被控端通道失败",
-          )
-        }
-        false
-      },
-    )
-  }
-
   private val consumedPairKeys = HashSet<String>()
 
   private fun consumeBidirectionalPairingIfNeeded(
@@ -657,7 +555,7 @@ internal object AndroidHostTunnelController {
   private fun startStatusPollingLoop(appCtx: Context, handle: Long) {
     statusPollJob?.cancel()
     statusPollJob = scope.launch {
-      while (isActive && hostHandle == handle) {
+      while (isActive && currentHandle() == handle) {
         val statusRes = tunnelManager.getHostStatus(handle)
         statusRes.onSuccess { st ->
           consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
@@ -687,7 +585,7 @@ internal object AndroidHostTunnelController {
         val intervalMs = if (fastPoll) ACTIVE_POLL_INTERVAL_MS else IDLE_STANDBY_POLL_INTERVAL_MS
         val stepMs = 400L
         var waited = 0L
-        while (waited < intervalMs && isActive && hostHandle == handle) {
+        while (waited < intervalMs && isActive && currentHandle() == handle) {
           if (pollWakeSignal.compareAndSet(true, false)) {
             break
           }
@@ -701,19 +599,23 @@ internal object AndroidHostTunnelController {
   private fun startConsentPollingLoop(appCtx: Context, handle: Long) {
     consentPollJob?.cancel()
     consentPollJob = scope.launch {
-      while (isActive && hostHandle == handle) {
+      Log.i(TAG, "Consent poll loop started handle=$handle")
+      while (isActive && currentHandle() == handle) {
         val res = tunnelManager.pollHostStreamRequest(handle, timeoutMs = 1500)
         val ev = res.getOrNull()
         if (ev != null) {
           handleConsentEvent(appCtx, handle, ev)
         } else if (res.isFailure) {
+          Log.w(TAG, "Consent poll error handle=$handle: ${res.exceptionOrNull()?.message}")
           delay(350L)
         }
       }
+      Log.i(TAG, "Consent poll loop exited handle=$handle currentHostHandle=${currentHandle()} active=$isActive")
     }
   }
 
   private fun handleConsentEvent(appCtx: Context, handle: Long, ev: HostStreamConsentEvent) {
+    Log.i(TAG, "Consent event handle=$handle type=${ev.type} reqId=${ev.reqId} reason=${ev.reason} caller=${ev.clientName}")
     when (ev.type) {
       "request" -> {
         if (!AndroidHostStandbyService.isScreenUnlockedAndInteractive(appCtx)) {
@@ -726,7 +628,7 @@ internal object AndroidHostTunnelController {
           )
           return
         }
-        activeConsentReqId = ev.reqId
+        lifecycleCore.setActiveConsentRequest(ev.reqId)
         val caller = ev.clientName.ifBlank { "已配对控制端" }
         AndroidHostCoordinator.publishState { it.copy(awaitingConsentFrom = caller) }
         showConsentPromptNotification(appCtx, ev.reqId, caller)
@@ -734,8 +636,7 @@ internal object AndroidHostTunnelController {
       }
       "cancelled" -> {
         dismissConsentNotification(appCtx)
-        if (activeConsentReqId == ev.reqId || ev.reqId == 0L) {
-          activeConsentReqId = 0L
+        if (lifecycleCore.clearConsentRequestIfMatching(ev.reqId, clearAll = ev.reqId == 0L)) {
           AndroidHostCoordinator.publishState { it.copy(awaitingConsentFrom = "") }
         }
         if (ev.reqId > 0L) {

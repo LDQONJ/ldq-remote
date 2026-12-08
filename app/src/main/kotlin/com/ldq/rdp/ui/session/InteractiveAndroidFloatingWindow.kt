@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -22,6 +23,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
@@ -43,40 +46,82 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.ldq.rdp.input.AndroidEdgeGestureDetector
 import com.ldq.rdp.input.DirectTouchBoundsFilter
 import com.ldq.rdp.input.PointerCaptureController
+import com.ldq.rdp.input.RdpAccessibilityService
+import com.ldq.rdp.input.RdpInputSessionBridge
 import com.ldq.rdp.input.SoftKeyboardDispatcher
 import com.ldq.rdp.input.WindowsScancodeMap
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.DirectStreamProtocol
 import com.ldq.rdp.rdp.FloatingOverlayHandle
 import com.ldq.rdp.rdp.FloatingWindowGeometry
 import com.ldq.rdp.rdp.FloatingWindowGeometry.DockEdge
+import com.ldq.rdp.rdp.FloatingWindowGeometry.ResizeCorner
 import com.ldq.rdp.rdp.RdpEngine
-import kotlin.math.abs
+import com.ldq.rdp.rdp.RdpSessionState
+import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.ui.theme.LdqRemoteTheme
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Interactive PiP-style Android host phone/tablet popup window designed for large-screen controllers.
+ * Interactive Android system-freeform style floating popup window for Android-to-Android control.
  *
- * Features:
- * - Slim top drag/title bar with Keep-Unlocked, Dim-Screen, Keyboard, Mute, Fullscreen, and Close controls
- * - Live direct multi-touch video canvas with edge gesture support and external mouse passthrough
- * - Dynamic IME focus switching (yields focus back to underlying tablet apps when hidden or tapped outside)
- * - Slim bottom Android navigation bar (Back, Home, Recents, Notifications) + aspect-locked corner resize grip
- * - Compact edge dock pill (`34dp x 92dp`) on left/right screen edge that shrinks cleanly without destroying
- *   [TextureView]'s decoding Surface and smoothly restores its previous expanded size on tap or inward pull.
+ * Design:
+ * - Slim dark top handle bar (`16dp`) featuring a centered accent pill handle (matches system freeform chrome).
+ * - Dragging the handle bar moves the popup or snaps it to the left/right edge.
+ * - Snapping to left/right edge proportionally shrinks the live window AND tucks it off-screen leaving a
+ *   `28dp` edge sliver with a subtle chevron pill, matching [FloatingSessionOverlay]; tap or pull inward to pop open.
+ * - Tapping the handle bar opens the shared Jetpack Compose [RemoteSessionControlPanelCard] beside the window.
+ * - Dragging any of the four corners resizes the window smoothly while locking remote aspect ratio; quick taps
+ *   on bottom corners pass cleanly through to the remote canvas.
  */
 class InteractiveAndroidFloatingWindow(
   private val context: Context,
@@ -102,28 +147,47 @@ class InteractiveAndroidFloatingWindow(
   )
 
   private var rootView: FrameLayout? = null
+  private var popupCardView: FrameLayout? = null
   private var outerBgDrawable: GradientDrawable? = null
   private var layoutParams: WindowManager.LayoutParams? = null
+  private var currentBleedPx: Int = 0
   private var contentColumn: LinearLayout? = null
-  private var topBar: LinearLayout? = null
-  private var bottomBar: LinearLayout? = null
+  private var handleBar: FrameLayout? = null
+  private var handlePillView: View? = null
+  private var handlePillDrawable: GradientDrawable? = null
+  private var edgeHandleView: ImageView? = null
   private var videoHost: FrameLayout? = null
   private var textureView: TextureView? = null
   private var transitionCoverView: ImageView? = null
   private var imeProxyView: PopupImeProxyView? = null
-  private var statusDotView: View? = null
-  private var hostLabelView: TextView? = null
-  private var keepUnlockedBtn: ImageButton? = null
-  private var dimScreenBtn: ImageButton? = null
-  private var keyboardBtn: ImageButton? = null
-  private var muteBtn: ImageButton? = null
   private var statusOverlay: LinearLayout? = null
   private var statusOverlayText: TextView? = null
   private var statusReconnectBtn: TextView? = null
-  private var dockPillView: LinearLayout? = null
-  private var dockDotView: View? = null
-  private var dockArrowView: TextView? = null
   private var boundsAnimator: ValueAnimator? = null
+  private var cornerMorphAnimator: ValueAnimator? = null
+  private var cornerMorphBitmap: Bitmap? = null
+  private var cornerMorphGeneration: Int = 0
+  private var resizePreviewView: ResizePreviewOverlayView? = null
+  private var resizePreviewParams: WindowManager.LayoutParams? = null
+  private var fadingResizePreviewView: ResizePreviewOverlayView? = null
+
+  // Pre-warmed, kept-alive side control panel hosting the shared Compose RemoteSessionControlPanelCard.
+  private var controlPanelView: PanelOverlayContainer? = null
+  private var controlPanelParams: WindowManager.LayoutParams? = null
+  private var controlPanelLifecycleOwner: OverlayComposeLifecycleOwner? = null
+  private var controlPanelCardWidthPx: Int = 0
+  private var controlPanelMaxHeightPx: Int = 0
+  private var lastPanelOutsideDismissMs: Long = 0L
+  private val panelExpandedState = mutableStateOf(false)
+  private val panelOpenEpochState = mutableIntStateOf(0)
+  private val panelOpensOnLeftState = mutableStateOf(true)
+  private val panelWidthDpState = mutableFloatStateOf(280f)
+  private val panelMaxHeightDpState = mutableFloatStateOf(480f)
+  private val prewarmPanelRunnable = Runnable {
+    if (isShowing && controlPanelView == null && !panelExpandedState.value) {
+      ensureControlPanelMounted(initiallyHidden = true)
+    }
+  }
 
   private var boundEngine: RdpEngine? = null
   private var boundSurface: Surface? = null
@@ -131,6 +195,7 @@ class InteractiveAndroidFloatingWindow(
   @Volatile private var awaitingFirstLiveFrame: Boolean = false
   @Volatile private var hasRenderedLiveFrame: Boolean = false
 
+  private var currentHostTitle: String = "手机"
   private var remoteWidth: Int = 1080
   private var remoteHeight: Int = 2400
   private var expandedWidth: Int = 0
@@ -142,14 +207,27 @@ class InteractiveAndroidFloatingWindow(
   private var keepUnlockedActive: Boolean = false
   private var dimScreenActive: Boolean = false
   private var imeFocused: Boolean = false
+  private val imeFocusedState = mutableStateOf(false)
+  private val showStatsHudState = mutableStateOf(false)
   private var connectionStatusVisible: Boolean = false
   private var connectionIsActive: Boolean = false
   private var connectionCanReconnect: Boolean = false
   private var connectionStatusText: String = ""
   private var dockEdge: DockEdge = DockEdge.NONE
+  private var previewDockEdge: DockEdge = DockEdge.NONE
+  private var isDraggingHandle: Boolean = false
+  private var isResizingCorner: Boolean = false
+  private var isPopupFocused: Boolean = true
+  private var lastRootTouchDownMs: Long = 0L
 
   override var isShowing: Boolean = false
     private set
+
+  private val outsideFocusCheckRunnable = Runnable {
+    if (!panelExpandedState.value && (SystemClock.uptimeMillis() - lastRootTouchDownMs) > 80L) {
+      setPopupFocused(false)
+    }
+  }
 
   private val coverTimeoutRunnable = Runnable {
     if (awaitingFirstLiveFrame) {
@@ -173,6 +251,7 @@ class InteractiveAndroidFloatingWindow(
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
+    this.currentHostTitle = hostTitle.ifBlank { "远端设备" }
     pointerController.updateDesktopSize(this.remoteWidth, this.remoteHeight)
     this.isMuted = muted
 
@@ -180,9 +259,14 @@ class InteractiveAndroidFloatingWindow(
       mainHandler.removeCallbacks(handoffHideRunnable)
       setOverlayLayerAlpha(alpha = 1f, touchable = true)
       boundEngine = engine
-      hostLabelView?.text = hostTitle
       updateMuted(muted)
+      isPopupFocused = true
+      refreshHandlePillVisual()
       attachSurfaceIfReady()
+      if (controlPanelView == null) {
+        mainHandler.removeCallbacks(prewarmPanelRunnable)
+        mainHandler.postDelayed(prewarmPanelRunnable, PREWARM_PANEL_DELAY_MS)
+      }
       return
     }
 
@@ -192,10 +276,14 @@ class InteractiveAndroidFloatingWindow(
     pendingTransitionCover = validSnapshot
     awaitingFirstLiveFrame = validSnapshot != null
     dockEdge = DockEdge.NONE
+    previewDockEdge = DockEdge.NONE
+    isDraggingHandle = false
+    isResizingCorner = false
+    isPopupFocused = true
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(CHROME_HEIGHT_DP)
+    val chromePx = dp(HANDLE_BAR_DP)
     val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
     val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
       screenWidthPx = screenW,
@@ -209,6 +297,8 @@ class InteractiveAndroidFloatingWindow(
     expandedWidth = popupSize.windowWidth
     expandedHeight = popupSize.windowHeight
 
+    val bleed = dp(OUTER_GESTURE_BLEED_DP)
+    currentBleedPx = bleed
     val margin = dp(16)
     val minY = topInset.coerceAtLeast(margin)
     val maxY = (screenH - expandedHeight - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
@@ -218,32 +308,37 @@ class InteractiveAndroidFloatingWindow(
     lastExpandedY = initialY
 
     val params = WindowManager.LayoutParams(
-      expandedWidth,
-      expandedHeight,
+      expandedWidth + bleed * 2,
+      expandedHeight + bleed * 2,
       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
         WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.START
-      x = initialX
-      y = initialY
+      x = initialX - bleed
+      y = initialY - bleed
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+      windowAnimations = 0
     }
 
-    val container = buildViews(hostTitle)
-    wireWindowInteractions(container, params)
+    val container = buildViews(params)
+    wireVideoInteractions()
 
     rootView = container
     layoutParams = params
     params.alpha = 1f
     windowManager.addView(container, params)
     isShowing = true
-    applyOuterShape(dockedEdge = DockEdge.NONE)
-    refreshToolbarVisuals()
+    applyOuterShape()
+    refreshHandlePillVisual()
+    refreshEdgeHandleVisual()
     refreshStatusOverlay()
+    mainHandler.removeCallbacks(prewarmPanelRunnable)
+    mainHandler.postDelayed(prewarmPanelRunnable, PREWARM_PANEL_DELAY_MS)
     if (awaitingFirstLiveFrame) {
       scheduleCoverTimeout()
     }
@@ -264,9 +359,14 @@ class InteractiveAndroidFloatingWindow(
 
   override fun prepareForFullscreenLaunch() {
     if (!isShowing) return
+    mainHandler.removeCallbacks(prewarmPanelRunnable)
+    mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+    dismissResizePreview(animateFade = false)
+    hideControlPanelImmediately()
     setImeFocused(false)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
     mainHandler.removeCallbacks(handoffHideRunnable)
+    syncDockedChromeVisibility()
     boundsAnimator?.cancel()
     boundsAnimator = null
     setOverlayLayerAlpha(alpha = 1f, touchable = false)
@@ -275,9 +375,14 @@ class InteractiveAndroidFloatingWindow(
 
   override fun hideImmediatelyForFullscreenHandoff() {
     if (!isShowing) return
+    mainHandler.removeCallbacks(prewarmPanelRunnable)
+    mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+    dismissResizePreview(animateFade = false)
+    hideControlPanelImmediately()
     setImeFocused(false)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
     mainHandler.removeCallbacks(handoffHideRunnable)
+    syncDockedChromeVisibility()
     boundsAnimator?.cancel()
     boundsAnimator = null
     setOverlayLayerAlpha(alpha = 0f, touchable = false)
@@ -304,7 +409,7 @@ class InteractiveAndroidFloatingWindow(
   }
 
   override fun captureSnapshot(): Bitmap? {
-    if (!isShowing || dockEdge != DockEdge.NONE) return null
+    if (!isShowing) return null
     val tv = textureView
     if (hasRenderedLiveFrame) {
       captureCroppedTextureSnapshot(tv, remoteWidth, remoteHeight)?.let { return it }
@@ -318,11 +423,10 @@ class InteractiveAndroidFloatingWindow(
 
   override fun updateMuted(muted: Boolean) {
     isMuted = muted
-    muteBtn?.setImageDrawable(createSpeakerDrawable(muted))
   }
 
   override fun updateHostLabel(title: String) {
-    hostLabelView?.text = title
+    currentHostTitle = title.ifBlank { "远端设备" }
   }
 
   override fun updateRemoteAspect(width: Int, height: Int) {
@@ -339,13 +443,15 @@ class InteractiveAndroidFloatingWindow(
     connectionIsActive = !connecting && statusText.isNullOrBlank() && !canReconnect
     connectionCanReconnect = canReconnect
     connectionStatusText = statusText.orEmpty()
-    mainHandler.post { refreshStatusOverlay() }
+    mainHandler.post {
+      refreshHandlePillVisual()
+      refreshStatusOverlay()
+    }
   }
 
   override fun updateAndroidHostToggles(keepUnlocked: Boolean, dimScreen: Boolean) {
     keepUnlockedActive = keepUnlocked
     dimScreenActive = dimScreen
-    mainHandler.post { refreshToolbarVisuals() }
   }
 
   override fun revealIfDocked() {
@@ -357,9 +463,14 @@ class InteractiveAndroidFloatingWindow(
   }
 
   override fun dismiss() {
+    mainHandler.removeCallbacks(prewarmPanelRunnable)
+    mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+    dismissResizePreview(animateFade = false)
+    destroyControlPanel()
     setImeFocused(false)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
     mainHandler.removeCallbacks(handoffHideRunnable)
+    syncDockedChromeVisibility()
     boundsAnimator?.cancel()
     boundsAnimator = null
 
@@ -373,28 +484,27 @@ class InteractiveAndroidFloatingWindow(
 
     val view = rootView
     rootView = null
+    popupCardView = null
     outerBgDrawable = null
     layoutParams = null
+    currentBleedPx = 0
     contentColumn = null
-    topBar = null
-    bottomBar = null
+    handleBar = null
+    handlePillView = null
+    handlePillDrawable = null
+    edgeHandleView = null
     videoHost = null
     textureView = null
     imeProxyView = null
-    statusDotView = null
-    hostLabelView = null
-    keepUnlockedBtn = null
-    dimScreenBtn = null
-    keyboardBtn = null
-    muteBtn = null
     statusOverlay = null
     statusOverlayText = null
     statusReconnectBtn = null
-    dockPillView = null
-    dockDotView = null
-    dockArrowView = null
     isShowing = false
     dockEdge = DockEdge.NONE
+    previewDockEdge = DockEdge.NONE
+    isDraggingHandle = false
+    isResizingCorner = false
+    isPopupFocused = true
     edgeGestureDetector.reset()
     touchBoundsFilter.reset()
 
@@ -412,28 +522,19 @@ class InteractiveAndroidFloatingWindow(
     }
   }
 
-  private fun buildViews(hostTitle: String): FrameLayout {
+  private fun buildViews(params: WindowManager.LayoutParams): FrameLayout {
     val bgDrawable = GradientDrawable().apply {
-      setColor(Color.rgb(0x14, 0x16, 0x1D))
-      setStroke(dp(1), Color.argb(56, 255, 255, 255))
+      setColor(Color.rgb(0x16, 0x18, 0x1E))
+      setStroke(dp(1), Color.argb(64, 255, 255, 255))
       cornerRadius = dpF(OUTER_CORNER_DP)
     }
     outerBgDrawable = bgDrawable
 
-    val outer = object : FrameLayout(appContext) {
-      override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && imeFocused) {
-          setImeFocused(false)
-          return false
-        }
-        return super.dispatchTouchEvent(ev)
-      }
+    val outer = FreeformRootLayout(appContext, params).apply {
+      background = null
+    }
 
-      override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        post { applyExpandedSizeForCurrentScreen() }
-      }
-    }.apply {
+    val card = FrameLayout(appContext).apply {
       background = bgDrawable
       outlineProvider = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
@@ -443,17 +544,18 @@ class InteractiveAndroidFloatingWindow(
         }
       }
       clipToOutline = true
-      elevation = dpF(14f)
+      elevation = 0f
     }
+    popupCardView = card
 
     val col = LinearLayout(appContext).apply {
       orientation = LinearLayout.VERTICAL
     }
     contentColumn = col
 
-    val top = buildTopBar(hostTitle)
-    topBar = top
-    col.addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(TOP_BAR_DP)))
+    val handle = buildHandleBar()
+    handleBar = handle
+    col.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(HANDLE_BAR_DP)))
 
     val videoContainer = buildVideoArea()
     videoHost = videoContainer
@@ -462,11 +564,7 @@ class InteractiveAndroidFloatingWindow(
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
     )
 
-    val bottom = buildBottomBar()
-    bottomBar = bottom
-    col.addView(bottom, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(BOTTOM_BAR_DP)))
-
-    outer.addView(
+    card.addView(
       col,
       FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT,
@@ -474,100 +572,57 @@ class InteractiveAndroidFloatingWindow(
       ),
     )
 
-    val pill = buildDockPillView()
-    dockPillView = pill
+    // Exposed peek handle shown inside the visible screen-edge sliver when tucked off-screen.
+    val edgeHandle = ImageView(appContext).apply {
+      background = GradientDrawable().apply {
+        cornerRadius = dpF(9f)
+        setColor(Color.argb(192, 16, 16, 20))
+        setStroke(dp(1), Color.argb(72, 255, 255, 255))
+      }
+      scaleType = ImageView.ScaleType.CENTER_INSIDE
+      visibility = View.GONE
+    }
+    edgeHandleView = edgeHandle
+    card.addView(
+      edgeHandle,
+      FrameLayout.LayoutParams(dp(18), dp(56), Gravity.START or Gravity.CENTER_VERTICAL),
+    )
+
     outer.addView(
-      pill,
+      card,
       FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT,
         FrameLayout.LayoutParams.MATCH_PARENT,
-      ),
+      ).apply {
+        setMargins(currentBleedPx, currentBleedPx, currentBleedPx, currentBleedPx)
+      },
     )
 
     return outer
   }
 
-  private fun buildTopBar(hostTitle: String): LinearLayout {
-    val bar = LinearLayout(appContext).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      setBackgroundColor(Color.rgb(0x18, 0x1A, 0x22))
-      setPadding(dp(10), 0, dp(6), 0)
+  private fun buildHandleBar(): FrameLayout {
+    val bar = FrameLayout(appContext).apply {
+      setBackgroundColor(Color.rgb(0x28, 0x2A, 0x2F))
     }
 
-    val dot = View(appContext).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.rgb(0xF5, 0x9E, 0x0B))
-      }
+    val pillBg = GradientDrawable().apply {
+      shape = GradientDrawable.RECTANGLE
+      cornerRadius = dpF(3f)
+      setColor(COLOR_PILL_IDLE)
     }
-    statusDotView = dot
+    handlePillDrawable = pillBg
+
+    val pill = View(appContext).apply {
+      background = pillBg
+    }
+    handlePillView = pill
     bar.addView(
-      dot,
-      LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-        marginEnd = dp(6)
+      pill,
+      FrameLayout.LayoutParams(dp(HANDLE_PILL_WIDTH_DP), dp(HANDLE_PILL_HEIGHT_DP)).apply {
+        gravity = Gravity.CENTER
       },
     )
-
-    val label = TextView(appContext).apply {
-      text = hostTitle
-      setTextColor(Color.rgb(0xF4, 0xF6, 0xFA))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-      typeface = Typeface.DEFAULT_BOLD
-      maxLines = 1
-      ellipsize = TextUtils.TruncateAt.END
-    }
-    hostLabelView = label
-    bar.addView(
-      label,
-      LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-        marginEnd = dp(4)
-      },
-    )
-
-    val btnSz = dp(26)
-    val btnGap = dp(2)
-
-    val keepBtn = createBarIconButton(createKeepUnlockedDrawable(), "保持被控端解锁") {
-      performHapticFeedbackSafe()
-      onToggleKeepUnlocked(!keepUnlockedActive)
-    }
-    keepUnlockedBtn = keepBtn
-    bar.addView(keepBtn, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = btnGap })
-
-    val dimBtn = createBarIconButton(createDimBrightnessDrawable(), "降低被控端亮度") {
-      performHapticFeedbackSafe()
-      onToggleDimScreen(!dimScreenActive)
-    }
-    dimScreenBtn = dimBtn
-    bar.addView(dimBtn, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = btnGap })
-
-    val kbBtn = createBarIconButton(createKeyboardDrawable(), "切换输入法键盘") {
-      performHapticFeedbackSafe()
-      setImeFocused(!imeFocused)
-    }
-    keyboardBtn = kbBtn
-    bar.addView(kbBtn, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = btnGap })
-
-    val mBtn = createBarIconButton(createSpeakerDrawable(isMuted), "静音") {
-      performHapticFeedbackSafe()
-      onToggleMute()
-    }
-    muteBtn = mBtn
-    bar.addView(mBtn, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = btnGap })
-
-    val fsBtn = createBarIconButton(createFullscreenDrawable(), "切回全屏") {
-      performHapticFeedbackSafe()
-      onReturnFullscreen()
-    }
-    bar.addView(fsBtn, LinearLayout.LayoutParams(btnSz, btnSz).apply { marginEnd = btnGap })
-
-    val closeBtn = createBarIconButton(createCloseDrawable(), "断开并关闭弹窗") {
-      performHapticFeedbackSafe()
-      onCloseSession()
-    }
-    bar.addView(closeBtn, LinearLayout.LayoutParams(btnSz, btnSz))
-
     return bar
   }
 
@@ -649,14 +704,14 @@ class InteractiveAndroidFloatingWindow(
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER
       setBackgroundColor(Color.argb(188, 13, 15, 21))
-      setPadding(dp(16), dp(16), dp(16), dp(16))
+      setPadding(dp(12), dp(12), dp(12), dp(12))
       visibility = View.GONE
     }
     statusOverlay = statusBox
 
     val statusTv = TextView(appContext).apply {
       setTextColor(Color.rgb(0xEC, 0xEF, 0xF5))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       gravity = Gravity.CENTER
     }
     statusOverlayText = statusTv
@@ -665,9 +720,9 @@ class InteractiveAndroidFloatingWindow(
     val reconnectTv = TextView(appContext).apply {
       text = "重新连接"
       setTextColor(Color.rgb(0x11, 0x13, 0x19))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
       typeface = Typeface.DEFAULT_BOLD
-      setPadding(dp(14), dp(6), dp(14), dp(6))
+      setPadding(dp(12), dp(5), dp(12), dp(5))
       background = GradientDrawable().apply {
         setColor(Color.rgb(0xF5, 0xF7, 0xFB))
         cornerRadius = dpF(999f)
@@ -682,7 +737,7 @@ class InteractiveAndroidFloatingWindow(
     statusBox.addView(
       reconnectTv,
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-        topMargin = dp(10)
+        topMargin = dp(8)
       },
     )
 
@@ -697,101 +752,461 @@ class InteractiveAndroidFloatingWindow(
     return host
   }
 
-  private fun buildBottomBar(): LinearLayout {
-    val bar = LinearLayout(appContext).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      setBackgroundColor(Color.rgb(0x18, 0x1A, 0x22))
-      setPadding(dp(6), 0, dp(2), 0)
-    }
+  private inner class FreeformRootLayout(
+    context: Context,
+    private val params: WindowManager.LayoutParams,
+  ) : FrameLayout(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var mode = InteractionMode.IDLE
+    private var activeCorner: ResizeCorner? = null
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var downLocalX = 0f
+    private var downLocalY = 0f
+    private var startBounds = FloatingWindowGeometry.WindowBounds(0, 0, 0, 0)
+    private var pendingResizeTarget: FloatingWindowGeometry.WindowBounds? = null
+    private var velocityTracker: VelocityTracker? = null
+    private var suppressHandleTap = false
 
-    val navRow = LinearLayout(appContext).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-    }
-    val navItems = listOf(
-      Triple("返回", DirectStreamProtocol.SPECIAL_ANDROID_BACK, createNavBackDrawable()),
-      Triple("桌面", DirectStreamProtocol.SPECIAL_ANDROID_HOME, createNavHomeDrawable()),
-      Triple("多任务", DirectStreamProtocol.SPECIAL_ANDROID_RECENTS, createNavRecentsDrawable()),
-      Triple("通知栏", DirectStreamProtocol.SPECIAL_ANDROID_NOTIFICATIONS, createNavNotificationsDrawable()),
-    )
-    navItems.forEach { (desc, action, drawable) ->
-      val btn = createBarIconButton(drawable, desc) {
-        performHapticFeedbackSafe()
-        boundEngine?.sendSpecialAction(action)
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+      when (ev.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          lastRootTouchDownMs = SystemClock.uptimeMillis()
+          mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+          setPopupFocused(true)
+        }
+        MotionEvent.ACTION_OUTSIDE -> {
+          if (imeFocused) {
+            setImeFocused(false)
+          }
+          if (panelExpandedState.value) {
+            mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+            mainHandler.post(outsideFocusCheckRunnable)
+          } else {
+            setPopupFocused(false)
+          }
+          return false
+        }
       }
-      navRow.addView(btn, LinearLayout.LayoutParams(0, dp(28), 1f))
+      return super.dispatchTouchEvent(ev)
     }
-    bar.addView(navRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
 
-    val grip = ImageView(appContext).apply {
-      setImageDrawable(createResizeGripDrawable())
-      scaleType = ImageView.ScaleType.CENTER_INSIDE
-      contentDescription = "拖拽调整弹窗大小"
-      tag = RESIZE_GRIP_TAG
+    override fun onConfigurationChanged(newConfig: Configuration) {
+      super.onConfigurationChanged(newConfig)
+      post { applyExpandedSizeForCurrentScreen() }
     }
-    bar.addView(grip, LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.MATCH_PARENT))
 
-    return bar
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+      if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.pointerCount == 1) {
+        if (dockEdge != DockEdge.NONE) {
+          // While tucked against a screen edge, the entire visible sliver acts as a handle:
+          // tap to spring open, pull inward to pop open, or drag vertically along the edge.
+          beginGestureCapture(ev, corner = null)
+          return true
+        }
+        val b = currentBleedPx.toFloat()
+        val cardW = (width - currentBleedPx * 2).coerceAtLeast(1)
+        val cardH = (height - currentBleedPx * 2).coerceAtLeast(1)
+        val cx = ev.x - b
+        val cy = ev.y - b
+        val handleHitH = maxOf(dpF(HANDLE_BAR_DP.toFloat()), dpF(HANDLE_TOUCH_MIN_DP))
+        val corner = detectCornerAt(cx, cy, cardW, cardH, handleHitH)
+        if (corner != null) {
+          beginGestureCapture(ev, corner = corner)
+          return true
+        }
+        if (cy >= -dpF(TOP_OUTSIDE_GUARD_DP) && cy <= handleHitH) {
+          beginGestureCapture(ev, corner = null)
+          return true
+        }
+        if (cx < 0f || cx >= cardW || cy < 0f || cy >= cardH) {
+          syncDockedChromeVisibility()
+    boundsAnimator?.cancel()
+          boundsAnimator = null
+          if (dockEdge == DockEdge.NONE && currentBleedPx == 0) {
+            setRootBleedPx(dp(OUTER_GESTURE_BLEED_DP))
+            applyOuterShape()
+          }
+          dismissResizePreview(animateFade = false)
+          pendingResizeTarget = null
+          mode = InteractionMode.OUTSIDE_BEZEL_TOUCH
+          activeCorner = null
+          forwardOutsideTouchToVideo(ev)
+          return true
+        }
+      }
+      return false
+    }
+
+    private fun beginGestureCapture(ev: MotionEvent, corner: ResizeCorner?) {
+      syncDockedChromeVisibility()
+      boundsAnimator?.cancel()
+      boundsAnimator = null
+      if (dockEdge == DockEdge.NONE && currentBleedPx == 0) {
+        setRootBleedPx(dp(OUTER_GESTURE_BLEED_DP))
+        applyOuterShape()
+      }
+      dismissResizePreview(animateFade = false)
+      pendingResizeTarget = null
+      velocityTracker?.recycle()
+      velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+      downRawX = ev.rawX
+      downRawY = ev.rawY
+      downLocalX = ev.x
+      downLocalY = ev.y
+      startBounds = currentVisualBounds()
+      suppressHandleTap = (SystemClock.uptimeMillis() - lastPanelOutsideDismissMs) < 180L
+      if (corner != null) {
+        activeCorner = corner
+        mode = InteractionMode.CORNER_PENDING
+      } else {
+        activeCorner = null
+        mode = InteractionMode.HANDLE_PENDING
+      }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+      when (mode) {
+        InteractionMode.IDLE -> return super.onTouchEvent(event)
+
+        InteractionMode.CORNER_PENDING -> {
+          val corner = activeCorner ?: return false
+          when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+              if (corner == ResizeCorner.BOTTOM_LEFT || corner == ResizeCorner.BOTTOM_RIGHT) {
+                forwardPendingCornerDownToVideo()
+              }
+              resetGesture()
+              return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+              val dx = event.rawX - downRawX
+              val dy = event.rawY - downRawY
+              if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                mode = InteractionMode.CORNER_RESIZE
+                isResizingCorner = true
+                dismissControlPanel()
+                dockEdge = DockEdge.NONE
+                refreshEdgeHandleVisual()
+                refreshHandlePillVisual()
+                performHapticFeedbackSafe()
+                applyCornerResizePreview(corner, dx, dy)
+              }
+              return true
+            }
+            MotionEvent.ACTION_UP -> {
+              if (corner == ResizeCorner.TOP_LEFT || corner == ResizeCorner.TOP_RIGHT) {
+                if (!suppressHandleTap) {
+                  performHapticFeedbackSafe()
+                  toggleControlPanel()
+                }
+              } else {
+                replayCornerTapToVideo()
+              }
+              resetGesture()
+              return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+              resetGesture()
+              return true
+            }
+            else -> return true
+          }
+        }
+
+        InteractionMode.CORNER_RESIZE -> {
+          val corner = activeCorner ?: return false
+          when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+              applyCornerResizePreview(corner, event.rawX - downRawX, event.rawY - downRawY)
+              return true
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+              isResizingCorner = false
+              refreshHandlePillVisual()
+              val target = pendingResizeTarget
+              pendingResizeTarget = null
+              if (target != null) {
+                val (_, screenH) = currentScreenSizePx()
+                val frac = (target.height.toFloat() / screenH.coerceAtLeast(1).toFloat()).coerceIn(0.38f, 0.90f)
+                uiPrefs.edit().putFloat(PREF_POPUP_HEIGHT_FRACTION, frac).apply()
+                val currentVis = currentVisualBounds()
+                expandedWidth = target.width
+                expandedHeight = target.height
+                lastExpandedX = target.x
+                lastExpandedY = target.y
+                if (target.x == currentVis.x && target.y == currentVis.y) {
+                  dismissResizePreview(animateFade = true)
+                  animateWindowBounds(
+                    targetX = target.x,
+                    targetY = target.y,
+                    targetW = target.width,
+                    targetH = target.height,
+                    useSpring = false,
+                    durationMs = 230L,
+                    useEaseOut = true,
+                    onEnd = { applyOuterShape() },
+                  )
+                } else {
+                  startCornerMorphTransition(startVis = currentVis, target = target)
+                }
+              } else {
+                dismissResizePreview(animateFade = false)
+              }
+              resetGesture()
+              return true
+            }
+            else -> return true
+          }
+        }
+
+        InteractionMode.HANDLE_PENDING -> {
+          velocityTracker?.addMovement(event)
+          when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+              val dx = event.rawX - downRawX
+              val dy = event.rawY - downRawY
+              if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                mode = InteractionMode.HANDLE_DRAG
+                isDraggingHandle = true
+                dismissControlPanel()
+                refreshHandlePillVisual()
+                applyHandleMove(dx, dy)
+              }
+              return true
+            }
+            MotionEvent.ACTION_UP -> {
+              performHapticFeedbackSafe()
+              if (dockEdge != DockEdge.NONE) {
+                popOutFromDock()
+              } else if (!suppressHandleTap) {
+                toggleControlPanel()
+              }
+              resetGesture()
+              return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+              resetGesture()
+              return true
+            }
+            else -> return true
+          }
+        }
+
+        InteractionMode.HANDLE_DRAG -> {
+          velocityTracker?.addMovement(event)
+          when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+              applyHandleMove(event.rawX - downRawX, event.rawY - downRawY)
+              return true
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+              val vt = velocityTracker
+              velocityTracker = null
+              var vx = 0f
+              if (vt != null) {
+                vt.computeCurrentVelocity(1000)
+                vx = vt.xVelocity
+                vt.recycle()
+              }
+              isDraggingHandle = false
+              previewDockEdge = DockEdge.NONE
+              refreshHandlePillVisual()
+              refreshEdgeHandleVisual()
+              settleAfterHandleDrag(vx)
+              resetGesture()
+              return true
+            }
+            else -> return true
+          }
+        }
+
+        InteractionMode.OUTSIDE_BEZEL_TOUCH -> {
+          forwardOutsideTouchToVideo(event)
+          if ((event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+            event.pointerCount <= 1
+          ) {
+            resetGesture()
+          }
+          return true
+        }
+      }
+    }
+
+    private fun detectCornerAt(
+      x: Float,
+      y: Float,
+      w: Int,
+      h: Int,
+      handleHitH: Float,
+    ): ResizeCorner? {
+      val cornerHitX = min(dpF(CORNER_HIT_DP), w * 0.24f)
+      val cornerBottomH = min(dpF(CORNER_HIT_DP), h * 0.26f)
+      val isLeft = x <= cornerHitX
+      val isRight = x >= w - cornerHitX
+      if (!isLeft && !isRight) return null
+      if (y <= handleHitH) {
+        return if (isLeft) ResizeCorner.TOP_LEFT else ResizeCorner.TOP_RIGHT
+      }
+      if (y >= h - cornerBottomH) {
+        return if (isLeft) ResizeCorner.BOTTOM_LEFT else ResizeCorner.BOTTOM_RIGHT
+      }
+      return null
+    }
+
+    private fun applyHandleMove(dx: Float, dy: Float) {
+      val (screenW, screenH) = currentScreenSizePx()
+      val (topInset, bottomInset) = currentVerticalInsetsPx()
+      val margin = dp(12)
+      val peekDuringDrag = FloatingWindowGeometry.defaultPeekWidthPx(density)
+      val visW = startBounds.width
+      val visH = startBounds.height
+      val (nx, ny) = FloatingWindowGeometry.clampDragPosition(
+        x = (startBounds.x + dx).roundToInt(),
+        y = (startBounds.y + dy).roundToInt(),
+        winWidth = visW,
+        winHeight = visH,
+        screenWidth = screenW,
+        screenHeight = screenH,
+        peekWidthPx = peekDuringDrag,
+        topInsetPx = topInset.coerceAtLeast(margin),
+        bottomInsetPx = bottomInset.coerceAtLeast(margin),
+      )
+      val b = currentBleedPx
+      params.x = nx - b
+      params.y = ny - b
+      if (isAttachedToWindow) {
+        runCatching { windowManager.updateViewLayout(this, params) }
+      }
+      val nextPreview = if (dockEdge == DockEdge.NONE) {
+        FloatingWindowGeometry.detectPreviewDockEdge(nx, visW, screenW, density)
+      } else {
+        DockEdge.NONE
+      }
+      if (nextPreview != previewDockEdge) {
+        previewDockEdge = nextPreview
+        if (nextPreview != DockEdge.NONE) {
+          performHapticFeedbackSafe()
+        }
+        refreshHandlePillVisual()
+        refreshEdgeHandleVisual()
+      }
+    }
+
+    private fun applyCornerResizePreview(corner: ResizeCorner, dx: Float, dy: Float) {
+      val (screenW, screenH) = currentScreenSizePx()
+      val (topInset, bottomInset) = currentVerticalInsetsPx()
+      val next = FloatingWindowGeometry.computeCornerResizedBounds(
+        corner = corner,
+        startBounds = startBounds,
+        deltaXPx = dx,
+        deltaYPx = dy,
+        screenWidthPx = screenW,
+        screenHeightPx = screenH,
+        topInsetPx = topInset,
+        bottomInsetPx = bottomInset,
+        density = density,
+        remoteWidth = remoteWidth,
+        remoteHeight = remoteHeight,
+        chromeHeightPx = dp(HANDLE_BAR_DP),
+        marginPx = dp(12),
+      )
+      pendingResizeTarget = next
+      showOrUpdateResizePreview(next)
+    }
+
+    private fun forwardPendingCornerDownToVideo() {
+      val v = videoHost ?: return
+      val vw = v.width.coerceAtLeast(1)
+      val vh = v.height.coerceAtLeast(1)
+      val cardX = downLocalX - currentBleedPx
+      val videoY = downLocalY - currentBleedPx - dpF(HANDLE_BAR_DP.toFloat())
+      if (cardX < 0f || cardX >= vw || videoY < 0f || videoY >= vh) return
+      sendSynthesizedTouchDown(0, cardX, videoY, vw, vh)
+    }
+
+    private fun replayCornerTapToVideo() {
+      val v = videoHost ?: return
+      val vw = v.width.coerceAtLeast(1)
+      val vh = v.height.coerceAtLeast(1)
+      val vx = downLocalX - currentBleedPx
+      val vy = downLocalY - currentBleedPx - dpF(HANDLE_BAR_DP.toFloat())
+      if (vx < 0f || vx >= vw || vy < 0f || vy >= vh) return
+      sendSynthesizedTouchDown(0, vx, vy, vw, vh)
+      val dw = remoteWidth.coerceAtLeast(1)
+      val dh = remoteHeight.coerceAtLeast(1)
+      val sx = ((vx / vw) * dw).roundToInt().coerceIn(0, dw - 1)
+      val sy = ((vy / vh) * dh).roundToInt().coerceIn(0, dh - 1)
+      mainHandler.postDelayed({
+        boundEngine?.sendTouchFrame(
+          listOf(
+            DirectStreamProtocol.TouchContact(
+              id = 0,
+              phase = DirectStreamProtocol.TOUCH_PHASE_UP,
+              x = sx,
+              y = sy,
+            ),
+          ),
+        )
+        touchBoundsFilter.reset()
+      }, 14L)
+    }
+
+    private fun forwardOutsideTouchToVideo(event: MotionEvent) {
+      if (RemoteSessionCoordinator.isViewOnly.value) return
+      val v = videoHost ?: return
+      val vw = v.width.coerceAtLeast(1)
+      val vh = v.height.coerceAtLeast(1)
+      val offsetX = -currentBleedPx.toFloat()
+      val offsetY = -(currentBleedPx + dpF(HANDLE_BAR_DP.toFloat()))
+      val shifted = MotionEvent.obtain(event)
+      shifted.offsetLocation(offsetX, offsetY)
+      try {
+        if (panelExpandedState.value) {
+          dismissControlPanel()
+        }
+        dispatchVideoTouchFrame(shifted, vw, vh)
+      } finally {
+        shifted.recycle()
+      }
+    }
+
+    private fun resetGesture() {
+      mode = InteractionMode.IDLE
+      activeCorner = null
+      isDraggingHandle = false
+      isResizingCorner = false
+      previewDockEdge = DockEdge.NONE
+      velocityTracker?.recycle()
+      velocityTracker = null
+    }
   }
 
-  private fun buildDockPillView(): LinearLayout {
-    val pill = LinearLayout(appContext).apply {
-      orientation = LinearLayout.VERTICAL
-      gravity = Gravity.CENTER
-      setBackgroundColor(Color.argb(232, 22, 25, 34))
-      setPadding(dp(4), dp(8), dp(4), dp(8))
-      visibility = View.GONE
-    }
-
-    val dot = View(appContext).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.rgb(0x22, 0xC5, 0x5E))
-      }
-    }
-    dockDotView = dot
-    pill.addView(
-      dot,
-      LinearLayout.LayoutParams(dp(6), dp(6)).apply {
-        bottomMargin = dp(4)
-      },
-    )
-
-    val arrow = TextView(appContext).apply {
-      text = "‹"
-      setTextColor(Color.rgb(0xF4, 0xF6, 0xFA))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-      typeface = Typeface.DEFAULT_BOLD
-      gravity = Gravity.CENTER
-    }
-    dockArrowView = arrow
-    pill.addView(arrow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-    val hint = TextView(appContext).apply {
-      text = "手机"
-      setTextColor(Color.rgb(0xB4, 0xB9, 0xC4))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-      gravity = Gravity.CENTER
-    }
-    pill.addView(
-      hint,
-      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-        topMargin = dp(2)
-      },
-    )
-
-    return pill
+  private enum class InteractionMode {
+    IDLE,
+    HANDLE_PENDING,
+    HANDLE_DRAG,
+    CORNER_PENDING,
+    CORNER_RESIZE,
+    OUTSIDE_BEZEL_TOUCH,
   }
 
   @SuppressLint("ClickableViewAccessibility")
-  private fun wireWindowInteractions(root: FrameLayout, params: WindowManager.LayoutParams) {
-    val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
-
-    // 1. Video area direct multi-touch + edge gestures + external mouse handling.
-    val video = videoHost
-    video?.setOnTouchListener { v, event ->
-      if (dockEdge != DockEdge.NONE) return@setOnTouchListener false
+  private fun wireVideoInteractions() {
+    val video = videoHost ?: return
+    video.setOnTouchListener { v, event ->
+      if (dockEdge != DockEdge.NONE) {
+        return@setOnTouchListener false
+      }
+      if (panelExpandedState.value) {
+        dismissControlPanel()
+      }
+      if (RemoteSessionCoordinator.isViewOnly.value) {
+        return@setOnTouchListener true
+      }
       if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
         val (rx, ry) = pointerController.moveAbsolute(event.x, event.y, v.width.coerceAtLeast(1), v.height.coerceAtLeast(1))
         when (event.actionMasked) {
@@ -848,8 +1263,11 @@ class InteractiveAndroidFloatingWindow(
       true
     }
 
-    video?.setOnGenericMotionListener { v, event ->
-      if (dockEdge != DockEdge.NONE || !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+    video.setOnGenericMotionListener { v, event ->
+      if (dockEdge != DockEdge.NONE || RemoteSessionCoordinator.isViewOnly.value) {
+        return@setOnGenericMotionListener false
+      }
+      if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
         return@setOnGenericMotionListener false
       }
       val (rx, ry) = pointerController.moveAbsolute(event.x, event.y, v.width.coerceAtLeast(1), v.height.coerceAtLeast(1))
@@ -870,248 +1288,55 @@ class InteractiveAndroidFloatingWindow(
       }
       true
     }
+  }
 
-    // 2. Top bar drag to reposition or drag off left/right screen edge to compact-dock.
-    var topDownRawX = 0f
-    var topDownRawY = 0f
-    var topStartX = 0
-    var topStartY = 0
-    var topDragging = false
-    var topVelocity: VelocityTracker? = null
+  private fun currentVisualBounds(): FloatingWindowGeometry.WindowBounds {
+    val p = layoutParams ?: return FloatingWindowGeometry.WindowBounds(0, 0, 0, 0)
+    val b = currentBleedPx
+    return FloatingWindowGeometry.WindowBounds(
+      x = p.x + b,
+      y = p.y + b,
+      width = (p.width - b * 2).coerceAtLeast(1),
+      height = (p.height - b * 2).coerceAtLeast(1),
+    )
+  }
 
-    topBar?.setOnTouchListener { _, event ->
-      if (dockEdge != DockEdge.NONE) return@setOnTouchListener false
-      when (event.actionMasked) {
-        MotionEvent.ACTION_DOWN -> {
-          boundsAnimator?.cancel()
-          boundsAnimator = null
-          topVelocity?.recycle()
-          topVelocity = VelocityTracker.obtain().apply { addMovement(event) }
-          topDownRawX = event.rawX
-          topDownRawY = event.rawY
-          topStartX = params.x
-          topStartY = params.y
-          topDragging = false
-          true
-        }
-        MotionEvent.ACTION_MOVE -> {
-          topVelocity?.addMovement(event)
-          val dx = event.rawX - topDownRawX
-          val dy = event.rawY - topDownRawY
-          if (!topDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
-            topDragging = true
-          }
-          if (topDragging) {
-            val (screenW, screenH) = currentScreenSizePx()
-            val (topInset, bottomInset) = currentVerticalInsetsPx()
-            val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
-            val margin = dp(12)
-            val (nx, ny) = FloatingWindowGeometry.clampDragPosition(
-              x = (topStartX + dx).roundToInt(),
-              y = (topStartY + dy).roundToInt(),
-              winWidth = params.width,
-              winHeight = params.height,
-              screenWidth = screenW,
-              screenHeight = screenH,
-              peekWidthPx = peekW,
-              topInsetPx = topInset.coerceAtLeast(margin),
-              bottomInsetPx = bottomInset.coerceAtLeast(margin),
-            )
-            params.x = nx
-            params.y = ny
-            if (root.isAttachedToWindow) {
-              runCatching { windowManager.updateViewLayout(root, params) }
-            }
-          }
-          true
-        }
-        MotionEvent.ACTION_UP,
-        MotionEvent.ACTION_CANCEL -> {
-          val vt = topVelocity
-          topVelocity = null
-          var vx = 0f
-          if (vt != null) {
-            vt.addMovement(event)
-            vt.computeCurrentVelocity(1000)
-            vx = vt.xVelocity
-            vt.recycle()
-          }
-          if (topDragging) {
-            topDragging = false
-            settleAfterExpandedDrag(vx)
-          }
-          true
-        }
-        else -> false
-      }
+  private fun setRootBleedPx(nextBleedPx: Int) {
+    val safeNext = nextBleedPx.coerceAtLeast(0)
+    if (currentBleedPx == safeNext) return
+    val card = popupCardView ?: return
+    val root = rootView ?: return
+    val params = layoutParams ?: return
+    val vis = currentVisualBounds()
+    currentBleedPx = safeNext
+    (card.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+      lp.setMargins(safeNext, safeNext, safeNext, safeNext)
+      card.layoutParams = lp
     }
-
-    // 3. Resize grip on bottom-right corner.
-    var resizeDownRawX = 0f
-    var resizeDownRawY = 0f
-    var resizeStartVideoW = 0
-    val gripView = bottomBar?.findViewWithTag<View>(RESIZE_GRIP_TAG)
-    gripView?.setOnTouchListener { _, event ->
-      if (dockEdge != DockEdge.NONE) return@setOnTouchListener false
-      when (event.actionMasked) {
-        MotionEvent.ACTION_DOWN -> {
-          boundsAnimator?.cancel()
-          boundsAnimator = null
-          resizeDownRawX = event.rawX
-          resizeDownRawY = event.rawY
-          resizeStartVideoW = params.width
-          true
-        }
-        MotionEvent.ACTION_MOVE -> {
-          val dx = event.rawX - resizeDownRawX
-          val dy = event.rawY - resizeDownRawY
-          val (screenW, screenH) = currentScreenSizePx()
-          val (topInset, bottomInset) = currentVerticalInsetsPx()
-          val chromePx = dp(CHROME_HEIGHT_DP)
-          val nextSize = FloatingWindowGeometry.computeResizedPopupSize(
-            startVideoWidthPx = resizeStartVideoW,
-            deltaXPx = dx,
-            deltaYPx = dy,
-            screenWidthPx = screenW,
-            screenHeightPx = screenH,
-            density = density,
-            remoteWidth = remoteWidth,
-            remoteHeight = remoteHeight,
-            chromeHeightPx = chromePx,
-          )
-          expandedWidth = nextSize.windowWidth
-          expandedHeight = nextSize.windowHeight
-          val margin = dp(12)
-          val minY = topInset.coerceAtLeast(margin)
-          val maxY = (screenH - expandedHeight - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
-          val (clampedX, _) = FloatingWindowGeometry.clampPosition(
-            x = params.x,
-            y = params.y,
-            winWidth = expandedWidth,
-            winHeight = expandedHeight,
-            screenWidth = screenW,
-            screenHeight = screenH,
-            marginPx = margin,
-          )
-          params.width = expandedWidth
-          params.height = expandedHeight
-          params.x = clampedX
-          params.y = params.y.coerceIn(minY, maxY)
-          lastExpandedX = params.x
-          lastExpandedY = params.y
-          if (root.isAttachedToWindow) {
-            runCatching { windowManager.updateViewLayout(root, params) }
-          }
-          true
-        }
-        MotionEvent.ACTION_UP,
-        MotionEvent.ACTION_CANCEL -> {
-          val (_, screenH) = currentScreenSizePx()
-          val frac = (params.height.toFloat() / screenH.coerceAtLeast(1).toFloat()).coerceIn(0.38f, 0.90f)
-          uiPrefs.edit().putFloat(PREF_POPUP_HEIGHT_FRACTION, frac).apply()
-          true
-        }
-        else -> false
-      }
-    }
-
-    // 4. Compact dock pill: tap restores full window size, vertical slide repositions along edge, inward pull pops out.
-    var pillDownRawX = 0f
-    var pillDownRawY = 0f
-    var pillStartX = 0
-    var pillStartY = 0
-    var pillDragging = false
-    var pillVelocity: VelocityTracker? = null
-
-    dockPillView?.setOnTouchListener { _, event ->
-      if (dockEdge == DockEdge.NONE) return@setOnTouchListener false
-      when (event.actionMasked) {
-        MotionEvent.ACTION_DOWN -> {
-          boundsAnimator?.cancel()
-          boundsAnimator = null
-          pillVelocity?.recycle()
-          pillVelocity = VelocityTracker.obtain().apply { addMovement(event) }
-          pillDownRawX = event.rawX
-          pillDownRawY = event.rawY
-          pillStartX = params.x
-          pillStartY = params.y
-          pillDragging = false
-          true
-        }
-        MotionEvent.ACTION_MOVE -> {
-          pillVelocity?.addMovement(event)
-          val dx = event.rawX - pillDownRawX
-          val dy = event.rawY - pillDownRawY
-          if (!pillDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
-            pillDragging = true
-          }
-          if (pillDragging) {
-            val (screenW, screenH) = currentScreenSizePx()
-            val (topInset, bottomInset) = currentVerticalInsetsPx()
-            val marginY = dp(12)
-            val minY = topInset.coerceAtLeast(marginY)
-            val maxY = (screenH - params.height - bottomInset.coerceAtLeast(marginY)).coerceAtLeast(minY)
-            params.y = (pillStartY + dy).roundToInt().coerceIn(minY, maxY)
-            val pullOffset = if (dockEdge == DockEdge.LEFT) dx.coerceIn(0f, dpF(56f)) else dx.coerceIn(-dpF(56f), 0f)
-            val baseX = if (dockEdge == DockEdge.LEFT) 0 else (screenW - params.width).coerceAtLeast(0)
-            params.x = (baseX + pullOffset).roundToInt()
-            if (root.isAttachedToWindow) {
-              runCatching { windowManager.updateViewLayout(root, params) }
-            }
-          }
-          true
-        }
-        MotionEvent.ACTION_UP,
-        MotionEvent.ACTION_CANCEL -> {
-          val vt = pillVelocity
-          pillVelocity = null
-          var vx = 0f
-          if (vt != null) {
-            vt.addMovement(event)
-            vt.computeCurrentVelocity(1000)
-            vx = vt.xVelocity
-            vt.recycle()
-          }
-          val dx = event.rawX - pillDownRawX
-          val inwardPx = if (dockEdge == DockEdge.LEFT) dx else -dx
-          val inwardVel = if (dockEdge == DockEdge.LEFT) vx else -vx
-          val pullThreshold = dpF(34f)
-          val velThreshold = 450f * density
-          if (!pillDragging || inwardPx >= pullThreshold || inwardVel >= velThreshold) {
-            popOutFromDock()
-          } else {
-            val (screenW, _) = currentScreenSizePx()
-            val restX = if (dockEdge == DockEdge.LEFT) 0 else (screenW - params.width).coerceAtLeast(0)
-            animateWindowBounds(
-              targetX = restX,
-              targetY = params.y,
-              targetW = params.width,
-              targetH = params.height,
-              useSpring = false,
-            )
-          }
-          pillDragging = false
-          true
-        }
-        else -> false
-      }
+    params.x = vis.x - safeNext
+    params.y = vis.y - safeNext
+    params.width = vis.width + safeNext * 2
+    params.height = vis.height + safeNext * 2
+    if (root.isAttachedToWindow) {
+      runCatching { windowManager.updateViewLayout(root, params) }
     }
   }
 
-  private fun settleAfterExpandedDrag(velocityX: Float) {
-    val params = layoutParams ?: return
+  private fun settleAfterHandleDrag(velocityX: Float) {
+    if (layoutParams == null) return
+    val vis = currentVisualBounds()
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
     val margin = dp(12)
+    val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
 
-    val decision = FloatingWindowGeometry.decideReleaseTarget(
-      currentX = params.x,
-      currentY = params.y,
+    val decision = FloatingWindowGeometry.decideAndroidPopupReleaseTarget(
+      currentX = vis.x,
+      currentY = vis.y,
       velocityX = velocityX,
-      wasDocked = DockEdge.NONE,
-      winWidth = params.width,
-      winHeight = params.height,
+      wasDocked = dockEdge,
+      winWidth = vis.width,
+      winHeight = vis.height,
       screenWidth = screenW,
       screenHeight = screenH,
       peekWidthPx = peekW,
@@ -1122,7 +1347,13 @@ class InteractiveAndroidFloatingWindow(
     )
 
     if (decision.dockEdge != DockEdge.NONE) {
-      shrinkToCompactDock(decision.dockEdge, anchorCenterY = params.y + params.height / 2)
+      dockToEdgeMiniature(decision.dockEdge, anchorCenterY = decision.targetY + vis.height / 2)
+      return
+    }
+
+    if (dockEdge != DockEdge.NONE) {
+      val clampedCenterY = decision.targetY + vis.height / 2
+      popOutFromDock(overrideX = decision.targetX, overrideCenterY = clampedCenterY)
       return
     }
 
@@ -1137,58 +1368,64 @@ class InteractiveAndroidFloatingWindow(
     )
   }
 
-  private fun shrinkToCompactDock(edge: DockEdge, anchorCenterY: Int) {
-    val params = layoutParams ?: return
+  private fun dockToEdgeMiniature(edge: DockEdge, anchorCenterY: Int) {
+    if (layoutParams == null) return
+    dismissResizePreview(animateFade = false)
     setImeFocused(false)
     edgeGestureDetector.reset()
     touchBoundsFilter.reset()
-    expandedWidth = params.width
-    expandedHeight = params.height
-    lastExpandedX = params.x
-    lastExpandedY = params.y
+    val vis = currentVisualBounds()
+    if (dockEdge == DockEdge.NONE) {
+      expandedWidth = vis.width
+      expandedHeight = vis.height
+      lastExpandedX = vis.x
+      lastExpandedY = vis.y
+    }
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val dockBounds = FloatingWindowGeometry.computeCompactDockBounds(
+    val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
+    val dockBounds = FloatingWindowGeometry.computeDockedMiniatureBounds(
       edge = edge,
       anchorCenterY = anchorCenterY,
+      expandedWidth = expandedWidth,
+      expandedHeight = expandedHeight,
       screenWidthPx = screenW,
       screenHeightPx = screenH,
       topInsetPx = topInset,
       bottomInsetPx = bottomInset,
       density = density,
+      remoteWidth = remoteWidth,
+      remoteHeight = remoteHeight,
+      chromeHeightPx = 0,
+      scaleFactor = DOCKED_SCALE_FACTOR,
+      peekWidthPx = peekW,
     )
 
     dockEdge = edge
-    topBar?.visibility = View.GONE
-    bottomBar?.visibility = View.GONE
-    statusOverlay?.visibility = View.GONE
-    dockArrowView?.text = if (edge == DockEdge.LEFT) "›" else "‹"
-    applyOuterShape(dockedEdge = edge)
-
-    val pill = dockPillView
-    pill?.alpha = 0f
-    pill?.visibility = View.VISIBLE
-
+    syncDockedChromeVisibility()
+    setRootBleedPx(0)
+    refreshHandlePillVisual()
+    refreshEdgeHandleVisual()
+    refreshStatusOverlay()
     animateWindowBounds(
       targetX = dockBounds.x,
       targetY = dockBounds.y,
       targetW = dockBounds.width,
       targetH = dockBounds.height,
       useSpring = false,
-      onProgress = { f -> pill?.alpha = f },
-      onEnd = { pill?.alpha = 1f },
     )
   }
 
-  private fun popOutFromDock() {
-    val params = layoutParams ?: return
+  private fun popOutFromDock(overrideX: Int? = null, overrideCenterY: Int? = null) {
+    if (layoutParams == null) return
     val prevEdge = dockEdge
     if (prevEdge == DockEdge.NONE) return
+    val vis = currentVisualBounds()
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(CHROME_HEIGHT_DP)
+    val chromePx = dp(HANDLE_BAR_DP)
     if (expandedWidth <= 0 || expandedHeight <= 0) {
       val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
       val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
@@ -1204,9 +1441,10 @@ class InteractiveAndroidFloatingWindow(
       expandedHeight = popupSize.windowHeight
     }
 
+    val centerY = overrideCenterY ?: (vis.y + vis.height / 2)
     val restored = FloatingWindowGeometry.computeRestoredBoundsFromDock(
       edge = prevEdge,
-      pillCenterY = params.y + params.height / 2,
+      pillCenterY = centerY,
       expandedWidth = expandedWidth,
       expandedHeight = expandedHeight,
       screenWidthPx = screenW,
@@ -1216,30 +1454,41 @@ class InteractiveAndroidFloatingWindow(
       marginPx = dp(16),
     )
 
+    val margin = dp(12)
+    val minX = margin
+    val maxX = (screenW - expandedWidth - margin).coerceAtLeast(minX)
+    val targetX = overrideX?.coerceIn(minX, maxX) ?: restored.x
+
     dockEdge = DockEdge.NONE
-    dockPillView?.visibility = View.GONE
-    topBar?.visibility = View.VISIBLE
-    bottomBar?.visibility = View.VISIBLE
-    applyOuterShape(dockedEdge = DockEdge.NONE)
+    syncDockedChromeVisibility()
+    // Apply outer touch bleed before starting the ease-out transition so settled bounds never jump in onEnd.
+    setRootBleedPx(dp(OUTER_GESTURE_BLEED_DP))
+    refreshHandlePillVisual()
+    refreshEdgeHandleVisual()
     refreshStatusOverlay()
 
-    lastExpandedX = restored.x
+    lastExpandedX = targetX
     lastExpandedY = restored.y
     animateWindowBounds(
-      targetX = restored.x,
+      targetX = targetX,
       targetY = restored.y,
       targetW = restored.width,
       targetH = restored.height,
-      useSpring = true,
+      useSpring = false,
+      durationMs = 230L,
+      useEaseOut = true,
+      onEnd = { applyOuterShape() },
     )
   }
 
   private fun applyExpandedSizeForCurrentScreen() {
     val root = rootView ?: return
     val params = layoutParams ?: return
+    dismissResizePreview(animateFade = false)
+    val vis = currentVisualBounds()
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(CHROME_HEIGHT_DP)
+    val chromePx = dp(HANDLE_BAR_DP)
     val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
     val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
       screenWidthPx = screenW,
@@ -1254,15 +1503,25 @@ class InteractiveAndroidFloatingWindow(
     expandedHeight = popupSize.windowHeight
 
     if (dockEdge != DockEdge.NONE) {
-      val dockBounds = FloatingWindowGeometry.computeCompactDockBounds(
+      syncDockedChromeVisibility()
+      val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
+      val dockBounds = FloatingWindowGeometry.computeDockedMiniatureBounds(
         edge = dockEdge,
-        anchorCenterY = params.y + params.height / 2,
+        anchorCenterY = vis.y + vis.height / 2,
+        expandedWidth = expandedWidth,
+        expandedHeight = expandedHeight,
         screenWidthPx = screenW,
         screenHeightPx = screenH,
         topInsetPx = topInset,
         bottomInsetPx = bottomInset,
         density = density,
+        remoteWidth = remoteWidth,
+        remoteHeight = remoteHeight,
+        chromeHeightPx = 0,
+        scaleFactor = DOCKED_SCALE_FACTOR,
+        peekWidthPx = peekW,
       )
+      setRootBleedPx(0)
       params.x = dockBounds.x
       params.y = dockBounds.y
       params.width = dockBounds.width
@@ -1270,14 +1529,16 @@ class InteractiveAndroidFloatingWindow(
       if (root.isAttachedToWindow) {
         runCatching { windowManager.updateViewLayout(root, params) }
       }
+      repositionControlPanelIfOpen()
       return
     }
 
+    syncDockedChromeVisibility()
     boundsAnimator?.cancel()
     boundsAnimator = null
     val margin = dp(12)
-    val centerX = params.x + params.width / 2
-    val centerY = params.y + params.height / 2
+    val centerX = vis.x + vis.width / 2
+    val centerY = vis.y + vis.height / 2
     val minY = topInset.coerceAtLeast(margin)
     val maxY = (screenH - expandedHeight - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
     val (clampedX, clampedY) = FloatingWindowGeometry.clampPosition(
@@ -1289,15 +1550,1036 @@ class InteractiveAndroidFloatingWindow(
       screenHeight = screenH,
       marginPx = margin,
     )
-    params.width = expandedWidth
-    params.height = expandedHeight
-    params.x = clampedX
-    params.y = clampedY.coerceIn(minY, maxY)
-    lastExpandedX = params.x
-    lastExpandedY = params.y
+    val finalX = clampedX
+    val finalY = clampedY.coerceIn(minY, maxY)
+    val b = currentBleedPx
+    params.width = expandedWidth + b * 2
+    params.height = expandedHeight + b * 2
+    params.x = finalX - b
+    params.y = finalY - b
+    lastExpandedX = finalX
+    lastExpandedY = finalY
     if (root.isAttachedToWindow) {
       runCatching { windowManager.updateViewLayout(root, params) }
     }
+    applyOuterShape()
+    repositionControlPanelIfOpen()
+  }
+
+  private fun toggleControlPanel() {
+    if (panelExpandedState.value) {
+      dismissControlPanel()
+    } else {
+      showControlPanel()
+    }
+  }
+
+  private fun computePanelWindowGeometry(
+    anchorVisual: FloatingWindowGeometry.WindowBounds,
+    screenW: Int,
+    screenH: Int,
+    topInset: Int,
+    bottomInset: Int,
+    panelCardW: Int,
+    measuredWindowHeightPx: Int,
+  ): Triple<Int, Int, Boolean> {
+    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val approxCardH = (measuredWindowHeightPx - padPx * 2).coerceAtLeast(dp(200))
+    val cardBounds = FloatingWindowGeometry.computeControlPanelBounds(
+      anchorWinBounds = anchorVisual,
+      panelWidth = panelCardW,
+      panelHeight = approxCardH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      gapPx = dp(10),
+      marginPx = dp(12),
+    )
+    val totalWindowW = panelCardW + padPx * 2
+    val maxWinX = (screenW - totalWindowW).coerceAtLeast(0)
+    val winX = (cardBounds.x - padPx).coerceIn(0, maxWinX)
+    val winY = (cardBounds.y - padPx).coerceAtLeast(0)
+    val opensOnLeft = (cardBounds.x + cardBounds.width / 2) < (anchorVisual.x + anchorVisual.width / 2)
+    return Triple(winX, winY, opensOnLeft)
+  }
+
+  private fun ensureControlPanelMounted(initiallyHidden: Boolean): PanelOverlayContainer? {
+    controlPanelView?.let { existing ->
+      if (existing.isAttachedToWindow) return existing
+      destroyControlPanel()
+    }
+    if (layoutParams == null || !isShowing) return null
+    val anchorVisual = currentVisualBounds()
+
+    val (screenW, screenH) = currentScreenSizePx()
+    val (topInset, bottomInset) = currentVerticalInsetsPx()
+    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val panelWidthDp = ((screenW / density) * 0.72f).coerceIn(256f, 316f)
+    val desiredCardW = (panelWidthDp * density).roundToInt()
+      .coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(200)))
+    val usableScreenH = (screenH - topInset - bottomInset - dp(24)).coerceAtLeast(dp(200))
+    val panelMaxHeightDp = (usableScreenH / density).coerceIn(200f, 560f)
+    val maxMeasureH = (panelMaxHeightDp * density).roundToInt()
+    controlPanelCardWidthPx = desiredCardW
+    controlPanelMaxHeightPx = maxMeasureH
+    panelWidthDpState.floatValue = desiredCardW / density
+    panelMaxHeightDpState.floatValue = panelMaxHeightDp
+
+    val owner = OverlayComposeLifecycleOwner().apply { onCreate() }
+    controlPanelLifecycleOwner = owner
+
+    val composeView = ComposeView(appContext).apply {
+      setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+      setContent {
+        LdqRemoteTheme {
+          val panelExpanded by panelExpandedState
+          val panelOpenEpoch by panelOpenEpochState
+          val opensOnLeft by panelOpensOnLeftState
+          val panelWidthDpCur by panelWidthDpState
+          val panelMaxHeightDpCur by panelMaxHeightDpState
+          val revealAnim = remember { Animatable(0f) }
+          var closingAnim by remember { mutableStateOf(false) }
+
+          LaunchedEffect(panelExpanded, panelOpenEpoch) {
+            if (panelExpanded) {
+              closingAnim = false
+              revealAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                  dampingRatio = 0.74f,
+                  stiffness = 480f,
+                  visibilityThreshold = 0.002f,
+                ),
+              )
+            } else if (revealAnim.value > 0f) {
+              closingAnim = true
+              revealAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(
+                  durationMillis = 185,
+                  easing = FastOutSlowInEasing,
+                ),
+              )
+              closingAnim = false
+              hideControlPanelAfterCloseAnimation()
+            } else {
+              closingAnim = false
+            }
+          }
+
+          val syncedProfile by RemoteSessionCoordinator.activeProfile.collectAsState()
+          val currentProfile = syncedProfile ?: ConnectionProfile(
+            name = currentHostTitle,
+            host = "",
+            hostOs = "android",
+            sessionProtocol = com.ldq.rdp.model.SessionProtocol.DIRECT_STREAM,
+          )
+          val sessionState by RemoteSessionCoordinator.activeSessionState.collectAsState()
+          val resolvedSessionState = sessionState ?: RdpSessionState.Connecting("连接中…")
+          val stats by RemoteSessionCoordinator.activeConnectionStats.collectAsState()
+          val resolvedStats = stats ?: ConnectionStats()
+          val isConnected = resolvedSessionState is RdpSessionState.Connected
+          val muted by RemoteSessionCoordinator.isMuted.collectAsState()
+          val viewOnly by RemoteSessionCoordinator.isViewOnly.collectAsState()
+          val keepUnlocked by RemoteSessionCoordinator.androidKeepUnlocked.collectAsState()
+          val dimScreen by RemoteSessionCoordinator.androidDimScreen.collectAsState()
+          val a11yRunning by RdpInputSessionBridge.accessibilityServiceRunning.collectAsState()
+          val a11yBypassed by RdpInputSessionBridge.accessibilityBypassed.collectAsState()
+          val multiControlEnabled = remember { RdpAccessibilityService.isSamsungMultiControlEnabled(appContext) }
+          val softKbActive by imeFocusedState
+          val showStatsHud by showStatsHudState
+          val isPortrait = appContext.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+
+          var elapsedSeconds by remember { mutableLongStateOf(0L) }
+          var networkLabel by remember { mutableStateOf(resolveActiveNetworkLabel(appContext)) }
+          LaunchedEffect(isConnected, panelExpanded) {
+            if (!isConnected) {
+              elapsedSeconds = 0L
+              return@LaunchedEffect
+            }
+            networkLabel = resolveActiveNetworkLabel(appContext)
+            if (!panelExpanded) return@LaunchedEffect
+            while (true) {
+              delay(1000L)
+              networkLabel = resolveActiveNetworkLabel(appContext)
+              elapsedSeconds += 1L
+            }
+          }
+
+          val dockTransform = resolveControlPanelDockTransform(revealAnim.value, closing = closingAnim)
+          Box(
+            modifier = Modifier
+              .padding(PANEL_SHADOW_PAD_DP.dp)
+              .graphicsLayer {
+                transformOrigin = TransformOrigin(
+                  pivotFractionX = if (opensOnLeft) 1.0f else 0.0f,
+                  pivotFractionY = 0.08f,
+                )
+                scaleX = dockTransform.scaleX
+                scaleY = dockTransform.scaleY
+                alpha = dockTransform.alpha
+              },
+          ) {
+            RemoteSessionControlPanelCard(
+              profile = currentProfile,
+              sessionState = resolvedSessionState,
+              stats = resolvedStats,
+              elapsedSeconds = elapsedSeconds,
+              networkLabel = networkLabel,
+              a11yEnabled = a11yRunning,
+              a11yBypassed = a11yBypassed,
+              multiControlEnabled = multiControlEnabled,
+              isConnected = isConnected,
+              isMuted = muted,
+              viewOnly = viewOnly,
+              isPortraitOrientation = isPortrait,
+              hasOverlayPermission = true,
+              softKeyboardActive = softKbActive,
+              imeVisible = softKbActive,
+              showStatsHud = showStatsHud,
+              onToggleStatsHud = { showStatsHudState.value = it },
+              androidKeepUnlocked = keepUnlocked,
+              androidDimScreen = dimScreen,
+              panelWidth = panelWidthDpCur.dp,
+              panelMaxHeight = panelMaxHeightDpCur.dp,
+              isInteractive = panelExpanded,
+              isFloatingPopupMode = true,
+              openResetToken = panelOpenEpoch,
+              onDismissPanel = { dismissControlPanel() },
+              onDisconnect = {
+                hideControlPanelImmediately()
+                onCloseSession()
+              },
+              onToggleMute = { onToggleMute() },
+              onToggleViewOnly = { RemoteSessionCoordinator.toggleViewOnly() },
+              onToggleSoftKeyboard = { enable -> setImeFocused(enable) },
+              onEnterOrExitFloating = {
+                hideControlPanelImmediately()
+                onReturnFullscreen()
+              },
+              onToggleScreenOrientation = {},
+              onSendWinKey = {
+                if (!RemoteSessionCoordinator.isViewOnly.value) {
+                  boundEngine?.sendWinKeyTap()
+                }
+              },
+              onSendCtrlAltDel = {
+                if (!RemoteSessionCoordinator.isViewOnly.value) {
+                  boundEngine?.sendCtrlAltDel()
+                }
+              },
+              onSendAndroidNav = { action ->
+                RemoteSessionCoordinator.sendAndroidNavAction(action)
+              },
+              onToggleAndroidKeepUnlocked = { enabled -> onToggleKeepUnlocked(enabled) },
+              onToggleAndroidDimScreen = { enabled -> onToggleDimScreen(enabled) },
+              onSyncClipboard = {
+                RemoteSessionCoordinator.syncClipboardToRemote(appContext)
+              },
+              onApplySettings = { updated, reconnectNow ->
+                RemoteSessionCoordinator.applyProfileSettings(appContext, updated, reconnectNow)
+              },
+              onSwitchTransportMode = { targetMode ->
+                RemoteSessionCoordinator.switchTransportMode(appContext, targetMode)
+              },
+              onReconnect = {
+                RemoteSessionCoordinator.reconnectActiveSession()
+              },
+              onOpenFileTransfer = {
+                hideControlPanelImmediately()
+                RemoteSessionCoordinator.launchFullscreenFromFloating(
+                  appContext,
+                  RemoteSessionCoordinator.PendingFullscreenModal.FILE_TRANSFER,
+                )
+              },
+              onOpenPortForwardDialog = { existing ->
+                hideControlPanelImmediately()
+                RemoteSessionCoordinator.launchFullscreenFromFloating(
+                  appContext,
+                  RemoteSessionCoordinator.PendingFullscreenModal.PORT_FORWARD_ADD,
+                  portForwardRule = existing,
+                )
+              },
+              onOpenAccessibilityGuide = {
+                hideControlPanelImmediately()
+                RemoteSessionCoordinator.launchFullscreenFromFloating(
+                  appContext,
+                  RemoteSessionCoordinator.PendingFullscreenModal.ACCESSIBILITY_GUIDE,
+                )
+              },
+              onOpenAccessibilitySettings = {
+                hideControlPanelImmediately()
+                runCatching {
+                  appContext.startActivity(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                  )
+                }
+              },
+              onOpenTouchpadGestureGuide = {
+                hideControlPanelImmediately()
+                RemoteSessionCoordinator.launchFullscreenFromFloating(
+                  appContext,
+                  RemoteSessionCoordinator.PendingFullscreenModal.TOUCHPAD_GUIDE,
+                )
+              },
+              onAndroidSideNavPrefsChanged = {},
+              onLocalTextInputFocusChanged = {},
+            )
+          }
+        }
+      }
+    }
+
+    val totalWindowW = desiredCardW + padPx * 2
+    val initialEstimatedWinH = dp(420).coerceAtMost(maxMeasureH) + padPx * 2
+    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+      anchorVisual = anchorVisual,
+      screenW = screenW,
+      screenH = screenH,
+      topInset = topInset,
+      bottomInset = bottomInset,
+      panelCardW = desiredCardW,
+      measuredWindowHeightPx = initialEstimatedWinH,
+    )
+    panelOpensOnLeftState.value = opensOnLeft
+
+    val panelContainer = PanelOverlayContainer(appContext).apply {
+      clipChildren = false
+      clipToPadding = false
+      visibility = if (initiallyHidden) View.INVISIBLE else View.VISIBLE
+      setViewTreeLifecycleOwner(owner)
+      setViewTreeViewModelStoreOwner(owner)
+      setViewTreeSavedStateRegistryOwner(owner)
+      addView(
+        composeView,
+        FrameLayout.LayoutParams(totalWindowW, FrameLayout.LayoutParams.WRAP_CONTENT),
+      )
+      addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+        if (panelExpandedState.value && (bottom - top) != (oldBottom - oldTop)) {
+          repositionControlPanelIfOpen()
+        }
+      }
+    }
+
+    val flags = if (initiallyHidden) {
+      PANEL_FLAGS_HIDDEN
+    } else {
+      PANEL_FLAGS_VISIBLE
+    }
+    val pParams = WindowManager.LayoutParams(
+      totalWindowW,
+      WindowManager.LayoutParams.WRAP_CONTENT,
+      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+      flags,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP or Gravity.START
+      x = winX
+      y = winY
+      @Suppress("DEPRECATION")
+      softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+    }
+
+    controlPanelView = panelContainer
+    controlPanelParams = pParams
+    windowManager.addView(panelContainer, pParams)
+    owner.onResume()
+    return panelContainer
+  }
+
+  private fun showControlPanel() {
+    if (layoutParams == null || !isShowing) return
+    val anchorVisual = currentVisualBounds()
+    mainHandler.removeCallbacks(prewarmPanelRunnable)
+    mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+    setPopupFocused(true)
+    setImeFocused(false)
+
+    val (screenW, screenH) = currentScreenSizePx()
+    val (topInset, bottomInset) = currentVerticalInsetsPx()
+    val panelWidthDp = ((screenW / density) * 0.72f).coerceIn(256f, 316f)
+    val desiredCardW = (panelWidthDp * density).roundToInt()
+      .coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(200)))
+    val usableScreenH = (screenH - topInset - bottomInset - dp(24)).coerceAtLeast(dp(200))
+    val panelMaxHeightDp = (usableScreenH / density).coerceIn(200f, 560f)
+    controlPanelCardWidthPx = desiredCardW
+    controlPanelMaxHeightPx = (panelMaxHeightDp * density).roundToInt()
+    panelWidthDpState.floatValue = desiredCardW / density
+    panelMaxHeightDpState.floatValue = panelMaxHeightDp
+
+    val container = ensureControlPanelMounted(initiallyHidden = false) ?: return
+    val pParams = controlPanelParams ?: return
+    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val measuredWinH = container.height.takeIf { it > padPx * 2 }
+      ?: (dp(420).coerceAtMost(controlPanelMaxHeightPx) + padPx * 2)
+    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+      anchorVisual = anchorVisual,
+      screenW = screenW,
+      screenH = screenH,
+      topInset = topInset,
+      bottomInset = bottomInset,
+      panelCardW = desiredCardW,
+      measuredWindowHeightPx = measuredWinH,
+    )
+    panelOpensOnLeftState.value = opensOnLeft
+
+    pParams.width = desiredCardW + padPx * 2
+    pParams.x = winX
+    pParams.y = winY
+    pParams.flags = PANEL_FLAGS_VISIBLE
+    container.visibility = View.VISIBLE
+    if (container.isAttachedToWindow) {
+      runCatching { windowManager.updateViewLayout(container, pParams) }
+    }
+
+    panelOpenEpochState.intValue += 1
+    panelExpandedState.value = true
+    refreshHandlePillVisual()
+  }
+
+  private fun repositionControlPanelIfOpen() {
+    val panel = controlPanelView ?: return
+    val pParams = controlPanelParams ?: return
+    if (layoutParams == null || !panel.isAttachedToWindow || !panelExpandedState.value) return
+    val anchorVisual = currentVisualBounds()
+
+    val (screenW, screenH) = currentScreenSizePx()
+    val (topInset, bottomInset) = currentVerticalInsetsPx()
+    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val cardW = controlPanelCardWidthPx.coerceAtLeast(dp(200))
+    val measuredWinH = panel.height.takeIf { it > padPx * 2 }
+      ?: (dp(420).coerceAtMost(controlPanelMaxHeightPx.coerceAtLeast(dp(200))) + padPx * 2)
+    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+      anchorVisual = anchorVisual,
+      screenW = screenW,
+      screenH = screenH,
+      topInset = topInset,
+      bottomInset = bottomInset,
+      panelCardW = cardW,
+      measuredWindowHeightPx = measuredWinH,
+    )
+    panelOpensOnLeftState.value = opensOnLeft
+    if (pParams.x != winX || pParams.y != winY) {
+      pParams.x = winX
+      pParams.y = winY
+      runCatching { windowManager.updateViewLayout(panel, pParams) }
+    }
+  }
+
+  private fun dismissControlPanel() {
+    if (!panelExpandedState.value) return
+    panelExpandedState.value = false
+    // Release focus & outside-touch interception immediately while the closing spring/tween plays.
+    val panel = controlPanelView
+    val pParams = controlPanelParams
+    if (panel != null && pParams != null && panel.isAttachedToWindow) {
+      pParams.flags = PANEL_FLAGS_HIDDEN
+      runCatching { windowManager.updateViewLayout(panel, pParams) }
+    }
+    refreshHandlePillVisual()
+  }
+
+  private fun hideControlPanelAfterCloseAnimation() {
+    if (panelExpandedState.value) return
+    val panel = controlPanelView ?: return
+    val pParams = controlPanelParams ?: return
+    pParams.flags = PANEL_FLAGS_HIDDEN
+    panel.visibility = View.INVISIBLE
+    if (panel.isAttachedToWindow) {
+      runCatching { windowManager.updateViewLayout(panel, pParams) }
+    }
+  }
+
+  private fun hideControlPanelImmediately() {
+    panelExpandedState.value = false
+    val panel = controlPanelView
+    val pParams = controlPanelParams
+    if (panel != null && pParams != null) {
+      pParams.flags = PANEL_FLAGS_HIDDEN
+      panel.visibility = View.INVISIBLE
+      if (panel.isAttachedToWindow) {
+        runCatching { windowManager.updateViewLayout(panel, pParams) }
+      }
+    }
+    refreshHandlePillVisual()
+  }
+
+  private fun destroyControlPanel() {
+    panelExpandedState.value = false
+    val panel = controlPanelView ?: return
+    val owner = controlPanelLifecycleOwner
+    controlPanelView = null
+    controlPanelParams = null
+    controlPanelLifecycleOwner = null
+    panel.animate().cancel()
+    if (panel.isAttachedToWindow) {
+      runCatching { windowManager.removeViewImmediate(panel) }
+    }
+    owner?.onDestroy()
+    refreshHandlePillVisual()
+  }
+
+  private inner class PanelOverlayContainer(context: Context) : FrameLayout(context) {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+      if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && panelExpandedState.value) {
+        lastPanelOutsideDismissMs = SystemClock.uptimeMillis()
+        dismissControlPanel()
+        mainHandler.removeCallbacks(outsideFocusCheckRunnable)
+        mainHandler.post(outsideFocusCheckRunnable)
+        return false
+      }
+      return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+      if (panelExpandedState.value && event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+        dismissControlPanel()
+        return true
+      }
+      return super.dispatchKeyEvent(event)
+    }
+  }
+
+  private class OverlayComposeLifecycleOwner :
+    LifecycleOwner,
+    ViewModelStoreOwner,
+    SavedStateRegistryOwner {
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val store = ViewModelStore()
+    private val savedStateController = SavedStateRegistryController.create(this)
+
+    override val lifecycle: Lifecycle
+      get() = lifecycleRegistry
+
+    override val viewModelStore: ViewModelStore
+      get() = store
+
+    override val savedStateRegistry: SavedStateRegistry
+      get() = savedStateController.savedStateRegistry
+
+    fun onCreate() {
+      savedStateController.performRestore(null)
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+    }
+
+    fun onResume() {
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+    }
+
+    fun onDestroy() {
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+      lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+      store.clear()
+    }
+  }
+
+  private fun setPopupFocused(focused: Boolean) {
+    if (isPopupFocused == focused) return
+    isPopupFocused = focused
+    refreshHandlePillVisual()
+  }
+
+  private fun refreshHandlePillVisual() {
+    val pillBg = handlePillDrawable ?: return
+    val color = when {
+      previewDockEdge != DockEdge.NONE -> COLOR_PILL_DOCK_PRIMED
+      isResizingCorner -> COLOR_PILL_UNFOCUSED
+      (controlPanelView != null && panelExpandedState.value) || isDraggingHandle -> COLOR_PILL_ACTIVE
+      connectionCanReconnect -> Color.rgb(0xEF, 0x44, 0x44)
+      connectionStatusVisible && !connectionIsActive -> Color.rgb(0xF5, 0x9E, 0x0B)
+      !isPopupFocused -> COLOR_PILL_UNFOCUSED
+      else -> COLOR_PILL_IDLE
+    }
+    pillBg.setColor(color)
+  }
+
+  private fun syncDockedChromeVisibility() {
+    val isDocked = dockEdge != DockEdge.NONE
+    handleBar?.visibility = if (isDocked) View.GONE else View.VISIBLE
+  }
+
+  private fun refreshEdgeHandleVisual() {
+    val handle = edgeHandleView ?: return
+    val activeEdge = when {
+      previewDockEdge != DockEdge.NONE -> previewDockEdge
+      dockEdge != DockEdge.NONE -> dockEdge
+      else -> DockEdge.NONE
+    }
+    if (activeEdge == DockEdge.NONE) {
+      handle.visibility = View.GONE
+      return
+    }
+    val lp = (handle.layoutParams as? FrameLayout.LayoutParams) ?: return
+    if (activeEdge == DockEdge.LEFT) {
+      lp.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+      lp.marginStart = 0
+      lp.marginEnd = dp(5)
+    } else {
+      lp.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+      lp.marginStart = dp(5)
+      lp.marginEnd = 0
+    }
+    handle.layoutParams = lp
+    handle.setImageDrawable(createEdgeChevronDrawable(pointingRight = activeEdge == DockEdge.LEFT))
+    handle.alpha = if (dockEdge != DockEdge.NONE) 1f else 0.78f
+    handle.visibility = View.VISIBLE
+  }
+
+  private inner class ResizePreviewOverlayView(context: Context) : View(context) {
+    private var targetBounds: FloatingWindowGeometry.WindowBounds? = null
+    private var morphCardBounds: RectF? = null
+    private var morphBitmap: Bitmap? = null
+    private var morphPillColor: Int = COLOR_PILL_IDLE
+    private var previewFadeAlpha: Float = 1f
+    private var onMorphFrameZeroDrawn: (() -> Unit)? = null
+
+    private val rectF = RectF()
+    private val cardRectF = RectF()
+    private val handleRectF = RectF()
+    private val pillRectF = RectF()
+    private val videoRectF = RectF()
+    private val clipPath = Path()
+    private val cardClipPath = Path()
+    private val screenLoc = IntArray(2)
+    private val strokePx = dpF(2.6f).coerceAtLeast(2f)
+    private val hairlineStrokePx = dpF(1f).coerceAtLeast(1f)
+    private val cornerRadiusPx = dpF(OUTER_CORNER_DP)
+    private val handleBarHeightPx = dpF(HANDLE_BAR_DP.toFloat())
+    private val handlePillWidthPx = dpF(HANDLE_PILL_WIDTH_DP.toFloat())
+    private val handlePillHeightPx = dpF(HANDLE_PILL_HEIGHT_DP.toFloat())
+    private val handlePillCornerPx = dpF(3f)
+
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.argb(255, 20, 22, 26)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        setShadowLayer(dpF(9f), 0f, dpF(2f), Color.argb(44, 0, 0, 0))
+      }
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.argb(38, 0, 0, 0)
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = strokePx
+      color = Color.argb(216, 94, 98, 104)
+    }
+    private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.rgb(0x16, 0x18, 0x1E)
+    }
+    private val handleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.rgb(0x28, 0x2A, 0x2F)
+    }
+    private val handlePillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = COLOR_PILL_IDLE
+    }
+    private val videoBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.BLACK
+    }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val cardStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = hairlineStrokePx
+      color = Color.argb(64, 255, 255, 255)
+    }
+
+    fun updateTarget(bounds: FloatingWindowGeometry.WindowBounds) {
+      targetBounds = bounds
+      morphCardBounds = null
+      morphBitmap = null
+      previewFadeAlpha = 1f
+      onMorphFrameZeroDrawn = null
+      invalidate()
+    }
+
+    fun startMorph(
+      startBounds: FloatingWindowGeometry.WindowBounds,
+      target: FloatingWindowGeometry.WindowBounds,
+      bitmap: Bitmap?,
+      pillColor: Int,
+      onFrameZero: () -> Unit,
+    ) {
+      targetBounds = target
+      morphBitmap = bitmap
+      morphPillColor = pillColor
+      previewFadeAlpha = 1f
+      onMorphFrameZeroDrawn = onFrameZero
+      val card = morphCardBounds ?: RectF().also { morphCardBounds = it }
+      card.set(
+        startBounds.x.toFloat(),
+        startBounds.y.toFloat(),
+        (startBounds.x + startBounds.width).toFloat(),
+        (startBounds.y + startBounds.height).toFloat(),
+      )
+      invalidate()
+    }
+
+    fun updateMorphFrame(left: Float, top: Float, right: Float, bottom: Float, previewAlpha: Float) {
+      val card = morphCardBounds ?: RectF().also { morphCardBounds = it }
+      card.set(left, top, right, bottom)
+      previewFadeAlpha = previewAlpha.coerceIn(0f, 1f)
+      invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+      getLocationOnScreen(screenLoc)
+      val ox = -screenLoc[0].toFloat()
+      val oy = -screenLoc[1].toFloat()
+
+      val b = targetBounds
+      val fade = previewFadeAlpha
+      if (b != null && b.width > 0 && b.height > 0 && fade > 0.01f) {
+        rectF.set(b.x + ox, b.y + oy, b.x + ox + b.width, b.y + oy + b.height)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          shadowPaint.setShadowLayer(dpF(9f), 0f, dpF(2f), Color.argb((44 * fade).roundToInt(), 0, 0, 0))
+          clipPath.reset()
+          clipPath.addRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+          val save = canvas.save()
+          canvas.clipOutPath(clipPath)
+          canvas.drawRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, shadowPaint)
+          canvas.restoreToCount(save)
+        }
+        fillPaint.alpha = (38 * fade).roundToInt()
+        canvas.drawRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, fillPaint)
+
+        val inset = strokePx * 0.5f
+        rectF.inset(inset, inset)
+        val strokeRadius = (cornerRadiusPx - inset).coerceAtLeast(1f)
+        strokePaint.alpha = (216 * fade).roundToInt()
+        canvas.drawRoundRect(rectF, strokeRadius, strokeRadius, strokePaint)
+      }
+
+      val card = morphCardBounds
+      if (card != null && card.width() > 0f && card.height() > 0f) {
+        cardRectF.set(card.left + ox, card.top + oy, card.right + ox, card.bottom + oy)
+        val save = canvas.save()
+        cardClipPath.reset()
+        cardClipPath.addRoundRect(cardRectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+        canvas.clipPath(cardClipPath)
+
+        canvas.drawRect(cardRectF, cardBgPaint)
+
+        val barBottom = (cardRectF.top + handleBarHeightPx).coerceAtMost(cardRectF.bottom)
+        handleRectF.set(cardRectF.left, cardRectF.top, cardRectF.right, barBottom)
+        canvas.drawRect(handleRectF, handleBgPaint)
+
+        val pillW = min(handlePillWidthPx, (handleRectF.width() * 0.6f).coerceAtLeast(1f))
+        val pillH = min(handlePillHeightPx, handleRectF.height())
+        val pillL = handleRectF.centerX() - pillW * 0.5f
+        val pillT = handleRectF.centerY() - pillH * 0.5f
+        pillRectF.set(pillL, pillT, pillL + pillW, pillT + pillH)
+        handlePillPaint.color = morphPillColor
+        canvas.drawRoundRect(pillRectF, handlePillCornerPx, handlePillCornerPx, handlePillPaint)
+
+        if (barBottom < cardRectF.bottom) {
+          videoRectF.set(cardRectF.left, barBottom, cardRectF.right, cardRectF.bottom)
+          val bmp = morphBitmap?.takeIf { !it.isRecycled }
+          if (bmp != null) {
+            canvas.drawBitmap(bmp, null, videoRectF, bitmapPaint)
+          } else {
+            canvas.drawRect(videoRectF, videoBgPaint)
+          }
+        }
+        canvas.restoreToCount(save)
+
+        val borderInset = hairlineStrokePx * 0.5f
+        cardRectF.inset(borderInset, borderInset)
+        canvas.drawRoundRect(
+          cardRectF,
+          (cornerRadiusPx - borderInset).coerceAtLeast(1f),
+          (cornerRadiusPx - borderInset).coerceAtLeast(1f),
+          cardStrokePaint,
+        )
+      }
+
+      val frameZeroCb = onMorphFrameZeroDrawn
+      if (frameZeroCb != null) {
+        onMorphFrameZeroDrawn = null
+        postOnAnimation { frameZeroCb() }
+      }
+    }
+  }
+
+  private fun cancelActiveCornerMorph() {
+    cornerMorphGeneration++
+    val anim = cornerMorphAnimator
+    cornerMorphAnimator = null
+    anim?.cancel()
+    rootView?.visibility = View.VISIBLE
+    popupCardView?.alpha = 1f
+    rootView?.alpha = 1f
+    val bmp = cornerMorphBitmap
+    cornerMorphBitmap = null
+    if (bmp != null && !bmp.isRecycled) {
+      bmp.recycle()
+    }
+  }
+
+  private fun setResizePreviewTouchableDuringMorph(preview: ResizePreviewOverlayView, touchable: Boolean) {
+    val p = resizePreviewParams ?: return
+    val targetFlags = if (touchable) {
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+    } else {
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+    }
+    if (p.flags != targetFlags) {
+      p.flags = targetFlags
+      if (preview.isAttachedToWindow) {
+        runCatching { windowManager.updateViewLayout(preview, p) }
+      }
+    }
+  }
+
+  private fun startCornerMorphTransition(
+    startVis: FloatingWindowGeometry.WindowBounds,
+    target: FloatingWindowGeometry.WindowBounds,
+  ) {
+    // Morph anchored-opposite corner resizes on the static full-screen canvas so WindowManager setPosition never races buffer relayouts.
+    cancelActiveCornerMorph()
+    val morphGen = ++cornerMorphGeneration
+    fadingResizePreviewView?.let { fading ->
+      fadingResizePreviewView = null
+      fading.animate().cancel()
+      if (fading.isAttachedToWindow) {
+        runCatching { windowManager.removeViewImmediate(fading) }
+      }
+    }
+
+    val existing = resizePreviewView
+    val preview = if (existing != null && existing.isAttachedToWindow) {
+      existing.animate().cancel()
+      existing.alpha = 1f
+      existing
+    } else {
+      showOrUpdateResizePreview(target)
+      resizePreviewView ?: run {
+        animateWindowBounds(
+          targetX = target.x,
+          targetY = target.y,
+          targetW = target.width,
+          targetH = target.height,
+          useSpring = false,
+          durationMs = 230L,
+          useEaseOut = true,
+          onEnd = { applyOuterShape() },
+        )
+        return
+      }
+    }
+    // Remove FLAG_NOT_TOUCHABLE temporarily during morph so Android 12+ does not cap overlay alpha to 0.8f.
+    setResizePreviewTouchableDuringMorph(preview, touchable = true)
+
+    val tv = textureView
+    val videoSnap = if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0 && !connectionStatusVisible) {
+      runCatching { tv.getBitmap() }.getOrNull()
+    } else {
+      null
+    }
+    cornerMorphBitmap = videoSnap
+    val pillColor = handlePillDrawable?.color?.defaultColor ?: COLOR_PILL_IDLE
+
+    var rootMovedToTarget = false
+    fun moveRootOnceToTarget() {
+      if (rootMovedToTarget) return
+      rootMovedToTarget = true
+      val r = rootView ?: return
+      val p = layoutParams ?: return
+      val b = currentBleedPx
+      p.x = target.x - b
+      p.y = target.y - b
+      p.width = target.width + b * 2
+      p.height = target.height + b * 2
+      popupCardView?.alpha = 0f
+      // Relayout once while invisible so WindowManager snaps frame without starting MoveAnimationSpec leash.
+      r.visibility = View.INVISIBLE
+      if (r.isAttachedToWindow) {
+        runCatching { windowManager.updateViewLayout(r, p) }
+      }
+      applyOuterShape()
+      r.postOnAnimation {
+        if (cornerMorphGeneration != morphGen) return@postOnAnimation
+        r.postOnAnimation {
+          if (cornerMorphGeneration != morphGen) return@postOnAnimation
+          r.visibility = View.VISIBLE
+          applyOuterShape()
+        }
+      }
+    }
+
+    val startL = startVis.x.toFloat()
+    val startT = startVis.y.toFloat()
+    val startR = (startVis.x + startVis.width).toFloat()
+    val startB = (startVis.y + startVis.height).toFloat()
+    val targetL = target.x.toFloat()
+    val targetT = target.y.toFloat()
+    val targetR = (target.x + target.width).toFloat()
+    val targetB = (target.y + target.height).toFloat()
+
+    preview.startMorph(
+      startBounds = startVis,
+      target = target,
+      bitmap = videoSnap,
+      pillColor = pillColor,
+      onFrameZero = {
+        if (resizePreviewView === preview) {
+          moveRootOnceToTarget()
+        }
+      },
+    )
+
+    cornerMorphAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+      duration = 230L
+      interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+      var cancelled = false
+      addUpdateListener { anim ->
+        if (resizePreviewView !== preview) return@addUpdateListener
+        val f = anim.animatedValue as Float
+        val l = startL + (targetL - startL) * f
+        val t = startT + (targetT - startT) * f
+        val rEdge = startR + (targetR - startR) * f
+        val bEdge = startB + (targetB - startB) * f
+        val fade = (1f - (f / 0.60f)).coerceIn(0f, 1f)
+        preview.updateMorphFrame(l, t, rEdge, bEdge, fade)
+      }
+      addListener(
+        object : AnimatorListenerAdapter() {
+          override fun onAnimationCancel(animation: Animator) {
+            cancelled = true
+          }
+
+          override fun onAnimationEnd(animation: Animator) {
+            if (cancelled) return
+            if (cornerMorphAnimator === animation) {
+              cornerMorphAnimator = null
+            }
+            moveRootOnceToTarget()
+            rootView?.visibility = View.VISIBLE
+            popupCardView?.alpha = 1f
+            applyOuterShape()
+            preview.postOnAnimation {
+              if (resizePreviewView === preview) {
+                resizePreviewView = null
+                resizePreviewParams = null
+              }
+              if (preview.isAttachedToWindow) {
+                runCatching { windowManager.removeViewImmediate(preview) }
+              }
+              val bmp = cornerMorphBitmap
+              cornerMorphBitmap = null
+              if (bmp != null && !bmp.isRecycled) {
+                bmp.recycle()
+              }
+            }
+          }
+        },
+      )
+      start()
+    }
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun showOrUpdateResizePreview(target: FloatingWindowGeometry.WindowBounds) {
+    fadingResizePreviewView?.let { fading ->
+      fadingResizePreviewView = null
+      fading.animate().cancel()
+      if (fading.isAttachedToWindow) {
+        runCatching { windowManager.removeViewImmediate(fading) }
+      }
+    }
+    val existing = resizePreviewView
+    if (existing != null && existing.isAttachedToWindow) {
+      existing.animate().cancel()
+      existing.alpha = 1f
+      setResizePreviewTouchableDuringMorph(existing, touchable = false)
+      existing.updateTarget(target)
+      return
+    }
+    if (existing != null) {
+      resizePreviewView = null
+      resizePreviewParams = null
+    }
+
+    // Draw the resize outline on a static screen-sized overlay so WindowManager surface resizing never stretches strokes or clips shadows.
+    val (screenW, screenH) = currentScreenSizePx()
+    val view = ResizePreviewOverlayView(appContext).apply {
+      updateTarget(target)
+      setOnTouchListener { _, ev ->
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+          dismissResizePreview(animateFade = false)
+        }
+        false
+      }
+    }
+    val pParams = WindowManager.LayoutParams(
+      screenW,
+      screenH,
+      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP or Gravity.START
+      x = 0
+      y = 0
+      windowAnimations = 0
+    }
+    resizePreviewView = view
+    resizePreviewParams = pParams
+    windowManager.addView(view, pParams)
+  }
+
+  private fun dismissResizePreview(animateFade: Boolean) {
+    if (!animateFade) {
+      cancelActiveCornerMorph()
+      fadingResizePreviewView?.let { fading ->
+        fadingResizePreviewView = null
+        fading.animate().cancel()
+        if (fading.isAttachedToWindow) {
+          runCatching { windowManager.removeViewImmediate(fading) }
+        }
+      }
+    }
+    val preview = resizePreviewView ?: return
+    resizePreviewView = null
+    resizePreviewParams = null
+    preview.animate().cancel()
+    if (!animateFade) {
+      if (preview.isAttachedToWindow) {
+        runCatching { windowManager.removeViewImmediate(preview) }
+      }
+      return
+    }
+    fadingResizePreviewView = preview
+    preview.animate()
+      .alpha(0f)
+      .setDuration(140L)
+      .withEndAction {
+        if (fadingResizePreviewView === preview) {
+          fadingResizePreviewView = null
+        }
+        if (preview.isAttachedToWindow) {
+          runCatching { windowManager.removeViewImmediate(preview) }
+        }
+      }
+      .start()
   }
 
   private fun animateWindowBounds(
@@ -1306,35 +2588,45 @@ class InteractiveAndroidFloatingWindow(
     targetW: Int,
     targetH: Int,
     useSpring: Boolean,
+    durationMs: Long = if (useSpring) 260L else 220L,
+    useEaseOut: Boolean = false,
     onProgress: ((Float) -> Unit)? = null,
     onEnd: (() -> Unit)? = null,
   ) {
     val root = rootView ?: return
     val params = layoutParams ?: return
+    syncDockedChromeVisibility()
+    cancelActiveCornerMorph()
     boundsAnimator?.cancel()
+
+    val b = currentBleedPx
+    val winTargetX = targetX - b
+    val winTargetY = targetY - b
+    val winTargetW = targetW + b * 2
+    val winTargetH = targetH + b * 2
 
     val startX = params.x
     val startY = params.y
     val startW = params.width
     val startH = params.height
-    if (startX == targetX && startY == targetY && startW == targetW && startH == targetH) {
+    if (startX == winTargetX && startY == winTargetY && startW == winTargetW && startH == winTargetH) {
       onEnd?.invoke()
       return
     }
 
     boundsAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-      duration = if (useSpring) 260L else 220L
-      interpolator = if (useSpring) {
-        OvershootInterpolator(0.55f)
-      } else {
-        DecelerateInterpolator(2.1f)
+      duration = durationMs
+      interpolator = when {
+        useSpring -> OvershootInterpolator(0.55f)
+        useEaseOut -> PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        else -> DecelerateInterpolator(2.1f)
       }
       addUpdateListener { anim ->
         val f = anim.animatedValue as Float
-        params.x = (startX + (targetX - startX) * f).roundToInt()
-        params.y = (startY + (targetY - startY) * f).roundToInt()
-        params.width = (startW + (targetW - startW) * f).roundToInt().coerceAtLeast(1)
-        params.height = (startH + (targetH - startH) * f).roundToInt().coerceAtLeast(1)
+        params.x = (startX + (winTargetX - startX) * f).roundToInt()
+        params.y = (startY + (winTargetY - startY) * f).roundToInt()
+        params.width = (startW + (winTargetW - startW) * f).roundToInt().coerceAtLeast(1)
+        params.height = (startH + (winTargetH - startH) * f).roundToInt().coerceAtLeast(1)
         onProgress?.invoke(f.coerceIn(0f, 1f))
         if (root.isAttachedToWindow) {
           runCatching { windowManager.updateViewLayout(root, params) }
@@ -1359,6 +2651,7 @@ class InteractiveAndroidFloatingWindow(
     val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 
     imeFocused = enable
+    imeFocusedState.value = enable
     if (enable) {
       params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -1379,13 +2672,13 @@ class InteractiveAndroidFloatingWindow(
       proxy.isFocusable = false
       proxy.isFocusableInTouchMode = false
       imm?.hideSoftInputFromWindow(proxy.windowToken, 0)
-      params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
-        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+      params.flags = params.flags or
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
       if (root.isAttachedToWindow) {
         runCatching { windowManager.updateViewLayout(root, params) }
       }
     }
-    refreshToolbarVisuals()
   }
 
   private fun dispatchVideoTouchFrame(event: MotionEvent, vwPx: Int, vhPx: Int) {
@@ -1421,59 +2714,23 @@ class InteractiveAndroidFloatingWindow(
     )
   }
 
-  private fun applyOuterShape(dockedEdge: DockEdge) {
-    val root = rootView ?: return
+  private fun applyOuterShape() {
+    val card = popupCardView ?: return
     val r = dpF(OUTER_CORNER_DP)
-    val pillR = dpF(16f)
-    val radii = when (dockedEdge) {
-      DockEdge.LEFT -> floatArrayOf(0f, 0f, pillR, pillR, pillR, pillR, 0f, 0f)
-      DockEdge.RIGHT -> floatArrayOf(pillR, pillR, 0f, 0f, 0f, 0f, pillR, pillR)
-      DockEdge.NONE -> floatArrayOf(r, r, r, r, r, r, r, r)
-    }
-    outerBgDrawable?.cornerRadii = radii
-    root.outlineProvider = object : ViewOutlineProvider() {
+    outerBgDrawable?.cornerRadius = r
+    card.outlineProvider = object : ViewOutlineProvider() {
       override fun getOutline(view: View, outline: Outline) {
-        if (view.width <= 0 || view.height <= 0) return
-        when (dockedEdge) {
-          DockEdge.LEFT -> outline.setRoundRect(-pillR.roundToInt(), 0, view.width, view.height, pillR)
-          DockEdge.RIGHT -> outline.setRoundRect(0, 0, view.width + pillR.roundToInt(), view.height, pillR)
-          DockEdge.NONE -> outline.setRoundRect(0, 0, view.width, view.height, r)
+        if (view.width > 0 && view.height > 0) {
+          outline.setRoundRect(0, 0, view.width, view.height, r)
         }
       }
     }
-    root.invalidateOutline()
-  }
-
-  private fun refreshToolbarVisuals() {
-    styleToggleIconButton(keepUnlockedBtn, keepUnlockedActive, Color.rgb(0x22, 0xC5, 0x5E))
-    styleToggleIconButton(dimScreenBtn, dimScreenActive, Color.rgb(0xF5, 0x9E, 0x0B))
-    styleToggleIconButton(keyboardBtn, imeFocused, Color.rgb(0x38, 0xBD, 0xF8))
-  }
-
-  private fun styleToggleIconButton(btn: ImageButton?, active: Boolean, activeColor: Int) {
-    val b = btn ?: return
-    val bg = b.background as? GradientDrawable ?: return
-    if (active) {
-      bg.setColor(Color.argb(66, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor)))
-      b.setColorFilter(activeColor)
-    } else {
-      bg.setColor(Color.TRANSPARENT)
-      b.clearColorFilter()
-    }
+    card.invalidateOutline()
   }
 
   private fun refreshStatusOverlay() {
-    val dotBg = statusDotView?.background as? GradientDrawable
-    val dotColor = when {
-      connectionIsActive -> Color.rgb(0x22, 0xC5, 0x5E)
-      connectionCanReconnect -> Color.rgb(0xEF, 0x44, 0x44)
-      else -> Color.rgb(0xF5, 0x9E, 0x0B)
-    }
-    dotBg?.setColor(dotColor)
-    (dockDotView?.background as? GradientDrawable)?.setColor(dotColor)
-
     val overlay = statusOverlay ?: return
-    if (dockEdge != DockEdge.NONE || !connectionStatusVisible) {
+    if (!connectionStatusVisible || dockEdge != DockEdge.NONE) {
       overlay.visibility = View.GONE
       return
     }
@@ -1686,24 +2943,6 @@ class InteractiveAndroidFloatingWindow(
     }
   }
 
-  private fun createBarIconButton(
-    icon: Drawable,
-    desc: String,
-    onClick: () -> Unit,
-  ): ImageButton {
-    return ImageButton(appContext).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.TRANSPARENT)
-      }
-      setImageDrawable(icon)
-      scaleType = ImageView.ScaleType.CENTER_INSIDE
-      setPadding(dp(5), dp(5), dp(5), dp(5))
-      contentDescription = desc
-      setOnClickListener { onClick() }
-    }
-  }
-
   private fun currentScreenSizePx(): Pair<Int, Int> {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       val bounds = windowManager.currentWindowMetrics.bounds
@@ -1734,149 +2973,67 @@ class InteractiveAndroidFloatingWindow(
 
   private fun dpF(v: Float): Float = v * density
 
-  private fun createKeepUnlockedDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    canvas.drawRoundRect(
-      RectF(s * 0.22f, s * 0.44f, s * 0.78f, s * 0.84f),
-      s * 0.10f,
-      s * 0.10f,
-      p,
-    )
-    val shackle = Path().apply {
-      moveTo(s * 0.34f, s * 0.44f)
-      lineTo(s * 0.34f, s * 0.29f)
-      arcTo(RectF(s * 0.34f, s * 0.15f, s * 0.68f, s * 0.43f), 180f, 150f, false)
-    }
-    canvas.drawPath(shackle, p)
-  }
-
-  private fun createDimBrightnessDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    val arc = Path().apply {
-      addArc(RectF(s * 0.28f, s * 0.22f, s * 0.78f, s * 0.78f), 45f, 235f)
-    }
-    canvas.drawPath(arc, p)
-    canvas.drawCircle(s * 0.48f, s * 0.50f, s * 0.18f, p)
-  }
-
-  private fun createKeyboardDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    canvas.drawRoundRect(RectF(s * 0.12f, s * 0.24f, s * 0.88f, s * 0.76f), s * 0.09f, s * 0.09f, p)
-    canvas.drawLine(s * 0.25f, s * 0.42f, s * 0.40f, s * 0.42f, p)
-    canvas.drawLine(s * 0.52f, s * 0.42f, s * 0.75f, s * 0.42f, p)
-    canvas.drawLine(s * 0.30f, s * 0.60f, s * 0.70f, s * 0.60f, p)
-  }
-
-  private fun createSpeakerDrawable(muted: Boolean): Drawable = drawIcon { canvas, s ->
-    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+  private fun createEdgeChevronDrawable(pointingRight: Boolean): Drawable {
+    val px = dp(14).coerceAtLeast(24)
+    val bmp = createBitmap(px, px)
+    val canvas = Canvas(bmp)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.rgb(236, 240, 246)
-      style = Paint.Style.FILL
-    }
-    val cone = Path().apply {
-      moveTo(s * 0.16f, s * 0.40f)
-      lineTo(s * 0.32f, s * 0.40f)
-      lineTo(s * 0.52f, s * 0.22f)
-      lineTo(s * 0.52f, s * 0.78f)
-      lineTo(s * 0.32f, s * 0.60f)
-      lineTo(s * 0.16f, s * 0.60f)
-      close()
-    }
-    canvas.drawPath(cone, fill)
-    val wave = strokePaint(s * 0.085f)
-    if (muted) {
-      canvas.drawLine(s * 0.63f, s * 0.38f, s * 0.85f, s * 0.62f, wave)
-      canvas.drawLine(s * 0.85f, s * 0.38f, s * 0.63f, s * 0.62f, wave)
-    } else {
-      canvas.drawArc(RectF(s * 0.46f, s * 0.35f, s * 0.71f, s * 0.65f), -48f, 96f, false, wave)
-      canvas.drawArc(RectF(s * 0.46f, s * 0.23f, s * 0.84f, s * 0.77f), -50f, 100f, false, wave)
-    }
-  }
-
-  private fun createFullscreenDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.09f)
-    // Top-left & bottom-right expand corners
-    canvas.drawLine(s * 0.18f, s * 0.18f, s * 0.40f, s * 0.18f, p)
-    canvas.drawLine(s * 0.18f, s * 0.18f, s * 0.18f, s * 0.40f, p)
-    canvas.drawLine(s * 0.82f, s * 0.82f, s * 0.60f, s * 0.82f, p)
-    canvas.drawLine(s * 0.82f, s * 0.82f, s * 0.82f, s * 0.60f, p)
-    canvas.drawLine(s * 0.18f, s * 0.18f, s * 0.42f, s * 0.42f, p)
-    canvas.drawLine(s * 0.82f, s * 0.82f, s * 0.58f, s * 0.58f, p)
-  }
-
-  private fun createCloseDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.10f)
-    val pad = s * 0.25f
-    canvas.drawLine(pad, pad, s - pad, s - pad, p)
-    canvas.drawLine(s - pad, pad, pad, s - pad, p)
-  }
-
-  private fun createNavBackDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    val path = Path().apply {
-      moveTo(s * 0.66f, s * 0.22f)
-      lineTo(s * 0.28f, s * 0.50f)
-      lineTo(s * 0.66f, s * 0.78f)
-      close()
-    }
-    canvas.drawPath(path, p)
-  }
-
-  private fun createNavHomeDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    canvas.drawCircle(s * 0.50f, s * 0.50f, s * 0.26f, p)
-  }
-
-  private fun createNavRecentsDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    canvas.drawRoundRect(
-      RectF(s * 0.25f, s * 0.25f, s * 0.75f, s * 0.75f),
-      s * 0.08f,
-      s * 0.08f,
-      p,
-    )
-  }
-
-  private fun createNavNotificationsDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f)
-    canvas.drawLine(s * 0.20f, s * 0.28f, s * 0.80f, s * 0.28f, p)
-    canvas.drawLine(s * 0.28f, s * 0.50f, s * 0.72f, s * 0.50f, p)
-    canvas.drawLine(s * 0.38f, s * 0.72f, s * 0.62f, s * 0.72f, p)
-  }
-
-  private fun createResizeGripDrawable(): Drawable = drawIcon { canvas, s ->
-    val p = strokePaint(s * 0.085f, color = Color.argb(180, 190, 198, 212))
-    canvas.drawLine(s * 0.34f, s * 0.78f, s * 0.78f, s * 0.34f, p)
-    canvas.drawLine(s * 0.56f, s * 0.78f, s * 0.78f, s * 0.56f, p)
-  }
-
-  private fun strokePaint(width: Float, color: Int = Color.rgb(236, 240, 246)): Paint =
-    Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      this.color = color
       style = Paint.Style.STROKE
-      strokeWidth = width
+      strokeWidth = px * 0.12f
       strokeCap = Paint.Cap.ROUND
       strokeJoin = Paint.Join.ROUND
     }
-
-  private fun drawIcon(block: (Canvas, Float) -> Unit): Drawable {
-    val px = dp(20).coerceAtLeast(32)
-    val bmp: Bitmap = createBitmap(px, px)
-    val canvas = Canvas(bmp)
-    block(canvas, px.toFloat())
+    val s = px.toFloat()
+    val path = Path().apply {
+      if (pointingRight) {
+        moveTo(s * 0.36f, s * 0.22f)
+        lineTo(s * 0.68f, s * 0.50f)
+        lineTo(s * 0.36f, s * 0.78f)
+      } else {
+        moveTo(s * 0.64f, s * 0.22f)
+        lineTo(s * 0.32f, s * 0.50f)
+        lineTo(s * 0.64f, s * 0.78f)
+      }
+    }
+    canvas.drawPath(path, p)
     return BitmapDrawable(appContext.resources, bmp)
   }
 
   companion object {
-    private const val TOP_BAR_DP = 34
-    private const val BOTTOM_BAR_DP = 34
-    private const val CHROME_HEIGHT_DP = TOP_BAR_DP + BOTTOM_BAR_DP
-    private const val OUTER_CORNER_DP = 18f
+    private const val HANDLE_BAR_DP = 16
+    private const val HANDLE_TOUCH_MIN_DP = 22f
+    private const val HANDLE_PILL_WIDTH_DP = 38
+    private const val HANDLE_PILL_HEIGHT_DP = 3
+    private const val CORNER_HIT_DP = 24f
+    private const val OUTER_CORNER_DP = 14f
+    private const val OUTER_GESTURE_BLEED_DP = 14
+    private const val TOP_OUTSIDE_GUARD_DP = 2f
+    private const val DOCKED_SCALE_FACTOR = 0.32f
     private const val PREF_POPUP_HEIGHT_FRACTION = "android_popup_height_fraction"
     private const val DEFAULT_HEIGHT_FRACTION = 0.74f
-    private const val RESIZE_GRIP_TAG = "popup_resize_grip"
     private const val FULLSCREEN_HANDOFF_HIDE_DELAY_MS = 16L
+    private const val PREWARM_PANEL_DELAY_MS = 140L
+    private const val PANEL_SHADOW_PAD_DP = 10
     private const val TRANSITION_COVER_FADE_MS = 45L
     private const val TRANSITION_COVER_TIMEOUT_MS = 800L
+
+    private const val PANEL_FLAGS_VISIBLE =
+      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+    private const val PANEL_FLAGS_HIDDEN =
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+    private val COLOR_PILL_IDLE = Color.rgb(0x7D, 0xA7, 0xF0)
+    private val COLOR_PILL_ACTIVE = Color.rgb(0xA8, 0xCB, 0xFF)
+    private val COLOR_PILL_UNFOCUSED = Color.rgb(0x75, 0x7A, 0x85)
+    private val COLOR_PILL_DOCK_PRIMED = Color.rgb(0x38, 0xBD, 0xF8)
   }
 }
 

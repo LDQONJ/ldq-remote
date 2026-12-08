@@ -23,10 +23,12 @@ class DirectTouchBoundsFilter {
   )
 
   private val activePointers = HashMap<Int, Pair<Float, Float>>()
+  private val pendingOutsidePointers = HashMap<Int, Pair<Float, Float>>()
   private val exitedPointerIds = HashSet<Int>()
 
   fun reset() {
     activePointers.clear()
+    pendingOutsidePointers.clear()
     exitedPointerIds.clear()
   }
 
@@ -41,6 +43,7 @@ class DirectTouchBoundsFilter {
     val id = pointerId and 0xFF
     val vw = viewW.toFloat()
     val vh = viewH.toFloat()
+    pendingOutsidePointers.remove(id)
     exitedPointerIds.remove(id)
     activePointers[id] = xPx.coerceIn(0f, vw) to yPx.coerceIn(0f, vh)
   }
@@ -86,6 +89,12 @@ class DirectTouchBoundsFilter {
 
       if (rawPhase == DirectStreamProtocol.TOUCH_PHASE_DOWN) {
         exitedPointerIds.remove(id)
+        if (isOutOfBounds(p.xPx, p.yPx, vw, vh)) {
+          activePointers.remove(id)
+          pendingOutsidePointers[id] = p.xPx to p.yPx
+          continue
+        }
+        pendingOutsidePointers.remove(id)
         val cx = p.xPx.coerceIn(0f, vw)
         val cy = p.yPx.coerceIn(0f, vh)
         activePointers[id] = cx to cy
@@ -104,6 +113,63 @@ class DirectTouchBoundsFilter {
         if (rawPhase == DirectStreamProtocol.TOUCH_PHASE_UP || rawPhase == DirectStreamProtocol.TOUCH_PHASE_CANCEL) {
           exitedPointerIds.remove(id)
           activePointers.remove(id)
+        }
+        continue
+      }
+
+      val pendingOutside = pendingOutsidePointers[id]
+      if (pendingOutside != null) {
+        if (rawPhase == DirectStreamProtocol.TOUCH_PHASE_UP || rawPhase == DirectStreamProtocol.TOUCH_PHASE_CANCEL) {
+          pendingOutsidePointers.remove(id)
+          if (rawPhase == DirectStreamProtocol.TOUCH_PHASE_UP && !isOutOfBounds(p.xPx, p.yPx, vw, vh)) {
+            val (entryX, entryY) = clipEntryToBounds(pendingOutside.first, pendingOutside.second, p.xPx, p.yPx, vw, vh)
+            contacts.add(
+              DirectStreamProtocol.TouchContact(
+                id = id,
+                phase = DirectStreamProtocol.TOUCH_PHASE_DOWN,
+                x = toStreamCoord(entryX, vw, desktopW),
+                y = toStreamCoord(entryY, vh, desktopH),
+              ),
+            )
+            contacts.add(
+              DirectStreamProtocol.TouchContact(
+                id = id,
+                phase = DirectStreamProtocol.TOUCH_PHASE_UP,
+                x = toStreamCoord(p.xPx, vw, desktopW),
+                y = toStreamCoord(p.yPx, vh, desktopH),
+              ),
+            )
+          }
+          continue
+        }
+        if (isOutOfBounds(p.xPx, p.yPx, vw, vh)) {
+          pendingOutsidePointers[id] = p.xPx to p.yPx
+          continue
+        }
+        pendingOutsidePointers.remove(id)
+        val (entryX, entryY) = clipEntryToBounds(pendingOutside.first, pendingOutside.second, p.xPx, p.yPx, vw, vh)
+        val entrySx = toStreamCoord(entryX, vw, desktopW)
+        val entrySy = toStreamCoord(entryY, vh, desktopH)
+        val curSx = toStreamCoord(p.xPx, vw, desktopW)
+        val curSy = toStreamCoord(p.yPx, vh, desktopH)
+        activePointers[id] = p.xPx to p.yPx
+        contacts.add(
+          DirectStreamProtocol.TouchContact(
+            id = id,
+            phase = DirectStreamProtocol.TOUCH_PHASE_DOWN,
+            x = entrySx,
+            y = entrySy,
+          ),
+        )
+        if (curSx != entrySx || curSy != entrySy) {
+          contacts.add(
+            DirectStreamProtocol.TouchContact(
+              id = id,
+              phase = DirectStreamProtocol.TOUCH_PHASE_MOVE,
+              x = curSx,
+              y = curSy,
+            ),
+          )
         }
         continue
       }
@@ -167,6 +233,39 @@ class DirectTouchBoundsFilter {
     }
 
     return contacts
+  }
+
+  private fun isOutOfBounds(xPx: Float, yPx: Float, vw: Float, vh: Float): Boolean =
+    xPx < 0f || xPx >= vw || yPx < 0f || yPx >= vh
+
+  internal fun clipEntryToBounds(
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+    vw: Float,
+    vh: Float,
+  ): Pair<Float, Float> {
+    var bestT = 0f
+    val dx = x1 - x0
+    val dy = y1 - y0
+    if (x0 < 0f && dx > 0f) {
+      val t = ((0f - x0) / dx).coerceIn(0f, 1f)
+      if (t > bestT) bestT = t
+    } else if (x0 >= vw && dx < 0f) {
+      val t = ((vw - x0) / dx).coerceIn(0f, 1f)
+      if (t > bestT) bestT = t
+    }
+    if (y0 < 0f && dy > 0f) {
+      val t = ((0f - y0) / dy).coerceIn(0f, 1f)
+      if (t > bestT) bestT = t
+    } else if (y0 >= vh && dy < 0f) {
+      val t = ((vh - y0) / dy).coerceIn(0f, 1f)
+      if (t > bestT) bestT = t
+    }
+    val ex = (x0 + dx * bestT).coerceIn(0f, vw)
+    val ey = (y0 + dy * bestT).coerceIn(0f, vh)
+    return ex to ey
   }
 
   internal fun clipExitToBounds(

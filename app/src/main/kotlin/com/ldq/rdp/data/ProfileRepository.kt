@@ -490,8 +490,14 @@ class ProfileRepository(
   private fun writeRelayPoolStateLocked(state: RelayPoolState) {
     val normEntries = normalizeRelayPoolEntries(state.entries)
     val defaultIds = filterValidRelayPoolIds(state.defaultPairIds, normEntries)
+    val normState = RelayPoolState(
+      entries = normEntries,
+      defaultPairIds = defaultIds,
+      bootstrappedFromV1 = state.bootstrappedFromV1,
+    )
+    cachedRelayPoolByPath[relayPoolFile.absolutePath] = normState
     val root = JSONObject().apply {
-      put("bootstrappedFromV1", state.bootstrappedFromV1)
+      put("bootstrappedFromV1", normState.bootstrappedFromV1)
       put("defaultPairIds", JSONArray(defaultIds))
       val arr = JSONArray()
       normEntries.forEach { e ->
@@ -530,23 +536,31 @@ class ProfileRepository(
     val (rawState, needsResave) = readRelayPoolStateRawLocked()
     if (rawState.bootstrappedFromV1) {
       if (needsResave) writeRelayPoolStateLocked(rawState)
-      if (storageFile.exists() && rawState.entries.isNotEmpty()) {
-        val profiles = loadProfiles()
-        val backfilled = backfillRelayNamesIntoProfiles(rawState.entries, profiles)
-        if (backfilled != profiles) {
-          saveProfiles(backfilled)
+      if (!uiPrefs.getBoolean(KEY_BACKFILLED_RELAY_NAMES, false)) {
+        uiPrefs.edit().putBoolean(KEY_BACKFILLED_RELAY_NAMES, true).apply()
+        if (storageFile.exists() && rawState.entries.isNotEmpty()) {
+          val profiles = loadProfiles()
+          val backfilled = backfillRelayNamesIntoProfiles(rawState.entries, profiles)
+          if (backfilled != profiles) {
+            saveProfiles(backfilled)
+          }
         }
       }
+      cachedRelayPoolByPath[relayPoolFile.absolutePath] = rawState
       return rawState
     }
     val profiles = loadProfiles()
     val (bootstrappedPool, updatedProfiles) = bootstrapRelayPoolFromProfiles(rawState, profiles)
     writeRelayPoolStateLocked(bootstrappedPool)
+    uiPrefs.edit().putBoolean(KEY_BACKFILLED_RELAY_NAMES, true).apply()
     if (updatedProfiles != profiles) {
       saveProfiles(updatedProfiles)
     }
     return bootstrappedPool
   }
+
+  fun peekCachedRelayPoolState(): RelayPoolState? =
+    cachedRelayPoolByPath[relayPoolFile.absolutePath]
 
   fun loadRelayPoolState(): RelayPoolState = synchronized(profileIoLock) {
     loadRelayPoolStateLocked()
@@ -913,12 +927,14 @@ class ProfileRepository(
 
   companion object {
     private val profileIoLock = Any()
+    private val cachedRelayPoolByPath = java.util.concurrent.ConcurrentHashMap<String, RelayPoolState>()
     private const val DEFAULT_PLACEHOLDER_ID = "default-win"
     private const val DEFAULT_PLACEHOLDER_NAME = "主力 Windows 台式机"
     private const val KEY_MIGRATED_LEGACY_RES = "migrated_legacy_tablet_res_v1"
     private const val KEY_MIGRATED_UNIFIED_SCALE = "migrated_unified_scale_v1"
     private const val KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH = "migrated_auto_aggressive_punch_v1"
     private const val KEY_MIGRATED_ANDROID_DIRECT_TOUCH = "migrated_android_direct_touch_v1"
+    private const val KEY_BACKFILLED_RELAY_NAMES = "backfilled_relay_names_v1"
     private const val LEGACY_HARDCODED_WIDTH = 2800
     private const val LEGACY_HARDCODED_HEIGHT = 1752
 
