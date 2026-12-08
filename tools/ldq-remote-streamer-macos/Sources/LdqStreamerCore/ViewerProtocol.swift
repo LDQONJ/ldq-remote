@@ -341,6 +341,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var scalePercent: Int = 0
     public var fullscreen: Bool = false
     public var redirectAudio: Bool = true
+    public var muteWhenUnfocused: Bool = false
     public var redirectClipboard: Bool = true
     public var dynamicResolution: Bool = true
     public var interceptSystemKeys: Bool = true
@@ -412,7 +413,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case host, port, username, domain, password, unlockPassword, authToken
         case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode
         case scalePercent, fullscreen
-        case redirectAudio, redirectClipboard, dynamicResolution, interceptSystemKeys
+        case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
@@ -444,6 +445,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
         fullscreen = (try? c.decodeIfPresent(Bool.self, forKey: .fullscreen)) ?? false
         redirectAudio = (try? c.decodeIfPresent(Bool.self, forKey: .redirectAudio)) ?? true
+        muteWhenUnfocused = (try? c.decodeIfPresent(Bool.self, forKey: .muteWhenUnfocused)) ?? false
         redirectClipboard = (try? c.decodeIfPresent(Bool.self, forKey: .redirectClipboard)) ?? true
         dynamicResolution = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicResolution)) ?? true
         interceptSystemKeys = (try? c.decodeIfPresent(Bool.self, forKey: .interceptSystemKeys)) ?? true
@@ -538,6 +540,7 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var useVirtualDisplay: Bool?
     public var privacyScreen: Bool?
     public var redirectAudio: Bool?
+    public var muteWhenUnfocused: Bool?
     public var redirectClipboard: Bool?
     public var lockOnDisconnect: Bool?
     public var blockHostInput: Bool?
@@ -619,6 +622,7 @@ private struct RawControlEnvelope: Decodable {
     var useVirtualDisplay: Bool?
     var privacyScreen: Bool?
     var redirectAudio: Bool?
+    var muteWhenUnfocused: Bool?
     var redirectClipboard: Bool?
     var lockOnDisconnect: Bool?
     var blockHostInput: Bool?
@@ -702,6 +706,7 @@ public enum ViewerControlCodec {
                 useVirtualDisplay: raw.useVirtualDisplay,
                 privacyScreen: raw.privacyScreen,
                 redirectAudio: raw.redirectAudio,
+                muteWhenUnfocused: raw.muteWhenUnfocused,
                 redirectClipboard: raw.redirectClipboard,
                 lockOnDisconnect: raw.lockOnDisconnect,
                 blockHostInput: raw.blockHostInput,

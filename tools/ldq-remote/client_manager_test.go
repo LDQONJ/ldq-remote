@@ -353,9 +353,7 @@ func TestViewerControlBridgeAndDisplaySync(t *testing.T) {
 	defer bridge.Close()
 
 	active := &activeClientSession{profile: prof, viewerBridge: bridge, usingBuiltIn: true}
-	app.clientMu.Lock()
-	app.activeClient = active
-	app.clientMu.Unlock()
+	app.setActiveSessionForTest(active)
 	bridge.bindSession(active)
 
 	initP := buildViewerInitPayload(prof, "127.0.0.1", 55000, bridge.Addr(), bridge.token)
@@ -1692,9 +1690,7 @@ func TestViewerPortForwardIPCPersistenceAndValidation(t *testing.T) {
 		fwdHub:       hub,
 		usingBuiltIn: true,
 	}
-	app.clientMu.Lock()
-	app.activeClient = active
-	app.clientMu.Unlock()
+	app.setActiveSessionForTest(active)
 	bridge.bindSession(active)
 
 	initP := buildViewerInitPayload(prof, "127.0.0.1", 3389, bridge.Addr(), bridge.token)
@@ -2169,7 +2165,8 @@ func TestBankRetiredSessionLockedAndSnapshotPreservesTraffic(t *testing.T) {
 		sess: sess1,
 	}
 
-	app := &App{activeClient: active}
+	app := &App{}
+	app.setActiveSessionForTest(active)
 
 	// Bank once; a second bank for the same session pointer must be deduplicated.
 	active.bankRetiredSessionLocked(sess1, tunnel.TunnelStatus{BytesSent: 1_500, BytesReceived: 2_500_000})
@@ -2318,9 +2315,7 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	}
 	defer bridge.Close()
 	active := &activeClientSession{profile: normFixed, viewerBridge: bridge, usingBuiltIn: true}
-	app.clientMu.Lock()
-	app.activeClient = active
-	app.clientMu.Unlock()
+	app.setActiveSessionForTest(active)
 	bridge.bindSession(active)
 
 	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
@@ -2370,5 +2365,140 @@ func TestActiveSessionTransientNoticeExpiresAndClears(t *testing.T) {
 	sess.setTransientNoticeLocked("当前远控已被接管", 0)
 	if got := sess.effectiveNoticeLocked(time.Now().Add(time.Hour)); got != "当前远控已被接管" {
 		t.Fatalf("expected persistent sessionEnded notice preserved, got %q", got)
+	}
+}
+
+func TestMultiSessionConcurrentHostsAndMuteWhenUnfocused(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		stateDirOverride: tmpDir,
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+	}
+
+	saveProfile := func(name, host string, port int, proto string) RemoteHostProfile {
+		snap, err := app.SaveRemoteProfile(RemoteHostProfile{
+			Name:            name,
+			Host:            host,
+			Port:            port,
+			SessionProtocol: proto,
+			TransportMode:   TransportDirectTCP,
+			Width:           1280,
+			Height:          720,
+		})
+		if err != nil {
+			t.Fatalf("SaveRemoteProfile(%s): %v", name, err)
+		}
+		for _, p := range snap.Profiles {
+			if p.Name == name {
+				return p
+			}
+		}
+		t.Fatalf("profile %s missing from snapshot", name)
+		return RemoteHostProfile{}
+	}
+	p1 := saveProfile("Host-One", "192.168.1.11", 3389, SessionProtocolRDP)
+	p2 := saveProfile("Host-Two", "192.168.1.12", 3390, SessionProtocolRDP)
+
+	bridges := make(map[string]*viewerSessionBridge)
+	app.clientLaunchRdp = func(prof RemoteHostProfile, targetHost string, targetPort int) (rdpLaunchResult, error) {
+		b, err := startViewerControlBridge(app)
+		if err != nil {
+			return rdpLaunchResult{}, err
+		}
+		bridges[prof.ID] = b
+		return rdpLaunchResult{
+			ViewerBridge: b,
+			UsingBuiltIn: true,
+		}, nil
+	}
+	defer func() {
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	if _, err := app.ConnectRemoteHost(p1.ID); err != nil {
+		t.Fatalf("ConnectRemoteHost p1: %v", err)
+	}
+	snapBoth, err := app.ConnectRemoteHost(p2.ID)
+	if err != nil {
+		t.Fatalf("ConnectRemoteHost p2: %v", err)
+	}
+	if len(snapBoth.Sessions) != 2 {
+		t.Fatalf("expected 2 concurrent sessions, got %d (%+v)", len(snapBoth.Sessions), snapBoth.Sessions)
+	}
+
+	dialBridge := func(b *viewerSessionBridge) net.Conn {
+		c, err := net.DialTimeout("tcp", b.Addr(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial bridge: %v", err)
+		}
+		_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + b.token + `"}` + "\n"))
+		return c
+	}
+	c1 := dialBridge(bridges[p1.ID])
+	defer c1.Close()
+	c2 := dialBridge(bridges[p2.ID])
+	defer c2.Close()
+	time.Sleep(60 * time.Millisecond)
+
+	// Bridge 1 saves muteWhenUnfocused=true; only p1 should persist it.
+	_, _ = c1.Write([]byte(`{"cmd":"save_display","width":1280,"height":720,"scalePercent":0,"fullscreen":false,"interceptSystemKeys":true,"muteWhenUnfocused":true}` + "\n"))
+	time.Sleep(120 * time.Millisecond)
+
+	profiles, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil || len(profiles) != 2 {
+		t.Fatalf("loadRemoteProfiles: len=%d err=%v", len(profiles), err)
+	}
+	byID := make(map[string]RemoteHostProfile)
+	for _, p := range profiles {
+		byID[p.ID] = p
+	}
+	if !byID[p1.ID].MuteWhenUnfocused {
+		t.Fatalf("expected p1.MuteWhenUnfocused=true, got false")
+	}
+	if byID[p2.ID].MuteWhenUnfocused {
+		t.Fatalf("expected p2.MuteWhenUnfocused=false, got true")
+	}
+
+	// Verify buildViewerInitPayload carries MuteWhenUnfocused.
+	initP := buildViewerInitPayload(byID[p1.ID], "127.0.0.1", 3389, bridges[p1.ID].Addr(), bridges[p1.ID].token)
+	if !initP.MuteWhenUnfocused {
+		t.Fatalf("expected init payload MuteWhenUnfocused=true")
+	}
+
+	// Drain initial stats before testing targeted FocusRemoteHost(p1.ID).
+	_ = c1.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	tmpBuf := make([]byte, 4096)
+	_, _ = c1.Read(tmpBuf)
+	_ = c2.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_, _ = c2.Read(tmpBuf)
+
+	if ok := app.FocusRemoteHost(p1.ID); !ok {
+		t.Fatalf("FocusRemoteHost(p1.ID) returned false")
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(1 * time.Second))
+	n1, err := c1.Read(tmpBuf)
+	if err != nil || !strings.Contains(string(tmpBuf[:n1]), `"cmd":"focus"`) {
+		t.Fatalf("expected p1 bridge to receive focus cmd, err=%v data=%q", err, string(tmpBuf[:n1]))
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	n2, _ := c2.Read(tmpBuf)
+	if strings.Contains(string(tmpBuf[:n2]), `"cmd":"focus"`) {
+		t.Fatalf("expected p2 bridge NOT to receive focus cmd for p1, got %q", string(tmpBuf[:n2]))
+	}
+
+	// Disconnecting p1 must keep p2 alive; DisconnectRemoteClient closes p2 too.
+	afterOne, err := app.DisconnectRemoteHost(p1.ID)
+	if err != nil {
+		t.Fatalf("DisconnectRemoteHost(p1.ID): %v", err)
+	}
+	if len(afterOne.Sessions) != 1 || afterOne.Sessions[0].ProfileID != p2.ID {
+		t.Fatalf("expected only p2 active after disconnecting p1, got %+v", afterOne.Sessions)
+	}
+	afterAll, err := app.DisconnectRemoteClient()
+	if err != nil {
+		t.Fatalf("DisconnectRemoteClient: %v", err)
+	}
+	if len(afterAll.Sessions) != 0 || afterAll.Session.Active {
+		t.Fatalf("expected 0 active sessions after DisconnectRemoteClient, got sessions=%+v session=%+v", afterAll.Sessions, afterAll.Session)
 	}
 }

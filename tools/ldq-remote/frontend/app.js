@@ -19,7 +19,7 @@ let reControlledExpanded = true;
 let ddControlledExpanded = true;
 let ddDeleteArmed = false;
 let ddDeleteArmTimer = null;
-let ddConnectInFlight = false;
+const ddConnectingProfileIds = new Set();
 let ddFileConnecting = false;
 let ddDetailProbeInFlight = false;
 let ddDetailProbeSeq = 0;
@@ -28,7 +28,7 @@ let localKickingSessionId = "";
 let pendingTakeoverConfirmFn = null;
 let pendingStopServiceConfirmFn = null;
 let stopServiceInFlight = false;
-let remoteDetailsExpanded = false;
+const expandedActiveRemoteIds = new Set();
 let legacyClientsExpanded = false;
 let currentRelayPool = [];
 let selectedHostRelayIds = [];
@@ -2207,18 +2207,33 @@ async function probeRemoteHosts(force = false) {
   }
 }
 
+function getActiveSessions(snap = currentClientSnap) {
+  const list = Array.isArray(snap?.sessions) ? snap.sessions.filter((s) => s && s.active) : [];
+  if (list.length > 0) return list;
+  return snap?.session?.active ? [snap.session] : [];
+}
+
+function findActiveSessionByProfileId(profileId, snap = currentClientSnap) {
+  if (!profileId) return null;
+  return getActiveSessions(snap).find((s) => s.profileId === profileId) || null;
+}
+
+function isProfileConnecting(profileId) {
+  return Boolean(profileId && ddConnectingProfileIds.has(profileId));
+}
+
 function renderRemoteClientUI(snap) {
   if (!snap) return;
-  const session = snap.session || {};
+  const sessions = getActiveSessions(snap);
   const liveDot = document.getElementById("navRemoteLiveDot");
   if (liveDot) {
-    liveDot.classList.toggle("hidden", !session.active);
+    liveDot.classList.toggle("hidden", sessions.length === 0);
   }
 
-  renderActiveRemoteCard(session);
+  renderActiveRemoteCard(sessions);
   renderRemoteHostList(
     snap.profiles || [],
-    session,
+    sessions,
     snap.hostStatuses || {},
     snap.wallpapers || {}
   );
@@ -2583,7 +2598,7 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
   if (!panel || !summaryEl || !arrowEl || !listEl || !kickAllBtn) return;
 
   const st = profileId ? currentClientSnap?.hostStatuses?.[profileId] : null;
-  const isActiveHost = Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === profileId);
+  const isActiveHost = Boolean(findActiveSessionByProfileId(profileId));
   const controlDenied = isProfileControlDenied(null, st, isActiveHost);
   const isOnline = Boolean(st?.online) || isActiveHost;
   const ctrls = isOnline
@@ -2773,7 +2788,7 @@ function formatDetailTransportLabel(p, st) {
   const isStream = p?.sessionProtocol === "DIRECT_STREAM";
   const proto = isStream ? "串流" : "RDP";
   const probeRoute = String(st?.probeRoute || "").toLowerCase();
-  const isOnline = Boolean(st?.online) || Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === p?.id);
+  const isOnline = Boolean(st?.online) || Boolean(findActiveSessionByProfileId(p?.id));
   if (isOnline && probeRoute.startsWith("lan")) {
     return `${proto} · LAN`;
   }
@@ -2860,8 +2875,8 @@ function applyDetailHeroStatusBadge(el, p, st, isActiveHost, sess, isProbing = f
 
 async function launchOrFocusRemoteProfile(p, opts = {}) {
   if (!p?.id) return;
-  const sess = currentClientSnap?.session || {};
-  const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
+  const activeSess = findActiveSessionByProfileId(p.id);
+  const isActiveHost = Boolean(activeSess);
   const isStream = p.sessionProtocol === "DIRECT_STREAM";
   const st = currentClientSnap?.hostStatuses?.[p.id];
   if (isProfileControlDenied(p, st, isActiveHost)) {
@@ -2872,14 +2887,28 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
   const runAction = async () => {
     opts.onBusyChange?.(true);
     try {
-      let next;
-      if (opts.preferReopenIfRunning && isActiveHost && sess.rdpRunning) {
-        next = await appApi().ReopenRemoteRDPWindow();
+      if (opts.preferReopenIfRunning && isActiveHost && activeSess?.rdpRunning) {
+        if (activeSess.usingBuiltIn && appApi().FocusRemoteHost) {
+          const focused = await appApi().FocusRemoteHost(p.id);
+          if (focused) {
+            showToast(`已切换到 ${p.name || "远端主机"} 窗口`);
+            opts.onSuccess?.();
+            return;
+          }
+        }
+        const next = appApi().ReopenRemoteHostWindow
+          ? await appApi().ReopenRemoteHostWindow(p.id)
+          : await appApi().ReopenRemoteRDPWindow();
         showToast("已恢复远程桌面窗口");
-      } else {
-        next = await appApi().ConnectRemoteHost(p.id);
-        showToast(isStream ? `已连接 ${p.name || "远端主机"} 并启动低延迟串流` : `已连接 ${p.name || "远端主机"} 并启动 Windows RDP`);
+        if (next) {
+          currentClientSnap = next;
+          renderRemoteClientUI(next);
+        }
+        opts.onSuccess?.();
+        return;
       }
+      const next = await appApi().ConnectRemoteHost(p.id);
+      showToast(isStream ? `已连接 ${p.name || "远端主机"} 并启动低延迟串流` : `已连接 ${p.name || "远端主机"} 并启动 Windows RDP`);
       if (next) {
         currentClientSnap = next;
         renderRemoteClientUI(next);
@@ -2892,7 +2921,7 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
     }
   };
 
-  if (opts.preferReopenIfRunning && isActiveHost && sess.rdpRunning) {
+  if (opts.preferReopenIfRunning && isActiveHost && activeSess?.rdpRunning) {
     await runAction();
     return;
   }
@@ -2945,7 +2974,6 @@ function openDeviceDetailCardModal(profile) {
   if (!profile?.id) return;
   detailCardProfileId = profile.id;
   ddControlledExpanded = true;
-  ddConnectInFlight = false;
   ddFileConnecting = false;
   ddDetailProbeSeq += 1;
   ddDetailProbeInFlight = true;
@@ -2959,7 +2987,6 @@ function openDeviceDetailCardModal(profile) {
 function closeDeviceDetailCardModal() {
   if (ddFileConnecting) return;
   detailCardProfileId = "";
-  ddConnectInFlight = false;
   ddDetailProbeSeq += 1;
   ddDetailProbeInFlight = false;
   kickingSessionId = "";
@@ -2978,8 +3005,9 @@ function renderDeviceDetailCard() {
     return;
   }
 
-  const sess = currentClientSnap?.session || {};
+  const sess = findActiveSessionByProfileId(p.id) || {};
   const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
+  const isConnecting = isProfileConnecting(p.id);
   const st = currentClientSnap?.hostStatuses?.[p.id];
   const controlDenied = isProfileControlDenied(p, st, isActiveHost);
   const isOnline = isActiveHost || Boolean(st?.online);
@@ -3012,12 +3040,12 @@ function renderDeviceDetailCard() {
   applyDetailHeroStatusBadge(statusEl, p, st, isActiveHost, sess, isProbingNow);
 
   if (heroTrigger) {
-    heroTrigger.classList.toggle("is-busy", ddConnectInFlight);
-    heroTrigger.classList.toggle("is-disabled", !ddConnectInFlight && !heroEnabled);
+    heroTrigger.classList.toggle("is-busy", isConnecting);
+    heroTrigger.classList.toggle("is-disabled", !isConnecting && !heroEnabled);
     heroTrigger.setAttribute("aria-disabled", String(!heroEnabled));
   }
   if (connectText) {
-    if (ddConnectInFlight) {
+    if (isConnecting) {
       connectText.textContent = "连接中...";
     } else if (isActiveHost && sess.rdpRunning) {
       connectText.textContent = "回到远程桌面";
@@ -3034,7 +3062,7 @@ function renderDeviceDetailCard() {
     }
   }
   if (connectChevron) {
-    connectChevron.classList.toggle("hidden", ddConnectInFlight || !heroEnabled);
+    connectChevron.classList.toggle("hidden", isConnecting || !heroEnabled);
   }
 
   renderControlledStatusPanel(p.id, "dd");
@@ -3057,7 +3085,7 @@ function renderDeviceDetailCard() {
     allowCtrlRow.classList.toggle("hidden", !matchedAuth);
     if (matchedAuth) {
       allowCtrlToggle.checked = !matchedAuth.controlDenied;
-      allowCtrlToggle.disabled = ddConnectInFlight || ddFileConnecting;
+      allowCtrlToggle.disabled = isConnecting || ddFileConnecting;
       allowCtrlToggle.onchange = (ev) => setPeerControlAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowCtrlToggle);
     } else {
       allowCtrlToggle.onchange = null;
@@ -3069,7 +3097,7 @@ function renderDeviceDetailCard() {
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
     if (kind === "FILE_TRANSFER") {
-      tileBtn.disabled = !canFile || ddFileConnecting || ddConnectInFlight;
+      tileBtn.disabled = !canFile || ddFileConnecting || isConnecting;
       if (!canFileBase) {
         tileBtn.title = "IP 直连模式不支持文件传输";
       } else if (controlDenied) {
@@ -3090,16 +3118,15 @@ function renderDeviceDetailCard() {
 
   const delBtn = document.getElementById("ddDeleteBtn");
   const closeBtn = document.getElementById("ddCloseBtn");
-  if (delBtn) delBtn.disabled = ddFileConnecting || ddConnectInFlight;
+  if (delBtn) delBtn.disabled = ddFileConnecting || isConnecting;
   if (closeBtn) closeBtn.disabled = ddFileConnecting;
 }
 
 async function openDeviceFileTransferFromCard() {
-  if (ddFileConnecting || ddConnectInFlight) return;
   const p = findRemoteProfileById(detailCardProfileId);
-  if (!p) return;
-  const sess = currentClientSnap?.session || {};
-  const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
+  if (!p || ddFileConnecting || isProfileConnecting(p.id)) return;
+  const activeSess = findActiveSessionByProfileId(p.id);
+  const isActiveHost = Boolean(activeSess);
   const st = currentClientSnap?.hostStatuses?.[p.id];
   if (isProfileControlDenied(p, st, isActiveHost)) {
     showToast("对方未允许你控制此设备", true);
@@ -3149,17 +3176,6 @@ function formatDeviceListSummary(profile, status, isOnline, isOffline) {
   parts.push(protocolBadgeLabel(profile?.sessionProtocol));
   parts.push(transportSummaryLabel(profile?.transportMode));
   return parts.join(" · ");
-}
-
-function syncActiveRemoteDetailsVisibility() {
-  const details = document.getElementById("activeRemoteDetails");
-  const toggleBtn = document.getElementById("toggleRemoteDetailsBtn");
-  if (details) {
-    details.classList.toggle("hidden", !remoteDetailsExpanded);
-  }
-  if (toggleBtn) {
-    toggleBtn.textContent = remoteDetailsExpanded ? "收起详情 ▴" : "网络详情 ▾";
-  }
 }
 
 function formatRouteAddrForDisplay(raw) {
@@ -3253,37 +3269,127 @@ function sortRouteCandidatesForDisplay(cands, activeRoute = "", activeAddr = "")
   );
 }
 
-function renderActiveRemoteCard(session) {
-  const card = document.getElementById("activeRemoteCard");
-  if (!card) return;
-  if (!session || !session.active) {
-    card.classList.add("hidden");
-    return;
-  }
-  card.classList.remove("hidden");
-
+function buildActiveRemoteSessionItem(session) {
+  const profileId = session.profileId || "";
   const isStream = session.sessionProtocol === "DIRECT_STREAM";
-  document.getElementById("activeRemoteTitle").textContent = session.profileName || "已连接远端设备";
-  const modeTag = document.getElementById("activeRemoteModeTag");
+  const isDirectTcp = session.transportMode === "DIRECT_TCP";
+  const isExpanded = expandedActiveRemoteIds.has(profileId);
+
+  const item = document.createElement("div");
+  item.className = "active-remote-session-item";
+
+  const head = document.createElement("div");
+  head.className = "utility-head";
+
+  const titleRow = document.createElement("div");
+  titleRow.className = "utility-title-row";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "active-remote-session-name";
+  nameEl.textContent = session.profileName || "已连接远端设备";
+  titleRow.appendChild(nameEl);
+
+  const modeTag = document.createElement("span");
+  modeTag.className = "tag tag-success";
   const modeBase = session.modeLabel || transportModeLabel(session.transportMode);
   modeTag.textContent = `${protocolBadgeLabel(session.sessionProtocol)} · ${modeBase}`;
-  modeTag.className = "tag tag-success";
+  titleRow.appendChild(modeTag);
 
-  const isDirectTcp = session.transportMode === "DIRECT_TCP";
-  const rttInline = document.getElementById("activeRemoteRttInline");
-  if (rttInline) {
-    rttInline.textContent = isDirectTcp
-      ? "RDP 直连"
-      : (session.rttMs > 0 ? `${session.rttMs.toFixed(1)} ms` : "探测中");
+  const rttInline = document.createElement("span");
+  rttInline.className = "tag mono";
+  rttInline.textContent = isDirectTcp
+    ? "RDP 直连"
+    : (session.rttMs > 0 ? `${session.rttMs.toFixed(1)} ms` : "探测中");
+  titleRow.appendChild(rttInline);
+
+  const actions = document.createElement("div");
+  actions.className = "btn-row";
+
+  const detailsBtn = document.createElement("button");
+  detailsBtn.type = "button";
+  detailsBtn.className = "btn btn-xs btn-ghost";
+  detailsBtn.textContent = isExpanded ? "收起 ▴" : "详情 ▾";
+  detailsBtn.title = "查看实时网络延迟与传输线路";
+  detailsBtn.onclick = () => {
+    if (expandedActiveRemoteIds.has(profileId)) {
+      expandedActiveRemoteIds.delete(profileId);
+    } else {
+      expandedActiveRemoteIds.add(profileId);
+    }
+    renderActiveRemoteCard(getActiveSessions());
+  };
+  actions.appendChild(detailsBtn);
+
+  if (session.rdpRunning && session.usingBuiltIn && appApi().FocusRemoteHost) {
+    const focusBtn = document.createElement("button");
+    focusBtn.type = "button";
+    focusBtn.className = "btn btn-xs btn-outline";
+    focusBtn.textContent = "回到窗口";
+    focusBtn.onclick = async () => {
+      focusBtn.disabled = true;
+      try {
+        const ok = await appApi().FocusRemoteHost(profileId);
+        if (!ok) {
+          const next = await appApi().ReopenRemoteHostWindow(profileId);
+          currentClientSnap = next;
+          renderRemoteClientUI(next);
+          showToast("已重新打开远控窗口");
+        }
+      } catch (err) {
+        showToast(`切换窗口失败：${err?.message || err}`, true);
+      } finally {
+        focusBtn.disabled = false;
+      }
+    };
+    actions.appendChild(focusBtn);
   }
 
-  document.getElementById("activeRemoteEndpointTag").textContent = session.targetEndpoint || "--";
-  const reopenBtn = document.getElementById("reopenRdpBtn");
-  if (reopenBtn) {
-    reopenBtn.textContent = "重开窗口";
-  }
+  const reopenBtn = document.createElement("button");
+  reopenBtn.type = "button";
+  reopenBtn.className = "btn btn-xs btn-outline";
+  reopenBtn.textContent = "重开窗口";
+  reopenBtn.onclick = async () => {
+    reopenBtn.disabled = true;
+    try {
+      const next = appApi().ReopenRemoteHostWindow
+        ? await appApi().ReopenRemoteHostWindow(profileId)
+        : await appApi().ReopenRemoteRDPWindow();
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast(`已重新打开 ${session.profileName || "远端主机"} 窗口`);
+    } catch (err) {
+      showToast(`打开失败：${err?.message || err}`, true);
+    } finally {
+      reopenBtn.disabled = false;
+    }
+  };
+  actions.appendChild(reopenBtn);
 
-  const noticeEl = document.getElementById("activeRemoteNotice");
+  const disconnectBtn = document.createElement("button");
+  disconnectBtn.type = "button";
+  disconnectBtn.className = "btn btn-xs btn-danger-outline";
+  disconnectBtn.textContent = "断开";
+  disconnectBtn.onclick = async () => {
+    disconnectBtn.disabled = true;
+    try {
+      const next = appApi().DisconnectRemoteHost
+        ? await appApi().DisconnectRemoteHost(profileId)
+        : await appApi().DisconnectRemoteClient();
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast(`已断开 ${session.profileName || "远程桌面"}`);
+    } catch (err) {
+      showToast(`断开失败：${err?.message || err}`, true);
+    } finally {
+      disconnectBtn.disabled = false;
+    }
+  };
+  actions.appendChild(disconnectBtn);
+
+  head.appendChild(titleRow);
+  head.appendChild(actions);
+  item.appendChild(head);
+
   const errMsg = session.error || "";
   const showBannerNotice = Boolean(
     errMsg ||
@@ -3293,112 +3399,210 @@ function renderActiveRemoteCard(session) {
   );
   const noticeMsg = errMsg || (showBannerNotice ? (session.lastNotice || "") : "");
   if (noticeMsg) {
-    noticeEl.textContent = noticeMsg;
+    const noticeEl = document.createElement("div");
     const toneClass = errMsg || session.sessionEnded ? "error" : (session.hostUpdating ? "warn" : "");
     noticeEl.className = toneClass ? `inline-banner ${toneClass}` : "inline-banner";
-    noticeEl.classList.remove("hidden");
-  } else {
-    noticeEl.textContent = "";
-    noticeEl.className = "inline-banner hidden";
+    noticeEl.textContent = noticeMsg;
+    item.appendChild(noticeEl);
   }
 
-  document.getElementById("activeRemoteRtt").textContent = isDirectTcp
-    ? "直连 TCP"
-    : (session.rttMs > 0 ? `${session.rttMs.toFixed(1)} ms` : "探测中");
-  document.getElementById("activeRemoteQuality").textContent = isDirectTcp
-    ? "--"
-    : `${(session.jitterMs || 0).toFixed(1)} ms · ${(session.lossPercent || 0).toFixed(2)}%`;
+  if (!isExpanded) {
+    return item;
+  }
+
+  const details = document.createElement("div");
+  details.className = "remote-details";
+
   const fwdPort = isStream ? (session.localStreamPort || session.localPort) : session.localPort;
-  document.getElementById("activeRemoteLocalPort").textContent = fwdPort > 0
-    ? `127.0.0.1:${fwdPort}`
-    : (session.targetEndpoint || "--");
-  document.getElementById("activeRemoteTraffic").textContent = isDirectTcp
-    ? (session.rdpRunning ? (isStream ? "串流查看器运行中" : (session.usingBuiltIn ? "内置查看器运行中" : "mstsc 运行中")) : (isStream ? "已启动串流" : "已启动 RDP"))
-    : `↓${formatBytesHuman(session.bytesReceived)} / ↑${formatBytesHuman(session.bytesSent)}`;
+  const localPortDisplay = fwdPort > 0 ? `127.0.0.1:${fwdPort}` : (session.targetEndpoint || "--");
+  if (session.targetEndpoint && session.targetEndpoint !== localPortDisplay) {
+    const metaRow = document.createElement("div");
+    metaRow.className = "remote-details-meta";
+    const metaLbl = document.createElement("span");
+    metaLbl.className = "muted";
+    metaLbl.textContent = "目标节点";
+    const metaTag = document.createElement("span");
+    metaTag.className = "tag mono";
+    metaTag.textContent = session.targetEndpoint;
+    metaRow.appendChild(metaLbl);
+    metaRow.appendChild(metaTag);
+    details.appendChild(metaRow);
+  }
 
-  syncActiveRemoteDetailsVisibility();
+  const metrics = document.createElement("div");
+  metrics.className = "remote-metrics-row";
+  const metricDefs = [
+    {
+      label: "网络延迟",
+      val: isDirectTcp ? "直连 TCP" : (session.rttMs > 0 ? `${session.rttMs.toFixed(1)} ms` : "探测中"),
+    },
+    {
+      label: "抖动丢包",
+      val: isDirectTcp ? "--" : `${(session.jitterMs || 0).toFixed(1)} ms · ${(session.lossPercent || 0).toFixed(2)}%`,
+    },
+    {
+      label: "本地端口",
+      val: localPortDisplay,
+      mono: true,
+    },
+    {
+      label: "累计流量",
+      val: isDirectTcp
+        ? (session.rdpRunning ? (isStream ? "串流查看器运行中" : (session.usingBuiltIn ? "内置查看器运行中" : "mstsc 运行中")) : (isStream ? "已启动串流" : "已启动 RDP"))
+        : `↓${formatBytesHuman(session.bytesReceived)} / ↑${formatBytesHuman(session.bytesSent)}`,
+    },
+  ];
+  metricDefs.forEach((m) => {
+    const cell = document.createElement("div");
+    cell.className = "remote-metric-cell";
+    const lbl = document.createElement("div");
+    lbl.className = "remote-metric-label";
+    lbl.textContent = m.label;
+    const val = document.createElement("div");
+    val.className = `remote-metric-val${m.mono ? " mono" : ""}`;
+    val.textContent = m.val;
+    cell.appendChild(lbl);
+    cell.appendChild(val);
+    metrics.appendChild(cell);
+  });
+  details.appendChild(metrics);
 
-  const routesWrap = document.getElementById("activeRemoteRoutesWrap");
-  const routeList = document.getElementById("activeRemoteRouteList");
   const cands = sortRouteCandidatesForDisplay(
     session.candidateStats || [],
     session.activeRoute || "",
     session.activeAddr || ""
   );
-  if (isDirectTcp || cands.length === 0) {
-    routesWrap.classList.add("hidden");
+  if (!isDirectTcp && cands.length > 0) {
+    const routesWrap = document.createElement("div");
+    const routeHead = document.createElement("div");
+    routeHead.className = "utility-head";
+    routeHead.style.marginBottom = "4px";
+    const routeLbl = document.createElement("span");
+    routeLbl.className = "section-label";
+    routeLbl.textContent = "线路质量监测";
+    const routeCnt = document.createElement("span");
+    routeCnt.className = "muted";
+    routeCnt.textContent = `${cands.filter((c) => c.reachable).length} 条可达`;
+    routeHead.appendChild(routeLbl);
+    routeHead.appendChild(routeCnt);
+    routesWrap.appendChild(routeHead);
+
+    const routeList = document.createElement("div");
+    routeList.className = "route-list";
+    cands.forEach((cand) => {
+      const row = document.createElement("div");
+      row.className = "route-row";
+
+      const left = document.createElement("div");
+      left.className = "utility-title-row";
+      const dot = document.createElement("span");
+      dot.className = `dot ${cand.reachable ? "dot-success" : "dot-danger"}`;
+      left.appendChild(dot);
+
+      const lbl = document.createElement("span");
+      lbl.className = "mono-small";
+      const baseLabel = cand.label || cand.kind;
+      const nodeDisplay = (cand.nodeName && cand.nodeName.trim()) || formatRouteAddrForDisplay(cand.addr);
+      lbl.textContent = nodeDisplay ? `${baseLabel} · ${nodeDisplay}` : baseLabel;
+      left.appendChild(lbl);
+
+      const right = document.createElement("div");
+      right.className = "btn-row";
+      const metric = document.createElement("span");
+      metric.className = "muted mono-small";
+      metric.textContent = cand.relayDisabled
+        ? "仅P2P打洞(无中继)"
+        : (cand.reachable ? `${cand.rttMs.toFixed(0)}ms · ${cand.lossPct.toFixed(1)}%` : "不可达");
+      right.appendChild(metric);
+
+      const isCurrent = cand.kind === session.activeRoute &&
+        (!cand.addr || !session.activeAddr || cand.addr === session.activeAddr);
+      if (isCurrent) {
+        const curTag = document.createElement("span");
+        curTag.className = "tag tag-success";
+        curTag.textContent = "当前";
+        right.appendChild(curTag);
+      } else if (cand.reachable || cand.relayDisabled) {
+        const swBtn = document.createElement("button");
+        swBtn.type = "button";
+        swBtn.className = "btn btn-xs btn-outline";
+        swBtn.textContent = "切换";
+        swBtn.onclick = async () => {
+          swBtn.disabled = true;
+          try {
+            const next = appApi().SwitchRemoteRouteForHost
+              ? await appApi().SwitchRemoteRouteForHost(profileId, cand.kind, cand.addr)
+              : await appApi().SwitchRemoteRoute(cand.kind, cand.addr);
+            currentClientSnap = next;
+            renderRemoteClientUI(next);
+            const switchedTarget = (cand.nodeName && cand.nodeName.trim()) || cand.addr;
+            showToast(`已切换至 ${cand.label || cand.kind}${switchedTarget ? ` (${switchedTarget})` : ""}`);
+          } catch (err) {
+            const msg = String(err?.message || err || "");
+            showToast(msg.includes("当前节点仅提供P2P打洞直连远控") ? msg : `切换线路失败：${msg}`, true);
+          } finally {
+            swBtn.disabled = false;
+          }
+        };
+        right.appendChild(swBtn);
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      routeList.appendChild(row);
+    });
+    routesWrap.appendChild(routeList);
+    details.appendChild(routesWrap);
+  }
+
+  item.appendChild(details);
+  return item;
+}
+
+function renderActiveRemoteCard(sessionsOrSession) {
+  const card = document.getElementById("activeRemoteCard");
+  const listEl = document.getElementById("activeRemoteSessionList");
+  const countEl = document.getElementById("activeRemoteCountTitle");
+  const countTag = document.getElementById("activeRemoteCountTag");
+  const disconnectAllBtn = document.getElementById("disconnectAllRemoteBtn");
+  if (!card || !listEl) return;
+
+  const sessions = Array.isArray(sessionsOrSession)
+    ? sessionsOrSession.filter((s) => s && s.active)
+    : (sessionsOrSession?.active ? [sessionsOrSession] : []);
+
+  if (sessions.length === 0) {
+    expandedActiveRemoteIds.clear();
+    card.classList.add("hidden");
+    listEl.innerHTML = "";
+    if (countTag) countTag.classList.add("hidden");
     return;
   }
-  routesWrap.classList.remove("hidden");
-  const reachableCount = cands.filter((c) => c.reachable).length;
-  document.getElementById("activeRemoteRouteCount").textContent = `${reachableCount} 条可达`;
-  routeList.innerHTML = "";
 
-  cands.forEach((cand) => {
-    const row = document.createElement("div");
-    row.className = "route-row";
-
-    const left = document.createElement("div");
-    left.className = "utility-title-row";
-
-    const dot = document.createElement("span");
-    dot.className = `dot ${cand.reachable ? "dot-success" : "dot-danger"}`;
-    left.appendChild(dot);
-
-    const lbl = document.createElement("span");
-    lbl.className = "mono-small";
-    const baseLabel = cand.label || cand.kind;
-    const nodeDisplay = (cand.nodeName && cand.nodeName.trim()) || formatRouteAddrForDisplay(cand.addr);
-    lbl.textContent = nodeDisplay ? `${baseLabel} · ${nodeDisplay}` : baseLabel;
-    left.appendChild(lbl);
-
-    const right = document.createElement("div");
-    right.className = "btn-row";
-
-    const metric = document.createElement("span");
-    metric.className = "muted mono-small";
-    if (cand.relayDisabled) {
-      metric.textContent = "仅P2P打洞(无中继)";
-    } else {
-      metric.textContent = cand.reachable
-        ? `${cand.rttMs.toFixed(0)}ms · ${cand.lossPct.toFixed(1)}%`
-        : "不可达";
+  const liveIds = new Set(sessions.map((s) => s.profileId || ""));
+  for (const existingId of Array.from(expandedActiveRemoteIds)) {
+    if (!liveIds.has(existingId)) {
+      expandedActiveRemoteIds.delete(existingId);
     }
-    right.appendChild(metric);
+  }
 
-    const isCurrent = cand.kind === session.activeRoute &&
-      (!cand.addr || !session.activeAddr || cand.addr === session.activeAddr);
-    if (isCurrent) {
-      const curTag = document.createElement("span");
-      curTag.className = "tag tag-success";
-      curTag.textContent = "当前";
-      right.appendChild(curTag);
-    } else if (cand.reachable || cand.relayDisabled) {
-      const swBtn = document.createElement("button");
-      swBtn.type = "button";
-      swBtn.className = "btn btn-xs btn-outline";
-      swBtn.textContent = "切换";
-      swBtn.onclick = async () => {
-        swBtn.disabled = true;
-        try {
-          const next = await appApi().SwitchRemoteRoute(cand.kind, cand.addr);
-          currentClientSnap = next;
-          renderRemoteClientUI(next);
-          const switchedTarget = (cand.nodeName && cand.nodeName.trim()) || cand.addr;
-          showToast(`已切换至 ${cand.label || cand.kind}${switchedTarget ? ` (${switchedTarget})` : ""}`);
-        } catch (err) {
-          const msg = String(err?.message || err || "");
-          showToast(msg.includes("当前节点仅提供P2P打洞直连远控") ? msg : `切换线路失败：${msg}`, true);
-        } finally {
-          swBtn.disabled = false;
-        }
-      };
-      right.appendChild(swBtn);
-    }
+  card.classList.remove("hidden");
+  if (countEl) {
+    countEl.textContent = sessions.length > 1
+      ? "正在进行的远控"
+      : "已连接远端设备";
+  }
+  if (countTag) {
+    countTag.textContent = `${sessions.length} 台`;
+    countTag.classList.toggle("hidden", sessions.length <= 1);
+  }
+  if (disconnectAllBtn) {
+    disconnectAllBtn.classList.toggle("hidden", sessions.length <= 1);
+  }
 
-    row.appendChild(left);
-    row.appendChild(right);
-    routeList.appendChild(row);
+  listEl.innerHTML = "";
+  sessions.forEach((sess) => {
+    listEl.appendChild(buildActiveRemoteSessionItem(sess));
   });
 }
 
@@ -3445,13 +3649,16 @@ function controlledSvgIcon(size = 12) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/></svg>`;
 }
 
-function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers = {}) {
+function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wallpapers = {}) {
+  const activeSessions = Array.isArray(sessionsOrSession)
+    ? sessionsOrSession.filter((s) => s && s.active)
+    : (sessionsOrSession?.active ? [sessionsOrSession] : []);
+  const activeIdSet = new Set(activeSessions.map((s) => s.profileId || ""));
   const authClients = currentSnapshot?.authorizedClients || [];
   const { matchedByProfileId } = computeUnifiedClientMatches(profiles || [], authClients);
   const renderKey = JSON.stringify({
     profiles: profiles || [],
-    active: Boolean(session?.active),
-    activeId: session?.profileId || "",
+    activeIds: Array.from(activeIdSet).sort(),
     hostStatuses: hostStatuses || {},
     wallpapers: wallpapers || {},
     authPerms: Array.from(matchedByProfileId.entries()).map(([pid, a]) => `${pid}:${Boolean(a.controlDenied)}`),
@@ -3475,7 +3682,7 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
 
   const enriched = profiles.map((p) => {
     const st = hostStatuses[p.id] || null;
-    const isActiveHost = Boolean(session?.active && session.profileId === p.id);
+    const isActiveHost = activeIdSet.has(p.id);
     const isProbed = Boolean(st?.probed || isActiveHost);
     const isOnline = Boolean(isActiveHost || st?.online);
     const isOffline = isProbed && !isOnline;
@@ -4123,13 +4330,20 @@ function syncRemoteEditorUI() {
 }
 
 function wireRemoteClientEvents() {
-  const toggleDetailsBtn = document.getElementById("toggleRemoteDetailsBtn");
-  if (toggleDetailsBtn) {
-    toggleDetailsBtn.onclick = () => {
-      remoteDetailsExpanded = !remoteDetailsExpanded;
-      syncActiveRemoteDetailsVisibility();
-    };
-  }
+  document.getElementById("disconnectAllRemoteBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const next = await appApi().DisconnectRemoteClient();
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast("已断开全部远程桌面连接");
+    } catch (err) {
+      showToast(`断开失败：${err?.message || err}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   document.getElementById("refreshRemoteStatusBtn")?.addEventListener("click", () => {
     void refreshSnapshot(true);
@@ -4137,35 +4351,6 @@ function wireRemoteClientEvents() {
   });
 
   document.getElementById("openPairRemoteBtn").onclick = () => openPairRemoteModal("add-peer");
-
-  document.getElementById("reopenRdpBtn").onclick = async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const next = await appApi().ReopenRemoteRDPWindow();
-      currentClientSnap = next;
-      renderRemoteClientUI(next);
-      showToast("已重新打开 Windows RDP 窗口");
-    } catch (err) {
-      showToast(`打开失败：${err?.message || err}`, true);
-    } finally {
-      btn.disabled = false;
-    }
-  };
-  document.getElementById("disconnectRemoteBtn").onclick = async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const next = await appApi().DisconnectRemoteClient();
-      currentClientSnap = next;
-      renderRemoteClientUI(next);
-      showToast("已断开远程桌面连接");
-    } catch (err) {
-      showToast(`断开失败：${err?.message || err}`, true);
-    } finally {
-      btn.disabled = false;
-    }
-  };
   document.getElementById("legacyClientsHead")?.addEventListener("click", () => {
     legacyClientsExpanded = !legacyClientsExpanded;
     const profiles = currentClientSnap?.profiles || [];
@@ -4402,11 +4587,11 @@ function wireRemoteClientEvents() {
   });
   document.getElementById("ddCloseBtn")?.addEventListener("click", closeDeviceDetailCardModal);
   const triggerHeroConnect = () => {
-    if (ddConnectInFlight || ddFileConnecting) return;
+    if (ddFileConnecting) return;
     const p = findRemoteProfileById(detailCardProfileId);
-    if (!p) return;
-    const sess = currentClientSnap?.session || {};
-    const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
+    if (!p || isProfileConnecting(p.id)) return;
+    const activeSess = findActiveSessionByProfileId(p.id);
+    const isActiveHost = Boolean(activeSess);
     const st = currentClientSnap?.hostStatuses?.[p.id];
     if (isProfileControlDenied(p, st, isActiveHost)) {
       showToast("对方未允许你控制此设备", true);
@@ -4417,7 +4602,11 @@ function wireRemoteClientEvents() {
     void launchOrFocusRemoteProfile(p, {
       preferReopenIfRunning: true,
       onBusyChange: (busy) => {
-        ddConnectInFlight = busy;
+        if (busy) {
+          ddConnectingProfileIds.add(p.id);
+        } else {
+          ddConnectingProfileIds.delete(p.id);
+        }
         renderDeviceDetailCard();
       },
       onSuccess: () => {
@@ -4459,7 +4648,7 @@ function wireRemoteClientEvents() {
 
   document.getElementById("ddDeleteBtn")?.addEventListener("click", async (e) => {
     const p = findRemoteProfileById(detailCardProfileId);
-    if (!p || ddFileConnecting || ddConnectInFlight) return;
+    if (!p || ddFileConnecting || isProfileConnecting(p.id)) return;
     const btn = e.currentTarget;
     if (!ddDeleteArmed) {
       ddDeleteArmed = true;
@@ -4643,7 +4832,7 @@ function clearPollTimer() {
 function scheduleNextPoll(delayMs = null) {
   clearPollTimer();
   const uiVisible = isUiVisibleForPolling();
-  const hasActiveSession = Boolean(currentClientSnap?.session?.active);
+  const hasActiveSession = getActiveSessions().length > 0;
   if (!uiVisible && !hasActiveSession) {
     // Window is hidden in system tray and no remote session is active: zero idle polling.
     return;
@@ -4661,7 +4850,7 @@ async function runPollCycle(forceInitial = false) {
     return;
   }
   const uiVisible = isUiVisibleForPolling();
-  const hasActiveSession = Boolean(currentClientSnap?.session?.active);
+  const hasActiveSession = getActiveSessions().length > 0;
   if (!forceInitial && !uiVisible && !hasActiveSession) {
     return;
   }
@@ -5761,15 +5950,16 @@ const filePaneState = {
 
 function computeAvailableFilePeers() {
   const peers = [];
-  const sess = currentClientSnap?.session;
-  if (sess?.active && sess.transportMode !== "DIRECT_TCP" && sess.profileId) {
-    peers.push({
-      peerId: `client:${sess.profileId}`,
-      mode: "controlling",
-      name: sess.profileName || "被控设备",
-      shortFingerprint: sess.peerFingerprintShort || "",
-      deviceType: "pc",
-    });
+  for (const sess of getActiveSessions()) {
+    if (sess?.active && sess.transportMode !== "DIRECT_TCP" && sess.profileId) {
+      peers.push({
+        peerId: `client:${sess.profileId}`,
+        mode: "controlling",
+        name: sess.profileName || "被控设备",
+        shortFingerprint: sess.peerFingerprintShort || "",
+        deviceType: "pc",
+      });
+    }
   }
   const sfPeer = currentClientSnap?.standaloneFilePeer;
   if (sfPeer?.peerId && !peers.some((p) => p.peerId === sfPeer.peerId)) {

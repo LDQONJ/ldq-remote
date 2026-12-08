@@ -128,6 +128,7 @@ struct ViewerConfig {
   int scalePercent = 0;  // 0 = default (100%)
   bool fullscreen = true;
   bool redirectAudio = true;
+  bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool dynamicResolution = true;
   bool interceptSystemKeys = true;
@@ -600,6 +601,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
+    else if (k == "muteWhenUnfocused") cfg.muteWhenUnfocused = (v == "true");
     else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
     else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");
     else if (k == "interceptSystemKeys") cfg.interceptSystemKeys = (v == "true");
@@ -688,6 +690,8 @@ struct ControlMessage {
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool redirectAudio = true;
+  bool hasMuteWhenUnfocused = false;
+  bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
@@ -783,6 +787,10 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "useVirtualDisplay") msg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") msg.privacyScreen = (v == "true");
     else if (k == "redirectAudio") msg.redirectAudio = (v == "true");
+    else if (k == "muteWhenUnfocused") {
+      msg.muteWhenUnfocused = (v == "true");
+      msg.hasMuteWhenUnfocused = true;
+    }
     else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
     else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") msg.blockHostInput = (v == "true");
@@ -947,22 +955,30 @@ class DesktopControlClient {
              ",\"addr\":" + json_lite::escapeString(addr) + "}");
   }
 
-  void sendSaveDisplay(int width, int height, int scalePercent, bool fullscreen, bool interceptSystemKeys) {
-    char buf[240];
+  void sendSaveDisplay(
+      int width,
+      int height,
+      int scalePercent,
+      bool fullscreen,
+      bool interceptSystemKeys,
+      bool muteWhenUnfocused = false) {
+    char buf[320];
     std::snprintf(
         buf,
         sizeof(buf),
-        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,\"interceptSystemKeys\":%s}",
+        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,"
+        "\"interceptSystemKeys\":%s,\"muteWhenUnfocused\":%s}",
         width,
         height,
         scalePercent,
         fullscreen ? "true" : "false",
-        interceptSystemKeys ? "true" : "false");
+        interceptSystemKeys ? "true" : "false",
+        muteWhenUnfocused ? "true" : "false");
     sendLine(buf);
   }
 
   void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
-    char buf[896];
+    char buf[960];
     const std::string androidMode = cfg.isAndroidHost() ? cfg.androidResolutionMode : "";
     const bool keepUnlocked = cfg.isAndroidHost() && cfg.androidKeepUnlocked;
     const bool dimScreen = cfg.isAndroidHost() && cfg.androidDimScreen;
@@ -972,7 +988,7 @@ class DesktopControlClient {
         "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"hostScreenWidth\":%d,\"hostScreenHeight\":%d,"
         "\"androidResolutionMode\":%s,\"scalePercent\":%d,\"fullscreen\":%s,"
         "\"interceptSystemKeys\":%s,\"streamFps\":%d,\"targetBitrateMbps\":%d,\"preferHevc\":%s,"
-        "\"useVirtualDisplay\":%s,\"privacyScreen\":%s,\"redirectAudio\":%s,\"lockOnDisconnect\":%s,"
+        "\"useVirtualDisplay\":%s,\"privacyScreen\":%s,\"redirectAudio\":%s,\"muteWhenUnfocused\":%s,\"lockOnDisconnect\":%s,"
         "\"blockHostInput\":%s,\"androidKeepUnlocked\":%s,\"androidDimScreen\":%s}",
         cfg.width,
         cfg.height,
@@ -988,6 +1004,7 @@ class DesktopControlClient {
         cfg.useVirtualDisplay ? "true" : "false",
         cfg.privacyScreen ? "true" : "false",
         cfg.redirectAudio ? "true" : "false",
+        cfg.muteWhenUnfocused ? "true" : "false",
         cfg.lockOnDisconnect ? "true" : "false",
         cfg.blockHostInput ? "true" : "false",
         keepUnlocked ? "true" : "false",

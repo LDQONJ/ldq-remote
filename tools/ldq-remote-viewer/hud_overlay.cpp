@@ -3179,6 +3179,23 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
 
     {
+      const bool audioEnabled = !isStream || cfg_.redirectAudio;
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_MUTE_WHEN_UNFOCUSED,
+          L"失焦时静音",
+          audioEnabled
+              ? L"切到其他窗口时自动静音此远控窗口"
+              : L"开启音频重定向后生效；切出窗口时自动静音",
+          cfg_.muteWhenUnfocused,
+          true);
+      panelHits_.push_back(sw);
+      innerY = sw.rc.bottom;
+    }
+
+    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+    {
       HitItem sw = buildSwitchHitItem(
           pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
           HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT,
@@ -4773,6 +4790,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::TOGGLE_STREAM_AUDIO:
       cfg_.redirectAudio = !cfg_.redirectAudio;
       applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_MUTE_WHEN_UNFOCUSED:
+      cfg_.muteWhenUnfocused = !cfg_.muteWhenUnfocused;
+      if (callbacks_.onToggleMuteWhenUnfocused) {
+        callbacks_.onToggleMuteWhenUnfocused(cfg_.muteWhenUnfocused);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
       return;
     case HitItem::Action::TOGGLE_STREAM_LOCK:
       cfg_.lockOnDisconnect = !cfg_.lockOnDisconnect;

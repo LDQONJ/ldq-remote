@@ -1860,16 +1860,18 @@ final class ViewerCoreTests: XCTestCase {
           "hostOs": "android",
           "hostScreenWidth": 1440,
           "hostScreenHeight": 3088,
-          "androidResolutionMode": "2k"
+          "androidResolutionMode": "2k",
+          "muteWhenUnfocused": true
         }
         """.utf8)
         let cfg = try JSONDecoder().decode(ViewerConfig.self, from: cfgData)
         XCTAssertTrue(cfg.isHostAndroid)
+        XCTAssertTrue(cfg.muteWhenUnfocused)
         XCTAssertEqual(cfg.hostScreenWidth, 1440)
         XCTAssertEqual(cfg.hostScreenHeight, 3088)
         XCTAssertEqual(cfg.androidResolutionMode, "2560")
 
-        let inbound = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920"}"#)
+        let inbound = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","muteWhenUnfocused":true}"#)
         guard case let .streamConfig(sc)? = inbound else {
             XCTFail("expected streamConfig message")
             return
@@ -1877,5 +1879,6 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(sc.hostScreenWidth, 1440)
         XCTAssertEqual(sc.hostScreenHeight, 3088)
         XCTAssertEqual(sc.androidResolutionMode, "1920")
+        XCTAssertEqual(sc.muteWhenUnfocused, true)
     }
 }

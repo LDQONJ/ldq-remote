@@ -3969,6 +3969,17 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
+            let muteUnfocusedRow = HudUiFactory.makeToggleRow(
+                title: "失焦时静音",
+                subtitle: config.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",
+                isOn: config.muteWhenUnfocused,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.muteWhenUnfocused = on
+                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: false, saveToBridge: true)
+            }
+
             let blockRow = HudUiFactory.makeToggleRow(
                 title: "阻止被控端输入",
                 subtitle: isStream ? "开启后远控时不响应被控端物理键鼠输入" : "传统 RDP 模式暂不支持此功能",
@@ -3981,7 +3992,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            addDividedRows([statsRow, audioRow, blockRow], into: stack)
+            addDividedRows([statsRow, audioRow, muteUnfocusedRow, blockRow], into: stack)
         }
     }
 

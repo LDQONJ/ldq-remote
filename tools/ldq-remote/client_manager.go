@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +70,7 @@ type RemoteHostProfile struct {
 	Height              int    `json:"height"`       // 0 = native/auto
 	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
 	RedirectAudio       bool   `json:"redirectAudio"`
+	MuteWhenUnfocused   bool   `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool   `json:"redirectClipboard"`
 	DynamicResolution   bool   `json:"dynamicResolution"`
 	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
@@ -219,6 +221,7 @@ type RemoteClientSnapshot struct {
 	DefaultPairRelayIDs []string                        `json:"defaultPairRelayIds"`
 	Profiles            []RemoteHostProfile             `json:"profiles"`
 	Session             RemoteClientSessionView         `json:"session"`
+	Sessions            []RemoteClientSessionView       `json:"sessions"`
 	StandaloneFilePeer  *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
 	HostStatuses        map[string]RemoteHostLiveStatus `json:"hostStatuses"`
 	Wallpapers          map[string]string               `json:"wallpapers"`
@@ -1056,6 +1059,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 
 	a.clientMu.Lock()
 	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	sessionViews := a.buildSessionViewsLocked()
 	sessionView := a.buildSessionViewLocked()
 	var standalonePeer *tunnel.FilePeerSummary
 	if _, sp, ok := a.standaloneFilePeerLocked(); ok {
@@ -1069,7 +1073,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 	}
 
 	localFP, shortFP := a.loadClientIdentityCached(stateDir)
-	statuses := a.snapshotHostStatuses(profiles, sessionView, localFP)
+	statuses := a.snapshotHostStatuses(profiles, sessionViews, localFP)
 	wallpapers := a.loadHostWallpapersLocked(stateDir, profiles)
 
 	poolEntries := poolSt.Entries
@@ -1086,6 +1090,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		DefaultPairRelayIDs: poolSt.DefaultPairIDs,
 		Profiles:            profiles,
 		Session:             sessionView,
+		Sessions:            sessionViews,
 		StandaloneFilePeer:  standalonePeer,
 		HostStatuses:        statuses,
 		Wallpapers:          wallpapers,
@@ -1165,12 +1170,12 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	var liveHub *tunnel.PortForwardHub
 	var liveActive *activeClientSession
 	var liveSess *tunnel.ClientSession
-	if a.activeClient != nil && a.activeClient.profile.ID == norm.ID {
-		a.activeClient.profile = norm
-		liveBridge = a.activeClient.viewerBridge
-		liveHub = a.activeClient.fwdHub
-		liveActive = a.activeClient
-		liveSess = a.activeClient.sess
+	if s := a.activeClients[norm.ID]; s != nil && !s.closed {
+		s.profile = norm
+		liveBridge = s.viewerBridge
+		liveHub = s.fwdHub
+		liveActive = s
+		liveSess = s.sess
 	}
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == norm.ID {
 		a.standaloneFile.profile = norm
@@ -1212,9 +1217,9 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
 	a.clientMu.Lock()
-	if a.activeClient != nil && a.activeClient.profile.ID == id {
-		toClose = a.activeClient
-		a.activeClient = nil
+	if s := a.activeClients[id]; s != nil {
+		toClose = s
+		_ = a.detachActiveSessionLocked(s)
 	}
 	if a.standaloneFile != nil && a.standaloneFile.profile.ID == id {
 		toCloseFile = a.standaloneFile
@@ -1615,8 +1620,11 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		a.clientMu.Unlock()
 		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
 	}
-	prevActive := a.activeClient
-	a.activeClient = nil
+	var prevActive *activeClientSession
+	if cur := a.activeClients[id]; cur != nil {
+		prevActive = cur
+		_ = a.detachActiveSessionLocked(cur)
+	}
 	var prevStandaloneFile *standaloneFileSession
 	if a.standaloneFile != nil && a.standaloneFile.profile.ID == id {
 		prevStandaloneFile = a.standaloneFile
@@ -1768,15 +1776,16 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	}
 
 	a.clientMu.Lock()
-	a.activeClient = active
+	a.ensureActiveClientsLocked()
+	a.activeClients[sessionKeyForProfileID(active.profile.ID)] = active
+	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
 	a.clientMu.Unlock()
 
 	if fwdHub != nil {
 		fwdHub.SetOnChange(func() {
 			a.clientMu.Lock()
-			cur := a.activeClient
 			var br *viewerSessionBridge
-			if cur == active && !active.closed {
+			if a.isActiveSessionLocked(active) {
 				br = active.viewerBridge
 			}
 			a.clientMu.Unlock()
@@ -1788,9 +1797,8 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	if fileHub != nil {
 		fileHub.SetOnTaskEvent(func(task tunnel.FileTransferTask) {
 			a.clientMu.Lock()
-			cur := a.activeClient
 			var br *viewerSessionBridge
-			if cur == active && !active.closed {
+			if a.isActiveSessionLocked(active) {
 				br = active.viewerBridge
 			}
 			a.clientMu.Unlock()
@@ -1823,8 +1831,14 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 
 func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
 	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil || active.closed {
+	active := a.primaryActiveSessionLocked()
+	a.clientMu.Unlock()
+	a.applyViewerDisplayUpdateForSession(active, cmd)
+}
+
+func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cmd viewerInboundCmd) {
+	a.clientMu.Lock()
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return
 	}
@@ -1864,6 +1878,9 @@ func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
 	if cmd.LockOnDisconnect != nil {
 		updated.LockOnDisconnect = *cmd.LockOnDisconnect
 	}
+	if cmd.MuteWhenUnfocused != nil {
+		updated.MuteWhenUnfocused = *cmd.MuteWhenUnfocused
+	}
 	if cmd.BlockHostInput != nil {
 		updated.BlockHostInput = *cmd.BlockHostInput
 	}
@@ -1881,22 +1898,146 @@ func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
 	a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), updated)
 }
 
+func sessionKeyForProfileID(id string) string {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return "__default__"
+	}
+	return clean
+}
+
+func (a *App) ensureActiveClientsLocked() {
+	if a.activeClients == nil {
+		a.activeClients = make(map[string]*activeClientSession)
+	}
+}
+
+func (a *App) isActiveSessionLocked(active *activeClientSession) bool {
+	if a == nil || active == nil || active.closed || len(a.activeClients) == 0 {
+		return false
+	}
+	return a.activeClients[sessionKeyForProfileID(active.profile.ID)] == active
+}
+
+func (a *App) orderedActiveSessionsLocked() []*activeClientSession {
+	if a == nil || len(a.activeClients) == 0 {
+		return nil
+	}
+	list := make([]*activeClientSession, 0, len(a.activeClients))
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed {
+			list = append(list, s)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].startedAtMs != list[j].startedAtMs {
+			return list[i].startedAtMs < list[j].startedAtMs
+		}
+		return list[i].profile.ID < list[j].profile.ID
+	})
+	return list
+}
+
+func (a *App) primaryActiveSessionLocked() *activeClientSession {
+	if a == nil || len(a.activeClients) == 0 {
+		return nil
+	}
+	if fk := strings.TrimSpace(a.focusedSessionID); fk != "" {
+		if s := a.activeClients[fk]; s != nil && !s.closed {
+			return s
+		}
+	}
+	ordered := a.orderedActiveSessionsLocked()
+	if len(ordered) == 0 {
+		return nil
+	}
+	return ordered[len(ordered)-1]
+}
+
+func (a *App) activeSessionByIDLocked(id string) *activeClientSession {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return a.primaryActiveSessionLocked()
+	}
+	if a == nil || len(a.activeClients) == 0 {
+		return nil
+	}
+	if s := a.activeClients[clean]; s != nil && !s.closed {
+		return s
+	}
+	return nil
+}
+
+func (a *App) detachActiveSessionLocked(active *activeClientSession) bool {
+	if a == nil || active == nil || len(a.activeClients) == 0 {
+		return false
+	}
+	key := sessionKeyForProfileID(active.profile.ID)
+	if a.activeClients[key] != active {
+		return false
+	}
+	delete(a.activeClients, key)
+	if a.focusedSessionID == key {
+		a.focusedSessionID = ""
+		if next := a.primaryActiveSessionLocked(); next != nil {
+			a.focusedSessionID = sessionKeyForProfileID(next.profile.ID)
+		}
+	}
+	return true
+}
+
+func (a *App) setActiveSessionForTest(active *activeClientSession) {
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	if active == nil {
+		a.activeClients = nil
+		a.focusedSessionID = ""
+		return
+	}
+	a.activeClients = map[string]*activeClientSession{
+		sessionKeyForProfileID(active.profile.ID): active,
+	}
+	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
+}
+
 func (a *App) buildSessionViewSnapshot(active *activeClientSession) RemoteClientSessionView {
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
-	if a.activeClient != active {
+	if !a.isActiveSessionLocked(active) {
 		return RemoteClientSessionView{}
 	}
-	return a.buildSessionViewLocked()
+	return a.buildSessionViewForSessionLocked(active)
+}
+
+func (a *App) FocusRemoteHost(id string) bool {
+	if a == nil {
+		return false
+	}
+	a.clientMu.Lock()
+	active := a.activeSessionByIDLocked(id)
+	if active == nil || active.viewerBridge == nil {
+		a.clientMu.Unlock()
+		return false
+	}
+	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
+	bridge := active.viewerBridge
+	a.clientMu.Unlock()
+	bridge.SendFocus()
+	return true
 }
 
 func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
+	return a.ReopenRemoteHostWindow("")
+}
+
+func (a *App) ReopenRemoteHostWindow(id string) (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
-	active := a.activeClient
+	active := a.activeSessionByIDLocked(id)
 	if active == nil {
 		a.clientMu.Unlock()
 		return RemoteClientSnapshot{}, errors.New("当前没有进行中的远控连接")
 	}
+	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
 	profile := active.profile
 	localPort := active.localPort
 	localStreamPort := active.localStreamPort
@@ -1937,7 +2078,8 @@ func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
 	}
 
 	a.clientMu.Lock()
-	if a.activeClient == active && !active.closed {
+	stillActive := a.isActiveSessionLocked(active)
+	if stillActive {
 		if active.rdpFilePath != "" {
 			_ = os.Remove(active.rdpFilePath)
 		}
@@ -1957,11 +2099,11 @@ func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
 	}
 	a.clientMu.Unlock()
 
-	if res.ViewerBridge != nil && a.activeClient == active {
+	if res.ViewerBridge != nil && stillActive {
 		res.ViewerBridge.bindSession(active)
 		res.ViewerBridge.SendStats(a.buildSessionViewSnapshot(active))
 	}
-	if res.Cmd != nil {
+	if res.Cmd != nil && stillActive {
 		go a.watchRdpProcessExit(active, res.Cmd)
 	}
 	return a.GetRemoteClientSnapshot()
@@ -1993,9 +2135,19 @@ func (a *App) viewerRelayPoolEntries() []viewerRelayPoolEntry {
 }
 
 func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapshot, error) {
+	return a.SwitchRemoteRouteForHost("", routeKind, routeAddr)
+}
+
+func (a *App) SwitchRemoteRouteForHost(id, routeKind, routeAddr string) (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil {
+	active := a.activeSessionByIDLocked(id)
+	a.clientMu.Unlock()
+	return a.switchRemoteRouteForSession(active, routeKind, routeAddr)
+}
+
+func (a *App) switchRemoteRouteForSession(active *activeClientSession, routeKind, routeAddr string) (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return RemoteClientSnapshot{}, errors.New("当前没有进行中的远控连接")
 	}
@@ -2013,7 +2165,7 @@ func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapsh
 			if strings.HasPrefix(lowerKind, "relay") {
 				nextMode = TransportRelayOnly
 			}
-			if err := a.ApplyViewerNetworkConfig(viewerInboundCmd{
+			if err := a.applyViewerNetworkConfigForSession(active, viewerInboundCmd{
 				Cmd:           "apply_network_config",
 				TransportMode: &nextMode,
 				ReconnectNow:  true,
@@ -2032,7 +2184,7 @@ func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapsh
 	if prof.TransportMode == TransportRelayOnly &&
 		(strings.HasPrefix(lowerKind, "p2p") || strings.HasPrefix(lowerKind, "lan") || strings.HasPrefix(lowerKind, "direct")) {
 		a.clientMu.Lock()
-		if a.activeClient == active && !active.closed {
+		if a.isActiveSessionLocked(active) {
 			active.profile.TransportMode = TransportP2PFirst
 			updated := active.profile
 			a.clientMu.Unlock()
@@ -2050,8 +2202,14 @@ func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapsh
 
 func (a *App) ReconnectActiveSession() error {
 	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil || active.closed {
+	active := a.primaryActiveSessionLocked()
+	a.clientMu.Unlock()
+	return a.reconnectSession(active)
+}
+
+func (a *App) reconnectSession(active *activeClientSession) error {
+	a.clientMu.Lock()
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return errors.New("当前没有进行中的远控连接")
 	}
@@ -2074,8 +2232,14 @@ func (a *App) ReconnectActiveSession() error {
 
 func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
 	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil || active.closed {
+	active := a.primaryActiveSessionLocked()
+	a.clientMu.Unlock()
+	return a.applyViewerNetworkConfigForSession(active, cmd)
+}
+
+func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cmd viewerInboundCmd) error {
+	a.clientMu.Lock()
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return errors.New("当前没有进行中的远控连接")
 	}
@@ -2192,7 +2356,7 @@ func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
 		(norm.Host != prev.Host || norm.Port != prev.Port)
 
 	a.clientMu.Lock()
-	if a.activeClient != active || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return errors.New("会话已关闭")
 	}
@@ -2233,28 +2397,65 @@ func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
 }
 
 func (a *App) SetActiveClientAggressivePunch(enabled bool) {
+	type punchTarget struct {
+		sess      *tunnel.ClientSession
+		allowLive bool
+	}
 	a.clientMu.Lock()
-	var liveSess *tunnel.ClientSession
-	allowLive := false
-	if a.activeClient != nil && !a.activeClient.closed {
-		a.activeClient.profile.AggressivePunch = enabled
-		liveSess = a.activeClient.sess
-		allowLive = enabled && a.activeClient.profile.TransportMode == TransportP2PFirst
+	targets := make([]punchTarget, 0, len(a.activeClients))
+	for _, s := range a.orderedActiveSessionsLocked() {
+		s.profile.AggressivePunch = enabled
+		if s.sess != nil {
+			targets = append(targets, punchTarget{
+				sess:      s.sess,
+				allowLive: enabled && s.profile.TransportMode == TransportP2PFirst,
+			})
+		}
 	}
 	a.clientMu.Unlock()
-	if liveSess != nil {
-		liveSess.SetAggressivePunch(allowLive)
+	for _, tgt := range targets {
+		tgt.sess.SetAggressivePunch(tgt.allowLive)
 	}
+}
+
+func (a *App) disconnectSession(active *activeClientSession) (RemoteClientSnapshot, error) {
+	if active != nil {
+		a.clientMu.Lock()
+		_ = a.detachActiveSessionLocked(active)
+		a.clientMu.Unlock()
+		a.teardownClientSession(active, true)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) DisconnectRemoteHost(id string) (RemoteClientSnapshot, error) {
+	cleanID := strings.TrimSpace(id)
+	a.clientMu.Lock()
+	active := a.activeClients[cleanID]
+	if active != nil {
+		_ = a.detachActiveSessionLocked(active)
+	}
+	a.clientMu.Unlock()
+	if active != nil {
+		a.teardownClientSession(active, true)
+	}
+	return a.GetRemoteClientSnapshot()
 }
 
 func (a *App) DisconnectRemoteClient() (RemoteClientSnapshot, error) {
 	a.clientMu.Lock()
-	active := a.activeClient
-	a.activeClient = nil
+	toClose := make([]*activeClientSession, 0, len(a.activeClients))
+	for _, s := range a.activeClients {
+		if s != nil {
+			toClose = append(toClose, s)
+		}
+	}
+	a.activeClients = nil
+	a.focusedSessionID = ""
 	a.clientMu.Unlock()
 
-	if active != nil {
-		a.teardownClientSession(active, true)
+	for _, s := range toClose {
+		a.teardownClientSession(s, true)
 	}
 	return a.GetRemoteClientSnapshot()
 }
@@ -2358,7 +2559,7 @@ func (a *App) serveLocalRdpForwarder(active *activeClientSession) {
 			return
 		}
 		a.clientMu.Lock()
-		closed := active.closed || a.activeClient != active
+		closed := !a.isActiveSessionLocked(active)
 		sess := active.sess
 		tCtx := active.tunnelCtx
 		a.clientMu.Unlock()
@@ -2426,7 +2627,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	defer active.switchMu.Unlock()
 
 	a.clientMu.Lock()
-	if a.activeClient != active || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return errors.New("会话已关闭")
 	}
@@ -2457,7 +2658,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	if !oldHealthy {
 		if oldSess != nil {
 			a.clientMu.Lock()
-			if a.activeClient == active && !active.closed {
+			if a.isActiveSessionLocked(active) {
 				active.bankRetiredSessionLocked(oldSess, oldStats)
 			}
 			a.clientMu.Unlock()
@@ -2536,7 +2737,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		nextCancel()
 		if oldHealthy && oldSess.Status().Connected {
 			a.clientMu.Lock()
-			if a.activeClient == active && !active.closed {
+			if a.isActiveSessionLocked(active) {
 				active.lastError = err.Error()
 			}
 			a.clientMu.Unlock()
@@ -2547,7 +2748,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 			retireStats = oldSess.Status()
 		}
 		a.clientMu.Lock()
-		if a.activeClient == active && !active.closed {
+		if a.isActiveSessionLocked(active) {
 			active.bankRetiredSessionLocked(oldSess, retireStats)
 			active.sess = nil
 			active.tunnelCtx = nil
@@ -2565,7 +2766,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		retireStats = oldSess.Status()
 	}
 	a.clientMu.Lock()
-	if a.activeClient != active || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		nextCancel()
 		_ = nextSess.Close()
@@ -2692,7 +2893,7 @@ func (a *App) enterSessionEnded(active *activeClientSession, reason, by string) 
 	msg := formatDesktopSessionEndedNotice(cleanReason, cleanBy)
 
 	a.clientMu.Lock()
-	if a.activeClient != active || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return
 	}
@@ -2823,7 +3024,7 @@ func (a *App) enterHostUpdating(active *activeClientSession) {
 		return
 	}
 	a.clientMu.Lock()
-	if a.activeClient != active || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return
 	}
@@ -2955,7 +3156,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		forceRetry := false
 		var qDone <-chan struct{}
 		a.clientMu.Lock()
-		if a.activeClient == active && !active.closed && !active.sessionEnded && !active.hostUpdating && active.sess != nil {
+		if a.isActiveSessionLocked(active) && !active.sessionEnded && !active.hostUpdating && active.sess != nil {
 			if qc := active.sess.QUICConn(); qc != nil && qc.Context().Err() == nil {
 				qDone = qc.Context().Done()
 			}
@@ -2973,7 +3174,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		}
 
 		a.clientMu.Lock()
-		if a.activeClient != active || active.closed || (active.sess == nil && !active.hostUpdating && !active.sessionEnded) {
+		if !a.isActiveSessionLocked(active) || (active.sess == nil && !active.hostUpdating && !active.sessionEnded) {
 			a.clientMu.Unlock()
 			return
 		}
@@ -3025,7 +3226,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 					if rErr != nil {
 						errMsg := "重新接管失败：" + rErr.Error()
 						a.clientMu.Lock()
-						if a.activeClient == active && !active.closed {
+						if a.isActiveSessionLocked(active) {
 							active.sessionEnded = true
 							active.setTransientNoticeLocked(errMsg, 0)
 						}
@@ -3065,7 +3266,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 					msg = "服务已上线，但自动重连超时，请点击立即重试"
 				}
 				a.clientMu.Lock()
-				if a.activeClient == active && !active.closed {
+				if a.isActiveSessionLocked(active) {
 					active.lastError = msg
 				}
 				a.clientMu.Unlock()
@@ -3076,7 +3277,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			}
 
 			a.clientMu.Lock()
-			if a.activeClient == active && !active.closed {
+			if a.isActiveSessionLocked(active) {
 				active.lastError = ""
 				active.setTransientNoticeLocked(msg, 0)
 			}
@@ -3089,7 +3290,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			if (forceRetry || (now.After(settleUntil) && (lastProbeAt.IsZero() || now.Sub(lastProbeAt) >= 1200*time.Millisecond))) &&
 				active.recoveryInFlight.CompareAndSwap(false, true) {
 				a.clientMu.Lock()
-				if a.activeClient == active && !active.closed {
+				if a.isActiveSessionLocked(active) {
 					active.lastUpdateProbeAt = now
 					if forceRetry {
 						active.hostUpdatingSince = now
@@ -3110,7 +3311,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 					}
 					if !online {
 						a.clientMu.Lock()
-						if a.activeClient == active && !active.closed {
+						if a.isActiveSessionLocked(active) {
 							active.hostUpdatingConfirmed = false
 							active.hostUpdatingOnlineSince = time.Time{}
 							active.hostUpdatingOnlineTries = 0
@@ -3153,7 +3354,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 					var curBridge *viewerSessionBridge
 					waitS := 0
 					a.clientMu.Lock()
-					if a.activeClient == active && !active.closed {
+					if a.isActiveSessionLocked(active) {
 						if policy.HostConfirmedOnline {
 							active.hostUpdatingConfirmed = true
 							active.hostUpdatingOnlineTries++
@@ -3183,7 +3384,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 						policy.SkipUnreachableRelays,
 					)
 					a.clientMu.Lock()
-					if a.activeClient == active && !active.closed {
+					if a.isActiveSessionLocked(active) {
 						active.lastUpdateProbeAt = time.Now()
 					}
 					a.clientMu.Unlock()
@@ -3208,10 +3409,10 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			}
 			if bridge != nil {
 				a.clientMu.Lock()
-				if a.activeClient == active && !active.closed {
+				if a.isActiveSessionLocked(active) {
 					active.setTransientNoticeLocked("网络波动，正在尝试恢复", 6*time.Second)
 				}
-				viewSnap := a.buildSessionViewLocked()
+				viewSnap := a.buildSessionViewForSessionLocked(active)
 				a.clientMu.Unlock()
 				bridge.SendStats(viewSnap)
 			}
@@ -3317,9 +3518,9 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 func (a *App) watchRdpProcessExit(active *activeClientSession, cmd *exec.Cmd) {
 	_ = cmd.Wait()
 	a.clientMu.Lock()
-	shouldCleanup := a.activeClient == active && !active.closed && active.rdpCmd == cmd
+	shouldCleanup := a.isActiveSessionLocked(active) && active.rdpCmd == cmd
 	if shouldCleanup {
-		a.activeClient = nil
+		_ = a.detachActiveSessionLocked(active)
 	}
 	a.clientMu.Unlock()
 
@@ -3337,6 +3538,7 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 		a.clientMu.Unlock()
 		return
 	}
+	_ = a.detachActiveSessionLocked(active)
 	active.closed = true
 	monCancel := active.monitorCancel
 	tunCancel := active.tunnelCancel
@@ -3383,7 +3585,18 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 		_ = os.Remove(rdpPath)
 	}
 	if credTarget != "" && strings.EqualFold(credTarget, "TERMSRV/127.0.0.1") {
-		DeleteTemporaryRdpCredential(credTarget)
+		otherUsesCred := false
+		a.clientMu.Lock()
+		for _, s := range a.activeClients {
+			if s != nil && !s.closed && strings.EqualFold(s.credTarget, credTarget) {
+				otherUsesCred = true
+				break
+			}
+		}
+		a.clientMu.Unlock()
+		if !otherUsesCred {
+			DeleteTemporaryRdpCredential(credTarget)
+		}
 	}
 	if pid := strings.TrimSpace(active.profile.ID); pid != "" {
 		stateDir := a.resolveClientStateDir()
@@ -3404,8 +3617,23 @@ func (a *App) teardownClientSession(active *activeClientSession, killProcess boo
 	}
 }
 
+func (a *App) buildSessionViewsLocked() []RemoteClientSessionView {
+	ordered := a.orderedActiveSessionsLocked()
+	if len(ordered) == 0 {
+		return []RemoteClientSessionView{}
+	}
+	out := make([]RemoteClientSessionView, 0, len(ordered))
+	for _, s := range ordered {
+		out = append(out, a.buildSessionViewForSessionLocked(s))
+	}
+	return out
+}
+
 func (a *App) buildSessionViewLocked() RemoteClientSessionView {
-	active := a.activeClient
+	return a.buildSessionViewForSessionLocked(a.primaryActiveSessionLocked())
+}
+
+func (a *App) buildSessionViewForSessionLocked(active *activeClientSession) RemoteClientSessionView {
 	if active == nil || active.closed {
 		return RemoteClientSessionView{Active: false}
 	}
@@ -3500,6 +3728,13 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 }
 
 func (a *App) applyViewerPortForwards(rules []tunnel.PortForwardRule) error {
+	a.clientMu.Lock()
+	active := a.primaryActiveSessionLocked()
+	a.clientMu.Unlock()
+	return a.applyViewerPortForwardsForSession(active, rules)
+}
+
+func (a *App) applyViewerPortForwardsForSession(active *activeClientSession, rules []tunnel.PortForwardRule) error {
 	if a == nil {
 		return errors.New("app unavailable")
 	}
@@ -3510,8 +3745,8 @@ func (a *App) applyViewerPortForwards(rules []tunnel.PortForwardRule) error {
 	if err := tunnel.ValidatePortForwardRules(norm); err != nil {
 		a.clientMu.Lock()
 		var bridge *viewerSessionBridge
-		if a.activeClient != nil && !a.activeClient.closed {
-			bridge = a.activeClient.viewerBridge
+		if a.isActiveSessionLocked(active) {
+			bridge = active.viewerBridge
 		}
 		a.clientMu.Unlock()
 		if bridge != nil {
@@ -3521,8 +3756,7 @@ func (a *App) applyViewerPortForwards(rules []tunnel.PortForwardRule) error {
 	}
 
 	a.clientMu.Lock()
-	active := a.activeClient
-	if active == nil || active.closed {
+	if !a.isActiveSessionLocked(active) {
 		a.clientMu.Unlock()
 		return errors.New("当前未在远控会话中")
 	}
@@ -3549,7 +3783,7 @@ func (a *App) applyViewerPortForwards(rules []tunnel.PortForwardRule) error {
 
 	profilesPath := a.clientProfilesFilePath()
 	a.clientMu.Lock()
-	if a.activeClient == active && !active.closed {
+	if a.isActiveSessionLocked(active) {
 		active.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
 	}
 	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)

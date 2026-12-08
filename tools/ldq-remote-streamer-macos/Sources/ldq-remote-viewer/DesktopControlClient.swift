@@ -81,6 +81,7 @@ final class DesktopControlClient {
             "useVirtualDisplay": cfg.useVirtualDisplay,
             "privacyScreen": cfg.useVirtualDisplay ? cfg.privacyScreen : false,
             "redirectAudio": cfg.redirectAudio,
+            "muteWhenUnfocused": cfg.muteWhenUnfocused,
             "lockOnDisconnect": cfg.lockOnDisconnect,
             "blockHostInput": cfg.blockHostInput,
             "androidKeepUnlocked": cfg.isHostAndroid && cfg.androidKeepUnlocked,

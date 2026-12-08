@@ -62,82 +62,47 @@
           </div>
         </header>
 
-        <div id="localControlledCard" class="card controlled-card local-controlled-card hidden">
-          <div class="controlled-card-head">
-            <div class="controlled-title-wrap">
-              <span id="localControlledIcon" class="controlled-icon" aria-hidden="true"></span>
-              <span class="controlled-title">本机正在被控</span>
-              <span id="localControlledCountTag" class="tag tag-controlled hidden">1 台</span>
+        <div class="remote-scroll">
+          <div id="localControlledCard" class="card controlled-card local-controlled-card hidden">
+            <div class="controlled-card-head">
+              <div class="controlled-title-wrap">
+                <span id="localControlledIcon" class="controlled-icon" aria-hidden="true"></span>
+                <span class="controlled-title">本机正在被控</span>
+                <span id="localControlledCountTag" class="tag tag-controlled hidden">1 台</span>
+              </div>
+              <button id="kickAllLocalControllersBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
             </div>
-            <button id="kickAllLocalControllersBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
-          </div>
-          <div id="localControlledList" class="controlled-list local-controlled-list"></div>
-        </div>
-
-        <div id="activeRemoteCard" class="card active-remote-card hidden">
-          <div class="utility-head">
-            <div class="utility-title-row">
-              <span class="dot dot-success"></span>
-              <span id="activeRemoteTitle" class="card-title">已连接远端设备</span>
-              <span id="activeRemoteModeTag" class="tag tag-success">--</span>
-              <span id="activeRemoteRttInline" class="tag mono">--</span>
-            </div>
-            <div class="btn-row">
-              <button id="toggleRemoteDetailsBtn" type="button" class="btn btn-xs btn-ghost">网络详情 ▾</button>
-              <button id="reopenRdpBtn" class="btn btn-xs btn-outline">重开窗口</button>
-              <button id="disconnectRemoteBtn" class="btn btn-xs btn-danger-outline">断开</button>
-            </div>
+            <div id="localControlledList" class="controlled-list local-controlled-list"></div>
           </div>
 
-          <div id="activeRemoteNotice" class="inline-banner hidden"></div>
-
-          <div id="activeRemoteDetails" class="remote-details hidden">
-            <div class="remote-details-meta">
-              <span class="muted">目标节点</span>
-              <span id="activeRemoteEndpointTag" class="tag mono">--</span>
-            </div>
-            <div class="remote-metrics-row">
-              <div class="remote-metric-cell">
-                <div class="remote-metric-label">网络延迟</div>
-                <div id="activeRemoteRtt" class="remote-metric-val">--</div>
+          <div id="activeRemoteCard" class="card active-remote-card hidden">
+            <div class="active-remote-card-head">
+              <div class="utility-title-row">
+                <span class="dot dot-success"></span>
+                <span id="activeRemoteCountTitle" class="card-title">正在进行的远控</span>
+                <span id="activeRemoteCountTag" class="tag tag-success hidden">1 台</span>
               </div>
-              <div class="remote-metric-cell">
-                <div class="remote-metric-label">抖动丢包</div>
-                <div id="activeRemoteQuality" class="remote-metric-val">--</div>
-              </div>
-              <div class="remote-metric-cell">
-                <div class="remote-metric-label">本地端口</div>
-                <div id="activeRemoteLocalPort" class="remote-metric-val mono">--</div>
-              </div>
-              <div class="remote-metric-cell">
-                <div class="remote-metric-label">累计流量</div>
-                <div id="activeRemoteTraffic" class="remote-metric-val">--</div>
+              <div class="btn-row">
+                <button id="disconnectAllRemoteBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
               </div>
             </div>
-
-            <div id="activeRemoteRoutesWrap" class="hidden">
-              <div class="utility-head" style="margin-bottom: 6px;">
-                <span class="section-label">线路质量监测</span>
-                <span id="activeRemoteRouteCount" class="muted">--</span>
-              </div>
-              <div id="activeRemoteRouteList" class="route-list"></div>
-            </div>
+            <div id="activeRemoteSessionList" class="active-remote-session-list"></div>
           </div>
-        </div>
 
-        <div class="card form-section clients-card">
-          <div id="remoteHostList" class="client-list"></div>
-        </div>
-
-        <div id="legacyClientsCard" class="card form-section legacy-clients-card hidden">
-          <div id="legacyClientsHead" class="legacy-clients-head" title="点击展开或收起旧版单向设备">
-            <div class="legacy-clients-summary">
-              <span class="section-label">旧版被控列表 (<span id="clientCount">0</span>)</span>
-              <span class="muted legacy-clients-hint">重新配对后将移动至上方统一设备列表</span>
-            </div>
-            <button id="toggleLegacyClientsBtn" type="button" class="btn btn-xs btn-outline" aria-expanded="false">展开</button>
+          <div class="card form-section clients-card">
+            <div id="remoteHostList" class="client-list"></div>
           </div>
-          <div id="clientList" class="client-list legacy-client-list hidden"></div>
+
+          <div id="legacyClientsCard" class="card form-section legacy-clients-card hidden">
+            <div id="legacyClientsHead" class="legacy-clients-head" title="点击展开或收起旧版单向设备">
+              <div class="legacy-clients-summary">
+                <span class="section-label">旧版被控列表 (<span id="clientCount">0</span>)</span>
+                <span class="muted legacy-clients-hint">重新配对后将移动至上方统一设备列表</span>
+              </div>
+              <button id="toggleLegacyClientsBtn" type="button" class="btn btn-xs btn-outline" aria-expanded="false">展开</button>
+            </div>
+            <div id="clientList" class="client-list legacy-client-list hidden"></div>
+          </div>
         </div>
       </section>
 

@@ -30,6 +30,7 @@ struct HudCallbacks {
   std::function<void(const DesktopControlClient::NetworkConfigUpdate&)> onApplyNetworkConfig;
   std::function<void(const std::vector<PortForwardRule>& rules)> onApplyPortForwards;
   std::function<void(bool enabled)> onToggleIntercept;
+  std::function<void(bool enabled)> onToggleMuteWhenUnfocused;
   std::function<void()> onResumeTempIntercept;
   std::function<void()> onRetryReconnect;
   std::function<void()> onDisconnect;
@@ -245,6 +246,7 @@ class HudOverlay {
       TOGGLE_STREAM_VDD,
       TOGGLE_STREAM_PRIVACY,
       TOGGLE_STREAM_AUDIO,
+      TOGGLE_MUTE_WHEN_UNFOCUSED,
       TOGGLE_STREAM_LOCK,
       TOGGLE_STREAM_BLOCK_INPUT,
       SWITCH_ROUTE,

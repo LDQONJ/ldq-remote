@@ -158,9 +158,9 @@ func TestAppLocalFileOpsAndPipeRouting(t *testing.T) {
 	app.pipeName = pipeName
 
 	// Direct_TCP active session must NOT show up as a file transfer peer.
-	app.activeClient = &activeClientSession{
+	app.setActiveSessionForTest(&activeClientSession{
 		profile: RemoteHostProfile{ID: "p-direct", TransportMode: TransportDirectTCP},
-	}
+	})
 	peers := app.GetFileTransferPeers()
 	if len(peers) != 1 || peers[0].PeerID != "host:AABBCC" {
 		t.Fatalf("expected only controlled host peer, got %+v", peers)
@@ -221,29 +221,29 @@ func TestStandaloneFileTransferRouting(t *testing.T) {
 		t.Fatalf("resolveRemoteFileRoute(file:p-standalone) = (%v,%v,%q,%q,%v)", useCtrl, gotHub, effID, effName, err)
 	}
 
-	// Connecting standalone file transfer when an activeClient already handles the profile reuses client:<id>.
+	// Connecting standalone file transfer when an active session already handles the profile reuses client:<id>.
 	ctrlHub := tunnel.NewFileHub()
 	defer ctrlHub.Close()
-	app.activeClient = &activeClientSession{
+	app.setActiveSessionForTest(&activeClientSession{
 		profile: RemoteHostProfile{
 			ID:            "p-active",
 			Name:          "主力工作站",
 			TransportMode: TransportP2PFirst,
 		},
 		fileHub: ctrlHub,
-	}
+	})
 	peerID, err := app.ConnectRemoteFileTransfer("p-active")
 	if err != nil || peerID != "client:p-active" {
 		t.Fatalf("expected reuse of active client peer, got peerID=%q err=%v", peerID, err)
 	}
 
 	// Direct TCP active session rejects standalone file transfer.
-	app.activeClient = &activeClientSession{
+	app.setActiveSessionForTest(&activeClientSession{
 		profile: RemoteHostProfile{
 			ID:            "p-tcp",
 			TransportMode: TransportDirectTCP,
 		},
-	}
+	})
 	if _, err := app.ConnectRemoteFileTransfer("p-tcp"); err == nil {
 		t.Fatalf("expected error for DirectTCP file transfer")
 	}

@@ -404,6 +404,7 @@ html, body {
   user-select: text;
 }
 
+.remote-scroll,
 .settings-scroll {
   flex: 1;
   min-height: 0;
@@ -568,8 +569,14 @@ input[type="checkbox"]:checked + .slider-pill::after {
 }
 
 .clients-card {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: 112px;
+  padding: 12px 14px;
+}
+
+.remote-scroll .client-list {
+  flex: 0 0 auto;
+  overflow-y: visible;
 }
 
 .add-client-row {
@@ -1009,45 +1016,81 @@ input[type="checkbox"]:checked + .slider-pill::after {
 }
 
 .active-remote-card {
-  padding: 14px 16px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  border-color: rgba(52, 199, 89, 0.45);
-  background: #121714;
+  gap: 0;
+  overflow: hidden;
+  border-color: rgba(52, 199, 89, 0.42);
+  background: rgba(16, 30, 22, 0.72);
   flex-shrink: 0;
+}
+
+.active-remote-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(52, 199, 89, 0.16);
+}
+
+.active-remote-session-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.active-remote-session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 14px;
+}
+
+.active-remote-session-item + .active-remote-session-item {
+  border-top: 1px solid rgba(52, 199, 89, 0.14);
+}
+
+.active-remote-session-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .remote-metrics-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
+  gap: 6px;
 }
 
 .remote-metric-cell {
   background: rgba(10, 10, 14, 0.65);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 7px 10px;
+  border-radius: 7px;
+  padding: 5px 9px;
 }
 
 .remote-metric-label {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-muted);
 }
 
 .remote-metric-val {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .route-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 126px;
+  gap: 4px;
+  max-height: 112px;
   overflow-y: auto;
 }
 
@@ -1055,13 +1098,13 @@ input[type="checkbox"]:checked + .slider-pill::after {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 40px;
-  padding: 5px 10px;
+  gap: 8px;
+  min-height: 30px;
+  padding: 3px 9px;
   background: rgba(12, 12, 16, 0.72);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  font-size: 12px;
+  border-radius: 7px;
+  font-size: 11.5px;
 }
 
 .route-row .utility-title-row {
@@ -1229,13 +1272,13 @@ textarea.mono-input:focus {
 }
 
 .local-controlled-list {
-  padding: 10px 14px;
+  padding: 8px 14px;
 }
 
 .remote-details {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
@@ -3350,8 +3393,16 @@ select.file-toolbar-select:focus {
 }
 
 :root[data-theme="light"] .active-remote-card {
-  border-color: rgba(22, 163, 74, 0.42);
-  background: #f0fdf4;
+  border-color: rgba(22, 163, 74, 0.38);
+  background: #f3fdf6;
+}
+
+:root[data-theme="light"] .active-remote-card-head {
+  border-bottom-color: rgba(22, 163, 74, 0.14);
+}
+
+:root[data-theme="light"] .active-remote-session-item + .active-remote-session-item {
+  border-top-color: rgba(22, 163, 74, 0.12);
 }
 
 :root[data-theme="light"] .remote-metric-cell,

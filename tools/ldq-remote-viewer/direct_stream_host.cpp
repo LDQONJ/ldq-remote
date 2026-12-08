@@ -834,7 +834,7 @@ void DirectStreamHost::recvThreadLoop() {
       case stream::MSG_AUDIO_INFO: {
         stream::AudioInfo ainfo{};
         if (stream::parseAudioInfo(body.data(), body.size(), ainfo)) {
-          audioPlayer_.setMuted(!cfg_.redirectAudio);
+          syncAudioMuteState();
           if (cfg_.redirectAudio) {
             audioPlayer_.configure(ainfo);
           }
@@ -1406,11 +1406,21 @@ void DirectStreamHost::updateStreamSettings(
   cfg_.redirectClipboard = redirectClipboard;
   cfg_.lockOnDisconnect = lockOnDisconnect;
   cfg_.blockHostInput = blockHostInput;
-  audioPlayer_.setMuted(!cfg_.redirectAudio);
+  syncAudioMuteState();
   if (!cfg_.redirectAudio) {
     audioPlayer_.reset();
   }
   enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+}
+
+void DirectStreamHost::syncAudioMuteState() {
+  audioPlayer_.setMuted(!cfg_.redirectAudio || localFocusMuted_.load());
+}
+
+void DirectStreamHost::setLocalAudioMuted(bool muted) {
+  if (localFocusMuted_.exchange(muted) != muted) {
+    syncAudioMuteState();
+  }
 }
 
 void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {

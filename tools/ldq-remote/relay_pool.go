@@ -840,14 +840,15 @@ func uniformTokenFromRelayEntries(entries []tunnel.RelayServerEntry) string {
 }
 
 func (a *App) reloadUpdatedActiveProfileLocked(profiles []RemoteHostProfile) bool {
-	if a.activeClient == nil {
+	if len(a.activeClients) == 0 {
 		return false
 	}
+	updatedAny := false
 	for _, p := range profiles {
-		if p.ID == a.activeClient.profile.ID {
-			a.activeClient.profile = p
-			return true
+		if s, ok := a.activeClients[p.ID]; ok && s != nil && !s.closed {
+			s.profile = p
+			updatedAny = true
 		}
 	}
-	return false
+	return updatedAny
 }

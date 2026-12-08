@@ -53,6 +53,7 @@ type viewerInitPayload struct {
 	ScalePercent        int                      `json:"scalePercent"`
 	Fullscreen          bool                     `json:"fullscreen"`
 	RedirectAudio       bool                     `json:"redirectAudio"`
+	MuteWhenUnfocused   bool                     `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool                     `json:"redirectClipboard"`
 	DynamicResolution   bool                     `json:"dynamicResolution"`
 	InterceptSystemKeys bool                     `json:"interceptSystemKeys"`
@@ -154,6 +155,7 @@ type viewerInboundCmd struct {
 	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
 	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
 	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
+	MuteWhenUnfocused   *bool                    `json:"muteWhenUnfocused,omitempty"`
 	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
 	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
 	AndroidKeepUnlocked *bool                    `json:"androidKeepUnlocked,omitempty"`
@@ -266,14 +268,25 @@ func (b *viewerSessionBridge) serveConn(c net.Conn) {
 	b.mu.Unlock()
 }
 
+func (b *viewerSessionBridge) boundSession() *activeClientSession {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	active := b.active
+	b.mu.Unlock()
+	return active
+}
+
 func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 	if b.app == nil {
 		return
 	}
+	active := b.boundSession()
 	switch cmd.Cmd {
 	case "switch_route":
 		go func() {
-			if _, err := b.app.SwitchRemoteRoute(cmd.Kind, cmd.Addr); err != nil {
+			if _, err := b.app.switchRemoteRouteForSession(active, cmd.Kind, cmd.Addr); err != nil {
 				b.sendJSON(map[string]any{
 					"cmd":     "route_switch_failed",
 					"message": err.Error(),
@@ -282,7 +295,7 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 		}()
 	case "reconnect_session":
 		go func() {
-			if err := b.app.ReconnectActiveSession(); err != nil {
+			if err := b.app.reconnectSession(active); err != nil {
 				b.sendJSON(map[string]any{
 					"cmd":     "route_switch_failed",
 					"message": err.Error(),
@@ -291,7 +304,7 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 		}()
 	case "apply_network_config":
 		go func() {
-			if err := b.app.ApplyViewerNetworkConfig(cmd); err != nil {
+			if err := b.app.applyViewerNetworkConfigForSession(active, cmd); err != nil {
 				b.sendJSON(map[string]any{
 					"cmd":     "route_switch_failed",
 					"message": err.Error(),
@@ -299,27 +312,21 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 			}
 		}()
 	case "save_display":
-		b.app.applyViewerDisplayUpdate(cmd)
+		b.app.applyViewerDisplayUpdateForSession(active, cmd)
 	case "disconnect":
 		go func() {
-			_, _ = b.app.DisconnectRemoteClient()
+			_, _ = b.app.disconnectSession(active)
 		}()
 	case "retry_reconnect":
-		b.mu.Lock()
-		active := b.active
-		b.mu.Unlock()
 		if active != nil {
 			active.triggerRetryNow()
 		}
 	case "set_port_forwards":
 		rules := cmd.PortForwards
 		go func() {
-			_ = b.app.applyViewerPortForwards(rules)
+			_ = b.app.applyViewerPortForwardsForSession(active, rules)
 		}()
 	case "open_file_transfer":
-		b.mu.Lock()
-		active := b.active
-		b.mu.Unlock()
 		peerID := ""
 		if active != nil {
 			peerID = "client:" + active.profile.ID
@@ -328,7 +335,7 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 	case "upload_dropped_files":
 		paths := append([]string(nil), cmd.Paths...)
 		go func() {
-			task, err := b.app.UploadDroppedFilesToActiveSession(paths)
+			task, err := b.app.uploadDroppedFilesToSession(active, paths)
 			if err != nil {
 				b.SendFileTransferNotice("上传失败：" + err.Error())
 				return
@@ -547,8 +554,9 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"preferHevc":        profile.PreferHevc,
 		"useVirtualDisplay": profile.UseVirtualDisplay,
 		"privacyScreen":     profile.PrivacyScreen,
-		"redirectAudio":     profile.RedirectAudio,
-		"redirectClipboard": profile.RedirectClipboard,
+		"redirectAudio":         profile.RedirectAudio,
+		"muteWhenUnfocused":     profile.MuteWhenUnfocused,
+		"redirectClipboard":     profile.RedirectClipboard,
 		"lockOnDisconnect":    profile.LockOnDisconnect,
 		"blockHostInput":      profile.BlockHostInput,
 		"androidKeepUnlocked": profile.HostOS == "android" && profile.AndroidKeepUnlocked,
@@ -633,6 +641,7 @@ func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHos
 		ScalePercent:        profile.ScalePercent,
 		Fullscreen:          profile.Fullscreen,
 		RedirectAudio:       profile.RedirectAudio,
+		MuteWhenUnfocused:   profile.MuteWhenUnfocused,
 		RedirectClipboard:   profile.RedirectClipboard,
 		DynamicResolution:   profile.DynamicResolution,
 		InterceptSystemKeys: profile.InterceptSystemKeys,

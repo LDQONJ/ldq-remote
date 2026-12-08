@@ -122,7 +122,8 @@ type App struct {
 
 	clientMu         sync.Mutex
 	relayPoolMu      sync.Mutex
-	activeClient     *activeClientSession
+	activeClients    map[string]*activeClientSession
+	focusedSessionID string
 	standaloneFile   *standaloneFileSession
 	stateDirOverride string
 	clientDialFn     func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
@@ -687,28 +688,17 @@ func (a *App) hasActiveBuiltInViewer() bool {
 		return false
 	}
 	a.clientMu.Lock()
-	active := a.activeClient
-	has := active != nil && !active.closed && active.viewerBridge != nil
-	a.clientMu.Unlock()
-	return has
+	defer a.clientMu.Unlock()
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed && s.viewerBridge != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) FocusActiveRemoteViewer() bool {
-	if a == nil {
-		return false
-	}
-	a.clientMu.Lock()
-	active := a.activeClient
-	var br *viewerSessionBridge
-	if active != nil && !active.closed {
-		br = active.viewerBridge
-	}
-	a.clientMu.Unlock()
-	if br == nil {
-		return false
-	}
-	br.SendFocus()
-	return true
+	return a.FocusRemoteHost("")
 }
 
 func (a *App) syncTraySummary(snap DashboardSnapshot) {

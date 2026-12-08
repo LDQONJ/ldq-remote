@@ -44,17 +44,47 @@ func formatClientFilePeerSummary(peerID string, profile RemoteHostProfile, hub *
 	}
 }
 
+type activeFilePeerEntry struct {
+	hub  *tunnel.FileHub
+	peer tunnel.FilePeerSummary
+}
+
+func (a *App) activeControllingFilePeers() []activeFilePeerEntry {
+	if a == nil {
+		return nil
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	sessions := a.orderedActiveSessionsLocked()
+	var entries []activeFilePeerEntry
+	for _, s := range sessions {
+		if s == nil || s.closed || s.fileHub == nil || s.profile.TransportMode == TransportDirectTCP {
+			continue
+		}
+		entries = append(entries, activeFilePeerEntry{
+			hub:  s.fileHub,
+			peer: formatClientFilePeerSummary("client:"+s.profile.ID, s.profile, s.fileHub),
+		})
+	}
+	return entries
+}
+
 func (a *App) activeControllingFilePeer() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
 	if a == nil {
 		return nil, tunnel.FilePeerSummary{}, false
 	}
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
-	active := a.activeClient
-	if active == nil || active.closed || active.fileHub == nil || active.profile.TransportMode == TransportDirectTCP {
-		return nil, tunnel.FilePeerSummary{}, false
+	active := a.primaryActiveSessionLocked()
+	if active != nil && !active.closed && active.fileHub != nil && active.profile.TransportMode != TransportDirectTCP {
+		return active.fileHub, formatClientFilePeerSummary("client:"+active.profile.ID, active.profile, active.fileHub), true
 	}
-	return active.fileHub, formatClientFilePeerSummary("client:"+active.profile.ID, active.profile, active.fileHub), true
+	for _, s := range a.orderedActiveSessionsLocked() {
+		if s != nil && !s.closed && s.fileHub != nil && s.profile.TransportMode != TransportDirectTCP {
+			return s.fileHub, formatClientFilePeerSummary("client:"+s.profile.ID, s.profile, s.fileHub), true
+		}
+	}
+	return nil, tunnel.FilePeerSummary{}, false
 }
 
 func (a *App) standaloneFilePeerLocked() (*tunnel.FileHub, tunnel.FilePeerSummary, bool) {
@@ -113,8 +143,10 @@ func (a *App) quicConnForFileHub(hub *tunnel.FileHub) *quic.Conn {
 	}
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
-	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.fileHub == hub && a.activeClient.sess != nil {
-		return a.activeClient.sess.QUICConn()
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed && s.fileHub == hub && s.sess != nil {
+			return s.sess.QUICConn()
+		}
 	}
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.fileHub == hub && a.standaloneFile.sess != nil {
 		return a.standaloneFile.sess.QUICConn()
@@ -136,8 +168,8 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
 
 	a.clientMu.Lock()
-	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.profile.ID == id {
-		if a.activeClient.profile.TransportMode == TransportDirectTCP || a.activeClient.fileHub == nil {
+	if cur := a.activeClients[id]; cur != nil && !cur.closed {
+		if cur.profile.TransportMode == TransportDirectTCP || cur.fileHub == nil {
 			a.clientMu.Unlock()
 			return "", errors.New("IP 直连模式不支持文件传输，请改用 P2P/中继隧道模式")
 		}
@@ -223,8 +255,8 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 
 	var replaced *standaloneFileSession
 	a.clientMu.Lock()
-	if a.activeClient != nil && !a.activeClient.closed && a.activeClient.profile.ID == id &&
-		a.activeClient.fileHub != nil && a.activeClient.profile.TransportMode != TransportDirectTCP {
+	if cur := a.activeClients[id]; cur != nil && !cur.closed &&
+		cur.fileHub != nil && cur.profile.TransportMode != TransportDirectTCP {
 		a.clientMu.Unlock()
 		a.teardownStandaloneFileSession(sf)
 		return "client:" + id, nil
@@ -255,8 +287,8 @@ func (a *App) DisconnectRemoteFileTransfer() (RemoteClientSnapshot, error) {
 // GetFileTransferPeers lists all active file-transfer peers (remote desktop, standalone file tunnel, or controlled host peers).
 func (a *App) GetFileTransferPeers() []tunnel.FilePeerSummary {
 	var peers []tunnel.FilePeerSummary
-	if _, ctrlPeer, ok := a.activeControllingFilePeer(); ok {
-		peers = append(peers, ctrlPeer)
+	for _, entry := range a.activeControllingFilePeers() {
+		peers = append(peers, entry.peer)
 	}
 	if _, sfPeer, ok := a.standaloneFilePeer(); ok {
 		peers = append(peers, sfPeer)
@@ -289,7 +321,7 @@ func (a *App) DeleteLocalFiles(paths []string) (int, error) {
 
 func (a *App) resolveRemoteFileRoute(peerID string) (useController bool, hub *tunnel.FileHub, effPeerID string, effPeerName string, err error) {
 	cleanID := strings.TrimSpace(peerID)
-	cHub, cPeer, hasCtrl := a.activeControllingFilePeer()
+	ctrlEntries := a.activeControllingFilePeers()
 	sHub, sPeer, hasStandalone := a.standaloneFilePeer()
 
 	if strings.HasPrefix(cleanID, "file:") {
@@ -297,15 +329,19 @@ func (a *App) resolveRemoteFileRoute(peerID string) (useController bool, hub *tu
 			return true, sHub, sPeer.PeerID, sPeer.Name, nil
 		}
 		targetProfID := strings.TrimPrefix(cleanID, "file:")
-		if hasCtrl && strings.TrimPrefix(cPeer.PeerID, "client:") == targetProfID {
-			return true, cHub, cPeer.PeerID, cPeer.Name, nil
+		for _, entry := range ctrlEntries {
+			if strings.TrimPrefix(entry.peer.PeerID, "client:") == targetProfID {
+				return true, entry.hub, entry.peer.PeerID, entry.peer.Name, nil
+			}
 		}
 		return false, nil, "", "", errors.New("该文件传输连接已断开")
 	}
 
 	if cleanID == "" || strings.HasPrefix(cleanID, "client:") {
-		if hasCtrl && (cleanID == "" || cleanID == cPeer.PeerID) {
-			return true, cHub, cPeer.PeerID, cPeer.Name, nil
+		for _, entry := range ctrlEntries {
+			if cleanID == "" || cleanID == entry.peer.PeerID {
+				return true, entry.hub, entry.peer.PeerID, entry.peer.Name, nil
+			}
 		}
 		if hasStandalone {
 			targetProfID := strings.TrimPrefix(cleanID, "client:")
@@ -526,6 +562,22 @@ func (a *App) StartFileDownload(peerID string, remotePaths []string, localDestDi
 	return *fResp.Task, nil
 }
 
+func (a *App) uploadDroppedFilesToSession(active *activeClientSession, localPaths []string) (tunnel.FileTransferTask, error) {
+	if a == nil || active == nil {
+		return tunnel.FileTransferTask{}, errors.New("当前远控会话不支持拖放上传（或连接已断开）")
+	}
+	a.clientMu.Lock()
+	ok := a.isActiveSessionLocked(active) && active.fileHub != nil && active.profile.TransportMode != TransportDirectTCP
+	hub := active.fileHub
+	prof := active.profile
+	a.clientMu.Unlock()
+	if !ok || hub == nil {
+		return tunnel.FileTransferTask{}, errors.New("当前远控会话不支持拖放上传（或连接已断开）")
+	}
+	peer := formatClientFilePeerSummary("client:"+prof.ID, prof, hub)
+	return hub.StartUpload(peer.PeerID, peer.Name, localPaths, "", tunnel.FileConflictRename)
+}
+
 // UploadDroppedFilesToActiveSession uploads files dropped onto the viewer window to the remote host's default drop dir (Desktop).
 func (a *App) UploadDroppedFilesToActiveSession(localPaths []string) (tunnel.FileTransferTask, error) {
 	hub, peer, ok := a.activeControllingFilePeer()
@@ -537,12 +589,17 @@ func (a *App) UploadDroppedFilesToActiveSession(localPaths []string) (tunnel.Fil
 
 func (a *App) ListFileTransfers() []tunnel.FileTransferTask {
 	var all []tunnel.FileTransferTask
-	cHub, _, hasCtrl := a.activeControllingFilePeer()
-	if hasCtrl && cHub != nil {
-		all = append(all, cHub.ListTransfers()...)
+	seenHubs := make(map[*tunnel.FileHub]struct{})
+	for _, entry := range a.activeControllingFilePeers() {
+		if entry.hub != nil {
+			seenHubs[entry.hub] = struct{}{}
+			all = append(all, entry.hub.ListTransfers()...)
+		}
 	}
-	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil && sHub != cHub {
-		all = append(all, sHub.ListTransfers()...)
+	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil {
+		if _, dup := seenHubs[sHub]; !dup {
+			all = append(all, sHub.ListTransfers()...)
+		}
 	}
 	if resp, err := a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFileTransfers}, 700*time.Millisecond); err == nil && resp.OK && resp.FileResp != nil {
 		all = append(all, resp.FileResp.Tasks...)
@@ -561,9 +618,9 @@ func (a *App) CancelFileTransfer(peerID, taskID string) error {
 	if cleanTask == "" {
 		return errors.New("无效的任务 ID")
 	}
-	if hub, cPeer, ok := a.activeControllingFilePeer(); ok && hub != nil {
-		if peerID == "" || peerID == cPeer.PeerID || strings.HasPrefix(peerID, "client:") {
-			if hub.CancelTransfer(cleanTask) {
+	for _, entry := range a.activeControllingFilePeers() {
+		if entry.hub != nil && (peerID == "" || peerID == "client:" || peerID == entry.peer.PeerID) {
+			if entry.hub.CancelTransfer(cleanTask) {
 				return nil
 			}
 		}
@@ -610,8 +667,10 @@ func (a *App) RetryFileTransfer(peerID, taskID string) (tunnel.FileTransferTask,
 }
 
 func (a *App) ClearFinishedFileTransfers() error {
-	if hub, _, ok := a.activeControllingFilePeer(); ok && hub != nil {
-		hub.ClearFinishedTransfers()
+	for _, entry := range a.activeControllingFilePeers() {
+		if entry.hub != nil {
+			entry.hub.ClearFinishedTransfers()
+		}
 	}
 	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil {
 		sHub.ClearFinishedTransfers()

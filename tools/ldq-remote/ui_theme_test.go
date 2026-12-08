@@ -108,9 +108,7 @@ func TestViewerThemeIPCInitAndLiveBroadcast(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	app.clientMu.Lock()
-	app.activeClient = &activeClientSession{profile: prof, viewerBridge: bridge}
-	app.clientMu.Unlock()
+	app.setActiveSessionForTest(&activeClientSession{profile: prof, viewerBridge: bridge})
 
 	app.SetUITheme("light")
 	reader := bufio.NewReader(conn)

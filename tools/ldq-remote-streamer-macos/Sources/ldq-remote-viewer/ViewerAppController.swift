@@ -186,6 +186,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         handleFocusOrSessionLost()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        _ = notification
+        syncAudioFocusMuteState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        _ = notification
+        syncAudioFocusMuteState()
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
         _ = notification
         isFullscreenMode = true
@@ -839,6 +849,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
                 if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
+                if let muteUnfocused = sc.muteWhenUnfocused {
+                    self.config.muteWhenUnfocused = muteUnfocused
+                }
                 if self.config.isHostAndroid {
                     if let keep = sc.androidKeepUnlocked {
                         let changed = (self.config.androidKeepUnlocked != keep)
@@ -1003,7 +1016,21 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.updateClientViewportSize(width: w, height: h, allowDynamicSync: allowDynamicSync ?? !inPipMode)
     }
 
+    private func computeAudioWindowFocused() -> Bool {
+        guard NSApp.isActive else { return false }
+        if inPipMode {
+            return NSApp.keyWindow != nil
+        }
+        return mainWindow != nil && !mainWindow.isMiniaturized && NSApp.keyWindow != nil
+    }
+
+    private func syncAudioFocusMuteState() {
+        let shouldFocusMute = config.muteWhenUnfocused && !computeAudioWindowFocused()
+        streamClient.setLocalAudioMuted(shouldFocusMute)
+    }
+
     private func syncInterceptorAndWindowSize() {
+        syncAudioFocusMuteState()
         let focused = mainWindow.isKeyWindow && NSApp.isActive && !inPipMode
         shortcutInterceptor.updateState(
             enabled: config.interceptSystemKeys,

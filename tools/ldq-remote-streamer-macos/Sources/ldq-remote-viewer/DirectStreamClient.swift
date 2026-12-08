@@ -29,6 +29,7 @@ final class DirectStreamClient {
     private var stopped: Bool = false
     private var generationHostUpdatingOrEnded: Bool = false
     private var handshakeDeadlineMs: Int64 = 0
+    private var localFocusMuted: Bool = false
 
     // Outbound send queue
     private let sendCond = NSCondition()
@@ -157,7 +158,7 @@ final class DirectStreamClient {
         }
         self.currentStreamW = initDims.width
         self.currentStreamH = initDims.height
-        self.audioPlayer.setEnabled(config.redirectAudio)
+        self.audioPlayer.setEnabled(syncAudioPlaybackEnabledLocked())
 
         decoder.onDecodeFailure = { [weak self] isHevc, _ in
             self?.handleDecodeFailure(isHevc: isHevc)
@@ -407,11 +408,26 @@ final class DirectStreamClient {
             lastDynamicTargetH = effectiveH
         }
         let payload = buildVideoConfigPayloadLocked(width: effectiveW, height: effectiveH)
-        let audioOn = newConfig.redirectAudio
+        let audioOn = syncAudioPlaybackEnabledLocked()
         stateLock.unlock()
 
         audioPlayer.setEnabled(audioOn)
         enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+    }
+
+    func setLocalAudioMuted(_ muted: Bool) {
+        stateLock.lock()
+        let changed = (localFocusMuted != muted)
+        localFocusMuted = muted
+        let audioOn = syncAudioPlaybackEnabledLocked()
+        stateLock.unlock()
+        if changed {
+            audioPlayer.setEnabled(audioOn)
+        }
+    }
+
+    private func syncAudioPlaybackEnabledLocked() -> Bool {
+        config.redirectAudio && !localFocusMuted
     }
 
     func requestIDR() {
@@ -884,7 +900,7 @@ final class DirectStreamClient {
 
         case MsgType.audioFrame.rawValue:
             stateLock.lock()
-            let audioOn = config.redirectAudio
+            let audioOn = syncAudioPlaybackEnabledLocked()
             stateLock.unlock()
             if audioOn, let frame = ViewerWireCodec.parseAudioFrame(body) {
                 audioPlayer.enqueue(frame)

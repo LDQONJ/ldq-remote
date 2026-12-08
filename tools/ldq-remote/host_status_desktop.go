@@ -329,12 +329,12 @@ func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, 
 			}
 			profiles[i] = normalizeRemoteProfile(profiles[i])
 			_ = saveRemoteProfilesAtomic(profilesPath, profiles)
-			if a.activeClient != nil && a.activeClient.profile.ID == profileID {
-				a.activeClient.profile.HostOS = profiles[i].HostOS
-				a.activeClient.profile.HostScreenWidth = profiles[i].HostScreenWidth
-				a.activeClient.profile.HostScreenHeight = profiles[i].HostScreenHeight
-				a.activeClient.profile.Width = profiles[i].Width
-				a.activeClient.profile.Height = profiles[i].Height
+			if s := a.activeClients[profileID]; s != nil && !s.closed {
+				s.profile.HostOS = profiles[i].HostOS
+				s.profile.HostScreenWidth = profiles[i].HostScreenWidth
+				s.profile.HostScreenHeight = profiles[i].HostScreenHeight
+				s.profile.Width = profiles[i].Width
+				s.profile.Height = profiles[i].Height
 			}
 			return
 		}
@@ -359,8 +359,8 @@ func (a *App) updateProfileWallpaperHash(profilesPath, profileID, hash string) {
 			}
 			profiles[i].WallpaperHash = hash
 			_ = saveRemoteProfilesAtomic(profilesPath, profiles)
-			if a.activeClient != nil && a.activeClient.profile.ID == profileID {
-				a.activeClient.profile.WallpaperHash = hash
+			if s := a.activeClients[profileID]; s != nil && !s.closed {
+				s.profile.WallpaperHash = hash
 			}
 			return
 		}
@@ -406,15 +406,21 @@ func (a *App) loadHostWallpapersLocked(stateDir string, profiles []RemoteHostPro
 	return out
 }
 
-func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSession RemoteClientSessionView, localFingerprint string) map[string]RemoteHostLiveStatus {
+func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions []RemoteClientSessionView, localFingerprint string) map[string]RemoteHostLiveStatus {
 	out := make(map[string]RemoteHostLiveStatus, len(profiles))
+	activeByID := make(map[string]RemoteClientSessionView, len(activeSessions))
+	for _, s := range activeSessions {
+		if s.Active && s.ProfileID != "" {
+			activeByID[s.ProfileID] = s
+		}
+	}
 	stateDir := a.resolveClientStateDir()
 	a.hostStateMu.Lock()
 	defer a.hostStateMu.Unlock()
 	a.ensureHostStatusesLoadedLocked(stateDir, localFingerprint)
 	for _, p := range profiles {
 		if st, ok := a.hostStatuses[p.ID]; ok {
-			isActive := activeSession.Active && activeSession.ProfileID == p.ID
+			_, isActive := activeByID[p.ID]
 			if st.Online {
 				st.ActiveControllers = visibleControllersForDesktopHost(st.ActiveControllers, localFingerprint, isActive)
 			} else {
@@ -423,9 +429,9 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSession R
 			out[p.ID] = st
 		}
 	}
-	if activeSession.Active && activeSession.ProfileID != "" {
-		st := out[activeSession.ProfileID]
-		st.ProfileID = activeSession.ProfileID
+	for id, activeSession := range activeByID {
+		st := out[id]
+		st.ProfileID = id
 		st.Online = true
 		st.Probed = true
 		st.Checking = false
@@ -435,7 +441,7 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSession R
 		if st.ProbedAtMs == 0 {
 			st.ProbedAtMs = time.Now().UnixMilli()
 		}
-		out[activeSession.ProfileID] = st
+		out[id] = st
 	}
 	return out
 }

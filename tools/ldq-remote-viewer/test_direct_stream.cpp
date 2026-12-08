@@ -445,18 +445,18 @@ void testViewerJsonAndLoopbackFraming() {
 
   ControlMessage cm{};
   const std::string ctrlJson =
-      R"({"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":false})";
+      R"({"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"muteWhenUnfocused":true,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":false})";
   assert(parseControlMessageJson(ctrlJson, cm));
   assert(cm.cmd == "stream_config" && cm.width == 896 && cm.height == 1920 && cm.scalePercent == 125);
   assert(cm.hostScreenWidth == 1440 && cm.hostScreenHeight == 3088 && cm.androidResolutionMode == "1920");
-  assert(cm.streamFps == 90 && cm.targetBitrateMbps == 15 && cm.preferHevc && !cm.redirectAudio && cm.lockOnDisconnect && cm.blockHostInput);
+  assert(cm.streamFps == 90 && cm.targetBitrateMbps == 15 && cm.preferHevc && !cm.redirectAudio && cm.hasMuteWhenUnfocused && cm.muteWhenUnfocused && cm.lockOnDisconnect && cm.blockHostInput);
   assert(cm.hasAndroidKeepUnlocked && cm.androidKeepUnlocked && cm.hasAndroidDimScreen && !cm.androidDimScreen);
 
   ViewerConfig themeCfg{};
   const std::string initThemeJson =
-      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","host":"127.0.0.1","port":34890,"themeMode":"light","lightTheme":true})";
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","host":"127.0.0.1","port":34890,"muteWhenUnfocused":true,"themeMode":"light","lightTheme":true})";
   assert(parseViewerConfigJson(initThemeJson, themeCfg));
-  assert(themeCfg.themeMode == "light" && themeCfg.lightTheme);
+  assert(themeCfg.muteWhenUnfocused && themeCfg.themeMode == "light" && themeCfg.lightTheme);
   assert(resolveViewerEffectiveLightTheme("light", false, false));
   assert(!resolveViewerEffectiveLightTheme("dark", true, true));
   assert(resolveViewerEffectiveLightTheme("system", false, true));
@@ -1608,6 +1608,8 @@ void testHudControlPanelSubLabels() {
   bool syncedClip = false;
   int appliedBitrate = -1;
   bool lastBlockHostInput = false;
+  bool muteUnfocusedCalled = false;
+  bool lastMuteWhenUnfocused = false;
   bool interceptToggleCalled = false;
   bool lastInterceptEnabled = true;
   bool resumeTempCalled = false;
@@ -1628,6 +1630,10 @@ void testHudControlPanelSubLabels() {
   cb.onApplyStreamSettings = [&](int, int br, bool, bool, bool, bool, bool, bool blockInput) {
     appliedBitrate = br;
     lastBlockHostInput = blockInput;
+  };
+  cb.onToggleMuteWhenUnfocused = [&](bool enabled) {
+    muteUnfocusedCalled = true;
+    lastMuteWhenUnfocused = enabled;
   };
   cb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
     switchedRouteKind = kind;
@@ -1861,7 +1867,12 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelText(L"更多设置"));
   assert(hud.hasPanelHitLabel(L"左上角状态监控"));
   assert(hud.hasPanelHitLabel(L"音频重定向"));
+  assert(hud.hasPanelHitLabel(L"失焦时静音"));
   assert(hud.hasPanelHitLabel(L"阻止被控端输入"));
+  assert(hud.clickPanelItemForTest(L"失焦时静音"));
+  assert(muteUnfocusedCalled && lastMuteWhenUnfocused);
+  assert(hud.clickPanelItemForTest(L"失焦时静音"));
+  assert(!lastMuteWhenUnfocused);
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));
   assert(lastBlockHostInput);
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));

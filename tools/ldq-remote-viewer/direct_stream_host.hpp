@@ -73,6 +73,7 @@ class DirectStreamHost {
       bool lockOnDisconnect,
       bool blockHostInput);
   void applyControlStreamConfig(const ControlMessage& msg);
+  void setLocalAudioMuted(bool muted);
 
   void onWindowResized(int clientW, int clientH, bool syncDynamicNow = false);
   void syncWindowResolutionIfDynamic(bool forceResync = false);
@@ -173,6 +174,9 @@ class DirectStreamHost {
   std::deque<OutboundPacket> sendQueue_;
   stream::MouseMoveCoalesceState moveState_{};
   std::atomic<uint16_t> latestTunnelRttMs_{0};
+  std::atomic<bool> localFocusMuted_{false};
+
+  void syncAudioMuteState();
 
   std::atomic<uint32_t> streamW_{1920};
   std::atomic<uint32_t> streamH_{1080};

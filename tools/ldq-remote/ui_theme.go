@@ -140,12 +140,14 @@ func (a *App) applyNativeWindowTheme(mode string, isLight bool) {
 
 func (a *App) syncActiveViewerTheme(mode string, isLight bool) {
 	a.clientMu.Lock()
-	var br *viewerSessionBridge
-	if a.activeClient != nil && !a.activeClient.closed {
-		br = a.activeClient.viewerBridge
+	bridges := make([]*viewerSessionBridge, 0, len(a.activeClients))
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed && s.viewerBridge != nil {
+			bridges = append(bridges, s.viewerBridge)
+		}
 	}
 	a.clientMu.Unlock()
-	if br != nil {
+	for _, br := range bridges {
 		br.SendTheme(mode, isLight)
 	}
 }
