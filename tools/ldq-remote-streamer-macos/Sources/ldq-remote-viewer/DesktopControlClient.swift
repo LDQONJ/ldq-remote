@@ -69,6 +69,9 @@ final class DesktopControlClient {
             "cmd": "save_display",
             "width": cfg.width,
             "height": cfg.height,
+            "hostScreenWidth": cfg.hostScreenWidth,
+            "hostScreenHeight": cfg.hostScreenHeight,
+            "androidResolutionMode": cfg.isHostAndroid ? normalizeAndroidResolutionMode(cfg.androidResolutionMode) : "",
             "scalePercent": cfg.scalePercent,
             "fullscreen": cfg.fullscreen,
             "interceptSystemKeys": cfg.interceptSystemKeys,
@@ -80,6 +83,8 @@ final class DesktopControlClient {
             "redirectAudio": cfg.redirectAudio,
             "lockOnDisconnect": cfg.lockOnDisconnect,
             "blockHostInput": cfg.blockHostInput,
+            "androidKeepUnlocked": cfg.isHostAndroid && cfg.androidKeepUnlocked,
+            "androidDimScreen": cfg.isHostAndroid && cfg.androidDimScreen,
         ])
     }
 

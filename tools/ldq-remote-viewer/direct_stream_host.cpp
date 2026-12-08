@@ -79,6 +79,18 @@ uint16_t extractScanCode(WPARAM vk, LPARAM lp, bool& outExtended) {
   return sc;
 }
 
+int queryWindowDpiLocal(HWND hwnd) {
+  if (!hwnd) return 96;
+  using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+  static GetDpiForWindowFn fn = reinterpret_cast<GetDpiForWindowFn>(
+      ::GetProcAddress(::GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  if (fn) {
+    UINT d = fn(hwnd);
+    if (d >= 96U) return static_cast<int>(d);
+  }
+  return 96;
+}
+
 }  // namespace
 
 DirectStreamHost::~DirectStreamHost() {
@@ -110,6 +122,26 @@ void DirectStreamHost::computeTargetStreamDimensions(uint32_t& outW, uint32_t& o
       }
     }
   }
+  if (cfg_.isAndroidHost()) {
+    const std::string mode = stream::normalizeAndroidResolutionMode(cfg_.androidResolutionMode);
+    if (mode == "auto") {
+      int vw = cfg_.fullscreen ? monW : clientW;
+      int vh = cfg_.fullscreen ? monH : clientH;
+      if (vw <= 0 || vh <= 0) {
+        vw = monW;
+        vh = monH;
+      }
+      outW = static_cast<uint32_t>(std::clamp(vw & ~1, 256, 3840));
+      outH = static_cast<uint32_t>(std::clamp(vh & ~1, 256, 3840));
+      return;
+    }
+    const int effSW = videoInfoReceived_.load() ? static_cast<int>(captureW_.load()) : cfg_.hostScreenWidth;
+    const int effSH = videoInfoReceived_.load() ? static_cast<int>(captureH_.load()) : cfg_.hostScreenHeight;
+    auto dims = stream::computeAndroidTierDimensions(effSW, effSH, mode);
+    outW = static_cast<uint32_t>(std::clamp(dims.first, 256, 3840));
+    outH = static_cast<uint32_t>(std::clamp(dims.second, 256, 3840));
+    return;
+  }
   int fallbackW = 1920;
   int fallbackH = 1080;
   stream::resolveWindowFallbackDimensions(cfg_.fullscreen, monW, monH, clientW, clientH, fallbackW, fallbackH);
@@ -121,6 +153,9 @@ std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed)
   computeTargetStreamDimensions(tw, th);
   const int effBps = stream::effectiveBitrateMbps(cfg_.targetBitrateMbps);
   const bool wantHevc = hevcAllowed && cfg_.preferHevc && hevcSupported_;
+  const int androidWireMode = cfg_.isAndroidHost()
+      ? stream::wireCodeForAndroidResolutionMode(cfg_.androidResolutionMode)
+      : stream::ANDROID_RES_MODE_NONE;
   return stream::encodeVideoConfig(
       tw,
       th,
@@ -133,7 +168,8 @@ std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed)
       cfg_.redirectAudio,
       cfg_.lockOnDisconnect,
       cfg_.scalePercent,
-      cfg_.blockHostInput);
+      cfg_.blockHostInput,
+      androidWireMode);
 }
 
 bool DirectStreamHost::createAndConnect(
@@ -147,6 +183,20 @@ bool DirectStreamHost::createAndConnect(
   cfg_ = cfg;
   callbacks_ = std::move(callbacks);
   h264FallbackAttempted_ = false;
+  uiTextInputAcc_.reset();
+  uiImeComposing_ = false;
+  uiHasImeAnchor_ = false;
+  uiImeAnchorX_ = 0;
+  uiImeAnchorY_ = 0;
+  uiLastCompText_.clear();
+  uiLastCursorPos_ = 0;
+  {
+    std::lock_guard<std::mutex> lk(caretMu_);
+    remoteCaretValid_ = false;
+    remoteCaretX_ = 0;
+    remoteCaretY_ = 0;
+    remoteCaretH_ = 0;
+  }
 
   if (!wsaStarted_) {
     WSADATA wsa{};
@@ -317,6 +367,7 @@ void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
   std::lock_guard<std::mutex> lk(sendMu_);
   sendQueue_.clear();
   moveState_.reset();
+  androidLeftDragFilter_.reset();
 }
 
 void DirectStreamHost::reconnect(const std::string& host, int port) {
@@ -327,6 +378,13 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
   videoInfoReceived_.store(false);
   lastDynTargetW_ = 0;
   lastDynTargetH_ = 0;
+  {
+    std::lock_guard<std::mutex> lk(caretMu_);
+    remoteCaretValid_ = false;
+    remoteCaretX_ = 0;
+    remoteCaretY_ = 0;
+    remoteCaretH_ = 0;
+  }
   resetRemoteCursorState();
   audioPlayer_.reset();
   decoder_.shutdown();
@@ -342,6 +400,20 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
 
 void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   ++connGeneration_;
+  const bool wasComposing = uiImeComposing_;
+  uiImeComposing_ = false;
+  uiLastCompText_.clear();
+  uiLastCursorPos_ = 0;
+  {
+    std::lock_guard<std::mutex> lk(caretMu_);
+    remoteCaretValid_ = false;
+    remoteCaretX_ = 0;
+    remoteCaretY_ = 0;
+    remoteCaretH_ = 0;
+  }
+  if (wasComposing && callbacks_.onImeCompositionChanged) {
+    callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
+  }
   releaseAllHeldKeys();
   if (mouseCaptured_) {
     ::ReleaseCapture();
@@ -549,7 +621,7 @@ void DirectStreamHost::recvThreadLoop() {
   bool sessionEndedSeen = false;
   int64_t lastPresentMs = 0;
   int skippedPresentStreak = 0;
-  const int64_t handshakeStartMs = steadyMsNow();
+  int64_t handshakeDeadlineMs = steadyMsNow() + 12000;
 
   while (!stopRequested_.load() && !sessionEndedSeen && s != INVALID_SOCKET) {
     fd_set rfds{};
@@ -561,7 +633,7 @@ void DirectStreamHost::recvThreadLoop() {
       break;
     }
     if (sel == 0) {
-      if (!everGotVideoInfo && (steadyMsNow() - handshakeStartMs) >= 12000) {
+      if (!everGotVideoInfo && steadyMsNow() >= handshakeDeadlineMs) {
         logViewer("DirectStreamHost: initial handshake timed out waiting for MSG_VIDEO_INFO");
         break;
       }
@@ -631,6 +703,8 @@ void DirectStreamHost::recvThreadLoop() {
         if (callbacks_.onConnected) {
           callbacks_.onConnected(static_cast<int>(info.streamWidth),
                                  static_cast<int>(info.streamHeight),
+                                 static_cast<int>(info.captureWidth),
+                                 static_cast<int>(info.captureHeight),
                                  info.isHevc ? "HEVC" : "H.264");
         }
         if (firstInfo && cfg_.redirectClipboard) {
@@ -784,6 +858,23 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_CARET_POS: {
+        stream::CaretPosPacket cp{};
+        if (stream::parseCaretPos(body.data(), body.size(), cp)) {
+          {
+            std::lock_guard<std::mutex> lk(caretMu_);
+            remoteCaretValid_ = cp.valid;
+            remoteCaretX_ = cp.x;
+            remoteCaretY_ = cp.y;
+            remoteCaretH_ = cp.height;
+          }
+          if (hwnd_ && cfg_.isAndroidHost()) {
+            ::PostMessageW(hwnd_, kMsgRemoteCaretUpdated, 0, 0);
+          }
+        }
+        break;
+      }
+
       case stream::MSG_TUNNEL_METRICS: {
         stream::TunnelMetrics tm{};
         if (stream::parseTunnelMetrics(body.data(), body.size(), tm)) {
@@ -804,6 +895,21 @@ void DirectStreamHost::recvThreadLoop() {
           if (callbacks_.onHostUpdating) {
             callbacks_.onHostUpdating();
           }
+        }
+        break;
+      }
+
+      case stream::MSG_HOST_AWAITING_CONSENT: {
+        stream::HostAwaitingConsentInfo consentInfo{};
+        stream::parseHostAwaitingConsent(body.data(), body.size(), consentInfo);
+        const int64_t extendUntil = steadyMsNow() + static_cast<int64_t>(consentInfo.timeoutSec) * 1000 + 5000;
+        if (extendUntil > handshakeDeadlineMs) {
+          handshakeDeadlineMs = extendUntil;
+        }
+        logViewer("DirectStreamHost: recv MSG_HOST_AWAITING_CONSENT host=%s timeoutSec=%d",
+                  consentInfo.hostName.c_str(), consentInfo.timeoutSec);
+        if (!everGotVideoInfo && callbacks_.onAwaitingConsent) {
+          callbacks_.onAwaitingConsent(consentInfo.hostName, consentInfo.timeoutSec);
         }
         break;
       }
@@ -1251,6 +1357,36 @@ void DirectStreamHost::updateDisplaySettings(int width, int height, int scalePer
   }
 }
 
+void DirectStreamHost::updateAndroidResolutionMode(const std::string& mode) {
+  cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(mode);
+  if (cfg_.androidResolutionMode == "auto") {
+    cfg_.width = 0;
+    cfg_.height = 0;
+  } else {
+    const int effSW = videoInfoReceived_.load() ? static_cast<int>(captureW_.load()) : cfg_.hostScreenWidth;
+    const int effSH = videoInfoReceived_.load() ? static_cast<int>(captureH_.load()) : cfg_.hostScreenHeight;
+    auto dims = stream::computeAndroidTierDimensions(effSW, effSH, cfg_.androidResolutionMode);
+    cfg_.width = dims.first;
+    cfg_.height = dims.second;
+  }
+  uint32_t tw = 1920, th = 1080;
+  computeTargetStreamDimensions(tw, th);
+  if (cfg_.androidResolutionMode == "auto") {
+    lastDynTargetW_ = tw;
+    lastDynTargetH_ = th;
+  } else {
+    lastDynTargetW_ = 0;
+    lastDynTargetH_ = 0;
+  }
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+  if (videoInfoReceived_.load() && callbacks_.onResolutionChanging) {
+    if (cfg_.androidResolutionMode == "auto" ||
+        tw != streamW_.load() || th != streamH_.load()) {
+      callbacks_.onResolutionChanging(static_cast<int>(tw), static_cast<int>(th));
+    }
+  }
+}
+
 void DirectStreamHost::updateStreamSettings(
     int fps,
     int bitrateMbps,
@@ -1278,6 +1414,13 @@ void DirectStreamHost::updateStreamSettings(
 }
 
 void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
+  if (msg.hostScreenWidth > 0 && msg.hostScreenHeight > 0) {
+    cfg_.hostScreenWidth = msg.hostScreenWidth;
+    cfg_.hostScreenHeight = msg.hostScreenHeight;
+  }
+  if (!msg.androidResolutionMode.empty()) {
+    cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(msg.androidResolutionMode);
+  }
   if (msg.width >= 0 && msg.height >= 0) {
     cfg_.width = msg.width;
     cfg_.height = msg.height;
@@ -1309,8 +1452,27 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
 }
 
 void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
-  if (stopRequested_.load() || cfg_.width != 0 || cfg_.height != 0 ||
-      !cfg_.dynamicResolution || !videoInfoReceived_.load()) {
+  if (stopRequested_.load() || !videoInfoReceived_.load()) {
+    return;
+  }
+  if (cfg_.isAndroidHost()) {
+    if (stream::normalizeAndroidResolutionMode(cfg_.androidResolutionMode) != "auto") {
+      return;
+    }
+    uint32_t wantW = 1920, wantH = 1080;
+    computeTargetStreamDimensions(wantW, wantH);
+    if (wantW == 0 || wantH == 0) return;
+    if (!forceResync &&
+        std::abs(static_cast<int>(wantW) - static_cast<int>(lastDynTargetW_)) < 16 &&
+        std::abs(static_cast<int>(wantH) - static_cast<int>(lastDynTargetH_)) < 16) {
+      return;
+    }
+    lastDynTargetW_ = wantW;
+    lastDynTargetH_ = wantH;
+    enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+    return;
+  }
+  if (cfg_.width != 0 || cfg_.height != 0 || !cfg_.dynamicResolution) {
     return;
   }
   uint32_t wantW = 1920, wantH = 1080;
@@ -1350,15 +1512,116 @@ void DirectStreamHost::onPaint() {
   renderer_.presentCursorOrRepaint();
 }
 
+void DirectStreamHost::releaseMouseCaptureIfNoButtons(WPARAM wp) {
+  if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) == 0 && mouseCaptured_) {
+    if (hwnd_ && ::GetCapture() == hwnd_) {
+      ::ReleaseCapture();
+    }
+    mouseCaptured_ = false;
+  }
+}
+
+void DirectStreamHost::recordLocalCursorTarget(uint16_t sx, uint16_t sy) {
+  std::lock_guard<std::mutex> lk(cursorMu_);
+  const int64_t nowMoveMs = steadyMsNow();
+  hasLocalMove_ = true;
+  awaitingLocalEchoSync_ = true;
+  lastLocalTargetX_ = sx;
+  lastLocalTargetY_ = sy;
+  lastLocalMoveMs_ = nowMoveMs;
+  lastFastPosMs_ = nowMoveMs;
+  cursorX_ = sx;
+  cursorY_ = sy;
+  hasCursorUpdate_ = true;
+}
+
+void DirectStreamHost::releaseAndroidLeftDragIfActive() {
+  if (cfg_.isAndroidHost() && androidLeftDragFilter_.isActive()) {
+    const uint16_t sx = androidLeftDragFilter_.lastStreamX();
+    const uint16_t sy = androidLeftDragFilter_.lastStreamY();
+    androidLeftDragFilter_.reset();
+    enqueuePacket(stream::MSG_MOUSE_BUTTON, stream::encodeMouseButton(1, false, sx, sy));
+  } else {
+    androidLeftDragFilter_.reset();
+  }
+}
+
 void DirectStreamHost::onFocusChanged(bool focused) {
   if (!focused) {
+    releaseAndroidLeftDragIfActive();
     uiTextInputAcc_.reset();
+    const bool wasComposing = uiImeComposing_;
+    uiImeComposing_ = false;
+    uiLastCompText_.clear();
+    uiLastCursorPos_ = 0;
+    if (wasComposing && callbacks_.onImeCompositionChanged) {
+      callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
+    }
     if (hwnd_ && ::GetCapture() == hwnd_) {
       ::ReleaseCapture();
     }
     mouseCaptured_ = false;
     releaseAllHeldKeys();
   }
+}
+
+stream::AndroidImePopupLayout DirectStreamHost::updateImeCandidateWindowPosition(HWND hwnd) {
+  stream::AndroidImePopupLayout layout{};
+  if (!hwnd || !cfg_.isAndroidHost()) return layout;
+  RECT rc{};
+  if (!::GetClientRect(hwnd, &rc)) return layout;
+  const int cw = std::max<int>(1, rc.right - rc.left);
+  const int ch = std::max<int>(1, rc.bottom - rc.top);
+  const int dpi = queryWindowDpiLocal(hwnd);
+  const auto fit = renderer_.currentFitRect();
+
+  bool caretValid = false;
+  uint16_t caretX = 0;
+  uint16_t caretY = 0;
+  uint16_t caretH = 0;
+  {
+    std::lock_guard<std::mutex> lk(caretMu_);
+    caretValid = remoteCaretValid_;
+    caretX = remoteCaretX_;
+    caretY = remoteCaretY_;
+    caretH = remoteCaretH_;
+  }
+
+  int anchorX = 0;
+  int caretTopY = 0;
+  int caretBottomY = 0;
+  bool hasAnchor = false;
+  if (caretValid && videoInfoReceived_.load()) {
+    stream::mapStreamCaretToClient(
+        caretX, caretY, caretH, fit, streamW_.load(), streamH_.load(),
+        anchorX, caretTopY, caretBottomY);
+    hasAnchor = true;
+  } else if (uiHasImeAnchor_) {
+    const int halfLine = (18 * dpi + 48) / 96;
+    anchorX = uiImeAnchorX_;
+    caretTopY = uiImeAnchorY_ - halfLine;
+    caretBottomY = uiImeAnchorY_ + halfLine;
+    hasAnchor = true;
+  }
+
+  layout = stream::computeAndroidImePopupLayout(
+      cw, ch, anchorX, caretTopY, caretBottomY, hasAnchor, fit, dpi);
+
+  HIMC himc = ::ImmGetContext(hwnd);
+  if (!himc) return layout;
+  COMPOSITIONFORM cf{};
+  cf.dwStyle = CFS_POINT;
+  cf.ptCurrentPos = POINT{layout.pillX, layout.pillY};
+  ::ImmSetCompositionWindow(himc, &cf);
+
+  CANDIDATEFORM cand{};
+  cand.dwIndex = 0;
+  cand.dwStyle = CFS_EXCLUDE;
+  cand.ptCurrentPos = POINT{layout.candX, layout.candY};
+  cand.rcArea = RECT{layout.pillX, layout.pillY, layout.pillX + layout.estCandW, layout.candY};
+  ::ImmSetCandidateWindow(himc, &cand);
+  ::ImmReleaseContext(hwnd, himc);
+  return layout;
 }
 
 void DirectStreamHost::onHookScanCode(uint16_t scanCode, bool extended, bool isDown) {
@@ -1370,7 +1633,11 @@ void DirectStreamHost::sendCtrlAltDel() {
 }
 
 void DirectStreamHost::sendWinKeyTap() {
-  enqueuePacket(stream::MSG_SPECIAL_ACTION, {stream::SPECIAL_WIN_TAP});
+  sendSpecialAction(stream::SPECIAL_WIN_TAP);
+}
+
+void DirectStreamHost::sendSpecialAction(uint8_t action) {
+  enqueuePacket(stream::MSG_SPECIAL_ACTION, {action});
 }
 
 void DirectStreamHost::requestIdr() {
@@ -1480,6 +1747,18 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         lres = 0;
         return true;
       }
+      if (cfg_.isAndroidHost()) {
+        const bool ctrlDown = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool altDown = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (!stream::shouldForwardAndroidLocalImeKeyDown(
+                static_cast<uint32_t>(wp & 0xFFFFU), ctrlDown, altDown, uiImeComposing_)) {
+          if (msg == WM_SYSKEYDOWN) {
+            return false;
+          }
+          lres = 0;
+          return true;
+        }
+      }
       bool ext = false;
       uint16_t scan = extractScanCode(wp, lp, ext);
       enqueueKeyEvent(scan, true, ext);
@@ -1502,6 +1781,11 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         releaseHeldKeyIfPresent(scan, ext);
         return false;
       }
+      if (cfg_.isAndroidHost()) {
+        releaseHeldKeyIfPresent(scan, ext);
+        lres = 0;
+        return true;
+      }
       enqueueKeyEvent(scan, false, ext);
       lres = 0;
       return true;
@@ -1510,8 +1794,14 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     case WM_CHAR:
     case WM_IME_CHAR: {
       if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      const uint16_t unit = static_cast<uint16_t>(wp & 0xFFFFU);
+      if (cfg_.isAndroidHost() && (unit < 0x20U || unit == 0x7FU)) {
+        uiTextInputAcc_.reset();
+        lres = 0;
+        return true;
+      }
       std::string utf8;
-      if (uiTextInputAcc_.pushUtf16Unit(static_cast<uint16_t>(wp & 0xFFFFU), utf8)) {
+      if (uiTextInputAcc_.pushUtf16Unit(unit, utf8)) {
         enqueueTextInput(utf8);
       }
       lres = 0;
@@ -1529,6 +1819,11 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         lres = TRUE;
         return true;
       }
+      if (cfg_.isAndroidHost() && !stream::shouldAcceptAndroidLocalImeTextCodePoint(static_cast<uint32_t>(wp))) {
+        uiTextInputAcc_.reset();
+        lres = 0;
+        return true;
+      }
       std::string utf8;
       if (uiTextInputAcc_.pushCodePoint(static_cast<uint32_t>(wp), utf8)) {
         enqueueTextInput(utf8);
@@ -1538,18 +1833,129 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_SYSCHAR:
-    case WM_DEADCHAR:
     case WM_SYSDEADCHAR:
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      lres = 0;
+      return true;
+
+    case WM_DEADCHAR:
+      if (cfg_.isAndroidHost()) return false;
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      lres = 0;
+      return true;
+
     case WM_IME_STARTCOMPOSITION:
+      if (cfg_.isAndroidHost()) {
+        if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+        uiImeComposing_ = true;
+        updateImeCandidateWindowPosition(hwnd);
+        lres = 0;
+        return true;
+      }
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      lres = 0;
+      return true;
+
     case WM_IME_COMPOSITION:
+      if (cfg_.isAndroidHost()) {
+        if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+        if (lp == 0) {
+          uiImeComposing_ = false;
+          uiLastCompText_.clear();
+          uiLastCursorPos_ = 0;
+          if (callbacks_.onImeCompositionChanged) {
+            callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
+          }
+          lres = 0;
+          return true;
+        }
+        const auto layout = updateImeCandidateWindowPosition(hwnd);
+        HIMC himc = ::ImmGetContext(hwnd);
+        if ((lp & GCS_RESULTSTR) != 0 && himc) {
+          LONG bytes = ::ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+          if (bytes > 0) {
+            std::wstring buf(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+            LONG got = ::ImmGetCompositionStringW(himc, GCS_RESULTSTR, buf.data(), bytes);
+            if (got > 0) {
+              std::string utf8 = stream::convertImeResultUtf16ToUtf8(
+                  buf.data(), static_cast<size_t>(got) / sizeof(wchar_t));
+              if (!utf8.empty()) {
+                enqueueTextInput(utf8);
+              }
+            }
+          }
+        }
+        if ((lp & GCS_COMPSTR) != 0 && himc) {
+          LONG bytes = ::ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+          std::wstring compStr;
+          if (bytes > 0) {
+            compStr.resize(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+            LONG got = ::ImmGetCompositionStringW(himc, GCS_COMPSTR, compStr.data(), bytes);
+            if (got > 0) {
+              compStr.resize(static_cast<size_t>(got) / sizeof(wchar_t));
+              while (!compStr.empty() && compStr.back() == L'\0') {
+                compStr.pop_back();
+              }
+            } else {
+              compStr.clear();
+            }
+          }
+          LONG rawCursor = ::ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+          int curPos = (rawCursor >= 0)
+              ? std::clamp<int>(static_cast<int>(rawCursor & 0xFFFF), 0, static_cast<int>(compStr.size()))
+              : static_cast<int>(compStr.size());
+          uiImeComposing_ = !compStr.empty();
+          uiLastCompText_ = compStr;
+          uiLastCursorPos_ = curPos;
+          if (callbacks_.onImeCompositionChanged) {
+            callbacks_.onImeCompositionChanged(compStr, curPos, layout.pillX, layout.pillY);
+          }
+        } else if ((lp & GCS_RESULTSTR) != 0) {
+          uiImeComposing_ = false;
+          uiLastCompText_.clear();
+          uiLastCursorPos_ = 0;
+          if (callbacks_.onImeCompositionChanged) {
+            callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
+          }
+        }
+        if (himc) {
+          ::ImmReleaseContext(hwnd, himc);
+        }
+        lres = 0;
+        return true;
+      }
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      lres = 0;
+      return true;
+
     case WM_IME_ENDCOMPOSITION:
+      if (cfg_.isAndroidHost()) {
+        uiImeComposing_ = false;
+        uiLastCompText_.clear();
+        uiLastCursorPos_ = 0;
+        if (callbacks_.onImeCompositionChanged) {
+          callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
+        }
+        lres = 0;
+        return true;
+      }
+      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      lres = 0;
+      return true;
+
     case WM_IME_NOTIFY:
     case WM_IME_REQUEST:
+      if (cfg_.isAndroidHost()) return false;
       if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
       lres = 0;
       return true;
 
     case WM_IME_SETCONTEXT:
+      if (cfg_.isAndroidHost()) {
+        lres = ::DefWindowProcW(
+            hwnd, msg, wp, lp & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
+        return true;
+      }
       lres = ::DefWindowProcW(
           hwnd, msg, wp, lp & ~static_cast<LPARAM>(ISC_SHOWUIALL));
       return true;
@@ -1561,6 +1967,17 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         uiSyncedCursorVersion_ = 0;
       }
       applyCursorIfInsideClient(panelOpen);
+      lres = 0;
+      return true;
+
+    case kMsgRemoteCaretUpdated:
+      if (cfg_.isAndroidHost() && uiImeComposing_ && !uiLastCompText_.empty() &&
+          canForwardWindowKeyboard(hwnd, panelOpen)) {
+        const auto layout = updateImeCandidateWindowPosition(hwnd);
+        if (callbacks_.onImeCompositionChanged) {
+          callbacks_.onImeCompositionChanged(uiLastCompText_, uiLastCursorPos_, layout.pillX, layout.pillY);
+        }
+      }
       lres = 0;
       return true;
 
@@ -1590,13 +2007,33 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_MOUSEMOVE: {
-      if (panelOpen) return false;
+      if (panelOpen) {
+        releaseAndroidLeftDragIfActive();
+        return false;
+      }
       int cx = static_cast<short>(LOWORD(lp));
       int cy = static_cast<short>(HIWORD(lp));
       uint16_t sx = 0, sy = 0;
       uint32_t sw = streamW_.load();
       uint32_t sh = streamH_.load();
       auto fit = renderer_.currentFitRect();
+      if (cfg_.isAndroidHost()) {
+        const auto dragRes = androidLeftDragFilter_.onMouseMove(
+            (wp & MK_LBUTTON) != 0, cx, cy, fit, sw, sh);
+        if (dragRes.action == stream::AndroidLeftDragResult::Action::EmitBoundaryUp) {
+          releaseMouseCaptureIfNoButtons(wp & ~static_cast<WPARAM>(MK_LBUTTON));
+          recordLocalCursorTarget(dragRes.streamX, dragRes.streamY);
+          enqueuePacket(
+              stream::MSG_MOUSE_BUTTON,
+              stream::encodeMouseButton(1, false, dragRes.streamX, dragRes.streamY));
+          lres = 0;
+          return true;
+        }
+        if (dragRes.action == stream::AndroidLeftDragResult::Action::DropAfterExit) {
+          lres = 0;
+          return true;
+        }
+      }
       stream::mapClientToStreamCoords(cx, cy, fit, sw, sh, sx, sy);
 
       bool shouldRenderLocalCursor = false;
@@ -1648,7 +2085,10 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     case WM_MBUTTONUP:
     case WM_XBUTTONDOWN:
     case WM_XBUTTONUP: {
-      if (panelOpen) return false;
+      if (panelOpen) {
+        releaseAndroidLeftDragIfActive();
+        return false;
+      }
       bool isDown = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
                      msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK ||
                      msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK ||
@@ -1658,34 +2098,43 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK || msg == WM_MBUTTONUP) btn = 3;
       else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON2) ? 5 : 4;
 
+      int cx = static_cast<short>(LOWORD(lp));
+      int cy = static_cast<short>(HIWORD(lp));
+      const auto fit = renderer_.currentFitRect();
+      const uint32_t sw = streamW_.load();
+      const uint32_t sh = streamH_.load();
+      uint16_t sx = 0, sy = 0;
+      stream::mapClientToStreamCoords(cx, cy, fit, sw, sh, sx, sy);
+
+      if (cfg_.isAndroidHost() && btn == 1) {
+        if (isDown) {
+          androidLeftDragFilter_.onLeftButtonDown(cx, cy, fit, sx, sy);
+        } else {
+          const auto upRes = androidLeftDragFilter_.onLeftButtonUp();
+          if (upRes.action == stream::AndroidLeftDragResult::Action::DropAfterExit) {
+            releaseMouseCaptureIfNoButtons(wp);
+            lres = 0;
+            return true;
+          }
+        }
+      }
+
       if (isDown) {
         ::SetFocus(hwnd);
         if (!mouseCaptured_) {
           ::SetCapture(hwnd);
           mouseCaptured_ = true;
         }
-      } else if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) == 0 && mouseCaptured_) {
-        ::ReleaseCapture();
-        mouseCaptured_ = false;
+      } else {
+        releaseMouseCaptureIfNoButtons(wp);
       }
 
-      int cx = static_cast<short>(LOWORD(lp));
-      int cy = static_cast<short>(HIWORD(lp));
-      uint16_t sx = 0, sy = 0;
-      stream::mapClientToStreamCoords(cx, cy, renderer_.currentFitRect(), streamW_.load(), streamH_.load(), sx, sy);
-      {
-        std::lock_guard<std::mutex> lk(cursorMu_);
-        const int64_t nowBtnMs = steadyMsNow();
-        hasLocalMove_ = true;
-        awaitingLocalEchoSync_ = true;
-        lastLocalTargetX_ = sx;
-        lastLocalTargetY_ = sy;
-        lastLocalMoveMs_ = nowBtnMs;
-        lastFastPosMs_ = nowBtnMs;
-        cursorX_ = sx;
-        cursorY_ = sy;
-        hasCursorUpdate_ = true;
+      if (isDown && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)) {
+        uiHasImeAnchor_ = true;
+        uiImeAnchorX_ = cx;
+        uiImeAnchorY_ = cy;
       }
+      recordLocalCursorTarget(sx, sy);
       enqueuePacket(stream::MSG_MOUSE_BUTTON, stream::encodeMouseButton(btn, isDown, sx, sy));
       if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) {
         lres = TRUE;
@@ -1700,6 +2149,9 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return false;
 
     case WM_CAPTURECHANGED:
+      if (cfg_.isAndroidHost() && androidLeftDragFilter_.isActive()) {
+        releaseAndroidLeftDragIfActive();
+      }
       mouseCaptured_ = false;
       return false;
 

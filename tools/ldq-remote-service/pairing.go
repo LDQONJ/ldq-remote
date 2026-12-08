@@ -39,25 +39,110 @@ const (
 	pairProtocolSPAKE2        = "spake2-v1"
 )
 
+const maxPairDescriptorWallpaperBytes = 180 * 1024
+
+// PeerHostDescriptor describes a paired peer's own HostService so the partner can add it
+// back for bidirectional control without a second QR/PIN exchange.
+type PeerHostDescriptor struct {
+	HostName        string             `json:"hostName,omitempty"`
+	HostFingerprint string             `json:"hostFingerprint,omitempty"`
+	HostOS          string             `json:"hostOs,omitempty"`
+	DeviceType      string             `json:"deviceType,omitempty"`
+	ServerAddr      string             `json:"serverAddr,omitempty"`
+	ServerAddrs     []string           `json:"serverAddrs,omitempty"`
+	RelayServers    []RelayServerEntry `json:"relayServers,omitempty"`
+	Room            string             `json:"room,omitempty"`
+	Token           string             `json:"token,omitempty"`
+	ServerToken     string             `json:"serverToken,omitempty"`
+	TargetPort      int                `json:"targetPort,omitempty"`
+	StreamPort      int                `json:"streamPort,omitempty"`
+	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
+	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
+	ScreenWidth     int                `json:"screenWidth,omitempty"`
+	ScreenHeight    int                `json:"screenHeight,omitempty"`
+}
+
+// NormalizePeerHostDescriptor validates and normalizes a bidirectional host descriptor,
+// returning nil when required host identity/room/token fields are absent.
+func NormalizePeerHostDescriptor(d *PeerHostDescriptor) *PeerHostDescriptor {
+	if d == nil {
+		return nil
+	}
+	hostFP := NormalizeFingerprint(d.HostFingerprint)
+	room := sanitizePersistedRoom(d.Room)
+	tok := strings.TrimSpace(d.Token)
+	if len(hostFP) != 64 || room == "" || tok == "" {
+		return nil
+	}
+	mergedRelays := NormalizeRelayServerEntries(d.RelayServers, 34880)
+	var allSpecs []string
+	if len(mergedRelays) > 0 {
+		allSpecs = splitServerSpecs(RelayServerAddrsString(mergedRelays, 34880))
+	} else {
+		mergedServer := mergeServerAddrStrings(d.ServerAddr, d.ServerAddrs, 34880)
+		if mergedServer != "" {
+			allSpecs = splitServerSpecs(mergedServer)
+			mergedRelays = ResolveEffectiveRelayEntries(nil, mergedServer, d.ServerToken, tok, 34880)
+		}
+	}
+	serverAddr := RelayServerAddrsString(mergedRelays, 34880)
+	if serverAddr == "" && len(allSpecs) > 0 {
+		serverAddr = strings.Join(allSpecs, ",")
+	}
+	legacySrvTok := strings.TrimSpace(d.ServerToken)
+	if common, ok := uniformRelayServerToken(mergedRelays); ok {
+		legacySrvTok = common
+	}
+	wpB64 := strings.TrimSpace(d.WallpaperBase64)
+	if len(wpB64) > maxPairDescriptorWallpaperBytes {
+		wpB64 = ""
+	}
+	sw, sh := d.ScreenWidth, d.ScreenHeight
+	if sw <= 0 || sh <= 0 {
+		sw, sh = 0, 0
+	}
+	return &PeerHostDescriptor{
+		HostName:        SanitizeDeviceName(d.HostName),
+		HostFingerprint: hostFP,
+		HostOS:          NormalizeHostOS(d.HostOS),
+		DeviceType:      NormalizeDeviceType(d.DeviceType),
+		ServerAddr:      serverAddr,
+		ServerAddrs:     allSpecs,
+		RelayServers:    mergedRelays,
+		Room:            room,
+		Token:           tok,
+		ServerToken:     legacySrvTok,
+		TargetPort:      d.TargetPort,
+		StreamPort:      d.StreamPort,
+		WallpaperBase64: wpB64,
+		WallpaperHash:   strings.TrimSpace(d.WallpaperHash),
+		ScreenWidth:     sw,
+		ScreenHeight:    sh,
+	}
+}
+
 // PairingStatusReply describes the live pairing window exposed to Desktop UI and tests.
 type PairingStatusReply struct {
-	Active            bool   `json:"active"`
-	Consumed          bool   `json:"consumed"`
-	Expired           bool   `json:"expired"`
-	InvalidReason     string `json:"invalidReason,omitempty"`
-	PinCode           string `json:"pinCode,omitempty"`
-	FormattedPinCode  string `json:"formattedPinCode,omitempty"`
-	URI               string `json:"uri,omitempty"`
-	HostName          string `json:"hostName,omitempty"`
-	ServerAddr        string `json:"serverAddr,omitempty"`
-	HostFingerprint   string `json:"hostFingerprint,omitempty"`
-	ExpiresAtUnixMs   int64  `json:"expiresAtUnixMs,omitempty"`
-	RemainingSec      int    `json:"remainingSec,omitempty"`
-	FailedAttempts    int    `json:"failedAttempts"`
-	MaxAttempts       int    `json:"maxAttempts"`
-	PairedDeviceName  string `json:"pairedDeviceName,omitempty"`
-	PairedDeviceType  string `json:"pairedDeviceType,omitempty"`
-	PairedFingerprint string `json:"pairedFingerprint,omitempty"`
+	Active                 bool                `json:"active"`
+	Consumed               bool                `json:"consumed"`
+	Expired                bool                `json:"expired"`
+	InvalidReason          string              `json:"invalidReason,omitempty"`
+	PinCode                string              `json:"pinCode,omitempty"`
+	FormattedPinCode       string              `json:"formattedPinCode,omitempty"`
+	URI                    string              `json:"uri,omitempty"`
+	HostName               string              `json:"hostName,omitempty"`
+	ServerAddr             string              `json:"serverAddr,omitempty"`
+	HostFingerprint        string              `json:"hostFingerprint,omitempty"`
+	ExpiresAtUnixMs        int64               `json:"expiresAtUnixMs,omitempty"`
+	RemainingSec           int                 `json:"remainingSec,omitempty"`
+	FailedAttempts         int                 `json:"failedAttempts"`
+	MaxAttempts            int                 `json:"maxAttempts"`
+	PairedDeviceName       string              `json:"pairedDeviceName,omitempty"`
+	PairedDeviceType       string              `json:"pairedDeviceType,omitempty"`
+	PairedFingerprint      string              `json:"pairedFingerprint,omitempty"`
+	PairedPeerHost         *PeerHostDescriptor `json:"pairedPeerHost,omitempty"`
+	PairedPeerAllowControl bool                `json:"pairedPeerAllowControl,omitempty"`
+	PairedPeerClientFP     string              `json:"pairedPeerClientFingerprint,omitempty"`
 }
 
 // PairingStartOptions supplies host connection parameters embedded in a pairing window.
@@ -75,14 +160,16 @@ type PairingStartOptions struct {
 
 // PairEnrollRequest is sent by a pairing client over streamTypePairEnroll.
 type PairEnrollRequest struct {
-	AuthKind    string `json:"authKind"` // "qr" | "pin"
-	Protocol    string `json:"protocol,omitempty"`
-	DeviceName  string `json:"deviceName"`
-	DeviceType  string `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
-	ClientFP    string `json:"clientFingerprint"`
-	ClientNonce string `json:"clientNonce"`
-	ProofHex    string `json:"proofHex,omitempty"`
-	PakeMsgAHex string `json:"pakeMsgAHex,omitempty"`
+	AuthKind         string              `json:"authKind"` // "qr" | "pin"
+	Protocol         string              `json:"protocol,omitempty"`
+	DeviceName       string              `json:"deviceName"`
+	DeviceType       string              `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
+	ClientFP         string              `json:"clientFingerprint"`
+	ClientNonce      string              `json:"clientNonce"`
+	ProofHex         string              `json:"proofHex,omitempty"`
+	PakeMsgAHex      string              `json:"pakeMsgAHex,omitempty"`
+	InitiatorHost    *PeerHostDescriptor `json:"initiatorHost,omitempty"`
+	AllowPeerControl bool                `json:"allowPeerControl,omitempty"`
 }
 
 // PairEnrollChallenge is returned by the host during 2-RTT SPAKE2 PIN pairing.
@@ -115,7 +202,10 @@ type PairEnrollResponse struct {
 	StreamPort      int                `json:"streamPort,omitempty"`
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
-	HostOS          string             `json:"hostOs,omitempty"`
+	HostOS                string `json:"hostOs,omitempty"`
+	ScreenWidth           int    `json:"screenWidth,omitempty"`
+	ScreenHeight          int    `json:"screenHeight,omitempty"`
+	HostClientFingerprint string `json:"hostClientFingerprint,omitempty"`
 }
 
 // ParsedPairURI holds fields extracted from an ldq://pair?... QR payload.
@@ -544,7 +634,7 @@ func ParsePairURI(raw string) (ParsedPairURI, error) {
 		hfp = NormalizeFingerprint(q.Get("hfp"))
 	}
 	if len(hfp) != 64 {
-		return ParsedPairURI{}, errors.New("二维码缺少有效的电脑端证书指纹")
+		return ParsedPairURI{}, errors.New("二维码缺少有效的设备证书指纹")
 	}
 
 	ps := ""
@@ -654,9 +744,12 @@ type pairingSession struct {
 	expiresAt         time.Time
 	failedAttempts    int
 	maxAttempts       int
-	pairedDeviceName  string
-	pairedDeviceType  string
-	pairedFingerprint string
+	pairedDeviceName       string
+	pairedDeviceType       string
+	pairedFingerprint      string
+	pairedPeerHost         *PeerHostDescriptor
+	pairedPeerAllowControl bool
+	pairedPeerClientFP     string
 }
 
 // PairingManager coordinates temporary QR and 6-digit PIN pairing sessions safely across concurrent probes.
@@ -730,6 +823,26 @@ func (m *PairingManager) Status() PairingStatusReply {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.snapshotLocked(time.Now())
+}
+
+// SetConsumedPeerHost attaches the initiator's reverse host descriptor to the consumed pairing session
+// so the host UI can immediately mirror the initiator in its unified device list.
+func (m *PairingManager) SetConsumedPeerHost(clientFP string, peerHost *PeerHostDescriptor, peerAllowControl bool) {
+	normFP := NormalizeFingerprint(clientFP)
+	normHost := NormalizePeerHostDescriptor(peerHost)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur == nil || !m.cur.consumed {
+		return
+	}
+	if normFP != "" && m.cur.pairedFingerprint != "" && m.cur.pairedFingerprint != normFP {
+		return
+	}
+	m.cur.pairedPeerHost = normHost
+	m.cur.pairedPeerAllowControl = peerAllowControl
+	if normFP != "" {
+		m.cur.pairedPeerClientFP = normFP
+	}
 }
 
 func (m *PairingManager) HasActiveSession() bool {
@@ -808,15 +921,15 @@ func (m *PairingManager) RecordFailedAttempt(reason string) bool {
 
 func (m *PairingManager) sessionUnavailableErrorLocked() error {
 	if m.cur == nil {
-		return errors.New("电脑尚未开启配对，请在电脑端点击「配对新设备」")
+		return errors.New("被控设备尚未开启配对，请在被控端点击「添加配对设备」")
 	}
 	if m.cur.consumed {
-		return errors.New("配对码或二维码已被使用，请在电脑端重新生成")
+		return errors.New("配对码或二维码已被使用，请在被控端重新生成")
 	}
 	if m.cur.invalidReason != "" {
 		return errors.New(m.cur.invalidReason)
 	}
-	return errors.New("配对会话已过期，请在电脑端重新生成")
+	return errors.New("配对会话已过期，请在被控端重新生成")
 }
 
 // BeginPinSPAKE2 executes Round 1 of channel-bound P-256 SPAKE2 outside the session mutex.
@@ -1005,9 +1118,12 @@ func (m *PairingManager) snapshotLocked(now time.Time) PairingStatusReply {
 		RemainingSec:      remSec,
 		FailedAttempts:    m.cur.failedAttempts,
 		MaxAttempts:       m.cur.maxAttempts,
-		PairedDeviceName:  m.cur.pairedDeviceName,
-		PairedDeviceType:  m.cur.pairedDeviceType,
-		PairedFingerprint: m.cur.pairedFingerprint,
+		PairedDeviceName:       m.cur.pairedDeviceName,
+		PairedDeviceType:       m.cur.pairedDeviceType,
+		PairedFingerprint:      m.cur.pairedFingerprint,
+		PairedPeerHost:         m.cur.pairedPeerHost,
+		PairedPeerAllowControl: m.cur.pairedPeerAllowControl,
+		PairedPeerClientFP:     m.cur.pairedPeerClientFP,
 	}
 }
 

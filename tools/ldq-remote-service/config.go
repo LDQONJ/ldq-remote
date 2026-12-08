@@ -40,9 +40,10 @@ type ServiceConfig struct {
 	AutoPinClients       bool               `json:"autoPinClients"`
 	DelayedAutoStart     bool               `json:"delayedAutoStart"`
 	DisableBootAutostart bool               `json:"disableBootAutostart,omitempty"`
-	DefaultLoginUser     string             `json:"defaultLoginUser,omitempty"`
-	DarwinAppExeDir      string             `json:"darwinAppExeDir,omitempty"`
-	UserAgentOnly        bool               `json:"userAgentOnly,omitempty"`
+	DefaultLoginUser       string `json:"defaultLoginUser,omitempty"`
+	DarwinAppExeDir        string `json:"darwinAppExeDir,omitempty"`
+	UserAgentOnly          bool   `json:"userAgentOnly,omitempty"`
+	LocalClientFingerprint string `json:"localClientFingerprint,omitempty"`
 }
 
 func ServiceConfigPath(stateDir string) string {
@@ -352,6 +353,11 @@ func applyServiceConfigDefaults(cfg ServiceConfig) ServiceConfig {
 	cfg.DefaultLoginUser = strings.TrimSpace(cfg.DefaultLoginUser)
 	cfg.DarwinAppExeDir = strings.TrimSpace(cfg.DarwinAppExeDir)
 	cfg.AllowClients = normalizeFingerprintList(cfg.AllowClients)
+	if normFP := NormalizeFingerprint(cfg.LocalClientFingerprint); len(normFP) == 64 {
+		cfg.LocalClientFingerprint = normFP
+	} else {
+		cfg.LocalClientFingerprint = ""
+	}
 	return cfg
 }
 
@@ -369,6 +375,9 @@ func PreserveRedactedConfigSecrets(
 	}
 	if preserveTok && strings.TrimSpace(incoming.Token) == "" {
 		incoming.Token = existing.Token
+	}
+	if strings.TrimSpace(incoming.LocalClientFingerprint) == "" && strings.TrimSpace(existing.LocalClientFingerprint) != "" {
+		incoming.LocalClientFingerprint = existing.LocalClientFingerprint
 	}
 	if preserveSrvTok && strings.TrimSpace(incoming.ServerToken) == "" {
 		incoming.ServerToken = existing.ServerToken

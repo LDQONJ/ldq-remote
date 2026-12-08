@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,10 +57,14 @@ type RemoteHostProfile struct {
 	TunnelPort          int                       `json:"tunnelPort"`
 	TunnelRoom          string `json:"tunnelRoom"`
 	TunnelToken         string `json:"tunnelToken"`
-	TunnelServerToken   string `json:"tunnelServerToken"`
-	PeerCertFingerprint string `json:"peerCertFingerprint"`
-	WallpaperHash       string `json:"wallpaperHash,omitempty"`
-	Fullscreen          bool   `json:"fullscreen"`
+	TunnelServerToken     string `json:"tunnelServerToken"`
+	PeerCertFingerprint   string `json:"peerCertFingerprint"`
+	PeerClientFingerprint string `json:"peerClientFingerprint,omitempty"`
+	WallpaperHash         string `json:"wallpaperHash,omitempty"`
+	HostScreenWidth       int    `json:"hostScreenWidth,omitempty"`
+	HostScreenHeight      int    `json:"hostScreenHeight,omitempty"`
+	AndroidResolutionMode string `json:"androidResolutionMode,omitempty"`
+	Fullscreen            bool   `json:"fullscreen"`
 	Width               int    `json:"width"`        // 0 = native/auto
 	Height              int    `json:"height"`       // 0 = native/auto
 	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
@@ -74,6 +80,8 @@ type RemoteHostProfile struct {
 	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
+	AndroidKeepUnlocked bool                     `json:"androidKeepUnlocked,omitempty"`
+	AndroidDimScreen    bool                     `json:"androidDimScreen,omitempty"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 	UpdatedAtMs         int64                    `json:"updatedAtMs"`
 }
@@ -133,13 +141,14 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 
 // PairRemoteHostRequest represents parameters from the Windows UI pairing dialog.
 type PairRemoteHostRequest struct {
-	DeviceName   string   `json:"deviceName"`
-	PinCode      string   `json:"pinCode,omitempty"`
-	QRURI        string   `json:"qrUri,omitempty"`
-	ServerAddr   string   `json:"serverAddr,omitempty"`
-	ServerPort   int      `json:"serverPort,omitempty"`
-	RelayPoolIDs []string `json:"relayPoolIds,omitempty"`
-	TimeoutMs    int      `json:"timeoutMs,omitempty"`
+	DeviceName         string   `json:"deviceName"`
+	PinCode            string   `json:"pinCode,omitempty"`
+	QRURI              string   `json:"qrUri,omitempty"`
+	ServerAddr         string   `json:"serverAddr,omitempty"`
+	ServerPort         int      `json:"serverPort,omitempty"`
+	RelayPoolIDs       []string `json:"relayPoolIds,omitempty"`
+	AllowPeerControlMe bool     `json:"allowPeerControlMe,omitempty"`
+	TimeoutMs          int      `json:"timeoutMs,omitempty"`
 }
 
 // PairRemoteHostResponse returns the updated client snapshot and newly paired profile.
@@ -235,6 +244,7 @@ type activeClientSession struct {
 	startedAtMs     int64
 	lastSwitchAt    time.Time
 	lastNotice         string
+	lastNoticeUntil    time.Time
 	lastError          string
 	hostUpdating            bool
 	hostUpdatingConfirmed   bool
@@ -407,7 +417,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.ID = newRandomProfileID()
 	}
 	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
-	if p.HostOS == "darwin" {
+	if p.HostOS == "darwin" || p.HostOS == "android" {
 		p.SessionProtocol = SessionProtocolDirectStream
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
@@ -484,11 +494,45 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.TunnelRoom = "win-pc"
 	}
 	p.PeerCertFingerprint = tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
-	if p.Width <= 0 || p.Height <= 0 {
-		p.Width = 0
-		p.Height = 0
+	if cliFP := tunnel.NormalizeFingerprint(p.PeerClientFingerprint); len(cliFP) == 64 {
+		p.PeerClientFingerprint = cliFP
 	} else {
-		p.Width, p.Height = normalizeClientStreamDimensions(p.Width, p.Height)
+		p.PeerClientFingerprint = ""
+	}
+	if p.HostOS == "android" {
+		p.AndroidResolutionMode = NormalizeAndroidResolutionMode(p.AndroidResolutionMode)
+		p.UseVirtualDisplay = false
+		p.PrivacyScreen = false
+		p.AutoUnlockWindows = false
+		p.DynamicResolution = false
+		switch p.AndroidResolutionMode {
+		case AndroidResModeAuto:
+			p.Width = 0
+			p.Height = 0
+		case AndroidResModeNative:
+			if p.HostScreenWidth > 0 && p.HostScreenHeight > 0 {
+				p.Width, p.Height = ComputeAndroidTierDimensions(p.HostScreenWidth, p.HostScreenHeight, p.AndroidResolutionMode)
+			} else {
+				p.Width = 0
+				p.Height = 0
+			}
+		default:
+			if p.HostScreenWidth > 0 && p.HostScreenHeight > 0 {
+				p.Width, p.Height = ComputeAndroidTierDimensions(p.HostScreenWidth, p.HostScreenHeight, p.AndroidResolutionMode)
+			} else {
+				w, h := ComputeAndroidTierDimensions(0, 0, p.AndroidResolutionMode)
+				p.Width, p.Height = w, h
+			}
+		}
+	} else {
+		p.AndroidKeepUnlocked = false
+		p.AndroidDimScreen = false
+		if p.Width <= 0 || p.Height <= 0 {
+			p.Width = 0
+			p.Height = 0
+		} else {
+			p.Width, p.Height = normalizeClientStreamDimensions(p.Width, p.Height)
+		}
 	}
 	if p.ScalePercent <= 0 {
 		p.ScalePercent = 0
@@ -510,6 +554,8 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 			p.Name = p.TunnelRoom
 		case p.HostOS == "darwin":
 			p.Name = "Mac 主机"
+		case p.HostOS == "android":
+			p.Name = "Android 设备"
 		default:
 			p.Name = "Windows 主机"
 		}
@@ -548,6 +594,100 @@ func clampEvenDimension(v, minV, maxV int) int {
 		return minV
 	}
 	return v
+}
+
+const (
+	AndroidResModeAuto   = "auto"
+	AndroidResMode1280   = "1280"
+	AndroidResMode1920   = "1920"
+	AndroidResMode2560   = "2560"
+	AndroidResModeNative = "native"
+)
+
+func NormalizeAndroidResolutionMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AndroidResMode1280, "720", "720p":
+		return AndroidResMode1280
+	case AndroidResMode1920, "1080", "1080p":
+		return AndroidResMode1920
+	case AndroidResMode2560, "2k", "1440p":
+		return AndroidResMode2560
+	case AndroidResModeNative:
+		return AndroidResModeNative
+	default:
+		return AndroidResModeAuto
+	}
+}
+
+func align16Dimension(v int) int {
+	if v < 240 {
+		v = 240
+	}
+	r := ((v + 8) / 16) * 16
+	if r < 256 {
+		return 256
+	}
+	return r
+}
+
+func alignEvenDimension(v int) int {
+	if v < 256 {
+		v = 256
+	}
+	v &^= 1
+	if v < 256 {
+		return 256
+	}
+	return v
+}
+
+func ComputeAndroidTierDimensions(screenW, screenH int, mode string) (int, int) {
+	norm := NormalizeAndroidResolutionMode(mode)
+	if norm == AndroidResModeAuto {
+		return 0, 0
+	}
+	if screenW <= 0 || screenH <= 0 {
+		switch norm {
+		case AndroidResMode1280:
+			return 1280, 720
+		case AndroidResMode1920:
+			return 1920, 1080
+		case AndroidResMode2560:
+			return 2560, 1440
+		case AndroidResModeNative:
+			return 3840, 2160
+		default:
+			return 0, 0
+		}
+	}
+	rawW := max(240, screenW)
+	rawH := max(240, screenH)
+	if norm == AndroidResModeNative {
+		return alignEvenDimension(rawW), alignEvenDimension(rawH)
+	}
+	portrait := rawH >= rawW
+	physShort := min(rawW, rawH)
+	physLong := max(rawW, rawH)
+	tierLong := 1920
+	switch norm {
+	case AndroidResMode1280:
+		tierLong = 1280
+	case AndroidResMode2560:
+		tierLong = 2560
+	}
+	effLong := min(physLong, tierLong)
+	if minBound := min(480, physLong); effLong < minBound {
+		effLong = minBound
+	}
+	if effLong >= physLong {
+		return alignEvenDimension(rawW), alignEvenDimension(rawH)
+	}
+	scaledLong := max(256, int(math.Round(float64(effLong)/2.0))*2)
+	scaledShort := max(256, int(math.Round((float64(physShort)*float64(scaledLong)/float64(physLong))/2.0))*2)
+	if portrait {
+		return scaledShort, scaledLong
+	}
+	return scaledLong, scaledShort
 }
 
 func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairHostResult) ([]RemoteHostProfile, RemoteHostProfile) {
@@ -598,15 +738,27 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 
 	nowMs := time.Now().UnixMilli()
 	pairedOS := tunnel.NormalizeHostOS(paired.HostOS)
+	peerCliFP := tunnel.NormalizeFingerprint(paired.HostClientFingerprint)
+	if len(peerCliFP) != 64 {
+		peerCliFP = ""
+	}
 	if matchIdx >= 0 {
 		prev := existing[matchIdx]
+		if peerCliFP == "" {
+			if prevCli := tunnel.NormalizeFingerprint(prev.PeerClientFingerprint); len(prevCli) == 64 {
+				peerCliFP = prevCli
+			}
+		}
 		effOS := firstNonEmptyStr(pairedOS, tunnel.NormalizeHostOS(prev.HostOS))
 		defaultFallbackName := "Windows 主机"
-		if effOS == "darwin" {
+		switch effOS {
+		case "darwin":
 			defaultFallbackName = "Mac 主机"
+		case "android":
+			defaultFallbackName = "Android 设备"
 		}
 		name := strings.TrimSpace(prev.Name)
-		if name == "" || name == "Windows 主机" || name == "Mac 主机" {
+		if name == "" || name == "Windows 主机" || name == "Mac 主机" || name == "Android 设备" {
 			name = strings.TrimSpace(paired.HostName)
 		}
 		if name == "" {
@@ -640,10 +792,14 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			TunnelPort:          srvPort,
 			TunnelRoom:          paired.Room,
 			TunnelToken:         paired.Token,
-			TunnelServerToken:   paired.ServerToken,
-			PeerCertFingerprint: hostFP,
-			WallpaperHash:       firstNonEmptyStr(strings.TrimSpace(paired.WallpaperHash), prev.WallpaperHash),
-			Fullscreen:          prev.Fullscreen,
+			TunnelServerToken:     paired.ServerToken,
+			PeerCertFingerprint:   hostFP,
+			PeerClientFingerprint: peerCliFP,
+			WallpaperHash:         firstNonEmptyStr(strings.TrimSpace(paired.WallpaperHash), prev.WallpaperHash),
+			HostScreenWidth:       func() int { if paired.ScreenWidth > 0 { return paired.ScreenWidth }; return prev.HostScreenWidth }(),
+			HostScreenHeight:      func() int { if paired.ScreenHeight > 0 { return paired.ScreenHeight }; return prev.HostScreenHeight }(),
+			AndroidResolutionMode: prev.AndroidResolutionMode,
+			Fullscreen:            prev.Fullscreen,
 			Width:               prev.Width,
 			Height:              prev.Height,
 			ScalePercent:        prev.ScalePercent,
@@ -660,6 +816,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			UnlockPassword:      prev.UnlockPassword,
 			LockOnDisconnect:    prev.LockOnDisconnect,
 			BlockHostInput:      prev.BlockHostInput,
+			AndroidKeepUnlocked: effOS == "android" && prev.AndroidKeepUnlocked,
+			AndroidDimScreen:    effOS == "android" && prev.AndroidDimScreen,
 			PortForwards:        append([]tunnel.PortForwardRule(nil), prev.PortForwards...),
 			UpdatedAtMs:         nowMs,
 		})
@@ -673,16 +831,20 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		hostName = paired.Room
 	}
 	if hostName == "" {
-		if pairedOS == "darwin" {
+		switch pairedOS {
+		case "darwin":
 			hostName = "Mac 主机"
-		} else {
+		case "android":
+			hostName = "Android 设备"
+		default:
 			hostName = "Windows 主机"
 		}
 	}
 	initProto := SessionProtocolRDP
-	if pairedOS == "darwin" || runtime.GOOS == "darwin" {
+	if pairedOS == "darwin" || pairedOS == "android" || runtime.GOOS == "darwin" {
 		initProto = SessionProtocolDirectStream
 	}
+	isAndroidHost := pairedOS == "android"
 	created := normalizeRemoteProfile(RemoteHostProfile{
 		ID:                  newRandomProfileID(),
 		Name:                hostName,
@@ -699,23 +861,27 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		TunnelPort:          srvPort,
 		TunnelRoom:          paired.Room,
 		TunnelToken:         paired.Token,
-		TunnelServerToken:   paired.ServerToken,
-		PeerCertFingerprint: hostFP,
-		WallpaperHash:       strings.TrimSpace(paired.WallpaperHash),
-		Fullscreen:          true,
+		TunnelServerToken:     paired.ServerToken,
+		PeerCertFingerprint:   hostFP,
+		PeerClientFingerprint: peerCliFP,
+		WallpaperHash:         strings.TrimSpace(paired.WallpaperHash),
+		HostScreenWidth:       max(0, paired.ScreenWidth),
+		HostScreenHeight:      max(0, paired.ScreenHeight),
+		AndroidResolutionMode: func() string { if isAndroidHost { return AndroidResModeAuto }; return "" }(),
+		Fullscreen:            !isAndroidHost,
 		Width:               0,
 		Height:              0,
 		ScalePercent:        0,
 		RedirectAudio:       true,
 		RedirectClipboard:   true,
-		DynamicResolution:   true,
+		DynamicResolution:   !isAndroidHost,
 		InterceptSystemKeys: true,
 		StreamFps:           60,
 		TargetBitrateMbps:   0,
 		PreferHevc:          true,
-		UseVirtualDisplay:   true,
+		UseVirtualDisplay:   !isAndroidHost,
 		PrivacyScreen:       false,
-		AutoUnlockWindows:   true,
+		AutoUnlockWindows:   !isAndroidHost,
 		LockOnDisconnect:    false,
 		UpdatedAtMs:         nowMs,
 	})
@@ -947,7 +1113,7 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
 		}
 		if norm.Host == "" {
-			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请填写被控电脑 IP 或域名")
+			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请填写被控设备 IP 或域名")
 		}
 	} else {
 		if norm.TunnelServer == "" && len(norm.RelayServers) == 0 {
@@ -1144,15 +1310,17 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 	}
 
 	stateDir := a.resolveClientStateDir()
-	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
-		IdentityDir:  stateDir,
-		DeviceName:   deviceName,
-		DeviceType:   "pc",
-		QRURI:        qr,
-		PinCode:      pin,
-		ServerAddr:   srvAddr,
-		RelayServers: pairRelays,
-		Timeout:      timeout,
+	localFP, _ := a.loadClientIdentityCached(stateDir)
+	res, pairedViaPipe, err := a.pairOutboundViaPipeOrDirect(stateDir, localFP, tunnel.PairHostRequest{
+		IdentityDir:        stateDir,
+		DeviceName:         deviceName,
+		DeviceType:         "pc",
+		QRURI:              qr,
+		PinCode:            pin,
+		ServerAddr:         srvAddr,
+		RelayServers:       pairRelays,
+		AllowPeerControlMe: req.AllowPeerControlMe,
+		Timeout:            timeout,
 	})
 	if err != nil {
 		return PairRemoteHostResponse{}, err
@@ -1164,13 +1332,139 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 		return PairRemoteHostResponse{}, errors.New("不能将本机配对为远控目标，请填写另一台 Windows 被控端的配对码或二维码")
 	}
 
+	pairedProfile, saveErr := a.persistPairedRemoteResult(stateDir, res)
+	if saveErr != nil {
+		return PairRemoteHostResponse{}, saveErr
+	}
+	if !pairedViaPipe {
+		if bCliFP := tunnel.NormalizeFingerprint(res.HostClientFingerprint); len(bCliFP) == 64 {
+			if hostDir := a.localHostStateDirForClientFallback(stateDir); hostDir != "" {
+				store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(hostDir), nil)
+				_ = store.PinOrUpdatePeer(bCliFP, pairedProfile.Name, "", res.HostFingerprint, req.AllowPeerControlMe)
+			}
+		}
+	}
+
+	snap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return PairRemoteHostResponse{}, snapErr
+	}
+	return PairRemoteHostResponse{
+		Profile:  pairedProfile,
+		Snapshot: snap,
+	}, nil
+}
+
+func parseDesktopHostPort(raw string, defPort int) (string, int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", defPort
+	}
+	if h, pStr, err := net.SplitHostPort(trimmed); err == nil {
+		if p, pErr := strconv.Atoi(strings.TrimSpace(pStr)); pErr == nil && p > 0 && p <= 65535 {
+			return strings.Trim(h, "[]"), p
+		}
+		return strings.Trim(h, "[]"), defPort
+	}
+	return strings.Trim(trimmed, "[]"), defPort
+}
+
+func (a *App) pairOutboundViaPipeOrDirect(stateDir, localClientFP string, pairReq tunnel.PairHostRequest) (*tunnel.PairHostResult, bool, error) {
+	if strings.TrimSpace(a.stateDirOverride) == "" {
+		svcInfo, _ := tunnel.QueryServiceStatus()
+		svcRunning := strings.Contains(svcInfo.State, "Running") || strings.Contains(svcInfo.State, "运行中")
+		if svcRunning {
+			timeout := pairReq.Timeout + 6*time.Second
+			if timeout < 25*time.Second {
+				timeout = 25 * time.Second
+			}
+			pipeResp, pipeErr := a.execAdminPipeActionWithTimeout(tunnel.PipeRequest{
+				Action:             tunnel.PipeActionPairOutbound,
+				ClientFingerprint:  localClientFP,
+				AllowPeerControlMe: pairReq.AllowPeerControlMe,
+				PairRequest:        &pairReq,
+			}, timeout)
+			if pipeErr == nil {
+				if !pipeResp.OK {
+					if !strings.Contains(pipeResp.Error, "未知控制指令") &&
+						!strings.Contains(pipeResp.Error, "暂不支持控制动作") {
+						return nil, true, errors.New(pipeResp.Error)
+					}
+				} else if pipeResp.PairResult != nil {
+					return pipeResp.PairResult, true, nil
+				}
+			}
+			fallbackInit := a.buildLocalInitiatorHostFallback(stateDir)
+			if fallbackInit == nil && pipeErr != nil {
+				return nil, false, fmt.Errorf("通过后台服务完成双向配对失败（请在管理员授权弹窗中点击允许，或重启控制台为管理员身份后重试）: %w", pipeErr)
+			}
+			pairReq.InitiatorHost = fallbackInit
+		}
+	}
+	if pairReq.InitiatorHost == nil {
+		pairReq.InitiatorHost = a.buildLocalInitiatorHostFallback(stateDir)
+	}
+	res, err := tunnel.PairHost(context.Background(), pairReq)
+	return res, false, err
+}
+
+func (a *App) localHostStateDirForClientFallback(clientStateDir string) string {
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 1)
+	cancel()
+	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil && strings.TrimSpace(pipeReply.Status.StateDir) != "" {
+		return strings.TrimSpace(pipeReply.Status.StateDir)
+	}
+	return clientStateDir
+}
+
+func (a *App) buildLocalInitiatorHostFallback(clientStateDir string) *tunnel.PeerHostDescriptor {
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		return nil
+	}
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 1)
+	cancel()
+	if pipeErr != nil || !pipeReply.OK || pipeReply.Status == nil {
+		return nil
+	}
+	st := pipeReply.Status
+	cfg := st.Config
+	if strings.TrimSpace(cfg.Token) == "" && strings.TrimSpace(st.StateDir) != "" {
+		if tok, err := tunnel.LoadOrCreateHostToken(tunnel.HostTokenFilePath(st.StateDir)); err == nil {
+			cfg.Token = tok
+		}
+	}
+	if strings.TrimSpace(cfg.Token) == "" || strings.TrimSpace(st.HostFingerprint) == "" {
+		return nil
+	}
+	_, targetPort := parseDesktopHostPort(cfg.TargetAddr, 3389)
+	_, streamPort := parseDesktopHostPort(cfg.StreamTargetAddr, DefaultDirectStreamPort)
+	return tunnel.NormalizePeerHostDescriptor(&tunnel.PeerHostDescriptor{
+		HostName:        firstNonEmptyStr(st.HostName, tunnel.DefaultHostDisplayName()),
+		HostFingerprint: st.HostFingerprint,
+		HostOS:          runtime.GOOS,
+		ServerAddr:      cfg.ServerAddr,
+		RelayServers:    append([]tunnel.RelayServerEntry(nil), cfg.RelayServers...),
+		Room:            cfg.Room,
+		Token:           cfg.Token,
+		ServerToken:     cfg.ServerToken,
+		TargetPort:      targetPort,
+		StreamPort:      streamPort,
+	})
+}
+
+func (a *App) persistPairedRemoteResult(stateDir string, res *tunnel.PairHostResult) (RemoteHostProfile, error) {
+	if res == nil {
+		return RemoteHostProfile{}, errors.New("配对结果为空")
+	}
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
 	poolPath := a.relayPoolFilePath()
 	a.clientMu.Lock()
 	existing, loadErr := loadRemoteProfilesFromPath(profilesPath)
 	if loadErr != nil {
 		a.clientMu.Unlock()
-		return PairRemoteHostResponse{}, loadErr
+		return RemoteHostProfile{}, loadErr
 	}
 	updated, pairedProfile := mergePairedRemoteProfile(existing, res)
 
@@ -1195,27 +1489,95 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 
 	if err := saveRemoteProfilesAtomic(profilesPath, updated); err != nil {
 		a.clientMu.Unlock()
-		return PairRemoteHostResponse{}, err
+		return RemoteHostProfile{}, err
 	}
 	a.clientMu.Unlock()
 
 	if res.WallpaperBase64 != "" {
 		a.savePairedWallpaperFromBase64(stateDir, pairedProfile.ID, res.WallpaperHash, res.WallpaperBase64)
 	}
+	return pairedProfile, nil
+}
 
-	snap, snapErr := a.GetRemoteClientSnapshot()
-	if snapErr != nil {
-		return PairRemoteHostResponse{}, snapErr
+func (a *App) upsertProfileFromPairedPeerHost(peerHost *tunnel.PeerHostDescriptor, peerClientFP string, peerAllowControl bool) (RemoteHostProfile, bool) {
+	norm := tunnel.NormalizePeerHostDescriptor(peerHost)
+	if norm == nil {
+		return RemoteHostProfile{}, false
 	}
-	return PairRemoteHostResponse{
-		Profile:  pairedProfile,
-		Snapshot: snap,
-	}, nil
+	stateDir := a.resolveClientStateDir()
+	localFP, _ := a.loadClientIdentityCached(stateDir)
+	if localHostFP := a.localHostFingerprintBestEffort(stateDir); localHostFP != "" &&
+		tunnel.NormalizeFingerprint(norm.HostFingerprint) == tunnel.NormalizeFingerprint(localHostFP) {
+		return RemoteHostProfile{}, false
+	}
+	srvPort := 34880
+	var srvHost string
+	if len(norm.RelayServers) > 0 {
+		srvHost, srvPort = parseDesktopHostPort(norm.RelayServers[0].Addr, 34880)
+	} else if len(norm.ServerAddrs) > 0 {
+		srvHost, srvPort = parseDesktopHostPort(norm.ServerAddrs[0], 34880)
+	} else if norm.ServerAddr != "" {
+		srvHost, srvPort = parseDesktopHostPort(norm.ServerAddr, 34880)
+	}
+	paired := &tunnel.PairHostResult{
+		HostName:              norm.HostName,
+		HostFingerprint:       norm.HostFingerprint,
+		HostClientFingerprint: tunnel.NormalizeFingerprint(peerClientFP),
+		LocalFP:               localFP,
+		ServerHost:            srvHost,
+		ServerPort:            srvPort,
+		ServerAddrs:           append([]string(nil), norm.ServerAddrs...),
+		RelayServers:          append([]tunnel.RelayServerEntry(nil), norm.RelayServers...),
+		Room:                  norm.Room,
+		Token:                 norm.Token,
+		ServerToken:           norm.ServerToken,
+		TargetPort:            norm.TargetPort,
+		StreamPort:            norm.StreamPort,
+		WallpaperBase64:       norm.WallpaperBase64,
+		WallpaperHash:         norm.WallpaperHash,
+		HostOS:                norm.HostOS,
+		ScreenWidth:           norm.ScreenWidth,
+		ScreenHeight:          norm.ScreenHeight,
+	}
+	prof, err := a.persistPairedRemoteResult(stateDir, paired)
+	if err != nil {
+		return RemoteHostProfile{}, false
+	}
+	a.hostStateMu.Lock()
+	if a.hostStatuses == nil {
+		a.hostStatuses = make(map[string]RemoteHostLiveStatus)
+	}
+	cur := a.hostStatuses[prof.ID]
+	cur.ProfileID = prof.ID
+	cur.HostOS = tunnel.NormalizeHostOS(norm.HostOS)
+	cur.ScreenWidth = norm.ScreenWidth
+	cur.ScreenHeight = norm.ScreenHeight
+	cur.WallpaperHash = firstNonEmptyStr(norm.WallpaperHash, cur.WallpaperHash)
+	cur.ControlDenied = !peerAllowControl
+	a.hostStatuses[prof.ID] = cur
+	a.hostStateMu.Unlock()
+	return prof, true
+}
+
+func (a *App) isProfileControlDenied(profileID string) bool {
+	id := strings.TrimSpace(profileID)
+	if id == "" {
+		return false
+	}
+	a.hostStateMu.Lock()
+	defer a.hostStateMu.Unlock()
+	st, ok := a.hostStatuses[id]
+	return ok && st.Online && st.ControlDenied
 }
 
 func (a *App) localHostFingerprintBestEffort(stateDir string) string {
-	if snap, err := a.collectSnapshot(false); err == nil && snap.HostFingerprint != "" {
-		return snap.HostFingerprint
+	if strings.TrimSpace(a.stateDirOverride) == "" {
+		pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 1)
+		cancel()
+		if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil && pipeReply.Status.HostFingerprint != "" {
+			return pipeReply.Status.HostFingerprint
+		}
 	}
 	if id, err := tunnel.LoadOrCreateIdentity(tunnel.HostIdentityFilePath(stateDir), "ldq-rdp-host-win-pc"); err == nil {
 		return id.Fingerprint
@@ -1226,7 +1588,10 @@ func (a *App) localHostFingerprintBestEffort(stateDir string) string {
 func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return RemoteClientSnapshot{}, errors.New("请选择要连接的远端电脑")
+		return RemoteClientSnapshot{}, errors.New("请选择要连接的远端设备")
+	}
+	if a.isProfileControlDenied(id) {
+		return RemoteClientSnapshot{}, errors.New("对方未允许你控制此设备")
 	}
 
 	stateDir := a.resolveClientStateDir()
@@ -1285,7 +1650,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			return RemoteClientSnapshot{}, errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
 		}
 		if profile.Host == "" {
-			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请先填写被控电脑 IP 或域名")
+			return RemoteClientSnapshot{}, errors.New("RDP 直连模式请先填写被控设备 IP 或域名")
 		}
 		rdpTargetIP = profile.Host
 		rdpPort = profile.Port
@@ -1334,8 +1699,29 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		}
 
 		st := sess.Status()
+		profileDirty := false
 		if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
 			profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+			profileDirty = true
+		}
+		if peerOS := tunnel.NormalizeHostOS(st.PeerHostOS); peerOS != "" && peerOS != profile.HostOS {
+			profile.HostOS = peerOS
+			if (peerOS == "darwin" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
+				profile.SessionProtocol = SessionProtocolDirectStream
+				if localStreamPort > 0 {
+					rdpPort = localStreamPort
+				}
+			}
+			profileDirty = true
+		}
+		if st.PeerScreenWidth > 0 && st.PeerScreenHeight > 0 &&
+			(st.PeerScreenWidth != profile.HostScreenWidth || st.PeerScreenHeight != profile.HostScreenHeight) {
+			profile.HostScreenWidth = st.PeerScreenWidth
+			profile.HostScreenHeight = st.PeerScreenHeight
+			profile = normalizeRemoteProfile(profile)
+			profileDirty = true
+		}
+		if profileDirty {
 			a.persistUpdatedRemoteProfile(profilesPath, profile)
 		}
 	}
@@ -1360,13 +1746,6 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		return RemoteClientSnapshot{}, launchErr
 	}
 
-	launchNotice := "已启动 RDP 远控"
-	if profile.SessionProtocol == SessionProtocolDirectStream {
-		launchNotice = "已启动视频串流远控"
-	} else if !launchRes.UsingBuiltIn {
-		launchNotice = "已启动 RDP 远控"
-	}
-
 	monCtx, monCancel := context.WithCancel(context.Background())
 	active := &activeClientSession{
 		profile:         profile,
@@ -1384,7 +1763,6 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		fileHub:         fileHub,
 		usingBuiltIn:    launchRes.UsingBuiltIn,
 		startedAtMs:     time.Now().UnixMilli(),
-		lastNotice:      launchNotice,
 		retryNotifyCh:   make(chan struct{}, 1),
 		monitorCancel:   monCancel,
 	}
@@ -1453,6 +1831,13 @@ func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
 	updated := active.profile
 	updated.Width = cmd.Width
 	updated.Height = cmd.Height
+	if cmd.HostScreenWidth > 0 && cmd.HostScreenHeight > 0 {
+		updated.HostScreenWidth = cmd.HostScreenWidth
+		updated.HostScreenHeight = cmd.HostScreenHeight
+	}
+	if cmd.AndroidResolutionMode != "" {
+		updated.AndroidResolutionMode = NormalizeAndroidResolutionMode(cmd.AndroidResolutionMode)
+	}
 	updated.ScalePercent = cmd.ScalePercent
 	updated.Fullscreen = cmd.Fullscreen
 	if cmd.InterceptSystemKeys != nil {
@@ -1481,6 +1866,12 @@ func (a *App) applyViewerDisplayUpdate(cmd viewerInboundCmd) {
 	}
 	if cmd.BlockHostInput != nil {
 		updated.BlockHostInput = *cmd.BlockHostInput
+	}
+	if cmd.AndroidKeepUnlocked != nil {
+		updated.AndroidKeepUnlocked = *cmd.AndroidKeepUnlocked
+	}
+	if cmd.AndroidDimScreen != nil {
+		updated.AndroidDimScreen = *cmd.AndroidDimScreen
 	}
 	updated.UpdatedAtMs = time.Now().UnixMilli()
 	updated = normalizeRemoteProfile(updated)
@@ -1555,7 +1946,7 @@ func (a *App) ReopenRemoteRDPWindow() (RemoteClientSnapshot, error) {
 		active.credTarget = res.CredTarget
 		active.viewerBridge = res.ViewerBridge
 		active.usingBuiltIn = res.UsingBuiltIn
-		active.lastNotice = "已重新打开远程桌面窗口"
+		active.setTransientNoticeLocked("", 0)
 	} else {
 		if res.ViewerBridge != nil {
 			res.ViewerBridge.Close()
@@ -1694,8 +2085,9 @@ func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
 	candidate := prev
 	if cmd.SessionProtocol != nil {
 		nextProto := normalizeSessionProtocol(*cmd.SessionProtocol)
-		if tunnel.NormalizeHostOS(prev.HostOS) == "darwin" && nextProto != SessionProtocolDirectStream {
-			return errors.New("macOS 被控端仅支持视频串流模式")
+		normHostOS := tunnel.NormalizeHostOS(prev.HostOS)
+		if (normHostOS == "darwin" || normHostOS == "android") && nextProto != SessionProtocolDirectStream {
+			return errors.New("当前被控端仅支持视频串流模式")
 		}
 		candidate.SessionProtocol = nextProto
 	}
@@ -1765,7 +2157,7 @@ func (a *App) ApplyViewerNetworkConfig(cmd viewerInboundCmd) error {
 			return errors.New("串流模式仅支持 P2P 直连或中继模式，不支持无隧道 IP 直连")
 		}
 		if norm.Host == "" {
-			return errors.New("RDP 直连模式请填写被控电脑 IP 或域名")
+			return errors.New("RDP 直连模式请填写被控设备 IP 或域名")
 		}
 	} else {
 		if norm.TunnelToken == "" {
@@ -1996,6 +2388,31 @@ func (a *App) rebuildActiveTunnelWithTimeout(active *activeClientSession, prefRo
 	return a.rebuildActiveTunnelWithOptions(active, prefRoute, prefAddr, notice, punchTimeout, 0, 0, false)
 }
 
+func (s *activeClientSession) setTransientNoticeLocked(msg string, ttl time.Duration) {
+	if s == nil {
+		return
+	}
+	clean := strings.TrimSpace(msg)
+	s.lastNotice = clean
+	if clean == "" || ttl <= 0 {
+		s.lastNoticeUntil = time.Time{}
+		return
+	}
+	s.lastNoticeUntil = time.Now().Add(ttl)
+}
+
+func (s *activeClientSession) effectiveNoticeLocked(now time.Time) string {
+	if s == nil || s.lastNotice == "" {
+		return ""
+	}
+	if !s.lastNoticeUntil.IsZero() && !s.hostUpdating && !s.sessionEnded && now.After(s.lastNoticeUntil) {
+		s.lastNotice = ""
+		s.lastNoticeUntil = time.Time{}
+		return ""
+	}
+	return s.lastNotice
+}
+
 func (a *App) rebuildActiveTunnelWithOptions(
 	active *activeClientSession,
 	prefRoute, prefAddr, notice string,
@@ -2175,9 +2592,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	active.sessionEnded = false
 	active.sessionEndedReason = ""
 	active.sessionEndedBy = ""
-	if notice != "" {
-		active.lastNotice = notice
-	}
+	active.setTransientNoticeLocked(notice, 4*time.Second)
 	targetRdpPort := active.localPort
 	bridge := active.viewerBridge
 	fwdHub := active.fwdHub
@@ -2215,28 +2630,64 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	return nil
 }
 
+func normalizeDesktopSessionEndedReason(reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case tunnel.SessionEndedReasonTakenOver:
+		return tunnel.SessionEndedReasonTakenOver
+	case tunnel.SessionEndedReasonConsentRejected:
+		return tunnel.SessionEndedReasonConsentRejected
+	case tunnel.SessionEndedReasonConsentTimeout:
+		return tunnel.SessionEndedReasonConsentTimeout
+	case tunnel.SessionEndedReasonHostLocked:
+		return tunnel.SessionEndedReasonHostLocked
+	case tunnel.SessionEndedReasonControlDenied:
+		return tunnel.SessionEndedReasonControlDenied
+	default:
+		return tunnel.SessionEndedReasonKicked
+	}
+}
+
 func formatDesktopSessionEndedNotice(reason, by string) string {
 	cleanBy := strings.TrimSpace(by)
-	if strings.TrimSpace(reason) == tunnel.SessionEndedReasonTakenOver {
+	switch normalizeDesktopSessionEndedReason(reason) {
+	case tunnel.SessionEndedReasonTakenOver:
 		if cleanBy != "" {
 			return fmt.Sprintf("当前远控已被 %s 接管", cleanBy)
 		}
 		return "当前远控已被其他设备接管"
+	case tunnel.SessionEndedReasonConsentRejected:
+		if cleanBy != "" {
+			return fmt.Sprintf("%s 拒绝了屏幕共享授权", cleanBy)
+		}
+		return "对方拒绝了屏幕共享授权"
+	case tunnel.SessionEndedReasonConsentTimeout:
+		if cleanBy != "" {
+			return fmt.Sprintf("等待 %s 确认屏幕共享超时", cleanBy)
+		}
+		return "等待对方确认屏幕共享超时"
+	case tunnel.SessionEndedReasonHostLocked:
+		if cleanBy != "" {
+			return fmt.Sprintf("%s 已锁屏，无法启用屏幕共享", cleanBy)
+		}
+		return "被控端已锁屏，无法启用屏幕共享"
+	case tunnel.SessionEndedReasonControlDenied:
+		if cleanBy != "" {
+			return fmt.Sprintf("%s 未允许你控制此设备", cleanBy)
+		}
+		return "对方未允许你控制此设备"
+	default:
+		if cleanBy != "" {
+			return fmt.Sprintf("当前远控已被 %s 远程断开", cleanBy)
+		}
+		return "当前远控已被远程断开"
 	}
-	if cleanBy != "" {
-		return fmt.Sprintf("当前远控已被 %s 远程断开", cleanBy)
-	}
-	return "当前远控已被远程断开"
 }
 
 func (a *App) enterSessionEnded(active *activeClientSession, reason, by string) {
 	if active == nil {
 		return
 	}
-	cleanReason := strings.TrimSpace(reason)
-	if cleanReason != tunnel.SessionEndedReasonTakenOver {
-		cleanReason = tunnel.SessionEndedReasonKicked
-	}
+	cleanReason := normalizeDesktopSessionEndedReason(reason)
 	cleanBy := tunnel.SanitizeDeviceName(by)
 	msg := formatDesktopSessionEndedNotice(cleanReason, cleanBy)
 
@@ -2253,7 +2704,7 @@ func (a *App) enterSessionEnded(active *activeClientSession, reason, by string) 
 	active.hostUpdatingSettle = time.Time{}
 	active.lastUpdateProbeAt = time.Time{}
 	active.lastError = ""
-	active.lastNotice = msg
+	active.setTransientNoticeLocked(msg, 0)
 	oldSess := active.sess
 	oldCancel := active.tunnelCancel
 	active.sess = nil
@@ -2285,7 +2736,10 @@ func (a *App) KickRemoteHostSession(profileID string, sessionID string) (KickRem
 	profileID = strings.TrimSpace(profileID)
 	sessionID = strings.TrimSpace(sessionID)
 	if profileID == "" {
-		return KickRemoteHostSessionResult{}, errors.New("未指定远端电脑")
+		return KickRemoteHostSessionResult{}, errors.New("未指定远端设备")
+	}
+	if a.isProfileControlDenied(profileID) {
+		return KickRemoteHostSessionResult{}, errors.New("对方未允许你控制此设备")
 	}
 
 	stateDir := a.resolveClientStateDir()
@@ -2385,7 +2839,7 @@ func (a *App) enterHostUpdating(active *activeClientSession) {
 		active.lastUpdateProbeAt = time.Time{}
 	}
 	active.lastError = ""
-	active.lastNotice = "更新完成后将自动重连"
+	active.setTransientNoticeLocked("更新完成后将自动重连", 0)
 	oldSess := active.sess
 	oldCancel := active.tunnelCancel
 	active.sess = nil
@@ -2573,7 +3027,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 						a.clientMu.Lock()
 						if a.activeClient == active && !active.closed {
 							active.sessionEnded = true
-							active.lastNotice = errMsg
+							active.setTransientNoticeLocked(errMsg, 0)
 						}
 						curBridge := active.viewerBridge
 						a.clientMu.Unlock()
@@ -2624,7 +3078,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			a.clientMu.Lock()
 			if a.activeClient == active && !active.closed {
 				active.lastError = ""
-				active.lastNotice = msg
+				active.setTransientNoticeLocked(msg, 0)
 			}
 			a.clientMu.Unlock()
 			if bridge != nil {
@@ -2661,7 +3115,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 							active.hostUpdatingOnlineSince = time.Time{}
 							active.hostUpdatingOnlineTries = 0
 							active.hostUpdatingPrevSeenMs = -1
-							active.lastNotice = "更新完成后将自动重连"
+							active.setTransientNoticeLocked("更新完成后将自动重连", 0)
 						}
 						curBridge := active.viewerBridge
 						waitS := 0
@@ -2706,7 +3160,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 							if active.hostUpdatingOnlineSince.IsZero() {
 								active.hostUpdatingOnlineSince = time.Now()
 							}
-							active.lastNotice = "服务已上线，正在重新连接"
+							active.setTransientNoticeLocked("服务已上线，正在重新连接", 0)
 							curBridge = active.viewerBridge
 							if !active.hostUpdatingSince.IsZero() {
 								waitS = int(time.Since(active.hostUpdatingSince).Seconds())
@@ -2755,7 +3209,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			if bridge != nil {
 				a.clientMu.Lock()
 				if a.activeClient == active && !active.closed {
-					active.lastNotice = "网络波动，正在尝试恢复"
+					active.setTransientNoticeLocked("网络波动，正在尝试恢复", 6*time.Second)
 				}
 				viewSnap := a.buildSessionViewLocked()
 				a.clientMu.Unlock()
@@ -2980,7 +3434,7 @@ func (a *App) buildSessionViewLocked() RemoteClientSessionView {
 		SessionEndedReason: active.sessionEndedReason,
 		SessionEndedBy:     active.sessionEndedBy,
 		StartedAtMs:        active.startedAtMs,
-		LastNotice:      active.lastNotice,
+		LastNotice:      active.effectiveNoticeLocked(time.Now()),
 		Error:           active.lastError,
 		BytesSent:       active.closedBytesSent,
 		BytesReceived:   active.closedBytesRecv,

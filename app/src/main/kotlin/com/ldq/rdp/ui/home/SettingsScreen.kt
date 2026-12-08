@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -61,6 +62,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
+import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.update.AndroidUpdateInfo
@@ -73,6 +76,7 @@ import com.ldq.rdp.ui.components.ReleaseNotesMarkdown
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.minimalTextFieldColors
+import com.ldq.rdp.ui.components.openBatteryOptimizationSettings
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -235,6 +239,7 @@ fun SettingsScreen(
   onOpenAppDetailsSettings: (() -> Unit)? = null,
   onOpenOverlaySettings: () -> Unit,
   onManualAddHost: () -> Unit,
+  onOpenAndroidHost: () -> Unit = {},
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
@@ -341,6 +346,45 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
         // Section 0: Appearance & Theme
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = SurfaceBase,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "作为被控端",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+              )
+              Text(
+                text = "无需 Root 或 ADB，让其他设备查看或控制本机屏幕，并支持文件互传与指点教学",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            }
+            OutlinedButton(
+              onClick = onOpenAndroidHost,
+              modifier = Modifier.fillMaxWidth().height(38.dp),
+              shape = RoundedCornerShape(10.dp),
+              border = BorderStroke(1.dp, BorderStrong),
+            ) {
+              Text(
+                text = "打开被控端管理面板 →",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextPrimary,
+              )
+            }
+          }
+        }
+
+        // Section 1: Appearance & Theme
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(14.dp),
@@ -749,19 +793,34 @@ fun SettingsScreen(
               fontWeight = FontWeight.SemiBold,
               color = TextPrimary,
             )
+            val hostUiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
+            val a11yNeedsRestart = !accessibilityEnabled &&
+              (hostUiState.accessibilitySettingEnabled ||
+                RdpAccessibilityService.isServiceEnabledInSettings(context))
             SettingsPermissionRow(
               title = "全局快捷键拦截",
               enabled = accessibilityEnabled,
               subtitle = when {
                 multiControlEnabled -> "已开启，但三星「多重控制」会覆盖输入拦截，需关闭多重控制后重开无障碍"
                 accessibilityEnabled -> "远控焦点下自动透传 Win / Cmd / Alt+Tab"
+                a11yNeedsRestart -> "无障碍开关虽开启但后台绑定已断开（常因省电强杀所致），点去重启先关再开并放开电池优化"
                 shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false) ->
                   "无障碍设置中开启「LDQ远程」（侧载若提示“由受限设置控制”，点去开启查看解锁步骤）"
                 else -> "无障碍设置中开启「LDQ远程」"
               },
-              isWarning = multiControlEnabled,
+              isWarning = multiControlEnabled || a11yNeedsRestart,
+              statusLabel = when {
+                accessibilityEnabled -> "已开启"
+                a11yNeedsRestart -> "已掉线"
+                else -> "未开启"
+              },
+              actionLabel = when {
+                accessibilityEnabled -> "前往修改"
+                a11yNeedsRestart -> "去重启"
+                else -> "去开启"
+              },
               onOpenSettings = {
-                if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled)) {
+                if (a11yNeedsRestart || shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled)) {
                   showAccessibilityGuide = true
                 } else {
                   onOpenAccessibilitySettings()
@@ -1174,6 +1233,10 @@ fun SettingsScreen(
     }
 
     if (showAccessibilityGuide) {
+      val hostUiState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
+      val a11yNeedsRestart = !accessibilityEnabled &&
+        (hostUiState.accessibilitySettingEnabled ||
+          RdpAccessibilityService.isServiceEnabledInSettings(context))
       val launchAppDetails: () -> Unit = onOpenAppDetailsSettings ?: {
         runCatching {
           context.startActivity(
@@ -1189,6 +1252,12 @@ fun SettingsScreen(
         onOpenAccessibilitySettings = onOpenAccessibilitySettings,
         onOpenAppDetailsSettings = launchAppDetails,
         onDismiss = { showAccessibilityGuide = false },
+        serviceNeedsRestart = a11yNeedsRestart,
+        onOpenBatteryOptimizationSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          { openBatteryOptimizationSettings(context, launchAppDetails) }
+        } else {
+          null
+        },
       )
     }
   }
@@ -1200,6 +1269,8 @@ private fun SettingsPermissionRow(
   enabled: Boolean,
   subtitle: String,
   isWarning: Boolean = false,
+  statusLabel: String = if (enabled) "已开启" else "未开启",
+  actionLabel: String = if (enabled) "前往修改" else "去开启",
   onOpenSettings: () -> Unit,
 ) {
   Row(
@@ -1223,7 +1294,7 @@ private fun SettingsPermissionRow(
           color = TextPrimary,
         )
         MinimalTag(
-          text = if (enabled) "已开启" else "未开启",
+          text = statusLabel,
           textColor = if (enabled && !isWarning) StatusSuccess else StatusWarning,
         )
       }
@@ -1254,7 +1325,7 @@ private fun SettingsPermissionRow(
         ),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
       ) {
-        Text("去开启", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        Text(actionLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
       }
     }
   }

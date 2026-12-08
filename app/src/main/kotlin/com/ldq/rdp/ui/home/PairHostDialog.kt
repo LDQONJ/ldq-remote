@@ -1,12 +1,15 @@
 package com.ldq.rdp.ui.home
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import android.util.Size
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -82,13 +85,18 @@ import com.google.zxing.LuminanceSource
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.host.AndroidHostPreferences
+import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.google.zxing.qrcode.QRCodeReader
+import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.filterValidRelayPoolIds
 import com.ldq.rdp.tunnel.PairHostResult
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.components.MinimalChip
+import com.ldq.rdp.ui.components.MinimalSwitchRow
 import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -99,6 +107,7 @@ import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.SurfaceBase
 import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.SurfaceSubtle
 import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
@@ -107,8 +116,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private enum class AddDeviceTab(val label: String) {
+  ADD_PEER("添加对方设备"),
+  MY_PAIR_CODE("本机配对码"),
+}
 
 private enum class PairMode(val label: String) {
   QR_SCAN("扫码配对"),
@@ -124,6 +139,7 @@ fun PairHostDialog(
   onDismiss: () -> Unit,
   onPaired: (PairHostResult) -> Unit,
   onOpenManualAdd: () -> Unit,
+  onInboundPaired: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -131,9 +147,16 @@ fun PairHostDialog(
   val tunnelManager = remember { TunnelClientManager() }
   val identityDir = remember { File(context.filesDir, "ldq-tunnel").absolutePath }
 
+  var activeTab by remember { mutableStateOf(AddDeviceTab.ADD_PEER) }
   var pairMode by remember { mutableStateOf(PairMode.QR_SCAN) }
-  var deviceName by remember { mutableStateOf(defaultAndroidDeviceName()) }
+  var deviceName by remember(context) { mutableStateOf(AndroidDeviceNameResolver.resolve(context)) }
+  var allowPeerControlMe by remember { mutableStateOf(false) }
   var pinCode by remember { mutableStateOf("") }
+  val hostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
+  var copiedMyPinFeedback by remember { mutableStateOf(false) }
+  var inboundPairedHandled by remember { mutableStateOf(false) }
+  var myCodeAutoStarted by remember { mutableStateOf(false) }
+  var sawActivePairingInTab by remember { mutableStateOf(false) }
   var selectedPoolIds by remember(relayPool) {
     mutableStateOf(
       filterValidRelayPoolIds(defaultSelectedPoolIds, relayPool)
@@ -163,12 +186,72 @@ fun PairHostDialog(
     }
   }
 
+  DisposableEffect(activeTab) {
+    if (activeTab == AddDeviceTab.MY_PAIR_CODE) {
+      AndroidHostCoordinator.setUiScreenVisible(true)
+    } else {
+      AndroidHostCoordinator.setUiScreenVisible(false)
+    }
+    onDispose {
+      AndroidHostCoordinator.setUiScreenVisible(false)
+    }
+  }
+
+  LaunchedEffect(
+    activeTab,
+    hostState.running,
+    hostState.starting,
+    hostState.pairing?.active,
+    hostState.pairing?.consumed,
+  ) {
+    if (activeTab != AddDeviceTab.MY_PAIR_CODE) {
+      sawActivePairingInTab = false
+      inboundPairedHandled = false
+      myCodeAutoStarted = false
+      return@LaunchedEffect
+    }
+    val curPairing = hostState.pairing
+    if (curPairing?.active == true) {
+      sawActivePairingInTab = true
+    }
+    if (!hostState.running && !hostState.starting && !myCodeAutoStarted) {
+      myCodeAutoStarted = true
+      AndroidHostCoordinator.startStandbyForPairingIfIdle(context)
+    } else if (
+      hostState.running &&
+      (curPairing == null || (!curPairing.active && (!curPairing.consumed || !sawActivePairingInTab)))
+    ) {
+      AndroidHostCoordinator.startPairing()
+    }
+  }
+
+  LaunchedEffect(activeTab, hostState.pairing?.consumed, sawActivePairingInTab) {
+    if (
+      activeTab == AddDeviceTab.MY_PAIR_CODE &&
+      sawActivePairingInTab &&
+      hostState.pairing?.consumed == true &&
+      !inboundPairedHandled
+    ) {
+      inboundPairedHandled = true
+      onInboundPaired()
+      delay(1200L)
+      onDismiss()
+    }
+  }
+
+  LaunchedEffect(copiedMyPinFeedback) {
+    if (copiedMyPinFeedback) {
+      delay(2000L)
+      copiedMyPinFeedback = false
+    }
+  }
+
   fun submitPair(qrUri: String = "", pin: String = "") {
     if (isPairing) return
     errorText = null
-    statusHint = "正在进行 P2P 打洞穿透并协商加密配对..."
+    statusHint = "正在进行 P2P 打洞穿透并协商双向加密配对..."
     isPairing = true
-    val cleanName = deviceName.trim().ifBlank { defaultAndroidDeviceName() }
+    val cleanName = deviceName.trim().ifBlank { AndroidDeviceNameResolver.resolve(context) }
     val detectedType = if (context.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "mobile"
     val port = serverPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 34880
     val selectedRelays = expandRelayPoolIds(relayPool, selectedPoolIds)
@@ -183,6 +266,10 @@ fun PairHostDialog(
       )
     }
     val combinedServer = if (qrUri.isNotBlank()) "" else combinedRelays.joinToString(",") { it.addr }
+    val hostSettings = AndroidHostPreferences.load(context)
+    val hostScreen = DeviceDisplayResolver.detectRawPhysicalResolution(context)
+    val hostStateDir = File(context.filesDir, "ldq-host").absolutePath
+    val hostRelays = expandRelayPoolIds(relayPool, hostSettings.relayPoolIds).ifEmpty { combinedRelays }
     scope.launch {
       val result = withContext(Dispatchers.IO) {
         tunnelManager.pairHost(
@@ -195,11 +282,18 @@ fun PairHostDialog(
           relayServers = combinedRelays,
           timeoutMs = 20_000,
           deviceType = detectedType,
+          allowPeerControlMe = allowPeerControlMe,
+          hostStateDir = hostStateDir,
+          hostName = hostSettings.deviceName.ifBlank { cleanName },
+          hostRelayServers = hostRelays,
+          hostScreenWidth = hostScreen.first,
+          hostScreenHeight = hostScreen.second,
         )
       }
       isPairing = false
       statusHint = null
       result.onSuccess { paired ->
+        AndroidHostCoordinator.refreshTrustedClients(context)
         onPaired(paired)
       }.onFailure { err ->
         errorText = err.message ?: "配对失败，请重试"
@@ -229,16 +323,35 @@ fun PairHostDialog(
       ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           Text(
-            text = "配对远程电脑",
+            text = "添加设备",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = TextPrimary,
           )
           Text(
-            text = "在电脑端「LDQ远程」点击「配对新设备」后扫码或输入配对码",
+            text = if (activeTab == AddDeviceTab.ADD_PEER) {
+              "配对成功后两端自动互添至设备列表；默认不开放对方控制本机"
+            } else {
+              "让另一台设备扫码或输入本机配对码完成双向添加"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = TextSecondary,
           )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          AddDeviceTab.entries.forEach { tab ->
+            MinimalChip(
+              label = tab.label,
+              selected = activeTab == tab,
+              onClick = {
+                if (!isPairing) {
+                  activeTab = tab
+                  errorText = null
+                }
+              },
+            )
+          }
         }
 
         Column(
@@ -248,6 +361,7 @@ fun PairHostDialog(
             .verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+        if (activeTab == AddDeviceTab.ADD_PEER) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           PairMode.entries.forEach { mode ->
             MinimalChip(
@@ -273,6 +387,23 @@ fun PairHostDialog(
           modifier = Modifier.fillMaxWidth(),
         )
 
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(10.dp),
+          color = SurfaceSubtle,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            MinimalSwitchRow(
+              title = "同时允许对方控制本机",
+              subtitle = "默认关闭；添加后可在设备详情中随时开关",
+              checked = allowPeerControlMe,
+              enabled = !isPairing,
+              onCheckedChange = { allowPeerControlMe = it },
+            )
+          }
+        }
+
         if (pairMode == PairMode.QR_SCAN) {
           QrScannerSection(
             hasCameraPermission = hasCameraPermission,
@@ -283,7 +414,7 @@ fun PairHostDialog(
               if (rawUri.startsWith("ldq://pair", ignoreCase = true)) {
                 submitPair(qrUri = rawUri)
               } else {
-                errorText = "检测到非「LDQ远程」配对二维码，请扫描电脑端「LDQ远程」上的二维码"
+                errorText = "检测到非「LDQ远程」配对二维码，请扫描被控端「LDQ远程」上的二维码"
               }
             },
           )
@@ -442,6 +573,91 @@ fun PairHostDialog(
             )
           }
         }
+        } else {
+          val curPairing = hostState.pairing
+          if (!hostState.running) {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+              color = SurfaceElevated,
+              border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(16.dp),
+                  strokeWidth = 2.dp,
+                  color = StatusSuccess,
+                )
+                Text(
+                  text = hostState.lastError.ifBlank { "正在启动本机被控待机以生成配对码..." },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (hostState.lastError.isNotBlank()) StatusDanger else TextPrimary,
+                )
+              }
+            }
+          } else if (curPairing != null) {
+            PairingSectionContent(
+              pairing = curPairing,
+              copiedPinFeedback = copiedMyPinFeedback,
+              onCopyPin = { pin ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("ldq-pair-pin", pin))
+                copiedMyPinFeedback = true
+              },
+            )
+            if (!curPairing.consumed) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    sawActivePairingInTab = false
+                    AndroidHostCoordinator.startPairing()
+                  },
+                  modifier = Modifier.height(32.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, HairlineBorder),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = "换一组配对码",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary,
+                  )
+                }
+              }
+            }
+          } else {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+              color = SurfaceElevated,
+              border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(16.dp),
+                  strokeWidth = 2.dp,
+                  color = StatusSuccess,
+                )
+                Text(
+                  text = "正在生成配对码...",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextPrimary,
+                )
+              }
+            }
+          }
+        }
         }
 
         Row(
@@ -455,7 +671,7 @@ fun PairHostDialog(
           ) {
             Text("关闭", color = TextSecondary, maxLines = 1, softWrap = false)
           }
-          if (pairMode == PairMode.PIN_CODE) {
+          if (activeTab == AddDeviceTab.ADD_PEER && pairMode == PairMode.PIN_CODE) {
             val cleanPin = pinCode.uppercase().filter { it in '0'..'9' || it in 'A'..'Z' }
             Button(
               enabled = !isPairing && cleanPin.length in 8..12,
@@ -505,7 +721,7 @@ private fun QrScannerSection(
         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
       ) {
         Text(
-          text = "需要相机权限以扫描电脑上的二维码",
+          text = "需要相机权限以扫描设备上的二维码",
           style = MaterialTheme.typography.titleSmall,
           color = TextPrimary,
         )
@@ -799,14 +1015,4 @@ private fun tryDecodeWithBinarizer(
   } finally {
     reader.reset()
   }
-}
-
-private fun defaultAndroidDeviceName(): String {
-  val model = Build.MODEL.orEmpty().trim()
-  val brand = Build.BRAND.orEmpty().trim()
-  return when {
-    model.isBlank() -> brand.ifBlank { "Android 设备" }
-    brand.isNotBlank() && !model.startsWith(brand, ignoreCase = true) -> "$brand $model"
-    else -> model
-  }.take(48)
 }

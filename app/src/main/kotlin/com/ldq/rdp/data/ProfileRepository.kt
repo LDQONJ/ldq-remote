@@ -1,6 +1,8 @@
 package com.ldq.rdp.data
 
 import android.content.Context
+import com.ldq.rdp.model.AndroidDeviceNameResolver
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
@@ -43,7 +45,7 @@ class ProfileRepository(
   context: Context,
   private val secretCipher: ProfileSecretCipher = ProfileSecretCipher.androidDefault(),
 ) {
-  private val appContext = context.applicationContext
+  private val appContext = context.applicationContext.also { AndroidDeviceNameResolver.warmUp(it) }
   private val storageFile = File(appContext.filesDir, "profiles.json")
   private val relayPoolFile = File(appContext.filesDir, "relay_pool.json")
   private val hostStatusCacheFile = File(appContext.filesDir, "host_statuses_cache.json")
@@ -143,11 +145,13 @@ class ProfileRepository(
         .putBoolean(KEY_MIGRATED_LEGACY_RES, true)
         .putBoolean(KEY_MIGRATED_UNIFIED_SCALE, true)
         .putBoolean(KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH, true)
+        .putBoolean(KEY_MIGRATED_ANDROID_DIRECT_TOUCH, true)
         .apply()
       return emptyList()
     }
 
     val (nativeW, nativeH) = deviceNativeSize
+    val migratedAndroidTouch = uiPrefs.getBoolean(KEY_MIGRATED_ANDROID_DIRECT_TOUCH, false)
     var needsSave = false
     var result = runCatching {
       val array = JSONArray(storageFile.readText())
@@ -163,14 +167,50 @@ class ProfileRepository(
           val sessionProtocol =
             runCatching { SessionProtocol.valueOf(protocolName) }.getOrDefault(SessionProtocol.RDP)
           val hostOs = normalizeHostOs(obj.optString("hostOs"))
-          val isMacOs = hostOs == "darwin"
-          val effectiveProtocol = if (isMacOs) SessionProtocol.DIRECT_STREAM else sessionProtocol
-          if (isMacOs && sessionProtocol != SessionProtocol.DIRECT_STREAM) {
+          val isStreamOnly = hostOs == "darwin" || hostOs == "android"
+          val hasExplicitAndroidResMode = obj.has("androidResolutionMode")
+          val hostScreenW = obj.optInt("hostScreenWidth", 0).coerceAtLeast(0)
+          val hostScreenH = obj.optInt("hostScreenHeight", 0).coerceAtLeast(0)
+          var androidResMode = if (hasExplicitAndroidResMode) {
+            AndroidResolutionPolicy.normalizeMode(obj.optString("androidResolutionMode", ""))
+          } else {
+            AndroidResolutionPolicy.MODE_AUTO
+          }
+          var resolvedProfileW = obj.optInt("width", nativeW)
+          var resolvedProfileH = obj.optInt("height", nativeH)
+          if (hostOs == "android") {
+            if (!hasExplicitAndroidResMode) {
+              androidResMode = AndroidResolutionPolicy.MODE_AUTO
+              resolvedProfileW = 0
+              resolvedProfileH = 0
+              needsSave = true
+            } else if (androidResMode == AndroidResolutionPolicy.MODE_AUTO) {
+              resolvedProfileW = 0
+              resolvedProfileH = 0
+            } else if (hostScreenW > 0 && hostScreenH > 0) {
+              val (cw, ch) = AndroidResolutionPolicy.computeTierDimensions(hostScreenW, hostScreenH, androidResMode)
+              resolvedProfileW = cw
+              resolvedProfileH = ch
+            }
+          }
+          val effectiveProtocol = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else sessionProtocol
+          if (isStreamOnly && sessionProtocol != SessionProtocol.DIRECT_STREAM) {
             needsSave = true
           }
-          val touchModeName = obj.optString("touchInputMode", TouchInputMode.FULLSCREEN_TOUCHPAD.name)
-          val touchInputMode =
-            runCatching { TouchInputMode.valueOf(touchModeName) }.getOrDefault(TouchInputMode.FULLSCREEN_TOUCHPAD)
+          val defaultTouchMode = if (hostOs == "android") TouchInputMode.DIRECT_TOUCH else TouchInputMode.FULLSCREEN_TOUCHPAD
+          val touchModeName = obj.optString("touchInputMode", defaultTouchMode.name)
+          val parsedTouchMode =
+            runCatching { TouchInputMode.valueOf(touchModeName) }.getOrDefault(defaultTouchMode)
+          val touchInputMode = if (
+            hostOs == "android" &&
+            !migratedAndroidTouch &&
+            parsedTouchMode != TouchInputMode.DIRECT_TOUCH
+          ) {
+            needsSave = true
+            TouchInputMode.DIRECT_TOUCH
+          } else {
+            parsedTouchMode
+          }
           val rawHost = obj.optString("host")
           val tunnelPort = obj.optInt("tunnelPort", 34880).coerceIn(1, 65535)
           val tunnelServer = obj.optString("tunnelServer", "").ifBlank { rawHost }
@@ -222,9 +262,12 @@ class ProfileRepository(
               unlockPassword = unlockPassword,
               domain = obj.optString("domain"),
               hostOs = hostOs,
+              hostScreenWidth = hostScreenW,
+              hostScreenHeight = hostScreenH,
+              androidResolutionMode = androidResMode,
               sessionProtocol = effectiveProtocol,
-              width = obj.optInt("width", nativeW),
-              height = obj.optInt("height", nativeH),
+              width = resolvedProfileW,
+              height = resolvedProfileH,
               streamFps = obj.optInt("streamFps", 60).coerceIn(15, 120),
               scalePercent = obj.optInt("scalePercent", 100).let {
                 if (it <= 0) 100 else it.coerceIn(100, 500)
@@ -245,16 +288,19 @@ class ProfileRepository(
               relayServers = relayServers,
               relayPoolIds = relayPoolIds,
               peerCertFingerprint = obj.optString("peerCertFingerprint", ""),
+              peerClientFingerprint = obj.optString("peerClientFingerprint", ""),
               directCertFingerprint = obj.optString("directCertFingerprint", ""),
               wallpaperHash = obj.optString("wallpaperHash", ""),
               usePointerCapture = obj.optBoolean("usePointerCapture", true),
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
               blockHostInput = obj.optBoolean("blockHostInput", false),
-              useVirtualDisplay = obj.optBoolean("useVirtualDisplay", true),
-              privacyScreen = obj.optBoolean("privacyScreen", !isMacOs),
+              useVirtualDisplay = obj.optBoolean("useVirtualDisplay", hostOs != "android"),
+              privacyScreen = obj.optBoolean("privacyScreen", !isStreamOnly),
               autoUnlockWindows = obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
+              androidKeepUnlocked = hostOs == "android" && obj.optBoolean("androidKeepUnlocked", false),
+              androidDimScreen = hostOs == "android" && obj.optBoolean("androidDimScreen", false),
               touchInputMode = touchInputMode,
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
               naturalScroll = obj.optBoolean("naturalScroll", true),
@@ -299,6 +345,9 @@ class ProfileRepository(
         needsSave = true
       }
     }
+    if (!migratedAndroidTouch) {
+      uiPrefs.edit().putBoolean(KEY_MIGRATED_ANDROID_DIRECT_TOUCH, true).apply()
+    }
     if (needsSave) {
       saveProfiles(result)
     }
@@ -319,6 +368,11 @@ class ProfileRepository(
           put("unlockPassword", secretCipher.encrypt(profile.unlockPassword))
           put("domain", profile.domain)
           put("hostOs", profile.hostOs)
+          if (profile.hostScreenWidth > 0 && profile.hostScreenHeight > 0) {
+            put("hostScreenWidth", profile.hostScreenWidth)
+            put("hostScreenHeight", profile.hostScreenHeight)
+          }
+          put("androidResolutionMode", AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
           put("sessionProtocol", profile.sessionProtocol.name)
           put("width", profile.width)
           put("height", profile.height)
@@ -342,6 +396,7 @@ class ProfileRepository(
             put("relayPoolIds", JSONArray(profile.relayPoolIds))
           }
           put("peerCertFingerprint", profile.peerCertFingerprint)
+          put("peerClientFingerprint", profile.peerClientFingerprint)
           put("directCertFingerprint", profile.directCertFingerprint)
           put("wallpaperHash", profile.wallpaperHash)
           put("usePointerCapture", profile.usePointerCapture)
@@ -352,6 +407,8 @@ class ProfileRepository(
           put("privacyScreen", profile.privacyScreen)
           put("autoUnlockWindows", profile.autoUnlockWindows)
           put("lockOnDisconnect", profile.lockOnDisconnect)
+          put("androidKeepUnlocked", profile.isAndroidHost && profile.androidKeepUnlocked)
+          put("androidDimScreen", profile.isAndroidHost && profile.androidDimScreen)
           put("touchInputMode", profile.touchInputMode.name)
           put("showTouchpadMouseButtons", profile.showTouchpadMouseButtons)
           put("naturalScroll", profile.naturalScroll)
@@ -597,6 +654,42 @@ class ProfileRepository(
     nextState
   }
 
+  fun upsertFromBidirectionalPeer(
+    peerHost: com.ldq.rdp.tunnel.PairedPeerHostDescriptor,
+    peerClientFp: String,
+  ): List<ConnectionProfile> {
+    val firstRelay = peerHost.relayServers.firstOrNull()?.addr
+      ?: peerHost.serverAddrs.firstOrNull()
+      ?: peerHost.serverAddr
+    val cleanServer = firstRelay.trim()
+    val srvPort = cleanServer.substringAfterLast(':', "")
+      .toIntOrNull()
+      ?.takeIf { it in 1..65535 }
+      ?: 34880
+    val srvHost = if (cleanServer.contains(':')) cleanServer.substringBeforeLast(':') else cleanServer
+    val synthetic = PairHostResult(
+      hostName = peerHost.hostName,
+      hostFingerprint = peerHost.hostFingerprint,
+      hostClientFingerprint = peerClientFp.trim(),
+      localFingerprint = "",
+      serverHost = srvHost,
+      serverPort = srvPort,
+      room = peerHost.room,
+      token = peerHost.token,
+      serverToken = peerHost.serverToken,
+      targetPort = peerHost.targetPort,
+      streamPort = peerHost.streamPort,
+      serverAddrs = peerHost.serverAddrs,
+      relayServers = peerHost.relayServers,
+      wallpaperBase64 = peerHost.wallpaperBase64,
+      wallpaperHash = peerHost.wallpaperHash,
+      hostOs = peerHost.hostOs,
+      screenWidth = peerHost.screenWidth,
+      screenHeight = peerHost.screenHeight,
+    )
+    return upsertPairedProfile(synthetic)
+  }
+
   fun upsertPairedProfile(paired: PairHostResult): List<ConnectionProfile> = synchronized(profileIoLock) {
     val mergedList = mergePairedProfile(loadProfiles(), paired, nativeResolution = deviceNativeSize)
     val hostFp = paired.hostFingerprint.trim().uppercase()
@@ -673,6 +766,19 @@ class ProfileRepository(
     ok
   }
 
+  fun updateAndroidHostToggles(
+    profileId: String,
+    keepUnlocked: Boolean,
+    dimScreen: Boolean,
+  ) = synchronized(profileIoLock) {
+    if (profileId.isBlank()) return@synchronized
+    val current = loadProfiles()
+    val next = applyAndroidHostToggles(current, profileId, keepUnlocked, dimScreen)
+    if (next !== current && next != current) {
+      saveProfiles(next)
+    }
+  }
+
   fun updateWallpaperHash(profileId: String, hash: String) = synchronized(profileIoLock) {
     if (profileId.isBlank() || hash.isBlank()) return@synchronized
     val current = loadProfiles()
@@ -684,21 +790,70 @@ class ProfileRepository(
     }
   }
 
-  fun updateHostOs(profileId: String, hostOs: String) = synchronized(profileIoLock) {
+  fun updateHostOs(profileId: String, hostOs: String) =
+    updateHostMetadata(profileId = profileId, hostOs = hostOs, screenWidth = 0, screenHeight = 0)
+
+  fun updateHostMetadata(
+    profileId: String,
+    hostOs: String,
+    screenWidth: Int,
+    screenHeight: Int,
+  ) = synchronized(profileIoLock) {
     val normOs = normalizeHostOs(hostOs)
-    if (profileId.isBlank() || normOs.isBlank()) return@synchronized
-    val isMac = normOs == "darwin"
+    val hasScreen = screenWidth > 0 && screenHeight > 0
+    if (profileId.isBlank() || (normOs.isBlank() && !hasScreen)) return@synchronized
     val current = loadProfiles()
     val next = current.map { p ->
-      if (p.id == profileId &&
-        (normalizeHostOs(p.hostOs) != normOs || (isMac && p.sessionProtocol != SessionProtocol.DIRECT_STREAM))
-      ) {
-        p.copy(
-          hostOs = normOs,
-          sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
-        )
+      if (p.id != profileId) return@map p
+      val nextOs = normOs.ifBlank { normalizeHostOs(p.hostOs) }
+      val isStreamOnly = nextOs == "darwin" || nextOs == "android"
+      val nextSW = if (hasScreen) screenWidth else p.hostScreenWidth
+      val nextSH = if (hasScreen) screenHeight else p.hostScreenHeight
+      val nextProtocol = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
+      val switchedToAndroid = nextOs == "android" && normalizeHostOs(p.hostOs) != "android"
+      val nextAndroidMode = if (nextOs == "android") {
+        if (switchedToAndroid) AndroidResolutionPolicy.MODE_AUTO
+        else AndroidResolutionPolicy.normalizeMode(p.androidResolutionMode)
       } else {
+        p.androidResolutionMode
+      }
+      val (nextW, nextH) = if (nextOs == "android") {
+        if (nextAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
+          0 to 0
+        } else if (nextSW > 0 && nextSH > 0) {
+          AndroidResolutionPolicy.computeTierDimensions(nextSW, nextSH, nextAndroidMode)
+        } else {
+          p.width to p.height
+        }
+      } else {
+        p.width to p.height
+      }
+      if (normalizeHostOs(p.hostOs) == nextOs &&
+        p.sessionProtocol == nextProtocol &&
+        p.hostScreenWidth == nextSW &&
+        p.hostScreenHeight == nextSH &&
+        p.androidResolutionMode == nextAndroidMode &&
+        p.width == nextW &&
+        p.height == nextH
+      ) {
         p
+      } else {
+        p.copy(
+          hostOs = nextOs,
+          hostScreenWidth = nextSW,
+          hostScreenHeight = nextSH,
+          androidResolutionMode = nextAndroidMode,
+          sessionProtocol = nextProtocol,
+          width = nextW,
+          height = nextH,
+          useVirtualDisplay = if (switchedToAndroid) false else p.useVirtualDisplay,
+          privacyScreen = if (switchedToAndroid) false else p.privacyScreen,
+          autoUnlockWindows = if (switchedToAndroid) false else p.autoUnlockWindows,
+          lockOnDisconnect = if (switchedToAndroid) false else p.lockOnDisconnect,
+          androidKeepUnlocked = if (nextOs != "android" || switchedToAndroid) false else p.androidKeepUnlocked,
+          androidDimScreen = if (nextOs != "android" || switchedToAndroid) false else p.androidDimScreen,
+          touchInputMode = if (switchedToAndroid) TouchInputMode.DIRECT_TOUCH else p.touchInputMode,
+        )
       }
     }
     if (next != current) {
@@ -763,8 +918,30 @@ class ProfileRepository(
     private const val KEY_MIGRATED_LEGACY_RES = "migrated_legacy_tablet_res_v1"
     private const val KEY_MIGRATED_UNIFIED_SCALE = "migrated_unified_scale_v1"
     private const val KEY_MIGRATED_AUTO_AGGRESSIVE_PUNCH = "migrated_auto_aggressive_punch_v1"
+    private const val KEY_MIGRATED_ANDROID_DIRECT_TOUCH = "migrated_android_direct_touch_v1"
     private const val LEGACY_HARDCODED_WIDTH = 2800
     private const val LEGACY_HARDCODED_HEIGHT = 1752
+
+    internal fun applyAndroidHostToggles(
+      profiles: List<com.ldq.rdp.model.ConnectionProfile>,
+      profileId: String,
+      keepUnlocked: Boolean,
+      dimScreen: Boolean,
+    ): List<com.ldq.rdp.model.ConnectionProfile> {
+      if (profileId.isBlank()) return profiles
+      return profiles.map { p ->
+        if (p.id == profileId && p.isAndroidHost &&
+          (p.androidKeepUnlocked != keepUnlocked || p.androidDimScreen != dimScreen)
+        ) {
+          p.copy(
+            androidKeepUnlocked = keepUnlocked,
+            androidDimScreen = dimScreen,
+          )
+        } else {
+          p
+        }
+      }
+    }
 
     fun fingerprintFromPemCertificate(certPem: String): String {
       val startMarker = "-----BEGIN CERTIFICATE-----"
@@ -949,22 +1126,43 @@ class ProfileRepository(
       }
 
       val pairedHostOs = normalizeHostOs(paired.hostOs)
+      val peerCliFp = paired.hostClientFingerprint.trim().uppercase()
+        .takeIf { it.length == 64 }
       if (matchIdx >= 0) {
         val prev = existing[matchIdx]
+        val nextPeerCliFp = peerCliFp ?: prev.peerClientFingerprint.trim().uppercase().takeIf { it.length == 64 }.orEmpty()
         val resolvedHostOs = pairedHostOs.ifBlank { normalizeHostOs(prev.hostOs) }
         val isMacOs = resolvedHostOs == "darwin"
-        val defaultHostName = if (isMacOs) "Mac 主机" else "Windows 主机"
+        val isAndroidOs = resolvedHostOs == "android"
+        val isStreamOnly = isMacOs || isAndroidOs
+        val defaultHostName = when {
+          isMacOs -> "Mac 主机"
+          isAndroidOs -> "Android 设备"
+          else -> "Windows 主机"
+        }
         val keepCustomName = prev.name.isNotBlank() && prev.name != DEFAULT_PLACEHOLDER_NAME
-        val (resolvedW, resolvedH) = if (
-          nativeResolution != null &&
-          ((prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank()) ||
-            (prev.width == LEGACY_HARDCODED_WIDTH &&
-              prev.height == LEGACY_HARDCODED_HEIGHT &&
-              nativeResolution != (LEGACY_HARDCODED_WIDTH to LEGACY_HARDCODED_HEIGHT)))
-        ) {
-          nativeResolution
+        val pairedSW = paired.screenWidth.coerceAtLeast(0)
+        val pairedSH = paired.screenHeight.coerceAtLeast(0)
+        val effSW = if (pairedSW > 0 && pairedSH > 0) pairedSW else prev.hostScreenWidth
+        val effSH = if (pairedSW > 0 && pairedSH > 0) pairedSH else prev.hostScreenHeight
+        val switchedToAndroid = isAndroidOs && normalizeHostOs(prev.hostOs) != "android"
+        val effAndroidMode = if (isAndroidOs) {
+          if (switchedToAndroid) AndroidResolutionPolicy.MODE_AUTO
+          else AndroidResolutionPolicy.normalizeMode(prev.androidResolutionMode)
         } else {
-          prev.width to prev.height
+          prev.androidResolutionMode
+        }
+        val (resolvedW, resolvedH) = when {
+          isAndroidOs && effAndroidMode == AndroidResolutionPolicy.MODE_AUTO -> 0 to 0
+          isAndroidOs && effSW > 0 && effSH > 0 ->
+            AndroidResolutionPolicy.computeTierDimensions(effSW, effSH, effAndroidMode)
+          isAndroidOs -> prev.width to prev.height
+          nativeResolution != null &&
+            ((prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank()) ||
+              (prev.width == LEGACY_HARDCODED_WIDTH &&
+                prev.height == LEGACY_HARDCODED_HEIGHT &&
+                nativeResolution != (LEGACY_HARDCODED_WIDTH to LEGACY_HARDCODED_HEIGHT))) -> nativeResolution
+          else -> prev.width to prev.height
         }
         val preservedDirectHost = prev.host.takeUnless {
           ConnectionProfile.isDirectTargetMirroringTunnelServer(it, srv, paired.serverPort) ||
@@ -975,7 +1173,10 @@ class ProfileRepository(
           host = preservedDirectHost,
           port = if (paired.targetPort > 0) paired.targetPort else prev.port,
           hostOs = resolvedHostOs,
-          sessionProtocol = if (isMacOs || (prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank())) {
+          hostScreenWidth = effSW,
+          hostScreenHeight = effSH,
+          androidResolutionMode = effAndroidMode,
+          sessionProtocol = if (isStreamOnly || (prev.id == DEFAULT_PLACEHOLDER_ID && prev.peerCertFingerprint.isBlank())) {
             SessionProtocol.DIRECT_STREAM
           } else {
             prev.sessionProtocol
@@ -990,23 +1191,37 @@ class ProfileRepository(
           tunnelServerToken = if (pairedEntries.isNotEmpty()) uniformServerToken else prev.tunnelServerToken,
           relayServers = if (pairedEntries.isNotEmpty()) pairedEntries else prev.relayServers,
           peerCertFingerprint = hostFp,
+          peerClientFingerprint = nextPeerCliFp,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
-          useVirtualDisplay = prev.useVirtualDisplay,
-          privacyScreen = prev.privacyScreen,
-          autoUnlockWindows = prev.autoUnlockWindows,
+          useVirtualDisplay = if (isAndroidOs) false else prev.useVirtualDisplay,
+          privacyScreen = if (isAndroidOs) false else prev.privacyScreen,
+          autoUnlockWindows = if (isAndroidOs) false else prev.autoUnlockWindows,
+          lockOnDisconnect = if (isAndroidOs) false else prev.lockOnDisconnect,
+          androidKeepUnlocked = if (isAndroidOs && !switchedToAndroid) prev.androidKeepUnlocked else false,
+          androidDimScreen = if (isAndroidOs && !switchedToAndroid) prev.androidDimScreen else false,
+          touchInputMode = if (isAndroidOs && prev.peerCertFingerprint.isBlank()) TouchInputMode.DIRECT_TOUCH else prev.touchInputMode,
         )
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
       }
 
       val isCreatedMacOs = pairedHostOs == "darwin"
+      val isCreatedAndroid = pairedHostOs == "android"
+      val createdDefaultName = when {
+        isCreatedMacOs -> "Mac 主机"
+        isCreatedAndroid -> "Android 设备"
+        else -> "Windows 主机"
+      }
       val created = ConnectionProfile(
-        name = paired.hostName.ifBlank { if (isCreatedMacOs) "Mac 主机" else "Windows 主机" },
+        name = paired.hostName.ifBlank { createdDefaultName },
         host = "",
         port = if (paired.targetPort > 0) paired.targetPort else 3389,
         hostOs = pairedHostOs,
+        hostScreenWidth = paired.screenWidth.coerceAtLeast(0),
+        hostScreenHeight = paired.screenHeight.coerceAtLeast(0),
+        androidResolutionMode = AndroidResolutionPolicy.MODE_AUTO,
         sessionProtocol = SessionProtocol.DIRECT_STREAM,
-        width = nativeResolution?.first ?: DeviceDisplayResolver.FALLBACK_WIDTH,
-        height = nativeResolution?.second ?: DeviceDisplayResolver.FALLBACK_HEIGHT,
+        width = if (isCreatedAndroid) 0 else (nativeResolution?.first ?: DeviceDisplayResolver.FALLBACK_WIDTH),
+        height = if (isCreatedAndroid) 0 else (nativeResolution?.second ?: DeviceDisplayResolver.FALLBACK_HEIGHT),
         transportMode = TransportMode.P2P_FIRST,
         tunnelServer = mergedSrvString,
         tunnelPort = paired.serverPort.coerceIn(1, 65535),
@@ -1015,10 +1230,13 @@ class ProfileRepository(
         tunnelServerToken = uniformServerToken,
         relayServers = pairedEntries,
         peerCertFingerprint = hostFp,
+        peerClientFingerprint = peerCliFp.orEmpty(),
         wallpaperHash = paired.wallpaperHash,
-        useVirtualDisplay = true,
-        privacyScreen = !isCreatedMacOs,
+        useVirtualDisplay = !isCreatedAndroid,
+        privacyScreen = !isCreatedMacOs && !isCreatedAndroid,
         autoUnlockWindows = false,
+        lockOnDisconnect = false,
+        touchInputMode = if (isCreatedAndroid) TouchInputMode.DIRECT_TOUCH else TouchInputMode.FULLSCREEN_TOUCHPAD,
       )
       return existing + created
     }

@@ -37,8 +37,7 @@
       </div>
 
       <nav class="nav">
-        <button class="nav-btn active" data-tab="remote">可控设备 <span id="navRemoteLiveDot" class="dot dot-success hidden"></span></button>
-        <button class="nav-btn" data-tab="devices">本机被控</button>
+        <button class="nav-btn active" data-tab="remote">我的设备 <span id="navRemoteLiveDot" class="dot dot-success hidden"></span></button>
         <button id="navFilesBtn" class="nav-btn hidden" data-tab="files">文件传输 <span id="navFilesBadge" class="tag mono hidden"></span></button>
         <button class="nav-btn" data-tab="advanced">设置</button>
       </nav>
@@ -49,104 +48,37 @@
     </aside>
 
     <main class="content">
-      <!-- TAB 1: Paired Devices & Zero-Config Pairing -->
-      <section id="tab-devices" class="tab-panel">
+      <!-- TAB 1: Unified Devices (Remote Control + Local Host Status + Legacy Inbound Clients) -->
+      <section id="tab-remote" class="tab-panel active">
         <header class="panel-header">
-          <h1 id="hostTitleHeading">本机设备与配对</h1>
+          <h1 id="hostTitleHeading">我的设备</h1>
           <div class="header-actions">
             <button id="extendHeaderBtn" type="button" class="btn btn-outline extend-hdr-btn">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="10" rx="2"></rect><path d="M9 17h4"></path><rect x="12" y="9" width="10" height="11" rx="2" fill="var(--bg)"></rect></svg>
               <span id="extendHeaderText">无线副屏</span>
             </button>
-            <button id="refreshBtn" class="btn btn-outline">刷新</button>
-            <button id="startPairingBtn" class="btn btn-primary">+ 添加配对设备</button>
-          </div>
-        </header>
-
-        <div class="card host-status-strip">
-          <div class="host-status-main">
-            <div class="utility-title-row">
-              <span id="svcDot" class="dot dot-warn"></span>
-              <span class="card-title">服务状态</span>
-              <span id="svcStateTag" class="tag">--</span>
-              <span id="metricVddBadge" class="tag">--</span>
-              <span id="metricMacPermBadge" class="tag hidden">--</span>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button id="svcStartBtn" class="btn btn-xs btn-primary">启动服务</button>
-            <button id="svcStopBtn" class="btn btn-xs btn-danger-outline hidden">停止服务</button>
-            <button id="restartHostBtn" class="btn btn-xs btn-outline">重载服务</button>
-          </div>
-        </div>
-
-        <!-- Ephemeral Pairing Panel (collapsed unless pairing is active) -->
-        <div id="pairingCard" class="card pairing-card hidden">
-          <div class="pairing-head">
-            <div>
-              <div class="utility-title-row">
-                <span id="pairingStatusDot" class="dot dot-success"></span>
-                <span class="card-title">等待移动端配对</span>
-                <span id="pairingCountdownTag" class="tag tag-success mono">03:00</span>
-                <span id="pairingAttemptsTag" class="tag">剩余 5/5 次机会</span>
-              </div>
-              <p id="pairingHintText" class="subtitle">打开「LDQ远程」→ 点击「配对电脑」，扫一扫下方二维码或输入配对码</p>
-            </div>
-            <div class="btn-row">
-              <button id="refreshPairingBtn" class="btn btn-xs btn-outline">换一组</button>
-              <button id="cancelPairingBtn" class="btn btn-xs btn-ghost">取消</button>
-            </div>
-          </div>
-
-          <div id="pairingBody" class="pairing-body">
-            <div class="qr-column">
-              <button id="pairingQrBtn" type="button" class="qr-frame" title="点击放大二维码">
-                <img id="pairingQrImg" alt="LDQ远程配对二维码" class="qr-img" />
-              </button>
-              <button id="zoomQrBtn" type="button" class="btn btn-xs btn-ghost qr-zoom-btn">点击放大二维码</button>
-            </div>
-            <div class="pin-panel">
-              <div class="pin-label">配对码</div>
-              <div class="pin-code-row">
-                <div id="pairingPinDisplay" class="pin-digits mono">----- -----</div>
-                <button id="copyPinBtn" class="btn btn-xs btn-outline">复制</button>
-              </div>
-              <div id="pairingFeedbackText" class="muted">配对完成后将自动把房间、强随机密钥与双向证书同步至移动设备，当前码自动作废。</div>
-            </div>
-          </div>
-
-          <div id="pairingSuccessBanner" class="pairing-success hidden">
-            <span class="dot dot-success"></span>
-            <span id="pairingSuccessText">✅ 配对成功</span>
-          </div>
-        </div>
-
-        <!-- Paired Devices List -->
-        <div class="card form-section clients-card">
-          <div class="log-header">
-            <div class="utility-title-row">
-              <span class="section-label">已配对设备 (<span id="clientCount">0</span>)</span>
-            </div>
-          </div>
-          <div id="clientList" class="client-list"></div>
-        </div>
-      </section>
-
-      <!-- TAB 2: Remote Client Control (Control other hosts via P2P/Relay RDP or DirectStream) -->
-      <section id="tab-remote" class="tab-panel active">
-        <header class="panel-header">
-          <h1>可控设备</h1>
-          <div class="header-actions">
             <button id="refreshRemoteStatusBtn" type="button" class="btn btn-outline">刷新</button>
-            <button id="openPairRemoteBtn" class="btn btn-primary">+ 配对新电脑</button>
+            <button id="openPairRemoteBtn" class="btn btn-primary">+ 添加设备</button>
           </div>
         </header>
+
+        <div id="localControlledCard" class="card controlled-card local-controlled-card hidden">
+          <div class="controlled-card-head">
+            <div class="controlled-title-wrap">
+              <span id="localControlledIcon" class="controlled-icon" aria-hidden="true"></span>
+              <span class="controlled-title">本机正在被控</span>
+              <span id="localControlledCountTag" class="tag tag-controlled hidden">1 台</span>
+            </div>
+            <button id="kickAllLocalControllersBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+          </div>
+          <div id="localControlledList" class="controlled-list local-controlled-list"></div>
+        </div>
 
         <div id="activeRemoteCard" class="card active-remote-card hidden">
           <div class="utility-head">
             <div class="utility-title-row">
               <span class="dot dot-success"></span>
-              <span id="activeRemoteTitle" class="card-title">已连接远端电脑</span>
+              <span id="activeRemoteTitle" class="card-title">已连接远端设备</span>
               <span id="activeRemoteModeTag" class="tag tag-success">--</span>
               <span id="activeRemoteRttInline" class="tag mono">--</span>
             </div>
@@ -196,6 +128,17 @@
         <div class="card form-section clients-card">
           <div id="remoteHostList" class="client-list"></div>
         </div>
+
+        <div id="legacyClientsCard" class="card form-section legacy-clients-card hidden">
+          <div id="legacyClientsHead" class="legacy-clients-head" title="点击展开或收起旧版单向设备">
+            <div class="legacy-clients-summary">
+              <span class="section-label">旧版被控列表 (<span id="clientCount">0</span>)</span>
+              <span class="muted legacy-clients-hint">重新配对后将移动至上方统一设备列表</span>
+            </div>
+            <button id="toggleLegacyClientsBtn" type="button" class="btn btn-xs btn-outline" aria-expanded="false">展开</button>
+          </div>
+          <div id="clientList" class="client-list legacy-client-list hidden"></div>
+        </div>
       </section>
 
       <!-- TAB 3: Global Relay Pool, Host Service Config, More Settings & Logs -->
@@ -209,6 +152,27 @@
         </header>
 
         <div class="settings-scroll">
+          <div class="card form-section host-service-status-card">
+            <div class="host-status-strip-inner">
+              <div class="host-status-main">
+                <div class="utility-title-row">
+                  <span id="svcDot" class="dot dot-warn"></span>
+                  <span class="card-title">本机被控服务</span>
+                  <span id="svcStateTag" class="tag">--</span>
+                  <span id="hostControlledTag" class="tag tag-controlled hidden">当前被控中</span>
+                  <span id="metricVddBadge" class="tag">--</span>
+                  <span id="metricMacPermBadge" class="tag hidden">--</span>
+                </div>
+                <div id="hostServiceSubline" class="switch-sub">后台被控服务状态与本地控制驱动状态</div>
+              </div>
+              <div class="btn-row">
+                <button id="svcStartBtn" class="btn btn-xs btn-primary">开启被控</button>
+                <button id="svcStopBtn" class="btn btn-xs btn-danger-outline hidden">停止</button>
+                <button id="restartHostBtn" class="btn btn-xs btn-outline">重载</button>
+              </div>
+            </div>
+          </div>
+
           <div class="card form-section">
             <div class="utility-head">
               <div>
@@ -573,18 +537,23 @@
     </div>
   </div>
 
-  <!-- Pair Other Host Modal (Android PairHostDialog style) -->
+  <!-- Unified Add Device Modal (Outbound Add Peer + Inbound My Pairing Code) -->
   <div id="pairRemoteModal" class="modal-backdrop hidden">
     <div class="card modal-card modal-card-pair">
       <div class="modal-header">
         <div>
-          <div class="card-title">配对其他远程电脑</div>
-          <p class="subtitle">在被控端「LDQ远程 → 本机被控」点击「添加配对设备」查看配对码</p>
+          <div class="card-title">添加设备</div>
+          <p class="subtitle">添加对方后自动双向入库，添加方默认可控对方，被控制权可随时开关</p>
         </div>
         <button id="pairRemoteCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
       </div>
 
-      <div class="modal-scroll">
+      <div id="addDeviceTabChips" class="chip-group" style="margin-bottom: 8px;">
+        <button type="button" class="chip selected" data-addtab="add-peer">添加对方设备</button>
+        <button type="button" class="chip" data-addtab="my-code">本机配对码</button>
+      </div>
+
+      <div id="pairAddPeerSection" class="modal-scroll">
         <div id="pairModeChips" class="chip-group">
           <button type="button" class="chip selected" data-mode="pin">输入配对码</button>
           <button type="button" class="chip" data-mode="qr">二维码链接 / URI</button>
@@ -633,16 +602,70 @@
           </label>
         </div>
 
+        <label id="pairAllowControlMeRow" class="switch-row dd-perm-card">
+          <div>
+            <div class="switch-title">同时允许对方控制本机</div>
+            <div class="switch-sub">默认关闭；配对成功后可在设备详情中随时开关</div>
+          </div>
+          <input id="pairAllowControlMeToggle" type="checkbox" />
+          <span class="slider-pill"></span>
+        </label>
+
         <div id="pairRemoteStatusBanner" class="inline-banner hidden">正在进行 P2P 打洞穿透并协商双向加密配对...</div>
         <div id="pairRemoteErrorBanner" class="inline-banner error hidden"></div>
       </div>
 
-      <div class="settings-footer" style="padding-top:10px;">
+      <div id="pairMyCodeSection" class="modal-scroll hidden">
+        <div id="pairingHostUnavailableTip" class="inline-banner hidden">请先在「我的设备」页顶部开启本机被控服务，再生成本机配对码</div>
+        <div id="pairingCard" class="pairing-card">
+          <div class="pairing-head">
+            <div>
+              <div class="utility-title-row">
+                <span id="pairingStatusDot" class="dot dot-success"></span>
+                <span class="card-title">本机配对码</span>
+                <span id="pairingCountdownTag" class="tag tag-success mono">03:00</span>
+                <span id="pairingAttemptsTag" class="tag">剩余 5/5 次机会</span>
+              </div>
+              <p id="pairingHintText" class="subtitle">在另一台设备打开「LDQ远程 → + 添加设备」，扫码或输入下方配对码即可完成双向绑定</p>
+            </div>
+            <div class="btn-row">
+              <button id="refreshPairingBtn" class="btn btn-xs btn-outline">换一组</button>
+            </div>
+          </div>
+
+          <div id="pairingBody" class="pairing-body">
+            <div class="qr-column">
+              <button id="pairingQrBtn" type="button" class="qr-frame" title="点击放大二维码">
+                <img id="pairingQrImg" alt="LDQ远程配对二维码" class="qr-img" />
+              </button>
+              <button id="zoomQrBtn" type="button" class="btn btn-xs btn-ghost qr-zoom-btn">点击放大二维码</button>
+            </div>
+            <div class="pin-panel">
+              <div class="pin-label">配对码</div>
+              <div class="pin-code-row">
+                <div id="pairingPinDisplay" class="pin-digits mono">----- -----</div>
+                <button id="copyPinBtn" class="btn btn-xs btn-outline">复制</button>
+              </div>
+              <div id="pairingFeedbackText" class="muted">对方成功配对后，将自动添加对方到本机列表（对方若允许被控即可双向远控）。</div>
+            </div>
+          </div>
+
+          <div id="pairingSuccessBanner" class="pairing-success hidden">
+            <span class="dot dot-success"></span>
+            <span id="pairingSuccessText">✅ 配对成功</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="pairAddPeerFooter" class="settings-footer" style="padding-top:10px;">
         <button id="pairRemoteOpenManualBtn" type="button" class="btn btn-ghost">改用手动配置</button>
         <div class="btn-row">
           <button id="pairRemoteCancelBtn" type="button" class="btn btn-outline">取消</button>
           <button id="pairRemoteSubmitBtn" type="button" class="btn btn-primary">开始配对</button>
         </div>
+      </div>
+      <div id="pairMyCodeFooter" class="inline-end hidden" style="padding-top:10px;">
+        <button id="pairMyCodeCloseBtn" type="button" class="btn btn-outline">关闭</button>
       </div>
     </div>
   </div>
@@ -651,6 +674,7 @@
   <div id="deviceDetailModal" class="modal-backdrop hidden">
     <div class="device-detail-modal-card" role="dialog" aria-modal="true" aria-labelledby="ddName">
       <div id="ddHeroTrigger" class="dd-hero" role="button" tabindex="0">
+        <img id="ddHeroBgImg" class="dd-hero-bg" alt="" aria-hidden="true" />
         <img id="ddHeroImg" class="dd-hero-img" alt="设备桌面预览" />
         <div class="dd-hero-grad-top"></div>
         <div class="dd-hero-grad-bottom"></div>
@@ -681,7 +705,7 @@
             <button id="ddKickAllBtn" type="button" class="btn btn-xs btn-outline controlled-kick-all-btn">断开全部</button>
           </div>
           <button id="ddControlledToggle" type="button" class="controlled-summary-row">
-            <span id="ddControlledSummary">当前有 1 台设备正在控制此电脑</span>
+            <span id="ddControlledSummary">当前有 1 台设备正在控制此设备</span>
             <span id="ddControlledArrow" class="controlled-arrow" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </span>
@@ -699,6 +723,15 @@
             <span id="ddConnValue" class="dd-summary-value">RDP · P2P</span>
           </div>
         </div>
+
+        <label id="ddAllowControlRow" class="switch-row dd-perm-card hidden">
+          <div>
+            <div class="switch-title">允许该设备控制本机</div>
+            <div id="ddAllowControlDesc" class="switch-sub">关闭后对方仍可见本机在线，但无法发起远控或文件传输</div>
+          </div>
+          <input id="ddAllowControlToggle" type="checkbox" />
+          <span class="slider-pill"></span>
+        </label>
 
         <div id="ddTilesRow" class="dd-tiles-row">
           <button type="button" class="dd-tile" data-tile="DISPLAY">
@@ -786,7 +819,7 @@
     <div class="card modal-card modal-card-wide">
       <div class="modal-header">
         <div>
-          <div id="remoteEditorTitle" class="card-title">编辑被控端电脑配置</div>
+          <div id="remoteEditorTitle" class="card-title">编辑被控设备配置</div>
           <p id="remoteEditorSubtitle" class="subtitle">隧道凭据、RDP 登录信息与显示配置</p>
         </div>
         <button id="remoteEditorCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
@@ -804,7 +837,7 @@
             <button id="reKickAllBtn" type="button" class="btn btn-xs btn-outline controlled-kick-all-btn">断开全部</button>
           </div>
           <button id="reControlledToggle" type="button" class="controlled-summary-row">
-            <span id="reControlledSummary">当前有 1 台设备正在控制此电脑</span>
+            <span id="reControlledSummary">当前有 1 台设备正在控制此设备</span>
             <span id="reControlledArrow" class="controlled-arrow" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </span>
@@ -904,7 +937,7 @@
             </div>
             <div class="add-client-row" style="align-items:flex-end;">
               <label class="field" style="flex:1;">
-                <span>被控电脑证书指纹</span>
+                <span>被控设备证书指纹</span>
                 <input id="rePeerFpInput" type="text" class="mono-small" placeholder="留空将在首次安全连接后自动锁定" />
               </label>
               <button id="reClearFpBtn" type="button" class="btn btn-outline">清除</button>
@@ -914,7 +947,7 @@
 
         <div id="reDirectTcpSection" class="form-row two-col hidden">
           <label class="field">
-            <span>被控电脑 IP / 域名</span>
+            <span>被控设备 IP / 域名</span>
             <input id="reHostInput" type="text" placeholder="例如 192.168.1.10（非中转服务器地址）" />
           </label>
           <label class="field">

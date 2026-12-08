@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -90,9 +92,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import com.freerdp.freerdpcore.services.LibFreeRDP
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.host.AndroidHostUiState
+import com.ldq.rdp.host.buildUnifiedAndroidDevices
 import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.update.AndroidUpdateInfo
 import com.ldq.rdp.update.AppUpdateRepository
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
@@ -106,9 +112,11 @@ import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.rdp.FloatingWindowGeometry
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
+import com.ldq.rdp.tunnel.HostTrustedClient
 import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStatusSnapshot
@@ -142,6 +150,7 @@ import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
 import com.ldq.rdp.ui.theme.SurfaceBase
 import com.ldq.rdp.ui.theme.SurfaceElevated
+import com.ldq.rdp.ui.theme.SurfaceSubtle
 import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
@@ -159,8 +168,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun HomeScreen(modifier: Modifier = Modifier) {
+fun HomeScreen(
+  modifier: Modifier = Modifier,
+  initialOpenAndroidHost: Boolean = false,
+  onConsumeOpenAndroidHost: () -> Unit = {},
+) {
   val context = LocalContext.current
+  val configuration = LocalConfiguration.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val repository = remember { ProfileRepository(context) }
   val nativeResolution = remember(context) { DeviceDisplayResolver.detectLandscapeResolution(context) }
@@ -185,6 +199,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   var showAddDialog by rememberSaveable { mutableStateOf(false) }
   var showPairDialog by rememberSaveable { mutableStateOf(false) }
   var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
+  var showAndroidHostScreen by rememberSaveable { mutableStateOf(false) }
   var startSettingsWithAddDraft by rememberSaveable { mutableStateOf(false) }
   val detailProfile = detailProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val standaloneFileTransferProfile =
@@ -238,6 +253,60 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   val hasActiveSession by RemoteSessionCoordinator.hasActiveSession.collectAsStateWithLifecycle()
   val activeSessionProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
   val isFloatingMode by RemoteSessionCoordinator.isFloatingMode.collectAsStateWithLifecycle()
+  val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
+  val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
+
+  fun launchSessionForProfile(target: ConnectionProfile, isAlreadyLive: Boolean) {
+    if (isAlreadyLive) {
+      if (isFloatingMode) {
+        RemoteSessionCoordinator.revealFloatingPopupIfDocked()
+      } else {
+        RemoteSessionCoordinator.launchFullscreenFromFloating(context)
+      }
+      return
+    }
+    val hasOverlay = Settings.canDrawOverlays(context)
+    overlayEnabled = hasOverlay
+    if (
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = target.isAndroidHost,
+        smallestScreenWidthDp = configuration.smallestScreenWidthDp,
+        hasOverlayPermission = hasOverlay,
+      )
+    ) {
+      if (RemoteSessionCoordinator.startInFloatingWindow(context, target)) {
+        return
+      }
+    } else if (
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = target.isAndroidHost,
+        smallestScreenWidthDp = configuration.smallestScreenWidthDp,
+        hasOverlayPermission = true,
+      ) && !hasOverlay
+    ) {
+      Toast.makeText(
+        context,
+        "未授予悬浮窗权限，本次以全屏打开；开启后将默认使用小窗控制安卓设备",
+        Toast.LENGTH_SHORT,
+      ).show()
+    }
+    context.startActivity(
+      RemoteSessionActivity.createIntent(context, target.id),
+      RemoteSessionActivity.createSmoothTransitionBundle(context),
+    )
+  }
+
+  LaunchedEffect(Unit) {
+    AndroidHostCoordinator.initialize(context)
+  }
+
+  LaunchedEffect(initialOpenAndroidHost) {
+    if (initialOpenAndroidHost) {
+      showSettingsScreen = false
+      showAndroidHostScreen = true
+      onConsumeOpenAndroidHost()
+    }
+  }
 
   fun decodeBitmapOrNull(bytes: ByteArray?): ImageBitmap? {
     if (bytes == null || bytes.isEmpty()) return null
@@ -330,12 +399,56 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         hostStatuses = nextStatuses
         var updatedProfilesList: List<ConnectionProfile>? = null
         val nextProfiles = profiles.map { p ->
-          val discoveredOs = normalizeHostOs(snapshotMap[p.id]?.hostOs)
-          if (discoveredOs.isNotBlank() && discoveredOs != normalizeHostOs(p.hostOs)) {
-            val isMac = discoveredOs == "darwin"
+          val st = snapshotMap[p.id]
+          val discoveredOs = normalizeHostOs(st?.hostOs)
+          val discoveredSW = st?.screenWidth?.coerceAtLeast(0) ?: 0
+          val discoveredSH = st?.screenHeight?.coerceAtLeast(0) ?: 0
+          val nextOs = discoveredOs.ifBlank { normalizeHostOs(p.hostOs) }
+          val nextSW = if (discoveredSW > 0 && discoveredSH > 0) discoveredSW else p.hostScreenWidth
+          val nextSH = if (discoveredSW > 0 && discoveredSH > 0) discoveredSH else p.hostScreenHeight
+          val switchedToAndroid = nextOs == "android" && normalizeHostOs(p.hostOs) != "android"
+          val nextAndroidMode = if (nextOs == "android") {
+            if (switchedToAndroid) AndroidResolutionPolicy.MODE_AUTO
+            else AndroidResolutionPolicy.normalizeMode(p.androidResolutionMode)
+          } else {
+            p.androidResolutionMode
+          }
+          val (nextW, nextH) = if (nextOs == "android") {
+            if (nextAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
+              0 to 0
+            } else if (nextSW > 0 && nextSH > 0) {
+              AndroidResolutionPolicy.computeTierDimensions(nextSW, nextSH, nextAndroidMode)
+            } else {
+              p.width to p.height
+            }
+          } else {
+            p.width to p.height
+          }
+          val isStreamOnly = nextOs == "darwin" || nextOs == "android"
+          val nextProto = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
+          if (normalizeHostOs(p.hostOs) != nextOs ||
+            p.sessionProtocol != nextProto ||
+            p.hostScreenWidth != nextSW ||
+            p.hostScreenHeight != nextSH ||
+            p.androidResolutionMode != nextAndroidMode ||
+            p.width != nextW ||
+            p.height != nextH
+          ) {
             p.copy(
-              hostOs = discoveredOs,
-              sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else p.sessionProtocol,
+              hostOs = nextOs,
+              hostScreenWidth = nextSW,
+              hostScreenHeight = nextSH,
+              androidResolutionMode = nextAndroidMode,
+              sessionProtocol = nextProto,
+              width = nextW,
+              height = nextH,
+              useVirtualDisplay = if (switchedToAndroid) false else p.useVirtualDisplay,
+              privacyScreen = if (switchedToAndroid) false else p.privacyScreen,
+              autoUnlockWindows = if (switchedToAndroid) false else p.autoUnlockWindows,
+              lockOnDisconnect = if (switchedToAndroid) false else p.lockOnDisconnect,
+              androidKeepUnlocked = if (nextOs != "android" || switchedToAndroid) false else p.androidKeepUnlocked,
+              androidDimScreen = if (nextOs != "android" || switchedToAndroid) false else p.androidDimScreen,
+              touchInputMode = if (switchedToAndroid) TouchInputMode.DIRECT_TOUCH else p.touchInputMode,
             )
           } else {
             p
@@ -563,6 +676,17 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     }
   }
 
+  LaunchedEffect(hostProfileSyncSeq) {
+    if (hostProfileSyncSeq > 0L) {
+      val reloaded = repository.loadProfiles()
+      profiles = reloaded
+      relayPoolState = repository.loadRelayPoolState()
+      hostStatuses = repository.loadCachedHostStatuses(reloaded.map { it.id }.toSet(), localFingerprint)
+      coroutineScope.launch { reloadCachedWallpapers(reloaded) }
+      triggerProbeAndWallpaperSync(reloaded, forceImmediate = true)
+    }
+  }
+
   LaunchedEffect(pairingSuccessMessage) {
     if (!pairingSuccessMessage.isNullOrBlank()) {
       delay(6_000L)
@@ -595,6 +719,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         multiControlEnabled = RdpAccessibilityService.isSamsungMultiControlEnabled(context)
         overlayEnabled = Settings.canDrawOverlays(context)
         canInstallApks = AppUpdateRepository.canRequestPackageInstalls(context)
+        AndroidHostCoordinator.refreshCapabilities(context)
+        AndroidHostCoordinator.refreshTrustedClients(context)
+        AndroidHostCoordinator.syncStandbyOnForeground(context)
         relayPoolState = repository.loadRelayPoolState()
         val reloaded = repository.loadProfiles()
         profiles = reloaded
@@ -633,8 +760,52 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     }.onFailure { openAccessibilitySettings() }
     Unit
   }
+  val openOverlaySettings = {
+    runCatching {
+      context.startActivity(
+        Intent(
+          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+          Uri.parse("package:${context.packageName}"),
+        )
+      )
+    }
+    Unit
+  }
 
-  if (showSettingsScreen) {
+  val unifiedVm = remember(
+    profiles,
+    hostStatuses,
+    activeSessionProfile?.id,
+    hasActiveSession,
+    androidHostState.trustedClients,
+  ) {
+    buildUnifiedAndroidDevices(
+      profiles = profiles,
+      hostStatuses = hostStatuses,
+      activeSessionProfileId = activeSessionProfile?.id,
+      hasActiveSession = hasActiveSession,
+      trustedClients = androidHostState.trustedClients,
+    )
+  }
+  val matchedClientByProfileId = remember(unifiedVm) {
+    unifiedVm.devices.mapNotNull { item -> item.matchedClient?.let { item.profile.id to it } }.toMap()
+  }
+
+  if (showAndroidHostScreen) {
+    AndroidHostScreen(
+      relayPool = relayPoolState.entries,
+      profiles = profiles,
+      onManageRelayPool = {
+        showAndroidHostScreen = false
+        startSettingsWithAddDraft = false
+        showSettingsScreen = true
+      },
+      onOpenAccessibilitySettings = openAccessibilitySettings,
+      onOpenAppDetailsSettings = openAppDetailsSettings,
+      onOpenOverlaySettings = openOverlaySettings,
+      onBack = { showAndroidHostScreen = false },
+    )
+  } else if (showSettingsScreen) {
     SettingsScreen(
       relayPool = relayPoolState.entries,
       profiles = profiles,
@@ -685,33 +856,18 @@ fun HomeScreen(modifier: Modifier = Modifier) {
           triggerProbeAndWallpaperSync(nextProfiles, forceImmediate = true)
         }
       },
-      onOpenAccessibilitySettings = {
-        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-      },
-      onOpenAppDetailsSettings = {
-        runCatching {
-          context.startActivity(
-            Intent(
-              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-              Uri.parse("package:${context.packageName}"),
-            )
-          )
-        }.onFailure {
-          runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        }
-      },
-      onOpenOverlaySettings = {
-        context.startActivity(
-          Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}"),
-          )
-        )
-      },
+      onOpenAccessibilitySettings = openAccessibilitySettings,
+      onOpenAppDetailsSettings = openAppDetailsSettings,
+      onOpenOverlaySettings = openOverlaySettings,
       onManualAddHost = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
         showAddDialog = true
+      },
+      onOpenAndroidHost = {
+        showSettingsScreen = false
+        startSettingsWithAddDraft = false
+        showAndroidHostScreen = true
       },
       onBack = {
         showSettingsScreen = false
@@ -761,8 +917,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       verticalArrangement = Arrangement.spacedBy(if (compactLayout) 14.dp else 16.dp),
     ) {
       HeaderBar(
+        compactLayout = compactLayout,
         warningSubtitle = engineWarning,
         hasUpdateBadge = updateInfo?.hasUpdate == true,
+        hostRunning = androidHostState.running,
+        onOpenAndroidHost = { showAndroidHostScreen = true },
         onPairHost = { showPairDialog = true },
         onOpenSettings = {
           startSettingsWithAddDraft = false
@@ -845,6 +1004,20 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         }
       }
 
+      if (androidHostState.running || androidHostState.starting || androidHostState.standbyActive) {
+        ActiveHostBanner(
+          hostState = androidHostState,
+          onManage = { showAndroidHostScreen = true },
+          onStop = {
+            if (androidHostState.hasMediaProjection) {
+              AndroidHostCoordinator.stopHost(context)
+            } else {
+              AndroidHostCoordinator.disableStandby(context)
+            }
+          },
+        )
+      }
+
       if (hasActiveSession && activeSessionProfile != null) {
         ActiveSessionBanner(
           profileName = activeSessionProfile?.name.orEmpty().ifBlank {
@@ -863,6 +1036,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       val performPullRefresh = {
         val reloaded = repository.loadProfiles()
         profiles = reloaded
+        AndroidHostCoordinator.refreshTrustedClients(context)
         coroutineScope.launch { reloadCachedWallpapers(reloaded) }
         triggerProbeAndWallpaperSync(reloaded, forceImmediate = true, userPullRefresh = true)
       }
@@ -905,7 +1079,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
           modifier = Modifier.fillMaxSize(),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          if (profiles.isEmpty()) {
+          if (profiles.isEmpty() && unifiedVm.legacyTrustedClients.isEmpty()) {
             item(key = "empty-state") {
               Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -926,7 +1100,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                     color = TextPrimary,
                   )
                   Text(
-                    text = "点击右上角「配对电脑」，扫码或输入配对码即可自动连接。",
+                    text = "点击右上角「+ 添加设备」，扫码或输入配对码即可完成双向添加。",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted,
                   )
@@ -939,7 +1113,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                       contentColor = AccentOnWhite,
                     ),
                   ) {
-                    Text("立即配对电脑", fontWeight = FontWeight.SemiBold)
+                    Text("立即添加设备", fontWeight = FontWeight.SemiBold)
                   }
                 }
               }
@@ -976,6 +1150,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
+                  matchedClient = matchedClientByProfileId[profile.id],
                   onOpenDetail = { openDeviceDetail(profile) },
                 )
               }
@@ -999,8 +1174,109 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
+                  matchedClient = matchedClientByProfileId[profile.id],
                   onOpenDetail = { openDeviceDetail(profile) },
                 )
+              }
+            }
+
+            if (unifiedVm.legacyTrustedClients.isNotEmpty()) {
+              item(key = "hdr-legacy-clients") {
+                Column(
+                  modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+                  verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  Text(
+                    text = "仅可控制本机（旧版单向） ${unifiedVm.legacyTrustedClients.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMuted,
+                  )
+                  Text(
+                    text = "重新配对一次后自动合并到上方列表",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                  )
+                }
+              }
+              items(unifiedVm.legacyTrustedClients, key = { "legacy-${it.fingerprint}" }) { client ->
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(12.dp),
+                  color = SurfaceBase,
+                  border = BorderStroke(1.dp, HairlineBorder),
+                ) {
+                  Column(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                      Column(
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                      ) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          Text(
+                            text = client.name.ifBlank {
+                              client.shortFingerprint.ifBlank { TunnelClientManager.shortFingerprint(client.fingerprint) }
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                          )
+                          if (client.controlDenied) {
+                            MinimalTag("禁止控制本机", textColor = StatusWarning)
+                          }
+                        }
+                        Text(
+                          text = client.shortFingerprint.ifBlank {
+                            TunnelClientManager.shortFingerprint(client.fingerprint)
+                          },
+                          style = MaterialTheme.typography.labelSmall,
+                          fontFamily = FontFamily.Monospace,
+                          color = TextMuted,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                      OutlinedButton(
+                        onClick = { AndroidHostCoordinator.unpinTrustedClient(client.fingerprint) },
+                        modifier = Modifier.height(30.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                      ) {
+                        Text(
+                          text = "移除",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = StatusDanger,
+                          maxLines = 1,
+                          softWrap = false,
+                        )
+                      }
+                    }
+                    HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+                    MinimalSwitchRow(
+                      title = "允许控制本机",
+                      checked = !client.controlDenied,
+                      onCheckedChange = { allowed ->
+                        AndroidHostCoordinator.setClientControlAllowed(context, client.fingerprint, allowed)
+                      },
+                    )
+                  }
+                }
               }
             }
           }
@@ -1034,17 +1310,12 @@ fun HomeScreen(modifier: Modifier = Modifier) {
   detailProfile?.let { currentDetail ->
     val isLive = hasActiveSession && activeSessionProfile?.id == currentDetail.id
     val currentStatus = hostStatuses[currentDetail.id]
+    val peerControlDenied = !isLive && currentStatus?.online == true && currentStatus.controlDenied
+    val matchedClient = matchedClientByProfileId[currentDetail.id]
     val launchDetailSession = {
       editingDetailSection = null
       detailProfileId = null
-      if (isLive) {
-        RemoteSessionCoordinator.launchFullscreenFromFloating(context)
-      } else {
-        context.startActivity(
-          RemoteSessionActivity.createIntent(context, currentDetail.id),
-          RemoteSessionActivity.createSmoothTransitionBundle(context),
-        )
-      }
+      launchSessionForProfile(currentDetail, isAlreadyLive = isLive)
     }
     DeviceDetailDialog(
       profile = currentDetail,
@@ -1057,6 +1328,12 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       kickFeedbackIsError = kickFeedbackIsError,
       wallpaperBitmap = wallpapers[currentDetail.id],
       wallpaperError = wallpaperErrors[currentDetail.id],
+      matchedClient = matchedClient,
+      onToggleAllowControlMe = matchedClient?.let { cli ->
+        { allowed ->
+          AndroidHostCoordinator.setClientControlAllowed(context, cli.fingerprint, allowed)
+        }
+      },
       onDismiss = {
         editingDetailSection = null
         kickFeedbackMessage = null
@@ -1064,6 +1341,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         detailProfileId = null
       },
       onConnect = {
+        if (peerControlDenied) {
+          return@DeviceDetailDialog
+        }
         val external = if (isLive) {
           emptyList()
         } else {
@@ -1079,6 +1359,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         }
       },
       onKickController = { sessionId ->
+        if (peerControlDenied) {
+          kickFeedbackIsError = true
+          kickFeedbackMessage = "对方未允许控制本机"
+          return@DeviceDetailDialog
+        }
         if (kickingSessionId == null) {
           kickingSessionId = sessionId.ifBlank { "__ALL__" }
           kickFeedbackMessage = null
@@ -1123,7 +1408,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         editingDetailSection = section
       },
       onOpenFileTransfer = {
-        if (canOpenStandaloneFileTransfer(currentDetail)) {
+        if (!peerControlDenied && canOpenStandaloneFileTransfer(currentDetail)) {
           editingDetailSection = null
           detailProfileId = null
           standaloneFileTransferProfileId = currentDetail.id
@@ -1209,13 +1494,9 @@ fun HomeScreen(modifier: Modifier = Modifier) {
       confirmButton = {
         Button(
           onClick = {
-            val targetId = takeoverTarget.id
             pendingTakeoverProfile = null
             pendingTakeoverControllers = emptyList()
-            context.startActivity(
-              RemoteSessionActivity.createIntent(context, targetId),
-              RemoteSessionActivity.createSmoothTransitionBundle(context),
-            )
+            launchSessionForProfile(takeoverTarget, isAlreadyLive = false)
           },
           colors = ButtonDefaults.buttonColors(
             containerColor = AccentWhite,
@@ -1244,10 +1525,21 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         val updated = repository.upsertPairedProfile(result)
         relayPoolState = repository.loadRelayPoolState()
         profiles = updated
+        AndroidHostCoordinator.refreshTrustedClients(context)
+        AndroidHostCoordinator.syncStandbyOnForeground(context)
         showPairDialog = false
-        pairingSuccessMessage = "已成功配对「${result.hostName.ifBlank { if (result.hostOs == "darwin") "Mac 主机" else "Windows 主机" }}」，点击设备卡片即可进入桌面"
+        pairingSuccessMessage = "已成功添加「${result.hostName.ifBlank { if (result.hostOs == "darwin") "Mac 主机" else if (result.hostOs == "android") "Android 设备" else "Windows 主机" }}」，点击设备卡片即可开始连接"
         coroutineScope.launch { reloadCachedWallpapers(updated) }
         triggerProbeAndWallpaperSync(updated, forceImmediate = true)
+      },
+      onInboundPaired = {
+        val reloaded = repository.loadProfiles()
+        profiles = reloaded
+        relayPoolState = repository.loadRelayPoolState()
+        AndroidHostCoordinator.refreshTrustedClients(context)
+        pairingSuccessMessage = "已完成双向配对，对方设备已自动添加到设备列表"
+        coroutineScope.launch { reloadCachedWallpapers(reloaded) }
+        triggerProbeAndWallpaperSync(reloaded, forceImmediate = true)
       },
       onOpenManualAdd = { showAddDialog = true },
     )
@@ -1287,8 +1579,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
 
 @Composable
 private fun HeaderBar(
+  compactLayout: Boolean,
   warningSubtitle: String?,
   hasUpdateBadge: Boolean = false,
+  hostRunning: Boolean = false,
+  onOpenAndroidHost: () -> Unit,
   onPairHost: () -> Unit,
   onOpenSettings: () -> Unit,
 ) {
@@ -1298,23 +1593,27 @@ private fun HeaderBar(
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Column(
-      modifier = Modifier.weight(1f).padding(end = 12.dp),
+      modifier = Modifier.weight(1f).padding(end = 8.dp),
       verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
       Row(
         verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         Text(
           text = "LDQ远程",
           style = MaterialTheme.typography.headlineMedium,
           fontWeight = FontWeight.SemiBold,
           color = TextPrimary,
+          maxLines = 1,
+          softWrap = false,
         )
         Text(
           text = "v${BuildConfig.VERSION_NAME}",
           style = MaterialTheme.typography.labelMedium,
           color = TextMuted,
+          maxLines = 1,
+          softWrap = false,
           modifier = Modifier.padding(bottom = 3.dp),
         )
       }
@@ -1330,26 +1629,53 @@ private fun HeaderBar(
     }
 
     Row(
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       OutlinedButton(
-        onClick = onOpenSettings,
-        modifier = Modifier.height(38.dp),
+        onClick = onOpenAndroidHost,
+        modifier = Modifier.height(36.dp),
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, HairlineBorder),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+        border = BorderStroke(
+          1.dp,
+          if (hostRunning) StatusSuccess.copy(alpha = 0.55f) else HairlineBorder,
+        ),
+        contentPadding = PaddingValues(horizontal = if (compactLayout) 10.dp else 12.dp, vertical = 0.dp),
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          if (hostRunning) {
+            StatusDot(color = StatusSuccess)
+          }
+          Text(
+            text = "被控端",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (hostRunning) TextPrimary else TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+
+      OutlinedButton(
+        onClick = onOpenSettings,
+        modifier = Modifier.height(36.dp),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, HairlineBorder),
+        contentPadding = PaddingValues(horizontal = if (compactLayout) 10.dp else 12.dp, vertical = 0.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
           if (hasUpdateBadge) {
             StatusDot(color = StatusSuccess)
           }
           Text(
             text = "设置",
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelMedium,
             color = TextSecondary,
             maxLines = 1,
             softWrap = false,
@@ -1359,21 +1685,107 @@ private fun HeaderBar(
 
       Button(
         onClick = onPairHost,
-        modifier = Modifier.height(38.dp),
+        modifier = Modifier.height(36.dp),
         shape = RoundedCornerShape(10.dp),
         colors = ButtonDefaults.buttonColors(
           containerColor = AccentWhite,
           contentColor = AccentOnWhite,
         ),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 0.dp),
       ) {
         Text(
-          text = "+ 配对电脑",
-          style = MaterialTheme.typography.labelLarge,
+          text = if (compactLayout) "+ 添加" else "+ 添加设备",
+          style = MaterialTheme.typography.labelMedium,
           fontWeight = FontWeight.SemiBold,
           maxLines = 1,
           softWrap = false,
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ActiveHostBanner(
+  hostState: AndroidHostUiState,
+  onManage: () -> Unit,
+  onStop: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(12.dp),
+    color = SurfaceBase,
+    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.45f)),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 10.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier.weight(1f).padding(end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        StatusDot(
+          color = when {
+            hostState.awaitingConsentFrom.isNotBlank() || hostState.standbyPausedLocked || hostState.autoDegradedFromControl -> StatusWarning
+            else -> StatusSuccess
+          },
+        )
+        val detail = when {
+          hostState.awaitingConsentFrom.isNotBlank() -> "等待确认 ${hostState.awaitingConsentFrom}"
+          hostState.controllers.isNotEmpty() && hostState.autoDegradedFromControl && hostState.accessibilityNeedsRestart ->
+            "已连接 ${hostState.controllers.size} 台控制端 · 无障碍掉线(仅共享)"
+          hostState.controllers.isNotEmpty() -> "已连接 ${hostState.controllers.size} 台控制端"
+          hostState.autoDegradedFromControl && hostState.accessibilityNeedsRestart -> "无障碍掉线 · 已降级仅共享"
+          hostState.hasMediaProjection -> "${hostState.effectiveMode.label} · 共享就绪"
+          hostState.standbyPausedLocked -> "已锁屏休眠"
+          else -> "轻待机在线 · ${hostState.effectiveMode.label}"
+        }
+        val titlePrefix = when {
+          hostState.starting -> "被控端启动中..."
+          hostState.hasMediaProjection -> "本机被控端共享中 · $detail"
+          else -> "本机被控端待机中 · $detail"
+        }
+        Text(
+          text = titlePrefix,
+          style = MaterialTheme.typography.titleSmall,
+          color = TextPrimary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(
+          onClick = onStop,
+          modifier = Modifier.height(32.dp),
+          shape = RoundedCornerShape(8.dp),
+          border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = if (hostState.hasMediaProjection) "停止" else "下线",
+            style = MaterialTheme.typography.labelMedium,
+            color = StatusDanger,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        Button(
+          onClick = onManage,
+          modifier = Modifier.height(32.dp),
+          shape = RoundedCornerShape(8.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+          Text("管理", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+        }
       }
     }
   }
@@ -1477,6 +1889,8 @@ internal fun formatDeviceDetailStatusLabel(
   probeStatus: HostProbeStatus?,
 ): String = when {
   isLiveSession -> "连接中"
+  isOnline && probeStatus?.controlDenied == true ->
+    if ((probeStatus.latencyMs) > 0L) "未允许控制 · ${probeStatus.latencyMs}ms" else "未允许控制"
   isOnline && (probeStatus?.latencyMs ?: 0L) > 0L -> "在线 · ${probeStatus!!.latencyMs}ms"
   isOnline -> "在线"
   isOffline -> "离线"
@@ -1486,12 +1900,20 @@ internal fun formatDeviceDetailStatusLabel(
   else -> "待配对"
 }
 
-internal fun formatDeviceDetailResolutionAndFps(profile: ConnectionProfile): Pair<String, String> =
-  if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-    "显示参数" to "${profile.width}×${profile.height} · ${profile.streamFps}fps"
-  } else {
-    "目标分辨率" to "${profile.width}×${profile.height}"
+internal fun formatDeviceDetailResolutionAndFps(profile: ConnectionProfile): Pair<String, String> = when {
+  profile.isAndroidHost -> {
+    val label = AndroidResolutionPolicy.formatSummaryLabel(
+      mode = profile.androidResolutionMode,
+      hostScreenWidth = profile.hostScreenWidth,
+      hostScreenHeight = profile.hostScreenHeight,
+    )
+    "显示参数" to "$label · ${profile.streamFps}fps"
   }
+  profile.sessionProtocol == SessionProtocol.DIRECT_STREAM -> {
+    "显示参数" to "${profile.width}×${profile.height} · ${profile.streamFps}fps"
+  }
+  else -> "目标分辨率" to "${profile.width}×${profile.height}"
+}
 
 internal fun formatDeviceDetailProtocolAndTransport(
   profile: ConnectionProfile,
@@ -1542,11 +1964,13 @@ private fun ProfileCard(
   localFingerprint: String,
   wallpaperBitmap: ImageBitmap?,
   compactThumb: Boolean,
+  matchedClient: HostTrustedClient? = null,
   onOpenDetail: () -> Unit,
 ) {
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val peerControlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val activeControllers = if (isOnline) {
     visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
@@ -1623,7 +2047,13 @@ private fun ProfileCard(
           ) {
             HostOsBadge(hostOs = cardHostOs, online = !isOffline)
             Text(
-              text = profile.name.ifBlank { if (cardHostOs == "darwin") "Mac 主机" else profile.fallbackDisplayName() },
+              text = profile.name.ifBlank {
+                when (cardHostOs) {
+                  "darwin" -> "Mac 主机"
+                  "android" -> "Android 设备"
+                  else -> profile.fallbackDisplayName()
+                }
+              },
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.SemiBold,
               color = if (isOffline) TextSecondary.copy(alpha = 0.78f) else TextPrimary,
@@ -1633,6 +2063,8 @@ private fun ProfileCard(
             )
             if (isLiveSession) {
               MinimalTag("连接中", textColor = StatusSuccess)
+            } else if (peerControlDenied) {
+              MinimalTag("未允许控制", textColor = StatusDanger)
             } else if (controlledBadge.isNotEmpty()) {
               MinimalTag(
                 text = controlledBadge,
@@ -1641,13 +2073,25 @@ private fun ProfileCard(
               )
             }
           }
-          Text(
-            text = summaryLine,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (isOffline) TextMuted else TextSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text = summaryLine,
+              style = MaterialTheme.typography.bodySmall,
+              color = if (isOffline) TextMuted else TextSecondary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (matchedClient != null) {
+              MinimalTag(
+                text = if (matchedClient.controlDenied) "禁止控制本机" else "可控制本机",
+                textColor = if (matchedClient.controlDenied) StatusWarning else StatusSuccess,
+              )
+            }
+          }
         }
       }
 
@@ -1902,6 +2346,8 @@ private fun DeviceDetailDialog(
   kickFeedbackIsError: Boolean,
   wallpaperBitmap: ImageBitmap?,
   wallpaperError: String?,
+  matchedClient: HostTrustedClient? = null,
+  onToggleAllowControlMe: ((Boolean) -> Unit)? = null,
   onDismiss: () -> Unit,
   onConnect: () -> Unit,
   onKickController: (sessionId: String) -> Unit,
@@ -1912,8 +2358,9 @@ private fun DeviceDetailDialog(
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
+  val peerControlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
-  val heroConnectEnabled = isLiveSession || isOnline
+  val heroConnectEnabled = (isLiveSession || isOnline) && !peerControlDenied
   val isProbingNow = isProbing && !isLiveSession
   val detailHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
@@ -1934,6 +2381,7 @@ private fun DeviceDetailDialog(
     probeStatus = probeStatus,
   )
   val statusColor = when {
+    peerControlDenied -> StatusDanger
     isOnline -> StatusSuccess
     isProbingNow -> StatusWarning
     isOffline -> TextMuted
@@ -2024,7 +2472,13 @@ private fun DeviceDetailDialog(
             ) {
               HostOsBadge(hostOs = detailHostOs, online = !isOffline, onDarkOverlay = true)
               Text(
-                text = profile.name.ifBlank { if (detailHostOs == "darwin") "Mac 主机" else profile.fallbackDisplayName() },
+                text = profile.name.ifBlank {
+                  when (detailHostOs) {
+                    "darwin" -> "Mac 主机"
+                    "android" -> "Android 设备"
+                    else -> profile.fallbackDisplayName()
+                  }
+                },
                 style = MaterialTheme.typography.titleSmall.copy(
                   shadow = Shadow(
                     color = Color.Black.copy(alpha = 0.72f),
@@ -2061,6 +2515,7 @@ private fun DeviceDetailDialog(
           ) {
             val heroActionLabel = when {
               isLiveSession -> "回到远程桌面"
+              peerControlDenied -> "对方未允许控制"
               isOnline -> "进入桌面"
               isProbingNow -> "正在检测…"
               else -> "设备离线"
@@ -2141,7 +2596,7 @@ private fun DeviceDetailDialog(
                   }
                   OutlinedButton(
                     onClick = { onKickController("") },
-                    enabled = kickingSessionId == null,
+                    enabled = kickingSessionId == null && !peerControlDenied,
                     modifier = Modifier.height(28.dp),
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, palette.controlledAccent.copy(alpha = 0.55f)),
@@ -2166,7 +2621,7 @@ private fun DeviceDetailDialog(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = "当前有 ${activeControllers.size} 台设备正在控制此电脑",
+                    text = "当前有 ${activeControllers.size} 台设备正在控制此设备",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.controlledSummaryText,
                   )
@@ -2237,7 +2692,7 @@ private fun DeviceDetailDialog(
                         Spacer(modifier = Modifier.width(6.dp))
                         OutlinedButton(
                           onClick = { onKickController(ctrl.sessionId) },
-                          enabled = kickingSessionId == null,
+                          enabled = kickingSessionId == null && !peerControlDenied,
                           modifier = Modifier.height(28.dp),
                           shape = RoundedCornerShape(8.dp),
                           border = BorderStroke(1.dp, BorderStrong),
@@ -2301,6 +2756,28 @@ private fun DeviceDetailDialog(
             }
           }
 
+          if (matchedClient != null && onToggleAllowControlMe != null) {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(12.dp),
+              color = SurfaceElevated,
+              border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+              Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                MinimalSwitchRow(
+                  title = "允许该设备控制本机",
+                  subtitle = if (matchedClient.controlDenied) {
+                    "已禁止：对方可看到本机在线，但无法发起远控或文件传输"
+                  } else {
+                    "已允许：对方可发起远程控制与文件传输"
+                  },
+                  checked = !matchedClient.controlDenied,
+                  onCheckedChange = onToggleAllowControlMe,
+                )
+              }
+            }
+          }
+
           if (wallpaperBitmap == null && !wallpaperError.isNullOrBlank()) {
             Surface(
               modifier = Modifier.fillMaxWidth(),
@@ -2309,7 +2786,7 @@ private fun DeviceDetailDialog(
               border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.40f)),
             ) {
               Text(
-                text = "壁纸同步失败：$wallpaperError。若连接失效或密钥变更，请在首页点「配对电脑」输入配对码重新配对。",
+                text = "壁纸同步失败：$wallpaperError。若连接失效或密钥变更，请在首页点「配对设备」输入配对码重新配对。",
                 style = MaterialTheme.typography.bodySmall,
                 color = StatusWarning,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -2400,8 +2877,10 @@ private class ProfileEditorFormState(
 ) {
   var name by mutableStateOf(initial.name)
   val isMacOsHost: Boolean = initial.isMacOsHost
+  val isAndroidHost: Boolean = initial.isAndroidHost
+  val isStreamOnlyHost: Boolean = initial.isStreamOnlyHost
   var sessionProtocol by mutableStateOf(
-    if (initial.isMacOsHost) SessionProtocol.DIRECT_STREAM else initial.sessionProtocol,
+    if (initial.isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else initial.sessionProtocol,
   )
   var transportMode by mutableStateOf(
     if (initial.sessionProtocol == SessionProtocol.DIRECT_STREAM && initial.transportMode == TransportMode.DIRECT_TCP) {
@@ -2442,6 +2921,9 @@ private class ProfileEditorFormState(
   var domain by mutableStateOf(initial.domain)
   var width by mutableIntStateOf(initial.width)
   var height by mutableIntStateOf(initial.height)
+  var hostScreenWidth by mutableIntStateOf(initial.hostScreenWidth)
+  var hostScreenHeight by mutableIntStateOf(initial.hostScreenHeight)
+  var androidResolutionMode by mutableStateOf(AndroidResolutionPolicy.normalizeMode(initial.androidResolutionMode))
   var streamFps by mutableIntStateOf(initial.streamFps)
   var unifiedScalePercent by mutableIntStateOf(initial.resolvedUnifiedScale())
   var codecMode by mutableStateOf(initial.codecMode)
@@ -2492,7 +2974,7 @@ private class ProfileEditorFormState(
     val resolvedServer = expandedPoolEntries.joinToString(",") { it.addr }.ifBlank { fallbackServerStr }
     val resolvedRoom = tunnelRoom.trim().ifBlank { "win-pc" }
     val effective = effectiveTransport()
-    val effectiveProtocol = if (isMacOsHost) SessionProtocol.DIRECT_STREAM else sessionProtocol
+    val effectiveProtocol = if (isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else sessionProtocol
     val resolvedHost = if (effective == TransportMode.DIRECT_TCP) {
       host.trim()
     } else {
@@ -2522,6 +3004,9 @@ private class ProfileEditorFormState(
       sessionProtocol = effectiveProtocol,
       width = width,
       height = height,
+      hostScreenWidth = hostScreenWidth,
+      hostScreenHeight = hostScreenHeight,
+      androidResolutionMode = if (isAndroidHost) AndroidResolutionPolicy.normalizeMode(androidResolutionMode) else initial.androidResolutionMode,
       streamFps = streamFps,
       codecMode = codecMode,
       targetBitrateMbps = targetBitrateMbps,
@@ -2571,20 +3056,71 @@ private fun ProfileSectionEditorFields(
   when (section) {
     ProfileSettingsSection.DISPLAY -> {
       Text("分辨率", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-      FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        resolutionPresets.forEach { preset ->
-          MinimalChip(
-            label = preset.editorLabel,
-            selected = form.width == preset.width && form.height == preset.height,
-            onClick = {
-              form.width = preset.width
-              form.height = preset.height
-            },
+      if (form.isAndroidHost) {
+        val androidOptions = remember(form.hostScreenWidth, form.hostScreenHeight) {
+          AndroidResolutionPolicy.buildOptions(
+            hostScreenWidth = form.hostScreenWidth,
+            hostScreenHeight = form.hostScreenHeight,
+            forHostDevice = false,
           )
+        }
+        val effectiveAndroidMode = remember(form.androidResolutionMode, form.hostScreenWidth, form.hostScreenHeight) {
+          AndroidResolutionPolicy.resolveEffectiveOptionMode(
+            storedMode = form.androidResolutionMode,
+            hostScreenWidth = form.hostScreenWidth,
+            hostScreenHeight = form.hostScreenHeight,
+          )
+        }
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          androidOptions.forEach { opt ->
+            MinimalChip(
+              label = opt.label,
+              selected = effectiveAndroidMode == opt.mode,
+              onClick = {
+                form.androidResolutionMode = opt.mode
+                form.width = opt.width
+                form.height = opt.height
+              },
+            )
+          }
+        }
+        val androidHint = remember(effectiveAndroidMode, form.hostScreenWidth, form.hostScreenHeight) {
+          if (effectiveAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
+            "根据当前显示窗口与横竖屏比例自适应调节清晰度"
+          } else {
+            val summary = AndroidResolutionPolicy.formatSummaryLabel(
+              mode = effectiveAndroidMode,
+              hostScreenWidth = form.hostScreenWidth,
+              hostScreenHeight = form.hostScreenHeight,
+            )
+            "目标输出：$summary（始终保持被控端屏幕比例）"
+          }
+        }
+        Text(
+          text = androidHint,
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+      } else {
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          resolutionPresets.forEach { preset ->
+            MinimalChip(
+              label = preset.editorLabel,
+              selected = form.width == preset.width && form.height == preset.height,
+              onClick = {
+                form.width = preset.width
+                form.height = preset.height
+              },
+            )
+          }
         }
       }
       if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
@@ -2618,30 +3154,32 @@ private fun ProfileSectionEditorFields(
           }
         }
       }
-      Text(
-        text = if (form.unifiedScalePercent <= 0) {
-          if (form.sessionProtocol == SessionProtocol.RDP) {
-            "显示缩放：默认 (100%)"
+      if (!form.isAndroidHost) {
+        Text(
+          text = if (form.unifiedScalePercent <= 0) {
+            if (form.sessionProtocol == SessionProtocol.RDP) {
+              "显示缩放：默认 (100%)"
+            } else {
+              "显示缩放：默认（保持电脑设置）"
+            }
           } else {
-            "显示缩放：默认（保持电脑设置）"
+            "显示缩放：${form.unifiedScalePercent}%"
+          },
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
+            MinimalChip(
+              label = if (preset == 0) "默认" else "$preset%",
+              selected = form.unifiedScalePercent == preset,
+              onClick = { form.unifiedScalePercent = preset },
+            )
           }
-        } else {
-          "显示缩放：${form.unifiedScalePercent}%"
-        },
-        style = MaterialTheme.typography.labelMedium,
-        color = TextSecondary,
-      )
-      FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
-          MinimalChip(
-            label = if (preset == 0) "默认" else "$preset%",
-            selected = form.unifiedScalePercent == preset,
-            onClick = { form.unifiedScalePercent = preset },
-          )
         }
       }
       Text(
@@ -2667,7 +3205,7 @@ private fun ProfileSectionEditorFields(
         onValueChange = { form.targetBitrateMbps = it.roundToInt().coerceIn(1, 100) },
         valueRange = 1f..100f,
       )
-      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isAndroidHost) {
         MinimalSwitchRow(
           title = "虚拟屏模式",
           subtitle = if (form.isMacOsHost) {
@@ -2682,49 +3220,67 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.INPUT -> {
+      val orderedModes = if (form.isAndroidHost) {
+        listOf(TouchInputMode.DIRECT_TOUCH, TouchInputMode.FULLSCREEN_TOUCHPAD)
+      } else {
+        TouchInputMode.entries
+      }
       Text("触控手势模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
       FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        TouchInputMode.entries.forEach { mode ->
+        orderedModes.forEach { mode ->
+          val chipLabel = if (form.isAndroidHost) {
+            if (mode == TouchInputMode.DIRECT_TOUCH) "原生触控" else "触控板"
+          } else {
+            mode.displayName
+          }
           MinimalChip(
-            label = mode.displayName,
+            label = chipLabel,
             selected = form.touchInputMode == mode,
             onClick = { form.touchInputMode = mode },
           )
         }
       }
       Text(
-        text = if (form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
-          "单指移动 · 轻触左键 · 长按左键拖拽 · 双指轻触右键 / 滑动滚轮 / 捏合缩放 · 三指轻触中键 / 滑动切窗"
-        } else {
-          "指尖点击画面即左键绝对定位"
+        text = when {
+          form.isAndroidHost && form.touchInputMode == TouchInputMode.DIRECT_TOUCH ->
+            "手指与手写笔直接操作被控端屏幕，支持实时跟手拖动、长按与双指缩放；外接鼠标自动浮现光标"
+          form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD ->
+            "单指移动 · 轻触左键 · 长按左键拖拽 · 双指轻触右键 / 滑动滚轮 / 捏合缩放 · 三指轻触中键 / 滑动切窗"
+          else -> "指尖点击画面即左键绝对定位"
         },
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
       )
-      val sensTenths = (form.mouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
-      Text(
-        text = "指针移动灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
-        style = MaterialTheme.typography.labelMedium,
-        color = TextSecondary,
-      )
-      MinimalSlider(
-        value = form.mouseSensitivity,
-        onValueChange = { form.mouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
-        valueRange = 0.2f..2.5f,
-      )
-      MinimalSwitchRow(
-        title = "沉浸式鼠标",
-        subtitle = "锁定鼠标光标，防止滑至屏幕边缘误触系统手势",
-        checked = form.usePointerCapture,
-        onCheckedChange = { form.usePointerCapture = it },
-      )
+      if (!form.isAndroidHost || form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+        val sensTenths = (form.mouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
+        Text(
+          text = "指针移动灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
+          style = MaterialTheme.typography.labelMedium,
+          color = TextSecondary,
+        )
+        MinimalSlider(
+          value = form.mouseSensitivity,
+          onValueChange = { form.mouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
+          valueRange = 0.2f..2.5f,
+        )
+      }
+      if (!form.isAndroidHost) {
+        MinimalSwitchRow(
+          title = "沉浸式鼠标",
+          subtitle = "锁定鼠标光标，防止滑至屏幕边缘误触系统手势",
+          checked = form.usePointerCapture,
+          onCheckedChange = { form.usePointerCapture = it },
+        )
+      }
       MinimalSwitchRow(
         title = "全键盘按键拦截",
-        subtitle = if (form.isMacOsHost) {
+        subtitle = if (form.isAndroidHost) {
+          "远控焦点下接管外接键盘系统快捷键（如 Esc 返回、Win 回桌面）"
+        } else if (form.isMacOsHost) {
           "远控焦点下接管 Cmd / Option+Tab 组合键"
         } else {
           "远控焦点下接管 Win / Alt+Tab 组合键"
@@ -2778,7 +3334,13 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.SECURITY -> {
-      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      if (form.isAndroidHost) {
+        Text(
+          text = "Android 被控端的远程控制权限、仅共享/指点模式及悬浮窗光圈由被控端本机的「作为被控端」页面统一控制。",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+      } else if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
         MinimalSwitchRow(
           title = "隐私屏模式",
           subtitle = if (form.isMacOsHost) {
@@ -2836,7 +3398,7 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.NETWORK -> {
-      if (form.isMacOsHost) {
+      if (form.isStreamOnlyHost) {
         Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
         FlowRow(
           modifier = Modifier.fillMaxWidth(),
@@ -2850,7 +3412,7 @@ private fun ProfileSectionEditorFields(
           )
         }
         Text(
-          text = "macOS 主机使用原生低延迟视频串流",
+          text = if (form.isAndroidHost) "Android 被控端使用原生低延迟视频串流" else "macOS 主机使用原生低延迟视频串流",
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )
@@ -3070,7 +3632,7 @@ private fun ProfileSectionEditorFields(
             OutlinedTextField(
               value = form.peerCertFingerprint,
               onValueChange = { form.peerCertFingerprint = it },
-              label = { Text("电脑端证书指纹（自动锁定）") },
+              label = { Text("被控设备证书指纹（自动锁定）") },
               singleLine = true,
               colors = textFieldColors,
               modifier = Modifier.weight(1f),
@@ -3087,7 +3649,7 @@ private fun ProfileSectionEditorFields(
           OutlinedTextField(
             value = form.host,
             onValueChange = { form.host = it },
-            label = { Text("被控电脑 IP / 域名") },
+            label = { Text("被控设备 IP / 域名") },
             placeholder = { Text("例如 192.168.1.10（非中转服务器）") },
             singleLine = true,
             colors = textFieldColors,

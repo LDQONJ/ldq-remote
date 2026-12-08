@@ -18,6 +18,7 @@ import android.util.LruCache
 import android.view.Surface
 import androidx.core.graphics.createBitmap
 import com.ldq.rdp.input.RdpScancode
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
@@ -127,6 +128,10 @@ class DirectStreamEngine(
   @Volatile private var streamHeight: Int = 1080
   @Volatile private var captureWidth: Int = 1920
   @Volatile private var captureHeight: Int = 1080
+  @Volatile private var viewportWidth: Int = 0
+  @Volatile private var viewportHeight: Int = 0
+  @Volatile private var lastAutoSentViewportW: Int = 0
+  @Volatile private var lastAutoSentViewportH: Int = 0
   @Volatile private var activeIsHevc: Boolean = true
   @Volatile private var needIdrAfterConfig: Boolean = true
   @Volatile private var videoSeqGate = VideoSequenceGateState()
@@ -153,6 +158,7 @@ class DirectStreamEngine(
   private val sendExecutor = Executors.newSingleThreadExecutor()
   private val statsScheduler = Executors.newSingleThreadScheduledExecutor()
   private var statsFuture: ScheduledFuture<*>? = null
+  private var viewportSyncFuture: ScheduledFuture<*>? = null
 
   private val rxBytesCounter = AtomicLong(0L)
   private val txBytesCounter = AtomicLong(0L)
@@ -203,7 +209,69 @@ class DirectStreamEngine(
   private val pendingMovePacked = AtomicLong(-1L)
   private val moveDrainScheduled = AtomicBoolean(false)
 
+  fun updateViewportSize(width: Int, height: Int) {
+    if (width <= 0 || height <= 0) return
+    val changed = width != viewportWidth || height != viewportHeight
+    viewportWidth = width
+    viewportHeight = height
+    if (!changed) return
+    val cur = activeProfile ?: return
+    if (!cur.isAndroidHost || extendDisplayEnabled) return
+    if (AndroidResolutionPolicy.normalizeMode(cur.androidResolutionMode) != AndroidResolutionPolicy.MODE_AUTO) return
+    if (!videoInfoReceived || socket?.isConnected != true) return
+    if (abs(width - lastAutoSentViewportW) < 16 && abs(height - lastAutoSentViewportH) < 16) return
+    viewportSyncFuture?.cancel(false)
+    viewportSyncFuture = statsScheduler.schedule({
+      syncAndroidAutoViewport()
+    }, 260L, TimeUnit.MILLISECONDS)
+  }
+
+  private fun syncAndroidAutoViewport() {
+    val cur = activeProfile ?: return
+    if (!cur.isAndroidHost || extendDisplayEnabled) return
+    if (AndroidResolutionPolicy.normalizeMode(cur.androidResolutionMode) != AndroidResolutionPolicy.MODE_AUTO) return
+    if (!videoInfoReceived || socket?.isConnected != true) return
+    val vw = viewportWidth
+    val vh = viewportHeight
+    if (vw <= 0 || vh <= 0) return
+    if (abs(vw - lastAutoSentViewportW) < 16 && abs(vh - lastAutoSentViewportH) < 16) return
+    lastAutoSentViewportW = vw
+    lastAutoSentViewportH = vh
+    val (reqW, reqH, wireMode) = AndroidResolutionPolicy.resolveWireRequest(
+      mode = AndroidResolutionPolicy.MODE_AUTO,
+      hostScreenWidth = cur.hostScreenWidth,
+      hostScreenHeight = cur.hostScreenHeight,
+      viewportWidth = vw,
+      viewportHeight = vh,
+    )
+    val payload = DirectStreamProtocol.encodeVideoConfig(
+      width = reqW,
+      height = reqH,
+      fps = cur.streamFps.coerceIn(15, 120),
+      bitrateMbps = effectiveBitrateMbps(cur.targetBitrateMbps),
+      preferHevc = supportsHardwareHevc(),
+      useVirtualDisplay = false,
+      privacyScreen = false,
+      enableCursorCache = true,
+      redirectAudio = cur.redirectAudio,
+      lockOnDisconnect = false,
+      streamScalePercent = cur.streamScalePercent,
+      extendDisplay = false,
+      extendPlacement = extendPlacementCode,
+      blockHostInput = cur.blockHostInput,
+      androidResolutionMode = wireMode,
+    )
+    sendExecutor.execute {
+      if (socket?.isConnected == true) {
+        sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_CONFIG, payload)
+      }
+    }
+  }
+
   override fun attachSurface(surface: Surface?, width: Int, height: Int) {
+    if (surface != null && width > 0 && height > 0) {
+      updateViewportSize(width, height)
+    }
     synchronized(decoderLock) {
       val prevBound = boundCodecSurface
       this.surface = surface
@@ -492,11 +560,37 @@ class DirectStreamEngine(
         acquireLowLatencyWifiLock()
         socket = sock
         outStream = BufferedOutputStream(sock.getOutputStream(), 8192)
-        val (resolvedW, resolvedH) = DeviceDisplayResolver.normalizeStreamDimensions(
-          width = profile.width,
-          height = profile.height,
-          extendDisplay = extendDisplayEnabled,
-        )
+        val effAndroidHost = profile.isAndroidHost && !extendDisplayEnabled
+        val (resolvedW, resolvedH, androidWireMode) = if (effAndroidHost) {
+          val vw = if (viewportWidth > 0 && viewportHeight > 0) {
+            viewportWidth
+          } else {
+            DeviceDisplayResolver.detectRawPhysicalResolution(appContext).first
+          }
+          val vh = if (viewportWidth > 0 && viewportHeight > 0) {
+            viewportHeight
+          } else {
+            DeviceDisplayResolver.detectRawPhysicalResolution(appContext).second
+          }
+          if (AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode) == AndroidResolutionPolicy.MODE_AUTO) {
+            lastAutoSentViewportW = vw
+            lastAutoSentViewportH = vh
+          }
+          AndroidResolutionPolicy.resolveWireRequest(
+            mode = profile.androidResolutionMode,
+            hostScreenWidth = profile.hostScreenWidth,
+            hostScreenHeight = profile.hostScreenHeight,
+            viewportWidth = vw,
+            viewportHeight = vh,
+          )
+        } else {
+          val (nw, nh) = DeviceDisplayResolver.normalizeStreamDimensions(
+            width = profile.width,
+            height = profile.height,
+            extendDisplay = extendDisplayEnabled,
+          )
+          Triple(nw, nh, AndroidResolutionPolicy.WIRE_NONE)
+        }
         streamWidth = resolvedW
         streamHeight = resolvedH
         needIdrAfterConfig = true
@@ -519,6 +613,7 @@ class DirectStreamEngine(
           extendDisplay = extendDisplayEnabled,
           extendPlacement = extendPlacementCode,
           blockHostInput = profile.blockHostInput && !extendDisplayEnabled,
+          androidResolutionMode = androidWireMode,
         )
         sendPacketSync(DirectStreamProtocol.MSG_HELLO, helloPayload)
 
@@ -634,6 +729,8 @@ class DirectStreamEngine(
     releaseLowLatencyWifiLock()
     statsFuture?.cancel(true)
     statsFuture = null
+    viewportSyncFuture?.cancel(true)
+    viewportSyncFuture = null
     runCatching { socket?.close() }
     socket = null
     outStream = null
@@ -718,6 +815,9 @@ class DirectStreamEngine(
     extendDisplay: Boolean = extendDisplayEnabled,
     extendPlacement: Int = extendPlacementCode,
     blockHostInput: Boolean = activeProfile?.blockHostInput ?: false,
+    androidResolutionMode: String = activeProfile?.androidResolutionMode ?: AndroidResolutionPolicy.MODE_AUTO,
+    hostScreenWidth: Int = activeProfile?.hostScreenWidth ?: 0,
+    hostScreenHeight: Int = activeProfile?.hostScreenHeight ?: 0,
   ) {
     extendDisplayEnabled = extendDisplay
     extendPlacementCode = extendPlacement.coerceIn(
@@ -725,9 +825,15 @@ class DirectStreamEngine(
       DirectStreamProtocol.EXTEND_PLACEMENT_BOTTOM,
     )
     val cur = activeProfile ?: return
+    val normAndroidMode = AndroidResolutionPolicy.normalizeMode(androidResolutionMode)
+    val effSW = if (hostScreenWidth > 0) hostScreenWidth else cur.hostScreenWidth
+    val effSH = if (hostScreenHeight > 0) hostScreenHeight else cur.hostScreenHeight
     val nextProfile = cur.copy(
       width = width,
       height = height,
+      hostScreenWidth = effSW,
+      hostScreenHeight = effSH,
+      androidResolutionMode = normAndroidMode,
       streamFps = fps,
       targetBitrateMbps = bitrateMbps,
       streamScalePercent = streamScalePercent,
@@ -743,9 +849,35 @@ class DirectStreamEngine(
     }
     if (socket?.isConnected != true) return
 
+    val (wireW, wireH, wireAndroidMode) = if (cur.isAndroidHost && !extendDisplay) {
+      val vw = if (viewportWidth > 0 && viewportHeight > 0) {
+        viewportWidth
+      } else {
+        DeviceDisplayResolver.detectRawPhysicalResolution(appContext).first
+      }
+      val vh = if (viewportWidth > 0 && viewportHeight > 0) {
+        viewportHeight
+      } else {
+        DeviceDisplayResolver.detectRawPhysicalResolution(appContext).second
+      }
+      if (normAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
+        lastAutoSentViewportW = vw
+        lastAutoSentViewportH = vh
+      }
+      AndroidResolutionPolicy.resolveWireRequest(
+        mode = normAndroidMode,
+        hostScreenWidth = effSW,
+        hostScreenHeight = effSH,
+        viewportWidth = vw,
+        viewportHeight = vh,
+      )
+    } else {
+      Triple(width, height, AndroidResolutionPolicy.WIRE_NONE)
+    }
+
     val payload = DirectStreamProtocol.encodeVideoConfig(
-      width = width,
-      height = height,
+      width = wireW,
+      height = wireH,
       fps = fps,
       bitrateMbps = effectiveBitrateMbps(bitrateMbps),
       preferHevc = supportsHardwareHevc(),
@@ -758,6 +890,7 @@ class DirectStreamEngine(
       extendDisplay = extendDisplay,
       extendPlacement = extendPlacementCode,
       blockHostInput = blockHostInput && !extendDisplay,
+      androidResolutionMode = wireAndroidMode,
     )
     sendExecutor.execute {
       sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_CONFIG, payload)
@@ -776,6 +909,9 @@ class DirectStreamEngine(
       redirectAudio = cur.redirectAudio,
       lockOnDisconnect = cur.lockOnDisconnect,
       blockHostInput = cur.blockHostInput,
+      androidResolutionMode = cur.androidResolutionMode,
+      hostScreenWidth = cur.hostScreenWidth,
+      hostScreenHeight = cur.hostScreenHeight,
     )
   }
 
@@ -1048,8 +1184,12 @@ class DirectStreamEngine(
   }
 
   override fun sendWinKeyTap() {
+    sendSpecialAction(DirectStreamProtocol.SPECIAL_WIN_TAP)
+  }
+
+  override fun sendSpecialAction(action: Int) {
     sendExecutor.execute {
-      sendPacketSync(DirectStreamProtocol.MSG_SPECIAL_ACTION, byteArrayOf(DirectStreamProtocol.SPECIAL_WIN_TAP.toByte()))
+      sendPacketSync(DirectStreamProtocol.MSG_SPECIAL_ACTION, byteArrayOf(action.toByte()))
     }
   }
 
@@ -1188,7 +1328,7 @@ class DirectStreamEngine(
 
   private fun enterSessionEnded(reason: String, by: String) {
     synchronized(recoveryTransitionLock) {
-      val kind = if (reason.trim() == "taken_over") "taken_over" else "kicked"
+      val kind = DirectStreamProtocol.normalizeSessionEndedReason(reason)
       val cleanBy = by.trim()
       sessionEndedReason = kind
       sessionEndedBy = cleanBy
@@ -1383,7 +1523,7 @@ class DirectStreamEngine(
     var hostUpdatingSeen = false
     try {
       val inp = BufferedInputStream(sock.getInputStream(), 256 * 1024)
-      val handshakeDeadlineMs = SystemClock.elapsedRealtime() + handshakeTimeoutMs
+      var handshakeDeadlineMs = SystemClock.elapsedRealtime() + handshakeTimeoutMs
       while (gen == ioGeneration.get()) {
         if (!videoInfoReceived) {
           val remainingMs = computeRemainingHandshakeTimeoutMs(
@@ -1440,6 +1580,8 @@ class DirectStreamEngine(
               width = info.streamWidth,
               height = info.streamHeight,
               label = "串流 $codecTag",
+              captureWidth = info.captureWidth,
+              captureHeight = info.captureHeight,
             )
             if (_sessionState.value != nextConnected) {
               _sessionState.value = nextConnected
@@ -1497,6 +1639,27 @@ class DirectStreamEngine(
           DirectStreamProtocol.MSG_HOST_UPDATING -> {
             hostUpdatingSeen = true
             break
+          }
+
+          DirectStreamProtocol.MSG_HOST_AWAITING_CONSENT -> {
+            val consentEv = DirectStreamProtocol.parseHostAwaitingConsent(pkt.payload)
+            val extendUntil = SystemClock.elapsedRealtime() + consentEv.timeoutSec * 1000L + 5000L
+            if (extendUntil > handshakeDeadlineMs) {
+              handshakeDeadlineMs = extendUntil
+            }
+            if (!videoInfoReceived) {
+              val targetLabel = consentEv.hostName.ifBlank { activeProfile?.name.orEmpty() }
+              val detail = if (targetLabel.isNotBlank()) {
+                "等待 $targetLabel 确认屏幕共享…"
+              } else {
+                "等待对方确认屏幕共享…"
+              }
+              _sessionState.value = RdpSessionState.Connecting(
+                hostLabel = activeProfile?.name.orEmpty().ifBlank { targetLabel.ifBlank { "远程设备" } },
+                detail = detail,
+                isReconnecting = false,
+              )
+            }
           }
 
           DirectStreamProtocol.MSG_SESSION_ENDED -> {

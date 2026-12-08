@@ -1,5 +1,6 @@
 package com.ldq.rdp.ui.theme
 
+import android.content.res.Configuration
 import androidx.compose.ui.graphics.Color
 import kotlin.math.max
 import kotlin.math.min
@@ -29,6 +30,15 @@ class AppThemeTest {
     assertFalse(resolveEffectiveLightTheme(AppThemeMode.DARK, systemInDarkTheme = false))
     assertFalse(resolveEffectiveLightTheme(AppThemeMode.SYSTEM, systemInDarkTheme = true))
     assertTrue(resolveEffectiveLightTheme(AppThemeMode.SYSTEM, systemInDarkTheme = false))
+
+    val systemNightUiMode = Configuration.UI_MODE_NIGHT_YES or Configuration.UI_MODE_TYPE_NORMAL
+    val systemDayUiMode = Configuration.UI_MODE_NIGHT_NO or Configuration.UI_MODE_TYPE_NORMAL
+    assertTrue(isNightModeUiMask(systemNightUiMode))
+    assertFalse(isNightModeUiMask(systemDayUiMode))
+    assertTrue(resolveEffectiveLightTheme(AppThemeMode.LIGHT, systemNightUiMode))
+    assertFalse(resolveEffectiveLightTheme(AppThemeMode.DARK, systemDayUiMode))
+    assertFalse(resolveEffectiveLightTheme(AppThemeMode.SYSTEM, systemNightUiMode))
+    assertTrue(resolveEffectiveLightTheme(AppThemeMode.SYSTEM, systemDayUiMode))
   }
 
   @Test

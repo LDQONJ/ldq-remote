@@ -122,6 +122,24 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(JNIEnv* env, jclass cls, jlong jhandle);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(JNIEnv* env, jclass cls, jstring jreq);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartHostJson(JNIEnv* env, jclass cls, jstring jcfg);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopHost(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetHostStatusJson(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostStartPairingJson(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostCancelPairingJson(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jfp);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jfp, jstring jname);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientControlJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jfp, jboolean jallowed);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientControlOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp, jboolean jallowed);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp, jstring jname);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostListTrustedClientsJson(JNIEnv* env, jclass cls, jstring jstateDir);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostKickControllerJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jsessionId);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostInvalidateWallpaper(JNIEnv* env, jclass cls, jlong jhandle);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateScreenSize(JNIEnv* env, jclass cls, jlong jhandle, jint jw, jint jh);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollHostStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRespondStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jlong jreqId, jboolean jaccept, jstring jreason, jstring jtargetAddr, jstring jauthToken);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetStreamTarget(JNIEnv* env, jclass cls, jlong jhandle, jstring jtargetAddr, jstring jauthToken);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetWifiNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
 
 #ifdef __cplusplus

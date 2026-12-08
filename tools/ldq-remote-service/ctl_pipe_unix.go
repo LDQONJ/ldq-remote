@@ -23,7 +23,7 @@ import (
 
 const (
 	unixPipeMaxMsgBytes  = 8 * 1024 * 1024
-	unixPipeReqTimeout   = 25 * time.Second
+	unixPipeReqTimeout   = 35 * time.Second
 	unixPipeDefaultDial  = 5 * time.Second
 	unixSocketMaxPathLen = 95 // Leave margin under macOS 104-byte sockaddr_un.sun_path limit.
 )

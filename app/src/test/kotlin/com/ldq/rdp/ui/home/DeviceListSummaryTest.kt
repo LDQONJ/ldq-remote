@@ -132,6 +132,44 @@ class DeviceListSummaryTest {
         probeStatus = HostProbeStatus(profileId = "1", online = true, probed = true, latencyMs = 0L, probeRoute = "lan"),
       ),
     )
+    assertEquals(
+      "未允许控制 · 35ms",
+      formatDeviceDetailStatusLabel(
+        profile = streamP2p,
+        isLiveSession = false,
+        isOnline = true,
+        isOffline = false,
+        isPaired = true,
+        hasManualTunnel = false,
+        probeStatus = HostProbeStatus(
+          profileId = "1",
+          online = true,
+          probed = true,
+          latencyMs = 35L,
+          probeRoute = "p2p",
+          controlDenied = true,
+        ),
+      ),
+    )
+    assertEquals(
+      "未允许控制",
+      formatDeviceDetailStatusLabel(
+        profile = streamP2p,
+        isLiveSession = false,
+        isOnline = true,
+        isOffline = false,
+        isPaired = true,
+        hasManualTunnel = false,
+        probeStatus = HostProbeStatus(
+          profileId = "1",
+          online = true,
+          probed = true,
+          latencyMs = 0L,
+          probeRoute = "lan",
+          controlDenied = true,
+        ),
+      ),
+    )
     assertEquals("显示参数" to "3088×1440 · 60fps", formatDeviceDetailResolutionAndFps(streamP2p))
     assertEquals(
       "串流 · P2P",
@@ -190,5 +228,26 @@ class DeviceListSummaryTest {
     assertEquals("LAN 直连", resolveStandaloneTunnelRouteLabel(TunnelStatusSnapshot(connected = true, mode = "p2p", activeRoute = "lan")))
     assertEquals("P2P 直连", resolveStandaloneTunnelRouteLabel(TunnelStatusSnapshot(connected = true, mode = "p2p", activeRoute = "p2p")))
     assertEquals("中继", resolveStandaloneTunnelRouteLabel(TunnelStatusSnapshot(connected = true, mode = "relay", activeRoute = "relay")))
+  }
+
+  @Test
+  fun formatsAndroidDeviceDetailResolutionUsing5TierSummary() {
+    val autoPhone = ConnectionProfile(
+      name = "Galaxy S23 Ultra",
+      host = "1.2.3.4",
+      hostOs = "android",
+      hostScreenWidth = 1440,
+      hostScreenHeight = 3088,
+      androidResolutionMode = "auto",
+      sessionProtocol = SessionProtocol.DIRECT_STREAM,
+      streamFps = 60,
+    )
+    assertEquals("显示参数" to "自动 · 60fps", formatDeviceDetailResolutionAndFps(autoPhone))
+
+    val midPhone = autoPhone.copy(androidResolutionMode = "1920")
+    assertEquals("显示参数" to "896×1920 · 60fps", formatDeviceDetailResolutionAndFps(midPhone))
+
+    val nativePhone = autoPhone.copy(androidResolutionMode = "native")
+    assertEquals("显示参数" to "1440×3088 (原生) · 60fps", formatDeviceDetailResolutionAndFps(nativePhone))
   }
 }

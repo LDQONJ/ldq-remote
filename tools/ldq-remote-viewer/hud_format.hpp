@@ -289,7 +289,7 @@ inline std::wstring validateNetworkChannelBlocker(
       return L"串流模式不支持无隧道 IP 直连，请选择 UDP P2P 或服务器中继";
     }
     if (host.empty()) {
-      return L"RDP 直连模式请先填写被控电脑 IP / 域名";
+      return L"RDP 直连模式请先填写被控设备 IP / 域名";
     }
     return {};
   }

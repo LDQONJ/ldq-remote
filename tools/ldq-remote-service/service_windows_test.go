@@ -1095,3 +1095,78 @@ func TestDesiredAutoBindIPsFromSnapshots(t *testing.T) {
 		t.Fatalf("expected loopback bind tracking disabled, got v4=%q(%v) v6=%q(%v)", l4, lt4, l6, lt6)
 	}
 }
+
+type delayedStackGrowthPipeHandler struct {
+	delay time.Duration
+	reply PipeStatusReply
+}
+
+func (h *delayedStackGrowthPipeHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
+	if req.Action == PipeActionGetStatus {
+		if h.delay > 0 {
+			time.Sleep(h.delay)
+		}
+		cp := h.reply
+		return PipeResponse{OK: true, Status: &cp}
+	}
+	return PipeResponse{OK: false, Error: "unsupported"}
+}
+
+func TestControlPipeOverlappedIOUnderStackGrowth(t *testing.T) {
+	handler := &delayedStackGrowthPipeHandler{
+		delay: 2 * time.Millisecond,
+		reply: PipeStatusReply{
+			PipeReachable:   true,
+			HostRunning:     true,
+			StateDir:        t.TempDir(),
+			HostName:        "STACK-GROWTH-TEST-HOST",
+			HostFingerprint: strings.Repeat("AB", 32),
+			RecentLogs: []string{
+				strings.Repeat("overlapped-pipe-log-payload-01-", 12),
+				strings.Repeat("overlapped-pipe-log-payload-02-", 12),
+				strings.Repeat("overlapped-pipe-log-payload-03-", 12),
+			},
+			Config: ServiceConfig{
+				ServerAddr:       "127.0.0.1:34880",
+				Room:             "win-stack-growth",
+				Token:            "stack-growth-tok",
+				BindIP:           "auto",
+				TargetAddr:       "127.0.0.1:3389",
+				StreamTargetAddr: "127.0.0.1:34890",
+			},
+		},
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ldq-stack-growth-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopPipe, err := StartControlPipeServer(ctx, pipeName, handler)
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stopPipe()
+
+	type callResult struct {
+		resp PipeResponse
+		err  error
+	}
+
+	// Each fresh goroutine starts with the minimum 2KB Go stack, forcing stack growth inside
+	// pipeOverlappedOp while ReadFile has returned ERROR_IO_PENDING with an active kernel IRP.
+	for i := 0; i < 20; i++ {
+		ch := make(chan callResult, 1)
+		go func() {
+			callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer callCancel()
+			resp, cErr := CallControlPipe(callCtx, pipeName, PipeRequest{Action: PipeActionGetStatus, LogLines: 1})
+			ch <- callResult{resp: resp, err: cErr}
+		}()
+		res := <-ch
+		if res.err != nil {
+			t.Fatalf("iter %d CallControlPipe error: %v", i, res.err)
+		}
+		if !res.resp.OK || res.resp.Status == nil || res.resp.Status.Config.ServerAddr != "127.0.0.1:34880" {
+			t.Fatalf("iter %d unexpected response: %+v", i, res.resp)
+		}
+	}
+}

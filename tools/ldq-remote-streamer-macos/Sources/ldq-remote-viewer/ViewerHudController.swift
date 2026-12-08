@@ -306,6 +306,8 @@ final class ViewerHudController: NSObject {
     private var lastToastTone: HudNoticeTone = .info
     private var capsuleYFraction: CGFloat = 0.50
     private var themeChoice: String = "follow" // follow | dark | light
+    private var androidKeepUnlocked: Bool = false
+    private var androidDimScreen: Bool = false
 
     // Collapsible UI states inside subpages
     private var expandResPicker: Bool = false
@@ -399,6 +401,8 @@ final class ViewerHudController: NSObject {
 
     init(config: ViewerConfig) {
         self.config = config
+        self.androidKeepUnlocked = config.isHostAndroid && config.androidKeepUnlocked
+        self.androidDimScreen = config.isHostAndroid && config.androidDimScreen
         let isLight = config.lightTheme || (config.themeMode?.lowercased() == "light")
         self.palette = isLight ? .light : .dark
         self.themeChoice = (config.themeMode?.isEmpty == false) ? (config.themeMode ?? "follow") : "follow"
@@ -437,6 +441,8 @@ final class ViewerHudController: NSObject {
     func updateConfig(_ newConfig: ViewerConfig, rebuildPanelIfOpen: Bool = true) {
         let changed = (self.config != newConfig)
         self.config = newConfig
+        self.androidKeepUnlocked = newConfig.isHostAndroid && newConfig.androidKeepUnlocked
+        self.androidDimScreen = newConfig.isHostAndroid && newConfig.androidDimScreen
         syncNetworkDraftFromConfig(force: false)
         refreshTelemetryUI()
         if rebuildPanelIfOpen && isPanelOpen && changed {
@@ -1983,50 +1989,121 @@ final class ViewerHudController: NSObject {
 
         // Quick System / Clipboard Action Chips Card
         addCard(paddingH: 10, paddingV: 10, spacing: 6) { stack in
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 6
-            row.translatesAutoresizingMaskIntoConstraints = false
+            if config.isHostAndroid {
+                let topRow = NSStackView()
+                topRow.orientation = .horizontal
+                topRow.distribution = .fillEqually
+                topRow.spacing = 6
+                topRow.translatesAutoresizingMaskIntoConstraints = false
 
-            if config.isHostDarwin {
-                let cmdBtn = CallbackButton.pill("Cmd 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
+                let backBtn = CallbackButton.pill("返回", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidBack)
                 }
-                let tabBtn = CallbackButton.pill("Cmd+Tab", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestDarwinAppSwitch()
+                let homeBtn = CallbackButton.pill("主页", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidHome)
                 }
-                let spotBtn = CallbackButton.pill("聚焦搜索", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestDarwinSpotlight()
+                let recentsBtn = CallbackButton.pill("多任务", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidRecents)
+                }
+                [backBtn, homeBtn, recentsBtn].forEach { topRow.addArrangedSubview($0) }
+                stack.addArrangedSubview(topRow)
+                topRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                let botRow = NSStackView()
+                botRow.orientation = .horizontal
+                botRow.distribution = .fillEqually
+                botRow.spacing = 6
+                botRow.translatesAutoresizingMaskIntoConstraints = false
+
+                let lockBtn = CallbackButton.pill("锁屏", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidLockScreen)
                 }
                 let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSyncClipboard()
-                    self?.showToast("已同步本地剪贴板到远程主机")
-                    self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
+                    self?.showToast("已同步本地剪贴板到远程设备")
+                    self?.setTransientStatusNotice("已同步本地剪贴板到远程设备", duration: 4.0)
                 }
-                row.distribution = .fillProportionally
-                [cmdBtn, tabBtn, spotBtn, clipBtn].forEach {
-                    $0.setContentHuggingPriority(.defaultLow, for: .horizontal)
-                    row.addArrangedSubview($0)
-                }
+                [lockBtn, clipBtn].forEach { botRow.addArrangedSubview($0) }
+                stack.addArrangedSubview(botRow)
+                botRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             } else {
-                let winBtn = CallbackButton.pill("Win 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.spacing = 6
+                row.translatesAutoresizingMaskIntoConstraints = false
+
+                if config.isHostDarwin {
+                    let cmdBtn = CallbackButton.pill("Cmd 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
+                    }
+                    let tabBtn = CallbackButton.pill("Cmd+Tab", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestDarwinAppSwitch()
+                    }
+                    let spotBtn = CallbackButton.pill("聚焦搜索", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestDarwinSpotlight()
+                    }
+                    let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestSyncClipboard()
+                        self?.showToast("已同步本地剪贴板到远程主机")
+                        self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
+                    }
+                    row.distribution = .fillProportionally
+                    [cmdBtn, tabBtn, spotBtn, clipBtn].forEach {
+                        $0.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                        row.addArrangedSubview($0)
+                    }
+                } else {
+                    let winBtn = CallbackButton.pill("Win 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
+                    }
+                    let cadBtn = CallbackButton.pill("Ctrl+Alt+Del", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestSpecialAction(SpecialAction.ctrlAltDel)
+                    }
+                    let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                        self?.delegate?.hudDidRequestSyncClipboard()
+                        self?.showToast("已同步本地剪贴板到远程主机")
+                        self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
+                    }
+                    row.distribution = .fill
+                    [winBtn, cadBtn, clipBtn].forEach { row.addArrangedSubview($0) }
+                    cadBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.25 / 0.90).isActive = true
+                    clipBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.05 / 0.90).isActive = true
                 }
-                let cadBtn = CallbackButton.pill("Ctrl+Alt+Del", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestSpecialAction(SpecialAction.ctrlAltDel)
-                }
-                let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
-                    self?.delegate?.hudDidRequestSyncClipboard()
-                    self?.showToast("已同步本地剪贴板到远程主机")
-                    self?.setTransientStatusNotice("已同步本地剪贴板到远程主机", duration: 4.0)
-                }
-                row.distribution = .fill
-                [winBtn, cadBtn, clipBtn].forEach { row.addArrangedSubview($0) }
-                cadBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.25 / 0.90).isActive = true
-                clipBtn.widthAnchor.constraint(equalTo: winBtn.widthAnchor, multiplier: 1.05 / 0.90).isActive = true
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        if config.isHostAndroid {
+            addCard(paddingH: 12, paddingV: 4) { stack in
+                let keepRow = HudUiFactory.makeToggleRow(
+                    title: "保持被控端解锁",
+                    subtitle: "开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）",
+                    isOn: androidKeepUnlocked,
+                    palette: palette
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.androidKeepUnlocked = on
+                    self.config.androidKeepUnlocked = on
+                    self.delegate?.hudDidRequestSpecialAction(
+                        on ? SpecialAction.androidKeepUnlockedOn : SpecialAction.androidKeepUnlockedOff
+                    )
+                }
+                let dimRow = HudUiFactory.makeToggleRow(
+                    title: "降低被控端亮度",
+                    subtitle: "开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）",
+                    isOn: androidDimScreen,
+                    palette: palette
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.androidDimScreen = on
+                    self.config.androidDimScreen = on
+                    self.delegate?.hudDidRequestSpecialAction(
+                        on ? SpecialAction.androidDimScreenOn : SpecialAction.androidDimScreenOff
+                    )
+                }
+                addDividedRows([keepRow, dimRow], into: stack)
+            }
         }
 
         // Category Navigation Rows Card using shared Windows/Android vector icons
@@ -2067,91 +2144,183 @@ final class ViewerHudController: NSObject {
     private func buildDisplayPage() {
         let isStream = hudIsStreamSession(config)
 
-        addCard(paddingH: 10, paddingV: 2) { stack in
-            var items: [NSView] = []
-
-            let resVal = (config.width == 0 && config.height == 0)
-                ? "跟随窗口 (\(currentActualWidth)×\(currentActualHeight))"
-                : "\(config.width)×\(config.height)"
-            items.append(
-                HudNavRowView(
-                    title: "分辨率",
-                    value: resVal,
-                    expandedChevron: expandResPicker,
-                    palette: palette,
-                    height: 46
-                ) { [weak self] in
-                    self?.expandResPicker.toggle()
-                    self?.rebuildCurrentTabBody()
+        if config.isHostAndroid {
+            let effSW = telemetry.captureWidth > 0 ? telemetry.captureWidth : (config.hostScreenWidth > 0 ? config.hostScreenWidth : telemetry.streamWidth)
+            let effSH = telemetry.captureHeight > 0 ? telemetry.captureHeight : (config.hostScreenHeight > 0 ? config.hostScreenHeight : telemetry.streamHeight)
+            let hasKnown = effSW > 0 && effSH > 0
+            let effMode = resolveEffectiveAndroidOptionMode(config.androidResolutionMode, screenWidth: effSW, screenHeight: effSH)
+            let resVal: String
+            if effMode == "auto" {
+                resVal = (telemetry.streamWidth > 0 && telemetry.streamHeight > 0)
+                    ? "\(telemetry.streamWidth)×\(telemetry.streamHeight) (自动)"
+                    : "自动 (自适应窗口)"
+            } else if effMode == "native" {
+                if hasKnown {
+                    let nat = computeAndroidTierDimensions(screenWidth: effSW, screenHeight: effSH, mode: "native")
+                    resVal = "\(nat.width)×\(nat.height) (原生)"
+                } else {
+                    resVal = "手机原生分辨率"
                 }
-            )
+            } else {
+                if hasKnown {
+                    let d = computeAndroidTierDimensions(screenWidth: effSW, screenHeight: effSH, mode: effMode)
+                    resVal = "\(d.width)×\(d.height)"
+                } else {
+                    resVal = "短边×\(effMode)"
+                }
+            }
 
-            if expandResPicker {
-                let portrait = isPortraitMode
-                let presets: [(String, Int, Int)] = [
-                    ("跟随窗口", 0, 0),
-                    portrait ? ("4K 2160×3840", 2160, 3840) : ("4K 3840×2160", 3840, 2160),
-                    portrait ? ("2K 1440×2560", 1440, 2560) : ("2K 2560×1440", 2560, 1440),
-                    portrait ? ("1200×1920", 1200, 1920) : ("1920×1200", 1920, 1200),
-                    portrait ? ("1080×1920", 1080, 1920) : ("1080p", 1920, 1080),
-                    portrait ? ("720×1280", 720, 1280) : ("720p", 1280, 720),
-                ]
-                let chipButtons = presets.map { item in
-                    CallbackButton.pill(
-                        item.0,
+            addCard(paddingH: 10, paddingV: 2) { stack in
+                var items: [NSView] = []
+                items.append(
+                    HudNavRowView(
+                        title: "分辨率",
+                        value: resVal,
+                        expandedChevron: expandResPicker,
                         palette: palette,
-                        selected: config.width == item.1 && config.height == item.2,
-                        fontSize: 11.5,
-                        minHeight: 30
+                        height: 46
                     ) { [weak self] in
-                        guard let self else { return }
-                        self.config.width = item.1
-                        self.config.height = item.2
-                        self.config.dynamicResolution = (item.1 == 0 && item.2 == 0)
-                        if item.1 > 0 && item.2 > 0 {
-                            self.setAdaptingResolution(true)
+                        self?.expandResPicker.toggle()
+                        self?.rebuildCurrentTabBody()
+                    }
+                )
+
+                if expandResPicker {
+                    let opts = buildAndroidResolutionOptions(screenWidth: effSW, screenHeight: effSH)
+                    let chipButtons = opts.map { opt in
+                        let chipTitle: String
+                        if opt.mode == "auto" {
+                            chipTitle = "自动"
+                        } else if opt.mode == "native" {
+                            chipTitle = (hasKnown && opt.width > 0 && opt.height > 0) ? "\(opt.width)×\(opt.height) 原生" : "手机原生分辨率"
+                        } else {
+                            chipTitle = (hasKnown && opt.width > 0 && opt.height > 0) ? "\(opt.width)×\(opt.height)" : "短边×\(opt.mode)"
                         }
-                        self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                        self.rebuildCurrentTabBody()
+                        return CallbackButton.pill(
+                            chipTitle,
+                            palette: palette,
+                            selected: effMode == opt.mode,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            self.config.androidResolutionMode = opt.mode
+                            self.config.width = opt.width
+                            self.config.height = opt.height
+                            self.config.dynamicResolution = (opt.mode == "auto")
+                            self.expandResPicker = false
+                            self.setAdaptingResolution(true)
+                            self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                            self.rebuildCurrentTabBody()
+                        }
                     }
+                    items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
                 }
-                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+
+                let noteWrap = NSView()
+                noteWrap.translatesAutoresizingMaskIntoConstraints = false
+                let noteLbl = HudUiFactory.makeWrappingLabel(
+                    "按 Android 被控屏比例等比计算，横竖屏切换自动适配",
+                    size: 11.5,
+                    color: palette.textSecondary
+                )
+                noteWrap.addSubview(noteLbl)
+                NSLayoutConstraint.activate([
+                    noteLbl.topAnchor.constraint(equalTo: noteWrap.topAnchor, constant: 8),
+                    noteLbl.bottomAnchor.constraint(equalTo: noteWrap.bottomAnchor, constant: -8),
+                    noteLbl.leadingAnchor.constraint(equalTo: noteWrap.leadingAnchor, constant: 4),
+                    noteLbl.trailingAnchor.constraint(equalTo: noteWrap.trailingAnchor, constant: -4),
+                ])
+                items.append(noteWrap)
+                addDividedRows(items, into: stack)
             }
+        } else {
+            addCard(paddingH: 10, paddingV: 2) { stack in
+                var items: [NSView] = []
 
-            let scaleVal = (config.scalePercent <= 0) ? "默认 (100%)" : "\(config.scalePercent)%"
-            items.append(
-                HudNavRowView(
-                    title: "显示缩放",
-                    value: scaleVal,
-                    expandedChevron: expandScalePicker,
-                    palette: palette,
-                    height: 46
-                ) { [weak self] in
-                    self?.expandScalePicker.toggle()
-                    self?.rebuildCurrentTabBody()
-                }
-            )
-
-            if expandScalePicker {
-                let scales = [0, 100, 125, 150, 175, 200, 225, 250]
-                let chipButtons = scales.map { sc in
-                    CallbackButton.pill(
-                        sc == 0 ? "默认" : "\(sc)%",
+                let resVal = (config.width == 0 && config.height == 0)
+                    ? "跟随窗口 (\(currentActualWidth)×\(currentActualHeight))"
+                    : "\(config.width)×\(config.height)"
+                items.append(
+                    HudNavRowView(
+                        title: "分辨率",
+                        value: resVal,
+                        expandedChevron: expandResPicker,
                         palette: palette,
-                        selected: config.scalePercent == sc,
-                        fontSize: 11.5,
-                        minHeight: 30
+                        height: 46
                     ) { [weak self] in
-                        guard let self else { return }
-                        self.config.scalePercent = sc
-                        self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                        self.rebuildCurrentTabBody()
+                        self?.expandResPicker.toggle()
+                        self?.rebuildCurrentTabBody()
                     }
-                }
-                items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
-            }
+                )
 
-            addDividedRows(items, into: stack)
+                if expandResPicker {
+                    let portrait = isPortraitMode
+                    let presets: [(String, Int, Int)] = [
+                        ("跟随窗口", 0, 0),
+                        portrait ? ("4K 2160×3840", 2160, 3840) : ("4K 3840×2160", 3840, 2160),
+                        portrait ? ("2K 1440×2560", 1440, 2560) : ("2K 2560×1440", 2560, 1440),
+                        portrait ? ("1200×1920", 1200, 1920) : ("1920×1200", 1920, 1200),
+                        portrait ? ("1080×1920", 1080, 1920) : ("1080p", 1920, 1080),
+                        portrait ? ("720×1280", 720, 1280) : ("720p", 1280, 720),
+                    ]
+                    let chipButtons = presets.map { item in
+                        CallbackButton.pill(
+                            item.0,
+                            palette: palette,
+                            selected: config.width == item.1 && config.height == item.2,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            self.config.width = item.1
+                            self.config.height = item.2
+                            self.config.dynamicResolution = (item.1 == 0 && item.2 == 0)
+                            if item.1 > 0 && item.2 > 0 {
+                                self.setAdaptingResolution(true)
+                            }
+                            self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                            self.rebuildCurrentTabBody()
+                        }
+                    }
+                    items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+                }
+
+                let scaleVal = (config.scalePercent <= 0) ? "默认 (100%)" : "\(config.scalePercent)%"
+                items.append(
+                    HudNavRowView(
+                        title: "显示缩放",
+                        value: scaleVal,
+                        expandedChevron: expandScalePicker,
+                        palette: palette,
+                        height: 46
+                    ) { [weak self] in
+                        self?.expandScalePicker.toggle()
+                        self?.rebuildCurrentTabBody()
+                    }
+                )
+
+                if expandScalePicker {
+                    let scales = [0, 100, 125, 150, 175, 200, 225, 250]
+                    let chipButtons = scales.map { sc in
+                        CallbackButton.pill(
+                            sc == 0 ? "默认" : "\(sc)%",
+                            palette: palette,
+                            selected: config.scalePercent == sc,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            self.config.scalePercent = sc
+                            self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                            self.rebuildCurrentTabBody()
+                        }
+                    }
+                    items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+                }
+
+                addDividedRows(items, into: stack)
+            }
         }
 
         if isStream {
@@ -2241,20 +2410,22 @@ final class ViewerHudController: NSObject {
                 codecBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
 
-            addCard(paddingH: 12, paddingV: 4) { stack in
-                let vddRow = HudUiFactory.makeToggleRow(
-                    title: "虚拟屏模式",
-                    subtitle: "创建虚拟屏以 1:1 匹配本机分辨率",
-                    isOn: config.useVirtualDisplay,
-                    palette: palette
-                ) { [weak self] on in
-                    guard let self else { return }
-                    self.config.useVirtualDisplay = on
-                    if !on { self.config.privacyScreen = false }
-                    self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                    self.rebuildCurrentTabBody()
+            if !config.isHostAndroid {
+                addCard(paddingH: 12, paddingV: 4) { stack in
+                    let vddRow = HudUiFactory.makeToggleRow(
+                        title: "虚拟屏模式",
+                        subtitle: "创建虚拟屏以 1:1 匹配本机分辨率",
+                        isOn: config.useVirtualDisplay,
+                        palette: palette
+                    ) { [weak self] on in
+                        guard let self else { return }
+                        self.config.useVirtualDisplay = on
+                        if !on { self.config.privacyScreen = false }
+                        self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                        self.rebuildCurrentTabBody()
+                    }
+                    addDividedRows([vddRow], into: stack)
                 }
-                addDividedRows([vddRow], into: stack)
             }
         }
     }
@@ -2267,6 +2438,15 @@ final class ViewerHudController: NSObject {
         let isMacHost = config.isHostDarwin
 
         addCard(paddingH: 12, paddingV: 4) { stack in
+            if config.isHostAndroid {
+                let lbl = HudUiFactory.makeWrappingLabel(
+                    "Android 被控端的远程控制权限与指点模式由手机端在「作为被控端」页面统一控制",
+                    size: 12,
+                    color: palette.textMuted
+                )
+                stack.addArrangedSubview(lbl)
+                return
+            }
             if !isStream {
                 let lbl = HudUiFactory.makeWrappingLabel(
                     "当前为传统 RDP 模式，隐私屏与自动锁屏仅串流模式可用",
@@ -3600,6 +3780,8 @@ final class ViewerHudController: NSObject {
                 }
             } else if config.isHostDarwin {
                 intSub = "仅发送普通按键，Cmd / 全局快捷键留在本机"
+            } else if config.isHostAndroid {
+                intSub = "仅发送普通按键，系统快捷键留在本机"
             } else {
                 intSub = "仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机"
             }
@@ -3673,7 +3855,9 @@ final class ViewerHudController: NSObject {
                 title: "将 Mac Command (⌘) 映射为远程 Ctrl",
                 subtitle: config.isHostDarwin
                     ? "当前远端为 macOS，默认建议关闭以 1:1 使用 ⌘C/⌘V"
-                    : "控制 Windows 主机时开启可用习惯的 ⌘C/⌘V 代替 Ctrl+C/V",
+                    : (config.isHostAndroid
+                        ? "控制 Android 设备时开启可用 ⌘C/⌘V/⌘A 发送对应快捷键"
+                        : "控制 Windows 主机时开启可用习惯的 ⌘C/⌘V 代替 Ctrl+C/V"),
                 isOn: config.swapCmdCtrl,
                 palette: palette
             ) { [weak self] on in

@@ -30,7 +30,7 @@ func formatClientFilePeerSummary(peerID string, profile RemoteHostProfile, hub *
 		name = profile.TunnelRoom
 	}
 	if name == "" {
-		name = "被控电脑"
+		name = "被控设备"
 	}
 	fp := profile.PeerCertFingerprint
 	return tunnel.FilePeerSummary{
@@ -126,7 +126,10 @@ func (a *App) quicConnForFileHub(hub *tunnel.FileHub) *quic.Conn {
 func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return "", errors.New("请选择要连接文件传输的远端电脑")
+		return "", errors.New("请选择要连接文件传输的远端设备")
+	}
+	if a.isProfileControlDenied(id) {
+		return "", errors.New("对方未允许你控制此设备")
 	}
 
 	stateDir := a.resolveClientStateDir()
@@ -206,7 +209,7 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 		displayName = profile.TunnelRoom
 	}
 	if displayName == "" {
-		displayName = "被控电脑"
+		displayName = "被控设备"
 	}
 	fileHub.AttachConn(started.QUICConn(), "file:"+profile.ID, displayName)
 

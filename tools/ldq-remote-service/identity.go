@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -311,11 +312,13 @@ func VerifyLeafCertificate(rawCerts [][]byte) (*x509.Certificate, string, error)
 
 // AuthorizedClientRecord persists metadata for an authorized peer device.
 type AuthorizedClientRecord struct {
-	Fingerprint string `json:"fingerprint"`
-	Name        string `json:"name,omitempty"`
-	DeviceType  string `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
-	PairedAtMs  int64  `json:"pairedAtMs,omitempty"`
-	LastSeenMs  int64  `json:"lastSeenMs,omitempty"`
+	Fingerprint         string `json:"fingerprint"`
+	Name                string `json:"name,omitempty"`
+	DeviceType          string `json:"deviceType,omitempty"` // "" (auto) | "pc" | "tablet" | "mobile"
+	PairedAtMs          int64  `json:"pairedAtMs,omitempty"`
+	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
+	ControlDenied       bool   `json:"controlDenied,omitempty"`
+	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
 }
 
 // NormalizeDeviceType maps a raw device type identifier into "", "pc", "tablet", or "mobile".
@@ -429,10 +432,17 @@ func SanitizeDeviceName(raw string) string {
 
 func DefaultHostDisplayName() string {
 	hn, err := os.Hostname()
-	if err != nil || strings.TrimSpace(hn) == "" {
+	trimmed := strings.TrimSpace(hn)
+	if err != nil || trimmed == "" || (runtime.GOOS == "android" && strings.EqualFold(trimmed, "localhost")) {
+		if runtime.GOOS == "android" {
+			return "Android 设备"
+		}
+		if runtime.GOOS == "darwin" {
+			return "Mac 主机"
+		}
 		return "Windows 主机"
 	}
-	return SanitizeDeviceName(hn)
+	return SanitizeDeviceName(trimmed)
 }
 
 // TrustedClientStore persists pinned client SHA-256 certificate fingerprints and friendly device names.
@@ -532,6 +542,135 @@ func (s *TrustedClientStore) IsAllowed(fp string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.static[norm] || s.dynamic[norm].Fingerprint != ""
+}
+
+// IsControlAllowed reports whether an authorized peer is currently allowed to start control,
+// file transfer, port forwarding, or session kick actions against this host.
+func (s *TrustedClientStore) IsControlAllowed(fp string) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		return !rec.ControlDenied
+	}
+	return s.static[norm]
+}
+
+// IsControlDenied reports whether a dynamically tracked peer has been explicitly blocked from control.
+func (s *TrustedClientStore) IsControlDenied(fp string) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.dynamic[norm]
+	return ok && rec.ControlDenied
+}
+
+// SetControlAllowed updates whether an already-trusted peer is permitted to control this host.
+func (s *TrustedClientStore) SetControlAllowed(fp string, allowed bool) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		if rec.ControlDenied == !allowed {
+			return true
+		}
+		rec.ControlDenied = !allowed
+		s.dynamic[norm] = rec
+		s.persistDynamicLocked()
+		return true
+	}
+	if s.static[norm] {
+		s.dynamic[norm] = AuthorizedClientRecord{
+			Fingerprint:   norm,
+			PairedAtMs:    time.Now().UnixMilli(),
+			ControlDenied: !allowed,
+		}
+		s.persistDynamicLocked()
+		return true
+	}
+	return false
+}
+
+// DeniedClientShortFPs returns sorted unique short fingerprints of trusted peers currently blocked from control.
+func (s *TrustedClientStore) DeniedClientShortFPs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.dynamic) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.dynamic))
+	var out []string
+	for norm, rec := range s.dynamic {
+		if !rec.ControlDenied {
+			continue
+		}
+		shortFP := normalizeShortStatusFP(norm)
+		if shortFP == "" {
+			continue
+		}
+		if _, dup := seen[shortFP]; dup {
+			continue
+		}
+		seen[shortFP] = struct{}{}
+		out = append(out, shortFP)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PinOrUpdatePeer stores or refreshes a peer's dynamic trust entry, reverse host fingerprint, and control permission.
+func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHostFP string, allowControl bool) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	cleanName := SanitizeDeviceName(deviceName)
+	cleanType := NormalizeDeviceType(deviceType)
+	cleanPeerHostFP := NormalizeFingerprint(peerHostFP)
+	if len(cleanPeerHostFP) != 64 {
+		cleanPeerHostFP = ""
+	}
+	nowMs := time.Now().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.dynamic[norm]; ok {
+		if cleanName != "" {
+			existing.Name = cleanName
+		}
+		if cleanType != "" {
+			existing.DeviceType = cleanType
+		}
+		if cleanPeerHostFP != "" {
+			existing.PeerHostFingerprint = cleanPeerHostFP
+		}
+		if existing.PairedAtMs <= 0 {
+			existing.PairedAtMs = nowMs
+		}
+		existing.ControlDenied = !allowControl
+		s.dynamic[norm] = existing
+		s.persistDynamicLocked()
+		return true
+	}
+	s.dynamic[norm] = AuthorizedClientRecord{
+		Fingerprint:         norm,
+		Name:                cleanName,
+		DeviceType:          cleanType,
+		PairedAtMs:          nowMs,
+		ControlDenied:       !allowControl,
+		PeerHostFingerprint: cleanPeerHostFP,
+	}
+	s.persistDynamicLocked()
+	return true
 }
 
 const (

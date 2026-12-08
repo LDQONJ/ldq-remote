@@ -1,5 +1,6 @@
 package com.ldq.rdp.rdp
 
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TransportMode
@@ -886,6 +887,58 @@ class DirectStreamProtocolTest {
         currentPreferredAddr = "",
       ).shouldRetry,
     )
+  }
+
+  @Test
+  fun encodes10ByteAndroidResolutionModeWhilePreservingLegacy9ByteDesktopWire() {
+    val autoAndroid = DirectStreamProtocol.encodeVideoConfig(
+      width = 0,
+      height = 0,
+      fps = 60,
+      bitrateMbps = 0,
+      preferHevc = true,
+      useVirtualDisplay = false,
+      privacyScreen = false,
+      enableCursorCache = true,
+      redirectAudio = true,
+      lockOnDisconnect = false,
+      streamScalePercent = 0,
+      blockHostInput = false,
+      androidResolutionMode = AndroidResolutionPolicy.WIRE_AUTO,
+    )
+    assertEquals(10, autoAndroid.size)
+    assertEquals(0, ((autoAndroid[0].toInt() and 0xFF) shl 8) or (autoAndroid[1].toInt() and 0xFF))
+    assertEquals(0, ((autoAndroid[2].toInt() and 0xFF) shl 8) or (autoAndroid[3].toInt() and 0xFF))
+    assertEquals(AndroidResolutionPolicy.WIRE_AUTO, autoAndroid[9].toInt() and 0xFF)
+
+    val nativeAndroid = DirectStreamProtocol.encodeVideoConfig(
+      width = 1440,
+      height = 3088,
+      fps = 60,
+      bitrateMbps = 15,
+      preferHevc = true,
+      useVirtualDisplay = false,
+      privacyScreen = false,
+      enableCursorCache = true,
+      redirectAudio = true,
+      lockOnDisconnect = false,
+      streamScalePercent = 0,
+      blockHostInput = false,
+      androidResolutionMode = AndroidResolutionPolicy.WIRE_NATIVE,
+    )
+    assertEquals(10, nativeAndroid.size)
+    assertEquals(1440, ((nativeAndroid[0].toInt() and 0xFF) shl 8) or (nativeAndroid[1].toInt() and 0xFF))
+    assertEquals(3088, ((nativeAndroid[2].toInt() and 0xFF) shl 8) or (nativeAndroid[3].toInt() and 0xFF))
+    assertEquals(AndroidResolutionPolicy.WIRE_NATIVE, nativeAndroid[9].toInt() and 0xFF)
+
+    val desktopLegacy = DirectStreamProtocol.encodeVideoConfig(
+      width = 2560,
+      height = 1440,
+      fps = 60,
+      bitrateMbps = 20,
+      preferHevc = true,
+    )
+    assertEquals(9, desktopLegacy.size)
   }
 
   @Test

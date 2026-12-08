@@ -263,6 +263,40 @@ final class ViewerCoreTests: XCTestCase {
             ViewerWireCodec.formatSessionEndedMessage(reason: "taken_over", by: "MBP"),
             "当前远控已被 MBP 接管"
         )
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "consent_rejected", by: "PhoneA"),
+            "PhoneA 拒绝了屏幕共享授权"
+        )
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "consent_timeout", by: "PhoneA"),
+            "等待 PhoneA 确认屏幕共享超时"
+        )
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "host_locked", by: "PhoneA"),
+            "PhoneA 已锁屏，无法启用屏幕共享"
+        )
+        let deniedEnded = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"session_ended","reason":"control_denied","by":"Mac-B"}"#)
+        XCTAssertEqual(deniedEnded, .sessionEnded(reason: "control_denied", by: "Mac-B", message: ""))
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "control_denied", by: "Mac-B"),
+            "Mac-B 未允许你控制此设备"
+        )
+        XCTAssertEqual(
+            ViewerWireCodec.formatSessionEndedMessage(reason: "control_denied", by: ""),
+            "对方未允许你控制此设备"
+        )
+        let deniedPres = hudBuildWaitModalPresentation(
+            state: .sessionEnded(reason: "control_denied", by: "Mac-B", message: ""),
+            profileName: "Mac-B",
+            waitSeconds: 0
+        )
+        XCTAssertEqual(deniedPres.badgeText, "未允许控制")
+        XCTAssertEqual(deniedPres.titleText, "对方未允许控制")
+        XCTAssertEqual(deniedPres.capsuleText, "对方未允许控制")
+        XCTAssertEqual(deniedPres.primaryButtonTitle, "重试连接")
+        let awaitConsent = ViewerWireCodec.parseHostAwaitingConsent(Data(#"{"host":"PhoneA","timeoutSec":45}"#.utf8))
+        XCTAssertEqual(awaitConsent.hostName, "PhoneA")
+        XCTAssertEqual(awaitConsent.timeoutSec, 45)
     }
 
     func testMouseCoalescingCursorCacheAndDockingMath() {
@@ -1665,5 +1699,102 @@ final class ViewerCoreTests: XCTestCase {
         let bounded = boundedClipboardLf("a你你你", maxUtf8Bytes: 5)
         XCTAssertEqual(bounded, "a你")
         XCTAssertEqual(boundedClipboardLf(bounded, maxUtf8Bytes: 5), bounded)
+    }
+
+    func testAndroid5TierResolutionPolicyAndWireEncoding() throws {
+        XCTAssertEqual(normalizeAndroidResolutionMode("2k"), "2560")
+        XCTAssertEqual(normalizeAndroidResolutionMode("1080p"), "1920")
+        XCTAssertEqual(normalizeAndroidResolutionMode(nil), "auto")
+        XCTAssertEqual(wireCodeForAndroidResolutionMode("auto"), AndroidResolutionWireMode.auto)
+        XCTAssertEqual(wireCodeForAndroidResolutionMode("1280"), AndroidResolutionWireMode.tier1280)
+        XCTAssertEqual(wireCodeForAndroidResolutionMode("1920"), AndroidResolutionWireMode.tier1920)
+        XCTAssertEqual(wireCodeForAndroidResolutionMode("2560"), AndroidResolutionWireMode.tier2560)
+        XCTAssertEqual(wireCodeForAndroidResolutionMode("native"), AndroidResolutionWireMode.native)
+
+        let d1280 = computeAndroidTierDimensions(screenWidth: 1440, screenHeight: 3088, mode: "1280")
+        XCTAssertEqual(d1280.width, 596)
+        XCTAssertEqual(d1280.height, 1280)
+        let d1920 = computeAndroidTierDimensions(screenWidth: 1440, screenHeight: 3088, mode: "1920")
+        XCTAssertEqual(d1920.width, 896)
+        XCTAssertEqual(d1920.height, 1920)
+        let d2560 = computeAndroidTierDimensions(screenWidth: 1440, screenHeight: 3088, mode: "2560")
+        XCTAssertEqual(d2560.width, 1194)
+        XCTAssertEqual(d2560.height, 2560)
+        let dNative = computeAndroidTierDimensions(screenWidth: 1440, screenHeight: 3088, mode: "native")
+        XCTAssertEqual(dNative.width, 1440)
+        XCTAssertEqual(dNative.height, 3088)
+        let dLand = computeAndroidTierDimensions(screenWidth: 3088, screenHeight: 1440, mode: "1920")
+        XCTAssertEqual(dLand.width, 1920)
+        XCTAssertEqual(dLand.height, 896)
+        let dFhd = computeAndroidTierDimensions(screenWidth: 1080, screenHeight: 2400, mode: "2560")
+        XCTAssertEqual(dFhd.width, 1080)
+        XCTAssertEqual(dFhd.height, 2400)
+
+        XCTAssertEqual(resolveEffectiveAndroidOptionMode("2560", screenWidth: 1080, screenHeight: 2400), "native")
+        XCTAssertEqual(buildAndroidResolutionOptions(screenWidth: 1080, screenHeight: 2400).count, 4)
+        XCTAssertEqual(buildAndroidResolutionOptions(screenWidth: 1440, screenHeight: 3088).count, 5)
+
+        let autoWire = ViewerWireCodec.encodeVideoConfig(
+            width: 0,
+            height: 0,
+            fps: 60,
+            bitrateMbps: 15,
+            preferHevc: true,
+            useVirtualDisplay: false,
+            privacyScreen: false,
+            enableCursorCache: true,
+            redirectAudio: true,
+            lockOnDisconnect: false,
+            streamScalePercent: 0,
+            blockHostInput: false,
+            androidResolutionMode: AndroidResolutionWireMode.auto
+        )
+        XCTAssertEqual(autoWire.count, 10)
+        XCTAssertEqual(readUInt16BE(autoWire, offset: 0), 0)
+        XCTAssertEqual(readUInt16BE(autoWire, offset: 2), 0)
+        XCTAssertEqual(autoWire[9], UInt8(AndroidResolutionWireMode.auto))
+
+        let nativeWire = ViewerWireCodec.encodeVideoConfig(
+            width: 1440,
+            height: 3088,
+            fps: 60,
+            bitrateMbps: 15,
+            preferHevc: true,
+            useVirtualDisplay: false,
+            privacyScreen: false,
+            enableCursorCache: true,
+            redirectAudio: true,
+            lockOnDisconnect: false,
+            streamScalePercent: 0,
+            blockHostInput: false,
+            androidResolutionMode: AndroidResolutionWireMode.native
+        )
+        XCTAssertEqual(nativeWire.count, 10)
+        XCTAssertEqual(readUInt16BE(nativeWire, offset: 0), 1440)
+        XCTAssertEqual(readUInt16BE(nativeWire, offset: 2), 3088)
+        XCTAssertEqual(nativeWire[9], UInt8(AndroidResolutionWireMode.native))
+
+        let cfgData = Data("""
+        {
+          "hostOs": "android",
+          "hostScreenWidth": 1440,
+          "hostScreenHeight": 3088,
+          "androidResolutionMode": "2k"
+        }
+        """.utf8)
+        let cfg = try JSONDecoder().decode(ViewerConfig.self, from: cfgData)
+        XCTAssertTrue(cfg.isHostAndroid)
+        XCTAssertEqual(cfg.hostScreenWidth, 1440)
+        XCTAssertEqual(cfg.hostScreenHeight, 3088)
+        XCTAssertEqual(cfg.androidResolutionMode, "2560")
+
+        let inbound = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920"}"#)
+        guard case let .streamConfig(sc)? = inbound else {
+            XCTFail("expected streamConfig message")
+            return
+        }
+        XCTAssertEqual(sc.hostScreenWidth, 1440)
+        XCTAssertEqual(sc.hostScreenHeight, 3088)
+        XCTAssertEqual(sc.androidResolutionMode, "1920")
     }
 }

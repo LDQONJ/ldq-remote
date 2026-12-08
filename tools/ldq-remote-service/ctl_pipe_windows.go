@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -343,7 +344,7 @@ func handleControlPipeConn(ctx context.Context, h windows.Handle, handler Contro
 		_ = windows.CloseHandle(h)
 	}()
 
-	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
 	line, err := readPipeLine(reqCtx, h)
@@ -400,31 +401,49 @@ func writePipeAll(ctx context.Context, h windows.Handle, data []byte) error {
 }
 
 func pipeOverlappedOp(ctx context.Context, h windows.Handle, buf []byte, write bool) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer windows.CloseHandle(ev)
 
-	ov := windows.Overlapped{HEvent: ev}
-	var done uint32
+	ov := &windows.Overlapped{HEvent: ev}
+	done := new(uint32)
+
+	// Pin the I/O buffer, OVERLAPPED struct, and transferred-byte pointer on the heap
+	// so goroutine stack growth or GC cannot relocate/reclaim them while a pending
+	// Windows overlapped IRP (ERROR_IO_PENDING) holds raw pointers to them.
+	var pinner runtime.Pinner
+	pinner.Pin(&buf[0])
+	pinner.Pin(ov)
+	pinner.Pin(done)
+	defer pinner.Unpin()
+
 	if write {
-		err = windows.WriteFile(h, buf, &done, &ov)
+		err = windows.WriteFile(h, buf, done, ov)
 	} else {
-		err = windows.ReadFile(h, buf, &done, &ov)
+		err = windows.ReadFile(h, buf, done, ov)
 	}
 	if err == nil {
-		return int(done), nil
+		if *done == 0 && ov.InternalHigh > 0 {
+			*done = uint32(ov.InternalHigh)
+		}
+		return int(*done), nil
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return int(done), err
+		return int(*done), err
 	}
 
-	doneCh := make(chan error, 1)
+	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
-			_ = windows.CancelIoEx(h, &ov)
+			_ = windows.CancelIoEx(h, ov)
 		case <-doneCh:
 		}
 	}()
@@ -432,13 +451,18 @@ func pipeOverlappedOp(ctx context.Context, h windows.Handle, buf []byte, write b
 	_, wErr := windows.WaitForSingleObject(ev, windows.INFINITE)
 	close(doneCh)
 	if wErr != nil {
+		_ = windows.CancelIoEx(h, ov)
+		_ = windows.GetOverlappedResult(h, ov, done, true)
+		<-cancelDone
 		return 0, wErr
 	}
-	if err := windows.GetOverlappedResult(h, &ov, &done, false); err != nil {
+	rErr := windows.GetOverlappedResult(h, ov, done, true)
+	<-cancelDone
+	if rErr != nil {
 		if ctx.Err() != nil {
-			return int(done), ctx.Err()
+			return int(*done), ctx.Err()
 		}
-		return int(done), err
+		return int(*done), rErr
 	}
-	return int(done), nil
+	return int(*done), nil
 }

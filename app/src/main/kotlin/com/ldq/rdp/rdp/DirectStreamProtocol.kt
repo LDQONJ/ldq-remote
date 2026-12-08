@@ -1,5 +1,6 @@
 package com.ldq.rdp.rdp
 
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.DeviceDisplayResolver
 import java.io.DataInputStream
 import java.io.EOFException
@@ -25,6 +26,8 @@ object DirectStreamProtocol {
   const val MSG_HOST_UPDATING = 0x09
   const val MSG_EXTEND_CONTROL = 0x0A
   const val MSG_SESSION_ENDED = 0x0B
+  const val MSG_HOST_AWAITING_CONSENT = 0x0D
+  const val SESSION_ENDED_REASON_CONTROL_DENIED = "control_denied"
 
   const val MSG_HELLO = 0x10
   const val MSG_SET_VIDEO_CONFIG = 0x11
@@ -34,10 +37,12 @@ object DirectStreamProtocol {
   const val MSG_MOUSE_BUTTON = 0x15
   const val MSG_MOUSE_SCROLL = 0x16
   const val MSG_SPECIAL_ACTION = 0x17
+  const val MSG_SET_BITRATE_CAP = 0x18
   const val MSG_TUNNEL_METRICS = 0x19
   const val MSG_UNLOCK_SESSION = 0x1A
   const val MSG_TEXT_INPUT = 0x1B
   const val MSG_TOUCH_INPUT = 0x1C
+  const val MSG_AUTH = 0x1F
 
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02
@@ -65,6 +70,15 @@ object DirectStreamProtocol {
   const val SPECIAL_CTRL_ALT_DEL = 2
   const val SPECIAL_DISCONNECT_LOCK = 3
   const val SPECIAL_EXTEND_DISCONNECT = 4
+  const val SPECIAL_ANDROID_BACK = 5
+  const val SPECIAL_ANDROID_HOME = 6
+  const val SPECIAL_ANDROID_RECENTS = 7
+  const val SPECIAL_ANDROID_LOCK_SCREEN = 8
+  const val SPECIAL_ANDROID_NOTIFICATIONS = 9
+  const val SPECIAL_ANDROID_DIM_SCREEN_ON = 10
+  const val SPECIAL_ANDROID_DIM_SCREEN_OFF = 11
+  const val SPECIAL_ANDROID_KEEP_UNLOCKED_ON = 12
+  const val SPECIAL_ANDROID_KEEP_UNLOCKED_OFF = 13
 
   const val EXTEND_PLACEMENT_RIGHT = 0
   const val EXTEND_PLACEMENT_LEFT = 1
@@ -217,15 +231,23 @@ object DirectStreamProtocol {
     extendDisplay: Boolean = false,
     extendPlacement: Int = EXTEND_PLACEMENT_RIGHT,
     blockHostInput: Boolean = false,
+    androidResolutionMode: Int = AndroidResolutionPolicy.WIRE_NONE,
   ): ByteArray {
     val sanitizedScale = if (streamScalePercent <= 0) 0 else streamScalePercent.coerceIn(100, 300)
-    val (sanitizedW, sanitizedH) = DeviceDisplayResolver.normalizeStreamDimensions(
-      width = width,
-      height = height,
-      extendDisplay = extendDisplay,
-    )
+    val isAndroidWire = androidResolutionMode != AndroidResolutionPolicy.WIRE_NONE && !extendDisplay
+    val (sanitizedW, sanitizedH) = if (isAndroidWire) {
+      val sw = if (width <= 0) 0 else ((width.coerceIn(256, 3840)) and 1.inv()).coerceAtLeast(256)
+      val sh = if (height <= 0) 0 else ((height.coerceIn(256, 3840)) and 1.inv()).coerceAtLeast(256)
+      sw to sh
+    } else {
+      DeviceDisplayResolver.normalizeStreamDimensions(
+        width = width,
+        height = height,
+        extendDisplay = extendDisplay,
+      )
+    }
 
-    val payloadLen = if (extendDisplay) 10 else 9
+    val payloadLen = if (extendDisplay || isAndroidWire) 10 else 9
     val buf = ByteBuffer.allocate(payloadLen).order(ByteOrder.BIG_ENDIAN)
     buf.putShort(sanitizedW.toShort())
     buf.putShort(sanitizedH.toShort())
@@ -258,6 +280,8 @@ object DirectStreamProtocol {
     buf.putShort(sanitizedScale.toShort())
     if (extendDisplay) {
       buf.put(extendPlacement.coerceIn(EXTEND_PLACEMENT_RIGHT, EXTEND_PLACEMENT_BOTTOM).toByte())
+    } else if (isAndroidWire) {
+      buf.put(androidResolutionMode.coerceIn(1, 255).toByte())
     }
     return buf.array()
   }
@@ -568,10 +592,35 @@ object DirectStreamProtocol {
     )
   }
 
+  data class HostAwaitingConsentEvent(
+    val hostName: String = "",
+    val timeoutSec: Int = 45,
+  )
+
+  fun parseHostAwaitingConsent(payload: ByteArray): HostAwaitingConsentEvent {
+    if (payload.isEmpty()) return HostAwaitingConsentEvent()
+    val raw = String(payload, Charsets.UTF_8).trim()
+    if (!raw.startsWith("{")) return HostAwaitingConsentEvent()
+    val root = runCatching { com.ldq.rdp.tunnel.TunnelClientManager.parseJsonObject(raw) }.getOrNull()
+      ?: return HostAwaitingConsentEvent()
+    val hostName = root["host"]?.toString()?.trim().orEmpty()
+    val timeoutSec = root["timeoutSec"]?.toString()?.trim()?.toIntOrNull()?.coerceIn(10, 120) ?: 45
+    return HostAwaitingConsentEvent(hostName = hostName, timeoutSec = timeoutSec)
+  }
+
   data class SessionEndedEvent(
     val reason: String,
     val by: String = "",
   )
+
+  fun normalizeSessionEndedReason(reason: String): String = when (reason.trim().lowercase()) {
+    "taken_over" -> "taken_over"
+    "consent_rejected" -> "consent_rejected"
+    "consent_timeout" -> "consent_timeout"
+    "host_locked" -> "host_locked"
+    SESSION_ENDED_REASON_CONTROL_DENIED -> SESSION_ENDED_REASON_CONTROL_DENIED
+    else -> "kicked"
+  }
 
   fun parseSessionEnded(payload: ByteArray): SessionEndedEvent {
     val fallback = SessionEndedEvent(reason = "kicked", by = "")
@@ -579,18 +628,20 @@ object DirectStreamProtocol {
     val raw = String(payload, Charsets.UTF_8).trim()
     if (!raw.startsWith("{")) return fallback
     val root = runCatching { com.ldq.rdp.tunnel.TunnelClientManager.parseJsonObject(raw) }.getOrNull() ?: return fallback
-    val cleanReason = root["reason"]?.toString()?.trim()?.lowercase().orEmpty()
-    val reason = if (cleanReason == "taken_over") "taken_over" else "kicked"
+    val reason = normalizeSessionEndedReason(root["reason"]?.toString().orEmpty())
     val by = root["by"]?.toString()?.trim().orEmpty()
     return SessionEndedEvent(reason = reason, by = by)
   }
 
   fun formatSessionEndedMessage(reason: String, by: String): String {
     val cleanBy = by.trim()
-    return if (reason.trim() == "taken_over") {
-      if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 接管" else "当前远控已被其他设备接管"
-    } else {
-      if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 远程断开" else "当前远控已被远程断开"
+    return when (normalizeSessionEndedReason(reason)) {
+      "taken_over" -> if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 接管" else "当前远控已被其他设备接管"
+      "consent_rejected" -> if (cleanBy.isNotEmpty()) "$cleanBy 拒绝了屏幕共享授权" else "对方拒绝了屏幕共享授权"
+      "consent_timeout" -> if (cleanBy.isNotEmpty()) "等待 $cleanBy 确认屏幕共享超时" else "等待对方确认屏幕共享超时"
+      "host_locked" -> if (cleanBy.isNotEmpty()) "$cleanBy 已锁屏，无法启用屏幕共享" else "被控端已锁屏，无法启用屏幕共享"
+      SESSION_ENDED_REASON_CONTROL_DENIED -> if (cleanBy.isNotEmpty()) "$cleanBy 未允许你控制此设备" else "对方未允许你控制此设备"
+      else -> if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 远程断开" else "当前远控已被远程断开"
     }
   }
 

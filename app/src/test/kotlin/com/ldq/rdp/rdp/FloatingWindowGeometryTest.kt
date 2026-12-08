@@ -1,6 +1,7 @@
 package com.ldq.rdp.rdp
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -148,5 +149,184 @@ class FloatingWindowGeometryTest {
     )
     assertEquals(FloatingWindowGeometry.DockEdge.LEFT, flickLeft.dockEdge)
     assertEquals(-(winW - peekW), flickLeft.targetX)
+  }
+
+  @Test
+  fun shouldDefaultOpenAndroidInPopupChecksHostTabletAndPermission() {
+    assertTrue(
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = true,
+        smallestScreenWidthDp = 600,
+        hasOverlayPermission = true,
+      ),
+    )
+    assertFalse(
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = false,
+        smallestScreenWidthDp = 800,
+        hasOverlayPermission = true,
+      ),
+    )
+    assertFalse(
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = true,
+        smallestScreenWidthDp = 411,
+        hasOverlayPermission = true,
+      ),
+    )
+    assertFalse(
+      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+        isAndroidHost = true,
+        smallestScreenWidthDp = 768,
+        hasOverlayPermission = false,
+      ),
+    )
+  }
+
+  @Test
+  fun androidPopupSizePreservesPortraitAndLandscapePhoneAspectWithinTabletBounds() {
+    val portraitPopup = FloatingWindowGeometry.computeAndroidPopupSize(
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2400,
+      chromeHeightPx = 136,
+    )
+    assertEquals(portraitPopup.videoHeight + 136, portraitPopup.windowHeight)
+    assertTrue(portraitPopup.windowHeight <= 1752)
+    assertTrue(portraitPopup.windowWidth <= (2800 * 0.86f).toInt())
+    val portraitAspect = portraitPopup.videoWidth.toFloat() / portraitPopup.videoHeight.toFloat()
+    val expectedPortraitAspect = 1080f / 2400f
+    assertTrue(
+      "Portrait aspect mismatch: $portraitAspect vs $expectedPortraitAspect",
+      kotlin.math.abs(portraitAspect - expectedPortraitAspect) < 0.03f,
+    )
+
+    val landscapePopup = FloatingWindowGeometry.computeAndroidPopupSize(
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 2400,
+      remoteHeight = 1080,
+      chromeHeightPx = 136,
+    )
+    assertEquals(landscapePopup.videoHeight + 136, landscapePopup.windowHeight)
+    assertTrue(landscapePopup.windowHeight <= 1752)
+    assertTrue(landscapePopup.windowWidth <= (2800 * 0.86f).toInt())
+    val landscapeAspect = landscapePopup.videoWidth.toFloat() / landscapePopup.videoHeight.toFloat()
+    val expectedLandscapeAspect = 2400f / 1080f
+    assertTrue(
+      "Landscape aspect mismatch: $landscapeAspect vs $expectedLandscapeAspect",
+      kotlin.math.abs(landscapeAspect - expectedLandscapeAspect) < 0.03f,
+    )
+  }
+
+  @Test
+  fun androidPopupResizePreservesAspectAndClampsBounds() {
+    val base = FloatingWindowGeometry.computeAndroidPopupSize(
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2340,
+      chromeHeightPx = 136,
+    )
+
+    val grown = FloatingWindowGeometry.computeResizedPopupSize(
+      startVideoWidthPx = base.videoWidth,
+      deltaXPx = 120f,
+      deltaYPx = 0f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2340,
+      chromeHeightPx = 136,
+    )
+    assertTrue("Expected grown width (${grown.videoWidth}) > base (${base.videoWidth})", grown.videoWidth > base.videoWidth)
+    assertEquals(grown.videoHeight + 136, grown.windowHeight)
+    val grownAspect = grown.videoWidth.toFloat() / grown.videoHeight.toFloat()
+    val expectedAspect = 1080f / 2340f
+    assertTrue(
+      "Grown aspect mismatch: $grownAspect vs $expectedAspect",
+      kotlin.math.abs(grownAspect - expectedAspect) < 0.03f,
+    )
+
+    val clampedMin = FloatingWindowGeometry.computeResizedPopupSize(
+      startVideoWidthPx = base.videoWidth,
+      deltaXPx = -2000f,
+      deltaYPx = -2000f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2340,
+      chromeHeightPx = 136,
+    )
+    assertTrue(clampedMin.videoWidth >= 400)
+    assertTrue(clampedMin.videoHeight >= 320)
+
+    val clampedMax = FloatingWindowGeometry.computeResizedPopupSize(
+      startVideoWidthPx = base.videoWidth,
+      deltaXPx = 3000f,
+      deltaYPx = 3000f,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      density = 2.0f,
+      remoteWidth = 1080,
+      remoteHeight = 2340,
+      chromeHeightPx = 136,
+    )
+    assertTrue(clampedMax.windowHeight < 1752)
+    assertTrue(clampedMax.windowWidth <= (2800 * 0.86f).toInt())
+  }
+
+  @Test
+  fun compactDockBoundsShrinksAndRestoresOriginalPopupSize() {
+    val expandedW = 540
+    val expandedH = 1300
+    val rightPill = FloatingWindowGeometry.computeCompactDockBounds(
+      edge = FloatingWindowGeometry.DockEdge.RIGHT,
+      anchorCenterY = 820,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      density = 2.0f,
+    )
+    assertEquals(68, rightPill.width)
+    assertEquals(184, rightPill.height)
+    assertEquals(2800 - 68, rightPill.x)
+    assertTrue(rightPill.width < expandedW && rightPill.height < expandedH)
+
+    val leftPill = FloatingWindowGeometry.computeCompactDockBounds(
+      edge = FloatingWindowGeometry.DockEdge.LEFT,
+      anchorCenterY = 10,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 60,
+      bottomInsetPx = 48,
+      density = 2.0f,
+    )
+    assertEquals(0, leftPill.x)
+    assertEquals(60, leftPill.y)
+
+    val pillCenterY = rightPill.y + rightPill.height / 2
+    val restored = FloatingWindowGeometry.computeRestoredBoundsFromDock(
+      edge = FloatingWindowGeometry.DockEdge.RIGHT,
+      pillCenterY = pillCenterY,
+      expandedWidth = expandedW,
+      expandedHeight = expandedH,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      marginPx = 24,
+    )
+    assertEquals(expandedW, restored.width)
+    assertEquals(expandedH, restored.height)
+    assertEquals(2800 - expandedW - 24, restored.x)
+    assertTrue(restored.y in 48..(1752 - expandedH - 48))
   }
 }

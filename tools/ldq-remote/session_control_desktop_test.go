@@ -108,6 +108,15 @@ func TestFormatDesktopSessionEndedNotice(t *testing.T) {
 	if got := formatDesktopSessionEndedNotice(tunnel.SessionEndedReasonKicked, ""); got != "当前远控已被远程断开" {
 		t.Fatalf("unexpected anonymous kick notice: %q", got)
 	}
+	if got := formatDesktopSessionEndedNotice(tunnel.SessionEndedReasonConsentRejected, "S22U"); got != "S22U 拒绝了屏幕共享授权" {
+		t.Fatalf("unexpected consent_rejected notice: %q", got)
+	}
+	if got := formatDesktopSessionEndedNotice(tunnel.SessionEndedReasonConsentTimeout, "S22U"); got != "等待 S22U 确认屏幕共享超时" {
+		t.Fatalf("unexpected consent_timeout notice: %q", got)
+	}
+	if got := formatDesktopSessionEndedNotice(tunnel.SessionEndedReasonHostLocked, "S22U"); got != "S22U 已锁屏，无法启用屏幕共享" {
+		t.Fatalf("unexpected host_locked notice: %q", got)
+	}
 }
 
 func TestColdRestartPreservesExternalControllersAndHidesSelf(t *testing.T) {

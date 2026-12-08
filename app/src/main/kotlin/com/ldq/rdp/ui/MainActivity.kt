@@ -3,6 +3,7 @@ package com.ldq.rdp.ui
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -14,42 +15,64 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.ldq.rdp.tunnel.AndroidWifiNetworkHelper
 import com.ldq.rdp.ui.home.HomeScreen
 import com.ldq.rdp.ui.theme.AppThemePreferences
 import com.ldq.rdp.ui.theme.LdqRemoteTheme
 import com.ldq.rdp.ui.theme.LocalLdqPalette
+import com.ldq.rdp.ui.theme.resolveEffectiveLightTheme
 
 class MainActivity : ComponentActivity() {
+  private var openAndroidHostSignal by mutableStateOf(false)
+
+  // First enableEdgeToEdge call registers DecorView's permanent onConfigurationChanged hook,
+  // so it must resolve dynamically against AppThemePreferences instead of plain system uiMode.
+  private val dynamicBarStyle by lazy(LazyThreadSafetyMode.NONE) {
+    SystemBarStyle.auto(
+      lightScrim = AndroidColor.TRANSPARENT,
+      darkScrim = AndroidColor.TRANSPARENT,
+    ) { targetResources ->
+      !resolveCurrentIsLight(targetResources)
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    AndroidDeviceNameResolver.warmUp(applicationContext)
     AndroidWifiNetworkHelper.register(this)
-    enableEdgeToEdge()
-    restoreSystemBars()
+    if (intent?.getBooleanExtra(EXTRA_OPEN_ANDROID_HOST, false) == true) {
+      openAndroidHostSignal = true
+    }
+    enableEdgeToEdge(
+      statusBarStyle = dynamicBarStyle,
+      navigationBarStyle = dynamicBarStyle,
+    )
+    val initialIsLight = resolveCurrentIsLight()
+    applySystemBarAppearance(initialIsLight)
+    restoreSystemBars(initialIsLight)
     setContent {
       val themeMode by AppThemePreferences.themeFlow(applicationContext).collectAsStateWithLifecycle()
       LdqRemoteTheme(themeMode = themeMode) {
         val isLight = LocalLdqPalette.current.isLight
         LaunchedEffect(isLight) {
-          val barStyle = if (isLight) {
-            SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-          } else {
-            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-          }
-          enableEdgeToEdge(
-            statusBarStyle = barStyle,
-            navigationBarStyle = barStyle,
-          )
+          applySystemBarAppearance(isLight)
         }
         Surface(
           modifier = Modifier.fillMaxSize(),
           color = MaterialTheme.colorScheme.background,
         ) {
-          HomeScreen()
+          HomeScreen(
+            initialOpenAndroidHost = openAndroidHostSignal,
+            onConsumeOpenAndroidHost = { openAndroidHostSignal = false },
+          )
         }
       }
     }
@@ -58,17 +81,25 @@ class MainActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    if (intent.getBooleanExtra(EXTRA_OPEN_ANDROID_HOST, false)) {
+      openAndroidHostSignal = true
+    }
     restoreSystemBars()
   }
 
   override fun onResume() {
     super.onResume()
     restoreSystemBars()
+    AndroidHostCoordinator.syncStandbyOnForeground(applicationContext)
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
-    restoreSystemBars()
+    val isLight = resolveEffectiveLightTheme(
+      AppThemePreferences.themeFlow(applicationContext).value,
+      newConfig.uiMode,
+    )
+    restoreSystemBars(isLight)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -78,12 +109,38 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  private fun restoreSystemBars() {
-    WindowInsetsControllerCompat(window, window.decorView)
-      .show(WindowInsetsCompat.Type.systemBars())
+  private fun resolveCurrentIsLight(targetResources: Resources = resources): Boolean {
+    val mode = AppThemePreferences.themeFlow(applicationContext).value
+    return resolveEffectiveLightTheme(mode, targetResources.configuration.uiMode)
+  }
+
+  private fun applySystemBarAppearance(isLight: Boolean) {
+    val barStyle = if (isLight) {
+      SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+    } else {
+      SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+    }
+    enableEdgeToEdge(
+      statusBarStyle = barStyle,
+      navigationBarStyle = barStyle,
+    )
+    WindowInsetsControllerCompat(window, window.decorView).apply {
+      isAppearanceLightStatusBars = isLight
+      isAppearanceLightNavigationBars = isLight
+    }
+  }
+
+  private fun restoreSystemBars(isLight: Boolean = resolveCurrentIsLight()) {
+    WindowInsetsControllerCompat(window, window.decorView).apply {
+      show(WindowInsetsCompat.Type.systemBars())
+      isAppearanceLightStatusBars = isLight
+      isAppearanceLightNavigationBars = isLight
+    }
   }
 
   companion object {
+    const val EXTRA_OPEN_ANDROID_HOST = "extra_open_android_host"
+
     fun createHomeIntent(context: Context): Intent =
       Intent(context, MainActivity::class.java).apply {
         addFlags(

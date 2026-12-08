@@ -20,9 +20,11 @@ struct HudCallbacks {
   std::function<void()> onToggleOrientation;
   std::function<void()> onSendCtrlAltDel;
   std::function<void()> onSendWinKey;
+  std::function<void(uint8_t)> onSendSpecialAction;
   std::function<void()> onSyncClipboard;
   std::function<void()> onReconnectSession;
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
+  std::function<void(const std::string& mode)> onApplyAndroidResolution;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
   std::function<void(const std::string& kind, const std::string& addr)> onSwitchRoute;
   std::function<void(const DesktopControlClient::NetworkConfigUpdate&)> onApplyNetworkConfig;
@@ -134,9 +136,17 @@ class HudOverlay {
   bool clickPanelItemForTest(const std::wstring& exactLabel);
   bool clickPanelItemAtFractionForTest(const std::wstring& exactLabel, float frac);
   const std::vector<HudLine>& netHudLines() const { return netHudLines_; }
+  static std::wstring sessionEndedCapsuleText(const std::string& reason) {
+    if (reason == "taken_over") return L"连接已被接管";
+    if (reason == "consent_rejected") return L"未获共享授权";
+    if (reason == "consent_timeout") return L"等待确认超时";
+    if (reason == "host_locked") return L"被控端已锁屏";
+    if (reason == "control_denied") return L"对方未允许控制";
+    return L"连接已被断开";
+  }
   std::wstring capsuleDisplayText() const {
     if (isSessionEnded_) {
-      return (sessionEndedReason_ == "taken_over") ? L"连接已被接管" : L"连接已被断开";
+      return sessionEndedCapsuleText(sessionEndedReason_);
     }
     if (isHostUpdating_) return L"被控端更新中...";
     if (isReconnecting_) return L"正在自动重连...";
@@ -168,7 +178,9 @@ class HudOverlay {
     callbacks_.onDisconnect();
     return true;
   }
+  void setImeComposition(const std::wstring& text, int cursorPos, int anchorClientX, int anchorClientY);
   HWND netHudWindow() const { return netHudHwnd_; }
+  HWND imePillWindow() const { return imePillHwnd_; }
   HWND capsuleWindow() const { return capsuleHwnd_; }
   HWND panelWindow() const { return panelHwnd_; }
   HWND waitWindow() const { return waitHwnd_; }
@@ -211,10 +223,14 @@ class HudOverlay {
       TOGGLE_ORIENTATION,
       SEND_CAD,
       SEND_WIN,
+      SEND_SPECIAL_ACTION,
+      TOGGLE_ANDROID_KEEP_UNLOCKED,
+      TOGGLE_ANDROID_DIM_SCREEN,
       SYNC_CLIPBOARD,
       RECONNECT_SESSION,
       DISCONNECT,
       SET_RES,
+      SET_ANDROID_RES,
       SET_SCALE,
       SET_STREAM_FPS,
       SET_STREAM_BITRATE,
@@ -315,12 +331,14 @@ class HudOverlay {
   };
 
   static LRESULT CALLBACK netHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK imePillWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   void renderNetHud(int winX, int winY);
+  void renderImePill(int winX, int winY);
   void renderCapsule(int winX, int winY);
   void renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY);
   void renderWaitModal(int winX, int winY);
@@ -328,6 +346,7 @@ class HudOverlay {
   bool ensureD2DResources();
   bool queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) const;
   void repositionNetHud();
+  void repositionImePill();
   void repositionCapsule();
   void repositionPanel();
   void repositionWaitModal();
@@ -375,6 +394,7 @@ class HudOverlay {
 
   HWND ownerHwnd_ = nullptr;
   HWND netHudHwnd_ = nullptr;
+  HWND imePillHwnd_ = nullptr;
   HWND capsuleHwnd_ = nullptr;
   HWND panelHwnd_ = nullptr;
   HWND waitHwnd_ = nullptr;
@@ -390,6 +410,8 @@ class HudOverlay {
   bool isConnecting_ = true;
   bool isFullscreen_ = false;
   bool isFloating_ = false;
+  bool androidKeepUnlocked_ = false;
+  bool androidDimScreen_ = false;
   bool isInterceptActive_ = false;
   bool isTempSuspended_ = false;
   bool isAdaptingResolution_ = false;
@@ -442,6 +464,13 @@ class HudOverlay {
   int netHudW_ = 160;
   int netHudH_ = 150;
   std::vector<HudLine> netHudLines_;
+
+  std::wstring imeCompText_;
+  int imeCursorPos_ = 0;
+  int imePillClientX_ = 0;
+  int imePillClientY_ = 0;
+  int imePillW_ = 0;
+  int imePillH_ = 0;
 
   int capsuleW_ = 68;
   int capsuleH_ = 28;

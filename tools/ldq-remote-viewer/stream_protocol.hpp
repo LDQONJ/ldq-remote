@@ -38,6 +38,7 @@ enum MsgType : uint8_t {
   MSG_EXTEND_CONTROL = 0x0A,
   MSG_SESSION_ENDED = 0x0B,
   MSG_CURSOR_METRICS = 0x0C,
+  MSG_HOST_AWAITING_CONSENT = 0x0D,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -77,6 +78,8 @@ enum CursorFlags : uint8_t {
   CURSOR_FLAG_NO_POS = 0x10,
 };
 
+constexpr uint8_t CARET_FLAG_VALID = 0x01;
+
 enum AudioCodec : uint8_t {
   AUDIO_CODEC_AAC = 1,
   AUDIO_CODEC_PCM_S16 = 2,
@@ -90,6 +93,16 @@ enum SpecialAction : uint8_t {
   SPECIAL_WIN_TAP = 1,
   SPECIAL_CTRL_ALT_DEL = 2,
   SPECIAL_DISCONNECT_LOCK = 3,
+  SPECIAL_EXTEND_DISCONNECT = 4,
+  SPECIAL_ANDROID_BACK = 5,
+  SPECIAL_ANDROID_HOME = 6,
+  SPECIAL_ANDROID_RECENTS = 7,
+  SPECIAL_ANDROID_LOCK_SCREEN = 8,
+  SPECIAL_ANDROID_NOTIFICATIONS = 9,
+  SPECIAL_ANDROID_DIM_SCREEN_ON = 10,
+  SPECIAL_ANDROID_DIM_SCREEN_OFF = 11,
+  SPECIAL_ANDROID_KEEP_UNLOCKED_ON = 12,
+  SPECIAL_ANDROID_KEEP_UNLOCKED_OFF = 13,
 };
 
 inline uint16_t readU16BE(const uint8_t* p) {
@@ -199,7 +212,7 @@ inline int effectiveBitrateMbps(int configuredMbps) {
 
 inline void clampSymmetricStreamEnvelope(int rw, int rh, uint32_t& outW, uint32_t& outH) {
   const bool portrait = (rh > rw && rw <= 2400);
-  const int minW = 640;
+  const int minW = portrait ? 360 : 640;
   const int maxW = portrait ? 2400 : 3840;
   const int minH = portrait ? 640 : 480;
   const int maxH = portrait ? 3840 : 2400;
@@ -339,15 +352,17 @@ inline void adjustWindowRectForAspectRatio(
   const long dragCH = std::max<long>(1, (bottom - top) - fh);
   const double ratio = static_cast<double>(aspectW) / static_cast<double>(aspectH);
 
-  const long minCW = std::max<long>(minClientW, static_cast<long>(std::ceil(static_cast<double>(minClientH) * ratio)));
-  const long minCH = std::max<long>(minClientH, static_cast<long>(std::ceil(static_cast<double>(minClientW) / ratio)));
+  long effMinCW = std::max<long>(minClientW, static_cast<long>(std::ceil(static_cast<double>(minClientH) * ratio)));
+  long effMinCH = std::max<long>(minClientH, static_cast<long>(std::ceil(static_cast<double>(minClientW) / ratio)));
   long maxCW = 16384;
   long maxCH = 16384;
   if (maxWorkW > fw && maxWorkH > fh) {
-    const long availCW = maxWorkW - fw;
-    const long availCH = maxWorkH - fh;
-    maxCW = std::max<long>(minCW, std::min<long>(availCW, static_cast<long>(std::floor(static_cast<double>(availCH) * ratio))));
-    maxCH = std::max<long>(minCH, std::min<long>(availCH, static_cast<long>(std::floor(static_cast<double>(availCW) / ratio))));
+    const long availCW = std::max<long>(1, maxWorkW - fw);
+    const long availCH = std::max<long>(1, maxWorkH - fh);
+    effMinCW = std::min<long>(effMinCW, availCW);
+    effMinCH = std::min<long>(effMinCH, availCH);
+    maxCW = std::max<long>(effMinCW, std::min<long>(availCW, static_cast<long>(std::floor(static_cast<double>(availCH) * ratio))));
+    maxCH = std::max<long>(effMinCH, std::min<long>(availCH, static_cast<long>(std::floor(static_cast<double>(availCW) / ratio))));
   }
 
   bool widthDrives = true;
@@ -373,10 +388,10 @@ inline void adjustWindowRectForAspectRatio(
   long newCW = dragCW;
   long newCH = dragCH;
   if (widthDrives) {
-    newCW = std::clamp<long>(dragCW, minCW, maxCW);
+    newCW = std::clamp<long>(dragCW, effMinCW, maxCW);
     newCH = std::max<long>(1, static_cast<long>(std::lround(static_cast<double>(newCW) / ratio)));
   } else {
-    newCH = std::clamp<long>(dragCH, minCH, maxCH);
+    newCH = std::clamp<long>(dragCH, effMinCH, maxCH);
     newCW = std::max<long>(1, static_cast<long>(std::lround(static_cast<double>(newCH) * ratio)));
   }
 
@@ -388,6 +403,114 @@ inline void adjustWindowRectForAspectRatio(
   else right = left + outWinW;
   if (anchorBottom) top = bottom - outWinH;
   else bottom = top + outWinH;
+}
+
+constexpr int ANDROID_RES_MODE_NONE = 0;
+constexpr int ANDROID_RES_MODE_AUTO = 1;
+constexpr int ANDROID_RES_MODE_1280 = 2;
+constexpr int ANDROID_RES_MODE_1920 = 3;
+constexpr int ANDROID_RES_MODE_2560 = 4;
+constexpr int ANDROID_RES_MODE_NATIVE = 5;
+
+inline std::string normalizeAndroidResolutionMode(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (s == "1280" || s == "720" || s == "720p") return "1280";
+  if (s == "1920" || s == "1080" || s == "1080p") return "1920";
+  if (s == "2560" || s == "2k" || s == "1440p") return "2560";
+  if (s == "native") return "native";
+  return "auto";
+}
+
+inline int wireCodeForAndroidResolutionMode(const std::string& raw) {
+  const std::string m = normalizeAndroidResolutionMode(raw);
+  if (m == "1280") return ANDROID_RES_MODE_1280;
+  if (m == "1920") return ANDROID_RES_MODE_1920;
+  if (m == "2560") return ANDROID_RES_MODE_2560;
+  if (m == "native") return ANDROID_RES_MODE_NATIVE;
+  return ANDROID_RES_MODE_AUTO;
+}
+
+inline std::pair<int, int> computeAndroidTierDimensions(int screenW, int screenH, const std::string& modeRaw) {
+  const std::string norm = normalizeAndroidResolutionMode(modeRaw);
+  if (norm == "auto") return {0, 0};
+  if (screenW <= 0 || screenH <= 0) {
+    if (norm == "1280") return {1280, 720};
+    if (norm == "1920") return {1920, 1080};
+    if (norm == "2560") return {2560, 1440};
+    if (norm == "native") return {3840, 2160};
+    return {0, 0};
+  }
+  auto align16 = [](int v) -> int {
+    int safe = (std::max)(240, v);
+    int r = ((safe + 8) / 16) * 16;
+    return (std::max)(256, r);
+  };
+  auto alignEven = [](int v) -> int {
+    int safe = (std::max)(256, v);
+    return (std::max)(256, safe & ~1);
+  };
+  const int rawW = (std::max)(240, screenW);
+  const int rawH = (std::max)(240, screenH);
+  if (norm == "native") {
+    return {alignEven(rawW), alignEven(rawH)};
+  }
+  const bool portrait = rawH >= rawW;
+  const int physShort = (std::min)(rawW, rawH);
+  const int physLong = (std::max)(rawW, rawH);
+  const int tierLong = (norm == "1280") ? 1280 : (norm == "2560") ? 2560 : 1920;
+  const int effLong = (std::max)((std::min)(480, physLong), (std::min)(physLong, tierLong));
+  if (effLong >= physLong) {
+    return {alignEven(rawW), alignEven(rawH)};
+  }
+  auto roundEven = [](double v) -> int {
+    int r = static_cast<int>(std::llround(v / 2.0)) * 2;
+    return (std::max)(256, r);
+  };
+  const int scaledLong = roundEven(static_cast<double>(effLong));
+  const int scaledShort = roundEven(static_cast<double>(physShort) * static_cast<double>(scaledLong) / static_cast<double>(physLong));
+  return portrait ? std::make_pair(scaledShort, scaledLong) : std::make_pair(scaledLong, scaledShort);
+}
+
+struct AndroidResolutionOption {
+  std::string mode;
+  int width = 0;
+  int height = 0;
+};
+
+inline std::string resolveEffectiveAndroidOptionMode(const std::string& modeRaw, int screenW, int screenH) {
+  const std::string norm = normalizeAndroidResolutionMode(modeRaw);
+  if (norm == "auto" || norm == "native") return norm;
+  if (screenW > 0 && screenH > 0) {
+    const int physLong = (std::max)(screenW, screenH);
+    const int tierLong = (norm == "1280") ? 1280 : ((norm == "1920") ? 1920 : 2560);
+    if (physLong <= tierLong) return "native";
+  }
+  return norm;
+}
+
+inline std::vector<AndroidResolutionOption> buildAndroidResolutionOptions(int screenW, int screenH) {
+  const bool hasKnown = (screenW > 0 && screenH > 0);
+  const int physLong = hasKnown ? (std::max)(screenW, screenH) : 0;
+  std::vector<AndroidResolutionOption> opts;
+  opts.push_back({"auto", 0, 0});
+  const struct { const char* mode; int tier; } fixedTiers[] = {
+      {"1280", 1280},
+      {"1920", 1920},
+      {"2560", 2560},
+  };
+  for (const auto& t : fixedTiers) {
+    if (hasKnown && physLong <= t.tier) continue;
+    auto dims = computeAndroidTierDimensions(screenW, screenH, t.mode);
+    opts.push_back({t.mode, dims.first, dims.second});
+  }
+  auto nat = computeAndroidTierDimensions(screenW, screenH, "native");
+  opts.push_back({"native", hasKnown ? nat.first : 0, hasKnown ? nat.second : 0});
+  return opts;
 }
 
 inline std::vector<uint8_t> encodeVideoConfig(
@@ -402,10 +525,17 @@ inline std::vector<uint8_t> encodeVideoConfig(
     bool redirectAudio,
     bool lockOnDisconnect,
     int streamScalePercent,
-    bool blockHostInput = false) {
+    bool blockHostInput = false,
+    int androidResolutionMode = ANDROID_RES_MODE_NONE) {
   uint32_t cw = 0;
   uint32_t ch = 0;
-  clampSymmetricStreamEnvelope(static_cast<int>(width), static_cast<int>(height), cw, ch);
+  const bool isAndroidWire = (androidResolutionMode != ANDROID_RES_MODE_NONE);
+  if (isAndroidWire) {
+    cw = (width == 0) ? 0U : static_cast<uint32_t>(std::clamp(static_cast<int>(width) & ~1, 256, 3840));
+    ch = (height == 0) ? 0U : static_cast<uint32_t>(std::clamp(static_cast<int>(height) & ~1, 256, 3840));
+  } else {
+    clampSymmetricStreamEnvelope(static_cast<int>(width), static_cast<int>(height), cw, ch);
+  }
   const uint8_t cfps = static_cast<uint8_t>(std::clamp(fps, 15, 120));
   const uint8_t cbps = static_cast<uint8_t>(std::clamp(bitrateMbps, 1, 80));
   const uint16_t cscale = (streamScalePercent <= 0) ? 0 : static_cast<uint16_t>(std::clamp(streamScalePercent, 100, 300));
@@ -420,13 +550,16 @@ inline std::vector<uint8_t> encodeVideoConfig(
   if (lockOnDisconnect) flags |= CFG_FLAG_LOCK_ON_DISCONNECT;
   if (blockHostInput) flags |= CFG_FLAG_BLOCK_HOST_INPUT;
 
-  std::vector<uint8_t> out(9);
+  std::vector<uint8_t> out(isAndroidWire ? 10U : 9U);
   writeU16BE(out.data() + 0, static_cast<uint16_t>(cw));
   writeU16BE(out.data() + 2, static_cast<uint16_t>(ch));
   out[4] = cfps;
   out[5] = cbps;
   out[6] = flags;
   writeU16BE(out.data() + 7, cscale);
+  if (isAndroidWire) {
+    out[9] = static_cast<uint8_t>(std::clamp(androidResolutionMode, 1, 255));
+  }
   return out;
 }
 
@@ -623,8 +756,13 @@ inline std::vector<uint8_t> encodeTextInput(const std::string& utf8) {
   return std::vector<uint8_t>(bounded.begin(), bounded.end());
 }
 
-inline bool shouldTranslateStreamMessage(bool isDirectStream, bool panelOpen, UINT message, WPARAM wParam) {
-  if (!isDirectStream || panelOpen) return true;
+inline bool shouldTranslateStreamMessage(
+    bool isDirectStream,
+    bool panelOpen,
+    UINT message,
+    WPARAM wParam,
+    bool allowLocalIme = false) {
+  if (!isDirectStream || panelOpen || allowLocalIme) return true;
   const bool isKeyMsg =
       (message == WM_KEYDOWN || message == WM_KEYUP ||
        message == WM_SYSKEYDOWN || message == WM_SYSKEYUP);
@@ -916,6 +1054,87 @@ class Utf16TextAccumulator {
   uint16_t pendingHighSurrogate_ = 0;
 };
 
+// Filter keydown scancode forwarding when local Windows IME is enabled for Android hosts.
+inline bool shouldForwardAndroidLocalImeKeyDown(
+    uint32_t vk,
+    bool ctrlDown,
+    bool altDown,
+    bool imeComposing) {
+  if (vk == 0U || vk == 0xE7U /* VK_PACKET */ || vk == 0xE5U /* VK_PROCESSKEY */ || imeComposing) {
+    return false;
+  }
+  switch (vk) {
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+      return true;
+    default:
+      break;
+  }
+  if (!ctrlDown && !altDown) {
+    switch (vk) {
+      case VK_BACK:
+      case VK_RETURN:
+      case VK_ESCAPE:
+      case VK_TAB:
+      case VK_LEFT:
+      case VK_RIGHT:
+      case VK_UP:
+      case VK_DOWN:
+      case VK_DELETE:
+      case VK_HOME:
+      case VK_END:
+        return true;
+      default:
+        return false;
+    }
+  }
+  if (ctrlDown && !altDown) {
+    switch (vk) {
+      case 'A':
+      case 'C':
+      case 'V':
+      case 'X':
+      case 'Z':
+      case 'Y':
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+inline bool shouldAcceptAndroidLocalImeTextCodePoint(uint32_t cp) {
+  return cp >= 0x20U && cp <= 0x10FFFFU && cp != 0x7FU && !(cp >= 0xD800U && cp <= 0xDFFFU);
+}
+
+inline std::string convertImeResultUtf16ToUtf8(const wchar_t* units, size_t count) {
+  if (!units || count == 0) return {};
+  Utf16TextAccumulator acc{};
+  std::string out;
+  std::string piece;
+  for (size_t i = 0; i < count; ++i) {
+    const uint16_t u = static_cast<uint16_t>(units[i]);
+    if (u < 0x20U || u == 0x7FU) {
+      acc.reset();
+      continue;
+    }
+    if (acc.pushUtf16Unit(u, piece)) {
+      out += piece;
+    }
+  }
+  return out;
+}
+
 inline std::string normalizeClipboardLf(const std::string& raw) {
   std::string out;
   out.reserve(raw.size());
@@ -1029,9 +1248,120 @@ inline AspectFitRect computeRdpActiveXBounds(
   return fit;
 }
 
-inline void mapClientToStreamCoords(
-    int clientX,
-    int clientY,
+struct CaretPosPacket {
+  bool valid = false;
+  uint16_t x = 0;
+  uint16_t y = 0;
+  uint16_t height = 0;
+};
+
+inline bool parseCaretPos(const uint8_t* data, size_t len, CaretPosPacket& out) {
+  if (!data || len < 7) return false;
+  out.valid = (data[0] & CARET_FLAG_VALID) != 0;
+  out.x = readU16BE(data + 1);
+  out.y = readU16BE(data + 3);
+  out.height = readU16BE(data + 5);
+  return true;
+}
+
+struct AndroidImePopupLayout {
+  int pillX = 0;
+  int pillY = 0;
+  int pillH = 32;
+  int candX = 0;
+  int candY = 38;
+  int gap = 6;
+  int maxPillW = 240;
+  int estCandW = 320;
+};
+
+inline void mapStreamCaretToClient(
+    uint16_t streamX,
+    uint16_t streamY,
+    uint16_t streamCaretH,
+    const AspectFitRect& fit,
+    uint32_t streamW,
+    uint32_t streamH,
+    int& outClientX,
+    int& outClientTopY,
+    int& outClientBottomY) {
+  const double sw = static_cast<double>(std::max<uint32_t>(1U, streamW));
+  const double sh = static_cast<double>(std::max<uint32_t>(1U, streamH));
+  const double u = std::clamp(static_cast<double>(streamX) / sw, 0.0, 1.0);
+  const double v = std::clamp(static_cast<double>(streamY) / sh, 0.0, 1.0);
+  const double vh = std::clamp(static_cast<double>(std::max<uint16_t>(1U, streamCaretH)) / sh, 0.0, 1.0);
+  outClientX = fit.x + static_cast<int>(std::lround(u * static_cast<double>(std::max(1, fit.w))));
+  outClientTopY = fit.y + static_cast<int>(std::lround(v * static_cast<double>(std::max(1, fit.h))));
+  const int hPx = std::max(16, static_cast<int>(std::lround(vh * static_cast<double>(std::max(1, fit.h)))));
+  outClientBottomY = outClientTopY + hPx;
+}
+
+inline AndroidImePopupLayout computeAndroidImePopupLayout(
+    int clientW,
+    int clientH,
+    int anchorX,
+    int caretTopY,
+    int caretBottomY,
+    bool hasAnchor,
+    const AspectFitRect& fit,
+    int dpi) {
+  auto sc = [&](int px96) {
+    return (dpi <= 0) ? px96 : static_cast<int>((static_cast<long long>(px96) * dpi + 48) / 96);
+  };
+  const int cw = std::max(1, clientW);
+  const int ch = std::max(1, clientH);
+  const int margin = sc(10);
+  const int pillH = sc(32);
+  const int gap = sc(6);
+  const int estCandW = sc(340);
+  const int estCandH = sc(64);
+  const int inputGap = sc(12);
+
+  AndroidImePopupLayout out{};
+  out.pillH = pillH;
+  out.gap = gap;
+  out.estCandW = std::min(estCandW, std::max(sc(160), cw - margin * 2));
+  out.maxPillW = std::max(sc(120), cw - margin * 2);
+
+  int rawX = hasAnchor ? anchorX : ((fit.w > 1) ? (fit.x + margin) : margin);
+  if (cw <= estCandW + margin * 2) {
+    // Narrow portrait phone window: anchor left so all candidates stay inside window bounds.
+    out.candX = margin;
+  } else {
+    out.candX = std::clamp(rawX, margin, std::max(margin, cw - estCandW - margin));
+  }
+  out.pillX = out.candX;
+
+  const int topY = hasAnchor
+      ? std::min(caretTopY, caretBottomY)
+      : ((fit.h > 1) ? (fit.y + fit.h - sc(120)) : (ch - sc(120)));
+  const int botY = hasAnchor
+      ? std::max(caretBottomY, topY + sc(20))
+      : (topY + sc(32));
+  const int totalH = pillH + gap + estCandH;
+  const int belowPillY = botY + inputGap;
+  if (belowPillY + totalH <= ch - margin) {
+    out.pillY = std::max(margin, belowPillY);
+    out.candY = out.pillY + pillH + gap;
+  } else {
+    // Input box is near bottom (e.g. WeChat / Search): place pill + candidate bar cleanly above [topY..botY].
+    const int desiredCandY = topY - inputGap - estCandH;
+    const int maxPillY = std::max(margin, ch - margin - totalH);
+    out.pillY = std::clamp(desiredCandY - gap - pillH, margin, maxPillY);
+    out.candY = out.pillY + pillH + gap;
+  }
+  return out;
+}
+
+inline bool isClientPointInsideFitRect(int clientX, int clientY, const AspectFitRect& fit) {
+  if (fit.w <= 0 || fit.h <= 0) return false;
+  return clientX >= fit.x && clientX < fit.x + fit.w &&
+         clientY >= fit.y && clientY < fit.y + fit.h;
+}
+
+inline void mapClientFloatToStreamCoords(
+    double clientX,
+    double clientY,
     const AspectFitRect& fit,
     uint32_t streamW,
     uint32_t streamH,
@@ -1041,11 +1371,176 @@ inline void mapClientToStreamCoords(
   const int sh = std::max<int>(1, static_cast<int>(streamH));
   const int denomX = std::max(1, fit.w - 1);
   const int denomY = std::max(1, fit.h - 1);
-  double u = std::clamp(static_cast<double>(clientX - fit.x) / static_cast<double>(denomX), 0.0, 1.0);
-  double v = std::clamp(static_cast<double>(clientY - fit.y) / static_cast<double>(denomY), 0.0, 1.0);
+  double u = std::clamp((clientX - static_cast<double>(fit.x)) / static_cast<double>(denomX), 0.0, 1.0);
+  double v = std::clamp((clientY - static_cast<double>(fit.y)) / static_cast<double>(denomY), 0.0, 1.0);
   outX = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(u * (sw - 1))), 0, sw - 1));
   outY = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(v * (sh - 1))), 0, sh - 1));
 }
+
+inline void mapClientToStreamCoords(
+    int clientX,
+    int clientY,
+    const AspectFitRect& fit,
+    uint32_t streamW,
+    uint32_t streamH,
+    uint16_t& outX,
+    uint16_t& outY) {
+  mapClientFloatToStreamCoords(
+      static_cast<double>(clientX),
+      static_cast<double>(clientY),
+      fit,
+      streamW,
+      streamH,
+      outX,
+      outY);
+}
+
+inline void clipClientExitToFitRect(
+    double x0,
+    double y0,
+    double x1,
+    double y1,
+    const AspectFitRect& fit,
+    double& outX,
+    double& outY) {
+  const double minX = static_cast<double>(fit.x);
+  const double minY = static_cast<double>(fit.y);
+  const double maxX = static_cast<double>(fit.x + std::max(0, fit.w - 1));
+  const double maxY = static_cast<double>(fit.y + std::max(0, fit.h - 1));
+  const double exitUpperX = static_cast<double>(fit.x + std::max(1, fit.w));
+  const double exitUpperY = static_cast<double>(fit.y + std::max(1, fit.h));
+  double bestT = 1.0;
+  const double dx = x1 - x0;
+  const double dy = y1 - y0;
+  if (x1 < minX) {
+    const double t = (dx < 0.0) ? std::clamp((minX - x0) / dx, 0.0, 1.0) : 0.0;
+    if (t < bestT) bestT = t;
+  } else if (x1 >= exitUpperX) {
+    const double t = (dx > 0.0) ? std::clamp((maxX - x0) / dx, 0.0, 1.0) : 0.0;
+    if (t < bestT) bestT = t;
+  }
+  if (y1 < minY) {
+    const double t = (dy < 0.0) ? std::clamp((minY - y0) / dy, 0.0, 1.0) : 0.0;
+    if (t < bestT) bestT = t;
+  } else if (y1 >= exitUpperY) {
+    const double t = (dy > 0.0) ? std::clamp((maxY - y0) / dy, 0.0, 1.0) : 0.0;
+    if (t < bestT) bestT = t;
+  }
+  outX = std::clamp(x0 + dx * bestT, minX, maxX);
+  outY = std::clamp(y0 + dy * bestT, minY, maxY);
+}
+
+struct AndroidLeftDragResult {
+  enum class Action : uint8_t {
+    None = 0,
+    DropAfterExit,
+    EmitBoundaryUp,
+  };
+  Action action = Action::None;
+  uint16_t streamX = 0;
+  uint16_t streamY = 0;
+};
+
+class AndroidLeftDragBoundsFilter {
+ public:
+  void reset() {
+    active_ = false;
+    exited_ = false;
+    prevClientX_ = 0;
+    prevClientY_ = 0;
+    lastStreamX_ = 0;
+    lastStreamY_ = 0;
+  }
+
+  bool isActive() const { return active_; }
+  bool hasExited() const { return exited_; }
+  uint16_t lastStreamX() const { return lastStreamX_; }
+  uint16_t lastStreamY() const { return lastStreamY_; }
+
+  void onLeftButtonDown(
+      int clientX,
+      int clientY,
+      const AspectFitRect& fit,
+      uint16_t mappedX,
+      uint16_t mappedY) {
+    exited_ = false;
+    lastStreamX_ = mappedX;
+    lastStreamY_ = mappedY;
+    if (isClientPointInsideFitRect(clientX, clientY, fit)) {
+      active_ = true;
+      prevClientX_ = clientX;
+      prevClientY_ = clientY;
+    } else {
+      active_ = false;
+    }
+  }
+
+  AndroidLeftDragResult onMouseMove(
+      bool leftButtonDown,
+      int clientX,
+      int clientY,
+      const AspectFitRect& fit,
+      uint32_t streamW,
+      uint32_t streamH) {
+    if (!leftButtonDown) {
+      if (exited_) {
+        reset();
+      }
+      active_ = false;
+      return {};
+    }
+    if (exited_) {
+      return AndroidLeftDragResult{AndroidLeftDragResult::Action::DropAfterExit, lastStreamX_, lastStreamY_};
+    }
+    if (!active_) {
+      return {};
+    }
+    if (isClientPointInsideFitRect(clientX, clientY, fit)) {
+      prevClientX_ = clientX;
+      prevClientY_ = clientY;
+      mapClientToStreamCoords(clientX, clientY, fit, streamW, streamH, lastStreamX_, lastStreamY_);
+      return {};
+    }
+
+    double exitX = 0.0;
+    double exitY = 0.0;
+    clipClientExitToFitRect(
+        static_cast<double>(prevClientX_),
+        static_cast<double>(prevClientY_),
+        static_cast<double>(clientX),
+        static_cast<double>(clientY),
+        fit,
+        exitX,
+        exitY);
+    uint16_t sx = 0;
+    uint16_t sy = 0;
+    mapClientFloatToStreamCoords(exitX, exitY, fit, streamW, streamH, sx, sy);
+    active_ = false;
+    exited_ = true;
+    lastStreamX_ = sx;
+    lastStreamY_ = sy;
+    return AndroidLeftDragResult{AndroidLeftDragResult::Action::EmitBoundaryUp, sx, sy};
+  }
+
+  AndroidLeftDragResult onLeftButtonUp() {
+    if (exited_) {
+      AndroidLeftDragResult res{AndroidLeftDragResult::Action::DropAfterExit, lastStreamX_, lastStreamY_};
+      reset();
+      return res;
+    }
+    active_ = false;
+    exited_ = false;
+    return {};
+  }
+
+ private:
+  bool active_ = false;
+  bool exited_ = false;
+  int prevClientX_ = 0;
+  int prevClientY_ = 0;
+  uint16_t lastStreamX_ = 0;
+  uint16_t lastStreamY_ = 0;
+};
 
 inline int seqDiffU8(uint8_t nextSeq, int prevSeq) {
   if (prevSeq < 0) return 1;
@@ -1198,6 +1693,11 @@ struct SessionEndedInfo {
   std::string by;
 };
 
+struct HostAwaitingConsentInfo {
+  std::string hostName;
+  int timeoutSec = 45;
+};
+
 namespace detail {
 
 inline void skipJsonWs(const std::string& s, size_t& pos) {
@@ -1311,11 +1811,17 @@ inline bool skipJsonValue(const std::string& s, size_t& pos) {
   return true;
 }
 
-inline std::string extractJsonStringField(const std::string& json, const char* targetKey) {
-  if (!targetKey || *targetKey == '\0') return {};
+inline bool extractJsonFieldValue(
+    const std::string& json,
+    const char* targetKey,
+    std::string& outVal,
+    bool& outIsString) {
+  outVal.clear();
+  outIsString = false;
+  if (!targetKey || *targetKey == '\0') return false;
   size_t pos = 0;
   skipJsonWs(json, pos);
-  if (pos >= json.size() || json[pos] != '{') return {};
+  if (pos >= json.size() || json[pos] != '{') return false;
   ++pos;
   while (pos < json.size()) {
     skipJsonWs(json, pos);
@@ -1329,32 +1835,95 @@ inline std::string extractJsonStringField(const std::string& json, const char* t
     if (pos < json.size() && json[pos] == '"') {
       std::string val;
       if (!readJsonString(json, pos, val)) break;
-      if (k == targetKey) return val;
+      if (k == targetKey) {
+        outVal = std::move(val);
+        outIsString = true;
+        return true;
+      }
     } else {
+      const size_t valStart = pos;
       if (!skipJsonValue(json, pos)) break;
+      if (k == targetKey) {
+        outVal = json.substr(valStart, pos - valStart);
+        outIsString = false;
+        return true;
+      }
     }
     skipJsonWs(json, pos);
     if (pos < json.size() && json[pos] == ',') ++pos;
   }
-  return {};
+  return false;
+}
+
+inline std::string extractJsonStringField(const std::string& json, const char* targetKey) {
+  std::string val;
+  bool isString = false;
+  if (!extractJsonFieldValue(json, targetKey, val, isString) || !isString) return {};
+  return val;
+}
+
+inline int extractJsonIntField(const std::string& json, const char* targetKey, int fallback) {
+  std::string val;
+  bool isString = false;
+  if (!extractJsonFieldValue(json, targetKey, val, isString) || isString || val.empty()) {
+    return fallback;
+  }
+  char* endPtr = nullptr;
+  long parsed = std::strtol(val.c_str(), &endPtr, 10);
+  if (endPtr == val.c_str()) return fallback;
+  return static_cast<int>(parsed);
 }
 
 }  // namespace detail
+
+inline std::string normalizeSessionEndedReason(const std::string& reason) {
+  if (reason == "taken_over") return "taken_over";
+  if (reason == "consent_rejected") return "consent_rejected";
+  if (reason == "consent_timeout") return "consent_timeout";
+  if (reason == "host_locked") return "host_locked";
+  if (reason == "control_denied") return "control_denied";
+  return "kicked";
+}
+
+inline bool parseHostAwaitingConsent(const uint8_t* data, size_t len, HostAwaitingConsentInfo& out) {
+  out = {};
+  std::string raw = (data && len > 0)
+      ? std::string(reinterpret_cast<const char*>(data), len)
+      : std::string{};
+  out.hostName = detail::extractJsonStringField(raw, "host");
+  int sec = detail::extractJsonIntField(raw, "timeoutSec", 45);
+  if (sec < 10) sec = 10;
+  if (sec > 120) sec = 120;
+  out.timeoutSec = sec;
+  return true;
+}
 
 inline bool parseSessionEnded(const uint8_t* data, size_t len, SessionEndedInfo& out) {
   out = {};
   std::string raw = (data && len > 0)
       ? std::string(reinterpret_cast<const char*>(data), len)
       : std::string{};
-  std::string reason = detail::extractJsonStringField(raw, "reason");
-  out.reason = (reason == "taken_over") ? "taken_over" : "kicked";
+  out.reason = normalizeSessionEndedReason(detail::extractJsonStringField(raw, "reason"));
   out.by = detail::extractJsonStringField(raw, "by");
   return true;
 }
 
 inline std::string formatSessionEndedMessage(const std::string& reason, const std::string& by) {
-  if (reason == "taken_over") {
+  const std::string norm = normalizeSessionEndedReason(reason);
+  if (norm == "taken_over") {
     return !by.empty() ? ("当前远控已被 " + by + " 接管") : "当前远控已被其他设备接管";
+  }
+  if (norm == "consent_rejected") {
+    return !by.empty() ? (by + " 拒绝了屏幕共享授权") : "对方拒绝了屏幕共享授权";
+  }
+  if (norm == "consent_timeout") {
+    return !by.empty() ? ("等待 " + by + " 确认屏幕共享超时") : "等待对方确认屏幕共享超时";
+  }
+  if (norm == "host_locked") {
+    return !by.empty() ? (by + " 已锁屏，无法启用屏幕共享") : "被控端已锁屏，无法启用屏幕共享";
+  }
+  if (norm == "control_denied") {
+    return !by.empty() ? (by + " 未允许你控制此设备") : "对方未允许你控制此设备";
   }
   return !by.empty() ? ("当前远控已被 " + by + " 远程断开") : "当前远控已被远程断开";
 }

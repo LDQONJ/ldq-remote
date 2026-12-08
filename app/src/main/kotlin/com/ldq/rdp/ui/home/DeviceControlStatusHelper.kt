@@ -79,14 +79,14 @@ internal fun isControllerPc(ctrl: RemoteControllerInfo): Boolean {
 
 internal fun formatTakeoverConfirmMessage(externalControllers: List<RemoteControllerInfo>): String {
   if (externalControllers.isEmpty()) {
-    return "继续进入将接管该电脑并断开当前控制端连接。"
+    return "继续进入将接管该设备并断开当前控制端连接。"
   }
   if (externalControllers.size == 1) {
     val c = externalControllers.first()
     val name = c.deviceName.trim().ifBlank { "其他设备" }
     val proto = formatControllerProtocolLabel(c.protocol)
-    return "当前正由 $name 远控（$proto），继续进入将接管该电脑并断开对方连接。"
+    return "当前正由 $name 远控（$proto），继续进入将接管该设备并断开对方连接。"
   }
   val names = externalControllers.joinToString("、") { it.deviceName.trim().ifBlank { "未知设备" } }
-  return "当前有 ${externalControllers.size} 台设备（$names）正在远控此电脑，继续进入将接管并断开对方连接。"
+  return "当前有 ${externalControllers.size} 台设备（$names）正在远控此设备，继续进入将接管并断开对方连接。"
 }

@@ -10,6 +10,8 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -613,5 +615,197 @@ func TestFetchRemoteWallpaperOverP2POnlyServer(t *testing.T) {
 	}
 	if unchanged || snap.Hash != wpHash || !bytes.Equal(snap.JPEG, wpJpg) {
 		t.Fatalf("unexpected P2P-only wallpaper fetch: unchanged=%v hash=%q len=%d", unchanged, snap.Hash, len(snap.JPEG))
+	}
+}
+
+func buildTestWallpaperJPEG(w, h int, accent uint8) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x * 255) / w),
+				G: uint8((y * 255) / h),
+				B: accent,
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82})
+	return buf.Bytes()
+}
+
+func TestFileWallpaperProviderPortraitPreservedAndUpdated(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "portrait-wp-secret",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	dummyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer dummyLn.Close()
+	go func() {
+		for {
+			c, aErr := dummyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	hostDir := t.TempDir()
+	clientDir := t.TempDir()
+	wpPath := filepath.Join(hostDir, HostWallpaperFileName)
+	portrait1 := buildTestWallpaperJPEG(450, 960, 140)
+	if len(portrait1) == 0 || len(portrait1) > wallpaperMaxTargetJPEG {
+		t.Fatalf("unexpected portrait1 jpeg size=%d", len(portrait1))
+	}
+	if err := os.WriteFile(wpPath, portrait1, 0o600); err != nil {
+		t.Fatalf("WriteFile(portrait1): %v", err)
+	}
+	hash1 := ComputeWallpaperHash(portrait1)
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:        srv.Addr().String(),
+		Room:              "portrait-wp-room",
+		HostName:          "ANDROID-PHONE",
+		Token:             "portrait-wp-secret",
+		TargetAddr:        dummyLn.Addr().String(),
+		BindIP:            "127.0.0.1",
+		StateDir:          hostDir,
+		StrictMTLS:        true,
+		AutoPinClients:    false,
+		LanPairPort:       -1,
+		WallpaperProvider: NewFileWallpaperProvider(wpPath),
+		STUNProbeAddrs:    []string{},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		rm := srv.rooms["portrait-wp-room"]
+		ready := rm != nil && rm.host != nil && rm.host.v4 != nil
+		srv.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	probes := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:       "android-phone",
+			TransportMode:   "RELAY_ONLY",
+			ServerAddr:      srv.Addr().String(),
+			Room:            "portrait-wp-room",
+			Token:           "portrait-wp-secret",
+			PeerFingerprint: hostSvc.Fingerprint(),
+			IdentityDir:     clientDir,
+			BindIP:          "127.0.0.1",
+		},
+	})
+	if len(probes) != 1 || !probes[0].Online || probes[0].WallpaperHash != hash1 {
+		t.Fatalf("expected probe WallpaperHash %q, got %+v", hash1, probes)
+	}
+
+	pairStatus, err := hostSvc.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	pairRes, err := PairHost(ctx, PairHostRequest{
+		IdentityDir: clientDir,
+		DeviceName:  "Controller-PC",
+		PinCode:     pairStatus.PinCode,
+		ServerAddr:  srv.Addr().String(),
+		BindIP:      "127.0.0.1",
+		Timeout:     8 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost: %v", err)
+	}
+	if pairRes.WallpaperHash != hash1 || pairRes.WallpaperBase64 == "" {
+		t.Fatalf("expected paired portrait wallpaper hash %q, got hash=%q b64Len=%d", hash1, pairRes.WallpaperHash, len(pairRes.WallpaperBase64))
+	}
+	pairedBytes, err := base64.StdEncoding.DecodeString(pairRes.WallpaperBase64)
+	if err != nil || !bytes.Equal(pairedBytes, portrait1) {
+		t.Fatalf("paired wallpaper bytes mismatch: err=%v len=%d", err, len(pairedBytes))
+	}
+	pairedImg, err := jpeg.Decode(bytes.NewReader(pairedBytes))
+	if err != nil || pairedImg.Bounds().Dx() != 450 || pairedImg.Bounds().Dy() != 960 {
+		t.Fatalf("expected preserved portrait 450x960 dimensions, got err=%v bounds=%v", err, func() image.Rectangle {
+			if pairedImg == nil {
+				return image.Rectangle{}
+			}
+			return pairedImg.Bounds()
+		}())
+	}
+
+	cfg := ClientConfig{
+		ServerAddr:      srv.Addr().String(),
+		Room:            "portrait-wp-room",
+		Token:           "portrait-wp-secret",
+		Mode:            ModeRelay,
+		BindIP:          "127.0.0.1",
+		IdentityDir:     clientDir,
+		PeerFingerprint: hostSvc.Fingerprint(),
+		STUNProbeAddrs:  []string{},
+	}
+	snap1, unchanged1, err := FetchRemoteWallpaper(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(initial): %v", err)
+	}
+	if unchanged1 || snap1.Hash != hash1 || !bytes.Equal(snap1.JPEG, portrait1) {
+		t.Fatalf("unexpected initial fetch: unchanged=%v hash=%q len=%d", unchanged1, snap1.Hash, len(snap1.JPEG))
+	}
+	snapSame, unchangedSame, err := FetchRemoteWallpaper(ctx, cfg, hash1)
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(unchanged): %v", err)
+	}
+	if !unchangedSame || snapSame.Hash != hash1 || len(snapSame.JPEG) != 0 {
+		t.Fatalf("expected unchanged=true when knownHash matches, got unchanged=%v hash=%q len=%d", unchangedSame, snapSame.Hash, len(snapSame.JPEG))
+	}
+
+	portrait2 := buildTestWallpaperJPEG(420, 900, 230)
+	if err := os.WriteFile(wpPath, portrait2, 0o600); err != nil {
+		t.Fatalf("WriteFile(portrait2): %v", err)
+	}
+	// Ensure modtime/size change triggers refresh after cache invalidation.
+	hostSvc.InvalidateWallpaperCache()
+	hash2 := ComputeWallpaperHash(portrait2)
+	snap2, unchanged2, err := FetchRemoteWallpaper(ctx, cfg, hash1)
+	if err != nil {
+		t.Fatalf("FetchRemoteWallpaper(updated): %v", err)
+	}
+	if unchanged2 || snap2.Hash != hash2 || !bytes.Equal(snap2.JPEG, portrait2) {
+		t.Fatalf("unexpected updated wallpaper fetch: unchanged=%v hash=%q len=%d wantHash=%q", unchanged2, snap2.Hash, len(snap2.JPEG), hash2)
+	}
+	img2, err := jpeg.Decode(bytes.NewReader(snap2.JPEG))
+	if err != nil || img2.Bounds().Dx() != 420 || img2.Bounds().Dy() != 900 {
+		t.Fatalf("expected updated 420x900 portrait dimensions, got err=%v img=%v", err, img2)
+	}
+
+	if err := os.Remove(wpPath); err != nil {
+		t.Fatalf("Remove(wpPath): %v", err)
+	}
+	hostSvc.InvalidateWallpaperCache()
+	cleared := hostSvc.currentWallpaperSnapshot()
+	if len(cleared.JPEG) != 0 || cleared.Hash != "" {
+		t.Fatalf("expected cleared snapshot after file removal, got len=%d hash=%q", len(cleared.JPEG), cleared.Hash)
 	}
 }

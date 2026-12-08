@@ -42,6 +42,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var hasVideoInfo: Bool = false
     private var hasReceivedFirstFrame: Bool = false
     private var hasEstablishedSession: Bool = false
+    private var needSyncAndroidHostToggles: Bool = true
     private var isHostUpdatingState: Bool = false
     private var isSessionEndedState: Bool = false
     private var shuttingDown: Bool = false
@@ -258,6 +259,27 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func hudDidRequestSpecialAction(_ action: UInt8) {
         streamClient.sendSpecialAction(action)
+        guard config.isHostAndroid else { return }
+        switch action {
+        case SpecialAction.androidKeepUnlockedOn:
+            config.androidKeepUnlocked = true
+            hudController.updateConfig(config, rebuildPanelIfOpen: false)
+            controlClient?.sendSaveDisplay(config)
+        case SpecialAction.androidKeepUnlockedOff:
+            config.androidKeepUnlocked = false
+            hudController.updateConfig(config, rebuildPanelIfOpen: false)
+            controlClient?.sendSaveDisplay(config)
+        case SpecialAction.androidDimScreenOn:
+            config.androidDimScreen = true
+            hudController.updateConfig(config, rebuildPanelIfOpen: false)
+            controlClient?.sendSaveDisplay(config)
+        case SpecialAction.androidDimScreenOff:
+            config.androidDimScreen = false
+            hudController.updateConfig(config, rebuildPanelIfOpen: false)
+            controlClient?.sendSaveDisplay(config)
+        default:
+            break
+        }
     }
 
     func hudDidRequestDarwinSpotlight() {
@@ -361,6 +383,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestRotateResolution() {
+        if config.isHostAndroid {
+            hudController.showToast("Android 设备请在手机端旋转屏幕方向")
+            return
+        }
         let baseW = (config.width > 0 && config.height > 0) ? config.width : currentStreamW
         let baseH = (config.width > 0 && config.height > 0) ? config.height : currentStreamH
         let clamped = clampSymmetricStreamEnvelope(width: max(640, baseH), height: max(480, baseW))
@@ -509,6 +535,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if !connected {
                     self.hasVideoInfo = false
                     self.hasReceivedFirstFrame = false
+                    self.needSyncAndroidHostToggles = true
                 }
                 if self.hasEstablishedSession {
                     self.hudController.setModalState(.reconnecting(message: text))
@@ -542,6 +569,27 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             )
             self.floatingController.updateVideoAspect(width: info.streamWidth, height: info.streamHeight)
             self.updateWindowAspectConstraint()
+            if self.config.isHostAndroid && self.needSyncAndroidHostToggles {
+                self.needSyncAndroidHostToggles = false
+                if self.config.androidKeepUnlocked {
+                    self.streamClient.sendSpecialAction(SpecialAction.androidKeepUnlockedOn)
+                }
+                if self.config.androidDimScreen {
+                    self.streamClient.sendSpecialAction(SpecialAction.androidDimScreenOn)
+                }
+            }
+            if self.config.isHostAndroid && info.captureWidth > 0 && info.captureHeight > 0 {
+                let changed = (self.config.hostScreenWidth != info.captureWidth || self.config.hostScreenHeight != info.captureHeight)
+                if changed {
+                    self.config.hostScreenWidth = info.captureWidth
+                    self.config.hostScreenHeight = info.captureHeight
+                    self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
+                    self.controlClient?.sendSaveDisplay(self.config)
+                }
+                if normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto" && !self.inPipMode {
+                    self.reportCanvasViewportSize()
+                }
+            }
         }
         streamClient.onFirstFrameRendered = { [weak self] in
             guard let self else { return }
@@ -607,6 +655,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.remoteHostScalePercent = 0
             self.canvasView.resetRemoteCursorState()
             self.hudController.setModalState(.hostUpdating(waitSec: 0, message: "更新完成后将自动重连"))
+        }
+        streamClient.onAwaitingConsent = { [weak self] hostName, _ in
+            guard let self, !self.hasVideoInfo, !self.isSessionEndedState, !self.isHostUpdatingState else { return }
+            self.cancelStreamAutoRecover()
+            let target = hostName.isEmpty ? self.config.profileName : hostName
+            let msg = target.isEmpty ? "等待对方确认屏幕共享…" : "等待 \(target) 确认屏幕共享…"
+            self.hudController.setModalState(.connecting(message: msg))
         }
         streamClient.onSessionEnded = { [weak self] reason, by in
             guard let self else { return }
@@ -719,6 +774,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 self.config.port = port
                 self.hasVideoInfo = false
                 self.hasReceivedFirstFrame = false
+                self.needSyncAndroidHostToggles = true
                 self.hudController.setModalState(.reconnecting(message: "正在重新连接远程画面..."))
                 self.scheduleStreamAutoRecoverIfNeeded(delay: 8.0)
                 self.streamClient.reconnect(host: host, port: port)
@@ -758,8 +814,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             case let .streamConfig(sc):
                 let oldW = self.config.width
                 let oldH = self.config.height
+                let oldAndroidMode = normalizeAndroidResolutionMode(self.config.androidResolutionMode)
                 if let w = sc.width { self.config.width = w }
                 if let h = sc.height { self.config.height = h }
+                if let sw = sc.hostScreenWidth, sw > 0 { self.config.hostScreenWidth = sw }
+                if let sh = sc.hostScreenHeight, sh > 0 { self.config.hostScreenHeight = sh }
+                if let am = sc.androidResolutionMode, !am.isEmpty {
+                    self.config.androidResolutionMode = normalizeAndroidResolutionMode(am)
+                }
                 self.config.dynamicResolution = (self.config.width <= 0 || self.config.height <= 0)
                 if let s = sc.scalePercent { self.config.scalePercent = s }
                 if let fps = sc.streamFps { self.config.streamFps = fps }
@@ -771,7 +833,33 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
                 if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
-                if self.config.width > 0 && self.config.height > 0 && (self.config.width != oldW || self.config.height != oldH) {
+                if self.config.isHostAndroid {
+                    if let keep = sc.androidKeepUnlocked {
+                        let changed = (self.config.androidKeepUnlocked != keep)
+                        self.config.androidKeepUnlocked = keep
+                        if changed && self.hasVideoInfo {
+                            self.streamClient.sendSpecialAction(
+                                keep ? SpecialAction.androidKeepUnlockedOn : SpecialAction.androidKeepUnlockedOff
+                            )
+                        }
+                    }
+                    if let dim = sc.androidDimScreen {
+                        let changed = (self.config.androidDimScreen != dim)
+                        self.config.androidDimScreen = dim
+                        if changed && self.hasVideoInfo {
+                            self.streamClient.sendSpecialAction(
+                                dim ? SpecialAction.androidDimScreenOn : SpecialAction.androidDimScreenOff
+                            )
+                        }
+                    }
+                } else {
+                    self.config.androidKeepUnlocked = false
+                    self.config.androidDimScreen = false
+                }
+                let androidModeChanged = self.config.isHostAndroid
+                    && normalizeAndroidResolutionMode(self.config.androidResolutionMode) != oldAndroidMode
+                if (self.config.width > 0 && self.config.height > 0 && (self.config.width != oldW || self.config.height != oldH))
+                    || androidModeChanged {
                     self.hudController.setAdaptingResolution(true)
                 }
                 self.streamClient.applyConfig(self.config)
@@ -864,7 +952,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             streamWidth: currentStreamW,
             streamHeight: currentStreamH,
             hasVideoInfo: hasVideoInfo,
-            isAdaptingResolution: hudController.isAdaptingResolution
+            isAdaptingResolution: hudController.isAdaptingResolution,
+            lockToStreamAspectWhenDynamic: config.isHostAndroid
         ) else {
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
             return

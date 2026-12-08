@@ -39,9 +39,11 @@ constexpr UINT_PTR kTimerResizeNoticeClear = 5;
 constexpr UINT_PTR kTimerStreamAutoRecover = 6;
 
 struct StreamUiEvent {
-  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS } kind = Kind::STATS;
+  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, AWAITING_CONSENT, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS } kind = Kind::STATS;
   int width = 0;
   int height = 0;
+  int captureW = 0;
+  int captureH = 0;
   double fps = 0.0;
   double rxMbps = 0.0;
   int64_t retransTotal = -1;
@@ -259,8 +261,17 @@ void refreshHudState(ViewerApp* app) {
   if (!app) return;
   const int curW = app->isDirectStream ? app->directStream.currentWidth() : app->rdp.currentWidth();
   const int curH = app->isDirectStream ? app->directStream.currentHeight() : app->rdp.currentHeight();
+  ViewerConfig hudCfg = app->cfg;
+  if (app->isDirectStream && hudCfg.isAndroidHost() && app->directStream.hasVideoInfo()) {
+    const int capW = app->directStream.currentCaptureWidth();
+    const int capH = app->directStream.currentCaptureHeight();
+    if (capW > 0 && capH > 0) {
+      hudCfg.hostScreenWidth = capW;
+      hudCfg.hostScreenHeight = capH;
+    }
+  }
   app->hud.updateState(
-      app->cfg,
+      hudCfg,
       app->telemetry,
       curW,
       curH,
@@ -294,18 +305,38 @@ void syncRdpViewport(ViewerApp* app) {
   app->rdp.syncViewportToParent();
 }
 
+bool isDynamicViewportSyncEnabled(const ViewerApp* app) {
+  if (!app) return false;
+  if (app->isDirectStream && app->cfg.isAndroidHost()) {
+    return stream::normalizeAndroidResolutionMode(app->cfg.androidResolutionMode) == "auto";
+  }
+  return app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution;
+}
+
 bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAspectH) {
   if (!app) return false;
-  if (!app->isFloating && (app->cfg.width <= 0 || app->cfg.height <= 0)) {
+  const bool androidStreamLock =
+      app->isDirectStream && app->cfg.isAndroidHost() && app->directStream.isVideoReady();
+  if (!app->isFloating && !androidStreamLock && (app->cfg.width <= 0 || app->cfg.height <= 0)) {
     return false;
   }
-  if (app->isDirectStream && !app->isAdaptingResolution && app->directStream.isVideoReady()) {
-    const int sw = app->directStream.currentWidth();
-    const int sh = app->directStream.currentHeight();
-    if (sw > 0 && sh > 0) {
-      outAspectW = sw;
-      outAspectH = sh;
-      return true;
+  if (app->isDirectStream && app->directStream.isVideoReady()) {
+    if (!app->isAdaptingResolution) {
+      const int sw = app->directStream.currentWidth();
+      const int sh = app->directStream.currentHeight();
+      if (sw > 0 && sh > 0) {
+        outAspectW = sw;
+        outAspectH = sh;
+        return true;
+      }
+    } else if (androidStreamLock && app->directStream.hasVideoInfo()) {
+      const int cw = app->directStream.currentCaptureWidth();
+      const int ch = app->directStream.currentCaptureHeight();
+      if (cw > 0 && ch > 0) {
+        outAspectW = cw;
+        outAspectH = ch;
+        return true;
+      }
     }
   } else if (!app->isDirectStream && app->isConnected && !app->isConnecting) {
     const int rw = app->rdp.currentWidth();
@@ -379,6 +410,7 @@ bool isInternalHudWindow(const ViewerApp* app, HWND target) {
          target == app->hud.panelWindow() ||
          target == app->hud.capsuleWindow() ||
          target == app->hud.netHudWindow() ||
+         target == app->hud.imePillWindow() ||
          target == app->hud.waitWindow() ||
          target == app->hud.floatingOverlayWindow();
 }
@@ -420,6 +452,7 @@ void syncInterceptAndHud(ViewerApp* app) {
     }
     refreshHudState(app);
   }
+  const bool isAndroidDirectStream = app->isDirectStream && app->cfg.isAndroidHost();
   const bool mstscHookBypass = !app->isDirectStream && (app->rdp.appliedKeyboardHookMode() == 1);
   const bool effectiveIntercept = app->cfg.interceptSystemKeys && !app->tempInterceptSuspended && !app->isFloating;
   bool changed = app->interceptor.syncState(
@@ -429,7 +462,8 @@ void syncInterceptAndHud(ViewerApp* app) {
       mstscHookBypass,
       app->cfg.interceptSystemKeys,
       app->tempInterceptSuspended,
-      app->isDirectStream);
+      app->isDirectStream && !app->cfg.isAndroidHost(),
+      !isAndroidDirectStream);
   if (changed) {
     refreshHudState(app);
   }
@@ -461,7 +495,7 @@ void enterSessionEndedState(
   if (!app || app->userClosed) return;
   const bool newlyEntered = !app->isSessionEnded;
   app->isSessionEnded = true;
-  app->sessionEndedReason = (reason == "taken_over") ? "taken_over" : "kicked";
+  app->sessionEndedReason = stream::normalizeSessionEndedReason(reason);
   app->sessionEndedBy = by;
   app->isHostUpdating = false;
   app->isReconnecting = false;
@@ -647,6 +681,9 @@ void applyFullscreenMode(ViewerApp* app, bool wantFullscreen) {
     KillTimer(app->mainHwnd, kTimerResizeDebounce);
     app->directStream.setFullscreen(wantFullscreen);
     app->directStream.onWindowResized(cw, ch, true);
+    if (app->cfg.isAndroidHost() && app->isConnected && isDynamicViewportSyncEnabled(app)) {
+      app->directStream.syncWindowResolutionIfDynamic();
+    }
   } else {
     syncRdpViewport(app);
     if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
@@ -806,7 +843,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   if (app->isDirectStream) {
     KillTimer(app->mainHwnd, kTimerResizeDebounce);
     app->directStream.onWindowResized(cw, ch, IsZoomed(app->mainHwnd) != FALSE);
-    if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+    if (isDynamicViewportSyncEnabled(app) && app->isConnected) {
       app->directStream.syncWindowResolutionIfDynamic();
     }
     ::SetFocus(app->mainHwnd);
@@ -898,8 +935,53 @@ void applyRequestedDisplay(ViewerApp* app, int width, int height, int scalePerce
   refreshHudState(app);
 }
 
+void applyRequestedAndroidResolution(ViewerApp* app, const std::string& modeRaw) {
+  if (!app) return;
+  const std::string mode = stream::normalizeAndroidResolutionMode(modeRaw);
+  app->cfg.androidResolutionMode = mode;
+  if (mode == "auto") {
+    app->cfg.width = 0;
+    app->cfg.height = 0;
+    app->cfg.dynamicResolution = true;
+  } else {
+    const int effSW = (app->isDirectStream && app->directStream.hasVideoInfo())
+        ? app->directStream.currentCaptureWidth()
+        : app->cfg.hostScreenWidth;
+    const int effSH = (app->isDirectStream && app->directStream.hasVideoInfo())
+        ? app->directStream.currentCaptureHeight()
+        : app->cfg.hostScreenHeight;
+    if (effSW > 0 && effSH > 0) {
+      app->cfg.hostScreenWidth = effSW;
+      app->cfg.hostScreenHeight = effSH;
+    }
+    auto dims = stream::computeAndroidTierDimensions(effSW, effSH, mode);
+    app->cfg.width = dims.first;
+    app->cfg.height = dims.second;
+  }
+  if (app->isDirectStream) {
+    app->directStream.updateAndroidResolutionMode(mode);
+  }
+  if (app->isFloating) {
+    int aw = app->cfg.width;
+    int ah = app->cfg.height;
+    if (aw <= 0 || ah <= 0) resolveLockedWindowAspect(app, aw, ah);
+    fitAndMoveFloatingWindow(app, aw, ah, true);
+  } else if (!app->isFullscreen) {
+    int aw = 0, ah = 0;
+    if (resolveLockedWindowAspect(app, aw, ah)) {
+      snapWindowToFixedAspect(app, aw, ah);
+    }
+  }
+  persistViewerConfigToDesktop(app);
+  refreshHudState(app);
+}
+
 void applyToggleOrientation(ViewerApp* app) {
   if (!app || !app->mainHwnd) return;
+  if (app->cfg.isAndroidHost()) {
+    setTransientStatusNotice(app, "Android 设备请在手机端旋转屏幕方向", 3500);
+    return;
+  }
   const int curStreamW = app->isDirectStream ? app->directStream.currentWidth() : app->rdp.currentWidth();
   const int curStreamH = app->isDirectStream ? app->directStream.currentHeight() : app->rdp.currentHeight();
   int curW = (curStreamW > 0) ? curStreamW : app->cfg.width;
@@ -1035,7 +1117,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->directStream.onWindowResized(w, h, maximizedNow);
             if (maximizedNow || app->isFloating) {
               KillTimer(hwnd, kTimerResizeDebounce);
-            } else if (app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+              if (maximizedNow && !app->isFloating && isDynamicViewportSyncEnabled(app) && app->isConnected) {
+                app->directStream.syncWindowResolutionIfDynamic();
+              }
+            } else if (isDynamicViewportSyncEnabled(app) && app->isConnected) {
               SetTimer(hwnd, kTimerResizeDebounce, 260, nullptr);
             }
           } else {
@@ -1191,7 +1276,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->sizingStartCH = 0;
         app->sizingCornerWidthDrives = -1;
         if (!app->isFloating && app->isDirectStream && app->isConnected &&
-            app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution) {
+            isDynamicViewportSyncEnabled(app)) {
           KillTimer(hwnd, kTimerResizeDebounce);
           app->directStream.syncWindowResolutionIfDynamic();
         }
@@ -1234,7 +1319,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (app) {
         if (wp == kTimerResizeDebounce) {
           KillTimer(hwnd, kTimerResizeDebounce);
-          if (!app->isFloating && app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution && app->isConnected) {
+          if (!app->isFloating && isDynamicViewportSyncEnabled(app) && app->isConnected) {
             if (app->isDirectStream) {
               app->directStream.syncWindowResolutionIfDynamic();
             } else {
@@ -1400,6 +1485,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (const auto& ev : evs) {
           switch (ev.kind) {
             case StreamUiEvent::Kind::CONNECTED: {
+              const bool wasConnected = app->isConnected;
               clearHostUpdatingState(app);
               clearSessionEndedState(app);
               app->isConnecting = false;
@@ -1408,11 +1494,28 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               KillTimer(hwnd, kTimerResizeNoticeClear);
               app->transientNoticeActive = false;
               app->statusNotice.clear();
+              if (app->cfg.isAndroidHost() && ev.captureW > 0 && ev.captureH > 0 &&
+                  (app->cfg.hostScreenWidth != ev.captureW || app->cfg.hostScreenHeight != ev.captureH)) {
+                app->cfg.hostScreenWidth = ev.captureW;
+                app->cfg.hostScreenHeight = ev.captureH;
+                persistViewerConfigToDesktop(app);
+              }
+              if (!wasConnected && app->cfg.isAndroidHost() && app->isDirectStream) {
+                if (app->cfg.androidKeepUnlocked) {
+                  app->directStream.sendSpecialAction(stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON);
+                }
+                if (app->cfg.androidDimScreen) {
+                  app->directStream.sendSpecialAction(stream::SPECIAL_ANDROID_DIM_SCREEN_ON);
+                }
+              }
               if (!app->isFloating) {
-                app->directStream.syncWindowResolutionIfDynamic();
                 int aw = 0, ah = 0;
                 if (resolveLockedWindowAspect(app, aw, ah)) {
                   snapWindowToFixedAspect(app, aw, ah);
+                  KillTimer(hwnd, kTimerResizeDebounce);
+                }
+                if (!wasConnected) {
+                  app->directStream.syncWindowResolutionIfDynamic();
                 }
               } else {
                 int aw = 16, ah = 9;
@@ -1428,6 +1531,18 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             case StreamUiEvent::Kind::HOST_UPDATING: {
               enterHostUpdatingState(app, 0, ev.message);
+              break;
+            }
+            case StreamUiEvent::Kind::AWAITING_CONSENT: {
+              if (!app->isConnected && !app->isSessionEnded && !app->isHostUpdating) {
+                app->isConnecting = true;
+                app->isReconnecting = false;
+                KillTimer(hwnd, kTimerStreamAutoRecover);
+                app->statusNotice = !ev.message.empty()
+                    ? ("等待 " + ev.message + " 确认屏幕共享…")
+                    : "等待对方确认屏幕共享…";
+                refreshHudState(app);
+              }
               break;
             }
             case StreamUiEvent::Kind::SESSION_ENDED: {
@@ -1594,6 +1709,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.width = m.width;
             app->cfg.height = m.height;
             app->cfg.scalePercent = m.scalePercent;
+            if (m.hostScreenWidth > 0 && m.hostScreenHeight > 0) {
+              app->cfg.hostScreenWidth = m.hostScreenWidth;
+              app->cfg.hostScreenHeight = m.hostScreenHeight;
+            }
+            if (!m.androidResolutionMode.empty()) {
+              app->cfg.androidResolutionMode = stream::normalizeAndroidResolutionMode(m.androidResolutionMode);
+            }
             app->cfg.streamFps = m.streamFps;
             app->cfg.targetBitrateMbps = m.targetBitrateMbps;
             app->cfg.preferHevc = m.preferHevc;
@@ -1603,9 +1725,35 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.redirectClipboard = m.redirectClipboard;
             app->cfg.lockOnDisconnect = m.lockOnDisconnect;
             app->cfg.blockHostInput = m.blockHostInput;
+            if (app->cfg.isAndroidHost()) {
+              if (m.hasAndroidKeepUnlocked) {
+                const bool changed = (app->cfg.androidKeepUnlocked != m.androidKeepUnlocked);
+                app->cfg.androidKeepUnlocked = m.androidKeepUnlocked;
+                if (changed && app->isConnected) {
+                  app->directStream.sendSpecialAction(
+                      m.androidKeepUnlocked ? stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON
+                                            : stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF);
+                }
+              }
+              if (m.hasAndroidDimScreen) {
+                const bool changed = (app->cfg.androidDimScreen != m.androidDimScreen);
+                app->cfg.androidDimScreen = m.androidDimScreen;
+                if (changed && app->isConnected) {
+                  app->directStream.sendSpecialAction(
+                      m.androidDimScreen ? stream::SPECIAL_ANDROID_DIM_SCREEN_ON
+                                         : stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
+                }
+              }
+            } else {
+              app->cfg.androidKeepUnlocked = false;
+              app->cfg.androidDimScreen = false;
+            }
             app->directStream.applyControlStreamConfig(m);
-            if (m.width > 0 && m.height > 0) {
-              snapWindowToFixedAspect(app, m.width, m.height);
+            if (!app->isFloating) {
+              int aw = 0, ah = 0;
+              if (resolveLockedWindowAspect(app, aw, ah)) {
+                snapWindowToFixedAspect(app, aw, ah);
+              }
             }
             refreshHudState(app);
           } else if (m.cmd == "set_intercept" && m.hasInterceptEnabled) {
@@ -1749,8 +1897,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   app->cfg = cfg;
   app->isDirectStream = (cfg.sessionProtocol == "DIRECT_STREAM");
   g_app = app.get();
-  logViewer("[init] proto=%s host=%s port=%d w=%d h=%d scale=%d fullscreen=%d intercept=%d fps=%d bitrate=%d",
-            cfg.sessionProtocol.c_str(), cfg.host.c_str(), cfg.port, cfg.width, cfg.height, cfg.scalePercent,
+  logViewer("[init] proto=%s hostOs=%s host=%s port=%d w=%d h=%d scale=%d fullscreen=%d intercept=%d fps=%d bitrate=%d",
+            cfg.sessionProtocol.c_str(), cfg.hostOs.c_str(), cfg.host.c_str(), cfg.port, cfg.width, cfg.height, cfg.scalePercent,
             cfg.fullscreen ? 1 : 0, cfg.interceptSystemKeys ? 1 : 0, cfg.streamFps, cfg.targetBitrateMbps);
 
   WNDCLASSEXW wc{};
@@ -1795,7 +1943,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
   const DWORD mainExStyle = app->isDirectStream ? WS_EX_NOREDIRECTIONBITMAP : 0;
   const DWORD mainStyle = WS_OVERLAPPEDWINDOW | (!app->isDirectStream ? WS_CLIPCHILDREN : 0);
-  if (app->isDirectStream) {
+  const bool disableLocalIme = app->isDirectStream && !app->cfg.isAndroidHost();
+  if (disableLocalIme) {
     // Disable local IMM32 before the first HWND on this UI thread processes WM_CREATE.
     ImmDisableIME(GetCurrentThreadId());
   }
@@ -1811,7 +1960,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     return 4;
   }
 
-  if (app->isDirectStream) {
+  if (disableLocalIme) {
     // Disassociate both IMM32 and Windows TSF (Microsoft Pinyin, etc.) from the stream canvas
     // so local IME composition windows and Shift-based mode toggles stay exclusively remote.
     ImmAssociateContextEx(app->mainHwnd, nullptr, IACE_IGNORENOCONTEXT);
@@ -1892,6 +2041,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       app->rdp.focusControl();
     }
   };
+  hudCb.onSendSpecialAction = [&](uint8_t action) {
+    if (app->isDirectStream) {
+      app->directStream.sendSpecialAction(action);
+      if (action == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON ||
+          action == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF) {
+        app->cfg.androidKeepUnlocked = (action == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON);
+        persistViewerConfigToDesktop(app.get());
+        refreshHudState(app.get());
+      } else if (action == stream::SPECIAL_ANDROID_DIM_SCREEN_ON ||
+                 action == stream::SPECIAL_ANDROID_DIM_SCREEN_OFF) {
+        app->cfg.androidDimScreen = (action == stream::SPECIAL_ANDROID_DIM_SCREEN_ON);
+        persistViewerConfigToDesktop(app.get());
+        refreshHudState(app.get());
+      } else {
+        ::SetFocus(app->mainHwnd);
+      }
+    }
+  };
   hudCb.onToggleFloating = [&]() {
     applyFloatingMode(app.get(), !app->isFloating);
   };
@@ -1949,6 +2116,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   };
   hudCb.onApplyDisplay = [&](int w, int h, int sc) {
     applyRequestedDisplay(app.get(), w, h, sc);
+  };
+  hudCb.onApplyAndroidResolution = [&](const std::string& mode) {
+    applyRequestedAndroidResolution(app.get(), mode);
   };
   hudCb.onApplyStreamSettings = [&](int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacy, bool audio, bool lockDisc, bool blockHostInput) {
     app->cfg.streamFps = fps;
@@ -2071,11 +2241,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       PostMessageW(app->mainHwnd, kMsgStreamEvent, 0, 0);
     };
     DirectStreamCallbacks dsCb{};
-    dsCb.onConnected = [pushStreamEv](int w, int h, const std::string& codecTag) {
+    dsCb.onConnected = [pushStreamEv](int w, int h, int capW, int capH, const std::string& codecTag) {
       StreamUiEvent ev{};
       ev.kind = StreamUiEvent::Kind::CONNECTED;
       ev.width = w;
       ev.height = h;
+      ev.captureW = capW;
+      ev.captureH = capH;
       ev.codecTag = codecTag;
       pushStreamEv(std::move(ev));
     };
@@ -2090,6 +2262,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       StreamUiEvent ev{};
       ev.kind = StreamUiEvent::Kind::HOST_UPDATING;
       ev.message = "更新完成后将自动重连";
+      pushStreamEv(std::move(ev));
+    };
+    dsCb.onAwaitingConsent = [pushStreamEv](const std::string& hostName, int) {
+      StreamUiEvent ev{};
+      ev.kind = StreamUiEvent::Kind::AWAITING_CONSENT;
+      ev.message = hostName;
       pushStreamEv(std::move(ev));
     };
     dsCb.onSessionEnded = [pushStreamEv](const std::string& reason, const std::string& by) {
@@ -2120,6 +2298,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       ev.retransTotal = tm.hostRetransTotal;
       ev.codecTag = codecTag;
       pushStreamEv(std::move(ev));
+    };
+    dsCb.onImeCompositionChanged = [&app](const std::wstring& compText, int cursorPos, int clientX, int clientY) {
+      if (app && app->hud.imePillWindow()) {
+        app->hud.setImeComposition(compText, cursorPos, clientX, clientY);
+      }
     };
 
     if (!app->directStream.createAndConnect(app->mainHwnd, app->cfg, std::move(dsCb), errStr)) {
@@ -2293,7 +2476,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             app->isDirectStream,
             app->hud.isPanelOpen() || app->isHostUpdating,
             msg.message,
-            msg.wParam)) {
+            msg.wParam,
+            app->cfg.isAndroidHost())) {
       TranslateMessage(&msg);
     }
     DispatchMessageW(&msg);

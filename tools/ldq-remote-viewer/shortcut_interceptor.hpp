@@ -59,7 +59,8 @@ class ShortcutInterceptor {
       bool bypassWhenDisabled = false,
       bool chordToggleEnabled = true,
       bool resumeOnCanvasClick = false,
-      bool interceptImeKeys = false);
+      bool interceptImeKeys = false,
+      bool interceptAllKeys = true);
 
   void setClickResumeExcludeWindows(std::vector<HWND> hwnds);
 
@@ -159,6 +160,7 @@ class ShortcutInterceptor {
   bool bypassWhenDisabled_ = false;
   bool chordToggleEnabled_ = true;
   bool interceptImeKeys_ = false;
+  bool interceptAllKeys_ = true;
 
   uint8_t winDownMask_ = 0;   // bit 0 = LWin, bit 1 = RWin
   uint8_t ctrlDownMask_ = 0;  // bit 0 = LCtrl, bit 1 = RCtrl, bit 2 = VK_CONTROL

@@ -1003,6 +1003,14 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   wcNet.lpszClassName = L"LDQViewerNetHud";
   RegisterClassExW(&wcNet);
 
+  WNDCLASSEXW wcIme{};
+  wcIme.cbSize = sizeof(wcIme);
+  wcIme.lpfnWndProc = imePillWndProc;
+  wcIme.hInstance = hInst_;
+  wcIme.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcIme.lpszClassName = L"LDQViewerImePill";
+  RegisterClassExW(&wcIme);
+
   WNDCLASSEXW wcCap{};
   wcCap.cbSize = sizeof(wcCap);
   wcCap.lpfnWndProc = capsuleWndProc;
@@ -1047,6 +1055,18 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
       hInst_,
       this);
   if (!netHudHwnd_) return false;
+
+  imePillHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+      L"LDQViewerImePill",
+      L"",
+      WS_POPUP,
+      0, 0, 120, 32,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!imePillHwnd_) return false;
 
   capsuleHwnd_ = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -1122,6 +1142,11 @@ void HudOverlay::destroy() {
     DestroyWindow(capsuleHwnd_);
     capsuleHwnd_ = nullptr;
   }
+  if (imePillHwnd_) {
+    DestroyWindow(imePillHwnd_);
+    imePillHwnd_ = nullptr;
+  }
+  imeCompText_.clear();
   if (netHudHwnd_) {
     DestroyWindow(netHudHwnd_);
     netHudHwnd_ = nullptr;
@@ -1137,6 +1162,7 @@ void HudOverlay::syncVisibility() {
   if (!ownerShown) {
     stopPanelDockAnimation();
     if (netHudHwnd_) ShowWindow(netHudHwnd_, SW_HIDE);
+    if (imePillHwnd_) ShowWindow(imePillHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
@@ -1152,6 +1178,10 @@ void HudOverlay::syncVisibility() {
     ShowWindow(capsuleHwnd_, (panelOpen_ || isFloating_) ? SW_HIDE : SW_SHOWNOACTIVATE);
   }
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  if (imePillHwnd_) {
+    const bool showIme = !imeCompText_.empty() && !panelOpen_ && !isFloating_ && !waitActive;
+    ShowWindow(imePillHwnd_, showIme ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
   if (floatingOverlayHwnd_) {
     ShowWindow(floatingOverlayHwnd_, (isFloating_ && !panelOpen_ && !waitActive) ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
@@ -1168,7 +1198,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (!ownerHwnd_) return;
 
   auto isOverlayHwnd = [&](HWND h) -> bool {
-    return h && (h == netHudHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
+    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
   };
   auto isTopmost = [](HWND h) -> bool {
     return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1209,8 +1239,9 @@ void HudOverlay::syncZOrder(bool force) {
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (!force && topmostApplied_ == wantTopmost) {
     bool healthy = true;
-    HWND overlays[5] = {
+    HWND overlays[6] = {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
+        (imePillHwnd_ && IsWindowVisible(imePillHwnd_)) ? imePillHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
         (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
         (panelHwnd_ && (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
@@ -1251,6 +1282,7 @@ void HudOverlay::syncZOrder(bool force) {
     }
   };
   applyZ(netHudHwnd_);
+  applyZ(imePillHwnd_);
   applyZ(capsuleHwnd_);
   applyZ(floatingOverlayHwnd_);
   if (waitActive) {
@@ -1505,6 +1537,7 @@ void HudOverlay::updateState(
     bool isSessionEnded,
     const std::string& sessionEndedReason,
     bool isFloating) {
+  const bool wasConnected = isConnected_;
   cfg_ = cfg;
   lightTheme_ = cfg.lightTheme;
   telemetry_ = telemetry;
@@ -1513,6 +1546,13 @@ void HudOverlay::updateState(
   isConnected_ = isConnected;
   isConnecting_ = isConnecting;
   isFullscreen_ = isFullscreen;
+  if (cfg_.isAndroidHost()) {
+    androidKeepUnlocked_ = cfg_.androidKeepUnlocked;
+    androidDimScreen_ = cfg_.androidDimScreen;
+  } else {
+    androidKeepUnlocked_ = false;
+    androidDimScreen_ = false;
+  }
   if (isFloating_ != isFloating) {
     isFloating_ = isFloating;
     if (!isFloating_) {
@@ -1770,6 +1810,90 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     cy += secTitleH + scalePx(7, dpi);
   };
 
+  auto addAndroidResolutionRow = [&](int cardPadX, int& innerY) {
+    const int effSW = (cfg_.hostScreenWidth > 0 && cfg_.hostScreenHeight > 0) ? cfg_.hostScreenWidth : actualW_;
+    const int effSH = (cfg_.hostScreenWidth > 0 && cfg_.hostScreenHeight > 0) ? cfg_.hostScreenHeight : actualH_;
+    const bool hasKnownScreen = (effSW > 0 && effSH > 0);
+    const std::string effMode = stream::resolveEffectiveAndroidOptionMode(cfg_.androidResolutionMode, effSW, effSH);
+    wchar_t resVal[96];
+    if (effMode == "auto") {
+      if (actualW_ > 0 && actualH_ > 0) {
+        swprintf_s(resVal, L"%d×%d (自动)", actualW_, actualH_);
+      } else {
+        swprintf_s(resVal, L"自动 (自适应窗口)");
+      }
+    } else if (effMode == "native") {
+      auto nat = stream::computeAndroidTierDimensions(effSW, effSH, "native");
+      if (hasKnownScreen) {
+        swprintf_s(resVal, L"%d×%d (原生)", nat.first, nat.second);
+      } else {
+        swprintf_s(resVal, L"手机原生分辨率");
+      }
+    } else {
+      auto d = stream::computeAndroidTierDimensions(effSW, effSH, effMode);
+      if (hasKnownScreen) {
+        swprintf_s(resVal, L"%d×%d", d.first, d.second);
+      } else {
+        swprintf_s(resVal, L"短边×%ls", utf8ToWide(effMode).c_str());
+      }
+    }
+
+    int navH = scalePx(46, dpi);
+    {
+      HitItem row{};
+      row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+      row.action = HitItem::Action::TOGGLE_RES_PICKER;
+      row.style = HitItem::Style::NAV_ROW;
+      row.label = L"分辨率";
+      row.subLabel = resVal;
+      row.selected = expandResPicker_;
+      panelHits_.push_back(row);
+      innerY += navH;
+    }
+
+    if (expandResPicker_) {
+      innerY += scalePx(4, dpi);
+      const auto opts = stream::buildAndroidResolutionOptions(effSW, effSH);
+      int cx = pad + cardPadX;
+      for (const auto& opt : opts) {
+        wchar_t labelBuf[64];
+        if (opt.mode == "auto") {
+          swprintf_s(labelBuf, L"自动");
+        } else if (opt.mode == "native") {
+          if (hasKnownScreen && opt.width > 0 && opt.height > 0) {
+            swprintf_s(labelBuf, L"%d×%d 原生", opt.width, opt.height);
+          } else {
+            swprintf_s(labelBuf, L"手机原生分辨率");
+          }
+        } else {
+          if (hasKnownScreen && opt.width > 0 && opt.height > 0) {
+            swprintf_s(labelBuf, L"%d×%d", opt.width, opt.height);
+          } else {
+            swprintf_s(labelBuf, L"短边×%ls", utf8ToWide(opt.mode).c_str());
+          }
+        }
+        std::wstring labelW(labelBuf);
+        int cw = measureTextPxDWrite(labelW.c_str(), fmtChip.Get()) + scalePx(20, dpi);
+        if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+          cx = pad + cardPadX;
+          innerY += chipH + chipGap;
+        }
+        HitItem item{};
+        item.rc = {cx, innerY, cx + cw, innerY + chipH};
+        item.action = HitItem::Action::SET_ANDROID_RES;
+        item.style = HitItem::Style::CHIP;
+        item.str1 = opt.mode;
+        item.arg1 = opt.width;
+        item.arg2 = opt.height;
+        item.label = std::move(labelW);
+        item.selected = (effMode == opt.mode);
+        panelHits_.push_back(std::move(item));
+        cx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(10, dpi);
+    }
+  };
+
   auto addResolutionAndScaleRows = [&](int cardPadX, int& innerY) {
     wchar_t resVal[64];
     if (cfg_.width == 0 && cfg_.height == 0) {
@@ -1923,9 +2047,51 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       int btnH = scalePx(32, dpi);
       int btnGap = scalePx(6, dpi);
       int innerW = contentW - cardPadX * 2;
-      const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
+      const bool isMacHost = cfg_.isMacHost();
+      const bool isAndroidHost = cfg_.isAndroidHost();
       if (isStream) {
-        if (isMacHost) {
+        if (isAndroidHost) {
+          int wTop0 = (innerW - btnGap * 2) / 3;
+          int wTop1 = wTop0;
+          int wTop2 = innerW - btnGap * 2 - wTop0 - wTop1;
+          const int topWidths[3] = {wTop0, wTop1, wTop2};
+          const struct { const wchar_t* label; int actionArg; } topChips[3] = {
+              {L"返回", stream::SPECIAL_ANDROID_BACK},
+              {L"主页", stream::SPECIAL_ANDROID_HOME},
+              {L"多任务", stream::SPECIAL_ANDROID_RECENTS},
+          };
+          int bx = pad + cardPadX;
+          for (int i = 0; i < 3; ++i) {
+            HitItem btn{};
+            btn.rc = {bx, innerY, bx + topWidths[i], innerY + btnH};
+            btn.action = HitItem::Action::SEND_SPECIAL_ACTION;
+            btn.style = HitItem::Style::ACTION_CHIP;
+            btn.arg1 = topChips[i].actionArg;
+            btn.label = topChips[i].label;
+            panelHits_.push_back(btn);
+            bx += topWidths[i] + btnGap;
+          }
+          innerY += btnH + scalePx(6, dpi);
+
+          int wBot0 = (innerW - btnGap) / 2;
+          int wBot1 = innerW - btnGap - wBot0;
+          HitItem lockBtn{};
+          lockBtn.rc = {pad + cardPadX, innerY, pad + cardPadX + wBot0, innerY + btnH};
+          lockBtn.action = HitItem::Action::SEND_SPECIAL_ACTION;
+          lockBtn.style = HitItem::Style::ACTION_CHIP;
+          lockBtn.arg1 = stream::SPECIAL_ANDROID_LOCK_SCREEN;
+          lockBtn.label = L"锁屏";
+          panelHits_.push_back(lockBtn);
+
+          HitItem clipBtn{};
+          clipBtn.rc = {pad + cardPadX + wBot0 + btnGap, innerY, pad + cardPadX + wBot0 + btnGap + wBot1, innerY + btnH};
+          clipBtn.action = HitItem::Action::SYNC_CLIPBOARD;
+          clipBtn.style = HitItem::Style::ACTION_CHIP;
+          clipBtn.label = L"同步剪贴板";
+          panelHits_.push_back(clipBtn);
+
+          innerY += btnH + scalePx(10, dpi);
+        } else if (isMacHost) {
           int w0 = (innerW - btnGap) / 2;
           int w1 = (innerW - btnGap) - w0;
           const int widths[2] = {w0, w1};
@@ -1989,6 +2155,38 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       cy = innerY + scalePx(12, dpi);
     }
 
+    if (isStream && cfg_.isAndroidHost()) {
+      int cardStart = cy;
+      int cardPadX = scalePx(12, dpi);
+      int innerY = cy + scalePx(4, dpi);
+      int rowH = scalePx(48, dpi);
+
+      HitItem keepSw{};
+      keepSw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      keepSw.action = HitItem::Action::TOGGLE_ANDROID_KEEP_UNLOCKED;
+      keepSw.style = HitItem::Style::SWITCH_ROW;
+      keepSw.label = L"保持被控端解锁";
+      keepSw.subLabel = L"开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）";
+      keepSw.selected = androidKeepUnlocked_;
+      panelHits_.push_back(keepSw);
+      innerY += rowH;
+
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+      HitItem dimSw{};
+      dimSw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
+      dimSw.action = HitItem::Action::TOGGLE_ANDROID_DIM_SCREEN;
+      dimSw.style = HitItem::Style::SWITCH_ROW;
+      dimSw.label = L"降低被控端亮度";
+      dimSw.subLabel = L"开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）";
+      dimSw.selected = androidDimScreen_;
+      panelHits_.push_back(dimSw);
+      innerY += rowH + scalePx(4, dpi);
+
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    }
+
     // Category Navigation Rows Card (显示与画质 / 键鼠与触控 / 安全与隐私 / 网络与线路 / [文件传输] / 更多设置)
     {
       int cardStart = cy;
@@ -2037,12 +2235,24 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     // --- PAGE 1: 显示与画质 ---
     int cardPadX = scalePx(12, dpi);
 
-    // Card 1: Collapsible Resolution + Display Scale Rows
-    {
+    // Card 1: Collapsible Resolution + Display Scale Rows (5-tier adaptive row for Android hosts)
+    if (!cfg_.isAndroidHost()) {
       int cardStart = cy;
       int innerY = cy + scalePx(2, dpi);
       addResolutionAndScaleRows(cardPadX, innerY);
       innerY += scalePx(2, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    } else {
+      int cardStart = cy;
+      int cardPadXLocal = scalePx(12, dpi);
+      int innerY = cy + scalePx(2, dpi);
+      addAndroidResolutionRow(cardPadXLocal, innerY);
+      panelDividers_.push_back({pad + cardPadXLocal, panelW_ - pad - cardPadXLocal, innerY});
+      innerY += scalePx(8, dpi);
+      panelTexts_.push_back({{pad + cardPadXLocal, innerY, panelW_ - pad - cardPadXLocal, innerY + scalePx(18, dpi)},
+                             L"按 Android 被控屏比例等比计算，横竖屏切换自动适配", 1, 1, false});
+      innerY += scalePx(24, dpi);
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
     }
@@ -2146,8 +2356,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
 
-      // Card 3: Virtual Display Toggle
-      {
+      // Card 3: Virtual Display Toggle (PC / Mac only)
+      if (!cfg_.isAndroidHost()) {
         int vddStart = cy;
         int vddY = cy + scalePx(4, dpi);
         int rowH = scalePx(46, dpi);
@@ -2190,8 +2400,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       ++rowIdx;
     };
 
-    const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
-    if (isStream) {
+    const bool isMacHost = cfg_.isMacHost();
+    const bool isAndroidHost = cfg_.isAndroidHost();
+    if (isAndroidHost) {
+      innerY += scalePx(6, dpi);
+      panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(20, dpi)},
+                             L"控制权限与指点模式由 Android 被控端统一管理", 2, 2, false});
+      innerY += scalePx(28, dpi);
+    } else if (isStream) {
       const wchar_t* privSub = cfg_.useVirtualDisplay
           ? (isMacHost ? L"连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
                        : L"连接时熄灭电脑物理显示器，断开自动恢复")
@@ -2410,7 +2626,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         const int inLeft = pad + cardPadX;
         const int inRight = panelW_ - pad - cardPadX;
         const int innerW = inRight - inLeft;
-        const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
+        const bool isStreamOnlyHost = cfg_.isStreamOnlyHost();
         auto fmtSubWrap = createTextFormat(
             static_cast<float>(scalePx(11, dpi)),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2419,7 +2635,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false);
 
-        if (!isMacHost) {
+        if (!isStreamOnlyHost) {
           int segH = scalePx(34, dpi);
           int innerPad = scalePx(3, dpi);
           int sGap = scalePx(3, dpi);
@@ -2602,7 +2818,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
               ? L"未填写主机地址"
               : utf8ToWide(draftHost_ + ":" + std::to_string(draftPort_ > 0 ? draftPort_ : 3389));
           panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(20, dpi)},
-                                 L"被控电脑 IP / 域名 · RDP 端口", 2, 2, false});
+                                 L"被控设备 IP / 域名 · RDP 端口", 2, 2, false});
           panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(21, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(40, dpi)},
                                  dispTarget, 4, 0, false});
           HitItem hostBtn{};
@@ -2839,15 +3055,19 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     int innerY = cy + scalePx(6, dpi);
     int rowH = scalePx(50, dpi);
 
-    const bool isMacHost = (cfg_.hostOs == "darwin" || cfg_.hostOs == "macos" || cfg_.hostOs == "mac");
+    const bool isMacHost = cfg_.isMacHost();
+    const bool isAndroidHost = cfg_.isAndroidHost();
     const wchar_t* intSub = cfg_.interceptSystemKeys
         ? (isTempSuspended_
                ? L"已按 Ctrl+Alt 暂停 · 点击画面或再按 Ctrl+Alt 恢复"
                : (isInterceptActive_
                       ? L"生效中 · 获焦拦截全部非锁定快捷键，Ctrl+Alt 暂停"
                       : L"获焦自动拦截全部快捷键，失焦自动放行"))
-        : (isMacHost ? L"仅发送普通按键，Cmd / 全局快捷键留在本机"
-                     : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机");
+        : (isMacHost
+               ? L"仅发送普通按键，Cmd / 全局快捷键留在本机"
+               : (isAndroidHost
+                      ? L"仅发送普通按键，系统快捷键留在本机"
+                      : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机"));
 
     HitItem sw{};
     sw.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + rowH};
@@ -3024,10 +3244,56 @@ int HudOverlay::hitTestWaitModal(POINT pt) const {
 
 void HudOverlay::reposition() {
   repositionNetHud();
+  repositionImePill();
   repositionCapsule();
   repositionPanel();
   repositionWaitModal();
   repositionFloatingOverlay();
+}
+
+void HudOverlay::setImeComposition(
+    const std::wstring& text,
+    int cursorPos,
+    int anchorClientX,
+    int anchorClientY) {
+  imeCompText_ = text;
+  imeCursorPos_ = std::clamp(cursorPos, 0, static_cast<int>(imeCompText_.size()));
+  imePillClientX_ = anchorClientX;
+  imePillClientY_ = anchorClientY;
+  if (!imePillHwnd_) return;
+  if (imeCompText_.empty()) {
+    ShowWindow(imePillHwnd_, SW_HIDE);
+    return;
+  }
+  const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
+  const bool canShow = ownerShown && !panelOpen_ && !isFloating_ && !isWaitModalVisible();
+  if (!canShow) {
+    ShowWindow(imePillHwnd_, SW_HIDE);
+    return;
+  }
+  repositionImePill();
+  ShowWindow(imePillHwnd_, SW_SHOWNOACTIVATE);
+  syncZOrder(false);
+}
+
+void HudOverlay::repositionImePill() {
+  if (!imePillHwnd_ || imeCompText_.empty() || panelOpen_ || isFloating_ || isWaitModalVisible()) return;
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  const int dpi = currentDpi();
+  auto fmt = createTextFormat(static_cast<float>(scalePx(14, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  if (!fmt) return;
+  const int padLeft = scalePx(14, dpi);
+  const int padRight = scalePx(12, dpi);
+  const int measuredTextW = measureTextPxDWrite(imeCompText_, fmt.Get());
+  const int maxW = max(scalePx(80, dpi), cw - scalePx(20, dpi));
+  imePillW_ = std::clamp(measuredTextW + padLeft + padRight + scalePx(4, dpi), scalePx(52, dpi), maxW);
+  imePillH_ = scalePx(32, dpi);
+
+  const int margin = scalePx(8, dpi);
+  const int localX = std::clamp(imePillClientX_, margin, max(margin, cw - imePillW_ - margin));
+  const int localY = std::clamp(imePillClientY_, margin, max(margin, ch - imePillH_ - margin));
+  renderImePill(cx + localX, cy + localY);
 }
 
 void HudOverlay::updateFloatingOverlayHitRects(int w, int h, int dpi) {
@@ -3489,6 +3755,85 @@ void HudOverlay::renderNetHud(int winX, int winY) {
   }
 
   surface.commit(netHudHwnd_, winX, winY);
+}
+
+void HudOverlay::renderImePill(int winX, int winY) {
+  if (!imePillHwnd_ || imeCompText_.empty() || imePillW_ <= 0 || imePillH_ <= 0) return;
+  const int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(imePillW_, imePillH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(imePillW_), static_cast<float>(imePillH_)};
+  const float radius = static_cast<float>(scalePx(8, dpi));
+  fillAndStrokeRoundedRect(
+      rt,
+      box,
+      radius,
+      rgba(24, 26, 33, 0.94f),
+      rgba(255, 255, 255, 0.18f),
+      1.0f);
+
+  const float accentW = static_cast<float>(max(2, scalePx(3, dpi)));
+  const float accentH = static_cast<float>(scalePx(14, dpi));
+  const float accentX = static_cast<float>(scalePx(7, dpi));
+  const float accentY = (static_cast<float>(imePillH_) - accentH) * 0.5f;
+  fillAndStrokeRoundedRect(
+      rt,
+      D2D1::RectF(accentX, accentY, accentX + accentW, accentY + accentH),
+      accentW * 0.5f,
+      rgba(59, 130, 246, 1.0f),
+      rgba(59, 130, 246, 0.0f),
+      0.0f);
+
+  const float padLeft = static_cast<float>(scalePx(14, dpi));
+  const float padRight = static_cast<float>(scalePx(12, dpi));
+  const float textW = max(1.0f, static_cast<float>(imePillW_) - padLeft - padRight);
+  const float pillHf = static_cast<float>(imePillH_);
+  auto fmt = createTextFormat(static_cast<float>(scalePx(14, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  if (fmt && getD2D().dwriteFactory) {
+    ComPtr<IDWriteTextLayout> layout;
+    HRESULT hrL = getD2D().dwriteFactory->CreateTextLayout(
+        imeCompText_.c_str(),
+        static_cast<UINT32>(imeCompText_.size()),
+        fmt.Get(),
+        textW,
+        pillHf,
+        &layout);
+    if (SUCCEEDED(hrL) && layout) {
+      ComPtr<ID2D1SolidColorBrush> brText;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(248, 250, 252, 1.0f), &brText)) && brText) {
+        rt->DrawTextLayout(D2D1::Point2F(padLeft, 0.0f), layout.Get(), brText.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+      }
+
+      const float underlineY = pillHf - static_cast<float>(scalePx(5, dpi));
+      ComPtr<ID2D1SolidColorBrush> brLine;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(96, 165, 250, 0.45f), &brLine)) && brLine) {
+        rt->DrawLine(
+            D2D1::Point2F(padLeft, underlineY),
+            D2D1::Point2F(static_cast<float>(imePillW_) - padRight, underlineY),
+            brLine.Get(),
+            max(1.0f, static_cast<float>(scalePx(1, dpi))));
+      }
+
+      const UINT32 safeCursor = static_cast<UINT32>(std::clamp(imeCursorPos_, 0, static_cast<int>(imeCompText_.size())));
+      FLOAT cxHit = 0.0f;
+      FLOAT cyHit = 0.0f;
+      DWRITE_HIT_TEST_METRICS htMetrics{};
+      if (SUCCEEDED(layout->HitTestTextPosition(safeCursor, FALSE, &cxHit, &cyHit, &htMetrics))) {
+        const float caretX = std::clamp(padLeft + cxHit, padLeft, static_cast<float>(imePillW_) - padRight);
+        const float caretH = static_cast<float>(scalePx(16, dpi));
+        const float caretTop = max(3.0f, (pillHf - caretH) * 0.5f);
+        const float caretW = max(1.5f, static_cast<float>(scalePx(1, dpi)) * 1.5f);
+        ComPtr<ID2D1SolidColorBrush> brCaret;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(96, 165, 250, 0.95f), &brCaret)) && brCaret) {
+          rt->FillRectangle(D2D1::RectF(caretX, caretTop, caretX + caretW, caretTop + caretH), brCaret.Get());
+        }
+      }
+    }
+  }
+
+  surface.commit(imePillHwnd_, winX, winY);
 }
 
 void HudOverlay::renderCapsule(int winX, int winY) {
@@ -4132,6 +4477,31 @@ void HudOverlay::handlePanelClick(POINT pt) {
       closePanelAnimated();
       if (callbacks_.onSendWinKey) callbacks_.onSendWinKey();
       return;
+    case HitItem::Action::SEND_SPECIAL_ACTION:
+      if (callbacks_.onSendSpecialAction) callbacks_.onSendSpecialAction(static_cast<uint8_t>(item.arg1));
+      return;
+    case HitItem::Action::TOGGLE_ANDROID_KEEP_UNLOCKED:
+      androidKeepUnlocked_ = !androidKeepUnlocked_;
+      cfg_.androidKeepUnlocked = androidKeepUnlocked_;
+      if (callbacks_.onSendSpecialAction) {
+        callbacks_.onSendSpecialAction(
+            androidKeepUnlocked_ ? stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON
+                                 : stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF);
+      }
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::TOGGLE_ANDROID_DIM_SCREEN:
+      androidDimScreen_ = !androidDimScreen_;
+      cfg_.androidDimScreen = androidDimScreen_;
+      if (callbacks_.onSendSpecialAction) {
+        callbacks_.onSendSpecialAction(
+            androidDimScreen_ ? stream::SPECIAL_ANDROID_DIM_SCREEN_ON
+                              : stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
+      }
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
     case HitItem::Action::TOGGLE_FULLSCREEN:
       closePanel();
       if (callbacks_.onToggleFullscreen) callbacks_.onToggleFullscreen();
@@ -4161,6 +4531,15 @@ void HudOverlay::handlePanelClick(POINT pt) {
       cfg_.height = item.arg2;
       expandResPicker_ = false;
       if (callbacks_.onApplyDisplay) callbacks_.onApplyDisplay(cfg_.width, cfg_.height, cfg_.scalePercent);
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::SET_ANDROID_RES:
+      cfg_.androidResolutionMode = item.str1;
+      cfg_.width = item.arg1;
+      cfg_.height = item.arg2;
+      expandResPicker_ = false;
+      if (callbacks_.onApplyAndroidResolution) callbacks_.onApplyAndroidResolution(cfg_.androidResolutionMode);
       rebuildLayouts(currentDpi());
       reposition();
       return;
@@ -4402,6 +4781,17 @@ void HudOverlay::handlePanelClick(POINT pt) {
 }
 
 LRESULT CALLBACK HudOverlay::netHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+LRESULT CALLBACK HudOverlay::imePillWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
@@ -5809,7 +6199,7 @@ void renderNetParamsDialog(HWND hwnd, NetParamsDlgState* st) {
     drawTextD2D(rt, L"Windows RDP 登录密码（留空保持原密码）", rcF(st->rcLbl3), fLabel.Get(), th.textSecondary);
     drawInputBox(st->rcBox3, st->ed3);
   } else {
-    drawTextD2D(rt, L"被控电脑 IP / 域名", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
+    drawTextD2D(rt, L"被控设备 IP / 域名", rcF(st->rcLbl1), fLabel.Get(), th.textSecondary);
     drawInputBox(st->rcBox1, st->ed1);
     drawTextD2D(rt, L"RDP 端口", rcF(st->rcLbl2), fLabel.Get(), th.textSecondary);
     drawInputBox(st->rcBox2, st->ed2);
@@ -6072,7 +6462,6 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   const float yBadge = static_cast<float>(scalePx(18, dpi));
   const float badgeH = static_cast<float>(scalePx(24, dpi));
   const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_ && !isSessionEnded_;
-  const bool isTakenOver = isSessionEnded_ && sessionEndedReason_ == "taken_over";
   const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : (isSessionEnded_ ? 86 : 98), dpi));
   const D2D1_COLOR_F accentColor = isSessionEnded_ ? th.statusDanger : (isConnectingOnly ? th.accentPrimary : th.statusWarning);
   const D2D1_COLOR_F badgeFill = isSessionEnded_
@@ -6087,23 +6476,48 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   const float dotSz = static_cast<float>(scalePx(7, dpi));
   fillCircle(rt, pad + static_cast<float>(scalePx(10, dpi)), yBadge + (badgeH - dotSz) * 0.5f, dotSz, accentColor);
 
-  const wchar_t* badgeText = isSessionEnded_
-      ? (isTakenOver ? L"已被接管" : L"已被断开")
-      : (isHostUpdating_ ? L"更新维护中" : (isReconnecting_ ? L"自动重连中" : L"连接中"));
+  const wchar_t* badgeText = nullptr;
   std::wstring titleText;
   std::wstring subText;
   if (isSessionEnded_) {
-    titleText = isTakenOver ? L"当前远控已被接管" : L"远控连接已断开";
-    subText = !statusNotice_.empty()
-        ? utf8ToWide(statusNotice_)
-        : (isTakenOver ? L"已有其他设备接管当前控制权" : L"远程会话已结束");
+    if (sessionEndedReason_ == "taken_over") {
+      badgeText = L"已被接管";
+      titleText = L"当前远控已被接管";
+      subText = L"已有其他设备接管当前控制权";
+    } else if (sessionEndedReason_ == "consent_rejected") {
+      badgeText = L"未获授权";
+      titleText = L"未开启屏幕共享";
+      subText = L"对方拒绝了屏幕共享授权";
+    } else if (sessionEndedReason_ == "consent_timeout") {
+      badgeText = L"请求超时";
+      titleText = L"等待确认超时";
+      subText = L"等待对方确认屏幕共享超时";
+    } else if (sessionEndedReason_ == "host_locked") {
+      badgeText = L"设备锁屏";
+      titleText = L"被控端已锁屏";
+      subText = L"被控端已锁屏，无法启用屏幕共享";
+    } else if (sessionEndedReason_ == "control_denied") {
+      badgeText = L"未允许控制";
+      titleText = L"对方未允许控制";
+      subText = L"对方未允许你控制此设备";
+    } else {
+      badgeText = L"已被断开";
+      titleText = L"远控连接已断开";
+      subText = L"远程会话已结束";
+    }
+    if (!statusNotice_.empty()) {
+      subText = utf8ToWide(statusNotice_);
+    }
   } else if (isHostUpdating_) {
+    badgeText = L"更新维护中";
     titleText = L"被控端更新中";
     subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"更新完成后将自动重连";
   } else if (isReconnecting_) {
+    badgeText = L"自动重连中";
     titleText = L"连接中断，正在重连";
     subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"网络波动，正在尝试恢复";
   } else {
+    badgeText = L"连接中";
     titleText = !cfg_.profileName.empty() ? (L"正在连接 " + utf8ToWide(cfg_.profileName)) : L"正在连接主机";
     subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在建立安全连接";
   }
@@ -6144,7 +6558,11 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
   wchar_t waitBuf[64]{};
   if (isSessionEnded_) {
-    std::swprintf(waitBuf, 64, L"自动重连已暂停，可手动重新接管");
+    if (sessionEndedReason_ == "control_denied") {
+      std::swprintf(waitBuf, 64, L"请在对方设备开启「允许控制本机」后重试");
+    } else {
+      std::swprintf(waitBuf, 64, L"自动重连已暂停，可手动重新接管");
+    }
   } else {
     int sec = max(0, hostUpdatingWaitSec_);
     std::swprintf(waitBuf, 64, L"已等待 %02d:%02d", sec / 60, sec % 60);
@@ -6191,7 +6609,11 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       (waitHoverBtn_ == 1) ? th.accentPrimaryHover : th.accentPrimary,
       th.borderStrong,
       1.0f);
-  drawTextD2D(rt, isSessionEnded_ ? L"重新接管" : L"立即重试", retryRc, fBtn.Get(), th.accentOnPrimary);
+  const wchar_t* retryLabel = L"立即重试";
+  if (isSessionEnded_) {
+    retryLabel = (sessionEndedReason_ == "control_denied") ? L"重试连接" : L"重新接管";
+  }
+  drawTextD2D(rt, retryLabel, retryRc, fBtn.Get(), th.accentOnPrimary);
 
   surface.commit(waitHwnd_, winX, winY);
 }

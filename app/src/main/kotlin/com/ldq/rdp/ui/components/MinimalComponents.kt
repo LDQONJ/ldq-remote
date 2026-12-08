@@ -1,6 +1,10 @@
 package com.ldq.rdp.ui.components
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.annotation.DrawableRes
@@ -26,6 +30,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,6 +69,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -1175,17 +1182,27 @@ fun HostOsBadge(
   modifier: Modifier = Modifier,
   onDarkOverlay: Boolean = false,
 ) {
-  if (hostOs.equals("darwin", ignoreCase = true)) {
+  val norm = hostOs.trim().lowercase()
+  if (norm == "darwin" || norm == "android") {
     val palette = LocalLdqPalette.current
+    val isAndroid = norm == "android"
     val bg = when {
-      onDarkOverlay -> if (online) Color(0x2CF4F4F5) else Color(0x1FA1A1AA)
-      online -> palette.osMacBgOnline
+      onDarkOverlay -> when {
+        !online -> Color(0x1FA1A1AA)
+        isAndroid -> Color(0x333DDC84)
+        else -> Color(0x2CF4F4F5)
+      }
+      online -> if (isAndroid) palette.osAndroidBg else palette.osMacBgOnline
       palette.isLight -> Color(0x146B7280)
       else -> Color(0x14A1A1AA)
     }
     val fg = when {
-      onDarkOverlay -> if (online) Color(0xFFF4F4F5) else Color(0xFFA1A1AA)
-      online -> palette.osMacFgOnline
+      onDarkOverlay -> when {
+        !online -> Color(0xFFA1A1AA)
+        isAndroid -> Color(0xFF3DDC84)
+        else -> Color(0xFFF4F4F5)
+      }
+      online -> if (isAndroid) palette.osAndroidFg else palette.osMacFgOnline
       else -> TextMuted
     }
     Box(
@@ -1196,7 +1213,7 @@ fun HostOsBadge(
       contentAlignment = Alignment.Center,
     ) {
       MinimalVectorIcon(
-        glyph = MinimalGlyph.OS_MACOS,
+        glyph = if (isAndroid) MinimalGlyph.OS_ANDROID else MinimalGlyph.OS_MACOS,
         tint = fg,
         modifier = Modifier.size(11.dp),
       )
@@ -1264,18 +1281,72 @@ fun DeviceWallpaperThumbnail(
       }
     }
 
-  Box(
+  BoxWithConstraints(
     modifier = styledModifier,
   ) {
     if (bitmap != null) {
-      androidx.compose.foundation.Image(
-        bitmap = bitmap,
-        contentDescription = null,
-        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
-        colorFilter = offlineFilter,
-        modifier = Modifier.matchParentSize(),
-      )
+      if (isPortraitWallpaper(bitmap.width, bitmap.height)) {
+        val blurredBg = androidx.compose.runtime.remember(bitmap) {
+          createBlurredWallpaperImageBitmap(bitmap)
+        }
+        val portraitRatio = bitmap.width.toFloat() / bitmap.height.toFloat()
+        val fgShape = RoundedCornerShape(if (maxHeight >= 130.dp) 10.dp else 6.dp)
+        androidx.compose.foundation.Image(
+          bitmap = blurredBg ?: bitmap,
+          contentDescription = null,
+          contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+          filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+          colorFilter = offlineFilter,
+          modifier = Modifier.matchParentSize(),
+        )
+        Box(
+          modifier = Modifier
+            .matchParentSize()
+            .background(Color.Black.copy(alpha = 0.12f)),
+        )
+        androidx.compose.foundation.Image(
+          bitmap = bitmap,
+          contentDescription = null,
+          contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+          filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+          colorFilter = offlineFilter,
+          modifier = Modifier
+            .fillMaxHeight()
+            .aspectRatio(portraitRatio)
+            .align(Alignment.Center)
+            .drawBehind {
+              val shadowW = 10.dp.toPx()
+              drawRect(
+                brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                  colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.34f)),
+                  startX = -shadowW,
+                  endX = 0f,
+                ),
+                topLeft = Offset(-shadowW, 0f),
+                size = Size(shadowW, size.height),
+              )
+              drawRect(
+                brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                  colors = listOf(Color.Black.copy(alpha = 0.34f), Color.Transparent),
+                  startX = size.width,
+                  endX = size.width + shadowW,
+                ),
+                topLeft = Offset(size.width, 0f),
+                size = Size(shadowW, size.height),
+              )
+            }
+            .clip(fgShape),
+        )
+      } else {
+        androidx.compose.foundation.Image(
+          bitmap = bitmap,
+          contentDescription = null,
+          contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+          filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+          colorFilter = offlineFilter,
+          modifier = Modifier.matchParentSize(),
+        )
+      }
     } else {
       Canvas(modifier = Modifier.matchParentSize()) {
         val w = size.width
@@ -1387,11 +1458,34 @@ fun shouldShowAccessibilityRestrictedSettingsGuide(
   sdkInt: Int = Build.VERSION.SDK_INT,
 ): Boolean = !accessibilityEnabled && sdkInt >= Build.VERSION_CODES.TIRAMISU
 
+/** Opens system battery optimization exclusion settings, falling back to app details. */
+fun openBatteryOptimizationSettings(
+  context: Context,
+  onFallback: () -> Unit,
+) {
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    val directIntent = Intent(
+      Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+      Uri.parse("package:${context.packageName}"),
+    )
+    if (runCatching { context.startActivity(directIntent); true }.getOrDefault(false)) {
+      return
+    }
+    val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    if (runCatching { context.startActivity(listIntent); true }.getOrDefault(false)) {
+      return
+    }
+  }
+  onFallback()
+}
+
 @Composable
 fun AccessibilityPermissionGuideDialog(
   onOpenAccessibilitySettings: () -> Unit,
   onOpenAppDetailsSettings: () -> Unit,
   onDismiss: () -> Unit,
+  serviceNeedsRestart: Boolean = false,
+  onOpenBatteryOptimizationSettings: (() -> Unit)? = null,
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1401,7 +1495,11 @@ fun AccessibilityPermissionGuideDialog(
     shape = RoundedCornerShape(16.dp),
     title = {
       Text(
-        text = "开启无障碍服务（全局快捷键拦截）",
+        text = if (serviceNeedsRestart) {
+          "重启无障碍服务（恢复远程控制）"
+        } else {
+          "开启无障碍服务（辅助控制与快捷键）"
+        },
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold,
       )
@@ -1414,7 +1512,11 @@ fun AccessibilityPermissionGuideDialog(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "通过安装包手动安装时，Android 13 及以上系统会默认锁定无障碍开关（显示“由受限设置控制”），可按以下步骤开启：",
+          text = if (serviceNeedsRestart) {
+            "系统后台省电策略曾强杀应用进程，导致无障碍开关虽仍显示开启，但系统服务绑定已断开（当前仅共享/指点，无法远控）："
+          } else {
+            "通过安装包手动安装时，Android 13 及以上系统会默认锁定无障碍开关（显示“由受限设置控制”），可按以下步骤开启："
+          },
           style = MaterialTheme.typography.bodySmall,
           color = TextSecondary,
         )
@@ -1428,22 +1530,45 @@ fun AccessibilityPermissionGuideDialog(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            AccessibilityGuideStepItem(
-              step = "1",
-              text = "点击下方「前往无障碍设置」，进入已安装的服务并尝试点击「LDQ远程 全局快捷键拦截」。",
-            )
-            AccessibilityGuideStepItem(
-              step = "2",
-              text = "若提示“系统已拒绝 / 由受限设置控制”，先点“关闭”并返回此处，点击「打开应用信息」→ 右上角「⋮」→「允许受限设置」并验证锁屏密码。",
-            )
-            AccessibilityGuideStepItem(
-              step = "3",
-              text = "再点一次「前往无障碍设置」，即可正常打开开关。授权完成后返回应用，本窗口会自动关闭。",
-            )
+            if (serviceNeedsRestart) {
+              AccessibilityGuideStepItem(
+                step = "1",
+                text = "点击下方「前往无障碍设置」，进入已安装的服务并找到「LDQ远程 辅助控制服务」。",
+              )
+              AccessibilityGuideStepItem(
+                step = "2",
+                text = "先关闭无障碍开关，再重新打开并确认授权，让系统重新绑定服务。",
+              )
+              AccessibilityGuideStepItem(
+                step = "3",
+                text = if (onOpenBatteryOptimizationSettings != null) {
+                  "建议点击下方「关闭电池优化（后台不受限制）」，避免待机或切换后台时被系统强杀导致再次掉线。"
+                } else {
+                  "建议点击「打开应用信息」→「电池」→ 设为「不受限制」，避免再次被系统强杀掉线。"
+                },
+              )
+            } else {
+              AccessibilityGuideStepItem(
+                step = "1",
+                text = "点击下方「前往无障碍设置」，进入已安装的服务并尝试点击「LDQ远程 辅助控制服务」。",
+              )
+              AccessibilityGuideStepItem(
+                step = "2",
+                text = "若提示“系统已拒绝 / 由受限设置控制”，先点“关闭”并返回此处，点击「打开应用信息」→ 右上角「⋮」→「允许受限设置」并验证锁屏密码。",
+              )
+              AccessibilityGuideStepItem(
+                step = "3",
+                text = "再点一次「前往无障碍设置」，即可正常打开开关。授权完成后返回应用，本窗口会自动关闭。",
+              )
+            }
           }
         }
         Text(
-          text = "提示：部分系统需先在第 1 步触发一次受限提示后，应用信息右上角「⋮」才会显示「允许受限设置」。",
+          text = if (serviceNeedsRestart) {
+            "提示：无障碍掉线期间被控端仍保持在线并可观看画面，重开开关并设好电池不受限制即可恢复远程控制。"
+          } else {
+            "提示：部分系统需先在第 1 步触发一次受限提示后，应用信息右上角「⋮」才会显示「允许受限设置」。"
+          },
           style = MaterialTheme.typography.labelSmall,
           color = TextMuted,
         )
@@ -1471,6 +1596,23 @@ fun AccessibilityPermissionGuideDialog(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
+        }
+        if (onOpenBatteryOptimizationSettings != null) {
+          OutlinedButton(
+            onClick = onOpenBatteryOptimizationSettings,
+            modifier = Modifier.fillMaxWidth().height(38.dp),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, HairlineBorder),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "关闭电池优化（后台不受限制）",
+              style = MaterialTheme.typography.labelMedium,
+              color = TextPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
         OutlinedButton(
           onClick = onOpenAppDetailsSettings,

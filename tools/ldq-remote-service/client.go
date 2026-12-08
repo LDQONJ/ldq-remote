@@ -88,6 +88,8 @@ type TunnelStatus struct {
 	LocalFingerprint string               `json:"localFingerprint"`
 	PeerFingerprint  string               `json:"peerFingerprint"`
 	PeerHostOS       string               `json:"peerHostOs,omitempty"`
+	PeerScreenWidth  int                  `json:"peerScreenWidth,omitempty"`
+	PeerScreenHeight int                  `json:"peerScreenHeight,omitempty"`
 	ServerAddrs      []string             `json:"serverAddrs,omitempty"`
 	RelayServers     []RelayServerEntry   `json:"relayServers,omitempty"`
 	RttMs            float64              `json:"rttMs"`
@@ -173,6 +175,8 @@ type ClientSession struct {
 	peerPublic     string
 	hostFP         string
 	peerHostOS     string
+	peerScreenW    int
+	peerScreenH    int
 	serverAddrs    []string
 	relayEntries   []RelayServerEntry
 	srvAddrs4      []*net.UDPAddr
@@ -452,10 +456,10 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					}
 				}
 				if authErr := verifyMutualAuthOverQUIC(dialPhaseCtx, qc, cfg.Token, identity.Fingerprint, preVerifiedFP); authErr == nil {
-					peerHostOS := sendClientMetadataOverQUIC(dialPhaseCtx, qc, cfg.DeviceName, cfg.DeviceType)
+					peerMeta := sendClientMetadataOverQUIC(dialPhaseCtx, qc, cfg.DeviceName, cfg.DeviceType)
 					if sess, sErr := finishPrePunchedSession(
 						ctx, cancel, cfg, identity, preDS, lanDS, wifiHint, qMux, qc, preRemote, preRtt,
-						expectedHostFP, preVerifiedFP, peerHostOS, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
+						expectedHostFP, preVerifiedFP, peerMeta, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
 						initialRelayOrder, initialRelayNames, replay,
 					); sErr == nil {
 						log.Printf("[client] ⚡ 复用后台强力 P2P 预打洞通道秒连成功 (%s, RTT=%.1fms)", preRemote.String(), preRtt)
@@ -1455,7 +1459,7 @@ havePeer:
 	if curObserved == "" && !curLanDiscovered {
 		cleanupOnErr()
 		if len(sigSrv4)+len(sigSrv6) == 0 {
-			return nil, fmt.Errorf("未在局域网发现主机 (房间 [%s])，请确认电脑与手机处于同一局域网并已完成配对", cfg.Room)
+			return nil, fmt.Errorf("未在局域网发现设备 (房间 [%s])，请确认双方设备处于同一局域网并已完成配对", cfg.Room)
 		}
 		return nil, fmt.Errorf("未收到中转服务器 %s 的 UDP 回包或局域网发现回包（请确认服务器/网络状态及房间密钥一致）", cfg.ServerAddr)
 	}
@@ -1487,7 +1491,7 @@ havePeer:
 	}
 	if len(candsSnapshot) == 0 && curPeerPub == "" {
 		cleanupOnErr()
-		return nil, fmt.Errorf("未找到在线的 Windows 主机 (房间 [%s])，请确认电脑端已启动 ldq-remote-service", cfg.Room)
+		return nil, fmt.Errorf("未找到在线的被控设备 (房间 [%s])，请确认被控端已启动远控服务", cfg.Room)
 	}
 
 	// Enforce strict host fingerprint pinning if either profile already pinned one OR both expected & signaled conflict.
@@ -2463,7 +2467,7 @@ havePeer:
 		cleanupOnErr()
 		return nil, err
 	}
-	peerHostOS := sendClientMetadataOverQUIC(dialPhaseCtx, qConn, cfg.DeviceName, cfg.DeviceType)
+	peerMeta := sendClientMetadataOverQUIC(dialPhaseCtx, qConn, cfg.DeviceName, cfg.DeviceType)
 
 	tcpLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -2550,7 +2554,9 @@ havePeer:
 		observedPublic:     curObserved,
 		peerPublic:         qConn.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
-		peerHostOS:         peerHostOS,
+		peerHostOS:         peerMeta.hostOS,
+		peerScreenW:        peerMeta.screenW,
+		peerScreenH:        peerMeta.screenH,
 		serverAddrs:        allSrvNames,
 		relayEntries:       relayEntriesSnap,
 		srvAddrs4:          sigSrv4,
@@ -3297,15 +3303,21 @@ func verifyMutualAuthOverQUIC(
 	return nil
 }
 
-func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) string {
+type clientPeerMetaResult struct {
+	hostOS  string
+	screenW int
+	screenH int
+}
+
+func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) clientPeerMetaResult {
 	if qConn == nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	cleanName := SanitizeDeviceName(deviceName)
 	rawType := strings.TrimSpace(deviceType)
 	hostOS := CurrentHostOS()
 	if cleanName == "" && rawType == "" && hostOS == "" {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	metaJSON, err := json.Marshal(hostClientMeta{
 		DeviceName: cleanName,
@@ -3313,13 +3325,13 @@ func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceNam
 		HostOS:     hostOS,
 	})
 	if err != nil || len(metaJSON) == 0 || len(metaJSON) > 512 {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	metaCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer cancel()
 	st, err := qConn.OpenStreamSync(metaCtx)
 	if err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	defer st.Close()
 	_ = st.SetDeadline(time.Now().Add(600 * time.Millisecond))
@@ -3329,30 +3341,38 @@ func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceNam
 	binary.BigEndian.PutUint16(pkt[1:3], uint16(len(metaJSON)))
 	copy(pkt[3:], metaJSON)
 	if _, err := st.Write(pkt); err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	// Read 1-byte ACK followed by optional JSON host metadata; EOF from legacy hosts is ignored.
 	var ack [1]byte
 	if _, err := io.ReadFull(st, ack[:]); err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(st, lenBuf[:]); err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	sz := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if sz == 0 || sz > 512 {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	replyBuf := make([]byte, sz)
 	if _, err := io.ReadFull(st, replyBuf); err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
 	var reply hostClientMetaReply
 	if err := json.Unmarshal(replyBuf, &reply); err != nil {
-		return ""
+		return clientPeerMetaResult{}
 	}
-	return NormalizeHostOS(reply.HostOS)
+	sw, sh := reply.ScreenWidth, reply.ScreenHeight
+	if sw <= 0 || sh <= 0 {
+		sw, sh = 0, 0
+	}
+	return clientPeerMetaResult{
+		hostOS:  NormalizeHostOS(reply.HostOS),
+		screenW: sw,
+		screenH: sh,
+	}
 }
 
 func (s *ClientSession) acceptLocalTCP(ctx context.Context) {
@@ -3619,8 +3639,8 @@ func (s *ClientSession) markSessionEnded(reason, by string) {
 	if s == nil {
 		return
 	}
-	cleanReason := strings.TrimSpace(reason)
-	if cleanReason != SessionEndedReasonTakenOver {
+	cleanReason := normalizeSessionEndedReason(reason)
+	if cleanReason == "" {
 		cleanReason = SessionEndedReasonKicked
 	}
 	cleanBy := SanitizeDeviceName(by)
@@ -3906,6 +3926,8 @@ func (s *ClientSession) Status() TunnelStatus {
 		LocalFingerprint: localFP,
 		PeerFingerprint:  s.hostFP,
 		PeerHostOS:       s.peerHostOS,
+		PeerScreenWidth:  s.peerScreenW,
+		PeerScreenHeight: s.peerScreenH,
 		ServerAddrs:      append([]string(nil), s.serverAddrs...),
 		RelayServers:     relayEntriesCopy,
 		RttMs:            rttOutMs,
@@ -4107,7 +4129,7 @@ func finishPrePunchedSession(
 	preRtt float64,
 	expectedHostFP string,
 	verifiedHostFP string,
-	peerHostOS string,
+	peerMeta clientPeerMetaResult,
 	allSrvNames []string,
 	effRelays []RelayServerEntry,
 	srv4 []*net.UDPAddr,
@@ -4222,7 +4244,9 @@ func finishPrePunchedSession(
 		modeLabel:          modeLabel,
 		peerPublic:         qc.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
-		peerHostOS:         peerHostOS,
+		peerHostOS:         peerMeta.hostOS,
+		peerScreenW:        peerMeta.screenW,
+		peerScreenH:        peerMeta.screenH,
 		serverAddrs:        append([]string(nil), allSrvNames...),
 		relayEntries:       append([]RelayServerEntry(nil), effRelays...),
 		srvAddrs4:          append([]*net.UDPAddr(nil), srv4...),

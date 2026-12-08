@@ -9,6 +9,7 @@ let pairingOpen = false;
 let renameTargetFp = "";
 let renameSelectedDeviceType = "";
 let pairRemoteMode = "pin";
+let addDeviceTab = "add-peer";
 let pairRemoteInFlight = false;
 let editingRemoteProfileId = "";
 let editingRemoteSection = "ALL";
@@ -23,10 +24,12 @@ let ddFileConnecting = false;
 let ddDetailProbeInFlight = false;
 let ddDetailProbeSeq = 0;
 let kickingSessionId = "";
+let localKickingSessionId = "";
 let pendingTakeoverConfirmFn = null;
 let pendingStopServiceConfirmFn = null;
 let stopServiceInFlight = false;
 let remoteDetailsExpanded = false;
+let legacyClientsExpanded = false;
 let currentRelayPool = [];
 let selectedHostRelayIds = [];
 let selectedPairRelayIds = [];
@@ -96,7 +99,53 @@ const DEFAULT_WIN_WALLPAPER_URL =
     </svg>`
   );
 
+function isPortraitWallpaperDimensions(width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  return w > 0 && h > 0 && h > w;
+}
+
+function applyWallpaperThumbnailMedia(containerEl, fgImg, bgImg, src) {
+  if (!containerEl || !fgImg) return;
+  const nextSrc = src || DEFAULT_WIN_WALLPAPER_URL;
+  const syncLayout = () => {
+    const portrait = isPortraitWallpaperDimensions(fgImg.naturalWidth, fgImg.naturalHeight);
+    containerEl.classList.toggle("is-portrait", portrait);
+    if (bgImg) {
+      if (portrait) {
+        if (bgImg.getAttribute("src") !== nextSrc) {
+          bgImg.src = nextSrc;
+        }
+      } else if (bgImg.hasAttribute("src")) {
+        bgImg.removeAttribute("src");
+      }
+    }
+  };
+  fgImg.onload = syncLayout;
+  fgImg.onerror = () => {
+    containerEl.classList.remove("is-portrait");
+    if (bgImg && bgImg.hasAttribute("src")) {
+      bgImg.removeAttribute("src");
+    }
+  };
+  if (fgImg.getAttribute("src") !== nextSrc) {
+    containerEl.classList.remove("is-portrait");
+    if (bgImg && bgImg.hasAttribute("src")) {
+      bgImg.removeAttribute("src");
+    }
+    fgImg.src = nextSrc;
+  }
+  if (fgImg.complete && fgImg.naturalWidth > 0) {
+    syncLayout();
+  }
+}
+
+let desktopResolutionChipsTemplateHtml = "";
 let editorState = {
+  hostOS: "",
+  hostScreenWidth: 0,
+  hostScreenHeight: 0,
+  androidResolutionMode: "auto",
   sessionProtocol: "RDP",
   transportMode: "P2P_FIRST",
   fullscreen: true,
@@ -136,10 +185,11 @@ function isFilesTabActive() {
 }
 
 function switchTab(tabName) {
-  const validTabs = ["devices", "remote", "files", "advanced"];
-  let target = validTabs.includes(tabName) ? tabName : "devices";
+  const validTabs = ["remote", "files", "advanced"];
+  const mapped = tabName === "devices" ? "remote" : tabName;
+  let target = validTabs.includes(mapped) ? mapped : "remote";
   if (target === "files" && typeof fileAvailablePeers !== "undefined" && fileAvailablePeers.length === 0) {
-    target = currentSnapshot?.pipeConnected ? "devices" : "remote";
+    target = "remote";
   }
   try {
     localStorage.setItem("ldq_active_tab", target);
@@ -152,10 +202,11 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${target}`);
   });
-  if (target !== "devices" && extendOpen) {
+  if (target !== "remote" && extendOpen) {
     openExtendPopover(false);
   }
   if (target === "remote") {
+    void refreshSnapshot(false);
     void refreshClientSnapshot();
     void probeRemoteHosts(true);
   } else if (target === "files") {
@@ -189,8 +240,15 @@ function renderStatusOverview(snap) {
   const running = snap.serviceRunning;
   svcDot.className = `dot ${running ? "dot-success" : snap.serviceInstalled ? "dot-danger" : "dot-warn"}`;
 
-  const hostDisplay = snap.hostName || "本机电脑";
-  document.getElementById("hostTitleHeading").textContent = `${hostDisplay} · 配对设备`;
+  const hostDisplay = snap.hostName || "本机设备";
+  const headingEl = document.getElementById("hostTitleHeading");
+  if (headingEl) {
+    headingEl.textContent = snap.hostName ? `${hostDisplay} · 设备` : "设备";
+  }
+  const controlledTag = document.getElementById("hostControlledTag");
+  if (controlledTag) {
+    controlledTag.classList.toggle("hidden", !snap.remoteControlled);
+  }
 
   if (snap.pipeConnected && snap.hostRunning) {
     modeTag.textContent = "在线";
@@ -216,12 +274,30 @@ function renderStatusOverview(snap) {
 
   const startBtn = document.getElementById("svcStartBtn");
   const stopBtn = document.getElementById("svcStopBtn");
+  const hostSub = document.getElementById("hostServiceSubline");
+  if (hostSub) {
+    if (snap.pipeConnected && snap.hostRunning) {
+      hostSub.textContent = "被控服务在线，可响应已配对设备接入与文件传输";
+    } else if (running) {
+      hostSub.textContent = "后台服务运行中，控制管道重连或降级兼容模式下";
+    } else if (snap.serviceInstalled) {
+      hostSub.textContent = "后台被控服务已停止，点击开启被控即可重新上线";
+    } else {
+      hostSub.textContent = "后台被控服务未安装，点击开启被控将自动安装并启动";
+    }
+  }
+  renderLocalControlledCard(snap);
   startBtn.disabled = running || !snap.tunnelExeFound;
   startBtn.classList.toggle("hidden", running);
   stopBtn.disabled = !snap.serviceInstalled || !running;
   stopBtn.classList.toggle("hidden", !snap.serviceInstalled || !running);
   document.getElementById("restartHostBtn").disabled = !snap.serviceInstalled;
-  document.getElementById("startPairingBtn").disabled = !(snap.pipeConnected && snap.hostRunning);
+  const startPairBtn = document.getElementById("startPairingBtn");
+  if (startPairBtn) startPairBtn.disabled = !(snap.pipeConnected && snap.hostRunning);
+  const hostPairTip = document.getElementById("pairingHostUnavailableTip");
+  if (hostPairTip) {
+    hostPairTip.classList.toggle("hidden", Boolean(snap.pipeConnected && snap.hostRunning));
+  }
 
   document.getElementById("hostShortFp").textContent = snap.hostShortFingerprint || "未生成";
   document.getElementById("copyHostFpBtn").disabled = !snap.hostFingerprint;
@@ -423,27 +499,118 @@ function deviceSvgIcon(kind = "pc") {
   return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="18" x2="12" y2="21"></line></svg>`;
 }
 
+function computeUnifiedClientMatches(profiles, authorizedClients) {
+  const authList = Array.isArray(authorizedClients) ? authorizedClients : [];
+  const byFp = new Map();
+  const byPeerHostFp = new Map();
+  authList.forEach((c) => {
+    const fp = normalizeFpHex(c?.fingerprint);
+    if (fp.length === 64) {
+      byFp.set(fp, c);
+    }
+    const ph = normalizeFpHex(c?.peerHostFingerprint);
+    if (ph.length === 64 && !byPeerHostFp.has(ph)) {
+      byPeerHostFp.set(ph, c);
+    }
+  });
+
+  const matchedByProfileId = new Map();
+  const matchedClientFPs = new Set();
+  (profiles || []).forEach((p) => {
+    if (!p?.id) return;
+    let auth = null;
+    const peerCli = normalizeFpHex(p.peerClientFingerprint);
+    if (peerCli.length === 64 && byFp.has(peerCli)) {
+      auth = byFp.get(peerCli);
+    }
+    if (!auth) {
+      const peerHost = normalizeFpHex(p.peerCertFingerprint);
+      if (peerHost.length === 64 && byPeerHostFp.has(peerHost)) {
+        auth = byPeerHostFp.get(peerHost);
+      }
+    }
+    if (auth) {
+      matchedByProfileId.set(p.id, auth);
+      matchedClientFPs.add(normalizeFpHex(auth.fingerprint));
+    }
+  });
+
+  const legacyClients = authList.filter((c) => !matchedClientFPs.has(normalizeFpHex(c?.fingerprint)));
+  return { matchedByProfileId, legacyClients };
+}
+
+function isProfileControlDenied(p, st, isActiveHost = false) {
+  return !isActiveHost && Boolean(st?.online) && Boolean(st?.controlDenied);
+}
+
+async function setPeerControlAllowed(fp, allowed, controlEl = null) {
+  const api = appApi();
+  if (!api || !api.SetClientControlAllowed) return;
+  if (controlEl) controlEl.disabled = true;
+  try {
+    const nextSnap = await api.SetClientControlAllowed(fp, Boolean(allowed));
+    currentSnapshot = nextSnap;
+    syncFormFromSnapshot(nextSnap);
+    renderStatusOverview(nextSnap);
+    if (currentClientSnap) {
+      lastRemoteHostsRenderKey = null;
+      renderRemoteClientUI(currentClientSnap);
+    }
+    showToast(allowed ? "已允许该设备控制本机" : "已禁止该设备控制本机");
+  } catch (err) {
+    if (controlEl && "checked" in controlEl) {
+      controlEl.checked = !allowed;
+    }
+    showToast(`权限设置失败：${err?.message || err}`, true);
+  } finally {
+    if (controlEl) controlEl.disabled = false;
+  }
+}
+
+function applyLegacyClientsCollapseUI(hasLegacyClients) {
+  const listEl = document.getElementById("clientList");
+  const toggleBtn = document.getElementById("toggleLegacyClientsBtn");
+  const expanded = Boolean(legacyClientsExpanded && hasLegacyClients);
+  if (toggleBtn) {
+    toggleBtn.textContent = expanded ? "收起" : "展开";
+    toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+  }
+  if (listEl) {
+    listEl.classList.toggle("hidden", !expanded);
+  }
+}
+
 function renderClients(clients) {
-  const renderKey = JSON.stringify(clients || []);
+  const profiles = currentClientSnap?.profiles || [];
+  const { legacyClients } = computeUnifiedClientMatches(profiles, clients || []);
+  const hasLegacy = legacyClients.length > 0;
+  if (!hasLegacy) {
+    legacyClientsExpanded = false;
+  }
+  const renderKey = JSON.stringify(legacyClients);
+  const legacyCard = document.getElementById("legacyClientsCard");
   if (renderKey === lastClientsRenderKey) {
+    if (legacyCard) legacyCard.classList.toggle("hidden", !hasLegacy);
+    applyLegacyClientsCollapseUI(hasLegacy);
     return;
   }
   lastClientsRenderKey = renderKey;
-  document.getElementById("clientCount").textContent = String(clients.length);
+  const countEl = document.getElementById("clientCount");
+  if (countEl) countEl.textContent = String(legacyClients.length);
+  if (legacyCard) legacyCard.classList.toggle("hidden", !hasLegacy);
+  applyLegacyClientsCollapseUI(hasLegacy);
   const listEl = document.getElementById("clientList");
+  if (!listEl) return;
   listEl.innerHTML = "";
-  if (clients.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-clients";
-    empty.innerHTML = `
-      <div class="empty-clients-title">暂无已配对设备</div>
-      <div class="muted">点击右上角「+ 添加配对设备」，扫码或输入配对码即可完成绑定。</div>
-    `;
-    listEl.appendChild(empty);
+  if (!hasLegacy) {
+    if (currentClientSnap) {
+      lastRemoteHostsRenderKey = null;
+      renderRemoteClientUI(currentClientSnap);
+    }
     return;
   }
 
-  clients.forEach((item) => {
+  legacyClients.forEach((item) => {
     const row = document.createElement("div");
     row.className = "client-item";
 
@@ -452,7 +619,7 @@ function renderClients(clients) {
 
     const avatar = document.createElement("div");
     avatar.className = "device-avatar";
-    avatar.innerHTML = `${deviceSvgIcon(resolveClientDeviceKind(item))}<span class="device-avatar-dot dot-success"></span>`;
+    avatar.innerHTML = `${deviceSvgIcon(resolveClientDeviceKind(item))}<span class="device-avatar-dot ${item.controlDenied ? "dot-warn" : "dot-success"}"></span>`;
     leftWrap.appendChild(avatar);
 
     const info = document.createElement("div");
@@ -472,6 +639,11 @@ function renderClients(clients) {
     fpTag.textContent = item.shortFingerprint;
     titleRow.appendChild(fpTag);
 
+    const permTag = document.createElement("span");
+    permTag.className = `tag ${item.controlDenied ? "tag-perm-off" : "tag-perm-on"}`;
+    permTag.textContent = item.controlDenied ? "已禁止控制本机" : "可控制本机";
+    titleRow.appendChild(permTag);
+
     const meta = document.createElement("div");
     meta.className = "client-meta";
 
@@ -483,7 +655,7 @@ function renderClients(clients) {
       timeParts.push(`最近连接 ${formatTimeMs(item.lastSeenMs)}`);
     }
     if (timeParts.length === 0) {
-      timeParts.push(item.source === "static" ? "静态白名单设备" : "已授权可信设备");
+      timeParts.push(item.source === "static" ? "静态白名单设备" : "旧版单向授权设备");
     }
     const metaText = document.createElement("span");
     metaText.className = "muted";
@@ -496,6 +668,11 @@ function renderClients(clients) {
 
     const actions = document.createElement("div");
     actions.className = "btn-row";
+
+    const permBtn = document.createElement("button");
+    permBtn.className = `btn btn-xs ${item.controlDenied ? "btn-primary" : "btn-outline"}`;
+    permBtn.textContent = item.controlDenied ? "允许控制本机" : "禁止控制本机";
+    permBtn.onclick = () => setPeerControlAllowed(item.fingerprint, Boolean(item.controlDenied), permBtn);
 
     const renameBtn = document.createElement("button");
     renameBtn.className = "btn btn-xs btn-outline";
@@ -520,12 +697,18 @@ function renderClients(clients) {
       }
     };
 
+    actions.appendChild(permBtn);
     actions.appendChild(renameBtn);
     actions.appendChild(rmBtn);
     row.appendChild(leftWrap);
     row.appendChild(actions);
     listEl.appendChild(row);
   });
+
+  if (currentClientSnap) {
+    lastRemoteHostsRenderKey = null;
+    renderRemoteClientUI(currentClientSnap);
+  }
 }
 
 function syncRenameTypeChips() {
@@ -569,13 +752,18 @@ function closeQrZoomModal() {
 
 function renderPairingPanel(res) {
   const card = document.getElementById("pairingCard");
+  const tip = document.getElementById("pairingHostUnavailableTip");
   const st = res?.status;
+  if (!card) return;
+  const hostReady = Boolean(currentSnapshot?.pipeConnected && currentSnapshot?.hostRunning);
+  if (tip) tip.classList.toggle("hidden", hostReady);
   if (!pairingOpen || !st) {
-    card.classList.add("hidden");
+    card.classList.toggle("hidden", !hostReady);
     closeQrZoomModal();
     return;
   }
   card.classList.remove("hidden");
+  if (tip) tip.classList.add("hidden");
 
   const body = document.getElementById("pairingBody");
   const banner = document.getElementById("pairingSuccessBanner");
@@ -592,12 +780,14 @@ function renderPairingPanel(res) {
     countdownTag.textContent = "已绑定";
     countdownTag.className = "tag tag-success";
     document.getElementById("pairingSuccessText").textContent =
-      `✅ 已成功配对并授予连接权限：${st.pairedDeviceName || st.pairedFingerprint}`;
+      `✅ 已成功配对：${st.pairedDeviceName || st.pairedFingerprint}`;
     stopPairingPolling();
     setTimeout(() => {
       pairingOpen = false;
-      card.classList.add("hidden");
-    }, 1800);
+      if (addDeviceTab === "my-code") {
+        document.getElementById("pairRemoteModal")?.classList.add("hidden");
+      }
+    }, 1500);
     return;
   }
 
@@ -621,7 +811,7 @@ function renderPairingPanel(res) {
   dot.className = "dot dot-success";
   countdownTag.textContent = formatCountdown(st.remainingSec);
   countdownTag.className = st.remainingSec <= 30 ? "tag tag-warn mono" : "tag tag-success mono";
-  hint.textContent = "打开控制端「LDQ远程」→ 点击「添加配对电脑」，扫码或输入右侧配对码即可自动配对";
+  hint.textContent = "打开控制端「LDQ远程」→ 点击「配对设备」，扫码或输入右侧配对码即可自动配对";
   const formattedPin = st.formattedPinCode || st.pinCode || "----- -----";
   document.getElementById("pairingPinDisplay").textContent = formattedPin;
   const zoomPin = document.getElementById("qrZoomPin");
@@ -654,9 +844,13 @@ function startPairingPolling() {
         currentSnapshot = res.snapshot;
         syncFormFromSnapshot(res.snapshot);
         renderStatusOverview(res.snapshot);
+        await refreshClientSnapshot();
+        void probeRemoteHosts(true);
         showToast(`新设备已配对：${res.status?.pairedDeviceName || ""}`);
       } else if (res?.status?.consumed) {
         await refreshSnapshot(false);
+        await refreshClientSnapshot();
+        void probeRemoteHosts(true);
       }
     } catch {
       // Ignore transient poll glitches.
@@ -1315,6 +1509,10 @@ async function refreshSnapshot(forceFull = false) {
       refreshAllRelaySelectors();
     }
     renderStatusOverview(snap);
+    if (snap.bidirectionalPaired) {
+      await refreshClientSnapshot();
+      void probeRemoteHosts(true);
+    }
   } catch (err) {
     if (!currentSnapshot) {
       showToast(`读取状态失败：${err?.message || err}`, true);
@@ -1322,11 +1520,11 @@ async function refreshSnapshot(forceFull = false) {
   }
 }
 
-async function triggerStartPairing(btn) {
+async function triggerStartPairing(btn = null) {
   const api = appApi();
   if (!api) return;
   try {
-    btn.disabled = true;
+    if (btn) btn.disabled = true;
     const res = await api.StartPairing();
     pairingOpen = true;
     renderPairingPanel(res);
@@ -1334,7 +1532,7 @@ async function triggerStartPairing(btn) {
   } catch (err) {
     showToast(`开启配对失败：${err?.message || err}`, true);
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1361,21 +1559,10 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("refreshBtn").onclick = () => refreshSnapshot(true);
   document.getElementById("hideToTrayBtn").onclick = () => appApi().HideToTray();
 
-  document.getElementById("startPairingBtn").onclick = (e) => triggerStartPairing(e.currentTarget);
-  document.getElementById("refreshPairingBtn").onclick = (e) => triggerStartPairing(e.currentTarget);
-  document.getElementById("cancelPairingBtn").onclick = async () => {
-    pairingOpen = false;
-    stopPairingPolling();
-    document.getElementById("pairingCard").classList.add("hidden");
-    try {
-      await appApi().CancelPairing();
-    } catch {
-      // Best-effort cancel.
-    }
-  };
+  document.getElementById("refreshPairingBtn")?.addEventListener("click", (e) => triggerStartPairing(e.currentTarget));
+  document.getElementById("pairMyCodeCloseBtn")?.addEventListener("click", closePairRemoteModal);
   document.getElementById("copyPinBtn").onclick = async () => {
     const pin = document.getElementById("pairingPinDisplay").textContent.replace(/\s+/g, "");
     if (!pin || !/[0-9A-Za-z]/.test(pin)) return;
@@ -2035,6 +2222,9 @@ function renderRemoteClientUI(snap) {
     snap.hostStatuses || {},
     snap.wallpapers || {}
   );
+  if (currentSnapshot?.authorizedClients) {
+    renderClients(currentSnapshot.authorizedClients);
+  }
   if (detailCardProfileId) {
     const ddModal = document.getElementById("deviceDetailModal");
     if (ddModal && !ddModal.classList.contains("hidden")) {
@@ -2100,16 +2290,16 @@ function formatControllerElapsed(startedAtMs, nowMs = Date.now()) {
 
 function formatTakeoverConfirmMessage(externalControllers) {
   if (!Array.isArray(externalControllers) || externalControllers.length === 0) {
-    return "继续进入将接管该电脑并断开当前控制端连接。";
+    return "继续进入将接管该设备并断开当前控制端连接。";
   }
   if (externalControllers.length === 1) {
     const c = externalControllers[0];
     const name = (c?.deviceName || "").trim() || "其他设备";
     const proto = formatControllerProtocolLabel(c?.protocol);
-    return `当前正由 ${name} 远控（${proto}），继续进入将接管该电脑并断开对方连接。`;
+    return `当前正由 ${name} 远控（${proto}），继续进入将接管该设备并断开对方连接。`;
   }
   const names = externalControllers.map((c) => (c?.deviceName || "").trim() || "未知设备").join("、");
-  return `当前有 ${externalControllers.length} 台设备（${names}）正在远控此电脑，继续进入将接管并断开对方连接。`;
+  return `当前有 ${externalControllers.length} 台设备（${names}）正在远控此设备，继续进入将接管并断开对方连接。`;
 }
 
 function openTakeoverConfirmModal(externalControllers, onConfirm) {
@@ -2153,11 +2343,26 @@ function closeStopServiceConfirmModal() {
   document.getElementById("stopServiceConfirmModal")?.classList.add("hidden");
 }
 
-function stopControlledElapsedTimer() {
-  if (controlledElapsedTimer) {
+function syncControlledElapsedTimer() {
+  const hasVisibleTimers = Array.from(
+    document.querySelectorAll(".controlled-list [data-ctrl-started-ms]")
+  ).some((el) => {
+    const card = el.closest(".controlled-card");
+    const list = el.closest(".controlled-list");
+    return card && !card.classList.contains("hidden") && list && !list.classList.contains("hidden");
+  });
+  if (hasVisibleTimers) {
+    if (!controlledElapsedTimer) {
+      controlledElapsedTimer = setInterval(refreshControlledTimersOnly, 1000);
+    }
+  } else if (controlledElapsedTimer) {
     clearInterval(controlledElapsedTimer);
     controlledElapsedTimer = null;
   }
+}
+
+function stopControlledElapsedTimer() {
+  syncControlledElapsedTimer();
 }
 
 function refreshControlledTimersOnly() {
@@ -2167,6 +2372,175 @@ function refreshControlledTimersOnly() {
     const protoLabel = el.dataset.ctrlProtoLabel || "远程控制";
     el.textContent = `${protoLabel} · 连接时长 ${formatControllerElapsed(startMs, now)}`;
   });
+}
+
+function buildControllerRowElement(ctrl, {
+  localFp = "",
+  now = Date.now(),
+  kicking = false,
+  disabled = false,
+  kickBtnClass = "btn btn-xs btn-outline",
+  kickTitle = "",
+  onKick = null,
+} = {}) {
+  const row = document.createElement("div");
+  row.className = "controlled-item";
+
+  const left = document.createElement("div");
+  left.className = "controlled-item-left";
+
+  const devKind = normalizeDeviceKind(ctrl.deviceType) || inferDeviceKindFromName(ctrl.deviceName);
+  if (devKind === "pc") {
+    const ctrlOs = normalizeHostOSClient(ctrl.hostOs);
+    const osBadge = document.createElement("span");
+    osBadge.className = `device-os-badge${ctrlOs === "darwin" ? " is-mac" : ctrlOs === "android" ? " is-android" : ""}`;
+    osBadge.style.width = "24px";
+    osBadge.style.height = "24px";
+    osBadge.innerHTML = hostOsSvgIcon(ctrlOs, 12);
+    left.appendChild(osBadge);
+  } else {
+    const badge = document.createElement("span");
+    badge.className = "controlled-dev-badge is-android";
+    badge.innerHTML = androidOsSvgIcon(14);
+    left.appendChild(badge);
+  }
+
+  const meta = document.createElement("div");
+  meta.className = "controlled-item-meta";
+
+  const nameRow = document.createElement("div");
+  nameRow.className = "controlled-item-name-row";
+  const nameEl = document.createElement("span");
+  nameEl.className = "controlled-item-name";
+  nameEl.textContent = (ctrl.deviceName || "").trim() || ctrl.clientFingerprint || "未知设备";
+  nameRow.appendChild(nameEl);
+
+  if (localFp && isControllerSelf(ctrl, localFp)) {
+    const selfTag = document.createElement("span");
+    selfTag.className = "tag tag-success";
+    selfTag.style.padding = "1px 6px";
+    selfTag.style.fontSize = "10px";
+    selfTag.textContent = "本机";
+    nameRow.appendChild(selfTag);
+  }
+
+  const protoLabel = formatControllerProtocolLabel(ctrl.protocol);
+  const subEl = document.createElement("div");
+  subEl.className = "controlled-item-sub";
+  if (ctrl.customSubText) {
+    subEl.textContent = ctrl.customSubText;
+  } else {
+    subEl.dataset.ctrlStartedMs = String(ctrl.startedAtMs || 0);
+    subEl.dataset.ctrlProtoLabel = protoLabel;
+    subEl.textContent = `${protoLabel} · 连接时长 ${formatControllerElapsed(ctrl.startedAtMs, now)}`;
+  }
+
+  meta.appendChild(nameRow);
+  meta.appendChild(subEl);
+  left.appendChild(meta);
+  row.appendChild(left);
+
+  if (typeof onKick === "function") {
+    const kickBtn = document.createElement("button");
+    kickBtn.type = "button";
+    kickBtn.className = kickBtnClass;
+    if (kickTitle) kickBtn.title = kickTitle;
+    kickBtn.disabled = disabled;
+    kickBtn.textContent = kicking ? "断开中" : "断开";
+    kickBtn.onclick = onKick;
+    row.appendChild(kickBtn);
+  }
+  return row;
+}
+
+async function kickLocalController(sessionId = "") {
+  if (localKickingSessionId) return;
+  localKickingSessionId = sessionId || "__ALL__";
+  renderLocalControlledCard(currentSnapshot);
+  try {
+    const nextSnap = await appApi().KickLocalController(sessionId || "");
+    currentSnapshot = nextSnap;
+    renderStatusOverview(nextSnap);
+    showToast(sessionId ? "已断开该远控会话" : "已断开本机所有远控会话");
+  } catch (err) {
+    showToast(`断开失败：${err?.message || err}`, true);
+  } finally {
+    localKickingSessionId = "";
+    if (currentSnapshot) {
+      renderLocalControlledCard(currentSnapshot);
+    }
+  }
+}
+
+function renderLocalControlledCard(snap) {
+  const card = document.getElementById("localControlledCard");
+  const iconEl = document.getElementById("localControlledIcon");
+  const countTag = document.getElementById("localControlledCountTag");
+  const kickAllBtn = document.getElementById("kickAllLocalControllersBtn");
+  const listEl = document.getElementById("localControlledList");
+  if (!card || !listEl) return;
+
+  const ctrls = Array.isArray(snap?.activeControllers) ? snap.activeControllers : [];
+  const controlled = Boolean(snap?.remoteControlled || ctrls.length > 0);
+  if (!controlled) {
+    card.classList.add("hidden");
+    listEl.innerHTML = "";
+    syncControlledElapsedTimer();
+    return;
+  }
+
+  card.classList.remove("hidden");
+  if (iconEl) {
+    iconEl.innerHTML = controlledStatusSvgIcon(15, "currentColor");
+  }
+  if (countTag) {
+    if (ctrls.length > 0) {
+      countTag.textContent = `${ctrls.length} 台设备`;
+      countTag.classList.remove("hidden");
+    } else {
+      countTag.classList.add("hidden");
+    }
+  }
+  if (kickAllBtn) {
+    const showAll = ctrls.length > 1;
+    kickAllBtn.classList.toggle("hidden", !showAll);
+    kickAllBtn.disabled = Boolean(localKickingSessionId);
+    kickAllBtn.textContent = localKickingSessionId === "__ALL__" ? "断开中..." : "全部断开";
+    kickAllBtn.onclick = () => void kickLocalController("");
+  }
+
+  const localFp = currentClientSnap?.localFingerprint || "";
+  const now = Date.now();
+  listEl.innerHTML = "";
+  if (ctrls.length > 0) {
+    ctrls.forEach((ctrl) => {
+      const kickingThis = localKickingSessionId === ctrl.sessionId || localKickingSessionId === "__ALL__";
+      const row = buildControllerRowElement(ctrl, {
+        localFp,
+        now,
+        kicking: kickingThis,
+        disabled: Boolean(localKickingSessionId),
+        kickBtnClass: "btn btn-xs btn-danger-outline",
+        onKick: () => void kickLocalController(ctrl.sessionId || ""),
+      });
+      listEl.appendChild(row);
+    });
+  } else {
+    const canKickFallback = Boolean(snap?.pipeConnected && snap?.hostRunning);
+    const fallbackRow = buildControllerRowElement({
+      deviceName: "远程控制端",
+      deviceType: "pc",
+      protocol: "rdp",
+      customSubText: canKickFallback ? "正在控制本机桌面" : "外部 RDP / 系统远程桌面控制中",
+    }, {
+      kicking: localKickingSessionId === "__ALL__",
+      disabled: Boolean(localKickingSessionId),
+      kickBtnClass: "btn btn-xs btn-danger-outline",
+      onKick: canKickFallback ? () => void kickLocalController("") : null,
+    });
+    listEl.appendChild(fallbackRow);
+  }
+  syncControlledElapsedTimer();
 }
 
 async function handleKickControlledSession(profileId, sessionId, panelPrefix = "dd") {
@@ -2210,6 +2584,7 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
 
   const st = profileId ? currentClientSnap?.hostStatuses?.[profileId] : null;
   const isActiveHost = Boolean(currentClientSnap?.session?.active && currentClientSnap.session.profileId === profileId);
+  const controlDenied = isProfileControlDenied(null, st, isActiveHost);
   const isOnline = Boolean(st?.online) || isActiveHost;
   const ctrls = isOnline
     ? visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost)
@@ -2221,12 +2596,18 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
   }
 
   panel.classList.remove("hidden");
-  summaryEl.textContent = `当前有 ${ctrls.length} 台设备正在控制此电脑`;
+  summaryEl.textContent = `当前有 ${ctrls.length} 台设备正在控制此设备`;
   arrowEl.classList.toggle("is-collapsed", !expanded);
   listEl.classList.toggle("hidden", !expanded);
-  kickAllBtn.disabled = Boolean(kickingSessionId);
+  kickAllBtn.disabled = Boolean(kickingSessionId) || controlDenied;
   kickAllBtn.textContent = kickingSessionId === "__ALL__" ? "断开中..." : "断开全部";
-  kickAllBtn.onclick = () => handleKickControlledSession(profileId, "", prefix);
+  kickAllBtn.onclick = () => {
+    if (controlDenied) {
+      showToast("对方未允许你控制此设备", true);
+      return;
+    }
+    handleKickControlledSession(profileId, "", prefix);
+  };
 
   if (!expanded) {
     stopControlledElapsedTimer();
@@ -2237,74 +2618,25 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
   const now = Date.now();
   listEl.innerHTML = "";
   ctrls.forEach((ctrl) => {
-    const row = document.createElement("div");
-    row.className = "controlled-item";
-
-    const left = document.createElement("div");
-    left.className = "controlled-item-left";
-
-    const devKind = normalizeDeviceKind(ctrl.deviceType) || inferDeviceKindFromName(ctrl.deviceName);
-    if (devKind === "pc") {
-      const ctrlOs = normalizeHostOSClient(ctrl.hostOs);
-      const osBadge = document.createElement("span");
-      osBadge.className = `device-os-badge${ctrlOs === "darwin" ? " is-mac" : ""}`;
-      osBadge.style.width = "24px";
-      osBadge.style.height = "24px";
-      osBadge.innerHTML = hostOsSvgIcon(ctrlOs, 12);
-      left.appendChild(osBadge);
-    } else {
-      const badge = document.createElement("span");
-      badge.className = "controlled-dev-badge is-android";
-      badge.innerHTML = androidOsSvgIcon(14);
-      left.appendChild(badge);
-    }
-
-    const meta = document.createElement("div");
-    meta.className = "controlled-item-meta";
-
-    const nameRow = document.createElement("div");
-    nameRow.className = "controlled-item-name-row";
-    const nameEl = document.createElement("span");
-    nameEl.className = "controlled-item-name";
-    nameEl.textContent = (ctrl.deviceName || "").trim() || "未知设备";
-    nameRow.appendChild(nameEl);
-
-    if (isControllerSelf(ctrl, localFp)) {
-      const selfTag = document.createElement("span");
-      selfTag.className = "tag tag-success";
-      selfTag.style.padding = "1px 6px";
-      selfTag.style.fontSize = "10px";
-      selfTag.textContent = "本机";
-      nameRow.appendChild(selfTag);
-    }
-
-    const protoLabel = formatControllerProtocolLabel(ctrl.protocol);
-    const subEl = document.createElement("div");
-    subEl.className = "controlled-item-sub";
-    subEl.dataset.ctrlStartedMs = String(ctrl.startedAtMs || 0);
-    subEl.dataset.ctrlProtoLabel = protoLabel;
-    subEl.textContent = `${protoLabel} · 连接时长 ${formatControllerElapsed(ctrl.startedAtMs, now)}`;
-
-    meta.appendChild(nameRow);
-    meta.appendChild(subEl);
-    left.appendChild(meta);
-
-    const kickBtn = document.createElement("button");
-    kickBtn.type = "button";
-    kickBtn.className = "btn btn-xs btn-outline";
     const kickingThis = kickingSessionId === ctrl.sessionId || kickingSessionId === "__ALL__";
-    kickBtn.disabled = Boolean(kickingSessionId);
-    kickBtn.textContent = kickingThis ? "断开中" : "断开";
-    kickBtn.onclick = () => handleKickControlledSession(profileId, ctrl.sessionId || "", prefix);
-
-    row.appendChild(left);
-    row.appendChild(kickBtn);
+    const row = buildControllerRowElement(ctrl, {
+      localFp,
+      now,
+      kicking: kickingThis,
+      disabled: Boolean(kickingSessionId) || controlDenied,
+      kickBtnClass: "btn btn-xs btn-outline",
+      onKick: () => {
+        if (controlDenied) {
+          showToast("对方未允许你控制此设备", true);
+          return;
+        }
+        handleKickControlledSession(profileId, ctrl.sessionId || "", prefix);
+      },
+    });
     listEl.appendChild(row);
   });
 
-  if (!controlledElapsedTimer) {
-    controlledElapsedTimer = setInterval(refreshControlledTimersOnly, 1000);
-  }
+  syncControlledElapsedTimer();
 }
 
 function controlledStatusSvgIcon(size = 12, color = "#38bdf8") {
@@ -2322,13 +2654,116 @@ function canOpenStandaloneFileTransferForProfile(p) {
   return hasRelay && Boolean((p.tunnelToken || "").trim());
 }
 
-function formatDetailResolutionAndFps(p) {
+function normalizeAndroidResModeJS(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "1280" || s === "720" || s === "720p") return "1280";
+  if (s === "1920" || s === "1080" || s === "1080p") return "1920";
+  if (s === "2560" || s === "2k" || s === "1440p") return "2560";
+  if (s === "native") return "native";
+  return "auto";
+}
+
+function align16AndroidDim(v) {
+  const safe = Math.max(240, Math.round(Number(v) || 240));
+  return Math.max(256, Math.floor((safe + 8) / 16) * 16);
+}
+
+function alignEvenAndroidDim(v) {
+  const safe = Math.max(256, Math.round(Number(v) || 256));
+  return Math.max(256, safe & ~1);
+}
+
+function computeAndroidTierDimensionsJS(screenW, screenH, mode) {
+  const norm = normalizeAndroidResModeJS(mode);
+  if (norm === "auto") return { w: 0, h: 0 };
+  if (!(screenW > 0 && screenH > 0)) {
+    if (norm === "1280") return { w: 1280, h: 720 };
+    if (norm === "1920") return { w: 1920, h: 1080 };
+    if (norm === "2560") return { w: 2560, h: 1440 };
+    if (norm === "native") return { w: 3840, h: 2160 };
+    return { w: 0, h: 0 };
+  }
+  const rawW = Math.max(240, Math.round(screenW));
+  const rawH = Math.max(240, Math.round(screenH));
+  if (norm === "native") {
+    return { w: alignEvenAndroidDim(rawW), h: alignEvenAndroidDim(rawH) };
+  }
+  const portrait = rawH >= rawW;
+  const physShort = Math.min(rawW, rawH);
+  const physLong = Math.max(rawW, rawH);
+  const tierLong = norm === "1280" ? 1280 : norm === "2560" ? 2560 : 1920;
+  const effLong = Math.max(Math.min(480, physLong), Math.min(physLong, tierLong));
+  if (effLong >= physLong) {
+    return { w: alignEvenAndroidDim(rawW), h: alignEvenAndroidDim(rawH) };
+  }
+  const scaledLong = Math.max(256, Math.round(effLong / 2) * 2);
+  const scaledShort = Math.max(256, Math.round((physShort * scaledLong) / physLong / 2) * 2);
+  return portrait ? { w: scaledShort, h: scaledLong } : { w: scaledLong, h: scaledShort };
+}
+
+function resolveEffectiveAndroidOptionModeJS(storedMode, screenW, screenH) {
+  const norm = normalizeAndroidResModeJS(storedMode);
+  if (norm !== "1280" && norm !== "1920" && norm !== "2560") return norm;
+  if (!(screenW > 0 && screenH > 0)) return norm;
+  const physLong = Math.max(screenW, screenH);
+  const tierLong = norm === "1280" ? 1280 : norm === "2560" ? 2560 : 1920;
+  return physLong <= tierLong ? "native" : norm;
+}
+
+function buildAndroidResolutionOptionsJS(screenW, screenH) {
+  const hasKnown = screenW > 0 && screenH > 0;
+  const physLong = hasKnown ? Math.max(screenW, screenH) : 0;
+  const opts = [{ mode: "auto", label: "自动", w: 0, h: 0 }];
+  for (const [modeKey, tierLong] of [["1280", 1280], ["1920", 1920], ["2560", 2560]]) {
+    if (hasKnown && physLong <= tierLong) continue;
+    const dims = computeAndroidTierDimensionsJS(screenW, screenH, modeKey);
+    opts.push({
+      mode: modeKey,
+      label: hasKnown ? `${dims.w}×${dims.h}` : `短边×${tierLong}`,
+      w: dims.w,
+      h: dims.h,
+    });
+  }
+  const nat = computeAndroidTierDimensionsJS(screenW, screenH, "native");
+  opts.push({
+    mode: "native",
+    label: hasKnown ? `${nat.w}×${nat.h} 原生` : "手机原生分辨率",
+    w: hasKnown ? nat.w : 0,
+    h: hasKnown ? nat.h : 0,
+  });
+  return opts;
+}
+
+function formatDetailResolutionAndFps(p, st = null) {
   const isStream = p?.sessionProtocol === "DIRECT_STREAM";
+  const hostOS = resolveProfileHostOS(p, st);
+  const fps = Number(p?.streamFps) || 60;
+  if (hostOS === "android") {
+    const sw = Number(st?.screenWidth || p?.hostScreenWidth) || 0;
+    const sh = Number(st?.screenHeight || p?.hostScreenHeight) || 0;
+    const effMode = resolveEffectiveAndroidOptionModeJS(p?.androidResolutionMode, sw, sh);
+    let resText = "自动";
+    if (effMode === "native") {
+      if (sw > 0 && sh > 0) {
+        const nat = computeAndroidTierDimensionsJS(sw, sh, "native");
+        resText = `${nat.w}×${nat.h} (原生)`;
+      } else {
+        resText = "手机原生分辨率";
+      }
+    } else if (effMode !== "auto") {
+      if (sw > 0 && sh > 0) {
+        const dims = computeAndroidTierDimensionsJS(sw, sh, effMode);
+        resText = `${dims.w}×${dims.h}`;
+      } else {
+        resText = `短边×${effMode}`;
+      }
+    }
+    return `${resText} · ${fps}fps`;
+  }
   const w = Number(p?.width) || 0;
   const h = Number(p?.height) || 0;
   const resText = w > 0 && h > 0 ? `${w}×${h}` : "跟随本机显示器";
   if (isStream) {
-    const fps = Number(p?.streamFps) || 60;
     return `${resText} · ${fps}fps`;
   }
   return resText;
@@ -2384,6 +2819,13 @@ function applyDetailHeroStatusBadge(el, p, st, isActiveHost, sess, isProbing = f
     el.innerHTML = `<span class="dot dot-success"></span><span>连接中</span>`;
     return;
   }
+  if (isOnline && st?.controlDenied) {
+    const ms = Number(st?.latencyMs) || 0;
+    const label = ms > 0 ? `未允许控制 · ${ms}ms` : "未允许控制";
+    el.classList.add("is-denied");
+    el.innerHTML = `<span class="dot dot-danger"></span><span>${label}</span>`;
+    return;
+  }
   if (isOnline) {
     const ms = Number(st?.latencyMs) || 0;
     const label = ms > 0 ? `在线 · ${ms}ms` : "在线";
@@ -2422,6 +2864,10 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
   const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
   const isStream = p.sessionProtocol === "DIRECT_STREAM";
   const st = currentClientSnap?.hostStatuses?.[p.id];
+  if (isProfileControlDenied(p, st, isActiveHost)) {
+    showToast("对方未允许你控制此设备", true);
+    return;
+  }
 
   const runAction = async () => {
     opts.onBusyChange?.(true);
@@ -2535,15 +2981,17 @@ function renderDeviceDetailCard() {
   const sess = currentClientSnap?.session || {};
   const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
   const st = currentClientSnap?.hostStatuses?.[p.id];
+  const controlDenied = isProfileControlDenied(p, st, isActiveHost);
   const isOnline = isActiveHost || Boolean(st?.online);
   const isOffline = Boolean(st?.probed || isActiveHost) && !isOnline;
   const isProbingNow = ddDetailProbeInFlight && !isActiveHost;
-  const heroEnabled = isActiveHost || isOnline;
+  const heroEnabled = (isActiveHost || isOnline) && !controlDenied;
   const wallpapers = currentClientSnap?.wallpapers || {};
 
   card.classList.toggle("is-offline", isOffline);
 
   const heroTrigger = document.getElementById("ddHeroTrigger");
+  const heroBgImg = document.getElementById("ddHeroBgImg");
   const heroImg = document.getElementById("ddHeroImg");
   const osBadge = document.getElementById("ddOsBadge");
   const nameEl = document.getElementById("ddName");
@@ -2552,10 +3000,13 @@ function renderDeviceDetailCard() {
   const connectChevron = heroTrigger?.querySelector(".dd-hero-connect-chevron");
 
   const effHostOS = resolveProfileHostOS(p, st);
-  if (heroImg) heroImg.src = wallpapers[p.id] || DEFAULT_WIN_WALLPAPER_URL;
+  if (heroTrigger && heroImg) {
+    applyWallpaperThumbnailMedia(heroTrigger, heroImg, heroBgImg, wallpapers[p.id]);
+  }
   if (osBadge) {
     osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
     osBadge.classList.toggle("is-mac", effHostOS === "darwin");
+    osBadge.classList.toggle("is-android", effHostOS === "android");
   }
   if (nameEl) nameEl.textContent = p.name || p.tunnelRoom || hostOsDisplayName(effHostOS);
   applyDetailHeroStatusBadge(statusEl, p, st, isActiveHost, sess, isProbingNow);
@@ -2572,6 +3023,8 @@ function renderDeviceDetailCard() {
       connectText.textContent = "回到远程桌面";
     } else if (isActiveHost) {
       connectText.textContent = "重新连接";
+    } else if (controlDenied) {
+      connectText.textContent = "对方未允许控制";
     } else if (isOnline) {
       connectText.textContent = "进入桌面";
     } else if (isProbingNow) {
@@ -2590,17 +3043,37 @@ function renderDeviceDetailCard() {
   const resVal = document.getElementById("ddResValue");
   const connVal = document.getElementById("ddConnValue");
   if (resLabel) resLabel.textContent = p.sessionProtocol === "DIRECT_STREAM" ? "显示参数" : "目标分辨率";
-  if (resVal) resVal.textContent = formatDetailResolutionAndFps(p);
+  if (resVal) resVal.textContent = formatDetailResolutionAndFps(p, st);
   if (connVal) connVal.textContent = formatDetailTransportLabel(p, st);
 
+  const allowCtrlRow = document.getElementById("ddAllowControlRow");
+  const allowCtrlToggle = document.getElementById("ddAllowControlToggle");
+  if (allowCtrlRow && allowCtrlToggle) {
+    const { matchedByProfileId } = computeUnifiedClientMatches(
+      currentClientSnap?.profiles || [],
+      currentSnapshot?.authorizedClients || []
+    );
+    const matchedAuth = matchedByProfileId.get(p.id) || null;
+    allowCtrlRow.classList.toggle("hidden", !matchedAuth);
+    if (matchedAuth) {
+      allowCtrlToggle.checked = !matchedAuth.controlDenied;
+      allowCtrlToggle.disabled = ddConnectInFlight || ddFileConnecting;
+      allowCtrlToggle.onchange = (ev) => setPeerControlAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowCtrlToggle);
+    } else {
+      allowCtrlToggle.onchange = null;
+    }
+  }
+
   const canFileBase = canOpenStandaloneFileTransferForProfile(p);
-  const canFile = heroEnabled && canFileBase;
+  const canFile = heroEnabled && canFileBase && !controlDenied;
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
     if (kind === "FILE_TRANSFER") {
       tileBtn.disabled = !canFile || ddFileConnecting || ddConnectInFlight;
       if (!canFileBase) {
         tileBtn.title = "IP 直连模式不支持文件传输";
+      } else if (controlDenied) {
+        tileBtn.title = "对方未允许控制，无法打开文件传输";
       } else if (!heroEnabled) {
         tileBtn.title = isProbingNow ? "正在检测在线状态" : "设备离线，无法打开文件传输";
       } else {
@@ -2625,6 +3098,13 @@ async function openDeviceFileTransferFromCard() {
   if (ddFileConnecting || ddConnectInFlight) return;
   const p = findRemoteProfileById(detailCardProfileId);
   if (!p) return;
+  const sess = currentClientSnap?.session || {};
+  const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
+  const st = currentClientSnap?.hostStatuses?.[p.id];
+  if (isProfileControlDenied(p, st, isActiveHost)) {
+    showToast("对方未允许你控制此设备", true);
+    return;
+  }
   if (!canOpenStandaloneFileTransferForProfile(p)) {
     showToast("IP 直连模式不支持文件传输，请先切换为 P2P 或中继模式", true);
     return;
@@ -2783,7 +3263,7 @@ function renderActiveRemoteCard(session) {
   card.classList.remove("hidden");
 
   const isStream = session.sessionProtocol === "DIRECT_STREAM";
-  document.getElementById("activeRemoteTitle").textContent = session.profileName || "已连接远端电脑";
+  document.getElementById("activeRemoteTitle").textContent = session.profileName || "已连接远端设备";
   const modeTag = document.getElementById("activeRemoteModeTag");
   const modeBase = session.modeLabel || transportModeLabel(session.transportMode);
   modeTag.textContent = `${protocolBadgeLabel(session.sessionProtocol)} · ${modeBase}`;
@@ -2804,13 +3284,22 @@ function renderActiveRemoteCard(session) {
   }
 
   const noticeEl = document.getElementById("activeRemoteNotice");
-  const noticeMsg = session.error || session.lastNotice || "";
+  const errMsg = session.error || "";
+  const showBannerNotice = Boolean(
+    errMsg ||
+    session.sessionEnded ||
+    session.hostUpdating ||
+    session.lastNotice === "网络波动，正在尝试恢复"
+  );
+  const noticeMsg = errMsg || (showBannerNotice ? (session.lastNotice || "") : "");
   if (noticeMsg) {
     noticeEl.textContent = noticeMsg;
-    noticeEl.className = `inline-banner ${session.error ? "error" : ""}`;
+    const toneClass = errMsg || session.sessionEnded ? "error" : (session.hostUpdating ? "warn" : "");
+    noticeEl.className = toneClass ? `inline-banner ${toneClass}` : "inline-banner";
     noticeEl.classList.remove("hidden");
   } else {
-    noticeEl.classList.add("hidden");
+    noticeEl.textContent = "";
+    noticeEl.className = "inline-banner hidden";
   }
 
   document.getElementById("activeRemoteRtt").textContent = isDirectTcp
@@ -2916,6 +3405,7 @@ function renderActiveRemoteCard(session) {
 function normalizeHostOSClient(raw) {
   const s = String(raw || "").trim().toLowerCase();
   if (s === "darwin" || s === "mac" || s === "macos" || s === "osx") return "darwin";
+  if (s === "android") return "android";
   if (s === "windows" || s === "win" || s === "win32") return "windows";
   if (s === "linux") return "linux";
   return "";
@@ -2926,7 +3416,10 @@ function resolveProfileHostOS(profile, liveStatus) {
 }
 
 function hostOsDisplayName(hostOs) {
-  return normalizeHostOSClient(hostOs) === "darwin" ? "Mac 主机" : "Windows 主机";
+  const norm = normalizeHostOSClient(hostOs);
+  if (norm === "darwin") return "Mac 主机";
+  if (norm === "android") return "Android 设备";
+  return "Windows 主机";
 }
 
 function windowsOsSvgIcon() {
@@ -2938,7 +3431,10 @@ function macosOsSvgIcon(size = 11) {
 }
 
 function hostOsSvgIcon(hostOs, size = 11) {
-  return normalizeHostOSClient(hostOs) === "darwin" ? macosOsSvgIcon(size) : windowsOsSvgIcon();
+  const norm = normalizeHostOSClient(hostOs);
+  if (norm === "darwin") return macosOsSvgIcon(size);
+  if (norm === "android") return androidOsSvgIcon(size);
+  return windowsOsSvgIcon();
 }
 
 function androidOsSvgIcon(size = 14) {
@@ -2950,12 +3446,15 @@ function controlledSvgIcon(size = 12) {
 }
 
 function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers = {}) {
+  const authClients = currentSnapshot?.authorizedClients || [];
+  const { matchedByProfileId } = computeUnifiedClientMatches(profiles || [], authClients);
   const renderKey = JSON.stringify({
     profiles: profiles || [],
     active: Boolean(session?.active),
     activeId: session?.profileId || "",
     hostStatuses: hostStatuses || {},
     wallpapers: wallpapers || {},
+    authPerms: Array.from(matchedByProfileId.entries()).map(([pid, a]) => `${pid}:${Boolean(a.controlDenied)}`),
   });
   if (renderKey === lastRemoteHostsRenderKey) {
     return;
@@ -2967,8 +3466,8 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
     const empty = document.createElement("div");
     empty.className = "empty-clients";
     empty.innerHTML = `
-      <div class="empty-clients-title">暂无远端电脑</div>
-      <div class="muted">点击右上角「配对新电脑」，输入对方「本机被控」页面的配对码即可自动绑定保存；也可点击「手动添加」。</div>
+      <div class="empty-clients-title">暂无设备</div>
+      <div class="muted">点击右上角「+ 添加设备」，扫码或输入配对码即可完成双向绑定。</div>
     `;
     listEl.appendChild(empty);
     return;
@@ -3010,11 +3509,16 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
 
     const thumbWrap = document.createElement("div");
     thumbWrap.className = "device-thumb-wrap";
+    const thumbBg = document.createElement("img");
+    thumbBg.className = "device-thumb-bg";
+    thumbBg.alt = "";
+    thumbBg.setAttribute("aria-hidden", "true");
+    thumbWrap.appendChild(thumbBg);
     const thumbImg = document.createElement("img");
     thumbImg.className = "device-thumb-img";
     thumbImg.alt = p.name || "桌面预览";
-    thumbImg.src = wallpapers[p.id] || DEFAULT_WIN_WALLPAPER_URL;
     thumbWrap.appendChild(thumbImg);
+    applyWallpaperThumbnailMedia(thumbWrap, thumbImg, thumbBg, wallpapers[p.id]);
 
     if (isOnline) {
       const pill = document.createElement("span");
@@ -3032,7 +3536,7 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
 
     const effHostOS = resolveProfileHostOS(p, st);
     const osBadge = document.createElement("span");
-    osBadge.className = `device-os-badge${effHostOS === "darwin" ? " is-mac" : ""}`;
+    osBadge.className = `device-os-badge${effHostOS === "darwin" ? " is-mac" : effHostOS === "android" ? " is-android" : ""}`;
     osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
     titleRow.appendChild(osBadge);
 
@@ -3042,12 +3546,19 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
     titleRow.appendChild(nameEl);
 
     const isStream = p.sessionProtocol === "DIRECT_STREAM";
+    const controlDenied = isProfileControlDenied(p, st, isActiveHost);
+    const matchedAuth = matchedByProfileId.get(p.id) || null;
 
     if (isActiveHost) {
       const liveTag = document.createElement("span");
       liveTag.className = "tag tag-success";
       liveTag.textContent = "连接中";
       titleRow.appendChild(liveTag);
+    } else if (controlDenied) {
+      const deniedTag = document.createElement("span");
+      deniedTag.className = "tag tag-denied";
+      deniedTag.textContent = "未允许控制";
+      titleRow.appendChild(deniedTag);
     } else if (isOnline) {
       const visibleCtrls = visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost);
       const badgeText = formatControlledBadge(visibleCtrls, currentClientSnap?.localFingerprint || "");
@@ -3064,6 +3575,12 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
         ctrlTag.appendChild(txtSpan);
         titleRow.appendChild(ctrlTag);
       }
+    }
+    if (matchedAuth) {
+      const permTag = document.createElement("span");
+      permTag.className = `tag ${matchedAuth.controlDenied ? "tag-perm-off" : "tag-perm-on"}`;
+      permTag.textContent = matchedAuth.controlDenied ? "禁止控制本机" : "可控制本机";
+      titleRow.appendChild(permTag);
     }
 
     const meta = document.createElement("div");
@@ -3104,6 +3621,28 @@ function renderRemoteHostList(profiles, session, hostStatuses = {}, wallpapers =
   }
 }
 
+function setAddDeviceTab(tab) {
+  addDeviceTab = tab === "my-code" ? "my-code" : "add-peer";
+  document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
+    c.classList.toggle("selected", c.dataset.addtab === addDeviceTab);
+  });
+  document.getElementById("pairAddPeerSection")?.classList.toggle("hidden", addDeviceTab !== "add-peer");
+  document.getElementById("pairAddPeerFooter")?.classList.toggle("hidden", addDeviceTab !== "add-peer");
+  document.getElementById("pairMyCodeSection")?.classList.toggle("hidden", addDeviceTab !== "my-code");
+  document.getElementById("pairMyCodeFooter")?.classList.toggle("hidden", addDeviceTab !== "my-code");
+  if (addDeviceTab === "my-code") {
+    const hostReady = Boolean(currentSnapshot?.pipeConnected && currentSnapshot?.hostRunning);
+    const tip = document.getElementById("pairingHostUnavailableTip");
+    if (tip) tip.classList.toggle("hidden", hostReady);
+    document.getElementById("pairingCard")?.classList.toggle("hidden", !hostReady);
+    if (hostReady && !pairingOpen) {
+      void triggerStartPairing();
+    }
+  } else {
+    stopPairingPolling();
+  }
+}
+
 function setPairRemoteMode(mode) {
   pairRemoteMode = mode === "qr" ? "qr" : "pin";
   document.querySelectorAll("#pairModeChips .chip").forEach((c) => {
@@ -3114,11 +3653,13 @@ function setPairRemoteMode(mode) {
   document.getElementById("pairRemoteErrorBanner").classList.add("hidden");
 }
 
-function openPairRemoteModal() {
+function openPairRemoteModal(initialTab = "add-peer") {
   setPairRemoteMode("pin");
   document.getElementById("pairDeviceNameInput").value = currentClientSnap?.localDeviceName || "";
   document.getElementById("pairPinInput").value = "";
   document.getElementById("pairQrInput").value = "";
+  const allowToggle = document.getElementById("pairAllowControlMeToggle");
+  if (allowToggle) allowToggle.checked = false;
 
   if (Array.isArray(currentClientSnap?.relayPool)) {
     currentRelayPool = currentClientSnap.relayPool;
@@ -3138,12 +3679,16 @@ function openPairRemoteModal() {
 
   document.getElementById("pairRemoteStatusBanner").classList.add("hidden");
   document.getElementById("pairRemoteErrorBanner").classList.add("hidden");
+  setAddDeviceTab(initialTab);
   document.getElementById("pairRemoteModal").classList.remove("hidden");
-  setTimeout(() => document.getElementById("pairPinInput").focus(), 40);
+  if (addDeviceTab === "add-peer") {
+    setTimeout(() => document.getElementById("pairPinInput").focus(), 40);
+  }
 }
 
 function closePairRemoteModal() {
   if (pairRemoteInFlight) return;
+  stopPairingPolling();
   document.getElementById("pairRemoteModal").classList.add("hidden");
 }
 
@@ -3194,6 +3739,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     autoUnlockWindows: true,
     lockOnDisconnect: false,
     blockHostInput: false,
+    androidKeepUnlocked: false,
+    androidDimScreen: false,
   };
 
   const liveSt = currentClientSnap?.hostStatuses?.[p.id];
@@ -3203,7 +3750,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   editingRemoteSection = isNew || !REMOTE_EDITOR_SECTION_TITLES[sectionKey] ? "ALL" : sectionKey;
   const edTitleEl = document.getElementById("remoteEditorTitle");
   if (isNew) {
-    edTitleEl.textContent = "手动添加远端电脑";
+    edTitleEl.textContent = "手动添加远端设备";
   } else if (editingRemoteSection !== "ALL") {
     edTitleEl.textContent = `${REMOTE_EDITOR_SECTION_TITLES[editingRemoteSection]} · ${p.name || p.tunnelRoom || fallbackHostName}`;
   } else {
@@ -3223,9 +3770,16 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reUnlockPasswordInput").type = "password";
   document.getElementById("reToggleUnlockPassBtn").textContent = "显示";
 
-  const initialIsStream = resolvedHostOS === "darwin" || p.sessionProtocol === "DIRECT_STREAM";
+  const initialIsStream = resolvedHostOS === "darwin" || resolvedHostOS === "android" || p.sessionProtocol === "DIRECT_STREAM";
+  const liveScreenW = Number(liveSt?.screenWidth || p.hostScreenWidth) || 0;
+  const liveScreenH = Number(liveSt?.screenHeight || p.hostScreenHeight) || 0;
   editorState = {
     hostOS: resolvedHostOS,
+    hostScreenWidth: liveScreenW,
+    hostScreenHeight: liveScreenH,
+    androidResolutionMode: normalizeAndroidResModeJS(p.androidResolutionMode),
+    androidKeepUnlocked: resolvedHostOS === "android" && Boolean(p.androidKeepUnlocked),
+    androidDimScreen: resolvedHostOS === "android" && Boolean(p.androidDimScreen),
     sessionProtocol: initialIsStream ? "DIRECT_STREAM" : "RDP",
     transportMode: (initialIsStream && p.transportMode === "DIRECT_TCP") ? "P2P_FIRST" : (p.transportMode || "P2P_FIRST"),
     fullscreen: p.fullscreen !== false,
@@ -3376,7 +3930,9 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
 
 function syncRemoteEditorUI() {
   const isMacTarget = editorState.hostOS === "darwin";
-  if (isMacTarget) {
+  const isAndroidTarget = editorState.hostOS === "android";
+  const isStreamOnlyTarget = isMacTarget || isAndroidTarget;
+  if (isStreamOnlyTarget) {
     editorState.sessionProtocol = "DIRECT_STREAM";
   }
   const isStream = editorState.sessionProtocol === "DIRECT_STREAM";
@@ -3389,11 +3945,15 @@ function syncRemoteEditorUI() {
   const autoUnlock = document.getElementById("reAutoUnlockCheck").checked;
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
-  document.getElementById("reVirtualDisplayRow")?.classList.remove("hidden");
-  document.getElementById("rePrivacyScreenRow")?.classList.remove("hidden");
-  document.getElementById("reAutoUnlockRow")?.classList.remove("hidden");
-  document.getElementById("reUnlockPassField").classList.toggle("hidden", !autoUnlock);
-  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", !isStream || !(autoUnlock && unlockPassBlank));
+  document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("rePrivacyScreenRow")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reLockOnDisconnectCheck")?.closest(".switch-row")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reDynResRow")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reResolutionChips")?.closest(".field")?.classList.toggle("hidden", false);
+  document.getElementById("reScaleChips")?.closest(".field")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reUnlockPassField").classList.toggle("hidden", isAndroidTarget || !autoUnlock);
+  document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isAndroidTarget || !isStream || !(autoUnlock && unlockPassBlank));
   const auTitle = document.getElementById("reAutoUnlockTitle");
   const auSub = document.getElementById("reAutoUnlockSub");
   const auLbl = document.getElementById("reUnlockPassLabel");
@@ -3427,25 +3987,31 @@ function syncRemoteEditorUI() {
 
   const edSub = document.getElementById("remoteEditorSubtitle");
   if (edSub) {
-    edSub.textContent = isMacTarget
-      ? "隧道凭据、显示参数与串流配置"
-      : "隧道凭据、RDP 登录信息与显示配置";
+    edSub.textContent = isAndroidTarget
+      ? "隧道凭据与 Android 屏幕共享串流配置"
+      : isMacTarget
+        ? "隧道凭据、显示参数与串流配置"
+        : "隧道凭据、RDP 登录信息与显示配置";
   }
   const intSub = document.getElementById("reInterceptKeysSub");
   if (intSub) {
     intSub.textContent = isMacTarget
       ? "远控窗口位于前台并获得焦点时接管 Cmd / Option+Tab 等组合键，切出焦点或按 Ctrl+Alt 临时关闭"
-      : "远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭";
+      : isAndroidTarget
+        ? "远控窗口获得焦点时将按键与导航键发送给 Android 被控端"
+        : "远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭";
   }
   const clipSub = document.getElementById("reClipSub");
   if (clipSub) {
-    clipSub.textContent = isMacTarget
-      ? "允许本机与被控端 Mac 双向同步剪贴板"
-      : "允许本机与被控端 Windows 双向同步剪贴板";
+    clipSub.textContent = isAndroidTarget
+      ? "允许本机与被控端 Android 双向同步剪贴板"
+      : isMacTarget
+        ? "允许本机与被控端 Mac 双向同步剪贴板"
+        : "允许本机与被控端 Windows 双向同步剪贴板";
   }
 
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
-    const hidden = isMacTarget && c.dataset.val === "RDP";
+    const hidden = isStreamOnlyTarget && c.dataset.val === "RDP";
     c.classList.toggle("hidden", hidden);
     c.disabled = hidden;
     c.classList.toggle("is-disabled", false);
@@ -3493,11 +4059,52 @@ function syncRemoteEditorUI() {
   document.querySelectorAll("#reDisplayModeChips .chip").forEach((c) => {
     c.classList.toggle("selected", (c.dataset.val === "true") === editorState.fullscreen);
   });
-  document.querySelectorAll("#reResolutionChips .chip").forEach((c) => {
-    const cw = Number(c.dataset.w) || 0;
-    const ch = Number(c.dataset.h) || 0;
-    c.classList.toggle("selected", cw === editorState.width && ch === editorState.height);
-  });
+  const resChipsEl = document.getElementById("reResolutionChips");
+  if (resChipsEl) {
+    if (!desktopResolutionChipsTemplateHtml) {
+      desktopResolutionChipsTemplateHtml = resChipsEl.innerHTML;
+    }
+    if (isAndroidTarget) {
+      const opts = buildAndroidResolutionOptionsJS(editorState.hostScreenWidth, editorState.hostScreenHeight);
+      const effMode = resolveEffectiveAndroidOptionModeJS(
+        editorState.androidResolutionMode,
+        editorState.hostScreenWidth,
+        editorState.hostScreenHeight
+      );
+      resChipsEl.innerHTML = "";
+      for (const opt of opts) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `chip${effMode === opt.mode ? " selected" : ""}`;
+        btn.dataset.androidMode = opt.mode;
+        btn.dataset.w = String(opt.w);
+        btn.dataset.h = String(opt.h);
+        btn.textContent = opt.label;
+        btn.onclick = () => {
+          editorState.androidResolutionMode = opt.mode;
+          editorState.width = opt.w;
+          editorState.height = opt.h;
+          syncRemoteEditorUI();
+        };
+        resChipsEl.appendChild(btn);
+      }
+    } else {
+      if (resChipsEl.dataset.renderedFor !== "desktop") {
+        resChipsEl.innerHTML = desktopResolutionChipsTemplateHtml;
+      }
+      document.querySelectorAll("#reResolutionChips .chip").forEach((c) => {
+        const cw = Number(c.dataset.w) || 0;
+        const ch = Number(c.dataset.h) || 0;
+        c.classList.toggle("selected", cw === editorState.width && ch === editorState.height);
+        c.onclick = () => {
+          editorState.width = Number(c.dataset.w) || 0;
+          editorState.height = Number(c.dataset.h) || 0;
+          syncRemoteEditorUI();
+        };
+      });
+    }
+    resChipsEl.dataset.renderedFor = isAndroidTarget ? "android" : "desktop";
+  }
   document.querySelectorAll("#reScaleChips .chip").forEach((c) => {
     const val = Number(c.dataset.val) || 0;
     c.classList.toggle("selected", val === editorState.scalePercent);
@@ -3525,10 +4132,11 @@ function wireRemoteClientEvents() {
   }
 
   document.getElementById("refreshRemoteStatusBtn")?.addEventListener("click", () => {
+    void refreshSnapshot(true);
     void probeRemoteHosts(true);
   });
 
-  document.getElementById("openPairRemoteBtn").onclick = openPairRemoteModal;
+  document.getElementById("openPairRemoteBtn").onclick = () => openPairRemoteModal("add-peer");
 
   document.getElementById("reopenRdpBtn").onclick = async (e) => {
     const btn = e.currentTarget;
@@ -3558,8 +4166,20 @@ function wireRemoteClientEvents() {
       btn.disabled = false;
     }
   };
+  document.getElementById("legacyClientsHead")?.addEventListener("click", () => {
+    legacyClientsExpanded = !legacyClientsExpanded;
+    const profiles = currentClientSnap?.profiles || [];
+    const clients = currentSnapshot?.authorizedClients || [];
+    const { legacyClients } = computeUnifiedClientMatches(profiles, clients);
+    applyLegacyClientsCollapseUI(legacyClients.length > 0);
+  });
 
   // Pairing modal handlers
+  document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
+    c.onclick = () => {
+      if (!pairRemoteInFlight) setAddDeviceTab(c.dataset.addtab);
+    };
+  });
   document.querySelectorAll("#pairModeChips .chip").forEach((c) => {
     c.onclick = () => {
       if (!pairRemoteInFlight) setPairRemoteMode(c.dataset.mode);
@@ -3613,12 +4233,13 @@ function wireRemoteClientEvents() {
       serverAddr: "",
       serverPort: Number(document.getElementById("pairPortInput").value) || 34880,
       relayPoolIds: [],
+      allowPeerControlMe: Boolean(document.getElementById("pairAllowControlMeToggle")?.checked),
       timeoutMs: 20000,
     };
     if (pairRemoteMode === "qr") {
       req.qrUri = document.getElementById("pairQrInput").value.trim();
       if (!req.qrUri) {
-        errBanner.textContent = "请先粘贴被控电脑的 ldq://pair?... 二维码内容";
+        errBanner.textContent = "请先粘贴被控设备的 ldq://pair?... 二维码内容";
         errBanner.classList.remove("hidden");
         return;
       }
@@ -3643,6 +4264,7 @@ function wireRemoteClientEvents() {
       renderRemoteClientUI(res.snapshot);
       pairRemoteInFlight = false;
       closePairRemoteModal();
+      void refreshSnapshot(false);
       void probeRemoteHosts(true);
       showToast(`✅ 已配对「${res.profile.name}」并完成证书锁定`);
       if (!res.profile.username) {
@@ -3677,8 +4299,8 @@ function wireRemoteClientEvents() {
   };
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
     c.onclick = () => {
-      if (editorState.hostOS === "darwin" && c.dataset.val === "RDP") {
-        showToast("macOS 被控端仅支持串流模式 (DirectStream)");
+      if ((editorState.hostOS === "darwin" || editorState.hostOS === "android") && c.dataset.val === "RDP") {
+        showToast("当前被控端仅支持串流模式 (DirectStream)");
         return;
       }
       const prevIsStream = editorState.sessionProtocol === "DIRECT_STREAM";
@@ -3786,6 +4408,10 @@ function wireRemoteClientEvents() {
     const sess = currentClientSnap?.session || {};
     const isActiveHost = Boolean(sess.active && sess.profileId === p.id);
     const st = currentClientSnap?.hostStatuses?.[p.id];
+    if (isProfileControlDenied(p, st, isActiveHost)) {
+      showToast("对方未允许你控制此设备", true);
+      return;
+    }
     const isOnline = isActiveHost || Boolean(st?.online);
     if (!isActiveHost && !isOnline) return;
     void launchOrFocusRemoteProfile(p, {
@@ -3907,7 +4533,7 @@ function wireRemoteClientEvents() {
     let hostVal = document.getElementById("reHostInput").value.trim();
     if (effectiveTransport === "DIRECT_TCP") {
       if (!hostVal) {
-        showToast("RDP 直连模式请填写被控电脑的 IP 或域名", true);
+        showToast("RDP 直连模式请填写被控设备的 IP 或域名", true);
         document.getElementById("reHostInput").focus();
         return;
       }
@@ -3943,6 +4569,9 @@ function wireRemoteClientEvents() {
       tunnelToken: document.getElementById("reTunnelTokenInput").value,
       tunnelServerToken: uniformRelayTok,
       peerCertFingerprint: document.getElementById("rePeerFpInput").value.trim(),
+      hostScreenWidth: editorState.hostScreenWidth || 0,
+      hostScreenHeight: editorState.hostScreenHeight || 0,
+      androidResolutionMode: editorState.hostOS === "android" ? editorState.androidResolutionMode : "",
       fullscreen: editorState.fullscreen,
       width: editorState.width,
       height: editorState.height,
@@ -3959,6 +4588,8 @@ function wireRemoteClientEvents() {
       autoUnlockWindows: document.getElementById("reAutoUnlockCheck").checked,
       lockOnDisconnect: document.getElementById("reLockOnDisconnectCheck").checked,
       blockHostInput: document.getElementById("reBlockHostInputCheck").checked,
+      androidKeepUnlocked: editorState.hostOS === "android" && Boolean(editorState.androidKeepUnlocked),
+      androidDimScreen: editorState.hostOS === "android" && Boolean(editorState.androidDimScreen),
     };
     try {
       const next = await appApi().SaveRemoteProfile(payload);
@@ -3966,7 +4597,7 @@ function wireRemoteClientEvents() {
       renderRemoteClientUI(next);
       closeRemoteEditorModal();
       void probeRemoteHosts(true);
-      showToast("已保存远端电脑配置");
+      showToast("已保存远端设备配置");
     } catch (err) {
       showToast(`保存失败：${err?.message || err}`, true);
     } finally {
@@ -5135,7 +5766,7 @@ function computeAvailableFilePeers() {
     peers.push({
       peerId: `client:${sess.profileId}`,
       mode: "controlling",
-      name: sess.profileName || "被控电脑",
+      name: sess.profileName || "被控设备",
       shortFingerprint: sess.peerFingerprintShort || "",
       deviceType: "pc",
     });
@@ -5197,7 +5828,7 @@ function syncFileTransferAvailability() {
     filePaneState.remote.peerId = "";
     filePaneState.remote.entries = [];
     if (isFilesTabActive()) {
-      switchTab(currentClientSnap?.profiles?.length ? "remote" : "devices");
+      switchTab("remote");
     }
   }
 }

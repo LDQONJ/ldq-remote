@@ -590,6 +590,8 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		if !ServiceRuntimeConfigEqual(norm, curCfg) {
 			h.triggerReload()
+		} else if host := h.getActiveHost(); host != nil && norm.LocalClientFingerprint != "" {
+			host.SetHostClientFingerprint(norm.LocalClientFingerprint)
 		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
@@ -654,8 +656,45 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionSetClientControl:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetClientControl(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionSyncLocalClientFP:
+		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionPairOutbound:
+		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
+		resp := executeServicePairOutbound(curCfg, h.getActiveHost(), req)
+		if resp.OK {
+			reply := h.buildStatusReply(req.LogLines)
+			resp.Status = &reply
+		}
+		return resp
+
 	case PipeActionStartPairing:
 		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
 		if strings.TrimSpace(curCfg.Token) == "" {
 			if genTok, tokErr := LoadOrCreateHostToken(HostTokenFilePath(curCfg.StateDir)); tokErr == nil {
 				curCfg.Token = genTok
@@ -670,7 +709,14 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 				time.Sleep(350 * time.Millisecond)
 			}
 		}
-		pairResp, pErr := h.callActiveHostWithRetry(PipeRequest{Action: PipeActionStartPairing}, 2500*time.Millisecond)
+		pairReq := PipeRequest{
+			Action:            PipeActionStartPairing,
+			ClientFingerprint: curCfg.LocalClientFingerprint,
+		}
+		if strings.TrimSpace(req.ClientFingerprint) != "" {
+			pairReq.ClientFingerprint = req.ClientFingerprint
+		}
+		pairResp, pErr := h.callActiveHostWithRetry(pairReq, 2500*time.Millisecond)
 		if pErr != nil {
 			return PipeResponse{OK: false, Error: fmt.Sprintf("开启配对失败，请确认后台服务已运行：%v", pErr)}
 		}
@@ -699,6 +745,16 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 
 	case PipeActionSyncClients:
 		h.syncRunningHostClients()
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionKickController:
+		if host := h.getActiveHost(); host != nil {
+			resp := host.HandleControlPipeRequest(req)
+			if !resp.OK {
+				return resp
+			}
+		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
@@ -785,6 +841,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 	var pairing *PairingStatusReply
 	var extendStatus *ExtendDisplayStatusReply
 	var activeFilePeers []FilePeerSummary
+	var activeControllers []RemoteControllerInfo
 	remoteControlled := false
 	if hostRunning {
 		if host := h.getActiveHost(); host != nil {
@@ -793,6 +850,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 			ext := host.ExtendDisplayStatus()
 			extendStatus = &ext
 			remoteControlled = host.IsRemoteControlled()
+			activeControllers = host.SnapshotControlStatus()
 			activeFilePeers = host.ActiveFilePeers()
 		}
 	}
@@ -802,6 +860,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ServiceRunning:        true,
 		HostRunning:           hostRunning,
 		RemoteControlled:      remoteControlled,
+		ActiveControllers:     activeControllers,
 		ActiveSessionID:       sessID,
 		HostName:              DefaultHostDisplayName(),
 		StateDir:              cfg.StateDir,
@@ -842,11 +901,12 @@ func (h *ldqSvcHandler) buildInProcessHostConfig() HostConfig {
 		DisableAutoStreamer: cfg.DisableAutoStreamer,
 		BindIP:              cfg.BindIP,
 		UseUPnP:             cfg.UseUPnP,
-		StateDir:            cfg.StateDir,
-		AllowClients:        append([]string(nil), cfg.AllowClients...),
-		StrictMTLS:          cfg.StrictMTLS,
-		AutoPinClients:      cfg.AutoPinClients,
-		InServiceMode:       true,
+		StateDir:              cfg.StateDir,
+		AllowClients:          append([]string(nil), cfg.AllowClients...),
+		StrictMTLS:            cfg.StrictMTLS,
+		AutoPinClients:        cfg.AutoPinClients,
+		HostClientFingerprint: cfg.LocalClientFingerprint,
+		InServiceMode:         true,
 		OnSendSAS: func() error {
 			err := CallSendSAS(false)
 			if err == nil {

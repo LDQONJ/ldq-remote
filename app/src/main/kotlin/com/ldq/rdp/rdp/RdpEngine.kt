@@ -29,6 +29,8 @@ sealed interface RdpSessionState {
     val width: Int,
     val height: Int,
     val label: String,
+    val captureWidth: Int = 0,
+    val captureHeight: Int = 0,
   ) : RdpSessionState
   data class Disconnected(
     val reason: String? = null,
@@ -121,6 +123,8 @@ interface RdpEngine {
   fun sendCtrlAltDel()
 
   fun sendWinKeyTap()
+
+  fun sendSpecialAction(action: Int) = Unit
 
   fun setClientAudioMuted(muted: Boolean) = Unit
 

@@ -786,7 +786,7 @@ class FreeRdpEngine(
   }
 
   private fun enterSessionEnded(reason: String, by: String) {
-    val kind = if (reason.trim() == "taken_over") "taken_over" else "kicked"
+    val kind = DirectStreamProtocol.normalizeSessionEndedReason(reason)
     val cleanBy = by.trim()
     var oldInst = 0L
     var oldHandle = 0L

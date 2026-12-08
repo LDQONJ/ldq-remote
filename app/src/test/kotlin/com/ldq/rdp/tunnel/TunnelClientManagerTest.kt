@@ -1171,7 +1171,7 @@ class TunnelClientManagerTest {
       override fun startJson(configJson: String): String = "{}"
       override fun pairHostJson(requestJson: String): String {
         capturedPairJson = requestJson
-        return """{"ok":false,"error":"已连接信令服务器，但未找到匹配该配对码的电脑"}"""
+        return """{"ok":false,"error":"已连接信令服务器，但未找到匹配该配对码的设备"}"""
       }
       override fun getStatusJson(handle: Long): String = "{}"
       override fun stop(handle: Long) = Unit
@@ -1187,6 +1187,6 @@ class TunnelClientManagerTest {
     assertTrue(res.isFailure)
     assertTrue(capturedPairJson.contains("\"token\":\"p2p-tok-1\""))
     assertTrue(capturedPairJson.contains("\"serverToken\":\"fallback-tok\""))
-    assertEquals("已连接信令服务器，但未找到匹配该配对码的电脑", res.exceptionOrNull()?.message)
+    assertEquals("已连接信令服务器，但未找到匹配该配对码的设备", res.exceptionOrNull()?.message)
   }
 }

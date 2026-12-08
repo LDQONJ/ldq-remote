@@ -70,11 +70,11 @@ class DeviceControlStatusHelperTest {
     assertEquals("03:15:36", formatControllerElapsed(1_000L, 1_000L + (3 * 3600 + 15 * 60 + 36) * 1000L))
 
     assertEquals(
-      "当前正由 Galaxy Tab S8+ 远控（RDP），继续进入将接管该电脑并断开对方连接。",
+      "当前正由 Galaxy Tab S8+ 远控（RDP），继续进入将接管该设备并断开对方连接。",
       formatTakeoverConfirmMessage(mixed.drop(1)),
     )
     assertEquals(
-      "当前有 2 台设备（Phone、Galaxy Tab S8+）正在远控此电脑，继续进入将接管并断开对方连接。",
+      "当前有 2 台设备（Phone、Galaxy Tab S8+）正在远控此设备，继续进入将接管并断开对方连接。",
       formatTakeoverConfirmMessage(mixed),
     )
 

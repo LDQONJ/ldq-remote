@@ -2,30 +2,51 @@ package com.ldq.rdp.ui
 
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 
 class MainActivityManifestConfigTest {
-  @Test
-  fun mainActivityDeclaresOrientationAndLayoutConfigChanges() {
+  private fun parseManifest(): Document {
     val manifestFile = listOf(
       File("src/main/AndroidManifest.xml"),
       File("app/src/main/AndroidManifest.xml"),
     ).firstOrNull { it.isFile }
       ?: error("Unable to locate AndroidManifest.xml from ${File("").absolutePath}")
+    return DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(manifestFile)
+  }
 
-    val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(manifestFile)
+  private fun findActivity(doc: Document, simpleOrFullName: String, fullName: String): Element? {
     val activities = doc.getElementsByTagName("activity")
-    var mainConfigChanges: String? = null
     for (i in 0 until activities.length) {
       val el = activities.item(i) as? Element ?: continue
       val name = el.getAttribute("android:name")
-      if (name == ".ui.MainActivity" || name == "com.ldq.rdp.ui.MainActivity") {
-        mainConfigChanges = el.getAttribute("android:configChanges")
-        break
+      if (name == simpleOrFullName || name == fullName) {
+        return el
       }
     }
+    return null
+  }
+
+  private fun directChildPropertyValue(parent: Element, propertyName: String): String? {
+    val children = parent.childNodes
+    for (i in 0 until children.length) {
+      val el = children.item(i) as? Element ?: continue
+      if (el.tagName == "property" && el.getAttribute("android:name") == propertyName) {
+        return el.getAttribute("android:value")
+      }
+    }
+    return null
+  }
+
+  @Test
+  fun mainActivityDeclaresOrientationAndLayoutConfigChanges() {
+    val doc = parseManifest()
+    val mainActivity = findActivity(doc, ".ui.MainActivity", "com.ldq.rdp.ui.MainActivity")
+    val mainConfigChanges = mainActivity?.getAttribute("android:configChanges")
 
     val flags = (mainConfigChanges ?: "")
       .split('|')
@@ -49,5 +70,32 @@ class MainActivityManifestConfigTest {
         flag in flags,
       )
     }
+  }
+
+  @Test
+  fun remoteSessionActivityPreservesAndroid16OrientationCompatProperties() {
+    val doc = parseManifest()
+    val application = doc.getElementsByTagName("application").item(0) as? Element
+    assertNotNull("Manifest must define <application>", application)
+    assertEquals(
+      "false",
+      directChildPropertyValue(application!!, "android.window.PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE"),
+    )
+    assertEquals(
+      "false",
+      directChildPropertyValue(application, "android.window.PROPERTY_COMPAT_ALLOW_DISPLAY_ORIENTATION_OVERRIDE"),
+    )
+
+    val sessionActivity = findActivity(
+      doc,
+      ".ui.session.RemoteSessionActivity",
+      "com.ldq.rdp.ui.session.RemoteSessionActivity",
+    )
+    assertNotNull("Manifest must define RemoteSessionActivity", sessionActivity)
+    assertEquals("false", sessionActivity!!.getAttribute("android:resizeableActivity"))
+    assertEquals(
+      "true",
+      directChildPropertyValue(sessionActivity, "android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"),
+    )
   }
 }

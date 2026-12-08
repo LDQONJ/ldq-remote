@@ -53,14 +53,15 @@ func TestBuildServiceInstallCLIArgs(t *testing.T) {
 }
 
 type mockPipeHandler struct {
-	mu               sync.Mutex
-	cfg              tunnel.ServiceConfig
-	clients          []tunnel.AuthorizedClientRecord
-	pairing          *tunnel.PairingManager
-	reloads          int
-	extendPlacement  string
-	extendActive     *tunnel.ExtendActiveSessionInfo
-	remoteControlled bool
+	mu                sync.Mutex
+	cfg               tunnel.ServiceConfig
+	clients           []tunnel.AuthorizedClientRecord
+	pairing           *tunnel.PairingManager
+	reloads           int
+	extendPlacement   string
+	extendActive      *tunnel.ExtendActiveSessionInfo
+	remoteControlled  bool
+	activeControllers []tunnel.RemoteControllerInfo
 }
 
 func (m *mockPipeHandler) ensurePairing() {
@@ -196,6 +197,22 @@ func (m *mockPipeHandler) HandleControlPipeRequest(req tunnel.PipeRequest) tunne
 		m.extendActive = nil
 		ext := m.extendStatusLocked()
 		return tunnel.PipeResponse{OK: true, Extend: ext}
+	case tunnel.PipeActionKickController:
+		targetSID := strings.TrimSpace(req.SessionID)
+		if targetSID == "" || targetSID == "*" {
+			m.activeControllers = nil
+			m.remoteControlled = false
+		} else {
+			kept := make([]tunnel.RemoteControllerInfo, 0, len(m.activeControllers))
+			for _, ctrl := range m.activeControllers {
+				if ctrl.SessionID != targetSID {
+					kept = append(kept, ctrl)
+				}
+			}
+			m.activeControllers = kept
+			m.remoteControlled = len(kept) > 0
+		}
+		return tunnel.PipeResponse{OK: true, Status: m.statusLocked()}
 	default:
 		return tunnel.PipeResponse{OK: false, Error: "unsupported"}
 	}
@@ -247,6 +264,7 @@ func (m *mockPipeHandler) statusLocked() *tunnel.PipeStatusReply {
 		ServiceRunning:    true,
 		HostRunning:       true,
 		RemoteControlled:  m.remoteControlled,
+		ActiveControllers: append([]tunnel.RemoteControllerInfo(nil), m.activeControllers...),
 		ActiveSessionID:   1,
 		HostName:          "Test-PC",
 		StateDir:          m.cfg.StateDir,
@@ -858,5 +876,76 @@ func TestAppGetClipboardText(t *testing.T) {
 	got, err = app.GetClipboardText()
 	if err != nil || got != "" {
 		t.Fatalf("expected benign clipboard read error to return empty text, got %q err=%v", got, err)
+	}
+}
+
+func TestKickLocalControllerAndActiveControllersSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	handler := &mockPipeHandler{
+		cfg: tunnel.ServiceConfig{
+			ServerAddr: "127.0.0.1:34880",
+			Room:       "win-local-ctrl",
+			Token:      "tok-local",
+			StateDir:   dir,
+		},
+		remoteControlled: true,
+		activeControllers: []tunnel.RemoteControllerInfo{
+			{
+				SessionID:   "s1-aaaa",
+				ClientFP:    "1111222233334444",
+				DeviceName:  "HUAWEI S25 Ultra",
+				DeviceType:  "mobile",
+				HostOS:      "android",
+				Protocol:    "stream",
+				StartedAtMs: time.Now().UnixMilli() - 12000,
+			},
+			{
+				SessionID:   "s2-bbbb",
+				ClientFP:    "5555666677778888",
+				DeviceName:  "Mac Mini M4",
+				DeviceType:  "pc",
+				HostOS:      "darwin",
+				Protocol:    "stream",
+				StartedAtMs: time.Now().UnixMilli() - 5000,
+			},
+		},
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ldq-kick-local-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := tunnel.StartControlPipeServer(ctx, pipeName, tunnel.NewRedactedStatusPipeHandler(handler))
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stop()
+
+	app := &App{pipeName: pipeName}
+	snap, err := app.collectSnapshot(false)
+	if err != nil {
+		t.Fatalf("collectSnapshot: %v", err)
+	}
+	if !snap.RemoteControlled || len(snap.ActiveControllers) != 2 {
+		t.Fatalf("expected RemoteControlled=true with 2 controllers, got rc=%v ctrls=%+v",
+			snap.RemoteControlled, snap.ActiveControllers)
+	}
+
+	snapOneLeft, err := app.KickLocalController("s1-aaaa")
+	if err != nil {
+		t.Fatalf("KickLocalController(s1): %v", err)
+	}
+	if !snapOneLeft.RemoteControlled || len(snapOneLeft.ActiveControllers) != 1 ||
+		snapOneLeft.ActiveControllers[0].SessionID != "s2-bbbb" {
+		t.Fatalf("expected only s2-bbbb remaining, got rc=%v ctrls=%+v",
+			snapOneLeft.RemoteControlled, snapOneLeft.ActiveControllers)
+	}
+
+	snapNone, err := app.KickLocalController("")
+	if err != nil {
+		t.Fatalf("KickLocalController(all): %v", err)
+	}
+	if snapNone.RemoteControlled || len(snapNone.ActiveControllers) != 0 {
+		t.Fatalf("expected all local controllers kicked, got rc=%v ctrls=%+v",
+			snapNone.RemoteControlled, snapNone.ActiveControllers)
 	}
 }

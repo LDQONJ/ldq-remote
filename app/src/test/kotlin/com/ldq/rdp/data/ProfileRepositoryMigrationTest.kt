@@ -218,4 +218,176 @@ class ProfileRepositoryMigrationTest {
     assertEquals("darwin", restored["mac-1"]?.hostOs)
     assertEquals("darwin", restored["mac-1"]?.activeControllers?.firstOrNull()?.hostOs)
   }
+
+  @Test
+  fun mergePairedProfileHandlesAndroidScreenMetadataAndAutoTierDefaults() {
+    val fp = "1122334455667788990011223344556677889900112233445566778899001122"
+    val pairedAndroid = com.ldq.rdp.tunnel.PairHostResult(
+      hostName = "Galaxy S23 Ultra",
+      hostFingerprint = fp,
+      localFingerprint = fp,
+      serverHost = "203.0.113.30",
+      serverPort = 34880,
+      room = "s23-ultra",
+      token = "tok-s23",
+      streamPort = 34890,
+      hostOs = "android",
+      screenWidth = 1440,
+      screenHeight = 3088,
+    )
+    val createdList = ProfileRepository.mergePairedProfile(emptyList(), pairedAndroid)
+    assertEquals(1, createdList.size)
+    val created = createdList.first()
+    assertEquals("android", created.hostOs)
+    assertEquals(1440, created.hostScreenWidth)
+    assertEquals(3088, created.hostScreenHeight)
+    assertEquals("auto", created.androidResolutionMode)
+    assertEquals(0, created.width)
+    assertEquals(0, created.height)
+    assertFalse(created.useVirtualDisplay)
+    assertFalse(created.privacyScreen)
+
+    // Re-pairing with fixed tier preserves user's chosen tier and recalculates dimensions.
+    val withTier = created.copy(
+      androidResolutionMode = "1920",
+      hostScreenWidth = 1080,
+      hostScreenHeight = 2400,
+      androidKeepUnlocked = true,
+      androidDimScreen = true,
+    )
+    val updatedList = ProfileRepository.mergePairedProfile(listOf(withTier), pairedAndroid)
+    assertEquals(1, updatedList.size)
+    assertEquals("1920", updatedList.first().androidResolutionMode)
+    assertEquals(1440, updatedList.first().hostScreenWidth)
+    assertEquals(3088, updatedList.first().hostScreenHeight)
+    assertEquals(896, updatedList.first().width)
+    assertEquals(1920, updatedList.first().height)
+    assertTrue(updatedList.first().androidKeepUnlocked)
+    assertTrue(updatedList.first().androidDimScreen)
+  }
+
+  @Test
+  fun applyAndroidHostTogglesUpdatesOnlyAndroidProfile() {
+    val androidProf = com.ldq.rdp.model.ConnectionProfile(
+      id = "and-1",
+      name = "Galaxy S22 Ultra",
+      host = "",
+      hostOs = "android",
+    )
+    val winProf = com.ldq.rdp.model.ConnectionProfile(
+      id = "win-1",
+      name = "Workstation",
+      host = "",
+      hostOs = "windows",
+    )
+    val afterOn = ProfileRepository.applyAndroidHostToggles(
+      profiles = listOf(androidProf, winProf),
+      profileId = "and-1",
+      keepUnlocked = true,
+      dimScreen = true,
+    )
+    assertTrue(afterOn[0].androidKeepUnlocked)
+    assertTrue(afterOn[0].androidDimScreen)
+    assertFalse(afterOn[1].androidKeepUnlocked)
+    assertFalse(afterOn[1].androidDimScreen)
+
+    // Ignored for non-Android hosts even if invoked with their ID.
+    val winAttempt = ProfileRepository.applyAndroidHostToggles(
+      profiles = afterOn,
+      profileId = "win-1",
+      keepUnlocked = true,
+      dimScreen = true,
+    )
+    assertFalse(winAttempt[1].androidKeepUnlocked)
+    assertFalse(winAttempt[1].androidDimScreen)
+
+    // Partial update off leaves the other flag intact cleanly.
+    val afterDimOff = ProfileRepository.applyAndroidHostToggles(
+      profiles = afterOn,
+      profileId = "and-1",
+      keepUnlocked = true,
+      dimScreen = false,
+    )
+    assertTrue(afterDimOff[0].androidKeepUnlocked)
+    assertFalse(afterDimOff[0].androidDimScreen)
+  }
+
+  @Test
+  fun mergePairedProfileUpgradesPeerClientFingerprintPreservingRdpCredentials() {
+    val hostFp = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    val newCliFp = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    val legacyProfile = com.ldq.rdp.model.ConnectionProfile(
+      id = "win-legacy-1",
+      name = "Work-PC",
+      host = "10.0.0.5",
+      port = 3389,
+      username = "Administrator",
+      password = "MyRdpPassword!1",
+      unlockPassword = "MyUnlockPin!2",
+      sessionProtocol = SessionProtocol.RDP,
+      width = 2560,
+      height = 1440,
+      peerCertFingerprint = hostFp,
+      peerClientFingerprint = "",
+      tunnelRoom = "work-pc",
+      tunnelToken = "old-tok",
+    )
+    val paired = com.ldq.rdp.tunnel.PairHostResult(
+      hostName = "Work-PC",
+      hostFingerprint = hostFp,
+      hostClientFingerprint = newCliFp.lowercase(),
+      allowPeerControlMe = false,
+      localFingerprint = newCliFp,
+      serverHost = "203.0.113.50",
+      serverPort = 34880,
+      room = "work-pc",
+      token = "rotated-tok",
+      hostOs = "windows",
+    )
+    val merged = ProfileRepository.mergePairedProfile(listOf(legacyProfile), paired)
+    assertEquals(1, merged.size)
+    val upgraded = merged[0]
+    assertEquals("win-legacy-1", upgraded.id)
+    assertEquals(newCliFp, upgraded.peerClientFingerprint)
+    assertEquals("rotated-tok", upgraded.tunnelToken)
+    assertEquals(SessionProtocol.RDP, upgraded.sessionProtocol)
+    assertEquals("Administrator", upgraded.username)
+    assertEquals("MyRdpPassword!1", upgraded.password)
+    assertEquals("MyUnlockPin!2", upgraded.unlockPassword)
+    assertEquals(2560, upgraded.width)
+    assertEquals(1440, upgraded.height)
+  }
+
+  @Test
+  fun parseProbeResponsePreservesOnlineAndControlDeniedFlag() {
+    val raw = """
+      {
+        "ok": true,
+        "results": [
+          {
+            "profileId": "p1",
+            "online": true,
+            "latencyMs": 19,
+            "probeRoute": "p2p",
+            "hostOs": "windows",
+            "controlDenied": true
+          },
+          {
+            "profileId": "p2",
+            "online": true,
+            "latencyMs": 28,
+            "probeRoute": "relay",
+            "hostOs": "android",
+            "controlDenied": false
+          }
+        ]
+      }
+    """.trimIndent()
+    val parsed = com.ldq.rdp.tunnel.TunnelClientManager.parseProbeResponse(raw).getOrThrow()
+    assertTrue(parsed["p1"]!!.online)
+    assertTrue(parsed["p1"]!!.controlDenied)
+    assertEquals(19L, parsed["p1"]!!.latencyMs)
+    assertTrue(parsed["p2"]!!.online)
+    assertFalse(parsed["p2"]!!.controlDenied)
+  }
 }

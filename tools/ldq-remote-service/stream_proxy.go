@@ -21,9 +21,14 @@ const (
 	QuicAppErrHostUpdating     quic.ApplicationErrorCode = 0x4C51
 	QuicAppErrSessionTakenOver quic.ApplicationErrorCode = 0x4C52
 	QuicAppErrSessionKicked    quic.ApplicationErrorCode = 0x4C53
+	QuicAppErrControlDenied    quic.ApplicationErrorCode = 0x4C54
 	HostUpdatingReason                                   = "host_updating"
-	SessionEndedReasonTakenOver                          = "taken_over"
-	SessionEndedReasonKicked                             = "kicked"
+	SessionEndedReasonTakenOver       = "taken_over"
+	SessionEndedReasonKicked          = "kicked"
+	SessionEndedReasonConsentRejected = "consent_rejected"
+	SessionEndedReasonConsentTimeout  = "consent_timeout"
+	SessionEndedReasonHostLocked      = "host_locked"
+	SessionEndedReasonControlDenied   = "control_denied"
 
 	streamTypeTCP             byte = 1
 	streamTypeAuthPing        byte = 2
@@ -49,8 +54,9 @@ const (
 	streamMsgClipboardText   byte = 0x07
 	streamMsgHostUpdating    byte = 0x09
 	streamMsgExtendControl   byte = 0x0A
-	streamMsgSessionEnded    byte = 0x0B
-	streamMsgHello           byte = 0x10
+	streamMsgSessionEnded        byte = 0x0B
+	streamMsgHostAwaitingConsent byte = 0x0D
+	streamMsgHello               byte = 0x10
 	streamMsgSetVideoCfg     byte = 0x11
 	streamMsgRequestIDR      byte = 0x12
 	streamMsgInputKey        byte = 0x13
@@ -90,9 +96,44 @@ type sessionEndedWirePayload struct {
 	By     string `json:"by,omitempty"`
 }
 
+type hostAwaitingConsentWirePayload struct {
+	TimeoutSec int    `json:"timeoutSec"`
+	HostName   string `json:"hostName,omitempty"`
+}
+
+func normalizeSessionEndedReason(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case SessionEndedReasonTakenOver:
+		return SessionEndedReasonTakenOver
+	case SessionEndedReasonConsentRejected:
+		return SessionEndedReasonConsentRejected
+	case SessionEndedReasonConsentTimeout:
+		return SessionEndedReasonConsentTimeout
+	case SessionEndedReasonHostLocked:
+		return SessionEndedReasonHostLocked
+	case SessionEndedReasonControlDenied:
+		return SessionEndedReasonControlDenied
+	case SessionEndedReasonKicked:
+		return SessionEndedReasonKicked
+	default:
+		return ""
+	}
+}
+
+func encodeHostAwaitingConsentPayload(timeoutSec int, hostName string) []byte {
+	if timeoutSec <= 0 {
+		timeoutSec = 45
+	}
+	b, _ := json.Marshal(hostAwaitingConsentWirePayload{
+		TimeoutSec: timeoutSec,
+		HostName:   SanitizeDeviceName(hostName),
+	})
+	return b
+}
+
 func encodeSessionEndedPayload(reason, by string) []byte {
-	cleanReason := strings.TrimSpace(reason)
-	if cleanReason != SessionEndedReasonTakenOver {
+	cleanReason := normalizeSessionEndedReason(reason)
+	if cleanReason == "" {
 		cleanReason = SessionEndedReasonKicked
 	}
 	b, _ := json.Marshal(sessionEndedWirePayload{
@@ -110,17 +151,13 @@ func decodeSessionEndedPayload(payload []byte) (reason, by string) {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return "", ""
 	}
-	cleanReason := strings.TrimSpace(p.Reason)
-	if cleanReason != SessionEndedReasonTakenOver && cleanReason != SessionEndedReasonKicked {
-		cleanReason = ""
-	}
-	return cleanReason, SanitizeDeviceName(p.By)
+	return normalizeSessionEndedReason(p.Reason), SanitizeDeviceName(p.By)
 }
 
 func encodeSessionEndedCloseReason(reason, by string) string {
-	cleanReason := SessionEndedReasonKicked
-	if strings.TrimSpace(reason) == SessionEndedReasonTakenOver {
-		cleanReason = SessionEndedReasonTakenOver
+	cleanReason := normalizeSessionEndedReason(reason)
+	if cleanReason == "" {
+		cleanReason = SessionEndedReasonKicked
 	}
 	cleanBy := SanitizeDeviceName(by)
 	if cleanBy == "" {
@@ -154,6 +191,8 @@ func isSessionEndedQUICError(err error) (reason, by string, ok bool) {
 		reason = SessionEndedReasonTakenOver
 	case QuicAppErrSessionKicked:
 		reason = SessionEndedReasonKicked
+	case QuicAppErrControlDenied:
+		reason = SessionEndedReasonControlDenied
 	default:
 		return "", "", false
 	}

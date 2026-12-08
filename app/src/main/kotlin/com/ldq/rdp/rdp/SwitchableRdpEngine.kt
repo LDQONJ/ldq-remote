@@ -2,6 +2,7 @@ package com.ldq.rdp.rdp
 
 import android.view.Surface
 import com.ldq.rdp.input.RdpScancode
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.SessionProtocol
@@ -235,6 +236,9 @@ class SwitchableRdpEngine(
     extendDisplay: Boolean = false,
     extendPlacement: Int = 0,
     blockHostInput: Boolean = false,
+    androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
+    hostScreenWidth: Int = 0,
+    hostScreenHeight: Int = 0,
   ) {
     if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
       directStreamEngine.updateStreamConfig(
@@ -250,6 +254,9 @@ class SwitchableRdpEngine(
         extendDisplay = extendDisplay,
         extendPlacement = extendPlacement,
         blockHostInput = blockHostInput,
+        androidResolutionMode = androidResolutionMode,
+        hostScreenWidth = hostScreenWidth,
+        hostScreenHeight = hostScreenHeight,
       )
     }
   }
@@ -288,6 +295,10 @@ class SwitchableRdpEngine(
 
   override fun sendWinKeyTap() {
     currentEngine().sendWinKeyTap()
+  }
+
+  override fun sendSpecialAction(action: Int) {
+    currentEngine().sendSpecialAction(action)
   }
 
   override fun setClientAudioMuted(muted: Boolean) {

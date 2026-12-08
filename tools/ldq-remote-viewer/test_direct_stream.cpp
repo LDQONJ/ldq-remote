@@ -54,6 +54,29 @@ void testStreamConfigAndPackets() {
   auto cfgBlockHost = encodeVideoConfig(2560, 1600, 60, 20, true, false, false, true, false, false, 0, true);
   assert((cfgBlockHost[6] & CFG_FLAG_BLOCK_HOST_INPUT) != 0);
 
+  // 1b. Android 5-tier wire config (10-byte packet preserving 0x0 and >2400 native long edges) & tier math.
+  auto cfgAndroidAuto = encodeVideoConfig(0, 0, 60, 15, true, false, false, true, true, false, 0, false, ANDROID_RES_MODE_AUTO);
+  assert(cfgAndroidAuto.size() == 10);
+  assert(readU16BE(&cfgAndroidAuto[0]) == 0 && readU16BE(&cfgAndroidAuto[2]) == 0);
+  assert(cfgAndroidAuto[9] == ANDROID_RES_MODE_AUTO);
+
+  auto cfgAndroidNative = encodeVideoConfig(1440, 3088, 60, 15, true, false, false, true, true, false, 0, false, ANDROID_RES_MODE_NATIVE);
+  assert(cfgAndroidNative.size() == 10);
+  assert(readU16BE(&cfgAndroidNative[0]) == 1440 && readU16BE(&cfgAndroidNative[2]) == 3088);
+  assert(cfgAndroidNative[9] == ANDROID_RES_MODE_NATIVE);
+
+  assert(normalizeAndroidResolutionMode("2K") == "2560");
+  assert(normalizeAndroidResolutionMode("1080p") == "1920");
+  assert(computeAndroidTierDimensions(1440, 3088, "1280") == std::make_pair(596, 1280));
+  assert(computeAndroidTierDimensions(1440, 3088, "1920") == std::make_pair(896, 1920));
+  assert(computeAndroidTierDimensions(1440, 3088, "2560") == std::make_pair(1194, 2560));
+  assert(computeAndroidTierDimensions(1440, 3088, "native") == std::make_pair(1440, 3088));
+  assert(computeAndroidTierDimensions(3088, 1440, "1920") == std::make_pair(1920, 896));
+  assert(computeAndroidTierDimensions(1080, 2400, "2560") == std::make_pair(1080, 2400));
+  assert(resolveEffectiveAndroidOptionMode("2560", 1080, 2400) == "native");
+  assert(buildAndroidResolutionOptions(1080, 2400).size() == 4);
+  assert(buildAndroidResolutionOptions(1440, 3088).size() == 5);
+
   // 2. Parse VideoInfo
   uint8_t viBuf[10]{};
   writeU16BE(viBuf + 0, 2880);
@@ -118,6 +141,20 @@ void testStreamConfigAndPackets() {
   assert(tmParsed10.hostRetransTotal == -1);
   assert(tmParsed10.hostCapKbps == 15000 && tmParsed10.rttMs == 24);
 
+  // Android host screen dim & keep-unlocked special actions match cross-platform wire IDs and frame layout.
+  static_assert(stream::SPECIAL_ANDROID_DIM_SCREEN_ON == 10, "dim on wire id mismatch");
+  static_assert(stream::SPECIAL_ANDROID_DIM_SCREEN_OFF == 11, "dim off wire id mismatch");
+  static_assert(stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON == 12, "keep unlocked on wire id mismatch");
+  static_assert(stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF == 13, "keep unlocked off wire id mismatch");
+  uint8_t dimFrame[6]{};
+  writeU32BE(dimFrame, 2);
+  dimFrame[4] = stream::MSG_SPECIAL_ACTION;
+  dimFrame[5] = stream::SPECIAL_ANDROID_DIM_SCREEN_ON;
+  assert(readU32BE(dimFrame) == 2);
+  assert(dimFrame[4] == 0x17 && dimFrame[5] == 10);
+  dimFrame[5] = stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON;
+  assert(dimFrame[5] == 12);
+
   uint8_t tm16[16]{};
   std::memcpy(tm16, tm10, sizeof(tm10));
   writeU16BE(tm16 + 10, 50);         // 0.50% effLossX100
@@ -153,6 +190,66 @@ void testCoordinateMappingAndClipboard() {
   assert(sx == 1919 && sy == 1079);
   mapClientToStreamCoords(1919, 1199, fit, 1920, 1080, sx, sy);
   assert(sx == 1919 && sy == 1079);
+
+  // Android left-button drag bounds filter: leaving the aspect-fit Android phone screen
+  // clips to the exit border, immediately emits LeftButtonUp, and drops clamped wall moves.
+  {
+    AspectFitRect phoneFit{480, 0, 320, 720};
+    assert(isClientPointInsideFitRect(480, 0, phoneFit));
+    assert(isClientPointInsideFitRect(799, 719, phoneFit));
+    assert(!isClientPointInsideFitRect(479, 360, phoneFit));
+    assert(!isClientPointInsideFitRect(800, 360, phoneFit));
+
+    AndroidLeftDragBoundsFilter filter;
+    mapClientToStreamCoords(720, 360, phoneFit, 1080, 2400, sx, sy);
+    filter.onLeftButtonDown(720, 360, phoneFit, sx, sy);
+    assert(filter.isActive() && !filter.hasExited());
+
+    auto resMove = filter.onMouseMove(true, 780, 380, phoneFit, 1080, 2400);
+    assert(resMove.action == AndroidLeftDragResult::Action::None);
+
+    auto resRightExit = filter.onMouseMove(true, 820, 400, phoneFit, 1080, 2400);
+    assert(resRightExit.action == AndroidLeftDragResult::Action::EmitBoundaryUp);
+    assert(resRightExit.streamX == 1079);
+    assert(resRightExit.streamY >= 1298 && resRightExit.streamY <= 1302);
+    assert(!filter.isActive() && filter.hasExited());
+
+    auto resWall = filter.onMouseMove(true, 920, 440, phoneFit, 1080, 2400);
+    assert(resWall.action == AndroidLeftDragResult::Action::DropAfterExit);
+
+    auto resLateUp = filter.onLeftButtonUp();
+    assert(resLateUp.action == AndroidLeftDragResult::Action::DropAfterExit);
+    assert(!filter.isActive() && !filter.hasExited());
+
+    // Hovering after external release resets exited state cleanly.
+    mapClientToStreamCoords(510, 360, phoneFit, 1080, 2400, sx, sy);
+    filter.onLeftButtonDown(510, 360, phoneFit, sx, sy);
+    auto resLeftExit = filter.onMouseMove(true, 450, 360, phoneFit, 1080, 2400);
+    assert(resLeftExit.action == AndroidLeftDragResult::Action::EmitBoundaryUp && resLeftExit.streamX == 0);
+    auto resHoverReset = filter.onMouseMove(false, 440, 360, phoneFit, 1080, 2400);
+    assert(resHoverReset.action == AndroidLeftDragResult::Action::None);
+    assert(!filter.hasExited() && !filter.isActive());
+
+    // Top and bottom exits clip cleanly.
+    mapClientToStreamCoords(640, 25, phoneFit, 1080, 2400, sx, sy);
+    filter.onLeftButtonDown(640, 25, phoneFit, sx, sy);
+    auto resTopExit = filter.onMouseMove(true, 640, -10, phoneFit, 1080, 2400);
+    assert(resTopExit.action == AndroidLeftDragResult::Action::EmitBoundaryUp && resTopExit.streamY == 0);
+    filter.onLeftButtonUp();
+
+    mapClientToStreamCoords(640, 700, phoneFit, 1080, 2400, sx, sy);
+    filter.onLeftButtonDown(640, 700, phoneFit, sx, sy);
+    auto resBottomExit = filter.onMouseMove(true, 640, 750, phoneFit, 1080, 2400);
+    assert(resBottomExit.action == AndroidLeftDragResult::Action::EmitBoundaryUp && resBottomExit.streamY == 2399);
+    filter.onLeftButtonUp();
+
+    // Dragging inside the black letterbox area outside phoneFit does not trigger EmitBoundaryUp.
+    mapClientToStreamCoords(100, 360, phoneFit, 1080, 2400, sx, sy);
+    filter.onLeftButtonDown(100, 360, phoneFit, sx, sy);
+    assert(!filter.isActive());
+    auto resLetterbox = filter.onMouseMove(true, 40, 360, phoneFit, 1080, 2400);
+    assert(resLetterbox.action == AndroidLeftDragResult::Action::None);
+  }
 
   assert(normalizeClipboardLf("a\r\nb\r\nc") == "a\nb\nc");
   assert(normalizeClipboardCrLf("a\nb\r\nc") == "a\r\nb\r\nc");
@@ -193,6 +290,68 @@ void testCoordinateMappingAndClipboard() {
   assert(shouldTranslateStreamMessage(true, false, WM_KEYUP, VK_PACKET));
   assert(shouldTranslateStreamMessage(true, true, WM_KEYDOWN, 'A'));
   assert(shouldTranslateStreamMessage(false, false, WM_KEYDOWN, 'A'));
+  assert(shouldTranslateStreamMessage(true, false, WM_KEYDOWN, 'A', true));
+  assert(shouldTranslateStreamMessage(true, false, WM_KEYDOWN, VK_PROCESSKEY, true));
+  assert(shouldTranslateStreamMessage(true, false, WM_KEYDOWN, VK_BACK, true));
+
+  // Android host local-IME keydown filter & UTF-16/UTF-8 composition conversion
+  assert(!shouldForwardAndroidLocalImeKeyDown('A', false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown('1', false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_SPACE, false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_SPACE, true, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_OEM_COMMA, false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_NUMPAD5, false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_PROCESSKEY, false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_PACKET, false, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_BACK, false, false, true));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_RETURN, false, false, true));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_ESCAPE, false, false, true));
+  assert(!shouldForwardAndroidLocalImeKeyDown(VK_LEFT, false, false, true));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_SHIFT, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_LSHIFT, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_CONTROL, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_MENU, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_LWIN, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_RWIN, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_BACK, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_RETURN, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_ESCAPE, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_TAB, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_LEFT, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_RIGHT, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_UP, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_DOWN, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_DELETE, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_HOME, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown(VK_END, false, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('A', true, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('C', true, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('V', true, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('X', true, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('Z', true, false, false));
+  assert(shouldForwardAndroidLocalImeKeyDown('Y', true, false, false));
+  assert(!shouldForwardAndroidLocalImeKeyDown('A', true, true, false));
+
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint('\r'));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint('\n'));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint('\t'));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint('\b'));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint(0x1BU));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint(0x01U));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint(0x7FU));
+  assert(!shouldAcceptAndroidLocalImeTextCodePoint(0xD800U));
+  assert(shouldAcceptAndroidLocalImeTextCodePoint(' '));
+  assert(shouldAcceptAndroidLocalImeTextCodePoint('A'));
+  assert(shouldAcceptAndroidLocalImeTextCodePoint(0x4F60U));
+  assert(shouldAcceptAndroidLocalImeTextCodePoint(0xFF0CU));
+  assert(shouldAcceptAndroidLocalImeTextCodePoint(0x1F680U));
+
+  const wchar_t imeUnits[] = {0x4F60, 0x597D, 0xFF0C, 0x4E16, 0x754C, 0xFF01};
+  assert(convertImeResultUtf16ToUtf8(imeUnits, sizeof(imeUnits) / sizeof(imeUnits[0])) ==
+         "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\xEF\xBC\x81");
+  const wchar_t emojiAndCtrl[] = {L'\r', 0xD83D, 0xDE80, L'\n', L'\t'};
+  assert(convertImeResultUtf16ToUtf8(emojiAndCtrl, sizeof(emojiAndCtrl) / sizeof(emojiAndCtrl[0])) ==
+         "\xF0\x9F\x9A\x80");
 
   // Window keyboard forwarding guard policy
   assert(shouldForwardWindowKeyboardInput(false, true, true, false, true, true, true));
@@ -217,17 +376,55 @@ void testCoordinateMappingAndClipboard() {
   assert(txt.pushCodePoint(0x1F600, outUtf8) && outUtf8 == "\xF0\x9F\x98\x80");
   assert(encodeTextInput("\xE4\xBD\xA0\xE5\xA5\xBD").size() == 6);
   assert(truncateUtf8Prefix("\xE4\xBD\xA0\xE5\xA5\xBD", 4) == "\xE4\xBD\xA0");
+
+  // Remote caret parsing & coordinate mapping
+  {
+    const uint8_t caretPkt[7] = {0x01, 0x01, 0x50, 0x05, 0x14, 0x00, 0x3C};
+    CaretPosPacket cp{};
+    assert(parseCaretPos(caretPkt, sizeof(caretPkt), cp));
+    assert(cp.valid && cp.x == 0x0150 && cp.y == 0x0514 && cp.height == 60);
+    const AspectFitRect fit{0, 0, 400, 860};
+    int cx = 0, topY = 0, botY = 0;
+    mapStreamCaretToClient(cp.x, cp.y, cp.height, fit, 672, 1440, cx, topY, botY);
+    assert(cx > 180 && cx < 220);
+    assert(topY > 750 && topY < 800);
+    assert(botY > topY && (botY - topY) >= 30);
+  }
+
+  // Android IME popup placement layout: narrow portrait bottom/top input vs wide top input
+  const AspectFitRect portraitFit{0, 0, 400, 860};
+  const int portraitMargin = (10 * 120 + 48) / 96;
+  const int portraitEstCandH = (64 * 120 + 48) / 96;
+
+  const auto portraitBottomIme = computeAndroidImePopupLayout(400, 860, 220, 760, 810, true, portraitFit, 120);
+  assert(portraitBottomIme.candX == portraitMargin);
+  assert(portraitBottomIme.pillX == portraitBottomIme.candX);
+  assert(portraitBottomIme.pillY < portraitBottomIme.candY);
+  assert(portraitBottomIme.candY + portraitEstCandH <= 760);
+
+  const auto portraitTopIme = computeAndroidImePopupLayout(400, 860, 220, 140, 190, true, portraitFit, 120);
+  assert(portraitTopIme.candX == portraitMargin);
+  assert(portraitTopIme.pillY >= 190);
+  assert(portraitTopIme.candY == portraitTopIme.pillY + portraitTopIme.pillH + portraitTopIme.gap);
+
+  const AspectFitRect wideFit{0, 0, 1280, 800};
+  const auto wideIme = computeAndroidImePopupLayout(1280, 800, 500, 160, 200, true, wideFit, 96);
+  assert(wideIme.pillY >= 200);
+  assert(wideIme.candY == wideIme.pillY + wideIme.pillH + wideIme.gap);
+  assert(wideIme.candX == 500);
 }
 
 void testViewerJsonAndLoopbackFraming() {
   ViewerConfig cfg{};
   const std::string initJson =
-      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p1","sessionProtocol":"DIRECT_STREAM","host":"127.0.0.1","port":51000,"password":"ms-account-secret","unlockPassword":"pin-123456","streamFps":120,"targetBitrateMbps":30,"preferHevc":false,"useVirtualDisplay":true,"privacyScreen":true,"autoUnlockWindows":false,"lockOnDisconnect":true,"blockHostInput":true})";
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p1","hostOs":"android","hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"2560","sessionProtocol":"DIRECT_STREAM","host":"127.0.0.1","port":51000,"password":"ms-account-secret","unlockPassword":"pin-123456","streamFps":120,"targetBitrateMbps":30,"preferHevc":false,"useVirtualDisplay":true,"privacyScreen":true,"autoUnlockWindows":false,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":true})";
   assert(parseViewerConfigJson(initJson, cfg));
+  assert(cfg.hostOs == "android" && cfg.hostScreenWidth == 1440 && cfg.hostScreenHeight == 3088 && cfg.androidResolutionMode == "2560");
   assert(cfg.sessionProtocol == "DIRECT_STREAM");
   assert(cfg.password == "ms-account-secret" && cfg.unlockPassword == "pin-123456");
   assert(cfg.port == 51000 && cfg.streamFps == 120 && cfg.targetBitrateMbps == 30);
   assert(!cfg.preferHevc && cfg.useVirtualDisplay && cfg.privacyScreen && !cfg.autoUnlockWindows && cfg.lockOnDisconnect && cfg.blockHostInput);
+  assert(cfg.androidKeepUnlocked && cfg.androidDimScreen);
 
   ControlMessage statsMsg{};
   const std::string statsJson =
@@ -248,10 +445,12 @@ void testViewerJsonAndLoopbackFraming() {
 
   ControlMessage cm{};
   const std::string ctrlJson =
-      R"({"cmd":"stream_config","width":2560,"height":1440,"scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true})";
+      R"({"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":false})";
   assert(parseControlMessageJson(ctrlJson, cm));
-  assert(cm.cmd == "stream_config" && cm.width == 2560 && cm.height == 1440 && cm.scalePercent == 125);
+  assert(cm.cmd == "stream_config" && cm.width == 896 && cm.height == 1920 && cm.scalePercent == 125);
+  assert(cm.hostScreenWidth == 1440 && cm.hostScreenHeight == 3088 && cm.androidResolutionMode == "1920");
   assert(cm.streamFps == 90 && cm.targetBitrateMbps == 15 && cm.preferHevc && !cm.redirectAudio && cm.lockOnDisconnect && cm.blockHostInput);
+  assert(cm.hasAndroidKeepUnlocked && cm.androidKeepUnlocked && cm.hasAndroidDimScreen && !cm.androidDimScreen);
 
   ViewerConfig themeCfg{};
   const std::string initThemeJson =
@@ -936,6 +1135,36 @@ void testDirectStreamImeAndShiftInterception() {
     assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
     assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
   }
+
+  // 5. Android host local-IME mode (interceptShortcuts=true, interceptImeKeys=false, interceptAllKeys=false)
+  //    passes typing, Shift, Ctrl+Space, Enter, and Backspace to Windows IME while still intercepting Win and Ctrl+Alt.
+  {
+    ShortcutInterceptor si;
+    KBDLLHOOKSTRUCT kEnter{VK_RETURN, 0x1C, 0, 0, 0};
+    KBDLLHOOKSTRUCT kBack{VK_BACK, 0x0E, 0, 0, 0};
+    KBDLLHOOKSTRUCT kLWin{VK_LWIN, 0x5B, LLKHF_EXTENDED, 0, 0};
+    auto pressTap = [&](const KBDLLHOOKSTRUCT& k, bool ctrlDown) {
+      auto d = si.evaluateKey(WM_KEYDOWN, k, false, ctrlDown, false, true, true, false, false);
+      auto u = si.evaluateKey(WM_KEYUP, k, false, ctrlDown, false, true, true, false, false);
+      assert(!d.swallow && !u.swallow);
+    };
+    pressTap(kLShift, false);
+    pressTap(kSpace, true);
+    pressTap(kKeyA, false);
+    pressTap(kSpace, false);
+    pressTap(kEnter, false);
+    pressTap(kBack, false);
+
+    auto winDown = si.evaluateKey(WM_KEYDOWN, kLWin, false, false, false, true, true, false, false);
+    assert(winDown.swallow && winDown.forwardScan && winDown.scanCode == 0x15B && !winDown.isUp);
+    auto winUp = si.evaluateKey(WM_KEYUP, kLWin, false, false, false, true, true, false, false);
+    assert(winUp.swallow && winUp.forwardScan && winUp.scanCode == 0x15B && winUp.isUp);
+
+    assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, false, false).triggerToggleTempSuspend);
+    assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, false, false).triggerToggleTempSuspend);
+    assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, false, false).triggerToggleTempSuspend);
+    assert(!si.evaluateKey(WM_KEYUP, kLCtrl, false, false, false, true, true, false, false).triggerToggleTempSuspend);
+  }
 }
 
 void testFocusEligibilityAndKeyboardGuard() {
@@ -1087,6 +1316,15 @@ void testFullscreenHudZOrderAboveOwner() {
   ::ClientToScreen(owner, &underNetHud);
   assert(ShortcutInterceptor::isCanvasClickToResume(
       owner, owner, owner, underNetHud, {hud.capsuleWindow(), hud.panelWindow()}));
+
+  // Android Direct2D IME composition pill visibility & Z-order lifecycle.
+  assert(hud.imePillWindow() != nullptr);
+  assert(!::IsWindowVisible(hud.imePillWindow()));
+  hud.setImeComposition(L"da'da", 5, 20, 420);
+  assert(::IsWindowVisible(hud.imePillWindow()));
+  assert(isWindowStrictlyAbove(hud.imePillWindow(), owner));
+  hud.setImeComposition(L"", 0, 0, 0);
+  assert(!::IsWindowVisible(hud.imePillWindow()));
 
   hud.destroy();
   ::DestroyWindow(owner);
@@ -1287,12 +1525,14 @@ void testDynamicWindowResolutionHelpers() {
   stream::resolveWindowFallbackDimensions(false, 2560, 1440, 1712, 1550, fw, fh);
   assert(fw == 1712 && fh == 1550);
 
-  // Narrow or short client windows should retain their long side rather than snapping to 1920x1080.
+  // Narrow or short portrait client windows keep their width down to 360px instead of snapping to 640px or 1920x1080.
   stream::resolveWindowFallbackDimensions(false, 2560, 1440, 500, 900, fw, fh);
   assert(fw == 500 && fh == 900);
   uint32_t rw = 0, rh = 0;
   stream::resolveStreamDimensions(0, 0, fw, fh, rw, rh);
-  assert(rw == 640 && rh == 900);
+  assert(rw == 500 && rh == 900);
+  stream::resolveStreamDimensions(0, 0, 300, 900, rw, rh);
+  assert(rw == 360 && rh == 900);
 
   stream::resolveWindowFallbackDimensions(true, 3840, 2160, 1200, 800, fw, fh);
   assert(fw == 3840 && fh == 2160);
@@ -1340,10 +1580,14 @@ void testHudControlPanelSubLabels() {
   bool interceptToggleCalled = false;
   bool lastInterceptEnabled = true;
   bool resumeTempCalled = false;
+  std::vector<uint8_t> specialActions;
   std::string switchedRouteKind;
   std::string switchedRouteAddr;
   HudOverlay* hudPtr = nullptr;
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
+  cb.onSendSpecialAction = [&](uint8_t action) { specialActions.push_back(action); };
   cb.onSyncClipboard = [&]() { syncedClip = true; };
   cb.onToggleIntercept = [&](bool enabled) {
     interceptToggleCalled = true;
@@ -1418,6 +1662,8 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelHitLabel(L"安全与隐私"));
   assert(hud.hasPanelHitLabel(L"网络与线路"));
   assert(hud.hasPanelHitLabel(L"更多设置"));
+  assert(!hud.hasPanelHitLabel(L"保持被控端解锁"));
+  assert(!hud.hasPanelHitLabel(L"降低被控端亮度"));
 
   // Drill into Page 5 (Input & Touch): houses Full Keyboard Key Interception & resume action.
   assert(hud.clickPanelItemForTest(L"键鼠与触控"));
@@ -1513,6 +1759,19 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelHitLabel(L"Cmd 键"));
   assert(!hud.hasPanelHitLabel(L"Win 键"));
   assert(!hud.hasPanelHitLabel(L"Ctrl+Alt+Del"));
+
+  // Android host HUD exposes Android navigation chips and hides PC-only items.
+  cfg.hostOs = "android";
+  assert(cfg.isAndroidHost() && cfg.isStreamOnlyHost());
+  hud.updateState(cfg, ViewerTelemetry{}, 1080, 2400, true, false, false, false, {}, false);
+  assert(hud.hasPanelHitLabel(L"返回"));
+  assert(hud.hasPanelHitLabel(L"主页"));
+  assert(hud.hasPanelHitLabel(L"多任务"));
+  assert(hud.hasPanelHitLabel(L"锁屏"));
+  assert(hud.hasPanelHitLabel(L"同步剪贴板"));
+  assert(!hud.hasPanelHitLabel(L"Win 键"));
+  assert(!hud.hasPanelHitLabel(L"Ctrl+Alt+Del"));
+
   cfg.hostOs = "";
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   assert(hud.clickPanelItemForTest(L"安全与隐私"));
@@ -1609,6 +1868,75 @@ void testHudControlPanelSubLabels() {
   assert((iconCapRc.right - iconCapRc.left) > 0);
   assert((iconCapRc.right - iconCapRc.left) == (iconCapRc.bottom - iconCapRc.top));
 
+  // Android-host-only "保持被控端解锁" & "降低被控端亮度" Home toggles: hidden on macOS, toggled & disconnect-reset on Android.
+  ViewerConfig macCfg = cfg;
+  macCfg.hostOs = "darwin";
+  hud.updateState(macCfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  assert(hud.isPanelOpen());
+  assert(hud.activePage() == 0);
+  assert(!hud.hasPanelHitLabel(L"保持被控端解锁"));
+  assert(!hud.hasPanelHitLabel(L"降低被控端亮度"));
+
+  ViewerConfig androidCfg = cfg;
+  androidCfg.hostOs = "android";
+  ViewerTelemetry tAndroidConn{};
+  tAndroidConn.connected = true;
+  hud.closePanel();
+  hud.updateState(androidCfg, tAndroidConn, 1080, 2400, true, false, false, false, {}, false);
+  hud.openControlPanel();
+  assert(hud.isPanelOpen());
+  assert(hud.activePage() == 0);
+  assert(hud.hasPanelHitLabel(L"保持被控端解锁"));
+  assert(hud.hasPanelHitLabel(L"降低被控端亮度"));
+
+  specialActions.clear();
+  assert(hud.clickPanelItemForTest(L"保持被控端解锁"));
+  assert(specialActions.size() == 1 && specialActions.back() == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON);
+  assert(hud.isPanelOpen());
+  assert(hud.clickPanelItemForTest(L"降低被控端亮度"));
+  assert(specialActions.size() == 2 && specialActions.back() == stream::SPECIAL_ANDROID_DIM_SCREEN_ON);
+  assert(hud.isPanelOpen());
+  assert(hud.clickPanelItemForTest(L"保持被控端解锁"));
+  assert(specialActions.size() == 3 && specialActions.back() == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF);
+  assert(hud.clickPanelItemForTest(L"降低被控端亮度"));
+  assert(specialActions.size() == 4 && specialActions.back() == stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
+
+  // Re-enable both, persist them in config across disconnect -> reconnect, and verify toggling off works.
+  assert(hud.clickPanelItemForTest(L"保持被控端解锁"));
+  assert(specialActions.size() == 5 && specialActions.back() == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON);
+  assert(hud.clickPanelItemForTest(L"降低被控端亮度"));
+  assert(specialActions.size() == 6 && specialActions.back() == stream::SPECIAL_ANDROID_DIM_SCREEN_ON);
+
+  androidCfg.androidKeepUnlocked = true;
+  androidCfg.androidDimScreen = true;
+  tAndroidConn.connected = false;
+  hud.updateState(androidCfg, tAndroidConn, 1080, 2400, false, false, false, false, {}, false);
+  tAndroidConn.connected = true;
+  hud.updateState(androidCfg, tAndroidConn, 1080, 2400, true, false, false, false, {}, false);
+  assert(hud.isPanelOpen());
+  assert(hud.clickPanelItemForTest(L"保持被控端解锁"));
+  assert(specialActions.size() == 7 && specialActions.back() == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF);
+  assert(hud.clickPanelItemForTest(L"降低被控端亮度"));
+  assert(specialActions.size() == 8 && specialActions.back() == stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
+
+  // Verify Page 1 on Android displays the proportional 5-tier resolution picker and hot-switches cleanly.
+  androidCfg.hostScreenWidth = 1440;
+  androidCfg.hostScreenHeight = 3088;
+  androidCfg.androidResolutionMode = "auto";
+  hud.updateState(androidCfg, tAndroidConn, 896, 1920, true, false, false, false, {}, false);
+  assert(hud.clickPanelItemForTest(L"显示与画质"));
+  assert(hud.activePage() == 1);
+  assert(hud.hasPanelHitLabel(L"分辨率"));
+  assert(hud.clickPanelItemForTest(L"分辨率"));
+  assert(hud.hasPanelHitLabel(L"自动"));
+  assert(hud.hasPanelHitLabel(L"596×1280"));
+  assert(hud.hasPanelHitLabel(L"896×1920"));
+  assert(hud.hasPanelHitLabel(L"1194×2560"));
+  assert(hud.hasPanelHitLabel(L"1440×3088 原生"));
+  assert(hud.clickPanelItemForTest(L"1194×2560"));
+  assert(appliedAndroidMode == "2560");
+
   hud.destroy();
   ::DestroyWindow(owner);
   ::UnregisterClassW(wc.lpszClassName, hInst);
@@ -1700,6 +2028,19 @@ void testFixedResolutionAspectWindowLock() {
   auto rdpUpscaleSrc = stream::computeRdpActiveXBounds(rdpUpscaled, 1280, 720, true);
   assert(rdpUpscaleSrc.x == 0 && rdpUpscaleSrc.y == 0 && rdpUpscaleSrc.w == 1280 && rdpUpscaleSrc.h == 720);
   assert(stream::shouldUpscaleRdpViewport(rdpLetterbox, 1920, 1080, true));
+
+  // Portrait Android 9:20 aspect lock stays within a compact 1366x720 work area.
+  {
+    uint32_t envW = 0, envH = 0;
+    stream::clampSymmetricStreamEnvelope(400, 888, envW, envH);
+    assert(envW == 400 && envH == 888);
+
+    long pl = 50, pt = 50, pr = 50 + 450 + fw, pb = 50 + 900 + fh;
+    int pCornerAxis = -1;
+    stream::adjustWindowRectForAspectRatio(6, pl, pt, pr, pb, 1080, 2400, fw, fh, 360, 800, pCornerAxis, 1366, 720);
+    assert((pb - pt) <= 720);
+    assert((pr - pl) <= 1366);
+  }
 
   // 8. No-redirection-bitmap HWND + StreamRenderer swapchain initialize & resize smoke check.
   HINSTANCE hInst = ::GetModuleHandleW(nullptr);
@@ -1819,7 +2160,9 @@ void testFloatingWindowAndOrientationParity() {
   int orientationToggles = 0;
   int appliedW = -1, appliedH = -1;
 
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
   cb.onToggleFloating = [&]() { ++floatingToggles; };
   cb.onToggleFloatingSize = [&]() { ++floatingSizeToggles; };
   cb.onToggleOrientation = [&]() { ++orientationToggles; };
@@ -1962,7 +2305,9 @@ void testHostUpdatingModalAndProtocolJson() {
 
   bool retried = false;
   bool exited = false;
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
   cb.onRetryReconnect = [&]() { retried = true; };
   cb.onDisconnect = [&]() { exited = true; };
 
@@ -2077,7 +2422,9 @@ void testPortForwardHudAndJson() {
 
   std::vector<PortForwardRule> appliedRules;
   int applyCount = 0;
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
   cb.onApplyPortForwards = [&](const std::vector<PortForwardRule>& rules) {
     appliedRules = rules;
     ++applyCount;
@@ -2168,7 +2515,9 @@ void testFileTransferHudAndProtocolJson() {
   ::ShowWindow(owner, SW_SHOWNA);
 
   int openCount = 0;
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
   cb.onOpenFileTransfer = [&]() { ++openCount; };
   HudOverlay hud;
   assert(hud.create(owner, hInst, std::move(cb)));
@@ -2237,6 +2586,39 @@ void testSessionEndedProtocolAndHud() {
   assert(info.reason == "kicked");
   assert(info.by.empty());
 
+  const std::string rawRejected = R"({"reason":"consent_rejected","by":"PhoneA"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawRejected.data()), rawRejected.size(), info));
+  assert(info.reason == "consent_rejected");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) == "PhoneA 拒绝了屏幕共享授权");
+
+  const std::string rawTimeout = R"({"reason":"consent_timeout","by":"PhoneA"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawTimeout.data()), rawTimeout.size(), info));
+  assert(info.reason == "consent_timeout");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) == "等待 PhoneA 确认屏幕共享超时");
+
+  const std::string rawLocked = R"({"reason":"host_locked","by":"PhoneA"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawLocked.data()), rawLocked.size(), info));
+  assert(info.reason == "host_locked");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) == "PhoneA 已锁屏，无法启用屏幕共享");
+
+  const std::string rawDenied = R"({"reason":"control_denied","by":"Win-Host"})";
+  assert(stream::parseSessionEnded(
+      reinterpret_cast<const uint8_t*>(rawDenied.data()), rawDenied.size(), info));
+  assert(info.reason == "control_denied");
+  assert(info.by == "Win-Host");
+  assert(stream::formatSessionEndedMessage(info.reason, info.by) == "Win-Host 未允许你控制此设备");
+  assert(stream::formatSessionEndedMessage("control_denied", "") == "对方未允许你控制此设备");
+
+  const std::string rawConsentWait = R"({"host":"PhoneA","timeoutSec":45})";
+  stream::HostAwaitingConsentInfo consentInfo{};
+  assert(stream::parseHostAwaitingConsent(
+      reinterpret_cast<const uint8_t*>(rawConsentWait.data()), rawConsentWait.size(), consentInfo));
+  assert(consentInfo.hostName == "PhoneA");
+  assert(consentInfo.timeoutSec == 45);
+
   ControlMessage endMsg{};
   assert(parseControlMessageJson(
       R"({"cmd":"session_ended","reason":"taken_over","by":"PhoneA","message":"当前远控已被 PhoneA 接管"})",
@@ -2280,6 +2662,12 @@ void testSessionEndedProtocolAndHud() {
                   true, "kicked");
   assert(hud.isSessionEndedVisible());
   assert(hud.capsuleDisplayText() == L"连接已被断开");
+
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
+                  "对方未允许你控制此设备", false, false, false, 0, false,
+                  true, "control_denied");
+  assert(hud.isSessionEndedVisible());
+  assert(hud.capsuleDisplayText() == L"对方未允许控制");
 
   hud.destroy();
   ::DestroyWindow(owner);
@@ -2379,7 +2767,9 @@ void testNetworkChannelConfigHudAndJson() {
   int reconnectCount = 0;
   int applyNetCount = 0;
   DesktopControlClient::NetworkConfigUpdate lastApplied{};
+  std::string appliedAndroidMode;
   HudCallbacks cb{};
+  cb.onApplyAndroidResolution = [&](const std::string& mode) { appliedAndroidMode = mode; };
   cb.onReconnectSession = [&]() { ++reconnectCount; };
   cb.onApplyNetworkConfig = [&](const DesktopControlClient::NetworkConfigUpdate& u) {
     lastApplied = u;

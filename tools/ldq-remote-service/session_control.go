@@ -29,11 +29,22 @@ const (
 )
 
 type hostControlStatusWire struct {
-	V uint8                  `json:"v"`
-	G uint64                 `json:"g"`
-	H string                 `json:"hos,omitempty"`
-	U bool                   `json:"u,omitempty"`
-	S []RemoteControllerInfo `json:"s"`
+	V  uint8                  `json:"v"`
+	G  uint64                 `json:"g"`
+	H  string                 `json:"hos,omitempty"`
+	U  bool                   `json:"u,omitempty"`
+	SW int                    `json:"sw,omitempty"`
+	SH int                    `json:"sh,omitempty"`
+	S  []RemoteControllerInfo `json:"s"`
+	D  []string               `json:"d,omitempty"`
+}
+
+func normalizeShortStatusFP(raw string) string {
+	cleanFP := strings.ToLower(NormalizeFingerprint(raw))
+	if len(cleanFP) > 16 {
+		cleanFP = cleanFP[:16]
+	}
+	return cleanFP
 }
 
 func deriveCtrlStatusAEAD(room, hostFP, roomToken string) (cipher.AEAD, []byte, error) {
@@ -70,11 +81,26 @@ func SealHostControlStatusWithMeta(room, hostFP, roomToken string, gen uint64, h
 // SealHostControlStatusFull end-to-end encrypts host OS metadata, shutdown-updating status, and the
 // active controller list using the room token, padded to fixed 256-byte buckets.
 func SealHostControlStatusFull(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, controllers []RemoteControllerInfo) string {
+	return SealHostControlStatusFullWithScreen(room, hostFP, roomToken, gen, hostOS, updating, 0, 0, controllers)
+}
+
+// SealHostControlStatusFullWithScreen end-to-end encrypts host OS metadata, shutdown-updating status,
+// physical screen dimensions, and active controller list using the room token, padded to 256-byte buckets.
+func SealHostControlStatusFullWithScreen(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo) string {
+	return SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, gen, hostOS, updating, screenW, screenH, controllers, nil)
+}
+
+// SealHostControlStatusFullWithScreenAndDenied end-to-end encrypts host OS metadata, shutdown-updating status,
+// physical screen dimensions, active controller list, and denied client short fingerprints using the room token.
+func SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
 	}
 	normHostOS := NormalizeHostOS(hostOS)
+	if screenW <= 0 || screenH <= 0 {
+		screenW, screenH = 0, 0
+	}
 	trimmed := make([]RemoteControllerInfo, 0, minInt(len(controllers), maxReportedControllers))
 	for _, c := range controllers {
 		if len(trimmed) >= maxReportedControllers {
@@ -84,13 +110,9 @@ func SealHostControlStatusFull(room, hostFP, roomToken string, gen uint64, hostO
 		if proto != "stream" && proto != "rdp" {
 			proto = "stream"
 		}
-		cleanFP := strings.ToLower(NormalizeFingerprint(c.ClientFP))
-		if len(cleanFP) > 16 {
-			cleanFP = cleanFP[:16]
-		}
 		trimmed = append(trimmed, RemoteControllerInfo{
 			SessionID:   strings.TrimSpace(c.SessionID),
-			ClientFP:    cleanFP,
+			ClientFP:    normalizeShortStatusFP(c.ClientFP),
 			DeviceName:  SanitizeDeviceName(c.DeviceName),
 			DeviceType:  strings.ToLower(strings.TrimSpace(c.DeviceType)),
 			HostOS:      NormalizeHostOS(c.HostOS),
@@ -98,20 +120,49 @@ func SealHostControlStatusFull(room, hostFP, roomToken string, gen uint64, hostO
 			StartedAtMs: c.StartedAtMs,
 		})
 	}
+	var cleanDenied []string
+	if len(deniedShortFPs) > 0 {
+		seen := make(map[string]struct{}, len(deniedShortFPs))
+		cleanDenied = make([]string, 0, len(deniedShortFPs))
+		for _, fp := range deniedShortFPs {
+			shortFP := normalizeShortStatusFP(fp)
+			if shortFP == "" {
+				continue
+			}
+			if _, ok := seen[shortFP]; ok {
+				continue
+			}
+			seen[shortFP] = struct{}{}
+			cleanDenied = append(cleanDenied, shortFP)
+		}
+	}
 
-	rawJSON, err := json.Marshal(hostControlStatusWire{
-		V: 1,
-		G: gen,
-		H: normHostOS,
-		U: updating,
-		S: trimmed,
-	})
+	marshalWire := func(ctrls []RemoteControllerInfo, denied []string) ([]byte, error) {
+		return json.Marshal(hostControlStatusWire{
+			V:  1,
+			G:  gen,
+			H:  normHostOS,
+			U:  updating,
+			SW: screenW,
+			SH: screenH,
+			S:  ctrls,
+			D:  denied,
+		})
+	}
+	rawJSON, err := marshalWire(trimmed, cleanDenied)
 	if err != nil {
 		return ""
 	}
 	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = json.Marshal(hostControlStatusWire{V: 1, G: gen, H: normHostOS, U: updating, S: trimmed})
+		rawJSON, err = marshalWire(trimmed, cleanDenied)
+		if err != nil {
+			return ""
+		}
+	}
+	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(cleanDenied) > 0 {
+		cleanDenied = cleanDenied[:len(cleanDenied)-1]
+		rawJSON, err = marshalWire(trimmed, cleanDenied)
 		if err != nil {
 			return ""
 		}
@@ -159,28 +210,42 @@ func OpenHostControlStatusWithMeta(room, hostFP, roomToken, blob string) (gen ui
 // OpenHostControlStatusFull decrypts and authenticates an opaque CtrlStatusBlob from a host status
 // reply or LAN offer, returning generation, hostOS, shutdown-updating state, and active controllers.
 func OpenHostControlStatusFull(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, controllers []RemoteControllerInfo, ok bool) {
+	g, hos, upd, _, _, ctrls, decOk := OpenHostControlStatusFullWithScreen(room, hostFP, roomToken, blob)
+	return g, hos, upd, ctrls, decOk
+}
+
+// OpenHostControlStatusFullWithScreen decrypts and authenticates an opaque CtrlStatusBlob and also returns
+// the host's encrypted physical screen dimensions when present.
+func OpenHostControlStatusFullWithScreen(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, ok bool) {
+	g, hos, upd, sw, sh, ctrls, _, decOk := OpenHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, blob)
+	return g, hos, upd, sw, sh, ctrls, decOk
+}
+
+// OpenHostControlStatusFullWithScreenAndDenied decrypts an opaque CtrlStatusBlob and returns host metadata,
+// screen dimensions, active controllers, and denied client short fingerprints.
+func OpenHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	wire, err := base64.RawStdEncoding.DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", false, nil, false
+		return 0, "", false, 0, 0, nil, nil, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -191,13 +256,9 @@ func OpenHostControlStatusFull(room, hostFP, roomToken, blob string) (gen uint64
 		if proto != "stream" && proto != "rdp" {
 			proto = "stream"
 		}
-		cleanFP := strings.ToLower(NormalizeFingerprint(c.ClientFP))
-		if len(cleanFP) > 16 {
-			cleanFP = cleanFP[:16]
-		}
 		out = append(out, RemoteControllerInfo{
 			SessionID:   strings.TrimSpace(c.SessionID),
-			ClientFP:    cleanFP,
+			ClientFP:    normalizeShortStatusFP(c.ClientFP),
 			DeviceName:  SanitizeDeviceName(c.DeviceName),
 			DeviceType:  strings.ToLower(strings.TrimSpace(c.DeviceType)),
 			HostOS:      NormalizeHostOS(c.HostOS),
@@ -205,7 +266,20 @@ func OpenHostControlStatusFull(room, hostFP, roomToken, blob string) (gen uint64
 			StartedAtMs: c.StartedAtMs,
 		})
 	}
-	return payload.G, NormalizeHostOS(payload.H), payload.U, out, true
+	var deniedOut []string
+	if len(payload.D) > 0 {
+		deniedOut = make([]string, 0, len(payload.D))
+		for _, fp := range payload.D {
+			if clean := normalizeShortStatusFP(fp); clean != "" {
+				deniedOut = append(deniedOut, clean)
+			}
+		}
+	}
+	sw, sh := payload.SW, payload.SH
+	if sw <= 0 || sh <= 0 {
+		sw, sh = 0, 0
+	}
+	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, true
 }
 
 func minInt(a, b int) int {

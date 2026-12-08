@@ -184,6 +184,140 @@ public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
     }
 }
 
+public enum AndroidResolutionWireMode {
+    public static let none = 0
+    public static let auto = 1
+    public static let tier1280 = 2
+    public static let tier1920 = 3
+    public static let tier2560 = 4
+    public static let native = 5
+}
+
+public struct AndroidResolutionOption: Equatable, Sendable {
+    public let mode: String
+    public let width: Int
+    public let height: Int
+
+    public init(mode: String, width: Int, height: Int) {
+        self.mode = mode
+        self.width = width
+        self.height = height
+    }
+}
+
+public func normalizeAndroidResolutionMode(_ raw: String?) -> String {
+    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch s {
+    case "1280", "720", "720p":
+        return "1280"
+    case "1920", "1080", "1080p":
+        return "1920"
+    case "2560", "2k", "1440p":
+        return "2560"
+    case "native":
+        return "native"
+    default:
+        return "auto"
+    }
+}
+
+public func wireCodeForAndroidResolutionMode(_ raw: String?) -> Int {
+    switch normalizeAndroidResolutionMode(raw) {
+    case "1280":
+        return AndroidResolutionWireMode.tier1280
+    case "1920":
+        return AndroidResolutionWireMode.tier1920
+    case "2560":
+        return AndroidResolutionWireMode.tier2560
+    case "native":
+        return AndroidResolutionWireMode.native
+    default:
+        return AndroidResolutionWireMode.auto
+    }
+}
+
+public func computeAndroidTierDimensions(
+    screenWidth: Int,
+    screenHeight: Int,
+    mode: String?
+) -> (width: Int, height: Int) {
+    let norm = normalizeAndroidResolutionMode(mode)
+    if norm == "auto" { return (0, 0) }
+    if screenWidth <= 0 || screenHeight <= 0 {
+        switch norm {
+        case "1280": return (1280, 720)
+        case "1920": return (1920, 1080)
+        case "2560": return (2560, 1440)
+        case "native": return (3840, 2160)
+        default: return (0, 0)
+        }
+    }
+    func align16(_ v: Int) -> Int {
+        let safe = max(240, v)
+        return max(256, ((safe + 8) / 16) * 16)
+    }
+    func alignEven(_ v: Int) -> Int {
+        return max(256, max(256, v) & ~1)
+    }
+    let rawW = max(240, screenWidth)
+    let rawH = max(240, screenHeight)
+    if norm == "native" {
+        return (alignEven(rawW), alignEven(rawH))
+    }
+    let portrait = rawH >= rawW
+    let physShort = min(rawW, rawH)
+    let physLong = max(rawW, rawH)
+    let tierLong = (norm == "1280") ? 1280 : ((norm == "2560") ? 2560 : 1920)
+    let effLong = max(min(480, physLong), min(physLong, tierLong))
+    if effLong >= physLong {
+        return (alignEven(rawW), alignEven(rawH))
+    }
+    func roundToEven(_ v: Double) -> Int {
+        return max(256, Int((v / 2.0).rounded()) * 2)
+    }
+    let scaledLong = roundToEven(Double(effLong))
+    let scaledShort = roundToEven(Double(physShort) * Double(scaledLong) / Double(physLong))
+    return portrait ? (scaledShort, scaledLong) : (scaledLong, scaledShort)
+}
+
+public func resolveEffectiveAndroidOptionMode(
+    _ raw: String?,
+    screenWidth: Int,
+    screenHeight: Int
+) -> String {
+    let norm = normalizeAndroidResolutionMode(raw)
+    guard norm == "1280" || norm == "1920" || norm == "2560",
+          screenWidth > 0, screenHeight > 0 else {
+        return norm
+    }
+    let physLong = max(screenWidth, screenHeight)
+    let tierLong = (norm == "1280") ? 1280 : ((norm == "2560") ? 2560 : 1920)
+    return physLong <= tierLong ? "native" : norm
+}
+
+public func buildAndroidResolutionOptions(
+    screenWidth: Int,
+    screenHeight: Int
+) -> [AndroidResolutionOption] {
+    let hasKnown = screenWidth > 0 && screenHeight > 0
+    let physLong = hasKnown ? max(screenWidth, screenHeight) : 0
+    var opts: [AndroidResolutionOption] = [
+        AndroidResolutionOption(mode: "auto", width: 0, height: 0)
+    ]
+    for (modeKey, tierLong) in [("1280", 1280), ("1920", 1920), ("2560", 2560)] {
+        if hasKnown && physLong <= tierLong { continue }
+        let dims = computeAndroidTierDimensions(screenWidth: screenWidth, screenHeight: screenHeight, mode: modeKey)
+        opts.append(AndroidResolutionOption(mode: modeKey, width: dims.width, height: dims.height))
+    }
+    let nat = computeAndroidTierDimensions(screenWidth: screenWidth, screenHeight: screenHeight, mode: "native")
+    opts.append(AndroidResolutionOption(
+        mode: "native",
+        width: hasKnown ? nat.width : 0,
+        height: hasKnown ? nat.height : 0
+    ))
+    return opts
+}
+
 public struct ViewerConfig: Codable, Equatable, Sendable {
     public var ctrlAddr: String = ""
     public var ctrlToken: String = ""
@@ -201,6 +335,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var transportMode: String = ""
     public var width: Int = 0
     public var height: Int = 0
+    public var hostScreenWidth: Int = 0
+    public var hostScreenHeight: Int = 0
+    public var androidResolutionMode: String?
     public var scalePercent: Int = 0
     public var fullscreen: Bool = false
     public var redirectAudio: Bool = true
@@ -215,6 +352,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var autoUnlockWindows: Bool = true
     public var lockOnDisconnect: Bool = false
     public var blockHostInput: Bool = false
+    public var androidKeepUnlocked: Bool = false
+    public var androidDimScreen: Bool = false
     public var themeMode: String?
     public var lightTheme: Bool = false
     public var portForwards: [ViewerPortForwardRule]?
@@ -238,6 +377,18 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "darwin"
     }
 
+    public var isHostAndroid: Bool {
+        (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "android"
+    }
+
+    public var isHostWindows: Bool {
+        !isHostDarwin && !isHostAndroid
+    }
+
+    public var isStreamOnlyHost: Bool {
+        isHostDarwin || isHostAndroid
+    }
+
     public mutating func applyInitDefaultsIfNeeded() {
         if streamFps < 15 || streamFps > 120 { streamFps = 60 }
         if targetBitrateMbps < 0 { targetBitrateMbps = 0 }
@@ -248,15 +399,22 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         if !useVirtualDisplay {
             privacyScreen = false
         }
+        if isHostAndroid {
+            androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
+        } else {
+            androidKeepUnlocked = false
+            androidDimScreen = false
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
         case ctrlAddr, ctrlToken, profileId, profileName, hostOs, sessionProtocol
         case host, port, username, domain, password, unlockPassword, authToken
-        case transportMode, width, height, scalePercent, fullscreen
+        case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode
+        case scalePercent, fullscreen
         case redirectAudio, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
-        case autoUnlockWindows, lockOnDisconnect, blockHostInput, themeMode, lightTheme
+        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
         case enableCursorCache, swapCmdCtrl
@@ -280,6 +438,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         transportMode = (try? c.decodeIfPresent(String.self, forKey: .transportMode)) ?? ""
         width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 0
         height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 0
+        hostScreenWidth = (try? c.decodeIfPresent(Int.self, forKey: .hostScreenWidth)) ?? 0
+        hostScreenHeight = (try? c.decodeIfPresent(Int.self, forKey: .hostScreenHeight)) ?? 0
+        androidResolutionMode = try? c.decodeIfPresent(String.self, forKey: .androidResolutionMode)
         scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
         fullscreen = (try? c.decodeIfPresent(Bool.self, forKey: .fullscreen)) ?? false
         redirectAudio = (try? c.decodeIfPresent(Bool.self, forKey: .redirectAudio)) ?? true
@@ -294,6 +455,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         autoUnlockWindows = (try? c.decodeIfPresent(Bool.self, forKey: .autoUnlockWindows)) ?? true
         lockOnDisconnect = (try? c.decodeIfPresent(Bool.self, forKey: .lockOnDisconnect)) ?? false
         blockHostInput = (try? c.decodeIfPresent(Bool.self, forKey: .blockHostInput)) ?? false
+        androidKeepUnlocked = (try? c.decodeIfPresent(Bool.self, forKey: .androidKeepUnlocked)) ?? false
+        androidDimScreen = (try? c.decodeIfPresent(Bool.self, forKey: .androidDimScreen)) ?? false
         themeMode = try? c.decodeIfPresent(String.self, forKey: .themeMode)
         lightTheme = (try? c.decodeIfPresent(Bool.self, forKey: .lightTheme)) ?? false
         portForwards = try? c.decodeIfPresent([ViewerPortForwardRule].self, forKey: .portForwards)
@@ -365,6 +528,9 @@ public struct ViewerTelemetry: Equatable, Sendable {
 public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var width: Int?
     public var height: Int?
+    public var hostScreenWidth: Int?
+    public var hostScreenHeight: Int?
+    public var androidResolutionMode: String?
     public var scalePercent: Int?
     public var streamFps: Int?
     public var targetBitrateMbps: Int?
@@ -375,6 +541,8 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var redirectClipboard: Bool?
     public var lockOnDisconnect: Bool?
     public var blockHostInput: Bool?
+    public var androidKeepUnlocked: Bool?
+    public var androidDimScreen: Bool?
 }
 
 public enum ViewerControlInboundMessage: Equatable, Sendable {
@@ -441,6 +609,9 @@ private struct RawControlEnvelope: Decodable {
     // stream_config
     var width: Int?
     var height: Int?
+    var hostScreenWidth: Int?
+    var hostScreenHeight: Int?
+    var androidResolutionMode: String?
     var scalePercent: Int?
     var streamFps: Int?
     var targetBitrateMbps: Int?
@@ -451,6 +622,8 @@ private struct RawControlEnvelope: Decodable {
     var redirectClipboard: Bool?
     var lockOnDisconnect: Bool?
     var blockHostInput: Bool?
+    var androidKeepUnlocked: Bool?
+    var androidDimScreen: Bool?
 }
 
 public enum ViewerControlCodec {
@@ -519,6 +692,9 @@ public enum ViewerControlCodec {
             return .streamConfig(ViewerStreamConfigPayload(
                 width: raw.width,
                 height: raw.height,
+                hostScreenWidth: raw.hostScreenWidth,
+                hostScreenHeight: raw.hostScreenHeight,
+                androidResolutionMode: raw.androidResolutionMode,
                 scalePercent: raw.scalePercent,
                 streamFps: raw.streamFps,
                 targetBitrateMbps: raw.targetBitrateMbps,
@@ -528,7 +704,9 @@ public enum ViewerControlCodec {
                 redirectAudio: raw.redirectAudio,
                 redirectClipboard: raw.redirectClipboard,
                 lockOnDisconnect: raw.lockOnDisconnect,
-                blockHostInput: raw.blockHostInput
+                blockHostInput: raw.blockHostInput,
+                androidKeepUnlocked: raw.androidKeepUnlocked,
+                androidDimScreen: raw.androidDimScreen
             ))
 
         case "route_switch_failed", "port_forwards_failed", "file_transfer_notice":
@@ -657,6 +835,16 @@ public struct ViewerSessionEndedInfo: Equatable, Sendable {
     public let by: String
 }
 
+public struct ViewerHostAwaitingConsentInfo: Equatable, Sendable {
+    public let hostName: String
+    public let timeoutSec: Int
+
+    public init(hostName: String = "", timeoutSec: Int = 45) {
+        self.hostName = hostName
+        self.timeoutSec = timeoutSec
+    }
+}
+
 public enum ViewerWireCodec {
     public static func encodeVideoConfig(
         width: Int,
@@ -670,9 +858,18 @@ public enum ViewerWireCodec {
         redirectAudio: Bool,
         lockOnDisconnect: Bool,
         streamScalePercent: Int,
-        blockHostInput: Bool = false
+        blockHostInput: Bool = false,
+        androidResolutionMode: Int = AndroidResolutionWireMode.none
     ) -> Data {
-        let clamped = clampSymmetricStreamEnvelope(width: width, height: height)
+        let isAndroidWire = (androidResolutionMode != AndroidResolutionWireMode.none)
+        let clamped: (width: Int, height: Int)
+        if isAndroidWire {
+            let cw = width == 0 ? 0 : min(max(width & ~1, 256), 3840)
+            let ch = height == 0 ? 0 : min(max(height & ~1, 256), 3840)
+            clamped = (cw, ch)
+        } else {
+            clamped = clampSymmetricStreamEnvelope(width: width, height: height)
+        }
         let cfps = UInt8(min(max(fps, 15), 120))
         let cbps = UInt8(hudEffectiveBitrateMbps(bitrateMbps))
         let cscale: UInt16 = streamScalePercent <= 0 ? 0 : UInt16(min(max(streamScalePercent, 100), 300))
@@ -687,13 +884,16 @@ public enum ViewerWireCodec {
         if lockOnDisconnect { flags |= ConfigFlags.lockOnDisconnect }
         if blockHostInput { flags |= ConfigFlags.blockHostInput }
 
-        var out = Data(capacity: 9)
+        var out = Data(capacity: isAndroidWire ? 10 : 9)
         writeUInt16BE(UInt16(clamped.width), into: &out)
         writeUInt16BE(UInt16(clamped.height), into: &out)
         out.append(cfps)
         out.append(cbps)
         out.append(flags)
         writeUInt16BE(cscale, into: &out)
+        if isAndroidWire {
+            out.append(UInt8(min(max(androidResolutionMode, 0), 255)))
+        }
         return out
     }
 
@@ -840,6 +1040,37 @@ public enum ViewerWireCodec {
         )
     }
 
+    private struct RawHostAwaitingConsent: Decodable {
+        var host: String?
+        var timeoutSec: Int?
+    }
+
+    public static func parseHostAwaitingConsent(_ data: Data) -> ViewerHostAwaitingConsentInfo {
+        guard let decoded = try? JSONDecoder().decode(RawHostAwaitingConsent.self, from: data) else {
+            return ViewerHostAwaitingConsentInfo()
+        }
+        let cleanHost = (decoded.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sec = min(max(decoded.timeoutSec ?? 45, 10), 120)
+        return ViewerHostAwaitingConsentInfo(hostName: cleanHost, timeoutSec: sec)
+    }
+
+    public static func normalizeSessionEndedReason(_ reason: String) -> String {
+        switch reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "taken_over":
+            return "taken_over"
+        case "consent_rejected":
+            return "consent_rejected"
+        case "consent_timeout":
+            return "consent_timeout"
+        case "host_locked":
+            return "host_locked"
+        case "control_denied":
+            return "control_denied"
+        default:
+            return "kicked"
+        }
+    }
+
     private struct RawSessionEnded: Decodable {
         var reason: String?
         var by: String?
@@ -847,17 +1078,27 @@ public enum ViewerWireCodec {
 
     public static func parseSessionEnded(_ data: Data) -> ViewerSessionEndedInfo {
         if let decoded = try? JSONDecoder().decode(RawSessionEnded.self, from: data) {
-            let normReason = decoded.reason == "taken_over" ? "taken_over" : "kicked"
+            let normReason = normalizeSessionEndedReason(decoded.reason ?? "")
             return ViewerSessionEndedInfo(reason: normReason, by: decoded.by ?? "")
         }
         return ViewerSessionEndedInfo(reason: "kicked", by: "")
     }
 
     public static func formatSessionEndedMessage(reason: String, by: String) -> String {
-        if reason == "taken_over" {
+        switch normalizeSessionEndedReason(reason) {
+        case "taken_over":
             return by.isEmpty ? "当前远控已被其他设备接管" : "当前远控已被 \(by) 接管"
+        case "consent_rejected":
+            return by.isEmpty ? "对方拒绝了屏幕共享授权" : "\(by) 拒绝了屏幕共享授权"
+        case "consent_timeout":
+            return by.isEmpty ? "等待对方确认屏幕共享超时" : "等待 \(by) 确认屏幕共享超时"
+        case "host_locked":
+            return by.isEmpty ? "被控端已锁屏，无法启用屏幕共享" : "\(by) 已锁屏，无法启用屏幕共享"
+        case "control_denied":
+            return by.isEmpty ? "对方未允许你控制此设备" : "\(by) 未允许你控制此设备"
+        default:
+            return by.isEmpty ? "当前远控已被远程断开" : "当前远控已被 \(by) 远程断开"
         }
-        return by.isEmpty ? "当前远控已被远程断开" : "当前远控已被 \(by) 远程断开"
     }
 
     public static let keyFlagDown: UInt8 = 0x01
@@ -1044,7 +1285,7 @@ public struct ViewerShortcutEscapeState: Sendable {
 
 public func clampSymmetricStreamEnvelope(width rw: Int, height rh: Int) -> (width: Int, height: Int) {
     let portrait = (rh > rw && rw <= 2400)
-    let minW = 640
+    let minW = portrait ? 360 : 640
     let maxW = portrait ? 2400 : 3840
     let minH = portrait ? 640 : 480
     let maxH = portrait ? 3840 : 2400
@@ -2237,13 +2478,20 @@ public func resolveLockedWindowAspectSize(
     streamWidth: Int,
     streamHeight: Int,
     hasVideoInfo: Bool,
-    isAdaptingResolution: Bool
+    isAdaptingResolution: Bool,
+    lockToStreamAspectWhenDynamic: Bool = false
 ) -> (width: Int, height: Int)? {
-    guard configWidth > 0 && configHeight > 0 else { return nil }
+    let hasFixedConfig = configWidth > 0 && configHeight > 0
+    if !hasFixedConfig && !lockToStreamAspectWhenDynamic {
+        return nil
+    }
     if hasVideoInfo && !isAdaptingResolution && streamWidth > 0 && streamHeight > 0 {
         return (streamWidth, streamHeight)
     }
-    return (configWidth, configHeight)
+    if hasFixedConfig {
+        return (configWidth, configHeight)
+    }
+    return nil
 }
 
 /// Snaps a windowed macOS viewer frame immediately to match the locked content aspect ratio
@@ -2764,18 +3012,51 @@ public func hudBuildWaitModalPresentation(
             capsuleText: "被控端更新中..."
         )
     case let .sessionEnded(reason, by, msg):
-        let isTakenOver = (reason == "taken_over")
-        let fallbackSub = ViewerWireCodec.formatSessionEndedMessage(reason: reason, by: by)
+        let normReason = ViewerWireCodec.normalizeSessionEndedReason(reason)
+        let badgeText: String
+        let titleText: String
+        let capsuleText: String
+        switch normReason {
+        case "taken_over":
+            badgeText = "已被接管"
+            titleText = "当前远控已被接管"
+            capsuleText = "连接已被接管"
+        case "consent_rejected":
+            badgeText = "未获授权"
+            titleText = "未开启屏幕共享"
+            capsuleText = "未获共享授权"
+        case "consent_timeout":
+            badgeText = "请求超时"
+            titleText = "等待确认超时"
+            capsuleText = "等待确认超时"
+        case "host_locked":
+            badgeText = "设备锁屏"
+            titleText = "被控端已锁屏"
+            capsuleText = "被控端已锁屏"
+        case "control_denied":
+            badgeText = "未允许控制"
+            titleText = "对方未允许控制"
+            capsuleText = "对方未允许控制"
+        default:
+            badgeText = "已被断开"
+            titleText = "远控连接已断开"
+            capsuleText = "连接已被断开"
+        }
+        let fallbackSub = ViewerWireCodec.formatSessionEndedMessage(reason: normReason, by: by)
+        let statusPillText = normReason == "control_denied"
+            ? "请在对方设备开启「允许控制本机」后重试"
+            : "自动重连已暂停，可手动重新接管"
+        let primaryBtnTitle = normReason == "control_denied" ? "重试连接" : "重新接管"
         return HudWaitModalPresentation(
             tone: .danger,
-            badgeText: isTakenOver ? "已被接管" : "已被断开",
-            titleText: isTakenOver ? "当前远控已被接管" : "远控连接已断开",
+            badgeText: badgeText,
+            titleText: titleText,
             subtitleText: resolveSubtitle(msg, fallback: fallbackSub),
-            statusPillText: "自动重连已暂停，可手动重新接管",
+            statusPillText: statusPillText,
             secondaryButtonTitle: "退出",
             secondaryButtonIsDanger: true,
-            primaryButtonTitle: "重新接管",
-            capsuleText: isTakenOver ? "连接已被接管" : "连接已被断开"
+            primaryButtonTitle: primaryBtnTitle,
+            capsuleText: capsuleText
         )
     }
 }

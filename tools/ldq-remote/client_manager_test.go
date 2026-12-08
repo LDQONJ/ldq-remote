@@ -2190,3 +2190,185 @@ func TestBankRetiredSessionLockedAndSnapshotPreservesTraffic(t *testing.T) {
 		t.Fatalf("expected cumulative bytes sent=2000 recv=3500000, got sent=%d recv=%d", snapAfter.BytesSent, snapAfter.BytesReceived)
 	}
 }
+
+func TestAndroidHostProfileNormalizationAndPairing(t *testing.T) {
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		HostOS:          "android",
+		SessionProtocol: SessionProtocolRDP,
+		TunnelRoom:      "phone-1",
+	})
+	if prof.HostOS != "android" {
+		t.Fatalf("expected hostOs=android, got %q", prof.HostOS)
+	}
+	if prof.SessionProtocol != SessionProtocolDirectStream {
+		t.Fatalf("expected SessionProtocolDirectStream for android host, got %q", prof.SessionProtocol)
+	}
+
+	merged, created := mergePairedRemoteProfile(nil, &tunnel.PairHostResult{
+		HostFingerprint: strings.Repeat("AB", 32),
+		Room:            "pixel-room",
+		Token:           "tok-1",
+		HostOS:          "android",
+		ServerPort:      34880,
+		TargetPort:      3389,
+		StreamPort:      34890,
+	})
+	if len(merged) != 1 {
+		t.Fatalf("expected 1 merged profile, got %d", len(merged))
+	}
+	if created.HostOS != "android" || created.SessionProtocol != SessionProtocolDirectStream {
+		t.Fatalf("unexpected android paired profile metadata: %+v", created)
+	}
+	if created.Fullscreen || created.DynamicResolution || created.UseVirtualDisplay || created.AutoUnlockWindows {
+		t.Fatalf("expected non-fullscreen/non-dynamic/non-vdd defaults for paired android host, got %+v", created)
+	}
+
+	// Paired host with physical screen metadata propagates dimensions and keeps auto mode by default.
+	merged2, created2 := mergePairedRemoteProfile(nil, &tunnel.PairHostResult{
+		HostFingerprint: strings.Repeat("CD", 32),
+		Room:            "s23-room",
+		Token:           "tok-2",
+		HostOS:          "android",
+		ScreenWidth:     1440,
+		ScreenHeight:    3088,
+		ServerPort:      34880,
+		TargetPort:      3389,
+		StreamPort:      34890,
+	})
+	if len(merged2) != 1 || created2.HostScreenWidth != 1440 || created2.HostScreenHeight != 3088 {
+		t.Fatalf("expected HostScreenWidth=1440 HostScreenHeight=3088, got %+v", created2)
+	}
+	if created2.AndroidResolutionMode != AndroidResModeAuto || created2.Width != 0 || created2.Height != 0 {
+		t.Fatalf("expected default auto tier with 0x0 on paired android profile, got %+v", created2)
+	}
+}
+
+func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
+	if got := NormalizeAndroidResolutionMode("2k"); got != AndroidResMode2560 {
+		t.Fatalf("expected 2k -> 2560, got %q", got)
+	}
+	if got := NormalizeAndroidResolutionMode("1080p"); got != AndroidResMode1920 {
+		t.Fatalf("expected 1080p -> 1920, got %q", got)
+	}
+	if got := NormalizeAndroidResolutionMode(""); got != AndroidResModeAuto {
+		t.Fatalf("expected empty -> auto, got %q", got)
+	}
+
+	w1280, h1280 := ComputeAndroidTierDimensions(1440, 3088, "1280")
+	if w1280 != 596 || h1280 != 1280 {
+		t.Fatalf("1440x3088 @ 1280 = %dx%d, want 596x1280", w1280, h1280)
+	}
+	w1920, h1920 := ComputeAndroidTierDimensions(1440, 3088, "1920")
+	if w1920 != 896 || h1920 != 1920 {
+		t.Fatalf("1440x3088 @ 1920 = %dx%d, want 896x1920", w1920, h1920)
+	}
+	w2560, h2560 := ComputeAndroidTierDimensions(1440, 3088, "2560")
+	if w2560 != 1194 || h2560 != 2560 {
+		t.Fatalf("1440x3088 @ 2560 = %dx%d, want 1194x2560", w2560, h2560)
+	}
+	wNat, hNat := ComputeAndroidTierDimensions(1440, 3088, "native")
+	if wNat != 1440 || hNat != 3088 {
+		t.Fatalf("1440x3088 @ native = %dx%d, want 1440x3088", wNat, hNat)
+	}
+	wFhdNat, hFhdNat := ComputeAndroidTierDimensions(1080, 2400, "2560")
+	if wFhdNat != 1080 || hFhdNat != 2400 {
+		t.Fatalf("1080x2400 @ 2560 = %dx%d, want 1080x2400", wFhdNat, hFhdNat)
+	}
+
+	normFixed := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                    "andr-1",
+		Name:                  "S23 Ultra",
+		SessionProtocol:       SessionProtocolDirectStream,
+		TransportMode:         TransportP2PFirst,
+		TunnelServer:          "203.0.113.10",
+		TunnelPort:            34880,
+		TunnelRoom:            "s23-room",
+		TunnelToken:           "tok",
+		HostOS:                "android",
+		HostScreenWidth:       1440,
+		HostScreenHeight:      3088,
+		AndroidResolutionMode: "1920",
+		AndroidKeepUnlocked:   true,
+		AndroidDimScreen:      true,
+	})
+	if normFixed.Width != 896 || normFixed.Height != 1920 {
+		t.Fatalf("expected normalized fixed android tier 896x1920, got %dx%d", normFixed.Width, normFixed.Height)
+	}
+	if !normFixed.AndroidKeepUnlocked || !normFixed.AndroidDimScreen {
+		t.Fatalf("expected Android toggles to stay enabled after normalization: %+v", normFixed)
+	}
+
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	if _, err := app.SaveRemoteProfile(normFixed); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	initP := buildViewerInitPayload(normFixed, "127.0.0.1", 55001, "127.0.0.1:1234", "tok")
+	if initP.HostScreenWidth != 1440 || initP.HostScreenHeight != 3088 || initP.AndroidResolutionMode != "1920" ||
+		!initP.AndroidKeepUnlocked || !initP.AndroidDimScreen {
+		t.Fatalf("unexpected Android viewer init payload: %+v", initP)
+	}
+
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		t.Fatalf("startViewerControlBridge: %v", err)
+	}
+	defer bridge.Close()
+	active := &activeClientSession{profile: normFixed, viewerBridge: bridge, usingBuiltIn: true}
+	app.clientMu.Lock()
+	app.activeClient = active
+	app.clientMu.Unlock()
+	bridge.bindSession(active)
+
+	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial viewer bridge: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":1440,"height":3088,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"native","scalePercent":0,"fullscreen":false,"interceptSystemKeys":true,"androidKeepUnlocked":true,"androidDimScreen":false}` + "\n"))
+	time.Sleep(120 * time.Millisecond)
+
+	saved, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("loadRemoteProfiles: len=%d err=%v", len(saved), err)
+	}
+	if saved[0].AndroidResolutionMode != "native" || saved[0].Width != 1440 || saved[0].Height != 3088 {
+		t.Fatalf("expected save_display to persist android native 1440x3088, got %+v", saved[0])
+	}
+	if !saved[0].AndroidKeepUnlocked || saved[0].AndroidDimScreen {
+		t.Fatalf("expected save_display to persist Android toggles (keep=true, dim=false), got %+v", saved[0])
+	}
+}
+
+func TestActiveSessionTransientNoticeExpiresAndClears(t *testing.T) {
+	sess := &activeClientSession{
+		profile: RemoteHostProfile{ID: "p-notice", Name: "S25U"},
+	}
+
+	sess.setTransientNoticeLocked("已重新建立串流传输链路", 4*time.Second)
+	now := time.Now()
+	if got := sess.effectiveNoticeLocked(now); got != "已重新建立串流传输链路" {
+		t.Fatalf("expected transient notice immediately visible, got %q", got)
+	}
+	if got := sess.effectiveNoticeLocked(now.Add(5 * time.Second)); got != "" {
+		t.Fatalf("expected transient notice expired after TTL, got %q", got)
+	}
+
+	// Clearing via empty notice drops any lingering disruption banner immediately.
+	sess.setTransientNoticeLocked("网络波动，正在尝试恢复", 6*time.Second)
+	sess.setTransientNoticeLocked("", 4*time.Second)
+	if got := sess.effectiveNoticeLocked(time.Now()); got != "" {
+		t.Fatalf("expected empty notice clear, got %q", got)
+	}
+
+	// Persistent sessionEnded notice must not auto-expire.
+	sess.sessionEnded = true
+	sess.setTransientNoticeLocked("当前远控已被接管", 0)
+	if got := sess.effectiveNoticeLocked(time.Now().Add(time.Hour)); got != "当前远控已被接管" {
+		t.Fatalf("expected persistent sessionEnded notice preserved, got %q", got)
+	}
+}

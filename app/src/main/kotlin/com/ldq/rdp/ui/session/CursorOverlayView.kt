@@ -19,6 +19,8 @@ import kotlin.math.roundToInt
 class CursorOverlayView(context: Context) : View(context) {
   @Volatile
   private var state = CursorVisualState(visible = false)
+  @Volatile
+  private var suppressedByDirectTouch: Boolean = false
   private var remoteScalePercent: Int = 0
   private var lastMeasuredBitmap: Bitmap? = null
   private var measuredArrowHeightCapPx: Float? = null
@@ -41,6 +43,13 @@ class CursorOverlayView(context: Context) : View(context) {
   init {
     isClickable = false
     isFocusable = false
+  }
+
+  fun setSuppressedByDirectTouch(suppressed: Boolean) {
+    if (suppressedByDirectTouch != suppressed) {
+      suppressedByDirectTouch = suppressed
+      postInvalidateOnAnimation()
+    }
   }
 
   fun setRemoteScalePercent(scalePercent: Int) {
@@ -83,7 +92,7 @@ class CursorOverlayView(context: Context) : View(context) {
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     val s = state
-    if (!s.visible || width <= 0 || height <= 0) return
+    if (suppressedByDirectTouch || !s.visible || width <= 0 || height <= 0) return
 
     val scaleX = width.toFloat() / s.desktopWidth.coerceAtLeast(1)
     val scaleY = height.toFloat() / s.desktopHeight.coerceAtLeast(1)

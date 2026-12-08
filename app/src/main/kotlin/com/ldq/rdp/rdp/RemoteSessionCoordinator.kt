@@ -1,6 +1,7 @@
 package com.ldq.rdp.rdp
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Handler
@@ -8,6 +9,7 @@ import android.os.Looper
 import android.provider.Settings
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.input.PointerCaptureController
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.SessionProtocol
@@ -15,6 +17,7 @@ import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.ui.session.FloatingSessionOverlay
 import com.ldq.rdp.ui.session.FloatingSessionService
 import com.ldq.rdp.ui.session.FullscreenTransitionBridgeOverlay
+import com.ldq.rdp.ui.session.InteractiveAndroidFloatingWindow
 import com.ldq.rdp.ui.session.RemoteSessionActivity
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -43,6 +46,169 @@ object FloatingWindowGeometry {
     val targetY: Int,
     val dockEdge: DockEdge,
   )
+
+  data class WindowBounds(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+  )
+
+  data class PopupWindowSize(
+    val windowWidth: Int,
+    val windowHeight: Int,
+    val videoWidth: Int,
+    val videoHeight: Int,
+  )
+
+  fun shouldDefaultOpenAndroidInPopup(
+    isAndroidHost: Boolean,
+    smallestScreenWidthDp: Int,
+    hasOverlayPermission: Boolean,
+  ): Boolean = isAndroidHost && smallestScreenWidthDp >= 600 && hasOverlayPermission
+
+  fun computeAndroidPopupSize(
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    density: Float,
+    remoteWidth: Int,
+    remoteHeight: Int,
+    chromeHeightPx: Int,
+    preferredHeightFraction: Float = 0.74f,
+  ): PopupWindowSize {
+    val safeScreenW = screenWidthPx.coerceAtLeast(320)
+    val safeScreenH = screenHeightPx.coerceAtLeast(320)
+    val safeDensity = density.coerceAtLeast(1f)
+    val safeChrome = chromeHeightPx.coerceAtLeast(0)
+    val aspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+
+    val minW = (200f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.86f).roundToInt())
+    val maxW = (safeScreenW * 0.86f).roundToInt().coerceAtLeast(minW)
+    val usableH = (safeScreenH - (32f * safeDensity).roundToInt())
+      .coerceAtLeast((260f * safeDensity).roundToInt())
+      .coerceAtMost(safeScreenH)
+    val minVideoH = (160f * safeDensity).roundToInt().coerceAtMost((usableH - safeChrome).coerceAtLeast(80))
+    val maxVideoH = (usableH - safeChrome).coerceAtLeast(minVideoH)
+
+    val effectiveFraction = if (safeScreenW >= safeScreenH) {
+      preferredHeightFraction.coerceIn(0.38f, 0.90f)
+    } else {
+      preferredHeightFraction.coerceIn(0.38f, 0.78f)
+    }
+    val desiredTotalH = (safeScreenH * effectiveFraction).roundToInt().coerceIn(safeChrome + minVideoH, usableH)
+    var videoH = (desiredTotalH - safeChrome).coerceIn(minVideoH, maxVideoH)
+    var videoW = (videoH * aspect).roundToInt()
+
+    if (videoW > maxW) {
+      videoW = maxW
+      videoH = (videoW / aspect).roundToInt().coerceIn(minVideoH, maxVideoH)
+      videoW = (videoH * aspect).roundToInt().coerceIn(minW, maxW)
+    } else if (videoW < minW) {
+      videoW = minW
+      videoH = (videoW / aspect).roundToInt()
+      if (videoH > maxVideoH) {
+        videoH = maxVideoH
+        videoW = (videoH * aspect).roundToInt().coerceIn(120, maxW)
+      }
+    }
+    val winW = videoW.coerceAtLeast(120)
+    val winH = (videoH + safeChrome).coerceAtMost(usableH).coerceAtLeast(120)
+    return PopupWindowSize(
+      windowWidth = winW,
+      windowHeight = winH,
+      videoWidth = winW,
+      videoHeight = (winH - safeChrome).coerceAtLeast(1),
+    )
+  }
+
+  fun computeResizedPopupSize(
+    startVideoWidthPx: Int,
+    deltaXPx: Float,
+    deltaYPx: Float,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    density: Float,
+    remoteWidth: Int,
+    remoteHeight: Int,
+    chromeHeightPx: Int,
+  ): PopupWindowSize {
+    val safeScreenW = screenWidthPx.coerceAtLeast(320)
+    val safeScreenH = screenHeightPx.coerceAtLeast(320)
+    val safeDensity = density.coerceAtLeast(1f)
+    val safeChrome = chromeHeightPx.coerceAtLeast(0)
+    val aspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+
+    val minW = (200f * safeDensity).roundToInt().coerceAtMost((safeScreenW * 0.86f).roundToInt())
+    val maxW = (safeScreenW * 0.86f).roundToInt().coerceAtLeast(minW)
+    val usableH = (safeScreenH - (32f * safeDensity).roundToInt())
+      .coerceAtLeast((260f * safeDensity).roundToInt())
+      .coerceAtMost(safeScreenH)
+    val minVideoH = (160f * safeDensity).roundToInt().coerceAtMost((usableH - safeChrome).coerceAtLeast(80))
+    val maxVideoH = (usableH - safeChrome).coerceAtLeast(minVideoH)
+
+    val deltaFromH = deltaYPx * aspect
+    val effectiveDeltaW = if (kotlin.math.abs(deltaXPx) >= kotlin.math.abs(deltaFromH)) deltaXPx else deltaFromH
+    var videoW = (startVideoWidthPx + effectiveDeltaW).roundToInt().coerceIn(minW, maxW)
+    var videoH = (videoW / aspect).roundToInt()
+    if (videoH > maxVideoH) {
+      videoH = maxVideoH
+      videoW = (videoH * aspect).roundToInt().coerceIn(minW, maxW)
+    } else if (videoH < minVideoH) {
+      videoH = minVideoH
+      videoW = (videoH * aspect).roundToInt().coerceIn(minW, maxW)
+    }
+    videoH = (videoW / aspect).roundToInt().coerceIn(minVideoH, maxVideoH)
+    val winH = (videoH + safeChrome).coerceAtMost(usableH)
+    return PopupWindowSize(
+      windowWidth = videoW.coerceAtLeast(120),
+      windowHeight = winH.coerceAtLeast(120),
+      videoWidth = videoW.coerceAtLeast(120),
+      videoHeight = (winH - safeChrome).coerceAtLeast(1),
+    )
+  }
+
+  fun computeCompactDockBounds(
+    edge: DockEdge,
+    anchorCenterY: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    density: Float,
+  ): WindowBounds {
+    val safeDensity = density.coerceAtLeast(1f)
+    val pillW = (34f * safeDensity).roundToInt().coerceAtLeast(24)
+    val pillH = (92f * safeDensity).roundToInt().coerceAtLeast(60)
+    val marginY = (12f * safeDensity).roundToInt()
+    val minY = topInsetPx.coerceAtLeast(marginY)
+    val maxY = (screenHeightPx - pillH - bottomInsetPx.coerceAtLeast(marginY)).coerceAtLeast(minY)
+    val targetX = if (edge == DockEdge.LEFT) 0 else (screenWidthPx - pillW).coerceAtLeast(0)
+    val targetY = (anchorCenterY - pillH / 2).coerceIn(minY, maxY)
+    return WindowBounds(x = targetX, y = targetY, width = pillW, height = pillH)
+  }
+
+  fun computeRestoredBoundsFromDock(
+    edge: DockEdge,
+    pillCenterY: Int,
+    expandedWidth: Int,
+    expandedHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    marginPx: Int,
+  ): WindowBounds {
+    val safeW = expandedWidth.coerceAtMost(screenWidthPx).coerceAtLeast(120)
+    val safeH = expandedHeight.coerceAtMost(screenHeightPx).coerceAtLeast(120)
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val minX = safeMargin
+    val maxX = (screenWidthPx - safeW - safeMargin).coerceAtLeast(minX)
+    val minY = topInsetPx.coerceAtLeast(safeMargin)
+    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(safeMargin)).coerceAtLeast(minY)
+    val targetX = if (edge == DockEdge.LEFT) minX else maxX
+    val targetY = (pillCenterY - safeH / 2).coerceIn(minY, maxY)
+    return WindowBounds(x = targetX, y = targetY, width = safeW, height = safeH)
+  }
 
   fun defaultPeekWidthPx(density: Float): Int = (28f * density.coerceAtLeast(1f)).roundToInt()
 
@@ -218,6 +384,7 @@ object RemoteSessionCoordinator {
     val pointerController: PointerCaptureController,
     val desktopSizeFlow: MutableStateFlow<Pair<Int, Int>>,
     val scope: CoroutineScope,
+    val repository: ProfileRepository,
     val isExtendMode: Boolean = false,
   )
 
@@ -230,8 +397,8 @@ object RemoteSessionCoordinator {
   private val lock = Any()
 
   @Volatile private var currentSession: ActiveSession? = null
-  @Volatile private var overlay: FloatingSessionOverlay? = null
-  @Volatile private var pendingHandoffOverlay: FloatingSessionOverlay? = null
+  @Volatile private var overlay: FloatingOverlayHandle? = null
+  @Volatile private var pendingHandoffOverlay: FloatingOverlayHandle? = null
   @Volatile private var fullscreenBridgeOverlay: FullscreenTransitionBridgeOverlay? = null
   @Volatile private var handoffSurfaceAttached = false
   @Volatile private var activityFinishCallback: (() -> Unit)? = null
@@ -262,6 +429,12 @@ object RemoteSessionCoordinator {
 
   private val _isViewOnly = MutableStateFlow(false)
   val isViewOnly: StateFlow<Boolean> = _isViewOnly.asStateFlow()
+
+  private val _androidKeepUnlocked = MutableStateFlow(false)
+  val androidKeepUnlocked: StateFlow<Boolean> = _androidKeepUnlocked.asStateFlow()
+
+  private val _androidDimScreen = MutableStateFlow(false)
+  val androidDimScreen: StateFlow<Boolean> = _androidDimScreen.asStateFlow()
 
   private val _fullscreenTransitionSnapshot = MutableStateFlow<TransitionSnapshot?>(null)
   val fullscreenTransitionSnapshot: StateFlow<TransitionSnapshot?> =
@@ -363,16 +536,38 @@ object RemoteSessionCoordinator {
         scope.launch(Dispatchers.IO) {
           val curProfile = sessionRef.profile
           val tunnelMgr = com.ldq.rdp.tunnel.TunnelClientManager()
-          val discoveredHostOs = normalizeHostOs(tunnelMgr.getStatus(handle)?.peerHostOs)
-          if (discoveredHostOs.isNotBlank() && discoveredHostOs != normalizeHostOs(curProfile.hostOs)) {
-            repository.updateHostOs(curProfile.id, discoveredHostOs)
-            val isMac = discoveredHostOs == "darwin"
+          val tunnelSt = tunnelMgr.getStatus(handle)
+          val discoveredHostOs = normalizeHostOs(tunnelSt?.peerHostOs)
+          val discoveredSW = tunnelSt?.peerScreenWidth?.coerceAtLeast(0) ?: 0
+          val discoveredSH = tunnelSt?.peerScreenHeight?.coerceAtLeast(0) ?: 0
+          val osChanged = discoveredHostOs.isNotBlank() && discoveredHostOs != normalizeHostOs(curProfile.hostOs)
+          val screenChanged = discoveredSW > 0 && discoveredSH > 0 &&
+            (discoveredSW != curProfile.hostScreenWidth || discoveredSH != curProfile.hostScreenHeight)
+          if (osChanged || screenChanged) {
+            repository.updateHostMetadata(curProfile.id, discoveredHostOs, discoveredSW, discoveredSH)
             mainHandler.post {
+              val persisted = repository.findById(curProfile.id)
               val latest = sessionRef.profile
-              val updated = latest.copy(
-                hostOs = discoveredHostOs,
-                sessionProtocol = if (isMac) SessionProtocol.DIRECT_STREAM else latest.sessionProtocol,
-              )
+              val updated = if (persisted != null) {
+                latest.copy(
+                  hostOs = persisted.hostOs,
+                  hostScreenWidth = persisted.hostScreenWidth,
+                  hostScreenHeight = persisted.hostScreenHeight,
+                  androidResolutionMode = persisted.androidResolutionMode,
+                  sessionProtocol = persisted.sessionProtocol,
+                  width = persisted.width,
+                  height = persisted.height,
+                )
+              } else {
+                val effOs = discoveredHostOs.ifBlank { normalizeHostOs(latest.hostOs) }
+                val isStreamOnly = effOs == "darwin" || effOs == "android"
+                latest.copy(
+                  hostOs = effOs,
+                  hostScreenWidth = if (discoveredSW > 0) discoveredSW else latest.hostScreenWidth,
+                  hostScreenHeight = if (discoveredSH > 0) discoveredSH else latest.hostScreenHeight,
+                  sessionProtocol = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else latest.sessionProtocol,
+                )
+              }
               sessionRef.profile = updated
               _activeProfile.value = updated
             }
@@ -427,11 +622,16 @@ object RemoteSessionCoordinator {
         pointerController = pointerController,
         desktopSizeFlow = desktopSizeFlow,
         scope = scope,
+        repository = repository,
         isExtendMode = extendEnabled,
       )
       currentSession = sessionRef
       _hasActiveSession.value = true
       _activeProfile.value = requestedProfile
+      val initKeepUnlocked = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidKeepUnlocked
+      val initDimScreen = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidDimScreen
+      _androidKeepUnlocked.value = initKeepUnlocked
+      _androidDimScreen.value = initDimScreen
       if (effectiveProto == SessionProtocol.DIRECT_STREAM) {
         _isMuted.value = false
         mutedBySession = false
@@ -440,22 +640,99 @@ object RemoteSessionCoordinator {
         syncMuteStateFromSystem(appCtx)
       }
 
+      var appliedTogglesForConnection = false
       stateForwardJob?.cancel()
       stateForwardJob = scope.launch {
         engine.sessionState.collect { st ->
+          if (st is RdpSessionState.Connected) {
+            if (!appliedTogglesForConnection) {
+              appliedTogglesForConnection = true
+              syncPersistedAndroidHostTogglesIfNeeded(sessionRef)
+            }
+          } else {
+            appliedTogglesForConnection = false
+          }
           if (_isFloatingMode.value) {
             when (st) {
-              is RdpSessionState.Connecting -> overlay?.updateHostLabel(if (st.isReconnecting) "自动重连中" else "正在连接")
-              is RdpSessionState.HostUpdating -> overlay?.updateHostLabel("被控端更新中 (${st.waitSeconds}s)")
-              is RdpSessionState.Error -> overlay?.updateHostLabel("连接已中断")
-              is RdpSessionState.Disconnected -> overlay?.updateHostLabel(
-                if (st.isTakeoverOrKick) {
-                  if (st.endKind == "taken_over") "连接已被接管" else "连接已被断开"
+              is RdpSessionState.Connecting -> {
+                val msg = when {
+                  st.isReconnecting -> "连接中断，正在重连…"
+                  st.detail.isNotBlank() -> st.detail
+                  else -> "正在连接 ${requestedProfile.name}…"
+                }
+                overlay?.updateHostLabel(if (st.isReconnecting) "自动重连中" else "正在连接")
+                overlay?.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
+              }
+              is RdpSessionState.HostUpdating -> {
+                val msg = "被控端更新中 (${st.waitSeconds}s)…"
+                overlay?.updateHostLabel("被控端更新中 (${st.waitSeconds}s)")
+                overlay?.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
+              }
+              is RdpSessionState.Error -> {
+                overlay?.updateHostLabel("连接已中断")
+                overlay?.updateConnectionStatus(connecting = false, statusText = st.message, canReconnect = true)
+              }
+              is RdpSessionState.Disconnected -> {
+                val title = if (st.isTakeoverOrKick) {
+                  when (st.endKind) {
+                    "taken_over" -> "连接已被接管"
+                    "consent_rejected" -> "未获屏幕共享授权"
+                    "consent_timeout" -> "等待确认超时"
+                    "host_locked" -> "被控端已锁屏"
+                    "control_denied" -> "对方未允许控制"
+                    else -> "连接已被断开"
+                  }
                 } else {
                   "会话已断开"
                 }
-              )
-              is RdpSessionState.Connected -> overlay?.updateHostLabel(requestedProfile.name)
+                overlay?.updateHostLabel(title)
+                overlay?.updateConnectionStatus(
+                  connecting = false,
+                  statusText = st.reason ?: title,
+                  canReconnect = !st.isTakeoverOrKick || st.endKind != "control_denied",
+                )
+              }
+              is RdpSessionState.Connected -> {
+                if (st.captureWidth > 0 && st.captureHeight > 0) {
+                  val latest = sessionRef.profile
+                  if (latest.isAndroidHost &&
+                    (latest.hostScreenWidth != st.captureWidth || latest.hostScreenHeight != st.captureHeight)
+                  ) {
+                    val nextW: Int
+                    val nextH: Int
+                    if (latest.androidResolutionMode == AndroidResolutionPolicy.MODE_AUTO) {
+                      nextW = 0
+                      nextH = 0
+                    } else {
+                      val (cw, ch) = AndroidResolutionPolicy.computeTierDimensions(
+                        st.captureWidth,
+                        st.captureHeight,
+                        latest.androidResolutionMode,
+                      )
+                      nextW = cw
+                      nextH = ch
+                    }
+                    val updated = latest.copy(
+                      hostScreenWidth = st.captureWidth,
+                      hostScreenHeight = st.captureHeight,
+                      width = nextW,
+                      height = nextH,
+                    )
+                    sessionRef.profile = updated
+                    _activeProfile.value = updated
+                    scope.launch(Dispatchers.IO) {
+                      repository.updateHostMetadata(
+                        profileId = latest.id,
+                        hostOs = latest.hostOs,
+                        screenWidth = st.captureWidth,
+                        screenHeight = st.captureHeight,
+                      )
+                    }
+                  }
+                }
+                overlay?.updateHostLabel(requestedProfile.name)
+                overlay?.updateConnectionStatus(connecting = false, statusText = null, canReconnect = false)
+              }
               else -> Unit
             }
           }
@@ -473,11 +750,19 @@ object RemoteSessionCoordinator {
 
   fun updateProfile(updated: ConnectionProfile) {
     currentSession?.let {
-      it.profile = updated
-      _activeProfile.value = updated
+      val synced = if (updated.isAndroidHost && !it.isExtendMode && updated.id == it.profile.id) {
+        updated.copy(
+          androidKeepUnlocked = _androidKeepUnlocked.value,
+          androidDimScreen = _androidDimScreen.value,
+        )
+      } else {
+        updated
+      }
+      it.profile = synced
+      _activeProfile.value = synced
       it.engine.setClientAudioMuted(_isMuted.value)
-      it.engine.setAutoSwitchRelay(updated.autoSwitchRelay)
-      it.engine.setAggressivePunch(updated.aggressivePunch)
+      it.engine.setAutoSwitchRelay(synced.autoSwitchRelay)
+      it.engine.setAggressivePunch(synced.aggressivePunch)
     }
   }
 
@@ -491,6 +776,85 @@ object RemoteSessionCoordinator {
     }
   }
 
+  fun setAndroidKeepUnlocked(enabled: Boolean) {
+    updateAndroidHostToggles(keepUnlocked = enabled)
+  }
+
+  fun setAndroidDimScreen(enabled: Boolean) {
+    updateAndroidHostToggles(dimScreen = enabled)
+  }
+
+  private fun syncPersistedAndroidHostTogglesIfNeeded(session: ActiveSession) {
+    if (!session.profile.isAndroidHost || session.isExtendMode) return
+    if (_androidKeepUnlocked.value) {
+      session.engine.sendSpecialAction(DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_ON)
+    }
+    if (_androidDimScreen.value) {
+      session.engine.sendSpecialAction(DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_ON)
+    }
+  }
+
+  private fun updateAndroidHostToggles(
+    keepUnlocked: Boolean? = null,
+    dimScreen: Boolean? = null,
+  ) {
+    val nextKeep = keepUnlocked ?: _androidKeepUnlocked.value
+    val nextDim = dimScreen ?: _androidDimScreen.value
+    _androidKeepUnlocked.value = nextKeep
+    _androidDimScreen.value = nextDim
+
+    val active = currentSession
+    if (keepUnlocked != null) {
+      active?.engine?.sendSpecialAction(
+        if (keepUnlocked) DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_ON
+        else DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_OFF,
+      )
+    }
+    if (dimScreen != null) {
+      active?.engine?.sendSpecialAction(
+        if (dimScreen) DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_ON
+        else DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_OFF,
+      )
+    }
+    if (active != null && active.profile.isAndroidHost && !active.isExtendMode) {
+      val updated = active.profile.copy(
+        androidKeepUnlocked = nextKeep,
+        androidDimScreen = nextDim,
+      )
+      active.profile = updated
+      _activeProfile.value = updated
+      if (updated.id.isNotBlank()) {
+        active.scope.launch(Dispatchers.IO) {
+          active.repository.updateAndroidHostToggles(
+            profileId = updated.id,
+            keepUnlocked = nextKeep,
+            dimScreen = nextDim,
+          )
+        }
+      }
+    }
+    overlay?.updateAndroidHostToggles(keepUnlocked = nextKeep, dimScreen = nextDim)
+  }
+
+  fun startInFloatingWindow(context: Context, requestedProfile: ConnectionProfile): Boolean {
+    val appCtx = context.applicationContext
+    if (!Settings.canDrawOverlays(appCtx)) {
+      return false
+    }
+    val session = startOrAttach(
+      context = appCtx,
+      requestedProfile = requestedProfile,
+      resumeExistingOnly = false,
+      extendOptions = null,
+    )
+    session.engine.setForeground(true)
+    return enterFloatingWindow(appCtx)
+  }
+
+  fun revealFloatingPopupIfDocked() {
+    overlay?.revealIfDocked()
+  }
+
   fun enterFloatingWindow(
     context: Context,
     initialSnapshot: Bitmap? = null,
@@ -501,6 +865,7 @@ object RemoteSessionCoordinator {
     }
     val session = currentSession ?: return false
     if (_isFloatingMode.value && overlay?.isShowing == true) {
+      overlay?.revealIfDocked()
       return true
     }
 
@@ -513,12 +878,29 @@ object RemoteSessionCoordinator {
       session.profile.tunnelRoom.ifBlank { session.profile.host }
     }
 
-    val createdOverlay = overlay ?: FloatingSessionOverlay(
-      context = appCtx,
-      onCloseSession = { disconnectAndClose(appCtx) },
-      onToggleMute = { toggleMute(appCtx) },
-      onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
-    ).also { overlay = it }
+    val createdOverlay: FloatingOverlayHandle = overlay ?: if (session.profile.isAndroidHost && !session.isExtendMode) {
+      InteractiveAndroidFloatingWindow(
+        context = appCtx,
+        onCloseSession = { disconnectAndClose(appCtx) },
+        onToggleMute = { toggleMute(appCtx) },
+        onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
+        onToggleKeepUnlocked = { enabled -> setAndroidKeepUnlocked(enabled) },
+        onToggleDimScreen = { enabled -> setAndroidDimScreen(enabled) },
+        onReconnect = {
+          currentSession?.let { active ->
+            active.engine.disconnect(lockRemoteIfEnabled = false)
+            active.engine.connect(active.profile)
+          }
+        },
+      )
+    } else {
+      FloatingSessionOverlay(
+        context = appCtx,
+        onCloseSession = { disconnectAndClose(appCtx) },
+        onToggleMute = { toggleMute(appCtx) },
+        onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
+      )
+    }.also { overlay = it }
 
     val (rw, rh) = session.desktopSizeFlow.value
     createdOverlay.show(
@@ -529,6 +911,36 @@ object RemoteSessionCoordinator {
       muted = _isMuted.value,
       initialSnapshot = initialSnapshot,
     )
+    createdOverlay.updateAndroidHostToggles(
+      keepUnlocked = _androidKeepUnlocked.value,
+      dimScreen = _androidDimScreen.value,
+    )
+    when (val st = session.engine.sessionState.value) {
+      is RdpSessionState.Connecting -> {
+        val msg = if (st.isReconnecting) "连接中断，正在重连…" else "正在连接 ${hostTitle}…"
+        createdOverlay.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
+      }
+      is RdpSessionState.HostUpdating -> {
+        createdOverlay.updateConnectionStatus(
+          connecting = true,
+          statusText = "被控端更新中 (${st.waitSeconds}s)…",
+          canReconnect = false,
+        )
+      }
+      is RdpSessionState.Error -> {
+        createdOverlay.updateConnectionStatus(connecting = false, statusText = st.message, canReconnect = true)
+      }
+      is RdpSessionState.Disconnected -> {
+        createdOverlay.updateConnectionStatus(
+          connecting = false,
+          statusText = st.reason ?: "会话已断开",
+          canReconnect = true,
+        )
+      }
+      else -> {
+        createdOverlay.updateConnectionStatus(connecting = false, statusText = null, canReconnect = false)
+      }
+    }
     FloatingSessionService.start(appCtx, hostTitle)
     return true
   }
@@ -547,7 +959,11 @@ object RemoteSessionCoordinator {
     val session = currentSession
     if (captured != null && session != null && !session.isExtendMode && Settings.canDrawOverlays(appCtx)) {
       val (rw, rh) = session.desktopSizeFlow.value
-      val targetPortrait = session.profile.height > session.profile.width
+      val targetPortrait = if (session.profile.isAndroidHost) {
+        appCtx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+      } else {
+        session.profile.height > session.profile.width
+      }
       val bridge = fullscreenBridgeOverlay ?: FullscreenTransitionBridgeOverlay(appCtx)
       if (bridge.show(captured, rw, rh, targetPortrait)) {
         fullscreenBridgeOverlay = bridge
@@ -729,6 +1145,8 @@ object RemoteSessionCoordinator {
     }
     _isMuted.value = false
     _isViewOnly.value = false
+    _androidKeepUnlocked.value = false
+    _androidDimScreen.value = false
 
     stateForwardJob?.cancel()
     stateForwardJob = null
@@ -751,4 +1169,41 @@ object RemoteSessionCoordinator {
       runCatching { session.scope.cancel() }
     }
   }
+}
+
+interface FloatingOverlayHandle {
+  val isShowing: Boolean
+
+  fun show(
+    engine: RdpEngine,
+    hostTitle: String,
+    remoteWidth: Int,
+    remoteHeight: Int,
+    muted: Boolean,
+    initialSnapshot: Bitmap? = null,
+  )
+
+  fun updateTransitionCover(snapshot: Bitmap?)
+
+  fun prepareForFullscreenLaunch()
+
+  fun hideImmediatelyForFullscreenHandoff()
+
+  fun cancelFullscreenLaunch()
+
+  fun captureSnapshot(): Bitmap?
+
+  fun updateMuted(muted: Boolean)
+
+  fun updateHostLabel(title: String)
+
+  fun updateRemoteAspect(width: Int, height: Int)
+
+  fun updateConnectionStatus(connecting: Boolean, statusText: String?, canReconnect: Boolean)
+
+  fun updateAndroidHostToggles(keepUnlocked: Boolean, dimScreen: Boolean)
+
+  fun revealIfDocked()
+
+  fun dismiss()
 }

@@ -39,14 +39,18 @@ type PairHostRequest struct {
 	RelayServers     []RelayServerEntry `json:"relayServers,omitempty"`
 	ServerToken      string             `json:"serverToken,omitempty"`
 	BindIP           string             `json:"bindIP,omitempty"`
-	LanDiscoveryPort int                `json:"lanDiscoveryPort,omitempty"`
-	Timeout          time.Duration
+	LanDiscoveryPort   int                 `json:"lanDiscoveryPort,omitempty"`
+	InitiatorHost      *PeerHostDescriptor `json:"initiatorHost,omitempty"`
+	AllowPeerControlMe bool                `json:"allowPeerControlMe,omitempty"`
+	Timeout            time.Duration
 }
 
 type PairHostResult struct {
-	HostName        string             `json:"hostName"`
-	HostFingerprint string             `json:"hostFingerprint"`
-	LocalFP         string             `json:"localFingerprint"`
+	HostName              string             `json:"hostName"`
+	HostFingerprint       string             `json:"hostFingerprint"`
+	HostClientFingerprint string             `json:"hostClientFingerprint,omitempty"`
+	AllowPeerControlMe    bool               `json:"allowPeerControlMe,omitempty"`
+	LocalFP               string             `json:"localFingerprint"`
 	ServerHost      string             `json:"serverHost"`
 	ServerPort      int                `json:"serverPort"`
 	ServerAddrs     []string           `json:"serverAddrs,omitempty"`
@@ -59,6 +63,8 @@ type PairHostResult struct {
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	HostOS          string             `json:"hostOs,omitempty"`
+	ScreenWidth     int                `json:"screenWidth,omitempty"`
+	ScreenHeight    int                `json:"screenHeight,omitempty"`
 }
 
 func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, error) {
@@ -957,6 +963,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			return nil, fmt.Errorf("导出配对 TLS EKM 失败: %w", eErr)
 		}
 		clientNonce := NewNonceHex()
+		normInitiatorHost := NormalizePeerHostDescriptor(req.InitiatorHost)
 
 		var resp PairEnrollResponse
 		if authKind == "pin" {
@@ -966,13 +973,15 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				return nil, pairTerminalError{err: pErr}
 			}
 			reqFrame := PairEnrollRequest{
-				AuthKind:    "pin",
-				Protocol:    pairProtocolSPAKE2,
-				DeviceName:  SanitizeDeviceName(req.DeviceName),
-				DeviceType:  NormalizeDeviceType(req.DeviceType),
-				ClientFP:    identity.Fingerprint,
-				ClientNonce: clientNonce,
-				PakeMsgAHex: hex.EncodeToString(msgA),
+				AuthKind:         "pin",
+				Protocol:         pairProtocolSPAKE2,
+				DeviceName:       SanitizeDeviceName(req.DeviceName),
+				DeviceType:       NormalizeDeviceType(req.DeviceType),
+				ClientFP:         identity.Fingerprint,
+				ClientNonce:      clientNonce,
+				PakeMsgAHex:      hex.EncodeToString(msgA),
+				InitiatorHost:    normInitiatorHost,
+				AllowPeerControl: req.AllowPeerControlMe,
 			}
 			if wErr := writePairFrame(st, reqFrame); wErr != nil {
 				return nil, wErr
@@ -980,12 +989,12 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 			var chal PairEnrollChallenge
 			if rErr := readPairFrame(st, &chal); rErr != nil {
-				return nil, fmt.Errorf("读取电脑端配对响应失败: %w", rErr)
+				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
 			if !chal.OK {
 				msg := strings.TrimSpace(chal.Error)
 				if msg == "" {
-					msg = "电脑端拒绝配对请求"
+					msg = "被控端拒绝配对请求"
 				}
 				enrollTerminal.Store(true)
 				return nil, pairTerminalError{err: errors.New(msg)}
@@ -994,7 +1003,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			hostConf, dErr2 := hex.DecodeString(strings.TrimSpace(chal.HostConfirmHex))
 			if dErr1 != nil || dErr2 != nil {
 				enrollTerminal.Store(true)
-				return nil, pairTerminalError{err: errors.New("电脑端配对响应格式无效")}
+				return nil, pairTerminalError{err: errors.New("被控端配对响应格式无效")}
 			}
 			clientConf, fErr := pakeState.Finish(msgB, hostConf)
 			if fErr != nil {
@@ -1008,12 +1017,12 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
-				return nil, fmt.Errorf("读取电脑端配对响应失败: %w", rErr)
+				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
 			if !resp.OK {
 				msg := strings.TrimSpace(resp.Error)
 				if msg == "" {
-					msg = "电脑端拒绝配对请求"
+					msg = "被控端拒绝配对请求"
 				}
 				enrollTerminal.Store(true)
 				return nil, pairTerminalError{err: errors.New(msg)}
@@ -1021,24 +1030,26 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		} else {
 			proof := ComputePairEnrollProof(pairSecret, "client", ekm, identity.Fingerprint, actualHostFP, clientNonce)
 			reqFrame := PairEnrollRequest{
-				AuthKind:    authKind,
-				DeviceName:  SanitizeDeviceName(req.DeviceName),
-				DeviceType:  NormalizeDeviceType(req.DeviceType),
-				ClientFP:    identity.Fingerprint,
-				ClientNonce: clientNonce,
-				ProofHex:    hex.EncodeToString(proof),
+				AuthKind:         authKind,
+				DeviceName:       SanitizeDeviceName(req.DeviceName),
+				DeviceType:       NormalizeDeviceType(req.DeviceType),
+				ClientFP:         identity.Fingerprint,
+				ClientNonce:      clientNonce,
+				ProofHex:         hex.EncodeToString(proof),
+				InitiatorHost:    normInitiatorHost,
+				AllowPeerControl: req.AllowPeerControlMe,
 			}
 			if wErr := writePairFrame(st, reqFrame); wErr != nil {
 				return nil, wErr
 			}
 			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
-				return nil, fmt.Errorf("读取电脑端配对响应失败: %w", rErr)
+				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
 			if !resp.OK {
 				msg := strings.TrimSpace(resp.Error)
 				if msg == "" {
-					msg = "电脑端拒绝配对请求"
+					msg = "被控端拒绝配对请求"
 				}
 				enrollTerminal.Store(true)
 				return nil, pairTerminalError{err: errors.New(msg)}
@@ -1047,7 +1058,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			wantSrvProof := ComputePairEnrollProof(pairSecret, "server", ekm, identity.Fingerprint, actualHostFP, clientNonce)
 			if hErr != nil || !hmac.Equal(gotSrvProof, wantSrvProof) {
 				enrollTerminal.Store(true)
-				return nil, pairTerminalError{err: errors.New("电脑端配对响应签名校验失败（疑似中间人）")}
+				return nil, pairTerminalError{err: errors.New("被控端配对响应签名校验失败（疑似中间人）")}
 			}
 		}
 
@@ -1083,9 +1094,11 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 
 		return &PairHostResult{
-			HostName:        resp.HostName,
-			HostFingerprint: NormalizeFingerprint(actualHostFP),
-			LocalFP:         identity.Fingerprint,
+			HostName:              resp.HostName,
+			HostFingerprint:       NormalizeFingerprint(actualHostFP),
+			HostClientFingerprint: NormalizeFingerprint(resp.HostClientFingerprint),
+			AllowPeerControlMe:    req.AllowPeerControlMe,
+			LocalFP:               identity.Fingerprint,
 			ServerHost:      srvHost,
 			ServerPort:      srvPort,
 			ServerAddrs:     allSpecs,
@@ -1098,6 +1111,8 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			WallpaperBase64: resp.WallpaperBase64,
 			WallpaperHash:   resp.WallpaperHash,
 			HostOS:          NormalizeHostOS(resp.HostOS),
+			ScreenWidth:     resp.ScreenWidth,
+			ScreenHeight:    resp.ScreenHeight,
 		}, nil
 	}
 
@@ -1718,29 +1733,29 @@ func classifyPairTimeoutError(
 	}
 	if srvCount == 0 {
 		if authKind == "pin" {
-			return errors.New("未配置公网信令服务器，且局域网内未发现该配对码对应的电脑。请确认电脑与本设备处于同一 Wi-Fi，或在设置中配置信令服务器")
+			return errors.New("未配置公网信令服务器，且局域网内未发现该配对码对应的设备。请确认双方设备处于同一 Wi-Fi，或在设置中配置信令服务器")
 		}
-		return errors.New("未配置可用信令服务器，且局域网直连超时。请确认手机与电脑处于同一 Wi-Fi，或重新生成包含服务器信息的二维码")
+		return errors.New("未配置可用信令服务器，且局域网直连超时。请确认双方设备处于同一 Wi-Fi，或重新生成包含服务器信息的二维码")
 	}
 	if !serverReady && !natProbeResponded && !gotDirectAck {
-		return errors.New("无法连接配对信令服务器（或服务器口令不匹配），且局域网内未收到电脑响应。请检查网络状态、服务器地址及口令后重试")
+		return errors.New("无法连接配对信令服务器（或服务器口令不匹配），且局域网内未收到目标设备响应。请检查网络状态、服务器地址及口令后重试")
 	}
 	if (serverReady || natProbeResponded) && !gotServerPeerInfo && !gotDirectAck {
 		if authKind == "pin" {
-			return errors.New("已连接信令服务器，但未找到匹配该配对码的电脑。请确认电脑已打开配对弹窗（配对码未过期）且输入无误")
+			return errors.New("已连接信令服务器，但未找到匹配该配对码的设备。请确认被控端已打开配对页面（配对码未过期）且输入无误")
 		}
-		return errors.New("已连接信令服务器，但电脑端暂未在线或二维码已过期，请在电脑端确认服务运行并重新扫码")
+		return errors.New("已连接信令服务器，但被控端暂未在线或二维码已过期，请在被控端确认服务运行并重新扫码")
 	}
 	if relayDisabledAll {
-		return errors.New("已发现配对电脑并尝试常规及强力 P2P 打洞，但当前节点均为仅 P2P（禁中继）模式且直连建立超时。请确认电脑防火墙放行 UDP，或切换支持中继的节点 / 同一局域网后重试")
+		return errors.New("已发现配对设备并尝试常规及强力 P2P 打洞，但当前节点均为仅 P2P（禁中继）模式且直连建立超时。请确认设备防火墙或网络允许 UDP 通信，或切换支持中继的节点 / 同一局域网后重试")
 	}
 	if !gotDirectAck && !gotServerPeerInfo && gotLanOffer {
-		return errors.New("局域网配对连接超时，请确认双方处于同一 Wi-Fi 且电脑防火墙放行 UDP")
+		return errors.New("局域网配对连接超时，请确认双方处于同一 Wi-Fi 且网络允许 UDP 通信")
 	}
 	if authKind == "pin" {
-		return errors.New("已发现配对电脑，但 P2P 打洞与服务器中继握手均超时。请检查电脑防火墙是否拦截 UDP 流量，或稍后重试")
+		return errors.New("已发现配对设备，但 P2P 打洞与服务器中继握手均超时。请检查防火墙是否拦截 UDP 流量，或稍后重试")
 	}
-	return errors.New("已发现配对电脑，但 P2P 打洞与中继建立配对加密通道均超时。请确认电脑端配对弹窗保持开启并允许 UDP 通信后重试")
+	return errors.New("已发现配对设备，但 P2P 打洞与中继建立配对加密通道均超时。请确认被控端配对页面保持开启并允许 UDP 通信后重试")
 }
 
 func collectBroadcastTargets(port int, bindIP string) []*net.UDPAddr {

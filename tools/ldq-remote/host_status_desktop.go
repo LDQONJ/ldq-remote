@@ -31,8 +31,11 @@ type RemoteHostLiveStatus struct {
 	HostLastSeenMs    int64                         `json:"hostLastSeenMs,omitempty"`
 	WallpaperHash     string                        `json:"wallpaperHash,omitempty"`
 	HostOS            string                        `json:"hostOs,omitempty"`
+	ScreenWidth       int                           `json:"screenWidth,omitempty"`
+	ScreenHeight      int                           `json:"screenHeight,omitempty"`
 	ProbedAtMs        int64                         `json:"probedAtMs,omitempty"`
 	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
+	ControlDenied     bool                          `json:"controlDenied,omitempty"`
 	Error             string                        `json:"error,omitempty"`
 }
 
@@ -294,8 +297,13 @@ func (a *App) ensureHostStatusesLoadedLocked(stateDir, localFingerprint string) 
 }
 
 func (a *App) updateProfileHostOS(profilesPath, profileID, hostOS string) {
+	a.updateProfileHostMetadata(profilesPath, profileID, hostOS, 0, 0)
+}
+
+func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, screenW, screenH int) {
 	normOS := tunnel.NormalizeHostOS(hostOS)
-	if normOS == "" || strings.TrimSpace(profileID) == "" {
+	hasScreen := screenW > 0 && screenH > 0
+	if (normOS == "" && !hasScreen) || strings.TrimSpace(profileID) == "" {
 		return
 	}
 	a.clientMu.Lock()
@@ -306,14 +314,27 @@ func (a *App) updateProfileHostOS(profilesPath, profileID, hostOS string) {
 	}
 	for i := range profiles {
 		if profiles[i].ID == profileID {
-			if profiles[i].HostOS == normOS {
+			changed := false
+			if normOS != "" && profiles[i].HostOS != normOS {
+				profiles[i].HostOS = normOS
+				changed = true
+			}
+			if hasScreen && (profiles[i].HostScreenWidth != screenW || profiles[i].HostScreenHeight != screenH) {
+				profiles[i].HostScreenWidth = screenW
+				profiles[i].HostScreenHeight = screenH
+				changed = true
+			}
+			if !changed {
 				return
 			}
-			profiles[i].HostOS = normOS
 			profiles[i] = normalizeRemoteProfile(profiles[i])
 			_ = saveRemoteProfilesAtomic(profilesPath, profiles)
 			if a.activeClient != nil && a.activeClient.profile.ID == profileID {
 				a.activeClient.profile.HostOS = profiles[i].HostOS
+				a.activeClient.profile.HostScreenWidth = profiles[i].HostScreenWidth
+				a.activeClient.profile.HostScreenHeight = profiles[i].HostScreenHeight
+				a.activeClient.profile.Width = profiles[i].Width
+				a.activeClient.profile.Height = profiles[i].Height
 			}
 			return
 		}
@@ -512,9 +533,11 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	nowMs := now.UnixMilli()
 	var needWallpaper []wallpaperSyncTask
 	localFP, _ := a.loadClientIdentityCached(stateDir)
-	var hostOSUpdates []struct {
-		id     string
-		hostOS string
+	var hostMetaUpdates []struct {
+		id      string
+		hostOS  string
+		screenW int
+		screenH int
 	}
 
 	a.hostStateMu.Lock()
@@ -551,8 +574,11 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			HostLastSeenMs:    r.HostLastSeenMs,
 			WallpaperHash:     r.WallpaperHash,
 			HostOS:            tunnel.NormalizeHostOS(r.HostOS),
+			ScreenWidth:       r.ScreenWidth,
+			ScreenHeight:      r.ScreenHeight,
 			ProbedAtMs:        nowMs,
 			ActiveControllers: activeCtrls,
+			ControlDenied:     online && r.ControlDenied,
 			Error:             r.Error,
 		}
 		if st.LatencyMs <= 0 && isActive && sessionView.RttMs > 0 {
@@ -561,17 +587,36 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		a.hostStatuses[r.ProfileID] = st
 
 		p, ok := profileByID[r.ProfileID]
-		if ok && st.HostOS != "" && p.HostOS != st.HostOS {
-			hostOSUpdates = append(hostOSUpdates, struct {
-				id     string
-				hostOS string
-			}{id: p.ID, hostOS: st.HostOS})
-			p.HostOS = st.HostOS
+		if ok {
+			nextOS := st.HostOS
+			needOS := nextOS != "" && p.HostOS != nextOS
+			needScreen := st.ScreenWidth > 0 && st.ScreenHeight > 0 &&
+				(p.HostScreenWidth != st.ScreenWidth || p.HostScreenHeight != st.ScreenHeight)
+			if needOS || needScreen {
+				hostMetaUpdates = append(hostMetaUpdates, struct {
+					id      string
+					hostOS  string
+					screenW int
+					screenH int
+				}{
+					id:      p.ID,
+					hostOS:  nextOS,
+					screenW: st.ScreenWidth,
+					screenH: st.ScreenHeight,
+				})
+				if needOS {
+					p.HostOS = nextOS
+				}
+				if needScreen {
+					p.HostScreenWidth = st.ScreenWidth
+					p.HostScreenHeight = st.ScreenHeight
+				}
+			}
 		}
 		if !ok || !online || isActive {
 			continue
 		}
-		if (p.TunnelServer == "" && len(p.RelayServers) == 0) || p.TunnelToken == "" {
+		if p.TunnelToken == "" || (p.TransportMode == TransportRelayOnly && p.TunnelServer == "" && len(p.RelayServers) == 0) {
 			continue
 		}
 		thumbPath := wallpaperThumbnailFilePath(stateDir, p.ID)
@@ -603,8 +648,8 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 
 	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
 
-	for _, upd := range hostOSUpdates {
-		a.updateProfileHostOS(profilesPath, upd.id, upd.hostOS)
+	for _, upd := range hostMetaUpdates {
+		a.updateProfileHostMetadata(profilesPath, upd.id, upd.hostOS, upd.screenW, upd.screenH)
 	}
 
 	if len(needWallpaper) > 0 {
@@ -672,7 +717,11 @@ func (a *App) syncSessionWallpaperAsync(stateDir string, profile RemoteHostProfi
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 		defer cancel()
-		snap, unchanged, err := sess.FetchWallpaper(ctx, profile.WallpaperHash)
+		knownHash := ""
+		if fi, statErr := os.Stat(wallpaperThumbnailFilePath(stateDir, profile.ID)); statErr == nil && fi.Size() > 0 {
+			knownHash = profile.WallpaperHash
+		}
+		snap, unchanged, err := sess.FetchWallpaper(ctx, knownHash)
 		if err != nil {
 			return
 		}

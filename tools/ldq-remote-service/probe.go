@@ -39,7 +39,10 @@ type HostProbeResult struct {
 	HostName          string                 `json:"hostName,omitempty"`
 	WallpaperHash     string                 `json:"wallpaperHash,omitempty"`
 	HostOS            string                 `json:"hostOs,omitempty"`
+	ScreenWidth       int                    `json:"screenWidth,omitempty"`
+	ScreenHeight      int                    `json:"screenHeight,omitempty"`
 	ActiveControllers []RemoteControllerInfo `json:"activeControllers,omitempty"`
+	ControlDenied     bool                   `json:"controlDenied,omitempty"`
 	PeerFP            string                 `json:"peerFingerprint,omitempty"`
 	ServerAddrs       []string               `json:"serverAddrs,omitempty"`
 	RelayServers      []RelayServerEntry     `json:"relayServers,omitempty"`
@@ -315,9 +318,12 @@ func probeTunnelTargets(
 		hostName          string
 		wallpaperHash     string
 		hostOS            string
+		screenW           int
+		screenH           int
 		ctrlStatusSeen    bool
 		ctrlStatusGen     uint64
 		activeControllers []RemoteControllerInfo
+		controlDenied     bool
 		peerFP            string
 		serverAddrs       []string
 		settled           bool
@@ -532,9 +538,12 @@ func probeTunnelTargets(
 			r.HostName = qm.hostName
 			r.WallpaperHash = qm.wallpaperHash
 			r.HostOS = qm.hostOS
+			r.ScreenWidth = qm.screenW
+			r.ScreenHeight = qm.screenH
 			if len(qm.activeControllers) > 0 {
 				r.ActiveControllers = append([]RemoteControllerInfo(nil), qm.activeControllers...)
 			}
+			r.ControlDenied = qm.controlDenied
 			r.PeerFP = qm.peerFP
 			r.ServerAddrs = append([]string(nil), qm.serverAddrs...)
 			r.RelayServers = append([]RelayServerEntry(nil), qm.relayEntries...)
@@ -548,6 +557,33 @@ func probeTunnelTargets(
 			case allSettled <- struct{}{}:
 			default:
 			}
+		}
+	}
+
+	applyDecodedCtrlStatusLocked := func(qm *queryMeta, gen uint64, metaOS string, sw, sh int, ctrls []RemoteControllerInfo, deniedShortFPs []string, overwriteHostOS bool) {
+		if qm == nil || (qm.ctrlStatusSeen && gen < qm.ctrlStatusGen) {
+			return
+		}
+		qm.ctrlStatusSeen = true
+		qm.ctrlStatusGen = gen
+		qm.activeControllers = ctrls
+		cliShortFP := normalizeShortStatusFP(qm.cliFP)
+		denied := false
+		if cliShortFP != "" {
+			for _, fp := range deniedShortFPs {
+				if normalizeShortStatusFP(fp) == cliShortFP {
+					denied = true
+					break
+				}
+			}
+		}
+		qm.controlDenied = denied
+		if sw > 0 && sh > 0 {
+			qm.screenW = sw
+			qm.screenH = sh
+		}
+		if hos := NormalizeHostOS(metaOS); hos != "" && (overwriteHostOS || qm.hostOS == "") {
+			qm.hostOS = hos
 		}
 	}
 
@@ -674,20 +710,26 @@ func probeTunnelTargets(
 				return
 			}
 			var (
-				lanCtrlGen   uint64
-				lanCtrlOS    string
-				lanCtrls     []RemoteControllerInfo
-				lanCtrlDecOk bool
+				lanCtrlGen    uint64
+				lanCtrlOS     string
+				lanCtrlSW     int
+				lanCtrlSH     int
+				lanCtrls      []RemoteControllerInfo
+				lanCtrlDenied []string
+				lanCtrlDecOk  bool
 			)
 			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
-				if gen, metaOS, updating, ctrls, decOk := OpenHostControlStatusFull(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk {
+				if gen, metaOS, updating, sw, sh, ctrls, denied, decOk := OpenHostControlStatusFullWithScreenAndDenied(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk {
 					if updating {
 						stateMu.Unlock()
 						return
 					}
 					lanCtrlGen = gen
 					lanCtrlOS = metaOS
+					lanCtrlSW = sw
+					lanCtrlSH = sh
 					lanCtrls = ctrls
+					lanCtrlDenied = denied
 					lanCtrlDecOk = true
 				}
 			}
@@ -724,13 +766,8 @@ func probeTunnelTargets(
 			if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
 				qm.hostOS = hos
 			}
-			if lanCtrlDecOk && (!qm.ctrlStatusSeen || lanCtrlGen >= qm.ctrlStatusGen) {
-				qm.ctrlStatusSeen = true
-				qm.ctrlStatusGen = lanCtrlGen
-				qm.activeControllers = lanCtrls
-				if hos := NormalizeHostOS(lanCtrlOS); hos != "" {
-					qm.hostOS = hos
-				}
+			if lanCtrlDecOk {
+				applyDecodedCtrlStatusLocked(qm, lanCtrlGen, lanCtrlOS, lanCtrlSW, lanCtrlSH, lanCtrls, lanCtrlDenied, true)
 			}
 			qm.peerFP = offerFP
 			if len(pkt.LocalAddrs) > 0 {
@@ -877,17 +914,23 @@ func probeTunnelTargets(
 		var (
 			ctrlGen    uint64
 			ctrlMetaOS string
+			ctrlSW     int
+			ctrlSH     int
 			ctrlList   []RemoteControllerInfo
+			ctrlDenied []string
 			ctrlDecOk  bool
 		)
 		if online && pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
-			if gen, metaOS, updating, ctrls, decOk := OpenHostControlStatusFull(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk {
+			if gen, metaOS, updating, sw, sh, ctrls, denied, decOk := OpenHostControlStatusFullWithScreenAndDenied(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk {
 				if updating {
 					online = false
 				} else {
 					ctrlGen = gen
 					ctrlMetaOS = metaOS
+					ctrlSW = sw
+					ctrlSH = sh
 					ctrlList = ctrls
+					ctrlDenied = denied
 					ctrlDecOk = true
 				}
 			}
@@ -954,15 +997,8 @@ func probeTunnelTargets(
 		if normPeer != "" {
 			qm.peerFP = normPeer
 		}
-		if ctrlDecOk && (!qm.ctrlStatusSeen || ctrlGen >= qm.ctrlStatusGen) {
-			qm.ctrlStatusSeen = true
-			qm.ctrlStatusGen = ctrlGen
-			qm.activeControllers = ctrlList
-			if qm.hostOS == "" {
-				if hos := NormalizeHostOS(ctrlMetaOS); hos != "" {
-					qm.hostOS = hos
-				}
-			}
+		if ctrlDecOk {
+			applyDecodedCtrlStatusLocked(qm, ctrlGen, ctrlMetaOS, ctrlSW, ctrlSH, ctrlList, ctrlDenied, false)
 		}
 		if qm.hostLastSeenMs == 0 || pkt.HostLastSeenMs < qm.hostLastSeenMs {
 			qm.hostLastSeenMs = pkt.HostLastSeenMs

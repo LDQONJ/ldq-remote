@@ -1773,7 +1773,7 @@ func TestPairingTimeoutFriendlyErrorsNoDeadlineLeak(t *testing.T) {
 			LanDiscoveryPort: -1,
 			Timeout:          700 * time.Millisecond,
 		})
-		assertFriendlyNoDeadline(t, pErr, "未找到匹配该配对码的电脑")
+		assertFriendlyNoDeadline(t, pErr, "未找到匹配该配对码的设备")
 	})
 
 	t.Run("P2POnlyNodeWithBlockedDirectUDP", func(t *testing.T) {

@@ -27,6 +27,9 @@ const (
 	PipeActionCancelPairing   PipeAction = "cancel_pairing"
 	PipeActionGetPairing        PipeAction = "get_pairing"
 	PipeActionSyncClients       PipeAction = "sync_clients"
+	PipeActionSetClientControl  PipeAction = "set_client_control"
+	PipeActionPairOutbound      PipeAction = "pair_outbound"
+	PipeActionSyncLocalClientFP PipeAction = "sync_local_client_fp"
 	PipeActionLaunchDesktopTray PipeAction = "launch_desktop_tray"
 	PipeActionHostUpdating      PipeAction = "host_updating"
 	PipeActionExtendStatus       PipeAction = "extend_status"
@@ -44,6 +47,7 @@ const (
 	PipeActionFileRetryTransfer  PipeAction = "file_retry_transfer"
 	PipeActionFileClearTransfers PipeAction = "file_clear_transfers"
 	PipeActionFileTransfers      PipeAction = "file_transfers"
+	PipeActionKickController     PipeAction = "kick_controller"
 )
 
 type ExtendDeviceInfo struct {
@@ -86,6 +90,10 @@ type PipeRequest struct {
 	ClientName               string                `json:"clientName,omitempty"`
 	ClientDeviceType         string                `json:"clientDeviceType,omitempty"`
 	UpdateDeviceType         bool                  `json:"updateDeviceType,omitempty"`
+	AllowControl             bool                  `json:"allowControl,omitempty"`
+	ClientFingerprint        string                `json:"clientFingerprint,omitempty"`
+	PairRequest              *PairHostRequest      `json:"pairRequest,omitempty"`
+	AllowPeerControlMe       bool                  `json:"allowPeerControlMe,omitempty"`
 	ServerAddr               string                `json:"serverAddr,omitempty"`
 	LogLines                 int                   `json:"logLines,omitempty"`
 	ShowWindow               bool                  `json:"showWindow,omitempty"`
@@ -96,15 +104,17 @@ type PipeRequest struct {
 	ExtendPlacement          string                `json:"extendPlacement,omitempty"`
 	FileDirection            string                `json:"fileDirection,omitempty"` // "upload" | "download"
 	FileReq                  *FilePipeRequest      `json:"fileReq,omitempty"`
+	SessionID                string                `json:"sessionId,omitempty"`
 }
 
 type PipeResponse struct {
-	OK       bool                      `json:"ok"`
-	Error    string                    `json:"error,omitempty"`
-	Status   *PipeStatusReply          `json:"status,omitempty"`
-	Pairing  *PairingStatusReply       `json:"pairing,omitempty"`
-	Extend   *ExtendDisplayStatusReply `json:"extend,omitempty"`
-	FileResp *FilePipeResponse         `json:"fileResp,omitempty"`
+	OK         bool                      `json:"ok"`
+	Error      string                    `json:"error,omitempty"`
+	Status     *PipeStatusReply          `json:"status,omitempty"`
+	Pairing    *PairingStatusReply       `json:"pairing,omitempty"`
+	PairResult *PairHostResult           `json:"pairResult,omitempty"`
+	Extend     *ExtendDisplayStatusReply `json:"extend,omitempty"`
+	FileResp   *FilePipeResponse         `json:"fileResp,omitempty"`
 }
 
 type AuthorizedClientInfo struct {
@@ -116,6 +126,8 @@ type AuthorizedClientInfo struct {
 	PairedAtMs          int64  `json:"pairedAtMs,omitempty"`
 	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
 	Source              string `json:"source"` // "static" | "pinned" | "both"
+	ControlDenied       bool   `json:"controlDenied,omitempty"`
+	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
 }
 
 type PipeStatusReply struct {
@@ -123,6 +135,7 @@ type PipeStatusReply struct {
 	ServiceRunning        bool                      `json:"serviceRunning"`
 	HostRunning           bool                      `json:"hostRunning"`
 	RemoteControlled      bool                      `json:"remoteControlled,omitempty"`
+	ActiveControllers     []RemoteControllerInfo    `json:"activeControllers,omitempty"`
 	ActiveSessionID       uint32                    `json:"activeSessionId"`
 	HostName              string                    `json:"hostName,omitempty"`
 	StateDir              string                    `json:"stateDir"`
@@ -201,6 +214,8 @@ func BuildAuthorizedClientList(cfg ServiceConfig) []AuthorizedClientInfo {
 			PairedAtMs:          rec.PairedAtMs,
 			LastSeenMs:          rec.LastSeenMs,
 			Source:              src,
+			ControlDenied:       rec.ControlDenied,
+			PeerHostFingerprint: NormalizeFingerprint(rec.PeerHostFingerprint),
 		})
 	}
 	return out
@@ -337,12 +352,13 @@ func NewRedactedStatusPipeHandler(inner ControlPipeHandler) ControlPipeHandler {
 
 func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 	switch req.Action {
-	case PipeActionPing, PipeActionGetStatus, PipeActionGetPairing,
+	case PipeActionPing, PipeActionGetStatus, PipeActionGetPairing, PipeActionSyncLocalClientFP,
 		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
 		PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
 		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
 		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
-		PipeActionFileClearTransfers, PipeActionFileTransfers:
+		PipeActionFileClearTransfers, PipeActionFileTransfers,
+		PipeActionKickController:
 	default:
 		return PipeResponse{OK: false, Error: "需要管理员权限"}
 	}
@@ -378,11 +394,8 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 		stCopy.SecretsRedacted = true
 		var activePin string
 		if stCopy.Pairing != nil {
-			pCopy := *stCopy.Pairing
-			activePin = pCopy.PinCode
-			pCopy.PinCode = ""
-			pCopy.FormattedPinCode = ""
-			pCopy.URI = ""
+			pCopy, pin := redactPairingStatusReply(stCopy.Pairing)
+			activePin = pin
 			stCopy.Pairing = &pCopy
 		}
 		secretList = append(secretList, activePin)
@@ -390,13 +403,22 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 		resp.Status = &stCopy
 	}
 	if resp.Pairing != nil {
-		pCopy := *resp.Pairing
-		pCopy.PinCode = ""
-		pCopy.FormattedPinCode = ""
-		pCopy.URI = ""
+		pCopy, _ := redactPairingStatusReply(resp.Pairing)
 		resp.Pairing = &pCopy
 	}
 	return resp
+}
+
+func redactPairingStatusReply(src *PairingStatusReply) (PairingStatusReply, string) {
+	pCopy := *src
+	pin := pCopy.PinCode
+	pCopy.PinCode = ""
+	pCopy.FormattedPinCode = ""
+	pCopy.URI = ""
+	// Note: PairedPeerHost carries the remote peer's ephemeral onboarding descriptor
+	// after a pairing window is consumed so non-admin Desktop UI can persist the reverse
+	// remote profile locally; keep its tokens intact while redacting local service secrets.
+	return pCopy, pin
 }
 
 func redactSensitiveLogLines(lines []string, secrets ...string) []string {

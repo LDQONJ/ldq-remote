@@ -27,8 +27,11 @@ type viewerInitPayload struct {
 	CtrlToken           string `json:"ctrlToken"`
 	ProfileID           string `json:"profileId"`
 	ProfileName         string `json:"profileName"`
-	HostOS              string `json:"hostOs,omitempty"`
-	SessionProtocol     string `json:"sessionProtocol"`
+	HostOS                string `json:"hostOs,omitempty"`
+	HostScreenWidth       int    `json:"hostScreenWidth,omitempty"`
+	HostScreenHeight      int    `json:"hostScreenHeight,omitempty"`
+	AndroidResolutionMode string `json:"androidResolutionMode,omitempty"`
+	SessionProtocol       string `json:"sessionProtocol"`
 	Host                string `json:"host"`
 	Port                int    `json:"port"`
 	Username            string `json:"username"`
@@ -61,6 +64,8 @@ type viewerInitPayload struct {
 	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
+	AndroidKeepUnlocked bool                     `json:"androidKeepUnlocked"`
+	AndroidDimScreen    bool                     `json:"androidDimScreen"`
 	ThemeMode           string                   `json:"themeMode,omitempty"`
 	LightTheme          bool                     `json:"lightTheme"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
@@ -135,9 +140,12 @@ type viewerInboundCmd struct {
 	Domain              *string                  `json:"domain,omitempty"`
 	Password            *string                  `json:"password,omitempty"`
 	ReconnectNow        bool                     `json:"reconnectNow,omitempty"`
-	Width               int                      `json:"width,omitempty"`
-	Height              int                      `json:"height,omitempty"`
-	ScalePercent        int                      `json:"scalePercent,omitempty"`
+	Width                 int                      `json:"width,omitempty"`
+	Height                int                      `json:"height,omitempty"`
+	HostScreenWidth       int                      `json:"hostScreenWidth,omitempty"`
+	HostScreenHeight      int                      `json:"hostScreenHeight,omitempty"`
+	AndroidResolutionMode string                   `json:"androidResolutionMode,omitempty"`
+	ScalePercent          int                      `json:"scalePercent,omitempty"`
 	Fullscreen          bool                     `json:"fullscreen,omitempty"`
 	InterceptSystemKeys *bool                    `json:"interceptSystemKeys,omitempty"`
 	StreamFps           *int                     `json:"streamFps,omitempty"`
@@ -148,6 +156,8 @@ type viewerInboundCmd struct {
 	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
 	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
 	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
+	AndroidKeepUnlocked *bool                    `json:"androidKeepUnlocked,omitempty"`
+	AndroidDimScreen    *bool                    `json:"androidDimScreen,omitempty"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 	Paths               []string                 `json:"paths,omitempty"`
 }
@@ -525,10 +535,13 @@ func (b *viewerSessionBridge) SendTheme(mode string, isLight bool) {
 
 func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 	b.sendJSON(map[string]any{
-		"cmd":               "stream_config",
-		"width":             profile.Width,
-		"height":            profile.Height,
-		"scalePercent":      profile.ScalePercent,
+		"cmd":                   "stream_config",
+		"width":                 profile.Width,
+		"height":                profile.Height,
+		"hostScreenWidth":       profile.HostScreenWidth,
+		"hostScreenHeight":      profile.HostScreenHeight,
+		"androidResolutionMode": profile.AndroidResolutionMode,
+		"scalePercent":          profile.ScalePercent,
 		"streamFps":         profile.StreamFps,
 		"targetBitrateMbps": profile.TargetBitrateMbps,
 		"preferHevc":        profile.PreferHevc,
@@ -536,8 +549,10 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"privacyScreen":     profile.PrivacyScreen,
 		"redirectAudio":     profile.RedirectAudio,
 		"redirectClipboard": profile.RedirectClipboard,
-		"lockOnDisconnect":  profile.LockOnDisconnect,
-		"blockHostInput":    profile.BlockHostInput,
+		"lockOnDisconnect":    profile.LockOnDisconnect,
+		"blockHostInput":      profile.BlockHostInput,
+		"androidKeepUnlocked": profile.HostOS == "android" && profile.AndroidKeepUnlocked,
+		"androidDimScreen":    profile.HostOS == "android" && profile.AndroidDimScreen,
 	})
 }
 
@@ -592,8 +607,11 @@ func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHos
 		CtrlToken:           ctrlToken,
 		ProfileID:           profile.ID,
 		ProfileName:         profile.Name,
-		HostOS:              tunnel.NormalizeHostOS(profile.HostOS),
-		SessionProtocol:     normalizeSessionProtocol(profile.SessionProtocol),
+		HostOS:                tunnel.NormalizeHostOS(profile.HostOS),
+		HostScreenWidth:       profile.HostScreenWidth,
+		HostScreenHeight:      profile.HostScreenHeight,
+		AndroidResolutionMode: profile.AndroidResolutionMode,
+		SessionProtocol:       normalizeSessionProtocol(profile.SessionProtocol),
 		Host:                cleanHost,
 		Port:                targetPort,
 		Username:            profile.Username,
@@ -626,6 +644,8 @@ func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHos
 		AutoUnlockWindows:   profile.AutoUnlockWindows,
 		LockOnDisconnect:    profile.LockOnDisconnect,
 		BlockHostInput:      profile.BlockHostInput,
+		AndroidKeepUnlocked: profile.HostOS == "android" && profile.AndroidKeepUnlocked,
+		AndroidDimScreen:    profile.HostOS == "android" && profile.AndroidDimScreen,
 		ThemeMode:           normalizeUIThemeMode(themeMode),
 		LightTheme:          lightTheme,
 		PortForwards:        tunnel.NormalizePortForwardRules(profile.PortForwards),

@@ -41,6 +41,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -114,9 +115,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -178,6 +182,7 @@ import com.ldq.rdp.input.TouchpadMouseButtonRouter
 import com.ldq.rdp.input.VirtualTouchpadController
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.input.rememberConnectedPeripherals
+import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
@@ -268,6 +273,7 @@ class RemoteSessionActivity : ComponentActivity() {
   private var surfaceView: RdpSurfaceView? = null
   private var cursorOverlayView: CursorOverlayView? = null
   private val hasPointerCaptureState = mutableStateOf(false)
+  private val cursorSuppressedByDirectTouchState = mutableStateOf(false)
   private val renderSurfaceResetEpochState = mutableIntStateOf(0)
   private val activeProfileState = mutableStateOf<ConnectionProfile?>(null)
   private val hasOverlayPermissionState = mutableStateOf(false)
@@ -369,7 +375,7 @@ class RemoteSessionActivity : ComponentActivity() {
       if (existing.isExtendMode) {
         applyExtendWindowConfiguration(extendUiState.value.orientation, extendUiState.value.adaptiveCutout)
       } else {
-        applyNormalOrientation(profile.height > profile.width)
+        applyNormalOrientation(resolveInitialPortraitForCurrentIntent(profile))
       }
     } else {
       val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
@@ -443,11 +449,13 @@ class RemoteSessionActivity : ComponentActivity() {
       )
       profile = session.profile
       if (!extendRequested) {
-        applyNormalOrientation(profile.height > profile.width)
+        applyNormalOrientation(resolveInitialPortraitForCurrentIntent(profile))
       }
     }
 
     activeProfileState.value = profile
+    cursorSuppressedByDirectTouchState.value =
+      profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH
     hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
     RemoteSessionCoordinator.attachActivityFinishCallback(finishFromOverlayCallback)
 
@@ -492,6 +500,7 @@ class RemoteSessionActivity : ComponentActivity() {
     setContent {
       LdqRemoteTheme {
         val pointerCaptured by hasPointerCaptureState
+        val cursorSuppressedByDirectTouch by cursorSuppressedByDirectTouchState
         val renderSurfaceResetEpoch by renderSurfaceResetEpochState
         val hasOverlayPerm by hasOverlayPermissionState
         val syncedProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
@@ -615,6 +624,7 @@ class RemoteSessionActivity : ComponentActivity() {
           imeComposingText = imeComposingText,
           customShortcuts = customShortcuts,
           caretState = caretState,
+          cursorSuppressedByDirectTouch = cursorSuppressedByDirectTouch,
           liveCursorProvider = { liveCursorState.value },
           fallbackCursorYProvider = { pointerController.cursorY },
           onSendMouseButton = { button, isDown ->
@@ -684,7 +694,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 context = ctx,
                 engine = engine,
                 pointerController = pointerController,
-                pointerCaptureEnabled = currentProfile.usePointerCapture && !curExtendState.enabled,
+                pointerCaptureEnabled = currentProfile.usePointerCapture && !curExtendState.enabled && !currentProfile.isAndroidHost,
                 initialTouchInputMode = if (curExtendState.enabled) {
                   if (curExtendState.touchTab == 0 && !curExtendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
                   else TouchInputMode.FULLSCREEN_TOUCHPAD
@@ -719,6 +729,19 @@ class RemoteSessionActivity : ComponentActivity() {
                 onSurfaceAttached = {
                   RemoteSessionCoordinator.completeFloatingOverlayHandoff()
                 },
+                onPointerInputSourceChanged = { isDirectTouch ->
+                  val cur = RemoteSessionCoordinator.activeProfile.value ?: activeProfileState.value ?: profile
+                  val suppressed = isDirectTouch && cur.isAndroidHost
+                  if (cursorSuppressedByDirectTouchState.value != suppressed) {
+                    cursorSuppressedByDirectTouchState.value = suppressed
+                  }
+                  cursorOverlayView?.setSuppressedByDirectTouch(suppressed)
+                },
+                onAndroidEdgeNavAction = { action ->
+                  if (!isEffectiveViewOnly()) {
+                    engine.sendSpecialAction(action)
+                  }
+                },
               ).also { sv ->
                 surfaceView = sv
                 val curViewOnly = if (curExtendState.enabled) {
@@ -743,6 +766,7 @@ class RemoteSessionActivity : ComponentActivity() {
           },
           onCreateCursorView = { ctx ->
             CursorOverlayView(ctx).also { overlay ->
+              overlay.setSuppressedByDirectTouch(cursorSuppressedByDirectTouchState.value)
               cursorOverlayView = overlay
               attachCursorListener(overlay)
             }
@@ -825,9 +849,16 @@ class RemoteSessionActivity : ComponentActivity() {
           },
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
+          onSendAndroidNav = { action -> if (!isEffectiveViewOnly()) engine.sendSpecialAction(action) },
+          onToggleAndroidKeepUnlocked = { keepUnlocked ->
+            RemoteSessionCoordinator.setAndroidKeepUnlocked(keepUnlocked)
+          },
+          onToggleAndroidDimScreen = { dimmed ->
+            RemoteSessionCoordinator.setAndroidDimScreen(dimmed)
+          },
           onSyncClipboard = {
             engine.forceSyncClipboardToRemote()
-            Toast.makeText(this, "已同步手机剪贴板到电脑", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已同步本机剪贴板到远端设备", Toast.LENGTH_SHORT).show()
           },
           onApplySettings = { updated, reconnectNow ->
             applyProfileSettings(updated, reconnectNow)
@@ -935,14 +966,14 @@ class RemoteSessionActivity : ComponentActivity() {
               dismissOnClickOutside = false,
             ),
             title = {
-              Text(if (prompt.isChanged) "目标电脑身份发生变化" else "确认连接这台电脑")
+              Text(if (prompt.isChanged) "目标设备身份发生变化" else "确认连接这台设备")
             },
             text = {
               Text(
                 if (prompt.isChanged) {
-                  "${prompt.host}:${prompt.port}\n原设备标识：$prevShortId\n新设备标识：$shortId\n\n如果该电脑刚重装过系统可继续连接，否则建议先核对再连接。"
+                  "${prompt.host}:${prompt.port}\n原设备标识：$prevShortId\n新设备标识：$shortId\n\n如果该设备刚重装系统或重置应用可继续连接，否则建议先核对再连接。"
                 } else {
-                  "${prompt.host}:${prompt.port}\n设备标识：$shortId\n\n确认这是你自己的电脑后再继续连接。"
+                  "${prompt.host}:${prompt.port}\n设备标识：$shortId\n\n确认这是你自己的设备后再继续连接。"
                 }
               )
             },
@@ -1285,7 +1316,22 @@ class RemoteSessionActivity : ComponentActivity() {
     }
   }
 
+  private fun resolveInitialPortraitForCurrentIntent(target: ConnectionProfile): Boolean =
+    resolveInitialNormalOrientationPortrait(
+      isAndroidHost = target.isAndroidHost,
+      profileWidth = target.width,
+      profileHeight = target.height,
+      hasLaunchPortraitExtra = intent.hasExtra(EXTRA_LAUNCH_PORTRAIT),
+      launchPortrait = intent.getBooleanExtra(EXTRA_LAUNCH_PORTRAIT, false),
+      currentConfigPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+    )
+
   private fun applyNormalOrientation(portrait: Boolean) {
+    if (isInMultiWindowMode) {
+      isPortraitOrientationState.value =
+        resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+      return
+    }
     isPortraitOrientationState.value = portrait
     val targetOrientation = if (portrait) {
       ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -1301,6 +1347,9 @@ class RemoteSessionActivity : ComponentActivity() {
     if (extendUiState.value.enabled) return
     val nextPortrait = !isPortraitOrientationState.value
     applyNormalOrientation(nextPortrait)
+    if (profile.isAndroidHost) {
+      return
+    }
     val (nextW, nextH) = DeviceDisplayResolver.orientedDimensions(
       width = profile.width,
       height = profile.height,
@@ -1333,33 +1382,55 @@ class RemoteSessionActivity : ComponentActivity() {
       ).show()
       return
     }
-    profile = updated
-    activeProfileState.value = updated
-    pointerController.sensitivity = updated.mouseSensitivity
-    surfaceView?.setPointerCaptureEnabled(updated.usePointerCapture)
-    surfaceView?.updateTouchConfig(updated.touchInputMode, updated.naturalScroll)
-    RdpInputSessionBridge.setInterceptSystemKeys(updated.interceptSystemKeys)
-    RemoteSessionCoordinator.updateProfile(updated)
+    val coordinatorActive = RemoteSessionCoordinator.activeProfile.value
+    val mergedUpdated = if (
+      updated.isAndroidHost &&
+      !extendUiState.value.enabled &&
+      coordinatorActive?.id == updated.id
+    ) {
+      updated.copy(
+        androidKeepUnlocked = RemoteSessionCoordinator.androidKeepUnlocked.value,
+        androidDimScreen = RemoteSessionCoordinator.androidDimScreen.value,
+      )
+    } else {
+      updated
+    }
+    profile = mergedUpdated
+    activeProfileState.value = mergedUpdated
+    pointerController.sensitivity = mergedUpdated.mouseSensitivity
+    surfaceView?.setPointerCaptureEnabled(
+      mergedUpdated.usePointerCapture && !extendUiState.value.enabled && !mergedUpdated.isAndroidHost,
+    )
+    surfaceView?.updateTouchConfig(mergedUpdated.touchInputMode, mergedUpdated.naturalScroll)
+    val suppressedCursor = mergedUpdated.isAndroidHost && mergedUpdated.touchInputMode == TouchInputMode.DIRECT_TOUCH
+    cursorSuppressedByDirectTouchState.value = suppressedCursor
+    cursorOverlayView?.setSuppressedByDirectTouch(suppressedCursor)
+    RdpInputSessionBridge.setInterceptSystemKeys(mergedUpdated.interceptSystemKeys)
+    RemoteSessionCoordinator.updateProfile(mergedUpdated)
     profilePersistExecutor.execute {
-      runCatching { profileRepository.upsertProfile(updated) }
+      runCatching { profileRepository.upsertProfile(mergedUpdated) }
         .onFailure { err -> Log.w("RemoteSessionActivity", "persist profile failed: ${err.message}") }
     }
-    val streamResolutionMismatch = hasLiveStreamResolutionMismatch(
+    val streamResolutionMismatch = !updated.isAndroidHost && hasLiveStreamResolutionMismatch(
       sessionState = curSession,
       targetWidth = updated.width,
       targetHeight = updated.height,
     )
+    val androidResChanged = updated.isAndroidHost &&
+      (updated.androidResolutionMode != prevProfile.androidResolutionMode ||
+        updated.width != prevProfile.width ||
+        updated.height != prevProfile.height)
     val streamParamsChanged =
-      updated.width != prevProfile.width ||
-        updated.height != prevProfile.height ||
+      androidResChanged ||
+        (!updated.isAndroidHost && (updated.width != prevProfile.width || updated.height != prevProfile.height)) ||
         streamResolutionMismatch ||
         updated.streamFps != prevProfile.streamFps ||
         updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
         updated.streamScalePercent != prevProfile.streamScalePercent ||
-        updated.useVirtualDisplay != prevProfile.useVirtualDisplay ||
-        updated.privacyScreen != prevProfile.privacyScreen ||
+        (!updated.isAndroidHost && updated.useVirtualDisplay != prevProfile.useVirtualDisplay) ||
+        (!updated.isAndroidHost && updated.privacyScreen != prevProfile.privacyScreen) ||
         updated.redirectAudio != prevProfile.redirectAudio ||
-        updated.lockOnDisconnect != prevProfile.lockOnDisconnect ||
+        (!updated.isAndroidHost && updated.lockOnDisconnect != prevProfile.lockOnDisconnect) ||
         updated.blockHostInput != prevProfile.blockHostInput
     val portForwardsChanged = updated.portForwards != prevProfile.portForwards
     if (updated.sessionProtocol != prevProtocol || reconnectNow) {
@@ -1396,6 +1467,9 @@ class RemoteSessionActivity : ComponentActivity() {
             lockOnDisconnect = updated.lockOnDisconnect,
             streamScalePercent = updated.streamScalePercent,
             blockHostInput = updated.blockHostInput,
+            androidResolutionMode = updated.androidResolutionMode,
+            hostScreenWidth = updated.hostScreenWidth,
+            hostScreenHeight = updated.hostScreenHeight,
           )
         }
       } else {
@@ -1448,6 +1522,7 @@ class RemoteSessionActivity : ComponentActivity() {
   companion object {
     private const val EXTRA_PROFILE_ID = "profile_id"
     private const val EXTRA_RESUME_ACTIVE = "resume_active"
+    private const val EXTRA_LAUNCH_PORTRAIT = "launch_portrait"
     private const val EXTRA_EXTEND_MODE = "extend_mode"
     private const val EXTRA_EXTEND_SESSION_ID = "extend_session_id"
     private const val EXTRA_EXTEND_HOST_NAME = "extend_host_name"
@@ -1470,6 +1545,10 @@ class RemoteSessionActivity : ComponentActivity() {
     fun createIntent(context: Context, profileId: String): Intent =
       Intent(context, RemoteSessionActivity::class.java)
         .putExtra(EXTRA_PROFILE_ID, profileId)
+        .putExtra(
+          EXTRA_LAUNCH_PORTRAIT,
+          context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+        )
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
 
     fun createExtendIntent(context: Context, invite: ExtendInvitePayload): Intent =
@@ -1499,6 +1578,10 @@ class RemoteSessionActivity : ComponentActivity() {
     fun createResumeIntent(context: Context): Intent =
       Intent(context, RemoteSessionActivity::class.java)
         .putExtra(EXTRA_RESUME_ACTIVE, true)
+        .putExtra(
+          EXTRA_LAUNCH_PORTRAIT,
+          context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+        )
         .addFlags(
           Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
@@ -1509,6 +1592,20 @@ class RemoteSessionActivity : ComponentActivity() {
     fun createSmoothTransitionBundle(context: Context): Bundle =
       ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle()
   }
+}
+
+internal fun resolveInitialNormalOrientationPortrait(
+  isAndroidHost: Boolean,
+  profileWidth: Int,
+  profileHeight: Int,
+  hasLaunchPortraitExtra: Boolean,
+  launchPortrait: Boolean,
+  currentConfigPortrait: Boolean,
+): Boolean {
+  if (!isAndroidHost) {
+    return profileHeight > profileWidth
+  }
+  return if (hasLaunchPortraitExtra) launchPortrait else currentConfigPortrait
 }
 
 private enum class ControlPanelPage(val title: String) {
@@ -1547,6 +1644,7 @@ private fun RemoteSessionScreen(
   imeComposingText: String,
   customShortcuts: List<CustomShortcutItem>,
   caretState: CaretFocusState,
+  cursorSuppressedByDirectTouch: Boolean = false,
   liveCursorProvider: () -> CursorVisualState,
   fallbackCursorYProvider: () -> Int,
   onSendMouseButton: (RdpMouseButton, Boolean) -> Unit,
@@ -1582,6 +1680,9 @@ private fun RemoteSessionScreen(
   onClearTransitionSnapshot: (Long) -> Unit,
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
+  onSendAndroidNav: (Int) -> Unit = {},
+  onToggleAndroidKeepUnlocked: (Boolean) -> Unit = {},
+  onToggleAndroidDimScreen: (Boolean) -> Unit = {},
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
   onSwitchTransportMode: (TransportMode) -> Boolean,
@@ -1640,6 +1741,20 @@ private fun RemoteSessionScreen(
   var expandScalePicker by remember { mutableStateOf(false) }
   var expandProtocolConfig by remember { mutableStateOf(false) }
   var expandPortForward by remember { mutableStateOf(false) }
+  var androidSideNavEnabled by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_enabled", true))
+  }
+  var androidSideNavOnLeft by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_on_left", false))
+  }
+  var androidSideNavCollapsed by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_collapsed", false))
+  }
+  var androidEdgeGesturesEnabled by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_edge_gestures_enabled", true))
+  }
+  val androidKeepUnlocked by RemoteSessionCoordinator.androidKeepUnlocked.collectAsStateWithLifecycle()
+  val androidDimScreen by RemoteSessionCoordinator.androidDimScreen.collectAsStateWithLifecycle()
   var networkInlineNotice by remember { mutableStateOf<String?>(null) }
   var showStatsHud by remember { mutableStateOf(true) }
   var wasToolbarExpanded by remember { mutableStateOf(false) }
@@ -1733,9 +1848,9 @@ private fun RemoteSessionScreen(
       networkInlineNotice = null
     }
   }
-  var pendingProtocol by remember(profile.sessionProtocol, profile.isMacOsHost) {
+  var pendingProtocol by remember(profile.sessionProtocol, profile.isStreamOnlyHost) {
     mutableStateOf(
-      if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol,
+      if (profile.isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol,
     )
   }
   var pendingUsername by remember(profile.username) {
@@ -1758,6 +1873,9 @@ private fun RemoteSessionScreen(
   }
   var pendingHeight by remember(profile.height) {
     mutableIntStateOf(profile.height)
+  }
+  var pendingAndroidResMode by remember(profile.androidResolutionMode) {
+    mutableStateOf(AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
   }
   var pendingFps by remember(profile.streamFps) {
     mutableIntStateOf(profile.streamFps)
@@ -1851,6 +1969,7 @@ private fun RemoteSessionScreen(
     DeviceDisplayResolver.buildResolutionPresets(context, portrait = isPortraitOrientation)
   }
   LaunchedEffect(isPortraitOrientation) {
+    if (profile.isAndroidHost) return@LaunchedEffect
     val (orientedW, orientedH) = DeviceDisplayResolver.orientedDimensions(
       width = pendingWidth,
       height = pendingHeight,
@@ -1986,6 +2105,11 @@ private fun RemoteSessionScreen(
       val containerH = maxHeight.value.coerceAtLeast(1f)
       val viewAspect = containerW / containerH
       val desktopAspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+      val sidePillarWidthDp = if (desktopAspect < viewAspect) {
+        ((containerW - containerH * desktopAspect) * 0.5f).coerceAtLeast(0f)
+      } else {
+        0f
+      }
       val fittedModifier = if (desktopAspect >= viewAspect) {
         Modifier.fillMaxWidth().aspectRatio(desktopAspect)
       } else {
@@ -2200,18 +2324,24 @@ private fun RemoteSessionScreen(
           AndroidView(
             factory = onCreateSurfaceView,
             update = { view ->
-              view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled)
+              view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled && !profile.isAndroidHost)
               view.setViewOnlyMode(viewOnly)
               view.setMacOsHost(profile.isMacOsHost)
               if (extendState.enabled) {
                 view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
+                view.setAndroidEdgeGesturesEnabled(false)
                 view.updateTouchConfig(
                   if (extendState.touchTab == 0 && !extendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
                   else TouchInputMode.FULLSCREEN_TOUCHPAD,
                   profile.naturalScroll,
                 )
               } else {
-                view.setTabletMultiTouchMode(false)
+                view.setTabletMultiTouchMode(profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH)
+                view.setAndroidEdgeGesturesEnabled(
+                  profile.isAndroidHost &&
+                    profile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
+                    androidEdgeGesturesEnabled,
+                )
                 view.updateTouchConfig(profile.touchInputMode, profile.naturalScroll)
               }
             },
@@ -2222,6 +2352,7 @@ private fun RemoteSessionScreen(
         AndroidView(
           factory = onCreateCursorView,
           update = { overlay ->
+            overlay.setSuppressedByDirectTouch(cursorSuppressedByDirectTouch)
             overlay.setRemoteScalePercent(
               if (extendState.enabled) extendState.scalePercent else profile.resolvedUnifiedScale(),
             )
@@ -2245,6 +2376,41 @@ private fun RemoteSessionScreen(
               },
           )
         }
+      }
+
+      if (
+        profile.isAndroidHost &&
+        androidSideNavEnabled &&
+        isConnected &&
+        !toolbarExpanded &&
+        !showFileTransferPage &&
+        !isFloatingMode &&
+        !extendState.enabled &&
+        !viewOnly &&
+        !softKeyboardActive &&
+        !imeEngaged &&
+        sidePillarWidthDp >= 64f
+      ) {
+        AndroidQuickNavBar(
+          modifier = Modifier
+            .align(if (androidSideNavOnLeft) Alignment.CenterStart else Alignment.CenterEnd)
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 8.dp)
+            .registerBlockingOverlay(overlayRegistry, "android_quick_nav"),
+          collapsed = androidSideNavCollapsed,
+          onLeftSide = androidSideNavOnLeft,
+          onSendNav = onSendAndroidNav,
+          onToggleSide = {
+            val nextLeft = !androidSideNavOnLeft
+            androidSideNavOnLeft = nextLeft
+            panelPrefs.edit().putBoolean("android_host_side_nav_on_left", nextLeft).apply()
+          },
+          onToggleCollapsed = {
+            val nextCollapsed = !androidSideNavCollapsed
+            androidSideNavCollapsed = nextCollapsed
+            panelPrefs.edit().putBoolean("android_host_side_nav_collapsed", nextCollapsed).apply()
+          },
+        )
       }
     }
 
@@ -2330,14 +2496,26 @@ private fun RemoteSessionScreen(
         }
         val badgeText = when {
           isError -> "连接失败"
-          isTakeoverOrKick && discState.endKind == "taken_over" -> "已被接管"
-          isTakeoverOrKick -> "已被断开"
+          isTakeoverOrKick -> when (discState.endKind) {
+            "taken_over" -> "已被接管"
+            "consent_rejected" -> "未获授权"
+            "consent_timeout" -> "请求超时"
+            "host_locked" -> "设备锁屏"
+            "control_denied" -> "未允许控制"
+            else -> "已被断开"
+          }
           else -> "连接已断开"
         }
         val cardTitle = when {
           isError -> "无法连接主机"
-          isTakeoverOrKick && discState.endKind == "taken_over" -> "当前远控已被接管"
-          isTakeoverOrKick -> "远控连接已断开"
+          isTakeoverOrKick -> when (discState.endKind) {
+            "taken_over" -> "当前远控已被接管"
+            "consent_rejected" -> "未开启屏幕共享"
+            "consent_timeout" -> "等待确认超时"
+            "host_locked" -> "被控端已锁屏"
+            "control_denied" -> "对方未允许控制"
+            else -> "远控连接已断开"
+          }
           else -> "会话已断开"
         }
         SessionStatusModalCard(
@@ -2361,7 +2539,11 @@ private fun RemoteSessionScreen(
           } else {
             null
           },
-          primaryLabel = if (isTakeoverOrKick) "重新接管" else "重新连接",
+          primaryLabel = when {
+            isTakeoverOrKick && discState?.endKind == "control_denied" -> null
+            isTakeoverOrKick -> "重新接管"
+            else -> "重新连接"
+          },
           onPrimary = onReconnect,
         )
       }
@@ -2388,7 +2570,7 @@ private fun RemoteSessionScreen(
       isConnected = isConnected,
       isExtendMode = extendState.enabled,
       hasPhysicalMouse = hasPhysicalMouse,
-      usePointerCapture = profile.usePointerCapture,
+      usePointerCapture = profile.usePointerCapture && !profile.isAndroidHost,
       pointerCaptured = pointerCaptured,
       toolbarExpanded = toolbarExpanded || showFileTransferPage,
       softKeyboardActive = softKeyboardActive,
@@ -2565,6 +2747,7 @@ private fun RemoteSessionScreen(
         pendingAggressivePunch != profile.aggressivePunch ||
         pendingFps != profile.streamFps ||
         pendingBitrateMbps != profile.targetBitrateMbps ||
+        (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
         pendingWidth != profile.width ||
         pendingHeight != profile.height ||
         scaleChanged ||
@@ -2812,13 +2995,79 @@ private fun RemoteSessionScreen(
                           .padding(horizontal = 10.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                       ) {
-                        if (profile.isMacOsHost) {
-                          PanelActionChip(label = "Cmd 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
-                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
-                        } else {
-                          PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
-                          PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
-                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                        when {
+                          profile.isAndroidHost -> {
+                            PanelActionChip(
+                              label = "返回",
+                              enabled = !viewOnly,
+                              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_BACK) },
+                              modifier = Modifier.weight(0.9f),
+                            )
+                            PanelActionChip(
+                              label = "主页",
+                              enabled = !viewOnly,
+                              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_HOME) },
+                              modifier = Modifier.weight(0.9f),
+                            )
+                            PanelActionChip(
+                              label = "多任务",
+                              enabled = !viewOnly,
+                              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_RECENTS) },
+                              modifier = Modifier.weight(1.0f),
+                            )
+                            PanelActionChip(
+                              label = "锁屏",
+                              enabled = !viewOnly,
+                              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_LOCK_SCREEN) },
+                              modifier = Modifier.weight(0.9f),
+                            )
+                            PanelActionChip(
+                              label = "剪贴板",
+                              onClick = onSyncClipboard,
+                              modifier = Modifier.weight(1.0f),
+                            )
+                          }
+                          profile.isMacOsHost -> {
+                            PanelActionChip(label = "Cmd 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
+                            PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
+                          }
+                          else -> {
+                            PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
+                            PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
+                            PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                          }
+                        }
+                      }
+                    }
+
+                    if (profile.isAndroidHost) {
+                      Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceSubtle,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                      ) {
+                        Column(
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                          verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                          MinimalSwitchRow(
+                            title = "保持被控端解锁",
+                            subtitle = "开启后防止自动熄屏锁定（断开期间恢复，重连后自动保持）",
+                            checked = androidKeepUnlocked,
+                            onCheckedChange = { enabled ->
+                              onToggleAndroidKeepUnlocked(enabled)
+                            },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "降低被控端亮度",
+                            subtitle = "开启后将被控端亮度压至最低（断开期间恢复，重连后自动保持）",
+                            checked = androidDimScreen,
+                            onCheckedChange = { enabled ->
+                              onToggleAndroidDimScreen(enabled)
+                            },
+                          )
                         }
                       }
                     }
@@ -2882,64 +3131,120 @@ private fun RemoteSessionScreen(
                       border = BorderStroke(1.dp, HairlineBorder),
                     ) {
                       Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
-                        val connectedRes = (sessionState as? RdpSessionState.Connected)?.takeIf { liveResolutionMismatch }
-                        PanelNavRow(
-                          title = "分辨率",
-                          value = if (connectedRes != null) {
-                            "${pendingWidth}×$pendingHeight (当前 ${connectedRes.width}×${connectedRes.height})"
-                          } else {
-                            "${pendingWidth}×$pendingHeight"
-                          },
-                          expanded = expandResPicker,
-                          onClick = {
-                            expandResPicker = !expandResPicker
-                            if (expandResPicker) expandScalePicker = false
-                          },
-                        )
-                        if (expandResPicker) {
-                          FlowRow(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                          ) {
-                            resolutionPresets.forEach { preset ->
-                              MinimalChip(
-                                label = preset.chipLabel,
-                                selected = pendingWidth == preset.width && pendingHeight == preset.height,
-                                onClick = {
-                                  pendingWidth = preset.width
-                                  pendingHeight = preset.height
-                                  expandResPicker = false
-                                },
-                              )
+                        if (profile.isAndroidHost) {
+                          val connectedRes = sessionState as? RdpSessionState.Connected
+                          val effScreenW = connectedRes?.captureWidth?.takeIf { it > 0 } ?: profile.hostScreenWidth
+                          val effScreenH = connectedRes?.captureHeight?.takeIf { it > 0 } ?: profile.hostScreenHeight
+                          val androidOptions = remember(effScreenW, effScreenH) {
+                            AndroidResolutionPolicy.buildOptions(
+                              hostScreenWidth = effScreenW,
+                              hostScreenHeight = effScreenH,
+                              forHostDevice = false,
+                            )
+                          }
+                          val effectiveAndroidMode = remember(pendingAndroidResMode, effScreenW, effScreenH) {
+                            AndroidResolutionPolicy.resolveEffectiveOptionMode(
+                              storedMode = pendingAndroidResMode,
+                              hostScreenWidth = effScreenW,
+                              hostScreenHeight = effScreenH,
+                            )
+                          }
+                          val modeLabel = AndroidResolutionPolicy.formatSummaryLabel(
+                            mode = effectiveAndroidMode,
+                            hostScreenWidth = effScreenW,
+                            hostScreenHeight = effScreenH,
+                            liveStreamWidth = connectedRes?.width ?: 0,
+                            liveStreamHeight = connectedRes?.height ?: 0,
+                          )
+                          PanelNavRow(
+                            title = "分辨率",
+                            value = modeLabel,
+                            expanded = expandResPicker,
+                            onClick = {
+                              expandResPicker = !expandResPicker
+                              if (expandResPicker) expandScalePicker = false
+                            },
+                          )
+                          if (expandResPicker) {
+                            FlowRow(
+                              modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                              horizontalArrangement = Arrangement.spacedBy(6.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              androidOptions.forEach { opt ->
+                                MinimalChip(
+                                  label = opt.label,
+                                  selected = effectiveAndroidMode == opt.mode,
+                                  onClick = {
+                                    pendingAndroidResMode = opt.mode
+                                    pendingWidth = opt.width
+                                    pendingHeight = opt.height
+                                    expandResPicker = false
+                                  },
+                                )
+                              }
                             }
                           }
-                        }
-                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                        PanelNavRow(
-                          title = "显示缩放",
-                          value = if (pendingScalePercent <= 0) "默认 (100%)" else "$pendingScalePercent%",
-                          expanded = expandScalePicker,
-                          onClick = {
-                            expandScalePicker = !expandScalePicker
-                            if (expandScalePicker) expandResPicker = false
-                          },
-                        )
-                        if (expandScalePicker) {
-                          FlowRow(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                          ) {
-                            ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
-                              MinimalChip(
-                                label = if (preset == 0) "默认" else "$preset%",
-                                selected = pendingScalePercent == preset,
-                                onClick = {
-                                  pendingScalePercent = preset
-                                  expandScalePicker = false
-                                },
-                              )
+                        } else {
+                          val connectedRes = (sessionState as? RdpSessionState.Connected)?.takeIf { liveResolutionMismatch }
+                          PanelNavRow(
+                            title = "分辨率",
+                            value = if (connectedRes != null) {
+                              "${pendingWidth}×$pendingHeight (当前 ${connectedRes.width}×${connectedRes.height})"
+                            } else {
+                              "${pendingWidth}×$pendingHeight"
+                            },
+                            expanded = expandResPicker,
+                            onClick = {
+                              expandResPicker = !expandResPicker
+                              if (expandResPicker) expandScalePicker = false
+                            },
+                          )
+                          if (expandResPicker) {
+                            FlowRow(
+                              modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                              horizontalArrangement = Arrangement.spacedBy(6.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              resolutionPresets.forEach { preset ->
+                                MinimalChip(
+                                  label = preset.chipLabel,
+                                  selected = pendingWidth == preset.width && pendingHeight == preset.height,
+                                  onClick = {
+                                    pendingWidth = preset.width
+                                    pendingHeight = preset.height
+                                    expandResPicker = false
+                                  },
+                                )
+                              }
+                            }
+                          }
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          PanelNavRow(
+                            title = "显示缩放",
+                            value = if (pendingScalePercent <= 0) "默认 (100%)" else "$pendingScalePercent%",
+                            expanded = expandScalePicker,
+                            onClick = {
+                              expandScalePicker = !expandScalePicker
+                              if (expandScalePicker) expandResPicker = false
+                            },
+                          )
+                          if (expandScalePicker) {
+                            FlowRow(
+                              modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                              horizontalArrangement = Arrangement.spacedBy(6.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
+                                MinimalChip(
+                                  label = if (preset == 0) "默认" else "$preset%",
+                                  selected = pendingScalePercent == preset,
+                                  onClick = {
+                                    pendingScalePercent = preset
+                                    expandScalePicker = false
+                                  },
+                                )
+                              }
                             }
                           }
                         }
@@ -3010,7 +3315,7 @@ private fun RemoteSessionScreen(
                       }
                     }
 
-                    if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                    if (pendingProtocol == SessionProtocol.DIRECT_STREAM && !profile.isAndroidHost) {
                       Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -3035,76 +3340,141 @@ private fun RemoteSessionScreen(
 
                   ControlPanelPage.INPUT -> {
                     PanelSectionCard(title = "触控") {
-                      SegmentedControl(
-                        options = listOf("全屏触控板", "触屏直点"),
-                        selectedIndex = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) 0 else 1,
-                        onSelect = { idx ->
-                          val mode = if (idx == 0) {
-                            TouchInputMode.FULLSCREEN_TOUCHPAD
-                          } else {
-                            TouchInputMode.DIRECT_TOUCH
-                          }
-                          pendingTouchInputMode = mode
-                          onApplySettings(profile.copy(touchInputMode = mode), false)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                      )
-                      if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
-                        PanelNavRow(
-                          title = "操作指南",
-                          value = "查看单/双/三指手势",
-                          onClick = { showTouchpadGestureGuide = true },
-                        )
-                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                        MinimalSwitchRow(
-                          title = "显示鼠标按键",
-                          subtitle = if (profile.showTouchpadMouseButtons) {
-                            "底部显示左/右键 · 按住可搭配触控板滑动 · 静止长按拖动位置"
-                          } else {
-                            "开启后在屏幕底部显示悬浮鼠标左键与右键"
+                      if (profile.isAndroidHost) {
+                        SegmentedControl(
+                          options = listOf("原生触控", "触控板"),
+                          selectedIndex = if (profile.touchInputMode == TouchInputMode.DIRECT_TOUCH) 0 else 1,
+                          onSelect = { idx ->
+                            val mode = if (idx == 0) {
+                              TouchInputMode.DIRECT_TOUCH
+                            } else {
+                              TouchInputMode.FULLSCREEN_TOUCHPAD
+                            }
+                            pendingTouchInputMode = mode
+                            onApplySettings(profile.copy(touchInputMode = mode), false)
                           },
-                          checked = profile.showTouchpadMouseButtons,
-                          onCheckedChange = { enabled ->
-                            onApplySettings(profile.copy(showTouchpadMouseButtons = enabled), false)
-                          },
-                        )
-                      } else {
-                        Text(
-                          text = "点击画面即左键绝对定位",
-                          style = MaterialTheme.typography.labelSmall,
-                          color = TextMuted,
-                        )
-                      }
-                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                      val sensTenths = (pendingMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
-                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
                           modifier = Modifier.fillMaxWidth(),
-                          horizontalArrangement = Arrangement.SpaceBetween,
-                          verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        )
+                        if (profile.touchInputMode == TouchInputMode.DIRECT_TOUCH) {
                           Text(
-                            text = "指针移动灵敏度",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextPrimary,
+                            text = "手指与手写笔直接操作被控端屏幕，支持实时跟手拖动、长按与双指缩放；外接鼠标自动浮现光标",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
                           )
-                          Text(
-                            text = "${sensTenths / 10}.${sensTenths % 10}x",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary,
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "侧边快捷导航条",
+                            subtitle = "横屏两侧有留白时展示返回 / 桌面 / 多任务 / 通知栏快捷条，支持切换左右或收起",
+                            checked = androidSideNavEnabled,
+                            onCheckedChange = { enabled ->
+                              androidSideNavEnabled = enabled
+                              panelPrefs.edit().putBoolean("android_host_side_nav_enabled", enabled).apply()
+                            },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "画布边缘手势辅助",
+                            subtitle = "画布左/右边缘内滑返回、顶边下滑打开通知栏、底边上滑回桌面",
+                            checked = androidEdgeGesturesEnabled,
+                            onCheckedChange = { enabled ->
+                              androidEdgeGesturesEnabled = enabled
+                              panelPrefs.edit().putBoolean("android_host_edge_gestures_enabled", enabled).apply()
+                            },
+                          )
+                        } else {
+                          PanelNavRow(
+                            title = "操作指南",
+                            value = "查看单/双/三指手势",
+                            onClick = { showTouchpadGestureGuide = true },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "显示鼠标按键",
+                            subtitle = if (profile.showTouchpadMouseButtons) {
+                              "底部显示左/右键 · 按住可搭配触控板滑动 · 静止长按拖动位置"
+                            } else {
+                              "开启后在屏幕底部显示悬浮鼠标左键与右键"
+                            },
+                            checked = profile.showTouchpadMouseButtons,
+                            onCheckedChange = { enabled ->
+                              onApplySettings(profile.copy(showTouchpadMouseButtons = enabled), false)
+                            },
                           )
                         }
-                        MinimalSlider(
-                          value = pendingMouseSensitivity,
-                          onValueChange = { pendingMouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
-                          onValueChangeFinished = {
-                            if (pendingMouseSensitivity != profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) {
-                              onApplySettings(profile.copy(mouseSensitivity = pendingMouseSensitivity), false)
+                      } else {
+                        SegmentedControl(
+                          options = listOf("全屏触控板", "触屏直点"),
+                          selectedIndex = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) 0 else 1,
+                          onSelect = { idx ->
+                            val mode = if (idx == 0) {
+                              TouchInputMode.FULLSCREEN_TOUCHPAD
+                            } else {
+                              TouchInputMode.DIRECT_TOUCH
                             }
+                            pendingTouchInputMode = mode
+                            onApplySettings(profile.copy(touchInputMode = mode), false)
                           },
-                          valueRange = 0.2f..2.5f,
+                          modifier = Modifier.fillMaxWidth(),
                         )
+                        if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+                          PanelNavRow(
+                            title = "操作指南",
+                            value = "查看单/双/三指手势",
+                            onClick = { showTouchpadGestureGuide = true },
+                          )
+                          HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                          MinimalSwitchRow(
+                            title = "显示鼠标按键",
+                            subtitle = if (profile.showTouchpadMouseButtons) {
+                              "底部显示左/右键 · 按住可搭配触控板滑动 · 静止长按拖动位置"
+                            } else {
+                              "开启后在屏幕底部显示悬浮鼠标左键与右键"
+                            },
+                            checked = profile.showTouchpadMouseButtons,
+                            onCheckedChange = { enabled ->
+                              onApplySettings(profile.copy(showTouchpadMouseButtons = enabled), false)
+                            },
+                          )
+                        } else {
+                          Text(
+                            text = "点击画面即左键绝对定位",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                          )
+                        }
+                      }
+                      if (!profile.isAndroidHost || profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        val sensTenths = (pendingMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                          Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                          ) {
+                            Text(
+                              text = "指针移动灵敏度",
+                              style = MaterialTheme.typography.bodySmall,
+                              color = TextPrimary,
+                            )
+                            Text(
+                              text = "${sensTenths / 10}.${sensTenths % 10}x",
+                              style = MaterialTheme.typography.labelMedium,
+                              fontFamily = FontFamily.Monospace,
+                              color = TextSecondary,
+                            )
+                          }
+                          MinimalSlider(
+                            value = pendingMouseSensitivity,
+                            onValueChange = { pendingMouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
+                            onValueChangeFinished = {
+                              if (pendingMouseSensitivity != profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) {
+                                onApplySettings(profile.copy(mouseSensitivity = pendingMouseSensitivity), false)
+                              }
+                            },
+                            valueRange = 0.2f..2.5f,
+                          )
+                        }
                       }
                     }
 
@@ -3117,17 +3487,22 @@ private fun RemoteSessionScreen(
                       MinimalSwitchRow(
                         title = "全键盘按键拦截",
                         subtitle = when {
-                          !profile.interceptSystemKeys -> if (profile.isMacOsHost) {
+                          !profile.interceptSystemKeys -> if (profile.isAndroidHost) {
+                            "仅发送普通按键，系统快捷键交由本机系统处理"
+                          } else if (profile.isMacOsHost) {
                             "仅发送普通按键，Cmd / 系统快捷键交由本机系统处理"
                           } else {
                             "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
                           }
-                          !a11yEnabled -> if (profile.isMacOsHost) {
+                          !a11yEnabled -> if (profile.isAndroidHost) {
+                            "已开启，需启用无障碍服务以接管外接键盘系统快捷键"
+                          } else if (profile.isMacOsHost) {
                             "已开启，需启用无障碍服务以接管 Cmd / 系统快捷键"
                           } else {
                             "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
                           }
                           a11yBypassed || multiControlEnabled -> "已开启，待无障碍服务恢复接管"
+                          profile.isAndroidHost -> "远控焦点下接管外接键盘系统快捷键（如 Esc 返回、Win 回桌面）"
                           profile.isMacOsHost -> "远控焦点下接管 Cmd / Option+Tab 组合键"
                           else -> "远控焦点下接管 Win / Alt+Tab 组合键"
                         },
@@ -3149,14 +3524,22 @@ private fun RemoteSessionScreen(
                         devices = connectedPeripherals.mice,
                         emptyText = "未检测到有线或蓝牙鼠标",
                       )
-                      MinimalSwitchRow(
-                        title = "沉浸式鼠标",
-                        subtitle = "锁定光标，防止滑至屏幕边缘误触系统手势",
-                        checked = profile.usePointerCapture,
-                        onCheckedChange = { enabled ->
-                          onApplySettings(profile.copy(usePointerCapture = enabled), false)
-                        },
-                      )
+                      if (!profile.isAndroidHost) {
+                        MinimalSwitchRow(
+                          title = "沉浸式鼠标",
+                          subtitle = "锁定光标，防止滑至屏幕边缘误触系统手势",
+                          checked = profile.usePointerCapture,
+                          onCheckedChange = { enabled ->
+                            onApplySettings(profile.copy(usePointerCapture = enabled), false)
+                          },
+                        )
+                      } else {
+                        Text(
+                          text = "检测到外接鼠标时自动显示远程指针并使用绝对点击定位；手指触摸自动隐藏指针",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = TextMuted,
+                        )
+                      }
                     }
 
                     if (profile.interceptSystemKeys && (!a11yEnabled || a11yBypassed || multiControlEnabled)) {
@@ -3210,7 +3593,13 @@ private fun RemoteSessionScreen(
 
                   ControlPanelPage.SECURITY -> {
                     PanelSectionCard(title = "隐私与锁屏") {
-                      if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                      if (profile.isAndroidHost) {
+                        Text(
+                          text = "Android 被控端的远程操控开关与指点模式权限由被控端设备在「作为被控端」页面统一配置；您仍可通过快捷面板的「仅观看」暂停发送触控输入。",
+                          style = MaterialTheme.typography.bodySmall,
+                          color = TextMuted,
+                        )
+                      } else if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
                         MinimalSwitchRow(
                           title = "隐私屏模式",
                           subtitle = if (profile.isMacOsHost) {
@@ -3324,7 +3713,7 @@ private fun RemoteSessionScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                           ) {
                             HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                            if (!profile.isMacOsHost) {
+                            if (!profile.isStreamOnlyHost) {
                               SegmentedControl(
                                 options = SessionProtocol.entries.map { it.shortLabel },
                                 selectedIndex = SessionProtocol.entries.indexOf(pendingProtocol).coerceAtLeast(0),
@@ -3471,7 +3860,7 @@ private fun RemoteSessionScreen(
                                 MinimalCompactTextField(
                                   value = pendingHost,
                                   onValueChange = { pendingHost = it },
-                                  label = "被控电脑 IP / 域名",
+                                  label = "被控设备 IP / 域名",
                                   placeholder = "如 192.168.1.10",
                                   fontFamily = FontFamily.Monospace,
                                   modifier = Modifier.weight(2.1f),
@@ -3754,7 +4143,7 @@ private fun RemoteSessionScreen(
               ) {
                 OutlinedButton(
                   onClick = {
-                    pendingProtocol = if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol
+                    pendingProtocol = if (profile.isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else profile.sessionProtocol
                     pendingUsername = profile.username
                     pendingDomain = profile.domain
                     pendingPassword = profile.password
@@ -3762,6 +4151,7 @@ private fun RemoteSessionScreen(
                     pendingUnlockPassword = profile.unlockPassword
                     pendingWidth = profile.width
                     pendingHeight = profile.height
+                    pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)
                     pendingFps = profile.streamFps
                     pendingScalePercent = profile.resolvedUnifiedScale()
                     pendingBitrateMbps = profile.targetBitrateMbps
@@ -3828,9 +4218,10 @@ private fun RemoteSessionScreen(
                       domain = pendingDomain.trim(),
                       password = pendingPassword,
                       unlockPassword = pendingUnlockPassword,
-                      sessionProtocol = if (profile.isMacOsHost) SessionProtocol.DIRECT_STREAM else pendingProtocol,
+                      sessionProtocol = if (profile.isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else pendingProtocol,
                       width = pendingWidth,
                       height = pendingHeight,
+                      androidResolutionMode = if (profile.isAndroidHost) pendingAndroidResMode else profile.androidResolutionMode,
                       streamFps = pendingFps,
                       targetBitrateMbps = pendingBitrateMbps,
                       codecMode = pendingCodecMode,
@@ -3917,6 +4308,7 @@ private fun RemoteSessionScreen(
           .registerBlockingOverlay(overlayRegistry, "ime_accessory_bar"),
         heldModifiers = heldModifiers,
         isMacOsHost = profile.isMacOsHost,
+        isAndroidHost = profile.isAndroidHost,
         controller = accessoryKeyController,
         composingPreview = imeComposingText,
         customShortcuts = customShortcuts,
@@ -3938,6 +4330,7 @@ private fun RemoteSessionScreen(
             maxPanPx = maxPanPx,
           )
         },
+        onSendAndroidNav = onSendAndroidNav,
         onOpenShortcutEditor = { showShortcutEditor = true },
         onSyncClipboard = onSyncClipboard,
         onDismissKeyboard = { onToggleSoftKeyboard(false) },
@@ -5935,10 +6328,187 @@ private fun DraggableFloatingIconButton(
 }
 
 @Composable
+private fun AndroidQuickNavBar(
+  modifier: Modifier = Modifier,
+  collapsed: Boolean,
+  onLeftSide: Boolean,
+  onSendNav: (Int) -> Unit,
+  onToggleSide: () -> Unit,
+  onToggleCollapsed: () -> Unit,
+) {
+  val view = LocalView.current
+  val glassBg = Color(0xD6101218)
+  val borderCol = Color.White.copy(alpha = 0.16f)
+  val fgCol = Color(0xFFF3F4F6)
+  val subFgCol = Color(0xFFB4B9C4)
+
+  if (collapsed) {
+    Surface(
+      modifier = modifier
+        .width(26.dp)
+        .clickable {
+          view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+          onToggleCollapsed()
+        },
+      shape = RoundedCornerShape(13.dp),
+      color = glassBg,
+      border = BorderStroke(1.dp, borderCol),
+      shadowElevation = 6.dp,
+    ) {
+      Column(
+        modifier = Modifier.padding(vertical = 10.dp, horizontal = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = if (onLeftSide) "›" else "‹",
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Bold,
+          color = fgCol,
+        )
+        Text(
+          text = "导\n航",
+          style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.Medium),
+          color = subFgCol,
+        )
+      }
+    }
+    return
+  }
+
+  Surface(
+    modifier = modifier.width(50.dp),
+    shape = RoundedCornerShape(18.dp),
+    color = glassBg,
+    border = BorderStroke(1.dp, borderCol),
+    shadowElevation = 8.dp,
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      val navItems = listOf(
+        Triple("返回", DirectStreamProtocol.SPECIAL_ANDROID_BACK, 0),
+        Triple("桌面", DirectStreamProtocol.SPECIAL_ANDROID_HOME, 1),
+        Triple("任务", DirectStreamProtocol.SPECIAL_ANDROID_RECENTS, 2),
+        Triple("通知", DirectStreamProtocol.SPECIAL_ANDROID_NOTIFICATIONS, 3),
+      )
+      navItems.forEach { (label, action, iconKind) ->
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable {
+              view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+              onSendNav(action)
+            }
+            .padding(vertical = 5.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          Canvas(modifier = Modifier.size(16.dp)) {
+            val s = size.minDimension
+            val strokePx = 1.65.dp.toPx()
+            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            when (iconKind) {
+              0 -> { // Back triangle
+                val p = Path().apply {
+                  moveTo(s * 0.72f, s * 0.16f)
+                  lineTo(s * 0.22f, s * 0.50f)
+                  lineTo(s * 0.72f, s * 0.84f)
+                  close()
+                }
+                drawPath(p, color = fgCol, style = stroke)
+              }
+              1 -> { // Home circle
+                drawCircle(
+                  color = fgCol,
+                  radius = s * 0.34f,
+                  center = Offset(s * 0.5f, s * 0.5f),
+                  style = stroke,
+                )
+              }
+              2 -> { // Recents square
+                drawRoundRect(
+                  color = fgCol,
+                  topLeft = Offset(s * 0.2f, s * 0.2f),
+                  size = androidx.compose.ui.geometry.Size(s * 0.6f, s * 0.6f),
+                  cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.5.dp.toPx()),
+                  style = stroke,
+                )
+              }
+              else -> { // Notifications shade lines
+                drawLine(fgCol, Offset(s * 0.16f, s * 0.24f), Offset(s * 0.84f, s * 0.24f), strokeWidth = strokePx, cap = StrokeCap.Round)
+                drawLine(fgCol, Offset(s * 0.26f, s * 0.52f), Offset(s * 0.74f, s * 0.52f), strokeWidth = strokePx, cap = StrokeCap.Round)
+                drawLine(fgCol, Offset(s * 0.38f, s * 0.78f), Offset(s * 0.62f, s * 0.78f), strokeWidth = strokePx, cap = StrokeCap.Round)
+              }
+            }
+          }
+          Text(
+            text = label,
+            style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
+            color = subFgCol,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+      }
+
+      HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        color = borderCol,
+      )
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .clickable {
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onToggleSide()
+          }
+          .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Text(
+          text = "⇄ 换边",
+          style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
+          color = subFgCol,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .clickable {
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onToggleCollapsed()
+          }
+          .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Text(
+          text = if (onLeftSide) "‹ 收起" else "收起 ›",
+          style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
+          color = subFgCol,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun SoftKeyboardAccessoryBar(
   modifier: Modifier = Modifier,
   heldModifiers: SoftKeyboardHeldModifiers,
   isMacOsHost: Boolean = false,
+  isAndroidHost: Boolean = false,
   controller: AccessoryKeyController,
   composingPreview: String,
   customShortcuts: List<CustomShortcutItem>,
@@ -5946,6 +6516,7 @@ private fun SoftKeyboardAccessoryBar(
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
   onManualPanDown: () -> Unit,
+  onSendAndroidNav: (Int) -> Unit = {},
   onOpenShortcutEditor: () -> Unit,
   onSyncClipboard: () -> Unit,
   onDismissKeyboard: () -> Unit,
@@ -5956,6 +6527,14 @@ private fun SoftKeyboardAccessoryBar(
     }
   }
 
+  val androidShortcuts = remember {
+    listOf(
+      "全选" to AccessoryKeyAction.KeyChord(listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_A)),
+      "复制" to AccessoryKeyAction.KeyChord(listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_C)),
+      "粘贴" to AccessoryKeyAction.KeyChord(listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_V)),
+      "撤回" to AccessoryKeyAction.KeyChord(listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_Z)),
+    )
+  }
   val modifierKeys = remember(isMacOsHost) {
     listOfNotNull(
       WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)?.let {
@@ -5981,6 +6560,16 @@ private fun SoftKeyboardAccessoryBar(
       WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_UP)?.let { "↑" to it },
       WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)?.let { "↓" to it },
       WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT)?.let { "→" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ENTER)?.let { "Enter" to it },
+    )
+  }
+  val androidQuickKeys = remember {
+    listOfNotNull(
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_LEFT)?.let { "←" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_UP)?.let { "↑" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)?.let { "↓" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT)?.let { "→" to it },
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_FORWARD_DEL)?.let { "Del" to it },
       WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ENTER)?.let { "Enter" to it },
     )
   }
@@ -6010,65 +6599,109 @@ private fun SoftKeyboardAccessoryBar(
           if (composingPreview.isNotBlank()) {
             MinimalTag(text = "拼: $composingPreview", textColor = StatusWarning)
           }
-          modifierKeys.forEach { (keyCode, label, scancode) ->
-            val held = when (keyCode) {
-              KeyEvent.KEYCODE_CTRL_LEFT -> heldModifiers.ctrl
-              KeyEvent.KEYCODE_ALT_LEFT -> heldModifiers.alt
-              KeyEvent.KEYCODE_META_LEFT -> heldModifiers.win
-              KeyEvent.KEYCODE_SHIFT_LEFT -> heldModifiers.shift
-              else -> false
-            }
-            ImeKeyboardKeyCap(
-              label = label,
-              action = AccessoryKeyAction.HardwareKey(scancode, repeatable = false),
-              controller = controller,
-              isModifierKey = true,
-              modifierHeld = held,
+          if (isAndroidHost) {
+            ImeBarChip(
+              label = "返回",
+              selected = false,
+              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_BACK) },
             )
-          }
-          Box(
-            modifier = Modifier
-              .width(1.dp)
-              .height(16.dp)
-              .background(HairlineBorder),
-          )
-          customShortcuts.forEach { item ->
-            key(item.id) {
-              val action = remember(item) { AccessoryKeyAction.fromCustomShortcut(item) }
-              if (action != null) {
-                ImeKeyboardKeyCap(
-                  label = item.label,
-                  action = action,
-                  controller = controller,
-                )
+            ImeBarChip(
+              label = "桌面",
+              selected = false,
+              onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_HOME) },
+            )
+            Box(
+              modifier = Modifier
+                .width(1.dp)
+                .height(16.dp)
+                .background(HairlineBorder),
+            )
+            androidShortcuts.forEach { (label, action) ->
+              ImeKeyboardKeyCap(
+                label = label,
+                action = action,
+                controller = controller,
+              )
+            }
+            Box(
+              modifier = Modifier
+                .width(1.dp)
+                .height(16.dp)
+                .background(HairlineBorder),
+            )
+            androidQuickKeys.forEach { (label, scancode) ->
+              ImeKeyboardKeyCap(
+                label = label,
+                action = AccessoryKeyAction.HardwareKey(scancode),
+                controller = controller,
+              )
+            }
+            ImeBarChip(
+              label = "发送剪贴板",
+              selected = false,
+              onClick = onSyncClipboard,
+            )
+          } else {
+            modifierKeys.forEach { (keyCode, label, scancode) ->
+              val held = when (keyCode) {
+                KeyEvent.KEYCODE_CTRL_LEFT -> heldModifiers.ctrl
+                KeyEvent.KEYCODE_ALT_LEFT -> heldModifiers.alt
+                KeyEvent.KEYCODE_META_LEFT -> heldModifiers.win
+                KeyEvent.KEYCODE_SHIFT_LEFT -> heldModifiers.shift
+                else -> false
+              }
+              ImeKeyboardKeyCap(
+                label = label,
+                action = AccessoryKeyAction.HardwareKey(scancode, repeatable = false),
+                controller = controller,
+                isModifierKey = true,
+                modifierHeld = held,
+              )
+            }
+            Box(
+              modifier = Modifier
+                .width(1.dp)
+                .height(16.dp)
+                .background(HairlineBorder),
+            )
+            customShortcuts.forEach { item ->
+              key(item.id) {
+                val action = remember(item) { AccessoryKeyAction.fromCustomShortcut(item) }
+                if (action != null) {
+                  ImeKeyboardKeyCap(
+                    label = item.label,
+                    action = action,
+                    controller = controller,
+                  )
+                }
               }
             }
-          }
-          ImeBarChip(
-            label = "+ 定制",
-            selected = false,
-            textColor = StatusSuccess,
-            borderColor = StatusSuccess.copy(alpha = 0.5f),
-            onClick = onOpenShortcutEditor,
-          )
-          Box(
-            modifier = Modifier
-              .width(1.dp)
-              .height(16.dp)
-              .background(HairlineBorder),
-          )
-          quickKeys.forEach { (label, scancode) ->
-            ImeKeyboardKeyCap(
-              label = label,
-              action = AccessoryKeyAction.HardwareKey(scancode),
-              controller = controller,
+            ImeBarChip(
+              label = "+ 定制",
+              selected = false,
+              textColor = StatusSuccess,
+              borderColor = StatusSuccess.copy(alpha = 0.5f),
+              onClick = onOpenShortcutEditor,
+            )
+            Box(
+              modifier = Modifier
+                .width(1.dp)
+                .height(16.dp)
+                .background(HairlineBorder),
+            )
+            quickKeys.forEach { (label, scancode) ->
+              ImeKeyboardKeyCap(
+                label = label,
+                action = AccessoryKeyAction.HardwareKey(scancode),
+                controller = controller,
+              )
+            }
+            ImeBarChip(
+              label = "发送剪贴板",
+              selected = false,
+              onClick = onSyncClipboard,
             )
           }
-          ImeBarChip(
-            label = "发送剪贴板",
-            selected = false,
-            onClick = onSyncClipboard,
-          )
         }
         Spacer(modifier = Modifier.width(6.dp))
         Box(
@@ -6865,7 +7498,7 @@ private fun SessionStatusModalCard(
   onDismiss: () -> Unit,
   secondaryLabel: String? = null,
   onSecondary: (() -> Unit)? = null,
-  primaryLabel: String,
+  primaryLabel: String? = null,
   onPrimary: () -> Unit,
 ) {
   Surface(
@@ -6994,17 +7627,19 @@ private fun SessionStatusModalCard(
           }
         }
 
-        Button(
-          onClick = onPrimary,
-          shape = RoundedCornerShape(9.dp),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-          modifier = Modifier.height(36.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AccentWhite,
-            contentColor = AccentOnWhite,
-          ),
-        ) {
-          Text(primaryLabel, maxLines = 1, softWrap = false)
+        if (!primaryLabel.isNullOrBlank()) {
+          Button(
+            onClick = onPrimary,
+            shape = RoundedCornerShape(9.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            modifier = Modifier.height(36.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = AccentWhite,
+              contentColor = AccentOnWhite,
+            ),
+          ) {
+            Text(primaryLabel, maxLines = 1, softWrap = false)
+          }
         }
       }
     }

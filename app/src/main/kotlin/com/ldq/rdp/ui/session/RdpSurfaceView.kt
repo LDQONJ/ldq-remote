@@ -20,6 +20,8 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import com.ldq.rdp.input.AndroidEdgeGestureDetector
+import com.ldq.rdp.input.DirectTouchBoundsFilter
 import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.input.RdpInputSessionBridge
 import com.ldq.rdp.input.VirtualTouchpadController
@@ -52,11 +54,16 @@ class RdpSurfaceView(
   private val onImeActionEnter: () -> Unit = {},
   private val onBeforePointerInteraction: () -> Unit = {},
   private val onSurfaceAttached: () -> Unit = {},
+  private val onPointerInputSourceChanged: (isDirectTouch: Boolean) -> Unit = {},
+  private val onAndroidEdgeNavAction: (Int) -> Unit = {},
 ) : SurfaceView(context), SurfaceHolder.Callback, View.OnCapturedPointerListener {
 
   @Volatile private var viewOnlyMode: Boolean = false
   @Volatile private var tabletMultiTouchEnabled: Boolean = false
+  @Volatile private var androidEdgeGesturesEnabled: Boolean = false
   @Volatile private var macOsHostMode: Boolean = false
+  private val edgeGestureDetector = AndroidEdgeGestureDetector()
+  private val touchBoundsFilter = DirectTouchBoundsFilter()
   private var imeInputEnabled: Boolean = false
   private val imeEditable: Editable = Editable.Factory.getInstance().newEditable("")
   private var imeBatchDepth: Int = 0
@@ -235,6 +242,8 @@ class RdpSurfaceView(
       viewOnlyMode = enabled
       if (enabled) {
         touchpadController.reset()
+        edgeGestureDetector.reset()
+        touchBoundsFilter.reset()
         pendingTouchRecapture = false
         pendingMouseRecapture = false
         suppressReleasedMouseAction = false
@@ -259,7 +268,17 @@ class RdpSurfaceView(
     if (tabletMultiTouchEnabled != enabled) {
       tabletMultiTouchEnabled = enabled
       touchpadController.reset()
+      edgeGestureDetector.reset()
+      touchBoundsFilter.reset()
       pendingTouchRecapture = false
+    }
+  }
+
+  fun setAndroidEdgeGesturesEnabled(enabled: Boolean) {
+    if (androidEdgeGesturesEnabled != enabled) {
+      androidEdgeGesturesEnabled = enabled
+      edgeGestureDetector.reset()
+      touchBoundsFilter.reset()
     }
   }
 
@@ -557,6 +576,7 @@ class RdpSurfaceView(
 
   override fun onCapturedPointer(view: View, event: MotionEvent): Boolean {
     if (viewOnlyMode) return true
+    onPointerInputSourceChanged(false)
     when (event.actionMasked) {
       MotionEvent.ACTION_MOVE,
       MotionEvent.ACTION_HOVER_MOVE -> {
@@ -610,6 +630,7 @@ class RdpSurfaceView(
       clearPendingRecaptureState()
       return false
     }
+    onPointerInputSourceChanged(false)
 
     if (pointerCaptureEnabled && !hasPointerCapture()) {
       if (isPointInOverlay(event.x, event.y)) {
@@ -681,6 +702,42 @@ class RdpSurfaceView(
 
     if (tabletMultiTouchEnabled && !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
       pendingTouchRecapture = false
+      onPointerInputSourceChanged(true)
+      if (androidEdgeGesturesEnabled) {
+        val actionIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+        when (
+          val edgeRes = edgeGestureDetector.onTouchFrame(
+            actionMasked = event.actionMasked,
+            pointerId = event.getPointerId(actionIdx),
+            pointerCount = event.pointerCount,
+            xPx = event.getX(actionIdx),
+            yPx = event.getY(actionIdx),
+            viewW = width,
+            viewH = height,
+            density = resources.displayMetrics.density,
+            eventTimeMs = event.eventTime,
+          )
+        ) {
+          AndroidEdgeGestureDetector.EdgeGestureResult.ConsumedBuffer -> {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+              RdpInputSessionBridge.notifyPointerInteraction()
+              requestFocus()
+            }
+            return true
+          }
+          is AndroidEdgeGestureDetector.EdgeGestureResult.TriggerNav -> {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onAndroidEdgeNavAction(edgeRes.specialAction)
+            return true
+          }
+          is AndroidEdgeGestureDetector.EdgeGestureResult.FlushBufferedAndPass -> {
+            if (event.actionMasked != MotionEvent.ACTION_DOWN) {
+              sendSynthesizedTouchDown(edgeRes.downPointerId, edgeRes.downXPx, edgeRes.downYPx)
+            }
+          }
+          AndroidEdgeGestureDetector.EdgeGestureResult.PassThrough -> Unit
+        }
+      }
       if (event.actionMasked == MotionEvent.ACTION_DOWN) {
         RdpInputSessionBridge.notifyPointerInteraction()
         requestFocus()
@@ -692,6 +749,7 @@ class RdpSurfaceView(
     }
 
     if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+      onPointerInputSourceChanged(false)
       if (pointerCaptureEnabled && !hasPointerCapture()) {
         if (isPointInOverlay(event.x, event.y)) {
           if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -857,6 +915,7 @@ class RdpSurfaceView(
     eventTimeMs: Long,
     pointers: List<VirtualTouchpadController.TouchPoint>,
   ) {
+    onPointerInputSourceChanged(false)
     touchpadController.updateViewportSize(width, height)
     touchpadController.onTouch(
       action = action,
@@ -866,38 +925,37 @@ class RdpSurfaceView(
     )
   }
 
-  private fun dispatchNativeMultiTouchFrame(event: MotionEvent) {
+  private fun sendSynthesizedTouchDown(pointerId: Int, xPx: Float, yPx: Float) {
+    touchBoundsFilter.registerSynthesizedDown(pointerId, xPx, yPx, width, height)
     val vw = width.coerceAtLeast(1).toFloat()
     val vh = height.coerceAtLeast(1).toFloat()
     val dw = pointerController.desktopWidth.coerceAtLeast(1)
     val dh = pointerController.desktopHeight.coerceAtLeast(1)
-    val count = event.pointerCount.coerceAtMost(DirectStreamProtocol.MAX_TOUCH_CONTACTS)
-    if (count <= 0) return
-    val actionIdx = event.actionIndex
-    val contacts = ArrayList<DirectStreamProtocol.TouchContact>(count)
-    for (i in 0 until count) {
-      val phase = when (event.actionMasked) {
-        MotionEvent.ACTION_DOWN,
-        MotionEvent.ACTION_POINTER_DOWN ->
-          if (i == actionIdx) DirectStreamProtocol.TOUCH_PHASE_DOWN else DirectStreamProtocol.TOUCH_PHASE_MOVE
-        MotionEvent.ACTION_UP,
-        MotionEvent.ACTION_POINTER_UP ->
-          if (i == actionIdx) DirectStreamProtocol.TOUCH_PHASE_UP else DirectStreamProtocol.TOUCH_PHASE_MOVE
-        MotionEvent.ACTION_CANCEL -> DirectStreamProtocol.TOUCH_PHASE_CANCEL
-        else -> DirectStreamProtocol.TOUCH_PHASE_MOVE
-      }
-      val sx = ((event.getX(i) / vw) * dw).roundToInt().coerceIn(0, dw - 1)
-      val sy = ((event.getY(i) / vh) * dh).roundToInt().coerceIn(0, dh - 1)
-      contacts.add(
+    val sx = ((xPx / vw) * dw).roundToInt().coerceIn(0, dw - 1)
+    val sy = ((yPx / vh) * dh).roundToInt().coerceIn(0, dh - 1)
+    engine.sendTouchFrame(
+      listOf(
         DirectStreamProtocol.TouchContact(
-          id = event.getPointerId(i) and 0xFF,
-          phase = phase,
+          id = pointerId and 0xFF,
+          phase = DirectStreamProtocol.TOUCH_PHASE_DOWN,
           x = sx,
           y = sy,
-        )
-      )
+        ),
+      ),
+    )
+  }
+
+  private fun dispatchNativeMultiTouchFrame(event: MotionEvent) {
+    val contacts = touchBoundsFilter.filterMotionEvent(
+      event = event,
+      viewW = width,
+      viewH = height,
+      desktopW = pointerController.desktopWidth,
+      desktopH = pointerController.desktopHeight,
+    )
+    if (contacts.isNotEmpty()) {
+      engine.sendTouchFrame(contacts)
     }
-    engine.sendTouchFrame(contacts)
   }
 
   private fun dispatchRemoteShortcut(shortcut: VirtualTouchpadController.RemoteShortcut) {

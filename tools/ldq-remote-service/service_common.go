@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -106,6 +108,8 @@ func ServiceRuntimeConfigEqual(a, b ServiceConfig) bool {
 	nb.DelayedAutoStart = false
 	na.DisableBootAutostart = false
 	nb.DisableBootAutostart = false
+	na.LocalClientFingerprint = ""
+	nb.LocalClientFingerprint = ""
 	ja, errA := json.Marshal(na)
 	jb, errB := json.Marshal(nb)
 	if errA != nil || errB != nil {
@@ -293,4 +297,147 @@ func ReadLastLogLines(logPath string, maxLines int) ([]string, error) {
 		}
 		tailBytes *= 4
 	}
+}
+
+func inferInitialPeerDeviceType(hostOS, hostName string) string {
+	switch NormalizeHostOS(hostOS) {
+	case "windows", "darwin":
+		return "pc"
+	default:
+		return NormalizeDeviceType(ResolveClientDeviceType(hostName, ""))
+	}
+}
+
+func buildInitiatorHostDescriptorFromService(cfg ServiceConfig, activeHost *HostService) *PeerHostDescriptor {
+	if activeHost != nil {
+		if desc := activeHost.BuildLocalPeerHostDescriptor(); desc != nil {
+			return desc
+		}
+	}
+	if strings.TrimSpace(cfg.StateDir) == "" {
+		return nil
+	}
+	room := sanitizePersistedRoom(cfg.Room)
+	hostName := DefaultHostDisplayName()
+	idPath := HostIdentityFilePath(cfg.StateDir)
+	id, err := LoadOrCreateIdentity(idPath, "ldq-rdp-host-"+room)
+	if err != nil || id == nil {
+		return nil
+	}
+	if room == "" {
+		room = FormatDefaultRoom(hostName, id.Fingerprint)
+	}
+	tok := strings.TrimSpace(cfg.Token)
+	if tok == "" {
+		if loadedTok, tokErr := LoadOrCreateHostToken(HostTokenFilePath(cfg.StateDir)); tokErr == nil {
+			tok = loadedTok
+		}
+	}
+	if tok == "" {
+		return nil
+	}
+	_, targetPort := splitHostPortOrIP(cfg.TargetAddr, 3389)
+	_, streamPort := splitHostPortOrIP(cfg.StreamTargetAddr, 34890)
+	effRelays := ResolveEffectiveRelayEntries(cfg.RelayServers, cfg.ServerAddr, cfg.ServerToken, tok, 34880)
+	effServerStr := RelayServerAddrsString(effRelays, 34880)
+	legacySrvTok := cfg.ServerToken
+	if common, ok := uniformRelayServerToken(effRelays); ok {
+		legacySrvTok = common
+	}
+	return NormalizePeerHostDescriptor(&PeerHostDescriptor{
+		HostName:        hostName,
+		HostFingerprint: id.Fingerprint,
+		HostOS:          CurrentHostOS(),
+		ServerAddr:      effServerStr,
+		ServerAddrs:     splitServerSpecs(effServerStr),
+		RelayServers:    effRelays,
+		Room:            room,
+		Token:           tok,
+		ServerToken:     legacySrvTok,
+		TargetPort:      targetPort,
+		StreamPort:      streamPort,
+	})
+}
+
+func syncServiceLocalClientFP(cfg *ServiceConfig, cfgPath string, activeHost *HostService, rawFP string, persistInMem func(ServiceConfig)) bool {
+	if cfg == nil {
+		return false
+	}
+	normFP := normalizeFullFingerprintOrEmpty(rawFP)
+	if normFP == "" {
+		return false
+	}
+	if activeHost != nil {
+		activeHost.SetHostClientFingerprint(normFP)
+	}
+	if cfg.LocalClientFingerprint == normFP {
+		return true
+	}
+	cfg.LocalClientFingerprint = normFP
+	if cfgPath != "" {
+		_ = SaveServiceConfigAtomic(cfgPath, *cfg)
+	}
+	if persistInMem != nil {
+		persistInMem(*cfg)
+	}
+	return true
+}
+
+func executeServiceSetClientControl(cfg ServiceConfig, activeHost *HostService, req PipeRequest) (bool, string) {
+	targetFP := NormalizeFingerprint(req.Fingerprint)
+	if len(targetFP) != 64 {
+		return false, "无效设备指纹"
+	}
+	store := NewTrustedClientStore(AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+	if !store.SetControlAllowed(targetFP, req.AllowControl) {
+		return false, "未找到该已授权设备"
+	}
+	if activeHost != nil {
+		activeHost.SyncTrustedClients()
+	}
+	return true, ""
+}
+
+func executeServicePairOutbound(cfg ServiceConfig, activeHost *HostService, req PipeRequest) PipeResponse {
+	if req.PairRequest == nil {
+		return PipeResponse{OK: false, Error: "缺少 pairRequest 参数"}
+	}
+	pairReq := *req.PairRequest
+	pairReq.AllowPeerControlMe = pairReq.AllowPeerControlMe || req.AllowPeerControlMe
+	if pairReq.InitiatorHost == nil {
+		pairReq.InitiatorHost = buildInitiatorHostDescriptorFromService(cfg, activeHost)
+	} else {
+		pairReq.InitiatorHost = NormalizePeerHostDescriptor(pairReq.InitiatorHost)
+	}
+	if cliFP := normalizeFullFingerprintOrEmpty(req.ClientFingerprint); cliFP != "" && activeHost != nil {
+		activeHost.SetHostClientFingerprint(cliFP)
+	} else if cfg.LocalClientFingerprint != "" && activeHost != nil {
+		activeHost.SetHostClientFingerprint(cfg.LocalClientFingerprint)
+	}
+	timeout := pairReq.Timeout
+	if timeout <= 0 || timeout > 20*time.Second {
+		timeout = 18 * time.Second
+	}
+	pairReq.Timeout = timeout
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+	defer cancel()
+	res, err := PairHost(ctx, pairReq)
+	if err != nil {
+		return PipeResponse{OK: false, Error: err.Error()}
+	}
+	if bClientFP := normalizeFullFingerprintOrEmpty(res.HostClientFingerprint); bClientFP != "" && strings.TrimSpace(cfg.StateDir) != "" {
+		store := NewTrustedClientStore(AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+		_ = store.PinOrUpdatePeer(
+			bClientFP,
+			res.HostName,
+			inferInitialPeerDeviceType(res.HostOS, res.HostName),
+			res.HostFingerprint,
+			pairReq.AllowPeerControlMe,
+		)
+		if activeHost != nil {
+			activeHost.SyncTrustedClients()
+		}
+	}
+	return PipeResponse{OK: true, PairResult: res}
 }

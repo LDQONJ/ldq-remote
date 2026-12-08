@@ -42,6 +42,9 @@ object DeviceDisplayResolver {
     return normalizeLandscapeNativeSize(raw.first, raw.second)
   }
 
+  fun detectRawPhysicalResolution(context: Context): Pair<Int, Int> =
+    queryPhysicalOrWindowSize(context)
+
   fun normalizeLandscapeNativeSize(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
     if (rawWidth <= 0 || rawHeight <= 0) {
       return FALLBACK_WIDTH to FALLBACK_HEIGHT

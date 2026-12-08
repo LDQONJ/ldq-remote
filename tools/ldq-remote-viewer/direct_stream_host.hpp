@@ -32,13 +32,15 @@
 namespace ldq_viewer {
 
 struct DirectStreamCallbacks {
-  std::function<void(int width, int height, const std::string& codecTag)> onConnected;
+  std::function<void(int width, int height, int captureW, int captureH, const std::string& codecTag)> onConnected;
   std::function<void(int width, int height)> onResolutionChanging;
   std::function<void()> onHostUpdating;
+  std::function<void(const std::string& hostName, int timeoutSec)> onAwaitingConsent;
   std::function<void(const std::string& reason, const std::string& by)> onSessionEnded;
   std::function<void()> onDisconnected;
   std::function<void(const std::string& message)> onFatalError;
   std::function<void(double fps, double rxMbps, const std::string& codecTag, const stream::TunnelMetrics& tm)> onStats;
+  std::function<void(const std::wstring& compText, int cursorPos, int clientX, int clientY)> onImeCompositionChanged;
 };
 
 class DirectStreamHost {
@@ -59,6 +61,7 @@ class DirectStreamHost {
   void disconnect(bool sendLockIfConfigured = true);
 
   void updateDisplaySettings(int width, int height, int scalePercent);
+  void updateAndroidResolutionMode(const std::string& mode);
   void updateStreamSettings(
       int fps,
       int bitrateMbps,
@@ -81,6 +84,7 @@ class DirectStreamHost {
 
   void sendCtrlAltDel();
   void sendWinKeyTap();
+  void sendSpecialAction(uint8_t action);
   void requestIdr();
   bool syncClipboardNow();
   void releaseAllHeldKeys();
@@ -88,6 +92,9 @@ class DirectStreamHost {
 
   int currentWidth() const { return streamW_.load(); }
   int currentHeight() const { return streamH_.load(); }
+  int currentCaptureWidth() const { return captureW_.load(); }
+  int currentCaptureHeight() const { return captureH_.load(); }
+  bool hasVideoInfo() const { return videoInfoReceived_.load(); }
   bool isVideoReady() const { return videoInfoReceived_.load(); }
   std::string currentCodecTag() const;
 
@@ -111,6 +118,7 @@ class DirectStreamHost {
   };
 
   static constexpr UINT kMsgSyncRemoteCursor = WM_APP + 65;
+  static constexpr UINT kMsgRemoteCaretUpdated = WM_APP + 66;
 
   bool connectSocket(const std::string& host, int port, std::string& errOut);
   void stopNetworkThreads(bool sendLockIfConfigured);
@@ -122,8 +130,12 @@ class DirectStreamHost {
   void enqueueMouseMove(uint16_t x, uint16_t y);
   void enqueueKeyEvent(uint16_t scan, bool isDown, bool extended);
   bool releaseHeldKeyIfPresent(uint16_t scan, bool extended);
+  void releaseAndroidLeftDragIfActive();
+  void releaseMouseCaptureIfNoButtons(WPARAM wp);
+  void recordLocalCursorTarget(uint16_t sx, uint16_t sy);
   void enqueueTextInput(const std::string& utf8);
   static bool canForwardWindowKeyboard(HWND hwnd, bool panelOpen);
+  stream::AndroidImePopupLayout updateImeCandidateWindowPosition(HWND hwnd);
   std::vector<uint8_t> buildVideoConfigPayload(bool hevcAllowed) const;
 
   void handleCursorPacket(const stream::CursorPacket& cur);
@@ -193,6 +205,12 @@ class DirectStreamHost {
   std::string lastRemoteClipKey_;
   std::string lastSyncedLocalClipKey_;
 
+  std::mutex caretMu_;
+  bool remoteCaretValid_ = false;
+  uint16_t remoteCaretX_ = 0;
+  uint16_t remoteCaretY_ = 0;
+  uint16_t remoteCaretH_ = 0;
+
   std::mutex cursorMu_;
   std::unordered_map<uint32_t, CachedCursorShape> cursorCache_;
   std::list<uint32_t> cursorLru_;
@@ -217,6 +235,7 @@ class DirectStreamHost {
   int64_t rxSpikeAtMs_ = 0;
   bool mouseCaptured_ = false;
   bool pointerInsideCanvas_ = false;
+  stream::AndroidLeftDragBoundsFilter androidLeftDragFilter_{};
 
   // UI-thread-only native HCURSOR state (replaces SetCursor(nullptr) + D3D11 software cursor).
   UiRemoteCursorCache uiCursorCache_;
@@ -227,6 +246,12 @@ class DirectStreamHost {
   bool uiClearedSoftwareCursor_ = false;
   std::atomic<bool> uiNativeCursorFailed_{false};
   stream::Utf16TextAccumulator uiTextInputAcc_{};
+  bool uiImeComposing_ = false;
+  bool uiHasImeAnchor_ = false;
+  int uiImeAnchorX_ = 0;
+  int uiImeAnchorY_ = 0;
+  std::wstring uiLastCompText_;
+  int uiLastCursorPos_ = 0;
 };
 
 }  // namespace ldq_viewer

@@ -565,6 +565,7 @@ fun normalizeHostOs(raw: String?): String =
   when (raw?.trim()?.lowercase()) {
     "windows", "win", "win32" -> "windows"
     "darwin", "mac", "macos", "osx" -> "darwin"
+    "android" -> "android"
     "linux" -> "linux"
     else -> ""
   }
@@ -582,6 +583,9 @@ data class ConnectionProfile(
   val unlockPassword: String = "",
   val domain: String = "",
   val hostOs: String = "",
+  val hostScreenWidth: Int = 0,
+  val hostScreenHeight: Int = 0,
+  val androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
   val sessionProtocol: SessionProtocol = SessionProtocol.RDP,
   val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
   val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
@@ -601,6 +605,7 @@ data class ConnectionProfile(
   val relayServers: List<RelayServerEntry> = emptyList(),
   val relayPoolIds: List<String> = emptyList(),
   val peerCertFingerprint: String = "",
+  val peerClientFingerprint: String = "",
   val directCertFingerprint: String = "",
   val wallpaperHash: String = "",
   val usePointerCapture: Boolean = true,
@@ -611,6 +616,8 @@ data class ConnectionProfile(
   val privacyScreen: Boolean = true,
   val autoUnlockWindows: Boolean = false,
   val lockOnDisconnect: Boolean = false,
+  val androidKeepUnlocked: Boolean = false,
+  val androidDimScreen: Boolean = false,
   val touchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,
   val showTouchpadMouseButtons: Boolean = false,
   val naturalScroll: Boolean = true,
@@ -620,8 +627,17 @@ data class ConnectionProfile(
   val isMacOsHost: Boolean
     get() = normalizeHostOs(hostOs) == "darwin"
 
-  fun fallbackDisplayName(): String =
-    if (isMacOsHost) "Mac 主机" else "Windows 主机"
+  val isAndroidHost: Boolean
+    get() = normalizeHostOs(hostOs) == "android"
+
+  val isStreamOnlyHost: Boolean
+    get() = isMacOsHost || isAndroidHost
+
+  fun fallbackDisplayName(): String = when {
+    isMacOsHost -> "Mac 主机"
+    isAndroidHost -> "Android 设备"
+    else -> "Windows 主机"
+  }
 
   /**
    * Returns the unified Windows DPI scaling preference across RDP and DirectStream

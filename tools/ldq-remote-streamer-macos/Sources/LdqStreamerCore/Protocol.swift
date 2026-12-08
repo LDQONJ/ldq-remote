@@ -13,6 +13,7 @@ public enum MsgType: UInt8, Sendable {
     case extendControl = 0x0A
     case sessionEnded = 0x0B
     case cursorMetrics = 0x0C
+    case hostAwaitingConsent = 0x0D
 
     case hello = 0x10
     case setVideoConfig = 0x11
@@ -51,6 +52,15 @@ public enum SpecialAction {
     public static let ctrlAltDel: UInt8 = 2
     public static let disconnectLock: UInt8 = 3
     public static let extendDisconnect: UInt8 = 4
+    public static let androidBack: UInt8 = 5
+    public static let androidHome: UInt8 = 6
+    public static let androidRecents: UInt8 = 7
+    public static let androidLockScreen: UInt8 = 8
+    public static let androidNotifications: UInt8 = 9
+    public static let androidDimScreenOn: UInt8 = 10
+    public static let androidDimScreenOff: UInt8 = 11
+    public static let androidKeepUnlockedOn: UInt8 = 12
+    public static let androidKeepUnlockedOff: UInt8 = 13
 }
 
 public enum TouchPhase {

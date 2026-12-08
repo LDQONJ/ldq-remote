@@ -1,7 +1,7 @@
 package com.ldq.rdp.tunnel
 
 import android.content.Context
-import android.os.Build
+import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
 import java.io.File
@@ -71,7 +71,7 @@ object ExtendStandbyCoordinator {
       }
       stopLocked()
       val idDir = File(appCtx.filesDir, "ldq-tunnel").apply { mkdirs() }.absolutePath
-      val modelName = Build.MODEL?.trim()?.takeIf { it.isNotEmpty() } ?: "Android 设备"
+      val modelName = AndroidDeviceNameResolver.resolve(appCtx)
       val handle = tunnelManager.startExtendStandby(
         identityDir = idDir,
         deviceName = modelName,

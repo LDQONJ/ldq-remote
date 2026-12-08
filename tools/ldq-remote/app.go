@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	stdruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ type DashboardSnapshot struct {
 	PipeConnected     bool                          `json:"pipeConnected"`
 	HostRunning       bool                          `json:"hostRunning"`
 	RemoteControlled  bool                          `json:"remoteControlled,omitempty"`
+	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
 	ActiveSessionID   uint32                        `json:"activeSessionId"`
 	HostName          string                        `json:"hostName"`
 	StateDir          string                        `json:"stateDir"`
@@ -66,6 +68,7 @@ type DashboardSnapshot struct {
 	HostRelayPoolIDs    []string                      `json:"hostRelayPoolIds"`
 	DefaultPairRelayIDs []string                      `json:"defaultPairRelayIds"`
 	HostSyncPending     bool                          `json:"hostSyncPending,omitempty"`
+	BidirectionalPaired bool                          `json:"bidirectionalPaired,omitempty"`
 	RecentLogs          []string                      `json:"recentLogs"`
 }
 
@@ -111,6 +114,8 @@ type App struct {
 	cachedPairMu                  sync.Mutex
 	cachedPairing                 *tunnel.PairingStatusReply
 	cachedPairQR                  string
+	consumedPairKeys              map[string]bool
+	lastSyncedClientFP            string
 
 	clientIDMu    sync.Mutex
 	clientIDCache clientIDCacheEntry
@@ -382,7 +387,7 @@ func (a *App) onDarwinWindowClosedToTray() {
 func (a *App) openDevicesTabFromTray() {
 	a.ShowWindow()
 	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "ldq:switch_tab", "devices")
+		runtime.EventsEmit(a.ctx, "ldq:switch_tab", "remote")
 	}
 }
 
@@ -514,6 +519,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		snap.AuthorizedClients = st.AuthorizedClients
 		snap.Pairing = a.mergeCachedPairing(st.Pairing)
 		snap.ExtendDisplay = st.ExtendDisplay
+		snap.ActiveControllers = st.ActiveControllers
 		snap.ActiveFilePeers = st.ActiveFilePeers
 		snap.RemoteControlled = a.isHostRemoteControlled(st.RemoteControlled, st.ExtendDisplay)
 		if snap.ExtendDisplay != nil && snap.RemoteControlled && !snap.ExtendDisplay.RemoteControlled {
@@ -522,6 +528,10 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 			snap.ExtendDisplay = &extCopy
 		}
 		snap.RecentLogs = st.RecentLogs
+		if a.maybeConsumeBidirectionalPairing(snap.Pairing) {
+			snap.BidirectionalPaired = true
+		}
+		go a.syncLocalClientFingerprintToServiceOnce()
 		a.recordRedactedSecretFlags(st.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
 		a.recordRedactedRelayFlags(st.SecretsRedacted, snap.Config.RelayServers)
 	} else {
@@ -882,6 +892,24 @@ func (a *App) HideExtendCascadeMenu() {
 	}
 }
 
+func (a *App) KickLocalController(sessionID string) (DashboardSnapshot, error) {
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:    tunnel.PipeActionKickController,
+		SessionID: strings.TrimSpace(sessionID),
+	})
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	if !resp.OK {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "断开被控连接失败"
+		}
+		return DashboardSnapshot{}, fmt.Errorf("%s", errMsg)
+	}
+	return a.collectSnapshot(false)
+}
+
 func anyRelayTokenConfigured(entries []tunnel.RelayServerEntry) bool {
 	for _, e := range entries {
 		if e.TokenConfigured || strings.TrimSpace(e.Token) != "" {
@@ -1026,7 +1054,14 @@ func (a *App) usesCustomTestPipe() bool {
 }
 
 func (a *App) execAdminPipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return a.execAdminPipeActionWithTimeout(req, 5*time.Second)
+}
+
+func (a *App) execAdminPipeActionWithTimeout(req tunnel.PipeRequest, timeout time.Duration) (tunnel.PipeResponse, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
 	if err == nil {
@@ -1035,10 +1070,10 @@ func (a *App) execAdminPipeAction(req tunnel.PipeRequest) (tunnel.PipeResponse, 
 	if a.pipeName != tunnel.ControlPipeName || !tunnel.IsAccessDeniedError(err) || IsProcessElevated() {
 		return tunnel.PipeResponse{}, err
 	}
-	return a.runElevatedPipeCtl(req)
+	return a.runElevatedPipeCtl(req, timeout)
 }
 
-func (a *App) runElevatedPipeCtl(req tunnel.PipeRequest) (tunnel.PipeResponse, error) {
+func (a *App) runElevatedPipeCtl(req tunnel.PipeRequest, timeout time.Duration) (tunnel.PipeResponse, error) {
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
 		return tunnel.PipeResponse{}, fmt.Errorf("未找到后台服务程序 ldq-remote-service.exe")
@@ -1067,7 +1102,18 @@ func (a *App) runElevatedPipeCtl(req tunnel.PipeRequest) (tunnel.PipeResponse, e
 		return tunnel.PipeResponse{}, err
 	}
 
-	_, runErr := RunElevatedCommand(svcExe, []string{"service", "ctl", "-req-file", reqPath, "-resp-file", respPath})
+	timeoutMs := int(timeout.Milliseconds())
+	if timeoutMs < 10000 {
+		timeoutMs = 10000
+	} else if timeoutMs > 60000 {
+		timeoutMs = 60000
+	}
+	_, runErr := RunElevatedCommand(svcExe, []string{
+		"service", "ctl",
+		"-req-file", reqPath,
+		"-resp-file", respPath,
+		"-timeout-ms", strconv.Itoa(timeoutMs),
+	})
 	if rawResp, rErr := os.ReadFile(respPath); rErr == nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		var resp tunnel.PipeResponse
 		if json.Unmarshal(rawResp, &resp) == nil {
@@ -1425,6 +1471,93 @@ func (a *App) RenameClient(rawFP, name string) (DashboardSnapshot, error) {
 	return a.updateClientMetadata(rawFP, name, "", false)
 }
 
+func (a *App) SetClientControlAllowed(rawFP string, allowed bool) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	if len(norm) != 64 {
+		return DashboardSnapshot{}, fmt.Errorf("无效指纹")
+	}
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:       tunnel.PipeActionSetClientControl,
+		Fingerprint:  norm,
+		AllowControl: allowed,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+		}
+		return a.collectSnapshot(false)
+	}
+	if tunnel.IsAccessDeniedError(pipeErr) {
+		return DashboardSnapshot{}, pipeErr
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), snap.Config.AllowClients)
+	if !store.SetControlAllowed(norm, allowed) {
+		return DashboardSnapshot{}, fmt.Errorf("未找到对应配对设备")
+	}
+	return a.collectSnapshot(false)
+}
+
+func (a *App) syncLocalClientFingerprintToServiceOnce() {
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		return
+	}
+	stateDir := a.resolveClientStateDir()
+	localFP, _ := a.loadClientIdentityCached(stateDir)
+	normFP := tunnel.NormalizeFingerprint(localFP)
+	if len(normFP) != 64 {
+		return
+	}
+	a.cachedPairMu.Lock()
+	already := a.lastSyncedClientFP == normFP
+	a.cachedPairMu.Unlock()
+	if already {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	req := tunnel.PipeRequest{
+		Action:            tunnel.PipeActionSyncLocalClientFP,
+		ClientFingerprint: normFP,
+	}
+	resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+	if err != nil && a.pipeName == tunnel.ControlPipeName && tunnel.StatusPipeName != "" {
+		resp, err = tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, req)
+	}
+	if err == nil && resp.OK {
+		a.cachedPairMu.Lock()
+		a.lastSyncedClientFP = normFP
+		a.cachedPairMu.Unlock()
+	}
+}
+
+func (a *App) maybeConsumeBidirectionalPairing(st *tunnel.PairingStatusReply) bool {
+	if st == nil || !st.Consumed || st.PairedPeerHost == nil {
+		return false
+	}
+	normHostFP := tunnel.NormalizeFingerprint(st.PairedPeerHost.HostFingerprint)
+	if len(normHostFP) != 64 {
+		return false
+	}
+	key := fmt.Sprintf("%s|%s|%d", normHostFP, tunnel.NormalizeFingerprint(st.PairedPeerClientFP), st.ExpiresAtUnixMs)
+	a.cachedPairMu.Lock()
+	if a.consumedPairKeys == nil {
+		a.consumedPairKeys = make(map[string]bool)
+	}
+	if a.consumedPairKeys[key] {
+		a.cachedPairMu.Unlock()
+		return false
+	}
+	a.consumedPairKeys[key] = true
+	a.cachedPairMu.Unlock()
+
+	_, updated := a.upsertProfileFromPairedPeerHost(st.PairedPeerHost, st.PairedPeerClientFP, st.PairedPeerAllowControl)
+	return updated
+}
+
 func (a *App) UpdateClientMeta(rawFP, name, deviceType string) (DashboardSnapshot, error) {
 	return a.updateClientMetadata(rawFP, name, deviceType, true)
 }
@@ -1511,8 +1644,11 @@ func encodeQRDataURL(uri string) string {
 }
 
 func (a *App) StartPairing() (PairingUIResult, error) {
+	stateDir := a.resolveClientStateDir()
+	localFP, _ := a.loadClientIdentityCached(stateDir)
 	resp, err := a.execAdminPipeAction(tunnel.PipeRequest{
-		Action: tunnel.PipeActionStartPairing,
+		Action:            tunnel.PipeActionStartPairing,
+		ClientFingerprint: localFP,
 	})
 	if err != nil {
 		return PairingUIResult{}, fmt.Errorf("请先启动后台服务后再开启配对: %w", err)
@@ -1546,6 +1682,7 @@ func (a *App) GetPairingStatus() (PairingUIResult, error) {
 	if merged := a.mergeCachedPairing(&st); merged != nil {
 		st = *merged
 	}
+	a.maybeConsumeBidirectionalPairing(&st)
 	res := PairingUIResult{
 		Status:    st,
 		QRDataURL: a.cachedQRDataURLFor(st),

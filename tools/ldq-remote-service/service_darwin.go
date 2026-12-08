@@ -961,6 +961,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 	var pairing *PairingStatusReply
 	var extendStatus *ExtendDisplayStatusReply
 	var activeFilePeers []FilePeerSummary
+	var activeControllers []RemoteControllerInfo
 	remoteControlled := false
 	if hostRunning && host != nil {
 		st := host.PairingStatus()
@@ -968,6 +969,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ext := host.ExtendDisplayStatus()
 		extendStatus = &ext
 		remoteControlled = host.IsRemoteControlled()
+		activeControllers = host.SnapshotControlStatus()
 		activeFilePeers = host.ActiveFilePeers()
 	}
 
@@ -976,6 +978,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ServiceRunning:        true,
 		HostRunning:           hostRunning,
 		RemoteControlled:      remoteControlled,
+		ActiveControllers:     activeControllers,
 		ActiveSessionID:       currentConsoleSessionID(),
 		HostName:              DefaultHostDisplayName(),
 		StateDir:              cfg.StateDir,
@@ -1037,6 +1040,8 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		}
 		if !ServiceRuntimeConfigEqual(norm, curCfg) {
 			h.triggerReload()
+		} else if host := h.getActiveHost(); host != nil && norm.LocalClientFingerprint != "" {
+			host.SetHostClientFingerprint(norm.LocalClientFingerprint)
 		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
@@ -1111,8 +1116,45 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionSetClientControl:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetClientControl(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionSyncLocalClientFP:
+		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionPairOutbound:
+		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
+		resp := executeServicePairOutbound(curCfg, h.getActiveHost(), req)
+		if resp.OK {
+			reply := h.buildStatusReply(req.LogLines)
+			resp.Status = &reply
+		}
+		return resp
+
 	case PipeActionStartPairing:
 		curCfg, cfgPath := h.currentConfig()
+		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
+			h.mu.Lock()
+			h.cfg = updated
+			h.mu.Unlock()
+		})
 		if strings.TrimSpace(curCfg.Token) == "" {
 			if genTok, tokErr := LoadOrCreateHostToken(HostTokenFilePath(curCfg.StateDir)); tokErr == nil {
 				curCfg.Token = genTok
@@ -1127,6 +1169,9 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		host := h.getActiveHost()
 		if host == nil {
 			return PipeResponse{OK: false, Error: "被控服务尚未就绪"}
+		}
+		if strings.TrimSpace(req.ClientFingerprint) == "" && curCfg.LocalClientFingerprint != "" {
+			req.ClientFingerprint = curCfg.LocalClientFingerprint
 		}
 		resp := host.HandleControlPipeRequest(req)
 		reply := h.buildStatusReply(req.LogLines)
@@ -1146,6 +1191,16 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		}
 		resp.Status = &reply
 		return resp
+
+	case PipeActionKickController:
+		if host := h.getActiveHost(); host != nil {
+			resp := host.HandleControlPipeRequest(req)
+			if !resp.OK {
+				return resp
+			}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
 
 	case PipeActionSyncClients, PipeActionHostUpdating,
 		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
@@ -1276,11 +1331,12 @@ func RunService(hostArgs []string) error {
 			DisableAutoStreamer: curCfg.DisableAutoStreamer,
 			BindIP:              curCfg.BindIP,
 			UseUPnP:             curCfg.UseUPnP,
-			StateDir:            curCfg.StateDir,
-			AllowClients:        append([]string(nil), curCfg.AllowClients...),
-			StrictMTLS:          curCfg.StrictMTLS,
-			AutoPinClients:      curCfg.AutoPinClients,
-			InServiceMode:       true,
+			StateDir:              curCfg.StateDir,
+			AllowClients:          append([]string(nil), curCfg.AllowClients...),
+			StrictMTLS:            curCfg.StrictMTLS,
+			AutoPinClients:        curCfg.AutoPinClients,
+			HostClientFingerprint: curCfg.LocalClientFingerprint,
+			InServiceMode:         true,
 		})
 		if hErr != nil {
 			hostCancel()

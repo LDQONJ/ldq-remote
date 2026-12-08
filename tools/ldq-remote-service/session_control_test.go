@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -685,4 +686,66 @@ func TestSessionKickStrictSecurityAndRelayAndLan(t *testing.T) {
 	}
 	var unused bytes.Buffer
 	_ = unused
+}
+
+func TestHostServicePipeKickControllerAndStatusSnapshot(t *testing.T) {
+	fpA := strings.Repeat("1", 64)
+	fpB := strings.Repeat("2", 64)
+	hostSvc := &HostService{
+		ctrlSessions:   make(map[string]*hostControlSession),
+		regNotifyCh:    make(chan struct{}, 1),
+		clientMetaByFP: map[string]hostClientMeta{
+			fpA: {DeviceName: "HUAWEI S25 Ultra", DeviceType: "mobile", HostOS: "android"},
+			fpB: {DeviceName: "Mac Mini M4", DeviceType: "pc", HostOS: "darwin"},
+		},
+	}
+
+	var endedReasons []string
+	var endedMu sync.Mutex
+	sidA := hostSvc.registerControlSession(nil, fpA, "stream", nil, func(reason, _ string) {
+		endedMu.Lock()
+		endedReasons = append(endedReasons, reason)
+		endedMu.Unlock()
+	})
+	sidB := hostSvc.registerControlSession(nil, fpB, "rdp", nil, func(reason, _ string) {
+		endedMu.Lock()
+		endedReasons = append(endedReasons, reason)
+		endedMu.Unlock()
+	})
+	// Unregister inside cancel-style hook? Here conn/cancel are nil so kickMatchingControlSessions cleans up safely.
+	snap := hostSvc.SnapshotControlStatus()
+	if !hostSvc.IsRemoteControlled() || len(snap) != 2 {
+		t.Fatalf("expected 2 active controllers, got rc=%v snap=%+v", hostSvc.IsRemoteControlled(), snap)
+	}
+
+	redactedHandler := NewRedactedStatusPipeHandler(hostSvc)
+	respA := redactedHandler.HandleControlPipeRequest(PipeRequest{
+		Action:    PipeActionKickController,
+		SessionID: sidA,
+	})
+	if !respA.OK {
+		t.Fatalf("expected PipeActionKickController(sidA) OK, got err=%s", respA.Error)
+	}
+	snapAfterA := hostSvc.SnapshotControlStatus()
+	if len(snapAfterA) != 1 || snapAfterA[0].SessionID != sidB || !hostSvc.IsRemoteControlled() {
+		t.Fatalf("expected only sidB remaining after kicking sidA, got %+v", snapAfterA)
+	}
+
+	respAll := redactedHandler.HandleControlPipeRequest(PipeRequest{
+		Action:    PipeActionKickController,
+		SessionID: "",
+	})
+	if !respAll.OK {
+		t.Fatalf("expected PipeActionKickController(*) OK, got err=%s", respAll.Error)
+	}
+	if hostSvc.IsRemoteControlled() || len(hostSvc.SnapshotControlStatus()) != 0 {
+		t.Fatalf("expected no controllers remaining after kick all, got %+v", hostSvc.SnapshotControlStatus())
+	}
+
+	endedMu.Lock()
+	gotReasons := append([]string(nil), endedReasons...)
+	endedMu.Unlock()
+	if len(gotReasons) != 2 || gotReasons[0] != SessionEndedReasonKicked || gotReasons[1] != SessionEndedReasonKicked {
+		t.Fatalf("expected both controllers notified with %q, got %+v", SessionEndedReasonKicked, gotReasons)
+	}
 }

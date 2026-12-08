@@ -462,6 +462,7 @@ func runServiceCtlFile(args []string) {
 	fs := flag.NewFlagSet("service ctl", flag.ExitOnError)
 	reqPath := fs.String("req-file", "", "请求 JSON 文件路径")
 	respPath := fs.String("resp-file", "", "响应 JSON 文件路径")
+	timeoutMs := fs.Int("timeout-ms", 35000, "控制管道调用超时（毫秒）")
 	_ = fs.Parse(args)
 
 	cleanReq := strings.TrimSpace(*reqPath)
@@ -479,7 +480,13 @@ func runServiceCtlFile(args []string) {
 		log.Fatalf("解析控制请求失败: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ms := *timeoutMs
+	if ms < 5000 {
+		ms = 5000
+	} else if ms > 60000 {
+		ms = 60000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(ms)*time.Millisecond)
 	defer cancel()
 	resp, pipeErr := tunnel.CallControlPipe(ctx, tunnel.ControlPipeName, req)
 	if pipeErr != nil {

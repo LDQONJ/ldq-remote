@@ -91,4 +91,37 @@ class TunnelClientManagerSessionControlTest {
     assertEquals("sess-9", reqMap["sessionId"]?.toString())
     assertEquals("AABBCCDD", reqMap["peerFingerprint"]?.toString())
   }
+
+  @Test
+  fun parsesHostStandbyConfigAndConsentPollResponses() {
+    val startJson = TunnelClientManager.buildStartHostJson(
+      HostStartConfig(
+        stateDir = "/tmp/ldq-host",
+        hostName = "Galaxy S22",
+        streamTargetAddr = "pending",
+        onDemandStream = true,
+        registerIntervalSec = 12,
+        standbyRegisterIntervalSec = 25,
+      ),
+    )
+    val startMap = TunnelClientManager.parseJsonObject(startJson)
+    assertEquals("true", startMap["onDemandStream"]?.toString())
+    assertEquals("12", startMap["registerIntervalSec"]?.toString())
+    assertEquals("25", startMap["standbyRegisterIntervalSec"]?.toString())
+    assertEquals("pending", startMap["streamTargetAddr"]?.toString())
+
+    val emptyPoll = TunnelClientManager.parseHostStreamConsentPollResponse("""{"ok":true,"hasEvent":false}""").getOrThrow()
+    assertEquals(null, emptyPoll)
+
+    val reqPoll = TunnelClientManager.parseHostStreamConsentPollResponse(
+      """{"ok":true,"hasEvent":true,"event":{"type":"request","reqId":7,"clientFp":"AA11","clientName":"MyPC","deviceType":"windows","timeoutSec":45}}""",
+    ).getOrThrow()!!
+    assertEquals("request", reqPoll.type)
+    assertEquals(7L, reqPoll.reqId)
+    assertEquals("MyPC", reqPoll.clientName)
+    assertEquals(45, reqPoll.timeoutSec)
+
+    val resolved = TunnelClientManager.parseHostStreamConsentRespondResponse("""{"ok":true,"resolved":true}""").getOrThrow()
+    assertTrue(resolved)
+  }
 }

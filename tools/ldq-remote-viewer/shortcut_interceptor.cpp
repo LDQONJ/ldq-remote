@@ -255,13 +255,15 @@ bool ShortcutInterceptor::syncState(
     bool bypassWhenDisabled,
     bool chordToggleEnabled,
     bool resumeOnCanvasClick,
-    bool interceptImeKeys) {
+    bool interceptImeKeys,
+    bool interceptAllKeys) {
   settingEnabled_ = settingEnabled;
   connected_ = connected;
   panelOpen_ = panelOpen;
   bypassWhenDisabled_ = bypassWhenDisabled;
   chordToggleEnabled_ = chordToggleEnabled;
   interceptImeKeys_ = interceptImeKeys;
+  interceptAllKeys_ = interceptAllKeys;
 
   const char* reason = "unknown";
   const bool focusReady = isWindowFocusEligible(mainHwnd_, connected_, panelOpen_, &reason);
@@ -805,7 +807,7 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
   }
 
   KeyDecision dec = evaluateKey(
-      wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, true, interceptImeKeys_, true);
+      wp, kbd, altDown, ctrlDown, shiftDown, chordToggleEnabled_, true, interceptImeKeys_, interceptAllKeys_);
   logHookKey(dec);
   if (mainHwnd_) {
     if (dec.triggerToggleTempSuspend && msgToggleTempSuspend_) {

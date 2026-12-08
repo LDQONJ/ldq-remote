@@ -122,6 +122,9 @@ struct ViewerConfig {
   std::string transportMode = "P2P_FIRST";
   int width = 0;         // 0 = fit window / monitor
   int height = 0;        // 0 = fit window / monitor
+  int hostScreenWidth = 0;
+  int hostScreenHeight = 0;
+  std::string androidResolutionMode = "auto";
   int scalePercent = 0;  // 0 = default (100%)
   bool fullscreen = true;
   bool redirectAudio = true;
@@ -136,6 +139,8 @@ struct ViewerConfig {
   bool autoUnlockWindows = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
+  bool androidKeepUnlocked = false;
+  bool androidDimScreen = false;
   std::string themeMode = "dark";
   bool lightTheme = false;
   bool autoSwitchRelay = true;
@@ -148,6 +153,16 @@ struct ViewerConfig {
   std::vector<std::string> relayPoolIds;
   std::vector<RelayPoolOption> relayPool;
   std::vector<PortForwardRule> portForwards;
+
+  bool isMacHost() const {
+    return hostOs == "darwin" || hostOs == "macos" || hostOs == "mac";
+  }
+  bool isAndroidHost() const {
+    return hostOs == "android";
+  }
+  bool isStreamOnlyHost() const {
+    return isMacHost() || isAndroidHost();
+  }
 };
 
 namespace json_lite {
@@ -579,6 +594,9 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "transportMode") cfg.transportMode = v;
     else if (k == "width") cfg.width = std::atoi(v.c_str());
     else if (k == "height") cfg.height = std::atoi(v.c_str());
+    else if (k == "hostScreenWidth") cfg.hostScreenWidth = std::atoi(v.c_str());
+    else if (k == "hostScreenHeight") cfg.hostScreenHeight = std::atoi(v.c_str());
+    else if (k == "androidResolutionMode" && !v.empty()) cfg.androidResolutionMode = v;
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
@@ -593,6 +611,8 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
     else if (k == "lockOnDisconnect") cfg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
+    else if (k == "androidKeepUnlocked") cfg.androidKeepUnlocked = (v == "true");
+    else if (k == "androidDimScreen") cfg.androidDimScreen = (v == "true");
     else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
     else if (k == "lightTheme") cfg.lightTheme = (v == "true");
     else if (k == "autoSwitchRelay") cfg.autoSwitchRelay = (v == "true");
@@ -658,6 +678,9 @@ struct ControlMessage {
   bool hasInterceptEnabled = false;
   int width = 0;
   int height = 0;
+  int hostScreenWidth = 0;
+  int hostScreenHeight = 0;
+  std::string androidResolutionMode;
   int scalePercent = 0;
   int streamFps = 60;
   int targetBitrateMbps = 0;
@@ -668,6 +691,10 @@ struct ControlMessage {
   bool redirectClipboard = true;
   bool lockOnDisconnect = false;
   bool blockHostInput = false;
+  bool hasAndroidKeepUnlocked = false;
+  bool androidKeepUnlocked = false;
+  bool hasAndroidDimScreen = false;
+  bool androidDimScreen = false;
   bool hasTheme = false;
   std::string themeMode;
   bool lightTheme = false;
@@ -746,6 +773,9 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     }
     else if (k == "width") msg.width = std::atoi(v.c_str());
     else if (k == "height") msg.height = std::atoi(v.c_str());
+    else if (k == "hostScreenWidth") msg.hostScreenWidth = std::atoi(v.c_str());
+    else if (k == "hostScreenHeight") msg.hostScreenHeight = std::atoi(v.c_str());
+    else if (k == "androidResolutionMode") msg.androidResolutionMode = v;
     else if (k == "scalePercent") msg.scalePercent = std::atoi(v.c_str());
     else if (k == "streamFps") msg.streamFps = std::atoi(v.c_str());
     else if (k == "targetBitrateMbps") msg.targetBitrateMbps = std::atoi(v.c_str());
@@ -756,7 +786,13 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
     else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
     else if (k == "blockHostInput") msg.blockHostInput = (v == "true");
-    else if (k == "themeMode") {
+    else if (k == "androidKeepUnlocked") {
+      msg.androidKeepUnlocked = (v == "true");
+      msg.hasAndroidKeepUnlocked = true;
+    } else if (k == "androidDimScreen") {
+      msg.androidDimScreen = (v == "true");
+      msg.hasAndroidDimScreen = true;
+    } else if (k == "themeMode") {
       msg.themeMode = v;
       msg.telemetry.themeMode = v;
     } else if (k == "lightTheme") {
@@ -926,16 +962,23 @@ class DesktopControlClient {
   }
 
   void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
-    char buf[576];
+    char buf[896];
+    const std::string androidMode = cfg.isAndroidHost() ? cfg.androidResolutionMode : "";
+    const bool keepUnlocked = cfg.isAndroidHost() && cfg.androidKeepUnlocked;
+    const bool dimScreen = cfg.isAndroidHost() && cfg.androidDimScreen;
     std::snprintf(
         buf,
         sizeof(buf),
-        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,"
+        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"hostScreenWidth\":%d,\"hostScreenHeight\":%d,"
+        "\"androidResolutionMode\":%s,\"scalePercent\":%d,\"fullscreen\":%s,"
         "\"interceptSystemKeys\":%s,\"streamFps\":%d,\"targetBitrateMbps\":%d,\"preferHevc\":%s,"
         "\"useVirtualDisplay\":%s,\"privacyScreen\":%s,\"redirectAudio\":%s,\"lockOnDisconnect\":%s,"
-        "\"blockHostInput\":%s}",
+        "\"blockHostInput\":%s,\"androidKeepUnlocked\":%s,\"androidDimScreen\":%s}",
         cfg.width,
         cfg.height,
+        cfg.hostScreenWidth,
+        cfg.hostScreenHeight,
+        json_lite::escapeString(androidMode).c_str(),
         cfg.scalePercent,
         fullscreen ? "true" : "false",
         cfg.interceptSystemKeys ? "true" : "false",
@@ -946,7 +989,9 @@ class DesktopControlClient {
         cfg.privacyScreen ? "true" : "false",
         cfg.redirectAudio ? "true" : "false",
         cfg.lockOnDisconnect ? "true" : "false",
-        cfg.blockHostInput ? "true" : "false");
+        cfg.blockHostInput ? "true" : "false",
+        keepUnlocked ? "true" : "false",
+        dimScreen ? "true" : "false");
     sendLine(buf);
   }
 

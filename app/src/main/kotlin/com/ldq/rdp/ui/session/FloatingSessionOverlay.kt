@@ -43,6 +43,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.createBitmap
+import com.ldq.rdp.rdp.FloatingOverlayHandle
 import com.ldq.rdp.rdp.FloatingWindowGeometry
 import com.ldq.rdp.rdp.FloatingWindowGeometry.DockEdge
 import com.ldq.rdp.rdp.RdpEngine
@@ -66,7 +67,7 @@ class FloatingSessionOverlay(
   private val onCloseSession: () -> Unit,
   private val onToggleMute: () -> Unit,
   private val onReturnFullscreen: () -> Unit,
-) {
+) : FloatingOverlayHandle {
   private val appContext = context.applicationContext
   private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -94,7 +95,7 @@ class FloatingSessionOverlay(
   private var isMuted: Boolean = false
   private var dockEdge: DockEdge = DockEdge.NONE
 
-  var isShowing: Boolean = false
+  override var isShowing: Boolean = false
     private set
 
   private val autoHideRunnable = Runnable {
@@ -113,13 +114,13 @@ class FloatingSessionOverlay(
   }
 
   @SuppressLint("ClickableViewAccessibility")
-  fun show(
+  override fun show(
     engine: RdpEngine,
     hostTitle: String,
     remoteWidth: Int,
     remoteHeight: Int,
     muted: Boolean,
-    initialSnapshot: Bitmap? = null,
+    initialSnapshot: Bitmap?,
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
@@ -188,7 +189,7 @@ class FloatingSessionOverlay(
     }
   }
 
-  fun updateTransitionCover(snapshot: Bitmap?) {
+  override fun updateTransitionCover(snapshot: Bitmap?) {
     if (snapshot == null || snapshot.isRecycled || !isShowing || hasRenderedLiveFrame) return
     val cover = transitionCoverView ?: return
     if (awaitingFirstLiveFrame && cover.drawable != null) return
@@ -206,7 +207,7 @@ class FloatingSessionOverlay(
    * frame so the floating window disappears synchronously as [RemoteSessionActivity] comes forward
    * without running a stalling HWUI root-view alpha animation.
    */
-  fun prepareForFullscreenLaunch() {
+  override fun prepareForFullscreenLaunch() {
     if (!isShowing) return
     mainHandler.removeCallbacks(autoHideRunnable)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
@@ -222,7 +223,7 @@ class FloatingSessionOverlay(
    * Immediately hides the floating overlay via SurfaceFlinger layer alpha while keeping the
    * TextureView Surface alive until [RemoteSessionActivity] binds its SurfaceView.
    */
-  fun hideImmediatelyForFullscreenHandoff() {
+  override fun hideImmediatelyForFullscreenHandoff() {
     if (!isShowing) return
     mainHandler.removeCallbacks(autoHideRunnable)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
@@ -233,7 +234,7 @@ class FloatingSessionOverlay(
     setOverlayLayerAlpha(alpha = 0f, touchable = false)
   }
 
-  fun cancelFullscreenLaunch() {
+  override fun cancelFullscreenLaunch() {
     if (!isShowing) return
     mainHandler.removeCallbacks(handoffHideRunnable)
     setOverlayLayerAlpha(alpha = 1f, touchable = true)
@@ -253,105 +254,17 @@ class FloatingSessionOverlay(
     }
   }
 
-  fun captureSnapshot(): Bitmap? {
+  override fun captureSnapshot(): Bitmap? {
     if (!isShowing) return null
     val tv = textureView
     if (hasRenderedLiveFrame) {
-      captureHighResTextureSnapshot(tv)?.let { return it }
+      captureCroppedTextureSnapshot(tv, remoteWidth, remoteHeight)?.let { return it }
     }
     val coverBmp = pendingTransitionCover ?: (transitionCoverView?.drawable as? BitmapDrawable)?.bitmap
     if (coverBmp != null && !coverBmp.isRecycled) {
       return coverBmp
     }
-    return captureHighResTextureSnapshot(tv)
-  }
-
-  private fun captureHighResTextureSnapshot(tv: TextureView?): Bitmap? {
-    if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) return null
-    val (snapW, snapH) = computeCompactTransitionSnapshotSize(remoteWidth, remoteHeight, maxEdgePx = 1600)
-    val targetW = snapW.coerceAtLeast(tv.width).coerceAtLeast(1)
-    val targetH = snapH.coerceAtLeast(tv.height).coerceAtLeast(1)
-    val raw = runCatching { tv.getBitmap(targetW, targetH) }.getOrNull()
-      ?: runCatching { tv.getBitmap() }.getOrNull()
-      ?: return null
-    val mtx = tv.surfaceTexture?.let { st ->
-      FloatArray(16).also { st.getTransformMatrix(it) }
-    }
-    return cropUncroppedDecoderPadding(raw, mtx)
-  }
-
-  private fun cropUncroppedDecoderPadding(raw: Bitmap, transformMatrix: FloatArray?): Bitmap {
-    if (transformMatrix != null) {
-      val rect = computeTextureSnapshotActiveCropRect(raw.width, raw.height, transformMatrix)
-      if (rect != null) {
-        val left = rect[0]
-        val top = rect[1]
-        val w = rect[2]
-        val h = rect[3]
-        if (isOuterExcludedBandPureBlack(raw, left, top, w, h)) {
-          val cropped = runCatching { Bitmap.createBitmap(raw, left, top, w, h) }.getOrNull()
-          if (cropped != null) {
-            if (cropped !== raw) raw.recycle()
-            return cropped
-          }
-        }
-      }
-    }
-    val edgeTrim = detectRightBottomBlackPaddingCropSize(raw.width, raw.height) { x, y ->
-      val px = raw.getPixel(x, y)
-      maxOf(Color.red(px), Color.green(px), Color.blue(px))
-    } ?: return raw
-    val cropped = runCatching { Bitmap.createBitmap(raw, 0, 0, edgeTrim.first, edgeTrim.second) }.getOrNull()
-      ?: return raw
-    if (cropped !== raw) {
-      raw.recycle()
-    }
-    return cropped
-  }
-
-  private fun isOuterExcludedBandPureBlack(
-    bmp: Bitmap,
-    left: Int,
-    top: Int,
-    cropW: Int,
-    cropH: Int,
-  ): Boolean {
-    fun isBlack(px: Int): Boolean =
-      Color.red(px) <= 8 && Color.green(px) <= 8 && Color.blue(px) <= 8
-
-    fun sampleColumnPureBlack(x: Int): Boolean {
-      val maxY = (bmp.height - 1).coerceAtLeast(0)
-      val step = (bmp.height / 16).coerceAtLeast(1)
-      var y = 0
-      while (y <= maxY) {
-        if (!isBlack(bmp.getPixel(x, y))) return false
-        y += step
-      }
-      return isBlack(bmp.getPixel(x, maxY))
-    }
-
-    fun sampleRowPureBlack(y: Int): Boolean {
-      val maxX = (bmp.width - 1).coerceAtLeast(0)
-      val step = (bmp.width / 16).coerceAtLeast(1)
-      var x = 0
-      while (x <= maxX) {
-        if (!isBlack(bmp.getPixel(x, y))) return false
-        x += step
-      }
-      return isBlack(bmp.getPixel(maxX, y))
-    }
-
-    if (left + cropW < bmp.width) {
-      val midX = ((left + cropW + bmp.width) / 2).coerceIn(left + cropW, bmp.width - 1)
-      if (!sampleColumnPureBlack(midX) || !sampleColumnPureBlack(bmp.width - 1)) return false
-    }
-    if (top + cropH < bmp.height) {
-      val midY = ((top + cropH + bmp.height) / 2).coerceIn(top + cropH, bmp.height - 1)
-      if (!sampleRowPureBlack(midY) || !sampleRowPureBlack(bmp.height - 1)) return false
-    }
-    if (left > 0 && !sampleColumnPureBlack(0)) return false
-    if (top > 0 && !sampleRowPureBlack(0)) return false
-    return true
+    return captureCroppedTextureSnapshot(tv, remoteWidth, remoteHeight)
   }
 
   private fun scheduleCoverTimeout() {
@@ -380,7 +293,7 @@ class FloatingSessionOverlay(
       .start()
   }
 
-  fun updateMuted(muted: Boolean) {
+  override fun updateMuted(muted: Boolean) {
     isMuted = muted
     muteButton?.setImageDrawable(createSpeakerDrawable(muted))
     if (controlsVisible) {
@@ -388,11 +301,11 @@ class FloatingSessionOverlay(
     }
   }
 
-  fun updateHostLabel(title: String) {
+  override fun updateHostLabel(title: String) {
     hostLabelView?.text = title
   }
 
-  fun updateRemoteAspect(width: Int, height: Int) {
+  override fun updateRemoteAspect(width: Int, height: Int) {
     if (width <= 0 || height <= 0) return
     remoteWidth = width
     remoteHeight = height
@@ -400,7 +313,17 @@ class FloatingSessionOverlay(
     mainHandler.post { applyCurrentSizeAndClamp() }
   }
 
-  fun dismiss() {
+  override fun updateConnectionStatus(connecting: Boolean, statusText: String?, canReconnect: Boolean) = Unit
+
+  override fun updateAndroidHostToggles(keepUnlocked: Boolean, dimScreen: Boolean) = Unit
+
+  override fun revealIfDocked() {
+    if (dockEdge != DockEdge.NONE) {
+      popOutFromDock()
+    }
+  }
+
+  override fun dismiss() {
     mainHandler.removeCallbacks(autoHideRunnable)
     mainHandler.removeCallbacks(coverTimeoutRunnable)
     mainHandler.removeCallbacks(handoffHideRunnable)
@@ -1187,6 +1110,94 @@ private fun queryRealScreenSizePx(windowManager: WindowManager): Pair<Int, Int> 
     windowManager.defaultDisplay.getRealMetrics(dm)
     dm.widthPixels to dm.heightPixels
   }
+}
+
+internal fun captureCroppedTextureSnapshot(
+  tv: TextureView?,
+  remoteWidth: Int,
+  remoteHeight: Int,
+): Bitmap? {
+  if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) return null
+  val (snapW, snapH) = computeCompactTransitionSnapshotSize(remoteWidth, remoteHeight, maxEdgePx = 1600)
+  val targetW = snapW.coerceAtLeast(tv.width).coerceAtLeast(1)
+  val targetH = snapH.coerceAtLeast(tv.height).coerceAtLeast(1)
+  val raw = runCatching { tv.getBitmap(targetW, targetH) }.getOrNull()
+    ?: runCatching { tv.getBitmap() }.getOrNull()
+    ?: return null
+  val mtx = tv.surfaceTexture?.let { st ->
+    FloatArray(16).also { st.getTransformMatrix(it) }
+  }
+  if (mtx != null) {
+    val rect = computeTextureSnapshotActiveCropRect(raw.width, raw.height, mtx)
+    if (rect != null) {
+      val left = rect[0]
+      val top = rect[1]
+      val w = rect[2]
+      val h = rect[3]
+      if (isOuterExcludedBandPureBlack(raw, left, top, w, h)) {
+        val cropped = runCatching { Bitmap.createBitmap(raw, left, top, w, h) }.getOrNull()
+        if (cropped != null) {
+          if (cropped !== raw) raw.recycle()
+          return cropped
+        }
+      }
+    }
+  }
+  val edgeTrim = detectRightBottomBlackPaddingCropSize(raw.width, raw.height) { x, y ->
+    val px = raw.getPixel(x, y)
+    maxOf(Color.red(px), Color.green(px), Color.blue(px))
+  } ?: return raw
+  val cropped = runCatching { Bitmap.createBitmap(raw, 0, 0, edgeTrim.first, edgeTrim.second) }.getOrNull()
+    ?: return raw
+  if (cropped !== raw) {
+    raw.recycle()
+  }
+  return cropped
+}
+
+private fun isOuterExcludedBandPureBlack(
+  bmp: Bitmap,
+  left: Int,
+  top: Int,
+  cropW: Int,
+  cropH: Int,
+): Boolean {
+  fun isBlack(px: Int): Boolean =
+    Color.red(px) <= 8 && Color.green(px) <= 8 && Color.blue(px) <= 8
+
+  fun sampleColumnPureBlack(x: Int): Boolean {
+    val maxY = (bmp.height - 1).coerceAtLeast(0)
+    val step = (bmp.height / 16).coerceAtLeast(1)
+    var y = 0
+    while (y <= maxY) {
+      if (!isBlack(bmp.getPixel(x, y))) return false
+      y += step
+    }
+    return isBlack(bmp.getPixel(x, maxY))
+  }
+
+  fun sampleRowPureBlack(y: Int): Boolean {
+    val maxX = (bmp.width - 1).coerceAtLeast(0)
+    val step = (bmp.width / 16).coerceAtLeast(1)
+    var x = 0
+    while (x <= maxX) {
+      if (!isBlack(bmp.getPixel(x, y))) return false
+      x += step
+    }
+    return isBlack(bmp.getPixel(maxX, y))
+  }
+
+  if (left + cropW < bmp.width) {
+    val midX = ((left + cropW + bmp.width) / 2).coerceIn(left + cropW, bmp.width - 1)
+    if (!sampleColumnPureBlack(midX) || !sampleColumnPureBlack(bmp.width - 1)) return false
+  }
+  if (top + cropH < bmp.height) {
+    val midY = ((top + cropH + bmp.height) / 2).coerceIn(top + cropH, bmp.height - 1)
+    if (!sampleRowPureBlack(midY) || !sampleRowPureBlack(bmp.height - 1)) return false
+  }
+  if (left > 0 && !sampleColumnPureBlack(0)) return false
+  if (top > 0 && !sampleRowPureBlack(0)) return false
+  return true
 }
 
 internal fun computeTextureSnapshotActiveCropRect(

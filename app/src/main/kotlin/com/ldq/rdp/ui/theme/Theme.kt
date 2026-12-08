@@ -1,6 +1,7 @@
 package com.ldq.rdp.ui.theme
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -115,6 +116,12 @@ private val LightColorScheme = lightColorScheme(
   error = LightLdqPalette.statusDanger,
   onError = LightLdqPalette.accentOnWhite,
 )
+
+fun isNightModeUiMask(uiMode: Int): Boolean =
+  (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+fun resolveEffectiveLightTheme(mode: AppThemeMode, uiMode: Int): Boolean =
+  resolveEffectiveLightTheme(mode, systemInDarkTheme = isNightModeUiMask(uiMode))
 
 fun resolveEffectiveLightTheme(mode: AppThemeMode, systemInDarkTheme: Boolean): Boolean =
   when (mode) {

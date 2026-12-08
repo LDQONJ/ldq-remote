@@ -55,4 +55,47 @@ object NativeTunnel {
   @JvmStatic external fun nativeSetWifiNetworkHintJson(hintJson: String)
 
   @JvmStatic external fun nativeKickRemoteSessionJson(requestJson: String): String
+
+  @JvmStatic external fun nativeStartHostJson(configJson: String): String
+
+  @JvmStatic external fun nativeStopHost(handle: Long)
+
+  @JvmStatic external fun nativeGetHostStatusJson(handle: Long): String
+
+  @JvmStatic external fun nativeHostStartPairingJson(handle: Long): String
+
+  @JvmStatic external fun nativeHostCancelPairingJson(handle: Long): String
+
+  @JvmStatic external fun nativeHostUnpinClientJson(handle: Long, fp: String): String
+
+  @JvmStatic external fun nativeHostRenameClientJson(handle: Long, fp: String, name: String): String
+
+  @JvmStatic external fun nativeHostSetClientControlJson(handle: Long, fp: String, allowed: Boolean): String
+
+  @JvmStatic external fun nativeHostSetClientControlOfflineJson(stateDir: String, fp: String, allowed: Boolean): String
+
+  @JvmStatic external fun nativeHostUnpinClientOfflineJson(stateDir: String, fp: String): String
+
+  @JvmStatic external fun nativeHostRenameClientOfflineJson(stateDir: String, fp: String, name: String): String
+
+  @JvmStatic external fun nativeHostListTrustedClientsJson(stateDir: String): String
+
+  @JvmStatic external fun nativeHostKickControllerJson(handle: Long, sessionId: String): String
+
+  @JvmStatic external fun nativeHostInvalidateWallpaper(handle: Long)
+
+  @JvmStatic external fun nativeHostUpdateScreenSize(handle: Long, width: Int, height: Int)
+
+  @JvmStatic external fun nativePollHostStreamRequestJson(handle: Long, timeoutMs: Int): String
+
+  @JvmStatic external fun nativeHostRespondStreamRequestJson(
+    handle: Long,
+    reqId: Long,
+    accept: Boolean,
+    reason: String,
+    targetAddr: String,
+    authToken: String,
+  ): String
+
+  @JvmStatic external fun nativeHostSetStreamTarget(handle: Long, targetAddr: String, authToken: String)
 }

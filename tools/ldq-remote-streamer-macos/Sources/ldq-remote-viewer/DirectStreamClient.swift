@@ -28,6 +28,7 @@ final class DirectStreamClient {
     private var sockFD: Int32 = -1
     private var stopped: Bool = false
     private var generationHostUpdatingOrEnded: Bool = false
+    private var handshakeDeadlineMs: Int64 = 0
 
     // Outbound send queue
     private let sendCond = NSCondition()
@@ -46,6 +47,7 @@ final class DirectStreamClient {
     private var currentStreamH: Int = 1080
     private var currentCaptureW: Int = 1920
     private var currentCaptureH: Int = 1080
+    private var videoInfoReceived: Bool = false
     private var currentVideoIsHevc: Bool = false
     private let hevcHardwareSupported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
     private var hevcFailed: Bool = false
@@ -117,6 +119,7 @@ final class DirectStreamClient {
     var onTunnelMetrics: ((DirectStreamTunnelMetrics) -> Void)?
     var onDecodeStats: ((_ fps: Double, _ streamMbps: Double) -> Void)?
     var onHostUpdating: (() -> Void)?
+    var onAwaitingConsent: ((_ hostName: String, _ timeoutSec: Int) -> Void)?
     var onSessionEnded: ((_ reason: String, _ by: String) -> Void)?
     var onStreamTransportDropped: ((_ isConnectError: Bool) -> Void)?
     var onHevcFallbackToH264: (() -> Void)?
@@ -128,12 +131,30 @@ final class DirectStreamClient {
         self.activePort = config.port
         self.renderer = renderer
 
-        let initDims = resolveStreamDimensions(
-            cfgW: config.width,
-            cfgH: config.height,
-            fallbackW: 1920,
-            fallbackH: 1080
-        )
+        let initDims: (width: Int, height: Int)
+        if config.isHostAndroid {
+            let mode = normalizeAndroidResolutionMode(config.androidResolutionMode)
+            if mode == "auto" {
+                initDims = (1920, 1080)
+            } else {
+                let d = computeAndroidTierDimensions(
+                    screenWidth: config.hostScreenWidth,
+                    screenHeight: config.hostScreenHeight,
+                    mode: mode
+                )
+                initDims = (
+                    min(max(d.width & ~1, 256), 3840),
+                    min(max(d.height & ~1, 256), 3840)
+                )
+            }
+        } else {
+            initDims = resolveStreamDimensions(
+                cfgW: config.width,
+                cfgH: config.height,
+                fallbackW: 1920,
+                fallbackH: 1080
+            )
+        }
         self.currentStreamW = initDims.width
         self.currentStreamH = initDims.height
         self.audioPlayer.setEnabled(config.redirectAudio)
@@ -154,12 +175,17 @@ final class DirectStreamClient {
     }
 
     func updateClientViewportSize(width: Int, height: Int, allowDynamicSync: Bool) {
-        let w = max(640, width)
-        let h = max(480, height)
+        let w = max(256, width)
+        let h = max(256, height)
         stateLock.lock()
         pendingClientWidth = w
         pendingClientHeight = h
-        let dyn = allowDynamicSync && config.dynamicResolution && config.width == 0 && config.height == 0
+        let dyn: Bool
+        if config.isHostAndroid {
+            dyn = allowDynamicSync && normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
+        } else {
+            dyn = allowDynamicSync && config.dynamicResolution && config.width == 0 && config.height == 0
+        }
         stateLock.unlock()
 
         guard dyn else { return }
@@ -330,29 +356,55 @@ final class DirectStreamClient {
 
     // MARK: - Runtime Config & Actions
 
+    private func resolveTargetStreamDimensionsLocked(cfg: ViewerConfig) -> (width: Int, height: Int) {
+        if cfg.isHostAndroid {
+            let mode = normalizeAndroidResolutionMode(cfg.androidResolutionMode)
+            if mode == "auto" {
+                let vw = pendingClientWidth > 0 ? pendingClientWidth : 1920
+                let vh = pendingClientHeight > 0 ? pendingClientHeight : 1080
+                return (min(max(vw & ~1, 256), 3840), min(max(vh & ~1, 256), 3840))
+            }
+            let effSW = videoInfoReceived ? currentCaptureW : cfg.hostScreenWidth
+            let effSH = videoInfoReceived ? currentCaptureH : cfg.hostScreenHeight
+            let d = computeAndroidTierDimensions(screenWidth: effSW, screenHeight: effSH, mode: mode)
+            return (min(max(d.width & ~1, 256), 3840), min(max(d.height & ~1, 256), 3840))
+        }
+        return resolveStreamDimensions(
+            cfgW: cfg.width,
+            cfgH: cfg.height,
+            fallbackW: pendingClientWidth,
+            fallbackH: pendingClientHeight
+        )
+    }
+
     func applyConfig(_ newConfig: ViewerConfig) {
         stateLock.lock()
         let oldDynamic = config.dynamicResolution
+        let oldAndroidAuto = config.isHostAndroid && normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
         config = newConfig
         if newConfig.preferHevc && hevcHardwareSupported {
             hevcFailed = false
         }
-        let effectiveW: Int
-        let effectiveH: Int
-        if newConfig.width > 0 && newConfig.height > 0 {
-            let res = resolveStreamDimensions(cfgW: newConfig.width, cfgH: newConfig.height, fallbackW: 1920, fallbackH: 1080)
-            effectiveW = res.width
-            effectiveH = res.height
+        let target = resolveTargetStreamDimensionsLocked(cfg: newConfig)
+        let effectiveW = target.width
+        let effectiveH = target.height
+        if newConfig.isHostAndroid {
+            let isAndroidAuto = normalizeAndroidResolutionMode(newConfig.androidResolutionMode) == "auto"
+            if isAndroidAuto {
+                if !oldAndroidAuto {
+                    lastDynamicTargetW = effectiveW
+                    lastDynamicTargetH = effectiveH
+                }
+            } else {
+                lastDynamicTargetW = 0
+                lastDynamicTargetH = 0
+            }
+        } else if newConfig.width > 0 && newConfig.height > 0 {
             lastDynamicTargetW = 0
             lastDynamicTargetH = 0
-        } else {
-            let res = resolveStreamDimensions(cfgW: 0, cfgH: 0, fallbackW: pendingClientWidth, fallbackH: pendingClientHeight)
-            effectiveW = res.width
-            effectiveH = res.height
-            if newConfig.dynamicResolution && !oldDynamic {
-                lastDynamicTargetW = effectiveW
-                lastDynamicTargetH = effectiveH
-            }
+        } else if newConfig.dynamicResolution && !oldDynamic {
+            lastDynamicTargetW = effectiveW
+            lastDynamicTargetH = effectiveH
         }
         let payload = buildVideoConfigPayloadLocked(width: effectiveW, height: effectiveH)
         let audioOn = newConfig.redirectAudio
@@ -542,7 +594,7 @@ final class DirectStreamClient {
     func syncLocalClipboardNow(force: Bool = false) {
         stateLock.lock()
         let allowClip = config.redirectClipboard
-        let isHostWin = !config.isHostDarwin
+        let isHostWin = config.isHostWindows
         stateLock.unlock()
         guard allowClip else { return }
 
@@ -652,16 +704,15 @@ final class DirectStreamClient {
             return
         }
         sockFD = fd
+        videoInfoReceived = false
         let cfgSnapshot = config
-        let dynDims = resolveStreamDimensions(
-            cfgW: cfgSnapshot.width,
-            cfgH: cfgSnapshot.height,
-            fallbackW: pendingClientWidth,
-            fallbackH: pendingClientHeight
-        )
+        let dynDims = resolveTargetStreamDimensionsLocked(cfg: cfgSnapshot)
         currentStreamW = dynDims.width
         currentStreamH = dynDims.height
-        if cfgSnapshot.width == 0 && cfgSnapshot.height == 0 {
+        let isDynActive = cfgSnapshot.isHostAndroid
+            ? (normalizeAndroidResolutionMode(cfgSnapshot.androidResolutionMode) == "auto")
+            : (cfgSnapshot.width == 0 && cfgSnapshot.height == 0)
+        if isDynActive {
             lastDynamicTargetW = dynDims.width
             lastDynamicTargetH = dynDims.height
         }
@@ -688,7 +739,10 @@ final class DirectStreamClient {
             self?.onConnectionStateChanged?(true, "已建立媒体流，等待首帧...")
         }
 
-        let connectedAtMs = monotonicMs()
+        let deadline = monotonicMs() + 12_000
+        stateLock.lock()
+        handshakeDeadlineMs = deadline
+        stateLock.unlock()
         var receivedVideoInfo = false
         let shouldStopRead: () -> Bool = { [weak self] in
             guard let self else { return true }
@@ -704,7 +758,10 @@ final class DirectStreamClient {
             switch readExactFD(fd, length: 4, timeoutMs: 500, shouldStop: shouldStopRead) {
             case .timeout:
                 maybeEmitStatsTick()
-                if !receivedVideoInfo && (monotonicMs() - connectedAtMs) >= 12_000 {
+                stateLock.lock()
+                let curDeadline = handshakeDeadlineMs
+                stateLock.unlock()
+                if !receivedVideoInfo && monotonicMs() >= curDeadline {
                     break
                 }
                 continue
@@ -761,6 +818,7 @@ final class DirectStreamClient {
         case MsgType.videoInfo.rawValue:
             if let info = ViewerWireCodec.parseVideoInfo(body) {
                 stateLock.lock()
+                videoInfoReceived = true
                 currentCaptureW = info.captureWidth
                 currentCaptureH = info.captureHeight
                 currentStreamW = info.streamWidth
@@ -855,6 +913,21 @@ final class DirectStreamClient {
             stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
                 self?.onHostUpdating?()
+            }
+
+        case MsgType.hostAwaitingConsent.rawValue:
+            let info = ViewerWireCodec.parseHostAwaitingConsent(body)
+            let extendUntil = monotonicMs() + Int64(info.timeoutSec) * 1000 + 5_000
+            stateLock.lock()
+            if generation == gen && extendUntil > handshakeDeadlineMs {
+                handshakeDeadlineMs = extendUntil
+            }
+            let alreadyGotVideo = videoInfoReceived
+            stateLock.unlock()
+            if !alreadyGotVideo {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onAwaitingConsent?(info.hostName, info.timeoutSec)
+                }
             }
 
         case MsgType.sessionEnded.rawValue:
@@ -1079,6 +1152,9 @@ final class DirectStreamClient {
 
     private func buildVideoConfigPayloadLocked(width: Int, height: Int) -> Data {
         let effHevc = config.preferHevc && hevcHardwareSupported && !hevcFailed
+        let androidModeWire = config.isHostAndroid
+            ? wireCodeForAndroidResolutionMode(config.androidResolutionMode)
+            : AndroidResolutionWireMode.none
         return ViewerWireCodec.encodeVideoConfig(
             width: width,
             height: height,
@@ -1091,7 +1167,8 @@ final class DirectStreamClient {
             redirectAudio: config.redirectAudio,
             lockOnDisconnect: config.lockOnDisconnect,
             streamScalePercent: config.scalePercent,
-            blockHostInput: config.blockHostInput
+            blockHostInput: config.blockHostInput,
+            androidResolutionMode: androidModeWire
         )
     }
 
@@ -1102,19 +1179,17 @@ final class DirectStreamClient {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.stateLock.lock()
-                guard !self.stopped,
-                      self.config.dynamicResolution,
-                      self.config.width == 0,
-                      self.config.height == 0 else {
+                let isAndroidAuto = self.config.isHostAndroid
+                    && normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto"
+                let isDesktopAuto = !self.config.isHostAndroid
+                    && self.config.dynamicResolution
+                    && self.config.width == 0
+                    && self.config.height == 0
+                guard !self.stopped, (isAndroidAuto || isDesktopAuto) else {
                     self.stateLock.unlock()
                     return
                 }
-                let dims = resolveStreamDimensions(
-                    cfgW: 0,
-                    cfgH: 0,
-                    fallbackW: self.pendingClientWidth,
-                    fallbackH: self.pendingClientHeight
-                )
+                let dims = self.resolveTargetStreamDimensionsLocked(cfg: self.config)
                 if dims.width == self.lastDynamicTargetW && dims.height == self.lastDynamicTargetH {
                     self.stateLock.unlock()
                     return
