@@ -98,6 +98,7 @@ class FreeRdpEngine(
   @Volatile private var certRejectedByUser = false
   private val certPromptLock = Any()
   private var activeCertDecision: PendingCertDecision? = null
+  @Volatile private var hostFocusActive: Boolean = true
   @Volatile private var lastRemoteClipboardText: String? = null
   @Volatile private var lastSyncedLocalClipboard: String? = null
 
@@ -1037,8 +1038,13 @@ class FreeRdpEngine(
     return 0
   }
 
+  override fun setHostFocusActive(focused: Boolean) {
+    hostFocusActive = focused
+  }
+
   override fun onRemoteClipboardChanged(data: String?) {
     val text = data ?: return
+    if (!hostFocusActive) return
     lastRemoteClipboardText = text
     lastSyncedLocalClipboard = text
     mainHandler.post {

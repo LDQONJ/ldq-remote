@@ -305,6 +305,11 @@ class SwitchableRdpEngine(
     currentEngine().setClientAudioMuted(muted)
   }
 
+  override fun setHostFocusActive(focused: Boolean) {
+    freeRdpEngine.setHostFocusActive(focused)
+    directStreamEngine.setHostFocusActive(focused)
+  }
+
   override fun setAutoSwitchRelay(enabled: Boolean) {
     currentEngine().setAutoSwitchRelay(enabled)
   }

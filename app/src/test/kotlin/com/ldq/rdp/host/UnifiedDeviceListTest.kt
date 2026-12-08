@@ -110,5 +110,17 @@ class UnifiedDeviceListTest {
       profiles = listOf(profByCli, profFallbackHost, profUnmatched),
     )
     assertEquals(listOf(cliLegacy), filteredLegacyRows.map { it.client.fingerprint })
+
+    val multiVm = buildUnifiedAndroidDevices(
+      profiles = listOf(profByCli, profFallbackHost, profUnmatched),
+      hostStatuses = statuses,
+      activeSessionProfileId = null,
+      hasActiveSession = true,
+      trustedClients = trusted,
+      activeSessionProfileIds = setOf("p-cli", "p-live"),
+    )
+    assertTrue(multiVm.devices[0].isLiveSession)
+    assertFalse(multiVm.devices[1].isLiveSession)
+    assertTrue(multiVm.devices[2].isLiveSession)
   }
 }

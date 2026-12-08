@@ -599,6 +599,7 @@ fun buildUnifiedAndroidDevices(
   activeSessionProfileId: String?,
   hasActiveSession: Boolean,
   trustedClients: List<HostTrustedClient>,
+  activeSessionProfileIds: Set<String> = emptySet(),
 ): UnifiedAndroidDevicesViewModel {
   val byFp = LinkedHashMap<String, HostTrustedClient>(trustedClients.size)
   val byPeerHostFp = LinkedHashMap<String, HostTrustedClient>(trustedClients.size)
@@ -611,6 +612,14 @@ fun buildUnifiedAndroidDevices(
     if (phfp.isNotEmpty() && !byPeerHostFp.containsKey(phfp)) {
       byPeerHostFp[phfp] = client
     }
+  }
+
+  val liveProfileIds = if (activeSessionProfileIds.isNotEmpty()) {
+    activeSessionProfileIds
+  } else if (hasActiveSession && !activeSessionProfileId.isNullOrBlank()) {
+    setOf(activeSessionProfileId)
+  } else {
+    emptySet()
   }
 
   val matchedClientFps = HashSet<String>()
@@ -628,7 +637,7 @@ fun buildUnifiedAndroidDevices(
         matchedClientFps.add(mfp)
       }
     }
-    val isLive = hasActiveSession && activeSessionProfileId == profile.id
+    val isLive = profile.id in liveProfileIds
     UnifiedAndroidDeviceItem(
       profile = profile,
       probeStatus = hostStatuses[profile.id],

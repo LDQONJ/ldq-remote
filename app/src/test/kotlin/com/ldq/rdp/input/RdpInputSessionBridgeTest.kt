@@ -776,4 +776,59 @@ class RdpInputSessionBridgeTest {
       RdpInputSessionBridge.setAccessibilityServiceRunning(false)
     }
   }
+
+  @Test
+  fun `switching attachSession releases held keys on prior engine before routing to new engine`() {
+    val engineA = RecordingEngine()
+    val engineB = RecordingEngine()
+    attachedEngines.add(engineA)
+    attachedEngines.add(engineB)
+    RdpInputSessionBridge.setAccessibilityServiceRunning(true)
+    try {
+      attach(engineA)
+      assertTrue(
+        RdpInputSessionBridge.handlePhysicalKeyEvent(
+          RdpInputSessionBridge.PhysicalKeyInput(
+            keyCode = KeyEvent.KEYCODE_CTRL_LEFT,
+            action = KeyEvent.ACTION_DOWN,
+            metaState = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON,
+            deviceId = 11,
+          ),
+          "A11y",
+        ),
+      )
+      assertTrue(
+        RdpInputSessionBridge.handlePhysicalKeyEvent(
+          RdpInputSessionBridge.PhysicalKeyInput(
+            keyCode = KeyEvent.KEYCODE_A,
+            action = KeyEvent.ACTION_DOWN,
+            metaState = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON,
+            deviceId = 11,
+          ),
+          "A11y",
+        ),
+      )
+
+      attach(engineB)
+      assertTrue(
+        "Prior engine should release held keys on session switch: ${engineA.events}",
+        engineA.events.containsAll(listOf("DOWN:LCtrl", "DOWN:A", "UP:A", "UP:LCtrl")),
+      )
+      assertTrue("New engine should start clean without leaked releases: ${engineB.events}", engineB.events.isEmpty())
+
+      assertTrue(
+        RdpInputSessionBridge.handlePhysicalKeyEvent(
+          RdpInputSessionBridge.PhysicalKeyInput(
+            keyCode = KeyEvent.KEYCODE_B,
+            action = KeyEvent.ACTION_DOWN,
+            deviceId = 11,
+          ),
+          "A11y",
+        ),
+      )
+      assertEquals(listOf("DOWN:B"), engineB.events)
+    } finally {
+      RdpInputSessionBridge.setAccessibilityServiceRunning(false)
+    }
+  }
 }

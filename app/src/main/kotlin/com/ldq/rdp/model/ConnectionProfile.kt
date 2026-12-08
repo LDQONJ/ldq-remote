@@ -611,6 +611,7 @@ data class ConnectionProfile(
   val usePointerCapture: Boolean = true,
   val interceptSystemKeys: Boolean = true,
   val redirectAudio: Boolean = true,
+  val muteWhenUnfocused: Boolean = true,
   val blockHostInput: Boolean = false,
   val useVirtualDisplay: Boolean = true,
   val privacyScreen: Boolean = true,
@@ -632,6 +633,9 @@ data class ConnectionProfile(
 
   val isStreamOnlyHost: Boolean
     get() = isMacOsHost || isAndroidHost
+
+  val supportsPerWindowMute: Boolean
+    get() = sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   fun fallbackDisplayName(): String = when {
     isMacOsHost -> "Mac 主机"

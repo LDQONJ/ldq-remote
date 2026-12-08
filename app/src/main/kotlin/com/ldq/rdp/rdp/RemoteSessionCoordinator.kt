@@ -3,7 +3,6 @@ package com.ldq.rdp.rdp
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -622,6 +621,103 @@ object FloatingWindowGeometry {
     val chosenY = anchorWinBounds.y.coerceIn(minY, maxY)
     return WindowBounds(x = chosenX, y = chosenY, width = safeW, height = safeH)
   }
+
+  /**
+   * Computes a cascaded initial position for a floating window so multiple open small windows do not
+   * stack squarely on top of each other, minimizing overlap with existing windows while staying clamped.
+   */
+  fun computeStaggeredFloatingPosition(
+    defaultX: Int,
+    defaultY: Int,
+    winWidth: Int,
+    winHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    marginPx: Int,
+    density: Float,
+    occupiedBounds: List<WindowBounds>,
+  ): Pair<Int, Int> {
+    val safeW = winWidth.coerceAtLeast(1)
+    val safeH = winHeight.coerceAtLeast(1)
+    val minX = marginPx.coerceAtLeast(0)
+    val maxX = (screenWidthPx - safeW - minX).coerceAtLeast(minX)
+    val minY = topInsetPx.coerceAtLeast(minX)
+    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(minX)).coerceAtLeast(minY)
+    val baseX = defaultX.coerceIn(minX, maxX)
+    val baseY = defaultY.coerceIn(minY, maxY)
+    if (occupiedBounds.isEmpty()) return baseX to baseY
+
+    val stepX = (56f * density.coerceAtLeast(1f)).roundToInt().coerceAtLeast(32)
+    val stepY = (44f * density.coerceAtLeast(1f)).roundToInt().coerceAtLeast(24)
+
+    val candidates = linkedSetOf<Pair<Int, Int>>()
+    candidates += baseX to baseY
+    // First try horizontal cascades along the top/center shelf, then opposite side & diagonal offsets.
+    for (k in 1..6) {
+      candidates += (baseX - stepX * k * 2).coerceIn(minX, maxX) to (baseY + (k % 2) * stepY).coerceIn(minY, maxY)
+      candidates += (baseX - stepX * k).coerceIn(minX, maxX) to (baseY + stepY * k).coerceIn(minY, maxY)
+      candidates += (baseX + stepX * k * 2).coerceIn(minX, maxX) to (baseY + (k % 2) * stepY).coerceIn(minY, maxY)
+      candidates += (baseX - stepX * k).coerceIn(minX, maxX) to (baseY - stepY * k).coerceIn(minY, maxY)
+    }
+    candidates += minX to minY
+    candidates += minX to maxY
+    candidates += maxX to minY
+    candidates += maxX to maxY
+
+    fun overlapArea(cx: Int, cy: Int): Long {
+      var total = 0L
+      val cR = cx + safeW
+      val cB = cy + safeH
+      for (b in occupiedBounds) {
+        val ix = min(cR, b.x + b.width) - maxOf(cx, b.x)
+        val iy = min(cB, b.y + b.height) - maxOf(cy, b.y)
+        if (ix > 0 && iy > 0) {
+          total += ix.toLong() * iy.toLong()
+        }
+      }
+      return total
+    }
+
+    var best = baseX to baseY
+    var bestOverlap = Long.MAX_VALUE
+    var bestDist = Long.MAX_VALUE
+    for ((cx, cy) in candidates) {
+      val ov = overlapArea(cx, cy)
+      val dist = abs(cx - baseX).toLong() + abs(cy - baseY).toLong()
+      if (ov < bestOverlap || (ov == bestOverlap && dist < bestDist)) {
+        best = cx to cy
+        bestOverlap = ov
+        bestDist = dist
+        if (ov == 0L && dist == 0L) break
+      }
+    }
+    return best
+  }
+
+  /**
+   * Resolves effective playback mute state for one session.
+   * Classic Windows RDP cannot isolate per-window native AAudio, so it is forced audible (`false`).
+   */
+  fun resolveEffectiveSessionMute(
+    protocol: SessionProtocol,
+    manualMuted: Boolean,
+    muteWhenUnfocused: Boolean,
+    isFocused: Boolean,
+  ): Boolean {
+    if (protocol != SessionProtocol.DIRECT_STREAM) return false
+    return manualMuted || (muteWhenUnfocused && !isFocused)
+  }
+
+  /**
+   * Checks whether starting another session can safely transition existing fullscreen sessions
+   * into floating overlays without losing access to them.
+   */
+  fun requiresOverlayPermissionForMultiSession(
+    existingSessionCount: Int,
+    hasOverlayPermission: Boolean,
+  ): Boolean = existingSessionCount > 0 && !hasOverlayPermission
 }
 
 /**
@@ -631,6 +727,7 @@ object FloatingWindowGeometry {
  */
 object RemoteSessionCoordinator {
   data class ActiveSession(
+    val sessionId: String,
     var profile: ConnectionProfile,
     val engine: SwitchableRdpEngine,
     val pointerController: PointerCaptureController,
@@ -638,6 +735,34 @@ object RemoteSessionCoordinator {
     val scope: CoroutineScope,
     val repository: ProfileRepository,
     val isExtendMode: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val profileFlow: MutableStateFlow<ConnectionProfile> = MutableStateFlow(profile),
+    val isFloatingFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val isMutedFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val manualMutedFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val muteLockedFlow: MutableStateFlow<Boolean> = MutableStateFlow(!profile.supportsPerWindowMute),
+    val isViewOnlyFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val androidKeepUnlockedFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val androidDimScreenFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val isFocusedFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    val pendingFullscreenModalFlow: MutableStateFlow<PendingFullscreenModal> = MutableStateFlow(PendingFullscreenModal.NONE),
+    val fullscreenTransitionSnapshotFlow: MutableStateFlow<TransitionSnapshot?> = MutableStateFlow(null),
+    val pausedSessionBackdropFlow: MutableStateFlow<TransitionSnapshot?> = MutableStateFlow(null),
+  )
+
+  data class ActiveSessionUiSummary(
+    val sessionId: String,
+    val profile: ConnectionProfile,
+    val sessionState: RdpSessionState,
+    val stats: ConnectionStats,
+    val isFloating: Boolean,
+    val isFullscreen: Boolean,
+    val isMuted: Boolean,
+    val manualMuted: Boolean,
+    val muteLocked: Boolean,
+    val isFocused: Boolean,
+    val isExtendMode: Boolean,
+    val createdAtMs: Long,
   )
 
   data class TransitionSnapshot(
@@ -645,114 +770,155 @@ object RemoteSessionCoordinator {
     val bitmap: Bitmap,
   )
 
+  interface FullscreenActivityHost {
+    val sessionId: String
+    fun finishHost()
+    fun requestSnapshotForDemote(onCaptured: (Bitmap?) -> Unit)
+  }
+
+  private class SessionSlot(val session: ActiveSession) {
+    @Volatile var overlay: FloatingOverlayHandle? = null
+    @Volatile var pendingHandoffOverlay: FloatingOverlayHandle? = null
+    @Volatile var handoffSurfaceAttached = false
+    @Volatile var pendingFullscreenModal: PendingFullscreenModal = PendingFullscreenModal.NONE
+    @Volatile var pendingPortForwardRule: PortForwardRule? = null
+    @Volatile var stateForwardJob: Job? = null
+    @Volatile var statsForwardJob: Job? = null
+    lateinit var handoffTimeoutRunnable: Runnable
+    lateinit var launchWatchdogRunnable: Runnable
+  }
+
   private val mainHandler = Handler(Looper.getMainLooper())
   private val lock = Any()
-
-  @Volatile private var currentSession: ActiveSession? = null
-  @Volatile private var overlay: FloatingOverlayHandle? = null
-  @Volatile private var pendingHandoffOverlay: FloatingOverlayHandle? = null
-  @Volatile private var fullscreenBridgeOverlay: FullscreenTransitionBridgeOverlay? = null
-  @Volatile private var handoffSurfaceAttached = false
-  @Volatile private var activityFinishCallback: (() -> Unit)? = null
-  @Volatile private var stateForwardJob: Job? = null
-  @Volatile private var statsForwardJob: Job? = null
-  @Volatile private var mutedBySession = false
+  private val sessions = linkedMapOf<String, SessionSlot>()
   private val transitionSnapshotSeq = AtomicLong(0L)
-  private val handoffTimeoutRunnable = Runnable {
-    forceFinalizeFloatingHandoff()
-  }
-  private val launchWatchdogRunnable = Runnable {
-    if (_isFloatingMode.value) {
-      dismissFullscreenTransitionBridge()
-      overlay?.cancelFullscreenLaunch()
-    }
-  }
 
-  private val _hasActiveSession = MutableStateFlow(false)
-  val hasActiveSession: StateFlow<Boolean> = _hasActiveSession.asStateFlow()
+  @Volatile private var fullscreenHost: FullscreenActivityHost? = null
+  @Volatile private var fullscreenBridgeOverlay: FullscreenTransitionBridgeOverlay? = null
+  @Volatile private var preferredFocusedSessionId: String? = null
+  @Volatile private var appHasAnyFocusedRemoteWindow: Boolean = false
 
-  private val _activeProfile = MutableStateFlow<ConnectionProfile?>(null)
-  val activeProfile: StateFlow<ConnectionProfile?> = _activeProfile.asStateFlow()
+  private val _activeSessions = MutableStateFlow<List<ActiveSessionUiSummary>>(emptyList())
+  val activeSessions: StateFlow<List<ActiveSessionUiSummary>> = _activeSessions.asStateFlow()
 
-  private val _activeSessionState = MutableStateFlow<RdpSessionState?>(null)
-  val activeSessionState: StateFlow<RdpSessionState?> = _activeSessionState.asStateFlow()
+  private val _fullscreenSessionId = MutableStateFlow<String?>(null)
+  val fullscreenSessionId: StateFlow<String?> = _fullscreenSessionId.asStateFlow()
 
-  private val _activeConnectionStats = MutableStateFlow<ConnectionStats?>(null)
-  val activeConnectionStats: StateFlow<ConnectionStats?> = _activeConnectionStats.asStateFlow()
+  private val _focusedSessionId = MutableStateFlow<String?>(null)
+  val focusedSessionId: StateFlow<String?> = _focusedSessionId.asStateFlow()
 
-  private val _isFloatingMode = MutableStateFlow(false)
-  val isFloatingMode: StateFlow<Boolean> = _isFloatingMode.asStateFlow()
+  private val _hasFloatingSessions = MutableStateFlow(false)
+  val hasFloatingSessions: StateFlow<Boolean> = _hasFloatingSessions.asStateFlow()
 
-  private val _isMuted = MutableStateFlow(false)
-  val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
-
-  private val _isViewOnly = MutableStateFlow(false)
-  val isViewOnly: StateFlow<Boolean> = _isViewOnly.asStateFlow()
-
-  private val _androidKeepUnlocked = MutableStateFlow(false)
-  val androidKeepUnlocked: StateFlow<Boolean> = _androidKeepUnlocked.asStateFlow()
-
-  private val _androidDimScreen = MutableStateFlow(false)
-  val androidDimScreen: StateFlow<Boolean> = _androidDimScreen.asStateFlow()
-
-  private val _fullscreenTransitionSnapshot = MutableStateFlow<TransitionSnapshot?>(null)
-  val fullscreenTransitionSnapshot: StateFlow<TransitionSnapshot?> =
-    _fullscreenTransitionSnapshot.asStateFlow()
-
-  private val _pausedSessionBackdrop = MutableStateFlow<TransitionSnapshot?>(null)
-  val pausedSessionBackdrop: StateFlow<TransitionSnapshot?> =
-    _pausedSessionBackdrop.asStateFlow()
-
-  fun setPausedSessionBackdrop(snapshot: Bitmap?) {
+  fun setPausedSessionBackdrop(sessionId: String, snapshot: Bitmap?) {
+    val session = synchronized(lock) { sessions[sessionId]?.session } ?: return
     if (snapshot != null && !snapshot.isRecycled) {
-      _pausedSessionBackdrop.value = TransitionSnapshot(
+      session.pausedSessionBackdropFlow.value = TransitionSnapshot(
         id = transitionSnapshotSeq.incrementAndGet(),
         bitmap = snapshot,
       )
     } else if (snapshot == null) {
-      _pausedSessionBackdrop.value = null
+      session.pausedSessionBackdropFlow.value = null
     }
   }
 
-  fun setDebugNetem(spec: String) {
+  fun setDebugNetem(spec: String, sessionId: String? = null) {
     val normalized = spec.trim().ifBlank { "off" }
-    currentSession?.engine?.setDebugNetem(normalized)
+    val target = synchronized(lock) {
+      when {
+        sessionId != null -> sessions[sessionId]?.session
+        _fullscreenSessionId.value != null -> sessions[_fullscreenSessionId.value]?.session
+        else -> sessions.values.lastOrNull()?.session
+      }
+    }
+    target?.engine?.setDebugNetem(normalized)
   }
 
-  fun getActiveSession(): ActiveSession? = currentSession
+  fun getSession(sessionId: String): ActiveSession? = synchronized(lock) { sessions[sessionId]?.session }
+
+  fun getFullscreenSession(): ActiveSession? = synchronized(lock) {
+    val fsId = _fullscreenSessionId.value
+    if (fsId != null) sessions[fsId]?.session else null
+  }
+
+  fun getFallbackActiveSession(): ActiveSession? = synchronized(lock) {
+    val fsId = _fullscreenSessionId.value
+    (if (fsId != null) sessions[fsId]?.session else null)
+      ?: sessions.values.lastOrNull()?.session
+  }
+
+  fun getActiveSessionCount(): Int = synchronized(lock) { sessions.size }
+
+  fun requiresOverlayForNewFullscreen(hasOverlayPermission: Boolean, excludeProfileId: String? = null): Boolean {
+    val otherCount = synchronized(lock) {
+      sessions.keys.count { it != excludeProfileId }
+    }
+    return FloatingWindowGeometry.requiresOverlayPermissionForMultiSession(
+      existingSessionCount = otherCount,
+      hasOverlayPermission = hasOverlayPermission,
+    )
+  }
 
   fun startOrAttach(
     context: Context,
     requestedProfile: ConnectionProfile,
     resumeExistingOnly: Boolean = false,
     extendOptions: ExtendSessionOptions? = null,
+    assignFullscreen: Boolean = true,
   ): ActiveSession {
     val appCtx = context.applicationContext
     val activeExtend = extendOptions?.takeIf { it.enabled }
     val extendEnabled = activeExtend != null
+    val sessionKey = requestedProfile.id
+
     synchronized(lock) {
-      val existing = currentSession
-      if (!extendEnabled &&
-        existing != null &&
-        !existing.isExtendMode && (
-          resumeExistingOnly ||
-            (existing.profile.id == requestedProfile.id &&
-              existing.engine.sessionState.value !is RdpSessionState.Error &&
-              existing.engine.sessionState.value !is RdpSessionState.Disconnected)
-        )
-      ) {
-        return existing
+      if (resumeExistingOnly && !extendEnabled) {
+        val resumed = sessions[sessionKey] ?: _fullscreenSessionId.value?.let { sessions[it] }
+        if (resumed != null && !resumed.session.isExtendMode) {
+          if (assignFullscreen) {
+            demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = resumed.session.sessionId)
+            _fullscreenSessionId.value = resumed.session.sessionId
+            preferredFocusedSessionId = resumed.session.sessionId
+            appHasAnyFocusedRemoteWindow = true
+          }
+          recomputeFocusAndAudioLocked(appCtx)
+          publishActiveSessionsLocked(appCtx)
+          return resumed.session
+        }
       }
-      releaseSessionLocked(appCtx)
+
+      val existingSlot = sessions[sessionKey]
+      if (!extendEnabled &&
+        existingSlot != null &&
+        !existingSlot.session.isExtendMode &&
+        existingSlot.session.engine.sessionState.value !is RdpSessionState.Error &&
+        existingSlot.session.engine.sessionState.value !is RdpSessionState.Disconnected
+      ) {
+        if (assignFullscreen) {
+          demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionKey)
+          _fullscreenSessionId.value = sessionKey
+        }
+        preferredFocusedSessionId = sessionKey
+        appHasAnyFocusedRemoteWindow = true
+        recomputeFocusAndAudioLocked(appCtx)
+        publishActiveSessionsLocked(appCtx)
+        return existingSlot.session
+      }
+
+      if (existingSlot != null) {
+        releaseSessionLocked(appCtx, sessionKey)
+      }
+
+      if (assignFullscreen) {
+        demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionKey)
+      }
 
       val initW = activeExtend?.width ?: requestedProfile.width
       val initH = activeExtend?.height ?: requestedProfile.height
       val effectiveProto = if (extendEnabled) SessionProtocol.DIRECT_STREAM else requestedProfile.sessionProtocol
       val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
       val repository = ProfileRepository(appCtx)
-      val desktopSizeFlow = MutableStateFlow(
-        initW.coerceAtLeast(1) to initH.coerceAtLeast(1)
-      )
+      val desktopSizeFlow = MutableStateFlow(initW.coerceAtLeast(1) to initH.coerceAtLeast(1))
       val pointerController = PointerCaptureController(
         desktopWidth = initW,
         desktopHeight = initH,
@@ -760,14 +926,17 @@ object RemoteSessionCoordinator {
       )
 
       lateinit var sessionRef: ActiveSession
+      lateinit var slotRef: SessionSlot
+
       val onPinFingerprint: (String) -> Unit = { pinnedFp ->
         mainHandler.post {
           val current = sessionRef.profile
           if (current.peerCertFingerprint.isBlank()) {
             val updated = current.copy(peerCertFingerprint = pinnedFp)
             sessionRef.profile = updated
-            _activeProfile.value = updated
+            sessionRef.profileFlow.value = updated
             repository.upsertProfile(updated)
+            publishSessionMutation(appCtx)
           }
         }
       }
@@ -777,8 +946,9 @@ object RemoteSessionCoordinator {
           if (!current.directCertFingerprint.equals(trustedFp, ignoreCase = true)) {
             val updated = current.copy(directCertFingerprint = trustedFp)
             sessionRef.profile = updated
-            _activeProfile.value = updated
+            sessionRef.profileFlow.value = updated
             repository.upsertProfile(updated)
+            publishSessionMutation(appCtx)
           }
         }
       }
@@ -787,14 +957,14 @@ object RemoteSessionCoordinator {
         mainHandler.post {
           val size = width.coerceAtLeast(1) to height.coerceAtLeast(1)
           desktopSizeFlow.value = size
-          overlay?.updateRemoteAspect(size.first, size.second)
+          slotRef.overlay?.updateRemoteAspect(size.first, size.second)
         }
       }
 
       val onTunnelHandleReady: (Long) -> Unit = { handle ->
         scope.launch(Dispatchers.IO) {
           val curProfile = sessionRef.profile
-          val tunnelMgr = com.ldq.rdp.tunnel.TunnelClientManager()
+          val tunnelMgr = TunnelClientManager()
           val tunnelSt = tunnelMgr.getStatus(handle)
           val discoveredHostOs = normalizeHostOs(tunnelSt?.peerHostOs)
           val discoveredSW = tunnelSt?.peerScreenWidth?.coerceAtLeast(0) ?: 0
@@ -828,7 +998,8 @@ object RemoteSessionCoordinator {
                 )
               }
               sessionRef.profile = updated
-              _activeProfile.value = updated
+              sessionRef.profileFlow.value = updated
+              publishSessionMutation(appCtx)
             }
           }
           val hasCachedThumb = repository.loadWallpaperBytes(curProfile.id)?.isNotEmpty() == true
@@ -842,7 +1013,8 @@ object RemoteSessionCoordinator {
               mainHandler.post {
                 val updated = sessionRef.profile.copy(wallpaperHash = wp.hash)
                 sessionRef.profile = updated
-                _activeProfile.value = updated
+                sessionRef.profileFlow.value = updated
+                publishSessionMutation(appCtx)
               }
             }
           } else if (wp.jpegBytes.isNotEmpty()) {
@@ -850,7 +1022,8 @@ object RemoteSessionCoordinator {
               mainHandler.post {
                 val updated = sessionRef.profile.copy(wallpaperHash = wp.hash)
                 sessionRef.profile = updated
-                _activeProfile.value = updated
+                sessionRef.profileFlow.value = updated
+                publishSessionMutation(appCtx)
               }
             }
           }
@@ -875,7 +1048,10 @@ object RemoteSessionCoordinator {
         initialProtocol = effectiveProto,
       )
 
+      val initKeepUnlocked = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidKeepUnlocked
+      val initDimScreen = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidDimScreen
       sessionRef = ActiveSession(
+        sessionId = sessionKey,
         profile = requestedProfile,
         engine = engine,
         pointerController = pointerController,
@@ -883,35 +1059,37 @@ object RemoteSessionCoordinator {
         scope = scope,
         repository = repository,
         isExtendMode = extendEnabled,
+        androidKeepUnlockedFlow = MutableStateFlow(initKeepUnlocked),
+        androidDimScreenFlow = MutableStateFlow(initDimScreen),
       )
-      currentSession = sessionRef
-      _hasActiveSession.value = true
-      _activeProfile.value = requestedProfile
-      _activeSessionState.value = engine.sessionState.value
-      _activeConnectionStats.value = engine.connectionStats.value
-      val initKeepUnlocked = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidKeepUnlocked
-      val initDimScreen = requestedProfile.isAndroidHost && !extendEnabled && requestedProfile.androidDimScreen
-      _androidKeepUnlocked.value = initKeepUnlocked
-      _androidDimScreen.value = initDimScreen
-      if (effectiveProto == SessionProtocol.DIRECT_STREAM) {
-        _isMuted.value = false
-        mutedBySession = false
-        engine.setClientAudioMuted(false)
-      } else {
-        syncMuteStateFromSystem(appCtx)
-      }
-
-      var appliedTogglesForConnection = false
-      statsForwardJob?.cancel()
-      statsForwardJob = scope.launch {
-        engine.connectionStats.collect { stats ->
-          _activeConnectionStats.value = stats
+      slotRef = SessionSlot(sessionRef).apply {
+        handoffTimeoutRunnable = Runnable {
+          forceFinalizeFloatingHandoff(sessionKey)
+        }
+        launchWatchdogRunnable = Runnable {
+          val liveSlot = synchronized(lock) { sessions[sessionKey] } ?: return@Runnable
+          if (liveSlot.session.isFloatingFlow.value) {
+            dismissFullscreenTransitionBridge()
+            liveSlot.overlay?.cancelFullscreenLaunch()
+          }
         }
       }
-      stateForwardJob?.cancel()
-      stateForwardJob = scope.launch {
+
+      sessions[sessionKey] = slotRef
+      if (assignFullscreen) {
+        _fullscreenSessionId.value = sessionKey
+      }
+      preferredFocusedSessionId = sessionKey
+      appHasAnyFocusedRemoteWindow = true
+
+      var appliedTogglesForConnection = false
+      slotRef.statsForwardJob = scope.launch {
+        engine.connectionStats.collect {
+          publishSessionMutation(appCtx)
+        }
+      }
+      slotRef.stateForwardJob = scope.launch {
         engine.sessionState.collect { st ->
-          _activeSessionState.value = st
           if (st is RdpSessionState.Connected) {
             if (!appliedTogglesForConnection) {
               appliedTogglesForConnection = true
@@ -920,92 +1098,15 @@ object RemoteSessionCoordinator {
           } else {
             appliedTogglesForConnection = false
           }
-          if (_isFloatingMode.value) {
-            when (st) {
-              is RdpSessionState.Connecting -> {
-                val msg = when {
-                  st.isReconnecting -> "连接中断，正在重连…"
-                  st.detail.isNotBlank() -> st.detail
-                  else -> "正在连接 ${requestedProfile.name}…"
-                }
-                overlay?.updateHostLabel(if (st.isReconnecting) "自动重连中" else "正在连接")
-                overlay?.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
-              }
-              is RdpSessionState.HostUpdating -> {
-                val msg = "被控端更新中 (${st.waitSeconds}s)…"
-                overlay?.updateHostLabel("被控端更新中 (${st.waitSeconds}s)")
-                overlay?.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
-              }
-              is RdpSessionState.Error -> {
-                overlay?.updateHostLabel("连接已中断")
-                overlay?.updateConnectionStatus(connecting = false, statusText = st.message, canReconnect = true)
-              }
-              is RdpSessionState.Disconnected -> {
-                val title = if (st.isTakeoverOrKick) {
-                  when (st.endKind) {
-                    "taken_over" -> "连接已被接管"
-                    "consent_rejected" -> "未获屏幕共享授权"
-                    "consent_timeout" -> "等待确认超时"
-                    "host_locked" -> "被控端已锁屏"
-                    "control_denied" -> "对方未允许控制"
-                    else -> "连接已被断开"
-                  }
-                } else {
-                  "会话已断开"
-                }
-                overlay?.updateHostLabel(title)
-                overlay?.updateConnectionStatus(
-                  connecting = false,
-                  statusText = st.reason ?: title,
-                  canReconnect = !st.isTakeoverOrKick || st.endKind != "control_denied",
-                )
-              }
-              is RdpSessionState.Connected -> {
-                if (st.captureWidth > 0 && st.captureHeight > 0) {
-                  val latest = sessionRef.profile
-                  if (latest.isAndroidHost &&
-                    (latest.hostScreenWidth != st.captureWidth || latest.hostScreenHeight != st.captureHeight)
-                  ) {
-                    val nextW: Int
-                    val nextH: Int
-                    if (latest.androidResolutionMode == AndroidResolutionPolicy.MODE_AUTO) {
-                      nextW = 0
-                      nextH = 0
-                    } else {
-                      val (cw, ch) = AndroidResolutionPolicy.computeTierDimensions(
-                        st.captureWidth,
-                        st.captureHeight,
-                        latest.androidResolutionMode,
-                      )
-                      nextW = cw
-                      nextH = ch
-                    }
-                    val updated = latest.copy(
-                      hostScreenWidth = st.captureWidth,
-                      hostScreenHeight = st.captureHeight,
-                      width = nextW,
-                      height = nextH,
-                    )
-                    sessionRef.profile = updated
-                    _activeProfile.value = updated
-                    scope.launch(Dispatchers.IO) {
-                      repository.updateHostMetadata(
-                        profileId = latest.id,
-                        hostOs = latest.hostOs,
-                        screenWidth = st.captureWidth,
-                        screenHeight = st.captureHeight,
-                      )
-                    }
-                  }
-                }
-                overlay?.updateHostLabel(requestedProfile.name)
-                overlay?.updateConnectionStatus(connecting = false, statusText = null, canReconnect = false)
-              }
-              else -> Unit
-            }
+          if (sessionRef.isFloatingFlow.value) {
+            syncFloatingOverlayStatusText(slotRef.overlay, sessionRef, st)
           }
+          publishSessionMutation(appCtx)
         }
       }
+
+      recomputeFocusAndAudioLocked(appCtx)
+      publishActiveSessionsLocked(appCtx)
 
       if (activeExtend != null) {
         engine.connectExtend(requestedProfile, activeExtend)
@@ -1016,81 +1117,189 @@ object RemoteSessionCoordinator {
     }
   }
 
-  fun updateProfile(updated: ConnectionProfile) {
-    currentSession?.let {
-      val synced = if (updated.isAndroidHost && !it.isExtendMode && updated.id == it.profile.id) {
+  private fun publishSessionMutation(appCtx: Context) {
+    synchronized(lock) {
+      publishActiveSessionsLocked(appCtx)
+    }
+  }
+
+  private fun syncFloatingOverlayStatusText(
+    overlay: FloatingOverlayHandle?,
+    session: ActiveSession,
+    st: RdpSessionState,
+  ) {
+    overlay ?: return
+    val hostTitle = session.profile.name.ifBlank {
+      session.profile.tunnelRoom.ifBlank { session.profile.host }
+    }
+    when (st) {
+      is RdpSessionState.Connecting -> {
+        val msg = when {
+          st.isReconnecting -> "连接中断，正在重连…"
+          st.detail.isNotBlank() -> st.detail
+          else -> "正在连接 $hostTitle…"
+        }
+        overlay.updateHostLabel(if (st.isReconnecting) "自动重连中" else "正在连接")
+        overlay.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
+      }
+      is RdpSessionState.HostUpdating -> {
+        val msg = "被控端更新中 (${st.waitSeconds}s)…"
+        overlay.updateHostLabel("被控端更新中 (${st.waitSeconds}s)")
+        overlay.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
+      }
+      is RdpSessionState.Error -> {
+        overlay.updateHostLabel("连接已中断")
+        overlay.updateConnectionStatus(connecting = false, statusText = st.message, canReconnect = true)
+      }
+      is RdpSessionState.Disconnected -> {
+        val title = if (st.isTakeoverOrKick) {
+          when (st.endKind) {
+            "taken_over" -> "连接已被接管"
+            "consent_rejected" -> "未获屏幕共享授权"
+            "consent_timeout" -> "等待确认超时"
+            "host_locked" -> "被控端已锁屏"
+            "control_denied" -> "对方未允许控制"
+            else -> "连接已被断开"
+          }
+        } else {
+          "会话已断开"
+        }
+        overlay.updateHostLabel(title)
+        overlay.updateConnectionStatus(
+          connecting = false,
+          statusText = st.reason ?: title,
+          canReconnect = !st.isTakeoverOrKick || st.endKind != "control_denied",
+        )
+      }
+      is RdpSessionState.Connected -> {
+        if (st.captureWidth > 0 && st.captureHeight > 0) {
+          val latest = session.profile
+          if (latest.isAndroidHost &&
+            (latest.hostScreenWidth != st.captureWidth || latest.hostScreenHeight != st.captureHeight)
+          ) {
+            val nextW: Int
+            val nextH: Int
+            if (latest.androidResolutionMode == AndroidResolutionPolicy.MODE_AUTO) {
+              nextW = 0
+              nextH = 0
+            } else {
+              val (cw, ch) = AndroidResolutionPolicy.computeTierDimensions(
+                st.captureWidth,
+                st.captureHeight,
+                latest.androidResolutionMode,
+              )
+              nextW = cw
+              nextH = ch
+            }
+            val updated = latest.copy(
+              hostScreenWidth = st.captureWidth,
+              hostScreenHeight = st.captureHeight,
+              width = nextW,
+              height = nextH,
+            )
+            session.profile = updated
+            session.profileFlow.value = updated
+            session.scope.launch(Dispatchers.IO) {
+              session.repository.updateHostMetadata(
+                profileId = latest.id,
+                hostOs = latest.hostOs,
+                screenWidth = st.captureWidth,
+                screenHeight = st.captureHeight,
+              )
+            }
+          }
+        }
+        overlay.updateHostLabel(session.profile.name.ifBlank { hostTitle })
+        overlay.updateConnectionStatus(connecting = false, statusText = null, canReconnect = false)
+      }
+      else -> Unit
+    }
+  }
+
+  fun updateProfile(sessionId: String, updated: ConnectionProfile) {
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      val active = slot.session
+      val synced = if (updated.isAndroidHost && !active.isExtendMode && updated.id == active.profile.id) {
         updated.copy(
-          androidKeepUnlocked = _androidKeepUnlocked.value,
-          androidDimScreen = _androidDimScreen.value,
+          androidKeepUnlocked = active.androidKeepUnlockedFlow.value,
+          androidDimScreen = active.androidDimScreenFlow.value,
         )
       } else {
         updated
       }
-      it.profile = synced
-      _activeProfile.value = synced
-      it.engine.setClientAudioMuted(_isMuted.value)
-      it.engine.setAutoSwitchRelay(synced.autoSwitchRelay)
-      it.engine.setAggressivePunch(synced.aggressivePunch)
+      active.profile = synced
+      active.profileFlow.value = synced
+      active.engine.setAutoSwitchRelay(synced.autoSwitchRelay)
+      active.engine.setAggressivePunch(synced.aggressivePunch)
+      recomputeFocusAndAudioLocked(active.scope.coroutineContext.let { null })
+      publishActiveSessionsLocked(null)
     }
   }
 
-  fun attachActivityFinishCallback(callback: () -> Unit) {
-    activityFinishCallback = callback
-  }
-
-  fun detachActivityFinishCallback(callback: () -> Unit) {
-    if (activityFinishCallback === callback) {
-      activityFinishCallback = null
+  fun attachFullscreenHost(host: FullscreenActivityHost) {
+    synchronized(lock) {
+      fullscreenHost = host
     }
   }
 
-  fun setAndroidKeepUnlocked(enabled: Boolean) {
-    updateAndroidHostToggles(keepUnlocked = enabled)
+  fun detachFullscreenHost(host: FullscreenActivityHost) {
+    synchronized(lock) {
+      if (fullscreenHost === host) {
+        fullscreenHost = null
+      }
+    }
   }
 
-  fun setAndroidDimScreen(enabled: Boolean) {
-    updateAndroidHostToggles(dimScreen = enabled)
+  fun setAndroidKeepUnlocked(sessionId: String, enabled: Boolean) {
+    updateAndroidHostToggles(sessionId = sessionId, keepUnlocked = enabled)
+  }
+
+  fun setAndroidDimScreen(sessionId: String, enabled: Boolean) {
+    updateAndroidHostToggles(sessionId = sessionId, dimScreen = enabled)
   }
 
   private fun syncPersistedAndroidHostTogglesIfNeeded(session: ActiveSession) {
     if (!session.profile.isAndroidHost || session.isExtendMode) return
-    if (_androidKeepUnlocked.value) {
+    if (session.androidKeepUnlockedFlow.value) {
       session.engine.sendSpecialAction(DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_ON)
     }
-    if (_androidDimScreen.value) {
+    if (session.androidDimScreenFlow.value) {
       session.engine.sendSpecialAction(DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_ON)
     }
   }
 
   private fun updateAndroidHostToggles(
+    sessionId: String,
     keepUnlocked: Boolean? = null,
     dimScreen: Boolean? = null,
   ) {
-    val nextKeep = keepUnlocked ?: _androidKeepUnlocked.value
-    val nextDim = dimScreen ?: _androidDimScreen.value
-    _androidKeepUnlocked.value = nextKeep
-    _androidDimScreen.value = nextDim
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return
+    val active = slot.session
+    val nextKeep = keepUnlocked ?: active.androidKeepUnlockedFlow.value
+    val nextDim = dimScreen ?: active.androidDimScreenFlow.value
+    active.androidKeepUnlockedFlow.value = nextKeep
+    active.androidDimScreenFlow.value = nextDim
 
-    val active = currentSession
     if (keepUnlocked != null) {
-      active?.engine?.sendSpecialAction(
+      active.engine.sendSpecialAction(
         if (keepUnlocked) DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_ON
         else DirectStreamProtocol.SPECIAL_ANDROID_KEEP_UNLOCKED_OFF,
       )
     }
     if (dimScreen != null) {
-      active?.engine?.sendSpecialAction(
+      active.engine.sendSpecialAction(
         if (dimScreen) DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_ON
         else DirectStreamProtocol.SPECIAL_ANDROID_DIM_SCREEN_OFF,
       )
     }
-    if (active != null && active.profile.isAndroidHost && !active.isExtendMode) {
+    if (active.profile.isAndroidHost && !active.isExtendMode) {
       val updated = active.profile.copy(
         androidKeepUnlocked = nextKeep,
         androidDimScreen = nextDim,
       )
       active.profile = updated
-      _activeProfile.value = updated
+      active.profileFlow.value = updated
       if (updated.id.isNotBlank()) {
         active.scope.launch(Dispatchers.IO) {
           active.repository.updateAndroidHostToggles(
@@ -1101,7 +1310,7 @@ object RemoteSessionCoordinator {
         }
       }
     }
-    overlay?.updateAndroidHostToggles(keepUnlocked = nextKeep, dimScreen = nextDim)
+    slot.overlay?.updateAndroidHostToggles(keepUnlocked = nextKeep, dimScreen = nextDim)
   }
 
   fun startInFloatingWindow(context: Context, requestedProfile: ConnectionProfile): Boolean {
@@ -1114,61 +1323,156 @@ object RemoteSessionCoordinator {
       requestedProfile = requestedProfile,
       resumeExistingOnly = false,
       extendOptions = null,
+      assignFullscreen = false,
     )
     session.engine.setForeground(true)
-    return enterFloatingWindow(appCtx)
+    return enterFloatingWindow(appCtx, session.sessionId)
   }
 
-  fun revealFloatingPopupIfDocked() {
-    overlay?.revealIfDocked()
+  fun revealFloatingPopupIfDocked(sessionId: String) {
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      slot.overlay?.revealIfDocked()
+      preferredFocusedSessionId = sessionId
+      appHasAnyFocusedRemoteWindow = true
+      recomputeFocusAndAudioLocked(null)
+      publishActiveSessionsLocked(null)
+    }
+  }
+
+  fun revealAllFloatingPopups() {
+    synchronized(lock) {
+      for (slot in sessions.values) {
+        if (slot.session.isFloatingFlow.value) {
+          slot.overlay?.revealIfDocked()
+        }
+      }
+    }
   }
 
   fun enterFloatingWindow(
     context: Context,
+    sessionId: String,
     initialSnapshot: Bitmap? = null,
   ): Boolean {
     val appCtx = context.applicationContext
     if (!Settings.canDrawOverlays(appCtx)) {
       return false
     }
-    val session = currentSession ?: return false
-    if (_isFloatingMode.value && overlay?.isShowing == true) {
-      overlay?.revealIfDocked()
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return false
+      return enterFloatingWindowLocked(appCtx, slot, initialSnapshot, focusIfNewlyShown = true)
+    }
+  }
+
+  fun demoteFullscreenSessionToFloating(
+    context: Context,
+    keepFullscreenSessionId: String? = null,
+    snapshotBySessionId: Map<String, Bitmap?> = emptyMap(),
+  ) {
+    val appCtx = context.applicationContext
+    synchronized(lock) {
+      demoteOtherSessionsToFloatingLocked(appCtx, keepFullscreenSessionId, snapshotBySessionId)
+      if (keepFullscreenSessionId != null) {
+        _fullscreenSessionId.value = keepFullscreenSessionId
+      }
+      recomputeFocusAndAudioLocked(appCtx)
+      publishActiveSessionsLocked(appCtx)
+    }
+  }
+
+  private fun demoteOtherSessionsToFloatingLocked(
+    appCtx: Context,
+    keepSessionId: String?,
+    snapshotBySessionId: Map<String, Bitmap?> = emptyMap(),
+  ) {
+    val otherIds = sessions.keys.filter { it != keepSessionId }
+    for (otherId in otherIds) {
+      val slot = sessions[otherId] ?: continue
+      if (slot.session.isExtendMode) {
+        releaseSessionLocked(appCtx, otherId)
+        continue
+      }
+      val needsFloating = !slot.session.isFloatingFlow.value || slot.overlay?.isShowing != true
+      if (needsFloating && Settings.canDrawOverlays(appCtx)) {
+        val snap = snapshotBySessionId[otherId]?.takeIf { !it.isRecycled }
+          ?: slot.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+        enterFloatingWindowLocked(
+          appCtx = appCtx,
+          slot = slot,
+          initialSnapshot = snap,
+          focusIfNewlyShown = false,
+        )
+      }
+    }
+  }
+
+  private fun enterFloatingWindowLocked(
+    appCtx: Context,
+    slot: SessionSlot,
+    initialSnapshot: Bitmap?,
+    focusIfNewlyShown: Boolean = true,
+  ): Boolean {
+    if (!Settings.canDrawOverlays(appCtx)) return false
+    val session = slot.session
+    if (session.isFloatingFlow.value && slot.overlay?.isShowing == true) {
+      slot.overlay?.revealIfDocked()
+      if (focusIfNewlyShown) {
+        preferredFocusedSessionId = session.sessionId
+        appHasAnyFocusedRemoteWindow = true
+        recomputeFocusAndAudioLocked(appCtx)
+      }
       return true
     }
 
-    mainHandler.removeCallbacks(launchWatchdogRunnable)
-    dismissFullscreenTransitionBridge()
-    forceFinalizeFloatingHandoff()
-    _fullscreenTransitionSnapshot.value = null
-    _isFloatingMode.value = true
+    mainHandler.removeCallbacks(slot.launchWatchdogRunnable)
+    forceFinalizeFloatingHandoffLocked(slot)
+    session.fullscreenTransitionSnapshotFlow.value = null
+    session.isFloatingFlow.value = true
+    if (_fullscreenSessionId.value == session.sessionId) {
+      _fullscreenSessionId.value = null
+    }
+    session.engine.setForeground(true)
+
     val hostTitle = session.profile.name.ifBlank {
       session.profile.tunnelRoom.ifBlank { session.profile.host }
     }
-
-    val createdOverlay: FloatingOverlayHandle = overlay ?: if (session.profile.isAndroidHost && !session.isExtendMode) {
+    val sid = session.sessionId
+    val createdOverlay: FloatingOverlayHandle = slot.overlay ?: if (session.profile.isAndroidHost && !session.isExtendMode) {
       InteractiveAndroidFloatingWindow(
         context = appCtx,
-        onCloseSession = { disconnectAndClose(appCtx) },
-        onToggleMute = { toggleMute(appCtx) },
-        onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
-        onToggleKeepUnlocked = { enabled -> setAndroidKeepUnlocked(enabled) },
-        onToggleDimScreen = { enabled -> setAndroidDimScreen(enabled) },
-        onReconnect = {
-          currentSession?.let { active ->
-            active.engine.disconnect(lockRemoteIfEnabled = false)
-            active.engine.connect(active.profile)
-          }
+        session = session,
+        onCloseSession = { disconnectAndClose(appCtx, sid) },
+        onToggleMute = { toggleMute(appCtx, sid) },
+        onReturnFullscreen = { launchFullscreenFromFloating(appCtx, sid) },
+        onToggleKeepUnlocked = { enabled -> setAndroidKeepUnlocked(sid, enabled) },
+        onToggleDimScreen = { enabled -> setAndroidDimScreen(sid, enabled) },
+        onReconnect = { reconnectSession(sid) },
+        onFocusChanged = { focused ->
+          if (focused) onFloatingWindowFocused(sid) else onFloatingWindowUnfocused(sid)
         },
       )
     } else {
       FloatingSessionOverlay(
         context = appCtx,
-        onCloseSession = { disconnectAndClose(appCtx) },
-        onToggleMute = { toggleMute(appCtx) },
-        onReturnFullscreen = { launchFullscreenFromFloating(appCtx) },
+        onCloseSession = { disconnectAndClose(appCtx, sid) },
+        onToggleMute = { toggleMute(appCtx, sid) },
+        onReturnFullscreen = { launchFullscreenFromFloating(appCtx, sid) },
+        onFocusChanged = { focused ->
+          if (focused) onFloatingWindowFocused(sid) else onFloatingWindowUnfocused(sid)
+        },
       )
-    }.also { overlay = it }
+    }.also { slot.overlay = it }
+
+    val occupiedBounds = sessions.values
+      .filter { it !== slot && it.overlay?.isShowing == true }
+      .mapNotNull { it.overlay?.currentWindowBounds() }
+
+    if (focusIfNewlyShown) {
+      preferredFocusedSessionId = sid
+      appHasAnyFocusedRemoteWindow = true
+    }
+    recomputeFocusAndAudioLocked(appCtx)
 
     val (rw, rh) = session.desktopSizeFlow.value
     createdOverlay.show(
@@ -1176,40 +1480,18 @@ object RemoteSessionCoordinator {
       hostTitle = hostTitle,
       remoteWidth = rw,
       remoteHeight = rh,
-      muted = _isMuted.value,
+      muted = session.isMutedFlow.value,
+      muteLocked = !session.profile.supportsPerWindowMute,
       initialSnapshot = initialSnapshot,
+      occupiedBounds = occupiedBounds,
     )
+    createdOverlay.setVisualFocus(session.isFocusedFlow.value)
     createdOverlay.updateAndroidHostToggles(
-      keepUnlocked = _androidKeepUnlocked.value,
-      dimScreen = _androidDimScreen.value,
+      keepUnlocked = session.androidKeepUnlockedFlow.value,
+      dimScreen = session.androidDimScreenFlow.value,
     )
-    when (val st = session.engine.sessionState.value) {
-      is RdpSessionState.Connecting -> {
-        val msg = if (st.isReconnecting) "连接中断，正在重连…" else "正在连接 ${hostTitle}…"
-        createdOverlay.updateConnectionStatus(connecting = true, statusText = msg, canReconnect = false)
-      }
-      is RdpSessionState.HostUpdating -> {
-        createdOverlay.updateConnectionStatus(
-          connecting = true,
-          statusText = "被控端更新中 (${st.waitSeconds}s)…",
-          canReconnect = false,
-        )
-      }
-      is RdpSessionState.Error -> {
-        createdOverlay.updateConnectionStatus(connecting = false, statusText = st.message, canReconnect = true)
-      }
-      is RdpSessionState.Disconnected -> {
-        createdOverlay.updateConnectionStatus(
-          connecting = false,
-          statusText = st.reason ?: "会话已断开",
-          canReconnect = true,
-        )
-      }
-      else -> {
-        createdOverlay.updateConnectionStatus(connecting = false, statusText = null, canReconnect = false)
-      }
-    }
-    FloatingSessionService.start(appCtx, hostTitle)
+    syncFloatingOverlayStatusText(createdOverlay, session, session.engine.sessionState.value)
+    publishActiveSessionsLocked(appCtx)
     return true
   }
 
@@ -1221,120 +1503,181 @@ object RemoteSessionCoordinator {
     TOUCHPAD_GUIDE,
   }
 
-  private val _pendingFullscreenModal = MutableStateFlow(PendingFullscreenModal.NONE)
-  val pendingFullscreenModal: StateFlow<PendingFullscreenModal> = _pendingFullscreenModal.asStateFlow()
-  @Volatile
-  private var _pendingPortForwardRule: PortForwardRule? = null
-
-  fun consumePendingFullscreenModal(): PendingFullscreenModal {
-    val cur = _pendingFullscreenModal.value
-    _pendingFullscreenModal.value = PendingFullscreenModal.NONE
+  fun consumePendingFullscreenModal(sessionId: String): PendingFullscreenModal {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return PendingFullscreenModal.NONE
+    val cur = slot.pendingFullscreenModal
+    slot.pendingFullscreenModal = PendingFullscreenModal.NONE
+    slot.session.pendingFullscreenModalFlow.value = PendingFullscreenModal.NONE
     return cur
   }
 
-  fun consumePendingPortForwardRule(): PortForwardRule? {
-    val cur = _pendingPortForwardRule
-    _pendingPortForwardRule = null
+  fun consumePendingPortForwardRule(sessionId: String): PortForwardRule? {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return null
+    val cur = slot.pendingPortForwardRule
+    slot.pendingPortForwardRule = null
     return cur
   }
 
   fun launchFullscreenFromFloating(
     context: Context,
+    sessionId: String,
     pendingModal: PendingFullscreenModal = PendingFullscreenModal.NONE,
     portForwardRule: PortForwardRule? = null,
   ) {
-    _pendingPortForwardRule = portForwardRule
-    _pendingFullscreenModal.value = pendingModal
     val appCtx = context.applicationContext
-    val existingOverlay = overlay ?: pendingHandoffOverlay
-    val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
-      ?: _pausedSessionBackdrop.value?.bitmap?.takeIf { !it.isRecycled }
-    if (captured != null) {
-      _fullscreenTransitionSnapshot.value = TransitionSnapshot(
+    val slotB = synchronized(lock) { sessions[sessionId] } ?: return
+    slotB.pendingPortForwardRule = portForwardRule
+    slotB.pendingFullscreenModal = pendingModal
+    slotB.session.pendingFullscreenModalFlow.value = pendingModal
+
+    val existingOverlay = slotB.overlay ?: slotB.pendingHandoffOverlay
+    val capturedB = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+      ?: slotB.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+    if (capturedB != null) {
+      slotB.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
         id = transitionSnapshotSeq.incrementAndGet(),
-        bitmap = captured,
+        bitmap = capturedB,
       )
     }
-    val session = currentSession
-    if (captured != null && session != null && !session.isExtendMode && Settings.canDrawOverlays(appCtx)) {
-      val (rw, rh) = session.desktopSizeFlow.value
-      val targetPortrait = if (session.profile.isAndroidHost) {
+
+    if (capturedB != null && !slotB.session.isExtendMode && Settings.canDrawOverlays(appCtx)) {
+      val (rw, rh) = slotB.session.desktopSizeFlow.value
+      val targetPortrait = if (slotB.session.profile.isAndroidHost) {
         appCtx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
       } else {
-        session.profile.height > session.profile.width
+        slotB.session.profile.height > slotB.session.profile.width
       }
       val bridge = fullscreenBridgeOverlay ?: FullscreenTransitionBridgeOverlay(appCtx)
-      if (bridge.show(captured, rw, rh, targetPortrait)) {
+      if (bridge.show(capturedB, rw, rh, targetPortrait)) {
         fullscreenBridgeOverlay = bridge
       } else {
         fullscreenBridgeOverlay = null
       }
     }
-    if (existingOverlay != null && existingOverlay === overlay) {
-      existingOverlay.prepareForFullscreenLaunch()
-      mainHandler.removeCallbacks(launchWatchdogRunnable)
-      mainHandler.postDelayed(launchWatchdogRunnable, FULLSCREEN_LAUNCH_WATCHDOG_MS)
+
+    val currentHost = synchronized(lock) { fullscreenHost }
+    val otherId = currentHost?.sessionId?.takeIf { it != sessionId }
+    val otherSlot = if (otherId != null) synchronized(lock) { sessions[otherId] } else null
+    if (
+      currentHost != null &&
+      otherSlot != null &&
+      !otherSlot.session.isExtendMode &&
+      !otherSlot.session.isFloatingFlow.value
+    ) {
+      val capturedTargetId = otherSlot.session.sessionId
+      currentHost.requestSnapshotForDemote { snapA ->
+        mainHandler.post {
+          val snaps = if (snapA != null) mapOf(capturedTargetId to snapA) else emptyMap()
+          finishLaunchFullscreenFromFloating(appCtx, sessionId, snaps)
+        }
+      }
+      return
+    }
+    finishLaunchFullscreenFromFloating(appCtx, sessionId, emptyMap())
+  }
+
+  private fun finishLaunchFullscreenFromFloating(
+    appCtx: Context,
+    sessionId: String,
+    demoteSnapshots: Map<String, Bitmap?>,
+  ) {
+    val slotB = synchronized(lock) { sessions[sessionId] } ?: run {
+      dismissFullscreenTransitionBridge()
+      return
+    }
+    synchronized(lock) {
+      demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionId, snapshotBySessionId = demoteSnapshots)
+      _fullscreenSessionId.value = sessionId
+      preferredFocusedSessionId = sessionId
+      appHasAnyFocusedRemoteWindow = true
+      val existingOverlay = slotB.overlay
+      if (existingOverlay != null && slotB.session.isFloatingFlow.value) {
+        existingOverlay.prepareForFullscreenLaunch()
+        mainHandler.removeCallbacks(slotB.launchWatchdogRunnable)
+        mainHandler.postDelayed(slotB.launchWatchdogRunnable, FULLSCREEN_LAUNCH_WATCHDOG_MS)
+      }
+      recomputeFocusAndAudioLocked(appCtx)
+      publishActiveSessionsLocked(appCtx)
     }
     appCtx.startActivity(
-      RemoteSessionActivity.createResumeIntent(appCtx),
+      RemoteSessionActivity.createResumeIntent(appCtx, sessionId),
       RemoteSessionActivity.createSmoothTransitionBundle(appCtx),
     )
   }
 
-  fun updateFloatingTransitionCover(snapshot: Bitmap?) {
-    if (_isFloatingMode.value) {
-      overlay?.updateTransitionCover(snapshot)
+  fun updateFloatingTransitionCover(sessionId: String, snapshot: Bitmap?) {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return
+    if (slot.session.isFloatingFlow.value) {
+      slot.overlay?.updateTransitionCover(snapshot)
     }
   }
 
-  fun beginRestoreFromFloatingToFullscreen(context: Context) {
+  fun beginRestoreFromFloatingToFullscreen(context: Context, sessionId: String) {
     val appCtx = context.applicationContext
-    mainHandler.removeCallbacks(launchWatchdogRunnable)
-    val existingOverlay = overlay ?: pendingHandoffOverlay
-    val existingSnapshot = _fullscreenTransitionSnapshot.value?.takeIf { !it.bitmap.isRecycled }
-    if (existingSnapshot == null) {
-      val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
-        ?: _pausedSessionBackdrop.value?.bitmap?.takeIf { !it.isRecycled }
-      if (captured != null) {
-        _fullscreenTransitionSnapshot.value = TransitionSnapshot(
-          id = transitionSnapshotSeq.incrementAndGet(),
-          bitmap = captured,
-        )
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionId)
+      _fullscreenSessionId.value = sessionId
+      mainHandler.removeCallbacks(slot.launchWatchdogRunnable)
+      val existingOverlay = slot.overlay ?: slot.pendingHandoffOverlay
+      val existingSnapshot = slot.session.fullscreenTransitionSnapshotFlow.value?.takeIf { !it.bitmap.isRecycled }
+      if (existingSnapshot == null) {
+        val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+          ?: slot.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+        if (captured != null) {
+          slot.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
+            id = transitionSnapshotSeq.incrementAndGet(),
+            bitmap = captured,
+          )
+        }
       }
+      slot.session.pausedSessionBackdropFlow.value = null
+      slot.overlay = null
+      slot.session.isFloatingFlow.value = false
+      if (existingOverlay != null && existingOverlay !== slot.pendingHandoffOverlay) {
+        slot.pendingHandoffOverlay = existingOverlay
+        slot.handoffSurfaceAttached = false
+        mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+        mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+        existingOverlay.hideImmediatelyForFullscreenHandoff()
+      } else if (slot.pendingHandoffOverlay != null) {
+        mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+        mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+        slot.pendingHandoffOverlay?.hideImmediatelyForFullscreenHandoff()
+      }
+      slot.session.engine.setForeground(true)
+      preferredFocusedSessionId = sessionId
+      appHasAnyFocusedRemoteWindow = true
+      recomputeFocusAndAudioLocked(appCtx)
+      publishActiveSessionsLocked(appCtx)
     }
-    _pausedSessionBackdrop.value = null
-    overlay = null
-    _isFloatingMode.value = false
-    FloatingSessionService.stop(appCtx)
-    if (existingOverlay != null && existingOverlay !== pendingHandoffOverlay) {
-      pendingHandoffOverlay = existingOverlay
-      handoffSurfaceAttached = false
-      mainHandler.removeCallbacks(handoffTimeoutRunnable)
-      mainHandler.postDelayed(handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
-      existingOverlay.hideImmediatelyForFullscreenHandoff()
-    } else if (pendingHandoffOverlay != null) {
-      mainHandler.removeCallbacks(handoffTimeoutRunnable)
-      mainHandler.postDelayed(handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
-      pendingHandoffOverlay?.hideImmediatelyForFullscreenHandoff()
+  }
+
+  fun completeFloatingOverlayHandoff(sessionId: String) {
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      slot.handoffSurfaceAttached = true
+      forceFinalizeFloatingHandoffLocked(slot)
     }
-    currentSession?.engine?.setForeground(true)
   }
 
-  fun completeFloatingOverlayHandoff() {
-    handoffSurfaceAttached = true
-    forceFinalizeFloatingHandoff()
+  fun exitFloatingOverlayToFullscreen(context: Context, sessionId: String) {
+    beginRestoreFromFloatingToFullscreen(context, sessionId)
+    forceFinalizeFloatingHandoff(sessionId)
   }
 
-  fun exitFloatingOverlayToFullscreen(context: Context) {
-    beginRestoreFromFloatingToFullscreen(context)
-    forceFinalizeFloatingHandoff()
+  private fun forceFinalizeFloatingHandoff(sessionId: String) {
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      forceFinalizeFloatingHandoffLocked(slot)
+    }
   }
 
-  private fun forceFinalizeFloatingHandoff() {
-    mainHandler.removeCallbacks(handoffTimeoutRunnable)
-    val pending = pendingHandoffOverlay ?: return
-    pendingHandoffOverlay = null
-    handoffSurfaceAttached = false
+  private fun forceFinalizeFloatingHandoffLocked(slot: SessionSlot) {
+    mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+    val pending = slot.pendingHandoffOverlay ?: return
+    slot.pendingHandoffOverlay = null
+    slot.handoffSurfaceAttached = false
     pending.dismiss()
   }
 
@@ -1349,83 +1692,166 @@ object RemoteSessionCoordinator {
     bridge.dismiss()
   }
 
-  fun clearFullscreenTransitionSnapshot(expectedId: Long? = null) {
-    val cur = _fullscreenTransitionSnapshot.value ?: return
+  fun clearFullscreenTransitionSnapshot(sessionId: String, expectedId: Long? = null) {
+    val session = synchronized(lock) { sessions[sessionId]?.session } ?: return
+    val cur = session.fullscreenTransitionSnapshotFlow.value ?: return
     if (expectedId == null || cur.id == expectedId) {
-      _fullscreenTransitionSnapshot.value = null
+      session.fullscreenTransitionSnapshotFlow.value = null
     }
   }
 
-  fun toggleMute(context: Context): Boolean {
-    val nextMuted = !_isMuted.value
-    setMuted(context, nextMuted)
-    return nextMuted
-  }
-
-  fun setViewOnly(enabled: Boolean) {
-    _isViewOnly.value = enabled
-  }
-
-  fun toggleViewOnly(): Boolean {
-    val next = !_isViewOnly.value
-    _isViewOnly.value = next
-    return next
-  }
-
-  fun setMuted(context: Context, muted: Boolean) {
-    val appCtx = context.applicationContext
-    val session = currentSession
-    if (session?.profile?.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-      session.engine.setClientAudioMuted(muted)
-      mutedBySession = false
-      _isMuted.value = muted
-      overlay?.updateMuted(muted)
-      return
+  fun onFloatingWindowFocused(sessionId: String) {
+    synchronized(lock) {
+      if (!sessions.containsKey(sessionId)) return
+      preferredFocusedSessionId = sessionId
+      appHasAnyFocusedRemoteWindow = true
+      recomputeFocusAndAudioLocked(null)
+      publishActiveSessionsLocked(null)
     }
-    val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    if (am != null) {
-      val currentlyMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
-      if (muted && !currentlyMuted) {
-        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-        mutedBySession = true
-      } else if (!muted && currentlyMuted) {
-        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-        mutedBySession = false
-      } else if (!muted) {
-        mutedBySession = false
+  }
+
+  fun onFloatingWindowUnfocused(sessionId: String) {
+    synchronized(lock) {
+      if (preferredFocusedSessionId == sessionId) {
+        appHasAnyFocusedRemoteWindow = false
+        recomputeFocusAndAudioLocked(null)
+        publishActiveSessionsLocked(null)
       }
     }
-    _isMuted.value = muted
-    overlay?.updateMuted(muted)
   }
 
-  private fun syncMuteStateFromSystem(context: Context) {
-    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    val muted = am?.isStreamMute(AudioManager.STREAM_MUSIC) == true
-    _isMuted.value = muted
-    mutedBySession = false
+  fun onFullscreenSessionFocused(sessionId: String, hasFocus: Boolean) {
+    synchronized(lock) {
+      if (!sessions.containsKey(sessionId)) return
+      if (hasFocus) {
+        preferredFocusedSessionId = sessionId
+        appHasAnyFocusedRemoteWindow = true
+      } else if (preferredFocusedSessionId == sessionId) {
+        appHasAnyFocusedRemoteWindow = false
+      }
+      recomputeFocusAndAudioLocked(null)
+      publishActiveSessionsLocked(null)
+    }
   }
 
-  fun sendAndroidNavAction(action: Int) {
-    if (_isViewOnly.value) return
-    currentSession?.engine?.sendSpecialAction(action)
+  private fun recomputeFocusAndAudioLocked(appCtx: Context?) {
+    val activeFocusId = if (appHasAnyFocusedRemoteWindow) preferredFocusedSessionId else null
+    _focusedSessionId.value = activeFocusId
+    for (slot in sessions.values) {
+      val s = slot.session
+      val isFocused = activeFocusId == s.sessionId
+      s.isFocusedFlow.value = isFocused
+      slot.overlay?.setVisualFocus(isFocused)
+      s.engine.setHostFocusActive(isFocused)
+
+      val supportsMute = s.profile.supportsPerWindowMute
+      s.muteLockedFlow.value = !supportsMute
+      if (!supportsMute) {
+        s.manualMutedFlow.value = false
+      }
+      val effectiveMuted = FloatingWindowGeometry.resolveEffectiveSessionMute(
+        protocol = s.profile.sessionProtocol,
+        manualMuted = s.manualMutedFlow.value,
+        muteWhenUnfocused = s.profile.muteWhenUnfocused,
+        isFocused = isFocused,
+      )
+      s.isMutedFlow.value = effectiveMuted
+      if (supportsMute) {
+        s.engine.setClientAudioMuted(effectiveMuted)
+      }
+      slot.overlay?.updateMuteLocked(!supportsMute)
+      slot.overlay?.updateMuted(effectiveMuted)
+    }
   }
 
-  fun syncClipboardToRemote(context: Context) {
-    val eng = currentSession?.engine ?: return
+  fun toggleMute(context: Context, sessionId: String): Boolean {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return false
+    if (!slot.session.profile.supportsPerWindowMute) {
+      Toast.makeText(
+        context.applicationContext,
+        "传统 RDP 模式受底层限制不支持单窗静音，已锁定播放；串流模式可单窗静音",
+        Toast.LENGTH_SHORT,
+      ).show()
+      return false
+    }
+    val nextManual = !slot.session.manualMutedFlow.value
+    setMuted(context, sessionId, nextManual)
+    return slot.session.isMutedFlow.value
+  }
+
+  fun setMuted(context: Context, sessionId: String, muted: Boolean) {
+    synchronized(lock) {
+      val slot = sessions[sessionId] ?: return
+      if (!slot.session.profile.supportsPerWindowMute) {
+        slot.session.manualMutedFlow.value = false
+        recomputeFocusAndAudioLocked(context.applicationContext)
+        publishActiveSessionsLocked(context.applicationContext)
+        return
+      }
+      slot.session.manualMutedFlow.value = muted
+      recomputeFocusAndAudioLocked(context.applicationContext)
+      publishActiveSessionsLocked(context.applicationContext)
+    }
+  }
+
+  fun setMuteWhenUnfocused(context: Context, sessionId: String, enabled: Boolean) {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return
+    if (!slot.session.profile.supportsPerWindowMute) {
+      Toast.makeText(
+        context.applicationContext,
+        "传统 RDP 模式暂不支持失焦静音，串流模式可用",
+        Toast.LENGTH_SHORT,
+      ).show()
+      return
+    }
+    val updated = slot.session.profile.copy(muteWhenUnfocused = enabled)
+    slot.session.profile = updated
+    slot.session.profileFlow.value = updated
+    slot.session.scope.launch(Dispatchers.IO) {
+      runCatching { slot.session.repository.upsertProfile(updated) }
+    }
+    synchronized(lock) {
+      recomputeFocusAndAudioLocked(context.applicationContext)
+      publishActiveSessionsLocked(context.applicationContext)
+    }
+  }
+
+  fun setViewOnly(sessionId: String, enabled: Boolean) {
+    synchronized(lock) {
+      sessions[sessionId]?.session?.isViewOnlyFlow?.value = enabled
+    }
+  }
+
+  fun toggleViewOnly(sessionId: String): Boolean {
+    return synchronized(lock) {
+      val session = sessions[sessionId]?.session ?: return false
+      val next = !session.isViewOnlyFlow.value
+      session.isViewOnlyFlow.value = next
+      next
+    }
+  }
+
+  fun sendAndroidNavAction(sessionId: String, action: Int) {
+    val session = synchronized(lock) { sessions[sessionId]?.session } ?: return
+    if (session.isViewOnlyFlow.value) return
+    session.engine.sendSpecialAction(action)
+  }
+
+  fun syncClipboardToRemote(context: Context, sessionId: String) {
+    val eng = synchronized(lock) { sessions[sessionId]?.session?.engine } ?: return
     eng.forceSyncClipboardToRemote()
     Toast.makeText(context.applicationContext, "已同步本机剪贴板到远端设备", Toast.LENGTH_SHORT).show()
   }
 
-  fun reconnectActiveSession() {
-    val active = currentSession ?: return
+  fun reconnectSession(sessionId: String) {
+    val active = synchronized(lock) { sessions[sessionId]?.session } ?: return
     active.engine.disconnect(lockRemoteIfEnabled = active.profile.lockOnDisconnect)
     active.engine.connect(active.profile)
   }
 
-  fun switchTransportMode(context: Context, targetMode: TransportMode): Boolean {
+  fun switchTransportMode(context: Context, sessionId: String, targetMode: TransportMode): Boolean {
     val appCtx = context.applicationContext
-    val active = currentSession ?: return false
+    val active = synchronized(lock) { sessions[sessionId]?.session } ?: return false
     val curSession = active.engine.sessionState.value
     val isLive = curSession is RdpSessionState.Connected || curSession is RdpSessionState.Connecting
     val relayUnavailable =
@@ -1444,22 +1870,24 @@ object RemoteSessionCoordinator {
       tunnelServer = active.profile.tunnelServer.ifBlank { active.profile.host },
     )
     active.profile = updated
-    _activeProfile.value = updated
+    active.profileFlow.value = updated
     active.scope.launch(Dispatchers.IO) {
       active.repository.upsertProfile(updated)
     }
     active.engine.disconnect(lockRemoteIfEnabled = false)
     active.engine.connect(updated)
+    publishSessionMutation(appCtx)
     return true
   }
 
   fun applyProfileSettings(
     context: Context,
+    sessionId: String,
     updated: ConnectionProfile,
     reconnectNow: Boolean,
   ): Boolean {
     val appCtx = context.applicationContext
-    val active = currentSession ?: return false
+    val active = synchronized(lock) { sessions[sessionId]?.session } ?: return false
     val prevProfile = active.profile
     val prevProtocol = prevProfile.sessionProtocol
     val curSession = active.engine.sessionState.value
@@ -1483,13 +1911,13 @@ object RemoteSessionCoordinator {
       !active.isExtendMode
     ) {
       updated.copy(
-        androidKeepUnlocked = _androidKeepUnlocked.value,
-        androidDimScreen = _androidDimScreen.value,
+        androidKeepUnlocked = active.androidKeepUnlockedFlow.value,
+        androidDimScreen = active.androidDimScreenFlow.value,
       )
     } else {
       updated
     }
-    updateProfile(mergedUpdated)
+    updateProfile(sessionId, mergedUpdated)
     active.scope.launch(Dispatchers.IO) {
       runCatching { active.repository.upsertProfile(mergedUpdated) }
     }
@@ -1553,70 +1981,124 @@ object RemoteSessionCoordinator {
     return true
   }
 
-  fun disconnectAndClose(context: Context) {
+  fun disconnectAndClose(context: Context, sessionId: String) {
     val appCtx = context.applicationContext
-    val finishCb = activityFinishCallback
+    val hostToFinish: FullscreenActivityHost?
     synchronized(lock) {
-      releaseSessionLocked(appCtx)
+      val host = fullscreenHost
+      hostToFinish = if (host != null && host.sessionId == sessionId) host else null
+      releaseSessionLocked(appCtx, sessionId)
     }
-    finishCb?.invoke()
+    hostToFinish?.finishHost()
   }
 
-  fun releaseSession(context: Context) {
+  fun disconnectAll(context: Context) {
     val appCtx = context.applicationContext
+    val hostToFinish: FullscreenActivityHost?
     synchronized(lock) {
-      releaseSessionLocked(appCtx)
-    }
-  }
-
-  private fun releaseSessionLocked(appCtx: Context) {
-    mainHandler.removeCallbacks(launchWatchdogRunnable)
-    mainHandler.removeCallbacks(handoffTimeoutRunnable)
-    dismissFullscreenTransitionBridge()
-    overlay?.dismiss()
-    overlay = null
-    pendingHandoffOverlay?.dismiss()
-    pendingHandoffOverlay = null
-    _fullscreenTransitionSnapshot.value = null
-    _pausedSessionBackdrop.value = null
-    _isFloatingMode.value = false
-    FloatingSessionService.stop(appCtx)
-
-    if (mutedBySession) {
-      val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-      if (am?.isStreamMute(AudioManager.STREAM_MUSIC) == true) {
-        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+      hostToFinish = fullscreenHost
+      val ids = sessions.keys.toList()
+      for (id in ids) {
+        releaseSessionLocked(appCtx, id)
       }
-      mutedBySession = false
     }
-    _isMuted.value = false
-    _isViewOnly.value = false
-    _androidKeepUnlocked.value = false
-    _androidDimScreen.value = false
+    hostToFinish?.finishHost()
+  }
 
-    stateForwardJob?.cancel()
-    stateForwardJob = null
-    statsForwardJob?.cancel()
-    statsForwardJob = null
+  fun releaseSession(context: Context, sessionId: String) {
+    val appCtx = context.applicationContext
+    synchronized(lock) {
+      releaseSessionLocked(appCtx, sessionId)
+    }
+  }
 
-    val session = currentSession
-    currentSession = null
-    _hasActiveSession.value = false
-    _activeProfile.value = null
-    _activeSessionState.value = null
-    _activeConnectionStats.value = null
+  private fun releaseSessionLocked(appCtx: Context, sessionId: String) {
+    val slot = sessions.remove(sessionId) ?: return
+    val session = slot.session
+    mainHandler.removeCallbacks(slot.launchWatchdogRunnable)
+    mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+    slot.overlay?.dismiss()
+    slot.overlay = null
+    slot.pendingHandoffOverlay?.dismiss()
+    slot.pendingHandoffOverlay = null
+    session.fullscreenTransitionSnapshotFlow.value = null
+    session.pausedSessionBackdropFlow.value = null
+    session.isFloatingFlow.value = false
 
-    if (session != null) {
-      runCatching { session.engine.setCursorListener(null) }
-      runCatching {
-        if (session.isExtendMode) {
-          session.engine.disconnectExtendDisplay()
-        } else {
-          session.engine.disconnect(lockRemoteIfEnabled = session.profile.lockOnDisconnect)
+    if (_fullscreenSessionId.value == sessionId) {
+      _fullscreenSessionId.value = null
+      dismissFullscreenTransitionBridge()
+    }
+    if (preferredFocusedSessionId == sessionId) {
+      preferredFocusedSessionId = _fullscreenSessionId.value
+        ?: sessions.values.lastOrNull()?.session?.sessionId
+      if (preferredFocusedSessionId == null) {
+        appHasAnyFocusedRemoteWindow = false
+      }
+    }
+
+    slot.stateForwardJob?.cancel()
+    slot.stateForwardJob = null
+    slot.statsForwardJob?.cancel()
+    slot.statsForwardJob = null
+
+    runCatching { session.engine.setCursorListener(null) }
+    runCatching {
+      if (session.isExtendMode) {
+        session.engine.disconnectExtendDisplay()
+      } else {
+        session.engine.disconnect(lockRemoteIfEnabled = session.profile.lockOnDisconnect)
+      }
+    }
+    runCatching { session.engine.release() }
+    runCatching { session.scope.cancel() }
+
+    recomputeFocusAndAudioLocked(appCtx)
+    publishActiveSessionsLocked(appCtx)
+  }
+
+  private fun publishActiveSessionsLocked(appCtx: Context?) {
+    val fsId = _fullscreenSessionId.value
+    val list = sessions.values.map { slot ->
+      val s = slot.session
+      val floating = s.isFloatingFlow.value
+      ActiveSessionUiSummary(
+        sessionId = s.sessionId,
+        profile = s.profile,
+        sessionState = s.engine.sessionState.value,
+        stats = s.engine.connectionStats.value,
+        isFloating = floating,
+        isFullscreen = fsId == s.sessionId && !floating,
+        isMuted = s.isMutedFlow.value,
+        manualMuted = s.manualMutedFlow.value,
+        muteLocked = s.muteLockedFlow.value,
+        isFocused = s.isFocusedFlow.value,
+        isExtendMode = s.isExtendMode,
+        createdAtMs = s.createdAtMs,
+      )
+    }.sortedBy { it.createdAtMs }
+    _activeSessions.value = list
+    val floatingList = list.filter { it.isFloating }
+    _hasFloatingSessions.value = floatingList.isNotEmpty()
+    if (appCtx != null) {
+      if (floatingList.isEmpty()) {
+        FloatingSessionService.stop(appCtx)
+      } else {
+        val primary = floatingList.last()
+        val primaryTitle = primary.profile.name.ifBlank {
+          primary.profile.tunnelRoom.ifBlank { primary.profile.host.ifBlank { "LDQ 远控" } }
         }
+        val namesJoined = floatingList.joinToString("、") { sum ->
+          sum.profile.name.ifBlank { sum.profile.tunnelRoom.ifBlank { sum.profile.host.ifBlank { "远端" } } }
+        }
+        FloatingSessionService.start(
+          context = appCtx,
+          floatingCount = floatingList.size,
+          primarySessionId = primary.sessionId,
+          primaryHostTitle = primaryTitle,
+          summaryHosts = namesJoined,
+        )
       }
-      runCatching { session.engine.release() }
-      runCatching { session.scope.cancel() }
     }
   }
 }
@@ -1624,14 +2106,20 @@ object RemoteSessionCoordinator {
 interface FloatingOverlayHandle {
   val isShowing: Boolean
 
+  fun currentWindowBounds(): FloatingWindowGeometry.WindowBounds? = null
+
   fun show(
     engine: RdpEngine,
     hostTitle: String,
     remoteWidth: Int,
     remoteHeight: Int,
     muted: Boolean,
+    muteLocked: Boolean = false,
     initialSnapshot: Bitmap? = null,
+    occupiedBounds: List<FloatingWindowGeometry.WindowBounds> = emptyList(),
   )
+
+  fun setVisualFocus(focused: Boolean) = Unit
 
   fun updateTransitionCover(snapshot: Bitmap?)
 
@@ -1644,6 +2132,8 @@ interface FloatingOverlayHandle {
   fun captureSnapshot(): Bitmap?
 
   fun updateMuted(muted: Boolean)
+
+  fun updateMuteLocked(locked: Boolean) = Unit
 
   fun updateHostLabel(title: String)
 

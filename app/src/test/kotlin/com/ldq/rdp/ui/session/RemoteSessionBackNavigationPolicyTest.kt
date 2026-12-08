@@ -135,6 +135,30 @@ class RemoteSessionBackNavigationPolicyTest {
         sessionEndedOrError = false,
       ),
     )
+    assertTrue(
+      shouldRecreateSessionOnNewIntent(
+        resumeActive = true,
+        extendRequested = false,
+        currentIsExtend = false,
+        requestedProfileId = null,
+        currentProfileId = "pc-1",
+        requestedSessionId = "pc-2",
+        currentSessionId = "pc-1",
+        sessionEndedOrError = false,
+      ),
+    )
+    assertFalse(
+      shouldRecreateSessionOnNewIntent(
+        resumeActive = true,
+        extendRequested = false,
+        currentIsExtend = false,
+        requestedProfileId = null,
+        currentProfileId = "pc-1",
+        requestedSessionId = "pc-1",
+        currentSessionId = "pc-1",
+        sessionEndedOrError = false,
+      ),
+    )
   }
 
   @Test

@@ -294,6 +294,7 @@ class ProfileRepository(
               usePointerCapture = obj.optBoolean("usePointerCapture", true),
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
+              muteWhenUnfocused = obj.optBoolean(KEY_MUTE_WHEN_UNFOCUSED, DEFAULT_MUTE_WHEN_UNFOCUSED),
               blockHostInput = obj.optBoolean("blockHostInput", false),
               useVirtualDisplay = obj.optBoolean("useVirtualDisplay", hostOs != "android"),
               privacyScreen = obj.optBoolean("privacyScreen", !isStreamOnly),
@@ -402,6 +403,7 @@ class ProfileRepository(
           put("usePointerCapture", profile.usePointerCapture)
           put("interceptSystemKeys", profile.interceptSystemKeys)
           put("redirectAudio", profile.redirectAudio)
+          put(KEY_MUTE_WHEN_UNFOCUSED, profile.muteWhenUnfocused)
           put("blockHostInput", profile.blockHostInput)
           put("useVirtualDisplay", profile.useVirtualDisplay)
           put("privacyScreen", profile.privacyScreen)
@@ -937,6 +939,19 @@ class ProfileRepository(
     private const val KEY_BACKFILLED_RELAY_NAMES = "backfilled_relay_names_v1"
     private const val LEGACY_HARDCODED_WIDTH = 2800
     private const val LEGACY_HARDCODED_HEIGHT = 1752
+
+    private const val KEY_MUTE_WHEN_UNFOCUSED = "muteWhenUnfocused"
+    private const val DEFAULT_MUTE_WHEN_UNFOCUSED = true
+
+    internal fun encodeMuteWhenUnfocusedJson(profile: com.ldq.rdp.model.ConnectionProfile): String =
+      "{\"$KEY_MUTE_WHEN_UNFOCUSED\":${profile.muteWhenUnfocused}}"
+
+    internal fun decodeMuteWhenUnfocusedJson(rawJson: String): Boolean {
+      val parsed = runCatching { TunnelClientManager.parseJsonObject(rawJson) }.getOrNull()
+        ?: return DEFAULT_MUTE_WHEN_UNFOCUSED
+      return parsed[KEY_MUTE_WHEN_UNFOCUSED]?.toString()?.toBooleanStrictOrNull()
+        ?: DEFAULT_MUTE_WHEN_UNFOCUSED
+    }
 
     internal fun applyAndroidHostToggles(
       profiles: List<com.ldq.rdp.model.ConnectionProfile>,

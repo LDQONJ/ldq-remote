@@ -390,4 +390,23 @@ class ProfileRepositoryMigrationTest {
     assertTrue(parsed["p2"]!!.online)
     assertFalse(parsed["p2"]!!.controlDenied)
   }
+
+  @Test
+  fun muteWhenUnfocusedJsonRoundTripDefaultsTrueAndPreservesExplicitFalse() {
+    assertTrue(ProfileRepository.decodeMuteWhenUnfocusedJson("{}"))
+
+    val falseProfile = com.ldq.rdp.model.ConnectionProfile(
+      id = "p-muted-off",
+      name = "Stream PC",
+      host = "10.0.0.8",
+      sessionProtocol = SessionProtocol.DIRECT_STREAM,
+      muteWhenUnfocused = false,
+    )
+    val encodedFalse = ProfileRepository.encodeMuteWhenUnfocusedJson(falseProfile)
+    assertFalse(ProfileRepository.decodeMuteWhenUnfocusedJson(encodedFalse))
+
+    val trueProfile = falseProfile.copy(muteWhenUnfocused = true)
+    val encodedTrue = ProfileRepository.encodeMuteWhenUnfocusedJson(trueProfile)
+    assertTrue(ProfileRepository.decodeMuteWhenUnfocusedJson(encodedTrue))
+  }
 }

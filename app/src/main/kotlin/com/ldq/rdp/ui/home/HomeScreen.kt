@@ -261,20 +261,21 @@ fun HomeScreen(
   var pendingTakeoverProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
   var pendingTakeoverControllers by remember { mutableStateOf<List<RemoteControllerInfo>>(emptyList()) }
 
-  val hasActiveSession by RemoteSessionCoordinator.hasActiveSession.collectAsStateWithLifecycle()
-  val activeSessionProfile by RemoteSessionCoordinator.activeProfile.collectAsStateWithLifecycle()
-  val activeSessionState by RemoteSessionCoordinator.activeSessionState.collectAsStateWithLifecycle()
-  val activeSessionStats by RemoteSessionCoordinator.activeConnectionStats.collectAsStateWithLifecycle()
-  val isFloatingMode by RemoteSessionCoordinator.isFloatingMode.collectAsStateWithLifecycle()
+  val activeSessions by RemoteSessionCoordinator.activeSessions.collectAsStateWithLifecycle()
+  val liveSessionIds = remember(activeSessions) { activeSessions.map { it.sessionId }.toSet() }
+  val liveSessionById = remember(activeSessions) { activeSessions.associateBy { it.sessionId } }
+  val hasActiveSession = activeSessions.isNotEmpty()
   val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
   val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
 
   fun launchSessionForProfile(target: ConnectionProfile, isAlreadyLive: Boolean) {
-    if (isAlreadyLive) {
-      if (isFloatingMode) {
-        RemoteSessionCoordinator.revealFloatingPopupIfDocked()
+    val existing = liveSessionById[target.id]
+    if (isAlreadyLive || existing != null) {
+      val sid = existing?.sessionId ?: target.id
+      if (existing?.isFloating == true) {
+        RemoteSessionCoordinator.revealFloatingPopupIfDocked(sid)
       } else {
-        RemoteSessionCoordinator.launchFullscreenFromFloating(context)
+        RemoteSessionCoordinator.launchFullscreenFromFloating(context, sid)
       }
       return
     }
@@ -290,6 +291,26 @@ fun HomeScreen(
       if (RemoteSessionCoordinator.startInFloatingWindow(context, target)) {
         return
       }
+    } else if (
+      RemoteSessionCoordinator.requiresOverlayForNewFullscreen(
+        hasOverlayPermission = hasOverlay,
+        excludeProfileId = target.id,
+      )
+    ) {
+      Toast.makeText(
+        context,
+        "多开远控切换全屏需先开启悬浮窗权限，以将其余会话保持为小窗",
+        Toast.LENGTH_LONG,
+      ).show()
+      try {
+        context.startActivity(
+          Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+          ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+      } catch (_: Throwable) {}
+      return
     } else if (
       FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
         isAndroidHost = target.isAndroidHost,
@@ -490,7 +511,7 @@ fun HomeScreen(
       val nowMs = System.currentTimeMillis()
       val syncTasks = targetProfiles.mapNotNull { p ->
         val st = snapshotMap[p.id] ?: return@mapNotNull null
-        val activeNow = hasActiveSession && activeSessionProfile?.id == p.id
+        val activeNow = p.id in liveSessionIds
         if (!st.online || activeNow) return@mapNotNull null
         if (p.tunnelToken.isBlank() || (p.transportMode == TransportMode.RELAY_ONLY && !p.hasConfiguredRelayServer())) return@mapNotNull null
         val thumbFile = repository.wallpaperFile(p.id)
@@ -565,7 +586,7 @@ fun HomeScreen(
       }
       hostStatuses = buildMap {
         hostStatuses.forEach { (id, st) ->
-          val isLive = hasActiveSession && activeSessionProfile?.id == id
+          val isLive = id in liveSessionIds
           put(
             id,
             st.copy(
@@ -789,16 +810,16 @@ fun HomeScreen(
   val unifiedVm = remember(
     profiles,
     hostStatuses,
-    activeSessionProfile?.id,
-    hasActiveSession,
+    liveSessionIds,
     androidHostState.trustedClients,
   ) {
     buildUnifiedAndroidDevices(
       profiles = profiles,
       hostStatuses = hostStatuses,
-      activeSessionProfileId = activeSessionProfile?.id,
+      activeSessionProfileId = activeSessions.firstOrNull()?.sessionId,
       hasActiveSession = hasActiveSession,
       trustedClients = androidHostState.trustedClients,
+      activeSessionProfileIds = liveSessionIds,
     )
   }
   val matchedClientByProfileId = remember(unifiedVm) {
@@ -1028,23 +1049,23 @@ fun HomeScreen(
           ),
       ) {
         val onlineOrPending = profiles.filter { p ->
-          val live = hasActiveSession && activeSessionProfile?.id == p.id
+          val live = p.id in liveSessionIds
           val st = hostStatuses[p.id]
           val probed = (st?.probed == true) || live
           val online = live || (st?.online == true)
           !probed || online
         }.sortedWith(
-          compareByDescending<ConnectionProfile> { hasActiveSession && activeSessionProfile?.id == it.id }
+          compareByDescending<ConnectionProfile> { it.id in liveSessionIds }
             .thenByDescending { hostStatuses[it.id]?.online == true }
         )
         val offlineList = profiles.filter { p ->
-          val live = hasActiveSession && activeSessionProfile?.id == p.id
+          val live = p.id in liveSessionIds
           val st = hostStatuses[p.id]
           !live && st?.probed == true && !st.online
         }
 
         val showControlledCard = shouldShowLocalControlledHomeCard(androidHostState)
-        val showActiveRemoteCard = hasActiveSession && activeSessionProfile != null
+        val showActiveRemoteCard = activeSessions.isNotEmpty()
 
         LazyColumn(
           state = deviceListState,
@@ -1069,20 +1090,61 @@ fun HomeScreen(
             }
           }
 
-          val activeTargetProfile = activeSessionProfile
-          if (showActiveRemoteCard && activeTargetProfile != null) {
+          if (showActiveRemoteCard) {
             item(key = "active-remote-card") {
-              ActiveRemoteSessionCard(
-                profile = activeTargetProfile,
-                stats = activeSessionStats,
-                sessionState = activeSessionState,
-                isFloating = isFloatingMode,
+              ActiveRemoteSessionsCard(
+                sessions = activeSessions,
                 compactLayout = compactLayout,
-                onResume = {
-                  RemoteSessionCoordinator.launchFullscreenFromFloating(context)
+                onSwitchToFullscreen = { sessionId ->
+                  val hasOverlay = Settings.canDrawOverlays(context)
+                  if (RemoteSessionCoordinator.requiresOverlayForNewFullscreen(hasOverlay, excludeProfileId = sessionId)) {
+                    Toast.makeText(
+                      context,
+                      "多开远控切换全屏需先开启悬浮窗权限，以将其余会话保持为小窗",
+                      Toast.LENGTH_LONG,
+                    ).show()
+                    try {
+                      context.startActivity(
+                        Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:${context.packageName}"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      )
+                    } catch (_: Throwable) {}
+                  } else {
+                    RemoteSessionCoordinator.launchFullscreenFromFloating(context, sessionId)
+                  }
                 },
-                onDisconnect = {
-                  RemoteSessionCoordinator.disconnectAndClose(context)
+                onSwitchToFloating = { sessionId ->
+                  if (!Settings.canDrawOverlays(context)) {
+                    Toast.makeText(
+                      context,
+                      "切为小窗需要开启悬浮窗权限",
+                      Toast.LENGTH_SHORT,
+                    ).show()
+                    try {
+                      context.startActivity(
+                        Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:${context.packageName}"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      )
+                    } catch (_: Throwable) {}
+                  } else {
+                    RemoteSessionCoordinator.enterFloatingWindow(context, sessionId)
+                  }
+                },
+                onRevealFloating = { sessionId ->
+                  RemoteSessionCoordinator.revealFloatingPopupIfDocked(sessionId)
+                },
+                onToggleMute = { sessionId ->
+                  RemoteSessionCoordinator.toggleMute(context, sessionId)
+                },
+                onDisconnect = { sessionId ->
+                  RemoteSessionCoordinator.disconnectAndClose(context, sessionId)
+                },
+                onDisconnectAll = {
+                  RemoteSessionCoordinator.disconnectAll(context)
                 },
               )
             }
@@ -1138,7 +1200,7 @@ fun HomeScreen(
 
             if (onlineOrPending.isNotEmpty()) {
               val onlineCount = onlineOrPending.count { p ->
-                (hasActiveSession && activeSessionProfile?.id == p.id) || (hostStatuses[p.id]?.online == true)
+                (p.id in liveSessionIds) || (hostStatuses[p.id]?.online == true)
               }
               item(key = "hdr-online") {
                 Text(
@@ -1151,7 +1213,7 @@ fun HomeScreen(
               }
 
               items(onlineOrPending, key = { it.id }) { profile ->
-                val isLive = hasActiveSession && activeSessionProfile?.id == profile.id
+                val isLive = profile.id in liveSessionIds
                 ProfileCard(
                   profile = profile,
                   isLiveSession = isLive,
@@ -1317,7 +1379,7 @@ fun HomeScreen(
   }
 
   detailProfile?.let { currentDetail ->
-    val isLive = hasActiveSession && activeSessionProfile?.id == currentDetail.id
+    val isLive = currentDetail.id in liveSessionIds
     val currentStatus = hostStatuses[currentDetail.id]
     val peerControlDenied = !isLive && currentStatus?.online == true && currentStatus.controlDenied
     val matchedClient = matchedClientByProfileId[currentDetail.id]
@@ -1998,19 +2060,112 @@ private fun activeSessionToneColor(tone: ActiveSessionTone): Color = when (tone)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ActiveRemoteSessionCard(
-  profile: ConnectionProfile,
-  stats: ConnectionStats?,
-  sessionState: RdpSessionState?,
-  isFloating: Boolean,
+private fun ActiveRemoteSessionsCard(
+  sessions: List<RemoteSessionCoordinator.ActiveSessionUiSummary>,
   compactLayout: Boolean,
-  onResume: () -> Unit,
-  onDisconnect: () -> Unit,
+  onSwitchToFullscreen: (String) -> Unit,
+  onSwitchToFloating: (String) -> Unit,
+  onRevealFloating: (String) -> Unit,
+  onToggleMute: (String) -> Unit,
+  onDisconnect: (String) -> Unit,
+  onDisconnectAll: () -> Unit,
 ) {
+  if (sessions.isEmpty()) return
   val palette = LocalLdqPalette.current
   val cardBg = if (palette.isLight) Color(0xFFF0FDF4) else Color(0xFF0E1F16)
   val cardBorder = StatusSuccess.copy(alpha = if (palette.isLight) 0.42f else 0.48f)
-  var detailsExpanded by rememberSaveable(profile.id) { mutableStateOf(false) }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(14.dp),
+    color = cardBg,
+    border = BorderStroke(1.dp, cardBorder),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          StatusDot(color = StatusSuccess)
+          Text(
+            text = "正在进行的远控",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+          )
+          MinimalTag(
+            text = "${sessions.size} 台",
+            textColor = StatusSuccess,
+          )
+        }
+        if (sessions.size > 1) {
+          OutlinedButton(
+            onClick = onDisconnectAll,
+            modifier = Modifier.height(28.dp),
+            shape = RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+              containerColor = SurfaceBase,
+              contentColor = StatusDanger,
+            ),
+            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "全部断开",
+              style = MaterialTheme.typography.labelSmall,
+              color = StatusDanger,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      sessions.forEachIndexed { index, summary ->
+        if (index > 0) {
+          HorizontalDivider(color = cardBorder.copy(alpha = 0.55f))
+        }
+        ActiveRemoteSessionItemRow(
+          summary = summary,
+          totalCount = sessions.size,
+          compactLayout = compactLayout,
+          onSwitchToFullscreen = { onSwitchToFullscreen(summary.sessionId) },
+          onSwitchToFloating = { onSwitchToFloating(summary.sessionId) },
+          onRevealFloating = { onRevealFloating(summary.sessionId) },
+          onToggleMute = { onToggleMute(summary.sessionId) },
+          onDisconnect = { onDisconnect(summary.sessionId) },
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActiveRemoteSessionItemRow(
+  summary: RemoteSessionCoordinator.ActiveSessionUiSummary,
+  totalCount: Int,
+  compactLayout: Boolean,
+  onSwitchToFullscreen: () -> Unit,
+  onSwitchToFloating: () -> Unit,
+  onRevealFloating: () -> Unit,
+  onToggleMute: () -> Unit,
+  onDisconnect: () -> Unit,
+) {
+  val profile = summary.profile
+  val stats = summary.stats
+  val sessionState = summary.sessionState
+  var detailsExpanded by rememberSaveable(summary.sessionId) { mutableStateOf(false) }
 
   val titleName = profile.name.ifBlank { profile.fallbackDisplayName() }
   val protoTransportTag = formatActiveRemoteProtocolTransportTag(profile, stats)
@@ -2021,7 +2176,9 @@ private fun ActiveRemoteSessionCard(
   @Composable
   fun SessionSummaryRow(modifier: Modifier = Modifier) {
     FlowRow(
-      modifier = modifier,
+      modifier = modifier.then(
+        if (summary.isFloating) Modifier.clickable(onClick = onRevealFloating) else Modifier,
+      ),
       horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalArrangement = Arrangement.spacedBy(5.dp),
       itemVerticalAlignment = Alignment.CenterVertically,
@@ -2037,8 +2194,18 @@ private fun ActiveRemoteSessionCard(
       )
       MinimalTag(text = protoTransportTag, textColor = StatusSuccess)
       MinimalTag(text = latencyBadge.label, textColor = latencyColor)
-      if (isFloating) {
-        MinimalTag(text = "小窗运行中", textColor = TextSecondary)
+      when {
+        summary.isFloating -> MinimalTag(text = "小窗运行中", textColor = TextSecondary)
+        summary.isFullscreen -> MinimalTag(text = "全屏运行中", textColor = StatusSuccess)
+      }
+      if (totalCount > 1 && summary.isFocused) {
+        MinimalTag(text = "当前聚焦", textColor = StatusSuccess)
+      }
+      if (!summary.muteLocked) {
+        when {
+          summary.manualMuted -> MinimalTag(text = "已静音", textColor = TextMuted)
+          summary.isMuted -> MinimalTag(text = "失焦静音", textColor = TextMuted)
+        }
       }
     }
   }
@@ -2073,12 +2240,42 @@ private fun ActiveRemoteSessionCard(
           )
         }
       }
-      Row(
+      FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
       ) {
         OutlinedButton(
-          onClick = onResume,
+          onClick = onToggleMute,
+          enabled = !summary.muteLocked,
+          modifier = Modifier.height(30.dp),
+          shape = RoundedCornerShape(8.dp),
+          colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = SurfaceBase,
+            contentColor = if (summary.manualMuted) TextSecondary else TextPrimary,
+            disabledContainerColor = SurfaceSubtle,
+            disabledContentColor = TextMuted,
+          ),
+          border = BorderStroke(
+            1.dp,
+            if (summary.muteLocked) HairlineBorder else BorderStrong,
+          ),
+          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+        ) {
+          Text(
+            text = when {
+              summary.muteLocked -> "强制播放"
+              summary.manualMuted -> "解除静音"
+              else -> "静音"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        OutlinedButton(
+          onClick = if (summary.isFloating) onSwitchToFullscreen else onSwitchToFloating,
           modifier = Modifier.height(30.dp),
           shape = RoundedCornerShape(8.dp),
           colors = ButtonDefaults.outlinedButtonColors(
@@ -2089,7 +2286,7 @@ private fun ActiveRemoteSessionCard(
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
         ) {
           Text(
-            text = "回到全屏",
+            text = if (summary.isFloating) "回到全屏" else "切为小窗",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
             color = TextPrimary,
@@ -2120,63 +2317,54 @@ private fun ActiveRemoteSessionCard(
     }
   }
 
-  Surface(
+  Column(
     modifier = Modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(14.dp),
-    color = cardBg,
-    border = BorderStroke(1.dp, cardBorder),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      if (compactLayout) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          SessionSummaryRow(modifier = Modifier.fillMaxWidth())
-          SessionActionButtons(fillWidthCompact = true)
-        }
-      } else {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          SessionSummaryRow(modifier = Modifier.weight(1f).padding(end = 10.dp))
-          SessionActionButtons(fillWidthCompact = false)
-        }
+    if (compactLayout) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SessionSummaryRow(modifier = Modifier.fillMaxWidth())
+        SessionActionButtons(fillWidthCompact = true)
       }
-
-      if (notice != null) {
-        val toneColor = activeSessionToneColor(notice.tone)
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(9.dp),
-          color = toneColor.copy(alpha = 0.10f),
-          border = BorderStroke(1.dp, toneColor.copy(alpha = 0.40f)),
-        ) {
-          Text(
-            text = notice.label,
-            style = MaterialTheme.typography.bodySmall,
-            color = toneColor,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-          )
-        }
-      }
-
-      AnimatedVisibility(
-        visible = detailsExpanded,
-        enter = fadeIn() + expandVertically(),
-        exit = fadeOut() + shrinkVertically(),
+    } else {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        ActiveRemoteNetworkDetailsPanel(
-          profile = profile,
-          stats = stats,
-          sessionState = sessionState,
-          compactLayout = compactLayout,
+        SessionSummaryRow(modifier = Modifier.weight(1f).padding(end = 10.dp))
+        SessionActionButtons(fillWidthCompact = false)
+      }
+    }
+
+    if (notice != null) {
+      val toneColor = activeSessionToneColor(notice.tone)
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(9.dp),
+        color = toneColor.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, toneColor.copy(alpha = 0.40f)),
+      ) {
+        Text(
+          text = notice.label,
+          style = MaterialTheme.typography.bodySmall,
+          color = toneColor,
+          modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
         )
       }
+    }
+
+    AnimatedVisibility(
+      visible = detailsExpanded,
+      enter = fadeIn() + expandVertically(),
+      exit = fadeOut() + shrinkVertically(),
+    ) {
+      ActiveRemoteNetworkDetailsPanel(
+        profile = profile,
+        stats = stats,
+        sessionState = sessionState,
+        compactLayout = compactLayout,
+      )
     }
   }
 }
@@ -2747,8 +2935,7 @@ private fun StandaloneFileTransferRoute(
 
     // Reuse an already-open session tunnel to this host if present; otherwise open a standalone
     // tunnel solely for file transfer without starting remote video or RDP.
-    val liveHandle = RemoteSessionCoordinator.getActiveSession()
-      ?.takeIf { it.profile.id == profile.id }
+    val liveHandle = RemoteSessionCoordinator.getSession(profile.id)
       ?.engine
       ?.activeTunnelHandle()
       ?: 0L
@@ -3386,6 +3573,7 @@ private class ProfileEditorFormState(
   var usePointerCapture by mutableStateOf(initial.usePointerCapture)
   var interceptSystemKeys by mutableStateOf(initial.interceptSystemKeys)
   var redirectAudio by mutableStateOf(initial.redirectAudio)
+  var muteWhenUnfocused by mutableStateOf(initial.muteWhenUnfocused)
   var blockHostInput by mutableStateOf(initial.blockHostInput)
   var useVirtualDisplay by mutableStateOf(initial.useVirtualDisplay)
   var privacyScreen by mutableStateOf(initial.privacyScreen)
@@ -3475,6 +3663,7 @@ private class ProfileEditorFormState(
       usePointerCapture = usePointerCapture,
       interceptSystemKeys = interceptSystemKeys,
       redirectAudio = redirectAudio,
+      muteWhenUnfocused = muteWhenUnfocused,
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
       privacyScreen = privacyScreen && useVirtualDisplay,
@@ -4138,6 +4327,17 @@ private fun ProfileSectionEditorFields(
         subtitle = "远控时被控端自动静音，声音转发到本机播放",
         checked = form.redirectAudio,
         onCheckedChange = { form.redirectAudio = it },
+      )
+      MinimalSwitchRow(
+        title = "失焦时静音",
+        subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+          "多开窗口时仅聚焦/全屏窗口出声，其余未聚焦小窗自动静音"
+        } else {
+          "传统 RDP 模式无法单独静音单窗口，固定强制播放"
+        },
+        checked = form.muteWhenUnfocused && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+        enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+        onCheckedChange = { form.muteWhenUnfocused = it },
       )
       MinimalSwitchRow(
         title = "阻止被控端输入",

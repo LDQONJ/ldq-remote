@@ -14,10 +14,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ldq.rdp.R
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.ui.MainActivity
 
 /**
- * Foreground service keeping network and video decoding threads alive while the remote desktop
- * session is displayed in the floating mini-window over other apps or the Android home screen.
+ * Foreground service keeping network and video decoding threads alive while one or more remote
+ * desktop sessions are displayed in floating mini-windows over other apps or the Android home screen.
  */
 class FloatingSessionService : Service() {
 
@@ -25,19 +26,46 @@ class FloatingSessionService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
-      ACTION_DISCONNECT -> {
-        RemoteSessionCoordinator.disconnectAndClose(applicationContext)
+      ACTION_DISCONNECT_ALL -> {
+        RemoteSessionCoordinator.disconnectAll(applicationContext)
         stopSelf()
         return START_NOT_STICKY
       }
+      ACTION_DISCONNECT -> {
+        val sid = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+        if (sid.isNotBlank()) {
+          RemoteSessionCoordinator.disconnectAndClose(applicationContext, sid)
+        } else {
+          RemoteSessionCoordinator.disconnectAll(applicationContext)
+        }
+        if (!RemoteSessionCoordinator.hasFloatingSessions.value) {
+          stopSelf()
+        }
+        return START_NOT_STICKY
+      }
+      ACTION_REVEAL_ALL -> {
+        RemoteSessionCoordinator.revealAllFloatingPopups()
+        return START_NOT_STICKY
+      }
       ACTION_RESUME_FULLSCREEN -> {
-        RemoteSessionCoordinator.launchFullscreenFromFloating(applicationContext)
+        val sid = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+        if (sid.isNotBlank()) {
+          RemoteSessionCoordinator.launchFullscreenFromFloating(applicationContext, sid)
+        }
         return START_NOT_STICKY
       }
     }
 
+    val floatingCount = intent?.getIntExtra(EXTRA_FLOATING_COUNT, 1)?.coerceAtLeast(1) ?: 1
+    val primarySessionId = intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty()
     val hostTitle = intent?.getStringExtra(EXTRA_HOST_TITLE).orEmpty().ifBlank { "LDQ 远控" }
-    val notification = buildNotification(hostTitle)
+    val summaryHosts = intent?.getStringExtra(EXTRA_SUMMARY_HOSTS).orEmpty().ifBlank { hostTitle }
+    val notification = buildNotification(
+      floatingCount = floatingCount,
+      primarySessionId = primarySessionId,
+      hostTitle = hostTitle,
+      summaryHosts = summaryHosts,
+    )
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(
         NOTIFICATION_ID,
@@ -51,13 +79,18 @@ class FloatingSessionService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    if (!RemoteSessionCoordinator.isFloatingMode.value) {
+    if (!RemoteSessionCoordinator.hasFloatingSessions.value) {
       stopSelf()
     }
     super.onTaskRemoved(rootIntent)
   }
 
-  private fun buildNotification(hostTitle: String): Notification {
+  private fun buildNotification(
+    floatingCount: Int,
+    primarySessionId: String,
+    hostTitle: String,
+    summaryHosts: String,
+  ): Notification {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     val existing = nm.getNotificationChannel(CHANNEL_ID)
     if (existing == null) {
@@ -73,44 +106,90 @@ class FloatingSessionService : Service() {
       )
     }
 
-    val resumePending = PendingIntent.getActivity(
-      this,
-      1,
-      RemoteSessionActivity.createResumeIntent(this),
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-    val disconnectIntent = Intent(this, FloatingSessionService::class.java).apply {
-      action = ACTION_DISCONNECT
-    }
-    val disconnectPending = PendingIntent.getService(
-      this,
-      2,
-      disconnectIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-    return NotificationCompat.Builder(this, CHANNEL_ID)
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_launcher_foreground)
-      .setContentTitle("LDQ远程小窗运行中")
-      .setContentText("正在实时显示 $hostTitle（点此回到全屏）")
       .setOngoing(true)
       .setSilent(true)
-      .setContentIntent(resumePending)
-      .addAction(0, "回到全屏", resumePending)
-      .addAction(0, "断开连接", disconnectPending)
-      .build()
+
+    if (floatingCount <= 1 && primarySessionId.isNotBlank()) {
+      val resumePending = PendingIntent.getActivity(
+        this,
+        1,
+        RemoteSessionActivity.createResumeIntent(this, primarySessionId),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val disconnectPending = PendingIntent.getService(
+        this,
+        2,
+        Intent(this, FloatingSessionService::class.java).apply {
+          action = ACTION_DISCONNECT
+          putExtra(EXTRA_SESSION_ID, primarySessionId)
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      builder
+        .setContentTitle("LDQ远程小窗运行中")
+        .setContentText("正在实时显示 $hostTitle（点此回到全屏）")
+        .setContentIntent(resumePending)
+        .addAction(0, "回到全屏", resumePending)
+        .addAction(0, "断开连接", disconnectPending)
+    } else {
+      val homePending = PendingIntent.getActivity(
+        this,
+        3,
+        MainActivity.createHomeIntent(this),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val revealPending = PendingIntent.getService(
+        this,
+        4,
+        Intent(this, FloatingSessionService::class.java).apply {
+          action = ACTION_REVEAL_ALL
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val disconnectAllPending = PendingIntent.getService(
+        this,
+        5,
+        Intent(this, FloatingSessionService::class.java).apply {
+          action = ACTION_DISCONNECT_ALL
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      builder
+        .setContentTitle("LDQ多窗远控运行中（$floatingCount 个小窗）")
+        .setContentText(summaryHosts)
+        .setContentIntent(homePending)
+        .addAction(0, "展开小窗", revealPending)
+        .addAction(0, "全部断开", disconnectAllPending)
+    }
+    return builder.build()
   }
 
   companion object {
     private const val CHANNEL_ID = "ldq_remote_floating"
     private const val NOTIFICATION_ID = 1042
+    private const val EXTRA_FLOATING_COUNT = "extra_floating_count"
+    private const val EXTRA_SESSION_ID = "extra_session_id"
     private const val EXTRA_HOST_TITLE = "extra_host_title"
+    private const val EXTRA_SUMMARY_HOSTS = "extra_summary_hosts"
     private const val ACTION_DISCONNECT = "com.ldq.rdp.action.FLOATING_DISCONNECT"
+    private const val ACTION_DISCONNECT_ALL = "com.ldq.rdp.action.FLOATING_DISCONNECT_ALL"
+    private const val ACTION_REVEAL_ALL = "com.ldq.rdp.action.FLOATING_REVEAL_ALL"
     private const val ACTION_RESUME_FULLSCREEN = "com.ldq.rdp.action.FLOATING_RESUME"
 
-    fun start(context: Context, hostTitle: String) {
+    fun start(
+      context: Context,
+      floatingCount: Int = 1,
+      primarySessionId: String = "",
+      primaryHostTitle: String = "",
+      summaryHosts: String = "",
+    ) {
       val intent = Intent(context, FloatingSessionService::class.java).apply {
-        putExtra(EXTRA_HOST_TITLE, hostTitle)
+        putExtra(EXTRA_FLOATING_COUNT, floatingCount)
+        putExtra(EXTRA_SESSION_ID, primarySessionId)
+        putExtra(EXTRA_HOST_TITLE, primaryHostTitle)
+        putExtra(EXTRA_SUMMARY_HOSTS, summaryHosts)
       }
       ContextCompat.startForegroundService(context, intent)
     }

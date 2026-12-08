@@ -70,9 +70,10 @@ class DirectStreamEngine(
   private var lastSyncedLocalKey: String? = null
   private var initialClipboardHandled: Boolean = false
   @Volatile private var foregroundActive: Boolean = false
+  @Volatile private var hostFocusActive: Boolean = true
   private var clipListenerRegistered: Boolean = false
   private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
-    if (socket?.isConnected == true && videoInfoReceived) {
+    if (hostFocusActive && socket?.isConnected == true && videoInfoReceived) {
       syncClipboardToRemoteInternal(force = false)
     }
   }
@@ -341,12 +342,21 @@ class DirectStreamEngine(
 
   override fun setForeground(foreground: Boolean) {
     foregroundActive = foreground
-    updateClipboardListenerRegistration(register = foreground && socket?.isConnected == true)
+    updateClipboardListenerRegistration(
+      register = foreground && hostFocusActive && socket?.isConnected == true && videoInfoReceived,
+    )
     // Only force a CBR IDR keyframe when the decoder actually reset or stopped; hot-swapped live
     // decoders preserve sharp reference buffers across floating <-> fullscreen transitions.
     if (foreground && socket?.isConnected == true && (mediaCodec == null || decoderNeedsReset.get())) {
       requestIdr()
     }
+  }
+
+  override fun setHostFocusActive(focused: Boolean) {
+    hostFocusActive = focused
+    updateClipboardListenerRegistration(
+      register = foregroundActive && focused && socket?.isConnected == true && videoInfoReceived,
+    )
   }
 
   override fun connect(profile: ConnectionProfile) {
@@ -1085,7 +1095,7 @@ class DirectStreamEngine(
   }
 
   private fun handleInitialConnectClipboard() {
-    if (socket?.isConnected != true || !videoInfoReceived) return
+    if (!hostFocusActive || socket?.isConnected != true || !videoInfoReceived) return
     val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: run {
       synchronized(clipboardLock) { initialClipboardHandled = true }
       return
@@ -1157,6 +1167,7 @@ class DirectStreamEngine(
     val text = DirectStreamProtocol.parseClipboardText(payload) ?: return
     val key = DirectStreamProtocol.normalizeClipboardLf(text)
     if (key.isEmpty()) return
+    if (!hostFocusActive) return
     synchronized(clipboardLock) {
       initialClipboardHandled = true
       if (key == lastRemoteClipboardKey) {
@@ -1587,7 +1598,7 @@ class DirectStreamEngine(
               _sessionState.value = nextConnected
             }
             if (isFirstVideoInfo) {
-              if (foregroundActive) {
+              if (foregroundActive && hostFocusActive) {
                 updateClipboardListenerRegistration(register = true)
               }
               mainHandler.post { handleInitialConnectClipboard() }

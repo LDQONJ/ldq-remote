@@ -112,7 +112,20 @@ object RdpInputSessionBridge {
     isWindowFocused: () -> Boolean = { true },
     onEmergencyRelease: () -> Unit,
   ) {
+    val prevEngine: RdpEngine?
+    val prevKeysToRelease: List<RdpScancode>
     synchronized(lock) {
+      if (activeEngine != null && activeEngine !== engine && heldKeys.isNotEmpty()) {
+        prevEngine = activeEngine
+        prevKeysToRelease = heldKeys.values.toList()
+        heldKeys.clear()
+        heldKeyDeviceIds.clear()
+        syntheticModifiers.clear()
+        suppressedUpKeys.clear()
+      } else {
+        prevEngine = null
+        prevKeysToRelease = emptyList()
+      }
       activeEngine = engine
       interceptSystemKeys = interceptKeys
       viewOnlyMode = false
@@ -121,6 +134,12 @@ object RdpInputSessionBridge {
       windowFocusChecker = isWindowFocused
       onEmergencyReleaseCallback = onEmergencyRelease
       _accessibilityBypassed.value = false
+    }
+    if (prevEngine != null && prevKeysToRelease.isNotEmpty()) {
+      prevKeysToRelease.reversed().forEach { scancode ->
+        prevEngine.sendKey(scancode, isDown = false)
+      }
+      recordEvent("SESSION_SWITCH -> 释放按键: ${prevKeysToRelease.joinToString { it.label }}")
     }
   }
 

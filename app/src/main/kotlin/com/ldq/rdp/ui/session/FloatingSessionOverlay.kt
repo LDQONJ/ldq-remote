@@ -67,6 +67,7 @@ class FloatingSessionOverlay(
   private val onCloseSession: () -> Unit,
   private val onToggleMute: () -> Unit,
   private val onReturnFullscreen: () -> Unit,
+  private val onFocusChanged: (Boolean) -> Unit = {},
 ) : FloatingOverlayHandle {
   private val appContext = context.applicationContext
   private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -74,6 +75,7 @@ class FloatingSessionOverlay(
   private val density = appContext.resources.displayMetrics.density
 
   private var rootView: FrameLayout? = null
+  private var outerBgDrawable: GradientDrawable? = null
   private var layoutParams: WindowManager.LayoutParams? = null
   private var textureView: TextureView? = null
   private var transitionCoverView: ImageView? = null
@@ -93,6 +95,8 @@ class FloatingSessionOverlay(
   private var isLargeSize: Boolean = false
   private var controlsVisible: Boolean = false
   private var isMuted: Boolean = false
+  private var isMuteLocked: Boolean = false
+  private var isWindowFocused: Boolean = true
   private var dockEdge: DockEdge = DockEdge.NONE
 
   override var isShowing: Boolean = false
@@ -113,6 +117,12 @@ class FloatingSessionOverlay(
     setOverlayLayerAlpha(alpha = 0f, touchable = false)
   }
 
+  override fun currentWindowBounds(): FloatingWindowGeometry.WindowBounds? {
+    val p = layoutParams ?: return null
+    if (!isShowing) return null
+    return FloatingWindowGeometry.WindowBounds(x = p.x, y = p.y, width = p.width, height = p.height)
+  }
+
   @SuppressLint("ClickableViewAccessibility")
   override fun show(
     engine: RdpEngine,
@@ -120,17 +130,21 @@ class FloatingSessionOverlay(
     remoteWidth: Int,
     remoteHeight: Int,
     muted: Boolean,
+    muteLocked: Boolean,
     initialSnapshot: Bitmap?,
+    occupiedBounds: List<FloatingWindowGeometry.WindowBounds>,
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
     this.isMuted = muted
+    this.isMuteLocked = muteLocked
 
     if (isShowing && rootView != null) {
       mainHandler.removeCallbacks(handoffHideRunnable)
       setOverlayLayerAlpha(alpha = 1f, touchable = true)
       boundEngine = engine
       hostLabelView?.text = hostTitle
+      updateMuteLocked(muteLocked)
       updateMuted(muted)
       attachSurfaceIfReady()
       return
@@ -153,10 +167,23 @@ class FloatingSessionOverlay(
       large = isLargeSize,
     )
     val margin = dp(12)
-    val initialX = (screenW - winW - margin).coerceAtLeast(margin)
-    val initialY = dp(48).coerceIn(
+    val defaultX = (screenW - winW - margin).coerceAtLeast(margin)
+    val defaultY = dp(48).coerceIn(
       topInset.coerceAtLeast(margin),
       (screenH - winH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(topInset.coerceAtLeast(margin)),
+    )
+    val (initialX, initialY) = FloatingWindowGeometry.computeStaggeredFloatingPosition(
+      defaultX = defaultX,
+      defaultY = defaultY,
+      winWidth = winW,
+      winHeight = winH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      marginPx = margin,
+      density = density,
+      occupiedBounds = occupiedBounds,
     )
 
     val params = WindowManager.LayoutParams(
@@ -164,6 +191,7 @@ class FloatingSessionOverlay(
       winH,
       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
         WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
@@ -183,6 +211,8 @@ class FloatingSessionOverlay(
     windowManager.addView(container, params)
     isShowing = true
     setControlsVisible(false)
+    refreshFocusBorder()
+    updateMuteLocked(muteLocked)
     updateEdgeHandleVisual(DockEdge.NONE, previewAlpha = 0f)
     if (awaitingFirstLiveFrame) {
       scheduleCoverTimeout()
@@ -293,6 +323,24 @@ class FloatingSessionOverlay(
       .start()
   }
 
+  override fun setVisualFocus(focused: Boolean) {
+    if (isWindowFocused == focused) return
+    isWindowFocused = focused
+    refreshFocusBorder()
+  }
+
+  private fun refreshFocusBorder() {
+    val strokeW = dpF(1.5f).roundToInt().coerceAtLeast(1)
+    val color = if (isWindowFocused) Color.argb(145, 59, 130, 246) else Color.argb(54, 255, 255, 255)
+    outerBgDrawable?.setStroke(strokeW, color)
+  }
+
+  override fun updateMuteLocked(locked: Boolean) {
+    isMuteLocked = locked
+    muteButton?.alpha = if (locked) 0.45f else 1f
+    muteButton?.contentDescription = if (locked) "RDP 模式强制播放" else "静音"
+  }
+
   override fun updateMuted(muted: Boolean) {
     isMuted = muted
     muteButton?.setImageDrawable(createSpeakerDrawable(muted))
@@ -375,15 +423,36 @@ class FloatingSessionOverlay(
     }
 
     val outer = object : FrameLayout(appContext) {
+      override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+          MotionEvent.ACTION_DOWN -> {
+            setVisualFocus(true)
+            onFocusChanged(true)
+          }
+          MotionEvent.ACTION_OUTSIDE -> {
+            setVisualFocus(false)
+            onFocusChanged(false)
+            if (controlsVisible) {
+              setControlsVisible(false)
+            }
+            return false
+          }
+        }
+        return super.dispatchTouchEvent(ev)
+      }
+
       override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         post { applyCurrentSizeAndClamp() }
       }
     }.apply {
-      background = GradientDrawable().apply {
+      val bg = GradientDrawable().apply {
         setColor(Color.BLACK)
         cornerRadius = cornerRadiusPx
+        setStroke(dpF(1.5f).roundToInt().coerceAtLeast(1), Color.argb(145, 59, 130, 246))
       }
+      outerBgDrawable = bg
+      background = bg
       outlineProvider = roundedOutlineProvider
       clipToOutline = true
       elevation = dpF(10f)

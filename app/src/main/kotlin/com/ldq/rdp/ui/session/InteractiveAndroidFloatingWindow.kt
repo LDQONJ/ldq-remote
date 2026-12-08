@@ -125,13 +125,16 @@ import kotlin.math.roundToInt
  */
 class InteractiveAndroidFloatingWindow(
   private val context: Context,
+  private val session: RemoteSessionCoordinator.ActiveSession,
   private val onCloseSession: () -> Unit,
   private val onToggleMute: () -> Unit,
   private val onReturnFullscreen: () -> Unit,
   private val onToggleKeepUnlocked: (Boolean) -> Unit,
   private val onToggleDimScreen: (Boolean) -> Unit,
   private val onReconnect: () -> Unit,
+  private val onFocusChanged: (Boolean) -> Unit = {},
 ) : FloatingOverlayHandle {
+  private val sessionId: String get() = session.sessionId
   private val appContext = context.applicationContext
   private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
   private val uiPrefs = appContext.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
@@ -240,6 +243,11 @@ class InteractiveAndroidFloatingWindow(
     setOverlayLayerAlpha(alpha = 0f, touchable = false)
   }
 
+  override fun currentWindowBounds(): FloatingWindowGeometry.WindowBounds? {
+    if (!isShowing || layoutParams == null) return null
+    return currentVisualBounds()
+  }
+
   @SuppressLint("ClickableViewAccessibility")
   override fun show(
     engine: RdpEngine,
@@ -247,7 +255,9 @@ class InteractiveAndroidFloatingWindow(
     remoteWidth: Int,
     remoteHeight: Int,
     muted: Boolean,
+    muteLocked: Boolean,
     initialSnapshot: Bitmap?,
+    occupiedBounds: List<FloatingWindowGeometry.WindowBounds>,
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
@@ -260,7 +270,7 @@ class InteractiveAndroidFloatingWindow(
       setOverlayLayerAlpha(alpha = 1f, touchable = true)
       boundEngine = engine
       updateMuted(muted)
-      isPopupFocused = true
+      setPopupFocused(true, notifyCoordinator = false)
       refreshHandlePillVisual()
       attachSurfaceIfReady()
       if (controlPanelView == null) {
@@ -279,7 +289,7 @@ class InteractiveAndroidFloatingWindow(
     previewDockEdge = DockEdge.NONE
     isDraggingHandle = false
     isResizingCorner = false
-    isPopupFocused = true
+    isPopupFocused = session.isFocusedFlow.value
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
@@ -302,8 +312,21 @@ class InteractiveAndroidFloatingWindow(
     val margin = dp(16)
     val minY = topInset.coerceAtLeast(margin)
     val maxY = (screenH - expandedHeight - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
-    val initialX = (screenW - expandedWidth - dp(24)).coerceAtLeast(margin)
-    val initialY = ((screenH - expandedHeight) / 2).coerceIn(minY, maxY)
+    val defaultX = (screenW - expandedWidth - dp(24)).coerceAtLeast(margin)
+    val defaultY = ((screenH - expandedHeight) / 2).coerceIn(minY, maxY)
+    val (initialX, initialY) = FloatingWindowGeometry.computeStaggeredFloatingPosition(
+      defaultX = defaultX,
+      defaultY = defaultY,
+      winWidth = expandedWidth,
+      winHeight = expandedHeight,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      marginPx = margin,
+      density = density,
+      occupiedBounds = occupiedBounds,
+    )
     lastExpandedX = initialX
     lastExpandedY = initialY
 
@@ -1156,7 +1179,7 @@ class InteractiveAndroidFloatingWindow(
     }
 
     private fun forwardOutsideTouchToVideo(event: MotionEvent) {
-      if (RemoteSessionCoordinator.isViewOnly.value) return
+      if (session.isViewOnlyFlow.value) return
       val v = videoHost ?: return
       val vw = v.width.coerceAtLeast(1)
       val vh = v.height.coerceAtLeast(1)
@@ -1204,7 +1227,7 @@ class InteractiveAndroidFloatingWindow(
       if (panelExpandedState.value) {
         dismissControlPanel()
       }
-      if (RemoteSessionCoordinator.isViewOnly.value) {
+      if (session.isViewOnlyFlow.value) {
         return@setOnTouchListener true
       }
       if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
@@ -1264,7 +1287,7 @@ class InteractiveAndroidFloatingWindow(
     }
 
     video.setOnGenericMotionListener { v, event ->
-      if (dockEdge != DockEdge.NONE || RemoteSessionCoordinator.isViewOnly.value) {
+      if (dockEdge != DockEdge.NONE || session.isViewOnlyFlow.value) {
         return@setOnGenericMotionListener false
       }
       if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
@@ -1668,22 +1691,15 @@ class InteractiveAndroidFloatingWindow(
             }
           }
 
-          val syncedProfile by RemoteSessionCoordinator.activeProfile.collectAsState()
-          val currentProfile = syncedProfile ?: ConnectionProfile(
-            name = currentHostTitle,
-            host = "",
-            hostOs = "android",
-            sessionProtocol = com.ldq.rdp.model.SessionProtocol.DIRECT_STREAM,
-          )
-          val sessionState by RemoteSessionCoordinator.activeSessionState.collectAsState()
-          val resolvedSessionState = sessionState ?: RdpSessionState.Connecting("连接中…")
-          val stats by RemoteSessionCoordinator.activeConnectionStats.collectAsState()
-          val resolvedStats = stats ?: ConnectionStats()
+          val currentProfile by session.profileFlow.collectAsState()
+          val resolvedSessionState by session.engine.sessionState.collectAsState()
+          val resolvedStats by session.engine.connectionStats.collectAsState()
           val isConnected = resolvedSessionState is RdpSessionState.Connected
-          val muted by RemoteSessionCoordinator.isMuted.collectAsState()
-          val viewOnly by RemoteSessionCoordinator.isViewOnly.collectAsState()
-          val keepUnlocked by RemoteSessionCoordinator.androidKeepUnlocked.collectAsState()
-          val dimScreen by RemoteSessionCoordinator.androidDimScreen.collectAsState()
+          val muted by session.isMutedFlow.collectAsState()
+          val muteLocked by session.muteLockedFlow.collectAsState()
+          val viewOnly by session.isViewOnlyFlow.collectAsState()
+          val keepUnlocked by session.androidKeepUnlockedFlow.collectAsState()
+          val dimScreen by session.androidDimScreenFlow.collectAsState()
           val a11yRunning by RdpInputSessionBridge.accessibilityServiceRunning.collectAsState()
           val a11yBypassed by RdpInputSessionBridge.accessibilityBypassed.collectAsState()
           val multiControlEnabled = remember { RdpAccessibilityService.isSamsungMultiControlEnabled(appContext) }
@@ -1732,6 +1748,7 @@ class InteractiveAndroidFloatingWindow(
               multiControlEnabled = multiControlEnabled,
               isConnected = isConnected,
               isMuted = muted,
+              muteLocked = muteLocked,
               viewOnly = viewOnly,
               isPortraitOrientation = isPortrait,
               hasOverlayPermission = true,
@@ -1752,7 +1769,10 @@ class InteractiveAndroidFloatingWindow(
                 onCloseSession()
               },
               onToggleMute = { onToggleMute() },
-              onToggleViewOnly = { RemoteSessionCoordinator.toggleViewOnly() },
+              onToggleMuteWhenUnfocused = { enabled ->
+                RemoteSessionCoordinator.setMuteWhenUnfocused(appContext, sessionId, enabled)
+              },
+              onToggleViewOnly = { RemoteSessionCoordinator.toggleViewOnly(sessionId) },
               onToggleSoftKeyboard = { enable -> setImeFocused(enable) },
               onEnterOrExitFloating = {
                 hideControlPanelImmediately()
@@ -1760,36 +1780,37 @@ class InteractiveAndroidFloatingWindow(
               },
               onToggleScreenOrientation = {},
               onSendWinKey = {
-                if (!RemoteSessionCoordinator.isViewOnly.value) {
+                if (!session.isViewOnlyFlow.value) {
                   boundEngine?.sendWinKeyTap()
                 }
               },
               onSendCtrlAltDel = {
-                if (!RemoteSessionCoordinator.isViewOnly.value) {
+                if (!session.isViewOnlyFlow.value) {
                   boundEngine?.sendCtrlAltDel()
                 }
               },
               onSendAndroidNav = { action ->
-                RemoteSessionCoordinator.sendAndroidNavAction(action)
+                RemoteSessionCoordinator.sendAndroidNavAction(sessionId, action)
               },
               onToggleAndroidKeepUnlocked = { enabled -> onToggleKeepUnlocked(enabled) },
               onToggleAndroidDimScreen = { enabled -> onToggleDimScreen(enabled) },
               onSyncClipboard = {
-                RemoteSessionCoordinator.syncClipboardToRemote(appContext)
+                RemoteSessionCoordinator.syncClipboardToRemote(appContext, sessionId)
               },
               onApplySettings = { updated, reconnectNow ->
-                RemoteSessionCoordinator.applyProfileSettings(appContext, updated, reconnectNow)
+                RemoteSessionCoordinator.applyProfileSettings(appContext, sessionId, updated, reconnectNow)
               },
               onSwitchTransportMode = { targetMode ->
-                RemoteSessionCoordinator.switchTransportMode(appContext, targetMode)
+                RemoteSessionCoordinator.switchTransportMode(appContext, sessionId, targetMode)
               },
               onReconnect = {
-                RemoteSessionCoordinator.reconnectActiveSession()
+                RemoteSessionCoordinator.reconnectSession(sessionId)
               },
               onOpenFileTransfer = {
                 hideControlPanelImmediately()
                 RemoteSessionCoordinator.launchFullscreenFromFloating(
                   appContext,
+                  sessionId,
                   RemoteSessionCoordinator.PendingFullscreenModal.FILE_TRANSFER,
                 )
               },
@@ -1797,6 +1818,7 @@ class InteractiveAndroidFloatingWindow(
                 hideControlPanelImmediately()
                 RemoteSessionCoordinator.launchFullscreenFromFloating(
                   appContext,
+                  sessionId,
                   RemoteSessionCoordinator.PendingFullscreenModal.PORT_FORWARD_ADD,
                   portForwardRule = existing,
                 )
@@ -1805,6 +1827,7 @@ class InteractiveAndroidFloatingWindow(
                 hideControlPanelImmediately()
                 RemoteSessionCoordinator.launchFullscreenFromFloating(
                   appContext,
+                  sessionId,
                   RemoteSessionCoordinator.PendingFullscreenModal.ACCESSIBILITY_GUIDE,
                 )
               },
@@ -1820,6 +1843,7 @@ class InteractiveAndroidFloatingWindow(
                 hideControlPanelImmediately()
                 RemoteSessionCoordinator.launchFullscreenFromFloating(
                   appContext,
+                  sessionId,
                   RemoteSessionCoordinator.PendingFullscreenModal.TOUCHPAD_GUIDE,
                 )
               },
@@ -2076,10 +2100,21 @@ class InteractiveAndroidFloatingWindow(
     }
   }
 
-  private fun setPopupFocused(focused: Boolean) {
+  override fun setVisualFocus(focused: Boolean) {
     if (isPopupFocused == focused) return
     isPopupFocused = focused
     refreshHandlePillVisual()
+  }
+
+  private fun setPopupFocused(focused: Boolean, notifyCoordinator: Boolean = true) {
+    val changed = isPopupFocused != focused
+    isPopupFocused = focused
+    if (changed) {
+      refreshHandlePillVisual()
+    }
+    if (notifyCoordinator) {
+      onFocusChanged(focused)
+    }
   }
 
   private fun refreshHandlePillVisual() {

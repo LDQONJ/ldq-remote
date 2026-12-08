@@ -135,6 +135,7 @@ internal fun RemoteSessionControlPanelCard(
   multiControlEnabled: Boolean,
   isConnected: Boolean,
   isMuted: Boolean,
+  muteLocked: Boolean = false,
   viewOnly: Boolean,
   isPortraitOrientation: Boolean,
   hasOverlayPermission: Boolean,
@@ -153,6 +154,7 @@ internal fun RemoteSessionControlPanelCard(
   onDismissPanel: () -> Unit,
   onDisconnect: () -> Unit,
   onToggleMute: () -> Unit,
+  onToggleMuteWhenUnfocused: (Boolean) -> Unit = {},
   onToggleViewOnly: () -> Unit,
   onToggleSoftKeyboard: (Boolean) -> Unit,
   onEnterOrExitFloating: () -> Unit,
@@ -561,9 +563,14 @@ internal fun RemoteSessionControlPanelCard(
                     modifier = tileModifier,
                   )
                   PanelQuickTile(
-                    label = if (isMuted) "已静音" else "声音开启",
-                    glyph = if (isMuted) MinimalGlyph.VOLUME_OFF else MinimalGlyph.VOLUME_ON,
-                    active = !isMuted,
+                    label = when {
+                      muteLocked -> "强制播放"
+                      isMuted -> "已静音"
+                      else -> "声音开启"
+                    },
+                    glyph = if (isMuted && !muteLocked) MinimalGlyph.VOLUME_OFF else MinimalGlyph.VOLUME_ON,
+                    active = !isMuted && !muteLocked,
+                    enabled = !muteLocked,
                     onClick = onToggleMute,
                     modifier = tileModifier,
                   )
@@ -1699,6 +1706,18 @@ internal fun RemoteSessionControlPanelCard(
                           pendingRedirectAudio = enabled
                           onApplySettings(profile.copy(redirectAudio = enabled), false)
                         },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "失焦时静音",
+                        subtitle = if (muteLocked) {
+                          "传统 RDP 模式受底层限制不支持单窗/失焦静音（已锁定播放），串流模式可用"
+                        } else {
+                          "切到其他应用或操作其他远控小窗时自动静音此窗口"
+                        },
+                        checked = if (muteLocked) false else profile.muteWhenUnfocused,
+                        enabled = !muteLocked,
+                        onCheckedChange = onToggleMuteWhenUnfocused,
                       )
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
