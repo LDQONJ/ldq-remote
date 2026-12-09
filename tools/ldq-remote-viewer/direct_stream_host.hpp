@@ -86,6 +86,8 @@ class DirectStreamHost {
   void sendCtrlAltDel();
   void sendWinKeyTap();
   void sendSpecialAction(uint8_t action);
+  void setViewOnly(bool viewOnly);
+  bool isViewOnly() const { return viewOnly_.load(); }
   void requestIdr();
   bool syncClipboardNow();
   void releaseAllHeldKeys();
@@ -99,8 +101,8 @@ class DirectStreamHost {
   bool isVideoReady() const { return videoInfoReceived_.load(); }
   std::string currentCodecTag() const;
 
-  static bool shouldHandleSetCursor(UINT hitTest, bool captured, bool panelOpen, bool videoReady) {
-    return ((hitTest == HTCLIENT) || captured) && !panelOpen && videoReady;
+  static bool shouldHandleSetCursor(UINT hitTest, bool captured, bool panelOpen, bool videoReady, bool viewOnly = false) {
+    return ((hitTest == HTCLIENT) || captured) && !panelOpen && videoReady && !viewOnly;
   }
 
  private:
@@ -175,6 +177,7 @@ class DirectStreamHost {
   stream::MouseMoveCoalesceState moveState_{};
   std::atomic<uint16_t> latestTunnelRttMs_{0};
   std::atomic<bool> localFocusMuted_{false};
+  std::atomic<bool> viewOnly_{false};
 
   void syncAudioMuteState();
 

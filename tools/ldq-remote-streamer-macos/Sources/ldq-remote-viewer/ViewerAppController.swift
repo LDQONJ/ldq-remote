@@ -34,6 +34,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var windowedFrame: NSRect?
     private let windowedStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
     private var inPipMode: Bool = false
+    private var isViewOnlyMode: Bool = false
     private var currentStreamW: Int = 1920
     private var currentStreamH: Int = 1080
     private var currentStreamIsHevc: Bool = false
@@ -265,6 +266,23 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         toggleBorderlessFullscreen(persistToBridge: true)
     }
 
+    func hudDidRequestToggleViewOnly() {
+        isViewOnlyMode.toggle()
+        if isViewOnlyMode {
+            canvasView.clearAllInputState()
+        }
+        canvasView.refreshCursorAfterViewOnlyChange()
+        hudController.setViewOnlyState(isViewOnlyMode)
+        syncInterceptorAndWindowSize()
+        if isViewOnlyMode {
+            let msg = "已开启仅观看模式（已阻止键鼠输入到被控端）"
+            hudController.showToast(msg)
+            hudController.setTransientStatusNotice(msg, duration: 3.5)
+        } else {
+            hudController.clearTransientStatusNotice()
+        }
+    }
+
     func hudDidRequestEnterFloatingPip() {
         enterFloatingPipMode()
     }
@@ -274,6 +292,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestSpecialAction(_ action: UInt8) {
+        if isViewOnlyMode {
+            let allowDisplayToggle =
+                action == SpecialAction.androidKeepUnlockedOn ||
+                action == SpecialAction.androidKeepUnlockedOff ||
+                action == SpecialAction.androidDimScreenOn ||
+                action == SpecialAction.androidDimScreenOff
+            guard allowDisplayToggle else { return }
+        }
         streamClient.sendSpecialAction(action)
         guard config.isHostAndroid else { return }
         switch action {
@@ -299,6 +325,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestDarwinSpotlight() {
+        guard !isViewOnlyMode else { return }
         // Remote Command+Space (Command down + Space tap + Command up)
         let lCmd = WinScancode(code: 0x5B, extended: true)
         let space = WinScancode(code: 0x39, extended: false)
@@ -309,6 +336,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidRequestDarwinAppSwitch() {
+        guard !isViewOnlyMode else { return }
         let lCmd = WinScancode(code: 0x5B, extended: true)
         let tab = WinScancode(code: 0x0F, extended: false)
         streamClient.sendKey(scancode: lCmd, isDown: true)
@@ -499,12 +527,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         canvasView.isPanelOpenProvider = { [weak self] in
             self?.hudController.isPanelOpen ?? false
         }
+        canvasView.isViewOnlyProvider = { [weak self] in
+            self?.isViewOnlyMode ?? false
+        }
         canvasView.isInterceptActiveProvider = { [weak self] in
             guard let self else { return false }
             return self.config.interceptSystemKeys
                 && !self.shortcutInterceptor.isTempBypassed
                 && self.shortcutInterceptor.isTapActive
                 && !self.hudController.isPanelOpen
+                && !self.isViewOnlyMode
         }
         canvasView.onFilesDropped = { [weak self] paths in
             guard let self, !paths.isEmpty, self.config.transportMode != "DIRECT_TCP" else { return }
@@ -1041,12 +1073,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private func syncInterceptorAndWindowSize() {
         syncAudioFocusMuteState()
         let focused = mainWindow.isKeyWindow && NSApp.isActive && !inPipMode
+        let interceptEnabled = config.interceptSystemKeys && !isViewOnlyMode
         shortcutInterceptor.updateState(
-            enabled: config.interceptSystemKeys,
+            enabled: interceptEnabled,
             focused: focused,
             panelOpen: hudController.isPanelOpen
         )
-        let active = config.interceptSystemKeys
+        let active = interceptEnabled
             && focused
             && !hudController.isPanelOpen
             && !shortcutInterceptor.isTempBypassed

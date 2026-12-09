@@ -569,6 +569,7 @@ enum HeroIconId {
   kIconNavMore = 14,
   kIconPip = 15,
   kIconRotateScreen = 16,
+  kIconViewOnly = 17,
 };
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
@@ -854,6 +855,10 @@ ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
     case kIconRotateScreen:
       outOptScale = 0.96f;
       if (!cached) cached = buildCachedSvgGeometry(kSvgPathsRotateScreen);
+      return cached.Get();
+    case kIconViewOnly:
+      outOptScale = 1.00f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsViewOnly);
       return cached.Get();
     default:
       return nullptr;
@@ -1550,7 +1555,8 @@ void HudOverlay::updateState(
     bool isReconnecting,
     bool isSessionEnded,
     const std::string& sessionEndedReason,
-    bool isFloating) {
+    bool isFloating,
+    bool isViewOnly) {
   const bool wasConnected = isConnected_;
   cfg_ = cfg;
   lightTheme_ = cfg.lightTheme;
@@ -1560,6 +1566,7 @@ void HudOverlay::updateState(
   isConnected_ = isConnected;
   isConnecting_ = isConnecting;
   isFullscreen_ = isFullscreen;
+  isViewOnly_ = isViewOnly;
   if (cfg_.isAndroidHost()) {
     androidKeepUnlocked_ = cfg_.androidKeepUnlocked;
     androidDimScreen_ = cfg_.androidDimScreen;
@@ -2065,6 +2072,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         tiles.push_back({L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false});
         tiles.push_back({L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false});
       }
+      tiles.push_back({L"仅观看", HitItem::Action::TOGGLE_VIEW_ONLY, kIconViewOnly, isViewOnly_, false});
       tiles.push_back({isFloating_ ? L"退出小窗" : L"悬浮小窗", HitItem::Action::TOGGLE_FLOATING, kIconPip, isFloating_, false});
       tiles.push_back({L"旋转屏幕", HitItem::Action::TOGGLE_ORIENTATION, kIconRotateScreen, portraitNow, false});
 
@@ -2122,6 +2130,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             btn.style = HitItem::Style::ACTION_CHIP;
             btn.arg1 = topChips[i].actionArg;
             btn.label = topChips[i].label;
+            btn.enabled = !isViewOnly_;
             panelHits_.push_back(btn);
             bx += topWidths[i] + btnGap;
           }
@@ -2135,6 +2144,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           lockBtn.style = HitItem::Style::ACTION_CHIP;
           lockBtn.arg1 = stream::SPECIAL_ANDROID_LOCK_SCREEN;
           lockBtn.label = L"锁屏";
+          lockBtn.enabled = !isViewOnly_;
           panelHits_.push_back(lockBtn);
 
           HitItem clipBtn{};
@@ -2160,6 +2170,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             btn.action = chips[i].action;
             btn.style = HitItem::Style::ACTION_CHIP;
             btn.label = chips[i].label;
+            btn.enabled = (chips[i].action == HitItem::Action::SYNC_CLIPBOARD) || !isViewOnly_;
             panelHits_.push_back(btn);
             bx += widths[i] + btnGap;
           }
@@ -2182,6 +2193,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             btn.action = chips[i].action;
             btn.style = HitItem::Style::ACTION_CHIP;
             btn.label = chips[i].label;
+            btn.enabled = (chips[i].action == HitItem::Action::SYNC_CLIPBOARD) || !isViewOnly_;
             panelHits_.push_back(btn);
             bx += widths[i] + btnGap;
           }
@@ -2200,6 +2212,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           btn.action = chips[i].action;
           btn.style = HitItem::Style::ACTION_CHIP;
           btn.label = chips[i].label;
+          btn.enabled = !isViewOnly_;
           panelHits_.push_back(btn);
         }
         innerY += btnH + scalePx(10, dpi);
@@ -4358,10 +4371,11 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         break;
       }
       case HitItem::Style::ACTION_CHIP: {
-        D2D1_COLOR_F fill = hover ? th.chipHoverBg : th.surfaceElevated;
-        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), fill,
-                                 hover ? th.textSecondary : th.hairlineBorder, 1.0f);
-        drawTextD2D(rt, item.label, rc, fTagCentered.Get(), th.textPrimary);
+        D2D1_COLOR_F fill = item.enabled ? (hover ? th.chipHoverBg : th.surfaceElevated) : th.surfaceSubtle;
+        D2D1_COLOR_F bd = item.enabled ? (hover ? th.textSecondary : th.hairlineBorder) : th.hairlineBorder;
+        D2D1_COLOR_F fg = item.enabled ? th.textPrimary : th.textMuted;
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), fill, bd, 1.0f);
+        drawTextD2D(rt, item.label, rc, fTagCentered.Get(), fg);
         break;
       }
       case HitItem::Style::DANGER_BTN: {
@@ -4716,6 +4730,12 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::TOGGLE_FULLSCREEN:
       closePanel();
       if (callbacks_.onToggleFullscreen) callbacks_.onToggleFullscreen();
+      return;
+    case HitItem::Action::TOGGLE_VIEW_ONLY:
+      isViewOnly_ = !isViewOnly_;
+      if (callbacks_.onToggleViewOnly) callbacks_.onToggleViewOnly();
+      rebuildLayouts(currentDpi());
+      reposition();
       return;
     case HitItem::Action::TOGGLE_FLOATING:
       closePanel();

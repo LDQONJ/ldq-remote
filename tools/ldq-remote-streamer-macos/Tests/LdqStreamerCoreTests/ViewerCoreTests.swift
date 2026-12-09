@@ -1916,4 +1916,9 @@ final class ViewerCoreTests: XCTestCase {
         )
         XCTAssertGreaterThan(desktopDefault.width, desktopDefault.height)
     }
+
+    func testHudViewOnlyVectorIcon() {
+        XCTAssertEqual(HudIconId.viewOnly.rawValue, 17)
+        XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .viewOnly))
+    }
 }

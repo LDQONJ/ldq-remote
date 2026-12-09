@@ -30,6 +30,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
+    func hudDidRequestToggleViewOnly()
     func hudDidRequestEnterFloatingPip()
     func hudDidRequestOpenFileTransfer()
     func hudDidRequestSpecialAction(_ action: UInt8)
@@ -301,6 +302,7 @@ final class ViewerHudController: NSObject {
     private(set) var isPanelOpen: Bool = false
     private var showStatsHud: Bool = true
     private var isFullscreen: Bool = false
+    private var isViewOnly: Bool = false
     private var interceptActive: Bool = false
     private var interceptTempBypassed: Bool = false
     private(set) var isAdaptingResolution: Bool = false
@@ -610,6 +612,14 @@ final class ViewerHudController: NSObject {
             } else {
                 updateDrawerGeometry()
             }
+        }
+    }
+
+    func setViewOnlyState(_ viewOnly: Bool) {
+        guard isViewOnly != viewOnly else { return }
+        isViewOnly = viewOnly
+        if isPanelOpen && activeTab == .home {
+            rebuildCurrentTabBody()
         }
     }
 
@@ -2180,6 +2190,16 @@ final class ViewerHudController: NSObject {
             )
         }
         tiles.append(
+            HudHeroTileButton(
+                title: "仅观看",
+                icon: .viewOnly,
+                palette: palette,
+                selected: isViewOnly
+            ) { [weak self] in
+                self?.delegate?.hudDidRequestToggleViewOnly()
+            }
+        )
+        tiles.append(
             HudHeroTileButton(title: "悬浮小窗", icon: .pip, palette: palette) { [weak self] in
                 self?.setPanelOpen(false)
                 self?.delegate?.hudDidRequestEnterFloatingPip()
@@ -2228,7 +2248,10 @@ final class ViewerHudController: NSObject {
                 let recentsBtn = CallbackButton.pill("多任务", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidRecents)
                 }
-                [backBtn, homeBtn, recentsBtn].forEach { topRow.addArrangedSubview($0) }
+                [backBtn, homeBtn, recentsBtn].forEach {
+                    $0.isEnabled = !isViewOnly
+                    topRow.addArrangedSubview($0)
+                }
                 stack.addArrangedSubview(topRow)
                 topRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -2241,6 +2264,7 @@ final class ViewerHudController: NSObject {
                 let lockBtn = CallbackButton.pill("锁屏", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidLockScreen)
                 }
+                lockBtn.isEnabled = !isViewOnly
                 let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                     self?.delegate?.hudDidRequestSyncClipboard()
                     self?.showToast("已同步本地剪贴板到远程设备")
@@ -2265,6 +2289,7 @@ final class ViewerHudController: NSObject {
                     let spotBtn = CallbackButton.pill("聚焦搜索", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                         self?.delegate?.hudDidRequestDarwinSpotlight()
                     }
+                    [cmdBtn, tabBtn, spotBtn].forEach { $0.isEnabled = !isViewOnly }
                     let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                         self?.delegate?.hudDidRequestSyncClipboard()
                         self?.showToast("已同步本地剪贴板到远程主机")
@@ -2282,6 +2307,7 @@ final class ViewerHudController: NSObject {
                     let cadBtn = CallbackButton.pill("Ctrl+Alt+Del", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                         self?.delegate?.hudDidRequestSpecialAction(SpecialAction.ctrlAltDel)
                     }
+                    [winBtn, cadBtn].forEach { $0.isEnabled = !isViewOnly }
                     let clipBtn = CallbackButton.pill("同步剪贴板", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                         self?.delegate?.hudDidRequestSyncClipboard()
                         self?.showToast("已同步本地剪贴板到远程主机")

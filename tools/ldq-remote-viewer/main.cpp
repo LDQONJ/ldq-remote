@@ -152,6 +152,7 @@ struct ViewerApp {
   bool isConnecting = true;
   bool isFullscreen = false;
   bool isFloating = false;
+  bool viewOnly = false;
   bool isFloatingLarge = false;
   bool preFloatingFullscreen = false;
   WINDOWPLACEMENT preFloatingPlacement{sizeof(WINDOWPLACEMENT)};
@@ -291,7 +292,8 @@ void refreshHudState(ViewerApp* app) {
       app->isReconnecting,
       app->isSessionEnded,
       app->sessionEndedReason,
-      app->isFloating);
+      app->isFloating,
+      app->viewOnly);
 }
 
 void setTransientStatusNotice(ViewerApp* app, std::string msg, UINT durationMs = 5000) {
@@ -533,7 +535,8 @@ void syncInterceptAndHud(ViewerApp* app) {
   }
   const bool isAndroidDirectStream = app->isDirectStream && app->cfg.isAndroidHost();
   const bool mstscHookBypass = !app->isDirectStream && (app->rdp.appliedKeyboardHookMode() == 1);
-  const bool effectiveIntercept = app->cfg.interceptSystemKeys && !app->tempInterceptSuspended && !app->isFloating;
+  const bool effectiveIntercept =
+      app->cfg.interceptSystemKeys && !app->tempInterceptSuspended && !app->isFloating && !app->viewOnly;
   bool changed = app->interceptor.syncState(
       effectiveIntercept,
       app->isConnected,
@@ -1499,7 +1502,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
 
     case kMsgHookScanCode:
-      if (app) {
+      if (app && !app->viewOnly) {
         UINT vk = 0;
         LONG sc = 0;
         bool isUp = false;
@@ -2121,7 +2124,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
   HudCallbacks hudCb{};
   hudCb.onToggleFullscreen = [&]() { applyFullscreenMode(app.get(), !app->isFullscreen); };
+  hudCb.onToggleViewOnly = [&]() {
+    app->viewOnly = !app->viewOnly;
+    if (app->isDirectStream) {
+      app->directStream.setViewOnly(app->viewOnly);
+    } else {
+      app->rdp.setViewOnly(app->viewOnly);
+    }
+    syncInterceptAndHud(app.get());
+    if (app->viewOnly) {
+      setTransientStatusNotice(app.get(), "已开启仅观看模式（已阻止键鼠输入到被控端）", 3500);
+    } else {
+      if (app->statusNotice.find("仅观看") != std::string::npos) {
+        app->statusNotice.clear();
+        app->transientNoticeActive = false;
+      }
+      refreshHudState(app.get());
+    }
+  };
   hudCb.onSendCtrlAltDel = [&]() {
+    if (app->viewOnly) return;
     if (app->isDirectStream) {
       app->directStream.sendCtrlAltDel();
       ::SetFocus(app->mainHwnd);
@@ -2131,6 +2153,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
   };
   hudCb.onSendWinKey = [&]() {
+    if (app->viewOnly) return;
     if (app->isDirectStream) {
       app->directStream.sendWinKeyTap();
       ::SetFocus(app->mainHwnd);

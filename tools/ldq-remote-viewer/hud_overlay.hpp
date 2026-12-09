@@ -15,6 +15,7 @@ namespace ldq_viewer {
 
 struct HudCallbacks {
   std::function<void()> onToggleFullscreen;
+  std::function<void()> onToggleViewOnly;
   std::function<void()> onToggleFloating;
   std::function<void()> onToggleFloatingSize;
   std::function<void()> onToggleOrientation;
@@ -67,7 +68,8 @@ class HudOverlay {
       bool isReconnecting = false,
       bool isSessionEnded = false,
       const std::string& sessionEndedReason = "",
-      bool isFloating = false);
+      bool isFloating = false,
+      bool isViewOnly = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
   void tickElapsed();
   void reposition();
@@ -122,6 +124,19 @@ class HudOverlay {
   int panelTitleDividerYForTest() const { return panelTitleDividerY_; }
   bool isPortForwardExpandedForTest() const { return expandPortForward_; }
   bool isProtocolConfigExpandedForTest() const { return expandProtocolConfig_; }
+  bool isViewOnlyForTest() const { return isViewOnly_; }
+  bool isPanelItemEnabledForTest(const std::wstring& exactLabel) const {
+    for (const auto& item : panelHits_) {
+      if (item.label == exactLabel) return item.enabled;
+    }
+    return false;
+  }
+  bool isPanelItemSelectedForTest(const std::wstring& exactLabel) const {
+    for (const auto& item : panelHits_) {
+      if (item.label == exactLabel) return item.selected;
+    }
+    return false;
+  }
   bool hasPanelHitLabel(const std::wstring& exactLabel) const {
     for (const auto& item : panelHits_) {
       if (item.label == exactLabel) return true;
@@ -227,6 +242,7 @@ class HudOverlay {
       TOGGLE_RES_PICKER,
       TOGGLE_SCALE_PICKER,
       TOGGLE_FULLSCREEN,
+      TOGGLE_VIEW_ONLY,
       TOGGLE_FLOATING,
       TOGGLE_ORIENTATION,
       SEND_CAD,
@@ -426,6 +442,7 @@ class HudOverlay {
   bool isConnecting_ = true;
   bool isFullscreen_ = false;
   bool isFloating_ = false;
+  bool isViewOnly_ = false;
   bool androidKeepUnlocked_ = false;
   bool androidDimScreen_ = false;
   bool isInterceptActive_ = false;

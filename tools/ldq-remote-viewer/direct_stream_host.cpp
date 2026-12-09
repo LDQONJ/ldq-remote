@@ -1635,19 +1635,49 @@ stream::AndroidImePopupLayout DirectStreamHost::updateImeCandidateWindowPosition
 }
 
 void DirectStreamHost::onHookScanCode(uint16_t scanCode, bool extended, bool isDown) {
+  if (viewOnly_.load()) {
+    if (!isDown) {
+      releaseHeldKeyIfPresent(scanCode, extended);
+    }
+    return;
+  }
   enqueueKeyEvent(scanCode, isDown, extended);
 }
 
 void DirectStreamHost::sendCtrlAltDel() {
+  if (viewOnly_.load()) return;
   enqueuePacket(stream::MSG_SPECIAL_ACTION, {stream::SPECIAL_CTRL_ALT_DEL});
 }
 
 void DirectStreamHost::sendWinKeyTap() {
+  if (viewOnly_.load()) return;
   sendSpecialAction(stream::SPECIAL_WIN_TAP);
 }
 
 void DirectStreamHost::sendSpecialAction(uint8_t action) {
+  if (viewOnly_.load()) {
+    const bool allowDisplayToggle =
+        action == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON ||
+        action == stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF ||
+        action == stream::SPECIAL_ANDROID_DIM_SCREEN_ON ||
+        action == stream::SPECIAL_ANDROID_DIM_SCREEN_OFF;
+    if (!allowDisplayToggle) return;
+  }
   enqueuePacket(stream::MSG_SPECIAL_ACTION, {action});
+}
+
+void DirectStreamHost::setViewOnly(bool viewOnly) {
+  const bool prev = viewOnly_.exchange(viewOnly);
+  if (viewOnly) {
+    onFocusChanged(false);
+  }
+  if (prev != viewOnly && hwnd_ && ::IsWindow(hwnd_)) {
+    if (viewOnly) {
+      ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+    } else {
+      applyCursorIfInsideClient(false);
+    }
+  }
 }
 
 void DirectStreamHost::requestIdr() {
@@ -1744,6 +1774,7 @@ bool DirectStreamHost::syncLocalClipboardToRemote(bool force) {
 }
 
 bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen) {
+  const bool inputBlocked = panelOpen || viewOnly_.load();
   switch (msg) {
     case WM_CLIPBOARDUPDATE:
       syncLocalClipboardToRemote(false);
@@ -1752,7 +1783,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       if (wp == VK_PACKET) {
         lres = 0;
         return true;
@@ -1778,7 +1809,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_KEYUP:
     case WM_SYSKEYUP: {
-      const bool canForward = canForwardWindowKeyboard(hwnd, panelOpen);
+      const bool canForward = canForwardWindowKeyboard(hwnd, inputBlocked);
       if (wp == VK_PACKET) {
         if (!canForward) return false;
         lres = 0;
@@ -1803,7 +1834,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_CHAR:
     case WM_IME_CHAR: {
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       const uint16_t unit = static_cast<uint16_t>(wp & 0xFFFFU);
       if (cfg_.isAndroidHost() && (unit < 0x20U || unit == 0x7FU)) {
         uiTextInputAcc_.reset();
@@ -1819,7 +1850,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_UNICHAR: {
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
 #ifndef UNICODE_NOCHAR
       constexpr WPARAM kUnicodeNoChar = 0xFFFF;
 #else
@@ -1844,31 +1875,31 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
     case WM_SYSCHAR:
     case WM_SYSDEADCHAR:
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
     case WM_DEADCHAR:
       if (cfg_.isAndroidHost()) return false;
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
     case WM_IME_STARTCOMPOSITION:
       if (cfg_.isAndroidHost()) {
-        if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+        if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
         uiImeComposing_ = true;
         updateImeCandidateWindowPosition(hwnd);
         lres = 0;
         return true;
       }
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
     case WM_IME_COMPOSITION:
       if (cfg_.isAndroidHost()) {
-        if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+        if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
         if (lp == 0) {
           uiImeComposing_ = false;
           uiLastCompText_.clear();
@@ -1934,7 +1965,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         lres = 0;
         return true;
       }
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
@@ -1949,14 +1980,14 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         lres = 0;
         return true;
       }
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
     case WM_IME_NOTIFY:
     case WM_IME_REQUEST:
       if (cfg_.isAndroidHost()) return false;
-      if (!canForwardWindowKeyboard(hwnd, panelOpen)) return false;
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
       lres = 0;
       return true;
 
@@ -1976,13 +2007,13 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
         uiActiveHcursor_ = nullptr;
         uiSyncedCursorVersion_ = 0;
       }
-      applyCursorIfInsideClient(panelOpen);
+      applyCursorIfInsideClient(inputBlocked);
       lres = 0;
       return true;
 
     case kMsgRemoteCaretUpdated:
       if (cfg_.isAndroidHost() && uiImeComposing_ && !uiLastCompText_.empty() &&
-          canForwardWindowKeyboard(hwnd, panelOpen)) {
+          canForwardWindowKeyboard(hwnd, inputBlocked)) {
         const auto layout = updateImeCandidateWindowPosition(hwnd);
         if (callbacks_.onImeCompositionChanged) {
           callbacks_.onImeCompositionChanged(uiLastCompText_, uiLastCursorPos_, layout.pillX, layout.pillY);
@@ -1995,13 +2026,13 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       uiCursorCache_.clear();
       uiActiveHcursor_ = nullptr;
       uiSyncedCursorVersion_ = 0;
-      applyCursorIfInsideClient(panelOpen);
+      applyCursorIfInsideClient(inputBlocked);
       return false;
 
     case WM_SETCURSOR: {
       const bool captured = mouseCaptured_ || (::GetCapture() == hwnd);
-      if (shouldHandleSetCursor(LOWORD(lp), captured, panelOpen, videoInfoReceived_.load())) {
-        if (HCURSOR hc = resolveActiveUiCursor(panelOpen)) {
+      if (shouldHandleSetCursor(LOWORD(lp), captured, panelOpen, videoInfoReceived_.load(), viewOnly_.load())) {
+        if (HCURSOR hc = resolveActiveUiCursor(inputBlocked)) {
           ::SetCursor(hc);
           lres = TRUE;
           return true;
@@ -2017,7 +2048,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_MOUSEMOVE: {
-      if (panelOpen) {
+      if (inputBlocked) {
         releaseAndroidLeftDragIfActive();
         return false;
       }
@@ -2095,7 +2126,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     case WM_MBUTTONUP:
     case WM_XBUTTONDOWN:
     case WM_XBUTTONUP: {
-      if (panelOpen) {
+      if (inputBlocked) {
         releaseAndroidLeftDragIfActive();
         return false;
       }
@@ -2166,7 +2197,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return false;
 
     case WM_MOUSEWHEEL: {
-      if (panelOpen) return false;
+      if (inputBlocked) return false;
       int16_t dy = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wp));
       if (dy != 0) {
         enqueuePacket(stream::MSG_MOUSE_SCROLL, stream::encodeMouseScroll(0, dy));
@@ -2176,7 +2207,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
 
     case WM_MOUSEHWHEEL: {
-      if (panelOpen) return false;
+      if (inputBlocked) return false;
       int16_t dx = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wp));
       if (dx != 0) {
         enqueuePacket(stream::MSG_MOUSE_SCROLL, stream::encodeMouseScroll(dx, 0));

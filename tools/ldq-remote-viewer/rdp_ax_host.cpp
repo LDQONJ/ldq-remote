@@ -905,7 +905,7 @@ bool RdpAxHost::handleUpscaleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
     return false;
   }
 
-  if (panelOpen) {
+  if (panelOpen || viewOnly_) {
     if (mouseCaptured_ && GetCapture() == hwnd) {
       ReleaseCapture();
     }
@@ -1120,7 +1120,8 @@ void RdpAxHost::syncViewportToParent() {
                           (leavingUpscale ? SWP_FRAMECHANGED : 0);
     SetWindowPos(wrapHwnd_, nullptr, axBounds.x, axBounds.y, axBounds.w, axBounds.h, swpFlags);
     setActiveXObjectRects(0, 0, axBounds.w, axBounds.h);
-    if (leavingUpscale && GetForegroundWindow() == hostHwnd_ && GetFocus() == hostHwnd_) {
+    EnableWindow(wrapHwnd_, viewOnly_ ? FALSE : TRUE);
+    if (!viewOnly_ && leavingUpscale && GetForegroundWindow() == hostHwnd_ && GetFocus() == hostHwnd_) {
       focusControl();
     }
   } else {
@@ -1128,6 +1129,29 @@ void RdpAxHost::syncViewportToParent() {
   }
   if (fitChanged || leavingUpscale) {
     InvalidateRect(hostHwnd_, nullptr, TRUE);
+  }
+}
+
+void RdpAxHost::setViewOnly(bool viewOnly) {
+  if (viewOnly_ == viewOnly) return;
+  viewOnly_ = viewOnly;
+  if (viewOnly_) {
+    if (mouseCaptured_ && hostHwnd_ && GetCapture() == hostHwnd_) {
+      ReleaseCapture();
+    }
+    mouseCaptured_ = false;
+    notifyUpscaleFocusLost();
+    if (!upscaling_ && wrapHwnd_ && IsWindow(wrapHwnd_)) {
+      EnableWindow(wrapHwnd_, FALSE);
+    }
+    focusHostWindow();
+    if (hostHwnd_ && IsWindow(hostHwnd_)) {
+      ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+    }
+  } else {
+    if (!upscaling_ && wrapHwnd_ && IsWindow(wrapHwnd_)) {
+      EnableWindow(wrapHwnd_, TRUE);
+    }
   }
 }
 
@@ -1172,6 +1196,10 @@ HWND RdpAxHost::findInputHandlerWindow() const {
 }
 
 void RdpAxHost::focusControl() {
+  if (viewOnly_) {
+    focusHostWindow();
+    return;
+  }
   if (!oleObj_ || !hostHwnd_ || !IsWindow(hostHwnd_)) return;
   if (GetForegroundWindow() != hostHwnd_) return;
   if (upscaling_) {
@@ -1357,12 +1385,14 @@ bool RdpAxHost::sendKeySequence(const VARIANT_BOOL* keyUp, const LONG* scanCodes
 }
 
 bool RdpAxHost::sendCtrlAltDel() {
+  if (viewOnly_) return false;
   VARIANT_BOOL keyUp[6] = {VARIANT_FALSE, VARIANT_FALSE, VARIANT_FALSE, VARIANT_TRUE, VARIANT_TRUE, VARIANT_TRUE};
   LONG scanCodes[6] = {0x1D, 0x38, 0x153, 0x153, 0x38, 0x1D};  // LCtrl + LAlt + ExtDel
   return sendKeySequence(keyUp, scanCodes, 6);
 }
 
 bool RdpAxHost::sendWinKeyTap() {
+  if (viewOnly_) return false;
   if (appliedHookMode_ == 1 && findInputHandlerWindow() != nullptr) {
     bool d = sendHookKey(VK_LWIN, 0x15B, false, false);
     bool u = sendHookKey(VK_LWIN, 0x15B, true, false);
@@ -1374,7 +1404,7 @@ bool RdpAxHost::sendWinKeyTap() {
 }
 
 bool RdpAxHost::sendHookKey(UINT vkCode, LONG scanCodeWithExt, bool isKeyUp, bool altDown) {
-  if (vkCode == 0) return false;
+  if (viewOnly_ || vkCode == 0) return false;
   HWND ih = findInputHandlerWindow();
   if (!ih || !IsWindow(ih)) {
     logViewer("[rdp] sendHookKey fallback to SendKeys (ih missing) vk=0x%X sc=0x%lX up=%d",

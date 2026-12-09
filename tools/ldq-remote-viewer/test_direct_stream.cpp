@@ -2996,6 +2996,116 @@ void testNetworkChannelConfigHudAndJson() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testViewOnlyHudAndInputBlocking() {
+  using namespace ldq_viewer;
+
+  // 1. Cursor handling helper yields standard arrow cursor when viewOnly is active.
+  assert(DirectStreamHost::shouldHandleSetCursor(HTCLIENT, false, false, true, false));
+  assert(!DirectStreamHost::shouldHandleSetCursor(HTCLIENT, false, false, true, true));
+
+  // 2. DirectStreamHost blocks input window messages when setViewOnly(true) is active.
+  DirectStreamHost dsHost;
+  assert(!dsHost.isViewOnly());
+  dsHost.setViewOnly(true);
+  assert(dsHost.isViewOnly());
+  LRESULT lres = 0;
+  assert(!dsHost.handleWindowMessage(nullptr, WM_MOUSEMOVE, 0, MAKELPARAM(40, 40), lres, false));
+  assert(!dsHost.handleWindowMessage(nullptr, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40), lres, false));
+  assert(!dsHost.handleWindowMessage(nullptr, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0, lres, false));
+  assert(!dsHost.handleWindowMessage(nullptr, WM_KEYDOWN, 'A', 0, lres, false));
+  dsHost.setViewOnly(false);
+  assert(!dsHost.isViewOnly());
+
+  // 3. HudOverlay "仅观看" hero tile toggles viewOnly state & disables remote input chips.
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQViewerViewOnlyTestOwner";
+  ::RegisterClassW(&wc);
+
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      120, 120, 1280, 820, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  ViewerConfig cfg{};
+  cfg.host = "127.0.0.1";
+  cfg.port = 34890;
+  cfg.sessionProtocol = "DIRECT_STREAM";
+  cfg.hostOs = "windows";
+
+  bool viewOnlyState = false;
+  int toggleCount = 0;
+  int winKeyCount = 0;
+  int cadCount = 0;
+  int clipCount = 0;
+  int specialCount = 0;
+  HudOverlay hud;
+  HudCallbacks cb{};
+  cb.onToggleViewOnly = [&]() {
+    viewOnlyState = !viewOnlyState;
+    ++toggleCount;
+  };
+  cb.onSendWinKey = [&]() { ++winKeyCount; };
+  cb.onSendCtrlAltDel = [&]() { ++cadCount; };
+  cb.onSyncClipboard = [&]() { ++clipCount; };
+  cb.onSendSpecialAction = [&](uint8_t) { ++specialCount; };
+
+  assert(hud.create(owner, hInst, std::move(cb)));
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false, false, false, 0, false, false, "", false, false);
+  hud.openControlPanel();
+
+  assert(hud.hasPanelHitLabel(L"仅观看"));
+  assert(!hud.isViewOnlyForTest());
+  assert(!hud.isPanelItemSelectedForTest(L"仅观看"));
+  assert(hud.isPanelItemEnabledForTest(L"Win 键"));
+  assert(hud.isPanelItemEnabledForTest(L"Ctrl+Alt+Del"));
+  assert(hud.isPanelItemEnabledForTest(L"同步剪贴板"));
+
+  assert(hud.clickPanelItemForTest(L"仅观看"));
+  assert(toggleCount == 1);
+  assert(viewOnlyState);
+  assert(hud.isViewOnlyForTest());
+  assert(hud.isPanelOpen());
+  assert(hud.isPanelItemSelectedForTest(L"仅观看"));
+  assert(!hud.isPanelItemEnabledForTest(L"Win 键"));
+  assert(!hud.isPanelItemEnabledForTest(L"Ctrl+Alt+Del"));
+  assert(hud.isPanelItemEnabledForTest(L"同步剪贴板"));
+
+  // Disabled chips ignore clicks while clipboard sync keeps working.
+  assert(!hud.clickPanelItemForTest(L"Win 键"));
+  assert(!hud.clickPanelItemForTest(L"Ctrl+Alt+Del"));
+  assert(winKeyCount == 0 && cadCount == 0);
+  assert(hud.clickPanelItemForTest(L"同步剪贴板"));
+  assert(clipCount == 1);
+
+  // Android host chips also disable cleanly when view-only is active.
+  hud.openControlPanel();
+  cfg.hostOs = "android";
+  hud.updateState(cfg, ViewerTelemetry{}, 1080, 2400, true, false, false, false, {}, false, false, false, 0, false, false, "", false, true);
+  assert(!hud.isPanelItemEnabledForTest(L"返回"));
+  assert(!hud.isPanelItemEnabledForTest(L"主页"));
+  assert(!hud.isPanelItemEnabledForTest(L"多任务"));
+  assert(!hud.isPanelItemEnabledForTest(L"锁屏"));
+  assert(hud.isPanelItemEnabledForTest(L"同步剪贴板"));
+  assert(!hud.clickPanelItemForTest(L"返回"));
+  assert(specialCount == 0);
+
+  // Toggle back off re-enables chips.
+  assert(hud.clickPanelItemForTest(L"仅观看"));
+  assert(!hud.isViewOnlyForTest());
+  assert(hud.isPanelItemEnabledForTest(L"返回"));
+  assert(hud.isPanelItemEnabledForTest(L"锁屏"));
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 void testSoftwareRenderAndNv12Simd(bool headless) {
   using namespace ldq_viewer::stream;
 
@@ -3532,6 +3642,7 @@ int main(int argc, char** argv) {
     testFileTransferHudAndProtocolJson();
     testSessionEndedProtocolAndHud();
     testNetworkChannelConfigHudAndJson();
+    testViewOnlyHudAndInputBlocking();
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

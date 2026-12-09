@@ -45,6 +45,8 @@ class RdpAxHost {
   bool handleUpscaleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen);
   void notifyUpscaleFocusLost();
   bool setSmartSizing(bool enabled);
+  void setViewOnly(bool viewOnly);
+  bool isViewOnly() const { return viewOnly_; }
   void setDisplayPreferences(int width, int height, int scalePercent, bool dynamicResolution);
   void focusControl();
   void focusHostWindow();
@@ -109,6 +111,7 @@ class RdpAxHost {
   bool destroying_ = false;
   bool autoReconnecting_ = false;
   bool pendingConnect_ = false;
+  bool viewOnly_ = false;
 };
 
 }  // namespace ldq_viewer

@@ -11,6 +11,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     weak var streamClient: DirectStreamClient?
     var hudHitTest: ((NSPoint) -> Bool)?
     var isPanelOpenProvider: (() -> Bool)?
+    var isViewOnlyProvider: (() -> Bool)?
     var isInterceptActiveProvider: (() -> Bool)?
     var onFilesDropped: (([String]) -> Void)?
     var onLocalCursorActivity: (() -> Void)?
@@ -90,7 +91,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func resetCursorRects() {
-        let targetCursor = cursorHidden ? Self.invisibleCursor : activeNSCursor
+        let targetCursor: NSCursor = isInputBlocked() ? .arrow : (cursorHidden ? Self.invisibleCursor : activeNSCursor)
         addCursorRect(bounds, cursor: targetCursor)
     }
 
@@ -99,6 +100,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         pointerOverHud = overHud
         if overHud {
             super.cursorUpdate(with: event)
+            return
+        }
+        if isViewOnlyBlocked() {
+            NSCursor.arrow.set()
             return
         }
         (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
@@ -132,6 +137,17 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     // MARK: - Remote Cursor & Caret Updates
+
+    func refreshCursorAfterViewOnlyChange() {
+        window?.invalidateCursorRects(for: self)
+        if pointerInsideCanvas, !pointerOverHud, let win = window, win.isKeyWindow {
+            if isInputBlocked() {
+                NSCursor.arrow.set()
+            } else {
+                (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
+            }
+        }
+    }
 
     func invalidateLocalCursorMetricsCache() {
         lastLocalCursorMetricMs = 0
@@ -182,7 +198,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         if cursorHidden {
             cursorHidden = false
             window?.invalidateCursorRects(for: self)
-            if pointerInsideCanvas, !pointerOverHud, !panelIsBlockingInput(), let win = window, win.isKeyWindow {
+            if pointerInsideCanvas, !pointerOverHud, !isInputBlocked(), let win = window, win.isKeyWindow {
                 activeNSCursor.set()
             }
         }
@@ -237,7 +253,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                 hotSpot: NSPoint(x: layout.hotX, y: layout.hotY)
             )
             window?.invalidateCursorRects(for: self)
-            if pointerInsideCanvas, !pointerOverHud, !panelIsBlockingInput(), let win = window, win.isKeyWindow {
+            if pointerInsideCanvas, !pointerOverHud, !isInputBlocked(), let win = window, win.isKeyWindow {
                 activeNSCursor.set()
             }
         }
@@ -269,7 +285,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     func handleInterceptedCGKey(keyCode: UInt16, isDown: Bool, isRepeat: Bool) {
         _ = isRepeat
-        guard !panelIsBlockingInput(), let client = streamClient else { return }
+        guard !isInputBlocked(), let client = streamClient else { return }
         let swap = client.currentConfigSnapshot().swapCmdCtrl
         guard let sc = ViewerKeymap.macKeyCodeToWindowsScancode(keyCode: keyCode, swapCmdCtrl: swap) else {
             return
@@ -290,7 +306,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func mouseEntered(with event: NSEvent) {
         pointerInsideCanvas = true
-        pointerOverHud = panelIsBlockingInput() || pointHitsHud(event)
+        pointerOverHud = isInputBlocked() || pointHitsHud(event)
         invalidateLocalCursorMetricsCache()
         if let st = lastCursorState {
             applyRemoteCursorState(
@@ -302,8 +318,12 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         window?.invalidateCursorRects(for: self)
         if !pointerOverHud, let win = window, win.isKeyWindow {
             (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
+        } else if isViewOnlyBlocked(), !panelIsBlockingInput(), !pointHitsHud(event), let win = window, win.isKeyWindow {
+            NSCursor.arrow.set()
         }
-        forwardMouseMove(event)
+        if !isInputBlocked() {
+            forwardMouseMove(event)
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -317,7 +337,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         let wasInside = pointerInsideCanvas
         let wasOverHud = pointerOverHud
         pointerInsideCanvas = true
-        if panelIsBlockingInput() || pointHitsHud(event) {
+        if isInputBlocked() || pointHitsHud(event) {
             pointerOverHud = true
             return
         }
@@ -330,7 +350,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func mouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
-        pointerOverHud = panelIsBlockingInput()
+        pointerOverHud = isInputBlocked()
         guard !pointerOverHud else { return }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
@@ -340,7 +360,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func rightMouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
-        pointerOverHud = panelIsBlockingInput()
+        pointerOverHud = isInputBlocked()
         guard !pointerOverHud else { return }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
@@ -350,7 +370,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func otherMouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
-        pointerOverHud = panelIsBlockingInput()
+        pointerOverHud = isInputBlocked()
         guard !pointerOverHud else { return }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
@@ -360,31 +380,31 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        guard !isInputBlocked(), !pointHitsHud(event) else { return }
         onCanvasClicked?()
         forwardMouseButton(button: 1, isDown: true, event: event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        guard !isInputBlocked() else { return }
         forwardMouseButton(button: 1, isDown: false, event: event)
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        guard !isInputBlocked(), !pointHitsHud(event) else { return }
         onCanvasClicked?()
         forwardMouseButton(button: 2, isDown: true, event: event)
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        guard !isInputBlocked() else { return }
         forwardMouseButton(button: 2, isDown: false, event: event)
     }
 
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        guard !isInputBlocked(), !pointHitsHud(event) else { return }
         onCanvasClicked?()
         if let btn = mapOtherMouseButton(event.buttonNumber) {
             forwardMouseButton(button: btn, isDown: true, event: event)
@@ -392,14 +412,14 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        guard !panelIsBlockingInput() else { return }
+        guard !isInputBlocked() else { return }
         if let btn = mapOtherMouseButton(event.buttonNumber) {
             forwardMouseButton(button: btn, isDown: false, event: event)
         }
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard !panelIsBlockingInput(), !pointHitsHud(event) else { return }
+        guard !isInputBlocked(), !pointHitsHud(event) else { return }
         if event.phase == .ended || event.phase == .cancelled {
             scrollAccumX = 0
             scrollAccumY = 0
@@ -425,7 +445,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     // MARK: - Keyboard & Hybrid IME Input
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard !panelIsBlockingInput(),
+        guard !isInputBlocked(),
               let client = streamClient,
               window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
@@ -446,7 +466,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        guard !panelIsBlockingInput() else {
+        guard !isInputBlocked() else {
             super.flagsChanged(with: event)
             return
         }
@@ -454,7 +474,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard !panelIsBlockingInput(), let client = streamClient else {
+        guard !isInputBlocked(), let client = streamClient else {
             return
         }
         let mods = event.modifierFlags
@@ -496,7 +516,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func keyUp(with event: NSEvent) {
-        guard let client = streamClient else { return }
+        guard !isInputBlocked(), let client = streamClient else {
+            scancodeDownByMacKeyCode.removeValue(forKey: event.keyCode)
+            return
+        }
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == VirtualDisplayMath.injectedUnicodeEventUserDataTag {
             return
         }
@@ -522,7 +545,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         } else {
             return
         }
-        guard !text.isEmpty, !panelIsBlockingInput() else { return }
+        guard !text.isEmpty, !isInputBlocked() else { return }
         streamClient?.sendTextInput(text)
     }
 
@@ -642,6 +665,14 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         isPanelOpenProvider?() ?? false
     }
 
+    private func isViewOnlyBlocked() -> Bool {
+        isViewOnlyProvider?() ?? false
+    }
+
+    private func isInputBlocked() -> Bool {
+        panelIsBlockingInput() || isViewOnlyBlocked()
+    }
+
     private func pointHitsHud(_ event: NSEvent) -> Bool {
         guard let hudHitTest else { return false }
         let pt = convert(event.locationInWindow, from: nil)
@@ -681,6 +712,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     private func syncModifierKeyChange(keyCode: UInt16, flagsRaw: UInt64) {
+        guard !isInputBlocked() else { return }
         guard let client = streamClient,
               let newDown = ViewerKeymap.modifierKeyIsDown(keyCode: keyCode, modifierFlagsRawValue: flagsRaw) else {
             return
