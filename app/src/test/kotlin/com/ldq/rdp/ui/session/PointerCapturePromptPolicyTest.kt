@@ -442,6 +442,16 @@ class PointerCapturePromptPolicyTest {
       standaloneAccessoryFallbackVisible = true,
     )
     assertEquals(120, resolveFloatingBottomInsetPx(baseBottomInsetPx = 48, imeBottomPx = 0, accessoryBarHeightPx = 120, accessoryRevealFraction = fallbackReveal))
+    assertEquals(
+      820,
+      resolveFloatingBottomInsetPx(
+        baseBottomInsetPx = 48,
+        imeBottomPx = 0,
+        accessoryBarHeightPx = 0,
+        accessoryRevealFraction = 0f,
+        pcKeyboardBottomPx = 820,
+      ),
+    )
     assertEquals(0, resolveFloatingBottomInsetPx(baseBottomInsetPx = -10, imeBottomPx = -5, accessoryBarHeightPx = -20))
   }
 

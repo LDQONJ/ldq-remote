@@ -18,6 +18,7 @@ import android.util.LruCache
 import android.view.Surface
 import androidx.core.graphics.createBitmap
 import com.ldq.rdp.input.RdpScancode
+import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
@@ -932,6 +933,18 @@ class DirectStreamEngine(
 
   override fun sendKey(key: RdpScancode, isDown: Boolean) {
     val payload = DirectStreamProtocol.encodeKeyEvent(key.code, isDown, key.extended)
+    sendExecutor.execute { sendPacketSync(DirectStreamProtocol.MSG_KEY_EVENT, payload) }
+  }
+
+  override fun sendKeyWithNumLock(key: RdpScancode, isDown: Boolean, numLockOn: Boolean?) {
+    val hasNumLock = isDown && numLockOn != null && WindowsScancodeMap.isNumpadDigitOrDecimal(key)
+    val payload = DirectStreamProtocol.encodeKeyEvent(
+      scancode = key.code,
+      isDown = isDown,
+      extended = key.extended,
+      hasNumLock = hasNumLock,
+      numLockOn = numLockOn == true,
+    )
     sendExecutor.execute { sendPacketSync(DirectStreamProtocol.MSG_KEY_EVENT, payload) }
   }
 

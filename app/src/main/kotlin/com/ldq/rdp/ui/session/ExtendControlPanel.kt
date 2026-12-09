@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.DirectStreamProtocol
@@ -107,6 +108,8 @@ internal fun ExtendControlPanelOverlay(
   isConnected: Boolean,
   stats: ConnectionStats,
   keyboardActive: Boolean,
+  preferredScreenKeyboard: PreferredScreenKeyboard = PreferredScreenKeyboard.SYSTEM,
+  onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit = {},
   showStatsHud: Boolean,
   mouseSensitivity: Float,
   anchorXFraction: Float = 1.0f,
@@ -674,6 +677,28 @@ internal fun ExtendControlPanelOverlay(
                       )
                     }
                   }
+                }
+
+                PanelSectionCard(title = "屏幕键盘") {
+                  SegmentedControl(
+                    options = listOf("系统键盘", "电脑键盘"),
+                    selectedIndex = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) 1 else 0,
+                    onSelect = { idx ->
+                      onSelectPreferredScreenKeyboard(
+                        if (idx == 1) PreferredScreenKeyboard.PC else PreferredScreenKeyboard.SYSTEM,
+                      )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                  )
+                  Text(
+                    text = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) {
+                      "点击悬浮键盘按钮时弹出内置电脑键盘（完整物理键位与多指组合键，可随时一键切回系统输入法）"
+                    } else {
+                      "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏（适合直接输入中文）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                  )
                 }
 
                 PanelSectionCard(title = "交互保护") {

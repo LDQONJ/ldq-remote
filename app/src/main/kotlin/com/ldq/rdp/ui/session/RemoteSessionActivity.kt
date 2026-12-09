@@ -169,19 +169,25 @@ import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.input.AccessoryKeyAction
 import com.ldq.rdp.input.AccessoryKeyController
 import com.ldq.rdp.input.AccessoryKeyTiming
+import com.ldq.rdp.input.ActiveScreenKeyboardMode
 import com.ldq.rdp.input.CustomShortcutCatalog
 import com.ldq.rdp.input.CustomShortcutItem
 import com.ldq.rdp.input.ConnectedPeripheral
 import com.ldq.rdp.input.ImeViewportPanCalculator
+import com.ldq.rdp.input.PcKeyboardVisualState
 import com.ldq.rdp.input.PointerCaptureController
+import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.input.RdpInputSessionBridge
 import com.ldq.rdp.input.SoftKeyboardDispatcher
 import com.ldq.rdp.input.SoftKeyboardHeldModifiers
 import com.ldq.rdp.input.TouchpadMouseButtonRouter
+import com.ldq.rdp.input.VirtualPcKeyboardController
 import com.ldq.rdp.input.VirtualTouchpadController
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.input.rememberConnectedPeripherals
+import com.ldq.rdp.input.resolveEffectiveKeyboardPanPhase
+import com.ldq.rdp.input.resolveTargetScreenKeyboardMode
 import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
@@ -279,7 +285,10 @@ class RemoteSessionActivity : ComponentActivity() {
   private val hasOverlayPermissionState = mutableStateOf(false)
   private val multiControlEnabledState = mutableStateOf(false)
   private val liveCursorState = mutableStateOf(CursorVisualState(visible = false))
-  private val softKeyboardActiveState = mutableStateOf(false)
+  private val activeKeyboardModeState = mutableStateOf(ActiveScreenKeyboardMode.NONE)
+  private val preferredScreenKeyboardState = mutableStateOf(PreferredScreenKeyboard.SYSTEM)
+  private val pcKeyboardPortraitExpandedState = mutableStateOf(false)
+  private val pcKeyboardVisualState = mutableStateOf(PcKeyboardVisualState())
   private val heldModifiersState = mutableStateOf(SoftKeyboardHeldModifiers())
   private val imeComposingTextState = mutableStateOf("")
   private val customShortcutsState = mutableStateOf<List<CustomShortcutItem>>(CustomShortcutCatalog.defaultShortcuts())
@@ -288,6 +297,8 @@ class RemoteSessionActivity : ComponentActivity() {
   private val uiPrefs by lazy {
     getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
   }
+  private val isAnySoftKeyboardActive: Boolean
+    get() = activeKeyboardModeState.value != ActiveScreenKeyboardMode.NONE
   private val accessoryKeyController by lazy {
     AccessoryKeyController(
       sendKey = { sc, isDown -> if (!isEffectiveViewOnly()) engine.sendKey(sc, isDown) },
@@ -299,6 +310,23 @@ class RemoteSessionActivity : ComponentActivity() {
       },
       onHeldModifiersChanged = { next ->
         heldModifiersState.value = next
+      },
+    )
+  }
+  private val pcKeyboardController by lazy {
+    VirtualPcKeyboardController(
+      sendKey = { sc, isDown, numLockOn ->
+        if (!isEffectiveViewOnly()) {
+          engine.sendKeyWithNumLock(sc, isDown, numLockOn)
+        }
+      },
+      onCtrlAltDel = {
+        if (!isEffectiveViewOnly()) {
+          engine.sendCtrlAltDel()
+        }
+      },
+      onStateChanged = { next ->
+        pcKeyboardVisualState.value = next
       },
     )
   }
@@ -359,12 +387,43 @@ class RemoteSessionActivity : ComponentActivity() {
     }
   }
 
+  private fun setActiveKeyboardMode(mode: ActiveScreenKeyboardMode) {
+    val activeProfile = if (::session.isInitialized) session.profileFlow.value else if (::profile.isInitialized) profile else null
+    val effectiveTarget = when {
+      mode != ActiveScreenKeyboardMode.NONE && isEffectiveViewOnly() -> ActiveScreenKeyboardMode.NONE
+      mode == ActiveScreenKeyboardMode.PC_KEYBOARD && activeProfile?.isAndroidHost == true ->
+        ActiveScreenKeyboardMode.SYSTEM_IME
+      else -> mode
+    }
+    val prev = activeKeyboardModeState.value
+    if (prev == effectiveTarget) {
+      when (effectiveTarget) {
+        ActiveScreenKeyboardMode.SYSTEM_IME -> surfaceView?.setSoftKeyboardActive(true)
+        ActiveScreenKeyboardMode.PC_KEYBOARD -> surfaceView?.setVirtualPcKeyboardActive(true)
+        ActiveScreenKeyboardMode.NONE -> Unit
+      }
+      return
+    }
+    if (prev == ActiveScreenKeyboardMode.SYSTEM_IME || effectiveTarget != ActiveScreenKeyboardMode.SYSTEM_IME) {
+      accessoryKeyController.releaseAll()
+      heldModifiersState.value = SoftKeyboardHeldModifiers()
+      imeComposingTextState.value = ""
+      surfaceView?.setSoftKeyboardActive(false)
+    }
+    if (prev == ActiveScreenKeyboardMode.PC_KEYBOARD || effectiveTarget != ActiveScreenKeyboardMode.PC_KEYBOARD) {
+      pcKeyboardController.releaseAll()
+      surfaceView?.setVirtualPcKeyboardActive(false)
+    }
+    activeKeyboardModeState.value = effectiveTarget
+    when (effectiveTarget) {
+      ActiveScreenKeyboardMode.SYSTEM_IME -> surfaceView?.setSoftKeyboardActive(true)
+      ActiveScreenKeyboardMode.PC_KEYBOARD -> surfaceView?.setVirtualPcKeyboardActive(true)
+      ActiveScreenKeyboardMode.NONE -> Unit
+    }
+  }
+
   private fun disableSoftKeyboardForViewOnly() {
-    softKeyboardActiveState.value = false
-    accessoryKeyController.releaseAll()
-    heldModifiersState.value = SoftKeyboardHeldModifiers()
-    imeComposingTextState.value = ""
-    surfaceView?.setSoftKeyboardActive(false)
+    setActiveKeyboardMode(ActiveScreenKeyboardMode.NONE)
   }
 
   private fun applyEffectiveViewOnly(enabled: Boolean) {
@@ -390,6 +449,10 @@ class RemoteSessionActivity : ComponentActivity() {
     profileRepository = ProfileRepository(this)
     customShortcutsState.value =
       CustomShortcutCatalog.decode(uiPrefs.getString(KEY_CUSTOM_IME_SHORTCUTS, null))
+    preferredScreenKeyboardState.value =
+      PreferredScreenKeyboard.fromStorage(uiPrefs.getString(KEY_PREFERRED_SCREEN_KEYBOARD, null))
+    pcKeyboardPortraitExpandedState.value =
+      uiPrefs.getBoolean(KEY_PC_KEYBOARD_PORTRAIT_EXPANDED, false)
     val extendRequested = intent.getBooleanExtra(EXTRA_EXTEND_MODE, false)
     val resumeActive = intent.getBooleanExtra(EXTRA_RESUME_ACTIVE, false)
     val requestedSessionId = intent.getStringExtra(EXTRA_SESSION_ID)?.takeIf { it.isNotBlank() }
@@ -556,7 +619,10 @@ class RemoteSessionActivity : ComponentActivity() {
         val androidKeepUnlocked by session.androidKeepUnlockedFlow.collectAsStateWithLifecycle()
         val androidDimScreen by session.androidDimScreenFlow.collectAsStateWithLifecycle()
         val renderedTransitionSnapshotId by renderedTransitionSnapshotIdState
-        val softKeyboardActive by softKeyboardActiveState
+        val activeKeyboardMode by activeKeyboardModeState
+        val preferredScreenKeyboard by preferredScreenKeyboardState
+        val pcKeyboardPortraitExpanded by pcKeyboardPortraitExpandedState
+        val pcKeyboardVisual by pcKeyboardVisualState
         val heldModifiers by heldModifiersState
         val imeComposingText by imeComposingTextState
         val customShortcuts by customShortcutsState
@@ -660,7 +726,11 @@ class RemoteSessionActivity : ComponentActivity() {
           isPortraitOrientation = isPortraitOrientation,
           hasOverlayPermission = hasOverlayPerm,
           overlayRegistry = overlayBoundsRegistry,
-          softKeyboardActive = softKeyboardActive,
+          activeKeyboardMode = activeKeyboardMode,
+          preferredScreenKeyboard = preferredScreenKeyboard,
+          pcKeyboardController = pcKeyboardController,
+          pcKeyboardVisualState = pcKeyboardVisual,
+          pcKeyboardPortraitExpanded = pcKeyboardPortraitExpanded,
           heldModifiers = heldModifiers,
           accessoryKeyController = accessoryKeyController,
           imeComposingText = imeComposingText,
@@ -672,12 +742,23 @@ class RemoteSessionActivity : ComponentActivity() {
           onSendMouseButton = { button, isDown ->
             if (!isEffectiveViewOnly()) {
               RdpInputSessionBridge.notifyPointerInteraction()
-              engine.sendPointerButton(
-                button = button,
-                isDown = isDown,
-                x = pointerController.cursorX,
-                y = pointerController.cursorY,
-              )
+              if (isDown) {
+                pcKeyboardController.onPointerButtonDown()
+                engine.sendPointerButton(
+                  button = button,
+                  isDown = true,
+                  x = pointerController.cursorX,
+                  y = pointerController.cursorY,
+                )
+              } else {
+                engine.sendPointerButton(
+                  button = button,
+                  isDown = false,
+                  x = pointerController.cursorX,
+                  y = pointerController.cursorY,
+                )
+                pcKeyboardController.onPointerButtonUp()
+              }
             }
           },
           onSetExternalPrimaryButtonHeld = { held ->
@@ -702,20 +783,39 @@ class RemoteSessionActivity : ComponentActivity() {
             }
           },
           onToggleSoftKeyboard = { enable ->
-            if (enable && isEffectiveViewOnly()) {
-              disableSoftKeyboardForViewOnly()
-              return@RemoteSessionScreen
+            if (!enable || isEffectiveViewOnly()) {
+              setActiveKeyboardMode(ActiveScreenKeyboardMode.NONE)
+            } else {
+              val isAndroid = session.profileFlow.value.isAndroidHost
+              setActiveKeyboardMode(
+                resolveTargetScreenKeyboardMode(
+                  isAndroidHost = isAndroid,
+                  preferred = preferredScreenKeyboardState.value,
+                ),
+              )
             }
-            softKeyboardActiveState.value = enable
-            if (!enable) {
-              accessoryKeyController.releaseAll()
-              heldModifiersState.value = SoftKeyboardHeldModifiers()
-              imeComposingTextState.value = ""
+          },
+          onSwitchKeyboardMode = { targetMode ->
+            setActiveKeyboardMode(targetMode)
+          },
+          onSelectPreferredScreenKeyboard = { nextPreferred ->
+            preferredScreenKeyboardState.value = nextPreferred
+            uiPrefs.edit().putString(KEY_PREFERRED_SCREEN_KEYBOARD, nextPreferred.storageValue).apply()
+            if (isAnySoftKeyboardActive && !session.profileFlow.value.isAndroidHost) {
+              setActiveKeyboardMode(
+                resolveTargetScreenKeyboardMode(
+                  isAndroidHost = false,
+                  preferred = nextPreferred,
+                ),
+              )
             }
-            surfaceView?.setSoftKeyboardActive(enable)
+          },
+          onTogglePcKeyboardPortraitExpanded = { expanded ->
+            pcKeyboardPortraitExpandedState.value = expanded
+            uiPrefs.edit().putBoolean(KEY_PC_KEYBOARD_PORTRAIT_EXPANDED, expanded).apply()
           },
           onRestoreSoftKeyboardFocus = {
-            if (softKeyboardActiveState.value && !isEffectiveViewOnly()) {
+            if (activeKeyboardModeState.value == ActiveScreenKeyboardMode.SYSTEM_IME && !isEffectiveViewOnly()) {
               surfaceView?.setSoftKeyboardActive(true)
             }
           },
@@ -768,6 +868,15 @@ class RemoteSessionActivity : ComponentActivity() {
                     accessoryKeyController.flushPendingModifiers()
                   }
                 },
+                onPointerButtonChanged = { isDown ->
+                  if (isDown) {
+                    if (!isEffectiveViewOnly()) {
+                      pcKeyboardController.onPointerButtonDown()
+                    }
+                  } else {
+                    pcKeyboardController.onPointerButtonUp()
+                  }
+                },
                 onSurfaceAttached = {
                   RemoteSessionCoordinator.completeFloatingOverlayHandoff(session.sessionId)
                 },
@@ -796,8 +905,10 @@ class RemoteSessionActivity : ComponentActivity() {
                 if (curExtendState.enabled) {
                   sv.setTabletMultiTouchMode(curExtendState.touchTab == 0 && curExtendState.tabletMultiTouch && !curExtendState.virtualMouse)
                 }
-                if (softKeyboardActiveState.value && !curViewOnly) {
-                  sv.setSoftKeyboardActive(true)
+                when (activeKeyboardModeState.value) {
+                  ActiveScreenKeyboardMode.SYSTEM_IME -> if (!curViewOnly) sv.setSoftKeyboardActive(true)
+                  ActiveScreenKeyboardMode.PC_KEYBOARD -> if (!curViewOnly) sv.setVirtualPcKeyboardActive(true)
+                  ActiveScreenKeyboardMode.NONE -> Unit
                 }
               }
           },
@@ -821,18 +932,18 @@ class RemoteSessionActivity : ComponentActivity() {
             localTextInputFocused = focused
             if (focused && !wasFocused) {
               RdpInputSessionBridge.releaseAllModifiers()
-            } else if (!focused && wasFocused && !softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+            } else if (!focused && wasFocused && !isAnySoftKeyboardActive && !isRemoteKeyboardBlockedByUi()) {
               surfaceView?.post {
-                if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+                if (!isAnySoftKeyboardActive && !isRemoteKeyboardBlockedByUi()) {
                   surfaceView?.requestFocus()
                 }
               }
             }
           },
           onRestoreCanvasFocus = {
-            if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+            if (!isAnySoftKeyboardActive && !isRemoteKeyboardBlockedByUi()) {
               surfaceView?.post {
-                if (!softKeyboardActiveState.value && !isRemoteKeyboardBlockedByUi()) {
+                if (!isAnySoftKeyboardActive && !isRemoteKeyboardBlockedByUi()) {
                   surfaceView?.requestFocus()
                 }
               }
@@ -1143,6 +1254,7 @@ class RemoteSessionActivity : ComponentActivity() {
     RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
     if (::session.isInitialized) {
       accessoryKeyController.releaseAll()
+      pcKeyboardController.releaseAll()
       if (!session.isFloatingFlow.value) {
         engine.setForeground(false)
       }
@@ -1157,6 +1269,7 @@ class RemoteSessionActivity : ComponentActivity() {
     if (!::session.isInitialized) return
     if (!hasFocus) {
       accessoryKeyController.releaseAll()
+      pcKeyboardController.releaseAll()
     }
     RdpInputSessionBridge.updateWindowFocus(hasFocus)
     RemoteSessionCoordinator.onFullscreenSessionFocused(session.sessionId, hasFocus = hasFocus)
@@ -1169,7 +1282,7 @@ class RemoteSessionActivity : ComponentActivity() {
         profile.usePointerCapture &&
         engine.sessionState.value is RdpSessionState.Connected &&
         surfaceView?.isUserReleasedCapture() != true &&
-        !softKeyboardActiveState.value
+        !isAnySoftKeyboardActive
       ) {
         surfaceView?.post {
           surfaceView?.requestPointerCaptureIfEligible("window_focus")
@@ -1214,6 +1327,7 @@ class RemoteSessionActivity : ComponentActivity() {
     debugNetemReceiver = null
     if (::session.isInitialized) {
       accessoryKeyController.releaseAll()
+      pcKeyboardController.releaseAll()
       engine.setSurfaceFrameRenderedListener(null)
       RemoteSessionCoordinator.detachFullscreenHost(fullscreenHostCallback)
       RdpInputSessionBridge.detachSession(engine)
@@ -1298,7 +1412,8 @@ class RemoteSessionActivity : ComponentActivity() {
     val canDrawOverlay = Settings.canDrawOverlays(this)
     if (!canDrawOverlay) {
       accessoryKeyController.releaseAll()
-      if (softKeyboardActiveState.value) {
+      pcKeyboardController.releaseAll()
+      if (isAnySoftKeyboardActive) {
         disableSoftKeyboardForViewOnly()
       }
       if (showNoPermissionNotice) {
@@ -1314,7 +1429,8 @@ class RemoteSessionActivity : ComponentActivity() {
         return@captureFullscreenSnapshotForFloating
       }
       accessoryKeyController.releaseAll()
-      if (softKeyboardActiveState.value) {
+      pcKeyboardController.releaseAll()
+      if (isAnySoftKeyboardActive) {
         disableSoftKeyboardForViewOnly()
       }
       RemoteSessionCoordinator.setPausedSessionBackdrop(session.sessionId, snapshot)
@@ -1606,6 +1722,8 @@ class RemoteSessionActivity : ComponentActivity() {
     private const val EXTRA_EXTEND_PREFERRED_ROUTE = "extend_preferred_route"
     private const val EXTRA_EXTEND_PREFERRED_ADDR = "extend_preferred_addr"
     private const val KEY_CUSTOM_IME_SHORTCUTS = "custom_ime_shortcuts_v1"
+    private const val KEY_PREFERRED_SCREEN_KEYBOARD = "preferred_screen_keyboard"
+    private const val KEY_PC_KEYBOARD_PORTRAIT_EXPANDED = "pc_keyboard_portrait_expanded"
     private const val ACTION_DEBUG_SET_NETEM = "com.ldq.rdp.DEBUG_SET_NETEM"
     private const val FLOATING_SNAPSHOT_COPY_TIMEOUT_MS = 90L
     private const val FULLSCREEN_BRIDGE_SETTLE_DELAY_MS = 85L
@@ -1707,7 +1825,11 @@ private fun RemoteSessionScreen(
   isPortraitOrientation: Boolean,
   hasOverlayPermission: Boolean,
   overlayRegistry: OverlayBoundsRegistry,
-  softKeyboardActive: Boolean,
+  activeKeyboardMode: ActiveScreenKeyboardMode,
+  preferredScreenKeyboard: PreferredScreenKeyboard,
+  pcKeyboardController: VirtualPcKeyboardController,
+  pcKeyboardVisualState: PcKeyboardVisualState,
+  pcKeyboardPortraitExpanded: Boolean,
   heldModifiers: SoftKeyboardHeldModifiers,
   accessoryKeyController: AccessoryKeyController,
   imeComposingText: String,
@@ -1726,6 +1848,9 @@ private fun RemoteSessionScreen(
   ) -> Unit,
   surfaceViewWindowOffsetProvider: () -> Pair<Float, Float>,
   onToggleSoftKeyboard: (Boolean) -> Unit,
+  onSwitchKeyboardMode: (ActiveScreenKeyboardMode) -> Unit,
+  onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit,
+  onTogglePcKeyboardPortraitExpanded: (Boolean) -> Unit,
   onRestoreSoftKeyboardFocus: () -> Unit,
   onUpdateCustomShortcuts: (List<CustomShortcutItem>) -> Unit,
   onEnsurePointerCapture: () -> Unit,
@@ -1942,6 +2067,8 @@ private fun RemoteSessionScreen(
     val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(imeDensity).toFloat()
     val imeSourceBottomPx = WindowInsets.imeAnimationSource.getBottom(imeDensity).toFloat()
     val imeVisible = imeBottomPx > 0f
+    val softKeyboardActive = activeKeyboardMode != ActiveScreenKeyboardMode.NONE
+    val systemImeModeActive = activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME
     val isSessionEndedOrError = sessionState is RdpSessionState.Disconnected || sessionState is RdpSessionState.Error
 
     BackHandler(enabled = !showFileTransferPage) {
@@ -2004,13 +2131,37 @@ private fun RemoteSessionScreen(
       prevImeBottomPx = prevImeBottomPx,
     )
     val imeEngaged = imeVisible || imePhase.isOpening
+    val pcKeyboardEngaged =
+      activeKeyboardMode == ActiveScreenKeyboardMode.PC_KEYBOARD &&
+        !profile.isAndroidHost &&
+        !toolbarExpanded &&
+        !viewOnly &&
+        !showFileTransferPage
+    var rememberedPcKeyboardHeightPx by remember { mutableIntStateOf(0) }
+    val defaultPcKeyboardHeightPx = with(imeDensity) { 276.dp.roundToPx() }
+    val currentPcKeyboardHeightPx =
+      (rememberedPcKeyboardHeightPx.takeIf { it > 0 } ?: defaultPcKeyboardHeightPx).toFloat()
+    val pcKeyboardRevealAnim = remember { Animatable(0f) }
+    LaunchedEffect(pcKeyboardEngaged) {
+      if (pcKeyboardEngaged) {
+        pcKeyboardRevealAnim.animateTo(
+          targetValue = 1f,
+          animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        )
+      } else if (pcKeyboardRevealAnim.value > 0f) {
+        pcKeyboardRevealAnim.animateTo(
+          targetValue = 0f,
+          animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        )
+      }
+    }
     var standaloneAccessoryFallbackVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(softKeyboardActive, imeVisible, imePhase.isOpening, imePhase.isClosing) {
-      if (!softKeyboardActive || imeVisible || imePhase.isOpening || imePhase.isClosing) {
+    LaunchedEffect(systemImeModeActive, imeVisible, imePhase.isOpening, imePhase.isClosing) {
+      if (!systemImeModeActive || imeVisible || imePhase.isOpening || imePhase.isClosing) {
         standaloneAccessoryFallbackVisible = false
       } else {
         delay(320L)
-        if (softKeyboardActive && !imeVisible && !imePhase.isOpening && !imePhase.isClosing) {
+        if (systemImeModeActive && !imeVisible && !imePhase.isOpening && !imePhase.isClosing) {
           standaloneAccessoryFallbackVisible = true
         }
       }
@@ -2028,6 +2179,15 @@ private fun RemoteSessionScreen(
     } else {
       rememberedPcBarHeightPx.takeIf { it > 0 }?.toFloat() ?: defaultPcBarHeightPx.toFloat()
     }
+    val effectivePanPhase = resolveEffectiveKeyboardPanPhase(
+      imePhase = imePhase,
+      imeVisible = imeVisible,
+      imeAccessoryBarHeightPx = effectivePcBarHeightPx,
+      pcKeyboardEngaged = pcKeyboardEngaged,
+      pcKeyboardHeightPx = currentPcKeyboardHeightPx,
+      pcKeyboardRevealProgress = pcKeyboardRevealAnim.value,
+    )
+    val anyKeyboardEngaged = imeEngaged || pcKeyboardEngaged
 
     BoxWithConstraints(
       modifier = Modifier.fillMaxSize(),
@@ -2058,21 +2218,21 @@ private fun RemoteSessionScreen(
         desktopWidth = remoteWidth,
         desktopHeight = remoteHeight,
       )
-      val computedMaxPanPx = if (imePhase.isOpening || imePhase.isClosing) {
+      val computedMaxPanPx = if (effectivePanPhase.isOpening || effectivePanPhase.isClosing) {
         ImeViewportPanCalculator.computeMaxPanPx(
           containerHeightPx = chPx,
           desktopRectTopPx = desktopRect.topPx,
           desktopRectHeightPx = desktopRect.heightPx,
-          imeBottomPx = imePhase.fullImeHeightPx,
-          pcBarHeightPx = effectivePcBarHeightPx,
+          imeBottomPx = effectivePanPhase.fullBottomPx,
+          pcBarHeightPx = effectivePanPhase.extraBarHeightPx,
           topSafePx = topSafePx,
         )
       } else {
         0f
       }
-      val cursorSnapshot = if (imeEngaged) liveCursorProvider() else null
+      val cursorSnapshot = if (anyKeyboardEngaged) liveCursorProvider() else null
       val activeCursor = cursorSnapshot?.takeIf { it.x > 0 || it.y > 0 }
-      val autoPanPx = if (imePhase.isOpening) {
+      val autoPanPx = if (effectivePanPhase.isOpening) {
         val anchor = ImeViewportPanCalculator.resolveFocusAnchor(
           caretValid = caretState.valid,
           caretY = caretState.y,
@@ -2082,53 +2242,55 @@ private fun RemoteSessionScreen(
           fallbackCursorY = fallbackCursorYProvider(),
           remoteHeight = remoteHeight,
         )
-        val allowHysteresis = hasSettledOpen && !imePhase.isAnimating
+        val allowHysteresis = hasSettledOpen && !effectivePanPhase.isAnimating
         ImeViewportPanCalculator.computeTargetPanPx(
           containerHeightPx = chPx,
           desktopRectTopPx = desktopRect.topPx,
           desktopRectHeightPx = desktopRect.heightPx,
           cursorY = anchor.y,
           desktopHeight = anchor.desktopHeight,
-          imeBottomPx = imePhase.fullImeHeightPx,
-          pcBarHeightPx = effectivePcBarHeightPx,
+          imeBottomPx = effectivePanPhase.fullBottomPx,
+          pcBarHeightPx = effectivePanPhase.extraBarHeightPx,
           currentPanPx = trackedAutoPanPx,
           clearancePx = clearancePx,
           topSafePx = topSafePx,
           forceRecenter = !allowHysteresis || (!wasCaretValid && caretState.valid),
         )
-      } else if (imePhase.isClosing) {
+      } else if (effectivePanPhase.isClosing) {
         currentAutoPanPx.coerceIn(0f, computedMaxPanPx)
       } else {
         0f
       }
       val desiredRestingPanPx = when {
-        imePhase.isOpening -> (autoPanPx + manualPanDeltaPx).coerceIn(0f, computedMaxPanPx)
-        imePhase.isClosing -> lastOpenRestingPanPx.coerceAtLeast(0f)
+        effectivePanPhase.isOpening -> (autoPanPx + manualPanDeltaPx).coerceIn(0f, computedMaxPanPx)
+        effectivePanPhase.isClosing -> lastOpenRestingPanPx.coerceAtLeast(0f)
         else -> 0f
       }
 
       LaunchedEffect(
         imeVisible,
         imeBottomPx,
-        imePhase.isOpening,
-        imePhase.isClosing,
-        imePhase.isAnimating,
-        imePhase.fullImeHeightPx,
+        systemImeModeActive,
+        pcKeyboardEngaged,
+        effectivePanPhase.isOpening,
+        effectivePanPhase.isClosing,
+        effectivePanPhase.isAnimating,
+        effectivePanPhase.fullBottomPx,
         autoPanPx,
         desiredRestingPanPx,
         computedMaxPanPx,
         caretState.valid,
       ) {
         prevImeBottomPx = imeBottomPx
-        if (imePhase.isOpening && imePhase.fullImeHeightPx > 0f) {
-          lastOpenImeHeightPx = imePhase.fullImeHeightPx
+        if (effectivePanPhase.isOpening && effectivePanPhase.fullBottomPx > 0f) {
+          lastOpenImeHeightPx = effectivePanPhase.fullBottomPx
           lastOpenRestingPanPx = desiredRestingPanPx
-          if (imePhase.isAnimating) {
+          if (effectivePanPhase.isAnimating) {
             hadOsAnimatedIme = true
           } else {
             hasSettledOpen = true
           }
-        } else if (imePhase.isClosing) {
+        } else if (effectivePanPhase.isClosing) {
           hadOsAnimatedIme = true
           hasSettledOpen = false
         }
@@ -2136,12 +2298,12 @@ private fun RemoteSessionScreen(
         maxPanPx = computedMaxPanPx
         currentAutoPanPx = autoPanPx
         currentTargetPanPx = desiredRestingPanPx
-        wasCaretValid = imeEngaged && caretState.valid
+        wasCaretValid = anyKeyboardEngaged && caretState.valid
 
-        if (wasImeVisible && !imeVisible && !imePhase.isOpening && !showShortcutEditor && !showPortForwardDialog && !showFileTransferPage) {
-          if (softKeyboardActive) {
-            onToggleSoftKeyboard(false)
-          }
+        if (wasImeVisible && !imeVisible && !imePhase.isOpening && systemImeModeActive && !showShortcutEditor && !showPortForwardDialog && !showFileTransferPage) {
+          onToggleSoftKeyboard(false)
+        }
+        if (!effectivePanPhase.isOpening && !effectivePanPhase.isClosing) {
           trackedAutoPanPx = 0f
           manualPanDeltaPx = 0f
           maxPanPx = 0f
@@ -2151,22 +2313,17 @@ private fun RemoteSessionScreen(
           lastOpenRestingPanPx = 0f
           wasCaretValid = false
           hasSettledOpen = false
-        } else if (!imeVisible && !imePhase.isOpening && !imePhase.isClosing) {
-          lastOpenImeHeightPx = 0f
-          lastOpenRestingPanPx = 0f
-          wasCaretValid = false
-          hasSettledOpen = false
         }
         wasImeVisible = imeVisible
       }
 
-      LaunchedEffect(imeVisible, caretState, desiredRestingPanPx, computedMaxPanPx) {
-        if (imeVisible) {
+      LaunchedEffect(effectivePanPhase.isVisible, caretState, desiredRestingPanPx, computedMaxPanPx) {
+        if (effectivePanPhase.isVisible) {
           Log.i(
             "LdqCaret",
             "pan target=$desiredRestingPanPx auto=$autoPanPx manual=$manualPanDeltaPx max=$computedMaxPanPx " +
-              "ime=$imeBottomPx/${imePhase.fullImeHeightPx} prog=${imePhase.progress} anim=${imePhase.isAnimating} " +
-              "bar=$effectivePcBarHeightPx caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
+              "bottom=${effectivePanPhase.fullBottomPx} prog=${effectivePanPhase.progress} anim=${effectivePanPhase.isAnimating} " +
+              "bar=${effectivePanPhase.extraBarHeightPx} caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
               "cursor=(${cursorSnapshot?.visible},${cursorSnapshot?.y}/${cursorSnapshot?.desktopHeight}) " +
               "fallbackY=${fallbackCursorYProvider()}",
           )
@@ -2174,16 +2331,16 @@ private fun RemoteSessionScreen(
       }
 
       LaunchedEffect(
-        imePhase.isOpening,
-        imePhase.isClosing,
-        imePhase.isAnimating,
+        effectivePanPhase.isOpening,
+        effectivePanPhase.isClosing,
+        effectivePanPhase.isAnimating,
         desiredRestingPanPx,
       ) {
         when {
-          imePhase.isOpening -> {
+          effectivePanPhase.isOpening -> {
             if (!hasStartedOpenPan) {
               hasStartedOpenPan = true
-              if (imePhase.isAnimating) {
+              if (effectivePanPhase.isAnimating) {
                 panAnimatable.snapTo(desiredRestingPanPx)
               } else {
                 panAnimatable.animateTo(
@@ -2198,7 +2355,7 @@ private fun RemoteSessionScreen(
               )
             }
           }
-          imePhase.isClosing -> {
+          effectivePanPhase.isClosing -> {
             hasStartedOpenPan = true
           }
           else -> {
@@ -2217,9 +2374,10 @@ private fun RemoteSessionScreen(
         }
       }
 
-      val snapBaseOnFirstFrame = imePhase.isOpening && imePhase.isAnimating && !hasStartedOpenPan
+      val snapBaseOnFirstFrame = effectivePanPhase.isOpening && effectivePanPhase.isAnimating && !hasStartedOpenPan
       val effectiveImeProgress = when {
-        imeVisible || imePhase.isOpening -> imePhase.progress
+        effectivePanPhase.isVisible || effectivePanPhase.isOpening || effectivePanPhase.isClosing ->
+          effectivePanPhase.progress
         hadOsAnimatedIme -> 0f
         else -> 1f
       }
@@ -2570,9 +2728,25 @@ private fun RemoteSessionScreen(
       )
     }
 
+    val showAccessoryBar =
+      (systemImeModeActive || ((imeEngaged || imePhase.isClosing) && !pcKeyboardEngaged)) &&
+        !toolbarExpanded &&
+        !viewOnly &&
+        !showFileTransferPage
+    val showPcKeyboard =
+      (pcKeyboardEngaged || pcKeyboardRevealAnim.value > 0.001f) &&
+        !toolbarExpanded &&
+        !viewOnly &&
+        !showFileTransferPage
+
     if (!isFloatingMode && !toolbarExpanded && !showFileTransferPage) {
-      val reservedAccessoryBarHeightPx = if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !viewOnly) {
+      val reservedAccessoryBarHeightPx = if (showAccessoryBar) {
         rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx
+      } else {
+        0
+      }
+      val reservedPcKeyboardBottomPx = if (showPcKeyboard) {
+        (currentPcKeyboardHeightPx * pcKeyboardRevealAnim.value.coerceIn(0f, 1f)).roundToInt()
       } else {
         0
       }
@@ -2582,6 +2756,7 @@ private fun RemoteSessionScreen(
         viewOnly = viewOnly,
         accessoryBarHeightPx = reservedAccessoryBarHeightPx,
         accessoryRevealFraction = accessoryBarRevealFraction,
+        pcKeyboardBottomPx = reservedPcKeyboardBottomPx,
         overlayRegistry = overlayRegistry,
         onOpenPanel = { xf, yf ->
           panelAnchorXFraction = xf
@@ -2600,6 +2775,8 @@ private fun RemoteSessionScreen(
         isConnected = isConnected,
         stats = stats,
         keyboardActive = softKeyboardActive || imeVisible,
+        preferredScreenKeyboard = preferredScreenKeyboard,
+        onSelectPreferredScreenKeyboard = onSelectPreferredScreenKeyboard,
         showStatsHud = showStatsHud,
         mouseSensitivity = profile.mouseSensitivity,
         anchorXFraction = panelAnchorXFraction,
@@ -2655,6 +2832,8 @@ private fun RemoteSessionScreen(
           hasOverlayPermission = hasOverlayPermission,
           softKeyboardActive = softKeyboardActive,
           imeVisible = imeVisible,
+          preferredScreenKeyboard = preferredScreenKeyboard,
+          onSelectPreferredScreenKeyboard = onSelectPreferredScreenKeyboard,
           showStatsHud = showStatsHud,
           onToggleStatsHud = { showStatsHud = it },
           androidKeepUnlocked = androidKeepUnlocked,
@@ -2708,8 +2887,21 @@ private fun RemoteSessionScreen(
       }
     }
 
-    if ((softKeyboardActive || imeEngaged || imePhase.isClosing) && !toolbarExpanded && !viewOnly) {
-      val panStepPx = with(imeDensity) { 80.dp.toPx() }
+    val panStepPx = with(imeDensity) { 80.dp.toPx() }
+    LaunchedEffect(
+      toolbarExpanded,
+      viewOnly,
+      showShortcutEditor,
+      showPortForwardDialog,
+      showFileTransferPage,
+      pcKeyboardEngaged,
+    ) {
+      if (!pcKeyboardEngaged || toolbarExpanded || viewOnly || showShortcutEditor || showPortForwardDialog || showFileTransferPage) {
+        pcKeyboardController.releaseAll()
+      }
+    }
+
+    if (showAccessoryBar) {
       val curBarHeightPx = (rememberedPcBarHeightPx.takeIf { it > 0 } ?: defaultPcBarHeightPx).toFloat()
       LaunchedEffect(
         toolbarExpanded,
@@ -2764,6 +2956,11 @@ private fun RemoteSessionScreen(
         },
         onSendAndroidNav = onSendAndroidNav,
         onOpenShortcutEditor = { showShortcutEditor = true },
+        onSwitchToPcKeyboard = if (profile.isAndroidHost) {
+          null
+        } else {
+          { onSwitchKeyboardMode(ActiveScreenKeyboardMode.PC_KEYBOARD) }
+        },
         onSyncClipboard = onSyncClipboard,
         onDismissKeyboard = { onToggleSoftKeyboard(false) },
       )
@@ -2771,6 +2968,57 @@ private fun RemoteSessionScreen(
       LaunchedEffect(accessoryKeyController) {
         accessoryKeyController.releaseAll()
       }
+    }
+
+    if (showPcKeyboard) {
+      VirtualPcKeyboard(
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .graphicsLayer {
+            val hidden = pcKeyboardRevealAnim.value <= 0.001f
+            alpha = if (hidden) 0f else 1f
+            translationY = currentPcKeyboardHeightPx * (1f - pcKeyboardRevealAnim.value)
+          }
+          .onSizeChanged { size ->
+            if (size.height > 0) {
+              rememberedPcKeyboardHeightPx = size.height
+            }
+          }
+          .then(
+            if (pcKeyboardEngaged) {
+              Modifier.registerBlockingOverlay(overlayRegistry, "virtual_pc_keyboard")
+            } else {
+              Modifier
+            },
+          ),
+        controller = pcKeyboardController,
+        visualState = pcKeyboardVisualState,
+        isMacOsHost = profile.isMacOsHost,
+        portraitExpanded = pcKeyboardPortraitExpanded,
+        onTogglePortraitExpanded = onTogglePcKeyboardPortraitExpanded,
+        canPanUp = pcKeyboardEngaged && maxPanPx > 0f && currentTargetPanPx < maxPanPx - 1f,
+        canPanDown = pcKeyboardEngaged && maxPanPx > 0f && currentTargetPanPx > 1f,
+        onManualPanUp = {
+          manualPanDeltaPx = ImeViewportPanCalculator.applyManualPanStep(
+            autoPanPx = currentAutoPanPx,
+            currentManualDeltaPx = manualPanDeltaPx,
+            deltaStepPx = panStepPx,
+            maxPanPx = maxPanPx,
+          )
+        },
+        onManualPanDown = {
+          manualPanDeltaPx = ImeViewportPanCalculator.applyManualPanStep(
+            autoPanPx = currentAutoPanPx,
+            currentManualDeltaPx = manualPanDeltaPx,
+            deltaStepPx = -panStepPx,
+            maxPanPx = maxPanPx,
+          )
+        },
+        onSwitchToSystemKeyboard = {
+          onSwitchKeyboardMode(ActiveScreenKeyboardMode.SYSTEM_IME)
+        },
+        onDismissKeyboard = { onToggleSoftKeyboard(false) },
+      )
     }
 
     AnimatedVisibility(
@@ -3792,11 +4040,13 @@ internal fun resolveFloatingBottomInsetPx(
   imeBottomPx: Int,
   accessoryBarHeightPx: Int,
   accessoryRevealFraction: Float = 1f,
+  pcKeyboardBottomPx: Int = 0,
 ): Int {
   val effectiveAccessoryPx = (accessoryBarHeightPx.coerceAtLeast(0).toFloat() * accessoryRevealFraction.coerceIn(0f, 1f)).roundToInt()
   return maxOf(
     baseBottomInsetPx.coerceAtLeast(0),
     imeBottomPx.coerceAtLeast(0) + effectiveAccessoryPx,
+    pcKeyboardBottomPx.coerceAtLeast(0),
   )
 }
 
@@ -4421,6 +4671,7 @@ private fun DraggableSessionFloatingButtons(
   viewOnly: Boolean,
   accessoryBarHeightPx: Int = 0,
   accessoryRevealFraction: Float = 1f,
+  pcKeyboardBottomPx: Int = 0,
   overlayRegistry: OverlayBoundsRegistry,
   onOpenPanel: (anchorXFraction: Float, anchorYFraction: Float) -> Unit,
   onToggleKeyboard: () -> Unit,
@@ -4462,6 +4713,7 @@ private fun DraggableSessionFloatingButtons(
     imeBottomPx = imeBottomPx,
     accessoryBarHeightPx = accessoryBarHeightPx,
     accessoryRevealFraction = accessoryRevealFraction,
+    pcKeyboardBottomPx = pcKeyboardBottomPx,
   )
 
   BoxWithConstraints(
@@ -4949,6 +5201,7 @@ private fun SoftKeyboardAccessoryBar(
   onManualPanDown: () -> Unit,
   onSendAndroidNav: (Int) -> Unit = {},
   onOpenShortcutEditor: () -> Unit,
+  onSwitchToPcKeyboard: (() -> Unit)? = null,
   onSyncClipboard: () -> Unit,
   onDismissKeyboard: () -> Unit,
 ) {
@@ -5073,6 +5326,15 @@ private fun SoftKeyboardAccessoryBar(
               onClick = onSyncClipboard,
             )
           } else {
+            if (onSwitchToPcKeyboard != null) {
+              ImeBarChip(
+                label = "电脑键盘",
+                selected = false,
+                textColor = LocalLdqPalette.current.controlledAccent,
+                borderColor = LocalLdqPalette.current.controlledAccent.copy(alpha = 0.55f),
+                onClick = onSwitchToPcKeyboard,
+              )
+            }
             modifierKeys.forEach { (keyCode, label, scancode) ->
               val held = when (keyCode) {
                 KeyEvent.KEYCODE_CTRL_LEFT -> heldModifiers.ctrl

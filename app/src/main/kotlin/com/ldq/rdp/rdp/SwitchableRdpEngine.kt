@@ -265,6 +265,10 @@ class SwitchableRdpEngine(
     currentEngine().sendKey(key, isDown)
   }
 
+  override fun sendKeyWithNumLock(key: RdpScancode, isDown: Boolean, numLockOn: Boolean?) {
+    currentEngine().sendKeyWithNumLock(key, isDown, numLockOn)
+  }
+
   override fun sendText(text: String) {
     currentEngine().sendText(text)
   }

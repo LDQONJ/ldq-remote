@@ -18,6 +18,7 @@ object WindowsScancodeMap {
   const val VK_EXT_KEY = 0x0100
 
   const val VK_CANCEL = 0x03
+  const val VK_PAUSE = 0x13
   const val VK_LWIN = 0x5B
   const val VK_RWIN = 0x5C
   const val VK_LSHIFT = 0xA0
@@ -35,6 +36,13 @@ object WindowsScancodeMap {
     extended = true,
     vkCode = VK_CANCEL or VK_EXT_KEY,
     label = "Break",
+  )
+
+  val PAUSE_SCANCODE = RdpScancode(
+    code = 0x45,
+    extended = false,
+    vkCode = VK_PAUSE,
+    label = "Pause",
   )
 
   private val mapping: Map<Int, RdpScancode> = mapOf(
@@ -165,6 +173,23 @@ object WindowsScancodeMap {
   }
 
   fun isModifier(scancode: RdpScancode): Boolean = scancode.code in modifierScancodes
+
+  private val numpadDigitOrDecimalScancodes: Set<Int> = setOf(
+    0x47, 0x48, 0x49, // Num 7, 8, 9
+    0x4B, 0x4C, 0x4D, // Num 4, 5, 6
+    0x4F, 0x50, 0x51, // Num 1, 2, 3
+    0x52, 0x53,       // Num 0, .
+  )
+
+  fun isNumpadDigitOrDecimal(scancode: RdpScancode): Boolean =
+    !scancode.extended && scancode.code in numpadDigitOrDecimalScancodes
+
+  fun isLockKey(scancode: RdpScancode): Boolean =
+    !scancode.extended && (
+      scancode.code == 0x3A ||
+        (scancode.code == 0x45 && scancode.vkCode != VK_PAUSE) ||
+        scancode.code == 0x46
+      )
 
   data class CharKeyStroke(
     val scancode: RdpScancode,

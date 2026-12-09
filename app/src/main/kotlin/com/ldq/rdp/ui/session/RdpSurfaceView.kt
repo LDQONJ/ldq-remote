@@ -53,6 +53,7 @@ class RdpSurfaceView(
   private val onImeKeyEvent: (keyCode: Int, isDown: Boolean, unicodeChar: Int) -> Boolean = { _, _, _ -> false },
   private val onImeActionEnter: () -> Unit = {},
   private val onBeforePointerInteraction: () -> Unit = {},
+  private val onPointerButtonChanged: (isDown: Boolean) -> Unit = {},
   private val onSurfaceAttached: () -> Unit = {},
   private val onPointerInputSourceChanged: (isDirectTouch: Boolean) -> Unit = {},
   private val onAndroidEdgeNavAction: (Int) -> Unit = {},
@@ -65,6 +66,9 @@ class RdpSurfaceView(
   private val edgeGestureDetector = AndroidEdgeGestureDetector()
   private val touchBoundsFilter = DirectTouchBoundsFilter()
   private var imeInputEnabled: Boolean = false
+  private var virtualPcKeyboardActive: Boolean = false
+  private val anyOnScreenKeyboardActive: Boolean
+    get() = imeInputEnabled || virtualPcKeyboardActive
   private val imeEditable: Editable = Editable.Factory.getInstance().newEditable("")
   private var imeBatchDepth: Int = 0
 
@@ -85,7 +89,7 @@ class RdpSurfaceView(
       override fun mouseButton(button: RdpMouseButton, isDown: Boolean, x: Int, y: Int) {
         if (viewOnlyMode) return
         if (isDown) onBeforePointerInteraction()
-        engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
+        dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
       }
 
       override fun scroll(deltaX: Float, deltaY: Float, x: Int, y: Int) {
@@ -137,7 +141,7 @@ class RdpSurfaceView(
       "LdqPointer",
       "setPointerCaptureEnabled=$enabled hasWindowFocus=${hasWindowFocus()} overlaySuspended=$captureSuspendedByOverlay",
     )
-    if (enabled && hasWindowFocus() && !captureSuspendedByOverlay && !imeInputEnabled && !viewOnlyMode) {
+    if (enabled && hasWindowFocus() && !captureSuspendedByOverlay && !anyOnScreenKeyboardActive && !viewOnlyMode) {
       requestFocus()
       requestPointerCapture()
     } else if (!enabled && hasPointerCapture()) {
@@ -171,7 +175,7 @@ class RdpSurfaceView(
       hasWindowFocus() &&
       !userReleasedPointerCapture &&
       !captureSuspendedByOverlay &&
-      !imeInputEnabled &&
+      !anyOnScreenKeyboardActive &&
       !viewOnlyMode &&
       !hasPointerCapture()
     ) {
@@ -196,13 +200,13 @@ class RdpSurfaceView(
       "LdqPointer",
       "requestPointerCaptureByUser($reason) enabled=$pointerCaptureEnabled hasWindowFocus=${hasWindowFocus()}",
     )
-    if (pointerCaptureEnabled && hasWindowFocus() && !imeInputEnabled && !viewOnlyMode) {
+    if (pointerCaptureEnabled && hasWindowFocus() && !anyOnScreenKeyboardActive && !viewOnlyMode) {
       requestFocus()
       post {
         if (
           pointerCaptureEnabled &&
           hasWindowFocus() &&
-          !imeInputEnabled &&
+          !anyOnScreenKeyboardActive &&
           !viewOnlyMode &&
           !userReleasedPointerCapture &&
           !captureSuspendedByOverlay &&
@@ -255,6 +259,7 @@ class RdpSurfaceView(
         if (imeInputEnabled) {
           setSoftKeyboardActive(false)
         }
+        virtualPcKeyboardActive = false
         if (hasPointerCapture()) {
           releasePointerCapture()
         }
@@ -279,6 +284,28 @@ class RdpSurfaceView(
       androidEdgeGesturesEnabled = enabled
       edgeGestureDetector.reset()
       touchBoundsFilter.reset()
+    }
+  }
+
+  fun setVirtualPcKeyboardActive(active: Boolean) {
+    virtualPcKeyboardActive = active
+    if (active && hasPointerCapture()) {
+      releasePointerCaptureByUser("pc_keyboard")
+    }
+  }
+
+  private fun dispatchPointerButtonWithKeyboardSync(
+    button: RdpMouseButton,
+    isDown: Boolean,
+    x: Int,
+    y: Int,
+  ) {
+    if (isDown) {
+      onPointerButtonChanged(true)
+      engine.sendPointerButton(button, isDown = true, x = x, y = y)
+    } else {
+      engine.sendPointerButton(button, isDown = false, x = x, y = y)
+      onPointerButtonChanged(false)
     }
   }
 
@@ -601,7 +628,7 @@ class RdpSurfaceView(
         }
         val (x, y) = pointerController.moveRelative(event.x, event.y)
         pointerController.diffButtonChanges(event.buttonState).forEach { (button, isDown) ->
-          engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
+          dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
         }
       }
       MotionEvent.ACTION_SCROLL -> {
@@ -665,7 +692,7 @@ class RdpSurfaceView(
           RdpInputSessionBridge.notifyPointerInteraction()
         }
         pointerController.diffButtonChanges(event.buttonState).forEach { (button, isDown) ->
-          engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
+          dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
         }
       }
       MotionEvent.ACTION_SCROLL -> {
@@ -780,7 +807,7 @@ class RdpSurfaceView(
           RdpInputSessionBridge.notifyPointerInteraction()
           requestFocus()
           pointerController.diffButtonChanges(event.buttonState).forEach { (button, isDown) ->
-            engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
+            dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
           }
         }
         MotionEvent.ACTION_MOVE -> {
@@ -794,14 +821,14 @@ class RdpSurfaceView(
             return true
           }
           pointerController.diffButtonChanges(event.buttonState).forEach { (button, isDown) ->
-            engine.sendPointerButton(button, isDown = isDown, x = x, y = y)
+            dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
           }
         }
       }
       return true
     }
 
-    if (pointerCaptureEnabled && !hasPointerCapture() && !imeInputEnabled) {
+    if (pointerCaptureEnabled && !hasPointerCapture() && !anyOnScreenKeyboardActive) {
       val directTouch = touchpadController.touchInputMode == com.ldq.rdp.model.TouchInputMode.DIRECT_TOUCH
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {

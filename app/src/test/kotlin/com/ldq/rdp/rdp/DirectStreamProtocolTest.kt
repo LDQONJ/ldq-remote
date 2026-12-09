@@ -947,4 +947,37 @@ class DirectStreamProtocolTest {
     assertTrue(DirectStreamEngine.resolveLocalMoveCursorVisible(hasCursorUpdate = true, currentVisible = true))
     assertFalse(DirectStreamEngine.resolveLocalMoveCursorVisible(hasCursorUpdate = true, currentVisible = false))
   }
+
+  @Test
+  fun encodesKeyEventNumLockSyncFlagsBackwardsCompatibly() {
+    val legacy = DirectStreamProtocol.encodeKeyEvent(0x47, isDown = true, extended = false)
+    assertEquals(0x01, legacy[2].toInt() and 0xFF)
+
+    val numOn = DirectStreamProtocol.encodeKeyEvent(
+      scancode = 0x47,
+      isDown = true,
+      extended = false,
+      hasNumLock = true,
+      numLockOn = true,
+    )
+    assertEquals(0x0D, numOn[2].toInt() and 0xFF)
+
+    val numOff = DirectStreamProtocol.encodeKeyEvent(
+      scancode = 0x47,
+      isDown = true,
+      extended = false,
+      hasNumLock = true,
+      numLockOn = false,
+    )
+    assertEquals(0x05, numOff[2].toInt() and 0xFF)
+
+    val numUp = DirectStreamProtocol.encodeKeyEvent(
+      scancode = 0x47,
+      isDown = false,
+      extended = false,
+      hasNumLock = false,
+      numLockOn = true,
+    )
+    assertEquals(0x00, numUp[2].toInt() and 0xFF)
+  }
 }

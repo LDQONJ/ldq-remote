@@ -94,6 +94,11 @@ object DirectStreamProtocol {
 
   const val CARET_FLAG_VALID = 0x01
 
+  const val KEY_FLAG_DOWN = 0x01
+  const val KEY_FLAG_EXTENDED = 0x02
+  const val KEY_FLAG_HAS_NUMLOCK = 0x04
+  const val KEY_FLAG_NUMLOCK_ON = 0x08
+
   const val MAX_CLIPBOARD_UTF8_BYTES = 512 * 1024
   const val MAX_TEXT_INPUT_UTF8_BYTES = 64 * 1024
   private const val MAX_PACKET_BYTES = 16 * 1024 * 1024
@@ -307,10 +312,24 @@ object DirectStreamProtocol {
     return if (utf8.size <= 512) utf8 else utf8.copyOf(512)
   }
 
-  fun encodeKeyEvent(scancode: Int, isDown: Boolean, extended: Boolean): ByteArray {
+  fun encodeKeyEvent(
+    scancode: Int,
+    isDown: Boolean,
+    extended: Boolean,
+    hasNumLock: Boolean = false,
+    numLockOn: Boolean = false,
+  ): ByteArray {
     val buf = ByteBuffer.allocate(3).order(ByteOrder.BIG_ENDIAN)
     buf.putShort((scancode and 0xFFFF).toShort())
-    val flags = (if (isDown) 0x01 else 0) or (if (extended) 0x02 else 0)
+    var flags = 0
+    if (isDown) flags = flags or KEY_FLAG_DOWN
+    if (extended) flags = flags or KEY_FLAG_EXTENDED
+    if (hasNumLock) {
+      flags = flags or KEY_FLAG_HAS_NUMLOCK
+      if (numLockOn) {
+        flags = flags or KEY_FLAG_NUMLOCK_ON
+      }
+    }
     buf.put(flags.toByte())
     return buf.array()
   }

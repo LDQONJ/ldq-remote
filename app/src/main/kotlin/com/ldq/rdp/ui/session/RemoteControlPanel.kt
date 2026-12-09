@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.input.rememberConnectedPeripherals
 import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
@@ -205,6 +206,8 @@ internal fun RemoteSessionControlPanelCard(
   hasOverlayPermission: Boolean,
   softKeyboardActive: Boolean,
   imeVisible: Boolean,
+  preferredScreenKeyboard: PreferredScreenKeyboard = PreferredScreenKeyboard.SYSTEM,
+  onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit = {},
   showStatsHud: Boolean,
   onToggleStatsHud: (Boolean) -> Unit,
   androidKeepUnlocked: Boolean,
@@ -1189,6 +1192,30 @@ internal fun RemoteSessionControlPanelCard(
                         valueRange = 0.2f..2.5f,
                       )
                     }
+                  }
+                }
+
+                if (!profile.isAndroidHost && !isFloatingPopupMode) {
+                  PanelSectionCard(title = "屏幕键盘") {
+                    SegmentedControl(
+                      options = listOf("系统键盘", "电脑键盘"),
+                      selectedIndex = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) 1 else 0,
+                      onSelect = { idx ->
+                        onSelectPreferredScreenKeyboard(
+                          if (idx == 1) PreferredScreenKeyboard.PC else PreferredScreenKeyboard.SYSTEM,
+                        )
+                      },
+                      modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                      text = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) {
+                        "点击悬浮键盘按钮时弹出内置电脑键盘（完整物理键位与多指组合键，可随时一键切回系统输入法）"
+                      } else {
+                        "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏（适合直接输入中文）"
+                      },
+                      style = MaterialTheme.typography.labelSmall,
+                      color = TextMuted,
+                    )
                   }
                 }
 

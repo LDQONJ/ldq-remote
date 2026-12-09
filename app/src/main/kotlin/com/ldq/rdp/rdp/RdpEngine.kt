@@ -108,6 +108,10 @@ interface RdpEngine {
 
   fun sendKey(key: RdpScancode, isDown: Boolean)
 
+  fun sendKeyWithNumLock(key: RdpScancode, isDown: Boolean, numLockOn: Boolean?) {
+    sendKey(key, isDown)
+  }
+
   fun sendText(text: String)
 
   fun sendPointerMove(x: Int, y: Int)

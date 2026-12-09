@@ -49,4 +49,22 @@ class WindowsScancodeMapTest {
 
     assertNull(WindowsScancodeMap.fromAndroidKeyEvent(KeyEvent.KEYCODE_BREAK, isCtrlPressed = false))
   }
+
+  @Test
+  fun classifiesNumpadDigitsLockKeysAndPauseScancodeCleanly() {
+    val num7 = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_NUMPAD_7)!!
+    val numLock = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_NUM_LOCK)!!
+    val caps = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_CAPS_LOCK)!!
+    val scr = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SCROLL_LOCK)!!
+    val del = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_FORWARD_DEL)!!
+
+    assertTrue(WindowsScancodeMap.isNumpadDigitOrDecimal(num7))
+    assertFalse(WindowsScancodeMap.isNumpadDigitOrDecimal(del))
+
+    assertTrue(WindowsScancodeMap.isLockKey(numLock))
+    assertTrue(WindowsScancodeMap.isLockKey(caps))
+    assertTrue(WindowsScancodeMap.isLockKey(scr))
+    assertFalse(WindowsScancodeMap.isLockKey(WindowsScancodeMap.PAUSE_SCANCODE))
+    assertEquals(WindowsScancodeMap.VK_PAUSE, WindowsScancodeMap.PAUSE_SCANCODE.vkCode)
+  }
 }
