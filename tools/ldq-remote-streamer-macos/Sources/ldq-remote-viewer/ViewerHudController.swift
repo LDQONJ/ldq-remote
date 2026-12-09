@@ -189,11 +189,25 @@ private final class PanelDismissBackdropView: NSView {
     var shouldDismissAtWindowPoint: ((NSPoint) -> Bool)?
     var onDismiss: (() -> Void)?
 
-    override func mouseDown(with event: NSEvent) {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func handleBackdropClick(_ event: NSEvent) {
         if let check = shouldDismissAtWindowPoint, !check(event.locationInWindow) {
             return
         }
         onDismiss?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        handleBackdropClick(event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        handleBackdropClick(event)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        handleBackdropClick(event)
     }
 }
 
@@ -1307,9 +1321,22 @@ final class ViewerHudController: NSObject {
         dismissBackdrop.isHidden = true
         dismissBackdrop.translatesAutoresizingMaskIntoConstraints = false
         dismissBackdrop.shouldDismissAtWindowPoint = { [weak self] winPt in
-            guard let self, !self.drawerView.isHidden else { return false }
+            guard let self else { return false }
             let localPt = self.drawerView.convert(winPt, from: nil)
-            return !self.drawerView.bounds.contains(localPt)
+            let b = self.drawerView.bounds
+            return hudShouldDismissPanelBackdropClick(
+                isDrawerHidden: self.drawerView.isHidden,
+                isDockedOutside: self.isDockedOutside,
+                sameWindow: self.drawerView.window === self.panelDismissBackdrop.window,
+                drawerBounds: ViewerWindowRect(
+                    x: Double(b.minX),
+                    y: Double(b.minY),
+                    width: Double(b.width),
+                    height: Double(b.height)
+                ),
+                localX: Double(localPt.x),
+                localY: Double(localPt.y)
+            )
         }
         dismissBackdrop.onDismiss = { [weak self] in
             self?.setPanelOpen(false)

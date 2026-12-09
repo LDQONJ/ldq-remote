@@ -754,7 +754,8 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                 clientY: geom.clientY,
                 fit: geom.fit,
                 streamWidth: geom.streamWidth,
-                streamHeight: geom.streamHeight
+                streamHeight: geom.streamHeight,
+                timestampMs: event.timestamp * 1000.0
             )
             switch dragRes.action {
             case .emitBoundaryUp:
@@ -765,9 +766,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                     normY: dragRes.streamY
                 )
                 return
-            case .dropAfterExit:
+            case .dropAfterExit, .suppressMove:
                 return
-            case .none:
+            case .none, .overrideUp:
                 break
             }
         }
@@ -783,7 +784,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     private func forwardMouseButton(button: UInt8, isDown: Bool, event: NSEvent) {
         let geom = clientEventGeometry(event)
-        let coords = mapClientPointToStreamCoords(
+        var coords = mapClientPointToStreamCoords(
             clientX: geom.clientX,
             clientY: geom.clientY,
             fit: geom.fit,
@@ -791,6 +792,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             streamHeight: geom.streamHeight
         )
         if streamClient?.currentConfigSnapshot().isHostAndroid == true, button == 1 {
+            let tsMs = event.timestamp * 1000.0
             if isDown {
                 if isClientPointInsideFitRect(clientX: geom.clientX, clientY: geom.clientY, fit: geom.fit) {
                     lastImeClickAnchor = coords
@@ -800,12 +802,22 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                     clientY: geom.clientY,
                     fit: geom.fit,
                     mappedX: coords.x,
-                    mappedY: coords.y
+                    mappedY: coords.y,
+                    timestampMs: tsMs
                 )
             } else {
-                let upRes = androidLeftDragFilter.onLeftButtonUp()
-                if upRes.action == .dropAfterExit {
+                let upRes = androidLeftDragFilter.onLeftButtonUp(
+                    releaseX: coords.x,
+                    releaseY: coords.y,
+                    timestampMs: tsMs
+                )
+                switch upRes.action {
+                case .dropAfterExit:
                     return
+                case .overrideUp:
+                    coords = (upRes.streamX, upRes.streamY)
+                case .none, .emitBoundaryUp, .suppressMove:
+                    break
                 }
             }
         }

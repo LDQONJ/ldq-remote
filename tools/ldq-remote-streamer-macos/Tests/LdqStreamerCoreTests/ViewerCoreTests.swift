@@ -2308,4 +2308,120 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(desktopRect.y, 1080.0 - 200.0, accuracy: 1.0)
         XCTAssertEqual(desktopRect.height, 24.0, accuracy: 0.5)
     }
+
+    func testAndroidInBoundsVerticalFastSwipeSuppressesTailLiftRecoil() {
+        let fit = AspectFitRect(x: 0, y: 0, width: 362, height: 776)
+        var filter = AndroidLeftDragBoundsFilter()
+        let startCoords = mapClientPointToStreamCoords(
+            clientX: 180,
+            clientY: 120,
+            fit: fit,
+            streamWidth: 724,
+            streamHeight: 1552
+        )
+        filter.onLeftButtonDown(
+            clientX: 180,
+            clientY: 120,
+            fit: fit,
+            mappedX: startCoords.x,
+            mappedY: startCoords.y,
+            timestampMs: 1000
+        )
+
+        // Rapid downward swipe completely inside screen bounds (~3.8 stream px/ms).
+        XCTAssertEqual(
+            filter.onMouseMove(leftButtonDown: true, clientX: 180, clientY: 220, fit: fit, streamWidth: 724, streamHeight: 1552, timestampMs: 1020).action,
+            .none
+        )
+        XCTAssertEqual(
+            filter.onMouseMove(leftButtonDown: true, clientX: 180, clientY: 360, fit: fit, streamWidth: 724, streamHeight: 1552, timestampMs: 1040).action,
+            .none
+        )
+        XCTAssertEqual(
+            filter.onMouseMove(leftButtonDown: true, clientX: 180, clientY: 500, fit: fit, streamWidth: 724, streamHeight: 1552, timestampMs: 1060).action,
+            .none
+        )
+        let peakY = filter.lastStreamY
+
+        // Mouse/trackpad mechanical click release nudges 3pt (6 stream px) upward and pauses slightly.
+        let recoilMove = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 180,
+            clientY: 497,
+            fit: fit,
+            streamWidth: 724,
+            streamHeight: 1552,
+            timestampMs: 1082
+        )
+        XCTAssertEqual(recoilMove.action, .suppressMove)
+
+        let microCrawl = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 180,
+            clientY: 501,
+            fit: fit,
+            streamWidth: 724,
+            streamHeight: 1552,
+            timestampMs: 1090
+        )
+        XCTAssertEqual(microCrawl.action, .suppressMove)
+
+        let recoiledCoords = mapClientPointToStreamCoords(
+            clientX: 180,
+            clientY: 496,
+            fit: fit,
+            streamWidth: 724,
+            streamHeight: 1552
+        )
+        let upRes = filter.onLeftButtonUp(
+            releaseX: recoiledCoords.x,
+            releaseY: recoiledCoords.y,
+            timestampMs: 1095
+        )
+        XCTAssertEqual(upRes.action, .overrideUp)
+        XCTAssertEqual(upRes.streamY, peakY)
+
+        // Sustained intentional reversal (> 18 stream px) passes through immediately.
+        filter.onLeftButtonDown(clientX: 180, clientY: 120, fit: fit, mappedX: startCoords.x, mappedY: startCoords.y, timestampMs: 2000)
+        _ = filter.onMouseMove(leftButtonDown: true, clientX: 180, clientY: 360, fit: fit, streamWidth: 724, streamHeight: 1552, timestampMs: 2025)
+        let realReverse = filter.onMouseMove(leftButtonDown: true, clientX: 180, clientY: 320, fit: fit, streamWidth: 724, streamHeight: 1552, timestampMs: 2045)
+        XCTAssertEqual(realReverse.action, .none)
+    }
+
+    func testDockedOutsidePanelBackdropDismissesMainWindowClicks() {
+        let drawerRect = ViewerWindowRect(x: 0, y: 0, width: 380, height: 500)
+        // Docked outside (Android portrait): clicking inside main window at coordinates that numerically overlap
+        // drawer's own bounds must still dismiss because the drawer lives in a separate external NSPanel.
+        XCTAssertTrue(
+            hudShouldDismissPanelBackdropClick(
+                isDrawerHidden: false,
+                isDockedOutside: true,
+                sameWindow: false,
+                drawerBounds: drawerRect,
+                localX: 160,
+                localY: 240
+            )
+        )
+        // In-overlay drawer: clicks inside drawer bounds do not dismiss, clicks outside dismiss.
+        XCTAssertFalse(
+            hudShouldDismissPanelBackdropClick(
+                isDrawerHidden: false,
+                isDockedOutside: false,
+                sameWindow: true,
+                drawerBounds: drawerRect,
+                localX: 160,
+                localY: 240
+            )
+        )
+        XCTAssertTrue(
+            hudShouldDismissPanelBackdropClick(
+                isDrawerHidden: false,
+                isDockedOutside: false,
+                sameWindow: true,
+                drawerBounds: drawerRect,
+                localX: -40,
+                localY: 240
+            )
+        )
+    }
 }

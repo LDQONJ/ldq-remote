@@ -1473,6 +1473,8 @@ public struct AndroidLeftDragResult: Equatable, Sendable {
         case none
         case dropAfterExit
         case emitBoundaryUp
+        case suppressMove
+        case overrideUp
     }
 
     public let action: Action
@@ -1486,17 +1488,33 @@ public struct AndroidLeftDragResult: Equatable, Sendable {
     }
 }
 
-/// Prevents clamped edge stalls during mouse-drag swipes on an Android host viewport.
+/// Prevents clamped edge stalls and release-tail micro-recoil during mouse-drag swipes on an Android host viewport.
 /// When a left-drag started inside the aspect-fit Android display crosses past any video border,
 /// clips the exit segment to the border, immediately emits LeftButtonUp, and drops subsequent
 /// out-of-bounds clamped moves and the late external LeftButtonUp.
+/// For in-bounds fast swipes, absorbs tiny mouse/trackpad lift jitter or reverse recoil right before LeftButtonUp
+/// so Android fling velocity does not invert or collapse on release.
 public struct AndroidLeftDragBoundsFilter: Sendable {
+    private struct DragSample: Sendable {
+        let x: Double
+        let y: Double
+        let tsMs: Double
+    }
+
     public private(set) var isActive: Bool = false
     public private(set) var hasExited: Bool = false
     private var prevClientX: Double = 0
     private var prevClientY: Double = 0
     public private(set) var lastStreamX: UInt16 = 0
     public private(set) var lastStreamY: UInt16 = 0
+    private var downStreamX: Double = 0
+    private var downStreamY: Double = 0
+    private var maxTravelFromDown: Double = 0
+    private var samples: [DragSample] = []
+    private var lastFastDirX: Double = 0
+    private var lastFastDirY: Double = 0
+    private var hasFastDir: Bool = false
+    private var lastFastMs: Double = 0
 
     public init() {}
 
@@ -1507,6 +1525,14 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
         prevClientY = 0
         lastStreamX = 0
         lastStreamY = 0
+        downStreamX = 0
+        downStreamY = 0
+        maxTravelFromDown = 0
+        samples.removeAll(keepingCapacity: true)
+        lastFastDirX = 0
+        lastFastDirY = 0
+        hasFastDir = false
+        lastFastMs = 0
     }
 
     public mutating func onLeftButtonDown(
@@ -1514,15 +1540,27 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
         clientY: Double,
         fit: AspectFitRect,
         mappedX: UInt16,
-        mappedY: UInt16
+        mappedY: UInt16,
+        timestampMs: Double = 0
     ) {
         hasExited = false
         lastStreamX = mappedX
         lastStreamY = mappedY
+        downStreamX = Double(mappedX)
+        downStreamY = Double(mappedY)
+        maxTravelFromDown = 0
+        samples.removeAll(keepingCapacity: true)
+        hasFastDir = false
+        lastFastDirX = 0
+        lastFastDirY = 0
+        lastFastMs = 0
         if isClientPointInsideFitRect(clientX: clientX, clientY: clientY, fit: fit) {
             isActive = true
             prevClientX = clientX
             prevClientY = clientY
+            if timestampMs > 0 {
+                samples.append(DragSample(x: downStreamX, y: downStreamY, tsMs: timestampMs))
+            }
         } else {
             isActive = false
         }
@@ -1534,7 +1572,8 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
         clientY: Double,
         fit: AspectFitRect,
         streamWidth: Int,
-        streamHeight: Int
+        streamHeight: Int,
+        timestampMs: Double = 0
     ) -> AndroidLeftDragResult {
         if !leftButtonDown {
             if hasExited {
@@ -1550,8 +1589,6 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
             return AndroidLeftDragResult()
         }
         if isClientPointInsideFitRect(clientX: clientX, clientY: clientY, fit: fit) {
-            prevClientX = clientX
-            prevClientY = clientY
             let mapped = mapClientPointToStreamCoords(
                 clientX: clientX,
                 clientY: clientY,
@@ -1559,6 +1596,31 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
                 streamWidth: streamWidth,
                 streamHeight: streamHeight
             )
+            let sx = Double(mapped.x)
+            let sy = Double(mapped.y)
+            maxTravelFromDown = max(maxTravelFromDown, hypot(sx - downStreamX, sy - downStreamY))
+
+            if timestampMs > 0 {
+                if let anchor = latestVelocityAnchor(at: timestampMs) {
+                    let span = timestampMs - anchor.tsMs
+                    let spanDx = sx - anchor.x
+                    let spanDy = sy - anchor.y
+                    let spanDist = hypot(spanDx, spanDy)
+                    if span > 0, spanDist >= 12.0, (spanDist / span) >= 0.45 {
+                        lastFastDirX = spanDx / spanDist
+                        lastFastDirY = spanDy / spanDist
+                        hasFastDir = true
+                        lastFastMs = timestampMs
+                    }
+                }
+                if shouldAbsorbTailJitter(streamX: sx, streamY: sy, timestampMs: timestampMs) {
+                    return AndroidLeftDragResult(action: .suppressMove, streamX: lastStreamX, streamY: lastStreamY)
+                }
+                appendSample(x: sx, y: sy, tsMs: timestampMs)
+            }
+
+            prevClientX = clientX
+            prevClientY = clientY
             lastStreamX = mapped.x
             lastStreamY = mapped.y
             return AndroidLeftDragResult()
@@ -1585,15 +1647,65 @@ public struct AndroidLeftDragBoundsFilter: Sendable {
         return AndroidLeftDragResult(action: .emitBoundaryUp, streamX: mapped.x, streamY: mapped.y)
     }
 
-    public mutating func onLeftButtonUp() -> AndroidLeftDragResult {
+    public mutating func onLeftButtonUp(
+        releaseX: UInt16? = nil,
+        releaseY: UInt16? = nil,
+        timestampMs: Double = 0
+    ) -> AndroidLeftDragResult {
         if hasExited {
             let res = AndroidLeftDragResult(action: .dropAfterExit, streamX: lastStreamX, streamY: lastStreamY)
             reset()
             return res
         }
-        isActive = false
-        hasExited = false
-        return AndroidLeftDragResult()
+        var res = AndroidLeftDragResult()
+        if isActive, timestampMs > 0, let rx = releaseX, let ry = releaseY,
+           shouldAbsorbTailJitter(streamX: Double(rx), streamY: Double(ry), timestampMs: timestampMs)
+        {
+            res = AndroidLeftDragResult(action: .overrideUp, streamX: lastStreamX, streamY: lastStreamY)
+        }
+        reset()
+        return res
+    }
+
+    private func latestVelocityAnchor(at nowMs: Double) -> DragSample? {
+        var best: DragSample?
+        for s in samples.reversed() {
+            let span = nowMs - s.tsMs
+            if span >= 12.0 && span <= 80.0 {
+                best = s
+                if span >= 16.0 {
+                    break
+                }
+            }
+        }
+        return best
+    }
+
+    private mutating func appendSample(x: Double, y: Double, tsMs: Double) {
+        while let first = samples.first, (tsMs - first.tsMs) > 120.0 {
+            samples.removeFirst()
+        }
+        if samples.count >= 12 {
+            samples.removeFirst()
+        }
+        samples.append(DragSample(x: x, y: y, tsMs: tsMs))
+    }
+
+    private func shouldAbsorbTailJitter(streamX: Double, streamY: Double, timestampMs: Double) -> Bool {
+        guard maxTravelFromDown >= 40.0, hasFastDir else { return false }
+        let sinceFast = timestampMs - lastFastMs
+        guard sinceFast >= 0, sinceFast <= 55.0 else { return false }
+        let dx = streamX - Double(lastStreamX)
+        let dy = streamY - Double(lastStreamY)
+        let stepDist = hypot(dx, dy)
+        let dot = dx * lastFastDirX + dy * lastFastDirY
+        if dot < 0, stepDist <= 18.0 {
+            return true
+        }
+        if stepDist < 5.0, sinceFast <= 45.0 {
+            return true
+        }
+        return false
     }
 }
 
@@ -3833,6 +3945,29 @@ public func hudShouldDockControlPanelOutsideRight(
         return true
     }
     return containerWidth > 0 && containerWidth < desiredPanelWidth + 48.0
+}
+
+/// Determines whether clicking the main-window backdrop should dismiss the open control panel.
+/// When the panel is docked outside in its own NSPanel (`isDockedOutside` or different NSWindow),
+/// any click inside the main viewer window is outside the panel and must dismiss it immediately
+/// instead of converting coordinates across unrelated window coordinate spaces.
+public func hudShouldDismissPanelBackdropClick(
+    isDrawerHidden: Bool,
+    isDockedOutside: Bool,
+    sameWindow: Bool,
+    drawerBounds: ViewerWindowRect,
+    localX: Double,
+    localY: Double
+) -> Bool {
+    guard !isDrawerHidden else { return false }
+    if isDockedOutside || !sameWindow {
+        return true
+    }
+    let insideDrawer = localX >= drawerBounds.x
+        && localX < drawerBounds.x + drawerBounds.width
+        && localY >= drawerBounds.y
+        && localY < drawerBounds.y + drawerBounds.height
+    return !insideDrawer
 }
 
 public func hudComputeControlPanelWidth(
