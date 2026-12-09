@@ -163,4 +163,105 @@ class FreeP2PNodeSyncTest {
     assertEquals(listOf("id-private", "id-hk-manual"), out3.profiles.single().relayPoolIds)
     assertFalse(out3.poolState.entries.any { it.presetKey == "ldq-free-p2p-main" })
   }
+
+  @Test
+  fun freshBootstrapChecksExistingStateAndAutoMountsHostRelaysWithRebindAndPrune() {
+    assertTrue(
+      shouldAutoBootstrapFreeP2P(
+        poolState = RelayPoolState(),
+        profiles = emptyList(),
+        hostRelayIds = emptyList(),
+      ),
+    )
+    assertFalse(
+      shouldAutoBootstrapFreeP2P(
+        poolState = RelayPoolState(autoBootstrapDone = true),
+        profiles = emptyList(),
+        hostRelayIds = emptyList(),
+      ),
+    )
+    assertFalse(
+      shouldAutoBootstrapFreeP2P(
+        poolState = RelayPoolState(entries = listOf(RelayPoolEntry(id = "e1", name = "n", addr = "a:34880"))),
+        profiles = emptyList(),
+        hostRelayIds = emptyList(),
+      ),
+    )
+    assertFalse(
+      shouldAutoBootstrapFreeP2P(
+        poolState = RelayPoolState(),
+        profiles = listOf(ConnectionProfile(id = "p1", name = "pc", host = "127.0.0.1")),
+        hostRelayIds = emptyList(),
+      ),
+    )
+    assertFalse(
+      shouldAutoBootstrapFreeP2P(
+        poolState = RelayPoolState(),
+        profiles = emptyList(),
+        hostRelayIds = listOf("h1"),
+      ),
+    )
+
+    val m1 = parseFreeP2PNodesManifest(
+      """
+      {
+        "schemaVersion": 1,
+        "nodes": [
+          { "presetKey": "free-1", "name": "Free-1", "addr": "f1.ldq.test:34880", "token": "t1", "p2pOnly": true },
+          { "presetKey": "free-2", "name": "Free-2", "addr": "f2.ldq.test:34880", "token": "t2", "p2pOnly": true }
+        ]
+      }
+      """.trimIndent(),
+    )
+    var seq = 1
+    val freshOut = mergeFreeP2PNodes(
+      currentState = RelayPoolState(),
+      currentProfiles = emptyList(),
+      manifest = m1,
+      generateId = { "free-id-${seq++}" },
+      currentHostRelayIds = emptyList(),
+      autoMountHostIfEmpty = true,
+      markAutoBootstrapDone = true,
+    )
+    assertTrue(freshOut.poolState.autoBootstrapDone)
+    assertTrue(freshOut.hostRelayAutoMounted)
+    assertTrue(freshOut.hostRelayPoolChanged)
+    assertEquals(listOf("free-id-1", "free-id-2"), freshOut.hostRelayPoolIds)
+    assertEquals(listOf("free-id-1", "free-id-2"), freshOut.poolState.defaultPairIds)
+
+    // User manually cleared host mounts -> manual sync must respect empty selection when autoMountHostIfEmpty=false.
+    val respectedEmptyOut = mergeFreeP2PNodes(
+      currentState = freshOut.poolState,
+      currentProfiles = emptyList(),
+      manifest = m1,
+      currentHostRelayIds = emptyList(),
+      autoMountHostIfEmpty = false,
+    )
+    assertFalse(respectedEmptyOut.hostRelayAutoMounted)
+    assertFalse(respectedEmptyOut.hostRelayPoolChanged)
+    assertEquals(emptyList<String>(), respectedEmptyOut.hostRelayPoolIds)
+
+    // Upstream disables free-1 -> disabled ID is pruned from hostRelayPoolIds.
+    val m2 = parseFreeP2PNodesManifest(
+      """
+      {
+        "schemaVersion": 1,
+        "nodes": [
+          { "presetKey": "free-1", "name": "Free-1", "addr": "f1.ldq.test:34880", "enabled": false },
+          { "presetKey": "free-2", "name": "Free-2", "addr": "f2.ldq.test:34880", "token": "t2", "p2pOnly": true }
+        ]
+      }
+      """.trimIndent(),
+    )
+    val prunedOut = mergeFreeP2PNodes(
+      currentState = freshOut.poolState,
+      currentProfiles = emptyList(),
+      manifest = m2,
+      currentHostRelayIds = freshOut.hostRelayPoolIds,
+      autoMountHostIfEmpty = false,
+    )
+    assertFalse(prunedOut.hostRelayAutoMounted)
+    assertTrue(prunedOut.hostRelayPoolChanged)
+    assertEquals(listOf("free-id-2"), prunedOut.hostRelayPoolIds)
+  }
 }

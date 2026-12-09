@@ -32,6 +32,7 @@ import com.ldq.rdp.update.DEFAULT_FREE_P2P_NODES_URL
 import com.ldq.rdp.update.FreeP2PSyncOutcome
 import com.ldq.rdp.update.fetchFreeP2PNodesManifest
 import com.ldq.rdp.update.mergeFreeP2PNodes
+import com.ldq.rdp.update.shouldAutoBootstrapFreeP2P
 import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
@@ -492,7 +493,13 @@ class ProfileRepository(
       val normEntries = normalizeRelayPoolEntries(list)
       val defaultIds = filterValidRelayPoolIds(decodeStringArray(obj.optJSONArray("defaultPairIds")), normEntries)
       val bootstrapped = obj.optBoolean("bootstrappedFromV1", false)
-      RelayPoolState(entries = normEntries, defaultPairIds = defaultIds, bootstrappedFromV1 = bootstrapped)
+      val autoBootstrapDone = obj.optBoolean("autoBootstrapDone", false)
+      RelayPoolState(
+        entries = normEntries,
+        defaultPairIds = defaultIds,
+        bootstrappedFromV1 = bootstrapped,
+        autoBootstrapDone = autoBootstrapDone,
+      )
     }.getOrDefault(RelayPoolState())
     return parsed to needsSave
   }
@@ -504,10 +511,12 @@ class ProfileRepository(
       entries = normEntries,
       defaultPairIds = defaultIds,
       bootstrappedFromV1 = state.bootstrappedFromV1,
+      autoBootstrapDone = state.autoBootstrapDone,
     )
     cachedRelayPoolByPath[relayPoolFile.absolutePath] = normState
     val root = JSONObject().apply {
       put("bootstrappedFromV1", normState.bootstrappedFromV1)
+      put("autoBootstrapDone", normState.autoBootstrapDone)
       put("defaultPairIds", JSONArray(defaultIds))
       val arr = JSONArray()
       normEntries.forEach { e ->
@@ -614,6 +623,7 @@ class ProfileRepository(
       entries = normalizeRelayPoolEntries(nextEntries),
       defaultPairIds = nextDefaultIds,
       bootstrappedFromV1 = true,
+      autoBootstrapDone = curState.autoBootstrapDone || !exists,
     )
     writeRelayPoolStateLocked(nextState)
 
@@ -632,6 +642,7 @@ class ProfileRepository(
       entries = nextEntries,
       defaultPairIds = filterValidRelayPoolIds(curState.defaultPairIds, nextEntries),
       bootstrappedFromV1 = true,
+      autoBootstrapDone = curState.autoBootstrapDone,
     )
     writeRelayPoolStateLocked(nextState)
 
@@ -643,9 +654,23 @@ class ProfileRepository(
     nextState to propagated
   }
 
+  fun prepareAutoBootstrapFreeP2P(hostRelayIds: List<String>): Boolean = synchronized(profileIoLock) {
+    val curState = loadRelayPoolStateLocked()
+    if (curState.autoBootstrapDone) return@synchronized false
+    val curProfiles = loadProfiles()
+    if (shouldAutoBootstrapFreeP2P(curState, curProfiles, hostRelayIds)) {
+      return@synchronized true
+    }
+    writeRelayPoolStateLocked(curState.copy(autoBootstrapDone = true))
+    false
+  }
+
   suspend fun syncFreeP2PNodes(
     mirrorPrefix: String = "",
     manifestUrl: String = DEFAULT_FREE_P2P_NODES_URL,
+    currentHostRelayIds: List<String> = emptyList(),
+    autoMountHostIfEmpty: Boolean = false,
+    markAutoBootstrapDone: Boolean = false,
   ): Result<FreeP2PSyncOutcome> = runCatching {
     val manifest = fetchFreeP2PNodesManifest(
       manifestUrl = manifestUrl,
@@ -659,6 +684,9 @@ class ProfileRepository(
         currentState = curState,
         currentProfiles = curProfiles,
         manifest = manifest,
+        currentHostRelayIds = currentHostRelayIds,
+        autoMountHostIfEmpty = autoMountHostIfEmpty,
+        markAutoBootstrapDone = markAutoBootstrapDone,
       )
       writeRelayPoolStateLocked(outcome.poolState)
       if (outcome.profilesChanged) {
@@ -673,6 +701,7 @@ class ProfileRepository(
     val nextState = curState.copy(
       defaultPairIds = filterValidRelayPoolIds(ids, curState.entries),
       bootstrappedFromV1 = true,
+      autoBootstrapDone = curState.autoBootstrapDone,
     )
     writeRelayPoolStateLocked(nextState)
     nextState

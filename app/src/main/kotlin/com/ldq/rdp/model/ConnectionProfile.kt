@@ -62,6 +62,7 @@ data class RelayPoolState(
   val entries: List<RelayPoolEntry> = emptyList(),
   val defaultPairIds: List<String> = emptyList(),
   val bootstrappedFromV1: Boolean = false,
+  val autoBootstrapDone: Boolean = false,
 )
 
 /**
@@ -426,6 +427,7 @@ fun bootstrapRelayPoolFromProfiles(
     entries = mutablePool,
     defaultPairIds = defaultIds,
     bootstrappedFromV1 = true,
+    autoBootstrapDone = existingPool.autoBootstrapDone || updatedProfiles.isNotEmpty() || mutablePool.isNotEmpty(),
   )
   return nextPool to updatedProfiles
 }

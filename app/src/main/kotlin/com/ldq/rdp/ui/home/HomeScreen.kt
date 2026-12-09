@@ -98,6 +98,7 @@ import com.freerdp.freerdpcore.services.LibFreeRDP
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.host.AndroidHostPreferences
 import com.ldq.rdp.host.AndroidHostTunnelController
 import com.ldq.rdp.host.AndroidHostUiState
 import com.ldq.rdp.host.buildUnifiedAndroidDevices
@@ -370,10 +371,6 @@ fun HomeScreen(
       RemoteSessionActivity.createIntent(context, launchTarget.id),
       RemoteSessionActivity.createSmoothTransitionBundle(context),
     )
-  }
-
-  LaunchedEffect(Unit) {
-    AndroidHostCoordinator.initialize(context)
   }
 
   LaunchedEffect(initialOpenAndroidHost) {
@@ -721,12 +718,22 @@ fun HomeScreen(
     freeP2PSyncStatus = null
     freeP2PSyncIsError = false
     coroutineScope.launch {
+      val curHostRelayIds = AndroidHostCoordinator.settings.value.relayPoolIds
+      val allowAutoMount = !AndroidHostPreferences.isHostRelayUserModified(context)
       val res = withContext(Dispatchers.IO) {
-        repository.syncFreeP2PNodes(mirrorPrefix = updateMirrorPrefix)
+        repository.syncFreeP2PNodes(
+          mirrorPrefix = updateMirrorPrefix,
+          currentHostRelayIds = curHostRelayIds,
+          autoMountHostIfEmpty = allowAutoMount,
+          markAutoBootstrapDone = true,
+        )
       }
       res.onSuccess { outcome ->
         relayPoolState = outcome.poolState
         profiles = outcome.profiles
+        if (outcome.hostRelayPoolChanged) {
+          AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
+        }
         freeP2PSyncIsError = false
         freeP2PSyncStatus = outcome.message
         if (outcome.profilesChanged) {
@@ -790,8 +797,35 @@ fun HomeScreen(
   }
 
   LaunchedEffect(Unit) {
+    AndroidHostCoordinator.initialize(context)
     if (updateRepo.shouldAutoCheck()) {
       performUpdateCheck(manual = false)
+    }
+    val curHostRelayIds = AndroidHostCoordinator.settings.value.relayPoolIds
+    val needsAutoBootstrap = withContext(Dispatchers.IO) {
+      repository.prepareAutoBootstrapFreeP2P(curHostRelayIds)
+    }
+    if (needsAutoBootstrap) {
+      val res = withContext(Dispatchers.IO) {
+        repository.syncFreeP2PNodes(
+          mirrorPrefix = updateMirrorPrefix,
+          currentHostRelayIds = curHostRelayIds,
+          autoMountHostIfEmpty = !AndroidHostPreferences.isHostRelayUserModified(context),
+          markAutoBootstrapDone = true,
+        )
+      }
+      res.onSuccess { outcome ->
+        relayPoolState = outcome.poolState
+        profiles = outcome.profiles
+        if (outcome.hostRelayPoolChanged && !AndroidHostPreferences.isHostRelayUserModified(context)) {
+          AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
+        }
+        if (outcome.profilesChanged) {
+          triggerProbeAndWallpaperSync(outcome.profiles, forceImmediate = true)
+        }
+      }.onFailure { err ->
+        Log.i("HomeScreen", "auto bootstrap free P2P nodes deferred: ${err.message}")
+      }
     }
   }
 
@@ -969,6 +1003,7 @@ fun HomeScreen(
       onDeletePoolEntry = { id ->
         runCatching {
           val (nextPool, nextProfiles) = repository.deleteRelayPoolEntry(id)
+          AndroidHostCoordinator.pruneDeletedHostRelayId(context, id)
           relayPoolState = nextPool
           profiles = nextProfiles
           triggerProbeAndWallpaperSync(nextProfiles, forceImmediate = true)

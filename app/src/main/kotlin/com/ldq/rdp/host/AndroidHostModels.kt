@@ -110,6 +110,19 @@ object AndroidHostPreferences {
   private const val KEY_MAX_LONG_EDGE = "max_long_edge"
   private const val KEY_MAX_FPS = "max_fps"
   private const val KEY_LAST_NON_LDQ_IME_ID = "last_non_ldq_ime_id"
+  private const val KEY_HOST_RELAY_USER_MODIFIED = "host_relay_user_modified"
+
+  fun isHostRelayUserModified(context: Context): Boolean {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(KEY_HOST_RELAY_USER_MODIFIED, false)
+  }
+
+  fun markHostRelayUserModified(context: Context, modified: Boolean = true) {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (prefs.getBoolean(KEY_HOST_RELAY_USER_MODIFIED, false) != modified) {
+      prefs.edit().putBoolean(KEY_HOST_RELAY_USER_MODIFIED, modified).apply()
+    }
+  }
 
   fun loadLastNonLdqImeId(context: Context): String? {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

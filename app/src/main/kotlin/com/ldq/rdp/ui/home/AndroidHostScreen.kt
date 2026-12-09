@@ -81,6 +81,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.host.AndroidHostCoordinator
 import com.ldq.rdp.host.AndroidHostImeService
 import com.ldq.rdp.host.AndroidHostMode
+import com.ldq.rdp.host.AndroidHostPreferences
 import com.ldq.rdp.host.AndroidHostQrGenerator
 import com.ldq.rdp.host.defaultAndroidHostDeviceName
 import com.ldq.rdp.host.summarizeAndroidHostPermissions
@@ -1171,6 +1172,7 @@ internal fun AndroidHostManagementSections(
               pool = relayPool,
               selectedIds = settings.relayPoolIds,
               onToggle = { id ->
+                AndroidHostPreferences.markHostRelayUserModified(context, true)
                 AndroidHostCoordinator.updateSettings(context) { prev ->
                   val cur = prev.relayPoolIds
                   val next = if (cur.contains(id)) cur.filterNot { it == id } else cur + id

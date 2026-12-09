@@ -310,6 +310,35 @@ object AndroidHostCoordinator {
     }
   }
 
+  fun applySyncedHostRelayPoolIds(context: Context, syncedHostIds: List<String>) {
+    val appCtx = context.applicationContext
+    ensureSettingsLoaded(appCtx)
+    val cleanIds = syncedHostIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    val prevIds = _settings.value.relayPoolIds
+    if (prevIds == cleanIds) return
+    updateSettings(appCtx) { prev ->
+      prev.copy(relayPoolIds = cleanIds)
+    }
+    if (AndroidHostStandbyService.isRunning() &&
+      shouldRemainOnlineInStandby(appCtx) &&
+      !_uiState.value.hasMediaProjection &&
+      AndroidHostTunnelController.currentHandle() > 0L
+    ) {
+      AndroidHostTunnelController.stopTunnelHost(appCtx, pausedLocked = false)
+      AndroidHostStandbyService.requestSync(appCtx)
+    }
+  }
+
+  fun pruneDeletedHostRelayId(context: Context, deletedId: String) {
+    val appCtx = context.applicationContext
+    ensureSettingsLoaded(appCtx)
+    val target = deletedId.trim()
+    if (target.isEmpty()) return
+    val prevIds = _settings.value.relayPoolIds
+    if (!prevIds.contains(target)) return
+    applySyncedHostRelayPoolIds(appCtx, prevIds.filterNot { it == target })
+  }
+
   fun kickController(sessionId: String) {
     val ctx = appContext ?: return
     ioScope.launch { AndroidHostTunnelController.kickControllerNow(ctx, sessionId) }

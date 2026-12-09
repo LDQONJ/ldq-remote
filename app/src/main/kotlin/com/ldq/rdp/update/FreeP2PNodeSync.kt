@@ -47,7 +47,25 @@ data class FreeP2PSyncOutcome(
   val boundProfilesCount: Int,
   val updatedAt: String,
   val message: String,
+  val hostRelayPoolIds: List<String> = emptyList(),
+  val hostRelayPoolChanged: Boolean = false,
+  val hostRelayAutoMounted: Boolean = false,
 )
+
+/**
+ * Returns true when this device appears freshly installed (no relay pool entries,
+ * no paired remote profiles, and no host-mounted relay IDs) and auto-bootstrap
+ * has not yet completed.
+ */
+fun shouldAutoBootstrapFreeP2P(
+  poolState: RelayPoolState,
+  profiles: List<ConnectionProfile>,
+  hostRelayIds: List<String>,
+): Boolean =
+  !poolState.autoBootstrapDone &&
+    poolState.entries.isEmpty() &&
+    profiles.isEmpty() &&
+    hostRelayIds.isEmpty()
 
 fun isGitHubHostedUrl(rawUrl: String): Boolean {
   val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -158,6 +176,9 @@ fun mergeFreeP2PNodes(
   currentProfiles: List<ConnectionProfile>,
   manifest: FreeP2PNodesManifest,
   generateId: () -> String = { UUID.randomUUID().toString() },
+  currentHostRelayIds: List<String> = emptyList(),
+  autoMountHostIfEmpty: Boolean = false,
+  markAutoBootstrapDone: Boolean = false,
 ): FreeP2PSyncOutcome {
   val mutableEntries = currentState.entries.toMutableList()
   val rebind = linkedMapOf<String, String>()
@@ -240,7 +261,14 @@ fun mergeFreeP2PNodes(
     entries = normalizedEntries,
     defaultPairIds = nextDefaultIds,
     bootstrappedFromV1 = true,
+    autoBootstrapDone = currentState.autoBootstrapDone || markAutoBootstrapDone,
   )
+
+  val (remappedHostIds, _) = remapProfilePoolIds(currentHostRelayIds, rebind)
+  val validHostIds = filterValidRelayPoolIds(remappedHostIds, normalizedEntries)
+  val hostAutoMounted = autoMountHostIfEmpty && validHostIds.isEmpty() && validSyncedIds.isNotEmpty()
+  val nextHostRelayIds = if (hostAutoMounted) validSyncedIds else validHostIds
+  val hostRelayPoolChanged = nextHostRelayIds != currentHostRelayIds
 
   var reboundProfiles = false
   val remappedProfiles = currentProfiles.map { profile ->
@@ -290,6 +318,9 @@ fun mergeFreeP2PNodes(
     boundProfilesCount = boundProfilesCount,
     updatedAt = manifest.updatedAt,
     message = message,
+    hostRelayPoolIds = nextHostRelayIds,
+    hostRelayPoolChanged = hostRelayPoolChanged,
+    hostRelayAutoMounted = hostAutoMounted,
   )
 }
 
