@@ -56,6 +56,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     // Fractional smooth scroll accumulators for precision trackpads
     private var scrollAccumX: Double = 0
     private var scrollAccumY: Double = 0
+    private var androidLeftDragFilter = AndroidLeftDragBoundsFilter()
 
     override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device ?? MTLCreateSystemDefaultDevice())
@@ -272,6 +273,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     func clearAllInputState() {
+        releaseAndroidLeftDragIfActive()
         let capsState = modifierDownState[0x39]
         scancodeDownByMacKeyCode.removeAll()
         modifierDownState.removeAll()
@@ -326,7 +328,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             NSCursor.arrow.set()
         }
         if !isInputBlocked() {
-            forwardMouseMove(event)
+            forwardMouseMove(event, leftButtonDown: (NSEvent.pressedMouseButtons & 1) != 0)
+        } else {
+            releaseAndroidLeftDragIfActive()
         }
     }
 
@@ -343,54 +347,72 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         pointerInsideCanvas = true
         if isInputBlocked() || pointHitsHud(event) {
             pointerOverHud = true
+            if isInputBlocked() {
+                releaseAndroidLeftDragIfActive()
+            }
             return
         }
         pointerOverHud = false
         if (!wasInside || wasOverHud), let win = window, win.isKeyWindow {
             (cursorHidden ? Self.invisibleCursor : activeNSCursor).set()
         }
-        forwardMouseMove(event)
+        forwardMouseMove(event, leftButtonDown: (NSEvent.pressedMouseButtons & 1) != 0)
     }
 
     override func mouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
         pointerOverHud = isInputBlocked()
-        guard !pointerOverHud else { return }
+        guard !pointerOverHud else {
+            releaseAndroidLeftDragIfActive()
+            return
+        }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
         }
-        forwardMouseMove(event)
+        forwardMouseMove(event, leftButtonDown: true)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
         pointerOverHud = isInputBlocked()
-        guard !pointerOverHud else { return }
+        guard !pointerOverHud else {
+            releaseAndroidLeftDragIfActive()
+            return
+        }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
         }
-        forwardMouseMove(event)
+        forwardMouseMove(event, leftButtonDown: (NSEvent.pressedMouseButtons & 1) != 0)
     }
 
     override func otherMouseDragged(with event: NSEvent) {
         pointerInsideCanvas = true
         pointerOverHud = isInputBlocked()
-        guard !pointerOverHud else { return }
+        guard !pointerOverHud else {
+            releaseAndroidLeftDragIfActive()
+            return
+        }
         if cursorHidden, let win = window, win.isKeyWindow {
             Self.invisibleCursor.set()
         }
-        forwardMouseMove(event)
+        forwardMouseMove(event, leftButtonDown: (NSEvent.pressedMouseButtons & 1) != 0)
     }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard !isInputBlocked(), !pointHitsHud(event) else { return }
+        guard !isInputBlocked(), !pointHitsHud(event) else {
+            releaseAndroidLeftDragIfActive()
+            return
+        }
         onCanvasClicked?()
         forwardMouseButton(button: 1, isDown: true, event: event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !isInputBlocked() else { return }
+        guard !isInputBlocked() else {
+            releaseAndroidLeftDragIfActive()
+            return
+        }
         forwardMouseButton(button: 1, isDown: false, event: event)
     }
 
@@ -683,26 +705,105 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         return hudHitTest(pt)
     }
 
-    private func mappedEventPoint(_ event: NSEvent) -> (x: UInt16, y: UInt16) {
+    private func clientEventGeometry(_ event: NSEvent) -> (
+        clientX: Double,
+        clientY: Double,
+        fit: AspectFitRect,
+        streamWidth: Int,
+        streamHeight: Int
+    ) {
         let pt = convert(event.locationInWindow, from: nil)
         let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
-        return mapClientToStreamCoords(
+        let cw = Double(bounds.width)
+        let ch = Double(bounds.height)
+        let fit = computeAspectFitRect(
+            containerWidth: cw,
+            containerHeight: ch,
+            streamWidth: dims.width,
+            streamHeight: dims.height
+        )
+        return (
             clientX: Double(pt.x),
             clientY: Double(bounds.height - pt.y),
-            clientWidth: Double(bounds.width),
-            clientHeight: Double(bounds.height),
+            fit: fit,
             streamWidth: dims.width,
             streamHeight: dims.height
         )
     }
 
-    private func forwardMouseMove(_ event: NSEvent) {
-        let coords = mappedEventPoint(event)
+    private func releaseAndroidLeftDragIfActive() {
+        let isAndroidHost = streamClient?.currentConfigSnapshot().isHostAndroid == true
+        if isAndroidHost, androidLeftDragFilter.isActive {
+            let sx = androidLeftDragFilter.lastStreamX
+            let sy = androidLeftDragFilter.lastStreamY
+            androidLeftDragFilter.reset()
+            streamClient?.sendMouseButton(button: 1, isDown: false, normX: sx, normY: sy)
+        } else {
+            androidLeftDragFilter.reset()
+        }
+    }
+
+    private func forwardMouseMove(_ event: NSEvent, leftButtonDown: Bool) {
+        let geom = clientEventGeometry(event)
+        if streamClient?.currentConfigSnapshot().isHostAndroid == true {
+            let dragRes = androidLeftDragFilter.onMouseMove(
+                leftButtonDown: leftButtonDown,
+                clientX: geom.clientX,
+                clientY: geom.clientY,
+                fit: geom.fit,
+                streamWidth: geom.streamWidth,
+                streamHeight: geom.streamHeight
+            )
+            switch dragRes.action {
+            case .emitBoundaryUp:
+                streamClient?.sendMouseButton(
+                    button: 1,
+                    isDown: false,
+                    normX: dragRes.streamX,
+                    normY: dragRes.streamY
+                )
+                return
+            case .dropAfterExit:
+                return
+            case .none:
+                break
+            }
+        }
+        let coords = mapClientPointToStreamCoords(
+            clientX: geom.clientX,
+            clientY: geom.clientY,
+            fit: geom.fit,
+            streamWidth: geom.streamWidth,
+            streamHeight: geom.streamHeight
+        )
         streamClient?.sendMouseMove(normX: coords.x, normY: coords.y)
     }
 
     private func forwardMouseButton(button: UInt8, isDown: Bool, event: NSEvent) {
-        let coords = mappedEventPoint(event)
+        let geom = clientEventGeometry(event)
+        let coords = mapClientPointToStreamCoords(
+            clientX: geom.clientX,
+            clientY: geom.clientY,
+            fit: geom.fit,
+            streamWidth: geom.streamWidth,
+            streamHeight: geom.streamHeight
+        )
+        if streamClient?.currentConfigSnapshot().isHostAndroid == true, button == 1 {
+            if isDown {
+                androidLeftDragFilter.onLeftButtonDown(
+                    clientX: geom.clientX,
+                    clientY: geom.clientY,
+                    fit: geom.fit,
+                    mappedX: coords.x,
+                    mappedY: coords.y
+                )
+            } else {
+                let upRes = androidLeftDragFilter.onLeftButtonUp()
+                if upRes.action == .dropAfterExit {
+                    return
+                }
+            }
+        }
         streamClient?.sendMouseButton(button: button, isDown: isDown, normX: coords.x, normY: coords.y)
     }
 

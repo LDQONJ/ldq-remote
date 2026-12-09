@@ -2091,4 +2091,156 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(offScreen.x + offScreen.width, 3386)
         XCTAssertGreaterThanOrEqual(offScreen.y, -148)
     }
+
+    func testAndroidLeftDragBoundsFilterClipsBorderExitAndDropsStallMoves() {
+        let phoneFit = AspectFitRect(x: 480, y: 0, width: 320, height: 720)
+        XCTAssertTrue(isClientPointInsideFitRect(clientX: 480, clientY: 0, fit: phoneFit))
+        XCTAssertTrue(isClientPointInsideFitRect(clientX: 799.5, clientY: 719.5, fit: phoneFit))
+        XCTAssertFalse(isClientPointInsideFitRect(clientX: 479.9, clientY: 360, fit: phoneFit))
+        XCTAssertFalse(isClientPointInsideFitRect(clientX: 800, clientY: 360, fit: phoneFit))
+
+        var filter = AndroidLeftDragBoundsFilter()
+        let startCoords = mapClientPointToStreamCoords(
+            clientX: 720,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        filter.onLeftButtonDown(clientX: 720, clientY: 360, fit: phoneFit, mappedX: startCoords.x, mappedY: startCoords.y)
+        XCTAssertTrue(filter.isActive)
+        XCTAssertFalse(filter.hasExited)
+
+        let resMove = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 780,
+            clientY: 380,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resMove.action, .none)
+
+        // Exiting past right edge immediately emits boundary Up and avoids dw-1 stall.
+        let resRightExit = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 820,
+            clientY: 400,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resRightExit.action, .emitBoundaryUp)
+        XCTAssertEqual(resRightExit.streamX, 1079)
+        XCTAssertTrue(resRightExit.streamY >= 1298 && resRightExit.streamY <= 1302)
+        XCTAssertFalse(filter.isActive)
+        XCTAssertTrue(filter.hasExited)
+
+        let resWall = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 920,
+            clientY: 440,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resWall.action, .dropAfterExit)
+
+        let resLateUp = filter.onLeftButtonUp()
+        XCTAssertEqual(resLateUp.action, .dropAfterExit)
+        XCTAssertFalse(filter.isActive)
+        XCTAssertFalse(filter.hasExited)
+
+        // Left exit clips cleanly, and hover resets exited state if released externally.
+        let leftStart = mapClientPointToStreamCoords(
+            clientX: 510,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        filter.onLeftButtonDown(clientX: 510, clientY: 360, fit: phoneFit, mappedX: leftStart.x, mappedY: leftStart.y)
+        let resLeftExit = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 450,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resLeftExit.action, .emitBoundaryUp)
+        XCTAssertEqual(resLeftExit.streamX, 0)
+        let resHoverReset = filter.onMouseMove(
+            leftButtonDown: false,
+            clientX: 440,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resHoverReset.action, .none)
+        XCTAssertFalse(filter.hasExited)
+        XCTAssertFalse(filter.isActive)
+
+        // Top and bottom exits clip cleanly.
+        let topStart = mapClientPointToStreamCoords(
+            clientX: 640,
+            clientY: 25,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        filter.onLeftButtonDown(clientX: 640, clientY: 25, fit: phoneFit, mappedX: topStart.x, mappedY: topStart.y)
+        let resTopExit = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 640,
+            clientY: -10,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resTopExit.action, .emitBoundaryUp)
+        XCTAssertEqual(resTopExit.streamY, 0)
+        _ = filter.onLeftButtonUp()
+
+        let botStart = mapClientPointToStreamCoords(
+            clientX: 640,
+            clientY: 700,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        filter.onLeftButtonDown(clientX: 640, clientY: 700, fit: phoneFit, mappedX: botStart.x, mappedY: botStart.y)
+        let resBotExit = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 640,
+            clientY: 750,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resBotExit.action, .emitBoundaryUp)
+        XCTAssertEqual(resBotExit.streamY, 2399)
+        _ = filter.onLeftButtonUp()
+
+        // Dragging inside the letterbox margin outside fit does not emit boundary up.
+        let letterboxCoords = mapClientPointToStreamCoords(
+            clientX: 100,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        filter.onLeftButtonDown(clientX: 100, clientY: 360, fit: phoneFit, mappedX: letterboxCoords.x, mappedY: letterboxCoords.y)
+        XCTAssertFalse(filter.isActive)
+        let resLetterbox = filter.onMouseMove(
+            leftButtonDown: true,
+            clientX: 40,
+            clientY: 360,
+            fit: phoneFit,
+            streamWidth: 1080,
+            streamHeight: 2400
+        )
+        XCTAssertEqual(resLetterbox.action, .none)
+    }
 }

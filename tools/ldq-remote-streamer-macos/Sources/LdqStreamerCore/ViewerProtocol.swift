@@ -1381,6 +1381,26 @@ public func computeAspectFitRect(
     return AspectFitRect(x: dstX, y: dstY, width: dstW, height: dstH)
 }
 
+/// Maps top-left container coordinates (`clientX`, `clientY`) inside a precomputed `AspectFitRect`
+/// into `0...(sw-1)` x `0...(sh-1)` stream pixel coordinates matching Windows/macOS DirectStream wire protocol.
+public func mapClientPointToStreamCoords(
+    clientX: Double,
+    clientY: Double,
+    fit: AspectFitRect,
+    streamWidth sw: Int,
+    streamHeight sh: Int
+) -> (x: UInt16, y: UInt16) {
+    let safeSW = max(1, sw)
+    let safeSH = max(1, sh)
+    let denomX = max(1.0, fit.width - 1.0)
+    let denomY = max(1.0, fit.height - 1.0)
+    let u = min(max((clientX - fit.x) / denomX, 0.0), 1.0)
+    let v = min(max((clientY - fit.y) / denomY, 0.0), 1.0)
+    let sx = min(safeSW - 1, max(0, Int((u * Double(safeSW - 1)).rounded())))
+    let sy = min(safeSH - 1, max(0, Int((v * Double(safeSH - 1)).rounded())))
+    return (UInt16(sx), UInt16(sy))
+}
+
 /// Maps top-left container coordinates (`clientX`, `clientY`) inside `clientW x clientH`
 /// into `0...(sw-1)` x `0...(sh-1)` stream pixel coordinates matching Windows/macOS DirectStream wire protocol.
 public func mapClientToStreamCoords(
@@ -1394,13 +1414,187 @@ public func mapClientToStreamCoords(
     let safeSW = max(1, sw)
     let safeSH = max(1, sh)
     let fit = computeAspectFitRect(containerWidth: cw, containerHeight: ch, streamWidth: safeSW, streamHeight: safeSH)
-    let denomX = max(1.0, fit.width - 1.0)
-    let denomY = max(1.0, fit.height - 1.0)
-    let u = min(max((clientX - fit.x) / denomX, 0.0), 1.0)
-    let v = min(max((clientY - fit.y) / denomY, 0.0), 1.0)
-    let sx = min(safeSW - 1, max(0, Int((u * Double(safeSW - 1)).rounded())))
-    let sy = min(safeSH - 1, max(0, Int((v * Double(safeSH - 1)).rounded())))
-    return (UInt16(sx), UInt16(sy))
+    return mapClientPointToStreamCoords(
+        clientX: clientX,
+        clientY: clientY,
+        fit: fit,
+        streamWidth: safeSW,
+        streamHeight: safeSH
+    )
+}
+
+public func isClientPointInsideFitRect(
+    clientX: Double,
+    clientY: Double,
+    fit: AspectFitRect
+) -> Bool {
+    guard fit.width > 0, fit.height > 0 else { return false }
+    return clientX >= fit.x && clientX < fit.x + fit.width
+        && clientY >= fit.y && clientY < fit.y + fit.height
+}
+
+public func clipClientExitToFitRect(
+    x0: Double,
+    y0: Double,
+    x1: Double,
+    y1: Double,
+    fit: AspectFitRect
+) -> (x: Double, y: Double) {
+    let minX = fit.x
+    let minY = fit.y
+    let maxX = fit.x + max(0.0, fit.width - 1.0)
+    let maxY = fit.y + max(0.0, fit.height - 1.0)
+    let exitUpperX = fit.x + max(1.0, fit.width)
+    let exitUpperY = fit.y + max(1.0, fit.height)
+    var bestT = 1.0
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if x1 < minX {
+        let t = (dx < 0.0) ? min(max((minX - x0) / dx, 0.0), 1.0) : 0.0
+        if t < bestT { bestT = t }
+    } else if x1 >= exitUpperX {
+        let t = (dx > 0.0) ? min(max((maxX - x0) / dx, 0.0), 1.0) : 0.0
+        if t < bestT { bestT = t }
+    }
+    if y1 < minY {
+        let t = (dy < 0.0) ? min(max((minY - y0) / dy, 0.0), 1.0) : 0.0
+        if t < bestT { bestT = t }
+    } else if y1 >= exitUpperY {
+        let t = (dy > 0.0) ? min(max((maxY - y0) / dy, 0.0), 1.0) : 0.0
+        if t < bestT { bestT = t }
+    }
+    let outX = min(max(x0 + dx * bestT, minX), maxX)
+    let outY = min(max(y0 + dy * bestT, minY), maxY)
+    return (outX, outY)
+}
+
+public struct AndroidLeftDragResult: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case none
+        case dropAfterExit
+        case emitBoundaryUp
+    }
+
+    public let action: Action
+    public let streamX: UInt16
+    public let streamY: UInt16
+
+    public init(action: Action = .none, streamX: UInt16 = 0, streamY: UInt16 = 0) {
+        self.action = action
+        self.streamX = streamX
+        self.streamY = streamY
+    }
+}
+
+/// Prevents clamped edge stalls during mouse-drag swipes on an Android host viewport.
+/// When a left-drag started inside the aspect-fit Android display crosses past any video border,
+/// clips the exit segment to the border, immediately emits LeftButtonUp, and drops subsequent
+/// out-of-bounds clamped moves and the late external LeftButtonUp.
+public struct AndroidLeftDragBoundsFilter: Sendable {
+    public private(set) var isActive: Bool = false
+    public private(set) var hasExited: Bool = false
+    private var prevClientX: Double = 0
+    private var prevClientY: Double = 0
+    public private(set) var lastStreamX: UInt16 = 0
+    public private(set) var lastStreamY: UInt16 = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        isActive = false
+        hasExited = false
+        prevClientX = 0
+        prevClientY = 0
+        lastStreamX = 0
+        lastStreamY = 0
+    }
+
+    public mutating func onLeftButtonDown(
+        clientX: Double,
+        clientY: Double,
+        fit: AspectFitRect,
+        mappedX: UInt16,
+        mappedY: UInt16
+    ) {
+        hasExited = false
+        lastStreamX = mappedX
+        lastStreamY = mappedY
+        if isClientPointInsideFitRect(clientX: clientX, clientY: clientY, fit: fit) {
+            isActive = true
+            prevClientX = clientX
+            prevClientY = clientY
+        } else {
+            isActive = false
+        }
+    }
+
+    public mutating func onMouseMove(
+        leftButtonDown: Bool,
+        clientX: Double,
+        clientY: Double,
+        fit: AspectFitRect,
+        streamWidth: Int,
+        streamHeight: Int
+    ) -> AndroidLeftDragResult {
+        if !leftButtonDown {
+            if hasExited {
+                reset()
+            }
+            isActive = false
+            return AndroidLeftDragResult()
+        }
+        if hasExited {
+            return AndroidLeftDragResult(action: .dropAfterExit, streamX: lastStreamX, streamY: lastStreamY)
+        }
+        if !isActive {
+            return AndroidLeftDragResult()
+        }
+        if isClientPointInsideFitRect(clientX: clientX, clientY: clientY, fit: fit) {
+            prevClientX = clientX
+            prevClientY = clientY
+            let mapped = mapClientPointToStreamCoords(
+                clientX: clientX,
+                clientY: clientY,
+                fit: fit,
+                streamWidth: streamWidth,
+                streamHeight: streamHeight
+            )
+            lastStreamX = mapped.x
+            lastStreamY = mapped.y
+            return AndroidLeftDragResult()
+        }
+
+        let exited = clipClientExitToFitRect(
+            x0: prevClientX,
+            y0: prevClientY,
+            x1: clientX,
+            y1: clientY,
+            fit: fit
+        )
+        let mapped = mapClientPointToStreamCoords(
+            clientX: exited.x,
+            clientY: exited.y,
+            fit: fit,
+            streamWidth: streamWidth,
+            streamHeight: streamHeight
+        )
+        isActive = false
+        hasExited = true
+        lastStreamX = mapped.x
+        lastStreamY = mapped.y
+        return AndroidLeftDragResult(action: .emitBoundaryUp, streamX: mapped.x, streamY: mapped.y)
+    }
+
+    public mutating func onLeftButtonUp() -> AndroidLeftDragResult {
+        if hasExited {
+            let res = AndroidLeftDragResult(action: .dropAfterExit, streamX: lastStreamX, streamY: lastStreamY)
+            reset()
+            return res
+        }
+        isActive = false
+        hasExited = false
+        return AndroidLeftDragResult()
+    }
 }
 
 /// Maps `0...(sw-1)` x `0...(sh-1)` remote caret/cursor pixel coordinates back into top-left container coordinates.
