@@ -157,8 +157,7 @@ private fun spacerSpec(weight: Float): PcKeyCapSpec = PcKeyCapSpec(
 )
 
 private fun letterSpec(label: String, keyCode: Int, weight: Float = 1f): PcKeyCapSpec = PcKeyCapSpec(
-  primaryLabel = label.lowercase(),
-  shiftLabel = label.uppercase(),
+  primaryLabel = label.uppercase(),
   weight = weight,
   target = hwTarget(keyCode),
   role = PcKeyRole.NORMAL,
@@ -580,9 +579,9 @@ private fun PortraitPagedPcKeyboardBody(
   val ctrlLabel = if (isMacOsHost) "⌃Ctrl" else "Ctrl"
   val altLabel = if (isMacOsHost) "⌥Opt" else "Alt"
   val winLabel = if (isMacOsHost) "⌘Cmd" else "Win"
-  val rCtrlLabel = if (isMacOsHost) "R⌃" else "RCtrl"
-  val rAltLabel = if (isMacOsHost) "R⌥" else "RAlt"
-  val rWinLabel = if (isMacOsHost) "R⌘" else "RWin"
+  val rCtrlLabel = if (isMacOsHost) "⌃" else "Ctrl"
+  val rAltLabel = if (isMacOsHost) "⌥" else "Alt"
+  val rWinLabel = if (isMacOsHost) "⌘" else "Win"
   val enterLabel = if (isMacOsHost) "↩" else "↵"
 
   fun bottomModifierCluster(): List<PcKeyCapSpec> = if (isMacOsHost) {
@@ -684,7 +683,7 @@ private fun PortraitPagedPcKeyboardBody(
           utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, role = PcKeyRole.PRIMARY_ACTION),
         ),
         44.dp to listOf(
-          modifierSpec("R⇧", KeyEvent.KEYCODE_SHIFT_RIGHT, denseFont = true),
+          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_RIGHT),
           modifierSpec(rCtrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, denseFont = true),
           modifierSpec(rAltLabel, KeyEvent.KEYCODE_ALT_RIGHT, denseFont = true),
           modifierSpec(rWinLabel, KeyEvent.KEYCODE_META_RIGHT, denseFont = true),
@@ -879,7 +878,7 @@ private fun FullAnsiMainKeyboardBlock(
             utilitySpec("PgUp", KeyEvent.KEYCODE_PAGE_UP, denseFont = true),
             utilitySpec("PgDn", KeyEvent.KEYCODE_PAGE_DOWN, denseFont = true),
             if (isMacOsHost) {
-              modifierSpec(if (compactHorizontal) "R⌘" else "RCmd", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+              modifierSpec(if (compactHorizontal) "⌘" else "Cmd", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
             } else {
               PcKeyCapSpec(
                 primaryLabel = "C+A+D",
@@ -977,7 +976,7 @@ private fun FullAnsiMainKeyboardBlock(
           dualSpec(",", "<", KeyEvent.KEYCODE_COMMA),
           dualSpec(".", ">", KeyEvent.KEYCODE_PERIOD),
           dualSpec("/", "?", KeyEvent.KEYCODE_SLASH),
-          modifierSpec("R⇧", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.75f, denseFont = true),
+          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.75f),
           utilitySpec("↑", KeyEvent.KEYCODE_DPAD_UP, weight = 1.0f),
         ),
       )
@@ -988,9 +987,9 @@ private fun FullAnsiMainKeyboardBlock(
             modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = true),
             modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.25f, denseFont = true),
             utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 4.95f, role = PcKeyRole.NORMAL, denseFont = true),
-            modifierSpec("R$winLabel", KeyEvent.KEYCODE_META_RIGHT, weight = 1.1f, denseFont = true),
-            modifierSpec("R$altLabel", KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
-            modifierSpec("R$ctrlLabel", KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.0f, denseFont = true),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.1f, denseFont = true),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.0f, denseFont = true),
             utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
             utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
             utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
@@ -1001,9 +1000,9 @@ private fun FullAnsiMainKeyboardBlock(
             modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.1f, denseFont = true),
             modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = true),
             utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 5.1f, role = PcKeyRole.NORMAL, denseFont = true),
-            modifierSpec("RAlt", KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
             utilitySpec(if (compactHorizontal) "App" else "Menu", KeyEvent.KEYCODE_MENU, weight = 1.0f, denseFont = true),
-            modifierSpec(if (compactHorizontal) "RCtl" else "RCtrl", KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.1f, denseFont = true),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.1f, denseFont = true),
             utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
             utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
             utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
@@ -1046,7 +1045,7 @@ private fun ExpandedNavAndNumpadBlock(
         lockSpec("ScrLk", KeyEvent.KEYCODE_SCROLL_LOCK, LockLedKind.SCROLL),
         PcKeyCapSpec(primaryLabel = "Pause", target = PcKeyTarget.pauseBreak(), role = PcKeyRole.UTILITY, denseFont = true),
         if (isMacOsHost) {
-          modifierSpec("R⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
         } else {
           PcKeyCapSpec(primaryLabel = "C+A+D", target = PcKeyTarget.ctrlAltDel(), role = PcKeyRole.DANGER, denseFont = true)
         },
@@ -1061,7 +1060,7 @@ private fun ExpandedNavAndNumpadBlock(
         utilitySpec("Home", KeyEvent.KEYCODE_MOVE_HOME, denseFont = true),
         utilitySpec("PgUp", KeyEvent.KEYCODE_PAGE_UP, denseFont = true),
         if (isMacOsHost) utilitySpec("Menu", KeyEvent.KEYCODE_MENU, denseFont = true)
-        else modifierSpec("RWin", KeyEvent.KEYCODE_META_RIGHT, denseFont = true),
+        else modifierSpec("Win", KeyEvent.KEYCODE_META_RIGHT, denseFont = true),
         spacerSpec(0.3f),
         numNavSpec("7", "Home", KeyEvent.KEYCODE_NUMPAD_7),
         numNavSpec("8", "↑", KeyEvent.KEYCODE_NUMPAD_8),
@@ -1142,9 +1141,9 @@ private fun TabletSideNavAndNumpadColumn(
           PcKeyCapSpec(primaryLabel = "C+A+D", target = PcKeyTarget.ctrlAltDel(), role = PcKeyRole.DANGER, denseFont = true)
         },
         if (isMacOsHost) {
-          modifierSpec("R⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
         } else {
-          modifierSpec("RWin", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+          modifierSpec("Win", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
         },
       ),
       numRowH to listOf(
@@ -1382,12 +1381,9 @@ private fun PcKeyboardKeyCap(
   }
 
   val shiftActive = visualState.isShiftEffective
-  val (resolvedMain, resolvedSub) = remember(spec, shiftActive, visualState.capsLockOn, visualState.numLockOn) {
+  val (resolvedMain, resolvedSub) = remember(spec, shiftActive, visualState.numLockOn) {
     when {
-      spec.isLetter -> {
-        val showUpper = visualState.capsLockOn xor shiftActive
-        (if (showUpper) (spec.shiftLabel ?: spec.primaryLabel.uppercase()) else spec.primaryLabel.lowercase()) to null
-      }
+      spec.isLetter -> spec.primaryLabel.uppercase() to null
       spec.flipWithNumLock && spec.shiftLabel != null -> {
         if (visualState.numLockOn) {
           spec.primaryLabel to spec.shiftLabel.takeIf { it.isNotBlank() }
@@ -1435,7 +1431,7 @@ private fun PcKeyboardKeyCap(
         text = resolvedSub,
         fontSize = if (compactHorizontal) 7.5.sp else 8.5.sp,
         lineHeight = 9.sp,
-        fontFamily = FontFamily.Monospace,
+        fontFamily = FontFamily.SansSerif,
         color = TextMuted,
         maxLines = 1,
         softWrap = false,
@@ -1473,7 +1469,7 @@ private fun PcKeyboardKeyCap(
       text = resolvedMain,
       fontSize = mainFontSize,
       lineHeight = (mainFontSize.value + 2f).sp,
-      fontFamily = FontFamily.Monospace,
+      fontFamily = FontFamily.SansSerif,
       fontWeight = if (isDownVisual || spec.role == PcKeyRole.PRIMARY_ACTION) FontWeight.SemiBold else FontWeight.Medium,
       color = mainLabelColor,
       maxLines = 1,
