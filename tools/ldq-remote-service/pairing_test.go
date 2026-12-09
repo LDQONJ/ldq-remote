@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1351,6 +1352,171 @@ func TestPairingMultiRelayConcurrentPathsNeverReturnsAlreadyUsed(t *testing.T) {
 	if loser.finishedAt.Before(winner.finishedAt.Add(-5 * time.Millisecond)) {
 		t.Fatalf("expected host to finish writing winning PairEnrollResponse before sending consumed error to sibling stream (winner=%v loser=%v)",
 			winner.finishedAt, loser.finishedAt)
+	}
+}
+
+func TestPinPairingOverRelayOnlyPreservesRelayRouteUntilDelivered(t *testing.T) {
+	srvToken := "relay-only-pin-srv-tok"
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      srvToken,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	// Proxy between PairHost and srv: strips direct host addresses from MsgPairPeerInfo so
+	// direct P2P cannot bypass srv.pairRelays, forcing the entire SPAKE2 + large wallpaper
+	// PairEnrollResponse flow through srv's relay forwarding path.
+	cliSrvProxy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(cliSrvProxy): %v", err)
+	}
+	defer cliSrvProxy.Close()
+
+	toSrvFromProxy, err := net.DialUDP("udp4", nil, srv.Addr())
+	if err != nil {
+		t.Fatalf("DialUDP(srv): %v", err)
+	}
+	defer toSrvFromProxy.Close()
+
+	var cliAddrMu sync.Mutex
+	var lastCliAddr *net.UDPAddr
+	var relayModeQuerySeen atomic.Bool
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rErr := cliSrvProxy.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			cliAddrMu.Lock()
+			lastCliAddr = copyUDPAddr(from)
+			cliAddrMu.Unlock()
+			if isControlPacket(buf[:n]) {
+				if pkt, dErr := decodeControlPacket(buf[:n]); dErr == nil && pkt.Type == MsgPairQuery && pkt.Mode == ModeRelay {
+					relayModeQuerySeen.Store(true)
+				}
+			}
+			_, _ = toSrvFromProxy.Write(buf[:n])
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rErr := toSrvFromProxy.Read(buf)
+			if rErr != nil {
+				return
+			}
+			out := buf[:n]
+			if isControlPacket(out) {
+				if pkt, dErr := decodeControlPacket(out); dErr == nil {
+					if pkt.Type == MsgPunchCoord {
+						continue
+					}
+					if pkt.Type == MsgPairPeerInfo || pkt.Type == MsgPeerInfo || pkt.Type == MsgRegistered {
+						pkt.LocalAddrs = nil
+						pkt.Candidates = nil
+						pkt.PeerPublic = ""
+						pkt.Sig = ""
+						SignControlPacket(&pkt, "ldq-server", srvToken)
+						if encoded, eErr := encodeControlPacket(pkt); eErr == nil {
+							out = encoded
+						}
+					}
+				}
+			}
+			cliAddrMu.Lock()
+			dst := copyUDPAddr(lastCliAddr)
+			cliAddrMu.Unlock()
+			if dst != nil {
+				_, _ = cliSrvProxy.WriteToUDP(out, dst)
+			}
+		}
+	}()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	bigPayload := bytes.Repeat([]byte{0x5A}, 110*1024)
+	const bigHash = "relay-pin-110k-hash"
+
+	hostDir := t.TempDir()
+	host, err := StartHost(HostConfig{
+		HostName:            "Mac-Relay-Pin-Host",
+		ServerAddr:          srv.Addr().String(),
+		Room:                "mac-relay-pin-room",
+		Token:               "mac-relay-pin-secret",
+		ServerToken:         srvToken,
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+		WallpaperProvider: func() ([]byte, string, error) {
+			return bigPayload, bigHash, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	host.ignorePunch = true
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+
+	pairSt, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	res, err := PairHost(ctx, PairHostRequest{
+		IdentityDir:      t.TempDir(),
+		DeviceName:       "HUAWEI",
+		DeviceType:       "pc",
+		PinCode:          pairSt.PinCode,
+		RelayServers:     []RelayServerEntry{{Name: "Relay", Addr: cliSrvProxy.LocalAddr().String(), Token: srvToken}},
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+		Timeout:          10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost(PIN over relay only): %v", err)
+	}
+	if !relayModeQuerySeen.Load() {
+		t.Fatalf("expected PairHost to fall back to ModeRelay MsgPairQuery through srv")
+	}
+	if res.HostFingerprint != host.Fingerprint() || res.Token != "mac-relay-pin-secret" || res.WallpaperHash != bigHash {
+		t.Fatalf("unexpected relay PIN pair result: %+v", res)
+	}
+	if !host.trusted.IsAllowed(res.LocalFP) {
+		t.Fatalf("expected paired client %s in host allowlist", res.LocalFP)
+	}
+
+	lookupKey := PairLookupKey(pairSt.PinCode)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		_, stillRegistered := srv.pairEntries[lookupKey]
+		srv.mu.Unlock()
+		if !stillRegistered {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	srv.mu.Lock()
+	_, stillRegistered := srv.pairEntries[lookupKey]
+	srv.mu.Unlock()
+	if stillRegistered {
+		t.Fatalf("expected host to cancel server pairEntries[%s] after client finished receiving response", lookupKey)
 	}
 }
 

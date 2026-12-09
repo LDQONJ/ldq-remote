@@ -987,7 +987,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if wErr := writePairFrame(st, reqFrame); wErr != nil {
 				return nil, wErr
 			}
-			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 6*time.Second))
 			var chal PairEnrollChallenge
 			if rErr := readPairFrame(st, &chal); rErr != nil {
 				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
@@ -1016,7 +1016,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}); wErr != nil {
 				return nil, wErr
 			}
-			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 8*time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
 				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
@@ -1043,7 +1043,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if wErr := writePairFrame(st, reqFrame); wErr != nil {
 				return nil, wErr
 			}
-			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 8*time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
 				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
@@ -1700,6 +1700,16 @@ func selectEnabledRelayAddr(
 		}
 	}
 	return nil
+}
+
+func pairStreamReadDeadline(ctx context.Context, preferred time.Duration) time.Time {
+	dl := time.Now().Add(preferred)
+	if ctx != nil {
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			return ctxDL
+		}
+	}
+	return dl
 }
 
 func isTransientPairDialErr(err error) bool {

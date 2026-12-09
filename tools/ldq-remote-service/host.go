@@ -5711,10 +5711,6 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 	h.ctrlStatusGen.Add(1)
 	h.notifyRegisterStatusUpdate()
 
-	if cancelLookupKey != "" && h.hasServerTargets() {
-		h.sendPairRegisterPacket(cancelLookupKey, 0)
-	}
-
 	_, targetPort := splitHostPortOrIP(h.cfg.TargetAddr, 3389)
 	_, streamPort := splitHostPortOrIP(h.cfg.StreamTargetAddr, 34890)
 
@@ -5753,9 +5749,46 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		ScreenHeight:          func() int { _, sh := h.currentScreenSize(); return sh }(),
 		PairedAtMs:            pairedAtMs,
 	}
-	_ = writePairFrame(stream, resp)
+	_ = stream.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	writeErr := writePairFrame(stream, resp)
+	if writeErr == nil {
+		_ = stream.Close()
+	} else {
+		log.Printf("[host] ⚠️ 配对响应写回控制端失败 (name=%q fp=%s remote=%s err=%v)",
+			cleanName, ShortFingerprint(clientFP), conn.RemoteAddr(), writeErr)
+	}
+	// Defer MsgPairRegister(RemainingSec=0) until after the client finishes receiving
+	// PairEnrollResponse and closes the pairing connection; canceling earlier purges
+	// the server's pairRelays forwarding route mid-flight on relay-backed PIN pairing.
+	if cancelLookupKey != "" && h.hasServerTargets() {
+		h.schedulePostEnrollPairRegisterCancel(conn, cancelLookupKey, writeErr == nil)
+	}
 	log.Printf("[host] ✅ 设备扫码/配对成功并写入白名单: name=%q fp=%s remote=%s bidirectional=%v hostClientFP=%s",
 		cleanName, ShortFingerprint(clientFP), conn.RemoteAddr(), peerHost != nil, ShortFingerprint(resp.HostClientFingerprint))
+}
+
+func (h *HostService) schedulePostEnrollPairRegisterCancel(conn *quic.Conn, lookupKey string, waitForPeerClose bool) {
+	if h == nil || lookupKey == "" || !h.hasServerTargets() {
+		return
+	}
+	if !waitForPeerClose || conn == nil {
+		h.sendPairRegisterPacket(lookupKey, 0)
+		return
+	}
+	go func() {
+		timer := time.NewTimer(2500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-conn.Context().Done():
+		case <-timer.C:
+		case <-h.closeCh:
+			return
+		}
+		if h.isClosed() {
+			return
+		}
+		h.sendPairRegisterPacket(lookupKey, 0)
+	}()
 }
 
 func (h *HostService) rejectStreamIfControlDenied(

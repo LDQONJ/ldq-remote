@@ -532,10 +532,6 @@ final class HudToggleRowView: NSView {
         layer?.backgroundColor = palette.rowHoverBg.cgColor
     }
 
-    override var isEnabled: Bool {
-        didSet { applyStyle() }
-    }
-
     override func mouseExited(with event: NSEvent) {
         _ = event
         hovered = false
@@ -829,10 +825,6 @@ final class HudHeroTileButton: NSView {
         _ = event
         hovered = true
         applyColors()
-    }
-
-    override var isEnabled: Bool {
-        didSet { applyStyle() }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1231,10 +1223,6 @@ private final class HudSegItemButton: NSView {
         applyColors()
     }
 
-    override var isEnabled: Bool {
-        didSet { applyStyle() }
-    }
-
     override func mouseExited(with event: NSEvent) {
         _ = event
         hovered = false
@@ -1382,10 +1370,6 @@ final class HudNavRowView: NSView {
         layer?.backgroundColor = palette.rowHoverBg.cgColor
         iconView?.tintColor = palette.textPrimary
         valueLabel?.textColor = palette.textPrimary
-    }
-
-    override var isEnabled: Bool {
-        didSet { applyStyle() }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1600,10 +1584,6 @@ final class HudMonochromeTextField: NSView, NSTextFieldDelegate {
         _ = event
         hovered = true
         syncBorder()
-    }
-
-    override var isEnabled: Bool {
-        didSet { applyStyle() }
     }
 
     override func mouseExited(with event: NSEvent) {
