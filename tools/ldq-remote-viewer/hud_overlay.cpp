@@ -201,6 +201,7 @@ struct D2DContext {
   ComPtr<IDWriteFactory> dwriteFactory;
   ComPtr<IDWriteRenderingParams> crispParams;
   ComPtr<IDWriteRenderingParams> hudThinParams;
+  ComPtr<IDWriteRenderingParams> clearTypeParams;
   bool initialized = false;
   bool ok = false;
   int ownerRefs = 0;
@@ -223,13 +224,17 @@ struct D2DContext {
         __uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown**>(dwriteFactory.GetAddressOf()));
     if (SUCCEEDED(hrWic) && SUCCEEDED(hrD2d) && SUCCEEDED(hrDw) && wicFactory && d2dFactory && dwriteFactory) {
+      // Use DEFAULT rendering mode so small Microsoft YaHei UI glyphs retain pixel grid-fitting/hinting
+      // instead of NATURAL_SYMMETRIC (which blurs/squashes 11-15px CJK horizontal strokes),
+      // and zero enhancedContrast prevents stem thickening in grayscale layered overlays.
       dwriteFactory->CreateCustomRenderingParams(
-          1.8f, 0.45f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
-          DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &crispParams);
+          1.4f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
+          DWRITE_RENDERING_MODE_DEFAULT, &crispParams);
       // Zero enhancedContrast prevents grayscale stem thickening on light transparent-HUD text.
       dwriteFactory->CreateCustomRenderingParams(
           1.2f, 0.0f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT,
           DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &hudThinParams);
+      dwriteFactory->CreateRenderingParams(&clearTypeParams);
       ok = true;
     }
     return ok;
@@ -242,6 +247,7 @@ struct D2DContext {
   void release() {
     if (ownerRefs > 0 && --ownerRefs == 0) {
       clearSvgCache();
+      clearTypeParams.Reset();
       hudThinParams.Reset();
       crispParams.Reset();
       dwriteFactory.Reset();
@@ -267,7 +273,18 @@ ComPtr<IDWriteTextFormat> createTextFormat(
     bool noWrap = true) {
   D2DContext& ctx = getD2D();
   if (!ctx.init()) return nullptr;
-  const wchar_t* family = uiSans ? L"Segoe UI" : L"Consolas";
+  const wchar_t* family = uiSans ? L"Microsoft YaHei UI" : L"Consolas";
+  if (uiSans) {
+    ComPtr<IDWriteFontCollection> sysFonts;
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    if (FAILED(ctx.dwriteFactory->GetSystemFontCollection(&sysFonts)) ||
+        !sysFonts ||
+        FAILED(sysFonts->FindFamilyName(L"Microsoft YaHei UI", &idx, &exists)) ||
+        !exists) {
+      family = L"Segoe UI";
+    }
+  }
   ComPtr<IDWriteTextFormat> fmt;
   HRESULT hr = ctx.dwriteFactory->CreateTextFormat(
       family,
@@ -280,7 +297,7 @@ ComPtr<IDWriteTextFormat> createTextFormat(
       &fmt);
   if (FAILED(hr) || !fmt) {
     ctx.dwriteFactory->CreateTextFormat(
-        L"Microsoft YaHei UI",
+        L"Segoe UI",
         nullptr,
         weight,
         DWRITE_FONT_STYLE_NORMAL,
@@ -5669,7 +5686,9 @@ void renderPortForwardDialog(HWND hwnd, PortForwardDlgState* st) {
     }
     st->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     st->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-    if (d2d.crispParams) {
+    if (d2d.clearTypeParams) {
+      st->rt->SetTextRenderingParams(d2d.clearTypeParams.Get());
+    } else if (d2d.crispParams) {
       st->rt->SetTextRenderingParams(d2d.crispParams.Get());
     }
   } else {
@@ -6453,6 +6472,11 @@ void renderNetParamsDialog(HWND hwnd, NetParamsDlgState* st) {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
     D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(cw, ch));
     if (FAILED(d2d.d2dFactory->CreateHwndRenderTarget(props, hprops, &st->rt)) || !st->rt) return;
+    st->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    st->rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    if (d2d.clearTypeParams) {
+      st->rt->SetTextRenderingParams(d2d.clearTypeParams.Get());
+    }
   } else {
     st->rt->Resize(D2D1::SizeU(cw, ch));
   }
@@ -6751,19 +6775,18 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       th.panelBorder,
       1.2f);
 
-  auto fBadge = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
-  auto fTitle = createTextFormat(static_cast<float>(scalePx(15, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
-  auto fSub   = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true,
+  auto fBadge = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  auto fTitle = createTextFormat(static_cast<float>(scalePx(16, dpi)), DWRITE_FONT_WEIGHT_BOLD, true);
+  auto fSub   = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true,
                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-  auto fTimer = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, false);
-  auto fBtn   = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true,
+  auto fTimer = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
+  auto fBtn   = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true,
                                  DWRITE_TEXT_ALIGNMENT_CENTER);
 
   const float pad = static_cast<float>(scalePx(20, dpi));
   const float yBadge = static_cast<float>(scalePx(18, dpi));
   const float badgeH = static_cast<float>(scalePx(24, dpi));
   const bool isConnectingOnly = !isHostUpdating_ && !isReconnecting_ && !isSessionEnded_;
-  const float badgeW = static_cast<float>(scalePx(isConnectingOnly ? 74 : (isSessionEnded_ ? 86 : 98), dpi));
   const D2D1_COLOR_F accentColor = isSessionEnded_ ? th.statusDanger : (isConnectingOnly ? th.accentPrimary : th.statusWarning);
   const D2D1_COLOR_F badgeFill = isSessionEnded_
       ? th.dangerCardBg
@@ -6772,10 +6795,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       ? th.dangerCardBorder
       : (isConnectingOnly ? th.waitConnectingBadgeBd : th.warnCardBorder);
 
-  D2D1_RECT_F badgeRc{pad, yBadge, pad + badgeW, yBadge + badgeH};
-  fillAndStrokeRoundedRect(rt, badgeRc, badgeH * 0.5f, badgeFill, badgeStroke, 1.0f);
   const float dotSz = static_cast<float>(scalePx(7, dpi));
-  fillCircle(rt, pad + static_cast<float>(scalePx(10, dpi)), yBadge + (badgeH - dotSz) * 0.5f, dotSz, accentColor);
 
   const wchar_t* badgeText = nullptr;
   std::wstring titleText;
@@ -6827,6 +6847,13 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
     subText = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在建立安全连接";
   }
 
+  const int measuredBadgeW = measureTextPxDWrite(badgeText ? badgeText : L"", fBadge.Get());
+  const float minBadgeW = static_cast<float>(scalePx(isConnectingOnly ? 78 : (isSessionEnded_ ? 92 : 104), dpi));
+  const float badgeW = max(minBadgeW, static_cast<float>(scalePx(34, dpi) + measuredBadgeW));
+  D2D1_RECT_F badgeRc{pad, yBadge, pad + badgeW, yBadge + badgeH};
+  fillAndStrokeRoundedRect(rt, badgeRc, badgeH * 0.5f, badgeFill, badgeStroke, 1.0f);
+  fillCircle(rt, pad + static_cast<float>(scalePx(10, dpi)), yBadge + (badgeH - dotSz) * 0.5f, dotSz, accentColor);
+
   drawTextD2D(
       rt,
       badgeText,
@@ -6834,11 +6861,11 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       fBadge.Get(),
       accentColor);
 
-  const float yTitle = yBadge + badgeH + static_cast<float>(scalePx(10, dpi));
+  const float yTitle = yBadge + badgeH + static_cast<float>(scalePx(9, dpi));
   drawTextD2D(
       rt,
       titleText.c_str(),
-      D2D1::RectF(pad, yTitle, w - pad, yTitle + static_cast<float>(scalePx(22, dpi))),
+      D2D1::RectF(pad, yTitle, w - pad, yTitle + static_cast<float>(scalePx(24, dpi))),
       fTitle.Get(),
       th.textPrimary);
 
@@ -6846,7 +6873,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   drawTextD2D(
       rt,
       subText.c_str(),
-      D2D1::RectF(pad, ySub, w - pad, ySub + static_cast<float>(scalePx(30, dpi))),
+      D2D1::RectF(pad, ySub, w - pad, ySub + static_cast<float>(scalePx(32, dpi))),
       fSub.Get(),
       th.textSecondary);
 
