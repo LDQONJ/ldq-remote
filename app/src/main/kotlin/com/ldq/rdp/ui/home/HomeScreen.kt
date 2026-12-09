@@ -1235,7 +1235,6 @@ fun HomeScreen(
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
-                  matchedClient = matchedClientByProfileId[profile.id],
                   onOpenDetail = { openDeviceDetail(profile) },
                 )
               }
@@ -1259,7 +1258,6 @@ fun HomeScreen(
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
                   compactThumb = compactLayout,
-                  matchedClient = matchedClientByProfileId[profile.id],
                   onOpenDetail = { openDeviceDetail(profile) },
                 )
               }
@@ -1321,9 +1319,6 @@ fun HomeScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                           )
-                          if (client.controlDenied) {
-                            MinimalTag("禁止控制本机", textColor = StatusWarning)
-                          }
                         }
                         Text(
                           text = client.shortFingerprint.ifBlank {
@@ -2678,13 +2673,11 @@ private fun ProfileCard(
   localFingerprint: String,
   wallpaperBitmap: ImageBitmap?,
   compactThumb: Boolean,
-  matchedClient: HostTrustedClient? = null,
   onOpenDetail: () -> Unit,
 ) {
   val isProbed = isLiveSession || (probeStatus?.probed == true)
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
-  val peerControlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val activeControllers = if (isOnline) {
     visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
@@ -2777,8 +2770,6 @@ private fun ProfileCard(
             )
             if (isLiveSession) {
               MinimalTag("连接中", textColor = StatusSuccess)
-            } else if (peerControlDenied) {
-              MinimalTag("未允许控制", textColor = StatusDanger)
             } else if (controlledBadge.isNotEmpty()) {
               MinimalTag(
                 text = controlledBadge,
@@ -2799,12 +2790,6 @@ private fun ProfileCard(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f, fill = false),
             )
-            if (matchedClient != null) {
-              MinimalTag(
-                text = if (matchedClient.controlDenied) "禁止控制本机" else "可控制本机",
-                textColor = if (matchedClient.controlDenied) StatusWarning else StatusSuccess,
-              )
-            }
           }
         }
       }

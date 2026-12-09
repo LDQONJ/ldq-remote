@@ -639,11 +639,6 @@ function renderClients(clients) {
     fpTag.textContent = item.shortFingerprint;
     titleRow.appendChild(fpTag);
 
-    const permTag = document.createElement("span");
-    permTag.className = `tag ${item.controlDenied ? "tag-perm-off" : "tag-perm-on"}`;
-    permTag.textContent = item.controlDenied ? "已禁止控制本机" : "可控制本机";
-    titleRow.appendChild(permTag);
-
     const meta = document.createElement("div");
     meta.className = "client-meta";
 
@@ -2785,20 +2780,9 @@ function formatDetailResolutionAndFps(p, st = null) {
 }
 
 function formatDetailTransportLabel(p, st) {
-  const isStream = p?.sessionProtocol === "DIRECT_STREAM";
-  const proto = isStream ? "串流" : "RDP";
-  const probeRoute = String(st?.probeRoute || "").toLowerCase();
-  const isOnline = Boolean(st?.online) || Boolean(findActiveSessionByProfileId(p?.id));
-  if (isOnline && probeRoute.startsWith("lan")) {
-    return `${proto} · LAN`;
-  }
-  if (p?.transportMode === "RELAY_ONLY") {
-    return `${proto} · 中继`;
-  }
-  if (!isStream && p?.transportMode === "DIRECT_TCP") {
-    return `${proto} · 直连`;
-  }
-  return `${proto} · P2P`;
+  const proto = protocolBadgeLabel(p?.sessionProtocol);
+  const transport = resolveDeviceTransportLabel(p, st);
+  return `${proto} · ${transport}`;
 }
 
 function applyDetailHeroStatusBadge(el, p, st, isActiveHost, sess, isProbing = false) {
@@ -3155,12 +3139,22 @@ function protocolBadgeLabel(proto) {
   return proto === "DIRECT_STREAM" ? "串流" : "RDP";
 }
 
-function transportSummaryLabel(mode) {
-  switch (mode) {
+function resolveDeviceTransportLabel(profile, status, explicitOnline = null) {
+  const isStream = profile?.sessionProtocol === "DIRECT_STREAM";
+  const activeSess = profile?.id ? findActiveSessionByProfileId(profile.id) : null;
+  const isOnline = explicitOnline !== null
+    ? Boolean(explicitOnline)
+    : (Boolean(status?.online) || Boolean(activeSess));
+  const probeRoute = String(status?.probeRoute || "").trim().toLowerCase();
+  const liveRoute = String(activeSess?.activeRoute || "").trim().toLowerCase();
+  if (isOnline && (probeRoute.startsWith("lan") || liveRoute.startsWith("lan"))) {
+    return "LAN";
+  }
+  switch (profile?.transportMode) {
     case "RELAY_ONLY":
       return "中继";
     case "DIRECT_TCP":
-      return "直连";
+      return isStream ? "P2P" : "直连";
     default:
       return "P2P";
   }
@@ -3174,7 +3168,7 @@ function formatDeviceListSummary(profile, status, isOnline, isOffline) {
     parts.push("离线");
   }
   parts.push(protocolBadgeLabel(profile?.sessionProtocol));
-  parts.push(transportSummaryLabel(profile?.transportMode));
+  parts.push(resolveDeviceTransportLabel(profile, status, isOnline));
   return parts.join(" · ");
 }
 
@@ -3752,20 +3746,11 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     nameEl.textContent = p.name || hostOsDisplayName(effHostOS);
     titleRow.appendChild(nameEl);
 
-    const isStream = p.sessionProtocol === "DIRECT_STREAM";
-    const controlDenied = isProfileControlDenied(p, st, isActiveHost);
-    const matchedAuth = matchedByProfileId.get(p.id) || null;
-
     if (isActiveHost) {
       const liveTag = document.createElement("span");
       liveTag.className = "tag tag-success";
       liveTag.textContent = "连接中";
       titleRow.appendChild(liveTag);
-    } else if (controlDenied) {
-      const deniedTag = document.createElement("span");
-      deniedTag.className = "tag tag-denied";
-      deniedTag.textContent = "未允许控制";
-      titleRow.appendChild(deniedTag);
     } else if (isOnline) {
       const visibleCtrls = visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost);
       const badgeText = formatControlledBadge(visibleCtrls, currentClientSnap?.localFingerprint || "");
@@ -3782,12 +3767,6 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
         ctrlTag.appendChild(txtSpan);
         titleRow.appendChild(ctrlTag);
       }
-    }
-    if (matchedAuth) {
-      const permTag = document.createElement("span");
-      permTag.className = `tag ${matchedAuth.controlDenied ? "tag-perm-off" : "tag-perm-on"}`;
-      permTag.textContent = matchedAuth.controlDenied ? "禁止控制本机" : "可控制本机";
-      titleRow.appendChild(permTag);
     }
 
     const meta = document.createElement("div");
