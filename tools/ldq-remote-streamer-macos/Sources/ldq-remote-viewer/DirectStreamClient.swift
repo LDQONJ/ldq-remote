@@ -1206,9 +1206,13 @@ final class DirectStreamClient {
                     return
                 }
                 let dims = self.resolveTargetStreamDimensionsLocked(cfg: self.config)
-                if dims.width == self.lastDynamicTargetW && dims.height == self.lastDynamicTargetH {
-                    self.stateLock.unlock()
-                    return
+                if self.lastDynamicTargetW > 0 && self.lastDynamicTargetH > 0 {
+                    let dw = abs(dims.width - self.lastDynamicTargetW)
+                    let dh = abs(dims.height - self.lastDynamicTargetH)
+                    if dw <= 6 && dh <= 6 {
+                        self.stateLock.unlock()
+                        return
+                    }
                 }
                 self.lastDynamicTargetW = dims.width
                 self.lastDynamicTargetH = dims.height

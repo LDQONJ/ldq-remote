@@ -69,6 +69,8 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     private func commonInit() {
         wantsLayer = true
+        autoResizeDrawable = true
+        layerContentsPlacement = .scaleAxesIndependently
         registerForDraggedTypes([.fileURL])
     }
 
@@ -128,12 +130,14 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        (layer as? CAMetalLayer)?.presentsWithTransaction = (window?.inLiveResize == true)
         super.setFrameSize(newSize)
         let scale = window?.backingScaleFactor ?? 2.0
-        drawableSize = NSSize(
-            width: max(1.0, newSize.width * scale),
-            height: max(1.0, newSize.height * scale)
-        )
+        let targetW = max(1.0, newSize.width * scale)
+        let targetH = max(1.0, newSize.height * scale)
+        if abs(drawableSize.width - targetW) >= 0.5 || abs(drawableSize.height - targetH) >= 0.5 {
+            drawableSize = NSSize(width: targetW, height: targetH)
+        }
     }
 
     // MARK: - Remote Cursor & Caret Updates

@@ -209,10 +209,21 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let syncPresent = (view.window?.inLiveResize == true)
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.presentsWithTransaction = syncPresent
+        }
+
         defer {
             encoder.endEncoding()
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
+            if syncPresent {
+                commandBuffer.commit()
+                commandBuffer.waitUntilScheduled()
+                drawable.present()
+            } else {
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+            }
         }
 
         guard let pb,

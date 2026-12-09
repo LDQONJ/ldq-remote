@@ -1927,4 +1927,168 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(HudIconId.viewOnly.rawValue, 17)
         XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .viewOnly))
     }
+
+    func testPortraitAndroidResizeClampingAllowsCompactWidthAndPreventsBlackBars() {
+        // Portrait 9:20 target on 1466x812 visible screen must allow shrinking narrower than 320pt
+        // and prevent growing past visible height.
+        let minMax = resolveWindowContentMinMaxSizes(
+            aspectW: 1080,
+            aspectH: 2400,
+            visibleW: 1466,
+            visibleH: 812,
+            chromeW: 0,
+            chromeH: 28
+        )
+        XCTAssertEqual(minMax.minW, 180, accuracy: 0.5)
+        XCTAssertEqual(minMax.minH, 400, accuracy: 2.0)
+        XCTAssertEqual(minMax.maxH, 784, accuracy: 2.0)
+        XCTAssertEqual(minMax.maxW / minMax.maxH, 1080.0 / 2400.0, accuracy: 0.01)
+
+        // Dragging width down to 220pt stays exact portrait ratio without snapping to 320px black bars.
+        let shrunk = clampWindowResizeFrameSizeForAspect(
+            proposedFrameW: 220,
+            proposedFrameH: 600,
+            currentFrameW: 360,
+            currentFrameH: 828,
+            chromeW: 0,
+            chromeH: 28,
+            aspectW: 1080,
+            aspectH: 2400,
+            visibleW: 1466,
+            visibleH: 812
+        )
+        XCTAssertEqual(shrunk.width, 220, accuracy: 1.0)
+        XCTAssertEqual((shrunk.width) / (shrunk.height - 28.0), 1080.0 / 2400.0, accuracy: 0.01)
+
+        // Dragging wider than max screen height fits safely inside visibleFrame without overflow.
+        let oversized = clampWindowResizeFrameSizeForAspect(
+            proposedFrameW: 600,
+            proposedFrameH: 1300,
+            currentFrameW: 360,
+            currentFrameH: 828,
+            chromeW: 0,
+            chromeH: 28,
+            aspectW: 1080,
+            aspectH: 2400,
+            visibleW: 1466,
+            visibleH: 812
+        )
+        XCTAssertLessThanOrEqual(oversized.height, 812.0)
+        XCTAssertEqual(oversized.width / (oversized.height - 28.0), 1080.0 / 2400.0, accuracy: 0.01)
+
+        // Snapping an already-compact portrait window keeps its compact width instead of expanding to 320px.
+        let snappedCompact = snapWindowedFrameToFixedAspect(
+            currentX: 100,
+            currentY: 120,
+            currentW: 230,
+            currentH: 500,
+            chromeW: 0,
+            chromeH: 28,
+            aspectW: 1080,
+            aspectH: 2400,
+            visibleMinX: 0,
+            visibleMinY: 90,
+            visibleW: 1466,
+            visibleH: 812
+        )
+        XCTAssertNotNil(snappedCompact)
+        if let s = snappedCompact {
+            XCTAssertLessThan(s.width, 260)
+            XCTAssertEqual(s.width / (s.height - 28.0), 1080.0 / 2400.0, accuracy: 0.01)
+        }
+    }
+
+    func testLockedLiveResizeAxisAndActiveScreenBoundsPreventJitterAndFlyOff() {
+        // Start from 280x632 (content 280x600) on 540:1158 portrait screen; sub-4pt nudge keeps axis unlocked.
+        var axisState = WindowLiveResizeAxisState(startContentW: 280, startContentH: 600)
+        _ = clampWindowResizeFrameSizeLocked(
+            proposedFrameW: 282,
+            proposedFrameH: 634,
+            currentFrameW: 280,
+            currentFrameH: 632,
+            chromeW: 0,
+            chromeH: 32,
+            aspectW: 540,
+            aspectH: 1158,
+            visibleW: 1466,
+            visibleH: 812,
+            axisState: &axisState
+        )
+        XCTAssertNil(axisState.widthDrives)
+
+        // Crossing 4pt horizontally locks width-driven axis even if height later moves further on mouse jitter.
+        let step1 = clampWindowResizeFrameSizeLocked(
+            proposedFrameW: 295,
+            proposedFrameH: 636,
+            currentFrameW: 282,
+            currentFrameH: 634,
+            chromeW: 0,
+            chromeH: 32,
+            aspectW: 540,
+            aspectH: 1158,
+            visibleW: 1466,
+            visibleH: 812,
+            axisState: &axisState
+        )
+        XCTAssertEqual(axisState.widthDrives, true)
+        XCTAssertEqual(step1.width, 295, accuracy: 0.5)
+
+        let step2 = clampWindowResizeFrameSizeLocked(
+            proposedFrameW: 300,
+            proposedFrameH: 760,
+            currentFrameW: step1.width,
+            currentFrameH: step1.height,
+            chromeW: 0,
+            chromeH: 32,
+            aspectW: 540,
+            aspectH: 1158,
+            visibleW: 1466,
+            visibleH: 812,
+            axisState: &axisState
+        )
+        XCTAssertEqual(axisState.widthDrives, true)
+        XCTAssertEqual(step2.width, 300, accuracy: 0.5)
+        XCTAssertEqual(step2.width / (step2.height - 32.0), 540.0 / 1158.0, accuracy: 0.01)
+
+        // Strict active-screen clamping prevents escaping past virtual display right seam (1466) or below Dock (90).
+        let virtualVisible = [ViewerWindowRect(x: 0, y: 90, width: 1466, height: 812)]
+        let rescuedFromSeam = constrainWindowFrameToActiveVisibleScreens(
+            proposedX: 1350,
+            proposedY: 22,
+            proposedW: 363,
+            proposedH: 804,
+            activeVisibleScreens: virtualVisible,
+            strictBounds: true
+        )
+        XCTAssertEqual(rescuedFromSeam.x, 1103, accuracy: 0.5)
+        XCTAssertEqual(rescuedFromSeam.y, 90, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(rescuedFromSeam.x + rescuedFromSeam.width, 1466)
+        XCTAssertLessThanOrEqual(rescuedFromSeam.y + rescuedFromSeam.height, 902)
+
+        // Non-strict multi-monitor dragging preserves cross-monitor movement while rescuing fully off-screen frames.
+        let dualScreens = [
+            ViewerWindowRect(x: 0, y: 90, width: 1466, height: 812),
+            ViewerWindowRect(x: 1466, y: -148, width: 1920, height: 1080),
+        ]
+        let crossSeam = constrainWindowFrameToActiveVisibleScreens(
+            proposedX: 1350,
+            proposedY: 120,
+            proposedW: 363,
+            proposedH: 700,
+            activeVisibleScreens: dualScreens,
+            strictBounds: false
+        )
+        XCTAssertEqual(crossSeam.x, 1350, accuracy: 0.5)
+
+        let offScreen = constrainWindowFrameToActiveVisibleScreens(
+            proposedX: 4000,
+            proposedY: -2000,
+            proposedW: 363,
+            proposedH: 700,
+            activeVisibleScreens: dualScreens,
+            strictBounds: false
+        )
+        XCTAssertLessThanOrEqual(offScreen.x + offScreen.width, 3386)
+        XCTAssertGreaterThanOrEqual(offScreen.y, -148)
+    }
 }

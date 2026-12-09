@@ -1160,6 +1160,7 @@ final class ViewerHudController: NSObject {
         badgeDot.translatesAutoresizingMaskIntoConstraints = false
 
         let badgeLbl = HudUiFactory.makeLabel("连接中", size: 11, weight: .semibold, color: palette.accentPrimary)
+        badgeLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         badge.addSubview(badgeDot)
         badge.addSubview(badgeLbl)
         NSLayoutConstraint.activate([
@@ -1174,6 +1175,7 @@ final class ViewerHudController: NSObject {
         ])
 
         let title = HudUiFactory.makeLabel("正在连接主机", size: 15, weight: .semibold, color: palette.textPrimary)
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let detail = HudUiFactory.makeWrappingLabel("正在建立安全连接", size: 12, color: palette.textSecondary)
         detail.maximumNumberOfLines = 2
         detail.alignment = .left
@@ -1191,6 +1193,7 @@ final class ViewerHudController: NSObject {
         timerDot.translatesAutoresizingMaskIntoConstraints = false
 
         let timerLbl = HudUiFactory.makeLabel("已等待 00:00", size: 12, weight: .medium, color: palette.textPrimary, monospaced: true)
+        timerLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timerPill.addSubview(timerDot)
         timerPill.addSubview(timerLbl)
         NSLayoutConstraint.activate([
@@ -1224,8 +1227,14 @@ final class ViewerHudController: NSObject {
         ) { [weak self] in
             self?.delegate?.hudDidRequestRetryReconnect()
         }
-        secondary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
-        primary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+        secondary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        primary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let secMinW = secondary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        secMinW.priority = NSLayoutConstraint.Priority(480)
+        secMinW.isActive = true
+        let priMinW = primary.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        priMinW.priority = NSLayoutConstraint.Priority(480)
+        priMinW.isActive = true
 
         let btnSpacer = NSView()
         btnSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -1252,7 +1261,8 @@ final class ViewerHudController: NSObject {
         overlayView.addSubview(backdrop)
 
         let widthCons = card.widthAnchor.constraint(equalToConstant: 380)
-        widthCons.priority = .defaultHigh
+        // Must stay strictly below NSLayoutConstraint.Priority.windowSizeStayPut (500) so modal layout never inflates NSWindow min width.
+        widthCons.priority = NSLayoutConstraint.Priority(490)
         modalCardWidthConstraint = widthCons
 
         NSLayoutConstraint.activate([
@@ -1359,7 +1369,9 @@ final class ViewerHudController: NSObject {
         let topCons = drawer.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 10)
         let trailingCons = drawer.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -10)
         let wCons = drawer.widthAnchor.constraint(equalToConstant: CGFloat(kHudDefaultControlPanelWidth))
+        wCons.priority = NSLayoutConstraint.Priority(490)
         let hCons = drawer.heightAnchor.constraint(equalToConstant: 480)
+        hCons.priority = NSLayoutConstraint.Priority(490)
         drawerTopConstraint = topCons
         drawerWidthConstraint = wCons
         drawerHeightConstraint = hCons
@@ -1529,7 +1541,19 @@ final class ViewerHudController: NSObject {
     }
 
     private func activeScreenVisibleFrame() -> NSRect? {
-        overlayView.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+        let allScreens = NSScreen.screens
+        let activeIndices = resolveActiveFloatingScreenIndices(displayNames: allScreens.map(\.localizedName))
+        let allowedScreens = activeIndices.compactMap { idx -> NSScreen? in
+            (idx >= 0 && idx < allScreens.count) ? allScreens[idx] : nil
+        }
+        let pool = allowedScreens.isEmpty ? allScreens : allowedScreens
+        if let winScreen = overlayView.window?.screen, pool.contains(winScreen) {
+            return winScreen.visibleFrame
+        }
+        if let keyScreen = NSScreen.main, pool.contains(keyScreen) {
+            return keyScreen.visibleFrame
+        }
+        return pool.first?.visibleFrame
     }
 
     private func isPanelDockedOutsideRight() -> Bool {
@@ -3439,6 +3463,7 @@ final class ViewerHudController: NSObject {
         ])
 
         let titleLbl = HudUiFactory.makeLabel(title, size: 15, weight: .semibold, color: palette.textPrimary)
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let msgLbl = HudUiFactory.makeWrappingLabel(message, size: 12, color: palette.textSecondary)
         msgLbl.alignment = .left
 
@@ -3453,7 +3478,10 @@ final class ViewerHudController: NSObject {
             self?.closeAlertModal()
             onConfirm?()
         }
-        okBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+        okBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let okMinW = okBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        okMinW.priority = NSLayoutConstraint.Priority(480)
+        okMinW.isActive = true
 
         let btnSpacer = NSView()
         btnSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -3478,7 +3506,7 @@ final class ViewerHudController: NSObject {
         overlayView.addSubview(backdrop, positioned: .below, relativeTo: toastView)
 
         let prefWidth = card.widthAnchor.constraint(equalToConstant: 360)
-        prefWidth.priority = .defaultHigh
+        prefWidth.priority = NSLayoutConstraint.Priority(490)
 
         NSLayoutConstraint.activate([
             backdrop.topAnchor.constraint(equalTo: overlayView.topAnchor),
@@ -3836,8 +3864,14 @@ final class ViewerHudController: NSObject {
         let saveBtn = CallbackButton.pill("保存规则", palette: palette, accentFill: true, fontSize: 12, minHeight: 34) {
             submitRule()
         }
-        cancelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
-        saveBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+        cancelBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        saveBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let cancelMinW = cancelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 78)
+        cancelMinW.priority = NSLayoutConstraint.Priority(480)
+        cancelMinW.isActive = true
+        let saveMinW = saveBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        saveMinW.priority = NSLayoutConstraint.Priority(480)
+        saveMinW.isActive = true
 
         let btnSpacer = NSView()
         btnSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -3871,7 +3905,7 @@ final class ViewerHudController: NSObject {
         overlayView.addSubview(backdrop, positioned: .below, relativeTo: toastView)
 
         let prefWidth = card.widthAnchor.constraint(equalToConstant: 400)
-        prefWidth.priority = .defaultHigh
+        prefWidth.priority = NSLayoutConstraint.Priority(490)
 
         NSLayoutConstraint.activate([
             backdrop.topAnchor.constraint(equalTo: overlayView.topAnchor),

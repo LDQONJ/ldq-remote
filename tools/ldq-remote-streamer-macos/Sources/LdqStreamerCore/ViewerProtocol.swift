@@ -2438,8 +2438,8 @@ public func clampWindowedFrameToVisibleScreen(
     visibleH: Double,
     fullScreenW: Double = 0.0,
     fullScreenH: Double = 0.0,
-    minW: Double = 640.0,
-    minH: Double = 420.0,
+    minW: Double = 180.0,
+    minH: Double = 240.0,
     shrinkIfCoversScreen: Bool = false
 ) -> ViewerWindowRect {
     let safeVisibleW = max(320.0, visibleW)
@@ -2503,6 +2503,256 @@ public func resolveLockedWindowAspectSize(
     return nil
 }
 
+/// Computes min and max content sizes for a windowed macOS viewer respecting screen bounds and aspect ratio.
+/// Allows portrait targets (e.g. Android phones) to scale down smoothly without hitting a 320pt width floor
+/// that creates side letterboxing or locks height near the screen bottom.
+public func resolveWindowContentMinMaxSizes(
+    aspectW: Int,
+    aspectH: Int,
+    visibleW: Double,
+    visibleH: Double,
+    chromeW: Double,
+    chromeH: Double,
+    minPortraitContentW: Double = 180.0,
+    minLandscapeContentW: Double = 320.0,
+    minContentH: Double = 240.0
+) -> (minW: Double, minH: Double, maxW: Double, maxH: Double) {
+    let safeChromeW = max(0.0, chromeW)
+    let safeChromeH = max(0.0, chromeH)
+    let baseMinW = (aspectW > 0 && aspectH > 0 && aspectW < aspectH) ? minPortraitContentW : minLandscapeContentW
+    let safeVisibleW = max(baseMinW + safeChromeW, visibleW)
+    let safeVisibleH = max(minContentH + safeChromeH, visibleH)
+    let maxContentW = max(baseMinW, safeVisibleW - safeChromeW)
+    let maxContentH = max(minContentH, safeVisibleH - safeChromeH)
+
+    guard aspectW > 0 && aspectH > 0 else {
+        return (min(baseMinW, maxContentW), min(minContentH, maxContentH), maxContentW, maxContentH)
+    }
+
+    let ratio = Double(aspectW) / Double(aspectH)
+    let effMinW = min(maxContentW, max(baseMinW, ceil(minContentH * ratio)))
+    let effMinH = min(maxContentH, max(minContentH, ceil(effMinW / ratio)))
+    var effMaxW = max(effMinW, min(maxContentW, floor(maxContentH * ratio)))
+    var effMaxH = max(effMinH, (effMaxW / ratio).rounded())
+    if effMaxH > maxContentH {
+        effMaxH = maxContentH
+        effMaxW = max(effMinW, (effMaxH * ratio).rounded())
+    }
+    return (effMinW, effMinH, effMaxW, effMaxH)
+}
+
+/// Tracks live-resize drag-start geometry and locked corner axis so `windowWillResize` never
+/// oscillates back and forth between width-driven and height-driven snapping during diagonal drags.
+public struct WindowLiveResizeAxisState: Equatable {
+    public var startContentW: Double
+    public var startContentH: Double
+    public var widthDrives: Bool?
+
+    public init(startContentW: Double = 0.0, startContentH: Double = 0.0, widthDrives: Bool? = nil) {
+        self.startContentW = startContentW
+        self.startContentH = startContentH
+        self.widthDrives = widthDrives
+    }
+}
+
+/// Constrains a live-dragged `NSWindow` frame size (`windowWillResize`) to both the locked content aspect
+/// ratio and the active screen's visible frame bounds, locking corner width/height dominance relative to
+/// drag-start dimensions once movement reaches 4pt so diagonal drags never jitter.
+public func clampWindowResizeFrameSizeLocked(
+    proposedFrameW: Double,
+    proposedFrameH: Double,
+    currentFrameW: Double,
+    currentFrameH: Double,
+    chromeW: Double,
+    chromeH: Double,
+    aspectW: Int?,
+    aspectH: Int?,
+    visibleW: Double,
+    visibleH: Double,
+    axisState: inout WindowLiveResizeAxisState,
+    minPortraitContentW: Double = 180.0,
+    minLandscapeContentW: Double = 320.0,
+    minContentH: Double = 240.0
+) -> (width: Double, height: Double) {
+    let safeChromeW = max(0.0, chromeW)
+    let safeChromeH = max(0.0, chromeH)
+    let aw = aspectW ?? 0
+    let ah = aspectH ?? 0
+    let bounds = resolveWindowContentMinMaxSizes(
+        aspectW: aw,
+        aspectH: ah,
+        visibleW: visibleW,
+        visibleH: visibleH,
+        chromeW: safeChromeW,
+        chromeH: safeChromeH,
+        minPortraitContentW: minPortraitContentW,
+        minLandscapeContentW: minLandscapeContentW,
+        minContentH: minContentH
+    )
+
+    let propCW = max(1.0, proposedFrameW - safeChromeW)
+    let propCH = max(1.0, proposedFrameH - safeChromeH)
+    guard aw > 0 && ah > 0 else {
+        let cw = min(max(propCW, bounds.minW), bounds.maxW)
+        let ch = min(max(propCH, bounds.minH), bounds.maxH)
+        return ((cw + safeChromeW).rounded(), (ch + safeChromeH).rounded())
+    }
+
+    let curCW = max(1.0, currentFrameW - safeChromeW)
+    let curCH = max(1.0, currentFrameH - safeChromeH)
+    if axisState.startContentW <= 0.0 || axisState.startContentH <= 0.0 {
+        axisState.startContentW = curCW
+        axisState.startContentH = curCH
+    }
+
+    let ratio = Double(aw) / Double(ah)
+    let widthDrives: Bool
+    if let locked = axisState.widthDrives {
+        widthDrives = locked
+    } else {
+        let dW = abs(propCW - axisState.startContentW)
+        let dH = abs(propCH - axisState.startContentH)
+        let relDW = dW / max(1.0, axisState.startContentW)
+        let relDH = dH / max(1.0, axisState.startContentH)
+        let chosen = relDW >= relDH
+        if dW >= 4.0 || dH >= 4.0 {
+            axisState.widthDrives = chosen
+        }
+        widthDrives = chosen
+    }
+
+    var nextCW: Double
+    var nextCH: Double
+    if widthDrives {
+        nextCW = min(max(propCW, bounds.minW), bounds.maxW)
+        nextCH = (nextCW / ratio).rounded()
+        if nextCH > bounds.maxH {
+            nextCH = bounds.maxH
+            nextCW = (nextCH * ratio).rounded()
+        } else if nextCH < bounds.minH {
+            nextCH = bounds.minH
+            nextCW = (nextCH * ratio).rounded()
+        }
+    } else {
+        nextCH = min(max(propCH, bounds.minH), bounds.maxH)
+        nextCW = (nextCH * ratio).rounded()
+        if nextCW > bounds.maxW {
+            nextCW = bounds.maxW
+            nextCH = (nextCW / ratio).rounded()
+        } else if nextCW < bounds.minW {
+            nextCW = bounds.minW
+            nextCH = (nextCW / ratio).rounded()
+        }
+    }
+    nextCW = min(max(nextCW.rounded(), bounds.minW), bounds.maxW)
+    nextCH = min(max(nextCH.rounded(), bounds.minH), bounds.maxH)
+    return ((nextCW + safeChromeW).rounded(), (nextCH + safeChromeH).rounded())
+}
+
+/// Constrains a live-dragged `NSWindow` frame size (`windowWillResize`) to both the locked content aspect
+/// ratio and the current screen's visible frame bounds so the window never jumps, shrinks asymmetrically
+/// into black bars, or grows past the visible screen edges.
+public func clampWindowResizeFrameSizeForAspect(
+    proposedFrameW: Double,
+    proposedFrameH: Double,
+    currentFrameW: Double,
+    currentFrameH: Double,
+    chromeW: Double,
+    chromeH: Double,
+    aspectW: Int?,
+    aspectH: Int?,
+    visibleW: Double,
+    visibleH: Double,
+    minPortraitContentW: Double = 180.0,
+    minLandscapeContentW: Double = 320.0,
+    minContentH: Double = 240.0
+) -> (width: Double, height: Double) {
+    var transient = WindowLiveResizeAxisState(
+        startContentW: max(1.0, currentFrameW - max(0.0, chromeW)),
+        startContentH: max(1.0, currentFrameH - max(0.0, chromeH))
+    )
+    return clampWindowResizeFrameSizeLocked(
+        proposedFrameW: proposedFrameW,
+        proposedFrameH: proposedFrameH,
+        currentFrameW: currentFrameW,
+        currentFrameH: currentFrameH,
+        chromeW: chromeW,
+        chromeH: chromeH,
+        aspectW: aspectW,
+        aspectH: aspectH,
+        visibleW: visibleW,
+        visibleH: visibleH,
+        axisState: &transient,
+        minPortraitContentW: minPortraitContentW,
+        minLandscapeContentW: minLandscapeContentW,
+        minContentH: minContentH
+    )
+}
+
+/// Constrains a proposed main viewer window rect to active (non-privacy-masked) visible displays.
+/// When `strictSingleScreenBounds` is true (e.g. during live resize or when LDQ virtual display masks
+/// secondary physical monitors), the entire window frame is clamped inside the chosen screen's `visibleFrame`.
+public func constrainWindowFrameToActiveVisibleScreens(
+    proposedX: Double,
+    proposedY: Double,
+    proposedW: Double,
+    proposedH: Double,
+    activeVisibleScreens: [ViewerWindowRect],
+    strictBounds: Bool
+) -> ViewerWindowRect {
+    guard !activeVisibleScreens.isEmpty else {
+        return ViewerWindowRect(x: proposedX, y: proposedY, width: proposedW, height: proposedH)
+    }
+
+    let cx = proposedX + proposedW * 0.5
+    let cy = proposedY + proposedH * 0.5
+    var bestScreen = activeVisibleScreens[0]
+    var bestArea = -1.0
+    var bestDistSq = Double.greatestFiniteMagnitude
+
+    for scr in activeVisibleScreens {
+        let ix0 = max(proposedX, scr.x)
+        let iy0 = max(proposedY, scr.y)
+        let ix1 = min(proposedX + proposedW, scr.x + scr.width)
+        let iy1 = min(proposedY + proposedH, scr.y + scr.height)
+        let area = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+        let clampedX = min(max(cx, scr.x), scr.x + scr.width)
+        let clampedY = min(max(cy, scr.y), scr.y + scr.height)
+        let dx = cx - clampedX
+        let dy = cy - clampedY
+        let distSq = dx * dx + dy * dy
+
+        if area > bestArea + 0.5 || (abs(area - bestArea) <= 0.5 && distSq < bestDistSq) {
+            bestArea = area
+            bestDistSq = distSq
+            bestScreen = scr
+        }
+    }
+
+    // Check titlebar accessibility even when multi-monitor non-strict dragging is active.
+    let titleBandH = min(36.0, max(12.0, proposedH * 0.4))
+    let titleMinY = proposedY + proposedH - titleBandH
+    let titleMaxY = proposedY + proposedH
+    let titleVisible = activeVisibleScreens.contains { scr in
+        let ox = min(proposedX + proposedW, scr.x + scr.width) - max(proposedX, scr.x)
+        let oy = min(titleMaxY, scr.y + scr.height) - max(titleMinY, scr.y)
+        return ox >= min(48.0, proposedW * 0.4) && oy >= 12.0
+    }
+
+    guard strictBounds || !titleVisible else {
+        return ViewerWindowRect(x: proposedX, y: proposedY, width: proposedW, height: proposedH)
+    }
+
+    let safeW = min(max(1.0, proposedW), max(180.0, bestScreen.width))
+    let safeH = min(max(1.0, proposedH), max(240.0, bestScreen.height))
+    let maxX = max(bestScreen.x, bestScreen.x + bestScreen.width - safeW)
+    let maxY = max(bestScreen.y, bestScreen.y + bestScreen.height - safeH)
+    let clampedX = min(max(proposedX, bestScreen.x), maxX).rounded()
+    let clampedY = min(max(proposedY, bestScreen.y), maxY).rounded()
+    return ViewerWindowRect(x: clampedX, y: clampedY, width: safeW.rounded(), height: safeH.rounded())
+}
+
 /// Snaps a windowed macOS viewer frame immediately to match the locked content aspect ratio
 /// while preserving approximate content area and keeping the entire window (including titlebar)
 /// inside `visibleFrame`. Returns `nil` if the content aspect already matches within tolerance
@@ -2530,9 +2780,10 @@ public func snapWindowedFrameToFixedAspect(
     let curContentW = max(1.0, currentW - safeChromeW)
     let curContentH = max(1.0, currentH - safeChromeH)
 
-    let safeVisibleW = max(minContentW + safeChromeW, visibleW)
+    let effectiveMinW = (aspectW < aspectH) ? min(minContentW, 180.0) : minContentW
+    let safeVisibleW = max(effectiveMinW + safeChromeW, visibleW)
     let safeVisibleH = max(minContentH + safeChromeH, visibleH)
-    let maxContentW = max(minContentW, safeVisibleW - safeChromeW)
+    let maxContentW = max(effectiveMinW, safeVisibleW - safeChromeW)
     let maxContentH = max(minContentH, safeVisibleH - safeChromeH)
 
     let ratio = Double(aspectW) / Double(aspectH)
@@ -2544,11 +2795,11 @@ public func snapWindowedFrameToFixedAspect(
         && currentY >= visibleMinY - 0.5
         && currentY + currentH <= visibleMinY + safeVisibleH + 0.5
 
-    if alreadyFits && abs(curRatio - ratio) <= ratio * 0.005 {
+    if alreadyFits && abs(curRatio - ratio) <= ratio * 0.012 {
         return nil
     }
 
-    let effMinW = min(maxContentW, max(minContentW, ceil(minContentH * ratio)))
+    let effMinW = min(maxContentW, max(effectiveMinW, ceil(minContentH * ratio)))
     let effMaxW = max(effMinW, min(maxContentW, floor(maxContentH * ratio)))
     let desiredContentW = sqrt(curContentW * curContentH * ratio)
 

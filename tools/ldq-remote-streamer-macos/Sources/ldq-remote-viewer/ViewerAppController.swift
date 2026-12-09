@@ -5,8 +5,21 @@ import MetalKit
 import Network
 
 private final class ViewerMainWindow: NSWindow {
+    var customConstrainFrameRect: ((NSRect, NSScreen?) -> NSRect)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if let customConstrainFrameRect {
+            return customConstrainFrameRect(frameRect, screen)
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    func superConstrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        super.constrainFrameRect(frameRect, to: screen)
+    }
 }
 
 /// Primary NSApplicationDelegate and window coordinator for `ldq-remote-viewer`.
@@ -46,6 +59,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var needSyncAndroidHostToggles: Bool = true
     private var isHostUpdatingState: Bool = false
     private var isSessionEndedState: Bool = false
+    private var isLiveResizingWindow: Bool = false
+    private var isComputingWindowWillResize: Bool = false
+    private var liveResizeAxisState = WindowLiveResizeAxisState()
+    private var liveResizeTargetScreen: NSScreen?
+    private var isClampingLiveOrigin: Bool = false
+    private var suppressDynamicViewportSync: Bool = false
     private var shuttingDown: Bool = false
 
     init(config: ViewerConfig) {
@@ -143,29 +162,149 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     // MARK: - NSWindowDelegate
 
+    func windowWillStartLiveResize(_ notification: Notification) {
+        _ = notification
+        isLiveResizingWindow = true
+        let frame = mainWindow.frame
+        let contentRect = mainWindow.contentRect(forFrameRect: frame)
+        liveResizeAxisState = WindowLiveResizeAxisState(
+            startContentW: max(1.0, Double(contentRect.width)),
+            startContentH: max(1.0, Double(contentRect.height)),
+            widthDrives: nil
+        )
+        liveResizeTargetScreen = activeTargetScreen()
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard sender == mainWindow,
+              !isFullscreenMode,
+              !sender.styleMask.contains(.fullScreen),
+              !inPipMode,
+              !isComputingWindowWillResize else {
+            return frameSize
+        }
+        isComputingWindowWillResize = true
+        defer { isComputingWindowWillResize = false }
+
+        let targetScreen = liveResizeTargetScreen ?? activeTargetScreen()
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = sender.frame
+        let contentRect = sender.contentRect(forFrameRect: frame)
+        let chromeW = max(0.0, Double(frame.width - contentRect.width))
+        let chromeH = max(0.0, Double(frame.height - contentRect.height))
+        let aspect = resolveLockedWindowAspectSize(
+            configWidth: config.width,
+            configHeight: config.height,
+            streamWidth: currentStreamW,
+            streamHeight: currentStreamH,
+            hasVideoInfo: hasVideoInfo,
+            isAdaptingResolution: hudController.isAdaptingResolution,
+            lockToStreamAspectWhenDynamic: config.isHostAndroid
+        )
+        let clamped: (width: Double, height: Double)
+        if sender.inLiveResize || isLiveResizingWindow {
+            clamped = clampWindowResizeFrameSizeLocked(
+                proposedFrameW: Double(frameSize.width),
+                proposedFrameH: Double(frameSize.height),
+                currentFrameW: Double(frame.width),
+                currentFrameH: Double(frame.height),
+                chromeW: chromeW,
+                chromeH: chromeH,
+                aspectW: aspect?.width,
+                aspectH: aspect?.height,
+                visibleW: Double(visible.width),
+                visibleH: Double(visible.height),
+                axisState: &liveResizeAxisState
+            )
+        } else {
+            clamped = clampWindowResizeFrameSizeForAspect(
+                proposedFrameW: Double(frameSize.width),
+                proposedFrameH: Double(frameSize.height),
+                currentFrameW: Double(frame.width),
+                currentFrameH: Double(frame.height),
+                chromeW: chromeW,
+                chromeH: chromeH,
+                aspectW: aspect?.width,
+                aspectH: aspect?.height,
+                visibleW: Double(visible.width),
+                visibleH: Double(visible.height)
+            )
+        }
+        return NSSize(width: clamped.width, height: clamped.height)
+    }
+
+    private func clampLiveFrameOriginIfNeeded() {
+        guard mainWindow != nil,
+              !isFullscreenMode,
+              !mainWindow.styleMask.contains(.fullScreen),
+              !inPipMode,
+              !isClampingLiveOrigin else { return }
+        let strict = hasVirtualDisplayActive() || mainWindow.inLiveResize || isLiveResizingWindow
+        guard strict else { return }
+        let screens: [NSScreen]
+        if (mainWindow.inLiveResize || isLiveResizingWindow), let anchor = liveResizeTargetScreen {
+            screens = [anchor]
+        } else {
+            screens = activeDisplayScreens()
+        }
+        let visibleRects = screens.map { scr -> ViewerWindowRect in
+            let vf = scr.visibleFrame
+            return ViewerWindowRect(x: Double(vf.minX), y: Double(vf.minY), width: Double(vf.width), height: Double(vf.height))
+        }
+        let cur = mainWindow.frame
+        let clamped = constrainWindowFrameToActiveVisibleScreens(
+            proposedX: Double(cur.origin.x),
+            proposedY: Double(cur.origin.y),
+            proposedW: Double(cur.width),
+            proposedH: Double(cur.height),
+            activeVisibleScreens: visibleRects,
+            strictBounds: true
+        )
+        if abs(cur.origin.x - clamped.x) >= 1.0 || abs(cur.origin.y - clamped.y) >= 1.0 {
+            isClampingLiveOrigin = true
+            mainWindow.setFrameOrigin(NSPoint(x: clamped.x, y: clamped.y))
+            isClampingLiveOrigin = false
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
         _ = notification
+        clampLiveFrameOriginIfNeeded()
         hudController.layoutOverlaySubviews()
-        reportCanvasViewportSize()
+        let allowSync = !inPipMode && !mainWindow.inLiveResize && !isLiveResizingWindow && !suppressDynamicViewportSync
+        reportCanvasViewportSize(allowDynamicSync: allowSync)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        _ = notification
+        isLiveResizingWindow = false
+        liveResizeAxisState = WindowLiveResizeAxisState()
+        liveResizeTargetScreen = nil
+        ensureMainWindowVisibleForRecall(preferCursorScreen: false)
+        updateWindowAspectConstraint()
+        reportCanvasViewportSize(allowDynamicSync: !inPipMode)
     }
 
     func windowDidMove(_ notification: Notification) {
         _ = notification
+        clampLiveFrameOriginIfNeeded()
         hudController.layoutOverlaySubviews()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
         _ = notification
         canvasView.viewDidChangeBackingProperties()
-        reportCanvasViewportSize()
+        reportCanvasViewportSize(allowDynamicSync: false)
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
         _ = notification
         canvasView.viewDidChangeBackingProperties()
         hudController.layoutOverlaySubviews()
-        reportCanvasViewportSize()
-        updateWindowAspectConstraint()
+        if !mainWindow.inLiveResize && !isLiveResizingWindow {
+            reportCanvasViewportSize(allowDynamicSync: false)
+            updateWindowAspectConstraint()
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -463,7 +602,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     // MARK: - Private Construction & Wiring
 
     private func buildMainWindow() {
-        let screenWork = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screenWork = activeTargetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let initialSize = resolveInitialWindowedContentSize(
             configWidth: config.width,
             configHeight: config.height,
@@ -491,10 +630,55 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         win.title = resolvedWindowTitle()
         win.titleVisibility = .visible
         win.titlebarAppearsTransparent = false
-        win.minSize = NSSize(width: 320, height: 268)
+        win.contentMinSize = NSSize(width: config.isHostAndroid ? 180 : 320, height: 240)
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .black
         win.delegate = self
+        win.customConstrainFrameRect = { [weak self, weak win] proposed, requestedScreen in
+            guard let self, let win else { return proposed }
+            if self.isFullscreenMode || win.styleMask.contains(.fullScreen) || self.inPipMode {
+                return win.superConstrainFrameRect(proposed, to: requestedScreen)
+            }
+            let active = self.activeDisplayScreens()
+            let visibleRects = active.map { scr -> ViewerWindowRect in
+                let vf = scr.visibleFrame
+                return ViewerWindowRect(
+                    x: Double(vf.minX),
+                    y: Double(vf.minY),
+                    width: Double(vf.width),
+                    height: Double(vf.height)
+                )
+            }
+            let strict = self.hasVirtualDisplayActive() || win.inLiveResize || self.isLiveResizingWindow
+            if !strict {
+                let superConstrained = win.superConstrainFrameRect(proposed, to: requestedScreen)
+                let constrained = constrainWindowFrameToActiveVisibleScreens(
+                    proposedX: Double(superConstrained.origin.x),
+                    proposedY: Double(superConstrained.origin.y),
+                    proposedW: Double(superConstrained.width),
+                    proposedH: Double(superConstrained.height),
+                    activeVisibleScreens: visibleRects,
+                    strictBounds: false
+                )
+                return NSRect(x: constrained.x, y: constrained.y, width: constrained.width, height: constrained.height)
+            }
+            let targetScreens: [ViewerWindowRect]
+            if win.inLiveResize || self.isLiveResizingWindow, let anchor = self.liveResizeTargetScreen {
+                let vf = anchor.visibleFrame
+                targetScreens = [ViewerWindowRect(x: Double(vf.minX), y: Double(vf.minY), width: Double(vf.width), height: Double(vf.height))]
+            } else {
+                targetScreens = visibleRects
+            }
+            let constrained = constrainWindowFrameToActiveVisibleScreens(
+                proposedX: Double(proposed.origin.x),
+                proposedY: Double(proposed.origin.y),
+                proposedW: Double(proposed.width),
+                proposedH: Double(proposed.height),
+                activeVisibleScreens: targetScreens,
+                strictBounds: true
+            )
+            return NSRect(x: constrained.x, y: constrained.y, width: constrained.width, height: constrained.height)
+        }
 
         let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
         container.wantsLayer = true
@@ -625,7 +809,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 isHevc: info.isHevc
             )
             self.floatingController.updateVideoAspect(width: info.streamWidth, height: info.streamHeight)
-            self.updateWindowAspectConstraint()
+            if !self.mainWindow.inLiveResize && !self.isLiveResizingWindow {
+                self.updateWindowAspectConstraint()
+            }
             if self.config.isHostAndroid && self.needSyncAndroidHostToggles {
                 self.needSyncAndroidHostToggles = false
                 if self.config.androidKeepUnlocked {
@@ -643,7 +829,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                     self.controlClient?.sendSaveDisplay(self.config)
                 }
-                if normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto" && !self.inPipMode {
+                if normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto"
+                    && !self.inPipMode
+                    && !self.mainWindow.inLiveResize
+                    && !self.isLiveResizingWindow {
                     self.reportCanvasViewportSize()
                 }
             }
@@ -1003,9 +1192,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private func updateWindowAspectConstraint() {
         guard mainWindow != nil else { return }
         if isFullscreenMode || mainWindow.styleMask.contains(.fullScreen) || inPipMode {
+            mainWindow.contentMinSize = NSSize(width: 320, height: 240)
+            mainWindow.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            mainWindow.contentAspectRatio = .zero
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
             return
         }
+        guard !mainWindow.inLiveResize && !isLiveResizingWindow else { return }
+
+        let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
+        let frame = mainWindow.frame
+        let contentRect = mainWindow.contentRect(forFrameRect: frame)
+        let chromeW = max(0.0, Double(frame.width - contentRect.width))
+        let chromeH = max(0.0, Double(frame.height - contentRect.height))
+
         guard let aspect = resolveLockedWindowAspectSize(
             configWidth: config.width,
             configHeight: config.height,
@@ -1015,18 +1215,36 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             isAdaptingResolution: hudController.isAdaptingResolution,
             lockToStreamAspectWhenDynamic: config.isHostAndroid
         ) else {
+            let bounds = resolveWindowContentMinMaxSizes(
+                aspectW: 0,
+                aspectH: 0,
+                visibleW: Double(visible.width),
+                visibleH: Double(visible.height),
+                chromeW: chromeW,
+                chromeH: chromeH
+            )
+            mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH)
+            mainWindow.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            mainWindow.contentAspectRatio = .zero
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
             return
         }
 
-        mainWindow.contentAspectRatio = NSSize(width: max(1, aspect.width), height: max(1, aspect.height))
+        let bounds = resolveWindowContentMinMaxSizes(
+            aspectW: aspect.width,
+            aspectH: aspect.height,
+            visibleW: Double(visible.width),
+            visibleH: Double(visible.height),
+            chromeW: chromeW,
+            chromeH: chromeH
+        )
+        mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH)
+        mainWindow.contentMaxSize = NSSize(width: bounds.maxW, height: bounds.maxH)
+        // Clear AppKit's built-in contentAspectRatio so it never fights windowWillResize or breaks aspect at maxH.
+        mainWindow.contentAspectRatio = .zero
+        mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
         guard !mainWindow.isZoomed else { return }
 
-        let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
-        let frame = mainWindow.frame
-        let contentRect = mainWindow.contentLayoutRect
-        let chromeW = max(0.0, Double(frame.width - contentRect.width))
-        let chromeH = max(0.0, Double(frame.height - contentRect.height))
         if let snapped = snapWindowedFrameToFixedAspect(
             currentX: Double(frame.origin.x),
             currentY: Double(frame.origin.y),
@@ -1041,12 +1259,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             visibleW: Double(visible.width),
             visibleH: Double(visible.height)
         ) {
+            suppressDynamicViewportSync = true
             mainWindow.setFrame(
                 NSRect(x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height),
                 display: true
             )
+            suppressDynamicViewportSync = false
             hudController.layoutOverlaySubviews()
-            reportCanvasViewportSize()
+            reportCanvasViewportSize(allowDynamicSync: false)
         }
     }
 
@@ -1162,8 +1382,29 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         config.profileName.isEmpty ? "LDQ远程桌面" : "LDQ远程桌面 - \(config.profileName)"
     }
 
+    private func hasVirtualDisplayActive() -> Bool {
+        NSScreen.screens.contains { $0.localizedName == "LDQ 虚拟显示器" }
+    }
+
+    private func activeDisplayScreens() -> [NSScreen] {
+        let allScreens = NSScreen.screens
+        guard !allScreens.isEmpty else { return [] }
+        let activeIndices = resolveActiveFloatingScreenIndices(displayNames: allScreens.map(\.localizedName))
+        let filtered = activeIndices.compactMap { idx -> NSScreen? in
+            (idx >= 0 && idx < allScreens.count) ? allScreens[idx] : nil
+        }
+        return filtered.isEmpty ? allScreens : filtered
+    }
+
     private func activeTargetScreen() -> NSScreen? {
-        mainWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let allowed = activeDisplayScreens()
+        if let winScreen = mainWindow?.screen, allowed.contains(winScreen) {
+            return winScreen
+        }
+        if let keyScreen = NSScreen.main, allowed.contains(keyScreen) {
+            return keyScreen
+        }
+        return allowed.first ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     private func startScreenParametersObserver() {
@@ -1208,6 +1449,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
         let visible = targetScreen.visibleFrame
         let cur = mainWindow.frame
+        let minDim = mainWindow.contentMinSize
         let clamped = clampWindowedFrameToVisibleScreen(
             currentX: Double(cur.origin.x),
             currentY: Double(cur.origin.y),
@@ -1217,6 +1459,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             visibleMinY: Double(visible.minY),
             visibleW: Double(visible.width),
             visibleH: Double(visible.height),
+            minW: max(180.0, Double(minDim.width)),
+            minH: max(240.0, Double(minDim.height)),
             shrinkIfCoversScreen: false
         )
         let nextRect = NSRect(x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height)
@@ -1224,9 +1468,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             || abs(cur.origin.y - nextRect.origin.y) >= 1.0
             || abs(cur.width - nextRect.width) >= 1.0
             || abs(cur.height - nextRect.height) >= 1.0 {
+            suppressDynamicViewportSync = true
             mainWindow.setFrame(nextRect, display: true)
+            suppressDynamicViewportSync = false
             hudController.layoutOverlaySubviews()
-            reportCanvasViewportSize()
+            reportCanvasViewportSize(allowDynamicSync: false)
         }
     }
 
@@ -1312,6 +1558,61 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    private func ensureMainWindowVisibleForRecall(preferCursorScreen: Bool = false) {
+        guard mainWindow != nil, !isFullscreenMode, !mainWindow.styleMask.contains(.fullScreen) else { return }
+        let allowedScreens = activeDisplayScreens()
+        guard !allowedScreens.isEmpty else { return }
+
+        let frame = mainWindow.frame
+        let cursorScreen = allowedScreens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        let fallbackScreen = allowedScreens.first
+        let primaryVisible = (cursorScreen ?? fallbackScreen)?.visibleFrame
+        let titleBarHitBand = NSRect(
+            x: frame.minX + min(24.0, frame.width * 0.2),
+            y: frame.maxY - min(36.0, frame.height * 0.5),
+            width: max(20.0, frame.width - min(48.0, frame.width * 0.4)),
+            height: min(36.0, frame.height * 0.5)
+        )
+        let intersectsAnyAllowedScreen = allowedScreens.contains { scr in
+            scr.visibleFrame.intersects(titleBarHitBand)
+        }
+        let targetScreenForMove: NSScreen? = preferCursorScreen ? (cursorScreen ?? fallbackScreen) : nil
+        let curScreenAllowed = mainWindow.screen.map { allowedScreens.contains($0) } ?? false
+        let movedFromOtherScreen = (preferCursorScreen && targetScreenForMove != nil && mainWindow.screen != targetScreenForMove)
+            || (!curScreenAllowed)
+        let targetVisible: NSRect
+        if !intersectsAnyAllowedScreen || movedFromOtherScreen {
+            targetVisible = (targetScreenForMove ?? fallbackScreen)?.visibleFrame ?? primaryVisible ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        } else if let curScr = mainWindow.screen, allowedScreens.contains(curScr) {
+            targetVisible = curScr.visibleFrame
+        } else {
+            targetVisible = primaryVisible ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        let minDim = mainWindow.contentMinSize
+        let baseX = (movedFromOtherScreen || !intersectsAnyAllowedScreen) ? Double(targetVisible.midX - frame.width * 0.5) : Double(frame.origin.x)
+        let baseY = (movedFromOtherScreen || !intersectsAnyAllowedScreen) ? Double(targetVisible.midY - frame.height * 0.5) : Double(frame.origin.y)
+        let clamped = clampWindowedFrameToVisibleScreen(
+            currentX: baseX,
+            currentY: baseY,
+            currentW: Double(frame.width),
+            currentH: Double(frame.height),
+            visibleMinX: Double(targetVisible.minX),
+            visibleMinY: Double(targetVisible.minY),
+            visibleW: Double(targetVisible.width),
+            visibleH: Double(targetVisible.height),
+            minW: max(180.0, Double(minDim.width)),
+            minH: max(240.0, Double(minDim.height)),
+            shrinkIfCoversScreen: false
+        )
+        let targetRect = NSRect(x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height)
+        if !intersectsAnyAllowedScreen || movedFromOtherScreen || abs(frame.origin.x - targetRect.origin.x) >= 1.0 || abs(frame.origin.y - targetRect.origin.y) >= 1.0 {
+            suppressDynamicViewportSync = true
+            mainWindow.setFrame(targetRect, display: true)
+            suppressDynamicViewportSync = false
+            hudController.layoutOverlaySubviews()
+        }
+    }
+
     private func bringViewerWindowToFront() {
         if inPipMode {
             exitFloatingPipMode()
@@ -1320,9 +1621,43 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if mainWindow.isMiniaturized {
             mainWindow.deminiaturize(nil)
         }
+        ensureMainWindowVisibleForRecall(preferCursorScreen: true)
+        updateWindowAspectConstraint()
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         mainWindow.makeFirstResponder(canvasView)
+    }
+
+    @objc private func menuRecenterWindowOnMainScreen() {
+        guard mainWindow != nil else { return }
+        if inPipMode {
+            exitFloatingPipMode()
+        }
+        if isFullscreenMode {
+            setBorderlessFullscreen(false, persistToBridge: true)
+        }
+        let targetVisible = activeTargetScreen()?.visibleFrame ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let cur = mainWindow.frame
+        let minDim = mainWindow.contentMinSize
+        let clamped = clampWindowedFrameToVisibleScreen(
+            currentX: Double(targetVisible.midX - cur.width * 0.5),
+            currentY: Double(targetVisible.midY - cur.height * 0.5),
+            currentW: Double(cur.width),
+            currentH: Double(cur.height),
+            visibleMinX: Double(targetVisible.minX),
+            visibleMinY: Double(targetVisible.minY),
+            visibleW: Double(targetVisible.width),
+            visibleH: Double(targetVisible.height),
+            minW: max(180.0, Double(minDim.width)),
+            minH: max(240.0, Double(minDim.height)),
+            shrinkIfCoversScreen: false
+        )
+        suppressDynamicViewportSync = true
+        mainWindow.setFrame(NSRect(x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height), display: true)
+        suppressDynamicViewportSync = false
+        updateWindowAspectConstraint()
+        mainWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func scheduleStreamAutoRecoverIfNeeded(delay: TimeInterval = 1.8) {
@@ -1440,6 +1775,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let windowItem = NSMenuItem()
         mainMenu.addItem(windowItem)
         let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(NSMenuItem(title: "居中并召回到主屏幕", action: #selector(menuRecenterWindowOnMainScreen), keyEquivalent: "0"))
         windowMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
         windowMenu.addItem(NSMenuItem(title: "关闭并断开", action: #selector(menuDisconnectQuit), keyEquivalent: "w"))
         windowItem.submenu = windowMenu
