@@ -5369,31 +5369,6 @@ private fun PortForwardRuleDialog(
   onSave: (PortForwardRule) -> Unit,
   onDismiss: () -> Unit,
 ) {
-  var direction by remember(existingRule) {
-    mutableStateOf(existingRule?.direction ?: PortForwardDirection.FORWARD)
-  }
-  var nameText by remember(existingRule) { mutableStateOf(existingRule?.name.orEmpty()) }
-  var localPortText by remember(existingRule) {
-    mutableStateOf(existingRule?.localPort?.takeIf { it > 0 }?.toString().orEmpty())
-  }
-  var remotePortText by remember(existingRule) {
-    mutableStateOf(existingRule?.remotePort?.takeIf { it > 0 }?.toString().orEmpty())
-  }
-  var targetHostText by remember(existingRule) {
-    mutableStateOf(
-      if (existingRule != null) {
-        if (existingRule.direction == PortForwardDirection.REVERSE) {
-          existingRule.localHost.ifBlank { "127.0.0.1" }
-        } else {
-          existingRule.remoteHost.ifBlank { "127.0.0.1" }
-        }
-      } else {
-        "127.0.0.1"
-      }
-    )
-  }
-  var validationError by remember(existingRule) { mutableStateOf<String?>(null) }
-
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -5406,148 +5381,17 @@ private fun PortForwardRuleDialog(
       color = SurfaceBase,
       border = BorderStroke(1.dp, BorderStrong),
     ) {
-      Column(
+      PortForwardRuleEditorContent(
+        existingRule = existingRule,
+        existingRules = existingRules,
+        showHeaderTitle = true,
+        compactLabels = false,
+        onSaveRule = { savedRule, _ -> onSave(savedRule) },
+        onCancel = onDismiss,
         modifier = Modifier
           .padding(16.dp)
           .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        Text(
-          text = if (existingRule == null) "新增 TCP 端口映射" else "编辑 TCP 端口映射",
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.SemiBold,
-          color = TextPrimary,
-        )
-
-        SegmentedControl(
-          options = listOf("正向（访问被控端）", "反向（被控端访问我）"),
-          selectedIndex = if (direction == PortForwardDirection.REVERSE) 1 else 0,
-          onSelect = { idx ->
-            direction = if (idx == 1) PortForwardDirection.REVERSE else PortForwardDirection.FORWARD
-            validationError = null
-          },
-          modifier = Modifier.fillMaxWidth(),
-        )
-
-        MinimalCompactTextField(
-          value = nameText,
-          onValueChange = { nameText = it },
-          label = "规则名称（可选）",
-          placeholder = "如 Web 调试 / 本地服务",
-          modifier = Modifier.fillMaxWidth(),
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          MinimalCompactTextField(
-            value = localPortText,
-            onValueChange = {
-              localPortText = it.filter(Char::isDigit).take(5)
-              validationError = null
-            },
-            label = "控制端端口（本机）",
-            placeholder = "1-65535",
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.weight(1f),
-          )
-          MinimalCompactTextField(
-            value = remotePortText,
-            onValueChange = {
-              remotePortText = it.filter(Char::isDigit).take(5)
-              validationError = null
-            },
-            label = "被控端端口（远端）",
-            placeholder = "1-65535",
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.weight(1f),
-          )
-        }
-
-        MinimalCompactTextField(
-          value = targetHostText,
-          onValueChange = {
-            targetHostText = it
-            validationError = null
-          },
-          label = if (direction == PortForwardDirection.REVERSE) "本机目标地址" else "被控端目标地址",
-          placeholder = "默认 127.0.0.1",
-          fontFamily = FontFamily.Monospace,
-          modifier = Modifier.fillMaxWidth(),
-        )
-
-        Text(
-          text = if (direction == PortForwardDirection.REVERSE) {
-            "反向：在被控端监听 127.0.0.1:被控端端口，经加密隧道转发到控制端 目标地址:控制端端口。"
-          } else {
-            "正向：在本机监听 127.0.0.1:控制端端口，经加密隧道转发到被控端 目标地址:被控端端口。"
-          },
-          style = MaterialTheme.typography.bodySmall,
-          color = TextMuted,
-        )
-
-        if (!validationError.isNullOrBlank()) {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(8.dp),
-            color = StatusDanger.copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
-          ) {
-            Text(
-              text = validationError.orEmpty(),
-              style = MaterialTheme.typography.bodySmall,
-              color = StatusDanger,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            )
-          }
-        }
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.End,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          TextButton(onClick = onDismiss) {
-            Text("取消")
-          }
-          Spacer(modifier = Modifier.width(6.dp))
-          Button(
-            onClick = {
-              val lp = localPortText.toIntOrNull() ?: 0
-              val rp = remotePortText.toIntOrNull() ?: 0
-              val host = targetHostText.trim().ifBlank { "127.0.0.1" }
-              val rule = PortForwardRule(
-                id = existingRule?.id?.takeIf { it.isNotBlank() } ?: "",
-                name = nameText.trim(),
-                direction = direction,
-                enabled = existingRule?.enabled ?: true,
-                localPort = lp,
-                remotePort = rp,
-                remoteHost = if (direction == PortForwardDirection.FORWARD) host else "127.0.0.1",
-                localHost = if (direction == PortForwardDirection.REVERSE) host else "127.0.0.1",
-              )
-              val candidate = normalizePortForwardRules(
-                if (existingRule != null) {
-                  existingRules.map { if (it.id == existingRule.id) rule else it }
-                } else {
-                  existingRules + rule
-                },
-              )
-              val err = validatePortForwardRules(candidate)
-              if (err != null) {
-                validationError = err
-                return@Button
-              }
-              val saved = if (existingRule != null) {
-                candidate.firstOrNull { it.id == existingRule.id } ?: rule
-              } else {
-                candidate.last()
-              }
-              onSave(saved)
-            },
-          ) {
-            Text("保存规则")
-          }
-        }
-      }
+      )
     }
   }
 }

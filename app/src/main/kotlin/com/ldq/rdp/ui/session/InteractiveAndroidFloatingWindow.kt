@@ -1839,21 +1839,13 @@ class InteractiveAndroidFloatingWindow(
               },
               onOpenFileTransfer = {
                 hideControlPanelImmediately()
-                RemoteSessionCoordinator.launchFullscreenFromFloating(
-                  appContext,
-                  sessionId,
-                  RemoteSessionCoordinator.PendingFullscreenModal.FILE_TRANSFER,
-                )
+                runCatching {
+                  appContext.startActivity(
+                    FloatingFileTransferActivity.createIntent(appContext, sessionId),
+                  )
+                }
               },
-              onOpenPortForwardDialog = { existing ->
-                hideControlPanelImmediately()
-                RemoteSessionCoordinator.launchFullscreenFromFloating(
-                  appContext,
-                  sessionId,
-                  RemoteSessionCoordinator.PendingFullscreenModal.PORT_FORWARD_ADD,
-                  portForwardRule = existing,
-                )
-              },
+              onOpenPortForwardDialog = null,
               onOpenAccessibilityGuide = {
                 hideControlPanelImmediately()
                 RemoteSessionCoordinator.launchFullscreenFromFloating(

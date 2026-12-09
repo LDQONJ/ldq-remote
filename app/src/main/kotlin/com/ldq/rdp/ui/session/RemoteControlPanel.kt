@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -119,7 +120,70 @@ internal enum class ControlPanelPage(val title: String) {
   INPUT("键鼠与触控"),
   SECURITY("安全与隐私"),
   NETWORK("网络与线路"),
+  PORT_FORWARD_EDIT("端口映射规则"),
   MORE("更多设置"),
+}
+
+internal fun resolveControlPanelBackTarget(currentPage: ControlPanelPage): ControlPanelPage =
+  when (currentPage) {
+    ControlPanelPage.PORT_FORWARD_EDIT -> ControlPanelPage.NETWORK
+    else -> ControlPanelPage.HOME
+  }
+
+internal fun resolveControlPanelPageTitle(
+  currentPage: ControlPanelPage,
+  editingPortForwardRule: PortForwardRule?,
+): String = when (currentPage) {
+  ControlPanelPage.PORT_FORWARD_EDIT ->
+    if (editingPortForwardRule == null) "新增 TCP 端口映射" else "编辑 TCP 端口映射"
+  else -> currentPage.title
+}
+
+internal data class PortForwardRuleSaveOutcome(
+  val savedRule: PortForwardRule? = null,
+  val nextRules: List<PortForwardRule> = emptyList(),
+  val errorMessage: String? = null,
+)
+
+internal fun buildValidatedPortForwardRuleSave(
+  existingRule: PortForwardRule?,
+  existingRules: List<PortForwardRule>,
+  direction: PortForwardDirection,
+  nameText: String,
+  localPortText: String,
+  remotePortText: String,
+  targetHostText: String,
+): PortForwardRuleSaveOutcome {
+  val lp = localPortText.toIntOrNull() ?: 0
+  val rp = remotePortText.toIntOrNull() ?: 0
+  val host = targetHostText.trim().ifBlank { "127.0.0.1" }
+  val rule = PortForwardRule(
+    id = existingRule?.id?.takeIf { it.isNotBlank() } ?: "",
+    name = nameText.trim(),
+    direction = direction,
+    enabled = existingRule?.enabled ?: true,
+    localPort = lp,
+    remotePort = rp,
+    remoteHost = if (direction == PortForwardDirection.FORWARD) host else "127.0.0.1",
+    localHost = if (direction == PortForwardDirection.REVERSE) host else "127.0.0.1",
+  )
+  val candidate = normalizePortForwardRules(
+    if (existingRule != null) {
+      existingRules.map { if (it.id == existingRule.id) rule else it }
+    } else {
+      existingRules + rule
+    },
+  )
+  val err = validatePortForwardRules(candidate)
+  if (err != null) {
+    return PortForwardRuleSaveOutcome(errorMessage = err)
+  }
+  val saved = if (existingRule != null) {
+    candidate.firstOrNull { it.id == existingRule.id } ?: rule
+  } else {
+    candidate.last()
+  }
+  return PortForwardRuleSaveOutcome(savedRule = saved, nextRules = candidate)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -170,7 +234,7 @@ internal fun RemoteSessionControlPanelCard(
   onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
   onOpenFileTransfer: () -> Unit,
-  onOpenPortForwardDialog: (PortForwardRule?) -> Unit,
+  onOpenPortForwardDialog: ((PortForwardRule?) -> Unit)? = null,
   onOpenAccessibilityGuide: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
   onOpenTouchpadGestureGuide: () -> Unit,
@@ -204,6 +268,8 @@ internal fun RemoteSessionControlPanelCard(
   }
 
   var panelPage by remember { mutableStateOf(ControlPanelPage.HOME) }
+  var editingPortForwardRule by remember { mutableStateOf<PortForwardRule?>(null) }
+  var portForwardEditorEpoch by remember { mutableIntStateOf(0) }
   var expandResPicker by remember { mutableStateOf(false) }
   var expandScalePicker by remember { mutableStateOf(false) }
   var expandProtocolConfig by remember { mutableStateOf(false) }
@@ -220,11 +286,22 @@ internal fun RemoteSessionControlPanelCard(
   LaunchedEffect(openResetToken) {
     if (openResetToken > 0) {
       panelPage = ControlPanelPage.HOME
+      editingPortForwardRule = null
       expandResPicker = false
       expandScalePicker = false
       expandProtocolConfig = false
       expandPortForward = false
       networkInlineNotice = null
+      focusManager.clearFocus(force = true)
+    }
+  }
+  val openPortForwardEditor: (PortForwardRule?) -> Unit = { existingRule ->
+    if (onOpenPortForwardDialog != null && !isFloatingPopupMode) {
+      onOpenPortForwardDialog(existingRule)
+    } else {
+      editingPortForwardRule = existingRule
+      portForwardEditorEpoch += 1
+      panelPage = ControlPanelPage.PORT_FORWARD_EDIT
       focusManager.clearFocus(force = true)
     }
   }
@@ -480,7 +557,12 @@ internal fun RemoteSessionControlPanelCard(
                 .weight(1f)
                 .clip(RoundedCornerShape(8.dp))
                 .clickable {
-                  panelPage = ControlPanelPage.HOME
+                  val targetPage = resolveControlPanelBackTarget(panelPage)
+                  if (panelPage == ControlPanelPage.PORT_FORWARD_EDIT) {
+                    editingPortForwardRule = null
+                    focusManager.clearFocus(force = true)
+                  }
+                  panelPage = targetPage
                   expandResPicker = false
                   expandScalePicker = false
                 }
@@ -494,11 +576,12 @@ internal fun RemoteSessionControlPanelCard(
                 modifier = Modifier.size(16.dp),
               )
               Text(
-                text = panelPage.title,
+                text = resolveControlPanelPageTitle(panelPage, editingPortForwardRule),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = TextPrimary,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           }
@@ -1559,7 +1642,7 @@ internal fun RemoteSessionControlPanelCard(
                             MinimalChip(
                               label = "+ 新增规则",
                               selected = true,
-                              onClick = { onOpenPortForwardDialog(null) },
+                              onClick = { openPortForwardEditor(null) },
                             )
                           }
                           if (stats.reverseForwardUnsupported) {
@@ -1652,7 +1735,7 @@ internal fun RemoteSessionControlPanelCard(
                                       MinimalChip(
                                         label = "编辑",
                                         selected = false,
-                                        onClick = { onOpenPortForwardDialog(rule) },
+                                        onClick = { openPortForwardEditor(rule) },
                                       )
                                       MinimalChip(
                                         label = "删除",
@@ -1674,6 +1757,36 @@ internal fun RemoteSessionControlPanelCard(
                       }
                     }
                   }
+                }
+              }
+
+              ControlPanelPage.PORT_FORWARD_EDIT -> {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(12.dp),
+                  color = SurfaceSubtle,
+                  border = BorderStroke(1.dp, HairlineBorder),
+                ) {
+                  PortForwardRuleEditorContent(
+                    existingRule = editingPortForwardRule,
+                    existingRules = profile.portForwards,
+                    editorResetKey = portForwardEditorEpoch,
+                    showHeaderTitle = false,
+                    compactLabels = isFloatingPopupMode,
+                    focusManager = focusManager,
+                    onSaveRule = { _, nextRules ->
+                      editingPortForwardRule = null
+                      panelPage = ControlPanelPage.NETWORK
+                      focusManager.clearFocus(force = true)
+                      onApplySettings(profile.copy(portForwards = nextRules), false)
+                    },
+                    onCancel = {
+                      editingPortForwardRule = null
+                      panelPage = ControlPanelPage.NETWORK
+                      focusManager.clearFocus(force = true)
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  )
                 }
               }
 
@@ -1766,7 +1879,7 @@ internal fun RemoteSessionControlPanelCard(
           )
         }
 
-        if (hasPendingChanges) {
+        if (hasPendingChanges && panelPage != ControlPanelPage.PORT_FORWARD_EDIT) {
           HorizontalDivider(color = HairlineBorder)
           sessionSaveBlocker?.let { blocker ->
             Text(
@@ -1912,6 +2025,185 @@ internal fun RemoteSessionControlPanelCard(
             }
           }
         }
+      }
+    }
+  }
+}
+
+/** Shared port-forward rule add/edit form reused by the fullscreen dialog and floating panel subpage. */
+@Composable
+internal fun PortForwardRuleEditorContent(
+  existingRule: PortForwardRule?,
+  existingRules: List<PortForwardRule>,
+  editorResetKey: Any? = existingRule,
+  showHeaderTitle: Boolean = true,
+  compactLabels: Boolean = false,
+  focusManager: FocusManager = LocalFocusManager.current,
+  onSaveRule: (savedRule: PortForwardRule, nextRules: List<PortForwardRule>) -> Unit,
+  onCancel: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  var direction by remember(existingRule, editorResetKey) {
+    mutableStateOf(existingRule?.direction ?: PortForwardDirection.FORWARD)
+  }
+  var nameText by remember(existingRule, editorResetKey) {
+    mutableStateOf(existingRule?.name.orEmpty())
+  }
+  var localPortText by remember(existingRule, editorResetKey) {
+    mutableStateOf(existingRule?.localPort?.takeIf { it > 0 }?.toString().orEmpty())
+  }
+  var remotePortText by remember(existingRule, editorResetKey) {
+    mutableStateOf(existingRule?.remotePort?.takeIf { it > 0 }?.toString().orEmpty())
+  }
+  var targetHostText by remember(existingRule, editorResetKey) {
+    mutableStateOf(
+      if (existingRule != null) {
+        if (existingRule.direction == PortForwardDirection.REVERSE) {
+          existingRule.localHost.ifBlank { "127.0.0.1" }
+        } else {
+          existingRule.remoteHost.ifBlank { "127.0.0.1" }
+        }
+      } else {
+        "127.0.0.1"
+      },
+    )
+  }
+  var validationError by remember(existingRule, editorResetKey) { mutableStateOf<String?>(null) }
+
+  Column(
+    modifier = modifier,
+    verticalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    if (showHeaderTitle) {
+      Text(
+        text = if (existingRule == null) "新增 TCP 端口映射" else "编辑 TCP 端口映射",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = TextPrimary,
+      )
+    }
+
+    SegmentedControl(
+      options = if (compactLabels) {
+        listOf("正向 · 连远端", "反向 · 连本机")
+      } else {
+        listOf("正向（访问被控端）", "反向（被控端访问我）")
+      },
+      selectedIndex = if (direction == PortForwardDirection.REVERSE) 1 else 0,
+      onSelect = { idx ->
+        direction = if (idx == 1) PortForwardDirection.REVERSE else PortForwardDirection.FORWARD
+        validationError = null
+      },
+      modifier = Modifier.fillMaxWidth(),
+    )
+
+    MinimalCompactTextField(
+      value = nameText,
+      onValueChange = { nameText = it },
+      label = "规则名称（可选）",
+      placeholder = "如 Web 调试 / 本地服务",
+      modifier = Modifier.fillMaxWidth(),
+    )
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      MinimalCompactTextField(
+        value = localPortText,
+        onValueChange = {
+          localPortText = it.filter(Char::isDigit).take(5)
+          validationError = null
+        },
+        label = if (compactLabels) "本机端口" else "控制端端口（本机）",
+        placeholder = "1-65535",
+        fontFamily = FontFamily.Monospace,
+        modifier = Modifier.weight(1f),
+      )
+      MinimalCompactTextField(
+        value = remotePortText,
+        onValueChange = {
+          remotePortText = it.filter(Char::isDigit).take(5)
+          validationError = null
+        },
+        label = if (compactLabels) "被控端端口" else "被控端端口（远端）",
+        placeholder = "1-65535",
+        fontFamily = FontFamily.Monospace,
+        modifier = Modifier.weight(1f),
+      )
+    }
+
+    MinimalCompactTextField(
+      value = targetHostText,
+      onValueChange = {
+        targetHostText = it
+        validationError = null
+      },
+      label = if (direction == PortForwardDirection.REVERSE) "本机目标地址" else "被控端目标地址",
+      placeholder = "默认 127.0.0.1",
+      fontFamily = FontFamily.Monospace,
+      modifier = Modifier.fillMaxWidth(),
+    )
+
+    Text(
+      text = if (direction == PortForwardDirection.REVERSE) {
+        "反向：在被控端监听 127.0.0.1:被控端端口，经加密隧道转发到控制端 目标地址:控制端端口。"
+      } else {
+        "正向：在本机监听 127.0.0.1:控制端端口，经加密隧道转发到被控端 目标地址:被控端端口。"
+      },
+      style = MaterialTheme.typography.bodySmall,
+      color = TextMuted,
+    )
+
+    if (!validationError.isNullOrBlank()) {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = StatusDanger.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+      ) {
+        Text(
+          text = validationError.orEmpty(),
+          style = MaterialTheme.typography.bodySmall,
+          color = StatusDanger,
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+      }
+    }
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.End,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      TextButton(
+        onClick = {
+          focusManager.clearFocus(force = true)
+          onCancel()
+        },
+      ) {
+        Text("取消")
+      }
+      Spacer(modifier = Modifier.width(6.dp))
+      Button(
+        onClick = {
+          val outcome = buildValidatedPortForwardRuleSave(
+            existingRule = existingRule,
+            existingRules = existingRules,
+            direction = direction,
+            nameText = nameText,
+            localPortText = localPortText,
+            remotePortText = remotePortText,
+            targetHostText = targetHostText,
+          )
+          val err = outcome.errorMessage
+          val saved = outcome.savedRule
+          if (err != null || saved == null) {
+            validationError = err ?: "规则无效"
+            return@Button
+          }
+          focusManager.clearFocus(force = true)
+          onSaveRule(saved, outcome.nextRules)
+        },
+      ) {
+        Text("保存规则")
       }
     }
   }

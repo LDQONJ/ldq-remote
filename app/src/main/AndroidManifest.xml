@@ -73,6 +73,16 @@
                 android:value="true" />
         </activity>
 
+        <activity
+            android:name=".ui.session.FloatingFileTransferActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.file_transfer"
+            android:theme="@style/Theme.LdqRemote"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".ui.session.FloatingSessionService"
             android:exported="false"

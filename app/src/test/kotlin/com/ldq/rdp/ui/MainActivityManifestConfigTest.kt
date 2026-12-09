@@ -98,4 +98,20 @@ class MainActivityManifestConfigTest {
       directChildPropertyValue(sessionActivity, "android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"),
     )
   }
+
+  @Test
+  fun floatingFileTransferActivityUsesIsolatedTaskWithoutLandscapeLock() {
+    val doc = parseManifest()
+    val ftActivity = findActivity(
+      doc,
+      ".ui.session.FloatingFileTransferActivity",
+      "com.ldq.rdp.ui.session.FloatingFileTransferActivity",
+    )
+    assertNotNull("Manifest must define FloatingFileTransferActivity", ftActivity)
+    assertEquals("false", ftActivity!!.getAttribute("android:exported"))
+    assertEquals("true", ftActivity.getAttribute("android:excludeFromRecents"))
+    assertEquals("singleTask", ftActivity.getAttribute("android:launchMode"))
+    assertEquals("\${applicationId}.file_transfer", ftActivity.getAttribute("android:taskAffinity"))
+    assertEquals("", ftActivity.getAttribute("android:screenOrientation"))
+  }
 }

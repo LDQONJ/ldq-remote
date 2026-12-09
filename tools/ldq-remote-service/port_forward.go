@@ -170,6 +170,8 @@ func isHostReservedReversePort(port int) (string, bool) {
 	return desc, ok
 }
 
+const forwardOpenAckTimeout = 8 * time.Second
+
 func writeForwardOpenStream(st *quic.Stream, hdr fwdOpenHeader) error {
 	raw, err := json.Marshal(hdr)
 	if err != nil {
@@ -185,6 +187,8 @@ func writeForwardOpenStream(st *quic.Stream, hdr fwdOpenHeader) error {
 	if err := writeAll(st, buf); err != nil {
 		return err
 	}
+	_ = st.SetReadDeadline(time.Now().Add(forwardOpenAckTimeout))
+	defer func() { _ = st.SetReadDeadline(time.Time{}) }()
 	var ack [2]byte
 	if _, err := io.ReadFull(st, ack[:]); err != nil {
 		return err
@@ -238,17 +242,93 @@ func writeForwardOpenAck(st *quic.Stream, err error) error {
 	return writeAll(st, buf)
 }
 
+// listenForwardLoopback binds 127.0.0.1:port (required) and best-effort [::1]:port so local
+// tools resolving "localhost" to IPv6 loopback work alongside explicit 127.0.0.1 callers.
+func listenForwardLoopback(port int) (net.Listener, net.Listener, error) {
+	addr4 := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	ln4, err4 := net.Listen("tcp4", addr4)
+	if err4 != nil {
+		return nil, nil, err4
+	}
+	addr6 := net.JoinHostPort("::1", strconv.Itoa(port))
+	ln6, _ := net.Listen("tcp6", addr6)
+	return ln4, ln6, nil
+}
+
+// dialForwardTarget connects to targetHost:port and falls back to [::1]:port when loopback
+// services only listen on IPv6.
+func dialForwardTarget(targetHost string, port int, timeout time.Duration) (net.Conn, string, error) {
+	normHost := normalizeForwardTargetHost(targetHost)
+	primaryAddr := net.JoinHostPort(normHost, strconv.Itoa(port))
+	conn, err := net.DialTimeout("tcp", primaryAddr, timeout)
+	if err == nil {
+		return conn, primaryAddr, nil
+	}
+	if strings.EqualFold(normHost, "127.0.0.1") || strings.EqualFold(normHost, "localhost") {
+		fallbackAddr := net.JoinHostPort("::1", strconv.Itoa(port))
+		fallbackTimeout := 750 * time.Millisecond
+		if timeout > 0 && timeout < fallbackTimeout {
+			fallbackTimeout = timeout
+		}
+		if conn6, err6 := net.DialTimeout("tcp", fallbackAddr, fallbackTimeout); err6 == nil {
+			return conn6, fallbackAddr, nil
+		}
+	}
+	return nil, primaryAddr, err
+}
+
 type forwardRuleRuntime struct {
 	rule        PortForwardRule
-	ln          net.Listener // non-nil when this side is actively listening for this rule
+	ln          net.Listener // non-nil when this side is actively listening for this rule (IPv4)
+	ln6         net.Listener // optional IPv6 loopback companion listener
 	activeConns atomic.Int32
 	bytesTx     atomic.Uint64
 	bytesRx     atomic.Uint64
 	errMsg      string
+
+	errMu       sync.Mutex
+	lastDialErr string
+}
+
+func (rt *forwardRuleRuntime) setDialErr(msg string) bool {
+	if rt == nil {
+		return false
+	}
+	rt.errMu.Lock()
+	changed := rt.lastDialErr != msg
+	rt.lastDialErr = msg
+	rt.errMu.Unlock()
+	return changed
+}
+
+func (rt *forwardRuleRuntime) getDialErr() string {
+	if rt == nil {
+		return ""
+	}
+	rt.errMu.Lock()
+	msg := rt.lastDialErr
+	rt.errMu.Unlock()
+	return msg
+}
+
+func (rt *forwardRuleRuntime) appendListeners(dst []net.Listener) []net.Listener {
+	if rt == nil {
+		return dst
+	}
+	if rt.ln != nil {
+		dst = append(dst, rt.ln)
+	}
+	if rt.ln6 != nil {
+		dst = append(dst, rt.ln6)
+	}
+	return dst
 }
 
 func (rt *forwardRuleRuntime) snapshot(bound bool) PortForwardRuleStatus {
 	errStr := rt.errMsg
+	if errStr == "" {
+		errStr = rt.getDialErr()
+	}
 	active := bound
 	if !rt.rule.Enabled {
 		active = false
@@ -345,11 +425,12 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 	for id, rt := range h.forwardListeners {
 		next, ok := desiredForward[id]
 		if !ok || !next.Enabled || next.LocalPort != rt.rule.LocalPort {
-			if rt.ln != nil {
-				toClose = append(toClose, rt.ln)
-			}
+			toClose = rt.appendListeners(toClose)
 			delete(h.forwardListeners, id)
 		} else {
+			if rt.rule.RemoteHost != next.RemoteHost || rt.rule.RemotePort != next.RemotePort {
+				rt.setDialErr("")
+			}
 			rt.rule = next
 		}
 	}
@@ -361,6 +442,9 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 			delete(h.reverseRuntimes, id)
 			delete(h.hostRevStatus, id)
 		} else {
+			if rt.rule.LocalHost != next.LocalHost || rt.rule.LocalPort != next.LocalPort {
+				rt.setDialErr("")
+			}
 			rt.rule = next
 		}
 	}
@@ -388,10 +472,11 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 		if existing != nil && existing.ln != nil {
 			continue
 		}
-		ln, bindErr := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(r.LocalPort)))
-		rt := &forwardRuleRuntime{rule: r, ln: ln}
+		ln, ln6, bindErr := listenForwardLoopback(r.LocalPort)
+		rt := &forwardRuleRuntime{rule: r, ln: ln, ln6: ln6}
 		if bindErr != nil {
 			rt.errMsg = fmt.Sprintf("监听 127.0.0.1:%d 失败: %v", r.LocalPort, bindErr)
+			log.Printf("[forward] 规则 %s %s", r.ID, rt.errMsg)
 		}
 		h.mu.Lock()
 		if h.closed {
@@ -399,18 +484,33 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 			if ln != nil {
 				_ = ln.Close()
 			}
+			if ln6 != nil {
+				_ = ln6.Close()
+			}
 			return errors.New("forward hub closed")
 		}
 		h.forwardListeners[r.ID] = rt
 		h.mu.Unlock()
 		if ln != nil {
-			go h.acceptForwardLoop(rt)
+			go h.acceptForwardLoop(rt, ln)
+		}
+		if ln6 != nil {
+			go h.acceptForwardLoop(rt, ln6)
 		}
 	}
 
 	h.pushReverseRulesToAttachedSession()
 	h.notifyChange()
 	return nil
+}
+
+func (h *PortForwardHub) clearDialErrorsLocked() {
+	for _, rt := range h.forwardListeners {
+		rt.setDialErr("")
+	}
+	for _, rt := range h.reverseRuntimes {
+		rt.setDialErr("")
+	}
 }
 
 func (h *PortForwardHub) AttachSession(sess *ClientSession) {
@@ -429,6 +529,7 @@ func (h *PortForwardHub) AttachSession(sess *ClientSession) {
 	h.sessCancel = nil
 	h.reverseUnsupported = false
 	h.hostRevStatus = make(map[string]PortForwardRuleStatus)
+	h.clearDialErrorsLocked()
 	var sessCtx context.Context
 	var cancel context.CancelFunc
 	if sess != nil && sess.qConn != nil {
@@ -464,6 +565,7 @@ func (h *PortForwardHub) DetachSession(sess *ClientSession) {
 	h.sessCtrlStream = nil
 	h.sessCancel = nil
 	h.hostRevStatus = make(map[string]PortForwardRuleStatus)
+	h.clearDialErrorsLocked()
 	h.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -491,9 +593,7 @@ func (h *PortForwardHub) Close() {
 	h.sessCancel = nil
 	var toClose []net.Listener
 	for _, rt := range h.forwardListeners {
-		if rt != nil && rt.ln != nil {
-			toClose = append(toClose, rt.ln)
-		}
+		toClose = rt.appendListeners(toClose)
 	}
 	h.forwardListeners = make(map[string]*forwardRuleRuntime)
 	h.reverseRuntimes = make(map[string]*forwardRuleRuntime)
@@ -586,6 +686,9 @@ func (h *PortForwardHub) Statuses() []PortForwardRuleStatus {
 		case hasHost:
 			st.Active = hostSt.Active
 			st.Error = hostSt.Error
+			if st.Error == "" && rt != nil {
+				st.Error = rt.getDialErr()
+			}
 		case !connected:
 			st.Active = false
 			st.Error = "等待隧道连接"
@@ -598,8 +701,7 @@ func (h *PortForwardHub) Statuses() []PortForwardRuleStatus {
 	return out
 }
 
-func (h *PortForwardHub) acceptForwardLoop(rt *forwardRuleRuntime) {
-	ln := rt.ln
+func (h *PortForwardHub) acceptForwardLoop(rt *forwardRuleRuntime, ln net.Listener) {
 	if ln == nil {
 		return
 	}
@@ -618,6 +720,7 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 	r := rt.rule
 	h.mu.Unlock()
 	if sess == nil || sess.qConn == nil || sess.qConn.Context().Err() != nil {
+		log.Printf("[forward] 规则 %s (%d->%s:%d) 收到连接但隧道未就绪", r.ID, r.LocalPort, r.RemoteHost, r.RemotePort)
 		_ = tcpConn.Close()
 		return
 	}
@@ -629,6 +732,11 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 		if isHostUpdatingQUICError(err) || isHostUpdatingQUICError(context.Cause(sess.qConn.Context())) {
 			sess.markHostUpdating(HostUpdatingReason)
 		}
+		msg := fmt.Sprintf("打开隧道流失败: %v", err)
+		log.Printf("[forward] 规则 %s (%d->%s:%d) %s", r.ID, r.LocalPort, r.RemoteHost, r.RemotePort, msg)
+		if rt.setDialErr(msg) {
+			h.notifyChange()
+		}
 		_ = tcpConn.Close()
 		return
 	}
@@ -639,11 +747,18 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 		TargetPort: r.RemotePort,
 	}
 	if err := writeForwardOpenStream(st, hdr); err != nil {
+		msg := fmt.Sprintf("转发连接失败: %v", err)
+		log.Printf("[forward] 规则 %s (%d->%s:%d) %s", r.ID, r.LocalPort, r.RemoteHost, r.RemotePort, msg)
+		if rt.setDialErr(msg) {
+			h.notifyChange()
+		}
 		_ = st.Close()
 		_ = tcpConn.Close()
 		return
 	}
+	rt.setDialErr("")
 	rt.activeConns.Add(1)
+	h.notifyChange()
 	defer func() {
 		rt.activeConns.Add(-1)
 		h.notifyChange()
@@ -790,10 +905,14 @@ func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stre
 		return
 	}
 
-	targetAddr := net.JoinHostPort(normalizeForwardTargetHost(matchedRule.LocalHost), strconv.Itoa(matchedRule.LocalPort))
-	tcpConn, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+	tcpConn, targetAddr, err := dialForwardTarget(matchedRule.LocalHost, matchedRule.LocalPort, 5*time.Second)
 	if err != nil {
-		_ = writeForwardOpenAck(st, fmt.Errorf("连接本机 %s 失败: %w", targetAddr, err))
+		msg := fmt.Sprintf("连接本机 %s 失败: %v", targetAddr, err)
+		log.Printf("[forward] 反向规则 %s (%d->%s:%d) %s", matchedRule.ID, matchedRule.RemotePort, matchedRule.LocalHost, matchedRule.LocalPort, msg)
+		if rt != nil && rt.setDialErr(msg) {
+			h.notifyChange()
+		}
+		_ = writeForwardOpenAck(st, errors.New(msg))
 		_ = st.Close()
 		return
 	}
@@ -804,7 +923,9 @@ func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stre
 	}
 
 	if rt != nil {
+		rt.setDialErr("")
 		rt.activeConns.Add(1)
+		h.notifyChange()
 		defer func() {
 			rt.activeConns.Add(-1)
 			h.notifyChange()
@@ -1170,6 +1291,7 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 func (h *HostService) handleForwardTCPStream(stream *quic.Stream) {
 	openHdr, err := readForwardOpenHeader(stream)
 	if err != nil {
+		log.Printf("[host] 正向端口转发头解析失败: %v", err)
 		_ = writeForwardOpenAck(stream, fmt.Errorf("端口转发头解析失败: %w", err))
 		_ = stream.Close()
 		return
@@ -1184,14 +1306,15 @@ func (h *HostService) handleForwardTCPStream(stream *quic.Stream) {
 		_ = stream.Close()
 		return
 	}
-	targetAddr := net.JoinHostPort(normalizeForwardTargetHost(openHdr.TargetHost), strconv.Itoa(openHdr.TargetPort))
-	tcpConn, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+	tcpConn, targetAddr, err := dialForwardTarget(openHdr.TargetHost, openHdr.TargetPort, 5*time.Second)
 	if err != nil {
+		log.Printf("[host] 正向端口转发连接目标 %s 失败 (rule=%s): %v", targetAddr, openHdr.RuleID, err)
 		_ = writeForwardOpenAck(stream, fmt.Errorf("连接目标 %s 失败: %w", targetAddr, err))
 		_ = stream.Close()
 		return
 	}
 	if err := writeForwardOpenAck(stream, nil); err != nil {
+		log.Printf("[host] 正向端口转发写入应答失败 (%s): %v", targetAddr, err)
 		_ = tcpConn.Close()
 		_ = stream.Close()
 		return
