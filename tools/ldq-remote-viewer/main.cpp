@@ -2009,25 +2009,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       (cfg.profileName.empty() ? cfg.host : cfg.profileName) +
       (app->isDirectStream ? " · LDQ远程串流" : " · LDQ远程桌面"));
 
-  int initW = (cfg.width > 0) ? cfg.width : 1440;
-  int initH = (cfg.height > 0) ? cfg.height : 900;
-  RECT wr{0, 0, initW, initH};
-  AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
-
-  const int frameW = std::max<int>(0, (wr.right - wr.left) - initW);
-  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - initH);
-  int screenW = GetSystemMetrics(SM_CXSCREEN);
-  int screenH = GetSystemMetrics(SM_CYSCREEN);
-  const int maxClientW = std::max<int>(320, std::max<int>(800, screenW - 64) - frameW);
-  const int maxClientH = std::max<int>(240, std::max<int>(600, screenH - 64) - frameH);
-  if (cfg.width > 0 && cfg.height > 0) {
-    stream::fitClientSizeToAspectInBounds(
-        initW, initH, cfg.width, cfg.height, maxClientW, maxClientH, initW, initH);
+  RECT probeWr{0, 0, 1440, 900};
+  AdjustWindowRectEx(&probeWr, WS_OVERLAPPEDWINDOW, FALSE, 0);
+  const int frameW = std::max<int>(0, (probeWr.right - probeWr.left) - 1440);
+  const int frameH = std::max<int>(0, (probeWr.bottom - probeWr.top) - 900);
+  RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &workRc, 0)) {
+    workRc = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
   }
-  int winW = std::min(initW + frameW, std::max(800, screenW - 64));
-  int winH = std::min(initH + frameH, std::max(600, screenH - 64));
-  int winX = std::max(0, (screenW - winW) / 2);
-  int winY = std::max(0, (screenH - winH) / 2);
+  const int workW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left));
+  const int workH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top));
+  const int maxClientW = std::max<int>(320, std::max<int>(800, workW - 64) - frameW);
+  const int maxClientH = std::max<int>(240, std::max<int>(600, workH - 64) - frameH);
+  int initW = 1440;
+  int initH = 900;
+  stream::computeInitialViewerClientSize(
+      cfg.width,
+      cfg.height,
+      cfg.hostScreenWidth,
+      cfg.hostScreenHeight,
+      cfg.isAndroidHost(),
+      maxClientW,
+      maxClientH,
+      workH,
+      initW,
+      initH);
+  int winW = std::min(initW + frameW, std::max(800, workW));
+  int winH = std::min(initH + frameH, std::max(600, workH));
+  int winX = static_cast<int>(workRc.left) + std::max(0, (workW - winW) / 2);
+  int winY = static_cast<int>(workRc.top) + std::max(0, (workH - winH) / 2);
 
   const DWORD mainExStyle = app->isDirectStream ? WS_EX_NOREDIRECTIONBITMAP : 0;
   const DWORD mainStyle = WS_OVERLAPPEDWINDOW | (!app->isDirectStream ? WS_CLIPCHILDREN : 0);

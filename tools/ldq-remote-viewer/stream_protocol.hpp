@@ -324,6 +324,50 @@ inline void fitClientSizeToAspectInBounds(
   outClientH = ch;
 }
 
+inline void computeInitialViewerClientSize(
+    int cfgWidth,
+    int cfgHeight,
+    int hostScreenWidth,
+    int hostScreenHeight,
+    bool isAndroidHost,
+    int maxClientW,
+    int maxClientH,
+    int workH,
+    int& outClientW,
+    int& outClientH) {
+  const int capW = std::max(320, maxClientW);
+  const int capH = std::max(240, maxClientH);
+  const int safeWorkH = std::max(capH, workH);
+  if (cfgWidth > 0 && cfgHeight > 0) {
+    fitClientSizeToAspectInBounds(cfgWidth, cfgHeight, cfgWidth, cfgHeight, capW, capH, outClientW, outClientH);
+    return;
+  }
+  int aspectW = 0;
+  int aspectH = 0;
+  if (hostScreenWidth > 0 && hostScreenHeight > 0) {
+    aspectW = hostScreenWidth;
+    aspectH = hostScreenHeight;
+  } else if (isAndroidHost) {
+    aspectW = 1080;
+    aspectH = 2400;
+  }
+  if (aspectW > 0 && aspectH > 0) {
+    if (aspectH > aspectW) {
+      const int desiredH = std::clamp(
+          static_cast<int>(std::lround(static_cast<double>(safeWorkH) * 0.80)),
+          std::min(520, capH),
+          capH);
+      fitClientSizeToAspectInBounds(0, desiredH, aspectW, aspectH, capW, capH, outClientW, outClientH);
+    } else {
+      const int desiredW = std::clamp(1440, std::min(320, capW), capW);
+      fitClientSizeToAspectInBounds(desiredW, 0, aspectW, aspectH, capW, capH, outClientW, outClientH);
+    }
+    return;
+  }
+  outClientW = std::min(1440, capW);
+  outClientH = std::min(900, capH);
+}
+
 // Adjust outer window RECT during Win32 WM_SIZING (edge=1..8) so client area locks to aspectW:aspectH.
 // Corner gestures lock inOutCornerWidthDrives (-1=undecided, 0=height, 1=width) once movement passes a 4px threshold
 // relative to the drag-start client dimensions so WM_SIZING never oscillates back and forth between snapped axes.

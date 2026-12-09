@@ -183,7 +183,8 @@ class InteractiveAndroidFloatingWindow(
   private var lastPanelOutsideDismissMs: Long = 0L
   private val panelExpandedState = mutableStateOf(false)
   private val panelOpenEpochState = mutableIntStateOf(0)
-  private val panelOpensOnLeftState = mutableStateOf(true)
+  private val panelPivotXFractionState = mutableFloatStateOf(0.5f)
+  private val panelPivotYFractionState = mutableFloatStateOf(0.0f)
   private val panelWidthDpState = mutableFloatStateOf(280f)
   private val panelMaxHeightDpState = mutableFloatStateOf(480f)
   private val prewarmPanelRunnable = Runnable {
@@ -454,10 +455,13 @@ class InteractiveAndroidFloatingWindow(
 
   override fun updateRemoteAspect(width: Int, height: Int) {
     if (width <= 0 || height <= 0) return
+    val prevAspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
+    val nextAspect = width.toFloat() / height.toFloat()
+    val aspectChanged = kotlin.math.abs(nextAspect - prevAspect) / prevAspect.coerceAtLeast(0.01f) >= 0.015f
     remoteWidth = width
     remoteHeight = height
     pointerController.updateDesktopSize(width, height)
-    if (!isShowing) return
+    if (!isShowing || !aspectChanged) return
     mainHandler.post { applyExpandedSizeForCurrentScreen() }
   }
 
@@ -1597,6 +1601,13 @@ class InteractiveAndroidFloatingWindow(
     }
   }
 
+  private data class PanelWindowPlacement(
+    val winX: Int,
+    val winY: Int,
+    val pivotXFraction: Float,
+    val pivotYFraction: Float,
+  )
+
   private fun computePanelWindowGeometry(
     anchorVisual: FloatingWindowGeometry.WindowBounds,
     screenW: Int,
@@ -1605,26 +1616,43 @@ class InteractiveAndroidFloatingWindow(
     bottomInset: Int,
     panelCardW: Int,
     measuredWindowHeightPx: Int,
-  ): Triple<Int, Int, Boolean> {
-    val padPx = dp(PANEL_SHADOW_PAD_DP)
+  ): PanelWindowPlacement {
+    val padPx = dp(PANEL_ANIM_PAD_DP)
     val approxCardH = (measuredWindowHeightPx - padPx * 2).coerceAtLeast(dp(200))
-    val cardBounds = FloatingWindowGeometry.computeControlPanelBounds(
+    val handleBarH = dp(HANDLE_BAR_DP)
+    val cardBounds = FloatingWindowGeometry.computeHandleAnchoredControlPanelBounds(
       anchorWinBounds = anchorVisual,
+      handleBarHeightPx = handleBarH,
       panelWidth = panelCardW,
       panelHeight = approxCardH,
       screenWidthPx = screenW,
       screenHeightPx = screenH,
       topInsetPx = topInset,
       bottomInsetPx = bottomInset,
-      gapPx = dp(10),
+      gapPx = dp(4),
       marginPx = dp(12),
     )
     val totalWindowW = panelCardW + padPx * 2
     val maxWinX = (screenW - totalWindowW).coerceAtLeast(0)
     val winX = (cardBounds.x - padPx).coerceIn(0, maxWinX)
     val winY = (cardBounds.y - padPx).coerceAtLeast(0)
-    val opensOnLeft = (cardBounds.x + cardBounds.width / 2) < (anchorVisual.x + anchorVisual.width / 2)
-    return Triple(winX, winY, opensOnLeft)
+    val anchorCenterX = anchorVisual.x + anchorVisual.width * 0.5f
+    val pivotX = ((anchorCenterX - cardBounds.x) / cardBounds.width.coerceAtLeast(1).toFloat())
+      .coerceIn(0.06f, 0.94f)
+    val handleBottomY = anchorVisual.y + handleBarH.toFloat()
+    val pivotY = if (cardBounds.y >= handleBottomY - 1f) {
+      0.0f
+    } else {
+      val handleCenterY = anchorVisual.y + handleBarH * 0.5f
+      ((handleCenterY - cardBounds.y) / cardBounds.height.coerceAtLeast(1).toFloat())
+        .coerceIn(0.0f, 0.92f)
+    }
+    return PanelWindowPlacement(
+      winX = winX,
+      winY = winY,
+      pivotXFraction = pivotX,
+      pivotYFraction = pivotY,
+    )
   }
 
   private fun ensureControlPanelMounted(initiallyHidden: Boolean): PanelOverlayContainer? {
@@ -1637,7 +1665,7 @@ class InteractiveAndroidFloatingWindow(
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val padPx = dp(PANEL_ANIM_PAD_DP)
     val panelWidthDp = ((screenW / density) * 0.72f).coerceIn(256f, 316f)
     val desiredCardW = (panelWidthDp * density).roundToInt()
       .coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(200)))
@@ -1653,12 +1681,15 @@ class InteractiveAndroidFloatingWindow(
     controlPanelLifecycleOwner = owner
 
     val composeView = ComposeView(appContext).apply {
+      background = null
+      elevation = 0f
       setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
       setContent {
         LdqRemoteTheme {
           val panelExpanded by panelExpandedState
           val panelOpenEpoch by panelOpenEpochState
-          val opensOnLeft by panelOpensOnLeftState
+          val pivotXFraction by panelPivotXFractionState
+          val pivotYFraction by panelPivotYFractionState
           val panelWidthDpCur by panelWidthDpState
           val panelMaxHeightDpCur by panelMaxHeightDpState
           val revealAnim = remember { Animatable(0f) }
@@ -1726,11 +1757,11 @@ class InteractiveAndroidFloatingWindow(
           val dockTransform = resolveControlPanelDockTransform(revealAnim.value, closing = closingAnim)
           Box(
             modifier = Modifier
-              .padding(PANEL_SHADOW_PAD_DP.dp)
+              .padding(PANEL_ANIM_PAD_DP.dp)
               .graphicsLayer {
                 transformOrigin = TransformOrigin(
-                  pivotFractionX = if (opensOnLeft) 1.0f else 0.0f,
-                  pivotFractionY = 0.08f,
+                  pivotFractionX = pivotXFraction,
+                  pivotFractionY = pivotYFraction,
                 )
                 scaleX = dockTransform.scaleX
                 scaleY = dockTransform.scaleY
@@ -1857,7 +1888,7 @@ class InteractiveAndroidFloatingWindow(
 
     val totalWindowW = desiredCardW + padPx * 2
     val initialEstimatedWinH = dp(420).coerceAtMost(maxMeasureH) + padPx * 2
-    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+    val placement = computePanelWindowGeometry(
       anchorVisual = anchorVisual,
       screenW = screenW,
       screenH = screenH,
@@ -1866,9 +1897,12 @@ class InteractiveAndroidFloatingWindow(
       panelCardW = desiredCardW,
       measuredWindowHeightPx = initialEstimatedWinH,
     )
-    panelOpensOnLeftState.value = opensOnLeft
+    panelPivotXFractionState.floatValue = placement.pivotXFraction
+    panelPivotYFractionState.floatValue = placement.pivotYFraction
 
     val panelContainer = PanelOverlayContainer(appContext).apply {
+      background = null
+      elevation = 0f
       clipChildren = false
       clipToPadding = false
       visibility = if (initiallyHidden) View.INVISIBLE else View.VISIBLE
@@ -1899,8 +1933,8 @@ class InteractiveAndroidFloatingWindow(
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.START
-      x = winX
-      y = winY
+      x = placement.winX
+      y = placement.winY
       @Suppress("DEPRECATION")
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
     }
@@ -1934,10 +1968,10 @@ class InteractiveAndroidFloatingWindow(
 
     val container = ensureControlPanelMounted(initiallyHidden = false) ?: return
     val pParams = controlPanelParams ?: return
-    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val padPx = dp(PANEL_ANIM_PAD_DP)
     val measuredWinH = container.height.takeIf { it > padPx * 2 }
       ?: (dp(420).coerceAtMost(controlPanelMaxHeightPx) + padPx * 2)
-    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+    val placement = computePanelWindowGeometry(
       anchorVisual = anchorVisual,
       screenW = screenW,
       screenH = screenH,
@@ -1946,11 +1980,12 @@ class InteractiveAndroidFloatingWindow(
       panelCardW = desiredCardW,
       measuredWindowHeightPx = measuredWinH,
     )
-    panelOpensOnLeftState.value = opensOnLeft
+    panelPivotXFractionState.floatValue = placement.pivotXFraction
+    panelPivotYFractionState.floatValue = placement.pivotYFraction
 
     pParams.width = desiredCardW + padPx * 2
-    pParams.x = winX
-    pParams.y = winY
+    pParams.x = placement.winX
+    pParams.y = placement.winY
     pParams.flags = PANEL_FLAGS_VISIBLE
     container.visibility = View.VISIBLE
     if (container.isAttachedToWindow) {
@@ -1970,11 +2005,11 @@ class InteractiveAndroidFloatingWindow(
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val padPx = dp(PANEL_SHADOW_PAD_DP)
+    val padPx = dp(PANEL_ANIM_PAD_DP)
     val cardW = controlPanelCardWidthPx.coerceAtLeast(dp(200))
     val measuredWinH = panel.height.takeIf { it > padPx * 2 }
       ?: (dp(420).coerceAtMost(controlPanelMaxHeightPx.coerceAtLeast(dp(200))) + padPx * 2)
-    val (winX, winY, opensOnLeft) = computePanelWindowGeometry(
+    val placement = computePanelWindowGeometry(
       anchorVisual = anchorVisual,
       screenW = screenW,
       screenH = screenH,
@@ -1983,10 +2018,11 @@ class InteractiveAndroidFloatingWindow(
       panelCardW = cardW,
       measuredWindowHeightPx = measuredWinH,
     )
-    panelOpensOnLeftState.value = opensOnLeft
-    if (pParams.x != winX || pParams.y != winY) {
-      pParams.x = winX
-      pParams.y = winY
+    panelPivotXFractionState.floatValue = placement.pivotXFraction
+    panelPivotYFractionState.floatValue = placement.pivotYFraction
+    if (pParams.x != placement.winX || pParams.y != placement.winY) {
+      pParams.x = placement.winX
+      pParams.y = placement.winY
       runCatching { windowManager.updateViewLayout(panel, pParams) }
     }
   }
@@ -3049,7 +3085,7 @@ class InteractiveAndroidFloatingWindow(
     private const val DEFAULT_HEIGHT_FRACTION = 0.74f
     private const val FULLSCREEN_HANDOFF_HIDE_DELAY_MS = 16L
     private const val PREWARM_PANEL_DELAY_MS = 140L
-    private const val PANEL_SHADOW_PAD_DP = 10
+    private const val PANEL_ANIM_PAD_DP = 6
     private const val TRANSITION_COVER_FADE_MS = 45L
     private const val TRANSITION_COVER_TIMEOUT_MS = 800L
 

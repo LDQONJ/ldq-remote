@@ -436,8 +436,17 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func buildMainWindow() {
         let screenWork = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let desiredW = min(max(960, screenWork.width * 0.80), 1440)
-        let desiredH = min(max(600, screenWork.height * 0.80), 920)
+        let initialSize = resolveInitialWindowedContentSize(
+            configWidth: config.width,
+            configHeight: config.height,
+            hostScreenWidth: config.hostScreenWidth,
+            hostScreenHeight: config.hostScreenHeight,
+            isHostAndroid: config.isHostAndroid,
+            visibleW: Double(screenWork.width),
+            visibleH: Double(screenWork.height)
+        )
+        let desiredW = initialSize.width
+        let desiredH = initialSize.height
         let frame = NSRect(
             x: screenWork.midX - desiredW * 0.5,
             y: screenWork.midY - desiredH * 0.5,

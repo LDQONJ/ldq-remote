@@ -2165,6 +2165,33 @@ void testFixedResolutionAspectWindowLock() {
     assert((pr - pl) <= 1366);
   }
 
+  // Initial viewer window starts directly in portrait for Android hosts instead of 1440x900 landscape.
+  {
+    int iw = 0, ih = 0;
+    stream::computeInitialViewerClientSize(0, 0, 1440, 3088, true, 1840, 937, 1040, iw, ih);
+    assert(iw > 0 && ih > 0 && iw < ih);
+    assert(ih <= 937);
+    assert(std::abs(static_cast<double>(iw) / ih - (1440.0 / 3088.0)) < 0.01);
+
+    int fbw = 0, fbh = 0;
+    stream::computeInitialViewerClientSize(0, 0, 0, 0, true, 1840, 937, 1040, fbw, fbh);
+    assert(fbw > 0 && fbh > 0 && fbw < fbh);
+    assert(std::abs(static_cast<double>(fbw) / fbh - (1080.0 / 2400.0)) < 0.01);
+
+    int fxw = 0, fxh = 0;
+    stream::computeInitialViewerClientSize(896, 1920, 1440, 3088, true, 1840, 937, 1040, fxw, fxh);
+    assert(fxw > 0 && fxh > 0 && fxw < fxh && fxh <= 937);
+    assert(std::abs(static_cast<double>(fxw) / fxh - (896.0 / 1920.0)) < 0.01);
+
+    int macw = 0, mach = 0;
+    stream::computeInitialViewerClientSize(0, 0, 3024, 1964, false, 2480, 1330, 1400, macw, mach);
+    assert(macw == 1440 && std::abs(static_cast<double>(macw) / mach - (3024.0 / 1964.0)) < 0.01);
+
+    int winw = 0, winh = 0;
+    stream::computeInitialViewerClientSize(0, 0, 0, 0, false, 2480, 1330, 1400, winw, winh);
+    assert(winw == 1440 && winh == 900);
+  }
+
   // 8. No-redirection-bitmap HWND + StreamRenderer swapchain initialize & resize smoke check.
   HINSTANCE hInst = ::GetModuleHandleW(nullptr);
   WNDCLASSEXW rwc{};

@@ -175,8 +175,8 @@ internal fun ExtendControlPanelOverlay(
         ),
       shape = RoundedCornerShape(18.dp),
       color = panelSurfaceColor,
-      border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.72f)),
-      shadowElevation = 16.dp,
+      border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.88f)),
+      shadowElevation = 0.dp,
     ) {
       Column(modifier = Modifier.fillMaxWidth()) {
         Row(

@@ -436,6 +436,11 @@ class DirectStreamEngine(
     }
     val gen = ioGeneration.incrementAndGet()
     activeProfile = profile
+    val (initW, initH) = FloatingWindowGeometry.resolveInitialRemoteSize(profile)
+    streamWidth = initW
+    streamHeight = initH
+    captureWidth = initW
+    captureHeight = initH
     val isAutoSwitch = isAutoFailover && preferredTunnelRoute.isNotBlank()
     _connectionStats.value = ConnectionStats(
       targetBitrateMbps = profile.targetBitrateMbps,

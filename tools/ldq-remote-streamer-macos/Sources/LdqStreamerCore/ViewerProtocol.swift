@@ -2571,6 +2571,67 @@ public func snapWindowedFrameToFixedAspect(
     return ViewerWindowRect(x: nextX, y: nextY, width: nextWinW, height: nextWinH)
 }
 
+/// Computes initial windowed content dimensions matching the target's aspect ratio (so Android
+/// portrait phones start directly in portrait instead of opening in landscape then resizing).
+public func resolveInitialWindowedContentSize(
+    configWidth: Int,
+    configHeight: Int,
+    hostScreenWidth: Int,
+    hostScreenHeight: Int,
+    isHostAndroid: Bool,
+    visibleW: Double,
+    visibleH: Double,
+    minContentW: Double = 320.0,
+    minContentH: Double = 240.0
+) -> (width: Double, height: Double) {
+    let safeVisW = max(minContentW, visibleW)
+    let safeVisH = max(minContentH, visibleH)
+    let maxW = max(minContentW, safeVisW - 32.0)
+    let maxH = max(minContentH, safeVisH - 44.0)
+
+    func fitAspect(_ desiredW: Double, _ desiredH: Double, _ aw: Int, _ ah: Int) -> (Double, Double) {
+        let ratio = Double(aw) / Double(ah)
+        let effMinW = max(minContentW, ceil(minContentH * ratio))
+        let effMaxW = max(effMinW, min(maxW, floor(maxH * ratio)))
+        var cw = desiredW > 0 ? desiredW : (desiredH * ratio).rounded()
+        cw = min(max(cw, effMinW), effMaxW)
+        var ch = max(1.0, (cw * Double(ah) / Double(aw)).rounded())
+        if ch > maxH {
+            ch = maxH
+            cw = max(1.0, (ch * ratio).rounded())
+        }
+        return (cw, ch)
+    }
+
+    if configWidth > 0 && configHeight > 0 {
+        return fitAspect(Double(configWidth), Double(configHeight), configWidth, configHeight)
+    }
+    let aspectW: Int
+    let aspectH: Int
+    if hostScreenWidth > 0 && hostScreenHeight > 0 {
+        aspectW = hostScreenWidth
+        aspectH = hostScreenHeight
+    } else if isHostAndroid {
+        aspectW = 1080
+        aspectH = 2400
+    } else {
+        aspectW = 0
+        aspectH = 0
+    }
+    if aspectW > 0 && aspectH > 0 {
+        if aspectH > aspectW {
+            let desiredH = min(max((safeVisH * 0.80).rounded(), min(520.0, maxH)), maxH)
+            return fitAspect(0.0, desiredH, aspectW, aspectH)
+        } else {
+            let desiredW = min(max(min(maxW, 1440.0), min(960.0, maxW)), maxW)
+            return fitAspect(desiredW, 0.0, aspectW, aspectH)
+        }
+    }
+    let fallbackW = min(max(960.0, safeVisW * 0.80), min(1440.0, maxW))
+    let fallbackH = min(max(600.0, safeVisH * 0.80), min(920.0, maxH))
+    return (fallbackW.rounded(), fallbackH.rounded())
+}
+
 public enum HudAlertThresholds {
     public static let rttAlertMs: Double = 100.0
     public static let lossAlertPercent: Double = 10.0

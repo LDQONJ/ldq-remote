@@ -279,22 +279,36 @@ fun HomeScreen(
       }
       return
     }
+    val probed = hostStatuses[target.id]
+    val launchTarget = if (
+      (target.hostScreenWidth <= 0 || target.hostScreenHeight <= 0) &&
+      probed != null &&
+      probed.screenWidth > 0 &&
+      probed.screenHeight > 0
+    ) {
+      target.copy(
+        hostScreenWidth = probed.screenWidth,
+        hostScreenHeight = probed.screenHeight,
+      )
+    } else {
+      target
+    }
     val hasOverlay = Settings.canDrawOverlays(context)
     overlayEnabled = hasOverlay
     if (
       FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
-        isAndroidHost = target.isAndroidHost,
+        isAndroidHost = launchTarget.isAndroidHost,
         smallestScreenWidthDp = configuration.smallestScreenWidthDp,
         hasOverlayPermission = hasOverlay,
       )
     ) {
-      if (RemoteSessionCoordinator.startInFloatingWindow(context, target)) {
+      if (RemoteSessionCoordinator.startInFloatingWindow(context, launchTarget)) {
         return
       }
     } else if (
       RemoteSessionCoordinator.requiresOverlayForNewFullscreen(
         hasOverlayPermission = hasOverlay,
-        excludeProfileId = target.id,
+        excludeProfileId = launchTarget.id,
       )
     ) {
       Toast.makeText(
@@ -313,7 +327,7 @@ fun HomeScreen(
       return
     } else if (
       FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
-        isAndroidHost = target.isAndroidHost,
+        isAndroidHost = launchTarget.isAndroidHost,
         smallestScreenWidthDp = configuration.smallestScreenWidthDp,
         hasOverlayPermission = true,
       ) && !hasOverlay
@@ -325,7 +339,7 @@ fun HomeScreen(
       ).show()
     }
     context.startActivity(
-      RemoteSessionActivity.createIntent(context, target.id),
+      RemoteSessionActivity.createIntent(context, launchTarget.id),
       RemoteSessionActivity.createSmoothTransitionBundle(context),
     )
   }

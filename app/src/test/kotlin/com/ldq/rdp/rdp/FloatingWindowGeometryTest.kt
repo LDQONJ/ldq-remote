@@ -599,4 +599,126 @@ class FloatingWindowGeometryTest {
     )
     assertTrue("Compact resize jumped: ${compactStart.width} -> ${nudged.width}", kotlin.math.abs(nudged.width - compactStart.width) <= 4)
   }
+
+  @Test
+  fun handleAnchoredControlPanelOpensDirectlyBelowHandlePillAndNudgesNearScreenEdges() {
+    val handleH = 32
+    val gap = 8
+    val margin = 24
+    val screenW = 2800
+    val screenH = 1752
+    val topInset = 48
+    val bottomInset = 48
+    val panelW = 620
+    val panelH = 840
+
+    // 1. Centered small window: panel wider than window centers cleanly below top handle bar.
+    val midWin = FloatingWindowGeometry.WindowBounds(x = 1200, y = 200, width = 380, height = 820)
+    val midPanel = FloatingWindowGeometry.computeHandleAnchoredControlPanelBounds(
+      anchorWinBounds = midWin,
+      handleBarHeightPx = handleH,
+      panelWidth = panelW,
+      panelHeight = panelH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      gapPx = gap,
+      marginPx = margin,
+    )
+    assertEquals(panelW, midPanel.width)
+    assertEquals(1200 + 380 / 2 - panelW / 2, midPanel.x)
+    assertEquals(200 + handleH + gap, midPanel.y)
+
+    // 2. Small window near LEFT screen edge: panel nudges right to margin instead of clipping left.
+    val leftWin = FloatingWindowGeometry.WindowBounds(x = 24, y = 240, width = 360, height = 780)
+    val leftPanel = FloatingWindowGeometry.computeHandleAnchoredControlPanelBounds(
+      anchorWinBounds = leftWin,
+      handleBarHeightPx = handleH,
+      panelWidth = panelW,
+      panelHeight = panelH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      gapPx = gap,
+      marginPx = margin,
+    )
+    assertEquals(margin, leftPanel.x)
+    assertEquals(240 + handleH + gap, leftPanel.y)
+
+    // 3. Small window near RIGHT screen edge: panel nudges left to stay inside right margin.
+    val rightWin = FloatingWindowGeometry.WindowBounds(x = 2410, y = 240, width = 360, height = 780)
+    val rightPanel = FloatingWindowGeometry.computeHandleAnchoredControlPanelBounds(
+      anchorWinBounds = rightWin,
+      handleBarHeightPx = handleH,
+      panelWidth = panelW,
+      panelHeight = panelH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      gapPx = gap,
+      marginPx = margin,
+    )
+    assertEquals(screenW - margin - panelW, rightPanel.x)
+    assertEquals(240 + handleH + gap, rightPanel.y)
+
+    // 4. Window near BOTTOM of screen: panel shifts upward cleanly above bottom inset.
+    val lowWin = FloatingWindowGeometry.WindowBounds(x = 1200, y = 1200, width = 380, height = 460)
+    val lowPanel = FloatingWindowGeometry.computeHandleAnchoredControlPanelBounds(
+      anchorWinBounds = lowWin,
+      handleBarHeightPx = handleH,
+      panelWidth = panelW,
+      panelHeight = panelH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      gapPx = gap,
+      marginPx = margin,
+    )
+    assertTrue(lowPanel.y + lowPanel.height <= screenH - bottomInset)
+    assertTrue(lowPanel.y >= topInset)
+  }
+
+  @Test
+  fun initialRemoteSizeResolvesAndroidAutoToPortraitDimensionsInsteadOfSquare() {
+    val autoPhoneWithScreen = com.ldq.rdp.model.ConnectionProfile(
+      id = "and-auto",
+      name = "S25 Ultra",
+      host = "",
+      hostOs = "android",
+      hostScreenWidth = 1440,
+      hostScreenHeight = 3088,
+      androidResolutionMode = "auto",
+      width = 0,
+      height = 0,
+    )
+    assertEquals(1440 to 3088, FloatingWindowGeometry.resolveInitialRemoteSize(autoPhoneWithScreen))
+
+    val fixedPhone = autoPhoneWithScreen.copy(
+      androidResolutionMode = "1920",
+      width = 896,
+      height = 1920,
+    )
+    assertEquals(896 to 1920, FloatingWindowGeometry.resolveInitialRemoteSize(fixedPhone))
+
+    val unprobedAndroid = autoPhoneWithScreen.copy(
+      hostScreenWidth = 0,
+      hostScreenHeight = 0,
+    )
+    assertEquals(1080 to 2400, FloatingWindowGeometry.resolveInitialRemoteSize(unprobedAndroid))
+
+    val desktopAuto = com.ldq.rdp.model.ConnectionProfile(
+      id = "win-auto",
+      name = "Workstation",
+      host = "",
+      hostOs = "windows",
+      width = 0,
+      height = 0,
+    )
+    assertEquals(1920 to 1080, FloatingWindowGeometry.resolveInitialRemoteSize(desktopAuto))
+    assertEquals(1600 to 900, FloatingWindowGeometry.resolveInitialRemoteSize(desktopAuto, overrideWidth = 1600, overrideHeight = 900))
+  }
 }

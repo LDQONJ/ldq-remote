@@ -585,6 +585,53 @@ object FloatingWindowGeometry {
     density = density,
   )
 
+  fun resolveInitialRemoteSize(
+    profile: ConnectionProfile,
+    overrideWidth: Int = 0,
+    overrideHeight: Int = 0,
+  ): Pair<Int, Int> {
+    if (overrideWidth > 0 && overrideHeight > 0) {
+      return overrideWidth to overrideHeight
+    }
+    if (profile.width > 0 && profile.height > 0) {
+      return profile.width to profile.height
+    }
+    if (profile.hostScreenWidth > 0 && profile.hostScreenHeight > 0) {
+      return profile.hostScreenWidth to profile.hostScreenHeight
+    }
+    if (profile.isAndroidHost) {
+      return 1080 to 2400
+    }
+    return 1920 to 1080
+  }
+
+  private data class PanelConstraintBounds(
+    val safeW: Int,
+    val safeH: Int,
+    val minX: Int,
+    val maxX: Int,
+    val minY: Int,
+    val maxY: Int,
+  )
+
+  private fun resolvePanelConstraintBounds(
+    panelWidth: Int,
+    panelHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    marginPx: Int,
+  ): PanelConstraintBounds {
+    val safeW = panelWidth.coerceAtMost((screenWidthPx - marginPx * 2).coerceAtLeast(120)).coerceAtLeast(120)
+    val safeH = panelHeight.coerceAtMost((screenHeightPx - topInsetPx - bottomInsetPx).coerceAtLeast(120)).coerceAtLeast(80)
+    val minX = marginPx.coerceAtLeast(0)
+    val maxX = (screenWidthPx - safeW - minX).coerceAtLeast(minX)
+    val minY = topInsetPx.coerceAtLeast(minX)
+    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(minX)).coerceAtLeast(minY)
+    return PanelConstraintBounds(safeW, safeH, minX, maxX, minY, maxY)
+  }
+
   fun computeControlPanelBounds(
     anchorWinBounds: WindowBounds,
     panelWidth: Int,
@@ -596,17 +643,20 @@ object FloatingWindowGeometry {
     gapPx: Int,
     marginPx: Int,
   ): WindowBounds {
-    val safeW = panelWidth.coerceAtMost((screenWidthPx - marginPx * 2).coerceAtLeast(120)).coerceAtLeast(120)
-    val safeH = panelHeight.coerceAtMost((screenHeightPx - topInsetPx - bottomInsetPx).coerceAtLeast(120)).coerceAtLeast(80)
-    val minX = marginPx.coerceAtLeast(0)
-    val maxX = (screenWidthPx - safeW - minX).coerceAtLeast(minX)
-    val minY = topInsetPx.coerceAtLeast(minX)
-    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(minX)).coerceAtLeast(minY)
+    val c = resolvePanelConstraintBounds(
+      panelWidth = panelWidth,
+      panelHeight = panelHeight,
+      screenWidthPx = screenWidthPx,
+      screenHeightPx = screenHeightPx,
+      topInsetPx = topInsetPx,
+      bottomInsetPx = bottomInsetPx,
+      marginPx = marginPx,
+    )
 
-    val leftCandidateX = anchorWinBounds.x - gapPx - safeW
+    val leftCandidateX = anchorWinBounds.x - gapPx - c.safeW
     val rightCandidateX = anchorWinBounds.x + anchorWinBounds.width + gapPx
-    val fitsLeft = leftCandidateX >= minX
-    val fitsRight = rightCandidateX + safeW <= screenWidthPx - minX
+    val fitsLeft = leftCandidateX >= c.minX
+    val fitsRight = rightCandidateX + c.safeW <= screenWidthPx - c.minX
     val winCenterX = anchorWinBounds.x + anchorWinBounds.width / 2
 
     val chosenX = when {
@@ -614,12 +664,45 @@ object FloatingWindowGeometry {
       winCenterX <= screenWidthPx / 2 && fitsRight -> rightCandidateX
       fitsLeft -> leftCandidateX
       fitsRight -> rightCandidateX
-      anchorWinBounds.x - minX >= (screenWidthPx - minX) - (anchorWinBounds.x + anchorWinBounds.width) -> minX
-      else -> maxX
-    }.coerceIn(minX, maxX)
+      anchorWinBounds.x - c.minX >= (screenWidthPx - c.minX) - (anchorWinBounds.x + anchorWinBounds.width) -> c.minX
+      else -> c.maxX
+    }.coerceIn(c.minX, c.maxX)
 
-    val chosenY = anchorWinBounds.y.coerceIn(minY, maxY)
-    return WindowBounds(x = chosenX, y = chosenY, width = safeW, height = safeH)
+    val chosenY = anchorWinBounds.y.coerceIn(c.minY, c.maxY)
+    return WindowBounds(x = chosenX, y = chosenY, width = c.safeW, height = c.safeH)
+  }
+
+  /**
+   * Computes bounds for the floating window's control panel opening directly below its top
+   * handle bar ("小横条"). The panel keeps its full width (even wider than a narrow window)
+   * and shifts horizontally away from nearby screen edges so it stays fully within safe margins.
+   */
+  fun computeHandleAnchoredControlPanelBounds(
+    anchorWinBounds: WindowBounds,
+    handleBarHeightPx: Int,
+    panelWidth: Int,
+    panelHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    gapPx: Int,
+    marginPx: Int,
+  ): WindowBounds {
+    val c = resolvePanelConstraintBounds(
+      panelWidth = panelWidth,
+      panelHeight = panelHeight,
+      screenWidthPx = screenWidthPx,
+      screenHeightPx = screenHeightPx,
+      topInsetPx = topInsetPx,
+      bottomInsetPx = bottomInsetPx,
+      marginPx = marginPx,
+    )
+    val anchorCenterX = anchorWinBounds.x + anchorWinBounds.width / 2
+    val chosenX = (anchorCenterX - c.safeW / 2).coerceIn(c.minX, c.maxX)
+    val handleBottomY = anchorWinBounds.y + handleBarHeightPx.coerceAtLeast(0)
+    val chosenY = (handleBottomY + gapPx.coerceAtLeast(0)).coerceIn(c.minY, c.maxY)
+    return WindowBounds(x = chosenX, y = chosenY, width = c.safeW, height = c.safeH)
   }
 
   /**
@@ -913,12 +996,15 @@ object RemoteSessionCoordinator {
         demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionKey)
       }
 
-      val initW = activeExtend?.width ?: requestedProfile.width
-      val initH = activeExtend?.height ?: requestedProfile.height
+      val (initW, initH) = FloatingWindowGeometry.resolveInitialRemoteSize(
+        profile = requestedProfile,
+        overrideWidth = activeExtend?.width ?: 0,
+        overrideHeight = activeExtend?.height ?: 0,
+      )
       val effectiveProto = if (extendEnabled) SessionProtocol.DIRECT_STREAM else requestedProfile.sessionProtocol
       val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
       val repository = ProfileRepository(appCtx)
-      val desktopSizeFlow = MutableStateFlow(initW.coerceAtLeast(1) to initH.coerceAtLeast(1))
+      val desktopSizeFlow = MutableStateFlow(initW to initH)
       val pointerController = PointerCaptureController(
         desktopWidth = initW,
         desktopHeight = initH,
@@ -999,6 +1085,16 @@ object RemoteSessionCoordinator {
               }
               sessionRef.profile = updated
               sessionRef.profileFlow.value = updated
+              if (
+                discoveredSW > 0 &&
+                discoveredSH > 0 &&
+                updated.width <= 0 &&
+                updated.height <= 0 &&
+                sessionRef.engine.sessionState.value !is RdpSessionState.Connected
+              ) {
+                desktopSizeFlow.value = discoveredSW to discoveredSH
+                slotRef.overlay?.updateRemoteAspect(discoveredSW, discoveredSH)
+              }
               publishSessionMutation(appCtx)
             }
           }

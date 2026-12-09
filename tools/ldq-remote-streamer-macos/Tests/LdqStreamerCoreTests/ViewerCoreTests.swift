@@ -1880,5 +1880,40 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(sc.hostScreenHeight, 3088)
         XCTAssertEqual(sc.androidResolutionMode, "1920")
         XCTAssertEqual(sc.muteWhenUnfocused, true)
+
+        let androidAuto = resolveInitialWindowedContentSize(
+            configWidth: 0,
+            configHeight: 0,
+            hostScreenWidth: 1440,
+            hostScreenHeight: 3088,
+            isHostAndroid: true,
+            visibleW: 1920,
+            visibleH: 1080
+        )
+        XCTAssertLessThan(androidAuto.width, androidAuto.height)
+        XCTAssertEqual(androidAuto.width / androidAuto.height, 1440.0 / 3088.0, accuracy: 0.01)
+
+        let androidFallback = resolveInitialWindowedContentSize(
+            configWidth: 0,
+            configHeight: 0,
+            hostScreenWidth: 0,
+            hostScreenHeight: 0,
+            isHostAndroid: true,
+            visibleW: 1920,
+            visibleH: 1080
+        )
+        XCTAssertLessThan(androidFallback.width, androidFallback.height)
+        XCTAssertEqual(androidFallback.width / androidFallback.height, 1080.0 / 2400.0, accuracy: 0.01)
+
+        let desktopDefault = resolveInitialWindowedContentSize(
+            configWidth: 0,
+            configHeight: 0,
+            hostScreenWidth: 0,
+            hostScreenHeight: 0,
+            isHostAndroid: false,
+            visibleW: 2560,
+            visibleH: 1400
+        )
+        XCTAssertGreaterThan(desktopDefault.width, desktopDefault.height)
     }
 }
