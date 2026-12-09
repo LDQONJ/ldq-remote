@@ -2823,8 +2823,8 @@ private fun ProfileCard(
     topEnd = 0.dp,
     bottomEnd = 0.dp,
   )
-  val thumbW = if (compactThumb) 108.dp else 152.dp
-  val cardH = if (compactThumb) 78.dp else 90.dp
+  val thumbW = if (compactThumb) 128.dp else 160.dp
+  val cardH = if (compactThumb) 72.dp else 90.dp
 
   Surface(
     modifier = Modifier
@@ -2854,21 +2854,21 @@ private fun ProfileCard(
           isProbed = isProbed,
           modifier = Modifier
             .width(thumbW)
-            .fillMaxHeight(),
+            .fillMaxHeight()
+            .aspectRatio(16f / 9f),
           shape = thumbShape,
           showBorder = false,
         )
         Column(
           modifier = Modifier
             .weight(1f)
-            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-          verticalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+          verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            HostOsBadge(hostOs = cardHostOs, online = !isOffline)
             Text(
               text = profile.name.ifBlank {
                 when (cardHostOs) {
@@ -2896,8 +2896,13 @@ private fun ProfileCard(
           }
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
           ) {
+            HostOsBadge(
+              hostOs = cardHostOs,
+              online = !isOffline,
+              modifier = Modifier.size(16.dp),
+            )
             Text(
               text = summaryLine,
               style = MaterialTheme.typography.bodySmall,

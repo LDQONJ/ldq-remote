@@ -3777,7 +3777,6 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     const osBadge = document.createElement("span");
     osBadge.className = `device-os-badge${effHostOS === "darwin" ? " is-mac" : effHostOS === "android" ? " is-android" : ""}`;
     osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
-    titleRow.appendChild(osBadge);
 
     const nameEl = document.createElement("span");
     nameEl.className = "client-name";
@@ -3809,6 +3808,7 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
 
     const meta = document.createElement("div");
     meta.className = "client-meta";
+    meta.appendChild(osBadge);
     const metaText = document.createElement("span");
     metaText.className = "muted";
     metaText.textContent = formatDeviceListSummary(p, st, isOnline, isOffline);

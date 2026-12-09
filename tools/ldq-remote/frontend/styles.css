@@ -1330,7 +1330,8 @@ textarea.mono-input:focus {
   align-items: stretch;
   justify-content: space-between;
   gap: 10px;
-  min-height: 86px;
+  min-height: 90px;
+  height: 90px;
   flex-shrink: 0;
   padding: 0 14px 0 0;
   background: var(--surface);
@@ -1384,8 +1385,23 @@ textarea.mono-input:focus {
 }
 
 .device-card .client-info-col {
+  display: flex;
+  flex-direction: column;
   justify-content: center;
-  padding: 12px 0;
+  padding: 10px 0;
+}
+
+.device-card .client-meta {
+  gap: 6px;
+  margin-top: 5px;
+  min-width: 0;
+}
+
+.device-card .client-meta .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .device-card .btn-row {
@@ -1411,8 +1427,10 @@ textarea.mono-input:focus {
 
 .device-thumb-wrap {
   position: relative;
-  width: 148px;
-  min-height: 86px;
+  width: 160px;
+  height: 100%;
+  min-height: 90px;
+  aspect-ratio: 16 / 9;
   align-self: stretch;
   border-radius: 13px 0 0 13px;
   overflow: hidden;
@@ -2244,21 +2262,22 @@ select.file-toolbar-select:focus {
   margin: 0;
   border-radius: 4px;
   border: 1.5px solid var(--border-strong);
-  background: rgba(255, 255, 255, 0.03);
+  background-color: rgba(255, 255, 255, 0.03);
   display: inline-grid;
   place-content: center;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
 }
 
-#tab-files input[type="checkbox"]:hover:not(:disabled) {
+#tab-files input[type="checkbox"]:hover:not(:disabled):not(:checked) {
   border-color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.07);
+  background-color: rgba(255, 255, 255, 0.07);
 }
 
-#tab-files input[type="checkbox"]:checked {
-  background: var(--accent-white);
+#tab-files input[type="checkbox"]:checked,
+#tab-files input[type="checkbox"]:checked:hover:not(:disabled) {
+  background-color: var(--accent-white);
   border-color: var(--accent-white);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.3 6.2 4.8 8.7 9.7 3.3' fill='none' stroke='%2309090b' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -3553,14 +3572,17 @@ select.file-toolbar-select:focus {
 }
 
 :root[data-theme="light"] #tab-files input[type="checkbox"] {
-  background: #ffffff;
+  background-color: #ffffff;
 }
 
-:root[data-theme="light"] #tab-files input[type="checkbox"]:hover:not(:disabled) {
-  background: #f3f4f6;
+:root[data-theme="light"] #tab-files input[type="checkbox"]:hover:not(:disabled):not(:checked) {
+  background-color: #f3f4f6;
 }
 
-:root[data-theme="light"] #tab-files input[type="checkbox"]:checked {
+:root[data-theme="light"] #tab-files input[type="checkbox"]:checked,
+:root[data-theme="light"] #tab-files input[type="checkbox"]:checked:hover:not(:disabled) {
+  background-color: var(--accent-white);
+  border-color: var(--accent-white);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.3 6.2 4.8 8.7 9.7 3.3' fill='none' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
