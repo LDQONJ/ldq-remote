@@ -95,8 +95,6 @@ fun resolveEffectiveKeyboardPanPhase(
 enum class PcModifierLatchState {
   IDLE,
   HELD,
-  ONE_SHOT,
-  LOCKED,
 }
 
 data class ScancodeId(
@@ -162,8 +160,6 @@ data class PcKeyboardVisualState(
 }
 
 object PcKeyboardTiming {
-  const val MODIFIER_TAP_MAX_MS = 300L
-  const val MODIFIER_DOUBLE_TAP_WINDOW_MS = 350L
   const val REPEAT_INITIAL_DELAY_MS = 350L
   const val REPEAT_INTERVAL_MS = 50L
 }
@@ -171,33 +167,19 @@ object PcKeyboardTiming {
 /**
  * Thread-safe, reference-counted multi-touch state machine for the built-in virtual PC keyboard.
  *
- * Emits hardware scancodes immediately on touch-down (0ms latency), supports true physical
- * multi-finger holds alongside one-shot and double-tap-locked sticky modifiers, and ensures all
- * depressed or latched scancodes are cleanly released on pointer cancel or lifecycle changes.
+ * Modifiers behave strictly like physical hardware keys (no sticky one-shot or double-tap latching):
+ * holding a modifier keeps it down for chords/clicks until released, and single taps send a clean
+ * down+up press. Lock keys (Caps/Num/Scroll) still toggle their lock state indicators.
  */
 class VirtualPcKeyboardController(
   private val sendKey: (RdpScancode, Boolean, Boolean?) -> Unit,
   private val onCtrlAltDel: (() -> Unit)? = null,
-  private val clockMs: () -> Long = { System.currentTimeMillis() },
+  @Suppress("unused") private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val onStateChanged: (PcKeyboardVisualState) -> Unit = {},
 ) {
-  private enum class LatchedMode {
-    NONE,
-    ONE_SHOT,
-    LOCKED,
-  }
-
   private data class CounterEntry(
     val scancode: RdpScancode,
     var count: Int,
-  )
-
-  private data class ModifierSlot(
-    val scancode: RdpScancode,
-    var latched: LatchedMode = LatchedMode.NONE,
-    var lastOneShotReleaseMs: Long = Long.MIN_VALUE,
-    var oneShotPendingRelease: Boolean = false,
-    var latchedHoldAcquired: Boolean = false,
   )
 
   private data class ActiveTouch(
@@ -206,9 +188,6 @@ class VirtualPcKeyboardController(
     val scancode: RdpScancode,
     val isModifier: Boolean,
     val repeatable: Boolean,
-    val downMs: Long,
-    val priorLatch: LatchedMode,
-    var usedInChord: Boolean = false,
     var holdAcquired: Boolean = false,
   )
 
@@ -226,7 +205,6 @@ class VirtualPcKeyboardController(
   private var nextTokenId = 1L
   private val activeTouches = LinkedHashMap<Long, ActiveTouch>()
   private val heldCounts = LinkedHashMap<ScancodeId, CounterEntry>()
-  private val modifierSlots = LinkedHashMap<ScancodeId, ModifierSlot>()
 
   private var capsLockOn: Boolean = false
   private var numLockOn: Boolean = true
@@ -246,7 +224,6 @@ class VirtualPcKeyboardController(
     val ops = ArrayList<ActionOp>(6)
     var updatedState: PcKeyboardVisualState? = null
     var token = -1L
-    val now = clockMs()
 
     synchronized(lock) {
       when (target.kind) {
@@ -281,58 +258,25 @@ class VirtualPcKeyboardController(
           val isMod = target.kind == PcKeyActionKind.HARDWARE && WindowsScancodeMap.isModifier(resolved)
           val id = resolved.toScancodeId()
 
-          // Flush previously consumed one-shot modifiers before pressing the next key (rollover protection).
-          flushPendingOneShotModifiersLocked(ops)
-
-          if (isMod) {
-            val slot = modifierSlots.getOrPut(id) { ModifierSlot(scancode = resolved) }
-            val priorLatch = slot.latched
-            acquireScancodeLocked(resolved, ops, numLockOverride = null)
-            token = nextTokenId++
-            activeTouches[token] = ActiveTouch(
-              token = token,
-              id = id,
-              scancode = resolved,
-              isModifier = true,
-              repeatable = false,
-              downMs = now,
-              priorLatch = priorLatch,
-              usedInChord = false,
-              holdAcquired = true,
-            )
-          } else {
-            for (touch in activeTouches.values) {
-              if (touch.isModifier) {
-                touch.usedInChord = true
-              }
-            }
-            if (
-              target.kind == PcKeyActionKind.HARDWARE &&
-              WindowsScancodeMap.isLockKey(resolved) &&
-              !isModifierFamilyActiveLocked(0x1D, 0x38, 0x5B, 0x5C)
-            ) {
-              toggleLockStateLocked(resolved)
-            }
-            val numLockArg = numLockParamForLocked(resolved)
-            acquireScancodeLocked(resolved, ops, numLockOverride = numLockArg)
-            for ((modId, slot) in modifierSlots) {
-              if (slot.latched == LatchedMode.ONE_SHOT && !hasActiveFingerOnModifierLocked(modId)) {
-                slot.oneShotPendingRelease = true
-              }
-            }
-            token = nextTokenId++
-            activeTouches[token] = ActiveTouch(
-              token = token,
-              id = id,
-              scancode = resolved,
-              isModifier = false,
-              repeatable = target.repeatable,
-              downMs = now,
-              priorLatch = LatchedMode.NONE,
-              usedInChord = false,
-              holdAcquired = true,
-            )
+          if (!isMod &&
+            target.kind == PcKeyActionKind.HARDWARE &&
+            WindowsScancodeMap.isLockKey(resolved) &&
+            !isModifierFamilyActiveLocked(0x1D, 0x38, 0x5B, 0x5C)
+          ) {
+            toggleLockStateLocked(resolved)
           }
+
+          val numLockArg = if (isMod) null else numLockParamForLocked(resolved)
+          acquireScancodeLocked(resolved, ops, numLockOverride = numLockArg)
+          token = nextTokenId++
+          activeTouches[token] = ActiveTouch(
+            token = token,
+            id = id,
+            scancode = resolved,
+            isModifier = isMod,
+            repeatable = if (isMod) false else target.repeatable,
+            holdAcquired = true,
+          )
           updatedState = publishStateIfChangedLocked()
         }
       }
@@ -358,80 +302,17 @@ class VirtualPcKeyboardController(
   }
 
   /**
-   * Ends the touch identified by [token], releasing non-modifier scancodes and updating modifier
-   * one-shot / locked latches.
+   * Ends the touch identified by [token], immediately releasing its scancode.
    */
-  fun onKeyPointerUp(token: Long, canceled: Boolean = false) {
+  fun onKeyPointerUp(token: Long, @Suppress("UNUSED_PARAMETER") canceled: Boolean = false) {
     if (token <= 0L) return
-    val ops = ArrayList<ActionOp>(6)
+    val ops = ArrayList<ActionOp>(4)
     var updatedState: PcKeyboardVisualState? = null
-    val now = clockMs()
 
     synchronized(lock) {
       val touch = activeTouches.remove(token) ?: return@synchronized
-      if (touch.isModifier) {
-        val slot = modifierSlots.getOrPut(touch.id) { ModifierSlot(scancode = touch.scancode) }
-        val durationMs = (now - touch.downMs).coerceAtLeast(0L)
-        if (canceled) {
-          releaseModifierLatchLocked(slot, ops)
-          if (touch.holdAcquired) {
-            releaseScancodeLocked(touch.scancode, ops)
-          }
-        } else {
-          when (touch.priorLatch) {
-            LatchedMode.NONE -> {
-              if (!touch.usedInChord && durationMs <= PcKeyboardTiming.MODIFIER_TAP_MAX_MS) {
-                slot.latched = LatchedMode.ONE_SHOT
-                slot.lastOneShotReleaseMs = now
-                slot.oneShotPendingRelease = false
-                if (!slot.latchedHoldAcquired) {
-                  acquireScancodeLocked(slot.scancode, ops, numLockOverride = null)
-                  slot.latchedHoldAcquired = true
-                }
-              } else {
-                slot.lastOneShotReleaseMs = Long.MIN_VALUE
-                slot.oneShotPendingRelease = false
-              }
-              if (touch.holdAcquired) {
-                releaseScancodeLocked(touch.scancode, ops)
-              }
-            }
-
-            LatchedMode.ONE_SHOT -> {
-              val withinDoubleTapWindow =
-                slot.lastOneShotReleaseMs != Long.MIN_VALUE &&
-                  (now - slot.lastOneShotReleaseMs) <= PcKeyboardTiming.MODIFIER_DOUBLE_TAP_WINDOW_MS
-              if (!touch.usedInChord && withinDoubleTapWindow && durationMs <= PcKeyboardTiming.MODIFIER_TAP_MAX_MS) {
-                slot.latched = LatchedMode.LOCKED
-                slot.oneShotPendingRelease = false
-                slot.lastOneShotReleaseMs = Long.MIN_VALUE
-                if (!slot.latchedHoldAcquired) {
-                  acquireScancodeLocked(slot.scancode, ops, numLockOverride = null)
-                  slot.latchedHoldAcquired = true
-                }
-              } else {
-                releaseModifierLatchLocked(slot, ops)
-              }
-              if (touch.holdAcquired) {
-                releaseScancodeLocked(touch.scancode, ops)
-              }
-            }
-
-            LatchedMode.LOCKED -> {
-              if (!touch.usedInChord) {
-                releaseModifierLatchLocked(slot, ops)
-              }
-              if (touch.holdAcquired) {
-                releaseScancodeLocked(touch.scancode, ops)
-              }
-            }
-          }
-        }
-      } else {
-        if (touch.holdAcquired) {
-          releaseScancodeLocked(touch.scancode, ops)
-        }
-        flushPendingOneShotModifiersLocked(ops)
+      if (touch.holdAcquired) {
+        releaseScancodeLocked(touch.scancode, ops)
       }
       updatedState = publishStateIfChangedLocked()
     }
@@ -440,45 +321,17 @@ class VirtualPcKeyboardController(
   }
 
   /**
-   * Called when a remote pointer button is pressed (touchpad click, direct touch tap, or mouse button).
-   * Flushes any already-pending one-shots and arms currently active one-shot modifiers for release
-   * when the pointer button is lifted, while turning concurrently held finger modifiers into chords.
+   * No-op retained for pointer-button lifecycle hooks; physically held modifiers stay held until released.
    */
-  fun onPointerButtonDown() {
-    val ops = ArrayList<ActionOp>(4)
-    var updatedState: PcKeyboardVisualState? = null
-    synchronized(lock) {
-      for (touch in activeTouches.values) {
-        if (touch.isModifier) {
-          touch.usedInChord = true
-        }
-      }
-      flushPendingOneShotModifiersLocked(ops)
-      for ((modId, slot) in modifierSlots) {
-        if (slot.latched == LatchedMode.ONE_SHOT && !hasActiveFingerOnModifierLocked(modId)) {
-          slot.oneShotPendingRelease = true
-        }
-      }
-      updatedState = publishStateIfChangedLocked()
-    }
-    dispatchOutsideLock(ops, updatedState)
-  }
+  fun onPointerButtonDown() = Unit
 
   /**
-   * Called when a remote pointer button is released, clearing any one-shot modifiers consumed by that click.
+   * No-op retained for pointer-button lifecycle hooks; physically held modifiers stay held until released.
    */
-  fun onPointerButtonUp() {
-    val ops = ArrayList<ActionOp>(4)
-    var updatedState: PcKeyboardVisualState? = null
-    synchronized(lock) {
-      flushPendingOneShotModifiersLocked(ops)
-      updatedState = publishStateIfChangedLocked()
-    }
-    dispatchOutsideLock(ops, updatedState)
-  }
+  fun onPointerButtonUp() = Unit
 
   /**
-   * Releases all held touches, one-shot/locked modifiers, and residual scancode holds.
+   * Releases all held touches and residual scancode holds.
    */
   fun releaseAll() {
     val ops = ArrayList<ActionOp>(8)
@@ -498,9 +351,6 @@ class VirtualPcKeyboardController(
         releaseScancodeLocked(touch.scancode, ops)
       }
     }
-    for (slot in modifierSlots.values.toList().asReversed()) {
-      releaseModifierLatchLocked(slot, ops)
-    }
     if (heldCounts.isNotEmpty()) {
       for (counter in heldCounts.values.toList().asReversed()) {
         if (counter.count > 0) {
@@ -510,27 +360,6 @@ class VirtualPcKeyboardController(
       heldCounts.clear()
     }
   }
-
-  private fun flushPendingOneShotModifiersLocked(ops: MutableList<ActionOp>) {
-    for (slot in modifierSlots.values) {
-      if (slot.latched == LatchedMode.ONE_SHOT && slot.oneShotPendingRelease) {
-        releaseModifierLatchLocked(slot, ops)
-      }
-    }
-  }
-
-  private fun releaseModifierLatchLocked(slot: ModifierSlot, ops: MutableList<ActionOp>) {
-    slot.latched = LatchedMode.NONE
-    slot.lastOneShotReleaseMs = Long.MIN_VALUE
-    slot.oneShotPendingRelease = false
-    if (slot.latchedHoldAcquired) {
-      slot.latchedHoldAcquired = false
-      releaseScancodeLocked(slot.scancode, ops)
-    }
-  }
-
-  private fun hasActiveFingerOnModifierLocked(id: ScancodeId): Boolean =
-    activeTouches.values.any { it.isModifier && it.id == id }
 
   private fun isModifierFamilyActiveLocked(vararg scancodeCodes: Int): Boolean {
     for (id in heldCounts.keys) {
@@ -594,20 +423,8 @@ class VirtualPcKeyboardController(
       pressed.add(touch.id)
     }
     val modStates = LinkedHashMap<ScancodeId, PcModifierLatchState>()
-    for ((id, slot) in modifierSlots) {
-      val state = when (slot.latched) {
-        LatchedMode.LOCKED -> PcModifierLatchState.LOCKED
-        LatchedMode.ONE_SHOT -> PcModifierLatchState.ONE_SHOT
-        LatchedMode.NONE -> {
-          if ((heldCounts[id]?.count ?: 0) > 0) PcModifierLatchState.HELD else PcModifierLatchState.IDLE
-        }
-      }
-      if (state != PcModifierLatchState.IDLE) {
-        modStates[id] = state
-      }
-    }
     for ((id, counter) in heldCounts) {
-      if (counter.count > 0 && WindowsScancodeMap.isModifier(counter.scancode) && id !in modStates) {
+      if (counter.count > 0 && WindowsScancodeMap.isModifier(counter.scancode)) {
         modStates[id] = PcModifierLatchState.HELD
       }
     }

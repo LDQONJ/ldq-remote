@@ -40,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
@@ -62,6 +63,8 @@ import com.ldq.rdp.input.PcModifierLatchState
 import com.ldq.rdp.input.VirtualPcKeyboardController
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.input.toScancodeId
+import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppThemeMode
@@ -131,9 +134,11 @@ private data class PcKeyCapSpec(
   val target: PcKeyTarget? = null,
   val role: PcKeyRole = PcKeyRole.NORMAL,
   val isLetter: Boolean = false,
+  val isDigitKey: Boolean = false,
   val flipWithNumLock: Boolean = false,
   val lockMaskKind: LockLedKind = LockLedKind.NONE,
   val denseFont: Boolean = false,
+  val icon: MinimalGlyph? = null,
 )
 
 private enum class LockLedKind {
@@ -175,6 +180,7 @@ private fun dualSpec(
   weight = weight,
   target = hwTarget(keyCode),
   role = PcKeyRole.NORMAL,
+  isDigitKey = normal.length == 1 && normal[0] in '0'..'9',
 )
 
 private fun numNavSpec(
@@ -197,12 +203,45 @@ private fun utilitySpec(
   weight: Float = 1f,
   role: PcKeyRole = PcKeyRole.UTILITY,
   denseFont: Boolean = false,
+  icon: MinimalGlyph? = null,
 ): PcKeyCapSpec = PcKeyCapSpec(
   primaryLabel = label,
   weight = weight,
   target = hwTarget(keyCode),
   role = role,
   denseFont = denseFont,
+  icon = icon,
+)
+
+private fun arrowKeySpec(
+  glyph: MinimalGlyph,
+  keyCode: Int,
+  weight: Float = 1f,
+): PcKeyCapSpec = PcKeyCapSpec(
+  primaryLabel = "",
+  weight = weight,
+  target = hwTarget(keyCode),
+  role = PcKeyRole.UTILITY,
+  icon = glyph,
+)
+
+private fun backspaceKeySpec(weight: Float = 1f): PcKeyCapSpec = PcKeyCapSpec(
+  primaryLabel = "",
+  weight = weight,
+  target = hwTarget(KeyEvent.KEYCODE_DEL),
+  role = PcKeyRole.UTILITY,
+  icon = MinimalGlyph.KEY_BACKSPACE,
+)
+
+private fun enterKeySpec(
+  keyCode: Int = KeyEvent.KEYCODE_ENTER,
+  weight: Float = 1f,
+): PcKeyCapSpec = PcKeyCapSpec(
+  primaryLabel = "",
+  weight = weight,
+  target = hwTarget(keyCode),
+  role = PcKeyRole.PRIMARY_ACTION,
+  icon = MinimalGlyph.KEY_ENTER,
 )
 
 private fun modifierSpec(
@@ -545,11 +584,13 @@ private fun PcToolbarChip(
   height: Dp = 28.dp,
   onClick: () -> Unit,
 ) {
+  val chipShape = RoundedCornerShape(7.dp)
   Surface(
     modifier = Modifier
       .height(height)
+      .clip(chipShape)
       .clickable(enabled = enabled, onClick = onClick),
-    shape = RoundedCornerShape(7.dp),
+    shape = chipShape,
     color = if (selected) selectedBgColor else SurfaceElevated,
     border = BorderStroke(1.dp, if (selected) selectedBorderColor else borderColor),
   ) {
@@ -576,32 +617,36 @@ private fun PortraitPagedPcKeyboardBody(
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
 ) {
-  val ctrlLabel = if (isMacOsHost) "⌃Ctrl" else "Ctrl"
-  val altLabel = if (isMacOsHost) "⌥Opt" else "Alt"
-  val winLabel = if (isMacOsHost) "⌘Cmd" else "Win"
+  val ctrlLabel = if (isMacOsHost) "⌃" else "Ctrl"
+  val altLabel = if (isMacOsHost) "⌥" else "Alt"
+  val winLabel = if (isMacOsHost) "⌘" else "Win"
   val rCtrlLabel = if (isMacOsHost) "⌃" else "Ctrl"
   val rAltLabel = if (isMacOsHost) "⌥" else "Alt"
   val rWinLabel = if (isMacOsHost) "⌘" else "Win"
-  val enterLabel = if (isMacOsHost) "↩" else "↵"
+  val modDense = !isMacOsHost
 
-  fun bottomModifierCluster(): List<PcKeyCapSpec> = if (isMacOsHost) {
+  fun bottomModifierCluster(
+    ctrlWeight: Float = 1.15f,
+    otherWeight: Float = 1.05f,
+  ): List<PcKeyCapSpec> = if (isMacOsHost) {
     listOf(
-      modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.15f, denseFont = true),
-      modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = true),
-      modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = true),
+      modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = ctrlWeight, denseFont = modDense),
+      modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = otherWeight, denseFont = modDense),
+      modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = otherWeight, denseFont = modDense),
     )
   } else {
     listOf(
-      modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.15f, denseFont = true),
-      modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = true),
-      modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = true),
+      modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = ctrlWeight, denseFont = modDense),
+      modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = otherWeight, denseFont = modDense),
+      modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = otherWeight, denseFont = modDense),
     )
   }
 
   val rows: List<Pair<Dp, List<PcKeyCapSpec>>> = remember(tab, isMacOsHost) {
     when (tab) {
       PcKeyboardPortraitTab.MAIN -> listOf(
-        38.dp to listOf(
+        44.dp to listOf(
+          utilitySpec("Esc", KeyEvent.KEYCODE_ESCAPE, weight = 1.0f, denseFont = true),
           dualSpec("1", "!", KeyEvent.KEYCODE_1),
           dualSpec("2", "@", KeyEvent.KEYCODE_2),
           dualSpec("3", "#", KeyEvent.KEYCODE_3),
@@ -614,6 +659,7 @@ private fun PortraitPagedPcKeyboardBody(
           dualSpec("0", ")", KeyEvent.KEYCODE_0),
         ),
         44.dp to listOf(
+          utilitySpec("Tab", KeyEvent.KEYCODE_TAB, weight = 1.0f, denseFont = true),
           letterSpec("q", KeyEvent.KEYCODE_Q),
           letterSpec("w", KeyEvent.KEYCODE_W),
           letterSpec("e", KeyEvent.KEYCODE_E),
@@ -626,40 +672,41 @@ private fun PortraitPagedPcKeyboardBody(
           letterSpec("p", KeyEvent.KEYCODE_P),
         ),
         44.dp to listOf(
-          utilitySpec("Tab", KeyEvent.KEYCODE_TAB, denseFont = true),
-          letterSpec("a", KeyEvent.KEYCODE_A),
-          letterSpec("s", KeyEvent.KEYCODE_S),
-          letterSpec("d", KeyEvent.KEYCODE_D),
-          letterSpec("f", KeyEvent.KEYCODE_F),
-          letterSpec("g", KeyEvent.KEYCODE_G),
-          letterSpec("h", KeyEvent.KEYCODE_H),
-          letterSpec("j", KeyEvent.KEYCODE_J),
-          letterSpec("k", KeyEvent.KEYCODE_K),
-          letterSpec("l", KeyEvent.KEYCODE_L),
+          lockSpec("Caps", KeyEvent.KEYCODE_CAPS_LOCK, LockLedKind.CAPS, weight = 1.05f),
+          letterSpec("a", KeyEvent.KEYCODE_A, weight = 0.98f),
+          letterSpec("s", KeyEvent.KEYCODE_S, weight = 0.98f),
+          letterSpec("d", KeyEvent.KEYCODE_D, weight = 0.98f),
+          letterSpec("f", KeyEvent.KEYCODE_F, weight = 0.98f),
+          letterSpec("g", KeyEvent.KEYCODE_G, weight = 0.98f),
+          letterSpec("h", KeyEvent.KEYCODE_H, weight = 0.98f),
+          letterSpec("j", KeyEvent.KEYCODE_J, weight = 0.98f),
+          letterSpec("k", KeyEvent.KEYCODE_K, weight = 0.98f),
+          letterSpec("l", KeyEvent.KEYCODE_L, weight = 0.98f),
+          backspaceKeySpec(weight = 1.13f),
         ),
         44.dp to listOf(
-          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.5f),
-          letterSpec("z", KeyEvent.KEYCODE_Z),
-          letterSpec("x", KeyEvent.KEYCODE_X),
-          letterSpec("c", KeyEvent.KEYCODE_C),
-          letterSpec("v", KeyEvent.KEYCODE_V),
-          letterSpec("b", KeyEvent.KEYCODE_B),
-          letterSpec("n", KeyEvent.KEYCODE_N),
-          letterSpec("m", KeyEvent.KEYCODE_M),
-          utilitySpec("⌫", KeyEvent.KEYCODE_DEL, weight = 1.5f),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.25f, denseFont = true),
+          letterSpec("z", KeyEvent.KEYCODE_Z, weight = 1.08f),
+          letterSpec("x", KeyEvent.KEYCODE_X, weight = 1.08f),
+          letterSpec("c", KeyEvent.KEYCODE_C, weight = 1.08f),
+          letterSpec("v", KeyEvent.KEYCODE_V, weight = 1.08f),
+          letterSpec("b", KeyEvent.KEYCODE_B, weight = 1.08f),
+          letterSpec("n", KeyEvent.KEYCODE_N, weight = 1.08f),
+          letterSpec("m", KeyEvent.KEYCODE_M, weight = 1.08f),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP, weight = 1.05f),
+          enterKeySpec(weight = 1.14f),
         ),
         44.dp to buildList {
-          add(utilitySpec("Esc", KeyEvent.KEYCODE_ESCAPE, weight = 1.05f, denseFont = true))
-          addAll(bottomModifierCluster())
-          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 2.65f, role = PcKeyRole.NORMAL, denseFont = true))
-          add(utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 0.85f))
-          add(utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 0.85f))
-          add(utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, weight = 1.35f, role = PcKeyRole.PRIMARY_ACTION))
+          addAll(bottomModifierCluster(ctrlWeight = 1.10f, otherWeight = 1.00f))
+          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 4.66f, role = PcKeyRole.NORMAL, denseFont = true))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.05f))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.05f))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.14f))
         },
       )
 
       PcKeyboardPortraitTab.SYMBOLS -> listOf(
-        42.dp to listOf(
+        44.dp to listOf(
           dualSpec("`", "~", KeyEvent.KEYCODE_GRAVE),
           dualSpec("-", "_", KeyEvent.KEYCODE_MINUS),
           dualSpec("=", "+", KeyEvent.KEYCODE_EQUALS),
@@ -675,35 +722,33 @@ private fun PortraitPagedPcKeyboardBody(
           dualSpec("/", "?", KeyEvent.KEYCODE_SLASH),
         ),
         44.dp to listOf(
-          utilitySpec("Esc", KeyEvent.KEYCODE_ESCAPE, denseFont = true),
-          utilitySpec("Tab", KeyEvent.KEYCODE_TAB, denseFont = true),
-          lockSpec("Caps", KeyEvent.KEYCODE_CAPS_LOCK, LockLedKind.CAPS),
-          utilitySpec("Del", KeyEvent.KEYCODE_FORWARD_DEL, denseFont = true),
-          utilitySpec("⌫", KeyEvent.KEYCODE_DEL),
-          utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, role = PcKeyRole.PRIMARY_ACTION),
-        ),
-        44.dp to listOf(
-          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_RIGHT),
-          modifierSpec(rCtrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, denseFont = true),
-          modifierSpec(rAltLabel, KeyEvent.KEYCODE_ALT_RIGHT, denseFont = true),
-          modifierSpec(rWinLabel, KeyEvent.KEYCODE_META_RIGHT, denseFont = true),
-          utilitySpec("Menu", KeyEvent.KEYCODE_MENU, denseFont = true),
-          utilitySpec("Ins", KeyEvent.KEYCODE_INSERT, denseFont = true),
+          utilitySpec("Esc", KeyEvent.KEYCODE_ESCAPE, weight = 1.45f, denseFont = true),
+          utilitySpec("Tab", KeyEvent.KEYCODE_TAB, weight = 1.45f, denseFont = true),
+          lockSpec("Caps", KeyEvent.KEYCODE_CAPS_LOCK, LockLedKind.CAPS, weight = 1.65f),
+          utilitySpec("Ins", KeyEvent.KEYCODE_INSERT, weight = 1.45f, denseFont = true),
+          utilitySpec("Del", KeyEvent.KEYCODE_FORWARD_DEL, weight = 1.45f, denseFont = true),
+          backspaceKeySpec(weight = 2.55f),
         ),
         44.dp to buildList {
-          add(modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.3f))
-          add(modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.05f, denseFont = true))
+          add(modifierSpec(rCtrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.25f, denseFont = modDense))
           if (isMacOsHost) {
-            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.0f, denseFont = true))
-            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.0f, denseFont = true))
+            add(modifierSpec(rAltLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.15f, denseFont = modDense))
+            add(modifierSpec(rWinLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.15f, denseFont = modDense))
           } else {
-            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.0f, denseFont = true))
-            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.0f, denseFont = true))
+            add(modifierSpec(rWinLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.15f, denseFont = modDense))
+            add(modifierSpec(rAltLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.15f, denseFont = modDense))
           }
-          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 2.45f, role = PcKeyRole.NORMAL, denseFont = true))
-          add(utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 0.85f))
-          add(utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 0.85f))
-          add(utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, weight = 1.5f, role = PcKeyRole.PRIMARY_ACTION))
+          add(utilitySpec("Menu", KeyEvent.KEYCODE_MENU, weight = 1.30f, denseFont = true))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.2875f))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP, weight = 1.2875f))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.2875f))
+          add(arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.2875f))
+        },
+        44.dp to buildList {
+          add(modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.45f, denseFont = true))
+          addAll(bottomModifierCluster())
+          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 3.55f, role = PcKeyRole.NORMAL, denseFont = true))
+          add(enterKeySpec(weight = 1.75f))
         },
       )
 
@@ -752,50 +797,50 @@ private fun PortraitPagedPcKeyboardBody(
           utilitySpec("PgUp", KeyEvent.KEYCODE_PAGE_UP, denseFont = true),
           spacerSpec(0.18f),
           utilitySpec("Tab", KeyEvent.KEYCODE_TAB, denseFont = true),
-          utilitySpec("↑", KeyEvent.KEYCODE_DPAD_UP),
-          utilitySpec("⌫", KeyEvent.KEYCODE_DEL),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP),
+          backspaceKeySpec(),
         ),
         40.dp to listOf(
           utilitySpec("Del", KeyEvent.KEYCODE_FORWARD_DEL, denseFont = true),
           utilitySpec("End", KeyEvent.KEYCODE_MOVE_END, denseFont = true),
           utilitySpec("PgDn", KeyEvent.KEYCODE_PAGE_DOWN, denseFont = true),
           spacerSpec(0.18f),
-          utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT),
-          utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN),
-          utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT),
         ),
         38.dp to buildList {
-          add(modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.15f, denseFont = true))
-          add(modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.15f))
+          add(modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.15f, denseFont = modDense))
+          add(modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.25f, denseFont = true))
           if (isMacOsHost) {
-            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = true))
-            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = true))
+            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = modDense))
+            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = modDense))
           } else {
-            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = true))
-            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = true))
+            add(modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = modDense))
+            add(modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = modDense))
           }
-          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 2.6f, role = PcKeyRole.NORMAL, denseFont = true))
-          add(utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, weight = 1.4f, role = PcKeyRole.PRIMARY_ACTION))
+          add(utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 2.5f, role = PcKeyRole.NORMAL, denseFont = true))
+          add(enterKeySpec(weight = 1.4f))
         },
       )
 
       PcKeyboardPortraitTab.NUMPAD -> listOf(
         42.dp to listOf(
-          modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.1f, denseFont = true),
+          modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.1f, denseFont = modDense),
           lockSpec("Num", KeyEvent.KEYCODE_NUM_LOCK, LockLedKind.NUM),
           utilitySpec("/", KeyEvent.KEYCODE_NUMPAD_DIVIDE),
           utilitySpec("*", KeyEvent.KEYCODE_NUMPAD_MULTIPLY),
           utilitySpec("-", KeyEvent.KEYCODE_NUMPAD_SUBTRACT),
         ),
         42.dp to listOf(
-          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.1f),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 1.1f, denseFont = true),
           numNavSpec("7", "Home", KeyEvent.KEYCODE_NUMPAD_7),
           numNavSpec("8", "↑", KeyEvent.KEYCODE_NUMPAD_8),
           numNavSpec("9", "PgUp", KeyEvent.KEYCODE_NUMPAD_9),
           utilitySpec("+", KeyEvent.KEYCODE_NUMPAD_ADD),
         ),
         42.dp to listOf(
-          modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = true),
+          modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = modDense),
           numNavSpec("4", "←", KeyEvent.KEYCODE_NUMPAD_4),
           numNavSpec("5", " ", KeyEvent.KEYCODE_NUMPAD_5),
           numNavSpec("6", "→", KeyEvent.KEYCODE_NUMPAD_6),
@@ -806,13 +851,13 @@ private fun PortraitPagedPcKeyboardBody(
           numNavSpec("1", "End", KeyEvent.KEYCODE_NUMPAD_1),
           numNavSpec("2", "↓", KeyEvent.KEYCODE_NUMPAD_2),
           numNavSpec("3", "PgDn", KeyEvent.KEYCODE_NUMPAD_3),
-          utilitySpec("⌫", KeyEvent.KEYCODE_DEL),
+          backspaceKeySpec(),
         ),
         42.dp to listOf(
           utilitySpec("Esc", KeyEvent.KEYCODE_ESCAPE, weight = 1.1f, denseFont = true),
           numNavSpec("0", "Ins", KeyEvent.KEYCODE_NUMPAD_0, weight = 2.0f),
           numNavSpec(".", "Del", KeyEvent.KEYCODE_NUMPAD_DOT),
-          utilitySpec("Num↵", KeyEvent.KEYCODE_NUMPAD_ENTER, role = PcKeyRole.PRIMARY_ACTION, denseFont = true),
+          enterKeySpec(KeyEvent.KEYCODE_NUMPAD_ENTER),
         ),
       )
     }
@@ -843,7 +888,6 @@ private fun FullAnsiMainKeyboardBlock(
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
 ) {
-  val enterLabel = if (isMacOsHost) "↩" else "↵"
   val ctrlLabel = if (isMacOsHost) "⌃" else "Ctrl"
   val altLabel = if (isMacOsHost) "⌥" else "Alt"
   val winLabel = if (isMacOsHost) "⌘" else "Win"
@@ -878,7 +922,7 @@ private fun FullAnsiMainKeyboardBlock(
             utilitySpec("PgUp", KeyEvent.KEYCODE_PAGE_UP, denseFont = true),
             utilitySpec("PgDn", KeyEvent.KEYCODE_PAGE_DOWN, denseFont = true),
             if (isMacOsHost) {
-              modifierSpec(if (compactHorizontal) "⌘" else "Cmd", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+              modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = false)
             } else {
               PcKeyCapSpec(
                 primaryLabel = "C+A+D",
@@ -925,7 +969,7 @@ private fun FullAnsiMainKeyboardBlock(
           dualSpec("0", ")", KeyEvent.KEYCODE_0),
           dualSpec("-", "_", KeyEvent.KEYCODE_MINUS),
           dualSpec("=", "+", KeyEvent.KEYCODE_EQUALS),
-          utilitySpec("⌫", KeyEvent.KEYCODE_DEL, weight = 2.0f),
+          backspaceKeySpec(weight = 2.0f),
         ),
       )
       add(
@@ -960,12 +1004,12 @@ private fun FullAnsiMainKeyboardBlock(
           letterSpec("l", KeyEvent.KEYCODE_L),
           dualSpec(";", ":", KeyEvent.KEYCODE_SEMICOLON),
           dualSpec("'", "\"", KeyEvent.KEYCODE_APOSTROPHE),
-          utilitySpec(enterLabel, KeyEvent.KEYCODE_ENTER, weight = 2.25f, role = PcKeyRole.PRIMARY_ACTION),
+          enterKeySpec(weight = 2.25f),
         ),
       )
       add(
         mainRowHeight to listOf(
-          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 2.25f),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 2.25f, denseFont = true),
           letterSpec("z", KeyEvent.KEYCODE_Z),
           letterSpec("x", KeyEvent.KEYCODE_X),
           letterSpec("c", KeyEvent.KEYCODE_C),
@@ -976,23 +1020,23 @@ private fun FullAnsiMainKeyboardBlock(
           dualSpec(",", "<", KeyEvent.KEYCODE_COMMA),
           dualSpec(".", ">", KeyEvent.KEYCODE_PERIOD),
           dualSpec("/", "?", KeyEvent.KEYCODE_SLASH),
-          modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.75f),
-          utilitySpec("↑", KeyEvent.KEYCODE_DPAD_UP, weight = 1.0f),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.75f, denseFont = true),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP, weight = 1.0f),
         ),
       )
       add(
         mainRowHeight to if (isMacOsHost) {
           listOf(
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.25f, denseFont = true),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = true),
-            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.25f, denseFont = true),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.25f, denseFont = false),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = false),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.25f, denseFont = false),
             utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 4.95f, role = PcKeyRole.NORMAL, denseFont = true),
-            modifierSpec(winLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.1f, denseFont = true),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.0f, denseFont = true),
-            utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
-            utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
-            utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.1f, denseFont = false),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = false),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.0f, denseFont = false),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
           )
         } else {
           listOf(
@@ -1003,9 +1047,9 @@ private fun FullAnsiMainKeyboardBlock(
             modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
             utilitySpec(if (compactHorizontal) "App" else "Menu", KeyEvent.KEYCODE_MENU, weight = 1.0f, denseFont = true),
             modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.1f, denseFont = true),
-            utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
-            utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
-            utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
           )
         },
       )
@@ -1045,7 +1089,7 @@ private fun ExpandedNavAndNumpadBlock(
         lockSpec("ScrLk", KeyEvent.KEYCODE_SCROLL_LOCK, LockLedKind.SCROLL),
         PcKeyCapSpec(primaryLabel = "Pause", target = PcKeyTarget.pauseBreak(), role = PcKeyRole.UTILITY, denseFont = true),
         if (isMacOsHost) {
-          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = false)
         } else {
           PcKeyCapSpec(primaryLabel = "C+A+D", target = PcKeyTarget.ctrlAltDel(), role = PcKeyRole.DANGER, denseFont = true)
         },
@@ -1079,25 +1123,25 @@ private fun ExpandedNavAndNumpadBlock(
         utilitySpec("=", KeyEvent.KEYCODE_NUMPAD_EQUALS),
       ),
       listOf(
-        modifierSpec(if (isMacOsHost) "⌃" else "Ctrl", KeyEvent.KEYCODE_CTRL_LEFT, denseFont = true),
-        utilitySpec("↑", KeyEvent.KEYCODE_DPAD_UP),
-        modifierSpec("⇧", KeyEvent.KEYCODE_SHIFT_LEFT),
-        utilitySpec("⌫", KeyEvent.KEYCODE_DEL),
+        modifierSpec(if (isMacOsHost) "⌃" else "Ctrl", KeyEvent.KEYCODE_CTRL_LEFT, denseFont = !isMacOsHost),
+        arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP),
+        modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, denseFont = true),
+        backspaceKeySpec(),
         spacerSpec(0.3f),
         numNavSpec("1", "End", KeyEvent.KEYCODE_NUMPAD_1),
         numNavSpec("2", "↓", KeyEvent.KEYCODE_NUMPAD_2),
         numNavSpec("3", "PgDn", KeyEvent.KEYCODE_NUMPAD_3),
-        utilitySpec("Num↵", KeyEvent.KEYCODE_NUMPAD_ENTER, role = PcKeyRole.PRIMARY_ACTION, denseFont = true),
+        enterKeySpec(KeyEvent.KEYCODE_NUMPAD_ENTER),
       ),
       listOf(
-        utilitySpec("←", KeyEvent.KEYCODE_DPAD_LEFT),
-        utilitySpec("↓", KeyEvent.KEYCODE_DPAD_DOWN),
-        utilitySpec("→", KeyEvent.KEYCODE_DPAD_RIGHT),
-        modifierSpec(if (isMacOsHost) "⌥" else "Alt", KeyEvent.KEYCODE_ALT_LEFT, denseFont = true),
+        arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT),
+        arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN),
+        arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT),
+        modifierSpec(if (isMacOsHost) "⌥" else "Alt", KeyEvent.KEYCODE_ALT_LEFT, denseFont = !isMacOsHost),
         spacerSpec(0.3f),
         numNavSpec("0", "Ins", KeyEvent.KEYCODE_NUMPAD_0, weight = 2.0f),
         numNavSpec(".", "Del", KeyEvent.KEYCODE_NUMPAD_DOT),
-        utilitySpec("↵", KeyEvent.KEYCODE_ENTER, role = PcKeyRole.PRIMARY_ACTION),
+        enterKeySpec(),
       ),
     )
   }
@@ -1141,7 +1185,7 @@ private fun TabletSideNavAndNumpadColumn(
           PcKeyCapSpec(primaryLabel = "C+A+D", target = PcKeyTarget.ctrlAltDel(), role = PcKeyRole.DANGER, denseFont = true)
         },
         if (isMacOsHost) {
-          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
+          modifierSpec("⌘", KeyEvent.KEYCODE_META_RIGHT, denseFont = false)
         } else {
           modifierSpec("Win", KeyEvent.KEYCODE_META_RIGHT, denseFont = true)
         },
@@ -1172,13 +1216,13 @@ private fun TabletSideNavAndNumpadColumn(
         numNavSpec("1", "End", KeyEvent.KEYCODE_NUMPAD_1),
         numNavSpec("2", "↓", KeyEvent.KEYCODE_NUMPAD_2),
         numNavSpec("3", "PgDn", KeyEvent.KEYCODE_NUMPAD_3),
-        utilitySpec("⌫", KeyEvent.KEYCODE_DEL),
+        backspaceKeySpec(),
       ),
       numRowH to listOf(
         utilitySpec(if (isMacOsHost) "Ins" else "Apps", if (isMacOsHost) KeyEvent.KEYCODE_INSERT else KeyEvent.KEYCODE_MENU, denseFont = true),
         numNavSpec("0", "Ins", KeyEvent.KEYCODE_NUMPAD_0, weight = 2.0f),
         numNavSpec(".", "Del", KeyEvent.KEYCODE_NUMPAD_DOT),
-        utilitySpec("N↵", KeyEvent.KEYCODE_NUMPAD_ENTER, role = PcKeyRole.PRIMARY_ACTION, denseFont = true),
+        enterKeySpec(KeyEvent.KEYCODE_NUMPAD_ENTER),
       ),
     )
   }
@@ -1329,32 +1373,26 @@ private fun PcKeyboardKeyCap(
 
   val palette = LocalLdqPalette.current
   val isLightTheme = palette.isLight
-  val oneShotAccent = palette.controlledAccent
+  val activeAccent = palette.controlledAccent
   val cornerRadius = if (compactHorizontal) 5.dp else 7.dp
   val shape = RoundedCornerShape(cornerRadius)
   val isDownVisual = isFingerDown || modLatchState != PcModifierLatchState.IDLE
 
   val skirtColor = when {
-    modLatchState == PcModifierLatchState.LOCKED -> if (isLightTheme) Color(0xFFBBF7D0) else Color(0xFF144223)
-    modLatchState == PcModifierLatchState.ONE_SHOT -> if (isLightTheme) Color(0xFFBAE6FD) else Color(0xFF0E344D)
-    isFingerDown -> if (isLightTheme) Color(0xFFC5CCD7) else Color(0xFF151721)
+    isDownVisual -> if (isLightTheme) Color(0xFFC5CCD7) else Color(0xFF151721)
     isLightTheme -> Color(0xFFD5DAE3)
     else -> Color(0xFF0A0A0E)
   }
   val skirtBorderColor = when {
-    modLatchState == PcModifierLatchState.LOCKED -> StatusSuccess.copy(alpha = 0.8f)
-    modLatchState == PcModifierLatchState.ONE_SHOT -> oneShotAccent.copy(alpha = 0.8f)
-    isFingerDown -> oneShotAccent.copy(alpha = 0.55f)
+    isDownVisual -> activeAccent.copy(alpha = 0.55f)
     isLightTheme -> BorderStrong
     else -> Color(0xFF23242D)
   }
 
   val faceColor = when {
     spec.role == PcKeyRole.DANGER -> if (isLightTheme) StatusDanger.copy(alpha = 0.14f) else StatusDanger.copy(alpha = 0.22f)
-    modLatchState == PcModifierLatchState.LOCKED -> StatusSuccess.copy(alpha = if (isLightTheme) 0.2f else 0.28f)
-    modLatchState == PcModifierLatchState.ONE_SHOT -> oneShotAccent.copy(alpha = if (isLightTheme) 0.18f else 0.24f)
-    isFingerDown -> if (isLightTheme) Color(0xFFE2E6EE) else Color(0xFF343746)
-    spec.role == PcKeyRole.PRIMARY_ACTION -> if (isLightTheme) oneShotAccent.copy(alpha = 0.14f) else oneShotAccent.copy(alpha = 0.22f)
+    isDownVisual -> if (isLightTheme) Color(0xFFE2E6EE) else Color(0xFF343746)
+    spec.role == PcKeyRole.PRIMARY_ACTION -> if (isLightTheme) activeAccent.copy(alpha = 0.14f) else activeAccent.copy(alpha = 0.22f)
     spec.role == PcKeyRole.UTILITY || spec.role == PcKeyRole.MODIFIER || spec.role == PcKeyRole.LOCK ->
       if (isLightTheme) Color(0xFFEBEFF5) else Color(0xFF1D1F28)
     else -> if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF272935)
@@ -1362,10 +1400,8 @@ private fun PcKeyboardKeyCap(
 
   val faceBorderColor = when {
     spec.role == PcKeyRole.DANGER -> StatusDanger.copy(alpha = 0.65f)
-    modLatchState == PcModifierLatchState.LOCKED -> StatusSuccess
-    modLatchState == PcModifierLatchState.ONE_SHOT -> oneShotAccent
-    isFingerDown -> oneShotAccent.copy(alpha = 0.85f)
-    spec.role == PcKeyRole.PRIMARY_ACTION -> oneShotAccent.copy(alpha = 0.55f)
+    isDownVisual -> activeAccent.copy(alpha = 0.85f)
+    spec.role == PcKeyRole.PRIMARY_ACTION -> activeAccent.copy(alpha = 0.55f)
     isLockedOn -> StatusSuccess.copy(alpha = 0.6f)
     spec.role == PcKeyRole.MODIFIER -> if (isLightTheme) Color(0xFFBAC0CC) else Color(0xFF474A5A)
     else -> BorderStrong
@@ -1373,10 +1409,8 @@ private fun PcKeyboardKeyCap(
 
   val mainLabelColor = when {
     spec.role == PcKeyRole.DANGER -> StatusDanger
-    modLatchState == PcModifierLatchState.LOCKED -> StatusSuccess
-    modLatchState == PcModifierLatchState.ONE_SHOT -> oneShotAccent
-    isFingerDown && !isLightTheme -> AccentWhite
-    spec.role == PcKeyRole.PRIMARY_ACTION -> oneShotAccent
+    isDownVisual && !isLightTheme -> AccentWhite
+    spec.role == PcKeyRole.PRIMARY_ACTION -> activeAccent
     else -> TextPrimary
   }
 
@@ -1426,21 +1460,6 @@ private fun PcKeyboardKeyCap(
       .border(1.dp, faceBorderColor, shape)
       .padding(horizontal = if (compactHorizontal) 1.5.dp else 3.dp),
   ) {
-    if (resolvedSub != null) {
-      Text(
-        text = resolvedSub,
-        fontSize = if (compactHorizontal) 7.5.sp else 8.5.sp,
-        lineHeight = 9.sp,
-        fontFamily = FontFamily.SansSerif,
-        color = TextMuted,
-        maxLines = 1,
-        softWrap = false,
-        modifier = Modifier
-          .align(Alignment.TopEnd)
-          .padding(top = 1.dp, end = 1.dp),
-      )
-    }
-
     if (spec.lockMaskKind != LockLedKind.NONE) {
       Box(
         modifier = Modifier
@@ -1452,32 +1471,102 @@ private fun PcKeyboardKeyCap(
             shape = CircleShape,
           ),
       )
-    } else if (modLatchState == PcModifierLatchState.LOCKED || modLatchState == PcModifierLatchState.ONE_SHOT) {
-      Box(
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(top = 3.dp, start = 3.dp)
-          .size(width = if (modLatchState == PcModifierLatchState.LOCKED) 10.dp else 5.dp, height = 3.dp)
-          .background(
-            color = if (modLatchState == PcModifierLatchState.LOCKED) StatusSuccess else oneShotAccent,
-            shape = RoundedCornerShape(999.dp),
-          ),
-      )
     }
 
-    Text(
-      text = resolvedMain,
-      fontSize = mainFontSize,
-      lineHeight = (mainFontSize.value + 2f).sp,
-      fontFamily = FontFamily.SansSerif,
-      fontWeight = if (isDownVisual || spec.role == PcKeyRole.PRIMARY_ACTION) FontWeight.SemiBold else FontWeight.Medium,
-      color = mainLabelColor,
-      maxLines = 1,
-      softWrap = false,
-      overflow = TextOverflow.Clip,
-      modifier = Modifier
-        .align(if (resolvedSub != null && !compactHorizontal) Alignment.BottomCenter else Alignment.Center)
-        .padding(bottom = if (resolvedSub != null && !compactHorizontal) 2.5.dp else 0.dp),
-    )
+    if (spec.icon != null) {
+      val iconSize = when (spec.icon) {
+        MinimalGlyph.KEY_BACKSPACE -> if (compactHorizontal) 13.dp else 17.dp
+        MinimalGlyph.KEY_ENTER -> if (compactHorizontal) 12.dp else 15.dp
+        else -> if (compactHorizontal) 11.dp else 14.dp
+      }
+      MinimalVectorIcon(
+        glyph = spec.icon,
+        tint = mainLabelColor,
+        modifier = Modifier
+          .align(Alignment.Center)
+          .size(iconSize),
+      )
+    } else if (spec.isDigitKey || compactHorizontal || resolvedSub == null) {
+      if (resolvedSub != null) {
+        Text(
+          text = resolvedSub,
+          fontSize = if (compactHorizontal) 7.5.sp else 8.5.sp,
+          lineHeight = 9.sp,
+          fontFamily = FontFamily.SansSerif,
+          color = TextSecondary,
+          maxLines = 1,
+          softWrap = false,
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(top = 1.dp, end = 2.dp),
+        )
+      }
+      Text(
+        text = resolvedMain,
+        fontSize = if (spec.isDigitKey && !compactHorizontal) 14.sp else mainFontSize,
+        lineHeight = (if (spec.isDigitKey && !compactHorizontal) 16f else mainFontSize.value + 2f).sp,
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = if (isDownVisual || spec.role == PcKeyRole.PRIMARY_ACTION) FontWeight.SemiBold else FontWeight.Medium,
+        color = mainLabelColor,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Clip,
+        modifier = Modifier.align(Alignment.Center),
+      )
+    } else if (spec.flipWithNumLock) {
+      Column(
+        modifier = Modifier.align(Alignment.Center),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+      ) {
+        Text(
+          text = resolvedMain,
+          fontSize = 13.5.sp,
+          lineHeight = 15.sp,
+          fontFamily = FontFamily.SansSerif,
+          fontWeight = if (isDownVisual) FontWeight.Bold else FontWeight.SemiBold,
+          color = mainLabelColor,
+          maxLines = 1,
+          softWrap = false,
+        )
+        Text(
+          text = resolvedSub,
+          fontSize = 9.sp,
+          lineHeight = 10.sp,
+          fontFamily = FontFamily.SansSerif,
+          fontWeight = FontWeight.Normal,
+          color = TextMuted,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    } else {
+      Column(
+        modifier = Modifier.align(Alignment.Center),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+      ) {
+        Text(
+          text = resolvedSub,
+          fontSize = 11.sp,
+          lineHeight = 12.sp,
+          fontFamily = FontFamily.SansSerif,
+          fontWeight = FontWeight.Normal,
+          color = TextSecondary,
+          maxLines = 1,
+          softWrap = false,
+        )
+        Text(
+          text = resolvedMain,
+          fontSize = 15.sp,
+          lineHeight = 16.sp,
+          fontFamily = FontFamily.SansSerif,
+          fontWeight = if (isDownVisual) FontWeight.Bold else FontWeight.SemiBold,
+          color = mainLabelColor,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
   }
 }

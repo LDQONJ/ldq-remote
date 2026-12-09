@@ -606,6 +606,12 @@ enum class MinimalGlyph {
   CONTROLLED,
   OS_ANDROID,
   OS_MACOS,
+  KEY_ENTER,
+  KEY_BACKSPACE,
+  KEY_ARROW_UP,
+  KEY_ARROW_DOWN,
+  KEY_ARROW_LEFT,
+  KEY_ARROW_RIGHT,
 }
 
 @Composable
@@ -633,6 +639,12 @@ fun MinimalVectorIcon(
     MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
     MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android
     MinimalGlyph.OS_MACOS -> R.drawable.ic_os_macos
+    MinimalGlyph.KEY_ENTER -> R.drawable.ic_key_enter
+    MinimalGlyph.KEY_BACKSPACE -> R.drawable.ic_key_backspace
+    MinimalGlyph.KEY_ARROW_UP -> R.drawable.ic_key_up
+    MinimalGlyph.KEY_ARROW_DOWN -> R.drawable.ic_key_down
+    MinimalGlyph.KEY_ARROW_LEFT -> R.drawable.ic_key_left
+    MinimalGlyph.KEY_ARROW_RIGHT -> R.drawable.ic_key_right
     MinimalGlyph.MONITOR,
     MinimalGlyph.CHEVRON_RIGHT,
     MinimalGlyph.CHEVRON_DOWN,

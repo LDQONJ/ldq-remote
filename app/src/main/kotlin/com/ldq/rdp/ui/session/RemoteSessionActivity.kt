@@ -5992,11 +5992,13 @@ private fun ImeBarChip(
   borderColor: Color = BorderStrong,
   onClick: () -> Unit,
 ) {
+  val chipShape = RoundedCornerShape(7.dp)
   Surface(
     modifier = Modifier
       .height(28.dp)
+      .clip(chipShape)
       .clickable(enabled = enabled, onClick = onClick),
-    shape = RoundedCornerShape(7.dp),
+    shape = chipShape,
     color = if (selected) StatusSuccess.copy(alpha = 0.2f) else SurfaceElevated,
     border = BorderStroke(
       1.dp,

@@ -54,7 +54,7 @@ class VirtualPcKeyboardControllerTest {
   }
 
   @Test
-  fun oneShotAndDoubleTapLockModifierTransitionsAndRolloverWorkCleanly() {
+  fun modifiersReleaseImmediatelyOnTapWithoutStickyOneShotOrDoubleTapLatch() {
     val clock = FakeClock(1_000L)
     val sent = mutableListOf<SentKeyEvent>()
     val controller = VirtualPcKeyboardController(
@@ -62,87 +62,71 @@ class VirtualPcKeyboardControllerTest {
       clockMs = { clock.nowMs },
     )
 
-    // 1. Quick tap (<300ms) Shift -> enters ONE_SHOT, keeping Shift down on remote.
+    // 1. Quick tap (<300ms) Shift sends immediate Down and immediate Up on release (no ONE_SHOT).
     val s1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x2A))
+    assertTrue(controller.currentState().isShiftEffective)
     clock.advance(80L)
     controller.onKeyPointerUp(s1)
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x2A))
-    assertTrue(controller.currentState().isShiftEffective)
-    assertEquals(listOf(SentKeyEvent(0x2A, false, true)), sent)
-
-    // 2. Fast rollover typing: H down -> e down -> H up -> e up releases Shift BEFORE 'e' down.
-    sent.clear()
-    val hTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_H))
-    val eTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_E))
-    controller.onKeyPointerUp(hTok)
-    controller.onKeyPointerUp(eTok)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x2A))
     assertFalse(controller.currentState().isShiftEffective)
     assertEquals(
       listOf(
-        SentKeyEvent(0x23, false, true),  // H down (while Shift still down)
-        SentKeyEvent(0x2A, false, false), // LShift up BEFORE e down
-        SentKeyEvent(0x12, false, true),  // e down
-        SentKeyEvent(0x23, false, false), // H up
-        SentKeyEvent(0x12, false, false), // e up
+        SentKeyEvent(0x2A, false, true),
+        SentKeyEvent(0x2A, false, false),
       ),
       sent,
     )
 
-    // 3. Rapid double-tap (<350ms) Alt -> promotes to LOCKED, stays active across multiple Tab taps.
+    // 2. Subsequent regular keys do not receive a sticky Shift modifier.
+    sent.clear()
+    val hTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_H))
+    controller.onKeyPointerUp(hTok)
+    assertEquals(
+      listOf(
+        SentKeyEvent(0x23, false, true),
+        SentKeyEvent(0x23, false, false),
+      ),
+      sent,
+    )
+
+    // 3. Rapid double-tap Alt does NOT lock; each tap produces an independent Down+Up.
     sent.clear()
     val a1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ALT_LEFT))
     clock.advance(60L)
     controller.onKeyPointerUp(a1)
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x38))
-
-    clock.advance(120L)
+    clock.advance(100L)
     val a2 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ALT_LEFT))
     clock.advance(60L)
     controller.onKeyPointerUp(a2)
-    assertEquals(PcModifierLatchState.LOCKED, controller.currentState().modifierState(0x38))
-
-    val t1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_TAB))
-    controller.onKeyPointerUp(t1)
-    val t2 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_TAB))
-    controller.onKeyPointerUp(t2)
-    assertEquals(PcModifierLatchState.LOCKED, controller.currentState().modifierState(0x38))
-
-    // Next tap on Alt unlocks back to IDLE and sends Alt Up.
-    clock.advance(100L)
-    val a3 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ALT_LEFT))
-    clock.advance(50L)
-    controller.onKeyPointerUp(a3)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x38))
     assertEquals(
       listOf(
-        SentKeyEvent(0x38, false, true),  // LAlt down
-        SentKeyEvent(0x0F, false, true),  // Tab down
-        SentKeyEvent(0x0F, false, false), // Tab up
-        SentKeyEvent(0x0F, false, true),  // Tab down
-        SentKeyEvent(0x0F, false, false), // Tab up
-        SentKeyEvent(0x38, false, false), // LAlt up on unlock
+        SentKeyEvent(0x38, false, true),
+        SentKeyEvent(0x38, false, false),
+        SentKeyEvent(0x38, false, true),
+        SentKeyEvent(0x38, false, false),
       ),
       sent,
     )
 
-    // 4. Slow second tap (>=350ms) cancels ONE_SHOT back to IDLE instead of locking.
+    // 4. Single tap on Win or Ctrl is just a clean single press.
     sent.clear()
-    val c1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
-    clock.advance(60L)
-    controller.onKeyPointerUp(c1)
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x1D))
-
-    clock.advance(400L)
-    val c2 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
-    clock.advance(60L)
-    controller.onKeyPointerUp(c2)
-    assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x1D))
-    assertEquals(listOf(SentKeyEvent(0x1D, false, true), SentKeyEvent(0x1D, false, false)), sent)
+    val w1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_META_LEFT))
+    clock.advance(50L)
+    controller.onKeyPointerUp(w1)
+    assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x5B, true))
+    assertEquals(
+      listOf(
+        SentKeyEvent(0x5B, true, true),
+        SentKeyEvent(0x5B, true, false),
+      ),
+      sent,
+    )
   }
 
   @Test
-  fun physicalHoldChordsAndLongModifierHoldsReleaseWithoutSticking() {
+  fun simultaneousMultiFingerModifierHoldsProducePhysicalChordsAndReleaseCleanly() {
     val clock = FakeClock(2_000L)
     val sent = mutableListOf<SentKeyEvent>()
     val controller = VirtualPcKeyboardController(
@@ -150,12 +134,14 @@ class VirtualPcKeyboardControllerTest {
       clockMs = { clock.nowMs },
     )
 
-    // Two-finger physical chord even within 80ms releases Ctrl cleanly without entering ONE_SHOT.
+    // Hold Ctrl + tap C -> physical Ctrl+C chord.
     val ctrlTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x1D))
     clock.advance(30L)
     val cTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_C))
     clock.advance(30L)
     controller.onKeyPointerUp(cTok)
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x1D))
     clock.advance(20L)
     controller.onKeyPointerUp(ctrlTok)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x1D))
@@ -169,33 +155,17 @@ class VirtualPcKeyboardControllerTest {
       sent,
     )
 
-    // Long bare physical hold (>=300ms) releases cleanly without entering ONE_SHOT.
+    // Hold Ctrl + Shift + tap Esc -> physical Ctrl+Shift+Esc chord until released.
     sent.clear()
-    val winTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_META_LEFT))
-    clock.advance(360L)
-    controller.onKeyPointerUp(winTok)
-    assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x5B, true))
-    assertEquals(
-      listOf(
-        SentKeyEvent(0x5B, true, true),
-        SentKeyEvent(0x5B, true, false),
-      ),
-      sent,
-    )
-
-    // Sequential multi-modifier ONE_SHOT (Ctrl + Shift + Esc) retains both until Esc finishes.
-    sent.clear()
-    val sCtrl = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
-    clock.advance(50L)
-    controller.onKeyPointerUp(sCtrl)
-    val sShift = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
-    clock.advance(50L)
-    controller.onKeyPointerUp(sShift)
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x1D))
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x2A))
+    val hCtrl = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
+    val hShift = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x1D))
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x2A))
 
     val escTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ESCAPE))
     controller.onKeyPointerUp(escTok)
+    controller.onKeyPointerUp(hShift)
+    controller.onKeyPointerUp(hCtrl)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x1D))
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x2A))
     assertEquals(
@@ -204,15 +174,15 @@ class VirtualPcKeyboardControllerTest {
         SentKeyEvent(0x2A, false, true),
         SentKeyEvent(0x01, false, true),
         SentKeyEvent(0x01, false, false),
-        SentKeyEvent(0x1D, false, false),
         SentKeyEvent(0x2A, false, false),
+        SentKeyEvent(0x1D, false, false),
       ),
       sent,
     )
   }
 
   @Test
-  fun triggersCtrlAltDelPauseBreakNumLockSyncPointerChordsAndReleaseAll() {
+  fun triggersCtrlAltDelPauseBreakLockTogglesPointerChordsAndReleaseAll() {
     val clock = FakeClock(3_000L)
     val sent = mutableListOf<SentKeyEvent>()
     val sentVks = mutableListOf<Pair<Int, Boolean>>()
@@ -226,7 +196,7 @@ class VirtualPcKeyboardControllerTest {
       clockMs = { clock.nowMs },
     )
 
-    // Pause/Break without Ctrl sends PAUSE_SCANCODE, and with Ctrl active sends CTRL_BREAK_SCANCODE.
+    // Pause/Break without Ctrl sends PAUSE_SCANCODE, and with Ctrl held sends CTRL_BREAK_SCANCODE.
     val pauseTok = controller.onKeyPointerDown(PcKeyTarget.pauseBreak())
     controller.onKeyPointerUp(pauseTok)
     assertEquals(
@@ -251,42 +221,39 @@ class VirtualPcKeyboardControllerTest {
     assertTrue(sent.any { it.code == 0x46 && it.extended && it.isDown })
     assertTrue((WindowsScancodeMap.VK_CANCEL or WindowsScancodeMap.VK_EXT_KEY) to true in sentVks)
 
-    // Ctrl (one-shot) + Alt (one-shot) + Delete -> invokes onCtrlAltDel and clears modifiers.
+    // Simultaneously holding Ctrl + Alt + pressing Delete -> invokes onCtrlAltDel and clears modifiers.
     sent.clear()
-    val c1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
-    clock.advance(40L)
-    controller.onKeyPointerUp(c1)
-    val a1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ALT_LEFT))
-    clock.advance(40L)
-    controller.onKeyPointerUp(a1)
+    val cHold = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
+    val aHold = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_ALT_LEFT))
     val delTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_FORWARD_DEL))
     assertEquals(-1L, delTok)
     assertEquals(1, cadCount)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x1D))
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x38))
+    controller.onKeyPointerUp(aHold)
+    controller.onKeyPointerUp(cHold)
 
-    // Pointer button consumes ONE_SHOT modifier on button UP without disturbing LOCKED modifier.
+    // Holding physical Ctrl across pointer click keeps Ctrl HELD until finger lifts.
     sent.clear()
-    val cOne = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
-    clock.advance(40L)
-    controller.onKeyPointerUp(cOne)
-    val sLock1 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
-    clock.advance(40L)
-    controller.onKeyPointerUp(sLock1)
-    clock.advance(60L)
-    val sLock2 = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
-    clock.advance(40L)
-    controller.onKeyPointerUp(sLock2)
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x1D))
-    assertEquals(PcModifierLatchState.LOCKED, controller.currentState().modifierState(0x2A))
-
+    val cClick = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CTRL_LEFT))
     controller.onPointerButtonDown()
-    assertEquals(PcModifierLatchState.ONE_SHOT, controller.currentState().modifierState(0x1D))
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x1D))
     controller.onPointerButtonUp()
+    assertEquals(PcModifierLatchState.HELD, controller.currentState().modifierState(0x1D))
+    controller.onKeyPointerUp(cClick)
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x1D))
-    assertEquals(PcModifierLatchState.LOCKED, controller.currentState().modifierState(0x2A))
 
-    // NumLock toggle updates numLockOn and passes numLockOn to numpad digit keys.
+    // Lock keys (CapsLock, NumLock, ScrollLock) retain their toggle behavior.
+    assertFalse(controller.currentState().capsLockOn)
+    val capsTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_CAPS_LOCK))
+    controller.onKeyPointerUp(capsTok)
+    assertTrue(controller.currentState().capsLockOn)
+
+    assertFalse(controller.currentState().scrollLockOn)
+    val scrTok = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SCROLL_LOCK))
+    controller.onKeyPointerUp(scrTok)
+    assertTrue(controller.currentState().scrollLockOn)
+
     sent.clear()
     assertTrue(controller.currentState().numLockOn)
     val n7Down = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_NUMPAD_7))
@@ -300,9 +267,10 @@ class VirtualPcKeyboardControllerTest {
     assertEquals(false, sent.last().numLockOn)
     controller.onKeyPointerUp(n7Off)
 
-    // releaseAll releases all held + locked scancodes cleanly with balanced KeyUp events.
-    val aHold = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_A))
-    assertTrue(aHold > 0L)
+    // releaseAll releases all held modifiers and keys cleanly with balanced KeyUp events.
+    val sHold = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_SHIFT_LEFT))
+    val aKeyHold = controller.onKeyPointerDown(hw(KeyEvent.KEYCODE_A))
+    assertTrue(sHold > 0L && aKeyHold > 0L)
     sent.clear()
     controller.releaseAll()
     assertEquals(PcModifierLatchState.IDLE, controller.currentState().modifierState(0x2A))
