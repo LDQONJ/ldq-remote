@@ -409,4 +409,56 @@ class ProfileRepositoryMigrationTest {
     val encodedTrue = ProfileRepository.encodeMuteWhenUnfocusedJson(trueProfile)
     assertTrue(ProfileRepository.decodeMuteWhenUnfocusedJson(encodedTrue))
   }
+
+  @Test
+  fun mergePairedProfileAndFilterPeerUnpairRespectPeerPairedAtMs() {
+    val hostFp = "1111111111111111111111111111111111111111111111111111111111111111"
+    val cliFp = "2222222222222222222222222222222222222222222222222222222222222222"
+    val paired = com.ldq.rdp.tunnel.PairHostResult(
+      hostName = "PeerHost",
+      hostFingerprint = hostFp,
+      hostClientFingerprint = cliFp,
+      allowPeerControlMe = false,
+      localFingerprint = "3333333333333333333333333333333333333333333333333333333333333333",
+      serverHost = "203.0.113.10",
+      serverPort = 34880,
+      room = "room-1",
+      token = "tok-1",
+      hostOs = "windows",
+      pairedAtMs = 3000L,
+    )
+    val created = ProfileRepository.mergePairedProfile(emptyList(), paired)
+    assertEquals(1, created.size)
+    assertEquals(3000L, created[0].peerPairedAtMs)
+
+    // Older or equal tombstone timestamp must be ignored after re-pair.
+    val (keptStale, removedStale) = ProfileRepository.filterProfilesForPeerUnpair(
+      existing = created,
+      peerClientFp = cliFp,
+      peerHostFp = hostFp,
+      unpairedAtMs = 3000L,
+    )
+    assertEquals(1, keptStale.size)
+    assertTrue(removedStale.isEmpty())
+
+    // Strictly newer unpair timestamp removes the matched profile.
+    val (keptNew, removedNew) = ProfileRepository.filterProfilesForPeerUnpair(
+      existing = created,
+      peerClientFp = "",
+      peerHostFp = hostFp,
+      unpairedAtMs = 3001L,
+    )
+    assertTrue(keptNew.isEmpty())
+    assertEquals(1, removedNew.size)
+
+    // Zero timestamp (online direct unpair without pairedAt comparison) matches by fingerprint.
+    val (keptZero, removedZero) = ProfileRepository.filterProfilesForPeerUnpair(
+      existing = created,
+      peerClientFp = cliFp,
+      peerHostFp = "",
+      unpairedAtMs = 0L,
+    )
+    assertTrue(keptZero.isEmpty())
+    assertEquals(1, removedZero.size)
+  }
 }

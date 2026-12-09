@@ -319,6 +319,28 @@ func VerifyLeafCertificate(rawCerts [][]byte) (*x509.Certificate, string, error)
 	return leaf, CertFingerprint(rawCerts[0]), nil
 }
 
+const (
+	maxRevokedClientRecords = 32
+	revokedClientTTL        = 30 * 24 * time.Hour
+	maxPendingUnpairRecords = 32
+	pendingUnpairTTL        = 30 * 24 * time.Hour
+)
+
+// RevokedClientRecord persists an explicit unpair tombstone for a previously trusted peer client.
+type RevokedClientRecord struct {
+	Fingerprint  string `json:"fingerprint"`
+	UnpairedAtMs int64  `json:"unpairedAtMs"`
+}
+
+// PendingUnpairRecord persists an inbound real-time unpair notification waiting for the local client UI to consume.
+type PendingUnpairRecord struct {
+	ClientFingerprint string `json:"clientFingerprint"`
+	HostFingerprint   string `json:"hostFingerprint,omitempty"`
+	DeviceName        string `json:"deviceName,omitempty"`
+	UnpairedAtMs      int64  `json:"unpairedAtMs"`
+	ReceivedAtMs      int64  `json:"receivedAtMs,omitempty"`
+}
+
 // AuthorizedClientRecord persists metadata for an authorized peer device.
 type AuthorizedClientRecord struct {
 	Fingerprint         string `json:"fingerprint"`
@@ -456,17 +478,22 @@ func DefaultHostDisplayName() string {
 
 // TrustedClientStore persists pinned client SHA-256 certificate fingerprints and friendly device names.
 type TrustedClientStore struct {
-	mu       sync.RWMutex
-	filePath string
-	static   map[string]bool
-	dynamic  map[string]AuthorizedClientRecord
+	mu              sync.RWMutex
+	filePath        string
+	static          map[string]bool
+	dynamic         map[string]AuthorizedClientRecord
+	revoked         map[string]RevokedClientRecord
+	pendingUnpairs  map[string]PendingUnpairRecord
+	lastMonotonicMs int64
 }
 
 func NewTrustedClientStore(filePath string, staticList []string) *TrustedClientStore {
 	s := &TrustedClientStore{
-		filePath: filePath,
-		static:   make(map[string]bool),
-		dynamic:  make(map[string]AuthorizedClientRecord),
+		filePath:       filePath,
+		static:         make(map[string]bool),
+		dynamic:        make(map[string]AuthorizedClientRecord),
+		revoked:        make(map[string]RevokedClientRecord),
+		pendingUnpairs: make(map[string]PendingUnpairRecord),
 	}
 	for _, item := range staticList {
 		norm := NormalizeFingerprint(item)
@@ -475,6 +502,8 @@ func NewTrustedClientStore(filePath string, staticList []string) *TrustedClientS
 		}
 	}
 	s.loadDynamicLocked()
+	s.loadRevokedLocked()
+	s.loadPendingUnpairsLocked()
 	return s
 }
 
@@ -482,7 +511,11 @@ func (s *TrustedClientStore) Reload() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dynamic = make(map[string]AuthorizedClientRecord)
+	s.revoked = make(map[string]RevokedClientRecord)
+	s.pendingUnpairs = make(map[string]PendingUnpairRecord)
 	s.loadDynamicLocked()
+	s.loadRevokedLocked()
+	s.loadPendingUnpairsLocked()
 }
 
 func (s *TrustedClientStore) loadDynamicLocked() {
@@ -648,10 +681,13 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 	if len(cleanPeerHostFP) != 64 {
 		cleanPeerHostFP = ""
 	}
-	nowMs := time.Now().UnixMilli()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadRevokedFromDiskIfBackedLocked()
+	s.loadPendingFromDiskIfBackedLocked()
+	ts := s.nextMonotonicTimestampLocked()
+	s.clearRevokedAndPendingLocked(norm)
 	if existing, ok := s.dynamic[norm]; ok {
 		if cleanName != "" {
 			existing.Name = cleanName
@@ -662,9 +698,7 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 		if cleanPeerHostFP != "" {
 			existing.PeerHostFingerprint = cleanPeerHostFP
 		}
-		if existing.PairedAtMs <= 0 {
-			existing.PairedAtMs = nowMs
-		}
+		existing.PairedAtMs = ts
 		existing.ControlDenied = !allowControl
 		s.dynamic[norm] = existing
 		s.persistDynamicLocked()
@@ -674,12 +708,62 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 		Fingerprint:         norm,
 		Name:                cleanName,
 		DeviceType:          cleanType,
-		PairedAtMs:          nowMs,
+		PairedAtMs:          ts,
 		ControlDenied:       !allowControl,
 		PeerHostFingerprint: cleanPeerHostFP,
 	}
 	s.persistDynamicLocked()
 	return true
+}
+
+func (s *TrustedClientStore) PairedAtMs(fp string) int64 {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		return rec.PairedAtMs
+	}
+	return 0
+}
+
+func (s *TrustedClientStore) NextMonotonicTimestampMs() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextMonotonicTimestampLocked()
+}
+
+func (s *TrustedClientStore) nextMonotonicTimestampLocked() int64 {
+	nowMs := time.Now().UnixMilli()
+	maxTs := s.lastMonotonicMs
+	for _, rec := range s.dynamic {
+		if rec.PairedAtMs > maxTs {
+			maxTs = rec.PairedAtMs
+		}
+	}
+	for _, rec := range s.revoked {
+		if rec.UnpairedAtMs > maxTs {
+			maxTs = rec.UnpairedAtMs
+		}
+	}
+	if nowMs <= maxTs {
+		nowMs = maxTs + 1
+	}
+	s.lastMonotonicMs = nowMs
+	return nowMs
+}
+
+func (s *TrustedClientStore) clearRevokedAndPendingLocked(norm string) {
+	if _, ok := s.revoked[norm]; ok {
+		delete(s.revoked, norm)
+		s.persistRevokedLocked()
+	}
+	if _, ok := s.pendingUnpairs[norm]; ok {
+		delete(s.pendingUnpairs, norm)
+		s.persistPendingUnpairsLocked()
+	}
 }
 
 const (
@@ -701,6 +785,22 @@ func HostRoomFilePath(stateDir string) string {
 
 func AuthorizedClientsFilePath(stateDir string) string {
 	return filepath.Join(stateDir, "authorized_clients.json")
+}
+
+func RevokedClientsFilePath(stateDir string) string {
+	return filepath.Join(stateDir, "revoked_clients.json")
+}
+
+func PendingUnpairsFilePath(stateDir string) string {
+	return filepath.Join(stateDir, "pending_unpairs.json")
+}
+
+func LoadPendingUnpairs(stateDir string) []PendingUnpairRecord {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		return nil
+	}
+	return readSortedPendingUnpairs(PendingUnpairsFilePath(dir), time.Now().UnixMilli())
 }
 
 func sanitizeRoomHostPrefix(rawHost string) string {
@@ -941,10 +1041,14 @@ func (s *TrustedClientStore) PinWithDeviceMeta(fp, deviceName, deviceType string
 	}
 	cleanName := SanitizeDeviceName(deviceName)
 	cleanType := NormalizeDeviceType(deviceType)
-	nowMs := time.Now().UnixMilli()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadRevokedFromDiskIfBackedLocked()
+	s.loadPendingFromDiskIfBackedLocked()
+	ts := s.nextMonotonicTimestampLocked()
+	_, hadRevoked := s.revoked[norm]
+	s.clearRevokedAndPendingLocked(norm)
 	existing, hasDyn := s.dynamic[norm]
 	isStatic := s.static[norm]
 	if hasDyn || isStatic {
@@ -957,11 +1061,14 @@ func (s *TrustedClientStore) PinWithDeviceMeta(fp, deviceName, deviceType string
 			existing.DeviceType = cleanType
 			changed = true
 		}
+		if hadRevoked {
+			existing.PairedAtMs = ts
+			changed = true
+		} else if changed && existing.PairedAtMs == 0 {
+			existing.PairedAtMs = ts
+		}
 		if changed {
 			existing.Fingerprint = norm
-			if existing.PairedAtMs == 0 {
-				existing.PairedAtMs = nowMs
-			}
 			s.dynamic[norm] = existing
 			s.persistDynamicLocked()
 		}
@@ -972,7 +1079,7 @@ func (s *TrustedClientStore) PinWithDeviceMeta(fp, deviceName, deviceType string
 		Fingerprint: norm,
 		Name:        cleanName,
 		DeviceType:  cleanType,
-		PairedAtMs:  nowMs,
+		PairedAtMs:  ts,
 	}
 	s.persistDynamicLocked()
 	return true
@@ -1030,25 +1137,432 @@ func (s *TrustedClientStore) TouchLastSeen(fp string) {
 }
 
 func (s *TrustedClientStore) Unpin(fp string) bool {
+	return s.UnpinWithOptions(fp, true)
+}
+
+func (s *TrustedClientStore) UnpinPassive(fp string) bool {
+	return s.UnpinWithOptions(fp, false)
+}
+
+func (s *TrustedClientStore) UnpinWithOptions(fp string, recordTombstone bool) bool {
 	norm := NormalizeFingerprint(fp)
 	if len(norm) != 64 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.dynamic[norm]; !ok {
+	var ts int64
+	if recordTombstone {
+		s.loadRevokedFromDiskIfBackedLocked()
+		s.loadPendingFromDiskIfBackedLocked()
+		ts = s.nextMonotonicTimestampLocked()
+	}
+	_, hadDyn := s.dynamic[norm]
+	if hadDyn {
+		delete(s.dynamic, norm)
+		s.persistDynamicLocked()
+	}
+	if recordTombstone {
+		if _, ok := s.pendingUnpairs[norm]; ok {
+			delete(s.pendingUnpairs, norm)
+			s.persistPendingUnpairsLocked()
+		}
+		s.pruneRevokedLocked(time.Now().UnixMilli())
+		s.revoked[norm] = RevokedClientRecord{
+			Fingerprint:  norm,
+			UnpairedAtMs: ts,
+		}
+		s.capRevokedLocked()
+		s.persistRevokedLocked()
+	}
+	return hadDyn
+}
+
+func (s *TrustedClientStore) RevokedClients() []RevokedClientRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.revoked) == 0 {
+		return nil
+	}
+	nowMs := time.Now().UnixMilli()
+	ttlMs := revokedClientTTL.Milliseconds()
+	out := make([]RevokedClientRecord, 0, len(s.revoked))
+	for _, rec := range s.revoked {
+		if rec.UnpairedAtMs <= 0 || nowMs-rec.UnpairedAtMs > ttlMs {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sortRevokedClientRecords(out)
+	return out
+}
+
+func (s *TrustedClientStore) IsRevoked(fp string) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
 		return false
 	}
-	delete(s.dynamic, norm)
-	s.persistDynamicLocked()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.revoked[norm]
+	if !ok || rec.UnpairedAtMs <= 0 {
+		return false
+	}
+	return time.Now().UnixMilli()-rec.UnpairedAtMs <= revokedClientTTL.Milliseconds()
+}
+
+func (s *TrustedClientStore) RecordPendingUnpair(clientFP, hostFP, deviceName string, unpairedAtMs int64) bool {
+	normCli := NormalizeFingerprint(clientFP)
+	if len(normCli) != 64 {
+		return false
+	}
+	normHost := NormalizeFingerprint(hostFP)
+	if len(normHost) != 64 {
+		normHost = ""
+	}
+	cleanName := SanitizeDeviceName(deviceName)
+	nowMs := time.Now().UnixMilli()
+	if unpairedAtMs <= 0 {
+		unpairedAtMs = nowMs
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadPendingFromDiskIfBackedLocked()
+	s.prunePendingUnpairsLocked(nowMs)
+	rec := PendingUnpairRecord{
+		ClientFingerprint: normCli,
+		HostFingerprint:   normHost,
+		DeviceName:        cleanName,
+		UnpairedAtMs:      unpairedAtMs,
+		ReceivedAtMs:      nowMs,
+	}
+	if prev, ok := s.pendingUnpairs[normCli]; ok {
+		if prev.UnpairedAtMs > rec.UnpairedAtMs {
+			rec.UnpairedAtMs = prev.UnpairedAtMs
+		}
+		if rec.HostFingerprint == "" {
+			rec.HostFingerprint = prev.HostFingerprint
+		}
+		if rec.DeviceName == "" {
+			rec.DeviceName = prev.DeviceName
+		}
+	}
+	s.pendingUnpairs[normCli] = rec
+	s.capPendingUnpairsLocked()
+	s.persistPendingUnpairsLocked()
 	return true
+}
+
+func (s *TrustedClientStore) HasPendingUnpair(clientFP string) bool {
+	norm := NormalizeFingerprint(clientFP)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	nowMs := time.Now().UnixMilli()
+	if path := s.pendingUnpairsFilePath(); path != "" {
+		for _, rec := range readSortedPendingUnpairs(path, nowMs) {
+			if rec.ClientFingerprint == norm {
+				return true
+			}
+		}
+		return false
+	}
+	rec, ok := s.pendingUnpairs[norm]
+	if !ok {
+		return false
+	}
+	return !isPendingUnpairExpired(rec, nowMs)
+}
+
+func (s *TrustedClientStore) PendingUnpairs() []PendingUnpairRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	nowMs := time.Now().UnixMilli()
+	if path := s.pendingUnpairsFilePath(); path != "" {
+		return readSortedPendingUnpairs(path, nowMs)
+	}
+	if len(s.pendingUnpairs) == 0 {
+		return nil
+	}
+	out := make([]PendingUnpairRecord, 0, len(s.pendingUnpairs))
+	for _, rec := range s.pendingUnpairs {
+		if isPendingUnpairExpired(rec, nowMs) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sortPendingUnpairRecords(out)
+	return out
+}
+
+func (s *TrustedClientStore) AckPendingUnpairs(clientFPs []string, maxUnpairedAtMs int64) bool {
+	if len(clientFPs) == 0 {
+		return false
+	}
+	targets := make(map[string]struct{}, len(clientFPs))
+	for _, raw := range clientFPs {
+		norm := NormalizeFingerprint(raw)
+		if len(norm) == 64 {
+			targets[norm] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadPendingFromDiskIfBackedLocked()
+	changed := false
+	for norm := range targets {
+		rec, ok := s.pendingUnpairs[norm]
+		if !ok {
+			continue
+		}
+		if maxUnpairedAtMs > 0 && rec.UnpairedAtMs > maxUnpairedAtMs {
+			continue
+		}
+		delete(s.pendingUnpairs, norm)
+		changed = true
+	}
+	if changed {
+		s.persistPendingUnpairsLocked()
+	}
+	return changed
+}
+
+func (s *TrustedClientStore) revokedFilePath() string {
+	if s.filePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.filePath), "revoked_clients.json")
+}
+
+func (s *TrustedClientStore) pendingUnpairsFilePath() string {
+	if s.filePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.filePath), "pending_unpairs.json")
+}
+
+func sortRevokedClientRecords(list []RevokedClientRecord) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].UnpairedAtMs != list[j].UnpairedAtMs {
+			return list[i].UnpairedAtMs > list[j].UnpairedAtMs
+		}
+		return list[i].Fingerprint < list[j].Fingerprint
+	})
+}
+
+func sortPendingUnpairRecords(list []PendingUnpairRecord) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].UnpairedAtMs != list[j].UnpairedAtMs {
+			return list[i].UnpairedAtMs > list[j].UnpairedAtMs
+		}
+		return list[i].ClientFingerprint < list[j].ClientFingerprint
+	})
+}
+
+func isPendingUnpairExpired(rec PendingUnpairRecord, nowMs int64) bool {
+	ref := rec.ReceivedAtMs
+	if ref <= 0 {
+		ref = rec.UnpairedAtMs
+	}
+	return ref <= 0 || nowMs-ref > pendingUnpairTTL.Milliseconds()
+}
+
+func readSortedPendingUnpairs(path string, nowMs int64) []PendingUnpairRecord {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var list []PendingUnpairRecord
+	if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
+		return nil
+	}
+	out := make([]PendingUnpairRecord, 0, len(list))
+	for _, rec := range list {
+		norm := NormalizeFingerprint(rec.ClientFingerprint)
+		if len(norm) != 64 || isPendingUnpairExpired(rec, nowMs) {
+			continue
+		}
+		rec.ClientFingerprint = norm
+		normHost := NormalizeFingerprint(rec.HostFingerprint)
+		if len(normHost) == 64 {
+			rec.HostFingerprint = normHost
+		} else {
+			rec.HostFingerprint = ""
+		}
+		rec.DeviceName = SanitizeDeviceName(rec.DeviceName)
+		out = append(out, rec)
+	}
+	sortPendingUnpairRecords(out)
+	return out
+}
+
+func (s *TrustedClientStore) loadRevokedFromDiskIfBackedLocked() {
+	if s.revokedFilePath() == "" {
+		return
+	}
+	s.revoked = make(map[string]RevokedClientRecord)
+	s.loadRevokedLocked()
+}
+
+func (s *TrustedClientStore) loadPendingFromDiskIfBackedLocked() {
+	if s.pendingUnpairsFilePath() == "" {
+		return
+	}
+	s.pendingUnpairs = make(map[string]PendingUnpairRecord)
+	s.loadPendingUnpairsLocked()
+}
+
+func (s *TrustedClientStore) loadRevokedLocked() {
+	path := s.revokedFilePath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var list []RevokedClientRecord
+	if json.Unmarshal(raw, &list) != nil {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	ttlMs := revokedClientTTL.Milliseconds()
+	for _, rec := range list {
+		norm := NormalizeFingerprint(rec.Fingerprint)
+		if len(norm) != 64 || rec.UnpairedAtMs <= 0 || nowMs-rec.UnpairedAtMs > ttlMs {
+			continue
+		}
+		if prev, ok := s.revoked[norm]; !ok || rec.UnpairedAtMs > prev.UnpairedAtMs {
+			s.revoked[norm] = RevokedClientRecord{
+				Fingerprint:  norm,
+				UnpairedAtMs: rec.UnpairedAtMs,
+			}
+		}
+	}
+	s.capRevokedLocked()
+}
+
+func (s *TrustedClientStore) loadPendingUnpairsLocked() {
+	path := s.pendingUnpairsFilePath()
+	if path == "" {
+		return
+	}
+	for _, rec := range readSortedPendingUnpairs(path, time.Now().UnixMilli()) {
+		if prev, ok := s.pendingUnpairs[rec.ClientFingerprint]; !ok || rec.UnpairedAtMs > prev.UnpairedAtMs {
+			s.pendingUnpairs[rec.ClientFingerprint] = rec
+		}
+	}
+	s.capPendingUnpairsLocked()
+}
+
+func (s *TrustedClientStore) pruneRevokedLocked(nowMs int64) {
+	ttlMs := revokedClientTTL.Milliseconds()
+	for k, rec := range s.revoked {
+		if rec.UnpairedAtMs <= 0 || nowMs-rec.UnpairedAtMs > ttlMs {
+			delete(s.revoked, k)
+		}
+	}
+}
+
+func (s *TrustedClientStore) capRevokedLocked() {
+	if len(s.revoked) <= maxRevokedClientRecords {
+		return
+	}
+	list := make([]RevokedClientRecord, 0, len(s.revoked))
+	for _, rec := range s.revoked {
+		list = append(list, rec)
+	}
+	sortRevokedClientRecords(list)
+	keep := make(map[string]RevokedClientRecord, maxRevokedClientRecords)
+	for _, rec := range list[:maxRevokedClientRecords] {
+		keep[rec.Fingerprint] = rec
+	}
+	s.revoked = keep
+}
+
+func (s *TrustedClientStore) prunePendingUnpairsLocked(nowMs int64) {
+	for k, rec := range s.pendingUnpairs {
+		if isPendingUnpairExpired(rec, nowMs) {
+			delete(s.pendingUnpairs, k)
+		}
+	}
+}
+
+func (s *TrustedClientStore) capPendingUnpairsLocked() {
+	if len(s.pendingUnpairs) <= maxPendingUnpairRecords {
+		return
+	}
+	list := make([]PendingUnpairRecord, 0, len(s.pendingUnpairs))
+	for _, rec := range s.pendingUnpairs {
+		list = append(list, rec)
+	}
+	sortPendingUnpairRecords(list)
+	keep := make(map[string]PendingUnpairRecord, maxPendingUnpairRecords)
+	for _, rec := range list[:maxPendingUnpairRecords] {
+		keep[rec.ClientFingerprint] = rec
+	}
+	s.pendingUnpairs = keep
+}
+
+func persistJSONStateFileLocked(path string, v any) {
+	if path == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	blob, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, blob, 0o600); err == nil {
+		_ = RestrictFileToServiceAdmins(tmpPath)
+		if rErr := os.Rename(tmpPath, path); rErr != nil {
+			_ = os.Remove(path)
+			_ = os.Rename(tmpPath, path)
+		}
+		_ = RestrictFileToServiceAdmins(path)
+	}
+}
+
+func (s *TrustedClientStore) persistRevokedLocked() {
+	path := s.revokedFilePath()
+	if path == "" {
+		return
+	}
+	list := make([]RevokedClientRecord, 0, len(s.revoked))
+	for _, rec := range s.revoked {
+		list = append(list, rec)
+	}
+	sortRevokedClientRecords(list)
+	persistJSONStateFileLocked(path, list)
+}
+
+func (s *TrustedClientStore) persistPendingUnpairsLocked() {
+	path := s.pendingUnpairsFilePath()
+	if path == "" {
+		return
+	}
+	list := make([]PendingUnpairRecord, 0, len(s.pendingUnpairs))
+	for _, rec := range s.pendingUnpairs {
+		list = append(list, rec)
+	}
+	sortPendingUnpairRecords(list)
+	persistJSONStateFileLocked(path, list)
 }
 
 func (s *TrustedClientStore) persistDynamicLocked() {
 	if s.filePath == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(s.filePath), 0o700)
 	list := make([]AuthorizedClientRecord, 0, len(s.dynamic))
 	for _, rec := range s.dynamic {
 		list = append(list, rec)
@@ -1059,14 +1573,5 @@ func (s *TrustedClientStore) persistDynamicLocked() {
 		}
 		return list[i].Fingerprint < list[j].Fingerprint
 	})
-	blob, _ := json.MarshalIndent(list, "", "  ")
-	tmpPath := s.filePath + ".tmp"
-	if err := os.WriteFile(tmpPath, blob, 0o600); err == nil {
-		_ = RestrictFileToServiceAdmins(tmpPath)
-		if rErr := os.Rename(tmpPath, s.filePath); rErr != nil {
-			_ = os.Remove(s.filePath)
-			_ = os.Rename(tmpPath, s.filePath)
-		}
-		_ = RestrictFileToServiceAdmins(s.filePath)
-	}
+	persistJSONStateFileLocked(s.filePath, list)
 }

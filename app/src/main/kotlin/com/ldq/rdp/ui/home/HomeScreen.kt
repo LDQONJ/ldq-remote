@@ -98,6 +98,7 @@ import com.freerdp.freerdpcore.services.LibFreeRDP
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.host.AndroidHostTunnelController
 import com.ldq.rdp.host.AndroidHostUiState
 import com.ldq.rdp.host.buildUnifiedAndroidDevices
 import com.ldq.rdp.input.RdpAccessibilityService
@@ -176,6 +177,15 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+private fun formatPeerUnpairedToast(names: List<String>): String {
+  val clean = names.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+  return when {
+    clean.isEmpty() -> "对方已解除配对，已自动移除设备"
+    clean.size == 1 -> "${clean.first()} 已解除配对，已自动移除"
+    else -> "${clean.take(2).joinToString("、")} 等 ${clean.size} 台设备已解除配对，已自动移除"
+  }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -267,6 +277,24 @@ fun HomeScreen(
   val hasActiveSession = activeSessions.isNotEmpty()
   val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
   val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
+  val unifiedVm = remember(
+    profiles,
+    hostStatuses,
+    liveSessionIds,
+    androidHostState.trustedClients,
+  ) {
+    buildUnifiedAndroidDevices(
+      profiles = profiles,
+      hostStatuses = hostStatuses,
+      activeSessionProfileId = activeSessions.firstOrNull()?.sessionId,
+      hasActiveSession = hasActiveSession,
+      trustedClients = androidHostState.trustedClients,
+      activeSessionProfileIds = liveSessionIds,
+    )
+  }
+  val matchedClientByProfileId = remember(unifiedVm) {
+    unifiedVm.devices.mapNotNull { item -> item.matchedClient?.let { item.profile.id to it } }.toMap()
+  }
 
   fun launchSessionForProfile(target: ConnectionProfile, isAlreadyLive: Boolean) {
     val existing = liveSessionById[target.id]
@@ -441,81 +469,134 @@ fun HomeScreen(
           syncProbeUiFlags()
         }
       }
+      var remainingSnapshotMap = snapshotMap
       if (snapshotMap.isNotEmpty()) {
-        val validIds = profiles.map { it.id }.toSet()
-        val fpSnapshot = localFingerprint
-        val nextStatuses = (hostStatuses + snapshotMap).filterKeys { it in validIds }
-        hostStatuses = nextStatuses
-        var updatedProfilesList: List<ConnectionProfile>? = null
-        val nextProfiles = profiles.map { p ->
+        val unpairedEntries = profiles.mapNotNull { p ->
           val st = snapshotMap[p.id]
-          val discoveredOs = normalizeHostOs(st?.hostOs)
-          val discoveredSW = st?.screenWidth?.coerceAtLeast(0) ?: 0
-          val discoveredSH = st?.screenHeight?.coerceAtLeast(0) ?: 0
-          val nextOs = discoveredOs.ifBlank { normalizeHostOs(p.hostOs) }
-          val nextSW = if (discoveredSW > 0 && discoveredSH > 0) discoveredSW else p.hostScreenWidth
-          val nextSH = if (discoveredSW > 0 && discoveredSH > 0) discoveredSH else p.hostScreenHeight
-          val switchedToAndroid = nextOs == "android" && normalizeHostOs(p.hostOs) != "android"
-          val nextAndroidMode = if (nextOs == "android") {
-            if (switchedToAndroid) AndroidResolutionPolicy.MODE_AUTO
-            else AndroidResolutionPolicy.normalizeMode(p.androidResolutionMode)
-          } else {
-            p.androidResolutionMode
+          if (st != null && st.peerUnpaired) p to st else null
+        }
+        var removedIds = emptySet<String>()
+        if (unpairedEntries.isNotEmpty()) {
+          val removedProfiles = withContext(Dispatchers.IO) {
+            unpairedEntries.flatMap { (p, st) ->
+              repository.removeProfilesByPeerFingerprints(
+                peerClientFp = p.peerClientFingerprint,
+                peerHostFp = p.peerCertFingerprint,
+                unpairedAtMs = st.peerUnpairedAtMs,
+              )
+            }.distinctBy { it.id }
           }
-          val (nextW, nextH) = if (nextOs == "android") {
-            if (nextAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
-              0 to 0
-            } else if (nextSW > 0 && nextSH > 0) {
-              AndroidResolutionPolicy.computeTierDimensions(nextSW, nextSH, nextAndroidMode)
+          if (removedProfiles.isNotEmpty()) {
+            removedIds = removedProfiles.map { it.id }.toSet()
+            for (removed in removedProfiles) {
+              RemoteSessionCoordinator.disconnectAndClose(context, removed.id)
+              val cliFp = matchedClientByProfileId[removed.id]?.fingerprint?.trim().orEmpty()
+                .ifBlank { removed.peerClientFingerprint.trim() }
+              if (cliFp.isNotBlank()) {
+                AndroidHostCoordinator.unpinTrustedClient(cliFp, passive = true, context = context)
+              }
+            }
+            profiles = profiles.filterNot { it.id in removedIds }
+            hostStatuses = hostStatuses - removedIds
+            wallpapers = wallpapers - removedIds
+            wallpaperErrors = wallpaperErrors - removedIds
+            if (detailProfileId in removedIds) {
+              editingDetailSection = null
+              kickFeedbackMessage = null
+              kickFeedbackIsError = false
+              detailProfileId = null
+            }
+            if (standaloneFileTransferProfileId in removedIds) {
+              standaloneFileTransferProfileId = null
+            }
+            if (pendingTakeoverProfile?.id in removedIds) {
+              pendingTakeoverProfile = null
+              pendingTakeoverControllers = emptyList()
+            }
+            Toast.makeText(
+              context,
+              formatPeerUnpairedToast(removedProfiles.map { it.name.ifBlank { "已配对设备" } }),
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+        }
+        remainingSnapshotMap = snapshotMap - removedIds
+        if (remainingSnapshotMap.isNotEmpty()) {
+          val validIds = profiles.map { it.id }.toSet()
+          val fpSnapshot = localFingerprint
+          val nextStatuses = (hostStatuses + remainingSnapshotMap).filterKeys { it in validIds }
+          hostStatuses = nextStatuses
+          var updatedProfilesList: List<ConnectionProfile>? = null
+          val nextProfiles = profiles.map { p ->
+            val st = remainingSnapshotMap[p.id]
+            val discoveredOs = normalizeHostOs(st?.hostOs)
+            val discoveredSW = st?.screenWidth?.coerceAtLeast(0) ?: 0
+            val discoveredSH = st?.screenHeight?.coerceAtLeast(0) ?: 0
+            val nextOs = discoveredOs.ifBlank { normalizeHostOs(p.hostOs) }
+            val nextSW = if (discoveredSW > 0 && discoveredSH > 0) discoveredSW else p.hostScreenWidth
+            val nextSH = if (discoveredSW > 0 && discoveredSH > 0) discoveredSH else p.hostScreenHeight
+            val switchedToAndroid = nextOs == "android" && normalizeHostOs(p.hostOs) != "android"
+            val nextAndroidMode = if (nextOs == "android") {
+              if (switchedToAndroid) AndroidResolutionPolicy.MODE_AUTO
+              else AndroidResolutionPolicy.normalizeMode(p.androidResolutionMode)
+            } else {
+              p.androidResolutionMode
+            }
+            val (nextW, nextH) = if (nextOs == "android") {
+              if (nextAndroidMode == AndroidResolutionPolicy.MODE_AUTO) {
+                0 to 0
+              } else if (nextSW > 0 && nextSH > 0) {
+                AndroidResolutionPolicy.computeTierDimensions(nextSW, nextSH, nextAndroidMode)
+              } else {
+                p.width to p.height
+              }
             } else {
               p.width to p.height
             }
-          } else {
-            p.width to p.height
-          }
-          val isStreamOnly = nextOs == "darwin" || nextOs == "android"
-          val nextProto = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
-          if (normalizeHostOs(p.hostOs) != nextOs ||
-            p.sessionProtocol != nextProto ||
-            p.hostScreenWidth != nextSW ||
-            p.hostScreenHeight != nextSH ||
-            p.androidResolutionMode != nextAndroidMode ||
-            p.width != nextW ||
-            p.height != nextH
-          ) {
-            p.copy(
-              hostOs = nextOs,
-              hostScreenWidth = nextSW,
-              hostScreenHeight = nextSH,
-              androidResolutionMode = nextAndroidMode,
-              sessionProtocol = nextProto,
-              width = nextW,
-              height = nextH,
-              useVirtualDisplay = if (switchedToAndroid) false else p.useVirtualDisplay,
-              privacyScreen = if (switchedToAndroid) false else p.privacyScreen,
-              autoUnlockWindows = if (switchedToAndroid) false else p.autoUnlockWindows,
-              lockOnDisconnect = if (switchedToAndroid) false else p.lockOnDisconnect,
-              androidKeepUnlocked = if (nextOs != "android" || switchedToAndroid) false else p.androidKeepUnlocked,
-              androidDimScreen = if (nextOs != "android" || switchedToAndroid) false else p.androidDimScreen,
-              touchInputMode = if (switchedToAndroid) TouchInputMode.DIRECT_TOUCH else p.touchInputMode,
-            )
-          } else {
-            p
-          }
-        }
-        if (nextProfiles != profiles) {
-          profiles = nextProfiles
-          updatedProfilesList = nextProfiles
-        }
-        withContext(Dispatchers.IO) {
-          val resolvedFp = fpSnapshot.ifBlank {
-            repository.readCachedClientFingerprint().ifBlank {
-              TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
+            val isStreamOnly = nextOs == "darwin" || nextOs == "android"
+            val nextProto = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
+            if (normalizeHostOs(p.hostOs) != nextOs ||
+              p.sessionProtocol != nextProto ||
+              p.hostScreenWidth != nextSW ||
+              p.hostScreenHeight != nextSH ||
+              p.androidResolutionMode != nextAndroidMode ||
+              p.width != nextW ||
+              p.height != nextH
+            ) {
+              p.copy(
+                hostOs = nextOs,
+                hostScreenWidth = nextSW,
+                hostScreenHeight = nextSH,
+                androidResolutionMode = nextAndroidMode,
+                sessionProtocol = nextProto,
+                width = nextW,
+                height = nextH,
+                useVirtualDisplay = if (switchedToAndroid) false else p.useVirtualDisplay,
+                privacyScreen = if (switchedToAndroid) false else p.privacyScreen,
+                autoUnlockWindows = if (switchedToAndroid) false else p.autoUnlockWindows,
+                lockOnDisconnect = if (switchedToAndroid) false else p.lockOnDisconnect,
+                androidKeepUnlocked = if (nextOs != "android" || switchedToAndroid) false else p.androidKeepUnlocked,
+                androidDimScreen = if (nextOs != "android" || switchedToAndroid) false else p.androidDimScreen,
+                touchInputMode = if (switchedToAndroid) TouchInputMode.DIRECT_TOUCH else p.touchInputMode,
+              )
+            } else {
+              p
             }
           }
-          repository.saveCachedHostStatuses(nextStatuses, resolvedFp)
-          if (updatedProfilesList != null) {
-            repository.saveProfiles(updatedProfilesList)
+          if (nextProfiles != profiles) {
+            profiles = nextProfiles
+            updatedProfilesList = nextProfiles
+          }
+          withContext(Dispatchers.IO) {
+            val resolvedFp = fpSnapshot.ifBlank {
+              repository.readCachedClientFingerprint().ifBlank {
+                TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
+              }
+            }
+            repository.saveCachedHostStatuses(nextStatuses, resolvedFp)
+            if (updatedProfilesList != null) {
+              repository.saveProfiles(updatedProfilesList)
+            }
           }
         }
       }
@@ -524,7 +605,7 @@ fun HomeScreen(
       // missing a valid thumbnail on disk or reporting a new wallpaper hash.
       val nowMs = System.currentTimeMillis()
       val syncTasks = targetProfiles.mapNotNull { p ->
-        val st = snapshotMap[p.id] ?: return@mapNotNull null
+        val st = remainingSnapshotMap[p.id] ?: return@mapNotNull null
         val activeNow = p.id in liveSessionIds
         if (!st.online || activeNow) return@mapNotNull null
         if (p.tunnelToken.isBlank() || (p.transportMode == TransportMode.RELAY_ONLY && !p.hasConfiguredRelayServer())) return@mapNotNull null
@@ -729,10 +810,30 @@ fun HomeScreen(
     if (hostProfileSyncSeq > 0L) {
       val reloaded = repository.loadProfiles()
       profiles = reloaded
+      val validReloadedIds = reloaded.map { it.id }.toSet()
+      if (detailProfileId != null && detailProfileId !in validReloadedIds) {
+        editingDetailSection = null
+        kickFeedbackMessage = null
+        kickFeedbackIsError = false
+        detailProfileId = null
+      }
+      if (standaloneFileTransferProfileId != null && standaloneFileTransferProfileId !in validReloadedIds) {
+        standaloneFileTransferProfileId = null
+      }
+      if (pendingTakeoverProfile != null && pendingTakeoverProfile?.id !in validReloadedIds) {
+        pendingTakeoverProfile = null
+        pendingTakeoverControllers = emptyList()
+      }
       relayPoolState = repository.loadRelayPoolState()
-      hostStatuses = repository.loadCachedHostStatuses(reloaded.map { it.id }.toSet(), localFingerprint)
+      hostStatuses = repository.loadCachedHostStatuses(validReloadedIds, localFingerprint)
       coroutineScope.launch { reloadCachedWallpapers(reloaded) }
       triggerProbeAndWallpaperSync(reloaded, forceImmediate = true)
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    AndroidHostCoordinator.peerUnpairedEvents.collect { names ->
+      Toast.makeText(context, formatPeerUnpairedToast(names), Toast.LENGTH_LONG).show()
     }
   }
 
@@ -819,25 +920,6 @@ fun HomeScreen(
       )
     }
     Unit
-  }
-
-  val unifiedVm = remember(
-    profiles,
-    hostStatuses,
-    liveSessionIds,
-    androidHostState.trustedClients,
-  ) {
-    buildUnifiedAndroidDevices(
-      profiles = profiles,
-      hostStatuses = hostStatuses,
-      activeSessionProfileId = activeSessions.firstOrNull()?.sessionId,
-      hasActiveSession = hasActiveSession,
-      trustedClients = androidHostState.trustedClients,
-      activeSessionProfileIds = liveSessionIds,
-    )
-  }
-  val matchedClientByProfileId = remember(unifiedVm) {
-    unifiedVm.devices.mapNotNull { item -> item.matchedClient?.let { item.profile.id to it } }.toMap()
   }
 
   if (showSettingsScreen) {
@@ -1270,13 +1352,13 @@ fun HomeScreen(
                   verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                   Text(
-                    text = "仅可控制本机（旧版单向） ${unifiedVm.legacyTrustedClients.size}",
+                    text = "旧版被控列表 ${unifiedVm.legacyTrustedClients.size}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = TextMuted,
                   )
                   Text(
-                    text = "重新配对一次后自动合并到上方列表",
+                    text = "更新版本并重新配对后将移动至上方统一设备列表",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,
                   )
@@ -1495,14 +1577,26 @@ fun HomeScreen(
         }
       },
       onDelete = {
-        val nextList = profiles.filterNot { it.id == currentDetail.id }
-        val nextStatuses = hostStatuses - currentDetail.id
-        repository.deleteWallpaper(currentDetail.id)
+        val targetProfile = currentDetail
+        val matchedCliFp = matchedClient?.fingerprint?.trim().orEmpty()
+          .ifBlank { targetProfile.peerClientFingerprint.trim() }
+        val matchedPairedAtMs = matchedClient?.pairedAtMs ?: 0L
+        val unpairedAtMs = maxOf(
+          System.currentTimeMillis(),
+          if (matchedPairedAtMs > 0L) matchedPairedAtMs + 1L else 0L,
+        )
+        val cachedLocalHostFp = androidHostState.fingerprint.trim()
+
+        RemoteSessionCoordinator.disconnectAndClose(context, targetProfile.id)
+
+        val nextList = profiles.filterNot { it.id == targetProfile.id }
+        val nextStatuses = hostStatuses - targetProfile.id
+        repository.deleteWallpaper(targetProfile.id)
         coroutineScope.launch(Dispatchers.IO) {
           repository.saveCachedHostStatuses(nextStatuses, localFingerprint)
         }
-        wallpapers = wallpapers - currentDetail.id
-        wallpaperErrors = wallpaperErrors - currentDetail.id
+        wallpapers = wallpapers - targetProfile.id
+        wallpaperErrors = wallpaperErrors - targetProfile.id
         hostStatuses = nextStatuses
         profiles = nextList
         repository.saveProfiles(nextList)
@@ -1510,6 +1604,28 @@ fun HomeScreen(
         kickFeedbackMessage = null
         kickFeedbackIsError = false
         detailProfileId = null
+
+        if (targetProfile.transportMode != TransportMode.DIRECT_TCP &&
+          targetProfile.peerCertFingerprint.trim().length == 64 &&
+          targetProfile.tunnelToken.isNotBlank()
+        ) {
+          coroutineScope.launch(Dispatchers.IO) {
+            val mgr = TunnelClientManager()
+            val resolvedLocalHostFp = cachedLocalHostFp.ifBlank {
+              val hostDir = AndroidHostTunnelController.resolveHostStateDirPath(context)
+              if (hostDir.isNotBlank()) mgr.getHostConfig(hostDir, "").getOrNull()?.fingerprint.orEmpty() else ""
+            }
+            mgr.unpairRemotePeer(
+              profile = targetProfile,
+              identityDir = tunnelIdentityDir,
+              localHostFingerprint = resolvedLocalHostFp,
+              unpairedAtMs = unpairedAtMs,
+            )
+          }
+        }
+        if (matchedCliFp.isNotBlank()) {
+          AndroidHostCoordinator.unpinTrustedClient(matchedCliFp, passive = false, context = context)
+        }
       },
     )
 

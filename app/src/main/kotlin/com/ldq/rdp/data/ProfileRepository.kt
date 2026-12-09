@@ -289,6 +289,7 @@ class ProfileRepository(
               relayPoolIds = relayPoolIds,
               peerCertFingerprint = obj.optString("peerCertFingerprint", ""),
               peerClientFingerprint = obj.optString("peerClientFingerprint", ""),
+              peerPairedAtMs = obj.optLong("peerPairedAtMs", 0L).coerceAtLeast(0L),
               directCertFingerprint = obj.optString("directCertFingerprint", ""),
               wallpaperHash = obj.optString("wallpaperHash", ""),
               usePointerCapture = obj.optBoolean("usePointerCapture", true),
@@ -398,6 +399,9 @@ class ProfileRepository(
           }
           put("peerCertFingerprint", profile.peerCertFingerprint)
           put("peerClientFingerprint", profile.peerClientFingerprint)
+          if (profile.peerPairedAtMs > 0L) {
+            put("peerPairedAtMs", profile.peerPairedAtMs)
+          }
           put("directCertFingerprint", profile.directCertFingerprint)
           put("wallpaperHash", profile.wallpaperHash)
           put("usePointerCapture", profile.usePointerCapture)
@@ -702,8 +706,32 @@ class ProfileRepository(
       hostOs = peerHost.hostOs,
       screenWidth = peerHost.screenWidth,
       screenHeight = peerHost.screenHeight,
+      pairedAtMs = peerHost.pairedAtMs,
     )
     return upsertPairedProfile(synthetic)
+  }
+
+  fun removeProfilesByPeerFingerprints(
+    peerClientFp: String,
+    peerHostFp: String,
+    unpairedAtMs: Long = 0L,
+  ): List<ConnectionProfile> = synchronized(profileIoLock) {
+    val existing = loadProfiles()
+    if (existing.isEmpty()) return@synchronized emptyList()
+    val (kept, removed) = filterProfilesForPeerUnpair(
+      existing = existing,
+      peerClientFp = peerClientFp,
+      peerHostFp = peerHostFp,
+      unpairedAtMs = unpairedAtMs,
+    )
+    if (removed.isEmpty()) return@synchronized emptyList()
+    saveProfiles(kept)
+    removed.forEach { deleteWallpaper(it.id) }
+    val removedIds = removed.map { it.id }.toSet()
+    val fp = readCachedClientFingerprint()
+    val cached = loadCachedHostStatuses(kept.map { it.id }.toSet(), fp).filterKeys { it !in removedIds }
+    saveCachedHostStatuses(cached, fp)
+    removed
   }
 
   fun upsertPairedProfile(paired: PairHostResult): List<ConnectionProfile> = synchronized(profileIoLock) {
@@ -943,6 +971,36 @@ class ProfileRepository(
     private const val KEY_MUTE_WHEN_UNFOCUSED = "muteWhenUnfocused"
     private const val DEFAULT_MUTE_WHEN_UNFOCUSED = true
 
+    internal fun filterProfilesForPeerUnpair(
+      existing: List<ConnectionProfile>,
+      peerClientFp: String,
+      peerHostFp: String,
+      unpairedAtMs: Long = 0L,
+    ): Pair<List<ConnectionProfile>, List<ConnectionProfile>> {
+      val normCli = peerClientFp.trim().uppercase().takeIf { it.length == 64 }.orEmpty()
+      val normHost = peerHostFp.trim().uppercase().takeIf { it.length == 64 }.orEmpty()
+      if ((normCli.isEmpty() && normHost.isEmpty()) || existing.isEmpty()) {
+        return existing to emptyList()
+      }
+      val kept = mutableListOf<ConnectionProfile>()
+      val removed = mutableListOf<ConnectionProfile>()
+      for (p in existing) {
+        val pCli = p.peerClientFingerprint.trim().uppercase()
+        val pHost = p.peerCertFingerprint.trim().uppercase()
+        var matched = (normHost.isNotEmpty() && pHost == normHost) ||
+          (normCli.isNotEmpty() && pCli == normCli)
+        if (matched && unpairedAtMs > 0L && p.peerPairedAtMs > 0L && unpairedAtMs <= p.peerPairedAtMs) {
+          matched = false
+        }
+        if (matched) {
+          removed.add(p)
+        } else {
+          kept.add(p)
+        }
+      }
+      return kept to removed
+    }
+
     internal fun encodeMuteWhenUnfocusedJson(profile: com.ldq.rdp.model.ConnectionProfile): String =
       "{\"$KEY_MUTE_WHEN_UNFOCUSED\":${profile.muteWhenUnfocused}}"
 
@@ -1162,6 +1220,7 @@ class ProfileRepository(
       if (matchIdx >= 0) {
         val prev = existing[matchIdx]
         val nextPeerCliFp = peerCliFp ?: prev.peerClientFingerprint.trim().uppercase().takeIf { it.length == 64 }.orEmpty()
+        val nextPeerPairedAtMs = if (paired.pairedAtMs > 0L) paired.pairedAtMs else prev.peerPairedAtMs
         val resolvedHostOs = pairedHostOs.ifBlank { normalizeHostOs(prev.hostOs) }
         val isMacOs = resolvedHostOs == "darwin"
         val isAndroidOs = resolvedHostOs == "android"
@@ -1223,6 +1282,7 @@ class ProfileRepository(
           relayServers = if (pairedEntries.isNotEmpty()) pairedEntries else prev.relayServers,
           peerCertFingerprint = hostFp,
           peerClientFingerprint = nextPeerCliFp,
+          peerPairedAtMs = nextPeerPairedAtMs,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
           useVirtualDisplay = if (isAndroidOs) false else prev.useVirtualDisplay,
           privacyScreen = if (isAndroidOs) false else prev.privacyScreen,
@@ -1262,6 +1322,7 @@ class ProfileRepository(
         relayServers = pairedEntries,
         peerCertFingerprint = hostFp,
         peerClientFingerprint = peerCliFp.orEmpty(),
+        peerPairedAtMs = paired.pairedAtMs.coerceAtLeast(0L),
         wallpaperHash = paired.wallpaperHash,
         useVirtualDisplay = !isCreatedAndroid,
         privacyScreen = !isCreatedMacOs && !isCreatedAndroid,

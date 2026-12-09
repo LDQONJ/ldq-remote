@@ -1926,6 +1926,7 @@ inline std::string normalizeSessionEndedReason(const std::string& reason) {
   if (reason == "consent_timeout") return "consent_timeout";
   if (reason == "host_locked") return "host_locked";
   if (reason == "control_denied") return "control_denied";
+  if (reason == "peer_unpaired") return "peer_unpaired";
   return "kicked";
 }
 
@@ -1968,6 +1969,9 @@ inline std::string formatSessionEndedMessage(const std::string& reason, const st
   }
   if (norm == "control_denied") {
     return !by.empty() ? (by + " 未允许你控制此设备") : "对方未允许你控制此设备";
+  }
+  if (norm == "peer_unpaired") {
+    return !by.empty() ? (by + " 已解除与本机的配对，连接已断开") : "对方已解除与本机的配对，连接已断开";
   }
   return !by.empty() ? ("当前远控已被 " + by + " 远程断开") : "当前远控已被远程断开";
 }

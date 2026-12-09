@@ -69,6 +69,7 @@ type DashboardSnapshot struct {
 	DefaultPairRelayIDs []string                      `json:"defaultPairRelayIds"`
 	HostSyncPending     bool                          `json:"hostSyncPending,omitempty"`
 	BidirectionalPaired bool                          `json:"bidirectionalPaired,omitempty"`
+	PeerUnpairedNames   []string                      `json:"peerUnpairedNames,omitempty"`
 	RecentLogs          []string                      `json:"recentLogs"`
 }
 
@@ -126,8 +127,9 @@ type App struct {
 	focusedSessionID string
 	standaloneFile   *standaloneFileSession
 	stateDirOverride string
-	clientDialFn     func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
-	clientLaunchRdp  func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
+	clientDialFn       func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
+	clientLaunchRdp    func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
+	unpairRemotePeerFn func(context.Context, tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error)
 
 	hostStateMu          sync.Mutex
 	hostStatusesLoaded   bool
@@ -532,6 +534,9 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		if a.maybeConsumeBidirectionalPairing(snap.Pairing) {
 			snap.BidirectionalPaired = true
 		}
+		if names := a.maybeConsumePendingUnpairs(st.PendingUnpairs, false, ""); len(names) > 0 {
+			snap.PeerUnpairedNames = names
+		}
 		go a.syncLocalClientFingerprintToServiceOnce()
 		a.recordRedactedSecretFlags(st.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
 		a.recordRedactedRelayFlags(st.SecretsRedacted, snap.Config.RelayServers)
@@ -559,6 +564,9 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 			if lines, err := tunnel.ReadLastLogLines(snap.LogPath, 120); err == nil {
 				snap.RecentLogs = lines
 			}
+		}
+		if names := a.maybeConsumePendingUnpairs(nil, true, snap.StateDir); len(names) > 0 {
+			snap.PeerUnpairedNames = names
 		}
 		a.recordRedactedSecretFlags(snap.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
 		a.recordRedactedRelayFlags(snap.SecretsRedacted, snap.Config.RelayServers)
@@ -1522,6 +1530,77 @@ func (a *App) syncLocalClientFingerprintToServiceOnce() {
 		a.lastSyncedClientFP = normFP
 		a.cachedPairMu.Unlock()
 	}
+}
+
+func (a *App) maybeConsumePendingUnpairs(pipePending []tunnel.PendingUnpairRecord, fromOffline bool, stateDirHint string) []string {
+	pending := pipePending
+	localStoreDir := ""
+	if fromOffline {
+		if strings.TrimSpace(a.stateDirOverride) != "" {
+			localStoreDir = a.stateDirOverride
+		} else {
+			localStoreDir = strings.TrimSpace(stateDirHint)
+		}
+		if localStoreDir != "" && len(pending) == 0 {
+			pending = tunnel.LoadPendingUnpairs(localStoreDir)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	var removedNames []string
+	seenNames := make(map[string]struct{}, len(pending))
+	ackFPs := make([]string, 0, len(pending))
+	var maxUnpairedMs int64
+
+	for _, rec := range pending {
+		cliFP := tunnel.NormalizeFingerprint(rec.ClientFingerprint)
+		hostFP := tunnel.NormalizeFingerprint(rec.HostFingerprint)
+		if len(cliFP) != 64 && len(hostFP) != 64 {
+			continue
+		}
+		if len(cliFP) == 64 {
+			ackFPs = append(ackFPs, cliFP)
+		}
+		if rec.UnpairedAtMs > maxUnpairedMs {
+			maxUnpairedMs = rec.UnpairedAtMs
+		}
+		removed := a.applyPassiveUnpair(func(p RemoteHostProfile) bool {
+			pCli := tunnel.NormalizeFingerprint(p.PeerClientFingerprint)
+			pHost := tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
+			return (len(hostFP) == 64 && pHost == hostFP) || (len(cliFP) == 64 && pCli == cliFP)
+		}, rec.UnpairedAtMs)
+		for _, rp := range removed {
+			name := strings.TrimSpace(rp.Name)
+			if name == "" {
+				name = strings.TrimSpace(rec.DeviceName)
+			}
+			if name == "" {
+				name = firstNonEmptyStr(strings.TrimSpace(rp.TunnelRoom), "已配对设备")
+			}
+			if _, dup := seenNames[name]; !dup {
+				seenNames[name] = struct{}{}
+				removedNames = append(removedNames, name)
+			}
+		}
+	}
+
+	if len(ackFPs) > 0 {
+		if fromOffline {
+			if localStoreDir != "" && isDirWritableForClient(localStoreDir) {
+				store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(localStoreDir), nil)
+				_ = store.AckPendingUnpairs(ackFPs, maxUnpairedMs)
+			}
+		} else if strings.TrimSpace(a.pipeName) != "" {
+			_, _ = a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{
+				Action:          tunnel.PipeActionAckPendingUnpairs,
+				Fingerprints:    ackFPs,
+				MaxUnpairedAtMs: maxUnpairedMs,
+			}, 1200*time.Millisecond)
+		}
+	}
+	return removedNames
 }
 
 func (a *App) maybeConsumeBidirectionalPairing(st *tunnel.PairingStatusReply) bool {

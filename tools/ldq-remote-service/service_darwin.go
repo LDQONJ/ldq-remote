@@ -990,6 +990,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		TokenConfigured:       strings.TrimSpace(cfg.Token) != "",
 		ServerTokenConfigured: strings.TrimSpace(cfg.ServerToken) != "",
 		AuthorizedClients:     BuildAuthorizedClientList(cfg),
+		PendingUnpairs:        LoadPendingUnpairs(cfg.StateDir),
 		Pairing:               pairing,
 		ExtendDisplay:         extendStatus,
 		ActiveFilePeers:       activeFilePeers,
@@ -1074,7 +1075,7 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		}
 		curCfg, cfgPath := h.currentConfig()
 		store := NewTrustedClientStore(AuthorizedClientsFilePath(curCfg.StateDir), curCfg.AllowClients)
-		removedDyn := store.Unpin(targetFP)
+		removedDyn := store.UnpinWithOptions(targetFP, !req.SkipTombstone)
 		removedStatic := false
 		filtered := make([]string, 0, len(curCfg.AllowClients))
 		for _, fp := range curCfg.AllowClients {
@@ -1091,13 +1092,18 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 			h.cfg = curCfg
 			h.mu.Unlock()
 			h.triggerReload()
-		} else if removedDyn {
+		} else if removedDyn || !req.SkipTombstone {
 			if host := h.getActiveHost(); host != nil {
 				host.SyncTrustedClients()
 			}
 		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionAckPendingUnpairs:
+		curCfg, _ := h.currentConfig()
+		executeServiceAckPendingUnpairs(curCfg, h.getActiveHost(), req)
+		return PipeResponse{OK: true}
 
 	case PipeActionRenameClient:
 		targetFP := NormalizeFingerprint(req.Fingerprint)

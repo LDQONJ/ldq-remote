@@ -22,6 +22,7 @@ const (
 	QuicAppErrSessionTakenOver quic.ApplicationErrorCode = 0x4C52
 	QuicAppErrSessionKicked    quic.ApplicationErrorCode = 0x4C53
 	QuicAppErrControlDenied    quic.ApplicationErrorCode = 0x4C54
+	QuicAppErrPeerUnpaired     quic.ApplicationErrorCode = 0x4C55
 	HostUpdatingReason                                   = "host_updating"
 	SessionEndedReasonTakenOver       = "taken_over"
 	SessionEndedReasonKicked          = "kicked"
@@ -29,6 +30,7 @@ const (
 	SessionEndedReasonConsentTimeout  = "consent_timeout"
 	SessionEndedReasonHostLocked      = "host_locked"
 	SessionEndedReasonControlDenied   = "control_denied"
+	SessionEndedReasonPeerUnpaired    = "peer_unpaired"
 
 	streamTypeTCP             byte = 1
 	streamTypeAuthPing        byte = 2
@@ -113,6 +115,8 @@ func normalizeSessionEndedReason(reason string) string {
 		return SessionEndedReasonHostLocked
 	case SessionEndedReasonControlDenied:
 		return SessionEndedReasonControlDenied
+	case SessionEndedReasonPeerUnpaired:
+		return SessionEndedReasonPeerUnpaired
 	case SessionEndedReasonKicked:
 		return SessionEndedReasonKicked
 	default:
@@ -193,6 +197,8 @@ func isSessionEndedQUICError(err error) (reason, by string, ok bool) {
 		reason = SessionEndedReasonKicked
 	case QuicAppErrControlDenied:
 		reason = SessionEndedReasonControlDenied
+	case QuicAppErrPeerUnpaired:
+		reason = SessionEndedReasonPeerUnpaired
 	default:
 		return "", "", false
 	}
@@ -227,12 +233,23 @@ func (c countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// closeQUICStreamBothHalves closes the send half (FIN) and cancels the receive half
+// (STOP_SENDING if not already at EOF) so quic-go always removes the stream from its
+// stream map and replenishes MAX_STREAMS credit even on early or error exits.
+func closeQUICStreamBothHalves(st *quic.Stream) {
+	if st == nil {
+		return
+	}
+	st.CancelRead(0)
+	_ = st.Close()
+}
+
 func proxyStreamTCP(stream *quic.Stream, tcpConn net.Conn) {
 	proxyStreamTCPWithCounters(stream, tcpConn, nil, nil)
 }
 
 func proxyStreamTCPWithCounters(stream *quic.Stream, tcpConn net.Conn, onRx, onTx func(uint64)) {
-	defer stream.Close()
+	defer closeQUICStreamBothHalves(stream)
 	defer tcpConn.Close()
 
 	var wg sync.WaitGroup

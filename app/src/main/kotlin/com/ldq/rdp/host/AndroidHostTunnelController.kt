@@ -18,6 +18,8 @@ import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayServerEntry
+import com.ldq.rdp.rdp.RemoteSessionCoordinator
+import com.ldq.rdp.tunnel.HostPendingUnpair
 import com.ldq.rdp.tunnel.HostStartResult
 import com.ldq.rdp.tunnel.HostStreamConsentEvent
 import com.ldq.rdp.tunnel.TunnelClientManager
@@ -297,12 +299,12 @@ internal object AndroidHostTunnelController {
     }
   }
 
-  fun unpinTrustedClientNow(context: Context?, fp: String) {
+  fun unpinTrustedClientNow(context: Context?, fp: String, passive: Boolean = false) {
     executeTrustedClientMutation(
       context = context,
       errFallback = "移除授权设备失败",
-      onlineCall = { h -> tunnelManager.hostUnpinClient(h, fp) },
-      offlineCall = { dir -> tunnelManager.hostUnpinClientOffline(dir, fp) },
+      onlineCall = { h -> tunnelManager.hostUnpinClient(h, fp, passive = passive) },
+      offlineCall = { dir -> tunnelManager.hostUnpinClientOffline(dir, fp, passive = passive) },
     )
   }
 
@@ -329,6 +331,7 @@ internal object AndroidHostTunnelController {
     if (h > 0L) return
     val stateDir = resolveHostStateDirPath(context)
     tunnelManager.hostListTrustedClients(stateDir).onSuccess { action ->
+      consumePendingUnpairsIfNeeded(context.applicationContext, action.pendingUnpairs, handle = 0L)
       AndroidHostCoordinator.publishState { it.copy(trustedClients = action.trustedClients) }
     }
   }
@@ -377,7 +380,7 @@ internal object AndroidHostTunnelController {
     }
   }
 
-  private fun resolveHostStateDirPath(context: Context?): String {
+  internal fun resolveHostStateDirPath(context: Context?): String {
     val cached = hostStateDirPath.trim()
     if (cached.isNotEmpty()) return cached
     return context?.let { File(it.applicationContext.filesDir, "ldq-host").absolutePath }.orEmpty()
@@ -552,6 +555,60 @@ internal object AndroidHostTunnelController {
     }
   }
 
+  private fun consumePendingUnpairsIfNeeded(
+    appCtx: Context,
+    pendingUnpairs: List<HostPendingUnpair>,
+    handle: Long,
+  ) {
+    if (pendingUnpairs.isEmpty()) return
+    runCatching {
+      val repo = ProfileRepository(appCtx)
+      val ackFps = linkedSetOf<String>()
+      var maxUnpairedAtMs = 0L
+      val removedProfiles = mutableListOf<com.ldq.rdp.model.ConnectionProfile>()
+      for (item in pendingUnpairs) {
+        val cliFp = item.clientFingerprint.trim().uppercase()
+        if (cliFp.isNotEmpty()) {
+          ackFps.add(cliFp)
+        }
+        if (item.unpairedAtMs > maxUnpairedAtMs) {
+          maxUnpairedAtMs = item.unpairedAtMs
+        }
+        val removed = repo.removeProfilesByPeerFingerprints(
+          peerClientFp = item.clientFingerprint,
+          peerHostFp = item.hostFingerprint,
+          unpairedAtMs = item.unpairedAtMs,
+        )
+        removedProfiles.addAll(removed)
+      }
+      val distinctRemoved = removedProfiles.distinctBy { it.id }
+      if (distinctRemoved.isNotEmpty()) {
+        Handler(Looper.getMainLooper()).post {
+          for (p in distinctRemoved) {
+            runCatching { RemoteSessionCoordinator.disconnectAndClose(appCtx, p.id) }
+          }
+        }
+      }
+      if (ackFps.isNotEmpty()) {
+        val stateDir = resolveHostStateDirPath(appCtx)
+        tunnelManager.hostAckPendingUnpairs(
+          handle = handle,
+          stateDir = stateDir,
+          fingerprints = ackFps.toList(),
+          maxUnpairedAtMs = maxUnpairedAtMs,
+        )
+      }
+      if (distinctRemoved.isNotEmpty()) {
+        AndroidHostCoordinator.notifyProfilesUpdated()
+        AndroidHostCoordinator.emitPeerUnpaired(
+          distinctRemoved.map { it.name.ifBlank { "已配对设备" } },
+        )
+      }
+    }.onFailure {
+      Log.w(TAG, "consumePendingUnpairs failed: ${it.message}")
+    }
+  }
+
   private fun startStatusPollingLoop(appCtx: Context, handle: Long) {
     statusPollJob?.cancel()
     statusPollJob = scope.launch {
@@ -559,6 +616,7 @@ internal object AndroidHostTunnelController {
         val statusRes = tunnelManager.getHostStatus(handle)
         statusRes.onSuccess { st ->
           consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
+          consumePendingUnpairsIfNeeded(appCtx, st.pendingUnpairs, handle)
           AndroidHostCoordinator.publishState { prev ->
             prev.copy(
               running = st.running,

@@ -2434,6 +2434,7 @@ private fun RemoteSessionScreen(
             "consent_timeout" -> "请求超时"
             "host_locked" -> "设备锁屏"
             "control_denied" -> "未允许控制"
+            "peer_unpaired" -> "配对已解除"
             else -> "已被断开"
           }
           else -> "连接已断开"
@@ -2446,6 +2447,7 @@ private fun RemoteSessionScreen(
             "consent_timeout" -> "等待确认超时"
             "host_locked" -> "被控端已锁屏"
             "control_denied" -> "对方未允许控制"
+            "peer_unpaired" -> "对方已解除配对"
             else -> "远控连接已断开"
           }
           else -> "会话已断开"
@@ -2472,7 +2474,7 @@ private fun RemoteSessionScreen(
             null
           },
           primaryLabel = when {
-            isTakeoverOrKick && discState?.endKind == "control_denied" -> null
+            isTakeoverOrKick && (discState?.endKind == "control_denied" || discState?.endKind == "peer_unpaired") -> null
             isTakeoverOrKick -> "重新接管"
             else -> "重新连接"
           },

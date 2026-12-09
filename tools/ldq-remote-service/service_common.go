@@ -344,6 +344,7 @@ func buildInitiatorHostDescriptorFromService(cfg ServiceConfig, activeHost *Host
 	if common, ok := uniformRelayServerToken(effRelays); ok {
 		legacySrvTok = common
 	}
+	store := NewTrustedClientStore(AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
 	return NormalizePeerHostDescriptor(&PeerHostDescriptor{
 		HostName:        hostName,
 		HostFingerprint: id.Fingerprint,
@@ -356,6 +357,7 @@ func buildInitiatorHostDescriptorFromService(cfg ServiceConfig, activeHost *Host
 		ServerToken:     legacySrvTok,
 		TargetPort:      targetPort,
 		StreamPort:      streamPort,
+		PairedAtMs:      store.NextMonotonicTimestampMs(),
 	})
 }
 
@@ -396,6 +398,17 @@ func executeServiceSetClientControl(cfg ServiceConfig, activeHost *HostService, 
 		activeHost.SyncTrustedClients()
 	}
 	return true, ""
+}
+
+func executeServiceAckPendingUnpairs(cfg ServiceConfig, activeHost *HostService, req PipeRequest) {
+	if activeHost != nil {
+		_ = activeHost.AckPendingUnpairs(req.Fingerprints, req.MaxUnpairedAtMs)
+		return
+	}
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		store := NewTrustedClientStore(AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+		_ = store.AckPendingUnpairs(req.Fingerprints, req.MaxUnpairedAtMs)
+	}
 }
 
 func executeServicePairOutbound(cfg ServiceConfig, activeHost *HostService, req PipeRequest) PipeResponse {

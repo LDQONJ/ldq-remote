@@ -39,6 +39,9 @@ object AndroidHostCoordinator {
   private val _cancelledConsentReqIds = MutableSharedFlow<Long>(extraBufferCapacity = 32)
   val cancelledConsentReqIds: SharedFlow<Long> = _cancelledConsentReqIds.asSharedFlow()
 
+  private val _peerUnpairedEvents = MutableSharedFlow<List<String>>(extraBufferCapacity = 16)
+  val peerUnpairedEvents: SharedFlow<List<String>> = _peerUnpairedEvents.asSharedFlow()
+
   private val _profileSyncSeq = MutableStateFlow(0L)
   val profileSyncSeq: StateFlow<Long> = _profileSyncSeq.asStateFlow()
 
@@ -242,9 +245,9 @@ object AndroidHostCoordinator {
     ioScope.launch { AndroidHostTunnelController.cancelPairingNow() }
   }
 
-  fun unpinTrustedClient(fp: String) {
-    val ctx = appContext
-    ioScope.launch { AndroidHostTunnelController.unpinTrustedClientNow(ctx, fp) }
+  fun unpinTrustedClient(fp: String, passive: Boolean = false, context: Context? = null) {
+    val ctx = context?.applicationContext ?: appContext
+    ioScope.launch { AndroidHostTunnelController.unpinTrustedClientNow(ctx, fp, passive = passive) }
   }
 
   fun renameTrustedClient(fp: String, newName: String) {
@@ -298,6 +301,13 @@ object AndroidHostCoordinator {
 
   internal fun notifyProfilesUpdated() {
     _profileSyncSeq.update { it + 1L }
+  }
+
+  internal fun emitPeerUnpaired(names: List<String>) {
+    val clean = names.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (clean.isNotEmpty()) {
+      _peerUnpairedEvents.tryEmit(clean)
+    }
   }
 
   fun kickController(sessionId: String) {

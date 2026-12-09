@@ -752,7 +752,7 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 		if rt.setDialErr(msg) {
 			h.notifyChange()
 		}
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		_ = tcpConn.Close()
 		return
 	}
@@ -794,21 +794,21 @@ func (h *PortForwardHub) runSessionReverseControlLoop(ctx context.Context, sess 
 		return
 	}
 	if err := writeAll(st, []byte{streamTypeForwardCtrl}); err != nil {
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		return
 	}
 
 	h.mu.Lock()
 	if h.closed || h.sess != sess {
 		h.mu.Unlock()
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		return
 	}
 	h.sessCtrlStream = st
 	h.mu.Unlock()
 
 	defer func() {
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		h.mu.Lock()
 		if h.sessCtrlStream == st {
 			h.sessCtrlStream = nil
@@ -879,10 +879,11 @@ func (h *PortForwardHub) sendReverseRulesOnStream(st *quic.Stream, rules []PortF
 // HandleIncomingStream processes one host-initiated stream whose leading streamTypeForwardTCP
 // byte has already been consumed by ClientSession's stream dispatcher.
 func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stream) {
+	defer closeQUICStreamBothHalves(st)
+
 	openHdr, err := readForwardOpenHeader(st)
 	if err != nil || openHdr.Direction != PortForwardReverse {
 		_ = writeForwardOpenAck(st, errors.New("无效的反向端口转发请求"))
-		_ = st.Close()
 		return
 	}
 
@@ -901,7 +902,6 @@ func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stre
 
 	if matchedRule == nil {
 		_ = writeForwardOpenAck(st, errors.New("未匹配到启用的反向转发规则"))
-		_ = st.Close()
 		return
 	}
 
@@ -913,12 +913,10 @@ func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stre
 			h.notifyChange()
 		}
 		_ = writeForwardOpenAck(st, errors.New(msg))
-		_ = st.Close()
 		return
 	}
 	if err := writeForwardOpenAck(st, nil); err != nil {
 		_ = tcpConn.Close()
-		_ = st.Close()
 		return
 	}
 
@@ -1066,7 +1064,7 @@ func (h *HostService) releaseReversePortOwner(port int, owner *hostForwardConn) 
 }
 
 func (hc *hostForwardConn) handleControlStream(st *quic.Stream) {
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 	hc.mu.Lock()
 	if hc.closed {
 		hc.mu.Unlock()
@@ -1258,6 +1256,7 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 	st, err := hc.conn.OpenStreamSync(openCtx)
 	cancel()
 	if err != nil {
+		log.Printf("[host] 反向端口转发 %d->%d 打开隧道流失败: %v", b.rule.RemotePort, b.rule.LocalPort, err)
 		_ = tcpConn.Close()
 		return
 	}
@@ -1269,7 +1268,7 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 	}
 	if err := writeForwardOpenStream(st, hdr); err != nil {
 		log.Printf("[host] 反向端口转发 %d->%d 握手失败: %v", b.rule.RemotePort, b.rule.LocalPort, err)
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		_ = tcpConn.Close()
 		return
 	}
@@ -1289,34 +1288,31 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 }
 
 func (h *HostService) handleForwardTCPStream(stream *quic.Stream) {
+	defer closeQUICStreamBothHalves(stream)
+
 	openHdr, err := readForwardOpenHeader(stream)
 	if err != nil {
 		log.Printf("[host] 正向端口转发头解析失败: %v", err)
 		_ = writeForwardOpenAck(stream, fmt.Errorf("端口转发头解析失败: %w", err))
-		_ = stream.Close()
 		return
 	}
 	if openHdr.Direction != PortForwardForward {
 		_ = writeForwardOpenAck(stream, errors.New("仅接受正向转发请求"))
-		_ = stream.Close()
 		return
 	}
 	if openHdr.TargetPort < 1 || openHdr.TargetPort > 65535 {
 		_ = writeForwardOpenAck(stream, fmt.Errorf("无效目标端口 %d", openHdr.TargetPort))
-		_ = stream.Close()
 		return
 	}
 	tcpConn, targetAddr, err := dialForwardTarget(openHdr.TargetHost, openHdr.TargetPort, 5*time.Second)
 	if err != nil {
 		log.Printf("[host] 正向端口转发连接目标 %s 失败 (rule=%s): %v", targetAddr, openHdr.RuleID, err)
 		_ = writeForwardOpenAck(stream, fmt.Errorf("连接目标 %s 失败: %w", targetAddr, err))
-		_ = stream.Close()
 		return
 	}
 	if err := writeForwardOpenAck(stream, nil); err != nil {
 		log.Printf("[host] 正向端口转发写入应答失败 (%s): %v", targetAddr, err)
 		_ = tcpConn.Close()
-		_ = stream.Close()
 		return
 	}
 	proxyStreamTCP(stream, tcpConn)

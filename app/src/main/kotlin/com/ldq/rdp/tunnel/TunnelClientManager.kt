@@ -76,6 +76,7 @@ data class PairedPeerHostDescriptor(
   val wallpaperHash: String = "",
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
+  val pairedAtMs: Long = 0L,
 )
 
 data class PairHostResult(
@@ -98,6 +99,7 @@ data class PairHostResult(
   val hostOs: String = "",
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
+  val pairedAtMs: Long = 0L,
 )
 
 data class RemoteControllerInfo(
@@ -113,6 +115,17 @@ data class RemoteControllerInfo(
 data class KickRemoteSessionResult(
   val kickedCount: Int,
   val controllers: List<RemoteControllerInfo> = emptyList(),
+)
+
+data class HostPendingUnpair(
+  val clientFingerprint: String,
+  val hostFingerprint: String = "",
+  val deviceName: String = "",
+  val unpairedAtMs: Long = 0L,
+)
+
+data class UnpairRemotePeerResult(
+  val acked: Boolean = false,
 )
 
 data class HostStartConfig(
@@ -203,12 +216,14 @@ data class HostStatusSnapshot(
   val controllers: List<RemoteControllerInfo> = emptyList(),
   val pairing: HostPairingStatus? = null,
   val trustedClients: List<HostTrustedClient> = emptyList(),
+  val pendingUnpairs: List<HostPendingUnpair> = emptyList(),
   val error: String = "",
 )
 
 data class HostClientActionResult(
   val changed: Boolean = false,
   val trustedClients: List<HostTrustedClient> = emptyList(),
+  val pendingUnpairs: List<HostPendingUnpair> = emptyList(),
 )
 
 data class HostIdentityConfig(
@@ -232,6 +247,8 @@ data class HostProbeStatus(
   val screenHeight: Int = 0,
   val activeControllers: List<RemoteControllerInfo> = emptyList(),
   val controlDenied: Boolean = false,
+  val peerUnpaired: Boolean = false,
+  val peerUnpairedAtMs: Long = 0L,
   val error: String = "",
 )
 
@@ -360,6 +377,9 @@ interface TunnelBridge {
   fun kickRemoteSessionJson(requestJson: String): String =
     """{"ok":false,"error":"bridge does not support remote session kick"}"""
 
+  fun unpairRemotePeerJson(requestJson: String): String =
+    """{"ok":false,"error":"bridge does not support unpair notification"}"""
+
   fun startHostJson(configJson: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
@@ -377,6 +397,9 @@ interface TunnelBridge {
   fun hostUnpinClientJson(handle: Long, fp: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
+  fun hostUnpinClientPassiveJson(handle: Long, fp: String): String =
+    """{"ok":false,"error":"bridge does not support android host"}"""
+
   fun hostRenameClientJson(handle: Long, fp: String, name: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
@@ -387,6 +410,12 @@ interface TunnelBridge {
     """{"ok":false,"error":"bridge does not support android host"}"""
 
   fun hostUnpinClientOfflineJson(stateDir: String, fp: String): String =
+    """{"ok":false,"error":"bridge does not support android host"}"""
+
+  fun hostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String =
+    """{"ok":false,"error":"bridge does not support android host"}"""
+
+  fun hostAckPendingUnpairsJson(handle: Long, stateDir: String, fpsJson: String, maxUnpairedAtMs: Long): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
   fun hostRenameClientOfflineJson(stateDir: String, fp: String, name: String): String =
@@ -465,6 +494,12 @@ object JniTunnelBridge : TunnelBridge {
     """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "断开远控失败")}}"""
   }
 
+  override fun unpairRemotePeerJson(requestJson: String): String = runCatching {
+    NativeTunnel.nativeUnpairRemotePeerJson(requestJson)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "通知对方解除配对失败")}}"""
+  }
+
   override fun startHostJson(configJson: String): String = runCatching {
     NativeTunnel.nativeStartHostJson(configJson)
   }.getOrElse { err ->
@@ -499,6 +534,12 @@ object JniTunnelBridge : TunnelBridge {
     """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "移除信任设备失败")}}"""
   }
 
+  override fun hostUnpinClientPassiveJson(handle: Long, fp: String): String = runCatching {
+    NativeTunnel.nativeHostUnpinClientPassiveJson(handle, fp)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "移除信任设备失败")}}"""
+  }
+
   override fun hostRenameClientJson(handle: Long, fp: String, name: String): String = runCatching {
     NativeTunnel.nativeHostRenameClientJson(handle, fp, name)
   }.getOrElse { err ->
@@ -521,6 +562,18 @@ object JniTunnelBridge : TunnelBridge {
     NativeTunnel.nativeHostUnpinClientOfflineJson(stateDir, fp)
   }.getOrElse { err ->
     """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "移除信任设备失败")}}"""
+  }
+
+  override fun hostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String = runCatching {
+    NativeTunnel.nativeHostUnpinClientPassiveOfflineJson(stateDir, fp)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "移除信任设备失败")}}"""
+  }
+
+  override fun hostAckPendingUnpairsJson(handle: Long, stateDir: String, fpsJson: String, maxUnpairedAtMs: Long): String = runCatching {
+    NativeTunnel.nativeHostAckPendingUnpairsJson(handle, stateDir, fpsJson, maxUnpairedAtMs)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "确认待同步解绑失败")}}"""
   }
 
   override fun hostRenameClientOfflineJson(stateDir: String, fp: String, name: String): String = runCatching {
@@ -1024,6 +1077,34 @@ class TunnelClientManager(
     return parseKickRemoteSessionResponse(bridge.kickRemoteSessionJson(reqJson))
   }
 
+  fun unpairRemotePeer(
+    profile: ConnectionProfile,
+    identityDir: String,
+    localHostFingerprint: String = "",
+    deviceName: String = defaultAndroidDeviceName(),
+    unpairedAtMs: Long = System.currentTimeMillis(),
+    timeoutMs: Int = 2200,
+  ): Result<UnpairRemotePeerResult> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val endpoint = resolveEndpointConfig(profile, identityDir)
+    if (endpoint.token.isBlank() || endpoint.peerFingerprint.trim().length != 64) {
+      return Result.failure(IllegalStateException("缺少对端证书指纹或密钥"))
+    }
+    val reqJson = buildUnpairRemotePeerJson(
+      endpoint = endpoint,
+      localHostFingerprint = localHostFingerprint,
+      deviceName = deviceName,
+      unpairedAtMs = unpairedAtMs,
+      timeoutMs = timeoutMs,
+    )
+    syncWifiNetworkHint()
+    return parseUnpairRemotePeerResponse(bridge.unpairRemotePeerJson(reqJson))
+  }
+
   fun fetchWallpaper(
     profile: ConnectionProfile,
     identityDir: String,
@@ -1091,11 +1172,12 @@ class TunnelClientManager(
     return parseHostPairingResponse(bridge.hostCancelPairingJson(handle), "取消配对失败")
   }
 
-  fun hostUnpinClient(handle: Long, fp: String): Result<HostClientActionResult> {
+  fun hostUnpinClient(handle: Long, fp: String, passive: Boolean = false): Result<HostClientActionResult> {
     if (handle <= 0L || !bridge.isAvailable()) {
       return Result.failure(IllegalStateException("请先启动被控端服务"))
     }
-    return parseHostClientActionResponse(bridge.hostUnpinClientJson(handle, fp), "移除设备失败")
+    val raw = if (passive) bridge.hostUnpinClientPassiveJson(handle, fp) else bridge.hostUnpinClientJson(handle, fp)
+    return parseHostClientActionResponse(raw, "移除设备失败")
   }
 
   fun hostRenameClient(handle: Long, fp: String, name: String): Result<HostClientActionResult> {
@@ -1119,11 +1201,30 @@ class TunnelClientManager(
     return parseHostClientActionResponse(bridge.hostSetClientControlOfflineJson(stateDir, fp, allowed), "更新控制权限失败")
   }
 
-  fun hostUnpinClientOffline(stateDir: String, fp: String): Result<HostClientActionResult> {
+  fun hostUnpinClientOffline(stateDir: String, fp: String, passive: Boolean = false): Result<HostClientActionResult> {
     if (!bridge.isAvailable() || stateDir.isBlank()) {
       return Result.failure(IllegalStateException("原生隧道库不可用"))
     }
-    return parseHostClientActionResponse(bridge.hostUnpinClientOfflineJson(stateDir, fp), "移除设备失败")
+    val raw = if (passive) {
+      bridge.hostUnpinClientPassiveOfflineJson(stateDir, fp)
+    } else {
+      bridge.hostUnpinClientOfflineJson(stateDir, fp)
+    }
+    return parseHostClientActionResponse(raw, "移除设备失败")
+  }
+
+  fun hostAckPendingUnpairs(
+    handle: Long,
+    stateDir: String,
+    fingerprints: List<String>,
+    maxUnpairedAtMs: Long,
+  ): Result<HostClientActionResult> {
+    if (!bridge.isAvailable() || fingerprints.isEmpty()) {
+      return Result.failure(IllegalStateException("原生隧道库不可用"))
+    }
+    val fpsJson = buildString { appendStringArrayJson(this, fingerprints) }
+    val raw = bridge.hostAckPendingUnpairsJson(handle, stateDir, fpsJson, maxUnpairedAtMs)
+    return parseHostClientActionResponse(raw, "确认待同步解绑失败")
   }
 
   fun hostRenameClientOffline(stateDir: String, fp: String, name: String): Result<HostClientActionResult> {
@@ -1548,6 +1649,30 @@ class TunnelClientManager(
       append('}')
     }
 
+    internal fun appendEndpointControlFields(
+      sb: StringBuilder,
+      endpoint: TunnelEndpointConfig,
+      deviceName: String,
+      timeoutMs: Int,
+    ) {
+      sb.append("\"serverHost\":").append(quoteJson(endpoint.serverHost)).append(',')
+      if (endpoint.relayServers.isNotEmpty()) {
+        sb.append("\"relayServers\":")
+        appendRelayServersArrayJson(sb, endpoint.relayServers)
+        sb.append(',')
+      }
+      sb.append("\"serverPort\":").append(endpoint.serverPort).append(',')
+      sb.append("\"room\":").append(quoteJson(endpoint.room)).append(',')
+      sb.append("\"token\":").append(quoteJson(endpoint.token)).append(',')
+      if (endpoint.serverToken.isNotBlank()) {
+        sb.append("\"serverToken\":").append(quoteJson(endpoint.serverToken)).append(',')
+      }
+      sb.append("\"peerFingerprint\":").append(quoteJson(endpoint.peerFingerprint)).append(',')
+      sb.append("\"identityDir\":").append(quoteJson(endpoint.identityDir)).append(',')
+      sb.append("\"deviceName\":").append(quoteJson(deviceName.trim().ifBlank { defaultAndroidDeviceName() })).append(',')
+      sb.append("\"timeoutMs\":").append(timeoutMs.coerceIn(500, 10000))
+    }
+
     fun buildKickRemoteSessionJson(
       endpoint: TunnelEndpointConfig,
       sessionId: String = "",
@@ -1555,26 +1680,38 @@ class TunnelClientManager(
       timeoutMs: Int = 2600,
     ): String = buildString {
       append('{')
-      append("\"serverHost\":").append(quoteJson(endpoint.serverHost)).append(',')
-      if (endpoint.relayServers.isNotEmpty()) {
-        append("\"relayServers\":")
-        appendRelayServersArrayJson(this, endpoint.relayServers)
-        append(',')
-      }
-      append("\"serverPort\":").append(endpoint.serverPort).append(',')
-      append("\"room\":").append(quoteJson(endpoint.room)).append(',')
-      append("\"token\":").append(quoteJson(endpoint.token)).append(',')
-      if (endpoint.serverToken.isNotBlank()) {
-        append("\"serverToken\":").append(quoteJson(endpoint.serverToken)).append(',')
-      }
-      append("\"peerFingerprint\":").append(quoteJson(endpoint.peerFingerprint)).append(',')
-      append("\"identityDir\":").append(quoteJson(endpoint.identityDir)).append(',')
+      appendEndpointControlFields(this, endpoint, deviceName, timeoutMs)
       if (sessionId.isNotBlank()) {
-        append("\"sessionId\":").append(quoteJson(sessionId.trim())).append(',')
+        append(",\"sessionId\":").append(quoteJson(sessionId.trim()))
       }
-      append("\"deviceName\":").append(quoteJson(deviceName.trim().ifBlank { defaultAndroidDeviceName() })).append(',')
-      append("\"timeoutMs\":").append(timeoutMs.coerceIn(500, 10000))
       append('}')
+    }
+
+    fun buildUnpairRemotePeerJson(
+      endpoint: TunnelEndpointConfig,
+      localHostFingerprint: String = "",
+      deviceName: String = defaultAndroidDeviceName(),
+      unpairedAtMs: Long = System.currentTimeMillis(),
+      timeoutMs: Int = 2200,
+    ): String = buildString {
+      append('{')
+      appendEndpointControlFields(this, endpoint, deviceName, timeoutMs)
+      val normHost = localHostFingerprint.trim()
+      if (normHost.length == 64) {
+        append(",\"localHostFingerprint\":").append(quoteJson(normHost))
+      }
+      if (unpairedAtMs > 0L) {
+        append(",\"unpairedAtMs\":").append(unpairedAtMs)
+      }
+      append('}')
+    }
+
+    fun parseUnpairRemotePeerResponse(rawJson: String): Result<UnpairRemotePeerResult> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (!asJsonBool(rawObj["ok"])) {
+        throw IllegalStateException(asJsonString(rawObj["error"]).ifBlank { "通知对方解除配对失败" })
+      }
+      UnpairRemotePeerResult(acked = asJsonBool(rawObj["acked"]))
     }
 
     fun parseKickRemoteSessionResponse(rawJson: String): Result<KickRemoteSessionResult> = runCatching {
@@ -1731,6 +1868,7 @@ class TunnelClientManager(
         hostOs = normalizeHostOs(rawObj["hostOs"]?.toString()),
         screenWidth = rawObj["screenWidth"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
         screenHeight = rawObj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        pairedAtMs = asJsonLong(rawObj["pairedAtMs"]).coerceAtLeast(0L),
       )
     }
 
@@ -1769,6 +1907,9 @@ class TunnelClientManager(
         if (p.peerCertFingerprint.isNotBlank()) {
           append(",\"peerFingerprint\":").append(quoteJson(p.peerCertFingerprint.trim()))
         }
+        if (p.peerPairedAtMs > 0L) {
+          append(",\"peerPairedAtMs\":").append(p.peerPairedAtMs)
+        }
         if (identityDir.isNotBlank()) {
           append(",\"identityDir\":").append(quoteJson(identityDir))
         }
@@ -1803,6 +1944,8 @@ class TunnelClientManager(
           screenHeight = obj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
           activeControllers = parseRemoteControllerList(obj["activeControllers"]),
           controlDenied = asJsonBool(obj["controlDenied"]),
+          peerUnpaired = asJsonBool(obj["peerUnpaired"]),
+          peerUnpairedAtMs = asJsonLong(obj["peerUnpairedAtMs"]).coerceAtLeast(0L),
           error = obj["error"]?.toString().orEmpty(),
         )
       }
@@ -1958,6 +2101,7 @@ class TunnelClientManager(
         wallpaperHash = asJsonString(m["wallpaperHash"]).trim(),
         screenWidth = asJsonInt(m["screenWidth"]).coerceAtLeast(0),
         screenHeight = asJsonInt(m["screenHeight"]).coerceAtLeast(0),
+        pairedAtMs = asJsonLong(m["pairedAtMs"]).coerceAtLeast(0L),
       )
     }
 
@@ -2010,10 +2154,27 @@ class TunnelClientManager(
       }
     }
 
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseHostPendingUnpairs(raw: Any?): List<HostPendingUnpair> {
+      val list = raw as? List<*> ?: return emptyList()
+      return list.mapNotNull { item ->
+        val m = item as? Map<String, Any?> ?: return@mapNotNull null
+        val cliFp = asJsonString(m["clientFingerprint"]).trim()
+        val hostFp = asJsonString(m["hostFingerprint"]).trim()
+        if (cliFp.isEmpty() && hostFp.isEmpty()) return@mapNotNull null
+        HostPendingUnpair(
+          clientFingerprint = cliFp,
+          hostFingerprint = hostFp,
+          deviceName = asJsonString(m["deviceName"]).trim(),
+          unpairedAtMs = asJsonLong(m["unpairedAtMs"]).coerceAtLeast(0L),
+        )
+      }
+    }
+
     fun parseHostStatusResponse(rawJson: String): Result<HostStatusSnapshot> = runCatching {
       val obj = parseJsonObject(rawJson)
       if (!asJsonBool(obj["ok"])) {
-        throw IllegalStateException(asJsonString(obj["error"]).ifBlank { "被控端状态异常" })
+        throw IllegalStateException(rawObjError(obj, "被控端状态异常"))
       }
       HostStatusSnapshot(
         running = asJsonBool(obj["running"]),
@@ -2026,9 +2187,13 @@ class TunnelClientManager(
         controllers = parseRemoteControllerList(obj["controllers"]),
         pairing = parseHostPairingStatus(obj["pairing"]),
         trustedClients = parseHostTrustedClients(obj["trustedClients"]),
+        pendingUnpairs = parseHostPendingUnpairs(obj["pendingUnpairs"]),
         error = asJsonString(obj["error"]),
       )
     }
+
+    private fun rawObjError(obj: Map<String, Any?>, fallback: String): String =
+      asJsonString(obj["error"]).ifBlank { fallback }
 
     fun parseHostPairingResponse(rawJson: String, fallbackErr: String): Result<HostPairingStatus> = runCatching {
       val obj = parseJsonObject(rawJson)
@@ -2046,6 +2211,7 @@ class TunnelClientManager(
       HostClientActionResult(
         changed = asJsonBool(obj["changed"]),
         trustedClients = parseHostTrustedClients(obj["trustedClients"]),
+        pendingUnpairs = parseHostPendingUnpairs(obj["pendingUnpairs"]),
       )
     }
 

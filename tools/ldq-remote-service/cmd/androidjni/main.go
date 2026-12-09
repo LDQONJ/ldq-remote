@@ -132,6 +132,7 @@ type jniPairResponse struct {
 	HostOS                string                    `json:"hostOs,omitempty"`
 	ScreenWidth           int                       `json:"screenWidth,omitempty"`
 	ScreenHeight          int                       `json:"screenHeight,omitempty"`
+	PairedAtMs            int64                     `json:"pairedAtMs,omitempty"`
 	Error                 string                    `json:"error,omitempty"`
 }
 
@@ -301,6 +302,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 		HostOS:                res.HostOS,
 		ScreenWidth:           res.ScreenWidth,
 		ScreenHeight:          res.ScreenHeight,
+		PairedAtMs:            res.PairedAtMs,
 	})
 }
 
@@ -883,6 +885,72 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(env *C.JNI
 	})
 }
 
+type jniUnpairRemotePeerRequest struct {
+	ServerHost           string                    `json:"serverHost"`
+	ServerPort           int                       `json:"serverPort"`
+	ServerAddr           string                    `json:"serverAddr,omitempty"`
+	RelayServers         []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room                 string                    `json:"room"`
+	Token                string                    `json:"token"`
+	ServerToken          string                    `json:"serverToken,omitempty"`
+	PeerFingerprint      string                    `json:"peerFingerprint"`
+	IdentityDir          string                    `json:"identityDir"`
+	LocalHostFingerprint string                    `json:"localHostFingerprint,omitempty"`
+	DeviceName           string                    `json:"deviceName,omitempty"`
+	UnpairedAtMs         int64                     `json:"unpairedAtMs,omitempty"`
+	TimeoutMs            int                       `json:"timeoutMs,omitempty"`
+	LanDiscoveryPort     int                       `json:"lanDiscoveryPort,omitempty"`
+}
+
+type jniUnpairRemotePeerResponse struct {
+	Ok    bool   `json:"ok"`
+	Acked bool   `json:"acked"`
+	Error string `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeUnpairRemotePeerJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeUnpairRemotePeerJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniUnpairRemotePeerRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniUnpairRemotePeerResponse{Ok: false, Error: "解绑请求参数解析失败: " + err.Error()})
+	}
+	srvAddr := strings.TrimSpace(req.ServerAddr)
+	if srvAddr == "" && strings.TrimSpace(req.ServerHost) != "" {
+		port := req.ServerPort
+		if port <= 0 || port > 65535 {
+			port = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 2200 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := tunnel.UnpairRemotePeer(ctx, tunnel.UnpairRemotePeerRequest{
+		ServerAddr:           srvAddr,
+		RelayServers:         req.RelayServers,
+		Room:                 req.Room,
+		Token:                req.Token,
+		ServerToken:          req.ServerToken,
+		PeerFingerprint:      req.PeerFingerprint,
+		IdentityDir:          req.IdentityDir,
+		LocalHostFingerprint: req.LocalHostFingerprint,
+		DeviceName:           req.DeviceName,
+		UnpairedAtMs:         req.UnpairedAtMs,
+		LanDiscoveryPort:     req.LanDiscoveryPort,
+	})
+	if err != nil {
+		return toJSONCString(env, jniUnpairRemotePeerResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniUnpairRemotePeerResponse{
+		Ok:    true,
+		Acked: res.Acked,
+	})
+}
+
 type androidHostHandle struct {
 	svc      *tunnel.HostService
 	cancel   context.CancelFunc
@@ -937,6 +1005,7 @@ type jniHostStatusResponse struct {
 	Controllers    []tunnel.RemoteControllerInfo `json:"controllers,omitempty"`
 	Pairing        *tunnel.PairingStatusReply    `json:"pairing,omitempty"`
 	TrustedClients []tunnel.AuthorizedClientInfo `json:"trustedClients,omitempty"`
+	PendingUnpairs []tunnel.PendingUnpairRecord  `json:"pendingUnpairs,omitempty"`
 	Error          string                        `json:"error,omitempty"`
 }
 
@@ -950,6 +1019,7 @@ type jniHostClientActionResponse struct {
 	Ok             bool                          `json:"ok"`
 	Changed        bool                          `json:"changed"`
 	TrustedClients []tunnel.AuthorizedClientInfo `json:"trustedClients,omitempty"`
+	PendingUnpairs []tunnel.PendingUnpairRecord  `json:"pendingUnpairs,omitempty"`
 	Error          string                        `json:"error,omitempty"`
 }
 
@@ -1132,6 +1202,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetHostStatusJson(env *C.JNIEnv,
 		Controllers:    entry.svc.SnapshotControlStatus(),
 		Pairing:        &pair,
 		TrustedClients: entry.svc.TrustedClients(),
+		PendingUnpairs: entry.svc.PendingUnpairs(),
 	})
 }
 
@@ -1163,6 +1234,11 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientJson(env *C.JNIEn
 	return toJSONCString(env, executeAndroidTrustedClientAction(int64(jhandle), "", "unpin", fromJString(env, jfp), "", false))
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientPassiveJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientPassiveJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jfp C.jstring) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(int64(jhandle), "", "unpin_passive", fromJString(env, jfp), "", false))
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jfp C.jstring, jname C.jstring) C.jstring {
 	return toJSONCString(env, executeAndroidTrustedClientAction(int64(jhandle), "", "rename", fromJString(env, jfp), fromJString(env, jname), false))
@@ -1183,6 +1259,47 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(env *
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "unpin", fromJString(env, jfp), "", false))
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientPassiveOfflineJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientPassiveOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "unpin_passive", fromJString(env, jfp), "", false))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostAckPendingUnpairsJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostAckPendingUnpairsJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jstateDir C.jstring, jfpsJson C.jstring, jmaxMs C.jlong) C.jstring {
+	rawFPs := fromJString(env, jfpsJson)
+	var fps []string
+	if strings.TrimSpace(rawFPs) != "" {
+		if err := json.Unmarshal([]byte(rawFPs), &fps); err != nil {
+			return toJSONCString(env, jniHostClientActionResponse{Ok: false, Error: "解绑确认列表解析失败: " + err.Error()})
+		}
+	}
+	handle := int64(jhandle)
+	maxMs := int64(jmaxMs)
+	if handle > 0 {
+		if entry, ok := loadHostHandle(jhandle); ok {
+			changed := entry.svc.AckPendingUnpairs(fps, maxMs)
+			return toJSONCString(env, jniHostClientActionResponse{
+				Ok:             true,
+				Changed:        changed,
+				TrustedClients: entry.svc.TrustedClients(),
+				PendingUnpairs: entry.svc.PendingUnpairs(),
+			})
+		}
+	}
+	dir := resolveAndroidHostStateDir(fromJString(env, jstateDir), "")
+	if dir == "" {
+		return toJSONCString(env, jniHostClientActionResponse{Ok: false, Error: "host state directory required"})
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(dir), nil)
+	changed := store.AckPendingUnpairs(fps, maxMs)
+	return toJSONCString(env, jniHostClientActionResponse{
+		Ok:             true,
+		Changed:        changed,
+		TrustedClients: tunnel.BuildAuthorizedClientList(tunnel.ServiceConfig{StateDir: dir}),
+		PendingUnpairs: store.PendingUnpairs(),
+	})
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientOfflineJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRenameClientOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring, jname C.jstring) C.jstring {
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "rename", fromJString(env, jfp), fromJString(env, jname), false))
@@ -1200,6 +1317,8 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 			switch action {
 			case "unpin":
 				changed = entry.svc.UnpinClient(fp)
+			case "unpin_passive":
+				changed = entry.svc.UnpinClientPassive(fp)
 			case "rename":
 				changed = entry.svc.RenameClient(fp, name)
 			case "set_control":
@@ -1211,6 +1330,7 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 				Ok:             true,
 				Changed:        changed,
 				TrustedClients: entry.svc.TrustedClients(),
+				PendingUnpairs: entry.svc.PendingUnpairs(),
 			}
 		}
 		if strings.TrimSpace(stateDir) == "" {
@@ -1227,6 +1347,8 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 	switch action {
 	case "unpin":
 		changed = store.Unpin(fp)
+	case "unpin_passive":
+		changed = store.UnpinPassive(fp)
 	case "rename":
 		changed = store.Rename(fp, name)
 	case "set_control":
@@ -1244,6 +1366,7 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 		Ok:             true,
 		Changed:        changed,
 		TrustedClients: clients,
+		PendingUnpairs: store.PendingUnpairs(),
 	}
 }
 
@@ -1367,6 +1490,7 @@ func buildAndroidInitiatorHostDescriptor(req jniPairRequest) (string, *tunnel.Pe
 			wpHash = h
 		}
 	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(dir), nil)
 	desc := tunnel.NormalizePeerHostDescriptor(&tunnel.PeerHostDescriptor{
 		HostName:        hostName,
 		HostFingerprint: id.Fingerprint,
@@ -1381,6 +1505,7 @@ func buildAndroidInitiatorHostDescriptor(req jniPairRequest) (string, *tunnel.Pe
 		WallpaperHash:   wpHash,
 		ScreenWidth:     req.HostScreenWidth,
 		ScreenHeight:    req.HostScreenHeight,
+		PairedAtMs:      store.NextMonotonicTimestampMs(),
 	})
 	return dir, desc
 }

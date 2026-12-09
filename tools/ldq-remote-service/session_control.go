@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,11 @@ const (
 	ctrlStatusAEADNonceLen = 12
 )
 
+type revokedClientWire struct {
+	F string `json:"f"`
+	T int64  `json:"t"`
+}
+
 type hostControlStatusWire struct {
 	V  uint8                  `json:"v"`
 	G  uint64                 `json:"g"`
@@ -37,6 +43,7 @@ type hostControlStatusWire struct {
 	SH int                    `json:"sh,omitempty"`
 	S  []RemoteControllerInfo `json:"s"`
 	D  []string               `json:"d,omitempty"`
+	R  []revokedClientWire    `json:"r,omitempty"`
 }
 
 func normalizeShortStatusFP(raw string) string {
@@ -93,6 +100,21 @@ func SealHostControlStatusFullWithScreen(room, hostFP, roomToken string, gen uin
 // SealHostControlStatusFullWithScreenAndDenied end-to-end encrypts host OS metadata, shutdown-updating status,
 // physical screen dimensions, active controller list, and denied client short fingerprints using the room token.
 func SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string) string {
+	return SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken, gen, hostOS, updating, screenW, screenH, controllers, deniedShortFPs, nil)
+}
+
+func ctrlStatusWireFits(plainLen int) bool {
+	totalLen := 2 + plainLen
+	bucketLen := ((totalLen + ctrlStatusBucketBytes - 1) / ctrlStatusBucketBytes) * ctrlStatusBucketBytes
+	if bucketLen < ctrlStatusBucketBytes {
+		bucketLen = ctrlStatusBucketBytes
+	}
+	return base64.RawStdEncoding.EncodedLen(ctrlStatusAEADNonceLen+bucketLen+16) <= maxCtrlStatusBlobLen
+}
+
+// SealHostControlStatusFullWithScreenDeniedAndRevoked end-to-end encrypts host OS metadata, shutdown-updating status,
+// physical screen dimensions, active controller list, denied client short fingerprints, and unpair tombstones.
+func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, revoked []RevokedClientRecord) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
@@ -136,8 +158,33 @@ func SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken string
 			cleanDenied = append(cleanDenied, shortFP)
 		}
 	}
+	var cleanRevoked []revokedClientWire
+	if len(revoked) > 0 {
+		byShort := make(map[string]int64, len(revoked))
+		for _, rec := range revoked {
+			shortFP := normalizeShortStatusFP(rec.Fingerprint)
+			if shortFP == "" || rec.UnpairedAtMs <= 0 {
+				continue
+			}
+			if prev, ok := byShort[shortFP]; !ok || rec.UnpairedAtMs > prev {
+				byShort[shortFP] = rec.UnpairedAtMs
+			}
+		}
+		if len(byShort) > 0 {
+			cleanRevoked = make([]revokedClientWire, 0, len(byShort))
+			for shortFP, ts := range byShort {
+				cleanRevoked = append(cleanRevoked, revokedClientWire{F: shortFP, T: ts})
+			}
+			sort.Slice(cleanRevoked, func(i, j int) bool {
+				if cleanRevoked[i].T != cleanRevoked[j].T {
+					return cleanRevoked[i].T > cleanRevoked[j].T
+				}
+				return cleanRevoked[i].F < cleanRevoked[j].F
+			})
+		}
+	}
 
-	marshalWire := func(ctrls []RemoteControllerInfo, denied []string) ([]byte, error) {
+	marshalWire := func(ctrls []RemoteControllerInfo, denied []string, rev []revokedClientWire) ([]byte, error) {
 		return json.Marshal(hostControlStatusWire{
 			V:  1,
 			G:  gen,
@@ -147,22 +194,30 @@ func SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken string
 			SH: screenH,
 			S:  ctrls,
 			D:  denied,
+			R:  rev,
 		})
 	}
-	rawJSON, err := marshalWire(trimmed, cleanDenied)
+	rawJSON, err := marshalWire(trimmed, cleanDenied, cleanRevoked)
 	if err != nil {
 		return ""
 	}
-	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(trimmed) > 0 {
+	for !ctrlStatusWireFits(len(rawJSON)) && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
 		if err != nil {
 			return ""
 		}
 	}
-	for len(rawJSON)+2 > maxCtrlStatusBlobLen && len(cleanDenied) > 0 {
+	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanDenied) > 0 {
 		cleanDenied = cleanDenied[:len(cleanDenied)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
+		if err != nil {
+			return ""
+		}
+	}
+	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanRevoked) > 0 {
+		cleanRevoked = cleanRevoked[:len(cleanRevoked)-1]
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
 		if err != nil {
 			return ""
 		}
@@ -224,28 +279,35 @@ func OpenHostControlStatusFullWithScreen(room, hostFP, roomToken, blob string) (
 // OpenHostControlStatusFullWithScreenAndDenied decrypts an opaque CtrlStatusBlob and returns host metadata,
 // screen dimensions, active controllers, and denied client short fingerprints.
 func OpenHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, ok bool) {
+	g, hos, upd, sw, sh, ctrls, denied, _, decOk := OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken, blob)
+	return g, hos, upd, sw, sh, ctrls, denied, decOk
+}
+
+// OpenHostControlStatusFullWithScreenDeniedAndRevoked decrypts an opaque CtrlStatusBlob and returns host metadata,
+// screen dimensions, active controllers, denied client short fingerprints, and unpair tombstones.
+func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, revoked []RevokedClientRecord, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	wire, err := base64.RawStdEncoding.DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", false, 0, 0, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -275,11 +337,24 @@ func OpenHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, blob 
 			}
 		}
 	}
+	var revokedOut []RevokedClientRecord
+	if len(payload.R) > 0 {
+		revokedOut = make([]RevokedClientRecord, 0, len(payload.R))
+		for _, rev := range payload.R {
+			cleanFP := normalizeShortStatusFP(rev.F)
+			if cleanFP != "" && rev.T > 0 {
+				revokedOut = append(revokedOut, RevokedClientRecord{
+					Fingerprint:  cleanFP,
+					UnpairedAtMs: rev.T,
+				})
+			}
+		}
+	}
 	sw, sh := payload.SW, payload.SH
 	if sw <= 0 || sh <= 0 {
 		sw, sh = 0, 0
 	}
-	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, true
+	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, revokedOut, true
 }
 
 func minInt(a, b int) int {
@@ -290,9 +365,11 @@ func minInt(a, b int) int {
 }
 
 type sessionKickReqWire struct {
-	Action       string `json:"act"` // "kick"
-	SessionID    string `json:"sid"` // "*" or specific sessionId
+	Action       string `json:"act"` // "kick" | "unpair"
+	SessionID    string `json:"sid"` // "*" or specific sessionId (for kick)
 	ByDeviceName string `json:"by,omitempty"`
+	PeerHostFP   string `json:"hfp,omitempty"`
+	UnpairedAtMs int64  `json:"ts,omitempty"`
 }
 
 type sessionKickAckWire struct {
@@ -460,42 +537,75 @@ type KickRemoteSessionResult struct {
 	Controllers []RemoteControllerInfo `json:"controllers,omitempty"`
 }
 
-// KickRemoteSession asks a remote Windows host (over LAN and/or relay signaling) to terminate
-// one specific controller session or all active controllers ("*"), authenticated end-to-end
-// using the client's pinned identity + room token.
-func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) (KickRemoteSessionResult, error) {
-	room := strings.TrimSpace(req.Room)
+type UnpairRemotePeerRequest struct {
+	ServerAddr           string             `json:"serverAddr,omitempty"`
+	RelayServers         []RelayServerEntry `json:"relayServers,omitempty"`
+	Room                 string             `json:"room"`
+	Token                string             `json:"token"`
+	ServerToken          string             `json:"serverToken,omitempty"`
+	PeerFingerprint      string             `json:"peerFingerprint"`
+	IdentityDir          string             `json:"identityDir,omitempty"`
+	LocalHostFingerprint string             `json:"localHostFingerprint,omitempty"`
+	DeviceName           string             `json:"deviceName,omitempty"`
+	UnpairedAtMs         int64              `json:"unpairedAtMs,omitempty"`
+	BindIP               string             `json:"bindIP,omitempty"`
+	LanDiscoveryPort     int                `json:"lanDiscoveryPort,omitempty"`
+}
+
+type UnpairRemotePeerResult struct {
+	Acked bool `json:"acked"`
+}
+
+type sessionControlTarget struct {
+	ServerAddr       string
+	RelayServers     []RelayServerEntry
+	Room             string
+	Token            string
+	ServerToken      string
+	PeerFingerprint  string
+	IdentityDir      string
+	BindIP           string
+	LanDiscoveryPort int
+	Timeout          time.Duration
+	MissingTokenErr  string
+	MissingHostFPErr string
+	TimeoutErr       string
+	RejectFallback   string
+}
+
+func sendSessionControlCommand(parentCtx context.Context, target sessionControlTarget, buildReq func() sessionKickReqWire) (sessionKickAckWire, error) {
+	room := strings.TrimSpace(target.Room)
 	if room == "" {
 		room = "win-pc"
 	}
-	tok := strings.TrimSpace(req.Token)
+	tok := strings.TrimSpace(target.Token)
 	if tok == "" {
-		return KickRemoteSessionResult{}, errors.New("缺少房间连接密钥，无法发起远程断开")
+		return sessionKickAckWire{}, errors.New(target.MissingTokenErr)
 	}
-	hostFP := NormalizeFingerprint(req.PeerFingerprint)
+	hostFP := NormalizeFingerprint(target.PeerFingerprint)
 	if len(hostFP) != 64 {
-		return KickRemoteSessionResult{}, errors.New("主机证书指纹缺失，请先完成配对或探测主机")
+		return sessionKickAckWire{}, errors.New(target.MissingHostFPErr)
 	}
-	dir := strings.TrimSpace(req.IdentityDir)
+	dir := strings.TrimSpace(target.IdentityDir)
 	if dir == "" {
 		dir = DefaultStateDir()
 	}
 	id, err := LoadOrCreateIdentity(filepath.Join(dir, "client_identity.json"), "ldq-rdp-client")
 	if err != nil {
-		return KickRemoteSessionResult{}, fmt.Errorf("加载客户端身份失败: %w", err)
-	}
-	targetSID := strings.TrimSpace(req.SessionID)
-	if targetSID == "" {
-		targetSID = "*"
+		return sessionKickAckWire{}, fmt.Errorf("加载客户端身份失败: %w", err)
 	}
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
+	timeout := target.Timeout
+	if timeout <= 0 {
+		timeout = 2500 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	effRelays := ResolveEffectiveRelayEntries(req.RelayServers, req.ServerAddr, req.ServerToken, tok, 34880)
+	effRelays := ResolveEffectiveRelayEntries(target.RelayServers, target.ServerAddr, target.ServerToken, tok, 34880)
 	var srvAddrs []*net.UDPAddr
 	srvSecrets := make(map[string]string)
 	if len(effRelays) > 0 {
@@ -504,14 +614,14 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 		if resolvedSecrets != nil {
 			srvSecrets = resolvedSecrets
 		}
-		if len(srvAddrs) == 0 && req.LanDiscoveryPort < 0 && rErr != nil {
-			return KickRemoteSessionResult{}, rErr
+		if len(srvAddrs) == 0 && target.LanDiscoveryPort < 0 && rErr != nil {
+			return sessionKickAckWire{}, rErr
 		}
 	}
 
-	lanPort := req.LanDiscoveryPort
+	lanPort := target.LanDiscoveryPort
 	lanEnabled := lanPort >= 0
-	bindIP := strings.TrimSpace(req.BindIP)
+	bindIP := strings.TrimSpace(target.BindIP)
 	if lanEnabled && lanPort == 0 {
 		if bindIP == "127.0.0.1" {
 			lanEnabled = false
@@ -524,7 +634,7 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 		lanTargets = collectBroadcastTargets(lanPort, bindIP)
 	}
 	if len(srvAddrs) == 0 && len(lanTargets) == 0 {
-		return KickRemoteSessionResult{}, errors.New("未找到可用的中继服务器或局域网广播目标")
+		return sessionKickAckWire{}, errors.New("未找到可用的中继服务器或局域网广播目标")
 	}
 
 	sawLoopback := bindIP == "127.0.0.1"
@@ -555,7 +665,7 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 
 	ds, err := newDualStackTransport(dsBind, hasV4, hasV6)
 	if err != nil {
-		return KickRemoteSessionResult{}, err
+		return sessionKickAckWire{}, err
 	}
 	defer ds.close()
 	lanDS, _ := newAndroidWifiCompanionTransport(dsBind, hasV4, false)
@@ -571,7 +681,7 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 
 	var (
 		resOnce sync.Once
-		resCh   = make(chan KickRemoteSessionResult, 1)
+		resCh   = make(chan sessionKickAckWire, 1)
 		errRes  error
 		replay  = NewReplayGuard()
 	)
@@ -603,14 +713,11 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 			if !ack.Ok {
 				errMsg := strings.TrimSpace(ack.Error)
 				if errMsg == "" {
-					errMsg = "远程断开操作被主机拒绝"
+					errMsg = target.RejectFallback
 				}
 				errRes = errors.New(errMsg)
 			}
-			resCh <- KickRemoteSessionResult{
-				KickedCount: ack.KickedCount,
-				Controllers: ack.Controllers,
-			}
+			resCh <- ack
 		})
 	}
 
@@ -619,6 +726,7 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 		lanDS.startControlLoops(ctx, onPacket)
 	}
 
+	reqPayload := buildReq()
 	sendRound := func() {
 		roundPkt := ControlPacket{
 			Type:   MsgSessionKick,
@@ -628,11 +736,7 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 			PeerFP: hostFP,
 			Seq:    seq,
 		}
-		if err := SealSessionKickRequest(&roundPkt, tok, sessionKickReqWire{
-			Action:       "kick",
-			SessionID:    targetSID,
-			ByDeviceName: req.DeviceName,
-		}); err != nil {
+		if err := SealSessionKickRequest(&roundPkt, tok, reqPayload); err != nil {
 			return
 		}
 		lanSender := ds
@@ -661,15 +765,94 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 
 	for {
 		select {
-		case res := <-resCh:
+		case ack := <-resCh:
 			if errRes != nil {
-				return KickRemoteSessionResult{}, errRes
+				return sessionKickAckWire{}, errRes
 			}
-			return res, nil
+			return ack, nil
 		case <-ctx.Done():
-			return KickRemoteSessionResult{}, errors.New("等待主机响应远程断开超时")
+			return sessionKickAckWire{}, errors.New(target.TimeoutErr)
 		case <-retryTicker.C:
 			sendRound()
 		}
 	}
+}
+
+// KickRemoteSession asks a remote host (over LAN and/or relay signaling) to terminate
+// one specific controller session or all active controllers ("*"), authenticated end-to-end
+// using the client's pinned identity + room token.
+func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) (KickRemoteSessionResult, error) {
+	targetSID := strings.TrimSpace(req.SessionID)
+	if targetSID == "" {
+		targetSID = "*"
+	}
+	ack, err := sendSessionControlCommand(parentCtx, sessionControlTarget{
+		ServerAddr:       req.ServerAddr,
+		RelayServers:     req.RelayServers,
+		Room:             req.Room,
+		Token:            req.Token,
+		ServerToken:      req.ServerToken,
+		PeerFingerprint:  req.PeerFingerprint,
+		IdentityDir:      req.IdentityDir,
+		BindIP:           req.BindIP,
+		LanDiscoveryPort: req.LanDiscoveryPort,
+		Timeout:          2500 * time.Millisecond,
+		MissingTokenErr:  "缺少房间连接密钥，无法发起远程断开",
+		MissingHostFPErr: "主机证书指纹缺失，请先完成配对或探测主机",
+		TimeoutErr:       "等待主机响应远程断开超时",
+		RejectFallback:   "远程断开操作被主机拒绝",
+	}, func() sessionKickReqWire {
+		return sessionKickReqWire{
+			Action:       "kick",
+			SessionID:    targetSID,
+			ByDeviceName: req.DeviceName,
+		}
+	})
+	if err != nil {
+		return KickRemoteSessionResult{}, err
+	}
+	return KickRemoteSessionResult{
+		KickedCount: ack.KickedCount,
+		Controllers: ack.Controllers,
+	}, nil
+}
+
+// UnpairRemotePeer notifies an online paired host over LAN and/or relay signaling
+// that the local device has removed the pairing so the remote host cleans up its side too.
+func UnpairRemotePeer(parentCtx context.Context, req UnpairRemotePeerRequest) (UnpairRemotePeerResult, error) {
+	unpairedAtMs := req.UnpairedAtMs
+	if unpairedAtMs <= 0 {
+		unpairedAtMs = time.Now().UnixMilli()
+	}
+	normLocalHostFP := NormalizeFingerprint(req.LocalHostFingerprint)
+	if len(normLocalHostFP) != 64 {
+		normLocalHostFP = ""
+	}
+	ack, err := sendSessionControlCommand(parentCtx, sessionControlTarget{
+		ServerAddr:       req.ServerAddr,
+		RelayServers:     req.RelayServers,
+		Room:             req.Room,
+		Token:            req.Token,
+		ServerToken:      req.ServerToken,
+		PeerFingerprint:  req.PeerFingerprint,
+		IdentityDir:      req.IdentityDir,
+		BindIP:           req.BindIP,
+		LanDiscoveryPort: req.LanDiscoveryPort,
+		Timeout:          2000 * time.Millisecond,
+		MissingTokenErr:  "缺少房间连接密钥，无法通知对方解除配对",
+		MissingHostFPErr: "主机证书指纹缺失，无法通知对方解除配对",
+		TimeoutErr:       "等待对方响应解除配对超时",
+		RejectFallback:   "解除配对操作被对方拒绝",
+	}, func() sessionKickReqWire {
+		return sessionKickReqWire{
+			Action:       "unpair",
+			ByDeviceName: req.DeviceName,
+			PeerHostFP:   normLocalHostFP,
+			UnpairedAtMs: unpairedAtMs,
+		}
+	})
+	if err != nil {
+		return UnpairRemotePeerResult{}, err
+	}
+	return UnpairRemotePeerResult{Acked: ack.Ok}, nil
 }

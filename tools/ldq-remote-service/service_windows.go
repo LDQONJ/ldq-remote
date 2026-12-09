@@ -615,7 +615,7 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		curCfg, cfgPath := h.currentConfig()
 		store := NewTrustedClientStore(AuthorizedClientsFilePath(curCfg.StateDir), curCfg.AllowClients)
-		removedDynamic := store.Unpin(targetFP)
+		removedDynamic := store.UnpinWithOptions(targetFP, !req.SkipTombstone)
 		removedStatic := false
 		filtered := make([]string, 0, len(curCfg.AllowClients))
 		for _, fp := range curCfg.AllowClients {
@@ -635,11 +635,16 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 			}
 			h.mu.Unlock()
 			h.triggerReload()
-		} else if removedDynamic {
+		} else if removedDynamic || !req.SkipTombstone {
 			h.syncRunningHostClients()
 		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionAckPendingUnpairs:
+		curCfg, _ := h.currentConfig()
+		executeServiceAckPendingUnpairs(curCfg, h.getActiveHost(), req)
+		return PipeResponse{OK: true}
 
 	case PipeActionRenameClient:
 		targetFP := NormalizeFingerprint(req.Fingerprint)
@@ -872,6 +877,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		TokenConfigured:       strings.TrimSpace(cfg.Token) != "",
 		ServerTokenConfigured: strings.TrimSpace(cfg.ServerToken) != "",
 		AuthorizedClients:     BuildAuthorizedClientList(cfg),
+		PendingUnpairs:        LoadPendingUnpairs(cfg.StateDir),
 		Pairing:               pairing,
 		ExtendDisplay:         extendStatus,
 		ActiveFilePeers:       activeFilePeers,

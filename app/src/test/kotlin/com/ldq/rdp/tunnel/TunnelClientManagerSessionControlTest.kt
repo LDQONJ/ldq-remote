@@ -191,4 +191,91 @@ class TunnelClientManagerSessionControlTest {
     assertEquals("CustomRoom", saved.room)
     assertEquals("fedcba9876543210", saved.token)
   }
+
+  @Test
+  fun bidirectionalUnpairBridgeSerializationAndParsingWorkIncludingLanOnly() {
+    val peerHostFp = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    val localHostFp = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    val lanOnlyProfile = ConnectionProfile(
+      id = "p-lan-unpair",
+      name = "LAN Peer",
+      host = "",
+      tunnelServer = "",
+      tunnelPort = 34880,
+      tunnelRoom = "lan-room",
+      tunnelToken = "lan-secret-tok",
+      peerCertFingerprint = peerHostFp,
+    )
+
+    var capturedUnpairReq = ""
+    var passiveOnlineCalled = false
+    var passiveOfflineCalled = false
+    var capturedAckFps = ""
+    var capturedAckMax = 0L
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true,"fingerprint":"CC"}"""
+      override fun startJson(configJson: String): String = """{"ok":false}"""
+      override fun getStatusJson(handle: Long): String = """{"connected":false}"""
+      override fun stop(handle: Long) = Unit
+      override fun unpairRemotePeerJson(requestJson: String): String {
+        capturedUnpairReq = requestJson
+        return """{"ok":true,"acked":true}"""
+      }
+      override fun hostUnpinClientPassiveJson(handle: Long, fp: String): String {
+        passiveOnlineCalled = true
+        return """{"ok":true,"trustedClients":[]}"""
+      }
+      override fun hostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String {
+        passiveOfflineCalled = true
+        return """{"ok":true,"trustedClients":[]}"""
+      }
+      override fun hostAckPendingUnpairsJson(handle: Long, stateDir: String, fpsJson: String, maxUnpairedAtMs: Long): String {
+        capturedAckFps = fpsJson
+        capturedAckMax = maxUnpairedAtMs
+        return """{"ok":true,"pendingUnpairs":[]}"""
+      }
+    }
+
+    val mgr = TunnelClientManager(bridge = bridge, wifiHintJsonProvider = { "" })
+    val unpairRes = mgr.unpairRemotePeer(
+      profile = lanOnlyProfile,
+      identityDir = "/tmp/id",
+      localHostFingerprint = localHostFp,
+      unpairedAtMs = 999888777L,
+    ).getOrThrow()
+    assertTrue(unpairRes.acked)
+    val unpairMap = TunnelClientManager.parseJsonObject(capturedUnpairReq)
+    assertEquals(peerHostFp, unpairMap["peerFingerprint"]?.toString())
+    assertEquals(localHostFp, unpairMap["localHostFingerprint"]?.toString())
+    assertEquals("lan-room", unpairMap["room"]?.toString())
+    assertEquals("lan-secret-tok", unpairMap["token"]?.toString())
+    assertEquals("999888777", unpairMap["unpairedAtMs"]?.toString())
+
+    mgr.hostUnpinClient(1L, peerHostFp, passive = true).getOrThrow()
+    mgr.hostUnpinClientOffline("/tmp/host", peerHostFp, passive = true).getOrThrow()
+    mgr.hostAckPendingUnpairs(1L, "/tmp/host", listOf(peerHostFp), 999888777L).getOrThrow()
+    assertTrue(passiveOnlineCalled)
+    assertTrue(passiveOfflineCalled)
+    assertTrue(capturedAckFps.contains(peerHostFp))
+    assertEquals(999888777L, capturedAckMax)
+
+    val probeParsed = TunnelClientManager.parseProbeResponse(
+      """{"ok":true,"results":[{"profileId":"p1","online":false,"peerUnpaired":true,"peerUnpairedAtMs":888888}]}"""
+    ).getOrThrow()
+    assertTrue(probeParsed["p1"]!!.peerUnpaired)
+    assertEquals(888888L, probeParsed["p1"]!!.peerUnpairedAtMs)
+
+    val hostStatus = TunnelClientManager.parseHostStatusResponse(
+      """{"ok":true,"pendingUnpairs":[{"clientFingerprint":"$peerHostFp","hostFingerprint":"$localHostFp","deviceName":"Peer","unpairedAtMs":777777}]}"""
+    ).getOrThrow()
+    assertEquals(1, hostStatus.pendingUnpairs.size)
+    assertEquals(777777L, hostStatus.pendingUnpairs[0].unpairedAtMs)
+
+    val pairParsed = TunnelClientManager.parsePairResponse(
+      """{"ok":true,"hostName":"H","hostFingerprint":"$peerHostFp","hostClientFingerprint":"$localHostFp","serverHost":"1.2.3.4","serverPort":34880,"room":"r","token":"t","pairedAtMs":555555}"""
+    ).getOrThrow()
+    assertEquals(555555L, pairParsed.pairedAtMs)
+  }
 }

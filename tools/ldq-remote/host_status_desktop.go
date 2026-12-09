@@ -523,6 +523,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			Token:           p.TunnelToken,
 			ServerToken:     p.TunnelServerToken,
 			PeerFingerprint: p.PeerCertFingerprint,
+			PeerPairedAtMs:  p.PeerPairedAtMs,
 			IdentityDir:     stateDir,
 		})
 	}
@@ -545,6 +546,11 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		screenW int
 		screenH int
 	}
+	type passiveUnpairItem struct {
+		profile      RemoteHostProfile
+		unpairedAtMs int64
+	}
+	var unpairedItems []passiveUnpairItem
 
 	a.hostStateMu.Lock()
 	a.ensureHostStatusesLoadedLocked(stateDir, localFP)
@@ -563,6 +569,16 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		a.wallpaperAttemptHash = make(map[string]string)
 	}
 	for _, r := range probeResults {
+		if r.PeerUnpaired {
+			if p, ok := profileByID[r.ProfileID]; ok {
+				unpairedItems = append(unpairedItems, passiveUnpairItem{
+					profile:      p,
+					unpairedAtMs: r.PeerUnpairedAtMs,
+				})
+			}
+			delete(a.hostStatuses, r.ProfileID)
+			continue
+		}
 		isActive := sessionView.Active && sessionView.ProfileID == r.ProfileID
 		online := r.Online || isActive
 		var activeCtrls []tunnel.RemoteControllerInfo
@@ -662,7 +678,37 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		go a.syncWallpapersAsync(stateDir, needWallpaper)
 	}
 
-	return a.GetRemoteClientSnapshot()
+	var unpairedNames []string
+	if len(unpairedItems) > 0 {
+		seenNames := make(map[string]struct{}, len(unpairedItems))
+		for _, item := range unpairedItems {
+			removed := a.applyPassiveUnpair(func(p RemoteHostProfile) bool {
+				return p.ID == item.profile.ID
+			}, item.unpairedAtMs)
+			for _, rp := range removed {
+				if cliFP, _ := a.resolveAuthorizedClientMatchForProfile(rp); cliFP != "" {
+					a.unpinLocalHostClientBestEffort(cliFP, true)
+				}
+				name := strings.TrimSpace(rp.Name)
+				if name == "" {
+					name = firstNonEmptyStr(strings.TrimSpace(rp.TunnelRoom), "已配对设备")
+				}
+				if _, dup := seenNames[name]; !dup {
+					seenNames[name] = struct{}{}
+					unpairedNames = append(unpairedNames, name)
+				}
+			}
+		}
+	}
+
+	snap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return RemoteClientSnapshot{}, snapErr
+	}
+	if len(unpairedNames) > 0 {
+		snap.PeerUnpairedNames = unpairedNames
+	}
+	return snap, nil
 }
 
 func (a *App) syncWallpapersAsync(stateDir string, list []wallpaperSyncTask) {

@@ -1255,6 +1255,7 @@ object RemoteSessionCoordinator {
             "consent_timeout" -> "等待确认超时"
             "host_locked" -> "被控端已锁屏"
             "control_denied" -> "对方未允许控制"
+            "peer_unpaired" -> "对方已解除配对"
             else -> "连接已被断开"
           }
         } else {
@@ -1264,7 +1265,7 @@ object RemoteSessionCoordinator {
         overlay.updateConnectionStatus(
           connecting = false,
           statusText = st.reason ?: title,
-          canReconnect = !st.isTakeoverOrKick || st.endKind != "control_denied",
+          canReconnect = !st.isTakeoverOrKick || (st.endKind != "control_denied" && st.endKind != "peer_unpaired"),
         )
       }
       is RdpSessionState.Connected -> {

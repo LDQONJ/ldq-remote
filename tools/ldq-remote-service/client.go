@@ -3267,7 +3267,7 @@ func verifyMutualAuthOverQUIC(
 	if err != nil {
 		return fmt.Errorf("打开认证通道失败: %w", err)
 	}
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 
 	tlsState := qConn.ConnectionState().TLS
 	ekm, err := tlsState.ExportKeyingMaterial(tlsExporterLabel, nil, 32)
@@ -3333,7 +3333,7 @@ func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceNam
 	if err != nil {
 		return clientPeerMetaResult{}
 	}
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 	_ = st.SetDeadline(time.Now().Add(600 * time.Millisecond))
 
 	pkt := make([]byte, 3+len(metaJSON))
@@ -3419,7 +3419,7 @@ func (s *ClientSession) ForwardTCP(ctx context.Context, tcpConn net.Conn) {
 		return
 	}
 	if _, err := st.Write([]byte{streamTypeTCP}); err != nil {
-		_ = st.Close()
+		closeQUICStreamBothHalves(st)
 		_ = tcpConn.Close()
 		return
 	}
@@ -4006,9 +4006,9 @@ func (s *ClientSession) acceptIncomingStreamsLoop(ctx context.Context) {
 }
 
 func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
+	defer closeQUICStreamBothHalves(st)
 	var hdr [1]byte
 	if _, err := io.ReadFull(st, hdr[:]); err != nil {
-		_ = st.Close()
 		return
 	}
 	switch hdr[0] {
@@ -4028,7 +4028,6 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 			return
 		}
 	}
-	_ = st.Close()
 }
 
 func (s *ClientSession) Close() error {
@@ -4609,7 +4608,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		if err != nil {
 			return nil, nil, false
 		}
-		defer st.Close()
+		defer closeQUICStreamBothHalves(st)
 		_ = st.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 		if _, err := st.Write([]byte{streamTypePunchCoord}); err != nil {
 			return nil, nil, false

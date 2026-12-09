@@ -60,6 +60,7 @@ type PeerHostDescriptor struct {
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	ScreenWidth     int                `json:"screenWidth,omitempty"`
 	ScreenHeight    int                `json:"screenHeight,omitempty"`
+	PairedAtMs      int64              `json:"pairedAtMs,omitempty"`
 }
 
 // NormalizePeerHostDescriptor validates and normalizes a bidirectional host descriptor,
@@ -101,6 +102,10 @@ func NormalizePeerHostDescriptor(d *PeerHostDescriptor) *PeerHostDescriptor {
 	if sw <= 0 || sh <= 0 {
 		sw, sh = 0, 0
 	}
+	pairedAtMs := d.PairedAtMs
+	if pairedAtMs < 0 {
+		pairedAtMs = 0
+	}
 	return &PeerHostDescriptor{
 		HostName:        SanitizeDeviceName(d.HostName),
 		HostFingerprint: hostFP,
@@ -118,6 +123,7 @@ func NormalizePeerHostDescriptor(d *PeerHostDescriptor) *PeerHostDescriptor {
 		WallpaperHash:   strings.TrimSpace(d.WallpaperHash),
 		ScreenWidth:     sw,
 		ScreenHeight:    sh,
+		PairedAtMs:      pairedAtMs,
 	}
 }
 
@@ -206,6 +212,7 @@ type PairEnrollResponse struct {
 	ScreenWidth           int    `json:"screenWidth,omitempty"`
 	ScreenHeight          int    `json:"screenHeight,omitempty"`
 	HostClientFingerprint string `json:"hostClientFingerprint,omitempty"`
+	PairedAtMs            int64  `json:"pairedAtMs,omitempty"`
 }
 
 // ParsedPairURI holds fields extracted from an ldq://pair?... QR payload.

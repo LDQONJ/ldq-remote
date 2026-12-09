@@ -56,6 +56,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeKickRemoteSessionJson(requestJson: String): String
 
+  @JvmStatic external fun nativeUnpairRemotePeerJson(requestJson: String): String
+
   @JvmStatic external fun nativeStartHostJson(configJson: String): String
 
   @JvmStatic external fun nativeStopHost(handle: Long)
@@ -68,6 +70,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeHostUnpinClientJson(handle: Long, fp: String): String
 
+  @JvmStatic external fun nativeHostUnpinClientPassiveJson(handle: Long, fp: String): String
+
   @JvmStatic external fun nativeHostRenameClientJson(handle: Long, fp: String, name: String): String
 
   @JvmStatic external fun nativeHostSetClientControlJson(handle: Long, fp: String, allowed: Boolean): String
@@ -75,6 +79,10 @@ object NativeTunnel {
   @JvmStatic external fun nativeHostSetClientControlOfflineJson(stateDir: String, fp: String, allowed: Boolean): String
 
   @JvmStatic external fun nativeHostUnpinClientOfflineJson(stateDir: String, fp: String): String
+
+  @JvmStatic external fun nativeHostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String
+
+  @JvmStatic external fun nativeHostAckPendingUnpairsJson(handle: Long, stateDir: String, fpsJson: String, maxUnpairedAtMs: Long): String
 
   @JvmStatic external fun nativeHostRenameClientOfflineJson(stateDir: String, fp: String, name: String): String
 

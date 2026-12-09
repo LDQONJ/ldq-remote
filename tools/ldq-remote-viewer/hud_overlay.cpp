@@ -6783,6 +6783,10 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       badgeText = L"未允许控制";
       titleText = L"对方未允许控制";
       subText = L"对方未允许你控制此设备";
+    } else if (sessionEndedReason_ == "peer_unpaired") {
+      badgeText = L"配对已解除";
+      titleText = L"对方已解除配对";
+      subText = L"对方已解除与本机的配对，连接已断开";
     } else {
       badgeText = L"已被断开";
       titleText = L"远控连接已断开";
@@ -6843,6 +6847,8 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
   if (isSessionEnded_) {
     if (sessionEndedReason_ == "control_denied") {
       std::swprintf(waitBuf, 64, L"请在对方设备开启「允许控制本机」后重试");
+    } else if (sessionEndedReason_ == "peer_unpaired") {
+      std::swprintf(waitBuf, 64, L"如需继续控制请重新添加并配对设备");
     } else {
       std::swprintf(waitBuf, 64, L"自动重连已暂停，可手动重新接管");
     }

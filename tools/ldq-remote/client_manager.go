@@ -21,6 +21,7 @@ import (
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const (
@@ -61,6 +62,7 @@ type RemoteHostProfile struct {
 	TunnelServerToken     string `json:"tunnelServerToken"`
 	PeerCertFingerprint   string `json:"peerCertFingerprint"`
 	PeerClientFingerprint string `json:"peerClientFingerprint,omitempty"`
+	PeerPairedAtMs        int64  `json:"peerPairedAtMs,omitempty"`
 	WallpaperHash         string `json:"wallpaperHash,omitempty"`
 	HostScreenWidth       int    `json:"hostScreenWidth,omitempty"`
 	HostScreenHeight      int    `json:"hostScreenHeight,omitempty"`
@@ -225,6 +227,7 @@ type RemoteClientSnapshot struct {
 	StandaloneFilePeer  *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
 	HostStatuses        map[string]RemoteHostLiveStatus `json:"hostStatuses"`
 	Wallpapers          map[string]string               `json:"wallpapers"`
+	PeerUnpairedNames   []string                        `json:"peerUnpairedNames,omitempty"`
 }
 
 type activeClientSession struct {
@@ -776,6 +779,10 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			isHostMirroringTunnelServer(preservedDirectHost, prev.TunnelServer, prev.TunnelPort) {
 			preservedDirectHost = ""
 		}
+		peerPairedAtMs := prev.PeerPairedAtMs
+		if paired.PairedAtMs > 0 {
+			peerPairedAtMs = paired.PairedAtMs
+		}
 		next := normalizeRemoteProfile(RemoteHostProfile{
 			ID:                  prev.ID,
 			Name:                name,
@@ -798,6 +805,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			TunnelServerToken:     paired.ServerToken,
 			PeerCertFingerprint:   hostFP,
 			PeerClientFingerprint: peerCliFP,
+			PeerPairedAtMs:        peerPairedAtMs,
 			WallpaperHash:         firstNonEmptyStr(strings.TrimSpace(paired.WallpaperHash), prev.WallpaperHash),
 			HostScreenWidth:       func() int { if paired.ScreenWidth > 0 { return paired.ScreenWidth }; return prev.HostScreenWidth }(),
 			HostScreenHeight:      func() int { if paired.ScreenHeight > 0 { return paired.ScreenHeight }; return prev.HostScreenHeight }(),
@@ -867,6 +875,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		TunnelServerToken:     paired.ServerToken,
 		PeerCertFingerprint:   hostFP,
 		PeerClientFingerprint: peerCliFP,
+		PeerPairedAtMs:        func() int64 { if paired.PairedAtMs > 0 { return paired.PairedAtMs }; return 0 }(),
 		WallpaperHash:         strings.TrimSpace(paired.WallpaperHash),
 		HostScreenWidth:       max(0, paired.ScreenWidth),
 		HostScreenHeight:      max(0, paired.ScreenHeight),
@@ -1206,6 +1215,180 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	return a.GetRemoteClientSnapshot()
 }
 
+func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedAtMs int64) []RemoteHostProfile {
+	if matchFn == nil {
+		return nil
+	}
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	var toClose []*activeClientSession
+	var toCloseFile *standaloneFileSession
+	var removed []RemoteHostProfile
+
+	a.clientMu.Lock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return nil
+	}
+	kept := make([]RemoteHostProfile, 0, len(profiles))
+	for _, p := range profiles {
+		matched := matchFn(p)
+		if matched && unpairedAtMs > 0 && p.PeerPairedAtMs > 0 && unpairedAtMs <= p.PeerPairedAtMs {
+			matched = false
+		}
+		if !matched {
+			kept = append(kept, p)
+			continue
+		}
+		removed = append(removed, p)
+		if s := a.activeClients[p.ID]; s != nil {
+			toClose = append(toClose, s)
+			_ = a.detachActiveSessionLocked(s)
+		}
+		if a.standaloneFile != nil && a.standaloneFile.profile.ID == p.ID {
+			toCloseFile = a.standaloneFile
+			a.standaloneFile = nil
+		}
+	}
+	if len(removed) > 0 {
+		_ = saveRemoteProfilesAtomic(profilesPath, kept)
+	}
+	a.clientMu.Unlock()
+
+	for _, s := range toClose {
+		a.teardownClientSession(s, true)
+	}
+	if toCloseFile != nil {
+		a.teardownStandaloneFileSession(toCloseFile)
+	}
+	if len(removed) > 0 {
+		localFP, _ := a.loadClientIdentityCached(stateDir)
+		a.hostStateMu.Lock()
+		a.ensureHostStatusesLoadedLocked(stateDir, localFP)
+		for _, rp := range removed {
+			delete(a.hostStatuses, rp.ID)
+			delete(a.wallpaperCache, rp.ID)
+		}
+		persistStatuses := cloneHostStatusesMap(a.hostStatuses)
+		a.hostStateMu.Unlock()
+		_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
+		for _, rp := range removed {
+			a.deleteHostWallpaperThumbnail(stateDir, rp.ID)
+		}
+		if snap, sErr := a.GetRemoteClientSnapshot(); sErr == nil && a.ctx != nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+		}
+	}
+	return removed
+}
+
+func (a *App) resolveAuthorizedClientMatchForProfile(p RemoteHostProfile) (clientFP string, pairedAtMs int64) {
+	normCli := tunnel.NormalizeFingerprint(p.PeerClientFingerprint)
+	normHost := tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
+
+	var clients []tunnel.AuthorizedClientInfo
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		if strings.TrimSpace(a.pipeName) != "" {
+			pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			reply, err := a.callStatusPipe(pipeCtx, 1)
+			cancel()
+			if err == nil && reply.OK && reply.Status != nil {
+				clients = reply.Status.AuthorizedClients
+			}
+		}
+		if len(clients) == 0 {
+			clients = tunnel.BuildAuthorizedClientList(tunnel.ServiceConfig{StateDir: a.stateDirOverride})
+		}
+	} else {
+		pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		reply, err := a.callStatusPipe(pipeCtx, 1)
+		cancel()
+		if err == nil && reply.OK && reply.Status != nil {
+			clients = reply.Status.AuthorizedClients
+		} else {
+			svcInfo, _ := tunnel.QueryServiceStatus()
+			cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+			clients = tunnel.BuildAuthorizedClientList(cfg)
+		}
+	}
+	if len(normCli) == 64 {
+		for _, c := range clients {
+			if tunnel.NormalizeFingerprint(c.Fingerprint) == normCli {
+				return normCli, c.PairedAtMs
+			}
+		}
+		return normCli, 0
+	}
+	if len(normHost) == 64 {
+		for _, c := range clients {
+			if tunnel.NormalizeFingerprint(c.PeerHostFingerprint) == normHost {
+				return tunnel.NormalizeFingerprint(c.Fingerprint), c.PairedAtMs
+			}
+		}
+	}
+	return "", 0
+}
+
+func (a *App) unpinLocalHostClientBestEffort(fp string, passive bool) {
+	norm := tunnel.NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return
+	}
+	req := tunnel.PipeRequest{
+		Action:        tunnel.PipeActionUnpinClient,
+		Fingerprint:   norm,
+		SkipTombstone: passive,
+	}
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		if strings.TrimSpace(a.pipeName) != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			_, _ = tunnel.CallControlPipe(ctx, a.pipeName, req)
+			cancel()
+		}
+		if isDirWritableForClient(a.stateDirOverride) {
+			store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(a.stateDirOverride), nil)
+			_ = store.UnpinWithOptions(norm, !passive)
+		}
+		return
+	}
+
+	if passive {
+		if strings.TrimSpace(a.pipeName) != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			resp, err := tunnel.CallControlPipe(ctx, a.pipeName, req)
+			cancel()
+			if err == nil && resp.OK {
+				return
+			}
+		}
+		svcInfo, _ := tunnel.QueryServiceStatus()
+		cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+		if isDirWritableForClient(cfg.StateDir) {
+			store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+			_ = store.UnpinPassive(norm)
+		}
+		return
+	}
+
+	if strings.TrimSpace(a.pipeName) != "" {
+		resp, pipeErr := a.execAdminPipeActionWithTimeout(req, 4*time.Second)
+		if pipeErr == nil && resp.OK {
+			return
+		}
+		if tunnel.IsAccessDeniedError(pipeErr) {
+			return
+		}
+	}
+	svcInfo, _ := tunnel.QueryServiceStatus()
+	cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
+	if isDirWritableForClient(cfg.StateDir) {
+		store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+		_ = store.Unpin(norm)
+	}
+}
+
 func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -1214,6 +1397,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 
 	var toClose *activeClientSession
 	var toCloseFile *standaloneFileSession
+	var deletedTarget *RemoteHostProfile
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
 	a.clientMu.Lock()
@@ -1238,9 +1422,12 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	}
 	filtered := make([]RemoteHostProfile, 0, len(profiles))
 	for _, p := range profiles {
-		if p.ID != id {
-			filtered = append(filtered, p)
+		if p.ID == id {
+			cp := p
+			deletedTarget = &cp
+			continue
 		}
+		filtered = append(filtered, p)
 	}
 	if err := saveRemoteProfilesAtomic(profilesPath, filtered); err != nil {
 		a.clientMu.Unlock()
@@ -1260,6 +1447,43 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	a.deleteHostWallpaperThumbnail(stateDir, id)
 	if toClose != nil {
 		a.teardownClientSession(toClose, true)
+	}
+	if deletedTarget != nil {
+		matchedClientFP, matchedPairedAtMs := a.resolveAuthorizedClientMatchForProfile(*deletedTarget)
+		unpairedAtMs := time.Now().UnixMilli()
+		if matchedPairedAtMs >= unpairedAtMs {
+			unpairedAtMs = matchedPairedAtMs + 1
+		}
+		if strings.ToUpper(strings.TrimSpace(deletedTarget.TransportMode)) != TransportDirectTCP &&
+			len(tunnel.NormalizeFingerprint(deletedTarget.PeerCertFingerprint)) == 64 &&
+			strings.TrimSpace(deletedTarget.TunnelToken) != "" {
+			localHostFP := a.localHostFingerprintBestEffort(stateDir)
+			localDevName := tunnel.DefaultHostDisplayName()
+			unpairFn := a.unpairRemotePeerFn
+			if unpairFn == nil {
+				unpairFn = tunnel.UnpairRemotePeer
+			}
+			req := tunnel.UnpairRemotePeerRequest{
+				ServerAddr:           tunnel.MergeJNIServerAddr(deletedTarget.TunnelServer, deletedTarget.TunnelPort),
+				RelayServers:         append([]tunnel.RelayServerEntry(nil), deletedTarget.RelayServers...),
+				Room:                 deletedTarget.TunnelRoom,
+				Token:                deletedTarget.TunnelToken,
+				ServerToken:          deletedTarget.TunnelServerToken,
+				PeerFingerprint:      deletedTarget.PeerCertFingerprint,
+				IdentityDir:          stateDir,
+				LocalHostFingerprint: localHostFP,
+				DeviceName:           localDevName,
+				UnpairedAtMs:         unpairedAtMs,
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+				defer cancel()
+				_, _ = unpairFn(ctx, req)
+			}()
+		}
+		if matchedClientFP != "" {
+			a.unpinLocalHostClientBestEffort(matchedClientFP, false)
+		}
 	}
 	return a.GetRemoteClientSnapshot()
 }
@@ -1456,6 +1680,7 @@ func (a *App) buildLocalInitiatorHostFallback(clientStateDir string) *tunnel.Pee
 		ServerToken:     cfg.ServerToken,
 		TargetPort:      targetPort,
 		StreamPort:      streamPort,
+		PairedAtMs:      time.Now().UnixMilli(),
 	})
 }
 
@@ -1543,6 +1768,7 @@ func (a *App) upsertProfileFromPairedPeerHost(peerHost *tunnel.PeerHostDescripto
 		HostOS:                norm.HostOS,
 		ScreenWidth:           norm.ScreenWidth,
 		ScreenHeight:          norm.ScreenHeight,
+		PairedAtMs:            norm.PairedAtMs,
 	}
 	prof, err := a.persistPairedRemoteResult(stateDir, paired)
 	if err != nil {
@@ -2843,6 +3069,8 @@ func normalizeDesktopSessionEndedReason(reason string) string {
 		return tunnel.SessionEndedReasonHostLocked
 	case tunnel.SessionEndedReasonControlDenied:
 		return tunnel.SessionEndedReasonControlDenied
+	case tunnel.SessionEndedReasonPeerUnpaired:
+		return tunnel.SessionEndedReasonPeerUnpaired
 	default:
 		return tunnel.SessionEndedReasonKicked
 	}
@@ -2876,6 +3104,11 @@ func formatDesktopSessionEndedNotice(reason, by string) string {
 			return fmt.Sprintf("%s 未允许你控制此设备", cleanBy)
 		}
 		return "对方未允许你控制此设备"
+	case tunnel.SessionEndedReasonPeerUnpaired:
+		if cleanBy != "" {
+			return fmt.Sprintf("%s 已解除与本机的配对，连接已断开", cleanBy)
+		}
+		return "对方已解除与本机的配对，连接已断开"
 	default:
 		if cleanBy != "" {
 			return fmt.Sprintf("当前远控已被 %s 远程断开", cleanBy)

@@ -164,9 +164,12 @@ func TestDesktopControlDeniedSessionEndedFormatting(t *testing.T) {
 }
 
 type redactedPairingPipeStub struct {
-	stateDir string
-	hostFP   string
-	pairing  tunnel.PairingStatusReply
+	stateDir       string
+	hostFP         string
+	pairing        tunnel.PairingStatusReply
+	pendingUnpairs []tunnel.PendingUnpairRecord
+	ackCalls       [][]string
+	ackMaxAtMs     int64
 }
 
 func (s *redactedPairingPipeStub) HandleControlPipeRequest(req tunnel.PipeRequest) tunnel.PipeResponse {
@@ -187,12 +190,19 @@ func (s *redactedPairingPipeStub) HandleControlPipeRequest(req tunnel.PipeReques
 					Token:       "local-host-secret",
 					ServerToken: "local-srv-secret",
 				},
-				Pairing: &pCopy,
+				Pairing:        &pCopy,
+				PendingUnpairs: append([]tunnel.PendingUnpairRecord(nil), s.pendingUnpairs...),
 			},
 		}
 	case tunnel.PipeActionGetPairing:
 		pCopy := s.pairing
 		return tunnel.PipeResponse{OK: true, Pairing: &pCopy}
+	case tunnel.PipeActionAckPendingUnpairs:
+		s.ackCalls = append(s.ackCalls, append([]string(nil), req.Fingerprints...))
+		if req.MaxUnpairedAtMs > s.ackMaxAtMs {
+			s.ackMaxAtMs = req.MaxUnpairedAtMs
+		}
+		return tunnel.PipeResponse{OK: true}
 	default:
 		return tunnel.PipeResponse{OK: true}
 	}
@@ -278,5 +288,277 @@ func TestCollectSnapshotConsumesPairedPeerHostFromRedactedStatusPipe(t *testing.
 	}
 	if snap2.BidirectionalPaired {
 		t.Fatalf("expected BidirectionalPaired=false after initial consumption")
+	}
+}
+
+func TestDeleteRemoteProfileSendsUnpairAndUnpinsLocalHost(t *testing.T) {
+	tmpDir := t.TempDir()
+	peerHostFP := strings.Repeat("1", 64)
+	peerCliFP := strings.Repeat("2", 64)
+	unpairCh := make(chan tunnel.UnpairRemotePeerRequest, 1)
+
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-delete-unpair-test-pipe`,
+		stateDirOverride: tmpDir,
+		unpairRemotePeerFn: func(ctx context.Context, req tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error) {
+			unpairCh <- req
+			return tunnel.UnpairRemotePeerResult{Acked: true}, nil
+		},
+	}
+	savedSnap, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:                  "Peer-To-Delete",
+		SessionProtocol:       SessionProtocolDirectStream,
+		TransportMode:         TransportP2PFirst,
+		TunnelServer:          "203.0.113.10:34880",
+		TunnelRoom:            "room-del",
+		TunnelToken:           "tok-del",
+		PeerCertFingerprint:   peerHostFP,
+		PeerClientFingerprint: peerCliFP,
+		PeerPairedAtMs:        1700000000000,
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	if len(savedSnap.Profiles) != 1 {
+		t.Fatalf("expected 1 saved profile, got %+v", savedSnap.Profiles)
+	}
+
+	snap, err := app.DeleteRemoteProfile(savedSnap.Profiles[0].ID)
+	if err != nil {
+		t.Fatalf("DeleteRemoteProfile: %v", err)
+	}
+	if len(snap.Profiles) != 0 {
+		t.Fatalf("expected profile deleted, got %+v", snap.Profiles)
+	}
+
+	select {
+	case req := <-unpairCh:
+		if !strings.EqualFold(req.PeerFingerprint, peerHostFP) ||
+			req.Room != "room-del" ||
+			req.Token != "tok-del" ||
+			req.UnpairedAtMs <= 0 {
+			t.Fatalf("unexpected UnpairRemotePeerRequest: %+v", req)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected DeleteRemoteProfile to invoke unpairRemotePeerFn asynchronously")
+	}
+}
+
+func TestCollectSnapshotConsumesPendingUnpairsWithStaleGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliDir := filepath.Join(tmpDir, "client")
+
+	oldHostFP := strings.Repeat("1", 64)
+	oldCliFP := strings.Repeat("2", 64)
+	repairedHostFP := strings.Repeat("3", 64)
+	repairedCliFP := strings.Repeat("4", 64)
+
+	app := &App{
+		stateDirOverride: cliDir,
+	}
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:                  "Peer-Unpaired",
+		SessionProtocol:       SessionProtocolDirectStream,
+		TransportMode:         TransportP2PFirst,
+		TunnelServer:          "203.0.113.10:34880",
+		TunnelRoom:            "room-old",
+		TunnelToken:           "tok-old",
+		PeerCertFingerprint:   oldHostFP,
+		PeerClientFingerprint: oldCliFP,
+		PeerPairedAtMs:        1000,
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile old: %v", err)
+	}
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:                  "Peer-RePaired",
+		SessionProtocol:       SessionProtocolDirectStream,
+		TransportMode:         TransportP2PFirst,
+		TunnelServer:          "203.0.113.10:34880",
+		TunnelRoom:            "room-repaired",
+		TunnelToken:           "tok-repaired",
+		PeerCertFingerprint:   repairedHostFP,
+		PeerClientFingerprint: repairedCliFP,
+		PeerPairedAtMs:        3000,
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile re-paired: %v", err)
+	}
+
+	stub := &redactedPairingPipeStub{
+		stateDir: hostDir,
+		hostFP:   strings.Repeat("9", 64),
+		pendingUnpairs: []tunnel.PendingUnpairRecord{
+			{
+				ClientFingerprint: oldCliFP,
+				HostFingerprint:   oldHostFP,
+				DeviceName:        "Peer-Unpaired",
+				UnpairedAtMs:      2000,
+			},
+			{
+				ClientFingerprint: repairedCliFP,
+				HostFingerprint:   repairedHostFP,
+				DeviceName:        "Peer-RePaired",
+				UnpairedAtMs:      2000, // stale: paired later at 3000
+			},
+		},
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ldq-unpair-consume-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := tunnel.StartControlPipeServer(ctx, pipeName, tunnel.NewRedactedStatusPipeHandler(stub))
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stop()
+	app.pipeName = pipeName
+
+	snap, err := app.collectSnapshot(false)
+	if err != nil {
+		t.Fatalf("collectSnapshot: %v", err)
+	}
+	if len(snap.PeerUnpairedNames) != 1 || snap.PeerUnpairedNames[0] != "Peer-Unpaired" {
+		t.Fatalf("expected PeerUnpairedNames=[Peer-Unpaired], got %+v", snap.PeerUnpairedNames)
+	}
+	cliSnap, err := app.GetRemoteClientSnapshot()
+	if err != nil {
+		t.Fatalf("GetRemoteClientSnapshot: %v", err)
+	}
+	if len(cliSnap.Profiles) != 1 || !strings.EqualFold(cliSnap.Profiles[0].PeerCertFingerprint, repairedHostFP) {
+		t.Fatalf("expected only re-paired profile kept, got %+v", cliSnap.Profiles)
+	}
+	if len(stub.ackCalls) != 1 || stub.ackMaxAtMs != 2000 {
+		t.Fatalf("expected AckPendingUnpairs called once with max=2000, got ackCalls=%+v max=%d", stub.ackCalls, stub.ackMaxAtMs)
+	}
+}
+
+func TestProbeRemoteHostsAppliesPeerUnpairedPassiveCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "desktop-probe-unpair-srv",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliDir := filepath.Join(tmpDir, "cli")
+
+	cliID, err := tunnel.LoadOrCreateIdentity(filepath.Join(cliDir, "client_identity.json"), "Desktop-Client")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+
+	hostSvc, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "desktop-unpair-room",
+		Token:               "desktop-unpair-tok",
+		ServerToken:         "desktop-probe-unpair-srv",
+		HostName:            "Remote-Host",
+		TargetAddr:          "127.0.0.1:3389",
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         -2,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+
+	var lanPort int
+	for i := 0; i < 40; i++ {
+		if p := hostSvc.BoundLanPairPort(); p > 0 {
+			lanPort = p
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	pairSt, err := hostSvc.StartPairing()
+	if err != nil {
+		t.Fatalf("hostSvc.StartPairing: %v", err)
+	}
+	pairRes, err := tunnel.PairHost(ctx, tunnel.PairHostRequest{
+		IdentityDir:      cliDir,
+		DeviceName:       "Desktop-Client",
+		DeviceType:       "pc",
+		PinCode:          pairSt.PinCode,
+		ServerAddr:       srv.Addr().String(),
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: lanPort,
+		Timeout:          5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PairHost: %v", err)
+	}
+	pairedAt := pairRes.PairedAtMs
+	if pairedAt <= 0 {
+		pairedAt = time.Now().UnixMilli()
+	}
+
+	unpairCalls := 0
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-probe-unpair-pipe`,
+		stateDirOverride: cliDir,
+		unpairRemotePeerFn: func(ctx context.Context, req tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error) {
+			unpairCalls++
+			return tunnel.UnpairRemotePeerResult{Acked: true}, nil
+		},
+	}
+	savedSnap, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:                  "Remote-Host",
+		SessionProtocol:       SessionProtocolDirectStream,
+		TransportMode:         TransportRelayOnly,
+		TunnelServer:          srv.Addr().String(),
+		TunnelRoom:            "desktop-unpair-room",
+		TunnelToken:           "desktop-unpair-tok",
+		TunnelServerToken:     "desktop-probe-unpair-srv",
+		PeerCertFingerprint:   hostSvc.Fingerprint(),
+		PeerClientFingerprint: strings.Repeat("E", 64),
+		PeerPairedAtMs:        pairedAt,
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	if len(savedSnap.Profiles) != 1 {
+		t.Fatalf("expected 1 saved profile, got %+v", savedSnap.Profiles)
+	}
+	targetID := savedSnap.Profiles[0].ID
+
+	if !hostSvc.UnpinClient(cliID.Fingerprint) {
+		t.Fatalf("hostSvc.UnpinClient failed")
+	}
+
+	var finalSnap RemoteClientSnapshot
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, err := app.probeRemoteHostsInternal(targetID, true)
+		if err != nil {
+			t.Fatalf("probeRemoteHostsInternal: %v", err)
+		}
+		if len(snap.PeerUnpairedNames) > 0 {
+			finalSnap = snap
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if len(finalSnap.PeerUnpairedNames) != 1 || finalSnap.PeerUnpairedNames[0] != "Remote-Host" {
+		t.Fatalf("expected PeerUnpairedNames=[Remote-Host], got %+v", finalSnap.PeerUnpairedNames)
+	}
+	if len(finalSnap.Profiles) != 0 {
+		t.Fatalf("expected passively unpaired profile deleted, got %+v", finalSnap.Profiles)
+	}
+	if unpairCalls != 0 {
+		t.Fatalf("expected passive probe cleanup NOT to invoke reverse unpairRemotePeerFn, got %d calls", unpairCalls)
 	}
 }

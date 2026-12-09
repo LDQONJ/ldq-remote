@@ -28,6 +28,7 @@ const (
 	PipeActionGetPairing        PipeAction = "get_pairing"
 	PipeActionSyncClients       PipeAction = "sync_clients"
 	PipeActionSetClientControl  PipeAction = "set_client_control"
+	PipeActionAckPendingUnpairs PipeAction = "ack_pending_unpairs"
 	PipeActionPairOutbound      PipeAction = "pair_outbound"
 	PipeActionSyncLocalClientFP PipeAction = "sync_local_client_fp"
 	PipeActionLaunchDesktopTray PipeAction = "launch_desktop_tray"
@@ -91,6 +92,9 @@ type PipeRequest struct {
 	ClientDeviceType         string                `json:"clientDeviceType,omitempty"`
 	UpdateDeviceType         bool                  `json:"updateDeviceType,omitempty"`
 	AllowControl             bool                  `json:"allowControl,omitempty"`
+	SkipTombstone            bool                  `json:"skipTombstone,omitempty"`
+	Fingerprints             []string              `json:"fingerprints,omitempty"`
+	MaxUnpairedAtMs          int64                 `json:"maxUnpairedAtMs,omitempty"`
 	ClientFingerprint        string                `json:"clientFingerprint,omitempty"`
 	PairRequest              *PairHostRequest      `json:"pairRequest,omitempty"`
 	AllowPeerControlMe       bool                  `json:"allowPeerControlMe,omitempty"`
@@ -148,6 +152,7 @@ type PipeStatusReply struct {
 	ServerTokenConfigured bool                      `json:"serverTokenConfigured,omitempty"`
 	SecretsRedacted       bool                      `json:"secretsRedacted,omitempty"`
 	AuthorizedClients     []AuthorizedClientInfo    `json:"authorizedClients"`
+	PendingUnpairs        []PendingUnpairRecord     `json:"pendingUnpairs,omitempty"`
 	Pairing               *PairingStatusReply       `json:"pairing,omitempty"`
 	ExtendDisplay         *ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
 	ActiveFilePeers       []FilePeerSummary         `json:"activeFilePeers,omitempty"`
@@ -353,6 +358,7 @@ func NewRedactedStatusPipeHandler(inner ControlPipeHandler) ControlPipeHandler {
 func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 	switch req.Action {
 	case PipeActionPing, PipeActionGetStatus, PipeActionGetPairing, PipeActionSyncLocalClientFP,
+		PipeActionAckPendingUnpairs,
 		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
 		PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
 		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,

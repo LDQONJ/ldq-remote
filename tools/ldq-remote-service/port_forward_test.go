@@ -440,6 +440,72 @@ func TestPortForwardDualStackLoopback(t *testing.T) {
 	assertTCPEchoRoundTripAddr(t, "::1", fwdLocalPort, "from-v6", "v6:")
 }
 
+func TestPortForwardRepeatedDialFailuresDoNotExhaustQUICStreams(t *testing.T) {
+	closedLocalPort := reserveFreeTCPPort(t)
+	closedRemotePort := reserveFreeTCPPort(t)
+	revRemotePort := reserveFreeTCPPort(t)
+	fwdLocalPort := reserveFreeTCPPort(t)
+
+	liveClientEchoPort, stopCliEcho := startTCPEchoServer(t, "cli:")
+	defer stopCliEcho()
+	liveHostEchoPort, stopHostEcho := startTCPEchoServer(t, "host:")
+	defer stopHostEcho()
+
+	rules := []PortForwardRule{
+		{ID: "rev-leak", Name: "adb-rev", Direction: PortForwardReverse, Enabled: true, LocalPort: closedLocalPort, RemotePort: revRemotePort},
+		{ID: "fwd-leak", Name: "adb-fwd", Direction: PortForwardForward, Enabled: true, LocalPort: fwdLocalPort, RemotePort: closedRemotePort},
+	}
+	env := startPortForwardTestHarness(t, liveHostEchoPort, rules)
+	defer env.cleanup()
+
+	waitRuleActive(t, env.hub.Statuses, "rev-leak", true)
+	waitRuleActive(t, env.hub.Statuses, "fwd-leak", true)
+
+	drainFailedDial := func(port int, kind string) {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		var oneByte [1]byte
+		for i := 0; i < 300; i++ {
+			c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("%s iter %d dial failed: %v", kind, i, err)
+			}
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			_, rErr := c.Read(oneByte[:])
+			_ = c.Close()
+			if rErr == nil {
+				t.Fatalf("%s iter %d unexpectedly succeeded instead of failing cleanly", kind, i)
+			}
+			if ne, ok := rErr.(net.Error); ok && ne.Timeout() {
+				t.Fatalf("%s iter %d stalled/timed out waiting for close (stream credit exhaustion?): %v", kind, i, rErr)
+			}
+		}
+	}
+
+	// Stress reverse forward > MaxIncomingStreams (256) against an unreachable client port.
+	drainFailedDial(revRemotePort, "reverse")
+
+	if err := env.hub.SetRules([]PortForwardRule{
+		{ID: "rev-leak", Name: "adb-rev", Direction: PortForwardReverse, Enabled: true, LocalPort: liveClientEchoPort, RemotePort: revRemotePort},
+		{ID: "fwd-leak", Name: "adb-fwd", Direction: PortForwardForward, Enabled: true, LocalPort: fwdLocalPort, RemotePort: closedRemotePort},
+	}); err != nil {
+		t.Fatalf("SetRules recover reverse: %v", err)
+	}
+	waitRuleActive(t, env.hub.Statuses, "rev-leak", true)
+	assertTCPEchoRoundTrip(t, revRemotePort, "after-300-rev-fails", "cli:")
+
+	// Stress forward mapping > MaxIncomingStreams (256) against an unreachable host port.
+	drainFailedDial(fwdLocalPort, "forward")
+
+	if err := env.hub.SetRules([]PortForwardRule{
+		{ID: "rev-leak", Name: "adb-rev", Direction: PortForwardReverse, Enabled: true, LocalPort: liveClientEchoPort, RemotePort: revRemotePort},
+		{ID: "fwd-leak", Name: "adb-fwd", Direction: PortForwardForward, Enabled: true, LocalPort: fwdLocalPort, RemotePort: liveHostEchoPort},
+	}); err != nil {
+		t.Fatalf("SetRules recover forward: %v", err)
+	}
+	waitRuleActive(t, env.hub.Statuses, "fwd-leak", true)
+	assertTCPEchoRoundTrip(t, fwdLocalPort, "after-300-fwd-fails", "host:")
+}
+
 func (h *HostService) qConnAnyForTest() *quic.Conn {
 	h.activeConnsMu.Lock()
 	defer h.activeConnsMu.Unlock()

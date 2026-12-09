@@ -149,6 +149,7 @@ class HudOverlay {
     if (reason == "consent_timeout") return L"等待确认超时";
     if (reason == "host_locked") return L"被控端已锁屏";
     if (reason == "control_denied") return L"对方未允许控制";
+    if (reason == "peer_unpaired") return L"对方已解除配对";
     return L"连接已被断开";
   }
   std::wstring capsuleDisplayText() const {

@@ -28,6 +28,7 @@ object DirectStreamProtocol {
   const val MSG_SESSION_ENDED = 0x0B
   const val MSG_HOST_AWAITING_CONSENT = 0x0D
   const val SESSION_ENDED_REASON_CONTROL_DENIED = "control_denied"
+  const val SESSION_ENDED_REASON_PEER_UNPAIRED = "peer_unpaired"
 
   const val MSG_HELLO = 0x10
   const val MSG_SET_VIDEO_CONFIG = 0x11
@@ -619,6 +620,7 @@ object DirectStreamProtocol {
     "consent_timeout" -> "consent_timeout"
     "host_locked" -> "host_locked"
     SESSION_ENDED_REASON_CONTROL_DENIED -> SESSION_ENDED_REASON_CONTROL_DENIED
+    SESSION_ENDED_REASON_PEER_UNPAIRED -> SESSION_ENDED_REASON_PEER_UNPAIRED
     else -> "kicked"
   }
 
@@ -641,6 +643,7 @@ object DirectStreamProtocol {
       "consent_timeout" -> if (cleanBy.isNotEmpty()) "等待 $cleanBy 确认屏幕共享超时" else "等待对方确认屏幕共享超时"
       "host_locked" -> if (cleanBy.isNotEmpty()) "$cleanBy 已锁屏，无法启用屏幕共享" else "被控端已锁屏，无法启用屏幕共享"
       SESSION_ENDED_REASON_CONTROL_DENIED -> if (cleanBy.isNotEmpty()) "$cleanBy 未允许你控制此设备" else "对方未允许你控制此设备"
+      SESSION_ENDED_REASON_PEER_UNPAIRED -> if (cleanBy.isNotEmpty()) "$cleanBy 已解除与本机的配对" else "对方已解除与本机的配对"
       else -> if (cleanBy.isNotEmpty()) "当前远控已被 $cleanBy 远程断开" else "当前远控已被远程断开"
     }
   }

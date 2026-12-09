@@ -1504,8 +1504,20 @@ async function refreshSnapshot(forceFull = false) {
       refreshAllRelaySelectors();
     }
     renderStatusOverview(snap);
-    if (snap.bidirectionalPaired) {
+    const hasUnpairedNotice = Array.isArray(snap.peerUnpairedNames) && snap.peerUnpairedNames.length > 0;
+    if (snap.bidirectionalPaired || hasUnpairedNotice) {
       await refreshClientSnapshot();
+    }
+    if (hasUnpairedNotice) {
+      if (detailCardProfileId && !findRemoteProfileById(detailCardProfileId)) {
+        closeDeviceDetailCardModal();
+      }
+      if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId)) {
+        closeRemoteEditorModal();
+      }
+      showToast(`对方已解除配对，已自动移除：${snap.peerUnpairedNames.join("、")}`);
+    }
+    if (snap.bidirectionalPaired) {
       void probeRemoteHosts(true);
     }
   } catch (err) {
@@ -2190,6 +2202,16 @@ async function probeRemoteHosts(force = false) {
     if (snap) {
       currentClientSnap = snap;
       renderRemoteClientUI(snap);
+      if (Array.isArray(snap.peerUnpairedNames) && snap.peerUnpairedNames.length > 0) {
+        if (detailCardProfileId && !findRemoteProfileById(detailCardProfileId, snap)) {
+          closeDeviceDetailCardModal();
+        }
+        if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
+          closeRemoteEditorModal();
+        }
+        showToast(`对方已解除配对，已自动移除：${snap.peerUnpairedNames.join("、")}`);
+        void refreshSnapshot(false);
+      }
     }
   } catch {
     // Keep existing cached statuses silently on transient probe failure.
@@ -4647,6 +4669,7 @@ function wireRemoteClientEvents() {
       currentClientSnap = next;
       closeDeviceDetailCardModal();
       renderRemoteClientUI(next);
+      void refreshSnapshot(false);
       showToast(`已删除设备：${targetName}`);
     } catch (err) {
       showToast(`删除失败：${err?.message || err}`, true);
@@ -4673,6 +4696,7 @@ function wireRemoteClientEvents() {
       currentClientSnap = next;
       renderRemoteClientUI(next);
       closeRemoteEditorModal();
+      void refreshSnapshot(false);
       showToast(`已删除设备：${targetName}`);
     } catch (err) {
       showToast(`删除失败：${err?.message || err}`, true);
@@ -4891,6 +4915,16 @@ async function bootstrap() {
     if (snap) {
       currentClientSnap = snap;
       renderRemoteClientUI(snap);
+      if (Array.isArray(snap.peerUnpairedNames) && snap.peerUnpairedNames.length > 0) {
+        if (detailCardProfileId && !findRemoteProfileById(detailCardProfileId, snap)) {
+          closeDeviceDetailCardModal();
+        }
+        if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
+          closeRemoteEditorModal();
+        }
+        showToast(`对方已解除配对，已自动移除：${snap.peerUnpairedNames.join("、")}`);
+        void refreshSnapshot(false);
+      }
     }
   });
   window.runtime?.EventsOn?.("ldq:extend-category", (cat) => {

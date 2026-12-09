@@ -1142,6 +1142,12 @@ func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 		}
 	}
 	sw, sh := h.currentScreenSize()
+	var pairedAtMs int64
+	if h.trusted != nil {
+		pairedAtMs = h.trusted.NextMonotonicTimestampMs()
+	} else {
+		pairedAtMs = time.Now().UnixMilli()
+	}
 	return NormalizePeerHostDescriptor(&PeerHostDescriptor{
 		HostName:        h.hostName,
 		HostFingerprint: h.identity.Fingerprint,
@@ -1158,6 +1164,7 @@ func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 		WallpaperHash:   wp.Hash,
 		ScreenWidth:     sw,
 		ScreenHeight:    sh,
+		PairedAtMs:      pairedAtMs,
 	})
 }
 
@@ -1221,14 +1228,25 @@ func (h *HostService) SyncTrustedClients() {
 	h.activeConnsMu.Unlock()
 
 	h.ctrlSessionsMu.Lock()
+	var unpairedCtrl []*hostControlSession
 	var deniedCtrl []*hostControlSession
 	for _, s := range h.ctrlSessions {
-		if !h.isControlAllowedForPeer(s.clientFP) {
+		if !h.trusted.IsAllowed(s.clientFP) {
+			unpairedCtrl = append(unpairedCtrl, s)
+		} else if !h.isControlAllowedForPeer(s.clientFP) {
 			deniedCtrl = append(deniedCtrl, s)
 		}
 	}
 	h.ctrlSessionsMu.Unlock()
-	terminatedConns := make(map[*quic.Conn]bool, len(deniedCtrl))
+	terminatedConns := make(map[*quic.Conn]bool, len(unpairedCtrl)+len(deniedCtrl))
+	for _, s := range unpairedCtrl {
+		if s.conn != nil {
+			terminatedConns[s.conn] = true
+		}
+		log.Printf("[host] 🔌 设备已解除配对，立即终止活跃远控会话: sid=%s fp=%s",
+			s.id, ShortFingerprint(s.clientFP))
+		h.terminateControlSession(s, SessionEndedReasonPeerUnpaired, "")
+	}
 	for _, s := range deniedCtrl {
 		if s.conn != nil {
 			terminatedConns[s.conn] = true
@@ -1245,8 +1263,11 @@ func (h *HostService) SyncTrustedClients() {
 		_ = target.conn.CloseWithError(QuicAppErrControlDenied, encodeSessionEndedCloseReason(SessionEndedReasonControlDenied, ""))
 	}
 	for _, target := range revokeUnpaired {
+		if terminatedConns[target.conn] {
+			continue
+		}
 		log.Printf("[host] 🔌 检测到设备已从白名单移除，主动断开活跃隧道: fp=%s", ShortFingerprint(target.fp))
-		_ = target.conn.CloseWithError(403, "device unpaired")
+		_ = target.conn.CloseWithError(QuicAppErrPeerUnpaired, encodeSessionEndedCloseReason(SessionEndedReasonPeerUnpaired, ""))
 	}
 	h.ctrlStatusGen.Add(1)
 	h.notifyRegisterStatusUpdate()
@@ -1644,7 +1665,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		return ""
 	}
 	sw, sh := h.currentScreenSize()
-	return SealHostControlStatusFullWithScreenAndDenied(
+	return SealHostControlStatusFullWithScreenDeniedAndRevoked(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
@@ -1655,6 +1676,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		sh,
 		h.SnapshotControlStatus(),
 		h.trusted.DeniedClientShortFPs(),
+		h.trusted.RevokedClients(),
 	)
 }
 
@@ -1698,6 +1720,31 @@ func (h *HostService) UnpinClient(fp string) bool {
 		h.SyncTrustedClients()
 	}
 	return ok
+}
+
+func (h *HostService) UnpinClientPassive(fp string) bool {
+	if h == nil || h.trusted == nil {
+		return false
+	}
+	ok := h.trusted.UnpinPassive(fp)
+	if ok {
+		h.SyncTrustedClients()
+	}
+	return ok
+}
+
+func (h *HostService) PendingUnpairs() []PendingUnpairRecord {
+	if h == nil || h.trusted == nil {
+		return nil
+	}
+	return h.trusted.PendingUnpairs()
+}
+
+func (h *HostService) AckPendingUnpairs(fps []string, maxUnpairedAtMs int64) bool {
+	if h == nil || h.trusted == nil {
+		return false
+	}
+	return h.trusted.AckPendingUnpairs(fps, maxUnpairedAtMs)
 }
 
 func (h *HostService) RenameClient(fp, newName string) bool {
@@ -1751,6 +1798,8 @@ func (h *HostService) terminateControlSession(sess *hostControlSession, reason, 
 			code = QuicAppErrSessionTakenOver
 		case SessionEndedReasonControlDenied:
 			code = QuicAppErrControlDenied
+		case SessionEndedReasonPeerUnpaired:
+			code = QuicAppErrPeerUnpaired
 		}
 		_ = sess.conn.CloseWithError(code, encodeSessionEndedCloseReason(reason, by))
 	}
@@ -1854,6 +1903,45 @@ func (h *HostService) handleSessionKickPacket(pkt ControlPacket, udpRemote *net.
 			return
 		}
 		h.sendSessionKickAckReply(reply, udpRemote, isLan)
+	}
+
+	if req.Action == "unpair" {
+		if !h.trusted.IsAllowed(normCallerFP) {
+			if h.trusted.HasPendingUnpair(normCallerFP) {
+				sendAck(sessionKickAckWire{Ok: true})
+				return
+			}
+			log.Printf("[host] ⛔ 拒绝未授权设备的解除配对请求: fp=%s", ShortFingerprint(normCallerFP))
+			sendAck(sessionKickAckWire{
+				Ok:          false,
+				Controllers: h.SnapshotControlStatus(),
+				Error:       "该控制设备未在主机信任白名单内",
+			})
+			return
+		}
+		peerHostFP := NormalizeFingerprint(req.PeerHostFP)
+		if len(peerHostFP) != 64 {
+			if rec, ok := h.trusted.DynamicRecords()[normCallerFP]; ok {
+				peerHostFP = NormalizeFingerprint(rec.PeerHostFingerprint)
+			}
+		}
+		byName := SanitizeDeviceName(req.ByDeviceName)
+		if byName == "" {
+			byName, _ = h.resolveClientDisplayMeta(normCallerFP)
+		}
+		unpairedAtMs := req.UnpairedAtMs
+		if unpairedAtMs <= 0 {
+			unpairedAtMs = pkt.Timestamp
+		}
+		if unpairedAtMs <= 0 {
+			unpairedAtMs = time.Now().UnixMilli()
+		}
+		h.trusted.RecordPendingUnpair(normCallerFP, peerHostFP, byName, unpairedAtMs)
+		h.UnpinClientPassive(normCallerFP)
+		log.Printf("[host] 🔓 收到对端解除配对信令，已自动移除信任并记录待同步解绑: name=%q fp=%s peerHostFP=%s",
+			byName, ShortFingerprint(normCallerFP), ShortFingerprint(peerHostFP))
+		sendAck(sessionKickAckWire{Ok: true})
+		return
 	}
 
 	// Enforce strict trust allowlist without pairing-window exemption for remote session termination.
@@ -3391,7 +3479,8 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 	}
 	strictNow := h.isStrictAllowlistActive()
 	peerTrusted := h.trusted.IsAllowed(pkt.CertFP)
-	if strictNow && !peerTrusted {
+	peerRevokedOnly := strictNow && !peerTrusted && h.trusted.IsRevoked(pkt.CertFP)
+	if strictNow && !peerTrusted && !peerRevokedOnly {
 		return
 	}
 	if !VerifyControlHMAC(&pkt, "ldq-lan-discover", h.cfg.Token) {
@@ -3405,6 +3494,24 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 		return
 	}
 	h.recordAuthSuccess(normRemote, pkt.CertFP)
+
+	if peerRevokedOnly {
+		offer := ControlPacket{
+			Type:           MsgLanHostOffer,
+			Room:           h.cfg.Room,
+			Role:           "host",
+			CertFP:         h.identity.Fingerprint,
+			CtrlStatusBlob: h.sealedControlStatusBlob(),
+			Seq:            pkt.Seq,
+			SentNs:         pkt.SentNs,
+			Online:         false,
+		}
+		SignControlPacket(&offer, "ldq-lan-offer", h.cfg.Token)
+		if raw, e := encodeControlPacket(offer); e == nil {
+			_, _ = lanConn.WriteToUDP(raw, normRemote)
+		}
+		return
+	}
 
 	wp := h.cachedWallpaperSnapshotNonBlocking()
 	offer := ControlPacket{
@@ -4986,9 +5093,9 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 }
 
 func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, hostFwd *hostForwardConn, filePeer *hostFilePeer) {
+	defer closeQUICStreamBothHalves(stream)
 	var hdr [1]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-		_ = stream.Close()
 		return
 	}
 	stype := hdr[0]
@@ -5597,6 +5704,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		peerHostFP = peerHost.HostFingerprint
 	}
 	h.trusted.PinOrUpdatePeer(clientFP, cleanName, cleanType, peerHostFP, true)
+	pairedAtMs := h.trusted.PairedAtMs(clientFP)
 	if peerHost != nil {
 		h.pairing.SetConsumedPeerHost(clientFP, peerHost, req.AllowPeerControl)
 	}
@@ -5643,6 +5751,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		HostOS:                CurrentHostOS(),
 		ScreenWidth:           func() int { sw, _ := h.currentScreenSize(); return sw }(),
 		ScreenHeight:          func() int { _, sh := h.currentScreenSize(); return sh }(),
+		PairedAtMs:            pairedAtMs,
 	}
 	_ = writePairFrame(stream, resp)
 	log.Printf("[host] ✅ 设备扫码/配对成功并写入白名单: name=%q fp=%s remote=%s bidirectional=%v hostClientFP=%s",

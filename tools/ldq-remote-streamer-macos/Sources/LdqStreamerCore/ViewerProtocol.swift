@@ -1071,6 +1071,8 @@ public enum ViewerWireCodec {
             return "host_locked"
         case "control_denied":
             return "control_denied"
+        case "peer_unpaired":
+            return "peer_unpaired"
         default:
             return "kicked"
         }
@@ -1101,6 +1103,8 @@ public enum ViewerWireCodec {
             return by.isEmpty ? "被控端已锁屏，无法启用屏幕共享" : "\(by) 已锁屏，无法启用屏幕共享"
         case "control_denied":
             return by.isEmpty ? "对方未允许你控制此设备" : "\(by) 未允许你控制此设备"
+        case "peer_unpaired":
+            return by.isEmpty ? "对方已解除与本机的配对，连接已断开" : "\(by) 已解除与本机的配对，连接已断开"
         default:
             return by.isEmpty ? "当前远控已被远程断开" : "当前远控已被 \(by) 远程断开"
         }
@@ -3103,15 +3107,24 @@ public func hudBuildWaitModalPresentation(
             badgeText = "未允许控制"
             titleText = "对方未允许控制"
             capsuleText = "对方未允许控制"
+        case "peer_unpaired":
+            badgeText = "配对已解除"
+            titleText = "对方已解除配对"
+            capsuleText = "对方已解除配对"
         default:
             badgeText = "已被断开"
             titleText = "远控连接已断开"
             capsuleText = "连接已被断开"
         }
         let fallbackSub = ViewerWireCodec.formatSessionEndedMessage(reason: normReason, by: by)
-        let statusPillText = normReason == "control_denied"
-            ? "请在对方设备开启「允许控制本机」后重试"
-            : "自动重连已暂停，可手动重新接管"
+        let statusPillText: String
+        if normReason == "control_denied" {
+            statusPillText = "请在对方设备开启「允许控制本机」后重试"
+        } else if normReason == "peer_unpaired" {
+            statusPillText = "如需继续控制请重新添加并配对设备"
+        } else {
+            statusPillText = "自动重连已暂停，可手动重新接管"
+        }
         let primaryBtnTitle = normReason == "control_denied" ? "重试连接" : "重新接管"
         return HudWaitModalPresentation(
             tone: .danger,

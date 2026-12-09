@@ -606,6 +606,7 @@ data class ConnectionProfile(
   val relayPoolIds: List<String> = emptyList(),
   val peerCertFingerprint: String = "",
   val peerClientFingerprint: String = "",
+  val peerPairedAtMs: Long = 0L,
   val directCertFingerprint: String = "",
   val wallpaperHash: String = "",
   val usePointerCapture: Boolean = true,

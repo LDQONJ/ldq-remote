@@ -65,6 +65,7 @@ type PairHostResult struct {
 	HostOS          string             `json:"hostOs,omitempty"`
 	ScreenWidth     int                `json:"screenWidth,omitempty"`
 	ScreenHeight    int                `json:"screenHeight,omitempty"`
+	PairedAtMs      int64              `json:"pairedAtMs,omitempty"`
 }
 
 func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, error) {
@@ -1113,6 +1114,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			HostOS:          NormalizeHostOS(resp.HostOS),
 			ScreenWidth:     resp.ScreenWidth,
 			ScreenHeight:    resp.ScreenHeight,
+			PairedAtMs:      resp.PairedAtMs,
 		}, nil
 	}
 

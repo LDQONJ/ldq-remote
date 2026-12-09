@@ -655,7 +655,7 @@ func (h *FileHub) Close() {
 }
 
 func (h *FileHub) HandleControlStream(st *quic.Stream) {
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 	msgType, payload, err := readFramedPacket(st)
 	if err != nil || msgType != fileCtrlReqMsg {
 		return
@@ -741,7 +741,7 @@ func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
 }
 
 func (h *FileHub) HandleDataStream(st *quic.Stream) {
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 	var mode [1]byte
 	if _, err := io.ReadFull(st, mode[:]); err != nil {
 		return
@@ -963,7 +963,7 @@ func CallFileControlRPCOnConn(ctx context.Context, conn *quic.Conn, req fileCtrl
 	if err != nil {
 		return fileCtrlResponse{}, fmt.Errorf("打开文件控制流失败: %w", err)
 	}
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 
 	doneWatch := make(chan struct{})
 	go func() {
@@ -1537,7 +1537,7 @@ func pushSingleItemToPeer(
 	if err != nil {
 		return "", false, fmt.Errorf("打开文件数据流失败: %w", err)
 	}
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 
 	doneWatch := make(chan struct{})
 	go func() {
@@ -1762,7 +1762,7 @@ func pullSingleFileFromPeer(
 	if err != nil {
 		return "", fmt.Errorf("打开文件下载流失败: %w", err)
 	}
-	defer st.Close()
+	defer closeQUICStreamBothHalves(st)
 
 	doneWatch := make(chan struct{})
 	go func() {
