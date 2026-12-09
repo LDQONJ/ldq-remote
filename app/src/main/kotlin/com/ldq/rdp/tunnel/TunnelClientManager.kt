@@ -1351,6 +1351,9 @@ class TunnelClientManager(
         if (entry.name.isNotBlank()) {
           sb.append(",\"name\":").append(quoteJson(entry.name))
         }
+        if (entry.p2pOnly) {
+          sb.append(",\"p2pOnly\":true")
+        }
         sb.append('}')
       }
       sb.append(']')
@@ -1365,7 +1368,8 @@ class TunnelClientManager(
         if (addr.isEmpty()) continue
         val token = (obj["token"] as? String)?.trim().orEmpty()
         val name = (obj["name"] as? String)?.trim().orEmpty()
-        parsed.add(RelayServerEntry(addr = addr, token = token, name = name))
+        val p2pOnly = (obj["p2pOnly"] as? Boolean) == true
+        parsed.add(RelayServerEntry(addr = addr, token = token, name = name, p2pOnly = p2pOnly))
       }
       return normalizeRelayServerEntries(parsed)
     }
@@ -1383,14 +1387,14 @@ class TunnelClientManager(
         val cleanAddr = entry.addr.trim()
         val key = canonicalizeRelaySpec(cleanAddr, defaultPort).lowercase()
         if (key.isNotBlank() && seenKeys.add(key)) {
-          merged.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim()))
+          merged.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim(), p2pOnly = entry.p2pOnly))
         }
       }
       for (rel in discoveredRelays) {
         val cleanAddr = rel.addr.trim()
         val key = canonicalizeRelaySpec(cleanAddr, defaultPort).lowercase()
         if (key.isNotBlank() && seenKeys.add(key)) {
-          merged.add(RelayServerEntry(addr = cleanAddr, token = rel.token.trim(), name = rel.name.trim()))
+          merged.add(RelayServerEntry(addr = cleanAddr, token = rel.token.trim(), name = rel.name.trim(), p2pOnly = rel.p2pOnly))
         }
       }
       val inheritedToken = fallbackToken.trim()
@@ -1414,6 +1418,7 @@ class TunnelClientManager(
     ): List<RelayServerEntry> {
       val tokenByKey = linkedMapOf<String, String>()
       val nameByKey = linkedMapOf<String, String>()
+      val p2pOnlyByKey = linkedMapOf<String, Boolean>()
       for (entry in existing) {
         val key = canonicalizeRelaySpec(entry.addr, defaultPort).lowercase()
         if (key.isNotBlank()) {
@@ -1423,6 +1428,9 @@ class TunnelClientManager(
           val cleanName = entry.name.trim()
           if (cleanName.isNotEmpty() && !nameByKey.containsKey(key)) {
             nameByKey[key] = cleanName
+          }
+          if (entry.p2pOnly) {
+            p2pOnlyByKey[key] = true
           }
         }
       }
@@ -1435,7 +1443,8 @@ class TunnelClientManager(
         if (key.isNotBlank() && seen.add(key)) {
           val tok = tokenByKey[key] ?: fallback
           val name = nameByKey[key].orEmpty()
-          out.add(RelayServerEntry(addr = clean, token = tok, name = name))
+          val p2pOnly = p2pOnlyByKey[key] == true
+          out.add(RelayServerEntry(addr = clean, token = tok, name = name, p2pOnly = p2pOnly))
         }
       }
       return out

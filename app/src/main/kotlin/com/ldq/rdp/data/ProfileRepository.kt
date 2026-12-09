@@ -67,7 +67,8 @@ class ProfileRepository(
       if (addr.isEmpty()) continue
       val token = decodeStoredSecret(item.optString("token", ""), trackPlaintext)
       val name = item.optString("name", "").trim()
-      parsed.add(RelayServerEntry(addr = addr, token = token, name = name))
+      val p2pOnly = item.optBoolean("p2pOnly", false)
+      parsed.add(RelayServerEntry(addr = addr, token = token, name = name, p2pOnly = p2pOnly))
     }
     return normalizeRelayServerEntries(parsed)
   }
@@ -80,6 +81,9 @@ class ProfileRepository(
       item.put("token", secretCipher.encrypt(entry.token))
       if (entry.name.isNotBlank()) {
         item.put("name", entry.name)
+      }
+      if (entry.p2pOnly) {
+        item.put("p2pOnly", true)
       }
       arr.put(item)
     }

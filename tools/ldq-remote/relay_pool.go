@@ -541,19 +541,64 @@ func ensurePoolEntriesForRelaysLocked(st *relayPoolDiskState, entries []tunnel.R
 	return filterValidRelayIDs(matchedIDs, st.Entries), changed
 }
 
-func backfillPoolNamesIntoProfiles(pool []RelayPoolEntry, profiles []RemoteHostProfile) ([]RemoteHostProfile, bool) {
-	if len(pool) == 0 || len(profiles) == 0 {
-		return profiles, false
+func enrichRelayEntriesFromPool(pool []RelayPoolEntry, entries []tunnel.RelayServerEntry, poolIDs []string, defPort int) ([]tunnel.RelayServerEntry, bool) {
+	if len(pool) == 0 || len(entries) == 0 {
+		return entries, false
 	}
-	nameByKey := make(map[string]string, len(pool))
+	poolByKey := make(map[string]RelayPoolEntry, len(pool))
 	entryByID := make(map[string]RelayPoolEntry, len(pool))
 	for _, e := range pool {
 		entryByID[e.ID] = e
-		if n := strings.TrimSpace(e.Name); n != "" {
-			if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
-				nameByKey[k] = n
+		if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
+			if _, exists := poolByKey[k]; !exists {
+				poolByKey[k] = e
 			}
 		}
+	}
+	boundByKey := make(map[string]RelayPoolEntry, len(poolIDs))
+	for _, id := range poolIDs {
+		if e, ok := entryByID[id]; ok {
+			if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
+				boundByKey[k] = e
+			}
+		}
+	}
+	out := append([]tunnel.RelayServerEntry(nil), entries...)
+	changed := false
+	for j := range out {
+		k := canonicalRelayAddrKey(out[j].Addr, defPort)
+		if k == "" {
+			continue
+		}
+		pe, ok := boundByKey[k]
+		if !ok {
+			pe, ok = poolByKey[k]
+		}
+		if !ok {
+			continue
+		}
+		if wantName := strings.TrimSpace(pe.Name); wantName != "" && strings.TrimSpace(out[j].Name) != wantName {
+			out[j].Name = wantName
+			changed = true
+		}
+		if wantPreset := strings.TrimSpace(pe.PresetKey); wantPreset != "" && strings.TrimSpace(out[j].PresetKey) != wantPreset {
+			out[j].PresetKey = wantPreset
+			changed = true
+		}
+		if pe.P2POnly && !out[j].P2POnly {
+			out[j].P2POnly = true
+			changed = true
+		}
+	}
+	if !changed {
+		return entries, false
+	}
+	return out, true
+}
+
+func backfillPoolNamesIntoProfiles(pool []RelayPoolEntry, profiles []RemoteHostProfile) ([]RemoteHostProfile, bool) {
+	if len(pool) == 0 || len(profiles) == 0 {
+		return profiles, false
 	}
 	changed := false
 	out := make([]RemoteHostProfile, len(profiles))
@@ -562,30 +607,7 @@ func backfillPoolNamesIntoProfiles(pool []RelayPoolEntry, profiles []RemoteHostP
 			out[i] = p
 			continue
 		}
-		boundNameByKey := make(map[string]string, len(p.RelayPoolIDs))
-		for _, id := range p.RelayPoolIDs {
-			if e, ok := entryByID[id]; ok {
-				if n := strings.TrimSpace(e.Name); n != "" {
-					if k := canonicalRelayAddrKey(e.Addr, 34880); k != "" {
-						boundNameByKey[k] = n
-					}
-				}
-			}
-		}
-		relaysCopy := append([]tunnel.RelayServerEntry(nil), p.RelayServers...)
-		profChanged := false
-		for j := range relaysCopy {
-			k := canonicalRelayAddrKey(relaysCopy[j].Addr, p.TunnelPort)
-			wantName := boundNameByKey[k]
-			if wantName == "" {
-				wantName = nameByKey[k]
-			}
-			if wantName != "" && strings.TrimSpace(relaysCopy[j].Name) != wantName {
-				relaysCopy[j].Name = wantName
-				profChanged = true
-			}
-		}
-		if profChanged {
+		if relaysCopy, profChanged := enrichRelayEntriesFromPool(pool, p.RelayServers, p.RelayPoolIDs, p.TunnelPort); profChanged {
 			p.RelayServers = relaysCopy
 			changed = true
 		}
@@ -619,7 +641,12 @@ func relaySlicesEqual(a, b []tunnel.RelayServerEntry) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].Name != b[i].Name || a[i].Addr != b[i].Addr || a[i].Token != b[i].Token || a[i].TokenConfigured != b[i].TokenConfigured {
+		if a[i].Name != b[i].Name ||
+			a[i].Addr != b[i].Addr ||
+			a[i].Token != b[i].Token ||
+			a[i].TokenConfigured != b[i].TokenConfigured ||
+			a[i].PresetKey != b[i].PresetKey ||
+			a[i].P2POnly != b[i].P2POnly {
 			return false
 		}
 	}

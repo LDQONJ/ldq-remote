@@ -1444,6 +1444,8 @@ function collectConfigFromForm() {
       addr: e.addr,
       token: e.token || "",
       tokenConfigured: Boolean(e.tokenConfigured && !String(e.token || "").trim()),
+      presetKey: e.presetKey || "",
+      p2pOnly: Boolean(e.p2pOnly),
     }));
   const toks = picked.map((e) => e.token || "");
   const uniformTok = picked.length > 0 && toks.every((t) => t === toks[0]) ? toks[0] : "";
@@ -3500,7 +3502,7 @@ function buildActiveRemoteSessionItem(session) {
   details.appendChild(metrics);
 
   const cands = sortRouteCandidatesForDisplay(
-    session.candidateStats || [],
+    (session.candidateStats || []).filter((c) => !c?.relayDisabled),
     session.activeRoute || "",
     session.activeAddr || ""
   );
@@ -3542,9 +3544,7 @@ function buildActiveRemoteSessionItem(session) {
       right.className = "btn-row";
       const metric = document.createElement("span");
       metric.className = "muted mono-small";
-      metric.textContent = cand.relayDisabled
-        ? "仅P2P打洞(无中继)"
-        : (cand.reachable ? `${cand.rttMs.toFixed(0)}ms · ${cand.lossPct.toFixed(1)}%` : "不可达");
+      metric.textContent = cand.reachable ? `${cand.rttMs.toFixed(0)}ms · ${cand.lossPct.toFixed(1)}%` : "不可达";
       right.appendChild(metric);
 
       const isCurrent = cand.kind === session.activeRoute &&
@@ -3554,7 +3554,7 @@ function buildActiveRemoteSessionItem(session) {
         curTag.className = "tag tag-success";
         curTag.textContent = "当前";
         right.appendChild(curTag);
-      } else if (cand.reachable || cand.relayDisabled) {
+      } else if (cand.reachable) {
         const swBtn = document.createElement("button");
         swBtn.type = "button";
         swBtn.className = "btn btn-xs btn-outline";
@@ -4732,7 +4732,14 @@ function wireRemoteClientEvents() {
       showToast("请至少选择一个中转节点（可在「设置」中添加）", true);
       return;
     }
-    const relayEntries = selectedPoolEntries.map((e) => ({ addr: e.addr, token: e.token || "" }));
+    const relayEntries = selectedPoolEntries.map((e) => ({
+      name: e.name || "",
+      addr: e.addr,
+      token: e.token || "",
+      tokenConfigured: Boolean(e.tokenConfigured && !String(e.token || "").trim()),
+      presetKey: e.presetKey || "",
+      p2pOnly: Boolean(e.p2pOnly),
+    }));
     const tunnelSrvVal = relayEntries.map((e) => e.addr).join(",");
     const tunnelPortVal = 34880;
     const uniformRelayTok = relayEntries.length > 0 && relayEntries.every((e) => e.token === relayEntries[0].token)

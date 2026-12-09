@@ -886,6 +886,12 @@ final class ViewerCoreTests: XCTestCase {
             "203.0.113.10:34880",
             "203.0.113.10:34881",
         ])
+
+        let monitorFiltered = hudFilterMonitorRoutesForDisplay(dupRoutes + [
+            ViewerRouteItem(kind: "relay-v4", label: "Relay v4", nodeName: "LDQ免费P2P节点-1", addr: "203.0.113.99:34880", reachable: false, relayDisabled: true, rttMs: -1, lossPct: 100, current: false),
+        ])
+        XCTAssertEqual(monitorFiltered.count, 4)
+        XCTAssertTrue(monitorFiltered.allSatisfy { $0.relayDisabled != true })
         XCTAssertEqual(hudFormatRouteAddrForDisplay("[2409:8a::1]:34890"), "2409:8a::1")
         XCTAssertEqual(hudFormatRouteNodeDisplay(tm.routes[0]), "上海节点")
         XCTAssertEqual(hudFormatBitrateSpaced(100), "100 B/s")

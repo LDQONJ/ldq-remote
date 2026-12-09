@@ -2805,10 +2805,10 @@ final class ViewerHudController: NSObject {
         }
         updateLiveNetworkMetrics()
 
-        if !telemetry.routes.isEmpty {
+        let displayRoutes = hudFilterMonitorRoutesForDisplay(telemetry.routes)
+        if !displayRoutes.isEmpty {
             addCard(elevated: true, cornerRadius: 10, paddingH: 10, paddingV: 10, spacing: 6) { stack in
-                let sortedAll = hudSortRoutesForDisplay(telemetry.routes)
-                let reachCount = sortedAll.filter(\.reachable).count
+                let reachCount = displayRoutes.filter(\.reachable).count
                 let hdrRow = HudUiFactory.makeSplitRow(
                     left: HudUiFactory.makeLabel("线路质量监测", size: 11.5, weight: .medium, color: palette.textMuted),
                     right: HudUiFactory.makeLabel("\(reachCount) 条可达", size: 11.5, weight: .medium, color: palette.textSecondary)
@@ -2816,7 +2816,7 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(hdrRow)
                 hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                let sorted = sortedAll.prefix(8)
+                let sorted = displayRoutes.prefix(8)
                 for rt in sorted {
                     let rowView = makeRouteMonitorRow(rt)
                     liveRouteRowViews[hudRouteStructuralKey(rt)] = rowView
@@ -3177,9 +3177,7 @@ final class ViewerHudController: NSObject {
 
     private func formatRouteDisplayMetrics(_ rt: ViewerRouteItem) -> (rightText: String, dotColor: NSColor) {
         let metText: String
-        if rt.relayDisabled == true {
-            metText = "无中继服务"
-        } else if rt.reachable {
+        if rt.reachable {
             metText = (rt.lossPct >= 0.1)
                 ? String(format: "%.0fms · %.1f%%", rt.rttMs, rt.lossPct)
                 : String(format: "%.0fms", rt.rttMs)
@@ -3205,7 +3203,7 @@ final class ViewerHudController: NSObject {
         let title = nodePart.isEmpty ? labelPart : "\(labelPart) · \(nodePart)"
         let display = formatRouteDisplayMetrics(rt)
 
-        let clickable = !rt.current && (rt.reachable || rt.relayDisabled == true)
+        let clickable = !rt.current && rt.reachable
         return RouteMonitorRowView(
             title: title,
             rightText: display.rightText,
@@ -3903,7 +3901,7 @@ final class ViewerHudController: NSObject {
     }
 
     private func updateLiveNetworkMetrics() {
-        for rt in telemetry.routes {
+        for rt in telemetry.routes where rt.relayDisabled != true {
             if let rowView = liveRouteRowViews[hudRouteStructuralKey(rt)] {
                 let display = formatRouteDisplayMetrics(rt)
                 rowView.updateMetrics(rightText: display.rightText, dotColor: display.dotColor)

@@ -726,6 +726,14 @@ void testHudFormatAndGeometry() {
   assert(dedupSorted[2].kind == "relay-v4");
   assert(dedupSorted[3].kind == "relay-v4");
 
+  std::vector<RouteItem> withP2pOnly = dupP2pRoutes;
+  withP2pOnly.push_back({"relay-v4", "Relay v4", "203.0.113.99:34880", false, -1.0, 0.0, false, true, "LDQ免费P2P节点-1"});
+  auto filteredMonitor = hud_fmt::filterMonitorRoutesForDisplay(withP2pOnly);
+  assert(filteredMonitor.size() == 4);
+  for (const auto& rt : filteredMonitor) {
+    assert(!rt.relayDisabled);
+  }
+
   assert(hud_fmt::classifyStatusNoticeTone("", false, false) == hud_fmt::HudNoticeTone::Info);
   assert(hud_fmt::classifyStatusNoticeTone("正在切换传输线路", false, false) == hud_fmt::HudNoticeTone::Info);
   assert(hud_fmt::classifyStatusNoticeTone("当前节点仅提供P2P打洞直连远控，暂不提供中继服务", false, false) ==
@@ -1841,6 +1849,8 @@ void testHudControlPanelSubLabels() {
       {"relay-v4", "Relay v4", "203.0.113.10:34880", false, -1.0, 0.0, false, true, "LDQ免费P2P节点-1"},
   };
   hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false);
+  assert(!hud.hasPanelText(L"无中继服务"));
+  assert(!hud.hasPanelHitLabel(L"Relay v4 · LDQ免费P2P节点-1"));
   assert(hud.hasPanelHitLabel(L"切至中继"));
   assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
   assert(hud.clickPanelItemForTest(L"切至中继"));

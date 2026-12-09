@@ -42,6 +42,7 @@ data class RelayServerEntry(
   val addr: String,
   val token: String = "",
   val name: String = "",
+  val p2pOnly: Boolean = false,
 )
 
 /**
@@ -102,7 +103,7 @@ fun normalizeRelayServerEntries(entries: List<RelayServerEntry>): List<RelayServ
     if (cleanAddr.isEmpty()) continue
     val key = cleanAddr.lowercase()
     if (seen.add(key)) {
-      out.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim()))
+      out.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim(), p2pOnly = entry.p2pOnly))
     }
   }
   return out
@@ -292,7 +293,7 @@ fun expandRelayPoolIds(pool: List<RelayPoolEntry>, ids: List<String>): List<Rela
   val byId = pool.associateBy { it.id }
   val entries = ids.mapNotNull { id ->
     val item = byId[id.trim()] ?: return@mapNotNull null
-    RelayServerEntry(addr = item.addr, token = item.token, name = item.name)
+    RelayServerEntry(addr = item.addr, token = item.token, name = item.name, p2pOnly = item.p2pOnly)
   }
   return normalizeRelayServerEntries(entries)
 }

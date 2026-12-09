@@ -210,6 +210,16 @@ inline std::vector<RouteItem> sortRoutesForDisplay(std::vector<RouteItem> routes
   return deduped;
 }
 
+inline std::vector<RouteItem> filterMonitorRoutesForDisplay(const std::vector<RouteItem>& routes) {
+  std::vector<RouteItem> filtered;
+  filtered.reserve(routes.size());
+  for (const auto& rt : routes) {
+    if (rt.relayDisabled) continue;
+    filtered.push_back(rt);
+  }
+  return sortRoutesForDisplay(std::move(filtered));
+}
+
 inline bool isRelayRouteActive(const ViewerConfig& cfg, const ViewerTelemetry& telemetry) {
   if (startsWithIgnoreCase(telemetry.activeRoute, "relay")) return true;
   if (telemetry.modeLabel.find("中继") != std::string::npos || containsIgnoreCase(telemetry.modeLabel, "relay")) {

@@ -757,6 +757,7 @@ internal object AndroidHostTunnelController {
           addr = entry.addr.trim(),
           token = entry.token,
           name = entry.name.trim(),
+          p2pOnly = entry.p2pOnly,
         )
       }
     }

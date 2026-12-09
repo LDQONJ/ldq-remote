@@ -2929,6 +2929,18 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		}
 	}
 
+	a.relayPoolMu.Lock()
+	poolSt, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+	a.relayPoolMu.Unlock()
+	if poolErr == nil && len(poolSt.Entries) > 0 {
+		if len(profile.RelayServers) == 0 && strings.TrimSpace(profile.TunnelServer) != "" {
+			profile.RelayServers = tunnel.ResolveEffectiveRelayEntries(nil, tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort), profile.TunnelServerToken, profile.TunnelToken, profile.TunnelPort)
+		}
+		if enriched, changed := enrichRelayEntriesFromPool(poolSt.Entries, profile.RelayServers, profile.RelayPoolIDs, profile.TunnelPort); changed {
+			profile.RelayServers = enriched
+		}
+	}
+
 	dialCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr)
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
 	applyDialTimeouts(&dialCfg)

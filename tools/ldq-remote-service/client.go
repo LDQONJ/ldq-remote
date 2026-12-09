@@ -214,6 +214,8 @@ type ClientSession struct {
 	probeRoutes       map[string]*routeMonitorState
 	relayOrder        map[string]int
 	relayNames        map[string]string
+	p2pOnlySrvs       map[string]bool
+	relaySiblings     map[string][]string
 	relayDisabledSrvs map[string]bool
 	relayEnabledSrvs  map[string]bool
 	pendingProbes     map[int]pendingProbe
@@ -288,14 +290,102 @@ func isAddrInBoolMap(raw string, m map[string]bool) bool {
 	return false
 }
 
+func recordRelayCapabilityWithSiblings(
+	disabledMap, enabledMap map[string]bool,
+	siblings map[string][]string,
+	remote *net.UDPAddr,
+	relayDisabled bool,
+) []string {
+	recordRelayCapability(disabledMap, enabledMap, remote, relayDisabled)
+	if !relayDisabled || len(siblings) == 0 {
+		return nil
+	}
+	k := normUDPAddrKey(remote)
+	if k == "" {
+		return nil
+	}
+	var propagated []string
+	for _, sib := range siblings[k] {
+		sibKey := normAddrStringKey(sib)
+		if sibKey == "" || sibKey == k || isAddrInBoolMap(sibKey, enabledMap) {
+			continue
+		}
+		if disabledMap != nil && !disabledMap[sibKey] {
+			disabledMap[sibKey] = true
+			propagated = append(propagated, sibKey)
+		}
+	}
+	return propagated
+}
+
+func isRelayEndpointDisabled(rawAddr string, disabledMap, p2pOnlyMap, enabledMap map[string]bool) bool {
+	if isAddrInBoolMap(rawAddr, enabledMap) {
+		return false
+	}
+	return isAddrInBoolMap(rawAddr, disabledMap) || isAddrInBoolMap(rawAddr, p2pOnlyMap)
+}
+
 func allRespondingRelaysDisabled(disabledMap, enabledMap map[string]bool) bool {
 	return len(disabledMap) > 0 && len(enabledMap) == 0
+}
+
+func allConfiguredRelaysDisabled(
+	srv4, srv6 []*net.UDPAddr,
+	disabledMap, p2pOnlyMap, enabledMap map[string]bool,
+) bool {
+	if len(enabledMap) > 0 {
+		return false
+	}
+	if len(disabledMap) > 0 {
+		return true
+	}
+	if len(srv4)+len(srv6) == 0 || len(p2pOnlyMap) == 0 {
+		return false
+	}
+	for _, a := range srv4 {
+		if a != nil && !isRelayEndpointDisabled(a.String(), disabledMap, p2pOnlyMap, enabledMap) {
+			return false
+		}
+	}
+	for _, a := range srv6 {
+		if a != nil && !isRelayEndpointDisabled(a.String(), disabledMap, p2pOnlyMap, enabledMap) {
+			return false
+		}
+	}
+	return true
+}
+
+func countDisabledSrvTargets(srvSet, disabledMap, p2pOnlyMap, enabledMap map[string]bool) int {
+	n := 0
+	for k := range srvSet {
+		if isRelayEndpointDisabled(k, disabledMap, p2pOnlyMap, enabledMap) {
+			n++
+		}
+	}
+	return n
+}
+
+func isAddrInSlice(raw string, list []string) bool {
+	for _, item := range list {
+		if sameUDPAddrString(raw, item) {
+			return true
+		}
+	}
+	return false
 }
 
 func copyBoolMap(src map[string]bool) map[string]bool {
 	out := make(map[string]bool, len(src))
 	for k, v := range src {
 		out[k] = v
+	}
+	return out
+}
+
+func copyStringSliceMap(src map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = append([]string(nil), v...)
 	}
 	return out
 }
@@ -407,6 +497,8 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	initialRelayOrder := make(map[string]int)
 	srvSecrets := make(map[string]string)
 	initialRelayNames := make(map[string]string)
+	p2pOnlySrvs := make(map[string]bool)
+	relaySiblings := make(map[string][]string)
 	var resolveRelayErr error
 	if len(effRelays) > 0 {
 		resolvedRelays, rErr := resolveRelayServerEndpointsWithMeta(dialPhaseCtx, effRelays, 34880)
@@ -415,11 +507,19 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		initialRelayOrder = resolvedRelays.addrOrder
 		srvSecrets = resolvedRelays.secretsByAddr
 		initialRelayNames = resolvedRelays.namesByAddr
+		p2pOnlySrvs = resolvedRelays.p2pOnlyByAddr
+		relaySiblings = resolvedRelays.siblingAddrs
 		if srvSecrets == nil {
 			srvSecrets = make(map[string]string)
 		}
 		if initialRelayNames == nil {
 			initialRelayNames = make(map[string]string)
+		}
+		if p2pOnlySrvs == nil {
+			p2pOnlySrvs = make(map[string]bool)
+		}
+		if relaySiblings == nil {
+			relaySiblings = make(map[string][]string)
 		}
 		resolveRelayErr = rErr
 	}
@@ -460,7 +560,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					if sess, sErr := finishPrePunchedSession(
 						ctx, cancel, cfg, identity, preDS, lanDS, wifiHint, qMux, qc, preRemote, preRtt,
 						expectedHostFP, preVerifiedFP, peerMeta, splitServerSpecs(cfg.ServerAddr), effRelays, srv4, srv6, srvSecrets,
-						initialRelayOrder, initialRelayNames, replay,
+						initialRelayOrder, initialRelayNames, p2pOnlySrvs, relaySiblings, replay,
 					); sErr == nil {
 						log.Printf("[client] ⚡ 复用后台强力 P2P 预打洞通道秒连成功 (%s, RTT=%.1fms)", preRemote.String(), preRtt)
 						return sess, nil
@@ -672,7 +772,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			var earlyPings []preparedDirectPing
 			nowEarly := time.Now()
 			sigMu.Lock()
-			recordRelayCapability(relayDisabledSrvs, relayEnabledSrvs, udpRemote, pkt.RelayDisabled)
+			recordRelayCapabilityWithSiblings(relayDisabledSrvs, relayEnabledSrvs, relaySiblings, udpRemote, pkt.RelayDisabled)
 			if pkt.Observed != "" {
 				observedByFam[fam] = pkt.Observed
 				if fam != "v6" {
@@ -1386,14 +1486,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			}
 			if cfg.Mode == ModeRelay || isRelayRoute(cfg.PreferredRoute) {
 				sigMu.Lock()
-				needWaitOtherRelays := len(relayDisabledSrvs) > 0 && len(relayEnabledSrvs) == 0 && len(relayDisabledSrvs) < len(srvSet)
+				needWaitOtherRelays := len(relayDisabledSrvs) > 0 && len(relayEnabledSrvs) == 0 && countDisabledSrvTargets(srvSet, relayDisabledSrvs, p2pOnlySrvs, relayEnabledSrvs) < len(srvSet)
 				sigMu.Unlock()
 				if needWaitOtherRelays {
 					waitRel := time.NewTimer(320 * time.Millisecond)
 				waitRelLoop:
 					for {
 						sigMu.Lock()
-						doneRel := len(relayEnabledSrvs) > 0 || len(relayDisabledSrvs) >= len(srvSet)
+						doneRel := len(relayEnabledSrvs) > 0 || countDisabledSrvTargets(srvSet, relayDisabledSrvs, p2pOnlySrvs, relayEnabledSrvs) >= len(srvSet)
 						sigMu.Unlock()
 						if doneRel {
 							break waitRelLoop
@@ -1476,11 +1576,11 @@ havePeer:
 	allowRelayDial := isExplicitRelayReq || (cfg.AllowRelayFallback && !cfg.DisableAutoRelaySwitch)
 	if isExplicitRelayReq {
 		if prefAddrCheck != "" {
-			if isAddrInBoolMap(prefAddrCheck, relayDisabledSnap) {
+			if isRelayEndpointDisabled(prefAddrCheck, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 				cleanupOnErr()
 				return nil, errors.New(ErrRelayDisabledByServer)
 			}
-		} else if allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) {
+		} else if allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 			cleanupOnErr()
 			return nil, errors.New(ErrRelayDisabledByServer)
 		}
@@ -1568,14 +1668,14 @@ havePeer:
 	// Collect relay candidates whenever signaling servers exist so route telemetry and manual switch
 	// remain aware of relay health/capability; dialOrder decides whether relay dialing is permitted.
 	for _, a := range sigSrv6 {
-		if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
+		if a != nil && isRelayEndpointDisabled(a.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 			recordDisabledRelay(RouteRelayV6, a)
 			continue
 		}
 		addCand(RouteRelayV6, a)
 	}
 	for _, a := range sigSrv4 {
-		if a != nil && isAddrInBoolMap(a.String(), relayDisabledSnap) {
+		if a != nil && isRelayEndpointDisabled(a.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 			recordDisabledRelay(RouteRelayV4, a)
 			continue
 		}
@@ -1745,7 +1845,7 @@ havePeer:
 		}
 
 		// Channel 2: Legacy-relay fallback carrying PeerSig inside ModeRelay MsgPunchPing.
-		if sendViaRelayPing && !allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) {
+		if sendViaRelayPing && !allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 			targets := all4
 			if !ds.hasV4() {
 				targets = all6
@@ -1754,7 +1854,7 @@ havePeer:
 				if sa == nil {
 					continue
 				}
-				if isAddrInBoolMap(sa.String(), relayDisabledSnap) {
+				if isRelayEndpointDisabled(sa.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 					continue
 				}
 				planCopy := plan
@@ -1794,7 +1894,7 @@ havePeer:
 				relayCount++
 			}
 		}
-		noUsableRelay := !allowRelayDial || relayCount == 0 || allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap)
+		noUsableRelay := !allowRelayDial || relayCount == 0 || allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap)
 
 		// Ensure all configured relay servers (including slower cross-region nodes) received MsgJoin before bursting probes.
 		if len(sigSrv4)+len(sigSrv6) > 1 {
@@ -2304,12 +2404,12 @@ havePeer:
 	relayDisabledSnap = copyBoolMap(relayDisabledSrvs)
 	relayEnabledSnap = copyBoolMap(relayEnabledSrvs)
 	sigMu.Unlock()
-	allowRelayDialNow := allowRelayDial && !allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap)
+	allowRelayDialNow := allowRelayDial && !allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap)
 
 	// Build dial priority: reachable routes by score first, then unreachable relays as final safety net
 	// only when automatic relay fallback or explicit relay mode is permitted.
 	for _, c := range candidates {
-		if isRelayRoute(c.cand.Kind) && (!allowRelayDialNow || isAddrInBoolMap(c.addr.String(), relayDisabledSnap)) {
+		if isRelayRoute(c.cand.Kind) && (!allowRelayDialNow || isRelayEndpointDisabled(c.addr.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap)) {
 			continue
 		}
 		if c.reachable {
@@ -2322,7 +2422,7 @@ havePeer:
 	}
 	if !cfg.SkipUnreachableRelays && allowRelayDialNow {
 		for _, c := range candidates {
-			if !isRelayRoute(c.cand.Kind) || isAddrInBoolMap(c.addr.String(), relayDisabledSnap) {
+			if !isRelayRoute(c.cand.Kind) || isRelayEndpointDisabled(c.addr.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 				continue
 			}
 			already := false
@@ -2363,8 +2463,8 @@ havePeer:
 	dialCandidate := func(cand probedRoute) (bool, error) {
 		if isRelayRoute(cand.cand.Kind) {
 			sigMu.Lock()
-			relayDisabledNow := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs) ||
-				isAddrInBoolMap(cand.addr.String(), relayDisabledSrvs)
+			relayDisabledNow := allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSrvs, p2pOnlySrvs, relayEnabledSrvs) ||
+				isRelayEndpointDisabled(cand.addr.String(), relayDisabledSrvs, p2pOnlySrvs, relayEnabledSrvs)
 			sigMu.Unlock()
 			if relayDisabledNow {
 				return false, nil
@@ -2444,10 +2544,10 @@ havePeer:
 		relayEnabledSnap = copyBoolMap(relayEnabledSrvs)
 		sigMu.Unlock()
 		cleanupOnErr()
-		if isExplicitRelayReq && (allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) || (prefAddrCheck != "" && isAddrInBoolMap(prefAddrCheck, relayDisabledSnap))) {
+		if isExplicitRelayReq && (allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) || (prefAddrCheck != "" && isRelayEndpointDisabled(prefAddrCheck, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap))) {
 			return nil, errors.New(ErrRelayDisabledByServer)
 		}
-		if cfg.Mode == ModeP2P && allRespondingRelaysDisabled(relayDisabledSnap, relayEnabledSnap) {
+		if cfg.Mode == ModeP2P && allConfiguredRelaysDisabled(sigSrv4, sigSrv6, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
 			return nil, fmt.Errorf("UDP P2P 打洞或握手超时，且%s", ErrRelayDisabledByServer)
 		}
 		if cfg.Mode == ModeP2P && !allowRelayDial {
@@ -2486,15 +2586,17 @@ havePeer:
 	routeMap := make(map[string]*routeMonitorState, len(candidates)+len(disabledRelays))
 	for _, c := range candidates {
 		rk := c.cand.Kind + "|" + c.addr.String()
+		isRelDis := isRelayRoute(c.cand.Kind) && isRelayEndpointDisabled(c.addr.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap)
 		routeMap[rk] = &routeMonitorState{
-			cand:       c.cand,
-			addr:       copyUDPAddr(c.addr),
-			rttMs:      c.medianRtt,
-			jitterMs:   c.jitterMs,
-			lossPct:    c.lossPct,
-			score:      c.score,
-			reachable:  c.reachable,
-			lastSeenAt: time.Now(),
+			cand:          c.cand,
+			addr:          copyUDPAddr(c.addr),
+			rttMs:         c.medianRtt,
+			jitterMs:      c.jitterMs,
+			lossPct:       c.lossPct,
+			score:         c.score,
+			reachable:     c.reachable && !isRelDis,
+			relayDisabled: isRelDis,
+			lastSeenAt:    time.Now(),
 		}
 	}
 	for _, dc := range disabledRelays {
@@ -2568,6 +2670,8 @@ havePeer:
 		probeRoutes:        routeMap,
 		relayOrder:         relayOrderSnap,
 		relayNames:         relayNamesSnap,
+		p2pOnlySrvs:        copyBoolMap(p2pOnlySrvs),
+		relaySiblings:      copyStringSliceMap(relaySiblings),
 		relayDisabledSrvs:  relayDisabledSnap,
 		relayEnabledSrvs:   relayEnabledSnap,
 		pendingProbes:      make(map[int]pendingProbe),
@@ -2641,12 +2745,12 @@ func (s *ClientSession) recordServerRelayCapability(remote *net.UDPAddr, relayDi
 	if s.relayEnabledSrvs == nil {
 		s.relayEnabledSrvs = make(map[string]bool)
 	}
-	recordRelayCapability(s.relayDisabledSrvs, s.relayEnabledSrvs, remote, relayDisabled)
+	propagated := recordRelayCapabilityWithSiblings(s.relayDisabledSrvs, s.relayEnabledSrvs, s.relaySiblings, remote, relayDisabled)
 	for _, st := range s.probeRoutes {
 		if st == nil || !isRelayRoute(st.cand.Kind) {
 			continue
 		}
-		if sameUDPAddrString(st.cand.Addr, k) {
+		if sameUDPAddrString(st.cand.Addr, k) || (relayDisabled && isAddrInSlice(st.cand.Addr, propagated)) {
 			st.relayDisabled = relayDisabled
 			if relayDisabled {
 				st.reachable = false
@@ -2654,7 +2758,7 @@ func (s *ClientSession) recordServerRelayCapability(remote *net.UDPAddr, relayDi
 			}
 		}
 	}
-	if relayDisabled && isRelayRoute(s.recRoute) && (s.recAddr == "" && s.allRelaysDisabledLocked() || sameUDPAddrString(s.recAddr, k)) {
+	if relayDisabled && isRelayRoute(s.recRoute) && (s.recAddr == "" && s.allRelaysDisabledLocked() || sameUDPAddrString(s.recAddr, k) || isAddrInSlice(s.recAddr, propagated)) {
 		s.suggestRelay = false
 		s.suggestSwitch = false
 		s.recRoute = ""
@@ -2665,11 +2769,11 @@ func (s *ClientSession) recordServerRelayCapability(remote *net.UDPAddr, relayDi
 }
 
 func (s *ClientSession) isRelayAddrDisabledLocked(rawAddr string) bool {
-	return isAddrInBoolMap(rawAddr, s.relayDisabledSrvs)
+	return isRelayEndpointDisabled(rawAddr, s.relayDisabledSrvs, s.p2pOnlySrvs, s.relayEnabledSrvs)
 }
 
 func (s *ClientSession) allRelaysDisabledLocked() bool {
-	return allRespondingRelaysDisabled(s.relayDisabledSrvs, s.relayEnabledSrvs)
+	return allConfiguredRelaysDisabled(s.srvAddrs4, s.srvAddrs6, s.relayDisabledSrvs, s.p2pOnlySrvs, s.relayEnabledSrvs)
 }
 
 func (s *ClientSession) resolveRelayNodeNameLocked(routeKind, routeAddr string) string {
@@ -4136,6 +4240,8 @@ func finishPrePunchedSession(
 	srvSecrets map[string]string,
 	initialRelayOrder map[string]int,
 	initialRelayNames map[string]string,
+	p2pOnlySrvs map[string]bool,
+	relaySiblings map[string][]string,
 	replay *ReplayGuard,
 ) (*ClientSession, error) {
 	if replay == nil {
@@ -4193,8 +4299,9 @@ func finishPrePunchedSession(
 		if nsa := normalizeUDPAddr(sa); nsa != nil {
 			rk := routeKey(RouteRelayV4, nsa.String())
 			routeMap[rk] = &routeMonitorState{
-				cand: CandidateEndpoint{Kind: RouteRelayV4, Addr: nsa.String()},
-				addr: copyUDPAddr(nsa),
+				cand:          CandidateEndpoint{Kind: RouteRelayV4, Addr: nsa.String()},
+				addr:          copyUDPAddr(nsa),
+				relayDisabled: isRelayEndpointDisabled(nsa.String(), nil, p2pOnlySrvs, nil),
 			}
 		}
 	}
@@ -4202,8 +4309,9 @@ func finishPrePunchedSession(
 		if nsa := normalizeUDPAddr(sa); nsa != nil {
 			rk := routeKey(RouteRelayV6, nsa.String())
 			routeMap[rk] = &routeMonitorState{
-				cand: CandidateEndpoint{Kind: RouteRelayV6, Addr: nsa.String()},
-				addr: copyUDPAddr(nsa),
+				cand:          CandidateEndpoint{Kind: RouteRelayV6, Addr: nsa.String()},
+				addr:          copyUDPAddr(nsa),
+				relayDisabled: isRelayEndpointDisabled(nsa.String(), nil, p2pOnlySrvs, nil),
 			}
 		}
 	}
@@ -4256,6 +4364,8 @@ func finishPrePunchedSession(
 		probeRoutes:        routeMap,
 		relayOrder:         relayOrderSnap,
 		relayNames:         relayNamesSnap,
+		p2pOnlySrvs:        copyBoolMap(p2pOnlySrvs),
+		relaySiblings:      copyStringSliceMap(relaySiblings),
 		relayDisabledSrvs:  make(map[string]bool),
 		relayEnabledSrvs:   make(map[string]bool),
 		pendingProbes:      make(map[int]pendingProbe),

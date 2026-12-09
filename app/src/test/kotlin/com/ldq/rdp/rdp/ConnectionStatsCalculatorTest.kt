@@ -132,6 +132,23 @@ class ConnectionStatsCalculatorTest {
       listOf("198.51.100.40:41001", "203.0.113.143:51002", "203.0.113.10:34880", "203.0.113.10:34881"),
       deduped.map { it.addr },
     )
+
+    val filteredStats = ConnectionStats().withTunnelStatus(
+      TunnelStatusSnapshot(
+        connected = true,
+        mode = "p2p",
+        modeLabel = "P2P",
+        activeRoute = "p2p-v4",
+        activeAddr = "198.51.100.5:50000",
+        rttMs = 15.0,
+        candidateStats = listOf(
+          RouteQualitySnapshot(kind = "p2p-v4", label = "P2P v4", addr = "198.51.100.5:50000", reachable = true, rttMs = 15.0),
+          RouteQualitySnapshot(kind = "relay-v4", label = "Relay v4", addr = "203.0.113.99:34880", reachable = true, relayDisabled = true, rttMs = 20.0, nodeName = "LDQ免费P2P节点-1"),
+        ),
+      ),
+    )
+    assertEquals(listOf("198.51.100.5:50000"), filteredStats.routeCandidates.map { it.addr })
+    assertFalse(filteredStats.routeCandidatesSummary.contains("LDQ免费P2P节点-1"))
   }
 
   @Test

@@ -719,6 +719,8 @@ type resolvedRelayEndpoints struct {
 	addrOrder         map[string]int
 	secretsByAddr     map[string]string
 	namesByAddr       map[string]string
+	p2pOnlyByAddr     map[string]bool
+	siblingAddrs      map[string][]string
 }
 
 func resolveRelayServerEndpointsOrdered(
@@ -747,6 +749,7 @@ func resolveRelayServerEndpointsWithMeta(
 		addrs     []*net.UDPAddr
 		name      string
 		secret    string
+		p2pOnly   bool
 		fromDNS   bool
 		lookupErr error
 	}
@@ -756,6 +759,7 @@ func resolveRelayServerEndpointsWithMeta(
 		i, entry := i, entry
 		results[i].name = strings.TrimSpace(entry.Name)
 		results[i].secret = entry.Token
+		results[i].p2pOnly = entry.P2POnly
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -791,13 +795,23 @@ func resolveRelayServerEndpointsWithMeta(
 	addrOrder := make(map[string]int)
 	secretsByAddr := make(map[string]string)
 	namesByAddr := make(map[string]string)
+	p2pOnlyByAddr := make(map[string]bool)
+	nonP2POnlyAddrs := make(map[string]bool)
+	siblingAddrs := make(map[string][]string)
+	siblingSeen := make(map[string]map[string]bool)
 	var lastErr error
 	for specIdx, r := range results {
 		if r.lookupErr != nil {
 			lastErr = r.lookupErr
 		}
+		var specKeys []string
+		specKeySeen := make(map[string]bool, len(r.addrs))
 		for _, norm := range r.addrs {
 			key := norm.String()
+			if !specKeySeen[key] {
+				specKeySeen[key] = true
+				specKeys = append(specKeys, key)
+			}
 			if _, ok := addrOrder[key]; !ok {
 				addrOrder[key] = specIdx
 			}
@@ -808,6 +822,14 @@ func resolveRelayServerEndpointsWithMeta(
 				if _, ok := namesByAddr[key]; !ok {
 					namesByAddr[key] = r.name
 				}
+			}
+			if r.p2pOnly {
+				if !nonP2POnlyAddrs[key] {
+					p2pOnlyByAddr[key] = true
+				}
+			} else {
+				nonP2POnlyAddrs[key] = true
+				delete(p2pOnlyByAddr, key)
 			}
 			if r.fromDNS {
 				domainResolvedIPs[key] = true
@@ -826,6 +848,22 @@ func resolveRelayServerEndpointsWithMeta(
 				v6 = append(v6, norm)
 			}
 		}
+		if len(specKeys) > 1 {
+			for _, a := range specKeys {
+				seenForA := siblingSeen[a]
+				if seenForA == nil {
+					seenForA = make(map[string]bool, len(specKeys)-1)
+					siblingSeen[a] = seenForA
+				}
+				for _, b := range specKeys {
+					if a == b || seenForA[b] {
+						continue
+					}
+					seenForA[b] = true
+					siblingAddrs[a] = append(siblingAddrs[a], b)
+				}
+			}
+		}
 	}
 
 	if len(v4) == 0 && len(v6) == 0 {
@@ -842,6 +880,8 @@ func resolveRelayServerEndpointsWithMeta(
 		addrOrder:         addrOrder,
 		secretsByAddr:     secretsByAddr,
 		namesByAddr:       namesByAddr,
+		p2pOnlyByAddr:     p2pOnlyByAddr,
+		siblingAddrs:      siblingAddrs,
 	}, nil
 }
 

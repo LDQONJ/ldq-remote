@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -837,5 +838,129 @@ func TestServerSameRoomDifferentFingerprintsIsolatedAndBlindFallback(t *testing.
 	sendCtrl(cliBlindSock, ControlPacket{Type: MsgJoin, Room: "legacy-single", Role: "client", Mode: ModeRelay, CertFP: blindFP})
 	if regAck := readReply(cliBlindSock); regAck.Type != MsgRegistered || regAck.PeerFP != fpC {
 		t.Fatalf("expected blind join on single-host room to match Host-C, got %+v", regAck)
+	}
+}
+
+func TestP2POnlyAndDualStackSiblingPropagationInCandidateStats(t *testing.T) {
+	origLookup := dnsLookupDualStackFn
+	defer func() { dnsLookupDualStackFn = origLookup }()
+	dnsLookupDualStackFn = func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "p2p1.example.com":
+			return []net.IP{net.ParseIP("198.51.100.11"), net.ParseIP("2001:db8:1::11")}, nil
+		case "sig-no-flag.example.com":
+			return []net.IP{net.ParseIP("198.51.100.22"), net.ParseIP("2001:db8:1::22")}, nil
+		case "relay.example.com":
+			return []net.IP{net.ParseIP("203.0.113.33"), net.ParseIP("2001:db8:2::33")}, nil
+		default:
+			return nil, fmt.Errorf("unexpected host %q", host)
+		}
+	}
+
+	entries := []RelayServerEntry{
+		{Name: "P2PNode-1", Addr: "p2p1.example.com:34880", P2POnly: true},
+		{Name: "DualSig-NoFlag", Addr: "sig-no-flag.example.com:34880", P2POnly: false},
+		{Name: "FullRelay", Addr: "relay.example.com:34880", P2POnly: false},
+	}
+	res, err := resolveRelayServerEndpointsWithMeta(context.Background(), entries, 34880)
+	if err != nil {
+		t.Fatalf("resolveRelayServerEndpointsWithMeta: %v", err)
+	}
+	if !res.p2pOnlyByAddr["198.51.100.11:34880"] || !res.p2pOnlyByAddr["[2001:db8:1::11]:34880"] {
+		t.Fatalf("expected both v4 and v6 endpoints of P2POnly entry to be marked p2pOnlyByAddr, got %+v", res.p2pOnlyByAddr)
+	}
+	if res.p2pOnlyByAddr["203.0.113.33:34880"] || res.p2pOnlyByAddr["198.51.100.22:34880"] {
+		t.Fatalf("non-P2POnly entries unexpectedly marked p2pOnly: %+v", res.p2pOnlyByAddr)
+	}
+	if !isAddrInSlice("[2001:db8:1::22]:34880", res.siblingAddrs["198.51.100.22:34880"]) {
+		t.Fatalf("expected v6 sibling recorded for DualSig-NoFlag v4, got %+v", res.siblingAddrs)
+	}
+
+	// Build session with static P2POnly + unflagged dual-stack signaling server + FullRelay.
+	sess := &ClientSession{
+		cfg:               ClientConfig{Mode: ModeP2P, AllowRelayFallback: true},
+		activeMode:        ModeP2P,
+		activeRoute:       RouteP2PV4,
+		srvAddrs4:         res.v4,
+		srvAddrs6:         res.v6,
+		relayNames:        res.namesByAddr,
+		relayOrder:        res.addrOrder,
+		p2pOnlySrvs:       res.p2pOnlyByAddr,
+		relaySiblings:     res.siblingAddrs,
+		relayDisabledSrvs: make(map[string]bool),
+		relayEnabledSrvs:  make(map[string]bool),
+		probeRoutes: map[string]*routeMonitorState{
+			RouteRelayV4 + "|198.51.100.11:34880": {
+				cand: CandidateEndpoint{Kind: RouteRelayV4, Addr: "198.51.100.11:34880"},
+			},
+			RouteRelayV6 + "|[2001:db8:1::11]:34880": {
+				cand: CandidateEndpoint{Kind: RouteRelayV6, Addr: "[2001:db8:1::11]:34880"},
+			},
+			RouteRelayV4 + "|198.51.100.22:34880": {
+				cand: CandidateEndpoint{Kind: RouteRelayV4, Addr: "198.51.100.22:34880"},
+			},
+			RouteRelayV6 + "|[2001:db8:1::22]:34880": {
+				cand: CandidateEndpoint{Kind: RouteRelayV6, Addr: "[2001:db8:1::22]:34880"},
+			},
+			RouteRelayV4 + "|203.0.113.33:34880": {
+				cand:      CandidateEndpoint{Kind: RouteRelayV4, Addr: "203.0.113.33:34880"},
+				rttMs:     35,
+				reachable: true,
+			},
+		},
+	}
+
+	// Mixed session with FullRelay should not treat all relays as disabled just because P2PNode-1 is P2POnly.
+	if err := sess.ValidateRouteSwitch(RouteRelayV4, ""); err != nil {
+		t.Fatalf("expected mixed session relay switch without target addr allowed before disable, got %v", err)
+	}
+	if err := sess.ValidateRouteSwitch(RouteRelayV6, "[2001:db8:1::11]:34880"); err == nil || !strings.Contains(err.Error(), ErrRelayDisabledByServer) {
+		t.Fatalf("expected static P2POnly v6 endpoint rejected by ValidateRouteSwitch even without UDP reply, got %v", err)
+	}
+
+	// Simulate DualSig-NoFlag answering RelayDisabled=true ONLY on v4 (v6 never responds), and FullRelay answering RelayDisabled=false on v4.
+	sess.recordServerRelayCapability(&net.UDPAddr{IP: net.ParseIP("198.51.100.22"), Port: 34880}, true)
+	sess.recordServerRelayCapability(&net.UDPAddr{IP: net.ParseIP("203.0.113.33"), Port: 34880}, false)
+
+	st := sess.Status()
+	if st.RelayDisabled {
+		t.Fatalf("expected overall RelayDisabled=false when FullRelay responded RelayDisabled=false")
+	}
+	byAddr := make(map[string]RouteQualityMetric, len(st.CandidateStats))
+	for _, c := range st.CandidateStats {
+		byAddr[c.Addr] = c
+	}
+	for _, mustDisabled := range []string{
+		"198.51.100.11:34880",
+		"[2001:db8:1::11]:34880",
+		"198.51.100.22:34880",
+		"[2001:db8:1::22]:34880",
+	} {
+		got, ok := byAddr[mustDisabled]
+		if !ok {
+			t.Fatalf("expected candidate %s in CandidateStats for inspection, got %+v", mustDisabled, st.CandidateStats)
+		}
+		if !got.RelayDisabled || got.Reachable {
+			t.Fatalf("expected %s to report RelayDisabled=true and Reachable=false, got %+v", mustDisabled, got)
+		}
+	}
+	if got := byAddr["203.0.113.33:34880"]; got.RelayDisabled || !got.Reachable {
+		t.Fatalf("expected FullRelay to stay RelayDisabled=false Reachable=true, got %+v", got)
+	}
+
+	// Pure-P2POnly config: even with zero UDP responses, Status().RelayDisabled and ValidateRouteSwitch reject relay.
+	p2pOnlyOnly := &ClientSession{
+		cfg:               ClientConfig{Mode: ModeP2P, AllowRelayFallback: true},
+		srvAddrs4:         []*net.UDPAddr{{IP: net.ParseIP("198.51.100.11"), Port: 34880}},
+		srvAddrs6:         []*net.UDPAddr{{IP: net.ParseIP("2001:db8:1::11"), Port: 34880}},
+		p2pOnlySrvs:       map[string]bool{"198.51.100.11:34880": true, "[2001:db8:1::11]:34880": true},
+		relayDisabledSrvs: make(map[string]bool),
+		relayEnabledSrvs:  make(map[string]bool),
+	}
+	if !p2pOnlyOnly.Status().RelayDisabled {
+		t.Fatalf("expected Status().RelayDisabled=true when all configured relays are static P2POnly")
+	}
+	if err := p2pOnlyOnly.ValidateRouteSwitch(RouteRelayV4, ""); err == nil || !strings.Contains(err.Error(), ErrRelayDisabledByServer) {
+		t.Fatalf("expected ValidateRouteSwitch to reject pure-P2POnly session, got %v", err)
 	}
 }

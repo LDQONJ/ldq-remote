@@ -240,3 +240,60 @@ func TestSyncFreeP2PNodesPlaceholderErrorDoesNotTouchPool(t *testing.T) {
 		t.Fatalf("expected real host not treated as placeholder")
 	}
 }
+
+func TestRelayPoolBackfillsAndPropagatesP2POnlyToLegacyProfiles(t *testing.T) {
+	pool := []RelayPoolEntry{
+		{
+			ID:        "free-3",
+			Name:      "LDQ免费P2P节点-3",
+			Addr:      "p2p3.ldq.test:34880",
+			Token:     "tok-3",
+			PresetKey: "ldq-free-p2p-3",
+			P2POnly:   true,
+		},
+		{
+			ID:      "rel-gz",
+			Name:    "腾讯云广州",
+			Addr:    "gz.ldq.test:34880",
+			Token:   "tok-gz",
+			P2POnly: false,
+		},
+	}
+	legacyProfiles := []RemoteHostProfile{
+		{
+			ID:           "mac-host",
+			Name:         "M2-8G-X84.lan",
+			TunnelPort:   34880,
+			RelayPoolIDs: []string{"free-3", "rel-gz"},
+			RelayServers: []tunnel.RelayServerEntry{
+				{Name: "LDQ免费P2P节点-3", Addr: "p2p3.ldq.test:34880", Token: "tok-3", P2POnly: false},
+				{Name: "腾讯云广州", Addr: "gz.ldq.test:34880", Token: "tok-gz", P2POnly: false},
+			},
+		},
+	}
+
+	expanded, _ := expandPoolIDsToRelayServers(pool, legacyProfiles[0].RelayPoolIDs)
+	if relaySlicesEqual(expanded, legacyProfiles[0].RelayServers) {
+		t.Fatalf("expected relaySlicesEqual to detect P2POnly change")
+	}
+
+	propOut, propChanged := propagatePoolToProfilesList(pool, legacyProfiles)
+	if !propChanged || !propOut[0].RelayServers[0].P2POnly || propOut[0].RelayServers[1].P2POnly {
+		t.Fatalf("expected propagatePoolToProfilesList to propagate P2POnly=true, changed=%v relays=%+v", propChanged, propOut[0].RelayServers)
+	}
+
+	unboundLegacy := []RemoteHostProfile{
+		{
+			ID:         "mac-unbound",
+			Name:       "UnboundHost",
+			TunnelPort: 34880,
+			RelayServers: []tunnel.RelayServerEntry{
+				{Name: "LDQ免费P2P节点-3", Addr: "p2p3.ldq.test:34880", Token: "tok-3", P2POnly: false},
+			},
+		},
+	}
+	bfOut, bfChanged := backfillPoolNamesIntoProfiles(pool, unboundLegacy)
+	if !bfChanged || !bfOut[0].RelayServers[0].P2POnly || bfOut[0].RelayServers[0].PresetKey != "ldq-free-p2p-3" {
+		t.Fatalf("expected backfillPoolNamesIntoProfiles to backfill P2POnly and PresetKey, changed=%v relays=%+v", bfChanged, bfOut[0].RelayServers)
+	}
+}

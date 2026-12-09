@@ -2842,6 +2842,10 @@ public func hudSortRoutesForDisplay(_ routes: [ViewerRouteItem]) -> [ViewerRoute
     }.map(\.element)
 }
 
+public func hudFilterMonitorRoutesForDisplay(_ routes: [ViewerRouteItem]) -> [ViewerRouteItem] {
+    hudSortRoutesForDisplay(routes.filter { $0.relayDisabled != true })
+}
+
 public func hudIsRelayRouteActive(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> Bool {
     if telemetry.activeRoute.lowercased().hasPrefix("relay") { return true }
     let ml = telemetry.modeLabel.lowercased()

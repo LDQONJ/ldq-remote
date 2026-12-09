@@ -2601,11 +2601,11 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     }
     cy += rows * tileH + max(0, rows - 1) * tileGap + scalePx(10, dpi);
 
-    if (!telemetry_.routes.empty()) {
+    std::vector<RouteItem> displayRoutes = hud_fmt::filterMonitorRoutesForDisplay(telemetry_.routes);
+    if (!displayRoutes.empty()) {
       int cardStart = cy;
       int inPadX = scalePx(10, dpi);
       int inY = cy + scalePx(8, dpi);
-      std::vector<RouteItem> displayRoutes = hud_fmt::sortRoutesForDisplay(telemetry_.routes);
       int reachCount = 0;
       for (const auto& rt : displayRoutes) {
         if (rt.reachable) ++reachCount;
@@ -2629,9 +2629,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           title += " · " + displayNode;
         }
         char mBuf[48];
-        if (rt.relayDisabled) {
-          std::snprintf(mBuf, sizeof(mBuf), "无中继服务");
-        } else if (rt.reachable) {
+        if (rt.reachable) {
           if (rt.lossPct >= 0.1) std::snprintf(mBuf, sizeof(mBuf), "%.0fms · %.1f%%", rt.rttMs, rt.lossPct);
           else std::snprintf(mBuf, sizeof(mBuf), "%.0fms", rt.rttMs);
         } else {
@@ -2640,14 +2638,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         std::wstring wTitle = utf8ToWide(title);
         std::wstring wMet = utf8ToWide(mBuf);
         RECT rcRow{rx, inY, rx + rowW, inY + rH};
-        if ((rt.reachable || rt.relayDisabled) && !rt.current) {
+        if (rt.reachable && !rt.current) {
           HitItem hit{};
           hit.rc = rcRow;
           hit.action = HitItem::Action::SWITCH_ROUTE;
           hit.style = HitItem::Style::ROUTE_CHIP;
           hit.str1 = rt.kind;
           hit.str2 = rt.addr;
-          hit.arg1 = rt.relayDisabled ? 1 : 0;
+          hit.arg1 = 0;
           hit.label = wTitle;
           hit.subLabel = wMet;
           hit.selected = false;

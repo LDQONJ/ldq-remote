@@ -1,8 +1,10 @@
 package com.ldq.rdp.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionProfileRelayConfigTest {
@@ -195,5 +197,25 @@ class ConnectionProfileRelayConfigTest {
       PortForwardRule(id = "r2", direction = PortForwardDirection.REVERSE, enabled = true, localPort = 9002, remotePort = 19001),
     )
     assertNotNull(validatePortForwardRules(dupRev))
+  }
+
+  @Test
+  fun expandAndSerializeRelayPoolPreservesP2POnlyFlag() {
+    val pool = listOf(
+      RelayPoolEntry(id = "p2p-1", name = "FreeP2P", addr = "p2p1.example.com", token = "t1", p2pOnly = true),
+      RelayPoolEntry(id = "rel-1", name = "FullRelay", addr = "rel1.example.com", token = "t2", p2pOnly = false),
+    )
+    val bound = bindProfileToRelayPool(
+      ConnectionProfile(name = "Host", host = "1.2.3.4", tunnelToken = "room-tok"),
+      listOf("p2p-1", "rel-1"),
+      pool,
+    )
+    assertEquals(2, bound.relayServers.size)
+    assertTrue(bound.relayServers[0].p2pOnly)
+    assertFalse(bound.relayServers[1].p2pOnly)
+
+    val cfg = com.ldq.rdp.tunnel.TunnelClientManager.resolveEndpointConfig(bound, "/tmp/id")
+    val json = com.ldq.rdp.tunnel.TunnelClientManager.buildStartConfigJson(cfg)
+    assertTrue(json.contains("\"p2pOnly\":true"))
   }
 }

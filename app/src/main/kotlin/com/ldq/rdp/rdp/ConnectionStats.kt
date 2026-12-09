@@ -64,7 +64,7 @@ data class ConnectionStats(
       peerFingerprintShort
     }
     val sortedReachable = sortRouteQualitySnapshotsForDisplay(
-      status.candidateStats.filter { it.reachable },
+      status.candidateStats.filter { it.reachable && !it.relayDisabled },
     )
     val candSummary = sortedReachable
       .joinToString(" · ") { c ->
