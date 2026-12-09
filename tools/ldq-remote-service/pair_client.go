@@ -946,7 +946,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 		}
 
-		streamCtx, streamCancel := context.WithTimeout(ctx, 5*time.Second)
+		streamCtx, streamCancel := context.WithTimeout(ctx, 6*time.Second)
 		defer streamCancel()
 		st, sErr := qConn.OpenStreamSync(streamCtx)
 		if sErr != nil {
@@ -1016,7 +1016,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}); wErr != nil {
 				return nil, wErr
 			}
-			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 8*time.Second))
+			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 10*time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
 				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
@@ -1043,7 +1043,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if wErr := writePairFrame(st, reqFrame); wErr != nil {
 				return nil, wErr
 			}
-			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 8*time.Second))
+			_ = st.SetReadDeadline(pairStreamReadDeadline(ctx, 10*time.Second))
 			if rErr := readPairFrame(st, &resp); rErr != nil {
 				return nil, fmt.Errorf("读取被控端配对响应失败: %w", rErr)
 			}
@@ -1148,6 +1148,9 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			dCtx, dCancel := context.WithTimeout(ctx, waitDur)
 			defer dCancel()
 			res, dErr := enrollOverQUICWithDS(dCtx, nil, dst, fp)
+			stateMu.Lock()
+			delete(inFlightDialKeys, key)
+			stateMu.Unlock()
 			if dErr == nil && res != nil {
 				select {
 				case resultCh <- res:
@@ -1157,7 +1160,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			}
 			if dErr != nil {
 				select {
-				case errCh <- dErr:
+				case errCh <- pairDialAttemptError{addr: key, err: dErr}:
 				default:
 				}
 			}
@@ -1507,8 +1510,55 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	}
 
 	relayStarted := false
+	relayRetried := false
+	var activeRelayTarget *net.UDPAddr
+	var activeRelayRoom string
 	relayTimer := time.NewTimer(2000 * time.Millisecond)
 	defer relayTimer.Stop()
+
+	sendRelaySignaling := func(relayTarget *net.UDPAddr, curRoom string) {
+		if relayTarget == nil || ctx.Err() != nil {
+			return
+		}
+		if authKind == "qr" {
+			join := ControlPacket{
+				Type:   MsgJoin,
+				Room:   curRoom,
+				Role:   "client",
+				Mode:   ModeRelay,
+				CertFP: identity.Fingerprint,
+				PeerFP: expectedHostFP,
+			}
+			sec, _ := secretForServer(relayTarget)
+			signServerControlPacket(&join, sec)
+			_ = ds.writeControl(join, relayTarget)
+			return
+		}
+		q := ControlPacket{
+			Type:      MsgPairQuery,
+			Role:      "client",
+			Mode:      ModeRelay,
+			CertFP:    identity.Fingerprint,
+			PairKey:   lookupKey,
+			Timestamp: time.Now().UnixMilli(),
+			Nonce:     NewNonceHex(),
+		}
+		_ = ds.writeControl(q, relayTarget)
+	}
+
+	relayDialBudget := func() time.Duration {
+		budget := 10 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl) - 200*time.Millisecond
+			if rem < budget {
+				budget = rem
+			}
+		}
+		if budget < 2*time.Second {
+			return 2 * time.Second
+		}
+		return budget
+	}
 
 	drainWin := func() *PairHostResult {
 		select {
@@ -1553,6 +1603,21 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				if !isTransientPairDialErr(dErr) {
 					lastNonTimeoutErr = dErr
 				}
+				var attemptErr pairDialAttemptError
+				isRelayErr := errors.As(dErr, &attemptErr) && activeRelayTarget != nil && attemptErr.addr == activeRelayTarget.String()
+				if relayStarted && isRelayErr && !relayRetried && !enrollWon.Load() && !enrollTerminal.Load() {
+					if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 2500*time.Millisecond {
+						relayRetried = true
+						rt := activeRelayTarget
+						rRoom := activeRelayRoom
+						sendRelaySignaling(rt, rRoom)
+						time.AfterFunc(250*time.Millisecond, func() {
+							if ctx.Err() == nil && !enrollWon.Load() && !enrollTerminal.Load() {
+								tryDial(rt, relayDialBudget(), true)
+							}
+						})
+					}
+				}
 			}
 
 		case off := <-offerCh:
@@ -1594,33 +1659,14 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					log.Printf("[pair] ⚠️ 所有已响应节点均为仅 P2P（禁中继）模式，跳过配对中继回退")
 				} else if srvUp && relayTarget != nil {
 					relayStarted = true
-					if authKind == "qr" {
-						join := ControlPacket{
-							Type:   MsgJoin,
-							Room:   curRoom,
-							Role:   "client",
-							Mode:   ModeRelay,
-							CertFP: identity.Fingerprint,
-							PeerFP: expectedHostFP,
-						}
-						sec, _ := secretForServer(relayTarget)
-						signServerControlPacket(&join, sec)
-						_ = ds.writeControl(join, relayTarget)
-					} else {
-						q := ControlPacket{
-							Type:      MsgPairQuery,
-							Role:      "client",
-							Mode:      ModeRelay,
-							CertFP:    identity.Fingerprint,
-							PairKey:   lookupKey,
-							Timestamp: time.Now().UnixMilli(),
-							Nonce:     NewNonceHex(),
-						}
-						_ = ds.writeControl(q, relayTarget)
-					}
-					time.AfterFunc(100*time.Millisecond, func() {
-						if ctx.Err() == nil {
-							tryDial(relayTarget, 5*time.Second, false)
+					activeRelayTarget = relayTarget
+					activeRelayRoom = curRoom
+					sendRelaySignaling(relayTarget, curRoom)
+					time.AfterFunc(120*time.Millisecond, func() {
+						if ctx.Err() == nil && !enrollWon.Load() && !enrollTerminal.Load() {
+							// Re-emit relay signaling once alongside dial start in case the initial UDP packet was dropped.
+							sendRelaySignaling(relayTarget, curRoom)
+							tryDial(relayTarget, relayDialBudget(), false)
 						}
 					})
 				} else if !srvUp {
@@ -1637,7 +1683,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			directAck := gotDirectAck
 			relayDisabledAll := allRespondingRelaysDisabled(relayDisabledSrvs, relayEnabledSrvs)
 			stateMu.Unlock()
-			return nil, classifyPairTimeoutError(
+			retErr := classifyPairTimeoutError(
 				authKind,
 				parentCtx.Err(),
 				len(srvAddrs),
@@ -1649,6 +1695,11 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 				relayDisabledAll,
 				lastNonTimeoutErr,
 			)
+			if !errors.Is(parentCtx.Err(), context.Canceled) {
+				log.Printf("[pair] ⚠️ 配对超时结束 (auth=%s srv=%v nat=%v peer=%v lan=%v directAck=%v lastErr=%v -> %v)",
+					authKind, srvUp, natUp, peerFromSrv, lanOffer, directAck, lastNonTimeoutErr, retErr)
+			}
+			return nil, retErr
 		}
 	}
 }
@@ -1700,6 +1751,22 @@ func selectEnabledRelayAddr(
 		}
 	}
 	return nil
+}
+
+type pairDialAttemptError struct {
+	addr string
+	err  error
+}
+
+func (e pairDialAttemptError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e pairDialAttemptError) Unwrap() error {
+	return e.err
 }
 
 func pairStreamReadDeadline(ctx context.Context, preferred time.Duration) time.Time {

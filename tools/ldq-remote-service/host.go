@@ -5065,6 +5065,7 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	log.Printf("[host] mTLS 握手通过: remote=%s clientFP=%s", conn.RemoteAddr(), ShortFingerprint(normFP))
 
 	var authed atomic.Bool
+	var pairConnExtended atomic.Bool
 	hostFwd := h.newHostForwardConn(conn, normFP)
 	defer hostFwd.Close()
 	filePeer := h.newHostFilePeer(conn, normFP)
@@ -5075,6 +5076,14 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 		}
 	})
 	defer authTimer.Stop()
+	extendPairAuth := func() {
+		// Pairing streams execute multi-RTT SPAKE2 + large descriptor/wallpaper transfer
+		// over potentially slow/VPN relays; keep non-pairing streams gated by !authed
+		// while giving active pairing connections a 15s envelope before cleanup.
+		if !authed.Load() && pairConnExtended.CompareAndSwap(false, true) {
+			authTimer.Reset(15 * time.Second)
+		}
+	}
 	defer func() {
 		if h.isUpdating() {
 			_ = conn.CloseWithError(QuicAppErrHostUpdating, HostUpdatingReason)
@@ -5088,11 +5097,11 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 		if err != nil {
 			return
 		}
-		go h.handleStream(conn, mux, stream, normFP, &authed, hostFwd, filePeer)
+		go h.handleStream(conn, mux, stream, normFP, &authed, extendPairAuth, hostFwd, filePeer)
 	}
 }
 
-func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, hostFwd *hostForwardConn, filePeer *hostFilePeer) {
+func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, stream *quic.Stream, clientFP string, authed *atomic.Bool, extendPairAuth func(), hostFwd *hostForwardConn, filePeer *hostFilePeer) {
 	defer closeQUICStreamBothHalves(stream)
 	var hdr [1]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
@@ -5101,6 +5110,9 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 	stype := hdr[0]
 
 	if stype == streamTypePairEnroll {
+		if extendPairAuth != nil {
+			extendPairAuth()
+		}
 		h.handlePairEnrollStream(conn, stream, clientFP)
 		return
 	}
@@ -5593,7 +5605,7 @@ func (h *HostService) recordOrDeferPairAuthRejection(remote net.Addr, clientFP s
 
 func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Stream, clientFP string) {
 	defer stream.Close()
-	_ = stream.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_ = stream.SetReadDeadline(time.Now().Add(8 * time.Second))
 
 	var req PairEnrollRequest
 	if err := readPairFrame(stream, &req); err != nil {
@@ -5650,7 +5662,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 			return
 		}
 
-		_ = stream.SetReadDeadline(time.Now().Add(4 * time.Second))
+		_ = stream.SetReadDeadline(time.Now().Add(8 * time.Second))
 		var fin PairEnrollFinish
 		if rErr := readPairFrame(stream, &fin); rErr != nil {
 			h.recordAuthFailure(conn.RemoteAddr(), clientFP)
@@ -5726,7 +5738,10 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 	}
 	var wpB64 string
 	if len(wp.JPEG) > 0 && len(wp.JPEG) <= maxWallpaperFrameBytes {
-		wpB64 = base64.StdEncoding.EncodeToString(wp.JPEG)
+		candidate := base64.StdEncoding.EncodeToString(wp.JPEG)
+		if len(candidate) <= maxPairDescriptorWallpaperBytes {
+			wpB64 = candidate
+		}
 	}
 	resp := PairEnrollResponse{
 		OK:                    true,
@@ -5776,7 +5791,7 @@ func (h *HostService) schedulePostEnrollPairRegisterCancel(conn *quic.Conn, look
 		return
 	}
 	go func() {
-		timer := time.NewTimer(2500 * time.Millisecond)
+		timer := time.NewTimer(8 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-conn.Context().Done():

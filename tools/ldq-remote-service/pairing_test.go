@@ -2002,3 +2002,118 @@ func TestPairingTimeoutFriendlyErrorsNoDeadlineLeak(t *testing.T) {
 		assertFriendlyNoDeadline(t, pErr, "禁中继")
 	})
 }
+
+func TestPinPairingSurvivesBeyondFiveSecondAuthTimerAndCapsOversizedWallpaper(t *testing.T) {
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	oversizedRaw := bytes.Repeat([]byte{0x42}, 200*1024)
+	host, err := StartHost(HostConfig{
+		HostName:            "SlowRelayHost",
+		Room:                "slow-pair-room",
+		Token:               "slow-pair-secret",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            t.TempDir(),
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+		WallpaperProvider: func() ([]byte, string, error) {
+			return oversizedRaw, "oversized-wp-hash", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = host.Run(ctx) }()
+
+	pairSt, err := host.StartPairing()
+	if err != nil {
+		t.Fatalf("StartPairing: %v", err)
+	}
+
+	clientID, err := LoadOrCreateIdentity(filepath.Join(t.TempDir(), "cli.json"), "slow-pair-client")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+	ds, err := newDualStackTransport("127.0.0.1", true, false)
+	if err != nil {
+		t.Fatalf("newDualStackTransport: %v", err)
+	}
+	defer ds.close()
+
+	hostAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: host.LocalPort()}
+	qConn, _, err := ds.dial(ctx, hostAddr, clientMutualTLSConfig(clientID, host.Fingerprint(), nil), defaultQUICConfig())
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer qConn.CloseWithError(0, "done")
+
+	st, err := qConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Write([]byte{streamTypePairEnroll}); err != nil {
+		t.Fatalf("write stream type: %v", err)
+	}
+
+	tlsState := qConn.ConnectionState().TLS
+	ekm, err := tlsState.ExportKeyingMaterial(tlsExporterLabelPair, nil, 32)
+	if err != nil {
+		t.Fatalf("EKM: %v", err)
+	}
+	nonce := NewNonceHex()
+	pakeState, msgA, err := StartSPAKE2Client(pairSt.PinCode, ekm, clientID.Fingerprint, host.Fingerprint(), nonce)
+	if err != nil {
+		t.Fatalf("StartSPAKE2Client: %v", err)
+	}
+	if err := writePairFrame(st, PairEnrollRequest{
+		AuthKind:    "pin",
+		Protocol:    pairProtocolSPAKE2,
+		DeviceName:  "MacSlowLink",
+		DeviceType:  "pc",
+		ClientFP:    clientID.Fingerprint,
+		ClientNonce: nonce,
+		PakeMsgAHex: hex.EncodeToString(msgA),
+	}); err != nil {
+		t.Fatalf("write req: %v", err)
+	}
+	var chal PairEnrollChallenge
+	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if err := readPairFrame(st, &chal); err != nil || !chal.OK {
+		t.Fatalf("read challenge failed: err=%v chal=%+v", err, chal)
+	}
+	msgB, _ := hex.DecodeString(chal.PakeMsgBHex)
+	hostConf, _ := hex.DecodeString(chal.HostConfirmHex)
+	clientConf, err := pakeState.Finish(msgB, hostConf)
+	if err != nil {
+		t.Fatalf("pake finish: %v", err)
+	}
+
+	// Cross the old 5s authTimer and 4s readPairFrame(&fin) boundaries to verify pairing succeeds cleanly.
+	time.Sleep(5250 * time.Millisecond)
+
+	if err := writePairFrame(st, PairEnrollFinish{ClientConfirmHex: hex.EncodeToString(clientConf)}); err != nil {
+		t.Fatalf("write finish after 5.25s: %v", err)
+	}
+	var resp PairEnrollResponse
+	_ = st.SetReadDeadline(time.Now().Add(6 * time.Second))
+	if err := readPairFrame(st, &resp); err != nil {
+		t.Fatalf("read PairEnrollResponse after 5.25s failed: %v", err)
+	}
+	if !resp.OK || resp.HostFingerprint != host.Fingerprint() {
+		t.Fatalf("unexpected PairEnrollResponse: %+v", resp)
+	}
+	if resp.WallpaperBase64 != "" {
+		t.Fatalf("expected oversized >180KB base64 wallpaper to be omitted in PairEnrollResponse, got len=%d", len(resp.WallpaperBase64))
+	}
+	if !host.trusted.IsAllowed(clientID.Fingerprint) {
+		t.Fatalf("expected client %s in host allowlist", clientID.Fingerprint)
+	}
+}
