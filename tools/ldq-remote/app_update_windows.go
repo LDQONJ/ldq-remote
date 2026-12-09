@@ -43,8 +43,19 @@ if not errorlevel 1 (
   sc stop LdqRemoteService >NUL 2>&1
   timeout /t 2 /nobreak >NUL
 )
-taskkill /F /IM ldq-remote-viewer.exe >NUL 2>&1
-taskkill /F /IM ldq-remote-streamer.exe >NUL 2>&1
+taskkill /F /IM ldq-remote-viewer.exe /T >NUL 2>&1
+taskkill /F /IM ldq-remote-streamer.exe /T >NUL 2>&1
+set "CHILD_WAIT=0"
+:waitchildren
+set "STILL_ALIVE=0"
+tasklist /FI "IMAGENAME eq ldq-remote-viewer.exe" /NH 2>NUL | find /I "ldq-remote-viewer.exe" >NUL && set "STILL_ALIVE=1"
+tasklist /FI "IMAGENAME eq ldq-remote-streamer.exe" /NH 2>NUL | find /I "ldq-remote-streamer.exe" >NUL && set "STILL_ALIVE=1"
+if "%%STILL_ALIVE%%"=="0" goto afterchildren
+set /a CHILD_WAIT+=1
+if %%CHILD_WAIT%% GEQ 15 goto afterchildren
+timeout /t 1 /nobreak >NUL
+goto waitchildren
+:afterchildren
 xcopy /E /I /Y /Q "%s\*" "%s\" >NUL
 if "%%WAS_SVC%%"=="1" (
   sc start LdqRemoteService >NUL 2>&1

@@ -94,6 +94,8 @@ var
   WasTrayRunning: Boolean;
   HadAutostartBefore: Boolean;
   VddNeedsRestart: Boolean;
+  ServiceStoppedForInstall: Boolean;
+  PostInstallReached: Boolean;
   DetectedPortableDir: string;
 
 function NeedRestart(): Boolean;
@@ -226,16 +228,45 @@ begin
   Sleep(400);
 end;
 
+function AnyDesktopOrChildProcessRunning: Boolean;
+begin
+  Result :=
+    IsProcessRunning('ldq-remote.exe') or
+    IsProcessRunning('ldq-remote-viewer.exe') or
+    IsProcessRunning('ldq-remote-streamer.exe') or
+    ((not IsServiceActive('LdqRemoteService')) and IsProcessRunning('ldq-remote-service.exe'));
+end;
+
 procedure KillDesktopAndChildProcesses;
 var
-  Rc: Integer;
+  Rc, Tries: Integer;
 begin
   Exec('taskkill.exe', '/F /IM ldq-remote.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
   Exec('taskkill.exe', '/F /IM ldq-remote-viewer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
   Exec('taskkill.exe', '/F /IM ldq-remote-streamer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
   if (not IsServiceActive('LdqRemoteService')) and IsProcessRunning('ldq-remote-service.exe') then
     Exec('taskkill.exe', '/F /IM ldq-remote-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
-  Sleep(300);
+
+  // Wait until Windows finishes tearing down all killed processes (including D3D/MFT handles in ldq-remote-viewer)
+  // before Inno Setup Restart Manager scans locked files.
+  for Tries := 1 to 40 do
+  begin
+    if not AnyDesktopOrChildProcessRunning then
+      Break;
+    Sleep(180);
+    if (Tries mod 5) = 0 then
+    begin
+      if IsProcessRunning('ldq-remote.exe') then
+        Exec('taskkill.exe', '/F /IM ldq-remote.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+      if IsProcessRunning('ldq-remote-viewer.exe') then
+        Exec('taskkill.exe', '/F /IM ldq-remote-viewer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+      if IsProcessRunning('ldq-remote-streamer.exe') then
+        Exec('taskkill.exe', '/F /IM ldq-remote-streamer.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+      if (not IsServiceActive('LdqRemoteService')) and IsProcessRunning('ldq-remote-service.exe') then
+        Exec('taskkill.exe', '/F /IM ldq-remote-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+    end;
+  end;
+  Sleep(400);
 end;
 
 function LaunchDesktopClient(const Params: string): Boolean;
@@ -264,6 +295,8 @@ begin
   WasTrayRunning := IsProcessRunning('ldq-remote.exe');
   HadAutostartBefore := RegQueryStringValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LdqRemoteDesktop', OldRunVal) and (Trim(OldRunVal) <> '');
   VddNeedsRestart := False;
+  ServiceStoppedForInstall := False;
+  PostInstallReached := False;
 
   OldSvcExe := ExpandConstant('{app}\ldq-remote-service.exe');
   if FileExists(OldSvcExe) and (IsServiceActive('LdqRemoteService') or IsProcessRunning('ldq-remote-service.exe')) then
@@ -273,7 +306,10 @@ begin
   begin
     WasServiceInstalled := True;
     if IsServiceActive('LdqRemoteService') then
+    begin
       WasServiceRunning := True;
+      ServiceStoppedForInstall := True;
+    end;
     StopServiceBestEffort('LdqRemoteService');
   end;
 
@@ -282,7 +318,10 @@ begin
     if not WasServiceInstalled then
       WasServiceInstalled := True;
     if IsServiceActive('LdqTunnelService') then
+    begin
       WasServiceRunning := True;
+      ServiceStoppedForInstall := True;
+    end;
     StopServiceBestEffort('LdqTunnelService');
   end;
 
@@ -361,6 +400,7 @@ begin
       // Non-fatal if offline; desktop app retries cleanly on first launch.
       Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'service bootstrap-default -timeout-sec=10 -start=true', '', SW_HIDE, ewWaitUntilTerminated, Rc);
     end;
+    PostInstallReached := True;
 
     if WizardSilent then
       LaunchDesktopClient('-minimized');
@@ -368,6 +408,22 @@ begin
   else if CurStep = ssDone then
   begin
     if (not WizardSilent) and (not VddNeedsRestart) and WasTrayRunning and (not IsLaunchGuiChecked) and (not IsProcessRunning('ldq-remote.exe')) then
+      LaunchDesktopClient('-minimized');
+  end;
+end;
+
+procedure DeinitializeSetup();
+var
+  Rc: Integer;
+begin
+  if ServiceStoppedForInstall and (not PostInstallReached) then
+  begin
+    if not IsServiceActive('LdqRemoteService') then
+    begin
+      if (not Exec('sc.exe', 'start LdqRemoteService', '', SW_HIDE, ewWaitUntilTerminated, Rc)) or (Rc <> 0) then
+        Exec('sc.exe', 'start LdqTunnelService', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+    end;
+    if WasTrayRunning and (not IsProcessRunning('ldq-remote.exe')) then
       LaunchDesktopClient('-minimized');
   end;
 end;

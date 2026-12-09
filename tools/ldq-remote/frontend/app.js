@@ -3847,6 +3847,7 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
 
 function setAddDeviceTab(tab) {
   addDeviceTab = tab === "my-code" ? "my-code" : "add-peer";
+  document.querySelector("#pairRemoteModal .modal-card-pair")?.classList.toggle("is-my-code", addDeviceTab === "my-code");
   document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
     c.classList.toggle("selected", c.dataset.addtab === addDeviceTab);
   });

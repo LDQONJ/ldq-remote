@@ -745,7 +745,7 @@ input[type="checkbox"]:checked + .slider-pill::after {
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   flex-shrink: 0;
   border-color: var(--border-strong);
   background: #15151a;
@@ -753,15 +753,22 @@ input[type="checkbox"]:checked + .slider-pill::after {
 
 .pairing-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pairing-hint {
+  margin: 0;
+  line-height: 1.5;
 }
 
 .pairing-body {
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 22px;
+  min-width: 0;
 }
 
 .qr-column {
@@ -773,9 +780,9 @@ input[type="checkbox"]:checked + .slider-pill::after {
 }
 
 .qr-frame {
-  width: 224px;
-  height: 224px;
-  padding: 14px;
+  width: 184px;
+  height: 184px;
+  padding: 12px;
   background: #ffffff;
   border: 2px solid rgba(255, 255, 255, 0.92);
   border-radius: 14px;
@@ -849,20 +856,43 @@ input[type="checkbox"]:checked + .slider-pill::after {
 
 .pin-code-row {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
 }
 
 .pin-digits {
-  font-size: 25px;
+  font-size: 21px;
   font-weight: 700;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
   color: var(--text-primary);
-  padding: 6px 14px;
+  padding: 9px 14px;
   border-radius: 10px;
   background: #0c0c10;
   border: 1px solid var(--border-strong);
   user-select: text;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.pin-copy-btn {
+  flex-shrink: 0;
+  padding: 0 14px;
+}
+
+@media (max-width: 580px) {
+  .pairing-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+  .qr-column {
+    align-self: center;
+  }
 }
 
 .pairing-success {
@@ -946,6 +976,11 @@ input[type="checkbox"]:checked + .slider-pill::after {
 .modal-card-pair {
   width: min(470px, 94vw);
   max-height: 86vh;
+  transition: width 0.15s ease;
+}
+
+.modal-card-pair.is-my-code {
+  width: min(600px, 94vw);
 }
 
 .modal-header {
@@ -956,6 +991,7 @@ input[type="checkbox"]:checked + .slider-pill::after {
 }
 
 .modal-scroll {
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

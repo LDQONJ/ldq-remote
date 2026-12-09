@@ -584,19 +584,17 @@
         <div id="pairingHostUnavailableTip" class="inline-banner hidden">请先在「我的设备」页顶部开启本机被控服务，再生成本机配对码</div>
         <div id="pairingCard" class="pairing-card">
           <div class="pairing-head">
-            <div>
-              <div class="utility-title-row">
-                <span id="pairingStatusDot" class="dot dot-success"></span>
-                <span class="card-title">本机配对码</span>
-                <span id="pairingCountdownTag" class="tag tag-success mono">03:00</span>
-                <span id="pairingAttemptsTag" class="tag">剩余 5/5 次机会</span>
-              </div>
-              <p id="pairingHintText" class="subtitle">在另一台设备打开「LDQ远程 → + 添加设备」，扫码或输入下方配对码即可完成双向绑定</p>
+            <div class="utility-title-row">
+              <span id="pairingStatusDot" class="dot dot-success"></span>
+              <span class="card-title">本机配对码</span>
+              <span id="pairingCountdownTag" class="tag tag-success mono">03:00</span>
+              <span id="pairingAttemptsTag" class="tag">剩余 5/5 次机会</span>
             </div>
-            <div class="btn-row">
+            <div class="btn-row" style="flex-shrink: 0;">
               <button id="refreshPairingBtn" class="btn btn-xs btn-outline">换一组</button>
             </div>
           </div>
+          <p id="pairingHintText" class="subtitle pairing-hint">在另一台设备打开「LDQ远程 → + 添加设备」，扫码或输入下方配对码即可完成双向绑定</p>
 
           <div id="pairingBody" class="pairing-body">
             <div class="qr-column">
@@ -609,7 +607,7 @@
               <div class="pin-label">配对码</div>
               <div class="pin-code-row">
                 <div id="pairingPinDisplay" class="pin-digits mono">----- -----</div>
-                <button id="copyPinBtn" class="btn btn-xs btn-outline">复制</button>
+                <button id="copyPinBtn" type="button" class="btn btn-outline pin-copy-btn">复制</button>
               </div>
               <div id="pairingFeedbackText" class="muted">对方成功配对后，将自动添加对方到本机列表（对方若允许被控即可双向远控）。</div>
             </div>
