@@ -389,6 +389,8 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 					Addr:            re.Addr,
 					Token:           "",
 					TokenConfigured: hasTok || re.TokenConfigured,
+					PresetKey:       re.PresetKey,
+					P2POnly:         re.P2POnly,
 				}
 			}
 			stCopy.Config.RelayServers = redactedRelays

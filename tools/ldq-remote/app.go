@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,6 +159,8 @@ type App struct {
 	uiPrefsLoaded      bool
 	uiPrefs            uiPreferences
 	systemLightThemeFn func() bool
+
+	autoBootstrapOnce sync.Once
 }
 
 type serviceMetaEntry struct {
@@ -244,6 +244,7 @@ func (a *App) startup(ctx context.Context) {
 		}()
 	}
 	go func() {
+		a.maybeAutoBootstrapFreshHost()
 		_, _ = a.GetDashboard()
 	}()
 	go a.trayMonitorLoop(ctx)
@@ -1074,7 +1075,7 @@ func (a *App) execAdminPipeActionWithTimeout(req tunnel.PipeRequest, timeout tim
 func (a *App) runElevatedPipeCtl(req tunnel.PipeRequest, timeout time.Duration) (tunnel.PipeResponse, error) {
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
-		return tunnel.PipeResponse{}, fmt.Errorf("未找到后台服务程序 ldq-remote-service.exe")
+		return tunnel.PipeResponse{}, fmt.Errorf("未找到后台服务程序 %s", serviceBinaryNameForOS(stdruntime.GOOS))
 	}
 	reqFile, err := os.CreateTemp("", "ldq-ctl-req-*.json")
 	if err != nil {
@@ -1175,7 +1176,7 @@ func (a *App) ApplyConfig(cfg tunnel.ServiceConfig) (ApplyResult, error) {
 	snap, _ := a.collectSnapshot(true)
 	return ApplyResult{
 		Method:   "service_install",
-		Message:  "已更新并启动 LdqRemoteService 后台服务",
+		Message:  serviceApplySuccessMessage(stdruntime.GOOS),
 		Snapshot: snap,
 	}, nil
 }
@@ -1187,7 +1188,7 @@ func (a *App) runServiceInstallWithApplyPayload(cfg tunnel.ServiceConfig, preser
 func (a *App) runServiceInstallWithApplyPayloadMode(cfg tunnel.ServiceConfig, preserveTok, preserveSrvTok bool, preserveRelays []string, forceReinstall bool) error {
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
-		return fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录或位于 build/stage/windows-%s", stdruntime.GOARCH)
+		return missingServiceBinaryError(stdruntime.GOOS, stdruntime.GOARCH)
 	}
 	a.tunnelExeCache.Store(svcExe)
 	if stdruntime.GOOS == "darwin" {
@@ -1297,13 +1298,27 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 	case "upgrade_system_daemon":
 		return a.upgradeOrRepairDarwinSystemDaemon()
 
-	case "start", "stop", "restart":
+	case "start":
+		if !a.usesCustomTestPipe() {
+			if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && !info.Installed {
+				return a.autoInstallAndStartService()
+			}
+		}
+		if err := a.runTunnelServiceVerb(action); err != nil {
+			return DashboardSnapshot{}, err
+		}
+		return a.collectSnapshot(false)
+
+	case "stop", "restart":
 		if err := a.runTunnelServiceVerb(action); err != nil {
 			return DashboardSnapshot{}, err
 		}
 		return a.collectSnapshot(false)
 
 	case "install_vdd":
+		if stdruntime.GOOS != "windows" {
+			return DashboardSnapshot{}, errors.New("仅 Windows 支持安装虚拟显示器驱动")
+		}
 		if IsProcessElevated() {
 			if err := tunnel.InstallVDD(); err != nil {
 				return DashboardSnapshot{}, err
@@ -1311,7 +1326,7 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 		} else {
 			svcExe := FindTunnelBinaryPath()
 			if svcExe == "" {
-				return DashboardSnapshot{}, fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录")
+				return DashboardSnapshot{}, missingServiceBinaryError(stdruntime.GOOS, stdruntime.GOARCH)
 			}
 			if rc, err := RunElevatedCommand(svcExe, []string{"vdd", "install"}); err != nil {
 				if rc == tunnel.VddExitRebootRequired {
@@ -1841,7 +1856,7 @@ func (a *App) SetServiceAutostart(enabled bool) (DashboardSnapshot, error) {
 
 	svcExe := FindTunnelBinaryPath()
 	if svcExe == "" {
-		return DashboardSnapshot{}, errors.New("未找到 ldq-remote-service，请确保与控制台位于同目录")
+		return DashboardSnapshot{}, missingServiceBinaryError(stdruntime.GOOS, stdruntime.GOARCH)
 	}
 	if _, err := RunElevatedCommand(svcExe, []string{"service", "boot-autostart", fmt.Sprintf("-enabled=%v", enabled)}); err != nil {
 		return DashboardSnapshot{}, err
@@ -1849,10 +1864,37 @@ func (a *App) SetServiceAutostart(enabled bool) (DashboardSnapshot, error) {
 	return a.collectSnapshot(false)
 }
 
+func serviceBinaryNameForOS(goos string) string {
+	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+		return "ldq-remote-service.exe"
+	}
+	return "ldq-remote-service"
+}
+
+func missingServiceBinaryError(goos, goarch string) error {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		return fmt.Errorf("未找到 ldq-remote-service.exe，请确保与桌面程序同目录或位于 build/stage/windows-%s", goarch)
+	case "darwin":
+		return errors.New("未找到 ldq-remote-service，请确保应用包完整（Contents/MacOS/ldq-remote-service）")
+	default:
+		return errors.New("未找到 ldq-remote-service，请确保与桌面程序同目录")
+	}
+}
+
+func serviceApplySuccessMessage(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		return "已更新并启动 LdqRemoteService 后台服务"
+	case "darwin":
+		return "已更新并启动 macOS 后台服务"
+	default:
+		return "已更新并启动后台服务"
+	}
+}
+
 func (a *App) GenerateRandomToken() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	return tunnel.GenerateRandomToken()
 }
 
 var clipboardGetText = runtime.ClipboardGetText

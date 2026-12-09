@@ -19,6 +19,8 @@ type RelayServerEntry struct {
 	Addr            string `json:"addr"`
 	Token           string `json:"token,omitempty"`
 	TokenConfigured bool   `json:"tokenConfigured,omitempty"`
+	PresetKey       string `json:"presetKey,omitempty"`
+	P2POnly         bool   `json:"p2pOnly,omitempty"`
 }
 
 // ServiceConfig is the canonical JSON configuration persisted inside stateDir

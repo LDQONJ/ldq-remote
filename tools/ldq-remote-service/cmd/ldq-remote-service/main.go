@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -72,9 +73,9 @@ func registerHostFlags(fs *flag.FlagSet) *hostFlagValues {
 		room:           fs.String("room", "", "主机房间标识 (留空首次自动生成 主机名-公钥指纹前缀 并持久化)"),
 		token:          fs.String("token", "", "房间端到端认证密钥 (不填且无白名单时自动生成强随机密钥)"),
 		serverToken:    fs.String("server-token", "", "可选中转服务器密钥 (默认复用 -token)"),
-		target:         fs.String("target", "127.0.0.1:3389", "本地 Windows RDP 服务地址"),
+		target:         fs.String("target", "127.0.0.1:3389", "本地 RDP 服务地址 (仅 Windows)"),
 		streamTarget:   fs.String("stream-target", "127.0.0.1:34890", "本地串流捕获端地址 (off 禁用)"),
-		noAutoStreamer: fs.Bool("no-auto-streamer", false, "禁用按需自动启动同目录 ldq-remote-streamer.exe"),
+		noAutoStreamer: fs.Bool("no-auto-streamer", false, "禁用按需自动启动同目录 ldq-remote-streamer"),
 		bind:           fs.String("bind", "auto", "绑定物理网卡 IPv4/IPv6 (auto 自动跳过 Clash/TUN 虚拟网卡)"),
 		upnp:           fs.Bool("upnp", true, "自动申请路由器 UPnP UDP 端口映射并定时续租"),
 		stateDir:       fs.String("state-dir", "", "证书与白名单持久化目录 (默认用户配置目录)"),
@@ -251,40 +252,72 @@ func runHost(ctx context.Context, args []string) {
 	}
 }
 
+func serviceLabelForOS(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		return "Windows 服务"
+	case "darwin":
+		return "macOS 后台服务"
+	default:
+		return "后台服务"
+	}
+}
+
+func serviceIdentifierForOS(goos string) string {
+	if strings.EqualFold(strings.TrimSpace(goos), "darwin") {
+		return tunnel.LaunchdAgentLabel
+	}
+	return tunnel.ServiceName
+}
+
+func formatServiceActionMessage(action, suffix, goos string) string {
+	label := serviceLabelForOS(goos)
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows", "darwin":
+		return fmt.Sprintf("%s %s%s", action, label, suffix)
+	default:
+		return fmt.Sprintf("%s%s%s", action, label, suffix)
+	}
+}
+
 func runServiceCmd(args []string) {
 	if len(args) == 0 {
 		printServiceUsage()
 		os.Exit(2)
 	}
+	goos := runtime.GOOS
+	svcIdent := serviceIdentifierForOS(goos)
 	switch args[0] {
 	case "install":
 		runServiceInstall(args[1:])
+	case "bootstrap-default":
+		runServiceBootstrapDefault(args[1:])
 	case "uninstall", "remove":
 		if err := tunnel.UninstallService(); err != nil {
-			log.Fatalf("卸载 Windows 服务失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("卸载", "失败", goos), err)
 		}
-		fmt.Printf("已停止并卸载 Windows 服务 %s\n", tunnel.ServiceName)
+		fmt.Printf("%s %s\n", formatServiceActionMessage("已停止并卸载", "", goos), svcIdent)
 	case "start":
 		info, err := tunnel.StartInstalledService()
 		if err != nil {
-			log.Fatalf("启动 Windows 服务失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("启动", "失败", goos), err)
 		}
 		printServiceStatus(info)
 	case "stop":
 		if err := tunnel.StopInstalledService(); err != nil {
-			log.Fatalf("停止 Windows 服务失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("停止", "失败", goos), err)
 		}
-		fmt.Printf("已停止 Windows 服务 %s\n", tunnel.ServiceName)
+		fmt.Printf("%s %s\n", formatServiceActionMessage("已停止", "", goos), svcIdent)
 	case "restart":
 		info, err := tunnel.RestartInstalledService()
 		if err != nil {
-			log.Fatalf("重启 Windows 服务失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("重启", "失败", goos), err)
 		}
 		printServiceStatus(info)
 	case "status":
 		info, err := tunnel.QueryServiceStatus()
 		if err != nil {
-			log.Fatalf("查询 Windows 服务状态失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("查询", "状态失败", goos), err)
 		}
 		printServiceStatus(info)
 	case "logs":
@@ -302,7 +335,7 @@ func runServiceCmd(args []string) {
 		}
 	case "run":
 		if err := tunnel.RunService(args[1:]); err != nil {
-			log.Fatalf("运行 Windows 服务失败: %v", err)
+			log.Fatalf("%s: %v", formatServiceActionMessage("运行", "失败", goos), err)
 		}
 	case "apply-file":
 		runServiceApplyFile(args[1:])
@@ -318,6 +351,42 @@ func runServiceCmd(args []string) {
 		printServiceUsage()
 		os.Exit(2)
 	}
+}
+
+func runServiceBootstrapDefault(args []string) {
+	fs := flag.NewFlagSet("service bootstrap-default", flag.ExitOnError)
+	startNow := fs.Bool("start", true, "初始化完成后立即启动后台服务")
+	timeoutSec := fs.Int("timeout-sec", 10, "拉取云端免费 P2P 节点超时（秒）")
+	freeNodesURL := fs.String("free-nodes-url", "", "可选覆盖免费 P2P 节点清单 URL")
+	stateDir := fs.String("state-dir", "", "可选显式状态目录")
+	loginUser := fs.String("login-user", "", "macOS 目标登录用户名")
+	appExeDir := fs.String("app-exe-dir", "", "macOS 应用二进制目录 (Contents/MacOS)")
+	userAgentOnly := fs.Bool("user-agent", false, "macOS 仅安装当前用户登录态 LaunchAgent")
+	_ = fs.Parse(args)
+
+	timeout := time.Duration(*timeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	res, err := tunnel.BootstrapDefaultService(context.Background(), tunnel.BootstrapDefaultOptions{
+		StartNow:         *startNow,
+		Timeout:          timeout,
+		FreeNodesURL:     *freeNodesURL,
+		StateDir:         *stateDir,
+		DefaultLoginUser: *loginUser,
+		DarwinAppExeDir:  *appExeDir,
+		UserAgentOnly:    *userAgentOnly,
+	})
+	if err != nil {
+		log.Fatalf("%s: %v", formatServiceActionMessage("初始化默认", "失败", runtime.GOOS), err)
+	}
+	if res.SkippedAlreadyInstalled {
+		fmt.Printf("ℹ️ 已检测到安装好的%s (%s)，跳过默认初始化\n", serviceLabelForOS(runtime.GOOS), res.Status.Name)
+		return
+	}
+	fmt.Printf("✅ 已完成默认初始化并安装%s: %s (%s), 随机密钥=%t, 免费P2P节点=%d\n",
+		serviceLabelForOS(runtime.GOOS), res.Status.Name, res.Status.State, res.GeneratedToken, res.AddedFreeP2PNodes)
 }
 
 type serviceApplyFilePayload struct {
@@ -536,7 +605,7 @@ func runServiceInstall(args []string) {
 		log.Fatalf("解析 state-dir 失败: %v", err)
 	}
 
-	if *installVDD {
+	if *installVDD && runtime.GOOS == "windows" {
 		installed, detail := tunnel.QueryVDDStatus()
 		if !installed {
 			fmt.Println("⏳ 正在自动安装虚拟显示驱动 (VDD)...")
@@ -616,12 +685,17 @@ func printServiceStatus(info tunnel.ServiceStatusInfo) {
 	}
 }
 
-func printServiceUsage() {
-	fmt.Println(`LDQ Windows 服务管理 (SYSTEM 会话托管，支持开机自启、锁屏界面串流与 UAC 控制)
+func formatServiceUsageForOS(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "darwin":
+		return `LDQ macOS 后台服务管理 (LaunchDaemon / LaunchAgent，支持开机未登录可控与锁屏串流)
 
-用法 (需以管理员身份运行 PowerShell):
+用法:
+  自动初始化默认配置并安装服务 (随机密钥 + 免费 P2P 节点，系统级需 sudo):
+    sudo ldq-remote-service service bootstrap-default
+
   安装并立即启动服务 (参数与 host 命令完全一致):
-    ldq-remote-service service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+    sudo ldq-remote-service service install -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
 
   管理命令:
     ldq-remote-service service status          查看服务运行状态与启动命令行
@@ -629,7 +703,40 @@ func printServiceUsage() {
     ldq-remote-service service start           启动服务
     ldq-remote-service service stop            停止服务
     ldq-remote-service service restart         重启服务
-    ldq-remote-service service uninstall       停止并卸载服务`)
+    ldq-remote-service service uninstall       停止并卸载服务`
+	case "windows":
+		return `LDQ Windows 服务管理 (SYSTEM 会话托管，支持开机自启、锁屏界面串流与 UAC 控制)
+
+用法 (需以管理员身份运行 PowerShell):
+  自动初始化默认配置并安装服务 (随机密钥 + 免费 P2P 节点):
+    ldq-remote-service.exe service bootstrap-default
+
+  安装并立即启动服务 (参数与 host 命令完全一致):
+    ldq-remote-service.exe service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+
+  管理命令:
+    ldq-remote-service.exe service status          查看服务运行状态与启动命令行
+    ldq-remote-service.exe service logs [-n 80]    查看最近服务运行日志
+    ldq-remote-service.exe service start           启动服务
+    ldq-remote-service.exe service stop            停止服务
+    ldq-remote-service.exe service restart         重启服务
+    ldq-remote-service.exe service uninstall       停止并卸载服务`
+	default:
+		return `LDQ 后台服务管理 (仅支持在 Windows 和 macOS 平台运行服务管理命令)
+
+管理命令:
+  ldq-remote-service service bootstrap-default 初始化默认配置并安装服务
+  ldq-remote-service service status            查看服务运行状态
+  ldq-remote-service service logs [-n 80]      查看最近服务运行日志
+  ldq-remote-service service start             启动服务
+  ldq-remote-service service stop              停止服务
+  ldq-remote-service service restart           重启服务
+  ldq-remote-service service uninstall         停止并卸载服务`
+	}
+}
+
+func printServiceUsage() {
+	fmt.Println(formatServiceUsageForOS(runtime.GOOS))
 }
 
 func runSessionAgent(ctx context.Context, args []string) {
@@ -788,8 +895,30 @@ func runClient(ctx context.Context, args []string) {
 	}
 }
 
-func printUsage() {
-	fmt.Println(`LDQ REMOTE 中继 QUIC 隧道与远程服务
+func formatMainUsageForOS(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "darwin":
+		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
+
+用法:
+  1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
+     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥>
+     # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
+     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
+
+  2. macOS 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
+     ldq-remote-service host -server 203.0.113.10:34880 -room mac-host -token <房间密钥>
+     # 严格白名单模式 (仅放行指定主控端证书指纹):
+     ldq-remote-service host -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+
+  3. macOS 后台服务模式 (推荐: 开机未登录可控 + 锁屏界面串流，安装系统级服务需 sudo):
+     sudo ldq-remote-service service install -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+     ldq-remote-service service status | logs | restart | stop | uninstall
+
+  4. 桌面客户端命令行调试:
+     ldq-remote-service client -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -mode p2p`
+	case "windows":
+		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
 
 用法:
   1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
@@ -798,14 +927,33 @@ func printUsage() {
      ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
 
   2. Windows 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
-     ldq-remote-service host -server 203.0.113.10:34880 -room win-pc -token <房间密钥>
+     ldq-remote-service.exe host -server 203.0.113.10:34880 -room win-pc -token <房间密钥>
      # 严格白名单模式 (仅放行指定主控端证书指纹):
-     ldq-remote-service host -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+     ldq-remote-service.exe host -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
 
   3. Windows 后台 SYSTEM 服务模式 (推荐: 开机自启 + 锁屏界面串流与 UAC 控制，需管理员 PowerShell):
-     ldq-remote-service service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
-     ldq-remote-service service status | logs | restart | stop | uninstall
+     ldq-remote-service.exe service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+     ldq-remote-service.exe service status | logs | restart | stop | uninstall
 
   4. 桌面客户端命令行调试:
-     ldq-remote-service client -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -mode p2p`)
+     ldq-remote-service.exe client -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -mode p2p`
+	default:
+		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
+
+用法:
+  1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
+     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥>
+     # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
+     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
+
+  2. 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
+     ldq-remote-service host -server 203.0.113.10:34880 -room my-host -token <房间密钥>
+
+  3. 桌面客户端命令行调试:
+     ldq-remote-service client -server 203.0.113.10:34880 -room my-host -token <房间密钥> -mode p2p`
+	}
+}
+
+func printUsage() {
+	fmt.Println(formatMainUsageForOS(runtime.GOOS))
 }

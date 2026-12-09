@@ -552,9 +552,11 @@ func NormalizeRelayServerEntries(entries []RelayServerEntry, defPort int) []Rela
 			}
 			seen[norm] = struct{}{}
 			out = append(out, RelayServerEntry{
-				Name:  name,
-				Addr:  norm,
-				Token: tok,
+				Name:      name,
+				Addr:      norm,
+				Token:     tok,
+				PresetKey: strings.TrimSpace(e.PresetKey),
+				P2POnly:   e.P2POnly,
 			})
 		}
 	}

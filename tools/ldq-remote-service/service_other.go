@@ -8,31 +8,31 @@ import (
 )
 
 func InstallService(_ ServiceInstallOptions) (ServiceStatusInfo, error) {
-	return ServiceStatusInfo{}, fmt.Errorf("Windows 服务模式仅支持在 Windows 平台安装")
+	return ServiceStatusInfo{}, fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台安装")
 }
 
 func UninstallService() error {
-	return fmt.Errorf("Windows 服务模式仅支持在 Windows 平台卸载")
+	return fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台卸载")
 }
 
 func StartInstalledService() (ServiceStatusInfo, error) {
-	return ServiceStatusInfo{}, fmt.Errorf("Windows 服务模式仅支持在 Windows 平台启动")
+	return ServiceStatusInfo{}, fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台启动")
 }
 
 func StopInstalledService() error {
-	return fmt.Errorf("Windows 服务模式仅支持在 Windows 平台停止")
+	return fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台停止")
 }
 
 func RestartInstalledService() (ServiceStatusInfo, error) {
-	return ServiceStatusInfo{}, fmt.Errorf("Windows 服务模式仅支持在 Windows 平台重启")
+	return ServiceStatusInfo{}, fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台重启")
 }
 
 func QueryServiceStatus() (ServiceStatusInfo, error) {
-	return ServiceStatusInfo{}, fmt.Errorf("Windows 服务模式仅支持在 Windows 平台查询")
+	return ServiceStatusInfo{}, fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台查询")
 }
 
 func RunService(_ []string) error {
-	return fmt.Errorf("Windows 服务模式仅支持在 Windows 平台运行")
+	return fmt.Errorf("后台服务模式仅支持在 Windows 和 macOS 平台运行")
 }
 
 func WatchStopEventHandle(_ context.Context, _ uint64, _ context.CancelFunc) {}

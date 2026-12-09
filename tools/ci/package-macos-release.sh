@@ -256,6 +256,7 @@ fi
 {
   printf 'WAS_INSTALLED=%s\n' "$WAS_INSTALLED"
   printf 'WAS_RUNNING=%s\n' "$WAS_RUNNING"
+  printf 'CONSOLE_USER=%s\n' "$CONSOLE_USER"
   printf 'CONSOLE_UID=%s\n' "$CONSOLE_UID"
   printf 'CONSOLE_HOME=%s\n' "$CONSOLE_HOME"
 } > "$STATE_FILE"
@@ -313,6 +314,7 @@ fi
 
 WAS_INSTALLED=0
 WAS_RUNNING=0
+CONSOLE_USER=""
 CONSOLE_UID=""
 CONSOLE_HOME=""
 STATE_FILE="/var/run/ldq-remote-pkg-state.env"
@@ -320,6 +322,12 @@ if [ -f "$STATE_FILE" ]; then
   # shellcheck disable=SC1090
   . "$STATE_FILE"
   rm -f "$STATE_FILE"
+  if [ -z "${CONSOLE_USER:-}" ]; then
+    CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
+    if [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+      CONSOLE_USER=""
+    fi
+  fi
 else
   CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
   if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
@@ -348,6 +356,12 @@ if [ "$WAS_INSTALLED" = "1" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-ser
   START_FLAG="false"
   [ "$WAS_RUNNING" = "1" ] && START_FLAG="true"
   /usr/bin/env -u TMPDIR "$TARGET_APP/Contents/MacOS/ldq-remote-service" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
+elif [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+  BOOTSTRAP_ARGS=(service bootstrap-default -timeout-sec=10 -start=true -app-exe-dir "$TARGET_APP/Contents/MacOS")
+  if [ -n "${CONSOLE_USER:-}" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    BOOTSTRAP_ARGS+=(-login-user "$CONSOLE_USER")
+  fi
+  /usr/bin/env -u TMPDIR "$TARGET_APP/Contents/MacOS/ldq-remote-service" "${BOOTSTRAP_ARGS[@]}" >/dev/null 2>&1 || true
 fi
 
 if [ -n "$CONSOLE_UID" ]; then

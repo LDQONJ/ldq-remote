@@ -1558,7 +1558,7 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 	// Guard against accidentally pairing this PC to itself and causing a recursive loop.
 	if localHostFP := a.localHostFingerprintBestEffort(stateDir); localHostFP != "" &&
 		tunnel.NormalizeFingerprint(res.HostFingerprint) == tunnel.NormalizeFingerprint(localHostFP) {
-		return PairRemoteHostResponse{}, errors.New("不能将本机配对为远控目标，请填写另一台 Windows 被控端的配对码或二维码")
+		return PairRemoteHostResponse{}, errors.New("不能将本机配对为远控目标，请填写另一台被控设备的配对码或二维码")
 	}
 
 	pairedProfile, saveErr := a.persistPairedRemoteResult(stateDir, res)

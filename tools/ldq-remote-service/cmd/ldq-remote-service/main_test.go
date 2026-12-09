@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
 
 func TestParseServerConfigDefaultsAndEnvAndCLIOverrides(t *testing.T) {
 	// 1. Defaults when no env or CLI flags are set.
@@ -49,5 +54,52 @@ func TestParseServerConfigDefaultsAndEnvAndCLIOverrides(t *testing.T) {
 	}, func(string) string { return "" })
 	if cfgSafe.MaxRooms != 1024 || cfgSafe.MaxReplayEntries != 65536 || cfgSafe.MaxReplayPerScope != 2048 {
 		t.Fatalf("expected safe positive defaults on non-positive flags, got %+v", cfgSafe)
+	}
+}
+
+func TestPlatformServiceWordingForOS(t *testing.T) {
+	if got := serviceLabelForOS("windows"); got != "Windows 服务" {
+		t.Fatalf("unexpected windows label: %q", got)
+	}
+	if got := serviceLabelForOS("darwin"); got != "macOS 后台服务" {
+		t.Fatalf("unexpected darwin label: %q", got)
+	}
+	if got := serviceLabelForOS("linux"); got != "后台服务" {
+		t.Fatalf("unexpected linux label: %q", got)
+	}
+
+	if got := serviceIdentifierForOS("darwin"); got != tunnel.LaunchdAgentLabel {
+		t.Fatalf("unexpected darwin identifier: %q", got)
+	}
+	if got := serviceIdentifierForOS("windows"); got != tunnel.ServiceName {
+		t.Fatalf("unexpected windows identifier: %q", got)
+	}
+
+	if got := formatServiceActionMessage("启动", "失败", "darwin"); got != "启动 macOS 后台服务失败" {
+		t.Fatalf("unexpected darwin error prefix: %q", got)
+	}
+	if got := formatServiceActionMessage("启动", "失败", "windows"); got != "启动 Windows 服务失败" {
+		t.Fatalf("unexpected windows error prefix: %q", got)
+	}
+	if got := formatServiceActionMessage("启动", "失败", "linux"); got != "启动后台服务失败" {
+		t.Fatalf("unexpected linux error prefix: %q", got)
+	}
+
+	darwinSvcUsage := formatServiceUsageForOS("darwin")
+	if strings.Contains(darwinSvcUsage, "Windows") || strings.Contains(darwinSvcUsage, ".exe") || !strings.Contains(darwinSvcUsage, "bootstrap-default") {
+		t.Fatalf("darwin service usage must be macOS-specific and document bootstrap-default: %s", darwinSvcUsage)
+	}
+	winSvcUsage := formatServiceUsageForOS("windows")
+	if !strings.Contains(winSvcUsage, "Windows") || !strings.Contains(winSvcUsage, "bootstrap-default") {
+		t.Fatalf("windows service usage missing expected text: %s", winSvcUsage)
+	}
+
+	darwinMainUsage := formatMainUsageForOS("darwin")
+	if strings.Contains(darwinMainUsage, "Windows ") || !strings.Contains(darwinMainUsage, "macOS ") {
+		t.Fatalf("darwin main usage must be macOS-adapted: %s", darwinMainUsage)
+	}
+	linuxMainUsage := formatMainUsageForOS("linux")
+	if strings.Contains(linuxMainUsage, "Windows") || strings.Contains(linuxMainUsage, "macOS") {
+		t.Fatalf("linux main usage should be platform-neutral: %s", linuxMainUsage)
 	}
 }

@@ -1,35 +1,25 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
 )
 
-const defaultFreeP2PNodesURL = "https://p2p-nodes.pages.dev/free-p2p-nodes.json"
+const defaultFreeP2PNodesURL = tunnel.DefaultFreeP2PNodesURL
 
-const maxFreeP2PManifestBytes = 1 << 20 // 1 MiB safety limit
+const maxFreeP2PManifestBytes = tunnel.MaxFreeP2PManifestBytes
 
 // FreeP2PNodeSpec describes a single managed free P2P node in the cloud manifest JSON.
-type FreeP2PNodeSpec struct {
-	PresetKey string `json:"presetKey"`
-	Name      string `json:"name"`
-	Addr      string `json:"addr"`
-	Token     string `json:"token,omitempty"`
-	P2POnly   *bool  `json:"p2pOnly,omitempty"`
-	Enabled   *bool  `json:"enabled,omitempty"`
-}
+type FreeP2PNodeSpec = tunnel.FreeP2PNodeSpec
 
 // FreeP2PNodesManifest is the remote JSON schema fetched when syncing LDQ free P2P nodes.
-type FreeP2PNodesManifest struct {
-	SchemaVersion int               `json:"schemaVersion"`
-	UpdatedAt     string            `json:"updatedAt,omitempty"`
-	Nodes         []FreeP2PNodeSpec `json:"nodes"`
-}
+type FreeP2PNodesManifest = tunnel.FreeP2PNodesManifest
 
 // FreeP2PSyncResult summarizes the outcome of SyncFreeP2PNodes for the Windows UI.
 type FreeP2PSyncResult struct {
@@ -49,14 +39,7 @@ type FreeP2PSyncResult struct {
 	ClientSnapshot      RemoteClientSnapshot `json:"clientSnapshot"`
 }
 
-type normalizedFreeP2PNode struct {
-	PresetKey string
-	Name      string
-	Addr      string
-	AddrKey   string
-	Token     string
-	P2POnly   bool
-}
+type normalizedFreeP2PNode = tunnel.NormalizedFreeP2PNode
 
 type freeP2PMergeStats struct {
 	Added              int
@@ -100,61 +83,7 @@ func resolveFreeP2PNodesFetchURL(rawURL, mirrorPrefix string) string {
 }
 
 func parseFreeP2PNodesManifest(raw []byte) ([]normalizedFreeP2PNode, string, error) {
-	var manifest FreeP2PNodesManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, "", fmt.Errorf("解析免费 P2P 节点清单失败: %w", err)
-	}
-	if manifest.SchemaVersion != 0 && manifest.SchemaVersion != 1 {
-		return nil, "", fmt.Errorf("不支持的免费 P2P 节点清单版本: %d", manifest.SchemaVersion)
-	}
-
-	enabled := make([]normalizedFreeP2PNode, 0, len(manifest.Nodes))
-	disabledCount := 0
-	seenKeys := make(map[string]bool, len(manifest.Nodes))
-	seenAddrs := make(map[string]bool, len(manifest.Nodes))
-
-	for _, item := range manifest.Nodes {
-		isEnabled := item.Enabled == nil || *item.Enabled
-		presetKey := strings.TrimSpace(item.PresetKey)
-		if !isEnabled {
-			if presetKey != "" {
-				disabledCount++
-			}
-			continue
-		}
-		cleanAddr := strings.TrimSpace(item.Addr)
-		addrKey := canonicalRelayAddrKey(cleanAddr, 34880)
-		if addrKey == "" {
-			continue
-		}
-		if presetKey == "" {
-			presetKey = "addr:" + addrKey
-		}
-		if seenKeys[presetKey] || seenAddrs[addrKey] {
-			continue
-		}
-		seenKeys[presetKey] = true
-		seenAddrs[addrKey] = true
-
-		cleanName := strings.TrimSpace(item.Name)
-		if cleanName == "" {
-			cleanName = "LDQ 免费 P2P 节点"
-		}
-		p2pOnly := item.P2POnly == nil || *item.P2POnly
-		enabled = append(enabled, normalizedFreeP2PNode{
-			PresetKey: presetKey,
-			Name:      cleanName,
-			Addr:      cleanAddr,
-			AddrKey:   addrKey,
-			Token:     strings.TrimSpace(item.Token),
-			P2POnly:   p2pOnly,
-		})
-	}
-
-	if len(enabled) == 0 && disabledCount == 0 {
-		return nil, "", errors.New("云端免费 P2P 节点清单为空或未包含有效节点")
-	}
-	return enabled, strings.TrimSpace(manifest.UpdatedAt), nil
+	return tunnel.ParseFreeP2PNodesManifest(raw)
 }
 
 func remapIDList(ids []string, rebind map[string]string) ([]string, bool) {

@@ -52,6 +52,7 @@ type relayPoolDiskState struct {
 	DefaultPairIDs     []string         `json:"defaultPairIds,omitempty"`
 	BootstrappedFromV1 bool             `json:"bootstrappedFromV1,omitempty"`
 	HostSyncPending    bool             `json:"hostSyncPending,omitempty"`
+	AutoBootstrapDone  bool             `json:"autoBootstrapDone,omitempty"`
 }
 
 func newRandomRelayPoolID() string {
@@ -232,6 +233,7 @@ func saveRelayPoolStateAtomic(path string, st relayPoolDiskState) error {
 		DefaultPairIDs:     filterValidRelayIDs(st.DefaultPairIDs, st.Entries),
 		BootstrappedFromV1: st.BootstrappedFromV1,
 		HostSyncPending:    st.HostSyncPending,
+		AutoBootstrapDone:  st.AutoBootstrapDone,
 	}
 	normEntries := normalizeRelayPoolEntries(st.Entries)
 	for _, e := range normEntries {
@@ -288,12 +290,13 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 		byKeyIdx[canonicalRelayAddrKey(e.Addr, 34880)] = i
 	}
 
-	upsertSeed := func(seedName, addr, tok string, redactedCfg bool, fallbackHost string) string {
+	upsertSeed := func(seedName, addr, tok string, redactedCfg bool, fallbackHost, presetKey string, p2pOnly bool) string {
 		cleanAddr := strings.TrimSpace(addr)
 		key := canonicalRelayAddrKey(cleanAddr, 34880)
 		if key == "" {
 			return ""
 		}
+		cleanPreset := strings.TrimSpace(presetKey)
 		if idx, exists := byKeyIdx[key]; exists {
 			cur := &st.Entries[idx]
 			if tok != "" && cur.Token == "" {
@@ -302,6 +305,14 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 				dirtyPool = true
 			} else if redactedCfg && cur.Token == "" && !cur.TokenConfigured {
 				cur.TokenConfigured = true
+				dirtyPool = true
+			}
+			if cleanPreset != "" && strings.TrimSpace(cur.PresetKey) == "" {
+				cur.PresetKey = cleanPreset
+				dirtyPool = true
+			}
+			if p2pOnly && !cur.P2POnly {
+				cur.P2POnly = true
 				dirtyPool = true
 			}
 			return cur.ID
@@ -318,6 +329,8 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 			Addr:            cleanAddr,
 			Token:           tok,
 			TokenConfigured: redactedCfg && strings.TrimSpace(tok) == "",
+			PresetKey:       cleanPreset,
+			P2POnly:         p2pOnly,
 		}
 		byKeyIdx[key] = len(st.Entries)
 		st.Entries = append(st.Entries, entry)
@@ -336,7 +349,7 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 
 	if !st.BootstrappedFromV1 {
 		for _, r := range svcRelays {
-			if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务"); id != "" {
+			if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务", r.PresetKey, r.P2POnly); id != "" {
 				st.HostRelayIDs = append(st.HostRelayIDs, id)
 			}
 		}
@@ -351,7 +364,7 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 			}
 			var ids []string
 			for _, r := range pRelays {
-				if id := upsertSeed(r.Name, r.Addr, r.Token, false, p.Name); id != "" {
+				if id := upsertSeed(r.Name, r.Addr, r.Token, false, p.Name, r.PresetKey, r.P2POnly); id != "" {
 					ids = append(ids, id)
 				}
 			}
@@ -372,13 +385,22 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 		dirtyPool = true
 	} else if len(svcRelays) > 0 && !st.HostSyncPending {
 		// Keep HostRelayIDs synchronized with active ServiceConfig relays without dropping user names
-		// or reverting pending node-pool edits waiting to be applied to the Windows service.
+		// or reverting pending node-pool edits waiting to be applied to the host service.
 		var syncedHostIDs []string
 		for _, r := range svcRelays {
 			key := canonicalRelayAddrKey(r.Addr, 34880)
 			if idx, ok := byKeyIdx[key]; ok {
-				syncedHostIDs = append(syncedHostIDs, st.Entries[idx].ID)
-			} else if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务"); id != "" {
+				cur := &st.Entries[idx]
+				if cp := strings.TrimSpace(r.PresetKey); cp != "" && strings.TrimSpace(cur.PresetKey) == "" {
+					cur.PresetKey = cp
+					dirtyPool = true
+				}
+				if r.P2POnly && !cur.P2POnly {
+					cur.P2POnly = true
+					dirtyPool = true
+				}
+				syncedHostIDs = append(syncedHostIDs, cur.ID)
+			} else if id := upsertSeed(r.Name, r.Addr, r.Token, secretsRedacted && r.TokenConfigured, "本机服务", r.PresetKey, r.P2POnly); id != "" {
 				syncedHostIDs = append(syncedHostIDs, id)
 			}
 		}
@@ -387,6 +409,14 @@ func (a *App) ensureRelayPoolBootstrapped(svcCfg *tunnel.ServiceConfig, secretsR
 			st.HostRelayIDs = syncedHostIDs
 			dirtyPool = true
 		}
+		if len(st.DefaultPairIDs) == 0 && len(syncedHostIDs) > 0 {
+			st.DefaultPairIDs = append([]string(nil), syncedHostIDs...)
+			dirtyPool = true
+		}
+	}
+	if len(svcRelays) > 0 && !st.AutoBootstrapDone {
+		st.AutoBootstrapDone = true
+		dirtyPool = true
 	}
 
 	if len(profiles) > 0 && len(st.Entries) > 0 {
@@ -447,6 +477,8 @@ func expandPoolIDsToRelayServers(pool []RelayPoolEntry, ids []string) ([]tunnel.
 				Addr:            entry.Addr,
 				Token:           entry.Token,
 				TokenConfigured: entry.TokenConfigured && strings.TrimSpace(entry.Token) == "",
+				PresetKey:       entry.PresetKey,
+				P2POnly:         entry.P2POnly,
 			})
 		}
 	}
@@ -475,6 +507,14 @@ func ensurePoolEntriesForRelaysLocked(st *relayPoolDiskState, entries []tunnel.R
 				cur.TokenConfigured = false
 				changed = true
 			}
+			if cp := strings.TrimSpace(re.PresetKey); cp != "" && strings.TrimSpace(cur.PresetKey) == "" {
+				cur.PresetKey = cp
+				changed = true
+			}
+			if re.P2POnly && !cur.P2POnly {
+				cur.P2POnly = true
+				changed = true
+			}
 			matchedIDs = append(matchedIDs, cur.ID)
 		} else {
 			name := strings.TrimSpace(re.Name)
@@ -484,10 +524,12 @@ func ensurePoolEntriesForRelaysLocked(st *relayPoolDiskState, entries []tunnel.R
 				usedNames[strings.ToLower(name)] = true
 			}
 			created := RelayPoolEntry{
-				ID:    newRandomRelayPoolID(),
-				Name:  name,
-				Addr:  cleanAddr,
-				Token: re.Token,
+				ID:        newRandomRelayPoolID(),
+				Name:      name,
+				Addr:      cleanAddr,
+				Token:     re.Token,
+				PresetKey: strings.TrimSpace(re.PresetKey),
+				P2POnly:   re.P2POnly,
 			}
 			byKeyIdx[key] = len(st.Entries)
 			st.Entries = append(st.Entries, created)

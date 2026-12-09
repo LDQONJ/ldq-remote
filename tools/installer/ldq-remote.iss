@@ -352,8 +352,14 @@ begin
       if (not Exec(ExpandConstant('{app}\ldq-remote-service.exe'), SyncArgs, '', SW_HIDE, ewWaitUntilTerminated, Rc)) or (Rc <> 0) then
       begin
         if not WizardSilent then
-          MsgBox('后台服务配置同步或启动未完成（错误码 ' + IntToStr(Rc) + '），请在打开 LDQ远程 后点击「启动服务」。', mbError, MB_OK);
+          MsgBox('后台服务配置同步或启动未完成（错误码 ' + IntToStr(Rc) + '），请在打开 LDQ远程 后点击「开启被控」。', mbError, MB_OK);
       end;
+    end
+    else
+    begin
+      // Fresh installation: auto-generate random token, add & mount free P2P nodes, and install+start service.
+      // Non-fatal if offline; desktop app retries cleanly on first launch.
+      Exec(ExpandConstant('{app}\ldq-remote-service.exe'), 'service bootstrap-default -timeout-sec=10 -start=true', '', SW_HIDE, ewWaitUntilTerminated, Rc);
     end;
 
     if WizardSilent then

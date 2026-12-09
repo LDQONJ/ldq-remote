@@ -392,7 +392,7 @@ function renderStatusOverview(snap) {
   }
   if (svcAutoSub) {
     if (!snap.serviceInstalled) {
-      svcAutoSub.textContent = "尚未安装后台服务，保存并应用下方配置后即可开启";
+      svcAutoSub.textContent = "尚未安装后台服务，点击上方「开启被控」或保存并应用下方配置后即可开启";
     } else if (isDarwinHost) {
       svcAutoSub.textContent = daemonNeedsRepair
         ? "检测到系统级会话代理配置需要修复，请点击上方“修复系统服务 (需授权)”"
@@ -400,7 +400,7 @@ function renderStatusOverview(snap) {
           ? "已开启系统级 Daemon（开机未登录状态也可连接控制，无需打开控制台）"
           : "当前为登录态 LaunchAgent（点击上方“启用未登录可控”可升级为开机即在线）";
     } else {
-      svcAutoSub.textContent = "开启后系统登录时自动在后台启动被控端服务（即使未打开控制台）";
+      svcAutoSub.textContent = "开启后开机自动在后台启动 Windows 服务（未登录锁屏状态也可连接，无需打开控制台）";
     }
   }
   document.getElementById("logPathLabel").textContent = snap.logPath || "";
@@ -1672,12 +1672,28 @@ function wireEvents() {
 
   document.getElementById("svcStartBtn").onclick = async (e) => {
     const btn = e.currentTarget;
+    const wasInstalled = Boolean(currentSnapshot?.serviceInstalled);
     try {
       btn.disabled = true;
+      if (!wasInstalled && selectedHostRelayIds.length > 0) {
+        const tokInp = document.getElementById("cfgToken");
+        if (tokInp && !tokInp.value.trim() && !currentSnapshot?.tokenConfigured && appApi()?.GenerateRandomToken) {
+          tokInp.value = await appApi().GenerateRandomToken();
+        }
+        await applySettings(btn);
+        return;
+      }
       const snap = await appApi().ControlService("start");
       currentSnapshot = snap;
+      if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits()) {
+        currentRelayPool = snap.relayPool;
+        relayPoolEditor.syncFromPool(currentRelayPool);
+      }
+      if (!wasInstalled || (!formDirty && !relayPoolEditor.hasPendingEdits())) {
+        syncFormFromSnapshot(snap);
+      }
       renderStatusOverview(snap);
-      showToast("后台服务已启动");
+      showToast(wasInstalled ? "后台服务已启动" : "已自动配置并启动后台服务");
     } catch (err) {
       showToast(`启动失败：${err?.message || err}`, true);
     } finally {
