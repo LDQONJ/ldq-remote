@@ -51,6 +51,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     private var selectedRangeStorage = NSRange(location: 0, length: 0)
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
     private var remoteCaret: DirectStreamCaretPos = DirectStreamCaretPos(valid: false, x: 0, y: 0, height: 18)
+    private var lastImeClickAnchor: (x: UInt16, y: UInt16)?
     private var imeDidConsumeCurrentEvent: Bool = false
 
     // Fractional smooth scroll accumulators for precision trackpads
@@ -165,6 +166,8 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         lastCursorState = nil
         lastRemoteScalePercent = 0
         lastRemoteCursorRefHeightPx = 0
+        remoteCaret = DirectStreamCaretPos(valid: false, x: 0, y: 0, height: 18)
+        lastImeClickAnchor = nil
         invalidateLocalCursorMetricsCache()
         window?.invalidateCursorRects(for: self)
     }
@@ -265,7 +268,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     }
 
     func updateRemoteCaret(_ caret: DirectStreamCaretPos) {
-        remoteCaret = caret
+        if remoteCaret != caret {
+            remoteCaret = caret
+            inputContext?.invalidateCharacterCoordinates()
+        }
     }
 
     func syncCapsLockStateFromSystem() {
@@ -623,28 +629,24 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         _ = actualRange
         guard let window else { return .zero }
         let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
-        let viewRect: NSRect
-        if remoteCaret.valid {
-            let pt = mapStreamToClientPoint(
-                streamX: remoteCaret.x,
-                streamY: remoteCaret.y,
+        let isAndroidHost = streamClient?.currentConfigSnapshot().isHostAndroid == true
+        let rect = computeRemoteImeFirstRect(
+            RemoteImeRectParams(
+                isHostAndroid: isAndroidHost,
+                caretValid: remoteCaret.valid,
+                caretX: remoteCaret.x,
+                caretY: remoteCaret.y,
+                caretHeight: remoteCaret.height,
+                hasClickAnchor: lastImeClickAnchor != nil,
+                clickAnchorX: lastImeClickAnchor?.x ?? 0,
+                clickAnchorY: lastImeClickAnchor?.y ?? 0,
                 containerWidth: Double(bounds.width),
                 containerHeight: Double(bounds.height),
                 streamWidth: dims.width,
                 streamHeight: dims.height
             )
-            // Remote caret y represents bottom edge in top-down coords, which is the AppKit bottom-left baseline origin.
-            let caretH = max(16.0, Double(remoteCaret.height) * pt.scaleY)
-            let appKitY = bounds.height - pt.y
-            viewRect = NSRect(
-                x: pt.x,
-                y: max(8.0, min(max(8.0, bounds.height - caretH), appKitY)),
-                width: 2.0,
-                height: caretH
-            )
-        } else {
-            viewRect = NSRect(x: bounds.midX, y: max(20.0, bounds.height * 0.25), width: 2.0, height: 20.0)
-        }
+        )
+        let viewRect = NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
         let winRect = convert(viewRect, to: nil)
         return window.convertToScreen(winRect)
     }
@@ -790,6 +792,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         )
         if streamClient?.currentConfigSnapshot().isHostAndroid == true, button == 1 {
             if isDown {
+                if isClientPointInsideFitRect(clientX: geom.clientX, clientY: geom.clientY, fit: geom.fit) {
+                    lastImeClickAnchor = coords
+                }
                 androidLeftDragFilter.onLeftButtonDown(
                     clientX: geom.clientX,
                     clientY: geom.clientY,

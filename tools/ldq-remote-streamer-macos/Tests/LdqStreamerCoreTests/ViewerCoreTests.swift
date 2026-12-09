@@ -2243,4 +2243,69 @@ final class ViewerCoreTests: XCTestCase {
         )
         XCTAssertEqual(resLetterbox.action, .none)
     }
+
+    func testComputeRemoteImeFirstRectAvoidsAndroidInputBoxAndSupportsClickFallback() {
+        // Android caret reports top-down topY=1310, h=68 inside 724x1552 stream rendered into 362x776 view (0.5x).
+        // Input box occupies top-down [655..689], i.e., AppKit bottom-up [87..121].
+        let androidRect = computeRemoteImeFirstRect(
+            RemoteImeRectParams(
+                isHostAndroid: true,
+                caretValid: true,
+                caretX: 60,
+                caretY: 1310,
+                caretHeight: 68,
+                hasClickAnchor: false,
+                clickAnchorX: 0,
+                clickAnchorY: 0,
+                containerWidth: 362,
+                containerHeight: 776,
+                streamWidth: 724,
+                streamHeight: 1552
+            )
+        )
+        // Avoidance rect must strictly enclose AppKit [87..121] with vertical padding so candidates go above (>121) or below (<87).
+        XCTAssertLessThan(androidRect.y, 87.0)
+        XCTAssertGreaterThan(androidRect.y + androidRect.height, 121.0)
+
+        // Restricted Android app without valid caret falls back to the user's click anchor instead of view center.
+        let clickFallback = computeRemoteImeFirstRect(
+            RemoteImeRectParams(
+                isHostAndroid: true,
+                caretValid: false,
+                caretX: 0,
+                caretY: 0,
+                caretHeight: 0,
+                hasClickAnchor: true,
+                clickAnchorX: 120,
+                clickAnchorY: 1350,
+                containerWidth: 362,
+                containerHeight: 776,
+                streamWidth: 724,
+                streamHeight: 1552
+            )
+        )
+        XCTAssertLessThan(clickFallback.x, 100.0)
+        XCTAssertLessThan(clickFallback.y, 100.0)
+        XCTAssertGreaterThan(clickFallback.height, 40.0)
+
+        // Desktop caret continues treating caretY as bottom edge in top-down coords.
+        let desktopRect = computeRemoteImeFirstRect(
+            RemoteImeRectParams(
+                isHostAndroid: false,
+                caretValid: true,
+                caretX: 400,
+                caretY: 200,
+                caretHeight: 24,
+                hasClickAnchor: false,
+                clickAnchorX: 0,
+                clickAnchorY: 0,
+                containerWidth: 1920,
+                containerHeight: 1080,
+                streamWidth: 1920,
+                streamHeight: 1080
+            )
+        )
+        XCTAssertEqual(desktopRect.y, 1080.0 - 200.0, accuracy: 1.0)
+        XCTAssertEqual(desktopRect.height, 24.0, accuracy: 0.5)
+    }
 }

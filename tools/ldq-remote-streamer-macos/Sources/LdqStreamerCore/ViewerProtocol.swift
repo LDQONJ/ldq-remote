@@ -1617,6 +1617,107 @@ public func mapStreamToClientPoint(
     return (fit.x + rx * max(1.0, fit.width - 1.0), fit.y + ry * max(1.0, fit.height - 1.0), scaleY)
 }
 
+public struct RemoteImeRectParams: Equatable, Sendable {
+    public var isHostAndroid: Bool
+    public var caretValid: Bool
+    public var caretX: UInt16
+    public var caretY: UInt16
+    public var caretHeight: UInt16
+    public var hasClickAnchor: Bool
+    public var clickAnchorX: UInt16
+    public var clickAnchorY: UInt16
+    public var containerWidth: Double
+    public var containerHeight: Double
+    public var streamWidth: Int
+    public var streamHeight: Int
+
+    public init(
+        isHostAndroid: Bool,
+        caretValid: Bool,
+        caretX: UInt16,
+        caretY: UInt16,
+        caretHeight: UInt16,
+        hasClickAnchor: Bool,
+        clickAnchorX: UInt16,
+        clickAnchorY: UInt16,
+        containerWidth: Double,
+        containerHeight: Double,
+        streamWidth: Int,
+        streamHeight: Int
+    ) {
+        self.isHostAndroid = isHostAndroid
+        self.caretValid = caretValid
+        self.caretX = caretX
+        self.caretY = caretY
+        self.caretHeight = caretHeight
+        self.hasClickAnchor = hasClickAnchor
+        self.clickAnchorX = clickAnchorX
+        self.clickAnchorY = clickAnchorY
+        self.containerWidth = containerWidth
+        self.containerHeight = containerHeight
+        self.streamWidth = streamWidth
+        self.streamHeight = streamHeight
+    }
+}
+
+/// Computes the AppKit view-coordinate exclusion rect (bottom-left origin, Y growing upward)
+/// returned by `NSTextInputClient.firstRect(forCharacterRange:)`.
+/// Desktop hosts report caret Y as the bottom edge, whereas Android hosts report top-edge Y
+/// (from `AndroidHostImeService` / Accessibility bounds) and benefit from input-box padding plus click fallback.
+public func computeRemoteImeFirstRect(_ params: RemoteImeRectParams) -> ViewerWindowRect {
+    let cw = max(1.0, params.containerWidth)
+    let ch = max(1.0, params.containerHeight)
+    if params.caretValid {
+        let pt = mapStreamToClientPoint(
+            streamX: params.caretX,
+            streamY: params.caretY,
+            containerWidth: cw,
+            containerHeight: ch,
+            streamWidth: params.streamWidth,
+            streamHeight: params.streamHeight
+        )
+        let rawH = max(16.0, Double(params.caretHeight) * pt.scaleY)
+        if params.isHostAndroid {
+            let caretH = min(rawH, max(44.0, ch * 0.14))
+            let padY = 8.0
+            let bottomY = pt.y + caretH + padY
+            let avoidH = caretH + padY * 2.0
+            let appKitBottomY = max(0.0, min(max(0.0, ch - avoidH), ch - bottomY))
+            return ViewerWindowRect(x: pt.x, y: appKitBottomY, width: 2.0, height: avoidH)
+        } else {
+            let appKitY = ch - pt.y
+            return ViewerWindowRect(
+                x: pt.x,
+                y: max(8.0, min(max(8.0, ch - rawH), appKitY)),
+                width: 2.0,
+                height: rawH
+            )
+        }
+    }
+
+    if params.isHostAndroid, params.hasClickAnchor {
+        let pt = mapStreamToClientPoint(
+            streamX: params.clickAnchorX,
+            streamY: params.clickAnchorY,
+            containerWidth: cw,
+            containerHeight: ch,
+            streamWidth: params.streamWidth,
+            streamHeight: params.streamHeight
+        )
+        let boxH = 36.0 + 16.0
+        let bottomY = pt.y + boxH * 0.5
+        let appKitBottomY = max(0.0, min(max(0.0, ch - boxH), ch - bottomY))
+        return ViewerWindowRect(x: pt.x, y: appKitBottomY, width: 2.0, height: boxH)
+    }
+
+    return ViewerWindowRect(
+        x: cw * 0.5,
+        y: max(20.0, ch * 0.25),
+        width: 2.0,
+        height: 20.0
+    )
+}
+
 public func shouldIgnoreIdleOriginCursor(
     _ pkt: DirectStreamCursorPacket,
     hadCursorUpdate: Bool,
