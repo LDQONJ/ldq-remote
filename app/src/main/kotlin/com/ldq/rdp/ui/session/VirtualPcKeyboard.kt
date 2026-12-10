@@ -106,6 +106,22 @@ internal enum class PcKeyboardLayoutVariant {
   FULL_WIDE_WITH_SIDE_NUMPAD,
 }
 
+internal enum class PcDualSymbolCapLayout {
+  STACKED_COLUMN,
+  CENTER_WITH_TOP_END_SUB,
+}
+
+internal fun resolvePcDualSymbolCapLayout(
+  rowHeightDp: Float,
+  compactHorizontal: Boolean,
+  isDigitKey: Boolean,
+): PcDualSymbolCapLayout =
+  if (isDigitKey || compactHorizontal || rowHeightDp <= 34f) {
+    PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB
+  } else {
+    PcDualSymbolCapLayout.STACKED_COLUMN
+  }
+
 internal fun resolvePcKeyboardLayoutVariant(
   availableWidthDp: Float,
   portraitExpanded: Boolean,
@@ -1268,6 +1284,7 @@ private fun PcKeyRow(
           target = spec.target,
           controller = controller,
           visualState = visualState,
+          rowHeight = rowHeight,
           compactHorizontal = compactHorizontal,
           modifier = Modifier
             .height(rowHeight)
@@ -1284,6 +1301,7 @@ private fun PcKeyboardKeyCap(
   target: PcKeyTarget,
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
+  rowHeight: Dp,
   compactHorizontal: Boolean,
   modifier: Modifier = Modifier,
 ) {
@@ -1436,11 +1454,25 @@ private fun PcKeyboardKeyCap(
     }
   }
 
+  val dualCapLayout = remember(rowHeight, compactHorizontal, spec.isDigitKey) {
+    resolvePcDualSymbolCapLayout(
+      rowHeightDp = rowHeight.value,
+      compactHorizontal = compactHorizontal,
+      isDigitKey = spec.isDigitKey,
+    )
+  }
+  val compactVertical = rowHeight <= 34.dp
   val mainFontSize: TextUnit = when {
     compactHorizontal && spec.denseFont -> 9.sp
     compactHorizontal -> 11.5.sp
     spec.denseFont || resolvedMain.length >= 4 -> 10.sp
     else -> 13.sp
+  }
+  val cornerDualMainFontSize: TextUnit = when {
+    compactHorizontal -> mainFontSize
+    spec.isDigitKey || (spec.flipWithNumLock && resolvedMain.length == 1) -> 14.sp
+    spec.shiftLabel != null && !spec.denseFont && resolvedMain.length <= 2 -> 13.5.sp
+    else -> mainFontSize
   }
 
   val outerPadH = if (compactHorizontal) 0.75.dp else 1.5.dp
@@ -1486,32 +1518,47 @@ private fun PcKeyboardKeyCap(
           .align(Alignment.Center)
           .size(iconSize),
       )
-    } else if (spec.isDigitKey || compactHorizontal || resolvedSub == null) {
+    } else if (resolvedSub == null || dualCapLayout == PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB) {
       if (resolvedSub != null) {
         Text(
           text = resolvedSub,
           fontSize = if (compactHorizontal) 7.5.sp else 8.5.sp,
-          lineHeight = 9.sp,
+          lineHeight = 9.5.sp,
           fontFamily = FontFamily.SansSerif,
-          color = TextSecondary,
+          color = if (spec.flipWithNumLock) TextMuted else TextSecondary,
           maxLines = 1,
           softWrap = false,
           modifier = Modifier
             .align(Alignment.TopEnd)
-            .padding(top = 1.dp, end = 2.dp),
+            .padding(
+              top = 1.dp,
+              end = when {
+                compactHorizontal -> 2.dp
+                spec.flipWithNumLock -> 3.5.dp
+                else -> 2.5.dp
+              },
+            ),
         )
       }
       Text(
         text = resolvedMain,
-        fontSize = if (spec.isDigitKey && !compactHorizontal) 14.sp else mainFontSize,
-        lineHeight = (if (spec.isDigitKey && !compactHorizontal) 16f else mainFontSize.value + 2f).sp,
+        fontSize = cornerDualMainFontSize,
+        lineHeight = (cornerDualMainFontSize.value + 2f).sp,
         fontFamily = FontFamily.SansSerif,
         fontWeight = if (isDownVisual || spec.role == PcKeyRole.PRIMARY_ACTION) FontWeight.SemiBold else FontWeight.Medium,
         color = mainLabelColor,
         maxLines = 1,
         softWrap = false,
         overflow = TextOverflow.Clip,
-        modifier = Modifier.align(Alignment.Center),
+        modifier = Modifier
+          .align(Alignment.Center)
+          .let { base ->
+            if (compactVertical && !compactHorizontal && resolvedSub != null && !spec.flipWithNumLock) {
+              base.padding(top = 1.dp, end = 4.dp)
+            } else {
+              base
+            }
+          },
       )
     } else if (spec.flipWithNumLock) {
       Column(

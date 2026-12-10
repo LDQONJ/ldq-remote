@@ -1,7 +1,9 @@
 package com.ldq.rdp.input
 
 import android.view.KeyEvent
+import com.ldq.rdp.ui.session.PcDualSymbolCapLayout
 import com.ldq.rdp.ui.session.PcKeyboardLayoutVariant
+import com.ldq.rdp.ui.session.resolvePcDualSymbolCapLayout
 import com.ldq.rdp.ui.session.resolvePcKeyboardLayoutVariant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -328,6 +330,23 @@ class VirtualPcKeyboardControllerTest {
     assertEquals(
       PcKeyboardLayoutVariant.FULL_WIDE_WITH_SIDE_NUMPAD,
       resolvePcKeyboardLayoutVariant(availableWidthDp = 1024f, portraitExpanded = false),
+    )
+
+    assertEquals(
+      PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB,
+      resolvePcDualSymbolCapLayout(rowHeightDp = 27f, compactHorizontal = false, isDigitKey = false),
+    )
+    assertEquals(
+      PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB,
+      resolvePcDualSymbolCapLayout(rowHeightDp = 30f, compactHorizontal = false, isDigitKey = false),
+    )
+    assertEquals(
+      PcDualSymbolCapLayout.STACKED_COLUMN,
+      resolvePcDualSymbolCapLayout(rowHeightDp = 44f, compactHorizontal = false, isDigitKey = false),
+    )
+    assertEquals(
+      PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB,
+      resolvePcDualSymbolCapLayout(rowHeightDp = 44f, compactHorizontal = false, isDigitKey = true),
     )
   }
 }
