@@ -293,7 +293,7 @@ func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 	if err != nil {
 		return 0, "", false, 0, 0, nil, nil, nil, false
 	}
-	wire, err := base64.RawStdEncoding.DecodeString(blob)
+	wire, err := base64.RawStdEncoding.Strict().DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
 		return 0, "", false, 0, 0, nil, nil, nil, false
 	}

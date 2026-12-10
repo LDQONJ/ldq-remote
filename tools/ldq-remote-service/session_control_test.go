@@ -60,12 +60,13 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 	if _, _, ok := OpenHostControlStatus("other-room", hostFP, roomToken, blob1); ok {
 		t.Fatalf("expected wrong room AAD to fail decryption")
 	}
-	tampered := blob1[:len(blob1)-1]
-	if blob1[len(blob1)-1] == 'A' {
-		tampered += "B"
-	} else {
-		tampered += "A"
+	// Flip a full 6-bit symbol in the ciphertext/tag body (the last base64 char carries 2 unused padding bits for 284B wire).
+	tamperIdx := len(blob1) - 2
+	tamperCh := byte('A')
+	if blob1[tamperIdx] == 'A' {
+		tamperCh = 'B'
 	}
+	tampered := blob1[:tamperIdx] + string([]byte{tamperCh}) + blob1[tamperIdx+1:]
 	if _, _, ok := OpenHostControlStatus(room, hostFP, roomToken, tampered); ok {
 		t.Fatalf("expected tampered ciphertext to fail AEAD auth")
 	}
