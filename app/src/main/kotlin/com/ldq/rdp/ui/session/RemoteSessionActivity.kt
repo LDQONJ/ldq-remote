@@ -36,6 +36,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -46,6 +47,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -126,6 +128,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -170,6 +173,7 @@ import com.ldq.rdp.input.AccessoryKeyAction
 import com.ldq.rdp.input.AccessoryKeyController
 import com.ldq.rdp.input.AccessoryKeyTiming
 import com.ldq.rdp.input.ActiveScreenKeyboardMode
+import com.ldq.rdp.input.AndroidBottomNavSwipeHelper
 import com.ldq.rdp.input.CustomShortcutCatalog
 import com.ldq.rdp.input.CustomShortcutItem
 import com.ldq.rdp.input.ConnectedPeripheral
@@ -893,6 +897,7 @@ class RemoteSessionActivity : ComponentActivity() {
                     engine.sendSpecialAction(action)
                   }
                 },
+                shouldAllowSurfaceAttach = { !session.isFloatingFlow.value },
               ).also { sv ->
                 surfaceView = sv
                 val curViewOnly = if (curExtendState.enabled) {
@@ -1006,6 +1011,27 @@ class RemoteSessionActivity : ComponentActivity() {
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
           onSendAndroidNav = { action -> if (!isEffectiveViewOnly()) engine.sendSpecialAction(action) },
+          onForwardCanvasBottomSwipe = { action, downTimeMs, eventTimeMs, downXPx, downYPx, curXPx, curYPx ->
+            val sv = surfaceView
+            if (sv != null && sv.width > 0 && sv.height > 0 && !isEffectiveViewOnly()) {
+              val (mappedX, mappedY) = if (action == MotionEvent.ACTION_DOWN) {
+                AndroidBottomNavSwipeHelper.computeCanvasStartPoint(downXPx, sv.width, sv.height)
+              } else {
+                AndroidBottomNavSwipeHelper.computeCanvasDragPoint(downYPx, curXPx, curYPx, sv.width, sv.height)
+              }
+              val ev = MotionEvent.obtain(downTimeMs, eventTimeMs, action, mappedX, mappedY, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+              }
+              try {
+                sv.dispatchNativeMultiTouchBypassingEdgeGesture(ev)
+              } finally {
+                ev.recycle()
+              }
+              true
+            } else {
+              false
+            }
+          },
           onToggleAndroidKeepUnlocked = { keepUnlocked ->
             RemoteSessionCoordinator.setAndroidKeepUnlocked(session.sessionId, keepUnlocked)
           },
@@ -1876,6 +1902,15 @@ private fun RemoteSessionScreen(
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
   onSendAndroidNav: (Int) -> Unit = {},
+  onForwardCanvasBottomSwipe: (
+    action: Int,
+    downTimeMs: Long,
+    eventTimeMs: Long,
+    downXPx: Float,
+    downYPx: Float,
+    currentXPx: Float,
+    currentYPx: Float,
+  ) -> Boolean = { _, _, _, _, _, _, _ -> false },
   onToggleAndroidKeepUnlocked: (Boolean) -> Unit = {},
   onToggleAndroidDimScreen: (Boolean) -> Unit = {},
   onSyncClipboard: () -> Unit,
@@ -1950,14 +1985,8 @@ private fun RemoteSessionScreen(
       }
     }
   }
-  var androidSideNavEnabled by remember {
-    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_enabled", true))
-  }
-  var androidSideNavOnLeft by remember {
-    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_on_left", false))
-  }
-  var androidSideNavCollapsed by remember {
-    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_collapsed", false))
+  var androidBottomNavEnabled by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_bottom_nav_enabled", false))
   }
   var androidEdgeGesturesEnabled by remember {
     mutableStateOf(panelPrefs.getBoolean("android_host_edge_gestures_enabled", true))
@@ -2006,6 +2035,9 @@ private fun RemoteSessionScreen(
       toolbarExpanded = false
       backHintVisible = false
       lastBackPressElapsedMs = 0L
+    } else {
+      androidBottomNavEnabled = panelPrefs.getBoolean("android_host_bottom_nav_enabled", false)
+      androidEdgeGesturesEnabled = panelPrefs.getBoolean("android_host_edge_gestures_enabled", true)
     }
   }
   LaunchedEffect(toolbarExpanded) {
@@ -2193,30 +2225,36 @@ private fun RemoteSessionScreen(
       modifier = Modifier.fillMaxSize(),
       contentAlignment = Alignment.Center,
     ) {
-      val containerW = maxWidth.value.coerceAtLeast(1f)
-      val containerH = maxHeight.value.coerceAtLeast(1f)
-      val viewAspect = containerW / containerH
       val desktopAspect = remoteWidth.coerceAtLeast(1).toFloat() / remoteHeight.coerceAtLeast(1).toFloat()
-      val sidePillarWidthDp = if (desktopAspect < viewAspect) {
-        ((containerW - containerH * desktopAspect) * 0.5f).coerceAtLeast(0f)
+      val showBottomNavBar =
+        profile.isAndroidHost &&
+          androidBottomNavEnabled &&
+          !extendState.enabled
+      val bottomNavBarHeight = 40.dp
+      val maxVideoContainerH = if (showBottomNavBar) {
+        (maxHeight - bottomNavBarHeight).coerceAtLeast(1.dp)
       } else {
-        0f
+        maxHeight
       }
-      val fittedModifier = if (desktopAspect >= viewAspect) {
-        Modifier.fillMaxWidth().aspectRatio(desktopAspect)
+      val availAspect = maxWidth.value.coerceAtLeast(1f) / maxVideoContainerH.value.coerceAtLeast(1f)
+      val (videoWidthDp, videoHeightDp) = if (desktopAspect >= availAspect) {
+        maxWidth to (maxWidth / desktopAspect)
       } else {
-        Modifier.fillMaxHeight().aspectRatio(desktopAspect)
+        (maxVideoContainerH * desktopAspect) to maxVideoContainerH
       }
 
       val cwPx = with(imeDensity) { maxWidth.toPx() }
       val chPx = with(imeDensity) { maxHeight.toPx() }
+      val videoWidthPx = with(imeDensity) { videoWidthDp.toPx() }
+      val videoHeightPx = with(imeDensity) { videoHeightDp.toPx() }
+      val bottomNavBarHeightPx = if (showBottomNavBar) with(imeDensity) { bottomNavBarHeight.toPx() } else 0f
       val topSafePx = with(imeDensity) { 12.dp.toPx() }
       val clearancePx = with(imeDensity) { 64.dp.toPx() }
-      val desktopRect = ImeViewportPanCalculator.computeDesktopViewportRect(
-        containerWidthPx = cwPx,
-        containerHeightPx = chPx,
-        desktopWidth = remoteWidth,
-        desktopHeight = remoteHeight,
+      val desktopRect = ImeViewportPanCalculator.ViewportRect(
+        leftPx = ((cwPx - videoWidthPx) * 0.5f).coerceAtLeast(0f),
+        topPx = ((chPx - (videoHeightPx + bottomNavBarHeightPx)) * 0.5f).coerceAtLeast(0f),
+        widthPx = videoWidthPx,
+        heightPx = videoHeightPx,
       )
       val computedMaxPanPx = if (effectivePanPhase.isOpening || effectivePanPhase.isClosing) {
         ImeViewportPanCalculator.computeMaxPanPx(
@@ -2404,103 +2442,84 @@ private fun RemoteSessionScreen(
         }
       }
 
-      Box(
-        modifier = fittedModifier.graphicsLayer {
+      Column(
+        modifier = Modifier.graphicsLayer {
           val liveBasePan = if (snapBaseOnFirstFrame) desiredRestingPanPx else panAnimatable.value
           translationY = -(liveBasePan * effectiveImeProgress).coerceAtLeast(0f)
         },
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        key(profile.sessionProtocol, renderSurfaceResetEpoch) {
+        Box(
+          modifier = Modifier.size(width = videoWidthDp, height = videoHeightDp),
+        ) {
+          key(profile.sessionProtocol, renderSurfaceResetEpoch) {
+            AndroidView(
+              factory = onCreateSurfaceView,
+              update = { view ->
+                view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled && !profile.isAndroidHost)
+                view.setViewOnlyMode(viewOnly)
+                view.setMacOsHost(profile.isMacOsHost)
+                if (extendState.enabled) {
+                  view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
+                  view.setAndroidEdgeGesturesEnabled(false)
+                  view.updateTouchConfig(
+                    if (extendState.touchTab == 0 && !extendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
+                    else TouchInputMode.FULLSCREEN_TOUCHPAD,
+                    profile.naturalScroll,
+                  )
+                } else {
+                  view.setTabletMultiTouchMode(profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH)
+                  view.setAndroidEdgeGesturesEnabled(
+                    profile.isAndroidHost &&
+                      profile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
+                      androidEdgeGesturesEnabled,
+                  )
+                  view.updateTouchConfig(profile.touchInputMode, profile.naturalScroll)
+                }
+              },
+              onRelease = onReleaseSurfaceView,
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
           AndroidView(
-            factory = onCreateSurfaceView,
-            update = { view ->
-              view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled && !profile.isAndroidHost)
-              view.setViewOnlyMode(viewOnly)
-              view.setMacOsHost(profile.isMacOsHost)
-              if (extendState.enabled) {
-                view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
-                view.setAndroidEdgeGesturesEnabled(false)
-                view.updateTouchConfig(
-                  if (extendState.touchTab == 0 && !extendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
-                  else TouchInputMode.FULLSCREEN_TOUCHPAD,
-                  profile.naturalScroll,
-                )
-              } else {
-                view.setTabletMultiTouchMode(profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH)
-                view.setAndroidEdgeGesturesEnabled(
-                  profile.isAndroidHost &&
-                    profile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
-                    androidEdgeGesturesEnabled,
-                )
-                view.updateTouchConfig(profile.touchInputMode, profile.naturalScroll)
-              }
+            factory = onCreateCursorView,
+            update = { overlay ->
+              overlay.setSuppressedByDirectTouch(cursorSuppressedByDirectTouch)
+              overlay.setRemoteScalePercent(
+                if (extendState.enabled) extendState.scalePercent else profile.resolvedUnifiedScale(),
+              )
             },
-            onRelease = onReleaseSurfaceView,
             modifier = Modifier.fillMaxSize(),
           )
-        }
-        AndroidView(
-          factory = onCreateCursorView,
-          update = { overlay ->
-            overlay.setSuppressedByDirectTouch(cursorSuppressedByDirectTouch)
-            overlay.setRemoteScalePercent(
-              if (extendState.enabled) extendState.scalePercent else profile.resolvedUnifiedScale(),
+          val activeTransitionSnap = fullscreenTransitionSnapshot?.takeIf { !it.bitmap.isRecycled }
+          val activeBackdropSnap = if (isFloatingMode) pausedSessionBackdrop?.takeIf { !it.bitmap.isRecycled } else null
+          val activeCoverSnap = activeTransitionSnap ?: activeBackdropSnap
+          if (activeCoverSnap != null) {
+            val coverImageBitmap = remember(activeCoverSnap.id) { activeCoverSnap.bitmap.asImageBitmap() }
+            Image(
+              bitmap = coverImageBitmap,
+              contentDescription = null,
+              contentScale = ContentScale.FillBounds,
+              filterQuality = FilterQuality.High,
+              modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                  alpha = if (activeTransitionSnap != null) transitionCoverAlpha.value else 1f
+                },
             )
-          },
-          modifier = Modifier.fillMaxSize(),
-        )
-        val activeTransitionSnap = fullscreenTransitionSnapshot?.takeIf { !it.bitmap.isRecycled }
-        val activeBackdropSnap = if (isFloatingMode) pausedSessionBackdrop?.takeIf { !it.bitmap.isRecycled } else null
-        val activeCoverSnap = activeTransitionSnap ?: activeBackdropSnap
-        if (activeCoverSnap != null) {
-          val coverImageBitmap = remember(activeCoverSnap.id) { activeCoverSnap.bitmap.asImageBitmap() }
-          Image(
-            bitmap = coverImageBitmap,
-            contentDescription = null,
-            contentScale = ContentScale.FillBounds,
-            filterQuality = FilterQuality.High,
+          }
+        }
+        if (showBottomNavBar) {
+          AndroidBottomNavBar(
             modifier = Modifier
-              .fillMaxSize()
-              .graphicsLayer {
-                alpha = if (activeTransitionSnap != null) transitionCoverAlpha.value else 1f
-              },
+              .width(videoWidthDp)
+              .height(bottomNavBarHeight)
+              .registerBlockingOverlay(overlayRegistry, "android_bottom_nav"),
+            viewOnly = viewOnly,
+            onSendNav = onSendAndroidNav,
+            onForwardCanvasBottomSwipe = onForwardCanvasBottomSwipe,
           )
         }
-      }
-
-      if (
-        profile.isAndroidHost &&
-        androidSideNavEnabled &&
-        isConnected &&
-        !toolbarExpanded &&
-        !showFileTransferPage &&
-        !isFloatingMode &&
-        !extendState.enabled &&
-        !viewOnly &&
-        !softKeyboardActive &&
-        !imeEngaged &&
-        sidePillarWidthDp >= 64f
-      ) {
-        AndroidQuickNavBar(
-          modifier = Modifier
-            .align(if (androidSideNavOnLeft) Alignment.CenterStart else Alignment.CenterEnd)
-            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-            .padding(horizontal = 8.dp)
-            .registerBlockingOverlay(overlayRegistry, "android_quick_nav"),
-          collapsed = androidSideNavCollapsed,
-          onLeftSide = androidSideNavOnLeft,
-          onSendNav = onSendAndroidNav,
-          onToggleSide = {
-            val nextLeft = !androidSideNavOnLeft
-            androidSideNavOnLeft = nextLeft
-            panelPrefs.edit().putBoolean("android_host_side_nav_on_left", nextLeft).apply()
-          },
-          onToggleCollapsed = {
-            val nextCollapsed = !androidSideNavCollapsed
-            androidSideNavCollapsed = nextCollapsed
-            panelPrefs.edit().putBoolean("android_host_side_nav_collapsed", nextCollapsed).apply()
-          },
-        )
       }
     }
 
@@ -2878,8 +2897,8 @@ private fun RemoteSessionScreen(
           onOpenAccessibilityGuide = { showAccessibilityGuide = true },
           onOpenAccessibilitySettings = onOpenAccessibilitySettings,
           onOpenTouchpadGestureGuide = { showTouchpadGestureGuide = true },
-          onAndroidSideNavPrefsChanged = {
-            androidSideNavEnabled = panelPrefs.getBoolean("android_host_side_nav_enabled", true)
+          onAndroidNavPrefsChanged = {
+            androidBottomNavEnabled = panelPrefs.getBoolean("android_host_bottom_nav_enabled", false)
             androidEdgeGesturesEnabled = panelPrefs.getBoolean("android_host_edge_gestures_enabled", true)
           },
           onLocalTextInputFocusChanged = onLocalTextInputFocusChanged,
@@ -5011,175 +5030,213 @@ private fun DraggableFloatingIconButton(
 }
 
 @Composable
-private fun AndroidQuickNavBar(
+private fun AndroidBottomNavBar(
   modifier: Modifier = Modifier,
-  collapsed: Boolean,
-  onLeftSide: Boolean,
+  viewOnly: Boolean,
   onSendNav: (Int) -> Unit,
-  onToggleSide: () -> Unit,
-  onToggleCollapsed: () -> Unit,
+  onForwardCanvasBottomSwipe: (
+    action: Int,
+    downTimeMs: Long,
+    eventTimeMs: Long,
+    downXPx: Float,
+    downYPx: Float,
+    currentXPx: Float,
+    currentYPx: Float,
+  ) -> Boolean,
 ) {
   val view = LocalView.current
-  val glassBg = Color(0xD6101218)
-  val borderCol = Color.White.copy(alpha = 0.16f)
-  val fgCol = Color(0xFFF3F4F6)
-  val subFgCol = Color(0xFFB4B9C4)
+  val viewConfig = LocalViewConfiguration.current
+  val barBg = Color(0xFF16181E)
+  val topBorderCol = Color.White.copy(alpha = 0.12f)
+  val liveViewOnly by rememberUpdatedState(viewOnly)
+  val liveSendNav by rememberUpdatedState(onSendNav)
+  val liveForwardCanvasSwipe by rememberUpdatedState(onForwardCanvasBottomSwipe)
 
-  if (collapsed) {
-    Surface(
-      modifier = modifier
-        .width(26.dp)
-        .clickable {
-          view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-          onToggleCollapsed()
-        },
-      shape = RoundedCornerShape(13.dp),
-      color = glassBg,
-      border = BorderStroke(1.dp, borderCol),
-      shadowElevation = 6.dp,
-    ) {
-      Column(
-        modifier = Modifier.padding(vertical = 10.dp, horizontal = 3.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-      ) {
-        Text(
-          text = if (onLeftSide) "›" else "‹",
-          style = MaterialTheme.typography.labelSmall,
-          fontWeight = FontWeight.Bold,
-          color = fgCol,
-        )
-        Text(
-          text = "导\n航",
-          style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.Medium),
-          color = subFgCol,
-        )
-      }
-    }
-    return
+  val navItems = remember {
+    listOf(
+      R.drawable.ic_android_nav_recents to "最近任务",
+      R.drawable.ic_android_nav_home to "返回桌面",
+      R.drawable.ic_android_nav_back to "返回",
+    )
   }
+  var pressedIndex by remember { mutableIntStateOf(-1) }
 
-  Surface(
-    modifier = modifier.width(50.dp),
-    shape = RoundedCornerShape(18.dp),
-    color = glassBg,
-    border = BorderStroke(1.dp, borderCol),
-    shadowElevation = 8.dp,
-  ) {
-    Column(
-      modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-      val navItems = listOf(
-        Triple("返回", DirectStreamProtocol.SPECIAL_ANDROID_BACK, 0),
-        Triple("桌面", DirectStreamProtocol.SPECIAL_ANDROID_HOME, 1),
-        Triple("任务", DirectStreamProtocol.SPECIAL_ANDROID_RECENTS, 2),
-        Triple("通知", DirectStreamProtocol.SPECIAL_ANDROID_NOTIFICATIONS, 3),
-      )
-      navItems.forEach { (label, action, iconKind) ->
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable {
-              view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-              onSendNav(action)
-            }
-            .padding(vertical = 5.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-          Canvas(modifier = Modifier.size(16.dp)) {
-            val s = size.minDimension
-            val strokePx = 1.65.dp.toPx()
-            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            when (iconKind) {
-              0 -> { // Back triangle
-                val p = Path().apply {
-                  moveTo(s * 0.72f, s * 0.16f)
-                  lineTo(s * 0.22f, s * 0.50f)
-                  lineTo(s * 0.72f, s * 0.84f)
-                  close()
-                }
-                drawPath(p, color = fgCol, style = stroke)
-              }
-              1 -> { // Home circle
-                drawCircle(
-                  color = fgCol,
-                  radius = s * 0.34f,
-                  center = Offset(s * 0.5f, s * 0.5f),
-                  style = stroke,
-                )
-              }
-              2 -> { // Recents square
-                drawRoundRect(
-                  color = fgCol,
-                  topLeft = Offset(s * 0.2f, s * 0.2f),
-                  size = androidx.compose.ui.geometry.Size(s * 0.6f, s * 0.6f),
-                  cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.5.dp.toPx()),
-                  style = stroke,
-                )
-              }
-              else -> { // Notifications shade lines
-                drawLine(fgCol, Offset(s * 0.16f, s * 0.24f), Offset(s * 0.84f, s * 0.24f), strokeWidth = strokePx, cap = StrokeCap.Round)
-                drawLine(fgCol, Offset(s * 0.26f, s * 0.52f), Offset(s * 0.74f, s * 0.52f), strokeWidth = strokePx, cap = StrokeCap.Round)
-                drawLine(fgCol, Offset(s * 0.38f, s * 0.78f), Offset(s * 0.62f, s * 0.78f), strokeWidth = strokePx, cap = StrokeCap.Round)
-              }
-            }
-          }
-          Text(
-            text = label,
-            style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
-            color = subFgCol,
-            maxLines = 1,
-            softWrap = false,
-          )
-        }
-      }
-
-      HorizontalDivider(
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-        color = borderCol,
-      )
-
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .clip(RoundedCornerShape(10.dp))
-          .clickable {
-            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            onToggleSide()
-          }
-          .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
-        Text(
-          text = "⇄ 换边",
-          style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
-          color = subFgCol,
-          maxLines = 1,
-          softWrap = false,
+  Row(
+    modifier = modifier
+      .background(barBg)
+      .drawBehind {
+        val strokePx = 1.dp.toPx()
+        drawLine(
+          color = topBorderCol,
+          start = Offset(0f, strokePx * 0.5f),
+          end = Offset(size.width, strokePx * 0.5f),
+          strokeWidth = strokePx,
         )
       }
+      .pointerInput(Unit) {
+        awaitEachGesture {
+          val down = awaitFirstDown(requireUnconsumed = false)
+          if (liveViewOnly) return@awaitEachGesture
+          val barW = size.width.toFloat().coerceAtLeast(1f)
+          val barH = size.height.toFloat().coerceAtLeast(1f)
+          val touchSlop = viewConfig.touchSlop
+          val downPos = down.position
+          val downIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(downPos.x, barW)
+          val downUptimeMs = down.uptimeMillis
+          val activePointerId = down.id
+          var handedOff = false
+          var cancelledClick = false
+          var lastPos = downPos
+          var lastUptimeMs = downUptimeMs
 
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .clip(RoundedCornerShape(10.dp))
-          .clickable {
-            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            onToggleCollapsed()
+          pressedIndex = downIdx
+          down.consume()
+
+          try {
+            while (true) {
+              val event = awaitPointerEvent()
+              if (event.changes.any { it.id != activePointerId && it.pressed }) {
+                if (handedOff) {
+                  liveForwardCanvasSwipe(
+                    MotionEvent.ACTION_CANCEL,
+                    downUptimeMs,
+                    lastUptimeMs.coerceAtLeast(downUptimeMs),
+                    downPos.x,
+                    downPos.y,
+                    lastPos.x,
+                    lastPos.y,
+                  )
+                  handedOff = false
+                }
+                cancelledClick = true
+                pressedIndex = -1
+                break
+              }
+              val change = event.changes.firstOrNull { it.id == activePointerId } ?: break
+              lastPos = change.position
+              lastUptimeMs = change.uptimeMillis
+              change.consume()
+
+              if (change.pressed) {
+                if (!handedOff) {
+                  if (lastPos.y < 0f) {
+                    pressedIndex = -1
+                    cancelledClick = true
+                    handedOff = true
+                    liveForwardCanvasSwipe(
+                      MotionEvent.ACTION_DOWN,
+                      downUptimeMs,
+                      downUptimeMs,
+                      downPos.x,
+                      downPos.y,
+                      downPos.x,
+                      downPos.y,
+                    )
+                    liveForwardCanvasSwipe(
+                      MotionEvent.ACTION_MOVE,
+                      downUptimeMs,
+                      lastUptimeMs.coerceAtLeast(downUptimeMs),
+                      downPos.x,
+                      downPos.y,
+                      lastPos.x,
+                      lastPos.y,
+                    )
+                  } else {
+                    val curIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(lastPos.x, barW)
+                    if (curIdx != downIdx || lastPos.y > barH || abs(lastPos.x - downPos.x) > touchSlop) {
+                      pressedIndex = -1
+                      cancelledClick = true
+                    }
+                  }
+                } else {
+                  liveForwardCanvasSwipe(
+                    MotionEvent.ACTION_MOVE,
+                    downUptimeMs,
+                    lastUptimeMs.coerceAtLeast(downUptimeMs),
+                    downPos.x,
+                    downPos.y,
+                    lastPos.x,
+                    lastPos.y,
+                  )
+                }
+              } else {
+                pressedIndex = -1
+                if (handedOff) {
+                  liveForwardCanvasSwipe(
+                    MotionEvent.ACTION_UP,
+                    downUptimeMs,
+                    lastUptimeMs.coerceAtLeast(downUptimeMs),
+                    downPos.x,
+                    downPos.y,
+                    lastPos.x,
+                    lastPos.y,
+                  )
+                  handedOff = false
+                } else if (!cancelledClick) {
+                  val curIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(lastPos.x, barW)
+                  val inBounds = lastPos.y in 0f..barH && curIdx == downIdx
+                  if (inBounds && hypot(lastPos.x - downPos.x, lastPos.y - downPos.y) <= touchSlop * 1.5f) {
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    liveSendNav(AndroidBottomNavSwipeHelper.actionForTabIndex(downIdx))
+                  }
+                }
+                break
+              }
+            }
+          } finally {
+            if (handedOff) {
+              liveForwardCanvasSwipe(
+                MotionEvent.ACTION_CANCEL,
+                downUptimeMs,
+                lastUptimeMs.coerceAtLeast(downUptimeMs),
+                downPos.x,
+                downPos.y,
+                lastPos.x,
+                lastPos.y,
+              )
+            }
+            pressedIndex = -1
           }
-          .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+        }
+      },
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    navItems.forEachIndexed { idx, (iconRes, label) ->
+      val isPressed = pressedIndex == idx && !viewOnly
+      val highlightAlpha by animateFloatAsState(
+        targetValue = if (isPressed) 1f else 0f,
+        animationSpec = tween(durationMillis = if (isPressed) 45 else 150),
+        label = "bottom_nav_highlight_$idx",
+      )
+      val iconScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.88f else 1f,
+        animationSpec = tween(durationMillis = if (isPressed) 45 else 150),
+        label = "bottom_nav_scale_$idx",
+      )
+      val iconTint = if (viewOnly) {
+        Color(0xFFE5E7EB).copy(alpha = 0.36f)
+      } else {
+        lerp(Color(0xFFE5E7EB).copy(alpha = 0.90f), Color.White, highlightAlpha)
+      }
+      Box(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxHeight()
+          .padding(horizontal = 8.dp, vertical = 4.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .background(Color.White.copy(alpha = 0.14f * highlightAlpha)),
+        contentAlignment = Alignment.Center,
       ) {
-        Text(
-          text = if (onLeftSide) "‹ 收起" else "收起 ›",
-          style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Medium),
-          color = subFgCol,
-          maxLines = 1,
-          softWrap = false,
+        Icon(
+          painter = painterResource(iconRes),
+          contentDescription = label,
+          tint = iconTint,
+          modifier = Modifier
+            .size(18.dp)
+            .graphicsLayer {
+              scaleX = iconScale
+              scaleY = iconScale
+            },
         )
       }
     }

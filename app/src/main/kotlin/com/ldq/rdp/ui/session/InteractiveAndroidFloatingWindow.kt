@@ -14,6 +14,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
@@ -88,6 +89,8 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.ldq.rdp.R
+import com.ldq.rdp.input.AndroidBottomNavSwipeHelper
 import com.ldq.rdp.input.AndroidEdgeGestureDetector
 import com.ldq.rdp.input.DirectTouchBoundsFilter
 import com.ldq.rdp.input.PointerCaptureController
@@ -107,6 +110,7 @@ import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.ui.theme.LdqRemoteTheme
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -158,6 +162,11 @@ class InteractiveAndroidFloatingWindow(
   private var handleBar: FrameLayout? = null
   private var handlePillView: View? = null
   private var handlePillDrawable: GradientDrawable? = null
+  private var bottomNavBar: LinearLayout? = null
+  private val bottomNavIconViews = ArrayList<ImageView>(3)
+  private val bottomNavHighlightViews = ArrayList<View>(3)
+  private var bottomNavPressedIdx: Int = -1
+  private var bottomNavEnabled: Boolean = false
   private var edgeHandleView: ImageView? = null
   private var videoHost: FrameLayout? = null
   private var textureView: TextureView? = null
@@ -271,6 +280,13 @@ class InteractiveAndroidFloatingWindow(
       setOverlayLayerAlpha(alpha = 1f, touchable = true)
       boundEngine = engine
       updateMuted(muted)
+      val prevBottomNav = bottomNavEnabled
+      bottomNavEnabled = readBottomNavEnabledPref()
+      syncDockedChromeVisibility()
+      refreshBottomNavVisualState()
+      if (prevBottomNav != bottomNavEnabled) {
+        applyExpandedSizeForCurrentScreen()
+      }
       setPopupFocused(true, notifyCoordinator = false)
       refreshHandlePillVisual()
       attachSurfaceIfReady()
@@ -291,10 +307,11 @@ class InteractiveAndroidFloatingWindow(
     isDraggingHandle = false
     isResizingCorner = false
     isPopupFocused = session.isFocusedFlow.value
+    bottomNavEnabled = readBottomNavEnabledPref()
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(HANDLE_BAR_DP)
+    val chromePx = currentExpandedChromeHeightPx()
     val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
     val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
       screenWidthPx = screenW,
@@ -519,6 +536,11 @@ class InteractiveAndroidFloatingWindow(
     handleBar = null
     handlePillView = null
     handlePillDrawable = null
+    bottomNavBar = null
+    bottomNavIconViews.clear()
+    bottomNavHighlightViews.clear()
+    bottomNavPressedIdx = -1
+    bottomNavEnabled = false
     edgeHandleView = null
     videoHost = null
     textureView = null
@@ -591,6 +613,14 @@ class InteractiveAndroidFloatingWindow(
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
     )
 
+    val navBar = buildBottomNavBar()
+    bottomNavBar = navBar
+    navBar.visibility = if (bottomNavEnabled && dockEdge == DockEdge.NONE) View.VISIBLE else View.GONE
+    col.addView(
+      navBar,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(BOTTOM_NAV_BAR_DP)),
+    )
+
     card.addView(
       col,
       FrameLayout.LayoutParams(
@@ -651,6 +681,263 @@ class InteractiveAndroidFloatingWindow(
       },
     )
     return bar
+  }
+
+  private fun readBottomNavEnabledPref(): Boolean =
+    uiPrefs.getBoolean(PREF_ANDROID_BOTTOM_NAV_ENABLED, false)
+
+  private fun currentExpandedChromeHeightPx(): Int =
+    dp(HANDLE_BAR_DP) + if (bottomNavEnabled) dp(BOTTOM_NAV_BAR_DP) else 0
+
+  private fun buildBottomNavBar(): LinearLayout {
+    bottomNavIconViews.clear()
+    bottomNavHighlightViews.clear()
+    bottomNavPressedIdx = -1
+    val wrapper = LinearLayout(appContext).apply {
+      orientation = LinearLayout.VERTICAL
+      setBackgroundColor(Color.rgb(0x16, 0x18, 0x1E))
+    }
+    val topDivider = View(appContext).apply {
+      setBackgroundColor(Color.argb(30, 255, 255, 255))
+    }
+    wrapper.addView(
+      topDivider,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)),
+    )
+    val bar = LinearLayout(appContext).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+    }
+    wrapper.addView(
+      bar,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+    )
+    val navItems = listOf(
+      R.drawable.ic_android_nav_recents to "最近任务",
+      R.drawable.ic_android_nav_home to "返回桌面",
+      R.drawable.ic_android_nav_back to "返回",
+    )
+    val iconSizePx = dp(16)
+    navItems.forEach { (iconRes, label) ->
+      val highlightView = View(appContext).apply {
+        background = GradientDrawable().apply {
+          cornerRadius = dpF(8f)
+          setColor(Color.argb(40, 255, 255, 255))
+        }
+        alpha = 0f
+      }
+      bottomNavHighlightViews.add(highlightView)
+      val iconView = ImageView(appContext).apply {
+        setImageResource(iconRes)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setColorFilter(Color.rgb(0xE5, 0xE7, 0xEB), PorterDuff.Mode.SRC_IN)
+      }
+      bottomNavIconViews.add(iconView)
+      val tab = FrameLayout(appContext).apply {
+        contentDescription = label
+        addView(
+          highlightView,
+          FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+          ).apply {
+            setMargins(dp(6), dp(3), dp(6), dp(3))
+          },
+        )
+        addView(iconView, FrameLayout.LayoutParams(iconSizePx, iconSizePx, Gravity.CENTER))
+      }
+      bar.addView(tab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+    }
+    wireBottomNavTouchInteractions(bar)
+    refreshBottomNavVisualState()
+    return wrapper
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun wireBottomNavTouchInteractions(bar: LinearLayout) {
+    val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop.toFloat()
+    var activePointerId = -1
+    var downX = 0f
+    var downY = 0f
+    var downTimeMs = 0L
+    var downIdx = -1
+    var handedOff = false
+    var cancelledClick = false
+    var lastX = 0f
+    var lastY = 0f
+
+    fun dispatchCanvasSwipeEvent(action: Int, eventTimeMs: Long, xPx: Float, yPx: Float) {
+      val video = videoHost ?: return
+      val vw = video.width
+      val vh = video.height
+      if (vw <= 0 || vh <= 0 || dockEdge != DockEdge.NONE || session.isViewOnlyFlow.value) return
+      if (panelExpandedState.value) {
+        dismissControlPanel()
+      }
+      val (mappedX, mappedY) = if (action == MotionEvent.ACTION_DOWN) {
+        AndroidBottomNavSwipeHelper.computeCanvasStartPoint(downX, vw, vh)
+      } else {
+        AndroidBottomNavSwipeHelper.computeCanvasDragPoint(downY, xPx, yPx, vw, vh)
+      }
+      val ev = MotionEvent.obtain(downTimeMs, eventTimeMs.coerceAtLeast(downTimeMs), action, mappedX, mappedY, 0).apply {
+        source = InputDevice.SOURCE_TOUCHSCREEN
+      }
+      try {
+        dispatchVideoTouchFrame(ev, vw, vh)
+      } finally {
+        ev.recycle()
+      }
+    }
+
+    bar.setOnTouchListener { v, event ->
+      if (dockEdge != DockEdge.NONE || session.isViewOnlyFlow.value) {
+        setBottomNavTabPressedVisual(-1)
+        return@setOnTouchListener false
+      }
+      val barW = v.width.coerceAtLeast(1).toFloat()
+      val barH = v.height.coerceAtLeast(1).toFloat()
+
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          activePointerId = event.getPointerId(0)
+          downX = event.x
+          downY = event.y
+          lastX = event.x
+          lastY = event.y
+          downTimeMs = event.eventTime
+          downIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(downX, barW)
+          handedOff = false
+          cancelledClick = false
+          setBottomNavTabPressedVisual(downIdx)
+          true
+        }
+
+        MotionEvent.ACTION_POINTER_DOWN -> {
+          if (handedOff) {
+            dispatchCanvasSwipeEvent(MotionEvent.ACTION_CANCEL, event.eventTime, lastX, lastY)
+            handedOff = false
+          }
+          setBottomNavTabPressedVisual(-1)
+          cancelledClick = true
+          activePointerId = -1
+          true
+        }
+
+        MotionEvent.ACTION_MOVE -> {
+          if (activePointerId == -1) return@setOnTouchListener true
+          val pIdx = event.findPointerIndex(activePointerId)
+          if (pIdx < 0) return@setOnTouchListener true
+          val curX = event.getX(pIdx)
+          val curY = event.getY(pIdx)
+          lastX = curX
+          lastY = curY
+          if (!handedOff) {
+            if (curY < 0f) {
+              setBottomNavTabPressedVisual(-1)
+              cancelledClick = true
+              handedOff = true
+              dispatchCanvasSwipeEvent(MotionEvent.ACTION_DOWN, downTimeMs, downX, downY)
+              dispatchCanvasSwipeEvent(MotionEvent.ACTION_MOVE, event.eventTime, curX, curY)
+            } else {
+              val curIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(curX, barW)
+              if (curIdx != downIdx || curY > barH || abs(curX - downX) > touchSlop) {
+                setBottomNavTabPressedVisual(-1)
+                cancelledClick = true
+              }
+            }
+          } else {
+            dispatchCanvasSwipeEvent(MotionEvent.ACTION_MOVE, event.eventTime, curX, curY)
+          }
+          true
+        }
+
+        MotionEvent.ACTION_UP,
+        MotionEvent.ACTION_CANCEL -> {
+          val wasActive = activePointerId != -1
+          val pIdx = if (wasActive) event.findPointerIndex(activePointerId) else -1
+          val curX = if (pIdx >= 0) event.getX(pIdx) else lastX
+          val curY = if (pIdx >= 0) event.getY(pIdx) else lastY
+          setBottomNavTabPressedVisual(-1)
+          if (handedOff) {
+            val mappedAction = if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+              MotionEvent.ACTION_CANCEL
+            } else {
+              MotionEvent.ACTION_UP
+            }
+            dispatchCanvasSwipeEvent(mappedAction, event.eventTime, curX, curY)
+          } else if (wasActive && event.actionMasked == MotionEvent.ACTION_UP && !cancelledClick && downIdx >= 0) {
+            val curIdx = AndroidBottomNavSwipeHelper.resolveTabIndex(curX, barW)
+            val inBounds = curY in 0f..barH && curIdx == downIdx
+            if (inBounds && hypot(curX - downX, curY - downY) <= touchSlop * 1.5f) {
+              triggerBottomNavAction(AndroidBottomNavSwipeHelper.actionForTabIndex(downIdx))
+            }
+          }
+          handedOff = false
+          cancelledClick = false
+          activePointerId = -1
+          downIdx = -1
+          true
+        }
+
+        else -> false
+      }
+    }
+  }
+
+  private fun setBottomNavTabPressedVisual(targetIdx: Int) {
+    if (bottomNavPressedIdx == targetIdx) return
+    val prevIdx = bottomNavPressedIdx
+    bottomNavPressedIdx = targetIdx
+    if (prevIdx in bottomNavIconViews.indices) {
+      bottomNavHighlightViews[prevIdx].animate().cancel()
+      bottomNavHighlightViews[prevIdx].animate().alpha(0f).setDuration(140L).start()
+      bottomNavIconViews[prevIdx].animate().cancel()
+      bottomNavIconViews[prevIdx].animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+      bottomNavIconViews[prevIdx].setColorFilter(Color.rgb(0xE5, 0xE7, 0xEB), PorterDuff.Mode.SRC_IN)
+    }
+    if (targetIdx in bottomNavIconViews.indices && !session.isViewOnlyFlow.value) {
+      bottomNavHighlightViews[targetIdx].animate().cancel()
+      bottomNavHighlightViews[targetIdx].animate().alpha(1f).setDuration(45L).start()
+      bottomNavIconViews[targetIdx].animate().cancel()
+      bottomNavIconViews[targetIdx].animate().scaleX(0.88f).scaleY(0.88f).setDuration(45L).start()
+      bottomNavIconViews[targetIdx].setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+    }
+  }
+
+  private fun triggerBottomNavAction(action: Int) {
+    if (dockEdge != DockEdge.NONE) return
+    if (panelExpandedState.value) {
+      dismissControlPanel()
+    }
+    if (session.isViewOnlyFlow.value) return
+    performHapticFeedbackSafe()
+    RemoteSessionCoordinator.sendAndroidNavAction(sessionId, action)
+  }
+
+  private fun resolveBottomNavActionAtCardX(cardX: Float, cardWidthPx: Int): Int =
+    AndroidBottomNavSwipeHelper.actionForTabIndex(
+      AndroidBottomNavSwipeHelper.resolveTabIndex(cardX, cardWidthPx.toFloat()),
+    )
+
+  private fun isCardYInBottomNavBar(cardY: Float): Boolean {
+    val nav = bottomNavBar ?: return false
+    if (nav.visibility != View.VISIBLE) return false
+    val vh = videoHost?.height ?: return false
+    val navTop = dpF(HANDLE_BAR_DP.toFloat()) + vh
+    return cardY >= navTop
+  }
+
+  private fun refreshBottomNavVisualState() {
+    val alphaVal = if (session.isViewOnlyFlow.value) 0.36f else 0.94f
+    bottomNavIconViews.forEach { it.alpha = alphaVal }
+  }
+
+  private fun refreshBottomNavFromPrefs() {
+    val nextEnabled = readBottomNavEnabledPref()
+    if (bottomNavEnabled == nextEnabled) return
+    bottomNavEnabled = nextEnabled
+    syncDockedChromeVisibility()
+    applyExpandedSizeForCurrentScreen()
   }
 
   private fun buildVideoArea(): FrameLayout {
@@ -847,6 +1134,9 @@ class InteractiveAndroidFloatingWindow(
           return true
         }
         if (cx < 0f || cx >= cardW || cy < 0f || cy >= cardH) {
+          if (isCardYInBottomNavBar(cy)) {
+            return false
+          }
           syncDockedChromeVisibility()
     boundsAnimator?.cancel()
           boundsAnimator = null
@@ -886,6 +1176,16 @@ class InteractiveAndroidFloatingWindow(
       if (corner != null) {
         activeCorner = corner
         mode = InteractionMode.CORNER_PENDING
+        val cardY = downLocalY - currentBleedPx
+        if ((corner == ResizeCorner.BOTTOM_LEFT || corner == ResizeCorner.BOTTOM_RIGHT) &&
+          isCardYInBottomNavBar(cardY) &&
+          !session.isViewOnlyFlow.value
+        ) {
+          val cardW = (popupCardView?.width ?: (width - currentBleedPx * 2)).coerceAtLeast(1)
+          setBottomNavTabPressedVisual(
+            AndroidBottomNavSwipeHelper.resolveTabIndex(downLocalX - currentBleedPx, cardW.toFloat()),
+          )
+        }
       } else {
         activeCorner = null
         mode = InteractionMode.HANDLE_PENDING
@@ -901,7 +1201,10 @@ class InteractiveAndroidFloatingWindow(
           val corner = activeCorner ?: return false
           when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
-              if (corner == ResizeCorner.BOTTOM_LEFT || corner == ResizeCorner.BOTTOM_RIGHT) {
+              setBottomNavTabPressedVisual(-1)
+              if ((corner == ResizeCorner.BOTTOM_LEFT || corner == ResizeCorner.BOTTOM_RIGHT) &&
+                !isCardYInBottomNavBar(downLocalY - currentBleedPx)
+              ) {
                 forwardPendingCornerDownToVideo()
               }
               resetGesture()
@@ -911,6 +1214,7 @@ class InteractiveAndroidFloatingWindow(
               val dx = event.rawX - downRawX
               val dy = event.rawY - downRawY
               if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                setBottomNavTabPressedVisual(-1)
                 mode = InteractionMode.CORNER_RESIZE
                 isResizingCorner = true
                 dismissControlPanel()
@@ -923,18 +1227,27 @@ class InteractiveAndroidFloatingWindow(
               return true
             }
             MotionEvent.ACTION_UP -> {
+              setBottomNavTabPressedVisual(-1)
               if (corner == ResizeCorner.TOP_LEFT || corner == ResizeCorner.TOP_RIGHT) {
                 if (!suppressHandleTap) {
                   performHapticFeedbackSafe()
                   toggleControlPanel()
                 }
               } else {
-                replayCornerTapToVideo()
+                val cardX = downLocalX - currentBleedPx
+                val cardY = downLocalY - currentBleedPx
+                if (isCardYInBottomNavBar(cardY)) {
+                  val cardW = (popupCardView?.width ?: (width - currentBleedPx * 2)).coerceAtLeast(1)
+                  triggerBottomNavAction(resolveBottomNavActionAtCardX(cardX, cardW))
+                } else {
+                  replayCornerTapToVideo()
+                }
               }
               resetGesture()
               return true
             }
             MotionEvent.ACTION_CANCEL -> {
+              setBottomNavTabPressedVisual(-1)
               resetGesture()
               return true
             }
@@ -1138,7 +1451,7 @@ class InteractiveAndroidFloatingWindow(
         density = density,
         remoteWidth = remoteWidth,
         remoteHeight = remoteHeight,
-        chromeHeightPx = dp(HANDLE_BAR_DP),
+        chromeHeightPx = currentExpandedChromeHeightPx(),
         marginPx = dp(12),
       )
       pendingResizeTarget = next
@@ -1225,69 +1538,7 @@ class InteractiveAndroidFloatingWindow(
   private fun wireVideoInteractions() {
     val video = videoHost ?: return
     video.setOnTouchListener { v, event ->
-      if (dockEdge != DockEdge.NONE) {
-        return@setOnTouchListener false
-      }
-      if (panelExpandedState.value) {
-        dismissControlPanel()
-      }
-      if (session.isViewOnlyFlow.value) {
-        return@setOnTouchListener true
-      }
-      if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-        val (rx, ry) = pointerController.moveAbsolute(event.x, event.y, v.width.coerceAtLeast(1), v.height.coerceAtLeast(1))
-        when (event.actionMasked) {
-          MotionEvent.ACTION_DOWN -> {
-            pointerController.diffButtonChanges(event.buttonState).forEach { (btn, down) ->
-              boundEngine?.sendPointerButton(btn, isDown = down, x = rx, y = ry)
-            }
-          }
-          MotionEvent.ACTION_MOVE -> {
-            boundEngine?.sendPointerMove(rx, ry)
-          }
-          MotionEvent.ACTION_UP,
-          MotionEvent.ACTION_CANCEL -> {
-            pointerController.diffButtonChanges(event.buttonState).forEach { (btn, down) ->
-              boundEngine?.sendPointerButton(btn, isDown = down, x = rx, y = ry)
-            }
-          }
-        }
-        return@setOnTouchListener true
-      }
-
-      val edgeEnabled = uiPrefs.getBoolean("android_host_edge_gestures_enabled", true)
-      if (edgeEnabled) {
-        val actionIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
-        when (
-          val edgeRes = edgeGestureDetector.onTouchFrame(
-            actionMasked = event.actionMasked,
-            pointerId = event.getPointerId(actionIdx),
-            pointerCount = event.pointerCount,
-            xPx = event.getX(actionIdx),
-            yPx = event.getY(actionIdx),
-            viewW = v.width,
-            viewH = v.height,
-            density = density,
-            eventTimeMs = event.eventTime,
-          )
-        ) {
-          AndroidEdgeGestureDetector.EdgeGestureResult.ConsumedBuffer -> return@setOnTouchListener true
-          is AndroidEdgeGestureDetector.EdgeGestureResult.TriggerNav -> {
-            performHapticFeedbackSafe()
-            boundEngine?.sendSpecialAction(edgeRes.specialAction)
-            return@setOnTouchListener true
-          }
-          is AndroidEdgeGestureDetector.EdgeGestureResult.FlushBufferedAndPass -> {
-            if (event.actionMasked != MotionEvent.ACTION_DOWN) {
-              sendSynthesizedTouchDown(edgeRes.downPointerId, edgeRes.downXPx, edgeRes.downYPx, v.width, v.height)
-            }
-          }
-          AndroidEdgeGestureDetector.EdgeGestureResult.PassThrough -> Unit
-        }
-      }
-
-      dispatchVideoTouchFrame(event, v.width, v.height)
-      true
+      handleVideoTouchEvent(v, event)
     }
 
     video.setOnGenericMotionListener { v, event ->
@@ -1315,6 +1566,72 @@ class InteractiveAndroidFloatingWindow(
       }
       true
     }
+  }
+
+  private fun handleVideoTouchEvent(v: View, event: MotionEvent): Boolean {
+    if (dockEdge != DockEdge.NONE) {
+      return false
+    }
+    if (panelExpandedState.value) {
+      dismissControlPanel()
+    }
+    if (session.isViewOnlyFlow.value) {
+      return true
+    }
+    if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+      val (rx, ry) = pointerController.moveAbsolute(event.x, event.y, v.width.coerceAtLeast(1), v.height.coerceAtLeast(1))
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          pointerController.diffButtonChanges(event.buttonState).forEach { (btn, down) ->
+            boundEngine?.sendPointerButton(btn, isDown = down, x = rx, y = ry)
+          }
+        }
+        MotionEvent.ACTION_MOVE -> {
+          boundEngine?.sendPointerMove(rx, ry)
+        }
+        MotionEvent.ACTION_UP,
+        MotionEvent.ACTION_CANCEL -> {
+          pointerController.diffButtonChanges(event.buttonState).forEach { (btn, down) ->
+            boundEngine?.sendPointerButton(btn, isDown = down, x = rx, y = ry)
+          }
+        }
+      }
+      return true
+    }
+
+    val edgeEnabled = uiPrefs.getBoolean("android_host_edge_gestures_enabled", true)
+    if (edgeEnabled) {
+      val actionIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+      when (
+        val edgeRes = edgeGestureDetector.onTouchFrame(
+          actionMasked = event.actionMasked,
+          pointerId = event.getPointerId(actionIdx),
+          pointerCount = event.pointerCount,
+          xPx = event.getX(actionIdx),
+          yPx = event.getY(actionIdx),
+          viewW = v.width,
+          viewH = v.height,
+          density = density,
+          eventTimeMs = event.eventTime,
+        )
+      ) {
+        AndroidEdgeGestureDetector.EdgeGestureResult.ConsumedBuffer -> return true
+        is AndroidEdgeGestureDetector.EdgeGestureResult.TriggerNav -> {
+          performHapticFeedbackSafe()
+          boundEngine?.sendSpecialAction(edgeRes.specialAction)
+          return true
+        }
+        is AndroidEdgeGestureDetector.EdgeGestureResult.FlushBufferedAndPass -> {
+          if (event.actionMasked != MotionEvent.ACTION_DOWN) {
+            sendSynthesizedTouchDown(edgeRes.downPointerId, edgeRes.downXPx, edgeRes.downYPx, v.width, v.height)
+          }
+        }
+        AndroidEdgeGestureDetector.EdgeGestureResult.PassThrough -> Unit
+      }
+    }
+
+    dispatchVideoTouchFrame(event, v.width, v.height)
+    return true
   }
 
   private fun currentVisualBounds(): FloatingWindowGeometry.WindowBounds {
@@ -1452,7 +1769,7 @@ class InteractiveAndroidFloatingWindow(
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(HANDLE_BAR_DP)
+    val chromePx = currentExpandedChromeHeightPx()
     if (expandedWidth <= 0 || expandedHeight <= 0) {
       val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
       val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
@@ -1515,7 +1832,7 @@ class InteractiveAndroidFloatingWindow(
     val vis = currentVisualBounds()
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
-    val chromePx = dp(HANDLE_BAR_DP)
+    val chromePx = currentExpandedChromeHeightPx()
     val prefFrac = uiPrefs.getFloat(PREF_POPUP_HEIGHT_FRACTION, DEFAULT_HEIGHT_FRACTION)
     val popupSize = FloatingWindowGeometry.computeAndroidPopupSize(
       screenWidthPx = screenW,
@@ -1803,7 +2120,10 @@ class InteractiveAndroidFloatingWindow(
               onToggleMuteWhenUnfocused = { enabled ->
                 RemoteSessionCoordinator.setMuteWhenUnfocused(appContext, sessionId, enabled)
               },
-              onToggleViewOnly = { RemoteSessionCoordinator.toggleViewOnly(sessionId) },
+              onToggleViewOnly = {
+                RemoteSessionCoordinator.toggleViewOnly(sessionId)
+                refreshBottomNavVisualState()
+              },
               onToggleSoftKeyboard = { enable -> setImeFocused(enable) },
               onEnterOrExitFloating = {
                 hideControlPanelImmediately()
@@ -1870,7 +2190,7 @@ class InteractiveAndroidFloatingWindow(
                   RemoteSessionCoordinator.PendingFullscreenModal.TOUCHPAD_GUIDE,
                 )
               },
-              onAndroidSideNavPrefsChanged = {},
+              onAndroidNavPrefsChanged = { refreshBottomNavFromPrefs() },
               onLocalTextInputFocusChanged = {},
             )
           }
@@ -1986,6 +2306,7 @@ class InteractiveAndroidFloatingWindow(
 
     panelOpenEpochState.intValue += 1
     panelExpandedState.value = true
+    refreshBottomNavVisualState()
     refreshHandlePillVisual()
   }
 
@@ -2162,6 +2483,7 @@ class InteractiveAndroidFloatingWindow(
   private fun syncDockedChromeVisibility() {
     val isDocked = dockEdge != DockEdge.NONE
     handleBar?.visibility = if (isDocked) View.GONE else View.VISIBLE
+    bottomNavBar?.visibility = if (!isDocked && bottomNavEnabled) View.VISIBLE else View.GONE
   }
 
   private fun refreshEdgeHandleVisual() {
@@ -2204,6 +2526,7 @@ class InteractiveAndroidFloatingWindow(
     private val handleRectF = RectF()
     private val pillRectF = RectF()
     private val videoRectF = RectF()
+    private val navRectF = RectF()
     private val clipPath = Path()
     private val cardClipPath = Path()
     private val screenLoc = IntArray(2)
@@ -2211,6 +2534,7 @@ class InteractiveAndroidFloatingWindow(
     private val hairlineStrokePx = dpF(1f).coerceAtLeast(1f)
     private val cornerRadiusPx = dpF(OUTER_CORNER_DP)
     private val handleBarHeightPx = dpF(HANDLE_BAR_DP.toFloat())
+    private val bottomNavBarHeightPx = dpF(BOTTOM_NAV_BAR_DP.toFloat())
     private val handlePillWidthPx = dpF(HANDLE_PILL_WIDTH_DP.toFloat())
     private val handlePillHeightPx = dpF(HANDLE_PILL_HEIGHT_DP.toFloat())
     private val handlePillCornerPx = dpF(3f)
@@ -2246,6 +2570,10 @@ class InteractiveAndroidFloatingWindow(
     private val videoBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       style = Paint.Style.FILL
       color = Color.BLACK
+    }
+    private val bottomNavBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.rgb(0x16, 0x18, 0x1E)
     }
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val cardStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2342,14 +2670,20 @@ class InteractiveAndroidFloatingWindow(
         handlePillPaint.color = morphPillColor
         canvas.drawRoundRect(pillRectF, handlePillCornerPx, handlePillCornerPx, handlePillPaint)
 
-        if (barBottom < cardRectF.bottom) {
-          videoRectF.set(cardRectF.left, barBottom, cardRectF.right, cardRectF.bottom)
+        val activeBottomNavH = if (bottomNavEnabled) bottomNavBarHeightPx else 0f
+        val videoBottom = (cardRectF.bottom - activeBottomNavH).coerceAtLeast(barBottom)
+        if (barBottom < videoBottom) {
+          videoRectF.set(cardRectF.left, barBottom, cardRectF.right, videoBottom)
           val bmp = morphBitmap?.takeIf { !it.isRecycled }
           if (bmp != null) {
             canvas.drawBitmap(bmp, null, videoRectF, bitmapPaint)
           } else {
             canvas.drawRect(videoRectF, videoBgPaint)
           }
+        }
+        if (activeBottomNavH > 0f && videoBottom < cardRectF.bottom) {
+          navRectF.set(cardRectF.left, videoBottom, cardRectF.right, cardRectF.bottom)
+          canvas.drawRect(navRectF, bottomNavBgPaint)
         }
         canvas.restoreToCount(save)
 
@@ -3065,6 +3399,7 @@ class InteractiveAndroidFloatingWindow(
 
   companion object {
     private const val HANDLE_BAR_DP = 16
+    private const val BOTTOM_NAV_BAR_DP = 36
     private const val HANDLE_TOUCH_MIN_DP = 22f
     private const val HANDLE_PILL_WIDTH_DP = 38
     private const val HANDLE_PILL_HEIGHT_DP = 3
@@ -3074,6 +3409,7 @@ class InteractiveAndroidFloatingWindow(
     private const val TOP_OUTSIDE_GUARD_DP = 2f
     private const val DOCKED_SCALE_FACTOR = 0.32f
     private const val PREF_POPUP_HEIGHT_FRACTION = "android_popup_height_fraction"
+    private const val PREF_ANDROID_BOTTOM_NAV_ENABLED = "android_host_bottom_nav_enabled"
     private const val DEFAULT_HEIGHT_FRACTION = 0.74f
     private const val FULLSCREEN_HANDOFF_HIDE_DELAY_MS = 16L
     private const val PREWARM_PANEL_DELAY_MS = 140L

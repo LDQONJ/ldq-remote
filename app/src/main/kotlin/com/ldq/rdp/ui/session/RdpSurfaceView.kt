@@ -57,6 +57,7 @@ class RdpSurfaceView(
   private val onSurfaceAttached: () -> Unit = {},
   private val onPointerInputSourceChanged: (isDirectTouch: Boolean) -> Unit = {},
   private val onAndroidEdgeNavAction: (Int) -> Unit = {},
+  private val shouldAllowSurfaceAttach: () -> Boolean = { true },
 ) : SurfaceView(context), SurfaceHolder.Callback, View.OnCapturedPointerListener {
 
   @Volatile private var viewOnlyMode: Boolean = false
@@ -502,8 +503,10 @@ class RdpSurfaceView(
   }
 
   override fun surfaceCreated(holder: SurfaceHolder) {
-    engine.attachSurface(holder.surface, width, height)
-    onSurfaceAttached()
+    if (shouldAllowSurfaceAttach()) {
+      engine.attachSurface(holder.surface, width, height)
+      onSurfaceAttached()
+    }
     touchpadController.updateViewportSize(width, height)
     if (pointerCaptureEnabled && hasWindowFocus() && !userReleasedPointerCapture && !captureSuspendedByOverlay && !imeInputEnabled && !viewOnlyMode) {
       post {
@@ -513,7 +516,9 @@ class RdpSurfaceView(
   }
 
   override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-    engine.attachSurface(holder.surface, width, height)
+    if (shouldAllowSurfaceAttach()) {
+      engine.attachSurface(holder.surface, width, height)
+    }
     touchpadController.updateViewportSize(width, height)
     updateSystemGestureExclusions(width, height)
   }
@@ -970,6 +975,23 @@ class RdpSurfaceView(
         ),
       ),
     )
+  }
+
+  fun dispatchNativeMultiTouchBypassingEdgeGesture(event: MotionEvent): Boolean {
+    if (viewOnlyMode || captureSuspendedByOverlay) {
+      return false
+    }
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+      onBeforePointerInteraction()
+      RdpInputSessionBridge.notifyPointerInteraction()
+      requestFocus()
+      pendingTouchRecapture = false
+      if (tabletMultiTouchEnabled) {
+        onPointerInputSourceChanged(true)
+      }
+    }
+    dispatchNativeMultiTouchFrame(event)
+    return true
   }
 
   private fun dispatchNativeMultiTouchFrame(event: MotionEvent) {

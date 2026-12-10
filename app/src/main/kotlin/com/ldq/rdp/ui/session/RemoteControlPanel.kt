@@ -241,7 +241,7 @@ internal fun RemoteSessionControlPanelCard(
   onOpenAccessibilityGuide: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
   onOpenTouchpadGestureGuide: () -> Unit,
-  onAndroidSideNavPrefsChanged: () -> Unit = {},
+  onAndroidNavPrefsChanged: () -> Unit = {},
   onLocalTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
   val panelContext = LocalContext.current
@@ -279,11 +279,18 @@ internal fun RemoteSessionControlPanelCard(
   var expandPortForward by remember { mutableStateOf(false) }
   var networkInlineNotice by remember { mutableStateOf<String?>(null) }
 
-  var androidSideNavEnabled by remember {
-    mutableStateOf(panelPrefs.getBoolean("android_host_side_nav_enabled", true))
+  var androidBottomNavEnabled by remember {
+    mutableStateOf(panelPrefs.getBoolean("android_host_bottom_nav_enabled", false))
   }
   var androidEdgeGesturesEnabled by remember {
     mutableStateOf(panelPrefs.getBoolean("android_host_edge_gestures_enabled", true))
+  }
+
+  LaunchedEffect(openResetToken, isInteractive) {
+    if (isInteractive) {
+      androidBottomNavEnabled = panelPrefs.getBoolean("android_host_bottom_nav_enabled", false)
+      androidEdgeGesturesEnabled = panelPrefs.getBoolean("android_host_edge_gestures_enabled", true)
+    }
   }
 
   LaunchedEffect(openResetToken) {
@@ -789,6 +796,17 @@ internal fun RemoteSessionControlPanelCard(
                         checked = androidDimScreen,
                         onCheckedChange = onToggleAndroidDimScreen,
                       )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "底部导航按钮",
+                        subtitle = "在画面底部显示安卓导航按钮",
+                        checked = androidBottomNavEnabled,
+                        onCheckedChange = { enabled ->
+                          androidBottomNavEnabled = enabled
+                          panelPrefs.edit().putBoolean("android_host_bottom_nav_enabled", enabled).apply()
+                          onAndroidNavPrefsChanged()
+                        },
+                      )
                     }
                   }
                 }
@@ -1078,19 +1096,6 @@ internal fun RemoteSessionControlPanelCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted,
                       )
-                      if (!isFloatingPopupMode) {
-                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                        MinimalSwitchRow(
-                          title = "侧边快捷导航条",
-                          subtitle = "横屏两侧有留白时展示返回 / 桌面 / 多任务 / 通知栏快捷条，支持切换左右或收起",
-                          checked = androidSideNavEnabled,
-                          onCheckedChange = { enabled ->
-                            androidSideNavEnabled = enabled
-                            panelPrefs.edit().putBoolean("android_host_side_nav_enabled", enabled).apply()
-                            onAndroidSideNavPrefsChanged()
-                          },
-                        )
-                      }
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
                         title = "画布边缘手势辅助",
@@ -1099,7 +1104,7 @@ internal fun RemoteSessionControlPanelCard(
                         onCheckedChange = { enabled ->
                           androidEdgeGesturesEnabled = enabled
                           panelPrefs.edit().putBoolean("android_host_edge_gestures_enabled", enabled).apply()
-                          onAndroidSideNavPrefsChanged()
+                          onAndroidNavPrefsChanged()
                         },
                       )
                     } else {

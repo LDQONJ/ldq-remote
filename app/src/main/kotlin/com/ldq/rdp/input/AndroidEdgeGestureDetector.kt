@@ -108,6 +108,10 @@ class AndroidEdgeGestureDetector {
           return flushToPassthrough()
         }
 
+        if ((eventTimeMs - downTimeMs) > MAX_BUFFER_MS) {
+          return flushToPassthrough()
+        }
+
         val dx = xPx - downX
         val dy = yPx - downY
         val (primary, cross, navAction) = when (bufferedZone) {
@@ -139,10 +143,6 @@ class AndroidEdgeGestureDetector {
         }
 
         if (primary <= -escapePx || (cross >= escapePx && cross > abs(primary) * DIRECTION_RATIO)) {
-          return flushToPassthrough()
-        }
-
-        if ((eventTimeMs - downTimeMs) > MAX_BUFFER_MS) {
           return flushToPassthrough()
         }
 
@@ -211,5 +211,46 @@ class AndroidEdgeGestureDetector {
     const val TRIGGER_DISTANCE_DP = 32f
     const val MAX_BUFFER_MS = 180L
     const val DIRECTION_RATIO = 1.5f
+  }
+}
+
+object AndroidBottomNavSwipeHelper {
+  fun resolveTabIndex(xPx: Float, barWidthPx: Float): Int {
+    val safeW = barWidthPx.coerceAtLeast(1f)
+    val frac = (xPx / safeW).coerceIn(0f, 0.9999f)
+    return when {
+      frac < 1f / 3f -> 0
+      frac < 2f / 3f -> 1
+      else -> 2
+    }
+  }
+
+  fun actionForTabIndex(tabIndex: Int): Int = when (tabIndex) {
+    0 -> DirectStreamProtocol.SPECIAL_ANDROID_RECENTS
+    1 -> DirectStreamProtocol.SPECIAL_ANDROID_HOME
+    else -> DirectStreamProtocol.SPECIAL_ANDROID_BACK
+  }
+
+  fun computeCanvasStartPoint(
+    downXPx: Float,
+    canvasWidthPx: Int,
+    canvasHeightPx: Int,
+  ): Pair<Float, Float> {
+    val maxX = (canvasWidthPx - 1).coerceAtLeast(0).toFloat()
+    val maxY = (canvasHeightPx - 1).coerceAtLeast(0).toFloat()
+    return downXPx.coerceIn(0f, maxX) to maxY
+  }
+
+  fun computeCanvasDragPoint(
+    downYPx: Float,
+    currentXPx: Float,
+    currentYPx: Float,
+    canvasWidthPx: Int,
+    canvasHeightPx: Int,
+  ): Pair<Float, Float> {
+    val maxX = (canvasWidthPx - 1).coerceAtLeast(0).toFloat()
+    val maxY = (canvasHeightPx - 1).coerceAtLeast(0).toFloat()
+    val upwardTravelPx = (downYPx - currentYPx).coerceAtLeast(0f)
+    return currentXPx.coerceIn(0f, maxX) to (maxY - upwardTravelPx).coerceIn(0f, maxY)
   }
 }
