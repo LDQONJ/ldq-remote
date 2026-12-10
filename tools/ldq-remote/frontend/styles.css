@@ -3068,8 +3068,29 @@ select.file-toolbar-select:focus {
 }
 
 #takeoverConfirmModal,
-#stopServiceConfirmModal {
+#stopServiceConfirmModal,
+#uninstallAppConfirmModal {
   z-index: 1030;
+}
+
+.uninstall-purge-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--elevated);
+  cursor: pointer;
+}
+
+.uninstall-purge-option input[type="checkbox"] {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--danger);
+  flex-shrink: 0;
+  cursor: pointer;
 }
 
 .section-filtered-out {

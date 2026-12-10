@@ -165,6 +165,7 @@ type App struct {
 	freeP2PNodesURL     string
 	updateExecInstaller func(string) error
 	updateExecPortable  func(string, string) error
+	uninstallExec       func(bool) error
 
 	fileHelperMu    sync.Mutex
 	iconExtractor   *winShellIconCache
@@ -519,6 +520,27 @@ func (a *App) QuitApp() {
 	if a.ctx != nil {
 		runtime.Quit(a.ctx)
 	}
+}
+
+// UninstallApp triggers macOS in-app complete uninstallation and quits the desktop UI cleanly.
+func (a *App) UninstallApp(purgeData bool) error {
+	execFn := a.uninstallExec
+	if execFn == nil {
+		if stdruntime.GOOS != "darwin" {
+			return errors.New("当前仅支持 macOS 应用内一键卸载")
+		}
+		execFn = launchDarwinAppUninstaller
+	}
+	if err := execFn(purgeData); err != nil {
+		return err
+	}
+	if a.uninstallExec == nil {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			a.QuitApp()
+		}()
+	}
+	return nil
 }
 
 func (a *App) GetDashboard() (DashboardSnapshot, error) {

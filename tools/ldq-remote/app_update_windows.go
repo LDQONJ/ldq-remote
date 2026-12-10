@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -76,4 +77,8 @@ del /Q "%%~f0" >NUL 2>&1
 
 func openUpdateURLFallback(targetURL string) error {
 	return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+}
+
+func launchDarwinAppUninstaller(_ bool) error {
+	return errors.New("当前仅支持 macOS 应用内一键卸载")
 }

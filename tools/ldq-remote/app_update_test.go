@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -564,5 +565,94 @@ func TestExtractPortableZipRejectsEscapingSymlink(t *testing.T) {
 	}
 	if err := extractPortableZip(zipPath, filepath.Join(t.TempDir(), "out")); err == nil {
 		t.Fatalf("expected escaping symlink in zip to be rejected")
+	}
+}
+
+func TestShouldRequireAdminForDarwinUninstall(t *testing.T) {
+	if !shouldRequireAdminForDarwinUninstall(501, true, false, true) {
+		t.Fatalf("expected system artifacts to require admin during uninstall")
+	}
+	if !shouldRequireAdminForDarwinUninstall(501, false, true, true) {
+		t.Fatalf("expected pkg receipt to require admin during uninstall")
+	}
+	if !shouldRequireAdminForDarwinUninstall(501, false, false, false) {
+		t.Fatalf("expected non-writable app bundle to require admin during uninstall")
+	}
+	if shouldRequireAdminForDarwinUninstall(501, false, false, true) {
+		t.Fatalf("expected user-only writable app uninstall not to require admin")
+	}
+	if shouldRequireAdminForDarwinUninstall(0, true, true, false) {
+		t.Fatalf("expected root user never to prompt for admin")
+	}
+}
+
+func TestBuildDarwinUninstallScriptPreserveAndPurgeModes(t *testing.T) {
+	basePlan := darwinUninstallPlan{
+		TargetAppPath: "/Applications/LDQ远程.app",
+		AppPID:        2345,
+		ConsoleUID:    503,
+		ConsoleUser:   "chuzu",
+		ConsoleHome:   "/Users/chuzu",
+		PurgeData:     false,
+		NeedsAdmin:    true,
+		LogPath:       "/Library/Logs/ldq-remote/uninstall.log",
+	}
+
+	keepDataScript := buildDarwinUninstallScript(basePlan, "/tmp/ldq-uninst-work")
+	for _, want := range []string{
+		`PURGE_DATA='0'`,
+		`service uninstall`,
+		`launchctl bootout "system/com.ldq.remote.service"`,
+		`launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.desktop"`,
+		`/Library/LaunchDaemons/com.ldq.remote.service.plist`,
+		`$CONSOLE_HOME/Library/LaunchAgents/com.ldq.remote.agent.plist`,
+		`remove_app_bundle "$TARGET_APP"`,
+		`"/Library/Application Support/ldq-remote/bin"`,
+		`"/Library/Logs/ldq-remote"`,
+		`pkgutil --forget com.ldq.remote.desktop.pkg`,
+	} {
+		if !strings.Contains(keepDataScript, want) {
+			t.Fatalf("expected preserve-mode script to contain %q\n%s", want, keepDataScript)
+		}
+	}
+
+	purgePlan := basePlan
+	purgePlan.PurgeData = true
+	purgeScript := buildDarwinUninstallScript(purgePlan, "/tmp/ldq-uninst-work")
+	if !strings.Contains(purgeScript, `PURGE_DATA='1'`) {
+		t.Fatalf("expected purge script to set PURGE_DATA='1'")
+	}
+	if !strings.Contains(purgeScript, `/bin/rm -rf "/Library/Application Support/ldq-remote"`) ||
+		!strings.Contains(purgeScript, `/bin/rm -rf "$CONSOLE_HOME/Library/Application Support/ldq-remote"`) {
+		t.Fatalf("expected purge script to delete both system and user Application Support dirs:\n%s", purgeScript)
+	}
+}
+
+func TestUninstallAppMethodDispatch(t *testing.T) {
+	var called []bool
+	app := &App{
+		uninstallExec: func(purge bool) error {
+			called = append(called, purge)
+			return nil
+		},
+	}
+	if err := app.UninstallApp(false); err != nil {
+		t.Fatalf("UninstallApp(false): %v", err)
+	}
+	if err := app.UninstallApp(true); err != nil {
+		t.Fatalf("UninstallApp(true): %v", err)
+	}
+	if len(called) != 2 || called[0] || !called[1] {
+		t.Fatalf("unexpected uninstallExec calls: %v", called)
+	}
+
+	wantErr := errors.New("已取消管理员授权，未卸载应用")
+	appErr := &App{
+		uninstallExec: func(bool) error {
+			return wantErr
+		},
+	}
+	if err := appErr.UninstallApp(false); !errors.Is(err, wantErr) {
+		t.Fatalf("expected error %v, got %v", wantErr, err)
 	}
 }

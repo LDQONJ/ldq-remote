@@ -353,6 +353,7 @@ function renderStatusOverview(snap) {
   document.getElementById("copyHostFpBtn").disabled = !snap.hostFingerprint;
 
   const isDarwinHost = normalizeHostOSClient(snap.hostOs) === "darwin";
+  document.getElementById("uninstallAppBtn")?.classList.toggle("hidden", !isDarwinHost);
   const hideBtn = document.getElementById("hideToTrayBtn");
   if (hideBtn) {
     hideBtn.textContent = isDarwinHost ? "隐藏到菜单栏" : "隐藏到托盘";
@@ -5413,6 +5414,12 @@ function wireRemoteClientEvents() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (!document.getElementById("uninstallAppConfirmModal")?.classList.contains("hidden")) {
+        if (!uninstallInFlight) {
+          closeUninstallAppConfirmModal();
+        }
+        return;
+      }
       if (!document.getElementById("stopServiceConfirmModal")?.classList.contains("hidden")) {
         closeStopServiceConfirmModal();
         return;
@@ -6255,6 +6262,10 @@ function renderAppUpdateUI(st) {
     mirrorInput.value = st.mirrorPrefix || "";
     updateMirrorInitialized = true;
   }
+  const uninstallBtn = document.getElementById("uninstallAppBtn");
+  if (uninstallBtn) {
+    uninstallBtn.disabled = Boolean(st.downloading || st.installing || uninstallInFlight);
+  }
   const toggleMirrorBtn = document.getElementById("toggleUpdateMirrorBtn");
   const resetMirrorBtn = document.getElementById("resetUpdateMirrorBtn");
   if (toggleMirrorBtn) {
@@ -6435,6 +6446,99 @@ function wireUpdateEvents() {
   document.getElementById("resetUpdateMirrorBtn")?.addEventListener("click", () => {
     void applyUpdateMirror("");
   });
+
+  document.getElementById("uninstallAppBtn")?.addEventListener("click", () => {
+    if (uninstallInFlight) return;
+    openUninstallAppConfirmModal();
+  });
+  document.getElementById("uninstallAppCancelBtn")?.addEventListener("click", () => {
+    if (!uninstallInFlight) closeUninstallAppConfirmModal();
+  });
+  bindModalBackdropDismiss("uninstallAppConfirmModal", () => {
+    if (!uninstallInFlight) closeUninstallAppConfirmModal();
+  });
+  document.getElementById("uninstallAppProceedBtn")?.addEventListener("click", () => {
+    void executeUninstallApp();
+  });
+}
+
+let uninstallInFlight = false;
+
+function formatUninstallAppConfirmMessage() {
+  if (isHostRemoteControlled()) {
+    return "当前主机正在被远程控制。卸载会立即中断远程桌面连接，并停止移除 macOS 后台服务、开机自启项以及 LDQ 远程应用程序。是否确认卸载？";
+  }
+  return "卸载将停止并移除 LDQ 远程后台服务、开机/登录启动项以及 macOS 应用程序本体。是否确认卸载？";
+}
+
+function openUninstallAppConfirmModal() {
+  const modal = document.getElementById("uninstallAppConfirmModal");
+  const desc = document.getElementById("uninstallAppConfirmDesc");
+  const purgeCheck = document.getElementById("uninstallPurgeDataCheck");
+  const cancelBtn = document.getElementById("uninstallAppCancelBtn");
+  const proceedBtn = document.getElementById("uninstallAppProceedBtn");
+  if (!modal || !desc) return;
+  desc.textContent = formatUninstallAppConfirmMessage();
+  if (purgeCheck) {
+    purgeCheck.checked = false;
+    purgeCheck.disabled = false;
+  }
+  if (cancelBtn) cancelBtn.disabled = false;
+  if (proceedBtn) {
+    proceedBtn.disabled = false;
+    proceedBtn.textContent = "确认卸载";
+  }
+  modal.classList.remove("hidden");
+  cancelBtn?.focus({ preventScroll: true });
+}
+
+function closeUninstallAppConfirmModal() {
+  if (uninstallInFlight) return;
+  document.getElementById("uninstallAppConfirmModal")?.classList.add("hidden");
+}
+
+async function executeUninstallApp() {
+  const api = appApi();
+  if (!api?.UninstallApp || uninstallInFlight) return;
+  const purgeCheck = document.getElementById("uninstallPurgeDataCheck");
+  const cancelBtn = document.getElementById("uninstallAppCancelBtn");
+  const proceedBtn = document.getElementById("uninstallAppProceedBtn");
+  const uninstallBtn = document.getElementById("uninstallAppBtn");
+  const purgeData = Boolean(purgeCheck?.checked);
+
+  uninstallInFlight = true;
+  if (purgeCheck) purgeCheck.disabled = true;
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (proceedBtn) {
+    proceedBtn.disabled = true;
+    proceedBtn.textContent = "正在授权...";
+  }
+  if (uninstallBtn) uninstallBtn.disabled = true;
+
+  try {
+    await api.UninstallApp(purgeData);
+    uninstallInFlight = false;
+    closeUninstallAppConfirmModal();
+    showToast("已启动卸载程序，应用即将退出");
+  } catch (err) {
+    uninstallInFlight = false;
+    if (purgeCheck) purgeCheck.disabled = false;
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (proceedBtn) {
+      proceedBtn.disabled = false;
+      proceedBtn.textContent = "确认卸载";
+    }
+    if (uninstallBtn) {
+      uninstallBtn.disabled = Boolean(currentUpdateStatus?.downloading || currentUpdateStatus?.installing);
+    }
+    const msg = String(err?.message || err || "");
+    if (msg.includes("已取消")) {
+      closeUninstallAppConfirmModal();
+      showToast(msg);
+    } else {
+      showToast(`卸载失败：${msg}`, true);
+    }
+  }
 }
 
 const UI_THEME_STORAGE_KEY = "ldq_ui_theme";

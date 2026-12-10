@@ -357,7 +357,10 @@
                 <button id="installUpdateBtn" type="button" class="btn btn-primary hidden">立即更新并重启</button>
                 <button id="openReleasePageBtn" type="button" class="btn btn-ghost">发布页</button>
               </div>
-              <button id="toggleUpdateMirrorBtn" type="button" class="btn btn-xs btn-ghost">自定义源</button>
+              <div class="btn-row" style="gap:6px;">
+                <button id="toggleUpdateMirrorBtn" type="button" class="btn btn-xs btn-ghost">自定义源</button>
+                <button id="uninstallAppBtn" type="button" class="btn btn-xs btn-danger-outline hidden">卸载</button>
+              </div>
             </div>
             <div id="updateAdvancedBox" class="update-advanced-box hidden">
               <div class="switch-sub">默认自动轮询多条免费公共加速源并回退直连，普通用户无需修改；如需自定义代理前缀可在此填写。</div>
@@ -1370,6 +1373,33 @@
         <div class="btn-row">
           <button id="stopServiceCancelBtn" type="button" class="btn btn-outline">取消</button>
           <button id="stopServiceProceedBtn" type="button" class="btn btn-danger-outline">确认停止</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Uninstall App Confirmation Modal (macOS) -->
+  <div id="uninstallAppConfirmModal" class="modal-backdrop hidden">
+    <div class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="uninstallAppConfirmTitle" style="max-width:440px;">
+      <div class="modal-header">
+        <div>
+          <div id="uninstallAppConfirmTitle" class="card-title">确认卸载 LDQ 远程</div>
+        </div>
+      </div>
+      <div class="modal-scroll" style="padding-top:4px; display:flex; flex-direction:column; gap:12px;">
+        <p id="uninstallAppConfirmDesc" class="subtitle" style="line-height:1.6; color: var(--text-primary); margin:0;"></p>
+        <label class="uninstall-purge-option">
+          <input id="uninstallPurgeDataCheck" type="checkbox" />
+          <div>
+            <div class="switch-title" style="font-size:13px;">同时清除所有配置与已配对设备</div>
+            <div class="switch-sub">将保留本机密钥、已配对设备与界面设置，重装后可直接恢复。</div>
+          </div>
+        </label>
+      </div>
+      <div class="settings-footer" style="padding-top:12px; justify-content:flex-end;">
+        <div class="btn-row">
+          <button id="uninstallAppCancelBtn" type="button" class="btn btn-outline">取消</button>
+          <button id="uninstallAppProceedBtn" type="button" class="btn btn-danger-outline">确认卸载</button>
         </div>
       </div>
     </div>

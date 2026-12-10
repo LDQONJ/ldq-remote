@@ -81,7 +81,19 @@ func darwinPathWritableForCurrentUser(path string) bool {
 	return true
 }
 
-func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) error {
+func resolveDarwinConsoleUserInfo() (consoleUID int, consoleUser, consoleHome string) {
+	consoleUID = os.Getuid()
+	consoleHome, _ = os.UserHomeDir()
+	if curUser, uErr := user.Current(); uErr == nil {
+		consoleUser = curUser.Username
+		if consoleHome == "" {
+			consoleHome = curUser.HomeDir
+		}
+	}
+	return consoleUID, consoleUser, consoleHome
+}
+
+func resolveDarwinCurrentAppBundle(hintAppDir string) string {
 	exePath, _ := os.Executable()
 	if abs, err := filepath.Abs(exePath); err == nil {
 		exePath = abs
@@ -93,23 +105,88 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 	if targetApp == "" {
 		if _, err := os.Stat("/Applications/LDQ远程.app"); err == nil {
 			targetApp = "/Applications/LDQ远程.app"
-		} else {
-			return exec.Command("open", pkgPath).Start()
 		}
+	}
+	return targetApp
+}
+
+func executeDarwinDetachedScript(
+	workDirPrefix string,
+	scriptName string,
+	buildScript func(workDir string) string,
+	needsAdmin bool,
+	logPath string,
+	cancelErrMsg string,
+) error {
+	sanitizeProcessTempDir()
+	workDir, err := os.MkdirTemp("", workDirPrefix)
+	if err != nil {
+		return fmt.Errorf("创建临时工作目录失败: %w", err)
+	}
+	if needsAdmin {
+		_ = os.Chmod(workDir, 0o755)
+	}
+
+	scriptPath := filepath.Join(workDir, scriptName)
+	if err := os.WriteFile(scriptPath, []byte(buildScript(workDir)), 0o755); err != nil {
+		_ = os.RemoveAll(workDir)
+		return fmt.Errorf("写入 macOS 维护脚本失败: %w", err)
+	}
+
+	if !needsAdmin {
+		cmd := exec.Command("/bin/bash", scriptPath)
+		cmd.Stdin = nil
+		cmd.Stdout = nil
+		cmd.Stderr = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			_ = os.RemoveAll(workDir)
+			return fmt.Errorf("启动 macOS 维护脚本失败: %w", err)
+		}
+		_ = cmd.Process.Release()
+		return nil
+	}
+
+	// Install & bootstrap a one-shot root LaunchDaemon inside the single administrator prompt so
+	// launchd PID 1 owns the task independently of osascript/authtrampoline session teardown.
+	bootstrapPath := filepath.Join(workDir, "launch-root.sh")
+	bootstrapBody := buildDarwinAdminBootstrapScript(scriptPath, logPath)
+	if err := os.WriteFile(bootstrapPath, []byte(bootstrapBody), 0o755); err != nil {
+		_ = os.RemoveAll(workDir)
+		return fmt.Errorf("写入提权引导脚本失败: %w", err)
+	}
+
+	osaCmd := exec.Command(
+		"/usr/bin/osascript",
+		"-e",
+		`do shell script "/bin/bash " & quoted form of `+appleScriptQuoted(bootstrapPath)+` with administrator privileges`,
+	)
+	out, osaErr := osaCmd.CombinedOutput()
+	if osaErr != nil {
+		_ = os.RemoveAll(workDir)
+		msg := strings.TrimSpace(string(out))
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "user canceled") || strings.Contains(msg, "-128") {
+			return errors.New(cancelErrMsg)
+		}
+		if msg == "" {
+			return fmt.Errorf("管理员授权失败: %w", osaErr)
+		}
+		return fmt.Errorf("管理员授权失败: %s", msg)
+	}
+	return nil
+}
+
+func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) error {
+	targetApp := resolveDarwinCurrentAppBundle(hintAppDir)
+	if targetApp == "" {
+		return exec.Command("open", pkgPath).Start()
 	}
 
 	_, sysDaemonErr := os.Stat("/Library/LaunchDaemons/" + tunnel.LaunchdAgentLabel + ".plist")
 	hasSystemDaemon := sysDaemonErr == nil
 
-	consoleUID := os.Getuid()
-	consoleUser := ""
-	consoleHome, _ := os.UserHomeDir()
-	if curUser, uErr := user.Current(); uErr == nil {
-		consoleUser = curUser.Username
-		if consoleHome == "" {
-			consoleHome = curUser.HomeDir
-		}
-	}
+	consoleUID, consoleUser, consoleHome := resolveDarwinConsoleUserInfo()
 
 	userSvcPlist := ""
 	if consoleHome != "" {
@@ -130,15 +207,6 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 		darwinPathWritableForCurrentUser(targetApp),
 	)
 
-	sanitizeProcessTempDir()
-	workDir, err := os.MkdirTemp("", "ldq-remote-upd-work-*")
-	if err != nil {
-		return fmt.Errorf("创建更新工作目录失败: %w", err)
-	}
-	if needsAdmin {
-		_ = os.Chmod(workDir, 0o755)
-	}
-
 	logPath := "/Library/Logs/ldq-remote/update.log"
 	if !needsAdmin && consoleHome != "" {
 		logPath = filepath.Join(consoleHome, "Library", "Logs", "ldq-remote-update.log")
@@ -158,54 +226,78 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 		LogPath:       logPath,
 	}
 
-	scriptPath := filepath.Join(workDir, "run-update.sh")
-	if err := os.WriteFile(scriptPath, []byte(buildDarwinSelfUpdateScript(plan, workDir)), 0o755); err != nil {
-		_ = os.RemoveAll(workDir)
-		return fmt.Errorf("写入 macOS 自更新脚本失败: %w", err)
-	}
-
-	if !needsAdmin {
-		cmd := exec.Command("/bin/bash", scriptPath)
-		cmd.Stdin = nil
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := cmd.Start(); err != nil {
-			_ = os.RemoveAll(workDir)
-			return fmt.Errorf("启动 macOS 自更新脚本失败: %w", err)
-		}
-		_ = cmd.Process.Release()
-		return nil
-	}
-
-	// Install & bootstrap a one-shot root LaunchDaemon inside the single administrator prompt so
-	// launchd PID 1 owns the updater independently of osascript/authtrampoline session teardown.
-	bootstrapPath := filepath.Join(workDir, "launch-root.sh")
-	bootstrapBody := buildDarwinAdminBootstrapScript(scriptPath, logPath)
-	if err := os.WriteFile(bootstrapPath, []byte(bootstrapBody), 0o755); err != nil {
-		_ = os.RemoveAll(workDir)
-		return fmt.Errorf("写入提权引导脚本失败: %w", err)
-	}
-
-	osaCmd := exec.Command(
-		"/usr/bin/osascript",
-		"-e",
-		`do shell script "/bin/bash " & quoted form of `+appleScriptQuoted(bootstrapPath)+` with administrator privileges`,
+	return executeDarwinDetachedScript(
+		"ldq-remote-upd-work-*",
+		"run-update.sh",
+		func(workDir string) string {
+			return buildDarwinSelfUpdateScript(plan, workDir)
+		},
+		needsAdmin,
+		logPath,
+		"已取消管理员授权，未安装更新",
 	)
-	out, osaErr := osaCmd.CombinedOutput()
-	if osaErr != nil {
-		_ = os.RemoveAll(workDir)
-		msg := strings.TrimSpace(string(out))
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "user canceled") || strings.Contains(msg, "-128") {
-			return errors.New("已取消管理员授权，未安装更新")
-		}
-		if msg == "" {
-			return fmt.Errorf("管理员授权失败: %w", osaErr)
-		}
-		return fmt.Errorf("管理员授权失败: %s", msg)
+}
+
+func launchDarwinAppUninstaller(purgeData bool) error {
+	if runtime.GOOS != "darwin" {
+		return errors.New("当前仅支持 macOS 应用内一键卸载")
 	}
-	return nil
+	targetApp := resolveDarwinCurrentAppBundle("")
+	consoleUID, consoleUser, consoleHome := resolveDarwinConsoleUserInfo()
+
+	hasSystemArtifacts := false
+	for _, sysPath := range []string{
+		"/Library/LaunchDaemons/" + tunnel.LaunchdAgentLabel + ".plist",
+		"/Library/LaunchAgents/" + tunnel.LaunchdLoginWindowAgentLabel + ".plist",
+		"/Library/LaunchAgents/" + tunnel.LaunchdSessionAgentLabel + ".plist",
+		"/Library/Application Support/ldq-remote",
+		"/Library/Logs/ldq-remote",
+		"/var/run/ldq-remote",
+	} {
+		if _, err := os.Stat(sysPath); err == nil {
+			hasSystemArtifacts = true
+			break
+		}
+	}
+	if !hasSystemArtifacts {
+		if _, err := os.Stat("/Applications/LDQ远程.app"); err == nil && !darwinPathWritableForCurrentUser("/Applications/LDQ远程.app") {
+			hasSystemArtifacts = true
+		}
+	}
+	hasPkgReceipt := exec.Command("/usr/sbin/pkgutil", "--pkg-info", "com.ldq.remote.desktop.pkg").Run() == nil
+
+	targetWritable := true
+	if targetApp != "" {
+		targetWritable = darwinPathWritableForCurrentUser(targetApp)
+	}
+	needsAdmin := shouldRequireAdminForDarwinUninstall(os.Geteuid(), hasSystemArtifacts, hasPkgReceipt, targetWritable)
+
+	logPath := "/Library/Logs/ldq-remote/uninstall.log"
+	if !needsAdmin && consoleHome != "" {
+		logPath = filepath.Join(consoleHome, "Library", "Logs", "ldq-remote-uninstall.log")
+	}
+
+	plan := darwinUninstallPlan{
+		TargetAppPath: targetApp,
+		AppPID:        os.Getpid(),
+		ConsoleUID:    consoleUID,
+		ConsoleUser:   consoleUser,
+		ConsoleHome:   consoleHome,
+		PurgeData:     purgeData,
+		NeedsAdmin:    needsAdmin,
+		LogPath:       logPath,
+	}
+
+	return executeDarwinDetachedScript(
+		"ldq-remote-uninst-work-*",
+		"run-uninstall.sh",
+		func(workDir string) string {
+			return buildDarwinUninstallScript(plan, workDir)
+		},
+		needsAdmin,
+		logPath,
+		"已取消管理员授权，未卸载应用",
+	)
 }
 
 func appleScriptQuoted(s string) string {

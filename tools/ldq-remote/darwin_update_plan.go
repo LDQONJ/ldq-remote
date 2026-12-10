@@ -499,6 +499,184 @@ echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') ldq-remote macOS self-update complet
 	return b.String()
 }
 
+type darwinUninstallPlan struct {
+	TargetAppPath string
+	AppPID        int
+	ConsoleUID    int
+	ConsoleUser   string
+	ConsoleHome   string
+	PurgeData     bool
+	NeedsAdmin    bool
+	LogPath       string
+}
+
+func shouldRequireAdminForDarwinUninstall(
+	currentEUID int,
+	hasSystemArtifacts bool,
+	hasPkgReceipt bool,
+	targetAppWritable bool,
+) bool {
+	if currentEUID == 0 {
+		return false
+	}
+	if hasSystemArtifacts || hasPkgReceipt {
+		return true
+	}
+	return !targetAppWritable
+}
+
+func buildDarwinUninstallScript(plan darwinUninstallPlan, workDir string) string {
+	purgeFlag := "0"
+	if plan.PurgeData {
+		purgeFlag = "1"
+	}
+	uidStr := ""
+	if plan.ConsoleUID > 0 {
+		uidStr = strconv.Itoa(plan.ConsoleUID)
+	}
+	logPath := strings.TrimSpace(plan.LogPath)
+	if logPath == "" {
+		logPath = filepath.Join(workDir, "uninstall.log")
+	}
+
+	var b strings.Builder
+	b.WriteString("#!/bin/bash\n")
+	b.WriteString("set -u\n\n")
+	b.WriteString("TARGET_APP=" + shellSingleQuote(plan.TargetAppPath) + "\n")
+	b.WriteString("WORK_DIR=" + shellSingleQuote(workDir) + "\n")
+	b.WriteString("APP_PID=" + strconv.Itoa(plan.AppPID) + "\n")
+	b.WriteString("CONSOLE_UID=" + shellSingleQuote(uidStr) + "\n")
+	b.WriteString("CONSOLE_USER=" + shellSingleQuote(plan.ConsoleUser) + "\n")
+	b.WriteString("CONSOLE_HOME=" + shellSingleQuote(plan.ConsoleHome) + "\n")
+	b.WriteString("PURGE_DATA=" + shellSingleQuote(purgeFlag) + "\n")
+	b.WriteString("LOG_FILE=" + shellSingleQuote(logPath) + "\n\n")
+
+	b.WriteString(`/bin/mkdir -p "$(/usr/bin/dirname "$LOG_FILE")" 2>/dev/null || true
+exec >>"$LOG_FILE" 2>&1
+echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') ldq-remote macOS uninstall start target=$TARGET_APP purge=$PURGE_DATA ==="
+
+cleanup() {
+  if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    /bin/rm -f ` + shellSingleQuote(darwinUpdaterPlistPath) + ` >/dev/null 2>&1 || true
+    /bin/rm -rf ` + shellSingleQuote(darwinUpdaterStageDir) + ` >/dev/null 2>&1 || true
+  fi
+  [ -n "$WORK_DIR" ] && [ "$WORK_DIR" != "/" ] && /bin/rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+if [ "$APP_PID" -gt 0 ] 2>/dev/null; then
+  i=0
+  while [ "$i" -lt 40 ]; do
+    if ! /bin/kill -0 "$APP_PID" >/dev/null 2>&1; then
+      break
+    fi
+    /bin/sleep 0.2
+    i=$((i + 1))
+  done
+  if /bin/kill -0 "$APP_PID" >/dev/null 2>&1; then
+    /bin/kill -TERM "$APP_PID" >/dev/null 2>&1 || true
+    /bin/sleep 0.5
+    /bin/kill -KILL "$APP_PID" >/dev/null 2>&1 || true
+  fi
+fi
+
+OLD_SVC_BIN=""
+if [ -x "/Library/Application Support/ldq-remote/bin/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Library/Application Support/ldq-remote/bin/ldq-remote-service"
+elif [ -n "$TARGET_APP" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="$TARGET_APP/Contents/MacOS/ldq-remote-service"
+fi
+
+if [ -n "$OLD_SVC_BIN" ]; then
+  "$OLD_SVC_BIN" service uninstall >/dev/null 2>&1 || true
+fi
+
+if [ -z "$CONSOLE_UID" ]; then
+  C_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
+  if [ -n "$C_USER" ] && [ "$C_USER" != "root" ] && [ "$C_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$C_USER" 2>/dev/null || echo "")"
+    CONSOLE_USER="$C_USER"
+  fi
+fi
+if [ -z "$CONSOLE_HOME" ] && [ -n "$CONSOLE_USER" ]; then
+  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+fi
+
+if [ -n "$CONSOLE_UID" ]; then
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.desktop" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.agent" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.service" >/dev/null 2>&1 || true
+fi
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+  /bin/launchctl bootout "loginwindow/com.ldq.remote.loginagent" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "loginwindow/com.ldq.remote.agent" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "system/com.ldq.remote.agent" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "system/com.ldq.remote.service" >/dev/null 2>&1 || true
+fi
+
+/usr/bin/pkill -TERM -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
+/bin/sleep 0.4
+/usr/bin/pkill -KILL -x "ldq-remote" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
+
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+  /bin/rm -f \
+    "/Library/LaunchDaemons/com.ldq.remote.service.plist" \
+    "/Library/LaunchAgents/com.ldq.remote.loginagent.plist" \
+    "/Library/LaunchAgents/com.ldq.remote.agent.plist" >/dev/null 2>&1 || true
+fi
+if [ -n "$CONSOLE_HOME" ]; then
+  /bin/rm -f \
+    "$CONSOLE_HOME/Library/LaunchAgents/com.ldq.remote.desktop.plist" \
+    "$CONSOLE_HOME/Library/LaunchAgents/com.ldq.remote.agent.plist" \
+    "$CONSOLE_HOME/Library/LaunchAgents/com.ldq.remote.service.plist" >/dev/null 2>&1 || true
+fi
+
+remove_app_bundle() {
+  local app_path="$1"
+  if [ -n "$app_path" ] && [ "$app_path" != "/" ] && [ "$app_path" != "/Applications" ]; then
+    case "$app_path" in
+      *.app)
+        /bin/rm -rf "$app_path" >/dev/null 2>&1 || true
+        ;;
+    esac
+  fi
+}
+
+remove_app_bundle "$TARGET_APP"
+if [ "$TARGET_APP" != "/Applications/LDQ远程.app" ] && [ -e "/Applications/LDQ远程.app" ]; then
+  remove_app_bundle "/Applications/LDQ远程.app"
+fi
+
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+  /bin/rm -rf \
+    "/Library/Application Support/ldq-remote/bin" \
+    "/Library/Logs/ldq-remote" \
+    "/var/run/ldq-remote" \
+    "/var/run/ldq-remote-self-updater.active" \
+    "/var/run/ldq-remote-pkg-state.env" >/dev/null 2>&1 || true
+  /usr/sbin/pkgutil --forget com.ldq.remote.desktop.pkg >/dev/null 2>&1 || true
+fi
+
+if [ "$PURGE_DATA" = "1" ]; then
+  if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    /bin/rm -rf "/Library/Application Support/ldq-remote" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$CONSOLE_HOME" ]; then
+    /bin/rm -rf "$CONSOLE_HOME/Library/Application Support/ldq-remote" >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') ldq-remote macOS uninstall completed ==="
+`)
+	return b.String()
+}
+
 type darwinStartupSyncInput struct {
 	ServiceInstalled     bool
 	ServiceRunning       bool
