@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import LdqStreamerCore
 
-let ldqViewerVersion = "0.2.1"
+let ldqViewerVersion = "0.3.0"
 
 private func printUsage() {
     print("""
