@@ -595,12 +595,18 @@ func (s *TrustedClientStore) loadDynamicLocked() {
 }
 
 func (s *TrustedClientStore) HasStaticAllowlist() bool {
+	if s == nil {
+		return false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.static) > 0
 }
 
 func (s *TrustedClientStore) Count() int {
+	if s == nil {
+		return 0
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	merged := make(map[string]struct{}, len(s.static)+len(s.dynamic))
@@ -614,6 +620,9 @@ func (s *TrustedClientStore) Count() int {
 }
 
 func (s *TrustedClientStore) IsAllowed(fp string) bool {
+	if s == nil {
+		return false
+	}
 	norm := NormalizeFingerprint(fp)
 	if len(norm) != 64 {
 		return false
@@ -626,6 +635,9 @@ func (s *TrustedClientStore) IsAllowed(fp string) bool {
 // IsControlAllowed reports whether an authorized peer is currently allowed to start control,
 // file transfer, port forwarding, or session kick actions against this host.
 func (s *TrustedClientStore) IsControlAllowed(fp string) bool {
+	if s == nil {
+		return false
+	}
 	norm := NormalizeFingerprint(fp)
 	if len(norm) != 64 {
 		return false

@@ -853,6 +853,9 @@ func (m *PairingManager) SetConsumedPeerHost(clientFP string, peerHost *PeerHost
 }
 
 func (m *PairingManager) HasActiveSession() bool {
+	if m == nil {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.expireLocked(time.Now())
@@ -860,6 +863,9 @@ func (m *PairingManager) HasActiveSession() bool {
 }
 
 func (m *PairingManager) ActiveCredentials() (active bool, lookupKey, pinCode, qrSecret, hostName string, remSec int) {
+	if m == nil {
+		return false, "", "", "", "", 0
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -875,6 +881,9 @@ func (m *PairingManager) ActiveCredentials() (active bool, lookupKey, pinCode, q
 }
 
 func (m *PairingManager) ActiveLanPairKeys() (active bool, primaryHex, altHex, qrSecret, hostName string) {
+	if m == nil {
+		return false, "", "", "", ""
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()

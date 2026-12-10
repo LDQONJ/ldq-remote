@@ -1834,6 +1834,8 @@ func TestHostNatCacheTTLAndEasyInvalidation(t *testing.T) {
 	if !invalidated {
 		t.Fatalf("expected stale (>=4s) easy_inc cache to invalidate on host_pool escalation")
 	}
+	// Synchronous invocation with nil trusted/pairing stores must never panic.
+	h.sendHostNATCoordReply(strings.Repeat("CC", 32), "pid3", "")
 }
 
 func TestConcurrentDetectHostNATCoalesces(t *testing.T) {

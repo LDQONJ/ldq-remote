@@ -3346,7 +3346,7 @@ func (h *HostService) Run(ctx context.Context) error {
 }
 
 func (h *HostService) isStrictAllowlistActive() bool {
-	if h == nil {
+	if h == nil || h.trusted == nil {
 		return true
 	}
 	return h.cfg.StrictMTLS || h.trusted.HasStaticAllowlist() || (!h.cfg.AutoPinClients && h.trusted.Count() > 0)
