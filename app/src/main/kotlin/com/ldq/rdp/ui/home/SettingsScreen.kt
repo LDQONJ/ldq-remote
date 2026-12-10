@@ -437,7 +437,7 @@ fun SettingsScreen(
                   color = TextPrimary,
                 )
                 Text(
-                  text = "统一维护名称标签、地址与密钥；设备连接与配对码寻址均通过名称选择",
+                  text = "统一配置中转服务器信息；可在本机被控、设备编辑与配对码配对中勾选使用",
                   style = MaterialTheme.typography.bodySmall,
                   color = TextMuted,
                 )

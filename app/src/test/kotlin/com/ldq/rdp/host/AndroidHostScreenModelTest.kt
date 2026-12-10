@@ -217,7 +217,7 @@ class AndroidHostScreenModelTest {
       sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
     )
     assertEquals(5, summary.totalCount)
-    assertTrue(summary.summaryLine.contains("无障碍已掉线"))
+    assertTrue(summary.summaryLine.contains("无障碍已失效"))
     assertTrue(summary.shouldAutoExpand)
 
     val healthy = degradedCrashed.copy(

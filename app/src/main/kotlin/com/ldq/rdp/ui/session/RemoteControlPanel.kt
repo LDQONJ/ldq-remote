@@ -1336,7 +1336,7 @@ internal fun RemoteSessionControlPanelCard(
                 PanelSectionCard(title = "隐私与锁屏") {
                   if (profile.isAndroidHost) {
                     Text(
-                      text = "Android 被控端的远程操控开关与指点模式权限由被控端设备在「作为被控端」页面统一配置；您仍可通过快捷面板的「仅观看」暂停发送触控输入。",
+                      text = "Android 被控端的远程操控开关与指点模式权限由被控端设备在「本机被控服务」页面统一配置；您仍可通过快捷面板的「仅观看」暂停发送触控输入。",
                       style = MaterialTheme.typography.bodySmall,
                       color = TextMuted,
                     )

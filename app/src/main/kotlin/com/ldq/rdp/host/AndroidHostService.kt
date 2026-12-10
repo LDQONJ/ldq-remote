@@ -259,7 +259,7 @@ class AndroidHostService : Service() {
             it.copy(
               streaming = true,
               audioCapturing = snap?.audioCapturing ?: false,
-              videoCodecLabel = if (snap?.isHevc == true) "H.265/HEVC" else "H.264/AVC",
+              videoCodecLabel = if (snap?.isHevc == true) "HEVC" else "H.264",
               streamWidth = snap?.streamWidth ?: 0,
               streamHeight = snap?.streamHeight ?: 0,
               streamFps = snap?.fps ?: 0,
@@ -269,9 +269,9 @@ class AndroidHostService : Service() {
           val latestState = AndroidHostCoordinator.uiState.value
           if (latestState.configuredMode == AndroidHostMode.REMOTE_CONTROL && !latestState.accessibilityReady) {
             val warnMsg = if (latestState.accessibilityNeedsRestart) {
-              "无障碍服务已掉线，当前降级为仅共享/指点（请在无障碍设置中关闭再重开）"
+              "无障碍服务已失效，当前降级为仅共享（请在无障碍设置中关闭再重开）"
             } else {
-              "无障碍服务未开启，当前降级为仅共享/指点"
+              "无障碍服务未开启，当前降级为仅共享"
             }
             Log.w(TAG, warnMsg)
             mainHandler.post {

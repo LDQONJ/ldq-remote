@@ -185,7 +185,7 @@ fun AndroidHostScreen(
           }
           AndroidOsBadge(modifier = Modifier.size(22.dp))
           Text(
-            text = "作为被控端",
+            text = "本机被控服务",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold,
             color = TextPrimary,
@@ -207,10 +207,10 @@ fun AndroidHostScreen(
           Text(
             text = when {
               uiState.awaitingConsentFrom.isNotBlank() -> "等待授权"
-              uiState.streaming -> "推流中"
-              uiState.hasMediaProjection -> "共享待机"
+              uiState.streaming -> "屏幕共享中"
+              uiState.hasMediaProjection -> "已获录屏授权"
               uiState.standbyPausedLocked -> "锁屏休眠"
-              uiState.running || uiState.standbyActive -> "轻待机在线"
+              uiState.running || uiState.standbyActive -> "在线"
               uiState.starting -> "启动中"
               else -> "未启动"
             },
@@ -466,19 +466,19 @@ internal fun AndroidHostManagementSections(
                 "正在向已授权设备共享屏幕"
               }
             }
-            uiState.hasMediaProjection -> "已获取屏幕共享授权 · 等待控制端接入或重连"
+            uiState.hasMediaProjection -> "已获取屏幕录制权限 · 控制端可随时连接"
             uiState.standbyPausedLocked -> "设备已锁屏 · 通道已自动休眠，解锁后自动恢复在线"
             uiState.running || uiState.standbyActive ->
-              "轻待机在线（未录屏）· 仅未锁屏可连入，控制端接入时弹出系统录屏确认"
+              "未提前获取录屏权限，仅亮屏时可连入，控制端接入时弹出系统录屏确认"
             uiState.starting -> "正在拉起屏幕共享授权..."
-            else -> "开启轻待机后，无需提前录屏即可显示在线，控制端接入时再弹窗授权"
+            else -> "开启在线后，亮屏时显示在线，控制端接入时再弹窗获取录屏权限"
           }
           val statusLabel = when {
             uiState.awaitingConsentFrom.isNotBlank() -> "等待确认"
-            uiState.streaming -> "推流中"
-            uiState.hasMediaProjection -> "共享就绪"
+            uiState.streaming -> "屏幕共享中"
+            uiState.hasMediaProjection -> "已获取录屏授权"
             uiState.standbyPausedLocked -> "锁屏休眠"
-            uiState.running || uiState.standbyActive -> "轻待机在线"
+            uiState.running || uiState.standbyActive -> "在线"
             uiState.starting -> "启动中"
             else -> "未启动"
           }
@@ -505,7 +505,7 @@ internal fun AndroidHostManagementSections(
               ) {
                 StatusDot(color = statusBadgeColor)
                 Text(
-                  text = "作为被控端 · $hostDisplay",
+                  text = "本机被控服务 · $hostDisplay",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                   color = TextPrimary,
@@ -582,7 +582,7 @@ internal fun AndroidHostManagementSections(
                   contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 ) {
                   Text(
-                    text = "提前开启共享",
+                    text = "提前开启录屏授权",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -597,7 +597,7 @@ internal fun AndroidHostManagementSections(
                   contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                 ) {
                   Text(
-                    text = "下线待机",
+                    text = "关闭在线",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = StatusDanger,
@@ -621,7 +621,7 @@ internal fun AndroidHostManagementSections(
                   contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 ) {
                   Text(
-                    text = "开启轻待机",
+                    text = "开启在线",
                     style = MaterialTheme.typography.labelLarge,
                     color = TextPrimary,
                     maxLines = 1,
@@ -640,7 +640,7 @@ internal fun AndroidHostManagementSections(
                   contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                 ) {
                   Text(
-                    text = if (uiState.starting) "正在启动..." else "开启被控端（共享屏幕）",
+                    text = if (uiState.starting) "正在启动..." else "提前开启录屏授权",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -692,7 +692,7 @@ internal fun AndroidHostManagementSections(
                 color = TextPrimary,
               )
               SegmentedControl(
-                options = listOf("远程控制", "仅共享/指点"),
+                options = listOf("远程控制", "仅共享"),
                 selectedIndex = if (settings.mode == AndroidHostMode.REMOTE_CONTROL) 0 else 1,
                 onSelect = { idx ->
                   val targetMode = if (idx == 0) AndroidHostMode.REMOTE_CONTROL else AndroidHostMode.VIEW_AND_GUIDE
@@ -701,9 +701,9 @@ internal fun AndroidHostManagementSections(
               )
               Text(
                 text = if (settings.mode == AndroidHostMode.REMOTE_CONTROL) {
-                  "允许已授权控制端直接点击、滑动与输入文字（需开启无障碍服务）"
+                  "允许已授权控制端直接点击、滑动与输入文字"
                 } else {
-                  "仅分享屏幕画面并在屏幕展示高亮指点光圈，不触发系统点击"
+                  "仅分享屏幕画面并在屏幕展示指点操作"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
@@ -727,9 +727,9 @@ internal fun AndroidHostManagementSections(
                 ) {
                   Text(
                     text = if (needsRestart) {
-                      "无障碍服务已掉线（后台绑定断开）· 当前降级为「仅共享/指点」，需关闭再重开开关"
+                      "无障碍服务已失效 · 当前降级为「仅共享」，需关闭再重开开关"
                     } else {
-                      "无障碍未开启 · 当前自动降级为「仅共享/指点」"
+                      "无障碍未开启 · 当前自动降级为「仅共享」"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = StatusWarning,
@@ -764,9 +764,9 @@ internal fun AndroidHostManagementSections(
                 MinimalSwitchRow(
                   title = "同步系统声音",
                   subtitle = if (uiState.audioPermissionGranted) {
-                    "将本机媒体与游戏音频同步至控制端"
+                    "将本机媒体音频同步至控制端播放"
                   } else {
-                    "需要录音权限以采集系统播放声音（不录麦克风）"
+                    "需要录音权限以采集系统播放声音"
                   },
                   checked = settings.audioEnabled,
                   onCheckedChange = { enabled ->
@@ -797,8 +797,8 @@ internal fun AndroidHostManagementSections(
             }
 
             MinimalSwitchRow(
-              title = "未锁屏时保持轻待机在线",
-              subtitle = "不预先开启录屏，控制端接入时再弹出系统录屏确认；锁屏自动休眠省电",
+              title = "亮屏时保持在线",
+              subtitle = "不提前获取录屏权限，控制端接入时再弹出系统录屏确认，锁屏时自动休眠省电",
               checked = settings.standbyWhenUnlocked,
               onCheckedChange = { enabled ->
                 if (enabled) {
@@ -810,8 +810,8 @@ internal fun AndroidHostManagementSections(
             )
 
             MinimalSwitchRow(
-              title = "断开后保持共享待机",
-              subtitle = "同一设备下次可直接重连，无需重新确认系统录屏弹窗（保持投屏授权）",
+              title = "断开后保持录屏权限",
+              subtitle = "控制端可直接重连，无需重新确认系统录屏弹窗",
               checked = settings.keepStandby,
               onCheckedChange = { enabled ->
                 AndroidHostCoordinator.updateSettings(context) { it.copy(keepStandby = enabled) }
@@ -873,7 +873,7 @@ internal fun AndroidHostManagementSections(
               )
               Text(
                 text = if (effectiveHostResMode == AndroidResolutionPolicy.MODE_NATIVE) {
-                  "不限制输出上限（最高可达 $summary），控制端「自动」按窗口大小缩放"
+                  "不限制输出上限，最高可达 $summary"
                 } else {
                   "当前最高允许输出：$summary（控制端请求更高分辨率时将限制至此上限）"
                 },
@@ -970,14 +970,14 @@ internal fun AndroidHostManagementSections(
                     multiControlEnabled ->
                       "已开启，但三星「多重控制」会覆盖输入与快捷键拦截，需关闭多重控制后重开无障碍"
                     a11yNeedsRestart ->
-                      "开关虽打开但系统后台已断开（常因省电强杀），请关闭再重开"
+                      "开关虽已打开但系统后台已断开（常因省电强杀），请关闭后再重开"
                     else ->
-                      "用于远程点击、滑动与返回手势，以及远控窗口透传系统快捷键"
+                      "用于控制端远程操作本机，以及远控其他设备时实现全键盘按键拦截"
                   },
                   statusLabel = when {
                     multiControlEnabled -> "被多重控制覆盖"
                     uiState.accessibilityReady -> "已开启"
-                    a11yNeedsRestart -> "已掉线"
+                    a11yNeedsRestart -> "已失效"
                     else -> "未开启"
                   },
                   buttonLabel = when {
@@ -992,18 +992,18 @@ internal fun AndroidHostManagementSections(
                   HostPermissionStatusRow(
                     title = "后台不受限制",
                     granted = uiState.batteryOptimizationIgnored,
-                    subtitle = "允许后台运行，防止被系统强杀导致无障碍掉线或待机断连",
-                    statusLabel = if (uiState.batteryOptimizationIgnored) "已不受限" else "受省电限制",
+                    subtitle = "允许后台运行，防止被系统强杀导致无障碍失效或在线状态失效",
+                    statusLabel = if (uiState.batteryOptimizationIgnored) "已开启" else "未开启",
                     buttonLabel = if (uiState.batteryOptimizationIgnored) "查看" else "去关闭",
                     onClick = { openBatteryOptimizationSettings() },
                   )
                 }
 
                 HostPermissionStatusRow(
-                  title = "远程输入法",
+                  title = "LDQ远程输入法",
                   granted = uiState.imeSelected,
                   statusLabel = when {
-                    uiState.imeSelected -> "已激活"
+                    uiState.imeSelected -> "使用中"
                     uiState.imeEnabled -> "已启用"
                     else -> "未启用"
                   },
@@ -1013,9 +1013,9 @@ internal fun AndroidHostManagementSections(
                     else -> StatusWarning
                   },
                   subtitle = when {
-                    uiState.imeSelected -> "已激活「LDQ远程输入法」，断开后自动恢复原输入法"
-                    uiState.imeEnabled -> "微信等应用内需键盘打字时，点右侧选择「LDQ远程输入法」"
-                    else -> "用于微信等屏蔽无障碍读节点的应用内打字"
+                    uiState.imeSelected -> "正在使用「LDQ远程输入法」，断开被控后自动恢复原输入法"
+                    uiState.imeEnabled -> "微信等应用内需物理键盘打字时，将系统键盘切换为「LDQ远程输入法」即可"
+                    else -> "用于微信等屏蔽无障碍输入的应用内打字"
                   },
                   buttonLabel = when {
                     uiState.imeSelected -> "切换"
@@ -1028,7 +1028,7 @@ internal fun AndroidHostManagementSections(
                 HostPermissionStatusRow(
                   title = "悬浮窗权限",
                   granted = uiState.overlayReady,
-                  subtitle = "支持控制其他设备时启用悬浮小窗，以及作为被控端显示指点光圈",
+                  subtitle = "支持远控其他设备时启用悬浮小窗，以及仅共享被控模式显示指点操作",
                   buttonLabel = if (uiState.overlayReady) "修改" else "去开启",
                   onClick = onOpenOverlaySettings,
                 )
@@ -1168,7 +1168,7 @@ internal fun AndroidHostManagementSections(
 
             RelayPoolChipSelector(
               title = "本机挂载的中转节点",
-              subtitle = "不选节点时仅开启局域网直连（同 Wi-Fi 下高速互连）",
+              subtitle = "其他设备可通过以下中转节点找到本机",
               pool = relayPool,
               selectedIds = settings.relayPoolIds,
               onToggle = { id ->
@@ -1311,7 +1311,7 @@ internal fun AndroidHostManagementSections(
                     roomDraft = saved.room
                     hostTokenDraft = saved.token
                     val msg = if (uiState.running && uiState.hasMediaProjection) {
-                      "配置已保存（下次重新开启共享后完全生效）"
+                      "配置已保存（重新开启共享后生效）"
                     } else {
                       "配置已保存"
                     }

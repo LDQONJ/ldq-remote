@@ -26,7 +26,7 @@ import kotlin.math.roundToInt
  */
 enum class AndroidHostMode(val wireValue: String, val label: String) {
   REMOTE_CONTROL("remote_control", "远程控制"),
-  VIEW_AND_GUIDE("view_and_guide", "仅共享/指点"),
+  VIEW_AND_GUIDE("view_and_guide", "仅共享"),
   ;
 
   companion object {
@@ -556,7 +556,7 @@ fun summarizeAndroidHostPermissions(
   val totalCount = flags.size
   val missingNames = buildList {
     if (!uiState.accessibilityReady) {
-      add(if (uiState.accessibilityNeedsRestart) "无障碍已掉线" else "无障碍")
+      add(if (uiState.accessibilityNeedsRestart) "无障碍已失效" else "无障碍")
     }
     if (!uiState.overlayReady) add("悬浮窗")
     if (!uiState.writeSettingsGranted) add("亮度权限")

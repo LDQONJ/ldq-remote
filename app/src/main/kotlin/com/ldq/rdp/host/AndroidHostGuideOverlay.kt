@@ -19,7 +19,7 @@ import android.view.WindowManager
 import kotlin.math.min
 
 /**
- * Non-touchable transparent system overlay used in Scheme 3 ("仅共享/指点") or when
+ * Non-touchable transparent system overlay used in Scheme 3 ("仅共享") or when
  * Accessibility is disabled, rendering remote pointer position and animated tap/guide ripples
  * directly over any app without intercepting local user touch events.
  */

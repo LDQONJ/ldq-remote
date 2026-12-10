@@ -2812,7 +2812,8 @@ function formatDetailResolutionAndFps(p, st = null) {
   }
   const w = Number(p?.width) || 0;
   const h = Number(p?.height) || 0;
-  const resText = w > 0 && h > 0 ? `${w}×${h}` : "跟随本机显示器";
+  const autoResLabel = p?.fullscreen === false ? "跟随窗口" : "跟随本机显示器";
+  const resText = w > 0 && h > 0 ? `${w}×${h}` : autoResLabel;
   if (isStream) {
     return `${resText} · ${fps}fps`;
   }
@@ -4260,7 +4261,7 @@ function syncRemoteEditorUI() {
     ? "画质与显示（串流）"
     : "画质与显示（RDP）";
   document.getElementById("reScaleLabel").textContent = isStream
-    ? "显示缩放（默认表示保持被控端设置）"
+    ? "显示缩放"
     : "显示缩放";
   document.getElementById("reStreamQualitySection").classList.toggle("hidden", !isStream);
   document.getElementById("reStreamBehaviorSection").classList.toggle("hidden", !isStream);
@@ -4317,9 +4318,13 @@ function syncRemoteEditorUI() {
       if (resChipsEl.dataset.renderedFor !== "desktop") {
         resChipsEl.innerHTML = desktopResolutionChipsTemplateHtml;
       }
+      const autoResLabel = editorState.fullscreen ? "跟随本机显示器" : "跟随窗口";
       document.querySelectorAll("#reResolutionChips .chip").forEach((c) => {
         const cw = Number(c.dataset.w) || 0;
         const ch = Number(c.dataset.h) || 0;
+        if (cw === 0 && ch === 0) {
+          c.textContent = autoResLabel;
+        }
         c.classList.toggle("selected", cw === editorState.width && ch === editorState.height);
         c.onclick = () => {
           editorState.width = Number(c.dataset.w) || 0;

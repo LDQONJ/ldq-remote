@@ -317,7 +317,7 @@ class AndroidHostImeService : InputMethodService() {
     }
 
     val statusText = TextView(this).apply {
-      text = "LDQ远程输入"
+      text = "LDQ远程输入法"
       setTextColor(titleColor)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)

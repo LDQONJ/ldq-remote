@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">LDQ远程</string>
     <string name="accessibility_service_label">LDQ远程 辅助控制服务</string>
-    <string name="accessibility_service_description">1. 在控制其他设备时，将外接键盘的 Win / Cmd、Alt+Tab 等系统快捷键透传给远程设备；\n2. 在本机开启「作为被控端」远程控制模式时，将授权控制端的触控/点击手势及导航键注入系统以操作本机。</string>
+    <string name="accessibility_service_description">1. 在控制其他设备时，将外接键盘的 Win / Cmd、Alt+Tab 等系统快捷键透传给远程设备；\n2. 在本机开启「本机被控服务」远程控制模式时，将授权控制端的触控/点击手势及导航键注入系统以操作本机。</string>
     <string name="android_host_ime_label">LDQ远程输入法</string>
 </resources>

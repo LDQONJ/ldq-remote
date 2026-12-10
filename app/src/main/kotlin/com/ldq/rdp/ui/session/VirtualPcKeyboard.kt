@@ -90,14 +90,14 @@ internal const val PC_KEYBOARD_WIDE_TABLET_MIN_WIDTH_DP = 880f
 
 internal enum class PcKeyboardPortraitTab(val label: String) {
   MAIN("主键盘"),
-  SYMBOLS("标点"),
+  SYMBOLS("符号"),
   FUNCTION("功能"),
-  NUMPAD("小键盘"),
+  NUMPAD("数字"),
 }
 
 internal enum class PcKeyboardExpandedTab(val label: String) {
   MAIN("主键盘"),
-  NAV_NUMPAD("导航·小键盘"),
+  NAV_NUMPAD("导航·数字"),
 }
 
 internal enum class PcKeyboardLayoutVariant {
@@ -525,7 +525,7 @@ private fun PcKeyboardTopBar(
 
     if (showPortraitToggle) {
       PcToolbarChip(
-        label = if (portraitExpanded) "紧凑" else "全展开",
+        label = if (portraitExpanded) "小键盘" else "全键盘",
         selected = portraitExpanded,
         selectedTextColor = StatusSuccess,
         selectedBorderColor = StatusSuccess.copy(alpha = 0.65f),

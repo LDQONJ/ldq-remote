@@ -4135,7 +4135,7 @@ private fun ProfileSectionEditorFields(
     ProfileSettingsSection.SECURITY -> {
       if (form.isAndroidHost) {
         Text(
-          text = "Android 被控端的远程控制权限、仅共享/指点模式及悬浮窗光圈由被控端本机的「设置 → 作为被控端」统一控制。",
+          text = "Android 被控端的远程控制权限、仅共享模式及悬浮窗光圈由被控端本机的「设置 → 本机被控服务」统一控制。",
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )

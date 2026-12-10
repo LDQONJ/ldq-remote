@@ -2740,7 +2740,7 @@ final class ViewerHudController: NSObject {
         addCard(paddingH: 12, paddingV: 4) { stack in
             if config.isHostAndroid {
                 let lbl = HudUiFactory.makeWrappingLabel(
-                    "Android 被控端的远程控制权限与指点模式由手机端在「作为被控端」页面统一控制",
+                    "Android 被控端的远程控制权限与指点模式由手机端在「本机被控服务」页面统一控制",
                     size: 12,
                     color: palette.textMuted
                 )
