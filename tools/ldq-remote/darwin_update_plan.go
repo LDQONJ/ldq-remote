@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	darwinUpdaterLaunchdLabel = "com.ldq.remote.updater"
-	darwinUpdaterPlistPath    = "/Library/LaunchDaemons/" + darwinUpdaterLaunchdLabel + ".plist"
-	darwinUpdaterStageDir     = "/Library/Caches/" + darwinUpdaterLaunchdLabel
-	darwinUpdaterScriptPath   = darwinUpdaterStageDir + "/run-update.sh"
+	darwinUpdaterLaunchdLabel   = "com.ldq.remote.updater"
+	darwinUpdaterPlistPath      = "/Library/LaunchDaemons/" + darwinUpdaterLaunchdLabel + ".plist"
+	darwinUpdaterStageDir       = "/Library/Caches/" + darwinUpdaterLaunchdLabel
+	darwinUpdaterScriptPath     = darwinUpdaterStageDir + "/run-update.sh"
+	darwinSelfUpdaterActiveFlag = "/var/run/ldq-remote-self-updater.active"
 )
 
 var updateRelaunchMinimized atomic.Bool
@@ -194,6 +195,7 @@ cleanup() {
     /usr/bin/hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
   fi
   if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    /bin/rm -f ` + shellSingleQuote(darwinSelfUpdaterActiveFlag) + ` >/dev/null 2>&1 || true
     /bin/rm -f ` + shellSingleQuote(darwinUpdaterPlistPath) + ` >/dev/null 2>&1 || true
     /bin/rm -rf ` + shellSingleQuote(darwinUpdaterStageDir) + ` >/dev/null 2>&1 || true
   fi
@@ -399,10 +401,14 @@ fi
 # 5) Install .app atomically (with backup rollback) or execute .pkg installer.
 FINAL_APP="$TARGET_APP"
 if [ -n "$FOUND_PKG" ] && [ -f "$FOUND_PKG" ]; then
+  /usr/bin/touch ` + shellSingleQuote(darwinSelfUpdaterActiveFlag) + ` >/dev/null 2>&1 || true
+  /bin/chmod 644 ` + shellSingleQuote(darwinSelfUpdaterActiveFlag) + ` >/dev/null 2>&1 || true
   if ! LDQ_PKG_FROM_SELF_UPDATER=1 /usr/sbin/installer -pkg "$FOUND_PKG" -target /; then
+    /bin/rm -f ` + shellSingleQuote(darwinSelfUpdaterActiveFlag) + ` >/dev/null 2>&1 || true
     echo "ERROR: pkg installer failed for $FOUND_PKG"
     exit 1
   fi
+  /bin/rm -f ` + shellSingleQuote(darwinSelfUpdaterActiveFlag) + ` >/dev/null 2>&1 || true
   if [ ! -d "$FINAL_APP" ] && [ -d "/Applications/LDQ远程.app" ]; then
     FINAL_APP="/Applications/LDQ远程.app"
   fi
@@ -473,7 +479,16 @@ if [ -d "$FINAL_APP" ]; then
     OPEN_ARGS=("${OPEN_ARGS[@]}" "--args" "-minimized")
   fi
   if [ "$(/usr/bin/id -u)" -eq 0 ] && [ -n "$CONSOLE_UID" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "${OPEN_ARGS[@]}" >/dev/null 2>&1 || true
+    if [ -z "$CONSOLE_USER" ]; then
+      CONSOLE_USER="$(/usr/bin/id -un "$CONSOLE_UID" 2>/dev/null || echo "")"
+    fi
+    if [ -z "$CONSOLE_HOME" ] && [ -n "$CONSOLE_USER" ]; then
+      CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+    fi
+    OPEN_ENV=("/usr/bin/env" "-i" "PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    [ -n "$CONSOLE_HOME" ] && OPEN_ENV+=("HOME=$CONSOLE_HOME")
+    [ -n "$CONSOLE_USER" ] && OPEN_ENV+=("USER=$CONSOLE_USER" "LOGNAME=$CONSOLE_USER")
+    /bin/launchctl asuser "$CONSOLE_UID" "${OPEN_ENV[@]}" /usr/bin/open "${OPEN_ARGS[@]}" >/dev/null 2>&1 || true
   else
     /usr/bin/env -u TMPDIR /usr/bin/open "${OPEN_ARGS[@]}" >/dev/null 2>&1 || true
   fi

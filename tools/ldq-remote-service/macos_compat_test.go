@@ -591,3 +591,28 @@ func TestResolveDarwinInstallAppDir(t *testing.T) {
 		t.Fatalf("appendDarwinHelperBinaryCandidates = %v, want [%q %q]", cands, wantHelper, filepath.Join(helpersMacOS, "ldq-remote-streamer"))
 	}
 }
+
+func TestResolveUserConfigBaseDirIgnoresRootPollutedHome(t *testing.T) {
+	got := resolveUserConfigBaseDir(
+		"darwin",
+		503,
+		"/var/root",
+		"/Users/alice",
+		"/var/root/Library/Application Support",
+	)
+	want := defaultUserConfigDirForHome("darwin", "/Users/alice")
+	if got != want {
+		t.Fatalf("resolveUserConfigBaseDir(darwin, polluted /var/root) = %q, want %q", got, want)
+	}
+
+	gotCustom := resolveUserConfigBaseDir(
+		"darwin",
+		503,
+		"/tmp/custom-home",
+		"/Users/alice",
+		"/tmp/custom-home/Library/Application Support",
+	)
+	if gotCustom != "/tmp/custom-home/Library/Application Support" {
+		t.Fatalf("resolveUserConfigBaseDir(custom test HOME) = %q", gotCustom)
+	}
+}

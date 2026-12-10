@@ -216,7 +216,7 @@ if [[ ",${FORMATS}," == *",pkg,"* ]]; then
   cat > "${PKG_SCRIPTS}/preinstall" << 'EOF'
 #!/bin/bash
 set -u
-if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ]; then
+if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ] || [ -f "/var/run/ldq-remote-self-updater.active" ]; then
   exit 0
 fi
 
@@ -308,7 +308,7 @@ if [ -d "$TARGET_APP/Contents/Helpers" ]; then
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
 
-if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ]; then
+if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ] || [ -f "/var/run/ldq-remote-self-updater.active" ]; then
   exit 0
 fi
 
@@ -403,10 +403,21 @@ if [ -n "$CONSOLE_UID" ]; then
     fi
     rm -f "$DOCK_TMP"
   fi
+  OPEN_USER="${CONSOLE_USER:-}"
+  if [ -z "$OPEN_USER" ]; then
+    OPEN_USER="$(/usr/bin/id -un "$CONSOLE_UID" 2>/dev/null || echo "")"
+  fi
+  OPEN_HOME="${CONSOLE_HOME:-}"
+  if [ -z "$OPEN_HOME" ] && [ -n "$OPEN_USER" ]; then
+    OPEN_HOME="$(/usr/bin/dscl . -read "/Users/$OPEN_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "/Users/$OPEN_USER")"
+  fi
+  OPEN_ENV=("/usr/bin/env" "-i" "PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+  [ -n "$OPEN_HOME" ] && OPEN_ENV+=("HOME=$OPEN_HOME")
+  [ -n "$OPEN_USER" ] && OPEN_ENV+=("USER=$OPEN_USER" "LOGNAME=$OPEN_USER")
   if [ "$WAS_RUNNING" = "1" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "$TARGET_APP" --args -minimized >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" "${OPEN_ENV[@]}" /usr/bin/open "$TARGET_APP" --args -minimized >/dev/null 2>&1 || true
   else
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+    /bin/launchctl asuser "$CONSOLE_UID" "${OPEN_ENV[@]}" /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
   fi
 fi
 exit 0

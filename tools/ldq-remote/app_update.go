@@ -778,8 +778,6 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	a.updateMu.Unlock()
 	a.emitUpdateStateEvent(instState)
 
-	a.notifyServiceUpdatingBestEffort()
-
 	lowerName := strings.ToLower(safeName)
 	if strings.HasSuffix(lowerName, ".zip") {
 		stagingDir := filepath.Join(tempDir, "extracted")
@@ -798,6 +796,7 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 			_ = os.RemoveAll(tempDir)
 			return a.finishInstallWithErr(fmt.Sprintf("启动便携更新程序失败: %v", err))
 		}
+		a.notifyServiceUpdatingBestEffort()
 		if a.updateExecPortable == nil {
 			go func() {
 				time.Sleep(350 * time.Millisecond)
@@ -815,6 +814,7 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	if err := execFn(destPath); err != nil {
 		return a.finishInstallWithErr(fmt.Sprintf("启动安装程序失败: %v", err))
 	}
+	a.notifyServiceUpdatingBestEffort()
 	if a.updateExecInstaller == nil {
 		go func() {
 			time.Sleep(350 * time.Millisecond)

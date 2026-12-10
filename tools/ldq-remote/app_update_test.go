@@ -450,7 +450,9 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		`--restore-audio --restore-displays`,
 		`codesign --verify --deep --strict`,
 		`service sync-installed -notify-updating=false -start="$START_FLAG"`,
-		`/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "${OPEN_ARGS[@]}"`,
+		`/bin/launchctl asuser "$CONSOLE_UID" "${OPEN_ENV[@]}" /usr/bin/open "${OPEN_ARGS[@]}"`,
+		`OPEN_ENV=("/usr/bin/env" "-i" "PATH=/usr/bin:/bin:/usr/sbin:/sbin")`,
+		darwinSelfUpdaterActiveFlag,
 		`STAGE_WORK="/private/tmp/ldq-remote-upd-run.$$"`,
 		darwinUpdaterPlistPath,
 	} {

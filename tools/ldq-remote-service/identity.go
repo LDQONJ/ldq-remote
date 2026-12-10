@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -40,8 +41,44 @@ var (
 	legacyProgDataMigrateOnce   sync.Once
 )
 
+func defaultUserConfigDirForHome(goos, homeDir string) string {
+	cleanHome := filepath.Clean(strings.TrimSpace(homeDir))
+	if cleanHome == "" || cleanHome == "." {
+		return ""
+	}
+	if goos == "darwin" {
+		return filepath.Join(cleanHome, "Library", "Application Support")
+	}
+	return filepath.Join(cleanHome, ".config")
+}
+
+func resolveUserConfigBaseDir(goos string, euid int, envHome, realHome, stdConfigDir string) string {
+	if goos != "windows" && goos != "android" && euid != 0 {
+		cleanEnvHome := filepath.ToSlash(filepath.Clean(strings.TrimSpace(envHome)))
+		cleanRealHome := filepath.ToSlash(filepath.Clean(strings.TrimSpace(realHome)))
+		if cleanRealHome != "" && cleanRealHome != "." &&
+			(cleanEnvHome == "" || cleanEnvHome == "." || cleanEnvHome == "/var/root" || cleanEnvHome == "/root") &&
+			cleanRealHome != cleanEnvHome {
+			if dir := defaultUserConfigDirForHome(goos, strings.TrimSpace(realHome)); dir != "" {
+				return dir
+			}
+		}
+	}
+	if strings.TrimSpace(stdConfigDir) != "" {
+		return stdConfigDir
+	}
+	return defaultUserConfigDirForHome(goos, realHome)
+}
+
 func DefaultStateDir() string {
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+	stdDir, _ := os.UserConfigDir()
+	realHome := ""
+	if runtime.GOOS != "windows" && runtime.GOOS != "android" {
+		if u, err := user.Current(); err == nil {
+			realHome = u.HomeDir
+		}
+	}
+	if dir := resolveUserConfigBaseDir(runtime.GOOS, os.Geteuid(), os.Getenv("HOME"), realHome, stdDir); dir != "" {
 		targetDir := filepath.Join(dir, "ldq-remote")
 		legacyDir := filepath.Join(dir, "ldq-tunnel")
 		legacyUserConfigMigrateOnce.Do(func() {
