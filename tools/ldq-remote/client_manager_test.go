@@ -600,6 +600,7 @@ func TestSwitchRemoteRouteMakeBeforeBreakStablePort(t *testing.T) {
 		BindIP:         "127.0.0.1",
 		StateDir:       t.TempDir(),
 		AutoPinClients: true,
+		HostOS:         "windows",
 	})
 	if err != nil {
 		t.Fatalf("StartHost: %v", err)
@@ -1087,6 +1088,7 @@ func TestMonitorClientSessionEntersHostUpdatingAndAutoReconnects(t *testing.T) {
 		StateDir:       hostDir,
 		AutoPinClients: true,
 		LanPairPort:    -1,
+		HostOS:         "windows",
 	})
 	if err != nil {
 		t.Fatalf("StartHost(1): %v", err)
@@ -1217,6 +1219,7 @@ func TestMonitorClientSessionEntersHostUpdatingAndAutoReconnects(t *testing.T) {
 		StateDir:       hostDir,
 		AutoPinClients: true,
 		LanPairPort:    -1,
+		HostOS:         "windows",
 	})
 	if err != nil {
 		t.Fatalf("StartHost(2): %v", err)
@@ -1483,6 +1486,7 @@ func TestSwitchRemoteRouteRejectsP2POnlyServerKeepsSessionAlive(t *testing.T) {
 		TargetAddr:  echoLn.Addr().String(),
 		BindIP:      "127.0.0.1",
 		StateDir:    hostStateDir,
+		HostOS:      "windows",
 	})
 	if err != nil {
 		t.Fatalf("StartHost: %v", err)
@@ -1971,6 +1975,7 @@ func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
 		BindIP:         "127.0.0.1",
 		StateDir:       t.TempDir(),
 		AutoPinClients: true,
+		HostOS:         "windows",
 	})
 	if err != nil {
 		t.Fatalf("StartHost: %v", err)

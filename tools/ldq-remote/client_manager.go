@@ -1915,6 +1915,31 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		localPort = sess.LocalPort()
 		localStreamPort = sess.LocalStreamPort()
 		rdpTargetIP = "127.0.0.1"
+
+		st := sess.Status()
+		profileDirty := false
+		if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
+			profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+			profileDirty = true
+		}
+		if peerOS := tunnel.NormalizeHostOS(st.PeerHostOS); peerOS != "" && peerOS != profile.HostOS {
+			profile.HostOS = peerOS
+			if (peerOS == "darwin" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
+				profile.SessionProtocol = SessionProtocolDirectStream
+			}
+			profileDirty = true
+		}
+		if st.PeerScreenWidth > 0 && st.PeerScreenHeight > 0 &&
+			(st.PeerScreenWidth != profile.HostScreenWidth || st.PeerScreenHeight != profile.HostScreenHeight) {
+			profile.HostScreenWidth = st.PeerScreenWidth
+			profile.HostScreenHeight = st.PeerScreenHeight
+			profile = normalizeRemoteProfile(profile)
+			profileDirty = true
+		}
+		if profileDirty {
+			a.persistUpdatedRemoteProfile(profilesPath, profile)
+		}
+
 		if profile.SessionProtocol == SessionProtocolDirectStream {
 			if localStreamPort <= 0 {
 				tunnelCancel()
@@ -1930,33 +1955,6 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 				localPort = stableLn.Addr().(*net.TCPAddr).Port
 			}
 			rdpPort = localPort
-		}
-
-		st := sess.Status()
-		profileDirty := false
-		if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
-			profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
-			profileDirty = true
-		}
-		if peerOS := tunnel.NormalizeHostOS(st.PeerHostOS); peerOS != "" && peerOS != profile.HostOS {
-			profile.HostOS = peerOS
-			if (peerOS == "darwin" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
-				profile.SessionProtocol = SessionProtocolDirectStream
-				if localStreamPort > 0 {
-					rdpPort = localStreamPort
-				}
-			}
-			profileDirty = true
-		}
-		if st.PeerScreenWidth > 0 && st.PeerScreenHeight > 0 &&
-			(st.PeerScreenWidth != profile.HostScreenWidth || st.PeerScreenHeight != profile.HostScreenHeight) {
-			profile.HostScreenWidth = st.PeerScreenWidth
-			profile.HostScreenHeight = st.PeerScreenHeight
-			profile = normalizeRemoteProfile(profile)
-			profileDirty = true
-		}
-		if profileDirty {
-			a.persistUpdatedRemoteProfile(profilesPath, profile)
 		}
 	}
 

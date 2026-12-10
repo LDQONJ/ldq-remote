@@ -55,6 +55,7 @@ type HostConfig struct {
 	STUNProbeAddrs      []string                   // Optional override STUN servers for host NAT detection; nil uses defaults, empty non-nil disables external STUN
 	ScreenWidth         int                        // Optional host physical screen width (e.g. mobile host display pixels)
 	ScreenHeight        int                        // Optional host physical screen height (e.g. mobile host display pixels)
+	HostOS              string                     // Optional override host OS tag for tests; defaults to CurrentHostOS()
 	StopEventHandle     uint64
 	SASEventHandle      uint64
 	SessionEventHandle  uint64
@@ -1151,7 +1152,7 @@ func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 	return NormalizePeerHostDescriptor(&PeerHostDescriptor{
 		HostName:        h.hostName,
 		HostFingerprint: h.identity.Fingerprint,
-		HostOS:          CurrentHostOS(),
+		HostOS:          h.effectiveHostOS(),
 		ServerAddr:      effServerStr,
 		ServerAddrs:     splitServerSpecs(effServerStr),
 		RelayServers:    effRelays,
@@ -1283,6 +1284,15 @@ func (h *HostService) isUpdating() bool {
 	return until > 0 && time.Now().UnixNano() < until
 }
 
+func (h *HostService) effectiveHostOS() string {
+	if h != nil {
+		if hos := NormalizeHostOS(h.cfg.HostOS); hos != "" {
+			return hos
+		}
+	}
+	return CurrentHostOS()
+}
+
 func (h *HostService) sendRegisterNow(includePair bool) {
 	if h == nil || !h.hasServerTargets() {
 		return
@@ -1295,7 +1305,7 @@ func (h *HostService) sendRegisterNow(includePair bool) {
 		CertFP:         h.identity.Fingerprint,
 		HostName:       h.hostName,
 		WallpaperHash:  wp.Hash,
-		HostOS:         CurrentHostOS(),
+		HostOS:         h.effectiveHostOS(),
 		RelayMux:       true,
 		CtrlStatusBlob: h.sealedControlStatusBlob(),
 		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
@@ -1525,7 +1535,7 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 	replyBytes := []byte{1}
 	sw, sh := h.currentScreenSize()
 	if replyJSON, jErr := json.Marshal(hostClientMetaReply{
-		HostOS:       CurrentHostOS(),
+		HostOS:       h.effectiveHostOS(),
 		ScreenWidth:  sw,
 		ScreenHeight: sh,
 	}); jErr == nil && len(replyJSON) > 0 && len(replyJSON) <= 512 {
@@ -1670,7 +1680,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		h.identity.Fingerprint,
 		h.cfg.Token,
 		h.ctrlStatusGen.Load(),
-		CurrentHostOS(),
+		h.effectiveHostOS(),
 		h.isUpdating(),
 		sw,
 		sh,
@@ -3151,7 +3161,7 @@ func (h *HostService) Run(ctx context.Context) error {
 				Mode:       pkt.Mode,
 				ProbeRoute: pkt.ProbeRoute,
 				CertFP:     h.identity.Fingerprint,
-				HostOS:     CurrentHostOS(),
+				HostOS:     h.effectiveHostOS(),
 				Seq:        pkt.Seq,
 				SentNs:     pkt.SentNs,
 			}
@@ -3521,7 +3531,7 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 		CertFP:         h.identity.Fingerprint,
 		HostName:       h.hostName,
 		WallpaperHash:  wp.Hash,
-		HostOS:         CurrentHostOS(),
+		HostOS:         h.effectiveHostOS(),
 		CtrlStatusBlob: h.sealedControlStatusBlob(),
 		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
 		Seq:            pkt.Seq,
@@ -4988,7 +4998,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			Mode:            pkt.Mode,
 			ProbeRoute:      pkt.ProbeRoute,
 			CertFP:          h.identity.Fingerprint,
-			HostOS:          CurrentHostOS(),
+			HostOS:          h.effectiveHostOS(),
 			Seq:             pkt.Seq,
 			SentNs:          pkt.SentNs,
 			AggressivePunch: true,
@@ -5009,7 +5019,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			Mode:            ModeP2P,
 			ProbeRoute:      RouteP2PV4,
 			CertFP:          h.identity.Fingerprint,
-			HostOS:          CurrentHostOS(),
+			HostOS:          h.effectiveHostOS(),
 			Seq:             hitSeq,
 			SentNs:          hitSentNs,
 			AggressivePunch: true,
@@ -5759,7 +5769,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		StreamPort:            streamPort,
 		WallpaperBase64:       wpB64,
 		WallpaperHash:         wp.Hash,
-		HostOS:                CurrentHostOS(),
+		HostOS:                h.effectiveHostOS(),
 		ScreenWidth:           func() int { sw, _ := h.currentScreenSize(); return sw }(),
 		ScreenHeight:          func() int { _, sh := h.currentScreenSize(); return sh }(),
 		PairedAtMs:            pairedAtMs,
