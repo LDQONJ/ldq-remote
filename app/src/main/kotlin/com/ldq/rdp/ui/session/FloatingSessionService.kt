@@ -107,7 +107,8 @@ class FloatingSessionService : Service() {
     }
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(R.drawable.ic_launcher_foreground)
+      .setSmallIcon(R.drawable.ic_stat_ldq_logo)
+      .setColor(0xFF0078FF.toInt())
       .setOngoing(true)
       .setSilent(true)
 

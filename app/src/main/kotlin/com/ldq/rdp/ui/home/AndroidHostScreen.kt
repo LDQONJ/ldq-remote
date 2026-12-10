@@ -6,7 +6,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -288,6 +287,7 @@ internal fun AndroidHostManagementSections(
   val permSummary = remember(
     uiState.accessibilityReady,
     uiState.overlayReady,
+    uiState.notificationsEnabled,
     uiState.writeSettingsGranted,
     uiState.storageAllFilesGranted,
     uiState.imeEnabled,
@@ -369,10 +369,43 @@ internal fun AndroidHostManagementSections(
     }
   }
 
+  val notificationPermLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    AndroidHostCoordinator.onNotificationPermissionResult(context)
+    if (!granted && !AndroidHostCoordinator.areNotificationsEnabled(context)) {
+      val activity = AndroidHostCoordinator.findHostActivity(context)
+      val canPromptAgain = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        activity?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
+      if (!canPromptAgain) {
+        Toast.makeText(context, "请在系统设置中开启通知权限，以显示被控提醒", Toast.LENGTH_SHORT).show()
+        AndroidHostCoordinator.openAppNotificationSettings(context, onOpenAppDetailsSettings)
+      }
+    }
+  }
+
+  fun maybePromptNotificationPermissionIfNeeded(openSettingsIfBlocked: Boolean = false) {
+    if (AndroidHostCoordinator.areNotificationsEnabled(context)) return
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      AndroidHostCoordinator.canAutoPromptNotificationPermission(context)
+    ) {
+      AndroidHostPreferences.markNotificationPermissionPrompted(context, true)
+      runCatching {
+        notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }.onFailure {
+        if (openSettingsIfBlocked) {
+          AndroidHostCoordinator.openAppNotificationSettings(context, onOpenAppDetailsSettings)
+        }
+      }
+    } else if (openSettingsIfBlocked) {
+      AndroidHostCoordinator.openAppNotificationSettings(context, onOpenAppDetailsSettings)
+    }
+  }
+
   fun launchMediaProjectionRequest() {
-    val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     runCatching {
-      projectionLauncher.launch(mpm.createScreenCaptureIntent())
+      projectionLauncher.launch(AndroidHostCoordinator.createEntireScreenCaptureIntent(context))
     }.onFailure { err ->
       Toast.makeText(context, "无法拉起屏幕共享授权: ${err.message}", Toast.LENGTH_LONG).show()
     }
@@ -613,7 +646,10 @@ internal fun AndroidHostManagementSections(
                 modifier = if (fullWidthPrimary) Modifier.fillMaxWidth() else Modifier,
               ) {
                 OutlinedButton(
-                  onClick = { AndroidHostCoordinator.startStandby(context, explicit = true) },
+                  onClick = {
+                    AndroidHostCoordinator.startStandby(context, explicit = true)
+                    maybePromptNotificationPermissionIfNeeded(openSettingsIfBlocked = false)
+                  },
                   enabled = !uiState.starting,
                   modifier = Modifier.height(38.dp),
                   shape = RoundedCornerShape(9.dp),
@@ -803,6 +839,7 @@ internal fun AndroidHostManagementSections(
               onCheckedChange = { enabled ->
                 if (enabled) {
                   AndroidHostCoordinator.startStandby(context, explicit = true)
+                  maybePromptNotificationPermissionIfNeeded(openSettingsIfBlocked = false)
                 } else {
                   AndroidHostCoordinator.disableStandby(context)
                 }
@@ -1031,6 +1068,20 @@ internal fun AndroidHostManagementSections(
                   subtitle = "支持远控其他设备时启用悬浮小窗，以及仅共享被控模式显示指点操作",
                   buttonLabel = if (uiState.overlayReady) "修改" else "去开启",
                   onClick = onOpenOverlaySettings,
+                )
+
+                HostPermissionStatusRow(
+                  title = "通知权限",
+                  granted = uiState.notificationsEnabled,
+                  subtitle = "后台在线及被查看屏幕时在通知栏显示连接状态与断开按钮",
+                  buttonLabel = if (uiState.notificationsEnabled) "查看" else "去开启",
+                  onClick = {
+                    if (uiState.notificationsEnabled) {
+                      AndroidHostCoordinator.openAppNotificationSettings(context, onOpenAppDetailsSettings)
+                    } else {
+                      maybePromptNotificationPermissionIfNeeded(openSettingsIfBlocked = true)
+                    }
+                  },
                 )
 
                 HostPermissionStatusRow(

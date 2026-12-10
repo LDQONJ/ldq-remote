@@ -1,11 +1,15 @@
 package com.ldq.rdp.ui.home
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -926,6 +930,25 @@ fun HomeScreen(
   LaunchedEffect(profiles) {
     if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
       startStandbyFor(profiles)
+    }
+  }
+
+  val notificationPermLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { _ ->
+    AndroidHostCoordinator.onNotificationPermissionResult(context)
+  }
+
+  LaunchedEffect(Unit) {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      AndroidHostCoordinator.needsPostNotificationsRuntimePermission(context) &&
+      !AndroidHostPreferences.hasPromptedNotificationPermission(context)
+    ) {
+      AndroidHostPreferences.markNotificationPermissionPrompted(context, true)
+      runCatching {
+        notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
     }
   }
 

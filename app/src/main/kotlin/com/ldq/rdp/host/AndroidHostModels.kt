@@ -65,6 +65,7 @@ data class AndroidHostUiState(
   val imeEnabled: Boolean = false,
   val imeSelected: Boolean = false,
   val overlayReady: Boolean = false,
+  val notificationsEnabled: Boolean = true,
   val writeSettingsGranted: Boolean = false,
   val storageAllFilesGranted: Boolean = false,
   val audioPermissionGranted: Boolean = false,
@@ -111,6 +112,19 @@ object AndroidHostPreferences {
   private const val KEY_MAX_FPS = "max_fps"
   private const val KEY_LAST_NON_LDQ_IME_ID = "last_non_ldq_ime_id"
   private const val KEY_HOST_RELAY_USER_MODIFIED = "host_relay_user_modified"
+  private const val KEY_NOTIFICATION_AUTO_PROMPTED = "notification_auto_prompted"
+
+  fun hasPromptedNotificationPermission(context: Context): Boolean {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(KEY_NOTIFICATION_AUTO_PROMPTED, false)
+  }
+
+  fun markNotificationPermissionPrompted(context: Context, prompted: Boolean = true) {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (prefs.getBoolean(KEY_NOTIFICATION_AUTO_PROMPTED, false) != prompted) {
+      prefs.edit().putBoolean(KEY_NOTIFICATION_AUTO_PROMPTED, prompted).apply()
+    }
+  }
 
   fun isHostRelayUserModified(context: Context): Boolean {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -548,6 +562,7 @@ fun summarizeAndroidHostPermissions(
   val flags = buildList {
     add(uiState.accessibilityReady)
     add(uiState.overlayReady)
+    add(uiState.notificationsEnabled)
     add(uiState.writeSettingsGranted)
     if (hasAllFilesRow) add(uiState.storageAllFilesGranted)
     add(imeReady)
@@ -559,6 +574,7 @@ fun summarizeAndroidHostPermissions(
       add(if (uiState.accessibilityNeedsRestart) "无障碍已失效" else "无障碍")
     }
     if (!uiState.overlayReady) add("悬浮窗")
+    if (!uiState.notificationsEnabled) add("通知权限")
     if (!uiState.writeSettingsGranted) add("亮度权限")
     if (hasAllFilesRow && !uiState.storageAllFilesGranted) add("文件访问")
     if (!imeReady) add("远程输入法")
@@ -576,6 +592,7 @@ fun summarizeAndroidHostPermissions(
   val missingCriticalCount = listOf(
     !uiState.accessibilityReady && uiState.configuredMode == AndroidHostMode.REMOTE_CONTROL,
     !uiState.overlayReady,
+    !uiState.notificationsEnabled,
   ).count { it }
   return AndroidHostPermissionSummary(
     grantedCount = grantedCount,

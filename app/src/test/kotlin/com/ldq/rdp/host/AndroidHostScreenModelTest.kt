@@ -63,21 +63,31 @@ class AndroidHostScreenModelTest {
       imeEnabled = true,
       imeSelected = false,
       overlayReady = true,
+      notificationsEnabled = true,
       writeSettingsGranted = true,
       storageAllFilesGranted = true,
     )
     val allReady = summarizeAndroidHostPermissions(allReadyState, sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    assertEquals(5, allReady.grantedCount)
-    assertEquals(5, allReady.totalCount)
+    assertEquals(6, allReady.grantedCount)
+    assertEquals(6, allReady.totalCount)
     assertEquals(0, allReady.missingCriticalCount)
     assertFalse(allReady.shouldAutoExpand)
     assertTrue(allReady.summaryLine.contains("输入法已启用"))
+
+    val missingNotifications = summarizeAndroidHostPermissions(
+      allReadyState.copy(notificationsEnabled = false),
+      sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+    )
+    assertEquals(5, missingNotifications.grantedCount)
+    assertEquals(1, missingNotifications.missingCriticalCount)
+    assertTrue(missingNotifications.shouldAutoExpand)
+    assertTrue(missingNotifications.summaryLine.contains("通知权限"))
 
     val missingA11yRemote = summarizeAndroidHostPermissions(
       allReadyState.copy(accessibilityReady = false, autoDegradedFromControl = true),
       sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
     )
-    assertEquals(4, missingA11yRemote.grantedCount)
+    assertEquals(5, missingA11yRemote.grantedCount)
     assertEquals(1, missingA11yRemote.missingCriticalCount)
     assertTrue(missingA11yRemote.shouldAutoExpand)
     assertTrue(missingA11yRemote.summaryLine.contains("无障碍"))
@@ -103,8 +113,8 @@ class AndroidHostScreenModelTest {
       allReadyState,
       sdkInt = Build.VERSION_CODES.Q,
     )
-    assertEquals(4, android10Count.grantedCount)
-    assertEquals(4, android10Count.totalCount)
+    assertEquals(5, android10Count.grantedCount)
+    assertEquals(5, android10Count.totalCount)
   }
 
   @Test
@@ -216,7 +226,7 @@ class AndroidHostScreenModelTest {
       uiState = degradedCrashed,
       sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
     )
-    assertEquals(5, summary.totalCount)
+    assertEquals(6, summary.totalCount)
     assertTrue(summary.summaryLine.contains("无障碍已失效"))
     assertTrue(summary.shouldAutoExpand)
 
@@ -228,5 +238,12 @@ class AndroidHostScreenModelTest {
     assertFalse(healthy.accessibilityNeedsRestart)
     assertEquals("", healthy.hostToken)
     assertEquals("token-1234567890", healthy.copy(hostToken = "token-1234567890").hostToken)
+  }
+
+  @Test
+  fun testShouldUseDefaultDisplayCaptureConfigFromAndroid14() {
+    assertFalse(AndroidHostCoordinator.shouldUseDefaultDisplayCaptureConfig(Build.VERSION_CODES.TIRAMISU))
+    assertTrue(AndroidHostCoordinator.shouldUseDefaultDisplayCaptureConfig(Build.VERSION_CODES.UPSIDE_DOWN_CAKE))
+    assertTrue(AndroidHostCoordinator.shouldUseDefaultDisplayCaptureConfig(Build.VERSION_CODES.VANILLA_ICE_CREAM))
   }
 }

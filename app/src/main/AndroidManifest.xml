@@ -93,6 +93,10 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <receiver
+            android:name=".host.AndroidHostNotificationReceiver"
+            android:exported="false" />
+
         <service
             android:name=".host.AndroidHostStandbyService"
             android:exported="false"

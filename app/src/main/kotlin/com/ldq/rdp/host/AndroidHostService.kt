@@ -266,6 +266,7 @@ class AndroidHostService : Service() {
             )
           }
           AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
+          AndroidHostTunnelController.triggerStatusRefreshNow()
           val latestState = AndroidHostCoordinator.uiState.value
           if (latestState.configuredMode == AndroidHostMode.REMOTE_CONTROL && !latestState.accessibilityReady) {
             val warnMsg = if (latestState.accessibilityNeedsRestart) {
@@ -288,6 +289,7 @@ class AndroidHostService : Service() {
             it.copy(streaming = false, audioCapturing = false)
           }
           AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
+          AndroidHostTunnelController.triggerStatusRefreshNow()
           val latestSettings = AndroidHostCoordinator.settings.value
           if (hadActiveStreamBeforeDisconnect && !latestSettings.keepStandby && !stopping) {
             Log.i(TAG, "Keep-standby disabled; releasing MediaProjection session after disconnect")
@@ -436,6 +438,12 @@ class AndroidHostService : Service() {
 
     inputTranslator?.resetTransientState()
     inputTranslator = null
+  }
+
+  internal fun requestStopFromNotification() {
+    mainHandler.post {
+      shutdownSelf()
+    }
   }
 
   private fun shutdownSelf() {

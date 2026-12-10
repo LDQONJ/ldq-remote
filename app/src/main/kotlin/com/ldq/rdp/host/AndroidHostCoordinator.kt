@@ -1,9 +1,15 @@
 package com.ldq.rdp.host
 
 import android.Manifest
+import android.app.Activity
+import android.app.NotificationManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
@@ -76,6 +82,80 @@ object AndroidHostCoordinator {
     return runCatching { pm.isIgnoringBatteryOptimizations(context.applicationContext.packageName) }.getOrDefault(true)
   }
 
+  fun areNotificationsEnabled(context: Context): Boolean {
+    val appCtx = context.applicationContext
+    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    val sysEnabled = runCatching { nm?.areNotificationsEnabled() ?: true }.getOrDefault(true)
+    if (!sysEnabled) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      return appCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+    return true
+  }
+
+  fun needsPostNotificationsRuntimePermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+    return context.applicationContext.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+      PackageManager.PERMISSION_GRANTED
+  }
+
+  fun findHostActivity(context: Context?): Activity? {
+    var cur = context
+    while (cur is ContextWrapper) {
+      if (cur is Activity) return cur
+      cur = cur.baseContext
+    }
+    return cur as? Activity
+  }
+
+  fun canAutoPromptNotificationPermission(context: Context): Boolean {
+    if (!needsPostNotificationsRuntimePermission(context)) return false
+    if (!AndroidHostPreferences.hasPromptedNotificationPermission(context)) return true
+    val activity = findHostActivity(context) ?: return false
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+  }
+
+  fun onNotificationPermissionResult(context: Context) {
+    val appCtx = context.applicationContext
+    refreshCapabilities(appCtx)
+    if (areNotificationsEnabled(appCtx)) {
+      AndroidHostTunnelController.refreshNotificationIfNeeded(appCtx, force = true)
+    }
+  }
+
+  fun openAppNotificationSettings(context: Context, fallback: () -> Unit) {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+      }
+    } else {
+      Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}"),
+      )
+    }
+    runCatching {
+      context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure { fallback() }
+  }
+
+  internal fun shouldUseDefaultDisplayCaptureConfig(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
+  fun createEntireScreenCaptureIntent(context: Context): Intent {
+    val mpm = context.applicationContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+    return if (shouldUseDefaultDisplayCaptureConfig()) {
+      runCatching {
+        mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+      }.getOrElse {
+        mpm.createScreenCaptureIntent()
+      }
+    } else {
+      mpm.createScreenCaptureIntent()
+    }
+  }
+
   fun refreshCapabilities(context: Context) {
     val appCtx = context.applicationContext
     AndroidHostImeService.recordCurrentNonLdqImeIfApplicable(appCtx)
@@ -85,6 +165,7 @@ object AndroidHostCoordinator {
     val imeEnabled = AndroidHostImeService.isImeEnabled(appCtx)
     val imeSelected = AndroidHostImeService.isImeSelected(appCtx)
     val overlayReady = Settings.canDrawOverlays(appCtx)
+    val notificationsEnabled = areNotificationsEnabled(appCtx)
     val writeSettings = runCatching { Settings.System.canWrite(appCtx) }.getOrDefault(false)
     val storageAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
@@ -110,6 +191,7 @@ object AndroidHostCoordinator {
         imeEnabled = imeEnabled,
         imeSelected = imeSelected,
         overlayReady = overlayReady,
+        notificationsEnabled = notificationsEnabled,
         writeSettingsGranted = writeSettings,
         storageAllFilesGranted = storageAllFiles,
         audioPermissionGranted = audioGranted,
@@ -342,6 +424,20 @@ object AndroidHostCoordinator {
   fun kickController(sessionId: String) {
     val ctx = appContext ?: return
     ioScope.launch { AndroidHostTunnelController.kickControllerNow(ctx, sessionId) }
+  }
+
+  fun disconnectAllFromNotification(context: Context, onComplete: () -> Unit = {}) {
+    val appCtx = context.applicationContext
+    initialize(appCtx)
+    ioScope.launch {
+      try {
+        AndroidHostTunnelController.disconnectAllControllersNow(appCtx)
+        activeService?.requestStopFromNotification()
+        AndroidHostTunnelController.refreshNotificationIfNeeded(appCtx, force = true)
+      } finally {
+        onComplete()
+      }
+    }
   }
 
   internal fun bindService(svc: AndroidHostService) {

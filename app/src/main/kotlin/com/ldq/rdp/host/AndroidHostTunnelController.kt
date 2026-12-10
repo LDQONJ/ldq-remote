@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import com.ldq.rdp.R
 import com.ldq.rdp.data.ProfileRepository
@@ -22,6 +23,7 @@ import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.HostPendingUnpair
 import com.ldq.rdp.tunnel.HostStartResult
 import com.ldq.rdp.tunnel.HostStreamConsentEvent
+import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.MainActivity
 import java.io.File
@@ -41,10 +43,11 @@ import kotlinx.coroutines.launch
  */
 internal object AndroidHostTunnelController {
   private const val TAG = "AndroidHostTunnelCtrl"
-  const val HOST_CHANNEL_ID = "ldq_android_host"
-  const val HOST_NOTIFICATION_ID = 1043
-  const val CONSENT_CHANNEL_ID = "ldq_android_host_consent"
-  const val CONSENT_NOTIFICATION_ID = 1044
+    const val HOST_CHANNEL_ID = "ldq_android_host"
+    const val HOST_NOTIFICATION_ID = 1043
+    const val CONSENT_CHANNEL_ID = "ldq_android_host_consent"
+    const val CONSENT_NOTIFICATION_ID = 1044
+    private const val LDQ_BRAND_BLUE = 0xFF0078FF.toInt()
   private const val STANDBY_HEARTBEAT_INTERVAL_SEC = 25
   private const val ACTIVE_HEARTBEAT_INTERVAL_SEC = 12
   private const val ACTIVE_POLL_INTERVAL_MS = 1200L
@@ -66,6 +69,7 @@ internal object AndroidHostTunnelController {
   @Volatile private var uiVisible: Boolean = false
   @Volatile private var lastNotifSignature: String = ""
   @Volatile private var currentNotifOwner: NotificationOwner? = null
+  @Volatile private var lastActiveCallerName: String = ""
 
   private var statusPollJob: Job? = null
   private var consentPollJob: Job? = null
@@ -418,6 +422,24 @@ internal object AndroidHostTunnelController {
     }
   }
 
+  fun disconnectAllControllersNow(context: Context) {
+    val h = currentHandle()
+    lastActiveCallerName = ""
+    if (h > 0L) {
+      val currentControllers = AndroidHostCoordinator.uiState.value.controllers
+        .ifEmpty { tunnelManager.getHostStatus(h).getOrNull()?.controllers.orEmpty() }
+      currentControllers.forEach { ctrl ->
+        if (ctrl.sessionId.isNotBlank()) {
+          tunnelManager.hostKickController(h, ctrl.sessionId)
+        }
+      }
+    }
+    AndroidHostCoordinator.publishState {
+      it.copy(controllers = emptyList(), awaitingConsentFrom = "", streaming = false, lastError = "")
+    }
+    refreshNotificationIfNeeded(context.applicationContext, force = true)
+  }
+
   fun buildHostNotification(context: Context, detailOverride: String? = null): Notification {
     val appCtx = context.applicationContext
     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -435,7 +457,7 @@ internal object AndroidHostTunnelController {
       )
     }
     val state = AndroidHostCoordinator.uiState.value
-    val detail = detailOverride ?: computeNotificationText(state)
+    val isWatching = detailOverride == null && isHostWatchingActive(state)
     val openIntent = Intent(appCtx, MainActivity::class.java).apply {
       putExtra(MainActivity.EXTRA_OPEN_ANDROID_HOST, true)
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -447,19 +469,51 @@ internal object AndroidHostTunnelController {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val builder = NotificationCompat.Builder(appCtx, HOST_CHANNEL_ID)
-      .setSmallIcon(R.drawable.ic_launcher_foreground)
-      .setContentTitle(
-        when {
-          state.hasMediaProjection -> "LDQ 远程 · 屏幕共享已就绪"
-          state.standbyPausedLocked -> "LDQ 远程 · 锁屏休眠中"
-          else -> "LDQ 远程 · 在线待机中"
-        },
-      )
-      .setContentText(detail)
+      .setSmallIcon(R.drawable.ic_stat_ldq_logo)
+      .setColor(LDQ_BRAND_BLUE)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setSilent(true)
       .setContentIntent(openPi)
+
+    if (isWatching) {
+      val watchingText = formatHostWatchingNotificationText(
+        controllers = state.controllers,
+        streaming = state.streaming,
+        fallbackCaller = state.awaitingConsentFrom.ifBlank { lastActiveCallerName },
+      )
+      val disconnectIntent = Intent(appCtx, AndroidHostNotificationReceiver::class.java).apply {
+        action = AndroidHostNotificationReceiver.ACTION_DISCONNECT_ACTIVE_CONTROLLERS
+      }
+      val disconnectPi = PendingIntent.getBroadcast(
+        appCtx,
+        1047,
+        disconnectIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val watchingViews = RemoteViews(appCtx.packageName, R.layout.notif_host_watching).apply {
+        setTextViewText(R.id.notif_watching_text, watchingText)
+        setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPi)
+      }
+      builder
+        .setContentTitle(watchingText)
+        .setContentText("点击打开本机被控管理")
+        .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+        .setCustomContentView(watchingViews)
+        .setCustomBigContentView(watchingViews)
+      return builder.build()
+    }
+
+    val detail = detailOverride ?: computeNotificationText(state)
+    builder
+      .setContentTitle(
+        when {
+          state.hasMediaProjection -> "LDQ远程 · 已获录屏授权"
+          state.standbyPausedLocked -> "LDQ远程 · 锁屏休眠中"
+          else -> "LDQ远程 · 在线"
+        },
+      )
+      .setContentText(detail)
 
     if (state.hasMediaProjection) {
       val stopIntent = Intent(appCtx, AndroidHostService::class.java).apply {
@@ -471,7 +525,7 @@ internal object AndroidHostTunnelController {
         stopIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-      builder.addAction(0, "停止共享", stopPi)
+      builder.addAction(0, "关闭授权", stopPi)
     } else {
       val stopStandbyIntent = Intent(appCtx, AndroidHostStandbyService::class.java).apply {
         action = AndroidHostStandbyService.ACTION_USER_STOP_STANDBY
@@ -482,7 +536,7 @@ internal object AndroidHostTunnelController {
         stopStandbyIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-      builder.addAction(0, "下线待机", stopStandbyPi)
+      builder.addAction(0, "关闭在线", stopStandbyPi)
     }
     return builder.build()
   }
@@ -491,8 +545,16 @@ internal object AndroidHostTunnelController {
     val appCtx = context.applicationContext
     val state = AndroidHostCoordinator.uiState.value
     val owner = currentNotifOwner ?: return
-    val text = computeNotificationText(state)
-    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.streaming}|$text"
+    val text = if (isHostWatchingActive(state)) {
+      formatHostWatchingNotificationText(
+        controllers = state.controllers,
+        streaming = state.streaming,
+        fallbackCaller = state.awaitingConsentFrom.ifBlank { lastActiveCallerName },
+      )
+    } else {
+      computeNotificationText(state)
+    }
+    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.streaming}|${isHostWatchingActive(state)}|$text"
     synchronized(lock) {
       if (!force && sig == lastNotifSignature) {
         return
@@ -500,23 +562,18 @@ internal object AndroidHostTunnelController {
       lastNotifSignature = sig
     }
     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(HOST_NOTIFICATION_ID, buildHostNotification(appCtx, text))
+    nm.notify(HOST_NOTIFICATION_ID, buildHostNotification(appCtx))
   }
 
   private fun computeNotificationText(state: AndroidHostUiState): String {
     val modeLabel = when {
-      state.accessibilityNeedsRestart && state.configuredMode == AndroidHostMode.REMOTE_CONTROL -> "仅共享(无障碍掉线)"
+      state.accessibilityNeedsRestart && state.configuredMode == AndroidHostMode.REMOTE_CONTROL -> "仅共享(无障碍失效)"
       else -> state.effectiveMode.label
     }
     return when {
-      state.controllers.isNotEmpty() -> {
-        val names = state.controllers.joinToString("、") { it.deviceName.ifBlank { "未知控制端" } }
-        "[$modeLabel] 已连接：$names"
-      }
-      state.streaming -> "[$modeLabel] 正在共享本机屏幕"
-      state.hasMediaProjection -> "[$modeLabel] 共享待机中 · 下次重连免弹窗"
+      state.hasMediaProjection -> "[$modeLabel] 已提前授权录屏 · 下次连接免弹窗"
       state.standbyPausedLocked -> "已锁屏暂停在线（解锁自动恢复）"
-      else -> "[$modeLabel] 轻待机在线 · 连入时再申请录屏"
+      else -> "[$modeLabel] 亮屏在线中 · 收到连接时将请求录屏授权"
     }
   }
 
@@ -617,6 +674,12 @@ internal object AndroidHostTunnelController {
         statusRes.onSuccess { st ->
           consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
           consumePendingUnpairsIfNeeded(appCtx, st.pendingUnpairs, handle)
+          val firstControllerName = st.controllers.firstOrNull()?.deviceName?.trim().orEmpty()
+          if (firstControllerName.isNotEmpty()) {
+            lastActiveCallerName = firstControllerName
+          } else if (st.controllers.isEmpty() && !AndroidHostCoordinator.uiState.value.streaming) {
+            lastActiveCallerName = ""
+          }
           AndroidHostCoordinator.publishState { prev ->
             prev.copy(
               running = st.running,
@@ -688,6 +751,7 @@ internal object AndroidHostTunnelController {
         }
         lifecycleCore.setActiveConsentRequest(ev.reqId)
         val caller = ev.clientName.ifBlank { "已配对控制端" }
+        lastActiveCallerName = caller
         AndroidHostCoordinator.publishState { it.copy(awaitingConsentFrom = caller) }
         showConsentPromptNotification(appCtx, ev.reqId, caller)
         AndroidHostProjectionPromptActivity.launch(appCtx, ev.reqId, caller)
@@ -726,7 +790,8 @@ internal object AndroidHostTunnelController {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val notif = NotificationCompat.Builder(appCtx, CONSENT_CHANNEL_ID)
-      .setSmallIcon(R.drawable.ic_launcher_foreground)
+      .setSmallIcon(R.drawable.ic_stat_ldq_logo)
+      .setColor(LDQ_BRAND_BLUE)
       .setContentTitle("$callerName 请求查看本机屏幕")
       .setContentText("点击弹出系统屏幕共享授权窗口")
       .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -741,6 +806,10 @@ internal object AndroidHostTunnelController {
   fun dismissConsentNotification(context: Context) {
     val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     nm.cancel(CONSENT_NOTIFICATION_ID)
+  }
+
+  fun triggerStatusRefreshNow() {
+    pollWakeSignal.set(true)
   }
 
   private fun triggerImmediateStatusRefresh() {
@@ -802,5 +871,31 @@ internal object AndroidHostTunnelController {
       runCatching { appCtx.unregisterReceiver(receiver) }
     }
     wallpaperChangedReceiver = null
+  }
+}
+
+internal fun isHostWatchingActive(state: AndroidHostUiState): Boolean =
+  state.controllers.isNotEmpty() || state.streaming
+
+internal fun formatHostWatchingNotificationText(
+  controllers: List<RemoteControllerInfo>,
+  streaming: Boolean,
+  fallbackCaller: String = "",
+): String {
+  val names = controllers
+    .map { it.deviceName.trim() }
+    .filter { it.isNotEmpty() }
+    .distinct()
+  if (names.isNotEmpty()) {
+    return "${names.joinToString("、")} 正在查看本机屏幕"
+  }
+  val caller = fallbackCaller.trim()
+  if (caller.isNotEmpty()) {
+    return "$caller 正在查看本机屏幕"
+  }
+  return if (streaming || controllers.isNotEmpty()) {
+    "控制端 正在查看本机屏幕"
+  } else {
+    "正在查看本机屏幕"
   }
 }

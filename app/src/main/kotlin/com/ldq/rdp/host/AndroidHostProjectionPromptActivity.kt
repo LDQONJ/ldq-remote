@@ -3,7 +3,6 @@ package com.ldq.rdp.host
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -160,9 +159,8 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
 
   private fun launchScreenCapturePrompt() {
     promptLaunched = true
-    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     runCatching {
-      projectionLauncher.launch(mpm.createScreenCaptureIntent())
+      projectionLauncher.launch(AndroidHostCoordinator.createEntireScreenCaptureIntent(this))
     }.onFailure { err ->
       responded = true
       AndroidHostTunnelController.respondConsent(

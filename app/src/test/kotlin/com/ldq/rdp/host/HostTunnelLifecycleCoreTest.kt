@@ -2,6 +2,7 @@ package com.ldq.rdp.host
 
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.tunnel.HostStartResult
+import com.ldq.rdp.tunnel.RemoteControllerInfo
 import com.ldq.rdp.tunnel.TunnelBridge
 import com.ldq.rdp.tunnel.TunnelClientManager
 import java.util.concurrent.CopyOnWriteArrayList
@@ -258,5 +259,54 @@ class HostTunnelLifecycleCoreTest {
     assertTrue(bridge.activeHandles.isEmpty())
     assertFalse(readState().running)
     assertFalse(readState().hasMediaProjection)
+  }
+
+  @Test
+  fun hostWatchingNotificationTextFormatsControllerNamesAndDetectsActiveState() {
+    assertFalse(isHostWatchingActive(AndroidHostUiState()))
+    assertFalse(isHostWatchingActive(AndroidHostUiState(hasMediaProjection = true, standbyActive = true)))
+    assertTrue(isHostWatchingActive(AndroidHostUiState(streaming = true)))
+    assertTrue(
+      isHostWatchingActive(
+        AndroidHostUiState(
+          controllers = listOf(RemoteControllerInfo(sessionId = "s1", clientFp = "fp1", deviceName = "HUAWEI Mate")),
+        ),
+      ),
+    )
+
+    assertEquals(
+      "HUAWEI Mate 正在查看本机屏幕",
+      formatHostWatchingNotificationText(
+        controllers = listOf(RemoteControllerInfo(sessionId = "s1", clientFp = "fp1", deviceName = "HUAWEI Mate")),
+        streaming = true,
+      ),
+    )
+    assertEquals(
+      "HUAWEI Mate、Mac mini 正在查看本机屏幕",
+      formatHostWatchingNotificationText(
+        controllers = listOf(
+          RemoteControllerInfo(sessionId = "s1", clientFp = "fp1", deviceName = "HUAWEI Mate"),
+          RemoteControllerInfo(sessionId = "s2", clientFp = "fp2", deviceName = "Mac mini"),
+          RemoteControllerInfo(sessionId = "s3", clientFp = "fp3", deviceName = "HUAWEI Mate"),
+        ),
+        streaming = true,
+      ),
+    )
+    assertEquals(
+      "HUAWEI P70 正在查看本机屏幕",
+      formatHostWatchingNotificationText(
+        controllers = emptyList(),
+        streaming = true,
+        fallbackCaller = "HUAWEI P70",
+      ),
+    )
+    assertEquals(
+      "控制端 正在查看本机屏幕",
+      formatHostWatchingNotificationText(
+        controllers = emptyList(),
+        streaming = true,
+        fallbackCaller = "",
+      ),
+    )
   }
 }
