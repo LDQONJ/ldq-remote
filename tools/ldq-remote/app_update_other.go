@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 
 	tunnel "com.ldq/ldq-tunnel"
 )
@@ -168,6 +169,7 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 		cmd.Stdin = nil
 		cmd.Stdout = nil
 		cmd.Stderr = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
 			_ = os.RemoveAll(workDir)
 			return fmt.Errorf("启动 macOS 自更新脚本失败: %w", err)
@@ -176,10 +178,10 @@ func launchDarwinSelfUpdater(pkgKind, pkgPath, cleanupDir, hintAppDir string) er
 		return nil
 	}
 
-	// Launch detached root worker via a single administrator prompt; osascript returns immediately
-	// after spawning background nohup script so the GUI exits cleanly without hanging the prompt.
+	// Install & bootstrap a one-shot root LaunchDaemon inside the single administrator prompt so
+	// launchd PID 1 owns the updater independently of osascript/authtrampoline session teardown.
 	bootstrapPath := filepath.Join(workDir, "launch-root.sh")
-	bootstrapBody := fmt.Sprintf("#!/bin/bash\n/usr/bin/nohup /bin/bash %s </dev/null >/dev/null 2>&1 &\n", shellSingleQuote(scriptPath))
+	bootstrapBody := buildDarwinAdminBootstrapScript(scriptPath, logPath)
 	if err := os.WriteFile(bootstrapPath, []byte(bootstrapBody), 0o755); err != nil {
 		_ = os.RemoveAll(workDir)
 		return fmt.Errorf("写入提权引导脚本失败: %w", err)

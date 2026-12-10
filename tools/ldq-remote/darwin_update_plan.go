@@ -8,7 +8,70 @@ import (
 	"sync/atomic"
 )
 
+const (
+	darwinUpdaterLaunchdLabel = "com.ldq.remote.updater"
+	darwinUpdaterPlistPath    = "/Library/LaunchDaemons/" + darwinUpdaterLaunchdLabel + ".plist"
+	darwinUpdaterStageDir     = "/Library/Caches/" + darwinUpdaterLaunchdLabel
+	darwinUpdaterScriptPath   = darwinUpdaterStageDir + "/run-update.sh"
+)
+
 var updateRelaunchMinimized atomic.Bool
+
+func buildDarwinAdminBootstrapScript(scriptPath, logPath string) string {
+	cleanLog := strings.TrimSpace(logPath)
+	if cleanLog == "" {
+		cleanLog = "/Library/Logs/ldq-remote/update.log"
+	}
+	escapedLog := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+	).Replace(cleanLog)
+
+	var b strings.Builder
+	b.WriteString("#!/bin/bash\n")
+	b.WriteString("set -e\n")
+	b.WriteString("SRC_SCRIPT=" + shellSingleQuote(scriptPath) + "\n")
+	b.WriteString("UPD_ROOT=" + shellSingleQuote(darwinUpdaterStageDir) + "\n")
+	b.WriteString("DST_SCRIPT=" + shellSingleQuote(darwinUpdaterScriptPath) + "\n")
+	b.WriteString("PLIST_PATH=" + shellSingleQuote(darwinUpdaterPlistPath) + "\n")
+	b.WriteString("LOG_FILE=" + shellSingleQuote(cleanLog) + "\n")
+	b.WriteString(`/bin/mkdir -p "$UPD_ROOT" "$(/usr/bin/dirname "$LOG_FILE")"
+/bin/chmod 755 "$UPD_ROOT"
+/bin/cp -f "$SRC_SCRIPT" "$DST_SCRIPT"
+/bin/chmod 755 "$DST_SCRIPT"
+/usr/sbin/chown root:wheel "$DST_SCRIPT"
+/bin/cat > "$PLIST_PATH" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>` + darwinUpdaterLaunchdLabel + `</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>` + darwinUpdaterScriptPath + `</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>` + escapedLog + `</string>
+  <key>StandardErrorPath</key>
+  <string>` + escapedLog + `</string>
+</dict>
+</plist>
+EOF
+/bin/chmod 644 "$PLIST_PATH"
+/usr/sbin/chown root:wheel "$PLIST_PATH"
+/bin/launchctl bootout system/` + darwinUpdaterLaunchdLabel + ` >/dev/null 2>&1 || true
+/bin/launchctl bootstrap system "$PLIST_PATH"
+`)
+	return b.String()
+}
 
 func classifyDarwinUpdatePackage(path string) string {
 	lower := strings.ToLower(strings.TrimSpace(path))
@@ -114,16 +177,30 @@ func buildDarwinSelfUpdateScript(plan darwinUpdatePlan, workDir string) string {
 exec >>"$LOG_FILE" 2>&1
 echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') ldq-remote macOS self-update start kind=$PKG_KIND target=$TARGET_APP ==="
 
-MNT_DIR="$WORK_DIR/mnt"
-EXTRACT_DIR="$WORK_DIR/extract"
-STAGE_APP="$WORK_DIR/staged.app"
+STAGE_WORK="$WORK_DIR"
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+  STAGE_WORK="/private/tmp/ldq-remote-upd-run.$$"
+  /bin/rm -rf "$STAGE_WORK"
+  /bin/mkdir -p "$STAGE_WORK"
+  /bin/chmod 755 "$STAGE_WORK"
+fi
+MNT_DIR="$STAGE_WORK/mnt"
+EXTRACT_DIR="$STAGE_WORK/extract"
+STAGE_APP="$STAGE_WORK/staged.app"
 MOUNTED=0
 
 cleanup() {
   if [ "$MOUNTED" = "1" ]; then
     /usr/bin/hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
   fi
-  [ -n "$WORK_DIR" ] && /bin/rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    /bin/rm -f ` + shellSingleQuote(darwinUpdaterPlistPath) + ` >/dev/null 2>&1 || true
+    /bin/rm -rf ` + shellSingleQuote(darwinUpdaterStageDir) + ` >/dev/null 2>&1 || true
+  fi
+  if [ -n "${STAGE_WORK:-}" ] && [ "$STAGE_WORK" != "/" ] && [ "$STAGE_WORK" != "$WORK_DIR" ]; then
+    /bin/rm -rf "$STAGE_WORK" >/dev/null 2>&1 || true
+  fi
+  [ -n "$WORK_DIR" ] && [ "$WORK_DIR" != "/" ] && /bin/rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
   if [ -n "$CLEANUP_DIR" ] && [ "$CLEANUP_DIR" != "/" ]; then
     /bin/rm -rf "$CLEANUP_DIR" >/dev/null 2>&1 || true
   fi
@@ -176,6 +253,15 @@ if /usr/bin/pgrep -x "ldq-remote-service" >/dev/null 2>&1; then
 fi
 
 # 1) Stage / verify payload BEFORE stopping live services or touching existing .app.
+EFFECTIVE_PKG="$PKG_PATH"
+if [ "$STAGE_WORK" != "$WORK_DIR" ] && [ -f "$PKG_PATH" ]; then
+  EFFECTIVE_PKG="$STAGE_WORK/$(/usr/bin/basename "$PKG_PATH")"
+  if ! /bin/cp -f "$PKG_PATH" "$EFFECTIVE_PKG"; then
+    echo "ERROR: failed copying update payload from $PKG_PATH to $EFFECTIVE_PKG"
+    exit 1
+  fi
+fi
+
 FOUND_APP=""
 FOUND_PKG=""
 case "$PKG_KIND" in
@@ -184,8 +270,8 @@ case "$PKG_KIND" in
     ;;
   dmg)
     /bin/mkdir -p "$MNT_DIR"
-    if ! /usr/bin/hdiutil attach "$PKG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR" >/dev/null; then
-      echo "ERROR: failed to mount dmg $PKG_PATH"
+    if ! /usr/bin/hdiutil attach "$EFFECTIVE_PKG" -nobrowse -readonly -mountpoint "$MNT_DIR" >/dev/null; then
+      echo "ERROR: failed to mount dmg $EFFECTIVE_PKG"
       exit 1
     fi
     MOUNTED=1
@@ -196,14 +282,14 @@ case "$PKG_KIND" in
     ;;
   tar_gz)
     /bin/mkdir -p "$EXTRACT_DIR"
-    if ! /usr/bin/tar -xzf "$PKG_PATH" -C "$EXTRACT_DIR"; then
-      echo "ERROR: failed to extract tar.gz $PKG_PATH"
+    if ! /usr/bin/tar -xzf "$EFFECTIVE_PKG" -C "$EXTRACT_DIR"; then
+      echo "ERROR: failed to extract tar.gz $EFFECTIVE_PKG"
       exit 1
     fi
     FOUND_APP="$(find_app_bundle "$EXTRACT_DIR" || true)"
     ;;
   pkg)
-    FOUND_PKG="$PKG_PATH"
+    FOUND_PKG="$EFFECTIVE_PKG"
     ;;
   *)
     echo "ERROR: unsupported macOS package kind $PKG_KIND"
@@ -375,6 +461,12 @@ fi
 
 # 7) Relaunch desktop GUI in console user's Aqua session matching pre-update tray/window state.
 if [ -d "$FINAL_APP" ]; then
+  if [ -z "$CONSOLE_UID" ]; then
+    C_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")"
+    if [ -n "$C_USER" ] && [ "$C_USER" != "root" ] && [ "$C_USER" != "loginwindow" ]; then
+      CONSOLE_UID="$(/usr/bin/id -u "$C_USER" 2>/dev/null || echo "")"
+    fi
+  fi
   /bin/sleep 0.25
   OPEN_ARGS=("-n" "$FINAL_APP")
   if [ "$WAS_MINIMIZED" = "1" ]; then

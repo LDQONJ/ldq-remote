@@ -362,6 +362,10 @@ func TestSelectManifestTargetAndAssetForDarwin(t *testing.T) {
 			"arm64": {
 				Version: "0.2.1",
 				Tag:     "darwin-v0.2.1",
+				Setup: &UpdateAsset{
+					Name: "ldq-remote-v0.2.1-darwin-arm64.pkg",
+					URL:  "https://example.invalid/ldq-remote-v0.2.1-darwin-arm64.pkg",
+				},
 				DMG: &UpdateAsset{
 					Name: "ldq-remote-v0.2.1-darwin-arm64.dmg",
 					URL:  "https://example.invalid/ldq-remote-v0.2.1-darwin-arm64.dmg",
@@ -377,9 +381,13 @@ func TestSelectManifestTargetAndAssetForDarwin(t *testing.T) {
 	if !ok || tgt.Version != "0.2.1" {
 		t.Fatalf("selectManifestTargetForOS(darwin/arm64) failed: ok=%v tgt=%+v", ok, tgt)
 	}
-	asset := selectPlatformUpdateAsset(tgt, "darwin", "portable")
-	if asset == nil || !strings.HasSuffix(asset.Name, ".dmg") {
-		t.Fatalf("expected darwin asset selection to prefer DMG, got %+v", asset)
+	portableAsset := selectPlatformUpdateAsset(tgt, "darwin", "portable")
+	if portableAsset == nil || !strings.HasSuffix(portableAsset.Name, ".dmg") {
+		t.Fatalf("expected darwin portable asset selection to prefer DMG, got %+v", portableAsset)
+	}
+	installerAsset := selectPlatformUpdateAsset(tgt, "darwin", "installer")
+	if installerAsset == nil || !strings.HasSuffix(installerAsset.Name, ".pkg") {
+		t.Fatalf("expected darwin /Applications installer asset selection to prefer PKG, got %+v", installerAsset)
 	}
 }
 
@@ -443,9 +451,24 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		`codesign --verify --deep --strict`,
 		`service sync-installed -notify-updating=false -start="$START_FLAG"`,
 		`/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/env -u TMPDIR /usr/bin/open "${OPEN_ARGS[@]}"`,
+		`STAGE_WORK="/private/tmp/ldq-remote-upd-run.$$"`,
+		darwinUpdaterPlistPath,
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected generated update script to contain %q", needle)
+		}
+	}
+
+	boot := buildDarwinAdminBootstrapScript("/tmp/work/run-update.sh", "/Library/Logs/ldq-remote/update.log")
+	for _, needle := range []string{
+		darwinUpdaterPlistPath,
+		darwinUpdaterScriptPath,
+		`/bin/launchctl bootout system/` + darwinUpdaterLaunchdLabel,
+		`/bin/launchctl bootstrap system "$PLIST_PATH"`,
+		`<string>/Library/Logs/ldq-remote/update.log</string>`,
+	} {
+		if !strings.Contains(boot, needle) {
+			t.Fatalf("expected generated bootstrap script to contain %q", needle)
 		}
 	}
 }

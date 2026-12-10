@@ -429,6 +429,10 @@ func selectManifestTargetForOS(manifest UpdateManifest, goos, arch string) (Wind
 
 func selectPlatformUpdateAsset(target WindowsManifestTarget, goos, installMode string) *UpdateAsset {
 	if strings.ToLower(strings.TrimSpace(goos)) == "darwin" {
+		if strings.EqualFold(strings.TrimSpace(installMode), "installer") &&
+			target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
+			return target.Setup
+		}
 		if target.DMG != nil && strings.TrimSpace(target.DMG.URL) != "" {
 			return target.DMG
 		}
