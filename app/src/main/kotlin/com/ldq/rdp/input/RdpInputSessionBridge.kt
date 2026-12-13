@@ -2,6 +2,8 @@ package com.ldq.rdp.input
 
 import android.view.KeyEvent
 import com.ldq.rdp.rdp.RdpEngine
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,6 +14,41 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object RdpInputSessionBridge {
   private const val MAX_LOG_ENTRIES = 24
+  internal const val DEFAULT_REPEAT_INITIAL_DELAY_MS = 400L
+  internal const val FALLBACK_REPEAT_INITIAL_DELAY_MS = 650L
+  internal const val DEFAULT_REPEAT_INTERVAL_MS = 50L
+
+  internal interface RepeatTaskHandle {
+    fun cancel()
+  }
+
+  internal fun interface RepeatScheduler {
+    fun schedule(delayMs: Long, action: Runnable): RepeatTaskHandle
+  }
+
+  private class DefaultRepeatScheduler : RepeatScheduler {
+    private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+      Thread(runnable, "ldq-physical-key-repeat").apply { isDaemon = true }
+    }
+
+    override fun schedule(delayMs: Long, action: Runnable): RepeatTaskHandle {
+      val future = executor.schedule(action, delayMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+      return object : RepeatTaskHandle {
+        override fun cancel() {
+          future.cancel(false)
+        }
+      }
+    }
+  }
+
+  private data class ActiveRepeatState(
+    val keyCode: Int,
+    val scancode: RdpScancode,
+    val generation: Long,
+    val sourceTag: String,
+    val engine: RdpEngine,
+    var taskHandle: RepeatTaskHandle? = null,
+  )
 
   internal data class PhysicalKeyInput(
     val keyCode: Int,
@@ -89,6 +126,46 @@ object RdpInputSessionBridge {
   private val syntheticModifiers = mutableSetOf<Int>()
   private val suppressedUpKeys = mutableSetOf<Int>()
   private var pendingCtrlAltRelease = false
+  private var activeRepeat: ActiveRepeatState? = null
+  private var repeatGeneration: Long = 0L
+  private val defaultRepeatScheduler: RepeatScheduler = DefaultRepeatScheduler()
+  private var repeatScheduler: RepeatScheduler = defaultRepeatScheduler
+  private var a11yRepeatInitialDelayMs: Long = DEFAULT_REPEAT_INITIAL_DELAY_MS
+  private var fallbackRepeatInitialDelayMs: Long = FALLBACK_REPEAT_INITIAL_DELAY_MS
+  private var repeatIntervalMs: Long = DEFAULT_REPEAT_INTERVAL_MS
+
+  internal fun configureRepeatForTest(
+    scheduler: RepeatScheduler = defaultRepeatScheduler,
+    a11yInitialDelayMs: Long = DEFAULT_REPEAT_INITIAL_DELAY_MS,
+    fallbackInitialDelayMs: Long = FALLBACK_REPEAT_INITIAL_DELAY_MS,
+    intervalMs: Long = DEFAULT_REPEAT_INTERVAL_MS,
+  ) {
+    val cancelHandle: RepeatTaskHandle?
+    synchronized(lock) {
+      cancelHandle = cancelActiveRepeatLocked()
+      repeatScheduler = scheduler
+      a11yRepeatInitialDelayMs = a11yInitialDelayMs
+      fallbackRepeatInitialDelayMs = fallbackInitialDelayMs
+      repeatIntervalMs = intervalMs
+    }
+    cancelHandle?.cancel()
+  }
+
+  internal fun isRepeatableScancode(scancode: RdpScancode): Boolean {
+    if (WindowsScancodeMap.isModifier(scancode)) return false
+    if (WindowsScancodeMap.isLockKey(scancode)) return false
+    if (scancode.extended && scancode.code == 0x37) return false // PrtSc
+    if (!scancode.extended && scancode.code == 0x45) return false // Pause
+    if (scancode == WindowsScancodeMap.CTRL_BREAK_SCANCODE) return false
+    return true
+  }
+
+  private fun cancelActiveRepeatLocked(): RepeatTaskHandle? {
+    repeatGeneration += 1
+    val handle = activeRepeat?.taskHandle
+    activeRepeat = null
+    return handle
+  }
 
   private val _accessibilityServiceRunning = MutableStateFlow(false)
   val accessibilityServiceRunning: StateFlow<Boolean> = _accessibilityServiceRunning.asStateFlow()
@@ -114,6 +191,7 @@ object RdpInputSessionBridge {
   ) {
     val prevEngine: RdpEngine?
     val prevKeysToRelease: List<RdpScancode>
+    var repeatHandleToCancel: RepeatTaskHandle? = null
     synchronized(lock) {
       if (activeEngine != null && activeEngine !== engine && heldKeys.isNotEmpty()) {
         prevEngine = activeEngine
@@ -122,7 +200,11 @@ object RdpInputSessionBridge {
         heldKeyDeviceIds.clear()
         syntheticModifiers.clear()
         suppressedUpKeys.clear()
+        repeatHandleToCancel = cancelActiveRepeatLocked()
       } else {
+        if (activeEngine != null && activeEngine !== engine) {
+          repeatHandleToCancel = cancelActiveRepeatLocked()
+        }
         prevEngine = null
         prevKeysToRelease = emptyList()
       }
@@ -135,6 +217,7 @@ object RdpInputSessionBridge {
       onEmergencyReleaseCallback = onEmergencyRelease
       _accessibilityBypassed.value = false
     }
+    repeatHandleToCancel?.cancel()
     if (prevEngine != null && prevKeysToRelease.isNotEmpty()) {
       prevKeysToRelease.reversed().forEach { scancode ->
         prevEngine.sendKey(scancode, isDown = false)
@@ -146,10 +229,14 @@ object RdpInputSessionBridge {
   fun updateWindowFocus(hasFocus: Boolean) {
     val toRelease: List<RdpScancode>
     val engine: RdpEngine?
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       sessionHasFocus = hasFocus
       if (!hasFocus) {
         pendingCtrlAltRelease = false
+        repeatHandleToCancel = cancelActiveRepeatLocked()
+      } else {
+        repeatHandleToCancel = null
       }
       if (!hasFocus && heldKeys.isNotEmpty()) {
         toRelease = heldKeys.values.toList()
@@ -163,6 +250,7 @@ object RdpInputSessionBridge {
         engine = null
       }
     }
+    repeatHandleToCancel?.cancel()
     if (engine != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
         engine.sendKey(scancode, isDown = false)
@@ -174,10 +262,14 @@ object RdpInputSessionBridge {
   fun updateAccessibilityWindowFocus(focusedOnRdp: Boolean) {
     val toRelease: List<RdpScancode>
     val engine: RdpEngine?
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       accessibilityWindowFocused = focusedOnRdp
       if (!focusedOnRdp) {
         pendingCtrlAltRelease = false
+        repeatHandleToCancel = cancelActiveRepeatLocked()
+      } else {
+        repeatHandleToCancel = null
       }
       if (!focusedOnRdp && heldKeys.isNotEmpty()) {
         toRelease = heldKeys.values.toList()
@@ -191,6 +283,7 @@ object RdpInputSessionBridge {
         engine = null
       }
     }
+    repeatHandleToCancel?.cancel()
     if (engine != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
         engine.sendKey(scancode, isDown = false)
@@ -211,12 +304,14 @@ object RdpInputSessionBridge {
   fun setViewOnlyMode(enabled: Boolean) {
     val toRelease: List<RdpScancode>
     val engine: RdpEngine?
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       if (viewOnlyMode == enabled) return
       viewOnlyMode = enabled
       if (enabled) {
         pendingCtrlAltRelease = false
         _accessibilityBypassed.value = false
+        repeatHandleToCancel = cancelActiveRepeatLocked()
         if (heldKeys.isNotEmpty()) {
           toRelease = heldKeys.values.toList()
           heldKeys.clear()
@@ -229,10 +324,12 @@ object RdpInputSessionBridge {
           engine = null
         }
       } else {
+        repeatHandleToCancel = null
         toRelease = emptyList()
         engine = null
       }
     }
+    repeatHandleToCancel?.cancel()
     if (engine != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
         engine.sendKey(scancode, isDown = false)
@@ -249,8 +346,10 @@ object RdpInputSessionBridge {
 
   fun detachSession(engine: RdpEngine) {
     releaseAllModifiers()
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       if (activeEngine === engine) {
+        repeatHandleToCancel = cancelActiveRepeatLocked()
         activeEngine = null
         sessionInForeground = false
         sessionHasFocus = false
@@ -263,8 +362,11 @@ object RdpInputSessionBridge {
         suppressedUpKeys.clear()
         pendingCtrlAltRelease = false
         _accessibilityBypassed.value = false
+      } else {
+        repeatHandleToCancel = null
       }
     }
+    repeatHandleToCancel?.cancel()
   }
 
   fun notifyPointerInteraction() {
@@ -311,14 +413,21 @@ object RdpInputSessionBridge {
     val suppressed: Boolean
     val scancode: RdpScancode?
     val engine: RdpEngine?
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       pendingCtrlAltRelease = false
+      repeatHandleToCancel = if (activeRepeat?.keyCode == input.keyCode) {
+        cancelActiveRepeatLocked()
+      } else {
+        null
+      }
       suppressed = suppressedUpKeys.remove(input.keyCode)
       scancode = if (suppressed) null else heldKeys.remove(input.keyCode)
       heldKeyDeviceIds.remove(input.keyCode)
       syntheticModifiers.remove(input.keyCode)
       engine = activeEngine
     }
+    repeatHandleToCancel?.cancel()
     if (suppressed) return true
     if (scancode == null || engine == null) return false
     engine.sendKey(scancode, isDown = false)
@@ -359,6 +468,7 @@ object RdpInputSessionBridge {
     if (input.action == KeyEvent.ACTION_UP) {
       val ctrlAltTriggered: Boolean
       val ctrlAltReleaseList: List<RdpScancode>
+      val ctrlAltRepeatCancel: RepeatTaskHandle?
       synchronized(lock) {
         val isCtrlOrAltKey =
           input.keyCode in ModifierFamily.CTRL.keyCodes ||
@@ -366,6 +476,7 @@ object RdpInputSessionBridge {
         if (!input.isCanceled && pendingCtrlAltRelease && isCtrlOrAltKey) {
           pendingCtrlAltRelease = false
           ctrlAltTriggered = true
+          ctrlAltRepeatCancel = cancelActiveRepeatLocked()
           ctrlAltReleaseList = heldKeys.values.toList()
           heldKeys.keys
             .filter { it != input.keyCode }
@@ -378,9 +489,11 @@ object RdpInputSessionBridge {
             pendingCtrlAltRelease = false
           }
           ctrlAltTriggered = false
+          ctrlAltRepeatCancel = null
           ctrlAltReleaseList = emptyList()
         }
       }
+      ctrlAltRepeatCancel?.cancel()
       if (ctrlAltTriggered) {
         ctrlAltReleaseList.reversed().forEach { scancode ->
           engine.sendKey(scancode, isDown = false)
@@ -390,16 +503,35 @@ object RdpInputSessionBridge {
         return true
       }
 
-      val wasSuppressed = synchronized(lock) { suppressedUpKeys.remove(input.keyCode) }
+      val wasSuppressed: Boolean
+      val suppressedRepeatCancel: RepeatTaskHandle?
+      synchronized(lock) {
+        suppressedRepeatCancel = if (activeRepeat?.keyCode == input.keyCode) {
+          cancelActiveRepeatLocked()
+        } else {
+          null
+        }
+        wasSuppressed = suppressedUpKeys.remove(input.keyCode)
+      }
+      suppressedRepeatCancel?.cancel()
       if (wasSuppressed) {
         return true
       }
       val releaseList: List<RdpScancode>
       val scancode: RdpScancode
+      val upRepeatCancel: RepeatTaskHandle?
       synchronized(lock) {
+        upRepeatCancel = if (activeRepeat?.keyCode == input.keyCode) {
+          cancelActiveRepeatLocked()
+        } else {
+          null
+        }
         val resolved = heldKeys.remove(input.keyCode)
           ?: WindowsScancodeMap.fromAndroidKeyEvent(input.keyCode, isCtrlEffectivelyPressedLocked(input.metaState))
-          ?: return false
+          ?: run {
+            upRepeatCancel?.cancel()
+            return false
+          }
         scancode = resolved
         heldKeyDeviceIds.remove(input.keyCode)
         syntheticModifiers.remove(input.keyCode)
@@ -409,6 +541,7 @@ object RdpInputSessionBridge {
           emptyList()
         }
       }
+      upRepeatCancel?.cancel()
       recordKeyEvent(sourceTag, input.metaState, scancode, isDown = false)
       engine.sendKey(scancode, isDown = false)
       releaseList.forEach { mod -> engine.sendKey(mod, isDown = false) }
@@ -510,6 +643,9 @@ object RdpInputSessionBridge {
 
     val modsToPress: List<RdpScancode>
     var skipSelfPress = false
+    var repeatHandleToCancel: RepeatTaskHandle? = null
+    var newRepeatState: ActiveRepeatState? = null
+    var initialRepeatDelayMs = 0L
     synchronized(lock) {
       modsToPress = if (!WindowsScancodeMap.isModifier(scancode)) {
         collectMissingModifiersLocked(input.metaState, input.deviceId)
@@ -520,14 +656,45 @@ object RdpInputSessionBridge {
         }
         emptyList()
       }
+      val wasHeld = input.keyCode in heldKeys
       heldKeys[input.keyCode] = scancode
       heldKeyDeviceIds[input.keyCode] = input.deviceId
+
+      if (input.repeatCount > 0) {
+        // Native OS key-repeat events already drive this hold; stop software fallback timer.
+        if (activeRepeat?.keyCode == input.keyCode) {
+          repeatHandleToCancel = cancelActiveRepeatLocked()
+        }
+      } else if (!input.isCanceled && isRepeatableScancode(scancode)) {
+        val alreadyRepeatingSameKey = wasHeld && activeRepeat?.keyCode == input.keyCode
+        if (!alreadyRepeatingSameKey) {
+          repeatHandleToCancel = cancelActiveRepeatLocked()
+          val state = ActiveRepeatState(
+            keyCode = input.keyCode,
+            scancode = scancode,
+            generation = repeatGeneration,
+            sourceTag = sourceTag,
+            engine = engine,
+          )
+          activeRepeat = state
+          newRepeatState = state
+          initialRepeatDelayMs = if (sourceTag == "A11y") {
+            a11yRepeatInitialDelayMs
+          } else {
+            fallbackRepeatInitialDelayMs
+          }
+        }
+      }
     }
+    repeatHandleToCancel?.cancel()
 
     modsToPress.forEach { mod -> engine.sendKey(mod, isDown = true) }
     recordKeyEvent(sourceTag, input.metaState, scancode, isDown = true)
     if (!skipSelfPress) {
       engine.sendKey(scancode, isDown = true)
+    }
+    newRepeatState?.let { state ->
+      scheduleRepeatTick(state, initialRepeatDelayMs)
     }
     return true
   }
@@ -602,10 +769,79 @@ object RdpInputSessionBridge {
     )
   }
 
+  private fun scheduleRepeatTick(state: ActiveRepeatState, delayMs: Long) {
+    val schedulerToUse: RepeatScheduler?
+    synchronized(lock) {
+      if (activeRepeat !== state || repeatGeneration != state.generation) {
+        return
+      }
+      schedulerToUse = repeatScheduler
+    }
+    val handle = schedulerToUse?.schedule(delayMs) {
+      onRepeatTimerFired(state.generation)
+    } ?: return
+    val oldHandleToCancel: RepeatTaskHandle?
+    var cancelNewHandle = false
+    synchronized(lock) {
+      if (activeRepeat === state && repeatGeneration == state.generation) {
+        oldHandleToCancel = state.taskHandle
+        state.taskHandle = handle
+      } else {
+        oldHandleToCancel = null
+        cancelNewHandle = true
+      }
+    }
+    oldHandleToCancel?.cancel()
+    if (cancelNewHandle) {
+      handle.cancel()
+    }
+  }
+
+  private fun onRepeatTimerFired(generation: Long) {
+    val state: ActiveRepeatState
+    val checker: (() -> Boolean)?
+    val intervalMs: Long
+    synchronized(lock) {
+      val current = activeRepeat ?: return
+      if (current.generation != generation || repeatGeneration != generation) return
+      if (
+        !sessionInForeground ||
+        !sessionHasFocus ||
+        viewOnlyMode ||
+        activeEngine !== current.engine ||
+        (current.sourceTag == "A11y" && !accessibilityWindowFocused) ||
+        current.keyCode !in heldKeys
+      ) {
+        activeRepeat = null
+        current.taskHandle = null
+        return
+      }
+      state = current
+      checker = windowFocusChecker
+      intervalMs = repeatIntervalMs
+    }
+    if (checker != null && !checker.invoke()) {
+      val cancelHandle: RepeatTaskHandle?
+      synchronized(lock) {
+        cancelHandle = if (activeRepeat === state && repeatGeneration == generation) {
+          cancelActiveRepeatLocked()
+        } else {
+          null
+        }
+      }
+      cancelHandle?.cancel()
+      return
+    }
+    state.engine.sendKey(state.scancode, isDown = true)
+    scheduleRepeatTick(state, intervalMs)
+  }
+
   fun releaseAllModifiers() {
     val toRelease: List<RdpScancode>
     val engine: RdpEngine?
+    val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
+      repeatHandleToCancel = cancelActiveRepeatLocked()
       toRelease = heldKeys.values.toList()
       heldKeys.clear()
       heldKeyDeviceIds.clear()
@@ -613,6 +849,7 @@ object RdpInputSessionBridge {
       pendingCtrlAltRelease = false
       engine = activeEngine
     }
+    repeatHandleToCancel?.cancel()
     if (engine != null) {
       toRelease.reversed().forEach { scancode ->
         engine.sendKey(scancode, isDown = false)

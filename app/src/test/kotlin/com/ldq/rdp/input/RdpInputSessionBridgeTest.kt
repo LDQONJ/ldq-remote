@@ -60,6 +60,7 @@ class RdpInputSessionBridgeTest {
 
   @After
   fun tearDown() {
+    RdpInputSessionBridge.configureRepeatForTest()
     attachedEngines.forEach { RdpInputSessionBridge.detachSession(it) }
     attachedEngines.clear()
   }
@@ -830,5 +831,246 @@ class RdpInputSessionBridgeTest {
     } finally {
       RdpInputSessionBridge.setAccessibilityServiceRunning(false)
     }
+  }
+
+  private class FakeRepeatScheduler : RdpInputSessionBridge.RepeatScheduler {
+    private data class ScheduledTask(
+      val triggerAtMs: Long,
+      val action: Runnable,
+      var cancelled: Boolean = false,
+    )
+
+    private var nowMs: Long = 0L
+    private val tasks = mutableListOf<ScheduledTask>()
+
+    override fun schedule(delayMs: Long, action: Runnable): RdpInputSessionBridge.RepeatTaskHandle {
+      val task = ScheduledTask(triggerAtMs = nowMs + delayMs, action = action)
+      tasks.add(task)
+      return object : RdpInputSessionBridge.RepeatTaskHandle {
+        override fun cancel() {
+          task.cancelled = true
+        }
+      }
+    }
+
+    fun advanceBy(deltaMs: Long) {
+      val targetMs = nowMs + deltaMs
+      while (true) {
+        val next = tasks
+          .filter { !it.cancelled && it.triggerAtMs <= targetMs }
+          .minByOrNull { it.triggerAtMs }
+          ?: break
+        tasks.remove(next)
+        nowMs = next.triggerAtMs
+        next.action.run()
+      }
+      nowMs = targetMs
+    }
+
+    fun pendingCount(): Int = tasks.count { !it.cancelled }
+  }
+
+  @Test
+  fun `synthesizes key repeat ticks for held A11y non-modifier keys until key up`() {
+    val scheduler = FakeRepeatScheduler()
+    RdpInputSessionBridge.configureRepeatForTest(
+      scheduler = scheduler,
+      a11yInitialDelayMs = 400L,
+      fallbackInitialDelayMs = 650L,
+      intervalMs = 50L,
+    )
+    val engine = RecordingEngine()
+    attach(engine)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_A,
+          action = KeyEvent.ACTION_DOWN,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(listOf("DOWN:A"), engine.events)
+
+    scheduler.advanceBy(399L)
+    assertEquals(listOf("DOWN:A"), engine.events)
+
+    scheduler.advanceBy(1L)
+    assertEquals(listOf("DOWN:A", "DOWN:A"), engine.events)
+
+    scheduler.advanceBy(150L)
+    assertEquals(listOf("DOWN:A", "DOWN:A", "DOWN:A", "DOWN:A", "DOWN:A"), engine.events)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_A,
+          action = KeyEvent.ACTION_UP,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(0, scheduler.pendingCount())
+
+    scheduler.advanceBy(500L)
+    assertEquals(listOf("DOWN:A", "DOWN:A", "DOWN:A", "DOWN:A", "DOWN:A", "UP:A"), engine.events)
+  }
+
+  @Test
+  fun `does not repeat modifier or lock keys and keeps held modifier while chord key repeats`() {
+    val scheduler = FakeRepeatScheduler()
+    RdpInputSessionBridge.configureRepeatForTest(
+      scheduler = scheduler,
+      a11yInitialDelayMs = 400L,
+      fallbackInitialDelayMs = 650L,
+      intervalMs = 50L,
+    )
+    val engine = RecordingEngine()
+    attach(engine)
+
+    val ctrlMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_CTRL_LEFT,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = ctrlMeta,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(0, scheduler.pendingCount())
+    scheduler.advanceBy(1000L)
+    assertEquals(listOf("DOWN:LCtrl"), engine.events)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_Z,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = ctrlMeta,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    scheduler.advanceBy(450L)
+    assertEquals(listOf("DOWN:LCtrl", "DOWN:Z", "DOWN:Z", "DOWN:Z"), engine.events)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_Z,
+          action = KeyEvent.ACTION_UP,
+          metaState = ctrlMeta,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_CTRL_LEFT,
+          action = KeyEvent.ACTION_UP,
+          metaState = 0,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_CAPS_LOCK,
+          action = KeyEvent.ACTION_DOWN,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(0, scheduler.pendingCount())
+  }
+
+  @Test
+  fun `native repeat events cancel software fallback without duplicate ticks`() {
+    val scheduler = FakeRepeatScheduler()
+    RdpInputSessionBridge.configureRepeatForTest(
+      scheduler = scheduler,
+      a11yInitialDelayMs = 400L,
+      fallbackInitialDelayMs = 650L,
+      intervalMs = 50L,
+    )
+    val engine = RecordingEngine()
+    attach(engine)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_B,
+          action = KeyEvent.ACTION_DOWN,
+          repeatCount = 0,
+          deviceId = 7,
+        ),
+        "Activity",
+      ),
+    )
+    assertEquals(1, scheduler.pendingCount())
+
+    scheduler.advanceBy(450L)
+    assertEquals(listOf("DOWN:B"), engine.events)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_B,
+          action = KeyEvent.ACTION_DOWN,
+          repeatCount = 1,
+          deviceId = 7,
+        ),
+        "Activity",
+      ),
+    )
+    assertEquals(0, scheduler.pendingCount())
+
+    scheduler.advanceBy(500L)
+    assertEquals(listOf("DOWN:B", "DOWN:B"), engine.events)
+  }
+
+  @Test
+  fun `window focus loss stops repeating and releases held key`() {
+    val scheduler = FakeRepeatScheduler()
+    RdpInputSessionBridge.configureRepeatForTest(
+      scheduler = scheduler,
+      a11yInitialDelayMs = 400L,
+      fallbackInitialDelayMs = 650L,
+      intervalMs = 50L,
+    )
+    val engine = RecordingEngine()
+    attach(engine)
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_A,
+          action = KeyEvent.ACTION_DOWN,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    scheduler.advanceBy(400L)
+    assertEquals(listOf("DOWN:A", "DOWN:A"), engine.events)
+
+    RdpInputSessionBridge.updateWindowFocus(false)
+    assertEquals(0, scheduler.pendingCount())
+    assertEquals(listOf("DOWN:A", "DOWN:A", "UP:A"), engine.events)
+
+    scheduler.advanceBy(500L)
+    assertEquals(listOf("DOWN:A", "DOWN:A", "UP:A"), engine.events)
   }
 }

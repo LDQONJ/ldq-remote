@@ -487,7 +487,7 @@ internal object AndroidHostTunnelController {
       val watchingViews = createHostWatchingRemoteViews(appCtx, watchingText, disconnectPi)
       builder
         .setContentTitle(watchingText)
-        .setContentText("点击打开本机被控管理")
+        .setContentText("打开被控设置")
         .setDeleteIntent(restorePi)
         .setStyle(NotificationCompat.DecoratedCustomViewStyle())
         .setCustomContentView(watchingViews)
@@ -707,7 +707,7 @@ internal object AndroidHostTunnelController {
       .setSmallIcon(R.drawable.ic_stat_ldq_logo)
       .setColor(LDQ_BRAND_BLUE)
       .setContentTitle(watchingText)
-      .setContentText("点击打开本机被控管理")
+      .setContentText("打开被控设置")
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setCategory(NotificationCompat.CATEGORY_STATUS)
       .setAutoCancel(true)
