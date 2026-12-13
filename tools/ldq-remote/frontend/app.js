@@ -3751,7 +3751,7 @@ function renderActivePortForwardCard(list) {
     const activeCnt = (pf.portForwardStatuses || []).filter((s) => s.active).length;
     const totalCnt = (pf.portForwards || []).length;
     const firstRuleErr = (pf.portForwardStatuses || []).find((s) => s.enabled && s.error)?.error || "";
-    const loopRuleErr = (pf.portForwardStatuses || []).find((s) => s.enabled && s.error && String(s.error).includes("循环回环"))?.error || "";
+    const loopRuleErr = (pf.portForwardStatuses || []).find((s) => s.enabled && s.error && (String(s.error).includes("循环端口映射") || String(s.error).includes("循环回环")))?.error || "";
     if (loopRuleErr) {
       const announceKey = `${pf.profileId}|${loopRuleErr}`;
       if (!announcedPfLoopKeys.has(announceKey)) {

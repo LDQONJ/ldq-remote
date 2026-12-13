@@ -21,7 +21,8 @@ const (
 	syncedClientListenerTTL      = 35 * time.Second
 	pendingLoopbackDialWaitLimit = 25 * time.Millisecond
 
-	LoopDetectedErrMsg = "检测到循环端口映射，已自动关闭"
+	LoopDetectedErrPrefix = "检测到循环端口映射"
+	LoopDetectedErrMsg    = LoopDetectedErrPrefix + "，已自动关闭"
 )
 
 // ForwardLoopListenerEdge describes one active local forward/reverse listener and its
@@ -218,14 +219,13 @@ func isLoopDetectedError(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "循环回环")
+	return strings.Contains(msg, LoopDetectedErrPrefix) || strings.Contains(msg, "循环回环")
 }
 
 func formatLoopDetectedReason(listenPort, targetPort int) string {
 	if listenPort > 0 && targetPort > 0 {
-		return fmt.Sprintf("检测到循环端口映射 (%d ↔ %d)，已自动关闭", listenPort, targetPort)
+		return fmt.Sprintf("%s (%d ↔ %d)，已自动关闭", LoopDetectedErrPrefix, listenPort, targetPort)
 	}
-
 
 	return LoopDetectedErrMsg
 }

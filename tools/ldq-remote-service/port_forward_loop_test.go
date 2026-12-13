@@ -186,7 +186,7 @@ func TestPortForwardLoopStartupDetectionAndRecovery(t *testing.T) {
 	stB := waitPortForwardRuleCondition(t, 5*time.Second, func() (PortForwardRuleStatus, bool) {
 		for _, s := range hubB.Statuses() {
 			if s.RuleID == "rule-b" {
-				return s, !s.Active && strings.Contains(s.Error, "循环回环")
+				return s, !s.Active && strings.Contains(s.Error, LoopDetectedErrPrefix)
 			}
 		}
 		return PortForwardRuleStatus{}, false
@@ -419,7 +419,7 @@ func TestPortForwardLoopMultiHopRuntimeBreakAndDesktopPipeBridge(t *testing.T) {
 	stLoop := waitPortForwardRuleCondition(t, 4*time.Second, func() (PortForwardRuleStatus, bool) {
 		for _, s := range hubB.Statuses() {
 			if s.RuleID == "b-to-c" {
-				return s, !s.Active && strings.Contains(s.Error, "循环回环")
+				return s, !s.Active && strings.Contains(s.Error, LoopDetectedErrPrefix)
 			}
 		}
 		return PortForwardRuleStatus{}, false
@@ -456,7 +456,7 @@ func TestPortForwardLocalForwardReverseSelfLoopBlocked(t *testing.T) {
 	st := waitPortForwardRuleCondition(t, 2*time.Second, func() (PortForwardRuleStatus, bool) {
 		for _, s := range hub.Statuses() {
 			if s.RuleID == "fwd-1" {
-				return s, !s.Active && strings.Contains(s.Error, "循环回环")
+				return s, !s.Active && strings.Contains(s.Error, LoopDetectedErrPrefix)
 			}
 		}
 		return PortForwardRuleStatus{}, false
