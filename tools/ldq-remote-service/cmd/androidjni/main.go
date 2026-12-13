@@ -1517,7 +1517,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostKickControllerJson(env *C.JN
 		return toJSONCString(env, jniHostKickControllerResponse{Ok: false, Error: "host stopped"})
 	}
 	sid := fromJString(env, jsessionId)
-	kicked := entry.svc.KickControlSession(sid, "本机用户")
+	kicked := entry.svc.KickControlSession(sid, "")
 	return toJSONCString(env, jniHostKickControllerResponse{
 		Ok:          true,
 		KickedCount: kicked,

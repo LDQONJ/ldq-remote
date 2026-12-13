@@ -3,13 +3,14 @@
 package main
 
 /*
-#cgo darwin LDFLAGS: -framework Cocoa
+#cgo darwin LDFLAGS: -framework Cocoa -framework UserNotifications
 #include <stdlib.h>
 #include "tray_bridge_darwin.h"
 */
 import "C"
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -82,6 +83,31 @@ func (t *TrayController) UpdateStatus(online bool, statusLabel, tooltip string) 
 	}
 }
 
+func (t *TrayController) ShowNotification(title, body string) {
+	if t == nil {
+		return
+	}
+	t.mu.RLock()
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed || activeDarwinTray.Load() != t {
+		return
+	}
+	cleanTitle := strings.TrimSpace(title)
+	cleanBody := strings.TrimSpace(body)
+	if cleanTitle == "" && cleanBody == "" {
+		return
+	}
+	if cleanTitle == "" {
+		cleanTitle = "LDQ远程"
+	}
+	cTitle := C.CString(cleanTitle)
+	cBody := C.CString(cleanBody)
+	defer C.free(unsafe.Pointer(cTitle))
+	defer C.free(unsafe.Pointer(cBody))
+	C.ldqDarwinShowNotification(cTitle, cBody)
+}
+
 func (t *TrayController) UpdateState(st TrayState) {
 	if t == nil {
 		return
@@ -108,6 +134,31 @@ func (t *TrayController) UpdateState(st TrayState) {
 	if !closed && activeDarwinTray.Load() == t {
 		pushDarwinTrayState(st)
 	}
+}
+
+func (t *TrayController) ShowNotification(title, body string) {
+	if t == nil {
+		return
+	}
+	t.mu.RLock()
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed || activeDarwinTray.Load() != t {
+		return
+	}
+	cleanTitle := strings.TrimSpace(title)
+	cleanBody := strings.TrimSpace(body)
+	if cleanTitle == "" && cleanBody == "" {
+		return
+	}
+	if cleanTitle == "" {
+		cleanTitle = "LDQ远程"
+	}
+	cTitle := C.CString(cleanTitle)
+	cBody := C.CString(cleanBody)
+	defer C.free(unsafe.Pointer(cTitle))
+	defer C.free(unsafe.Pointer(cBody))
+	C.ldqDarwinShowNotification(cTitle, cBody)
 }
 
 func pushDarwinTrayState(st TrayState) {

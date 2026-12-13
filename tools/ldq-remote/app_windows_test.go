@@ -46,7 +46,7 @@ func TestTrayUpdateStatusDeduplicated(t *testing.T) {
 	tc := &TrayController{
 		online:      false,
 		statusLabel: "状态：检测中...",
-		tip:         "LDQ远程桌面服务控制台",
+		tip:         "LDQ远程",
 	}
 	tc.UpdateStatus(true, "状态：运行中", "LDQ远程：运行中")
 	if !tc.online || tc.statusLabel != "状态：运行中" || tc.tip != "LDQ远程：运行中" {

@@ -750,3 +750,24 @@ func TestHostServicePipeKickControllerAndStatusSnapshot(t *testing.T) {
 		t.Fatalf("expected both controllers notified with %q, got %+v", SessionEndedReasonKicked, gotReasons)
 	}
 }
+
+func TestHostServiceKickControlSessionUsesHostDisplayNameWhenByEmpty(t *testing.T) {
+	fp := strings.Repeat("3", 64)
+	hostSvc := &HostService{
+		hostName:     "HUAWEI Tab S9 Plus",
+		ctrlSessions: make(map[string]*hostControlSession),
+		regNotifyCh:  make(chan struct{}, 1),
+	}
+	var endedReason, endedBy string
+	sid := hostSvc.registerControlSession(nil, fp, "stream", nil, func(reason, by string) {
+		endedReason = reason
+		endedBy = by
+	})
+
+	if kicked := hostSvc.KickControlSession(sid, ""); kicked != 1 {
+		t.Fatalf("expected 1 kicked session, got %d", kicked)
+	}
+	if endedReason != SessionEndedReasonKicked || endedBy != "HUAWEI Tab S9 Plus" {
+		t.Fatalf("expected reason=%q by=%q, got reason=%q by=%q", SessionEndedReasonKicked, "HUAWEI Tab S9 Plus", endedReason, endedBy)
+	}
+}

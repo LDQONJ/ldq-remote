@@ -160,7 +160,8 @@ type App struct {
 	uiPrefs            uiPreferences
 	systemLightThemeFn func() bool
 
-	autoBootstrapOnce sync.Once
+	autoBootstrapOnce    sync.Once
+	controlNotifyTracker remoteControlNotifyTracker
 }
 
 type serviceMetaEntry struct {
@@ -252,19 +253,46 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) trayMonitorLoop(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	tickCount := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if a.quitting.Load() || a.windowVisible.Load() {
+			if a.quitting.Load() {
 				continue
 			}
-			a.refreshTrayLightweight()
+			tickCount++
+			if a.windowVisible.Load() {
+				a.refreshControlStateFast()
+				continue
+			}
+			if tickCount%5 == 0 {
+				a.refreshTrayLightweight()
+			} else {
+				a.refreshControlStateFast()
+			}
 		}
 	}
+}
+
+func (a *App) refreshControlStateFast() {
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	pipeReply, pipeErr := a.callStatusPipe(pipeCtx, 0)
+	cancel()
+
+	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
+		st := pipeReply.Status
+		if a.tray != nil {
+			a.tray.UpdateStatus(st.ServiceRunning || st.HostRunning, "", "")
+		}
+		remoteControlled := a.isHostRemoteControlled(st.RemoteControlled, st.ExtendDisplay)
+		a.maybeNotifyRemoteControlled(remoteControlled, st.ActiveControllers)
+		return
+	}
+	a.maybeNotifyRemoteControlled(a.isHostRemoteControlled(false, nil), nil)
 }
 
 func (a *App) refreshTrayLightweight() {
@@ -287,6 +315,7 @@ func (a *App) refreshTrayLightweight() {
 		snap.PipeConnected = true
 		snap.ServiceRunning = pipeReply.Status.ServiceRunning
 		snap.HostRunning = pipeReply.Status.HostRunning
+		snap.ActiveControllers = pipeReply.Status.ActiveControllers
 		snap.RemoteControlled = a.isHostRemoteControlled(pipeReply.Status.RemoteControlled, pipeReply.Status.ExtendDisplay)
 		snap.Config = pipeReply.Status.Config
 		a.storeServiceMeta(pipeReply.Status.StateDir, pipeReply.Status.Config.ServerAddr)
@@ -294,6 +323,7 @@ func (a *App) refreshTrayLightweight() {
 		cfg := tunnel.ResolveInstalledServiceConfig(svcInfo)
 		snap.Config = cfg
 		a.storeServiceMeta(cfg.StateDir, cfg.ServerAddr)
+		snap.RemoteControlled = a.isHostRemoteControlled(false, nil)
 	}
 	if auto, err := GetAutostartEnabled(); err == nil {
 		snap.AutostartEnabled = auto
@@ -710,7 +740,19 @@ func (a *App) FocusActiveRemoteViewer() bool {
 	return a.FocusRemoteHost("")
 }
 
+func (a *App) maybeNotifyRemoteControlled(remoteControlled bool, controllers []tunnel.RemoteControllerInfo) {
+	if a == nil {
+		return
+	}
+	title, body, ok := a.controlNotifyTracker.evaluate(remoteControlled, controllers)
+	if !ok || a.tray == nil || a.quitting.Load() {
+		return
+	}
+	a.tray.ShowNotification(title, body)
+}
+
 func (a *App) syncTraySummary(snap DashboardSnapshot) {
+	a.maybeNotifyRemoteControlled(snap.RemoteControlled, snap.ActiveControllers)
 	if a.tray == nil {
 		return
 	}

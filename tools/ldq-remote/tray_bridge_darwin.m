@@ -1,6 +1,7 @@
 //go:build darwin && cgo
 
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,7 @@ typedef struct {
     NSString *tooltip;
 } LdqCachedTrayState;
 
-@interface LdqMacTrayTarget : NSObject <NSMenuDelegate>
+@interface LdqMacTrayTarget : NSObject <NSMenuDelegate, UNUserNotificationCenterDelegate>
 @end
 
 static NSStatusItem *gStatusItem = nil;
@@ -316,7 +317,75 @@ static void ldqSyncStatusItemAppearanceOnMain(void) {
     ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
 }
 
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
+    (void)center;
+    (void)notification;
+    if (completionHandler) {
+        if (@available(macOS 11.0, *)) {
+            completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList);
+        } else {
+            completionHandler(UNNotificationPresentationOptionSound);
+        }
+    }
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center;
+    (void)response;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (gBridgeActive) {
+                gDesiredHidden = NO;
+                gCachedState.windowVisible = YES;
+                ldqApplyShownRegularOnMain();
+                ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+            }
+        }
+    });
+    if (completionHandler) {
+        completionHandler();
+    }
+}
+
 @end
+
+static BOOL ldqCanUseUserNotificationCenter(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if (!bundle) {
+        return NO;
+    }
+    NSString *bundleID = [bundle bundleIdentifier];
+    if (!bundleID || [bundleID length] == 0) {
+        return NO;
+    }
+    NSString *ext = [[[bundle bundleURL] pathExtension] lowercaseString];
+    return [ext isEqualToString:@"app"];
+}
+
+static void ldqPostUNNotificationNow(UNUserNotificationCenter *center, NSString *title, NSString *body) {
+    UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+    [content setTitle:(title && [title length] > 0) ? title : @"LDQ远程"];
+    if (body && [body length] > 0) {
+        [content setBody:body];
+    }
+    [content setSound:[UNNotificationSound defaultSound]];
+    NSString *reqID = [NSString stringWithFormat:@"ldq-remote-controlled-%lld",
+        (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
+    UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:reqID
+                                                                      content:content
+                                                                      trigger:nil];
+    [center addNotificationRequest:req withCompletionHandler:^(NSError * _Nullable error) {
+        if (error) {
+            fprintf(stderr, "[notify] macOS post notification failed: %s\n",
+                [[error localizedDescription] UTF8String]);
+        }
+    }];
+    [content release];
+}
 
 static NSString *ldqCopyNSStringFromUTF8(const char *s) {
     if (!s || !s[0]) {
@@ -334,6 +403,22 @@ void ldqDarwinTrayInit(const void *icon1xPNG, size_t icon1xLen, const void *icon
             gBridgeActive = YES;
             if (!gMenuTarget) {
                 gMenuTarget = [[LdqMacTrayTarget alloc] init];
+            }
+            if (ldqCanUseUserNotificationCenter()) {
+                @try {
+                    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+                    [center setDelegate:gMenuTarget];
+                    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                                          completionHandler:^(BOOL granted, NSError * _Nullable error) {
+                        (void)granted;
+                        if (error) {
+                            fprintf(stderr, "[notify] macOS notification auth error: %s\n",
+                                [[error localizedDescription] UTF8String]);
+                        }
+                    }];
+                } @catch (NSException *ex) {
+                    fprintf(stderr, "[notify] macOS notification init skipped: %s\n", [[ex reason] UTF8String]);
+                }
             }
             if (!gStatusMenu) {
                 gStatusMenu = [[NSMenu alloc] initWithTitle:@"LDQ远程"];
@@ -434,10 +519,61 @@ void ldqDarwinTrayUpdateState(LdqDarwinTrayState st) {
     });
 }
 
+void ldqDarwinShowNotification(const char *title, const char *body) {
+    NSString *titleCopy = ldqCopyNSStringFromUTF8(title);
+    NSString *bodyCopy = ldqCopyNSStringFromUTF8(body);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (!ldqCanUseUserNotificationCenter()) {
+                [titleCopy release];
+                [bodyCopy release];
+                return;
+            }
+            @try {
+                UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+                if (gMenuTarget) {
+                    [center setDelegate:gMenuTarget];
+                }
+                [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings * _Nonnull settings) {
+                    UNAuthorizationStatus auth = [settings authorizationStatus];
+                    if (auth == UNAuthorizationStatusDenied) {
+                        return;
+                    }
+                    if (auth == UNAuthorizationStatusNotDetermined) {
+                        [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                                              completionHandler:^(BOOL granted, NSError * _Nullable error) {
+                            (void)error;
+                            if (granted) {
+                                ldqPostUNNotificationNow(center, titleCopy, bodyCopy);
+                            }
+                        }];
+                        return;
+                    }
+                    ldqPostUNNotificationNow(center, titleCopy, bodyCopy);
+                }];
+            } @catch (NSException *ex) {
+                fprintf(stderr, "[notify] macOS notification exception: %s\n", [[ex reason] UTF8String]);
+            }
+            [titleCopy release];
+            [bodyCopy release];
+        }
+    });
+}
+
 void ldqDarwinTrayClose(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             gBridgeActive = NO;
+            if (ldqCanUseUserNotificationCenter()) {
+                @try {
+                    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+                    if ([center delegate] == gMenuTarget) {
+                        [center setDelegate:nil];
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
+            }
             if (gLaunchObserver) {
                 [[NSNotificationCenter defaultCenter] removeObserver:gLaunchObserver];
                 [gLaunchObserver release];

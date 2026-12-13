@@ -246,4 +246,214 @@ class AndroidHostScreenModelTest {
     assertTrue(AndroidHostCoordinator.shouldUseDefaultDisplayCaptureConfig(Build.VERSION_CODES.UPSIDE_DOWN_CAKE))
     assertTrue(AndroidHostCoordinator.shouldUseDefaultDisplayCaptureConfig(Build.VERSION_CODES.VANILLA_ICE_CREAM))
   }
+
+  @Test
+  fun testRestoreDismissedWatchingNotificationPolicy() {
+    val watchingState = AndroidHostUiState(
+      streaming = true,
+      controllers = listOf(
+        RemoteControllerInfo(
+          sessionId = "sess-1",
+          clientFp = "fp-1",
+          deviceName = "MacBook",
+          protocol = "stream",
+        ),
+      ),
+    )
+    val idleState = AndroidHostUiState(streaming = false, controllers = emptyList())
+
+    assertTrue(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+    assertTrue(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = null,
+      ),
+    )
+    assertFalse(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = true,
+      ),
+    )
+    assertFalse(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = idleState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+    assertFalse(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = false,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+    assertFalse(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = false,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+    assertFalse(
+      shouldRestoreDismissedWatchingNotification(
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = false,
+        activeHostNotifPresent = false,
+      ),
+    )
+
+    assertTrue(
+      shouldRefreshHostNotification(
+        force = false,
+        sigChanged = false,
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+    assertFalse(
+      shouldRefreshHostNotification(
+        force = false,
+        sigChanged = false,
+        hasOwner = true,
+        state = watchingState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = null,
+      ),
+    )
+    assertFalse(
+      shouldRefreshHostNotification(
+        force = false,
+        sigChanged = false,
+        hasOwner = true,
+        state = idleState,
+        notificationsEnabled = true,
+        channelEnabled = true,
+        activeHostNotifPresent = false,
+      ),
+    )
+  }
+
+  @Test
+  fun testResolveWatchingAlertActionTransitions() {
+    assertEquals(
+      WatchingAlertAction.NONE,
+      resolveWatchingAlertAction(
+        wasWatching = false,
+        nowWatching = false,
+        previousText = "",
+        currentText = "亮屏在线中",
+        alertNotificationCurrentlyActive = false,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.POPUP_ALERT,
+      resolveWatchingAlertAction(
+        wasWatching = false,
+        nowWatching = true,
+        previousText = "",
+        currentText = "控制端 正在查看本机屏幕",
+        alertNotificationCurrentlyActive = false,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.NONE,
+      resolveWatchingAlertAction(
+        wasWatching = true,
+        nowWatching = true,
+        previousText = "MacBook 正在查看本机屏幕",
+        currentText = "MacBook 正在查看本机屏幕",
+        alertNotificationCurrentlyActive = true,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.UPDATE_ACTIVE_SILENTLY,
+      resolveWatchingAlertAction(
+        wasWatching = true,
+        nowWatching = true,
+        previousText = "控制端 正在查看本机屏幕",
+        currentText = "MacBook 正在查看本机屏幕",
+        alertNotificationCurrentlyActive = true,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.NONE,
+      resolveWatchingAlertAction(
+        wasWatching = true,
+        nowWatching = true,
+        previousText = "控制端 正在查看本机屏幕",
+        currentText = "MacBook 正在查看本机屏幕",
+        alertNotificationCurrentlyActive = false,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.DISMISS,
+      resolveWatchingAlertAction(
+        wasWatching = true,
+        nowWatching = false,
+        previousText = "MacBook 正在查看本机屏幕",
+        currentText = "已提前授权录屏",
+        alertNotificationCurrentlyActive = false,
+      ),
+    )
+    assertEquals(
+      WatchingAlertAction.DISMISS,
+      resolveWatchingAlertAction(
+        wasWatching = false,
+        nowWatching = false,
+        previousText = "",
+        currentText = "已提前授权录屏",
+        alertNotificationCurrentlyActive = true,
+      ),
+    )
+  }
+
+  @Test
+  fun testShouldHydrateControllersForWatchingNotification() {
+    val streamingWithoutControllers = AndroidHostUiState(streaming = true, controllers = emptyList())
+    val streamingWithControllers = AndroidHostUiState(
+      streaming = true,
+      controllers = listOf(
+        RemoteControllerInfo(
+          sessionId = "sess-1",
+          clientFp = "fp-1",
+          deviceName = "HUAWEI",
+          protocol = "stream",
+        ),
+      ),
+    )
+    val idleState = AndroidHostUiState(streaming = false, controllers = emptyList())
+
+    assertTrue(shouldHydrateControllersForWatchingNotification(true, streamingWithoutControllers, handle = 1L))
+    assertFalse(shouldHydrateControllersForWatchingNotification(true, streamingWithControllers, handle = 1L))
+    assertFalse(shouldHydrateControllersForWatchingNotification(false, idleState, handle = 1L))
+    assertFalse(shouldHydrateControllersForWatchingNotification(true, streamingWithoutControllers, handle = 0L))
+  }
 }

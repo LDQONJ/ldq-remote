@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -23,12 +24,18 @@ const (
 	wmAppTrayCallback  = 0x8000 + 42
 	wmAppTrayQuit      = 0x8000 + 43
 	wmAppTrayUpdate    = 0x8000 + 44
+	wmAppTrayNotify    = 0x8000 + 45
 	nimAdd             = 0x00000000
 	nimModify          = 0x00000001
 	nimDelete          = 0x00000002
 	nifMessage         = 0x00000001
 	nifIcon            = 0x00000002
 	nifTip             = 0x00000004
+	nifInfo            = 0x00000010
+	niifInfo           = 0x00000001
+	niifUser           = 0x00000004
+	niifLargeIcon      = 0x00000020
+	ninBalloonUserClick = 0x0405
 	mfString           = 0x00000000
 	mfSeparator        = 0x00000800
 	mfGrayed           = 0x00000001
@@ -112,22 +119,26 @@ type notifyIconDataW struct {
 }
 
 type TrayController struct {
-	mu          sync.RWMutex
-	hwnd        windows.Handle
-	iconOnline  windows.Handle
-	iconStandby windows.Handle
-	online      bool
-	statusLabel string
-	tip         string
-	callbacks   TrayCallbacks
-	taskbarMsg  uint32
-	doneCh      chan struct{}
+	mu                sync.RWMutex
+	hwnd              windows.Handle
+	iconOnline        windows.Handle
+	iconStandby       windows.Handle
+	iconBalloon       windows.Handle
+	online            bool
+	statusLabel       string
+	tip               string
+	pendingNotifTitle string
+	pendingNotifBody  string
+	hasPendingNotif   bool
+	callbacks         TrayCallbacks
+	taskbarMsg        uint32
+	doneCh            chan struct{}
 }
 
 func StartTray(cb TrayCallbacks) (*TrayController, error) {
 	tc := &TrayController{
 		statusLabel: "状态：检测中...",
-		tip:         "LDQ远程桌面服务控制台",
+		tip:         "LDQ远程",
 		callbacks:   cb,
 		doneCh:      make(chan struct{}),
 	}
@@ -171,6 +182,29 @@ func (t *TrayController) UpdateState(st TrayState) {
 	t.UpdateStatus(st.Online, st.StatusLabel, st.Tooltip)
 }
 
+func (t *TrayController) ShowNotification(title, body string) {
+	if t == nil {
+		return
+	}
+	cleanTitle := strings.TrimSpace(title)
+	cleanBody := strings.TrimSpace(body)
+	if cleanTitle == "" && cleanBody == "" {
+		return
+	}
+	if cleanTitle == "" {
+		cleanTitle = "LDQ远程"
+	}
+	t.mu.Lock()
+	t.pendingNotifTitle = cleanTitle
+	t.pendingNotifBody = cleanBody
+	t.hasPendingNotif = true
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppTrayNotify, 0, 0)
+	}
+}
+
 func platformHideToTray() {}
 
 func platformShowMainWindow() {}
@@ -197,9 +231,11 @@ func (t *TrayController) runLoop(readyCh chan<- error) {
 
 	t.iconOnline = createMinimalAppIcon(true)
 	t.iconStandby = createMinimalAppIcon(false)
+	t.iconBalloon = createLargeBalloonAppIcon()
 	defer func() {
 		destroyAppIcon(t.iconOnline)
 		destroyAppIcon(t.iconStandby)
+		destroyAppIcon(t.iconBalloon)
 	}()
 
 	msgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
@@ -245,6 +281,7 @@ func (t *TrayController) runLoop(readyCh chan<- error) {
 	t.mu.Unlock()
 
 	t.applyNotifyIcon(nimAdd)
+	t.applyBalloonNotification()
 	readyCh <- nil
 
 	var m winMsg
@@ -274,6 +311,10 @@ func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam
 		t.applyNotifyIcon(nimModify)
 		return 0
 
+	case wmAppTrayNotify:
+		t.applyBalloonNotification()
+		return 0
+
 	case wmAppTrayQuit:
 		t.applyNotifyIcon(nimDelete)
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
@@ -286,7 +327,7 @@ func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam
 	case wmAppTrayCallback:
 		ev := uint32(lParam & 0xFFFF)
 		switch ev {
-		case wmLButtonUp, wmLButtonDblClk:
+		case wmLButtonUp, wmLButtonDblClk, ninBalloonUserClick:
 			if t.callbacks.OnOpen != nil {
 				go t.callbacks.OnOpen()
 			}
@@ -328,6 +369,47 @@ func (t *TrayController) applyNotifyIcon(action uint32) {
 	nid.hIcon = icon
 	copyUTF16Fixed(nid.szTip[:], tip)
 	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+}
+
+func (t *TrayController) applyBalloonNotification() {
+	t.mu.Lock()
+	if !t.hasPendingNotif || t.hwnd == 0 {
+		t.mu.Unlock()
+		return
+	}
+	title := t.pendingNotifTitle
+	body := t.pendingNotifBody
+	t.hasPendingNotif = false
+	hwnd := t.hwnd
+	online := t.online
+	tip := t.tip
+	icon := t.iconStandby
+	if online && t.iconOnline != 0 {
+		icon = t.iconOnline
+	}
+	balloonIcon := t.iconBalloon
+	if balloonIcon == 0 {
+		balloonIcon = t.iconOnline
+	}
+	t.mu.Unlock()
+
+	var nid notifyIconDataW
+	nid.cbSize = uint32(unsafe.Sizeof(nid))
+	nid.hWnd = hwnd
+	nid.uID = 1
+	nid.uFlags = nifMessage | nifIcon | nifTip | nifInfo
+	nid.uCallbackMessage = wmAppTrayCallback
+	nid.hIcon = icon
+	copyUTF16Fixed(nid.szTip[:], tip)
+	copyUTF16Fixed(nid.szInfoTitle[:], title)
+	copyUTF16Fixed(nid.szInfo[:], body)
+	if balloonIcon != 0 {
+		nid.dwInfoFlags = niifUser | niifLargeIcon
+		nid.hBalloonIcon = balloonIcon
+	} else {
+		nid.dwInfoFlags = niifInfo
+	}
+	_, _, _ = procShellNotifyIconW.Call(uintptr(nimModify), uintptr(unsafe.Pointer(&nid)))
 }
 
 func (t *TrayController) showContextMenu(hwnd windows.Handle) {

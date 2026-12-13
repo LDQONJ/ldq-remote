@@ -1785,7 +1785,10 @@ func (h *HostService) KickControlSession(sessionID, by string) int {
 	}
 	byName := SanitizeDeviceName(by)
 	if byName == "" {
-		byName = h.hostName
+		byName = SanitizeDeviceName(h.hostName)
+	}
+	if byName == "" {
+		byName = DefaultHostDisplayName()
 	}
 	return h.kickMatchingControlSessions(targetSID, byName)
 }
@@ -2162,11 +2165,7 @@ func (h *HostService) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		PipeActionFileClearTransfers, PipeActionFileTransfers:
 		return h.handleFilePipeRequest(req)
 	case PipeActionKickController:
-		targetSID := strings.TrimSpace(req.SessionID)
-		if targetSID == "" {
-			targetSID = "*"
-		}
-		h.kickMatchingControlSessions(targetSID, DefaultHostDisplayName())
+		h.KickControlSession(req.SessionID, "")
 		return PipeResponse{OK: true}
 	default:
 		return PipeResponse{OK: false, Error: fmt.Sprintf("host unsupported pipe action: %s", req.Action)}

@@ -47,7 +47,11 @@ internal object AndroidHostTunnelController {
     const val HOST_NOTIFICATION_ID = 1043
     const val CONSENT_CHANNEL_ID = "ldq_android_host_consent"
     const val CONSENT_NOTIFICATION_ID = 1044
+    const val WATCHING_ALERT_CHANNEL_ID = "ldq_android_host_watching_alert"
+    const val WATCHING_ALERT_NOTIFICATION_ID = 1049
     private const val LDQ_BRAND_BLUE = 0xFF0078FF.toInt()
+  private const val WATCHING_NOTIFICATION_RESTORE_DELAY_MS = 220L
+  private const val WATCHING_ALERT_TIMEOUT_MS = 4500L
   private const val STANDBY_HEARTBEAT_INTERVAL_SEC = 25
   private const val ACTIVE_HEARTBEAT_INTERVAL_SEC = 12
   private const val ACTIVE_POLL_INTERVAL_MS = 1200L
@@ -70,6 +74,8 @@ internal object AndroidHostTunnelController {
   @Volatile private var lastNotifSignature: String = ""
   @Volatile private var currentNotifOwner: NotificationOwner? = null
   @Volatile private var lastActiveCallerName: String = ""
+  @Volatile private var wasWatchingActive: Boolean = false
+  @Volatile private var lastWatchingAlertText: String = ""
 
   private var statusPollJob: Job? = null
   private var consentPollJob: Job? = null
@@ -100,6 +106,10 @@ internal object AndroidHostTunnelController {
     synchronized(lock) {
       currentNotifOwner = owner
       lastNotifSignature = ""
+      if (owner == null) {
+        wasWatchingActive = false
+        lastWatchingAlertText = ""
+      }
     }
   }
 
@@ -122,7 +132,10 @@ internal object AndroidHostTunnelController {
         wallpaperRefreshJob = null
         unregisterWallpaperObserverLocked(appCtx)
         lastNotifSignature = ""
+        wasWatchingActive = false
+        lastWatchingAlertText = ""
       }
+      dismissWatchingAlertNotification(appCtx)
     }
 
     override fun onRefreshNotification(force: Boolean) {
@@ -443,31 +456,10 @@ internal object AndroidHostTunnelController {
   fun buildHostNotification(context: Context, detailOverride: String? = null): Notification {
     val appCtx = context.applicationContext
     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    if (nm.getNotificationChannel(HOST_CHANNEL_ID) == null) {
-      nm.createNotificationChannel(
-        NotificationChannel(
-          HOST_CHANNEL_ID,
-          "Android 被控端在线与共享",
-          NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-          setShowBadge(false)
-          setSound(null, null)
-          enableVibration(false)
-        },
-      )
-    }
+    ensureHostNotificationChannels(nm)
     val state = AndroidHostCoordinator.uiState.value
     val isWatching = detailOverride == null && isHostWatchingActive(state)
-    val openIntent = Intent(appCtx, MainActivity::class.java).apply {
-      putExtra(MainActivity.EXTRA_OPEN_ANDROID_HOST, true)
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    }
-    val openPi = PendingIntent.getActivity(
-      appCtx,
-      1043,
-      openIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+    val openPi = createHostOpenPendingIntent(appCtx)
     val builder = NotificationCompat.Builder(appCtx, HOST_CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_ldq_logo)
       .setColor(LDQ_BRAND_BLUE)
@@ -482,22 +474,21 @@ internal object AndroidHostTunnelController {
         streaming = state.streaming,
         fallbackCaller = state.awaitingConsentFrom.ifBlank { lastActiveCallerName },
       )
-      val disconnectIntent = Intent(appCtx, AndroidHostNotificationReceiver::class.java).apply {
-        action = AndroidHostNotificationReceiver.ACTION_DISCONNECT_ACTIVE_CONTROLLERS
+      val disconnectPi = createHostDisconnectPendingIntent(appCtx)
+      val restoreIntent = Intent(appCtx, AndroidHostNotificationReceiver::class.java).apply {
+        action = AndroidHostNotificationReceiver.ACTION_RESTORE_HOST_NOTIFICATION
       }
-      val disconnectPi = PendingIntent.getBroadcast(
+      val restorePi = PendingIntent.getBroadcast(
         appCtx,
-        1047,
-        disconnectIntent,
+        1048,
+        restoreIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-      val watchingViews = RemoteViews(appCtx.packageName, R.layout.notif_host_watching).apply {
-        setTextViewText(R.id.notif_watching_text, watchingText)
-        setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPi)
-      }
+      val watchingViews = createHostWatchingRemoteViews(appCtx, watchingText, disconnectPi)
       builder
         .setContentTitle(watchingText)
         .setContentText("点击打开本机被控管理")
+        .setDeleteIntent(restorePi)
         .setStyle(NotificationCompat.DecoratedCustomViewStyle())
         .setCustomContentView(watchingViews)
         .setCustomBigContentView(watchingViews)
@@ -543,9 +534,13 @@ internal object AndroidHostTunnelController {
 
   fun refreshNotificationIfNeeded(context: Context, force: Boolean = false) {
     val appCtx = context.applicationContext
-    val state = AndroidHostCoordinator.uiState.value
+    var state = AndroidHostCoordinator.uiState.value
     val owner = currentNotifOwner ?: return
-    val text = if (isHostWatchingActive(state)) {
+    val watchingActive = isHostWatchingActive(state)
+    if (shouldHydrateControllersForWatchingNotification(watchingActive, state, currentHandle())) {
+      state = hydrateControllersForWatchingNotification(state)
+    }
+    val text = if (watchingActive) {
       formatHostWatchingNotificationText(
         controllers = state.controllers,
         streaming = state.streaming,
@@ -554,16 +549,272 @@ internal object AndroidHostTunnelController {
     } else {
       computeNotificationText(state)
     }
-    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.streaming}|${isHostWatchingActive(state)}|$text"
+    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.streaming}|$watchingActive|$text"
+    val sigChanged: Boolean
+    val prevWatching: Boolean
+    val prevAlertText: String
     synchronized(lock) {
-      if (!force && sig == lastNotifSignature) {
-        return
+      prevWatching = wasWatchingActive
+      prevAlertText = lastWatchingAlertText
+      wasWatchingActive = watchingActive
+      lastWatchingAlertText = if (watchingActive) text else ""
+      sigChanged = if (sig == lastNotifSignature) {
+        false
+      } else {
+        lastNotifSignature = sig
+        true
       }
-      lastNotifSignature = sig
     }
     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    ensureHostNotificationChannels(nm)
+    updateWatchingAlertIfNeeded(
+      appCtx = appCtx,
+      nm = nm,
+      wasWatching = prevWatching,
+      nowWatching = watchingActive,
+      previousText = prevAlertText,
+      currentText = text,
+    )
+    val needRestoreFromPoll = if (!force && !sigChanged && watchingActive) {
+      val notificationsEnabled = AndroidHostCoordinator.areNotificationsEnabled(appCtx)
+      val channelEnabled = isHostChannelEnabled(nm)
+      val activePresent = if (notificationsEnabled && channelEnabled) {
+        isHostNotificationActive(nm)
+      } else {
+        null
+      }
+      shouldRefreshHostNotification(
+        force = false,
+        sigChanged = false,
+        hasOwner = true,
+        state = state,
+        notificationsEnabled = notificationsEnabled,
+        channelEnabled = channelEnabled,
+        activeHostNotifPresent = activePresent,
+      )
+    } else {
+      false
+    }
+    if (!force && !sigChanged && !needRestoreFromPoll) {
+      return
+    }
+    if (needRestoreFromPoll) {
+      Log.i(TAG, "Restoring dismissed watching notification via status poll fallback")
+    }
     nm.notify(HOST_NOTIFICATION_ID, buildHostNotification(appCtx))
   }
+
+  private fun hydrateControllersForWatchingNotification(initialState: AndroidHostUiState): AndroidHostUiState {
+    val handle = currentHandle()
+    if (handle <= 0L) return initialState
+    val status = tunnelManager.getHostStatus(handle).getOrNull() ?: return initialState
+    val firstControllerName = status.controllers.firstOrNull()?.deviceName?.trim().orEmpty()
+    if (firstControllerName.isNotEmpty()) {
+      lastActiveCallerName = firstControllerName
+    }
+    var updatedState = initialState
+    AndroidHostCoordinator.publishState { prev ->
+      val next = prev.copy(
+        controllers = status.controllers,
+        trustedClients = status.trustedClients.ifEmpty { prev.trustedClients },
+      )
+      updatedState = next
+      next
+    }
+    return updatedState
+  }
+
+  private fun updateWatchingAlertIfNeeded(
+    appCtx: Context,
+    nm: NotificationManager,
+    wasWatching: Boolean,
+    nowWatching: Boolean,
+    previousText: String,
+    currentText: String,
+  ) {
+    val alertActive = if (!nowWatching || (wasWatching && currentText != previousText)) {
+      isNotificationIdActive(nm, WATCHING_ALERT_NOTIFICATION_ID) == true
+    } else {
+      false
+    }
+    when (
+      resolveWatchingAlertAction(
+        wasWatching = wasWatching,
+        nowWatching = nowWatching,
+        previousText = previousText,
+        currentText = currentText,
+        alertNotificationCurrentlyActive = alertActive,
+      )
+    ) {
+      WatchingAlertAction.NONE -> Unit
+      WatchingAlertAction.DISMISS -> nm.cancel(WATCHING_ALERT_NOTIFICATION_ID)
+      WatchingAlertAction.POPUP_ALERT -> {
+        if (AndroidHostCoordinator.areNotificationsEnabled(appCtx)) {
+          nm.notify(
+            WATCHING_ALERT_NOTIFICATION_ID,
+            buildWatchingAlertNotification(appCtx, currentText, silentUpdate = false),
+          )
+        }
+      }
+      WatchingAlertAction.UPDATE_ACTIVE_SILENTLY -> {
+        if (AndroidHostCoordinator.areNotificationsEnabled(appCtx)) {
+          nm.notify(
+            WATCHING_ALERT_NOTIFICATION_ID,
+            buildWatchingAlertNotification(appCtx, currentText, silentUpdate = true),
+          )
+        }
+      }
+    }
+  }
+
+  private fun ensureHostNotificationChannels(nm: NotificationManager) {
+    if (nm.getNotificationChannel(HOST_CHANNEL_ID) == null) {
+      nm.createNotificationChannel(
+        NotificationChannel(
+          HOST_CHANNEL_ID,
+          "Android 被控端在线与共享",
+          NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+          setShowBadge(false)
+          setSound(null, null)
+          enableVibration(false)
+        },
+      )
+    }
+    if (nm.getNotificationChannel(WATCHING_ALERT_CHANNEL_ID) == null) {
+      nm.createNotificationChannel(
+        NotificationChannel(
+          WATCHING_ALERT_CHANNEL_ID,
+          "被控接入横幅提醒",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "有控制端开始查看或控制本机屏幕时，伴随默认提示音弹出横幅提醒"
+          setShowBadge(false)
+        },
+      )
+    }
+  }
+
+  private fun buildWatchingAlertNotification(
+    appCtx: Context,
+    watchingText: String,
+    silentUpdate: Boolean,
+  ): Notification {
+    val openPi = createHostOpenPendingIntent(appCtx)
+    val disconnectPi = createHostDisconnectPendingIntent(appCtx)
+    val watchingViews = createHostWatchingRemoteViews(appCtx, watchingText, disconnectPi)
+    val builder = NotificationCompat.Builder(appCtx, WATCHING_ALERT_CHANNEL_ID)
+      .setSmallIcon(R.drawable.ic_stat_ldq_logo)
+      .setColor(LDQ_BRAND_BLUE)
+      .setContentTitle(watchingText)
+      .setContentText("点击打开本机被控管理")
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_STATUS)
+      .setAutoCancel(true)
+      .setOnlyAlertOnce(true)
+      .setTimeoutAfter(WATCHING_ALERT_TIMEOUT_MS)
+      .setContentIntent(openPi)
+      .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+      .setCustomContentView(watchingViews)
+      .setCustomBigContentView(watchingViews)
+    if (silentUpdate) {
+      builder.setSilent(true)
+    } else {
+      builder.setDefaults(NotificationCompat.DEFAULT_SOUND)
+    }
+    return builder.build()
+  }
+
+  private fun dismissWatchingAlertNotification(context: Context) {
+    val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancel(WATCHING_ALERT_NOTIFICATION_ID)
+  }
+
+  private fun createHostOpenPendingIntent(appCtx: Context): PendingIntent {
+    val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+      putExtra(MainActivity.EXTRA_OPEN_ANDROID_HOST, true)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+    return PendingIntent.getActivity(
+      appCtx,
+      1043,
+      openIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+  }
+
+  private fun createHostDisconnectPendingIntent(appCtx: Context): PendingIntent {
+    val disconnectIntent = Intent(appCtx, AndroidHostNotificationReceiver::class.java).apply {
+      action = AndroidHostNotificationReceiver.ACTION_DISCONNECT_ACTIVE_CONTROLLERS
+    }
+    return PendingIntent.getBroadcast(
+      appCtx,
+      1047,
+      disconnectIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+  }
+
+  private fun createHostWatchingRemoteViews(
+    appCtx: Context,
+    watchingText: String,
+    disconnectPi: PendingIntent,
+  ): RemoteViews = RemoteViews(appCtx.packageName, R.layout.notif_host_watching).apply {
+    setTextViewText(R.id.notif_watching_text, watchingText)
+    setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPi)
+  }
+
+  fun restoreWatchingNotificationAfterDismiss(
+    context: Context,
+    onComplete: () -> Unit = {},
+  ) {
+    val appCtx = context.applicationContext
+    scope.launch {
+      try {
+        delay(WATCHING_NOTIFICATION_RESTORE_DELAY_MS)
+        val ownerPresent = currentNotifOwner != null
+        val state = AndroidHostCoordinator.uiState.value
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notificationsEnabled = AndroidHostCoordinator.areNotificationsEnabled(appCtx)
+        val channelEnabled = isHostChannelEnabled(nm)
+        val activePresent = if (ownerPresent && notificationsEnabled && channelEnabled) {
+          isHostNotificationActive(nm)
+        } else {
+          null
+        }
+        if (
+          shouldRestoreDismissedWatchingNotification(
+            hasOwner = ownerPresent,
+            state = state,
+            notificationsEnabled = notificationsEnabled,
+            channelEnabled = channelEnabled,
+            activeHostNotifPresent = activePresent,
+          )
+        ) {
+          Log.i(TAG, "Restoring dismissed watching notification via deleteIntent")
+          refreshNotificationIfNeeded(appCtx, force = true)
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Failed to restore dismissed watching notification: ${t.message}")
+      } finally {
+        onComplete()
+      }
+    }
+  }
+
+  private fun isHostNotificationActive(nm: NotificationManager): Boolean? =
+    isNotificationIdActive(nm, HOST_NOTIFICATION_ID)
+
+  private fun isNotificationIdActive(nm: NotificationManager, notifId: Int): Boolean? =
+    runCatching {
+      nm.activeNotifications.any { it.id == notifId }
+    }.getOrNull()
+
+  private fun isHostChannelEnabled(nm: NotificationManager): Boolean =
+    runCatching {
+      val channel = nm.getNotificationChannel(HOST_CHANNEL_ID) ?: return true
+      channel.importance != NotificationManager.IMPORTANCE_NONE
+    }.getOrDefault(true)
 
   private fun computeNotificationText(state: AndroidHostUiState): String {
     val modeLabel = when {
@@ -874,8 +1125,67 @@ internal object AndroidHostTunnelController {
   }
 }
 
+internal fun shouldHydrateControllersForWatchingNotification(
+  watchingActive: Boolean,
+  state: AndroidHostUiState,
+  handle: Long,
+): Boolean = watchingActive && state.controllers.isEmpty() && handle > 0L
+
 internal fun isHostWatchingActive(state: AndroidHostUiState): Boolean =
   state.controllers.isNotEmpty() || state.streaming
+
+internal enum class WatchingAlertAction {
+  NONE,
+  POPUP_ALERT,
+  UPDATE_ACTIVE_SILENTLY,
+  DISMISS,
+}
+
+internal fun resolveWatchingAlertAction(
+  wasWatching: Boolean,
+  nowWatching: Boolean,
+  previousText: String,
+  currentText: String,
+  alertNotificationCurrentlyActive: Boolean,
+): WatchingAlertAction = when {
+  !nowWatching -> if (wasWatching || alertNotificationCurrentlyActive) {
+    WatchingAlertAction.DISMISS
+  } else {
+    WatchingAlertAction.NONE
+  }
+  !wasWatching -> WatchingAlertAction.POPUP_ALERT
+  currentText != previousText && alertNotificationCurrentlyActive -> WatchingAlertAction.UPDATE_ACTIVE_SILENTLY
+  else -> WatchingAlertAction.NONE
+}
+
+internal fun shouldRestoreDismissedWatchingNotification(
+  hasOwner: Boolean,
+  state: AndroidHostUiState,
+  notificationsEnabled: Boolean,
+  channelEnabled: Boolean,
+  activeHostNotifPresent: Boolean?,
+): Boolean {
+  if (!hasOwner || !notificationsEnabled || !channelEnabled) return false
+  if (!isHostWatchingActive(state)) return false
+  return activeHostNotifPresent != true
+}
+
+internal fun shouldRefreshHostNotification(
+  force: Boolean,
+  sigChanged: Boolean,
+  hasOwner: Boolean,
+  state: AndroidHostUiState,
+  notificationsEnabled: Boolean,
+  channelEnabled: Boolean,
+  activeHostNotifPresent: Boolean?,
+): Boolean {
+  if (!hasOwner) return false
+  if (force || sigChanged) return true
+  return notificationsEnabled &&
+    channelEnabled &&
+    isHostWatchingActive(state) &&
+    activeHostNotifPresent == false
+}
 
 internal fun formatHostWatchingNotificationText(
   controllers: List<RemoteControllerInfo>,

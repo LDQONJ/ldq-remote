@@ -31,3 +31,36 @@ func TestRenderHollowTrayIconTemplatePNG(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderAppBalloonIconPNG(t *testing.T) {
+	raw := renderAppBalloonIconPNG(128)
+	if len(raw) == 0 {
+		t.Fatal("expected non-empty balloon icon PNG")
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("png.Decode: %v", err)
+	}
+	if img.Bounds().Dx() != 128 || img.Bounds().Dy() != 128 {
+		t.Fatalf("unexpected balloon icon bounds %v", img.Bounds())
+	}
+	_, _, _, aCorner := img.At(0, 0).RGBA()
+	if aCorner != 0 {
+		t.Fatalf("expected transparent outer corner, got alpha=%d", aCorner)
+	}
+	// White squircle background inside monitor interior (x=66, y=48 in 14..94).
+	w := float64(img.Bounds().Dx())
+	cardX := int((66.0 - 14.0) / 80.0 * w)
+	cardY := int((48.0 - 14.0) / 80.0 * w)
+	rCard, gCard, bCard, aCard := img.At(cardX, cardY).RGBA()
+	if aCard < 0xf000 || rCard < 0xf000 || gCard < 0xf000 || bCard < 0xf000 {
+		t.Fatalf("expected white card background pixel, got rgba=(%d,%d,%d,%d)", rCard, gCard, bCard, aCard)
+	}
+	// Brand blue foreground pixel on monitor top bezel (x=54, y=33.8 in 14..94).
+	fgX := int((54.0 - 14.0) / 80.0 * w)
+	fgY := int((33.8 - 14.0) / 80.0 * w)
+	rFg, gFg, bFg, aFg := img.At(fgX, fgY).RGBA()
+	if aFg < 0xf000 || bFg <= rFg || bFg < 0xd000 {
+		t.Fatalf("expected brand blue foreground pixel, got rgba=(%d,%d,%d,%d)", rFg, gFg, bFg, aFg)
+	}
+}

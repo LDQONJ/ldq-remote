@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	smCxIcon   = 11
 	smCxSmIcon = 49
 	smCySmIcon = 50
 )
@@ -47,6 +48,32 @@ func createMinimalAppIcon(online bool) windows.Handle {
 		uintptr(cx),
 		uintptr(cy),
 		0x00008000,
+	)
+	return windows.Handle(h)
+}
+
+// createLargeBalloonAppIcon renders a high-DPI colored app icon for Windows toast/balloon
+// notifications so Windows does not upscale the small 16px/20px tray icon.
+func createLargeBalloonAppIcon() windows.Handle {
+	cx := int(getSmallIconMetric(smCxIcon, 64))
+	size := cx * 2
+	if size < 128 {
+		size = 128
+	} else if size > 256 {
+		size = 256
+	}
+	raw := renderAppBalloonIconPNG(size)
+	if len(raw) == 0 {
+		return 0
+	}
+	h, _, _ := procCreateIconFromResEx.Call(
+		uintptr(unsafe.Pointer(&raw[0])),
+		uintptr(len(raw)),
+		1,          // fIcon = TRUE
+		0x00030000, // dwVersion
+		uintptr(size),
+		uintptr(size),
+		0x00000000,
 	)
 	return windows.Handle(h)
 }

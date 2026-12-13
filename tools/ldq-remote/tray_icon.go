@@ -16,6 +16,98 @@ func renderHollowTrayIconTemplatePNG(size int) []byte {
 	return encodeNRGBAPNG(renderHollowTrayIconColorImage(size, color.NRGBA{R: 0, G: 0, B: 0, A: 255}))
 }
 
+func renderAppBalloonIconPNG(size int) []byte {
+	return encodeNRGBAPNG(renderAppBalloonIconImage(size))
+}
+
+func renderAppBalloonIconImage(size int) *image.NRGBA {
+	if size < 48 {
+		size = 48
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+
+	const (
+		minCoord   = 14.0
+		span       = 80.0
+		subSamples = 4
+	)
+	scale := span / float64(size)
+	aaWidth := math.Max(0.55, scale*0.65)
+	brandBlue := color.NRGBA{R: 10, G: 132, B: 255, A: 255}
+	cardWhite := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	borderCol := color.NRGBA{R: 215, G: 227, B: 240, A: 255}
+
+	for py := 0; py < size; py++ {
+		for px := 0; px < size; px++ {
+			var sumR, sumG, sumB, sumA float64
+			for sy := 0; sy < subSamples; sy++ {
+				for sx := 0; sx < subSamples; sx++ {
+					vx := minCoord + (float64(px)+(float64(sx)+0.5)/subSamples)*scale
+					vy := minCoord + (float64(py)+(float64(sy)+0.5)/subSamples)*scale
+
+					dCard := sdRoundBox(vx, vy, 54.0, 54.0, 38.0, 38.0, 10.0)
+					cardCov := sdfCoverage(dCard, aaWidth)
+					if cardCov <= 0 {
+						continue
+					}
+
+					// Subtle outer border inside the white squircle for contrast on both light/dark themes.
+					borderMix := 0.0
+					if dCard > -1.3 {
+						borderMix = clamp01((dCard + 1.3) / 1.3)
+					}
+					bgR := float64(cardWhite.R)*(1.0-borderMix) + float64(borderCol.R)*borderMix
+					bgG := float64(cardWhite.G)*(1.0-borderMix) + float64(borderCol.G)*borderMix
+					bgB := float64(cardWhite.B)*(1.0-borderMix) + float64(borderCol.B)*borderMix
+
+					dFg := sampleForegroundSDF(vx, vy, 4.55)
+					fgCov := sdfCoverage(dFg, aaWidth)
+
+					sr := bgR*(1.0-fgCov) + float64(brandBlue.R)*fgCov
+					sg := bgG*(1.0-fgCov) + float64(brandBlue.G)*fgCov
+					sb := bgB*(1.0-fgCov) + float64(brandBlue.B)*fgCov
+
+					sumR += sr * cardCov
+					sumG += sg * cardCov
+					sumB += sb * cardCov
+					sumA += cardCov
+				}
+			}
+			n := float64(subSamples * subSamples)
+			alpha := sumA / n
+			if alpha > 0.004 {
+				img.SetNRGBA(px, py, color.NRGBA{
+					R: uint8(math.Round(clamp01(sumR/(n*alpha)/255.0) * 255.0)),
+					G: uint8(math.Round(clamp01(sumG/(n*alpha)/255.0) * 255.0)),
+					B: uint8(math.Round(clamp01(sumB/(n*alpha)/255.0) * 255.0)),
+					A: uint8(math.Round(clamp01(alpha) * 255.0)),
+				})
+			}
+		}
+	}
+	return img
+}
+
+func sdfCoverage(d, aaWidth float64) float64 {
+	if d <= -aaWidth {
+		return 1.0
+	}
+	if d >= aaWidth {
+		return 0.0
+	}
+	return 0.5 - (d / (2.0 * aaWidth))
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 func encodeNRGBAPNG(img *image.NRGBA) []byte {
 	if img == nil {
 		return nil
