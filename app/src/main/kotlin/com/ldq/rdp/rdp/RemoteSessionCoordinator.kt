@@ -1008,7 +1008,8 @@ object RemoteSessionCoordinator {
       val pointerController = PointerCaptureController(
         desktopWidth = initW,
         desktopHeight = initH,
-        sensitivity = requestedProfile.mouseSensitivity,
+        sensitivity = requestedProfile.physicalMouseSensitivity.coerceIn(0.2f, 2.5f),
+        touchpadSensitivity = requestedProfile.mouseSensitivity.coerceIn(0.2f, 2.5f),
       )
 
       lateinit var sessionRef: ActiveSession
@@ -1327,6 +1328,10 @@ object RemoteSessionCoordinator {
       }
       active.profile = synced
       active.profileFlow.value = synced
+      if (!active.isExtendMode) {
+        active.pointerController.touchpadSensitivity = synced.mouseSensitivity.coerceIn(0.2f, 2.5f)
+        active.pointerController.sensitivity = synced.physicalMouseSensitivity.coerceIn(0.2f, 2.5f)
+      }
       active.engine.setAutoSwitchRelay(synced.autoSwitchRelay)
       active.engine.setAggressivePunch(synced.aggressivePunch)
       recomputeFocusAndAudioLocked(active.scope.coroutineContext.let { null })

@@ -399,4 +399,31 @@ class VirtualTouchpadControllerTest {
     assertTrue(sink.buttons.isEmpty())
     assertTrue(sink.moves.isNotEmpty())
   }
+
+  @Test
+  fun touchpadMoveUsesTouchpadSensitivityIndependentOfPhysicalMouseSensitivity() {
+    val baseSink = RecordingSink()
+    val (baseCtrl, basePc) = createController(baseSink)
+    basePc.sensitivity = 0.3f
+    basePc.touchpadSensitivity = 1.0f
+
+    baseCtrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(VirtualTouchpadController.TouchPoint(0, 400f, 400f)))
+    baseCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 16L, listOf(VirtualTouchpadController.TouchPoint(0, 420f, 400f)))
+    val baseStartX = basePc.cursorX
+    baseCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 36L, listOf(VirtualTouchpadController.TouchPoint(0, 500f, 400f)))
+    val baseDelta = basePc.cursorX - baseStartX
+    assertEquals(80, baseDelta)
+
+    val boostedSink = RecordingSink()
+    val (boostedCtrl, boostedPc) = createController(boostedSink)
+    boostedPc.sensitivity = 0.2f
+    boostedPc.touchpadSensitivity = 2.0f
+
+    boostedCtrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(VirtualTouchpadController.TouchPoint(0, 400f, 400f)))
+    boostedCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 16L, listOf(VirtualTouchpadController.TouchPoint(0, 420f, 400f)))
+    val boostedStartX = boostedPc.cursorX
+    boostedCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 36L, listOf(VirtualTouchpadController.TouchPoint(0, 500f, 400f)))
+    val boostedDelta = boostedPc.cursorX - boostedStartX
+    assertEquals(160, boostedDelta)
+  }
 }

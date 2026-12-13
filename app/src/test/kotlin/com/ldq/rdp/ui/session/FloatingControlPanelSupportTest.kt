@@ -1,8 +1,11 @@
 package com.ldq.rdp.ui.session
 
+import com.ldq.rdp.model.AndroidResolutionPolicy
+import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -118,5 +121,55 @@ class FloatingControlPanelSupportTest {
     )
     assertNull(dupPort.savedRule)
     assertNotNull(dupPort.errorMessage)
+  }
+
+  @Test
+  fun instantApplySettingsDoNotTriggerDeferredApplyBarWhileDeferredSettingsDo() {
+    val profile = ConnectionProfile(
+      id = "p-1",
+      name = "PC",
+      host = "192.168.1.10",
+      width = 1920,
+      height = 1080,
+      streamFps = 60,
+      targetBitrateMbps = 14,
+      mouseSensitivity = 1.0f,
+      physicalMouseSensitivity = 1.0f,
+    )
+    val noDeferred = hasDeferredControlPanelChanges(
+      profile = profile,
+      needReconnect = false,
+      liveResolutionMismatch = false,
+      pendingFps = profile.streamFps,
+      pendingBitrateMbps = profile.targetBitrateMbps,
+      pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode),
+      pendingWidth = profile.width,
+      pendingHeight = profile.height,
+      scaleChanged = false,
+      pendingVirtualDisplay = profile.useVirtualDisplay,
+      pendingPrivacyScreen = profile.privacyScreen,
+      pendingAutoUnlockWindows = profile.autoUnlockWindows,
+      pendingUnlockPassword = profile.unlockPassword,
+      pendingCodecMode = profile.codecMode,
+    )
+    assertFalse(noDeferred)
+
+    val bitrateChanged = hasDeferredControlPanelChanges(
+      profile = profile,
+      needReconnect = false,
+      liveResolutionMismatch = false,
+      pendingFps = profile.streamFps,
+      pendingBitrateMbps = 30,
+      pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode),
+      pendingWidth = profile.width,
+      pendingHeight = profile.height,
+      scaleChanged = false,
+      pendingVirtualDisplay = profile.useVirtualDisplay,
+      pendingPrivacyScreen = profile.privacyScreen,
+      pendingAutoUnlockWindows = profile.autoUnlockWindows,
+      pendingUnlockPassword = profile.unlockPassword,
+      pendingCodecMode = profile.codecMode,
+    )
+    assertTrue(bitrateChanged)
   }
 }

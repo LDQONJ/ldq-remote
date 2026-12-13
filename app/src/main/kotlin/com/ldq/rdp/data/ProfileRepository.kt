@@ -312,6 +312,7 @@ class ProfileRepository(
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
               naturalScroll = obj.optBoolean("naturalScroll", true),
               mouseSensitivity = obj.optDouble("mouseSensitivity", 1.0).toFloat(),
+              physicalMouseSensitivity = obj.optDouble("physicalMouseSensitivity", 1.0).toFloat(),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
             )
           )
@@ -424,6 +425,7 @@ class ProfileRepository(
           put("showTouchpadMouseButtons", profile.showTouchpadMouseButtons)
           put("naturalScroll", profile.naturalScroll)
           put("mouseSensitivity", profile.mouseSensitivity.toDouble())
+          put("physicalMouseSensitivity", profile.physicalMouseSensitivity.toDouble())
           if (profile.portForwards.isNotEmpty()) {
             put("portForwards", encodePortForwards(profile.portForwards))
           }

@@ -76,4 +76,24 @@ class PointerCaptureControllerTest {
     org.junit.Assert.assertNotEquals(preReleaseX, nextX)
     org.junit.Assert.assertNotEquals(preReleaseY, nextY)
   }
+
+  @Test
+  fun separatesPhysicalMouseSensitivityFromTouchpadSensitivity() {
+    val controller = PointerCaptureController(
+      desktopWidth = 1920,
+      desktopHeight = 1080,
+      sensitivity = 0.5f,
+      touchpadSensitivity = 2.0f,
+    )
+    val startX = controller.cursorX
+    val startY = controller.cursorY
+
+    val (afterPhysicalX, afterPhysicalY) = controller.moveRelative(20f, 10f)
+    assertEquals(startX + 10, afterPhysicalX)
+    assertEquals(startY + 5, afterPhysicalY)
+
+    val (afterTouchpadX, afterTouchpadY) = controller.moveTouchpadRelative(20f, 10f)
+    assertEquals(afterPhysicalX + 40, afterTouchpadX)
+    assertEquals(afterPhysicalY + 20, afterTouchpadY)
+  }
 }

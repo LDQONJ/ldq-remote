@@ -1106,7 +1106,7 @@ class RemoteSessionActivity : ComponentActivity() {
             }
           },
           onExtendSensitivityChanged = { sens ->
-            pointerController.sensitivity = sens.coerceIn(0.2f, 2.5f)
+            pointerController.touchpadSensitivity = sens.coerceIn(0.2f, 2.5f)
           },
           onExtendShowDesktop = {
             if (isEffectiveViewOnly()) return@RemoteSessionScreen
@@ -1606,7 +1606,8 @@ class RemoteSessionActivity : ComponentActivity() {
     }
     profile = mergedUpdated
     activeProfileState.value = mergedUpdated
-    pointerController.sensitivity = mergedUpdated.mouseSensitivity
+    pointerController.touchpadSensitivity = mergedUpdated.mouseSensitivity.coerceIn(0.2f, 2.5f)
+    pointerController.sensitivity = mergedUpdated.physicalMouseSensitivity.coerceIn(0.2f, 2.5f)
     surfaceView?.setPointerCaptureEnabled(
       mergedUpdated.usePointerCapture && !extendUiState.value.enabled && !mergedUpdated.isAndroidHost,
     )

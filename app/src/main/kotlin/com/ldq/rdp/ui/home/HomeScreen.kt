@@ -3760,6 +3760,7 @@ private class ProfileEditorFormState(
   var touchInputMode by mutableStateOf(initial.touchInputMode)
   var naturalScroll by mutableStateOf(initial.naturalScroll)
   var mouseSensitivity by mutableStateOf(initial.mouseSensitivity.coerceIn(0.2f, 2.5f))
+  var physicalMouseSensitivity by mutableStateOf(initial.physicalMouseSensitivity.coerceIn(0.2f, 2.5f))
 
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 
@@ -3850,6 +3851,7 @@ private class ProfileEditorFormState(
       touchInputMode = touchInputMode,
       naturalScroll = naturalScroll,
       mouseSensitivity = mouseSensitivity,
+      physicalMouseSensitivity = physicalMouseSensitivity,
     ).withUnifiedScale(unifiedScalePercent)
     return if (relayPool.isNotEmpty() || selectedPoolIds.isNotEmpty() || !hasLegacyFallbackRelay) {
       bindProfileToRelayPool(baseSaved, selectedPoolIds, relayPool)
@@ -4077,10 +4079,10 @@ private fun ProfileSectionEditorFields(
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
       )
-      if (!form.isAndroidHost || form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+      if (form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
         val sensTenths = (form.mouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
         Text(
-          text = "指针移动灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
+          text = "触控板指针灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
           style = MaterialTheme.typography.labelMedium,
           color = TextSecondary,
         )
@@ -4096,6 +4098,20 @@ private fun ProfileSectionEditorFields(
           subtitle = "锁定鼠标光标，防止滑至屏幕边缘误触系统手势",
           checked = form.usePointerCapture,
           onCheckedChange = { form.usePointerCapture = it },
+        )
+        val physicalSensTenths = (form.physicalMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
+        Text(
+          text = "物理鼠标指针灵敏度：${physicalSensTenths / 10}.${physicalSensTenths % 10}x",
+          style = MaterialTheme.typography.labelMedium,
+          color = if (form.usePointerCapture) TextSecondary else TextMuted,
+        )
+        MinimalSlider(
+          value = form.physicalMouseSensitivity,
+          onValueChange = {
+            form.physicalMouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f)
+          },
+          valueRange = 0.2f..2.5f,
+          enabled = form.usePointerCapture,
         )
       }
       MinimalSwitchRow(

@@ -112,8 +112,42 @@ import com.ldq.rdp.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * Returns whether [RemoteControlPanel] has deferred edits that require tapping the bottom
+ * "应用生效 / 应用并重连" bar. Instant-apply controls (sensitivities, touch mode, switches that
+ * commit immediately via `onApplySettings`) are excluded so interacting with them never triggers
+ * the confirmation bar.
+ */
+internal fun hasDeferredControlPanelChanges(
+  profile: ConnectionProfile,
+  needReconnect: Boolean,
+  liveResolutionMismatch: Boolean,
+  pendingFps: Int,
+  pendingBitrateMbps: Int,
+  pendingAndroidResMode: String,
+  pendingWidth: Int,
+  pendingHeight: Int,
+  scaleChanged: Boolean,
+  pendingVirtualDisplay: Boolean,
+  pendingPrivacyScreen: Boolean,
+  pendingAutoUnlockWindows: Boolean,
+  pendingUnlockPassword: String,
+  pendingCodecMode: CodecMode,
+): Boolean = needReconnect ||
+  liveResolutionMismatch ||
+  pendingFps != profile.streamFps ||
+  pendingBitrateMbps != profile.targetBitrateMbps ||
+  (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
+  pendingWidth != profile.width ||
+  pendingHeight != profile.height ||
+  scaleChanged ||
+  pendingVirtualDisplay != profile.useVirtualDisplay ||
+  pendingPrivacyScreen != profile.privacyScreen ||
+  pendingAutoUnlockWindows != profile.autoUnlockWindows ||
+  pendingUnlockPassword != profile.unlockPassword ||
+  pendingCodecMode != profile.codecMode
 
 internal enum class ControlPanelPage(val title: String) {
   HOME("控制面板"),
@@ -407,6 +441,9 @@ internal fun RemoteSessionControlPanelCard(
   var pendingMouseSensitivity by remember(profile.mouseSensitivity) {
     mutableStateOf(profile.mouseSensitivity.coerceIn(0.2f, 2.5f))
   }
+  var pendingPhysicalMouseSensitivity by remember(profile.physicalMouseSensitivity) {
+    mutableStateOf(profile.physicalMouseSensitivity.coerceIn(0.2f, 2.5f))
+  }
 
   val connectedPeripherals by rememberConnectedPeripherals()
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
@@ -475,26 +512,22 @@ internal fun RemoteSessionControlPanelCard(
         targetWidth = pendingWidth,
         targetHeight = pendingHeight,
       )
-  val hasPendingChanges = needReconnect ||
-    liveResolutionMismatch ||
-    pendingAutoSwitchRelay != profile.autoSwitchRelay ||
-    pendingAggressivePunch != profile.aggressivePunch ||
-    pendingFps != profile.streamFps ||
-    pendingBitrateMbps != profile.targetBitrateMbps ||
-    (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
-    pendingWidth != profile.width ||
-    pendingHeight != profile.height ||
-    scaleChanged ||
-    pendingVirtualDisplay != profile.useVirtualDisplay ||
-    pendingPrivacyScreen != profile.privacyScreen ||
-    pendingRedirectAudio != profile.redirectAudio ||
-    pendingBlockHostInput != profile.blockHostInput ||
-    pendingAutoUnlockWindows != profile.autoUnlockWindows ||
-    pendingUnlockPassword != profile.unlockPassword ||
-    pendingLockOnDisconnect != profile.lockOnDisconnect ||
-    pendingTouchInputMode != profile.touchInputMode ||
-    abs(pendingMouseSensitivity - profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) >= 0.05f ||
-    pendingCodecMode != profile.codecMode
+  val hasPendingChanges = hasDeferredControlPanelChanges(
+    profile = profile,
+    needReconnect = needReconnect,
+    liveResolutionMismatch = liveResolutionMismatch,
+    pendingFps = pendingFps,
+    pendingBitrateMbps = pendingBitrateMbps,
+    pendingAndroidResMode = pendingAndroidResMode,
+    pendingWidth = pendingWidth,
+    pendingHeight = pendingHeight,
+    scaleChanged = scaleChanged,
+    pendingVirtualDisplay = pendingVirtualDisplay,
+    pendingPrivacyScreen = pendingPrivacyScreen,
+    pendingAutoUnlockWindows = pendingAutoUnlockWindows,
+    pendingUnlockPassword = pendingUnlockPassword,
+    pendingCodecMode = pendingCodecMode,
+  )
 
   val panelSurfaceColor = if (LocalLdqPalette.current.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
 
@@ -1165,38 +1198,18 @@ internal fun RemoteSessionControlPanelCard(
                       )
                     }
                   }
-                  if (!profile.isAndroidHost || profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+                  if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                    val sensTenths = (pendingMouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                      ) {
-                        Text(
-                          text = "指针移动灵敏度",
-                          style = MaterialTheme.typography.bodySmall,
-                          color = TextPrimary,
-                        )
-                        Text(
-                          text = "${sensTenths / 10}.${sensTenths % 10}x",
-                          style = MaterialTheme.typography.labelMedium,
-                          fontFamily = FontFamily.Monospace,
-                          color = TextSecondary,
-                        )
-                      }
-                      MinimalSlider(
-                        value = pendingMouseSensitivity,
-                        onValueChange = { pendingMouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
-                        onValueChangeFinished = {
-                          if (pendingMouseSensitivity != profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) {
-                            onApplySettings(profile.copy(mouseSensitivity = pendingMouseSensitivity), false)
-                          }
-                        },
-                        valueRange = 0.2f..2.5f,
-                      )
-                    }
+                    ControlPanelSensitivitySliderRow(
+                      title = "触控板指针灵敏度",
+                      value = pendingMouseSensitivity,
+                      onValueChange = { pendingMouseSensitivity = it },
+                      onValueChangeFinished = {
+                        if (pendingMouseSensitivity != profile.mouseSensitivity.coerceIn(0.2f, 2.5f)) {
+                          onApplySettings(profile.copy(mouseSensitivity = pendingMouseSensitivity), false)
+                        }
+                      },
+                    )
                   }
                 }
 
@@ -1279,6 +1292,27 @@ internal fun RemoteSessionControlPanelCard(
                         onApplySettings(profile.copy(usePointerCapture = enabled), false)
                       },
                     )
+                    ControlPanelSensitivitySliderRow(
+                      title = "物理鼠标指针灵敏度",
+                      value = pendingPhysicalMouseSensitivity,
+                      enabled = profile.usePointerCapture,
+                      onValueChange = { pendingPhysicalMouseSensitivity = it },
+                      onValueChangeFinished = {
+                        if (pendingPhysicalMouseSensitivity != profile.physicalMouseSensitivity.coerceIn(0.2f, 2.5f)) {
+                          onApplySettings(
+                            profile.copy(physicalMouseSensitivity = pendingPhysicalMouseSensitivity),
+                            false,
+                          )
+                        }
+                      },
+                    )
+                    if (!profile.usePointerCapture) {
+                      Text(
+                        text = "当前为标准鼠标绝对定位，开启「沉浸式鼠标」后可调节物理鼠标灵敏度",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                      )
+                    }
                   } else {
                     Text(
                       text = "检测到外接鼠标时自动显示远程指针并使用绝对点击定位；手指触摸自动隐藏指针",
@@ -1973,6 +2007,7 @@ internal fun RemoteSessionControlPanelCard(
                 pendingLockOnDisconnect = profile.lockOnDisconnect
                 pendingTouchInputMode = profile.touchInputMode
                 pendingMouseSensitivity = profile.mouseSensitivity.coerceIn(0.2f, 2.5f)
+                pendingPhysicalMouseSensitivity = profile.physicalMouseSensitivity.coerceIn(0.2f, 2.5f)
               },
               modifier = Modifier.weight(0.8f).height(36.dp),
               shape = RoundedCornerShape(10.dp),
@@ -2023,6 +2058,7 @@ internal fun RemoteSessionControlPanelCard(
                   lockOnDisconnect = pendingLockOnDisconnect,
                   touchInputMode = pendingTouchInputMode,
                   mouseSensitivity = pendingMouseSensitivity,
+                  physicalMouseSensitivity = pendingPhysicalMouseSensitivity,
                 ).withUnifiedScale(pendingScalePercent)
                 val updated = if (sessionRelayPool.isNotEmpty() && (pendingRelayPoolIds.isNotEmpty() || cleanServer.isBlank())) {
                   bindProfileToRelayPool(baseProfile, pendingRelayPoolIds, sessionRelayPool)
@@ -2238,5 +2274,42 @@ internal fun PortForwardRuleEditorContent(
         Text("保存规则")
       }
     }
+  }
+}
+
+@Composable
+private fun ControlPanelSensitivitySliderRow(
+  title: String,
+  value: Float,
+  onValueChange: (Float) -> Unit,
+  onValueChangeFinished: () -> Unit,
+  enabled: Boolean = true,
+) {
+  val sensTenths = (value * 10f).roundToInt().coerceIn(2, 25)
+  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (enabled) TextPrimary else TextMuted,
+      )
+      Text(
+        text = "${sensTenths / 10}.${sensTenths % 10}x",
+        style = MaterialTheme.typography.labelMedium,
+        fontFamily = FontFamily.Monospace,
+        color = if (enabled) TextSecondary else TextMuted,
+      )
+    }
+    MinimalSlider(
+      value = value,
+      onValueChange = { onValueChange(((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f)) },
+      onValueChangeFinished = onValueChangeFinished,
+      valueRange = 0.2f..2.5f,
+      enabled = enabled,
+    )
   }
 }

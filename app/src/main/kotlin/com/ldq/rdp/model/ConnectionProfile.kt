@@ -627,6 +627,7 @@ data class ConnectionProfile(
   val showTouchpadMouseButtons: Boolean = false,
   val naturalScroll: Boolean = true,
   val mouseSensitivity: Float = 1.0f,
+  val physicalMouseSensitivity: Float = 1.0f,
   val portForwards: List<PortForwardRule> = emptyList(),
 ) {
   val isMacOsHost: Boolean

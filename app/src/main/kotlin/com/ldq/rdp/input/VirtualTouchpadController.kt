@@ -707,7 +707,7 @@ class VirtualTouchpadController(
 
     val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) / REFERENCE_TRACKPAD_WIDTH_DP
     val scale = baseDesktopPxPerDp * computePointerGain()
-    val (x, y) = pointerController.moveRelative(dxDp * scale, dyDp * scale)
+    val (x, y) = pointerController.moveTouchpadRelative(dxDp * scale, dyDp * scale)
     sink.moveCursor(x, y)
   }
 
@@ -835,7 +835,7 @@ class VirtualTouchpadController(
 
     val factor = (dtMs / 16f) * EDGE_PAN_MAX_DP_PER_TICK
     val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) / REFERENCE_TRACKPAD_WIDTH_DP
-    val (x, y) = pointerController.moveRelative(ex * factor * baseDesktopPxPerDp, ey * factor * baseDesktopPxPerDp)
+    val (x, y) = pointerController.moveTouchpadRelative(ex * factor * baseDesktopPxPerDp, ey * factor * baseDesktopPxPerDp)
     sink.moveCursor(x, y)
     return true
   }

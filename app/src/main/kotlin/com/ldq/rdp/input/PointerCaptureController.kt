@@ -12,6 +12,7 @@ class PointerCaptureController(
   desktopWidth: Int,
   desktopHeight: Int,
   var sensitivity: Float = 1.0f,
+  var touchpadSensitivity: Float = 1.0f,
 ) {
   @Volatile
   var desktopWidth: Int = desktopWidth.coerceAtLeast(1)
@@ -47,12 +48,21 @@ class PointerCaptureController(
   }
 
   @Synchronized
-  fun moveRelative(deltaX: Float, deltaY: Float): Pair<Int, Int> {
-    cursorXFloat += deltaX * sensitivity
-    cursorYFloat += deltaY * sensitivity
+  fun moveRelative(
+    deltaX: Float,
+    deltaY: Float,
+    sensitivityOverride: Float = sensitivity,
+  ): Pair<Int, Int> {
+    cursorXFloat += deltaX * sensitivityOverride
+    cursorYFloat += deltaY * sensitivityOverride
     clampCursor()
     return cursorX to cursorY
   }
+
+  /** Moves the cursor using the full-screen touchpad sensitivity rather than physical mouse sensitivity. */
+  @Synchronized
+  fun moveTouchpadRelative(deltaX: Float, deltaY: Float): Pair<Int, Int> =
+    moveRelative(deltaX, deltaY, sensitivityOverride = touchpadSensitivity)
 
   @Synchronized
   fun moveAbsolute(viewX: Float, viewY: Float, viewWidth: Int, viewHeight: Int): Pair<Int, Int> {
