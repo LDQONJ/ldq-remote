@@ -2507,3 +2507,324 @@ func TestMultiSessionConcurrentHostsAndMuteWhenUnfocused(t *testing.T) {
 		t.Fatalf("expected 0 active sessions after DisconnectRemoteClient, got sessions=%+v session=%+v", afterAll.Sessions, afterAll.Session)
 	}
 }
+
+func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *testing.T) {
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "standalone-pf-srv-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	startEcho := func(prefix string) (net.Listener, int) {
+		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatalf("listen echo %s: %v", prefix, lErr)
+		}
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(nc net.Conn) {
+					defer nc.Close()
+					buf := make([]byte, 512)
+					for {
+						n, rErr := nc.Read(buf)
+						if n > 0 {
+							_, _ = nc.Write([]byte(prefix + ":" + string(buf[:n])))
+						}
+						if rErr != nil {
+							return
+						}
+					}
+				}(c)
+			}
+		}()
+		return ln, ln.Addr().(*net.TCPAddr).Port
+	}
+
+	reservePort := func() int {
+		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatalf("reservePort: %v", lErr)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return p
+	}
+
+	echo1Ln, echo1Port := startEcho("h1")
+	defer echo1Ln.Close()
+	echo2Ln, echo2Port := startEcho("h2")
+	defer echo2Ln.Close()
+
+	host1, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "standalone-pf-room-1",
+		Token:       "standalone-pf-tok-1",
+		ServerToken: "standalone-pf-srv-tok",
+		TargetAddr:  echo1Ln.Addr().String(),
+		BindIP:      "127.0.0.1",
+		StateDir:    t.TempDir(),
+		HostOS:      "windows",
+	})
+	if err != nil {
+		t.Fatalf("StartHost 1: %v", err)
+	}
+	defer host1.Close()
+	go func() { _ = host1.Run(ctx) }()
+
+	host2, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "standalone-pf-room-2",
+		Token:       "standalone-pf-tok-2",
+		ServerToken: "standalone-pf-srv-tok",
+		TargetAddr:  echo2Ln.Addr().String(),
+		BindIP:      "127.0.0.1",
+		StateDir:    t.TempDir(),
+		HostOS:      "linux",
+	})
+	if err != nil {
+		t.Fatalf("StartHost 2: %v", err)
+	}
+	defer host2.Close()
+	go func() { _ = host2.Run(ctx) }()
+
+	var bridgeConn net.Conn
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-standalone-pf-pipe`,
+		stateDirOverride: t.TempDir(),
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(40 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+		_, _ = app.StopAllStandalonePortForwards()
+	}()
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	fwd1Port := reservePort()
+	fwd2Port := reservePort()
+	rev1RemotePort := reservePort()
+	ctrlEchoLn, ctrlEchoPort := startEcho("ctrl")
+	defer ctrlEchoLn.Close()
+
+	p1 := RemoteHostProfile{
+		ID:              "pf-host-1",
+		Name:            "PF-Host-1",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportP2PFirst,
+		TunnelServer:    srv.Addr().String(),
+		TunnelPort:      srvPort,
+		TunnelRoom:      "standalone-pf-room-1",
+		TunnelToken:     "standalone-pf-tok-1",
+		RelayServers:    []tunnel.RelayServerEntry{{Addr: srv.Addr().String(), Token: "standalone-pf-srv-tok"}},
+		PortForwards: []tunnel.PortForwardRule{
+			{ID: "f1", Name: "Echo1", Direction: tunnel.PortForwardForward, Enabled: true, LocalPort: fwd1Port, RemotePort: echo1Port},
+			{ID: "r1", Name: "Rev1", Direction: tunnel.PortForwardReverse, Enabled: true, LocalPort: ctrlEchoPort, RemotePort: rev1RemotePort},
+		},
+	}
+	p2 := RemoteHostProfile{
+		ID:              "pf-host-2",
+		Name:            "PF-Host-2",
+		SessionProtocol: SessionProtocolRDP,
+		TransportMode:   TransportP2PFirst,
+		TunnelServer:    srv.Addr().String(),
+		TunnelPort:      srvPort,
+		TunnelRoom:      "standalone-pf-room-2",
+		TunnelToken:     "standalone-pf-tok-2",
+		RelayServers:    []tunnel.RelayServerEntry{{Addr: srv.Addr().String(), Token: "standalone-pf-srv-tok"}},
+		PortForwards: []tunnel.PortForwardRule{
+			{ID: "f2", Name: "Echo2", Direction: tunnel.PortForwardForward, Enabled: true, LocalPort: fwd2Port, RemotePort: echo2Port},
+		},
+	}
+	if _, err := app.SaveRemoteProfile(p1); err != nil {
+		t.Fatalf("SaveRemoteProfile p1: %v", err)
+	}
+	if _, err := app.SaveRemoteProfile(p2); err != nil {
+		t.Fatalf("SaveRemoteProfile p2: %v", err)
+	}
+
+	// Start standalone port forwards on BOTH devices simultaneously without remote control.
+	snap1, err := app.StartStandalonePortForward(p1.ID)
+	if err != nil {
+		t.Fatalf("StartStandalonePortForward p1: %v", err)
+	}
+	if len(snap1.StandalonePortForwards) != 1 || !snap1.StandalonePortForwards[0].Connected {
+		t.Fatalf("expected p1 standalone PF connected, got %+v", snap1.StandalonePortForwards)
+	}
+	if host1.IsRemoteControlled() {
+		t.Fatalf("standalone PF must NOT mark host1 as remote-controlled")
+	}
+
+	snap2, err := app.StartStandalonePortForward(p2.ID)
+	if err != nil {
+		t.Fatalf("StartStandalonePortForward p2: %v", err)
+	}
+	if len(snap2.StandalonePortForwards) != 2 {
+		t.Fatalf("expected 2 concurrent standalone PF devices, got %+v", snap2.StandalonePortForwards)
+	}
+	if len(snap2.Sessions) != 0 {
+		t.Fatalf("expected 0 remote-control sessions, got %+v", snap2.Sessions)
+	}
+
+	assertForward := func(conn net.Conn, msg, want string) {
+		t.Helper()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, wErr := conn.Write([]byte(msg)); wErr != nil {
+			t.Fatalf("write %q: %v", msg, wErr)
+		}
+		buf := make([]byte, len(want))
+		if _, rErr := io.ReadFull(conn, buf); rErr != nil {
+			t.Fatalf("read %q: %v", want, rErr)
+		}
+		if string(buf) != want {
+			t.Fatalf("forward echo mismatch: got %q want %q", string(buf), want)
+		}
+	}
+
+	// Keep an active forward TCP connection open on p1 across remote control connect & disconnect!
+	liveFwd1, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p1 forward port: %v", err)
+	}
+	defer liveFwd1.Close()
+	assertForward(liveFwd1, "before-rc", "h1:before-rc")
+
+	liveFwd2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd2Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p2 forward port: %v", err)
+	}
+	defer liveFwd2.Close()
+	assertForward(liveFwd2, "ping2", "h2:ping2")
+
+	// Cross-device local forward port collision must be rejected cleanly.
+	if _, cErr := app.SaveProfilePortForwards(p2.ID, []tunnel.PortForwardRule{
+		{ID: "f2-dup", Name: "Dup", Direction: tunnel.PortForwardForward, Enabled: true, LocalPort: fwd1Port, RemotePort: echo2Port},
+	}); cErr == nil {
+		t.Fatalf("expected cross-device LocalPort conflict to fail")
+	}
+
+	// Connect remote control to p1 while standalone PF is running.
+	rcSnap, err := app.ConnectRemoteHost(p1.ID)
+	if err != nil {
+		t.Fatalf("ConnectRemoteHost p1: %v", err)
+	}
+	if !rcSnap.Session.Active || len(rcSnap.StandalonePortForwards) != 2 {
+		t.Fatalf("expected active RC session alongside 2 standalone PF views, got rc=%v pf=%d", rcSnap.Session.Active, len(rcSnap.StandalonePortForwards))
+	}
+	assertForward(liveFwd1, "during-rc", "h1:during-rc")
+
+	// Disconnect remote control on p1: BOTH p1 and p2 standalone PF + live TCP connections must survive!
+	afterDisc, err := app.DisconnectRemoteHost(p1.ID)
+	if err != nil {
+		t.Fatalf("DisconnectRemoteHost p1: %v", err)
+	}
+	if len(afterDisc.Sessions) != 0 || len(afterDisc.StandalonePortForwards) != 2 {
+		t.Fatalf("expected 0 RC sessions and 2 standalone PF preserved after RC disconnect, got rc=%d pf=%d",
+			len(afterDisc.Sessions), len(afterDisc.StandalonePortForwards))
+	}
+	assertForward(liveFwd1, "after-rc-disconnect", "h1:after-rc-disconnect")
+	assertForward(liveFwd2, "still-alive-2", "h2:still-alive-2")
+
+	// Wait briefly for reverse listener on host1 and test reverse traffic after RC disconnect too!
+	revConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", rev1RemotePort), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p1 reverse port after RC disconnect: %v", err)
+	}
+	defer revConn.Close()
+	assertForward(revConn, "rev-after-rc", "ctrl:rev-after-rc")
+
+	// Stopping p1 standalone PF closes p1 only, leaving p2 untouched.
+	afterStop1, err := app.StopStandalonePortForward(p1.ID)
+	if err != nil {
+		t.Fatalf("StopStandalonePortForward p1: %v", err)
+	}
+	if len(afterStop1.StandalonePortForwards) != 1 || afterStop1.StandalonePortForwards[0].ProfileID != p2.ID {
+		t.Fatalf("expected only p2 remaining after stopping p1, got %+v", afterStop1.StandalonePortForwards)
+	}
+	assertForward(liveFwd2, "after-stop-p1", "h2:after-stop-p1")
+
+	// Start RC first on p1 (no standalone PF), turn ON standalone PF mid-RC, then turn OFF standalone PF mid-RC:
+	// port forwarding (both forward & reverse) must seamlessly hand back to the open RC session!
+	if _, err := app.ConnectRemoteHost(p1.ID); err != nil {
+		t.Fatalf("ConnectRemoteHost p1 second round: %v", err)
+	}
+	if _, err := app.StartStandalonePortForward(p1.ID); err != nil {
+		t.Fatalf("StartStandalonePortForward p1 mid-RC: %v", err)
+	}
+	afterHandoffBack, err := app.StopStandalonePortForward(p1.ID)
+	if err != nil {
+		t.Fatalf("StopStandalonePortForward p1 mid-RC handoff back: %v", err)
+	}
+	if !afterHandoffBack.Session.Active || len(afterHandoffBack.StandalonePortForwards) != 1 {
+		t.Fatalf("expected active RC + p2 standalone only after handoff back, got rc=%v pf=%d",
+			afterHandoffBack.Session.Active, len(afterHandoffBack.StandalonePortForwards))
+	}
+
+	rcRestoredFwd, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p1 forward port after handoff back to RC: %v", err)
+	}
+	defer rcRestoredFwd.Close()
+	assertForward(rcRestoredFwd, "restored-fwd", "h1:restored-fwd")
+
+	var rcRestoredRev net.Conn
+	revDeadline := time.Now().Add(3 * time.Second)
+	for {
+		rcRestoredRev, err = net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", rev1RemotePort), 400*time.Millisecond)
+		if err == nil {
+			break
+		}
+		if time.Now().After(revDeadline) {
+			t.Fatalf("dial p1 reverse port after handoff back to RC: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer rcRestoredRev.Close()
+	assertForward(rcRestoredRev, "restored-rev", "ctrl:restored-rev")
+
+	// Disconnecting RC now (without standalone PF active) must tear down p1 port forwarding cleanly.
+	if _, err := app.DisconnectRemoteHost(p1.ID); err != nil {
+		t.Fatalf("DisconnectRemoteHost p1 after handoff back: %v", err)
+	}
+	if c, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 250*time.Millisecond); dErr == nil {
+		_ = c.Close()
+		t.Fatalf("expected p1 forward listener %d to close after RC disconnect", fwd1Port)
+	}
+}

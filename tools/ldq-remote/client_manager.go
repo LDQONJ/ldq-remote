@@ -222,10 +222,11 @@ type RemoteClientSnapshot struct {
 	RelayPool           []RelayPoolEntry                `json:"relayPool"`
 	DefaultPairRelayIDs []string                        `json:"defaultPairRelayIds"`
 	Profiles            []RemoteHostProfile             `json:"profiles"`
-	Session             RemoteClientSessionView         `json:"session"`
-	Sessions            []RemoteClientSessionView       `json:"sessions"`
-	StandaloneFilePeer  *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
-	HostStatuses        map[string]RemoteHostLiveStatus `json:"hostStatuses"`
+	Session                RemoteClientSessionView         `json:"session"`
+	Sessions               []RemoteClientSessionView       `json:"sessions"`
+	StandaloneFilePeer     *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
+	StandalonePortForwards []StandalonePortForwardView     `json:"standalonePortForwards,omitempty"`
+	HostStatuses           map[string]RemoteHostLiveStatus `json:"hostStatuses"`
 	Wallpapers          map[string]string               `json:"wallpapers"`
 	PeerUnpairedNames   []string                        `json:"peerUnpairedNames,omitempty"`
 }
@@ -1075,6 +1076,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		spCopy := sp
 		standalonePeer = &spCopy
 	}
+	standalonePortForwards := a.buildStandalonePortForwardViewsLocked()
 	a.clientMu.Unlock()
 
 	if loadErr != nil {
@@ -1090,19 +1092,20 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		poolEntries = []RelayPoolEntry{}
 	}
 	return RemoteClientSnapshot{
-		LocalDeviceName:     tunnel.DefaultHostDisplayName(),
-		LocalFingerprint:    localFP,
-		LocalShortFP:        shortFP,
-		ProfilesPath:        profilesPath,
-		SuggestedServer:     suggestedSrv,
-		RelayPool:           poolEntries,
-		DefaultPairRelayIDs: poolSt.DefaultPairIDs,
-		Profiles:            profiles,
-		Session:             sessionView,
-		Sessions:            sessionViews,
-		StandaloneFilePeer:  standalonePeer,
-		HostStatuses:        statuses,
-		Wallpapers:          wallpapers,
+		LocalDeviceName:        tunnel.DefaultHostDisplayName(),
+		LocalFingerprint:       localFP,
+		LocalShortFP:           shortFP,
+		ProfilesPath:           profilesPath,
+		SuggestedServer:        suggestedSrv,
+		RelayPool:              poolEntries,
+		DefaultPairRelayIDs:    poolSt.DefaultPairIDs,
+		Profiles:               profiles,
+		Session:                sessionView,
+		Sessions:               sessionViews,
+		StandaloneFilePeer:     standalonePeer,
+		StandalonePortForwards: standalonePortForwards,
+		HostStatuses:           statuses,
+		Wallpapers:             wallpapers,
 	}, nil
 }
 
@@ -1189,6 +1192,10 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == norm.ID {
 		a.standaloneFile.profile = norm
 	}
+	if spf := a.standalonePortForwards[norm.ID]; spf != nil && !spf.closed {
+		spf.profile = norm
+		liveHub = spf.fwdHub
+	}
 	a.clientMu.Unlock()
 
 	if clearThumbForID != "" {
@@ -1224,6 +1231,7 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 
 	var toClose []*activeClientSession
 	var toCloseFile *standaloneFileSession
+	var toCloseForwards []*standalonePortForwardSession
 	var removed []RemoteHostProfile
 
 	a.clientMu.Lock()
@@ -1251,6 +1259,9 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 			toCloseFile = a.standaloneFile
 			a.standaloneFile = nil
 		}
+		if spf := a.detachStandalonePortForwardLocked(p.ID); spf != nil {
+			toCloseForwards = append(toCloseForwards, spf)
+		}
 	}
 	if len(removed) > 0 {
 		_ = saveRemoteProfilesAtomic(profilesPath, kept)
@@ -1262,6 +1273,9 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 	}
 	if toCloseFile != nil {
 		a.teardownStandaloneFileSession(toCloseFile)
+	}
+	for _, spf := range toCloseForwards {
+		a.teardownStandalonePortForwardSession(spf)
 	}
 	if len(removed) > 0 {
 		localFP, _ := a.loadClientIdentityCached(stateDir)
@@ -1397,6 +1411,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 
 	var toClose *activeClientSession
 	var toCloseFile *standaloneFileSession
+	var toCloseForward *standalonePortForwardSession
 	var deletedTarget *RemoteHostProfile
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
@@ -1409,6 +1424,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		toCloseFile = a.standaloneFile
 		a.standaloneFile = nil
 	}
+	toCloseForward = a.detachStandalonePortForwardLocked(id)
 	profiles, err := loadRemoteProfilesFromPath(profilesPath)
 	if err != nil {
 		a.clientMu.Unlock()
@@ -1417,6 +1433,9 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		}
 		if toCloseFile != nil {
 			a.teardownStandaloneFileSession(toCloseFile)
+		}
+		if toCloseForward != nil {
+			a.teardownStandalonePortForwardSession(toCloseForward)
 		}
 		return RemoteClientSnapshot{}, err
 	}
@@ -1437,11 +1456,17 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		if toCloseFile != nil {
 			a.teardownStandaloneFileSession(toCloseFile)
 		}
+		if toCloseForward != nil {
+			a.teardownStandalonePortForwardSession(toCloseForward)
+		}
 		return RemoteClientSnapshot{}, err
 	}
 	a.clientMu.Unlock()
 	if toCloseFile != nil {
 		a.teardownStandaloneFileSession(toCloseFile)
+	}
+	if toCloseForward != nil {
+		a.teardownStandalonePortForwardSession(toCloseForward)
 	}
 
 	a.deleteHostWallpaperThumbnail(stateDir, id)
@@ -1856,6 +1881,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		prevStandaloneFile = a.standaloneFile
 		a.standaloneFile = nil
 	}
+	hasStandalonePF := a.hasStandalonePortForwardLocked(id)
 	a.clientMu.Unlock()
 
 	if prevActive != nil {
@@ -1895,7 +1921,14 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		if a.clientDialFn == nil {
 			a.clientDialFn = defaultStartTunnelClient
 		}
-		fwdHub = tunnel.NewPortForwardHub(profile.PortForwards)
+		initialFwdRules := profile.PortForwards
+		if hasStandalonePF {
+			initialFwdRules = nil
+		}
+		fwdHub = tunnel.NewPortForwardHub(initialFwdRules)
+		if pipes := a.resolveForwardLoopPipeNames(); len(pipes) > 0 {
+			fwdHub.SetLocalPipeNames(pipes...)
+		}
 		fileHub = tunnel.NewFileHub()
 		tCtx, tunnelCancel = context.WithCancel(context.Background())
 		dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
@@ -1943,7 +1976,9 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
 			if localStreamPort <= 0 {
 				tunnelCancel()
-				fwdHub.Close()
+				if fwdHub != nil {
+					fwdHub.Close()
+				}
 				fileHub.Close()
 				_ = sess.Close()
 				return RemoteClientSnapshot{}, errors.New("当前隧道会话未启用串流端口，请升级或重启客户端")
@@ -3911,7 +3946,13 @@ func (a *App) buildSessionViewForSessionLocked(active *activeClientSession) Remo
 		BytesReceived:   active.closedBytesRecv,
 		PortForwards:    append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...),
 	}
-	if active.fwdHub != nil {
+	if spfHub, ok := a.standalonePortForwardHubForProfileLocked(active.profile.ID); ok {
+		view.PortForwardStatuses = spfHub.Statuses()
+		view.ReverseForwardUnsupported = spfHub.ReverseForwardUnsupported()
+		if spf := a.standalonePortForwards[active.profile.ID]; spf != nil && !spf.closed {
+			view.PortForwards = append([]tunnel.PortForwardRule(nil), spf.profile.PortForwards...)
+		}
+	} else if active.fwdHub != nil {
 		view.PortForwardStatuses = active.fwdHub.Statuses()
 		view.ReverseForwardUnsupported = active.fwdHub.ReverseForwardUnsupported()
 	}
@@ -3954,7 +3995,7 @@ func (a *App) buildSessionViewForSessionLocked(active *activeClientSession) Remo
 		view.BytesReceived += st.BytesReceived
 		view.RelayDisabled = st.RelayDisabled
 		view.CandidateStats = st.CandidateStats
-		if active.fwdHub == nil {
+		if active.fwdHub == nil && !a.hasStandalonePortForwardLocked(active.profile.ID) {
 			view.PortForwardStatuses = st.PortForwardStatuses
 			view.ReverseForwardUnsupported = st.ReverseForwardUnsupported
 		}
@@ -4006,10 +4047,23 @@ func (a *App) applyViewerPortForwardsForSession(active *activeClientSession, rul
 	profileID := active.profile.ID
 	transport := active.profile.TransportMode
 	hub := active.fwdHub
+	if spfHub, ok := a.standalonePortForwardHubForProfileLocked(profileID); ok {
+		hub = spfHub
+	}
+	sessFallback := active.sess
 	bridge := active.viewerBridge
+	if transport != TransportDirectTCP && (hub != nil || sessFallback != nil) {
+		if cErr := a.checkStandaloneForwardPortConflictLocked(profileID, norm); cErr != nil {
+			a.clientMu.Unlock()
+			if bridge != nil {
+				bridge.SendPortForwardsFailed(cErr.Error())
+			}
+			return cErr
+		}
+	}
 	a.clientMu.Unlock()
 
-	if transport == TransportDirectTCP || hub == nil {
+	if transport == TransportDirectTCP || (hub == nil && sessFallback == nil) {
 		err := errors.New("直连 TCP 模式未使用加密隧道，暂不支持端口映射")
 		if bridge != nil {
 			bridge.SendPortForwardsFailed(err.Error())
@@ -4017,7 +4071,14 @@ func (a *App) applyViewerPortForwardsForSession(active *activeClientSession, rul
 		return err
 	}
 
-	if err := hub.SetRules(norm); err != nil {
+	if hub != nil {
+		if err := hub.SetRules(norm); err != nil {
+			if bridge != nil {
+				bridge.SendPortForwardsFailed(err.Error())
+			}
+			return err
+		}
+	} else if _, err := sessFallback.SetPortForwardRules(norm); err != nil {
 		if bridge != nil {
 			bridge.SendPortForwardsFailed(err.Error())
 		}
@@ -4028,6 +4089,9 @@ func (a *App) applyViewerPortForwardsForSession(active *activeClientSession, rul
 	a.clientMu.Lock()
 	if a.isActiveSessionLocked(active) {
 		active.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+	}
+	if spf := a.standalonePortForwards[profileID]; spf != nil && !spf.closed {
+		spf.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
 	}
 	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
 	if loadErr == nil {

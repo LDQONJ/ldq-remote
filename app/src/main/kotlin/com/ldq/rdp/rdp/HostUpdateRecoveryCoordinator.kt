@@ -212,6 +212,7 @@ internal class HostUpdateRecoveryCoordinator(
                 dialTimeoutMs = policy.dialTimeoutMs,
                 maxTotalTimeoutMs = policy.maxTotalTimeoutMs,
                 skipUnreachableRelays = policy.skipUnreachableRelays,
+                includePortForwards = !com.ldq.rdp.tunnel.StandalonePortForwardManager.isEnabled(profile.id),
               )
               val started = dial.getOrNull()
               if (started != null) {

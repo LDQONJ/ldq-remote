@@ -1,0 +1,814 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+// StandalonePortForwardView summarizes an independently managed per-device port-forwarding tunnel.
+type StandalonePortForwardView struct {
+	ProfileID                 string                         `json:"profileId"`
+	ProfileName               string                         `json:"profileName,omitempty"`
+	HostOS                    string                         `json:"hostOs,omitempty"`
+	Enabled                   bool                           `json:"enabled"`
+	Connecting                bool                           `json:"connecting"`
+	Connected                 bool                           `json:"connected"`
+	HostUpdating              bool                           `json:"hostUpdating,omitempty"`
+	ModeLabel                 string                         `json:"modeLabel,omitempty"`
+	ActiveRoute               string                         `json:"activeRoute,omitempty"`
+	ActiveAddr                string                         `json:"activeAddr,omitempty"`
+	ActiveFamily              string                         `json:"activeFamily,omitempty"`
+	RemoteAddr                string                         `json:"remoteAddr,omitempty"`
+	BytesSent                 uint64                         `json:"bytesSent,omitempty"`
+	BytesReceived             uint64                         `json:"bytesReceived,omitempty"`
+	StartedAtMs               int64                          `json:"startedAtMs,omitempty"`
+	Error                     string                         `json:"error,omitempty"`
+	PortForwards              []tunnel.PortForwardRule       `json:"portForwards,omitempty"`
+	PortForwardStatuses       []tunnel.PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
+	ReverseForwardUnsupported bool                           `json:"reverseForwardUnsupported,omitempty"`
+}
+
+type standalonePortForwardSession struct {
+	profile       RemoteHostProfile
+	sess          *tunnel.ClientSession
+	tunnelCtx     context.Context
+	tunnelCancel  context.CancelFunc
+	fwdHub        *tunnel.PortForwardHub
+	monitorCancel context.CancelFunc
+	startedAtMs   int64
+	connecting    bool
+	hostUpdating  bool
+	lastError     string
+	closed        bool
+	closedBytesTx uint64
+	closedBytesRx uint64
+	notifyPending atomic.Bool
+}
+
+func (a *App) resolveForwardLoopPipeNames() []string {
+	if a == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(a.pipeName)
+	if trimmed == "" {
+		return nil
+	}
+	if trimmed == tunnel.ControlPipeName {
+		if tunnel.StatusPipeName != "" {
+			return []string{tunnel.StatusPipeName, tunnel.ControlPipeName}
+		}
+		return []string{tunnel.ControlPipeName}
+	}
+	return []string{trimmed}
+}
+
+func (a *App) hasStandalonePortForwardLocked(profileID string) bool {
+	if a == nil || profileID == "" {
+		return false
+	}
+	s := a.standalonePortForwards[profileID]
+	return s != nil && !s.closed
+}
+
+func (a *App) standalonePortForwardHubForProfileLocked(profileID string) (*tunnel.PortForwardHub, bool) {
+	if a == nil || profileID == "" {
+		return nil, false
+	}
+	s := a.standalonePortForwards[profileID]
+	if s == nil || s.closed || s.fwdHub == nil {
+		return nil, false
+	}
+	return s.fwdHub, true
+}
+
+func (a *App) detachStandalonePortForwardLocked(id string) *standalonePortForwardSession {
+	if a == nil || a.standalonePortForwards == nil {
+		return nil
+	}
+	s := a.standalonePortForwards[id]
+	if s == nil {
+		return nil
+	}
+	delete(a.standalonePortForwards, id)
+	kept := a.standalonePortForwardOrder[:0]
+	for _, item := range a.standalonePortForwardOrder {
+		if item != id {
+			kept = append(kept, item)
+		}
+	}
+	a.standalonePortForwardOrder = kept
+	return s
+}
+
+func (a *App) addStandalonePortForwardLocked(s *standalonePortForwardSession) {
+	if a == nil || s == nil {
+		return
+	}
+	if a.standalonePortForwards == nil {
+		a.standalonePortForwards = make(map[string]*standalonePortForwardSession)
+	}
+	id := s.profile.ID
+	a.standalonePortForwards[id] = s
+	exists := false
+	for _, item := range a.standalonePortForwardOrder {
+		if item == id {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		a.standalonePortForwardOrder = append(a.standalonePortForwardOrder, id)
+	}
+}
+
+func (a *App) checkStandaloneForwardPortConflictLocked(excludeProfileID string, rules []tunnel.PortForwardRule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	wanted := make(map[int]struct{})
+	for _, r := range rules {
+		if r.Enabled && r.Direction == tunnel.PortForwardForward {
+			wanted[r.LocalPort] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	checkAgainst := func(prof RemoteHostProfile) error {
+		if prof.ID == excludeProfileID {
+			return nil
+		}
+		for _, r := range prof.PortForwards {
+			if !r.Enabled || r.Direction != tunnel.PortForwardForward {
+				continue
+			}
+			if _, hit := wanted[r.LocalPort]; hit {
+				devName := strings.TrimSpace(prof.Name)
+				if devName == "" {
+					devName = strings.TrimSpace(prof.TunnelRoom)
+				}
+				if devName == "" {
+					devName = "另一台设备"
+				}
+				return fmt.Errorf("本机端口 %d 已被设备「%s」的端口映射占用", r.LocalPort, devName)
+			}
+		}
+		return nil
+	}
+
+	for id, s := range a.standalonePortForwards {
+		if id == excludeProfileID || s == nil || s.closed {
+			continue
+		}
+		if err := checkAgainst(s.profile); err != nil {
+			return err
+		}
+	}
+	for id, ac := range a.activeClients {
+		if id == excludeProfileID || ac == nil || ac.closed || ac.fwdHub == nil {
+			continue
+		}
+		if err := checkAgainst(ac.profile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) buildStandalonePortForwardViewsLocked() []StandalonePortForwardView {
+	if a == nil || len(a.standalonePortForwards) == 0 {
+		return []StandalonePortForwardView{}
+	}
+	out := make([]StandalonePortForwardView, 0, len(a.standalonePortForwards))
+	seen := make(map[string]bool, len(a.standalonePortForwards))
+	appendEntry := func(s *standalonePortForwardSession) {
+		if s == nil || s.closed {
+			return
+		}
+		seen[s.profile.ID] = true
+		v := StandalonePortForwardView{
+			ProfileID:    s.profile.ID,
+			ProfileName:  s.profile.Name,
+			HostOS:       s.profile.HostOS,
+			Enabled:      true,
+			Connecting:   s.connecting,
+			HostUpdating: s.hostUpdating,
+			StartedAtMs:  s.startedAtMs,
+			Error:        s.lastError,
+			PortForwards: append([]tunnel.PortForwardRule(nil), s.profile.PortForwards...),
+			BytesSent:    s.closedBytesTx,
+			BytesReceived: s.closedBytesRx,
+		}
+		if s.fwdHub != nil {
+			v.PortForwardStatuses = s.fwdHub.Statuses()
+			v.ReverseForwardUnsupported = s.fwdHub.ReverseForwardUnsupported()
+		}
+		if s.sess != nil {
+			st := s.sess.Status()
+			v.Connected = st.Connected
+			v.ModeLabel = st.ModeLabel
+			v.ActiveRoute = st.ActiveRoute
+			v.ActiveAddr = st.ActiveAddr
+			v.ActiveFamily = st.ActiveFamily
+			v.RemoteAddr = st.RemoteAddr
+			v.BytesSent += st.BytesSent
+			v.BytesReceived += st.BytesReceived
+			if v.Error == "" && st.Error != "" && !st.Connected {
+				v.Error = st.Error
+			}
+		}
+		out = append(out, v)
+	}
+	for _, id := range a.standalonePortForwardOrder {
+		if s := a.standalonePortForwards[id]; s != nil && !seen[id] {
+			appendEntry(s)
+		}
+	}
+	for id, s := range a.standalonePortForwards {
+		if !seen[id] {
+			appendEntry(s)
+		}
+	}
+	return out
+}
+
+func (a *App) teardownStandalonePortForwardSession(s *standalonePortForwardSession) {
+	if s == nil {
+		return
+	}
+	a.clientMu.Lock()
+	if s.closed {
+		a.clientMu.Unlock()
+		return
+	}
+	s.closed = true
+	monCancel := s.monitorCancel
+	s.monitorCancel = nil
+	fwdHub := s.fwdHub
+	s.fwdHub = nil
+	tunCancel := s.tunnelCancel
+	s.tunnelCancel = nil
+	sess := s.sess
+	s.sess = nil
+	a.clientMu.Unlock()
+
+	if monCancel != nil {
+		monCancel()
+	}
+	if fwdHub != nil {
+		fwdHub.Close()
+	}
+	if tunCancel != nil {
+		tunCancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+}
+
+func (a *App) scheduleStandalonePortForwardEmit(s *standalonePortForwardSession) {
+	if a == nil || s == nil {
+		return
+	}
+	if !s.notifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		s.notifyPending.Store(false)
+
+		a.clientMu.Lock()
+		closed := s.closed
+		pid := s.profile.ID
+		active := a.activeClients[pid]
+		var bridge *viewerSessionBridge
+		var activeView RemoteClientSessionView
+		if active != nil && !active.closed && active.viewerBridge != nil {
+			bridge = active.viewerBridge
+			activeView = a.buildSessionViewForSessionLocked(active)
+		}
+		a.clientMu.Unlock()
+
+		if closed {
+			return
+		}
+		if bridge != nil {
+			bridge.SendStats(activeView)
+		}
+		if snap, err := a.GetRemoteClientSnapshot(); err == nil && a.ctx != nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+		}
+	}()
+}
+
+// StartStandalonePortForward opens or attaches a persistent tunnel dedicated to port forwarding
+// for profile id without initiating remote screen capture or RDP.
+func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RemoteClientSnapshot{}, errors.New("请选择要开启端口映射的设备")
+	}
+	if a.isProfileControlDenied(id) {
+		return RemoteClientSnapshot{}, errors.New("对方未允许你控制此设备")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	a.clientMu.Lock()
+	if existing := a.standalonePortForwards[id]; existing != nil && !existing.closed {
+		a.clientMu.Unlock()
+		return a.GetRemoteClientSnapshot()
+	}
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	var targetProfile *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			cp := profiles[i]
+			targetProfile = &cp
+			break
+		}
+	}
+	if targetProfile == nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
+	}
+	profile := normalizeRemoteProfile(*targetProfile)
+	if profile.TransportMode == TransportDirectTCP {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("IP 直连模式未使用加密隧道，暂不支持独立端口映射")
+	}
+	if err := tunnel.ValidatePortForwardRules(profile.PortForwards); err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	if err := a.checkStandaloneForwardPortConflictLocked(id, profile.PortForwards); err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+
+	// If a remote-control session already owns a PortForwardHub for this device, clear its
+	// active rules before standalone claims ownership so listeners and reverse ports do not
+	// collide, while preserving active.fwdHub so ownership can hand back cleanly later.
+	var prevActiveHub *tunnel.PortForwardHub
+	var prevActiveSess *tunnel.ClientSession
+	if active := a.activeClients[id]; active != nil && !active.closed {
+		prevActiveHub = active.fwdHub
+		prevActiveSess = active.sess
+	}
+
+	fwdHub := tunnel.NewPortForwardHub(profile.PortForwards)
+	if pipes := a.resolveForwardLoopPipeNames(); len(pipes) > 0 {
+		fwdHub.SetLocalPipeNames(pipes...)
+	}
+	spf := &standalonePortForwardSession{
+		profile:     profile,
+		fwdHub:      fwdHub,
+		startedAtMs: time.Now().UnixMilli(),
+		connecting:  true,
+	}
+	fwdHub.SetOnChange(func() {
+		a.scheduleStandalonePortForwardEmit(spf)
+	})
+	a.addStandalonePortForwardLocked(spf)
+	dialFn := a.clientDialFn
+	if dialFn == nil {
+		dialFn = defaultStartTunnelClient
+	}
+	a.clientMu.Unlock()
+
+	if prevActiveHub != nil {
+		_ = prevActiveHub.SetRules(nil)
+	} else if prevActiveSess != nil {
+		_, _ = prevActiveSess.SetPortForwardRules(nil)
+	}
+
+	// Enrich relay pool entries consistently with ConnectRemoteHost.
+	a.relayPoolMu.Lock()
+	poolSt, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+	a.relayPoolMu.Unlock()
+	if poolErr == nil && len(poolSt.Entries) > 0 {
+		if len(profile.RelayServers) == 0 && strings.TrimSpace(profile.TunnelServer) != "" {
+			profile.RelayServers = tunnel.ResolveEffectiveRelayEntries(
+				nil,
+				tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
+				profile.TunnelServerToken,
+				profile.TunnelToken,
+				profile.TunnelPort,
+			)
+		}
+		if enriched, changed := enrichRelayEntriesFromPool(poolSt.Entries, profile.RelayServers, profile.RelayPoolIDs, profile.TunnelPort); changed {
+			profile.RelayServers = enriched
+		}
+	}
+	if profile.TunnelServer == "" && len(profile.RelayServers) == 0 || profile.TunnelToken == "" {
+		a.clientMu.Lock()
+		if a.standalonePortForwards[id] == spf {
+			a.detachStandalonePortForwardLocked(id)
+		}
+		a.clientMu.Unlock()
+		a.teardownStandalonePortForwardSession(spf)
+		return RemoteClientSnapshot{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+	}
+
+	tCtx, tunnelCancel := context.WithCancel(context.Background())
+	dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
+	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
+	dialCfg.ForwardHub = fwdHub
+	dialCfg.DeferForwardHubAttach = true
+
+	started, dialErr := dialFn(tCtx, dialCfg)
+	if dialErr != nil {
+		tunnelCancel()
+		a.clientMu.Lock()
+		if a.standalonePortForwards[id] == spf {
+			a.detachStandalonePortForwardLocked(id)
+		}
+		a.clientMu.Unlock()
+		a.teardownStandalonePortForwardSession(spf)
+		return RemoteClientSnapshot{}, dialErr
+	}
+
+	st := started.Status()
+	if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
+		profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+		a.persistUpdatedRemoteProfile(profilesPath, profile)
+	}
+
+	monCtx, monCancel := context.WithCancel(context.Background())
+	var bridgeToSync *viewerSessionBridge
+	var bridgeView RemoteClientSessionView
+
+	a.clientMu.Lock()
+	if spf.closed || a.standalonePortForwards[id] != spf {
+		a.clientMu.Unlock()
+		monCancel()
+		tunnelCancel()
+		_ = started.Close()
+		return a.GetRemoteClientSnapshot()
+	}
+	spf.profile = profile
+	spf.sess = started
+	spf.tunnelCtx = tCtx
+	spf.tunnelCancel = tunnelCancel
+	spf.monitorCancel = monCancel
+	spf.connecting = false
+	spf.lastError = ""
+	if active := a.activeClients[id]; active != nil && !active.closed && active.viewerBridge != nil {
+		bridgeToSync = active.viewerBridge
+		bridgeView = a.buildSessionViewForSessionLocked(active)
+	}
+	a.clientMu.Unlock()
+
+	fwdHub.AttachSession(started)
+	go a.monitorStandalonePortForward(monCtx, spf)
+	if bridgeToSync != nil {
+		bridgeToSync.SendStats(bridgeView)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standalonePortForwardSession) {
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+
+	stateDir := a.resolveClientStateDir()
+	retryAttempt := 0
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		a.clientMu.Lock()
+		if spf.closed || a.standalonePortForwards[spf.profile.ID] != spf {
+			a.clientMu.Unlock()
+			return
+		}
+		sess := spf.sess
+		profile := spf.profile
+		fwdHub := spf.fwdHub
+		dialFn := a.clientDialFn
+		if dialFn == nil {
+			dialFn = defaultStartTunnelClient
+		}
+		a.clientMu.Unlock()
+
+		if sess != nil {
+			st := sess.Status()
+			if strings.EqualFold(st.SessionEndedReason, tunnel.SessionEndedReasonControlDenied) ||
+				a.isProfileControlDenied(profile.ID) {
+				a.clientMu.Lock()
+				if a.standalonePortForwards[profile.ID] == spf {
+					a.detachStandalonePortForwardLocked(profile.ID)
+				}
+				a.clientMu.Unlock()
+				a.teardownStandalonePortForwardSession(spf)
+				if snap, err := a.GetRemoteClientSnapshot(); err == nil && a.ctx != nil {
+					wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+				}
+				return
+			}
+			if st.Connected {
+				retryAttempt = 0
+				a.clientMu.Lock()
+				if !spf.closed {
+					spf.hostUpdating = false
+					spf.lastError = ""
+				}
+				a.clientMu.Unlock()
+				continue
+			}
+
+			// Session disconnected unexpectedly: bank traffic counters and tear down dead session.
+			if fwdHub != nil {
+				fwdHub.DetachSession(sess)
+			}
+			a.clientMu.Lock()
+			if !spf.closed && spf.sess == sess {
+				spf.closedBytesTx += st.BytesSent
+				spf.closedBytesRx += st.BytesReceived
+				spf.hostUpdating = st.HostUpdating
+				if st.HostUpdating {
+					spf.lastError = "被控端正在更新，等待自动重连"
+				} else if st.Error != "" {
+					spf.lastError = st.Error
+				} else {
+					spf.lastError = "隧道连接已断开，正在重连"
+				}
+				tunCancel := spf.tunnelCancel
+				spf.sess = nil
+				spf.tunnelCtx = nil
+				spf.tunnelCancel = nil
+				spf.connecting = true
+				a.clientMu.Unlock()
+				if tunCancel != nil {
+					tunCancel()
+				}
+				_ = sess.Close()
+			} else {
+				a.clientMu.Unlock()
+			}
+			a.scheduleStandalonePortForwardEmit(spf)
+		}
+
+		// Reconnect with backoff while standalone port forward stays enabled.
+		backoff := 2 * time.Second
+		if retryAttempt >= 2 {
+			backoff = 5 * time.Second
+		}
+		if retryAttempt >= 5 {
+			backoff = 10 * time.Second
+		}
+		retryAttempt++
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+
+		a.clientMu.Lock()
+		if spf.closed || a.standalonePortForwards[profile.ID] != spf {
+			a.clientMu.Unlock()
+			return
+		}
+		curProf := spf.profile
+		fwdHub = spf.fwdHub
+		a.clientMu.Unlock()
+
+		if a.isProfileControlDenied(curProf.ID) {
+			a.clientMu.Lock()
+			if a.standalonePortForwards[curProf.ID] == spf {
+				a.detachStandalonePortForwardLocked(curProf.ID)
+			}
+			a.clientMu.Unlock()
+			a.teardownStandalonePortForwardSession(spf)
+			return
+		}
+
+		tCtx, tunnelCancel := context.WithCancel(ctx)
+		dialCfg := buildClientTunnelConfig(curProf, stateDir, "", "", "127.0.0.1:0")
+		dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(curProf.ID)
+		dialCfg.ForwardHub = fwdHub
+		dialCfg.DeferForwardHubAttach = true
+
+		started, dialErr := dialFn(tCtx, dialCfg)
+		if dialErr != nil {
+			tunnelCancel()
+			a.clientMu.Lock()
+			if !spf.closed {
+				spf.lastError = dialErr.Error()
+				spf.connecting = false
+			}
+			a.clientMu.Unlock()
+			a.scheduleStandalonePortForwardEmit(spf)
+			continue
+		}
+
+		a.clientMu.Lock()
+		if spf.closed || a.standalonePortForwards[curProf.ID] != spf {
+			a.clientMu.Unlock()
+			tunnelCancel()
+			_ = started.Close()
+			return
+		}
+		spf.sess = started
+		spf.tunnelCtx = tCtx
+		spf.tunnelCancel = tunnelCancel
+		spf.connecting = false
+		spf.hostUpdating = false
+		spf.lastError = ""
+		a.clientMu.Unlock()
+
+		if fwdHub != nil {
+			fwdHub.AttachSession(started)
+		}
+		a.scheduleStandalonePortForwardEmit(spf)
+	}
+}
+
+// handoffPortForwardToActiveSessionLocked restores port forwarding onto an open remote-control
+// session when standalone port forwarding is disabled mid-session.
+func (a *App) restorePortForwardsToRemoteSession(profileID string) {
+	a.clientMu.Lock()
+	if a.hasStandalonePortForwardLocked(profileID) {
+		a.clientMu.Unlock()
+		return
+	}
+	active := a.activeClients[profileID]
+	if active == nil || active.closed || active.profile.TransportMode == TransportDirectTCP {
+		a.clientMu.Unlock()
+		return
+	}
+	rules := append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...)
+	hub := active.fwdHub
+	sess := active.sess
+	a.clientMu.Unlock()
+
+	if hub != nil {
+		_ = hub.SetRules(rules)
+	} else if sess != nil {
+		_, _ = sess.SetPortForwardRules(rules)
+	}
+
+	a.clientMu.Lock()
+	var bridge *viewerSessionBridge
+	var activeView RemoteClientSessionView
+	if a.isActiveSessionLocked(active) && active.viewerBridge != nil {
+		bridge = active.viewerBridge
+		activeView = a.buildSessionViewForSessionLocked(active)
+	}
+	a.clientMu.Unlock()
+	if bridge != nil {
+		bridge.SendStats(activeView)
+	}
+}
+
+// StopStandalonePortForward stops the standalone port-forward tunnel for profile id
+// without disturbing any active remote desktop viewer session, and hands any active
+// port-forward rules back to an open remote-control session if one exists.
+func (a *App) StopStandalonePortForward(id string) (RemoteClientSnapshot, error) {
+	cleanID := strings.TrimSpace(id)
+	a.clientMu.Lock()
+	s := a.detachStandalonePortForwardLocked(cleanID)
+	a.clientMu.Unlock()
+
+	if s != nil {
+		a.teardownStandalonePortForwardSession(s)
+	}
+	if cleanID != "" {
+		a.restorePortForwardsToRemoteSession(cleanID)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+// StopAllStandalonePortForwards closes all standalone port-forwarding tunnels across devices
+// without touching remote desktop sessions, handing rules back to any open remote-control sessions.
+func (a *App) StopAllStandalonePortForwards() (RemoteClientSnapshot, error) {
+	a.clientMu.Lock()
+	var toStop []*standalonePortForwardSession
+	for _, s := range a.standalonePortForwards {
+		if s != nil {
+			toStop = append(toStop, s)
+		}
+	}
+	a.standalonePortForwards = nil
+	a.standalonePortForwardOrder = nil
+	a.clientMu.Unlock()
+
+	for _, s := range toStop {
+		a.teardownStandalonePortForwardSession(s)
+		a.restorePortForwardsToRemoteSession(s.profile.ID)
+	}
+	return a.GetRemoteClientSnapshot()
+}
+
+// SaveProfilePortForwards updates and persists a device's port forwarding rules,
+// hot-applying to any active standalone port-forward tunnel or live remote control session.
+func (a *App) SaveProfilePortForwards(id string, rules []tunnel.PortForwardRule) (RemoteClientSnapshot, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return RemoteClientSnapshot{}, errors.New("无效的设备 ID")
+	}
+	norm := tunnel.NormalizePortForwardRules(rules)
+	if norm == nil {
+		norm = []tunnel.PortForwardRule{}
+	}
+	if err := tunnel.ValidatePortForwardRules(norm); err != nil {
+		return RemoteClientSnapshot{}, err
+	}
+
+	profilesPath := a.clientProfilesFilePath()
+	a.clientMu.Lock()
+	spf := a.standalonePortForwards[cleanID]
+	active := a.activeClients[cleanID]
+	if (spf != nil && !spf.closed) || (active != nil && !active.closed) {
+		if err := a.checkStandaloneForwardPortConflictLocked(cleanID, norm); err != nil {
+			a.clientMu.Unlock()
+			return RemoteClientSnapshot{}, err
+		}
+	}
+
+	profiles, loadErr := loadRemoteProfilesFromPath(profilesPath)
+	if loadErr != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, loadErr
+	}
+	found := false
+	for i := range profiles {
+		if profiles[i].ID == cleanID {
+			profiles[i].PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+			profiles[i].UpdatedAtMs = time.Now().UnixMilli()
+			found = true
+			break
+		}
+	}
+	if !found {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
+	}
+	if err := saveRemoteProfilesAtomic(profilesPath, profiles); err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+
+	var targetHub *tunnel.PortForwardHub
+	var fallbackSess *tunnel.ClientSession
+	if spf != nil && !spf.closed {
+		spf.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+		targetHub = spf.fwdHub
+	}
+	if active != nil && !active.closed {
+		active.profile.PortForwards = append([]tunnel.PortForwardRule(nil), norm...)
+		if targetHub == nil {
+			targetHub = active.fwdHub
+			if targetHub == nil && active.profile.TransportMode != TransportDirectTCP {
+				fallbackSess = active.sess
+			}
+		}
+	}
+	a.clientMu.Unlock()
+
+	var applyErr error
+	if targetHub != nil {
+		applyErr = targetHub.SetRules(norm)
+	} else if fallbackSess != nil {
+		_, applyErr = fallbackSess.SetPortForwardRules(norm)
+	}
+
+	a.clientMu.Lock()
+	var bridge *viewerSessionBridge
+	var activeView RemoteClientSessionView
+	if active != nil && !active.closed && active.viewerBridge != nil {
+		bridge = active.viewerBridge
+		activeView = a.buildSessionViewForSessionLocked(active)
+	}
+	a.clientMu.Unlock()
+
+	if bridge != nil {
+		if applyErr != nil {
+			bridge.SendPortForwardsFailed(applyErr.Error())
+		} else {
+			bridge.SendStats(activeView)
+		}
+	}
+	if applyErr != nil {
+		return RemoteClientSnapshot{}, applyErr
+	}
+	return a.GetRemoteClientSnapshot()
+}

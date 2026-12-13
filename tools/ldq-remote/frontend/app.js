@@ -25,6 +25,13 @@ let ddDetailProbeInFlight = false;
 let ddDetailProbeSeq = 0;
 let kickingSessionId = "";
 let localKickingSessionId = "";
+let pfModalProfileId = "";
+let pfEditingRuleId = "";
+let pfEditingNewRule = false;
+let pfEditorDirection = "forward";
+let pfStandalonePending = false;
+let pfSavingRules = false;
+const announcedPfLoopKeys = new Set();
 let pendingTakeoverConfirmFn = null;
 let pendingStopServiceConfirmFn = null;
 let stopServiceInFlight = false;
@@ -2224,6 +2231,9 @@ async function probeRemoteHosts(force = false) {
         if (detailCardProfileId && !findRemoteProfileById(detailCardProfileId, snap)) {
           closeDeviceDetailCardModal();
         }
+        if (pfModalProfileId && !findRemoteProfileById(pfModalProfileId, snap)) {
+          closePortForwardModal();
+        }
         if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
           closeRemoteEditorModal();
         }
@@ -2260,12 +2270,14 @@ function isProfileConnecting(profileId) {
 function renderRemoteClientUI(snap) {
   if (!snap) return;
   const sessions = getActiveSessions(snap);
+  const standalonePFs = getStandalonePortForwards(snap);
   const liveDot = document.getElementById("navRemoteLiveDot");
   if (liveDot) {
-    liveDot.classList.toggle("hidden", sessions.length === 0);
+    liveDot.classList.toggle("hidden", sessions.length === 0 && standalonePFs.length === 0);
   }
 
   renderActiveRemoteCard(sessions);
+  renderActivePortForwardCard(standalonePFs);
   renderRemoteHostList(
     snap.profiles || [],
     sessions,
@@ -2285,6 +2297,16 @@ function renderRemoteClientUI(snap) {
     const edModal = document.getElementById("remoteEditorModal");
     if (edModal && !edModal.classList.contains("hidden") && editingRemoteSection === "ALL") {
       renderControlledStatusPanel(editingRemoteProfileId, "re");
+    }
+  }
+  if (pfModalProfileId) {
+    const pfModal = document.getElementById("portForwardModal");
+    if (pfModal && !pfModal.classList.contains("hidden")) {
+      if (!findRemoteProfileById(pfModalProfileId, snap)) {
+        closePortForwardModal();
+      } else {
+        renderPortForwardModal(true);
+      }
     }
   }
   syncFileTransferAvailability();
@@ -2545,7 +2567,7 @@ function renderLocalControlledCard(snap) {
   }
   if (countTag) {
     if (ctrls.length > 0) {
-      countTag.textContent = `${ctrls.length} 台设备`;
+      countTag.textContent = `${ctrls.length} 台`;
       countTag.classList.remove("hidden");
     } else {
       countTag.classList.add("hidden");
@@ -3119,6 +3141,11 @@ function renderDeviceDetailCard() {
 
   const canFileBase = canOpenStandaloneFileTransferForProfile(p);
   const canFile = heroEnabled && canFileBase && !controlDenied;
+  const pfEntry = findStandalonePortForward(p.id);
+  const pfDot = document.getElementById("ddPortForwardDot");
+  if (pfDot) {
+    pfDot.classList.toggle("hidden", !pfEntry);
+  }
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
     if (kind === "FILE_TRANSFER") {
@@ -3131,6 +3158,15 @@ function renderDeviceDetailCard() {
         tileBtn.title = isProbingNow ? "正在检测在线状态" : "设备离线，无法打开文件传输";
       } else {
         tileBtn.title = "打开双向文件传输";
+      }
+    } else if (kind === "PORT_FORWARD") {
+      tileBtn.disabled = ddFileConnecting;
+      if (pfEntry) {
+        tileBtn.title = "TCP 端口映射独立运行中 · 点击管理规则或断开";
+      } else if (!canFileBase) {
+        tileBtn.title = "IP 直连模式暂不支持 TCP 端口映射";
+      } else {
+        tileBtn.title = "配置或独立开启 TCP 端口映射";
       }
     } else {
       tileBtn.disabled = ddFileConnecting;
@@ -3594,6 +3630,7 @@ function buildActiveRemoteSessionItem(session) {
 
 function renderActiveRemoteCard(sessionsOrSession) {
   const card = document.getElementById("activeRemoteCard");
+  const iconEl = document.getElementById("activeRemoteIcon");
   const listEl = document.getElementById("activeRemoteSessionList");
   const countEl = document.getElementById("activeRemoteCountTitle");
   const countTag = document.getElementById("activeRemoteCountTag");
@@ -3620,14 +3657,15 @@ function renderActiveRemoteCard(sessionsOrSession) {
   }
 
   card.classList.remove("hidden");
+  if (iconEl) {
+    iconEl.innerHTML = controlledStatusSvgIcon(15, "currentColor");
+  }
   if (countEl) {
-    countEl.textContent = sessions.length > 1
-      ? "正在进行的远控"
-      : "已连接远端设备";
+    countEl.textContent = "正在进行的远控";
   }
   if (countTag) {
     countTag.textContent = `${sessions.length} 台`;
-    countTag.classList.toggle("hidden", sessions.length <= 1);
+    countTag.classList.remove("hidden");
   }
   if (disconnectAllBtn) {
     disconnectAllBtn.classList.toggle("hidden", sessions.length <= 1);
@@ -3637,6 +3675,471 @@ function renderActiveRemoteCard(sessionsOrSession) {
   sessions.forEach((sess) => {
     listEl.appendChild(buildActiveRemoteSessionItem(sess));
   });
+}
+
+function getStandalonePortForwards(snap = currentClientSnap) {
+  return Array.isArray(snap?.standalonePortForwards) ? snap.standalonePortForwards.filter((x) => x && x.profileId) : [];
+}
+
+function findStandalonePortForward(profileId, snap = currentClientSnap) {
+  if (!profileId) return null;
+  return getStandalonePortForwards(snap).find((x) => x.profileId === profileId) || null;
+}
+
+function renderActivePortForwardCard(list) {
+  const card = document.getElementById("activePortForwardCard");
+  const iconEl = document.getElementById("activePortForwardIcon");
+  const listEl = document.getElementById("activePortForwardList");
+  const countTag = document.getElementById("activePortForwardCountTag");
+  const stopAllBtn = document.getElementById("stopAllPortForwardBtn");
+  if (!card || !listEl) return;
+
+  const items = Array.isArray(list) ? list.filter((x) => x && x.profileId) : [];
+  if (items.length === 0) {
+    card.classList.add("hidden");
+    listEl.innerHTML = "";
+    if (countTag) countTag.classList.add("hidden");
+    if (stopAllBtn) stopAllBtn.classList.add("hidden");
+    return;
+  }
+
+  card.classList.remove("hidden");
+  if (iconEl) {
+    iconEl.innerHTML = portForwardSvgIcon(15);
+  }
+  if (countTag) {
+    countTag.textContent = `${items.length} 台`;
+    countTag.classList.remove("hidden");
+  }
+  if (stopAllBtn) {
+    stopAllBtn.classList.toggle("hidden", items.length <= 1);
+  }
+
+  listEl.innerHTML = "";
+  items.forEach((pf) => {
+    const row = document.createElement("div");
+    row.className = "active-pf-item";
+
+    const meta = document.createElement("div");
+    meta.className = "active-pf-meta";
+
+    const topRow = document.createElement("div");
+    topRow.className = "utility-title-row";
+    const dot = document.createElement("span");
+    dot.className = `dot ${pf.connected ? "dot-success" : (pf.connecting ? "dot-warn" : "dot-danger")}`;
+    topRow.appendChild(dot);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "active-remote-session-name";
+    nameSpan.textContent = pf.profileName || pf.profileId;
+    topRow.appendChild(nameSpan);
+
+    const statusTag = document.createElement("span");
+    statusTag.className = `tag ${pf.connected ? "tag-info" : ""}`;
+    if (pf.connecting) {
+      statusTag.textContent = "连接中";
+    } else if (pf.connected) {
+      statusTag.textContent = pf.modeLabel || "已连接";
+    } else {
+      statusTag.textContent = "重连中";
+    }
+    topRow.appendChild(statusTag);
+
+    const subRow = document.createElement("div");
+    subRow.className = "switch-sub mono-small";
+    const enabledCnt = (pf.portForwards || []).filter((r) => r.enabled).length;
+    const activeCnt = (pf.portForwardStatuses || []).filter((s) => s.active).length;
+    const totalCnt = (pf.portForwards || []).length;
+    const firstRuleErr = (pf.portForwardStatuses || []).find((s) => s.enabled && s.error)?.error || "";
+    const loopRuleErr = (pf.portForwardStatuses || []).find((s) => s.enabled && s.error && String(s.error).includes("循环回环"))?.error || "";
+    if (loopRuleErr) {
+      const announceKey = `${pf.profileId}|${loopRuleErr}`;
+      if (!announcedPfLoopKeys.has(announceKey)) {
+        announcedPfLoopKeys.add(announceKey);
+        showToast(`${pf.profileName || "端口映射"}：${loopRuleErr}`, true);
+      }
+    } else {
+      for (const key of Array.from(announcedPfLoopKeys)) {
+        if (key.startsWith(`${pf.profileId}|`)) {
+          announcedPfLoopKeys.delete(key);
+        }
+      }
+    }
+    const trafficTxt = `↑${formatBytesHuman(pf.bytesSent || 0)} ↓${formatBytesHuman(pf.bytesReceived || 0)}`;
+    if (pf.error) {
+      subRow.classList.add("is-error");
+      subRow.textContent = `${pf.error} · 规则 ${activeCnt}/${enabledCnt}`;
+    } else if (firstRuleErr) {
+      subRow.classList.add("is-error");
+      subRow.textContent = `${firstRuleErr} · 规则 ${activeCnt}/${enabledCnt}`;
+    } else if (totalCnt === 0) {
+      subRow.textContent = `暂无规则 · ${trafficTxt}`;
+    } else {
+      subRow.textContent = `运行 ${activeCnt}/${enabledCnt} 条规则 · ${trafficTxt}`;
+    }
+
+    meta.appendChild(topRow);
+    meta.appendChild(subRow);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "btn btn-xs btn-outline";
+    manageBtn.textContent = "管理";
+    manageBtn.onclick = () => {
+      const prof = findRemoteProfileById(pf.profileId);
+      if (prof) openPortForwardModal(prof);
+    };
+    actions.appendChild(manageBtn);
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn btn-xs btn-danger-outline";
+    stopBtn.textContent = "断开";
+    stopBtn.onclick = async () => {
+      stopBtn.disabled = true;
+      try {
+        const next = await appApi().StopStandalonePortForward(pf.profileId);
+        currentClientSnap = next;
+        renderRemoteClientUI(next);
+        showToast(`已停止 ${pf.profileName || "设备"} 的独立端口映射`);
+      } catch (err) {
+        showToast(`停止失败：${err?.message || err}`, true);
+      } finally {
+        stopBtn.disabled = false;
+      }
+    };
+    actions.appendChild(stopBtn);
+
+    row.appendChild(meta);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
+}
+
+const RESERVED_HOST_REVERSE_PORTS = new Map([
+  [3389, "RDP 服务端口"],
+  [34880, "LDQ 隧道服务端口"],
+  [34881, "LDQ 局域网发现端口"],
+  [34890, "LDQ 视频串流端口"],
+]);
+
+function normalizePortForwardRuleJS(rule) {
+  const dir = String(rule?.direction || "").toLowerCase() === "reverse" ? "reverse" : "forward";
+  return {
+    id: String(rule?.id || "").trim() || `pf-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 8)}`,
+    name: String(rule?.name || "").trim(),
+    direction: dir,
+    enabled: Boolean(rule?.enabled),
+    localPort: Number(rule?.localPort) || 0,
+    remotePort: Number(rule?.remotePort) || 0,
+    remoteHost: String(rule?.remoteHost || "").trim().replace(/^\[|\]$/g, "") || "127.0.0.1",
+    localHost: String(rule?.localHost || "").trim().replace(/^\[|\]$/g, "") || "127.0.0.1",
+  };
+}
+
+function validatePortForwardRulesJS(rules) {
+  const usedForwardLocal = new Set();
+  const usedReverseRemote = new Set();
+  for (const raw of rules || []) {
+    const r = normalizePortForwardRuleJS(raw);
+    if (!Number.isInteger(r.localPort) || r.localPort < 1 || r.localPort > 65535) {
+      return `本机端口 ${r.localPort || ""} 无效（需在 1..65535 之间）`;
+    }
+    if (!Number.isInteger(r.remotePort) || r.remotePort < 1 || r.remotePort > 65535) {
+      return `被控端端口 ${r.remotePort || ""} 无效（需在 1..65535 之间）`;
+    }
+    if (r.direction === "reverse") {
+      if (RESERVED_HOST_REVERSE_PORTS.has(r.remotePort)) {
+        return `被控端端口 ${r.remotePort} 为 ${RESERVED_HOST_REVERSE_PORTS.get(r.remotePort)}，不能用于反向监听映射`;
+      }
+      if (r.enabled) {
+        if (usedReverseRemote.has(r.remotePort)) {
+          return `启用中的反向映射被控端端口 ${r.remotePort} 不能重复`;
+        }
+        usedReverseRemote.add(r.remotePort);
+      }
+    } else if (r.enabled) {
+      if (usedForwardLocal.has(r.localPort)) {
+        return `启用中的正向映射本机端口 ${r.localPort} 不能重复`;
+      }
+      usedForwardLocal.add(r.localPort);
+    }
+  }
+  return "";
+}
+
+function setPortForwardEditorDirection(dir) {
+  pfEditorDirection = dir === "reverse" ? "reverse" : "forward";
+  document.querySelectorAll("#pfEditorDirSeg .pf-seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.dir === pfEditorDirection);
+  });
+  const hostLbl = document.getElementById("pfEdTargetHostLabel");
+  const hint = document.getElementById("pfEdDirectionHint");
+  if (hostLbl) {
+    hostLbl.textContent = pfEditorDirection === "reverse" ? "本机目标地址" : "被控端目标地址";
+  }
+  if (hint) {
+    hint.textContent = pfEditorDirection === "reverse"
+      ? "反向：在被控端监听 127.0.0.1:被控端端口，经加密隧道转发到控制端 目标地址:控制端端口。"
+      : "正向：在本机监听 127.0.0.1:控制端端口，经加密隧道转发到被控端 目标地址:被控端端口。";
+  }
+}
+
+function openPortForwardRuleEditor(rule = null) {
+  const card = document.getElementById("pfRuleEditorCard");
+  const titleEl = document.getElementById("pfEditorTitle");
+  const errBanner = document.getElementById("pfEdValidationBanner");
+  if (!card) return;
+  pfEditingNewRule = !rule;
+  pfEditingRuleId = rule ? rule.id : "";
+  if (titleEl) titleEl.textContent = rule ? "编辑 TCP 端口映射" : "新增 TCP 端口映射";
+  setPortForwardEditorDirection(rule?.direction || "forward");
+  document.getElementById("pfEdName").value = rule?.name || "";
+  document.getElementById("pfEdLocalPort").value = rule?.localPort > 0 ? String(rule.localPort) : "";
+  document.getElementById("pfEdRemotePort").value = rule?.remotePort > 0 ? String(rule.remotePort) : "";
+  document.getElementById("pfEdTargetHost").value = rule
+    ? (rule.direction === "reverse" ? (rule.localHost || "127.0.0.1") : (rule.remoteHost || "127.0.0.1"))
+    : "127.0.0.1";
+  if (errBanner) {
+    errBanner.textContent = "";
+    errBanner.classList.add("hidden");
+  }
+  card.classList.remove("hidden");
+}
+
+function closePortForwardRuleEditor() {
+  pfEditingNewRule = false;
+  pfEditingRuleId = "";
+  document.getElementById("pfRuleEditorCard")?.classList.add("hidden");
+  const errBanner = document.getElementById("pfEdValidationBanner");
+  if (errBanner) {
+    errBanner.textContent = "";
+    errBanner.classList.add("hidden");
+  }
+}
+
+function openPortForwardModal(profile) {
+  if (!profile?.id) return;
+  pfModalProfileId = profile.id;
+  closePortForwardRuleEditor();
+  renderPortForwardModal(false);
+  document.getElementById("portForwardModal")?.classList.remove("hidden");
+}
+
+function closePortForwardModal() {
+  pfModalProfileId = "";
+  closePortForwardRuleEditor();
+  document.getElementById("portForwardModal")?.classList.add("hidden");
+}
+
+function renderPortForwardModal(preserveEditor = false) {
+  const modal = document.getElementById("portForwardModal");
+  const p = findRemoteProfileById(pfModalProfileId);
+  if (!modal || !p) {
+    if (pfModalProfileId) closePortForwardModal();
+    return;
+  }
+
+  const pfEntry = findStandalonePortForward(p.id);
+  const rcSess = findActiveSessionByProfileId(p.id);
+  const st = currentClientSnap?.hostStatuses?.[p.id] || null;
+  const controlDenied = isProfileControlDenied(p, st, Boolean(rcSess));
+  const isDirectTcp = p.transportMode === "DIRECT_TCP";
+
+  const titleEl = document.getElementById("pfModalTitle");
+  const subEl = document.getElementById("pfModalSubtitle");
+  if (titleEl) titleEl.textContent = `TCP 端口映射 · ${p.name || p.tunnelRoom || "远端主机"}`;
+  if (subEl) {
+    if (pfEntry?.connected) {
+      subEl.textContent = `已建立端口映射隧道 (${pfEntry.modeLabel || "隧道"})`;
+    } else if (pfEntry?.connecting) {
+      subEl.textContent = "正在建立端口映射隧道...";
+    } else if (rcSess?.active) {
+      subEl.textContent = "当前在远控会话内运行；开启下方独立开关后，断开远控仍将保持映射";
+    } else {
+      subEl.textContent = "不依赖远控状态，断开远控后仍可独立运行";
+    }
+  }
+
+  const sw = document.getElementById("pfStandaloneToggle");
+  const swSub = document.getElementById("pfStandaloneSwitchDesc");
+  if (sw) {
+    sw.checked = Boolean(pfEntry);
+    sw.disabled = pfStandalonePending || pfSavingRules || isDirectTcp || (controlDenied && !pfEntry);
+  }
+  if (swSub) {
+    if (isDirectTcp) {
+      swSub.textContent = "IP 直连模式未使用加密隧道，无法开启独立端口映射";
+    } else if (controlDenied && !pfEntry) {
+      swSub.textContent = "对方未允许你控制此设备，无法建立端口映射隧道";
+    } else if (pfEntry) {
+      swSub.textContent = "已开启：端口映射正在独立通道运行，多设备可同时开启，远控断开也不会中断";
+    } else {
+      swSub.textContent = "开启后无需连接远控桌面即可运行端口转发，断开远控时也不会中断";
+    }
+  }
+
+  const statusBanner = document.getElementById("pfStatusBanner");
+  if (statusBanner) {
+    if (pfStandalonePending) {
+      statusBanner.textContent = "正在同步独立端口映射连接状态...";
+      statusBanner.className = "inline-banner";
+    } else if (pfEntry?.error) {
+      statusBanner.textContent = pfEntry.error;
+      statusBanner.className = "inline-banner error";
+    } else if (pfEntry?.connecting) {
+      statusBanner.textContent = "正在连接独立端口映射隧道...";
+      statusBanner.className = "inline-banner warn";
+    } else {
+      statusBanner.textContent = "";
+      statusBanner.className = "inline-banner hidden";
+    }
+  }
+
+  document.getElementById("pfDirectTcpBanner")?.classList.toggle("hidden", !isDirectTcp);
+  const revUnsupported = Boolean(pfEntry?.reverseForwardUnsupported || rcSess?.reverseForwardUnsupported);
+  document.getElementById("pfReverseUnsupportedBanner")?.classList.toggle("hidden", isDirectTcp || !revUnsupported);
+
+  const addBtn = document.getElementById("pfAddRuleBtn");
+  if (addBtn) addBtn.disabled = isDirectTcp || pfSavingRules;
+  if (!preserveEditor) {
+    closePortForwardRuleEditor();
+  }
+
+  const rules = Array.isArray(p.portForwards) ? p.portForwards : [];
+  const statuses = pfEntry?.portForwardStatuses || rcSess?.portForwardStatuses || [];
+  const statusById = new Map(statuses.map((s) => [s.ruleId, s]));
+  const hasLiveRunner = Boolean(pfEntry || (rcSess?.active && !isDirectTcp));
+
+  const listEl = document.getElementById("pfRuleList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (isDirectTcp) {
+    return;
+  }
+  if (rules.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "switch-sub";
+    empty.textContent = "暂无映射规则，点击右上角「+ 新增规则」添加正向或反向端口映射。";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  rules.forEach((rule, idx) => {
+    const isRev = rule.direction === "reverse";
+    const card = document.createElement("div");
+    card.className = "pf-rule-card";
+
+    const switchLabel = document.createElement("label");
+    switchLabel.className = "switch-row";
+    switchLabel.style.padding = "0";
+    switchLabel.style.border = "none";
+    switchLabel.style.background = "transparent";
+
+    const txtCol = document.createElement("div");
+    const rTitle = document.createElement("div");
+    rTitle.className = "switch-title";
+    rTitle.textContent = `[${isRev ? "反向" : "正向"}] ${rule.name || `规则 ${idx + 1}`}`;
+    const rSub = document.createElement("div");
+    rSub.className = "switch-sub mono-small";
+    rSub.textContent = isRev
+      ? `被控端 127.0.0.1:${rule.remotePort} → 控制端 ${rule.localHost || "127.0.0.1"}:${rule.localPort}`
+      : `控制端 127.0.0.1:${rule.localPort} → 被控端 ${rule.remoteHost || "127.0.0.1"}:${rule.remotePort}`;
+    txtCol.appendChild(rTitle);
+    txtCol.appendChild(rSub);
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = Boolean(rule.enabled);
+    chk.disabled = pfSavingRules;
+    chk.onchange = async () => {
+      const nextRules = rules.map((r) => (r.id === rule.id ? { ...r, enabled: chk.checked } : r));
+      await savePortForwardRulesFromModal(nextRules);
+    };
+    const pill = document.createElement("span");
+    pill.className = "slider-pill";
+    switchLabel.appendChild(txtCol);
+    switchLabel.appendChild(chk);
+    switchLabel.appendChild(pill);
+
+    const foot = document.createElement("div");
+    foot.className = "pf-rule-foot";
+
+    const stEl = document.createElement("div");
+    const ruleSt = statusById.get(rule.id);
+    if (!rule.enabled) {
+      stEl.className = "pf-rule-status";
+      stEl.textContent = "已停用";
+    } else if (!hasLiveRunner) {
+      stEl.className = "pf-rule-status";
+      stEl.textContent = "未运行（请开启上方独立开关或进入远控）";
+    } else if (ruleSt?.error) {
+      stEl.className = "pf-rule-status is-error";
+      stEl.textContent = ruleSt.error;
+    } else if (ruleSt?.active) {
+      stEl.className = "pf-rule-status is-active";
+      stEl.textContent = `运行中 · ${ruleSt.activeConns || 0} 连接 · ↑${formatBytesHuman(ruleSt.bytesTx || 0)} ↓${formatBytesHuman(ruleSt.bytesRx || 0)}`;
+    } else {
+      stEl.className = "pf-rule-status is-pending";
+      stEl.textContent = "正在同步映射...";
+    }
+
+    const btnRow = document.createElement("div");
+    btnRow.className = "btn-row";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-xs btn-outline";
+    editBtn.textContent = "编辑";
+    editBtn.disabled = pfSavingRules;
+    editBtn.onclick = () => openPortForwardRuleEditor(rule);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-xs btn-danger-outline";
+    delBtn.textContent = "删除";
+    delBtn.disabled = pfSavingRules;
+    delBtn.onclick = async () => {
+      const nextRules = rules.filter((r) => r.id !== rule.id);
+      await savePortForwardRulesFromModal(nextRules);
+    };
+    btnRow.appendChild(editBtn);
+    btnRow.appendChild(delBtn);
+
+    foot.appendChild(stEl);
+    foot.appendChild(btnRow);
+
+    card.appendChild(switchLabel);
+    card.appendChild(foot);
+    listEl.appendChild(card);
+  });
+}
+
+async function savePortForwardRulesFromModal(nextRules) {
+  if (!pfModalProfileId || pfSavingRules) return false;
+  const normalized = (nextRules || []).map(normalizePortForwardRuleJS);
+  const valErr = validatePortForwardRulesJS(normalized);
+  if (valErr) {
+    showToast(valErr, true);
+    renderPortForwardModal(true);
+    return false;
+  }
+  pfSavingRules = true;
+  renderPortForwardModal(true);
+  try {
+    const next = await appApi().SaveProfilePortForwards(pfModalProfileId, normalized);
+    currentClientSnap = next;
+    renderRemoteClientUI(next);
+    return true;
+  } catch (err) {
+    showToast(`保存端口映射失败：${err?.message || err}`, true);
+    return false;
+  } finally {
+    pfSavingRules = false;
+    if (pfModalProfileId) renderPortForwardModal(true);
+  }
 }
 
 function normalizeHostOSClient(raw) {
@@ -3680,6 +4183,10 @@ function androidOsSvgIcon(size = 14) {
 
 function controlledSvgIcon(size = 12) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/></svg>`;
+}
+
+function portForwardSvgIcon(size = 13) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M804.48 163.568V92.16H624.848v71.408H544v233.536h341.328V163.568H804.48zM592.768 212.32h80.848V140.928h82.112v71.408h80.864v136h-243.84v-136h0.016z m-163.248-4.224h0.016a30.128 30.128 0 0 0-12.48-58.976c-78.16 16.56-243.376 95.84-270.048 284.688l-3.408 24.288h-67.52c-11.36 0-16.432 14.288-7.568 21.44l101.248 81.872a12.048 12.048 0 0 0 15.04 0.08l103.472-81.888a12.048 12.048 0 0 0-7.488-21.504h-76.352l2.24-15.84c21.616-153.008 156.832-220.192 222.848-234.16z m518.4 414.08c11.36 0 16.432-14.304 7.568-21.44L854.24 518.88a12.048 12.048 0 0 0-15.04-0.064l-103.456 81.872a12.048 12.048 0 0 0 7.488 21.504h76.352l-2.24 15.872c-21.616 152.992-156.832 220.16-222.848 234.16a30.128 30.128 0 0 0 12.48 58.944c78.144-16.528 243.36-95.84 270.032-284.688l3.408-24.288h67.52z m-548.768 3.296v71.408H480v233.536H138.672V696.896h80.848v-71.408h179.632z m-130.88 120.16h-80.864v136.032h243.84v-136.016H350.4V674.24h-82.128v71.408z"/></svg>`;
 }
 
 function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wallpapers = {}) {
@@ -3786,10 +4293,22 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
 
     if (isActiveHost) {
       const liveTag = document.createElement("span");
-      liveTag.className = "tag tag-success";
-      liveTag.textContent = "连接中";
+      liveTag.className = "tag tag-success tag-icon-only";
+      liveTag.title = "远控连接中";
+      liveTag.setAttribute("aria-label", "远控连接中");
+      liveTag.innerHTML = controlledSvgIcon(13);
       titleRow.appendChild(liveTag);
-    } else if (isOnline) {
+    }
+    const pfActiveForRow = findStandalonePortForward(p.id);
+    if (pfActiveForRow) {
+      const pfTag = document.createElement("span");
+      pfTag.className = "tag tag-info tag-icon-only";
+      pfTag.title = "端口映射运行中";
+      pfTag.setAttribute("aria-label", "端口映射运行中");
+      pfTag.innerHTML = portForwardSvgIcon(13);
+      titleRow.appendChild(pfTag);
+    }
+    if (!isActiveHost && isOnline) {
       const visibleCtrls = visibleControllersForHost(st?.activeControllers, currentClientSnap?.localFingerprint || "", isActiveHost);
       const badgeText = formatControlledBadge(visibleCtrls, currentClientSnap?.localFingerprint || "");
       if (badgeText) {
@@ -4663,10 +5182,99 @@ function wireRemoteClientEvents() {
         return;
       }
       const p = findRemoteProfileById(detailCardProfileId);
+      if (tile === "PORT_FORWARD") {
+        if (p) openPortForwardModal(p);
+        return;
+      }
       if (p) {
         openRemoteEditorModal(p, tile);
       }
     });
+  });
+
+  document.getElementById("stopAllPortForwardBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const next = await appApi().StopAllStandalonePortForwards();
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast("已断开全部独立端口映射");
+    } catch (err) {
+      showToast(`全部断开失败：${err?.message || err}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("pfModalCloseBtn")?.addEventListener("click", closePortForwardModal);
+  document.getElementById("portForwardModal")?.addEventListener("click", (ev) => {
+    if (ev.target?.id === "portForwardModal") {
+      closePortForwardModal();
+    }
+  });
+  document.getElementById("pfStandaloneToggle")?.addEventListener("change", async (ev) => {
+    if (!pfModalProfileId || pfStandalonePending) return;
+    const enable = Boolean(ev.target.checked);
+    pfStandalonePending = true;
+    renderPortForwardModal(true);
+    try {
+      const next = enable
+        ? await appApi().StartStandalonePortForward(pfModalProfileId)
+        : await appApi().StopStandalonePortForward(pfModalProfileId);
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast(enable ? "已开启独立端口映射" : "已关闭独立端口映射");
+    } catch (err) {
+      showToast(`${enable ? "开启" : "关闭"}独立端口映射失败：${err?.message || err}`, true);
+    } finally {
+      pfStandalonePending = false;
+      if (pfModalProfileId) renderPortForwardModal(true);
+    }
+  });
+  document.getElementById("pfAddRuleBtn")?.addEventListener("click", () => {
+    openPortForwardRuleEditor(null);
+  });
+  document.querySelectorAll("#pfEditorDirSeg .pf-seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setPortForwardEditorDirection(btn.dataset.dir || "forward");
+    });
+  });
+  document.getElementById("pfEdCancelBtn")?.addEventListener("click", closePortForwardRuleEditor);
+  document.getElementById("pfEdSaveBtn")?.addEventListener("click", async () => {
+    const p = findRemoteProfileById(pfModalProfileId);
+    if (!p) return;
+    const localPort = Number((document.getElementById("pfEdLocalPort")?.value || "").replace(/\D/g, ""));
+    const remotePort = Number((document.getElementById("pfEdRemotePort")?.value || "").replace(/\D/g, ""));
+    const targetHost = (document.getElementById("pfEdTargetHost")?.value || "").trim() || "127.0.0.1";
+    const name = (document.getElementById("pfEdName")?.value || "").trim();
+    const candidate = normalizePortForwardRuleJS({
+      id: pfEditingRuleId,
+      name,
+      direction: pfEditorDirection,
+      enabled: true,
+      localPort,
+      remotePort,
+      remoteHost: pfEditorDirection === "forward" ? targetHost : "127.0.0.1",
+      localHost: pfEditorDirection === "reverse" ? targetHost : "127.0.0.1",
+    });
+    const existing = Array.isArray(p.portForwards) ? p.portForwards : [];
+    const nextRules = pfEditingNewRule
+      ? [...existing, candidate]
+      : existing.map((r) => (r.id === candidate.id ? { ...candidate, enabled: r.enabled } : r));
+    const valErr = validatePortForwardRulesJS(nextRules);
+    const errBanner = document.getElementById("pfEdValidationBanner");
+    if (valErr) {
+      if (errBanner) {
+        errBanner.textContent = valErr;
+        errBanner.classList.remove("hidden");
+      }
+      return;
+    }
+    const ok = await savePortForwardRulesFromModal(nextRules);
+    if (ok) {
+      closePortForwardRuleEditor();
+    }
   });
 
   document.getElementById("ddDeleteBtn")?.addEventListener("click", async (e) => {
@@ -4869,7 +5477,7 @@ function scheduleNextPoll(delayMs = null) {
     // Window is hidden in system tray and no remote session is active: zero idle polling.
     return;
   }
-  const waitMs = delayMs != null ? delayMs : (uiVisible ? 3000 : 2500);
+  const waitMs = delayMs != null ? delayMs : (pfModalProfileId ? 1500 : (uiVisible ? 3000 : 2500));
   pollTimer = setTimeout(() => {
     void runPollCycle(false);
   }, waitMs);
@@ -4947,6 +5555,9 @@ async function bootstrap() {
       if (Array.isArray(snap.peerUnpairedNames) && snap.peerUnpairedNames.length > 0) {
         if (detailCardProfileId && !findRemoteProfileById(detailCardProfileId, snap)) {
           closeDeviceDetailCardModal();
+        }
+        if (pfModalProfileId && !findRemoteProfileById(pfModalProfileId, snap)) {
+          closePortForwardModal();
         }
         if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
           closeRemoteEditorModal();

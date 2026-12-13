@@ -2019,10 +2019,22 @@ object RemoteSessionCoordinator {
     } else {
       updated
     }
+    val portForwardsChanged = mergedUpdated.portForwards != prevProfile.portForwards
+    if (portForwardsChanged) {
+      val conflictMsg = com.ldq.rdp.tunnel.StandalonePortForwardManager.checkForwardPortConflict(
+        excludeProfileId = mergedUpdated.id,
+        rules = mergedUpdated.portForwards,
+      )
+      if (conflictMsg != null) {
+        Toast.makeText(appCtx, conflictMsg, Toast.LENGTH_LONG).show()
+        return false
+      }
+    }
     updateProfile(sessionId, mergedUpdated)
     active.scope.launch(Dispatchers.IO) {
       runCatching { active.repository.upsertProfile(mergedUpdated) }
     }
+    com.ldq.rdp.tunnel.StandalonePortForwardManager.syncProfileUpdate(appCtx, mergedUpdated)
     val streamResolutionMismatch = !mergedUpdated.isAndroidHost && hasLiveStreamResolutionMismatch(
       sessionState = curSession,
       targetWidth = mergedUpdated.width,
@@ -2044,7 +2056,6 @@ object RemoteSessionCoordinator {
         mergedUpdated.redirectAudio != prevProfile.redirectAudio ||
         (!mergedUpdated.isAndroidHost && mergedUpdated.lockOnDisconnect != prevProfile.lockOnDisconnect) ||
         mergedUpdated.blockHostInput != prevProfile.blockHostInput
-    val portForwardsChanged = mergedUpdated.portForwards != prevProfile.portForwards
     if (mergedUpdated.sessionProtocol != prevProtocol || reconnectNow) {
       active.engine.disconnect(lockRemoteIfEnabled = false)
       active.engine.connect(mergedUpdated)

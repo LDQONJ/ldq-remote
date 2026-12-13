@@ -717,13 +717,20 @@ class TunnelClientManager(
     dialTimeoutMs: Int = 0,
     maxTotalTimeoutMs: Int = 0,
     skipUnreachableRelays: Boolean = false,
+    includePortForwards: Boolean = true,
   ): Result<TunnelStartResult> {
     if (!bridge.isAvailable()) {
       return Result.failure(
         IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
       )
     }
-    var endpoint = resolveEndpointConfig(profile, identityDir, preferredRoute, preferredAddr)
+    var endpoint = resolveEndpointConfig(
+      profile = profile,
+      identityDir = identityDir,
+      preferredRoute = preferredRoute,
+      preferredAddr = preferredAddr,
+      includePortForwards = includePortForwards,
+    )
     if (punchTimeoutMs > 0 || dialTimeoutMs > 0 || maxTotalTimeoutMs > 0 || skipUnreachableRelays) {
       endpoint = endpoint.copy(
         punchTimeoutMs = if (punchTimeoutMs > 0) punchTimeoutMs else endpoint.punchTimeoutMs,
@@ -1575,6 +1582,7 @@ class TunnelClientManager(
       identityDir: String = "",
       preferredRoute: String = "",
       preferredAddr: String = "",
+      includePortForwards: Boolean = true,
     ): TunnelEndpointConfig {
       val explicitRelays = normalizeRelayServerEntries(profile.relayServers)
       val serverHost = profile.tunnelServer.trim()
@@ -1601,7 +1609,7 @@ class TunnelClientManager(
         preferredAddr = preferredAddr.trim(),
         deviceName = defaultAndroidDeviceName(),
         deviceType = "android",
-        portForwards = normalizePortForwardRules(profile.portForwards),
+        portForwards = if (includePortForwards) normalizePortForwardRules(profile.portForwards) else emptyList(),
       )
     }
 

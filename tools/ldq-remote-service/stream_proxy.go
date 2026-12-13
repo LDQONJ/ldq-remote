@@ -48,6 +48,8 @@ const (
 
 	fwdCtrlSyncReverse   byte = 0x01
 	fwdCtrlReverseStatus byte = 0x02
+	fwdCtrlLoopProbe     byte = 0x03
+	fwdCtrlLoopDetected  byte = 0x04
 
 	streamMsgVideoFrame      byte = 0x01
 	streamMsgCursorState     byte = 0x03

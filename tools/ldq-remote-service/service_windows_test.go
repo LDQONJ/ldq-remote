@@ -1170,3 +1170,85 @@ func TestControlPipeOverlappedIOUnderStackGrowth(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsServiceStatusPipeForwardsLoopSyncAndTraceToActiveHost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hostSvc, err := StartHost(HostConfig{
+		Room:                "win-pipe-loop-room",
+		Token:               "win-pipe-loop-tok",
+		TargetAddr:          "off",
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            t.TempDir(),
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+
+	svcHandler := &ldqSvcHandler{
+		activeHost: hostSvc,
+	}
+	statusPipe := fmt.Sprintf(`\\.\pipe\ldq-status-loop-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	stopStatus, err := StartStatusPipeServer(ctx, statusPipe, NewRedactedStatusPipeHandler(svcHandler))
+	if err != nil {
+		t.Fatalf("StartStatusPipeServer: %v", err)
+	}
+	defer stopStatus()
+
+	peerFP := strings.Repeat("a", 64)
+	callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer callCancel()
+	syncResp, err := CallControlPipe(callCtx, statusPipe, PipeRequest{
+		Action: PipeActionForwardSyncClientListeners,
+		FwdSync: &ForwardSyncListenersRequest{
+			ClientID: "win-hub-1",
+			Listeners: []ForwardLoopListenerEdge{{
+				RuleID:       "r1",
+				HopID:        "win-hub-1:r1",
+				Direction:    PortForwardForward,
+				ListenPort:   8787,
+				TargetHost:   "127.0.0.1",
+				TargetPort:   8787,
+				TargetPeerFP: peerFP,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallControlPipe sync: %v", err)
+	}
+	if !syncResp.OK || syncResp.FwdResp == nil || syncResp.FwdResp.LocalHostFP != hostSvc.Fingerprint() {
+		t.Fatalf("unexpected sync response: %+v (want fp=%s)", syncResp, hostSvc.Fingerprint())
+	}
+
+	// Register and look up a loopback trace through ldqSvcHandler -> HostService.
+	regResp, err := CallControlPipe(callCtx, statusPipe, PipeRequest{
+		Action: PipeActionForwardLoopTrace,
+		FwdTrace: &ForwardLoopTraceRequest{
+			Op:         "register",
+			TargetPort: 8787,
+			LocalAddr:  "127.0.0.1:50001",
+			RemoteAddr: "127.0.0.1:8787",
+			Hops:       []string{"win-hub-1:r1", "peer-hub:r2"},
+		},
+	})
+	if err != nil || !regResp.OK {
+		t.Fatalf("CallControlPipe register trace failed: resp=%+v err=%v", regResp, err)
+	}
+	lookResp, err := CallControlPipe(callCtx, statusPipe, PipeRequest{
+		Action: PipeActionForwardLoopTrace,
+		FwdTrace: &ForwardLoopTraceRequest{
+			Op:         "lookup",
+			TargetPort: 8787,
+			LocalAddr:  "127.0.0.1:8787",
+			RemoteAddr: "127.0.0.1:50001",
+		},
+	})
+	if err != nil || !lookResp.OK || lookResp.FwdResp == nil || !lookResp.FwdResp.Found || len(lookResp.FwdResp.Hops) != 2 {
+		t.Fatalf("CallControlPipe lookup trace failed: resp=%+v err=%v", lookResp, err)
+	}
+}

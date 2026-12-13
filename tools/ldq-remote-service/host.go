@@ -155,6 +155,7 @@ type HostService struct {
 	hostFileHub                *FileHub
 	revPortsMu                 sync.Mutex
 	revPorts                   map[int]*hostReverseClaim
+	fwdLoop                    *ForwardLoopCoordinator
 	activeCtrlStreams          atomic.Int32
 	ctrlSessionsMu             sync.Mutex
 	ctrlSessions               map[string]*hostControlSession
@@ -442,6 +443,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		clientMetaByFP:     make(map[string]hostClientMeta),
 		filePeers:          make(map[string]*hostFilePeer),
 		hostFileHub:        NewFileHub(),
+		fwdLoop:            NewForwardLoopCoordinator(identity.Fingerprint),
 		regRttMs:           make(map[string]int64),
 		lastObservedPub:    make(map[string]string),
 		punchBursts:        make(map[string]time.Time),
@@ -511,6 +513,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 			}
 		},
 	})
+	registerProcessHostLoopCoordinator(svc.fwdLoop)
 	return svc, nil
 }
 
@@ -548,6 +551,27 @@ func (h *HostService) isClosed() bool {
 
 func (h *HostService) Fingerprint() string {
 	return h.identity.Fingerprint
+}
+
+// LoopCoordinator returns this host's forwarding loop coordinator.
+func (h *HostService) LoopCoordinator() *ForwardLoopCoordinator {
+	return h.loopCoordinator()
+}
+
+func (h *HostService) loopCoordinator() *ForwardLoopCoordinator {
+	if h == nil {
+		return nil
+	}
+	h.revPortsMu.Lock()
+	defer h.revPortsMu.Unlock()
+	if h.fwdLoop == nil {
+		var fp string
+		if h.identity != nil {
+			fp = h.identity.Fingerprint
+		}
+		h.fwdLoop = NewForwardLoopCoordinator(fp)
+	}
+	return h.fwdLoop
 }
 
 func (h *HostService) LocalPort() int {
@@ -2167,6 +2191,44 @@ func (h *HostService) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 	case PipeActionKickController:
 		h.KickControlSession(req.SessionID, "")
 		return PipeResponse{OK: true}
+	case PipeActionForwardSyncClientListeners:
+		coord := h.loopCoordinator()
+		if coord != nil && req.FwdSync != nil && strings.TrimSpace(req.FwdSync.ClientID) != "" {
+			coord.SyncListeners(strings.TrimSpace(req.FwdSync.ClientID), req.FwdSync.Listeners, syncedClientListenerTTL)
+		}
+		var hostFP string
+		if h.identity != nil {
+			hostFP = NormalizeFingerprint(h.identity.Fingerprint)
+		}
+		return PipeResponse{
+			OK:      true,
+			FwdResp: &ForwardLoopPipeResponse{LocalHostFP: hostFP},
+		}
+	case PipeActionForwardLoopTrace:
+		coord := h.loopCoordinator()
+		if coord == nil || req.FwdTrace == nil {
+			return PipeResponse{OK: false, Error: "invalid forward trace request"}
+		}
+		tr := req.FwdTrace
+		switch strings.ToLower(strings.TrimSpace(tr.Op)) {
+		case "begin_pending":
+			coord.BeginPendingLoopbackDial(tr.TargetPort)
+			return PipeResponse{OK: true}
+		case "end_pending":
+			coord.EndPendingLoopbackDial(tr.TargetPort)
+			return PipeResponse{OK: true}
+		case "register":
+			coord.RegisterOutboundLoopbackDial(tr.LocalAddr, tr.RemoteAddr, tr.TargetPort, tr.Hops)
+			return PipeResponse{OK: true}
+		case "lookup":
+			hops, found := coord.LookupInboundLoopbackTrace(tr.RemoteAddr, tr.LocalAddr, tr.TargetPort)
+			return PipeResponse{
+				OK:      true,
+				FwdResp: &ForwardLoopPipeResponse{Found: found, Hops: hops},
+			}
+		default:
+			return PipeResponse{OK: false, Error: "unsupported forward trace op"}
+		}
 	default:
 		return PipeResponse{OK: false, Error: fmt.Sprintf("host unsupported pipe action: %s", req.Action)}
 	}
@@ -2731,6 +2793,9 @@ func (h *HostService) Close() error {
 		}
 		if h.hostFileHub != nil {
 			h.hostFileHub.Close()
+		}
+		if h.fwdLoop != nil {
+			unregisterProcessHostLoopCoordinator(h.fwdLoop)
 		}
 		h.killStreamerProcess()
 		h.upnpMu.Lock()

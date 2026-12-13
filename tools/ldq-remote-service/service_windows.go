@@ -763,6 +763,12 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace:
+		if host := h.getActiveHost(); host != nil {
+			return host.HandleControlPipeRequest(req)
+		}
+		return PipeResponse{OK: false, Error: "后台 HostService 尚未就绪"}
+
 	case PipeActionLaunchDesktopTray:
 		if lErr := launchInteractiveUserTray(h.exeDir, !req.ShowWindow); lErr != nil {
 			return PipeResponse{OK: false, Error: lErr.Error()}

@@ -46,9 +46,11 @@ const (
 	PipeActionFileStartTransfer  PipeAction = "file_start_transfer"
 	PipeActionFileCancelTransfer PipeAction = "file_cancel_transfer"
 	PipeActionFileRetryTransfer  PipeAction = "file_retry_transfer"
-	PipeActionFileClearTransfers PipeAction = "file_clear_transfers"
-	PipeActionFileTransfers      PipeAction = "file_transfers"
-	PipeActionKickController     PipeAction = "kick_controller"
+	PipeActionFileClearTransfers         PipeAction = "file_clear_transfers"
+	PipeActionFileTransfers              PipeAction = "file_transfers"
+	PipeActionKickController             PipeAction = "kick_controller"
+	PipeActionForwardSyncClientListeners PipeAction = "forward_sync_client_listeners"
+	PipeActionForwardLoopTrace           PipeAction = "forward_loop_trace"
 )
 
 type ExtendDeviceInfo struct {
@@ -106,9 +108,11 @@ type PipeRequest struct {
 	PreserveEmptyRelayAddrs  []string              `json:"preserveEmptyRelayAddrs,omitempty"`
 	ExtendOptions            *ExtendDisplayOptions `json:"extendOptions,omitempty"`
 	ExtendPlacement          string                `json:"extendPlacement,omitempty"`
-	FileDirection            string                `json:"fileDirection,omitempty"` // "upload" | "download"
-	FileReq                  *FilePipeRequest      `json:"fileReq,omitempty"`
-	SessionID                string                `json:"sessionId,omitempty"`
+	FileDirection            string                        `json:"fileDirection,omitempty"` // "upload" | "download"
+	FileReq                  *FilePipeRequest              `json:"fileReq,omitempty"`
+	SessionID                string                        `json:"sessionId,omitempty"`
+	FwdSync                  *ForwardSyncListenersRequest  `json:"fwdSync,omitempty"`
+	FwdTrace                 *ForwardLoopTraceRequest      `json:"fwdTrace,omitempty"`
 }
 
 type PipeResponse struct {
@@ -119,6 +123,7 @@ type PipeResponse struct {
 	PairResult *PairHostResult           `json:"pairResult,omitempty"`
 	Extend     *ExtendDisplayStatusReply `json:"extend,omitempty"`
 	FileResp   *FilePipeResponse         `json:"fileResp,omitempty"`
+	FwdResp    *ForwardLoopPipeResponse  `json:"fwdResp,omitempty"`
 }
 
 type AuthorizedClientInfo struct {
@@ -364,7 +369,8 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
 		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
 		PipeActionFileClearTransfers, PipeActionFileTransfers,
-		PipeActionKickController:
+		PipeActionKickController,
+		PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace:
 	default:
 		return PipeResponse{OK: false, Error: "需要管理员权限"}
 	}

@@ -119,12 +119,14 @@ type App struct {
 	clientIDMu    sync.Mutex
 	clientIDCache clientIDCacheEntry
 
-	clientMu         sync.Mutex
-	relayPoolMu      sync.Mutex
-	activeClients    map[string]*activeClientSession
-	focusedSessionID string
-	standaloneFile   *standaloneFileSession
-	stateDirOverride string
+	clientMu                   sync.Mutex
+	relayPoolMu                sync.Mutex
+	activeClients              map[string]*activeClientSession
+	focusedSessionID           string
+	standaloneFile             *standaloneFileSession
+	standalonePortForwards     map[string]*standalonePortForwardSession
+	standalonePortForwardOrder []string
+	stateDirOverride           string
 	clientDialFn       func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
 	clientLaunchRdp    func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
 	unpairRemotePeerFn func(context.Context, tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error)
@@ -351,6 +353,7 @@ func (a *App) shutdown(_ context.Context) {
 	}
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
+	_, _ = a.StopAllStandalonePortForwards()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil
@@ -491,6 +494,7 @@ func (a *App) QuitApp() {
 	}
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
+	_, _ = a.StopAllStandalonePortForwards()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil

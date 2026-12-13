@@ -106,6 +106,15 @@
                 android:value="remote_host_standby" />
         </service>
 
+        <service
+            android:name=".tunnel.StandalonePortForwardService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="standalone_port_forward" />
+        </service>
+
         <activity
             android:name=".host.AndroidHostProjectionPromptActivity"
             android:excludeFromRecents="true"

@@ -1213,7 +1213,8 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
 		PipeActionFileMkdir, PipeActionFileRename, PipeActionFileDelete,
 		PipeActionFileStartTransfer, PipeActionFileCancelTransfer, PipeActionFileRetryTransfer,
-		PipeActionFileClearTransfers, PipeActionFileTransfers:
+		PipeActionFileClearTransfers, PipeActionFileTransfers,
+		PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace:
 		host := h.getActiveHost()
 		if host == nil {
 			return PipeResponse{OK: false, Error: "被控服务尚未就绪"}

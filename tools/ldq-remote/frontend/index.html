@@ -78,8 +78,8 @@
           <div id="activeRemoteCard" class="card active-remote-card hidden">
             <div class="active-remote-card-head">
               <div class="utility-title-row">
-                <span class="dot dot-success"></span>
-                <span id="activeRemoteCountTitle" class="card-title">正在进行的远控</span>
+                <span id="activeRemoteIcon" class="active-remote-icon" aria-hidden="true"></span>
+                <span id="activeRemoteCountTitle" class="card-title active-remote-title">正在进行的远控</span>
                 <span id="activeRemoteCountTag" class="tag tag-success hidden">1 台</span>
               </div>
               <div class="btn-row">
@@ -87,6 +87,20 @@
               </div>
             </div>
             <div id="activeRemoteSessionList" class="active-remote-session-list"></div>
+          </div>
+
+          <div id="activePortForwardCard" class="card active-pf-card hidden">
+            <div class="active-pf-card-head">
+              <div class="utility-title-row">
+                <span id="activePortForwardIcon" class="active-pf-icon" aria-hidden="true"></span>
+                <span id="activePortForwardTitle" class="card-title active-pf-title">端口映射运行中</span>
+                <span id="activePortForwardCountTag" class="tag tag-info hidden">1 台</span>
+              </div>
+              <div class="btn-row">
+                <button id="stopAllPortForwardBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+              </div>
+            </div>
+            <div id="activePortForwardList" class="active-pf-list"></div>
           </div>
 
           <div class="card form-section clients-card">
@@ -754,6 +768,16 @@
             <span class="dd-tile-label">文件传输</span>
           </button>
 
+          <button type="button" class="dd-tile" data-tile="PORT_FORWARD">
+            <span id="ddPortForwardDot" class="dd-tile-dot hidden" aria-hidden="true"></span>
+            <span class="dd-tile-icon" aria-hidden="true">
+              <svg viewBox="0 0 1024 1024" width="22" height="22" fill="currentColor">
+                <path d="M804.48 163.568V92.16H624.848v71.408H544v233.536h341.328V163.568H804.48zM592.768 212.32h80.848V140.928h82.112v71.408h80.864v136h-243.84v-136h0.016z m-163.248-4.224h0.016a30.128 30.128 0 0 0-12.48-58.976c-78.16 16.56-243.376 95.84-270.048 284.688l-3.408 24.288h-67.52c-11.36 0-16.432 14.288-7.568 21.44l101.248 81.872a12.048 12.048 0 0 0 15.04 0.08l103.472-81.888a12.048 12.048 0 0 0-7.488-21.504h-76.352l2.24-15.84c21.616-153.008 156.832-220.192 222.848-234.16z m518.4 414.08c11.36 0 16.432-14.304 7.568-21.44L854.24 518.88a12.048 12.048 0 0 0-15.04-0.064l-103.456 81.872a12.048 12.048 0 0 0 7.488 21.504h76.352l-2.24 15.872c-21.616 152.992-156.832 220.16-222.848 234.16a30.128 30.128 0 0 0 12.48 58.944c78.144-16.528 243.36-95.84 270.032-284.688l3.408-24.288h67.52z m-548.768 3.296v71.408H480v233.536H138.672V696.896h80.848v-71.408h179.632z m-130.88 120.16h-80.864v136.032h243.84v-136.016H350.4V674.24h-82.128v71.408z"/>
+              </svg>
+            </span>
+            <span class="dd-tile-label">端口映射</span>
+          </button>
+
           <button type="button" class="dd-tile" data-tile="MORE">
             <span class="dd-tile-icon" aria-hidden="true">
               <svg viewBox="0 0 1024 1024" width="22" height="22" fill="currentColor">
@@ -1163,6 +1187,79 @@
     </div>
 
     <div id="extendDetailMenu" class="extend-cascade-card extend-detail-menu hidden"></div>
+  </div>
+
+  <!-- Standalone Port Forwarding Modal -->
+  <div id="portForwardModal" class="modal-backdrop hidden">
+    <div class="card modal-card modal-card-wide" style="max-width:560px;">
+      <div class="modal-header">
+        <div>
+          <div id="pfModalTitle" class="card-title">TCP 端口映射</div>
+          <p id="pfModalSubtitle" class="subtitle">不依赖远控状态，断开远控后仍可独立运行</p>
+        </div>
+        <button id="pfModalCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+
+      <div class="modal-scroll" style="gap:12px;">
+        <label id="pfStandaloneSwitchRow" class="switch-row dd-perm-card">
+          <div>
+            <div class="switch-title">独立开启端口映射</div>
+            <div id="pfStandaloneSwitchDesc" class="switch-sub">开启后无需连接远控桌面即可运行端口转发，断开远控时也不会中断</div>
+          </div>
+          <input id="pfStandaloneToggle" type="checkbox" />
+          <span class="slider-pill"></span>
+        </label>
+
+        <div id="pfStatusBanner" class="inline-banner hidden"></div>
+        <div id="pfDirectTcpBanner" class="inline-banner warn hidden">直连 TCP 模式未使用加密隧道，暂不支持双向端口映射。</div>
+        <div id="pfReverseUnsupportedBanner" class="inline-banner warn hidden">提示：当前被控端版本较旧，暂不支持反向端口映射（正向映射仍可用）。</div>
+
+        <div id="pfRulesSection" class="pf-rules-section">
+          <div class="utility-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">映射规则列表</div>
+              <div class="switch-sub">仅绑定 127.0.0.1 · 规则变更实时热生效</div>
+            </div>
+            <button id="pfAddRuleBtn" type="button" class="btn btn-xs btn-primary">+ 新增规则</button>
+          </div>
+          <div id="pfRuleList" class="pf-rule-list"></div>
+        </div>
+
+        <div id="pfRuleEditorCard" class="card pf-editor-card hidden">
+          <div class="utility-head">
+            <div id="pfEditorTitle" class="card-title" style="font-size:14px;">新增 TCP 端口映射</div>
+          </div>
+          <div id="pfEditorDirSeg" class="pf-segmented" role="radiogroup" aria-label="映射方向">
+            <button type="button" class="pf-seg-btn active" data-dir="forward">正向（访问被控端）</button>
+            <button type="button" class="pf-seg-btn" data-dir="reverse">反向（被控端访问我）</button>
+          </div>
+          <label class="field">
+            <span>规则名称（可选）</span>
+            <input id="pfEdName" type="text" maxlength="36" placeholder="如 Web 调试 / SSH / 本地服务" />
+          </label>
+          <div class="form-row two-col">
+            <label class="field">
+              <span>控制端端口（本机）</span>
+              <input id="pfEdLocalPort" type="text" inputmode="numeric" maxlength="5" class="mono" placeholder="1-65535" />
+            </label>
+            <label class="field">
+              <span>被控端端口（远端）</span>
+              <input id="pfEdRemotePort" type="text" inputmode="numeric" maxlength="5" class="mono" placeholder="1-65535" />
+            </label>
+          </div>
+          <label class="field">
+            <span id="pfEdTargetHostLabel">被控端目标地址</span>
+            <input id="pfEdTargetHost" type="text" class="mono" placeholder="默认 127.0.0.1" />
+          </label>
+          <div id="pfEdDirectionHint" class="switch-sub">正向：在本机监听 127.0.0.1:控制端端口，经加密隧道转发到被控端 目标地址:被控端端口。</div>
+          <div id="pfEdValidationBanner" class="inline-banner error hidden"></div>
+          <div class="btn-row" style="justify-content:flex-end; margin-top:4px;">
+            <button id="pfEdCancelBtn" type="button" class="btn btn-outline">取消</button>
+            <button id="pfEdSaveBtn" type="button" class="btn btn-primary">保存规则</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Takeover Confirmation Modal -->

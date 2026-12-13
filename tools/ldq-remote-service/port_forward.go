@@ -77,6 +77,7 @@ type fwdOpenHeader struct {
 	RuleID     string               `json:"ruleId,omitempty"`
 	TargetHost string               `json:"targetHost,omitempty"`
 	TargetPort int                  `json:"targetPort"`
+	Hops       []string             `json:"hops,omitempty"`
 }
 
 func newPortForwardRuleID() string {
@@ -279,6 +280,7 @@ func dialForwardTarget(targetHost string, port int, timeout time.Duration) (net.
 
 type forwardRuleRuntime struct {
 	rule        PortForwardRule
+	hopID       string
 	ln          net.Listener // non-nil when this side is actively listening for this rule (IPv4)
 	ln6         net.Listener // optional IPv6 loopback companion listener
 	activeConns atomic.Int32
@@ -288,6 +290,7 @@ type forwardRuleRuntime struct {
 
 	errMu       sync.Mutex
 	lastDialErr string
+	loopErr     string
 }
 
 func (rt *forwardRuleRuntime) setDialErr(msg string) bool {
@@ -311,6 +314,27 @@ func (rt *forwardRuleRuntime) getDialErr() string {
 	return msg
 }
 
+func (rt *forwardRuleRuntime) setLoopErr(msg string) bool {
+	if rt == nil {
+		return false
+	}
+	rt.errMu.Lock()
+	changed := rt.loopErr != msg
+	rt.loopErr = msg
+	rt.errMu.Unlock()
+	return changed
+}
+
+func (rt *forwardRuleRuntime) getLoopErr() string {
+	if rt == nil {
+		return ""
+	}
+	rt.errMu.Lock()
+	msg := rt.loopErr
+	rt.errMu.Unlock()
+	return msg
+}
+
 func (rt *forwardRuleRuntime) appendListeners(dst []net.Listener) []net.Listener {
 	if rt == nil {
 		return dst
@@ -327,11 +351,16 @@ func (rt *forwardRuleRuntime) appendListeners(dst []net.Listener) []net.Listener
 func (rt *forwardRuleRuntime) snapshot(bound bool) PortForwardRuleStatus {
 	errStr := rt.errMsg
 	if errStr == "" {
+		errStr = rt.getLoopErr()
+	}
+	if errStr == "" {
 		errStr = rt.getDialErr()
 	}
 	active := bound
-	if !rt.rule.Enabled {
+	if !rt.rule.Enabled || rt.getLoopErr() != "" {
 		active = false
+	}
+	if !rt.rule.Enabled {
 		errStr = ""
 	}
 	return PortForwardRuleStatus{
@@ -351,13 +380,19 @@ func (rt *forwardRuleRuntime) snapshot(bound bool) PortForwardRuleStatus {
 // PortForwardHub owns controller-side local forward listeners and rule runtimes so listeners
 // survive seamless QUIC route switches without dropping or failing re-binds.
 type PortForwardHub struct {
-	mu               sync.Mutex
-	closed           bool
-	rules            []PortForwardRule
-	forwardListeners map[string]*forwardRuleRuntime
-	reverseRuntimes  map[string]*forwardRuleRuntime
-	hostRevStatus    map[string]PortForwardRuleStatus
+	mu                 sync.Mutex
+	hubID              string
+	closed             bool
+	rules              []PortForwardRule
+	forwardListeners   map[string]*forwardRuleRuntime
+	reverseRuntimes    map[string]*forwardRuleRuntime
+	hostRevStatus      map[string]PortForwardRuleStatus
 	reverseUnsupported bool
+	localHostFP        string
+	localCoord         *ForwardLoopCoordinator
+	localPipes         []string
+	pendingProbeMu     sync.Mutex
+	pendingProbes      map[string]chan fwdLoopDetectedMsg
 
 	sess           *ClientSession
 	sessCtrlMu     sync.Mutex
@@ -368,12 +403,443 @@ type PortForwardHub struct {
 
 func NewPortForwardHub(rules []PortForwardRule) *PortForwardHub {
 	h := &PortForwardHub{
+		hubID:            newLoopTraceID("hub"),
 		forwardListeners: make(map[string]*forwardRuleRuntime),
 		reverseRuntimes:  make(map[string]*forwardRuleRuntime),
 		hostRevStatus:    make(map[string]PortForwardRuleStatus),
+		pendingProbes:    make(map[string]chan fwdLoopDetectedMsg),
 	}
 	_ = h.SetRules(rules)
 	return h
+}
+
+func (h *PortForwardHub) SetLocalLoopCoordinator(coord *ForwardLoopCoordinator) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	prev := h.localCoord
+	h.localCoord = coord
+	hubID := h.hubID
+	h.mu.Unlock()
+	if prev != nil && prev != coord {
+		prev.UnregisterRelayProbeHandler(hubID)
+	}
+	if coord != nil {
+		coord.RegisterRelayProbeHandler(hubID, h.relayLoopProbeForCoord)
+	}
+	h.syncLocalLoopListeners()
+}
+
+func (h *PortForwardHub) SetLocalPipeNames(pipeNames ...string) {
+	if h == nil {
+		return
+	}
+	clean := make([]string, 0, len(pipeNames))
+	for _, p := range pipeNames {
+		if t := strings.TrimSpace(p); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	h.mu.Lock()
+	h.localPipes = clean
+	h.mu.Unlock()
+	h.syncLocalLoopListeners()
+}
+
+func (h *PortForwardHub) SetLocalHostFP(fp string) {
+	if h == nil {
+		return
+	}
+	norm := NormalizeFingerprint(fp)
+	if norm == "" {
+		return
+	}
+	h.mu.Lock()
+	h.localHostFP = norm
+	h.mu.Unlock()
+}
+
+func (h *PortForwardHub) resolveLoopBackend() (*ForwardLoopCoordinator, []string) {
+	if h == nil {
+		return nil, nil
+	}
+	h.mu.Lock()
+	explicit := h.localCoord
+	pipes := append([]string(nil), h.localPipes...)
+	hubID := h.hubID
+	h.mu.Unlock()
+	if explicit != nil {
+		explicit.RegisterRelayProbeHandler(hubID, h.relayLoopProbeForCoord)
+		return explicit, nil
+	}
+	if single, ok := singleProcessHostLoopCoordinator(); ok {
+		single.RegisterRelayProbeHandler(hubID, h.relayLoopProbeForCoord)
+		return single, nil
+	}
+	return nil, pipes
+}
+
+func (h *PortForwardHub) snapshotLoopListenerEdges() (ownerID string, peerHostFP string, edges []ForwardLoopListenerEdge) {
+	if h == nil {
+		return "", "", nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ownerID = h.hubID
+	if h.sess != nil {
+		peerHostFP = NormalizeFingerprint(h.sess.hostFP)
+	}
+	if h.closed {
+		return ownerID, peerHostFP, nil
+	}
+	for _, r := range h.rules {
+		if !r.Enabled {
+			continue
+		}
+		if r.Direction == PortForwardForward {
+			rt := h.forwardListeners[r.ID]
+			if rt == nil || rt.ln == nil || rt.getLoopErr() != "" {
+				continue
+			}
+			edges = append(edges, ForwardLoopListenerEdge{
+				OwnerID:      ownerID,
+				RuleID:       r.ID,
+				HopID:        rt.hopID,
+				Direction:    PortForwardForward,
+				ListenPort:   r.LocalPort,
+				TargetHost:   normalizeForwardTargetHost(r.RemoteHost),
+				TargetPort:   r.RemotePort,
+				TargetPeerFP: peerHostFP,
+			})
+		}
+	}
+	return ownerID, peerHostFP, edges
+}
+
+func (h *PortForwardHub) syncLocalLoopListeners() {
+	if h == nil {
+		return
+	}
+	ownerID, _, edges := h.snapshotLoopListenerEdges()
+	coord, pipes := h.resolveLoopBackend()
+	if coord != nil {
+		coord.SyncListeners(ownerID, edges, 0)
+		if fp := coord.LocalHostFP(); fp != "" {
+			h.SetLocalHostFP(fp)
+		}
+		return
+	}
+	if len(pipes) > 0 {
+		resp, ok := callDesktopLoopPipe(pipes, PipeRequest{
+			Action: PipeActionForwardSyncClientListeners,
+			FwdSync: &ForwardSyncListenersRequest{
+				ClientID:  ownerID,
+				Listeners: edges,
+			},
+		})
+		if ok && resp.FwdResp != nil && resp.FwdResp.LocalHostFP != "" {
+			h.SetLocalHostFP(resp.FwdResp.LocalHostFP)
+		}
+	}
+}
+
+func (h *PortForwardHub) checkLocalRuleSetLoop(rule PortForwardRule, hopID string, peerHostFP string) (bool, string) {
+	coord, _ := h.resolveLoopBackend()
+	if coord != nil {
+		if cycle, reason := coord.CheckLocalRuleSetCycle(rule, hopID, peerHostFP); cycle {
+			return true, reason
+		}
+	}
+	// Also check self-loop within this hub's own forward + reverse rules.
+	h.mu.Lock()
+	rulesCopy := append([]PortForwardRule(nil), h.rules...)
+	h.mu.Unlock()
+	if rule.Direction == PortForwardForward && isLoopbackForwardHost(rule.RemoteHost) {
+		for _, other := range rulesCopy {
+			if other.ID != rule.ID && other.Enabled && other.Direction == PortForwardReverse &&
+				isLoopbackForwardHost(other.LocalHost) &&
+				other.LocalPort == rule.LocalPort &&
+				other.RemotePort == rule.RemotePort {
+				return true, formatLoopDetectedReason(rule.LocalPort, rule.RemotePort)
+			}
+		}
+	} else if rule.Direction == PortForwardReverse && isLoopbackForwardHost(rule.LocalHost) {
+		for _, other := range rulesCopy {
+			if other.ID != rule.ID && other.Enabled && other.Direction == PortForwardForward &&
+				isLoopbackForwardHost(other.RemoteHost) &&
+				other.LocalPort == rule.LocalPort &&
+				other.RemotePort == rule.RemotePort {
+				return true, formatLoopDetectedReason(rule.LocalPort, rule.RemotePort)
+			}
+		}
+	}
+	return false, ""
+}
+
+func (h *PortForwardHub) lookupInboundLoopbackTrace(remoteAddr, localAddr net.Addr, targetPort int) ([]string, bool) {
+	remStr := canonicalLoopAddrKey(remoteAddr)
+	locStr := canonicalLoopAddrKey(localAddr)
+	if remStr == "" || locStr == "" {
+		return nil, false
+	}
+	coord, pipes := h.resolveLoopBackend()
+	if coord != nil {
+		return coord.LookupInboundLoopbackTrace(remStr, locStr, targetPort)
+	}
+	if len(pipes) > 0 {
+		resp, ok := callDesktopLoopPipe(pipes, PipeRequest{
+			Action: PipeActionForwardLoopTrace,
+			FwdTrace: &ForwardLoopTraceRequest{
+				Op:         "lookup",
+				TargetPort: targetPort,
+				LocalAddr:  locStr,
+				RemoteAddr: remStr,
+			},
+		})
+		if ok && resp.FwdResp != nil && resp.FwdResp.Found {
+			return resp.FwdResp.Hops, true
+		}
+	}
+	return nil, false
+}
+
+func (h *PortForwardHub) beginPendingLoopbackDial(targetPort int) {
+	coord, pipes := h.resolveLoopBackend()
+	if coord != nil {
+		coord.BeginPendingLoopbackDial(targetPort)
+		return
+	}
+	if len(pipes) > 0 {
+		_, _ = callDesktopLoopPipe(pipes, PipeRequest{
+			Action: PipeActionForwardLoopTrace,
+			FwdTrace: &ForwardLoopTraceRequest{
+				Op:         "begin_pending",
+				TargetPort: targetPort,
+			},
+		})
+	}
+}
+
+func (h *PortForwardHub) endPendingLoopbackDial(targetPort int) {
+	coord, pipes := h.resolveLoopBackend()
+	if coord != nil {
+		coord.EndPendingLoopbackDial(targetPort)
+		return
+	}
+	if len(pipes) > 0 {
+		_, _ = callDesktopLoopPipe(pipes, PipeRequest{
+			Action: PipeActionForwardLoopTrace,
+			FwdTrace: &ForwardLoopTraceRequest{
+				Op:         "end_pending",
+				TargetPort: targetPort,
+			},
+		})
+	}
+}
+
+func (h *PortForwardHub) registerOutboundLoopbackDial(localAddr, remoteAddr net.Addr, targetPort int, hops []string) string {
+	locStr := canonicalLoopAddrKey(localAddr)
+	remStr := canonicalLoopAddrKey(remoteAddr)
+	if locStr == "" || remStr == "" {
+		return ""
+	}
+	coord, pipes := h.resolveLoopBackend()
+	if coord != nil {
+		return coord.RegisterOutboundLoopbackDial(locStr, remStr, targetPort, hops)
+	}
+	if len(pipes) > 0 {
+		_, _ = callDesktopLoopPipe(pipes, PipeRequest{
+			Action: PipeActionForwardLoopTrace,
+			FwdTrace: &ForwardLoopTraceRequest{
+				Op:         "register",
+				TargetPort: targetPort,
+				LocalAddr:  locStr,
+				RemoteAddr: remStr,
+				Hops:       hops,
+			},
+		})
+	}
+	return ""
+}
+
+func (h *PortForwardHub) removeOutboundLoopbackDial(key string) {
+	if key == "" {
+		return
+	}
+	coord, _ := h.resolveLoopBackend()
+	if coord != nil {
+		coord.RemoveOutboundLoopbackDial(key)
+	}
+}
+
+func (h *PortForwardHub) hasLocalListenerWithHop(port int, hops []string) bool {
+	if port <= 0 || len(hops) == 0 {
+		return false
+	}
+	coord, _ := h.resolveLoopBackend()
+	if coord != nil {
+		if _, hit := coord.HasLocalListenerWithHop(port, hops); hit {
+			return true
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, rt := range h.forwardListeners {
+		if rt != nil && rt.rule.LocalPort == port && containsHopID(hops, rt.hopID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *PortForwardHub) markForwardRuleLoopBlocked(ruleID string, reason string) {
+	if h == nil || ruleID == "" {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = LoopDetectedErrMsg
+	}
+	var toClose []net.Listener
+	changed := false
+	h.mu.Lock()
+	if rt := h.forwardListeners[ruleID]; rt != nil {
+		toClose = rt.appendListeners(toClose)
+		rt.ln = nil
+		rt.ln6 = nil
+		if rt.setLoopErr(reason) {
+			changed = true
+		}
+		if len(toClose) > 0 {
+			changed = true
+		}
+	}
+	h.mu.Unlock()
+
+	for _, ln := range toClose {
+		_ = ln.Close()
+	}
+	if changed {
+		log.Printf("[forward] ⛔ 规则 %s %s", ruleID, reason)
+		h.syncLocalLoopListeners()
+		h.notifyChange()
+	}
+}
+
+func (h *PortForwardHub) relayLoopProbeForCoord(edge ForwardLoopListenerEdge, probe fwdLoopProbeMsg) (bool, string) {
+	h.mu.Lock()
+	st := h.sessCtrlStream
+	closed := h.closed
+	h.mu.Unlock()
+	if closed || st == nil {
+		return false, ""
+	}
+	probeID := newLoopTraceID("lp")
+	probe.ProbeID = probeID
+	ch := make(chan fwdLoopDetectedMsg, 1)
+	h.pendingProbeMu.Lock()
+	if h.pendingProbes == nil {
+		h.pendingProbes = make(map[string]chan fwdLoopDetectedMsg)
+	}
+	h.pendingProbes[probeID] = ch
+	h.pendingProbeMu.Unlock()
+	defer func() {
+		h.pendingProbeMu.Lock()
+		delete(h.pendingProbes, probeID)
+		h.pendingProbeMu.Unlock()
+	}()
+
+	payload, err := json.Marshal(probe)
+	if err != nil {
+		return false, ""
+	}
+	h.sessCtrlMu.Lock()
+	sendErr := writeFramedPacket(st, fwdCtrlLoopProbe, payload)
+	h.sessCtrlMu.Unlock()
+	if sendErr != nil {
+		return false, ""
+	}
+
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case rep := <-ch:
+		return rep.Detected, rep.Reason
+	case <-timer.C:
+		return false, ""
+	}
+}
+
+func (h *PortForwardHub) probeLoopOnAttachedSession() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	st := h.sessCtrlStream
+	localFP := h.localHostFP
+	var peerFP string
+	if h.sess != nil {
+		peerFP = NormalizeFingerprint(h.sess.hostFP)
+	}
+	type probeItem struct {
+		rule  PortForwardRule
+		hopID string
+	}
+	var items []probeItem
+	for _, r := range h.rules {
+		if !r.Enabled {
+			continue
+		}
+		if r.Direction == PortForwardForward {
+			if rt := h.forwardListeners[r.ID]; rt != nil && rt.ln != nil && rt.getLoopErr() == "" {
+				items = append(items, probeItem{rule: r, hopID: rt.hopID})
+			}
+		} else if r.Direction == PortForwardReverse {
+			items = append(items, probeItem{rule: r, hopID: h.hubID + ":" + r.ID})
+		}
+	}
+	h.mu.Unlock()
+
+	for _, it := range items {
+		if cycle, reason := h.checkLocalRuleSetLoop(it.rule, it.hopID, peerFP); cycle {
+			if it.rule.Direction == PortForwardForward {
+				h.markForwardRuleLoopBlocked(it.rule.ID, reason)
+			} else {
+				h.mu.Lock()
+				if rt := h.reverseRuntimes[it.rule.ID]; rt != nil {
+					rt.setLoopErr(reason)
+				}
+				h.mu.Unlock()
+				h.notifyChange()
+			}
+			continue
+		}
+		if st == nil || it.rule.Direction != PortForwardForward || !isLoopbackForwardHost(it.rule.RemoteHost) {
+			continue
+		}
+		probe := fwdLoopProbeMsg{
+			ProbeID:      newLoopTraceID("lp"),
+			OriginRuleID: it.rule.ID,
+			TargetHost:   normalizeForwardTargetHost(it.rule.RemoteHost),
+			TargetPort:   it.rule.RemotePort,
+			Visited: []fwdLoopHop{
+				{
+					HostFP: localFP,
+					Port:   it.rule.LocalPort,
+					HopID:  it.hopID,
+				},
+			},
+		}
+		if payload, err := json.Marshal(probe); err == nil {
+			h.sessCtrlMu.Lock()
+			_ = writeFramedPacket(st, fwdCtrlLoopProbe, payload)
+			h.sessCtrlMu.Unlock()
+		}
+	}
 }
 
 func (h *PortForwardHub) SetOnChange(fn func()) {
@@ -430,6 +896,7 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 		} else {
 			if rt.rule.RemoteHost != next.RemoteHost || rt.rule.RemotePort != next.RemotePort {
 				rt.setDialErr("")
+				rt.setLoopErr("")
 			}
 			rt.rule = next
 		}
@@ -444,6 +911,7 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 		} else {
 			if rt.rule.LocalHost != next.LocalHost || rt.rule.LocalPort != next.LocalPort {
 				rt.setDialErr("")
+				rt.setLoopErr("")
 			}
 			rt.rule = next
 		}
@@ -473,7 +941,7 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 			continue
 		}
 		ln, ln6, bindErr := listenForwardLoopback(r.LocalPort)
-		rt := &forwardRuleRuntime{rule: r, ln: ln, ln6: ln6}
+		rt := &forwardRuleRuntime{rule: r, hopID: h.hubID + ":" + r.ID, ln: ln, ln6: ln6}
 		if bindErr != nil {
 			rt.errMsg = fmt.Sprintf("监听 127.0.0.1:%d 失败: %v", r.LocalPort, bindErr)
 			log.Printf("[forward] 规则 %s %s", r.ID, rt.errMsg)
@@ -500,6 +968,8 @@ func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 	}
 
 	h.pushReverseRulesToAttachedSession()
+	h.syncLocalLoopListeners()
+	h.probeLoopOnAttachedSession()
 	h.notifyChange()
 	return nil
 }
@@ -573,6 +1043,7 @@ func (h *PortForwardHub) DetachSession(sess *ClientSession) {
 	if ctrl != nil {
 		_ = ctrl.Close()
 	}
+	h.syncLocalLoopListeners()
 	h.notifyChange()
 }
 
@@ -591,6 +1062,8 @@ func (h *PortForwardHub) Close() {
 	h.sess = nil
 	h.sessCtrlStream = nil
 	h.sessCancel = nil
+	explicitCoord := h.localCoord
+	hubID := h.hubID
 	var toClose []net.Listener
 	for _, rt := range h.forwardListeners {
 		toClose = rt.appendListeners(toClose)
@@ -607,6 +1080,13 @@ func (h *PortForwardHub) Close() {
 	}
 	for _, ln := range toClose {
 		_ = ln.Close()
+	}
+	h.syncLocalLoopListeners()
+	if explicitCoord != nil {
+		explicitCoord.UnregisterRelayProbeHandler(hubID)
+	}
+	if single, ok := singleProcessHostLoopCoordinator(); ok {
+		single.UnregisterRelayProbeHandler(hubID)
 	}
 }
 
@@ -680,6 +1160,9 @@ func (h *PortForwardHub) Statuses() []PortForwardRuleStatus {
 			st.BytesRx = rt.bytesRx.Load()
 		}
 		switch {
+		case rt != nil && rt.getLoopErr() != "":
+			st.Active = false
+			st.Error = rt.getLoopErr()
 		case h.reverseUnsupported:
 			st.Active = false
 			st.Error = "被控端版本暂不支持反向映射"
@@ -718,12 +1201,33 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 	h.mu.Lock()
 	sess := h.sess
 	r := rt.rule
+	hopID := rt.hopID
+	loopBlocked := rt.getLoopErr() != ""
 	h.mu.Unlock()
+	if loopBlocked {
+		_ = tcpConn.Close()
+		return
+	}
 	if sess == nil || sess.qConn == nil || sess.qConn.Context().Err() != nil {
 		log.Printf("[forward] 规则 %s (%d->%s:%d) 收到连接但隧道未就绪", r.ID, r.LocalPort, r.RemoteHost, r.RemotePort)
 		_ = tcpConn.Close()
 		return
 	}
+
+	var incomingHops []string
+	if rem := tcpConn.RemoteAddr(); rem != nil {
+		if remHost, _, splitErr := net.SplitHostPort(rem.String()); splitErr == nil && isLoopbackForwardHost(remHost) {
+			if traced, found := h.lookupInboundLoopbackTrace(rem, tcpConn.LocalAddr(), r.LocalPort); found {
+				if containsHopID(traced, hopID) || len(traced) >= maxForwardLoopHops {
+					_ = tcpConn.Close()
+					h.markForwardRuleLoopBlocked(r.ID, LoopDetectedErrMsg)
+					return
+				}
+				incomingHops = traced
+			}
+		}
+	}
+	nextHops := appendHopID(incomingHops, hopID)
 
 	openCtx, cancel := context.WithTimeout(sess.qConn.Context(), 5*time.Second)
 	st, err := sess.qConn.OpenStreamSync(openCtx)
@@ -745,15 +1249,20 @@ func (h *PortForwardHub) handleAcceptedForwardConn(rt *forwardRuleRuntime, tcpCo
 		RuleID:     r.ID,
 		TargetHost: normalizeForwardTargetHost(r.RemoteHost),
 		TargetPort: r.RemotePort,
+		Hops:       nextHops,
 	}
 	if err := writeForwardOpenStream(st, hdr); err != nil {
+		closeQUICStreamBothHalves(st)
+		_ = tcpConn.Close()
+		if isLoopDetectedError(err) {
+			h.markForwardRuleLoopBlocked(r.ID, err.Error())
+			return
+		}
 		msg := fmt.Sprintf("转发连接失败: %v", err)
 		log.Printf("[forward] 规则 %s (%d->%s:%d) %s", r.ID, r.LocalPort, r.RemoteHost, r.RemotePort, msg)
 		if rt.setDialErr(msg) {
 			h.notifyChange()
 		}
-		closeQUICStreamBothHalves(st)
-		_ = tcpConn.Close()
 		return
 	}
 	rt.setDialErr("")
@@ -818,6 +1327,25 @@ func (h *PortForwardHub) runSessionReverseControlLoop(ctx context.Context, sess 
 
 	// Send initial reverse rules right after opening streamTypeForwardCtrl so host sets up listeners even if initial list is empty.
 	h.sendReverseRulesOnStream(st, h.enabledReverseRulesSnapshot())
+	h.syncLocalLoopListeners()
+	go h.probeLoopOnAttachedSession()
+
+	stopKeepalive := make(chan struct{})
+	defer close(stopKeepalive)
+	go func() {
+		ticker := time.NewTicker(12 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopKeepalive:
+				return
+			case <-ticker.C:
+				h.syncLocalLoopListeners()
+			}
+		}
+	}()
 
 	var readPackets int
 	for {
@@ -834,7 +1362,8 @@ func (h *PortForwardHub) runSessionReverseControlLoop(ctx context.Context, sess 
 			return
 		}
 		readPackets++
-		if msgType == fwdCtrlReverseStatus {
+		switch msgType {
+		case fwdCtrlReverseStatus:
 			var resp fwdReverseStatusMsg
 			if uErr := json.Unmarshal(payload, &resp); uErr == nil {
 				h.mu.Lock()
@@ -848,6 +1377,28 @@ func (h *PortForwardHub) runSessionReverseControlLoop(ctx context.Context, sess 
 				}
 				h.mu.Unlock()
 				h.notifyChange()
+			}
+		case fwdCtrlLoopDetected:
+			var det fwdLoopDetectedMsg
+			if uErr := json.Unmarshal(payload, &det); uErr == nil {
+				if det.ProbeID != "" {
+					h.pendingProbeMu.Lock()
+					waitCh := h.pendingProbes[det.ProbeID]
+					h.pendingProbeMu.Unlock()
+					if waitCh != nil {
+						select {
+						case waitCh <- det:
+						default:
+						}
+					}
+				}
+				if det.Detected && det.OriginRuleID != "" {
+					reason := strings.TrimSpace(det.Reason)
+					if reason == "" {
+						reason = LoopDetectedErrMsg
+					}
+					h.markForwardRuleLoopBlocked(det.OriginRuleID, reason)
+				}
 			}
 		}
 	}
@@ -904,8 +1455,30 @@ func (h *PortForwardHub) HandleIncomingStream(sess *ClientSession, st *quic.Stre
 		_ = writeForwardOpenAck(st, errors.New("未匹配到启用的反向转发规则"))
 		return
 	}
+	if len(openHdr.Hops) >= maxForwardLoopHops {
+		_ = writeForwardOpenAck(st, errors.New(LoopDetectedErrMsg))
+		return
+	}
+	isLoopTarget := isLoopbackForwardHost(matchedRule.LocalHost)
+	if isLoopTarget && h.hasLocalListenerWithHop(matchedRule.LocalPort, openHdr.Hops) {
+		_ = writeForwardOpenAck(st, errors.New(LoopDetectedErrMsg))
+		return
+	}
 
+	if isLoopTarget {
+		h.beginPendingLoopbackDial(matchedRule.LocalPort)
+	}
 	tcpConn, targetAddr, err := dialForwardTarget(matchedRule.LocalHost, matchedRule.LocalPort, 5*time.Second)
+	var traceKey string
+	if err == nil && isLoopTarget {
+		traceKey = h.registerOutboundLoopbackDial(tcpConn.LocalAddr(), tcpConn.RemoteAddr(), matchedRule.LocalPort, openHdr.Hops)
+	}
+	if isLoopTarget {
+		h.endPendingLoopbackDial(matchedRule.LocalPort)
+	}
+	if traceKey != "" {
+		defer h.removeOutboundLoopbackDial(traceKey)
+	}
 	if err != nil {
 		msg := fmt.Sprintf("连接本机 %s 失败: %v", targetAddr, err)
 		log.Printf("[forward] 反向规则 %s (%d->%s:%d) %s", matchedRule.ID, matchedRule.RemotePort, matchedRule.LocalHost, matchedRule.LocalPort, msg)
@@ -954,6 +1527,7 @@ type hostReverseClaim struct {
 // hostForwardConn manages dynamic reverse TCP listeners and forwards host-bound streams for a single authenticated QUIC client.
 type hostReverseBinding struct {
 	rule        PortForwardRule
+	hopID       string
 	ln          net.Listener
 	activeConns atomic.Int32
 	bytesTx     atomic.Uint64
@@ -962,9 +1536,10 @@ type hostReverseBinding struct {
 }
 
 type hostForwardConn struct {
-	host     *HostService
-	conn     *quic.Conn
-	clientFP string
+	host       *HostService
+	hostConnID string
+	conn       *quic.Conn
+	clientFP   string
 
 	mu       sync.Mutex
 	closed   bool
@@ -975,10 +1550,11 @@ type hostForwardConn struct {
 
 func (h *HostService) newHostForwardConn(conn *quic.Conn, clientFP string) *hostForwardConn {
 	return &hostForwardConn{
-		host:     h,
-		conn:     conn,
-		clientFP: clientFP,
-		bindings: make(map[string]*hostReverseBinding),
+		host:       h,
+		hostConnID: newLoopTraceID("hc"),
+		conn:       conn,
+		clientFP:   clientFP,
+		bindings:   make(map[string]*hostReverseBinding),
 	}
 }
 
@@ -1018,6 +1594,7 @@ func (hc *hostForwardConn) Close() {
 	for _, ln := range toClose {
 		_ = ln.Close()
 	}
+	hc.host.loopCoordinator().SyncListeners(hc.hostConnID, nil, 0)
 }
 
 func (h *HostService) claimOrEvictReversePort(port int, owner *hostForwardConn, clientFP string) {
@@ -1089,14 +1666,104 @@ func (hc *hostForwardConn) handleControlStream(st *quic.Stream) {
 		if err != nil {
 			return
 		}
-		if msgType == fwdCtrlSyncReverse {
+		switch msgType {
+		case fwdCtrlSyncReverse:
 			var syncMsg fwdReverseSyncMsg
 			if uErr := json.Unmarshal(payload, &syncMsg); uErr != nil {
 				continue
 			}
 			hc.applyReverseRules(syncMsg.Rules)
 			hc.pushReverseStatus()
+		case fwdCtrlLoopProbe:
+			var probe fwdLoopProbeMsg
+			if uErr := json.Unmarshal(payload, &probe); uErr == nil {
+				go hc.handleForwardLoopProbe(st, probe)
+			}
 		}
+	}
+}
+
+func (hc *hostForwardConn) syncReverseListenersToCoord() {
+	if hc == nil || hc.host == nil {
+		return
+	}
+	var peerHostFP string
+	if hc.host.trusted != nil {
+		if rec, ok := hc.host.trusted.DynamicRecords()[NormalizeFingerprint(hc.clientFP)]; ok && rec.PeerHostFingerprint != "" {
+			peerHostFP = NormalizeFingerprint(rec.PeerHostFingerprint)
+		}
+	}
+	hc.mu.Lock()
+	var edges []ForwardLoopListenerEdge
+	if !hc.closed {
+		for _, b := range hc.bindings {
+			if b != nil && b.ln != nil && b.rule.Enabled {
+				edges = append(edges, ForwardLoopListenerEdge{
+					OwnerID:      hc.hostConnID,
+					RuleID:       b.rule.ID,
+					HopID:        b.hopID,
+					Direction:    PortForwardReverse,
+					ListenPort:   b.rule.RemotePort,
+					TargetHost:   normalizeForwardTargetHost(b.rule.LocalHost),
+					TargetPort:   b.rule.LocalPort,
+					TargetPeerFP: peerHostFP,
+				})
+			}
+		}
+	}
+	hc.mu.Unlock()
+	hc.host.loopCoordinator().SyncListeners(hc.hostConnID, edges, 0)
+}
+
+func (hc *hostForwardConn) handleForwardLoopProbe(st *quic.Stream, probe fwdLoopProbeMsg) {
+	if hc == nil || hc.host == nil || st == nil {
+		return
+	}
+	detected, reason := hc.host.loopCoordinator().CheckProbeCycle(probe)
+	resp := fwdLoopDetectedMsg{
+		ProbeID:      probe.ProbeID,
+		OriginRuleID: probe.OriginRuleID,
+		Detected:     detected,
+		Reason:       reason,
+	}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	hc.ctrlMu.Lock()
+	_ = writeFramedPacket(st, fwdCtrlLoopDetected, payload)
+	hc.ctrlMu.Unlock()
+}
+
+func (hc *hostForwardConn) markReverseRuleLoopBlocked(b *hostReverseBinding, reason string) {
+	if hc == nil || b == nil {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = LoopDetectedErrMsg
+	}
+	var lnToClose net.Listener
+	changed := false
+	hc.mu.Lock()
+	if cur := hc.bindings[b.rule.ID]; cur == b {
+		if b.ln != nil {
+			lnToClose = b.ln
+			b.ln = nil
+			changed = true
+		}
+		if b.errMsg != reason {
+			b.errMsg = reason
+			changed = true
+		}
+	}
+	hc.mu.Unlock()
+	if lnToClose != nil {
+		hc.host.releaseReversePortOwner(b.rule.RemotePort, hc)
+		_ = lnToClose.Close()
+	}
+	if changed {
+		hc.syncReverseListenersToCoord()
+		hc.pushReverseStatus()
 	}
 }
 
@@ -1119,7 +1786,8 @@ func (hc *hostForwardConn) applyReverseRules(rawRules []PortForwardRule) {
 	}
 	for id, b := range hc.bindings {
 		next, ok := desired[id]
-		if !ok || next.RemotePort != b.rule.RemotePort || next.LocalPort != b.rule.LocalPort {
+		if !ok || next.RemotePort != b.rule.RemotePort || next.LocalPort != b.rule.LocalPort ||
+			normalizeForwardTargetHost(next.LocalHost) != normalizeForwardTargetHost(b.rule.LocalHost) {
 			if b.ln != nil {
 				toClose = append(toClose, b.ln)
 				releasePorts = append(releasePorts, b.rule.RemotePort)
@@ -1151,7 +1819,7 @@ func (hc *hostForwardConn) applyReverseRules(rawRules []PortForwardRule) {
 			continue
 		}
 
-		b := &hostReverseBinding{rule: r}
+		b := &hostReverseBinding{rule: r, hopID: hc.hostConnID + ":" + r.ID}
 		if r.RemotePort < 1 || r.RemotePort > 65535 {
 			b.errMsg = fmt.Sprintf("无效端口 %d", r.RemotePort)
 		} else if desc, reserved := isHostReservedReversePort(r.RemotePort); reserved {
@@ -1191,6 +1859,7 @@ func (hc *hostForwardConn) applyReverseRules(rawRules []PortForwardRule) {
 			go hc.acceptReverseConnLoop(b)
 		}
 	}
+	hc.syncReverseListenersToCoord()
 }
 
 func (hc *hostForwardConn) statusSnapshot() []PortForwardRuleStatus {
@@ -1252,6 +1921,25 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 		_ = tcpConn.Close()
 		return
 	}
+	var incomingHops []string
+	if rem := tcpConn.RemoteAddr(); rem != nil {
+		if remHost, _, splitErr := net.SplitHostPort(rem.String()); splitErr == nil && isLoopbackForwardHost(remHost) {
+			if traced, found := hc.host.loopCoordinator().LookupInboundLoopbackTrace(
+				canonicalLoopAddrKey(rem),
+				canonicalLoopAddrKey(tcpConn.LocalAddr()),
+				b.rule.RemotePort,
+			); found {
+				if containsHopID(traced, b.hopID) || len(traced) >= maxForwardLoopHops {
+					_ = tcpConn.Close()
+					hc.markReverseRuleLoopBlocked(b, LoopDetectedErrMsg)
+					return
+				}
+				incomingHops = traced
+			}
+		}
+	}
+	nextHops := appendHopID(incomingHops, b.hopID)
+
 	openCtx, cancel := context.WithTimeout(hc.conn.Context(), 5*time.Second)
 	st, err := hc.conn.OpenStreamSync(openCtx)
 	cancel()
@@ -1265,11 +1953,16 @@ func (hc *hostForwardConn) handleAcceptedReverseConn(b *hostReverseBinding, tcpC
 		RuleID:     b.rule.ID,
 		TargetHost: normalizeForwardTargetHost(b.rule.LocalHost),
 		TargetPort: b.rule.LocalPort,
+		Hops:       nextHops,
 	}
 	if err := writeForwardOpenStream(st, hdr); err != nil {
-		log.Printf("[host] 反向端口转发 %d->%d 握手失败: %v", b.rule.RemotePort, b.rule.LocalPort, err)
 		closeQUICStreamBothHalves(st)
 		_ = tcpConn.Close()
+		if isLoopDetectedError(err) {
+			hc.markReverseRuleLoopBlocked(b, err.Error())
+			return
+		}
+		log.Printf("[host] 反向端口转发 %d->%d 握手失败: %v", b.rule.RemotePort, b.rule.LocalPort, err)
 		return
 	}
 
@@ -1304,7 +1997,35 @@ func (h *HostService) handleForwardTCPStream(stream *quic.Stream) {
 		_ = writeForwardOpenAck(stream, fmt.Errorf("无效目标端口 %d", openHdr.TargetPort))
 		return
 	}
+	if len(openHdr.Hops) >= maxForwardLoopHops {
+		_ = writeForwardOpenAck(stream, errors.New(LoopDetectedErrMsg))
+		return
+	}
+	coord := h.loopCoordinator()
+	isLoopTarget := isLoopbackForwardHost(openHdr.TargetHost)
+	if isLoopTarget {
+		if _, hit := coord.HasLocalListenerWithHop(openHdr.TargetPort, openHdr.Hops); hit {
+			_ = writeForwardOpenAck(stream, errors.New(LoopDetectedErrMsg))
+			return
+		}
+		coord.BeginPendingLoopbackDial(openHdr.TargetPort)
+	}
 	tcpConn, targetAddr, err := dialForwardTarget(openHdr.TargetHost, openHdr.TargetPort, 5*time.Second)
+	var traceKey string
+	if err == nil && isLoopTarget {
+		traceKey = coord.RegisterOutboundLoopbackDial(
+			canonicalLoopAddrKey(tcpConn.LocalAddr()),
+			canonicalLoopAddrKey(tcpConn.RemoteAddr()),
+			openHdr.TargetPort,
+			openHdr.Hops,
+		)
+	}
+	if isLoopTarget {
+		coord.EndPendingLoopbackDial(openHdr.TargetPort)
+	}
+	if traceKey != "" {
+		defer coord.RemoveOutboundLoopbackDial(traceKey)
+	}
 	if err != nil {
 		log.Printf("[host] 正向端口转发连接目标 %s 失败 (rule=%s): %v", targetAddr, openHdr.RuleID, err)
 		_ = writeForwardOpenAck(stream, fmt.Errorf("连接目标 %s 失败: %w", targetAddr, err))

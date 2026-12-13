@@ -113,6 +113,9 @@ import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.PortForwardDirection
+import com.ldq.rdp.model.PortForwardRule
+import com.ldq.rdp.model.PortForwardStatus
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
@@ -122,7 +125,9 @@ import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
 import com.ldq.rdp.model.normalizeHostOs
+import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.model.validatePortForwardRules
 import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.FloatingWindowGeometry
 import com.ldq.rdp.rdp.RdpSessionState
@@ -134,6 +139,8 @@ import com.ldq.rdp.tunnel.ExtendStandbyCoordinator
 import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.HostTrustedClient
 import com.ldq.rdp.tunnel.RemoteControllerInfo
+import com.ldq.rdp.tunnel.StandalonePortForwardManager
+import com.ldq.rdp.tunnel.StandalonePortForwardSessionUi
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStatusSnapshot
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
@@ -154,6 +161,7 @@ import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.session.FileTransferScreen
+import com.ldq.rdp.ui.session.PortForwardRuleEditorContent
 import com.ldq.rdp.ui.session.RemoteSessionActivity
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -177,6 +185,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -221,6 +230,7 @@ fun HomeScreen(
   }
   var editingDetailSection by rememberSaveable { mutableStateOf<ProfileSettingsSection?>(null) }
   var detailProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+  var portForwardProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var standaloneFileTransferProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var showAddDialog by rememberSaveable { mutableStateOf(false) }
   var showPairDialog by rememberSaveable { mutableStateOf(false) }
@@ -228,6 +238,7 @@ fun HomeScreen(
   var scrollSettingsToHostOnOpen by rememberSaveable { mutableStateOf(false) }
   var startSettingsWithAddDraft by rememberSaveable { mutableStateOf(false) }
   val detailProfile = detailProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+  val portForwardProfile = portForwardProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val standaloneFileTransferProfile =
     standaloneFileTransferProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val tunnelIdentityDir = remember(context) {
@@ -280,6 +291,8 @@ fun HomeScreen(
   val liveSessionIds = remember(activeSessions) { activeSessions.map { it.sessionId }.toSet() }
   val liveSessionById = remember(activeSessions) { activeSessions.associateBy { it.sessionId } }
   val hasActiveSession = activeSessions.isNotEmpty()
+  val standalonePortForwards by StandalonePortForwardManager.orderedSessions.collectAsStateWithLifecycle()
+  val standalonePortForwardMap by StandalonePortForwardManager.sessions.collectAsStateWithLifecycle()
   val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
   val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
   val unifiedVm = remember(
@@ -507,6 +520,10 @@ fun HomeScreen(
               kickFeedbackIsError = false
               detailProfileId = null
             }
+            if (portForwardProfileId in removedIds) {
+              portForwardProfileId = null
+            }
+            removedIds.forEach { StandalonePortForwardManager.stop(context, it) }
             if (standaloneFileTransferProfileId in removedIds) {
               standaloneFileTransferProfileId = null
             }
@@ -1304,6 +1321,18 @@ fun HomeScreen(
             }
           }
 
+          if (standalonePortForwards.isNotEmpty()) {
+            item(key = "active-port-forward-card") {
+              ActivePortForwardSessionsCard(
+                sessions = standalonePortForwards,
+                compactLayout = compactLayout,
+                onManage = { pid -> portForwardProfileId = pid },
+                onStop = { pid -> StandalonePortForwardManager.stop(context, pid) },
+                onStopAll = { StandalonePortForwardManager.stopAll(context) },
+              )
+            }
+          }
+
           if (profiles.isEmpty() && unifiedVm.legacyTrustedClients.isEmpty()) {
             item(key = "empty-state") {
               Surface(
@@ -1371,6 +1400,7 @@ fun HomeScreen(
                 ProfileCard(
                   profile = profile,
                   isLiveSession = isLive,
+                  hasStandalonePortForward = profile.id in standalonePortForwardMap,
                   probeStatus = hostStatuses[profile.id],
                   localFingerprint = localFingerprint,
                   wallpaperBitmap = wallpapers[profile.id],
@@ -1524,6 +1554,7 @@ fun HomeScreen(
     val updated = profiles.map { if (it.id == cleanSaved.id) cleanSaved else it }
     profiles = updated
     repository.saveProfiles(updated)
+    StandalonePortForwardManager.syncProfileUpdate(context, cleanSaved)
     triggerProbeAndWallpaperSync(updated, forceImmediate = true)
   }
 
@@ -1540,6 +1571,7 @@ fun HomeScreen(
     DeviceDetailDialog(
       profile = currentDetail,
       isLiveSession = isLive,
+      isStandalonePortForwardActive = currentDetail.id in standalonePortForwardMap,
       isProbing = (probingProfileCounts[currentDetail.id] ?: 0) > 0,
       probeStatus = currentStatus,
       localFingerprint = localFingerprint,
@@ -1634,6 +1666,11 @@ fun HomeScreen(
           standaloneFileTransferProfileId = currentDetail.id
         }
       },
+      onOpenPortForward = {
+        editingDetailSection = null
+        detailProfileId = null
+        portForwardProfileId = currentDetail.id
+      },
       onDelete = {
         val targetProfile = currentDetail
         val matchedCliFp = matchedClient?.fingerprint?.trim().orEmpty()
@@ -1646,6 +1683,7 @@ fun HomeScreen(
         val cachedLocalHostFp = androidHostState.fingerprint.trim()
 
         RemoteSessionCoordinator.disconnectAndClose(context, targetProfile.id)
+        StandalonePortForwardManager.stop(context, targetProfile.id)
 
         val nextList = profiles.filterNot { it.id == targetProfile.id }
         val nextStatuses = hostStatuses - targetProfile.id
@@ -1711,6 +1749,83 @@ fun HomeScreen(
         },
       )
     }
+  }
+
+  portForwardProfile?.let { currentPf ->
+    val pfSession = standalonePortForwardMap[currentPf.id]
+    val rcActive = RemoteSessionCoordinator.getSession(currentPf.id)
+    val rcStatsFlow = remember(rcActive) {
+      rcActive?.engine?.connectionStats ?: MutableStateFlow(ConnectionStats())
+    }
+    val rcStats by rcStatsFlow.collectAsStateWithLifecycle()
+    val pfStatus = hostStatuses[currentPf.id]
+    val pfIsLive = currentPf.id in liveSessionIds
+    val pfControlDenied = !pfIsLive && pfStatus?.online == true && pfStatus.controlDenied
+    StandalonePortForwardDialog(
+      profile = currentPf,
+      standaloneSession = pfSession,
+      rcLiveStatuses = rcStats.portForwardStatuses,
+      rcReverseUnsupported = rcStats.reverseForwardUnsupported,
+      isRemoteSessionLive = pfIsLive,
+      peerControlDenied = pfControlDenied,
+      onToggleStandalone = { enable ->
+        if (enable) {
+          if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            AndroidHostCoordinator.needsPostNotificationsRuntimePermission(context)
+          ) {
+            runCatching { notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+          }
+          StandalonePortForwardManager.start(
+            context = context,
+            profile = currentPf,
+            onPeerFingerprintPinned = { fp ->
+              val updated = profiles.map { p ->
+                if (p.id == currentPf.id && p.peerCertFingerprint.isBlank()) p.copy(peerCertFingerprint = fp) else p
+              }
+              profiles = updated
+              repository.saveProfiles(updated)
+            },
+            onResult = { res ->
+              res.onFailure { err ->
+                coroutineScope.launch {
+                  Toast.makeText(
+                    context,
+                    err.message?.takeIf { it.isNotBlank() } ?: "开启独立端口映射失败",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                }
+              }
+            },
+          )
+        } else {
+          StandalonePortForwardManager.stop(context, currentPf.id)
+        }
+      },
+      onSaveRules = { nextRules ->
+        val norm = normalizePortForwardRules(nextRules)
+        validatePortForwardRules(norm)?.let { return@StandalonePortForwardDialog it }
+        StandalonePortForwardManager.checkForwardPortConflict(currentPf.id, norm)?.let {
+          return@StandalonePortForwardDialog it
+        }
+        val updatedProf = currentPf.copy(portForwards = norm)
+        val nextList = profiles.map { if (it.id == updatedProf.id) updatedProf else it }
+        profiles = nextList
+        repository.saveProfiles(nextList)
+        val handledByStandalone = StandalonePortForwardManager.setRulesOnActive(context, updatedProf) { res ->
+          res.onFailure { err ->
+            coroutineScope.launch {
+              Toast.makeText(context, err.message ?: "端口映射生效失败", Toast.LENGTH_LONG).show()
+            }
+          }
+        }
+        if (!handledByStandalone && rcActive != null) {
+          RemoteSessionCoordinator.applyProfileSettings(context, currentPf.id, updatedProf, reconnectNow = false)
+        }
+        null
+      },
+      onDismiss = { portForwardProfileId = null },
+    )
   }
 
   pendingTakeoverProfile?.let { takeoverTarget ->
@@ -2063,7 +2178,7 @@ private fun LocalControlledHomeCard(
       ) {
         FlowRow(
           modifier = Modifier.weight(1f).padding(end = 8.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(7.dp),
           verticalArrangement = Arrangement.spacedBy(4.dp),
           itemVerticalAlignment = Alignment.CenterVertically,
         ) {
@@ -2082,14 +2197,15 @@ private fun LocalControlledHomeCard(
           )
           if (controllers.isNotEmpty()) {
             MinimalTag(
-              text = "${controllers.size} 台设备",
+              text = "${controllers.size} 台",
               textColor = palette.controlledAccent,
+              tinted = true,
             )
           } else if (hostState.awaitingConsentFrom.isNotBlank()) {
-            MinimalTag(text = "等待确认", textColor = StatusWarning)
+            MinimalTag(text = "等待确认", textColor = StatusWarning, tinted = true)
           }
           if (hostState.autoDegradedFromControl) {
-            MinimalTag(text = "仅共享", textColor = StatusWarning)
+            MinimalTag(text = "仅共享", textColor = StatusWarning, tinted = true)
           }
         }
         if (controllers.size > 1) {
@@ -2243,20 +2359,18 @@ private fun activeSessionToneColor(tone: ActiveSessionTone): Color = when (tone)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ActiveRemoteSessionsCard(
-  sessions: List<RemoteSessionCoordinator.ActiveSessionUiSummary>,
+private fun ActivePortForwardSessionsCard(
+  sessions: List<StandalonePortForwardSessionUi>,
   compactLayout: Boolean,
-  onSwitchToFullscreen: (String) -> Unit,
-  onSwitchToFloating: (String) -> Unit,
-  onRevealFloating: (String) -> Unit,
-  onToggleMute: (String) -> Unit,
-  onDisconnect: (String) -> Unit,
-  onDisconnectAll: () -> Unit,
+  onManage: (String) -> Unit,
+  onStop: (String) -> Unit,
+  onStopAll: () -> Unit,
 ) {
   if (sessions.isEmpty()) return
   val palette = LocalLdqPalette.current
-  val cardBg = if (palette.isLight) Color(0xFFF0FDF4) else Color(0xFF0E1F16)
-  val cardBorder = StatusSuccess.copy(alpha = if (palette.isLight) 0.42f else 0.48f)
+  val accentColor = palette.portForwardAccent
+  val cardBg = palette.portForwardPanelBg
+  val cardBorder = palette.portForwardPanelBorder
 
   Surface(
     modifier = Modifier.fillMaxWidth(),
@@ -2275,20 +2389,223 @@ private fun ActiveRemoteSessionsCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        FlowRow(
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
+          horizontalArrangement = Arrangement.spacedBy(7.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+          itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-          StatusDot(color = StatusSuccess)
+          MinimalVectorIcon(
+            glyph = MinimalGlyph.NAV_PORT_FORWARD,
+            tint = accentColor,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = "端口映射运行中",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = accentColor,
+            maxLines = 1,
+            softWrap = false,
+          )
+          MinimalTag(
+            text = "${sessions.size} 台",
+            textColor = accentColor,
+            tinted = true,
+          )
+        }
+        if (sessions.size > 1) {
+          OutlinedButton(
+            onClick = onStopAll,
+            modifier = Modifier.height(28.dp),
+            shape = RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+              containerColor = SurfaceBase,
+              contentColor = StatusDanger,
+            ),
+            border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "全部断开",
+              style = MaterialTheme.typography.labelSmall,
+              color = StatusDanger,
+              maxLines = 1,
+              softWrap = false,
+            )
+          }
+        }
+      }
+
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        sessions.forEach { item ->
+          val enabledCnt = item.rules.count { it.enabled }
+          val activeCnt = item.statuses.count { it.active }
+          val firstRuleErr = item.statuses.firstOrNull { it.enabled && it.error.isNotBlank() }?.error
+          val displayErr = item.error?.takeIf { it.isNotBlank() } ?: firstRuleErr
+          val tx = StatsCalculator.formatBytesTotal(item.bytesSent)
+          val rx = StatsCalculator.formatBytesTotal(item.bytesReceived)
+          val statusText = when {
+            !displayErr.isNullOrBlank() -> "$displayErr · $activeCnt/$enabledCnt"
+            item.connecting -> "连接中 · $enabledCnt 条启用"
+            item.rules.isEmpty() -> "已连接（暂无规则） · ↑$tx ↓$rx"
+            else -> "运行 $activeCnt/$enabledCnt 条 · ↑$tx ↓$rx"
+          }
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = SurfaceBase,
+            border = BorderStroke(1.dp, cardBorder.copy(alpha = 0.45f)),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  StatusDot(
+                    color = when {
+                      item.connected -> StatusSuccess
+                      item.connecting -> StatusWarning
+                      else -> StatusDanger
+                    },
+                  )
+                  Text(
+                    text = item.profileName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                  )
+                  if (item.modeLabel.isNotBlank()) {
+                    MinimalTag(text = item.modeLabel, textColor = accentColor, tinted = true)
+                  }
+                }
+                Text(
+                  text = statusText,
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = FontFamily.Monospace,
+                  color = if (!displayErr.isNullOrBlank()) StatusDanger else TextMuted,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                  onClick = { onManage(item.profileId) },
+                  modifier = Modifier.height(28.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SurfaceBase,
+                    contentColor = TextPrimary,
+                  ),
+                  border = BorderStroke(1.dp, BorderStrong),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = "管理",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+                OutlinedButton(
+                  onClick = { onStop(item.profileId) },
+                  modifier = Modifier.height(28.dp),
+                  shape = RoundedCornerShape(8.dp),
+                  colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SurfaceBase,
+                    contentColor = StatusDanger,
+                  ),
+                  border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                  Text(
+                    text = "断开",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusDanger,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActiveRemoteSessionsCard(
+  sessions: List<RemoteSessionCoordinator.ActiveSessionUiSummary>,
+  compactLayout: Boolean,
+  onSwitchToFullscreen: (String) -> Unit,
+  onSwitchToFloating: (String) -> Unit,
+  onRevealFloating: (String) -> Unit,
+  onToggleMute: (String) -> Unit,
+  onDisconnect: (String) -> Unit,
+  onDisconnectAll: () -> Unit,
+) {
+  if (sessions.isEmpty()) return
+  val palette = LocalLdqPalette.current
+  val cardBg = palette.remotePanelBg
+  val cardBorder = palette.remotePanelBorder
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(14.dp),
+    color = cardBg,
+    border = BorderStroke(1.dp, cardBorder),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = if (compactLayout) 12.dp else 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        FlowRow(
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
+          horizontalArrangement = Arrangement.spacedBy(7.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+          itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+          MinimalVectorIcon(
+            glyph = MinimalGlyph.CONTROLLED,
+            tint = StatusSuccess,
+            modifier = Modifier.size(16.dp),
+          )
           Text(
             text = "正在进行的远控",
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = TextPrimary,
+            color = StatusSuccess,
+            maxLines = 1,
+            softWrap = false,
           )
           MinimalTag(
             text = "${sessions.size} 台",
             textColor = StatusSuccess,
+            tinted = true,
           )
         }
         if (sessions.size > 1) {
@@ -2314,20 +2631,28 @@ private fun ActiveRemoteSessionsCard(
         }
       }
 
-      sessions.forEachIndexed { index, summary ->
-        if (index > 0) {
-          HorizontalDivider(color = cardBorder.copy(alpha = 0.55f))
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        sessions.forEach { summary ->
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = SurfaceBase,
+            border = BorderStroke(1.dp, cardBorder.copy(alpha = 0.45f)),
+          ) {
+            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+              ActiveRemoteSessionItemRow(
+                summary = summary,
+                totalCount = sessions.size,
+                compactLayout = compactLayout,
+                onSwitchToFullscreen = { onSwitchToFullscreen(summary.sessionId) },
+                onSwitchToFloating = { onSwitchToFloating(summary.sessionId) },
+                onRevealFloating = { onRevealFloating(summary.sessionId) },
+                onToggleMute = { onToggleMute(summary.sessionId) },
+                onDisconnect = { onDisconnect(summary.sessionId) },
+              )
+            }
+          }
         }
-        ActiveRemoteSessionItemRow(
-          summary = summary,
-          totalCount = sessions.size,
-          compactLayout = compactLayout,
-          onSwitchToFullscreen = { onSwitchToFullscreen(summary.sessionId) },
-          onSwitchToFloating = { onSwitchToFloating(summary.sessionId) },
-          onRevealFloating = { onRevealFloating(summary.sessionId) },
-          onToggleMute = { onToggleMute(summary.sessionId) },
-          onDisconnect = { onDisconnect(summary.sessionId) },
-        )
       }
     }
   }
@@ -2375,14 +2700,14 @@ private fun ActiveRemoteSessionItemRow(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
-      MinimalTag(text = protoTransportTag, textColor = StatusSuccess)
+      MinimalTag(text = protoTransportTag, textColor = StatusSuccess, tinted = true)
       MinimalTag(text = latencyBadge.label, textColor = latencyColor)
       when {
         summary.isFloating -> MinimalTag(text = "小窗运行中", textColor = TextSecondary)
-        summary.isFullscreen -> MinimalTag(text = "全屏运行中", textColor = StatusSuccess)
+        summary.isFullscreen -> MinimalTag(text = "全屏运行中", textColor = StatusSuccess, tinted = true)
       }
       if (totalCount > 1 && summary.isFocused) {
-        MinimalTag(text = "当前聚焦", textColor = StatusSuccess)
+        MinimalTag(text = "当前聚焦", textColor = StatusSuccess, tinted = true)
       }
       if (!summary.muteLocked) {
         when {
@@ -2843,6 +3168,7 @@ internal fun formatDeviceListSummary(
 private fun ProfileCard(
   profile: ConnectionProfile,
   isLiveSession: Boolean,
+  hasStandalonePortForward: Boolean = false,
   probeStatus: HostProbeStatus?,
   localFingerprint: String,
   wallpaperBitmap: ImageBitmap?,
@@ -2943,12 +3269,26 @@ private fun ProfileCard(
               modifier = Modifier.weight(1f, fill = false),
             )
             if (isLiveSession) {
-              MinimalTag("连接中", textColor = StatusSuccess)
+              MinimalTag(
+                text = "",
+                textColor = StatusSuccess,
+                leadingGlyph = MinimalGlyph.CONTROLLED,
+                tinted = true,
+              )
             } else if (controlledBadge.isNotEmpty()) {
               MinimalTag(
                 text = controlledBadge,
                 textColor = palette.controlledAccent,
                 leadingGlyph = MinimalGlyph.CONTROLLED,
+                tinted = true,
+              )
+            }
+            if (hasStandalonePortForward) {
+              MinimalTag(
+                text = "",
+                textColor = palette.portForwardAccent,
+                leadingGlyph = MinimalGlyph.NAV_PORT_FORWARD,
+                tinted = true,
               )
             }
           }
@@ -2998,6 +3338,7 @@ internal enum class ProfileSettingsSection(
 
 internal enum class DeviceDetailTileKind {
   FILE_TRANSFER,
+  PORT_FORWARD,
   SETTING_DISPLAY,
   SETTING_INPUT,
   SETTING_SECURITY,
@@ -3041,6 +3382,11 @@ internal fun buildDeviceDetailTileSpecs(): List<DeviceDetailTileSpec> = listOf(
     kind = DeviceDetailTileKind.FILE_TRANSFER,
     label = "文件传输",
     glyph = MinimalGlyph.NAV_FILES,
+  ),
+  DeviceDetailTileSpec(
+    kind = DeviceDetailTileKind.PORT_FORWARD,
+    label = "端口映射",
+    glyph = MinimalGlyph.NAV_PORT_FORWARD,
   ),
   DeviceDetailTileSpec(
     kind = DeviceDetailTileKind.SETTING_MORE,
@@ -3215,6 +3561,7 @@ private fun StandaloneFileTransferRoute(
 private fun DeviceDetailDialog(
   profile: ConnectionProfile,
   isLiveSession: Boolean,
+  isStandalonePortForwardActive: Boolean = false,
   isProbing: Boolean,
   probeStatus: HostProbeStatus?,
   localFingerprint: String,
@@ -3230,6 +3577,7 @@ private fun DeviceDetailDialog(
   onKickController: (sessionId: String) -> Unit,
   onOpenSettingSection: (ProfileSettingsSection) -> Unit,
   onOpenFileTransfer: () -> Unit,
+  onOpenPortForward: () -> Unit = {},
   onDelete: () -> Unit,
 ) {
   val isProbed = isLiveSession || (probeStatus?.probed == true)
@@ -3625,16 +3973,18 @@ private fun DeviceDetailDialog(
           ) {
             tileSpecs.forEach { spec ->
               val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
+              val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
               val fileTileEnabled = heroConnectEnabled && canOpenStandaloneFileTransfer(profile)
               PanelQuickTile(
                 label = spec.label,
                 glyph = spec.glyph,
+                active = isPortForwardTile && isStandalonePortForwardActive,
                 enabled = !isFileTile || fileTileEnabled,
                 onClick = {
-                  if (isFileTile) {
-                    onOpenFileTransfer()
-                  } else {
-                    spec.section?.let(onOpenSettingSection)
+                  when {
+                    isFileTile -> onOpenFileTransfer()
+                    isPortForwardTile -> onOpenPortForward()
+                    else -> spec.section?.let(onOpenSettingSection)
                   }
                 },
                 modifier = Modifier.size(72.dp),
@@ -3682,6 +4032,290 @@ private fun DeviceDetailDialog(
                 maxLines = 1,
                 softWrap = false,
               )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun StandalonePortForwardDialog(
+  profile: ConnectionProfile,
+  standaloneSession: StandalonePortForwardSessionUi?,
+  rcLiveStatuses: List<PortForwardStatus>,
+  rcReverseUnsupported: Boolean,
+  isRemoteSessionLive: Boolean,
+  peerControlDenied: Boolean,
+  onToggleStandalone: (Boolean) -> Unit,
+  onSaveRules: (List<PortForwardRule>) -> String?,
+  onDismiss: () -> Unit,
+) {
+  var showEditor by remember(profile.id) { mutableStateOf(false) }
+  var editingRule by remember(profile.id) { mutableStateOf<PortForwardRule?>(null) }
+  var editorEpoch by remember(profile.id) { mutableIntStateOf(0) }
+  var inlineNotice by remember(profile.id) { mutableStateOf<String?>(null) }
+
+  val isDirectTcp = profile.transportMode == TransportMode.DIRECT_TCP
+  val isStandaloneEnabled = standaloneSession != null
+  val liveStatuses = standaloneSession?.statuses ?: rcLiveStatuses
+  val revUnsupported = standaloneSession?.reverseUnsupported ?: rcReverseUnsupported
+  val hasLiveRunner = isStandaloneEnabled || (isRemoteSessionLive && !isDirectTcp)
+
+  Dialog(onDismissRequest = onDismiss) {
+    Surface(
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(18.dp),
+      color = SurfaceBase,
+      border = BorderStroke(1.dp, BorderStrong),
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+              text = "TCP 端口映射 · ${profile.name.ifBlank { profile.tunnelRoom.ifBlank { "远端主机" } }}",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = TextPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = when {
+                standaloneSession?.connected == true ->
+                  "已建立端口映射隧道 (${standaloneSession.modeLabel.ifBlank { "隧道" }})"
+                standaloneSession?.connecting == true -> "正在建立端口映射隧道..."
+                isRemoteSessionLive && !isDirectTcp -> "当前在远控会话内运行；开启下方独立开关后，断开远控仍将保持映射"
+                else -> "不依赖远控状态，断开远控后仍可独立运行"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = TextMuted,
+            )
+          }
+          TextButton(
+            onClick = {
+              if (showEditor) {
+                showEditor = false
+                editingRule = null
+              } else {
+                onDismiss()
+              }
+            },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text(if (showEditor) "返回" else "关闭", color = TextSecondary)
+          }
+        }
+
+        if (showEditor) {
+          PortForwardRuleEditorContent(
+            existingRule = editingRule,
+            existingRules = profile.portForwards,
+            editorResetKey = editorEpoch,
+            showHeaderTitle = true,
+            compactLabels = true,
+            onSaveRule = { _, nextRules ->
+              val err = onSaveRules(nextRules)
+              if (err != null) {
+                inlineNotice = err
+              } else {
+                inlineNotice = null
+                showEditor = false
+                editingRule = null
+              }
+            },
+            onCancel = {
+              showEditor = false
+              editingRule = null
+            },
+          )
+        } else {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = SurfaceElevated,
+            border = BorderStroke(1.dp, HairlineBorder),
+          ) {
+            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+              MinimalSwitchRow(
+                title = "独立端口映射",
+                subtitle = when {
+                  isDirectTcp -> "IP 直连模式未使用加密隧道，无法开启独立端口映射"
+                  peerControlDenied && !isStandaloneEnabled -> "对方未允许你控制此设备，无法建立端口映射隧道"
+                  isStandaloneEnabled -> "已开启：端口映射正在独立通道运行，多设备可同时开启，远控断开也不会中断"
+                  else -> "开启后无需连接远控桌面即可运行端口转发，断开远控时也不会中断"
+                },
+                checked = isStandaloneEnabled,
+                enabled = !isDirectTcp && (!peerControlDenied || isStandaloneEnabled),
+                onCheckedChange = { checked ->
+                  inlineNotice = null
+                  onToggleStandalone(checked)
+                },
+              )
+            }
+          }
+
+          val bannerErr = inlineNotice ?: standaloneSession?.error
+          if (!bannerErr.isNullOrBlank()) {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+              color = StatusDanger.copy(alpha = 0.12f),
+              border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.45f)),
+            ) {
+              Text(
+                text = bannerErr,
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusDanger,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              )
+            }
+          }
+
+          if (isDirectTcp) {
+            Text(
+              text = "直连 TCP 模式未使用加密隧道，暂不支持双向端口映射。",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextMuted,
+            )
+          } else {
+            if (revUnsupported) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp),
+                color = StatusWarning.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.4f)),
+              ) {
+                Text(
+                  text = "提示：当前被控端版本较旧，暂不支持反向端口映射（正向映射可用）。",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = StatusWarning,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                )
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "仅绑定 127.0.0.1 · 实时热生效",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+              )
+              MinimalChip(
+                label = "+ 新增规则",
+                selected = true,
+                onClick = {
+                  editingRule = null
+                  editorEpoch++
+                  showEditor = true
+                },
+              )
+            }
+
+            if (profile.portForwards.isEmpty()) {
+              Text(
+                text = "暂无映射规则，点击右上角「+ 新增规则」添加正向或反向端口映射。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            } else {
+              val statusMap = remember(liveStatuses) { liveStatuses.associateBy { it.ruleId } }
+              profile.portForwards.forEachIndexed { idx, rule ->
+                val ruleStatus = statusMap[rule.id]
+                val isRev = rule.direction == PortForwardDirection.REVERSE
+                val title = rule.name.ifBlank { "规则 ${idx + 1}" }
+                val mappingDesc = if (isRev) {
+                  "被控端 127.0.0.1:${rule.remotePort} → 本机 ${rule.localHost.ifBlank { "127.0.0.1" }}:${rule.localPort}"
+                } else {
+                  "本机 127.0.0.1:${rule.localPort} → 被控端 ${rule.remoteHost.ifBlank { "127.0.0.1" }}:${rule.remotePort}"
+                }
+                val statusPair: Pair<String, Color> = when {
+                  !rule.enabled -> "已停用" to TextMuted
+                  !hasLiveRunner -> "未开启（请开启上方独立开关或进入远控）" to TextMuted
+                  ruleStatus != null && ruleStatus.error.isNotBlank() -> ruleStatus.error to StatusDanger
+                  ruleStatus != null && ruleStatus.active -> {
+                    val tx = StatsCalculator.formatBytesTotal(ruleStatus.bytesTx)
+                    val rx = StatsCalculator.formatBytesTotal(ruleStatus.bytesRx)
+                    "运行中 · ${ruleStatus.activeConns} 连接 · ↑$tx ↓$rx" to StatusSuccess
+                  }
+                  else -> "正在同步映射..." to StatusWarning
+                }
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(10.dp),
+                  color = SurfaceSubtle,
+                  border = BorderStroke(1.dp, HairlineBorder),
+                ) {
+                  Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    MinimalSwitchRow(
+                      title = "[${rule.direction.label}] $title",
+                      subtitle = mappingDesc,
+                      checked = rule.enabled,
+                      onCheckedChange = { checked ->
+                        val nextRules = normalizePortForwardRules(
+                          profile.portForwards.map { r -> if (r.id == rule.id) r.copy(enabled = checked) else r },
+                        )
+                        val err = onSaveRules(nextRules)
+                        if (err != null) inlineNotice = err else inlineNotice = null
+                      },
+                    )
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                      Text(
+                        text = statusPair.first,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusPair.second,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                      )
+                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MinimalChip(
+                          label = "编辑",
+                          selected = false,
+                          onClick = {
+                            editingRule = rule
+                            editorEpoch++
+                            showEditor = true
+                          },
+                        )
+                        MinimalChip(
+                          label = "删除",
+                          selected = false,
+                          onClick = {
+                            val nextRules = normalizePortForwardRules(
+                              profile.portForwards.filterNot { it.id == rule.id },
+                            )
+                            val err = onSaveRules(nextRules)
+                            if (err != null) inlineNotice = err else inlineNotice = null
+                          },
+                        )
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }

@@ -206,10 +206,11 @@ class DeviceListSummaryTest {
   fun exposesFileTransferTileInDetailRowAndResolvesStandaloneTunnelAvailabilityAndRoutes() {
     val specs = buildDeviceDetailTileSpecs()
     assertEquals(
-      listOf("显示画质", "键鼠触控", "安全隐私", "网络线路", "文件传输", "更多设置"),
+      listOf("显示画质", "键鼠触控", "安全隐私", "网络线路", "文件传输", "端口映射", "更多设置"),
       specs.map { it.label },
     )
     assertEquals(MinimalGlyph.NAV_FILES, specs.first { it.kind == DeviceDetailTileKind.FILE_TRANSFER }.glyph)
+    assertEquals(MinimalGlyph.NAV_PORT_FORWARD, specs.first { it.kind == DeviceDetailTileKind.PORT_FORWARD }.glyph)
 
     val streamP2p = ConnectionProfile(
       name = "win",

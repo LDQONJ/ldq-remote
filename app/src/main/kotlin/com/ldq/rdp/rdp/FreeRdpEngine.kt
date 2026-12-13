@@ -316,7 +316,13 @@ class FreeRdpEngine(
           }
           return@execute
         }
-        val started = prestartedTunnel ?: tunnelManager.start(profile, identityDir, preferredTunnelRoute, preferredTunnelAddr).getOrElse { err ->
+        val started = prestartedTunnel ?: tunnelManager.start(
+          profile = profile,
+          identityDir = identityDir,
+          preferredRoute = preferredTunnelRoute,
+          preferredAddr = preferredTunnelAddr,
+          includePortForwards = !com.ldq.rdp.tunnel.StandalonePortForwardManager.isEnabled(profile.id),
+        ).getOrElse { err ->
           if (connectGeneration.get() == gen) {
             if (hostUpdateRecovery.isActive() && !manualDisconnect) {
               hostUpdateRecovery.notifyAttemptFailed("")
@@ -728,7 +734,23 @@ class FreeRdpEngine(
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,
   ) {
     val norm = com.ldq.rdp.model.normalizePortForwardRules(rules)
-    activeProfile = activeProfile?.copy(portForwards = norm)
+    val updatedProf = activeProfile?.copy(portForwards = norm)
+    activeProfile = updatedProf
+    if (updatedProf != null &&
+      com.ldq.rdp.tunnel.StandalonePortForwardManager.setRulesOnActive(appContext, updatedProf) { res ->
+        res.onSuccess { statuses ->
+          val revUnsupported = com.ldq.rdp.tunnel.StandalonePortForwardManager.statusesFor(updatedProf.id)?.second
+            ?: _connectionStats.value.reverseForwardUnsupported
+          _connectionStats.value = _connectionStats.value.copy(
+            portForwardStatuses = statuses,
+            reverseForwardUnsupported = revUnsupported,
+          )
+        }
+        onResult(res)
+      }
+    ) {
+      return
+    }
     val h = activeTunnelHandle
     if (h <= 0L) {
       onResult(Result.success(emptyList()))
@@ -1163,6 +1185,13 @@ class FreeRdpEngine(
             transportLabel = "RDP 直连",
             activeTunnelMode = "tcp",
             tunnelRemoteAddr = prof?.let { "${it.host}:${it.port}" } ?: "",
+          )
+        }
+        val spfOverride = activeProfile?.id?.let { com.ldq.rdp.tunnel.StandalonePortForwardManager.statusesFor(it) }
+        if (spfOverride != null) {
+          stats = stats.copy(
+            portForwardStatuses = spfOverride.first,
+            reverseForwardUnsupported = spfOverride.second,
           )
         }
         _connectionStats.value = stats

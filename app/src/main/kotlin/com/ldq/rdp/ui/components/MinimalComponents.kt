@@ -150,15 +150,31 @@ fun MinimalTag(
   modifier: Modifier = Modifier,
   textColor: Color = TextSecondary,
   leadingGlyph: MinimalGlyph? = null,
+  tinted: Boolean = false,
 ) {
+  val palette = LocalLdqPalette.current
+  val containerBg = if (tinted) {
+    textColor.copy(alpha = if (palette.isLight) 0.10f else 0.15f)
+  } else {
+    SurfaceElevated
+  }
+  val borderCol = if (tinted) {
+    textColor.copy(alpha = if (palette.isLight) 0.30f else 0.38f)
+  } else {
+    HairlineBorder
+  }
   Surface(
     modifier = modifier,
     shape = RoundedCornerShape(6.dp),
-    color = SurfaceElevated,
-    border = BorderStroke(0.5.dp, HairlineBorder),
+    color = containerBg,
+    border = BorderStroke(if (tinted) 0.8.dp else 0.5.dp, borderCol),
   ) {
+    val iconOnly = text.isEmpty() && leadingGlyph != null
     Row(
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+      modifier = Modifier.padding(
+        horizontal = if (iconOnly) 5.dp else 8.dp,
+        vertical = if (iconOnly) 3.dp else 3.dp,
+      ),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -166,16 +182,18 @@ fun MinimalTag(
         MinimalVectorIcon(
           glyph = leadingGlyph,
           tint = textColor,
-          modifier = Modifier.size(12.dp),
+          modifier = Modifier.size(if (iconOnly) 13.dp else 12.dp),
         )
       }
-      Text(
-        text = text,
-        style = MaterialTheme.typography.labelSmall,
-        color = textColor,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
+      if (text.isNotEmpty()) {
+        Text(
+          text = text,
+          style = MaterialTheme.typography.labelSmall,
+          color = textColor,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
     }
   }
 }
@@ -602,6 +620,7 @@ enum class MinimalGlyph {
   NAV_SECURITY,
   NAV_NETWORK,
   NAV_FILES,
+  NAV_PORT_FORWARD,
   NAV_MORE,
   CONTROLLED,
   OS_ANDROID,
@@ -635,6 +654,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_SECURITY -> R.drawable.ic_nav_security
     MinimalGlyph.NAV_NETWORK -> R.drawable.ic_nav_network
     MinimalGlyph.NAV_FILES -> R.drawable.ic_nav_files
+    MinimalGlyph.NAV_PORT_FORWARD -> R.drawable.ic_nav_port_forward
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
     MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
     MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android
