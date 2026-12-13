@@ -339,8 +339,7 @@ final class CaretProbeSession {
         let tracker = CaretTracker()
         let worker = Thread { [weak self] in
             guard let self else { return }
-            var hasSent = false
-            var lastSample = CaretFocusSample.invalid
+            var debouncer = CaretValidityDebouncer(invalidHoldSeconds: 0.45)
             while true {
                 self.cond.lock()
                 if self.stopRequested {
@@ -372,10 +371,8 @@ final class CaretProbeSession {
                     sample = .invalid
                 }
 
-                if !hasSent || sample.isMeaningfullyDifferent(from: lastSample, tolerancePx: 4) {
-                    hasSent = true
-                    lastSample = sample
-                    onSampleChanged(sample)
+                if let emit = debouncer.filter(sample, nowSeconds: ProcessInfo.processInfo.systemUptime) {
+                    onSampleChanged(emit)
                 }
 
                 self.cond.lock()

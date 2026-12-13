@@ -49,6 +49,51 @@ public struct CaretFocusSample: Equatable, Sendable {
     }
 }
 
+/// Suppresses brief valid->invalid probe glitches (e.g. Electron/IME commit transitions)
+/// so remote viewports do not drop down and snap back up while typing.
+public struct CaretValidityDebouncer: Sendable {
+    public let invalidHoldSeconds: Double
+    private var hasSent = false
+    private var lastSent = CaretFocusSample.invalid
+    private var invalidSinceSeconds: Double?
+
+    public init(invalidHoldSeconds: Double = 0.45) {
+        self.invalidHoldSeconds = invalidHoldSeconds
+    }
+
+    public mutating func filter(_ sample: CaretFocusSample, nowSeconds: Double) -> CaretFocusSample? {
+        if sample.valid {
+            invalidSinceSeconds = nil
+            if !hasSent || sample.isMeaningfullyDifferent(from: lastSent, tolerancePx: 4) {
+                hasSent = true
+                lastSent = sample
+                return sample
+            }
+            return nil
+        }
+
+        if !hasSent {
+            hasSent = true
+            lastSent = sample
+            return sample
+        }
+        guard lastSent.valid else {
+            return nil
+        }
+        guard let since = invalidSinceSeconds else {
+            invalidSinceSeconds = nowSeconds
+            return nil
+        }
+        let elapsed = nowSeconds - since
+        if elapsed >= 0, elapsed < invalidHoldSeconds {
+            return nil
+        }
+        invalidSinceSeconds = nil
+        lastSent = sample
+        return sample
+    }
+}
+
 public enum CaretMath {
     public static func collapsedCharEdgeRect(_ charRect: CaretRect, leadingEdge: Bool) -> CaretRect {
         CaretRect(

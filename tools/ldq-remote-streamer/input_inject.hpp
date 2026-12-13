@@ -14,6 +14,116 @@ struct CaretFocusSample {
   uint16_t y = 0;
   uint16_t height = 0;
   const char* source = "none";
+  uint16_t raw_width = 0;
+};
+
+/**
+ * Suppresses brief valid->invalid probe glitches (e.g. Electron/IME commit transitions)
+ * so remote viewports do not drop down and snap back up while typing.
+ */
+class CaretValidityDebouncer {
+ public:
+  explicit CaretValidityDebouncer(int64_t invalid_hold_ms = 450)
+      : invalid_hold_ms_(invalid_hold_ms) {}
+
+  bool filter(const CaretFocusSample& sample, int64_t now_ms, CaretFocusSample& out_emit) {
+    auto diff_over = [](uint16_t a, uint16_t b) {
+      return (a > b ? a - b : b - a) > 4;
+    };
+    if (sample.valid) {
+      invalid_pending_ = false;
+      invalid_since_ms_ = 0;
+      const bool changed = !has_sent_ ||
+                           !last_sent_.valid ||
+                           diff_over(sample.x, last_sent_.x) ||
+                           diff_over(sample.y, last_sent_.y) ||
+                           diff_over(sample.height, last_sent_.height);
+      if (!changed) {
+        return false;
+      }
+      has_sent_ = true;
+      last_sent_ = sample;
+      out_emit = sample;
+      return true;
+    }
+
+    if (!has_sent_) {
+      has_sent_ = true;
+      last_sent_ = sample;
+      out_emit = sample;
+      return true;
+    }
+    if (!last_sent_.valid) {
+      return false;
+    }
+    if (!invalid_pending_) {
+      invalid_pending_ = true;
+      invalid_since_ms_ = now_ms;
+      return false;
+    }
+    const int64_t elapsed_ms = now_ms - invalid_since_ms_;
+    if (elapsed_ms >= 0 && elapsed_ms < invalid_hold_ms_) {
+      return false;
+    }
+    invalid_pending_ = false;
+    invalid_since_ms_ = 0;
+    last_sent_ = sample;
+    out_emit = sample;
+    return true;
+  }
+
+ private:
+  int64_t invalid_hold_ms_ = 450;
+  bool has_sent_ = false;
+  CaretFocusSample last_sent_{};
+  bool invalid_pending_ = false;
+  int64_t invalid_since_ms_ = 0;
+};
+
+/**
+ * Retains the most recent authoritative OS caret (Win32 GTI or MSAA OBJID_CARET) on the same
+ * focused HWND across brief blink-off (~530ms) and IME commit redraw (~50-150ms) gaps so
+ * lower-priority UIA line-expansion heuristics cannot transiently yank the caret elsewhere.
+ */
+class OsCaretHoldTracker {
+ public:
+  explicit OsCaretHoldTracker(int64_t hold_ms = 750) : hold_ms_(hold_ms) {}
+
+  void record_os_caret(HWND hwnd, const CaretFocusSample& sample, int64_t now_ms) {
+    if (!hwnd || !sample.valid) {
+      return;
+    }
+    hwnd_ = hwnd;
+    sample_ = sample;
+    last_seen_ms_ = now_ms;
+  }
+
+  bool try_hold_for_same_hwnd(HWND active_hwnd, int64_t now_ms, CaretFocusSample& out_sample) {
+    if (!sample_.valid || !hwnd_ || active_hwnd != hwnd_) {
+      clear();
+      return false;
+    }
+    const int64_t elapsed_ms = now_ms - last_seen_ms_;
+    if (elapsed_ms < 0 || elapsed_ms >= hold_ms_) {
+      clear();
+      return false;
+    }
+    out_sample = sample_;
+    out_sample.source = "os-caret-hold";
+    return true;
+  }
+
+  void clear() {
+    hwnd_ = nullptr;
+    sample_ = CaretFocusSample{};
+    last_seen_ms_ = 0;
+  }
+
+ private:
+  int64_t hold_ms_ = 750;
+  HWND hwnd_ = nullptr;
+  CaretFocusSample sample_{};
+  int64_t last_seen_ms_ = 0;
 };
 
 /**

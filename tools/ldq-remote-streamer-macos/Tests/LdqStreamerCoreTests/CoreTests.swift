@@ -524,6 +524,15 @@ final class CoreTests: XCTestCase {
         let c = CaretFocusSample(valid: true, x: 506, y: 402, height: 24)
         XCTAssertFalse(a.isMeaningfullyDifferent(from: b, tolerancePx: 4))
         XCTAssertTrue(a.isMeaningfullyDifferent(from: c, tolerancePx: 4))
+
+        var debouncer = CaretValidityDebouncer(invalidHoldSeconds: 0.45)
+        XCTAssertEqual(debouncer.filter(a, nowSeconds: 10.0), a)
+        XCTAssertNil(debouncer.filter(.invalid, nowSeconds: 10.02))
+        XCTAssertNil(debouncer.filter(.invalid, nowSeconds: 10.20))
+        XCTAssertNil(debouncer.filter(.invalid, nowSeconds: 10.40))
+        XCTAssertNil(debouncer.filter(b, nowSeconds: 10.42))
+        XCTAssertNil(debouncer.filter(.invalid, nowSeconds: 11.00))
+        XCTAssertEqual(debouncer.filter(.invalid, nowSeconds: 11.45), .invalid)
     }
 
     func testAudioMuteBackupCodecAndPolicy() throws {

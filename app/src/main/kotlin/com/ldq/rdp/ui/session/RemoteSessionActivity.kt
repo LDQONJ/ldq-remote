@@ -2221,6 +2221,24 @@ private fun RemoteSessionScreen(
       pcKeyboardRevealProgress = pcKeyboardRevealAnim.value,
     )
     val anyKeyboardEngaged = imeEngaged || pcKeyboardEngaged
+    var heldValidCaret by remember { mutableStateOf<CaretFocusState?>(null) }
+    LaunchedEffect(anyKeyboardEngaged, caretState.valid, if (caretState.valid) caretState else null) {
+      if (!anyKeyboardEngaged) {
+        heldValidCaret = null
+        return@LaunchedEffect
+      }
+      if (caretState.valid && caretState.desktopHeight > 0) {
+        heldValidCaret = caretState
+      } else if (heldValidCaret != null) {
+        delay(ImeViewportPanCalculator.CARET_INVALID_GRACE_HOLD_MS)
+        heldValidCaret = null
+      }
+    }
+    val effectiveCaretState = ImeViewportPanCalculator.resolveEffectiveCaretState(
+      liveCaret = caretState,
+      heldCaret = heldValidCaret,
+      keyboardEngaged = anyKeyboardEngaged,
+    )
 
     BoxWithConstraints(
       modifier = Modifier.fillMaxSize(),
@@ -2273,9 +2291,9 @@ private fun RemoteSessionScreen(
       val activeCursor = cursorSnapshot?.takeIf { it.x > 0 || it.y > 0 }
       val autoPanPx = if (effectivePanPhase.isOpening) {
         val anchor = ImeViewportPanCalculator.resolveFocusAnchor(
-          caretValid = caretState.valid,
-          caretY = caretState.y,
-          caretDesktopHeight = caretState.desktopHeight,
+          caretValid = effectiveCaretState.valid,
+          caretY = effectiveCaretState.y,
+          caretDesktopHeight = effectiveCaretState.desktopHeight,
           cursorY = activeCursor?.y ?: fallbackCursorYProvider(),
           cursorDesktopHeight = activeCursor?.desktopHeight ?: 0,
           fallbackCursorY = fallbackCursorYProvider(),
@@ -2293,7 +2311,7 @@ private fun RemoteSessionScreen(
           currentPanPx = trackedAutoPanPx,
           clearancePx = clearancePx,
           topSafePx = topSafePx,
-          forceRecenter = !allowHysteresis || (!wasCaretValid && caretState.valid),
+          forceRecenter = !allowHysteresis || (!wasCaretValid && effectiveCaretState.valid),
         )
       } else if (effectivePanPhase.isClosing) {
         currentAutoPanPx.coerceIn(0f, computedMaxPanPx)
@@ -2318,7 +2336,7 @@ private fun RemoteSessionScreen(
         autoPanPx,
         desiredRestingPanPx,
         computedMaxPanPx,
-        caretState.valid,
+        effectiveCaretState.valid,
       ) {
         prevImeBottomPx = imeBottomPx
         if (effectivePanPhase.isOpening && effectivePanPhase.fullBottomPx > 0f) {
@@ -2337,7 +2355,7 @@ private fun RemoteSessionScreen(
         maxPanPx = computedMaxPanPx
         currentAutoPanPx = autoPanPx
         currentTargetPanPx = desiredRestingPanPx
-        wasCaretValid = anyKeyboardEngaged && caretState.valid
+        wasCaretValid = anyKeyboardEngaged && effectiveCaretState.valid
 
         if (wasImeVisible && !imeVisible && !imePhase.isOpening && systemImeModeActive && !showShortcutEditor && !showPortForwardDialog && !showFileTransferPage) {
           onToggleSoftKeyboard(false)
@@ -2356,13 +2374,14 @@ private fun RemoteSessionScreen(
         wasImeVisible = imeVisible
       }
 
-      LaunchedEffect(effectivePanPhase.isVisible, caretState, desiredRestingPanPx, computedMaxPanPx) {
+      LaunchedEffect(effectivePanPhase.isVisible, effectiveCaretState, desiredRestingPanPx, computedMaxPanPx) {
         if (effectivePanPhase.isVisible) {
           Log.i(
             "LdqCaret",
             "pan target=$desiredRestingPanPx auto=$autoPanPx manual=$manualPanDeltaPx max=$computedMaxPanPx " +
               "bottom=${effectivePanPhase.fullBottomPx} prog=${effectivePanPhase.progress} anim=${effectivePanPhase.isAnimating} " +
-              "bar=${effectivePanPhase.extraBarHeightPx} caret=(${caretState.valid},${caretState.y}/${caretState.desktopHeight}) " +
+              "bar=${effectivePanPhase.extraBarHeightPx} caret=(${effectiveCaretState.valid},${effectiveCaretState.y}/${effectiveCaretState.desktopHeight}) " +
+              "rawValid=${caretState.valid} " +
               "cursor=(${cursorSnapshot?.visible},${cursorSnapshot?.y}/${cursorSnapshot?.desktopHeight}) " +
               "fallbackY=${fallbackCursorYProvider()}",
           )

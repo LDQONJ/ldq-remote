@@ -610,8 +610,7 @@ void caret_probe_loop(SessionShared& s) {
   ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   {
     CaretProbeSession probe_session;
-    CaretFocusSample last_sent{};
-    bool has_sent = false;
+    CaretValidityDebouncer debouncer(450);
     while (!s.stop.load() && !g_shutdown_requested.load()) {
       bool woken = false;
       {
@@ -640,28 +639,22 @@ void caret_probe_loop(SessionShared& s) {
       }
 
       CaretFocusSample cur = probe_session.probe(rect, sw, sh);
-      auto diff_over = [](uint16_t a, uint16_t b) {
-        return (a > b ? a - b : b - a) > 4;
-      };
-      const bool changed = !has_sent ||
-                           (cur.valid != last_sent.valid) ||
-                           (cur.valid &&
-                            (diff_over(cur.x, last_sent.x) ||
-                             diff_over(cur.y, last_sent.y) ||
-                             diff_over(cur.height, last_sent.height)));
-      if (changed) {
-        if (send_caret_pos(s, cur)) {
-          std::printf("[caret] valid=%d src=%s x=%u y=%u h=%u stream=%ux%u\n",
-                      cur.valid ? 1 : 0,
-                      cur.source ? cur.source : "none",
-                      cur.x,
-                      cur.y,
-                      cur.height,
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      CaretFocusSample emit{};
+      if (debouncer.filter(cur, now_ms, emit)) {
+        if (send_caret_pos(s, emit)) {
+          std::printf("[caret] valid=%d src=%s x=%u y=%u h=%u rw=%u stream=%ux%u\n",
+                      emit.valid ? 1 : 0,
+                      emit.source ? emit.source : "none",
+                      emit.x,
+                      emit.y,
+                      emit.height,
+                      emit.raw_width,
                       sw,
                       sh);
           std::fflush(stdout);
-          last_sent = cur;
-          has_sent = true;
         }
       }
     }

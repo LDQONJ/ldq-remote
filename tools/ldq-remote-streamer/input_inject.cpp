@@ -361,6 +361,7 @@ bool map_screen_rect_to_caret_sample(
   const double sy = ((clamped_y - rect.top) * static_cast<double>(stream_h)) / static_cast<double>(rect.height);
   const double sh = (static_cast<double>(h_px) * static_cast<double>(stream_h)) / static_cast<double>(rect.height);
 
+  const long w_px = std::max<long>(0L, screen_rc.right - screen_rc.left);
   out_sample.valid = true;
   out_sample.x = static_cast<uint16_t>(
       std::clamp(sx + 0.5, 0.0, static_cast<double>(std::min<uint32_t>(stream_w - 1, 65535))));
@@ -368,6 +369,7 @@ bool map_screen_rect_to_caret_sample(
       std::clamp(sy + 0.5, 0.0, static_cast<double>(std::min<uint32_t>(stream_h, 65535))));
   out_sample.height = static_cast<uint16_t>(std::clamp(sh + 0.5, 1.0, 65535.0));
   out_sample.source = source ? source : "unknown";
+  out_sample.raw_width = static_cast<uint16_t>(std::min<long>(w_px, 65535L));
   return true;
 }
 
@@ -431,12 +433,25 @@ bool is_plausible_caret_rect(
   return true;
 }
 
+bool is_plausible_uia_caret_range_width(const RECT& rc) {
+  const long w = rc.right - rc.left;
+  const long h = rc.bottom - rc.top;
+  if (w < 0 || h < 4 || h > 240) {
+    return false;
+  }
+  // IUIAutomationTextPattern2::GetCaretRange returns a degenerate caret range (0..few px,
+  // or single cell block cursor). Reject wide full-line / container boxes returned by Chromium/Electron.
+  const long max_caret_w = std::max<long>(96L, h * 4L);
+  return w <= max_caret_w;
+}
+
 bool try_msaa_objid_caret(
     HWND hwnd,
     const RECT* opt_focused_rc,
     const DesktopRect& rect,
     uint32_t stream_w,
     uint32_t stream_h,
+    const char* source,
     CaretFocusSample& out_sample) {
   if (!hwnd || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd)) {
     return false;
@@ -461,17 +476,17 @@ bool try_msaa_objid_caret(
   if (FAILED(acc->accLocation(&px, &py, &pw, &ph, var_self))) {
     return false;
   }
-  if (pw < 0 || ph < 4 || ph > 240) {
+  if (pw < 0 || pw > 64 || ph < 4 || ph > 240) {
     return false;
   }
   RECT rc{px, py, px + pw, py + ph};
   if (!is_plausible_caret_rect(rc, hwnd, opt_focused_rc, rect)) {
     return false;
   }
-  return map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "msaa-caret", out_sample);
+  return map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, source ? source : "msaa-caret", out_sample);
 }
 
-bool try_map_focused_input_box(
+bool try_map_compact_focused_input_box(
     const RECT& rc,
     CONTROLTYPEID ctrl_type,
     bool has_text_or_value_pattern,
@@ -496,6 +511,30 @@ bool try_map_focused_input_box(
   if (h <= max_compact_h) {
     return map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "uia-edit-compact", out_sample);
   }
+  return false;
+}
+
+bool try_map_composer_focused_input_box(
+    const RECT& rc,
+    CONTROLTYPEID ctrl_type,
+    bool has_text_or_value_pattern,
+    const DesktopRect& rect,
+    uint32_t stream_w,
+    uint32_t stream_h,
+    CaretFocusSample& out_sample) {
+  const bool is_input_role =
+      (ctrl_type == UIA_EditControlTypeId ||
+       ctrl_type == UIA_DocumentControlTypeId ||
+       ctrl_type == UIA_ComboBoxControlTypeId ||
+       has_text_or_value_pattern);
+  if (!is_input_role) {
+    return false;
+  }
+  const long w = rc.right - rc.left;
+  const long h = rc.bottom - rc.top;
+  if (w < 24 || h < 10) {
+    return false;
+  }
   // Bottom-docked rich chat/IM composers (e.g. WeChat/QQ/Slack composer spanning lower band of window).
   const long min_lower_top = rect.top + (rect.height * 2) / 5;
   const long max_composer_h = (rect.height * 11) / 20;
@@ -507,7 +546,28 @@ bool try_map_focused_input_box(
   return false;
 }
 
-bool extract_bounding_rect_from_uia_range(IUIAutomationTextRange* range, RECT& out_rc) {
+bool try_map_focused_input_box(
+    const RECT& rc,
+    CONTROLTYPEID ctrl_type,
+    bool has_text_or_value_pattern,
+    const DesktopRect& rect,
+    uint32_t stream_w,
+    uint32_t stream_h,
+    CaretFocusSample& out_sample) {
+  return try_map_compact_focused_input_box(
+             rc, ctrl_type, has_text_or_value_pattern, rect, stream_w, stream_h, out_sample) ||
+         try_map_composer_focused_input_box(
+             rc, ctrl_type, has_text_or_value_pattern, rect, stream_w, stream_h, out_sample);
+}
+
+bool extract_bounding_rect_from_uia_range(
+    IUIAutomationTextRange* range,
+    RECT& out_rc,
+    bool allow_line_expand = true,
+    bool* out_used_line_expand = nullptr) {
+  if (out_used_line_expand) {
+    *out_used_line_expand = false;
+  }
   if (!range) return false;
   auto read_rects = [](IUIAutomationTextRange* r, RECT& rc) -> bool {
     SAFEARRAY* sa = nullptr;
@@ -547,10 +607,16 @@ bool extract_bounding_rect_from_uia_range(IUIAutomationTextRange* range, RECT& o
   if (read_rects(range, out_rc)) {
     return true;
   }
+  if (!allow_line_expand) {
+    return false;
+  }
   Microsoft::WRL::ComPtr<IUIAutomationTextRange> clone;
   if (SUCCEEDED(range->Clone(&clone)) && clone) {
     if (SUCCEEDED(clone->ExpandToEnclosingUnit(TextUnit_Line))) {
       if (read_rects(clone.Get(), out_rc)) {
+        if (out_used_line_expand) {
+          *out_used_line_expand = true;
+        }
         return true;
       }
     }
@@ -1656,6 +1722,7 @@ int run_text_input_self_test() {
 struct CaretProbeSession::Impl {
   std::wstring attached_desktop;
   Microsoft::WRL::ComPtr<IUIAutomation> uia;
+  OsCaretHoldTracker os_caret_hold{750};
 
   void sync_desktop_and_uia() {
     HDESK desk = ::OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, MAXIMUM_ALLOWED);
@@ -1667,11 +1734,13 @@ struct CaretProbeSession::Impl {
       std::wstring cur = query_desktop_name(::GetThreadDesktop(::GetCurrentThreadId()));
       if (!dst.empty() && _wcsicmp(cur.c_str(), dst.c_str()) != 0) {
         uia.Reset();
+        os_caret_hold.clear();
         if (::SetThreadDesktop(desk)) {
           attached_desktop = dst;
         }
       } else if (!dst.empty() && _wcsicmp(attached_desktop.c_str(), dst.c_str()) != 0) {
         uia.Reset();
+        os_caret_hold.clear();
         attached_desktop = dst;
       }
       ::CloseDesktop(desk);
@@ -1699,10 +1768,36 @@ CaretFocusSample CaretProbeSession::probe(const DesktopRect& rect, uint32_t stre
   gti.cbSize = sizeof(GUITHREADINFO);
   const bool has_gti = (::GetGUIThreadInfo(0, &gti) != FALSE);
 
+  HWND fg = ::GetForegroundWindow();
+  DWORD fg_pid = 0;
+  RECT fg_rc{};
+  bool has_fg_rc = false;
+  if (fg && ::IsWindow(fg)) {
+    ::GetWindowThreadProcessId(fg, &fg_pid);
+    if (::GetWindowRect(fg, &fg_rc) && fg_rc.right > fg_rc.left && fg_rc.bottom > fg_rc.top) {
+      has_fg_rc = true;
+    }
+  }
+  DWORD focus_pid = 0;
+  if (has_gti && gti.hwndFocus && ::IsWindow(gti.hwndFocus)) {
+    ::GetWindowThreadProcessId(gti.hwndFocus, &focus_pid);
+  }
+
   Microsoft::WRL::ComPtr<IUIAutomationElement> focused;
   RECT focused_rc{};
   bool has_focused_rc = false;
+  BOOL focused_enabled = FALSE;
+  CONTROLTYPEID ctrl_type = 0;
   if (impl_->uia && SUCCEEDED(impl_->uia->GetFocusedElement(&focused)) && focused) {
+    int uia_pid = 0;
+    if (SUCCEEDED(focused->get_CurrentProcessId(&uia_pid)) && uia_pid > 0 &&
+        (fg_pid != 0 || focus_pid != 0) &&
+        static_cast<DWORD>(uia_pid) != fg_pid &&
+        static_cast<DWORD>(uia_pid) != focus_pid) {
+      focused.Reset();
+    }
+  }
+  if (focused) {
     BOOL off = TRUE;
     if (SUCCEEDED(focused->get_CurrentIsOffscreen(&off)) && !off &&
         SUCCEEDED(focused->get_CurrentBoundingRectangle(&focused_rc)) &&
@@ -1710,21 +1805,55 @@ CaretFocusSample CaretProbeSession::probe(const DesktopRect& rect, uint32_t stre
         focused_rc.bottom > focused_rc.top) {
       has_focused_rc = true;
     }
+    (void)focused->get_CurrentIsEnabled(&focused_enabled);
+    (void)focused->get_CurrentControlType(&ctrl_type);
   }
   const RECT* focused_rc_ptr = has_focused_rc ? &focused_rc : nullptr;
+  const int64_t now_ms = monotonic_ms_now();
+  HWND msaa_hwnd = (has_gti && gti.hwndFocus) ? gti.hwndFocus : fg;
+  HWND os_hold_hwnd = msaa_hwnd ? msaa_hwnd : (has_gti ? gti.hwndCaret : nullptr);
 
-  // 1. UI Automation exact caret/selection (Windows Terminal, Edge/Chrome, Win11 Notepad, Electron/Qt TextPattern).
+  // 1. Classic Win32 GUI caret (validated against dummy (0,0) frame placeholders).
+  if (has_gti &&
+      gti.hwndCaret &&
+      ::IsWindowVisible(gti.hwndCaret) &&
+      gti.rcCaret.bottom > gti.rcCaret.top) {
+    POINT tl{gti.rcCaret.left, gti.rcCaret.top};
+    POINT br{gti.rcCaret.right, gti.rcCaret.bottom};
+    if (::ClientToScreen(gti.hwndCaret, &tl) && ::ClientToScreen(gti.hwndCaret, &br)) {
+      RECT screen_rc{tl.x, tl.y, br.x, br.y};
+      if (is_plausible_caret_rect(screen_rc, gti.hwndCaret, focused_rc_ptr, rect) &&
+          map_screen_rect_to_caret_sample(screen_rc, rect, stream_w, stream_h, "gti", out)) {
+        impl_->os_caret_hold.record_os_caret(os_hold_hwnd, out, now_ms);
+        return out;
+      }
+    }
+  }
+
+  // 2. OS system caret via MSAA OBJID_CARET (Chromium/Electron AXSystemCaretWin, Qt6, Win32).
+  // Preferred over UIA TextPattern2 because Electron/VSCode UIA GetCaretRange can jump to stale
+  // or line-expanded header rects on IME candidate commit/punctuation while OBJID_CARET stays exact.
+  if (try_msaa_objid_caret(msaa_hwnd, focused_rc_ptr, rect, stream_w, stream_h, "msaa-caret", out)) {
+    impl_->os_caret_hold.record_os_caret(os_hold_hwnd, out, now_ms);
+    return out;
+  }
+
+  // 3. UI Automation exact caret/selection (Windows Terminal, Win11 Notepad, LogonUI, WPF/WinUI3).
   Microsoft::WRL::ComPtr<IUIAutomationTextPattern2> text2;
   Microsoft::WRL::ComPtr<IUIAutomationTextPattern> text1;
+  Microsoft::WRL::ComPtr<IUIAutomationTextRange> text2_range;
+  Microsoft::WRL::ComPtr<IUIAutomationTextRange> text1_range;
   bool has_text_or_value = false;
   if (focused) {
     if (SUCCEEDED(focused->GetCurrentPatternAs(UIA_TextPattern2Id, IID_PPV_ARGS(&text2))) && text2) {
       has_text_or_value = true;
       BOOL is_active = FALSE;
       Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
-      if (SUCCEEDED(text2->GetCaretRange(&is_active, &range)) && range) {
+      if (SUCCEEDED(text2->GetCaretRange(&is_active, &range)) && is_active && range) {
+        text2_range = range;
         RECT rc{};
-        if (extract_bounding_rect_from_uia_range(range.Get(), rc) &&
+        if (extract_bounding_rect_from_uia_range(range.Get(), rc, /*allow_line_expand=*/false) &&
+            is_plausible_uia_caret_range_width(rc) &&
             is_plausible_caret_rect(rc, nullptr, focused_rc_ptr, rect) &&
             map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "uia-text2", out)) {
           return out;
@@ -1741,8 +1870,9 @@ CaretFocusSample CaretProbeSession::probe(const DesktopRect& rect, uint32_t stre
         if (len > 0) {
           Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
           if (SUCCEEDED(sel->GetElement(len - 1, &range)) && range) {
+            text1_range = range;
             RECT rc{};
-            if (extract_bounding_rect_from_uia_range(range.Get(), rc) &&
+            if (extract_bounding_rect_from_uia_range(range.Get(), rc, /*allow_line_expand=*/false) &&
                 is_plausible_caret_rect(rc, nullptr, focused_rc_ptr, rect) &&
                 map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "uia-text1", out)) {
               return out;
@@ -1760,37 +1890,54 @@ CaretFocusSample CaretProbeSession::probe(const DesktopRect& rect, uint32_t stre
     }
   }
 
-  // 2. Classic Win32 GUI caret (validated against dummy (0,0) frame placeholders).
-  if (has_gti &&
-      gti.hwndCaret &&
-      ::IsWindowVisible(gti.hwndCaret) &&
-      gti.rcCaret.bottom > gti.rcCaret.top) {
-    POINT tl{gti.rcCaret.left, gti.rcCaret.top};
-    POINT br{gti.rcCaret.right, gti.rcCaret.bottom};
-    if (::ClientToScreen(gti.hwndCaret, &tl) && ::ClientToScreen(gti.hwndCaret, &br)) {
-      RECT screen_rc{tl.x, tl.y, br.x, br.y};
-      if (is_plausible_caret_rect(screen_rc, gti.hwndCaret, focused_rc_ptr, rect) &&
-          map_screen_rect_to_caret_sample(screen_rc, rect, stream_w, stream_h, "gti", out)) {
-        return out;
-      }
-    }
-  }
-
-  // 3. MSAA OBJID_CARET fallback (handles Qt QWindowsAccessibility / Chromium / CEF carets).
-  HWND msaa_hwnd = (has_gti && gti.hwndFocus) ? gti.hwndFocus : ::GetForegroundWindow();
-  if (try_msaa_objid_caret(msaa_hwnd, focused_rc_ptr, rect, stream_w, stream_h, out)) {
+  // 4. Relaxed MSAA OBJID_CARET validated against foreground window rect when UIA focused element
+  // transiently bounced to a non-Edit container (e.g. Electron ARIA/webview node during IME commit).
+  const bool focused_is_dedicated_edit =
+      focused && has_focused_rc && focused_enabled &&
+      (ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_ComboBoxControlTypeId);
+  if (!focused_is_dedicated_edit &&
+      has_fg_rc &&
+      try_msaa_objid_caret(msaa_hwnd, &fg_rc, rect, stream_w, stream_h, "msaa-caret-fg", out)) {
+    impl_->os_caret_hold.record_os_caret(os_hold_hwnd, out, now_ms);
     return out;
   }
 
-  // 4. Focused UIA input box / bottom chat composer fallback (compact inputs or lower-band IM composers).
-  if (focused && has_focused_rc) {
-    BOOL en = FALSE;
-    CONTROLTYPEID ctrl_type = 0;
-    if (SUCCEEDED(focused->get_CurrentIsEnabled(&en)) && en &&
-        SUCCEEDED(focused->get_CurrentControlType(&ctrl_type)) &&
-        try_map_focused_input_box(focused_rc, ctrl_type, has_text_or_value, rect, stream_w, stream_h, out)) {
+  // 4b. Retain the recent OS caret on the exact same HWND across brief caret blink-off (~530ms)
+  // and Electron/IME commit redraw (~50-150ms) gaps so lower-priority UIA line-expansion fallbacks
+  // (e.g. VSCode uia-text1-line jumping to panel header y=175) never yank the remote viewport.
+  if (impl_->os_caret_hold.try_hold_for_same_hwnd(os_hold_hwnd, now_ms, out)) {
+    return out;
+  }
+
+  // 5. Compact focused UIA edit box (keeps caret anchored when MSAA caret blinks invisible).
+  if (focused && has_focused_rc && focused_enabled &&
+      try_map_compact_focused_input_box(focused_rc, ctrl_type, has_text_or_value, rect, stream_w, stream_h, out)) {
+    return out;
+  }
+
+  // 6. Line-expanded UIA fallback (needed by Windows Terminal TextPattern1 where collapsed selection
+  // returns empty bounding rects until expanded to TextUnit_Line). Prefer text1 over text2.
+  if (text1_range) {
+    RECT rc{};
+    if (extract_bounding_rect_from_uia_range(text1_range.Get(), rc, /*allow_line_expand=*/true) &&
+        is_plausible_caret_rect(rc, nullptr, focused_rc_ptr, rect) &&
+        map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "uia-text1-line", out)) {
       return out;
     }
+  }
+  if (text2_range) {
+    RECT rc{};
+    if (extract_bounding_rect_from_uia_range(text2_range.Get(), rc, /*allow_line_expand=*/true) &&
+        is_plausible_caret_rect(rc, nullptr, focused_rc_ptr, rect) &&
+        map_screen_rect_to_caret_sample(rc, rect, stream_w, stream_h, "uia-text2-line", out)) {
+      return out;
+    }
+  }
+
+  // 7. Bottom-docked rich chat/IM composer fallback (e.g. WeChat/QQ/Slack lower band).
+  if (focused && has_focused_rc && focused_enabled &&
+      try_map_composer_focused_input_box(focused_rc, ctrl_type, has_text_or_value, rect, stream_w, stream_h, out)) {
+    return out;
   }
 
   return out;
@@ -1848,11 +1995,85 @@ int run_caret_probe_self_test() {
     return 1;
   }
 
-  // 6. Live COM probe smoke check succeeds without crashing.
+  // 5b. Full-pane header line rect (e.g. VSCode 1200px wide line at y=150..175) must not qualify
+  // as an exact UIA TextPattern2 caret rect, while narrow carets pass.
+  RECT wide_header_line{1549, 150, 2749, 175};
+  if (is_plausible_uia_caret_range_width(wide_header_line)) {
+    std::fprintf(stderr, "[caret-test] FAILED wide full-line rect was accepted as exact uia-text2 caret\n");
+    return 1;
+  }
+  RECT narrow_caret{1698, 1339, 1700, 1376};
+  if (!is_plausible_uia_caret_range_width(narrow_caret)) {
+    std::fprintf(stderr, "[caret-test] FAILED narrow caret rect was rejected by uia-text2 width check\n");
+    return 1;
+  }
+
+  // 6. Debouncer holds transient valid->invalid flicker across IME/Electron commits while
+  // allowing sustained invalid state after invalid_hold_ms.
+  {
+    CaretValidityDebouncer debouncer(450);
+    CaretFocusSample emit{};
+    CaretFocusSample editor_valid{true, 400, 900, 22, "uia-text2"};
+    CaretFocusSample invalid_sample{false, 0, 0, 0, "none"};
+    if (!debouncer.filter(editor_valid, 1000, emit) || !emit.valid) {
+      std::fprintf(stderr, "[caret-test] FAILED debouncer initial valid pass-through\n");
+      return 1;
+    }
+    if (debouncer.filter(invalid_sample, 1020, emit) ||
+        debouncer.filter(invalid_sample, 1200, emit) ||
+        debouncer.filter(invalid_sample, 1400, emit)) {
+      std::fprintf(stderr, "[caret-test] FAILED debouncer emitted transient invalid inside hold window\n");
+      return 1;
+    }
+    // Recovering valid sample resets pending invalid streak cleanly.
+    CaretFocusSample recovered{true, 402, 900, 22, "uia-text2"};
+    if (debouncer.filter(recovered, 1420, emit)) {
+      std::fprintf(stderr, "[caret-test] FAILED debouncer emitted sub-tolerance valid jitter\n");
+      return 1;
+    }
+    // New invalid streak held >= 450ms finally emits invalid.
+    if (debouncer.filter(invalid_sample, 2000, emit) ||
+        debouncer.filter(invalid_sample, 2300, emit) ||
+        !debouncer.filter(invalid_sample, 2450, emit) ||
+        emit.valid) {
+      std::fprintf(stderr, "[caret-test] FAILED debouncer did not emit sustained invalid after hold window\n");
+      return 1;
+    }
+  }
+
+  // 6b. OsCaretHoldTracker bridges brief OS caret blink/IME commit invisibility on the same HWND,
+  // clears immediately on HWND change, and expires once invisibility exceeds hold_ms.
+  {
+    OsCaretHoldTracker hold(750);
+    HWND vscode_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
+    HWND term_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002));
+    CaretFocusSample live_os{true, 2140, 1412, 37, "msaa-caret", 1};
+    CaretFocusSample held{};
+    hold.record_os_caret(vscode_hwnd, live_os, 1000);
+    if (!hold.try_hold_for_same_hwnd(vscode_hwnd, 1120, held) || !held.valid || held.y != 1412) {
+      std::fprintf(stderr, "[caret-test] FAILED OsCaretHoldTracker did not hold within IME commit window\n");
+      return 1;
+    }
+    if (!hold.try_hold_for_same_hwnd(vscode_hwnd, 1650, held) || held.y != 1412) {
+      std::fprintf(stderr, "[caret-test] FAILED OsCaretHoldTracker did not hold across blink-off cycle\n");
+      return 1;
+    }
+    if (hold.try_hold_for_same_hwnd(vscode_hwnd, 1750, held)) {
+      std::fprintf(stderr, "[caret-test] FAILED OsCaretHoldTracker did not expire after hold_ms\n");
+      return 1;
+    }
+    hold.record_os_caret(vscode_hwnd, live_os, 2000);
+    if (hold.try_hold_for_same_hwnd(term_hwnd, 2050, held)) {
+      std::fprintf(stderr, "[caret-test] FAILED OsCaretHoldTracker leaked across HWND switch\n");
+      return 1;
+    }
+  }
+
+  // 7. Live COM probe smoke check succeeds without crashing.
   CaretProbeSession session;
   (void)session.probe(mon, 2800, 1752);
 
-  std::printf("[caret-test] PASS caret stream mapping, bottom-composer anchor, dummy-origin rejection, off-monitor guard, and live probe\n");
+  std::printf("[caret-test] PASS caret stream mapping, bottom-composer anchor, dummy-origin rejection, off-monitor guard, debounce, and live probe\n");
   return 0;
 }
 

@@ -1,6 +1,7 @@
 package com.ldq.rdp.input
 
 import android.view.KeyEvent
+import com.ldq.rdp.rdp.CaretFocusState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -401,6 +402,46 @@ class SoftKeyboardHelperTest {
     assertEquals(90f, stepDown, 0.1f) // 700 - 160 = 540 -> immediately lowers without wasted taps!
     val clampBottom = ImeViewportPanCalculator.applyManualPanStep(450f, stepDown, -800f, maxPan)
     assertEquals(-450f, clampBottom, 0.1f) // 450 - 450 = 0
+  }
+
+  @Test
+  fun retainsLastValidCaretDuringBriefInvalidWindowWhileKeyboardEngaged() {
+    val validCaret = CaretFocusState(valid = true, x = 420, y = 1520, height = 24, desktopHeight = 1752)
+    val transientInvalid = CaretFocusState(valid = false, x = 0, y = 0, height = 0, desktopHeight = 1752)
+
+    // Brief valid->false dropout holds the previous editor caret so viewport does not drop down to mouse Y=120.
+    val held = ImeViewportPanCalculator.resolveEffectiveCaretState(
+      liveCaret = transientInvalid,
+      heldCaret = validCaret,
+      keyboardEngaged = true,
+    )
+    assertEquals(validCaret, held)
+
+    val anchorWhileHeld = ImeViewportPanCalculator.resolveFocusAnchor(
+      caretValid = held.valid,
+      caretY = held.y,
+      caretDesktopHeight = held.desktopHeight,
+      cursorY = 120,
+      cursorDesktopHeight = 1752,
+      fallbackCursorY = 120,
+      remoteHeight = 1752,
+    )
+    assertEquals(1520, anchorWhileHeld.y)
+
+    // Once grace expires (heldCaret = null) or keyboard closes, mouse cursor fallback resumes cleanly.
+    val expired = ImeViewportPanCalculator.resolveEffectiveCaretState(
+      liveCaret = transientInvalid,
+      heldCaret = null,
+      keyboardEngaged = true,
+    )
+    assertFalse(expired.valid)
+
+    val closed = ImeViewportPanCalculator.resolveEffectiveCaretState(
+      liveCaret = transientInvalid,
+      heldCaret = validCaret,
+      keyboardEngaged = false,
+    )
+    assertFalse(closed.valid)
   }
 
   @Test

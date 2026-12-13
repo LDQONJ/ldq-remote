@@ -2,6 +2,7 @@ package com.ldq.rdp.input
 
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import com.ldq.rdp.rdp.CaretFocusState
 
 /**
  * Snapshot of hardware modifier keys currently physically held down from the on-screen accessory bar.
@@ -586,6 +587,25 @@ object ImeViewportPanCalculator {
     val y: Int,
     val desktopHeight: Int,
   )
+
+  /** Hold the last valid remote text caret briefly to absorb transient Electron/IME probe dropouts. */
+  const val CARET_INVALID_GRACE_HOLD_MS = 750L
+
+  fun resolveEffectiveCaretState(
+    liveCaret: CaretFocusState,
+    heldCaret: CaretFocusState?,
+    keyboardEngaged: Boolean,
+  ): CaretFocusState {
+    if (!keyboardEngaged) return liveCaret
+    if (liveCaret.valid && liveCaret.desktopHeight > 0) {
+      return liveCaret
+    }
+    val retained = heldCaret
+    if (retained != null && retained.valid && retained.desktopHeight > 0) {
+      return retained
+    }
+    return liveCaret
+  }
 
   fun resolveFocusAnchor(
     caretValid: Boolean,
