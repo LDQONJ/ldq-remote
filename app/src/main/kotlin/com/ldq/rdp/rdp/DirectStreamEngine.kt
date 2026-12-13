@@ -970,6 +970,13 @@ class DirectStreamEngine(
     }
   }
 
+  override fun sendPenEvent(event: DirectStreamProtocol.PenInputEvent) {
+    val payload = DirectStreamProtocol.encodePenInput(event)
+    if (payload.isNotEmpty()) {
+      sendExecutor.execute { sendPacketSync(DirectStreamProtocol.MSG_PEN_INPUT, payload) }
+    }
+  }
+
   override fun sendPointerMove(x: Int, y: Int) {
     emitLocalCursorPosition(x, y)
     pendingMovePacked.set(packMoveCoords(x, y))

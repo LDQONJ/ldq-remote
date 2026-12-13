@@ -151,6 +151,19 @@ struct TouchContactEvent {
   uint16_t y = 0;
 };
 
+struct PenInputEvent {
+  uint8_t phase = 0; // PEN_PHASE_HOVER/DOWN/MOVE/UP/HOVER_EXIT/CANCEL
+  uint8_t flags = 0; // PEN_WIRE_FLAG_*
+  uint16_t x = 0;
+  uint16_t y = 0;
+  uint16_t pressure = 0; // 0..1024
+  int8_t tilt_x = 0;     // -90..90 degrees
+  int8_t tilt_y = 0;     // -90..90 degrees
+  uint16_t rotation = 0; // 0..359 degrees
+  uint32_t event_time_ms = 0;
+  bool has_event_time = false;
+};
+
 void inject_key_scancode(
     uint16_t scancode,
     bool is_down,
@@ -161,6 +174,7 @@ void inject_text_utf8(std::string_view text_utf8);
 int run_text_input_self_test();
 int run_caret_probe_self_test();
 int run_touch_mapping_self_test();
+int run_pen_mapping_self_test();
 INPUT build_absolute_mouse_move_input(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 int run_mouse_move_coalesce_self_test();
 int run_numlock_sync_self_test();
@@ -168,7 +182,14 @@ void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t
 void inject_mouse_button(const DesktopRect& rect, uint8_t button, bool is_down, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 void inject_mouse_scroll(int16_t dx, int16_t dy);
 void inject_touch_frame(const DesktopRect& rect, const TouchContactEvent* contacts, size_t count, uint32_t stream_w, uint32_t stream_h);
+bool has_active_touch_contacts();
+bool is_touch_cursor_suppressed();
+void tick_touch_keepalive();
 void reset_touch_injection();
+void inject_pen_event(const DesktopRect& rect, const PenInputEvent& ev, uint32_t stream_w, uint32_t stream_h);
+bool has_active_pen_state();
+void tick_pen_keepalive();
+void reset_pen_injection();
 void inject_special_action(uint8_t action);
 
 constexpr ULONG_PTR kLdqRemoteInputExtraInfo = static_cast<ULONG_PTR>(0x4C445152UL);

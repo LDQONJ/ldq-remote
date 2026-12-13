@@ -847,6 +847,22 @@ void recv_loop(SessionShared& s) {
   uint8_t hdr[5]{};
   std::vector<uint8_t> body;
   while (!s.stop.load()) {
+    if (has_active_touch_contacts() || has_active_pen_state()) {
+      ::fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(s.sock, &rfds);
+      timeval tv{0, 30000}; // 30ms keepalive interval to prevent Win32 pointer injection ERROR_TIMEOUT (1460)
+      int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+      if (sel == 0) {
+        tick_touch_keepalive();
+        tick_pen_keepalive();
+        continue;
+      }
+      if (sel < 0) {
+        s.stop = true;
+        break;
+      }
+    }
     if (!recv_exact(s.sock, hdr, sizeof(hdr))) {
       s.stop = true;
       break;
@@ -937,6 +953,30 @@ void recv_loop(SessionShared& s) {
           }
         }
         break;
+      case MSG_PEN_INPUT:
+        if (body.size() >= 12) {
+          PenInputEvent pen{};
+          pen.phase = body[0];
+          pen.flags = body[1];
+          pen.x = read_u16be(body.data() + 2);
+          pen.y = read_u16be(body.data() + 4);
+          pen.pressure = read_u16be(body.data() + 6);
+          pen.tilt_x = static_cast<int8_t>(body[8]);
+          pen.tilt_y = static_cast<int8_t>(body[9]);
+          pen.rotation = read_u16be(body.data() + 10);
+          if (body.size() >= 16) {
+            const uint32_t ts = read_u32be(body.data() + 12);
+            if (ts != 0) {
+              pen.event_time_ms = ts;
+              pen.has_event_time = true;
+            }
+          }
+          inject_pen_event(rect, pen, sw, sh);
+          if (pen.phase == PEN_PHASE_UP) {
+            s.notify_caret_probe();
+          }
+        }
+        break;
       case MSG_SPECIAL_ACTION:
         if (!body.empty()) {
           if (body[0] == SPECIAL_DISCONNECT_LOCK) {
@@ -974,6 +1014,7 @@ void recv_loop(SessionShared& s) {
         break;
     }
   }
+  reset_touch_injection();
 }
 
 bool is_socket_closed_nonblock(SOCKET sock) {
@@ -1848,6 +1889,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   if (caret_thread.joinable()) caret_thread.join();
   if (rx_thread.joinable()) rx_thread.join();
   reset_touch_injection();
+  reset_pen_injection();
   shared.clipboard_sync = nullptr;
   clipboard_session.stop();
   {
@@ -2235,6 +2277,9 @@ int main(int argc, char** argv) {
     rc = ldq::VirtualDisplayManager::run_extend_position_self_test();
     if (rc == 0) {
       rc = ldq::run_touch_mapping_self_test();
+    }
+    if (rc == 0) {
+      rc = ldq::run_pen_mapping_self_test();
     }
     if (rc == 0) {
       uint32_t nw = 0, nh = 0;

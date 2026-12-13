@@ -43,6 +43,7 @@ object DirectStreamProtocol {
   const val MSG_UNLOCK_SESSION = 0x1A
   const val MSG_TEXT_INPUT = 0x1B
   const val MSG_TOUCH_INPUT = 0x1C
+  const val MSG_PEN_INPUT = 0x1D
   const val MSG_AUTH = 0x1F
 
   const val VIDEO_FLAG_IDR = 0x01
@@ -92,6 +93,20 @@ object DirectStreamProtocol {
   const val TOUCH_PHASE_CANCEL = 3
   const val MAX_TOUCH_CONTACTS = 10
 
+  const val PEN_PHASE_HOVER = 0
+  const val PEN_PHASE_DOWN = 1
+  const val PEN_PHASE_MOVE = 2
+  const val PEN_PHASE_UP = 3
+  const val PEN_PHASE_HOVER_EXIT = 4
+  const val PEN_PHASE_CANCEL = 5
+
+  const val PEN_FLAG_BARREL = 0x01
+  const val PEN_FLAG_ERASER = 0x02
+  const val PEN_FLAG_INVERTED = 0x04
+  const val PEN_FLAG_HAS_PRESSURE = 0x08
+  const val PEN_FLAG_HAS_TILT = 0x10
+  const val PEN_FLAG_HAS_ROTATION = 0x20
+
   const val CARET_FLAG_VALID = 0x01
 
   const val KEY_FLAG_DOWN = 0x01
@@ -113,6 +128,18 @@ object DirectStreamProtocol {
     val phase: Int,
     val x: Int,
     val y: Int,
+  )
+
+  data class PenInputEvent(
+    val phase: Int,
+    val flags: Int = 0,
+    val x: Int = 0,
+    val y: Int = 0,
+    val pressure: Int = 0,
+    val tiltX: Int = 0,
+    val tiltY: Int = 0,
+    val rotation: Int = 0,
+    val eventTimeMs: Long = 0L,
   )
 
   data class ExtendControlEvent(
@@ -304,6 +331,45 @@ object DirectStreamProtocol {
       buf.putShort(c.y.coerceIn(0, 65535).toShort())
     }
     return buf.array()
+  }
+
+  fun encodePenInput(event: PenInputEvent): ByteArray {
+    val buf = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+    buf.put(event.phase.coerceIn(PEN_PHASE_HOVER, PEN_PHASE_CANCEL).toByte())
+    buf.put((event.flags and 0xFF).toByte())
+    buf.putShort(event.x.coerceIn(0, 65535).toShort())
+    buf.putShort(event.y.coerceIn(0, 65535).toShort())
+    buf.putShort(event.pressure.coerceIn(0, 1024).toShort())
+    buf.put(event.tiltX.coerceIn(-90, 90).toByte())
+    buf.put(event.tiltY.coerceIn(-90, 90).toByte())
+    buf.putShort(event.rotation.mod(360).toShort())
+    buf.putInt((event.eventTimeMs and 0xFFFFFFFFL).toInt())
+    return buf.array()
+  }
+
+  fun parsePenInput(payload: ByteArray): PenInputEvent? {
+    if (payload.size < 12) return null
+    val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val phase = bb.get().toInt() and 0xFF
+    val flags = bb.get().toInt() and 0xFF
+    val x = bb.short.toInt() and 0xFFFF
+    val y = bb.short.toInt() and 0xFFFF
+    val pressure = bb.short.toInt() and 0xFFFF
+    val tiltX = bb.get().toInt()
+    val tiltY = bb.get().toInt()
+    val rotation = bb.short.toInt() and 0xFFFF
+    val eventTimeMs = if (payload.size >= 16) bb.int.toLong() and 0xFFFFFFFFL else 0L
+    return PenInputEvent(
+      phase = phase,
+      flags = flags,
+      x = x,
+      y = y,
+      pressure = pressure,
+      tiltX = tiltX,
+      tiltY = tiltY,
+      rotation = rotation,
+      eventTimeMs = eventTimeMs,
+    )
   }
 
   fun encodeUnlockSessionPayload(password: String): ByteArray {

@@ -1143,8 +1143,26 @@ internal fun RemoteSessionControlPanelCard(
                     } else {
                       PanelNavRow(
                         title = "操作指南",
-                        value = "查看单/双/三指手势",
+                        value = "查看单/双/三/四指手势",
                         onClick = onOpenTouchpadGestureGuide,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "自然滚动",
+                        subtitle = "双指滑动方向与内容滚动方向一致",
+                        checked = profile.naturalScroll,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(naturalScroll = enabled), false)
+                        },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "指针加速",
+                        subtitle = "慢滑精准微调，快滑轻松跨屏",
+                        checked = profile.pointerAcceleration,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(pointerAcceleration = enabled), false)
+                        },
                       )
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
@@ -1161,8 +1179,9 @@ internal fun RemoteSessionControlPanelCard(
                       )
                     }
                   } else {
+                    val directTouchLabel = if (profile.supportsWindowsNativeTouch) "原生触屏" else "触屏直点"
                     SegmentedControl(
-                      options = listOf("全屏触控板", "触屏直点"),
+                      options = listOf("全屏触控板", directTouchLabel),
                       selectedIndex = if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) 0 else 1,
                       onSelect = { idx ->
                         val mode = if (idx == 0) TouchInputMode.FULLSCREEN_TOUCHPAD else TouchInputMode.DIRECT_TOUCH
@@ -1174,8 +1193,35 @@ internal fun RemoteSessionControlPanelCard(
                     if (profile.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
                       PanelNavRow(
                         title = "操作指南",
-                        value = "查看单/双/三指手势",
+                        value = "查看单/双/三/四指手势",
                         onClick = onOpenTouchpadGestureGuide,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "自然滚动",
+                        subtitle = "双指滑动方向与内容滚动方向一致",
+                        checked = profile.naturalScroll,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(naturalScroll = enabled), false)
+                        },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "三指拖移",
+                        subtitle = "三指滑动直接按住左键拖拽窗口或框选，多任务手势由四指触发",
+                        checked = profile.threeFingerDrag,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(threeFingerDrag = enabled), false)
+                        },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "指针加速",
+                        subtitle = "慢滑精准微调，快滑轻松跨屏",
+                        checked = profile.pointerAcceleration,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(pointerAcceleration = enabled), false)
+                        },
                       )
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
@@ -1190,6 +1236,38 @@ internal fun RemoteSessionControlPanelCard(
                           onApplySettings(profile.copy(showTouchpadMouseButtons = enabled), false)
                         },
                       )
+                    } else if (profile.supportsWindowsNativeTouch) {
+                      Text(
+                        text = "Windows 原生触屏：支持多种触控手势操作",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      PanelNavRow(
+                        title = "操作指南",
+                        value = "查看单/双/三/四指手势",
+                        onClick = onOpenTouchpadGestureGuide,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "增强手势",
+                        subtitle = "开启双指滚轮/右键与三四指手势，关闭后仅透传给 Windows 多点触控",
+                        checked = profile.windowsNativeTouchGestures,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(windowsNativeTouchGestures = enabled), false)
+                        },
+                      )
+                      if (profile.windowsNativeTouchGestures) {
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        MinimalSwitchRow(
+                          title = "自然滚动",
+                          subtitle = "双指平行滑动方向与内容滚动方向一致",
+                          checked = profile.naturalScroll,
+                          onCheckedChange = { enabled ->
+                            onApplySettings(profile.copy(naturalScroll = enabled), false)
+                          },
+                        )
+                      }
                     } else {
                       Text(
                         text = "点击画面即左键绝对定位",
@@ -1227,9 +1305,9 @@ internal fun RemoteSessionControlPanelCard(
                     )
                     Text(
                       text = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) {
-                        "点击悬浮键盘按钮时弹出内置电脑键盘（完整物理键位与多指组合键，可随时一键切回系统输入法）"
+                        "点击悬浮键盘按钮时弹出电脑键盘，支持完整物理键位"
                       } else {
-                        "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏（适合直接输入中文）"
+                        "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏"
                       },
                       style = MaterialTheme.typography.labelSmall,
                       color = TextMuted,
@@ -1367,6 +1445,39 @@ internal fun RemoteSessionControlPanelCard(
                       color = StatusWarning,
                       modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     )
+                  }
+                }
+
+                if (profile.supportsWindowsNativeStylus) {
+                  PanelSectionCard(title = "手写笔") {
+                    MinimalSwitchRow(
+                      title = "Windows 手写笔",
+                      subtitle = "自动识别安卓手写笔，支持悬停、压感、倾角与防误触",
+                      checked = profile.windowsNativeStylus,
+                      onCheckedChange = { enabled ->
+                        onApplySettings(profile.copy(windowsNativeStylus = enabled), false)
+                      },
+                    )
+                    if (profile.windowsNativeStylus) {
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "侧键橡皮擦",
+                        subtitle = if (profile.stylusSideButtonAsEraser) {
+                          "按住手写笔侧键切换为橡皮擦"
+                        } else {
+                          "关闭时保持原本侧键功能"
+                        },
+                        checked = profile.stylusSideButtonAsEraser,
+                        onCheckedChange = { enabled ->
+                          onApplySettings(profile.copy(stylusSideButtonAsEraser = enabled), false)
+                        },
+                      )
+                      Text(
+                        text = "提示：若按下侧键被安卓功能拦截可以关闭安卓内的侧键功能",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                      )
+                    }
                   }
                 }
               }

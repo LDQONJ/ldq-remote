@@ -626,6 +626,11 @@ data class ConnectionProfile(
   val touchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,
   val showTouchpadMouseButtons: Boolean = false,
   val naturalScroll: Boolean = true,
+  val threeFingerDrag: Boolean = false,
+  val pointerAcceleration: Boolean = false,
+  val windowsNativeTouchGestures: Boolean = true,
+  val windowsNativeStylus: Boolean = true,
+  val stylusSideButtonAsEraser: Boolean = false,
   val mouseSensitivity: Float = 1.0f,
   val physicalMouseSensitivity: Float = 1.0f,
   val portForwards: List<PortForwardRule> = emptyList(),
@@ -636,8 +641,20 @@ data class ConnectionProfile(
   val isAndroidHost: Boolean
     get() = normalizeHostOs(hostOs) == "android"
 
+  val isWindowsHost: Boolean
+    get() = !isMacOsHost && !isAndroidHost
+
   val isStreamOnlyHost: Boolean
     get() = isMacOsHost || isAndroidHost
+
+  val supportsWindowsNativeTouch: Boolean
+    get() = isWindowsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
+
+  val supportsWindowsNativeStylus: Boolean
+    get() = supportsWindowsNativeTouch
+
+  val usesNativeMultiTouch: Boolean
+    get() = touchInputMode == TouchInputMode.DIRECT_TOUCH && (isAndroidHost || supportsWindowsNativeTouch)
 
   val supportsPerWindowMute: Boolean
     get() = sessionProtocol == SessionProtocol.DIRECT_STREAM

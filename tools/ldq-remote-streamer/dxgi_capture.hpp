@@ -171,7 +171,8 @@ class DxgiCapturer {
       const CURSORINFO& ci,
       HCURSOR& out_hc,
       bool& out_visible,
-      bool& out_suppressed);
+      bool& out_suppressed,
+      bool touch_cursor_suppressed = false);
   void poll_hcursor_shape_from_ci(
       const CURSORINFO& ci,
       CursorUpdate& out,

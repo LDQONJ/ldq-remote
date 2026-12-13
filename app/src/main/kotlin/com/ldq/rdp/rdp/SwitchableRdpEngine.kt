@@ -277,6 +277,10 @@ class SwitchableRdpEngine(
     currentEngine().sendTouchFrame(contacts)
   }
 
+  override fun sendPenEvent(event: DirectStreamProtocol.PenInputEvent) {
+    currentEngine().sendPenEvent(event)
+  }
+
   override fun sendPointerMove(x: Int, y: Int) {
     currentEngine().sendPointerMove(x, y)
   }

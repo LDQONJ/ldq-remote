@@ -33,6 +33,7 @@ enum MsgType : uint8_t {
   MSG_UNLOCK_SESSION = 0x1A,
   MSG_TEXT_INPUT = 0x1B,
   MSG_TOUCH_INPUT = 0x1C,
+  MSG_PEN_INPUT = 0x1D,
   MSG_AUTH = 0x1F,
 };
 
@@ -142,6 +143,20 @@ constexpr uint8_t TOUCH_PHASE_DOWN = 0;
 constexpr uint8_t TOUCH_PHASE_MOVE = 1;
 constexpr uint8_t TOUCH_PHASE_UP = 2;
 constexpr uint8_t TOUCH_PHASE_CANCEL = 3;
+
+constexpr uint8_t PEN_PHASE_HOVER = 0;
+constexpr uint8_t PEN_PHASE_DOWN = 1;
+constexpr uint8_t PEN_PHASE_MOVE = 2;
+constexpr uint8_t PEN_PHASE_UP = 3;
+constexpr uint8_t PEN_PHASE_HOVER_EXIT = 4;
+constexpr uint8_t PEN_PHASE_CANCEL = 5;
+
+constexpr uint8_t PEN_WIRE_FLAG_BARREL = 0x01;
+constexpr uint8_t PEN_WIRE_FLAG_ERASER = 0x02;
+constexpr uint8_t PEN_WIRE_FLAG_INVERTED = 0x04;
+constexpr uint8_t PEN_WIRE_FLAG_HAS_PRESSURE = 0x08;
+constexpr uint8_t PEN_WIRE_FLAG_HAS_TILT = 0x10;
+constexpr uint8_t PEN_WIRE_FLAG_HAS_ROTATION = 0x20;
 
 constexpr uint8_t AUDIO_CODEC_AAC = 1;
 constexpr uint8_t AUDIO_CODEC_PCM_S16 = 2;

@@ -529,6 +529,24 @@ func TestExtendAuthorizationGateAndLiveControl(t *testing.T) {
 		t.Fatalf("expected MSG_TOUCH_INPUT to pass transparently to streamer")
 	}
 
+	// Pen packet from mobile (e.g. Samsung S Pen) must pass transparently to streamer.
+	penPayload := []byte{1, 0x18, 0x05, 0x78, 0x03, 0x6C, 0x02, 0x00, 0x10, 0xF0, 0x00, 0x00}
+	_ = writeFramedPacket(tc2, streamMsgPenInput, penPayload)
+	gotPen := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !gotPen {
+		select {
+		case pkt := <-rxCh:
+			if pkt.msgType == streamMsgPenInput && len(pkt.payload) == len(penPayload) {
+				gotPen = true
+			}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if !gotPen {
+		t.Fatalf("expected MSG_PEN_INPUT to pass transparently to streamer")
+	}
+
 	// Live Update from Desktop must send MSG_EXTEND_CONTROL to client AND updated config to streamer.
 	uResp := hostSvc.HandleControlPipeRequest(PipeRequest{
 		Action: PipeActionExtendUpdate,

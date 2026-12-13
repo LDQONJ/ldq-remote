@@ -387,19 +387,51 @@ class PointerCapturePromptPolicyTest {
   }
 
   @Test
-  fun touchpadGestureGuideCoversSingleTwoAndThreeFingerGroups() {
-    val groups = touchpadGestureGuideGroups()
-    assertEquals(listOf("单指操作", "双指操作", "三指操作"), groups.map { it.title })
+  fun touchpadGestureGuideCoversSingleTwoThreeAndFourFingerGroupsAndNativeTouchMode() {
+    val groups = touchpadGestureGuideGroups(supportsWindowsNativePinch = true)
+    assertEquals(listOf("单指操作", "双指操作", "三指操作", "四指操作"), groups.map { it.title })
     assertTrue(groups.all { group -> group.items.isNotEmpty() && group.items.all { it.action.isNotBlank() && it.detail.isNotBlank() } })
-    assertEquals(3, groups[0].items.size)
+    assertEquals(4, groups[0].items.size)
     assertEquals(3, groups[1].items.size)
+    assertTrue(groups[1].items.any { it.detail.contains("原生多点触控") })
     assertEquals(4, groups[2].items.size)
+    assertEquals(3, groups[3].items.size)
+    assertTrue(groups[3].items.any { it.detail.contains("虚拟桌面") })
+
+    val threeDragGroups = touchpadGestureGuideGroups(threeFingerDragEnabled = true)
+    assertEquals(2, threeDragGroups[2].items.size)
+    assertTrue(threeDragGroups[2].items.any { it.detail.contains("三指拖移") })
 
     val macGroups = touchpadGestureGuideGroups(isMacOsHost = true)
-    assertEquals(listOf("单指操作", "双指操作", "三指操作"), macGroups.map { it.title })
+    assertEquals(listOf("单指操作", "双指操作", "三指操作", "四指操作"), macGroups.map { it.title })
     assertEquals(4, macGroups[2].items.size)
     assertTrue(macGroups[2].items.none { it.detail.contains("Win", ignoreCase = true) })
+    assertTrue(macGroups[3].items.none { it.detail.contains("Win", ignoreCase = true) })
     assertTrue(macGroups[2].items.any { it.detail.contains("Cmd + Tab") })
+
+    val winNativeTouchGroups = touchpadGestureGuideGroups(
+      isWindowsNativeTouchMode = true,
+      windowsNativeTouchGesturesEnabled = true,
+    )
+    assertEquals(
+      listOf(
+        "单指操作",
+        "双指操作",
+        "三指系统手势",
+        "四指系统手势",
+      ),
+      winNativeTouchGroups.map { it.title },
+    )
+    assertTrue(winNativeTouchGroups[1].items.any { it.detail.contains("IDEA") })
+    assertTrue(winNativeTouchGroups[2].items.any { it.detail.contains("Alt + Tab") })
+    assertTrue(winNativeTouchGroups[3].items.any { it.detail.contains("虚拟桌面") })
+
+    val winNativeRawGroups = touchpadGestureGuideGroups(
+      isWindowsNativeTouchMode = true,
+      windowsNativeTouchGesturesEnabled = false,
+    )
+    assertEquals(3, winNativeRawGroups.size)
+    assertEquals("多指原样透传", winNativeRawGroups[2].title)
   }
 
   @Test

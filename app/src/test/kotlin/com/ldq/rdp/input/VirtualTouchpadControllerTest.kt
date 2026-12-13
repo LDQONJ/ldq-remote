@@ -426,4 +426,247 @@ class VirtualTouchpadControllerTest {
     val boostedDelta = boostedPc.cursorX - boostedStartX
     assertEquals(160, boostedDelta)
   }
+
+  @Test
+  fun doubleTapAndDragStartsLeftDragImmediatelyOnSecondTouchMove() {
+    val sink = RecordingSink()
+    val (ctrl, pc) = createController(sink)
+    val p0 = VirtualTouchpadController.TouchPoint(0, 500f, 500f)
+
+    // Quick first tap
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 100L, listOf(p0))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.UP, 0, 150L, listOf(p0))
+    sink.buttons.clear()
+    sink.haptics.clear()
+
+    // Second touch down within 260ms, then slide beyond slop -> immediate drag without waiting 380ms
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 220L, listOf(p0))
+    val xBefore = pc.cursorX
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 245L, listOf(VirtualTouchpadController.TouchPoint(0, 560f, 510f)))
+
+    assertTrue(ctrl.isDraggingWithLeftButton)
+    assertEquals(listOf(VirtualTouchpadController.HapticCue.DRAG_LOCK), sink.haptics)
+    assertEquals(1, sink.buttons.size)
+    assertEquals(RdpMouseButton.LEFT to true, sink.buttons[0].first to sink.buttons[0].second)
+    assertTrue(pc.cursorX > xBefore)
+
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.UP, 0, 300L, listOf(VirtualTouchpadController.TouchPoint(0, 600f, 510f)))
+    assertFalse(ctrl.isDraggingWithLeftButton)
+    assertEquals(RdpMouseButton.LEFT to false, sink.buttons.last().first to sink.buttons.last().second)
+  }
+
+  @Test
+  fun threeFingerHorizontalSwipeDrivesLiveInteractiveAppSwitcher() {
+    val switcherEvents = mutableListOf<String>()
+    val sink = object : VirtualTouchpadController.ActionSink {
+      override fun moveCursor(x: Int, y: Int) = Unit
+      override fun mouseButton(button: RdpMouseButton, isDown: Boolean, x: Int, y: Int) = Unit
+      override fun scroll(deltaX: Float, deltaY: Float, x: Int, y: Int) = Unit
+      override fun triggerShortcut(shortcut: VirtualTouchpadController.RemoteShortcut) = Unit
+      override fun haptic(cue: VirtualTouchpadController.HapticCue) = Unit
+      override fun scheduleTick(delayMs: Long) = Unit
+      override fun cancelTick() = Unit
+      override fun appSwitcherBegin(forward: Boolean) {
+        switcherEvents.add(if (forward) "begin:next" else "begin:prev")
+      }
+      override fun appSwitcherStep(forward: Boolean) {
+        switcherEvents.add(if (forward) "step:next" else "step:prev")
+      }
+      override fun appSwitcherEnd(cancel: Boolean) {
+        switcherEvents.add(if (cancel) "end:cancel" else "end:commit")
+      }
+    }
+    val (ctrl, _) = createController(sink = RecordingSink())
+    val pc = PointerCaptureController(2800, 1752)
+    val liveCtrl = VirtualTouchpadController(pc, sink, density = 2.0f).apply { updateViewportSize(2000, 1200) }
+    assertFalse(ctrl.isAppSwitcherActive)
+
+    val t0 = VirtualTouchpadController.TouchPoint(0, 400f, 400f)
+    val t1 = VirtualTouchpadController.TouchPoint(1, 500f, 400f)
+    val t2 = VirtualTouchpadController.TouchPoint(2, 600f, 400f)
+    liveCtrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(t0))
+    liveCtrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 1, 10L, listOf(t0, t1))
+    liveCtrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 2, 20L, listOf(t0, t1, t2))
+    // Swipe right 35dp (70px) -> begin forward
+    liveCtrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      50L,
+      listOf(t0.copy(xPx = 470f), t1.copy(xPx = 570f), t2.copy(xPx = 670f)),
+    )
+    assertTrue(liveCtrl.isAppSwitcherActive)
+    // Continue right 45dp (90px) -> step forward
+    liveCtrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      90L,
+      listOf(t0.copy(xPx = 560f), t1.copy(xPx = 660f), t2.copy(xPx = 760f)),
+    )
+    // Lift finger -> commit
+    liveCtrl.onTouch(
+      VirtualTouchpadController.TouchAction.POINTER_UP,
+      2,
+      120L,
+      listOf(t0.copy(xPx = 560f), t1.copy(xPx = 660f), t2.copy(xPx = 760f)),
+    )
+    assertFalse(liveCtrl.isAppSwitcherActive)
+    assertEquals(listOf("begin:next", "step:next", "end:commit"), switcherEvents)
+  }
+
+  @Test
+  fun threeFingerDragModeDragsWithLeftButtonAndFourFingerSwipesControlDesktops() {
+    val sink = RecordingSink()
+    val (ctrl, pc) = createController(sink)
+    ctrl.updateConfig(
+      mode = TouchInputMode.FULLSCREEN_TOUCHPAD,
+      naturalScroll = true,
+      density = 2.0f,
+      threeFingerDrag = true,
+    )
+
+    val t0 = VirtualTouchpadController.TouchPoint(0, 400f, 400f)
+    val t1 = VirtualTouchpadController.TouchPoint(1, 500f, 400f)
+    val t2 = VirtualTouchpadController.TouchPoint(2, 600f, 400f)
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(t0))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 1, 10L, listOf(t0, t1))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 2, 20L, listOf(t0, t1, t2))
+
+    val startX = pc.cursorX
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      50L,
+      listOf(t0.copy(xPx = 460f), t1.copy(xPx = 560f), t2.copy(xPx = 660f)),
+    )
+    assertTrue(ctrl.isDraggingWithLeftButton)
+    assertTrue(pc.cursorX > startX)
+    assertEquals(RdpMouseButton.LEFT to true, sink.buttons.first().first to sink.buttons.first().second)
+
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.POINTER_UP,
+      2,
+      90L,
+      listOf(t0.copy(xPx = 460f), t1.copy(xPx = 560f), t2.copy(xPx = 660f)),
+    )
+    assertFalse(ctrl.isDraggingWithLeftButton)
+    assertEquals(RdpMouseButton.LEFT to false, sink.buttons.last().first to sink.buttons.last().second)
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.UP, 0, 100L, listOf(t0.copy(xPx = 460f)))
+
+    // Four-finger swipe left -> VIRTUAL_DESKTOP_NEXT, tap -> NOTIFICATION_CENTER
+    val f3 = VirtualTouchpadController.TouchPoint(3, 700f, 400f)
+    val four = listOf(t0, t1, t2, f3)
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 300L, four.take(1))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 1, 310L, four.take(2))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 2, 320L, four.take(3))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 3, 330L, four)
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      380L,
+      four.map { it.copy(xPx = it.xPx - 100f) },
+    )
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.UP, 0, 410L, listOf(t0.copy(xPx = 300f)))
+    assertEquals(listOf(VirtualTouchpadController.RemoteShortcut.VIRTUAL_DESKTOP_NEXT), sink.shortcuts)
+
+    sink.shortcuts.clear()
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 600L, four.take(1))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 1, 610L, four.take(2))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 2, 620L, four.take(3))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_DOWN, 3, 630L, four)
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_UP, 3, 670L, four)
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_UP, 2, 680L, four.take(3))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.POINTER_UP, 1, 690L, four.take(2))
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.UP, 0, 700L, four.take(1))
+    assertEquals(listOf(VirtualTouchpadController.RemoteShortcut.NOTIFICATION_CENTER), sink.shortcuts)
+  }
+
+  @Test
+  fun nativePinchStreamHookReceivesContinuousScaleAndSkipsDiscreteCtrlWheel() {
+    val pinchEvents = mutableListOf<String>()
+    val discreteShortcuts = mutableListOf<VirtualTouchpadController.RemoteShortcut>()
+    val sink = object : VirtualTouchpadController.ActionSink {
+      override fun moveCursor(x: Int, y: Int) = Unit
+      override fun mouseButton(button: RdpMouseButton, isDown: Boolean, x: Int, y: Int) = Unit
+      override fun scroll(deltaX: Float, deltaY: Float, x: Int, y: Int) = Unit
+      override fun triggerShortcut(shortcut: VirtualTouchpadController.RemoteShortcut) {
+        discreteShortcuts.add(shortcut)
+      }
+      override fun haptic(cue: VirtualTouchpadController.HapticCue) = Unit
+      override fun scheduleTick(delayMs: Long) = Unit
+      override fun cancelTick() = Unit
+      override fun nativePinchBegin(centerX: Int, centerY: Int): Boolean {
+        pinchEvents.add("begin")
+        return true
+      }
+      override fun nativePinchUpdate(scaleFactor: Float) {
+        pinchEvents.add("update:${(scaleFactor * 100).toInt()}")
+      }
+      override fun nativePinchEnd(cancel: Boolean) {
+        pinchEvents.add(if (cancel) "end:cancel" else "end:ok")
+      }
+    }
+    val pc = PointerCaptureController(1920, 1080)
+    val ctrl = VirtualTouchpadController(pc, sink, density = 2.0f).apply { updateViewportSize(2000, 1200) }
+
+    ctrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(VirtualTouchpadController.TouchPoint(0, 500f, 500f)))
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.POINTER_DOWN,
+      1,
+      15L,
+      listOf(VirtualTouchpadController.TouchPoint(0, 500f, 500f), VirtualTouchpadController.TouchPoint(1, 640f, 500f)),
+    )
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.MOVE,
+      0,
+      45L,
+      listOf(VirtualTouchpadController.TouchPoint(0, 440f, 500f), VirtualTouchpadController.TouchPoint(1, 700f, 500f)),
+    )
+    ctrl.onTouch(
+      VirtualTouchpadController.TouchAction.POINTER_UP,
+      1,
+      80L,
+      listOf(VirtualTouchpadController.TouchPoint(0, 440f, 500f), VirtualTouchpadController.TouchPoint(1, 700f, 500f)),
+    )
+
+    assertTrue(discreteShortcuts.isEmpty())
+    assertEquals("begin", pinchEvents.first())
+    assertTrue(pinchEvents.any { it.startsWith("update:") })
+    assertEquals("end:ok", pinchEvents.last())
+  }
+
+  @Test
+  fun optionalPointerAccelerationDampensSlowPrecisionAndBoostsFastFlicks() {
+    val slowGain = VirtualTouchpadController.computePointerGain(speedDpPerSec = 20f, accelerationEnabled = true)
+    val fastGain = VirtualTouchpadController.computePointerGain(speedDpPerSec = 1000f, accelerationEnabled = true)
+    assertTrue(slowGain < 1.0f)
+    assertTrue(fastGain > 1.5f)
+
+    // Slow slide vs fast flick of identical 40dp distance produces larger cursor travel when acceleration is enabled.
+    val slowSink = RecordingSink()
+    val (slowCtrl, slowPc) = createController(slowSink)
+    slowCtrl.updateConfig(TouchInputMode.FULLSCREEN_TOUCHPAD, naturalScroll = true, density = 2.0f, pointerAcceleration = true)
+    slowCtrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(VirtualTouchpadController.TouchPoint(0, 400f, 400f)))
+    slowCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 80L, listOf(VirtualTouchpadController.TouchPoint(0, 420f, 400f)))
+    val slowStartX = slowPc.cursorX
+    for (step in 1..10) {
+      slowCtrl.onTouch(
+        VirtualTouchpadController.TouchAction.MOVE,
+        0,
+        80L + step * 80L,
+        listOf(VirtualTouchpadController.TouchPoint(0, 420f + step * 8f, 400f)),
+      )
+    }
+    val slowMoved = slowPc.cursorX - slowStartX
+
+    val fastSink = RecordingSink()
+    val (fastCtrl, fastPc) = createController(fastSink)
+    fastCtrl.updateConfig(TouchInputMode.FULLSCREEN_TOUCHPAD, naturalScroll = true, density = 2.0f, pointerAcceleration = true)
+    fastCtrl.onTouch(VirtualTouchpadController.TouchAction.DOWN, 0, 0L, listOf(VirtualTouchpadController.TouchPoint(0, 400f, 400f)))
+    fastCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 16L, listOf(VirtualTouchpadController.TouchPoint(0, 420f, 400f)))
+    val fastStartX = fastPc.cursorX
+    fastCtrl.onTouch(VirtualTouchpadController.TouchAction.MOVE, 0, 36L, listOf(VirtualTouchpadController.TouchPoint(0, 500f, 400f)))
+    val fastMoved = fastPc.cursorX - fastStartX
+
+    assertTrue("Expected fast flick ($fastMoved) > slow precision slide ($slowMoved)", fastMoved > slowMoved)
+  }
 }

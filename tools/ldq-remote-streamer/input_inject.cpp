@@ -2,6 +2,7 @@
 #include "protocol.hpp"
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <objbase.h>
 #include <oleauto.h>
 #include <oleacc.h>
@@ -271,11 +272,31 @@ struct ActiveTouchSlot {
 
 struct TouchInjectionState {
   std::mutex mu;
+  std::atomic<bool> has_active_slots{false};
+  std::atomic<bool> touch_cursor_suppressed{false};
   bool initialized = false;
   std::wstring initialized_desktop;
+  int64_t last_init_attempt_ms = 0;
+  int64_t last_error_log_ms = 0;
+  int64_t last_client_event_ms = 0;
+  int64_t last_inject_ok_ms = 0;
+  uint32_t suppressed_error_logs = 0;
+  DesktopRect last_rect{};
+  bool has_last_rect = false;
   std::array<ActiveTouchSlot, kMaxTouchSlots> slots{};
   bool winlogon_mouse_down = false;
   uint8_t winlogon_pointer_id = 0;
+
+  void refresh_active_flag_locked() {
+    bool any = false;
+    for (const auto& s : slots) {
+      if (s.active) {
+        any = true;
+        break;
+      }
+    }
+    has_active_slots.store(any, std::memory_order_release);
+  }
 };
 
 TouchInjectionState g_touch_state;
@@ -294,26 +315,552 @@ bool resolve_touch_api(InitializeTouchInjectionFn& out_init, InjectTouchInputFn&
   return out_init != nullptr && out_inject != nullptr;
 }
 
+using CreateSyntheticPointerDeviceFn =
+    HSYNTHETICPOINTERDEVICE(WINAPI*)(POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
+using InjectSyntheticPointerInputFn =
+    BOOL(WINAPI*)(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO* pointerInfo, UINT32 count);
+using DestroySyntheticPointerDeviceFn = VOID(WINAPI*)(HSYNTHETICPOINTERDEVICE device);
+
+bool resolve_pen_api(
+    CreateSyntheticPointerDeviceFn& out_create,
+    InjectSyntheticPointerInputFn& out_inject,
+    DestroySyntheticPointerDeviceFn& out_destroy) {
+  HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+  if (!user32) {
+    user32 = ::LoadLibraryW(L"user32.dll");
+  }
+  if (!user32) return false;
+  out_create = reinterpret_cast<CreateSyntheticPointerDeviceFn>(
+      ::GetProcAddress(user32, "CreateSyntheticPointerDevice"));
+  out_inject = reinterpret_cast<InjectSyntheticPointerInputFn>(
+      ::GetProcAddress(user32, "InjectSyntheticPointerInput"));
+  out_destroy = reinterpret_cast<DestroySyntheticPointerDeviceFn>(
+      ::GetProcAddress(user32, "DestroySyntheticPointerDevice"));
+  return out_create != nullptr && out_inject != nullptr && out_destroy != nullptr;
+}
+
+struct PenTrackState {
+  bool in_range = false;
+  bool in_contact = false;
+  bool inverted = false;
+  bool stroke_eraser = false;
+  LONG last_px = 0;
+  LONG last_py = 0;
+  uint8_t last_flags = 0;
+  uint16_t last_pressure = 0;
+  int8_t last_tilt_x = 0;
+  int8_t last_tilt_y = 0;
+  uint16_t last_rotation = 0;
+
+  void reset_tracking() {
+    in_range = false;
+    in_contact = false;
+    inverted = false;
+    stroke_eraser = false;
+    last_flags = 0;
+    last_pressure = 0;
+    last_tilt_x = 0;
+    last_tilt_y = 0;
+    last_rotation = 0;
+  }
+};
+
+struct PenTimestampClock {
+  bool initialized = false;
+  DWORD last_dw_time = 0;
+  bool has_last_client_ts = false;
+  uint32_t last_client_ts = 0;
+  int64_t last_host_steady_ms = 0;
+
+  void reset() {
+    initialized = false;
+    last_dw_time = 0;
+    has_last_client_ts = false;
+    last_client_ts = 0;
+    last_host_steady_ms = 0;
+  }
+
+  static DWORD nonzero_dw(DWORD v) {
+    return (v == 0) ? 1U : v;
+  }
+
+  DWORD advance_by(DWORD delta_ms) {
+    if (delta_ms == 0) delta_ms = 1;
+    DWORD next = last_dw_time + delta_ms;
+    if (next == 0) next = 1;
+    last_dw_time = next;
+    return next;
+  }
+
+  // Assigns strictly increasing non-zero Win32 dwTime values to every injected PT_PEN frame,
+  // using a 1ms soft phase-locked loop (PLL) that preserves the client's hardware digitizer
+  // cadence across network bursts while keeping dwTime tightly aligned to host wall time so
+  // win32k / DirectInk wet-ink prediction never divides by dt=0/1ms or extrapolates across lag.
+  void assign_event_timestamps(
+      std::vector<POINTER_TYPE_INFO>& frames,
+      bool has_client_ts,
+      uint32_t client_ts,
+      DWORD host_tick_ms,
+      int64_t host_steady_ms,
+      uint8_t phase) {
+    if (frames.empty()) return;
+    const DWORD min_step = (phase == PEN_PHASE_MOVE) ? 6U : 1U;
+    const DWORD safe_host = nonzero_dw(host_tick_ms);
+    const bool idle_gap =
+        !initialized || (last_host_steady_ms > 0 && (host_steady_ms - last_host_steady_ms) > 500);
+
+    DWORD first_ts = 0;
+    if (!initialized) {
+      first_ts = safe_host;
+      initialized = true;
+    } else if (idle_gap || phase == PEN_PHASE_DOWN) {
+      // Re-anchor cleanly at every stroke start (or after idle) so accumulated drift starts at 0ms.
+      const int32_t forward = static_cast<int32_t>(safe_host - last_dw_time);
+      first_ts = (forward >= static_cast<int32_t>(min_step))
+                     ? safe_host
+                     : nonzero_dw(last_dw_time + min_step);
+    } else if (has_client_ts && has_last_client_ts) {
+      const int32_t raw_dt = static_cast<int32_t>(client_ts - last_client_ts);
+      DWORD step = (phase == PEN_PHASE_MOVE) ? 8U : min_step;
+      if (raw_dt > 0 && raw_dt <= 250) {
+        step = std::max<DWORD>(min_step, static_cast<DWORD>(raw_dt));
+      } else if (raw_dt > 250 && raw_dt <= 500) {
+        step = static_cast<DWORD>(raw_dt);
+      } else {
+        const int32_t host_dt = static_cast<int32_t>(safe_host - last_dw_time);
+        if (host_dt >= static_cast<int32_t>(min_step) && host_dt <= 250) {
+          step = static_cast<DWORD>(host_dt);
+        }
+      }
+      // Soft PLL against host 1ms clock: nudge step gently (never below min_step) so sample
+      // timestamps never lead or lag wall-clock by enough to trigger backward/forward spikes.
+      const DWORD projected = nonzero_dw(last_dw_time + step);
+      const int32_t lead_ms = static_cast<int32_t>(projected - safe_host);
+      if (lead_ms > 20) {
+        const DWORD trim = std::min<DWORD>(2U, static_cast<DWORD>(lead_ms / 15));
+        const DWORD nudged = (step > min_step + trim) ? (step - trim) : min_step;
+        first_ts = nonzero_dw(last_dw_time + nudged);
+      } else if (lead_ms < -400) {
+        const int32_t catchup = static_cast<int32_t>(safe_host - last_dw_time);
+        first_ts = (catchup >= static_cast<int32_t>(min_step))
+                       ? safe_host
+                       : nonzero_dw(last_dw_time + min_step);
+      } else if (lead_ms < -25) {
+        const DWORD boost = std::min<DWORD>(3U, static_cast<DWORD>((-lead_ms) / 15));
+        first_ts = nonzero_dw(last_dw_time + step + boost);
+      } else {
+        first_ts = projected;
+      }
+    } else {
+      const int32_t host_dt = static_cast<int32_t>(safe_host - last_dw_time);
+      first_ts = (host_dt >= static_cast<int32_t>(min_step))
+                     ? safe_host
+                     : nonzero_dw(last_dw_time + min_step);
+    }
+
+    last_dw_time = first_ts;
+    frames[0].penInfo.pointerInfo.dwTime = first_ts;
+    for (size_t i = 1; i < frames.size(); ++i) {
+      frames[i].penInfo.pointerInfo.dwTime = advance_by(1);
+    }
+    if (has_client_ts) {
+      has_last_client_ts = true;
+      last_client_ts = client_ts;
+    } else {
+      has_last_client_ts = false;
+    }
+    last_host_steady_ms = host_steady_ms;
+  }
+
+  DWORD next_for_keepalive(DWORD host_tick_ms, int64_t host_steady_ms) {
+    const DWORD safe_host = nonzero_dw(host_tick_ms);
+    if (!initialized) {
+      initialized = true;
+      last_dw_time = safe_host;
+      last_host_steady_ms = host_steady_ms;
+      return safe_host;
+    }
+    const int32_t host_dt = static_cast<int32_t>(safe_host - last_dw_time);
+    const DWORD chosen = (host_dt >= 1) ? safe_host : nonzero_dw(last_dw_time + 1U);
+    last_dw_time = chosen;
+    last_host_steady_ms = host_steady_ms;
+    return chosen;
+  }
+};
+
+struct PenInjectionState {
+  std::mutex mu;
+  std::atomic<bool> active_flag{false};
+  HSYNTHETICPOINTERDEVICE device = nullptr;
+  std::wstring initialized_desktop;
+  int64_t last_init_attempt_ms = 0;
+  int64_t last_error_log_ms = 0;
+  int64_t last_client_event_ms = 0;
+  int64_t last_inject_ok_ms = 0;
+  uint32_t suppressed_error_logs = 0;
+  uint32_t diag_logs_emitted = 0;
+  bool hover_enter_logged = false;
+  bool stroke_move_logged = false;
+  PenTrackState track{};
+  PenTimestampClock ts_clock{};
+  bool winlogon_mouse_down = false;
+
+  void refresh_active_flag_locked() {
+    active_flag.store(track.in_range || track.in_contact, std::memory_order_release);
+  }
+};
+
+PenInjectionState g_pen_state;
+
+void populate_pointer_pen_info(
+    POINTER_TYPE_INFO& pti,
+    LONG px,
+    LONG py,
+    DWORD pointer_flags,
+    uint8_t wire_flags,
+    uint16_t pressure,
+    int8_t tilt_x,
+    int8_t tilt_y,
+    uint16_t rotation) {
+  pti = {};
+  pti.type = PT_PEN;
+  pti.penInfo.pointerInfo.pointerType = PT_PEN;
+  pti.penInfo.pointerInfo.pointerId = 0;
+  pti.penInfo.pointerInfo.pointerFlags = pointer_flags;
+  pti.penInfo.pointerInfo.ptPixelLocation.x = px;
+  pti.penInfo.pointerInfo.ptPixelLocation.y = py;
+
+  const bool in_contact = (pointer_flags & POINTER_FLAG_INCONTACT) != 0;
+  const bool departing = (pointer_flags & POINTER_FLAG_INRANGE) == 0;
+
+  PEN_FLAGS pf = PEN_FLAG_NONE;
+  if (!departing) {
+    if ((wire_flags & PEN_WIRE_FLAG_BARREL) != 0) {
+      pf |= PEN_FLAG_BARREL;
+    }
+    if ((wire_flags & PEN_WIRE_FLAG_INVERTED) != 0) {
+      pf |= PEN_FLAG_INVERTED;
+    }
+    if (in_contact && (wire_flags & PEN_WIRE_FLAG_ERASER) != 0) {
+      pf |= PEN_FLAG_ERASER;
+    }
+  }
+  pti.penInfo.penFlags = pf;
+
+  PEN_MASK pm = PEN_MASK_NONE;
+  if (in_contact) {
+    pm |= PEN_MASK_PRESSURE;
+    pti.penInfo.pressure =
+        ((wire_flags & PEN_WIRE_FLAG_HAS_PRESSURE) != 0)
+            ? std::clamp<UINT32>(static_cast<UINT32>(pressure), 1U, 1024U)
+            : 512U;
+  }
+  if (!departing && (wire_flags & PEN_WIRE_FLAG_HAS_TILT) != 0) {
+    pm |= PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+    pti.penInfo.tiltX = std::clamp<INT32>(static_cast<INT32>(tilt_x), -90, 90);
+    pti.penInfo.tiltY = std::clamp<INT32>(static_cast<INT32>(tilt_y), -90, 90);
+  }
+  if (!departing && (wire_flags & PEN_WIRE_FLAG_HAS_ROTATION) != 0) {
+    pm |= PEN_MASK_ROTATION;
+    pti.penInfo.rotation = static_cast<UINT32>(rotation % 360U);
+  }
+  pti.penInfo.penMask = pm;
+}
+
+void plan_pen_transition(
+    PenTrackState& state,
+    const PenInputEvent& ev,
+    LONG px,
+    LONG py,
+    std::vector<POINTER_TYPE_INFO>& out_frames) {
+  out_frames.clear();
+  const bool want_inv = (ev.flags & PEN_WIRE_FLAG_INVERTED) != 0;
+  const bool want_eraser = (ev.flags & PEN_WIRE_FLAG_ERASER) != 0;
+
+  switch (ev.phase) {
+    case PEN_PHASE_HOVER: {
+      if (state.in_contact) {
+        POINTER_TYPE_INFO up_frame{};
+        populate_pointer_pen_info(
+            up_frame,
+            state.last_px,
+            state.last_py,
+            POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+            state.last_flags,
+            0,
+            state.last_tilt_x,
+            state.last_tilt_y,
+            state.last_rotation);
+        out_frames.push_back(up_frame);
+        state.in_contact = false;
+        state.in_range = true;
+      }
+      if (state.in_range && state.inverted != want_inv) {
+        POINTER_TYPE_INFO depart{};
+        populate_pointer_pen_info(
+            depart, state.last_px, state.last_py, POINTER_FLAG_UPDATE, 0, 0, 0, 0, 0);
+        out_frames.push_back(depart);
+        state.in_range = false;
+      }
+      state.last_px = px;
+      state.last_py = py;
+      state.last_flags = ev.flags;
+      state.inverted = want_inv;
+      state.stroke_eraser = want_eraser;
+      state.last_pressure = 0;
+      state.last_tilt_x = ev.tilt_x;
+      state.last_tilt_y = ev.tilt_y;
+      state.last_rotation = ev.rotation;
+      state.in_range = true;
+
+      POINTER_TYPE_INFO hover{};
+      populate_pointer_pen_info(
+          hover,
+          px,
+          py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+          ev.flags,
+          0,
+          ev.tilt_x,
+          ev.tilt_y,
+          ev.rotation);
+      out_frames.push_back(hover);
+      break;
+    }
+    case PEN_PHASE_DOWN: {
+      if (state.in_contact) {
+        uint8_t eff_flags = ev.flags;
+        if (state.inverted) {
+          eff_flags |= PEN_WIRE_FLAG_INVERTED;
+        } else {
+          eff_flags = static_cast<uint8_t>(eff_flags & ~PEN_WIRE_FLAG_INVERTED);
+        }
+        if (state.stroke_eraser) {
+          eff_flags |= PEN_WIRE_FLAG_ERASER;
+        } else {
+          eff_flags = static_cast<uint8_t>(eff_flags & ~PEN_WIRE_FLAG_ERASER);
+        }
+        state.last_px = px;
+        state.last_py = py;
+        state.last_flags = eff_flags;
+        state.last_pressure = ev.pressure;
+        state.last_tilt_x = ev.tilt_x;
+        state.last_tilt_y = ev.tilt_y;
+        state.last_rotation = ev.rotation;
+        POINTER_TYPE_INFO upd{};
+        populate_pointer_pen_info(
+            upd,
+            px,
+            py,
+            POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+            eff_flags,
+            ev.pressure,
+            ev.tilt_x,
+            ev.tilt_y,
+            ev.rotation);
+        out_frames.push_back(upd);
+        break;
+      }
+      if (state.in_range && state.inverted != want_inv) {
+        POINTER_TYPE_INFO depart{};
+        populate_pointer_pen_info(
+            depart, state.last_px, state.last_py, POINTER_FLAG_UPDATE, 0, 0, 0, 0, 0);
+        out_frames.push_back(depart);
+        state.in_range = false;
+      }
+      if (!state.in_range || state.last_px != px || state.last_py != py) {
+        // Ensure win32k sees the pen hovering at the touchdown coordinate before POINTER_FLAG_DOWN.
+        POINTER_TYPE_INFO pre_hover{};
+        populate_pointer_pen_info(
+            pre_hover,
+            px,
+            py,
+            POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+            ev.flags,
+            0,
+            ev.tilt_x,
+            ev.tilt_y,
+            ev.rotation);
+        out_frames.push_back(pre_hover);
+      }
+      state.last_px = px;
+      state.last_py = py;
+      state.last_flags = ev.flags;
+      state.inverted = want_inv;
+      state.stroke_eraser = want_eraser;
+      state.last_pressure = ev.pressure;
+      state.last_tilt_x = ev.tilt_x;
+      state.last_tilt_y = ev.tilt_y;
+      state.last_rotation = ev.rotation;
+      state.in_range = true;
+      state.in_contact = true;
+
+      POINTER_TYPE_INFO down{};
+      populate_pointer_pen_info(
+          down,
+          px,
+          py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+          ev.flags,
+          ev.pressure,
+          ev.tilt_x,
+          ev.tilt_y,
+          ev.rotation);
+      out_frames.push_back(down);
+      break;
+    }
+    case PEN_PHASE_MOVE: {
+      if (!state.in_contact) {
+        break;
+      }
+      // Keep inverted/eraser mode consistent for the active stroke; barrel, pressure, and tilt update live.
+      uint8_t eff_flags = ev.flags;
+      if (state.inverted) {
+        eff_flags |= PEN_WIRE_FLAG_INVERTED;
+      } else {
+        eff_flags = static_cast<uint8_t>(eff_flags & ~PEN_WIRE_FLAG_INVERTED);
+      }
+      if (state.stroke_eraser) {
+        eff_flags |= PEN_WIRE_FLAG_ERASER;
+      } else {
+        eff_flags = static_cast<uint8_t>(eff_flags & ~PEN_WIRE_FLAG_ERASER);
+      }
+      state.last_px = px;
+      state.last_py = py;
+      state.last_flags = eff_flags;
+      state.last_pressure = ev.pressure;
+      state.last_tilt_x = ev.tilt_x;
+      state.last_tilt_y = ev.tilt_y;
+      state.last_rotation = ev.rotation;
+
+      POINTER_TYPE_INFO mv{};
+      populate_pointer_pen_info(
+          mv,
+          px,
+          py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+          eff_flags,
+          ev.pressure,
+          ev.tilt_x,
+          ev.tilt_y,
+          ev.rotation);
+      out_frames.push_back(mv);
+      break;
+    }
+    case PEN_PHASE_UP: {
+      if (!state.in_contact) {
+        break;
+      }
+      // Keep UP coordinates aligned with the last contact sample and transition smoothly to hover range.
+      POINTER_TYPE_INFO up{};
+      populate_pointer_pen_info(
+          up,
+          state.last_px,
+          state.last_py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+          state.last_flags,
+          0,
+          state.last_tilt_x,
+          state.last_tilt_y,
+          state.last_rotation);
+      out_frames.push_back(up);
+      state.in_contact = false;
+      state.in_range = true;
+      state.last_pressure = 0;
+      break;
+    }
+    case PEN_PHASE_HOVER_EXIT: {
+      if (state.in_contact) {
+        POINTER_TYPE_INFO up{};
+        populate_pointer_pen_info(
+            up, state.last_px, state.last_py, POINTER_FLAG_UP, 0, 0, 0, 0, 0);
+        out_frames.push_back(up);
+      } else if (state.in_range) {
+        POINTER_TYPE_INFO depart{};
+        populate_pointer_pen_info(
+            depart, state.last_px, state.last_py, POINTER_FLAG_UPDATE, 0, 0, 0, 0, 0);
+        out_frames.push_back(depart);
+      }
+      state.reset_tracking();
+      break;
+    }
+    case PEN_PHASE_CANCEL:
+    default: {
+      if (state.in_contact) {
+        POINTER_TYPE_INFO cancel{};
+        populate_pointer_pen_info(
+            cancel,
+            state.last_px,
+            state.last_py,
+            POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+            0,
+            0,
+            0,
+            0,
+            0);
+        out_frames.push_back(cancel);
+      } else if (state.in_range) {
+        POINTER_TYPE_INFO cancel{};
+        populate_pointer_pen_info(
+            cancel,
+            state.last_px,
+            state.last_py,
+            POINTER_FLAG_UPDATE | POINTER_FLAG_CANCELED,
+            0,
+            0,
+            0,
+            0,
+            0);
+        out_frames.push_back(cancel);
+      }
+      state.reset_tracking();
+      break;
+    }
+  }
+}
+
 std::wstring current_thread_desktop_name() {
   return query_desktop_name(::GetThreadDesktop(::GetCurrentThreadId()));
 }
 
-void populate_pointer_touch_info(POINTER_TOUCH_INFO& info, UINT32 slot_id, LONG px, LONG py, DWORD flags, UINT32 pressure) {
+void populate_pointer_touch_info(
+    POINTER_TOUCH_INFO& info,
+    UINT32 slot_id,
+    LONG px,
+    LONG py,
+    DWORD flags,
+    UINT32 pressure,
+    const DesktopRect* bounds = nullptr) {
+  constexpr LONG kContactRadiusPx = 6;
   info = {};
   info.pointerInfo.pointerType = PT_TOUCH;
   info.pointerInfo.pointerId = slot_id;
   info.pointerInfo.pointerFlags = flags;
   info.pointerInfo.ptPixelLocation.x = px;
   info.pointerInfo.ptPixelLocation.y = py;
+  // Win32 InjectTouchInput strictly rejects non-zero ptPixelLocationRaw and rcContactRaw with ERROR_INVALID_PARAMETER (87).
   info.touchFlags = TOUCH_FLAG_NONE;
   info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
-  info.orientation = 0;
+  info.orientation = 90;
   info.pressure = pressure;
-  info.rcContact.left = px - 2;
-  info.rcContact.top = py - 2;
-  info.rcContact.right = px + 2;
-  info.rcContact.bottom = py + 2;
-  info.rcContactRaw = info.rcContact;
+  LONG left = px - kContactRadiusPx;
+  LONG top = py - kContactRadiusPx;
+  LONG right = px + kContactRadiusPx;
+  LONG bottom = py + kContactRadiusPx;
+  if (bounds && bounds->width > 0 && bounds->height > 0) {
+    const LONG min_x = bounds->left;
+    const LONG min_y = bounds->top;
+    const LONG max_x = bounds->left + bounds->width - 1;
+    const LONG max_y = bounds->top + bounds->height - 1;
+    left = std::clamp(left, min_x, max_x);
+    top = std::clamp(top, min_y, max_y);
+    right = std::clamp(right, left, max_x);
+    bottom = std::clamp(bottom, top, max_y);
+  }
+  info.rcContact.left = left;
+  info.rcContact.top = top;
+  info.rcContact.right = right;
+  info.rcContact.bottom = bottom;
 }
 
 bool is_winlogon_desktop_active_early() {
@@ -722,6 +1269,7 @@ INPUT build_absolute_mouse_move_input(
 }
 
 void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h) {
+  g_touch_state.touch_cursor_suppressed.store(false, std::memory_order_release);
   ensure_input_desktop();
   INPUT in = build_absolute_mouse_move_input(rect, x, y, stream_w, stream_h);
   send_tagged_input(1, &in);
@@ -735,6 +1283,7 @@ void inject_mouse_button(
     uint16_t y,
     uint32_t stream_w,
     uint32_t stream_h) {
+  g_touch_state.touch_cursor_suppressed.store(false, std::memory_order_release);
   ensure_input_desktop();
   LONG vx = 0, vy = 0;
   map_to_virtual_desktop(rect, x, y, stream_w, stream_h, vx, vy);
@@ -795,6 +1344,7 @@ void inject_mouse_button(
 }
 
 void inject_mouse_scroll(int16_t dx, int16_t dy) {
+  g_touch_state.touch_cursor_suppressed.store(false, std::memory_order_release);
   ensure_input_desktop();
   if (dy != 0) {
     INPUT in{};
@@ -840,6 +1390,251 @@ void inject_special_action(uint8_t action) {
   }
 }
 
+void inject_touch_frame_single_batch(
+    const DesktopRect& rect,
+    const TouchContactEvent* contacts,
+    size_t count,
+    uint32_t stream_w,
+    uint32_t stream_h,
+    InitializeTouchInjectionFn init_fn,
+    InjectTouchInputFn inject_fn) {
+  std::vector<POINTER_TOUCH_INFO> frame;
+  frame.reserve(kMaxTouchSlots);
+  {
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
+    const std::wstring desk_name = current_thread_desktop_name();
+    const bool desktop_changed =
+        !desk_name.empty() && _wcsicmp(desk_name.c_str(), g_touch_state.initialized_desktop.c_str()) != 0;
+    if (!g_touch_state.initialized || desktop_changed) {
+      const int64_t now_ms = steady_now_ms();
+      if (!desktop_changed && g_touch_state.last_init_attempt_ms > 0 &&
+          (now_ms - g_touch_state.last_init_attempt_ms) < 3000) {
+        return;
+      }
+      g_touch_state.last_init_attempt_ms = now_ms;
+      if (!init_fn(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_DEFAULT)) {
+        const DWORD init_err = ::GetLastError();
+        std::fprintf(stderr, "[touch] InitializeTouchInjection failed (err=%lu)\n", init_err);
+        return;
+      }
+      g_touch_state.initialized = true;
+      g_touch_state.initialized_desktop = desk_name;
+      g_touch_state.slots = {};
+      g_touch_state.refresh_active_flag_locked();
+    }
+
+    const int64_t now_ms = steady_now_ms();
+    g_touch_state.last_client_event_ms = now_ms;
+    g_touch_state.last_rect = rect;
+    g_touch_state.has_last_rect = true;
+
+    std::array<DWORD, kMaxTouchSlots> slot_flags{};
+    std::array<bool, kMaxTouchSlots> slot_release{};
+    for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+      if (g_touch_state.slots[s].active) {
+        slot_flags[s] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+      }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      const TouchContactEvent& ev = contacts[i];
+      int idx = -1;
+      for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+        if (g_touch_state.slots[s].active && g_touch_state.slots[s].remote_id == ev.id) {
+          idx = static_cast<int>(s);
+          break;
+        }
+      }
+      LONG px = 0, py = 0;
+      map_stream_point_to_screen_pixel(rect, ev.x, ev.y, stream_w, stream_h, px, py);
+
+      if (ev.phase == TOUCH_PHASE_DOWN) {
+        if (idx < 0) {
+          for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+            if (!g_touch_state.slots[s].active) {
+              idx = static_cast<int>(s);
+              break;
+            }
+          }
+          if (idx < 0) continue;
+          g_touch_state.slots[idx].active = true;
+          g_touch_state.slots[idx].remote_id = ev.id;
+          g_touch_state.slots[idx].px = px;
+          g_touch_state.slots[idx].py = py;
+          slot_flags[idx] = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        } else {
+          g_touch_state.slots[idx].px = px;
+          g_touch_state.slots[idx].py = py;
+          slot_flags[idx] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        }
+      } else if (ev.phase == TOUCH_PHASE_MOVE) {
+        // Only update already-active contacts; do not synthesize fresh DOWN from orphan MOVE packets.
+        if (idx >= 0) {
+          g_touch_state.slots[idx].px = px;
+          g_touch_state.slots[idx].py = py;
+          slot_flags[idx] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        }
+      } else if (ev.phase == TOUCH_PHASE_UP || ev.phase == TOUCH_PHASE_CANCEL) {
+        if (ev.phase == TOUCH_PHASE_CANCEL && ev.id == 0xFF) {
+          for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+            if (g_touch_state.slots[s].active) {
+              slot_flags[s] = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+              slot_release[s] = true;
+            }
+          }
+        } else if (idx >= 0) {
+          // Win32 InjectTouchInput requires UP/CANCEL coordinates to match the previous DOWN/UPDATE frame.
+          slot_flags[idx] = (ev.phase == TOUCH_PHASE_CANCEL)
+                                ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                                : POINTER_FLAG_UP;
+          slot_release[idx] = true;
+        }
+      }
+    }
+
+    for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+      if (slot_flags[s] == 0) continue;
+      POINTER_TOUCH_INFO info{};
+      const bool releasing = slot_release[s];
+      populate_pointer_touch_info(
+          info,
+          static_cast<UINT32>(s),
+          g_touch_state.slots[s].px,
+          g_touch_state.slots[s].py,
+          slot_flags[s],
+          releasing ? 0U : 512U,
+          &rect);
+      frame.push_back(info);
+      if (releasing) {
+        g_touch_state.slots[s] = {};
+      }
+    }
+    g_touch_state.refresh_active_flag_locked();
+  }
+
+  if (!frame.empty()) {
+    if (!inject_fn(static_cast<UINT32>(frame.size()), frame.data())) {
+      const DWORD err = ::GetLastError();
+      std::lock_guard<std::mutex> lk(g_touch_state.mu);
+      // Never blindly reset `initialized = false` on ERROR_INVALID_PARAMETER (87): repeatedly
+      // calling InitializeTouchInjection on every frame floods win32k/DWM and freezes the desktop.
+      g_touch_state.slots = {};
+      g_touch_state.refresh_active_flag_locked();
+      if (err == ERROR_NOT_READY || err == ERROR_INVALID_HANDLE) {
+        g_touch_state.initialized = false;
+      }
+      const int64_t now_ms = steady_now_ms();
+      if (g_touch_state.last_error_log_ms == 0 || (now_ms - g_touch_state.last_error_log_ms) >= 1000) {
+        std::fprintf(
+            stderr,
+            "[touch] InjectTouchInput failed (err=%lu, count=%zu, flags0=0x%lx, pt0=(%ld,%ld), suppressed=%u)\n",
+            err,
+            frame.size(),
+            frame[0].pointerInfo.pointerFlags,
+            frame[0].pointerInfo.ptPixelLocation.x,
+            frame[0].pointerInfo.ptPixelLocation.y,
+            g_touch_state.suppressed_error_logs);
+        g_touch_state.last_error_log_ms = now_ms;
+        g_touch_state.suppressed_error_logs = 0;
+      } else {
+        g_touch_state.suppressed_error_logs += 1;
+      }
+    } else {
+      std::lock_guard<std::mutex> lk(g_touch_state.mu);
+      g_touch_state.last_inject_ok_ms = steady_now_ms();
+    }
+  }
+}
+
+bool has_active_touch_contacts() {
+  return g_touch_state.has_active_slots.load(std::memory_order_acquire);
+}
+
+bool is_touch_cursor_suppressed() {
+  return g_touch_state.touch_cursor_suppressed.load(std::memory_order_acquire);
+}
+
+void tick_touch_keepalive() {
+  if (!has_active_touch_contacts()) return;
+  if (is_winlogon_desktop_active_early()) return;
+
+  InitializeTouchInjectionFn init_fn = nullptr;
+  InjectTouchInputFn inject_fn = nullptr;
+  if (!resolve_touch_api(init_fn, inject_fn)) return;
+
+  std::vector<POINTER_TOUCH_INFO> frame;
+  frame.reserve(kMaxTouchSlots);
+  bool stale_cancel = false;
+  {
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
+    if (!g_touch_state.initialized) {
+      g_touch_state.slots = {};
+      g_touch_state.refresh_active_flag_locked();
+      return;
+    }
+    const int64_t now_ms = steady_now_ms();
+    if (g_touch_state.last_client_event_ms > 0 && (now_ms - g_touch_state.last_client_event_ms) >= 15000) {
+      stale_cancel = true;
+    } else if (g_touch_state.last_inject_ok_ms > 0 && (now_ms - g_touch_state.last_inject_ok_ms) < 28) {
+      return;
+    }
+
+    const DesktopRect* bounds_ptr = g_touch_state.has_last_rect ? &g_touch_state.last_rect : nullptr;
+    for (size_t s = 0; s < kMaxTouchSlots; ++s) {
+      if (!g_touch_state.slots[s].active) continue;
+      POINTER_TOUCH_INFO info{};
+      const DWORD flags = stale_cancel
+                              ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                              : (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+      populate_pointer_touch_info(
+          info,
+          static_cast<UINT32>(s),
+          g_touch_state.slots[s].px,
+          g_touch_state.slots[s].py,
+          flags,
+          stale_cancel ? 0U : 512U,
+          bounds_ptr);
+      frame.push_back(info);
+      if (stale_cancel) {
+        g_touch_state.slots[s] = {};
+      }
+    }
+    if (stale_cancel) {
+      g_touch_state.refresh_active_flag_locked();
+    }
+  }
+
+  if (frame.empty()) {
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
+    g_touch_state.refresh_active_flag_locked();
+    return;
+  }
+
+  ensure_input_desktop();
+  if (inject_fn(static_cast<UINT32>(frame.size()), frame.data())) {
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
+    g_touch_state.last_inject_ok_ms = steady_now_ms();
+  } else {
+    const DWORD err = ::GetLastError();
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
+    g_touch_state.slots = {};
+    g_touch_state.refresh_active_flag_locked();
+    if (err == ERROR_NOT_READY || err == ERROR_INVALID_HANDLE) {
+      g_touch_state.initialized = false;
+    }
+    const int64_t now_ms = steady_now_ms();
+    if (g_touch_state.last_error_log_ms == 0 || (now_ms - g_touch_state.last_error_log_ms) >= 1000) {
+      std::fprintf(
+          stderr,
+          "[touch] keepalive InjectTouchInput failed (err=%lu, count=%zu, stale_cancel=%d)\n",
+          err,
+          frame.size(),
+          stale_cancel ? 1 : 0);
+      g_touch_state.last_error_log_ms = now_ms;
+    }
+  }
+}
+
 void inject_touch_frame(
     const DesktopRect& rect,
     const TouchContactEvent* contacts,
@@ -867,12 +1662,12 @@ void inject_touch_frame(
     if (target->phase == TOUCH_PHASE_DOWN) {
       g_touch_state.winlogon_mouse_down = true;
       g_touch_state.winlogon_pointer_id = target->id;
-      inject_mouse_button(rect, 0, true, target->x, target->y, stream_w, stream_h);
+      inject_mouse_button(rect, 1, true, target->x, target->y, stream_w, stream_h);
     } else if (target->phase == TOUCH_PHASE_MOVE && g_touch_state.winlogon_mouse_down) {
       inject_mouse_move(rect, target->x, target->y, stream_w, stream_h);
     } else if ((target->phase == TOUCH_PHASE_UP || target->phase == TOUCH_PHASE_CANCEL) &&
                g_touch_state.winlogon_mouse_down) {
-      inject_mouse_button(rect, 0, false, target->x, target->y, stream_w, stream_h);
+      inject_mouse_button(rect, 1, false, target->x, target->y, stream_w, stream_h);
       g_touch_state.winlogon_mouse_down = false;
     }
     return;
@@ -884,103 +1679,64 @@ void inject_touch_frame(
     return;
   }
 
-  std::vector<POINTER_TOUCH_INFO> frame;
-  frame.reserve(kMaxTouchSlots);
-  {
-    std::lock_guard<std::mutex> lk(g_touch_state.mu);
-    const std::wstring desk_name = current_thread_desktop_name();
-    if (!g_touch_state.initialized ||
-        (!desk_name.empty() && _wcsicmp(desk_name.c_str(), g_touch_state.initialized_desktop.c_str()) != 0)) {
-      if (!init_fn(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_DEFAULT)) {
-        return;
-      }
-      g_touch_state.initialized = true;
-      g_touch_state.initialized_desktop = desk_name;
-      g_touch_state.slots = {};
-    }
+  // Mark native touch pointer mode active BEFORE InjectTouchInput triggers Windows CURSOR_SUPPRESSED,
+  // so DxgiCapturer does not invoke AttachThreadInput cursor probing (which synthesizes WM_MOUSEMOVE
+  // and dismisses Chromium/Edge touch selection handles and quick menus ~500ms after WM_POINTERUP).
+  g_touch_state.touch_cursor_suppressed.store(true, std::memory_order_release);
 
-    std::array<DWORD, kMaxTouchSlots> slot_flags{};
-    std::array<bool, kMaxTouchSlots> slot_release{};
-    for (size_t s = 0; s < kMaxTouchSlots; ++s) {
-      if (g_touch_state.slots[s].active) {
-        slot_flags[s] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-      }
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-      const TouchContactEvent& ev = contacts[i];
-      int idx = -1;
-      for (size_t s = 0; s < kMaxTouchSlots; ++s) {
-        if (g_touch_state.slots[s].active && g_touch_state.slots[s].remote_id == ev.id) {
-          idx = static_cast<int>(s);
+  // If the same contact id appears multiple times in one packet (e.g. DOWN followed by MOVE/UP),
+  // split into sequential frames so each phase transition is delivered cleanly.
+  size_t batch_start = 0;
+  while (batch_start < count) {
+    size_t batch_end = batch_start + 1;
+    while (batch_end < count) {
+      bool duplicate_id = false;
+      for (size_t j = batch_start; j < batch_end; ++j) {
+        if (contacts[j].id == contacts[batch_end].id) {
+          duplicate_id = true;
           break;
         }
       }
-      LONG px = 0, py = 0;
-      map_stream_point_to_screen_pixel(rect, ev.x, ev.y, stream_w, stream_h, px, py);
-
-      if (ev.phase == TOUCH_PHASE_DOWN || (ev.phase == TOUCH_PHASE_MOVE && idx < 0)) {
-        if (idx < 0) {
-          for (size_t s = 0; s < kMaxTouchSlots; ++s) {
-            if (!g_touch_state.slots[s].active) {
-              idx = static_cast<int>(s);
-              break;
-            }
-          }
-          if (idx < 0) continue;
-          g_touch_state.slots[idx].active = true;
-          g_touch_state.slots[idx].remote_id = ev.id;
-          g_touch_state.slots[idx].px = px;
-          g_touch_state.slots[idx].py = py;
-          slot_flags[idx] = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-        } else {
-          g_touch_state.slots[idx].px = px;
-          g_touch_state.slots[idx].py = py;
-          slot_flags[idx] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-        }
-      } else if (ev.phase == TOUCH_PHASE_MOVE) {
-        if (idx >= 0) {
-          g_touch_state.slots[idx].px = px;
-          g_touch_state.slots[idx].py = py;
-          slot_flags[idx] = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-        }
-      } else if (ev.phase == TOUCH_PHASE_UP || ev.phase == TOUCH_PHASE_CANCEL) {
-        if (idx >= 0) {
-          g_touch_state.slots[idx].px = px;
-          g_touch_state.slots[idx].py = py;
-          slot_flags[idx] = (ev.phase == TOUCH_PHASE_CANCEL)
-                                ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
-                                : POINTER_FLAG_UP;
-          slot_release[idx] = true;
-        }
-      }
+      if (duplicate_id) break;
+      ++batch_end;
     }
+    inject_touch_frame_single_batch(
+        rect,
+        contacts + batch_start,
+        batch_end - batch_start,
+        stream_w,
+        stream_h,
+        init_fn,
+        inject_fn);
+    batch_start = batch_end;
+  }
+}
 
+void cancel_active_touch_contacts_keep_suppressed() {
+  std::vector<POINTER_TOUCH_INFO> cancel_frame;
+  {
+    std::lock_guard<std::mutex> lk(g_touch_state.mu);
     for (size_t s = 0; s < kMaxTouchSlots; ++s) {
-      if (slot_flags[s] == 0) continue;
+      if (!g_touch_state.slots[s].active) continue;
       POINTER_TOUCH_INFO info{};
-      const bool releasing = slot_release[s];
       populate_pointer_touch_info(
           info,
           static_cast<UINT32>(s),
           g_touch_state.slots[s].px,
           g_touch_state.slots[s].py,
-          slot_flags[s],
-          releasing ? 0U : 512U);
-      frame.push_back(info);
-      if (releasing) {
-        g_touch_state.slots[s] = {};
-      }
+          POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+          0U);
+      cancel_frame.push_back(info);
+      g_touch_state.slots[s] = {};
     }
+    g_touch_state.refresh_active_flag_locked();
   }
-
-  if (!frame.empty()) {
-    if (!inject_fn(static_cast<UINT32>(frame.size()), frame.data())) {
-      const DWORD err = ::GetLastError();
-      std::fprintf(stderr, "[touch] InjectTouchInput failed (err=%lu, count=%zu)\n", err, frame.size());
-      std::lock_guard<std::mutex> lk(g_touch_state.mu);
-      g_touch_state.initialized = false;
-      g_touch_state.slots = {};
+  if (!cancel_frame.empty() && !is_winlogon_desktop_active_early()) {
+    InitializeTouchInjectionFn init_fn = nullptr;
+    InjectTouchInputFn inject_fn = nullptr;
+    if (resolve_touch_api(init_fn, inject_fn)) {
+      ensure_input_desktop();
+      inject_fn(static_cast<UINT32>(cancel_frame.size()), cancel_frame.data());
     }
   }
 }
@@ -1003,6 +1759,8 @@ void reset_touch_injection() {
       g_touch_state.slots[s] = {};
     }
     g_touch_state.winlogon_mouse_down = false;
+    g_touch_state.touch_cursor_suppressed.store(false, std::memory_order_release);
+    g_touch_state.refresh_active_flag_locked();
   }
   if (!cancel_frame.empty() && !is_winlogon_desktop_active_early()) {
     InitializeTouchInjectionFn init_fn = nullptr;
@@ -1011,6 +1769,350 @@ void reset_touch_injection() {
       ensure_input_desktop();
       inject_fn(static_cast<UINT32>(cancel_frame.size()), cancel_frame.data());
     }
+  }
+}
+
+bool has_active_pen_state() {
+  return g_pen_state.active_flag.load(std::memory_order_acquire);
+}
+
+void inject_pen_event(
+    const DesktopRect& rect,
+    const PenInputEvent& ev,
+    uint32_t stream_w,
+    uint32_t stream_h) {
+  ensure_input_desktop();
+
+  if (is_winlogon_desktop_active_early()) {
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    if (ev.phase == PEN_PHASE_HOVER) {
+      inject_mouse_move(rect, ev.x, ev.y, stream_w, stream_h);
+    } else if (ev.phase == PEN_PHASE_DOWN) {
+      g_pen_state.winlogon_mouse_down = true;
+      inject_mouse_button(rect, 1, true, ev.x, ev.y, stream_w, stream_h);
+    } else if (ev.phase == PEN_PHASE_MOVE && g_pen_state.winlogon_mouse_down) {
+      inject_mouse_move(rect, ev.x, ev.y, stream_w, stream_h);
+    } else if ((ev.phase == PEN_PHASE_UP || ev.phase == PEN_PHASE_CANCEL || ev.phase == PEN_PHASE_HOVER_EXIT) &&
+               g_pen_state.winlogon_mouse_down) {
+      inject_mouse_button(rect, 1, false, ev.x, ev.y, stream_w, stream_h);
+      g_pen_state.winlogon_mouse_down = false;
+    }
+    return;
+  }
+
+  CreateSyntheticPointerDeviceFn create_fn = nullptr;
+  InjectSyntheticPointerInputFn inject_fn = nullptr;
+  DestroySyntheticPointerDeviceFn destroy_fn = nullptr;
+  if (!resolve_pen_api(create_fn, inject_fn, destroy_fn)) {
+    return;
+  }
+
+  // Suppress AttachThreadInput cursor probing during native PT_PEN injection (just like PT_TOUCH),
+  // while still allowing DXGI hardware pen cursor updates to stream cleanly.
+  g_touch_state.touch_cursor_suppressed.store(true, std::memory_order_release);
+  if (has_active_touch_contacts()) {
+    cancel_active_touch_contacts_keep_suppressed();
+  }
+
+  LONG px = 0, py = 0;
+  map_stream_point_to_screen_pixel(rect, ev.x, ev.y, stream_w, stream_h, px, py);
+
+  std::vector<POINTER_TYPE_INFO> frames;
+  frames.reserve(3);
+  HSYNTHETICPOINTERDEVICE dev = nullptr;
+  bool just_created = false;
+  bool should_log_diag = false;
+  {
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    const std::wstring desk_name = current_thread_desktop_name();
+    const bool desktop_changed =
+        g_pen_state.device != nullptr &&
+        !desk_name.empty() &&
+        _wcsicmp(desk_name.c_str(), g_pen_state.initialized_desktop.c_str()) != 0;
+    if (desktop_changed) {
+      destroy_fn(g_pen_state.device);
+      g_pen_state.device = nullptr;
+      g_pen_state.initialized_desktop.clear();
+      g_pen_state.track.reset_tracking();
+      g_pen_state.ts_clock.reset();
+      g_pen_state.refresh_active_flag_locked();
+    }
+    if (g_pen_state.device == nullptr) {
+      const int64_t now_ms = steady_now_ms();
+      if (!desktop_changed && g_pen_state.last_init_attempt_ms > 0 &&
+          (now_ms - g_pen_state.last_init_attempt_ms) < 3000) {
+        return;
+      }
+      g_pen_state.last_init_attempt_ms = now_ms;
+      HSYNTHETICPOINTERDEVICE created = create_fn(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+      if (!created) {
+        const DWORD init_err = ::GetLastError();
+        std::fprintf(stderr, "[pen] CreateSyntheticPointerDevice(PT_PEN) failed (err=%lu, desktop=%ls)\n",
+                     init_err,
+                     desk_name.empty() ? L"?" : desk_name.c_str());
+        std::fflush(stderr);
+        return;
+      }
+      std::fprintf(stderr, "[pen] CreateSyntheticPointerDevice(PT_PEN) ok (dev=0x%p, desktop=%ls)\n",
+                   created,
+                   desk_name.empty() ? L"?" : desk_name.c_str());
+      std::fflush(stderr);
+      g_pen_state.device = created;
+      g_pen_state.initialized_desktop = desk_name;
+      g_pen_state.track.reset_tracking();
+      g_pen_state.ts_clock.reset();
+      g_pen_state.refresh_active_flag_locked();
+      just_created = true;
+    }
+
+    dev = g_pen_state.device;
+    const int64_t now_steady_ms = steady_now_ms();
+    g_pen_state.last_client_event_ms = now_steady_ms;
+    const bool was_in_range = g_pen_state.track.in_range;
+    plan_pen_transition(g_pen_state.track, ev, px, py, frames);
+    if (!frames.empty()) {
+      g_pen_state.ts_clock.assign_event_timestamps(
+          frames,
+          ev.has_event_time,
+          ev.event_time_ms,
+          ::timeGetTime(),
+          now_steady_ms,
+          ev.phase);
+    }
+    g_pen_state.refresh_active_flag_locked();
+
+    if (ev.phase == PEN_PHASE_DOWN) {
+      g_pen_state.stroke_move_logged = false;
+      g_pen_state.hover_enter_logged = true;
+    } else if (ev.phase == PEN_PHASE_HOVER_EXIT || ev.phase == PEN_PHASE_CANCEL) {
+      g_pen_state.hover_enter_logged = false;
+      g_pen_state.stroke_move_logged = false;
+    }
+    if (g_pen_state.diag_logs_emitted < 80) {
+      if (ev.phase == PEN_PHASE_DOWN || ev.phase == PEN_PHASE_UP ||
+          ev.phase == PEN_PHASE_HOVER_EXIT || ev.phase == PEN_PHASE_CANCEL) {
+        should_log_diag = true;
+      } else if (ev.phase == PEN_PHASE_HOVER && (!was_in_range || !g_pen_state.hover_enter_logged)) {
+        g_pen_state.hover_enter_logged = true;
+        should_log_diag = true;
+      } else if (ev.phase == PEN_PHASE_MOVE && !g_pen_state.stroke_move_logged && !frames.empty()) {
+        g_pen_state.stroke_move_logged = true;
+        should_log_diag = true;
+      }
+      if (should_log_diag) {
+        g_pen_state.diag_logs_emitted += 1;
+      }
+    }
+  }
+
+  bool all_ok = true;
+  DWORD last_err = 0;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& frame = frames[i];
+    if (!inject_fn(dev, &frame, 1)) {
+      all_ok = false;
+      last_err = ::GetLastError();
+      const DWORD err = last_err;
+      std::lock_guard<std::mutex> lk(g_pen_state.mu);
+      g_pen_state.track.reset_tracking();
+      g_pen_state.refresh_active_flag_locked();
+      if ((err == ERROR_NOT_READY || err == ERROR_INVALID_HANDLE) && g_pen_state.device == dev) {
+        destroy_fn(g_pen_state.device);
+        g_pen_state.device = nullptr;
+        g_pen_state.initialized_desktop.clear();
+        g_pen_state.ts_clock.reset();
+      }
+      const int64_t now_ms = steady_now_ms();
+      if (g_pen_state.last_error_log_ms == 0 || (now_ms - g_pen_state.last_error_log_ms) >= 1000) {
+        std::fprintf(
+            stderr,
+            "[pen] InjectSyntheticPointerInput failed (err=%lu, phase=%u, flags=0x%lx, penFlags=0x%lx, pt=(%ld,%ld), suppressed=%u)\n",
+            err,
+            static_cast<unsigned>(ev.phase),
+            static_cast<unsigned long>(frame.penInfo.pointerInfo.pointerFlags),
+            static_cast<unsigned long>(frame.penInfo.penFlags),
+            frame.penInfo.pointerInfo.ptPixelLocation.x,
+            frame.penInfo.pointerInfo.ptPixelLocation.y,
+            g_pen_state.suppressed_error_logs);
+        std::fflush(stderr);
+        g_pen_state.last_error_log_ms = now_ms;
+        g_pen_state.suppressed_error_logs = 0;
+      } else {
+        g_pen_state.suppressed_error_logs += 1;
+      }
+      break;
+    } else {
+      std::lock_guard<std::mutex> lk(g_pen_state.mu);
+      g_pen_state.last_inject_ok_ms = steady_now_ms();
+      // When the synthetic pen VHF device was just created on a cold DOWN, pause briefly after
+      // the leading HOVER frame so win32k finishes binding the virtual pen before POINTER_FLAG_DOWN.
+      if (just_created && i + 1 < frames.size() &&
+          (frame.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) == 0 &&
+          (frames[i + 1].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_DOWN) != 0) {
+        ::Sleep(20);
+      }
+    }
+  }
+  if (should_log_diag) {
+    std::fprintf(
+        stderr,
+        "[pen] rx phase=%u flags=0x%02x stream=(%u,%u) px=(%ld,%ld) pres=%u tilt=(%d,%d) frames=%zu ok=%d err=%lu\n",
+        static_cast<unsigned>(ev.phase),
+        static_cast<unsigned>(ev.flags),
+        static_cast<unsigned>(ev.x),
+        static_cast<unsigned>(ev.y),
+        px,
+        py,
+        static_cast<unsigned>(ev.pressure),
+        static_cast<int>(ev.tilt_x),
+        static_cast<int>(ev.tilt_y),
+        frames.size(),
+        all_ok ? 1 : 0,
+        last_err);
+    std::fflush(stderr);
+  }
+}
+
+void tick_pen_keepalive() {
+  if (!has_active_pen_state()) return;
+  if (is_winlogon_desktop_active_early()) return;
+
+  CreateSyntheticPointerDeviceFn create_fn = nullptr;
+  InjectSyntheticPointerInputFn inject_fn = nullptr;
+  DestroySyntheticPointerDeviceFn destroy_fn = nullptr;
+  if (!resolve_pen_api(create_fn, inject_fn, destroy_fn)) return;
+
+  HSYNTHETICPOINTERDEVICE dev = nullptr;
+  POINTER_TYPE_INFO frame{};
+  bool have_frame = false;
+  bool stale_end = false;
+  {
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    if (!g_pen_state.device || (!g_pen_state.track.in_range && !g_pen_state.track.in_contact)) {
+      g_pen_state.track.reset_tracking();
+      g_pen_state.refresh_active_flag_locked();
+      return;
+    }
+    const int64_t now_ms = steady_now_ms();
+    const int64_t stale_limit_ms = g_pen_state.track.in_contact ? 15000 : 5000;
+    if (g_pen_state.last_client_event_ms > 0 &&
+        (now_ms - g_pen_state.last_client_event_ms) >= stale_limit_ms) {
+      stale_end = true;
+    } else if (g_pen_state.last_inject_ok_ms > 0 && (now_ms - g_pen_state.last_inject_ok_ms) < 120) {
+      // Keep PT_PEN keepalive at 120ms (empirically verified safe against timeout) so brief
+      // Wi-Fi jitter during active strokes never injects fake zero-velocity stationary samples.
+      return;
+    }
+
+    dev = g_pen_state.device;
+    if (stale_end) {
+      const DWORD flags = g_pen_state.track.in_contact
+                              ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                              : POINTER_FLAG_UPDATE;
+      populate_pointer_pen_info(
+          frame, g_pen_state.track.last_px, g_pen_state.track.last_py, flags, 0, 0, 0, 0, 0);
+      frame.penInfo.pointerInfo.dwTime = g_pen_state.ts_clock.next_for_keepalive(::timeGetTime(), now_ms);
+      g_pen_state.track.reset_tracking();
+      g_pen_state.refresh_active_flag_locked();
+      have_frame = true;
+    } else if (g_pen_state.track.in_contact) {
+      populate_pointer_pen_info(
+          frame,
+          g_pen_state.track.last_px,
+          g_pen_state.track.last_py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+          g_pen_state.track.last_flags,
+          g_pen_state.track.last_pressure,
+          g_pen_state.track.last_tilt_x,
+          g_pen_state.track.last_tilt_y,
+          g_pen_state.track.last_rotation);
+      frame.penInfo.pointerInfo.dwTime = g_pen_state.ts_clock.next_for_keepalive(::timeGetTime(), now_ms);
+      have_frame = true;
+    } else if (g_pen_state.track.in_range) {
+      populate_pointer_pen_info(
+          frame,
+          g_pen_state.track.last_px,
+          g_pen_state.track.last_py,
+          POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+          g_pen_state.track.last_flags,
+          0,
+          g_pen_state.track.last_tilt_x,
+          g_pen_state.track.last_tilt_y,
+          g_pen_state.track.last_rotation);
+      frame.penInfo.pointerInfo.dwTime = g_pen_state.ts_clock.next_for_keepalive(::timeGetTime(), now_ms);
+      have_frame = true;
+    }
+  }
+
+  if (!have_frame || !dev) return;
+
+  ensure_input_desktop();
+  if (inject_fn(dev, &frame, 1)) {
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    g_pen_state.last_inject_ok_ms = steady_now_ms();
+  } else {
+    const DWORD err = ::GetLastError();
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    g_pen_state.track.reset_tracking();
+    g_pen_state.refresh_active_flag_locked();
+    if ((err == ERROR_NOT_READY || err == ERROR_INVALID_HANDLE) && g_pen_state.device == dev) {
+      destroy_fn(g_pen_state.device);
+      g_pen_state.device = nullptr;
+      g_pen_state.initialized_desktop.clear();
+      g_pen_state.ts_clock.reset();
+    }
+    const int64_t now_ms = steady_now_ms();
+    if (g_pen_state.last_error_log_ms == 0 || (now_ms - g_pen_state.last_error_log_ms) >= 1000) {
+      std::fprintf(
+          stderr,
+          "[pen] keepalive InjectSyntheticPointerInput failed (err=%lu, stale_end=%d)\n",
+          err,
+          stale_end ? 1 : 0);
+      std::fflush(stderr);
+      g_pen_state.last_error_log_ms = now_ms;
+    }
+  }
+}
+
+void reset_pen_injection() {
+  CreateSyntheticPointerDeviceFn create_fn = nullptr;
+  InjectSyntheticPointerInputFn inject_fn = nullptr;
+  DestroySyntheticPointerDeviceFn destroy_fn = nullptr;
+  const bool has_api = resolve_pen_api(create_fn, inject_fn, destroy_fn);
+
+  HSYNTHETICPOINTERDEVICE dev_to_destroy = nullptr;
+  POINTER_TYPE_INFO cancel_frame{};
+  bool send_cancel = false;
+  {
+    std::lock_guard<std::mutex> lk(g_pen_state.mu);
+    dev_to_destroy = g_pen_state.device;
+    if (dev_to_destroy && (g_pen_state.track.in_contact || g_pen_state.track.in_range)) {
+      const DWORD flags = g_pen_state.track.in_contact
+                              ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                              : (POINTER_FLAG_UPDATE | POINTER_FLAG_CANCELED);
+      populate_pointer_pen_info(
+          cancel_frame, g_pen_state.track.last_px, g_pen_state.track.last_py, flags, 0, 0, 0, 0, 0);
+      cancel_frame.penInfo.pointerInfo.dwTime =
+          g_pen_state.ts_clock.next_for_keepalive(::timeGetTime(), steady_now_ms());
+      send_cancel = true;
+    }
+    g_pen_state.device = nullptr;
+    g_pen_state.initialized_desktop.clear();
+    g_pen_state.winlogon_mouse_down = false;
+    g_pen_state.diag_logs_emitted = 0;
+    g_pen_state.hover_enter_logged = false;
+    g_pen_state.stroke_move_logged = false;
+    g_pen_state.track.reset_tracking();
+    g_pen_state.ts_clock.reset();
+    g_pen_state.refresh_active_flag_locked();
+  }
+
+  if (dev_to_destroy && has_api) {
+    if (send_cancel && !is_winlogon_desktop_active_early()) {
+      ensure_input_desktop();
+      inject_fn(dev_to_destroy, &cancel_frame, 1);
+    }
+    destroy_fn(dev_to_destroy);
   }
 }
 
@@ -2128,7 +3230,233 @@ int run_touch_mapping_self_test() {
     return 1;
   }
 
+  POINTER_TOUCH_INFO edge_info{};
+  populate_pointer_touch_info(
+      edge_info,
+      0,
+      right_ext.left,
+      right_ext.top,
+      POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+      512U,
+      &right_ext);
+  if (edge_info.rcContact.left < right_ext.left ||
+      edge_info.rcContact.top < right_ext.top ||
+      edge_info.rcContact.right > right_ext.left + right_ext.width - 1 ||
+      edge_info.rcContact.bottom > right_ext.top + right_ext.height - 1 ||
+      edge_info.pointerInfo.ptPixelLocationRaw.x != 0 ||
+      edge_info.pointerInfo.ptPixelLocationRaw.y != 0 ||
+      edge_info.rcContactRaw.left != 0 ||
+      edge_info.rcContactRaw.top != 0 ||
+      edge_info.rcContactRaw.right != 0 ||
+      edge_info.rcContactRaw.bottom != 0) {
+    std::fprintf(stderr, "[touch-test] FAILED touch contact bounds clamp or non-zero raw fields\n");
+    return 1;
+  }
+
   std::printf("[touch-test] PASS extended monitor touch pixel mapping across right/left/top/bottom quadrants\n");
+  return 0;
+}
+
+int run_pen_mapping_self_test() {
+  CreateSyntheticPointerDeviceFn create_fn = nullptr;
+  InjectSyntheticPointerInputFn inject_fn = nullptr;
+  DestroySyntheticPointerDeviceFn destroy_fn = nullptr;
+  if (!resolve_pen_api(create_fn, inject_fn, destroy_fn)) {
+    std::fprintf(stderr, "[pen-test] FAILED user32 synthetic pointer APIs not exported\n");
+    return 1;
+  }
+
+  // 1. Verify full hover -> down -> move -> up (back to hover) -> inverted flip -> hover exit state machine.
+  PenTrackState st{};
+  std::vector<POINTER_TYPE_INFO> frames;
+
+  PenInputEvent hover_ev{};
+  hover_ev.phase = PEN_PHASE_HOVER;
+  hover_ev.flags = PEN_WIRE_FLAG_BARREL | PEN_WIRE_FLAG_HAS_TILT;
+  hover_ev.tilt_x = 24;
+  hover_ev.tilt_y = -18;
+  plan_pen_transition(st, hover_ev, 400, 300, frames);
+  if (frames.size() != 1 ||
+      frames[0].type != PT_PEN ||
+      frames[0].penInfo.pointerInfo.pointerType != PT_PEN ||
+      frames[0].penInfo.pointerInfo.pointerId != 0 ||
+      frames[0].penInfo.pointerInfo.pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE) ||
+      frames[0].penInfo.penFlags != PEN_FLAG_BARREL ||
+      frames[0].penInfo.penMask != (PEN_MASK_TILT_X | PEN_MASK_TILT_Y) ||
+      frames[0].penInfo.tiltX != 24 ||
+      frames[0].penInfo.tiltY != -18 ||
+      frames[0].penInfo.pressure != 0 ||
+      frames[0].penInfo.pointerInfo.ptPixelLocationRaw.x != 0 ||
+      frames[0].penInfo.pointerInfo.ptPixelLocationRaw.y != 0) {
+    std::fprintf(stderr, "[pen-test] FAILED hover enter frame validation\n");
+    return 1;
+  }
+
+  // 1a. Cold DOWN from idle emits leading hover enter + DOWN at the touchdown point.
+  {
+    PenTrackState cold{};
+    PenInputEvent cold_down{};
+    cold_down.phase = PEN_PHASE_DOWN;
+    cold_down.flags = PEN_WIRE_FLAG_HAS_PRESSURE;
+    cold_down.pressure = 500;
+    plan_pen_transition(cold, cold_down, 320, 240, frames);
+    if (frames.size() != 2 ||
+        frames[0].penInfo.pointerInfo.pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE) ||
+        frames[0].penInfo.pointerInfo.ptPixelLocation.x != 320 ||
+        frames[0].penInfo.pointerInfo.ptPixelLocation.y != 240 ||
+        frames[1].penInfo.pointerInfo.pointerFlags !=
+            (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN) ||
+        frames[1].penInfo.pressure != 500) {
+      std::fprintf(stderr, "[pen-test] FAILED cold down pre-hover frame validation\n");
+      return 1;
+    }
+  }
+
+  // 1b. Hover -> DOWN at jumped coordinate emits hover-move + DOWN; DOWN at same hover coordinate emits single DOWN.
+  PenInputEvent down_ev{};
+  down_ev.phase = PEN_PHASE_DOWN;
+  down_ev.flags = PEN_WIRE_FLAG_HAS_PRESSURE | PEN_WIRE_FLAG_HAS_TILT;
+  down_ev.pressure = 640;
+  down_ev.tilt_x = 12;
+  down_ev.tilt_y = 30;
+  plan_pen_transition(st, down_ev, 410, 305, frames);
+  if (frames.size() != 2 ||
+      frames[0].penInfo.pointerInfo.pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE) ||
+      frames[0].penInfo.pointerInfo.ptPixelLocation.x != 410 ||
+      frames[0].penInfo.pointerInfo.ptPixelLocation.y != 305 ||
+      frames[1].penInfo.pointerInfo.pointerFlags !=
+          (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN) ||
+      frames[1].penInfo.pressure != 640 ||
+      (frames[1].penInfo.penMask & PEN_MASK_PRESSURE) == 0 ||
+      !st.in_contact || !st.in_range) {
+    std::fprintf(stderr, "[pen-test] FAILED pen down frame validation\n");
+    return 1;
+  }
+
+  // Zero pressure during contact must clamp to >= 1 so Windows Ink apps still register feather-light strokes.
+  PenInputEvent move_ev{};
+  move_ev.phase = PEN_PHASE_MOVE;
+  move_ev.flags = PEN_WIRE_FLAG_HAS_PRESSURE | PEN_WIRE_FLAG_BARREL | PEN_WIRE_FLAG_INVERTED;
+  move_ev.pressure = 0;
+  plan_pen_transition(st, move_ev, 450, 320, frames);
+  if (frames.size() != 1 ||
+      frames[0].penInfo.pointerInfo.pointerFlags !=
+          (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE) ||
+      frames[0].penInfo.pressure != 1 ||
+      (frames[0].penInfo.penFlags & PEN_FLAG_BARREL) == 0 ||
+      (frames[0].penInfo.penFlags & PEN_FLAG_INVERTED) != 0) {
+    std::fprintf(stderr, "[pen-test] FAILED pen move pressure clamp / mid-stroke invert lock\n");
+    return 1;
+  }
+
+  // UP preserves last contact pixel location and returns smoothly to hover range.
+  PenInputEvent up_ev{};
+  up_ev.phase = PEN_PHASE_UP;
+  plan_pen_transition(st, up_ev, 999, 999, frames);
+  if (frames.size() != 1 ||
+      frames[0].penInfo.pointerInfo.pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_UP) ||
+      frames[0].penInfo.pointerInfo.ptPixelLocation.x != 450 ||
+      frames[0].penInfo.pointerInfo.ptPixelLocation.y != 320 ||
+      st.in_contact || !st.in_range) {
+    std::fprintf(stderr, "[pen-test] FAILED pen up -> hover transition\n");
+    return 1;
+  }
+
+  // Flipping to inverted eraser while hovering must emit clean depart + inverted hover enter.
+  PenInputEvent inv_hover{};
+  inv_hover.phase = PEN_PHASE_HOVER;
+  inv_hover.flags = PEN_WIRE_FLAG_INVERTED | PEN_WIRE_FLAG_ERASER;
+  plan_pen_transition(st, inv_hover, 460, 330, frames);
+  if (frames.size() != 2 ||
+      frames[0].penInfo.pointerInfo.pointerFlags != POINTER_FLAG_UPDATE ||
+      frames[0].penInfo.penFlags != PEN_FLAG_NONE ||
+      frames[1].penInfo.pointerInfo.pointerFlags != (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE) ||
+      frames[1].penInfo.penFlags != PEN_FLAG_INVERTED) {
+    std::fprintf(stderr, "[pen-test] FAILED inverted hover flip transition\n");
+    return 1;
+  }
+
+  // Inverted eraser contact at the same hover point emits a single DOWN with PEN_FLAG_INVERTED | PEN_FLAG_ERASER.
+  PenInputEvent eraser_down{};
+  eraser_down.phase = PEN_PHASE_DOWN;
+  eraser_down.flags = PEN_WIRE_FLAG_INVERTED | PEN_WIRE_FLAG_ERASER | PEN_WIRE_FLAG_HAS_PRESSURE;
+  eraser_down.pressure = 500;
+  plan_pen_transition(st, eraser_down, 460, 330, frames);
+  if (frames.size() != 1 ||
+      frames[0].penInfo.penFlags != (PEN_FLAG_INVERTED | PEN_FLAG_ERASER)) {
+    std::fprintf(stderr, "[pen-test] FAILED inverted eraser contact flags\n");
+    return 1;
+  }
+
+  // Hover exit while still in contact departs cleanly with POINTER_FLAG_UP.
+  PenInputEvent exit_ev{};
+  exit_ev.phase = PEN_PHASE_HOVER_EXIT;
+  plan_pen_transition(st, exit_ev, 0, 0, frames);
+  if (frames.size() != 1 ||
+      frames[0].penInfo.pointerInfo.pointerFlags != POINTER_FLAG_UP ||
+      st.in_contact || st.in_range) {
+    std::fprintf(stderr, "[pen-test] FAILED hover exit while in contact\n");
+    return 1;
+  }
+
+  // Orphan MOVE when not in contact emits nothing.
+  plan_pen_transition(st, move_ev, 500, 500, frames);
+  if (!frames.empty()) {
+    std::fprintf(stderr, "[pen-test] FAILED orphan move must be ignored\n");
+    return 1;
+  }
+
+  // 1c. Verify monotonic hardware dwTime clock preserves client spacing across 0ms bursts
+  //     and enforces >= 4ms spacing for legacy 12-byte clients without timestamps.
+  {
+    PenTimestampClock clk{};
+    std::vector<POINTER_TYPE_INFO> f2(2);
+    clk.assign_event_timestamps(f2, true, 10000, 50000, 1000, PEN_PHASE_DOWN);
+    if (f2[0].penInfo.pointerInfo.dwTime != 50000 || f2[1].penInfo.pointerInfo.dwTime != 50001) {
+      std::fprintf(stderr, "[pen-test] FAILED multi-frame initial dwTime assignment\n");
+      return 1;
+    }
+    std::vector<POINTER_TYPE_INFO> fm(1);
+    // Simulate 3 MOVE packets arriving in a 0ms host burst with 8ms Android hardware cadence.
+    clk.assign_event_timestamps(fm, true, 10008, 50001, 1001, PEN_PHASE_MOVE);
+    const DWORD t1 = fm[0].penInfo.pointerInfo.dwTime;
+    clk.assign_event_timestamps(fm, true, 10016, 50001, 1001, PEN_PHASE_MOVE);
+    const DWORD t2 = fm[0].penInfo.pointerInfo.dwTime;
+    clk.assign_event_timestamps(fm, true, 10024, 50001, 1001, PEN_PHASE_MOVE);
+    const DWORD t3 = fm[0].penInfo.pointerInfo.dwTime;
+    if (t1 != 50009 || t2 != 50017 || (t3 - t2) < 6 || (t3 - t2) > 8) {
+      std::fprintf(stderr, "[pen-test] FAILED burst hardware dwTime pacing: %lu %lu %lu\n", t1, t2, t3);
+      return 1;
+    }
+    // Even under heavy positive lead (> 250ms), soft PLL must never collapse MOVE dt below 6ms.
+    clk.assign_event_timestamps(fm, true, 10032, 49500, 1002, PEN_PHASE_MOVE);
+    const DWORD t4 = fm[0].penInfo.pointerInfo.dwTime;
+    if ((t4 - t3) < 6) {
+      std::fprintf(stderr, "[pen-test] FAILED soft PLL collapsed MOVE dt below 6ms: %lu\n", t4 - t3);
+      return 1;
+    }
+    // Legacy client without hardware timestamp still advances by >= 6ms per MOVE burst.
+    PenTimestampClock leg{};
+    leg.assign_event_timestamps(fm, false, 0, 60000, 2000, PEN_PHASE_DOWN);
+    leg.assign_event_timestamps(fm, false, 0, 60000, 2000, PEN_PHASE_MOVE);
+    const DWORD l1 = fm[0].penInfo.pointerInfo.dwTime;
+    leg.assign_event_timestamps(fm, false, 0, 60000, 2000, PEN_PHASE_MOVE);
+    const DWORD l2 = fm[0].penInfo.pointerInfo.dwTime;
+    if (l1 != 60006 || l2 != 60012) {
+      std::fprintf(stderr, "[pen-test] FAILED legacy burst dwTime pacing: %lu %lu\n", l1, l2);
+      return 1;
+    }
+  }
+
+  // 2. Non-intrusive CreateSyntheticPointerDevice + DestroySyntheticPointerDevice lifecycle check (zero input injected).
+  HSYNTHETICPOINTERDEVICE dev = create_fn(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+  if (!dev) {
+    std::fprintf(stderr, "[pen-test] FAILED CreateSyntheticPointerDevice(PT_PEN) err=%lu\n", ::GetLastError());
+    return 1;
+  }
+  destroy_fn(dev);
+
+  std::printf("[pen-test] PASS PT_PEN state transitions, pressure/tilt/barrel/eraser flags, and synthetic device lifecycle\n");
   return 0;
 }
 

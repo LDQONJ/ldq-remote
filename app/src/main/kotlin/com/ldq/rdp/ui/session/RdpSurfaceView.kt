@@ -24,7 +24,11 @@ import com.ldq.rdp.input.AndroidEdgeGestureDetector
 import com.ldq.rdp.input.DirectTouchBoundsFilter
 import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.input.RdpInputSessionBridge
+import com.ldq.rdp.input.RdpScancode
+import com.ldq.rdp.input.SynthesizedTouchPinchSession
 import com.ldq.rdp.input.VirtualTouchpadController
+import com.ldq.rdp.input.WindowsNativeStylusController
+import com.ldq.rdp.input.WindowsNativeTouchGestureRouter
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.rdp.DirectStreamProtocol
@@ -45,6 +49,8 @@ class RdpSurfaceView(
   private var pointerCaptureEnabled: Boolean,
   initialTouchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,
   initialNaturalScroll: Boolean = true,
+  initialThreeFingerDrag: Boolean = false,
+  initialPointerAcceleration: Boolean = false,
   private val onCaptureStateChanged: (Boolean) -> Unit,
   private val isOverlayPointBlocked: (Float, Float) -> Boolean = { _, _ -> false },
   private val onImeCommitText: (String) -> Unit = {},
@@ -63,9 +69,118 @@ class RdpSurfaceView(
   @Volatile private var viewOnlyMode: Boolean = false
   @Volatile private var tabletMultiTouchEnabled: Boolean = false
   @Volatile private var androidEdgeGesturesEnabled: Boolean = false
+  @Volatile private var windowsNativeTouchGesturesEnabled: Boolean = false
+  @Volatile private var windowsStreamNativePinchEnabled: Boolean = false
   @Volatile private var macOsHostMode: Boolean = false
   private val edgeGestureDetector = AndroidEdgeGestureDetector()
   private val touchBoundsFilter = DirectTouchBoundsFilter()
+  private val synthesizedPinchSession = SynthesizedTouchPinchSession()
+  private val windowsStylusController = WindowsNativeStylusController()
+  private var appSwitcherModifierHeld: RdpScancode? = null
+
+  private val windowsNativeTouchTickRunnable = object : Runnable {
+    override fun run() {
+      windowsNativeTouchRouter.onTick(SystemClock.uptimeMillis())
+    }
+  }
+
+  private val windowsNativeTouchRouter: WindowsNativeTouchGestureRouter = WindowsNativeTouchGestureRouter(
+    sink = object : WindowsNativeTouchGestureRouter.GestureSink {
+      override fun emitNativeTouchFrame(
+        action: WindowsNativeTouchGestureRouter.Action,
+        actionIndex: Int,
+        pointers: List<WindowsNativeTouchGestureRouter.PointerSample>,
+      ) {
+        if (viewOnlyMode || pointers.isEmpty()) return
+        val actionMasked = when (action) {
+          WindowsNativeTouchGestureRouter.Action.DOWN -> DirectTouchBoundsFilter.ACTION_DOWN
+          WindowsNativeTouchGestureRouter.Action.POINTER_DOWN -> DirectTouchBoundsFilter.ACTION_POINTER_DOWN
+          WindowsNativeTouchGestureRouter.Action.MOVE -> DirectTouchBoundsFilter.ACTION_MOVE
+          WindowsNativeTouchGestureRouter.Action.POINTER_UP -> DirectTouchBoundsFilter.ACTION_POINTER_UP
+          WindowsNativeTouchGestureRouter.Action.UP -> DirectTouchBoundsFilter.ACTION_UP
+          WindowsNativeTouchGestureRouter.Action.CANCEL -> DirectTouchBoundsFilter.ACTION_CANCEL
+        }
+        val rawPointers = pointers.map { DirectTouchBoundsFilter.RawPointer(it.id, it.xPx, it.yPx) }
+        val contacts = touchBoundsFilter.filterFrame(
+          actionMasked = actionMasked,
+          actionIndex = actionIndex.coerceIn(0, (rawPointers.size - 1).coerceAtLeast(0)),
+          pointers = rawPointers,
+          viewW = width,
+          viewH = height,
+          desktopW = pointerController.desktopWidth,
+          desktopH = pointerController.desktopHeight,
+        )
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+
+      override fun cancelActiveNativeContacts() {
+        val cancelContacts = touchBoundsFilter.cancelAllActiveContacts(
+          viewW = width,
+          viewH = height,
+          desktopW = pointerController.desktopWidth,
+          desktopH = pointerController.desktopHeight,
+        )
+        if (cancelContacts.isNotEmpty()) {
+          engine.sendTouchFrame(cancelContacts)
+        }
+      }
+
+      override fun triggerRightClickAt(viewXPx: Float, viewYPx: Float) {
+        if (viewOnlyMode) return
+        onBeforePointerInteraction()
+        val (rx, ry) = pointerController.moveAbsolute(viewXPx, viewYPx, width, height)
+        engine.sendPointerMove(rx, ry)
+        dispatchPointerButtonWithKeyboardSync(RdpMouseButton.RIGHT, isDown = true, x = rx, y = ry)
+        dispatchPointerButtonWithKeyboardSync(RdpMouseButton.RIGHT, isDown = false, x = rx, y = ry)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 双指轻点 -> 鼠标右键")
+      }
+
+      override fun emitWheelScrollAt(viewXPx: Float, viewYPx: Float, deltaX: Float, deltaY: Float) {
+        if (viewOnlyMode) return
+        onBeforePointerInteraction()
+        val (rx, ry) = pointerController.moveAbsolute(viewXPx, viewYPx, width, height)
+        engine.sendPointerMove(rx, ry)
+        engine.sendPointerScroll(deltaX, deltaY, rx, ry)
+      }
+
+      override fun onSystemGesture(gesture: WindowsNativeTouchGestureRouter.SystemGesture) {
+        if (viewOnlyMode) return
+        dispatchWindowsNativeGesture(gesture)
+      }
+
+      override fun onAppSwitcherBegin(forward: Boolean) {
+        if (viewOnlyMode) return
+        beginAppSwitcher(forward = forward, sourceTag = "WIN_TOUCH")
+      }
+
+      override fun onAppSwitcherStep(forward: Boolean) {
+        if (viewOnlyMode) return
+        stepAppSwitcher(forward = forward)
+      }
+
+      override fun onAppSwitcherEnd(cancel: Boolean) {
+        endAppSwitcher(cancel = cancel)
+      }
+
+      override fun onHaptic() {
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+      }
+
+      override fun scheduleTick(delayMs: Long) {
+        removeCallbacks(windowsNativeTouchTickRunnable)
+        postDelayed(windowsNativeTouchTickRunnable, delayMs.coerceAtLeast(1L))
+      }
+
+      override fun cancelTick() {
+        removeCallbacks(windowsNativeTouchTickRunnable)
+      }
+    },
+    gesturesEnabled = false,
+    naturalScroll = initialNaturalScroll,
+    density = resources.displayMetrics.density,
+  )
   private var imeInputEnabled: Boolean = false
   private var virtualPcKeyboardActive: Boolean = false
   private val anyOnScreenKeyboardActive: Boolean
@@ -104,6 +219,49 @@ class RdpSurfaceView(
         dispatchRemoteShortcut(shortcut)
       }
 
+      override fun appSwitcherBegin(forward: Boolean) {
+        if (viewOnlyMode) return
+        beginAppSwitcher(forward = forward, sourceTag = "TOUCHPAD")
+      }
+
+      override fun appSwitcherStep(forward: Boolean) {
+        if (viewOnlyMode) return
+        stepAppSwitcher(forward = forward)
+      }
+
+      override fun appSwitcherEnd(cancel: Boolean) {
+        endAppSwitcher(cancel = cancel)
+      }
+
+      override fun nativePinchBegin(centerX: Int, centerY: Int): Boolean {
+        if (viewOnlyMode || !windowsStreamNativePinchEnabled) return false
+        val contacts = synthesizedPinchSession.begin(
+          cursorX = centerX,
+          cursorY = centerY,
+          desktopWidth = pointerController.desktopWidth,
+          desktopHeight = pointerController.desktopHeight,
+        )
+        if (contacts.isEmpty()) return false
+        onBeforePointerInteraction()
+        engine.sendTouchFrame(contacts)
+        return true
+      }
+
+      override fun nativePinchUpdate(scaleFactor: Float) {
+        if (viewOnlyMode) return
+        val contacts = synthesizedPinchSession.update(scaleFactor)
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+
+      override fun nativePinchEnd(cancel: Boolean) {
+        val contacts = synthesizedPinchSession.end(cancel)
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+
       override fun haptic(cue: VirtualTouchpadController.HapticCue) {
         val feedback = when (cue) {
           VirtualTouchpadController.HapticCue.TAP_CLICK -> return
@@ -125,6 +283,8 @@ class RdpSurfaceView(
     touchInputMode = initialTouchInputMode,
     naturalScroll = initialNaturalScroll,
     density = resources.displayMetrics.density,
+    threeFingerDrag = initialThreeFingerDrag,
+    pointerAcceleration = initialPointerAcceleration,
   )
 
   init {
@@ -162,6 +322,7 @@ class RdpSurfaceView(
     Log.i("LdqPointer", "setCaptureSuspendedByOverlay=$suspended hasCapture=${hasPointerCapture()}")
     if (suspended) {
       clearPendingRecaptureState()
+      windowsStylusController.cancelIfActive()?.let { engine.sendPenEvent(it) }
       if (hasPointerCapture()) {
         releasePointerCapture()
       }
@@ -230,11 +391,23 @@ class RdpSurfaceView(
 
   fun isUserReleasedCapture(): Boolean = userReleasedPointerCapture
 
-  fun updateTouchConfig(mode: TouchInputMode, naturalScroll: Boolean) {
+  fun updateTouchConfig(
+    mode: TouchInputMode,
+    naturalScroll: Boolean,
+    threeFingerDrag: Boolean = touchpadController.threeFingerDrag,
+    pointerAcceleration: Boolean = touchpadController.pointerAcceleration,
+  ) {
     touchpadController.updateConfig(
       mode = mode,
       naturalScroll = naturalScroll,
       density = resources.displayMetrics.density,
+      threeFingerDrag = threeFingerDrag,
+      pointerAcceleration = pointerAcceleration,
+    )
+    windowsNativeTouchRouter.updateConfig(
+      gesturesEnabled = windowsNativeTouchGesturesEnabled,
+      density = resources.displayMetrics.density,
+      naturalScroll = naturalScroll,
     )
   }
 
@@ -242,13 +415,78 @@ class RdpSurfaceView(
     macOsHostMode = enabled
   }
 
+  fun setWindowsNativeTouchGesturesEnabled(enabled: Boolean) {
+    if (windowsNativeTouchGesturesEnabled != enabled) {
+      windowsNativeTouchGesturesEnabled = enabled
+      windowsNativeTouchRouter.updateConfig(
+        gesturesEnabled = enabled,
+        density = resources.displayMetrics.density,
+        naturalScroll = touchpadController.naturalScroll,
+      )
+      if (!enabled) {
+        endAppSwitcher(cancel = true)
+      }
+    }
+  }
+
+  fun setWindowsStreamNativePinchEnabled(enabled: Boolean) {
+    if (windowsStreamNativePinchEnabled != enabled) {
+      windowsStreamNativePinchEnabled = enabled
+      if (!enabled) {
+        val contacts = synthesizedPinchSession.end(cancel = true)
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+    }
+  }
+
+  fun setWindowsNativeStylusConfig(enabled: Boolean, sideButtonAsEraser: Boolean) {
+    val changed = windowsStylusController.enabled != enabled ||
+      windowsStylusController.sideButtonAsEraser != sideButtonAsEraser
+    val cancelEv = windowsStylusController.updateConfig(
+      enabled = enabled,
+      sideButtonAsEraser = sideButtonAsEraser,
+    )
+    if (changed) {
+      Log.i("LdqStylus", "config enabled=$enabled sideButtonAsEraser=$sideButtonAsEraser")
+    }
+    if (cancelEv != null) {
+      engine.sendPenEvent(cancelEv)
+    }
+  }
+
+  private fun resetAllGestureSessions(cancelNativeContacts: Boolean = true) {
+    touchpadController.reset()
+    windowsNativeTouchRouter.reset(cancelAppSwitcher = true)
+    endAppSwitcher(cancel = true)
+    val pinchCancel = synthesizedPinchSession.end(cancel = true)
+    if (pinchCancel.isNotEmpty()) {
+      engine.sendTouchFrame(pinchCancel)
+    }
+    edgeGestureDetector.reset()
+    if (cancelNativeContacts) {
+      windowsStylusController.cancelIfActive()?.let { engine.sendPenEvent(it) }
+      val activeCancel = touchBoundsFilter.cancelAllActiveContacts(
+        viewW = width,
+        viewH = height,
+        desktopW = pointerController.desktopWidth,
+        desktopH = pointerController.desktopHeight,
+      )
+      if (activeCancel.isNotEmpty()) {
+        engine.sendTouchFrame(activeCancel)
+      }
+    } else {
+      windowsStylusController.resetLocalState()
+      touchBoundsFilter.reset()
+    }
+  }
+
   fun setViewOnlyMode(enabled: Boolean) {
     if (viewOnlyMode != enabled) {
       viewOnlyMode = enabled
       if (enabled) {
-        touchpadController.reset()
-        edgeGestureDetector.reset()
-        touchBoundsFilter.reset()
+        resetAllGestureSessions(cancelNativeContacts = true)
         pendingTouchRecapture = false
         pendingMouseRecapture = false
         suppressReleasedMouseAction = false
@@ -273,9 +511,7 @@ class RdpSurfaceView(
   fun setTabletMultiTouchMode(enabled: Boolean) {
     if (tabletMultiTouchEnabled != enabled) {
       tabletMultiTouchEnabled = enabled
-      touchpadController.reset()
-      edgeGestureDetector.reset()
-      touchBoundsFilter.reset()
+      resetAllGestureSessions(cancelNativeContacts = true)
       pendingTouchRecapture = false
     }
   }
@@ -524,12 +760,12 @@ class RdpSurfaceView(
   }
 
   override fun surfaceDestroyed(holder: SurfaceHolder) {
-    touchpadController.reset()
+    resetAllGestureSessions(cancelNativeContacts = true)
     engine.detachSurface(holder.surface)
   }
 
   override fun onDetachedFromWindow() {
-    touchpadController.reset()
+    resetAllGestureSessions(cancelNativeContacts = true)
     super.onDetachedFromWindow()
   }
 
@@ -539,7 +775,7 @@ class RdpSurfaceView(
       suppressReleasedMouseAction = false
       pendingMouseRecapture = false
       pendingTouchRecapture = false
-      touchpadController.reset()
+      resetAllGestureSessions(cancelNativeContacts = true)
     }
   }
 
@@ -608,6 +844,9 @@ class RdpSurfaceView(
 
   override fun onCapturedPointer(view: View, event: MotionEvent): Boolean {
     if (viewOnlyMode) return true
+    if (windowsStylusController.enabled && findStylusPointerIndex(event) >= 0) {
+      return false
+    }
     onPointerInputSourceChanged(false)
     when (event.actionMasked) {
       MotionEvent.ACTION_MOVE,
@@ -652,8 +891,213 @@ class RdpSurfaceView(
     return super.onTrackballEvent(event)
   }
 
+  private fun isStylusToolType(toolType: Int): Boolean =
+    toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+
+  private fun findStylusPointerIndex(event: MotionEvent): Int {
+    if (event.pointerCount <= 0) return -1
+    val actionIdx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+    if (isStylusToolType(event.getToolType(actionIdx))) return actionIdx
+    for (i in 0 until event.pointerCount) {
+      if (isStylusToolType(event.getToolType(i))) return i
+    }
+    return if (
+      event.isFromSource(InputDevice.SOURCE_STYLUS) &&
+      !event.isFromSource(InputDevice.SOURCE_MOUSE)
+    ) {
+      actionIdx
+    } else {
+      -1
+    }
+  }
+
+  private fun isStylusBarrelPressed(event: MotionEvent): Boolean {
+    val bs = event.buttonState
+    return (bs and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY)) != 0
+  }
+
+  private fun buildStylusSample(
+    event: MotionEvent,
+    pointerIndex: Int,
+    historyPos: Int = -1,
+    xOffsetPx: Float = 0f,
+    yOffsetPx: Float = 0f,
+  ): WindowsNativeStylusController.StylusSample {
+    val isEraser = event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_ERASER
+    val barrel = isStylusBarrelPressed(event)
+    return if (historyPos >= 0) {
+      WindowsNativeStylusController.StylusSample(
+        xPx = event.getHistoricalX(pointerIndex, historyPos) + xOffsetPx,
+        yPx = event.getHistoricalY(pointerIndex, historyPos) + yOffsetPx,
+        pressure = event.getHistoricalPressure(pointerIndex, historyPos),
+        tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyPos),
+        orientationRad = event.getHistoricalOrientation(pointerIndex, historyPos),
+        barrelPressed = barrel,
+        isHardwareEraser = isEraser,
+        eventTimeMs = event.getHistoricalEventTime(historyPos),
+        isHistorical = true,
+      )
+    } else {
+      WindowsNativeStylusController.StylusSample(
+        xPx = event.getX(pointerIndex) + xOffsetPx,
+        yPx = event.getY(pointerIndex) + yOffsetPx,
+        pressure = event.getPressure(pointerIndex),
+        tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
+        orientationRad = event.getOrientation(pointerIndex),
+        barrelPressed = barrel,
+        isHardwareEraser = isEraser,
+        eventTimeMs = event.eventTime,
+        isHistorical = false,
+      )
+    }
+  }
+
+  private fun cancelFingerGesturesForStylus() {
+    pendingTouchRecapture = false
+    touchpadController.reset()
+    windowsNativeTouchRouter.reset(cancelAppSwitcher = true)
+    endAppSwitcher(cancel = true)
+    val pinchCancel = synthesizedPinchSession.end(cancel = true)
+    if (pinchCancel.isNotEmpty()) {
+      engine.sendTouchFrame(pinchCancel)
+    }
+    edgeGestureDetector.reset()
+    val activeCancel = touchBoundsFilter.cancelAllActiveContacts(
+      viewW = width,
+      viewH = height,
+      desktopW = pointerController.desktopWidth,
+      desktopH = pointerController.desktopHeight,
+    )
+    if (activeCancel.isNotEmpty()) {
+      engine.sendTouchFrame(activeCancel)
+    }
+  }
+
+  /**
+   * Activity-level entry point called from [RemoteSessionActivity.dispatchGenericMotionEvent] so
+   * S Pen hover (`ACTION_HOVER_ENTER/MOVE/EXIT`) and hover side-button events bypass Jetpack
+   * Compose's `AndroidComposeView` hover consumption while still honoring Compose overlays.
+   */
+  fun dispatchActivityStylusGenericMotionEvent(windowEvent: MotionEvent): Boolean {
+    if (!windowsStylusController.enabled || !isAttachedToWindow || width <= 0 || height <= 0) {
+      return false
+    }
+    val idx = findStylusPointerIndex(windowEvent)
+    if (idx < 0) return false
+    val action = when (windowEvent.actionMasked) {
+      MotionEvent.ACTION_HOVER_ENTER -> WindowsNativeStylusController.StylusAction.HOVER_ENTER
+      MotionEvent.ACTION_HOVER_MOVE,
+      MotionEvent.ACTION_BUTTON_PRESS,
+      MotionEvent.ACTION_BUTTON_RELEASE -> WindowsNativeStylusController.StylusAction.HOVER_MOVE
+      MotionEvent.ACTION_HOVER_EXIT -> WindowsNativeStylusController.StylusAction.HOVER_EXIT
+      else -> return false
+    }
+    if (viewOnlyMode) return action != WindowsNativeStylusController.StylusAction.HOVER_EXIT
+    if (captureSuspendedByOverlay) {
+      windowsStylusController.cancelIfActive()?.let { engine.sendPenEvent(it) }
+      return false
+    }
+    getLocationInWindow(windowLocation)
+    val windowX = windowEvent.getX(idx)
+    val windowY = windowEvent.getY(idx)
+    val localX = windowX - windowLocation[0]
+    val localY = windowY - windowLocation[1]
+    if (action != WindowsNativeStylusController.StylusAction.HOVER_EXIT) {
+      val overOverlay = isOverlayPointBlocked(windowX, windowY)
+      val outsideCanvas = localX < 0f || localX >= width || localY < 0f || localY >= height
+      if (overOverlay || outsideCanvas) {
+        windowsStylusController.exitHoverIfHovering()?.let { engine.sendPenEvent(it) }
+        return false
+      }
+      cancelFingerGesturesForStylus()
+      onPointerInputSourceChanged(false)
+    }
+    val wasActive = windowsStylusController.isStylusActive()
+    val sample = buildStylusSample(
+      event = windowEvent,
+      pointerIndex = idx,
+      xOffsetPx = -windowLocation[0].toFloat(),
+      yOffsetPx = -windowLocation[1].toFloat(),
+    )
+    windowsStylusController.onStylusEvent(
+      action = action,
+      sample = sample,
+      viewW = width,
+      viewH = height,
+      desktopW = pointerController.desktopWidth,
+      desktopH = pointerController.desktopHeight,
+    )?.let { penEv ->
+      if (!wasActive || action == WindowsNativeStylusController.StylusAction.HOVER_EXIT) {
+        Log.i(
+          "LdqStylus",
+          "hover action=$action phase=${penEv.phase} flags=0x${penEv.flags.toString(16)} pt=(${penEv.x},${penEv.y}) tilt=(${penEv.tiltX},${penEv.tiltY})",
+        )
+      }
+      engine.sendPenEvent(penEv)
+    }
+    return action != WindowsNativeStylusController.StylusAction.HOVER_EXIT
+  }
+
+  private fun handleStylusHoverOrButtonEvent(event: MotionEvent): Boolean {
+    if (!windowsStylusController.enabled) return false
+    val idx = findStylusPointerIndex(event)
+    if (idx < 0) return false
+    if (viewOnlyMode) return true
+    if (captureSuspendedByOverlay) {
+      windowsStylusController.cancelIfActive()?.let { engine.sendPenEvent(it) }
+      return false
+    }
+    val localX = event.getX(idx)
+    val localY = event.getY(idx)
+    if (event.actionMasked != MotionEvent.ACTION_HOVER_EXIT && isPointInOverlay(localX, localY)) {
+      windowsStylusController.exitHoverIfHovering()?.let { engine.sendPenEvent(it) }
+      return false
+    }
+    val action = when (event.actionMasked) {
+      MotionEvent.ACTION_HOVER_ENTER -> WindowsNativeStylusController.StylusAction.HOVER_ENTER
+      MotionEvent.ACTION_HOVER_MOVE,
+      MotionEvent.ACTION_BUTTON_PRESS,
+      MotionEvent.ACTION_BUTTON_RELEASE -> WindowsNativeStylusController.StylusAction.HOVER_MOVE
+      MotionEvent.ACTION_HOVER_EXIT -> WindowsNativeStylusController.StylusAction.HOVER_EXIT
+      else -> return false
+    }
+    if (action != WindowsNativeStylusController.StylusAction.HOVER_EXIT) {
+      cancelFingerGesturesForStylus()
+      onPointerInputSourceChanged(false)
+    }
+    val wasActive = windowsStylusController.isStylusActive()
+    val sample = buildStylusSample(event, idx)
+    windowsStylusController.onStylusEvent(
+      action = action,
+      sample = sample,
+      viewW = width,
+      viewH = height,
+      desktopW = pointerController.desktopWidth,
+      desktopH = pointerController.desktopHeight,
+    )?.let { penEv ->
+      if (!wasActive || action == WindowsNativeStylusController.StylusAction.HOVER_EXIT) {
+        Log.i(
+          "LdqStylus",
+          "viewHover action=$action phase=${penEv.phase} flags=0x${penEv.flags.toString(16)} pt=(${penEv.x},${penEv.y})",
+        )
+      }
+      engine.sendPenEvent(penEv)
+    }
+    return true
+  }
+
+  override fun onHoverEvent(event: MotionEvent): Boolean {
+    if (handleStylusHoverOrButtonEvent(event)) {
+      return true
+    }
+    return super.onHoverEvent(event)
+  }
+
   override fun onGenericMotionEvent(event: MotionEvent): Boolean {
     if (viewOnlyMode) return true
+    if (handleStylusHoverOrButtonEvent(event)) {
+      return true
+    }
     if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
       return super.onGenericMotionEvent(event)
     }
@@ -728,6 +1172,99 @@ class RdpSurfaceView(
       }
       return true
     }
+
+    if (windowsStylusController.enabled) {
+      val stylusIdx = findStylusPointerIndex(event)
+      if (stylusIdx >= 0) {
+        pendingTouchRecapture = false
+        val actionMasked = event.actionMasked
+        if (actionMasked == MotionEvent.ACTION_DOWN ||
+          (actionMasked == MotionEvent.ACTION_POINTER_DOWN && event.actionIndex == stylusIdx)
+        ) {
+          parent?.requestDisallowInterceptTouchEvent(true)
+          cancelFingerGesturesForStylus()
+          onPointerInputSourceChanged(false)
+          onBeforePointerInteraction()
+          RdpInputSessionBridge.notifyPointerInteraction()
+          requestFocus()
+        }
+        when (actionMasked) {
+          MotionEvent.ACTION_DOWN,
+          MotionEvent.ACTION_POINTER_DOWN -> {
+            if (actionMasked == MotionEvent.ACTION_DOWN || event.actionIndex == stylusIdx) {
+              val sample = buildStylusSample(event, stylusIdx)
+              windowsStylusController.onStylusEvent(
+                action = WindowsNativeStylusController.StylusAction.DOWN,
+                sample = sample,
+                viewW = width,
+                viewH = height,
+                desktopW = pointerController.desktopWidth,
+                desktopH = pointerController.desktopHeight,
+              )?.let { penEv ->
+                Log.i(
+                  "LdqStylus",
+                  "touch DOWN tool=${event.getToolType(stylusIdx)} bs=0x${event.buttonState.toString(16)} pt=(${penEv.x},${penEv.y}) pres=${penEv.pressure} tilt=(${penEv.tiltX},${penEv.tiltY}) flags=0x${penEv.flags.toString(16)}",
+                )
+                engine.sendPenEvent(penEv)
+              }
+            }
+          }
+          MotionEvent.ACTION_MOVE -> {
+            for (h in 0 until event.historySize) {
+              val histSample = buildStylusSample(event, stylusIdx, historyPos = h)
+              windowsStylusController.onStylusEvent(
+                action = WindowsNativeStylusController.StylusAction.MOVE,
+                sample = histSample,
+                viewW = width,
+                viewH = height,
+                desktopW = pointerController.desktopWidth,
+                desktopH = pointerController.desktopHeight,
+              )?.let { engine.sendPenEvent(it) }
+            }
+            val curSample = buildStylusSample(event, stylusIdx)
+            windowsStylusController.onStylusEvent(
+              action = WindowsNativeStylusController.StylusAction.MOVE,
+              sample = curSample,
+              viewW = width,
+              viewH = height,
+              desktopW = pointerController.desktopWidth,
+              desktopH = pointerController.desktopHeight,
+            )?.let { engine.sendPenEvent(it) }
+          }
+          MotionEvent.ACTION_UP,
+          MotionEvent.ACTION_POINTER_UP -> {
+            if (actionMasked == MotionEvent.ACTION_UP || event.actionIndex == stylusIdx) {
+              val sample = buildStylusSample(event, stylusIdx)
+              windowsStylusController.onStylusEvent(
+                action = WindowsNativeStylusController.StylusAction.UP,
+                sample = sample,
+                viewW = width,
+                viewH = height,
+                desktopW = pointerController.desktopWidth,
+                desktopH = pointerController.desktopHeight,
+              )?.let { penEv ->
+                Log.i("LdqStylus", "touch UP pt=(${penEv.x},${penEv.y})")
+                engine.sendPenEvent(penEv)
+              }
+            }
+          }
+          MotionEvent.ACTION_CANCEL -> {
+            windowsStylusController.cancelIfActive()?.let { penEv ->
+              Log.i("LdqStylus", "touch CANCEL pt=(${penEv.x},${penEv.y})")
+              engine.sendPenEvent(penEv)
+            }
+          }
+        }
+        return true
+      }
+
+      if (!event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+        windowsStylusController.shouldRejectFingerTouch(event.eventTime)
+      ) {
+        return true
+      }
+    }
+
     if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
       onBeforePointerInteraction()
     }
@@ -769,6 +1306,43 @@ class RdpSurfaceView(
           }
           AndroidEdgeGestureDetector.EdgeGestureResult.PassThrough -> Unit
         }
+      } else if (windowsNativeTouchGesturesEnabled) {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+          RdpInputSessionBridge.notifyPointerInteraction()
+          requestFocus()
+        } else if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+          RdpInputSessionBridge.notifyPointerInteraction()
+        }
+        val routerAction = when (event.actionMasked) {
+          MotionEvent.ACTION_DOWN -> WindowsNativeTouchGestureRouter.Action.DOWN
+          MotionEvent.ACTION_POINTER_DOWN -> WindowsNativeTouchGestureRouter.Action.POINTER_DOWN
+          MotionEvent.ACTION_MOVE -> WindowsNativeTouchGestureRouter.Action.MOVE
+          MotionEvent.ACTION_POINTER_UP -> WindowsNativeTouchGestureRouter.Action.POINTER_UP
+          MotionEvent.ACTION_UP -> WindowsNativeTouchGestureRouter.Action.UP
+          MotionEvent.ACTION_CANCEL -> WindowsNativeTouchGestureRouter.Action.CANCEL
+          else -> null
+        }
+        if (routerAction != null) {
+          val samples = ArrayList<WindowsNativeTouchGestureRouter.PointerSample>(event.pointerCount)
+          for (i in 0 until event.pointerCount) {
+            samples.add(
+              WindowsNativeTouchGestureRouter.PointerSample(
+                id = event.getPointerId(i),
+                xPx = event.getX(i),
+                yPx = event.getY(i),
+              ),
+            )
+          }
+          windowsNativeTouchRouter.density = resources.displayMetrics.density
+          val actionIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+          windowsNativeTouchRouter.onTouch(
+            action = routerAction,
+            actionIndex = actionIdx,
+            eventTimeMs = event.eventTime,
+            pointers = samples,
+          )
+        }
+        return true
       }
       if (event.actionMasked == MotionEvent.ACTION_DOWN) {
         RdpInputSessionBridge.notifyPointerInteraction()
@@ -1057,7 +1631,120 @@ class RdpSurfaceView(
           RdpInputSessionBridge.recordEvent("TOUCHPAD: 三指左滑 -> Alt+Shift+Tab")
         }
       }
+
+      VirtualTouchpadController.RemoteShortcut.VIRTUAL_DESKTOP_NEXT -> {
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指左滑 -> 下一桌面空间 (Ctrl+→)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指左滑 -> 下一虚拟桌面 (Ctrl+Win+→)")
+        }
+      }
+
+      VirtualTouchpadController.RemoteShortcut.VIRTUAL_DESKTOP_PREV -> {
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_DPAD_LEFT)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指右滑 -> 上一桌面空间 (Ctrl+←)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_DPAD_LEFT)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指右滑 -> 上一虚拟桌面 (Ctrl+Win+←)")
+        }
+      }
+
+      VirtualTouchpadController.RemoteShortcut.NOTIFICATION_CENTER -> {
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_SPACE)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指轻点 -> 聚焦搜索 (Cmd+Space)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_N)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 四指轻点 -> 通知中心 (Win+N)")
+        }
+      }
+
+      VirtualTouchpadController.RemoteShortcut.SEARCH -> {
+        if (macOsHostMode) {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_SPACE)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 搜索 (Cmd+Space)")
+        } else {
+          sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_S)
+          RdpInputSessionBridge.recordEvent("TOUCHPAD: 搜索 (Win+S)")
+        }
+      }
     }
+  }
+
+  private fun dispatchWindowsNativeGesture(gesture: WindowsNativeTouchGestureRouter.SystemGesture) {
+    when (gesture) {
+      WindowsNativeTouchGestureRouter.SystemGesture.SEARCH -> {
+        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_S)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 三指轻点 -> 搜索 (Win+S)")
+      }
+      WindowsNativeTouchGestureRouter.SystemGesture.TASK_VIEW -> {
+        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_TAB)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 多指上滑 -> 任务视图 (Win+Tab)")
+      }
+      WindowsNativeTouchGestureRouter.SystemGesture.SHOW_DESKTOP -> {
+        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_D)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 多指下滑 -> 显示桌面 (Win+D)")
+      }
+      WindowsNativeTouchGestureRouter.SystemGesture.NOTIFICATION_CENTER -> {
+        sendCombo(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_N)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 四指轻点 -> 通知中心 (Win+N)")
+      }
+      WindowsNativeTouchGestureRouter.SystemGesture.VIRTUAL_DESKTOP_NEXT -> {
+        sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 四指左滑 -> 下一虚拟桌面 (Ctrl+Win+→)")
+      }
+      WindowsNativeTouchGestureRouter.SystemGesture.VIRTUAL_DESKTOP_PREV -> {
+        sendCombo(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_DPAD_LEFT)
+        RdpInputSessionBridge.recordEvent("WIN_TOUCH: 四指右滑 -> 上一虚拟桌面 (Ctrl+Win+←)")
+      }
+    }
+  }
+
+  private fun beginAppSwitcher(forward: Boolean, sourceTag: String) {
+    if (appSwitcherModifierHeld != null) {
+      endAppSwitcher(cancel = true)
+    }
+    val modKeyCode = if (macOsHostMode) KeyEvent.KEYCODE_META_LEFT else KeyEvent.KEYCODE_ALT_LEFT
+    val mod = WindowsScancodeMap.fromAndroidKeyCode(modKeyCode) ?: return
+    engine.sendKey(mod, isDown = true)
+    appSwitcherModifierHeld = mod
+    stepAppSwitcher(forward = forward)
+    val label = if (macOsHostMode) {
+      if (forward) "Cmd+Tab" else "Cmd+Shift+Tab"
+    } else {
+      if (forward) "Alt+Tab" else "Alt+Shift+Tab"
+    }
+    RdpInputSessionBridge.recordEvent("$sourceTag: 三指连续切窗 -> $label")
+  }
+
+  private fun stepAppSwitcher(forward: Boolean) {
+    if (appSwitcherModifierHeld == null) return
+    val tab = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_TAB) ?: return
+    if (forward) {
+      engine.sendKey(tab, isDown = true)
+      engine.sendKey(tab, isDown = false)
+    } else {
+      val shift = WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_SHIFT_LEFT) ?: return
+      engine.sendKey(shift, isDown = true)
+      engine.sendKey(tab, isDown = true)
+      engine.sendKey(tab, isDown = false)
+      engine.sendKey(shift, isDown = false)
+    }
+  }
+
+  private fun endAppSwitcher(cancel: Boolean) {
+    val mod = appSwitcherModifierHeld ?: return
+    appSwitcherModifierHeld = null
+    if (cancel) {
+      WindowsScancodeMap.fromAndroidKeyCode(KeyEvent.KEYCODE_ESCAPE)?.let { esc ->
+        engine.sendKey(esc, isDown = true)
+        engine.sendKey(esc, isDown = false)
+      }
+    }
+    engine.sendKey(mod, isDown = false)
   }
 
   private fun sendCombo(vararg keyCodes: Int) {

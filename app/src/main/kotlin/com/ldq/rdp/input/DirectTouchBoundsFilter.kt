@@ -32,6 +32,37 @@ class DirectTouchBoundsFilter {
     exitedPointerIds.clear()
   }
 
+  /**
+   * Emits [DirectStreamProtocol.TOUCH_PHASE_CANCEL] for every currently active native touch contact
+   * and resets internal tracking state so remote touch slots cannot stay stuck when a gesture is
+   * promoted to a local multi-finger shortcut or interrupted.
+   */
+  fun cancelAllActiveContacts(
+    viewW: Int,
+    viewH: Int,
+    desktopW: Int,
+    desktopH: Int,
+  ): List<DirectStreamProtocol.TouchContact> {
+    if (activePointers.isEmpty()) {
+      reset()
+      return emptyList()
+    }
+    val vw = viewW.coerceAtLeast(1).toFloat()
+    val vh = viewH.coerceAtLeast(1).toFloat()
+    val dw = desktopW.coerceAtLeast(1)
+    val dh = desktopH.coerceAtLeast(1)
+    val contacts = activePointers.entries.map { (id, pos) ->
+      DirectStreamProtocol.TouchContact(
+        id = id and 0xFF,
+        phase = DirectStreamProtocol.TOUCH_PHASE_CANCEL,
+        x = toStreamCoord(pos.first.coerceIn(0f, vw), vw, dw),
+        y = toStreamCoord(pos.second.coerceIn(0f, vh), vh, dh),
+      )
+    }
+    reset()
+    return contacts
+  }
+
   fun registerSynthesizedDown(
     pointerId: Int,
     xPx: Float,

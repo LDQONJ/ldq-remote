@@ -4393,8 +4393,16 @@ private class ProfileEditorFormState(
   var lockOnDisconnect by mutableStateOf(initial.lockOnDisconnect)
   var touchInputMode by mutableStateOf(initial.touchInputMode)
   var naturalScroll by mutableStateOf(initial.naturalScroll)
+  var threeFingerDrag by mutableStateOf(initial.threeFingerDrag)
+  var pointerAcceleration by mutableStateOf(initial.pointerAcceleration)
+  var windowsNativeTouchGestures by mutableStateOf(initial.windowsNativeTouchGestures)
+  var windowsNativeStylus by mutableStateOf(initial.windowsNativeStylus)
+  var stylusSideButtonAsEraser by mutableStateOf(initial.stylusSideButtonAsEraser)
   var mouseSensitivity by mutableStateOf(initial.mouseSensitivity.coerceIn(0.2f, 2.5f))
   var physicalMouseSensitivity by mutableStateOf(initial.physicalMouseSensitivity.coerceIn(0.2f, 2.5f))
+
+  val supportsWindowsNativeTouch: Boolean
+    get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 
@@ -4484,6 +4492,11 @@ private class ProfileEditorFormState(
       lockOnDisconnect = lockOnDisconnect,
       touchInputMode = touchInputMode,
       naturalScroll = naturalScroll,
+      threeFingerDrag = threeFingerDrag,
+      pointerAcceleration = pointerAcceleration,
+      windowsNativeTouchGestures = windowsNativeTouchGestures,
+      windowsNativeStylus = windowsNativeStylus,
+      stylusSideButtonAsEraser = stylusSideButtonAsEraser,
       mouseSensitivity = mouseSensitivity,
       physicalMouseSensitivity = physicalMouseSensitivity,
     ).withUnifiedScale(unifiedScalePercent)
@@ -4690,10 +4703,10 @@ private fun ProfileSectionEditorFields(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         orderedModes.forEach { mode ->
-          val chipLabel = if (form.isAndroidHost) {
-            if (mode == TouchInputMode.DIRECT_TOUCH) "原生触控" else "触控板"
-          } else {
-            mode.displayName
+          val chipLabel = when {
+            form.isAndroidHost -> if (mode == TouchInputMode.DIRECT_TOUCH) "原生触控" else "触控板"
+            form.supportsWindowsNativeTouch && mode == TouchInputMode.DIRECT_TOUCH -> "原生触屏"
+            else -> mode.displayName
           }
           MinimalChip(
             label = chipLabel,
@@ -4706,14 +4719,36 @@ private fun ProfileSectionEditorFields(
         text = when {
           form.isAndroidHost && form.touchInputMode == TouchInputMode.DIRECT_TOUCH ->
             "手指与手写笔直接操作被控端屏幕，支持实时跟手拖动、长按与双指缩放；外接鼠标自动浮现光标"
+          form.supportsWindowsNativeTouch && form.touchInputMode == TouchInputMode.DIRECT_TOUCH ->
+            "Windows 原生触屏：支持跟手惯性滚动、双指无级缩放与长按右键；支持三/四指系统手势"
           form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD ->
-            "单指移动 · 轻触左键 · 长按左键拖拽 · 双指轻触右键 / 滑动滚轮 / 捏合缩放 · 三指轻触中键 / 滑动切窗"
+            "单指移动/轻触/双击按住拖 · 双指右键/滚动/平滑缩放 · 三指中键/连续切窗或三指拖移 · 四指切虚拟桌面"
           else -> "指尖点击画面即左键绝对定位"
         },
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
       )
       if (form.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) {
+        MinimalSwitchRow(
+          title = "自然滚动",
+          subtitle = "双指滑动方向与内容滚动方向一致",
+          checked = form.naturalScroll,
+          onCheckedChange = { form.naturalScroll = it },
+        )
+        if (!form.isAndroidHost) {
+          MinimalSwitchRow(
+            title = "三指拖移",
+            subtitle = "三指滑动直接拖拽窗口或框选内容，多任务手势由四指触发",
+            checked = form.threeFingerDrag,
+            onCheckedChange = { form.threeFingerDrag = it },
+          )
+        }
+        MinimalSwitchRow(
+          title = "指针加速",
+          subtitle = "慢滑精准微调，快滑轻松跨屏",
+          checked = form.pointerAcceleration,
+          onCheckedChange = { form.pointerAcceleration = it },
+        )
         val sensTenths = (form.mouseSensitivity * 10f).roundToInt().coerceIn(2, 25)
         Text(
           text = "触控板指针灵敏度：${sensTenths / 10}.${sensTenths % 10}x",
@@ -4725,6 +4760,21 @@ private fun ProfileSectionEditorFields(
           onValueChange = { form.mouseSensitivity = ((it * 10f).roundToInt() / 10f).coerceIn(0.2f, 2.5f) },
           valueRange = 0.2f..2.5f,
         )
+      } else if (form.supportsWindowsNativeTouch) {
+        MinimalSwitchRow(
+          title = "增强手势",
+          subtitle = "开启双指滚轮/右键与三四指手势，关闭后仅透传给 Windows 多点触控",
+          checked = form.windowsNativeTouchGestures,
+          onCheckedChange = { form.windowsNativeTouchGestures = it },
+        )
+        if (form.windowsNativeTouchGestures) {
+          MinimalSwitchRow(
+            title = "自然滚动",
+            subtitle = "双指平行滑动方向与内容滚动方向一致",
+            checked = form.naturalScroll,
+            onCheckedChange = { form.naturalScroll = it },
+          )
+        }
       }
       if (!form.isAndroidHost) {
         MinimalSwitchRow(
@@ -4800,6 +4850,26 @@ private fun ProfileSectionEditorFields(
             style = MaterialTheme.typography.labelSmall,
             color = StatusWarning,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+          )
+        }
+      }
+      if (form.supportsWindowsNativeTouch) {
+        MinimalSwitchRow(
+          title = "Windows 手写笔",
+          subtitle = "自动识别安卓手写笔，支持悬停、压感、倾角与防误触",
+          checked = form.windowsNativeStylus,
+          onCheckedChange = { form.windowsNativeStylus = it },
+        )
+        if (form.windowsNativeStylus) {
+          MinimalSwitchRow(
+            title = "侧键橡皮擦",
+            subtitle = if (form.stylusSideButtonAsEraser) {
+              "按住侧键切换为橡皮擦"
+            } else {
+              "关闭时保持原本侧键功能"
+            },
+            checked = form.stylusSideButtonAsEraser,
+            onCheckedChange = { form.stylusSideButtonAsEraser = it },
           )
         }
       }

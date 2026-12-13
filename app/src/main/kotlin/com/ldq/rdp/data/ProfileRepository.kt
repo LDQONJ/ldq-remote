@@ -311,6 +311,11 @@ class ProfileRepository(
               touchInputMode = touchInputMode,
               showTouchpadMouseButtons = obj.optBoolean("showTouchpadMouseButtons", false),
               naturalScroll = obj.optBoolean("naturalScroll", true),
+              threeFingerDrag = obj.optBoolean("threeFingerDrag", false),
+              pointerAcceleration = obj.optBoolean("pointerAcceleration", false),
+              windowsNativeTouchGestures = obj.optBoolean("windowsNativeTouchGestures", true),
+              windowsNativeStylus = obj.optBoolean("windowsNativeStylus", true),
+              stylusSideButtonAsEraser = obj.optBoolean("stylusSideButtonAsEraser", false),
               mouseSensitivity = obj.optDouble("mouseSensitivity", 1.0).toFloat(),
               physicalMouseSensitivity = obj.optDouble("physicalMouseSensitivity", 1.0).toFloat(),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
@@ -424,6 +429,11 @@ class ProfileRepository(
           put("touchInputMode", profile.touchInputMode.name)
           put("showTouchpadMouseButtons", profile.showTouchpadMouseButtons)
           put("naturalScroll", profile.naturalScroll)
+          put("threeFingerDrag", profile.threeFingerDrag)
+          put("pointerAcceleration", profile.pointerAcceleration)
+          put("windowsNativeTouchGestures", profile.windowsNativeTouchGestures)
+          put("windowsNativeStylus", profile.windowsNativeStylus)
+          put("stylusSideButtonAsEraser", profile.stylusSideButtonAsEraser)
           put("mouseSensitivity", profile.mouseSensitivity.toDouble())
           put("physicalMouseSensitivity", profile.physicalMouseSensitivity.toDouble())
           if (profile.portForwards.isNotEmpty()) {

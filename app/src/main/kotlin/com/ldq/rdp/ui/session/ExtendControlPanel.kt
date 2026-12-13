@@ -692,9 +692,9 @@ internal fun ExtendControlPanelOverlay(
                   )
                   Text(
                     text = if (preferredScreenKeyboard == PreferredScreenKeyboard.PC) {
-                      "点击悬浮键盘按钮时弹出内置电脑键盘（完整物理键位与多指组合键，可随时一键切回系统输入法）"
+                      "点击悬浮键盘按钮时弹出电脑键盘，支持完整物理键位"
                     } else {
-                      "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏（适合直接输入中文）"
+                      "点击悬浮键盘按钮时弹出手机系统输入法与快捷工具栏"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,

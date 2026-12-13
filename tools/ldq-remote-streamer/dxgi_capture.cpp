@@ -1,4 +1,5 @@
 #include "dxgi_capture.hpp"
+#include "input_inject.hpp"
 
 #if defined(_M_AMD64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #define LDQ_HAS_SSE2 1
@@ -604,6 +605,9 @@ struct DxgiCapturer::SuppressedCursorProbe {
   }
 
   static HCURSOR probe_cursor_at(POINT pt, std::chrono::steady_clock::time_point& last_desk_sync) {
+    if (is_touch_cursor_suppressed()) {
+      return nullptr;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (last_desk_sync.time_since_epoch().count() == 0 ||
         (now - last_desk_sync) >= std::chrono::milliseconds(500)) {
@@ -1280,7 +1284,7 @@ int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached
       HCURSOR eff_hc = nullptr;
       bool visible = false;
       bool suppressed = false;
-      resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed);
+      resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed, is_touch_cursor_suppressed());
       uint16_t mapped_x = 0, mapped_y = 0;
       map_screen_cursor_to_stream(ci.ptScreenPos, mapped_x, mapped_y);
       if (static_cast<int>(mapped_x) != last_cursor_x_ ||
@@ -2475,7 +2479,8 @@ void DxgiCapturer::resolve_effective_cursor_from_ci(
     const CURSORINFO& ci,
     HCURSOR& out_hc,
     bool& out_visible,
-    bool& out_suppressed) {
+    bool& out_suppressed,
+    bool touch_cursor_suppressed) {
   const bool showing = (ci.flags & CURSOR_SHOWING) != 0;
   out_suppressed = !showing && ((ci.flags & kCursorSuppressedFlag) != 0);
   if (showing) {
@@ -2484,6 +2489,16 @@ void DxgiCapturer::resolve_effective_cursor_from_ci(
     return;
   }
   if (out_suppressed) {
+    if (touch_cursor_suppressed) {
+      // Windows intentionally suppresses the mouse cursor during native touch input.
+      // Never probe via AttachThreadInput here: AttachThreadInput causes win32k to post
+      // synthetic WM_MOUSEMOVE (extraInfo=0) at the parked mouse cursor, triggering hover
+      // tooltips and dismissing Chromium/Edge touch selection handles & quick menus ~500ms
+      // after WM_POINTERUP.
+      out_hc = nullptr;
+      out_visible = false;
+      return;
+    }
     if (ci.hCursor) {
       out_hc = ci.hCursor;
     } else {
@@ -2517,7 +2532,7 @@ void DxgiCapturer::poll_hcursor_fallback(CursorUpdate& out, bool force_immediate
   HCURSOR eff_hc = nullptr;
   bool visible = false;
   bool suppressed = false;
-  resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed);
+  resolve_effective_cursor_from_ci(ci, eff_hc, visible, suppressed, is_touch_cursor_suppressed());
 
   // When DXGI owns cursor visibility and reports PointerPosition.Visible == FALSE while Win32 still
   // reports CURSOR_SHOWING (e.g. DWM software-composited cursor during modal window SC_SIZE drag),
@@ -2897,7 +2912,24 @@ int DxgiCapturer::run_cursor_conversion_self_test() {
     ci.flags = kCursorSuppressedFlag;
     ci.hCursor = nullptr;
     ci.ptScreenPos = POINT{100, 100};
-    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup);
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup, /*touch_cursor_suppressed=*/true);
+    if (vis || !sup || eff != nullptr || cap.suppressed_cursor_probe_ != nullptr) {
+      std::fprintf(stderr, "[cursor-test] FAILED touch-suppressed CURSOR_SUPPRESSED guard\n");
+      return 1;
+    }
+
+    ci.flags = kCursorSuppressedFlag;
+    ci.hCursor = arrow;
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup, /*touch_cursor_suppressed=*/true);
+    if (vis || !sup || eff != nullptr) {
+      std::fprintf(stderr, "[cursor-test] FAILED touch-suppressed CURSOR_SUPPRESSED arrow hide\n");
+      return 1;
+    }
+
+    ci.flags = kCursorSuppressedFlag;
+    ci.hCursor = nullptr;
+    ci.ptScreenPos = POINT{100, 100};
+    cap.resolve_effective_cursor_from_ci(ci, eff, vis, sup, /*touch_cursor_suppressed=*/false);
     if (!vis || !sup || !eff) {
       std::fprintf(stderr, "[cursor-test] FAILED CURSOR_SUPPRESSED thread cursor fallback\n");
       return 1;

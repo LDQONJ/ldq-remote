@@ -154,6 +154,8 @@ interface RdpEngine {
 
   fun sendTouchFrame(contacts: List<DirectStreamProtocol.TouchContact>) = Unit
 
+  fun sendPenEvent(event: DirectStreamProtocol.PenInputEvent) = Unit
+
   fun disconnectExtendDisplay() = disconnect(lockRemoteIfEnabled = false)
 
   companion object {

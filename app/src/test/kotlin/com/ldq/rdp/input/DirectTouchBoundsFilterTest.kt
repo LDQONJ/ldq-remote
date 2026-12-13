@@ -368,4 +368,38 @@ class DirectTouchBoundsFilterTest {
     assertEquals(DirectStreamProtocol.TOUCH_PHASE_DOWN, crossBottom[0].phase)
     assertEquals(2159, crossBottom[0].y)
   }
+
+  @Test
+  fun cancelAllActiveContactsEmitsCancelForEachActivePointerAndClearsState() {
+    val filter = DirectTouchBoundsFilter()
+    filter.filterFrame(
+      DirectTouchBoundsFilter.ACTION_DOWN,
+      0,
+      listOf(DirectTouchBoundsFilter.RawPointer(0, 200f, 300f)),
+      700,
+      1400,
+      1080,
+      2160,
+    )
+    filter.filterFrame(
+      DirectTouchBoundsFilter.ACTION_POINTER_DOWN,
+      1,
+      listOf(
+        DirectTouchBoundsFilter.RawPointer(0, 200f, 300f),
+        DirectTouchBoundsFilter.RawPointer(1, 500f, 600f),
+      ),
+      700,
+      1400,
+      1080,
+      2160,
+    )
+
+    val cancelled = filter.cancelAllActiveContacts(700, 1400, 1080, 2160)
+    assertEquals(2, cancelled.size)
+    assertTrue(cancelled.all { it.phase == DirectStreamProtocol.TOUCH_PHASE_CANCEL })
+    assertEquals(setOf(0, 1), cancelled.map { it.id }.toSet())
+
+    // Second call returns empty because state was cleared.
+    assertTrue(filter.cancelAllActiveContacts(700, 1400, 1080, 2160).isEmpty())
+  }
 }

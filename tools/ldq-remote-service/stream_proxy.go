@@ -72,6 +72,7 @@ const (
 	streamMsgTunnelMetrics   byte = 0x19
 	streamMsgUnlockSession   byte = 0x1A
 	streamMsgTouchInput      byte = 0x1C
+	streamMsgPenInput        byte = 0x1D
 	streamMsgAuth            byte = 0x1F
 	streamCfgFlagExtend      byte = 0x40
 	streamCfgFlagBlockHost   byte = 0x80

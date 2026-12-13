@@ -553,8 +553,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     activeProfileState.value = profile
-    cursorSuppressedByDirectTouchState.value =
-      profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH
+    cursorSuppressedByDirectTouchState.value = profile.usesNativeMultiTouch
     hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
     RemoteSessionCoordinator.attachFullscreenHost(fullscreenHostCallback)
 
@@ -846,6 +845,8 @@ class RemoteSessionActivity : ComponentActivity() {
                   else TouchInputMode.FULLSCREEN_TOUCHPAD
                 } else currentProfile.touchInputMode,
                 initialNaturalScroll = currentProfile.naturalScroll,
+                initialThreeFingerDrag = currentProfile.threeFingerDrag,
+                initialPointerAcceleration = currentProfile.pointerAcceleration,
                 onCaptureStateChanged = { captured -> hasPointerCaptureState.value = captured },
                 isOverlayPointBlocked = { wx, wy -> overlayBoundsRegistry.contains(wx, wy, marginPx) },
                 onImeCommitText = { text ->
@@ -886,7 +887,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 },
                 onPointerInputSourceChanged = { isDirectTouch ->
                   val cur = session.profileFlow.value
-                  val suppressed = isDirectTouch && cur.isAndroidHost
+                  val suppressed = isDirectTouch && cur.usesNativeMultiTouch
                   if (cursorSuppressedByDirectTouchState.value != suppressed) {
                     cursorSuppressedByDirectTouchState.value = suppressed
                   }
@@ -907,8 +908,21 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
                 sv.setViewOnlyMode(curViewOnly)
                 sv.setMacOsHost(currentProfile.isMacOsHost)
+                sv.setWindowsStreamNativePinchEnabled(currentProfile.supportsWindowsNativeTouch)
+                sv.setWindowsNativeStylusConfig(
+                  enabled = currentProfile.supportsWindowsNativeStylus && currentProfile.windowsNativeStylus,
+                  sideButtonAsEraser = currentProfile.stylusSideButtonAsEraser,
+                )
                 if (curExtendState.enabled) {
                   sv.setTabletMultiTouchMode(curExtendState.touchTab == 0 && curExtendState.tabletMultiTouch && !curExtendState.virtualMouse)
+                  sv.setWindowsNativeTouchGesturesEnabled(false)
+                } else {
+                  sv.setTabletMultiTouchMode(currentProfile.usesNativeMultiTouch)
+                  sv.setWindowsNativeTouchGesturesEnabled(
+                    currentProfile.supportsWindowsNativeTouch &&
+                      currentProfile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
+                      currentProfile.windowsNativeTouchGestures,
+                  )
                 }
                 when (activeKeyboardModeState.value) {
                   ActiveScreenKeyboardMode.SYSTEM_IME -> if (!curViewOnly) sv.setSoftKeyboardActive(true)
@@ -1084,10 +1098,18 @@ class RemoteSessionActivity : ComponentActivity() {
             }
             applyEffectiveViewOnly(if (nextState.enabled) nextState.viewOnly else session.isViewOnlyFlow.value)
             surfaceView?.setTabletMultiTouchMode(nextState.touchTab == 0 && nextState.tabletMultiTouch && !nextState.virtualMouse)
+            surfaceView?.setWindowsNativeTouchGesturesEnabled(false)
+            surfaceView?.setWindowsStreamNativePinchEnabled(currentProfile.supportsWindowsNativeTouch)
+            surfaceView?.setWindowsNativeStylusConfig(
+              enabled = currentProfile.supportsWindowsNativeStylus && currentProfile.windowsNativeStylus,
+              sideButtonAsEraser = currentProfile.stylusSideButtonAsEraser,
+            )
             surfaceView?.updateTouchConfig(
               if (nextState.touchTab == 0 && !nextState.virtualMouse) TouchInputMode.DIRECT_TOUCH
               else TouchInputMode.FULLSCREEN_TOUCHPAD,
               currentProfile.naturalScroll,
+              currentProfile.threeFingerDrag,
+              currentProfile.pointerAcceleration,
             )
             if (applyStream) {
               engine.updateDirectStreamConfig(
@@ -1322,6 +1344,16 @@ class RemoteSessionActivity : ComponentActivity() {
       RemoteSessionCoordinator.onFullscreenSessionFocused(session.sessionId, hasFocus = true)
     }
     return super.dispatchTouchEvent(ev)
+  }
+
+  override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (::session.isInitialized && !session.isFloatingFlow.value) {
+      val sv = surfaceView
+      if (sv != null && sv.dispatchActivityStylusGenericMotionEvent(ev)) {
+        return true
+      }
+    }
+    return super.dispatchGenericMotionEvent(ev)
   }
 
   @SuppressLint("RestrictedApi")
@@ -1611,8 +1643,26 @@ class RemoteSessionActivity : ComponentActivity() {
     surfaceView?.setPointerCaptureEnabled(
       mergedUpdated.usePointerCapture && !extendUiState.value.enabled && !mergedUpdated.isAndroidHost,
     )
-    surfaceView?.updateTouchConfig(mergedUpdated.touchInputMode, mergedUpdated.naturalScroll)
-    val suppressedCursor = mergedUpdated.isAndroidHost && mergedUpdated.touchInputMode == TouchInputMode.DIRECT_TOUCH
+    surfaceView?.setWindowsStreamNativePinchEnabled(mergedUpdated.supportsWindowsNativeTouch)
+    surfaceView?.setWindowsNativeStylusConfig(
+      enabled = mergedUpdated.supportsWindowsNativeStylus && mergedUpdated.windowsNativeStylus,
+      sideButtonAsEraser = mergedUpdated.stylusSideButtonAsEraser,
+    )
+    if (!extendUiState.value.enabled) {
+      surfaceView?.setTabletMultiTouchMode(mergedUpdated.usesNativeMultiTouch)
+      surfaceView?.setWindowsNativeTouchGesturesEnabled(
+        mergedUpdated.supportsWindowsNativeTouch &&
+          mergedUpdated.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
+          mergedUpdated.windowsNativeTouchGestures,
+      )
+    }
+    surfaceView?.updateTouchConfig(
+      mergedUpdated.touchInputMode,
+      mergedUpdated.naturalScroll,
+      mergedUpdated.threeFingerDrag,
+      mergedUpdated.pointerAcceleration,
+    )
+    val suppressedCursor = mergedUpdated.usesNativeMultiTouch
     cursorSuppressedByDirectTouchState.value = suppressedCursor
     cursorOverlayView?.setSuppressedByDirectTouch(suppressedCursor)
     RdpInputSessionBridge.setInterceptSystemKeys(mergedUpdated.interceptSystemKeys)
@@ -2479,22 +2529,40 @@ private fun RemoteSessionScreen(
                 view.setPointerCaptureEnabled(profile.usePointerCapture && !extendState.enabled && !profile.isAndroidHost)
                 view.setViewOnlyMode(viewOnly)
                 view.setMacOsHost(profile.isMacOsHost)
+                view.setWindowsStreamNativePinchEnabled(profile.supportsWindowsNativeTouch)
+                view.setWindowsNativeStylusConfig(
+                  enabled = profile.supportsWindowsNativeStylus && profile.windowsNativeStylus,
+                  sideButtonAsEraser = profile.stylusSideButtonAsEraser,
+                )
                 if (extendState.enabled) {
                   view.setTabletMultiTouchMode(extendState.touchTab == 0 && extendState.tabletMultiTouch && !extendState.virtualMouse)
                   view.setAndroidEdgeGesturesEnabled(false)
+                  view.setWindowsNativeTouchGesturesEnabled(false)
                   view.updateTouchConfig(
                     if (extendState.touchTab == 0 && !extendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
                     else TouchInputMode.FULLSCREEN_TOUCHPAD,
                     profile.naturalScroll,
+                    profile.threeFingerDrag,
+                    profile.pointerAcceleration,
                   )
                 } else {
-                  view.setTabletMultiTouchMode(profile.isAndroidHost && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH)
+                  view.setTabletMultiTouchMode(profile.usesNativeMultiTouch)
                   view.setAndroidEdgeGesturesEnabled(
                     profile.isAndroidHost &&
                       profile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
                       androidEdgeGesturesEnabled,
                   )
-                  view.updateTouchConfig(profile.touchInputMode, profile.naturalScroll)
+                  view.setWindowsNativeTouchGesturesEnabled(
+                    profile.supportsWindowsNativeTouch &&
+                      profile.touchInputMode == TouchInputMode.DIRECT_TOUCH &&
+                      profile.windowsNativeTouchGestures,
+                  )
+                  view.updateTouchConfig(
+                    profile.touchInputMode,
+                    profile.naturalScroll,
+                    profile.threeFingerDrag,
+                    profile.pointerAcceleration,
+                  )
                 }
               },
               onRelease = onReleaseSurfaceView,
@@ -3148,6 +3216,10 @@ private fun RemoteSessionScreen(
     if (showTouchpadGestureGuide) {
       TouchpadGestureGuideDialog(
         isMacOsHost = profile.isMacOsHost,
+        isWindowsNativeTouchMode = profile.supportsWindowsNativeTouch && profile.touchInputMode == TouchInputMode.DIRECT_TOUCH,
+        supportsWindowsNativePinch = profile.supportsWindowsNativeTouch,
+        threeFingerDragEnabled = profile.threeFingerDrag,
+        windowsNativeTouchGesturesEnabled = profile.windowsNativeTouchGestures,
         onDismiss = { showTouchpadGestureGuide = false },
       )
     }
@@ -4237,8 +4309,17 @@ private class TouchpadMouseOverlayTouchView(
     if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
       return false
     }
-    if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+    if (event.isFromSource(InputDevice.SOURCE_STYLUS)) {
       return false
+    }
+    for (i in 0 until event.pointerCount) {
+      val tt = event.getToolType(i)
+      if (tt == MotionEvent.TOOL_TYPE_MOUSE ||
+        tt == MotionEvent.TOOL_TYPE_STYLUS ||
+        tt == MotionEvent.TOOL_TYPE_ERASER
+      ) {
+        return false
+      }
     }
     val action = when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> VirtualTouchpadController.TouchAction.DOWN
@@ -5919,49 +6000,165 @@ internal data class TouchpadGestureGuideGroup(
   val items: List<TouchpadGestureGuideItem>,
 )
 
-internal fun touchpadGestureGuideGroups(isMacOsHost: Boolean = false): List<TouchpadGestureGuideGroup> = listOf(
-  TouchpadGestureGuideGroup(
-    title = "单指操作",
-    items = listOf(
-      TouchpadGestureGuideItem("滑动", "移动鼠标指针"),
-      TouchpadGestureGuideItem("轻点", "点击鼠标左键（快速连点可触发双击）"),
-      TouchpadGestureGuideItem("长按后滑动", "按住左键拖拽窗口或框选内容"),
-    ),
-  ),
-  TouchpadGestureGuideGroup(
-    title = "双指操作",
-    items = listOf(
-      TouchpadGestureGuideItem("轻点", "点击鼠标右键"),
-      TouchpadGestureGuideItem("滑动", "上下 / 左右滚动鼠标滚轮"),
-      TouchpadGestureGuideItem("捏合", "缩放画面内容（Ctrl + 滚轮）"),
-    ),
-  ),
-  TouchpadGestureGuideGroup(
-    title = "三指操作",
-    items = if (isMacOsHost) {
-      listOf(
-        TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
-        TouchpadGestureGuideItem("上滑", "打开调度中心（Control + ↑）"),
-        TouchpadGestureGuideItem("下滑", "显示应用窗口（Control + ↓）"),
-        TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换应用（Cmd + Tab / Cmd + Shift + Tab）"),
+internal fun touchpadGestureGuideGroups(
+  isMacOsHost: Boolean = false,
+  isWindowsNativeTouchMode: Boolean = false,
+  supportsWindowsNativePinch: Boolean = false,
+  threeFingerDragEnabled: Boolean = false,
+  windowsNativeTouchGesturesEnabled: Boolean = true,
+): List<TouchpadGestureGuideGroup> {
+  if (isWindowsNativeTouchMode) {
+    return buildList {
+      add(
+        TouchpadGestureGuideGroup(
+          title = "单指操作",
+          items = listOf(
+            TouchpadGestureGuideItem("轻点", "左键点击"),
+            TouchpadGestureGuideItem("滑动", "触屏滚动"),
+            TouchpadGestureGuideItem("长按", "鼠标右键、选词或者拖动窗口"),
+          ),
+        ),
       )
-    } else {
-      listOf(
-        TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
-        TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
-        TouchpadGestureGuideItem("下滑", "显示 / 最小化桌面（Win + D）"),
-        TouchpadGestureGuideItem("右滑 / 左滑", "向后 / 向前切换窗口（Alt + Tab / Alt + Shift + Tab）"),
+      add(
+        TouchpadGestureGuideGroup(
+          title = "双指操作",
+          items = if (windowsNativeTouchGesturesEnabled) {
+            listOf(
+              TouchpadGestureGuideItem("轻点", "在触点位置立即触发鼠标右键"),
+              TouchpadGestureGuideItem("平行滑动", "鼠标滚轮滚动（兼容 IDEA、TUI 等不支持触控滚动的软件）"),
+              TouchpadGestureGuideItem("捏合 / 张开", "在浏览器、图片、PDF、画布中无级缩放"),
+            )
+          } else {
+            listOf(
+              TouchpadGestureGuideItem("捏合 / 张开", "在浏览器、图片、PDF、画布中无级缩放"),
+              TouchpadGestureGuideItem("旋转", "在支持的应用中旋转画布"),
+            )
+          },
+        ),
       )
-    },
-  ),
-)
+      if (windowsNativeTouchGesturesEnabled) {
+        add(
+          TouchpadGestureGuideGroup(
+            title = "三指系统手势",
+            items = listOf(
+              TouchpadGestureGuideItem("轻点", "打开 Windows 搜索（Win + S）"),
+              TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
+              TouchpadGestureGuideItem("下滑", "显示桌面（Win + D）"),
+              TouchpadGestureGuideItem("左滑 / 右滑", "切换窗口（Alt + Tab）"),
+            ),
+          ),
+        )
+        add(
+          TouchpadGestureGuideGroup(
+            title = "四指系统手势",
+            items = listOf(
+              TouchpadGestureGuideItem("轻点", "打开通知（Win + N）"),
+              TouchpadGestureGuideItem("上滑 / 下滑", "任务视图 / 显示桌面"),
+              TouchpadGestureGuideItem("左滑 / 右滑", "切换虚拟桌面（Ctrl + Win + → / ←）"),
+            ),
+          ),
+        )
+      } else {
+        add(
+          TouchpadGestureGuideGroup(
+            title = "多指原样透传",
+            items = listOf(
+              TouchpadGestureGuideItem("三指及以上", "Windows 原生多点触控"),
+            ),
+          ),
+        )
+      }
+    }
+  }
+
+  return listOf(
+    TouchpadGestureGuideGroup(
+      title = "单指操作",
+      items = listOf(
+        TouchpadGestureGuideItem("滑动", "移动鼠标指针"),
+        TouchpadGestureGuideItem("轻点", "点击鼠标左键"),
+        TouchpadGestureGuideItem("长按后滑动 / 双击按住滑动", "按住左键拖拽窗口或框选文字"),
+      ),
+    ),
+    TouchpadGestureGuideGroup(
+      title = "双指操作",
+      items = listOf(
+        TouchpadGestureGuideItem("轻点", "点击鼠标右键"),
+        TouchpadGestureGuideItem("滑动", "鼠标滚轮滚动"),
+        TouchpadGestureGuideItem(
+          "捏合 / 张开",
+          if (supportsWindowsNativePinch) {
+            "无极缩放"
+          } else {
+            "缩放内容（Ctrl + 滚轮）"
+          },
+        ),
+      ),
+    ),
+    TouchpadGestureGuideGroup(
+      title = "三指操作",
+      items = when {
+        threeFingerDragEnabled -> listOf(
+          TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+          TouchpadGestureGuideItem("滑动", "按住左键拖拽窗口或框选文字"),
+        )
+        isMacOsHost -> listOf(
+          TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+          TouchpadGestureGuideItem("上滑", "打开调度中心（Control + ↑）"),
+          TouchpadGestureGuideItem("下滑", "显示应用窗口（Control + ↓）"),
+          TouchpadGestureGuideItem("左滑 / 右滑", "切换应用（Cmd + Tab）"),
+        )
+        else -> listOf(
+          TouchpadGestureGuideItem("轻点", "点击鼠标中键"),
+          TouchpadGestureGuideItem("上滑", "打开任务视图（Win + Tab）"),
+          TouchpadGestureGuideItem("下滑", "显示桌面（Win + D）"),
+          TouchpadGestureGuideItem("左滑 / 右滑", "切换窗口（Alt + Tab）"),
+        )
+      },
+    ),
+    TouchpadGestureGuideGroup(
+      title = "四指操作",
+      items = if (isMacOsHost) {
+        listOf(
+          TouchpadGestureGuideItem("轻点", "打开聚焦搜索（Cmd + Space）"),
+          TouchpadGestureGuideItem("上滑 / 下滑", "调度中心 / 应用窗口（Control + ↑ / ↓）"),
+          TouchpadGestureGuideItem("左滑 / 右滑", "切换桌面（Control + → / ←）"),
+        )
+      } else {
+        listOf(
+          TouchpadGestureGuideItem("轻点", "打开通知（Win + N）"),
+          TouchpadGestureGuideItem("上滑 / 下滑", "任务视图 / 显示桌面（Win + Tab / Win + D）"),
+          TouchpadGestureGuideItem("左滑 / 右滑", "切换桌面（Ctrl + Win + → / ←）"),
+        )
+      },
+    ),
+  )
+}
 
 @Composable
 private fun TouchpadGestureGuideDialog(
   isMacOsHost: Boolean = false,
+  isWindowsNativeTouchMode: Boolean = false,
+  supportsWindowsNativePinch: Boolean = false,
+  threeFingerDragEnabled: Boolean = false,
+  windowsNativeTouchGesturesEnabled: Boolean = true,
   onDismiss: () -> Unit,
 ) {
-  val groups = remember(isMacOsHost) { touchpadGestureGuideGroups(isMacOsHost) }
+  val groups = remember(
+    isMacOsHost,
+    isWindowsNativeTouchMode,
+    supportsWindowsNativePinch,
+    threeFingerDragEnabled,
+    windowsNativeTouchGesturesEnabled,
+  ) {
+    touchpadGestureGuideGroups(
+      isMacOsHost = isMacOsHost,
+      isWindowsNativeTouchMode = isWindowsNativeTouchMode,
+      supportsWindowsNativePinch = supportsWindowsNativePinch,
+      threeFingerDragEnabled = threeFingerDragEnabled,
+      windowsNativeTouchGesturesEnabled = windowsNativeTouchGesturesEnabled,
+    )
+  }
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -5985,7 +6182,7 @@ private fun TouchpadGestureGuideDialog(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "全屏触控板手势操作指南",
+            text = if (isWindowsNativeTouchMode) "Windows 原生触屏手势指南" else "全屏触控板手势操作指南",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = TextPrimary,
