@@ -121,7 +121,7 @@
         <service
             android:name=".host.AndroidHostStandbyService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|mediaPlayback">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="remote_host_standby" />
@@ -130,7 +130,7 @@
         <service
             android:name=".tunnel.StandalonePortForwardService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|mediaPlayback">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="standalone_port_forward" />

@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.ldq.rdp.tunnel.NetworkKeepAliveLocks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,6 +31,14 @@ import kotlinx.coroutines.sync.withLock
 class AndroidHostStandbyService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val syncMutex = Mutex()
+  private val keepAliveLocks by lazy(LazyThreadSafetyMode.NONE) {
+    NetworkKeepAliveLocks(
+      context = applicationContext,
+      wakeTag = "ldq-rdp:HostStandbyWakeLock",
+      wifiTag = "ldq-rdp:HostStandbyWifiLock",
+      enableSilentAudioOnAcquire = true,
+    )
+  }
   private var lockReceiver: BroadcastReceiver? = null
   @Volatile private var stopping: Boolean = false
 
@@ -61,11 +70,19 @@ class AndroidHostStandbyService : Service() {
     val notif = AndroidHostTunnelController.buildHostNotification(applicationContext)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        startForeground(
-          AndroidHostTunnelController.HOST_NOTIFICATION_ID,
-          notif,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-        )
+        runCatching {
+          startForeground(
+            AndroidHostTunnelController.HOST_NOTIFICATION_ID,
+            notif,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+          )
+        }.onFailure {
+          startForeground(
+            AndroidHostTunnelController.HOST_NOTIFICATION_ID,
+            notif,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+          )
+        }
       } else {
         startForeground(AndroidHostTunnelController.HOST_NOTIFICATION_ID, notif)
       }
@@ -91,6 +108,7 @@ class AndroidHostStandbyService : Service() {
       activeInstance = null
     }
     unregisterScreenLockReceiver()
+    keepAliveLocks.release()
     serviceScope.cancel()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
       AndroidHostTunnelController.setNotificationOwner(null)
@@ -99,7 +117,11 @@ class AndroidHostStandbyService : Service() {
       AndroidHostTunnelController.setNotificationOwner(AndroidHostTunnelController.NotificationOwner.MEDIA_PROJECTION)
     }
     AndroidHostCoordinator.publishState {
-      it.copy(standbyActive = false, standbyPausedLocked = false)
+      it.copy(
+        standbyActive = false,
+        standbyPausedLocked = false,
+        standbyLockedWithActiveConnections = false,
+      )
     }
     super.onDestroy()
   }
@@ -111,22 +133,61 @@ class AndroidHostStandbyService : Service() {
     }
   }
 
-  private suspend fun syncTunnelWithLockState() = syncMutex.withLock {
+  private suspend fun syncTunnelWithLockState(forceScreenOff: Boolean = false) = syncMutex.withLock {
     if (stopping) return@withLock
     val settings = AndroidHostCoordinator.settings.value
-    if (!settings.standbyWhenUnlocked) {
-      shutdownSelf()
-      return@withLock
-    }
-    if (AndroidHostCoordinator.uiState.value.hasMediaProjection) {
-      return@withLock
-    }
-    val unlocked = isScreenUnlockedAndInteractive(applicationContext)
-    Log.i(TAG, "syncTunnelWithLockState unlocked=$unlocked")
-    if (unlocked) {
-      AndroidHostTunnelController.startOrAttachStandby(applicationContext)
+    val hasMediaProjection = AndroidHostCoordinator.uiState.value.hasMediaProjection
+    val unlocked = !forceScreenOff && isScreenUnlockedAndInteractive(applicationContext)
+    val hasActiveConnections = if (!unlocked) {
+      AndroidHostTunnelController.hasActiveServiceConnections(applicationContext)
     } else {
-      AndroidHostTunnelController.stopForScreenLock(applicationContext)
+      false
+    }
+    val decision = resolveStandbyLockDecision(
+      standbyWhenUnlocked = settings.standbyWhenUnlocked,
+      hasMediaProjection = hasMediaProjection,
+      screenUnlockedAndInteractive = unlocked,
+      hasActiveConnections = hasActiveConnections,
+    )
+    Log.i(
+      TAG,
+      "syncTunnelWithLockState unlocked=$unlocked hasProjection=$hasMediaProjection activeConns=$hasActiveConnections decision=$decision",
+    )
+    when (decision) {
+      StandbyLockDecision.SHUTDOWN_STANDBY -> {
+        keepAliveLocks.release()
+        shutdownSelf()
+      }
+      StandbyLockDecision.KEEP_PROJECTION_WITH_LOCKS -> {
+        keepAliveLocks.acquire()
+        AndroidHostCoordinator.publishState {
+          it.copy(standbyLockedWithActiveConnections = true)
+        }
+      }
+      StandbyLockDecision.KEEP_PROJECTION_NO_LOCKS -> {
+        keepAliveLocks.release()
+        AndroidHostCoordinator.publishState {
+          it.copy(standbyLockedWithActiveConnections = false)
+        }
+      }
+      StandbyLockDecision.START_OR_ATTACH_UNLOCKED -> {
+        keepAliveLocks.release()
+        AndroidHostCoordinator.publishState {
+          it.copy(standbyLockedWithActiveConnections = false)
+        }
+        AndroidHostTunnelController.startOrAttachStandby(applicationContext)
+      }
+      StandbyLockDecision.KEEP_ALIVE_LOCKED_FOR_CONNECTIONS -> {
+        keepAliveLocks.acquire()
+        AndroidHostCoordinator.publishState {
+          it.copy(standbyPausedLocked = false, standbyLockedWithActiveConnections = true)
+        }
+        AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
+      }
+      StandbyLockDecision.PAUSE_FOR_SCREEN_LOCK -> {
+        keepAliveLocks.release()
+        AndroidHostTunnelController.stopForScreenLock(applicationContext)
+      }
     }
   }
 
@@ -138,14 +199,13 @@ class AndroidHostStandbyService : Service() {
         val action = intent?.action ?: return
         when (action) {
           Intent.ACTION_SCREEN_OFF -> {
-            if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
-              Log.i(TAG, "Received ACTION_SCREEN_OFF; pausing Go standby host")
-              serviceScope.launch {
-                syncMutex.withLock {
-                  if (!stopping && !AndroidHostCoordinator.uiState.value.hasMediaProjection) {
-                    AndroidHostTunnelController.stopForScreenLock(applicationContext)
-                  }
-                }
+            Log.i(TAG, "Received ACTION_SCREEN_OFF; syncing standby with lock state")
+            val pending = runCatching { goAsync() }.getOrNull()
+            serviceScope.launch {
+              try {
+                syncTunnelWithLockState(forceScreenOff = true)
+              } finally {
+                runCatching { pending?.finish() }
               }
             }
           }
@@ -197,13 +257,29 @@ class AndroidHostStandbyService : Service() {
       activeInstance = null
     }
     unregisterScreenLockReceiver()
+    keepAliveLocks.release()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
       AndroidHostTunnelController.stopTunnelHost(applicationContext, pausedLocked = false)
       stopForeground(STOP_FOREGROUND_REMOVE)
     } else {
-      AndroidHostCoordinator.publishState { it.copy(standbyActive = false, standbyPausedLocked = false) }
+      AndroidHostCoordinator.publishState {
+        it.copy(
+          standbyActive = false,
+          standbyPausedLocked = false,
+          standbyLockedWithActiveConnections = false,
+        )
+      }
     }
     stopSelf()
+  }
+
+  internal enum class StandbyLockDecision {
+    SHUTDOWN_STANDBY,
+    KEEP_PROJECTION_WITH_LOCKS,
+    KEEP_PROJECTION_NO_LOCKS,
+    START_OR_ATTACH_UNLOCKED,
+    KEEP_ALIVE_LOCKED_FOR_CONNECTIONS,
+    PAUSE_FOR_SCREEN_LOCK,
   }
 
   companion object {
@@ -212,6 +288,32 @@ class AndroidHostStandbyService : Service() {
     const val ACTION_START = "com.ldq.rdp.action.HOST_STANDBY_START"
     const val ACTION_STOP = "com.ldq.rdp.action.HOST_STANDBY_STOP"
     const val ACTION_USER_STOP_STANDBY = "com.ldq.rdp.action.HOST_STANDBY_USER_STOP"
+
+    internal fun resolveStandbyLockDecision(
+      standbyWhenUnlocked: Boolean,
+      hasMediaProjection: Boolean,
+      screenUnlockedAndInteractive: Boolean,
+      hasActiveConnections: Boolean,
+    ): StandbyLockDecision {
+      if (!standbyWhenUnlocked) {
+        return StandbyLockDecision.SHUTDOWN_STANDBY
+      }
+      if (hasMediaProjection) {
+        return if (!screenUnlockedAndInteractive && hasActiveConnections) {
+          StandbyLockDecision.KEEP_PROJECTION_WITH_LOCKS
+        } else {
+          StandbyLockDecision.KEEP_PROJECTION_NO_LOCKS
+        }
+      }
+      if (screenUnlockedAndInteractive) {
+        return StandbyLockDecision.START_OR_ATTACH_UNLOCKED
+      }
+      return if (hasActiveConnections) {
+        StandbyLockDecision.KEEP_ALIVE_LOCKED_FOR_CONNECTIONS
+      } else {
+        StandbyLockDecision.PAUSE_FOR_SCREEN_LOCK
+      }
+    }
 
     @Volatile private var serviceRunning: Boolean = false
     @Volatile private var activeInstance: AndroidHostStandbyService? = null

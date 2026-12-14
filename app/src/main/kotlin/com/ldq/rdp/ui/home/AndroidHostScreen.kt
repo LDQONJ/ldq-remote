@@ -834,7 +834,7 @@ internal fun AndroidHostManagementSections(
 
             MinimalSwitchRow(
               title = "亮屏时保持在线",
-              subtitle = "不提前获取录屏权限，控制端接入时再弹出系统录屏确认，锁屏时自动休眠省电",
+              subtitle = "不提前获取录屏权限，控制端接入时再弹出系统录屏确认，锁屏时无活跃连接自动休眠省电",
               checked = settings.standbyWhenUnlocked,
               onCheckedChange = { enabled ->
                 if (enabled) {

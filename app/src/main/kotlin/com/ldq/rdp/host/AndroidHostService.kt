@@ -453,6 +453,9 @@ class AndroidHostService : Service() {
     if (AndroidHostCoordinator.shouldRemainOnlineInStandby(applicationContext)) {
       stopForeground(STOP_FOREGROUND_DETACH)
       AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext, force = true)
+      if (!AndroidHostStandbyService.isScreenUnlockedAndInteractive(applicationContext)) {
+        AndroidHostStandbyService.requestSync(applicationContext)
+      }
     } else {
       stopForeground(STOP_FOREGROUND_REMOVE)
     }

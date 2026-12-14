@@ -1002,8 +1002,9 @@ type jniHostStatusResponse struct {
 	LocalPort      int                           `json:"localPort,omitempty"`
 	LocalPort6     int                           `json:"localPort6,omitempty"`
 	LanPairPort    int                           `json:"lanPairPort,omitempty"`
-	Controllers    []tunnel.RemoteControllerInfo `json:"controllers,omitempty"`
-	Pairing        *tunnel.PairingStatusReply    `json:"pairing,omitempty"`
+	Controllers            []tunnel.RemoteControllerInfo `json:"controllers,omitempty"`
+	ActiveServiceConnCount int                           `json:"activeServiceConnCount,omitempty"`
+	Pairing                *tunnel.PairingStatusReply    `json:"pairing,omitempty"`
 	TrustedClients []tunnel.AuthorizedClientInfo `json:"trustedClients,omitempty"`
 	PendingUnpairs []tunnel.PendingUnpairRecord  `json:"pendingUnpairs,omitempty"`
 	Error          string                        `json:"error,omitempty"`
@@ -1191,18 +1192,19 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetHostStatusJson(env *C.JNIEnv,
 	}
 	pair := entry.svc.PairingStatus()
 	return toJSONCString(env, jniHostStatusResponse{
-		Ok:             true,
-		Running:        running,
-		Room:           entry.svc.EffectiveRoom(),
-		HostName:       entry.svc.HostName(),
-		Fingerprint:    entry.svc.Fingerprint(),
-		LocalPort:      entry.svc.LocalPort(),
-		LocalPort6:     entry.svc.LocalPort6(),
-		LanPairPort:    entry.svc.BoundLanPairPort(),
-		Controllers:    entry.svc.SnapshotControlStatus(),
-		Pairing:        &pair,
-		TrustedClients: entry.svc.TrustedClients(),
-		PendingUnpairs: entry.svc.PendingUnpairs(),
+		Ok:                     true,
+		Running:                running,
+		Room:                   entry.svc.EffectiveRoom(),
+		HostName:               entry.svc.HostName(),
+		Fingerprint:            entry.svc.Fingerprint(),
+		LocalPort:              entry.svc.LocalPort(),
+		LocalPort6:             entry.svc.LocalPort6(),
+		LanPairPort:            entry.svc.BoundLanPairPort(),
+		Controllers:            entry.svc.SnapshotControlStatus(),
+		ActiveServiceConnCount: entry.svc.ActiveServiceConnCount(),
+		Pairing:                &pair,
+		TrustedClients:         entry.svc.TrustedClients(),
+		PendingUnpairs:         entry.svc.PendingUnpairs(),
 	})
 }
 

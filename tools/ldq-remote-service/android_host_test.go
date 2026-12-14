@@ -581,3 +581,124 @@ func TestOnDemandStreamConsentRejectAcceptAndHeartbeatReset(t *testing.T) {
 	}
 	_ = hostSvc.RespondStreamConsent(ev4.ReqID, false, SessionEndedReasonConsentRejected, "", "")
 }
+
+func TestActiveServiceConnCountTracksPortForwardAndWallpaperSeparately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const srvToken = "srv-tok-service-conns"
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      srvToken,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	const room = "active-service-conns-room"
+	const token = "active-service-conns-tok"
+	hostSvc, err := StartHost(HostConfig{
+		HostName:                   "Galaxy Tab S9",
+		ServerAddr:                 srv.Addr().String(),
+		Room:                       room,
+		Token:                      token,
+		ServerToken:                srvToken,
+		RelayServers:               []RelayServerEntry{{Addr: srv.Addr().String(), Token: srvToken}},
+		TargetAddr:                 "off",
+		StreamTargetAddr:           "pending",
+		DisableAutoStreamer:        true,
+		OnDemandStream:             true,
+		RegisterIntervalSec:        12,
+		StandbyRegisterIntervalSec: 25,
+		StateDir:                   t.TempDir(),
+		LanPairPort:                -1,
+		BindIP:                     "127.0.0.1",
+		AutoPinClients:             true,
+		STUNProbeAddrs:             []string{},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		srv.mu.Lock()
+		rm := srv.roomByNameLocked(room)
+		ready := rm != nil && rm.host != nil
+		srv.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if got := hostSvc.ActiveServiceConnCount(); got != 0 {
+		t.Fatalf("expected initial ActiveServiceConnCount=0, got %d", got)
+	}
+
+	clientDir := t.TempDir()
+	// DeferForwardHubAttach avoids opening streamTypeForwardCtrl on a bare session so we can
+	// verify wallpaper-only traffic never increments ActiveServiceConnCount, then attach fwdHub.
+	fwdHub := NewPortForwardHub(nil)
+	defer fwdHub.Close()
+	sess, err := StartClient(ctx, ClientConfig{
+		ServerAddr:            srv.Addr().String(),
+		Room:                  room,
+		Token:                 token,
+		ServerToken:           srvToken,
+		RelayServers:          []RelayServerEntry{{Addr: srv.Addr().String(), Token: srvToken}},
+		Mode:                  ModeRelay,
+		PeerFingerprint:       hostSvc.Fingerprint(),
+		IdentityDir:           clientDir,
+		BindIP:                "127.0.0.1",
+		LanDiscoveryPort:      -1,
+		PunchTimeout:          2 * time.Second,
+		DialTimeout:           3 * time.Second,
+		MaxTotalTimeout:       6 * time.Second,
+		ForwardHub:            fwdHub,
+		DeferForwardHubAttach: true,
+	})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+
+	_, _, wpErr := sess.FetchWallpaper(ctx, "")
+	if wpErr != nil {
+		t.Fatalf("FetchWallpaper: %v", wpErr)
+	}
+	if got := hostSvc.ActiveServiceConnCount(); got != 0 {
+		t.Fatalf("expected ActiveServiceConnCount=0 after ephemeral wallpaper fetch, got %d", got)
+	}
+
+	fwdHub.AttachSession(sess)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if hostSvc.ActiveServiceConnCount() == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := hostSvc.ActiveServiceConnCount(); got != 1 {
+		t.Fatalf("expected ActiveServiceConnCount=1 after attaching PortForwardHub, got %d", got)
+	}
+	if got := len(hostSvc.SnapshotControlStatus()); got != 0 {
+		t.Fatalf("expected SnapshotControlStatus=0 during port-forward-only session, got %d", got)
+	}
+
+	sess.Close()
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if hostSvc.ActiveServiceConnCount() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := hostSvc.ActiveServiceConnCount(); got != 0 {
+		t.Fatalf("expected ActiveServiceConnCount=0 after client close, got %d", got)
+	}
+}

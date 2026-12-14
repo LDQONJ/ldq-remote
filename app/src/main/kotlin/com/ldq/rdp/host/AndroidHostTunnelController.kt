@@ -510,6 +510,7 @@ internal object AndroidHostTunnelController {
         when {
           state.hasMediaProjection -> "LDQ远程 · 已获录屏授权"
           state.standbyPausedLocked -> "LDQ远程 · 锁屏休眠中"
+          state.standbyLockedWithActiveConnections -> "LDQ远程 · 锁屏连接保活中"
           else -> "LDQ远程 · 在线"
         },
       )
@@ -558,7 +559,7 @@ internal object AndroidHostTunnelController {
     } else {
       computeNotificationText(state)
     }
-    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.streaming}|$watchingActive|$text"
+    val sig = "${owner.name}|${state.hasMediaProjection}|${state.standbyPausedLocked}|${state.standbyLockedWithActiveConnections}|${state.activeServiceConnCount}|${state.streaming}|$watchingActive|$text"
     val sigChanged: Boolean
     val prevWatching: Boolean
     val prevAlertText: String
@@ -833,6 +834,10 @@ internal object AndroidHostTunnelController {
     return when {
       state.hasMediaProjection -> "[$modeLabel] 已提前授权录屏 · 下次连接免弹窗"
       state.standbyPausedLocked -> "已锁屏暂停在线（解锁自动恢复）"
+      state.standbyLockedWithActiveConnections -> {
+        val connCount = maxOf(state.activeServiceConnCount, state.controllers.size, 1)
+        "锁屏保活中 · ${connCount} 个活跃连接（断开后自动休眠）"
+      }
       else -> "[$modeLabel] 亮屏在线中 · 收到连接时将请求录屏授权"
     }
   }
@@ -927,40 +932,75 @@ internal object AndroidHostTunnelController {
     }
   }
 
+  internal fun hasActiveServiceConnections(context: Context): Boolean {
+    val handle = currentHandle()
+    if (handle <= 0L) return false
+    val appCtx = context.applicationContext
+    val st = tunnelManager.getHostStatus(handle).getOrNull()
+    if (st != null) {
+      applyHostStatusSnapshot(appCtx, handle, st, refreshNotification = false)
+      return st.activeServiceConnCount > 0 || st.controllers.isNotEmpty()
+    }
+    val cur = AndroidHostCoordinator.uiState.value
+    return cur.activeServiceConnCount > 0 || cur.controllers.isNotEmpty()
+  }
+
+  private fun applyHostStatusSnapshot(
+    appCtx: Context,
+    handle: Long,
+    st: com.ldq.rdp.tunnel.HostStatusSnapshot,
+    refreshNotification: Boolean = true,
+  ) {
+    consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
+    consumePendingUnpairsIfNeeded(appCtx, st.pendingUnpairs, handle)
+    val firstControllerName = st.controllers.firstOrNull()?.deviceName?.trim().orEmpty()
+    if (firstControllerName.isNotEmpty()) {
+      lastActiveCallerName = firstControllerName
+    } else if (st.controllers.isEmpty() && !AndroidHostCoordinator.uiState.value.streaming) {
+      lastActiveCallerName = ""
+    }
+    AndroidHostCoordinator.publishState { prev ->
+      prev.copy(
+        running = st.running,
+        room = st.room.ifBlank { prev.room },
+        hostName = st.hostName.ifBlank { prev.hostName },
+        fingerprint = st.fingerprint.ifBlank { prev.fingerprint },
+        localPort = if (st.localPort > 0) st.localPort else prev.localPort,
+        localPort6 = if (st.localPort6 > 0) st.localPort6 else prev.localPort6,
+        lanPairPort = if (st.lanPairPort > 0) st.lanPairPort else prev.lanPairPort,
+        controllers = st.controllers,
+        activeServiceConnCount = st.activeServiceConnCount,
+        pairing = st.pairing,
+        trustedClients = st.trustedClients,
+      )
+    }
+    if (refreshNotification) {
+      refreshNotificationIfNeeded(appCtx)
+    }
+  }
+
   private fun startStatusPollingLoop(appCtx: Context, handle: Long) {
     statusPollJob?.cancel()
     statusPollJob = scope.launch {
       while (isActive && currentHandle() == handle) {
         val statusRes = tunnelManager.getHostStatus(handle)
         statusRes.onSuccess { st ->
-          consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
-          consumePendingUnpairsIfNeeded(appCtx, st.pendingUnpairs, handle)
-          val firstControllerName = st.controllers.firstOrNull()?.deviceName?.trim().orEmpty()
-          if (firstControllerName.isNotEmpty()) {
-            lastActiveCallerName = firstControllerName
-          } else if (st.controllers.isEmpty() && !AndroidHostCoordinator.uiState.value.streaming) {
-            lastActiveCallerName = ""
+          applyHostStatusSnapshot(appCtx, handle, st, refreshNotification = true)
+          val latestState = AndroidHostCoordinator.uiState.value
+          val hasActiveNow = st.activeServiceConnCount > 0 || st.controllers.isNotEmpty()
+          if (
+            AndroidHostStandbyService.isRunning() &&
+            !AndroidHostStandbyService.isScreenUnlockedAndInteractive(appCtx) &&
+            hasActiveNow != latestState.standbyLockedWithActiveConnections
+          ) {
+            AndroidHostStandbyService.requestSync(appCtx)
           }
-          AndroidHostCoordinator.publishState { prev ->
-            prev.copy(
-              running = st.running,
-              room = st.room.ifBlank { prev.room },
-              hostName = st.hostName.ifBlank { prev.hostName },
-              fingerprint = st.fingerprint.ifBlank { prev.fingerprint },
-              localPort = if (st.localPort > 0) st.localPort else prev.localPort,
-              localPort6 = if (st.localPort6 > 0) st.localPort6 else prev.localPort6,
-              lanPairPort = if (st.lanPairPort > 0) st.lanPairPort else prev.lanPairPort,
-              controllers = st.controllers,
-              pairing = st.pairing,
-              trustedClients = st.trustedClients,
-            )
-          }
-          refreshNotificationIfNeeded(appCtx)
         }
         val state = AndroidHostCoordinator.uiState.value
         val fastPoll = uiVisible ||
           state.streaming ||
           state.hasMediaProjection ||
+          state.activeServiceConnCount > 0 ||
           state.pairing?.active == true ||
           state.controllers.isNotEmpty() ||
           state.awaitingConsentFrom.isNotBlank()

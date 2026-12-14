@@ -150,6 +150,7 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
+	activeServiceConns         map[*quic.Conn]struct{}
 	extendConns                map[*quic.Conn]bool
 	fwdConns                   map[*quic.Conn]*hostForwardConn
 	filePeersMu                sync.Mutex
@@ -441,6 +442,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		streamAuthToken:    cfg.StreamAuthToken,
 		streamConsentEvCh:  make(chan StreamConsentEvent, 16),
 		activeConns:        make(map[*quic.Conn]string),
+		activeServiceConns: make(map[*quic.Conn]struct{}),
 		extendConns:        make(map[*quic.Conn]bool),
 		fwdConns:           make(map[*quic.Conn]*hostForwardConn),
 		ctrlSessions:       make(map[string]*hostControlSession),
@@ -539,6 +541,30 @@ func (h *HostService) hasActiveConns() bool {
 	n := len(h.activeConns)
 	h.activeConnsMu.Unlock()
 	return n > 0
+}
+
+func (h *HostService) markServiceConnActive(conn *quic.Conn) {
+	if h == nil || conn == nil {
+		return
+	}
+	h.activeConnsMu.Lock()
+	if h.activeServiceConns == nil {
+		h.activeServiceConns = make(map[*quic.Conn]struct{})
+	}
+	h.activeServiceConns[conn] = struct{}{}
+	h.activeConnsMu.Unlock()
+}
+
+// ActiveServiceConnCount returns the number of peer QUIC connections currently
+// holding long-lived service streams (remote control, port forwarding, or file transfer).
+func (h *HostService) ActiveServiceConnCount() int {
+	if h == nil {
+		return 0
+	}
+	h.activeConnsMu.Lock()
+	n := len(h.activeServiceConns)
+	h.activeConnsMu.Unlock()
+	return n
 }
 
 func (h *HostService) isClosed() bool {
@@ -5287,6 +5313,7 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	defer func() {
 		h.activeConnsMu.Lock()
 		delete(h.activeConns, conn)
+		delete(h.activeServiceConns, conn)
 		delete(h.extendConns, conn)
 		delete(h.fwdConns, conn)
 		h.activeConnsMu.Unlock()
@@ -5424,6 +5451,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
 			return
 		}
+		h.markServiceConnActive(conn)
 		hostFwd.handleControlStream(stream)
 		return
 	}
@@ -5435,6 +5463,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			log.Printf("[host] ⛔ 拒绝未允许闲时端口转发设备的 TCP 转发流: fp=%s", ShortFingerprint(clientFP))
 			return
 		}
+		h.markServiceConnActive(conn)
 		h.handleForwardTCPStream(stream)
 		return
 	}
@@ -5447,6 +5476,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			h.hostFileHub.RejectPermissionDeniedControlStream(stream, idleAccessDeniedErrMsg)
 			return
 		}
+		h.markServiceConnActive(conn)
 		h.hostFileHub.HandleControlStream(stream)
 		return
 	}
@@ -5459,6 +5489,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			h.hostFileHub.RejectPermissionDeniedDataStream(stream, idleAccessDeniedErrMsg)
 			return
 		}
+		h.markServiceConnActive(conn)
 		h.hostFileHub.HandleDataStream(stream)
 		return
 	}
@@ -5472,6 +5503,7 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, true, stype == streamTypeStreamCtrlMedia) {
 			return
 		}
+		h.markServiceConnActive(conn)
 		var initLossHintPct float64
 		var useMedia bool
 		var mediaCipher *mediaCipher

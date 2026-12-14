@@ -5,11 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -24,10 +27,27 @@ import com.ldq.rdp.ui.MainActivity
  */
 class StandalonePortForwardService : Service() {
 
+  private val keepAliveLocks by lazy(LazyThreadSafetyMode.NONE) {
+    NetworkKeepAliveLocks(
+      context = applicationContext,
+      wakeTag = "ldq-rdp:StandalonePortForwardWakeLock",
+      wifiTag = "ldq-rdp:StandalonePortForwardWifiLock",
+    )
+  }
+  private var lockReceiver: BroadcastReceiver? = null
+  @Volatile private var hasActiveSessions: Boolean = false
+
   override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    registerScreenReceiver()
+  }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP_ALL) {
+      hasActiveSessions = false
+      keepAliveLocks.release()
       StandalonePortForwardManager.stopAll(applicationContext)
       stopSelf()
       return START_NOT_STICKY
@@ -35,6 +55,8 @@ class StandalonePortForwardService : Service() {
 
     val active = StandalonePortForwardManager.orderedSessions.value
     if (active.isEmpty()) {
+      hasActiveSessions = false
+      keepAliveLocks.release()
       stopSelf()
       return START_NOT_STICKY
     }
@@ -42,19 +64,79 @@ class StandalonePortForwardService : Service() {
     val notification = buildNotification(active)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        startForeground(
-          NOTIFICATION_ID,
-          notification,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-        )
+        runCatching {
+          startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+          )
+        }.onFailure {
+          startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+          )
+        }
       } else {
         startForeground(NOTIFICATION_ID, notification)
       }
+      hasActiveSessions = true
+      syncLocksWithScreenState()
     } catch (t: Throwable) {
       Log.e(TAG, "StandalonePortForwardService startForeground failed: ${t.message}", t)
+      hasActiveSessions = false
+      keepAliveLocks.release()
       stopSelf()
     }
     return START_NOT_STICKY
+  }
+
+  override fun onDestroy() {
+    hasActiveSessions = false
+    unregisterScreenReceiver()
+    keepAliveLocks.release()
+    super.onDestroy()
+  }
+
+  private fun syncLocksWithScreenState(forceScreenOff: Boolean = false) {
+    if (!hasActiveSessions) {
+      keepAliveLocks.release()
+      return
+    }
+    val screenOff = forceScreenOff || !isScreenInteractive()
+    keepAliveLocks.acquire(keepSilentAudio = screenOff)
+  }
+
+  private fun isScreenInteractive(): Boolean {
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    return runCatching { pm?.isInteractive ?: true }.getOrDefault(true)
+  }
+
+  private fun registerScreenReceiver() {
+    unregisterScreenReceiver()
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        when (intent?.action) {
+          Intent.ACTION_SCREEN_OFF -> syncLocksWithScreenState(forceScreenOff = true)
+          Intent.ACTION_SCREEN_ON,
+          Intent.ACTION_USER_PRESENT -> syncLocksWithScreenState(forceScreenOff = false)
+        }
+      }
+    }
+    lockReceiver = receiver
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_SCREEN_OFF)
+      addAction(Intent.ACTION_SCREEN_ON)
+      addAction(Intent.ACTION_USER_PRESENT)
+    }
+    runCatching {
+      ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+    }
+  }
+
+  private fun unregisterScreenReceiver() {
+    lockReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+    lockReceiver = null
   }
 
   private fun buildNotification(sessions: List<StandalonePortForwardSessionUi>): Notification {

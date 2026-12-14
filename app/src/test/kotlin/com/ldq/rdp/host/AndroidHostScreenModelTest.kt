@@ -456,4 +456,72 @@ class AndroidHostScreenModelTest {
     assertFalse(shouldHydrateControllersForWatchingNotification(false, idleState, handle = 1L))
     assertFalse(shouldHydrateControllersForWatchingNotification(true, streamingWithoutControllers, handle = 0L))
   }
+
+  @Test
+  fun testStandbyLockDecisionAndHostStatusParsing() {
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.SHUTDOWN_STANDBY,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = false,
+        hasMediaProjection = false,
+        screenUnlockedAndInteractive = false,
+        hasActiveConnections = true,
+      ),
+    )
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.START_OR_ATTACH_UNLOCKED,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = true,
+        hasMediaProjection = false,
+        screenUnlockedAndInteractive = true,
+        hasActiveConnections = true,
+      ),
+    )
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.KEEP_ALIVE_LOCKED_FOR_CONNECTIONS,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = true,
+        hasMediaProjection = false,
+        screenUnlockedAndInteractive = false,
+        hasActiveConnections = true,
+      ),
+    )
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.PAUSE_FOR_SCREEN_LOCK,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = true,
+        hasMediaProjection = false,
+        screenUnlockedAndInteractive = false,
+        hasActiveConnections = false,
+      ),
+    )
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.KEEP_PROJECTION_WITH_LOCKS,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = true,
+        hasMediaProjection = true,
+        screenUnlockedAndInteractive = false,
+        hasActiveConnections = true,
+      ),
+    )
+    assertEquals(
+      AndroidHostStandbyService.StandbyLockDecision.KEEP_PROJECTION_NO_LOCKS,
+      AndroidHostStandbyService.resolveStandbyLockDecision(
+        standbyWhenUnlocked = true,
+        hasMediaProjection = true,
+        screenUnlockedAndInteractive = true,
+        hasActiveConnections = true,
+      ),
+    )
+
+    val parsed = com.ldq.rdp.tunnel.TunnelClientManager.parseHostStatusResponse(
+      """{"ok":true,"running":true,"room":"r1","activeServiceConnCount":2}""",
+    ).getOrThrow()
+    assertEquals(2, parsed.activeServiceConnCount)
+
+    val parsedDefault = com.ldq.rdp.tunnel.TunnelClientManager.parseHostStatusResponse(
+      """{"ok":true,"running":true,"room":"r1"}""",
+    ).getOrThrow()
+    assertEquals(0, parsedDefault.activeServiceConnCount)
+  }
 }

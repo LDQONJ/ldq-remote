@@ -294,9 +294,12 @@ object AndroidHostCoordinator {
 
   fun shouldRemainOnlineInStandby(context: Context): Boolean {
     val appCtx = context.applicationContext
+    val st = _uiState.value
     return _settings.value.standbyWhenUnlocked &&
       AndroidHostStandbyService.isRunning() &&
-      AndroidHostStandbyService.isScreenUnlockedAndInteractive(appCtx)
+      (AndroidHostStandbyService.isScreenUnlockedAndInteractive(appCtx) ||
+        st.activeServiceConnCount > 0 ||
+        st.controllers.isNotEmpty())
   }
 
   fun startWithMediaProjection(
