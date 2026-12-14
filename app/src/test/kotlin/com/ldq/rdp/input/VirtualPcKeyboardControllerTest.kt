@@ -5,6 +5,7 @@ import com.ldq.rdp.ui.session.PcDualSymbolCapLayout
 import com.ldq.rdp.ui.session.PcKeyboardLayoutVariant
 import com.ldq.rdp.ui.session.resolvePcDualSymbolCapLayout
 import com.ldq.rdp.ui.session.resolvePcKeyboardLayoutVariant
+import com.ldq.rdp.ui.session.resolvePcKeyboardSizing
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -348,5 +349,61 @@ class VirtualPcKeyboardControllerTest {
       PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB,
       resolvePcDualSymbolCapLayout(rowHeightDp = 44f, compactHorizontal = false, isDigitKey = true),
     )
+
+    // Phone portrait expanded keeps compact row heights unchanged.
+    val phonePortraitExpanded = resolvePcKeyboardSizing(
+      availWidthDp = 382f,
+      screenHeightDp = 844,
+      smallestScreenWidthDp = 390,
+      layoutVariant = PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK,
+      includeTopUtilityStrip = true,
+    )
+    assertFalse(phonePortraitExpanded.isTabletSized)
+    assertEquals(32f, phonePortraitExpanded.fRowHeight, 0.01f)
+    assertEquals(36f, phonePortraitExpanded.mainRowHeight, 0.01f)
+
+    // Phone landscape stays short so it doesn't cover the remote viewport.
+    val phoneLandscape = resolvePcKeyboardSizing(
+      availWidthDp = 832f,
+      screenHeightDp = 390,
+      smallestScreenWidthDp = 390,
+      layoutVariant = PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK,
+      includeTopUtilityStrip = false,
+    )
+    assertFalse(phoneLandscape.isTabletSized)
+    assertEquals(24f, phoneLandscape.fRowHeight, 0.01f)
+    assertEquals(27f, phoneLandscape.mainRowHeight, 0.01f)
+
+    // 11"-12.4" tablet in landscape (e.g. 2800x1752 @ ~2.125 density) rises to ~45% height.
+    val tabletLandscape = resolvePcKeyboardSizing(
+      availWidthDp = 1302f,
+      screenHeightDp = 825,
+      smallestScreenWidthDp = 825,
+      layoutVariant = PcKeyboardLayoutVariant.FULL_WIDE_WITH_SIDE_NUMPAD,
+      includeTopUtilityStrip = false,
+    )
+    assertTrue(tabletLandscape.isTabletSized)
+    assertTrue(tabletLandscape.mainRowHeight >= 50f)
+    assertTrue(tabletLandscape.fRowHeight >= 38f)
+    val tabletLandscapeTotal = tabletLandscape.ansiTotalHeightDp(includeTopUtilityStrip = false)
+    assertEquals(825f * 0.45f, tabletLandscapeTotal, 4f)
+
+    // Same tablet in portrait scales up to ~34% height (~440-460dp) instead of 284dp.
+    val tabletPortrait = resolvePcKeyboardSizing(
+      availWidthDp = 809f,
+      screenHeightDp = 1318,
+      smallestScreenWidthDp = 825,
+      layoutVariant = PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK,
+      includeTopUtilityStrip = false,
+    )
+    assertTrue(tabletPortrait.isTabletSized)
+    assertTrue(tabletPortrait.mainRowHeight >= 60f)
+    assertTrue(tabletPortrait.fRowHeight >= 46f)
+    val tabletPortraitTotal = tabletPortrait.ansiTotalHeightDp(includeTopUtilityStrip = false)
+    assertEquals(1318f * 0.34f, tabletPortraitTotal, 5f)
+    // Nav/Numpad tab height matches Main tab body height closely so switching tabs avoids viewport jump.
+    val mainBodyHeight = tabletPortrait.ansiMainBodyHeightDp(includeTopUtilityStrip = false)
+    val navBodyHeight = tabletPortrait.navNumpadRowHeight * 5f + tabletPortrait.rowGap * 4f
+    assertTrue(kotlin.math.abs(mainBodyHeight - navBodyHeight) <= 15f)
   }
 }

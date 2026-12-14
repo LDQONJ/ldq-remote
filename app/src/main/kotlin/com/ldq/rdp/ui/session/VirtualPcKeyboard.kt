@@ -122,6 +122,115 @@ internal fun resolvePcDualSymbolCapLayout(
     PcDualSymbolCapLayout.STACKED_COLUMN
   }
 
+internal data class PcKeyboardSizing(
+  val outerPadH: Float,
+  val outerPadV: Float,
+  val sectionGap: Float,
+  val topBarHeight: Float,
+  val compactTopBar: Boolean,
+  val fRowHeight: Float,
+  val mainRowHeight: Float,
+  val navNumpadRowHeight: Float,
+  val rowGap: Float,
+  val tabletColumnGap: Float,
+  val isTabletSized: Boolean,
+) {
+  fun ansiMainBodyHeightDp(includeTopUtilityStrip: Boolean): Float {
+    val fRows = if (includeTopUtilityStrip) 2 else 1
+    val mainRows = 5
+    val gaps = fRows + mainRows - 1
+    return fRows * fRowHeight + mainRows * mainRowHeight + gaps * rowGap
+  }
+
+  fun ansiTotalHeightDp(includeTopUtilityStrip: Boolean): Float =
+    outerPadV * 2f + topBarHeight + sectionGap + ansiMainBodyHeightDp(includeTopUtilityStrip)
+}
+
+internal fun resolvePcKeyboardSizing(
+  availWidthDp: Float,
+  screenHeightDp: Int,
+  smallestScreenWidthDp: Int,
+  layoutVariant: PcKeyboardLayoutVariant,
+  includeTopUtilityStrip: Boolean,
+): PcKeyboardSizing {
+  val isShortLandscape =
+    availWidthDp >= PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP && screenHeightDp <= 460
+  val compactHorizontal =
+    layoutVariant == PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK &&
+      availWidthDp < PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP
+  val isTabletSized =
+    !isShortLandscape &&
+      (smallestScreenWidthDp >= 600 ||
+        (availWidthDp >= PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP && screenHeightDp >= 650))
+
+  if (!isTabletSized) {
+    return PcKeyboardSizing(
+      outerPadH = if (availWidthDp < PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP) 4f else 6f,
+      outerPadV = if (screenHeightDp <= 460) 3f else 5f,
+      sectionGap = if (isShortLandscape) 3f else 5f,
+      topBarHeight = if (isShortLandscape) 24f else 30f,
+      compactTopBar = isShortLandscape,
+      fRowHeight = if (isShortLandscape) 24f else 32f,
+      mainRowHeight = when {
+        isShortLandscape -> 27f
+        compactHorizontal -> 36f
+        else -> 38f
+      },
+      navNumpadRowHeight = if (isShortLandscape) 30f else 40f,
+      rowGap = if (isShortLandscape || compactHorizontal) 2.5f else 3.5f,
+      tabletColumnGap = 8f,
+      isTabletSized = false,
+    )
+  }
+
+  val isPortraitTablet = screenHeightDp.toFloat() > availWidthDp
+  val outerPadH = 8f
+  val outerPadV = 6f
+  val sectionGap = 6f
+  val topBarHeight = 34f
+  val rowGap = if (isPortraitTablet) 5f else 4.5f
+  val shortRows = if (includeTopUtilityStrip) 2 else 1
+  val mainRows = 5
+  val totalGaps = shortRows + mainRows - 1
+
+  val targetTotalHeight = if (isPortraitTablet) {
+    screenHeightDp * 0.34f
+  } else {
+    screenHeightDp * 0.45f
+  }
+  val chromeHeight = outerPadV * 2f + topBarHeight + sectionGap + totalGaps * rowGap
+  val availableForRows = (targetTotalHeight - chromeHeight).coerceAtLeast(180f)
+
+  val fToMainRatio = 0.78f
+  val rawMainRow = availableForRows / (mainRows + shortRows * fToMainRatio)
+  val mainRowHeight = if (isPortraitTablet) {
+    rawMainRow.coerceIn(42f, 68f)
+  } else {
+    rawMainRow.coerceIn(40f, 58f)
+  }
+  val fRowHeight = if (isPortraitTablet) {
+    (mainRowHeight * fToMainRatio).coerceIn(33f, 52f)
+  } else {
+    (mainRowHeight * fToMainRatio).coerceIn(32f, 45f)
+  }
+  val ansiBodyHeight = shortRows * fRowHeight + mainRows * mainRowHeight + totalGaps * rowGap
+  val navNumpadRowHeight = ((ansiBodyHeight - 4f * rowGap) / 5f).coerceIn(mainRowHeight, 74f)
+
+  return PcKeyboardSizing(
+    outerPadH = outerPadH,
+    outerPadV = outerPadV,
+    sectionGap = sectionGap,
+    topBarHeight = topBarHeight,
+    compactTopBar = false,
+    fRowHeight = fRowHeight,
+    mainRowHeight = mainRowHeight,
+    navNumpadRowHeight = navNumpadRowHeight,
+    rowGap = rowGap,
+    tabletColumnGap = 8f,
+    isTabletSized = true,
+  )
+}
+
 internal fun resolvePcKeyboardLayoutVariant(
   availableWidthDp: Float,
   portraitExpanded: Boolean,
@@ -295,6 +404,8 @@ internal fun VirtualPcKeyboard(
   isMacOsHost: Boolean,
   portraitExpanded: Boolean,
   onTogglePortraitExpanded: (Boolean) -> Unit,
+  showTabletSideNumpad: Boolean,
+  onToggleTabletSideNumpad: (Boolean) -> Unit,
   canPanUp: Boolean,
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
@@ -308,10 +419,11 @@ internal fun VirtualPcKeyboard(
     }
   }
 
-  val screenHeightDp = LocalConfiguration.current.screenHeightDp
+  val configuration = LocalConfiguration.current
+  val screenHeightDp = configuration.screenHeightDp
+  val smallestScreenWidthDp = configuration.smallestScreenWidthDp
   var portraitTab by rememberSaveable { mutableStateOf(PcKeyboardPortraitTab.MAIN) }
   var expandedTab by rememberSaveable { mutableStateOf(PcKeyboardExpandedTab.MAIN) }
-  var showTabletSideNumpad by rememberSaveable { mutableStateOf(true) }
 
   // Follow the OS dark/light mode so the docked PC keyboard aligns cleanly with the rest of the session chrome.
   LdqRemoteTheme(themeMode = AppThemeMode.SYSTEM) {
@@ -336,16 +448,11 @@ internal fun VirtualPcKeyboard(
       color = boardSurfaceColor,
       border = BorderStroke(1.dp, HairlineBorder),
     ) {
-      val screenWidthDp = LocalConfiguration.current.screenWidthDp
       BoxWithConstraints(
         modifier = Modifier
           .fillMaxWidth()
           .windowInsetsPadding(
             WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
-          )
-          .padding(
-            horizontal = if (screenWidthDp < 560) 4.dp else 6.dp,
-            vertical = if (screenHeightDp <= 460) 3.dp else 5.dp,
           ),
       ) {
         val availWidthDp = maxWidth.value
@@ -353,12 +460,25 @@ internal fun VirtualPcKeyboard(
           availableWidthDp = availWidthDp,
           portraitExpanded = portraitExpanded,
         )
-        val isShortLandscape = availWidthDp >= PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP && screenHeightDp <= 460
+        val includeTopUtilityStrip =
+          layoutVariant == PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK && availWidthDp < 720f
+        val sizing = resolvePcKeyboardSizing(
+          availWidthDp = availWidthDp,
+          screenHeightDp = screenHeightDp,
+          smallestScreenWidthDp = smallestScreenWidthDp,
+          layoutVariant = layoutVariant,
+          includeTopUtilityStrip = includeTopUtilityStrip,
+        )
         val showPortraitToggle = availWidthDp < PC_KEYBOARD_PORTRAIT_COMPACT_MAX_WIDTH_DP
 
         Column(
-          modifier = Modifier.fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(if (isShortLandscape) 3.dp else 5.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+              horizontal = sizing.outerPadH.dp,
+              vertical = sizing.outerPadV.dp,
+            ),
+          verticalArrangement = Arrangement.spacedBy(sizing.sectionGap.dp),
         ) {
           PcKeyboardTopBar(
             layoutVariant = layoutVariant,
@@ -367,7 +487,7 @@ internal fun VirtualPcKeyboard(
             expandedTab = expandedTab,
             onSelectExpandedTab = { expandedTab = it },
             showTabletSideNumpad = showTabletSideNumpad,
-            onToggleTabletSideNumpad = { showTabletSideNumpad = !showTabletSideNumpad },
+            onToggleTabletSideNumpad = { onToggleTabletSideNumpad(!showTabletSideNumpad) },
             showPortraitToggle = showPortraitToggle,
             portraitExpanded = portraitExpanded,
             onTogglePortraitExpanded = { onTogglePortraitExpanded(!portraitExpanded) },
@@ -375,7 +495,7 @@ internal fun VirtualPcKeyboard(
             canPanDown = canPanDown,
             onManualPanUp = onManualPanUp,
             onManualPanDown = onManualPanDown,
-            compactHeight = isShortLandscape,
+            chipHeight = sizing.topBarHeight.dp,
             onSwitchToSystemKeyboard = onSwitchToSystemKeyboard,
             onDismissKeyboard = onDismissKeyboard,
           )
@@ -396,15 +516,18 @@ internal fun VirtualPcKeyboard(
                 FullAnsiMainKeyboardBlock(
                   isMacOsHost = isMacOsHost,
                   compactHorizontal = isNarrowPortraitExpanded,
-                  shortVertical = isShortLandscape,
-                  includeTopUtilityStrip = isNarrowPortraitExpanded || availWidthDp < 720f,
+                  fRowHeight = sizing.fRowHeight.dp,
+                  mainRowHeight = sizing.mainRowHeight.dp,
+                  rowGap = sizing.rowGap.dp,
+                  includeTopUtilityStrip = includeTopUtilityStrip,
                   controller = controller,
                   visualState = visualState,
                 )
               } else {
                 ExpandedNavAndNumpadBlock(
                   isMacOsHost = isMacOsHost,
-                  shortVertical = isShortLandscape,
+                  rowHeight = sizing.navNumpadRowHeight.dp,
+                  rowGap = sizing.rowGap.dp,
                   controller = controller,
                   visualState = visualState,
                 )
@@ -412,18 +535,19 @@ internal fun VirtualPcKeyboard(
             }
 
             PcKeyboardLayoutVariant.FULL_WIDE_WITH_SIDE_NUMPAD -> {
-              val shortTablet = screenHeightDp <= 520
               if (showTabletSideNumpad) {
                 Row(
                   modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  horizontalArrangement = Arrangement.spacedBy(sizing.tabletColumnGap.dp),
                   verticalAlignment = Alignment.Bottom,
                 ) {
                   Box(modifier = Modifier.weight(15f)) {
                     FullAnsiMainKeyboardBlock(
                       isMacOsHost = isMacOsHost,
                       compactHorizontal = false,
-                      shortVertical = shortTablet,
+                      fRowHeight = sizing.fRowHeight.dp,
+                      mainRowHeight = sizing.mainRowHeight.dp,
+                      rowGap = sizing.rowGap.dp,
                       includeTopUtilityStrip = false,
                       controller = controller,
                       visualState = visualState,
@@ -432,7 +556,9 @@ internal fun VirtualPcKeyboard(
                   Box(modifier = Modifier.weight(5.2f)) {
                     TabletSideNavAndNumpadColumn(
                       isMacOsHost = isMacOsHost,
-                      shortVertical = shortTablet,
+                      topRowH = sizing.fRowHeight.dp,
+                      numRowH = sizing.mainRowHeight.dp,
+                      rowGap = sizing.rowGap.dp,
                       controller = controller,
                       visualState = visualState,
                     )
@@ -442,7 +568,9 @@ internal fun VirtualPcKeyboard(
                 FullAnsiMainKeyboardBlock(
                   isMacOsHost = isMacOsHost,
                   compactHorizontal = false,
-                  shortVertical = shortTablet,
+                  fRowHeight = sizing.fRowHeight.dp,
+                  mainRowHeight = sizing.mainRowHeight.dp,
+                  rowGap = sizing.rowGap.dp,
                   includeTopUtilityStrip = false,
                   controller = controller,
                   visualState = visualState,
@@ -472,11 +600,10 @@ private fun PcKeyboardTopBar(
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
   onManualPanDown: () -> Unit,
-  compactHeight: Boolean,
+  chipHeight: Dp,
   onSwitchToSystemKeyboard: () -> Unit,
   onDismissKeyboard: () -> Unit,
 ) {
-  val chipHeight = if (compactHeight) 24.dp else 30.dp
   val scrollState = rememberScrollState()
   val palette = LocalLdqPalette.current
   val tabScrollHintColor = palette.controlledAccent
@@ -899,7 +1026,9 @@ private fun PortraitPagedPcKeyboardBody(
 private fun FullAnsiMainKeyboardBlock(
   isMacOsHost: Boolean,
   compactHorizontal: Boolean,
-  shortVertical: Boolean,
+  fRowHeight: Dp,
+  mainRowHeight: Dp,
+  rowGap: Dp,
   includeTopUtilityStrip: Boolean,
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
@@ -908,19 +1037,7 @@ private fun FullAnsiMainKeyboardBlock(
   val altLabel = if (isMacOsHost) "⌥" else "Alt"
   val winLabel = if (isMacOsHost) "⌘" else "Win"
 
-  val fRowHeight = when {
-    shortVertical -> 24.dp
-    compactHorizontal -> 32.dp
-    else -> 32.dp
-  }
-  val mainRowHeight = when {
-    shortVertical -> 27.dp
-    compactHorizontal -> 36.dp
-    else -> 38.dp
-  }
-  val rowGap = if (shortVertical || compactHorizontal) 2.5.dp else 3.5.dp
-
-  val rows: List<Pair<Dp, List<PcKeyCapSpec>>> = remember(isMacOsHost, compactHorizontal, shortVertical, includeTopUtilityStrip) {
+  val rows: List<Pair<Dp, List<PcKeyCapSpec>>> = remember(isMacOsHost, compactHorizontal, fRowHeight, mainRowHeight, includeTopUtilityStrip) {
     buildList {
       if (includeTopUtilityStrip) {
         add(
@@ -1025,7 +1142,7 @@ private fun FullAnsiMainKeyboardBlock(
       )
       add(
         mainRowHeight to listOf(
-          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 2.25f, denseFont = true),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_LEFT, weight = 2.40f, denseFont = true),
           letterSpec("z", KeyEvent.KEYCODE_Z),
           letterSpec("x", KeyEvent.KEYCODE_X),
           letterSpec("c", KeyEvent.KEYCODE_C),
@@ -1036,36 +1153,36 @@ private fun FullAnsiMainKeyboardBlock(
           dualSpec(",", "<", KeyEvent.KEYCODE_COMMA),
           dualSpec(".", ">", KeyEvent.KEYCODE_PERIOD),
           dualSpec("/", "?", KeyEvent.KEYCODE_SLASH),
-          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.75f, denseFont = true),
-          arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP, weight = 1.0f),
+          arrowKeySpec(MinimalGlyph.KEY_ARROW_UP, KeyEvent.KEYCODE_DPAD_UP, weight = 1.20f),
+          modifierSpec("Shift", KeyEvent.KEYCODE_SHIFT_RIGHT, weight = 1.40f, denseFont = true),
         ),
       )
       add(
         mainRowHeight to if (isMacOsHost) {
           listOf(
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.25f, denseFont = false),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = false),
-            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.25f, denseFont = false),
-            utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 4.95f, role = PcKeyRole.NORMAL, denseFont = true),
-            modifierSpec(winLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.1f, denseFont = false),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = false),
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.0f, denseFont = false),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.20f, denseFont = false),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = false),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.20f, denseFont = false),
+            utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 4.85f, role = PcKeyRole.NORMAL, denseFont = true),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_RIGHT, weight = 1.00f, denseFont = false),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 0.95f, denseFont = false),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 0.95f, denseFont = false),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.20f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.20f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.40f),
           )
         } else {
           listOf(
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.25f, denseFont = true),
-            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.1f, denseFont = true),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.1f, denseFont = true),
-            utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 5.1f, role = PcKeyRole.NORMAL, denseFont = true),
-            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.05f, denseFont = true),
-            utilitySpec(if (compactHorizontal) "App" else "Menu", KeyEvent.KEYCODE_MENU, weight = 1.0f, denseFont = true),
-            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 1.1f, denseFont = true),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.1f),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.1f),
-            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.1f),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_LEFT, weight = 1.20f, denseFont = true),
+            modifierSpec(winLabel, KeyEvent.KEYCODE_META_LEFT, weight = 1.05f, denseFont = true),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_LEFT, weight = 1.05f, denseFont = true),
+            utilitySpec("Space", KeyEvent.KEYCODE_SPACE, weight = 5.00f, role = PcKeyRole.NORMAL, denseFont = true),
+            modifierSpec(altLabel, KeyEvent.KEYCODE_ALT_RIGHT, weight = 1.00f, denseFont = true),
+            utilitySpec(if (compactHorizontal) "App" else "Menu", KeyEvent.KEYCODE_MENU, weight = 0.95f, denseFont = true),
+            modifierSpec(ctrlLabel, KeyEvent.KEYCODE_CTRL_RIGHT, weight = 0.95f, denseFont = true),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, weight = 1.20f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, weight = 1.20f),
+            arrowKeySpec(MinimalGlyph.KEY_ARROW_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, weight = 1.40f),
           )
         },
       )
@@ -1091,13 +1208,11 @@ private fun FullAnsiMainKeyboardBlock(
 @Composable
 private fun ExpandedNavAndNumpadBlock(
   isMacOsHost: Boolean,
-  shortVertical: Boolean,
+  rowHeight: Dp,
+  rowGap: Dp,
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
 ) {
-  val rowHeight = if (shortVertical) 30.dp else 40.dp
-  val rowGap = if (shortVertical) 2.5.dp else 3.5.dp
-
   val rows: List<List<PcKeyCapSpec>> = remember(isMacOsHost) {
     listOf(
       listOf(
@@ -1181,14 +1296,12 @@ private fun ExpandedNavAndNumpadBlock(
 @Composable
 private fun TabletSideNavAndNumpadColumn(
   isMacOsHost: Boolean,
-  shortVertical: Boolean,
+  topRowH: Dp,
+  numRowH: Dp,
+  rowGap: Dp,
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
 ) {
-  val topRowH = if (shortVertical) 24.dp else 32.dp
-  val numRowH = if (shortVertical) 27.dp else 38.dp
-  val rowGap = if (shortVertical) 2.5.dp else 3.5.dp
-
   val rows: List<Pair<Dp, List<PcKeyCapSpec>>> = remember(isMacOsHost, topRowH, numRowH) {
     listOf(
       topRowH to listOf(
@@ -1392,7 +1505,13 @@ private fun PcKeyboardKeyCap(
   val palette = LocalLdqPalette.current
   val isLightTheme = palette.isLight
   val activeAccent = palette.controlledAccent
-  val cornerRadius = if (compactHorizontal) 5.dp else 7.dp
+  val tallCap = !compactHorizontal && rowHeight >= 48.dp
+  val extraTallCap = !compactHorizontal && rowHeight >= 58.dp
+  val cornerRadius = when {
+    compactHorizontal -> 5.dp
+    tallCap -> 8.dp
+    else -> 7.dp
+  }
   val shape = RoundedCornerShape(cornerRadius)
   val isDownVisual = isFingerDown || modLatchState != PcModifierLatchState.IDLE
 
@@ -1465,18 +1584,34 @@ private fun PcKeyboardKeyCap(
   val mainFontSize: TextUnit = when {
     compactHorizontal && spec.denseFont -> 9.sp
     compactHorizontal -> 11.5.sp
+    extraTallCap && (spec.denseFont || resolvedMain.length >= 4) -> 12.sp
+    tallCap && (spec.denseFont || resolvedMain.length >= 4) -> 11.5.sp
     spec.denseFont || resolvedMain.length >= 4 -> 10.sp
+    extraTallCap -> 16.sp
+    tallCap -> 15.sp
     else -> 13.sp
   }
   val cornerDualMainFontSize: TextUnit = when {
     compactHorizontal -> mainFontSize
+    extraTallCap && (spec.isDigitKey || (spec.flipWithNumLock && resolvedMain.length == 1)) -> 17.sp
+    tallCap && (spec.isDigitKey || (spec.flipWithNumLock && resolvedMain.length == 1)) -> 16.sp
     spec.isDigitKey || (spec.flipWithNumLock && resolvedMain.length == 1) -> 14.sp
+    extraTallCap && spec.shiftLabel != null && !spec.denseFont && resolvedMain.length <= 2 -> 16.5.sp
+    tallCap && spec.shiftLabel != null && !spec.denseFont && resolvedMain.length <= 2 -> 15.5.sp
     spec.shiftLabel != null && !spec.denseFont && resolvedMain.length <= 2 -> 13.5.sp
     else -> mainFontSize
   }
 
-  val outerPadH = if (compactHorizontal) 0.75.dp else 1.5.dp
-  val outerPadV = if (compactHorizontal) 1.dp else 1.5.dp
+  val outerPadH = when {
+    compactHorizontal -> 0.75.dp
+    tallCap -> 2.dp
+    else -> 1.5.dp
+  }
+  val outerPadV = when {
+    compactHorizontal -> 1.dp
+    tallCap -> 2.dp
+    else -> 1.5.dp
+  }
 
   Box(
     modifier = modifier
@@ -1507,9 +1642,21 @@ private fun PcKeyboardKeyCap(
 
     if (spec.icon != null) {
       val iconSize = when (spec.icon) {
-        MinimalGlyph.KEY_BACKSPACE -> if (compactHorizontal) 13.dp else 17.dp
-        MinimalGlyph.KEY_ENTER -> if (compactHorizontal) 12.dp else 15.dp
-        else -> if (compactHorizontal) 11.dp else 14.dp
+        MinimalGlyph.KEY_BACKSPACE -> when {
+          compactHorizontal -> 13.dp
+          tallCap -> 20.dp
+          else -> 17.dp
+        }
+        MinimalGlyph.KEY_ENTER -> when {
+          compactHorizontal -> 12.dp
+          tallCap -> 18.dp
+          else -> 15.dp
+        }
+        else -> when {
+          compactHorizontal -> 11.dp
+          tallCap -> 17.dp
+          else -> 14.dp
+        }
       }
       MinimalVectorIcon(
         glyph = spec.icon,
@@ -1520,10 +1667,15 @@ private fun PcKeyboardKeyCap(
       )
     } else if (resolvedSub == null || dualCapLayout == PcDualSymbolCapLayout.CENTER_WITH_TOP_END_SUB) {
       if (resolvedSub != null) {
+        val cornerSubFontSize = when {
+          compactHorizontal -> 7.5.sp
+          tallCap -> 10.sp
+          else -> 8.5.sp
+        }
         Text(
           text = resolvedSub,
-          fontSize = if (compactHorizontal) 7.5.sp else 8.5.sp,
-          lineHeight = 9.5.sp,
+          fontSize = cornerSubFontSize,
+          lineHeight = (cornerSubFontSize.value + 1.5f).sp,
           fontFamily = FontFamily.SansSerif,
           color = if (spec.flipWithNumLock) TextMuted else TextSecondary,
           maxLines = 1,
@@ -1531,10 +1683,11 @@ private fun PcKeyboardKeyCap(
           modifier = Modifier
             .align(Alignment.TopEnd)
             .padding(
-              top = 1.dp,
+              top = if (tallCap) 2.dp else 1.dp,
               end = when {
                 compactHorizontal -> 2.dp
                 spec.flipWithNumLock -> 3.5.dp
+                tallCap -> 3.5.dp
                 else -> 2.5.dp
               },
             ),
@@ -1564,12 +1717,12 @@ private fun PcKeyboardKeyCap(
       Column(
         modifier = Modifier.align(Alignment.Center),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(1.dp),
+        verticalArrangement = Arrangement.spacedBy(if (tallCap) 2.dp else 1.dp),
       ) {
         Text(
           text = resolvedMain,
-          fontSize = 13.5.sp,
-          lineHeight = 15.sp,
+          fontSize = if (tallCap) 16.sp else 13.5.sp,
+          lineHeight = if (tallCap) 17.5.sp else 15.sp,
           fontFamily = FontFamily.SansSerif,
           fontWeight = if (isDownVisual) FontWeight.Bold else FontWeight.SemiBold,
           color = mainLabelColor,
@@ -1578,8 +1731,8 @@ private fun PcKeyboardKeyCap(
         )
         Text(
           text = resolvedSub,
-          fontSize = 9.sp,
-          lineHeight = 10.sp,
+          fontSize = if (tallCap) 10.sp else 9.sp,
+          lineHeight = if (tallCap) 11.sp else 10.sp,
           fontFamily = FontFamily.SansSerif,
           fontWeight = FontWeight.Normal,
           color = TextMuted,
@@ -1591,12 +1744,12 @@ private fun PcKeyboardKeyCap(
       Column(
         modifier = Modifier.align(Alignment.Center),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(1.dp),
+        verticalArrangement = Arrangement.spacedBy(if (tallCap) 2.dp else 1.dp),
       ) {
         Text(
           text = resolvedSub,
-          fontSize = 11.sp,
-          lineHeight = 12.sp,
+          fontSize = if (tallCap) 12.sp else 11.sp,
+          lineHeight = if (tallCap) 13.sp else 12.sp,
           fontFamily = FontFamily.SansSerif,
           fontWeight = FontWeight.Normal,
           color = TextSecondary,
@@ -1605,8 +1758,8 @@ private fun PcKeyboardKeyCap(
         )
         Text(
           text = resolvedMain,
-          fontSize = 15.sp,
-          lineHeight = 16.sp,
+          fontSize = if (tallCap) 16.5.sp else 15.sp,
+          lineHeight = if (tallCap) 18.sp else 16.sp,
           fontFamily = FontFamily.SansSerif,
           fontWeight = if (isDownVisual) FontWeight.Bold else FontWeight.SemiBold,
           color = mainLabelColor,

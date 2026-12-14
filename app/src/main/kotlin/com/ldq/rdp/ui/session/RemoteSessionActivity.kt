@@ -292,6 +292,7 @@ class RemoteSessionActivity : ComponentActivity() {
   private val activeKeyboardModeState = mutableStateOf(ActiveScreenKeyboardMode.NONE)
   private val preferredScreenKeyboardState = mutableStateOf(PreferredScreenKeyboard.SYSTEM)
   private val pcKeyboardPortraitExpandedState = mutableStateOf(false)
+  private val pcKeyboardTabletSideNumpadState = mutableStateOf(true)
   private val pcKeyboardVisualState = mutableStateOf(PcKeyboardVisualState())
   private val heldModifiersState = mutableStateOf(SoftKeyboardHeldModifiers())
   private val imeComposingTextState = mutableStateOf("")
@@ -457,6 +458,8 @@ class RemoteSessionActivity : ComponentActivity() {
       PreferredScreenKeyboard.fromStorage(uiPrefs.getString(KEY_PREFERRED_SCREEN_KEYBOARD, null))
     pcKeyboardPortraitExpandedState.value =
       uiPrefs.getBoolean(KEY_PC_KEYBOARD_PORTRAIT_EXPANDED, false)
+    pcKeyboardTabletSideNumpadState.value =
+      uiPrefs.getBoolean(KEY_PC_KEYBOARD_TABLET_SIDE_NUMPAD, true)
     val extendRequested = intent.getBooleanExtra(EXTRA_EXTEND_MODE, false)
     val resumeActive = intent.getBooleanExtra(EXTRA_RESUME_ACTIVE, false)
     val requestedSessionId = intent.getStringExtra(EXTRA_SESSION_ID)?.takeIf { it.isNotBlank() }
@@ -627,6 +630,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val activeKeyboardMode by activeKeyboardModeState
         val preferredScreenKeyboard by preferredScreenKeyboardState
         val pcKeyboardPortraitExpanded by pcKeyboardPortraitExpandedState
+        val pcKeyboardTabletSideNumpad by pcKeyboardTabletSideNumpadState
         val pcKeyboardVisual by pcKeyboardVisualState
         val heldModifiers by heldModifiersState
         val imeComposingText by imeComposingTextState
@@ -736,6 +740,7 @@ class RemoteSessionActivity : ComponentActivity() {
           pcKeyboardController = pcKeyboardController,
           pcKeyboardVisualState = pcKeyboardVisual,
           pcKeyboardPortraitExpanded = pcKeyboardPortraitExpanded,
+          pcKeyboardTabletSideNumpad = pcKeyboardTabletSideNumpad,
           heldModifiers = heldModifiers,
           accessoryKeyController = accessoryKeyController,
           imeComposingText = imeComposingText,
@@ -818,6 +823,10 @@ class RemoteSessionActivity : ComponentActivity() {
           onTogglePcKeyboardPortraitExpanded = { expanded ->
             pcKeyboardPortraitExpandedState.value = expanded
             uiPrefs.edit().putBoolean(KEY_PC_KEYBOARD_PORTRAIT_EXPANDED, expanded).apply()
+          },
+          onTogglePcKeyboardTabletSideNumpad = { visible ->
+            pcKeyboardTabletSideNumpadState.value = visible
+            uiPrefs.edit().putBoolean(KEY_PC_KEYBOARD_TABLET_SIDE_NUMPAD, visible).apply()
           },
           onRestoreSoftKeyboardFocus = {
             if (activeKeyboardModeState.value == ActiveScreenKeyboardMode.SYSTEM_IME && !isEffectiveViewOnly()) {
@@ -1857,6 +1866,7 @@ class RemoteSessionActivity : ComponentActivity() {
     private const val KEY_CUSTOM_IME_SHORTCUTS = "custom_ime_shortcuts_v1"
     private const val KEY_PREFERRED_SCREEN_KEYBOARD = "preferred_screen_keyboard"
     private const val KEY_PC_KEYBOARD_PORTRAIT_EXPANDED = "pc_keyboard_portrait_expanded"
+    private const val KEY_PC_KEYBOARD_TABLET_SIDE_NUMPAD = "pc_keyboard_tablet_side_numpad"
     private const val ACTION_DEBUG_SET_NETEM = "com.ldq.rdp.DEBUG_SET_NETEM"
     private const val FLOATING_SNAPSHOT_COPY_TIMEOUT_MS = 90L
     private const val FULLSCREEN_BRIDGE_SETTLE_DELAY_MS = 85L
@@ -1963,6 +1973,7 @@ private fun RemoteSessionScreen(
   pcKeyboardController: VirtualPcKeyboardController,
   pcKeyboardVisualState: PcKeyboardVisualState,
   pcKeyboardPortraitExpanded: Boolean,
+  pcKeyboardTabletSideNumpad: Boolean,
   heldModifiers: SoftKeyboardHeldModifiers,
   accessoryKeyController: AccessoryKeyController,
   imeComposingText: String,
@@ -1984,6 +1995,7 @@ private fun RemoteSessionScreen(
   onSwitchKeyboardMode: (ActiveScreenKeyboardMode) -> Unit,
   onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit,
   onTogglePcKeyboardPortraitExpanded: (Boolean) -> Unit,
+  onTogglePcKeyboardTabletSideNumpad: (Boolean) -> Unit,
   onRestoreSoftKeyboardFocus: () -> Unit,
   onUpdateCustomShortcuts: (List<CustomShortcutItem>) -> Unit,
   onEnsurePointerCapture: () -> Unit,
@@ -3163,6 +3175,8 @@ private fun RemoteSessionScreen(
         isMacOsHost = profile.isMacOsHost,
         portraitExpanded = pcKeyboardPortraitExpanded,
         onTogglePortraitExpanded = onTogglePcKeyboardPortraitExpanded,
+        showTabletSideNumpad = pcKeyboardTabletSideNumpad,
+        onToggleTabletSideNumpad = onTogglePcKeyboardTabletSideNumpad,
         canPanUp = pcKeyboardEngaged && maxPanPx > 0f && currentTargetPanPx < maxPanPx - 1f,
         canPanDown = pcKeyboardEngaged && maxPanPx > 0f && currentTargetPanPx > 1f,
         onManualPanUp = {
