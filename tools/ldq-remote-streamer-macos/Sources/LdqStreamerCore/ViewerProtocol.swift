@@ -318,6 +318,36 @@ public func buildAndroidResolutionOptions(
     return opts
 }
 
+public struct ViewerDisplayOverrideConfig: Codable, Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+    public var scalePercent: Int
+
+    public init(width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+        self.width = width
+        self.height = height
+        self.scalePercent = scalePercent
+    }
+
+    public var isEmpty: Bool {
+        (width <= 0 || height <= 0) && scalePercent <= 0
+    }
+
+    public func normalized() -> ViewerDisplayOverrideConfig {
+        let nw: Int
+        let nh: Int
+        if width >= 320 && width <= 7680 && height >= 240 && height <= 4320 {
+            nw = width & ~1
+            nh = height & ~1
+        } else {
+            nw = 0
+            nh = 0
+        }
+        let ns = scalePercent <= 0 ? 0 : min(max(scalePercent, 100), 300)
+        return ViewerDisplayOverrideConfig(width: nw, height: nh, scalePercent: ns)
+    }
+}
+
 public struct ViewerConfig: Codable, Equatable, Sendable {
     public var ctrlAddr: String = ""
     public var ctrlToken: String = ""
@@ -367,6 +397,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var hasPassword: Bool = false
     public var relayPoolIds: [String] = []
     public var relayPool: [ViewerRelayPoolEntry] = []
+    public var selectedDisplayId: String = ""
+    public var displayOverrides: [String: ViewerDisplayOverrideConfig] = [:]
 
     // Local macOS viewer UX preferences (not stored by Go control server unless set in-session).
     public var enableCursorCache: Bool = true
@@ -402,9 +434,44 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         }
         if isHostAndroid {
             androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
+            selectedDisplayId = ""
+            displayOverrides = [:]
         } else {
             androidKeepUnlocked = false
             androidDimScreen = false
+            selectedDisplayId = String(selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+            var cleaned: [String: ViewerDisplayOverrideConfig] = [:]
+            for (rawK, rawV) in displayOverrides {
+                let k = rawK.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty, k.count <= 256 else { continue }
+                let norm = rawV.normalized()
+                if !norm.isEmpty {
+                    cleaned[k] = norm
+                }
+            }
+            displayOverrides = cleaned
+        }
+    }
+
+    public func overrideForDisplay(_ displayId: String) -> ViewerDisplayOverrideConfig {
+        displayOverrides[displayId]?.normalized() ?? ViewerDisplayOverrideConfig()
+    }
+
+    public mutating func setDisplayOverride(_ displayId: String, width w: Int, height h: Int, scalePercent sc: Int) {
+        let cleanId = displayId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanId.isEmpty || cleanId == "vdd" {
+            if w >= 0 && h >= 0 {
+                self.width = w
+                self.height = h
+            }
+            self.scalePercent = sc
+            return
+        }
+        let norm = ViewerDisplayOverrideConfig(width: w, height: h, scalePercent: sc).normalized()
+        if norm.isEmpty {
+            displayOverrides.removeValue(forKey: cleanId)
+        } else {
+            displayOverrides[cleanId] = norm
         }
     }
 
@@ -418,6 +485,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
+        case selectedDisplayId, displayOverrides
         case enableCursorCache, swapCmdCtrl
     }
 
@@ -471,6 +539,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         hasPassword = (try? c.decodeIfPresent(Bool.self, forKey: .hasPassword)) ?? !password.isEmpty
         relayPoolIds = (try? c.decodeIfPresent([String].self, forKey: .relayPoolIds)) ?? []
         relayPool = (try? c.decodeIfPresent([ViewerRelayPoolEntry].self, forKey: .relayPool)) ?? []
+        selectedDisplayId = (try? c.decodeIfPresent(String.self, forKey: .selectedDisplayId)) ?? ""
+        displayOverrides = (try? c.decodeIfPresent([String: ViewerDisplayOverrideConfig].self, forKey: .displayOverrides)) ?? [:]
         enableCursorCache = (try? c.decodeIfPresent(Bool.self, forKey: .enableCursorCache)) ?? true
         swapCmdCtrl = (try? c.decodeIfPresent(Bool.self, forKey: .swapCmdCtrl)) ?? false
         applyInitDefaultsIfNeeded()
@@ -546,6 +616,8 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var blockHostInput: Bool?
     public var androidKeepUnlocked: Bool?
     public var androidDimScreen: Bool?
+    public var selectedDisplayId: String?
+    public var displayOverrides: [String: ViewerDisplayOverrideConfig]?
 }
 
 public enum ViewerControlInboundMessage: Equatable, Sendable {
@@ -628,6 +700,8 @@ private struct RawControlEnvelope: Decodable {
     var blockHostInput: Bool?
     var androidKeepUnlocked: Bool?
     var androidDimScreen: Bool?
+    var selectedDisplayId: String?
+    var displayOverrides: [String: ViewerDisplayOverrideConfig]?
 }
 
 public enum ViewerControlCodec {
@@ -711,7 +785,9 @@ public enum ViewerControlCodec {
                 lockOnDisconnect: raw.lockOnDisconnect,
                 blockHostInput: raw.blockHostInput,
                 androidKeepUnlocked: raw.androidKeepUnlocked,
-                androidDimScreen: raw.androidDimScreen
+                androidDimScreen: raw.androidDimScreen,
+                selectedDisplayId: raw.selectedDisplayId,
+                displayOverrides: raw.displayOverrides
             ))
 
         case "route_switch_failed", "port_forwards_failed", "file_transfer_notice":

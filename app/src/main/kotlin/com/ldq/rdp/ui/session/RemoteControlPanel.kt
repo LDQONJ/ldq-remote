@@ -135,8 +135,10 @@ internal fun hasDeferredControlPanelChanges(
   pendingAutoUnlockWindows: Boolean,
   pendingUnlockPassword: String,
   pendingCodecMode: CodecMode,
+  physicalDisplayOverrideChanged: Boolean = false,
 ): Boolean = needReconnect ||
   liveResolutionMismatch ||
+  physicalDisplayOverrideChanged ||
   pendingFps != profile.streamFps ||
   pendingBitrateMbps != profile.targetBitrateMbps ||
   (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
@@ -268,6 +270,8 @@ internal fun RemoteSessionControlPanelCard(
   onToggleAndroidDimScreen: (Boolean) -> Unit,
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
+  displayList: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+  onSelectDisplay: (String) -> Unit = {},
   onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
   onOpenFileTransfer: () -> Unit,
@@ -447,11 +451,36 @@ internal fun RemoteSessionControlPanelCard(
 
   val connectedPeripherals by rememberConnectedPeripherals()
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
+  val activeHostDisplay = remember(displayList, profile.selectedDisplayId) {
+    val activeId = displayList.activeDisplayId.ifBlank { profile.selectedDisplayId }
+    displayList.displays.firstOrNull { it.id == activeId } ?: displayList.findActive()
+  }
+  val switchingOnVirtual = !profile.useVirtualDisplay && pendingVirtualDisplay
+  val editingPhysicalDisplay =
+    pendingProtocol == SessionProtocol.DIRECT_STREAM &&
+      !profile.isAndroidHost &&
+      !switchingOnVirtual &&
+      !(pendingVirtualDisplay && pendingPrivacyScreen) &&
+      activeHostDisplay != null &&
+      !activeHostDisplay.isVirtual
+  val savedPhysOverride = remember(activeHostDisplay?.id, profile.displayOverrides) {
+    val id = activeHostDisplay?.id.orEmpty()
+    if (id.isNotEmpty() && id != "vdd") profile.overrideForDisplay(id) else com.ldq.rdp.model.DisplayOverrideConfig()
+  }
+  var pendingPhysWidth by remember(activeHostDisplay?.id, savedPhysOverride) { mutableIntStateOf(savedPhysOverride.width) }
+  var pendingPhysHeight by remember(activeHostDisplay?.id, savedPhysOverride) { mutableIntStateOf(savedPhysOverride.height) }
+  var pendingPhysScalePercent by remember(activeHostDisplay?.id, savedPhysOverride) { mutableIntStateOf(savedPhysOverride.scalePercent) }
+  val physicalDisplayOverrideChanged = editingPhysicalDisplay && (
+    pendingPhysWidth != savedPhysOverride.width ||
+      pendingPhysHeight != savedPhysOverride.height ||
+      pendingPhysScalePercent != savedPhysOverride.scalePercent
+    )
+
   val resolutionPresets = remember(panelContext, isPortraitOrientation) {
     DeviceDisplayResolver.buildResolutionPresets(panelContext, portrait = isPortraitOrientation)
   }
   LaunchedEffect(isPortraitOrientation) {
-    if (profile.isAndroidHost) return@LaunchedEffect
+    if (profile.isAndroidHost || editingPhysicalDisplay) return@LaunchedEffect
     val (orientedW, orientedH) = DeviceDisplayResolver.orientedDimensions(
       width = pendingWidth,
       height = pendingHeight,
@@ -507,6 +536,7 @@ internal fun RemoteSessionControlPanelCard(
   val liveResolutionMismatch =
     pendingProtocol == SessionProtocol.DIRECT_STREAM &&
       pendingVirtualDisplay &&
+      !editingPhysicalDisplay &&
       hasLiveStreamResolutionMismatch(
         sessionState = sessionState,
         targetWidth = pendingWidth,
@@ -527,6 +557,7 @@ internal fun RemoteSessionControlPanelCard(
     pendingAutoUnlockWindows = pendingAutoUnlockWindows,
     pendingUnlockPassword = pendingUnlockPassword,
     pendingCodecMode = pendingCodecMode,
+    physicalDisplayOverrideChanged = physicalDisplayOverrideChanged,
   )
 
   val panelSurfaceColor = if (LocalLdqPalette.current.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
@@ -896,6 +927,47 @@ internal fun RemoteSessionControlPanelCard(
               }
 
               ControlPanelPage.DISPLAY -> {
+                if (pendingProtocol == SessionProtocol.DIRECT_STREAM &&
+                  !profile.isAndroidHost &&
+                  displayList.displays.isNotEmpty()
+                ) {
+                  PanelSectionCard(title = "显示器") {
+                    FlowRow(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      displayList.displays.forEach { disp ->
+                        val selected = disp.id == activeHostDisplay?.id
+                        val tag = buildString {
+                          append(disp.name)
+                          if (disp.isPrimary) append(" (主)")
+                          if (disp.width > 0 && disp.height > 0) {
+                            append(" · ${disp.width}×${disp.height}")
+                          }
+                        }
+                        MinimalChip(
+                          label = tag,
+                          selected = selected,
+                          onClick = {
+                            if (!selected) {
+                              expandResPicker = false
+                              expandScalePicker = false
+                              onSelectDisplay(disp.id)
+                            }
+                          },
+                        )
+                      }
+                    }
+                    if (displayList.displays.size > 1) {
+                      Text(
+                        text = "将远控画面切换到指定显示器，不同显示器的分辨率及缩放设置相互独立",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                      )
+                    }
+                  }
+                }
                 Surface(
                   modifier = Modifier.fillMaxWidth(),
                   shape = RoundedCornerShape(12.dp),
@@ -952,6 +1024,85 @@ internal fun RemoteSessionControlPanelCard(
                                 pendingWidth = opt.width
                                 pendingHeight = opt.height
                                 expandResPicker = false
+                              },
+                            )
+                          }
+                        }
+                      }
+                    } else if (editingPhysicalDisplay && activeHostDisplay != null) {
+                      val natW = activeHostDisplay.nativeWidth.takeIf { it > 0 } ?: activeHostDisplay.width
+                      val natH = activeHostDisplay.nativeHeight.takeIf { it > 0 } ?: activeHostDisplay.height
+                      val natScale = activeHostDisplay.nativeScalePercent.takeIf { it > 0 } ?: activeHostDisplay.scalePercent
+                      val resValueText = if (pendingPhysWidth <= 0 || pendingPhysHeight <= 0) {
+                        if (natW > 0 && natH > 0) "默认 (${natW}×$natH)" else "默认 (物理屏原生)"
+                      } else {
+                        "${pendingPhysWidth}×$pendingPhysHeight"
+                      }
+                      PanelNavRow(
+                        title = "分辨率",
+                        value = resValueText,
+                        expanded = expandResPicker,
+                        onClick = {
+                          expandResPicker = !expandResPicker
+                          if (expandResPicker) expandScalePicker = false
+                        },
+                      )
+                      if (expandResPicker) {
+                        FlowRow(
+                          modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          MinimalChip(
+                            label = if (natW > 0 && natH > 0) "默认 (${natW}×$natH)" else "默认",
+                            selected = pendingPhysWidth <= 0 || pendingPhysHeight <= 0,
+                            onClick = {
+                              pendingPhysWidth = 0
+                              pendingPhysHeight = 0
+                              expandResPicker = false
+                            },
+                          )
+                          val physModes = activeHostDisplay.modes.ifEmpty {
+                            resolutionPresets.map {
+                              com.ldq.rdp.rdp.DirectStreamProtocol.DisplayModeOption(it.width, it.height)
+                            }
+                          }
+                          physModes.forEach { mode ->
+                            MinimalChip(
+                              label = "${mode.width}×${mode.height}",
+                              selected = pendingPhysWidth == mode.width && pendingPhysHeight == mode.height,
+                              onClick = {
+                                pendingPhysWidth = mode.width
+                                pendingPhysHeight = mode.height
+                                expandResPicker = false
+                              },
+                            )
+                          }
+                        }
+                      }
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      PanelNavRow(
+                        title = "显示缩放",
+                        value = if (pendingPhysScalePercent <= 0) "默认 ($natScale%)" else "$pendingPhysScalePercent%",
+                        expanded = expandScalePicker,
+                        onClick = {
+                          expandScalePicker = !expandScalePicker
+                          if (expandScalePicker) expandResPicker = false
+                        },
+                      )
+                      if (expandScalePicker) {
+                        FlowRow(
+                          modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          ConnectionProfile.UNIFIED_SCALE_PRESETS.forEach { preset ->
+                            MinimalChip(
+                              label = if (preset == 0) "默认 ($natScale%)" else "$preset%",
+                              selected = pendingPhysScalePercent == preset,
+                              onClick = {
+                                pendingPhysScalePercent = preset
+                                expandScalePicker = false
                               },
                             )
                           }
@@ -2082,6 +2233,9 @@ internal fun RemoteSessionControlPanelCard(
                 pendingUnlockPassword = profile.unlockPassword
                 pendingWidth = profile.width
                 pendingHeight = profile.height
+                pendingPhysWidth = savedPhysOverride.width
+                pendingPhysHeight = savedPhysOverride.height
+                pendingPhysScalePercent = savedPhysOverride.scalePercent
                 pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)
                 pendingFps = profile.streamFps
                 pendingScalePercent = profile.resolvedUnifiedScale()
@@ -2143,7 +2297,14 @@ internal fun RemoteSessionControlPanelCard(
               ),
               contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
               onClick = {
-                val baseProfile = profile.copy(
+                val nextSelectedDisplayId = when {
+                  profile.isAndroidHost -> ""
+                  !profile.useVirtualDisplay && pendingVirtualDisplay -> "vdd"
+                  profile.useVirtualDisplay && !pendingVirtualDisplay && profile.selectedDisplayId == "vdd" -> ""
+                  pendingVirtualDisplay && pendingPrivacyScreen -> "vdd"
+                  else -> profile.selectedDisplayId
+                }
+                val baseProfile0 = profile.copy(
                   host = cleanHost,
                   port = parsedPendingPort,
                   username = pendingUsername.trim(),
@@ -2170,7 +2331,18 @@ internal fun RemoteSessionControlPanelCard(
                   touchInputMode = pendingTouchInputMode,
                   mouseSensitivity = pendingMouseSensitivity,
                   physicalMouseSensitivity = pendingPhysicalMouseSensitivity,
+                  selectedDisplayId = nextSelectedDisplayId,
                 ).withUnifiedScale(pendingScalePercent)
+                val baseProfile = if (editingPhysicalDisplay && activeHostDisplay != null) {
+                  baseProfile0.withDisplayOverride(
+                    displayId = activeHostDisplay.id,
+                    overrideWidth = pendingPhysWidth,
+                    overrideHeight = pendingPhysHeight,
+                    overrideScalePercent = pendingPhysScalePercent,
+                  )
+                } else {
+                  baseProfile0
+                }
                 val updated = if (sessionRelayPool.isNotEmpty() && (pendingRelayPoolIds.isNotEmpty() || cleanServer.isBlank())) {
                   bindProfileToRelayPool(baseProfile, pendingRelayPoolIds, sessionRelayPool)
                 } else if (cleanServer == profile.tunnelServer.trim()) {

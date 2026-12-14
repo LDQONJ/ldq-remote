@@ -31,6 +31,43 @@ public struct DisplayOriginSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct PhysicalDisplayModeBackup: Codable, Equatable, Sendable {
+    public let displayID: UInt32
+    public let vendorNumber: UInt32
+    public let modelNumber: UInt32
+    public let serialNumber: UInt32
+    public let isBuiltin: Bool
+    public let logicalWidth: Int
+    public let logicalHeight: Int
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let refreshRate: Double
+
+    public init(
+        displayID: UInt32,
+        vendorNumber: UInt32,
+        modelNumber: UInt32,
+        serialNumber: UInt32,
+        isBuiltin: Bool,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        refreshRate: Double
+    ) {
+        self.displayID = displayID
+        self.vendorNumber = vendorNumber
+        self.modelNumber = modelNumber
+        self.serialNumber = serialNumber
+        self.isBuiltin = isBuiltin
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.refreshRate = refreshRate
+    }
+}
+
 public struct DisplayTopologyBackupRecord: Codable, Equatable, Sendable {
     public static let currentVersion = 1
 
@@ -38,17 +75,20 @@ public struct DisplayTopologyBackupRecord: Codable, Equatable, Sendable {
     public let pid: Int32
     public let createdUnixMs: Int64
     public let entries: [DisplayOriginSnapshot]
+    public let physicalModeBackups: [PhysicalDisplayModeBackup]?
 
     public init(
         version: Int = DisplayTopologyBackupRecord.currentVersion,
         pid: Int32,
         createdUnixMs: Int64,
-        entries: [DisplayOriginSnapshot]
+        entries: [DisplayOriginSnapshot],
+        physicalModeBackups: [PhysicalDisplayModeBackup]? = nil
     ) {
         self.version = version
         self.pid = pid
         self.createdUnixMs = createdUnixMs
         self.entries = entries
+        self.physicalModeBackups = physicalModeBackups
     }
 
     public func encodePrettyJSON() throws -> Data {

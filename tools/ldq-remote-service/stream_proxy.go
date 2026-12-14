@@ -60,6 +60,7 @@ const (
 	streamMsgExtendControl   byte = 0x0A
 	streamMsgSessionEnded        byte = 0x0B
 	streamMsgHostAwaitingConsent byte = 0x0D
+	streamMsgDisplayList         byte = 0x0E
 	streamMsgHello               byte = 0x10
 	streamMsgSetVideoCfg     byte = 0x11
 	streamMsgRequestIDR      byte = 0x12
@@ -73,6 +74,7 @@ const (
 	streamMsgUnlockSession   byte = 0x1A
 	streamMsgTouchInput      byte = 0x1C
 	streamMsgPenInput        byte = 0x1D
+	streamMsgSelectDisplay   byte = 0x1E
 	streamMsgAuth            byte = 0x1F
 	streamCfgFlagExtend      byte = 0x40
 	streamCfgFlagBlockHost   byte = 0x80
@@ -459,8 +461,9 @@ func proxyStreamHostWithExtend(
 		reqWriteMu     sync.Mutex
 		cfgCacheMu     sync.Mutex
 		cachedHello    []byte
-		cachedVideoCfg []byte
-		cachedBitrate  []byte
+		cachedVideoCfg      []byte
+		cachedSelectDisplay []byte
+		cachedBitrate       []byte
 		clientDiscLock atomic.Bool
 	)
 	getStreamer := func() net.Conn {
@@ -751,6 +754,10 @@ func proxyStreamHostWithExtend(
 			} else if msgType == streamMsgSetVideoCfg {
 				cfgCacheMu.Lock()
 				cachedVideoCfg = append([]byte(nil), payload...)
+				cfgCacheMu.Unlock()
+			} else if msgType == streamMsgSelectDisplay {
+				cfgCacheMu.Lock()
+				cachedSelectDisplay = append([]byte(nil), payload...)
 				cfgCacheMu.Unlock()
 			}
 			if msgType == streamMsgSpecialAction && len(payload) > 0 {
@@ -1068,6 +1075,7 @@ func proxyStreamHostWithExtend(
 		cfgCacheMu.Lock()
 		hCopy := append([]byte(nil), cachedHello...)
 		vCopy := append([]byte(nil), cachedVideoCfg...)
+		dCopy := append([]byte(nil), cachedSelectDisplay...)
 		bCopy := append([]byte(nil), cachedBitrate...)
 		cfgCacheMu.Unlock()
 
@@ -1082,6 +1090,11 @@ func proxyStreamHostWithExtend(
 		}
 		if len(vCopy) > 0 {
 			if err := writeFramedPacket(dst, streamMsgSetVideoCfg, vCopy); err != nil {
+				return err
+			}
+		}
+		if len(dCopy) > 0 {
+			if err := writeFramedPacket(dst, streamMsgSelectDisplay, dCopy); err != nil {
 				return err
 			}
 		}

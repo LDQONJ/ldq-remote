@@ -17,34 +17,45 @@ public enum DisplayMath {
         let srcW = Swift.max(320, displayPixelW)
         let srcH = Swift.max(240, displayPixelH)
         let aspect = Double(srcW) / Double(srcH)
+        let srcPortrait = srcH > srcW
+        let defaultMaxW = srcPortrait ? 2400 : 3840
+        let defaultMaxH = srcPortrait ? 3840 : 2400
+        let outMinW = srcPortrait ? 240 : 320
+        let outMinH = srcPortrait ? 320 : 240
 
         let boundW: Int
         let boundH: Int
         if requestedW > 0 && requestedH > 0 {
-            boundW = Swift.min(srcW, Swift.max(320, requestedW))
-            boundH = Swift.min(srcH, Swift.max(240, requestedH))
+            boundW = Swift.min(srcW, Swift.max(outMinW, requestedW))
+            boundH = Swift.min(srcH, Swift.max(outMinH, requestedH))
         } else if requestedW > 0 {
-            boundW = Swift.min(srcW, Swift.max(320, requestedW))
-            boundH = Swift.min(srcH, 2400)
+            boundW = Swift.min(srcW, Swift.max(outMinW, requestedW))
+            boundH = Swift.min(srcH, defaultMaxH)
         } else if requestedH > 0 {
-            boundW = Swift.min(srcW, 3840)
-            boundH = Swift.min(srcH, Swift.max(240, requestedH))
+            boundW = Swift.min(srcW, defaultMaxW)
+            boundH = Swift.min(srcH, Swift.max(outMinH, requestedH))
         } else {
-            boundW = Swift.min(srcW, 3840)
-            boundH = Swift.min(srcH, 2400)
+            boundW = Swift.min(srcW, defaultMaxW)
+            boundH = Swift.min(srcH, defaultMaxH)
         }
 
-        // Aspect-fit within (boundW, boundH).
-        var outW = boundW
+        let usePortraitCap = (boundH > boundW && boundW <= 2400) || (srcPortrait && requestedW <= 0 && requestedH <= 0)
+        let finalMaxW = usePortraitCap ? 2400 : 3840
+        let finalMaxH = usePortraitCap ? 3840 : 2400
+        let effBoundW = Swift.min(boundW, finalMaxW)
+        let effBoundH = Swift.min(boundH, finalMaxH)
+
+        // Aspect-fit within (effBoundW, effBoundH) under symmetric <= 3840x2400 bounds.
+        var outW = effBoundW
         var outH = Int((Double(outW) / aspect).rounded())
-        if outH > boundH {
-            outH = boundH
+        if outH > effBoundH {
+            outH = effBoundH
             outW = Int((Double(outH) * aspect).rounded())
         }
 
         return (
-            width: evenClamped(outW, min: 320, max: 3840),
-            height: evenClamped(outH, min: 240, max: 2400)
+            width: evenClamped(outW, min: outMinW, max: finalMaxW),
+            height: evenClamped(outH, min: outMinH, max: finalMaxH)
         )
     }
 

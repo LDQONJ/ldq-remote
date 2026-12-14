@@ -26,6 +26,8 @@ struct HudCallbacks {
   std::function<void()> onReconnectSession;
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
   std::function<void(const std::string& mode)> onApplyAndroidResolution;
+  std::function<void(const std::string& displayId)> onSelectDisplay;
+  std::function<void(const std::string& displayId, int width, int height, int scalePercent)> onApplyPhysicalDisplay;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
   std::function<void(const std::string& kind, const std::string& addr)> onSwitchRoute;
   std::function<void(const DesktopControlClient::NetworkConfigUpdate&)> onApplyNetworkConfig;
@@ -71,6 +73,7 @@ class HudOverlay {
       bool isFloating = false,
       bool isViewOnly = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
+  void updateDisplayList(const stream::HostDisplayList& list);
   void tickElapsed();
   void reposition();
   void syncVisibility();
@@ -256,6 +259,9 @@ class HudOverlay {
       SET_RES,
       SET_ANDROID_RES,
       SET_SCALE,
+      SELECT_DISPLAY,
+      SET_PHYS_RES,
+      SET_PHYS_SCALE,
       SET_STREAM_FPS,
       SET_STREAM_BITRATE,
       SET_STREAM_BITRATE_SLIDER,
@@ -436,6 +442,7 @@ class HudOverlay {
 
   ViewerConfig cfg_{};
   ViewerTelemetry telemetry_{};
+  stream::HostDisplayList displayList_{};
   int actualW_ = 1920;
   int actualH_ = 1080;
   bool isConnected_ = false;

@@ -20,6 +20,7 @@ enum MsgType : uint8_t {
   MSG_HOST_UPDATING = 0x09,
   MSG_EXTEND_CONTROL = 0x0A,
   MSG_CURSOR_METRICS = 0x0C,
+  MSG_DISPLAY_LIST = 0x0E,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -34,6 +35,7 @@ enum MsgType : uint8_t {
   MSG_TEXT_INPUT = 0x1B,
   MSG_TOUCH_INPUT = 0x1C,
   MSG_PEN_INPUT = 0x1D,
+  MSG_SELECT_DISPLAY = 0x1E,
   MSG_AUTH = 0x1F,
 };
 

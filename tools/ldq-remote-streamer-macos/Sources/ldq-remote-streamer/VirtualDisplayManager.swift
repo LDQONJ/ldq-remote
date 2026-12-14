@@ -331,6 +331,24 @@ final class MacVirtualDisplayManager {
     private var bridge: LdqMacVirtualDisplayBridge?
     private var savedPhysicalOrigins: [LdqMacDisplayOriginEntry] = []
     private var savedPhysicalPrimaryID: CGDirectDisplayID = 0
+    private struct SavedPhysicalModeOverride {
+        let displayID: CGDirectDisplayID
+        let vendorNumber: UInt32
+        let modelNumber: UInt32
+        let serialNumber: UInt32
+        let isBuiltin: Bool
+        let logicalWidth: Int
+        let logicalHeight: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let refreshRate: Double
+        let nativeDisplayWidth: Int
+        let nativeDisplayHeight: Int
+        let nativeScalePercent: Int
+        let basePixelWidth: Int
+        let basePixelHeight: Int
+    }
+    private var savedPhysicalModes: [String: SavedPhysicalModeOverride] = [:]
     private var activeSpec: VirtualDisplaySpec?
     private var activeExtendMode = false
     private var activeExtendPlacement: ExtendPlacement = .right
@@ -435,31 +453,121 @@ final class MacVirtualDisplayManager {
         try? FileManager.default.removeItem(at: backupFileURL())
     }
 
-    @discardableResult
-    static func restoreBackupIfPresent() -> Bool {
+    static func physicalModeBackupFileURL() -> URL {
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let dir = appSupport.appendingPathComponent("ldq-remote", isDirectory: true)
+            return dir.appendingPathComponent("physical_mode_backup.json", isDirectory: false)
+        }
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ldq-remote-physical-mode-backup.json", isDirectory: false)
+    }
+
+    private static func persistPhysicalModeBackups(_ backups: [PhysicalDisplayModeBackup]) {
         backupLock.lock()
         defer { backupLock.unlock() }
-        let url = backupFileURL()
-        guard let data = try? Data(contentsOf: url) else {
-            return false
-        }
-        guard let record = try? DisplayTopologyBackupRecord.decodeJSON(data) else {
+        let url = physicalModeBackupFileURL()
+        if backups.isEmpty {
             try? FileManager.default.removeItem(at: url)
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(backups)
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            fputs("[vdd] ⚠️ failed writing physical mode backup: \(error.localizedDescription)\n", stderr)
+            fflush(stderr)
+        }
+    }
+
+    @discardableResult
+    static func restorePhysicalModeBackupsIfPresent() -> Bool {
+        backupLock.lock()
+        let url = physicalModeBackupFileURL()
+        let rawData = try? Data(contentsOf: url)
+        try? FileManager.default.removeItem(at: url)
+        backupLock.unlock()
+
+        guard let data = rawData,
+              let backups = try? JSONDecoder().decode([PhysicalDisplayModeBackup].self, from: data),
+              !backups.isEmpty
+        else {
             return false
         }
-
         let live = onlinePhysicalDisplays()
-        let targets = DisplayTopologyPolicy.matchRestoreTargets(saved: record.entries, live: live)
-        var restored = false
-        if !targets.isEmpty {
-            let entries = targets.map {
-                LdqMacDisplayOriginEntry(displayID: $0.displayID, x: $0.x, y: $0.y)
+        var restoredAny = false
+        for bk in backups {
+            let targetID: CGDirectDisplayID
+            if let exact = live.first(where: {
+                $0.displayID == bk.displayID
+                    && $0.vendorNumber == bk.vendorNumber
+                    && $0.modelNumber == bk.modelNumber
+                    && $0.serialNumber == bk.serialNumber
+                    && $0.isBuiltin == bk.isBuiltin
+            }) {
+                targetID = exact.displayID
+            } else if let hw = live.first(where: {
+                $0.vendorNumber == bk.vendorNumber
+                    && $0.modelNumber == bk.modelNumber
+                    && $0.serialNumber == bk.serialNumber
+                    && $0.isBuiltin == bk.isBuiltin
+            }) {
+                targetID = hw.displayID
+            } else if live.contains(where: { $0.displayID == bk.displayID }) {
+                targetID = bk.displayID
+            } else {
+                continue
             }
-            restored = LdqMacVirtualDisplayBridge.applyDisplayOrigins(entries)
-            fputs("[vdd] recovered display topology from backup: targets=\(targets.count) applied=\(restored)\n", stdout)
-            fflush(stdout)
+            let preferHi = bk.pixelWidth > bk.logicalWidth && bk.pixelHeight > bk.logicalHeight
+            if LdqMacVirtualDisplayBridge.applyMode(
+                onDisplay: targetID,
+                logicalWidth: UInt(max(320, bk.logicalWidth)),
+                logicalHeight: UInt(max(240, bk.logicalHeight)),
+                pixelWidth: UInt(max(320, bk.pixelWidth)),
+                pixelHeight: UInt(max(240, bk.pixelHeight)),
+                preferHiDPI: preferHi,
+                refreshRate: bk.refreshRate
+            ) {
+                restoredAny = true
+                fputs("[vdd] recovered physical display mode from backup: displayID=\(targetID) \(bk.logicalWidth)x\(bk.logicalHeight) (px \(bk.pixelWidth)x\(bk.pixelHeight))\n", stdout)
+            }
         }
-        try? FileManager.default.removeItem(at: url)
+        fflush(stdout)
+        return restoredAny
+    }
+
+    @discardableResult
+    static func restoreBackupIfPresent() -> Bool {
+        var restored = false
+        backupLock.lock()
+        let url = backupFileURL()
+        let data = try? Data(contentsOf: url)
+        if data != nil {
+            try? FileManager.default.removeItem(at: url)
+        }
+        backupLock.unlock()
+
+        if let data, let record = try? DisplayTopologyBackupRecord.decodeJSON(data) {
+            let live = onlinePhysicalDisplays()
+            let targets = DisplayTopologyPolicy.matchRestoreTargets(saved: record.entries, live: live)
+            if !targets.isEmpty {
+                let entries = targets.map {
+                    LdqMacDisplayOriginEntry(displayID: $0.displayID, x: $0.x, y: $0.y)
+                }
+                restored = LdqMacVirtualDisplayBridge.applyDisplayOrigins(entries)
+                fputs("[vdd] recovered display topology from backup: targets=\(targets.count) applied=\(restored)\n", stdout)
+                fflush(stdout)
+            }
+        }
+        if restorePhysicalModeBackupsIfPresent() {
+            restored = true
+        }
         return restored
     }
 
@@ -841,6 +949,11 @@ final class MacVirtualDisplayManager {
     }
 
     func deactivate() {
+        restoreAllPhysicalModeOverrides()
+        deactivateVirtualDisplayOnly()
+    }
+
+    func deactivateVirtualDisplayOnly() {
         removeTopologyObserver()
         curtain.close()
         inputGuard.stop()
@@ -931,5 +1044,519 @@ final class MacVirtualDisplayManager {
                 }
             }
         }
+    }
+
+    // MARK: - Multi-display enumeration & physical display mode override/restore
+
+    static func stableDisplayID(for did: CGDirectDisplayID) -> String {
+        if did == 0 { return "" }
+        if CGDisplayVendorNumber(did) == DisplayTopologyPolicy.virtualVendorID {
+            return "vdd"
+        }
+        if let uuidStr = LdqMacVirtualDisplayBridge.uuidString(for: did)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !uuidStr.isEmpty {
+            return "mac:\(uuidStr)"
+        }
+        let v = CGDisplayVendorNumber(did)
+        let m = CGDisplayModelNumber(did)
+        let s = CGDisplaySerialNumber(did)
+        let bi = CGDisplayIsBuiltin(did) != 0 ? 1 : 0
+        return "mac:\(v)-\(m)-\(s)-\(bi)"
+    }
+
+    private static func localizedScreenNamesByID() -> [CGDirectDisplayID: String] {
+        let collect: () -> [CGDirectDisplayID: String] = {
+            var map: [CGDirectDisplayID: String] = [:]
+            for screen in NSScreen.screens {
+                if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                    let did = CGDirectDisplayID(num.uint32Value)
+                    let nm = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if did != 0 && !nm.isEmpty {
+                        map[did] = nm
+                    }
+                }
+            }
+            return map
+        }
+        if Thread.isMainThread {
+            return collect()
+        }
+        return DispatchQueue.main.sync(execute: collect)
+    }
+
+    private static func allActiveDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        return ids.prefix(Int(count)).filter { $0 != 0 }
+    }
+
+    private static func inferBasePixelDimensions(modes: [LdqMacDisplayModeEntry], fallback: LdqMacDisplayModeEntry) -> (w: Int, h: Int) {
+        // Native panel resolution is best approximated by the largest 1x desktop mode,
+        // or falling back to the largest pixel dimensions across modes when only HiDPI modes exist.
+        var best1xArea: Int64 = 0
+        var best1xW = 0
+        var best1xH = 0
+        var bestHiArea: Int64 = 0
+        var bestHiW = 0
+        var bestHiH = 0
+        for m in modes {
+            let lw = Int(m.logicalWidth)
+            let lh = Int(m.logicalHeight)
+            let pw = Int(m.pixelWidth)
+            let ph = Int(m.pixelHeight)
+            if !m.isHiDPI {
+                let area = Int64(lw) * Int64(lh)
+                if area > best1xArea {
+                    best1xArea = area
+                    best1xW = lw
+                    best1xH = lh
+                }
+            } else {
+                let area = Int64(pw) * Int64(ph)
+                if area > bestHiArea {
+                    bestHiArea = area
+                    bestHiW = pw
+                    bestHiH = ph
+                }
+            }
+        }
+        if best1xArea > 0 {
+            return (best1xW, best1xH)
+        }
+        if bestHiArea > 0 {
+            return (bestHiW, bestHiH)
+        }
+        return (max(320, Int(fallback.pixelWidth)), max(240, Int(fallback.pixelHeight)))
+    }
+
+    private static func nearestScalePercent(baseW: Int, logicalW: Int, isHiDPI: Bool) -> Int {
+        guard isHiDPI, baseW > 0, logicalW > 0 else { return 100 }
+        let raw = (Double(baseW) / Double(logicalW)) * 100.0
+        let presets = [100, 125, 150, 175, 200, 225, 250, 300]
+        var best = 100
+        var bestDiff = 1e9
+        for p in presets {
+            let d = abs(Double(p) - raw)
+            if d < bestDiff {
+                bestDiff = d
+                best = p
+            }
+        }
+        return best
+    }
+
+    private static func buildSupportedModeOptions(
+        modes: [LdqMacDisplayModeEntry],
+        currentW: Int,
+        currentH: Int,
+        nativeW: Int,
+        nativeH: Int
+    ) -> [DisplayModeOptionPayload] {
+        var uniq = Set<String>()
+        var all: [(w: Int, h: Int)] = []
+        func add(_ w: Int, _ h: Int) {
+            guard (w >= 640 && h >= 480 && w <= 7680 && h <= 4320) ||
+                  (h > w && w >= 480 && h >= 640 && w <= 4320 && h <= 7680) else {
+                return
+            }
+            let key = "\(w)x\(h)"
+            if uniq.insert(key).inserted {
+                all.append((w, h))
+            }
+        }
+        add(nativeW, nativeH)
+        add(currentW, currentH)
+        for m in modes {
+            // Expose logical desktop dimensions (and native 1x resolutions) so users see standard macOS resolutions.
+            add(Int(m.logicalWidth), Int(m.logicalHeight))
+            if !m.isHiDPI {
+                add(Int(m.pixelWidth), Int(m.pixelHeight))
+            }
+        }
+        all.sort { a, b in
+            let aa = Int64(a.w) * Int64(a.h)
+            let ba = Int64(b.w) * Int64(b.h)
+            if aa != ba { return aa > ba }
+            return a.w > b.w
+        }
+        let maxModes = 16
+        if all.count <= maxModes {
+            return all.map { DisplayModeOptionPayload(w: $0.w, h: $0.h) }
+        }
+        let natAspect = nativeH > 0 ? (Double(nativeW) / Double(nativeH)) : (16.0 / 9.0)
+        var picked: [(w: Int, h: Int)] = []
+        var pickedKeys = Set<String>()
+        func pick(_ w: Int, _ h: Int) {
+            guard picked.count < maxModes else { return }
+            let k = "\(w)x\(h)"
+            if pickedKeys.insert(k).inserted {
+                picked.append((w, h))
+            }
+        }
+        if nativeW > 0 && nativeH > 0 { pick(nativeW, nativeH) }
+        if currentW > 0 && currentH > 0 { pick(currentW, currentH) }
+        for item in all where picked.count < maxModes {
+            let asp = Double(item.w) / Double(max(1, item.h))
+            if abs(asp - natAspect) <= 0.12 {
+                pick(item.w, item.h)
+            }
+        }
+        for item in all where picked.count < maxModes {
+            pick(item.w, item.h)
+        }
+        picked.sort { a, b in
+            let aa = Int64(a.w) * Int64(a.h)
+            let ba = Int64(b.w) * Int64(b.h)
+            if aa != ba { return aa > ba }
+            return a.w > b.w
+        }
+        return picked.map { DisplayModeOptionPayload(w: $0.w, h: $0.h) }
+    }
+
+    func resolveDisplayID(forStableId id: String) -> CGDirectDisplayID? {
+        guard !id.isEmpty else { return nil }
+        if id == "vdd" {
+            let cur = currentDisplayID
+            return cur != 0 ? cur : nil
+        }
+        for did in Self.allActiveDisplayIDs() {
+            if Self.stableDisplayID(for: did) == id {
+                return did
+            }
+        }
+        return nil
+    }
+
+    func enumerateDisplays(hidePhysicalForPrivacy: Bool) -> [HostDisplayDescriptorPayload] {
+        let activeIDs = Self.allActiveDisplayIDs()
+        guard !activeIDs.isEmpty else { return [] }
+        let mainID = CGMainDisplayID()
+        let names = Self.localizedScreenNamesByID()
+
+        lock.lock()
+        let savedSnapshot = savedPhysicalModes
+        lock.unlock()
+
+        struct TempItem {
+            let payload: HostDisplayDescriptorPayload
+            let posX: Double
+            let posY: Double
+        }
+
+        var items: [TempItem] = []
+        var physIdx = 0
+        for did in activeIDs {
+            let isVirt = CGDisplayVendorNumber(did) == DisplayTopologyPolicy.virtualVendorID
+            if hidePhysicalForPrivacy && !isVirt {
+                continue
+            }
+            let stableId = Self.stableDisplayID(for: did)
+            let bounds = CGDisplayBounds(did)
+            let curMode = LdqMacVirtualDisplayBridge.currentMode(for: did)
+            let logW = curMode.map { Int($0.logicalWidth) } ?? max(320, Int(bounds.size.width.rounded()))
+            let logH = curMode.map { Int($0.logicalHeight) } ?? max(240, Int(bounds.size.height.rounded()))
+            let pixW = curMode.map { Int($0.pixelWidth) } ?? logW
+            let pixH = curMode.map { Int($0.pixelHeight) } ?? logH
+            let rr = max(1, Int((curMode?.refreshRate ?? 60.0).rounded()))
+            let isPrimary = (did == mainID) || (abs(bounds.origin.x) <= 1.0 && abs(bounds.origin.y) <= 1.0)
+
+            let name: String
+            if isVirt {
+                name = "虚拟显示器"
+            } else {
+                physIdx += 1
+                if let loc = names[did], !loc.isEmpty {
+                    name = loc
+                } else if CGDisplayIsBuiltin(did) != 0 {
+                    name = "内建显示器"
+                } else {
+                    name = "显示器 \(physIdx)"
+                }
+            }
+
+            let modes = isVirt ? [] : LdqMacVirtualDisplayBridge.usableModes(for: did)
+            let baseDims: (w: Int, h: Int)
+            if let cm = curMode, !isVirt {
+                baseDims = Self.inferBasePixelDimensions(modes: modes, fallback: cm)
+            } else {
+                baseDims = (pixW, pixH)
+            }
+
+            let curScale: Int
+            if isVirt {
+                lock.lock()
+                let sp = activeSpec
+                lock.unlock()
+                if let sp, sp.hiDPI && sp.logicalWidth > 0 {
+                    curScale = Self.nearestScalePercent(baseW: sp.streamWidth, logicalW: sp.logicalWidth, isHiDPI: true)
+                } else {
+                    curScale = 100
+                }
+            } else {
+                let isHi = curMode?.isHiDPI ?? (pixW > logW && pixH > logH)
+                curScale = Self.nearestScalePercent(baseW: baseDims.w, logicalW: logW, isHiDPI: isHi)
+            }
+
+            let dispW = isVirt ? pixW : (curMode?.isHiDPI == true ? logW : pixW)
+            let dispH = isVirt ? pixH : (curMode?.isHiDPI == true ? logH : pixH)
+            let ov = savedSnapshot[stableId]
+            let natW = (!isVirt ? (ov?.nativeDisplayWidth ?? dispW) : dispW)
+            let natH = (!isVirt ? (ov?.nativeDisplayHeight ?? dispH) : dispH)
+            let natScale = (!isVirt ? (ov?.nativeScalePercent ?? curScale) : curScale)
+
+            let modeOpts = isVirt
+                ? []
+                : Self.buildSupportedModeOptions(
+                    modes: modes,
+                    currentW: dispW,
+                    currentH: dispH,
+                    nativeW: natW,
+                    nativeH: natH
+                )
+
+            let payload = HostDisplayDescriptorPayload(
+                id: stableId,
+                name: name,
+                isVirtual: isVirt,
+                isPrimary: isPrimary,
+                width: dispW,
+                height: dispH,
+                nativeWidth: natW,
+                nativeHeight: natH,
+                scalePercent: curScale,
+                nativeScalePercent: natScale,
+                refreshRate: rr,
+                modes: modeOpts
+            )
+            items.append(TempItem(payload: payload, posX: Double(bounds.origin.x), posY: Double(bounds.origin.y)))
+        }
+
+        items.sort { a, b in
+            if a.payload.isVirtual != b.payload.isVirtual {
+                return a.payload.isVirtual && !b.payload.isVirtual
+            }
+            if a.payload.isPrimary != b.payload.isPrimary {
+                return a.payload.isPrimary && !b.payload.isPrimary
+            }
+            if a.posX != b.posX { return a.posX < b.posX }
+            return a.posY < b.posY
+        }
+
+        var nameCounts: [String: Int] = [:]
+        for it in items where !it.payload.isVirtual {
+            nameCounts[it.payload.name, default: 0] += 1
+        }
+        var nameSeen: [String: Int] = [:]
+        return items.map { it in
+            let p = it.payload
+            if !p.isVirtual, (nameCounts[p.name] ?? 0) > 1 {
+                let idx = (nameSeen[p.name] ?? 0) + 1
+                nameSeen[p.name] = idx
+                return HostDisplayDescriptorPayload(
+                    id: p.id,
+                    name: "\(p.name) (\(idx))",
+                    isVirtual: p.isVirtual,
+                    isPrimary: p.isPrimary,
+                    width: p.width,
+                    height: p.height,
+                    nativeWidth: p.nativeWidth,
+                    nativeHeight: p.nativeHeight,
+                    scalePercent: p.scalePercent,
+                    nativeScalePercent: p.nativeScalePercent,
+                    refreshRate: p.refreshRate,
+                    modes: p.modes
+                )
+            }
+            return p
+        }
+    }
+
+    private func persistCurrentPhysicalModeBackupsLocked() {
+        let list = savedPhysicalModes.values.map { ov in
+            PhysicalDisplayModeBackup(
+                displayID: ov.displayID,
+                vendorNumber: ov.vendorNumber,
+                modelNumber: ov.modelNumber,
+                serialNumber: ov.serialNumber,
+                isBuiltin: ov.isBuiltin,
+                logicalWidth: ov.logicalWidth,
+                logicalHeight: ov.logicalHeight,
+                pixelWidth: ov.pixelWidth,
+                pixelHeight: ov.pixelHeight,
+                refreshRate: ov.refreshRate
+            )
+        }
+        Self.persistPhysicalModeBackups(list)
+    }
+
+    @discardableResult
+    func applyPhysicalDisplayOverride(
+        displayId: String,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        scalePercent: Int,
+        fps: Int
+    ) -> (displayID: CGDirectDisplayID, changed: Bool)? {
+        guard !displayId.isEmpty, displayId != "vdd",
+              let did = resolveDisplayID(forStableId: displayId),
+              CGDisplayVendorNumber(did) != DisplayTopologyPolicy.virtualVendorID
+        else {
+            return nil
+        }
+
+        let wantW = (requestedWidth > 0 && requestedHeight > 0) ? requestedWidth : 0
+        let wantH = (requestedWidth > 0 && requestedHeight > 0) ? requestedHeight : 0
+        let wantScale = scalePercent > 0 ? max(100, min(300, scalePercent)) : 0
+
+        // Both default => restore original mode if overridden.
+        if wantW == 0 && wantScale == 0 {
+            lock.lock()
+            let existing = savedPhysicalModes.removeValue(forKey: displayId)
+            persistCurrentPhysicalModeBackupsLocked()
+            lock.unlock()
+            if let ov = existing {
+                let preferHi = ov.pixelWidth > ov.logicalWidth && ov.pixelHeight > ov.logicalHeight
+                _ = LdqMacVirtualDisplayBridge.applyMode(
+                    onDisplay: did,
+                    logicalWidth: UInt(max(320, ov.logicalWidth)),
+                    logicalHeight: UInt(max(240, ov.logicalHeight)),
+                    pixelWidth: UInt(max(320, ov.pixelWidth)),
+                    pixelHeight: UInt(max(240, ov.pixelHeight)),
+                    preferHiDPI: preferHi,
+                    refreshRate: ov.refreshRate
+                )
+                fputs("[vdd] restored physical display \(displayId) to native \(ov.logicalWidth)x\(ov.logicalHeight) (px \(ov.pixelWidth)x\(ov.pixelHeight))\n", stdout)
+                fflush(stdout)
+                return (did, true)
+            }
+            return (did, false)
+        }
+
+        guard let curMode = LdqMacVirtualDisplayBridge.currentMode(for: did) else {
+            return (did, false)
+        }
+        let allModes = LdqMacVirtualDisplayBridge.usableModes(for: did)
+        let baseDims = Self.inferBasePixelDimensions(modes: allModes, fallback: curMode)
+
+        // Snapshot native mode before first modification.
+        lock.lock()
+        let saved: SavedPhysicalModeOverride
+        if let existing = savedPhysicalModes[displayId] {
+            saved = existing
+        } else {
+            let curDispW = curMode.isHiDPI ? Int(curMode.logicalWidth) : Int(curMode.pixelWidth)
+            let curDispH = curMode.isHiDPI ? Int(curMode.logicalHeight) : Int(curMode.pixelHeight)
+            let curScale = Self.nearestScalePercent(baseW: baseDims.w, logicalW: Int(curMode.logicalWidth), isHiDPI: curMode.isHiDPI)
+            let snap = SavedPhysicalModeOverride(
+                displayID: did,
+                vendorNumber: CGDisplayVendorNumber(did),
+                modelNumber: CGDisplayModelNumber(did),
+                serialNumber: CGDisplaySerialNumber(did),
+                isBuiltin: CGDisplayIsBuiltin(did) != 0,
+                logicalWidth: Int(curMode.logicalWidth),
+                logicalHeight: Int(curMode.logicalHeight),
+                pixelWidth: Int(curMode.pixelWidth),
+                pixelHeight: Int(curMode.pixelHeight),
+                refreshRate: curMode.refreshRate,
+                nativeDisplayWidth: curDispW,
+                nativeDisplayHeight: curDispH,
+                nativeScalePercent: curScale,
+                basePixelWidth: baseDims.w,
+                basePixelHeight: baseDims.h
+            )
+            savedPhysicalModes[displayId] = snap
+            persistCurrentPhysicalModeBackupsLocked()
+            saved = snap
+        }
+        lock.unlock()
+
+        let targetLogW: Int
+        let targetLogH: Int
+        let targetPixW: Int
+        let targetPixH: Int
+        let preferHiDPI: Bool
+
+        if wantW > 0 && wantH > 0 {
+            if wantScale == 0 {
+                // Keep original HiDPI preference when matching the selected resolution.
+                let origHi = saved.pixelWidth > saved.logicalWidth && saved.pixelHeight > saved.logicalHeight
+                targetLogW = wantW
+                targetLogH = wantH
+                preferHiDPI = origHi
+                targetPixW = origHi ? wantW * 2 : wantW
+                targetPixH = origHi ? wantH * 2 : wantH
+            } else if wantScale <= 110 {
+                targetLogW = wantW
+                targetLogH = wantH
+                preferHiDPI = false
+                targetPixW = wantW
+                targetPixH = wantH
+            } else {
+                let sf = Double(wantScale) / 100.0
+                targetLogW = max(320, Int((Double(wantW) / sf).rounded()))
+                targetLogH = max(240, Int((Double(wantH) / sf).rounded()))
+                preferHiDPI = true
+                targetPixW = targetLogW * 2
+                targetPixH = targetLogH * 2
+            }
+        } else {
+            // Only scalePercent overridden on physical display; derive logical target from native base pixels.
+            if wantScale <= 110 {
+                targetLogW = saved.basePixelWidth
+                targetLogH = saved.basePixelHeight
+                preferHiDPI = false
+                targetPixW = saved.basePixelWidth
+                targetPixH = saved.basePixelHeight
+            } else {
+                let sf = Double(wantScale) / 100.0
+                targetLogW = max(320, Int((Double(saved.basePixelWidth) / sf).rounded()))
+                targetLogH = max(240, Int((Double(saved.basePixelHeight) / sf).rounded()))
+                preferHiDPI = true
+                targetPixW = targetLogW * 2
+                targetPixH = targetLogH * 2
+            }
+        }
+
+        let applied = LdqMacVirtualDisplayBridge.applyMode(
+            onDisplay: did,
+            logicalWidth: UInt(max(320, targetLogW)),
+            logicalHeight: UInt(max(240, targetLogH)),
+            pixelWidth: UInt(max(320, targetPixW)),
+            pixelHeight: UInt(max(240, targetPixH)),
+            preferHiDPI: preferHiDPI,
+            refreshRate: Double(max(30, fps))
+        )
+        fputs("[vdd] applied physical display \(displayId) mode (req=\(wantW)x\(wantH) scale=\(wantScale)% -> log=\(targetLogW)x\(targetLogH) hiDPI=\(preferHiDPI) applied=\(applied))\n", stdout)
+        fflush(stdout)
+        return (did, applied)
+    }
+
+    func restoreAllPhysicalModeOverrides() {
+        lock.lock()
+        let toRestore = savedPhysicalModes
+        savedPhysicalModes.removeAll()
+        persistCurrentPhysicalModeBackupsLocked()
+        lock.unlock()
+
+        guard !toRestore.isEmpty else { return }
+        for (dispId, ov) in toRestore {
+            let liveID = resolveDisplayID(forStableId: dispId) ?? ov.displayID
+            let preferHi = ov.pixelWidth > ov.logicalWidth && ov.pixelHeight > ov.logicalHeight
+            let ok = LdqMacVirtualDisplayBridge.applyMode(
+                onDisplay: liveID,
+                logicalWidth: UInt(max(320, ov.logicalWidth)),
+                logicalHeight: UInt(max(240, ov.logicalHeight)),
+                pixelWidth: UInt(max(320, ov.pixelWidth)),
+                pixelHeight: UInt(max(240, ov.pixelHeight)),
+                preferHiDPI: preferHi,
+                refreshRate: ov.refreshRate
+            )
+            fputs("[vdd] restored physical display \(dispId) mode \(ov.logicalWidth)x\(ov.logicalHeight) (ok=\(ok))\n", stdout)
+        }
+        fflush(stdout)
     }
 }

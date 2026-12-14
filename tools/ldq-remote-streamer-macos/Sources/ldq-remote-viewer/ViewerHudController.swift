@@ -27,6 +27,8 @@ enum HudTab: Int, CaseIterable {
 
 protocol ViewerHudActionDelegate: AnyObject {
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool)
+    func hudDidSelectDisplay(_ displayId: String)
+    func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int)
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
@@ -311,6 +313,7 @@ final class ViewerHudController: NSObject {
 
     private var config: ViewerConfig
     private var telemetry: ViewerTelemetry = ViewerTelemetry()
+    private var displayList: DisplayListMessage = DisplayListMessage(activeDisplayId: "", displays: [])
     private var palette: HudPalette
     private var activeTab: HudTab = .home
     private(set) var isPanelOpen: Bool = false
@@ -497,6 +500,14 @@ final class ViewerHudController: NSObject {
         syncNetworkDraftFromConfig(force: false)
         refreshTelemetryUI()
         if rebuildPanelIfOpen && isPanelOpen && changed {
+            rebuildCurrentTabBody()
+        }
+    }
+
+    func updateDisplayList(_ list: DisplayListMessage) {
+        let changed = (self.displayList != list)
+        self.displayList = list
+        if isPanelOpen && changed && activeTab == .display {
             rebuildCurrentTabBody()
         }
     }
@@ -2444,6 +2455,60 @@ final class ViewerHudController: NSObject {
     private func buildDisplayPage() {
         let isStream = hudIsStreamSession(config)
 
+        let activeHostDisplay: HostDisplayDescriptorPayload?
+        if isStream && !config.isHostAndroid && !displayList.displays.isEmpty {
+            let wantId = !displayList.activeDisplayId.isEmpty ? displayList.activeDisplayId : config.selectedDisplayId
+            activeHostDisplay = displayList.displays.first(where: { $0.id == wantId }) ?? displayList.displays.first
+        } else {
+            activeHostDisplay = nil
+        }
+        let editingPhysicalDisplay = isStream
+            && !config.isHostAndroid
+            && !(config.useVirtualDisplay && config.privacyScreen)
+            && (activeHostDisplay?.isVirtual == false)
+
+        if isStream && !config.isHostAndroid && !displayList.displays.isEmpty {
+            addSectionTitle("显示器")
+            addCard(paddingH: 12, paddingV: 10, spacing: 8) { stack in
+                let buttons = displayList.displays.map { disp in
+                    var title = disp.name
+                    if disp.isPrimary { title += " (主)" }
+                    if disp.width > 0 && disp.height > 0 {
+                        title += " · \(disp.width)×\(disp.height)"
+                    }
+                    let selected = (disp.id == activeHostDisplay?.id)
+                    return CallbackButton.pill(
+                        title,
+                        palette: palette,
+                        selected: selected,
+                        fontSize: 11.5,
+                        minHeight: 30
+                    ) { [weak self] in
+                        guard let self, !selected else { return }
+                        self.config.selectedDisplayId = disp.id
+                        self.displayList = DisplayListMessage(activeDisplayId: disp.id, displays: self.displayList.displays)
+                        self.expandResPicker = false
+                        self.expandScalePicker = false
+                        self.setAdaptingResolution(true)
+                        self.delegate?.hudDidSelectDisplay(disp.id)
+                        self.rebuildCurrentTabBody()
+                    }
+                }
+                let grid = makeWrapChipGrid(buttons: buttons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 12))
+                stack.addArrangedSubview(grid)
+                grid.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                if displayList.displays.count > 1 {
+                    let note = HudUiFactory.makeWrappingLabel(
+                        "不同显示器的分辨率及缩放设置相互独立",
+                        size: 11,
+                        color: palette.textMuted
+                    )
+                    stack.addArrangedSubview(note)
+                    note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                }
+            }
+        }
+
         if config.isHostAndroid {
             let effSW = telemetry.captureWidth > 0 ? telemetry.captureWidth : (config.hostScreenWidth > 0 ? config.hostScreenWidth : telemetry.streamWidth)
             let effSH = telemetry.captureHeight > 0 ? telemetry.captureHeight : (config.hostScreenHeight > 0 ? config.hostScreenHeight : telemetry.streamHeight)
@@ -2532,6 +2597,118 @@ final class ViewerHudController: NSObject {
                     noteLbl.trailingAnchor.constraint(equalTo: noteWrap.trailingAnchor, constant: -4),
                 ])
                 items.append(noteWrap)
+                addDividedRows(items, into: stack)
+            }
+        } else if editingPhysicalDisplay, let physDisp = activeHostDisplay {
+            addCard(paddingH: 10, paddingV: 2) { stack in
+                var items: [NSView] = []
+                let ov = config.overrideForDisplay(physDisp.id)
+                let natW = physDisp.nativeWidth > 0 ? physDisp.nativeWidth : physDisp.width
+                let natH = physDisp.nativeHeight > 0 ? physDisp.nativeHeight : physDisp.height
+                let natScale = physDisp.nativeScalePercent > 0 ? physDisp.nativeScalePercent : physDisp.scalePercent
+                let resVal: String
+                if ov.width <= 0 || ov.height <= 0 {
+                    resVal = (natW > 0 && natH > 0) ? "默认 (\(natW)×\(natH))" : "默认 (物理屏原生)"
+                } else {
+                    resVal = "\(ov.width)×\(ov.height)"
+                }
+                items.append(
+                    HudNavRowView(
+                        title: "分辨率",
+                        value: resVal,
+                        expandedChevron: expandResPicker,
+                        palette: palette,
+                        height: 46
+                    ) { [weak self] in
+                        self?.expandResPicker.toggle()
+                        self?.rebuildCurrentTabBody()
+                    }
+                )
+
+                if expandResPicker {
+                    var chipButtons: [CallbackButton] = []
+                    let defLabel = (natW > 0 && natH > 0) ? "默认 (\(natW)×\(natH))" : "默认"
+                    chipButtons.append(
+                        CallbackButton.pill(
+                            defLabel,
+                            palette: palette,
+                            selected: ov.width <= 0 || ov.height <= 0,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            let cur = self.config.overrideForDisplay(physDisp.id)
+                            self.config.setDisplayOverride(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent)
+                            self.expandResPicker = false
+                            self.setAdaptingResolution(true)
+                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent)
+                            self.rebuildCurrentTabBody()
+                        }
+                    )
+                    let modes: [DisplayModeOptionPayload] = !physDisp.modes.isEmpty ? physDisp.modes : [
+                        DisplayModeOptionPayload(w: 3840, h: 2160),
+                        DisplayModeOptionPayload(w: 2560, h: 1440),
+                        DisplayModeOptionPayload(w: 1920, h: 1200),
+                        DisplayModeOptionPayload(w: 1920, h: 1080),
+                        DisplayModeOptionPayload(w: 1280, h: 720),
+                    ]
+                    for m in modes {
+                        chipButtons.append(
+                            CallbackButton.pill(
+                                "\(m.w)×\(m.h)",
+                                palette: palette,
+                                selected: ov.width == m.w && ov.height == m.h,
+                                fontSize: 11.5,
+                                minHeight: 30
+                            ) { [weak self] in
+                                guard let self else { return }
+                                let cur = self.config.overrideForDisplay(physDisp.id)
+                                self.config.setDisplayOverride(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent)
+                                self.expandResPicker = false
+                                self.setAdaptingResolution(true)
+                                self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent)
+                                self.rebuildCurrentTabBody()
+                            }
+                        )
+                    }
+                    items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+                }
+
+                let scaleVal = (ov.scalePercent <= 0) ? "默认 (\(natScale)%)" : "\(ov.scalePercent)%"
+                items.append(
+                    HudNavRowView(
+                        title: "显示缩放",
+                        value: scaleVal,
+                        expandedChevron: expandScalePicker,
+                        palette: palette,
+                        height: 46
+                    ) { [weak self] in
+                        self?.expandScalePicker.toggle()
+                        self?.rebuildCurrentTabBody()
+                    }
+                )
+
+                if expandScalePicker {
+                    let scales = [0, 100, 125, 150, 175, 200, 225, 250]
+                    let chipButtons = scales.map { sc in
+                        CallbackButton.pill(
+                            sc == 0 ? "默认 (\(natScale)%)" : "\(sc)%",
+                            palette: palette,
+                            selected: ov.scalePercent == sc,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            let cur = self.config.overrideForDisplay(physDisp.id)
+                            self.config.setDisplayOverride(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc)
+                            self.expandScalePicker = false
+                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc)
+                            self.rebuildCurrentTabBody()
+                        }
+                    }
+                    items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+                }
+
                 addDividedRows(items, into: stack)
             }
         } else {
@@ -2720,7 +2897,14 @@ final class ViewerHudController: NSObject {
                     ) { [weak self] on in
                         guard let self else { return }
                         self.config.useVirtualDisplay = on
-                        if !on { self.config.privacyScreen = false }
+                        if on {
+                            self.config.selectedDisplayId = "vdd"
+                        } else {
+                            self.config.privacyScreen = false
+                            if self.config.selectedDisplayId == "vdd" {
+                                self.config.selectedDisplayId = ""
+                            }
+                        }
                         self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
                         self.rebuildCurrentTabBody()
                     }
@@ -2770,6 +2954,9 @@ final class ViewerHudController: NSObject {
             ) { [weak self] on in
                 guard let self else { return }
                 self.config.privacyScreen = on
+                if on {
+                    self.config.selectedDisplayId = "vdd"
+                }
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 

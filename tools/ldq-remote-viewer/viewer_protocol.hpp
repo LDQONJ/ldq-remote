@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -106,6 +107,24 @@ struct ViewerTelemetry {
   std::vector<PortForwardStatus> portForwardStatuses;
 };
 
+struct DisplayOverrideConfig {
+  int width = 0;
+  int height = 0;
+  int scalePercent = 0;
+
+  bool isEmpty() const { return (width <= 0 || height <= 0) && scalePercent <= 0; }
+  void normalize() {
+    if (width >= 320 && width <= 7680 && height >= 240 && height <= 4320) {
+      width &= ~1;
+      height &= ~1;
+    } else {
+      width = 0;
+      height = 0;
+    }
+    scalePercent = (scalePercent <= 0) ? 0 : std::clamp(scalePercent, 100, 300);
+  }
+};
+
 struct ViewerConfig {
   std::string ctrlAddr;
   std::string ctrlToken;
@@ -142,6 +161,8 @@ struct ViewerConfig {
   bool blockHostInput = false;
   bool androidKeepUnlocked = false;
   bool androidDimScreen = false;
+  std::string selectedDisplayId;
+  std::map<std::string, DisplayOverrideConfig> displayOverrides;
   std::string themeMode = "dark";
   bool lightTheme = false;
   bool autoSwitchRelay = true;
@@ -163,6 +184,30 @@ struct ViewerConfig {
   }
   bool isStreamOnlyHost() const {
     return isMacHost() || isAndroidHost();
+  }
+  DisplayOverrideConfig overrideForDisplay(const std::string& dispId) const {
+    auto it = displayOverrides.find(dispId);
+    if (it == displayOverrides.end()) return {};
+    DisplayOverrideConfig c = it->second;
+    c.normalize();
+    return c;
+  }
+  void setDisplayOverride(const std::string& dispId, int w, int h, int sc) {
+    if (dispId.empty() || dispId == "vdd") {
+      if (w >= 0 && h >= 0) {
+        width = w;
+        height = h;
+      }
+      scalePercent = sc;
+      return;
+    }
+    DisplayOverrideConfig c{w, h, sc};
+    c.normalize();
+    if (c.isEmpty()) {
+      displayOverrides.erase(dispId);
+    } else {
+      displayOverrides[dispId] = c;
+    }
   }
 };
 
@@ -578,6 +623,44 @@ inline void parseRelayPoolArrayJson(const std::string& arr, std::vector<RelayPoo
   }
 }
 
+inline void parseDisplayOverridesJson(
+    const std::string& obj,
+    std::map<std::string, DisplayOverrideConfig>& out) {
+  out.clear();
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool isCont, bool) {
+    if (k.empty() || k.size() > 256 || !isCont) return;
+    DisplayOverrideConfig ov{};
+    json_lite::iterateObject(v, [&](const std::string& ok, const std::string& ovVal, bool, bool) {
+      if (ok == "width") ov.width = std::atoi(ovVal.c_str());
+      else if (ok == "height") ov.height = std::atoi(ovVal.c_str());
+      else if (ok == "scalePercent") ov.scalePercent = std::atoi(ovVal.c_str());
+    });
+    ov.normalize();
+    if (!ov.isEmpty()) {
+      out[k] = ov;
+    }
+  });
+}
+
+inline std::string serializeDisplayOverridesJson(const std::map<std::string, DisplayOverrideConfig>& overrides) {
+  std::string js = "{";
+  bool first = true;
+  for (const auto& kv : overrides) {
+    if (kv.first.empty() || kv.first.size() > 256) continue;
+    DisplayOverrideConfig c = kv.second;
+    c.normalize();
+    if (c.isEmpty()) continue;
+    if (!first) js.push_back(',');
+    first = false;
+    js += json_lite::escapeString(kv.first);
+    js += ":{\"width\":" + std::to_string(c.width) +
+          ",\"height\":" + std::to_string(c.height) +
+          ",\"scalePercent\":" + std::to_string(c.scalePercent) + "}";
+  }
+  js.push_back('}');
+  return js;
+}
+
 inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
   return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
     if (k == "ctrlAddr") cfg.ctrlAddr = v;
@@ -615,6 +698,8 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
     else if (k == "androidKeepUnlocked") cfg.androidKeepUnlocked = (v == "true");
     else if (k == "androidDimScreen") cfg.androidDimScreen = (v == "true");
+    else if (k == "selectedDisplayId") cfg.selectedDisplayId = v;
+    else if (k == "displayOverrides" && isCont) parseDisplayOverridesJson(v, cfg.displayOverrides);
     else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
     else if (k == "lightTheme") cfg.lightTheme = (v == "true");
     else if (k == "autoSwitchRelay") cfg.autoSwitchRelay = (v == "true");
@@ -699,6 +784,10 @@ struct ControlMessage {
   bool androidKeepUnlocked = false;
   bool hasAndroidDimScreen = false;
   bool androidDimScreen = false;
+  bool hasSelectedDisplayId = false;
+  std::string selectedDisplayId;
+  bool hasDisplayOverrides = false;
+  std::map<std::string, DisplayOverrideConfig> displayOverrides;
   bool hasTheme = false;
   std::string themeMode;
   bool lightTheme = false;
@@ -800,6 +889,12 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     } else if (k == "androidDimScreen") {
       msg.androidDimScreen = (v == "true");
       msg.hasAndroidDimScreen = true;
+    } else if (k == "selectedDisplayId") {
+      msg.selectedDisplayId = v;
+      msg.hasSelectedDisplayId = true;
+    } else if (k == "displayOverrides" && isCont) {
+      parseDisplayOverridesJson(v, msg.displayOverrides);
+      msg.hasDisplayOverrides = true;
     } else if (k == "themeMode") {
       msg.themeMode = v;
       msg.telemetry.themeMode = v;
@@ -978,38 +1073,35 @@ class DesktopControlClient {
   }
 
   void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
-    char buf[960];
     const std::string androidMode = cfg.isAndroidHost() ? cfg.androidResolutionMode : "";
     const bool keepUnlocked = cfg.isAndroidHost() && cfg.androidKeepUnlocked;
     const bool dimScreen = cfg.isAndroidHost() && cfg.androidDimScreen;
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"hostScreenWidth\":%d,\"hostScreenHeight\":%d,"
-        "\"androidResolutionMode\":%s,\"scalePercent\":%d,\"fullscreen\":%s,"
-        "\"interceptSystemKeys\":%s,\"streamFps\":%d,\"targetBitrateMbps\":%d,\"preferHevc\":%s,"
-        "\"useVirtualDisplay\":%s,\"privacyScreen\":%s,\"redirectAudio\":%s,\"muteWhenUnfocused\":%s,\"lockOnDisconnect\":%s,"
-        "\"blockHostInput\":%s,\"androidKeepUnlocked\":%s,\"androidDimScreen\":%s}",
-        cfg.width,
-        cfg.height,
-        cfg.hostScreenWidth,
-        cfg.hostScreenHeight,
-        json_lite::escapeString(androidMode).c_str(),
-        cfg.scalePercent,
-        fullscreen ? "true" : "false",
-        cfg.interceptSystemKeys ? "true" : "false",
-        cfg.streamFps,
-        cfg.targetBitrateMbps,
-        cfg.preferHevc ? "true" : "false",
-        cfg.useVirtualDisplay ? "true" : "false",
-        cfg.privacyScreen ? "true" : "false",
-        cfg.redirectAudio ? "true" : "false",
-        cfg.muteWhenUnfocused ? "true" : "false",
-        cfg.lockOnDisconnect ? "true" : "false",
-        cfg.blockHostInput ? "true" : "false",
-        keepUnlocked ? "true" : "false",
-        dimScreen ? "true" : "false");
-    sendLine(buf);
+    std::string line = "{\"cmd\":\"save_display\"";
+    line += ",\"width\":" + std::to_string(cfg.width);
+    line += ",\"height\":" + std::to_string(cfg.height);
+    line += ",\"hostScreenWidth\":" + std::to_string(cfg.hostScreenWidth);
+    line += ",\"hostScreenHeight\":" + std::to_string(cfg.hostScreenHeight);
+    line += ",\"androidResolutionMode\":" + json_lite::escapeString(androidMode);
+    line += ",\"scalePercent\":" + std::to_string(cfg.scalePercent);
+    line += ",\"fullscreen\":" + std::string(fullscreen ? "true" : "false");
+    line += ",\"interceptSystemKeys\":" + std::string(cfg.interceptSystemKeys ? "true" : "false");
+    line += ",\"streamFps\":" + std::to_string(cfg.streamFps);
+    line += ",\"targetBitrateMbps\":" + std::to_string(cfg.targetBitrateMbps);
+    line += ",\"preferHevc\":" + std::string(cfg.preferHevc ? "true" : "false");
+    line += ",\"useVirtualDisplay\":" + std::string(cfg.useVirtualDisplay ? "true" : "false");
+    line += ",\"privacyScreen\":" + std::string(cfg.privacyScreen ? "true" : "false");
+    line += ",\"redirectAudio\":" + std::string(cfg.redirectAudio ? "true" : "false");
+    line += ",\"muteWhenUnfocused\":" + std::string(cfg.muteWhenUnfocused ? "true" : "false");
+    line += ",\"lockOnDisconnect\":" + std::string(cfg.lockOnDisconnect ? "true" : "false");
+    line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");
+    line += ",\"androidKeepUnlocked\":" + std::string(keepUnlocked ? "true" : "false");
+    line += ",\"androidDimScreen\":" + std::string(dimScreen ? "true" : "false");
+    if (!cfg.isAndroidHost()) {
+      line += ",\"selectedDisplayId\":" + json_lite::escapeString(cfg.selectedDisplayId);
+      line += ",\"displayOverrides\":" + serializeDisplayOverridesJson(cfg.displayOverrides);
+    }
+    line += "}";
+    sendLine(line);
   }
 
   void sendDisconnect() {

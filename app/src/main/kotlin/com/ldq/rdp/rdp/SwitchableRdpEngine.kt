@@ -40,6 +40,9 @@ class SwitchableRdpEngine(
   override val extendControlEvents: SharedFlow<DirectStreamProtocol.ExtendControlEvent> =
     directStreamEngine.extendControlEvents
 
+  val displayList: StateFlow<DirectStreamProtocol.HostDisplayListState> =
+    directStreamEngine.displayList
+
   @Volatile private var activeProtocol: SessionProtocol = initialProtocol
   @Volatile private var lastSurface: Surface? = null
   @Volatile private var lastWidth: Int = 0
@@ -257,6 +260,22 @@ class SwitchableRdpEngine(
         androidResolutionMode = androidResolutionMode,
         hostScreenWidth = hostScreenWidth,
         hostScreenHeight = hostScreenHeight,
+      )
+    }
+  }
+
+  fun selectDirectStreamDisplay(
+    displayId: String,
+    width: Int = 0,
+    height: Int = 0,
+    scalePercent: Int = 0,
+  ) {
+    if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
+      directStreamEngine.selectDisplay(
+        displayId = displayId,
+        width = width,
+        height = height,
+        scalePercent = scalePercent,
       )
     }
   }

@@ -39,6 +39,7 @@ enum MsgType : uint8_t {
   MSG_SESSION_ENDED = 0x0B,
   MSG_CURSOR_METRICS = 0x0C,
   MSG_HOST_AWAITING_CONSENT = 0x0D,
+  MSG_DISPLAY_LIST = 0x0E,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -52,6 +53,7 @@ enum MsgType : uint8_t {
   MSG_TUNNEL_METRICS = 0x19,
   MSG_UNLOCK_SESSION = 0x1A,
   MSG_TEXT_INPUT = 0x1B,
+  MSG_SELECT_DISPLAY = 0x1E,
 };
 
 enum VideoFlags : uint8_t {
@@ -1974,6 +1976,284 @@ inline std::string formatSessionEndedMessage(const std::string& reason, const st
     return !by.empty() ? (by + " 已解除与本机的配对，连接已断开") : "对方已解除与本机的配对，连接已断开";
   }
   return !by.empty() ? ("当前远控已被 " + by + " 远程断开") : "当前远控已被远程断开";
+}
+
+struct DisplayModeOption {
+  int width = 0;
+  int height = 0;
+};
+
+struct HostDisplayInfo {
+  std::string id;
+  std::string name;
+  bool isVirtual = false;
+  bool isPrimary = false;
+  int width = 0;
+  int height = 0;
+  int nativeWidth = 0;
+  int nativeHeight = 0;
+  int scalePercent = 100;
+  int nativeScalePercent = 100;
+  int refreshRate = 60;
+  std::vector<DisplayModeOption> modes;
+};
+
+struct HostDisplayList {
+  std::string activeDisplayId;
+  std::vector<HostDisplayInfo> displays;
+
+  const HostDisplayInfo* findActive() const {
+    for (const auto& d : displays) {
+      if (d.id == activeDisplayId) return &d;
+    }
+    return displays.empty() ? nullptr : &displays[0];
+  }
+};
+
+inline std::vector<uint8_t> encodeSelectDisplay(
+    const std::string& displayId,
+    int width = 0,
+    int height = 0,
+    int scalePercent = 0) {
+  std::string cleanId = displayId;
+  if (cleanId.size() > 256) cleanId.resize(256);
+  int nw = 0, nh = 0;
+  if (width >= 320 && width <= 7680 && height >= 240 && height <= 4320) {
+    nw = width & ~1;
+    nh = height & ~1;
+  }
+  int ns = (scalePercent <= 0) ? 0 : std::clamp(scalePercent, 100, 300);
+  std::string esc;
+  esc.reserve(cleanId.size() + 8);
+  for (unsigned char ch : cleanId) {
+    switch (ch) {
+      case '"': esc += "\\\""; break;
+      case '\\': esc += "\\\\"; break;
+      case '\b': esc += "\\b"; break;
+      case '\f': esc += "\\f"; break;
+      case '\n': esc += "\\n"; break;
+      case '\r': esc += "\\r"; break;
+      case '\t': esc += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char u[8]{};
+          std::snprintf(u, sizeof(u), "\\u%04x", static_cast<unsigned>(ch));
+          esc += u;
+        } else {
+          esc.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  std::string js = "{\"displayId\":\"" + esc + "\",\"width\":" + std::to_string(nw) +
+                   ",\"height\":" + std::to_string(nh) + ",\"scalePercent\":" + std::to_string(ns) + "}";
+  return std::vector<uint8_t>(js.begin(), js.end());
+}
+
+namespace detail {
+
+inline void skipDispJsonWs(const std::string& s, size_t& pos) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+}
+
+inline bool parseDispJsonString(const std::string& s, size_t& pos, std::string& out) {
+  skipDispJsonWs(s, pos);
+  if (pos >= s.size() || s[pos] != '"') return false;
+  ++pos;
+  out.clear();
+  while (pos < s.size()) {
+    char c = s[pos++];
+    if (c == '"') return true;
+    if (c == '\\' && pos < s.size()) {
+      char e = s[pos++];
+      switch (e) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+          if (pos + 4 <= s.size()) {
+            uint32_t cp = 0;
+            for (int k = 0; k < 4; ++k) {
+              char h = s[pos++];
+              cp <<= 4;
+              if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+              else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+              else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+            }
+            if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+            else if (cp <= 0x7FF) {
+              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+          }
+          break;
+        }
+        default: out.push_back(e); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+inline bool skipDispJsonValue(const std::string& s, size_t& pos) {
+  skipDispJsonWs(s, pos);
+  if (pos >= s.size()) return false;
+  char c = s[pos];
+  if (c == '"') {
+    std::string dummy;
+    return parseDispJsonString(s, pos, dummy);
+  }
+  if (c == '{' || c == '[') {
+    char open = c, close = (c == '{') ? '}' : ']';
+    int depth = 0;
+    bool inStr = false;
+    while (pos < s.size()) {
+      char ch = s[pos++];
+      if (inStr) {
+        if (ch == '\\' && pos < s.size()) { ++pos; }
+        else if (ch == '"') { inStr = false; }
+      } else {
+        if (ch == '"') inStr = true;
+        else if (ch == open) ++depth;
+        else if (ch == close) {
+          --depth;
+          if (depth == 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+  while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+         s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+    ++pos;
+  }
+  return true;
+}
+
+inline bool parseDispJsonToken(const std::string& s, size_t& pos, std::string& out, bool& isCont) {
+  skipDispJsonWs(s, pos);
+  isCont = false;
+  if (pos >= s.size()) return false;
+  if (s[pos] == '"') return parseDispJsonString(s, pos, out);
+  if (s[pos] == '{' || s[pos] == '[') {
+    isCont = true;
+    size_t start = pos;
+    if (!skipDispJsonValue(s, pos)) return false;
+    out = s.substr(start, pos - start);
+    return true;
+  }
+  size_t start = pos;
+  if (!skipDispJsonValue(s, pos)) return false;
+  out = s.substr(start, pos - start);
+  return true;
+}
+
+template <typename Fn>
+inline bool iterateDispJsonObj(const std::string& s, Fn fn) {
+  size_t pos = 0;
+  skipDispJsonWs(s, pos);
+  if (pos >= s.size() || s[pos] != '{') return false;
+  ++pos;
+  while (pos < s.size()) {
+    skipDispJsonWs(s, pos);
+    if (pos < s.size() && s[pos] == '}') return true;
+    std::string k, v;
+    bool isCont = false;
+    if (!parseDispJsonString(s, pos, k)) return false;
+    skipDispJsonWs(s, pos);
+    if (pos >= s.size() || s[pos] != ':') return false;
+    ++pos;
+    if (!parseDispJsonToken(s, pos, v, isCont)) return false;
+    fn(k, v, isCont);
+    skipDispJsonWs(s, pos);
+    if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
+    if (pos < s.size() && s[pos] == '}') return true;
+    return false;
+  }
+  return false;
+}
+
+template <typename Fn>
+inline void iterateDispJsonArr(const std::string& arr, Fn fn) {
+  size_t pos = 0;
+  skipDispJsonWs(arr, pos);
+  if (pos >= arr.size() || arr[pos] != '[') return;
+  ++pos;
+  while (pos < arr.size()) {
+    skipDispJsonWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ']') return;
+    std::string elem;
+    bool isCont = false;
+    if (!parseDispJsonToken(arr, pos, elem, isCont)) return;
+    fn(elem, isCont);
+    skipDispJsonWs(arr, pos);
+    if (pos < arr.size() && arr[pos] == ',') ++pos;
+  }
+}
+
+}  // namespace detail
+
+inline bool parseDisplayList(const uint8_t* data, size_t len, HostDisplayList& out) {
+  out = {};
+  if (!data || len == 0 || len > 262144U) return false;
+  std::string raw(reinterpret_cast<const char*>(data), len);
+  bool ok = detail::iterateDispJsonObj(raw, [&](const std::string& k, const std::string& v, bool isCont) {
+    if (k == "activeDisplayId" && !isCont) {
+      out.activeDisplayId = v;
+    } else if (k == "displays" && isCont) {
+      detail::iterateDispJsonArr(v, [&](const std::string& elem, bool elemCont) {
+        if (!elemCont) return;
+        HostDisplayInfo info{};
+        detail::iterateDispJsonObj(elem, [&](const std::string& dk, const std::string& dv, bool dCont) {
+          if (dk == "id") info.id = dv;
+          else if (dk == "name") info.name = dv;
+          else if (dk == "isVirtual") info.isVirtual = (dv == "true");
+          else if (dk == "isPrimary") info.isPrimary = (dv == "true");
+          else if (dk == "width") info.width = std::atoi(dv.c_str());
+          else if (dk == "height") info.height = std::atoi(dv.c_str());
+          else if (dk == "nativeWidth") info.nativeWidth = std::atoi(dv.c_str());
+          else if (dk == "nativeHeight") info.nativeHeight = std::atoi(dv.c_str());
+          else if (dk == "scalePercent") info.scalePercent = std::atoi(dv.c_str());
+          else if (dk == "nativeScalePercent") info.nativeScalePercent = std::atoi(dv.c_str());
+          else if (dk == "refreshRate") info.refreshRate = std::atoi(dv.c_str());
+          else if (dk == "modes" && dCont) {
+            detail::iterateDispJsonArr(dv, [&](const std::string& me, bool mCont) {
+              if (!mCont) return;
+              DisplayModeOption mo{};
+              detail::iterateDispJsonObj(me, [&](const std::string& mk, const std::string& mv, bool) {
+                if (mk == "w") mo.width = std::atoi(mv.c_str());
+                else if (mk == "h") mo.height = std::atoi(mv.c_str());
+              });
+              if (mo.width >= 320 && mo.height >= 240) {
+                info.modes.push_back(mo);
+              }
+            });
+          }
+        });
+        if (!info.id.empty()) {
+          if (info.name.empty()) info.name = info.id;
+          if (info.nativeWidth <= 0) info.nativeWidth = info.width;
+          if (info.nativeHeight <= 0) info.nativeHeight = info.height;
+          if (info.scalePercent <= 0) info.scalePercent = 100;
+          if (info.nativeScalePercent <= 0) info.nativeScalePercent = info.scalePercent;
+          if (info.refreshRate <= 0) info.refreshRate = 60;
+          out.displays.push_back(std::move(info));
+        }
+      });
+    }
+  });
+  return ok;
 }
 
 }  // namespace ldq_viewer::stream

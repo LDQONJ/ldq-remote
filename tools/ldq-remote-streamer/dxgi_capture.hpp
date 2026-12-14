@@ -138,6 +138,7 @@ class DxgiCapturer {
   uint64_t capture_generation() const { return capture_generation_; }
   DesktopRect desktop_rect() const { return desktop_rect_; }
   const std::wstring& bound_desktop_name() const { return bound_desktop_name_; }
+  const std::wstring& active_gdi_device() const { return active_gdi_device_; }
 
   bool is_dxgi_pointer_visible() const { return dxgi_pointer_visible_; }
   static bool should_suppress_hcursor_fallback_visibility(
@@ -241,6 +242,7 @@ class DxgiCapturer {
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vp_out_view_;
 
   DesktopRect desktop_rect_{};
+  std::wstring active_gdi_device_;
   uint32_t capture_w_ = 0;
   uint32_t capture_h_ = 0;
   uint32_t requested_w_ = 0;

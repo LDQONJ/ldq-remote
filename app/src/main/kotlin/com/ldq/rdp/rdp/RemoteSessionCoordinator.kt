@@ -2035,7 +2035,13 @@ object RemoteSessionCoordinator {
       runCatching { active.repository.upsertProfile(mergedUpdated) }
     }
     com.ldq.rdp.tunnel.StandalonePortForwardManager.syncProfileUpdate(appCtx, mergedUpdated)
-    val streamResolutionMismatch = !mergedUpdated.isAndroidHost && hasLiveStreamResolutionMismatch(
+    val activeDispForApply = active.engine.displayList.value.findActive()
+    val isCurrentlyPhysical = !mergedUpdated.isAndroidHost &&
+      activeDispForApply != null &&
+      !activeDispForApply.isVirtual &&
+      !(mergedUpdated.useVirtualDisplay && mergedUpdated.privacyScreen) &&
+      !(!prevProfile.useVirtualDisplay && mergedUpdated.useVirtualDisplay)
+    val streamResolutionMismatch = !mergedUpdated.isAndroidHost && !isCurrentlyPhysical && hasLiveStreamResolutionMismatch(
       sessionState = curSession,
       targetWidth = mergedUpdated.width,
       targetHeight = mergedUpdated.height,
@@ -2044,6 +2050,9 @@ object RemoteSessionCoordinator {
       (mergedUpdated.androidResolutionMode != prevProfile.androidResolutionMode ||
         mergedUpdated.width != prevProfile.width ||
         mergedUpdated.height != prevProfile.height)
+    val displaySelectionChanged = !mergedUpdated.isAndroidHost &&
+      (mergedUpdated.selectedDisplayId != prevProfile.selectedDisplayId ||
+        mergedUpdated.displayOverrides != prevProfile.displayOverrides)
     val streamParamsChanged =
       androidResChanged ||
         (!mergedUpdated.isAndroidHost && (mergedUpdated.width != prevProfile.width || mergedUpdated.height != prevProfile.height)) ||
@@ -2073,23 +2082,62 @@ object RemoteSessionCoordinator {
           }
         }
       }
-      if (mergedUpdated.sessionProtocol == SessionProtocol.DIRECT_STREAM && streamParamsChanged) {
-        active.engine.updateDirectStreamConfig(
-          width = mergedUpdated.width,
-          height = mergedUpdated.height,
-          fps = mergedUpdated.streamFps,
-          bitrateMbps = mergedUpdated.targetBitrateMbps,
-          useVirtualDisplay = mergedUpdated.useVirtualDisplay,
-          privacyScreen = mergedUpdated.privacyScreen,
-          redirectAudio = mergedUpdated.redirectAudio,
-          lockOnDisconnect = mergedUpdated.lockOnDisconnect,
-          streamScalePercent = mergedUpdated.streamScalePercent,
-          blockHostInput = mergedUpdated.blockHostInput,
-          androidResolutionMode = mergedUpdated.androidResolutionMode,
-          hostScreenWidth = mergedUpdated.hostScreenWidth,
-          hostScreenHeight = mergedUpdated.hostScreenHeight,
-        )
+      if (mergedUpdated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+        if (streamParamsChanged) {
+          active.engine.updateDirectStreamConfig(
+            width = mergedUpdated.width,
+            height = mergedUpdated.height,
+            fps = mergedUpdated.streamFps,
+            bitrateMbps = mergedUpdated.targetBitrateMbps,
+            useVirtualDisplay = mergedUpdated.useVirtualDisplay,
+            privacyScreen = mergedUpdated.privacyScreen,
+            redirectAudio = mergedUpdated.redirectAudio,
+            lockOnDisconnect = mergedUpdated.lockOnDisconnect,
+            streamScalePercent = mergedUpdated.streamScalePercent,
+            blockHostInput = mergedUpdated.blockHostInput,
+            androidResolutionMode = mergedUpdated.androidResolutionMode,
+            hostScreenWidth = mergedUpdated.hostScreenWidth,
+            hostScreenHeight = mergedUpdated.hostScreenHeight,
+          )
+        }
+        if (displaySelectionChanged || (!mergedUpdated.isAndroidHost && mergedUpdated.useVirtualDisplay != prevProfile.useVirtualDisplay)) {
+          val effDispId = when {
+            mergedUpdated.useVirtualDisplay && mergedUpdated.privacyScreen -> "vdd"
+            !prevProfile.useVirtualDisplay && mergedUpdated.useVirtualDisplay -> "vdd"
+            prevProfile.useVirtualDisplay && !mergedUpdated.useVirtualDisplay && mergedUpdated.selectedDisplayId == "vdd" -> ""
+            else -> mergedUpdated.selectedDisplayId.ifBlank { activeDispForApply?.id.orEmpty() }
+          }
+          val (selW, selH, selSc) = if (effDispId == "vdd" || (effDispId.isEmpty() && mergedUpdated.useVirtualDisplay)) {
+            Triple(mergedUpdated.width, mergedUpdated.height, mergedUpdated.streamScalePercent)
+          } else {
+            val ov = mergedUpdated.overrideForDisplay(effDispId)
+            Triple(ov.width, ov.height, ov.scalePercent)
+          }
+          active.engine.selectDirectStreamDisplay(effDispId, selW, selH, selSc)
+        }
       }
+    }
+    return true
+  }
+
+  fun selectDirectStreamDisplay(context: Context, sessionId: String, displayId: String): Boolean {
+    val active = synchronized(lock) { sessions[sessionId]?.session } ?: return false
+    val cur = active.profile
+    if (cur.isAndroidHost || active.isExtendMode) return false
+    val cleanId = displayId.trim().take(256)
+    val updated = cur.copy(selectedDisplayId = cleanId)
+    updateProfile(sessionId, updated)
+    active.scope.launch(Dispatchers.IO) {
+      runCatching { active.repository.upsertProfile(updated) }
+    }
+    if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      val (w, h, sc) = if (cleanId == "vdd") {
+        Triple(updated.width, updated.height, updated.streamScalePercent)
+      } else {
+        val ov = updated.overrideForDisplay(cleanId)
+        Triple(ov.width, ov.height, ov.scalePercent)
+      }
+      active.engine.selectDirectStreamDisplay(cleanId, w, h, sc)
     }
     return true
   }

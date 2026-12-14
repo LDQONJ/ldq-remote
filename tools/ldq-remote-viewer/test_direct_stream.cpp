@@ -3623,6 +3623,93 @@ void runSoftwareRenderBenchmark(bool headless) {
   }
 }
 
+void testMultiDisplayProtocolAndHud() {
+  // 1. MSG_DISPLAY_LIST parsing & MSG_SELECT_DISPLAY encoding.
+  const std::string listJson =
+      R"({"activeDisplayId":"vdd","displays":[{"id":"vdd","name":"虚拟显示器","isVirtual":true,"isPrimary":true,"width":2560,"height":1600,"nativeWidth":2560,"nativeHeight":1600,"scalePercent":150,"nativeScalePercent":150,"refreshRate":60,"modes":[]},{"id":"win:DISPLAY#DELA1D2#5","name":"DELL U2723QE","isVirtual":false,"isPrimary":false,"width":3840,"height":2160,"nativeWidth":3840,"nativeHeight":2160,"scalePercent":150,"nativeScalePercent":150,"refreshRate":60,"modes":[{"w":3840,"h":2160},{"w":2560,"h":1440},{"w":1920,"h":1080}]}]})";
+  HostDisplayList parsed{};
+  assert(parseDisplayList(reinterpret_cast<const uint8_t*>(listJson.data()), listJson.size(), parsed));
+  assert(parsed.activeDisplayId == "vdd");
+  assert(parsed.displays.size() == 2);
+  assert(parsed.displays[1].id == "win:DISPLAY#DELA1D2#5");
+  assert(parsed.displays[1].name == "DELL U2723QE");
+  assert(!parsed.displays[1].isVirtual);
+  assert(parsed.displays[1].modes.size() == 3);
+  assert(parsed.displays[1].modes[1].width == 2560 && parsed.displays[1].modes[1].height == 1440);
+
+  auto selBytes = encodeSelectDisplay("win:DISPLAY#DELA1D2#5", 2561, 1441, 125);
+  std::string selStr(selBytes.begin(), selBytes.end());
+  assert(selStr.find(R"("displayId":"win:DISPLAY#DELA1D2#5")") != std::string::npos);
+  assert(selStr.find(R"("width":2560)") != std::string::npos);
+  assert(selStr.find(R"("height":1440)") != std::string::npos);
+  assert(selStr.find(R"("scalePercent":125)") != std::string::npos);
+
+  // 2. ViewerConfig JSON roundtrip with selectedDisplayId + displayOverrides.
+  ViewerConfig cfg{};
+  const std::string initJson =
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","sessionProtocol":"DIRECT_STREAM","width":2560,"height":1600,"scalePercent":150,"useVirtualDisplay":true,"privacyScreen":false,"selectedDisplayId":"win:DISPLAY#DELA1D2#5","displayOverrides":{"win:DISPLAY#DELA1D2#5":{"width":2560,"height":1440,"scalePercent":125}}})";
+  assert(parseViewerConfigJson(initJson, cfg));
+  assert(cfg.selectedDisplayId == "win:DISPLAY#DELA1D2#5");
+  auto ov = cfg.overrideForDisplay("win:DISPLAY#DELA1D2#5");
+  assert(ov.width == 2560 && ov.height == 1440 && ov.scalePercent == 125);
+  cfg.setDisplayOverride("win:DISPLAY#DELA1D2#5", 0, 0, 0);
+  assert(cfg.displayOverrides.empty());
+
+  // 3. HUD Page 1 ("显示与画质") display selector + physical display res/scale controls.
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LDQViewerMultiDispTestOwner";
+  ::RegisterClassW(&wc);
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Owner", WS_OVERLAPPEDWINDOW,
+      100, 100, 1280, 860, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+  ::ShowWindow(owner, SW_SHOWNA);
+
+  std::string selectedDispCb;
+  std::string physDispCb;
+  int physW = -1, physH = -1, physSc = -1;
+  HudCallbacks cb{};
+  cb.onSelectDisplay = [&](const std::string& id) { selectedDispCb = id; };
+  cb.onApplyPhysicalDisplay = [&](const std::string& id, int w, int h, int sc) {
+    physDispCb = id;
+    physW = w;
+    physH = h;
+    physSc = sc;
+  };
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, std::move(cb)));
+  hud.updateState(cfg, ViewerTelemetry{}, 2560, 1600, true, false, false, false, {}, false);
+  hud.updateDisplayList(parsed);
+  hud.openControlPanel();
+  hud.setActiveTab(1);
+
+  assert(hud.hasPanelHitLabel(L"虚拟显示器 (主) · 2560×1600"));
+  assert(hud.hasPanelHitLabel(L"DELL U2723QE · 3840×2160"));
+  // Switch to physical display DELL U2723QE.
+  assert(hud.clickPanelItemForTest(L"DELL U2723QE · 3840×2160"));
+  assert(selectedDispCb == "win:DISPLAY#DELA1D2#5");
+  // Physical display defaults to native resolution and scale sublabels.
+  assert(hud.panelHitSubLabelForTest(L"分辨率") == L"默认 (3840×2160)");
+  assert(hud.panelHitSubLabelForTest(L"显示缩放") == L"默认 (150%)");
+  // Expand resolution picker and choose 2560×1440.
+  assert(hud.clickPanelItemForTest(L"分辨率"));
+  assert(hud.clickPanelItemForTest(L"2560×1440"));
+  assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == 2560 && physH == 1440 && physSc == 0);
+  // Expand scale picker and choose 125%.
+  assert(hud.clickPanelItemForTest(L"显示缩放"));
+  assert(hud.clickPanelItemForTest(L"125%"));
+  assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == 2560 && physH == 1440 && physSc == 125);
+
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3661,6 +3748,7 @@ int main(int argc, char** argv) {
     testSessionEndedProtocolAndHud();
     testNetworkChannelConfigHudAndJson();
     testViewOnlyHudAndInputBlocking();
+    testMultiDisplayProtocolAndHud();
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

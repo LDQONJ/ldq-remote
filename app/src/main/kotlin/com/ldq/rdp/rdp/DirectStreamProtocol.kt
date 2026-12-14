@@ -27,6 +27,7 @@ object DirectStreamProtocol {
   const val MSG_EXTEND_CONTROL = 0x0A
   const val MSG_SESSION_ENDED = 0x0B
   const val MSG_HOST_AWAITING_CONSENT = 0x0D
+  const val MSG_DISPLAY_LIST = 0x0E
   const val SESSION_ENDED_REASON_CONTROL_DENIED = "control_denied"
   const val SESSION_ENDED_REASON_PEER_UNPAIRED = "peer_unpaired"
 
@@ -44,6 +45,7 @@ object DirectStreamProtocol {
   const val MSG_TEXT_INPUT = 0x1B
   const val MSG_TOUCH_INPUT = 0x1C
   const val MSG_PEN_INPUT = 0x1D
+  const val MSG_SELECT_DISPLAY = 0x1E
   const val MSG_AUTH = 0x1F
 
   const val VIDEO_FLAG_IDR = 0x01
@@ -750,5 +752,245 @@ object DirectStreamProtocol {
       i++
     }
     return sb.toString()
+  }
+
+  data class DisplayModeOption(
+    val width: Int,
+    val height: Int,
+  )
+
+  data class HostDisplayInfo(
+    val id: String,
+    val name: String,
+    val isVirtual: Boolean,
+    val isPrimary: Boolean,
+    val width: Int,
+    val height: Int,
+    val nativeWidth: Int,
+    val nativeHeight: Int,
+    val scalePercent: Int,
+    val nativeScalePercent: Int,
+    val refreshRate: Int,
+    val modes: List<DisplayModeOption> = emptyList(),
+  )
+
+  data class HostDisplayListState(
+    val activeDisplayId: String = "",
+    val displays: List<HostDisplayInfo> = emptyList(),
+  ) {
+    fun findActive(): HostDisplayInfo? =
+      displays.firstOrNull { it.id == activeDisplayId } ?: displays.firstOrNull()
+  }
+
+  private fun escapeJsonString(raw: String): String {
+    val sb = StringBuilder(raw.length + 8)
+    for (ch in raw) {
+      when (ch) {
+        '"' -> sb.append("\\\"")
+        '\\' -> sb.append("\\\\")
+        '\b' -> sb.append("\\b")
+        '\u000C' -> sb.append("\\f")
+        '\n' -> sb.append("\\n")
+        '\r' -> sb.append("\\r")
+        '\t' -> sb.append("\\t")
+        else -> {
+          if (ch.code < 0x20) {
+            sb.append(String.format("\\u%04x", ch.code))
+          } else {
+            sb.append(ch)
+          }
+        }
+      }
+    }
+    return sb.toString()
+  }
+
+  fun encodeSelectDisplay(
+    displayId: String,
+    width: Int = 0,
+    height: Int = 0,
+    scalePercent: Int = 0,
+  ): ByteArray {
+    val cleanId = displayId.trim().take(256)
+    val (nw, nh) = if (width in 320..7680 && height in 240..4320) {
+      (width and 1.inv()) to (height and 1.inv())
+    } else {
+      0 to 0
+    }
+    val ns = if (scalePercent <= 0) 0 else scalePercent.coerceIn(100, 300)
+    val json = "{\"displayId\":\"${escapeJsonString(cleanId)}\",\"width\":$nw,\"height\":$nh,\"scalePercent\":$ns}"
+    return json.toByteArray(Charsets.UTF_8)
+  }
+
+  fun parseDisplayList(payload: ByteArray): HostDisplayListState? {
+    if (payload.isEmpty() || payload.size > 262_144) return null
+    val raw = String(payload, Charsets.UTF_8).trim()
+    if (!raw.startsWith("{")) return null
+    val root = runCatching { MiniJsonReader(raw).readValue() as? Map<*, *> }.getOrNull() ?: return null
+    val activeId = (root["activeDisplayId"] as? String).orEmpty().trim()
+    val rawDisplays = root["displays"] as? List<*> ?: emptyList<Any>()
+    val displays = mutableListOf<HostDisplayInfo>()
+    for (entry in rawDisplays) {
+      val m = entry as? Map<*, *> ?: continue
+      val id = (m["id"] as? String)?.trim().orEmpty()
+      if (id.isEmpty()) continue
+      val name = (m["name"] as? String)?.trim().orEmpty().ifEmpty { id }
+      val isVirtual = (m["isVirtual"] as? Boolean) ?: false
+      val isPrimary = (m["isPrimary"] as? Boolean) ?: false
+      val w = (m["width"] as? Number)?.toInt() ?: 0
+      val h = (m["height"] as? Number)?.toInt() ?: 0
+      val natW = ((m["nativeWidth"] as? Number)?.toInt() ?: 0).takeIf { it > 0 } ?: w
+      val natH = ((m["nativeHeight"] as? Number)?.toInt() ?: 0).takeIf { it > 0 } ?: h
+      val scale = ((m["scalePercent"] as? Number)?.toInt() ?: 0).takeIf { it > 0 } ?: 100
+      val natScale = ((m["nativeScalePercent"] as? Number)?.toInt() ?: 0).takeIf { it > 0 } ?: scale
+      val rr = ((m["refreshRate"] as? Number)?.toInt() ?: 0).takeIf { it > 0 } ?: 60
+      val rawModes = m["modes"] as? List<*> ?: emptyList<Any>()
+      val modes = mutableListOf<DisplayModeOption>()
+      for (me in rawModes) {
+        val mm = me as? Map<*, *> ?: continue
+        val mw = (mm["w"] as? Number)?.toInt() ?: 0
+        val mh = (mm["h"] as? Number)?.toInt() ?: 0
+        if (mw >= 320 && mh >= 240) {
+          modes.add(DisplayModeOption(mw, mh))
+        }
+      }
+      displays.add(
+        HostDisplayInfo(
+          id = id,
+          name = name,
+          isVirtual = isVirtual,
+          isPrimary = isPrimary,
+          width = w,
+          height = h,
+          nativeWidth = natW,
+          nativeHeight = natH,
+          scalePercent = scale,
+          nativeScalePercent = natScale,
+          refreshRate = rr,
+          modes = modes,
+        )
+      )
+    }
+    return HostDisplayListState(activeDisplayId = activeId, displays = displays)
+  }
+
+  private class MiniJsonReader(private val s: String) {
+    private var i = 0
+
+    private fun skipWs() {
+      while (i < s.length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++
+    }
+
+    fun readValue(): Any? {
+      skipWs()
+      if (i >= s.length) return null
+      return when (s[i]) {
+        '{' -> readObject()
+        '[' -> readArray()
+        '"' -> readString()
+        't' -> if (s.startsWith("true", i)) { i += 4; true } else null
+        'f' -> if (s.startsWith("false", i)) { i += 5; false } else null
+        'n' -> if (s.startsWith("null", i)) { i += 4; null } else null
+        else -> readNumber()
+      }
+    }
+
+    private fun readObject(): Map<String, Any?> {
+      val map = linkedMapOf<String, Any?>()
+      i++ // '{'
+      skipWs()
+      if (i < s.length && s[i] == '}') { i++; return map }
+      while (i < s.length) {
+        skipWs()
+        if (i >= s.length || s[i] != '"') break
+        val key = readString()
+        skipWs()
+        if (i >= s.length || s[i] != ':') break
+        i++
+        map[key] = readValue()
+        skipWs()
+        if (i < s.length && s[i] == ',') {
+          i++
+          continue
+        }
+        if (i < s.length && s[i] == '}') {
+          i++
+          break
+        }
+        break
+      }
+      return map
+    }
+
+    private fun readArray(): List<Any?> {
+      val list = mutableListOf<Any?>()
+      i++ // '['
+      skipWs()
+      if (i < s.length && s[i] == ']') { i++; return list }
+      while (i < s.length) {
+        list.add(readValue())
+        skipWs()
+        if (i < s.length && s[i] == ',') {
+          i++
+          continue
+        }
+        if (i < s.length && s[i] == ']') {
+          i++
+          break
+        }
+        break
+      }
+      return list
+    }
+
+    private fun readString(): String {
+      i++ // '"'
+      val sb = StringBuilder()
+      while (i < s.length) {
+        val ch = s[i++]
+        if (ch == '"') return sb.toString()
+        if (ch == '\\' && i < s.length) {
+          when (val esc = s[i++]) {
+            '"', '\\', '/' -> sb.append(esc)
+            'b' -> sb.append('\b')
+            'f' -> sb.append('\u000C')
+            'n' -> sb.append('\n')
+            'r' -> sb.append('\r')
+            't' -> sb.append('\t')
+            'u' -> {
+              if (i + 4 <= s.length) {
+                val cp = s.substring(i, i + 4).toIntOrNull(16)
+                if (cp != null) sb.append(cp.toChar())
+                i += 4
+              }
+            }
+            else -> sb.append(esc)
+          }
+        } else {
+          sb.append(ch)
+        }
+      }
+      return sb.toString()
+    }
+
+    private fun readNumber(): Number? {
+      val start = i
+      if (i < s.length && s[i] == '-') i++
+      while (i < s.length && s[i] in '0'..'9') i++
+      var isFloat = false
+      if (i < s.length && s[i] == '.') {
+        isFloat = true
+        i++
+        while (i < s.length && s[i] in '0'..'9') i++
+      }
+      if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+        isFloat = true
+        i++
+        if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+        while (i < s.length && s[i] in '0'..'9') i++
+      }
+      val token = s.substring(start, i)
+      return if (isFloat) token.toDoubleOrNull() else token.toLongOrNull()
+    }
   }
 }

@@ -6,12 +6,50 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace ldq {
+
+struct DisplayModeOption {
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+
+struct HostDisplayDescriptor {
+  std::string id;
+  std::wstring gdi_device;
+  std::string name;
+  bool is_virtual = false;
+  bool is_primary = false;
+  int pos_x = 0;
+  int pos_y = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t native_width = 0;
+  uint32_t native_height = 0;
+  uint32_t scale_percent = 100;
+  uint32_t native_scale_percent = 100;
+  uint32_t refresh_rate = 60;
+  std::vector<DisplayModeOption> modes;
+};
+
+struct SavedPhysicalOverride {
+  std::string display_id;
+  std::wstring gdi_device;
+  bool mode_overridden = false;
+  DEVMODEW saved_dm{};
+  bool dpi_overridden = false;
+  LUID saved_adapter{};
+  UINT32 saved_source_id = 0;
+  int32_t saved_dpi_rel = 0;
+  uint32_t native_width = 0;
+  uint32_t native_height = 0;
+  uint32_t native_scale_percent = 100;
+};
 
 class VirtualDisplayManager {
  public:
@@ -75,6 +113,20 @@ class VirtualDisplayManager {
   bool apply_display_scale_percent(const wchar_t* gdi_device, uint32_t scale_percent);
   void restore_display_scale_if_needed();
 
+  std::vector<HostDisplayDescriptor> enumerate_displays(bool hide_physical_for_privacy) const;
+  bool resolve_display_gdi(const std::string& display_id, std::wstring& out_gdi, bool* out_is_virtual = nullptr) const;
+  std::string resolve_display_id_for_gdi(const std::wstring& gdi_device) const;
+  bool apply_physical_display_mode(
+      const std::string& display_id,
+      uint32_t req_w,
+      uint32_t req_h,
+      uint32_t req_fps,
+      std::wstring& out_gdi,
+      bool* out_changed = nullptr);
+  bool apply_physical_display_scale(const std::string& display_id, uint32_t scale_percent);
+  void restore_all_physical_overrides();
+  bool has_physical_overrides() const { return !physical_overrides_.empty(); }
+
   bool is_active() const { return vdd_index_ >= 0; }
   bool is_fallback_active() const { return fallback_active_; }
   bool is_privacy_active() const { return privacy_active_; }
@@ -106,6 +158,9 @@ class VirtualDisplayManager {
   static bool write_backup_file(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths, const std::vector<DISPLAYCONFIG_MODE_INFO>& modes);
   static bool read_backup_file(std::vector<DISPLAYCONFIG_PATH_INFO>& paths, std::vector<DISPLAYCONFIG_MODE_INFO>& modes);
   static void delete_backup_file();
+  static std::wstring physical_override_backup_file_path();
+  static bool restore_physical_override_backup_if_present();
+  void persist_physical_override_backup() const;
 
   void* vdd_handle_ = nullptr;
   int vdd_index_ = -1;
@@ -135,6 +190,7 @@ class VirtualDisplayManager {
   LUID dpi_saved_adapter_{};
   UINT32 dpi_saved_source_id_ = 0;
   int32_t dpi_saved_rel_ = 0;
+  std::map<std::string, SavedPhysicalOverride> physical_overrides_;
 };
 
 }  // namespace ldq

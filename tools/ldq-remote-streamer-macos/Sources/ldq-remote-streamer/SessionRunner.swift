@@ -42,6 +42,7 @@ private final class ActiveSessionContext {
     var startedWithFallbackCanvas = false
     var lastCursorRefHeightPx: UInt16 = 0
     var lastHostScalePercent: UInt16 = 0
+    var lastDisplayListPayload: Data?
     let vddManager = MacVirtualDisplayManager()
 
     init(cfg: StreamSessionConfig) {
@@ -190,6 +191,8 @@ final class StreamServerRuntime {
             let msgType = hdr[4]
             if msgType == MsgType.hello.rawValue || msgType == MsgType.setVideoConfig.rawValue {
                 _ = initialCfg.applyVideoConfigPayload(body)
+            } else if msgType == MsgType.selectDisplay.rawValue, !body.isEmpty {
+                _ = initialCfg.applySelectDisplayPayload(body)
             } else if msgType == MsgType.unlockSession.rawValue, !body.isEmpty {
                 pendingUnlockPw = body
             } else if msgType == MsgType.specialAction.rawValue, let act = body.first, act == SpecialAction.disconnectLock {
@@ -225,6 +228,28 @@ final class StreamServerRuntime {
             return SocketIO.sendExact(fd: clientFD, data: framed)
         }
 
+        let sendDisplayListIfChanged: (_ curCfg: StreamSessionConfig, _ activeDid: CGDirectDisplayID, _ force: Bool) -> Bool = { curCfg, activeDid, force in
+            if curCfg.extendDisplay {
+                return true
+            }
+            let hidePhys = curCfg.useVirtualDisplay && curCfg.privacyScreen && state.vddManager.currentDisplayID != 0
+            let displays = state.vddManager.enumerateDisplays(hidePhysicalForPrivacy: hidePhys)
+            let activeId = MacVirtualDisplayManager.stableDisplayID(for: activeDid)
+            let payload = StreamProtocol.encodeDisplayList(
+                DisplayListMessage(activeDisplayId: activeId, displays: displays)
+            )
+            state.lock.lock()
+            let same = (!force && state.lastDisplayListPayload == payload)
+            if !same {
+                state.lastDisplayListPayload = payload
+            }
+            state.lock.unlock()
+            if same {
+                return true
+            }
+            return sendPacket(MsgType.displayList.rawValue, payload)
+        }
+
         func startMedia(_ curCfg: StreamSessionConfig) -> Bool {
             state.teardownMedia()
             let sessSnap = SessionState.current(mode: self.sessionMode)
@@ -252,6 +277,7 @@ final class StreamServerRuntime {
                 var exactStreamH: Int?
                 var expectedLogicalW: Int?
                 var expectedLogicalH: Int?
+                var targetIsVirtual = false
 
                 if wantVirtual {
                     // Stage virtual display topology & window migration first; engage black privacy
@@ -272,20 +298,65 @@ final class StreamServerRuntime {
                         exactStreamH = activated.spec.streamHeight
                         expectedLogicalW = activated.spec.logicalWidth
                         expectedLogicalH = activated.spec.logicalHeight
+                        targetIsVirtual = true
                     } else if curCfg.extendDisplay || physDisplays.isEmpty {
                         fputs("[session] failed to activate macOS virtual display\n", stderr)
                         fflush(stderr)
                         return false
                     } else {
-                        state.vddManager.deactivate()
+                        state.vddManager.deactivateVirtualDisplayOnly()
                     }
                 } else {
-                    state.vddManager.deactivate()
+                    state.vddManager.deactivateVirtualDisplayOnly()
                     state.vddManager.inputGuard.configure(
                         blockLocalInput: !lockedOrPreLogin && curCfg.blockHostInput,
                         confineToVirtualBoundsPts: nil,
                         onEmergencyPanic: {}
                     )
+                }
+
+                // Multi-display selection override (when not in extend display or privacy screen mode).
+                let forceVirtualOnly = curCfg.extendDisplay || (curCfg.useVirtualDisplay && curCfg.privacyScreen)
+                if curCfg.hasDisplaySelect && !forceVirtualOnly {
+                    let wantedStableId = curCfg.selectedDisplayId
+                    var resolvedPhysicalId: String?
+                    var resolvedPhysicalDid: CGDirectDisplayID?
+                    if !wantedStableId.isEmpty && wantedStableId != "vdd" {
+                        if let foundDid = state.vddManager.resolveDisplayID(forStableId: wantedStableId),
+                           CGDisplayVendorNumber(foundDid) != DisplayTopologyPolicy.virtualVendorID {
+                            resolvedPhysicalId = wantedStableId
+                            resolvedPhysicalDid = foundDid
+                        }
+                    } else if !targetIsVirtual {
+                        let mainID = CGMainDisplayID()
+                        if mainID != 0 && CGDisplayVendorNumber(mainID) != DisplayTopologyPolicy.virtualVendorID {
+                            resolvedPhysicalId = MacVirtualDisplayManager.stableDisplayID(for: mainID)
+                            resolvedPhysicalDid = mainID
+                        } else if let firstPhys = physDisplays.first {
+                            resolvedPhysicalId = MacVirtualDisplayManager.stableDisplayID(for: firstPhys)
+                            resolvedPhysicalDid = firstPhys
+                        }
+                    }
+
+                    if let physId = resolvedPhysicalId, let physDid = resolvedPhysicalDid {
+                        targetIsVirtual = false
+                        targetDisplayID = physDid
+                        exactStreamW = nil
+                        exactStreamH = nil
+                        expectedLogicalW = nil
+                        expectedLogicalH = nil
+                        if !lockedOrPreLogin {
+                            if let applied = state.vddManager.applyPhysicalDisplayOverride(
+                                displayId: physId,
+                                requestedWidth: curCfg.displayOverrideWidth,
+                                requestedHeight: curCfg.displayOverrideHeight,
+                                scalePercent: curCfg.displayOverrideScalePercent,
+                                fps: curCfg.fps
+                            ) {
+                                targetDisplayID = applied.displayID
+                            }
+                        }
+                    }
                 }
 
                 let startFallbackCanvas: (_ reason: String) -> Bool = { reason in
@@ -362,10 +433,12 @@ final class StreamServerRuntime {
                 }
 
                 do {
+                    let queryReqW = (curCfg.hasDisplaySelect && !targetIsVirtual) ? 0 : curCfg.requestedWidth
+                    let queryReqH = (curCfg.hasDisplaySelect && !targetIsVirtual) ? 0 : curCfg.requestedHeight
                     let (scDisplay, geom) = try ScreenCapturer.queryDisplayGeometry(
                         targetDisplayID: targetDisplayID,
-                        requestedW: curCfg.requestedWidth,
-                        requestedH: curCfg.requestedHeight,
+                        requestedW: queryReqW,
+                        requestedH: queryReqH,
                         exactStreamW: exactStreamW,
                         exactStreamH: exactStreamH,
                         expectedLogicalW: expectedLogicalW,
@@ -440,6 +513,7 @@ final class StreamServerRuntime {
                         aEnc?.close()
                         return false
                     }
+                    _ = sendDisplayListIfChanged(curCfg, geom.displayID, true)
                     try cap.start()
                     if wantVirtual {
                         state.vddManager.updateInputAndPrivacyGuards(
@@ -561,6 +635,14 @@ final class StreamServerRuntime {
                     }
                     state.lock.unlock()
 
+                case MsgType.selectDisplay.rawValue:
+                    state.lock.lock()
+                    if state.cfg.applySelectDisplayPayload(body) {
+                        state.configDirty = true
+                        state.forceIDR = true
+                    }
+                    state.lock.unlock()
+
                 case MsgType.requestIDR.rawValue:
                     state.lock.lock()
                     state.forceIDR = true
@@ -668,6 +750,7 @@ final class StreamServerRuntime {
         var lastIdleRetryNs: UInt64 = DispatchTime.now().uptimeNanoseconds
         var lastLockCheckNs: UInt64 = 0
         var lastCursorMetricsCheckNs: UInt64 = 0
+        var lastDisplayListCheckNs: UInt64 = DispatchTime.now().uptimeNanoseconds
 
         while true {
             state.lock.lock()
@@ -772,6 +855,13 @@ final class StreamServerRuntime {
                     if !sendPacket(MsgType.cursorMetrics.rawValue, pkt) {
                         break
                     }
+                }
+            }
+
+            if let curGeom, !curCfg.extendDisplay, nowNs >= lastDisplayListCheckNs, (nowNs - lastDisplayListCheckNs) >= 1_500_000_000 {
+                lastDisplayListCheckNs = nowNs
+                if !sendDisplayListIfChanged(curCfg, curGeom.displayID, false) {
+                    break
                 }
             }
 

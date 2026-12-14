@@ -14,6 +14,7 @@ public enum MsgType: UInt8, Sendable {
     case sessionEnded = 0x0B
     case cursorMetrics = 0x0C
     case hostAwaitingConsent = 0x0D
+    case displayList = 0x0E
 
     case hello = 0x10
     case setVideoConfig = 0x11
@@ -28,6 +29,7 @@ public enum MsgType: UInt8, Sendable {
     case unlockSession = 0x1A
     case textInput = 0x1B
     case touchInput = 0x1C
+    case selectDisplay = 0x1E
     case auth = 0x1F
 }
 
@@ -336,8 +338,65 @@ public struct StreamSessionConfig: Equatable, Sendable {
     public var redirectAudio: Bool = false
     public var lockOnDisconnect: Bool = false
     public var blockHostInput: Bool = false
+    public var hasDisplaySelect: Bool = false
+    public var selectedDisplayId: String = ""
+    public var displayOverrideWidth: Int = 0
+    public var displayOverrideHeight: Int = 0
+    public var displayOverrideScalePercent: Int = 0
 
     public init() {}
+
+    public var isTargetingPhysicalDisplay: Bool {
+        guard hasDisplaySelect && !extendDisplay else { return false }
+        if !useVirtualDisplay { return true }
+        if privacyScreen { return false }
+        return !selectedDisplayId.isEmpty && selectedDisplayId != "vdd"
+    }
+
+    public mutating func applySelectDisplayPayload(_ payload: Data) -> Bool {
+        guard let msg = StreamProtocol.parseSelectDisplay(payload) else {
+            return false
+        }
+        let cleanId = msg.displayId
+        var w = msg.width
+        var h = msg.height
+        let validDims = w > 0 && h > 0 && ((w <= 7680 && h <= 4320) || (h > w && w <= 4320 && h <= 7680))
+        if validDims {
+            w &= ~1
+            h &= ~1
+        } else {
+            w = 0
+            h = 0
+        }
+        let sc = msg.scalePercent > 0 ? max(100, min(300, msg.scalePercent)) : 0
+        let changed = !hasDisplaySelect
+            || selectedDisplayId != cleanId
+            || displayOverrideWidth != w
+            || displayOverrideHeight != h
+            || displayOverrideScalePercent != sc
+        hasDisplaySelect = true
+        selectedDisplayId = cleanId
+        displayOverrideWidth = w
+        displayOverrideHeight = h
+        displayOverrideScalePercent = sc
+        if cleanId == "vdd" {
+            if w > 0 && h > 0 {
+                let portrait = h > w && w <= 2400
+                let maxW = portrait ? 2400 : 3840
+                let maxH = portrait ? 3840 : 2400
+                let cw = max(portrait ? 240 : 320, min(w, maxW)) & ~1
+                var ch = max(portrait ? 320 : 240, min(h, maxH)) & ~1
+                if portrait && Int64(cw) * Int64(ch) > Int64(3840) * Int64(2400) {
+                    let capH = Int((Int64(3840) * Int64(2400)) / Int64(max(240, cw))) & ~1
+                    ch = max(320, min(capH, maxH))
+                }
+                requestedWidth = cw
+                requestedHeight = ch
+            }
+            streamScalePercent = sc
+        }
+        return changed
+    }
 
     public var effectiveBitrateBps: Int {
         if congestionCapBps > 0 {
@@ -359,10 +418,13 @@ public struct StreamSessionConfig: Equatable, Sendable {
         let nextVirtual = nextExtend || ((flags & ConfigFlags.virtualDisplay) != 0)
         let nextPrivacy = nextVirtual && !nextExtend && ((flags & ConfigFlags.privacyScreen) != 0)
 
-        let maxW = nextExtend ? 3840 : 3840
-        let maxH = (nextVirtual || nextExtend) ? 3840 : 2400
-        let nextW = rawW > 0 ? max(320, min(rawW, maxW)) & ~1 : 0
-        let nextH = rawH > 0 ? max(240, min(rawH, maxH)) & ~1 : 0
+        let reqPortrait = rawH > rawW && rawW <= 2400
+        let maxW = nextExtend ? 3840 : (reqPortrait ? 2400 : 3840)
+        let maxH = (nextVirtual || nextExtend || reqPortrait) ? 3840 : 2400
+        let minW = reqPortrait ? 240 : 320
+        let minH = reqPortrait ? 320 : 240
+        let nextW = rawW > 0 ? max(minW, min(rawW, maxW)) & ~1 : 0
+        let nextH = rawH > 0 ? max(minH, min(rawH, maxH)) & ~1 : 0
         let nextFPS = rawFPS > 0 ? max(15, min(rawFPS, 120)) : fps
         let nextBps = rawBitrateMbps > 0 ? max(1, min(rawBitrateMbps, 200)) * 1_000_000 : bitrateBps
 
@@ -385,16 +447,44 @@ public struct StreamSessionConfig: Equatable, Sendable {
         let nextLock = !nextExtend && (flags & ConfigFlags.lockOnDisconnect) != 0
         let nextBlock = !nextExtend && (flags & ConfigFlags.blockHostInput) != 0
 
-        let scaleAffectsVirtual = nextVirtual && nextScale != streamScalePercent
-        let reinit = nextW != requestedWidth
-            || nextH != requestedHeight
-            || nextFPS != fps
-            || nextHEVC != preferHEVC
-            || nextVirtual != useVirtualDisplay
-            || nextExtend != extendDisplay
-            || (nextExtend && nextPlacement != extendPlacement)
-            || nextPrivacy != privacyScreen
-            || scaleAffectsVirtual
+        var displaySelectAdjusted = false
+        if nextPrivacy || nextExtend {
+            if hasDisplaySelect && !selectedDisplayId.isEmpty && selectedDisplayId != "vdd" {
+                selectedDisplayId = "vdd"
+                displaySelectAdjusted = true
+            }
+        } else if useVirtualDisplay && !nextVirtual && selectedDisplayId == "vdd" {
+            selectedDisplayId = ""
+            displayOverrideWidth = 0
+            displayOverrideHeight = 0
+            displayOverrideScalePercent = 0
+            displaySelectAdjusted = true
+        }
+
+        let targetingPhysical = hasDisplaySelect && !nextExtend && (
+            !nextVirtual || (!nextPrivacy && !selectedDisplayId.isEmpty && selectedDisplayId != "vdd")
+        )
+        let scaleAffectsVirtual = nextVirtual && !targetingPhysical && nextScale != streamScalePercent
+        let reinit: Bool
+        if targetingPhysical {
+            reinit = nextFPS != fps
+                || nextHEVC != preferHEVC
+                || nextVirtual != useVirtualDisplay
+                || nextExtend != extendDisplay
+                || nextPrivacy != privacyScreen
+                || displaySelectAdjusted
+        } else {
+            reinit = nextW != requestedWidth
+                || nextH != requestedHeight
+                || nextFPS != fps
+                || nextHEVC != preferHEVC
+                || nextVirtual != useVirtualDisplay
+                || nextExtend != extendDisplay
+                || (nextExtend && nextPlacement != extendPlacement)
+                || nextPrivacy != privacyScreen
+                || scaleAffectsVirtual
+                || displaySelectAdjusted
+        }
         let bitrateDirty = nextBps != bitrateBps
         let audioDirty = nextAudio != redirectAudio
         let inputBlockDirty = nextBlock != blockHostInput || nextPrivacy != privacyScreen
@@ -485,4 +575,105 @@ public func boundedUTF8Data(_ text: String, maxBytes: Int = ProtocolLimits.maxCl
         }
     }
     return raw.prefix(max(0, end))
+}
+
+public struct DisplayModeOptionPayload: Codable, Equatable, Sendable {
+    public let w: Int
+    public let h: Int
+
+    public init(w: Int, h: Int) {
+        self.w = w
+        self.h = h
+    }
+}
+
+public struct HostDisplayDescriptorPayload: Codable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let isVirtual: Bool
+    public let isPrimary: Bool
+    public let width: Int
+    public let height: Int
+    public let nativeWidth: Int
+    public let nativeHeight: Int
+    public let scalePercent: Int
+    public let nativeScalePercent: Int
+    public let refreshRate: Int
+    public let modes: [DisplayModeOptionPayload]
+
+    public init(
+        id: String,
+        name: String,
+        isVirtual: Bool,
+        isPrimary: Bool,
+        width: Int,
+        height: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        scalePercent: Int,
+        nativeScalePercent: Int,
+        refreshRate: Int,
+        modes: [DisplayModeOptionPayload]
+    ) {
+        self.id = id
+        self.name = name
+        self.isVirtual = isVirtual
+        self.isPrimary = isPrimary
+        self.width = width
+        self.height = height
+        self.nativeWidth = nativeWidth
+        self.nativeHeight = nativeHeight
+        self.scalePercent = scalePercent
+        self.nativeScalePercent = nativeScalePercent
+        self.refreshRate = refreshRate
+        self.modes = modes
+    }
+}
+
+public struct DisplayListMessage: Codable, Equatable, Sendable {
+    public let activeDisplayId: String
+    public let displays: [HostDisplayDescriptorPayload]
+
+    public init(activeDisplayId: String, displays: [HostDisplayDescriptorPayload]) {
+        self.activeDisplayId = activeDisplayId
+        self.displays = displays
+    }
+}
+
+public struct SelectDisplayMessage: Codable, Equatable, Sendable {
+    public let displayId: String
+    public let width: Int
+    public let height: Int
+    public let scalePercent: Int
+
+    public init(displayId: String, width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+        self.displayId = displayId
+        self.width = width
+        self.height = height
+        self.scalePercent = scalePercent
+    }
+}
+
+public extension StreamProtocol {
+    static func encodeDisplayList(_ msg: DisplayListMessage) -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        return (try? enc.encode(msg)) ?? Data("{\"activeDisplayId\":\"\",\"displays\":[]}".utf8)
+    }
+
+    static func parseDisplayList(_ payload: Data) -> DisplayListMessage? {
+        guard !payload.isEmpty, payload.count <= 262_144 else { return nil }
+        return try? JSONDecoder().decode(DisplayListMessage.self, from: payload)
+    }
+
+    static func encodeSelectDisplay(_ msg: SelectDisplayMessage) -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        return (try? enc.encode(msg)) ?? Data("{\"displayId\":\"\",\"height\":0,\"scalePercent\":0,\"width\":0}".utf8)
+    }
+
+    static func parseSelectDisplay(_ payload: Data) -> SelectDisplayMessage? {
+        guard !payload.isEmpty, payload.count <= 8192 else { return nil }
+        return try? JSONDecoder().decode(SelectDisplayMessage.self, from: payload)
+    }
 }

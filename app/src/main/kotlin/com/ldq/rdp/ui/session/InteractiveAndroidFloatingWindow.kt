@@ -2151,6 +2151,11 @@ class InteractiveAndroidFloatingWindow(
               onApplySettings = { updated, reconnectNow ->
                 RemoteSessionCoordinator.applyProfileSettings(appContext, sessionId, updated, reconnectNow)
               },
+              displayList = (boundEngine as? com.ldq.rdp.rdp.SwitchableRdpEngine)?.displayList?.collectAsState()?.value
+                ?: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+              onSelectDisplay = { displayId ->
+                RemoteSessionCoordinator.selectDirectStreamDisplay(appContext, sessionId, displayId)
+              },
               onSwitchTransportMode = { targetMode ->
                 RemoteSessionCoordinator.switchTransportMode(appContext, sessionId, targetMode)
               },

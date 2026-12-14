@@ -164,6 +164,11 @@ struct StreamConfig {
   bool redirect_audio = false;
   bool lock_on_disconnect = false;
   bool block_host_input = false;
+  bool has_display_select = false;
+  std::string selected_display_id;
+  uint32_t display_override_w = 0;
+  uint32_t display_override_h = 0;
+  uint32_t display_override_scale = 0;
 
   uint32_t effective_bitrate_bps() const {
     return (congestion_cap_bps > 0) ? std::min(bitrate_bps, congestion_cap_bps) : bitrate_bps;
@@ -325,6 +330,8 @@ struct SessionShared {
   bool audio_dirty = false;
   bool scale_dirty = false;
   bool input_block_dirty = false;
+  bool display_select_dirty = false;
+  std::string last_display_list_json;
   std::atomic<bool> enable_cursor_cache{false};
   std::atomic<uint32_t> pace_delay_ms{0};
   std::atomic<bool> force_idr{true};
@@ -483,6 +490,221 @@ bool send_cursor_metrics(SessionShared& s, uint16_t ref_height_px, uint16_t scal
   s.last_cursor_ref_height_px = ref_height_px;
   s.last_host_scale_percent = scale_percent;
   return send_packet(s.sock, MSG_CURSOR_METRICS, payload, sizeof(payload));
+}
+
+std::string json_escape_str(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size() + 8);
+  for (unsigned char ch : raw) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char esc[8]{};
+          std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(ch));
+          out += esc;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::string build_display_list_json(
+    const std::string& active_display_id,
+    const std::vector<HostDisplayDescriptor>& displays) {
+  std::string js;
+  js.reserve(512 + displays.size() * 256);
+  js += "{\"activeDisplayId\":\"";
+  js += json_escape_str(active_display_id);
+  js += "\",\"displays\":[";
+  for (size_t i = 0; i < displays.size(); ++i) {
+    const auto& d = displays[i];
+    if (i > 0) js.push_back(',');
+    js += "{\"id\":\"";
+    js += json_escape_str(d.id);
+    js += "\",\"name\":\"";
+    js += json_escape_str(d.name);
+    js += "\",\"isVirtual\":";
+    js += d.is_virtual ? "true" : "false";
+    js += ",\"isPrimary\":";
+    js += d.is_primary ? "true" : "false";
+    js += ",\"width\":" + std::to_string(d.width);
+    js += ",\"height\":" + std::to_string(d.height);
+    js += ",\"nativeWidth\":" + std::to_string(d.native_width > 0 ? d.native_width : d.width);
+    js += ",\"nativeHeight\":" + std::to_string(d.native_height > 0 ? d.native_height : d.height);
+    js += ",\"scalePercent\":" + std::to_string(d.scale_percent > 0 ? d.scale_percent : 100);
+    js += ",\"nativeScalePercent\":" + std::to_string(d.native_scale_percent > 0 ? d.native_scale_percent : 100);
+    js += ",\"refreshRate\":" + std::to_string(d.refresh_rate > 0 ? d.refresh_rate : 60);
+    js += ",\"modes\":[";
+    for (size_t m = 0; m < d.modes.size(); ++m) {
+      if (m > 0) js.push_back(',');
+      js += "{\"w\":" + std::to_string(d.modes[m].width) + ",\"h\":" + std::to_string(d.modes[m].height) + "}";
+    }
+    js += "]}";
+  }
+  js += "]}";
+  return js;
+}
+
+bool send_display_list_if_changed(
+    SessionShared& s,
+    const std::string& active_display_id,
+    const std::vector<HostDisplayDescriptor>& displays,
+    bool force) {
+  std::string js = build_display_list_json(active_display_id, displays);
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  if (!force && js == s.last_display_list_json) {
+    return true;
+  }
+  s.last_display_list_json = js;
+  return send_packet(s.sock, MSG_DISPLAY_LIST, reinterpret_cast<const uint8_t*>(js.data()), js.size());
+}
+
+bool parse_json_string_field(const std::string& json, const char* key, std::string& out) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+  if (pos >= json.size() || json[pos] != '"') return false;
+  ++pos;
+  std::string val;
+  while (pos < json.size()) {
+    char ch = json[pos++];
+    if (ch == '"') {
+      out = std::move(val);
+      return true;
+    }
+    if (ch == '\\' && pos < json.size()) {
+      char esc = json[pos++];
+      switch (esc) {
+        case '"': val.push_back('"'); break;
+        case '\\': val.push_back('\\'); break;
+        case '/': val.push_back('/'); break;
+        case 'b': val.push_back('\b'); break;
+        case 'f': val.push_back('\f'); break;
+        case 'n': val.push_back('\n'); break;
+        case 'r': val.push_back('\r'); break;
+        case 't': val.push_back('\t'); break;
+        case 'u': {
+          if (pos + 4 <= json.size()) {
+            unsigned cp = 0;
+            for (int k = 0; k < 4; ++k) {
+              char h = json[pos++];
+              cp <<= 4;
+              if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+              else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+              else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+            }
+            if (cp < 0x80) {
+              val.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+              val.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              val.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              val.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+          }
+          break;
+        }
+        default: val.push_back(esc); break;
+      }
+    } else {
+      val.push_back(ch);
+    }
+  }
+  return false;
+}
+
+bool parse_json_uint_field(const std::string& json, const char* key, uint32_t& out) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+  if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+  uint64_t val = 0;
+  while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+    val = val * 10 + static_cast<uint64_t>(json[pos] - '0');
+    if (val > 0xFFFFFFFFULL) val = 0xFFFFFFFFULL;
+    ++pos;
+  }
+  out = static_cast<uint32_t>(val);
+  return true;
+}
+
+void normalize_requested_stream_dimensions(
+    uint16_t raw_w,
+    uint16_t raw_h,
+    bool extend_display,
+    uint32_t fallback_w,
+    uint32_t fallback_h,
+    uint32_t& out_w,
+    uint32_t& out_h);
+
+void apply_select_display_msg(SessionShared& s, const uint8_t* payload, size_t len) {
+  if (!payload || len == 0 || len > 8192) return;
+  std::string json(reinterpret_cast<const char*>(payload), len);
+  std::string disp_id;
+  (void)parse_json_string_field(json, "displayId", disp_id);
+  uint32_t w = 0, h = 0, sc = 0;
+  (void)parse_json_uint_field(json, "width", w);
+  (void)parse_json_uint_field(json, "height", h);
+  (void)parse_json_uint_field(json, "scalePercent", sc);
+  const bool valid_dims = (w > 0 && h > 0) &&
+                          ((w <= 7680 && h <= 4320) || (h > w && w <= 4320 && h <= 7680));
+  if (valid_dims) {
+    w &= ~1U;
+    h &= ~1U;
+  } else {
+    w = 0;
+    h = 0;
+  }
+  if (sc > 0) {
+    sc = std::clamp<uint32_t>(sc, 100, 300);
+  }
+  std::lock_guard<std::mutex> lk(s.mu);
+  const bool changed = !s.cfg.has_display_select ||
+                       s.cfg.selected_display_id != disp_id ||
+                       s.cfg.display_override_w != w ||
+                       s.cfg.display_override_h != h ||
+                       s.cfg.display_override_scale != sc;
+  s.cfg.has_display_select = true;
+  s.cfg.selected_display_id = disp_id;
+  s.cfg.display_override_w = w;
+  s.cfg.display_override_h = h;
+  s.cfg.display_override_scale = sc;
+  if (disp_id == "vdd" && w > 0 && h > 0) {
+    uint32_t nw = 0, nh = 0;
+    normalize_requested_stream_dimensions(static_cast<uint16_t>(std::min<uint32_t>(w, 65535)),
+                                          static_cast<uint16_t>(std::min<uint32_t>(h, 65535)),
+                                          s.cfg.extend_display, s.cfg.width, s.cfg.height, nw, nh);
+    s.cfg.width = nw;
+    s.cfg.height = nh;
+  }
+  if (disp_id == "vdd") {
+    s.cfg.stream_scale_percent = sc;
+  }
+  if (changed) {
+    s.display_select_dirty = true;
+    s.config_dirty = true;
+    s.force_idr = true;
+  }
 }
 
 inline uint32_t fold_cursor_shape_id(uint64_t h) {
@@ -792,12 +1014,39 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
   bool need_audio = (naudio != s.cfg.redirect_audio);
   bool need_scale = (nscale != s.cfg.stream_scale_percent);
   bool need_input_block = (nblock_input != s.cfg.block_host_input);
+
+  if (npriv || nextend) {
+    if (s.cfg.has_display_select && !s.cfg.selected_display_id.empty() && s.cfg.selected_display_id != "vdd") {
+      s.cfg.selected_display_id = "vdd";
+      s.display_select_dirty = true;
+    }
+  } else if (s.cfg.use_vdd && !nvdd && s.cfg.selected_display_id == "vdd") {
+    s.cfg.selected_display_id.clear();
+    s.cfg.display_override_w = 0;
+    s.cfg.display_override_h = 0;
+    s.cfg.display_override_scale = 0;
+    s.display_select_dirty = true;
+  }
+
+  const bool targeting_physical =
+      s.cfg.has_display_select && !nextend &&
+      (!nvdd || (!npriv && !s.cfg.selected_display_id.empty() && s.cfg.selected_display_id != "vdd"));
   const bool explicit_non_audio_scale_reapply =
       (!need_bitrate && !need_audio && !need_scale && !need_input_block);
-  bool need_reinit = should_reinit_on_video_config_msg(
-      s.cfg, nw, nh, nfps, nhevc, nvdd, nextend, nplace, npriv,
-      s.vdd_active.load(), s.capture_w, s.capture_h, s.stream_w, s.stream_h,
-      explicit_non_audio_scale_reapply);
+  bool need_reinit = false;
+  if (targeting_physical) {
+    need_reinit = (nfps != s.cfg.fps ||
+                   nhevc != s.cfg.prefer_hevc ||
+                   nvdd != s.cfg.use_vdd ||
+                   nextend != s.cfg.extend_display ||
+                   npriv != s.cfg.privacy_screen ||
+                   s.display_select_dirty);
+  } else {
+    need_reinit = should_reinit_on_video_config_msg(
+        s.cfg, nw, nh, nfps, nhevc, nvdd, nextend, nplace, npriv,
+        s.vdd_active.load(), s.capture_w, s.capture_h, s.stream_w, s.stream_h,
+        explicit_non_audio_scale_reapply);
+  }
   s.cfg.width = nw;
   s.cfg.height = nh;
   s.cfg.fps = nfps;
@@ -817,7 +1066,7 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
   if (need_audio) {
     s.audio_dirty = true;
   }
-  if (need_scale) {
+  if (need_scale && !targeting_physical) {
     s.scale_dirty = true;
   }
   if (need_input_block) {
@@ -893,6 +1142,9 @@ void recv_loop(SessionShared& s) {
       case MSG_HELLO:
       case MSG_SET_VIDEO_CONFIG:
         apply_video_config_msg(s, body.data(), body.size());
+        break;
+      case MSG_SELECT_DISPLAY:
+        apply_select_display_msg(s, body.data(), body.size());
         break;
       case MSG_REQUEST_IDR:
         s.force_idr = true;
@@ -1086,6 +1338,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       if (body.empty() || recv_exact(client_sock, body.data(), body.size())) {
         if (hdr[4] == MSG_HELLO || hdr[4] == MSG_SET_VIDEO_CONFIG) {
           apply_video_config_msg(shared, body.data(), body.size());
+        } else if (hdr[4] == MSG_SELECT_DISPLAY && !body.empty()) {
+          apply_select_display_msg(shared, body.data(), body.size());
         } else if (hdr[4] == MSG_UNLOCK_SESSION && !body.empty()) {
           shared.pending_unlock_pw = std::move(body);
         } else if (hdr[4] == MSG_SPECIAL_ACTION && !body.empty() && body[0] == SPECIAL_DISCONNECT_LOCK) {
@@ -1113,13 +1367,75 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     shared.audio_dirty = false;
     shared.scale_dirty = false;
     shared.input_block_dirty = false;
+    shared.display_select_dirty = false;
     active_cfg = shared.cfg;
   }
 
+  auto resolve_target_display = [&](const StreamConfig& cfg,
+                                    std::string& out_id,
+                                    std::wstring& out_gdi,
+                                    bool& out_is_vdd) {
+    out_id.clear();
+    out_gdi.clear();
+    out_is_vdd = false;
+    const bool force_vdd = cfg.extend_display || (cfg.use_vdd && cfg.privacy_screen);
+    if (force_vdd) {
+      if (vdd_mgr.is_active()) {
+        out_id = "vdd";
+        out_gdi = vdd_mgr.gdi_device();
+        out_is_vdd = true;
+      }
+      return;
+    }
+    if (cfg.has_display_select && !cfg.selected_display_id.empty()) {
+      if (cfg.selected_display_id == "vdd") {
+        if (vdd_mgr.is_active()) {
+          out_id = "vdd";
+          out_gdi = vdd_mgr.gdi_device();
+          out_is_vdd = true;
+          return;
+        }
+      } else {
+        std::wstring gdi;
+        bool is_v = false;
+        if (vdd_mgr.resolve_display_gdi(cfg.selected_display_id, gdi, &is_v) &&
+            (!is_v || vdd_mgr.is_active())) {
+          out_id = cfg.selected_display_id;
+          out_gdi = gdi;
+          out_is_vdd = is_v;
+          return;
+        }
+      }
+    }
+    if (vdd_mgr.is_active()) {
+      out_id = "vdd";
+      out_gdi = vdd_mgr.gdi_device();
+      out_is_vdd = true;
+      return;
+    }
+    auto list = vdd_mgr.enumerate_displays(false);
+    for (const auto& d : list) {
+      if (!d.is_virtual && d.is_primary) {
+        out_id = d.id;
+        out_gdi = d.gdi_device;
+        return;
+      }
+    }
+    for (const auto& d : list) {
+      if (!d.is_virtual) {
+        out_id = d.id;
+        out_gdi = d.gdi_device;
+        return;
+      }
+    }
+  };
+
   std::wstring preferred_gdi;
+  std::string active_display_id;
+  bool active_target_is_vdd = false;
   bool vdd_pending_activate = false;
   bool fallback_pending_resize = false;
-  bool dpi_pending_apply = (active_cfg.stream_scale_percent > 0);
+  bool dpi_pending_apply = false;
   bool topology_just_switched = false;
   if (active_cfg.use_vdd) {
     bool was_active = vdd_mgr.is_active();
@@ -1152,7 +1468,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       }
     } else if (active_cfg.extend_display) {
       std::fprintf(stderr, "[extend] ParsecVDA unavailable; skipping fallback resize to preserve physical monitors\n");
-    } else {
+    } else if (!active_cfg.has_display_select) {
       bool fb_changed = false;
       bool fb_ok = vdd_mgr.is_fallback_active()
                        ? vdd_mgr.reconfigure_fallback(active_cfg.width, active_cfg.height, active_cfg.fps, vdd_gdi, vdd_rect, &fb_changed)
@@ -1168,12 +1484,28 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   } else if (vdd_mgr.is_active() || vdd_mgr.is_fallback_active()) {
     vdd_mgr.deactivate();
   }
-  if (active_cfg.stream_scale_percent > 0 && !vdd_pending_activate && !fallback_pending_resize) {
-    const std::wstring& active_dev = vdd_mgr.active_gdi_device();
-    if (vdd_mgr.apply_display_scale_percent(
-            active_dev.empty() ? nullptr : active_dev.c_str(),
-            active_cfg.stream_scale_percent)) {
-      dpi_pending_apply = false;
+
+  resolve_target_display(active_cfg, active_display_id, preferred_gdi, active_target_is_vdd);
+  uint32_t init_req_w = active_cfg.width;
+  uint32_t init_req_h = active_cfg.height;
+  if (active_cfg.has_display_select && !active_cfg.extend_display && !active_target_is_vdd && !active_display_id.empty()) {
+    std::wstring phys_gdi;
+    if (vdd_mgr.apply_physical_display_mode(
+            active_display_id, active_cfg.display_override_w, active_cfg.display_override_h, active_cfg.fps, phys_gdi)) {
+      if (!phys_gdi.empty()) preferred_gdi = phys_gdi;
+    }
+    (void)vdd_mgr.apply_physical_display_scale(active_display_id, active_cfg.display_override_scale);
+    init_req_w = active_cfg.display_override_w;
+    init_req_h = active_cfg.display_override_h;
+  } else {
+    dpi_pending_apply = (active_cfg.stream_scale_percent > 0);
+    if (active_cfg.stream_scale_percent > 0 && !vdd_pending_activate && !fallback_pending_resize) {
+      const std::wstring& active_dev = !preferred_gdi.empty() ? preferred_gdi : vdd_mgr.active_gdi_device();
+      if (vdd_mgr.apply_display_scale_percent(
+              active_dev.empty() ? nullptr : active_dev.c_str(),
+              active_cfg.stream_scale_percent)) {
+        dpi_pending_apply = false;
+      }
     }
   }
   shared.vdd_active.store(vdd_mgr.is_active());
@@ -1187,12 +1519,19 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   }
 
   DxgiCapturer capturer;
-  if (!capturer.init(active_cfg.width, active_cfg.height, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str())) {
+  if (!capturer.init(init_req_w, init_req_h, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str())) {
     std::fprintf(stderr, "[session] DXGI capturer init failed\n");
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
     ::closesocket(client_sock);
     return DisconnectOutcome{false, false, true};
+  }
+  {
+    std::string live_id = vdd_mgr.resolve_display_id_for_gdi(capturer.active_gdi_device());
+    if (!live_id.empty()) {
+      active_display_id = live_id;
+      active_target_is_vdd = (live_id == "vdd");
+    }
   }
 
   ScopedThreadCaptureBoost capture_boost;
@@ -1224,12 +1563,25 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     shared.desktop_rect = capturer.desktop_rect();
   }
 
+  auto push_display_list = [&](bool force) {
+    if (active_cfg.extend_display) return true;
+    const bool hide_phys = active_cfg.use_vdd && active_cfg.privacy_screen && vdd_mgr.is_active();
+    auto displays = vdd_mgr.enumerate_displays(hide_phys);
+    std::string live_id = vdd_mgr.resolve_display_id_for_gdi(capturer.active_gdi_device());
+    if (!live_id.empty()) {
+      active_display_id = live_id;
+      active_target_is_vdd = (live_id == "vdd");
+    }
+    return send_display_list_if_changed(shared, active_display_id, displays, force);
+  };
+
   if (!send_video_info(shared, capturer, encoder)) {
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
     ::closesocket(client_sock);
     return DisconnectOutcome{false, false, true};
   }
+  (void)push_display_list(true);
 
   if (!shared.pending_unlock_pw.empty()) {
     dispatch_unlock_once(shared, shared.pending_unlock_pw.data(), shared.pending_unlock_pw.size());
@@ -1287,6 +1639,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   auto last_vdd_heal_at = session_start - std::chrono::seconds(10);
   auto last_perf_log = session_start;
   auto last_cursor_metrics_check = session_start;
+  auto last_display_list_check = session_start;
   int vdd_pending_fails = 0;
   int vdd_heal_attempts = 0;
   int vdd_drift_streak = 0;
@@ -1317,6 +1670,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         shared.desktop_rect = capturer.desktop_rect();
       }
       send_video_info(shared, capturer, encoder);
+      (void)push_display_list(true);
       warmup_frames = 8;
       logged_first_frame = false;
       next_encode_at = std::chrono::steady_clock::now();
@@ -1346,6 +1700,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     bool do_audio = false;
     bool do_scale = false;
     bool do_input_block = false;
+    bool do_display_select = false;
     StreamConfig next_cfg;
     {
       std::lock_guard<std::mutex> lk(shared.mu);
@@ -1362,6 +1717,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       if (shared.input_block_dirty) {
         do_input_block = true;
         shared.input_block_dirty = false;
+        next_cfg = shared.cfg;
+      }
+      if (shared.display_select_dirty) {
+        do_display_select = true;
+        shared.display_select_dirty = false;
         next_cfg = shared.cfg;
       }
       if (shared.config_dirty) {
@@ -1392,14 +1752,17 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       }
     }
     if (do_scale && !do_reinit) {
-      active_cfg.stream_scale_percent = next_cfg.stream_scale_percent;
-      const std::wstring& active_dev = vdd_mgr.active_gdi_device();
-      const wchar_t* dev_name = active_dev.empty() ? nullptr : active_dev.c_str();
-      dpi_pending_apply = (active_cfg.stream_scale_percent > 0) &&
-                          !vdd_mgr.apply_display_scale_percent(dev_name, active_cfg.stream_scale_percent);
-      if (active_cfg.stream_scale_percent == 0) {
-        vdd_mgr.apply_display_scale_percent(dev_name, 0);
-        dpi_pending_apply = false;
+      if (!active_cfg.has_display_select || active_target_is_vdd) {
+        active_cfg.stream_scale_percent = next_cfg.stream_scale_percent;
+        const std::wstring& active_dev = vdd_mgr.active_gdi_device();
+        const wchar_t* dev_name = active_dev.empty() ? nullptr : active_dev.c_str();
+        dpi_pending_apply = (active_cfg.stream_scale_percent > 0) &&
+                            !vdd_mgr.apply_display_scale_percent(dev_name, active_cfg.stream_scale_percent);
+        if (active_cfg.stream_scale_percent == 0) {
+          vdd_mgr.apply_display_scale_percent(dev_name, 0);
+          dpi_pending_apply = false;
+        }
+        (void)push_display_list(false);
       }
     }
 
@@ -1409,7 +1772,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       vdd_heal_attempts = 0;
       uint32_t cur_vdd_w = 0, cur_vdd_h = 0;
       (void)vdd_mgr.query_active_mode_size(cur_vdd_w, cur_vdd_h);
-      const bool active_res_drifted = has_effective_resolution_drift(
+      const bool next_wants_physical =
+          next_cfg.has_display_select && !next_cfg.extend_display &&
+          (!next_cfg.use_vdd ||
+           (!next_cfg.privacy_screen && !next_cfg.selected_display_id.empty() && next_cfg.selected_display_id != "vdd"));
+      const bool active_res_drifted = !next_wants_physical && has_effective_resolution_drift(
           next_cfg.width, next_cfg.height,
           capturer.capture_width(), capturer.capture_height(),
           capturer.stream_width(), capturer.stream_height(),
@@ -1418,61 +1785,74 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                          (next_cfg.extend_display != active_cfg.extend_display) ||
                          (next_cfg.extend_display && next_cfg.extend_placement != active_cfg.extend_placement) ||
                          (next_cfg.privacy_screen != active_cfg.privacy_screen) ||
-                         ((vdd_mgr.is_active() || vdd_mgr.is_fallback_active()) &&
+                         ((vdd_mgr.is_active() || vdd_mgr.is_fallback_active()) && !next_wants_physical &&
                           (next_cfg.width != active_cfg.width ||
                            next_cfg.height != active_cfg.height ||
                            next_cfg.fps != active_cfg.fps ||
                            active_res_drifted)) ||
                          (next_cfg.use_vdd && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
       bool cap_ok = false;
-      if (vdd_changed) {
+      if (vdd_changed || do_display_select) {
         std::wstring next_gdi;
         capturer.release_capture_resources();
-        if (next_cfg.use_vdd) {
-          DesktopRect vrect{};
-          if (vdd_mgr.is_active() || VirtualDisplayManager::ensure_driver_ready_with_recovery()) {
-            fallback_pending_resize = false;
-            if (vdd_mgr.reconfigure(next_cfg.width,
-                                    next_cfg.height,
-                                    next_cfg.fps,
-                                    next_cfg.privacy_screen,
-                                    next_gdi,
-                                    vrect,
-                                    next_cfg.extend_display,
-                                    next_cfg.extend_placement)) {
+        if (vdd_changed) {
+          if (next_cfg.use_vdd) {
+            DesktopRect vrect{};
+            if (vdd_mgr.is_active() || VirtualDisplayManager::ensure_driver_ready_with_recovery()) {
+              fallback_pending_resize = false;
+              if (vdd_mgr.reconfigure(next_cfg.width,
+                                      next_cfg.height,
+                                      next_cfg.fps,
+                                      next_cfg.privacy_screen,
+                                      next_gdi,
+                                      vrect,
+                                      next_cfg.extend_display,
+                                      next_cfg.extend_placement)) {
+                vdd_pending_activate = false;
+              } else {
+                vdd_pending_activate = true;
+              }
+            } else if (next_cfg.extend_display) {
               vdd_pending_activate = false;
-              cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str());
-            } else {
-              vdd_pending_activate = true;
-              cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, nullptr);
+              fallback_pending_resize = false;
+              std::fprintf(stderr, "[extend] ParsecVDA unavailable during reinit; keeping physical monitors intact\n");
+            } else if (!next_cfg.has_display_select) {
+              vdd_pending_activate = false;
+              bool fb_changed = false;
+              bool fb_ok = vdd_mgr.is_fallback_active()
+                               ? vdd_mgr.reconfigure_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed)
+                               : vdd_mgr.activate_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed);
+              fallback_pending_resize = !fb_ok && !VirtualDisplayManager::is_default_desktop_active();
             }
-          } else if (next_cfg.extend_display) {
-            vdd_pending_activate = false;
-            fallback_pending_resize = false;
-            std::fprintf(stderr, "[extend] ParsecVDA unavailable during reinit; keeping physical monitors intact\n");
-            cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, nullptr);
           } else {
             vdd_pending_activate = false;
-            bool fb_changed = false;
-            bool fb_ok = vdd_mgr.is_fallback_active()
-                             ? vdd_mgr.reconfigure_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed)
-                             : vdd_mgr.activate_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed);
-            if (fb_ok) {
-              fallback_pending_resize = false;
-              cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str());
-            } else {
-              fallback_pending_resize = !VirtualDisplayManager::is_default_desktop_active();
-              cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, nullptr);
-            }
+            fallback_pending_resize = false;
+            vdd_mgr.deactivate();
           }
-        } else {
-          vdd_pending_activate = false;
-          fallback_pending_resize = false;
-          vdd_mgr.deactivate();
-          cap_ok = capturer.init(next_cfg.width, next_cfg.height, false, nullptr);
         }
+
+        std::string next_disp_id;
+        bool next_is_vdd = false;
+        resolve_target_display(next_cfg, next_disp_id, next_gdi, next_is_vdd);
+        uint32_t cap_req_w = next_cfg.width;
+        uint32_t cap_req_h = next_cfg.height;
+        if (next_cfg.has_display_select && !next_cfg.extend_display && !next_is_vdd && !next_disp_id.empty()) {
+          std::wstring phys_gdi;
+          if (vdd_mgr.apply_physical_display_mode(
+                  next_disp_id, next_cfg.display_override_w, next_cfg.display_override_h, next_cfg.fps, phys_gdi)) {
+            if (!phys_gdi.empty()) next_gdi = phys_gdi;
+          }
+          (void)vdd_mgr.apply_physical_display_scale(next_disp_id, next_cfg.display_override_scale);
+          cap_req_w = next_cfg.display_override_w;
+          cap_req_h = next_cfg.display_override_h;
+        }
+        active_display_id = next_disp_id;
+        active_target_is_vdd = next_is_vdd;
+        cap_ok = capturer.init(cap_req_w, cap_req_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str());
       } else {
-        cap_ok = capturer.update_output_size(next_cfg.width, next_cfg.height);
+        uint32_t upd_w = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_w : next_cfg.width;
+        uint32_t upd_h = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_h : next_cfg.height;
+        cap_ok = capturer.update_output_size(upd_w, upd_h);
       }
 
       if (cap_ok) {
@@ -1480,18 +1860,22 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         auto reinit_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - t_reinit_start)
                              .count();
-        std::printf("[session] config reinit complete (cap=%ux%u stream=%ux%u, took=%lldms)\n",
+        std::printf("[session] config reinit complete (disp=%s cap=%ux%u stream=%ux%u, took=%lldms)\n",
+                    active_display_id.c_str(),
                     capturer.capture_width(), capturer.capture_height(),
                     capturer.stream_width(), capturer.stream_height(),
                     static_cast<long long>(reinit_ms));
         std::fflush(stdout);
-        if (active_cfg.stream_scale_percent > 0 && !fallback_pending_resize) {
-          const std::wstring& active_dev = vdd_mgr.active_gdi_device();
-          const wchar_t* dev_name = active_dev.empty() ? nullptr : active_dev.c_str();
-          dpi_pending_apply = !vdd_mgr.apply_display_scale_percent(dev_name, active_cfg.stream_scale_percent);
-        } else if (do_scale) {
-          vdd_mgr.apply_display_scale_percent(nullptr, 0);
-          dpi_pending_apply = false;
+        if (!active_cfg.has_display_select || active_target_is_vdd) {
+          if (active_cfg.stream_scale_percent > 0 && !fallback_pending_resize) {
+            const std::wstring& active_dev = vdd_mgr.active_gdi_device();
+            const wchar_t* dev_name = active_dev.empty() ? nullptr : active_dev.c_str();
+            dpi_pending_apply = !vdd_mgr.apply_display_scale_percent(dev_name, active_cfg.stream_scale_percent);
+          } else if (do_scale || (do_display_select && active_target_is_vdd && active_cfg.stream_scale_percent == 0)) {
+            vdd_mgr.apply_display_scale_percent(nullptr, 0);
+            dpi_pending_apply = false;
+          }
+          (void)push_display_list(false);
         }
       }
     } else if (do_bitrate) {
@@ -1604,7 +1988,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             bool privacy_broken = active_cfg.privacy_screen && ap > 0;
             bool primary_broken = !active_cfg.extend_display && !vdd_mgr.is_primary_active();
             bool extend_broken = active_cfg.extend_display && !vdd_mgr.is_extend_active();
-            bool res_broken = has_effective_resolution_drift(
+            bool res_broken = active_target_is_vdd && has_effective_resolution_drift(
                 active_cfg.width, active_cfg.height,
                 capturer.capture_width(), capturer.capture_height(),
                 capturer.stream_width(), capturer.stream_height(),
@@ -1640,7 +2024,14 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                   next_gdi.clear();
                 }
                 if (shared.stop.load() || g_shutdown_requested.load()) break;
-                if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str())) {
+                std::string heal_disp_id;
+                bool heal_is_vdd = false;
+                resolve_target_display(active_cfg, heal_disp_id, next_gdi, heal_is_vdd);
+                uint32_t heal_w = (active_cfg.has_display_select && !heal_is_vdd) ? active_cfg.display_override_w : active_cfg.width;
+                uint32_t heal_h = (active_cfg.has_display_select && !heal_is_vdd) ? active_cfg.display_override_h : active_cfg.height;
+                active_display_id = heal_disp_id;
+                active_target_is_vdd = heal_is_vdd;
+                if (capturer.init(heal_w, heal_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str())) {
                   finalize_rebound_capture(active_cfg);
                 }
                 if (active_cfg.stream_scale_percent > 0 && !shared.stop.load()) {
@@ -1790,6 +2181,14 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
           }
         }
       }
+      if (!active_cfg.extend_display &&
+          now_cur_ref - last_display_list_check >= std::chrono::milliseconds(1500)) {
+        last_display_list_check = now_cur_ref;
+        if (!push_display_list(false)) {
+          shared.stop = true;
+          break;
+        }
+      }
     }
 
     if (!flush_pending_video_packets()) {
@@ -1902,7 +2301,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     }
     if (ut.joinable()) ut.join();
   }
-  if (!vdd_mgr.is_active() && !vdd_mgr.is_fallback_active()) {
+  if (!vdd_mgr.is_active() && !vdd_mgr.is_fallback_active() && !vdd_mgr.has_physical_overrides()) {
     vdd_mgr.restore_display_scale_if_needed();
   }
   DisconnectOutcome outcome;
@@ -2327,6 +2726,23 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "[stream-dim-test] FAILED should_reinit_on_video_config_msg drift checks\n");
           rc = 1;
         }
+        if (rc == 0) {
+          ldq::SessionShared dummy_shared;
+          const std::string port5k = R"({"displayId":"win:port5k","width":2880,"height":5120,"scalePercent":150})";
+          ldq::apply_select_display_msg(dummy_shared, reinterpret_cast<const uint8_t*>(port5k.data()), port5k.size());
+          if (dummy_shared.cfg.display_override_w != 2880 || dummy_shared.cfg.display_override_h != 5120) {
+            std::fprintf(stderr, "[stream-dim-test] FAILED portrait 5K select display: got %ux%u\n",
+                         dummy_shared.cfg.display_override_w, dummy_shared.cfg.display_override_h);
+            rc = 1;
+          }
+          const std::string over = R"({"displayId":"win:over","width":5000,"height":8000,"scalePercent":100})";
+          ldq::apply_select_display_msg(dummy_shared, reinterpret_cast<const uint8_t*>(over.data()), over.size());
+          if (dummy_shared.cfg.display_override_w != 0 || dummy_shared.cfg.display_override_h != 0) {
+            std::fprintf(stderr, "[stream-dim-test] FAILED oversized select display clamp: got %ux%u\n",
+                         dummy_shared.cfg.display_override_w, dummy_shared.cfg.display_override_h);
+            rc = 1;
+          }
+        }
       }
     }
     ::CoUninitialize();
@@ -2435,7 +2851,8 @@ int main(int argc, char** argv) {
   bool pending_disconnect_lock = false;
   while (!ldq::g_shutdown_requested.load()) {
     auto grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-    bool grace_pending = persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || pending_disconnect_lock;
+    bool grace_pending = persistent_vdd.is_active() || persistent_vdd.is_fallback_active() ||
+                         persistent_vdd.has_physical_overrides() || pending_disconnect_lock;
     SOCKET csock = INVALID_SOCKET;
     while (!ldq::g_shutdown_requested.load()) {
       ::fd_set rfds;
@@ -2454,7 +2871,7 @@ int main(int argc, char** argv) {
       }
       if (grace_pending && std::chrono::steady_clock::now() >= grace_deadline) {
         grace_pending = false;
-        if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active()) {
+        if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
           std::printf("[vdd] reconnect grace expired (2500ms), restoring physical displays\n");
           persistent_vdd.deactivate();
         }
@@ -2476,13 +2893,13 @@ int main(int argc, char** argv) {
       continue;
     }
     if (outcome.explicit_extend_disconnect) {
-      if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active()) {
+      if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
         std::printf("[vdd] explicit extend disconnect, unplugging virtual display immediately\n");
         persistent_vdd.deactivate();
       }
       pending_disconnect_lock = false;
     } else if (outcome.explicit_disconnect_lock) {
-      if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active()) {
+      if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
         std::printf("[vdd] explicit disconnect, restoring physical displays before lock\n");
         persistent_vdd.deactivate();
         // Give WDDM/IddCx brief settle time before switching desktop to Winlogon lock screen.

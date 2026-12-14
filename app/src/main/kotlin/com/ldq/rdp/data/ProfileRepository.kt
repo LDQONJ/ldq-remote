@@ -91,6 +91,45 @@ class ProfileRepository(
     return arr
   }
 
+  private fun decodeDisplayOverrides(rawObj: JSONObject?): Map<String, com.ldq.rdp.model.DisplayOverrideConfig> {
+    if (rawObj == null || rawObj.length() == 0) return emptyMap()
+    val out = linkedMapOf<String, com.ldq.rdp.model.DisplayOverrideConfig>()
+    val keys = rawObj.keys()
+    while (keys.hasNext()) {
+      val k = keys.next()?.trim().orEmpty()
+      if (k.isEmpty() || k.length > 256) continue
+      val item = rawObj.optJSONObject(k) ?: continue
+      val ov = com.ldq.rdp.model.DisplayOverrideConfig(
+        width = item.optInt("width", 0),
+        height = item.optInt("height", 0),
+        scalePercent = item.optInt("scalePercent", 0),
+      ).normalized()
+      if (!ov.isEmpty) {
+        out[k] = ov
+      }
+    }
+    return out
+  }
+
+  private fun encodeDisplayOverrides(map: Map<String, com.ldq.rdp.model.DisplayOverrideConfig>): JSONObject {
+    val obj = JSONObject()
+    for ((rawKey, rawVal) in map) {
+      val k = rawKey.trim()
+      if (k.isEmpty() || k.length > 256) continue
+      val norm = rawVal.normalized()
+      if (norm.isEmpty) continue
+      obj.put(
+        k,
+        JSONObject().apply {
+          put("width", norm.width)
+          put("height", norm.height)
+          put("scalePercent", norm.scalePercent)
+        },
+      )
+    }
+    return obj
+  }
+
   private fun decodePortForwards(rawArray: JSONArray?): List<PortForwardRule> {
     if (rawArray == null || rawArray.length() == 0) return emptyList()
     val parsed = mutableListOf<PortForwardRule>()
@@ -318,6 +357,8 @@ class ProfileRepository(
               stylusSideButtonAsEraser = obj.optBoolean("stylusSideButtonAsEraser", false),
               mouseSensitivity = obj.optDouble("mouseSensitivity", 1.0).toFloat(),
               physicalMouseSensitivity = obj.optDouble("physicalMouseSensitivity", 1.0).toFloat(),
+              selectedDisplayId = if (hostOs == "android") "" else obj.optString("selectedDisplayId", "").trim().take(256),
+              displayOverrides = if (hostOs == "android") emptyMap() else decodeDisplayOverrides(obj.optJSONObject("displayOverrides")),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
             )
           )
@@ -436,6 +477,15 @@ class ProfileRepository(
           put("stylusSideButtonAsEraser", profile.stylusSideButtonAsEraser)
           put("mouseSensitivity", profile.mouseSensitivity.toDouble())
           put("physicalMouseSensitivity", profile.physicalMouseSensitivity.toDouble())
+          if (!profile.isAndroidHost && profile.selectedDisplayId.isNotBlank()) {
+            put("selectedDisplayId", profile.selectedDisplayId.trim().take(256))
+          }
+          if (!profile.isAndroidHost && profile.displayOverrides.isNotEmpty()) {
+            val ovObj = encodeDisplayOverrides(profile.displayOverrides)
+            if (ovObj.length() > 0) {
+              put("displayOverrides", ovObj)
+            }
+          }
           if (profile.portForwards.isNotEmpty()) {
             put("portForwards", encodePortForwards(profile.portForwards))
           }

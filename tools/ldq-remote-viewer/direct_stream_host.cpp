@@ -321,6 +321,27 @@ void DirectStreamHost::startNetworkThreads() {
   lastDynTargetW_ = (cfg_.width == 0 && cfg_.height == 0) ? initW : 0;
   lastDynTargetH_ = (cfg_.width == 0 && cfg_.height == 0) ? initH : 0;
   enqueuePacket(stream::MSG_HELLO, buildVideoConfigPayload(true));
+  if (!cfg_.isAndroidHost()) {
+    std::string initDispId = cfg_.selectedDisplayId;
+    if (cfg_.useVirtualDisplay && cfg_.privacyScreen) {
+      initDispId = "vdd";
+    } else if (!cfg_.useVirtualDisplay && initDispId == "vdd") {
+      initDispId.clear();
+    }
+    const bool targetsVirtual = cfg_.useVirtualDisplay && (initDispId.empty() || initDispId == "vdd");
+    int selW = 0, selH = 0, selScale = 0;
+    if (targetsVirtual) {
+      selW = static_cast<int>(initW);
+      selH = static_cast<int>(initH);
+      selScale = cfg_.scalePercent;
+    } else {
+      auto ov = cfg_.overrideForDisplay(initDispId);
+      selW = ov.width;
+      selH = ov.height;
+      selScale = ov.scalePercent;
+    }
+    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(initDispId, selW, selH, selScale));
+  }
   if (cfg_.autoUnlockWindows && !cfg_.unlockPassword.empty()) {
     auto pw = stream::encodeUnlockPayload(cfg_.unlockPassword);
     if (!pw.empty()) {
@@ -940,6 +961,20 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_DISPLAY_LIST: {
+        stream::HostDisplayList parsed{};
+        if (stream::parseDisplayList(body.data(), body.size(), parsed)) {
+          {
+            std::lock_guard<std::mutex> lk(displayListMu_);
+            activeDisplayList_ = parsed;
+          }
+          if (callbacks_.onDisplayListUpdated) {
+            callbacks_.onDisplayListUpdated(parsed);
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -1387,6 +1422,30 @@ void DirectStreamHost::updateAndroidResolutionMode(const std::string& mode) {
   }
 }
 
+void DirectStreamHost::selectDisplay(const std::string& displayId, int width, int height, int scalePercent) {
+  if (cfg_.isAndroidHost()) return;
+  cfg_.selectedDisplayId = displayId;
+  cfg_.setDisplayOverride(displayId, width, height, scalePercent);
+  invalidateUiCursorCacheAndNotify();
+  enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(displayId, width, height, scalePercent));
+  if (videoInfoReceived_.load() && callbacks_.onResolutionChanging) {
+    callbacks_.onResolutionChanging(width > 0 ? width : static_cast<int>(streamW_.load()),
+                                    height > 0 ? height : static_cast<int>(streamH_.load()));
+  }
+}
+
+bool DirectStreamHost::isActiveDisplayPhysical() const {
+  if (cfg_.isAndroidHost()) return false;
+  if (cfg_.useVirtualDisplay && cfg_.privacyScreen) return false;
+  std::lock_guard<std::mutex> lk(displayListMu_);
+  const auto* active = activeDisplayList_.findActive();
+  if (active) {
+    return !active->isVirtual;
+  }
+  if (!cfg_.useVirtualDisplay) return true;
+  return !cfg_.selectedDisplayId.empty() && cfg_.selectedDisplayId != "vdd";
+}
+
 void DirectStreamHost::updateStreamSettings(
     int fps,
     int bitrateMbps,
@@ -1424,6 +1483,13 @@ void DirectStreamHost::setLocalAudioMuted(bool muted) {
 }
 
 void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
+  const bool prevUseVdd = cfg_.useVirtualDisplay;
+  if (msg.hasSelectedDisplayId) {
+    cfg_.selectedDisplayId = msg.selectedDisplayId;
+  }
+  if (msg.hasDisplayOverrides) {
+    cfg_.displayOverrides = msg.displayOverrides;
+  }
   if (msg.hostScreenWidth > 0 && msg.hostScreenHeight > 0) {
     cfg_.hostScreenWidth = msg.hostScreenWidth;
     cfg_.hostScreenHeight = msg.hostScreenHeight;
@@ -1459,6 +1525,32 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
       msg.redirectClipboard,
       msg.lockOnDisconnect,
       msg.blockHostInput);
+  if (!cfg_.isAndroidHost() &&
+      (msg.hasSelectedDisplayId || msg.hasDisplayOverrides || prevUseVdd != cfg_.useVirtualDisplay)) {
+    std::string dispId = cfg_.selectedDisplayId;
+    if (cfg_.useVirtualDisplay && cfg_.privacyScreen) {
+      dispId = "vdd";
+    } else if (!prevUseVdd && cfg_.useVirtualDisplay) {
+      dispId = "vdd";
+    } else if (prevUseVdd && !cfg_.useVirtualDisplay && dispId == "vdd") {
+      dispId.clear();
+    }
+    const bool targetsVirtual = cfg_.useVirtualDisplay && (dispId.empty() || dispId == "vdd");
+    int selW = 0, selH = 0, selScale = 0;
+    if (targetsVirtual) {
+      uint32_t tw = 1920, th = 1080;
+      computeTargetStreamDimensions(tw, th);
+      selW = static_cast<int>(tw);
+      selH = static_cast<int>(th);
+      selScale = cfg_.scalePercent;
+    } else {
+      auto ov = cfg_.overrideForDisplay(dispId);
+      selW = ov.width;
+      selH = ov.height;
+      selScale = ov.scalePercent;
+    }
+    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale));
+  }
 }
 
 void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
@@ -1480,6 +1572,9 @@ void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
     lastDynTargetW_ = wantW;
     lastDynTargetH_ = wantH;
     enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+    return;
+  }
+  if (isActiveDisplayPhysical()) {
     return;
   }
   if (cfg_.width != 0 || cfg_.height != 0 || !cfg_.dynamicResolution) {

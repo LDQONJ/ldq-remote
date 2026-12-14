@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <map>
+#include <set>
+#include <sstream>
 #include <vector>
 #include <WtsApi32.h>
 
@@ -1085,16 +1088,20 @@ void VirtualDisplayManager::delete_backup_file() {
 }
 
 bool VirtualDisplayManager::restore_backup_if_present() {
+  bool restored_any = false;
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-  if (!read_backup_file(paths, modes)) {
-    return false;
+  if (read_backup_file(paths, modes)) {
+    std::printf("[vdd] restoring physical display topology from crash/privacy backup...\n");
+    std::fflush(stdout);
+    bool ok = restore_topology_buffers(paths, modes);
+    delete_backup_file();
+    restored_any = ok;
   }
-  std::printf("[vdd] restoring physical display topology from crash/privacy backup...\n");
-  std::fflush(stdout);
-  bool ok = restore_topology_buffers(paths, modes);
-  delete_backup_file();
-  return ok;
+  if (restore_physical_override_backup_if_present()) {
+    restored_any = true;
+  }
+  return restored_any;
 }
 
 namespace {
@@ -3317,6 +3324,7 @@ bool VirtualDisplayManager::apply_display_scale_percent(const wchar_t* gdi_devic
 }
 
 void VirtualDisplayManager::deactivate() {
+  restore_all_physical_overrides();
   restore_display_scale_if_needed();
   restore_fallback_display_if_needed();
   ::SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -3383,6 +3391,869 @@ void VirtualDisplayManager::deactivate() {
   backup_modes_.clear();
   stop_keepalive_and_close();
   ::SetThreadExecutionState(ES_CONTINUOUS);
+}
+
+namespace {
+
+std::string wide_to_utf8_display(const std::wstring& w) {
+  if (w.empty()) return {};
+  int need = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+  if (need <= 0) return {};
+  std::string out(static_cast<size_t>(need), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), need, nullptr, nullptr);
+  return out;
+}
+
+std::string trim_ascii_copy(std::string s) {
+  auto is_sp = [](unsigned char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+  while (!s.empty() && is_sp(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+  while (!s.empty() && is_sp(static_cast<unsigned char>(s.back()))) s.pop_back();
+  return s;
+}
+
+bool query_target_device_name_info(LUID adapter_id, UINT32 target_id, DISPLAYCONFIG_TARGET_DEVICE_NAME& out) {
+  out = {};
+  out.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+  out.header.size = sizeof(out);
+  out.header.adapterId = adapter_id;
+  out.header.id = target_id;
+  return ::DisplayConfigGetDeviceInfo(&out.header) == ERROR_SUCCESS;
+}
+
+std::string build_stable_display_id_from_path(
+    const DISPLAYCONFIG_PATH_INFO& p,
+    const DISPLAYCONFIG_TARGET_DEVICE_NAME* tname,
+    bool is_virtual) {
+  if (is_virtual) {
+    return "vdd";
+  }
+  if (tname && tname->monitorDevicePath[0] != L'\0') {
+    std::string raw = wide_to_utf8_display(tname->monitorDevicePath);
+    // Strip the volatile-looking interface GUID suffix #{...} so the ID stays concise and stable.
+    size_t guid_pos = raw.find("#{");
+    if (guid_pos != std::string::npos && guid_pos > 4) {
+      raw.resize(guid_pos);
+    }
+    // Strip leading \\?\ prefix if present.
+    if (raw.rfind("\\\\?\\", 0) == 0) {
+      raw = raw.substr(4);
+    }
+    if (!raw.empty()) {
+      return "win:" + raw;
+    }
+  }
+  char buf[96]{};
+  std::snprintf(buf, sizeof(buf), "win:a%lx_%lx_t%u",
+                static_cast<unsigned long>(p.targetInfo.adapterId.HighPart),
+                static_cast<unsigned long>(p.targetInfo.adapterId.LowPart),
+                static_cast<unsigned>(p.targetInfo.id));
+  return std::string(buf);
+}
+
+// Helper for C++20 char8_t string literals -> std::string.
+inline std::string u8_to_str(const char8_t* s) {
+  return std::string(reinterpret_cast<const char*>(s));
+}
+
+std::string resolve_friendly_display_name(
+    const DISPLAYCONFIG_TARGET_DEVICE_NAME* tname,
+    const std::wstring& gdi_name,
+    bool is_virtual,
+    int fallback_index) {
+  if (is_virtual) {
+    return u8_to_str(u8"虚拟显示器");
+  }
+  if (tname && tname->monitorFriendlyDeviceName[0] != L'\0') {
+    std::string n = trim_ascii_copy(wide_to_utf8_display(tname->monitorFriendlyDeviceName));
+    if (!n.empty()) {
+      return n;
+    }
+  }
+  if (!gdi_name.empty()) {
+    DISPLAY_DEVICEW mon{};
+    mon.cb = sizeof(mon);
+    if (::EnumDisplayDevicesW(gdi_name.c_str(), 0, &mon, 0) && mon.DeviceString[0] != L'\0') {
+      std::string s = trim_ascii_copy(wide_to_utf8_display(mon.DeviceString));
+      if (!s.empty() &&
+          s != "Generic PnP Monitor" &&
+          s != "Generic Non-PnP Monitor" &&
+          s != u8_to_str(u8"通用即插即用监视器") &&
+          s != u8_to_str(u8"通用非即插即用监视器")) {
+        return s;
+      }
+    }
+  }
+  return u8_to_str(u8"显示器 ") + std::to_string(std::max(1, fallback_index));
+}
+
+bool query_source_dpi_info(
+    LUID adapter_id,
+    UINT32 source_id,
+    const DEVMODEW& dm,
+    uint32_t& out_percent,
+    int32_t* out_rel = nullptr,
+    int32_t* out_min_rel = nullptr,
+    int32_t* out_max_rel = nullptr) {
+  out_percent = 100;
+  if (VirtualDisplayManager::is_default_desktop_active()) {
+    ConsoleUserImpersonationGuard imp;
+    DisplayConfigSourceDpiScaleGet cur{};
+    cur.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(kDisplayConfigDeviceInfoGetDpiScale);
+    cur.header.size = sizeof(cur);
+    cur.header.adapterId = adapter_id;
+    cur.header.id = source_id;
+    if (::DisplayConfigGetDeviceInfo(&cur.header) == ERROR_SUCCESS) {
+      const int count = static_cast<int>(sizeof(kWinDpiVals) / sizeof(kWinDpiVals[0]));
+      const int rec_idx = std::max(0, static_cast<int>(-cur.minScaleRel));
+      const int cur_idx = std::clamp(rec_idx + static_cast<int>(cur.curScaleRel), 0, count - 1);
+      out_percent = kWinDpiVals[cur_idx];
+      if (out_rel) *out_rel = cur.curScaleRel;
+      if (out_min_rel) *out_min_rel = cur.minScaleRel;
+      if (out_max_rel) *out_max_rel = cur.maxScaleRel;
+      return true;
+    }
+  }
+  // Fallback via shcore!GetDpiForMonitor using display center point.
+  using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+  static GetDpiForMonitorFn fn = []() -> GetDpiForMonitorFn {
+    HMODULE mod = ::LoadLibraryW(L"shcore.dll");
+    return mod ? reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(mod, "GetDpiForMonitor")) : nullptr;
+  }();
+  if (fn && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+    POINT pt{
+        dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth / 2),
+        dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight / 2),
+    };
+    HMONITOR hmon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    UINT dpi_x = 96, dpi_y = 96;
+    if (hmon && SUCCEEDED(fn(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dpi_x, &dpi_y)) && dpi_x >= 96) {
+      uint32_t pct = static_cast<uint32_t>(std::lround(static_cast<double>(dpi_x) * 100.0 / 96.0));
+      out_percent = std::clamp<uint32_t>(pct, 100, 500);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<DisplayModeOption> enumerate_supported_modes_for_gdi(
+    const std::wstring& gdi_device,
+    uint32_t cur_w,
+    uint32_t cur_h,
+    uint32_t native_w,
+    uint32_t native_h) {
+  std::set<std::pair<uint32_t, uint32_t>> uniq;
+  if (cur_w >= 640 && cur_h >= 480) uniq.insert({cur_w, cur_h});
+  if (native_w >= 640 && native_h >= 480) uniq.insert({native_w, native_h});
+  DEVMODEW probe{};
+  probe.dmSize = sizeof(probe);
+  for (DWORD idx = 0; ::EnumDisplaySettingsW(gdi_device.c_str(), idx, &probe); ++idx) {
+    if (probe.dmBitsPerPel != 32) continue;
+    const uint32_t pw = probe.dmPelsWidth;
+    const uint32_t ph = probe.dmPelsHeight;
+    const bool valid_land = (pw >= 640 && ph >= 480 && pw <= 7680 && ph <= 4320);
+    const bool valid_port = (ph > pw && pw >= 480 && ph >= 640 && pw <= 4320 && ph <= 7680);
+    if (!valid_land && !valid_port) continue;
+    uniq.insert({pw, ph});
+    probe = {};
+    probe.dmSize = sizeof(probe);
+  }
+  std::vector<DisplayModeOption> all;
+  all.reserve(uniq.size());
+  for (const auto& kv : uniq) {
+    all.push_back({kv.first, kv.second});
+  }
+  std::sort(all.begin(), all.end(), [](const DisplayModeOption& a, const DisplayModeOption& b) {
+    uint64_t area_a = static_cast<uint64_t>(a.width) * a.height;
+    uint64_t area_b = static_cast<uint64_t>(b.width) * b.height;
+    if (area_a != area_b) return area_a > area_b;
+    return a.width > b.width;
+  });
+  constexpr size_t kMaxModes = 16;
+  if (all.size() <= kMaxModes) {
+    return all;
+  }
+  // Keep native, current, and evenly spaced / same-aspect modes up to kMaxModes.
+  const double nat_aspect = (native_h > 0) ? (static_cast<double>(native_w) / static_cast<double>(native_h)) : (16.0 / 9.0);
+  std::vector<DisplayModeOption> picked;
+  auto contains = [&](uint32_t w, uint32_t h) {
+    for (const auto& m : picked) {
+      if (m.width == w && m.height == h) return true;
+    }
+    return false;
+  };
+  if (native_w > 0 && native_h > 0) picked.push_back({native_w, native_h});
+  if (cur_w > 0 && cur_h > 0 && !contains(cur_w, cur_h)) picked.push_back({cur_w, cur_h});
+  // First pass: same orientation and close aspect ratio.
+  for (const auto& m : all) {
+    if (picked.size() >= kMaxModes) break;
+    if (contains(m.width, m.height)) continue;
+    double asp = static_cast<double>(m.width) / static_cast<double>(std::max(1U, m.height));
+    if (std::abs(asp - nat_aspect) <= 0.12) {
+      picked.push_back(m);
+    }
+  }
+  // Second pass: well-known standard resolutions supported by this display.
+  static constexpr DisplayModeOption kCommon[] = {
+      {3840, 2160}, {3440, 1440}, {2560, 1600}, {2560, 1440},
+      {1920, 1200}, {1920, 1080}, {1680, 1050}, {1600, 900},
+      {1440, 900},  {1366, 768},  {1280, 800},  {1280, 720},
+  };
+  for (const auto& c : kCommon) {
+    if (picked.size() >= kMaxModes) break;
+    if (uniq.count({c.width, c.height}) && !contains(c.width, c.height)) {
+      picked.push_back(c);
+    }
+  }
+  // Fill remaining slots from highest resolution down.
+  for (const auto& m : all) {
+    if (picked.size() >= kMaxModes) break;
+    if (!contains(m.width, m.height)) picked.push_back(m);
+  }
+  std::sort(picked.begin(), picked.end(), [](const DisplayModeOption& a, const DisplayModeOption& b) {
+    uint64_t area_a = static_cast<uint64_t>(a.width) * a.height;
+    uint64_t area_b = static_cast<uint64_t>(b.width) * b.height;
+    if (area_a != area_b) return area_a > area_b;
+    return a.width > b.width;
+  });
+  return picked;
+}
+
+bool apply_physical_mode_via_ccd_for_gdi(const std::wstring& target_gdi, uint32_t req_w, uint32_t req_h) {
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty()) {
+    return false;
+  }
+  int src_mode_idx = -1;
+  for (const auto& p : paths) {
+    if (p.sourceInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        p.sourceInfo.modeInfoIdx >= modes.size()) {
+      continue;
+    }
+    if (modes[p.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (_wcsicmp(gdi.c_str(), target_gdi.c_str()) == 0) {
+      src_mode_idx = static_cast<int>(p.sourceInfo.modeInfoIdx);
+      break;
+    }
+  }
+  if (src_mode_idx < 0) return false;
+  modes[src_mode_idx].sourceMode.width = req_w;
+  modes[src_mode_idx].sourceMode.height = req_h;
+  const UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+  LONG rc = ::SetDisplayConfig(
+      static_cast<UINT32>(paths.size()), paths.data(),
+      static_cast<UINT32>(modes.size()), modes.data(), flags);
+  mark_topology_changed_now();
+  return rc == ERROR_SUCCESS;
+}
+
+bool restore_single_physical_mode(const std::wstring& gdi_device, const DEVMODEW& saved_dm) {
+  if (gdi_device.empty() || saved_dm.dmPelsWidth == 0 || saved_dm.dmPelsHeight == 0) return false;
+  DEVMODEW cur{};
+  cur.dmSize = sizeof(cur);
+  if (::EnumDisplaySettingsW(gdi_device.c_str(), ENUM_CURRENT_SETTINGS, &cur) &&
+      cur.dmPelsWidth == saved_dm.dmPelsWidth &&
+      cur.dmPelsHeight == saved_dm.dmPelsHeight &&
+      cur.dmDisplayFrequency == saved_dm.dmDisplayFrequency) {
+    return true;
+  }
+  DEVMODEW restore_dm = saved_dm;
+  restore_dm.dmSize = sizeof(restore_dm);
+  restore_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+  LONG rc = ::ChangeDisplaySettingsExW(gdi_device.c_str(), &restore_dm, nullptr, 0, nullptr);
+  if (rc == DISP_CHANGE_SUCCESSFUL) {
+    mark_topology_changed_now();
+    return true;
+  }
+  return apply_physical_mode_via_ccd_for_gdi(gdi_device, saved_dm.dmPelsWidth, saved_dm.dmPelsHeight);
+}
+
+}  // namespace
+
+std::wstring VirtualDisplayManager::physical_override_backup_file_path() {
+  wchar_t prog_data[MAX_PATH]{};
+  DWORD len = ::GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
+  if (len > 0 && len < MAX_PATH - 48) {
+    std::wstring dir = std::wstring(prog_data) + L"\\ldq-remote";
+    ::CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\physical_override_backup.txt";
+  }
+  wchar_t tmp[MAX_PATH]{};
+  ::GetTempPathW(MAX_PATH, tmp);
+  return std::wstring(tmp) + L"ldq-physical-override-backup.txt";
+}
+
+void VirtualDisplayManager::persist_physical_override_backup() const {
+  std::wstring path = physical_override_backup_file_path();
+  if (physical_overrides_.empty()) {
+    ::DeleteFileW(path.c_str());
+    return;
+  }
+  std::ostringstream oss;
+  oss << "LDQPO1\n";
+  for (const auto& kv : physical_overrides_) {
+    const auto& ov = kv.second;
+    if (!ov.mode_overridden && !ov.dpi_overridden) continue;
+    oss << ov.display_id << '\t'
+        << (ov.mode_overridden ? 1 : 0) << '\t'
+        << ov.saved_dm.dmPelsWidth << '\t'
+        << ov.saved_dm.dmPelsHeight << '\t'
+        << ov.saved_dm.dmDisplayFrequency << '\t'
+        << ov.saved_dm.dmBitsPerPel << '\t'
+        << (ov.dpi_overridden ? 1 : 0) << '\t'
+        << ov.saved_adapter.HighPart << '\t'
+        << ov.saved_adapter.LowPart << '\t'
+        << ov.saved_source_id << '\t'
+        << ov.saved_dpi_rel << '\n';
+  }
+  std::string data = oss.str();
+  std::wstring tmp_path = path + L".tmp";
+  HANDLE hf = ::CreateFileW(
+      tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  BOOL ok = ::WriteFile(hf, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+            written == data.size();
+  if (ok) ::FlushFileBuffers(hf);
+  ::CloseHandle(hf);
+  if (!ok) {
+    ::DeleteFileW(tmp_path.c_str());
+    return;
+  }
+  if (!::MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    ::DeleteFileW(tmp_path.c_str());
+  }
+}
+
+bool VirtualDisplayManager::restore_physical_override_backup_if_present() {
+  std::wstring path = physical_override_backup_file_path();
+  HANDLE hf = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) return false;
+  DWORD sz = ::GetFileSize(hf, nullptr);
+  if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 64 * 1024) {
+    ::CloseHandle(hf);
+    ::DeleteFileW(path.c_str());
+    return false;
+  }
+  std::string content(sz, '\0');
+  DWORD rd = 0;
+  BOOL ok = ::ReadFile(hf, content.data(), sz, &rd, nullptr);
+  ::CloseHandle(hf);
+  ::DeleteFileW(path.c_str());
+  if (!ok || rd == 0) return false;
+  content.resize(rd);
+
+  std::istringstream iss(content);
+  std::string line;
+  if (!std::getline(iss, line) || trim_ascii_copy(line) != "LDQPO1") {
+    return false;
+  }
+
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  (void)query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes);
+
+  bool restored_any = false;
+  while (std::getline(iss, line)) {
+    line = trim_ascii_copy(line);
+    if (line.empty()) continue;
+    std::vector<std::string> cols;
+    size_t start = 0;
+    while (start <= line.size()) {
+      size_t tab = line.find('\t', start);
+      if (tab == std::string::npos) {
+        cols.push_back(line.substr(start));
+        break;
+      }
+      cols.push_back(line.substr(start, tab - start));
+      start = tab + 1;
+    }
+    if (cols.size() < 11) continue;
+    const std::string& disp_id = cols[0];
+    const bool mode_ov = (std::atoi(cols[1].c_str()) != 0);
+    const uint32_t w = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+    const uint32_t h = static_cast<uint32_t>(std::strtoul(cols[3].c_str(), nullptr, 10));
+    const uint32_t hz = static_cast<uint32_t>(std::strtoul(cols[4].c_str(), nullptr, 10));
+    const uint32_t bpp = static_cast<uint32_t>(std::strtoul(cols[5].c_str(), nullptr, 10));
+    const bool dpi_ov = (std::atoi(cols[6].c_str()) != 0);
+    LUID adapter{};
+    adapter.HighPart = static_cast<LONG>(std::strtol(cols[7].c_str(), nullptr, 10));
+    adapter.LowPart = static_cast<DWORD>(std::strtoul(cols[8].c_str(), nullptr, 10));
+    UINT32 source_id = static_cast<UINT32>(std::strtoul(cols[9].c_str(), nullptr, 10));
+    int32_t dpi_rel = static_cast<int32_t>(std::strtol(cols[10].c_str(), nullptr, 10));
+
+    std::wstring matched_gdi;
+    for (const auto& p : paths) {
+      bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+      DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+      const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+      if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt) == disp_id) {
+        matched_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+        adapter = p.sourceInfo.adapterId;
+        source_id = p.sourceInfo.id;
+        break;
+      }
+    }
+    if (dpi_ov && is_default_desktop_active()) {
+      ConsoleUserImpersonationGuard imp;
+      if (set_source_dpi_scale_rel(adapter, source_id, dpi_rel)) {
+        std::printf("[vdd] restored physical display DPI from crash backup (%s rel=%d)\n", disp_id.c_str(), dpi_rel);
+        restored_any = true;
+      }
+    }
+    if (mode_ov && !matched_gdi.empty() && w > 0 && h > 0) {
+      DEVMODEW dm{};
+      dm.dmSize = sizeof(dm);
+      dm.dmPelsWidth = w;
+      dm.dmPelsHeight = h;
+      dm.dmDisplayFrequency = hz > 0 ? hz : 60;
+      dm.dmBitsPerPel = bpp > 0 ? bpp : 32;
+      if (restore_single_physical_mode(matched_gdi, dm)) {
+        std::printf("[vdd] restored physical display mode from crash backup (%s %ux%u@%uHz)\n",
+                    disp_id.c_str(), w, h, dm.dmDisplayFrequency);
+        restored_any = true;
+      }
+    }
+  }
+  std::fflush(stdout);
+  return restored_any;
+}
+
+std::vector<HostDisplayDescriptor> VirtualDisplayManager::enumerate_displays(bool hide_physical_for_privacy) const {
+  std::vector<HostDisplayDescriptor> out;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty()) {
+    return out;
+  }
+
+  std::set<std::wstring> seen_gdi;
+  int phys_idx = 0;
+  for (const auto& p : paths) {
+    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    if (hide_physical_for_privacy && !is_virt) {
+      continue;
+    }
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (gdi.empty()) continue;
+    std::wstring gdi_lower = gdi;
+    std::transform(gdi_lower.begin(), gdi_lower.end(), gdi_lower.begin(), ::towlower);
+    if (!seen_gdi.insert(gdi_lower).second) {
+      continue;
+    }
+
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!::EnumDisplaySettingsW(gdi.c_str(), ENUM_CURRENT_SETTINGS, &dm) ||
+        dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0) {
+      continue;
+    }
+
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+    const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+    if (!is_virt) ++phys_idx;
+
+    HostDisplayDescriptor d{};
+    d.id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+    d.gdi_device = gdi;
+    d.name = resolve_friendly_display_name(has_tn ? &tname : nullptr, gdi, is_virt, phys_idx);
+    d.is_virtual = is_virt;
+    d.is_primary = (dm.dmPosition.x == 0 && dm.dmPosition.y == 0);
+    d.pos_x = dm.dmPosition.x;
+    d.pos_y = dm.dmPosition.y;
+    d.width = dm.dmPelsWidth;
+    d.height = dm.dmPelsHeight;
+    d.refresh_rate = dm.dmDisplayFrequency > 0 ? dm.dmDisplayFrequency : 60;
+
+    uint32_t cur_dpi = 100;
+    query_source_dpi_info(p.sourceInfo.adapterId, p.sourceInfo.id, dm, cur_dpi);
+    d.scale_percent = cur_dpi;
+
+    auto ov_it = physical_overrides_.find(d.id);
+    if (!is_virt && ov_it != physical_overrides_.end()) {
+      d.native_width = ov_it->second.native_width > 0 ? ov_it->second.native_width : d.width;
+      d.native_height = ov_it->second.native_height > 0 ? ov_it->second.native_height : d.height;
+      d.native_scale_percent = ov_it->second.native_scale_percent > 0 ? ov_it->second.native_scale_percent : d.scale_percent;
+    } else {
+      d.native_width = d.width;
+      d.native_height = d.height;
+      d.native_scale_percent = d.scale_percent;
+    }
+
+    if (!is_virt) {
+      d.modes = enumerate_supported_modes_for_gdi(gdi, d.width, d.height, d.native_width, d.native_height);
+    }
+    out.push_back(std::move(d));
+  }
+
+  // Sort: virtual first, then primary, then left-to-right / top-to-bottom.
+  std::stable_sort(out.begin(), out.end(), [](const HostDisplayDescriptor& a, const HostDisplayDescriptor& b) {
+    if (a.is_virtual != b.is_virtual) return a.is_virtual && !b.is_virtual;
+    if (a.is_primary != b.is_primary) return a.is_primary && !b.is_primary;
+    if (a.pos_x != b.pos_x) return a.pos_x < b.pos_x;
+    return a.pos_y < b.pos_y;
+  });
+
+  // Disambiguate duplicate physical monitor names (e.g. two identical models).
+  std::map<std::string, int> name_counts;
+  for (const auto& d : out) {
+    if (!d.is_virtual) name_counts[d.name]++;
+  }
+  std::map<std::string, int> name_seen;
+  for (auto& d : out) {
+    if (!d.is_virtual && name_counts[d.name] > 1) {
+      int idx = ++name_seen[d.name];
+      d.name += " (" + std::to_string(idx) + ")";
+    }
+  }
+  return out;
+}
+
+bool VirtualDisplayManager::resolve_display_gdi(
+    const std::string& display_id,
+    std::wstring& out_gdi,
+    bool* out_is_virtual) const {
+  out_gdi.clear();
+  if (out_is_virtual) *out_is_virtual = false;
+  if (display_id.empty()) return false;
+  if (display_id == "vdd") {
+    if (vdd_index_ >= 0 && !vdd_gdi_device_.empty()) {
+      out_gdi = vdd_gdi_device_;
+      if (out_is_virtual) *out_is_virtual = true;
+      return true;
+    }
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
+    return false;
+  }
+  for (const auto& p : paths) {
+    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+    const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+    std::string id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+    if (id == display_id) {
+      std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      if (!gdi.empty()) {
+        out_gdi = gdi;
+        if (out_is_virtual) *out_is_virtual = is_virt;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::string VirtualDisplayManager::resolve_display_id_for_gdi(const std::wstring& gdi_device) const {
+  if (gdi_device.empty()) return {};
+  if (vdd_index_ >= 0 && !vdd_gdi_device_.empty() && _wcsicmp(gdi_device.c_str(), vdd_gdi_device_.c_str()) == 0) {
+    return "vdd";
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
+    return {};
+  }
+  for (const auto& p : paths) {
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (_wcsicmp(gdi.c_str(), gdi_device.c_str()) == 0) {
+      const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+      DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+      const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+      return build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+    }
+  }
+  return {};
+}
+
+bool VirtualDisplayManager::apply_physical_display_mode(
+    const std::string& display_id,
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t req_fps,
+    std::wstring& out_gdi,
+    bool* out_changed) {
+  if (out_changed) *out_changed = false;
+  out_gdi.clear();
+  if (display_id.empty() || display_id == "vdd") return false;
+  sync_to_active_desktop();
+
+  bool is_virt = false;
+  std::wstring gdi;
+  if (!resolve_display_gdi(display_id, gdi, &is_virt) || is_virt || gdi.empty()) {
+    return false;
+  }
+  out_gdi = gdi;
+
+  // 0x0 => keep or restore original physical resolution.
+  if (req_w == 0 || req_h == 0) {
+    auto it = physical_overrides_.find(display_id);
+    if (it != physical_overrides_.end() && it->second.mode_overridden) {
+      bool ok = restore_single_physical_mode(gdi, it->second.saved_dm);
+      std::printf("[vdd] restored physical display %s (%ls) to original %lux%lu@%luHz (ok=%d)\n",
+                  display_id.c_str(), gdi.c_str(),
+                  it->second.saved_dm.dmPelsWidth, it->second.saved_dm.dmPelsHeight,
+                  it->second.saved_dm.dmDisplayFrequency, ok ? 1 : 0);
+      std::fflush(stdout);
+      it->second.mode_overridden = false;
+      if (!it->second.dpi_overridden) {
+        physical_overrides_.erase(it);
+      }
+      persist_physical_override_backup();
+      if (out_changed) *out_changed = true;
+    }
+    return true;
+  }
+
+  DEVMODEW cur{};
+  cur.dmSize = sizeof(cur);
+  if (!::EnumDisplaySettingsW(gdi.c_str(), ENUM_CURRENT_SETTINGS, &cur) ||
+      cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0) {
+    return false;
+  }
+
+  DEVMODEW best_dm{};
+  bool found_exact = false;
+  choose_best_display_mode_for_device(gdi.c_str(), req_w, req_h, req_fps, best_dm, found_exact);
+  if (best_dm.dmPelsWidth == 0 || best_dm.dmPelsHeight == 0) {
+    return false;
+  }
+
+  if (cur.dmPelsWidth == best_dm.dmPelsWidth && cur.dmPelsHeight == best_dm.dmPelsHeight) {
+    return true;
+  }
+
+  // Record original native state before first modification.
+  auto& ov = physical_overrides_[display_id];
+  if (ov.display_id.empty()) {
+    ov.display_id = display_id;
+    ov.gdi_device = gdi;
+    ov.saved_dm = cur;
+    ov.native_width = cur.dmPelsWidth;
+    ov.native_height = cur.dmPelsHeight;
+    // Also snapshot current native scale percent for display list reporting.
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    if (query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
+      for (const auto& p : paths) {
+        if (_wcsicmp(query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id).c_str(), gdi.c_str()) == 0) {
+          uint32_t pct = 100;
+          query_source_dpi_info(p.sourceInfo.adapterId, p.sourceInfo.id, cur, pct);
+          ov.native_scale_percent = pct;
+          break;
+        }
+      }
+    }
+  } else {
+    ov.gdi_device = gdi;
+    if (!ov.mode_overridden) {
+      ov.saved_dm = cur;
+      if (ov.native_width == 0 || ov.native_height == 0) {
+        ov.native_width = cur.dmPelsWidth;
+        ov.native_height = cur.dmPelsHeight;
+      }
+    }
+  }
+
+  ov.mode_overridden = true;
+  persist_physical_override_backup();
+
+  DEVMODEW desired = best_dm;
+  desired.dmSize = sizeof(desired);
+  desired.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+  LONG rc = ::ChangeDisplaySettingsExW(gdi.c_str(), &desired, nullptr, 0, nullptr);
+  if (rc != DISP_CHANGE_SUCCESSFUL) {
+    std::fprintf(stderr, "[vdd] physical mode ChangeDisplaySettingsExW(%ls %lux%lu) rc=%ld, trying CCD\n",
+                 gdi.c_str(), desired.dmPelsWidth, desired.dmPelsHeight, rc);
+    if (!apply_physical_mode_via_ccd_for_gdi(gdi, desired.dmPelsWidth, desired.dmPelsHeight)) {
+      if (!ov.dpi_overridden) {
+        physical_overrides_.erase(display_id);
+      } else {
+        ov.mode_overridden = false;
+      }
+      persist_physical_override_backup();
+      return false;
+    }
+  } else {
+    mark_topology_changed_now();
+  }
+
+  for (int i = 0; i < 10; ++i) {
+    DEVMODEW chk{};
+    chk.dmSize = sizeof(chk);
+    if (::EnumDisplaySettingsW(gdi.c_str(), ENUM_CURRENT_SETTINGS, &chk) &&
+        chk.dmPelsWidth == desired.dmPelsWidth &&
+        chk.dmPelsHeight == desired.dmPelsHeight) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+
+  DEVMODEW final_dm{};
+  final_dm.dmSize = sizeof(final_dm);
+  if (::EnumDisplaySettingsW(gdi.c_str(), ENUM_CURRENT_SETTINGS, &final_dm)) {
+    const bool back_to_orig =
+        (final_dm.dmPelsWidth == ov.saved_dm.dmPelsWidth && final_dm.dmPelsHeight == ov.saved_dm.dmPelsHeight);
+    if (back_to_orig) {
+      ov.mode_overridden = false;
+      if (!ov.dpi_overridden) {
+        physical_overrides_.erase(display_id);
+      }
+      persist_physical_override_backup();
+    }
+    std::printf("[vdd] physical display %s (%ls) mode -> %lux%lu@%luHz (native=%lux%lu)\n",
+                display_id.c_str(), gdi.c_str(),
+                final_dm.dmPelsWidth, final_dm.dmPelsHeight, final_dm.dmDisplayFrequency,
+                ov.saved_dm.dmPelsWidth, ov.saved_dm.dmPelsHeight);
+    std::fflush(stdout);
+    if (out_changed) *out_changed = true;
+    return true;
+  }
+  return false;
+}
+
+bool VirtualDisplayManager::apply_physical_display_scale(const std::string& display_id, uint32_t scale_percent) {
+  if (display_id.empty() || display_id == "vdd") return false;
+  if (!is_default_desktop_active()) return false;
+  sync_to_active_desktop();
+
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty()) {
+    return false;
+  }
+
+  const DISPLAYCONFIG_PATH_INFO* target_path = nullptr;
+  std::wstring matched_gdi;
+  for (const auto& p : paths) {
+    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    if (is_virt) continue;
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+    const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+    if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, false) == display_id) {
+      target_path = &p;
+      matched_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      break;
+    }
+  }
+  if (!target_path) return false;
+
+  if (scale_percent == 0) {
+    auto it = physical_overrides_.find(display_id);
+    if (it != physical_overrides_.end() && it->second.dpi_overridden) {
+      ConsoleUserImpersonationGuard imp;
+      if (set_source_dpi_scale_rel(target_path->sourceInfo.adapterId, target_path->sourceInfo.id, it->second.saved_dpi_rel)) {
+        std::printf("[vdd] restored physical display DPI %s (%ls rel=%d)\n",
+                    display_id.c_str(), matched_gdi.c_str(), it->second.saved_dpi_rel);
+        std::fflush(stdout);
+      }
+      it->second.dpi_overridden = false;
+      if (!it->second.mode_overridden) {
+        physical_overrides_.erase(it);
+      }
+      persist_physical_override_backup();
+    }
+    return true;
+  }
+
+  const uint32_t target_pct = std::clamp<uint32_t>(scale_percent, 100, 300);
+  ConsoleUserImpersonationGuard imp;
+  DisplayConfigSourceDpiScaleGet cur{};
+  cur.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(kDisplayConfigDeviceInfoGetDpiScale);
+  cur.header.size = sizeof(cur);
+  cur.header.adapterId = target_path->sourceInfo.adapterId;
+  cur.header.id = target_path->sourceInfo.id;
+  if (::DisplayConfigGetDeviceInfo(&cur.header) != ERROR_SUCCESS) {
+    std::fprintf(stderr, "[vdd] DisplayConfigGetDeviceInfo(DPI) failed for physical %ls\n", matched_gdi.c_str());
+    return false;
+  }
+
+  const int32_t want_rel = compute_dpi_scale_rel(cur.minScaleRel, cur.maxScaleRel, target_pct);
+  if (want_rel == cur.curScaleRel) {
+    return true;
+  }
+
+  auto& ov = physical_overrides_[display_id];
+  if (ov.display_id.empty()) {
+    ov.display_id = display_id;
+    ov.gdi_device = matched_gdi;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!matched_gdi.empty() && ::EnumDisplaySettingsW(matched_gdi.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+      ov.saved_dm = dm;
+      ov.native_width = dm.dmPelsWidth;
+      ov.native_height = dm.dmPelsHeight;
+    }
+  }
+  if (!ov.dpi_overridden) {
+    ov.saved_adapter = target_path->sourceInfo.adapterId;
+    ov.saved_source_id = target_path->sourceInfo.id;
+    ov.saved_dpi_rel = cur.curScaleRel;
+    const int count = static_cast<int>(sizeof(kWinDpiVals) / sizeof(kWinDpiVals[0]));
+    const int rec_idx = std::max(0, static_cast<int>(-cur.minScaleRel));
+    const int cur_idx = std::clamp(rec_idx + static_cast<int>(cur.curScaleRel), 0, count - 1);
+    ov.native_scale_percent = kWinDpiVals[cur_idx];
+    ov.dpi_overridden = true;
+    persist_physical_override_backup();
+  }
+
+  if (!set_source_dpi_scale_rel(target_path->sourceInfo.adapterId, target_path->sourceInfo.id, want_rel)) {
+    std::fprintf(stderr, "[vdd] DisplayConfigSetDeviceInfo(DPI=%u%% rel=%d) failed on physical %ls\n",
+                 target_pct, want_rel, matched_gdi.c_str());
+    return false;
+  }
+  std::printf("[vdd] applied physical display scale %u%% (rel=%d, id=%s dev=%ls)\n",
+              target_pct, want_rel, display_id.c_str(), matched_gdi.c_str());
+  std::fflush(stdout);
+  return true;
+}
+
+void VirtualDisplayManager::restore_all_physical_overrides() {
+  if (physical_overrides_.empty()) {
+    return;
+  }
+  auto overrides = physical_overrides_;
+  physical_overrides_.clear();
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  (void)query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes);
+
+  for (const auto& kv : overrides) {
+    const auto& ov = kv.second;
+    std::wstring gdi = ov.gdi_device;
+    LUID adapter = ov.saved_adapter;
+    UINT32 source_id = ov.saved_source_id;
+    for (const auto& p : paths) {
+      if (is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+      DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+      const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
+      if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, false) == ov.display_id) {
+        std::wstring live_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+        if (!live_gdi.empty()) gdi = live_gdi;
+        adapter = p.sourceInfo.adapterId;
+        source_id = p.sourceInfo.id;
+        break;
+      }
+    }
+    if (ov.dpi_overridden && is_default_desktop_active()) {
+      ConsoleUserImpersonationGuard imp;
+      if (set_source_dpi_scale_rel(adapter, source_id, ov.saved_dpi_rel)) {
+        std::printf("[vdd] restored physical display DPI %s (rel=%d)\n", ov.display_id.c_str(), ov.saved_dpi_rel);
+      }
+    }
+    if (ov.mode_overridden && !gdi.empty()) {
+      if (restore_single_physical_mode(gdi, ov.saved_dm)) {
+        std::printf("[vdd] restored physical display mode %s (%ls %lux%lu@%luHz)\n",
+                    ov.display_id.c_str(), gdi.c_str(),
+                    ov.saved_dm.dmPelsWidth, ov.saved_dm.dmPelsHeight, ov.saved_dm.dmDisplayFrequency);
+      }
+    }
+  }
+  std::fflush(stdout);
+  persist_physical_override_backup();
 }
 
 }  // namespace ldq

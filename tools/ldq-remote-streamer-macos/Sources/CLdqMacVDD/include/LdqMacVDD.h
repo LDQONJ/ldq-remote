@@ -25,6 +25,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID x:(int32_t)x y:(int32_t)y;
 @end
 
+/// Usable desktop display mode metadata for a macOS physical or virtual display.
+@interface LdqMacDisplayModeEntry : NSObject
+@property (nonatomic, readonly) NSUInteger logicalWidth;
+@property (nonatomic, readonly) NSUInteger logicalHeight;
+@property (nonatomic, readonly) NSUInteger pixelWidth;
+@property (nonatomic, readonly) NSUInteger pixelHeight;
+@property (nonatomic, readonly) double refreshRate;
+@property (nonatomic, readonly) BOOL isHiDPI;
+@end
+
 /// ARC Objective-C bridge managing CoreGraphics CGVirtualDisplay without header coupling.
 @interface LdqMacVirtualDisplayBridge : NSObject
 
@@ -54,6 +64,24 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)applyDisplayOrigins:(NSArray<LdqMacDisplayOriginEntry *> *)entries;
 
 + (BOOL)isDisplayInMirrorSet:(CGDirectDisplayID)displayID;
+
++ (NSArray<LdqMacDisplayModeEntry *> *)usableModesForDisplay:(CGDirectDisplayID)displayID
+    NS_SWIFT_NAME(usableModes(for:));
+
++ (nullable LdqMacDisplayModeEntry *)currentModeForDisplay:(CGDirectDisplayID)displayID
+    NS_SWIFT_NAME(currentMode(for:));
+
++ (nullable NSString *)uuidStringForDisplay:(CGDirectDisplayID)displayID
+    NS_SWIFT_NAME(uuidString(for:));
+
++ (BOOL)applyModeOnDisplay:(CGDirectDisplayID)displayID
+              logicalWidth:(NSUInteger)logicalWidth
+             logicalHeight:(NSUInteger)logicalHeight
+                pixelWidth:(NSUInteger)pixelWidth
+               pixelHeight:(NSUInteger)pixelHeight
+               preferHiDPI:(BOOL)preferHiDPI
+               refreshRate:(double)refreshRate
+    NS_SWIFT_NAME(applyMode(onDisplay:logicalWidth:logicalHeight:pixelWidth:pixelHeight:preferHiDPI:refreshRate:));
 
 @end
 

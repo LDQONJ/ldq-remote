@@ -92,6 +92,9 @@ class DirectStreamEngine(
   override val extendControlEvents: SharedFlow<DirectStreamProtocol.ExtendControlEvent> =
     _extendControlEvents.asSharedFlow()
 
+  private val _displayList = MutableStateFlow(DirectStreamProtocol.HostDisplayListState())
+  val displayList: StateFlow<DirectStreamProtocol.HostDisplayListState> = _displayList.asStateFlow()
+
   @Volatile private var extendDisplayEnabled: Boolean = false
   @Volatile private var extendPlacementCode: Int = DirectStreamProtocol.EXTEND_PLACEMENT_RIGHT
 
@@ -639,6 +642,28 @@ class DirectStreamEngine(
         )
         sendPacketSync(DirectStreamProtocol.MSG_HELLO, helloPayload)
 
+        if (!profile.isAndroidHost && !extendDisplayEnabled) {
+          val initDisplayId = when {
+            profile.useVirtualDisplay && profile.privacyScreen -> "vdd"
+            !profile.useVirtualDisplay && profile.selectedDisplayId == "vdd" -> ""
+            else -> profile.selectedDisplayId.trim()
+          }
+          val targetsVirtual = profile.useVirtualDisplay && (initDisplayId.isEmpty() || initDisplayId == "vdd")
+          val (selW, selH, selScale) = if (targetsVirtual) {
+            Triple(streamWidth, streamHeight, profile.streamScalePercent)
+          } else {
+            val ov = profile.overrideForDisplay(initDisplayId)
+            Triple(ov.width, ov.height, ov.scalePercent)
+          }
+          val selPayload = DirectStreamProtocol.encodeSelectDisplay(
+            displayId = initDisplayId,
+            width = selW,
+            height = selH,
+            scalePercent = selScale,
+          )
+          sendPacketSync(DirectStreamProtocol.MSG_SELECT_DISPLAY, selPayload)
+        }
+
         if (profile.autoUnlockWindows && profile.unlockPassword.isNotBlank()) {
           val unlockPayload = DirectStreamProtocol.encodeUnlockSessionPayload(profile.unlockPassword)
           if (unlockPayload.isNotEmpty()) {
@@ -916,6 +941,31 @@ class DirectStreamEngine(
     )
     sendExecutor.execute {
       sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_CONFIG, payload)
+    }
+  }
+
+  fun selectDisplay(
+    displayId: String,
+    width: Int = 0,
+    height: Int = 0,
+    scalePercent: Int = 0,
+  ) {
+    val cur = activeProfile ?: return
+    if (cur.isAndroidHost || extendDisplayEnabled) return
+    val cleanId = displayId.trim().take(256)
+    val updated = cur
+      .copy(selectedDisplayId = cleanId)
+      .withDisplayOverride(cleanId, width, height, scalePercent)
+    activeProfile = updated
+    if (socket?.isConnected != true) return
+    val payload = DirectStreamProtocol.encodeSelectDisplay(
+      displayId = cleanId,
+      width = width,
+      height = height,
+      scalePercent = scalePercent,
+    )
+    sendExecutor.execute {
+      sendPacketSync(DirectStreamProtocol.MSG_SELECT_DISPLAY, payload)
     }
   }
 
@@ -1729,6 +1779,11 @@ class DirectStreamEngine(
           DirectStreamProtocol.MSG_EXTEND_CONTROL -> {
             val ev = DirectStreamProtocol.parseExtendControl(pkt.payload) ?: continue
             _extendControlEvents.tryEmit(ev)
+          }
+
+          DirectStreamProtocol.MSG_DISPLAY_LIST -> {
+            val list = DirectStreamProtocol.parseDisplayList(pkt.payload) ?: continue
+            _displayList.value = list
           }
 
           DirectStreamProtocol.MSG_CARET_POS -> {

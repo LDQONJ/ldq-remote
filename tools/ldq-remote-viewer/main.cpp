@@ -41,7 +41,7 @@ constexpr UINT_PTR kTimerResizeNoticeClear = 5;
 constexpr UINT_PTR kTimerStreamAutoRecover = 6;
 
 struct StreamUiEvent {
-  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, AWAITING_CONSENT, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS } kind = Kind::STATS;
+  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, AWAITING_CONSENT, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS, DISPLAY_LIST } kind = Kind::STATS;
   int width = 0;
   int height = 0;
   int captureW = 0;
@@ -53,6 +53,7 @@ struct StreamUiEvent {
   std::string message;
   std::string reason;
   std::string by;
+  stream::HostDisplayList displayList;
 };
 
 using SetDpiAwarenessCtxFn = BOOL(WINAPI*)(HANDLE);
@@ -1065,6 +1066,10 @@ void applyToggleOrientation(ViewerApp* app) {
     setTransientStatusNotice(app, "Android 设备请在手机端旋转屏幕方向", 3500);
     return;
   }
+  if (app->isDirectStream && app->directStream.isActiveDisplayPhysical()) {
+    setTransientStatusNotice(app, "物理显示器模式暂不支持直接旋转屏幕方向", 3500);
+    return;
+  }
   const int curStreamW = app->isDirectStream ? app->directStream.currentWidth() : app->rdp.currentWidth();
   const int curStreamH = app->isDirectStream ? app->directStream.currentHeight() : app->rdp.currentHeight();
   int curW = (curStreamW > 0) ? curStreamW : app->cfg.width;
@@ -1648,6 +1653,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case StreamUiEvent::Kind::STATS:
               app->hud.updateStreamStats(ev.fps, ev.rxMbps, ev.codecTag, ev.retransTotal);
               break;
+            case StreamUiEvent::Kind::DISPLAY_LIST:
+              app->hud.updateDisplayList(ev.displayList);
+              break;
             case StreamUiEvent::Kind::DISCONNECTED:
             case StreamUiEvent::Kind::FATAL_ERROR:
               if (!app->userClosed && !app->isHostUpdating && !app->isSessionEnded) {
@@ -1810,6 +1818,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.blockHostInput = m.blockHostInput;
             if (m.hasMuteWhenUnfocused) {
               app->cfg.muteWhenUnfocused = m.muteWhenUnfocused;
+            }
+            if (m.hasSelectedDisplayId) {
+              app->cfg.selectedDisplayId = m.selectedDisplayId;
+            }
+            if (m.hasDisplayOverrides) {
+              app->cfg.displayOverrides = m.displayOverrides;
             }
             if (app->cfg.isAndroidHost()) {
               if (m.hasAndroidKeepUnlocked) {
@@ -2241,7 +2255,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   hudCb.onApplyAndroidResolution = [&](const std::string& mode) {
     applyRequestedAndroidResolution(app.get(), mode);
   };
+  hudCb.onSelectDisplay = [&](const std::string& displayId) {
+    if (!app->isDirectStream || app->cfg.isAndroidHost()) return;
+    app->cfg.selectedDisplayId = displayId;
+    int w = 0, h = 0, sc = 0;
+    if (displayId == "vdd") {
+      w = app->cfg.width;
+      h = app->cfg.height;
+      sc = app->cfg.scalePercent;
+    } else {
+      auto ov = app->cfg.overrideForDisplay(displayId);
+      w = ov.width;
+      h = ov.height;
+      sc = ov.scalePercent;
+    }
+    app->directStream.selectDisplay(displayId, w, h, sc);
+    persistViewerConfigToDesktop(app.get());
+    refreshHudState(app.get());
+  };
+  hudCb.onApplyPhysicalDisplay = [&](const std::string& displayId, int w, int h, int sc) {
+    if (!app->isDirectStream || app->cfg.isAndroidHost()) return;
+    app->cfg.selectedDisplayId = displayId;
+    app->cfg.setDisplayOverride(displayId, w, h, sc);
+    app->directStream.selectDisplay(displayId, w, h, sc);
+    persistViewerConfigToDesktop(app.get());
+    refreshHudState(app.get());
+  };
   hudCb.onApplyStreamSettings = [&](int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacy, bool audio, bool lockDisc, bool blockHostInput) {
+    const bool prevUseVdd = app->cfg.useVirtualDisplay;
+    const bool prevPrivacy = app->cfg.privacyScreen;
     app->cfg.streamFps = fps;
     app->cfg.targetBitrateMbps = bitrateMbps;
     app->cfg.preferHevc = preferHevc;
@@ -2250,9 +2292,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app->cfg.redirectAudio = audio;
     app->cfg.lockOnDisconnect = lockDisc;
     app->cfg.blockHostInput = blockHostInput;
+    const bool vddSwitchedOn = !prevUseVdd && app->cfg.useVirtualDisplay;
+    const bool vddSwitchedOff = prevUseVdd && !app->cfg.useVirtualDisplay;
+    const bool privacySwitchedOn = !prevPrivacy && app->cfg.privacyScreen;
+    if (vddSwitchedOn || privacySwitchedOn) {
+      app->cfg.selectedDisplayId = "vdd";
+    } else if (vddSwitchedOff && app->cfg.selectedDisplayId == "vdd") {
+      app->cfg.selectedDisplayId.clear();
+    }
     if (app->isDirectStream) {
       app->directStream.updateStreamSettings(fps, bitrateMbps, preferHevc, useVdd, app->cfg.privacyScreen,
                                              audio, app->cfg.redirectClipboard, lockDisc, blockHostInput);
+      if (!app->cfg.isAndroidHost() && (vddSwitchedOn || vddSwitchedOff || privacySwitchedOn)) {
+        if (app->cfg.selectedDisplayId == "vdd") {
+          app->directStream.selectDisplay("vdd", app->cfg.width, app->cfg.height, app->cfg.scalePercent);
+        } else {
+          auto ov = app->cfg.overrideForDisplay(app->cfg.selectedDisplayId);
+          app->directStream.selectDisplay(app->cfg.selectedDisplayId, ov.width, ov.height, ov.scalePercent);
+        }
+      }
     }
     persistViewerConfigToDesktop(app.get());
     syncViewerAudioMuteState(app.get());
@@ -2425,6 +2483,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       ev.rxMbps = rxMbps;
       ev.retransTotal = tm.hostRetransTotal;
       ev.codecTag = codecTag;
+      pushStreamEv(std::move(ev));
+    };
+    dsCb.onDisplayListUpdated = [pushStreamEv](const stream::HostDisplayList& list) {
+      StreamUiEvent ev{};
+      ev.kind = StreamUiEvent::Kind::DISPLAY_LIST;
+      ev.displayList = list;
       pushStreamEv(std::move(ev));
     };
     dsCb.onImeCompositionChanged = [&app](const std::wstring& compText, int cursorPos, int clientX, int clientY) {

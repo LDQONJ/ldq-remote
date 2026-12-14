@@ -65,7 +65,7 @@ final class DesktopControlClient {
     }
 
     func sendSaveDisplay(_ cfg: ViewerConfig) {
-        sendJSONObject([
+        var obj: [String: Any] = [
             "cmd": "save_display",
             "width": cfg.width,
             "height": cfg.height,
@@ -86,7 +86,23 @@ final class DesktopControlClient {
             "blockHostInput": cfg.blockHostInput,
             "androidKeepUnlocked": cfg.isHostAndroid && cfg.androidKeepUnlocked,
             "androidDimScreen": cfg.isHostAndroid && cfg.androidDimScreen,
-        ])
+        ]
+        if !cfg.isHostAndroid {
+            obj["selectedDisplayId"] = cfg.selectedDisplayId
+            var ovDict: [String: Any] = [:]
+            for (k, v) in cfg.displayOverrides {
+                let norm = v.normalized()
+                if !norm.isEmpty {
+                    ovDict[k] = [
+                        "width": norm.width,
+                        "height": norm.height,
+                        "scalePercent": norm.scalePercent,
+                    ]
+                }
+            }
+            obj["displayOverrides"] = ovDict
+        }
+        sendJSONObject(obj)
     }
 
     func sendSetPortForwards(_ rules: [ViewerPortForwardRule]) {

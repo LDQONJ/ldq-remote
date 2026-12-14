@@ -1,6 +1,7 @@
 #import "LdqMacVDD.h"
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <math.h>
 #import <objc/runtime.h>
 
@@ -64,6 +65,33 @@
         _displayID = displayID;
         _x = x;
         _y = y;
+    }
+    return self;
+}
+@end
+
+@interface LdqMacDisplayModeEntry ()
+- (instancetype)initWithLogicalWidth:(NSUInteger)logicalWidth
+                       logicalHeight:(NSUInteger)logicalHeight
+                          pixelWidth:(NSUInteger)pixelWidth
+                         pixelHeight:(NSUInteger)pixelHeight
+                         refreshRate:(double)refreshRate;
+@end
+
+@implementation LdqMacDisplayModeEntry
+- (instancetype)initWithLogicalWidth:(NSUInteger)logicalWidth
+                       logicalHeight:(NSUInteger)logicalHeight
+                          pixelWidth:(NSUInteger)pixelWidth
+                         pixelHeight:(NSUInteger)pixelHeight
+                         refreshRate:(double)refreshRate {
+    self = [super init];
+    if (self) {
+        _logicalWidth = logicalWidth;
+        _logicalHeight = logicalHeight;
+        _pixelWidth = pixelWidth;
+        _pixelHeight = pixelHeight;
+        _refreshRate = refreshRate;
+        _isHiDPI = (pixelWidth > logicalWidth && pixelHeight > logicalHeight);
     }
     return self;
 }
@@ -336,6 +364,169 @@
         return NO;
     }
     CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    if (err != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return NO;
+    }
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.08, false);
+    return YES;
+}
+
++ (NSArray<LdqMacDisplayModeEntry *> *)usableModesForDisplay:(CGDirectDisplayID)displayID {
+    if (displayID == 0 || (!CGDisplayIsOnline(displayID) && !CGDisplayIsActive(displayID))) {
+        return @[];
+    }
+    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(displayID, (__bridge CFDictionaryRef)opts);
+    if (!modes) {
+        return @[];
+    }
+    NSMutableArray<LdqMacDisplayModeEntry *> *out = [NSMutableArray array];
+    CFIndex count = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < count; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!m || !CGDisplayModeIsUsableForDesktopGUI(m)) {
+            continue;
+        }
+        size_t lw = CGDisplayModeGetWidth(m);
+        size_t lh = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        double rr = CGDisplayModeGetRefreshRate(m);
+        if (lw < 320 || lh < 240 || pw < 320 || ph < 240) {
+            continue;
+        }
+        LdqMacDisplayModeEntry *entry = [[LdqMacDisplayModeEntry alloc] initWithLogicalWidth:lw
+                                                                               logicalHeight:lh
+                                                                                  pixelWidth:pw
+                                                                                 pixelHeight:ph
+                                                                                 refreshRate:rr];
+        [out addObject:entry];
+    }
+    CFRelease(modes);
+    return out;
+}
+
++ (nullable LdqMacDisplayModeEntry *)currentModeForDisplay:(CGDirectDisplayID)displayID {
+    if (displayID == 0 || (!CGDisplayIsOnline(displayID) && !CGDisplayIsActive(displayID))) {
+        return nil;
+    }
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
+    if (!cur) {
+        return nil;
+    }
+    LdqMacDisplayModeEntry *entry = [[LdqMacDisplayModeEntry alloc] initWithLogicalWidth:CGDisplayModeGetWidth(cur)
+                                                                           logicalHeight:CGDisplayModeGetHeight(cur)
+                                                                              pixelWidth:CGDisplayModeGetPixelWidth(cur)
+                                                                             pixelHeight:CGDisplayModeGetPixelHeight(cur)
+                                                                             refreshRate:CGDisplayModeGetRefreshRate(cur)];
+    CFRelease(cur);
+    return entry;
+}
+
++ (nullable NSString *)uuidStringForDisplay:(CGDirectDisplayID)displayID {
+    if (displayID == 0) {
+        return nil;
+    }
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(displayID);
+    if (!uuid) {
+        return nil;
+    }
+    CFStringRef cfStr = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+    CFRelease(uuid);
+    if (!cfStr) {
+        return nil;
+    }
+    NSString *result = (__bridge_transfer NSString *)cfStr;
+    return result.length > 0 ? result : nil;
+}
+
++ (BOOL)applyModeOnDisplay:(CGDirectDisplayID)displayID
+              logicalWidth:(NSUInteger)logicalWidth
+             logicalHeight:(NSUInteger)logicalHeight
+                pixelWidth:(NSUInteger)pixelWidth
+               pixelHeight:(NSUInteger)pixelHeight
+               preferHiDPI:(BOOL)preferHiDPI
+               refreshRate:(double)refreshRate {
+    if (displayID == 0 || (!CGDisplayIsOnline(displayID) && !CGDisplayIsActive(displayID))) {
+        return NO;
+    }
+    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(displayID, (__bridge CFDictionaryRef)opts);
+    if (!modes) {
+        return NO;
+    }
+    CGDisplayModeRef best = NULL;
+    double bestScore = 1e18;
+    double safeRR = (refreshRate > 1.0) ? refreshRate : 60.0;
+    CFIndex count = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < count; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!m || !CGDisplayModeIsUsableForDesktopGUI(m)) {
+            continue;
+        }
+        size_t lw = CGDisplayModeGetWidth(m);
+        size_t lh = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        double rr = CGDisplayModeGetRefreshRate(m);
+        BOOL isHi = (pw > lw && ph > lh);
+
+        double score = 0.0;
+        if (logicalWidth > 0 && logicalHeight > 0) {
+            score += fabs((double)lw - (double)logicalWidth) * 100.0
+                   + fabs((double)lh - (double)logicalHeight) * 100.0;
+        }
+        if (pixelWidth > 0 && pixelHeight > 0) {
+            score += fabs((double)pw - (double)pixelWidth) * 20.0
+                   + fabs((double)ph - (double)pixelHeight) * 20.0;
+        }
+        if (preferHiDPI != isHi) {
+            score += 450.0;
+        }
+        if (rr > 1.0) {
+            score += fabs(rr - safeRR) * 2.0;
+        }
+        if (logicalWidth > 0 && logicalHeight > 0 && lw == logicalWidth && lh == logicalHeight) {
+            if (pixelWidth > 0 && pixelHeight > 0 && pw == pixelWidth && ph == pixelHeight) {
+                score -= 2000.0;
+            } else if (preferHiDPI == isHi) {
+                score -= 1000.0;
+            }
+        }
+        if (score < bestScore) {
+            bestScore = score;
+            best = m;
+        }
+    }
+    if (!best) {
+        CFRelease(modes);
+        return NO;
+    }
+
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
+    BOOL alreadySame = NO;
+    if (cur) {
+        alreadySame = (CGDisplayModeGetWidth(cur) == CGDisplayModeGetWidth(best) &&
+                       CGDisplayModeGetHeight(cur) == CGDisplayModeGetHeight(best) &&
+                       CGDisplayModeGetPixelWidth(cur) == CGDisplayModeGetPixelWidth(best) &&
+                       CGDisplayModeGetPixelHeight(cur) == CGDisplayModeGetPixelHeight(best) &&
+                       fabs(CGDisplayModeGetRefreshRate(cur) - CGDisplayModeGetRefreshRate(best)) < 1.0);
+        CFRelease(cur);
+    }
+    if (alreadySame) {
+        CFRelease(modes);
+        return YES;
+    }
+
+    CGDisplayConfigRef cfg = NULL;
+    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess || !cfg) {
+        CFRelease(modes);
+        return NO;
+    }
+    CGConfigureDisplayWithDisplayMode(cfg, displayID, best, NULL);
+    CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    CFRelease(modes);
     if (err != kCGErrorSuccess) {
         CGCancelDisplayConfiguration(cfg);
         return NO;

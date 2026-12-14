@@ -116,6 +116,8 @@ final class DirectStreamClient {
     var onFirstFrameRendered: (() -> Void)?
     var onCursorStateChanged: ((CursorSpriteRenderState) -> Void)?
     var onCursorMetricsChanged: ((DirectStreamCursorMetrics) -> Void)?
+    var onDisplayListChanged: ((DisplayListMessage) -> Void)?
+    private var activeDisplayList: DisplayListMessage?
     var onCaretPosChanged: ((DirectStreamCaretPos) -> Void)?
     var onTunnelMetrics: ((DirectStreamTunnelMetrics) -> Void)?
     var onDecodeStats: ((_ fps: Double, _ streamMbps: Double) -> Void)?
@@ -413,6 +415,42 @@ final class DirectStreamClient {
 
         audioPlayer.setEnabled(audioOn)
         enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+    }
+
+    func selectDisplay(displayId: String, width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+        stateLock.lock()
+        guard !config.isHostAndroid else {
+            stateLock.unlock()
+            return
+        }
+        let cleanId = String(displayId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+        config.selectedDisplayId = cleanId
+        config.setDisplayOverride(cleanId, width: width, height: height, scalePercent: scalePercent)
+        stateLock.unlock()
+
+        let payload = StreamProtocol.encodeSelectDisplay(
+            SelectDisplayMessage(displayId: cleanId, width: width, height: height, scalePercent: scalePercent)
+        )
+        enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: payload)
+    }
+
+    private func isActiveDisplayPhysicalLocked() -> Bool {
+        if config.isHostAndroid { return false }
+        if config.useVirtualDisplay && config.privacyScreen { return false }
+        if let list = activeDisplayList {
+            let active = list.displays.first(where: { $0.id == list.activeDisplayId }) ?? list.displays.first
+            if let active {
+                return !active.isVirtual
+            }
+        }
+        if !config.useVirtualDisplay { return true }
+        return !config.selectedDisplayId.isEmpty && config.selectedDisplayId != "vdd"
+    }
+
+    func isActiveDisplayPhysical() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isActiveDisplayPhysicalLocked()
     }
 
     func setLocalAudioMuted(_ muted: Bool) {
@@ -743,6 +781,32 @@ final class DirectStreamClient {
             enqueuePacket(type: MsgType.auth.rawValue, payload: Data(cfgSnapshot.authToken.utf8))
         }
         enqueuePacket(type: MsgType.hello.rawValue, payload: helloPayload)
+        if !cfgSnapshot.isHostAndroid {
+            var initDispId = cfgSnapshot.selectedDisplayId
+            if cfgSnapshot.useVirtualDisplay && cfgSnapshot.privacyScreen {
+                initDispId = "vdd"
+            } else if !cfgSnapshot.useVirtualDisplay && initDispId == "vdd" {
+                initDispId = ""
+            }
+            let targetsVirtual = cfgSnapshot.useVirtualDisplay && (initDispId.isEmpty || initDispId == "vdd")
+            let selW: Int
+            let selH: Int
+            let selSc: Int
+            if targetsVirtual {
+                selW = dynDims.width
+                selH = dynDims.height
+                selSc = cfgSnapshot.scalePercent
+            } else {
+                let ov = cfgSnapshot.overrideForDisplay(initDispId)
+                selW = ov.width
+                selH = ov.height
+                selSc = ov.scalePercent
+            }
+            let selPayload = StreamProtocol.encodeSelectDisplay(
+                SelectDisplayMessage(displayId: initDispId, width: selW, height: selH, scalePercent: selSc)
+            )
+            enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: selPayload)
+        }
         if cfgSnapshot.autoUnlockWindows && !cfgSnapshot.unlockPassword.isEmpty {
             let pw = ViewerWireCodec.encodeUnlockPayload(cfgSnapshot.unlockPassword)
             if !pw.isEmpty {
@@ -960,6 +1024,16 @@ final class DirectStreamClient {
             if let cm = ViewerWireCodec.parseCursorMetrics(body) {
                 DispatchQueue.main.async { [weak self] in
                     self?.onCursorMetricsChanged?(cm)
+                }
+            }
+
+        case MsgType.displayList.rawValue:
+            if let list = StreamProtocol.parseDisplayList(body) {
+                stateLock.lock()
+                activeDisplayList = list
+                stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDisplayListChanged?(list)
                 }
             }
 
@@ -1198,6 +1272,7 @@ final class DirectStreamClient {
                 let isAndroidAuto = self.config.isHostAndroid
                     && normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto"
                 let isDesktopAuto = !self.config.isHostAndroid
+                    && !self.isActiveDisplayPhysicalLocked()
                     && self.config.dynamicResolution
                     && self.config.width == 0
                     && self.config.height == 0

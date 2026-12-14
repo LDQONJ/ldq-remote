@@ -1637,6 +1637,13 @@ void HudOverlay::updateStreamStats(double fps, double rxMbps, const std::string&
   reposition();
 }
 
+void HudOverlay::updateDisplayList(const stream::HostDisplayList& list) {
+  displayList_ = list;
+  if (!panelHwnd_ || !panelOpen_) return;
+  rebuildLayouts(currentDpi());
+  reposition();
+}
+
 void HudOverlay::tickElapsed() {
   if (!ownerVisible_) return;
   int64_t sec = currentElapsedSeconds();
@@ -1974,13 +1981,145 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   };
 
   auto addResolutionAndScaleRows = [&](int cardPadX, int& innerY) {
+    const stream::HostDisplayInfo* activeDisp = nullptr;
+    if (isStream && !cfg_.isAndroidHost() && !displayList_.displays.empty()) {
+      const std::string wantId = !displayList_.activeDisplayId.empty()
+          ? displayList_.activeDisplayId
+          : cfg_.selectedDisplayId;
+      for (const auto& d : displayList_.displays) {
+        if (d.id == wantId) {
+          activeDisp = &d;
+          break;
+        }
+      }
+      if (!activeDisp) activeDisp = displayList_.findActive();
+    }
+    const bool editingPhysical = isStream && !cfg_.isAndroidHost() &&
+                                 !(cfg_.useVirtualDisplay && cfg_.privacyScreen) &&
+                                 activeDisp != nullptr && !activeDisp->isVirtual;
+
+    int navH = scalePx(46, dpi);
+    if (editingPhysical) {
+      const auto ov = cfg_.overrideForDisplay(activeDisp->id);
+      const int natW = activeDisp->nativeWidth > 0 ? activeDisp->nativeWidth : activeDisp->width;
+      const int natH = activeDisp->nativeHeight > 0 ? activeDisp->nativeHeight : activeDisp->height;
+      const int natScale = activeDisp->nativeScalePercent > 0 ? activeDisp->nativeScalePercent : activeDisp->scalePercent;
+      wchar_t resVal[64];
+      if (ov.width <= 0 || ov.height <= 0) {
+        if (natW > 0 && natH > 0) swprintf_s(resVal, L"默认 (%d×%d)", natW, natH);
+        else wcscpy_s(resVal, L"默认 (物理屏原生)");
+      } else {
+        swprintf_s(resVal, L"%d×%d", ov.width, ov.height);
+      }
+      {
+        HitItem row{};
+        row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+        row.action = HitItem::Action::TOGGLE_RES_PICKER;
+        row.style = HitItem::Style::NAV_ROW;
+        row.label = L"分辨率";
+        row.subLabel = resVal;
+        row.selected = expandResPicker_;
+        panelHits_.push_back(row);
+        innerY += navH;
+      }
+
+      if (expandResPicker_) {
+        innerY += scalePx(4, dpi);
+        int cx = pad + cardPadX;
+        auto pushPhysResChip = [&](const std::wstring& lbl, int w, int h, bool sel) {
+          int cw = measureTextPxDWrite(lbl.c_str(), fmtChip.Get()) + scalePx(20, dpi);
+          if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+            cx = pad + cardPadX;
+            innerY += chipH + chipGap;
+          }
+          HitItem item{};
+          item.rc = {cx, innerY, cx + cw, innerY + chipH};
+          item.action = HitItem::Action::SET_PHYS_RES;
+          item.style = HitItem::Style::CHIP;
+          item.arg1 = w;
+          item.arg2 = h;
+          item.str1 = activeDisp->id;
+          item.label = lbl;
+          item.selected = sel;
+          panelHits_.push_back(item);
+          cx += cw + chipGap;
+        };
+        wchar_t defLbl[48];
+        if (natW > 0 && natH > 0) swprintf_s(defLbl, L"默认 (%d×%d)", natW, natH);
+        else wcscpy_s(defLbl, L"默认");
+        pushPhysResChip(defLbl, 0, 0, ov.width <= 0 || ov.height <= 0);
+        if (!activeDisp->modes.empty()) {
+          for (const auto& m : activeDisp->modes) {
+            wchar_t mbuf[32];
+            swprintf_s(mbuf, L"%d×%d", m.width, m.height);
+            pushPhysResChip(mbuf, m.width, m.height, ov.width == m.width && ov.height == m.height);
+          }
+        } else {
+          struct FallbackRes { const wchar_t* label; int w; int h; };
+          static constexpr FallbackRes kFallback[] = {
+              {L"3840×2160", 3840, 2160}, {L"2560×1440", 2560, 1440},
+              {L"1920×1200", 1920, 1200}, {L"1920×1080", 1920, 1080},
+              {L"1280×720", 1280, 720},
+          };
+          for (const auto& f : kFallback) {
+            pushPhysResChip(f.label, f.w, f.h, ov.width == f.w && ov.height == f.h);
+          }
+        }
+        innerY += chipH + scalePx(10, dpi);
+      }
+
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+      wchar_t scVal[32];
+      if (ov.scalePercent <= 0) swprintf_s(scVal, L"默认 (%d%%)", natScale);
+      else swprintf_s(scVal, L"%d%%", ov.scalePercent);
+      {
+        HitItem row{};
+        row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+        row.action = HitItem::Action::TOGGLE_SCALE_PICKER;
+        row.style = HitItem::Style::NAV_ROW;
+        row.label = L"显示缩放";
+        row.subLabel = scVal;
+        row.selected = expandScalePicker_;
+        panelHits_.push_back(row);
+        innerY += navH;
+      }
+
+      if (expandScalePicker_) {
+        innerY += scalePx(4, dpi);
+        const int scales[] = {0, 100, 125, 150, 175, 200, 225, 250};
+        int cx = pad + cardPadX;
+        for (int sc : scales) {
+          wchar_t buf[24];
+          if (sc == 0) swprintf_s(buf, L"默认 (%d%%)", natScale);
+          else swprintf_s(buf, L"%d%%", sc);
+          int cw = measureTextPxDWrite(buf, fmtChip.Get()) + scalePx(18, dpi);
+          if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+            cx = pad + cardPadX;
+            innerY += chipH + chipGap;
+          }
+          HitItem item{};
+          item.rc = {cx, innerY, cx + cw, innerY + chipH};
+          item.action = HitItem::Action::SET_PHYS_SCALE;
+          item.style = HitItem::Style::CHIP;
+          item.arg1 = sc;
+          item.str1 = activeDisp->id;
+          item.label = buf;
+          item.selected = (ov.scalePercent == sc);
+          panelHits_.push_back(item);
+          cx += cw + chipGap;
+        }
+        innerY += chipH + scalePx(8, dpi);
+      }
+      return;
+    }
+
     wchar_t resVal[64];
     if (cfg_.width == 0 && cfg_.height == 0) {
       swprintf_s(resVal, L"跟随窗口 (%d×%d)", actualW_, actualH_);
     } else {
       swprintf_s(resVal, L"%d×%d", cfg_.width, cfg_.height);
     }
-    int navH = scalePx(46, dpi);
     {
       HitItem row{};
       row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
@@ -2319,6 +2458,51 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   } else if (activeTab_ == 1) {
     // --- PAGE 1: 显示与画质 ---
     int cardPadX = scalePx(12, dpi);
+
+    // Card 0: Display Selector (when streaming a Windows/macOS host with reported displays)
+    if (isStream && !cfg_.isAndroidHost() && !displayList_.displays.empty()) {
+      addSecTitle(L"显示器");
+      int cardStart = cy;
+      int innerY = cy + scalePx(10, dpi);
+      const std::string activeDispId = !displayList_.activeDisplayId.empty()
+          ? displayList_.activeDisplayId
+          : cfg_.selectedDisplayId;
+      int cx = pad + cardPadX;
+      for (const auto& d : displayList_.displays) {
+        std::wstring lbl = utf8ToWide(d.name);
+        if (d.isPrimary) lbl += L" (主)";
+        if (d.width > 0 && d.height > 0) {
+          wchar_t szBuf[32];
+          swprintf_s(szBuf, L" · %d×%d", d.width, d.height);
+          lbl += szBuf;
+        }
+        int cw = measureTextPxDWrite(lbl.c_str(), fmtChip.Get()) + scalePx(20, dpi);
+        int maxRowW = contentW - cardPadX * 2;
+        if (cw > maxRowW) cw = maxRowW;
+        if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+          cx = pad + cardPadX;
+          innerY += chipH + chipGap;
+        }
+        HitItem item{};
+        item.rc = {cx, innerY, cx + cw, innerY + chipH};
+        item.action = HitItem::Action::SELECT_DISPLAY;
+        item.style = HitItem::Style::CHIP;
+        item.str1 = d.id;
+        item.label = lbl;
+        item.selected = (d.id == activeDispId) ||
+                        (activeDispId.empty() && displayList_.findActive() == &d);
+        panelHits_.push_back(item);
+        cx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(10, dpi);
+      if (displayList_.displays.size() > 1) {
+        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)},
+                               L"不同显示器的分辨率及缩放设置相互独立", 1, 1, false});
+        innerY += scalePx(22, dpi);
+      }
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+    }
 
     // Card 1: Collapsible Resolution + Display Scale Rows (5-tier adaptive row for Android hosts)
     if (!cfg_.isAndroidHost()) {
@@ -4801,6 +4985,43 @@ void HudOverlay::handlePanelClick(POINT pt) {
       rebuildLayouts(currentDpi());
       reposition();
       return;
+    case HitItem::Action::SELECT_DISPLAY:
+      if (!item.str1.empty()) {
+        cfg_.selectedDisplayId = item.str1;
+        displayList_.activeDisplayId = item.str1;
+        expandResPicker_ = false;
+        expandScalePicker_ = false;
+        if (callbacks_.onSelectDisplay) callbacks_.onSelectDisplay(item.str1);
+        rebuildLayouts(currentDpi());
+        reposition();
+      }
+      return;
+    case HitItem::Action::SET_PHYS_RES: {
+      if (!item.str1.empty()) {
+        auto curOv = cfg_.overrideForDisplay(item.str1);
+        cfg_.setDisplayOverride(item.str1, item.arg1, item.arg2, curOv.scalePercent);
+        expandResPicker_ = false;
+        if (callbacks_.onApplyPhysicalDisplay) {
+          callbacks_.onApplyPhysicalDisplay(item.str1, item.arg1, item.arg2, curOv.scalePercent);
+        }
+        rebuildLayouts(currentDpi());
+        reposition();
+      }
+      return;
+    }
+    case HitItem::Action::SET_PHYS_SCALE: {
+      if (!item.str1.empty()) {
+        auto curOv = cfg_.overrideForDisplay(item.str1);
+        cfg_.setDisplayOverride(item.str1, curOv.width, curOv.height, item.arg1);
+        expandScalePicker_ = false;
+        if (callbacks_.onApplyPhysicalDisplay) {
+          callbacks_.onApplyPhysicalDisplay(item.str1, curOv.width, curOv.height, item.arg1);
+        }
+        rebuildLayouts(currentDpi());
+        reposition();
+      }
+      return;
+    }
     case HitItem::Action::SET_STREAM_FPS:
       cfg_.streamFps = item.arg1;
       applyStreamSettingsRefresh();

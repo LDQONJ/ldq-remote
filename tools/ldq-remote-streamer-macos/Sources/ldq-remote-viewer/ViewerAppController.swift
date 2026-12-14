@@ -370,6 +370,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     // MARK: - ViewerHudActionDelegate
 
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool) {
+        let prevUseVdd = config.useVirtualDisplay
+        let prevPrivacy = config.privacyScreen
         let interceptChanged = (config.interceptSystemKeys != newConfig.interceptSystemKeys)
         let swapChanged = (config.swapCmdCtrl != newConfig.swapCmdCtrl)
         config = newConfig
@@ -378,6 +380,15 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         if sendToRemote {
             streamClient.applyConfig(newConfig)
+            if !newConfig.isHostAndroid && (prevUseVdd != newConfig.useVirtualDisplay || (!prevPrivacy && newConfig.privacyScreen)) {
+                let targetId = newConfig.selectedDisplayId
+                if targetId == "vdd" {
+                    streamClient.selectDisplay(displayId: "vdd", width: newConfig.width, height: newConfig.height, scalePercent: newConfig.scalePercent)
+                } else {
+                    let ov = newConfig.overrideForDisplay(targetId)
+                    streamClient.selectDisplay(displayId: targetId, width: ov.width, height: ov.height, scalePercent: ov.scalePercent)
+                }
+            }
         }
         if saveToBridge {
             controlClient?.sendSaveDisplay(newConfig)
@@ -391,6 +402,43 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 accessibilityGranted: shortcutInterceptor.isAccessibilityTrusted
             )
         }
+    }
+
+    func hudDidSelectDisplay(_ displayId: String) {
+        guard !config.isHostAndroid else { return }
+        config.selectedDisplayId = displayId
+        if displayId == "vdd" {
+            streamClient.selectDisplay(
+                displayId: "vdd",
+                width: config.width,
+                height: config.height,
+                scalePercent: config.scalePercent
+            )
+        } else {
+            let ov = config.overrideForDisplay(displayId)
+            streamClient.selectDisplay(
+                displayId: displayId,
+                width: ov.width,
+                height: ov.height,
+                scalePercent: ov.scalePercent
+            )
+        }
+        controlClient?.sendSaveDisplay(config)
+        hudController.updateConfig(config, rebuildPanelIfOpen: true)
+    }
+
+    func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int) {
+        guard !config.isHostAndroid else { return }
+        config.selectedDisplayId = displayId
+        config.setDisplayOverride(displayId, width: width, height: height, scalePercent: scalePercent)
+        streamClient.selectDisplay(
+            displayId: displayId,
+            width: width,
+            height: height,
+            scalePercent: scalePercent
+        )
+        controlClient?.sendSaveDisplay(config)
+        hudController.updateConfig(config, rebuildPanelIfOpen: true)
     }
 
     func hudDidRequestSwitchRoute(kind: String, addr: String) {
@@ -568,6 +616,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func hudDidRequestRotateResolution() {
         if config.isHostAndroid {
             hudController.showToast("Android 设备请在手机端旋转屏幕方向")
+            return
+        }
+        if streamClient.isActiveDisplayPhysical() {
+            hudController.showToast("物理显示器模式暂不支持直接旋转屏幕方向")
             return
         }
         let baseW = (config.width > 0 && config.height > 0) ? config.width : currentStreamW
@@ -866,6 +918,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 remoteCursorRefHeightPx: self.remoteCursorRefHeightPx
             )
         }
+        streamClient.onDisplayListChanged = { [weak self] list in
+            self?.hudController.updateDisplayList(list)
+        }
         streamClient.onCaretPosChanged = { [weak self] caret in
             self?.canvasView.updateRemoteCaret(caret)
         }
@@ -1060,6 +1115,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             case let .streamConfig(sc):
                 let oldW = self.config.width
                 let oldH = self.config.height
+                let prevUseVdd = self.config.useVirtualDisplay
                 let oldAndroidMode = normalizeAndroidResolutionMode(self.config.androidResolutionMode)
                 if let w = sc.width { self.config.width = w }
                 if let h = sc.height { self.config.height = h }
@@ -1081,6 +1137,19 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
                 if let muteUnfocused = sc.muteWhenUnfocused {
                     self.config.muteWhenUnfocused = muteUnfocused
+                }
+                var dispSelChanged = false
+                if let selId = sc.selectedDisplayId {
+                    if self.config.selectedDisplayId != selId {
+                        self.config.selectedDisplayId = selId
+                        dispSelChanged = true
+                    }
+                }
+                if let ovs = sc.displayOverrides {
+                    if self.config.displayOverrides != ovs {
+                        self.config.displayOverrides = ovs
+                        dispSelChanged = true
+                    }
                 }
                 if self.config.isHostAndroid {
                     if let keep = sc.androidKeepUnlocked {
@@ -1112,6 +1181,25 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.hudController.setAdaptingResolution(true)
                 }
                 self.streamClient.applyConfig(self.config)
+                if !self.config.isHostAndroid && (dispSelChanged || prevUseVdd != self.config.useVirtualDisplay) {
+                    let targetId = self.config.selectedDisplayId
+                    if targetId == "vdd" || (targetId.isEmpty && self.config.useVirtualDisplay) {
+                        self.streamClient.selectDisplay(
+                            displayId: targetId,
+                            width: self.config.width,
+                            height: self.config.height,
+                            scalePercent: self.config.scalePercent
+                        )
+                    } else {
+                        let ov = self.config.overrideForDisplay(targetId)
+                        self.streamClient.selectDisplay(
+                            displayId: targetId,
+                            width: ov.width,
+                            height: ov.height,
+                            scalePercent: ov.scalePercent
+                        )
+                    }
+                }
                 self.floatingController.updateAudioEnabled(self.config.redirectAudio)
                 self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                 self.updateWindowAspectConstraint()

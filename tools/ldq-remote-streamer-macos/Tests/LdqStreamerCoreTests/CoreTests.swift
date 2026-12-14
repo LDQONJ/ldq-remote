@@ -165,6 +165,36 @@ final class CoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(fitted.height, 1080)
         XCTAssertGreaterThan(fitted.width, 1600)
 
+        // Portrait 4K (2160x3840) keeps 1:1 native stream size under symmetric portrait bounds.
+        let portrait4K = DisplayMath.resolveStreamDimensions(
+            displayPixelW: 2160,
+            displayPixelH: 3840,
+            requestedW: 0,
+            requestedH: 0
+        )
+        XCTAssertEqual(portrait4K.width, 2160)
+        XCTAssertEqual(portrait4K.height, 3840)
+
+        // Portrait 5K (2880x5120) scales down proportionally to fit 2400x3840 portrait cap.
+        let portrait5K = DisplayMath.resolveStreamDimensions(
+            displayPixelW: 2880,
+            displayPixelH: 5120,
+            requestedW: 0,
+            requestedH: 0
+        )
+        XCTAssertEqual(portrait5K.width, 2160)
+        XCTAssertEqual(portrait5K.height, 3840)
+
+        // Landscape 5K (5120x2880) scales down proportionally to fit 3840x2400 landscape cap.
+        let landscape5K = DisplayMath.resolveStreamDimensions(
+            displayPixelW: 5120,
+            displayPixelH: 2880,
+            requestedW: 0,
+            requestedH: 0
+        )
+        XCTAssertEqual(landscape5K.width, 3840)
+        XCTAssertEqual(landscape5K.height, 2160)
+
         let pt = DisplayMath.mapStreamPointToDisplayPoint(
             x: 960,
             y: 540,
@@ -660,5 +690,77 @@ final class CoreTests: XCTestCase {
             ]
         )
         XCTAssertTrue(MacKeymap.planTextInjectionOps("").isEmpty)
+    }
+
+    func testDisplayListAndSelectDisplayProtocolRoundTrip() {
+        let msg = DisplayListMessage(
+            activeDisplayId: "mac:ABC-123",
+            displays: [
+                HostDisplayDescriptorPayload(
+                    id: "vdd",
+                    name: "虚拟显示器",
+                    isVirtual: true,
+                    isPrimary: true,
+                    width: 2560,
+                    height: 1600,
+                    nativeWidth: 2560,
+                    nativeHeight: 1600,
+                    scalePercent: 150,
+                    nativeScalePercent: 150,
+                    refreshRate: 60,
+                    modes: []
+                ),
+                HostDisplayDescriptorPayload(
+                    id: "mac:ABC-123",
+                    name: "Built-in Retina Display",
+                    isVirtual: false,
+                    isPrimary: false,
+                    width: 1512,
+                    height: 982,
+                    nativeWidth: 1512,
+                    nativeHeight: 982,
+                    scalePercent: 200,
+                    nativeScalePercent: 200,
+                    refreshRate: 120,
+                    modes: [
+                        DisplayModeOptionPayload(w: 1800, h: 1169),
+                        DisplayModeOptionPayload(w: 1512, h: 982),
+                    ]
+                ),
+            ]
+        )
+        let encodedList = StreamProtocol.encodeDisplayList(msg)
+        let decodedList = StreamProtocol.parseDisplayList(encodedList)
+        XCTAssertEqual(decodedList, msg)
+
+        let sel = SelectDisplayMessage(displayId: "mac:ABC-123", width: 1800, height: 1169, scalePercent: 150)
+        let encodedSel = StreamProtocol.encodeSelectDisplay(sel)
+        let decodedSel = StreamProtocol.parseSelectDisplay(encodedSel)
+        XCTAssertEqual(decodedSel, sel)
+
+        var cfg = StreamSessionConfig()
+        XCTAssertTrue(cfg.applySelectDisplayPayload(encodedSel))
+        XCTAssertTrue(cfg.hasDisplaySelect)
+        XCTAssertEqual(cfg.selectedDisplayId, "mac:ABC-123")
+        XCTAssertEqual(cfg.displayOverrideWidth, 1800)
+        XCTAssertEqual(cfg.displayOverrideHeight, 1168) // even aligned
+        XCTAssertEqual(cfg.displayOverrideScalePercent, 150)
+        XCTAssertTrue(cfg.isTargetingPhysicalDisplay)
+
+        // Updating bitrate only via MSG_SET_VIDEO_CONFIG while targeting a physical display must not trigger video reinit.
+        var pkt = Data()
+        pkt.append(contentsOf: [0x07, 0x80, 0x04, 0x38, 60, 40, ConfigFlags.hevc, 0x00, 0x96])
+        let delta = cfg.applyVideoConfigPayload(pkt)
+        XCTAssertFalse(delta.reinitVideo)
+        XCTAssertTrue(delta.bitrateChanged)
+        XCTAssertEqual(cfg.selectedDisplayId, "mac:ABC-123")
+
+        // Portrait 5K physical display override (2880x5120) must be accepted without clearing to 0x0.
+        let portSel = StreamProtocol.encodeSelectDisplay(
+            SelectDisplayMessage(displayId: "mac:PORT-5K", width: 2880, height: 5120, scalePercent: 200)
+        )
+        XCTAssertTrue(cfg.applySelectDisplayPayload(portSel))
+        XCTAssertEqual(cfg.displayOverrideWidth, 2880)
+        XCTAssertEqual(cfg.displayOverrideHeight, 5120)
     }
 }

@@ -686,8 +686,19 @@ void fit_preserving_aspect(
     return;
   }
   if (req_w == 0 || req_h == 0) {
-    out_w = std::max<uint32_t>(320, cap_w & ~1U);
-    out_h = std::max<uint32_t>(240, cap_h & ~1U);
+    const bool portrait = cap_h > cap_w;
+    const uint32_t max_w = portrait ? 2400U : 3840U;
+    const uint32_t max_h = portrait ? 3840U : 2400U;
+    if (cap_w <= max_w && cap_h <= max_h) {
+      out_w = std::max<uint32_t>(320, cap_w & ~1U);
+      out_h = std::max<uint32_t>(240, cap_h & ~1U);
+      return;
+    }
+    double sw = static_cast<double>(max_w) / static_cast<double>(cap_w);
+    double sh = static_cast<double>(max_h) / static_cast<double>(cap_h);
+    double scale = std::min(1.0, std::min(sw, sh));
+    out_w = std::max<uint32_t>(320, static_cast<uint32_t>(std::lround(cap_w * scale)) & ~1U);
+    out_h = std::max<uint32_t>(240, static_cast<uint32_t>(std::lround(cap_h * scale)) & ~1U);
     return;
   }
   double sw = static_cast<double>(req_w) / static_cast<double>(cap_w);
@@ -952,6 +963,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
     ComPtr<IDXGIOutput> output;
     ComPtr<IDXGIOutput1> output1;
     DesktopRect rect;
+    std::wstring device_name;
     bool is_preferred_gdi = false;
     bool is_primary = false;
   };
@@ -1010,7 +1022,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
         has_preferred_rect = true;
         preferred_rect = rc;
       }
-      candidates.push_back({adapter, output, output1, rc, is_pref_dev, is_primary});
+      candidates.push_back({adapter, output, output1, rc, std::wstring(desc.DeviceName), is_pref_dev, is_primary});
     }
   }
 
@@ -1098,6 +1110,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
       dup_fail_streak_ = 0;
 
       desktop_rect_ = cand.rect;
+      active_gdi_device_ = cand.device_name;
       capture_w_ = static_cast<uint32_t>(std::max(1, desktop_rect_.width));
       capture_h_ = static_cast<uint32_t>(std::max(1, desktop_rect_.height));
 
@@ -1145,6 +1158,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
 
 bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t stream_w, uint32_t stream_h) {
   switch_thread_to_input_desktop(nullptr, &bound_desktop_name_);
+  active_gdi_device_ = preferred_gdi_device_;
 
   if (preferred_rect && preferred_rect->width > 0 && preferred_rect->height > 0) {
     desktop_rect_ = *preferred_rect;

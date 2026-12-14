@@ -576,6 +576,29 @@ fun normalizeHostOs(raw: String?): String =
   }
 
 /**
+ * Per-display resolution and DPI scale overrides stored on [ConnectionProfile].
+ * `width == 0 || height == 0` keeps the display's native resolution; `scalePercent == 0` keeps native DPI scaling.
+ */
+data class DisplayOverrideConfig(
+  val width: Int = 0,
+  val height: Int = 0,
+  val scalePercent: Int = 0,
+) {
+  val isEmpty: Boolean
+    get() = (width <= 0 || height <= 0) && scalePercent <= 0
+
+  fun normalized(): DisplayOverrideConfig {
+    val (nw, nh) = if (width in 320..7680 && height in 240..4320) {
+      (width and 1.inv()) to (height and 1.inv())
+    } else {
+      0 to 0
+    }
+    val ns = if (scalePercent <= 0) 0 else scalePercent.coerceIn(100, 300)
+    return DisplayOverrideConfig(width = nw, height = nh, scalePercent = ns)
+  }
+}
+
+/**
  * Saved Windows or macOS remote desktop connection profile.
  */
 data class ConnectionProfile(
@@ -635,6 +658,8 @@ data class ConnectionProfile(
   val stylusSideButtonAsEraser: Boolean = false,
   val mouseSensitivity: Float = 1.0f,
   val physicalMouseSensitivity: Float = 1.0f,
+  val selectedDisplayId: String = "",
+  val displayOverrides: Map<String, DisplayOverrideConfig> = emptyMap(),
   val portForwards: List<PortForwardRule> = emptyList(),
 ) {
   val isMacOsHost: Boolean
@@ -654,6 +679,32 @@ data class ConnectionProfile(
 
   val supportsWindowsNativeStylus: Boolean
     get() = supportsWindowsNativeTouch
+
+  fun overrideForDisplay(displayId: String): DisplayOverrideConfig =
+    displayOverrides[displayId]?.normalized() ?: DisplayOverrideConfig()
+
+  fun withDisplayOverride(
+    displayId: String,
+    overrideWidth: Int,
+    overrideHeight: Int,
+    overrideScalePercent: Int,
+  ): ConnectionProfile {
+    val cleanId = displayId.trim()
+    if (cleanId.isEmpty() || cleanId == "vdd") {
+      return copy(
+        width = if (overrideWidth > 0 && overrideHeight > 0) overrideWidth else width,
+        height = if (overrideWidth > 0 && overrideHeight > 0) overrideHeight else height,
+      ).withUnifiedScale(overrideScalePercent)
+    }
+    val norm = DisplayOverrideConfig(overrideWidth, overrideHeight, overrideScalePercent).normalized()
+    val nextMap = displayOverrides.toMutableMap()
+    if (norm.isEmpty) {
+      nextMap.remove(cleanId)
+    } else {
+      nextMap[cleanId] = norm
+    }
+    return copy(displayOverrides = nextMap)
+  }
 
   val usesNativeMultiTouch: Boolean
     get() = touchInputMode == TouchInputMode.DIRECT_TOUCH && (isAndroidHost || supportsWindowsNativeTouch)

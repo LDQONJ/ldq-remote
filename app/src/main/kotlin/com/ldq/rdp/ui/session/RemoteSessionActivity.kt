@@ -611,6 +611,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val multiControlEnabled by multiControlEnabledState
         val sessionState by engine.sessionState.collectAsStateWithLifecycle()
         val stats by engine.connectionStats.collectAsStateWithLifecycle()
+        val displayList by engine.displayList.collectAsStateWithLifecycle()
         val caretState by engine.caretState.collectAsStateWithLifecycle()
         val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
         val isMuted by session.isMutedFlow.collectAsStateWithLifecycle()
@@ -1059,6 +1060,10 @@ class RemoteSessionActivity : ComponentActivity() {
           },
           onApplySettings = { updated, reconnectNow ->
             applyProfileSettings(updated, reconnectNow)
+          },
+          displayList = displayList,
+          onSelectDisplay = { displayId ->
+            selectDirectStreamDisplay(displayId)
           },
           onSwitchTransportMode = { targetMode ->
             val curSession = engine.sessionState.value
@@ -1592,6 +1597,10 @@ class RemoteSessionActivity : ComponentActivity() {
     if (profile.isAndroidHost) {
       return
     }
+    val activeDisp = engine.displayList.value.findActive()
+    if (activeDisp != null && !activeDisp.isVirtual) {
+      return
+    }
     val (nextW, nextH) = DeviceDisplayResolver.orientedDimensions(
       width = profile.width,
       height = profile.height,
@@ -1602,6 +1611,28 @@ class RemoteSessionActivity : ComponentActivity() {
         updated = profile.copy(width = nextW, height = nextH),
         reconnectNow = false,
       )
+    }
+  }
+
+  private fun selectDirectStreamDisplay(displayId: String) {
+    if (profile.isAndroidHost || extendUiState.value.enabled) return
+    val cleanId = displayId.trim().take(256)
+    val updated = profile.copy(selectedDisplayId = cleanId)
+    profile = updated
+    activeProfileState.value = updated
+    RemoteSessionCoordinator.updateProfile(session.sessionId, updated)
+    profilePersistExecutor.execute {
+      runCatching { profileRepository.upsertProfile(updated) }
+        .onFailure { err -> Log.w("RemoteSessionActivity", "persist display selection failed: ${err.message}") }
+    }
+    if (updated.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+      val (w, h, sc) = if (cleanId == "vdd") {
+        Triple(updated.width, updated.height, updated.streamScalePercent)
+      } else {
+        val ov = updated.overrideForDisplay(cleanId)
+        Triple(ov.width, ov.height, ov.scalePercent)
+      }
+      engine.selectDirectStreamDisplay(cleanId, w, h, sc)
     }
   }
 
@@ -1672,7 +1703,13 @@ class RemoteSessionActivity : ComponentActivity() {
       runCatching { profileRepository.upsertProfile(mergedUpdated) }
         .onFailure { err -> Log.w("RemoteSessionActivity", "persist profile failed: ${err.message}") }
     }
-    val streamResolutionMismatch = !updated.isAndroidHost && hasLiveStreamResolutionMismatch(
+    val activeDispForApply = engine.displayList.value.findActive()
+    val isCurrentlyPhysical = !updated.isAndroidHost &&
+      activeDispForApply != null &&
+      !activeDispForApply.isVirtual &&
+      !(updated.useVirtualDisplay && updated.privacyScreen) &&
+      !(!prevProfile.useVirtualDisplay && updated.useVirtualDisplay)
+    val streamResolutionMismatch = !updated.isAndroidHost && !isCurrentlyPhysical && hasLiveStreamResolutionMismatch(
       sessionState = curSession,
       targetWidth = updated.width,
       targetHeight = updated.height,
@@ -1681,6 +1718,9 @@ class RemoteSessionActivity : ComponentActivity() {
       (updated.androidResolutionMode != prevProfile.androidResolutionMode ||
         updated.width != prevProfile.width ||
         updated.height != prevProfile.height)
+    val displaySelectionChanged = !updated.isAndroidHost &&
+      (updated.selectedDisplayId != prevProfile.selectedDisplayId ||
+        updated.displayOverrides != prevProfile.displayOverrides)
     val streamParamsChanged =
       androidResChanged ||
         (!updated.isAndroidHost && (updated.width != prevProfile.width || updated.height != prevProfile.height)) ||
@@ -1732,6 +1772,21 @@ class RemoteSessionActivity : ComponentActivity() {
             hostScreenWidth = updated.hostScreenWidth,
             hostScreenHeight = updated.hostScreenHeight,
           )
+        }
+        if (displaySelectionChanged || (!updated.isAndroidHost && updated.useVirtualDisplay != prevProfile.useVirtualDisplay)) {
+          val effDispId = when {
+            updated.useVirtualDisplay && updated.privacyScreen -> "vdd"
+            !prevProfile.useVirtualDisplay && updated.useVirtualDisplay -> "vdd"
+            prevProfile.useVirtualDisplay && !updated.useVirtualDisplay && updated.selectedDisplayId == "vdd" -> ""
+            else -> updated.selectedDisplayId.ifBlank { activeDispForApply?.id.orEmpty() }
+          }
+          val (selW, selH, selSc) = if (effDispId == "vdd" || (effDispId.isEmpty() && updated.useVirtualDisplay)) {
+            Triple(updated.width, updated.height, updated.streamScalePercent)
+          } else {
+            val ov = updated.overrideForDisplay(effDispId)
+            Triple(ov.width, ov.height, ov.scalePercent)
+          }
+          engine.selectDirectStreamDisplay(effDispId, selW, selH, selSc)
         }
       } else {
         val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
@@ -1967,6 +2022,8 @@ private fun RemoteSessionScreen(
   onToggleAndroidDimScreen: (Boolean) -> Unit = {},
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
+  displayList: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+  onSelectDisplay: (String) -> Unit = {},
   onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
   onUpdateExtendState: (ExtendUiState, Boolean) -> Unit,
@@ -2973,6 +3030,8 @@ private fun RemoteSessionScreen(
           onToggleAndroidDimScreen = onToggleAndroidDimScreen,
           onSyncClipboard = onSyncClipboard,
           onApplySettings = onApplySettings,
+          displayList = displayList,
+          onSelectDisplay = onSelectDisplay,
           onSwitchTransportMode = onSwitchTransportMode,
           onReconnect = onReconnect,
           onOpenFileTransfer = {

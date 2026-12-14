@@ -37,6 +37,64 @@ const (
 )
 
 // RemoteHostProfile stores a saved target Windows machine managed by the desktop client,
+// DisplayOverrideConfig stores per-display resolution and DPI scale overrides for a remote host.
+// Width/Height == 0 keeps the display's native resolution; ScalePercent == 0 keeps native DPI scale.
+type DisplayOverrideConfig struct {
+	Width        int `json:"width"`
+	Height       int `json:"height"`
+	ScalePercent int `json:"scalePercent"`
+}
+
+func normalizeDisplayOverrides(in map[string]DisplayOverrideConfig) map[string]DisplayOverrideConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]DisplayOverrideConfig, len(in))
+	for rawKey, v := range in {
+		key := strings.TrimSpace(rawKey)
+		if key == "" || len(key) > 256 {
+			continue
+		}
+		w, h := v.Width, v.Height
+		if w <= 0 || h <= 0 || w > 7680 || h > 4320 {
+			w, h = 0, 0
+		} else {
+			w &^= 1
+			h &^= 1
+			if w < 320 || h < 240 {
+				w, h = 0, 0
+			}
+		}
+		sc := v.ScalePercent
+		if sc <= 0 {
+			sc = 0
+		} else if sc < 100 {
+			sc = 100
+		} else if sc > 300 {
+			sc = 300
+		}
+		if w == 0 && h == 0 && sc == 0 {
+			continue
+		}
+		out[key] = DisplayOverrideConfig{Width: w, Height: h, ScalePercent: sc}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneDisplayOverrides(in map[string]DisplayOverrideConfig) map[string]DisplayOverrideConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]DisplayOverrideConfig, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 // mirroring the Android ConnectionProfile model for tunnel, credentials, RDP display, and DirectStream settings.
 type RemoteHostProfile struct {
 	ID                  string `json:"id"`
@@ -84,9 +142,11 @@ type RemoteHostProfile struct {
 	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
-	AndroidKeepUnlocked bool                     `json:"androidKeepUnlocked,omitempty"`
-	AndroidDimScreen    bool                     `json:"androidDimScreen,omitempty"`
-	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
+	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked,omitempty"`
+	AndroidDimScreen    bool                             `json:"androidDimScreen,omitempty"`
+	SelectedDisplayID   string                           `json:"selectedDisplayId,omitempty"`
+	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
+	PortForwards        []tunnel.PortForwardRule         `json:"portForwards,omitempty"`
 	UpdatedAtMs         int64                    `json:"updatedAtMs"`
 }
 
@@ -549,6 +609,16 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		} else if p.ScalePercent > 500 {
 			p.ScalePercent = 500
 		}
+	}
+	p.SelectedDisplayID = strings.TrimSpace(p.SelectedDisplayID)
+	if len(p.SelectedDisplayID) > 256 {
+		p.SelectedDisplayID = p.SelectedDisplayID[:256]
+	}
+	if p.HostOS == "android" {
+		p.SelectedDisplayID = ""
+		p.DisplayOverrides = nil
+	} else {
+		p.DisplayOverrides = normalizeDisplayOverrides(p.DisplayOverrides)
 	}
 	if p.PortForwards != nil {
 		p.PortForwards = tunnel.NormalizePortForwardRules(p.PortForwards)
@@ -1165,6 +1235,18 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			// Preserve existing port forwarding rules when callers (e.g. legacy profile form) omit the field.
 			if raw.PortForwards == nil && len(p.PortForwards) > 0 {
 				norm.PortForwards = append([]tunnel.PortForwardRule(nil), p.PortForwards...)
+			}
+			// Preserve per-display selection and overrides when the profile editor omits them.
+			if raw.DisplayOverrides == nil && len(p.DisplayOverrides) > 0 {
+				norm.DisplayOverrides = cloneDisplayOverrides(p.DisplayOverrides)
+			}
+			if strings.TrimSpace(raw.SelectedDisplayID) == "" && p.SelectedDisplayID != "" {
+				norm.SelectedDisplayID = p.SelectedDisplayID
+			}
+			if (!p.UseVirtualDisplay && norm.UseVirtualDisplay) || (norm.UseVirtualDisplay && norm.PrivacyScreen) {
+				norm.SelectedDisplayID = "vdd"
+			} else if p.UseVirtualDisplay && !norm.UseVirtualDisplay && norm.SelectedDisplayID == "vdd" {
+				norm.SelectedDisplayID = ""
 			}
 			profiles[i] = norm
 			replaced = true
@@ -2148,6 +2230,12 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.AndroidDimScreen != nil {
 		updated.AndroidDimScreen = *cmd.AndroidDimScreen
+	}
+	if cmd.SelectedDisplayID != nil {
+		updated.SelectedDisplayID = strings.TrimSpace(*cmd.SelectedDisplayID)
+	}
+	if cmd.DisplayOverrides != nil {
+		updated.DisplayOverrides = normalizeDisplayOverrides(*cmd.DisplayOverrides)
 	}
 	updated.UpdatedAtMs = time.Now().UnixMilli()
 	updated = normalizeRemoteProfile(updated)

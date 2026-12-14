@@ -44,6 +44,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Foundation"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
             ]
         ),

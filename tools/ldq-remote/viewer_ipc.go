@@ -65,9 +65,11 @@ type viewerInitPayload struct {
 	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
 	BlockHostInput      bool                     `json:"blockHostInput"`
-	AndroidKeepUnlocked bool                     `json:"androidKeepUnlocked"`
-	AndroidDimScreen    bool                     `json:"androidDimScreen"`
-	ThemeMode           string                   `json:"themeMode,omitempty"`
+	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked"`
+	AndroidDimScreen    bool                             `json:"androidDimScreen"`
+	SelectedDisplayID   string                           `json:"selectedDisplayId,omitempty"`
+	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
+	ThemeMode           string                           `json:"themeMode,omitempty"`
 	LightTheme          bool                     `json:"lightTheme"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
@@ -158,9 +160,11 @@ type viewerInboundCmd struct {
 	MuteWhenUnfocused   *bool                    `json:"muteWhenUnfocused,omitempty"`
 	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
 	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
-	AndroidKeepUnlocked *bool                    `json:"androidKeepUnlocked,omitempty"`
-	AndroidDimScreen    *bool                    `json:"androidDimScreen,omitempty"`
-	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
+	AndroidKeepUnlocked *bool                             `json:"androidKeepUnlocked,omitempty"`
+	AndroidDimScreen    *bool                             `json:"androidDimScreen,omitempty"`
+	SelectedDisplayID   *string                           `json:"selectedDisplayId,omitempty"`
+	DisplayOverrides    *map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
+	PortForwards        []tunnel.PortForwardRule          `json:"portForwards,omitempty"`
 	Paths               []string                 `json:"paths,omitempty"`
 }
 
@@ -561,6 +565,8 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"blockHostInput":      profile.BlockHostInput,
 		"androidKeepUnlocked": profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		"androidDimScreen":    profile.HostOS == "android" && profile.AndroidDimScreen,
+		"selectedDisplayId":   profile.SelectedDisplayID,
+		"displayOverrides":    cloneDisplayOverrides(profile.DisplayOverrides),
 	})
 }
 
@@ -655,6 +661,8 @@ func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHos
 		BlockHostInput:      profile.BlockHostInput,
 		AndroidKeepUnlocked: profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		AndroidDimScreen:    profile.HostOS == "android" && profile.AndroidDimScreen,
+		SelectedDisplayID:   profile.SelectedDisplayID,
+		DisplayOverrides:    cloneDisplayOverrides(profile.DisplayOverrides),
 		ThemeMode:           normalizeUIThemeMode(themeMode),
 		LightTheme:          lightTheme,
 		PortForwards:        tunnel.NormalizePortForwardRules(profile.PortForwards),
