@@ -114,4 +114,39 @@ class MainActivityManifestConfigTest {
     assertEquals("\${applicationId}.file_transfer", ftActivity.getAttribute("android:taskAffinity"))
     assertEquals("", ftActivity.getAttribute("android:screenOrientation"))
   }
+
+  @Test
+  fun shareSendActivityRegistersSystemShareIntentFilters() {
+    val doc = parseManifest()
+    val shareActivity = findActivity(
+      doc,
+      ".ui.session.ShareSendActivity",
+      "com.ldq.rdp.ui.session.ShareSendActivity",
+    )
+    assertNotNull("Manifest must define ShareSendActivity", shareActivity)
+    assertEquals("true", shareActivity!!.getAttribute("android:exported"))
+    assertEquals("@string/app_name", shareActivity.getAttribute("android:label"))
+    assertEquals("singleTask", shareActivity.getAttribute("android:launchMode"))
+    assertEquals("\${applicationId}.share_send", shareActivity.getAttribute("android:taskAffinity"))
+
+    val actions = mutableSetOf<String>()
+    val mimeTypes = mutableSetOf<String>()
+    val filters = shareActivity.getElementsByTagName("intent-filter")
+    for (i in 0 until filters.length) {
+      val filter = filters.item(i) as? Element ?: continue
+      val actionNodes = filter.getElementsByTagName("action")
+      for (j in 0 until actionNodes.length) {
+        val el = actionNodes.item(j) as? Element ?: continue
+        actions.add(el.getAttribute("android:name"))
+      }
+      val dataNodes = filter.getElementsByTagName("data")
+      for (j in 0 until dataNodes.length) {
+        val el = dataNodes.item(j) as? Element ?: continue
+        mimeTypes.add(el.getAttribute("android:mimeType"))
+      }
+    }
+    assertTrue("ShareSendActivity must handle ACTION_SEND", "android.intent.action.SEND" in actions)
+    assertTrue("ShareSendActivity must handle ACTION_SEND_MULTIPLE", "android.intent.action.SEND_MULTIPLE" in actions)
+    assertTrue("ShareSendActivity must accept */* mimeType", "*/*" in mimeTypes)
+  }
 }

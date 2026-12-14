@@ -94,3 +94,27 @@ class FilePermissionDeniedException(
   val hint: String,
   message: String,
 ) : IllegalStateException(message)
+
+fun resolveTargetDownloadsDir(roots: FileRootsResult): String {
+  val byShortcut = roots.roots.firstOrNull { root ->
+    root.path.isNotBlank() && (
+      root.name == "下载" ||
+        root.name == "下载目录" ||
+        root.name.equals("downloads", ignoreCase = true) ||
+        root.name.equals("download", ignoreCase = true) ||
+        root.kind.equals("downloads", ignoreCase = true)
+      )
+  }?.path?.trim().orEmpty()
+  if (byShortcut.isNotBlank()) return byShortcut
+
+  val bySegment = roots.roots.firstOrNull { root ->
+    val p = root.path.trim().trimEnd('/', '\\')
+    val last = p.substringAfterLast('/').substringAfterLast('\\')
+    p.isNotBlank() && (last.equals("downloads", ignoreCase = true) || last.equals("download", ignoreCase = true))
+  }?.path?.trim().orEmpty()
+  if (bySegment.isNotBlank()) return bySegment
+
+  return roots.defaultDropDir.trim()
+    .ifBlank { roots.homeDir.trim() }
+    .ifBlank { roots.roots.firstOrNull { it.path.isNotBlank() }?.path?.trim().orEmpty() }
+}

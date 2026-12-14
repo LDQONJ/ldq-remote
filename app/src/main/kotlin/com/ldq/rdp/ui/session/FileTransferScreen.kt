@@ -3360,7 +3360,7 @@ internal fun buildBreadcrumbs(path: String, pathSep: String): List<BreadcrumbSeg
   return result
 }
 
-private fun formatByteCount(bytes: Long): String {
+internal fun formatByteCount(bytes: Long): String {
   if (bytes <= 0L) return "0 B"
   val units = arrayOf("B", "KB", "MB", "GB", "TB")
   var value = bytes.toDouble()

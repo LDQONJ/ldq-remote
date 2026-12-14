@@ -20,6 +20,12 @@ import com.ldq.rdp.model.FileRootsResult
 import java.io.File
 import java.io.FileOutputStream
 
+data class SharedUriPreview(
+  val uri: Uri,
+  val displayName: String,
+  val sizeBytes: Long,
+)
+
 object FileTransferLocalRepository {
   private const val STAGING_DIR_NAME = "file_transfer_staging"
   private const val STAGING_MAX_AGE_MS = 6L * 60L * 60L * 1000L
@@ -257,6 +263,23 @@ object FileTransferLocalRepository {
     return deleted
   }
 
+  fun inspectContentUris(context: Context, uris: List<Uri>): List<SharedUriPreview> {
+    if (uris.isEmpty()) return emptyList()
+    return uris.mapIndexed { idx, uri ->
+      val (name, size) = queryUriNameAndSize(context, uri)
+      val cleanName = name
+        ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+        ?: "selected_file_${idx + 1}"
+      SharedUriPreview(
+        uri = uri,
+        displayName = cleanName,
+        sizeBytes = size.coerceAtLeast(0L),
+      )
+    }
+  }
+
   fun stageContentUris(context: Context, uris: List<Uri>): List<String> {
     if (uris.isEmpty()) return emptyList()
     val stagingRoot = File(context.cacheDir, STAGING_DIR_NAME).apply { mkdirs() }
@@ -373,25 +396,46 @@ object FileTransferLocalRepository {
     return clean
   }
 
-  private fun queryUriDisplayName(context: Context, uri: Uri): String? {
+  private fun queryUriDisplayName(context: Context, uri: Uri): String? =
+    queryUriNameAndSize(context, uri).first
+
+  private fun queryUriNameAndSize(context: Context, uri: Uri): Pair<String?, Long> {
+    var displayName: String? = null
+    var sizeBytes = -1L
     runCatching {
       context.contentResolver.query(
         uri,
-        arrayOf(OpenableColumns.DISPLAY_NAME),
+        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
         null,
         null,
         null,
       )?.use { cursor ->
         if (cursor.moveToFirst()) {
-          val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-          if (col >= 0) {
-            val v = cursor.getString(col)
-            if (!v.isNullOrBlank()) return v
+          val nameCol = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (nameCol >= 0) {
+            val v = cursor.getString(nameCol)
+            if (!v.isNullOrBlank()) displayName = v
+          }
+          val sizeCol = cursor.getColumnIndex(OpenableColumns.SIZE)
+          if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+            sizeBytes = cursor.getLong(sizeCol)
           }
         }
       }
     }
-    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+      val f = File(uri.path!!)
+      if (displayName.isNullOrBlank() && f.name.isNotBlank()) {
+        displayName = f.name
+      }
+      if (sizeBytes < 0L && f.isFile) {
+        sizeBytes = runCatching { f.length() }.getOrDefault(-1L)
+      }
+    }
+    if (displayName.isNullOrBlank()) {
+      displayName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    }
+    return displayName to sizeBytes
   }
 
   private fun deduplicateFileName(rawName: String, used: Set<String>): String {
