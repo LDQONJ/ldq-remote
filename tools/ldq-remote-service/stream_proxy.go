@@ -610,8 +610,8 @@ func proxyStreamHostWithExtend(
 		if mbps == 0 {
 			return
 		}
-		if mbps > 80 {
-			mbps = 80
+		if mbps > 200 {
+			mbps = 200
 		}
 		bps := mbps * 1_000_000
 		isHevc := len(payload) >= 7 && (payload[6]&0x01) != 0

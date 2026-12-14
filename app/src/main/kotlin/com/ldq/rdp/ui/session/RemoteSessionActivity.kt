@@ -493,7 +493,8 @@ class RemoteSessionActivity : ComponentActivity() {
         val initW = intent.getIntExtra(EXTRA_EXTEND_WIDTH, natW).takeIf { it >= 480 } ?: natW
         val initH = intent.getIntExtra(EXTRA_EXTEND_HEIGHT, natH).takeIf { it >= 480 } ?: natH
         val initFps = intent.getIntExtra(EXTRA_EXTEND_FPS, 60).coerceIn(15, 120)
-        val initMbps = intent.getIntExtra(EXTRA_EXTEND_BITRATE_MBPS, 14).coerceIn(1, 80)
+        val initMbps = intent.getIntExtra(EXTRA_EXTEND_BITRATE_MBPS, 14)
+          .coerceIn(1, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS)
         val initScale = intent.getIntExtra(EXTRA_EXTEND_SCALE_PERCENT, 125)
         val initPlace = DeviceDisplayResolver.parseExtendPlacementCode(intent.getStringExtra(EXTRA_EXTEND_PLACEMENT))
         val initSessionId = intent.getStringExtra(EXTRA_EXTEND_SESSION_ID).orEmpty()
@@ -668,7 +669,7 @@ class RemoteSessionActivity : ComponentActivity() {
                 }
                 val nextPlace = ev.placement?.let { DeviceDisplayResolver.parseExtendPlacementCode(it) } ?: prev.placement
                 val nextFps = ev.fps?.coerceIn(15, 120) ?: prev.fps
-                val nextMbps = ev.bitrateMbps?.coerceIn(1, 80) ?: prev.bitrateMbps
+                val nextMbps = ev.bitrateMbps?.coerceIn(1, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS) ?: prev.bitrateMbps
                 val nextScale = ev.scalePercent?.takeIf { it == 0 || it in 100..300 } ?: prev.scalePercent
                 val updated = prev.copy(
                   orientation = nextOrient,

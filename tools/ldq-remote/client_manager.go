@@ -77,7 +77,7 @@ type RemoteHostProfile struct {
 	DynamicResolution   bool   `json:"dynamicResolution"`
 	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
 	StreamFps           int    `json:"streamFps"`         // 15..120 (default 60)
-	TargetBitrateMbps   int    `json:"targetBitrateMbps"` // 0 = auto, or 1..100
+	TargetBitrateMbps   int    `json:"targetBitrateMbps"` // 0 = auto, or 1..200
 	PreferHevc          bool   `json:"preferHevc"`
 	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
@@ -445,8 +445,8 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	}
 	if p.TargetBitrateMbps < 0 {
 		p.TargetBitrateMbps = 0
-	} else if p.TargetBitrateMbps > 100 {
-		p.TargetBitrateMbps = 100
+	} else if p.TargetBitrateMbps > 200 {
+		p.TargetBitrateMbps = 200
 	}
 	if !p.UseVirtualDisplay {
 		p.PrivacyScreen = false

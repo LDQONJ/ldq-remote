@@ -768,7 +768,7 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
   uint32_t nh = 0;
   normalize_requested_stream_dimensions(w, h, nextend, s.cfg.width, s.cfg.height, nw, nh);
   uint32_t nfps = fps > 0 ? std::clamp<uint32_t>(fps, 15, 120) : s.cfg.fps;
-  uint32_t nbps = bitrate_mbps > 0 ? std::clamp<uint32_t>(bitrate_mbps, 1, 80) * 1000000U : s.cfg.bitrate_bps;
+  uint32_t nbps = bitrate_mbps > 0 ? std::clamp<uint32_t>(bitrate_mbps, 1, 200) * 1000000U : s.cfg.bitrate_bps;
   uint32_t nscale = s.cfg.stream_scale_percent;
   if (len >= 9) {
     uint16_t raw_scale = read_u16be(payload + 7);
@@ -833,7 +833,7 @@ void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len
 
 void apply_bitrate_cap_msg(SessionShared& s, const uint8_t* payload, size_t len) {
   if (len < 4) return;
-  uint32_t cap = std::clamp<uint32_t>(read_u32be(payload), 500000, 100000000);
+  uint32_t cap = std::clamp<uint32_t>(read_u32be(payload), 500000, 200000000);
   uint32_t pace_ms = (len >= 6) ? std::clamp<uint32_t>(read_u16be(payload + 4), 0, 80) : 0U;
   s.pace_delay_ms.store(pace_ms);
   std::lock_guard<std::mutex> lk(s.mu);

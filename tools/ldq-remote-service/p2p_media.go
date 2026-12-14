@@ -451,7 +451,7 @@ func computeDynamicTxQueueLimitsForShard(wireBps float64, rttMs float64, headIsI
 	if shardPayload <= 0 {
 		shardPayload = mediaMaxShardPayload
 	}
-	maxBytes := clampFloat((wireBps/8.0)*0.20, 160*1024, 720*1024)
+	maxBytes := clampFloat((wireBps/8.0)*0.20, 160*1024, 1800*1024)
 	maxShards := int(maxBytes / float64(shardPayload))
 	minShards := 240
 	if shardPayload > mediaMaxShardPayload {
@@ -594,8 +594,8 @@ func (h *p2pMediaHost) SetVideoProfile(width, height, fps int, userMaxBps uint32
 	}
 	if userMaxBps < 500_000 {
 		userMaxBps = 500_000
-	} else if userMaxBps > 80_000_000 {
-		userMaxBps = 80_000_000
+	} else if userMaxBps > 200_000_000 {
+		userMaxBps = 200_000_000
 	}
 
 	h.cfgMu.Lock()

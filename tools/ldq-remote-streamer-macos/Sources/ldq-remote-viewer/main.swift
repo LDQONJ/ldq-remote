@@ -24,7 +24,7 @@ private func printUsage() {
       --height <px>             Requested remote display height (0 = follow window)
       --scale <percent>         Remote display DPI scale (100..300)
       --fps <n>                 Target FPS (15..120, default 60)
-      --bitrate <mbps>          Target bitrate Mbps (1..80, 0 = auto)
+      --bitrate <mbps>          Target bitrate Mbps (1..200, 0 = auto)
       --fullscreen              Launch in borderless fullscreen
       --windowed                Launch in windowed mode
       --hevc / --no-hevc        Enable/disable HEVC preference

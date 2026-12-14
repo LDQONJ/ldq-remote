@@ -2649,7 +2649,7 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(brHeader)
                 brHeader.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                let brPresets: [(String, Int)] = [("自动", 0), ("2M", 2), ("5M", 5), ("15M", 15), ("30M", 30), ("60M", 60)]
+                let brPresets: [(String, Int)] = [("自动", 0), ("2M", 2), ("5M", 5), ("15M", 15), ("30M", 30), ("60M", 60), ("120M", 120), ("200M", 200)]
                 let brChips = brPresets.map { item in
                     CallbackButton.pill(
                         item.0,
@@ -2669,13 +2669,13 @@ final class ViewerHudController: NSObject {
                 brWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
                 let slider = HudMonochromeSlider(
-                    value: Double(min(max(config.targetBitrateMbps, 1), 80)),
-                    minValue: 1,
-                    maxValue: 80,
+                    value: hudBitrateMbpsToSliderFraction(config.targetBitrateMbps),
+                    minValue: 0.0,
+                    maxValue: 1.0,
                     palette: palette
                 ) { [weak self] newVal, ended in
                     guard let self else { return }
-                    let mbps = min(max(Int(newVal.rounded()), 1), 80)
+                    let mbps = hudSliderFractionToBitrateMbps(newVal)
                     self.config.targetBitrateMbps = mbps
                     self.liveBitrateValueLabel?.stringValue = "\(mbps) Mbps"
                     if ended {

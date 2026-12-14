@@ -554,6 +554,9 @@ internal fun ExtendControlPanelOverlay(
                         10 to "自动 10M",
                         14 to "超清 14M",
                         30 to "原画 30M",
+                        60 to "60M",
+                        120 to "120M",
+                        200 to "200M",
                       ).forEach { (mbps, lbl) ->
                         MinimalChip(
                           label = lbl,
@@ -563,14 +566,17 @@ internal fun ExtendControlPanelOverlay(
                       }
                     }
                     MinimalSlider(
-                      value = state.bitrateMbps.coerceIn(1, 80).toFloat(),
+                      value = com.ldq.rdp.model.ConnectionProfile.bitrateMbpsToSliderProgress(state.bitrateMbps),
                       onValueChange = { v ->
-                        onUpdateState(state.copy(bitrateMbps = v.roundToInt().coerceIn(1, 80)), false)
+                        onUpdateState(
+                          state.copy(bitrateMbps = com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(v)),
+                          false,
+                        )
                       },
                       onValueChangeFinished = {
                         onUpdateState(state, true)
                       },
-                      valueRange = 1f..80f,
+                      valueRange = 0f..1f,
                     )
                     val estMbPerMin = (state.bitrateMbps * 7.5).roundToInt()
                     Text(

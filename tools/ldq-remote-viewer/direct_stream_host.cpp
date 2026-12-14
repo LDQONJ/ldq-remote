@@ -1398,7 +1398,7 @@ void DirectStreamHost::updateStreamSettings(
     bool lockOnDisconnect,
     bool blockHostInput) {
   cfg_.streamFps = std::clamp(fps, 15, 120);
-  cfg_.targetBitrateMbps = std::clamp(bitrateMbps, 0, 100);
+  cfg_.targetBitrateMbps = std::clamp(bitrateMbps, 0, 200);
   cfg_.preferHevc = preferHevc;
   cfg_.useVirtualDisplay = useVirtualDisplay;
   cfg_.privacyScreen = useVirtualDisplay && privacyScreen;

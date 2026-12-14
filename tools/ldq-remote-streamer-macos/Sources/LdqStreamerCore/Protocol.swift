@@ -364,7 +364,7 @@ public struct StreamSessionConfig: Equatable, Sendable {
         let nextW = rawW > 0 ? max(320, min(rawW, maxW)) & ~1 : 0
         let nextH = rawH > 0 ? max(240, min(rawH, maxH)) & ~1 : 0
         let nextFPS = rawFPS > 0 ? max(15, min(rawFPS, 120)) : fps
-        let nextBps = rawBitrateMbps > 0 ? max(1, min(rawBitrateMbps, 80)) * 1_000_000 : bitrateBps
+        let nextBps = rawBitrateMbps > 0 ? max(1, min(rawBitrateMbps, 200)) * 1_000_000 : bitrateBps
 
         var nextScale = streamScalePercent
         if payload.count >= 9 {
@@ -421,7 +421,7 @@ public struct StreamSessionConfig: Equatable, Sendable {
     public mutating func applyBitrateCapPayload(_ payload: Data) -> (changed: Bool, paceDelayMs: Int) {
         guard payload.count >= 4 else { return (false, 0) }
         let rawCap = Int(readUInt32BE(payload, offset: 0))
-        let cap = max(500_000, min(rawCap, 100_000_000))
+        let cap = max(500_000, min(rawCap, 200_000_000))
         let paceMs = payload.count >= 6 ? max(0, min(Int(readUInt16BE(payload, offset: 4)), 80)) : 0
         let changed = congestionCapBps != cap
         congestionCapBps = cap

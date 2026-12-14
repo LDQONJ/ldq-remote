@@ -393,7 +393,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public mutating func applyInitDefaultsIfNeeded() {
         if streamFps < 15 || streamFps > 120 { streamFps = 60 }
         if targetBitrateMbps < 0 { targetBitrateMbps = 0 }
-        if targetBitrateMbps > 80 { targetBitrateMbps = 80 }
+        if targetBitrateMbps > 200 { targetBitrateMbps = 200 }
         if scalePercent != 0 {
             scalePercent = min(max(scalePercent, 100), 300)
         }
@@ -3365,8 +3365,22 @@ public struct QuickTransportSwitch: Equatable, Sendable {
     }
 }
 
+public let hudMaxStreamBitrateMbps = 200
+
 public func hudEffectiveBitrateMbps(_ configuredMbps: Int) -> Int {
-    configuredMbps <= 0 ? 15 : min(max(configuredMbps, 1), 80)
+    configuredMbps <= 0 ? 15 : min(max(configuredMbps, 1), hudMaxStreamBitrateMbps)
+}
+
+public func hudBitrateMbpsToSliderFraction(_ mbps: Int) -> Double {
+    let clamped = min(max(mbps, 1), hudMaxStreamBitrateMbps)
+    let span = Double(hudMaxStreamBitrateMbps - 1)
+    return min(max(sqrt(Double(clamped - 1) / span), 0.0), 1.0)
+}
+
+public func hudSliderFractionToBitrateMbps(_ fraction: Double) -> Int {
+    let f = min(max(fraction, 0.0), 1.0)
+    let span = Double(hudMaxStreamBitrateMbps - 1)
+    return min(max(Int((1.0 + span * f * f).rounded()), 1), hudMaxStreamBitrateMbps)
 }
 
 public func hudIsStreamSession(_ config: ViewerConfig) -> Bool {

@@ -41,7 +41,9 @@ void testStreamConfigAndPackets() {
   assert(readU16BE(&cfgNoVdd[0]) == 2560);
   assert(readU16BE(&cfgNoVdd[2]) == 1600);
   assert(cfgNoVdd[4] == 120);
-  assert(cfgNoVdd[5] == 80);
+  assert(cfgNoVdd[5] == 120);
+  auto cfgBitrateCap = encodeVideoConfig(2560, 1600, 120, 250, true, false, false, true, false, false, 150);
+  assert(cfgBitrateCap[5] == 200);
   assert((cfgNoVdd[6] & CFG_FLAG_HEVC) != 0);
   assert((cfgNoVdd[6] & CFG_FLAG_VIRTUAL_DISPLAY) == 0);
   assert((cfgNoVdd[6] & CFG_FLAG_PRIVACY_SCREEN) == 0);
@@ -1740,19 +1742,25 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelText(L"目标码率"));
   assert(hud.hasPanelHitLabel(L"2M"));
   assert(hud.hasPanelHitLabel(L"5M"));
+  assert(hud.hasPanelHitLabel(L"200M"));
   assert(!hud.hasPanelHitLabel(L"8M"));
   assert(!hud.hasPanelHitLabel(L"25M"));
   assert(hud.hasPanelHitLabel(L"目标码率滑块"));
   assert(hud.hasPanelText(L"视频编码"));
   assert(hud.hasPanelHitLabel(L"虚拟屏模式"));
 
-  // Bitrate chip + slider center/left-edge clicks update target bitrate cleanly (min 1 Mbps).
+  // Bitrate chip + slow-then-fast slider clicks update target bitrate cleanly (1..200 Mbps).
   assert(hud.clickPanelItemForTest(L"5M"));
   assert(appliedBitrate == 5);
   assert(hud.clickPanelItemForTest(L"目标码率滑块"));
-  assert(appliedBitrate >= 48 && appliedBitrate <= 53);
+  assert(appliedBitrate >= 48 && appliedBitrate <= 55);
   assert(hud.clickPanelItemAtFractionForTest(L"目标码率滑块", 0.0f));
   assert(appliedBitrate == 1);
+  assert(hud.clickPanelItemAtFractionForTest(L"目标码率滑块", 1.0f));
+  assert(appliedBitrate == 200);
+  for (int m = 1; m <= 200; ++m) {
+    assert(hud_fmt::sliderFracToBitrateMbps(hud_fmt::bitrateMbpsToSliderFrac(m)) == m);
+  }
 
   // Expand resolution picker, select 1080p, verify picker auto-collapses.
   assert(hud.clickPanelItemForTest(L"分辨率"));

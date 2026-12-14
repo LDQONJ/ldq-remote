@@ -987,14 +987,20 @@
             </div>
           </div>
           <div class="field">
-            <span>目标传输码率</span>
+            <div class="field-head-row">
+              <span>目标传输码率</span>
+              <span id="reStreamBitrateValue" class="field-value-mono">自动</span>
+            </div>
             <div id="reStreamBitrateChips" class="chip-group">
               <button type="button" class="chip selected" data-val="0">自动</button>
-              <button type="button" class="chip" data-val="5">5 Mbps</button>
-              <button type="button" class="chip" data-val="15">15 Mbps</button>
-              <button type="button" class="chip" data-val="30">30 Mbps</button>
-              <button type="button" class="chip" data-val="60">60 Mbps</button>
+              <button type="button" class="chip" data-val="5">5M</button>
+              <button type="button" class="chip" data-val="15">15M</button>
+              <button type="button" class="chip" data-val="30">30M</button>
+              <button type="button" class="chip" data-val="60">60M</button>
+              <button type="button" class="chip" data-val="120">120M</button>
+              <button type="button" class="chip" data-val="200">200M</button>
             </div>
+            <input id="reStreamBitrateSlider" type="range" min="0" max="1000" step="1" value="0" class="range-slider" aria-label="目标传输码率滑块" />
           </div>
           <div class="field">
             <span>视频编码</span>

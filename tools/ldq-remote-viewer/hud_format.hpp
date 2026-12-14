@@ -38,6 +38,20 @@ struct QuickTransportSwitch {
 
 namespace hud_fmt {
 
+constexpr int kMaxStreamBitrateMbps = 200;
+
+inline float bitrateMbpsToSliderFrac(int mbps) {
+  const int clamped = std::clamp(mbps, 1, kMaxStreamBitrateMbps);
+  const double span = static_cast<double>(kMaxStreamBitrateMbps - 1);
+  return static_cast<float>(std::clamp(std::sqrt(static_cast<double>(clamped - 1) / span), 0.0, 1.0));
+}
+
+inline int sliderFracToBitrateMbps(float frac) {
+  const double f = static_cast<double>(std::clamp(frac, 0.0f, 1.0f));
+  const double span = static_cast<double>(kMaxStreamBitrateMbps - 1);
+  return std::clamp(static_cast<int>(std::lround(1.0 + span * f * f)), 1, kMaxStreamBitrateMbps);
+}
+
 inline int scalePx96(int px96, int dpi) {
   return (dpi <= 0) ? px96 : static_cast<int>((static_cast<long long>(px96) * dpi + 48) / 96);
 }

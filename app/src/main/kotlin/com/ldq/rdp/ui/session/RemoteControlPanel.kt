@@ -1073,9 +1073,9 @@ internal fun RemoteSessionControlPanelCard(
                       }
                     }
                     MinimalSlider(
-                      value = pendingBitrateMbps.coerceIn(1, 100).toFloat(),
-                      onValueChange = { pendingBitrateMbps = it.roundToInt().coerceIn(1, 100) },
-                      valueRange = 1f..100f,
+                      value = ConnectionProfile.bitrateMbpsToSliderProgress(pendingBitrateMbps),
+                      onValueChange = { pendingBitrateMbps = ConnectionProfile.sliderProgressToBitrateMbps(it) },
+                      valueRange = 0f..1f,
                     )
                   }
                   if (pendingProtocol != SessionProtocol.DIRECT_STREAM) {

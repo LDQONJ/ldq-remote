@@ -102,8 +102,8 @@ func TestExtendCascadeRightwardLayoutAndMenuItems(t *testing.T) {
 		t.Fatalf("unexpected orientation detail items: %+v", orientItems)
 	}
 	qualItems := buildExtendDetailMenuItems("quality", active)
-	if len(qualItems) != 9 {
-		t.Fatalf("expected 9 quality items (4 fps + div + 4 bitrate), got %d", len(qualItems))
+	if len(qualItems) != 12 {
+		t.Fatalf("expected 12 quality items (4 fps + div + 7 bitrate), got %d", len(qualItems))
 	}
 
 	ctrl := &extendCascadeController{

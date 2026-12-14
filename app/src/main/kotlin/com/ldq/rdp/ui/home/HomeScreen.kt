@@ -4672,9 +4672,9 @@ private fun ProfileSectionEditorFields(
         }
       }
       MinimalSlider(
-        value = form.targetBitrateMbps.coerceIn(1, 100).toFloat(),
-        onValueChange = { form.targetBitrateMbps = it.roundToInt().coerceIn(1, 100) },
-        valueRange = 1f..100f,
+        value = ConnectionProfile.bitrateMbpsToSliderProgress(form.targetBitrateMbps),
+        onValueChange = { form.targetBitrateMbps = ConnectionProfile.sliderProgressToBitrateMbps(it) },
+        valueRange = 0f..1f,
       )
       if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isAndroidHost) {
         MinimalSwitchRow(

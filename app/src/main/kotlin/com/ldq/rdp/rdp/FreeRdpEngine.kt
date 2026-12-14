@@ -550,7 +550,7 @@ class FreeRdpEngine(
   override fun updateBitrateCap(targetBitrateMbps: Int, codecMode: CodecMode) {
     val current = activeProfile ?: return
     val updated = current.copy(
-      targetBitrateMbps = targetBitrateMbps.coerceIn(0, 100),
+      targetBitrateMbps = targetBitrateMbps.coerceIn(0, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS),
       codecMode = codecMode,
     )
     activeProfile = updated

@@ -93,7 +93,7 @@ final class VideoEncoder {
     }
 
     func setBitrate(_ bitrateBps: Int) {
-        let clamped = max(500_000, min(bitrateBps, 100_000_000))
+        let clamped = max(500_000, min(bitrateBps, 200_000_000))
         lock.lock()
         defer { lock.unlock() }
         guard !closed, let s = session, currentBitrateBps != clamped else { return }

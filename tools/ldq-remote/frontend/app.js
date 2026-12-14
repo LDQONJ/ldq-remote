@@ -167,6 +167,35 @@ let editorState = {
   tunnelAdvOpen: false,
 };
 
+const MAX_STREAM_BITRATE_MBPS = 200;
+
+function bitrateMbpsToSliderStep(mbps) {
+  const clamped = Math.max(1, Math.min(MAX_STREAM_BITRATE_MBPS, Math.round(Number(mbps) || 1)));
+  return Math.round(Math.sqrt((clamped - 1) / (MAX_STREAM_BITRATE_MBPS - 1)) * 1000);
+}
+
+function sliderStepToBitrateMbps(step) {
+  const f = Math.max(0, Math.min(1, (Number(step) || 0) / 1000));
+  return Math.max(1, Math.min(MAX_STREAM_BITRATE_MBPS, Math.round(1 + (MAX_STREAM_BITRATE_MBPS - 1) * f * f)));
+}
+
+function syncStreamBitrateControls(mbps) {
+  const valEl = document.getElementById("reStreamBitrateValue");
+  if (valEl) {
+    valEl.textContent = mbps <= 0 ? "自动" : `${mbps} Mbps`;
+  }
+  document.querySelectorAll("#reStreamBitrateChips .chip").forEach((c) => {
+    c.classList.toggle("selected", Number(c.dataset.val) === mbps);
+  });
+  const sliderEl = document.getElementById("reStreamBitrateSlider");
+  if (sliderEl) {
+    const step = bitrateMbpsToSliderStep(mbps);
+    sliderEl.value = String(step);
+    const pct = (step / 10).toFixed(1);
+    sliderEl.style.background = `linear-gradient(to right, var(--accent-white) 0%, var(--accent-white) ${pct}%, var(--elevated) ${pct}%, var(--elevated) 100%)`;
+  }
+}
+
 function showToast(msg, isError = false) {
   const el = document.getElementById("toast");
   if (!el) return;
@@ -4861,9 +4890,7 @@ function syncRemoteEditorUI() {
   document.querySelectorAll("#reStreamFpsChips .chip").forEach((c) => {
     c.classList.toggle("selected", Number(c.dataset.val) === editorState.streamFps);
   });
-  document.querySelectorAll("#reStreamBitrateChips .chip").forEach((c) => {
-    c.classList.toggle("selected", Number(c.dataset.val) === editorState.targetBitrateMbps);
-  });
+  syncStreamBitrateControls(editorState.targetBitrateMbps);
   document.querySelectorAll("#reStreamCodecChips .chip").forEach((c) => {
     c.classList.toggle("selected", (c.dataset.val === "true") === editorState.preferHevc);
   });
@@ -5098,6 +5125,10 @@ function wireRemoteClientEvents() {
       editorState.targetBitrateMbps = Number(c.dataset.val) || 0;
       syncRemoteEditorUI();
     };
+  });
+  document.getElementById("reStreamBitrateSlider")?.addEventListener("input", (e) => {
+    editorState.targetBitrateMbps = sliderStepToBitrateMbps(e.target.value);
+    syncStreamBitrateControls(editorState.targetBitrateMbps);
   });
   document.querySelectorAll("#reStreamCodecChips .chip").forEach((c) => {
     c.onclick = () => {
@@ -5945,6 +5976,9 @@ function renderExtendDetailMenu() {
       [8, "高清 8M"],
       [14, "超清 14M"],
       [30, "原画 30M"],
+      [60, "60M"],
+      [120, "120M"],
+      [200, "200M"],
     ].forEach(([mbps, label]) => {
       detail.appendChild(
         makeExtendMenuButton(label, curMbps === mbps, "", () =>

@@ -285,7 +285,7 @@ object DirectStreamProtocol {
     buf.putShort(sanitizedW.toShort())
     buf.putShort(sanitizedH.toShort())
     buf.put(fps.coerceIn(15, 120).toByte())
-    buf.put(bitrateMbps.coerceIn(1, 80).toByte())
+    buf.put(bitrateMbps.coerceIn(1, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS).toByte())
     var flags = 0
     if (preferHevc) flags = flags or CFG_FLAG_HEVC
     if (useVirtualDisplay || extendDisplay) {

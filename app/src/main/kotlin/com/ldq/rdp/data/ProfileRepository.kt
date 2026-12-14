@@ -281,7 +281,7 @@ class ProfileRepository(
                 if (it <= 0) 0 else it.coerceIn(100, 500)
               },
               codecMode = codecMode,
-              targetBitrateMbps = obj.optInt("targetBitrateMbps", 0).coerceIn(0, 100),
+              targetBitrateMbps = obj.optInt("targetBitrateMbps", 0).coerceIn(0, ConnectionProfile.MAX_STREAM_BITRATE_MBPS),
               transportMode = effectiveTransport,
               autoSwitchRelay = obj.optBoolean("autoSwitchRelay", true),
               aggressivePunch = obj.optBoolean("aggressivePunch", true),

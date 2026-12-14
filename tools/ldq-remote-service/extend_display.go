@@ -116,7 +116,7 @@ func EncodeExtendVideoConfigPacket(opts ExtendDisplayOptions, extraFlags byte) [
 		fps = 60
 	}
 	mbps := opts.BitrateMbps
-	if mbps < 1 || mbps > 80 {
+	if mbps < 1 || mbps > 200 {
 		mbps = 14
 	}
 	scale := opts.ScalePercent
@@ -645,7 +645,7 @@ func (m *ExtendDisplayManager) Update(opts ExtendDisplayOptions) (ExtendDisplayS
 		if opts.FPS >= 15 && opts.FPS <= 120 {
 			dst.FPS = opts.FPS
 		}
-		if opts.BitrateMbps >= 1 && opts.BitrateMbps <= 80 {
+		if opts.BitrateMbps >= 1 && opts.BitrateMbps <= 200 {
 			dst.BitrateMbps = opts.BitrateMbps
 		}
 		if opts.ScalePercent >= 100 && opts.ScalePercent <= 300 {

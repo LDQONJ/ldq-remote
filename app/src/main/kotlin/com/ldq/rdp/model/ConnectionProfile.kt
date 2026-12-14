@@ -1,6 +1,8 @@
 package com.ldq.rdp.model
 
 import java.util.UUID
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class CodecMode(val displayName: String, val shortLabel: String) {
   AVC420("AVC420 流畅", "AVC420"),
@@ -738,7 +740,28 @@ data class ConnectionProfile(
 
     val FPS_PRESETS: List<Int> = listOf(30, 60, 90, 120)
 
-    val BITRATE_PRESETS_MBPS: List<Int> = listOf(0, 2, 5, 15, 30, 60)
+    const val MAX_STREAM_BITRATE_MBPS: Int = 200
+
+    val BITRATE_PRESETS_MBPS: List<Int> = listOf(0, 2, 5, 15, 30, 60, 120, 200)
+
+    /**
+     * Maps target bitrate (1..200 Mbps) to normalized slider progress (0f..1f) using an inverse
+     * quadratic curve so lower bitrates occupy more track width ("slow first, then fast").
+     */
+    fun bitrateMbpsToSliderProgress(mbps: Int): Float {
+      val clamped = mbps.coerceIn(1, MAX_STREAM_BITRATE_MBPS)
+      val span = (MAX_STREAM_BITRATE_MBPS - 1).toDouble()
+      return sqrt((clamped - 1).toDouble() / span).toFloat().coerceIn(0f, 1f)
+    }
+
+    /**
+     * Maps normalized slider progress (0f..1f) back to target bitrate (1..200 Mbps).
+     */
+    fun sliderProgressToBitrateMbps(progress: Float): Int {
+      val f = progress.coerceIn(0f, 1f).toDouble()
+      val span = (MAX_STREAM_BITRATE_MBPS - 1).toDouble()
+      return (1.0 + span * f * f).roundToInt().coerceIn(1, MAX_STREAM_BITRATE_MBPS)
+    }
 
     private fun stripDefaultPortFromSpec(raw: String): String {
       val trimmed = raw.trim()

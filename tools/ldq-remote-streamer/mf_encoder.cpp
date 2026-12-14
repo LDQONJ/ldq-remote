@@ -122,7 +122,7 @@ bool MfEncoder::init(ID3D11Device* d3d11_device,
   width_ = std::max<uint32_t>(320, width & ~1U);
   height_ = std::max<uint32_t>(240, height & ~1U);
   fps_ = std::clamp<uint32_t>(fps, 15, 120);
-  bitrate_bps_ = std::clamp<uint32_t>(bitrate_bps, 500000, 100000000);
+  bitrate_bps_ = std::clamp<uint32_t>(bitrate_bps, 500000, 200000000);
   pending_idr_ = true;
 
   if (d3d11_device) {
@@ -422,12 +422,12 @@ bool should_skip_hardware_pass_mft(const std::string& friendly_name,
 
 void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
   if (!codec_api_) return;
-  ULONG clamped = std::clamp<uint32_t>(target_bps, 500000, 100000000);
+  ULONG clamped = std::clamp<uint32_t>(target_bps, 500000, 200000000);
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, clamped);
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, clamped);
   double pixel_scale = (static_cast<double>(width_) * static_cast<double>(height_)) / (1920.0 * 1080.0);
   double scale_root = std::sqrt(std::max(pixel_scale, 0.25));
-  ULONG max_vbv = std::clamp<ULONG>(static_cast<ULONG>(520000.0 * scale_root), 280000U, 900000U);
+  ULONG max_vbv = std::clamp<ULONG>(static_cast<ULONG>(520000.0 * scale_root), 280000U, 2000000U);
   // Keep VBV burst aligned with real-time transport pacing (~222ms of target bitrate)
   // while permitting tighter bursts when adapted below ~1.5 Mbps on congested links.
   ULONG vbv_bytes = std::clamp<ULONG>(clamped / 36U, 32000U, max_vbv);
@@ -545,7 +545,7 @@ bool MfEncoder::allocate_gpu_ring(ID3D11Device* d3d11_device) {
 }
 
 void MfEncoder::set_bitrate(uint32_t bitrate_bps) {
-  bitrate_bps_ = std::clamp<uint32_t>(bitrate_bps, 500000, 100000000);
+  bitrate_bps_ = std::clamp<uint32_t>(bitrate_bps, 500000, 200000000);
   apply_rate_control_limits(bitrate_bps_);
 }
 

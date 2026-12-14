@@ -385,7 +385,7 @@ class DirectStreamEngine(
       width = options.width,
       height = options.height,
       streamFps = options.fps.coerceIn(15, 120),
-      targetBitrateMbps = options.bitrateMbps.coerceIn(1, 80),
+      targetBitrateMbps = options.bitrateMbps.coerceIn(1, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS),
       streamScalePercent = options.scalePercent,
       useVirtualDisplay = true,
       privacyScreen = false,
@@ -2358,7 +2358,8 @@ class DirectStreamEngine(
   }
 
   private fun effectiveBitrateMbps(configuredMbps: Int): Int =
-    if (configuredMbps <= 0) DEFAULT_STREAM_BITRATE_MBPS else configuredMbps.coerceIn(1, 80)
+    if (configuredMbps <= 0) DEFAULT_STREAM_BITRATE_MBPS
+    else configuredMbps.coerceIn(1, com.ldq.rdp.model.ConnectionProfile.MAX_STREAM_BITRATE_MBPS)
 
   internal enum class VideoFrameGateAction {
     FEED,

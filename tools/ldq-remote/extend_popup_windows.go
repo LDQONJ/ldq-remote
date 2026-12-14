@@ -753,6 +753,9 @@ func buildExtendDetailMenuItems(category string, active *tunnel.ExtendActiveSess
 			{8, "高清 8M"},
 			{14, "超清 14M"},
 			{30, "原画 30M"},
+			{60, "60M"},
+			{120, "120M"},
+			{200, "200M"},
 		}
 		for _, b := range bitrates {
 			mbps := b.mbps

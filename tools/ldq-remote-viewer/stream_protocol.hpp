@@ -207,7 +207,7 @@ struct TunnelMetrics {
 };
 
 inline int effectiveBitrateMbps(int configuredMbps) {
-  return (configuredMbps <= 0) ? 15 : std::clamp(configuredMbps, 1, 80);
+  return (configuredMbps <= 0) ? 15 : std::clamp(configuredMbps, 1, 200);
 }
 
 inline void clampSymmetricStreamEnvelope(int rw, int rh, uint32_t& outW, uint32_t& outH) {
@@ -581,7 +581,7 @@ inline std::vector<uint8_t> encodeVideoConfig(
     clampSymmetricStreamEnvelope(static_cast<int>(width), static_cast<int>(height), cw, ch);
   }
   const uint8_t cfps = static_cast<uint8_t>(std::clamp(fps, 15, 120));
-  const uint8_t cbps = static_cast<uint8_t>(std::clamp(bitrateMbps, 1, 80));
+  const uint8_t cbps = static_cast<uint8_t>(std::clamp(bitrateMbps, 1, 200));
   const uint16_t cscale = (streamScalePercent <= 0) ? 0 : static_cast<uint16_t>(std::clamp(streamScalePercent, 100, 300));
   const bool effPriv = useVirtualDisplay && privacyScreen;
 

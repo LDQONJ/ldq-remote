@@ -1468,6 +1468,9 @@ int HudOverlay::evaluateSliderValueAt(int idx, int localX) const {
   int trackR = item.rc.right - thumbR;
   int span = max(1, trackR - trackL);
   float frac = std::clamp(static_cast<float>(localX - trackL) / static_cast<float>(span), 0.0f, 1.0f);
+  if (item.action == HitItem::Action::SET_STREAM_BITRATE_SLIDER) {
+    return hud_fmt::sliderFracToBitrateMbps(frac);
+  }
   int minVal = 1;
   int maxVal = max(minVal + 1, item.arg2);
   return std::clamp(
@@ -1531,7 +1534,7 @@ bool HudOverlay::clickPanelItemAtFractionForTest(const std::wstring& exactLabel,
   for (const auto& item : panelHits_) {
     if (item.label == exactLabel && item.enabled) {
       int cx = static_cast<int>(item.rc.left) +
-               static_cast<int>(std::lround(f * static_cast<float>(std::max<LONG>(0L, item.rc.right - item.rc.left))));
+               static_cast<int>(std::lround(f * static_cast<float>(std::max<LONG>(0L, item.rc.right - item.rc.left - 1))));
       int cy = (item.rc.top + item.rc.bottom) / 2;
       if (item.horizontalScroll) {
         int vpW = max(1, static_cast<int>(heroViewportRc_.right - heroViewportRc_.left));
@@ -2392,9 +2395,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         panelTexts_.push_back({{panelW_ - pad - cardPadX - scalePx(84, dpi), innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)}, brVal, 4, 1, true});
         innerY += scalePx(24, dpi);
 
-        // Android BITRATE_PRESETS_MBPS = {0, 2, 5, 15, 30, 60}
-        const struct { const wchar_t* label; int mbps; } kBrPresets[6] = {
-            {L"自动", 0}, {L"2M", 2}, {L"5M", 5}, {L"15M", 15}, {L"30M", 30}, {L"60M", 60},
+        // Synced with Android BITRATE_PRESETS_MBPS = {0, 2, 5, 15, 30, 60, 120, 200}
+        const struct { const wchar_t* label; int mbps; } kBrPresets[8] = {
+            {L"自动", 0}, {L"2M", 2}, {L"5M", 5}, {L"15M", 15}, {L"30M", 30}, {L"60M", 60}, {L"120M", 120}, {L"200M", 200},
         };
         int bx = pad + cardPadX;
         for (const auto& bp : kBrPresets) {
@@ -2420,8 +2423,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         slider.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + sliderH};
         slider.action = HitItem::Action::SET_STREAM_BITRATE_SLIDER;
         slider.style = HitItem::Style::SLIDER;
-        slider.arg1 = std::clamp(cfg_.targetBitrateMbps, 1, 100);
-        slider.arg2 = 100;
+        slider.arg1 = std::clamp(cfg_.targetBitrateMbps, 1, hud_fmt::kMaxStreamBitrateMbps);
+        slider.arg2 = hud_fmt::kMaxStreamBitrateMbps;
         slider.label = L"目标码率滑块";
         panelHits_.push_back(slider);
         innerY += sliderH + scalePx(10, dpi);
@@ -4363,9 +4366,11 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         float span = max(1.0f, trackR - trackL);
         int minVal = 1;
         int maxVal = max(minVal + 1, item.arg2);
-        float frac = std::clamp(
-            static_cast<float>(item.arg1 - minVal) / static_cast<float>(maxVal - minVal),
-            0.0f, 1.0f);
+        float frac = (item.action == HitItem::Action::SET_STREAM_BITRATE_SLIDER)
+            ? hud_fmt::bitrateMbpsToSliderFrac(item.arg1)
+            : std::clamp(
+                  static_cast<float>(item.arg1 - minVal) / static_cast<float>(maxVal - minVal),
+                  0.0f, 1.0f);
         float thumbX = trackL + frac * span;
 
         D2D1_RECT_F bgTrack{trackL, midY - trackH * 0.5f, trackR, midY + trackH * 0.5f};

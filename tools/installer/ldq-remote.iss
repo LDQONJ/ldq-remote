@@ -103,6 +103,112 @@ begin
   Result := VddNeedsRestart;
 end;
 
+function Win32GetCurrentProcessId: LongWord;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function Win32GetCurrentThreadId: LongWord;
+  external 'GetCurrentThreadId@kernel32.dll stdcall';
+function Win32GetModuleHandleNull(lpModuleName: LongWord): LongWord;
+  external 'GetModuleHandleW@kernel32.dll stdcall';
+function Win32GlobalFindAtom(lpString: string): Word;
+  external 'GlobalFindAtomW@kernel32.dll stdcall';
+function Win32MessageBox(hWnd: LongWord; lpText, lpCaption: string; uType: LongWord): Integer;
+  external 'MessageBoxW@user32.dll stdcall';
+
+function HasBrokenVclControlAtoms(var Detail: string): Boolean;
+var
+  Pid, Tid, HMod: LongWord;
+  CtrlAtomName, WinAtomName: string;
+  CtrlAtom, WinAtom: Word;
+begin
+  Pid := Win32GetCurrentProcessId();
+  Tid := Win32GetCurrentThreadId();
+  HMod := Win32GetModuleHandleNull(0);
+  CtrlAtomName := 'Delphi' + Format('%.8x', [Pid]);
+  WinAtomName := 'ControlOfs' + Format('%.8x%.8x', [HMod, Tid]);
+  CtrlAtom := Win32GlobalFindAtom(CtrlAtomName);
+  WinAtom := Win32GlobalFindAtom(WinAtomName);
+  Detail := CtrlAtomName + '=' + IntToStr(CtrlAtom) + ', ' + WinAtomName + '=' + IntToStr(WinAtom);
+  Result := (CtrlAtom = 0) or (WinAtom = 0);
+end;
+
+function GetAtomRetryCount: Integer;
+var
+  I: Integer;
+  P, Prefix: string;
+begin
+  Result := 0;
+  Prefix := '/LDQ-ATOM-RETRY=';
+  for I := 1 to ParamCount do
+  begin
+    P := ParamStr(I);
+    if Pos(Prefix, Uppercase(P)) = 1 then
+    begin
+      Result := StrToIntDef(Copy(P, Length(Prefix) + 1, Length(P) - Length(Prefix)), 0);
+      Exit;
+    end;
+  end;
+end;
+
+function BuildAtomRetryParams(NextRetry: Integer): string;
+var
+  I: Integer;
+  P: string;
+begin
+  Result := '';
+  for I := 1 to ParamCount do
+  begin
+    P := ParamStr(I);
+    if Pos('/LDQ-ATOM-RETRY=', Uppercase(P)) = 1 then
+      Continue;
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + AddQuotes(P);
+  end;
+  if Result <> '' then
+    Result := Result + ' ';
+  Result := Result + '/LDQ-ATOM-RETRY=' + IntToStr(NextRetry);
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Detail, RetryParams: string;
+  RetryCount, Rc, BoxRes: Integer;
+begin
+  Result := True;
+  if not HasBrokenVclControlAtoms(Detail) then
+    Exit;
+
+  Log('Detected broken VCL control atoms at startup: ' + Detail);
+  if WizardSilent then
+    Exit;
+
+  RetryCount := GetAtomRetryCount();
+  if RetryCount < 2 then
+  begin
+    Sleep(150);
+    RetryParams := BuildAtomRetryParams(RetryCount + 1);
+    if Exec(ExpandConstant('{srcexe}'), RetryParams, '', SW_SHOWNORMAL, ewNoWait, Rc) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  BoxRes := Win32MessageBox(
+    0,
+    '安装程序界面控件初始化异常（Windows 全局原子注册失败：' + Detail + '），继续运行会导致选项无法显示且按钮无响应。' + #13#10#13#10 +
+    '点击“重试”重新启动安装程序，或点击“取消”退出。',
+    'LDQ远程 安装程序',
+    $00010035
+  );
+  if BoxRes = 4 then
+  begin
+    RetryParams := BuildAtomRetryParams(0);
+    Exec(ExpandConstant('{srcexe}'), RetryParams, '', SW_SHOWNORMAL, ewNoWait, Rc);
+  end;
+  Result := False;
+end;
+
 function ExtractExePathFromCommandLine(const RawCmd: string): string;
 var
   S, LowerS: string;

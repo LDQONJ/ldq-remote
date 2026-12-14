@@ -1675,7 +1675,7 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(portrait.width, 1920)
         XCTAssertEqual(portrait.height, 3840)
 
-        // 2. CLI overrides after --stdin-init + swapCmdCtrl/enableCursorCache JSON persistence + 80 Mbps clamp.
+        // 2. CLI overrides after --stdin-init + swapCmdCtrl/enableCursorCache JSON persistence + 200 Mbps clamp + slow-then-fast slider curve.
         let stdinJson = """
         {
           "host": "10.0.0.8",
@@ -1694,7 +1694,7 @@ final class ViewerCoreTests: XCTestCase {
                 "--fps", "120",
                 "--no-hevc",
                 "--windowed",
-                "--bitrate", "99",
+                "--bitrate", "250",
             ],
             stdinData: Data(stdinJson.utf8)
         )
@@ -1703,7 +1703,14 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertFalse(opts.config.fullscreen)
         XCTAssertTrue(opts.config.swapCmdCtrl)
         XCTAssertFalse(opts.config.enableCursorCache)
-        XCTAssertEqual(opts.config.targetBitrateMbps, 80)
+        XCTAssertEqual(opts.config.targetBitrateMbps, 200)
+        XCTAssertEqual(hudSliderFractionToBitrateMbps(0.0), 1)
+        XCTAssertEqual(hudSliderFractionToBitrateMbps(1.0), 200)
+        let midMbps = hudSliderFractionToBitrateMbps(0.5)
+        XCTAssertTrue((45...55).contains(midMbps))
+        for mbps in 1...200 {
+            XCTAssertEqual(hudSliderFractionToBitrateMbps(hudBitrateMbpsToSliderFraction(mbps)), mbps)
+        }
 
         // 3. Video sequence gating with UInt32 wrap-around and trailing P-frame drop until IDR.
         var gate = ViewerVideoSequenceGate()

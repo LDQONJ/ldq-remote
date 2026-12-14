@@ -980,4 +980,25 @@ class DirectStreamProtocolTest {
     )
     assertEquals(0x00, numUp[2].toInt() and 0xFF)
   }
+
+  @Test
+  fun encodesUpTo200MbpsAndSliderUsesSlowThenFastCurve() {
+    val cfg200 = DirectStreamProtocol.encodeVideoConfig(
+      width = 2560,
+      height = 1440,
+      fps = 120,
+      bitrateMbps = 250,
+      preferHevc = true,
+    )
+    assertEquals(200, cfg200[5].toInt() and 0xFF)
+
+    assertEquals(1, com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(0f))
+    assertEquals(200, com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(1f))
+    val mid = com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(0.5f)
+    assertTrue("midpoint should be slow-first (~51 Mbps), got $mid", mid in 45..55)
+    for (mbps in 1..200) {
+      val p = com.ldq.rdp.model.ConnectionProfile.bitrateMbpsToSliderProgress(mbps)
+      assertEquals(mbps, com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(p))
+    }
+  }
 }
