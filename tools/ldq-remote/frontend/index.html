@@ -701,14 +701,27 @@
           </div>
         </div>
 
-        <label id="ddAllowControlRow" class="switch-row dd-perm-card hidden">
-          <div>
-            <div class="switch-title">允许该设备控制本机</div>
-            <div id="ddAllowControlDesc" class="switch-sub">关闭后对方仍可见本机在线，但无法发起远控或文件传输</div>
+        <div id="ddPermGroup" class="dd-perm-group hidden">
+          <label id="ddAllowControlRow" class="switch-row">
+            <div>
+              <div class="switch-title">允许该设备控制本机</div>
+              <div id="ddAllowControlDesc" class="switch-sub">关闭后对方仍可见本机在线，但无法发起远控、文件传输或端口映射</div>
+            </div>
+            <input id="ddAllowControlToggle" type="checkbox" />
+            <span class="slider-pill"></span>
+          </label>
+          <div id="ddAllowIdleAccessWrap" class="dd-perm-sub-wrap hidden">
+            <div class="dd-perm-divider"></div>
+            <label id="ddAllowIdleAccessRow" class="switch-row">
+              <div>
+                <div class="switch-title">允许未远控本机时查看文件或转发端口</div>
+                <div id="ddAllowIdleAccessDesc" class="switch-sub">关闭后仅在对方正在远控本机时可查看文件或转发端口</div>
+              </div>
+              <input id="ddAllowIdleAccessToggle" type="checkbox" />
+              <span class="slider-pill"></span>
+            </label>
           </div>
-          <input id="ddAllowControlToggle" type="checkbox" />
-          <span class="slider-pill"></span>
-        </label>
+        </div>
 
         <div id="ddTilesRow" class="dd-tiles-row">
           <button type="button" class="dd-tile" data-tile="DISPLAY">

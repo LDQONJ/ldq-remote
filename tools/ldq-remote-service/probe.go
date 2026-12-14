@@ -44,6 +44,7 @@ type HostProbeResult struct {
 	ScreenHeight      int                    `json:"screenHeight,omitempty"`
 	ActiveControllers []RemoteControllerInfo `json:"activeControllers,omitempty"`
 	ControlDenied     bool                   `json:"controlDenied,omitempty"`
+	IdleAccessDenied  bool                   `json:"idleAccessDenied,omitempty"`
 	PeerUnpaired      bool                   `json:"peerUnpaired,omitempty"`
 	PeerUnpairedAtMs  int64                  `json:"peerUnpairedAtMs,omitempty"`
 	PeerFP            string                 `json:"peerFingerprint,omitempty"`
@@ -327,6 +328,7 @@ func probeTunnelTargets(
 		ctrlStatusGen     uint64
 		activeControllers []RemoteControllerInfo
 		controlDenied     bool
+		idleAccessDenied  bool
 		peerPairedAtMs    int64
 		peerUnpaired      bool
 		peerUnpairedAtMs  int64
@@ -555,6 +557,7 @@ func probeTunnelTargets(
 				r.ActiveControllers = append([]RemoteControllerInfo(nil), qm.activeControllers...)
 			}
 			r.ControlDenied = qm.controlDenied
+			r.IdleAccessDenied = qm.controlDenied || qm.idleAccessDenied
 			r.PeerFP = qm.peerFP
 			r.ServerAddrs = append([]string(nil), qm.serverAddrs...)
 			r.RelayServers = append([]RelayServerEntry(nil), qm.relayEntries...)
@@ -571,7 +574,7 @@ func probeTunnelTargets(
 		}
 	}
 
-	applyDecodedCtrlStatusLocked := func(qm *queryMeta, gen uint64, metaOS string, sw, sh int, ctrls []RemoteControllerInfo, deniedShortFPs []string, revoked []RevokedClientRecord, overwriteHostOS bool) {
+	applyDecodedCtrlStatusLocked := func(qm *queryMeta, gen uint64, metaOS string, sw, sh int, ctrls []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord, overwriteHostOS bool) {
 		if qm == nil {
 			return
 		}
@@ -593,6 +596,7 @@ func probeTunnelTargets(
 		qm.ctrlStatusGen = gen
 		qm.activeControllers = ctrls
 		denied := false
+		idleDenied := false
 		if cliShortFP != "" {
 			for _, fp := range deniedShortFPs {
 				if normalizeShortStatusFP(fp) == cliShortFP {
@@ -600,8 +604,15 @@ func probeTunnelTargets(
 					break
 				}
 			}
+			for _, fp := range idleDeniedShortFPs {
+				if normalizeShortStatusFP(fp) == cliShortFP {
+					idleDenied = true
+					break
+				}
+			}
 		}
 		qm.controlDenied = denied
+		qm.idleAccessDenied = denied || idleDenied
 		if sw > 0 && sh > 0 {
 			qm.screenW = sw
 			qm.screenH = sh
@@ -734,17 +745,18 @@ func probeTunnelTargets(
 				return
 			}
 			var (
-				lanCtrlGen     uint64
-				lanCtrlOS      string
-				lanCtrlSW      int
-				lanCtrlSH      int
-				lanCtrls       []RemoteControllerInfo
-				lanCtrlDenied  []string
-				lanCtrlRevoked []RevokedClientRecord
-				lanCtrlDecOk   bool
+				lanCtrlGen        uint64
+				lanCtrlOS         string
+				lanCtrlSW         int
+				lanCtrlSH         int
+				lanCtrls          []RemoteControllerInfo
+				lanCtrlDenied     []string
+				lanCtrlIdleDenied []string
+				lanCtrlRevoked    []RevokedClientRecord
+				lanCtrlDecOk      bool
 			)
 			if pkt.CtrlStatusBlob != "" && offerFP != "" && qm.token != "" {
-				if gen, metaOS, updating, sw, sh, ctrls, denied, revoked, decOk := OpenHostControlStatusFullWithScreenDeniedAndRevoked(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk {
+				if gen, metaOS, updating, sw, sh, ctrls, denied, idleDenied, revoked, decOk := OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(qm.room, offerFP, qm.token, pkt.CtrlStatusBlob); decOk {
 					if updating {
 						stateMu.Unlock()
 						return
@@ -755,6 +767,7 @@ func probeTunnelTargets(
 					lanCtrlSH = sh
 					lanCtrls = ctrls
 					lanCtrlDenied = denied
+					lanCtrlIdleDenied = idleDenied
 					lanCtrlRevoked = revoked
 					lanCtrlDecOk = true
 				}
@@ -762,7 +775,7 @@ func probeTunnelTargets(
 			isTombstoneOnlyOffer := !pkt.Online && len(pkt.LocalAddrs) == 0
 			if isTombstoneOnlyOffer {
 				if lanCtrlDecOk {
-					applyDecodedCtrlStatusLocked(qm, lanCtrlGen, lanCtrlOS, lanCtrlSW, lanCtrlSH, lanCtrls, lanCtrlDenied, lanCtrlRevoked, true)
+					applyDecodedCtrlStatusLocked(qm, lanCtrlGen, lanCtrlOS, lanCtrlSW, lanCtrlSH, lanCtrls, lanCtrlDenied, lanCtrlIdleDenied, lanCtrlRevoked, true)
 				}
 				if qm.peerUnpaired {
 					finalizeLocked(qm, true)
@@ -804,7 +817,7 @@ func probeTunnelTargets(
 				qm.hostOS = hos
 			}
 			if lanCtrlDecOk {
-				applyDecodedCtrlStatusLocked(qm, lanCtrlGen, lanCtrlOS, lanCtrlSW, lanCtrlSH, lanCtrls, lanCtrlDenied, lanCtrlRevoked, true)
+				applyDecodedCtrlStatusLocked(qm, lanCtrlGen, lanCtrlOS, lanCtrlSW, lanCtrlSH, lanCtrls, lanCtrlDenied, lanCtrlIdleDenied, lanCtrlRevoked, true)
 			}
 			if qm.peerUnpaired {
 				finalizeLocked(qm, true)
@@ -954,17 +967,18 @@ func probeTunnelTargets(
 			targetHostFP = qm.expectedFP
 		}
 		var (
-			ctrlGen     uint64
-			ctrlMetaOS  string
-			ctrlSW      int
-			ctrlSH      int
-			ctrlList    []RemoteControllerInfo
-			ctrlDenied  []string
-			ctrlRevoked []RevokedClientRecord
-			ctrlDecOk   bool
+			ctrlGen        uint64
+			ctrlMetaOS     string
+			ctrlSW         int
+			ctrlSH         int
+			ctrlList       []RemoteControllerInfo
+			ctrlDenied     []string
+			ctrlIdleDenied []string
+			ctrlRevoked    []RevokedClientRecord
+			ctrlDecOk      bool
 		)
 		if online && pkt.CtrlStatusBlob != "" && targetHostFP != "" && qm.token != "" {
-			if gen, metaOS, updating, sw, sh, ctrls, denied, revoked, decOk := OpenHostControlStatusFullWithScreenDeniedAndRevoked(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk {
+			if gen, metaOS, updating, sw, sh, ctrls, denied, idleDenied, revoked, decOk := OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(qm.room, targetHostFP, qm.token, pkt.CtrlStatusBlob); decOk {
 				if updating {
 					online = false
 				} else {
@@ -974,6 +988,7 @@ func probeTunnelTargets(
 					ctrlSH = sh
 					ctrlList = ctrls
 					ctrlDenied = denied
+					ctrlIdleDenied = idleDenied
 					ctrlRevoked = revoked
 					ctrlDecOk = true
 				}
@@ -1042,7 +1057,7 @@ func probeTunnelTargets(
 			qm.peerFP = normPeer
 		}
 		if ctrlDecOk {
-			applyDecodedCtrlStatusLocked(qm, ctrlGen, ctrlMetaOS, ctrlSW, ctrlSH, ctrlList, ctrlDenied, ctrlRevoked, false)
+			applyDecodedCtrlStatusLocked(qm, ctrlGen, ctrlMetaOS, ctrlSW, ctrlSH, ctrlList, ctrlDenied, ctrlIdleDenied, ctrlRevoked, false)
 			if qm.peerUnpaired {
 				finalizeLocked(qm, true)
 				stateMu.Unlock()

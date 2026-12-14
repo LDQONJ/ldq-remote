@@ -81,21 +81,23 @@ class ShareSendHelpersTest {
     val offline = ConnectionProfile(id = "offline", name = "Offline", host = "127.0.0.1", tunnelRoom = "r1", transportMode = TransportMode.P2P_FIRST)
     val unknown = ConnectionProfile(id = "unknown", name = "Unknown", host = "127.0.0.1", tunnelRoom = "r2", transportMode = TransportMode.P2P_FIRST)
     val denied = ConnectionProfile(id = "denied", name = "Denied", host = "127.0.0.1", tunnelRoom = "r3", transportMode = TransportMode.P2P_FIRST)
+    val idleDenied = ConnectionProfile(id = "idle_denied", name = "IdleDenied", host = "127.0.0.1", tunnelRoom = "r6", transportMode = TransportMode.P2P_FIRST)
     val online = ConnectionProfile(id = "online", name = "Online", host = "127.0.0.1", tunnelRoom = "r4", transportMode = TransportMode.P2P_FIRST)
     val live = ConnectionProfile(id = "live", name = "Live", host = "127.0.0.1", tunnelRoom = "r5", transportMode = TransportMode.P2P_FIRST)
 
     val sorted = sortProfilesForQuickShare(
-      profiles = listOf(direct, offline, unknown, denied, online, live),
+      profiles = listOf(direct, offline, unknown, denied, idleDenied, online, live),
       liveSessionIds = setOf("live"),
       hostStatuses = mapOf(
         "offline" to HostProbeStatus(profileId = "offline", online = false, probed = true),
         "denied" to HostProbeStatus(profileId = "denied", online = true, probed = true, controlDenied = true),
+        "idle_denied" to HostProbeStatus(profileId = "idle_denied", online = true, probed = true, idleAccessDenied = true),
         "online" to HostProbeStatus(profileId = "online", online = true, probed = true),
       ),
     )
 
     assertEquals(
-      listOf("live", "online", "denied", "unknown", "offline", "direct"),
+      listOf("live", "online", "denied", "idle_denied", "unknown", "offline", "direct"),
       sorted.map { it.id },
     )
   }

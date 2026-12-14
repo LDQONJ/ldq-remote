@@ -320,6 +320,9 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	if a.isProfileControlDenied(id) {
 		return RemoteClientSnapshot{}, errors.New("对方未允许你控制此设备")
 	}
+	if a.isProfileIdleAccessDenied(id) {
+		return RemoteClientSnapshot{}, errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
+	}
 
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
@@ -512,7 +515,9 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 		if sess != nil {
 			st := sess.Status()
 			if strings.EqualFold(st.SessionEndedReason, tunnel.SessionEndedReasonControlDenied) ||
-				a.isProfileControlDenied(profile.ID) {
+				strings.EqualFold(st.SessionEndedReason, tunnel.SessionEndedReasonIdleAccessDenied) ||
+				a.isProfileControlDenied(profile.ID) ||
+				a.isProfileIdleAccessDenied(profile.ID) {
 				a.clientMu.Lock()
 				if a.standalonePortForwards[profile.ID] == spf {
 					a.detachStandalonePortForwardLocked(profile.ID)
@@ -591,7 +596,7 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 		fwdHub = spf.fwdHub
 		a.clientMu.Unlock()
 
-		if a.isProfileControlDenied(curProf.ID) {
+		if a.isProfileControlDenied(curProf.ID) || a.isProfileIdleAccessDenied(curProf.ID) {
 			a.clientMu.Lock()
 			if a.standalonePortForwards[curProf.ID] == spf {
 				a.detachStandalonePortForwardLocked(curProf.ID)

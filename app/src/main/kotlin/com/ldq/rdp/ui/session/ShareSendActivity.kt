@@ -1035,8 +1035,9 @@ private fun QuickShareDeviceCard(
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
   val controlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
+  val idleAccessDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true || probeStatus?.idleAccessDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
-  val clickable = supportsStandaloneFile && !controlDenied
+  val clickable = supportsStandaloneFile && !controlDenied && !idleAccessDenied
 
   val palette = LocalLdqPalette.current
   val cardBg = if (isOffline || !supportsStandaloneFile) palette.cardOfflineBg else SurfaceBase
@@ -1123,6 +1124,12 @@ private fun QuickShareDeviceCard(
             } else if (controlDenied) {
               MinimalTag(
                 text = "未允许控制",
+                textColor = StatusWarning,
+                tinted = true,
+              )
+            } else if (idleAccessDenied) {
+              MinimalTag(
+                text = "需先远控",
                 textColor = StatusWarning,
                 tinted = true,
               )
@@ -1553,11 +1560,12 @@ internal fun sortProfilesForQuickShare(
           val isOnline = isLive || (status?.online == true)
           val isProbed = isLive || (status?.probed == true)
           val controlDenied = !isLive && isOnline && (status?.controlDenied == true)
+          val idleAccessDenied = !isLive && isOnline && (status?.controlDenied == true || status?.idleAccessDenied == true)
           when {
             !supports -> 5
             isLive -> 0
-            isOnline && !controlDenied -> 1
-            isOnline && controlDenied -> 2
+            isOnline && !controlDenied && !idleAccessDenied -> 1
+            isOnline -> 2
             !isProbed -> 3
             else -> 4
           }

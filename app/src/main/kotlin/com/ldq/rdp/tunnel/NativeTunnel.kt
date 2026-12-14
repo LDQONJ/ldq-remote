@@ -78,6 +78,10 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeHostSetClientControlOfflineJson(stateDir: String, fp: String, allowed: Boolean): String
 
+  @JvmStatic external fun nativeHostSetClientIdleAccessJson(handle: Long, fp: String, allowed: Boolean): String
+
+  @JvmStatic external fun nativeHostSetClientIdleAccessOfflineJson(stateDir: String, fp: String, allowed: Boolean): String
+
   @JvmStatic external fun nativeHostUnpinClientOfflineJson(stateDir: String, fp: String): String
 
   @JvmStatic external fun nativeHostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String

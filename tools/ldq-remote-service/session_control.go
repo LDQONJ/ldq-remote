@@ -43,6 +43,7 @@ type hostControlStatusWire struct {
 	SH int                    `json:"sh,omitempty"`
 	S  []RemoteControllerInfo `json:"s"`
 	D  []string               `json:"d,omitempty"`
+	ID []string               `json:"id,omitempty"`
 	R  []revokedClientWire    `json:"r,omitempty"`
 }
 
@@ -115,6 +116,12 @@ func ctrlStatusWireFits(plainLen int) bool {
 // SealHostControlStatusFullWithScreenDeniedAndRevoked end-to-end encrypts host OS metadata, shutdown-updating status,
 // physical screen dimensions, active controller list, denied client short fingerprints, and unpair tombstones.
 func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, revoked []RevokedClientRecord) string {
+	return SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken, gen, hostOS, updating, screenW, screenH, controllers, deniedShortFPs, nil, revoked)
+}
+
+// SealHostControlStatusFullWithScreenDeniedIdleAndRevoked end-to-end encrypts host OS metadata, shutdown-updating status,
+// physical screen dimensions, active controller list, denied client short fingerprints, idle file/port denied short fingerprints, and unpair tombstones.
+func SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
@@ -158,6 +165,22 @@ func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 			cleanDenied = append(cleanDenied, shortFP)
 		}
 	}
+	var cleanIdleDenied []string
+	if len(idleDeniedShortFPs) > 0 {
+		seen := make(map[string]struct{}, len(idleDeniedShortFPs))
+		cleanIdleDenied = make([]string, 0, len(idleDeniedShortFPs))
+		for _, fp := range idleDeniedShortFPs {
+			shortFP := normalizeShortStatusFP(fp)
+			if shortFP == "" {
+				continue
+			}
+			if _, ok := seen[shortFP]; ok {
+				continue
+			}
+			seen[shortFP] = struct{}{}
+			cleanIdleDenied = append(cleanIdleDenied, shortFP)
+		}
+	}
 	var cleanRevoked []revokedClientWire
 	if len(revoked) > 0 {
 		byShort := make(map[string]int64, len(revoked))
@@ -184,7 +207,7 @@ func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 		}
 	}
 
-	marshalWire := func(ctrls []RemoteControllerInfo, denied []string, rev []revokedClientWire) ([]byte, error) {
+	marshalWire := func(ctrls []RemoteControllerInfo, denied []string, idleDenied []string, rev []revokedClientWire) ([]byte, error) {
 		return json.Marshal(hostControlStatusWire{
 			V:  1,
 			G:  gen,
@@ -194,30 +217,38 @@ func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 			SH: screenH,
 			S:  ctrls,
 			D:  denied,
+			ID: idleDenied,
 			R:  rev,
 		})
 	}
-	rawJSON, err := marshalWire(trimmed, cleanDenied, cleanRevoked)
+	rawJSON, err := marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
 	if err != nil {
 		return ""
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+		if err != nil {
+			return ""
+		}
+	}
+	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanIdleDenied) > 0 {
+		cleanIdleDenied = cleanIdleDenied[:len(cleanIdleDenied)-1]
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
 		if err != nil {
 			return ""
 		}
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanDenied) > 0 {
 		cleanDenied = cleanDenied[:len(cleanDenied)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
 		if err != nil {
 			return ""
 		}
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanRevoked) > 0 {
 		cleanRevoked = cleanRevoked[:len(cleanRevoked)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
 		if err != nil {
 			return ""
 		}
@@ -286,28 +317,35 @@ func OpenHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken, blob 
 // OpenHostControlStatusFullWithScreenDeniedAndRevoked decrypts an opaque CtrlStatusBlob and returns host metadata,
 // screen dimensions, active controllers, denied client short fingerprints, and unpair tombstones.
 func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, revoked []RevokedClientRecord, ok bool) {
+	g, hos, upd, sw, sh, ctrls, denied, _, rev, decOk := OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken, blob)
+	return g, hos, upd, sw, sh, ctrls, denied, rev, decOk
+}
+
+// OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked decrypts an opaque CtrlStatusBlob and returns host metadata,
+// screen dimensions, active controllers, denied client short fingerprints, idle file/port denied short fingerprints, and unpair tombstones.
+func OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	wire, err := base64.RawStdEncoding.Strict().DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", false, 0, 0, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -337,6 +375,15 @@ func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 			}
 		}
 	}
+	var idleDeniedOut []string
+	if len(payload.ID) > 0 {
+		idleDeniedOut = make([]string, 0, len(payload.ID))
+		for _, fp := range payload.ID {
+			if clean := normalizeShortStatusFP(fp); clean != "" {
+				idleDeniedOut = append(idleDeniedOut, clean)
+			}
+		}
+	}
 	var revokedOut []RevokedClientRecord
 	if len(payload.R) > 0 {
 		revokedOut = make([]RevokedClientRecord, 0, len(payload.R))
@@ -354,7 +401,7 @@ func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 	if sw <= 0 || sh <= 0 {
 		sw, sh = 0, 0
 	}
-	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, revokedOut, true
+	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, idleDeniedOut, revokedOut, true
 }
 
 func minInt(a, b int) int {

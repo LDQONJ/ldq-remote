@@ -1892,6 +1892,7 @@ func (a *App) upsertProfileFromPairedPeerHost(peerHost *tunnel.PeerHostDescripto
 	cur.ScreenHeight = norm.ScreenHeight
 	cur.WallpaperHash = firstNonEmptyStr(norm.WallpaperHash, cur.WallpaperHash)
 	cur.ControlDenied = !peerAllowControl
+	cur.IdleAccessDenied = !peerAllowControl
 	a.hostStatuses[prof.ID] = cur
 	a.hostStateMu.Unlock()
 	return prof, true
@@ -1906,6 +1907,17 @@ func (a *App) isProfileControlDenied(profileID string) bool {
 	defer a.hostStateMu.Unlock()
 	st, ok := a.hostStatuses[id]
 	return ok && st.Online && st.ControlDenied
+}
+
+func (a *App) isProfileIdleAccessDenied(profileID string) bool {
+	id := strings.TrimSpace(profileID)
+	if id == "" {
+		return false
+	}
+	a.hostStateMu.Lock()
+	defer a.hostStateMu.Unlock()
+	st, ok := a.hostStatuses[id]
+	return ok && st.Online && (st.ControlDenied || st.IdleAccessDenied)
 }
 
 func (a *App) localHostFingerprintBestEffort(stateDir string) string {
@@ -3202,6 +3214,8 @@ func normalizeDesktopSessionEndedReason(reason string) string {
 		return tunnel.SessionEndedReasonHostLocked
 	case tunnel.SessionEndedReasonControlDenied:
 		return tunnel.SessionEndedReasonControlDenied
+	case tunnel.SessionEndedReasonIdleAccessDenied:
+		return tunnel.SessionEndedReasonIdleAccessDenied
 	case tunnel.SessionEndedReasonPeerUnpaired:
 		return tunnel.SessionEndedReasonPeerUnpaired
 	default:
@@ -3237,6 +3251,8 @@ func formatDesktopSessionEndedNotice(reason, by string) string {
 			return fmt.Sprintf("%s 未允许你控制此设备", cleanBy)
 		}
 		return "对方未允许你控制此设备"
+	case tunnel.SessionEndedReasonIdleAccessDenied:
+		return "对方未开启“允许未远控本机时查看文件或转发端口”"
 	case tunnel.SessionEndedReasonPeerUnpaired:
 		if cleanBy != "" {
 			return fmt.Sprintf("%s 已解除与本机的配对，连接已断开", cleanBy)

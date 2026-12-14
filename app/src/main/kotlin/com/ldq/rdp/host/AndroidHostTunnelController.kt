@@ -343,6 +343,15 @@ internal object AndroidHostTunnelController {
     )
   }
 
+  fun setClientIdleAccessAllowedNow(context: Context?, fp: String, allowed: Boolean) {
+    executeTrustedClientMutation(
+      context = context,
+      errFallback = "设置文件与端口权限失败",
+      onlineCall = { h -> tunnelManager.hostSetClientIdleAccess(h, fp, allowed) },
+      offlineCall = { dir -> tunnelManager.hostSetClientIdleAccessOffline(dir, fp, allowed) },
+    )
+  }
+
   fun refreshTrustedClientsNow(context: Context) {
     val h = currentHandle()
     if (h > 0L) return
@@ -856,6 +865,7 @@ internal object AndroidHostTunnelController {
           screenHeight = peerHost.screenHeight,
           wallpaperHash = peerHost.wallpaperHash.ifBlank { cur.wallpaperHash },
           controlDenied = true,
+          idleAccessDenied = true,
         )
         repo.saveCachedHostStatuses(cached, fp)
       }

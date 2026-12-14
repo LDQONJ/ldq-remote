@@ -343,6 +343,12 @@ object AndroidHostCoordinator {
     ioScope.launch { AndroidHostTunnelController.setClientControlAllowedNow(appCtx, fp, allowed) }
   }
 
+  fun setClientIdleAccessAllowed(context: Context, fp: String, allowed: Boolean) {
+    val appCtx = context.applicationContext
+    initialize(appCtx)
+    ioScope.launch { AndroidHostTunnelController.setClientIdleAccessAllowedNow(appCtx, fp, allowed) }
+  }
+
   fun refreshTrustedClients(context: Context) {
     val appCtx = context.applicationContext
     ioScope.launch { AndroidHostTunnelController.refreshTrustedClientsNow(appCtx) }

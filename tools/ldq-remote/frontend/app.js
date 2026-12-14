@@ -579,6 +579,10 @@ function isProfileControlDenied(p, st, isActiveHost = false) {
   return !isActiveHost && Boolean(st?.online) && Boolean(st?.controlDenied);
 }
 
+function isProfileIdleAccessDenied(p, st, isActiveHost = false) {
+  return !isActiveHost && Boolean(st?.online) && (Boolean(st?.controlDenied) || Boolean(st?.idleAccessDenied));
+}
+
 async function setPeerControlAllowed(fp, allowed, controlEl = null) {
   const api = appApi();
   if (!api || !api.SetClientControlAllowed) return;
@@ -593,6 +597,34 @@ async function setPeerControlAllowed(fp, allowed, controlEl = null) {
       renderRemoteClientUI(currentClientSnap);
     }
     showToast(allowed ? "已允许该设备控制本机" : "已禁止该设备控制本机");
+  } catch (err) {
+    if (controlEl && "checked" in controlEl) {
+      controlEl.checked = !allowed;
+    }
+    showToast(`权限设置失败：${err?.message || err}`, true);
+  } finally {
+    if (controlEl) controlEl.disabled = false;
+  }
+}
+
+async function setPeerIdleAccessAllowed(fp, allowed, controlEl = null) {
+  const api = appApi();
+  if (!api || !api.SetClientIdleAccessAllowed) return;
+  if (controlEl) controlEl.disabled = true;
+  try {
+    const nextSnap = await api.SetClientIdleAccessAllowed(fp, Boolean(allowed));
+    currentSnapshot = nextSnap;
+    syncFormFromSnapshot(nextSnap);
+    renderStatusOverview(nextSnap);
+    if (currentClientSnap) {
+      lastRemoteHostsRenderKey = null;
+      renderRemoteClientUI(currentClientSnap);
+    }
+    showToast(
+      allowed
+        ? "已允许未远控本机时查看文件或转发端口"
+        : "已限制仅在远控本机时可查看文件或转发端口"
+    );
   } catch (err) {
     if (controlEl && "checked" in controlEl) {
       controlEl.checked = !allowed;
@@ -705,6 +737,15 @@ function renderClients(clients) {
     permBtn.textContent = item.controlDenied ? "允许控制本机" : "禁止控制本机";
     permBtn.onclick = () => setPeerControlAllowed(item.fingerprint, Boolean(item.controlDenied), permBtn);
 
+    let idlePermBtn = null;
+    if (!item.controlDenied) {
+      idlePermBtn = document.createElement("button");
+      idlePermBtn.className = `btn btn-xs ${item.idleAccessDenied ? "btn-primary" : "btn-outline"}`;
+      idlePermBtn.textContent = item.idleAccessDenied ? "允许未远控文件/端口" : "仅远控时文件/端口";
+      idlePermBtn.title = "是否允许未远控本机时查看文件或转发端口";
+      idlePermBtn.onclick = () => setPeerIdleAccessAllowed(item.fingerprint, Boolean(item.idleAccessDenied), idlePermBtn);
+    }
+
     const renameBtn = document.createElement("button");
     renameBtn.className = "btn btn-xs btn-outline";
     renameBtn.textContent = "编辑";
@@ -729,6 +770,9 @@ function renderClients(clients) {
     };
 
     actions.appendChild(permBtn);
+    if (idlePermBtn) {
+      actions.appendChild(idlePermBtn);
+    }
     actions.appendChild(renameBtn);
     actions.appendChild(rmBtn);
     row.appendChild(leftWrap);
@@ -2959,6 +3003,10 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
     showToast("对方未允许你控制此设备", true);
     return;
   }
+  if (isProfileIdleAccessDenied(p, st, isActiveHost)) {
+    showToast("对方未开启“允许未远控本机时查看文件或转发端口”", true);
+    return;
+  }
 
   const runAction = async () => {
     opts.onBusyChange?.(true);
@@ -3150,26 +3198,46 @@ function renderDeviceDetailCard() {
   if (resVal) resVal.textContent = formatDetailResolutionAndFps(p, st);
   if (connVal) connVal.textContent = formatDetailTransportLabel(p, st);
 
-  const allowCtrlRow = document.getElementById("ddAllowControlRow");
+  const permGroup = document.getElementById("ddPermGroup");
   const allowCtrlToggle = document.getElementById("ddAllowControlToggle");
-  if (allowCtrlRow && allowCtrlToggle) {
+  const allowIdleWrap = document.getElementById("ddAllowIdleAccessWrap");
+  const allowIdleToggle = document.getElementById("ddAllowIdleAccessToggle");
+  if (permGroup && allowCtrlToggle) {
     const { matchedByProfileId } = computeUnifiedClientMatches(
       currentClientSnap?.profiles || [],
       currentSnapshot?.authorizedClients || []
     );
     const matchedAuth = matchedByProfileId.get(p.id) || null;
-    allowCtrlRow.classList.toggle("hidden", !matchedAuth);
+    permGroup.classList.toggle("hidden", !matchedAuth);
     if (matchedAuth) {
-      allowCtrlToggle.checked = !matchedAuth.controlDenied;
+      const ctrlAllowed = !matchedAuth.controlDenied;
+      allowCtrlToggle.checked = ctrlAllowed;
       allowCtrlToggle.disabled = isConnecting || ddFileConnecting;
       allowCtrlToggle.onchange = (ev) => setPeerControlAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowCtrlToggle);
+      if (allowIdleWrap && allowIdleToggle) {
+        allowIdleWrap.classList.toggle("hidden", !ctrlAllowed);
+        if (ctrlAllowed) {
+          allowIdleToggle.checked = !matchedAuth.idleAccessDenied;
+          allowIdleToggle.disabled = isConnecting || ddFileConnecting;
+          allowIdleToggle.onchange = (ev) => setPeerIdleAccessAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowIdleToggle);
+        } else {
+          allowIdleToggle.checked = false;
+          allowIdleToggle.onchange = null;
+        }
+      }
     } else {
       allowCtrlToggle.onchange = null;
+      if (allowIdleWrap && allowIdleToggle) {
+        allowIdleWrap.classList.add("hidden");
+        allowIdleToggle.checked = false;
+        allowIdleToggle.onchange = null;
+      }
     }
   }
 
+  const idleAccessDenied = isProfileIdleAccessDenied(p, st, isActiveHost);
   const canFileBase = canOpenStandaloneFileTransferForProfile(p);
-  const canFile = heroEnabled && canFileBase && !controlDenied;
+  const canFile = heroEnabled && canFileBase && !controlDenied && !idleAccessDenied;
   const pfEntry = findStandalonePortForward(p.id);
   const pfDot = document.getElementById("ddPortForwardDot");
   if (pfDot) {
@@ -3183,6 +3251,8 @@ function renderDeviceDetailCard() {
         tileBtn.title = "IP 直连模式不支持文件传输";
       } else if (controlDenied) {
         tileBtn.title = "对方未允许控制，无法打开文件传输";
+      } else if (idleAccessDenied) {
+        tileBtn.title = "对方未开启“允许未远控本机时查看文件或转发端口”";
       } else if (!heroEnabled) {
         tileBtn.title = isProbingNow ? "正在检测在线状态" : "设备离线，无法打开文件传输";
       } else {
@@ -3220,6 +3290,10 @@ async function openDeviceFileTransferFromCard() {
   const st = currentClientSnap?.hostStatuses?.[p.id];
   if (isProfileControlDenied(p, st, isActiveHost)) {
     showToast("对方未允许你控制此设备", true);
+    return;
+  }
+  if (isProfileIdleAccessDenied(p, st, isActiveHost)) {
+    showToast("对方未开启“允许未远控本机时查看文件或转发端口”", true);
     return;
   }
   if (!canOpenStandaloneFileTransferForProfile(p)) {
@@ -3976,6 +4050,7 @@ function renderPortForwardModal(preserveEditor = false) {
   const rcSess = findActiveSessionByProfileId(p.id);
   const st = currentClientSnap?.hostStatuses?.[p.id] || null;
   const controlDenied = isProfileControlDenied(p, st, Boolean(rcSess));
+  const idleAccessDenied = isProfileIdleAccessDenied(p, st, false);
   const isDirectTcp = p.transportMode === "DIRECT_TCP";
 
   const titleEl = document.getElementById("pfModalTitle");
@@ -3997,13 +4072,15 @@ function renderPortForwardModal(preserveEditor = false) {
   const swSub = document.getElementById("pfStandaloneSwitchDesc");
   if (sw) {
     sw.checked = Boolean(pfEntry);
-    sw.disabled = pfStandalonePending || pfSavingRules || isDirectTcp || (controlDenied && !pfEntry);
+    sw.disabled = pfStandalonePending || pfSavingRules || isDirectTcp || ((controlDenied || idleAccessDenied) && !pfEntry);
   }
   if (swSub) {
     if (isDirectTcp) {
       swSub.textContent = "IP 直连模式未使用加密隧道，无法开启独立端口映射";
     } else if (controlDenied && !pfEntry) {
       swSub.textContent = "对方未允许你控制此设备，无法建立端口映射隧道";
+    } else if (idleAccessDenied && !pfEntry) {
+      swSub.textContent = "对方未开启“允许未远控本机时查看文件或转发端口”，无法开启独立端口映射";
     } else if (pfEntry) {
       swSub.textContent = "已开启：端口映射正在独立通道运行，多设备可同时开启，远控断开也不会中断";
     } else {
@@ -4230,7 +4307,7 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     activeIds: Array.from(activeIdSet).sort(),
     hostStatuses: hostStatuses || {},
     wallpapers: wallpapers || {},
-    authPerms: Array.from(matchedByProfileId.entries()).map(([pid, a]) => `${pid}:${Boolean(a.controlDenied)}`),
+    authPerms: Array.from(matchedByProfileId.entries()).map(([pid, a]) => `${pid}:${Boolean(a.controlDenied)}:${Boolean(a.idleAccessDenied)}`),
   });
   if (renderKey === lastRemoteHostsRenderKey) {
     return;

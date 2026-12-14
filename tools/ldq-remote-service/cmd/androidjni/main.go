@@ -1254,6 +1254,16 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientControlOfflineJson(
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "set_control", fromJString(env, jfp), "", jallowed != 0))
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jfp C.jstring, jallowed C.jboolean) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(int64(jhandle), "", "set_idle_access", fromJString(env, jfp), "", jallowed != 0))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessOfflineJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring, jallowed C.jboolean) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "set_idle_access", fromJString(env, jfp), "", jallowed != 0))
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring) C.jstring {
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "unpin", fromJString(env, jfp), "", false))
@@ -1323,6 +1333,11 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 				changed = entry.svc.RenameClient(fp, name)
 			case "set_control":
 				changed = entry.svc.SetClientControlAllowed(fp, allowed)
+			case "set_idle_access":
+				if allowed && !entry.svc.TrustedClientsHasControl(fp) {
+					return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
+				}
+				changed = entry.svc.SetClientIdleAccessAllowed(fp, allowed)
 			case "list":
 				changed = false
 			}
@@ -1353,6 +1368,11 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 		changed = store.Rename(fp, name)
 	case "set_control":
 		changed = store.SetControlAllowed(fp, allowed)
+	case "set_idle_access":
+		if allowed && !store.IsControlAllowed(fp) {
+			return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
+		}
+		changed = store.SetIdleAccessAllowed(fp, allowed)
 	case "list":
 		changed = false
 	default:

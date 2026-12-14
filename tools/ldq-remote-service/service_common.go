@@ -400,6 +400,27 @@ func executeServiceSetClientControl(cfg ServiceConfig, activeHost *HostService, 
 	return true, ""
 }
 
+func executeServiceSetClientIdleAccess(cfg ServiceConfig, activeHost *HostService, req PipeRequest) (bool, string) {
+	targetFP := NormalizeFingerprint(req.Fingerprint)
+	if len(targetFP) != 64 {
+		return false, "无效设备指纹"
+	}
+	store := NewTrustedClientStore(AuthorizedClientsFilePath(cfg.StateDir), cfg.AllowClients)
+	if !store.IsAllowed(targetFP) {
+		return false, "未找到该已授权设备"
+	}
+	if req.AllowIdleAccess && !store.IsControlAllowed(targetFP) {
+		return false, "请先开启“允许该设备控制本机”"
+	}
+	if !store.SetIdleAccessAllowed(targetFP, req.AllowIdleAccess) {
+		return false, "更新文件与端口权限失败"
+	}
+	if activeHost != nil {
+		activeHost.SyncTrustedClients()
+	}
+	return true, ""
+}
+
 func executeServiceAckPendingUnpairs(cfg ServiceConfig, activeHost *HostService, req PipeRequest) {
 	if activeHost != nil {
 		_ = activeHost.AckPendingUnpairs(req.Fingerprints, req.MaxUnpairedAtMs)

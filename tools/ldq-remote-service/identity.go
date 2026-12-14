@@ -386,6 +386,7 @@ type AuthorizedClientRecord struct {
 	PairedAtMs          int64  `json:"pairedAtMs,omitempty"`
 	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
 	ControlDenied       bool   `json:"controlDenied,omitempty"`
+	IdleAccessDenied    bool   `json:"idleAccessDenied,omitempty"`
 	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
 }
 
@@ -662,7 +663,44 @@ func (s *TrustedClientStore) IsControlDenied(fp string) bool {
 	return ok && rec.ControlDenied
 }
 
+// IsIdleAccessAllowed reports whether a trusted peer is permitted to browse/transfer files
+// or forward ports even when not actively remote-controlling this host.
+func (s *TrustedClientStore) IsIdleAccessAllowed(fp string) bool {
+	if s == nil {
+		return false
+	}
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		return !rec.ControlDenied && !rec.IdleAccessDenied
+	}
+	return s.static[norm]
+}
+
+// IsIdleAccessDenied reports whether an authorized peer is blocked from idle file/port access
+// (always true when control itself is denied).
+func (s *TrustedClientStore) IsIdleAccessDenied(fp string) bool {
+	if s == nil {
+		return false
+	}
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		return rec.ControlDenied || rec.IdleAccessDenied
+	}
+	return false
+}
+
 // SetControlAllowed updates whether an already-trusted peer is permitted to control this host.
+// When control is disabled, idle file/port access is also disabled.
 func (s *TrustedClientStore) SetControlAllowed(fp string, allowed bool) bool {
 	norm := NormalizeFingerprint(fp)
 	if len(norm) != 64 {
@@ -671,24 +709,102 @@ func (s *TrustedClientStore) SetControlAllowed(fp string, allowed bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if rec, ok := s.dynamic[norm]; ok {
-		if rec.ControlDenied == !allowed {
+		nextDenied := !allowed
+		nextIdleDenied := rec.IdleAccessDenied
+		if nextDenied {
+			nextIdleDenied = true
+		}
+		if rec.ControlDenied == nextDenied && rec.IdleAccessDenied == nextIdleDenied {
 			return true
 		}
-		rec.ControlDenied = !allowed
+		rec.ControlDenied = nextDenied
+		rec.IdleAccessDenied = nextIdleDenied
 		s.dynamic[norm] = rec
 		s.persistDynamicLocked()
 		return true
 	}
 	if s.static[norm] {
 		s.dynamic[norm] = AuthorizedClientRecord{
-			Fingerprint:   norm,
-			PairedAtMs:    time.Now().UnixMilli(),
-			ControlDenied: !allowed,
+			Fingerprint:      norm,
+			PairedAtMs:       time.Now().UnixMilli(),
+			ControlDenied:    !allowed,
+			IdleAccessDenied: !allowed,
 		}
 		s.persistDynamicLocked()
 		return true
 	}
 	return false
+}
+
+// SetIdleAccessAllowed updates whether a peer with control allowed may view files or forward ports
+// when not actively remote-controlling this host.
+func (s *TrustedClientStore) SetIdleAccessAllowed(fp string, allowed bool) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		if rec.ControlDenied {
+			if allowed {
+				return false
+			}
+			if rec.IdleAccessDenied {
+				return true
+			}
+			rec.IdleAccessDenied = true
+			s.dynamic[norm] = rec
+			s.persistDynamicLocked()
+			return true
+		}
+		if rec.IdleAccessDenied == !allowed {
+			return true
+		}
+		rec.IdleAccessDenied = !allowed
+		s.dynamic[norm] = rec
+		s.persistDynamicLocked()
+		return true
+	}
+	if s.static[norm] {
+		s.dynamic[norm] = AuthorizedClientRecord{
+			Fingerprint:      norm,
+			PairedAtMs:       time.Now().UnixMilli(),
+			ControlDenied:    false,
+			IdleAccessDenied: !allowed,
+		}
+		s.persistDynamicLocked()
+		return true
+	}
+	return false
+}
+
+// IdleDeniedClientShortFPs returns sorted unique short fingerprints of peers with control allowed
+// that are explicitly blocked from viewing files or forwarding ports when not remote-controlling.
+func (s *TrustedClientStore) IdleDeniedClientShortFPs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.dynamic) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.dynamic))
+	var out []string
+	for norm, rec := range s.dynamic {
+		if rec.ControlDenied || !rec.IdleAccessDenied {
+			continue
+		}
+		shortFP := normalizeShortStatusFP(norm)
+		if shortFP == "" {
+			continue
+		}
+		if _, dup := seen[shortFP]; dup {
+			continue
+		}
+		seen[shortFP] = struct{}{}
+		out = append(out, shortFP)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // DeniedClientShortFPs returns sorted unique short fingerprints of trusted peers currently blocked from control.
@@ -748,7 +864,13 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 			existing.PeerHostFingerprint = cleanPeerHostFP
 		}
 		existing.PairedAtMs = ts
-		existing.ControlDenied = !allowControl
+		if !allowControl {
+			existing.ControlDenied = true
+			existing.IdleAccessDenied = true
+		} else if existing.ControlDenied {
+			existing.ControlDenied = false
+			existing.IdleAccessDenied = false
+		}
 		s.dynamic[norm] = existing
 		s.persistDynamicLocked()
 		return true
@@ -759,6 +881,7 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 		DeviceType:          cleanType,
 		PairedAtMs:          ts,
 		ControlDenied:       !allowControl,
+		IdleAccessDenied:    !allowControl,
 		PeerHostFingerprint: cleanPeerHostFP,
 	}
 	s.persistDynamicLocked()

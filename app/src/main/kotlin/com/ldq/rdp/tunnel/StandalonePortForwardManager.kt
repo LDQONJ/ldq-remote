@@ -317,7 +317,12 @@ object StandalonePortForwardManager {
 
       if (handleNow > 0L) {
         val snap = tunnelManager.getStatus(handleNow)
-        if (snap != null && snap.sessionEndedReason.equals("control_denied", ignoreCase = true)) {
+        if (
+          snap != null && (
+            snap.sessionEndedReason.equals("control_denied", ignoreCase = true) ||
+              snap.sessionEndedReason.equals("idle_access_denied", ignoreCase = true)
+          )
+        ) {
           stop(appCtx, profileId)
           return
         }

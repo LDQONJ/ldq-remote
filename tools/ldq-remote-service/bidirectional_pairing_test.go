@@ -2,8 +2,10 @@ package tunnel
 
 import (
 	"context"
+	"io"
 	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -685,5 +687,233 @@ func TestRedactedStatusPipePreservesPairedPeerHostAndAllowsClientFPSync(t *testi
 	}
 	if blocked := redacted.HandleControlPipeRequest(PipeRequest{Action: PipeActionStartPairing}); blocked.OK {
 		t.Fatalf("expected StartPairing rejected on redacted status pipe")
+	}
+}
+
+func TestIdleAccessPermissionHierarchyAndHostEnforcement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "idle-perm-srv",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	tmpDir := t.TempDir()
+	hostDir := filepath.Join(tmpDir, "host")
+	cliDir := filepath.Join(tmpDir, "cli")
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:          srv.Addr().String(),
+		Room:                "idle-perm-room",
+		Token:               "idle-perm-tok",
+		ServerToken:         "idle-perm-srv",
+		HostName:            "IdlePerm-Host",
+		TargetAddr:          echoAddr,
+		StreamTargetAddr:    "off",
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		StateDir:            hostDir,
+		StrictMTLS:          true,
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	cliID, err := LoadOrCreateIdentity(filepath.Join(cliDir, "client_identity.json"), "idle-cli")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity(cli): %v", err)
+	}
+
+	// 1. Trust store hierarchy: disabling control closes idle access too; enabling idle access while control disabled fails.
+	hostSvc.trusted.PinOrUpdatePeer(cliID.Fingerprint, "Peer-Client", "tablet", "", true)
+	if !hostSvc.trusted.IsControlAllowed(cliID.Fingerprint) || !hostSvc.trusted.IsIdleAccessAllowed(cliID.Fingerprint) {
+		t.Fatalf("expected peer allowed with control + idle access initially")
+	}
+	if !hostSvc.SetClientControlAllowed(cliID.Fingerprint, false) {
+		t.Fatalf("SetClientControlAllowed(false) failed")
+	}
+	if hostSvc.trusted.IsIdleAccessAllowed(cliID.Fingerprint) || !hostSvc.trusted.IsIdleAccessDenied(cliID.Fingerprint) {
+		t.Fatalf("expected idle access closed when control disabled")
+	}
+	if hostSvc.SetClientIdleAccessAllowed(cliID.Fingerprint, true) {
+		t.Fatalf("expected SetClientIdleAccessAllowed(true) rejected while control disabled")
+	}
+	if !hostSvc.SetClientControlAllowed(cliID.Fingerprint, true) {
+		t.Fatalf("SetClientControlAllowed(true) failed")
+	}
+	// Turning control back on keeps idle access closed until explicitly enabled.
+	if !hostSvc.trusted.IsIdleAccessDenied(cliID.Fingerprint) {
+		t.Fatalf("expected idle access to stay closed when control re-enabled")
+	}
+	hostSvc.SyncTrustedClients()
+	time.Sleep(150 * time.Millisecond)
+
+	// 2. Probe sees ControlDenied=false and IdleAccessDenied=true.
+	probes := ProbeRemoteHosts(ctx, []HostProbeTarget{{
+		ProfileID:        "idle-check",
+		TransportMode:    "RELAY_ONLY",
+		ServerAddr:       srv.Addr().String(),
+		Room:             "idle-perm-room",
+		Token:            "idle-perm-tok",
+		ServerToken:      "idle-perm-srv",
+		PeerFingerprint:  hostSvc.Fingerprint(),
+		IdentityDir:      cliDir,
+		BindIP:           "127.0.0.1",
+		LanDiscoveryPort: -1,
+	}})
+	if len(probes) != 1 || !probes[0].Online || probes[0].ControlDenied || !probes[0].IdleAccessDenied {
+		t.Fatalf("expected probe Online=true, ControlDenied=false, IdleAccessDenied=true, got %+v", probes)
+	}
+
+	// 3. Standalone connection (no active remote control): file control is rejected with ErrFilePermissionDenied.
+	standaloneSess, err := StartClient(ctx, ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "idle-perm-room",
+		Token:       "idle-perm-tok",
+		ServerToken: "idle-perm-srv",
+		Mode:        ModeRelay,
+		BindIP:      "127.0.0.1",
+		IdentityDir: cliDir,
+	})
+	if err != nil {
+		t.Fatalf("StartClient standalone: %v", err)
+	}
+	if _, fErr := CallFileControlRPCOnConn(ctx, standaloneSess.QUICConn(), fileCtrlRequest{Op: "roots"}); !IsFilePermissionDenied(fErr) {
+		t.Fatalf("expected standalone file roots denied with ErrFilePermissionDenied, got %v", fErr)
+	}
+	_ = standaloneSess.Close()
+
+	// 4. Remote control connection (open RDP TCP stream so client is actively controlling host):
+	//    while controlling, BOTH file roots AND reverse port forwarding succeed!
+	revPort := reserveFreeTCPPort(t)
+	if _, reserved := isHostReservedReversePort(revPort); reserved {
+		revPort = reserveFreeTCPPort(t)
+	}
+	_, echoPortStr, _ := net.SplitHostPort(echoAddr)
+	echoPort, _ := strconv.Atoi(echoPortStr)
+	fwdHub := NewPortForwardHub([]PortForwardRule{
+		{ID: "rev-idle-check", Direction: PortForwardReverse, Enabled: true, LocalPort: echoPort, RemotePort: revPort},
+	})
+	defer fwdHub.Close()
+
+	rcSess, err := StartClient(ctx, ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "idle-perm-room",
+		Token:       "idle-perm-tok",
+		ServerToken: "idle-perm-srv",
+		Mode:        ModeP2P,
+		BindIP:      "127.0.0.1",
+		IdentityDir: cliDir,
+		ForwardHub:  fwdHub,
+	})
+	if err != nil {
+		t.Fatalf("StartClient rc: %v", err)
+	}
+	defer rcSess.Close()
+
+	// Open active RDP control stream so HostService registers remote control session.
+	rdpConn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(rcSess.LocalPort()), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial rc proxy: %v", err)
+	}
+	defer rdpConn.Close()
+	_, _ = rdpConn.Write([]byte("hello"))
+	var rdpEcho [5]byte
+	if _, err := io.ReadFull(rdpConn, rdpEcho[:]); err != nil {
+		t.Fatalf("read rc echo: %v", err)
+	}
+
+	if _, fErr := CallFileControlRPCOnConn(ctx, rcSess.QUICConn(), fileCtrlRequest{Op: "roots"}); fErr != nil {
+		t.Fatalf("expected file roots allowed during active remote control, got %v", fErr)
+	}
+	revDeadline := time.Now().Add(4 * time.Second)
+	var revActive bool
+	for time.Now().Before(revDeadline) {
+		for _, st := range fwdHub.Statuses() {
+			if st.RuleID == "rev-idle-check" && st.Active {
+				revActive = true
+				break
+			}
+		}
+		if revActive {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !revActive {
+		t.Fatalf("expected reverse port forward active while controlling host, statuses=%+v", fwdHub.Statuses())
+	}
+
+	// 5. Stop RC while idle access is still denied -> standalone tunnel is terminated with IdleAccessDenied.
+	standaloneWhileRC, err := StartClient(ctx, ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "idle-perm-room",
+		Token:       "idle-perm-tok",
+		ServerToken: "idle-perm-srv",
+		Mode:        ModeP2P,
+		BindIP:      "127.0.0.1",
+		IdentityDir: cliDir,
+	})
+	if err != nil {
+		t.Fatalf("StartClient standaloneWhileRC: %v", err)
+	}
+	defer standaloneWhileRC.Close()
+
+	_ = rdpConn.Close()
+	_ = rcSess.Close()
+
+	idleEndDeadline := time.Now().Add(3 * time.Second)
+	var endReason string
+	for time.Now().Before(idleEndDeadline) {
+		endReason, _ = standaloneWhileRC.SessionEnded()
+		if endReason != "" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if endReason != SessionEndedReasonIdleAccessDenied {
+		t.Fatalf("expected standalone tunnel to end with %q after RC stops, got %q", SessionEndedReasonIdleAccessDenied, endReason)
+	}
+
+	// 6. Re-enable idle access -> probe clears IdleAccessDenied.
+	if !hostSvc.SetClientIdleAccessAllowed(cliID.Fingerprint, true) {
+		t.Fatalf("SetClientIdleAccessAllowed(true) failed")
+	}
+	probeDeadline := time.Now().Add(3 * time.Second)
+	var probesAfter []HostProbeResult
+	for time.Now().Before(probeDeadline) {
+		probesAfter = ProbeRemoteHosts(ctx, []HostProbeTarget{{
+			ProfileID:        "idle-check",
+			TransportMode:    "RELAY_ONLY",
+			ServerAddr:       srv.Addr().String(),
+			Room:             "idle-perm-room",
+			Token:            "idle-perm-tok",
+			ServerToken:      "idle-perm-srv",
+			PeerFingerprint:  hostSvc.Fingerprint(),
+			IdentityDir:      cliDir,
+			BindIP:           "127.0.0.1",
+			LanDiscoveryPort: -1,
+		}})
+		if len(probesAfter) == 1 && probesAfter[0].Online && !probesAfter[0].ControlDenied && !probesAfter[0].IdleAccessDenied {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if len(probesAfter) != 1 || !probesAfter[0].Online || probesAfter[0].ControlDenied || probesAfter[0].IdleAccessDenied {
+		t.Fatalf("expected probe IdleAccessDenied=false after enabling, got %+v", probesAfter)
 	}
 }

@@ -202,6 +202,7 @@ data class HostTrustedClient(
   val lastSeenMs: Long = 0L,
   val source: String = "",
   val controlDenied: Boolean = false,
+  val idleAccessDenied: Boolean = false,
   val peerHostFingerprint: String = "",
 )
 
@@ -247,6 +248,7 @@ data class HostProbeStatus(
   val screenHeight: Int = 0,
   val activeControllers: List<RemoteControllerInfo> = emptyList(),
   val controlDenied: Boolean = false,
+  val idleAccessDenied: Boolean = false,
   val peerUnpaired: Boolean = false,
   val peerUnpairedAtMs: Long = 0L,
   val error: String = "",
@@ -409,6 +411,12 @@ interface TunnelBridge {
   fun hostSetClientControlOfflineJson(stateDir: String, fp: String, allowed: Boolean): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
+  fun hostSetClientIdleAccessJson(handle: Long, fp: String, allowed: Boolean): String =
+    """{"ok":false,"error":"bridge does not support android host"}"""
+
+  fun hostSetClientIdleAccessOfflineJson(stateDir: String, fp: String, allowed: Boolean): String =
+    """{"ok":false,"error":"bridge does not support android host"}"""
+
   fun hostUnpinClientOfflineJson(stateDir: String, fp: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
@@ -554,6 +562,18 @@ object JniTunnelBridge : TunnelBridge {
 
   override fun hostSetClientControlOfflineJson(stateDir: String, fp: String, allowed: Boolean): String = runCatching {
     NativeTunnel.nativeHostSetClientControlOfflineJson(stateDir, fp, allowed)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "修改设备权限失败")}}"""
+  }
+
+  override fun hostSetClientIdleAccessJson(handle: Long, fp: String, allowed: Boolean): String = runCatching {
+    NativeTunnel.nativeHostSetClientIdleAccessJson(handle, fp, allowed)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "修改设备权限失败")}}"""
+  }
+
+  override fun hostSetClientIdleAccessOfflineJson(stateDir: String, fp: String, allowed: Boolean): String = runCatching {
+    NativeTunnel.nativeHostSetClientIdleAccessOfflineJson(stateDir, fp, allowed)
   }.getOrElse { err ->
     """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "修改设备权限失败")}}"""
   }
@@ -1206,6 +1226,20 @@ class TunnelClientManager(
       return Result.failure(IllegalStateException("原生隧道库不可用"))
     }
     return parseHostClientActionResponse(bridge.hostSetClientControlOfflineJson(stateDir, fp, allowed), "更新控制权限失败")
+  }
+
+  fun hostSetClientIdleAccess(handle: Long, fp: String, allowed: Boolean): Result<HostClientActionResult> {
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("请先启动被控端服务"))
+    }
+    return parseHostClientActionResponse(bridge.hostSetClientIdleAccessJson(handle, fp, allowed), "更新文件与端口权限失败")
+  }
+
+  fun hostSetClientIdleAccessOffline(stateDir: String, fp: String, allowed: Boolean): Result<HostClientActionResult> {
+    if (!bridge.isAvailable() || stateDir.isBlank()) {
+      return Result.failure(IllegalStateException("原生隧道库不可用"))
+    }
+    return parseHostClientActionResponse(bridge.hostSetClientIdleAccessOfflineJson(stateDir, fp, allowed), "更新文件与端口权限失败")
   }
 
   fun hostUnpinClientOffline(stateDir: String, fp: String, passive: Boolean = false): Result<HostClientActionResult> {
@@ -1961,6 +1995,7 @@ class TunnelClientManager(
           screenHeight = obj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
           activeControllers = parseRemoteControllerList(obj["activeControllers"]),
           controlDenied = asJsonBool(obj["controlDenied"]),
+          idleAccessDenied = asJsonBool(obj["controlDenied"]) || asJsonBool(obj["idleAccessDenied"]),
           peerUnpaired = asJsonBool(obj["peerUnpaired"]),
           peerUnpairedAtMs = asJsonLong(obj["peerUnpairedAtMs"]).coerceAtLeast(0L),
           error = obj["error"]?.toString().orEmpty(),
@@ -2166,6 +2201,7 @@ class TunnelClientManager(
           lastSeenMs = asJsonLong(m["lastSeenMs"]),
           source = asJsonString(m["source"]),
           controlDenied = asJsonBool(m["controlDenied"]),
+          idleAccessDenied = asJsonBool(m["controlDenied"]) || asJsonBool(m["idleAccessDenied"]),
           peerHostFingerprint = asJsonString(m["peerHostFingerprint"]).trim(),
         )
       }

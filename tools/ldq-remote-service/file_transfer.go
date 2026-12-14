@@ -676,6 +676,51 @@ func (h *FileHub) HandleControlStream(st *quic.Stream) {
 	_ = st.SetWriteDeadline(time.Time{})
 }
 
+func (h *FileHub) RejectPermissionDeniedControlStream(st *quic.Stream, errMsg string) {
+	defer closeQUICStreamBothHalves(st)
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, _ = readFramedPacket(st)
+	_ = st.SetReadDeadline(time.Time{})
+	raw, err := json.Marshal(fileCtrlResponse{
+		OK:               false,
+		PermissionDenied: true,
+		Error:            errMsg,
+	})
+	if err != nil {
+		return
+	}
+	_ = st.SetWriteDeadline(time.Now().Add(fileTransferRPCTimeout))
+	_ = writeFramedPacket(st, fileCtrlRespMsg, raw)
+	_ = st.SetWriteDeadline(time.Time{})
+}
+
+func (h *FileHub) RejectPermissionDeniedDataStream(st *quic.Stream, errMsg string) {
+	defer closeQUICStreamBothHalves(st)
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var mode [1]byte
+	if _, err := io.ReadFull(st, mode[:]); err != nil {
+		return
+	}
+	_, _, _ = readFramedPacket(st)
+	_ = st.SetReadDeadline(time.Time{})
+	_ = st.SetWriteDeadline(time.Now().Add(fileTransferRPCTimeout))
+	switch mode[0] {
+	case fileDataModePush:
+		_ = writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
+			OK:               false,
+			PermissionDenied: true,
+			Error:            errMsg,
+		})
+	case fileDataModePull:
+		_ = writeFramedJSON(st, fileDataPullAckMsg, filePullAck{
+			OK:               false,
+			PermissionDenied: true,
+			Error:            errMsg,
+		})
+	}
+	_ = st.SetWriteDeadline(time.Time{})
+}
+
 func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
 	switch req.Op {
 	case "roots":

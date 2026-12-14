@@ -26,8 +26,9 @@ const (
 	PipeActionStartPairing    PipeAction = "start_pairing"
 	PipeActionCancelPairing   PipeAction = "cancel_pairing"
 	PipeActionGetPairing        PipeAction = "get_pairing"
-	PipeActionSyncClients       PipeAction = "sync_clients"
-	PipeActionSetClientControl  PipeAction = "set_client_control"
+	PipeActionSyncClients          PipeAction = "sync_clients"
+	PipeActionSetClientControl     PipeAction = "set_client_control"
+	PipeActionSetClientIdleAccess  PipeAction = "set_client_idle_access"
 	PipeActionAckPendingUnpairs PipeAction = "ack_pending_unpairs"
 	PipeActionPairOutbound      PipeAction = "pair_outbound"
 	PipeActionSyncLocalClientFP PipeAction = "sync_local_client_fp"
@@ -94,6 +95,7 @@ type PipeRequest struct {
 	ClientDeviceType         string                `json:"clientDeviceType,omitempty"`
 	UpdateDeviceType         bool                  `json:"updateDeviceType,omitempty"`
 	AllowControl             bool                  `json:"allowControl,omitempty"`
+	AllowIdleAccess          bool                  `json:"allowIdleAccess,omitempty"`
 	SkipTombstone            bool                  `json:"skipTombstone,omitempty"`
 	Fingerprints             []string              `json:"fingerprints,omitempty"`
 	MaxUnpairedAtMs          int64                 `json:"maxUnpairedAtMs,omitempty"`
@@ -136,6 +138,7 @@ type AuthorizedClientInfo struct {
 	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
 	Source              string `json:"source"` // "static" | "pinned" | "both"
 	ControlDenied       bool   `json:"controlDenied,omitempty"`
+	IdleAccessDenied    bool   `json:"idleAccessDenied,omitempty"`
 	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
 }
 
@@ -225,6 +228,7 @@ func BuildAuthorizedClientList(cfg ServiceConfig) []AuthorizedClientInfo {
 			LastSeenMs:          rec.LastSeenMs,
 			Source:              src,
 			ControlDenied:       rec.ControlDenied,
+			IdleAccessDenied:    rec.ControlDenied || rec.IdleAccessDenied,
 			PeerHostFingerprint: NormalizeFingerprint(rec.PeerHostFingerprint),
 		})
 	}

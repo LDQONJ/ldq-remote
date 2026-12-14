@@ -669,6 +669,14 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionSetClientIdleAccess:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetClientIdleAccess(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
 	case PipeActionSyncLocalClientFP:
 		curCfg, cfgPath := h.currentConfig()
 		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {

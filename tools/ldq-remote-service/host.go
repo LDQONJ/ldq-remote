@@ -150,6 +150,8 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
+	extendConns                map[*quic.Conn]bool
+	fwdConns                   map[*quic.Conn]*hostForwardConn
 	filePeersMu                sync.Mutex
 	filePeers                  map[string]*hostFilePeer
 	hostFileHub                *FileHub
@@ -439,6 +441,8 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		streamAuthToken:    cfg.StreamAuthToken,
 		streamConsentEvCh:  make(chan StreamConsentEvent, 16),
 		activeConns:        make(map[*quic.Conn]string),
+		extendConns:        make(map[*quic.Conn]bool),
+		fwdConns:           make(map[*quic.Conn]*hostForwardConn),
 		ctrlSessions:       make(map[string]*hostControlSession),
 		clientMetaByFP:     make(map[string]hostClientMeta),
 		filePeers:          make(map[string]*hostFilePeer),
@@ -1142,6 +1146,95 @@ func (h *HostService) isControlAllowedForPeer(clientFP string) bool {
 	return h.trusted == nil || !h.trusted.IsControlDenied(norm)
 }
 
+func (h *HostService) isIdleAccessAllowedForPeer(clientFP string) bool {
+	if !h.isControlAllowedForPeer(clientFP) {
+		return false
+	}
+	norm := NormalizeFingerprint(clientFP)
+	if h.trusted != nil && h.trusted.IsIdleAccessDenied(norm) {
+		return false
+	}
+	return true
+}
+
+func (h *HostService) hasActiveControlSessionForPeer(clientFP string) bool {
+	if h == nil {
+		return false
+	}
+	norm := NormalizeFingerprint(clientFP)
+	if len(norm) != 64 {
+		return false
+	}
+	h.ctrlSessionsMu.Lock()
+	defer h.ctrlSessionsMu.Unlock()
+	for _, s := range h.ctrlSessions {
+		if s != nil && s.clientFP == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *HostService) canAccessFileOrPortForPeer(clientFP string) bool {
+	return h.isIdleAccessAllowedForPeer(clientFP) || h.hasActiveControlSessionForPeer(clientFP)
+}
+
+func (h *HostService) notifyHostForwardControlChanged(clientFP string) {
+	if h == nil {
+		return
+	}
+	norm := NormalizeFingerprint(clientFP)
+	h.activeConnsMu.Lock()
+	targets := make([]*hostForwardConn, 0, len(h.fwdConns))
+	for _, hf := range h.fwdConns {
+		if hf != nil && hf.clientFP == norm {
+			targets = append(targets, hf)
+		}
+	}
+	h.activeConnsMu.Unlock()
+	for _, hf := range targets {
+		hf.notifyControlSessionChanged()
+	}
+}
+
+func (h *HostService) enforceIdleAccessPolicyForPeer(clientFP string) {
+	if h == nil || !h.isControlAllowedForPeer(clientFP) || h.canAccessFileOrPortForPeer(clientFP) {
+		return
+	}
+	norm := NormalizeFingerprint(clientFP)
+	h.ctrlSessionsMu.Lock()
+	ctrlConns := make(map[*quic.Conn]bool, len(h.ctrlSessions))
+	for _, s := range h.ctrlSessions {
+		if s != nil && s.clientFP == norm && s.conn != nil {
+			ctrlConns[s.conn] = true
+		}
+	}
+	h.ctrlSessionsMu.Unlock()
+
+	h.activeConnsMu.Lock()
+	fwdTargets := make([]*hostForwardConn, 0, len(h.fwdConns))
+	for _, hf := range h.fwdConns {
+		if hf != nil && hf.clientFP == norm {
+			fwdTargets = append(fwdTargets, hf)
+		}
+	}
+	closeConns := make([]*quic.Conn, 0, len(h.activeConns))
+	for c, fp := range h.activeConns {
+		if fp == norm && c != nil && !ctrlConns[c] && !h.extendConns[c] {
+			closeConns = append(closeConns, c)
+		}
+	}
+	h.activeConnsMu.Unlock()
+
+	for _, hf := range fwdTargets {
+		hf.disableReverseForIdleDenied()
+	}
+	for _, c := range closeConns {
+		log.Printf("[host] ⛔ 未开启闲时文件/端口访问权限，断开非远控隧道: fp=%s", ShortFingerprint(norm))
+		_ = c.CloseWithError(QuicAppErrIdleAccessDenied, encodeSessionEndedCloseReason(SessionEndedReasonIdleAccessDenied, ""))
+	}
+}
+
 // BuildLocalPeerHostDescriptor returns this host's descriptor for reverse bidirectional pairing.
 func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 	if h == nil || h.identity == nil {
@@ -1243,11 +1336,25 @@ func (h *HostService) SyncTrustedClients() {
 	h.activeConnsMu.Lock()
 	var revokeUnpaired []revokeTarget
 	var revokeControl []revokeTarget
+	var enforceIdleFPs []string
+	seenIdleFP := make(map[string]bool)
 	for c, fp := range h.activeConns {
 		if !h.trusted.IsAllowed(fp) {
 			revokeUnpaired = append(revokeUnpaired, revokeTarget{conn: c, fp: fp})
 		} else if !h.isControlAllowedForPeer(fp) {
 			revokeControl = append(revokeControl, revokeTarget{conn: c, fp: fp})
+		} else if !h.isIdleAccessAllowedForPeer(fp) && !seenIdleFP[fp] {
+			seenIdleFP[fp] = true
+			enforceIdleFPs = append(enforceIdleFPs, fp)
+		}
+	}
+	for _, hf := range h.fwdConns {
+		if hf == nil {
+			continue
+		}
+		if h.isControlAllowedForPeer(hf.clientFP) && !h.isIdleAccessAllowedForPeer(hf.clientFP) && !seenIdleFP[hf.clientFP] {
+			seenIdleFP[hf.clientFP] = true
+			enforceIdleFPs = append(enforceIdleFPs, hf.clientFP)
 		}
 	}
 	h.activeConnsMu.Unlock()
@@ -1293,6 +1400,9 @@ func (h *HostService) SyncTrustedClients() {
 		}
 		log.Printf("[host] 🔌 检测到设备已从白名单移除，主动断开活跃隧道: fp=%s", ShortFingerprint(target.fp))
 		_ = target.conn.CloseWithError(QuicAppErrPeerUnpaired, encodeSessionEndedCloseReason(SessionEndedReasonPeerUnpaired, ""))
+	}
+	for _, fp := range enforceIdleFPs {
+		h.enforceIdleAccessPolicyForPeer(fp)
 	}
 	h.ctrlStatusGen.Add(1)
 	h.notifyRegisterStatusUpdate()
@@ -1611,6 +1721,7 @@ func (h *HostService) registerControlSession(
 	h.activeCtrlStreams.Store(int32(len(h.ctrlSessions)))
 	h.ctrlStatusGen.Add(1)
 	h.ctrlSessionsMu.Unlock()
+	h.notifyHostForwardControlChanged(normFP)
 	h.notifyRegisterStatusUpdate()
 	return sid
 }
@@ -1620,14 +1731,21 @@ func (h *HostService) unregisterControlSession(sid string) {
 		return
 	}
 	h.ctrlSessionsMu.Lock()
-	_, existed := h.ctrlSessions[sid]
+	sess, existed := h.ctrlSessions[sid]
+	var normFP string
 	if existed {
+		if sess != nil {
+			normFP = sess.clientFP
+		}
 		delete(h.ctrlSessions, sid)
 		h.activeCtrlStreams.Store(int32(len(h.ctrlSessions)))
 		h.ctrlStatusGen.Add(1)
 	}
 	h.ctrlSessionsMu.Unlock()
 	if existed {
+		if normFP != "" && !h.canAccessFileOrPortForPeer(normFP) {
+			h.enforceIdleAccessPolicyForPeer(normFP)
+		}
 		h.notifyRegisterStatusUpdate()
 	}
 }
@@ -1699,7 +1817,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		return ""
 	}
 	sw, sh := h.currentScreenSize()
-	return SealHostControlStatusFullWithScreenDeniedAndRevoked(
+	return SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
@@ -1710,6 +1828,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		sh,
 		h.SnapshotControlStatus(),
 		h.trusted.DeniedClientShortFPs(),
+		h.trusted.IdleDeniedClientShortFPs(),
 		h.trusted.RevokedClients(),
 	)
 }
@@ -1797,6 +1916,21 @@ func (h *HostService) SetClientControlAllowed(fp string, allowed bool) bool {
 		h.SyncTrustedClients()
 	}
 	return ok
+}
+
+func (h *HostService) SetClientIdleAccessAllowed(fp string, allowed bool) bool {
+	if h == nil || h.trusted == nil {
+		return false
+	}
+	ok := h.trusted.SetIdleAccessAllowed(fp, allowed)
+	if ok {
+		h.SyncTrustedClients()
+	}
+	return ok
+}
+
+func (h *HostService) TrustedClientsHasControl(fp string) bool {
+	return h.isControlAllowedForPeer(fp)
 }
 
 func (h *HostService) KickControlSession(sessionID, by string) int {
@@ -2131,6 +2265,14 @@ func (h *HostService) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		return PipeResponse{OK: true, Pairing: &st}
 	case PipeActionSetClientControl:
 		if !h.SetClientControlAllowed(req.Fingerprint, req.AllowControl) {
+			return PipeResponse{OK: false, Error: "未找到对应配对设备或指纹无效"}
+		}
+		return PipeResponse{OK: true}
+	case PipeActionSetClientIdleAccess:
+		if req.AllowIdleAccess && !h.isControlAllowedForPeer(req.Fingerprint) {
+			return PipeResponse{OK: false, Error: "请先开启“允许该设备控制本机”"}
+		}
+		if !h.SetClientIdleAccessAllowed(req.Fingerprint, req.AllowIdleAccess) {
 			return PipeResponse{OK: false, Error: "未找到对应配对设备或指纹无效"}
 		}
 		return PipeResponse{OK: true}
@@ -5130,17 +5272,25 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	h.activeConnsMu.Lock()
 	h.activeConns[conn] = normFP
 	h.activeConnsMu.Unlock()
-	defer func() {
-		h.activeConnsMu.Lock()
-		delete(h.activeConns, conn)
-		h.activeConnsMu.Unlock()
-	}()
 
 	log.Printf("[host] mTLS 握手通过: remote=%s clientFP=%s", conn.RemoteAddr(), ShortFingerprint(normFP))
 
 	var authed atomic.Bool
 	var pairConnExtended atomic.Bool
 	hostFwd := h.newHostForwardConn(conn, normFP)
+	h.activeConnsMu.Lock()
+	if h.fwdConns == nil {
+		h.fwdConns = make(map[*quic.Conn]*hostForwardConn)
+	}
+	h.fwdConns[conn] = hostFwd
+	h.activeConnsMu.Unlock()
+	defer func() {
+		h.activeConnsMu.Lock()
+		delete(h.activeConns, conn)
+		delete(h.extendConns, conn)
+		delete(h.fwdConns, conn)
+		h.activeConnsMu.Unlock()
+	}()
 	defer hostFwd.Close()
 	filePeer := h.newHostFilePeer(conn, normFP)
 	defer h.unregisterHostFilePeer(filePeer)
@@ -5281,6 +5431,10 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
 			return
 		}
+		if !h.canAccessFileOrPortForPeer(clientFP) {
+			log.Printf("[host] ⛔ 拒绝未允许闲时端口转发设备的 TCP 转发流: fp=%s", ShortFingerprint(clientFP))
+			return
+		}
 		h.handleForwardTCPStream(stream)
 		return
 	}
@@ -5288,11 +5442,21 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
 			return
 		}
+		if !h.canAccessFileOrPortForPeer(clientFP) {
+			log.Printf("[host] ⛔ 拒绝未允许闲时文件查看设备的文件控制流: fp=%s", ShortFingerprint(clientFP))
+			h.hostFileHub.RejectPermissionDeniedControlStream(stream, idleAccessDeniedErrMsg)
+			return
+		}
 		h.hostFileHub.HandleControlStream(stream)
 		return
 	}
 	if stype == streamTypeFileData {
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
+			return
+		}
+		if !h.canAccessFileOrPortForPeer(clientFP) {
+			log.Printf("[host] ⛔ 拒绝未允许闲时文件传输设备的数据流: fp=%s", ShortFingerprint(clientFP))
+			h.hostFileHub.RejectPermissionDeniedDataStream(stream, idleAccessDeniedErrMsg)
 			return
 		}
 		h.hostFileHub.HandleDataStream(stream)
@@ -5540,6 +5704,12 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			}
 			hasExtend := len(payload) >= 7 && (payload[6]&streamCfgFlagExtend) != 0
 			if hasExtend {
+				h.activeConnsMu.Lock()
+				if h.extendConns == nil {
+					h.extendConns = make(map[*quic.Conn]bool)
+				}
+				h.extendConns[conn] = true
+				h.activeConnsMu.Unlock()
 				h.activeStreamMu.Lock()
 				if h.activeStreamDone == doneCh {
 					h.activeStreamIsExtend = true

@@ -36,6 +36,7 @@ type RemoteHostLiveStatus struct {
 	ProbedAtMs        int64                         `json:"probedAtMs,omitempty"`
 	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
 	ControlDenied     bool                          `json:"controlDenied,omitempty"`
+	IdleAccessDenied  bool                          `json:"idleAccessDenied,omitempty"`
 	Error             string                        `json:"error,omitempty"`
 }
 
@@ -601,6 +602,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			ProbedAtMs:        nowMs,
 			ActiveControllers: activeCtrls,
 			ControlDenied:     online && r.ControlDenied,
+			IdleAccessDenied:  online && (r.ControlDenied || r.IdleAccessDenied),
 			Error:             r.Error,
 		}
 		if st.LatencyMs <= 0 && isActive && sessionView.RttMs > 0 {

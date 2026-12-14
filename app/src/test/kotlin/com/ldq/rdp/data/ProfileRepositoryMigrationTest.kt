@@ -378,7 +378,8 @@ class ProfileRepositoryMigrationTest {
             "latencyMs": 28,
             "probeRoute": "relay",
             "hostOs": "android",
-            "controlDenied": false
+            "controlDenied": false,
+            "idleAccessDenied": true
           }
         ]
       }
@@ -386,9 +387,18 @@ class ProfileRepositoryMigrationTest {
     val parsed = com.ldq.rdp.tunnel.TunnelClientManager.parseProbeResponse(raw).getOrThrow()
     assertTrue(parsed["p1"]!!.online)
     assertTrue(parsed["p1"]!!.controlDenied)
+    assertTrue(parsed["p1"]!!.idleAccessDenied)
     assertEquals(19L, parsed["p1"]!!.latencyMs)
     assertTrue(parsed["p2"]!!.online)
     assertFalse(parsed["p2"]!!.controlDenied)
+    assertTrue(parsed["p2"]!!.idleAccessDenied)
+
+    val reencoded = ProfileRepository.encodeCachedHostStatusesJson(parsed)
+    val redecoded = ProfileRepository.decodeCachedHostStatusesJson(reencoded)
+    assertTrue(redecoded["p1"]!!.controlDenied)
+    assertTrue(redecoded["p1"]!!.idleAccessDenied)
+    assertFalse(redecoded["p2"]!!.controlDenied)
+    assertTrue(redecoded["p2"]!!.idleAccessDenied)
   }
 
   @Test

@@ -1560,6 +1560,39 @@ func (a *App) SetClientControlAllowed(rawFP string, allowed bool) (DashboardSnap
 	return a.collectSnapshot(false)
 }
 
+func (a *App) SetClientIdleAccessAllowed(rawFP string, allowed bool) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	if len(norm) != 64 {
+		return DashboardSnapshot{}, fmt.Errorf("无效指纹")
+	}
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:          tunnel.PipeActionSetClientIdleAccess,
+		Fingerprint:     norm,
+		AllowIdleAccess: allowed,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+		}
+		return a.collectSnapshot(false)
+	}
+	if tunnel.IsAccessDeniedError(pipeErr) {
+		return DashboardSnapshot{}, pipeErr
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), snap.Config.AllowClients)
+	if allowed && !store.IsControlAllowed(norm) {
+		return DashboardSnapshot{}, fmt.Errorf("请先开启“允许该设备控制本机”")
+	}
+	if !store.SetIdleAccessAllowed(norm, allowed) {
+		return DashboardSnapshot{}, fmt.Errorf("未找到对应配对设备")
+	}
+	return a.collectSnapshot(false)
+}
+
 func (a *App) syncLocalClientFingerprintToServiceOnce() {
 	if strings.TrimSpace(a.stateDirOverride) != "" {
 		return

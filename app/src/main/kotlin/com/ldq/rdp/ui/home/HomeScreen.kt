@@ -1525,6 +1525,16 @@ fun HomeScreen(
                         AndroidHostCoordinator.setClientControlAllowed(context, client.fingerprint, allowed)
                       },
                     )
+                    if (!client.controlDenied) {
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+                      MinimalSwitchRow(
+                        title = "允许未远控本机时查看文件或转发端口",
+                        checked = !client.idleAccessDenied,
+                        onCheckedChange = { allowed ->
+                          AndroidHostCoordinator.setClientIdleAccessAllowed(context, client.fingerprint, allowed)
+                        },
+                      )
+                    }
                   }
                 }
               }
@@ -1562,6 +1572,7 @@ fun HomeScreen(
     val isLive = currentDetail.id in liveSessionIds
     val currentStatus = hostStatuses[currentDetail.id]
     val peerControlDenied = !isLive && currentStatus?.online == true && currentStatus.controlDenied
+    val peerIdleAccessDenied = !isLive && currentStatus?.online == true && (currentStatus.controlDenied || currentStatus.idleAccessDenied)
     val matchedClient = matchedClientByProfileId[currentDetail.id]
     val launchDetailSession = {
       editingDetailSection = null
@@ -1584,6 +1595,11 @@ fun HomeScreen(
       onToggleAllowControlMe = matchedClient?.let { cli ->
         { allowed ->
           AndroidHostCoordinator.setClientControlAllowed(context, cli.fingerprint, allowed)
+        }
+      },
+      onToggleAllowIdleAccessMe = matchedClient?.let { cli ->
+        { allowed ->
+          AndroidHostCoordinator.setClientIdleAccessAllowed(context, cli.fingerprint, allowed)
         }
       },
       onDismiss = {
@@ -1660,7 +1676,7 @@ fun HomeScreen(
         editingDetailSection = section
       },
       onOpenFileTransfer = {
-        if (!peerControlDenied && canOpenStandaloneFileTransfer(currentDetail)) {
+        if (!peerControlDenied && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(currentDetail)) {
           editingDetailSection = null
           detailProfileId = null
           standaloneFileTransferProfileId = currentDetail.id
@@ -1761,6 +1777,7 @@ fun HomeScreen(
     val pfStatus = hostStatuses[currentPf.id]
     val pfIsLive = currentPf.id in liveSessionIds
     val pfControlDenied = !pfIsLive && pfStatus?.online == true && pfStatus.controlDenied
+    val pfIdleAccessDenied = !pfIsLive && pfStatus?.online == true && (pfStatus.controlDenied || pfStatus.idleAccessDenied)
     StandalonePortForwardDialog(
       profile = currentPf,
       standaloneSession = pfSession,
@@ -1768,8 +1785,15 @@ fun HomeScreen(
       rcReverseUnsupported = rcStats.reverseForwardUnsupported,
       isRemoteSessionLive = pfIsLive,
       peerControlDenied = pfControlDenied,
+      peerIdleAccessDenied = pfIdleAccessDenied,
       onToggleStandalone = { enable ->
         if (enable) {
+          if (pfControlDenied) {
+            return@StandalonePortForwardDialog
+          }
+          if (pfIdleAccessDenied) {
+            return@StandalonePortForwardDialog
+          }
           if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             AndroidHostCoordinator.needsPostNotificationsRuntimePermission(context)
@@ -3572,6 +3596,7 @@ private fun DeviceDetailDialog(
   wallpaperError: String?,
   matchedClient: HostTrustedClient? = null,
   onToggleAllowControlMe: ((Boolean) -> Unit)? = null,
+  onToggleAllowIdleAccessMe: ((Boolean) -> Unit)? = null,
   onDismiss: () -> Unit,
   onConnect: () -> Unit,
   onKickController: (sessionId: String) -> Unit,
@@ -3584,6 +3609,7 @@ private fun DeviceDetailDialog(
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
   val peerControlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
+  val peerIdleAccessDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true || probeStatus?.idleAccessDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val heroConnectEnabled = (isLiveSession || isOnline) && !peerControlDenied
   val isProbingNow = isProbing && !isLiveSession
@@ -3931,17 +3957,33 @@ private fun DeviceDetailDialog(
               color = SurfaceElevated,
               border = BorderStroke(1.dp, HairlineBorder),
             ) {
-              Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+              Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
                 MinimalSwitchRow(
                   title = "允许该设备控制本机",
                   subtitle = if (matchedClient.controlDenied) {
-                    "已禁止：对方可看到本机在线，但无法发起远控或文件传输"
+                    "已禁止：对方可看到本机在线，但无法发起远控、文件传输或端口映射"
                   } else {
-                    "已允许：对方可发起远程控制与文件传输"
+                    "已允许：对方可发起远程控制（文件与端口权限见下方设置）"
                   },
                   checked = !matchedClient.controlDenied,
                   onCheckedChange = onToggleAllowControlMe,
                 )
+                if (!matchedClient.controlDenied && onToggleAllowIdleAccessMe != null) {
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+                  MinimalSwitchRow(
+                    title = "允许未远控本机时查看文件或转发端口",
+                    subtitle = if (matchedClient.idleAccessDenied) {
+                      "已禁止：仅在对方正在远控本机时可查看文件或转发端口"
+                    } else {
+                      "已允许：对方无需开启远控也可查看文件或转发端口"
+                    },
+                    checked = !matchedClient.idleAccessDenied,
+                    onCheckedChange = onToggleAllowIdleAccessMe,
+                  )
+                }
               }
             }
           }
@@ -3974,7 +4016,7 @@ private fun DeviceDetailDialog(
             tileSpecs.forEach { spec ->
               val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
               val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
-              val fileTileEnabled = heroConnectEnabled && canOpenStandaloneFileTransfer(profile)
+              val fileTileEnabled = heroConnectEnabled && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(profile)
               PanelQuickTile(
                 label = spec.label,
                 glyph = spec.glyph,
@@ -4048,6 +4090,7 @@ private fun StandalonePortForwardDialog(
   rcReverseUnsupported: Boolean,
   isRemoteSessionLive: Boolean,
   peerControlDenied: Boolean,
+  peerIdleAccessDenied: Boolean = false,
   onToggleStandalone: (Boolean) -> Unit,
   onSaveRules: (List<PortForwardRule>) -> String?,
   onDismiss: () -> Unit,
@@ -4153,11 +4196,12 @@ private fun StandalonePortForwardDialog(
                 subtitle = when {
                   isDirectTcp -> "IP 直连模式未使用加密隧道，无法开启独立端口映射"
                   peerControlDenied && !isStandaloneEnabled -> "对方未允许你控制此设备，无法建立端口映射隧道"
+                  peerIdleAccessDenied && !isStandaloneEnabled -> "对方未开启“允许未远控本机时查看文件或转发端口”，无法开启独立端口映射"
                   isStandaloneEnabled -> "已开启：端口映射正在独立通道运行，多设备可同时开启，远控断开也不会中断"
                   else -> "开启后无需连接远控桌面即可运行端口转发，断开远控时也不会中断"
                 },
                 checked = isStandaloneEnabled,
-                enabled = !isDirectTcp && (!peerControlDenied || isStandaloneEnabled),
+                enabled = !isDirectTcp && ((!peerControlDenied && !peerIdleAccessDenied) || isStandaloneEnabled),
                 onCheckedChange = { checked ->
                   inlineNotice = null
                   onToggleStandalone(checked)

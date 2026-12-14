@@ -1184,6 +1184,8 @@ class ProfileRepository(
           append("],")
         }
         append("\"hostOs\":").append(TunnelClientManager.quoteJson(st.hostOs)).append(',')
+        append("\"controlDenied\":").append(st.controlDenied).append(',')
+        append("\"idleAccessDenied\":").append(st.controlDenied || st.idleAccessDenied).append(',')
         append("\"error\":").append(TunnelClientManager.quoteJson(st.error))
         append('}')
       }
@@ -1227,6 +1229,9 @@ class ProfileRepository(
                 wallpaperHash = obj["wallpaperHash"]?.toString().orEmpty(),
                 peerFingerprint = obj["peerFingerprint"]?.toString().orEmpty(),
                 activeControllers = cachedControllers,
+                controlDenied = (obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false),
+                idleAccessDenied = (obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false) ||
+                  (obj["idleAccessDenied"]?.toString()?.toBooleanStrictOrNull() ?: false),
                 hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
                 error = obj["error"]?.toString().orEmpty(),
               ),

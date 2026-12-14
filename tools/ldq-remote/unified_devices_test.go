@@ -151,6 +151,55 @@ func TestControlDeniedBlocksDesktopConnectFileAndKick(t *testing.T) {
 	}
 }
 
+func TestDesktopIdleAccessDeniedBlocksStandaloneFileAndPortForward(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-idle-deny-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	const profileID = "idle-deny-prof"
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:                  profileID,
+		Name:                "Idle-Deny-Host",
+		SessionProtocol:     SessionProtocolDirectStream,
+		TransportMode:       TransportP2PFirst,
+		TunnelServer:        "127.0.0.1:34880",
+		TunnelRoom:          "idle-deny-room",
+		TunnelToken:         "idle-deny-tok",
+		PeerCertFingerprint: strings.Repeat("B", 64),
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	app.hostStateMu.Lock()
+	if app.hostStatuses == nil {
+		app.hostStatuses = make(map[string]RemoteHostLiveStatus)
+	}
+	app.hostStatuses[profileID] = RemoteHostLiveStatus{
+		ProfileID:        profileID,
+		Online:           true,
+		ControlDenied:    false,
+		IdleAccessDenied: true,
+	}
+	app.hostStateMu.Unlock()
+
+	if app.isProfileControlDenied(profileID) {
+		t.Fatalf("expected isProfileControlDenied=false when only IdleAccessDenied=true")
+	}
+	if !app.isProfileIdleAccessDenied(profileID) {
+		t.Fatalf("expected isProfileIdleAccessDenied=true")
+	}
+	if _, fErr := app.ConnectRemoteFileTransfer(profileID); fErr == nil || !strings.Contains(fErr.Error(), "允许未远控本机时查看文件或转发端口") {
+		t.Fatalf("expected ConnectRemoteFileTransfer blocked by idleAccessDenied, got %v", fErr)
+	}
+	if _, pErr := app.StartStandalonePortForward(profileID); pErr == nil || !strings.Contains(pErr.Error(), "允许未远控本机时查看文件或转发端口") {
+		t.Fatalf("expected StartStandalonePortForward blocked by idleAccessDenied, got %v", pErr)
+	}
+	if got := normalizeDesktopSessionEndedReason(" IDLE_ACCESS_DENIED "); got != tunnel.SessionEndedReasonIdleAccessDenied {
+		t.Fatalf("unexpected normalizeDesktopSessionEndedReason: %q", got)
+	}
+}
+
 func TestDesktopControlDeniedSessionEndedFormatting(t *testing.T) {
 	if got := normalizeDesktopSessionEndedReason(" CONTROL_DENIED "); got != tunnel.SessionEndedReasonControlDenied {
 		t.Fatalf("unexpected normalizeDesktopSessionEndedReason: %q", got)

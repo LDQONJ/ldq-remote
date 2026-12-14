@@ -176,6 +176,10 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 		a.clientMu.Unlock()
 		return "client:" + id, nil
 	}
+	if a.isProfileIdleAccessDenied(id) {
+		a.clientMu.Unlock()
+		return "", errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
+	}
 	if _, sp, ok := a.standaloneFilePeerLocked(); ok && a.standaloneFile.profile.ID == id {
 		a.clientMu.Unlock()
 		return sp.PeerID, nil

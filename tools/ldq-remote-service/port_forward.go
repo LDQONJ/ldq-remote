@@ -1535,17 +1535,22 @@ type hostReverseBinding struct {
 	errMsg      string
 }
 
+const idleAccessDeniedErrMsg = "对方未开启“允许未远控本机时查看文件或转发端口”"
+
 type hostForwardConn struct {
 	host       *HostService
 	hostConnID string
 	conn       *quic.Conn
 	clientFP   string
 
-	mu       sync.Mutex
-	closed   bool
-	ctrlMu   sync.Mutex
-	ctrlSt   *quic.Stream
-	bindings map[string]*hostReverseBinding
+	mu           sync.Mutex
+	closed       bool
+	ctrlMu       sync.Mutex
+	ctrlSt       *quic.Stream
+	ctrlWakeCh   chan struct{}
+	lastRawRules []PortForwardRule
+	hasLastRules bool
+	bindings     map[string]*hostReverseBinding
 }
 
 func (h *HostService) newHostForwardConn(conn *quic.Conn, clientFP string) *hostForwardConn {
@@ -1554,7 +1559,70 @@ func (h *HostService) newHostForwardConn(conn *quic.Conn, clientFP string) *host
 		hostConnID: newLoopTraceID("hc"),
 		conn:       conn,
 		clientFP:   clientFP,
+		ctrlWakeCh: make(chan struct{}, 1),
 		bindings:   make(map[string]*hostReverseBinding),
+	}
+}
+
+func (hc *hostForwardConn) notifyControlSessionChanged() {
+	if hc == nil {
+		return
+	}
+	select {
+	case hc.ctrlWakeCh <- struct{}{}:
+	default:
+	}
+	hc.mu.Lock()
+	closed := hc.closed
+	hasRules := hc.hasLastRules
+	rules := append([]PortForwardRule(nil), hc.lastRawRules...)
+	hc.mu.Unlock()
+	if closed || !hasRules {
+		return
+	}
+	go func() {
+		hc.applyReverseRules(rules)
+		hc.pushReverseStatus()
+	}()
+}
+
+func (hc *hostForwardConn) disableReverseForIdleDenied() {
+	if hc == nil {
+		return
+	}
+	var toClose []net.Listener
+	var releasePorts []int
+	changed := false
+	hc.mu.Lock()
+	if hc.closed {
+		hc.mu.Unlock()
+		return
+	}
+	for _, b := range hc.bindings {
+		if b == nil {
+			continue
+		}
+		if b.ln != nil {
+			toClose = append(toClose, b.ln)
+			releasePorts = append(releasePorts, b.rule.RemotePort)
+			b.ln = nil
+			changed = true
+		}
+		if b.errMsg != idleAccessDeniedErrMsg {
+			b.errMsg = idleAccessDeniedErrMsg
+			changed = true
+		}
+	}
+	hc.mu.Unlock()
+	for _, p := range releasePorts {
+		hc.host.releaseReversePortOwner(p, hc)
+	}
+	for _, ln := range toClose {
+		_ = ln.Close()
+	}
+	if changed {
+		hc.syncReverseListenersToCoord()
+		hc.pushReverseStatus()
 	}
 }
 
@@ -1776,6 +1844,78 @@ func (hc *hostForwardConn) applyReverseRules(rawRules []PortForwardRule) {
 		}
 	}
 
+	hc.mu.Lock()
+	if hc.closed {
+		hc.mu.Unlock()
+		return
+	}
+	hc.lastRawRules = append([]PortForwardRule(nil), rawRules...)
+	hc.hasLastRules = true
+	hc.mu.Unlock()
+
+	if len(desired) > 0 && hc.host != nil && !hc.host.canAccessFileOrPortForPeer(hc.clientFP) {
+		// If a remote-control session is currently starting on this peer, allow a brief
+		// grace window for streamTypeStreamCtrl / streamTypeTCP to register before rejecting.
+		waitDeadline := time.NewTimer(1500 * time.Millisecond)
+		pollTicker := time.NewTicker(40 * time.Millisecond)
+		allowed := false
+	waitLoop:
+		for {
+			if hc.host.canAccessFileOrPortForPeer(hc.clientFP) {
+				allowed = true
+				break
+			}
+			hc.mu.Lock()
+			isClosed := hc.closed
+			hc.mu.Unlock()
+			if isClosed || (hc.conn != nil && hc.conn.Context().Err() != nil) {
+				break
+			}
+			select {
+			case <-hc.ctrlWakeCh:
+			case <-pollTicker.C:
+			case <-waitDeadline.C:
+				break waitLoop
+			}
+		}
+		waitDeadline.Stop()
+		pollTicker.Stop()
+		if !allowed && !hc.host.canAccessFileOrPortForPeer(hc.clientFP) {
+			var toClose []net.Listener
+			var releasePorts []int
+			hc.mu.Lock()
+			if hc.closed {
+				hc.mu.Unlock()
+				return
+			}
+			for id, b := range hc.bindings {
+				if b != nil && b.ln != nil {
+					toClose = append(toClose, b.ln)
+					releasePorts = append(releasePorts, b.rule.RemotePort)
+				}
+				delete(hc.bindings, id)
+			}
+			for _, r := range norm {
+				if r.Direction == PortForwardReverse && r.Enabled {
+					hc.bindings[r.ID] = &hostReverseBinding{
+						rule:   r,
+						hopID:  hc.hostConnID + ":" + r.ID,
+						errMsg: idleAccessDeniedErrMsg,
+					}
+				}
+			}
+			hc.mu.Unlock()
+			for _, p := range releasePorts {
+				hc.host.releaseReversePortOwner(p, hc)
+			}
+			for _, ln := range toClose {
+				_ = ln.Close()
+			}
+			hc.syncReverseListenersToCoord()
+			return
+		}
+	}
+
 	var toClose []net.Listener
 	var releasePorts []int
 
@@ -1786,7 +1926,7 @@ func (hc *hostForwardConn) applyReverseRules(rawRules []PortForwardRule) {
 	}
 	for id, b := range hc.bindings {
 		next, ok := desired[id]
-		if !ok || next.RemotePort != b.rule.RemotePort || next.LocalPort != b.rule.LocalPort ||
+		if !ok || b.ln == nil || next.RemotePort != b.rule.RemotePort || next.LocalPort != b.rule.LocalPort ||
 			normalizeForwardTargetHost(next.LocalHost) != normalizeForwardTargetHost(b.rule.LocalHost) {
 			if b.ln != nil {
 				toClose = append(toClose, b.ln)
