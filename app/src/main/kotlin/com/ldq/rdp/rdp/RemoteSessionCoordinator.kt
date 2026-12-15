@@ -1059,6 +1059,10 @@ object RemoteSessionCoordinator {
           val osChanged = discoveredHostOs.isNotBlank() && discoveredHostOs != normalizeHostOs(curProfile.hostOs)
           val screenChanged = discoveredSW > 0 && discoveredSH > 0 &&
             (discoveredSW != curProfile.hostScreenWidth || discoveredSH != curProfile.hostScreenHeight)
+          val discoveredOverlayIps = tunnelSt?.overlayIps.orEmpty()
+          if (discoveredOverlayIps.isNotEmpty()) {
+            repository.updateOverlayHintIps(curProfile.id, discoveredOverlayIps)
+          }
           if (osChanged || screenChanged) {
             repository.updateHostMetadata(curProfile.id, discoveredHostOs, discoveredSW, discoveredSH)
             mainHandler.post {

@@ -233,6 +233,12 @@ func TestRemoteClientValidationAndTunnelConfig(t *testing.T) {
 	if cfgRelaySwitch.Mode != tunnel.ModeRelay || !cfgRelaySwitch.AllowRelayFallback || cfgRelaySwitch.PreferredRoute != "relay-v6" || cfgRelaySwitch.PreferredAddr != "[2001:db8::1]:34880" || cfgRelaySwitch.ListenAddr != "127.0.0.1:50000" {
 		t.Fatalf("unexpected relay-switch tunnel config: %+v", cfgRelaySwitch)
 	}
+	profRelay := prof
+	profRelay.TransportMode = TransportRelayOnly
+	cfgOvSwitch := buildClientTunnelConfig(profRelay, app.stateDirOverride, "overlay-v4", "10.2.0.101:53493", "")
+	if cfgOvSwitch.Mode != tunnel.ModeP2P || cfgOvSwitch.PreferredRoute != "overlay-v4" || cfgOvSwitch.PreferredAddr != "10.2.0.101:53493" {
+		t.Fatalf("unexpected overlay-switch tunnel config from RELAY_ONLY: %+v", cfgOvSwitch)
+	}
 	if prof.AggressivePunch || cfgP2P.AggressivePunch {
 		t.Fatalf("expected explicit zero struct AggressivePunch=false, prof=%v cfg=%+v", prof.AggressivePunch, cfgP2P)
 	}

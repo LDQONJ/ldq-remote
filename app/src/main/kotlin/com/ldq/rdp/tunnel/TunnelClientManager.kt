@@ -10,6 +10,7 @@ import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.formatRelayAddrWithDefaultPort
 import com.ldq.rdp.model.normalizeHostOs
+import com.ldq.rdp.model.normalizeOverlayHintIps
 import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.normalizeRelayServerEntries
 import com.ldq.rdp.model.validatePortForwardRules
@@ -56,6 +57,8 @@ data class TunnelEndpointConfig(
   val preferredAddr: String = "",
   val deviceName: String = "",
   val deviceType: String = "android",
+  val overlayHintIps: List<String> = emptyList(),
+  val disableOverlayDiscovery: Boolean = false,
   val portForwards: List<PortForwardRule> = emptyList(),
 )
 
@@ -77,6 +80,7 @@ data class PairedPeerHostDescriptor(
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
   val pairedAtMs: Long = 0L,
+  val overlayIps: List<String> = emptyList(),
 )
 
 data class PairHostResult(
@@ -100,6 +104,7 @@ data class PairHostResult(
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
   val pairedAtMs: Long = 0L,
+  val overlayIps: List<String> = emptyList(),
 )
 
 data class RemoteControllerInfo(
@@ -147,6 +152,7 @@ data class HostStartConfig(
   val standbyRegisterIntervalSec: Int = 0,
   val hostClientFingerprint: String = "",
   val clientIdentityDir: String = "",
+  val disableOverlayDiscovery: Boolean = false,
 )
 
 data class HostStreamConsentEvent(
@@ -252,6 +258,7 @@ data class HostProbeStatus(
   val idleAccessDenied: Boolean = false,
   val peerUnpaired: Boolean = false,
   val peerUnpairedAtMs: Long = 0L,
+  val overlayIps: List<String> = emptyList(),
   val error: String = "",
 )
 
@@ -280,6 +287,7 @@ data class TunnelStartResult(
   val activeFamily: String = "",
   val serverAddrs: List<String> = emptyList(),
   val relayServers: List<RelayServerEntry> = emptyList(),
+  val overlayIps: List<String> = emptyList(),
   val relayDisabled: Boolean = false,
 )
 
@@ -326,6 +334,7 @@ data class TunnelStatusSnapshot(
   val sessionEndedBy: String = "",
   val portForwardStatuses: List<PortForwardStatus> = emptyList(),
   val reverseForwardUnsupported: Boolean = false,
+  val overlayIps: List<String> = emptyList(),
 )
 
 data class ExtendInvitePayload(
@@ -373,6 +382,8 @@ interface TunnelBridge {
     """{"ok":false,"error":"bridge does not support extend standby"}"""
   fun stopExtendStandby(handle: Long) = Unit
   fun setWifiNetworkHintJson(hintJson: String) = Unit
+  fun setVpnNetworkHintJson(hintJson: String) = Unit
+  fun setOverlayDiscoveryEnabled(enabled: Boolean) = Unit
 
   fun fileOpJson(handle: Long, requestJson: String): String =
     """{"ok":false,"error":"bridge does not support file transfer"}"""
@@ -493,6 +504,10 @@ object JniTunnelBridge : TunnelBridge {
   override fun stopExtendStandby(handle: Long) = NativeTunnel.nativeStopExtendStandby(handle)
   override fun setWifiNetworkHintJson(hintJson: String) =
     NativeTunnel.nativeSetWifiNetworkHintJson(hintJson)
+  override fun setVpnNetworkHintJson(hintJson: String) =
+    NativeTunnel.setVpnNetworkHintJson(hintJson)
+  override fun setOverlayDiscoveryEnabled(enabled: Boolean) =
+    NativeTunnel.setOverlayDiscoveryEnabled(enabled)
 
   override fun fileOpJson(handle: Long, requestJson: String): String =
     NativeTunnel.nativeFileOpJson(handle, requestJson)
@@ -662,10 +677,16 @@ object JniTunnelBridge : TunnelBridge {
 class TunnelClientManager(
   private val bridge: TunnelBridge = JniTunnelBridge,
   private val wifiHintJsonProvider: () -> String = { AndroidWifiNetworkHelper.snapshotHintJson() },
+  private val vpnHintJsonProvider: () -> String = { AndroidVpnNetworkHelper.snapshotHintJson() },
+  private val overlayDiscoveryEnabledProvider: () -> Boolean = { AndroidVpnNetworkHelper.isOverlayDiscoveryEnabled() },
 ) {
   private fun syncWifiNetworkHint() {
+    val ovEnabled = runCatching { overlayDiscoveryEnabledProvider() }.getOrDefault(true)
+    bridge.setOverlayDiscoveryEnabled(ovEnabled)
     val hintJson = runCatching { wifiHintJsonProvider() }.getOrDefault("{}")
     bridge.setWifiNetworkHintJson(hintJson)
+    val vpnHintJson = runCatching { vpnHintJsonProvider() }.getOrDefault("{}")
+    bridge.setVpnNetworkHintJson(vpnHintJson)
   }
   fun getLocalFingerprint(identityDir: String): Result<String> {
     if (!bridge.isAvailable()) {
@@ -696,12 +717,14 @@ class TunnelClientManager(
     hostServerToken: String = "",
     hostScreenWidth: Int = 0,
     hostScreenHeight: Int = 0,
+    peerHintIps: List<String> = emptyList(),
   ): Result<PairHostResult> {
     if (!bridge.isAvailable()) {
       return Result.failure(
         IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
       )
     }
+    val ovEnabled = runCatching { overlayDiscoveryEnabledProvider() }.getOrDefault(true)
     val reqJson = buildPairRequestJson(
       identityDir = identityDir,
       deviceName = deviceName,
@@ -724,6 +747,8 @@ class TunnelClientManager(
       hostServerToken = hostServerToken,
       hostScreenWidth = hostScreenWidth,
       hostScreenHeight = hostScreenHeight,
+      peerHintIps = peerHintIps,
+      disableOverlayDiscovery = !ovEnabled,
     )
     syncWifiNetworkHint()
     return parsePairResponse(bridge.pairHostJson(reqJson))
@@ -1068,6 +1093,7 @@ class TunnelClientManager(
     profiles: List<ConnectionProfile>,
     identityDir: String,
     timeoutMs: Int = 1600,
+    forceOverlayScan: Boolean = false,
   ): Result<Map<String, HostProbeStatus>> {
     if (profiles.isEmpty()) return Result.success(emptyMap())
     if (!bridge.isAvailable()) {
@@ -1075,7 +1101,14 @@ class TunnelClientManager(
         IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
       )
     }
-    val reqJson = buildProbeHostsJson(profiles, identityDir, timeoutMs)
+    val ovEnabled = runCatching { overlayDiscoveryEnabledProvider() }.getOrDefault(true)
+    val reqJson = buildProbeHostsJson(
+      profiles = profiles,
+      identityDir = identityDir,
+      timeoutMs = timeoutMs,
+      forceOverlayScan = forceOverlayScan,
+      disableOverlayDiscovery = !ovEnabled,
+    )
     syncWifiNetworkHint()
     return parseProbeResponse(bridge.probeHostsJson(reqJson))
   }
@@ -1170,7 +1203,9 @@ class TunnelClientManager(
       )
     }
     syncWifiNetworkHint()
-    return parseStartHostResponse(bridge.startHostJson(buildStartHostJson(config)))
+    val ovEnabled = runCatching { overlayDiscoveryEnabledProvider() }.getOrDefault(true)
+    val effCfg = if (!ovEnabled) config.copy(disableOverlayDiscovery = true) else config
+    return parseStartHostResponse(bridge.startHostJson(buildStartHostJson(effCfg)))
   }
 
   fun stopHost(handle: Long) {
@@ -1627,6 +1662,7 @@ class TunnelClientManager(
       val room = profile.tunnelRoom.trim().ifBlank { "win-pc" }
       val isRelayOnly = profile.transportMode == TransportMode.RELAY_ONLY
       val isExplicitRelay = isRelayRoute(preferredRoute)
+      val ovEnabled = runCatching { AndroidVpnNetworkHelper.isOverlayDiscoveryEnabled() }.getOrDefault(true)
       return TunnelEndpointConfig(
         serverHost = serverHost,
         serverPort = serverPort,
@@ -1644,6 +1680,8 @@ class TunnelClientManager(
         preferredAddr = preferredAddr.trim(),
         deviceName = defaultAndroidDeviceName(),
         deviceType = "android",
+        overlayHintIps = normalizeOverlayHintIps(profile.overlayHintIps),
+        disableOverlayDiscovery = !ovEnabled,
         portForwards = if (includePortForwards) normalizePortForwardRules(profile.portForwards) else emptyList(),
       )
     }
@@ -1696,6 +1734,15 @@ class TunnelClientManager(
       val devType = cfg.deviceType.trim().ifBlank { "android" }
       append("\"deviceName\":").append(quoteJson(devName)).append(',')
       append("\"deviceType\":").append(quoteJson(devType)).append(',')
+      val normOvHints = normalizeOverlayHintIps(cfg.overlayHintIps)
+      if (normOvHints.isNotEmpty()) {
+        append("\"overlayHintIps\":")
+        appendStringArrayJson(this, normOvHints)
+        append(',')
+      }
+      if (cfg.disableOverlayDiscovery) {
+        append("\"disableOverlayDiscovery\":true,")
+      }
       append("\"identityDir\":").append(quoteJson(cfg.identityDir)).append(',')
       append("\"peerFingerprint\":").append(quoteJson(cfg.peerFingerprint))
       append('}')
@@ -1822,6 +1869,8 @@ class TunnelClientManager(
       hostServerToken: String = "",
       hostScreenWidth: Int = 0,
       hostScreenHeight: Int = 0,
+      peerHintIps: List<String> = emptyList(),
+      disableOverlayDiscovery: Boolean = false,
     ): String = buildString {
       val normRelays = normalizeRelayServerEntries(relayServers)
       val effServerHost = serverHost.trim().ifBlank {
@@ -1885,6 +1934,14 @@ class TunnelClientManager(
         append(",\"hostScreenWidth\":").append(hostScreenWidth)
         append(",\"hostScreenHeight\":").append(hostScreenHeight)
       }
+      val cleanPeerHints = peerHintIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(4)
+      if (cleanPeerHints.isNotEmpty()) {
+        append(",\"peerHintIps\":")
+        appendStringArrayJson(this, cleanPeerHints)
+      }
+      if (disableOverlayDiscovery) {
+        append(",\"disableOverlayDiscovery\":true")
+      }
       append(",\"timeoutMs\":").append(timeoutMs.coerceIn(2000, 60000))
       append('}')
     }
@@ -1921,6 +1978,7 @@ class TunnelClientManager(
         screenWidth = rawObj["screenWidth"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
         screenHeight = rawObj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
         pairedAtMs = asJsonLong(rawObj["pairedAtMs"]).coerceAtLeast(0L),
+        overlayIps = parseJsonStringList(rawObj["overlayIps"]),
       )
     }
 
@@ -1928,6 +1986,8 @@ class TunnelClientManager(
       profiles: List<ConnectionProfile>,
       identityDir: String,
       timeoutMs: Int = 1600,
+      forceOverlayScan: Boolean = false,
+      disableOverlayDiscovery: Boolean = false,
     ): String = buildString {
       append('{')
       append("\"timeoutMs\":").append(timeoutMs.coerceIn(400, 10000)).append(',')
@@ -1965,6 +2025,17 @@ class TunnelClientManager(
         if (identityDir.isNotBlank()) {
           append(",\"identityDir\":").append(quoteJson(identityDir))
         }
+        val normHints = normalizeOverlayHintIps(p.overlayHintIps)
+        if (normHints.isNotEmpty()) {
+          append(",\"overlayHintIps\":")
+          appendStringArrayJson(this, normHints)
+        }
+        if (forceOverlayScan) {
+          append(",\"forceOverlayScan\":true")
+        }
+        if (disableOverlayDiscovery) {
+          append(",\"disableOverlayDiscovery\":true")
+        }
         append('}')
       }
       append("]}")
@@ -1999,6 +2070,7 @@ class TunnelClientManager(
           idleAccessDenied = asJsonBool(obj["controlDenied"]) || asJsonBool(obj["idleAccessDenied"]),
           peerUnpaired = asJsonBool(obj["peerUnpaired"]),
           peerUnpairedAtMs = asJsonLong(obj["peerUnpairedAtMs"]).coerceAtLeast(0L),
+          overlayIps = parseJsonStringList(obj["overlayIps"]),
           error = obj["error"]?.toString().orEmpty(),
         )
       }
@@ -2107,6 +2179,9 @@ class TunnelClientManager(
       }
       if (cfg.clientIdentityDir.isNotBlank()) {
         append("\"clientIdentityDir\":").append(quoteJson(cfg.clientIdentityDir)).append(',')
+      }
+      if (cfg.disableOverlayDiscovery) {
+        append("\"disableOverlayDiscovery\":true,")
       }
       append("\"streamTargetAddr\":").append(quoteJson(cfg.streamTargetAddr))
       append('}')
@@ -2541,6 +2616,7 @@ class TunnelClientManager(
         activeFamily = rawObj["activeFamily"]?.toString().orEmpty(),
         serverAddrs = parseJsonStringList(rawObj["serverAddrs"]),
         relayServers = parseRelayServerEntries(rawObj["relayServers"]),
+        overlayIps = parseJsonStringList(rawObj["overlayIps"]),
         relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
       )
     }
@@ -2590,6 +2666,7 @@ class TunnelClientManager(
         sessionEndedBy = rawObj["sessionEndedBy"]?.toString().orEmpty(),
         portForwardStatuses = parsePortForwardStatuses(rawObj["portForwardStatuses"]),
         reverseForwardUnsupported = rawObj["reverseForwardUnsupported"]?.toString() == "true",
+        overlayIps = parseJsonStringList(rawObj["overlayIps"]),
       )
     }.getOrNull()
 

@@ -149,6 +149,8 @@ extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetStreamTarget(JNIEn
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostGetConfigJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jhostName);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSaveConfigJson(JNIEnv* env, jclass cls, jstring jreq);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetWifiNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetVpnNetworkHintJson(JNIEnv* env, jclass cls, jstring jhint);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetOverlayDiscoveryEnabled(JNIEnv* env, jclass cls, jboolean jenabled);
 
 #ifdef __cplusplus
 }

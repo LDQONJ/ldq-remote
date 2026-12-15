@@ -59,6 +59,7 @@ type hostFlagValues struct {
 	target         *string
 	streamTarget   *string
 	noAutoStreamer *bool
+	disableOverlay *bool
 	bind           *string
 	upnp           *bool
 	stateDir       *string
@@ -76,6 +77,7 @@ func registerHostFlags(fs *flag.FlagSet) *hostFlagValues {
 		target:         fs.String("target", "127.0.0.1:3389", "本地 RDP 服务地址 (仅 Windows)"),
 		streamTarget:   fs.String("stream-target", "127.0.0.1:34890", "本地串流捕获端地址 (off 禁用)"),
 		noAutoStreamer: fs.Bool("no-auto-streamer", false, "禁用按需自动启动同目录 ldq-remote-streamer"),
+		disableOverlay: fs.Bool("disable-overlay-discovery", false, "禁用虚拟组网（EasyTier/WireGuard/Tailscale）自动发现"),
 		bind:           fs.String("bind", "auto", "绑定物理网卡 IPv4/IPv6 (auto 自动跳过 Clash/TUN 虚拟网卡)"),
 		upnp:           fs.Bool("upnp", true, "自动申请路由器 UPnP UDP 端口映射并定时续租"),
 		stateDir:       fs.String("state-dir", "", "证书与白名单持久化目录 (默认用户配置目录)"),
@@ -231,8 +233,9 @@ func runHost(ctx context.Context, args []string) {
 		ServerToken:         *hf.serverToken,
 		TargetAddr:          *hf.target,
 		StreamTargetAddr:    *hf.streamTarget,
-		DisableAutoStreamer: *hf.noAutoStreamer,
-		BindIP:              *hf.bind,
+		DisableAutoStreamer:     *hf.noAutoStreamer,
+		DisableOverlayDiscovery: *hf.disableOverlay,
+		BindIP:                  *hf.bind,
 		UseUPnP:             *hf.upnp,
 		StateDir:            *hf.stateDir,
 		AllowClients:        parseAllowClients(*hf.allowClient),
@@ -631,8 +634,9 @@ func runServiceInstall(args []string) {
 		ServerToken:         *hf.serverToken,
 		TargetAddr:          *hf.target,
 		StreamTargetAddr:    *hf.streamTarget,
-		DisableAutoStreamer: *hf.noAutoStreamer,
-		BindIP:              *hf.bind,
+		DisableAutoStreamer:     *hf.noAutoStreamer,
+		DisableOverlayDiscovery: *hf.disableOverlay,
+		BindIP:                  *hf.bind,
 		UseUPnP:             *hf.upnp,
 		StateDir:            resolvedStateDir,
 		AllowClients:        parseAllowClients(*hf.allowClient),

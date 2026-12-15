@@ -13,6 +13,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -42,8 +43,10 @@ type ClientConfig struct {
 	AggressivePunch        bool // Enable STUN NAT classification, port prediction, and multi-socket birthday-paradox punch + auto-coordination
 	STUNProbeAddrs         []string // Optional override STUN servers; nil uses built-in defaults, empty non-nil disables external STUN
 	BindIP                 string
-	LanDiscoveryPort       int    // 0 = default 34881, -1 = disabled, >0 = custom UDP port
-	ListenAddr             string // defaults to "127.0.0.1:0"
+	LanDiscoveryPort        int      // 0 = default 34881, -1 = disabled, >0 = custom UDP port
+	OverlayHintIPs          []string // Optional cached peer overlay VPN IPs for zero-relay unicast discovery
+	DisableOverlayDiscovery bool     // True disables overlay / mesh VPN socket binding & probing
+	ListenAddr              string   // defaults to "127.0.0.1:0"
 	StreamListenAddr      string // defaults to "127.0.0.1:0" (DirectStream local proxy)
 	PunchTimeout          time.Duration
 	DialTimeout           time.Duration // Optional per-candidate QUIC dial timeout override
@@ -115,6 +118,7 @@ type TunnelStatus struct {
 	SessionEndedBy            string                  `json:"sessionEndedBy,omitempty"`
 	PortForwardStatuses       []PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
 	ReverseForwardUnsupported bool                    `json:"reverseForwardUnsupported,omitempty"`
+	OverlayIPs                []string                `json:"overlayIps,omitempty"`
 	Error                     string                  `json:"error,omitempty"`
 }
 
@@ -156,7 +160,9 @@ type ClientSession struct {
 	identity       *DeviceIdentity
 	ds             *dualStackTransport
 	lanDS          *dualStackTransport
+	overlayPool    *overlayTransportPool
 	wifiHint       AndroidWifiHint
+	overlayIPsInit []string
 	activeMux      *mediaMuxPacketConn
 	qConn          *quic.Conn
 	tcpLn          net.Listener
@@ -472,14 +478,15 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 	lanPort := cfg.LanDiscoveryPort
-	lanDiscEnabled := cfg.Mode == ModeP2P && strings.TrimSpace(cfg.Token) != "" && cfg.LanDiscoveryPort >= 0
-	if lanDiscEnabled && lanPort == 0 {
-		if strings.TrimSpace(cfg.BindIP) == "127.0.0.1" {
-			lanDiscEnabled = false
+	lanMonitorEnabled := strings.TrimSpace(cfg.Token) != "" && cfg.LanDiscoveryPort >= 0
+	if lanMonitorEnabled && lanPort == 0 {
+		if isLoopbackBindIP(cfg.BindIP) {
+			lanMonitorEnabled = false
 		} else {
 			lanPort = LanPairDiscoveryPort
 		}
 	}
+	lanDiscEnabled := cfg.Mode == ModeP2P && lanMonitorEnabled
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	dialPhaseCtx := ctx
@@ -530,6 +537,16 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	replay := NewReplayGuard()
 	expectedHostFP := NormalizeFingerprint(cfg.PeerFingerprint)
 	lanDS, wifiHint := newAndroidWifiCompanionTransport(cfg.BindIP, true, true)
+	overlayPool, overlaySnap := newOverlayTransportPool(cfg.BindIP, cfg.DisableOverlayDiscovery)
+	overlayDiscEnabled := strings.TrimSpace(cfg.Token) != "" && cfg.LanDiscoveryPort >= 0 && overlayPool.hasAny()
+	overlayDiscPort := lanPort
+	if overlayDiscPort <= 0 {
+		overlayDiscPort = LanPairDiscoveryPort
+	}
+	var overlayPlan OverlayDiscoveryPlan
+	if overlayDiscEnabled {
+		overlayPlan = BuildOverlayDiscoveryPlan(overlaySnap, cfg.OverlayHintIPs, false)
+	}
 
 	if cfg.Mode == ModeP2P && expectedHostFP != "" && !isRelayRoute(strings.TrimSpace(cfg.PreferredRoute)) {
 		if preConn, preRemote, preRtt, ok := takePrePunchedSocket(cfg.Room, expectedHostFP, strings.TrimSpace(cfg.PreferredAddr)); ok {
@@ -578,6 +595,9 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			if lanDS != nil {
 				lanDS.close()
 			}
+			if overlayPool != nil {
+				overlayPool.close()
+			}
 			return nil, fmt.Errorf("未配置中转服务器地址")
 		}
 		log.Printf("[client] 未配置中转服务器地址，优先尝试局域网无中转直连发现 (room=%s)", cfg.Room)
@@ -586,6 +606,9 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			cancel()
 			if lanDS != nil {
 				lanDS.close()
+			}
+			if overlayPool != nil {
+				overlayPool.close()
 			}
 			return nil, fmt.Errorf("解析中转服务器地址失败: %w", resolveRelayErr)
 		}
@@ -598,14 +621,26 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if lanDS != nil {
 			lanDS.close()
 		}
+		if overlayPool != nil {
+			overlayPool.close()
+		}
 		return nil, fmt.Errorf("创建本地 UDP Socket 失败: %w", err)
 	}
 
+	var overlayBgCancel context.CancelFunc
+	var overlayBgWg sync.WaitGroup
 	cleanupOnErr := func() {
+		if overlayBgCancel != nil {
+			overlayBgCancel()
+		}
 		cancel()
+		overlayBgWg.Wait()
 		ds.close()
 		if lanDS != nil {
 			lanDS.close()
+		}
+		if overlayPool != nil {
+			overlayPool.close()
 		}
 	}
 
@@ -641,14 +676,15 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		localV6Prefixes      = collectLocalIPv6Prefixes()
 		peerInfoCh           = make(chan struct{}, 4)
 		punchReadyCh         = make(chan struct{}, 8)
-		localAddrs           = collectCombinedLocalDualStackAddrs(ds, lanDS)
+		localAddrs           = collectCombinedLocalAddrsWithOverlay(ds, lanDS, overlayPool)
+		discoveredOvIPs      []string
 	)
 	lanSendDS := ds
 	if lanDS.hasV4() {
 		lanSendDS = lanDS
 	}
 	var lanTargets []*net.UDPAddr
-	if lanDiscEnabled && lanSendDS.hasV4() {
+	if lanMonitorEnabled && lanSendDS.hasV4() {
 		lanTargets = collectBroadcastTargets(lanPort, cfg.BindIP)
 	}
 
@@ -698,7 +734,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if dst == nil || kind == "" || isRelayRoute(kind) {
 			return preparedDirectPing{}, false
 		}
-		if tr, _, _ := selectTransportForTarget(ds, lanDS, dst, kind, wifiHint).forAddr(dst); tr == nil {
+		if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, kind, wifiHint).forAddr(dst); tr == nil {
 			return preparedDirectPing{}, false
 		}
 		altProbeSeq++
@@ -732,7 +768,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if p.dst == nil {
 			return false
 		}
-		if wErr := selectTransportForTarget(ds, lanDS, p.dst, p.kind, wifiHint).writeControl(p.ping, p.dst); wErr == nil {
+		if wErr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, p.dst, p.kind, wifiHint).writeControl(p.ping, p.dst); wErr == nil {
 			sigMu.Lock()
 			directSentCounts[p.rk]++
 			if !isRelayRoute(p.kind) && p.dst.IP != nil && p.dst.IP.To4() == nil && v6FirstProbeAt.IsZero() {
@@ -770,7 +806,6 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			dialPhaseActive := activeSess == nil
 			sessMu.RUnlock()
 			var earlyPings []preparedDirectPing
-			nowEarly := time.Now()
 			sigMu.Lock()
 			recordRelayCapabilityWithSiblings(relayDisabledSrvs, relayEnabledSrvs, relaySiblings, udpRemote, pkt.RelayDisabled)
 			if pkt.Observed != "" {
@@ -791,9 +826,15 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				signaledHostFP = NormalizeFingerprint(pkt.PeerFP)
 			}
 			for _, rawLocal := range pkt.LocalAddrs {
-				if ua, uErr := net.ResolveUDPAddr("udp4", rawLocal); uErr == nil {
-					if nu := normalizeUDPAddr(ua); nu != nil && isPublicRoutableIPv4(nu.IP) {
-						mergeCandidateAddr(&rawCandidates, seenCands, RouteP2PV4, nu.String())
+				if ua, uErr := net.ResolveUDPAddr("udp", rawLocal); uErr == nil {
+					if nu := normalizeUDPAddr(ua); nu != nil {
+						if addrFamily(nu) == "v4" && isPublicRoutableIPv4(nu.IP) {
+							mergeCandidateAddr(&rawCandidates, seenCands, RouteP2PV4, nu.String())
+						} else if overlaySnap.IsOverlayIP(nu.IP) || isCGNATRFC6598(nu.IP) || isTailscaleULA(nu.IP) {
+							kind := classifyDirectCandidateKindWithSnapshot(RouteOverlayV4, nu, localV6Prefixes, overlaySnap)
+							mergeCandidateAddr(&rawCandidates, seenCands, kind, nu.String())
+							discoveredOvIPs = append(discoveredOvIPs, nu.IP.String())
+						}
 					}
 				}
 			}
@@ -801,7 +842,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				peerPubByFam[fam] = pkt.PeerPublic
 				guessKind := RouteP2PV4
 				if u, uErr := net.ResolveUDPAddr("udp", pkt.PeerPublic); uErr == nil {
-					guessKind = classifyDirectCandidateKind(RouteP2PV4, normalizeUDPAddr(u))
+					guessKind = classifyDirectCandidateKindWithSnapshot(RouteP2PV4, normalizeUDPAddr(u), localV6Prefixes, overlaySnap)
 				}
 				mergeCandidateAddr(&rawCandidates, seenCands, guessKind, pkt.PeerPublic)
 			}
@@ -809,7 +850,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				kind := c.Kind
 				if !isRelayRoute(kind) {
 					if u, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
-						kind = classifyDirectCandidateKind(c.Kind, normalizeUDPAddr(u))
+						kind = classifyDirectCandidateKindWithSnapshot(c.Kind, normalizeUDPAddr(u), localV6Prefixes, overlaySnap)
 					}
 				}
 				mergeCandidateAddr(&rawCandidates, seenCands, kind, c.Addr)
@@ -842,7 +883,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 						continue
 					}
 					earlyDirectPunched[ek] = true
-					if pp, ok := queueDirectPingLocked(nu, c.Kind, nowEarly); ok {
+					if pp, ok := queueDirectPingLocked(nu, c.Kind, time.Now()); ok {
 						earlyPings = append(earlyPings, pp)
 					}
 				}
@@ -897,7 +938,6 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					ObservedAddrs: collectDistinctPublicEndpointStrings(pkt.LocalAddrs, 8),
 				}
 				var coordPings []preparedDirectPing
-				nowCoord := time.Now()
 				sessMu.RLock()
 				s := activeSess
 				sessMu.RUnlock()
@@ -916,14 +956,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					}
 					effKind := kind
 					if effKind == "" || !isRelayRoute(effKind) {
-						effKind = classifyDirectCandidateKind(RouteP2PV4, nu)
+						effKind = classifyDirectCandidateKindWithSnapshot(RouteP2PV4, nu, localV6Prefixes, overlaySnap)
 					}
 					mergeCandidateAddr(&rawCandidates, seenCands, effKind, nu.String())
 					if dialPhaseActive && cfg.Mode == ModeP2P && !isRelayRoute(strings.TrimSpace(cfg.PreferredRoute)) {
 						ek := effKind + "|" + nu.String()
 						if !earlyDirectPunched[ek] && len(earlyDirectPunched) < 40 {
 							earlyDirectPunched[ek] = true
-							if pp, ok := queueDirectPingLocked(nu, effKind, nowCoord); ok {
+							if pp, ok := queueDirectPingLocked(nu, effKind, time.Now()); ok {
 								coordPings = append(coordPings, pp)
 							}
 						}
@@ -1027,7 +1067,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			}
 
 		case MsgLanHostOffer:
-			if !lanDiscEnabled {
+			if !lanMonitorEnabled && !overlayDiscEnabled {
 				return
 			}
 			if replay.CheckAndRecord("lanoffer:"+ipKeyFromAddr(udpRemote), pkt.Timestamp, pkt.Nonce) != nil {
@@ -1045,7 +1085,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				if u, uErr := net.ResolveUDPAddr("udp", rawAddr); uErr == nil {
 					if nu := normalizeUDPAddr(u); nu != nil {
 						lanCands = append(lanCands, CandidateEndpoint{
-							Kind: classifyDirectCandidateKind("", nu),
+							Kind: classifyDirectCandidateKindWithSnapshot("", nu, localV6Prefixes, overlaySnap),
 							Addr: nu.String(),
 						})
 					}
@@ -1054,12 +1094,23 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			if len(lanCands) == 0 {
 				return
 			}
+			normOfferRemote := normalizeUDPAddr(udpRemote)
 			sigMu.Lock()
 			if signaledHostFP == "" {
 				signaledHostFP = offerFP
 			}
 			for _, c := range lanCands {
 				mergeCandidateAddr(&rawCandidates, seenCands, c.Kind, c.Addr)
+				if isOverlayRoute(c.Kind) {
+					hostPart, _ := splitHostPortOrIP(c.Addr, 0)
+					if hostPart != "" {
+						discoveredOvIPs = append(discoveredOvIPs, hostPart)
+					}
+				}
+			}
+			if normOfferRemote != nil && (overlaySnap.IsOverlayIP(normOfferRemote.IP) || isCGNATRFC6598(normOfferRemote.IP) || isTailscaleULA(normOfferRemote.IP)) {
+				RecordOverlayActivePeer(normOfferRemote.IP)
+				discoveredOvIPs = append(discoveredOvIPs, normOfferRemote.IP.String())
 			}
 			lanDiscovered = true
 			select {
@@ -1129,7 +1180,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 						// Responder replied from a different IP/port than probed (e.g. dual-IPv6 [::] source
 						// mismatch or NAT port remap). Do not credit the unconfirmed target tuple; send
 						// an immediate confirmation ping directly to the actual responder tuple instead.
-						respKind := classifyObservedDirectKind(normRemote, localV6Prefixes)
+						respKind := classifyObservedDirectKindWithSnapshot(normRemote, localV6Prefixes, overlaySnap)
 						respKey := routeKey(respKind, normRemote.String())
 						if !altPongProbed[respKey] && len(altPongProbed) < 16 {
 							altPongProbed[respKey] = true
@@ -1161,11 +1212,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				}
 				SignControlPacket(&pong, "ldq-punch", cfg.Token)
 				if dst := normalizeUDPAddr(udpRemote); dst != nil {
-					if lanDS != nil && isLANAddrForDS(dst, lanDS) {
-						_ = lanDS.writeControl(pong, dst)
-					} else {
-						_ = ds.writeControl(pong, dst)
-					}
+					_ = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint).writeControl(pong, dst)
 				}
 			}
 		}
@@ -1174,9 +1221,12 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	if lanDS != nil {
 		lanDS.startControlLoops(ctx, handleClientPacket)
 	}
+	if overlayPool != nil {
+		overlayPool.startControlLoops(ctx, handleClientPacket)
+	}
 
 	sendJoinTo := func(mode string, targets []*net.UDPAddr) {
-		curLocalAddrs := collectCombinedLocalDualStackAddrs(ds, lanDS)
+		curLocalAddrs := collectCombinedLocalAddrsWithOverlay(ds, lanDS, overlayPool)
 		if len(curLocalAddrs) == 0 {
 			curLocalAddrs = localAddrs
 		}
@@ -1284,10 +1334,8 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		return len(allSrv)
 	}
 
+	var overlayBgOnce sync.Once
 	sendLanDiscover := func() {
-		if !lanDiscEnabled || !lanSendDS.hasV4() || len(lanTargets) == 0 {
-			return
-		}
 		sigMu.Lock()
 		alreadyDiscovered := lanDiscovered
 		lanSeqGen++
@@ -1296,18 +1344,102 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if alreadyDiscovered {
 			return
 		}
-		pkt := ControlPacket{
-			Type:   MsgLanHostDiscover,
-			Room:   cfg.Room,
-			Role:   "client",
-			CertFP: identity.Fingerprint,
-			PeerFP: expectedHostFP,
-			Seq:    seq,
-			SentNs: time.Now().UnixNano(),
+		if lanMonitorEnabled && lanSendDS.hasV4() && len(lanTargets) > 0 {
+			pkt := ControlPacket{
+				Type:   MsgLanHostDiscover,
+				Room:   cfg.Room,
+				Role:   "client",
+				CertFP: identity.Fingerprint,
+				PeerFP: expectedHostFP,
+				Seq:    seq,
+				SentNs: time.Now().UnixNano(),
+			}
+			SignControlPacket(&pkt, "ldq-lan-discover", cfg.Token)
+			for _, target := range lanTargets {
+				_ = lanSendDS.writeControl(pkt, target)
+			}
 		}
-		SignControlPacket(&pkt, "ldq-lan-discover", cfg.Token)
-		for _, target := range lanTargets {
-			_ = lanSendDS.writeControl(pkt, target)
+		if overlayDiscEnabled {
+			sendOvIP := func(addr netip.Addr) bool {
+				pkt := ControlPacket{
+					Type:   MsgLanHostDiscover,
+					Room:   cfg.Room,
+					Role:   "client",
+					CertFP: identity.Fingerprint,
+					PeerFP: expectedHostFP,
+					Seq:    seq,
+					SentNs: time.Now().UnixNano(),
+				}
+				SignControlPacket(&pkt, "ldq-lan-discover", cfg.Token)
+				return sendOverlayControlPacketToAddr(overlayPool, ds, overlaySnap, addr, overlayDiscPort, pkt)
+			}
+			for _, addr := range overlayPlan.Tier0Hints {
+				sendOvIP(addr)
+			}
+			for _, addr := range overlayPlan.Tier1Precise {
+				sendOvIP(addr)
+			}
+			overlayBgOnce.Do(func() {
+				var bgCtx context.Context
+				bgCtx, overlayBgCancel = context.WithCancel(dialPhaseCtx)
+				overlayBgWg.Add(1)
+				go func() {
+					defer overlayBgWg.Done()
+					t := time.NewTimer(55 * time.Millisecond)
+					defer t.Stop()
+					select {
+					case <-bgCtx.Done():
+						return
+					case <-t.C:
+					}
+					sigMu.Lock()
+					doneNow := lanDiscovered
+					sigMu.Unlock()
+					if doneNow {
+						return
+					}
+					tier2IPs := ResolveDesktopOverlayProviderIPs(bgCtx, overlaySnap, overlayPlan.SelfIPs)
+					for _, ip := range tier2IPs {
+						if bgCtx.Err() != nil {
+							return
+						}
+						sigMu.Lock()
+						doneNow = lanDiscovered
+						sigMu.Unlock()
+						if doneNow {
+							return
+						}
+						sendOvIP(ip)
+					}
+					if len(srv4)+len(srv6) > 0 {
+						t2 := time.NewTimer(160 * time.Millisecond)
+						select {
+						case <-bgCtx.Done():
+							t2.Stop()
+							return
+						case <-t2.C:
+						}
+					}
+					for _, sub := range overlayPlan.Tier3Subnets {
+						if bgCtx.Err() != nil {
+							return
+						}
+						hosts := GeneratePrioritizedSubnetHosts(sub, overlayPlan.SelfIPs)
+						RunPacedOverlayUnicast(bgCtx, hosts, overlayDiscPort, func(ua *net.UDPAddr) bool {
+							sigMu.Lock()
+							doneNow = lanDiscovered
+							sigMu.Unlock()
+							if doneNow || ua == nil || ua.IP == nil {
+								return false
+							}
+							if a, ok := netIPToNetipAddr(ua.IP); ok {
+								sendOvIP(a)
+							}
+							return true
+						})
+					}
+				}()
+			})
 		}
 	}
 
@@ -1339,7 +1471,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			if nu == nil {
 				continue
 			}
-			kind := classifyObservedDirectKind(nu, localV6Prefixes)
+			kind := classifyObservedDirectKindWithSnapshot(nu, localV6Prefixes, overlaySnap)
 			if nu.IP.To4() != nil || isRelayRoute(kind) {
 				continue
 			}
@@ -1365,7 +1497,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 	joinDeadline := time.Now().Add(4 * time.Second)
-	if len(srv4)+len(srv6) == 0 && lanDiscEnabled {
+	if len(srv4)+len(srv6) == 0 && (lanDiscEnabled || overlayDiscEnabled) {
 		joinDeadline = time.Now().Add(1800 * time.Millisecond)
 	} else if cfg.SkipUnreachableRelays {
 		fastJoin := cfg.PunchTimeout
@@ -1449,7 +1581,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			gotLanOnly := lanDiscovered && len(observedByFam) == 0
 			hasRelayTargets := len(srv4)+len(srv6) > 0
 			sigMu.Unlock()
-			if gotLanOnly {
+			if gotLanOnly && cfg.Mode == ModeP2P {
 				if hasRelayTargets {
 					waitSrv := time.NewTimer(180 * time.Millisecond)
 				waitSrvLoop:
@@ -1520,6 +1652,10 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 havePeer:
+	if overlayBgCancel != nil {
+		overlayBgCancel()
+	}
+	overlayBgWg.Wait()
 	sigMu.Lock()
 	curObserved := observedByFam["v6"]
 	if observedByFam["v4"] != "" && curObserved != "" {
@@ -1614,7 +1750,7 @@ havePeer:
 		if addr == nil {
 			return
 		}
-		if tr, _, _ := selectTransportForTarget(ds, lanDS, addr, kind, wifiHint).forAddr(addr); tr == nil {
+		if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, addr, kind, wifiHint).forAddr(addr); tr == nil {
 			return
 		}
 		key := kind + "|" + addr.String()
@@ -1628,24 +1764,22 @@ havePeer:
 		})
 	}
 
-	if cfg.Mode == ModeP2P {
-		for _, c := range candsSnapshot {
-			if isRelayRoute(c.Kind) {
-				continue
-			}
-			if ua, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
-				ua = normalizeUDPAddr(ua)
-				if ua != nil {
-					kind := c.Kind
-					if kind == "" {
-						if addrFamily(ua) == "v6" {
-							kind = RouteP2PV6
-						} else {
-							kind = RouteP2PV4
-						}
+	for _, c := range candsSnapshot {
+		if isRelayRoute(c.Kind) {
+			continue
+		}
+		if ua, uErr := net.ResolveUDPAddr("udp", c.Addr); uErr == nil {
+			ua = normalizeUDPAddr(ua)
+			if ua != nil {
+				kind := c.Kind
+				if kind == "" {
+					if addrFamily(ua) == "v6" {
+						kind = RouteP2PV6
+					} else {
+						kind = RouteP2PV4
 					}
-					addCand(kind, ua)
 				}
+				addCand(kind, ua)
 			}
 		}
 	}
@@ -1655,7 +1789,7 @@ havePeer:
 		if addr == nil {
 			return
 		}
-		if tr, _, _ := selectTransportForTarget(ds, lanDS, addr, kind, wifiHint).forAddr(addr); tr == nil {
+		if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, addr, kind, wifiHint).forAddr(addr); tr == nil {
 			return
 		}
 		key := kind + "|" + addr.String()
@@ -1685,9 +1819,6 @@ havePeer:
 	// Send multi-candidate hole-punch & RTT quality probes concurrently.
 	seqCounter := 100
 	syncDirectPunchedToCandidates := func() {
-		if cfg.Mode != ModeP2P || isExplicitRelayReq {
-			return
-		}
 		sigMu.Lock()
 		rawSnap := append([]CandidateEndpoint(nil), rawCandidates...)
 		discovered := make([]*net.UDPAddr, 0, len(directPunched))
@@ -1705,7 +1836,7 @@ havePeer:
 			}
 		}
 		for _, dpAddr := range discovered {
-			addCand(classifyObservedDirectKind(dpAddr, localV6Prefixes), dpAddr)
+			addCand(classifyObservedDirectKindWithSnapshot(dpAddr, localV6Prefixes, overlaySnap), dpAddr)
 		}
 	}
 	sendProbeFor := func(pr *probedRoute) {
@@ -1739,7 +1870,7 @@ havePeer:
 			sentAt:     now,
 		}
 		sigMu.Unlock()
-		wErr := selectTransportForTarget(ds, lanDS, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr)
+		wErr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr)
 		if wErr == nil {
 			pr.sent++
 			sigMu.Lock()
@@ -1901,14 +2032,15 @@ havePeer:
 			sendJoinAll(cfg.Mode, false)
 		}
 		// Phase 1: Run pure lightweight direct hole punch first with zero NAT-detection overhead.
+		wantDirectDialWait := cfg.Mode == ModeP2P && !isExplicitRelayReq
 		firstPunchWait := cfg.PunchTimeout
-		if !hasDirectCand {
+		if !hasDirectCand || !wantDirectDialWait {
 			firstPunchWait = 250 * time.Millisecond
 		}
 		phase1Start := time.Now()
 		punchEnd := phase1Start.Add(firstPunchWait)
 		round := 0
-		gotFirstDirect := !hasDirectCand
+		gotFirstDirect := !hasDirectCand || !wantDirectDialWait
 		hardSymEarlyExit := false
 		shouldEarlyExitHardSymPhase1 := func() bool {
 			if !cfg.AggressivePunch || cfg.Mode != ModeP2P || !noUsableRelay || gotFirstDirect {
@@ -1970,7 +2102,7 @@ havePeer:
 			}
 			for _, dpAddr := range directPunched {
 				if dpAddr != nil && dpAddr.IP != nil && dpAddr.IP.To4() == nil {
-					rk := classifyObservedDirectKind(dpAddr, localV6Prefixes) + "|" + dpAddr.String()
+					rk := classifyObservedDirectKindWithSnapshot(dpAddr, localV6Prefixes, overlaySnap) + "|" + dpAddr.String()
 					if len(probeResults[rk]) > 0 {
 						return true
 					}
@@ -2033,9 +2165,9 @@ havePeer:
 				sendProbeFor(&candidates[i])
 			}
 			round++
-			if !v6Rotated && round >= 3 && (!gotFirstDirect || strings.TrimSpace(cfg.PreferredRoute) == RouteP2PV6) {
+			if wantDirectDialWait && !v6Rotated && round >= 3 && (!gotFirstDirect || strings.TrimSpace(cfg.PreferredRoute) == RouteP2PV6) {
 				rotatePoisonedV6Socket()
-			} else if v6Rotated && !v6PostRotateJoined && !hasDirectV6Pong() && !gotFirstDirect && !v6RotatedAt.IsZero() && time.Since(v6RotatedAt) >= 150*time.Millisecond {
+			} else if wantDirectDialWait && v6Rotated && !v6PostRotateJoined && !hasDirectV6Pong() && !gotFirstDirect && !v6RotatedAt.IsZero() && time.Since(v6RotatedAt) >= 150*time.Millisecond {
 				// Fresh v6 socket has already opened client pinhole; notify host once in case host also runs an SPI firewall.
 				v6PostRotateJoined = true
 				sendJoinAll(cfg.Mode, false)
@@ -2150,7 +2282,7 @@ havePeer:
 				if dpAddr == nil {
 					continue
 				}
-				rk := classifyObservedDirectKind(dpAddr, localV6Prefixes) + "|" + dpAddr.String()
+				rk := classifyObservedDirectKindWithSnapshot(dpAddr, localV6Prefixes, overlaySnap) + "|" + dpAddr.String()
 				if len(probeResults[rk]) > 0 {
 					hasReachableDirectAfterPhase1 = true
 					break
@@ -2409,6 +2541,9 @@ havePeer:
 	// Build dial priority: reachable routes by score first, then unreachable relays as final safety net
 	// only when automatic relay fallback or explicit relay mode is permitted.
 	for _, c := range candidates {
+		if isExplicitRelayReq && !isRelayRoute(c.cand.Kind) {
+			continue
+		}
 		if isRelayRoute(c.cand.Kind) && (!allowRelayDialNow || isRelayEndpointDisabled(c.addr.String(), relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap)) {
 			continue
 		}
@@ -2480,7 +2615,7 @@ havePeer:
 		if cfg.DialTimeout > 0 {
 			timeoutDur = cfg.DialTimeout
 		}
-		dialDS := selectTransportForTarget(ds, lanDS, cand.addr, cand.cand.Kind, wifiHint)
+		dialDS := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, cand.addr, cand.cand.Kind, wifiHint)
 		dialCtx, dialCancel := context.WithTimeout(dialPhaseCtx, timeoutDur)
 		c, mux, dialErr := dialDS.dial(dialCtx, cand.addr, tlsCfg, defaultQUICConfig())
 		dialCancel()
@@ -2633,12 +2768,17 @@ havePeer:
 	sigMu.Lock()
 	sessHostNAT := hostNAT
 	sigMu.Unlock()
+	sigMu.Lock()
+	discoveredOvSnap := append([]string(nil), discoveredOvIPs...)
+	sigMu.Unlock()
 	sess := &ClientSession{
 		cfg:                cfg,
 		identity:           identity,
 		ds:                 ds,
 		lanDS:              lanDS,
+		overlayPool:        overlayPool,
 		wifiHint:           wifiHint,
+		overlayIPsInit:     NormalizeOverlayHintIPs(discoveredOvSnap, maxOverlayHintIPs),
 		activeMux:          activeMux,
 		qConn:              qConn,
 		tcpLn:              tcpLn,
@@ -2726,7 +2866,7 @@ func (s *ClientSession) transportForRoute(kind string, addr *net.UDPAddr) *dualS
 	if s == nil {
 		return nil
 	}
-	return selectTransportForTarget(s.ds, s.lanDS, addr, kind, s.wifiHint)
+	return selectTransportForTargetWithOverlay(s.ds, s.lanDS, s.overlayPool, addr, kind, s.wifiHint)
 }
 
 func (s *ClientSession) recordServerRelayCapability(remote *net.UDPAddr, relayDisabled bool) {
@@ -2835,9 +2975,6 @@ func (s *ClientSession) ingestPeerCandidates(cands []CandidateEndpoint, peerPub 
 	defer s.mu.Unlock()
 	add := func(kind, raw string) {
 		if raw == "" || kind == "" {
-			return
-		}
-		if s.cfg.Mode == ModeRelay && !isRelayRoute(kind) {
 			return
 		}
 		ua, err := net.ResolveUDPAddr("udp", raw)
@@ -2949,7 +3086,7 @@ func (s *ClientSession) sendKeepaliveJoin() {
 	if len(s.srvAddrs4) == 0 && len(s.srvAddrs6) == 0 {
 		return
 	}
-	localAddrs := collectCombinedLocalDualStackAddrs(s.ds, s.lanDS)
+	localAddrs := collectCombinedLocalAddrsWithOverlay(s.ds, s.lanDS, s.overlayPool)
 	sendTo := func(list []*net.UDPAddr) {
 		for _, sa := range list {
 			if sa == nil {
@@ -2991,9 +3128,6 @@ func (s *ClientSession) probeAlternativeRoutes(ctx context.Context) {
 	var targets []*routeMonitorState
 	for rk, st := range s.probeRoutes {
 		if rk == s.activeRouteKey || (s.activeRouteKey == "" && st.cand.Kind == s.activeRoute) {
-			continue
-		}
-		if s.cfg.Mode == ModeRelay && !isRelayRoute(st.cand.Kind) {
 			continue
 		}
 		if st.relayDisabled || (isRelayRoute(st.cand.Kind) && s.isRelayAddrDisabledLocked(st.cand.Addr)) {
@@ -4015,6 +4149,16 @@ func (s *ClientSession) Status() TunnelStatus {
 		fwdStatuses = hub.Statuses()
 		revUnsupported = hub.ReverseForwardUnsupported()
 	}
+	var candOverlayIPs []string
+	candOverlayIPs = append(candOverlayIPs, s.overlayIPsInit...)
+	for _, cs := range candStats {
+		if isOverlayRoute(cs.Kind) {
+			candOverlayIPs = append(candOverlayIPs, cs.Addr)
+		}
+	}
+	if isOverlayRoute(s.activeRoute) && s.activeAddr != "" {
+		candOverlayIPs = append(candOverlayIPs, s.activeAddr)
+	}
 	return TunnelStatus{
 		Connected:        connected,
 		Mode:             s.activeMode,
@@ -4057,6 +4201,7 @@ func (s *ClientSession) Status() TunnelStatus {
 		SessionEndedBy:            sessionEndedBy,
 		PortForwardStatuses:       fwdStatuses,
 		ReverseForwardUnsupported: revUnsupported,
+		OverlayIPs:                NormalizeOverlayHintIPs(candOverlayIPs, maxOverlayHintIPs),
 		Error:                     errMsg,
 	}
 }
@@ -4196,6 +4341,9 @@ func (s *ClientSession) Close() error {
 		s.ds.close()
 		if s.lanDS != nil {
 			s.lanDS.close()
+		}
+		if s.overlayPool != nil {
+			s.overlayPool.close()
 		}
 	})
 	return nil

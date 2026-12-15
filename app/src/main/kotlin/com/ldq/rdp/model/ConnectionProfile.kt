@@ -1,5 +1,8 @@
 package com.ldq.rdp.model
 
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.UUID
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -660,6 +663,7 @@ data class ConnectionProfile(
   val physicalMouseSensitivity: Float = 1.0f,
   val selectedDisplayId: String = "",
   val displayOverrides: Map<String, DisplayOverrideConfig> = emptyMap(),
+  val overlayHintIps: List<String> = emptyList(),
   val portForwards: List<PortForwardRule> = emptyList(),
 ) {
   val isMacOsHost: Boolean
@@ -860,4 +864,94 @@ data class ConnectionProfile(
       }
     }
   }
+}
+
+const val MAX_OVERLAY_HINT_IPS = 4
+
+private fun isIpLiteralSyntax(raw: String): Boolean {
+  if (raw.isEmpty()) return false
+  return if (raw.contains(':')) {
+    raw.all { it.isDigit() || (it in 'a'..'f') || (it in 'A'..'F') || it == ':' || it == '.' }
+  } else {
+    raw.all { it.isDigit() || it == '.' }
+  }
+}
+
+private fun parseNormalizedUnicastIp(raw: String, allowGlobalUnicast: Boolean): String? {
+  var host = raw.trim()
+  if (host.isEmpty()) return null
+  if (host.startsWith('[')) {
+    val closeIdx = host.indexOf(']')
+    if (closeIdx <= 1) return null
+    host = host.substring(1, closeIdx)
+  } else {
+    val firstColon = host.indexOf(':')
+    val lastColon = host.lastIndexOf(':')
+    if (firstColon > 0 && firstColon == lastColon) {
+      val portPart = host.substring(firstColon + 1)
+      if (portPart.all { it.isDigit() }) {
+        host = host.substring(0, firstColon)
+      }
+    }
+  }
+  host = host.substringBefore('%').trim()
+  if (!isIpLiteralSyntax(host)) return null
+  val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return null
+  if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isAnyLocalAddress) {
+    return null
+  }
+  return when (addr) {
+    is Inet4Address -> {
+      val b = addr.address
+      val b0 = b[0].toInt() and 0xFF
+      val b1 = b[1].toInt() and 0xFF
+      if (b0 == 28 || (b0 == 198 && (b1 == 18 || b1 == 19))) return null
+      if (b0 == 255 && b1 == 255 && (b[2].toInt() and 0xFF) == 255 && (b[3].toInt() and 0xFF) == 255) return null
+      val isCgnat = b0 == 100 && (b1 in 64..127)
+      if (!allowGlobalUnicast && !addr.isSiteLocalAddress && !isCgnat) return null
+      addr.hostAddress
+    }
+    is Inet6Address -> {
+      val b0 = addr.address[0].toInt() and 0xFF
+      val isUla = (b0 and 0xFE) == 0xFC
+      if (!allowGlobalUnicast && !isUla) return null
+      addr.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }
+    }
+    else -> null
+  }
+}
+
+fun normalizeOverlayHintIps(raw: Iterable<String>, maxCount: Int = MAX_OVERLAY_HINT_IPS): List<String> {
+  val cap = maxCount.coerceAtLeast(1)
+  val out = LinkedHashSet<String>()
+  for (item in raw) {
+    val norm = parseNormalizedUnicastIp(item, allowGlobalUnicast = false) ?: continue
+    out.add(norm)
+    if (out.size >= cap) break
+  }
+  return out.toList()
+}
+
+fun mergeOverlayHintIps(
+  preferred: Iterable<String>,
+  existing: Iterable<String>,
+  maxCount: Int = MAX_OVERLAY_HINT_IPS,
+): List<String> {
+  val combined = ArrayList<String>()
+  preferred.forEach { combined.add(it) }
+  existing.forEach { combined.add(it) }
+  return normalizeOverlayHintIps(combined, maxCount)
+}
+
+fun splitManualPeerHintIps(raw: String, maxCount: Int = MAX_OVERLAY_HINT_IPS): List<String> {
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return emptyList()
+  val cap = maxCount.coerceAtLeast(1)
+  val out = LinkedHashSet<String>()
+  for (token in trimmed.split(',', ';', ' ', '\t', '\n', '\r')) {
+    val norm = parseNormalizedUnicastIp(token, allowGlobalUnicast = true) ?: continue
+    out.add(norm)
+    if (out.size >= cap) break
+  }
+  return out.toList()
 }

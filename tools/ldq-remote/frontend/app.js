@@ -1506,6 +1506,8 @@ function syncFormFromSnapshot(snap) {
   document.getElementById("cfgTargetAddr").value = cfg.targetAddr || "127.0.0.1:3389";
   document.getElementById("cfgStreamTargetAddr").value = cfg.streamTargetAddr || "127.0.0.1:34890";
   document.getElementById("cfgDelayedAutoStart").checked = Boolean(cfg.delayedAutoStart);
+  const ovEl = document.getElementById("cfgOverlayDiscovery");
+  if (ovEl) ovEl.checked = !Boolean(cfg.disableOverlayDiscovery);
   setDirty(Boolean(snap.hostSyncPending));
 }
 
@@ -1543,6 +1545,7 @@ function collectConfigFromForm() {
     useUPnP: true,
     disableAutoStreamer: false,
     delayedAutoStart: document.getElementById("cfgDelayedAutoStart").checked,
+    disableOverlayDiscovery: !(document.getElementById("cfgOverlayDiscovery")?.checked ?? true),
     strictMTLS: true,
     autoPinClients: false,
   };
@@ -1637,7 +1640,7 @@ function wireEvents() {
 
   const formIds = [
     "cfgRoom", "cfgToken", "cfgBindIP",
-    "cfgTargetAddr", "cfgStreamTargetAddr", "cfgDelayedAutoStart",
+    "cfgTargetAddr", "cfgStreamTargetAddr", "cfgDelayedAutoStart", "cfgOverlayDiscovery",
   ];
   relayPoolEditor.wire();
   formIds.forEach((id) => {
@@ -3330,6 +3333,9 @@ function resolveDeviceTransportLabel(profile, status, explicitOnline = null) {
   if (isOnline && (probeRoute.startsWith("lan") || liveRoute.startsWith("lan"))) {
     return "LAN";
   }
+  if (isOnline && (probeRoute.startsWith("overlay") || liveRoute.startsWith("overlay"))) {
+    return "vLAN";
+  }
   switch (profile?.transportMode) {
     case "RELAY_ONLY":
       return "中继";
@@ -3374,13 +3380,16 @@ function formatRouteAddrForDisplay(raw) {
 
 function routeDisplaySortRank(kind) {
   const lower = String(kind || "").trim().toLowerCase();
-  if (lower.startsWith("relay")) return 4;
+  if (lower.startsWith("relay")) return 6;
   const isV6 = lower.endsWith("-v6") || lower.endsWith("v6");
   const isLan = lower.startsWith("lan-") || lower.startsWith("direct-");
+  const isOverlay = lower.startsWith("overlay");
   if (!isV6 && isLan) return 0;
-  if (!isV6) return 1;
-  if (isLan) return 2;
-  return 3;
+  if (!isV6 && isOverlay) return 1;
+  if (!isV6) return 2;
+  if (isLan) return 3;
+  if (isOverlay) return 4;
+  return 5;
 }
 
 function routeCandidateOutranksForDisplay(cand, best, activeRoute, activeAddr) {
@@ -4523,6 +4532,8 @@ function openPairRemoteModal(initialTab = "add-peer") {
 
   document.getElementById("pairServerInput").value = "";
   document.getElementById("pairPortInput").value = "34880";
+  const pairPeerHintEl = document.getElementById("pairPeerHintInput");
+  if (pairPeerHintEl) pairPeerHintEl.value = "";
   document.getElementById("pairServerRow").classList.add("hidden");
   document.getElementById("pairToggleServerBtn").textContent = "临时补充其他中转地址";
   refreshAllRelaySelectors();
@@ -5083,6 +5094,7 @@ function wireRemoteClientEvents() {
       }
       req.relayPoolIds = [...selectedPairRelayIds];
       req.serverAddr = document.getElementById("pairServerInput").value.trim();
+      req.peerHintIp = document.getElementById("pairPeerHintInput")?.value.trim() || "";
     }
 
     pairRemoteInFlight = true;

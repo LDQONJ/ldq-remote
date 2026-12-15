@@ -44,8 +44,8 @@ func isPublicRoutableIPv4(ip net.IP) bool {
 	if v4.IsUnspecified() || v4.IsLoopback() || v4.IsPrivate() || v4.IsMulticast() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() {
 		return false
 	}
-	// Exclude RFC 6598 CGNAT (100.64.0.0/10) and TEST/benchmark non-public blocks.
-	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+	// Exclude RFC 6598 CGNAT (100.64.0.0/10) and TEST/benchmark/Fake-IP non-public blocks.
+	if (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) || isFakeIPRange(v4) {
 		return false
 	}
 	return true

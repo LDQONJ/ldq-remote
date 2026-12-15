@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -689,5 +691,88 @@ func TestAndroidWifiHintSanitizationAndTransportSelection(t *testing.T) {
 	}
 	if cleared := getAndroidWifiHint(); cleared.NetworkHandle != 0 || len(cleared.BroadcastIPv4s) != 0 {
 		t.Fatalf("expected hint cleared, got %+v", cleared)
+	}
+}
+
+func TestAndroidWifiCompanionTransportDedupsSameHandleError(t *testing.T) {
+	warnState := &androidWifiBindWarnState{errKeys: make(map[uint64]string)}
+	handle := uint64(617586020365)
+	bindErr := fmt.Errorf("bind udp transport to android network %d: %w", handle, syscall.EPERM)
+	shouldFail := true
+	logCount := 0
+	logf := func(string, ...any) {
+		logCount++
+	}
+	hintProvider := func() AndroidWifiHint {
+		return AndroidWifiHint{NetworkHandle: handle, LocalIPv4s: []string{"192.168.1.9"}}
+	}
+	binder := func(bindIP string, wantV4, wantV6 bool, netHandle uint64) (*dualStackTransport, error) {
+		if shouldFail {
+			return nil, bindErr
+		}
+		return &dualStackTransport{}, nil
+	}
+
+	for i := 0; i < 4; i++ {
+		if dt, _ := newAndroidWifiCompanionTransportWithBinder("", true, true, hintProvider, binder, warnState, logf); dt != nil {
+			t.Fatalf("expected nil transport on bind failure")
+		}
+	}
+	if logCount != 1 {
+		t.Fatalf("expected 1 deduplicated warning log for repeated EPERM on same handle, got %d", logCount)
+	}
+
+	// Recovery on the same handle clears the warning suppression so a future failure logs again.
+	shouldFail = false
+	if dt, gotHint := newAndroidWifiCompanionTransportWithBinder("", true, true, hintProvider, binder, warnState, logf); dt == nil || gotHint.NetworkHandle != handle {
+		t.Fatalf("expected non-nil transport and handle=%d after recovery, got dt=%v handle=%d", handle, dt, gotHint.NetworkHandle)
+	}
+	shouldFail = true
+	if dt, _ := newAndroidWifiCompanionTransportWithBinder("", true, true, hintProvider, binder, warnState, logf); dt != nil {
+		t.Fatalf("expected nil transport after VPN re-enabled")
+	}
+	if logCount != 2 {
+		t.Fatalf("expected warning to log again after recovery, got %d", logCount)
+	}
+
+	// Switching to a new Wi-Fi handle logs once for the new handle.
+	handle = 700000000001
+	bindErr = fmt.Errorf("bind udp transport to android network %d: %w", handle, syscall.EPERM)
+	newAndroidWifiCompanionTransportWithBinder("", true, true, hintProvider, binder, warnState, logf)
+	newAndroidWifiCompanionTransportWithBinder("", true, true, hintProvider, binder, warnState, logf)
+	if logCount != 3 {
+		t.Fatalf("expected 1 warning log for new handle, got total %d", logCount)
+	}
+}
+
+func TestClassifyPairRouteKind(t *testing.T) {
+	srvAddrSet := map[string]bool{
+		"203.0.113.10:34880": true,
+	}
+	overlaySnap := OverlaySnapshot{
+		Interfaces: []OverlayInterface{
+			{Name: "tun0", Tag: "easytier", IPv4s: []netip.Prefix{netip.MustParsePrefix("10.2.0.66/24")}},
+		},
+	}
+
+	cases := []struct {
+		name string
+		addr string
+		want string
+	}{
+		{name: "relay server", addr: "203.0.113.10:34880", want: "relay"},
+		{name: "vLAN easytier IP", addr: "10.2.0.101:58178", want: "vLAN"},
+		{name: "vLAN tailscale CGNAT", addr: "100.64.1.2:58178", want: "vLAN"},
+		{name: "lan IPv4", addr: "192.168.1.20:58178", want: "lan"},
+		{name: "public P2P IPv4", addr: "183.17.125.99:3864", want: "p2p"},
+	}
+	for _, tc := range cases {
+		ua, err := net.ResolveUDPAddr("udp", tc.addr)
+		if err != nil {
+			t.Fatalf("%s resolve: %v", tc.name, err)
+		}
+		if got := classifyPairRouteKind(ua, srvAddrSet, overlaySnap); got != tc.want {
+			t.Fatalf("%s: classifyPairRouteKind=%q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

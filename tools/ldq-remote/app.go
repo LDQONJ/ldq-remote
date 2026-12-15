@@ -607,6 +607,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		a.recordRedactedRelayFlags(snap.SecretsRedacted, snap.Config.RelayServers)
 	}
 
+	tunnel.SetOverlayDiscoveryEnabled(!snap.Config.DisableOverlayDiscovery)
 	a.storeServiceMeta(snap.StateDir, snap.Config.ServerAddr)
 	if poolSt, poolErr := a.ensureRelayPoolBootstrapped(&snap.Config, snap.SecretsRedacted); poolErr == nil {
 		snap.RelayPool = poolSt.Entries

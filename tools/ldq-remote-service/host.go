@@ -26,6 +26,13 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+type hostOverlaySlot struct {
+	key   string
+	iface OverlayInterface
+	s4    *familyTransportSlot
+	s6    *familyTransportSlot
+}
+
 type HostConfig struct {
 	ServerAddr          string
 	RelayServers        []RelayServerEntry
@@ -47,7 +54,8 @@ type HostConfig struct {
 	StrictMTLS                 bool   // If true, reject any client cert not already in TrustedClientStore during TLS handshake
 	AutoPinClients             bool   // Automatically pin client cert fingerprint after mutual EKM+token proof succeeds
 	HostClientFingerprint      string // Optional client certificate fingerprint of the local controller sharing this device
-	LanPairPort         int  // 0 = default 34881, -1 = disabled, -2 = ephemeral port :0
+	LanPairPort                int  // 0 = default 34881, -1 = disabled, -2 = ephemeral port :0
+	DisableOverlayDiscovery    bool // True disables overlay / mesh VPN socket binding & candidate advertisement
 	EnableHostPipe      bool
 	InServiceMode       bool                       // True when HostService runs in-process inside LdqTunnelService
 	OnSendSAS           func() error               // Optional Session 0 SendSAS hook for Ctrl+Alt+Del
@@ -120,6 +128,9 @@ type HostService struct {
 	slot4              *familyTransportSlot
 	slot6              *familyTransportSlot
 	rebindMu           sync.Mutex
+	overlayMu          sync.RWMutex
+	overlaySlots       map[string]*hostOverlaySlot
+	lastOverlaySig     string
 	srvMu              sync.RWMutex
 	relayEntries       []RelayServerEntry
 	configuredSrv4     []*net.UDPAddr
@@ -244,6 +255,7 @@ type HostService struct {
 	runQCfg            *quic.Config
 	runOnControl       func(raw []byte, remote *net.UDPAddr, fam string)
 	runOnControlMux    func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32)
+	runOnControlMuxSlot func(replySlot *familyTransportSlot, raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32)
 	runOnConn          func(conn *quic.Conn, mux *mediaMuxPacketConn, fam string)
 	closeCh            chan struct{}
 	closeOne           sync.Once
@@ -441,6 +453,8 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		streamTargetAddr:   strings.TrimSpace(cfg.StreamTargetAddr),
 		streamAuthToken:    cfg.StreamAuthToken,
 		streamConsentEvCh:  make(chan StreamConsentEvent, 16),
+		lanPairPortBound:   0,
+		overlaySlots:       make(map[string]*hostOverlaySlot),
 		activeConns:        make(map[*quic.Conn]string),
 		activeServiceConns: make(map[*quic.Conn]struct{}),
 		extendConns:        make(map[*quic.Conn]bool),
@@ -999,13 +1013,39 @@ func (h *HostService) collectAdvertiseLocalAddrs() []string {
 		appendUnique(&primaryWAN, upnpExt)
 	}
 
-	addrs := make([]string, 0, len(secondaryWAN)+len(primaryWAN)+len(rawLocal))
+	ovAddrs := h.collectOverlayLocalAddrs()
+	addrs := make([]string, 0, len(secondaryWAN)+len(primaryWAN)+len(rawLocal)+len(ovAddrs))
 	// Prioritize secondary policy-routed WAN endpoints ahead of private LAN addresses so
-	// server.go's 8-entry LocalAddrs cap never truncates secondary ISP egresses.
+	// server.go's LocalAddrs cap never truncates secondary ISP egresses or overlay endpoints.
 	addrs = append(addrs, secondaryWAN...)
 	addrs = append(addrs, primaryWAN...)
-	for _, a := range rawLocal {
-		appendUnique(&addrs, a)
+	if len(ovAddrs) > 0 {
+		lanCap := 0
+		for _, a := range prioritizeLanAddrs(rawLocal, 4) {
+			prevLen := len(addrs)
+			appendUnique(&addrs, a)
+			if len(addrs) > prevLen {
+				lanCap++
+				if lanCap >= 2 {
+					break
+				}
+			}
+		}
+		ovCap := 0
+		for _, a := range ovAddrs {
+			prevLen := len(addrs)
+			appendUnique(&addrs, a)
+			if len(addrs) > prevLen {
+				ovCap++
+				if ovCap >= maxOverlayActiveInterfaces*2 {
+					break
+				}
+			}
+		}
+	} else {
+		for _, a := range rawLocal {
+			appendUnique(&addrs, a)
+		}
 	}
 	return addrs
 }
@@ -1396,6 +1436,8 @@ func (h *HostService) SyncTrustedClients() {
 		}
 	}
 	h.ctrlSessionsMu.Unlock()
+	h.ctrlStatusGen.Add(1)
+	h.notifyRegisterStatusUpdate()
 	terminatedConns := make(map[*quic.Conn]bool, len(unpairedCtrl)+len(deniedCtrl))
 	for _, s := range unpairedCtrl {
 		if s.conn != nil {
@@ -2951,6 +2993,7 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 
 	checkHeartbeatTimeout("v4", hasV4, len(srv4))
 	checkHeartbeatTimeout("v6", hasV6, len(srv6))
+	h.syncOverlaySlots()
 }
 
 func (h *HostService) Close() error {
@@ -3002,6 +3045,7 @@ func (h *HostService) Close() error {
 		if d != nil {
 			d.close()
 		}
+		h.closeOverlaySlots()
 	})
 	return nil
 }
@@ -3039,7 +3083,7 @@ func (h *HostService) Run(ctx context.Context) error {
 		go h.serveQUICConn(conn, mux)
 	}
 
-	onControlMux := func(raw []byte, udpRemote *net.UDPAddr, fam string, relaySlot uint32) {
+	onControlMuxWithSlot := func(replySlot *familyTransportSlot, raw []byte, udpRemote *net.UDPAddr, fam string, relaySlot uint32) {
 		if h.isUpdating() {
 			return
 		}
@@ -3398,7 +3442,9 @@ func (h *HostService) Run(ctx context.Context) error {
 				SentNs:     pkt.SentNs,
 			}
 			SignControlPacket(&pong, pongPurpose, pongSecret)
-			if dsCur := h.currentTransport(); dsCur != nil {
+			if replySlot != nil && !isRelayedProbe {
+				_ = replySlot.writeControl(pong, udpRemote)
+			} else if dsCur := h.currentTransport(); dsCur != nil {
 				if isRelayedProbe && relaySlot > 0 {
 					_ = dsCur.writeControlToAddr(pong, &relayMuxAddr{server: udpRemote, slotID: relaySlot})
 				} else {
@@ -3465,6 +3511,10 @@ func (h *HostService) Run(ctx context.Context) error {
 		}
 	}
 
+	onControlMux := func(raw []byte, udpRemote *net.UDPAddr, fam string, relaySlot uint32) {
+		onControlMuxWithSlot(nil, raw, udpRemote, fam, relaySlot)
+	}
+
 	onControl := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
 		onControlMux(raw, udpRemote, fam, 0)
 	}
@@ -3475,6 +3525,7 @@ func (h *HostService) Run(ctx context.Context) error {
 	h.runQCfg = qCfg
 	h.runOnControl = onControl
 	h.runOnControlMux = onControlMux
+	h.runOnControlMuxSlot = onControlMuxWithSlot
 	h.runOnConn = onConn
 	s4 := h.slot4
 	s6 := h.slot6
@@ -3511,9 +3562,11 @@ func (h *HostService) Run(ctx context.Context) error {
 		if cur6 != nil {
 			cur6.close()
 		}
+		h.closeOverlaySlots()
 	}()
 
 	h.startLanPairListener(runCtx)
+	h.syncOverlaySlots()
 	if h.cfg.WallpaperProvider == nil {
 		go func() {
 			_ = h.cachedWallpaperSnapshotNonBlocking()
@@ -3613,6 +3666,13 @@ func (h *HostService) startLanPairListener(ctx context.Context) {
 	h.lanPairConn = lanConn
 	h.lanPairPortMu.Unlock()
 
+	var lanConn6 *net.UDPConn
+	if bindIP.Equal(net.IPv4zero) && boundPort > 0 {
+		if c6, err6 := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6unspecified, Port: boundPort}); err6 == nil && c6 != nil {
+			lanConn6 = c6
+		}
+	}
+
 	go func() {
 		<-ctx.Done()
 		h.lanPairPortMu.Lock()
@@ -3621,92 +3681,103 @@ func (h *HostService) startLanPairListener(ctx context.Context) {
 		}
 		h.lanPairPortMu.Unlock()
 		_ = lanConn.Close()
-	}()
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, remote, rErr := lanConn.ReadFromUDP(buf)
-			if rErr != nil {
-				if ctx.Err() != nil || errors.Is(rErr, net.ErrClosed) {
-					return
-				}
-				continue
-			}
-			normRemote := normalizeUDPAddr(remote)
-			if normRemote == nil || h.limiter.IsBlocked(normRemote) || !isControlPacket(buf[:n]) {
-				continue
-			}
-			pkt, decErr := decodeControlPacket(buf[:n])
-			if decErr != nil {
-				continue
-			}
-			switch pkt.Type {
-			case MsgLanHostDiscover:
-				h.handleLanHostDiscover(lanConn, pkt, normRemote)
-			case MsgSessionKick:
-				h.handleSessionKickPacket(pkt, normRemote, "v4", true)
-			case MsgExtendBeacon, MsgExtendAck:
-				if h.cfg.Token == "" || h.extend == nil || pkt.Room != h.cfg.Room {
-					continue
-				}
-				if wantFP := NormalizeFingerprint(pkt.PeerFP); wantFP != "" && wantFP != h.identity.Fingerprint {
-					continue
-				}
-				if h.isStrictAllowlistActive() && !h.trusted.IsAllowed(pkt.CertFP) {
-					continue
-				}
-				if !VerifyExtendPeerPacket(&pkt, h.cfg.Token) {
-					_ = h.recordAuthFailure(normRemote, pkt.CertFP)
-					continue
-				}
-				if h.replay.CheckAndRecord("extlan:"+NormalizeFingerprint(pkt.CertFP), pkt.Timestamp, pkt.Nonce) != nil {
-					continue
-				}
-				h.recordAuthSuccess(normRemote, pkt.CertFP)
-				if pkt.Type == MsgExtendBeacon {
-					h.extend.HandleBeacon(pkt, normRemote, "lan")
-				} else {
-					h.extend.HandleAck(pkt, normRemote, "lan")
-				}
-			case MsgLanPairDiscover:
-				if h.replay.ValidateFreshness(pkt.Timestamp, pkt.Nonce) != nil {
-					continue
-				}
-				active, lanKeyHex, altLanKeyHex, _, hostName := h.pairing.ActiveLanPairKeys()
-				if !active || lanKeyHex == "" {
-					continue
-				}
-				offerSignKey := ""
-				if VerifyLanPairProbeWithKey(lanKeyHex, pkt.Nonce, pkt.Sig) {
-					offerSignKey = lanKeyHex
-				} else if altLanKeyHex != "" && VerifyLanPairProbeWithKey(altLanKeyHex, pkt.Nonce, pkt.Sig) {
-					offerSignKey = altLanKeyHex
-				}
-				if offerSignKey == "" {
-					blocked := h.limiter.RecordFailure(normRemote)
-					invalidated := h.pairing.RecordFailedAttempt("")
-					log.Printf("[host] ⚠️ 收到错误的局域网配对码探测 (remote=%s blocked=%v invalidated=%v)", normRemote, blocked, invalidated)
-					continue
-				}
-				if h.replay.CheckAndRecord("lan:"+ipKeyFromAddr(normRemote), pkt.Timestamp, pkt.Nonce) != nil {
-					continue
-				}
-				h.limiter.RecordSuccess(normRemote)
-				offer := ControlPacket{
-					Type:       MsgLanPairOffer,
-					Room:       h.cfg.Room,
-					Role:       "host",
-					CertFP:     h.identity.Fingerprint,
-					HostName:   hostName,
-					LocalAddrs: h.collectAdvertiseLocalAddrs(),
-				}
-				SignControlPacket(&offer, "ldq-lan-offer", offerSignKey)
-				if raw, e := encodeControlPacket(offer); e == nil {
-					_, _ = lanConn.WriteToUDP(raw, normRemote)
-				}
-			}
+		if lanConn6 != nil {
+			_ = lanConn6.Close()
 		}
 	}()
+	go h.serveLanDiscoveryConn(ctx, lanConn, "v4")
+	if lanConn6 != nil {
+		go h.serveLanDiscoveryConn(ctx, lanConn6, "v6")
+	}
+}
+
+func (h *HostService) serveLanDiscoveryConn(ctx context.Context, lanConn *net.UDPConn, fam string) {
+	if h == nil || lanConn == nil {
+		return
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, remote, rErr := lanConn.ReadFromUDP(buf)
+		if rErr != nil {
+			if ctx.Err() != nil || errors.Is(rErr, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		normRemote := normalizeUDPAddr(remote)
+		if normRemote == nil || h.limiter.IsBlocked(normRemote) || !isControlPacket(buf[:n]) {
+			continue
+		}
+		pkt, decErr := decodeControlPacket(buf[:n])
+		if decErr != nil {
+			continue
+		}
+		switch pkt.Type {
+		case MsgLanHostDiscover:
+			h.handleLanHostDiscover(lanConn, pkt, normRemote)
+		case MsgSessionKick:
+			h.handleSessionKickPacket(pkt, normRemote, fam, true)
+		case MsgExtendBeacon, MsgExtendAck:
+			if h.cfg.Token == "" || h.extend == nil || pkt.Room != h.cfg.Room {
+				continue
+			}
+			if wantFP := NormalizeFingerprint(pkt.PeerFP); wantFP != "" && wantFP != h.identity.Fingerprint {
+				continue
+			}
+			if h.isStrictAllowlistActive() && !h.trusted.IsAllowed(pkt.CertFP) {
+				continue
+			}
+			if !VerifyExtendPeerPacket(&pkt, h.cfg.Token) {
+				_ = h.recordAuthFailure(normRemote, pkt.CertFP)
+				continue
+			}
+			if h.replay.CheckAndRecord("extlan:"+NormalizeFingerprint(pkt.CertFP), pkt.Timestamp, pkt.Nonce) != nil {
+				continue
+			}
+			h.recordAuthSuccess(normRemote, pkt.CertFP)
+			if pkt.Type == MsgExtendBeacon {
+				h.extend.HandleBeacon(pkt, normRemote, "lan")
+			} else {
+				h.extend.HandleAck(pkt, normRemote, "lan")
+			}
+		case MsgLanPairDiscover:
+			if h.replay.ValidateFreshness(pkt.Timestamp, pkt.Nonce) != nil {
+				continue
+			}
+			active, lanKeyHex, altLanKeyHex, _, hostName := h.pairing.ActiveLanPairKeys()
+			if !active || lanKeyHex == "" {
+				continue
+			}
+			offerSignKey := ""
+			if VerifyLanPairProbeWithKey(lanKeyHex, pkt.Nonce, pkt.Sig) {
+				offerSignKey = lanKeyHex
+			} else if altLanKeyHex != "" && VerifyLanPairProbeWithKey(altLanKeyHex, pkt.Nonce, pkt.Sig) {
+				offerSignKey = altLanKeyHex
+			}
+			if offerSignKey == "" {
+				blocked := h.limiter.RecordFailure(normRemote)
+				invalidated := h.pairing.RecordFailedAttempt("")
+				log.Printf("[host] ⚠️ 收到错误的局域网配对码探测 (remote=%s blocked=%v invalidated=%v)", normRemote, blocked, invalidated)
+				continue
+			}
+			if h.replay.CheckAndRecord("lan:"+ipKeyFromAddr(normRemote), pkt.Timestamp, pkt.Nonce) != nil {
+				continue
+			}
+			h.limiter.RecordSuccess(normRemote)
+			offer := ControlPacket{
+				Type:       MsgLanPairOffer,
+				Room:       h.cfg.Room,
+				Role:       "host",
+				CertFP:     h.identity.Fingerprint,
+				HostName:   hostName,
+				LocalAddrs: h.prioritizeLocalAddrsForPeer(normRemote),
+			}
+			SignControlPacket(&offer, "ldq-lan-offer", offerSignKey)
+			if raw, e := encodeControlPacket(offer); e == nil {
+				_, _ = lanConn.WriteToUDP(raw, normRemote)
+			}
+		}
+	}
 }
 
 func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPacket, normRemote *net.UDPAddr) {
@@ -3765,7 +3836,7 @@ func (h *HostService) handleLanHostDiscover(lanConn *net.UDPConn, pkt ControlPac
 		WallpaperHash:  wp.Hash,
 		HostOS:         h.effectiveHostOS(),
 		CtrlStatusBlob: h.sealedControlStatusBlob(),
-		LocalAddrs:     h.collectAdvertiseLocalAddrs(),
+		LocalAddrs:     h.prioritizeLocalAddrsForPeer(normRemote),
 		Seq:            pkt.Seq,
 		SentNs:         pkt.SentNs,
 		Online:         true,
@@ -3825,10 +3896,6 @@ func (h *HostService) launchHostPunchBurst(
 	h.punchBurstsMu.Unlock()
 
 	sendRound := func(seq int) {
-		dsCur := h.currentTransport()
-		if dsCur == nil {
-			return
-		}
 		sentNs := time.Now().UnixNano()
 		for _, dst := range copiedTargets {
 			ping := ControlPacket{
@@ -3840,7 +3907,7 @@ func (h *HostService) launchHostPunchBurst(
 				SentNs: sentNs,
 			}
 			SignControlPacket(&ping, purpose, secret)
-			_ = dsCur.writeControl(ping, dst)
+			_ = h.writeControlForTarget(ping, dst)
 		}
 	}
 
@@ -3937,7 +4004,11 @@ func (h *HostService) collectHostAggressiveCandidates() []CandidateEndpoint {
 		if addrFamily(ua) == "v6" {
 			if isGlobalUnicastIPv6(ua.IP) || ua.IP.IsLoopback() {
 				add(RouteP2PV6, ua.String())
+			} else if isUniqueLocalIPv6(ua.IP) {
+				add(RouteOverlayV6, ua.String())
 			}
+		} else if kind := classifyDirectCandidateKind("", ua); isOverlayRoute(kind) || isCGNATRFC6598(ua.IP) {
+			add(RouteOverlayV4, ua.String())
 		} else if isPublicRoutableIPv4(ua.IP) {
 			add(RouteP2PV4, ua.String())
 		} else if isLocalLANOrPrivateIPv4(ua.IP) {
@@ -3945,6 +4016,320 @@ func (h *HostService) collectHostAggressiveCandidates() []CandidateEndpoint {
 		}
 	}
 	return cands
+}
+
+func hostOverlaySlotKey(oi OverlayInterface) string {
+	return fmt.Sprintf("%s|%s|%v|%v|%d", oi.Name, oi.Tag, oi.IPv4s, oi.IPv6s, oi.AndroidNetHandle)
+}
+
+func overlaySlotAdvertiseAddrs(entry *hostOverlaySlot, fam string) []string {
+	if entry == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	addAddr := func(host string, port int) {
+		if host == "" || port <= 0 {
+			return
+		}
+		hp := formatHostPort(host, port)
+		if _, ok := seen[hp]; !ok {
+			seen[hp] = struct{}{}
+			out = append(out, hp)
+		}
+	}
+	if (fam == "" || fam == "v4") && entry.s4 != nil {
+		if p4 := entry.s4.port(); p4 > 0 {
+			for _, p := range entry.iface.IPv4s {
+				if a := p.Addr().Unmap(); a.IsValid() && a.Is4() {
+					addAddr(a.String(), p4)
+				}
+			}
+			if entry.s4.bound != "" {
+				addAddr(entry.s4.bound, p4)
+			}
+		}
+	}
+	if (fam == "" || fam == "v6") && entry.s6 != nil {
+		if p6 := entry.s6.port(); p6 > 0 {
+			for _, p := range entry.iface.IPv6s {
+				if a := p.Addr().Unmap(); a.IsValid() && a.Is6() {
+					addAddr(a.String(), p6)
+				}
+			}
+			if entry.s6.bound != "" {
+				addAddr(entry.s6.bound, p6)
+			}
+		}
+	}
+	return out
+}
+
+func closeHostOverlaySlot(s *hostOverlaySlot) {
+	if s == nil {
+		return
+	}
+	if s.s4 != nil {
+		s.s4.close()
+	}
+	if s.s6 != nil {
+		s.s6.close()
+	}
+}
+
+func (h *HostService) closeOverlaySlots() {
+	if h == nil {
+		return
+	}
+	h.overlayMu.Lock()
+	slots := make([]*hostOverlaySlot, 0, len(h.overlaySlots))
+	for k, s := range h.overlaySlots {
+		slots = append(slots, s)
+		delete(h.overlaySlots, k)
+	}
+	h.lastOverlaySig = ""
+	h.overlayMu.Unlock()
+	for _, s := range slots {
+		closeHostOverlaySlot(s)
+	}
+}
+
+func (h *HostService) syncOverlaySlots() {
+	if h == nil || h.isClosed() {
+		return
+	}
+	if h.cfg.DisableOverlayDiscovery || !IsOverlayDiscoveryEnabled() ||
+		(isLoopbackBindIP(h.cfg.BindIP) && !hasOverlaySnapshotTestHook()) {
+		h.closeOverlaySlots()
+		return
+	}
+
+	h.dsMu.RLock()
+	runCtx := h.runCtx
+	tlsCfg := h.runTLSCfg
+	qCfg := h.runQCfg
+	onConn := h.runOnConn
+	onMuxSlot := h.runOnControlMuxSlot
+	h.dsMu.RUnlock()
+	if runCtx == nil || runCtx.Err() != nil || tlsCfg == nil || qCfg == nil || onMuxSlot == nil {
+		return
+	}
+
+	snap := GetOverlaySnapshot()
+	desiredMap := make(map[string]OverlayInterface, len(snap.Interfaces))
+	desiredOrder := make([]string, 0, len(snap.Interfaces))
+	for _, oi := range snap.Interfaces {
+		k := hostOverlaySlotKey(oi)
+		if _, ok := desiredMap[k]; !ok {
+			desiredMap[k] = oi
+			desiredOrder = append(desiredOrder, k)
+			if len(desiredOrder) >= maxOverlayActiveInterfaces {
+				break
+			}
+		}
+	}
+
+	h.overlayMu.Lock()
+	if h.overlaySlots == nil {
+		h.overlaySlots = make(map[string]*hostOverlaySlot)
+	}
+	var toClose []*hostOverlaySlot
+	var toCreateKeys []string
+	for k, cur := range h.overlaySlots {
+		if _, keep := desiredMap[k]; !keep {
+			toClose = append(toClose, cur)
+			delete(h.overlaySlots, k)
+		}
+	}
+	for _, k := range desiredOrder {
+		if _, exists := h.overlaySlots[k]; !exists {
+			toCreateKeys = append(toCreateKeys, k)
+		}
+	}
+	h.overlayMu.Unlock()
+
+	for _, s := range toClose {
+		closeHostOverlaySlot(s)
+	}
+
+	var created []*hostOverlaySlot
+	for _, k := range toCreateKeys {
+		oi := desiredMap[k]
+		dsOv := buildOverlayDualStackTransport(oi)
+		if dsOv == nil {
+			continue
+		}
+		entry := &hostOverlaySlot{key: k, iface: oi}
+		if dsOv.conn4 != nil && dsOv.tr4 != nil && dsOv.mux4 != nil {
+			s4 := &familyTransportSlot{
+				fam:   "v4",
+				conn:  dsOv.conn4,
+				mux:   dsOv.mux4,
+				tr:    dsOv.tr4,
+				bound: dsOv.boundV4,
+			}
+			if err := s4.startWithMux(runCtx, tlsCfg, qCfg, func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32) {
+				onMuxSlot(s4, raw, remote, fam, relaySlot)
+			}, onConn); err == nil {
+				entry.s4 = s4
+			} else {
+				s4.close()
+			}
+		}
+		if dsOv.conn6 != nil && dsOv.tr6 != nil && dsOv.mux6 != nil {
+			s6 := &familyTransportSlot{
+				fam:   "v6",
+				conn:  dsOv.conn6,
+				mux:   dsOv.mux6,
+				tr:    dsOv.tr6,
+				bound: dsOv.boundV6,
+			}
+			if err := s6.startWithMux(runCtx, tlsCfg, qCfg, func(raw []byte, remote *net.UDPAddr, fam string, relaySlot uint32) {
+				onMuxSlot(s6, raw, remote, fam, relaySlot)
+			}, onConn); err == nil {
+				entry.s6 = s6
+			} else {
+				s6.close()
+			}
+		}
+		if entry.s4 == nil && entry.s6 == nil {
+			continue
+		}
+		created = append(created, entry)
+	}
+
+	var duplicates []*hostOverlaySlot
+	h.overlayMu.Lock()
+	for _, entry := range created {
+		if prev, exists := h.overlaySlots[entry.key]; exists && prev != nil {
+			duplicates = append(duplicates, entry)
+			continue
+		}
+		h.overlaySlots[entry.key] = entry
+	}
+	sig := strings.Join(desiredOrder, ";")
+	sigChanged := sig != h.lastOverlaySig
+	h.lastOverlaySig = sig
+	h.overlayMu.Unlock()
+
+	for _, dup := range duplicates {
+		closeHostOverlaySlot(dup)
+	}
+	if (len(created) > 0 || len(toClose) > 0) && sigChanged {
+		select {
+		case h.regNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *HostService) collectOverlayLocalAddrs() []string {
+	if h == nil || h.cfg.DisableOverlayDiscovery || !IsOverlayDiscoveryEnabled() {
+		return nil
+	}
+	h.overlayMu.RLock()
+	slots := make([]*hostOverlaySlot, 0, len(h.overlaySlots))
+	for _, s := range h.overlaySlots {
+		if s != nil {
+			slots = append(slots, s)
+		}
+	}
+	h.overlayMu.RUnlock()
+	if len(slots) == 0 {
+		return nil
+	}
+	sort.Slice(slots, func(i, j int) bool {
+		return slots[i].key < slots[j].key
+	})
+	seen := make(map[string]struct{}, 8)
+	var out []string
+	for _, slot := range slots {
+		for _, a := range overlaySlotAdvertiseAddrs(slot, "") {
+			if _, ok := seen[a]; !ok {
+				seen[a] = struct{}{}
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
+func (h *HostService) prioritizeLocalAddrsForPeer(peer *net.UDPAddr) []string {
+	base := h.collectAdvertiseLocalAddrs()
+	if h == nil || peer == nil || peer.IP == nil {
+		return base
+	}
+	addr, ok := netIPToNetipAddr(peer.IP)
+	if !ok || !addr.IsValid() {
+		return base
+	}
+	fam := addrFamily(peer)
+	h.overlayMu.RLock()
+	var matched []*hostOverlaySlot
+	for _, slot := range h.overlaySlots {
+		if slot != nil && overlayEntryMatchScore(slot.iface, addr, fam) > 0 {
+			matched = append(matched, slot)
+		}
+	}
+	h.overlayMu.RUnlock()
+	if len(matched) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+4)
+	out := make([]string, 0, len(base)+4)
+	for _, slot := range matched {
+		for _, a := range overlaySlotAdvertiseAddrs(slot, "") {
+			if _, exists := seen[a]; !exists {
+				seen[a] = struct{}{}
+				out = append(out, a)
+			}
+		}
+	}
+	for _, a := range base {
+		if _, exists := seen[a]; !exists {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (h *HostService) writeControlForTarget(pkt ControlPacket, dst *net.UDPAddr) error {
+	if h == nil || dst == nil || dst.IP == nil {
+		return net.ErrClosed
+	}
+	if addr, ok := netIPToNetipAddr(dst.IP); ok && addr.IsValid() {
+		fam := addrFamily(dst)
+		var bestSlot *familyTransportSlot
+		bestScore := 0
+		h.overlayMu.RLock()
+		for _, entry := range h.overlaySlots {
+			if entry == nil {
+				continue
+			}
+			var s *familyTransportSlot
+			if fam == "v6" {
+				s = entry.s6
+			} else {
+				s = entry.s4
+			}
+			if s == nil {
+				continue
+			}
+			if sc := overlayEntryMatchScore(entry.iface, addr, fam); sc > bestScore {
+				bestScore = sc
+				bestSlot = s
+			}
+		}
+		h.overlayMu.RUnlock()
+		if bestSlot != nil {
+			return bestSlot.writeControl(pkt, dst)
+		}
+	}
+	if dsCur := h.currentTransport(); dsCur != nil {
+		return dsCur.writeControl(pkt, dst)
+	}
+	return net.ErrClosed
 }
 
 func (h *HostService) probeHostServerNATPorts(ctx context.Context) {

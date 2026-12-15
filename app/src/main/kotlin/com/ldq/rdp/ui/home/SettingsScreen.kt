@@ -68,6 +68,7 @@ import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.update.AndroidUpdateInfo
 import com.ldq.rdp.update.DEFAULT_RELEASE_REPO_URL
 import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalSwitchRow
 import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.ReleaseNotesMarkdown
@@ -235,6 +236,8 @@ fun SettingsScreen(
   onOpenAppDetailsSettings: (() -> Unit)? = null,
   onOpenOverlaySettings: () -> Unit,
   onManualAddHost: () -> Unit,
+  overlayDiscoveryEnabled: Boolean = true,
+  onToggleOverlayDiscovery: (Boolean) -> Unit = {},
   scrollToHostOnOpen: Boolean = false,
   onConsumeScrollToHost: () -> Unit = {},
   onBack: () -> Unit,
@@ -785,6 +788,13 @@ fun SettingsScreen(
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
               color = TextPrimary,
+            )
+            HorizontalDivider(color = HairlineBorder)
+            MinimalSwitchRow(
+              title = "自动发现虚拟组网（EasyTier / WireGuard / Tailscale）",
+              subtitle = "自动识别虚拟组网网卡并直连探测（不影响代理软件分流）",
+              checked = overlayDiscoveryEnabled,
+              onCheckedChange = onToggleOverlayDiscovery,
             )
             HorizontalDivider(color = HairlineBorder)
             Row(

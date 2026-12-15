@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -19,6 +21,8 @@ import (
 const (
 	RouteLanV4     = "lan-v4"
 	RouteLanV6     = "lan-v6"
+	RouteOverlayV4 = "overlay-v4"
+	RouteOverlayV6 = "overlay-v6"
 	RouteP2PV4     = "p2p-v4"
 	RouteP2PV6     = "p2p-v6"
 	RouteRelayV4   = "relay-v4"
@@ -64,12 +68,20 @@ func isLanRoute(kind string) bool {
 	return strings.HasPrefix(kind, "lan-")
 }
 
+func isOverlayRoute(kind string) bool {
+	return strings.HasPrefix(kind, "overlay-")
+}
+
 func routeDisplayLabel(kind string) string {
 	switch kind {
 	case RouteLanV4:
 		return "LAN v4"
 	case RouteLanV6:
 		return "LAN v6"
+	case RouteOverlayV4:
+		return "vLAN v4"
+	case RouteOverlayV6:
+		return "vLAN v6"
 	case RouteP2PV6:
 		return "P2P v6"
 	case RouteP2PV4:
@@ -81,6 +93,9 @@ func routeDisplayLabel(kind string) string {
 	default:
 		if isRelayRoute(kind) {
 			return "Relay"
+		}
+		if isOverlayRoute(kind) {
+			return "vLAN"
 		}
 		return "UDP P2P"
 	}
@@ -94,6 +109,10 @@ func routeKindBiasMs(kind string) float64 {
 		return 2.0
 	case RouteP2PV4:
 		return 2.5
+	case RouteOverlayV6:
+		return 3.5
+	case RouteOverlayV4:
+		return 4.0
 	case RouteRelayV6:
 		return 28.0
 	case RouteRelayV4:
@@ -284,8 +303,17 @@ func ipv6HasSame64Prefix(ip net.IP, prefixes [][8]byte) bool {
 	return false
 }
 
-func isSameLANIPWithPrefixes(ip net.IP, localV6Prefixes [][8]byte) bool {
+func isSameLANIPWithSnapshot(ip net.IP, localV6Prefixes [][8]byte, ovSnap OverlaySnapshot) bool {
 	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		if hasOverlaySnapshotTestHook() && ovSnap.IsOverlayIP(ip) {
+			return false
+		}
+		return true
+	}
+	if ovSnap.IsOverlayIP(ip) {
 		return false
 	}
 	if na, ok := netip.AddrFromSlice(ip); ok {
@@ -300,12 +328,26 @@ func isSameLANIPWithPrefixes(ip net.IP, localV6Prefixes [][8]byte) bool {
 		}
 		v6 := na.As16()
 		v6IP := net.IP(v6[:])
-		if v6IP.IsLoopback() || v6IP.IsLinkLocalUnicast() || v6IP.IsPrivate() {
+		if v6IP.IsLoopback() || v6IP.IsLinkLocalUnicast() {
+			return true
+		}
+		if v6IP.IsPrivate() && !isTailscaleULA(v6IP) {
 			return true
 		}
 		return ipv6HasSame64Prefix(v6IP, localV6Prefixes)
 	}
 	return false
+}
+
+func isSameLANIPWithPrefixes(ip net.IP, localV6Prefixes [][8]byte) bool {
+	if ip == nil {
+		return false
+	}
+	var ovSnap OverlaySnapshot
+	if (!ip.IsLoopback() && !ip.IsLinkLocalUnicast()) || hasOverlaySnapshotTestHook() {
+		ovSnap = GetOverlaySnapshot()
+	}
+	return isSameLANIPWithSnapshot(ip, localV6Prefixes, ovSnap)
 }
 
 func isSameLANPeer(peer *net.UDPAddr) bool {
@@ -316,6 +358,41 @@ func isSameLANPeer(peer *net.UDPAddr) bool {
 	return isSameLANIPWithPrefixes(norm.IP, collectLocalIPv6Prefixes())
 }
 
+func classifyDirectCandidateKindWithSnapshot(rawKind string, addr *net.UDPAddr, localV6Prefixes [][8]byte, ovSnap OverlaySnapshot) string {
+	norm := normalizeUDPAddr(addr)
+	if norm == nil {
+		return rawKind
+	}
+	if isRelayRoute(rawKind) {
+		return rawKind
+	}
+	if isOverlayRoute(rawKind) || isCGNATRFC6598(norm.IP) || isTailscaleULA(norm.IP) {
+		if addrFamily(norm) == "v6" {
+			return RouteOverlayV6
+		}
+		return RouteOverlayV4
+	}
+	if (!norm.IP.IsLoopback() || hasOverlaySnapshotTestHook()) && !norm.IP.IsLinkLocalUnicast() && ovSnap.IsOverlayIP(norm.IP) {
+		if addrFamily(norm) == "v6" {
+			return RouteOverlayV6
+		}
+		return RouteOverlayV4
+	}
+	if addrFamily(norm) == "v6" {
+		if isSameLANIPWithSnapshot(norm.IP, localV6Prefixes, ovSnap) {
+			return RouteLanV6
+		}
+		return RouteP2PV6
+	}
+	if isSameLANIPWithSnapshot(norm.IP, localV6Prefixes, ovSnap) {
+		return RouteLanV4
+	}
+	if rawKind != "" {
+		return rawKind
+	}
+	return RouteP2PV4
+}
+
 func classifyDirectCandidateKindWithPrefixes(rawKind string, addr *net.UDPAddr, localV6Prefixes [][8]byte) string {
 	norm := normalizeUDPAddr(addr)
 	if norm == nil {
@@ -324,19 +401,11 @@ func classifyDirectCandidateKindWithPrefixes(rawKind string, addr *net.UDPAddr, 
 	if isRelayRoute(rawKind) {
 		return rawKind
 	}
-	if addrFamily(norm) == "v6" {
-		if isSameLANIPWithPrefixes(norm.IP, localV6Prefixes) {
-			return RouteLanV6
-		}
-		return RouteP2PV6
+	var ovSnap OverlaySnapshot
+	if (!norm.IP.IsLoopback() && !norm.IP.IsLinkLocalUnicast()) || hasOverlaySnapshotTestHook() {
+		ovSnap = GetOverlaySnapshot()
 	}
-	if isSameLANIPWithPrefixes(norm.IP, localV6Prefixes) {
-		return RouteLanV4
-	}
-	if rawKind != "" {
-		return rawKind
-	}
-	return RouteP2PV4
+	return classifyDirectCandidateKindWithSnapshot(rawKind, norm, localV6Prefixes, ovSnap)
 }
 
 func classifyDirectCandidateKind(rawKind string, addr *net.UDPAddr) string {
@@ -350,6 +419,20 @@ func sameUDPAddr(a, b *net.UDPAddr) bool {
 		return false
 	}
 	return na.Port == nb.Port && na.IP.Equal(nb.IP)
+}
+
+func classifyObservedDirectKindWithSnapshot(addr *net.UDPAddr, localV6Prefixes [][8]byte, ovSnap OverlaySnapshot) string {
+	norm := normalizeUDPAddr(addr)
+	if norm == nil {
+		return RouteP2PV4
+	}
+	fallback := RouteP2PV4
+	if addrFamily(norm) == "v6" {
+		fallback = RouteP2PV6
+	} else if isLocalLANOrPrivateIPv4(norm.IP) {
+		fallback = RouteLanV4
+	}
+	return classifyDirectCandidateKindWithSnapshot(fallback, norm, localV6Prefixes, ovSnap)
 }
 
 func classifyObservedDirectKind(addr *net.UDPAddr, localV6Prefixes [][8]byte) string {
@@ -1089,6 +1172,18 @@ func (s *familyTransportSlot) port() int {
 	return 0
 }
 
+func (s *familyTransportSlot) writeControl(pkt ControlPacket, dst *net.UDPAddr) error {
+	if s == nil || dst == nil || s.tr == nil {
+		return net.ErrClosed
+	}
+	raw, err := encodeControlPacket(pkt)
+	if err != nil {
+		return err
+	}
+	_, err = s.tr.WriteTo(raw, dst)
+	return err
+}
+
 func (s *familyTransportSlot) start(
 	parentCtx context.Context,
 	tlsCfg *tls.Config,
@@ -1269,15 +1364,90 @@ func newDualStackTransportFromV4Conn(conn *net.UDPConn) *dualStackTransport {
 	return dt
 }
 
+type androidWifiBindWarnState struct {
+	mu      sync.Mutex
+	errKeys map[uint64]string
+}
+
+var defaultAndroidWifiBindWarn = &androidWifiBindWarnState{
+	errKeys: make(map[uint64]string),
+}
+
+func androidWifiBindErrKey(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, syscall.EPERM) {
+		return "eperm"
+	}
+	return err.Error()
+}
+
+func (s *androidWifiBindWarnState) shouldLog(handle uint64, err error) bool {
+	if s == nil || handle == 0 || err == nil {
+		return false
+	}
+	key := androidWifiBindErrKey(err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.errKeys == nil {
+		s.errKeys = make(map[uint64]string)
+	}
+	if s.errKeys[handle] == key {
+		return false
+	}
+	if len(s.errKeys) >= 32 {
+		clear(s.errKeys)
+	}
+	s.errKeys[handle] = key
+	return true
+}
+
+func (s *androidWifiBindWarnState) clear(handle uint64) {
+	if s == nil || handle == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.errKeys, handle)
+	s.mu.Unlock()
+}
+
 func newAndroidWifiCompanionTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransport, AndroidWifiHint) {
-	hint := getAndroidWifiHint()
+	return newAndroidWifiCompanionTransportWithBinder(
+		bindIP,
+		wantV4,
+		wantV6,
+		getAndroidWifiHint,
+		newDualStackTransportWithNetHandle,
+		defaultAndroidWifiBindWarn,
+		log.Printf,
+	)
+}
+
+func newAndroidWifiCompanionTransportWithBinder(
+	bindIP string,
+	wantV4, wantV6 bool,
+	hintProvider func() AndroidWifiHint,
+	binder func(bindIP string, wantV4, wantV6 bool, netHandle uint64) (*dualStackTransport, error),
+	warnState *androidWifiBindWarnState,
+	logf func(string, ...any),
+) (*dualStackTransport, AndroidWifiHint) {
+	if hintProvider == nil || binder == nil {
+		return nil, AndroidWifiHint{}
+	}
+	hint := hintProvider()
 	if hint.NetworkHandle == 0 || strings.TrimSpace(bindIP) == "127.0.0.1" {
 		return nil, AndroidWifiHint{}
 	}
-	dt, err := newDualStackTransportWithNetHandle(bindIP, wantV4, wantV6, hint.NetworkHandle)
+	dt, err := binder(bindIP, wantV4, wantV6, hint.NetworkHandle)
 	if err != nil {
-		log.Printf("[net] ⚠️ 绑定 Wi-Fi 物理网络套接字失败 (handle=%d): %v", hint.NetworkHandle, err)
+		if logf != nil && (warnState == nil || warnState.shouldLog(hint.NetworkHandle, err)) {
+			logf("[net] ⚠️ 绑定 Wi-Fi 物理网络套接字失败 (handle=%d): %v（后续同句柄同类错误将静默，已自动降级主通道）", hint.NetworkHandle, err)
+		}
 		return nil, AndroidWifiHint{}
+	}
+	if warnState != nil {
+		warnState.clear(hint.NetworkHandle)
 	}
 	return dt, hint
 }

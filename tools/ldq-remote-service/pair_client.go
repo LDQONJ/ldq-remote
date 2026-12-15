@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,9 +40,11 @@ type PairHostRequest struct {
 	RelayServers     []RelayServerEntry `json:"relayServers,omitempty"`
 	ServerToken      string             `json:"serverToken,omitempty"`
 	BindIP           string             `json:"bindIP,omitempty"`
-	LanDiscoveryPort   int                 `json:"lanDiscoveryPort,omitempty"`
-	InitiatorHost      *PeerHostDescriptor `json:"initiatorHost,omitempty"`
-	AllowPeerControlMe bool                `json:"allowPeerControlMe,omitempty"`
+	LanDiscoveryPort        int                 `json:"lanDiscoveryPort,omitempty"`
+	PeerHintIPs             []string            `json:"peerHintIps,omitempty"`
+	DisableOverlayDiscovery bool                `json:"disableOverlayDiscovery,omitempty"`
+	InitiatorHost           *PeerHostDescriptor `json:"initiatorHost,omitempty"`
+	AllowPeerControlMe      bool                `json:"allowPeerControlMe,omitempty"`
 	Timeout            time.Duration
 }
 
@@ -64,8 +67,9 @@ type PairHostResult struct {
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	HostOS          string             `json:"hostOs,omitempty"`
 	ScreenWidth     int                `json:"screenWidth,omitempty"`
-	ScreenHeight    int                `json:"screenHeight,omitempty"`
-	PairedAtMs      int64              `json:"pairedAtMs,omitempty"`
+	ScreenHeight          int                `json:"screenHeight,omitempty"`
+	PairedAtMs            int64              `json:"pairedAtMs,omitempty"`
+	OverlayIPs            []string           `json:"overlayIps,omitempty"`
 }
 
 func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, error) {
@@ -174,9 +178,17 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 	if lanDS != nil {
 		defer lanDS.close()
 	}
+	overlayPool, overlaySnap := newOverlayTransportPool(req.BindIP, req.DisableOverlayDiscovery)
+	var overlayWg sync.WaitGroup
+	if overlayPool != nil {
+		defer overlayPool.close()
+	}
 
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
-	defer cancel()
+	defer func() {
+		cancel()
+		overlayWg.Wait()
+	}()
 
 	lanPort := req.LanDiscoveryPort
 	if lanPort == 0 {
@@ -242,6 +254,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		natProbeSeqGen      int
 		observedV4          string
 		hostNAT             NATDetectionResult
+		discoveredOvIPs     []string
 	)
 
 	secretForServer := func(addr *net.UDPAddr) (string, bool) {
@@ -386,7 +399,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if na == nil {
 				continue
 			}
-			if tr, _, _ := selectTransportForTarget(ds, lanDS, na, "", wifiHint).forAddr(na); tr == nil {
+			if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, na, "", wifiHint).forAddr(na); tr == nil {
 				continue
 			}
 			k := na.String()
@@ -476,7 +489,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					SentNs: sentNs,
 				}
 				SignControlPacket(&ping, "ldq-pair-punch", udpPairSecret)
-				_ = selectTransportForTarget(ds, lanDS, dst, "", wifiHint).writeControl(ping, dst)
+				_ = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint).writeControl(ping, dst)
 			}
 			seq++
 
@@ -551,11 +564,19 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			if len(addrs) == 0 && udpRemote != nil {
 				addrs = append(addrs, copyUDPAddr(udpRemote))
 			}
+			normRemote := normalizeUDPAddr(udpRemote)
 			stateMu.Lock()
 			if discoveredFP == "" {
 				discoveredFP = fp
 			}
 			gotLanOffer = true
+			if normRemote != nil && (overlaySnap.IsOverlayIP(normRemote.IP) || isCGNATRFC6598(normRemote.IP) || isTailscaleULA(normRemote.IP)) {
+				RecordOverlayActivePeer(normRemote.IP)
+				discoveredOvIPs = append(discoveredOvIPs, normRemote.IP.String())
+			}
+			if ov := ExtractOverlayIPsFromAddrs(pkt.LocalAddrs, overlaySnap); len(ov) > 0 {
+				discoveredOvIPs = append(discoveredOvIPs, ov...)
+			}
 			stateMu.Unlock()
 			addDirectTargets(addrs, false)
 			pushOffer(peerOffer{hostFP: fp, addrs: addrs})
@@ -645,7 +666,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 					Mode:       ModeP2P,
 					CertFP:     identity.Fingerprint,
 					PeerFP:     compatJoinFP,
-					LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
+					LocalAddrs: collectCombinedLocalAddrsWithOverlay(ds, lanDS, overlayPool),
 				}
 				signServerControlPacket(&compatJoin, sec)
 				_ = ds.writeControl(compatJoin, udpRemote)
@@ -793,14 +814,42 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			handlePairPacket(raw, udpRemote, fam, lanDS)
 		})
 	}
+	if overlayPool != nil {
+		for _, entry := range overlayPool.entries {
+			if entry.ds != nil {
+				entryDS := entry.ds
+				entryDS.startControlLoops(ctx, func(raw []byte, udpRemote *net.UDPAddr, fam string) {
+					handlePairPacket(raw, udpRemote, fam, entryDS)
+				})
+			}
+		}
+	}
 
 	lanSendDS := ds
 	if lanDS.hasV4() {
 		lanSendDS = lanDS
 	}
 	_, _, lanSendConn4 := lanSendDS.forFamily("v4")
+	ovPairPlan := buildOverlayDiscoveryPlanWithMatchMode(overlaySnap, req.PeerHintIPs, true, true)
+	sendOverlayPairUnicast := func(addr netip.Addr) bool {
+		if lanPort <= 0 || !addr.IsValid() {
+			return false
+		}
+		nonce := NewNonceHex()
+		disc := ControlPacket{
+			Type:      MsgLanPairDiscover,
+			Role:      "client",
+			CertFP:    identity.Fingerprint,
+			Timestamp: time.Now().UnixMilli(),
+			Nonce:     nonce,
+			Sig:       ComputeLanPairProbeWithKey(udpPairSecret, nonce),
+		}
+		return sendOverlayControlPacketToAddr(overlayPool, ds, overlaySnap, addr, lanPort, disc)
+	}
 	if authKind == "pin" && lanPort > 0 && lanSendConn4 != nil {
+		overlayWg.Add(1)
 		go func() {
+			defer overlayWg.Done()
 			bcasts := collectBroadcastTargets(lanPort, req.BindIP)
 			for i := 0; i < 4; i++ {
 				if ctx.Err() != nil {
@@ -820,11 +869,83 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 						_, _ = lanSendConn4.WriteToUDP(raw, dst)
 					}
 				}
+				for _, addr := range ovPairPlan.Tier0Hints {
+					sendOverlayPairUnicast(addr)
+				}
+				for _, addr := range ovPairPlan.Tier1Precise {
+					sendOverlayPairUnicast(addr)
+				}
 				select {
 				case <-ctx.Done():
 					return
 				case <-time.After(320 * time.Millisecond):
 				}
+			}
+		}()
+	} else if authKind == "pin" && lanPort > 0 && ovPairPlan.HasWork() {
+		overlayWg.Add(1)
+		go func() {
+			defer overlayWg.Done()
+			for i := 0; i < 4; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				for _, addr := range ovPairPlan.Tier0Hints {
+					sendOverlayPairUnicast(addr)
+				}
+				for _, addr := range ovPairPlan.Tier1Precise {
+					sendOverlayPairUnicast(addr)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(320 * time.Millisecond):
+				}
+			}
+		}()
+	}
+
+	if authKind == "pin" && lanPort > 0 && (overlayPool.hasAny() || len(req.PeerHintIPs) > 0) {
+		overlayWg.Add(1)
+		go func() {
+			defer overlayWg.Done()
+			t := time.NewTimer(55 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			stateMu.Lock()
+			doneNow := gotLanOffer || enrollWon.Load()
+			stateMu.Unlock()
+			if doneNow {
+				return
+			}
+			tier2IPs := ResolveDesktopOverlayProviderIPs(ctx, overlaySnap, ovPairPlan.SelfIPs)
+			for _, ip := range tier2IPs {
+				if ctx.Err() != nil || enrollWon.Load() {
+					return
+				}
+				sendOverlayPairUnicast(ip)
+			}
+			for _, sub := range ovPairPlan.Tier3Subnets {
+				if ctx.Err() != nil || enrollWon.Load() {
+					return
+				}
+				hosts := GeneratePrioritizedSubnetHosts(sub, ovPairPlan.SelfIPs)
+				RunPacedOverlayUnicast(ctx, hosts, lanPort, func(ua *net.UDPAddr) bool {
+					stateMu.Lock()
+					doneNow = gotLanOffer || enrollWon.Load()
+					stateMu.Unlock()
+					if doneNow || ua == nil || ua.IP == nil {
+						return false
+					}
+					if a, ok := netIPToNetipAddr(ua.IP); ok {
+						sendOverlayPairUnicast(a)
+					}
+					return true
+				})
 			}
 		}()
 	}
@@ -877,7 +998,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 							Mode:       ModeP2P,
 							CertFP:     identity.Fingerprint,
 							PeerFP:     expectedHostFP,
-							LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
+							LocalAddrs: collectCombinedLocalAddrsWithOverlay(ds, lanDS, overlayPool),
 						}
 						sec, _ := secretForServer(sa)
 						signServerControlPacket(&join, sec)
@@ -889,7 +1010,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 						Role:       "client",
 						Mode:       ModeP2P,
 						CertFP:     identity.Fingerprint,
-						LocalAddrs: collectCombinedLocalDualStackAddrs(ds, lanDS),
+						LocalAddrs: collectCombinedLocalAddrsWithOverlay(ds, lanDS, overlayPool),
 						PairKey:    lookupKey,
 						Timestamp:  time.Now().UnixMilli(),
 						Nonce:      NewNonceHex(),
@@ -914,7 +1035,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		})
 		dialDS := customDS
 		if dialDS == nil {
-			dialDS = selectTransportForTarget(ds, lanDS, dst, "", wifiHint)
+			dialDS = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint)
 		}
 		qConn, _, dErr := dialDS.dial(dialCtx, dst, tlsCfg, defaultQUICConfig())
 		if dErr != nil {
@@ -1064,6 +1185,14 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		}
 
 		enrollWon.Store(true)
+		peerStr := "<nil>"
+		if dst != nil {
+			peerStr = dst.String()
+		}
+		via := classifyPairRouteKind(dst, srvAddrSet, overlaySnap)
+		hostFP := NormalizeFingerprint(actualHostFP)
+		log.Printf("[pair] ✅ 配对成功 (auth=%s via=%s peer=%s host=%q fp=%s)",
+			authKind, via, peerStr, resp.HostName, ShortFingerprint(hostFP))
 
 		mergedRelays := NormalizeRelayServerEntries(resp.RelayServers, 34880)
 		var allSpecs []string
@@ -1094,6 +1223,16 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			legacyPairSrvTok = common
 		}
 
+		var ovResult []string
+		stateMu.Lock()
+		ovResult = append(ovResult, discoveredOvIPs...)
+		stateMu.Unlock()
+		if dst != nil && dst.IP != nil && (overlaySnap.IsOverlayIP(dst.IP) || isCGNATRFC6598(dst.IP) || isTailscaleULA(dst.IP)) {
+			RecordOverlayActivePeer(dst.IP)
+			ovResult = append(ovResult, normalizeIPString(dst.IP))
+		}
+		ovResult = append(ovResult, NormalizeOverlayHintIPs(req.PeerHintIPs, maxOverlayHintIPs)...)
+
 		return &PairHostResult{
 			HostName:              resp.HostName,
 			HostFingerprint:       NormalizeFingerprint(actualHostFP),
@@ -1115,6 +1254,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			ScreenWidth:     resp.ScreenWidth,
 			ScreenHeight:    resp.ScreenHeight,
 			PairedAtMs:      resp.PairedAtMs,
+			OverlayIPs:      NormalizeOverlayHintIPs(ovResult, maxOverlayHintIPs),
 		}, nil
 	}
 
@@ -1125,7 +1265,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 		if dst == nil {
 			return
 		}
-		if tr, _, _ := selectTransportForTarget(ds, lanDS, dst, "", wifiHint).forAddr(dst); tr == nil {
+		if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint).forAddr(dst); tr == nil {
 			return
 		}
 		key := dst.String()
@@ -1911,6 +2051,25 @@ func collectBroadcastTargets(port int, bindIP string) []*net.UDPAddr {
 		}
 	}
 	return out
+}
+
+func classifyPairRouteKind(dst *net.UDPAddr, srvAddrSet map[string]bool, overlaySnap OverlaySnapshot) string {
+	if dst == nil {
+		return "unknown"
+	}
+	nk := normUDPAddrKey(dst)
+	if srvAddrSet[dst.String()] || (nk != "" && srvAddrSet[nk]) {
+		return "relay"
+	}
+	if dst.IP != nil {
+		if overlaySnap.IsOverlayIP(dst.IP) || isCGNATRFC6598(dst.IP) || isTailscaleULA(dst.IP) {
+			return "vLAN"
+		}
+		if dst.IP.IsPrivate() || dst.IP.IsLoopback() || dst.IP.IsLinkLocalUnicast() || isSameLANIPWithPrefixes(dst.IP, collectLocalIPv6Prefixes()) {
+			return "lan"
+		}
+	}
+	return "p2p"
 }
 
 func isPrivateIPv4(ip net.IP) bool {

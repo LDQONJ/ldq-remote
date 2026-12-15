@@ -146,6 +146,7 @@ type RemoteHostProfile struct {
 	AndroidDimScreen    bool                             `json:"androidDimScreen,omitempty"`
 	SelectedDisplayID   string                           `json:"selectedDisplayId,omitempty"`
 	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
+	OverlayHintIPs      []string                         `json:"overlayHintIps,omitempty"`
 	PortForwards        []tunnel.PortForwardRule         `json:"portForwards,omitempty"`
 	UpdatedAtMs         int64                    `json:"updatedAtMs"`
 }
@@ -212,6 +213,7 @@ type PairRemoteHostRequest struct {
 	ServerPort         int      `json:"serverPort,omitempty"`
 	RelayPoolIDs       []string `json:"relayPoolIds,omitempty"`
 	AllowPeerControlMe bool     `json:"allowPeerControlMe,omitempty"`
+	PeerHintIP         string   `json:"peerHintIp,omitempty"`
 	TimeoutMs          int      `json:"timeoutMs,omitempty"`
 }
 
@@ -623,6 +625,9 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	if p.PortForwards != nil {
 		p.PortForwards = tunnel.NormalizePortForwardRules(p.PortForwards)
 	}
+	if len(p.OverlayHintIPs) > 0 {
+		p.OverlayHintIPs = tunnel.NormalizeOverlayHintIPs(p.OverlayHintIPs, 0)
+	}
 	if strings.TrimSpace(p.Name) == "" {
 		switch {
 		case p.TransportMode == TransportDirectTCP && p.Host != "":
@@ -900,6 +905,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			BlockHostInput:      prev.BlockHostInput,
 			AndroidKeepUnlocked: effOS == "android" && prev.AndroidKeepUnlocked,
 			AndroidDimScreen:    effOS == "android" && prev.AndroidDimScreen,
+			OverlayHintIPs:      mergeOverlayHintIPLists(paired.OverlayIPs, prev.OverlayHintIPs),
 			PortForwards:        append([]tunnel.PortForwardRule(nil), prev.PortForwards...),
 			UpdatedAtMs:         nowMs,
 		})
@@ -966,6 +972,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		PrivacyScreen:       false,
 		AutoUnlockWindows:   !isAndroidHost,
 		LockOnDisconnect:    false,
+		OverlayHintIPs:      tunnel.NormalizeOverlayHintIPs(paired.OverlayIPs, 0),
 		UpdatedAtMs:         nowMs,
 	})
 	out := append(append([]RemoteHostProfile(nil), existing...), created)
@@ -1648,15 +1655,17 @@ func (a *App) PairRemoteHost(req PairRemoteHostRequest) (PairRemoteHostResponse,
 	stateDir := a.resolveClientStateDir()
 	localFP, _ := a.loadClientIdentityCached(stateDir)
 	res, pairedViaPipe, err := a.pairOutboundViaPipeOrDirect(stateDir, localFP, tunnel.PairHostRequest{
-		IdentityDir:        stateDir,
-		DeviceName:         deviceName,
-		DeviceType:         "pc",
-		QRURI:              qr,
-		PinCode:            pin,
-		ServerAddr:         srvAddr,
-		RelayServers:       pairRelays,
-		AllowPeerControlMe: req.AllowPeerControlMe,
-		Timeout:            timeout,
+		IdentityDir:             stateDir,
+		DeviceName:              deviceName,
+		DeviceType:              "pc",
+		QRURI:                   qr,
+		PinCode:                 pin,
+		ServerAddr:              srvAddr,
+		RelayServers:            pairRelays,
+		AllowPeerControlMe:      req.AllowPeerControlMe,
+		PeerHintIPs:             splitManualHintIPs(req.PeerHintIP),
+		DisableOverlayDiscovery: !tunnel.IsOverlayDiscoveryEnabled(),
+		Timeout:                 timeout,
 	})
 	if err != nil {
 		return PairRemoteHostResponse{}, err
@@ -2062,6 +2071,12 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			profile.HostScreenHeight = st.PeerScreenHeight
 			profile = normalizeRemoteProfile(profile)
 			profileDirty = true
+		}
+		if len(st.OverlayIPs) > 0 {
+			if mergedHints := mergeOverlayHintIPLists(st.OverlayIPs, profile.OverlayHintIPs); !stringSlicesEqual(mergedHints, profile.OverlayHintIPs) {
+				profile.OverlayHintIPs = mergedHints
+				profileDirty = true
+			}
 		}
 		if profileDirty {
 			a.persistUpdatedRemoteProfile(profilesPath, profile)
@@ -2535,7 +2550,7 @@ func (a *App) switchRemoteRouteForSession(active *activeClientSession, routeKind
 	}
 
 	if prof.TransportMode == TransportRelayOnly &&
-		(strings.HasPrefix(lowerKind, "p2p") || strings.HasPrefix(lowerKind, "lan") || strings.HasPrefix(lowerKind, "direct")) {
+		(strings.HasPrefix(lowerKind, "p2p") || strings.HasPrefix(lowerKind, "lan") || strings.HasPrefix(lowerKind, "overlay") || strings.HasPrefix(lowerKind, "direct")) {
 		a.clientMu.Lock()
 		if a.isActiveSessionLocked(active) {
 			active.profile.TransportMode = TransportP2PFirst
@@ -2855,7 +2870,7 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 	lowerPrefRoute := strings.ToLower(strings.TrimSpace(prefRoute))
 	if lowerPrefRoute == "relay-v4" || lowerPrefRoute == "relay-v6" {
 		mode = tunnel.ModeRelay
-	} else if strings.HasPrefix(lowerPrefRoute, "p2p") || strings.HasPrefix(lowerPrefRoute, "lan") || strings.HasPrefix(lowerPrefRoute, "direct") {
+	} else if strings.HasPrefix(lowerPrefRoute, "p2p") || strings.HasPrefix(lowerPrefRoute, "lan") || strings.HasPrefix(lowerPrefRoute, "overlay") || strings.HasPrefix(lowerPrefRoute, "direct") {
 		mode = tunnel.ModeP2P
 	}
 	if listenAddr == "" {
@@ -2865,18 +2880,20 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 		streamListenAddr = "127.0.0.1:0"
 	}
 	return tunnel.ClientConfig{
-		ServerAddr:             tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
-		RelayServers:           append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
-		Room:                   profile.TunnelRoom,
-		Token:                  profile.TunnelToken,
-		ServerToken:            profile.TunnelServerToken,
-		Mode:                   mode,
-		PreferredRoute:         prefRoute,
-		PreferredAddr:          prefAddr,
-		AllowRelayFallback:     profile.AutoSwitchRelay || mode == tunnel.ModeRelay,
-		DisableAutoRelaySwitch: !profile.AutoSwitchRelay,
-		AggressivePunch:        profile.AggressivePunch && mode == tunnel.ModeP2P,
-		ListenAddr:             listenAddr,
+		ServerAddr:              tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
+		RelayServers:            append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
+		Room:                    profile.TunnelRoom,
+		Token:                   profile.TunnelToken,
+		ServerToken:             profile.TunnelServerToken,
+		Mode:                    mode,
+		PreferredRoute:          prefRoute,
+		PreferredAddr:           prefAddr,
+		AllowRelayFallback:      profile.AutoSwitchRelay || mode == tunnel.ModeRelay,
+		DisableAutoRelaySwitch:  !profile.AutoSwitchRelay,
+		AggressivePunch:         profile.AggressivePunch && mode == tunnel.ModeP2P,
+		OverlayHintIPs:          append([]string(nil), profile.OverlayHintIPs...),
+		DisableOverlayDiscovery: !tunnel.IsOverlayDiscoveryEnabled(),
+		ListenAddr:              listenAddr,
 		StreamListenAddr:       streamListenAddr,
 		PunchTimeout:           2800 * time.Millisecond,
 		IdentityDir:            stateDir,
@@ -3493,17 +3510,20 @@ func resolveDesktopRecoveryDialPolicy(
 func (a *App) probeSingleProfileForRecoveryResult(profile RemoteHostProfile) (tunnel.HostProbeResult, bool) {
 	stateDir := a.resolveClientStateDir()
 	target := tunnel.HostProbeTarget{
-		ProfileID:       profile.ID,
-		TransportMode:   profile.TransportMode,
-		Host:            profile.Host,
-		Port:            profile.Port,
-		ServerAddr:      tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
-		RelayServers:    append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
-		Room:            profile.TunnelRoom,
-		Token:           profile.TunnelToken,
-		ServerToken:     profile.TunnelServerToken,
-		PeerFingerprint: profile.PeerCertFingerprint,
-		IdentityDir:     stateDir,
+		ProfileID:               profile.ID,
+		TransportMode:           profile.TransportMode,
+		Host:                    profile.Host,
+		Port:                    profile.Port,
+		ServerAddr:              tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
+		RelayServers:            append([]tunnel.RelayServerEntry(nil), profile.RelayServers...),
+		Room:                    profile.TunnelRoom,
+		Token:                   profile.TunnelToken,
+		ServerToken:             profile.TunnelServerToken,
+		PeerFingerprint:         profile.PeerCertFingerprint,
+		OverlayHintIPs:          append([]string(nil), profile.OverlayHintIPs...),
+		ForceOverlayScan:        true,
+		DisableOverlayDiscovery: !tunnel.IsOverlayDiscoveryEnabled(),
+		IdentityDir:             stateDir,
 	}
 	probeFn := a.hostProbeFn
 	if probeFn == nil {
@@ -3521,6 +3541,27 @@ func (a *App) probeSingleProfileForRecoveryResult(profile RemoteHostProfile) (tu
 func (a *App) probeSingleProfileForRecovery(profile RemoteHostProfile) bool {
 	_, ok := a.probeSingleProfileForRecoveryResult(profile)
 	return ok
+}
+
+func splitManualHintIPs(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	return tunnel.NormalizeManualHintIPs(parts, 0)
+}
+
+func mergeOverlayHintIPLists(preferred []string, existing []string) []string {
+	if len(preferred) == 0 && len(existing) == 0 {
+		return nil
+	}
+	combined := make([]string, 0, len(preferred)+len(existing))
+	combined = append(combined, preferred...)
+	combined = append(combined, existing...)
+	return tunnel.NormalizeOverlayHintIPs(combined, 0)
 }
 
 func (a *App) monitorClientSession(ctx context.Context, active *activeClientSession) {

@@ -473,7 +473,8 @@ private fun ShareSendScreen(
             val snap = tunnelManager.getStatus(started.handle)
             val route = resolveStandaloneTunnelRouteLabel(snap).ifBlank {
               when {
-                started.activeRoute.equals("lan", ignoreCase = true) -> "LAN 直连"
+                started.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
+                started.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN 直连"
                 started.mode.equals("relay", ignoreCase = true) ||
                   TunnelClientManager.isRelayRoute(started.activeRoute) -> "中继"
                 else -> "P2P 直连"

@@ -268,6 +268,14 @@
               <input id="cfgDelayedAutoStart" type="checkbox" />
               <span class="slider-pill"></span>
             </label>
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">自动发现虚拟组网（EasyTier / WireGuard / Tailscale）</div>
+                <div class="switch-sub">自动识别虚拟组网网卡并直连探测（不影响代理软件分流）</div>
+              </div>
+              <input id="cfgOverlayDiscovery" type="checkbox" checked />
+              <span class="slider-pill"></span>
+            </label>
 
             <div id="hostVddDivider" class="divider"></div>
             <div id="hostVddRow" class="inline-action-row">
@@ -572,6 +580,10 @@
               <input id="pairPortInput" type="text" value="34880" />
             </label>
           </div>
+          <label class="field">
+            <span>对端直连或虚拟网 IP（可选）</span>
+            <input id="pairPeerHintInput" type="text" placeholder="可选：对端虚拟网或局域网 IP（如 100.64.0.2 / 10.126.126.2）" />
+          </label>
         </div>
 
         <div id="pairQrSection" class="form-section hidden" style="padding:0; gap:10px;">

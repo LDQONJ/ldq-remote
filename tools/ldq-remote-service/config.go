@@ -33,8 +33,9 @@ type ServiceConfig struct {
 	ServerToken          string             `json:"serverToken,omitempty"`
 	TargetAddr           string             `json:"targetAddr"`
 	StreamTargetAddr     string             `json:"streamTargetAddr"`
-	DisableAutoStreamer  bool               `json:"disableAutoStreamer"`
-	BindIP               string             `json:"bindIP"`
+	DisableAutoStreamer     bool               `json:"disableAutoStreamer"`
+	DisableOverlayDiscovery bool               `json:"disableOverlayDiscovery,omitempty"`
+	BindIP                  string             `json:"bindIP"`
 	UseUPnP              bool               `json:"useUPnP"`
 	StateDir             string             `json:"stateDir"`
 	AllowClients         []string           `json:"allowClients"`
@@ -65,8 +66,9 @@ func ServiceConfigFromInstallOptions(opts ServiceInstallOptions) ServiceConfig {
 		ServerToken:         opts.ServerToken,
 		TargetAddr:          strings.TrimSpace(opts.TargetAddr),
 		StreamTargetAddr:    strings.TrimSpace(opts.StreamTargetAddr),
-		DisableAutoStreamer: opts.DisableAutoStreamer,
-		BindIP:              strings.TrimSpace(opts.BindIP),
+		DisableAutoStreamer:     opts.DisableAutoStreamer,
+		DisableOverlayDiscovery: opts.DisableOverlayDiscovery,
+		BindIP:                  strings.TrimSpace(opts.BindIP),
 		UseUPnP:             opts.UseUPnP,
 		StateDir:            strings.TrimSpace(opts.StateDir),
 		AllowClients:        normalizeFingerprintList(opts.AllowClients),
@@ -123,8 +125,9 @@ func (c ServiceConfig) ToInstallOptions(startNow bool) ServiceInstallOptions {
 		ServerToken:         norm.ServerToken,
 		TargetAddr:          norm.TargetAddr,
 		StreamTargetAddr:    norm.StreamTargetAddr,
-		DisableAutoStreamer: norm.DisableAutoStreamer,
-		BindIP:              norm.BindIP,
+		DisableAutoStreamer:     norm.DisableAutoStreamer,
+		DisableOverlayDiscovery: norm.DisableOverlayDiscovery,
+		BindIP:                  norm.BindIP,
 		UseUPnP:             norm.UseUPnP,
 		StateDir:            norm.StateDir,
 		AllowClients:        append([]string(nil), norm.AllowClients...),
@@ -214,6 +217,7 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 	target := fs.String("target", "127.0.0.1:3389", "")
 	streamTarget := fs.String("stream-target", "127.0.0.1:34890", "")
 	noAutoStreamer := fs.Bool("no-auto-streamer", false, "")
+	disableOverlay := fs.Bool("disable-overlay-discovery", false, "")
 	bind := fs.String("bind", "auto", "")
 	upnp := fs.Bool("upnp", true, "")
 	stateDir := fs.String("state-dir", "", "")
@@ -232,8 +236,9 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 		ServerToken:         *serverToken,
 		TargetAddr:          strings.TrimSpace(*target),
 		StreamTargetAddr:    strings.TrimSpace(*streamTarget),
-		DisableAutoStreamer: *noAutoStreamer,
-		BindIP:              strings.TrimSpace(*bind),
+		DisableAutoStreamer:     *noAutoStreamer,
+		DisableOverlayDiscovery: *disableOverlay,
+		BindIP:                  strings.TrimSpace(*bind),
 		UseUPnP:             *upnp,
 		StateDir:            strings.TrimSpace(*stateDir),
 		AllowClients:        splitAllowClientCSV(*allowClient),

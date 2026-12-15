@@ -54,6 +54,20 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeSetWifiNetworkHintJson(hintJson: String)
 
+  @JvmStatic external fun nativeSetVpnNetworkHintJson(hintJson: String)
+
+  @JvmStatic external fun nativeSetOverlayDiscoveryEnabled(enabled: Boolean)
+
+  fun setVpnNetworkHintJson(hintJson: String) {
+    if (!isAvailable()) return
+    runCatching { nativeSetVpnNetworkHintJson(hintJson) }
+  }
+
+  fun setOverlayDiscoveryEnabled(enabled: Boolean) {
+    if (!isAvailable()) return
+    runCatching { nativeSetOverlayDiscoveryEnabled(enabled) }
+  }
+
   @JvmStatic external fun nativeKickRemoteSessionJson(requestJson: String): String
 
   @JvmStatic external fun nativeUnpairRemotePeerJson(requestJson: String): String

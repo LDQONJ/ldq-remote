@@ -19,11 +19,14 @@ import com.ldq.rdp.model.backfillRelayNamesIntoProfiles
 import com.ldq.rdp.model.bootstrapRelayPoolFromProfiles
 import com.ldq.rdp.model.canonicalRelayPoolKey
 import com.ldq.rdp.model.filterValidRelayPoolIds
+import com.ldq.rdp.model.mergeOverlayHintIps
 import com.ldq.rdp.model.normalizeHostOs
+import com.ldq.rdp.model.normalizeOverlayHintIps
 import com.ldq.rdp.model.normalizeRelayPoolEntries
 import com.ldq.rdp.model.normalizeRelayServerEntries
 import com.ldq.rdp.model.propagateRelayPoolToProfiles
 import com.ldq.rdp.model.syncPairedRelaysIntoPool
+import com.ldq.rdp.tunnel.AndroidVpnNetworkHelper
 import com.ldq.rdp.tunnel.HostProbeStatus
 import com.ldq.rdp.tunnel.PairHostResult
 import com.ldq.rdp.tunnel.TunnelClientManager
@@ -54,6 +57,18 @@ class ProfileRepository(
   private val uiPrefs = appContext.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
   private val deviceNativeSize: Pair<Int, Int> by lazy {
     DeviceDisplayResolver.detectLandscapeResolution(appContext)
+  }
+
+  init {
+    AndroidVpnNetworkHelper.setOverlayDiscoveryEnabled(isOverlayDiscoveryEnabled())
+  }
+
+  fun isOverlayDiscoveryEnabled(): Boolean =
+    uiPrefs.getBoolean(KEY_OVERLAY_DISCOVERY_ENABLED, true)
+
+  fun setOverlayDiscoveryEnabled(enabled: Boolean) {
+    uiPrefs.edit().putBoolean(KEY_OVERLAY_DISCOVERY_ENABLED, enabled).apply()
+    AndroidVpnNetworkHelper.setOverlayDiscoveryEnabled(enabled)
   }
 
   private fun decodeRelayServers(
@@ -359,6 +374,7 @@ class ProfileRepository(
               physicalMouseSensitivity = obj.optDouble("physicalMouseSensitivity", 1.0).toFloat(),
               selectedDisplayId = if (hostOs == "android") "" else obj.optString("selectedDisplayId", "").trim().take(256),
               displayOverrides = if (hostOs == "android") emptyMap() else decodeDisplayOverrides(obj.optJSONObject("displayOverrides")),
+              overlayHintIps = normalizeOverlayHintIps(decodeStringArray(obj.optJSONArray("overlayHintIps"))),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
             )
           )
@@ -484,6 +500,12 @@ class ProfileRepository(
             val ovObj = encodeDisplayOverrides(profile.displayOverrides)
             if (ovObj.length() > 0) {
               put("displayOverrides", ovObj)
+            }
+          }
+          if (profile.overlayHintIps.isNotEmpty()) {
+            val ovNorm = normalizeOverlayHintIps(profile.overlayHintIps)
+            if (ovNorm.isNotEmpty()) {
+              put("overlayHintIps", JSONArray(ovNorm))
             }
           }
           if (profile.portForwards.isNotEmpty()) {
@@ -1000,6 +1022,31 @@ class ProfileRepository(
     }
   }
 
+  fun updateOverlayHintIps(
+    profileId: String,
+    discoveredIps: List<String>,
+  ): List<String> = synchronized(profileIoLock) {
+    if (profileId.isBlank() || discoveredIps.isEmpty()) return@synchronized emptyList()
+    val current = loadProfiles()
+    var resultIps = emptyList<String>()
+    var changed = false
+    val next = current.map { p ->
+      if (p.id != profileId) return@map p
+      val merged = mergeOverlayHintIps(discoveredIps, p.overlayHintIps)
+      resultIps = merged
+      if (merged != p.overlayHintIps) {
+        changed = true
+        p.copy(overlayHintIps = merged)
+      } else {
+        p
+      }
+    }
+    if (changed) {
+      saveProfiles(next)
+    }
+    resultIps
+  }
+
   fun deleteWallpaper(profileId: String) = synchronized(profileIoLock) {
     if (profileId.isBlank()) return@synchronized
     runCatching { wallpaperFile(profileId).delete() }
@@ -1065,6 +1112,7 @@ class ProfileRepository(
 
     private const val KEY_MUTE_WHEN_UNFOCUSED = "muteWhenUnfocused"
     private const val DEFAULT_MUTE_WHEN_UNFOCUSED = true
+    private const val KEY_OVERLAY_DISCOVERY_ENABLED = "overlay_discovery_enabled"
 
     internal fun filterProfilesForPeerUnpair(
       existing: List<ConnectionProfile>,
@@ -1390,6 +1438,7 @@ class ProfileRepository(
           lockOnDisconnect = if (isAndroidOs) false else prev.lockOnDisconnect,
           androidKeepUnlocked = if (isAndroidOs && !switchedToAndroid) prev.androidKeepUnlocked else false,
           androidDimScreen = if (isAndroidOs && !switchedToAndroid) prev.androidDimScreen else false,
+          overlayHintIps = mergeOverlayHintIps(paired.overlayIps, prev.overlayHintIps),
           touchInputMode = if (isAndroidOs && prev.peerCertFingerprint.isBlank()) TouchInputMode.DIRECT_TOUCH else prev.touchInputMode,
         )
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
@@ -1428,6 +1477,7 @@ class ProfileRepository(
         privacyScreen = !isCreatedMacOs && !isCreatedAndroid,
         autoUnlockWindows = false,
         lockOnDisconnect = false,
+        overlayHintIps = normalizeOverlayHintIps(paired.overlayIps),
         touchInputMode = if (isCreatedAndroid) TouchInputMode.DIRECT_TOUCH else TouchInputMode.FULLSCREEN_TOUCHPAD,
       )
       return existing + created

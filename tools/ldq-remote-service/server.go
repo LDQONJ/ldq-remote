@@ -687,15 +687,21 @@ func buildPeerCandidates(p *peerRecord, now time.Time, maxAge time.Duration) []C
 		if addrFamily(ua) == "v6" {
 			if isGlobalUnicastIPv6(ua.IP) {
 				cands = append(cands, CandidateEndpoint{Kind: RouteP2PV6, Addr: ua.String()})
+			} else if isUniqueLocalIPv6(ua.IP) {
+				cands = append(cands, CandidateEndpoint{Kind: RouteOverlayV6, Addr: ua.String()})
 			}
+		} else if isFakeIPRange(ua.IP) {
+			continue
+		} else if isCGNATRFC6598(ua.IP) {
+			cands = append(cands, CandidateEndpoint{Kind: RouteOverlayV4, Addr: ua.String()})
 		} else if isLocalLANOrPrivateIPv4(ua.IP) {
 			cands = append(cands, CandidateEndpoint{Kind: RouteLanV4, Addr: ua.String()})
 		} else if isPublicRoutableIPv4(ua.IP) {
 			cands = append(cands, CandidateEndpoint{Kind: RouteP2PV4, Addr: ua.String()})
 		}
 	}
-		if cands := dedupeCandidates(cands); len(cands) > 10 {
-		return cands[:10]
+	if cands := dedupeCandidates(cands); len(cands) > 24 {
+		return cands[:24]
 	}
 	return dedupeCandidates(cands)
 }
@@ -1274,7 +1280,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			rm.host.ctrlStatusBlob = pkt.CtrlStatusBlob
 		}
 		if len(pkt.LocalAddrs) > 0 {
-			rm.host.locals = capUniqueStrings(pkt.LocalAddrs, 8)
+			rm.host.locals = capUniqueStrings(pkt.LocalAddrs, 24)
 		} else if changed {
 			rm.host.locals = nil
 		}
@@ -1392,7 +1398,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		}
 		cli.mode = pkt.Mode
 		if len(pkt.LocalAddrs) > 0 {
-			cli.locals = capUniqueStrings(pkt.LocalAddrs, 8)
+			cli.locals = capUniqueStrings(pkt.LocalAddrs, 24)
 		} else if changed {
 			cli.locals = nil
 		}
@@ -1435,7 +1441,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		}
 		upsertPeerSlot(rec, remote, fam, now)
 		if len(pkt.LocalAddrs) > 0 {
-			rec.locals = capUniqueStrings(pkt.LocalAddrs, 8)
+			rec.locals = capUniqueStrings(pkt.LocalAddrs, 24)
 		}
 		if rm.host != nil && now.Sub(rm.host.lastSeen) < 60*time.Second {
 			if hostDst := peerPrimaryAddr(rm.host, fam); hostDst != nil {

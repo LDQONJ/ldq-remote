@@ -52,9 +52,11 @@ type jniStartRequest struct {
 	SkipUnreachableRelays bool                     `json:"skipUnreachableRelays,omitempty"`
 	IdentityDir           string                   `json:"identityDir"`
 	PeerFingerprint       string                   `json:"peerFingerprint"`
-	DeviceName            string                   `json:"deviceName,omitempty"`
-	DeviceType            string                   `json:"deviceType,omitempty"`
-	PortForwards          []tunnel.PortForwardRule `json:"portForwards,omitempty"`
+	DeviceName              string                   `json:"deviceName,omitempty"`
+	DeviceType              string                   `json:"deviceType,omitempty"`
+	OverlayHintIPs          []string                 `json:"overlayHintIps,omitempty"`
+	DisableOverlayDiscovery bool                     `json:"disableOverlayDiscovery,omitempty"`
+	PortForwards            []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
 type jniStartResponse struct {
@@ -77,6 +79,7 @@ type jniStartResponse struct {
 	PeerScreenHeight int                       `json:"peerScreenHeight,omitempty"`
 	ServerAddrs      []string                  `json:"serverAddrs,omitempty"`
 	RelayServers     []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	OverlayIPs       []string                  `json:"overlayIps,omitempty"`
 	RelayDisabled    bool                      `json:"relayDisabled,omitempty"`
 	Error            string                    `json:"error,omitempty"`
 }
@@ -107,8 +110,10 @@ type jniPairRequest struct {
 	HostRelayServers   []tunnel.RelayServerEntry `json:"hostRelayServers,omitempty"`
 	HostServerToken    string                    `json:"hostServerToken,omitempty"`
 	HostScreenWidth    int                       `json:"hostScreenWidth,omitempty"`
-	HostScreenHeight   int                       `json:"hostScreenHeight,omitempty"`
-	AllowPeerControlMe bool                      `json:"allowPeerControlMe,omitempty"`
+	HostScreenHeight        int                       `json:"hostScreenHeight,omitempty"`
+	AllowPeerControlMe      bool                      `json:"allowPeerControlMe,omitempty"`
+	PeerHintIPs             []string                  `json:"peerHintIps,omitempty"`
+	DisableOverlayDiscovery bool                      `json:"disableOverlayDiscovery,omitempty"`
 }
 
 type jniPairResponse struct {
@@ -133,6 +138,7 @@ type jniPairResponse struct {
 	ScreenWidth           int                       `json:"screenWidth,omitempty"`
 	ScreenHeight          int                       `json:"screenHeight,omitempty"`
 	PairedAtMs            int64                     `json:"pairedAtMs,omitempty"`
+	OverlayIPs            []string                  `json:"overlayIps,omitempty"`
 	Error                 string                    `json:"error,omitempty"`
 }
 
@@ -255,17 +261,19 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 	hostStateDir, initiatorHost := buildAndroidInitiatorHostDescriptor(req)
 
 	res, err := tunnel.PairHost(context.Background(), tunnel.PairHostRequest{
-		IdentityDir:        req.IdentityDir,
-		DeviceName:         req.DeviceName,
-		DeviceType:         req.DeviceType,
-		QRURI:              req.QRURI,
-		PinCode:            req.PinCode,
-		ServerAddr:         srvAddr,
-		RelayServers:       normRelays,
-		ServerToken:        req.ServerToken,
-		InitiatorHost:      initiatorHost,
-		AllowPeerControlMe: req.AllowPeerControlMe,
-		Timeout:            timeout,
+		IdentityDir:             req.IdentityDir,
+		DeviceName:              req.DeviceName,
+		DeviceType:              req.DeviceType,
+		QRURI:                   req.QRURI,
+		PinCode:                 req.PinCode,
+		ServerAddr:              srvAddr,
+		RelayServers:            normRelays,
+		ServerToken:             req.ServerToken,
+		InitiatorHost:           initiatorHost,
+		AllowPeerControlMe:      req.AllowPeerControlMe,
+		PeerHintIPs:             req.PeerHintIPs,
+		DisableOverlayDiscovery: req.DisableOverlayDiscovery,
+		Timeout:                 timeout,
 	})
 	if err != nil {
 		return toJSONCString(env, jniPairResponse{Ok: false, Error: err.Error()})
@@ -303,6 +311,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 		ScreenWidth:           res.ScreenWidth,
 		ScreenHeight:          res.ScreenHeight,
 		PairedAtMs:            res.PairedAtMs,
+		OverlayIPs:            res.OverlayIPs,
 	})
 }
 
@@ -468,26 +477,28 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 	}()
 
 	sess, err := tunnel.StartClient(dialCtx, tunnel.ClientConfig{
-		ServerAddr:             srvAddr,
-		RelayServers:           req.RelayServers,
-		Room:                   req.Room,
-		Token:                  req.Token,
-		ServerToken:            req.ServerToken,
-		Mode:                   req.Mode,
-		PreferredRoute:         req.PreferredRoute,
-		PreferredAddr:          req.PreferredAddr,
-		AllowRelayFallback:     req.AllowRelayFallback,
-		DisableAutoRelaySwitch: req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
-		AggressivePunch:        req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
-		PunchTimeout:           timeout,
-		DialTimeout:            dialTimeout,
-		MaxTotalTimeout:        maxTotalTimeout,
-		SkipUnreachableRelays:  req.SkipUnreachableRelays,
-		IdentityDir:            req.IdentityDir,
-		PeerFingerprint:        req.PeerFingerprint,
-		DeviceName:             req.DeviceName,
-		DeviceType:             req.DeviceType,
-		PortForwardRules:       req.PortForwards,
+		ServerAddr:              srvAddr,
+		RelayServers:            req.RelayServers,
+		Room:                    req.Room,
+		Token:                   req.Token,
+		ServerToken:             req.ServerToken,
+		Mode:                    req.Mode,
+		PreferredRoute:          req.PreferredRoute,
+		PreferredAddr:           req.PreferredAddr,
+		AllowRelayFallback:      req.AllowRelayFallback,
+		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
+		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
+		PunchTimeout:            timeout,
+		DialTimeout:             dialTimeout,
+		MaxTotalTimeout:         maxTotalTimeout,
+		SkipUnreachableRelays:   req.SkipUnreachableRelays,
+		IdentityDir:             req.IdentityDir,
+		PeerFingerprint:         req.PeerFingerprint,
+		DeviceName:              req.DeviceName,
+		DeviceType:              req.DeviceType,
+		OverlayHintIPs:          req.OverlayHintIPs,
+		DisableOverlayDiscovery: req.DisableOverlayDiscovery,
+		PortForwardRules:        req.PortForwards,
 	})
 	if err != nil {
 		return toJSONCString(env, jniStartResponse{Ok: false, Error: err.Error()})
@@ -528,6 +539,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		PeerScreenHeight: st.PeerScreenHeight,
 		ServerAddrs:      st.ServerAddrs,
 		RelayServers:     st.RelayServers,
+		OverlayIPs:       st.OverlayIPs,
 		RelayDisabled:    st.RelayDisabled,
 	})
 }
@@ -979,6 +991,7 @@ type jniStartHostRequest struct {
 	ScreenHeight               int                       `json:"screenHeight,omitempty"`
 	HostClientFingerprint      string                    `json:"hostClientFingerprint,omitempty"`
 	ClientIdentityDir          string                    `json:"clientIdentityDir,omitempty"`
+	DisableOverlayDiscovery    bool                      `json:"disableOverlayDiscovery,omitempty"`
 }
 
 type jniStartHostResponse struct {
@@ -1109,6 +1122,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartHostJson(env *C.JNIEnv, cls
 		StateDir:                   stateDir,
 		HostClientFingerprint:      hostClientFP,
 		LanPairPort:                req.LanPairPort,
+		DisableOverlayDiscovery:    req.DisableOverlayDiscovery,
 		EnableHostPipe:             false,
 		ScreenWidth:                req.ScreenWidth,
 		ScreenHeight:               req.ScreenHeight,

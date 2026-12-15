@@ -93,6 +93,7 @@ import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.filterValidRelayPoolIds
+import com.ldq.rdp.model.splitManualPeerHintIps
 import com.ldq.rdp.tunnel.PairHostResult
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.components.MinimalChip
@@ -166,6 +167,7 @@ fun PairHostDialog(
   var showServerOverride by remember { mutableStateOf(false) }
   var serverHost by remember { mutableStateOf("") }
   var serverPortText by remember { mutableStateOf("34880") }
+  var peerHintIp by remember { mutableStateOf("") }
   var isPairing by remember { mutableStateOf(false) }
   var statusHint by remember { mutableStateOf<String?>(null) }
   var errorText by remember { mutableStateOf<String?>(null) }
@@ -288,6 +290,7 @@ fun PairHostDialog(
           hostRelayServers = hostRelays,
           hostScreenWidth = hostScreen.first,
           hostScreenHeight = hostScreen.second,
+          peerHintIps = splitManualPeerHintIps(peerHintIp),
         )
       }
       isPairing = false
@@ -503,6 +506,17 @@ fun PairHostDialog(
               )
             }
           }
+
+          OutlinedTextField(
+            value = peerHintIp,
+            onValueChange = { peerHintIp = it },
+            label = { Text("对端虚拟网或局域网 IP（可选）") },
+            placeholder = { Text("例如 100.64.0.2 或 10.126.126.2") },
+            singleLine = true,
+            enabled = !isPairing,
+            colors = textFieldColors,
+            modifier = Modifier.fillMaxWidth(),
+          )
         }
 
         if (isPairing && statusHint != null) {

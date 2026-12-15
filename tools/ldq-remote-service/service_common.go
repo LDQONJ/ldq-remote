@@ -28,8 +28,9 @@ type ServiceInstallOptions struct {
 	ServerToken         string
 	TargetAddr          string
 	StreamTargetAddr    string
-	DisableAutoStreamer bool
-	BindIP              string
+	DisableAutoStreamer     bool
+	DisableOverlayDiscovery bool
+	BindIP                  string
 	UseUPnP             bool
 	StateDir            string
 	AllowClients        []string
@@ -219,6 +220,9 @@ func BuildServiceRunArgs(opts ServiceInstallOptions) ([]string, error) {
 	}
 	if appExeDir := strings.TrimSpace(opts.DarwinAppExeDir); appExeDir != "" {
 		args = append(args, "-app-exe-dir="+appExeDir)
+	}
+	if opts.DisableOverlayDiscovery {
+		args = append(args, "-disable-overlay-discovery=true")
 	}
 	return args, nil
 }
@@ -438,6 +442,7 @@ func executeServicePairOutbound(cfg ServiceConfig, activeHost *HostService, req 
 	}
 	pairReq := *req.PairRequest
 	pairReq.AllowPeerControlMe = pairReq.AllowPeerControlMe || req.AllowPeerControlMe
+	pairReq.DisableOverlayDiscovery = pairReq.DisableOverlayDiscovery || cfg.DisableOverlayDiscovery
 	if pairReq.InitiatorHost == nil {
 		pairReq.InitiatorHost = buildInitiatorHostDescriptorFromService(cfg, activeHost)
 	} else {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,16 +27,19 @@ type HostProbeTarget struct {
 	ServerToken      string             `json:"serverToken,omitempty"`
 	PeerFingerprint  string             `json:"peerFingerprint,omitempty"`
 	PeerPairedAtMs   int64              `json:"peerPairedAtMs,omitempty"`
-	IdentityDir      string             `json:"identityDir,omitempty"`
-	BindIP           string             `json:"bindIP,omitempty"`
-	LanDiscoveryPort int                `json:"lanDiscoveryPort,omitempty"`
+	IdentityDir             string   `json:"identityDir,omitempty"`
+	BindIP                  string   `json:"bindIP,omitempty"`
+	LanDiscoveryPort        int      `json:"lanDiscoveryPort,omitempty"`
+	OverlayHintIPs          []string `json:"overlayHintIps,omitempty"`
+	ForceOverlayScan        bool     `json:"forceOverlayScan,omitempty"`
+	DisableOverlayDiscovery bool     `json:"disableOverlayDiscovery,omitempty"`
 }
 
 type HostProbeResult struct {
 	ProfileID         string                 `json:"profileId"`
 	Online            bool                   `json:"online"`
 	LatencyMs         int64                  `json:"latencyMs,omitempty"`
-	ProbeRoute        string                 `json:"probeRoute,omitempty"` // "lan" | "p2p" | "relay" | "direct"
+	ProbeRoute        string                 `json:"probeRoute,omitempty"` // "lan" | "overlay" | "p2p" | "relay" | "direct"
 	HostLastSeenMs    int64                  `json:"hostLastSeenMs,omitempty"`
 	HostName          string                 `json:"hostName,omitempty"`
 	WallpaperHash     string                 `json:"wallpaperHash,omitempty"`
@@ -52,6 +56,7 @@ type HostProbeResult struct {
 	RelayServers      []RelayServerEntry     `json:"relayServers,omitempty"`
 	RelayDisabled     bool                   `json:"relayDisabled,omitempty"`
 	DirectAddr        string                 `json:"directAddr,omitempty"`
+	OverlayIPs        []string               `json:"overlayIps,omitempty"`
 	Error             string                 `json:"error,omitempty"`
 }
 
@@ -207,6 +212,26 @@ func resolveProbeLatencyAndRoute(
 	bestRelayE2EMs int64,
 	bestRelayClientMs int64,
 ) (int64, string) {
+	return resolveProbeLatencyAndRouteWithOverlay(
+		mode,
+		relayDisabled,
+		bestLanMs,
+		bestWanP2PMs,
+		0,
+		bestRelayE2EMs,
+		bestRelayClientMs,
+	)
+}
+
+func resolveProbeLatencyAndRouteWithOverlay(
+	mode string,
+	relayDisabled bool,
+	bestLanMs int64,
+	bestWanP2PMs int64,
+	bestOverlayMs int64,
+	bestRelayE2EMs int64,
+	bestRelayClientMs int64,
+) (int64, string) {
 	if mode == "RELAY_ONLY" {
 		if relayDisabled {
 			return 0, "relay"
@@ -222,8 +247,19 @@ func resolveProbeLatencyAndRoute(
 	if bestLanMs > 0 {
 		return bestLanMs, "lan"
 	}
+	if bestWanP2PMs > 0 && bestOverlayMs > 0 {
+		wanScore := float64(bestWanP2PMs) + routeKindBiasMs(RouteP2PV4)
+		ovScore := float64(bestOverlayMs) + routeKindBiasMs(RouteOverlayV4)
+		if ovScore < wanScore {
+			return bestOverlayMs, "overlay"
+		}
+		return bestWanP2PMs, "p2p"
+	}
 	if bestWanP2PMs > 0 {
 		return bestWanP2PMs, "p2p"
+	}
+	if bestOverlayMs > 0 {
+		return bestOverlayMs, "overlay"
 	}
 	return 0, "p2p"
 }
@@ -275,71 +311,83 @@ func probeTunnelTargets(
 	mu *sync.Mutex,
 ) {
 	type directPingTask struct {
-		addr  *net.UDPAddr
-		kind  string
-		isLan bool
-		seq   int
-		room  string
-		token string
-		cliFP string
+		addr       *net.UDPAddr
+		kind       string
+		routeGroup string // "lan" | "overlay" | "wan"
+		seq        int
+		room       string
+		token      string
+		cliFP      string
 	}
 	type queryMeta struct {
-		resultIdx         int
-		room              string
-		mode              string
-		token             string
-		expectedFP        string
-		srvSecrets        map[string]string
-		relayEntries      []RelayServerEntry
-		cliFP             string
-		allowP2P          bool
-		lanEnabled        bool
-		lanPort           int
-		lanOfferSeen      bool
-		dnsPending        bool
-		dnsErr            error
-		srvAddrs          []*net.UDPAddr
-		srvAddrSet        map[string]bool
-		sentAt            time.Time
-		repliedAddrs      map[string]bool
-		relayDisabledSrvs map[string]bool
-		relayEnabledSrvs  map[string]bool
-		p2pPinged         map[string]bool
-		retryP2PAt        time.Time
-		retryP2PCount     int
-		retryP2PTasks     []directPingTask
-		lanUnicastPending bool
-		onlineSeen        bool
-		gatherDeadline    time.Time
-		bestRelayE2EMs    int64
-		bestClientRelayMs int64
-		bestLanMs         int64
-		bestLanUnicastMs  int64
-		bestWanP2PMs      int64
-		bestLanAddr       string
-		bestWanP2PAddr    string
-		hostLastSeenMs    int64
-		hostName          string
-		wallpaperHash     string
-		hostOS            string
-		screenW           int
-		screenH           int
-		ctrlStatusSeen    bool
-		ctrlStatusGen     uint64
-		activeControllers []RemoteControllerInfo
-		controlDenied     bool
-		idleAccessDenied  bool
-		peerPairedAtMs    int64
-		peerUnpaired      bool
-		peerUnpairedAtMs  int64
-		peerFP            string
-		serverAddrs       []string
-		settled           bool
+		resultIdx             int
+		room                  string
+		mode                  string
+		token                 string
+		expectedFP            string
+		srvSecrets            map[string]string
+		relayEntries          []RelayServerEntry
+		cliFP                 string
+		allowP2P              bool
+		lanEnabled            bool
+		lanPort               int
+		lanOfferSeen          bool
+		overlayEnabled        bool
+		overlayHintIPs        []string
+		forceOverlayScan      bool
+		overlayOfferSeen      bool
+		overlayUnicastPending bool
+		overlaySentIPs        map[string]bool
+		overlayDiscoveredIPs  []string
+		overlayPlanBuilt      bool
+		overlayPlan           OverlayDiscoveryPlan
+		dnsPending            bool
+		dnsErr                error
+		srvAddrs              []*net.UDPAddr
+		srvAddrSet            map[string]bool
+		sentAt                time.Time
+		repliedAddrs          map[string]bool
+		relayDisabledSrvs     map[string]bool
+		relayEnabledSrvs      map[string]bool
+		p2pPinged             map[string]bool
+		retryP2PAt            time.Time
+		retryP2PCount         int
+		retryP2PTasks         []directPingTask
+		lanUnicastPending     bool
+		onlineSeen            bool
+		gatherDeadline        time.Time
+		bestRelayE2EMs        int64
+		bestClientRelayMs     int64
+		bestLanMs             int64
+		bestLanUnicastMs      int64
+		bestOverlayMs         int64
+		bestOverlayUnicastMs  int64
+		bestWanP2PMs          int64
+		bestLanAddr           string
+		bestOverlayAddr       string
+		bestWanP2PAddr        string
+		hostLastSeenMs        int64
+		hostName              string
+		wallpaperHash         string
+		hostOS                string
+		screenW               int
+		screenH               int
+		ctrlStatusSeen        bool
+		ctrlStatusGen         uint64
+		activeControllers     []RemoteControllerInfo
+		controlDenied         bool
+		idleAccessDenied      bool
+		peerPairedAtMs        int64
+		peerUnpaired          bool
+		peerUnpairedAtMs      int64
+		peerFP                string
+		serverAddrs           []string
+		settled               bool
 	}
 	type p2pPingMeta struct {
 		qm         *queryMeta
 		targetAddr *net.UDPAddr
-		isLan      bool
+		routeGroup string
 	}
 
 	metas := make(map[int]*queryMeta, len(indices))
@@ -350,6 +398,7 @@ func probeTunnelTargets(
 	sawNonLoopback := false
 	anyAllowP2P := false
 	anyLanEnabled := false
+	anyOverlayEnabled := false
 	hasV4 := false
 	hasV6 := false
 	p2pSeqGen := 100000
@@ -381,6 +430,12 @@ func probeTunnelTargets(
 		if lanEnabled {
 			anyLanEnabled = true
 			hasV4 = true
+		}
+		overlayEnabled := lanEnabled && !t.DisableOverlayDiscovery
+		if overlayEnabled {
+			anyOverlayEnabled = true
+			hasV4 = true
+			hasV6 = true
 		}
 		if targetBind == "127.0.0.1" {
 			sawLoopbackEvidence = true
@@ -443,24 +498,28 @@ func probeTunnelTargets(
 		}
 		seq := k + 1
 		metas[seq] = &queryMeta{
-			resultIdx:      idx,
-			room:           room,
-			mode:           mode,
-			token:          t.Token,
-			expectedFP:     NormalizeFingerprint(t.PeerFingerprint),
-			peerPairedAtMs: t.PeerPairedAtMs,
-			srvSecrets:     srvSecrets,
-			relayEntries: effRelays,
-			cliFP:        cliFP,
-			allowP2P:     allowP2P,
-			lanEnabled:   lanEnabled,
-			lanPort:      lanPort,
-			dnsPending:   dnsPending,
-			srvAddrs:     srvAll,
-			serverAddrs:  splitServerSpecs(RelayServerAddrsString(effRelays, 34880)),
-			srvAddrSet:   addrSet,
-			repliedAddrs: make(map[string]bool),
-			p2pPinged:    make(map[string]bool),
+			resultIdx:        idx,
+			room:             room,
+			mode:             mode,
+			token:            t.Token,
+			expectedFP:       NormalizeFingerprint(t.PeerFingerprint),
+			peerPairedAtMs:   t.PeerPairedAtMs,
+			srvSecrets:       srvSecrets,
+			relayEntries:     effRelays,
+			cliFP:            cliFP,
+			allowP2P:         allowP2P,
+			lanEnabled:       lanEnabled,
+			lanPort:          lanPort,
+			overlayEnabled:   overlayEnabled,
+			overlayHintIPs:   NormalizeOverlayHintIPs(t.OverlayHintIPs, maxOverlayHintIPs),
+			forceOverlayScan: t.ForceOverlayScan,
+			overlaySentIPs:   make(map[string]bool),
+			dnsPending:       dnsPending,
+			srvAddrs:         srvAll,
+			serverAddrs:      splitServerSpecs(RelayServerAddrsString(effRelays, 34880)),
+			srvAddrSet:       addrSet,
+			repliedAddrs:     make(map[string]bool),
+			p2pPinged:        make(map[string]bool),
 		}
 		activeSeqs = append(activeSeqs, seq)
 		if dnsPending {
@@ -495,9 +554,17 @@ func probeTunnelTargets(
 	if lanDS != nil {
 		defer lanDS.close()
 	}
+	overlayPool, overlaySnap := newOverlayTransportPool(bindIP, !anyOverlayEnabled || !IsOverlayDiscoveryEnabled())
+	if overlayPool != nil {
+		defer overlayPool.close()
+	}
 
 	pending := len(activeSeqs)
 	allSettled := make(chan struct{}, 1)
+	tierCtx, tierCancel := context.WithCancel(ctx)
+	var tierWg sync.WaitGroup
+	defer tierWg.Wait()
+	defer tierCancel()
 	dnsDoneCh := make(chan int, len(activeSeqs)+1)
 	var stateMu sync.Mutex
 	localV6Prefixes := collectLocalIPv6Prefixes()
@@ -520,11 +587,16 @@ func probeTunnelTargets(
 			if effectiveLanMs <= 0 {
 				effectiveLanMs = qm.bestLanMs
 			}
-			bestLat, probeRoute = resolveProbeLatencyAndRoute(
+			effectiveOverlayMs := qm.bestOverlayUnicastMs
+			if effectiveOverlayMs <= 0 {
+				effectiveOverlayMs = qm.bestOverlayMs
+			}
+			bestLat, probeRoute = resolveProbeLatencyAndRouteWithOverlay(
 				qm.mode,
 				relayDis,
 				effectiveLanMs,
 				qm.bestWanP2PMs,
+				effectiveOverlayMs,
 				qm.bestRelayE2EMs,
 				qm.bestClientRelayMs,
 			)
@@ -544,8 +616,13 @@ func probeTunnelTargets(
 			switch probeRoute {
 			case "lan":
 				r.DirectAddr = qm.bestLanAddr
+			case "overlay":
+				r.DirectAddr = qm.bestOverlayAddr
 			case "p2p":
 				r.DirectAddr = qm.bestWanP2PAddr
+			}
+			if len(qm.overlayDiscoveredIPs) > 0 {
+				r.OverlayIPs = NormalizeOverlayHintIPs(qm.overlayDiscoveredIPs, maxOverlayHintIPs)
 			}
 			r.HostLastSeenMs = qm.hostLastSeenMs
 			r.HostName = qm.hostName
@@ -633,8 +710,11 @@ func probeTunnelTargets(
 		if qm.lanUnicastPending && qm.bestLanUnicastMs == 0 {
 			return false
 		}
+		if qm.overlayUnicastPending && qm.bestOverlayUnicastMs == 0 {
+			return false
+		}
 		if len(qm.srvAddrs) == 0 {
-			return qm.lanOfferSeen
+			return qm.lanOfferSeen || qm.overlayOfferSeen
 		}
 		if len(qm.repliedAddrs) < len(qm.srvAddrs) {
 			return false
@@ -642,7 +722,20 @@ func probeTunnelTargets(
 		if !qm.allowP2P {
 			return true
 		}
-		return qm.bestLanUnicastMs > 0 || qm.bestLanMs > 0 || qm.bestWanP2PMs > 0 || len(qm.p2pPinged) == 0
+		return qm.bestLanUnicastMs > 0 || qm.bestLanMs > 0 || qm.bestOverlayUnicastMs > 0 || qm.bestOverlayMs > 0 || qm.bestWanP2PMs > 0 || len(qm.p2pPinged) == 0
+	}
+
+	classifyProbeRouteGroup := func(kind string, ua *net.UDPAddr) string {
+		if ua == nil || ua.IP == nil {
+			return "wan"
+		}
+		if isOverlayRoute(kind) || overlaySnap.IsOverlayIP(ua.IP) || isCGNATRFC6598(ua.IP) || isTailscaleULA(ua.IP) {
+			return "overlay"
+		}
+		if isLanRoute(kind) || isLocalLANOrPrivateIPv4(ua.IP) || isSameLANIPWithSnapshot(ua.IP, localV6Prefixes, overlaySnap) || shouldUseAndroidWifiTransport(ua, kind, lanDS, wifiHint) {
+			return "lan"
+		}
+		return "wan"
 	}
 
 	// Caller must hold stateMu.
@@ -663,7 +756,16 @@ func probeTunnelTargets(
 			if ua == nil {
 				continue
 			}
-			if tr, _, _ := selectTransportForTarget(ds, lanDS, ua, c.Kind, wifiHint).forAddr(ua); tr == nil {
+			rg := classifyProbeRouteGroup(c.Kind, ua)
+			effKind := c.Kind
+			if rg == "overlay" && !isOverlayRoute(effKind) {
+				if addrFamily(ua) == "v6" {
+					effKind = RouteOverlayV6
+				} else {
+					effKind = RouteOverlayV4
+				}
+			}
+			if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, ua, effKind, wifiHint).forAddr(ua); tr == nil {
 				continue
 			}
 			key := ua.String()
@@ -671,26 +773,25 @@ func probeTunnelTargets(
 				continue
 			}
 			qm.p2pPinged[key] = true
-			isLanCand := isLanRoute(c.Kind) ||
-				isLocalLANOrPrivateIPv4(ua.IP) ||
-				isSameLANIPWithPrefixes(ua.IP, localV6Prefixes) ||
-				shouldUseAndroidWifiTransport(ua, c.Kind, lanDS, wifiHint)
 			p2pSeqGen++
 			pSeq := p2pSeqGen
-			p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(ua), isLan: isLanCand}
+			p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(ua), routeGroup: rg}
 			task := directPingTask{
-				addr:  ua,
-				kind:  c.Kind,
-				isLan: isLanCand,
-				seq:   pSeq,
-				room:  qm.room,
-				token: qm.token,
-				cliFP: qm.cliFP,
+				addr:       ua,
+				kind:       effKind,
+				routeGroup: rg,
+				seq:        pSeq,
+				room:       qm.room,
+				token:      qm.token,
+				cliFP:      qm.cliFP,
 			}
 			out = append(out, task)
 			qm.retryP2PTasks = append(qm.retryP2PTasks, task)
-			if isLanCand {
+			if rg == "lan" {
 				qm.lanUnicastPending = true
+			} else if rg == "overlay" {
+				qm.overlayUnicastPending = true
+				qm.overlayDiscoveredIPs = append(qm.overlayDiscoveredIPs, ua.IP.String())
 			}
 		}
 		if len(out) > 0 && qm.retryP2PAt.IsZero() {
@@ -712,7 +813,7 @@ func probeTunnelTargets(
 				SentNs:     time.Now().UnixNano(),
 			}
 			SignControlPacket(&ping, "ldq-punch", task.token)
-			_ = selectTransportForTarget(ds, lanDS, task.addr, task.kind, wifiHint).writeControl(ping, task.addr)
+			_ = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, task.addr, task.kind, wifiHint).writeControl(ping, task.addr)
 		}
 	}
 
@@ -783,7 +884,22 @@ func probeTunnelTargets(
 				stateMu.Unlock()
 				return
 			}
-			qm.lanOfferSeen = true
+			normUdp := normalizeUDPAddr(udpRemote)
+			fromOverlay := normUdp != nil && (overlaySnap.IsOverlayIP(normUdp.IP) || isCGNATRFC6598(normUdp.IP) || isTailscaleULA(normUdp.IP))
+			ovFromLocal := ExtractOverlayIPsFromAddrs(pkt.LocalAddrs, overlaySnap)
+			if !fromOverlay && len(pkt.LocalAddrs) > 0 && len(ovFromLocal) == len(pkt.LocalAddrs) {
+				fromOverlay = true
+			}
+			if fromOverlay && normUdp != nil {
+				RecordOverlayActivePeer(normUdp.IP)
+				qm.overlayOfferSeen = true
+				qm.overlayDiscoveredIPs = append(qm.overlayDiscoveredIPs, normUdp.IP.String())
+			} else {
+				qm.lanOfferSeen = true
+			}
+			if len(ovFromLocal) > 0 {
+				qm.overlayDiscoveredIPs = append(qm.overlayDiscoveredIPs, ovFromLocal...)
+			}
 			if !qm.onlineSeen {
 				qm.onlineSeen = true
 				qm.gatherDeadline = now.Add(180 * time.Millisecond)
@@ -801,10 +917,19 @@ func probeTunnelTargets(
 			if lanMs < 1 {
 				lanMs = 1
 			}
-			if qm.bestLanMs == 0 || lanMs < qm.bestLanMs {
-				qm.bestLanMs = lanMs
-				if qm.bestLanAddr == "" {
-					qm.bestLanAddr = udpRemote.String()
+			if fromOverlay {
+				if qm.bestOverlayMs == 0 || lanMs < qm.bestOverlayMs {
+					qm.bestOverlayMs = lanMs
+					if qm.bestOverlayAddr == "" {
+						qm.bestOverlayAddr = udpRemote.String()
+					}
+				}
+			} else {
+				if qm.bestLanMs == 0 || lanMs < qm.bestLanMs {
+					qm.bestLanMs = lanMs
+					if qm.bestLanAddr == "" {
+						qm.bestLanAddr = udpRemote.String()
+					}
 				}
 			}
 			if pkt.HostName != "" {
@@ -831,7 +956,7 @@ func probeTunnelTargets(
 					if u, uErr := net.ResolveUDPAddr("udp", rawAddr); uErr == nil {
 						if nu := normalizeUDPAddr(u); nu != nil {
 							offerCands = append(offerCands, CandidateEndpoint{
-								Kind: classifyDirectCandidateKind("", nu),
+								Kind: classifyDirectCandidateKindWithSnapshot("", nu, localV6Prefixes, overlaySnap),
 								Addr: nu.String(),
 							})
 						}
@@ -875,24 +1000,21 @@ func probeTunnelTargets(
 				// or NAT port shift). Do not report unverified direct latency on a non-matching tuple;
 				// instead send one follow-up direct ping to the actual responder tuple.
 				if !qm.p2pPinged[normRemote.String()] && len(qm.p2pPinged) < 16 {
-					followKind := classifyObservedDirectKind(normRemote, localV6Prefixes)
-					if tr, _, _ := selectTransportForTarget(ds, lanDS, normRemote, followKind, wifiHint).forAddr(normRemote); tr != nil {
+					followKind := classifyObservedDirectKindWithSnapshot(normRemote, localV6Prefixes, overlaySnap)
+					if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, normRemote, followKind, wifiHint).forAddr(normRemote); tr != nil {
 						qm.p2pPinged[normRemote.String()] = true
-						isLanAlt := isLanRoute(followKind) ||
-							isLocalLANOrPrivateIPv4(normRemote.IP) ||
-							isSameLANIPWithPrefixes(normRemote.IP, localV6Prefixes) ||
-							shouldUseAndroidWifiTransport(normRemote, followKind, lanDS, wifiHint)
+						followRG := classifyProbeRouteGroup(followKind, normRemote)
 						p2pSeqGen++
 						followSeq := p2pSeqGen
-						p2pMetas[followSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(normRemote), isLan: isLanAlt}
+						p2pMetas[followSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(normRemote), routeGroup: followRG}
 						followTask := directPingTask{
-							addr:  copyUDPAddr(normRemote),
-							kind:  followKind,
-							isLan: isLanAlt,
-							seq:   followSeq,
-							room:  qm.room,
-							token: qm.token,
-							cliFP: qm.cliFP,
+							addr:       copyUDPAddr(normRemote),
+							kind:       followKind,
+							routeGroup: followRG,
+							seq:        followSeq,
+							room:       qm.room,
+							token:      qm.token,
+							cliFP:      qm.cliFP,
 						}
 						followUpTasks = append(followUpTasks, followTask)
 						qm.retryP2PTasks = append(qm.retryP2PTasks, followTask)
@@ -912,7 +1034,8 @@ func probeTunnelTargets(
 					if p2pMs < 1 {
 						p2pMs = 1
 					}
-					if pmeta.isLan {
+					switch pmeta.routeGroup {
+					case "lan":
 						if qm.bestLanUnicastMs == 0 || p2pMs < qm.bestLanUnicastMs {
 							qm.bestLanUnicastMs = p2pMs
 							qm.bestLanAddr = normRemote.String()
@@ -920,9 +1043,21 @@ func probeTunnelTargets(
 						if qm.bestLanMs == 0 || p2pMs < qm.bestLanMs {
 							qm.bestLanMs = p2pMs
 						}
-					} else if qm.bestWanP2PMs == 0 || p2pMs < qm.bestWanP2PMs {
-						qm.bestWanP2PMs = p2pMs
-						qm.bestWanP2PAddr = normRemote.String()
+					case "overlay":
+						RecordOverlayActivePeer(normRemote.IP)
+						qm.overlayDiscoveredIPs = append(qm.overlayDiscoveredIPs, normRemote.IP.String())
+						if qm.bestOverlayUnicastMs == 0 || p2pMs < qm.bestOverlayUnicastMs {
+							qm.bestOverlayUnicastMs = p2pMs
+							qm.bestOverlayAddr = normRemote.String()
+						}
+						if qm.bestOverlayMs == 0 || p2pMs < qm.bestOverlayMs {
+							qm.bestOverlayMs = p2pMs
+						}
+					default:
+						if qm.bestWanP2PMs == 0 || p2pMs < qm.bestWanP2PMs {
+							qm.bestWanP2PMs = p2pMs
+							qm.bestWanP2PAddr = normRemote.String()
+						}
 					}
 				}
 			}
@@ -1068,8 +1203,21 @@ func probeTunnelTargets(
 			qm.hostLastSeenMs = pkt.HostLastSeenMs
 		}
 
-		if qm.allowP2P && len(pkt.Candidates) > 0 {
-			toPing = enqueueDirectPingsLocked(qm, pkt.Candidates, now)
+		if qm.allowP2P && (len(pkt.Candidates) > 0 || len(pkt.LocalAddrs) > 0) {
+			candsForPing := make([]CandidateEndpoint, 0, len(pkt.Candidates)+len(pkt.LocalAddrs))
+			candsForPing = append(candsForPing, pkt.Candidates...)
+			for _, rawLocal := range pkt.LocalAddrs {
+				if ua, uErr := net.ResolveUDPAddr("udp", rawLocal); uErr == nil {
+					if nu := normalizeUDPAddr(ua); nu != nil && (overlaySnap.IsOverlayIP(nu.IP) || isCGNATRFC6598(nu.IP) || isTailscaleULA(nu.IP)) {
+						kind := RouteOverlayV4
+						if addrFamily(nu) == "v6" {
+							kind = RouteOverlayV6
+						}
+						candsForPing = append(candsForPing, CandidateEndpoint{Kind: kind, Addr: nu.String()})
+					}
+				}
+			}
+			toPing = enqueueDirectPingsLocked(qm, candsForPing, now)
 		}
 
 		if canSettleOnlineEarlyLocked(qm) {
@@ -1082,6 +1230,9 @@ func probeTunnelTargets(
 	ds.startControlLoops(ctx, handleProbePacket)
 	if lanDS != nil {
 		lanDS.startControlLoops(ctx, handleProbePacket)
+	}
+	if overlayPool != nil {
+		overlayPool.startControlLoops(ctx, handleProbePacket)
 	}
 
 	lanSendDS := ds
@@ -1105,6 +1256,15 @@ func probeTunnelTargets(
 		tok := qm.token
 		cliFP := qm.cliFP
 		doLan := qm.lanEnabled && !qm.lanOfferSeen && lanSendDS.hasV4()
+		doOverlay := qm.overlayEnabled && !qm.overlayOfferSeen && overlayPool.hasAny()
+		var ovPlan OverlayDiscoveryPlan
+		if doOverlay {
+			if !qm.overlayPlanBuilt {
+				qm.overlayPlan = BuildOverlayDiscoveryPlan(overlaySnap, qm.overlayHintIPs, qm.forceOverlayScan)
+				qm.overlayPlanBuilt = true
+			}
+			ovPlan = qm.overlayPlan
+		}
 		lanPort := qm.lanPort
 		var pendingSrvList []*net.UDPAddr
 		pendingSecrets := make(map[string]string)
@@ -1137,6 +1297,26 @@ func probeTunnelTargets(
 					_ = lanSendDS.writeControl(disc, bt)
 				}
 			}
+		}
+
+		if doOverlay {
+			sendOvTier := func(addrs []netip.Addr) {
+				for _, addr := range addrs {
+					disc := ControlPacket{
+						Type:   MsgLanHostDiscover,
+						Room:   room,
+						Role:   "client",
+						CertFP: cliFP,
+						PeerFP: fp,
+						Seq:    seq,
+						SentNs: time.Now().UnixNano(),
+					}
+					SignControlPacket(&disc, "ldq-lan-discover", tok)
+					_ = sendOverlayControlPacketToAddr(overlayPool, ds, overlaySnap, addr, lanPort, disc)
+				}
+			}
+			sendOvTier(ovPlan.Tier0Hints)
+			sendOvTier(ovPlan.Tier1Precise)
 		}
 
 		for _, sa := range pendingSrvList {
@@ -1226,7 +1406,7 @@ func probeTunnelTargets(
 		var due []directPingTask
 		for _, seq := range activeSeqs {
 			qm := metas[seq]
-			if qm == nil || qm.settled || !qm.allowP2P || qm.bestLanUnicastMs > 0 || qm.bestWanP2PMs > 0 {
+			if qm == nil || qm.settled || !qm.allowP2P || qm.bestLanUnicastMs > 0 || qm.bestOverlayUnicastMs > 0 || qm.bestWanP2PMs > 0 {
 				continue
 			}
 			if qm.retryP2PCount >= 1 || qm.retryP2PAt.IsZero() || now.Before(qm.retryP2PAt) {
@@ -1236,7 +1416,7 @@ func probeTunnelTargets(
 			for _, tpl := range qm.retryP2PTasks {
 				p2pSeqGen++
 				pSeq := p2pSeqGen
-				p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(tpl.addr), isLan: tpl.isLan}
+				p2pMetas[pSeq] = p2pPingMeta{qm: qm, targetAddr: copyUDPAddr(tpl.addr), routeGroup: tpl.routeGroup}
 				tpl.seq = pSeq
 				due = append(due, tpl)
 			}
@@ -1245,6 +1425,153 @@ func probeTunnelTargets(
 	}
 
 	sendRound()
+	if overlayPool.hasAny() {
+		tierWg.Add(1)
+		go func() {
+			defer tierWg.Done()
+			timer := time.NewTimer(65 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-tierCtx.Done():
+				return
+			case <-timer.C:
+			}
+
+			stateMu.Lock()
+			needTier2 := false
+			for _, seq := range activeSeqs {
+				qm := metas[seq]
+				if qm != nil && !qm.settled && qm.overlayEnabled && !qm.lanOfferSeen && !qm.overlayOfferSeen {
+					needTier2 = true
+					break
+				}
+			}
+			stateMu.Unlock()
+			if !needTier2 {
+				return
+			}
+
+			selfIPs := collectOverlaySelfIPs(overlaySnap)
+			tier2IPs := ResolveDesktopOverlayProviderIPs(tierCtx, overlaySnap, selfIPs)
+			if len(tier2IPs) > 0 {
+				type tier2Target struct {
+					seq   int
+					room  string
+					tok   string
+					cliFP string
+					fp    string
+					port  int
+				}
+				stateMu.Lock()
+				var batch []tier2Target
+				for _, seq := range activeSeqs {
+					qm := metas[seq]
+					if qm != nil && !qm.settled && qm.overlayEnabled && !qm.lanOfferSeen && !qm.overlayOfferSeen {
+						batch = append(batch, tier2Target{seq: seq, room: qm.room, tok: qm.token, cliFP: qm.cliFP, fp: qm.expectedFP, port: qm.lanPort})
+					}
+				}
+				stateMu.Unlock()
+				for _, ip := range tier2IPs {
+					if tierCtx.Err() != nil {
+						return
+					}
+					for _, t := range batch {
+						disc := ControlPacket{
+							Type:   MsgLanHostDiscover,
+							Room:   t.room,
+							Role:   "client",
+							CertFP: t.cliFP,
+							PeerFP: t.fp,
+							Seq:    t.seq,
+							SentNs: time.Now().UnixNano(),
+						}
+						SignControlPacket(&disc, "ldq-lan-discover", t.tok)
+						_ = sendOverlayControlPacketToAddr(overlayPool, ds, overlaySnap, ip, t.port, disc)
+					}
+				}
+			}
+
+			t3Timer := time.NewTimer(65 * time.Millisecond)
+			defer t3Timer.Stop()
+			select {
+			case <-tierCtx.Done():
+				return
+			case <-t3Timer.C:
+			}
+
+			subnetOrder := make([]netip.Prefix, 0, maxOverlayTier3Subnets)
+			seenSubs := make(map[netip.Prefix]bool)
+			stateMu.Lock()
+			for _, seq := range activeSeqs {
+				qm := metas[seq]
+				if qm == nil || qm.settled || !qm.overlayEnabled || qm.lanOfferSeen || qm.overlayOfferSeen {
+					continue
+				}
+				if !qm.overlayPlanBuilt {
+					qm.overlayPlan = BuildOverlayDiscoveryPlan(overlaySnap, qm.overlayHintIPs, qm.forceOverlayScan)
+					qm.overlayPlanBuilt = true
+				}
+				for _, sub := range qm.overlayPlan.Tier3Subnets {
+					if !seenSubs[sub] {
+						seenSubs[sub] = true
+						subnetOrder = append(subnetOrder, sub)
+					}
+				}
+			}
+			stateMu.Unlock()
+
+			for _, sub := range subnetOrder {
+				if tierCtx.Err() != nil {
+					return
+				}
+				hosts := GeneratePrioritizedSubnetHosts(sub, selfIPs)
+				if len(hosts) == 0 {
+					continue
+				}
+				RunPacedOverlayUnicast(tierCtx, hosts, LanPairDiscoveryPort, func(ua *net.UDPAddr) bool {
+					if ua == nil || ua.IP == nil {
+						return false
+					}
+					type sendItem struct {
+						seq   int
+						room  string
+						tok   string
+						cliFP string
+						fp    string
+						port  int
+					}
+					stateMu.Lock()
+					var items []sendItem
+					for _, seq := range activeSeqs {
+						qm := metas[seq]
+						if qm == nil || qm.settled || !qm.overlayEnabled || qm.lanOfferSeen || qm.overlayOfferSeen {
+							continue
+						}
+						items = append(items, sendItem{seq: seq, room: qm.room, tok: qm.token, cliFP: qm.cliFP, fp: qm.expectedFP, port: qm.lanPort})
+					}
+					stateMu.Unlock()
+					if len(items) == 0 {
+						return false
+					}
+					addr, _ := netIPToNetipAddr(ua.IP)
+					for _, item := range items {
+						disc := ControlPacket{
+							Type:   MsgLanHostDiscover,
+							Room:   item.room,
+							Role:   "client",
+							CertFP: item.cliFP,
+							PeerFP: item.fp,
+							Seq:    item.seq,
+							SentNs: time.Now().UnixNano(),
+						}
+						SignControlPacket(&disc, "ldq-lan-discover", item.tok)
+						_ = sendOverlayControlPacketToAddr(overlayPool, ds, overlaySnap, addr, item.port, disc)
+					}
+					return true
+				})
+			}
+		}()
+	}
 	retryDelays := []time.Duration{70 * time.Millisecond, 170 * time.Millisecond, 340 * time.Millisecond}
 	retryIdx := 0
 	nextRetryAt := time.Now().Add(retryDelays[0])

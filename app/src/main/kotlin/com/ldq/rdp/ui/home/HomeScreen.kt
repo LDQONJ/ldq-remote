@@ -124,6 +124,7 @@ import com.ldq.rdp.model.bindProfileToRelayPool
 import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
+import com.ldq.rdp.model.mergeOverlayHintIps
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.profileSaveBlockerMessage
@@ -227,6 +228,9 @@ fun HomeScreen(
   }
   var overlayEnabled by remember {
     mutableStateOf(Settings.canDrawOverlays(context))
+  }
+  var overlayDiscoveryEnabled by remember {
+    mutableStateOf(repository.isOverlayDiscoveryEnabled())
   }
   var editingDetailSection by rememberSaveable { mutableStateOf<ProfileSettingsSection?>(null) }
   var detailProfileId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -467,7 +471,11 @@ fun HomeScreen(
       val snapshotMap = try {
         withTimeoutOrNull(5_000L) {
           withContext(Dispatchers.IO) {
-            TunnelClientManager().probeHosts(targetProfiles, tunnelIdentityDir).getOrElse { emptyMap() }
+            TunnelClientManager().probeHosts(
+              profiles = targetProfiles,
+              identityDir = tunnelIdentityDir,
+              forceOverlayScan = forceImmediate || userPullRefresh,
+            ).getOrElse { emptyMap() }
           }
         }.orEmpty()
       } finally {
@@ -573,13 +581,20 @@ fun HomeScreen(
             }
             val isStreamOnly = nextOs == "darwin" || nextOs == "android"
             val nextProto = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
+            val discoveredOverlayIps = st?.overlayIps.orEmpty()
+            val nextOverlayHints = if (discoveredOverlayIps.isNotEmpty()) {
+              mergeOverlayHintIps(discoveredOverlayIps, p.overlayHintIps)
+            } else {
+              p.overlayHintIps
+            }
             if (normalizeHostOs(p.hostOs) != nextOs ||
               p.sessionProtocol != nextProto ||
               p.hostScreenWidth != nextSW ||
               p.hostScreenHeight != nextSH ||
               p.androidResolutionMode != nextAndroidMode ||
               p.width != nextW ||
-              p.height != nextH
+              p.height != nextH ||
+              p.overlayHintIps != nextOverlayHints
             ) {
               p.copy(
                 hostOs = nextOs,
@@ -595,6 +610,7 @@ fun HomeScreen(
                 lockOnDisconnect = if (switchedToAndroid) false else p.lockOnDisconnect,
                 androidKeepUnlocked = if (nextOs != "android" || switchedToAndroid) false else p.androidKeepUnlocked,
                 androidDimScreen = if (nextOs != "android" || switchedToAndroid) false else p.androidDimScreen,
+                overlayHintIps = nextOverlayHints,
                 touchInputMode = if (switchedToAndroid) TouchInputMode.DIRECT_TOUCH else p.touchInputMode,
               )
             } else {
@@ -1058,6 +1074,12 @@ fun HomeScreen(
         scrollSettingsToHostOnOpen = false
         showAddDialog = true
       },
+      overlayDiscoveryEnabled = overlayDiscoveryEnabled,
+      onToggleOverlayDiscovery = { enabled ->
+        overlayDiscoveryEnabled = enabled
+        repository.setOverlayDiscoveryEnabled(enabled)
+        triggerProbeAndWallpaperSync(profiles, forceImmediate = true)
+      },
       onBack = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
@@ -1079,6 +1101,12 @@ fun HomeScreen(
           val nextList = profiles.map { if (it.id == updated.id) updated else it }
           profiles = nextList
           repository.saveProfiles(nextList)
+        }
+      },
+      onOverlayIpsDiscovered = { ips ->
+        val merged = repository.updateOverlayHintIps(syncedTarget.id, ips)
+        if (merged.isNotEmpty()) {
+          profiles = profiles.map { if (it.id == syncedTarget.id) it.copy(overlayHintIps = merged) else it }
         }
       },
       onClose = { standaloneFileTransferProfileId = null },
@@ -3105,7 +3133,8 @@ internal fun resolveDeviceTransportLabel(
   isOnline: Boolean,
   probeStatus: HostProbeStatus?,
 ): String = when {
-  isOnline && probeStatus?.probeRoute.equals("lan", ignoreCase = true) -> "LAN"
+  isOnline && probeStatus?.probeRoute?.startsWith("lan", ignoreCase = true) == true -> "LAN"
+  isOnline && probeStatus?.probeRoute?.startsWith("overlay", ignoreCase = true) == true -> "vLAN"
   profile.transportMode == TransportMode.RELAY_ONLY -> "中继"
   profile.transportMode == TransportMode.DIRECT_TCP -> "直连"
   else -> "P2P"
@@ -3426,7 +3455,8 @@ internal fun canOpenStandaloneFileTransfer(profile: ConnectionProfile): Boolean 
 internal fun resolveStandaloneTunnelRouteLabel(snapshot: TunnelStatusSnapshot?): String {
   if (snapshot == null || !snapshot.connected) return ""
   return when {
-    snapshot.activeRoute.equals("lan", ignoreCase = true) -> "LAN 直连"
+    snapshot.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
+    snapshot.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN 直连"
     snapshot.mode.equals("relay", ignoreCase = true) ||
       TunnelClientManager.isRelayRoute(snapshot.activeRoute) -> "中继"
     else -> "P2P 直连"
@@ -3439,6 +3469,7 @@ private fun StandaloneFileTransferRoute(
   probeStatus: HostProbeStatus?,
   identityDir: String,
   onPinPeerFingerprint: (String) -> Unit,
+  onOverlayIpsDiscovered: (List<String>) -> Unit = {},
   onClose: () -> Unit,
 ) {
   val tunnelManager = remember { TunnelClientManager() }
@@ -3452,6 +3483,7 @@ private fun StandaloneFileTransferRoute(
   val activeOwnedHandleRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
   val disposedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
   val latestOnPin by rememberUpdatedState(onPinPeerFingerprint)
+  val latestOnOverlayIps by rememberUpdatedState(onOverlayIpsDiscovered)
   val latestProbe by rememberUpdatedState(probeStatus)
 
   fun stopOwnedHandleAsync(handleToStop: Long) {
@@ -3524,10 +3556,14 @@ private fun StandaloneFileTransferRoute(
       ) {
         latestOnPin(started.peerFingerprint)
       }
+      if (started.overlayIps.isNotEmpty()) {
+        latestOnOverlayIps(started.overlayIps)
+      }
       val initialSnap = withContext(Dispatchers.IO) { tunnelManager.getStatus(started.handle) }
       routeBadge = resolveStandaloneTunnelRouteLabel(initialSnap).ifBlank {
         when {
-          started.activeRoute.equals("lan", ignoreCase = true) -> "LAN 直连"
+          started.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
+          started.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN 直连"
           started.mode.equals("relay", ignoreCase = true) ||
             TunnelClientManager.isRelayRoute(started.activeRoute) -> "中继"
           else -> "P2P 直连"

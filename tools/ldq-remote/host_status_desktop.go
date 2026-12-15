@@ -298,13 +298,13 @@ func (a *App) ensureHostStatusesLoadedLocked(stateDir, localFingerprint string) 
 }
 
 func (a *App) updateProfileHostOS(profilesPath, profileID, hostOS string) {
-	a.updateProfileHostMetadata(profilesPath, profileID, hostOS, 0, 0)
+	a.updateProfileHostMetadata(profilesPath, profileID, hostOS, 0, 0, nil)
 }
 
-func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, screenW, screenH int) {
+func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, screenW, screenH int, overlayIPs []string) {
 	normOS := tunnel.NormalizeHostOS(hostOS)
 	hasScreen := screenW > 0 && screenH > 0
-	if (normOS == "" && !hasScreen) || strings.TrimSpace(profileID) == "" {
+	if (normOS == "" && !hasScreen && len(overlayIPs) == 0) || strings.TrimSpace(profileID) == "" {
 		return
 	}
 	a.clientMu.Lock()
@@ -325,6 +325,12 @@ func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, 
 				profiles[i].HostScreenHeight = screenH
 				changed = true
 			}
+			if len(overlayIPs) > 0 {
+				if mergedHints := mergeOverlayHintIPLists(overlayIPs, profiles[i].OverlayHintIPs); !stringSlicesEqual(mergedHints, profiles[i].OverlayHintIPs) {
+					profiles[i].OverlayHintIPs = mergedHints
+					changed = true
+				}
+			}
 			if !changed {
 				return
 			}
@@ -336,6 +342,7 @@ func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, 
 				s.profile.HostScreenHeight = profiles[i].HostScreenHeight
 				s.profile.Width = profiles[i].Width
 				s.profile.Height = profiles[i].Height
+				s.profile.OverlayHintIPs = append([]string(nil), profiles[i].OverlayHintIPs...)
 			}
 			return
 		}
@@ -514,18 +521,21 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	}
 	for _, p := range targetProfiles {
 		targets = append(targets, tunnel.HostProbeTarget{
-			ProfileID:       p.ID,
-			TransportMode:   p.TransportMode,
-			Host:            p.Host,
-			Port:            p.Port,
-			ServerAddr:      tunnel.MergeJNIServerAddr(p.TunnelServer, p.TunnelPort),
-			RelayServers:    append([]tunnel.RelayServerEntry(nil), p.RelayServers...),
-			Room:            p.TunnelRoom,
-			Token:           p.TunnelToken,
-			ServerToken:     p.TunnelServerToken,
-			PeerFingerprint: p.PeerCertFingerprint,
-			PeerPairedAtMs:  p.PeerPairedAtMs,
-			IdentityDir:     stateDir,
+			ProfileID:               p.ID,
+			TransportMode:           p.TransportMode,
+			Host:                    p.Host,
+			Port:                    p.Port,
+			ServerAddr:              tunnel.MergeJNIServerAddr(p.TunnelServer, p.TunnelPort),
+			RelayServers:            append([]tunnel.RelayServerEntry(nil), p.RelayServers...),
+			Room:                    p.TunnelRoom,
+			Token:                   p.TunnelToken,
+			ServerToken:             p.TunnelServerToken,
+			PeerFingerprint:         p.PeerCertFingerprint,
+			PeerPairedAtMs:          p.PeerPairedAtMs,
+			OverlayHintIPs:          append([]string(nil), p.OverlayHintIPs...),
+			ForceOverlayScan:        bypassDebounce,
+			DisableOverlayDiscovery: !tunnel.IsOverlayDiscoveryEnabled(),
+			IdentityDir:             stateDir,
 		})
 	}
 
@@ -542,10 +552,11 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	var needWallpaper []wallpaperSyncTask
 	localFP, _ := a.loadClientIdentityCached(stateDir)
 	var hostMetaUpdates []struct {
-		id      string
-		hostOS  string
-		screenW int
-		screenH int
+		id         string
+		hostOS     string
+		screenW    int
+		screenH    int
+		overlayIPs []string
 	}
 	type passiveUnpairItem struct {
 		profile      RemoteHostProfile
@@ -616,17 +627,21 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			needOS := nextOS != "" && p.HostOS != nextOS
 			needScreen := st.ScreenWidth > 0 && st.ScreenHeight > 0 &&
 				(p.HostScreenWidth != st.ScreenWidth || p.HostScreenHeight != st.ScreenHeight)
-			if needOS || needScreen {
+			needOverlay := len(r.OverlayIPs) > 0 &&
+				!stringSlicesEqual(mergeOverlayHintIPLists(r.OverlayIPs, p.OverlayHintIPs), p.OverlayHintIPs)
+			if needOS || needScreen || needOverlay {
 				hostMetaUpdates = append(hostMetaUpdates, struct {
-					id      string
-					hostOS  string
-					screenW int
-					screenH int
+					id         string
+					hostOS     string
+					screenW    int
+					screenH    int
+					overlayIPs []string
 				}{
-					id:      p.ID,
-					hostOS:  nextOS,
-					screenW: st.ScreenWidth,
-					screenH: st.ScreenHeight,
+					id:         p.ID,
+					hostOS:     nextOS,
+					screenW:    st.ScreenWidth,
+					screenH:    st.ScreenHeight,
+					overlayIPs: append([]string(nil), r.OverlayIPs...),
 				})
 				if needOS {
 					p.HostOS = nextOS
@@ -634,6 +649,9 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 				if needScreen {
 					p.HostScreenWidth = st.ScreenWidth
 					p.HostScreenHeight = st.ScreenHeight
+				}
+				if needOverlay {
+					p.OverlayHintIPs = mergeOverlayHintIPLists(r.OverlayIPs, p.OverlayHintIPs)
 				}
 			}
 		}
@@ -673,7 +691,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
 
 	for _, upd := range hostMetaUpdates {
-		a.updateProfileHostMetadata(profilesPath, upd.id, upd.hostOS, upd.screenW, upd.screenH)
+		a.updateProfileHostMetadata(profilesPath, upd.id, upd.hostOS, upd.screenW, upd.screenH, upd.overlayIPs)
 	}
 
 	if len(needWallpaper) > 0 {

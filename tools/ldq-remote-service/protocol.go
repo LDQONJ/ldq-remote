@@ -603,6 +603,12 @@ func shouldUseAndroidWifiTransport(addr *net.UDPAddr, routeKind string, lanDS *d
 	if lanDS == nil || addr == nil || addr.IP == nil || isRelayRoute(routeKind) {
 		return false
 	}
+	if isOverlayRoute(routeKind) || isCGNATRFC6598(addr.IP) || isTailscaleULA(addr.IP) {
+		return false
+	}
+	if (!addr.IP.IsLoopback() || hasOverlaySnapshotTestHook()) && !addr.IP.IsLinkLocalUnicast() && GetOverlaySnapshot().IsOverlayIP(addr.IP) {
+		return false
+	}
 	if v4 := addr.IP.To4(); v4 != nil {
 		if !lanDS.hasV4() || v4.IsLoopback() || isVirtualClashOrCGNATRange(v4) {
 			return false
