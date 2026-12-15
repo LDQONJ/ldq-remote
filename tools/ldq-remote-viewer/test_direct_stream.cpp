@@ -542,6 +542,23 @@ void testHudFormatAndGeometry() {
   tP2p.lossPct = 0.0;
   assert(hud_fmt::resolveHudTransportModeLabel(cfg, tP2p) == "P2P");
 
+  ViewerTelemetry tVlan{};
+  tVlan.connected = true;
+  tVlan.activeRoute = "overlay-v4";
+  tVlan.modeLabel = "vLAN v4";
+  assert(hud_fmt::resolveHudTransportModeLabel(cfg, tVlan) == "vLAN");
+
+  ViewerTelemetry tVlanLabelOnly{};
+  tVlanLabelOnly.connected = true;
+  tVlanLabelOnly.modeLabel = "vLAN v6";
+  assert(hud_fmt::resolveHudTransportModeLabel(cfg, tVlanLabelOnly) == "vLAN");
+
+  ViewerTelemetry tLan{};
+  tLan.connected = true;
+  tLan.activeRoute = "lan-v4";
+  tLan.modeLabel = "LAN v4";
+  assert(hud_fmt::resolveHudTransportModeLabel(cfg, tLan) == "LAN");
+
   ViewerTelemetry tRelayAuto{};
   tRelayAuto.activeRoute = "relay-v4";
   tRelayAuto.modeLabel = "Relay v4 (自动)";

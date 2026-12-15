@@ -208,6 +208,20 @@ fun resolveQuickTransportSwitch(
   }
 }
 
+private fun containsStandaloneLanToken(label: String): Boolean {
+  val lower = label.lowercase(Locale.US)
+  var idx = 0
+  while (true) {
+    val found = lower.indexOf("lan", startIndex = idx)
+    if (found < 0) return false
+    val leftOk = found == 0 || !lower[found - 1].isLetterOrDigit()
+    val rightIdx = found + 3
+    val rightOk = rightIdx >= lower.length || !lower[rightIdx].isLetterOrDigit()
+    if (leftOk && rightOk) return true
+    idx = found + 3
+  }
+}
+
 fun resolveHudTransportModeLabel(
   profile: ConnectionProfile,
   stats: ConnectionStats,
@@ -217,13 +231,14 @@ fun resolveHudTransportModeLabel(
     stats.transportLabel.contains("中继") ||
     stats.transportLabel.contains("Relay", ignoreCase = true)
   if (!isRelay) {
-    if (
-      stats.activeRoute.startsWith("lan", ignoreCase = true) ||
-      stats.transportLabel.contains("LAN", ignoreCase = true)
-    ) {
-      return "LAN"
+    return when {
+      stats.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN"
+      stats.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN"
+      stats.activeRoute.startsWith("p2p", ignoreCase = true) -> "P2P"
+      stats.transportLabel.contains("vLAN", ignoreCase = true) -> "vLAN"
+      containsStandaloneLanToken(stats.transportLabel) -> "LAN"
+      else -> "P2P"
     }
-    return "P2P"
   }
   val isAuto = (profile.transportMode == TransportMode.P2P_FIRST && profile.autoSwitchRelay) ||
     stats.transportLabel.contains("自动") ||

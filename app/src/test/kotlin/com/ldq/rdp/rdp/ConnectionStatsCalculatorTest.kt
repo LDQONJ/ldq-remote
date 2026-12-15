@@ -157,6 +157,20 @@ class ConnectionStatsCalculatorTest {
     val relayProfile = ConnectionProfile(name = "win-pc", host = "203.0.113.10", transportMode = TransportMode.RELAY_ONLY)
 
     assertEquals(
+      "vLAN",
+      resolveHudTransportModeLabel(
+        p2pProfile,
+        ConnectionStats(activeTunnelMode = "p2p", activeRoute = "overlay-v4", transportLabel = "vLAN v4"),
+      ),
+    )
+    assertEquals(
+      "vLAN",
+      resolveHudTransportModeLabel(
+        p2pProfile,
+        ConnectionStats(activeTunnelMode = "p2p", activeRoute = "", transportLabel = "vLAN v6"),
+      ),
+    )
+    assertEquals(
       "LAN",
       resolveHudTransportModeLabel(
         p2pProfile,

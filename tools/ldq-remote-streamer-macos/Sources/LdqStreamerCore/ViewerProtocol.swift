@@ -3601,6 +3601,25 @@ public func hudIsRelayRouteActive(cfg: ViewerConfig, telemetry: ViewerTelemetry)
     return telemetry.activeRoute.isEmpty && telemetry.modeLabel.isEmpty && cfg.transportMode == "RELAY_ONLY"
 }
 
+private func hudHasStandaloneLanToken(_ label: String) -> Bool {
+    let bytes = Array(label.lowercased().utf8)
+    let isAsciiAlphaNum: (UInt8) -> Bool = { b in
+        (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+    }
+    var i = 0
+    while i + 2 < bytes.count {
+        if bytes[i] == 108 && bytes[i + 1] == 97 && bytes[i + 2] == 110 { // "lan"
+            let leftOk = (i == 0) || !isAsciiAlphaNum(bytes[i - 1])
+            let rightOk = (i + 3 >= bytes.count) || !isAsciiAlphaNum(bytes[i + 3])
+            if leftOk && rightOk { return true }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    return false
+}
+
 public func hudResolveTransportModeLabel(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> String {
     if hudIsRelayRouteActive(cfg: cfg, telemetry: telemetry) {
         let isAuto: Bool
@@ -3614,6 +3633,22 @@ public func hudResolveTransportModeLabel(cfg: ViewerConfig, telemetry: ViewerTel
     let ml = telemetry.modeLabel.lowercased()
     if cfg.transportMode == "DIRECT_TCP" && (telemetry.activeRoute.isEmpty || ml.contains("tcp") || ml.contains("rdp")) {
         return "RDP 直连"
+    }
+    let routeLower = telemetry.activeRoute.lowercased()
+    if routeLower.hasPrefix("overlay") {
+        return "vLAN"
+    }
+    if routeLower.hasPrefix("lan") {
+        return "LAN"
+    }
+    if routeLower.hasPrefix("p2p") {
+        return "P2P"
+    }
+    if ml.contains("vlan") {
+        return "vLAN"
+    }
+    if hudHasStandaloneLanToken(telemetry.modeLabel) {
+        return "LAN"
     }
     return "P2P"
 }

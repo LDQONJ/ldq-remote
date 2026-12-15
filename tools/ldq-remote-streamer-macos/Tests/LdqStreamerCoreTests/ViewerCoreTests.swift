@@ -861,6 +861,18 @@ final class ViewerCoreTests: XCTestCase {
         tm.routes[0].current = true
         tm.routes[2].current = false
         XCTAssertEqual(hudResolveTransportModeLabel(cfg: cfg, telemetry: tm), "Relay (Auto)")
+        var tmVlan = tm
+        tmVlan.activeRoute = "overlay-v4"
+        tmVlan.modeLabel = "vLAN v4"
+        XCTAssertEqual(hudResolveTransportModeLabel(cfg: cfg, telemetry: tmVlan), "vLAN")
+        var tmVlanLabelOnly = tm
+        tmVlanLabelOnly.activeRoute = ""
+        tmVlanLabelOnly.modeLabel = "vLAN v6"
+        XCTAssertEqual(hudResolveTransportModeLabel(cfg: cfg, telemetry: tmVlanLabelOnly), "vLAN")
+        var tmLan = tm
+        tmLan.activeRoute = "lan-v4"
+        tmLan.modeLabel = "LAN v4"
+        XCTAssertEqual(hudResolveTransportModeLabel(cfg: cfg, telemetry: tmLan), "LAN")
         let quick = hudResolveQuickTransportSwitch(cfg: cfg, telemetry: tm)
         XCTAssertTrue(quick.available)
         XCTAssertEqual(quick.label, "切回 P2P")

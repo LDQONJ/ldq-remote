@@ -180,6 +180,15 @@ class DeviceControlStatusHelperTest {
       activeFamily = "v4",
     )
     assertEquals("串流 · LAN v4", formatActiveRemoteProtocolTransportTag(streamP2p, lanV4Stats))
+
+    val vLanV4Stats = ConnectionStats(
+      rttMs = 18.0,
+      transportLabel = "vLAN v4",
+      activeTunnelMode = "p2p",
+      activeRoute = "overlay-v4",
+      activeFamily = "v4",
+    )
+    assertEquals("串流 · vLAN v4", formatActiveRemoteProtocolTransportTag(streamP2p, vLanV4Stats))
     assertEquals(
       ActiveSessionStatusBadge("120.5 ms", ActiveSessionTone.WARNING),
       resolveActiveRemoteLatencyBadge(streamP2p, lanV4Stats, RdpSessionState.Connected(1080, 2400, "HUAWEI")),

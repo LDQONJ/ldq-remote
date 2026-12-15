@@ -242,6 +242,20 @@ inline bool isRelayRouteActive(const ViewerConfig& cfg, const ViewerTelemetry& t
   return telemetry.activeRoute.empty() && telemetry.modeLabel.empty() && cfg.transportMode == "RELAY_ONLY";
 }
 
+inline bool isAsciiAlphaNum(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+inline bool hasStandaloneLanToken(const std::string& label) {
+  std::string lower = toLowerAscii(label);
+  for (size_t pos = 0; (pos = lower.find("lan", pos)) != std::string::npos; pos += 3) {
+    bool leftOk = (pos == 0) || !isAsciiAlphaNum(lower[pos - 1]);
+    bool rightOk = (pos + 3 >= lower.size()) || !isAsciiAlphaNum(lower[pos + 3]);
+    if (leftOk && rightOk) return true;
+  }
+  return false;
+}
+
 inline std::string resolveHudTransportModeLabel(const ViewerConfig& cfg, const ViewerTelemetry& telemetry) {
   if (isRelayRouteActive(cfg, telemetry)) {
     bool isAuto = !telemetry.modeLabel.empty()
@@ -252,6 +266,21 @@ inline std::string resolveHudTransportModeLabel(const ViewerConfig& cfg, const V
   if (cfg.transportMode == "DIRECT_TCP" &&
       (telemetry.activeRoute.empty() || containsIgnoreCase(telemetry.modeLabel, "TCP") || containsIgnoreCase(telemetry.modeLabel, "RDP"))) {
     return "RDP 直连";
+  }
+  if (startsWithIgnoreCase(telemetry.activeRoute, "overlay")) {
+    return "vLAN";
+  }
+  if (startsWithIgnoreCase(telemetry.activeRoute, "lan")) {
+    return "LAN";
+  }
+  if (startsWithIgnoreCase(telemetry.activeRoute, "p2p")) {
+    return "P2P";
+  }
+  if (containsIgnoreCase(telemetry.modeLabel, "vlan")) {
+    return "vLAN";
+  }
+  if (hasStandaloneLanToken(telemetry.modeLabel)) {
+    return "LAN";
   }
   return "P2P";
 }

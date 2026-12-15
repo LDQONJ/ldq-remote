@@ -62,10 +62,11 @@ internal fun formatActiveRemoteProtocolTransportTag(
   val baseTransport = when (resolveHudTransportModeLabel(profile, stats)) {
     "Relay (Auto)" -> "自动中继"
     "Relay" -> "中继"
+    "vLAN" -> "vLAN"
     "LAN" -> "LAN"
     else -> "P2P"
   }
-  val familySuffix = if (baseTransport == "P2P" || baseTransport == "LAN") {
+  val familySuffix = if (baseTransport == "P2P" || baseTransport == "LAN" || baseTransport == "vLAN") {
     resolveIpFamilySuffix(stats)
   } else {
     ""
