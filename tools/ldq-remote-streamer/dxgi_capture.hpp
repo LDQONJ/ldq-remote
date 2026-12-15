@@ -86,6 +86,23 @@ uint16_t measure_rgba_visible_height(
 
 CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect);
 
+/// Normalizes a DXGI_MODE_ROTATION value (treating UNSPECIFIED as IDENTITY).
+DXGI_MODE_ROTATION normalize_dxgi_rotation(DXGI_MODE_ROTATION rot);
+
+/// Returns the inverse clockwise rotation (so inverse(90) == 270, inverse(180) == 180).
+DXGI_MODE_ROTATION inverse_dxgi_rotation(DXGI_MODE_ROTATION rot);
+
+/// Rotates a strided BGRA8 image into tightly packed desktop-oriented BGRA8 pixels.
+bool rotate_bgra_buffer(
+    const uint8_t* src_bgra,
+    uint32_t src_pitch,
+    uint32_t src_w,
+    uint32_t src_h,
+    DXGI_MODE_ROTATION rotation,
+    std::vector<uint8_t>& out_bgra,
+    uint32_t& out_w,
+    uint32_t& out_h);
+
 /// Returns true when the active input desktop differs from the desktop bound to DXGI/D3D capture.
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
@@ -158,9 +175,14 @@ class DxgiCapturer {
   bool init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t stream_w, uint32_t stream_h);
   void release_gdi_fallback();
   int acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached, CursorUpdate* cursor_out, bool render_nv12);
-  bool create_duplication(bool quick = false);
+  bool create_duplication(bool quick = false, bool* out_mode_changed = nullptr);
   bool create_video_processor(uint32_t stream_w, uint32_t stream_h);
   bool create_cpu_pipeline(uint32_t stream_w, uint32_t stream_h, bool need_d3d_staging);
+  bool allocate_last_bgra_texture(uint32_t tex_w, uint32_t tex_h);
+  bool render_last_bgra_to_nv12_vp();
+  bool has_output_mode_changed() const;
+  bool reinit_for_mode_change(const char* reason);
+  bool adapt_pre_rotated_texture_shape(uint32_t tex_w, uint32_t tex_h);
   void release_cpu_pipeline();
   bool convert_bgra_to_cpu_nv12(const uint8_t* src_bgra, uint32_t src_pitch, bool detect_dirty_rows);
   bool convert_texture_to_cpu_nv12();
@@ -245,6 +267,11 @@ class DxgiCapturer {
   std::wstring active_gdi_device_;
   uint32_t capture_w_ = 0;
   uint32_t capture_h_ = 0;
+  uint32_t raw_w_ = 0;
+  uint32_t raw_h_ = 0;
+  DXGI_MODE_ROTATION output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  DXGI_MODE_ROTATION effective_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  std::vector<uint8_t> rotated_bgra_buf_;
   uint32_t requested_w_ = 0;
   uint32_t requested_h_ = 0;
   uint32_t stream_w_ = 0;

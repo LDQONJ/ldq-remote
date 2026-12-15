@@ -729,6 +729,126 @@ void dxgi_position_to_hotspot_stream(
   out_y = clamp_u16(mapped_y, static_cast<int>(stream_h));
 }
 
+DXGI_MODE_ROTATION normalize_dxgi_rotation(DXGI_MODE_ROTATION rot) {
+  switch (rot) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+    case DXGI_MODE_ROTATION_ROTATE180:
+    case DXGI_MODE_ROTATION_ROTATE270:
+      return rot;
+    default:
+      return DXGI_MODE_ROTATION_IDENTITY;
+  }
+}
+
+DXGI_MODE_ROTATION inverse_dxgi_rotation(DXGI_MODE_ROTATION rot) {
+  switch (normalize_dxgi_rotation(rot)) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+      return DXGI_MODE_ROTATION_ROTATE270;
+    case DXGI_MODE_ROTATION_ROTATE180:
+      return DXGI_MODE_ROTATION_ROTATE180;
+    case DXGI_MODE_ROTATION_ROTATE270:
+      return DXGI_MODE_ROTATION_ROTATE90;
+    default:
+      return DXGI_MODE_ROTATION_IDENTITY;
+  }
+}
+
+namespace {
+int dxgi_rotation_degrees(DXGI_MODE_ROTATION rot) {
+  switch (normalize_dxgi_rotation(rot)) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+      return 90;
+    case DXGI_MODE_ROTATION_ROTATE180:
+      return 180;
+    case DXGI_MODE_ROTATION_ROTATE270:
+      return 270;
+    default:
+      return 0;
+  }
+}
+
+D3D11_VIDEO_PROCESSOR_ROTATION to_vp_rotation(DXGI_MODE_ROTATION rot) {
+  switch (normalize_dxgi_rotation(rot)) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+      return D3D11_VIDEO_PROCESSOR_ROTATION_90;
+    case DXGI_MODE_ROTATION_ROTATE180:
+      return D3D11_VIDEO_PROCESSOR_ROTATION_180;
+    case DXGI_MODE_ROTATION_ROTATE270:
+      return D3D11_VIDEO_PROCESSOR_ROTATION_270;
+    default:
+      return D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
+  }
+}
+}  // namespace
+
+bool rotate_bgra_buffer(
+    const uint8_t* src_bgra,
+    uint32_t src_pitch,
+    uint32_t src_w,
+    uint32_t src_h,
+    DXGI_MODE_ROTATION rotation,
+    std::vector<uint8_t>& out_bgra,
+    uint32_t& out_w,
+    uint32_t& out_h) {
+  out_w = 0;
+  out_h = 0;
+  if (!src_bgra || src_w == 0 || src_h == 0 || src_pitch < src_w * 4U) {
+    return false;
+  }
+  const DXGI_MODE_ROTATION norm = normalize_dxgi_rotation(rotation);
+  const bool swap_wh = (norm == DXGI_MODE_ROTATION_ROTATE90 || norm == DXGI_MODE_ROTATION_ROTATE270);
+  const uint32_t dst_w = swap_wh ? src_h : src_w;
+  const uint32_t dst_h = swap_wh ? src_w : src_h;
+  out_bgra.resize(static_cast<size_t>(dst_w) * dst_h * 4U);
+
+  if (norm == DXGI_MODE_ROTATION_IDENTITY) {
+    const size_t row_bytes = static_cast<size_t>(dst_w) * 4U;
+    for (uint32_t y = 0; y < dst_h; ++y) {
+      std::memcpy(out_bgra.data() + static_cast<size_t>(y) * row_bytes,
+                  src_bgra + static_cast<size_t>(y) * src_pitch,
+                  row_bytes);
+    }
+    out_w = dst_w;
+    out_h = dst_h;
+    return true;
+  }
+
+  uint32_t* dst_px = reinterpret_cast<uint32_t*>(out_bgra.data());
+  if (norm == DXGI_MODE_ROTATION_ROTATE90) {
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+      uint32_t* drow = dst_px + static_cast<size_t>(dy) * dst_w;
+      const uint32_t sx = dy;
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        const uint32_t sy = src_h - 1U - dx;
+        const auto* srow = reinterpret_cast<const uint32_t*>(src_bgra + static_cast<size_t>(sy) * src_pitch);
+        drow[dx] = srow[sx];
+      }
+    }
+  } else if (norm == DXGI_MODE_ROTATION_ROTATE180) {
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+      uint32_t* drow = dst_px + static_cast<size_t>(dy) * dst_w;
+      const auto* srow = reinterpret_cast<const uint32_t*>(src_bgra + static_cast<size_t>(src_h - 1U - dy) * src_pitch);
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        drow[dx] = srow[src_w - 1U - dx];
+      }
+    }
+  } else {
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+      uint32_t* drow = dst_px + static_cast<size_t>(dy) * dst_w;
+      const uint32_t sx = src_w - 1U - dy;
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        const uint32_t sy = dx;
+        const auto* srow = reinterpret_cast<const uint32_t*>(src_bgra + static_cast<size_t>(sy) * src_pitch);
+        drow[dx] = srow[sx];
+      }
+    }
+  }
+
+  out_w = dst_w;
+  out_h = dst_h;
+  return true;
+}
+
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
     const std::wstring& active_desktop,
@@ -923,6 +1043,7 @@ void DxgiCapturer::release_cpu_pipeline() {
   cpu_nv12_valid_ = false;
   prev_bgra_buf_.clear();
   cpu_nv12_buf_.clear();
+  rotated_bgra_buf_.clear();
 }
 
 bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, const wchar_t* preferred_gdi_device) {
@@ -964,6 +1085,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
     ComPtr<IDXGIOutput1> output1;
     DesktopRect rect;
     std::wstring device_name;
+    DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     bool is_preferred_gdi = false;
     bool is_primary = false;
   };
@@ -1022,7 +1144,7 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
         has_preferred_rect = true;
         preferred_rect = rc;
       }
-      candidates.push_back({adapter, output, output1, rc, std::wstring(desc.DeviceName), is_pref_dev, is_primary});
+      candidates.push_back({adapter, output, output1, rc, std::wstring(desc.DeviceName), normalize_dxgi_rotation(desc.Rotation), is_pref_dev, is_primary});
     }
   }
 
@@ -1114,16 +1236,19 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
       capture_w_ = static_cast<uint32_t>(std::max(1, desktop_rect_.width));
       capture_h_ = static_cast<uint32_t>(std::max(1, desktop_rect_.height));
 
-      D3D11_TEXTURE2D_DESC td{};
-      td.Width = capture_w_;
-      td.Height = capture_h_;
-      td.MipLevels = 1;
-      td.ArraySize = 1;
-      td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-      td.SampleDesc.Count = 1;
-      td.Usage = D3D11_USAGE_DEFAULT;
-      td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-      if (FAILED(device_->CreateTexture2D(&td, nullptr, &last_bgra_tex_))) {
+      DXGI_OUTDUPL_DESC dupl_desc{};
+      test_dup->GetDesc(&dupl_desc);
+      DXGI_MODE_ROTATION rot = normalize_dxgi_rotation(dupl_desc.Rotation);
+      if (dupl_desc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED) {
+        rot = normalize_dxgi_rotation(cand.rotation);
+      }
+      output_rotation_ = rot;
+      effective_rotation_ = rot;
+      const bool swap_raw_wh = (rot == DXGI_MODE_ROTATION_ROTATE90 || rot == DXGI_MODE_ROTATION_ROTATE270);
+      raw_w_ = swap_raw_wh ? capture_h_ : capture_w_;
+      raw_h_ = swap_raw_wh ? capture_w_ : capture_h_;
+
+      if (!allocate_last_bgra_texture(raw_w_, raw_h_)) {
         release_capture_resources();
         continue;
       }
@@ -1145,9 +1270,16 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
 
       is_software_adapter_ = is_sw_adapter;
       arm_desktop_transition_tracking();
-      std::printf("[dxgi] capturing output %ux%u -> stream %ux%u (%s)\n",
-                  capture_w_, capture_h_, stream_w_, stream_h_,
-                  use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy");
+      if (effective_rotation_ != DXGI_MODE_ROTATION_IDENTITY) {
+        std::printf("[dxgi] capturing output %ux%u (raw %ux%u rot=%d) -> stream %ux%u (%s)\n",
+                    capture_w_, capture_h_, raw_w_, raw_h_, dxgi_rotation_degrees(effective_rotation_),
+                    stream_w_, stream_h_,
+                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy");
+      } else {
+        std::printf("[dxgi] capturing output %ux%u -> stream %ux%u (%s)\n",
+                    capture_w_, capture_h_, stream_w_, stream_h_,
+                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy");
+      }
       std::fflush(stdout);
       return true;
   }
@@ -1185,6 +1317,10 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
   }
   capture_w_ = static_cast<uint32_t>(std::max(1, desktop_rect_.width));
   capture_h_ = static_cast<uint32_t>(std::max(1, desktop_rect_.height));
+  raw_w_ = capture_w_;
+  raw_h_ = capture_h_;
+  output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  effective_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
 
   uint32_t target_w = 0, target_h = 0;
   fit_preserving_aspect(capture_w_, capture_h_, stream_w, stream_h, target_w, target_h);
@@ -1407,19 +1543,7 @@ int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached
   has_cached_frame_ = true;
   has_pending_dirty_frame_ = false;
 
-  ComPtr<ID3D11VideoProcessorInputView> in_view;
-  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
-  iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-  if (FAILED(video_dev_->CreateVideoProcessorInputView(last_bgra_tex_.Get(), vp_enum_.Get(), &iv_desc, &in_view))) {
-    return -1;
-  }
-  D3D11_VIDEO_PROCESSOR_STREAM stream{};
-  stream.Enable = TRUE;
-  stream.pInputSurface = in_view.Get();
-  if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), vp_out_view_.Get(), 0, 1, &stream))) {
-    return -1;
-  }
-  return 1;
+  return render_last_bgra_to_nv12_vp() ? 1 : -1;
 }
 
 bool DxgiCapturer::prime_initial_frame_from_gdi() {
@@ -1435,7 +1559,27 @@ bool DxgiCapturer::prime_initial_frame_from_gdi() {
   if (!capture_gdi_bgra_snapshot(desktop_rect_, capture_w_, capture_h_, gdi_bgra)) {
     return false;
   }
-  ctx_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, gdi_bgra.data(), capture_w_ * 4, 0);
+  const uint32_t tex_w = raw_w_ > 0 ? raw_w_ : capture_w_;
+  const uint32_t tex_h = raw_h_ > 0 ? raw_h_ : capture_h_;
+  if (effective_rotation_ != DXGI_MODE_ROTATION_IDENTITY) {
+    std::vector<uint8_t> raw_bgra;
+    uint32_t rw = 0, rh = 0;
+    if (!rotate_bgra_buffer(
+            gdi_bgra.data(),
+            capture_w_ * 4U,
+            capture_w_,
+            capture_h_,
+            inverse_dxgi_rotation(effective_rotation_),
+            raw_bgra,
+            rw,
+            rh) ||
+        rw != tex_w || rh != tex_h) {
+      return false;
+    }
+    ctx_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, raw_bgra.data(), tex_w * 4U, 0);
+  } else {
+    ctx_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, gdi_bgra.data(), capture_w_ * 4U, 0);
+  }
   has_cached_frame_ = true;
   has_pending_dirty_frame_ = true;
   cpu_nv12_valid_ = false;
@@ -1443,11 +1587,115 @@ bool DxgiCapturer::prime_initial_frame_from_gdi() {
   return has_cached_frame_;
 }
 
-bool DxgiCapturer::create_duplication(bool quick) {
+bool DxgiCapturer::allocate_last_bgra_texture(uint32_t tex_w, uint32_t tex_h) {
+  if (!device_ || tex_w == 0 || tex_h == 0) return false;
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = tex_w;
+  td.Height = tex_h;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> next_tex;
+  if (FAILED(device_->CreateTexture2D(&td, nullptr, &next_tex))) {
+    return false;
+  }
+  last_bgra_tex_ = next_tex;
+  return true;
+}
+
+bool DxgiCapturer::render_last_bgra_to_nv12_vp() {
+  if (!video_dev_ || !video_ctx_ || !vp_enum_ || !vp_ || !vp_out_view_ || !last_bgra_tex_) {
+    return false;
+  }
+  ComPtr<ID3D11VideoProcessorInputView> in_view;
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
+  iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  if (FAILED(video_dev_->CreateVideoProcessorInputView(last_bgra_tex_.Get(), vp_enum_.Get(), &iv_desc, &in_view))) {
+    return false;
+  }
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.pInputSurface = in_view.Get();
+  return SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), vp_out_view_.Get(), 0, 1, &stream));
+}
+
+bool DxgiCapturer::has_output_mode_changed() const {
+  if (!output_) return false;
+  DXGI_OUTPUT_DESC out_desc{};
+  if (FAILED(output_->GetDesc(&out_desc))) {
+    return false;
+  }
+  const uint32_t new_w = static_cast<uint32_t>(std::max<LONG>(1, out_desc.DesktopCoordinates.right - out_desc.DesktopCoordinates.left));
+  const uint32_t new_h = static_cast<uint32_t>(std::max<LONG>(1, out_desc.DesktopCoordinates.bottom - out_desc.DesktopCoordinates.top));
+  DXGI_MODE_ROTATION new_rot = normalize_dxgi_rotation(out_desc.Rotation);
+  if (dup_) {
+    DXGI_OUTDUPL_DESC dupl_desc{};
+    dup_->GetDesc(&dupl_desc);
+    if (dupl_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+      new_rot = normalize_dxgi_rotation(dupl_desc.Rotation);
+    }
+  }
+  return new_w != capture_w_ ||
+         new_h != capture_h_ ||
+         out_desc.DesktopCoordinates.left != desktop_rect_.left ||
+         out_desc.DesktopCoordinates.top != desktop_rect_.top ||
+         new_rot != output_rotation_;
+}
+
+bool DxgiCapturer::reinit_for_mode_change(const char* reason) {
+  const uint32_t reinit_w = requested_w_ > 0 ? requested_w_ : stream_w_;
+  const uint32_t reinit_h = requested_h_ > 0 ? requested_h_ : stream_h_;
+  dup_fail_streak_ = 0;
+  std::fprintf(stderr, "[dxgi] %s, reinitializing capturer\n", reason ? reason : "output mode changed");
+  return init(reinit_w, reinit_h, requested_force_gdi_, preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str());
+}
+
+bool DxgiCapturer::adapt_pre_rotated_texture_shape(uint32_t tex_w, uint32_t tex_h) {
+  if (tex_w != capture_w_ || tex_h != capture_h_ ||
+      capture_w_ == capture_h_ ||
+      (output_rotation_ != DXGI_MODE_ROTATION_ROTATE90 && output_rotation_ != DXGI_MODE_ROTATION_ROTATE270)) {
+    return false;
+  }
+  raw_w_ = tex_w;
+  raw_h_ = tex_h;
+  effective_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  if (!allocate_last_bgra_texture(raw_w_, raw_h_)) {
+    return false;
+  }
+  const uint32_t cur_sw = stream_w_;
+  const uint32_t cur_sh = stream_h_;
+  if (use_cpu_pipeline_) {
+    bgra_staging_.Reset();
+    if (!create_cpu_pipeline(cur_sw, cur_sh, true)) {
+      return false;
+    }
+  } else if (!create_video_processor(cur_sw, cur_sh)) {
+    if (!create_cpu_pipeline(cur_sw, cur_sh, true)) {
+      return false;
+    }
+  }
+  std::printf("[dxgi] adapted pre-rotated duplication texture %ux%u -> rotation disabled\n", raw_w_, raw_h_);
+  std::fflush(stdout);
+  return true;
+}
+
+bool DxgiCapturer::create_duplication(bool quick, bool* out_mode_changed) {
+  if (out_mode_changed) *out_mode_changed = false;
   release_duplication();
   if (!output_ || !device_) return false;
   HRESULT hr = try_duplicate_output(output_.Get(), device_.Get(), dup_, quick);
-  return SUCCEEDED(hr) && dup_;
+  if (FAILED(hr) || !dup_) {
+    return false;
+  }
+  if (has_output_mode_changed()) {
+    if (out_mode_changed) *out_mode_changed = true;
+    release_duplication();
+    return false;
+  }
+  return true;
 }
 
 bool DxgiCapturer::create_video_processor(uint32_t stream_w, uint32_t stream_h) {
@@ -1465,10 +1713,14 @@ bool DxgiCapturer::create_video_processor(uint32_t stream_w, uint32_t stream_h) 
     return false;
   }
 
+  const uint32_t input_w = raw_w_ > 0 ? raw_w_ : capture_w_;
+  const uint32_t input_h = raw_h_ > 0 ? raw_h_ : capture_h_;
+  const D3D11_VIDEO_PROCESSOR_ROTATION vp_rot = to_vp_rotation(effective_rotation_);
+
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
   cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-  cdesc.InputWidth = capture_w_;
-  cdesc.InputHeight = capture_h_;
+  cdesc.InputWidth = input_w;
+  cdesc.InputHeight = input_h;
   cdesc.OutputWidth = stream_w_;
   cdesc.OutputHeight = stream_h_;
   cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
@@ -1476,6 +1728,16 @@ bool DxgiCapturer::create_video_processor(uint32_t stream_w, uint32_t stream_h) 
   if (FAILED(video_dev_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_))) {
     std::fprintf(stderr, "[dxgi] CreateVideoProcessorEnumerator failed\n");
     return false;
+  }
+  if (vp_rot != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY) {
+    D3D11_VIDEO_PROCESSOR_CAPS caps{};
+    if (FAILED(vp_enum_->GetVideoProcessorCaps(&caps)) ||
+        (caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION) == 0) {
+      std::fprintf(stderr, "[dxgi] VideoProcessor lacks rotation capability (rot=%d)\n",
+                   dxgi_rotation_degrees(effective_rotation_));
+      vp_enum_.Reset();
+      return false;
+    }
   }
   if (FAILED(video_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_))) {
     std::fprintf(stderr, "[dxgi] CreateVideoProcessor failed\n");
@@ -1516,12 +1778,14 @@ bool DxgiCapturer::create_video_processor(uint32_t stream_w, uint32_t stream_h) 
     return false;
   }
 
-  // Configure RGB -> BT.709 YUV color space & scaling rectangles.
-  RECT src_rc{0, 0, static_cast<LONG>(capture_w_), static_cast<LONG>(capture_h_)};
+  // Configure RGB -> BT.709 YUV color space, rotation, and scaling rectangles.
+  RECT src_rc{0, 0, static_cast<LONG>(input_w), static_cast<LONG>(input_h)};
   RECT dst_rc{0, 0, static_cast<LONG>(stream_w_), static_cast<LONG>(stream_h_)};
   video_ctx_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src_rc);
   video_ctx_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst_rc);
   video_ctx_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dst_rc);
+  video_ctx_->VideoProcessorSetStreamRotation(
+      vp_.Get(), 0, vp_rot != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, vp_rot);
 
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
   in_cs.RGB_Range = 0;       // Full range sRGB desktop
@@ -1551,10 +1815,21 @@ bool DxgiCapturer::create_cpu_pipeline(uint32_t stream_w, uint32_t stream_h, boo
 
   if (need_d3d_staging) {
     if (!device_ || !ctx_) return false;
-    if (!bgra_staging_) {
+    const uint32_t stage_w = raw_w_ > 0 ? raw_w_ : capture_w_;
+    const uint32_t stage_h = raw_h_ > 0 ? raw_h_ : capture_h_;
+    bool need_recreate = !bgra_staging_;
+    if (bgra_staging_) {
+      D3D11_TEXTURE2D_DESC existing{};
+      bgra_staging_->GetDesc(&existing);
+      if (existing.Width != stage_w || existing.Height != stage_h) {
+        need_recreate = true;
+      }
+    }
+    if (need_recreate) {
+      bgra_staging_.Reset();
       D3D11_TEXTURE2D_DESC st{};
-      st.Width = capture_w_;
-      st.Height = capture_h_;
+      st.Width = stage_w;
+      st.Height = stage_h;
       st.MipLevels = 1;
       st.ArraySize = 1;
       st.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1674,6 +1949,26 @@ bool DxgiCapturer::convert_texture_to_cpu_nv12() {
   D3D11_MAPPED_SUBRESOURCE mapped{};
   if (FAILED(ctx_->Map(bgra_staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
     return false;
+  }
+  if (effective_rotation_ != DXGI_MODE_ROTATION_IDENTITY && !use_gdi_fallback_) {
+    const uint32_t sw = raw_w_ > 0 ? raw_w_ : capture_w_;
+    const uint32_t sh = raw_h_ > 0 ? raw_h_ : capture_h_;
+    uint32_t rot_w = 0, rot_h = 0;
+    const bool rot_ok = rotate_bgra_buffer(
+        static_cast<const uint8_t*>(mapped.pData),
+        mapped.RowPitch,
+        sw,
+        sh,
+        effective_rotation_,
+        rotated_bgra_buf_,
+        rot_w,
+        rot_h);
+    ctx_->Unmap(bgra_staging_.Get(), 0);
+    if (!rot_ok || rot_w != capture_w_ || rot_h != capture_h_) {
+      return false;
+    }
+    convert_bgra_to_cpu_nv12(rotated_bgra_buf_.data(), capture_w_ * 4U, cpu_nv12_valid_);
+    return cpu_nv12_valid_;
   }
   convert_bgra_to_cpu_nv12(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, cpu_nv12_valid_);
   ctx_->Unmap(bgra_staging_.Get(), 0);
@@ -1831,13 +2126,15 @@ int DxgiCapturer::acquire_nv12_frame(
     if (check_desktop_transition_or_stale(true)) {
       return is_ready() ? 0 : -1;
     }
-    if (!create_duplication(true)) {
+    bool mode_changed = false;
+    if (!create_duplication(true, &mode_changed)) {
+      if (mode_changed) {
+        reinit_for_mode_change("output resolution or rotation changed");
+        return is_ready() ? 0 : -1;
+      }
       if (++dup_fail_streak_ >= 4) {
         dup_fail_streak_ = 0;
-        const uint32_t reinit_w = requested_w_ > 0 ? requested_w_ : stream_w_;
-        const uint32_t reinit_h = requested_h_ > 0 ? requested_h_ : stream_h_;
-        std::fprintf(stderr, "[dxgi] duplication still unavailable after desktop transition, reinitializing capturer\n");
-        init(reinit_w, reinit_h, false, preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str());
+        reinit_for_mode_change("duplication still unavailable after desktop transition");
       }
       return -1;
     }
@@ -1851,14 +2148,17 @@ int DxgiCapturer::acquire_nv12_frame(
     if (check_desktop_transition_or_stale(true)) {
       return is_ready() ? 0 : -1;
     }
-    if (!create_duplication(true)) {
+    bool mode_changed = false;
+    if (!create_duplication(true, &mode_changed)) {
+      if (mode_changed) {
+        reinit_for_mode_change("output resolution or rotation changed after access lost");
+        return is_ready() ? 0 : -1;
+      }
       if (++dup_fail_streak_ >= 4) {
         dup_fail_streak_ = 0;
-        const uint32_t reinit_w = requested_w_ > 0 ? requested_w_ : stream_w_;
-        const uint32_t reinit_h = requested_h_ > 0 ? requested_h_ : stream_h_;
         std::fprintf(stderr, "[dxgi] duplication lost persistently (hr=0x%08lX), reinitializing capturer\n",
                      static_cast<unsigned long>(hr));
-        init(reinit_w, reinit_h, false, preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str());
+        reinit_for_mode_change("duplication lost persistently");
       }
       return -1;
     }
@@ -1879,17 +2179,9 @@ int DxgiCapturer::acquire_nv12_frame(
         }
         return -1;
       }
-      ComPtr<ID3D11VideoProcessorInputView> in_view;
-      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
-      iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-      if (SUCCEEDED(video_dev_->CreateVideoProcessorInputView(last_bgra_tex_.Get(), vp_enum_.Get(), &iv_desc, &in_view))) {
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable = TRUE;
-        stream.pInputSurface = in_view.Get();
-        if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_.Get(), vp_out_view_.Get(), 0, 1, &stream))) {
-          has_pending_dirty_frame_ = false;
-          return 1;
-        }
+      if (render_last_bgra_to_nv12_vp()) {
+        has_pending_dirty_frame_ = false;
+        return 1;
       }
     }
     return 0;
@@ -1905,6 +2197,15 @@ int DxgiCapturer::acquire_nv12_frame(
   if (info.LastPresentTime.QuadPart != 0) {
     ComPtr<ID3D11Texture2D> acquired_tex;
     if (SUCCEEDED(res.As(&acquired_tex))) {
+      D3D11_TEXTURE2D_DESC td{};
+      acquired_tex->GetDesc(&td);
+      if (td.Width != raw_w_ || td.Height != raw_h_) {
+        if (!adapt_pre_rotated_texture_shape(td.Width, td.Height)) {
+          dup_->ReleaseFrame();
+          reinit_for_mode_change("acquired texture size changed");
+          return is_ready() ? 0 : -1;
+        }
+      }
       ctx_->CopyResource(last_bgra_tex_.Get(), acquired_tex.Get());
       has_cached_frame_ = true;
       has_pending_dirty_frame_ = true;
@@ -2013,17 +2314,7 @@ int DxgiCapturer::acquire_nv12_frame(
     return 1;
   }
 
-  ComPtr<ID3D11VideoProcessorInputView> in_view;
-  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
-  iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-  if (FAILED(video_dev_->CreateVideoProcessorInputView(last_bgra_tex_.Get(), vp_enum_.Get(), &iv_desc, &in_view))) {
-    return -1;
-  }
-
-  D3D11_VIDEO_PROCESSOR_STREAM stream{};
-  stream.Enable = TRUE;
-  stream.pInputSurface = in_view.Get();
-  if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), vp_out_view_.Get(), 0, 1, &stream))) {
+  if (!render_last_bgra_to_nv12_vp()) {
     return -1;
   }
 
@@ -3122,7 +3413,59 @@ int DxgiCapturer::run_cpu_pipeline_self_test() {
     }
   }
 
-  std::printf("[cpu-test] PASS SSE2 BT.709 unscaled, bilinear scaled, dirty-band update, static-frame skip, and desktop-transition guards\n");
+  // 4. Verify BGRA rotation helpers (90/180/270 + inverse round-trip + strided input) for rotated displays.
+  {
+    const uint32_t sw = 4, sh = 2;
+    const uint32_t pitch = 24;  // padded stride > sw * 4
+    std::vector<uint8_t> src(static_cast<size_t>(sh) * pitch, 0);
+    auto set_px = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+      uint8_t* p = src.data() + static_cast<size_t>(y) * pitch + x * 4U;
+      p[0] = b; p[1] = g; p[2] = r; p[3] = a;
+    };
+    for (uint32_t y = 0; y < sh; ++y) {
+      for (uint32_t x = 0; x < sw; ++x) {
+        set_px(x, y, static_cast<uint8_t>(10 + x), static_cast<uint8_t>(20 + y), static_cast<uint8_t>(30 + x + y), 255);
+      }
+    }
+    auto px32 = [](const std::vector<uint8_t>& buf, uint32_t w, uint32_t x, uint32_t y) -> uint32_t {
+      uint32_t v = 0;
+      std::memcpy(&v, &buf[(static_cast<size_t>(y) * w + x) * 4U], 4);
+      return v;
+    };
+    const DXGI_MODE_ROTATION rots[] = {
+        DXGI_MODE_ROTATION_ROTATE90,
+        DXGI_MODE_ROTATION_ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270,
+    };
+    std::vector<uint8_t> flat_ref;
+    uint32_t fw = 0, fh = 0;
+    if (!rotate_bgra_buffer(src.data(), pitch, sw, sh, DXGI_MODE_ROTATION_IDENTITY, flat_ref, fw, fh) ||
+        fw != sw || fh != sh) {
+      std::fprintf(stderr, "[cpu-test] FAILED: identity rotation flatten\n");
+      return 1;
+    }
+    for (DXGI_MODE_ROTATION rot : rots) {
+      std::vector<uint8_t> mid, back;
+      uint32_t mw = 0, mh = 0, bw = 0, bh = 0;
+      if (!rotate_bgra_buffer(src.data(), pitch, sw, sh, rot, mid, mw, mh) ||
+          !rotate_bgra_buffer(mid.data(), mw * 4U, mw, mh, inverse_dxgi_rotation(rot), back, bw, bh) ||
+          bw != sw || bh != sh || back != flat_ref) {
+        std::fprintf(stderr, "[cpu-test] FAILED: rotation round-trip rot=%d\n", static_cast<int>(rot));
+        return 1;
+      }
+      if (rot == DXGI_MODE_ROTATION_ROTATE90) {
+        // Old top-left (0,0) -> top-right (mw-1, 0); old bottom-left (0,1) -> top-left (0,0)
+        if (mw != sh || mh != sw ||
+            px32(mid, mw, mw - 1, 0) != px32(flat_ref, sw, 0, 0) ||
+            px32(mid, mw, 0, 0) != px32(flat_ref, sw, 0, 1)) {
+          std::fprintf(stderr, "[cpu-test] FAILED: ROTATE90 corner mapping\n");
+          return 1;
+        }
+      }
+    }
+  }
+
+  std::printf("[cpu-test] PASS SSE2 BT.709 unscaled, bilinear scaled, dirty-band update, static-frame skip, BGRA rotation, and desktop-transition guards\n");
   return 0;
 }
 
