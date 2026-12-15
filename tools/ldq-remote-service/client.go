@@ -4011,9 +4011,9 @@ func (s *ClientSession) Status() TunnelStatus {
 	}
 	var fwdStatuses []PortForwardRuleStatus
 	var revUnsupported bool
-	if s.fwdHub != nil {
-		fwdStatuses = s.fwdHub.Statuses()
-		revUnsupported = s.fwdHub.ReverseForwardUnsupported()
+	if hub := s.currentForwardHub(); hub != nil {
+		fwdStatuses = hub.Statuses()
+		revUnsupported = hub.ReverseForwardUnsupported()
 	}
 	return TunnelStatus{
 		Connected:        connected,
@@ -4061,23 +4061,46 @@ func (s *ClientSession) Status() TunnelStatus {
 	}
 }
 
+func (s *ClientSession) currentForwardHub() *PortForwardHub {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	hub := s.fwdHub
+	s.mu.Unlock()
+	return hub
+}
+
+// SetForwardHub replaces the session's PortForwardHub reference without claiming its lifecycle.
+func (s *ClientSession) SetForwardHub(hub *PortForwardHub) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.fwdHub = hub
+	s.ownsFwdHub = false
+	s.mu.Unlock()
+}
+
 // SetPortForwardRules updates forward and reverse TCP port mappings live for this session.
 func (s *ClientSession) SetPortForwardRules(rules []PortForwardRule) ([]PortForwardRuleStatus, error) {
-	if s == nil || s.fwdHub == nil {
+	hub := s.currentForwardHub()
+	if hub == nil {
 		return nil, errors.New("tunnel stopped")
 	}
-	if err := s.fwdHub.SetRules(rules); err != nil {
-		return s.fwdHub.Statuses(), err
+	if err := hub.SetRules(rules); err != nil {
+		return hub.Statuses(), err
 	}
-	return s.fwdHub.Statuses(), nil
+	return hub.Statuses(), nil
 }
 
 // PortForwardStatuses returns current runtime status for all configured port forward rules.
 func (s *ClientSession) PortForwardStatuses() ([]PortForwardRuleStatus, bool) {
-	if s == nil || s.fwdHub == nil {
+	hub := s.currentForwardHub()
+	if hub == nil {
 		return nil, false
 	}
-	return s.fwdHub.Statuses(), s.fwdHub.ReverseForwardUnsupported()
+	return hub.Statuses(), hub.ReverseForwardUnsupported()
 }
 
 // FileHub returns the session's bidirectional file transfer hub.
@@ -4117,8 +4140,8 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 	}
 	switch hdr[0] {
 	case streamTypeForwardTCP:
-		if s.fwdHub != nil {
-			s.fwdHub.HandleIncomingStream(s, st)
+		if hub := s.currentForwardHub(); hub != nil {
+			hub.HandleIncomingStream(s, st)
 			return
 		}
 	case streamTypeFileCtrl:
@@ -4137,11 +4160,15 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
-		if s.fwdHub != nil {
-			if s.ownsFwdHub {
-				s.fwdHub.Close()
+		s.mu.Lock()
+		fwdHub := s.fwdHub
+		ownsFwdHub := s.ownsFwdHub
+		s.mu.Unlock()
+		if fwdHub != nil {
+			if ownsFwdHub {
+				fwdHub.Close()
 			} else {
-				s.fwdHub.DetachSession(s)
+				fwdHub.DetachSession(s)
 			}
 		}
 		if s.fileHub != nil {

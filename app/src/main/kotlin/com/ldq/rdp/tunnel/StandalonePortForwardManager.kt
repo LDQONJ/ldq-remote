@@ -180,17 +180,6 @@ object StandalonePortForwardManager {
       }
     }
 
-    // Release any port forwarding listeners currently held by an active remote session for this device
-    // so standalone takes ownership without port/reverse collision.
-    val activeRc = RemoteSessionCoordinator.getSession(cleanProfile.id)
-    if (activeRc != null) {
-      val latch = CountDownLatch(1)
-      activeRc.engine.setPortForwards(emptyList()) {
-        latch.countDown()
-      }
-      runCatching { latch.await(800, TimeUnit.MILLISECONDS) }
-    }
-
     val gen = genSeq.incrementAndGet()
     val entry = Entry(
       profile = cleanProfile,
@@ -209,6 +198,25 @@ object StandalonePortForwardManager {
     publishState(appCtx)
 
     val job = scope.launch {
+      // Release any port forwarding listeners currently held by an active remote session for this device
+      // off the main thread so standalone takes ownership without port/reverse collision.
+      val activeRc = runCatching { RemoteSessionCoordinator.getSession(cleanProfile.id) }.getOrNull()
+      if (activeRc != null) {
+        val latch = CountDownLatch(1)
+        activeRc.engine.setPortForwards(emptyList()) {
+          latch.countDown()
+        }
+        runCatching { latch.await(800, TimeUnit.MILLISECONDS) }
+      }
+      val abortedBeforeDial = synchronized(lock) {
+        val cur = entries[cleanProfile.id]
+        cur !== entry || cur.closed || cur.generation != gen
+      }
+      if (abortedBeforeDial) {
+        restoreRulesToRemoteSessionIfActive(cleanProfile.id)
+        return@launch
+      }
+
       val identityDir = File(appCtx.filesDir, "ldq-tunnel").apply { mkdirs() }.absolutePath
       var startRes = dialWithInterruptRetry(cleanProfile, identityDir)
       if (startRes.isFailure) {
@@ -224,6 +232,7 @@ object StandalonePortForwardManager {
           }
         }
         if (shouldCleanup) {
+          restoreRulesToRemoteSessionIfActive(cleanProfile.id)
           publishState(appCtx)
         }
         onResult?.invoke(Result.failure(err))

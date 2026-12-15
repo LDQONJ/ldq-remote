@@ -275,6 +275,23 @@ func (a *App) teardownStandalonePortForwardSession(s *standalonePortForwardSessi
 	}
 }
 
+func (a *App) bindActiveSessionForwardHubCallback(active *activeClientSession, hub *tunnel.PortForwardHub) {
+	if a == nil || active == nil || hub == nil {
+		return
+	}
+	hub.SetOnChange(func() {
+		a.clientMu.Lock()
+		var br *viewerSessionBridge
+		if a.isActiveSessionLocked(active) {
+			br = active.viewerBridge
+		}
+		a.clientMu.Unlock()
+		if br != nil {
+			go br.SendStats(a.buildSessionViewSnapshot(active))
+		}
+	})
+}
+
 func (a *App) scheduleStandalonePortForwardEmit(s *standalonePortForwardSession) {
 	if a == nil || s == nil {
 		return
@@ -363,19 +380,30 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 		return RemoteClientSnapshot{}, err
 	}
 
-	// If a remote-control session already owns a PortForwardHub for this device, clear its
-	// active rules before standalone claims ownership so listeners and reverse ports do not
-	// collide, while preserving active.fwdHub so ownership can hand back cleanly later.
-	var prevActiveHub *tunnel.PortForwardHub
-	var prevActiveSess *tunnel.ClientSession
+	// Prefer handing off an active remote session's PortForwardHub directly so listeners
+	// stay bound uninterrupted without hitting local socket bind collisions (WSAEADDRINUSE).
+	var (
+		prevActive       *activeClientSession
+		prevActiveSess   *tunnel.ClientSession
+		fwdHub           *tunnel.PortForwardHub
+		handedFromActive bool
+	)
 	if active := a.activeClients[id]; active != nil && !active.closed {
-		prevActiveHub = active.fwdHub
+		prevActive = active
 		prevActiveSess = active.sess
+		if active.fwdHub != nil {
+			fwdHub = active.fwdHub
+			active.fwdHub = nil
+			handedFromActive = true
+		}
 	}
 
-	fwdHub := tunnel.NewPortForwardHub(profile.PortForwards)
-	if pipes := a.resolveForwardLoopPipeNames(); len(pipes) > 0 {
-		fwdHub.SetLocalPipeNames(pipes...)
+	if fwdHub == nil {
+		// Create hub with empty rules first; any fallback session listeners are cleared before binding.
+		fwdHub = tunnel.NewPortForwardHub(nil)
+		if pipes := a.resolveForwardLoopPipeNames(); len(pipes) > 0 {
+			fwdHub.SetLocalPipeNames(pipes...)
+		}
 	}
 	spf := &standalonePortForwardSession{
 		profile:     profile,
@@ -393,10 +421,48 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	}
 	a.clientMu.Unlock()
 
-	if prevActiveHub != nil {
-		_ = prevActiveHub.SetRules(nil)
-	} else if prevActiveSess != nil {
-		_, _ = prevActiveSess.SetPortForwardRules(nil)
+	if !handedFromActive {
+		if prevActiveSess != nil {
+			_, _ = prevActiveSess.SetPortForwardRules(nil)
+		}
+		if err := fwdHub.SetRules(profile.PortForwards); err != nil {
+			a.clientMu.Lock()
+			if a.standalonePortForwards[id] == spf {
+				a.detachStandalonePortForwardLocked(id)
+			}
+			a.clientMu.Unlock()
+			a.teardownStandalonePortForwardSession(spf)
+			if prevActiveSess != nil {
+				a.restorePortForwardsToRemoteSession(id)
+			}
+			return RemoteClientSnapshot{}, err
+		}
+	}
+
+	abortStart := func() {
+		var restoreBridge *viewerSessionBridge
+		var restoreView RemoteClientSessionView
+		a.clientMu.Lock()
+		if handedFromActive && prevActive != nil && !prevActive.closed &&
+			a.activeClients[id] == prevActive && prevActive.fwdHub == nil && spf.fwdHub == fwdHub {
+			prevActive.fwdHub = fwdHub
+			spf.fwdHub = nil
+			a.bindActiveSessionForwardHubCallback(prevActive, fwdHub)
+			if prevActive.viewerBridge != nil {
+				restoreBridge = prevActive.viewerBridge
+				restoreView = a.buildSessionViewForSessionLocked(prevActive)
+			}
+		}
+		if a.standalonePortForwards[id] == spf {
+			a.detachStandalonePortForwardLocked(id)
+		}
+		a.clientMu.Unlock()
+		a.teardownStandalonePortForwardSession(spf)
+		if !handedFromActive && prevActiveSess != nil {
+			a.restorePortForwardsToRemoteSession(id)
+		} else if restoreBridge != nil {
+			restoreBridge.SendStats(restoreView)
+		}
 	}
 
 	// Enrich relay pool entries consistently with ConnectRemoteHost.
@@ -418,12 +484,7 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 		}
 	}
 	if profile.TunnelServer == "" && len(profile.RelayServers) == 0 || profile.TunnelToken == "" {
-		a.clientMu.Lock()
-		if a.standalonePortForwards[id] == spf {
-			a.detachStandalonePortForwardLocked(id)
-		}
-		a.clientMu.Unlock()
-		a.teardownStandalonePortForwardSession(spf)
+		abortStart()
 		return RemoteClientSnapshot{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
 	}
 
@@ -436,12 +497,7 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	started, dialErr := dialFn(tCtx, dialCfg)
 	if dialErr != nil {
 		tunnelCancel()
-		a.clientMu.Lock()
-		if a.standalonePortForwards[id] == spf {
-			a.detachStandalonePortForwardLocked(id)
-		}
-		a.clientMu.Unlock()
-		a.teardownStandalonePortForwardSession(spf)
+		abortStart()
 		return RemoteClientSnapshot{}, dialErr
 	}
 
@@ -476,6 +532,12 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	}
 	a.clientMu.Unlock()
 
+	if handedFromActive {
+		if prevActiveSess != nil {
+			fwdHub.DetachSession(prevActiveSess)
+		}
+		_ = fwdHub.SetRules(profile.PortForwards)
+	}
 	fwdHub.AttachSession(started)
 	go a.monitorStandalonePortForward(monCtx, spf)
 	if bridgeToSync != nil {
@@ -684,6 +746,78 @@ func (a *App) restorePortForwardsToRemoteSession(profileID string) {
 	}
 }
 
+func (a *App) stopAndRestoreStandalonePortForward(s *standalonePortForwardSession, profileID string) {
+	if s == nil {
+		if profileID != "" {
+			a.restorePortForwardsToRemoteSession(profileID)
+		}
+		return
+	}
+	if profileID == "" {
+		profileID = s.profile.ID
+	}
+
+	var (
+		handedHub        *tunnel.PortForwardHub
+		oldActiveHub     *tunnel.PortForwardHub
+		prevSpfSess      *tunnel.ClientSession
+		targetActive     *activeClientSession
+		targetActiveSess *tunnel.ClientSession
+		targetRules      []tunnel.PortForwardRule
+	)
+
+	a.clientMu.Lock()
+	if !s.closed && s.fwdHub != nil && !a.hasStandalonePortForwardLocked(profileID) {
+		if active := a.activeClients[profileID]; active != nil && !active.closed && active.profile.TransportMode != TransportDirectTCP {
+			handedHub = s.fwdHub
+			s.fwdHub = nil
+			oldActiveHub = active.fwdHub
+			active.fwdHub = handedHub
+			prevSpfSess = s.sess
+			targetActive = active
+			targetActiveSess = active.sess
+			targetRules = append([]tunnel.PortForwardRule(nil), active.profile.PortForwards...)
+		}
+	}
+	a.clientMu.Unlock()
+
+	if handedHub != nil {
+		if oldActiveHub != nil {
+			oldActiveHub.Close()
+		}
+		if targetActiveSess != nil {
+			targetActiveSess.SetForwardHub(handedHub)
+		}
+		a.bindActiveSessionForwardHubCallback(targetActive, handedHub)
+		if prevSpfSess != nil {
+			handedHub.DetachSession(prevSpfSess)
+		}
+		_ = handedHub.SetRules(targetRules)
+		if targetActiveSess != nil {
+			handedHub.AttachSession(targetActiveSess)
+		}
+		a.teardownStandalonePortForwardSession(s)
+
+		a.clientMu.Lock()
+		var bridge *viewerSessionBridge
+		var activeView RemoteClientSessionView
+		if a.isActiveSessionLocked(targetActive) && targetActive.viewerBridge != nil {
+			bridge = targetActive.viewerBridge
+			activeView = a.buildSessionViewForSessionLocked(targetActive)
+		}
+		a.clientMu.Unlock()
+		if bridge != nil {
+			bridge.SendStats(activeView)
+		}
+		return
+	}
+
+	a.teardownStandalonePortForwardSession(s)
+	if profileID != "" {
+		a.restorePortForwardsToRemoteSession(profileID)
+	}
+}
+
 // StopStandalonePortForward stops the standalone port-forward tunnel for profile id
 // without disturbing any active remote desktop viewer session, and hands any active
 // port-forward rules back to an open remote-control session if one exists.
@@ -693,12 +827,7 @@ func (a *App) StopStandalonePortForward(id string) (RemoteClientSnapshot, error)
 	s := a.detachStandalonePortForwardLocked(cleanID)
 	a.clientMu.Unlock()
 
-	if s != nil {
-		a.teardownStandalonePortForwardSession(s)
-	}
-	if cleanID != "" {
-		a.restorePortForwardsToRemoteSession(cleanID)
-	}
+	a.stopAndRestoreStandalonePortForward(s, cleanID)
 	return a.GetRemoteClientSnapshot()
 }
 
@@ -717,8 +846,7 @@ func (a *App) StopAllStandalonePortForwards() (RemoteClientSnapshot, error) {
 	a.clientMu.Unlock()
 
 	for _, s := range toStop {
-		a.teardownStandalonePortForwardSession(s)
-		a.restorePortForwardsToRemoteSession(s.profile.ID)
+		a.stopAndRestoreStandalonePortForward(s, s.profile.ID)
 	}
 	return a.GetRemoteClientSnapshot()
 }

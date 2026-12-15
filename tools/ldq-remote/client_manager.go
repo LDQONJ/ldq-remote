@@ -2132,20 +2132,14 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	a.ensureActiveClientsLocked()
 	a.activeClients[sessionKeyForProfileID(active.profile.ID)] = active
 	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
+	restoreFwdOnConnect := hasStandalonePF && !a.hasStandalonePortForwardLocked(active.profile.ID) && fwdHub != nil && len(profile.PortForwards) > 0
 	a.clientMu.Unlock()
 
 	if fwdHub != nil {
-		fwdHub.SetOnChange(func() {
-			a.clientMu.Lock()
-			var br *viewerSessionBridge
-			if a.isActiveSessionLocked(active) {
-				br = active.viewerBridge
-			}
-			a.clientMu.Unlock()
-			if br != nil {
-				go br.SendStats(a.buildSessionViewSnapshot(active))
-			}
-		})
+		if restoreFwdOnConnect {
+			_ = fwdHub.SetRules(profile.PortForwards)
+		}
+		a.bindActiveSessionForwardHubCallback(active, fwdHub)
 	}
 	if fileHub != nil {
 		fileHub.SetOnTaskEvent(func(task tunnel.FileTransferTask) {

@@ -2780,13 +2780,50 @@ func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *test
 	}
 	assertForward(liveFwd2, "after-stop-p1", "h2:after-stop-p1")
 
-	// Start RC first on p1 (no standalone PF), turn ON standalone PF mid-RC, then turn OFF standalone PF mid-RC:
-	// port forwarding (both forward & reverse) must seamlessly hand back to the open RC session!
+	// Start RC first on p1 (no standalone PF) with an active TCP connection already open,
+	// turn ON standalone PF mid-RC: port forwarding must transfer cleanly without bind conflict,
+	// work immediately over standalone, survive RC disconnect, and later hand back to RC!
 	if _, err := app.ConnectRemoteHost(p1.ID); err != nil {
 		t.Fatalf("ConnectRemoteHost p1 second round: %v", err)
 	}
-	if _, err := app.StartStandalonePortForward(p1.ID); err != nil {
+	rcLiveBeforeHandoff, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p1 forward port during RC before standalone handoff: %v", err)
+	}
+	defer rcLiveBeforeHandoff.Close()
+	assertForward(rcLiveBeforeHandoff, "rc-pre-handoff", "h1:rc-pre-handoff")
+
+	midSnap, err := app.StartStandalonePortForward(p1.ID)
+	if err != nil {
 		t.Fatalf("StartStandalonePortForward p1 mid-RC: %v", err)
+	}
+	for _, view := range midSnap.StandalonePortForwards {
+		if view.ProfileID != p1.ID {
+			continue
+		}
+		for _, st := range view.PortForwardStatuses {
+			if st.Error != "" {
+				t.Fatalf("unexpected port forward rule error during mid-RC standalone handoff (%s): %s", st.RuleID, st.Error)
+			}
+		}
+	}
+	standaloneAfterHandoff, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial p1 forward port right after mid-RC standalone handoff: %v", err)
+	}
+	defer standaloneAfterHandoff.Close()
+	assertForward(standaloneAfterHandoff, "mid-rc-standalone", "h1:mid-rc-standalone")
+
+	// Disconnecting RC while standalone is ON must keep standaloneAfterHandoff working!
+	if _, err := app.DisconnectRemoteHost(p1.ID); err != nil {
+		t.Fatalf("DisconnectRemoteHost p1 with mid-RC standalone enabled: %v", err)
+	}
+	assertForward(standaloneAfterHandoff, "post-rc-disc", "h1:post-rc-disc")
+
+	// Reconnect RC, then turn OFF standalone PF mid-RC:
+	// port forwarding (both forward & reverse) must seamlessly hand back to the open RC session!
+	if _, err := app.ConnectRemoteHost(p1.ID); err != nil {
+		t.Fatalf("ConnectRemoteHost p1 third round: %v", err)
 	}
 	afterHandoffBack, err := app.StopStandalonePortForward(p1.ID)
 	if err != nil {
@@ -2795,6 +2832,11 @@ func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *test
 	if !afterHandoffBack.Session.Active || len(afterHandoffBack.StandalonePortForwards) != 1 {
 		t.Fatalf("expected active RC + p2 standalone only after handoff back, got rc=%v pf=%d",
 			afterHandoffBack.Session.Active, len(afterHandoffBack.StandalonePortForwards))
+	}
+	for _, st := range afterHandoffBack.Session.PortForwardStatuses {
+		if st.Error != "" {
+			t.Fatalf("unexpected port forward rule error after handoff back to RC (%s): %s", st.RuleID, st.Error)
+		}
 	}
 
 	rcRestoredFwd, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
