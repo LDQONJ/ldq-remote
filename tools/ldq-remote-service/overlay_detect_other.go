@@ -109,6 +109,26 @@ func collectAndroidOverlaySnapshot() OverlaySnapshot {
 	if vh.NetworkHandle == 0 && len(vh.LocalIPv4s) == 0 && len(vh.Subnets) == 0 && len(vh.HostRoutes) == 0 && len(vh.LocalIPv6s) == 0 {
 		return snap
 	}
+	if vh.HasFakeIp {
+		hasKnownMesh := false
+		for _, rawV4 := range vh.LocalIPv4s {
+			if ip := net.ParseIP(strings.TrimSpace(rawV4)); ip != nil && isCGNATRFC6598(ip) {
+				hasKnownMesh = true
+				break
+			}
+		}
+		if !hasKnownMesh {
+			for _, rawV6 := range vh.LocalIPv6s {
+				if ip := net.ParseIP(strings.TrimSpace(rawV6)); ip != nil && isTailscaleULA(ip) {
+					hasKnownMesh = true
+					break
+				}
+			}
+		}
+		if !hasKnownMesh {
+			return snap
+		}
+	}
 
 	var v4s []netip.Prefix
 	var v6s []netip.Prefix

@@ -182,6 +182,10 @@ func (p *overlayTransportPool) close() {
 
 func overlayEntryMatchScore(oi OverlayInterface, dst netip.Addr, fam string) int {
 	rawIP := net.IP(dst.AsSlice())
+	isTestLoopback := dst.IsLoopback() && hasOverlaySnapshotTestHook()
+	if !isTestLoopback && !isOverlayCandidateIP(rawIP) {
+		return 0
+	}
 	bestBits := 0
 	if addrMatch := dst.Is4(); addrMatch {
 		for _, p := range oi.IPv4s {

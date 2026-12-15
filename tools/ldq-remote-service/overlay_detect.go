@@ -71,6 +71,7 @@ type AndroidVpnHint struct {
 	LocalIPv6s      []string `json:"localIPv6s,omitempty"`
 	DnsServers      []string `json:"dnsServers,omitempty"`
 	HasDefaultRoute bool     `json:"hasDefaultRoute,omitempty"`
+	HasFakeIp       bool     `json:"hasFakeIp,omitempty"`
 }
 
 const (
@@ -684,7 +685,8 @@ func (s OverlaySnapshot) MatchTarget(ip net.IP) (*OverlayInterface, bool) {
 		return nil, false
 	}
 	rawIP := net.IP(addr.AsSlice())
-	if addr.Is4() && isFakeIPRange(rawIP) {
+	isTestLoopback := addr.IsLoopback() && hasOverlaySnapshotTestHook()
+	if !isTestLoopback && !isOverlayCandidateIP(rawIP) {
 		return nil, false
 	}
 

@@ -639,3 +639,59 @@ func TestModeRelayMonitorsAndExposesDirectAndOverlayRoutesWhileDialingRelay(t *t
 			sawRelay, sawDirect, sawDisabledP2POnly, st.CandidateStats)
 	}
 }
+
+func TestPublicIPNeverClassifiedAsOverlayThroughVpnSplitRoutes(t *testing.T) {
+	pubIP := net.ParseIP("198.51.100.99")
+	pubV6 := net.ParseIP("2001:db8::1")
+	pubAddr := &net.UDPAddr{IP: pubIP, Port: 3049}
+	pubV6Addr := &net.UDPAddr{IP: pubV6, Port: 3049}
+
+	snap := OverlaySnapshot{
+		Interfaces: []OverlayInterface{
+			{
+				Name:  "tun0",
+				Tag:   OverlayTagGeneric,
+				IPv4s: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")},
+				Routes: []OverlayRouteEntry{
+					{Prefix: netip.MustParsePrefix("198.51.100.0/24")},
+					{Prefix: netip.MustParsePrefix("198.51.100.99/32"), IsHostRoute: true},
+					{Prefix: netip.MustParsePrefix("2001:db8::/32")},
+					{Prefix: netip.MustParsePrefix("10.2.0.0/24")},
+				},
+				AndroidNetHandle: 778899,
+			},
+		},
+	}
+
+	if snap.IsOverlayIP(pubIP) {
+		t.Fatalf("public IPv4 %s must never match OverlaySnapshot even when VPN routes include its prefix", pubIP)
+	}
+	if snap.IsOverlayIP(pubV6) {
+		t.Fatalf("public IPv6 %s must never match OverlaySnapshot even when VPN routes include its prefix", pubV6)
+	}
+	if !snap.IsOverlayIP(net.ParseIP("10.2.0.102")) {
+		t.Fatalf("private overlay IP 10.2.0.102 should still match OverlaySnapshot")
+	}
+
+	if got := classifyDirectCandidateKindWithSnapshot(RouteP2PV4, pubAddr, nil, snap); got != RouteP2PV4 {
+		t.Fatalf("expected public IPv4 classified as %s, got %s", RouteP2PV4, got)
+	}
+	if got := classifyDirectCandidateKindWithSnapshot(RouteOverlayV4, pubAddr, nil, snap); got != RouteP2PV4 {
+		t.Fatalf("expected stale overlay-v4 on public IPv4 downgraded to %s, got %s", RouteP2PV4, got)
+	}
+	if got := classifyDirectCandidateKindWithSnapshot(RouteOverlayV6, pubV6Addr, nil, snap); got != RouteP2PV6 {
+		t.Fatalf("expected stale overlay-v6 on global IPv6 downgraded to %s, got %s", RouteP2PV6, got)
+	}
+
+	pool := &overlayTransportPool{
+		entries: []overlayInterfaceTransport{
+			{iface: snap.Interfaces[0], ds: &dualStackTransport{}},
+		},
+	}
+	if sc := overlayEntryMatchScore(snap.Interfaces[0], netip.MustParseAddr("198.51.100.99"), "v4"); sc != 0 {
+		t.Fatalf("expected 0 overlay score for public IPv4, got %d", sc)
+	}
+	if tr := pool.transportForTarget(pubAddr, RouteOverlayV4); tr != nil {
+		t.Fatalf("public IPv4 must never select overlay transport pool even with AndroidNetHandle")
+	}
+}

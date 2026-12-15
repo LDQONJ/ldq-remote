@@ -84,7 +84,33 @@ class AndroidVpnNetworkHelperTest {
     assertEquals(listOf("10.126.126.3"), hint.localIPv4s)
     assertEquals(listOf("10.126.126.0/24"), hint.subnets)
     assertFalse(hint.hasDefaultRoute)
+    assertFalse(hint.hasFakeIp)
     assertEquals("{}", VpnNetworkHint().toJson())
+  }
+
+  @Test
+  fun dropsPublicBypassRoutesAndFlagsProxyFakeIpVpn() {
+    val hint = AndroidVpnNetworkHelper.extractVpnNetworkHint(
+      networkHandle = 556677L,
+      interfaceName = "tun0",
+      ipv4Inputs = listOf(
+        WifiAddressInput(InetAddress.getByName("172.19.0.1") as Inet4Address, 30),
+      ),
+      routes = listOf(
+        VpnRouteInput(InetAddress.getByName("198.51.100.0"), 24, isDefaultRoute = false),
+        VpnRouteInput(InetAddress.getByName("198.51.100.99"), 32, isDefaultRoute = false),
+        VpnRouteInput(InetAddress.getByName("2001:db8::"), 32, isDefaultRoute = false),
+        VpnRouteInput(InetAddress.getByName("10.2.0.0"), 24, isDefaultRoute = false),
+      ),
+      dnsAddresses = listOf(
+        InetAddress.getByName("198.18.0.2"),
+      ),
+    )
+
+    assertEquals(listOf("172.19.0.0/30", "10.2.0.0/24"), hint.subnets)
+    assertTrue(hint.hostRoutes.isEmpty())
+    assertTrue(hint.hasFakeIp)
+    assertTrue(hint.toJson().contains(""""hasFakeIp":true"""))
   }
 
   @Test

@@ -764,7 +764,7 @@ func TestClassifyPairRouteKind(t *testing.T) {
 		{name: "vLAN easytier IP", addr: "10.2.0.101:58178", want: "vLAN"},
 		{name: "vLAN tailscale CGNAT", addr: "100.64.1.2:58178", want: "vLAN"},
 		{name: "lan IPv4", addr: "192.168.1.20:58178", want: "lan"},
-		{name: "public P2P IPv4", addr: "183.17.125.99:3864", want: "p2p"},
+		{name: "public P2P IPv4", addr: "198.51.100.99:3864", want: "p2p"},
 	}
 	for _, tc := range cases {
 		ua, err := net.ResolveUDPAddr("udp", tc.addr)

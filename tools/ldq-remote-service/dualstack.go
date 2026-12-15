@@ -366,7 +366,11 @@ func classifyDirectCandidateKindWithSnapshot(rawKind string, addr *net.UDPAddr, 
 	if isRelayRoute(rawKind) {
 		return rawKind
 	}
-	if isOverlayRoute(rawKind) || isCGNATRFC6598(norm.IP) || isTailscaleULA(norm.IP) {
+	isAllowedOverlay := isOverlayCandidateIP(norm.IP) || (norm.IP.IsLoopback() && hasOverlaySnapshotTestHook())
+	if isOverlayRoute(rawKind) && !isAllowedOverlay {
+		rawKind = ""
+	}
+	if (isOverlayRoute(rawKind) && isAllowedOverlay) || isCGNATRFC6598(norm.IP) || isTailscaleULA(norm.IP) {
 		if addrFamily(norm) == "v6" {
 			return RouteOverlayV6
 		}

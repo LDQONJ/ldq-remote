@@ -32,6 +32,7 @@ data class VpnNetworkHint(
   val localIPv6s: List<String> = emptyList(),
   val dnsServers: List<String> = emptyList(),
   val hasDefaultRoute: Boolean = false,
+  val hasFakeIp: Boolean = false,
 ) {
   fun toJson(): String {
     if (
@@ -42,7 +43,8 @@ data class VpnNetworkHint(
       hostRoutes.isEmpty() &&
       localIPv6s.isEmpty() &&
       dnsServers.isEmpty() &&
-      !hasDefaultRoute
+      !hasDefaultRoute &&
+      !hasFakeIp
     ) {
       return "{}"
     }
@@ -79,6 +81,9 @@ data class VpnNetworkHint(
       }
       if (hasDefaultRoute) {
         append(",\"hasDefaultRoute\":true")
+      }
+      if (hasFakeIp) {
+        append(",\"hasFakeIp\":true")
       }
       append('}')
     }
@@ -467,12 +472,16 @@ object AndroidVpnNetworkHelper {
     val localIPv6s = LinkedHashSet<String>()
     val dnsServers = LinkedHashSet<String>()
     var hasDefaultRoute = false
+    var hasFakeIp = false
 
     for (input in ipv4Inputs) {
+      if (isFakeIpV4(input.ipv4Address)) {
+        hasFakeIp = true
+      }
       if (!AndroidWifiNetworkHelper.isUsableLanIPv4(input.ipv4Address)) continue
       val host = input.ipv4Address.hostAddress ?: continue
       localIPv4s.add(host)
-      if (input.prefixLength in 2..30) {
+      if (input.prefixLength in 2..30 && isOverlayCandidateRouteIPv4(input.ipv4Address)) {
         AndroidWifiNetworkHelper.computeNetworkCidr(input.ipv4Address, input.prefixLength)?.let { subnets.add(it) }
       }
     }
@@ -490,8 +499,11 @@ object AndroidVpnNetworkHelper {
       }
       when (addr) {
         is Inet4Address -> {
+          if (isFakeIpV4(addr)) {
+            hasFakeIp = true
+          }
           if (route.prefixLength <= 1) continue
-          if (!AndroidWifiNetworkHelper.isUsableLanIPv4(addr)) continue
+          if (!isOverlayCandidateRouteIPv4(addr)) continue
           if (route.prefixLength == 32) {
             addr.hostAddress?.takeIf { it.isNotBlank() }?.let { hostRoutes.add(it) }
           } else if (route.prefixLength in 2..30) {
@@ -500,7 +512,7 @@ object AndroidVpnNetworkHelper {
         }
         is Inet6Address -> {
           if (route.prefixLength <= 1) continue
-          if (!isUsableVpnIPv6(addr)) continue
+          if (!isUniqueLocalV6(addr)) continue
           if (route.prefixLength == 128) {
             cleanIPv6String(addr)?.let { hostRoutes.add(it) }
           } else if (route.prefixLength in 2..127) {
@@ -513,6 +525,9 @@ object AndroidVpnNetworkHelper {
     for (dns in dnsAddresses) {
       when (dns) {
         is Inet4Address -> {
+          if (isFakeIpV4(dns)) {
+            hasFakeIp = true
+          }
           if (AndroidWifiNetworkHelper.isUsableLanIPv4(dns)) {
             dns.hostAddress?.takeIf { it.isNotBlank() }?.let { dnsServers.add(it) }
           }
@@ -534,7 +549,24 @@ object AndroidVpnNetworkHelper {
       localIPv6s = localIPv6s.toList(),
       dnsServers = dnsServers.toList(),
       hasDefaultRoute = hasDefaultRoute,
+      hasFakeIp = hasFakeIp,
     )
+  }
+
+  internal fun isOverlayCandidateRouteIPv4(ip: Inet4Address): Boolean {
+    if (!AndroidWifiNetworkHelper.isUsableLanIPv4(ip)) return false
+    if (ip.isSiteLocalAddress) return true
+    val b = ip.address
+    val b0 = b[0].toInt() and 0xFF
+    val b1 = b[1].toInt() and 0xFF
+    return b0 == 100 && (b1 and 0xC0) == 64
+  }
+
+  internal fun isUniqueLocalV6(ip: Inet6Address): Boolean {
+    if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isMulticastAddress || ip.isAnyLocalAddress || ip.isSiteLocalAddress) {
+      return false
+    }
+    return (ip.address[0].toInt() and 0xFE) == 0xFC
   }
 
   internal fun isFakeIpV4(ip: Inet4Address): Boolean {
