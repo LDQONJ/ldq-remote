@@ -22,7 +22,7 @@
 
 ### 快速上手
 
-1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包。
+1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.3)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.3)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.1)**。
 2. **Windows 被控端**：首次安装启动时自动配置服务并运行。
 3. **macOS 被控端**：需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
 3. **Android 被控端**：需要授予 **无障碍服务** 等系统权限。
@@ -70,15 +70,18 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remot
 
 ---
 
-### 核心功能
+### 功能亮点
 
-- **多平台支持**：提供安卓客户端、Windows 客户端/被控端、macOS 客户端/被控端、Linux 中转服务端。
+- **多平台支持**：提供安卓客户端、Windows 客户端、macOS 客户端以及 Linux 中转服务端，三个客户端均可互相远程操作。
 - **双模式远控**：支持串流模式与RDP模式。
 - **快捷配对**: 可通过二维码或者配对码一键完成配对。
-- **全键盘按键拦截**: 安卓端与windows端均支持远控时接管所有快捷键，不会触发主控端快捷键。
+- **全键盘按键拦截**: 远控时接管所有快捷键，不会触发主控端快捷键。
 - **安卓端沉浸式鼠标**: 安卓端连接物理鼠标远控时鼠标指针不会触发系统手势。
 - **安卓端全屏触控板**: 简单好用的手势即可实现各种鼠标操作。
+- **安卓端 Windows 原生触控**: 还原 Windows 上原生的触控手势。
+- **安卓端 Windows 原生手写笔**: 支持安卓手写笔，可实现悬停、压感、侧键橡皮擦等功能。
 - **自动解锁与锁定**: 连接时可自动输入密码解锁windows（密码本地加密存储），断开连接时自动锁定windows。
+- **多显示器支持**: 远控时可随时切换显示其他显示器画面。
 - **隐私屏**: 远控时关闭被控端物理显示器。
 - **无线副屏**: 安卓设备可以作为windows的扩展副屏使用。
 - **悬浮小窗**: 安卓端可切换为小窗模式，支持屏幕边缘贴靠，双击缩放。
