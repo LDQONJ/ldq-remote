@@ -129,6 +129,7 @@ class VirtualDisplayManager {
 
   bool is_active() const { return vdd_index_ >= 0; }
   bool is_fallback_active() const { return fallback_active_; }
+  bool has_fallback_virtual_display() const;
   bool is_privacy_active() const { return privacy_active_; }
   bool is_extend_active() const { return extend_active_; }
   bool is_primary_active() const;

@@ -168,6 +168,23 @@ bool is_gdi_device_mtt_vdd(const std::wstring& gdi_dev) {
   return false;
 }
 
+bool is_mtt_or_generic_virtual_target_info(
+    const DISPLAYCONFIG_TARGET_DEVICE_NAME& tname,
+    bool* out_is_mtt_vdd = nullptr) {
+  if (out_is_mtt_vdd) *out_is_mtt_vdd = false;
+  const bool is_mtt = is_mtt_vdd_text(tname.monitorFriendlyDeviceName) ||
+                      is_mtt_vdd_text(tname.monitorDevicePath);
+  if (out_is_mtt_vdd && is_mtt) {
+    *out_is_mtt_vdd = true;
+  }
+  return is_mtt ||
+         wcs_icontains(tname.monitorFriendlyDeviceName, L"VirtualDisplay") ||
+         wcs_icontains(tname.monitorFriendlyDeviceName, L"Indirect Display") ||
+         wcs_icontains(tname.monitorFriendlyDeviceName, L"IddSample") ||
+         wcs_icontains(tname.monitorFriendlyDeviceName, L"USBMMIDD") ||
+         wcs_icontains(tname.monitorDevicePath, L"Idd");
+}
+
 bool is_mtt_or_generic_virtual_target(LUID adapter_id, UINT32 target_id, bool* out_is_mtt_vdd = nullptr) {
   if (out_is_mtt_vdd) *out_is_mtt_vdd = false;
   DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
@@ -181,17 +198,40 @@ bool is_mtt_or_generic_virtual_target(LUID adapter_id, UINT32 target_id, bool* o
   if (is_parsec_target(adapter_id, target_id)) {
     return false;
   }
-  const bool is_mtt = is_mtt_vdd_text(tname.monitorFriendlyDeviceName) ||
-                      is_mtt_vdd_text(tname.monitorDevicePath);
-  if (out_is_mtt_vdd && is_mtt) {
-    *out_is_mtt_vdd = true;
+  return is_mtt_or_generic_virtual_target_info(tname, out_is_mtt_vdd);
+}
+
+bool is_non_parsec_virtual_target(
+    LUID adapter_id,
+    UINT32 target_id,
+    const std::wstring& gdi_dev = std::wstring()) {
+  if (is_mtt_or_generic_virtual_target(adapter_id, target_id, nullptr)) {
+    return true;
   }
-  return is_mtt ||
-         wcs_icontains(tname.monitorFriendlyDeviceName, L"VirtualDisplay") ||
-         wcs_icontains(tname.monitorFriendlyDeviceName, L"Indirect Display") ||
-         wcs_icontains(tname.monitorFriendlyDeviceName, L"IddSample") ||
-         wcs_icontains(tname.monitorFriendlyDeviceName, L"USBMMIDD") ||
-         wcs_icontains(tname.monitorDevicePath, L"Idd");
+  return !gdi_dev.empty() && is_gdi_device_mtt_vdd(gdi_dev);
+}
+
+bool is_virtual_display_target(
+    LUID adapter_id,
+    UINT32 target_id,
+    const std::wstring& gdi_dev = std::wstring()) {
+  if (is_parsec_target(adapter_id, target_id)) {
+    return true;
+  }
+  return is_non_parsec_virtual_target(adapter_id, target_id, gdi_dev);
+}
+
+bool has_parsec_target_in_paths(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths) {
+  for (const auto& p : paths) {
+    if (is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool should_use_canonical_vdd_id(bool is_parsec, bool is_virtual, bool has_parsec) {
+  return is_parsec || (is_virtual && !has_parsec);
 }
 
 struct DisplayModeEntry {
@@ -309,6 +349,41 @@ bool should_replug_vdd_for_mode_change(
   return !exact_res_enumerated && driver_ready;
 }
 
+bool is_standard_mtt_vdd_resolution(uint32_t w, uint32_t h) {
+  static constexpr std::pair<uint32_t, uint32_t> kStandard[] = {
+      {800, 600},
+      {1280, 720},
+      {1366, 768},
+      {1440, 900},
+      {1920, 1080},
+      {1920, 1200},
+      {2560, 1440},
+      {3840, 2160},
+  };
+  for (const auto& s : kStandard) {
+    if (s.first == w && s.second == h) return true;
+  }
+  return false;
+}
+
+bool parse_mtt_xml_uint_tag(const std::string& block, const char* tag, uint32_t& out) {
+  const std::string open = std::string("<") + tag + ">";
+  const std::string close = std::string("</") + tag + ">";
+  const size_t p1 = block.find(open);
+  if (p1 == std::string::npos) return false;
+  const size_t p2 = block.find(close, p1 + open.size());
+  if (p2 == std::string::npos) return false;
+  const std::string num = block.substr(p1 + open.size(), p2 - (p1 + open.size()));
+  if (num.empty()) return false;
+  uint64_t val = 0;
+  for (char ch : num) {
+    if (ch < '0' || ch > '9') return false;
+    val = val * 10 + static_cast<uint64_t>(ch - '0');
+  }
+  out = static_cast<uint32_t>(val);
+  return true;
+}
+
 bool upsert_mtt_vdd_xml_resolution(
     const std::string& xml,
     uint32_t req_w,
@@ -321,19 +396,60 @@ bool upsert_mtt_vdd_xml_resolution(
   const std::string needle_w = "<width>" + std::to_string(req_w) + "</width>";
   const std::string needle_h = "<height>" + std::to_string(req_h) + "</height>";
 
+  size_t g_rates = 0;
+  for (size_t gp = 0; (gp = xml.find("<g_refresh_rate>", gp)) != std::string::npos; gp += 16) {
+    ++g_rates;
+  }
+  // Windows IddCxMonitorArrival rejects monitors whose target mode count exceeds ~160 (STATUS_NOT_SUPPORTED).
+  // Keep total <resolution> blocks bounded so (entries * (global_rates + 1)) stays comfortably below 140.
+  const size_t max_entries = std::clamp<size_t>(140 / std::max<size_t>(1, g_rates + 1), 8, 20);
+
+  struct XmlResSpan {
+    size_t start = 0;
+    size_t end = 0;
+    bool standard = false;
+  };
+  std::vector<XmlResSpan> existing;
   size_t pos = 0;
   while ((pos = xml.find("<resolution>", pos)) != std::string::npos) {
     const size_t end_pos = xml.find("</resolution>", pos);
     if (end_pos == std::string::npos) break;
+    const size_t full_end = end_pos + 13;
     const std::string block = xml.substr(pos, end_pos - pos);
     if (block.find(needle_w) != std::string::npos && block.find(needle_h) != std::string::npos) {
       out_xml = xml;
       return true;
     }
-    pos = end_pos + 13;
+    uint32_t bw = 0, bh = 0;
+    const bool is_std = parse_mtt_xml_uint_tag(block, "width", bw) &&
+                        parse_mtt_xml_uint_tag(block, "height", bh) &&
+                        is_standard_mtt_vdd_resolution(bw, bh);
+    existing.push_back(XmlResSpan{pos, full_end, is_std});
+    pos = full_end;
   }
 
-  const size_t close_tag = xml.find("</resolutions>");
+  std::string working = xml;
+  if (existing.size() >= max_entries) {
+    size_t need_remove = existing.size() - max_entries + 1;
+    std::vector<std::pair<size_t, size_t>> remove_spans;
+    for (const auto& sp : existing) {
+      if (need_remove == 0) break;
+      if (!sp.standard) {
+        size_t s = sp.start;
+        while (s > 0 && (working[s - 1] == ' ' || working[s - 1] == '\t')) --s;
+        size_t e = sp.end;
+        if (e < working.size() && working[e] == '\r') ++e;
+        if (e < working.size() && working[e] == '\n') ++e;
+        remove_spans.push_back({s, e});
+        --need_remove;
+      }
+    }
+    for (auto it = remove_spans.rbegin(); it != remove_spans.rend(); ++it) {
+      working.erase(it->first, it->second - it->first);
+    }
+  }
+
+  const size_t close_tag = working.find("</resolutions>");
   if (close_tag == std::string::npos) {
     return false;
   }
@@ -344,7 +460,7 @@ bool upsert_mtt_vdd_xml_resolution(
       "            <height>" + std::to_string(req_h) + "</height>\r\n"
       "            <refresh_rate>" + std::to_string(hz) + "</refresh_rate>\r\n"
       "        </resolution>\r\n";
-  out_xml = xml.substr(0, close_tag) + entry + xml.substr(close_tag);
+  out_xml = working.substr(0, close_tag) + entry + working.substr(close_tag);
   out_modified = true;
   return true;
 }
@@ -2917,6 +3033,13 @@ int VirtualDisplayManager::run_extend_position_self_test() {
   return 0;
 }
 
+namespace {
+std::string build_stable_display_id_from_path(
+    const DISPLAYCONFIG_PATH_INFO& p,
+    const DISPLAYCONFIG_TARGET_DEVICE_NAME* tname,
+    bool is_virtual);
+}  // namespace
+
 int VirtualDisplayManager::run_vdd_restore_self_test() {
   auto make_path = [](UINT32 src_id, UINT32 src_mode, UINT32 tgt_id, UINT32 tgt_mode,
                       DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech,
@@ -3082,12 +3205,60 @@ int VirtualDisplayManager::run_vdd_restore_self_test() {
     std::fprintf(stderr, "[vdd-restore-test] FAILED: XML resolution insertion mismatch\n");
     return 1;
   }
+  {
+    // Exceeding IddCx's target-mode budget with 6 global refresh rates should evict oldest non-standard entries.
+    std::string crowded = "<vdd_settings><global>";
+    for (int i = 0; i < 6; ++i) crowded += "<g_refresh_rate>60</g_refresh_rate>";
+    crowded += "</global><resolutions><resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>";
+    for (int i = 0; i < 19; ++i) {
+      crowded += "<resolution><width>" + std::to_string(1000 + i * 2) + "</width><height>900</height><refresh_rate>60</refresh_rate></resolution>";
+    }
+    crowded += "</resolutions></vdd_settings>";
+    if (!upsert_mtt_vdd_xml_resolution(crowded, 3088, 1440, 60, out_xml, mod) || !mod ||
+        out_xml.find("<width>1920</width>") == std::string::npos ||
+        out_xml.find("<width>1000</width>") != std::string::npos ||
+        out_xml.find("<width>3088</width>") == std::string::npos) {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: crowded MttVDD XML eviction mismatch\n");
+      return 1;
+    }
+  }
   if (!is_mtt_vdd_text(L"Generic Monitor (VDD by MTT)") ||
       !is_mtt_vdd_text(L"\\\\?\\DISPLAY#MTT1337#1&28a6823a&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") ||
       !is_mtt_vdd_text(L"Virtual Display Driver") ||
       is_mtt_vdd_text(L"DELL U2723QE")) {
     std::fprintf(stderr, "[vdd-restore-test] FAILED: MttVDD identifier match mismatch\n");
     return 1;
+  }
+  {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME mtt_tn{};
+    std::wcscpy(mtt_tn.monitorFriendlyDeviceName, L"Generic Monitor (VDD by MTT)");
+    std::wcscpy(mtt_tn.monitorDevicePath, L"\\\\?\\DISPLAY#MTT1337#1&28a6823a&0&UID256#{e6f07b5f}");
+    bool mtt_flag = false;
+    if (!is_mtt_or_generic_virtual_target_info(mtt_tn, &mtt_flag) || !mtt_flag) {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: MttVDD target info should classify as virtual\n");
+      return 1;
+    }
+    DISPLAYCONFIG_TARGET_DEVICE_NAME idd_tn{};
+    std::wcscpy(idd_tn.monitorFriendlyDeviceName, L"Indirect Display Driver");
+    if (!is_mtt_or_generic_virtual_target_info(idd_tn, &mtt_flag) || mtt_flag) {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: generic indirect display target classification mismatch\n");
+      return 1;
+    }
+    DISPLAYCONFIG_TARGET_DEVICE_NAME phys_tn{};
+    std::wcscpy(phys_tn.monitorFriendlyDeviceName, L"DELL U2723QE");
+    std::wcscpy(phys_tn.monitorDevicePath, L"\\\\?\\DISPLAY#DELA1D2#5&1234&0&UID4352#{e6f07b5f}");
+    if (is_mtt_or_generic_virtual_target_info(phys_tn, &mtt_flag) || mtt_flag) {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: physical monitor should not classify as virtual\n");
+      return 1;
+    }
+    DISPLAYCONFIG_PATH_INFO dummy_p{};
+    if (build_stable_display_id_from_path(dummy_p, &mtt_tn, should_use_canonical_vdd_id(false, true, false)) != "vdd" ||
+        build_stable_display_id_from_path(dummy_p, &mtt_tn, should_use_canonical_vdd_id(false, true, true)) == "vdd" ||
+        build_stable_display_id_from_path(dummy_p, &mtt_tn, should_use_canonical_vdd_id(true, true, true)) != "vdd" ||
+        build_stable_display_id_from_path(dummy_p, &phys_tn, should_use_canonical_vdd_id(false, false, false)) == "vdd") {
+      std::fprintf(stderr, "[vdd-restore-test] FAILED: canonical VDD display ID decision mismatch\n");
+      return 1;
+    }
   }
   if (!should_replug_vdd_for_mode_change(false, false, true) ||
       !should_replug_vdd_for_mode_change(true, false, true) ||
@@ -3786,11 +3957,12 @@ bool VirtualDisplayManager::restore_physical_override_backup_if_present() {
 
     std::wstring matched_gdi;
     for (const auto& p : paths) {
-      bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+      std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      if (is_virtual_display_target(p.targetInfo.adapterId, p.targetInfo.id, gdi)) continue;
       DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
       const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
-      if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt) == disp_id) {
-        matched_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, false) == disp_id) {
+        matched_gdi = gdi;
         adapter = p.sourceInfo.adapterId;
         source_id = p.sourceInfo.id;
         break;
@@ -3829,15 +4001,17 @@ std::vector<HostDisplayDescriptor> VirtualDisplayManager::enumerate_displays(boo
     return out;
   }
 
+  const bool has_parsec = has_parsec_target_in_paths(paths);
   std::set<std::wstring> seen_gdi;
   int phys_idx = 0;
   for (const auto& p : paths) {
-    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (gdi.empty()) continue;
+    const bool is_parsec = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    const bool is_virt = is_parsec || is_non_parsec_virtual_target(p.targetInfo.adapterId, p.targetInfo.id, gdi);
     if (hide_physical_for_privacy && !is_virt) {
       continue;
     }
-    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
-    if (gdi.empty()) continue;
     std::wstring gdi_lower = gdi;
     std::transform(gdi_lower.begin(), gdi_lower.end(), gdi_lower.begin(), ::towlower);
     if (!seen_gdi.insert(gdi_lower).second) {
@@ -3855,8 +4029,9 @@ std::vector<HostDisplayDescriptor> VirtualDisplayManager::enumerate_displays(boo
     const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
     if (!is_virt) ++phys_idx;
 
+    const bool use_vdd_id = should_use_canonical_vdd_id(is_parsec, is_virt, has_parsec);
     HostDisplayDescriptor d{};
-    d.id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+    d.id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, use_vdd_id);
     d.gdi_device = gdi;
     d.name = resolve_friendly_display_name(has_tn ? &tname : nullptr, gdi, is_virt, phys_idx);
     d.is_virtual = is_virt;
@@ -3896,19 +4071,43 @@ std::vector<HostDisplayDescriptor> VirtualDisplayManager::enumerate_displays(boo
     return a.pos_y < b.pos_y;
   });
 
-  // Disambiguate duplicate physical monitor names (e.g. two identical models).
+  // Disambiguate duplicate display names (e.g. identical monitor models or multiple virtual displays).
   std::map<std::string, int> name_counts;
   for (const auto& d : out) {
-    if (!d.is_virtual) name_counts[d.name]++;
+    name_counts[d.name]++;
   }
   std::map<std::string, int> name_seen;
   for (auto& d : out) {
-    if (!d.is_virtual && name_counts[d.name] > 1) {
+    if (name_counts[d.name] > 1) {
       int idx = ++name_seen[d.name];
       d.name += " (" + std::to_string(idx) + ")";
     }
   }
   return out;
+}
+
+bool VirtualDisplayManager::has_fallback_virtual_display() const {
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
+    for (const auto& p : paths) {
+      std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      if (is_non_parsec_virtual_target(p.targetInfo.adapterId, p.targetInfo.id, gdi)) {
+        return true;
+      }
+    }
+  }
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  for (DWORD idx = 0; ::EnumDisplayDevicesW(nullptr, idx, &dd, 0); ++idx) {
+    if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 &&
+        is_gdi_device_mtt_vdd(dd.DeviceName)) {
+      return true;
+    }
+    dd = {};
+    dd.cb = sizeof(dd);
+  }
+  return false;
 }
 
 bool VirtualDisplayManager::resolve_display_gdi(
@@ -3930,18 +4129,20 @@ bool VirtualDisplayManager::resolve_display_gdi(
   if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
     return false;
   }
+  const bool has_parsec = has_parsec_target_in_paths(paths);
   for (const auto& p : paths) {
-    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (gdi.empty()) continue;
+    const bool is_parsec = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+    const bool is_virt = is_parsec || is_non_parsec_virtual_target(p.targetInfo.adapterId, p.targetInfo.id, gdi);
     DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
     const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
-    std::string id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+    const bool use_vdd_id = should_use_canonical_vdd_id(is_parsec, is_virt, has_parsec);
+    std::string id = build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, use_vdd_id);
     if (id == display_id) {
-      std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
-      if (!gdi.empty()) {
-        out_gdi = gdi;
-        if (out_is_virtual) *out_is_virtual = is_virt;
-        return true;
-      }
+      out_gdi = gdi;
+      if (out_is_virtual) *out_is_virtual = is_virt;
+      return true;
     }
   }
   return false;
@@ -3957,13 +4158,16 @@ std::string VirtualDisplayManager::resolve_display_id_for_gdi(const std::wstring
   if (!query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, paths, modes)) {
     return {};
   }
+  const bool has_parsec = has_parsec_target_in_paths(paths);
   for (const auto& p : paths) {
     std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
     if (_wcsicmp(gdi.c_str(), gdi_device.c_str()) == 0) {
-      const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+      const bool is_parsec = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+      const bool is_virt = is_parsec || is_non_parsec_virtual_target(p.targetInfo.adapterId, p.targetInfo.id, gdi);
       DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
       const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
-      return build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, is_virt);
+      const bool use_vdd_id = should_use_canonical_vdd_id(is_parsec, is_virt, has_parsec);
+      return build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, use_vdd_id);
     }
   }
   return {};
@@ -4129,13 +4333,13 @@ bool VirtualDisplayManager::apply_physical_display_scale(const std::string& disp
   const DISPLAYCONFIG_PATH_INFO* target_path = nullptr;
   std::wstring matched_gdi;
   for (const auto& p : paths) {
-    const bool is_virt = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
-    if (is_virt) continue;
+    std::wstring gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+    if (is_virtual_display_target(p.targetInfo.adapterId, p.targetInfo.id, gdi)) continue;
     DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
     const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
     if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, false) == display_id) {
       target_path = &p;
-      matched_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      matched_gdi = gdi;
       break;
     }
   }
@@ -4227,11 +4431,11 @@ void VirtualDisplayManager::restore_all_physical_overrides() {
     LUID adapter = ov.saved_adapter;
     UINT32 source_id = ov.saved_source_id;
     for (const auto& p : paths) {
-      if (is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+      std::wstring live_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+      if (is_virtual_display_target(p.targetInfo.adapterId, p.targetInfo.id, live_gdi)) continue;
       DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
       const bool has_tn = query_target_device_name_info(p.targetInfo.adapterId, p.targetInfo.id, tname);
       if (build_stable_display_id_from_path(p, has_tn ? &tname : nullptr, false) == ov.display_id) {
-        std::wstring live_gdi = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
         if (!live_gdi.empty()) gdi = live_gdi;
         adapter = p.sourceInfo.adapterId;
         source_id = p.sourceInfo.id;

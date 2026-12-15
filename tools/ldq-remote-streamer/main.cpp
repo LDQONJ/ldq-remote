@@ -976,6 +976,17 @@ bool should_reinit_on_video_config_msg(
   return (nvdd && vdd_active) || explicit_non_audio_scale_reapply;
 }
 
+bool should_use_fallback_vdd_for_cfg(const StreamConfig& cfg, bool has_fallback_virtual_display) {
+  if (!cfg.use_vdd || cfg.extend_display) {
+    return false;
+  }
+  if (!cfg.has_display_select) {
+    return true;
+  }
+  return has_fallback_virtual_display &&
+         (cfg.privacy_screen || cfg.selected_display_id.empty() || cfg.selected_display_id == "vdd");
+}
+
 void apply_video_config_msg(SessionShared& s, const uint8_t* payload, size_t len) {
   if (len < 7) return;
   uint16_t w = read_u16be(payload + 0);
@@ -1384,6 +1395,18 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         out_id = "vdd";
         out_gdi = vdd_mgr.gdi_device();
         out_is_vdd = true;
+      } else if (!cfg.extend_display && vdd_mgr.is_fallback_active() && !vdd_mgr.active_gdi_device().empty()) {
+        out_id = "vdd";
+        out_gdi = vdd_mgr.active_gdi_device();
+        out_is_vdd = true;
+      } else if (!cfg.extend_display) {
+        std::wstring gdi;
+        bool is_v = false;
+        if (vdd_mgr.resolve_display_gdi("vdd", gdi, &is_v)) {
+          out_id = "vdd";
+          out_gdi = gdi;
+          out_is_vdd = true;
+        }
       }
       return;
     }
@@ -1395,11 +1418,25 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
           out_is_vdd = true;
           return;
         }
+        if (vdd_mgr.is_fallback_active() && !vdd_mgr.active_gdi_device().empty()) {
+          out_id = "vdd";
+          out_gdi = vdd_mgr.active_gdi_device();
+          out_is_vdd = true;
+          return;
+        }
+        std::wstring gdi;
+        bool is_v = false;
+        if (vdd_mgr.resolve_display_gdi("vdd", gdi, &is_v)) {
+          out_id = "vdd";
+          out_gdi = gdi;
+          out_is_vdd = true;
+          return;
+        }
       } else {
         std::wstring gdi;
         bool is_v = false;
         if (vdd_mgr.resolve_display_gdi(cfg.selected_display_id, gdi, &is_v) &&
-            (!is_v || vdd_mgr.is_active())) {
+            (!is_v || vdd_mgr.is_active() || vdd_mgr.is_fallback_active() || vdd_mgr.has_fallback_virtual_display())) {
           out_id = cfg.selected_display_id;
           out_gdi = gdi;
           out_is_vdd = is_v;
@@ -1413,7 +1450,23 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       out_is_vdd = true;
       return;
     }
+    if (cfg.use_vdd && vdd_mgr.is_fallback_active() && !vdd_mgr.active_gdi_device().empty()) {
+      out_id = "vdd";
+      out_gdi = vdd_mgr.active_gdi_device();
+      out_is_vdd = true;
+      return;
+    }
     auto list = vdd_mgr.enumerate_displays(false);
+    if (cfg.use_vdd) {
+      for (const auto& d : list) {
+        if (d.is_virtual) {
+          out_id = d.id;
+          out_gdi = d.gdi_device;
+          out_is_vdd = true;
+          return;
+        }
+      }
+    }
     for (const auto& d : list) {
       if (!d.is_virtual && d.is_primary) {
         out_id = d.id;
@@ -1427,6 +1480,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         out_gdi = d.gdi_device;
         return;
       }
+    }
+    if (!list.empty()) {
+      out_id = list.front().id;
+      out_gdi = list.front().gdi_device;
+      out_is_vdd = list.front().is_virtual;
     }
   };
 
@@ -1468,7 +1526,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       }
     } else if (active_cfg.extend_display) {
       std::fprintf(stderr, "[extend] ParsecVDA unavailable; skipping fallback resize to preserve physical monitors\n");
-    } else if (!active_cfg.has_display_select) {
+    } else if (should_use_fallback_vdd_for_cfg(active_cfg, vdd_mgr.has_fallback_virtual_display())) {
       bool fb_changed = false;
       bool fb_ok = vdd_mgr.is_fallback_active()
                        ? vdd_mgr.reconfigure_fallback(active_cfg.width, active_cfg.height, active_cfg.fps, vdd_gdi, vdd_rect, &fb_changed)
@@ -1790,7 +1848,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                            next_cfg.height != active_cfg.height ||
                            next_cfg.fps != active_cfg.fps ||
                            active_res_drifted)) ||
-                         (next_cfg.use_vdd && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
+                         (vdd_mgr.is_fallback_active() && next_wants_physical) ||
+                         (next_cfg.use_vdd && !next_wants_physical && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
       bool cap_ok = false;
       if (vdd_changed || do_display_select) {
         std::wstring next_gdi;
@@ -1816,13 +1875,16 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
               vdd_pending_activate = false;
               fallback_pending_resize = false;
               std::fprintf(stderr, "[extend] ParsecVDA unavailable during reinit; keeping physical monitors intact\n");
-            } else if (!next_cfg.has_display_select) {
+            } else if (should_use_fallback_vdd_for_cfg(next_cfg, vdd_mgr.has_fallback_virtual_display())) {
               vdd_pending_activate = false;
               bool fb_changed = false;
               bool fb_ok = vdd_mgr.is_fallback_active()
                                ? vdd_mgr.reconfigure_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed)
                                : vdd_mgr.activate_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed);
               fallback_pending_resize = !fb_ok && !VirtualDisplayManager::is_default_desktop_active();
+            } else if (vdd_mgr.is_fallback_active()) {
+              fallback_pending_resize = false;
+              vdd_mgr.deactivate();
             }
           } else {
             vdd_pending_activate = false;
@@ -2392,6 +2454,23 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
   if (aw != 1920 || ah != 1080) {
     std::fprintf(stderr, "[self-test] FAILED: aspect fit 2560x1440->1920x1200 got %ux%u\n", aw, ah);
     return 1;
+  }
+  {
+    StreamConfig mtt_cfg{};
+    mtt_cfg.use_vdd = true;
+    mtt_cfg.has_display_select = true;
+    mtt_cfg.selected_display_id = "vdd";
+    StreamConfig phys_cfg = mtt_cfg;
+    phys_cfg.selected_display_id = "win:DISPLAY#DELA1D2#5";
+    StreamConfig empty_cfg = mtt_cfg;
+    empty_cfg.selected_display_id.clear();
+    if (!should_use_fallback_vdd_for_cfg(mtt_cfg, true) ||
+        !should_use_fallback_vdd_for_cfg(empty_cfg, true) ||
+        should_use_fallback_vdd_for_cfg(mtt_cfg, false) ||
+        should_use_fallback_vdd_for_cfg(phys_cfg, true)) {
+      std::fprintf(stderr, "[self-test] FAILED: fallback VDD selection decision mismatch\n");
+      return 1;
+    }
   }
 
   const uint32_t req_w = native_size ? 2800 : 1280;
