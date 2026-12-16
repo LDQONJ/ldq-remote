@@ -1578,9 +1578,9 @@ internal fun RemoteSessionControlPanelCard(
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   PeripheralGroupHeader(
-                    label = "鼠标",
+                    label = "鼠标 / 触控板",
                     devices = connectedPeripherals.mice,
-                    emptyText = "未检测到有线或蓝牙鼠标",
+                    emptyText = "未检测到有线或蓝牙鼠标 / 触控板",
                   )
                   if (!profile.isAndroidHost) {
                     MinimalSwitchRow(

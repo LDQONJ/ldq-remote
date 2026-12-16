@@ -157,4 +157,37 @@ class ExternalPeripheralsMonitorTest {
     assertEquals(1, result.mice.size)
     assertEquals("BT Mini Mouse", result.mice.single().name)
   }
+
+  @Test
+  fun classifiesExternalKeyboardTouchpadAsPointerPeripheralAndIgnoresInternalTouchpad() {
+    val snapshots = listOf(
+      InputDeviceSnapshot(
+        id = 20,
+        name = "Lenovo Keyboard Pack Touchpad",
+        sources = InputDevice.SOURCE_TOUCHPAD,
+        keyboardType = InputDevice.KEYBOARD_TYPE_NONE,
+        isVirtual = false,
+        isExternal = true,
+        vendorId = 0x17ef,
+        productId = 0x6100,
+        isMatchedUsbDevice = false,
+      ),
+      InputDeviceSnapshot(
+        id = 21,
+        name = "internal-touchpad-sensor",
+        sources = InputDevice.SOURCE_TOUCHPAD,
+        keyboardType = InputDevice.KEYBOARD_TYPE_NONE,
+        isVirtual = false,
+        isExternal = false,
+        vendorId = 0,
+        productId = 0,
+        isMatchedUsbDevice = false,
+      ),
+    )
+
+    val result = ExternalPeripheralsDetector.classify(snapshots)
+    assertTrue(result.keyboards.isEmpty())
+    assertEquals(1, result.mice.size)
+    assertEquals("Lenovo Keyboard Pack Touchpad", result.mice.single().name)
+  }
 }

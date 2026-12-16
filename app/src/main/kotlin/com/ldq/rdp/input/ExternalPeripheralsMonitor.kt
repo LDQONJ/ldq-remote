@@ -77,7 +77,8 @@ internal object ExternalPeripheralsDetector {
         dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
       val isMouse = (dev.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
         (dev.sources and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE ||
-        (dev.sources and InputDevice.SOURCE_TRACKBALL) == InputDevice.SOURCE_TRACKBALL
+        (dev.sources and InputDevice.SOURCE_TRACKBALL) == InputDevice.SOURCE_TRACKBALL ||
+        (dev.sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
       if (!isKeyboard && !isMouse) return@mapNotNull null
 
       val transport = if (dev.isMatchedUsbDevice) {

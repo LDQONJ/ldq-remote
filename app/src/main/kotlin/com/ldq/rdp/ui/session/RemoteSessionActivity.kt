@@ -1366,7 +1366,9 @@ class RemoteSessionActivity : ComponentActivity() {
   override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
     if (::session.isInitialized && !session.isFloatingFlow.value) {
       val sv = surfaceView
-      if (sv != null && sv.dispatchActivityStylusGenericMotionEvent(ev)) {
+      if (sv != null &&
+        (sv.dispatchActivityStylusGenericMotionEvent(ev) || sv.dispatchActivityPointerHoverEvent(ev))
+      ) {
         return true
       }
     }
@@ -4391,7 +4393,7 @@ private class TouchpadMouseOverlayTouchView(
 
   @SuppressLint("ClickableViewAccessibility")
   override fun onTouchEvent(event: MotionEvent): Boolean {
-    if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+    if (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
       return false
     }
     if (event.isFromSource(InputDevice.SOURCE_STYLUS)) {

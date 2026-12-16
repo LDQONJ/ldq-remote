@@ -22,6 +22,8 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import com.ldq.rdp.input.AndroidEdgeGestureDetector
 import com.ldq.rdp.input.DirectTouchBoundsFilter
+import com.ldq.rdp.input.PhysicalTouchpadController
+import com.ldq.rdp.input.PhysicalTouchpadGeometry
 import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.input.RdpInputSessionBridge
 import com.ldq.rdp.input.RdpScancode
@@ -193,6 +195,100 @@ class RdpSurfaceView(
       touchpadController.onTick(SystemClock.uptimeMillis())
     }
   }
+
+  private val physicalTouchpadTickRunnable = object : Runnable {
+    override fun run() {
+      physicalTouchpadController.onTick(SystemClock.uptimeMillis())
+    }
+  }
+
+  private val physicalTouchpadController: PhysicalTouchpadController = PhysicalTouchpadController(
+    pointerController = pointerController,
+    sink = object : VirtualTouchpadController.ActionSink {
+      override fun moveCursor(x: Int, y: Int) {
+        if (viewOnlyMode) return
+        engine.sendPointerMove(x, y)
+      }
+
+      override fun mouseButton(button: RdpMouseButton, isDown: Boolean, x: Int, y: Int) {
+        if (viewOnlyMode) return
+        if (isDown) onBeforePointerInteraction()
+        dispatchPointerButtonWithKeyboardSync(button, isDown = isDown, x = x, y = y)
+      }
+
+      override fun scroll(deltaX: Float, deltaY: Float, x: Int, y: Int) {
+        if (viewOnlyMode) return
+        onBeforePointerInteraction()
+        engine.sendPointerScroll(deltaX, deltaY, x, y)
+      }
+
+      override fun triggerShortcut(shortcut: VirtualTouchpadController.RemoteShortcut) {
+        if (viewOnlyMode) return
+        dispatchRemoteShortcut(shortcut)
+      }
+
+      override fun appSwitcherBegin(forward: Boolean) {
+        if (viewOnlyMode) return
+        beginAppSwitcher(forward = forward, sourceTag = "PHYS_TOUCHPAD")
+      }
+
+      override fun appSwitcherStep(forward: Boolean) {
+        if (viewOnlyMode) return
+        stepAppSwitcher(forward = forward)
+      }
+
+      override fun appSwitcherEnd(cancel: Boolean) {
+        endAppSwitcher(cancel = cancel)
+      }
+
+      override fun nativePinchBegin(centerX: Int, centerY: Int): Boolean {
+        if (viewOnlyMode || !windowsStreamNativePinchEnabled) return false
+        val contacts = synthesizedPinchSession.begin(
+          cursorX = centerX,
+          cursorY = centerY,
+          desktopWidth = pointerController.desktopWidth,
+          desktopHeight = pointerController.desktopHeight,
+        )
+        if (contacts.isEmpty()) return false
+        onBeforePointerInteraction()
+        engine.sendTouchFrame(contacts)
+        return true
+      }
+
+      override fun nativePinchUpdate(scaleFactor: Float) {
+        if (viewOnlyMode) return
+        val contacts = synthesizedPinchSession.update(scaleFactor)
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+
+      override fun nativePinchEnd(cancel: Boolean) {
+        val contacts = synthesizedPinchSession.end(cancel)
+        if (contacts.isNotEmpty()) {
+          engine.sendTouchFrame(contacts)
+        }
+      }
+
+      override fun haptic(cue: VirtualTouchpadController.HapticCue) = Unit
+
+      override fun scheduleTick(delayMs: Long) {
+        removeCallbacks(physicalTouchpadTickRunnable)
+        postDelayed(physicalTouchpadTickRunnable, delayMs.coerceAtLeast(1L))
+      }
+
+      override fun cancelTick() {
+        removeCallbacks(physicalTouchpadTickRunnable)
+      }
+    },
+    naturalScroll = initialNaturalScroll,
+    threeFingerDrag = initialThreeFingerDrag,
+    pointerAcceleration = initialPointerAcceleration,
+  )
+
+  private var cachedPhysicalTouchpadDeviceId: Int = Int.MIN_VALUE
+  private var cachedPhysicalTouchpadSource: Int = 0
+  private var cachedPhysicalTouchpadGeometry: PhysicalTouchpadGeometry = PhysicalTouchpadGeometry()
 
   private val touchpadController: VirtualTouchpadController = VirtualTouchpadController(
     pointerController = pointerController,
@@ -404,6 +500,11 @@ class RdpSurfaceView(
       threeFingerDrag = threeFingerDrag,
       pointerAcceleration = pointerAcceleration,
     )
+    physicalTouchpadController.updateConfig(
+      naturalScroll = naturalScroll,
+      threeFingerDrag = threeFingerDrag,
+      pointerAcceleration = pointerAcceleration,
+    )
     windowsNativeTouchRouter.updateConfig(
       gesturesEnabled = windowsNativeTouchGesturesEnabled,
       density = resources.displayMetrics.density,
@@ -458,6 +559,7 @@ class RdpSurfaceView(
 
   private fun resetAllGestureSessions(cancelNativeContacts: Boolean = true) {
     touchpadController.reset()
+    physicalTouchpadController.reset()
     windowsNativeTouchRouter.reset(cancelAppSwitcher = true)
     endAppSwitcher(cancel = true)
     val pinchCancel = synthesizedPinchSession.end(cancel = true)
@@ -830,6 +932,8 @@ class RdpSurfaceView(
     pendingMouseRecapture = false
     pendingTouchRecapture = false
     if (!hasCapture) {
+      physicalTouchpadController.reset()
+      cachedPhysicalTouchpadDeviceId = Int.MIN_VALUE
       val x = pointerController.cursorX
       val y = pointerController.cursorY
       pointerController.resetButtons().forEach { button ->
@@ -842,12 +946,78 @@ class RdpSurfaceView(
     onCaptureStateChanged(hasCapture)
   }
 
+  private fun resolvePhysicalTouchpadGeometry(event: MotionEvent): PhysicalTouchpadGeometry {
+    if (event.deviceId == cachedPhysicalTouchpadDeviceId && event.source == cachedPhysicalTouchpadSource) {
+      return cachedPhysicalTouchpadGeometry
+    }
+    val geom = PhysicalTouchpadController.extractGeometry(event.device, event.source)
+    cachedPhysicalTouchpadDeviceId = event.deviceId
+    cachedPhysicalTouchpadSource = event.source
+    cachedPhysicalTouchpadGeometry = geom
+    Log.i(
+      "LdqPointer",
+      "Physical touchpad detected: dev=${event.device?.name} src=0x${event.source.toString(16)} " +
+        "x=[${geom.minX}..${geom.maxX},res=${geom.resXUnitsPerMm}] " +
+        "y=[${geom.minY}..${geom.maxY},res=${geom.resYUnitsPerMm}] " +
+        "normDp=${geom.normalizedWidthDp()}x${geom.normalizedHeightDp()}",
+    )
+    return geom
+  }
+
+  private fun handlePhysicalTouchpadMotionEvent(event: MotionEvent) {
+    val actionMasked = event.actionMasked
+    if (actionMasked == MotionEvent.ACTION_SCROLL) {
+      RdpInputSessionBridge.notifyPointerInteraction()
+      onBeforePointerInteraction()
+      val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+      val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+      physicalTouchpadController.onScroll(hScroll, vScroll)
+      return
+    }
+    if (actionMasked == MotionEvent.ACTION_DOWN ||
+      actionMasked == MotionEvent.ACTION_POINTER_DOWN ||
+      actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+    ) {
+      RdpInputSessionBridge.notifyPointerInteraction()
+    }
+    val geometry = resolvePhysicalTouchpadGeometry(event)
+    val count = event.pointerCount
+    val pointers = ArrayList<VirtualTouchpadController.TouchPoint>(count)
+    for (i in 0 until count) {
+      pointers.add(
+        VirtualTouchpadController.TouchPoint(
+          id = event.getPointerId(i),
+          xPx = event.getX(i),
+          yPx = event.getY(i),
+        ),
+      )
+    }
+    val changedId = if (count > 0) {
+      val actionIdx = event.actionIndex.coerceIn(0, count - 1)
+      event.getPointerId(actionIdx)
+    } else {
+      -1
+    }
+    physicalTouchpadController.onEvent(
+      action = PhysicalTouchpadController.mapMotionAction(actionMasked),
+      changedPointerId = changedId,
+      eventTimeMs = event.eventTime,
+      buttonState = event.buttonState,
+      rawPointers = pointers,
+      geometry = geometry,
+    )
+  }
+
   override fun onCapturedPointer(view: View, event: MotionEvent): Boolean {
     if (viewOnlyMode) return true
     if (windowsStylusController.enabled && findStylusPointerIndex(event) >= 0) {
       return false
     }
     onPointerInputSourceChanged(false)
+    if (PhysicalTouchpadController.isCapturedPhysicalTouchpadSource(event.source)) {
+      handlePhysicalTouchpadMotionEvent(event)
+      return true
+    }
     when (event.actionMasked) {
       MotionEvent.ACTION_MOVE,
       MotionEvent.ACTION_HOVER_MOVE -> {
@@ -903,7 +1073,7 @@ class RdpSurfaceView(
     }
     return if (
       event.isFromSource(InputDevice.SOURCE_STYLUS) &&
-      !event.isFromSource(InputDevice.SOURCE_MOUSE)
+      !PhysicalTouchpadController.isPointerMouseOrTouchpadSource(event.source)
     ) {
       actionIdx
     } else {
@@ -955,6 +1125,7 @@ class RdpSurfaceView(
   private fun cancelFingerGesturesForStylus() {
     pendingTouchRecapture = false
     touchpadController.reset()
+    physicalTouchpadController.reset()
     windowsNativeTouchRouter.reset(cancelAppSwitcher = true)
     endAppSwitcher(cancel = true)
     val pinchCancel = synthesizedPinchSession.end(cancel = true)
@@ -1038,6 +1209,39 @@ class RdpSurfaceView(
     return action != WindowsNativeStylusController.StylusAction.HOVER_EXIT
   }
 
+  /**
+   * Activity-level entry point called from [RemoteSessionActivity.dispatchGenericMotionEvent] so
+   * standard-mode (`usePointerCapture == false`) mouse and system-translated touchpad hover events
+   * (`ACTION_HOVER_MOVE`) bypass Jetpack Compose's `AndroidComposeView` hover consumption while
+   * still honoring blocking Compose overlays.
+   */
+  fun dispatchActivityPointerHoverEvent(windowEvent: MotionEvent): Boolean {
+    if (viewOnlyMode || pointerCaptureEnabled || hasPointerCapture() || captureSuspendedByOverlay) {
+      return false
+    }
+    if (!isAttachedToWindow || width <= 0 || height <= 0) return false
+    if (windowEvent.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return false
+    if (!windowEvent.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+    if (windowsStylusController.enabled && findStylusPointerIndex(windowEvent) >= 0) {
+      return false
+    }
+    getLocationInWindow(windowLocation)
+    val windowX = windowEvent.x
+    val windowY = windowEvent.y
+    val localX = windowX - windowLocation[0]
+    val localY = windowY - windowLocation[1]
+    if (localX < 0f || localX >= width || localY < 0f || localY >= height) {
+      return false
+    }
+    if (isOverlayPointBlocked(windowX, windowY)) {
+      return false
+    }
+    onPointerInputSourceChanged(false)
+    val (x, y) = pointerController.moveAbsolute(localX, localY, width, height)
+    engine.sendPointerMove(x, y)
+    return true
+  }
+
   private fun handleStylusHoverOrButtonEvent(event: MotionEvent): Boolean {
     if (!windowsStylusController.enabled) return false
     val idx = findStylusPointerIndex(event)
@@ -1096,6 +1300,15 @@ class RdpSurfaceView(
   override fun onGenericMotionEvent(event: MotionEvent): Boolean {
     if (viewOnlyMode) return true
     if (handleStylusHoverOrButtonEvent(event)) {
+      return true
+    }
+    if (PhysicalTouchpadController.isRawTouchpadWithoutMouseSource(event.source)) {
+      if (captureSuspendedByOverlay) {
+        clearPendingRecaptureState()
+        return false
+      }
+      onPointerInputSourceChanged(false)
+      handlePhysicalTouchpadMotionEvent(event)
       return true
     }
     if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
@@ -1160,7 +1373,10 @@ class RdpSurfaceView(
       clearPendingRecaptureState()
       return false
     }
-    if (event.actionMasked == MotionEvent.ACTION_DOWN && isPointInOverlay(event.x, event.y)) {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+      !PhysicalTouchpadController.isRawTouchpadWithoutMouseSource(event.source) &&
+      isPointInOverlay(event.x, event.y)
+    ) {
       clearPendingRecaptureState()
       Log.i("LdqPointer", "Ignore touch down over overlay (${event.x}, ${event.y})")
       return false
@@ -1258,11 +1474,17 @@ class RdpSurfaceView(
         return true
       }
 
-      if (!event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+      if (!PhysicalTouchpadController.isPointerMouseOrTouchpadSource(event.source) &&
         windowsStylusController.shouldRejectFingerTouch(event.eventTime)
       ) {
         return true
       }
+    }
+
+    if (PhysicalTouchpadController.isRawTouchpadWithoutMouseSource(event.source)) {
+      onPointerInputSourceChanged(false)
+      handlePhysicalTouchpadMotionEvent(event)
+      return true
     }
 
     if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {

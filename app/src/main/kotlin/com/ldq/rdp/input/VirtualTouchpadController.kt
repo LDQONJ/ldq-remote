@@ -34,6 +34,9 @@ class VirtualTouchpadController(
   density: Float = 2.0f,
   threeFingerDrag: Boolean = false,
   pointerAcceleration: Boolean = false,
+  private val enableLongPressDrag: Boolean = true,
+  private val referenceTrackpadWidthDp: Float = REFERENCE_TRACKPAD_WIDTH_DP,
+  private val usePhysicalPointerSensitivity: Boolean = false,
 ) {
 
   data class TouchPoint(
@@ -158,6 +161,7 @@ class VirtualTouchpadController(
   private var downTimeMs: Long = 0L
   private var movedBeyondSlop: Boolean = false
   private var leftButtonDown: Boolean = false
+  private var suppressTapForCurrentGesture: Boolean = false
 
   // Double-tap & drag tracking
   private var lastSingleTapUpTimeMs: Long = 0L
@@ -211,6 +215,41 @@ class VirtualTouchpadController(
 
   val isAppSwitcherActive: Boolean
     get() = appSwitcherActive
+
+  val isIdle: Boolean
+    get() = mode == ModeState.IDLE
+
+  val isTwoFingerTapCandidate: Boolean
+    get() = mode == ModeState.TWO_FINGER_MAYBE && twoFingerCanTap
+
+  val isThreeFingerTapCandidate: Boolean
+    get() = mode == ModeState.THREE_FINGER_MAYBE && threeFingerCanTap
+
+  fun suppressTapForCurrentGesture() {
+    suppressTapForCurrentGesture = true
+    pendingDoubleTapDrag = false
+  }
+
+  /**
+   * Starts tracking a single finger that is already resting on the pad (for example after a
+   * physical clickpad button release or when pointer capture starts mid-touch) without emitting
+   * a synthetic tap click if the finger lifts shortly afterward.
+   */
+  fun beginSyntheticTouchWithoutTap(eventTimeMs: Long, point: TouchPoint) {
+    handleDown(eventTimeMs, point)
+    suppressTapForCurrentGesture = true
+    pendingDoubleTapDrag = false
+    mode = ModeState.ONE_FINGER_MOVE
+    sink.cancelTick()
+  }
+
+  /**
+   * Moves the remote cursor by a normalized delta in `dp` using the same reference width,
+   * sensitivity, and optional acceleration curve as single-finger touchpad gliding.
+   */
+  fun moveCursorByDp(dxDp: Float, dyDp: Float, eventTimeMs: Long) {
+    moveTouchpadCursorByPixels(dxDp * density, dyDp * density, eventTimeMs)
+  }
 
   fun updateConfig(
     mode: TouchInputMode,
@@ -271,9 +310,15 @@ class VirtualTouchpadController(
         if (elapsed >= MULTI_PROMOTE_WINDOW_MS) {
           mode = ModeState.ONE_FINGER_MOVE
           if (!movedBeyondSlop) {
-            val dragThreshold = if (pendingDoubleTapDrag) DOUBLE_TAP_HOLD_DRAG_MS else LONG_PRESS_DRAG_MS
-            val remaining = (dragThreshold - elapsed).coerceAtLeast(16L)
-            sink.scheduleTick(remaining)
+            val dragThreshold = when {
+              pendingDoubleTapDrag -> DOUBLE_TAP_HOLD_DRAG_MS
+              enableLongPressDrag -> LONG_PRESS_DRAG_MS
+              else -> null
+            }
+            if (dragThreshold != null) {
+              val remaining = (dragThreshold - elapsed).coerceAtLeast(16L)
+              sink.scheduleTick(remaining)
+            }
           }
         } else {
           sink.scheduleTick((MULTI_PROMOTE_WINDOW_MS - elapsed).coerceAtLeast(16L))
@@ -285,8 +330,12 @@ class VirtualTouchpadController(
           if (externalPrimaryButtonHeld) {
             return
           }
+          val dragThreshold = when {
+            pendingDoubleTapDrag -> DOUBLE_TAP_HOLD_DRAG_MS
+            enableLongPressDrag -> LONG_PRESS_DRAG_MS
+            else -> null
+          } ?: return
           val elapsed = nowMs - downTimeMs
-          val dragThreshold = if (pendingDoubleTapDrag) DOUBLE_TAP_HOLD_DRAG_MS else LONG_PRESS_DRAG_MS
           if (elapsed >= dragThreshold) {
             enterLongPressDrag(nowMs)
           } else {
@@ -348,6 +397,7 @@ class VirtualTouchpadController(
     primaryLastMoveTimeMs = 0L
     pointerSpeedDpPerSec = 0f
     movedBeyondSlop = false
+    suppressTapForCurrentGesture = false
     pendingDoubleTapDrag = false
     lastSingleTapWasQuick = false
     multiStartPoints.clear()
@@ -441,6 +491,7 @@ class VirtualTouchpadController(
     pointerSpeedDpPerSec = 0f
     downTimeMs = eventTimeMs
     movedBeyondSlop = false
+    suppressTapForCurrentGesture = false
 
     multiStartPoints.clear()
     multiLastPoints.clear()
@@ -594,9 +645,15 @@ class VirtualTouchpadController(
           sink.cancelTick()
         } else if (mode == ModeState.WAIT_MULTI_OR_MOVE && (eventTimeMs - downTimeMs) >= MULTI_PROMOTE_WINDOW_MS) {
           mode = ModeState.ONE_FINGER_MOVE
-          val dragThreshold = if (pendingDoubleTapDrag) DOUBLE_TAP_HOLD_DRAG_MS else LONG_PRESS_DRAG_MS
-          val remaining = (dragThreshold - (eventTimeMs - downTimeMs)).coerceAtLeast(16L)
-          sink.scheduleTick(remaining)
+          val dragThreshold = when {
+            pendingDoubleTapDrag -> DOUBLE_TAP_HOLD_DRAG_MS
+            enableLongPressDrag -> LONG_PRESS_DRAG_MS
+            else -> null
+          }
+          if (dragThreshold != null) {
+            val remaining = (dragThreshold - (eventTimeMs - downTimeMs)).coerceAtLeast(16L)
+            sink.scheduleTick(remaining)
+          }
         }
 
         if (movedBeyondSlop) {
@@ -953,7 +1010,7 @@ class VirtualTouchpadController(
         sink.cancelTick()
         val wasDoubleTapCandidate = pendingDoubleTapDrag
         pendingDoubleTapDrag = false
-        if (!movedBeyondSlop && (eventTimeMs - downTimeMs) <= SINGLE_TAP_MAX_MS) {
+        if (!suppressTapForCurrentGesture && !movedBeyondSlop && (eventTimeMs - downTimeMs) <= SINGLE_TAP_MAX_MS) {
           val x = pointerController.cursorX
           val y = pointerController.cursorY
           sink.haptic(HapticCue.TAP_CLICK)
@@ -975,7 +1032,7 @@ class VirtualTouchpadController(
       }
 
       ModeState.TWO_FINGER_MAYBE -> {
-        if (twoFingerCanTap && (eventTimeMs - multiStartTimeMs) <= MULTI_TAP_MAX_MS) {
+        if (!suppressTapForCurrentGesture && twoFingerCanTap && (eventTimeMs - multiStartTimeMs) <= MULTI_TAP_MAX_MS) {
           val x = pointerController.cursorX
           val y = pointerController.cursorY
           sink.haptic(HapticCue.MULTI_GESTURE)
@@ -989,7 +1046,7 @@ class VirtualTouchpadController(
       }
 
       ModeState.THREE_FINGER_MAYBE -> {
-        if (threeFingerCanTap && (eventTimeMs - multiStartTimeMs) <= MULTI_TAP_MAX_MS) {
+        if (!suppressTapForCurrentGesture && threeFingerCanTap && (eventTimeMs - multiStartTimeMs) <= MULTI_TAP_MAX_MS) {
           val x = pointerController.cursorX
           val y = pointerController.cursorY
           sink.haptic(HapticCue.MULTI_GESTURE)
@@ -1003,7 +1060,7 @@ class VirtualTouchpadController(
       }
 
       ModeState.FOUR_FINGER_MAYBE -> {
-        if (fourFingerCanTap && (eventTimeMs - multiStartTimeMs) <= FOUR_FINGER_TAP_MAX_MS) {
+        if (!suppressTapForCurrentGesture && fourFingerCanTap && (eventTimeMs - multiStartTimeMs) <= FOUR_FINGER_TAP_MAX_MS) {
           sink.haptic(HapticCue.MULTI_GESTURE)
           sink.triggerShortcut(RemoteShortcut.NOTIFICATION_CENTER)
         }
@@ -1016,6 +1073,7 @@ class VirtualTouchpadController(
     mode = ModeState.IDLE
     primaryId = -1
     movedBeyondSlop = false
+    suppressTapForCurrentGesture = false
     pendingDoubleTapDrag = false
     multiStartPoints.clear()
     multiLastPoints.clear()
@@ -1074,9 +1132,14 @@ class VirtualTouchpadController(
       pointerSpeedDpPerSec * 0.45f + instSpeedDpPerSec * 0.55f
     }
 
-    val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) / REFERENCE_TRACKPAD_WIDTH_DP
+    val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) /
+      referenceTrackpadWidthDp.coerceAtLeast(160f)
     val scale = baseDesktopPxPerDp * computePointerGain(pointerSpeedDpPerSec, pointerAcceleration)
-    val (x, y) = pointerController.moveTouchpadRelative(dxDp * scale, dyDp * scale)
+    val (x, y) = if (usePhysicalPointerSensitivity) {
+      pointerController.moveRelative(dxDp * scale, dyDp * scale)
+    } else {
+      pointerController.moveTouchpadRelative(dxDp * scale, dyDp * scale)
+    }
     sink.moveCursor(x, y)
   }
 
@@ -1203,8 +1266,13 @@ class VirtualTouchpadController(
     if (ex == 0f && ey == 0f) return false
 
     val factor = (dtMs / 16f) * EDGE_PAN_MAX_DP_PER_TICK
-    val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) / REFERENCE_TRACKPAD_WIDTH_DP
-    val (x, y) = pointerController.moveTouchpadRelative(ex * factor * baseDesktopPxPerDp, ey * factor * baseDesktopPxPerDp)
+    val baseDesktopPxPerDp = pointerController.desktopWidth.coerceAtLeast(1280) /
+      referenceTrackpadWidthDp.coerceAtLeast(160f)
+    val (x, y) = if (usePhysicalPointerSensitivity) {
+      pointerController.moveRelative(ex * factor * baseDesktopPxPerDp, ey * factor * baseDesktopPxPerDp)
+    } else {
+      pointerController.moveTouchpadRelative(ex * factor * baseDesktopPxPerDp, ey * factor * baseDesktopPxPerDp)
+    }
     sink.moveCursor(x, y)
     return true
   }
