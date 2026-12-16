@@ -509,7 +509,47 @@ struct DxgiCapturer::CpuWorkerPool {
   }
 };
 
+namespace {
+
 constexpr DWORD kCursorSuppressedFlag = 0x00000002U;
+
+HCURSOR read_class_cursor_no_attach(HWND hw) {
+  if (!hw || !::IsWindow(hw)) {
+    return nullptr;
+  }
+  HWND root = ::GetAncestor(hw, GA_ROOT);
+  HCURSOR hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(hw, GCLP_HCURSOR));
+  if (!hc && root && root != hw) {
+    hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(root, GCLP_HCURSOR));
+  }
+  return hc;
+}
+
+}  // namespace
+
+bool should_run_suppressed_cursor_probe(
+    bool has_last_probe,
+    bool same_pt,
+    bool same_hwnd,
+    int64_t elapsed_ms,
+    bool defer_for_mouse_btn,
+    bool settled_after_move) {
+  if (defer_for_mouse_btn) {
+    return false;
+  }
+  if (!has_last_probe) {
+    return true;
+  }
+  if (!same_pt) {
+    return elapsed_ms >= 8;
+  }
+  if (!same_hwnd) {
+    return elapsed_ms >= 60;
+  }
+  // Perform at most one post-move settle probe after DoubleClickTime has elapsed;
+  // never poll AttachThreadInput periodically while stationary.
+  return !settled_after_move && elapsed_ms >= 650;
+}
 
 struct DxgiCapturer::SuppressedCursorProbe {
   std::mutex mu;
@@ -524,6 +564,8 @@ struct DxgiCapturer::SuppressedCursorProbe {
   uint64_t done_seq = 0;
   HCURSOR cached_hc = nullptr;
   POINT last_probe_pt{LONG_MIN, LONG_MIN};
+  HWND last_probe_hwnd = nullptr;
+  bool settled_after_move = false;
   std::chrono::steady_clock::time_point last_probe_at{};
 
   SuppressedCursorProbe() {
@@ -542,20 +584,41 @@ struct DxgiCapturer::SuppressedCursorProbe {
   }
 
   HCURSOR resolve(POINT pt) {
+    const bool defer_for_mouse_btn = should_defer_thread_input_cursor_probe(pt);
     std::unique_lock<std::mutex> lk(mu);
     const auto now = std::chrono::steady_clock::now();
-    const bool same_pt = (pt.x == last_probe_pt.x && pt.y == last_probe_pt.y);
-    const auto elapsed = now - last_probe_at;
-    if (last_probe_at.time_since_epoch().count() != 0) {
-      if ((same_pt && elapsed < std::chrono::milliseconds(60)) ||
-          (!same_pt && elapsed < std::chrono::milliseconds(8))) {
+    const bool has_last_probe = (last_probe_at.time_since_epoch().count() != 0);
+    const bool same_pt = has_last_probe && (pt.x == last_probe_pt.x && pt.y == last_probe_pt.y);
+    const int64_t elapsed_ms = has_last_probe
+                                   ? std::chrono::duration_cast<std::chrono::milliseconds>(now - last_probe_at).count()
+                                   : 0;
+    bool same_hwnd = true;
+    HWND cur_hwnd = last_probe_hwnd;
+    if (has_last_probe && same_pt && !defer_for_mouse_btn && elapsed_ms >= 60) {
+      cur_hwnd = ::WindowFromPoint(pt);
+      same_hwnd = (cur_hwnd == last_probe_hwnd);
+    }
+
+    if (!should_run_suppressed_cursor_probe(
+            has_last_probe, same_pt, same_hwnd, elapsed_ms, defer_for_mouse_btn, settled_after_move)) {
+      if (cached_hc) {
         return cached_hc;
       }
+      if (defer_for_mouse_btn) {
+        HCURSOR safe_hc = read_class_cursor_no_attach(::WindowFromPoint(pt));
+        return safe_hc ? safe_hc : ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+      }
+      return nullptr;
     }
     if (in_flight) {
       return cached_hc;
     }
 
+    const bool is_settle_probe = has_last_probe && same_pt && same_hwnd;
+    settled_after_move = is_settle_probe;
+    if (!same_pt || !same_hwnd) {
+      last_probe_hwnd = (cur_hwnd != nullptr) ? cur_hwnd : ::WindowFromPoint(pt);
+    }
     last_probe_pt = pt;
     last_probe_at = now;
     req_pt = pt;
@@ -596,10 +659,7 @@ struct DxgiCapturer::SuppressedCursorProbe {
       hc = read_tid(::GetWindowThreadProcessId(root, nullptr));
     }
     if (!hc) {
-      hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(hw, GCLP_HCURSOR));
-    }
-    if (!hc && root && root != hw) {
-      hc = reinterpret_cast<HCURSOR>(::GetClassLongPtrW(root, GCLP_HCURSOR));
+      hc = read_class_cursor_no_attach(hw);
     }
     return hc;
   }
@@ -973,6 +1033,9 @@ void DxgiCapturer::release_capture_resources() {
   release_cpu_pipeline();
   suppressed_cursor_probe_.reset();
   logged_cursor_suppressed_ = false;
+  last_extracted_cursor_dpi_ = 0;
+  last_extracted_cursor_base_ = 0;
+  last_cursor_env_refresh_at_ = {};
   nv12_staging_.Reset();
   nv12_tex_.Reset();
   vp_out_view_.Reset();
@@ -1009,6 +1072,9 @@ void DxgiCapturer::release_duplication() {
   last_applied_hcursor_ = nullptr;
   hcursor_change_pending_ = false;
   logged_cursor_suppressed_ = false;
+  last_extracted_cursor_dpi_ = 0;
+  last_extracted_cursor_base_ = 0;
+  last_cursor_env_refresh_at_ = {};
 }
 
 void DxgiCapturer::release_gdi_fallback() {
@@ -1035,6 +1101,9 @@ void DxgiCapturer::release_gdi_fallback() {
   last_applied_hcursor_ = nullptr;
   hcursor_change_pending_ = false;
   logged_cursor_suppressed_ = false;
+  last_extracted_cursor_dpi_ = 0;
+  last_extracted_cursor_base_ = 0;
+  last_cursor_env_refresh_at_ = {};
 }
 
 void DxgiCapturer::release_cpu_pipeline() {
@@ -2637,9 +2706,85 @@ uint16_t measure_rgba_visible_height(
   return height;
 }
 
-CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
-  CursorRefMetrics out{};
+namespace {
 
+struct HostCursorEnv {
+  CursorRefMetrics metrics{};
+  int sm_cursor = 32;
+  int target_canvas_px = 32;
+  std::wstring arrow_path;
+};
+
+struct CursorImpersonationGuard {
+  HANDLE tok = nullptr;
+  bool active = false;
+  CursorImpersonationGuard() {
+    const DWORD sid = ::WTSGetActiveConsoleSessionId();
+    if (sid != 0xFFFFFFFF && ::WTSQueryUserToken(sid, &tok) && tok) {
+      if (::ImpersonateLoggedOnUser(tok)) {
+        active = true;
+      }
+    }
+  }
+  ~CursorImpersonationGuard() {
+    if (active) ::RevertToSelf();
+    if (tok) ::CloseHandle(tok);
+  }
+};
+
+bool read_cursors_reg_string(HKEY cursors_key, LPCWSTR value_name, std::wstring& out_path) {
+  out_path.clear();
+  if (!cursors_key || !value_name) return false;
+  wchar_t raw_path[MAX_PATH * 2]{};
+  DWORD path_type = 0;
+  DWORD path_bytes = sizeof(raw_path) - sizeof(wchar_t);
+  if (::RegQueryValueExW(cursors_key, value_name, nullptr, &path_type,
+                         reinterpret_cast<LPBYTE>(raw_path), &path_bytes) == ERROR_SUCCESS &&
+      (path_type == REG_SZ || path_type == REG_EXPAND_SZ) && raw_path[0] != L'\0') {
+    wchar_t expanded[MAX_PATH * 2]{};
+    const DWORD n = ::ExpandEnvironmentStringsW(raw_path, expanded, static_cast<DWORD>(std::size(expanded)));
+    if (n > 0 && n < std::size(expanded)) {
+      out_path.assign(expanded);
+    } else {
+      out_path.assign(raw_path);
+    }
+    return !out_path.empty();
+  }
+  return false;
+}
+
+LPCWSTR standard_cursor_reg_value_name(HCURSOR hc) {
+  if (!hc) return nullptr;
+  struct Entry {
+    WORD id;
+    LPCWSTR reg_name;
+  };
+  static const Entry kTable[] = {
+      {32512, L"Arrow"},        // IDC_ARROW
+      {32513, L"IBeam"},        // IDC_IBEAM
+      {32514, L"Wait"},         // IDC_WAIT
+      {32515, L"Crosshair"},    // IDC_CROSS
+      {32516, L"UpArrow"},      // IDC_UPARROW
+      {32642, L"SizeNWSE"},     // IDC_SIZENWSE
+      {32643, L"SizeNESW"},     // IDC_SIZENESW
+      {32644, L"SizeWE"},       // IDC_SIZEWE
+      {32645, L"SizeNS"},       // IDC_SIZENS
+      {32646, L"SizeAll"},      // IDC_SIZEALL
+      {32648, L"No"},           // IDC_NO
+      {32649, L"Hand"},         // IDC_HAND
+      {32650, L"AppStarting"},  // IDC_APPSTARTING
+      {32651, L"Help"},         // IDC_HELP
+  };
+  for (const auto& entry : kTable) {
+    if (hc == ::LoadCursorW(nullptr, MAKEINTRESOURCEW(entry.id))) {
+      return entry.reg_name;
+    }
+  }
+  return nullptr;
+}
+
+HostCursorEnv query_host_cursor_env(const DesktopRect& rect, LPCWSTR extra_reg_name = nullptr, std::wstring* out_extra_path = nullptr) {
+  HostCursorEnv env{};
   UINT dpi = 96;
   RECT mr{rect.left, rect.top, rect.left + std::max(1, rect.width), rect.top + std::max(1, rect.height)};
   HMONITOR hmon = ::MonitorFromRect(&mr, MONITOR_DEFAULTTONEAREST);
@@ -2666,8 +2811,8 @@ CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
       }
     }
   }
-  out.dpi = dpi;
-  out.scale_percent = static_cast<uint16_t>(
+  env.metrics.dpi = dpi;
+  env.metrics.scale_percent = static_cast<uint16_t>(
       std::clamp<long>(std::lround(static_cast<double>(dpi) * 100.0 / 96.0), 100L, 500L));
 
   int sm_cursor = 0;
@@ -2681,28 +2826,11 @@ CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
   if (sm_cursor <= 0) {
     sm_cursor = static_cast<int>(std::lround(32.0 * static_cast<double>(dpi) / 96.0));
   }
-  sm_cursor = std::clamp(sm_cursor, 16, 256);
+  env.sm_cursor = std::clamp(sm_cursor, 16, 256);
 
   uint32_t cursor_base = 32;
-  std::wstring arrow_path;
   {
-    struct ImpersonationGuard {
-      HANDLE tok = nullptr;
-      bool active = false;
-      ImpersonationGuard() {
-        const DWORD sid = ::WTSGetActiveConsoleSessionId();
-        if (sid != 0xFFFFFFFF && ::WTSQueryUserToken(sid, &tok) && tok) {
-          if (::ImpersonateLoggedOnUser(tok)) {
-            active = true;
-          }
-        }
-      }
-      ~ImpersonationGuard() {
-        if (active) ::RevertToSelf();
-        if (tok) ::CloseHandle(tok);
-      }
-    } imp_guard;
-
+    CursorImpersonationGuard imp_guard;
     HKEY hkcu_root = nullptr;
     bool close_root = false;
     if (::RegOpenCurrentUser(KEY_QUERY_VALUE, &hkcu_root) != ERROR_SUCCESS || !hkcu_root) {
@@ -2722,20 +2850,9 @@ CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
           base_type == REG_DWORD && base_size >= sizeof(DWORD) && base_val > 0) {
         cursor_base = std::clamp<uint32_t>(base_val, 16U, 256U);
       }
-
-      wchar_t raw_path[MAX_PATH * 2]{};
-      DWORD path_type = 0;
-      DWORD path_bytes = sizeof(raw_path) - sizeof(wchar_t);
-      if (::RegQueryValueExW(cursors_key, L"Arrow", nullptr, &path_type,
-                             reinterpret_cast<LPBYTE>(raw_path), &path_bytes) == ERROR_SUCCESS &&
-          (path_type == REG_SZ || path_type == REG_EXPAND_SZ) && raw_path[0] != L'\0') {
-        wchar_t expanded[MAX_PATH * 2]{};
-        const DWORD n = ::ExpandEnvironmentStringsW(raw_path, expanded, static_cast<DWORD>(std::size(expanded)));
-        if (n > 0 && n < std::size(expanded)) {
-          arrow_path.assign(expanded);
-        } else {
-          arrow_path.assign(raw_path);
-        }
+      read_cursors_reg_string(cursors_key, L"Arrow", env.arrow_path);
+      if (extra_reg_name && out_extra_path) {
+        read_cursors_reg_string(cursors_key, extra_reg_name, *out_extra_path);
       }
       ::RegCloseKey(cursors_key);
     }
@@ -2743,17 +2860,166 @@ CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
       ::RegCloseKey(hkcu_root);
     }
   }
-  out.cursor_base_size = cursor_base;
+  env.metrics.cursor_base_size = cursor_base;
+  env.target_canvas_px = std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(env.sm_cursor) * static_cast<double>(cursor_base) / 32.0)),
+      16,
+      256);
+  return env;
+}
 
-  const int target_canvas_px = std::clamp<int>(
-      static_cast<int>(std::lround(static_cast<double>(sm_cursor) * static_cast<double>(cursor_base) / 32.0)),
+bool try_extract_standard_cursor_at_size(
+    HCURSOR hc,
+    const DesktopRect& rect,
+    int target_canvas_px,
+    uint16_t& out_w,
+    uint16_t& out_h,
+    uint16_t& out_hx,
+    uint16_t& out_hy,
+    std::vector<uint8_t>& out_rgba) {
+  LPCWSTR reg_name = standard_cursor_reg_value_name(hc);
+  if (!reg_name) return false;
+  std::wstring cur_path;
+  query_host_cursor_env(rect, reg_name, &cur_path);
+  if (cur_path.empty()) return false;
+  HCURSOR loaded = reinterpret_cast<HCURSOR>(::LoadImageW(
+      nullptr, cur_path.c_str(), IMAGE_CURSOR, target_canvas_px, target_canvas_px, LR_LOADFROMFILE));
+  if (!loaded) return false;
+  const bool ok = extract_rgba_from_hcursor(loaded, out_w, out_h, out_hx, out_hy, out_rgba) && !out_rgba.empty();
+  ::DestroyCursor(loaded);
+  return ok;
+}
+
+}  // namespace
+
+bool normalize_extracted_hcursor_rgba(
+    uint16_t& io_w,
+    uint16_t& io_h,
+    uint16_t& io_hot_x,
+    uint16_t& io_hot_y,
+    std::vector<uint8_t>& io_rgba,
+    int host_sm_cursor,
+    uint32_t cursor_base_size) {
+  if (io_w == 0 || io_h == 0 || io_rgba.size() < static_cast<size_t>(io_w) * io_h * 4U) {
+    return false;
+  }
+  const int eff_sm = std::clamp(host_sm_cursor > 0 ? host_sm_cursor : 32, 16, 256);
+  const uint32_t eff_base = std::clamp<uint32_t>(cursor_base_size > 0 ? cursor_base_size : 32U, 16U, 256U);
+  const double base_scale = std::clamp(static_cast<double>(eff_base) / 32.0, 1.0, 8.0);
+  const int target_canvas = std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(eff_sm) * base_scale)),
       16,
       256);
 
+  uint16_t dst_w = io_w;
+  uint16_t dst_h = io_h;
+  if (io_w == io_h && static_cast<int>(io_w) == target_canvas) {
+    return false;
+  }
+  if (io_w == io_h && (static_cast<int>(io_w) == eff_sm || io_w == 32)) {
+    dst_w = static_cast<uint16_t>(target_canvas);
+    dst_h = static_cast<uint16_t>(target_canvas);
+  } else {
+    double scale = base_scale;
+    if (std::max(io_w, io_h) <= 32 && eff_sm > 32) {
+      scale *= static_cast<double>(eff_sm) / 32.0;
+    }
+    if (std::abs(scale - 1.0) < 0.02) {
+      return false;
+    }
+    const int max_dim = std::max(io_w, io_h);
+    const double cap = (static_cast<double>(max_dim) * scale > 256.0)
+                           ? (256.0 / static_cast<double>(max_dim))
+                           : scale;
+    dst_w = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(io_w * cap)), 1, 256));
+    dst_h = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::lround(io_h * cap)), 1, 256));
+  }
+
+  if (dst_w == io_w && dst_h == io_h) {
+    return false;
+  }
+
+  const uint16_t src_w = io_w;
+  const uint16_t src_h = io_h;
+  std::vector<float> src_premul(static_cast<size_t>(src_w) * src_h * 4U, 0.0f);
+  for (size_t i = 0; i < static_cast<size_t>(src_w) * src_h; ++i) {
+    const float a = static_cast<float>(io_rgba[i * 4U + 3U]) / 255.0f;
+    src_premul[i * 4U + 0U] = static_cast<float>(io_rgba[i * 4U + 0U]) * a;
+    src_premul[i * 4U + 1U] = static_cast<float>(io_rgba[i * 4U + 1U]) * a;
+    src_premul[i * 4U + 2U] = static_cast<float>(io_rgba[i * 4U + 2U]) * a;
+    src_premul[i * 4U + 3U] = static_cast<float>(io_rgba[i * 4U + 3U]);
+  }
+
+  std::vector<uint8_t> scaled(static_cast<size_t>(dst_w) * dst_h * 4U, 0);
+  auto clamp_u8 = [](float v) -> uint8_t {
+    const int iv = static_cast<int>(std::lround(v));
+    return static_cast<uint8_t>(std::clamp(iv, 0, 255));
+  };
+  for (uint16_t y = 0; y < dst_h; ++y) {
+    const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(src_h) / static_cast<float>(dst_h) - 0.5f;
+    const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(src_h) - 1);
+    const int y1 = std::clamp(y0 + 1, 0, static_cast<int>(src_h) - 1);
+    const float wy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+    for (uint16_t x = 0; x < dst_w; ++x) {
+      const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(src_w) / static_cast<float>(dst_w) - 0.5f;
+      const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(src_w) - 1);
+      const int x1 = std::clamp(x0 + 1, 0, static_cast<int>(src_w) - 1);
+      const float wx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+
+      const size_t i00 = (static_cast<size_t>(y0) * src_w + x0) * 4U;
+      const size_t i10 = (static_cast<size_t>(y0) * src_w + x1) * 4U;
+      const size_t i01 = (static_cast<size_t>(y1) * src_w + x0) * 4U;
+      const size_t i11 = (static_cast<size_t>(y1) * src_w + x1) * 4U;
+
+      const float w00 = (1.0f - wx) * (1.0f - wy);
+      const float w10 = wx * (1.0f - wy);
+      const float w01 = (1.0f - wx) * wy;
+      const float w11 = wx * wy;
+
+      const float pm_r = src_premul[i00 + 0] * w00 + src_premul[i10 + 0] * w10 + src_premul[i01 + 0] * w01 + src_premul[i11 + 0] * w11;
+      const float pm_g = src_premul[i00 + 1] * w00 + src_premul[i10 + 1] * w10 + src_premul[i01 + 1] * w01 + src_premul[i11 + 1] * w11;
+      const float pm_b = src_premul[i00 + 2] * w00 + src_premul[i10 + 2] * w10 + src_premul[i01 + 2] * w01 + src_premul[i11 + 2] * w11;
+      const float a_f = src_premul[i00 + 3] * w00 + src_premul[i10 + 3] * w10 + src_premul[i01 + 3] * w01 + src_premul[i11 + 3] * w11;
+
+      const uint8_t ab = clamp_u8(a_f);
+      const size_t di = (static_cast<size_t>(y) * dst_w + x) * 4U;
+      if (ab == 0) {
+        scaled[di + 0] = 0;
+        scaled[di + 1] = 0;
+        scaled[di + 2] = 0;
+        scaled[di + 3] = 0;
+      } else {
+        const float inv_a = 255.0f / static_cast<float>(ab);
+        scaled[di + 0] = clamp_u8(pm_r * inv_a);
+        scaled[di + 1] = clamp_u8(pm_g * inv_a);
+        scaled[di + 2] = clamp_u8(pm_b * inv_a);
+        scaled[di + 3] = ab;
+      }
+    }
+  }
+
+  io_hot_x = static_cast<uint16_t>(std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(io_hot_x) * dst_w / static_cast<double>(src_w))),
+      0,
+      dst_w - 1));
+  io_hot_y = static_cast<uint16_t>(std::clamp<int>(
+      static_cast<int>(std::lround(static_cast<double>(io_hot_y) * dst_h / static_cast<double>(src_h))),
+      0,
+      dst_h - 1));
+  io_w = dst_w;
+  io_h = dst_h;
+  io_rgba = std::move(scaled);
+  return true;
+}
+
+CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
+  const HostCursorEnv env = query_host_cursor_env(rect);
+  CursorRefMetrics out = env.metrics;
+
   uint16_t measured_vis_h = 0;
-  if (!arrow_path.empty()) {
+  if (!env.arrow_path.empty()) {
     HCURSOR hc = reinterpret_cast<HCURSOR>(::LoadImageW(
-        nullptr, arrow_path.c_str(), IMAGE_CURSOR, target_canvas_px, target_canvas_px, LR_LOADFROMFILE));
+        nullptr, env.arrow_path.c_str(), IMAGE_CURSOR, env.target_canvas_px, env.target_canvas_px, LR_LOADFROMFILE));
     if (hc) {
       uint16_t sw = 0, sh = 0, hx = 0, hy = 0;
       std::vector<uint8_t> rgba;
@@ -2765,10 +3031,22 @@ CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect) {
   }
   if (measured_vis_h == 0) {
     measured_vis_h = static_cast<uint16_t>(
-        std::clamp<long>(std::lround(18.5 * static_cast<double>(target_canvas_px) / 32.0), 8L, 256L));
+        std::clamp<long>(std::lround(18.5 * static_cast<double>(env.target_canvas_px) / 32.0), 8L, 256L));
   }
   out.arrow_vis_height_px = measured_vis_h;
   return out;
+}
+
+void DxgiCapturer::refresh_cursor_metrics_cache(bool force) {
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && last_cursor_env_refresh_at_.time_since_epoch().count() != 0 &&
+      (now - last_cursor_env_refresh_at_) < std::chrono::milliseconds(500)) {
+    return;
+  }
+  last_cursor_env_refresh_at_ = now;
+  const HostCursorEnv env = query_host_cursor_env(desktop_rect_);
+  cached_cursor_metrics_ = env.metrics;
+  cached_cursor_sm_ = env.sm_cursor;
 }
 
 void DxgiCapturer::map_screen_cursor_to_stream(POINT pt, uint16_t& out_x, uint16_t& out_y) const {
@@ -2896,8 +3174,18 @@ void DxgiCapturer::poll_hcursor_shape_from_ci(
     return;
   }
 
+  refresh_cursor_metrics_cache(immediate);
+  const bool env_changed =
+      (last_extracted_cursor_dpi_ != cached_cursor_metrics_.dpi) ||
+      (last_extracted_cursor_base_ != cached_cursor_metrics_.cursor_base_size);
+
   const auto now = std::chrono::steady_clock::now();
-  if (ci.hCursor != last_polled_hcursor_) {
+  if (env_changed) {
+    last_polled_hcursor_ = ci.hCursor;
+    hcursor_change_at_ = now;
+    hcursor_change_pending_ = true;
+    immediate = true;
+  } else if (ci.hCursor != last_polled_hcursor_) {
     last_polled_hcursor_ = ci.hCursor;
     hcursor_change_at_ = now;
     hcursor_change_pending_ = (ci.hCursor != last_applied_hcursor_) || (last_shape_hash_ == 0);
@@ -2919,11 +3207,26 @@ void DxgiCapturer::poll_hcursor_shape_from_ci(
   hcursor_change_pending_ = false;
   last_applied_hcursor_ = ci.hCursor;
 
+  const int target_canvas_px = std::clamp<int>(
+      static_cast<int>(std::lround(
+          static_cast<double>(cached_cursor_sm_) *
+          static_cast<double>(std::clamp<uint32_t>(cached_cursor_metrics_.cursor_base_size, 16U, 256U)) / 32.0)),
+      16,
+      256);
+
   uint16_t sw = 0, sh = 0, hx = 0, hy = 0;
   std::vector<uint8_t> rgba;
-  if (!extract_rgba_from_hcursor(ci.hCursor, sw, sh, hx, hy, rgba) || rgba.empty()) {
-    return;
+  const bool got_std = try_extract_standard_cursor_at_size(
+      ci.hCursor, desktop_rect_, target_canvas_px, sw, sh, hx, hy, rgba);
+  if (!got_std) {
+    if (!extract_rgba_from_hcursor(ci.hCursor, sw, sh, hx, hy, rgba) || rgba.empty()) {
+      return;
+    }
+    normalize_extracted_hcursor_rgba(
+        sw, sh, hx, hy, rgba, cached_cursor_sm_, cached_cursor_metrics_.cursor_base_size);
   }
+  last_extracted_cursor_dpi_ = cached_cursor_metrics_.dpi;
+  last_extracted_cursor_base_ = cached_cursor_metrics_.cursor_base_size;
 
   bool hash_ok = false;
   const uint64_t h64 = compute_cursor_shape_hash(
@@ -3268,6 +3571,63 @@ int DxgiCapturer::run_cursor_conversion_self_test() {
     }
     std::printf("[cursor-test] host ref arrow_vis=%upx scale=%u%% dpi=%u base=%u\n",
                 host_ref.arrow_vis_height_px, host_ref.scale_percent, host_ref.dpi, host_ref.cursor_base_size);
+
+    // 7. Verify CURSOR_SUPPRESSED AttachThreadInput double-click guard & idle anti-spam policy.
+    if (should_run_suppressed_cursor_probe(true, true, true, 60, false, true) ||
+        should_run_suppressed_cursor_probe(true, true, true, 650, false, true) ||
+        should_run_suppressed_cursor_probe(true, true, true, 120, false, false) ||
+        !should_run_suppressed_cursor_probe(true, true, true, 650, false, false) ||
+        !should_run_suppressed_cursor_probe(true, false, true, 8, false, false) ||
+        should_run_suppressed_cursor_probe(true, false, true, 8, true, false) ||
+        should_run_suppressed_cursor_probe(false, false, false, 0, true, false)) {
+      std::fprintf(stderr, "[cursor-test] FAILED suppressed cursor probe double-click / idle policy\n");
+      return 1;
+    }
+    if (!should_defer_cursor_probe_for_mouse_activity(1150, 1000, POINT{754, 50}, POINT{754, 50}, 500, 4, 4) ||
+        !should_defer_cursor_probe_for_mouse_activity(1150, 1000, POINT{754, 50}, POINT{756, 52}, 500, 4, 4) ||
+        should_defer_cursor_probe_for_mouse_activity(1150, 1000, POINT{754, 50}, POINT{762, 50}, 500, 4, 4) ||
+        should_defer_cursor_probe_for_mouse_activity(1650, 1000, POINT{754, 50}, POINT{754, 50}, 500, 4, 4)) {
+      std::fprintf(stderr, "[cursor-test] FAILED mouse activity double-click defer check\n");
+      return 1;
+    }
+
+    // 8. Verify HCURSOR CursorBaseSize + DPI normalization (e.g. 48x48@150% w/ base=48 -> 72x72, 32x32@100% -> 48x48).
+    {
+      std::vector<uint8_t> cur48(48 * 48 * 4, 0);
+      for (int y = 0; y < 28; ++y) {
+        for (int x = 0; x < 18; ++x) {
+          const size_t idx = (static_cast<size_t>(y) * 48 + x) * 4U;
+          cur48[idx + 0] = 255;
+          cur48[idx + 1] = 255;
+          cur48[idx + 2] = 255;
+          cur48[idx + 3] = 255;
+        }
+      }
+      uint16_t nw = 48, nh = 48, nhx = 2, nhy = 4;
+      if (!normalize_extracted_hcursor_rgba(nw, nh, nhx, nhy, cur48, 48, 48) ||
+          nw != 72 || nh != 72 || nhx != 3 || nhy != 6 || cur48.size() != 72 * 72 * 4) {
+        std::fprintf(stderr, "[cursor-test] FAILED 48->72 HCURSOR CursorBaseSize normalization (%ux%u hot=%u,%u)\n",
+                     nw, nh, nhx, nhy);
+        return 1;
+      }
+      // Unscaled 32x32 from DPI-unaware thread on 150% DPI monitor w/ base=48 also scales to 72x72.
+      std::vector<uint8_t> cur32(32 * 32 * 4, 255);
+      uint16_t uw = 32, uh = 32, uhx = 4, uhy = 4;
+      if (!normalize_extracted_hcursor_rgba(uw, uh, uhx, uhy, cur32, 48, 48) ||
+          uw != 72 || uh != 72 || uhx != 9 || uhy != 9) {
+        std::fprintf(stderr, "[cursor-test] FAILED 32->72 DPI-unaware HCURSOR normalization (%ux%u)\n", uw, uh);
+        return 1;
+      }
+      // Already-target-canvas 72x72@150% w/ base=48 must stay 72x72 (never double-scale to 108x108).
+      std::vector<uint8_t> cur72(72 * 72 * 4, 255);
+      uint16_t tw = 72, th = 72, thx = 3, thy = 6;
+      if (normalize_extracted_hcursor_rgba(tw, th, thx, thy, cur72, 48, 48) ||
+          tw != 72 || th != 72 || thx != 3 || thy != 6) {
+        std::fprintf(stderr, "[cursor-test] FAILED 72x72 no-double-scale guard (%ux%u hot=%u,%u)\n",
+                     tw, th, thx, thy);
+        return 1;
+      }
+    }
   }
   std::printf("[cursor-test] PASS CURSOR_SHOWING / hidden / CURSOR_SUPPRESSED resolution\n");
   return 0;

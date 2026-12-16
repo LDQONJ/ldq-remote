@@ -46,6 +46,7 @@ struct StreamUiEvent {
   int height = 0;
   int captureW = 0;
   int captureH = 0;
+  bool discreteResolution = false;
   double fps = 0.0;
   double rxMbps = 0.0;
   int64_t retransTotal = -1;
@@ -160,6 +161,7 @@ struct ViewerApp {
   bool tempInterceptSuspended = false;
   bool suspendedLostFocus = false;
   bool isAdaptingResolution = false;
+  bool hostDiscreteResolution = false;
   bool isHostUpdating = false;
   bool isReconnecting = false;
   bool isSessionEnded = false;
@@ -324,7 +326,11 @@ bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAs
   if (!app) return false;
   const bool androidStreamLock =
       app->isDirectStream && app->cfg.isAndroidHost() && app->directStream.isVideoReady();
-  if (!app->isFloating && !androidStreamLock && (app->cfg.width <= 0 || app->cfg.height <= 0)) {
+  const bool physicalDisplayLock =
+      app->isDirectStream && !app->cfg.isAndroidHost() && app->directStream.isVideoReady() &&
+      app->directStream.isActiveDisplayPhysical();
+  if (!app->isFloating && !androidStreamLock && !physicalDisplayLock &&
+      (app->cfg.width <= 0 || app->cfg.height <= 0)) {
     return false;
   }
   if (app->isDirectStream && app->directStream.isVideoReady()) {
@@ -409,6 +415,61 @@ void snapWindowToFixedAspect(ViewerApp* app, int aspectW, int aspectH) {
   const int nextX = std::clamp(cx - nextWinW / 2, minX, maxX);
   const int nextY = std::clamp(cy - nextWinH / 2, minY, maxY);
   SetWindowPos(app->mainHwnd, nullptr, nextX, nextY, nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void snapWindowToHostStreamAspect(ViewerApp* app, int streamW, int streamH, int capW, int capH) {
+  if (!app || !app->mainHwnd || app->isFullscreen || app->isFloating ||
+      IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
+    return;
+  }
+  const int aw = (capW > 0 && capH > 0) ? capW : streamW;
+  const int ah = (capW > 0 && capH > 0) ? capH : streamH;
+  if (aw <= 0 || ah <= 0) return;
+
+  RECT wr{}, cr{};
+  if (!GetWindowRect(app->mainHwnd, &wr) || !GetClientRect(app->mainHwnd, &cr)) {
+    return;
+  }
+  const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
+  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+  const int curCW = std::max<int>(1, cr.right - cr.left);
+  const int curCH = std::max<int>(1, cr.bottom - cr.top);
+  if (!stream::shouldSnapWindowToHostAspect(curCW, curCH, aw, ah)) {
+    return;
+  }
+
+  HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (GetMonitorInfoW(hMon, &mi)) {
+    workRc = mi.rcWork;
+  }
+  const int maxClientW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left) - frameW);
+  const int maxClientH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top) - frameH);
+
+  int nextCW = curCW;
+  int nextCH = curCH;
+  stream::computeSnapClientSizeForHostStream(
+      curCW, curCH, streamW, streamH, capW, capH, maxClientW, maxClientH, nextCW, nextCH);
+  if (nextCW == curCW && nextCH == curCH) {
+    return;
+  }
+
+  const int nextWinW = nextCW + frameW;
+  const int nextWinH = nextCH + frameH;
+  const int cx = (wr.left + wr.right) / 2;
+  const int cy = (wr.top + wr.bottom) / 2;
+  const int minX = static_cast<int>(workRc.left);
+  const int minY = static_cast<int>(workRc.top);
+  const int maxX = std::max<int>(minX, static_cast<int>(workRc.right) - nextWinW);
+  const int maxY = std::max<int>(minY, static_cast<int>(workRc.bottom) - nextWinH);
+  const int nextX = std::clamp(cx - nextWinW / 2, minX, maxX);
+  const int nextY = std::clamp(cy - nextWinH / 2, minY, maxY);
+  SetWindowPos(app->mainHwnd, nullptr, nextX, nextY, nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
+  KillTimer(app->mainHwnd, kTimerResizeDebounce);
+  if (app->isDirectStream) {
+    app->directStream.noteAspectSnappedClientSize(nextCW, nextCH);
+  }
 }
 
 bool isInternalHudWindow(const ViewerApp* app, HWND target) {
@@ -1366,7 +1427,16 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!app->isFloating && app->isDirectStream && app->isConnected &&
             isDynamicViewportSyncEnabled(app)) {
           KillTimer(hwnd, kTimerResizeDebounce);
-          app->directStream.syncWindowResolutionIfDynamic();
+          if (!app->directStream.syncWindowResolutionIfDynamic() &&
+              app->hostDiscreteResolution &&
+              app->directStream.hasVideoInfo()) {
+            snapWindowToHostStreamAspect(
+                app,
+                app->directStream.currentWidth(),
+                app->directStream.currentHeight(),
+                app->directStream.currentCaptureWidth(),
+                app->directStream.currentCaptureHeight());
+          }
         }
       }
       if (app) {
@@ -1579,6 +1649,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               app->isConnecting = false;
               app->isConnected = true;
               app->isAdaptingResolution = false;
+              app->hostDiscreteResolution = ev.discreteResolution;
               KillTimer(hwnd, kTimerResizeNoticeClear);
               app->transientNoticeActive = false;
               app->statusNotice.clear();
@@ -1601,6 +1672,14 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (resolveLockedWindowAspect(app, aw, ah)) {
                   snapWindowToFixedAspect(app, aw, ah);
                   KillTimer(hwnd, kTimerResizeDebounce);
+                } else if (ev.discreteResolution &&
+                           isDynamicViewportSyncEnabled(app) &&
+                           !app->isFullscreen &&
+                           !IsZoomed(hwnd) &&
+                           !IsIconic(hwnd) &&
+                           app->sizingStartCW == 0 &&
+                           app->sizingStartCH == 0) {
+                  snapWindowToHostStreamAspect(app, ev.width, ev.height, ev.captureW, ev.captureH);
                 }
                 if (!wasConnected) {
                   app->directStream.syncWindowResolutionIfDynamic();
@@ -2442,7 +2521,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       PostMessageW(app->mainHwnd, kMsgStreamEvent, 0, 0);
     };
     DirectStreamCallbacks dsCb{};
-    dsCb.onConnected = [pushStreamEv](int w, int h, int capW, int capH, const std::string& codecTag) {
+    dsCb.onConnected = [pushStreamEv](int w, int h, int capW, int capH, const std::string& codecTag, bool discreteResolution) {
       StreamUiEvent ev{};
       ev.kind = StreamUiEvent::Kind::CONNECTED;
       ev.width = w;
@@ -2450,6 +2529,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       ev.captureW = capW;
       ev.captureH = capH;
       ev.codecTag = codecTag;
+      ev.discreteResolution = discreteResolution;
       pushStreamEv(std::move(ev));
     };
     dsCb.onResolutionChanging = [pushStreamEv](int w, int h) {

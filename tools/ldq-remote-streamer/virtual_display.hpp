@@ -98,7 +98,8 @@ class VirtualDisplayManager {
       uint32_t req_fps,
       std::wstring& out_gdi_device,
       DesktopRect& out_rect,
-      bool* out_mode_changed = nullptr);
+      bool* out_mode_changed = nullptr,
+      bool persist_missing_mode = true);
 
   bool reconfigure_fallback(
       uint32_t req_w,
@@ -106,7 +107,8 @@ class VirtualDisplayManager {
       uint32_t req_fps,
       std::wstring& out_gdi_device,
       DesktopRect& out_rect,
-      bool* out_mode_changed = nullptr);
+      bool* out_mode_changed = nullptr,
+      bool persist_missing_mode = false);
 
   void deactivate();
   size_t clamp_offscreen_windows_if_privacy();
@@ -150,7 +152,8 @@ class VirtualDisplayManager {
       uint32_t req_fps,
       std::wstring& out_gdi_device,
       DesktopRect& out_rect,
-      bool* out_mode_changed);
+      bool* out_mode_changed,
+      bool persist_missing_mode);
   void restore_fallback_display_if_needed();
   void wait_topology_cooldown(int min_ms);
   bool find_vdd_target_path(DISPLAYCONFIG_PATH_INFO& out_path, std::wstring& out_gdi_device);

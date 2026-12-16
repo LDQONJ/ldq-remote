@@ -465,7 +465,7 @@ void dispatch_unlock_once(SessionShared& s, const uint8_t* payload, size_t len) 
   });
 }
 
-bool send_video_info(SessionShared& s, const DxgiCapturer& cap, const MfEncoder& enc) {
+bool send_video_info(SessionShared& s, const DxgiCapturer& cap, const MfEncoder& enc, bool discrete_res) {
   const CursorRefMetrics cur_ref = query_host_cursor_ref_metrics(cap.desktop_rect());
   uint8_t payload[14]{};
   write_u16be(payload + 0, static_cast<uint16_t>(cap.capture_width()));
@@ -473,7 +473,7 @@ bool send_video_info(SessionShared& s, const DxgiCapturer& cap, const MfEncoder&
   write_u16be(payload + 4, static_cast<uint16_t>(cap.stream_width()));
   write_u16be(payload + 6, static_cast<uint16_t>(cap.stream_height()));
   payload[8] = static_cast<uint8_t>(enc.fps());
-  payload[9] = enc.is_hevc() ? 1 : 0;
+  payload[9] = static_cast<uint8_t>((enc.is_hevc() ? 0x01 : 0) | (discrete_res ? 0x02 : 0));
   write_u16be(payload + 10, cur_ref.arrow_vis_height_px);
   write_u16be(payload + 12, cur_ref.scale_percent);
   std::lock_guard<std::mutex> lk(s.send_mu);
@@ -1633,7 +1633,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return send_display_list_if_changed(shared, active_display_id, displays, force);
   };
 
-  if (!send_video_info(shared, capturer, encoder)) {
+  auto is_discrete_target = [&]() -> bool {
+    return !vdd_mgr.is_active() || (active_cfg.has_display_select && !active_target_is_vdd);
+  };
+
+  if (!send_video_info(shared, capturer, encoder, is_discrete_target())) {
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
     ::closesocket(client_sock);
@@ -1727,7 +1731,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         shared.stream_h = capturer.stream_height();
         shared.desktop_rect = capturer.desktop_rect();
       }
-      send_video_info(shared, capturer, encoder);
+      send_video_info(shared, capturer, encoder, !vdd_mgr.is_active() || (cfg.has_display_select && !active_target_is_vdd));
       (void)push_display_list(true);
       warmup_frames = 8;
       logged_first_frame = false;
@@ -1878,9 +1882,10 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             } else if (should_use_fallback_vdd_for_cfg(next_cfg, vdd_mgr.has_fallback_virtual_display())) {
               vdd_pending_activate = false;
               bool fb_changed = false;
+              const bool persist_xml = next_cfg.has_display_select && next_cfg.display_override_w > 0 && next_cfg.display_override_h > 0;
               bool fb_ok = vdd_mgr.is_fallback_active()
-                               ? vdd_mgr.reconfigure_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed)
-                               : vdd_mgr.activate_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed);
+                               ? vdd_mgr.reconfigure_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed, persist_xml)
+                               : vdd_mgr.activate_fallback(next_cfg.width, next_cfg.height, next_cfg.fps, next_gdi, vrect, &fb_changed, true);
               fallback_pending_resize = !fb_ok && !VirtualDisplayManager::is_default_desktop_active();
             } else if (vdd_mgr.is_fallback_active()) {
               fallback_pending_resize = false;

@@ -2745,7 +2745,8 @@ bool VirtualDisplayManager::apply_fallback_display_mode(
     uint32_t req_fps,
     std::wstring& out_gdi_device,
     DesktopRect& out_rect,
-    bool* out_mode_changed) {
+    bool* out_mode_changed,
+    bool persist_missing_mode) {
   if (out_mode_changed) *out_mode_changed = false;
   std::wstring target_gdi;
   bool target_is_mtt_vdd = false;
@@ -2782,7 +2783,7 @@ bool VirtualDisplayManager::apply_fallback_display_mode(
     return true;
   }
 
-  if (!exact_res && target_is_mtt_vdd) {
+  if (persist_missing_mode && !exact_res && target_is_mtt_vdd) {
     persist_mtt_vdd_xml_resolution(req_w, req_h, req_fps);
   }
 
@@ -2854,8 +2855,9 @@ bool VirtualDisplayManager::activate_fallback(
     uint32_t req_fps,
     std::wstring& out_gdi_device,
     DesktopRect& out_rect,
-    bool* out_mode_changed) {
-  if (!apply_fallback_display_mode(req_w, req_h, req_fps, out_gdi_device, out_rect, out_mode_changed)) {
+    bool* out_mode_changed,
+    bool persist_missing_mode) {
+  if (!apply_fallback_display_mode(req_w, req_h, req_fps, out_gdi_device, out_rect, out_mode_changed, persist_missing_mode)) {
     return false;
   }
   ::SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -2868,8 +2870,9 @@ bool VirtualDisplayManager::reconfigure_fallback(
     uint32_t req_fps,
     std::wstring& out_gdi_device,
     DesktopRect& out_rect,
-    bool* out_mode_changed) {
-  return apply_fallback_display_mode(req_w, req_h, req_fps, out_gdi_device, out_rect, out_mode_changed);
+    bool* out_mode_changed,
+    bool persist_missing_mode) {
+  return apply_fallback_display_mode(req_w, req_h, req_fps, out_gdi_device, out_rect, out_mode_changed, persist_missing_mode);
 }
 
 void VirtualDisplayManager::restore_fallback_display_if_needed() {

@@ -142,6 +142,9 @@ inline void writeU32BE(uint8_t* p, uint32_t v) {
   p[3] = static_cast<uint8_t>(v & 0xFF);
 }
 
+inline constexpr uint8_t VIDEO_INFO_FLAG_HEVC = 0x01;
+inline constexpr uint8_t VIDEO_INFO_FLAG_DISCRETE_RESOLUTION = 0x02;
+
 struct VideoInfo {
   uint32_t captureWidth = 1920;
   uint32_t captureHeight = 1080;
@@ -149,6 +152,7 @@ struct VideoInfo {
   uint32_t streamHeight = 1080;
   uint8_t fps = 60;
   bool isHevc = false;
+  bool discreteResolution = false;
   uint16_t cursorRefHeightPx = 0;
   uint16_t hostScalePercent = 0;
 };
@@ -324,6 +328,46 @@ inline void fitClientSizeToAspectInBounds(
   }
   outClientW = cw;
   outClientH = ch;
+}
+
+inline bool shouldSnapWindowToHostAspect(
+    int clientW,
+    int clientH,
+    int aspectW,
+    int aspectH) {
+  if (clientW <= 0 || clientH <= 0 || aspectW <= 0 || aspectH <= 0) {
+    return false;
+  }
+  const int64_t diff = std::abs(
+      static_cast<int64_t>(clientW) * static_cast<int64_t>(aspectH) -
+      static_cast<int64_t>(clientH) * static_cast<int64_t>(aspectW));
+  return diff > static_cast<int64_t>(std::max(clientW, clientH));
+}
+
+inline void computeSnapClientSizeForHostStream(
+    int curClientW,
+    int curClientH,
+    int streamW,
+    int streamH,
+    int capW,
+    int capH,
+    int maxClientW,
+    int maxClientH,
+    int& outClientW,
+    int& outClientH) {
+  const int aw = (capW > 0 && capH > 0) ? capW : streamW;
+  const int ah = (capW > 0 && capH > 0) ? capH : streamH;
+  if (streamW >= 320 && streamH >= 240 &&
+      streamW <= maxClientW && streamH <= maxClientH &&
+      ((streamW == curClientW && std::abs(streamH - curClientH) > 2 && streamH <= curClientH) ||
+       (streamH == curClientH && std::abs(streamW - curClientW) > 2 && streamW <= curClientW))) {
+    outClientW = streamW;
+    outClientH = streamH;
+    return;
+  }
+  const double ratio = static_cast<double>(aw) / static_cast<double>(ah);
+  const int desiredCW = static_cast<int>(std::lround(std::sqrt(static_cast<double>(curClientW) * curClientH * ratio)));
+  fitClientSizeToAspectInBounds(desiredCW, 0, aw, ah, maxClientW, maxClientH, outClientW, outClientH);
 }
 
 inline void computeInitialViewerClientSize(
@@ -616,7 +660,8 @@ inline bool parseVideoInfo(const uint8_t* p, size_t len, VideoInfo& out) {
   out.streamWidth = std::max<uint32_t>(1, readU16BE(p + 4));
   out.streamHeight = std::max<uint32_t>(1, readU16BE(p + 6));
   out.fps = p[8];
-  out.isHevc = (p[9] & 0x01) != 0;
+  out.isHevc = (p[9] & VIDEO_INFO_FLAG_HEVC) != 0;
+  out.discreteResolution = (p[9] & VIDEO_INFO_FLAG_DISCRETE_RESOLUTION) != 0;
   if (len >= 14) {
     out.cursorRefHeightPx = readU16BE(p + 10);
     out.hostScalePercent = readU16BE(p + 12);

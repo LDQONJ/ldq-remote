@@ -880,6 +880,59 @@ int64_t steady_now_ms() {
       .count();
 }
 
+std::atomic<int64_t> g_last_mouse_btn_ms{0};
+std::atomic<LONG> g_last_mouse_btn_x{0};
+std::atomic<LONG> g_last_mouse_btn_y{0};
+
+void note_mouse_button_activity(LONG px, LONG py) {
+  g_last_mouse_btn_x.store(px, std::memory_order_relaxed);
+  g_last_mouse_btn_y.store(py, std::memory_order_relaxed);
+  g_last_mouse_btn_ms.store(steady_now_ms(), std::memory_order_release);
+}
+
+}  // namespace
+
+bool should_defer_cursor_probe_for_mouse_activity(
+    int64_t now_ms,
+    int64_t last_btn_ms,
+    POINT btn_pt,
+    POINT cur_pt,
+    DWORD dblclk_time_ms,
+    int dblclk_cx,
+    int dblclk_cy) {
+  if (last_btn_ms <= 0 || now_ms < last_btn_ms) {
+    return false;
+  }
+  const int64_t guard_ms = std::clamp<int64_t>(static_cast<int64_t>(dblclk_time_ms), 200LL, 1000LL) + 100LL;
+  if ((now_ms - last_btn_ms) >= guard_ms) {
+    return false;
+  }
+  const int tol_x = std::max(4, dblclk_cx);
+  const int tol_y = std::max(4, dblclk_cy);
+  return std::abs(cur_pt.x - btn_pt.x) <= tol_x && std::abs(cur_pt.y - btn_pt.y) <= tol_y;
+}
+
+bool should_defer_thread_input_cursor_probe(POINT cur_pt) {
+  const int64_t last_btn_ms = g_last_mouse_btn_ms.load(std::memory_order_acquire);
+  if (last_btn_ms <= 0) {
+    return false;
+  }
+  const POINT btn_pt{
+      g_last_mouse_btn_x.load(std::memory_order_relaxed),
+      g_last_mouse_btn_y.load(std::memory_order_relaxed),
+  };
+  return should_defer_cursor_probe_for_mouse_activity(
+      steady_now_ms(),
+      last_btn_ms,
+      btn_pt,
+      cur_pt,
+      ::GetDoubleClickTime(),
+      ::GetSystemMetrics(SM_CXDOUBLECLK),
+      ::GetSystemMetrics(SM_CYDOUBLECLK));
+}
+
+namespace {
+
 bool map_screen_rect_to_caret_sample(
     const RECT& screen_rc,
     const DesktopRect& rect,
@@ -1284,6 +1337,9 @@ void inject_mouse_button(
     uint32_t stream_w,
     uint32_t stream_h) {
   g_touch_state.touch_cursor_suppressed.store(false, std::memory_order_release);
+  LONG px = 0, py = 0;
+  map_stream_point_to_screen_pixel(rect, x, y, stream_w, stream_h, px, py);
+  note_mouse_button_activity(px, py);
   ensure_input_desktop();
   LONG vx = 0, vy = 0;
   map_to_virtual_desktop(rect, x, y, stream_w, stream_h, vx, vy);

@@ -32,7 +32,7 @@
 namespace ldq_viewer {
 
 struct DirectStreamCallbacks {
-  std::function<void(int width, int height, int captureW, int captureH, const std::string& codecTag)> onConnected;
+  std::function<void(int width, int height, int captureW, int captureH, const std::string& codecTag, bool discreteResolution)> onConnected;
   std::function<void(int width, int height)> onResolutionChanging;
   std::function<void()> onHostUpdating;
   std::function<void(const std::string& hostName, int timeoutSec)> onAwaitingConsent;
@@ -79,7 +79,8 @@ class DirectStreamHost {
   void setLocalAudioMuted(bool muted);
 
   void onWindowResized(int clientW, int clientH, bool syncDynamicNow = false);
-  void syncWindowResolutionIfDynamic(bool forceResync = false);
+  bool syncWindowResolutionIfDynamic(bool forceResync = false);
+  void noteAspectSnappedClientSize(int clientW, int clientH);
   void setFullscreen(bool fullscreen) { cfg_.fullscreen = fullscreen; }
   void onPaint();
   void onFocusChanged(bool focused);
@@ -100,6 +101,7 @@ class DirectStreamHost {
   int currentHeight() const { return streamH_.load(); }
   int currentCaptureWidth() const { return captureW_.load(); }
   int currentCaptureHeight() const { return captureH_.load(); }
+  bool isDiscreteResolutionHost() const { return discreteResolutionMode_.load(); }
   bool hasVideoInfo() const { return videoInfoReceived_.load(); }
   bool isVideoReady() const { return videoInfoReceived_.load(); }
   std::string currentCodecTag() const;
@@ -191,6 +193,7 @@ class DirectStreamHost {
   std::atomic<uint32_t> remoteCursorRefHeightPx_{0};
   std::atomic<uint32_t> remoteHostScalePercent_{0};
   std::atomic<bool> videoInfoReceived_{false};
+  std::atomic<bool> discreteResolutionMode_{false};
   std::atomic<bool> activeIsHevc_{false};
   uint32_t lastDynTargetW_ = 0;
   uint32_t lastDynTargetH_ = 0;

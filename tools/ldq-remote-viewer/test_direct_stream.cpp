@@ -1609,6 +1609,34 @@ void testDynamicWindowResolutionHelpers() {
   // Fixed resolution or matching capture+stream suppresses sync.
   assert(!stream::shouldSyncDynamicStreamResize(false, true, 1712, 1550, 1920, 1080, 1920, 1080, 0, 0));
   assert(!stream::shouldSyncDynamicStreamResize(true, true, 1712, 1550, 1712, 1550, 1712, 1550, 0, 0));
+
+  // Discrete host aspect-snap checks (e.g. MttVDD on ARM64 falling back to 2560x1440 / 1920x1200).
+  assert(!stream::shouldSnapWindowToHostAspect(2228, 1254, 2560, 1440));
+  assert(!stream::shouldSnapWindowToHostAspect(1920, 1200, 1920, 1200));
+  assert(stream::shouldSnapWindowToHostAspect(2390, 1254, 2560, 1440));
+  int snapW = 0, snapH = 0;
+  stream::computeSnapClientSizeForHostStream(2390, 1254, 2228, 1254, 2560, 1440, 2800, 1650, snapW, snapH);
+  assert(snapW == 2228 && snapH == 1254);
+  stream::computeSnapClientSizeForHostStream(2400, 1600, 1920, 1200, 1920, 1200, 2800, 1650, snapW, snapH);
+  assert(!stream::shouldSnapWindowToHostAspect(snapW, snapH, 1920, 1200));
+  assert(snapW > 2400 && snapH >= 1500 && snapW <= 2800 && snapH <= 1650);
+
+  // MSG_VIDEO_INFO discrete flag round-trip check.
+  {
+    uint8_t viPayload[14]{};
+    stream::writeU16BE(viPayload + 0, 2560);
+    stream::writeU16BE(viPayload + 2, 1440);
+    stream::writeU16BE(viPayload + 4, 2228);
+    stream::writeU16BE(viPayload + 6, 1254);
+    viPayload[8] = 60;
+    viPayload[9] = stream::VIDEO_INFO_FLAG_HEVC | stream::VIDEO_INFO_FLAG_DISCRETE_RESOLUTION;
+    stream::VideoInfo parsedVi{};
+    assert(stream::parseVideoInfo(viPayload, sizeof(viPayload), parsedVi));
+    assert(parsedVi.isHevc && parsedVi.discreteResolution);
+    viPayload[9] = 0;
+    assert(stream::parseVideoInfo(viPayload, sizeof(viPayload), parsedVi));
+    assert(!parsedVi.isHevc && !parsedVi.discreteResolution);
+  }
 }
 
 void testHudControlPanelSubLabels() {

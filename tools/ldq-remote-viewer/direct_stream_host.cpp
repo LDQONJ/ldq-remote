@@ -295,6 +295,7 @@ bool DirectStreamHost::connectSocket(const std::string& host, int port, std::str
 void DirectStreamHost::startNetworkThreads() {
   stopRequested_.store(false);
   videoInfoReceived_.store(false);
+  discreteResolutionMode_.store(false);
   needIdrAfterConfig_ = true;
   hasLastFedSeq_ = false;
   lastFedSeq_ = 0;
@@ -397,6 +398,7 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
   releaseAllHeldKeys();
   stopNetworkThreads(false);
   videoInfoReceived_.store(false);
+  discreteResolutionMode_.store(false);
   lastDynTargetW_ = 0;
   lastDynTargetH_ = 0;
   {
@@ -446,6 +448,7 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   }
   stopNetworkThreads(sendLockIfConfigured);
   videoInfoReceived_.store(false);
+  discreteResolutionMode_.store(false);
   lastDynTargetW_ = 0;
   lastDynTargetH_ = 0;
   resetRemoteCursorState();
@@ -691,13 +694,17 @@ void DirectStreamHost::recvThreadLoop() {
 
         const bool firstInfo = !everGotVideoInfo;
         everGotVideoInfo = true;
+        discreteResolutionMode_.store(info.discreteResolution);
         videoInfoReceived_.store(true);
         streamW_.store(info.streamWidth);
         streamH_.store(info.streamHeight);
         captureW_.store(info.captureWidth);
         captureH_.store(info.captureHeight);
-        remoteCursorRefHeightPx_.store(info.cursorRefHeightPx);
-        remoteHostScalePercent_.store(info.hostScalePercent);
+        const uint32_t prevRef = remoteCursorRefHeightPx_.exchange(info.cursorRefHeightPx);
+        const uint32_t prevScale = remoteHostScalePercent_.exchange(info.hostScalePercent);
+        if (prevRef != info.cursorRefHeightPx || prevScale != info.hostScalePercent) {
+          invalidateUiCursorCacheAndNotify();
+        }
         activeIsHevc_.store(info.isHevc);
         needIdrAfterConfig_ = true;
         hasLastFedSeq_ = false;
@@ -726,7 +733,8 @@ void DirectStreamHost::recvThreadLoop() {
                                  static_cast<int>(info.streamHeight),
                                  static_cast<int>(info.captureWidth),
                                  static_cast<int>(info.captureHeight),
-                                 info.isHevc ? "HEVC" : "H.264");
+                                 info.isHevc ? "HEVC" : "H.264",
+                                 info.discreteResolution);
         }
         if (firstInfo && cfg_.redirectClipboard) {
           std::string initClip;
@@ -1553,32 +1561,32 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
   }
 }
 
-void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
+bool DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
   if (stopRequested_.load() || !videoInfoReceived_.load()) {
-    return;
+    return false;
   }
   if (cfg_.isAndroidHost()) {
     if (stream::normalizeAndroidResolutionMode(cfg_.androidResolutionMode) != "auto") {
-      return;
+      return false;
     }
     uint32_t wantW = 1920, wantH = 1080;
     computeTargetStreamDimensions(wantW, wantH);
-    if (wantW == 0 || wantH == 0) return;
+    if (wantW == 0 || wantH == 0) return false;
     if (!forceResync &&
         std::abs(static_cast<int>(wantW) - static_cast<int>(lastDynTargetW_)) < 16 &&
         std::abs(static_cast<int>(wantH) - static_cast<int>(lastDynTargetH_)) < 16) {
-      return;
+      return false;
     }
     lastDynTargetW_ = wantW;
     lastDynTargetH_ = wantH;
     enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
-    return;
+    return true;
   }
   if (isActiveDisplayPhysical()) {
-    return;
+    return false;
   }
   if (cfg_.width != 0 || cfg_.height != 0 || !cfg_.dynamicResolution) {
-    return;
+    return false;
   }
   uint32_t wantW = 1920, wantH = 1080;
   computeTargetStreamDimensions(wantW, wantH);
@@ -1595,7 +1603,7 @@ void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
           captureH_.load(),
           prevReqW,
           prevReqH)) {
-    return;
+    return false;
   }
   lastDynTargetW_ = wantW;
   lastDynTargetH_ = wantH;
@@ -1603,6 +1611,7 @@ void DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
   if (callbacks_.onResolutionChanging) {
     callbacks_.onResolutionChanging(static_cast<int>(wantW), static_cast<int>(wantH));
   }
+  return true;
 }
 
 void DirectStreamHost::onWindowResized(int clientW, int clientH, bool syncDynamicNow) {
@@ -1611,6 +1620,12 @@ void DirectStreamHost::onWindowResized(int clientW, int clientH, bool syncDynami
   if (syncDynamicNow) {
     syncWindowResolutionIfDynamic();
   }
+}
+
+void DirectStreamHost::noteAspectSnappedClientSize(int clientW, int clientH) {
+  if (clientW <= 0 || clientH <= 0) return;
+  lastDynTargetW_ = static_cast<uint32_t>(clientW);
+  lastDynTargetH_ = static_cast<uint32_t>(clientH);
 }
 
 void DirectStreamHost::onPaint() {
@@ -2122,6 +2137,12 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       uiActiveHcursor_ = nullptr;
       uiSyncedCursorVersion_ = 0;
       applyCursorIfInsideClient(inputBlocked);
+      return false;
+
+    case WM_SETTINGCHANGE:
+      if (wp == SPI_SETCURSORS || wp == 0) {
+        invalidateUiCursorCacheAndNotify();
+      }
       return false;
 
     case WM_SETCURSOR: {

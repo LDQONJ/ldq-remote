@@ -86,6 +86,23 @@ uint16_t measure_rgba_visible_height(
 
 CursorRefMetrics query_host_cursor_ref_metrics(const DesktopRect& rect);
 
+bool should_run_suppressed_cursor_probe(
+    bool has_last_probe,
+    bool same_pt,
+    bool same_hwnd,
+    int64_t elapsed_ms,
+    bool defer_for_mouse_btn,
+    bool settled_after_move);
+
+bool normalize_extracted_hcursor_rgba(
+    uint16_t& io_w,
+    uint16_t& io_h,
+    uint16_t& io_hot_x,
+    uint16_t& io_hot_y,
+    std::vector<uint8_t>& io_rgba,
+    int host_sm_cursor,
+    uint32_t cursor_base_size);
+
 /// Normalizes a DXGI_MODE_ROTATION value (treating UNSPECIFIED as IDENTITY).
 DXGI_MODE_ROTATION normalize_dxgi_rotation(DXGI_MODE_ROTATION rot);
 
@@ -256,6 +273,12 @@ class DxgiCapturer {
   std::unique_ptr<CpuWorkerPool> cpu_pool_;
   std::unique_ptr<SuppressedCursorProbe> suppressed_cursor_probe_;
   bool logged_cursor_suppressed_ = false;
+  CursorRefMetrics cached_cursor_metrics_{};
+  int cached_cursor_sm_ = 32;
+  std::chrono::steady_clock::time_point last_cursor_env_refresh_at_{};
+  uint32_t last_extracted_cursor_dpi_ = 0;
+  uint32_t last_extracted_cursor_base_ = 0;
+  void refresh_cursor_metrics_cache(bool force);
 
   Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_dev_;
   Microsoft::WRL::ComPtr<ID3D11VideoContext> video_ctx_;

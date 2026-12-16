@@ -181,6 +181,15 @@ int run_numlock_sync_self_test();
 void inject_mouse_move(const DesktopRect& rect, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 void inject_mouse_button(const DesktopRect& rect, uint8_t button, bool is_down, uint16_t x, uint16_t y, uint32_t stream_w, uint32_t stream_h);
 void inject_mouse_scroll(int16_t dx, int16_t dy);
+bool should_defer_cursor_probe_for_mouse_activity(
+    int64_t now_ms,
+    int64_t last_btn_ms,
+    POINT btn_pt,
+    POINT cur_pt,
+    DWORD dblclk_time_ms,
+    int dblclk_cx,
+    int dblclk_cy);
+bool should_defer_thread_input_cursor_probe(POINT cur_pt);
 void inject_touch_frame(const DesktopRect& rect, const TouchContactEvent* contacts, size_t count, uint32_t stream_w, uint32_t stream_h);
 bool has_active_touch_contacts();
 bool is_touch_cursor_suppressed();
