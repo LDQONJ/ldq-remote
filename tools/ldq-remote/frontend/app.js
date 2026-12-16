@@ -1,5 +1,19 @@
 const appApi = () => window.go?.main?.App;
 
+function bindModalBackdropDismiss(modalId, onClose) {
+  const modal = document.getElementById(modalId);
+  if (!modal || typeof onClose !== "function") return () => {};
+  const helper = window.LdqModalBackdrop;
+  if (helper?.bindBackdropDismiss) {
+    return helper.bindBackdropDismiss(modal, onClose);
+  }
+  const listener = (ev) => {
+    if (ev.target === modal) onClose(ev);
+  };
+  modal.addEventListener("click", listener);
+  return () => modal.removeEventListener("click", listener);
+}
+
 let currentSnapshot = null;
 let currentClientSnap = null;
 let formDirty = false;
@@ -1664,9 +1678,7 @@ function wireEvents() {
   document.getElementById("pairingQrBtn").onclick = openQrZoomModal;
   document.getElementById("zoomQrBtn").onclick = openQrZoomModal;
   document.getElementById("qrZoomCloseBtn").onclick = closeQrZoomModal;
-  document.getElementById("qrZoomModal").onclick = (ev) => {
-    if (ev.target === ev.currentTarget) closeQrZoomModal();
-  };
+  bindModalBackdropDismiss("qrZoomModal", closeQrZoomModal);
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       closeQrZoomModal();
@@ -1816,11 +1828,7 @@ function wireEvents() {
     closeStopServiceConfirmModal();
     if (fn) void fn();
   });
-  document.getElementById("stopServiceConfirmModal")?.addEventListener("click", (ev) => {
-    if (ev.target === ev.currentTarget) {
-      closeStopServiceConfirmModal();
-    }
-  });
+  bindModalBackdropDismiss("stopServiceConfirmModal", closeStopServiceConfirmModal);
 
   function isVddRebootMessage(msg) {
     const lower = String(msg || "").toLowerCase();
@@ -2051,9 +2059,7 @@ function wireEvents() {
   });
   document.getElementById("vddGuideCloseBtn").onclick = closeVddGuideModal;
   document.getElementById("vddGuideCancelBtn").onclick = closeVddGuideModal;
-  document.getElementById("vddGuideModal").onclick = (ev) => {
-    if (ev.target === ev.currentTarget) closeVddGuideModal();
-  };
+  bindModalBackdropDismiss("vddGuideModal", closeVddGuideModal);
   document.getElementById("vddGuideCopyAllBtn").onclick = async () => {
     const data = buildVddGuideData(vddGuideErrorText);
     const list = data.sections[vddGuideTab] || [];
@@ -5241,12 +5247,7 @@ function wireRemoteClientEvents() {
     }
   });
 
-  const ddModal = document.getElementById("deviceDetailModal");
-  ddModal?.addEventListener("click", (ev) => {
-    if (ev.target === ddModal) {
-      closeDeviceDetailCardModal();
-    }
-  });
+  bindModalBackdropDismiss("deviceDetailModal", closeDeviceDetailCardModal);
   document.getElementById("ddCloseBtn")?.addEventListener("click", closeDeviceDetailCardModal);
   const triggerHeroConnect = () => {
     if (ddFileConnecting) return;
@@ -5328,11 +5329,7 @@ function wireRemoteClientEvents() {
   });
 
   document.getElementById("pfModalCloseBtn")?.addEventListener("click", closePortForwardModal);
-  document.getElementById("portForwardModal")?.addEventListener("click", (ev) => {
-    if (ev.target?.id === "portForwardModal") {
-      closePortForwardModal();
-    }
-  });
+  bindModalBackdropDismiss("portForwardModal", closePortForwardModal);
   document.getElementById("pfStandaloneToggle")?.addEventListener("change", async (ev) => {
     if (!pfModalProfileId || pfStandalonePending) return;
     const enable = Boolean(ev.target.checked);
@@ -6324,15 +6321,29 @@ function wireExtendEvents() {
   document.getElementById("extendDisconnectBtn")?.addEventListener("click", () => {
     void handleExtendDisconnect();
   });
-  document.addEventListener("click", (ev) => {
-    if (!extendOpen) return;
-    const pop = document.getElementById("extendPopover");
-    const hdrBtn = document.getElementById("extendHeaderBtn");
-    if (pop?.contains(ev.target) || hdrBtn?.contains(ev.target)) {
-      return;
-    }
-    openExtendPopover(false);
-  });
+  const outsideHelper = window.LdqModalBackdrop;
+  if (outsideHelper?.bindOutsideClickDismiss) {
+    outsideHelper.bindOutsideClickDismiss({
+      doc: document,
+      isOpen: () => extendOpen,
+      isInside: (target) => {
+        const pop = document.getElementById("extendPopover");
+        const hdrBtn = document.getElementById("extendHeaderBtn");
+        return Boolean(pop?.contains(target) || hdrBtn?.contains(target));
+      },
+      onClose: () => openExtendPopover(false),
+    });
+  } else {
+    document.addEventListener("click", (ev) => {
+      if (!extendOpen) return;
+      const pop = document.getElementById("extendPopover");
+      const hdrBtn = document.getElementById("extendHeaderBtn");
+      if (pop?.contains(ev.target) || hdrBtn?.contains(ev.target)) {
+        return;
+      }
+      openExtendPopover(false);
+    });
+  }
   window.addEventListener("resize", () => {
     if (extendOpen) {
       positionExtendPopover();
@@ -7812,9 +7823,7 @@ function wireFileTransferEvents() {
     if (ev.key === "Enter") filePromptResolver?.(true);
     else if (ev.key === "Escape") filePromptResolver?.(false);
   });
-  document.getElementById("filePromptModal")?.addEventListener("click", (ev) => {
-    if (ev.target === ev.currentTarget) filePromptResolver?.(false);
-  });
+  bindModalBackdropDismiss("filePromptModal", () => filePromptResolver?.(false));
 }
 
 async function writePlainClipboardText(text) {
