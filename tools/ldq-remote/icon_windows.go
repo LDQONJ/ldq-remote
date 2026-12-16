@@ -47,7 +47,7 @@ func createMinimalAppIcon(online bool) windows.Handle {
 		0x00030000, // dwVersion
 		uintptr(cx),
 		uintptr(cy),
-		0x00008000,
+		0x00000000,
 	)
 	return windows.Handle(h)
 }

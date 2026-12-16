@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	wmDestroy          = 0x0002
-	wmCommand          = 0x0111
+	wmDestroy           = 0x0002
+	wmTimer             = 0x0113
+	wmCommand           = 0x0111
 	wmNull             = 0x0000
 	wmLButtonUp        = 0x0202
 	wmLButtonDblClk    = 0x0203
@@ -45,7 +46,10 @@ const (
 	menuCmdOpen        = 1001
 	menuCmdRestartHost = 1002
 	menuCmdRestoreDisp = 1003
-	menuCmdQuit        = 1004
+	menuCmdQuit         = 1004
+	trayRetryTimerID    = 1
+	trayRetryIntervalMs = 800
+	trayMaxAutoRetries  = 15
 )
 
 var (
@@ -67,6 +71,8 @@ var (
 	procAppendMenuW          = user32TrayDLL.NewProc("AppendMenuW")
 	procSetMenuDefaultItem   = user32TrayDLL.NewProc("SetMenuDefaultItem")
 	procTrackPopupMenu       = user32TrayDLL.NewProc("TrackPopupMenu")
+	procSetTimer             = user32TrayDLL.NewProc("SetTimer")
+	procKillTimer            = user32TrayDLL.NewProc("KillTimer")
 	procRegisterWindowMsgW   = user32TrayDLL.NewProc("RegisterWindowMessageW")
 	procShellNotifyIconW     = shell32TrayDLL.NewProc("Shell_NotifyIconW")
 )
@@ -127,18 +133,25 @@ type TrayController struct {
 	online            bool
 	statusLabel       string
 	tip               string
+	stateSeq          uint64
+	syncedSeq         uint64
+	shellAdded        bool
+	retryCount        int
 	pendingNotifTitle string
 	pendingNotifBody  string
 	hasPendingNotif   bool
 	callbacks         TrayCallbacks
 	taskbarMsg        uint32
 	doneCh            chan struct{}
+	shellNotifyFn     func(action uint32, nid *notifyIconDataW) bool
+	postUpdateFn      func(hwnd windows.Handle) bool
 }
 
 func StartTray(cb TrayCallbacks) (*TrayController, error) {
 	tc := &TrayController{
 		statusLabel: "状态：检测中...",
 		tip:         "LDQ远程",
+		stateSeq:    1,
 		callbacks:   cb,
 		doneCh:      make(chan struct{}),
 	}
@@ -156,22 +169,31 @@ func (t *TrayController) UpdateStatus(online bool, statusLabel, tooltip string) 
 	changed := t.online != online ||
 		(statusLabel != "" && t.statusLabel != statusLabel) ||
 		(tooltip != "" && t.tip != tooltip)
-	if !changed {
+	needsSync := !t.shellAdded || t.syncedSeq != t.stateSeq
+	if !changed && !needsSync {
 		t.mu.Unlock()
 		return
 	}
-	t.online = online
-	if statusLabel != "" {
-		t.statusLabel = statusLabel
-	}
-	if tooltip != "" {
-		t.tip = tooltip
+	if changed {
+		t.online = online
+		if statusLabel != "" {
+			t.statusLabel = statusLabel
+		}
+		if tooltip != "" {
+			t.tip = tooltip
+		}
+		t.stateSeq++
 	}
 	hwnd := t.hwnd
+	postFn := t.postUpdateFn
 	t.mu.Unlock()
 
 	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppTrayUpdate, 0, 0)
+		if postFn != nil {
+			postFn(hwnd)
+		} else {
+			_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppTrayUpdate, 0, 0)
+		}
 	}
 }
 
@@ -302,20 +324,41 @@ func (t *TrayController) runLoop(readyCh chan<- error) {
 
 func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	if t.taskbarMsg != 0 && msg == t.taskbarMsg {
+		t.mu.Lock()
+		t.shellAdded = false
+		t.retryCount = 0
+		t.mu.Unlock()
 		t.applyNotifyIcon(nimAdd)
 		return 0
 	}
 
 	switch msg {
 	case wmAppTrayUpdate:
+		t.mu.Lock()
+		t.retryCount = 0
+		t.mu.Unlock()
 		t.applyNotifyIcon(nimModify)
 		return 0
+
+	case wmTimer:
+		if wParam == trayRetryTimerID {
+			t.mu.RLock()
+			synced := t.shellAdded && t.syncedSeq == t.stateSeq
+			t.mu.RUnlock()
+			if synced {
+				_, _, _ = procKillTimer.Call(uintptr(hwnd), trayRetryTimerID)
+			} else {
+				t.applyNotifyIcon(nimModify)
+			}
+			return 0
+		}
 
 	case wmAppTrayNotify:
 		t.applyBalloonNotification()
 		return 0
 
 	case wmAppTrayQuit:
+		_, _, _ = procKillTimer.Call(uintptr(hwnd), trayRetryTimerID)
 		t.applyNotifyIcon(nimDelete)
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return 0
@@ -345,11 +388,21 @@ func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam
 	return ret
 }
 
+func (t *TrayController) invokeShellNotify(action uint32, nid *notifyIconDataW) bool {
+	if t.shellNotifyFn != nil {
+		return t.shellNotifyFn(action, nid)
+	}
+	ret, _, _ := procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(nid)))
+	return ret != 0
+}
+
 func (t *TrayController) applyNotifyIcon(action uint32) {
 	t.mu.RLock()
 	hwnd := t.hwnd
 	online := t.online
 	tip := t.tip
+	seq := t.stateSeq
+	shellAdded := t.shellAdded
 	icon := t.iconStandby
 	if online && t.iconOnline != 0 {
 		icon = t.iconOnline
@@ -368,7 +421,46 @@ func (t *TrayController) applyNotifyIcon(action uint32) {
 	nid.uCallbackMessage = wmAppTrayCallback
 	nid.hIcon = icon
 	copyUTF16Fixed(nid.szTip[:], tip)
-	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+
+	if action == nimDelete {
+		_ = t.invokeShellNotify(nimDelete, &nid)
+		t.mu.Lock()
+		t.shellAdded = false
+		t.mu.Unlock()
+		return
+	}
+
+	effectiveAction := action
+	if effectiveAction == nimModify && !shellAdded {
+		effectiveAction = nimAdd
+	}
+	ok := t.invokeShellNotify(effectiveAction, &nid)
+	if !ok && effectiveAction == nimModify {
+		// Explorer may have dropped the icon entry or missed registration; re-add cleanly.
+		ok = t.invokeShellNotify(nimAdd, &nid)
+	}
+
+	t.mu.Lock()
+	if ok {
+		t.shellAdded = true
+		if seq > t.syncedSeq {
+			t.syncedSeq = seq
+		}
+		t.retryCount = 0
+		needTimer := t.syncedSeq != t.stateSeq
+		t.mu.Unlock()
+		if !needTimer && t.shellNotifyFn == nil {
+			_, _, _ = procKillTimer.Call(uintptr(hwnd), trayRetryTimerID)
+		}
+		return
+	}
+	t.retryCount++
+	shouldArmTimer := t.retryCount <= trayMaxAutoRetries
+	t.mu.Unlock()
+
+	if shouldArmTimer && t.shellNotifyFn == nil {
+		_, _, _ = procSetTimer.Call(uintptr(hwnd), trayRetryTimerID, trayRetryIntervalMs, 0)
+	}
 }
 
 func (t *TrayController) applyBalloonNotification() {
@@ -383,6 +475,8 @@ func (t *TrayController) applyBalloonNotification() {
 	hwnd := t.hwnd
 	online := t.online
 	tip := t.tip
+	seq := t.stateSeq
+	shellAdded := t.shellAdded
 	icon := t.iconStandby
 	if online && t.iconOnline != 0 {
 		icon = t.iconOnline
@@ -392,6 +486,10 @@ func (t *TrayController) applyBalloonNotification() {
 		balloonIcon = t.iconOnline
 	}
 	t.mu.Unlock()
+
+	if !shellAdded {
+		t.applyNotifyIcon(nimAdd)
+	}
 
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
@@ -409,7 +507,14 @@ func (t *TrayController) applyBalloonNotification() {
 	} else {
 		nid.dwInfoFlags = niifInfo
 	}
-	_, _, _ = procShellNotifyIconW.Call(uintptr(nimModify), uintptr(unsafe.Pointer(&nid)))
+	if t.invokeShellNotify(nimModify, &nid) {
+		t.mu.Lock()
+		t.shellAdded = true
+		if seq > t.syncedSeq {
+			t.syncedSeq = seq
+		}
+		t.mu.Unlock()
+	}
 }
 
 func (t *TrayController) showContextMenu(hwnd windows.Handle) {

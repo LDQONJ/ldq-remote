@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tunnel "com.ldq/ldq-tunnel"
+	"golang.org/x/sys/windows"
 )
 
 func TestCreateMinimalAppIcon(t *testing.T) {
@@ -43,20 +44,106 @@ func TestCreateMinimalAppIcon(t *testing.T) {
 }
 
 func TestTrayUpdateStatusDeduplicated(t *testing.T) {
-	tc := &TrayController{
+	posts := 0
+	var tc *TrayController
+	tc = &TrayController{
+		hwnd:        1,
 		online:      false,
 		statusLabel: "状态：检测中...",
 		tip:         "LDQ远程",
+		stateSeq:    1,
+		syncedSeq:   1,
+		shellAdded:  true,
+		postUpdateFn: func(_ windows.Handle) bool {
+			posts++
+			tc.mu.Lock()
+			tc.syncedSeq = tc.stateSeq
+			tc.mu.Unlock()
+			return true
+		},
 	}
 	tc.UpdateStatus(true, "状态：运行中", "LDQ远程：运行中")
 	if !tc.online || tc.statusLabel != "状态：运行中" || tc.tip != "LDQ远程：运行中" {
 		t.Fatalf("expected first update to apply, got online=%v label=%q tip=%q", tc.online, tc.statusLabel, tc.tip)
 	}
-	// Identical status update should short-circuit without needing hwnd or Win32 PostMessage.
+	if posts != 1 {
+		t.Fatalf("expected 1 post on status change, got %d", posts)
+	}
+	// Identical status update should short-circuit once shell state is already synced.
 	tc.UpdateStatus(true, "状态：运行中", "LDQ远程：运行中")
 	tc.UpdateStatus(true, "", "")
+	if posts != 1 {
+		t.Fatalf("expected identical synced updates to deduplicate, got posts=%d", posts)
+	}
 	if !tc.online || tc.statusLabel != "状态：运行中" || tc.tip != "LDQ远程：运行中" {
 		t.Fatalf("unexpected state mutation on identical update")
+	}
+}
+
+func TestTrayUpdateStatusRetriesUntilShellSync(t *testing.T) {
+	var actions []uint32
+	allowModify := false
+	allowAdd := true
+	posts := 0
+	var tc *TrayController
+	tc = &TrayController{
+		hwnd:        1,
+		iconOnline:  101,
+		iconStandby: 102,
+		online:      false,
+		statusLabel: "状态：检测中...",
+		tip:         "LDQ远程",
+		stateSeq:    1,
+		shellNotifyFn: func(action uint32, _ *notifyIconDataW) bool {
+			actions = append(actions, action)
+			switch action {
+			case nimAdd:
+				return allowAdd
+			case nimModify:
+				return allowModify
+			default:
+				return true
+			}
+		},
+		postUpdateFn: func(_ windows.Handle) bool {
+			posts++
+			return true
+		},
+	}
+
+	tc.applyNotifyIcon(nimAdd)
+	if !tc.shellAdded || tc.syncedSeq != 1 {
+		t.Fatalf("expected initial add to sync seq=1, got added=%v syncedSeq=%d", tc.shellAdded, tc.syncedSeq)
+	}
+
+	// Flip to online while Explorer rejects both NIM_MODIFY and fallback NIM_ADD transiently.
+	allowAdd = false
+	tc.UpdateStatus(true, "状态：运行中 · win-pc", "LDQ远程：运行中 (win-pc)")
+	tc.applyNotifyIcon(nimModify)
+	if tc.syncedSeq == tc.stateSeq {
+		t.Fatalf("expected syncedSeq (%d) to stay behind stateSeq (%d) after shell failure", tc.syncedSeq, tc.stateSeq)
+	}
+
+	// Subsequent identical UpdateStatus polls must keep re-posting until shell sync succeeds.
+	tc.UpdateStatus(true, "", "")
+	if posts != 2 {
+		t.Fatalf("expected identical poll while unsynced to re-post update, got posts=%d", posts)
+	}
+
+	// Simulate Explorer recovering on nimModify -> fallback nimAdd or nimModify success.
+	allowModify = true
+	tc.applyNotifyIcon(nimModify)
+	if tc.syncedSeq != tc.stateSeq || !tc.shellAdded {
+		t.Fatalf("expected syncedSeq=%d after recovery, got %d (added=%v)", tc.stateSeq, tc.syncedSeq, tc.shellAdded)
+	}
+
+	// Now identical UpdateStatus polls should deduplicate again.
+	tc.UpdateStatus(true, "状态：运行中 · win-pc", "LDQ远程：运行中 (win-pc)")
+	if posts != 2 {
+		t.Fatalf("expected no extra post once synced, got posts=%d", posts)
+	}
+	if len(actions) < 3 || actions[0] != nimAdd || actions[1] != nimModify {
+		t.Fatalf("unexpected Shell_NotifyIcon action sequence: %v", actions)
 	}
 }
 
