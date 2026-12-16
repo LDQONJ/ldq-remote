@@ -1115,10 +1115,15 @@ void DxgiCapturer::release_cpu_pipeline() {
   rotated_bgra_buf_.clear();
 }
 
-bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, const wchar_t* preferred_gdi_device) {
+bool DxgiCapturer::init(uint32_t stream_w,
+                        uint32_t stream_h,
+                        bool force_gdi,
+                        const wchar_t* preferred_gdi_device,
+                        bool force_cpu_pipeline) {
   requested_w_ = stream_w;
   requested_h_ = stream_h;
   requested_force_gdi_ = force_gdi;
+  requested_force_cpu_pipeline_ = force_cpu_pipeline;
   preferred_gdi_device_ = (preferred_gdi_device && *preferred_gdi_device) ? std::wstring(preferred_gdi_device) : std::wstring();
   release_capture_resources();
   has_cached_frame_ = false;
@@ -1325,11 +1330,14 @@ bool DxgiCapturer::init(uint32_t stream_w, uint32_t stream_h, bool force_gdi, co
       uint32_t target_w = 0, target_h = 0;
       fit_preserving_aspect(capture_w_, capture_h_, stream_w, stream_h, target_w, target_h);
 
-      bool pipeline_ok = !is_sw_adapter && ((flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) != 0) &&
+      bool pipeline_ok = !force_cpu_pipeline && !is_sw_adapter &&
+                         ((flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) != 0) &&
                          create_video_processor(target_w, target_h);
       if (!pipeline_ok) {
         std::printf("[dxgi] %s -> activating fast CPU BGRA->NV12 pipeline\n",
-                    is_sw_adapter ? "software adapter detected" : "VideoProcessor unavailable");
+                    force_cpu_pipeline
+                        ? "CPU pipeline requested by encoder setting"
+                        : (is_sw_adapter ? "software adapter detected" : "VideoProcessor unavailable"));
         pipeline_ok = create_cpu_pipeline(target_w, target_h, true);
       }
       if (!pipeline_ok) {
@@ -1395,7 +1403,7 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
   fit_preserving_aspect(capture_w_, capture_h_, stream_w, stream_h, target_w, target_h);
 
   bool gpu_vp_ok = false;
-  {
+  if (!requested_force_cpu_pipeline_) {
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL chosen{};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -1719,7 +1727,11 @@ bool DxgiCapturer::reinit_for_mode_change(const char* reason) {
   const uint32_t reinit_h = requested_h_ > 0 ? requested_h_ : stream_h_;
   dup_fail_streak_ = 0;
   std::fprintf(stderr, "[dxgi] %s, reinitializing capturer\n", reason ? reason : "output mode changed");
-  return init(reinit_w, reinit_h, requested_force_gdi_, preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str());
+  return init(reinit_w,
+              reinit_h,
+              requested_force_gdi_,
+              preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str(),
+              requested_force_cpu_pipeline_);
 }
 
 bool DxgiCapturer::adapt_pre_rotated_texture_shape(uint32_t tex_w, uint32_t tex_h) {
@@ -2116,7 +2128,8 @@ bool DxgiCapturer::reinit_for_desktop_transition(const wchar_t* reason, const st
       reinit_w,
       reinit_h,
       requested_force_gdi_,
-      preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str());
+      preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str(),
+      requested_force_cpu_pipeline_);
   const auto now = std::chrono::steady_clock::now();
   if (!active_desktop.empty() &&
       _wcsicmp(bound_desktop_name_.c_str(), prev_bound.c_str()) == 0 &&

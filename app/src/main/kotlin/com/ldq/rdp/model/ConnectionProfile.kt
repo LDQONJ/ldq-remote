@@ -621,6 +621,7 @@ data class ConnectionProfile(
   val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
   val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
   val streamFps: Int = 60,
+  val preferHevc: Boolean = true,
   val scalePercent: Int = 100,
   val streamScalePercent: Int = 0, // 0 = keep Windows current/default DPI scaling
   val codecMode: CodecMode = CodecMode.AVC420,
@@ -665,6 +666,8 @@ data class ConnectionProfile(
   val displayOverrides: Map<String, DisplayOverrideConfig> = emptyMap(),
   val overlayHintIps: List<String> = emptyList(),
   val portForwards: List<PortForwardRule> = emptyList(),
+  val videoEncoder: String = "",
+  val hostVideoEncoders: HostVideoEncoderCapabilities = HostVideoEncoderCapabilities(),
 ) {
   val isMacOsHost: Boolean
     get() = normalizeHostOs(hostOs) == "darwin"
@@ -673,7 +676,7 @@ data class ConnectionProfile(
     get() = normalizeHostOs(hostOs) == "android"
 
   val isWindowsHost: Boolean
-    get() = !isMacOsHost && !isAndroidHost
+    get() = !isMacOsHost && !isAndroidHost && normalizeHostOs(hostOs) != "linux"
 
   val isStreamOnlyHost: Boolean
     get() = isMacOsHost || isAndroidHost
@@ -954,4 +957,118 @@ fun splitManualPeerHintIps(raw: String, maxCount: Int = MAX_OVERLAY_HINT_IPS): L
     if (out.size >= cap) break
   }
   return out.toList()
+}
+
+data class HostVideoEncoderInfo(
+  val id: String,
+  val vendor: String = "",
+  val adapterName: String = "",
+  val encoderName: String = "",
+  val supportsHevc: Boolean = true,
+  val supportsH264: Boolean = true,
+)
+
+data class HostVideoEncoderCapabilities(
+  val supported: Boolean = false,
+  val detected: Boolean = false,
+  val cpuAvailable: Boolean = true,
+  val hardwareEncoders: List<HostVideoEncoderInfo> = emptyList(),
+)
+
+data class VideoEncoderOptionItem(
+  val id: String,
+  val label: String,
+  val enabled: Boolean = true,
+)
+
+fun normalizeVideoEncoderPreference(raw: String?): String {
+  val s = raw.orEmpty().trim().lowercase()
+  return when {
+    s.isEmpty() || s == "auto" || s == "hw" || s == "hardware" || s == "gpu" -> ""
+    s == "cpu" || s == "sw" || s == "software" -> "cpu"
+    s == "nvidia" || s == "nvenc" || s == "gpu:nvidia" -> "gpu:nvidia"
+    s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel" -> "gpu:intel"
+    s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd" -> "gpu:amd"
+    s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm" -> "gpu:qualcomm"
+    s.startsWith("gpu:") -> {
+      val suffix = s.removePrefix("gpu:")
+      if (suffix.length in 1..32 && suffix.all { it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }) {
+        "gpu:$suffix"
+      } else {
+        ""
+      }
+    }
+    else -> ""
+  }
+}
+
+fun buildVideoEncoderOptions(
+  caps: HostVideoEncoderCapabilities?,
+  selectedEncoder: String?,
+): Pair<List<VideoEncoderOptionItem>, String> {
+  val hwList = caps?.hardwareEncoders.orEmpty()
+  val detected = caps?.detected == true
+  var effective = normalizeVideoEncoderPreference(selectedEncoder)
+  if (detected && hwList.isEmpty()) {
+    effective = "cpu"
+  } else if (detected && hwList.size == 1 && effective == hwList[0].id) {
+    effective = ""
+  }
+  val options = buildList {
+    when {
+      detected && hwList.isEmpty() -> {
+        add(VideoEncoderOptionItem(id = "", label = "显卡优先（无可用显卡）", enabled = false))
+        add(VideoEncoderOptionItem(id = "cpu", label = "CPU 软件编码", enabled = true))
+      }
+      detected && hwList.size == 1 -> {
+        val hw = hwList[0]
+        val gpuLabel = hw.adapterName.ifBlank { hw.encoderName }.ifBlank { hw.vendor.ifBlank { hw.id } }
+        add(VideoEncoderOptionItem(id = "", label = "显卡优先 ($gpuLabel)", enabled = true))
+        add(VideoEncoderOptionItem(id = "cpu", label = "CPU 软件编码", enabled = true))
+      }
+      detected && hwList.size >= 2 -> {
+        add(VideoEncoderOptionItem(id = "", label = "硬件编码优先", enabled = true))
+        hwList.forEach { hw ->
+          val gpuLabel = hw.adapterName.ifBlank { hw.encoderName }.ifBlank { hw.id }
+          add(VideoEncoderOptionItem(id = hw.id, label = gpuLabel, enabled = true))
+        }
+        add(VideoEncoderOptionItem(id = "cpu", label = "CPU 软件编码", enabled = true))
+      }
+      else -> {
+        add(VideoEncoderOptionItem(id = "", label = "硬件编码优先", enabled = true))
+        add(VideoEncoderOptionItem(id = "cpu", label = "CPU 软件编码", enabled = true))
+      }
+    }
+    if (effective.isNotEmpty() && none { it.id == effective }) {
+      add(VideoEncoderOptionItem(id = effective, label = "$effective（当前设置）", enabled = true))
+    }
+  }
+  return options to effective
+}
+
+fun resolveVideoEncoderSubtitle(
+  caps: HostVideoEncoderCapabilities?,
+  selectedEncoder: String?,
+  activeEncoderName: String = "",
+  activeCodec: String = "",
+): String {
+  val hwList = caps?.hardwareEncoders.orEmpty()
+  val detected = caps?.detected == true
+  if (detected && hwList.isEmpty()) {
+    return "未检测到可用硬件编码器"
+  }
+  if (activeEncoderName.isNotBlank()) {
+    val codecSuffix = if (activeCodec.isNotBlank()) " ($activeCodec)" else ""
+    return "当前生效: $activeEncoderName$codecSuffix"
+  }
+  val norm = normalizeVideoEncoderPreference(selectedEncoder)
+  if (norm == "cpu") {
+    return "强制使用 CPU 软件编码，不占用显卡资源"
+  }
+  if (norm.startsWith("gpu:")) {
+    val matched = hwList.firstOrNull { it.id == norm }
+    val gpuName = matched?.adapterName?.ifBlank { matched.encoderName } ?: norm.removePrefix("gpu:").uppercase()
+    return "指定使用 $gpuName 进行硬件编码，不可用时自动回退 CPU 软件编码"
+  }
+  return "优先使用独立显卡硬件编码，不可用时自动回退 CPU 软件编码"
 }

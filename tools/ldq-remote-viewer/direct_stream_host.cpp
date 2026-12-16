@@ -343,6 +343,13 @@ void DirectStreamHost::startNetworkThreads() {
     }
     enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(initDispId, selW, selH, selScale));
   }
+  if (!cfg_.isAndroidHost() && !cfg_.isMacHost()) {
+    const std::string normEnc = stream::normalizeStreamEncoderPreference(cfg_.videoEncoder);
+    cfg_.videoEncoder = normEnc;
+    if (!normEnc.empty()) {
+      enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(normEnc));
+    }
+  }
   if (cfg_.autoUnlockWindows && !cfg_.unlockPassword.empty()) {
     auto pw = stream::encodeUnlockPayload(cfg_.unlockPassword);
     if (!pw.empty()) {
@@ -983,6 +990,20 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_ENCODER_LIST: {
+        stream::HostEncoderList parsed{};
+        if (stream::parseEncoderList(body.data(), body.size(), parsed)) {
+          {
+            std::lock_guard<std::mutex> lk(encoderListMu_);
+            activeEncoderList_ = parsed;
+          }
+          if (callbacks_.onEncoderListUpdated) {
+            callbacks_.onEncoderListUpdated(parsed);
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -1442,6 +1463,12 @@ void DirectStreamHost::selectDisplay(const std::string& displayId, int width, in
   }
 }
 
+void DirectStreamHost::setVideoEncoder(const std::string& encoderPref) {
+  if (cfg_.isAndroidHost() || cfg_.isMacHost()) return;
+  cfg_.videoEncoder = stream::normalizeStreamEncoderPreference(encoderPref);
+  enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(cfg_.videoEncoder));
+}
+
 bool DirectStreamHost::isActiveDisplayPhysical() const {
   if (cfg_.isAndroidHost()) return false;
   if (cfg_.useVirtualDisplay && cfg_.privacyScreen) return false;
@@ -1558,6 +1585,12 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
       selScale = ov.scalePercent;
     }
     enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale));
+  }
+  if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && msg.hasVideoEncoder) {
+    const std::string normEnc = stream::normalizeStreamEncoderPreference(msg.videoEncoder);
+    if (normEnc != cfg_.videoEncoder) {
+      setVideoEncoder(normEnc);
+    }
   }
 }
 

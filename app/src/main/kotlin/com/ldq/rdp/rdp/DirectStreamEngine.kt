@@ -95,6 +95,9 @@ class DirectStreamEngine(
   private val _displayList = MutableStateFlow(DirectStreamProtocol.HostDisplayListState())
   val displayList: StateFlow<DirectStreamProtocol.HostDisplayListState> = _displayList.asStateFlow()
 
+  private val _encoderList = MutableStateFlow(DirectStreamProtocol.HostEncoderListState())
+  val encoderList: StateFlow<DirectStreamProtocol.HostEncoderListState> = _encoderList.asStateFlow()
+
   @Volatile private var extendDisplayEnabled: Boolean = false
   @Volatile private var extendPlacementCode: Int = DirectStreamProtocol.EXTEND_PLACEMENT_RIGHT
 
@@ -254,7 +257,7 @@ class DirectStreamEngine(
       height = reqH,
       fps = cur.streamFps.coerceIn(15, 120),
       bitrateMbps = effectiveBitrateMbps(cur.targetBitrateMbps),
-      preferHevc = supportsHardwareHevc(),
+      preferHevc = resolvePreferHevcFlag(cur.preferHevc, supportsHardwareHevc()),
       useVirtualDisplay = false,
       privacyScreen = false,
       enableCursorCache = true,
@@ -628,7 +631,7 @@ class DirectStreamEngine(
           height = streamHeight,
           fps = profile.streamFps.coerceIn(15, 120),
           bitrateMbps = effectiveBitrateMbps(profile.targetBitrateMbps),
-          preferHevc = supportsHardwareHevc(),
+          preferHevc = resolvePreferHevcFlag(profile.preferHevc, supportsHardwareHevc()),
           useVirtualDisplay = profile.useVirtualDisplay || extendDisplayEnabled,
           privacyScreen = profile.privacyScreen && !extendDisplayEnabled,
           enableCursorCache = true,
@@ -662,6 +665,15 @@ class DirectStreamEngine(
             scalePercent = selScale,
           )
           sendPacketSync(DirectStreamProtocol.MSG_SELECT_DISPLAY, selPayload)
+        }
+        if (profile.isWindowsHost && !extendDisplayEnabled) {
+          val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(profile.videoEncoder)
+          if (normEnc.isNotEmpty()) {
+            sendPacketSync(
+              DirectStreamProtocol.MSG_SET_VIDEO_ENCODER,
+              DirectStreamProtocol.encodeSetVideoEncoder(normEnc),
+            )
+          }
         }
 
         if (profile.autoUnlockWindows && profile.unlockPassword.isNotBlank()) {
@@ -865,6 +877,7 @@ class DirectStreamEngine(
     androidResolutionMode: String = activeProfile?.androidResolutionMode ?: AndroidResolutionPolicy.MODE_AUTO,
     hostScreenWidth: Int = activeProfile?.hostScreenWidth ?: 0,
     hostScreenHeight: Int = activeProfile?.hostScreenHeight ?: 0,
+    preferHevc: Boolean? = null,
   ) {
     extendDisplayEnabled = extendDisplay
     extendPlacementCode = extendPlacement.coerceIn(
@@ -875,6 +888,7 @@ class DirectStreamEngine(
     val normAndroidMode = AndroidResolutionPolicy.normalizeMode(androidResolutionMode)
     val effSW = if (hostScreenWidth > 0) hostScreenWidth else cur.hostScreenWidth
     val effSH = if (hostScreenHeight > 0) hostScreenHeight else cur.hostScreenHeight
+    val effPreferHevc = preferHevc ?: cur.preferHevc
     val nextProfile = cur.copy(
       width = width,
       height = height,
@@ -882,6 +896,7 @@ class DirectStreamEngine(
       hostScreenHeight = effSH,
       androidResolutionMode = normAndroidMode,
       streamFps = fps,
+      preferHevc = effPreferHevc,
       targetBitrateMbps = bitrateMbps,
       streamScalePercent = streamScalePercent,
       useVirtualDisplay = useVirtualDisplay || extendDisplay,
@@ -927,7 +942,7 @@ class DirectStreamEngine(
       height = wireH,
       fps = fps,
       bitrateMbps = effectiveBitrateMbps(bitrateMbps),
-      preferHevc = supportsHardwareHevc(),
+      preferHevc = resolvePreferHevcFlag(effPreferHevc, supportsHardwareHevc()),
       useVirtualDisplay = useVirtualDisplay || extendDisplay,
       privacyScreen = privacyScreen && !extendDisplay,
       enableCursorCache = true,
@@ -966,6 +981,18 @@ class DirectStreamEngine(
     )
     sendExecutor.execute {
       sendPacketSync(DirectStreamProtocol.MSG_SELECT_DISPLAY, payload)
+    }
+  }
+
+  fun setVideoEncoder(encoderPref: String) {
+    val cur = activeProfile ?: return
+    if (!cur.isWindowsHost || extendDisplayEnabled) return
+    val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(encoderPref)
+    activeProfile = cur.copy(videoEncoder = normEnc)
+    if (socket?.isConnected != true) return
+    val payload = DirectStreamProtocol.encodeSetVideoEncoder(normEnc)
+    sendExecutor.execute {
+      sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_ENCODER, payload)
     }
   }
 
@@ -1784,6 +1811,11 @@ class DirectStreamEngine(
           DirectStreamProtocol.MSG_DISPLAY_LIST -> {
             val list = DirectStreamProtocol.parseDisplayList(pkt.payload) ?: continue
             _displayList.value = list
+          }
+
+          DirectStreamProtocol.MSG_ENCODER_LIST -> {
+            val encList = DirectStreamProtocol.parseEncoderList(pkt.payload) ?: continue
+            _encoderList.value = encList
           }
 
           DirectStreamProtocol.MSG_CARET_POS -> {
@@ -2770,6 +2802,9 @@ class DirectStreamEngine(
       }.getOrDefault(false)
     }
 
+    fun resolvePreferHevcFlag(preferHevcSetting: Boolean, decoderSupportsHevc: Boolean): Boolean =
+      preferHevcSetting && decoderSupportsHevc
+
     /**
      * Applies Moonlight's low-latency MediaCodec options tailored for Qualcomm Snapdragon and
      * standard Android 11+ hardware decoders with progressive compatibility fallback.
@@ -2791,9 +2826,10 @@ class DirectStreamEngine(
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
       }
 
+      // Note: omit vendor.qti-ext-dec-picture-order.enable because Intel QSV HEVC emits slice_type=0 (GPB B-slices)
+      // even when BPictureCount=0, which corrupts motion references under forced decode-order output on qti.
       if (tryNumber == 0 && codecInfo.name.contains("qti", ignoreCase = true)) {
         format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-        format.setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
       }
     }
 

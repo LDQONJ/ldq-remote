@@ -6,9 +6,12 @@ import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.HostVideoEncoderCapabilities
+import com.ldq.rdp.model.HostVideoEncoderInfo
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.normalizePortForwardRules
+import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.RelayPoolState
 import com.ldq.rdp.model.RelayServerEntry
@@ -328,6 +331,7 @@ class ProfileRepository(
               width = resolvedProfileW,
               height = resolvedProfileH,
               streamFps = obj.optInt("streamFps", 60).coerceIn(15, 120),
+              preferHevc = obj.optBoolean("preferHevc", true),
               scalePercent = obj.optInt("scalePercent", 100).let {
                 if (it <= 0) 100 else it.coerceIn(100, 500)
               },
@@ -376,6 +380,8 @@ class ProfileRepository(
               displayOverrides = if (hostOs == "android") emptyMap() else decodeDisplayOverrides(obj.optJSONObject("displayOverrides")),
               overlayHintIps = normalizeOverlayHintIps(decodeStringArray(obj.optJSONArray("overlayHintIps"))),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
+              videoEncoder = normalizeVideoEncoderPreference(obj.optString("videoEncoder", "")),
+              hostVideoEncoders = decodeHostVideoEncoders(obj.optJSONObject("hostVideoEncoders")),
             )
           )
         }
@@ -447,9 +453,17 @@ class ProfileRepository(
           put("width", profile.width)
           put("height", profile.height)
           put("streamFps", profile.streamFps)
+          put("preferHevc", profile.preferHevc)
           put("scalePercent", profile.scalePercent)
           put("streamScalePercent", profile.streamScalePercent)
           put("codecMode", profile.codecMode.name)
+          val normEnc = normalizeVideoEncoderPreference(profile.videoEncoder)
+          if (normEnc.isNotEmpty()) {
+            put("videoEncoder", normEnc)
+          }
+          if (profile.hostVideoEncoders.detected) {
+            put("hostVideoEncoders", encodeHostVideoEncoders(profile.hostVideoEncoders))
+          }
           put("targetBitrateMbps", profile.targetBitrateMbps)
           put("transportMode", profile.transportMode.name)
           put("autoSwitchRelay", profile.autoSwitchRelay)
@@ -959,10 +973,12 @@ class ProfileRepository(
     hostOs: String,
     screenWidth: Int,
     screenHeight: Int,
+    hostVideoEncoders: HostVideoEncoderCapabilities? = null,
   ) = synchronized(profileIoLock) {
     val normOs = normalizeHostOs(hostOs)
     val hasScreen = screenWidth > 0 && screenHeight > 0
-    if (profileId.isBlank() || (normOs.isBlank() && !hasScreen)) return@synchronized
+    val hasEncoders = hostVideoEncoders?.detected == true
+    if (profileId.isBlank() || (normOs.isBlank() && !hasScreen && !hasEncoders)) return@synchronized
     val current = loadProfiles()
     val next = current.map { p ->
       if (p.id != profileId) return@map p
@@ -970,6 +986,7 @@ class ProfileRepository(
       val isStreamOnly = nextOs == "darwin" || nextOs == "android"
       val nextSW = if (hasScreen) screenWidth else p.hostScreenWidth
       val nextSH = if (hasScreen) screenHeight else p.hostScreenHeight
+      val nextEncoders = if (hostVideoEncoders?.detected == true) hostVideoEncoders else p.hostVideoEncoders
       val nextProtocol = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
       val switchedToAndroid = nextOs == "android" && normalizeHostOs(p.hostOs) != "android"
       val nextAndroidMode = if (nextOs == "android") {
@@ -993,6 +1010,7 @@ class ProfileRepository(
         p.sessionProtocol == nextProtocol &&
         p.hostScreenWidth == nextSW &&
         p.hostScreenHeight == nextSH &&
+        p.hostVideoEncoders == nextEncoders &&
         p.androidResolutionMode == nextAndroidMode &&
         p.width == nextW &&
         p.height == nextH
@@ -1003,6 +1021,7 @@ class ProfileRepository(
           hostOs = nextOs,
           hostScreenWidth = nextSW,
           hostScreenHeight = nextSH,
+          hostVideoEncoders = nextEncoders,
           androidResolutionMode = nextAndroidMode,
           sessionProtocol = nextProtocol,
           width = nextW,
@@ -1432,6 +1451,7 @@ class ProfileRepository(
           peerClientFingerprint = nextPeerCliFp,
           peerPairedAtMs = nextPeerPairedAtMs,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
+          hostVideoEncoders = if (paired.videoEncoders?.detected == true) paired.videoEncoders else prev.hostVideoEncoders,
           useVirtualDisplay = if (isAndroidOs) false else prev.useVirtualDisplay,
           privacyScreen = if (isAndroidOs) false else prev.privacyScreen,
           autoUnlockWindows = if (isAndroidOs) false else prev.autoUnlockWindows,
@@ -1473,6 +1493,7 @@ class ProfileRepository(
         peerClientFingerprint = peerCliFp.orEmpty(),
         peerPairedAtMs = paired.pairedAtMs.coerceAtLeast(0L),
         wallpaperHash = paired.wallpaperHash,
+        hostVideoEncoders = paired.videoEncoders?.takeIf { it.detected } ?: HostVideoEncoderCapabilities(),
         useVirtualDisplay = !isCreatedAndroid,
         privacyScreen = !isCreatedMacOs && !isCreatedAndroid,
         autoUnlockWindows = false,
@@ -1482,5 +1503,64 @@ class ProfileRepository(
       )
       return existing + created
     }
+  }
+
+  private fun encodeHostVideoEncoders(caps: HostVideoEncoderCapabilities): JSONObject =
+    JSONObject().apply {
+      put("supported", caps.supported)
+      put("detected", caps.detected)
+      put("cpuAvailable", caps.cpuAvailable)
+      put(
+        "hardwareEncoders",
+        JSONArray().apply {
+          caps.hardwareEncoders.forEach { hw ->
+            put(
+              JSONObject().apply {
+                put("id", normalizeVideoEncoderPreference(hw.id))
+                put("vendor", hw.vendor)
+                put("adapterName", hw.adapterName)
+                put("encoderName", hw.encoderName)
+                put("supportsHevc", hw.supportsHevc)
+                put("supportsH264", hw.supportsH264)
+              },
+            )
+          }
+        },
+      )
+    }
+
+  private fun decodeHostVideoEncoders(obj: JSONObject?): HostVideoEncoderCapabilities {
+    if (obj == null) return HostVideoEncoderCapabilities()
+    val detected = obj.optBoolean("detected", false)
+    val supported = obj.optBoolean("supported", false)
+    val cpuAvailable = obj.optBoolean("cpuAvailable", true)
+    val rawArr = obj.optJSONArray("hardwareEncoders")
+    val hwList = buildList {
+      if (rawArr != null) {
+        val seen = hashSetOf<String>()
+        for (i in 0 until rawArr.length()) {
+          val item = rawArr.optJSONObject(i) ?: continue
+          val vendorRaw = item.optString("vendor", "").trim().lowercase()
+          val id = normalizeVideoEncoderPreference(item.optString("id", "").ifBlank { if (vendorRaw.isNotEmpty()) "gpu:$vendorRaw" else "" })
+          if (!id.startsWith("gpu:") || !seen.add(id)) continue
+          add(
+            HostVideoEncoderInfo(
+              id = id,
+              vendor = id.removePrefix("gpu:"),
+              adapterName = item.optString("adapterName", "").trim(),
+              encoderName = item.optString("encoderName", "").trim(),
+              supportsHevc = item.optBoolean("supportsHevc", true),
+              supportsH264 = item.optBoolean("supportsH264", true),
+            ),
+          )
+        }
+      }
+    }
+    return HostVideoEncoderCapabilities(
+      supported = supported,
+      detected = detected,
+      cpuAvailable = cpuAvailable,
+      hardwareEncoders = hwList,
+    )
   }
 }

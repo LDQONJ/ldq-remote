@@ -2153,6 +2153,8 @@ class InteractiveAndroidFloatingWindow(
               },
               displayList = (boundEngine as? com.ldq.rdp.rdp.SwitchableRdpEngine)?.displayList?.collectAsState()?.value
                 ?: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+              encoderList = (boundEngine as? com.ldq.rdp.rdp.SwitchableRdpEngine)?.encoderList?.collectAsState()?.value
+                ?: com.ldq.rdp.rdp.DirectStreamProtocol.HostEncoderListState(),
               onSelectDisplay = { displayId ->
                 RemoteSessionCoordinator.selectDirectStreamDisplay(appContext, sessionId, displayId)
               },

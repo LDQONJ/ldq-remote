@@ -4569,6 +4569,99 @@ const REMOTE_EDITOR_SECTION_TITLES = {
   MORE: "更多设置",
 };
 
+function normalizeRemoteVideoEncoderValue(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "auto" || s === "hw" || s === "hardware" || s === "gpu") return "";
+  if (s === "cpu" || s === "sw" || s === "software") return "cpu";
+  if (s === "nvidia" || s === "nvenc" || s === "gpu:nvidia") return "gpu:nvidia";
+  if (s === "intel" || s === "qsv" || s === "quicksync" || s === "gpu:intel") return "gpu:intel";
+  if (s === "amd" || s === "amf" || s === "radeon" || s === "gpu:amd") return "gpu:amd";
+  if (s === "qualcomm" || s === "adreno" || s === "qcom" || s === "gpu:qualcomm") return "gpu:qualcomm";
+  if (/^gpu:[a-z0-9_-]{1,32}$/.test(s)) return s;
+  return "";
+}
+
+function getRemoteEncoderOptionItems(caps, selectedEncoder) {
+  const hwList = Array.isArray(caps?.hardwareEncoders) ? caps.hardwareEncoders : [];
+  const detected = Boolean(caps?.detected);
+  const normSelected = normalizeRemoteVideoEncoderValue(selectedEncoder);
+  let effective = normSelected;
+  if (detected && hwList.length === 0) {
+    effective = "cpu";
+  } else if (detected && hwList.length === 1 && normSelected === hwList[0].id) {
+    effective = "";
+  }
+  const items = [];
+  if (detected && hwList.length === 0) {
+    items.push({ value: "", label: "显卡优先（无可用显卡）", disabled: true });
+    items.push({ value: "cpu", label: "CPU 软件编码", disabled: false });
+  } else if (detected && hwList.length === 1) {
+    const hw = hwList[0];
+    const gpuLabel = hw.adapterName || hw.encoderName || hw.vendor || "硬件显卡";
+    items.push({ value: "", label: `显卡优先 (${gpuLabel})`, disabled: false });
+    items.push({ value: "cpu", label: "CPU 软件编码", disabled: false });
+  } else if (detected && hwList.length >= 2) {
+    items.push({ value: "", label: "硬件编码优先", disabled: false });
+    hwList.forEach((hw) => {
+      items.push({
+        value: hw.id,
+        label: hw.adapterName || hw.encoderName || hw.id,
+        disabled: false,
+      });
+    });
+    items.push({ value: "cpu", label: "CPU 软件编码", disabled: false });
+  } else {
+    items.push({ value: "", label: "硬件编码优先", disabled: false });
+    items.push({ value: "cpu", label: "CPU 软件编码", disabled: false });
+  }
+  if (effective && !items.some((it) => it.value === effective)) {
+    items.push({ value: effective, label: `${effective}（当前设置）`, disabled: false });
+  }
+  let sub = "优先使用独立显卡硬件编码，不可用时自动回退 CPU 软件编码";
+  if (detected && hwList.length === 0) {
+    sub = "未检测到可用硬件编码器";
+  } else if (effective === "cpu") {
+    sub = "强制使用 CPU 软件编码，不占用显卡资源";
+  } else if (effective.startsWith("gpu:")) {
+    const matched = hwList.find((h) => h.id === effective);
+    const gpuName = matched?.adapterName || matched?.encoderName || effective.slice(4).toUpperCase();
+    sub = `指定使用 ${gpuName} 进行硬件编码，不可用时自动回退 CPU 软件编码`;
+  }
+  return { items, effective, sub };
+}
+
+function renderRemoteEncoderChips() {
+  const field = document.getElementById("reStreamEncoderField");
+  const container = document.getElementById("reStreamEncoderChips");
+  const subEl = document.getElementById("reStreamEncoderSub");
+  if (!field || !container) return;
+  const isWin = editorState.hostOS === "windows" || (!editorState.hostOS && editorState.sessionProtocol === "DIRECT_STREAM");
+  const show = editorState.sessionProtocol === "DIRECT_STREAM" && isWin;
+  field.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const { items, effective, sub } = getRemoteEncoderOptionItems(editorState.hostVideoEncoders, editorState.videoEncoder);
+  editorState.videoEncoder = effective;
+  if (subEl) subEl.textContent = sub;
+
+  container.innerHTML = "";
+  items.forEach((it) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (it.value === effective ? " selected" : "");
+    btn.dataset.val = it.value;
+    btn.textContent = it.label;
+    btn.disabled = Boolean(it.disabled);
+    if (it.disabled) btn.title = "当前 Windows 被控端未检测到可用显卡硬件编码器";
+    btn.onclick = () => {
+      if (it.disabled) return;
+      editorState.videoEncoder = it.value;
+      syncRemoteEditorUI();
+    };
+    container.appendChild(btn);
+  });
+}
+
 function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   const isNew = !existingProfile;
   const p = existingProfile || {
@@ -4658,6 +4751,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     streamFps: Number(p.streamFps) || 60,
     targetBitrateMbps: Number(p.targetBitrateMbps) || 0,
     preferHevc: p.preferHevc !== false,
+    videoEncoder: normalizeRemoteVideoEncoderValue(p.videoEncoder),
+    hostVideoEncoders: (liveSt?.hostVideoEncoders?.detected ? liveSt.hostVideoEncoders : null) || (p.hostVideoEncoders?.detected ? p.hostVideoEncoders : null),
     rdpPort: Number(p.port) || 3389,
     streamPort: Number(p.streamPort) || 34890,
     tunnelAdvOpen: isNew || !(p.peerCertFingerprint && p.tunnelToken),
@@ -4743,12 +4838,12 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
     if (el) allowed.add(el);
   };
   if (sectionKey === "DISPLAY") {
+    allow(document.getElementById("reVirtualDisplayRow"));
     allow(document.getElementById("reDisplayModeChips")?.closest(".field"));
     allow(document.getElementById("reResolutionChips")?.closest(".field"));
     allow(document.getElementById("reScaleChips")?.closest(".field"));
     allow(document.getElementById("reStreamQualitySection"));
     allow(document.getElementById("reDynResRow"));
-    allow(document.getElementById("reStreamBehaviorSection"));
   } else if (sectionKey === "INPUT") {
     allow(document.getElementById("reInterceptKeysCheck")?.closest(".switch-row"));
   } else if (sectionKey === "SECURITY") {
@@ -4781,20 +4876,6 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
   Array.from(scrollBox.children).forEach((child) => {
     child.classList.toggle("section-filtered-out", !allowed.has(child));
   });
-
-  const behSec = document.getElementById("reStreamBehaviorSection");
-  const vddRow = document.getElementById("reVirtualDisplayCheck")?.closest(".switch-row");
-  if (behSec) {
-    Array.from(behSec.children).forEach((child) => {
-      if (sectionKey === "DISPLAY") {
-        child.classList.toggle("section-filtered-out", child !== vddRow);
-      } else if (sectionKey === "SECURITY") {
-        child.classList.toggle("section-filtered-out", child === vddRow);
-      } else {
-        child.classList.remove("section-filtered-out");
-      }
-    });
-  }
 }
 
 function syncRemoteEditorUI() {
@@ -4814,7 +4895,7 @@ function syncRemoteEditorUI() {
   const autoUnlock = document.getElementById("reAutoUnlockCheck").checked;
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
-  document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", isAndroidTarget);
+  document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", !isStream || isAndroidTarget);
   document.getElementById("rePrivacyScreenRow")?.classList.toggle("hidden", isAndroidTarget);
   document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isAndroidTarget);
   document.getElementById("reLockOnDisconnectCheck")?.closest(".switch-row")?.classList.toggle("hidden", isAndroidTarget);
@@ -4989,6 +5070,7 @@ function syncRemoteEditorUI() {
   document.querySelectorAll("#reStreamCodecChips .chip").forEach((c) => {
     c.classList.toggle("selected", (c.dataset.val === "true") === editorState.preferHevc);
   });
+  renderRemoteEncoderChips();
 
   applyRemoteEditorSectionScope(editingRemoteSection, isStream);
 }
@@ -5530,6 +5612,8 @@ function wireRemoteClientEvents() {
       streamFps: editorState.streamFps,
       targetBitrateMbps: editorState.targetBitrateMbps,
       preferHevc: editorState.preferHevc,
+      videoEncoder: normalizeRemoteVideoEncoderValue(editorState.videoEncoder),
+      hostVideoEncoders: editorState.hostVideoEncoders?.detected ? editorState.hostVideoEncoders : undefined,
       useVirtualDisplay: document.getElementById("reVirtualDisplayCheck").checked,
       privacyScreen: document.getElementById("rePrivacyScreenCheck").checked,
       autoUnlockWindows: document.getElementById("reAutoUnlockCheck").checked,

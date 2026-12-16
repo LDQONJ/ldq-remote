@@ -63,6 +63,7 @@ const (
 	streamMsgSessionEnded        byte = 0x0B
 	streamMsgHostAwaitingConsent byte = 0x0D
 	streamMsgDisplayList         byte = 0x0E
+	streamMsgEncoderList         byte = 0x0F
 	streamMsgHello               byte = 0x10
 	streamMsgSetVideoCfg     byte = 0x11
 	streamMsgRequestIDR      byte = 0x12
@@ -78,6 +79,7 @@ const (
 	streamMsgPenInput        byte = 0x1D
 	streamMsgSelectDisplay   byte = 0x1E
 	streamMsgAuth            byte = 0x1F
+	streamMsgSetVideoEncoder byte = 0x20
 	streamCfgFlagExtend      byte = 0x40
 	streamCfgFlagBlockHost   byte = 0x80
 	streamSpecialCtrlAltDel  byte = 0x02
@@ -466,10 +468,11 @@ func proxyStreamHostWithExtend(
 		activeStreamer = streamerConn
 		reqWriteMu     sync.Mutex
 		cfgCacheMu     sync.Mutex
-		cachedHello    []byte
-		cachedVideoCfg      []byte
-		cachedSelectDisplay []byte
-		cachedBitrate       []byte
+		cachedHello           []byte
+		cachedVideoCfg        []byte
+		cachedSelectDisplay   []byte
+		cachedSetVideoEncoder []byte
+		cachedBitrate         []byte
 		clientDiscLock atomic.Bool
 	)
 	getStreamer := func() net.Conn {
@@ -764,6 +767,10 @@ func proxyStreamHostWithExtend(
 			} else if msgType == streamMsgSelectDisplay {
 				cfgCacheMu.Lock()
 				cachedSelectDisplay = append([]byte(nil), payload...)
+				cfgCacheMu.Unlock()
+			} else if msgType == streamMsgSetVideoEncoder {
+				cfgCacheMu.Lock()
+				cachedSetVideoEncoder = append([]byte(nil), payload...)
 				cfgCacheMu.Unlock()
 			}
 			if msgType == streamMsgSpecialAction && len(payload) > 0 {
@@ -1082,6 +1089,7 @@ func proxyStreamHostWithExtend(
 		hCopy := append([]byte(nil), cachedHello...)
 		vCopy := append([]byte(nil), cachedVideoCfg...)
 		dCopy := append([]byte(nil), cachedSelectDisplay...)
+		eCopy := append([]byte(nil), cachedSetVideoEncoder...)
 		bCopy := append([]byte(nil), cachedBitrate...)
 		cfgCacheMu.Unlock()
 
@@ -1101,6 +1109,11 @@ func proxyStreamHostWithExtend(
 		}
 		if len(dCopy) > 0 {
 			if err := writeFramedPacket(dst, streamMsgSelectDisplay, dCopy); err != nil {
+				return err
+			}
+		}
+		if len(eCopy) > 0 {
+			if err := writeFramedPacket(dst, streamMsgSetVideoEncoder, eCopy); err != nil {
 				return err
 			}
 		}

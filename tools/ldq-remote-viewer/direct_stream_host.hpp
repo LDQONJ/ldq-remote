@@ -42,6 +42,7 @@ struct DirectStreamCallbacks {
   std::function<void(double fps, double rxMbps, const std::string& codecTag, const stream::TunnelMetrics& tm)> onStats;
   std::function<void(const std::wstring& compText, int cursorPos, int clientX, int clientY)> onImeCompositionChanged;
   std::function<void(const stream::HostDisplayList& list)> onDisplayListUpdated;
+  std::function<void(const stream::HostEncoderList& list)> onEncoderListUpdated;
 };
 
 class DirectStreamHost {
@@ -64,6 +65,7 @@ class DirectStreamHost {
   void updateDisplaySettings(int width, int height, int scalePercent);
   void updateAndroidResolutionMode(const std::string& mode);
   void selectDisplay(const std::string& displayId, int width = 0, int height = 0, int scalePercent = 0);
+  void setVideoEncoder(const std::string& encoderPref);
   bool isActiveDisplayPhysical() const;
   void updateStreamSettings(
       int fps,
@@ -268,6 +270,8 @@ class DirectStreamHost {
 
   mutable std::mutex displayListMu_;
   stream::HostDisplayList activeDisplayList_{};
+  mutable std::mutex encoderListMu_;
+  stream::HostEncoderList activeEncoderList_{};
 };
 
 }  // namespace ldq_viewer

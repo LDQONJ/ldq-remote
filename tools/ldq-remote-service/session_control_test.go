@@ -94,6 +94,27 @@ func TestControlStatusPrivacyPaddingAndAuth(t *testing.T) {
 	if !okU || genU != 3 || metaOSU != "darwin" || !updatingU || len(outU) != 0 {
 		t.Fatalf("unexpected open result for updating=true: ok=%v gen=%d os=%q updating=%v out=%+v", okU, genU, metaOSU, updatingU, outU)
 	}
+
+	encCaps := VideoEncoderCapabilities{
+		Supported:    true,
+		Detected:     true,
+		CPUAvailable: true,
+		HardwareEncoders: []HardwareEncoderInfo{
+			{ID: "gpu:nvidia", Vendor: "nvidia", AdapterName: "NVIDIA GeForce GTX 1070", SupportsHEVC: true, SupportsH264: true},
+			{ID: "gpu:intel", Vendor: "intel", AdapterName: "Intel(R) HD Graphics 630", SupportsHEVC: true, SupportsH264: true},
+		},
+	}
+	blobEnc := SealHostControlStatusFullWithEncoders(room, hostFP, roomToken, 4, "windows", false, 1920, 1080, ctrl1, nil, nil, nil, encCaps)
+	if blobEnc == "" {
+		t.Fatalf("expected non-empty encoder capabilities control status blob")
+	}
+	genE, metaOSE, _, swE, shE, _, _, _, _, decEnc, okE := OpenHostControlStatusFullWithEncoders(room, hostFP, roomToken, blobEnc)
+	if !okE || genE != 4 || metaOSE != "windows" || swE != 1920 || shE != 1080 || !decEnc.Detected || !decEnc.Supported || len(decEnc.HardwareEncoders) != 2 {
+		t.Fatalf("unexpected encoder blob decode: ok=%v gen=%d os=%q sw=%d sh=%d enc=%+v", okE, genE, metaOSE, swE, shE, decEnc)
+	}
+	if decEnc.HardwareEncoders[0].ID != "gpu:nvidia" || decEnc.HardwareEncoders[0].AdapterName != "NVIDIA GeForce GTX 1070" {
+		t.Fatalf("unexpected first decoded hardware encoder: %+v", decEnc.HardwareEncoders[0])
+	}
 }
 
 func TestRelayMuxMultiClientConcurrent(t *testing.T) {

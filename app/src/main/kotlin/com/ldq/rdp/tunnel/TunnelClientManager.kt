@@ -3,6 +3,8 @@ package com.ldq.rdp.tunnel
 import android.content.Context
 import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.HostVideoEncoderCapabilities
+import com.ldq.rdp.model.HostVideoEncoderInfo
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.PortForwardStatus
@@ -13,6 +15,7 @@ import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizeOverlayHintIps
 import com.ldq.rdp.model.normalizePortForwardRules
 import com.ldq.rdp.model.normalizeRelayServerEntries
+import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.validatePortForwardRules
 import java.security.SecureRandom
 import java.util.Base64
@@ -79,6 +82,7 @@ data class PairedPeerHostDescriptor(
   val wallpaperHash: String = "",
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
+  val videoEncoders: HostVideoEncoderCapabilities? = null,
   val pairedAtMs: Long = 0L,
   val overlayIps: List<String> = emptyList(),
 )
@@ -103,6 +107,7 @@ data class PairHostResult(
   val hostOs: String = "",
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
+  val videoEncoders: HostVideoEncoderCapabilities? = null,
   val pairedAtMs: Long = 0L,
   val overlayIps: List<String> = emptyList(),
 )
@@ -253,6 +258,7 @@ data class HostProbeStatus(
   val hostOs: String = "",
   val screenWidth: Int = 0,
   val screenHeight: Int = 0,
+  val videoEncoders: HostVideoEncoderCapabilities? = null,
   val activeControllers: List<RemoteControllerInfo> = emptyList(),
   val controlDenied: Boolean = false,
   val idleAccessDenied: Boolean = false,
@@ -1977,6 +1983,7 @@ class TunnelClientManager(
         hostOs = normalizeHostOs(rawObj["hostOs"]?.toString()),
         screenWidth = rawObj["screenWidth"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
         screenHeight = rawObj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+        videoEncoders = parseVideoEncoderCapabilitiesMap(rawObj["videoEncoders"]),
         pairedAtMs = asJsonLong(rawObj["pairedAtMs"]).coerceAtLeast(0L),
         overlayIps = parseJsonStringList(rawObj["overlayIps"]),
       )
@@ -2065,6 +2072,7 @@ class TunnelClientManager(
           hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
           screenWidth = obj["screenWidth"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
           screenHeight = obj["screenHeight"]?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+          videoEncoders = parseVideoEncoderCapabilitiesMap(obj["videoEncoders"]),
           activeControllers = parseRemoteControllerList(obj["activeControllers"]),
           controlDenied = asJsonBool(obj["controlDenied"]),
           idleAccessDenied = asJsonBool(obj["controlDenied"]) || asJsonBool(obj["idleAccessDenied"]),
@@ -2075,6 +2083,40 @@ class TunnelClientManager(
         )
       }
       out
+    }
+
+    internal fun parseVideoEncoderCapabilitiesMap(raw: Any?): HostVideoEncoderCapabilities? {
+      val obj = raw as? Map<*, *> ?: return null
+      val detected = asJsonBool(obj["detected"])
+      val supported = asJsonBool(obj["supported"])
+      val cpuAvailable = if (obj.containsKey("cpuAvailable")) asJsonBool(obj["cpuAvailable"]) else true
+      val rawHw = obj["hardwareEncoders"] as? List<*> ?: emptyList<Any?>()
+      val seen = hashSetOf<String>()
+      val hwList = buildList {
+        for (item in rawHw) {
+          val m = item as? Map<*, *> ?: continue
+          val vendorRaw = asJsonString(m["vendor"]).trim().lowercase()
+          val id = normalizeVideoEncoderPreference(asJsonString(m["id"]).ifBlank { if (vendorRaw.isNotEmpty()) "gpu:$vendorRaw" else "" })
+          if (!id.startsWith("gpu:") || !seen.add(id)) continue
+          add(
+            HostVideoEncoderInfo(
+              id = id,
+              vendor = id.removePrefix("gpu:"),
+              adapterName = asJsonString(m["adapterName"]).trim(),
+              encoderName = asJsonString(m["encoderName"]).trim(),
+              supportsHevc = if (m.containsKey("supportsHevc")) asJsonBool(m["supportsHevc"]) else true,
+              supportsH264 = if (m.containsKey("supportsH264")) asJsonBool(m["supportsH264"]) else true,
+            ),
+          )
+        }
+      }
+      if (!detected && !supported && hwList.isEmpty()) return null
+      return HostVideoEncoderCapabilities(
+        supported = supported,
+        detected = detected,
+        cpuAvailable = cpuAvailable,
+        hardwareEncoders = hwList,
+      )
     }
 
     fun buildFetchWallpaperJson(

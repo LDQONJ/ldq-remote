@@ -169,6 +169,8 @@ struct StreamConfig {
   uint32_t display_override_w = 0;
   uint32_t display_override_h = 0;
   uint32_t display_override_scale = 0;
+  bool has_encoder_select = false;
+  std::string encoder_pref;
 
   uint32_t effective_bitrate_bps() const {
     return (congestion_cap_bps > 0) ? std::min(bitrate_bps, congestion_cap_bps) : bitrate_bps;
@@ -180,6 +182,7 @@ std::mutex g_sock_mu;
 SOCKET g_listen_sock = INVALID_SOCKET;
 SOCKET g_client_sock = INVALID_SOCKET;
 std::string g_auth_token;
+std::string g_encoder_preference;
 
 bool is_hex_token_valid(const std::string& token) {
   if (token.size() < 32 || token.size() > 128 || (token.size() % 2) != 0) {
@@ -331,7 +334,9 @@ struct SessionShared {
   bool scale_dirty = false;
   bool input_block_dirty = false;
   bool display_select_dirty = false;
+  bool encoder_dirty = false;
   std::string last_display_list_json;
+  std::string last_encoder_list_json;
   std::atomic<bool> enable_cursor_cache{false};
   std::atomic<uint32_t> pace_delay_ms{0};
   std::atomic<bool> force_idr{true};
@@ -569,6 +574,70 @@ bool send_display_list_if_changed(
   return send_packet(s.sock, MSG_DISPLAY_LIST, reinterpret_cast<const uint8_t*>(js.data()), js.size());
 }
 
+std::string build_encoder_list_json(
+    const EncoderInventory& inv,
+    const std::string& preferred_encoder,
+    const std::string& active_encoder,
+    const std::string& active_encoder_name,
+    bool active_is_hevc,
+    bool active_is_hardware) {
+  std::string js;
+  js.reserve(512 + inv.hardware_encoders.size() * 192);
+  js += "{\"preferredEncoder\":\"";
+  js += json_escape_str(normalize_encoder_preference(preferred_encoder));
+  js += "\",\"activeEncoder\":\"";
+  js += json_escape_str(active_encoder);
+  js += "\",\"activeEncoderName\":\"";
+  js += json_escape_str(active_encoder_name);
+  js += "\",\"activeCodec\":\"";
+  js += active_is_hevc ? "HEVC" : "H264";
+  js += "\",\"activeIsHardware\":";
+  js += active_is_hardware ? "true" : "false";
+  js += ",\"cpuAvailable\":";
+  js += inv.cpu_available ? "true" : "false";
+  js += ",\"hardwareEncoders\":[";
+  for (size_t i = 0; i < inv.hardware_encoders.size(); ++i) {
+    const auto& h = inv.hardware_encoders[i];
+    if (i > 0) js.push_back(',');
+    js += "{\"id\":\"";
+    js += json_escape_str(h.id);
+    js += "\",\"vendor\":\"";
+    js += json_escape_str(h.vendor);
+    js += "\",\"adapterName\":\"";
+    js += json_escape_str(h.adapter_name);
+    js += "\",\"encoderName\":\"";
+    js += json_escape_str(h.encoder_name);
+    js += "\",\"supportsHevc\":";
+    js += h.supports_hevc ? "true" : "false";
+    js += ",\"supportsH264\":";
+    js += h.supports_h264 ? "true" : "false";
+    js.push_back('}');
+  }
+  js += "]}";
+  return js;
+}
+
+bool send_encoder_list_if_changed(
+    SessionShared& s,
+    const EncoderInventory& inv,
+    const std::string& preferred_encoder,
+    const MfEncoder& enc,
+    bool force) {
+  std::string js = build_encoder_list_json(
+      inv,
+      preferred_encoder,
+      enc.active_encoder_id(),
+      enc.encoder_friendly_name(),
+      enc.is_hevc(),
+      enc.is_hardware());
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  if (!force && js == s.last_encoder_list_json) {
+    return true;
+  }
+  s.last_encoder_list_json = js;
+  return send_packet(s.sock, MSG_ENCODER_LIST, reinterpret_cast<const uint8_t*>(js.data()), js.size());
+}
+
 bool parse_json_string_field(const std::string& json, const char* key, std::string& out) {
   std::string needle = std::string("\"") + key + "\"";
   size_t pos = json.find(needle);
@@ -703,6 +772,22 @@ void apply_select_display_msg(SessionShared& s, const uint8_t* payload, size_t l
   if (changed) {
     s.display_select_dirty = true;
     s.config_dirty = true;
+    s.force_idr = true;
+  }
+}
+
+void apply_set_encoder_msg(SessionShared& s, const uint8_t* payload, size_t len) {
+  if (!payload || len == 0 || len > 4096) return;
+  std::string json(reinterpret_cast<const char*>(payload), len);
+  std::string raw_enc;
+  if (!parse_json_string_field(json, "encoder", raw_enc)) return;
+  const std::string norm_enc = normalize_encoder_preference(raw_enc);
+  std::lock_guard<std::mutex> lk(s.mu);
+  const bool changed = !s.cfg.has_encoder_select || s.cfg.encoder_pref != norm_enc;
+  s.cfg.has_encoder_select = true;
+  s.cfg.encoder_pref = norm_enc;
+  if (changed) {
+    s.encoder_dirty = true;
     s.force_idr = true;
   }
 }
@@ -1157,6 +1242,9 @@ void recv_loop(SessionShared& s) {
       case MSG_SELECT_DISPLAY:
         apply_select_display_msg(s, body.data(), body.size());
         break;
+      case MSG_SET_VIDEO_ENCODER:
+        apply_set_encoder_msg(s, body.data(), body.size());
+        break;
       case MSG_REQUEST_IDR:
         s.force_idr = true;
         break;
@@ -1325,10 +1413,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
 
   SessionShared shared;
   shared.sock = client_sock;
+  shared.cfg.encoder_pref = g_encoder_preference;
 
   // Give peer up to 800ms for MSG_HELLO, then drain immediately queued packets (e.g. MSG_UNLOCK_SESSION)
   // so unlock credentials are captured even if VDD setup takes a second or the socket closes early.
-  for (int pkt_idx = 0; pkt_idx < 8; ++pkt_idx) {
+  for (int pkt_idx = 0; pkt_idx < 12; ++pkt_idx) {
     ::fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(client_sock, &rfds);
@@ -1351,6 +1440,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
           apply_video_config_msg(shared, body.data(), body.size());
         } else if (hdr[4] == MSG_SELECT_DISPLAY && !body.empty()) {
           apply_select_display_msg(shared, body.data(), body.size());
+        } else if (hdr[4] == MSG_SET_VIDEO_ENCODER && !body.empty()) {
+          apply_set_encoder_msg(shared, body.data(), body.size());
         } else if (hdr[4] == MSG_UNLOCK_SESSION && !body.empty()) {
           shared.pending_unlock_pw = std::move(body);
         } else if (hdr[4] == MSG_SPECIAL_ACTION && !body.empty() && body[0] == SPECIAL_DISCONNECT_LOCK) {
@@ -1379,6 +1470,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     shared.scale_dirty = false;
     shared.input_block_dirty = false;
     shared.display_select_dirty = false;
+    shared.encoder_dirty = false;
     active_cfg = shared.cfg;
   }
 
@@ -1576,8 +1668,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return DisconnectOutcome{false, false, true};
   }
 
+  const bool force_cpu_cap = (active_cfg.encoder_pref == "cpu");
   DxgiCapturer capturer;
-  if (!capturer.init(init_req_w, init_req_h, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str())) {
+  if (!capturer.init(init_req_w, init_req_h, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str(), force_cpu_cap)) {
     std::fprintf(stderr, "[session] DXGI capturer init failed\n");
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
@@ -1603,7 +1696,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                     capturer.stream_height(),
                     active_cfg.fps,
                     active_cfg.effective_bitrate_bps(),
-                    active_cfg.prefer_hevc)) {
+                    active_cfg.prefer_hevc,
+                    active_cfg.encoder_pref)) {
     std::fprintf(stderr, "[session] MF encoder init failed\n");
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
@@ -1633,6 +1727,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return send_display_list_if_changed(shared, active_display_id, displays, force);
   };
 
+  const EncoderInventory encoder_inventory = enumerate_available_encoders();
+  auto push_encoder_list = [&](bool force) {
+    return send_encoder_list_if_changed(shared, encoder_inventory, active_cfg.encoder_pref, encoder, force);
+  };
+
   auto is_discrete_target = [&]() -> bool {
     return !vdd_mgr.is_active() || (active_cfg.has_display_select && !active_target_is_vdd);
   };
@@ -1644,6 +1743,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return DisconnectOutcome{false, false, true};
   }
   (void)push_display_list(true);
+  (void)push_encoder_list(true);
 
   if (!shared.pending_unlock_pw.empty()) {
     dispatch_unlock_once(shared, shared.pending_unlock_pw.data(), shared.pending_unlock_pw.size());
@@ -1718,7 +1818,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                             capturer.stream_height(),
                             cfg.fps,
                             cfg.effective_bitrate_bps(),
-                            cfg.prefer_hevc)) {
+                            cfg.prefer_hevc,
+                            cfg.encoder_pref)) {
       bound_capture_gen = capturer.capture_generation();
       configure_streamer_power_and_priority(encoder.is_hardware());
       active_cfg = cfg;
@@ -1733,6 +1834,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       }
       send_video_info(shared, capturer, encoder, !vdd_mgr.is_active() || (cfg.has_display_select && !active_target_is_vdd));
       (void)push_display_list(true);
+      (void)push_encoder_list(false);
       warmup_frames = 8;
       logged_first_frame = false;
       next_encode_at = std::chrono::steady_clock::now();
@@ -1763,6 +1865,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     bool do_scale = false;
     bool do_input_block = false;
     bool do_display_select = false;
+    bool do_encoder = false;
     StreamConfig next_cfg;
     {
       std::lock_guard<std::mutex> lk(shared.mu);
@@ -1786,6 +1889,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         shared.display_select_dirty = false;
         next_cfg = shared.cfg;
       }
+      if (shared.encoder_dirty) {
+        do_encoder = true;
+        shared.encoder_dirty = false;
+        next_cfg = shared.cfg;
+      }
       if (shared.config_dirty) {
         do_reinit = true;
         shared.config_dirty = false;
@@ -1795,6 +1903,21 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         do_bitrate = true;
         shared.bitrate_dirty = false;
         next_cfg = shared.cfg;
+      }
+    }
+    const bool cpu_pipeline_changed =
+        ((next_cfg.encoder_pref == "cpu") != (active_cfg.encoder_pref == "cpu"));
+    if (do_encoder && !do_reinit) {
+      if (cpu_pipeline_changed) {
+        do_reinit = true;
+      } else if (next_cfg.encoder_pref != active_cfg.encoder_pref) {
+        finalize_rebound_capture(next_cfg);
+        std::printf("[session] encoder hot-switched cleanly: pref=\"%s\" active=\"%s\" codec=%s hw=%d\n",
+                    active_cfg.encoder_pref.c_str(),
+                    encoder.encoder_friendly_name().c_str(),
+                    encoder.is_hevc() ? "HEVC" : "H264",
+                    encoder.is_hardware() ? 1 : 0);
+        std::fflush(stdout);
       }
     }
     if (do_audio) {
@@ -1855,7 +1978,8 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                          (vdd_mgr.is_fallback_active() && next_wants_physical) ||
                          (next_cfg.use_vdd && !next_wants_physical && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
       bool cap_ok = false;
-      if (vdd_changed || do_display_select) {
+      const bool next_force_cpu_cap = (next_cfg.encoder_pref == "cpu");
+      if (vdd_changed || do_display_select || cpu_pipeline_changed) {
         std::wstring next_gdi;
         capturer.release_capture_resources();
         if (vdd_changed) {
@@ -1915,7 +2039,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         }
         active_display_id = next_disp_id;
         active_target_is_vdd = next_is_vdd;
-        cap_ok = capturer.init(cap_req_w, cap_req_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str());
+        cap_ok = capturer.init(cap_req_w, cap_req_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), next_force_cpu_cap);
       } else {
         uint32_t upd_w = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_w : next_cfg.width;
         uint32_t upd_h = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_h : next_cfg.height;
@@ -1967,11 +2091,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                   next_gdi.empty() ? nullptr : next_gdi.c_str(),
                   active_cfg.stream_scale_percent);
             }
-            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str())) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
               finalize_rebound_capture(active_cfg);
             }
           } else {
-            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, force_cpu_cap)) {
               finalize_rebound_capture(active_cfg);
             }
             if (++vdd_pending_fails >= 6) {
@@ -2008,11 +2132,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                   next_gdi.empty() ? nullptr : next_gdi.c_str(),
                   active_cfg.stream_scale_percent);
             }
-            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str())) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
               finalize_rebound_capture(active_cfg);
             }
           } else {
-            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, force_cpu_cap)) {
               finalize_rebound_capture(active_cfg);
             }
             if (VirtualDisplayManager::is_open_cooldown_active()) {
@@ -2098,7 +2222,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                 uint32_t heal_h = (active_cfg.has_display_select && !heal_is_vdd) ? active_cfg.display_override_h : active_cfg.height;
                 active_display_id = heal_disp_id;
                 active_target_is_vdd = heal_is_vdd;
-                if (capturer.init(heal_w, heal_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str())) {
+                if (capturer.init(heal_w, heal_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
                   finalize_rebound_capture(active_cfg);
                 }
                 if (active_cfg.stream_scale_percent > 0 && !shared.stop.load()) {
@@ -2307,11 +2431,10 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
           break;
         }
       }
-      auto after = std::chrono::steady_clock::now();
       auto paced_interval = frame_interval + std::chrono::milliseconds(shared.pace_delay_ms.load());
       next_encode_at += paced_interval;
-      if (next_encode_at < after) {
-        next_encode_at = after + paced_interval;
+      if (next_encode_at < enc_t0) {
+        next_encode_at = enc_t0 + paced_interval;
       }
     } else if (congested_after && cap_res == 1) {
       // Encoder has pending in-flight output without an input credit yet; yield 1ms before polling again.
@@ -2391,7 +2514,97 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   return outcome;
 }
 
-int run_vdd_test(bool prefer_hevc) {
+int run_encoder_self_test() {
+  if (!normalize_encoder_preference("").empty() ||
+      !normalize_encoder_preference("  AUTO ").empty() ||
+      !normalize_encoder_preference("HW").empty() ||
+      !normalize_encoder_preference("hardware").empty() ||
+      !normalize_encoder_preference("gpu").empty() ||
+      normalize_encoder_preference("CPU") != "cpu" ||
+      normalize_encoder_preference("sw") != "cpu" ||
+      normalize_encoder_preference("software") != "cpu" ||
+      normalize_encoder_preference("NVIDIA") != "gpu:nvidia" ||
+      normalize_encoder_preference("nvenc") != "gpu:nvidia" ||
+      normalize_encoder_preference("gpu:intel") != "gpu:intel" ||
+      normalize_encoder_preference("qsv") != "gpu:intel" ||
+      normalize_encoder_preference("AMD") != "gpu:amd" ||
+      normalize_encoder_preference("adreno") != "gpu:qualcomm" ||
+      normalize_encoder_preference("gpu:ven_1234") != "gpu:ven_1234" ||
+      !normalize_encoder_preference("gpu:bad value!").empty() ||
+      !normalize_encoder_preference("gpu:too_long_invalid_12345678901234567890").empty()) {
+    std::fprintf(stderr, "[encoder-test] FAILED: normalize_encoder_preference\n");
+    return 1;
+  }
+
+  if (classify_encoder_vendor("NVIDIA HEVC Encoder MFT") != "nvidia" ||
+      classify_encoder_vendor("Generic HW Encoder", "VEN_10DE&DEV_1BA1") != "nvidia" ||
+      classify_encoder_vendor("Intel(R) Quick Sync Video H.264 Encoder MFT") != "intel" ||
+      classify_encoder_vendor("", "VEN_8086") != "intel" ||
+      classify_encoder_vendor("AMD HEVC Encoder MFT") != "amd" ||
+      classify_encoder_vendor("H.264 HW", "VEN_1002") != "amd" ||
+      classify_encoder_vendor("Qualcomm Adreno Video Encoder") != "qualcomm" ||
+      !classify_encoder_vendor("Unknown").empty()) {
+    std::fprintf(stderr, "[encoder-test] FAILED: classify_encoder_vendor\n");
+    return 1;
+  }
+
+  if (!mft_matches_encoder_preference("", "Intel(R) Quick Sync Video H.264 Encoder MFT") ||
+      !mft_matches_encoder_preference("gpu:nvidia", "NVIDIA HEVC Encoder MFT") ||
+      mft_matches_encoder_preference("gpu:nvidia", "Intel(R) Quick Sync Video H.264 Encoder MFT") ||
+      !mft_matches_encoder_preference("gpu:intel", "Encoder", "VEN_8086")) {
+    std::fprintf(stderr, "[encoder-test] FAILED: mft_matches_encoder_preference\n");
+    return 1;
+  }
+
+  if (!should_skip_hardware_pass_mft("HEVCVideoExtensionEncoder", false, false) ||
+      should_skip_hardware_pass_mft("NVIDIA H.264 Encoder MFT", true, true)) {
+    std::fprintf(stderr, "[encoder-test] FAILED: should_skip_hardware_pass_mft\n");
+    return 1;
+  }
+
+  EncoderInventory inv = enumerate_available_encoders();
+  if (!inv.cpu_available) {
+    std::fprintf(stderr, "[encoder-test] FAILED: expected Windows inbox H264 SW encoder available\n");
+    return 1;
+  }
+  const std::string json = format_encoder_inventory_json(inv);
+  if (json.rfind("{\"cpuAvailable\":true,\"hardwareEncoders\":[", 0) != 0 || json.back() != '}') {
+    std::fprintf(stderr, "[encoder-test] FAILED: unexpected inventory JSON: %s\n", json.c_str());
+    return 1;
+  }
+
+  const std::string list_js = build_encoder_list_json(
+      inv, "gpu:intel", "gpu:intel", "Intel Quick Sync", true, true);
+  if (list_js.find("\"preferredEncoder\":\"gpu:intel\"") == std::string::npos ||
+      list_js.find("\"activeEncoder\":\"gpu:intel\"") == std::string::npos ||
+      list_js.find("\"activeCodec\":\"HEVC\"") == std::string::npos) {
+    std::fprintf(stderr, "[encoder-test] FAILED: unexpected encoder list JSON: %s\n", list_js.c_str());
+    return 1;
+  }
+
+  {
+    SessionShared test_shared;
+    const char* msg_cpu = "{\"encoder\":\"SW\"}";
+    apply_set_encoder_msg(test_shared, reinterpret_cast<const uint8_t*>(msg_cpu), std::strlen(msg_cpu));
+    if (!test_shared.encoder_dirty || !test_shared.cfg.has_encoder_select || test_shared.cfg.encoder_pref != "cpu") {
+      std::fprintf(stderr, "[encoder-test] FAILED: apply_set_encoder_msg cpu\n");
+      return 1;
+    }
+    test_shared.encoder_dirty = false;
+    const char* msg_auto = "{\"encoder\":\"\"}";
+    apply_set_encoder_msg(test_shared, reinterpret_cast<const uint8_t*>(msg_auto), std::strlen(msg_auto));
+    if (!test_shared.encoder_dirty || !test_shared.cfg.encoder_pref.empty()) {
+      std::fprintf(stderr, "[encoder-test] FAILED: apply_set_encoder_msg auto empty string\n");
+      return 1;
+    }
+  }
+
+  std::printf("[encoder-test] PASS hw_count=%zu json=%s\n",
+              inv.hardware_encoders.size(), json.c_str());
+  return 0;
+}
+
+int run_vdd_test(bool prefer_hevc, const std::string& encoder_pref) {
   if (!VirtualDisplayManager::is_driver_ready()) {
     std::fprintf(stderr, "[vdd-test] FAILED: Parsec Virtual Display Adapter not installed\n");
     return 1;
@@ -2403,12 +2616,13 @@ int run_vdd_test(bool prefer_hevc) {
     std::fprintf(stderr, "[vdd-test] FAILED: activate privacy virtual display\n");
     return 1;
   }
+  const bool force_cpu_cap = (encoder_pref == "cpu");
   DxgiCapturer capturer;
-  bool cap_ok = capturer.init(2800, 1752, false, gdi.c_str());
+  bool cap_ok = capturer.init(2800, 1752, false, gdi.c_str(), force_cpu_cap);
 
   MfEncoder encoder;
   bool enc_ok = cap_ok && encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
-                                       capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc);
+                                       capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc, encoder_pref);
   size_t active_phys = 0, active_vdd = 0;
   size_t encoded = 0;
   size_t max_pkt_bytes = 0;
@@ -2448,7 +2662,7 @@ int run_vdd_test(bool prefer_hevc) {
   return 0;
 }
 
-int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
+int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size, const std::string& encoder_pref) {
   uint32_t aw = 0, ah = 0;
   fit_preserving_aspect(2560, 1440, 2800, 1752, aw, ah);
   if (aw != 2560 || ah != 1440) {
@@ -2480,8 +2694,9 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
 
   const uint32_t req_w = native_size ? 2800 : 1280;
   const uint32_t req_h = native_size ? 1752 : 720;
+  const bool force_cpu_cap = (encoder_pref == "cpu");
   DxgiCapturer capturer;
-  if (!capturer.init(req_w, req_h, force_gdi)) {
+  if (!capturer.init(req_w, req_h, force_gdi, nullptr, force_cpu_cap)) {
     std::fprintf(stderr, "[self-test] FAILED: dxgi init\n");
     return 1;
   }
@@ -2503,7 +2718,7 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
 
   MfEncoder encoder;
   if (!encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
-                    capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc)) {
+                    capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc, encoder_pref)) {
     std::fprintf(stderr, "[self-test] FAILED: mf encoder init\n");
     return 1;
   }
@@ -2567,20 +2782,34 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size) {
                   100;
     auto t0 = std::chrono::steady_clock::now();
     EncodedPacket pkt;
-    if (encoder.encode_frame(capturer.nv12_texture(), &capturer, pts, pkt) && !pkt.data.empty()) {
-      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      total_enc_ms += ms;
-      ++encoded_count;
-      total_bytes += pkt.data.size();
-      if (pkt.is_idr) {
-        ++idr_count;
-        if (first_idr_bytes == 0) first_idr_bytes = pkt.data.size();
+    if (encoder.encode_frame(capturer.nv12_texture(), &capturer, pts, pkt)) {
+      while (pkt.data.empty() && encoder.in_flight_outputs() > 0 &&
+             std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(40)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (encoder.poll_encoded_packet(pkt)) {
+          break;
+        }
+      }
+      if (!pkt.data.empty()) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        total_enc_ms += ms;
+        ++encoded_count;
+        total_bytes += pkt.data.size();
+        if (pkt.is_idr) {
+          ++idr_count;
+          if (first_idr_bytes == 0) first_idr_bytes = pkt.data.size();
+        }
       }
     }
   }
 
   if (encoded_count == 0 || idr_count == 0) {
     std::fprintf(stderr, "[self-test] FAILED: encoded=%zu idr=%zu\n", encoded_count, idr_count);
+    return 1;
+  }
+  if (encoder.encoder_friendly_name().find("Intel") != std::string::npos && idr_count > 1) {
+    std::fprintf(stderr, "[self-test] FAILED: unexpected spontaneous IDR on mid-stream bitrate change (idr=%zu)\n",
+                 idr_count);
     return 1;
   }
 
@@ -2640,12 +2869,20 @@ int main(int argc, char** argv) {
   bool require_auth_stdin = false;
   bool prefer_hevc = true;
   bool force_gdi = false;
+  bool list_encoders = false;
+  bool encoder_test = false;
   std::string listen_addr = "127.0.0.1:34890";
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--self-test") {
       self_test = true;
+    } else if (arg == "--list-encoders") {
+      list_encoders = true;
+    } else if (arg == "--encoder-test") {
+      encoder_test = true;
+    } else if (arg == "--encoder" && i + 1 < argc) {
+      ldq::g_encoder_preference = ldq::normalize_encoder_preference(argv[++i]);
     } else if (arg == "--audio-test") {
       audio_test = true;
     } else if (arg == "--clipboard-test") {
@@ -2716,6 +2953,17 @@ int main(int argc, char** argv) {
   }
 
   int rc = 0;
+  if (list_encoders) {
+    const std::string json = ldq::format_encoder_inventory_json(ldq::enumerate_available_encoders());
+    std::printf("%s\n", json.c_str());
+    ::CoUninitialize();
+    return 0;
+  }
+  if (encoder_test) {
+    rc = ldq::run_encoder_self_test();
+    ::CoUninitialize();
+    return rc;
+  }
   if (clipboard_test) {
     rc = ldq::ClipboardSyncSession::run_codec_self_test();
     ::CoUninitialize();
@@ -2853,14 +3101,18 @@ int main(int argc, char** argv) {
     return rc;
   }
   if (vdd_test) {
-    rc = ldq::run_vdd_test(prefer_hevc);
+    rc = ldq::run_vdd_test(prefer_hevc, ldq::g_encoder_preference);
     ::CoUninitialize();
     return rc;
   }
   if (self_test) {
-    rc = ldq::run_self_test(prefer_hevc, force_gdi, native_size);
+    rc = ldq::run_self_test(prefer_hevc, force_gdi, native_size, ldq::g_encoder_preference);
     ::CoUninitialize();
     return rc;
+  }
+  if (!ldq::g_encoder_preference.empty()) {
+    std::printf("[main] encoder preference: %s\n", ldq::g_encoder_preference.c_str());
+    std::fflush(stdout);
   }
 
   if (require_auth_stdin) {

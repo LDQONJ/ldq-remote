@@ -615,6 +615,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val sessionState by engine.sessionState.collectAsStateWithLifecycle()
         val stats by engine.connectionStats.collectAsStateWithLifecycle()
         val displayList by engine.displayList.collectAsStateWithLifecycle()
+        val encoderList by engine.encoderList.collectAsStateWithLifecycle()
         val caretState by engine.caretState.collectAsStateWithLifecycle()
         val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
         val isMuted by session.isMutedFlow.collectAsStateWithLifecycle()
@@ -1071,6 +1072,7 @@ class RemoteSessionActivity : ComponentActivity() {
             applyProfileSettings(updated, reconnectNow)
           },
           displayList = displayList,
+          encoderList = encoderList,
           onSelectDisplay = { displayId ->
             selectDirectStreamDisplay(displayId)
           },
@@ -1735,6 +1737,7 @@ class RemoteSessionActivity : ComponentActivity() {
         (!updated.isAndroidHost && (updated.width != prevProfile.width || updated.height != prevProfile.height)) ||
         streamResolutionMismatch ||
         updated.streamFps != prevProfile.streamFps ||
+        updated.preferHevc != prevProfile.preferHevc ||
         updated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
         updated.streamScalePercent != prevProfile.streamScalePercent ||
         (!updated.isAndroidHost && updated.useVirtualDisplay != prevProfile.useVirtualDisplay) ||
@@ -1780,6 +1783,7 @@ class RemoteSessionActivity : ComponentActivity() {
             androidResolutionMode = updated.androidResolutionMode,
             hostScreenWidth = updated.hostScreenWidth,
             hostScreenHeight = updated.hostScreenHeight,
+            preferHevc = updated.preferHevc,
           )
         }
         if (displaySelectionChanged || (!updated.isAndroidHost && updated.useVirtualDisplay != prevProfile.useVirtualDisplay)) {
@@ -1796,6 +1800,11 @@ class RemoteSessionActivity : ComponentActivity() {
             Triple(ov.width, ov.height, ov.scalePercent)
           }
           engine.selectDirectStreamDisplay(effDispId, selW, selH, selSc)
+        }
+        val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(updated.videoEncoder)
+        val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
+        if (updated.isWindowsHost && !extendUiState.value.enabled && nextEncoder != prevEncoder) {
+          engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       } else {
         val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height
@@ -2035,6 +2044,7 @@ private fun RemoteSessionScreen(
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
   displayList: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+  encoderList: com.ldq.rdp.rdp.DirectStreamProtocol.HostEncoderListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostEncoderListState(),
   onSelectDisplay: (String) -> Unit = {},
   onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
@@ -3043,6 +3053,7 @@ private fun RemoteSessionScreen(
           onSyncClipboard = onSyncClipboard,
           onApplySettings = onApplySettings,
           displayList = displayList,
+          encoderList = encoderList,
           onSelectDisplay = onSelectDisplay,
           onSwitchTransportMode = onSwitchTransportMode,
           onReconnect = onReconnect,

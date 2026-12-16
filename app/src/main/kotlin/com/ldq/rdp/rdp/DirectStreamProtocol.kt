@@ -28,6 +28,7 @@ object DirectStreamProtocol {
   const val MSG_SESSION_ENDED = 0x0B
   const val MSG_HOST_AWAITING_CONSENT = 0x0D
   const val MSG_DISPLAY_LIST = 0x0E
+  const val MSG_ENCODER_LIST = 0x0F
   const val SESSION_ENDED_REASON_CONTROL_DENIED = "control_denied"
   const val SESSION_ENDED_REASON_IDLE_ACCESS_DENIED = "idle_access_denied"
   const val SESSION_ENDED_REASON_PEER_UNPAIRED = "peer_unpaired"
@@ -48,6 +49,7 @@ object DirectStreamProtocol {
   const val MSG_PEN_INPUT = 0x1D
   const val MSG_SELECT_DISPLAY = 0x1E
   const val MSG_AUTH = 0x1F
+  const val MSG_SET_VIDEO_ENCODER = 0x20
 
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02
@@ -875,6 +877,69 @@ object DirectStreamProtocol {
       )
     }
     return HostDisplayListState(activeDisplayId = activeId, displays = displays)
+  }
+
+  data class HostEncoderListState(
+    val preferredEncoder: String = "",
+    val activeEncoder: String = "",
+    val activeEncoderName: String = "",
+    val activeCodec: String = "",
+    val activeIsHardware: Boolean = false,
+    val caps: com.ldq.rdp.model.HostVideoEncoderCapabilities = com.ldq.rdp.model.HostVideoEncoderCapabilities(),
+  )
+
+  fun encodeSetVideoEncoder(encoderPref: String): ByteArray {
+    val norm = com.ldq.rdp.model.normalizeVideoEncoderPreference(encoderPref)
+    return "{\"encoder\":\"${escapeJsonString(norm)}\"}".toByteArray(Charsets.UTF_8)
+  }
+
+  fun parseEncoderList(payload: ByteArray): HostEncoderListState? {
+    if (payload.isEmpty() || payload.size > 131_072) return null
+    val raw = String(payload, Charsets.UTF_8).trim()
+    if (!raw.startsWith("{")) return null
+    val root = runCatching { MiniJsonReader(raw).readValue() as? Map<*, *> }.getOrNull() ?: return null
+    val prefEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(root["preferredEncoder"] as? String)
+    val actEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(root["activeEncoder"] as? String)
+    val actName = (root["activeEncoderName"] as? String).orEmpty().trim()
+    val actCodec = (root["activeCodec"] as? String).orEmpty().trim()
+    val actHw = (root["activeIsHardware"] as? Boolean) ?: false
+    val cpuAvailable = (root["cpuAvailable"] as? Boolean) ?: true
+    val hasHardwareKey = root.containsKey("hardwareEncoders") || root.containsKey("cpuAvailable")
+    val rawHw = root["hardwareEncoders"] as? List<*> ?: emptyList<Any>()
+    val seen = hashSetOf<String>()
+    val hwList = buildList {
+      for (entry in rawHw) {
+        val m = entry as? Map<*, *> ?: continue
+        val vendorRaw = (m["vendor"] as? String).orEmpty().trim().lowercase()
+        val id = com.ldq.rdp.model.normalizeVideoEncoderPreference(
+          (m["id"] as? String).orEmpty().ifBlank { if (vendorRaw.isNotEmpty()) "gpu:$vendorRaw" else "" },
+        )
+        if (!id.startsWith("gpu:") || !seen.add(id)) continue
+        add(
+          com.ldq.rdp.model.HostVideoEncoderInfo(
+            id = id,
+            vendor = id.removePrefix("gpu:"),
+            adapterName = (m["adapterName"] as? String).orEmpty().trim(),
+            encoderName = (m["encoderName"] as? String).orEmpty().trim(),
+            supportsHevc = (m["supportsHevc"] as? Boolean) ?: true,
+            supportsH264 = (m["supportsH264"] as? Boolean) ?: true,
+          ),
+        )
+      }
+    }
+    return HostEncoderListState(
+      preferredEncoder = prefEnc,
+      activeEncoder = actEnc,
+      activeEncoderName = actName,
+      activeCodec = actCodec,
+      activeIsHardware = actHw,
+      caps = com.ldq.rdp.model.HostVideoEncoderCapabilities(
+        supported = true,
+        detected = hasHardwareKey,
+        cpuAvailable = cpuAvailable,
+        hardwareEncoders = hwList,
+      ),
+    )
   }
 
   private class MiniJsonReader(private val s: String) {

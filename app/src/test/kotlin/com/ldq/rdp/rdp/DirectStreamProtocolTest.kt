@@ -1001,4 +1001,42 @@ class DirectStreamProtocolTest {
       assertEquals(mbps, com.ldq.rdp.model.ConnectionProfile.sliderProgressToBitrateMbps(p))
     }
   }
+
+  @Test
+  fun encodesSetVideoEncoderAndParsesEncoderListCleanly() {
+    val cpuMsg = DirectStreamProtocol.encodeSetVideoEncoder("SW")
+    assertEquals("""{"encoder":"cpu"}""", cpuMsg.toString(Charsets.UTF_8))
+
+    val autoMsg = DirectStreamProtocol.encodeSetVideoEncoder("hardware")
+    assertEquals("""{"encoder":""}""", autoMsg.toString(Charsets.UTF_8))
+
+    val rawList =
+      """{"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}"""
+        .toByteArray(Charsets.UTF_8)
+    val parsed = DirectStreamProtocol.parseEncoderList(rawList)!!
+    assertEquals("gpu:intel", parsed.preferredEncoder)
+    assertEquals("gpu:intel", parsed.activeEncoder)
+    assertEquals("HEVC", parsed.activeCodec)
+    assertTrue(parsed.caps.detected)
+    assertEquals(2, parsed.caps.hardwareEncoders.size)
+
+    val (multiOpts, multiSel) = com.ldq.rdp.model.buildVideoEncoderOptions(parsed.caps, "gpu:nvidia")
+    assertEquals(4, multiOpts.size)
+    assertEquals("gpu:nvidia", multiSel)
+
+    val singleCaps = parsed.caps.copy(hardwareEncoders = listOf(parsed.caps.hardwareEncoders[0]))
+    val (singleOpts, singleSel) = com.ldq.rdp.model.buildVideoEncoderOptions(singleCaps, "gpu:nvidia")
+    assertEquals(2, singleOpts.size)
+    assertEquals("", singleSel)
+
+    val zeroCaps = parsed.caps.copy(hardwareEncoders = emptyList())
+    val (zeroOpts, zeroSel) = com.ldq.rdp.model.buildVideoEncoderOptions(zeroCaps, "")
+    assertEquals(2, zeroOpts.size)
+    assertFalse(zeroOpts[0].enabled)
+    assertEquals("cpu", zeroSel)
+
+    assertTrue(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = true))
+    assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = false, decoderSupportsHevc = true))
+    assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = false))
+  }
 }

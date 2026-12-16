@@ -134,10 +134,11 @@ type jniPairResponse struct {
 	StreamPort            int                       `json:"streamPort,omitempty"`
 	WallpaperBase64       string                    `json:"wallpaperBase64,omitempty"`
 	WallpaperHash         string                    `json:"wallpaperHash,omitempty"`
-	HostOS                string                    `json:"hostOs,omitempty"`
-	ScreenWidth           int                       `json:"screenWidth,omitempty"`
-	ScreenHeight          int                       `json:"screenHeight,omitempty"`
-	PairedAtMs            int64                     `json:"pairedAtMs,omitempty"`
+	HostOS                string                           `json:"hostOs,omitempty"`
+	ScreenWidth           int                              `json:"screenWidth,omitempty"`
+	ScreenHeight          int                              `json:"screenHeight,omitempty"`
+	VideoEncoders         *tunnel.VideoEncoderCapabilities `json:"videoEncoders,omitempty"`
+	PairedAtMs            int64                            `json:"pairedAtMs,omitempty"`
 	OverlayIPs            []string                  `json:"overlayIps,omitempty"`
 	Error                 string                    `json:"error,omitempty"`
 }
@@ -310,6 +311,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 		HostOS:                res.HostOS,
 		ScreenWidth:           res.ScreenWidth,
 		ScreenHeight:          res.ScreenHeight,
+		VideoEncoders:         res.VideoEncoders,
 		PairedAtMs:            res.PairedAtMs,
 		OverlayIPs:            res.OverlayIPs,
 	})

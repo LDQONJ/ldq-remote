@@ -70,10 +70,13 @@ import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.buildVideoEncoderOptions
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.matchRelayPoolIdsForProfile
 import com.ldq.rdp.model.normalizePortForwardRules
+import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.model.resolveVideoEncoderSubtitle
 import com.ldq.rdp.model.validatePortForwardRules
 import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.DirectStreamProtocol
@@ -136,10 +139,13 @@ internal fun hasDeferredControlPanelChanges(
   pendingUnlockPassword: String,
   pendingCodecMode: CodecMode,
   physicalDisplayOverrideChanged: Boolean = false,
+  pendingVideoEncoder: String = "",
+  pendingPreferHevc: Boolean = profile.preferHevc,
 ): Boolean = needReconnect ||
   liveResolutionMismatch ||
   physicalDisplayOverrideChanged ||
   pendingFps != profile.streamFps ||
+  pendingPreferHevc != profile.preferHevc ||
   pendingBitrateMbps != profile.targetBitrateMbps ||
   (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
   pendingWidth != profile.width ||
@@ -149,7 +155,8 @@ internal fun hasDeferredControlPanelChanges(
   pendingPrivacyScreen != profile.privacyScreen ||
   pendingAutoUnlockWindows != profile.autoUnlockWindows ||
   pendingUnlockPassword != profile.unlockPassword ||
-  pendingCodecMode != profile.codecMode
+  pendingCodecMode != profile.codecMode ||
+  normalizeVideoEncoderPreference(pendingVideoEncoder) != normalizeVideoEncoderPreference(profile.videoEncoder)
 
 internal enum class ControlPanelPage(val title: String) {
   HOME("控制面板"),
@@ -271,6 +278,7 @@ internal fun RemoteSessionControlPanelCard(
   onSyncClipboard: () -> Unit,
   onApplySettings: (ConnectionProfile, Boolean) -> Unit,
   displayList: com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostDisplayListState(),
+  encoderList: com.ldq.rdp.rdp.DirectStreamProtocol.HostEncoderListState = com.ldq.rdp.rdp.DirectStreamProtocol.HostEncoderListState(),
   onSelectDisplay: (String) -> Unit = {},
   onSwitchTransportMode: (TransportMode) -> Boolean,
   onReconnect: () -> Unit,
@@ -379,11 +387,15 @@ internal fun RemoteSessionControlPanelCard(
     mutableStateOf(AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
   }
   var pendingFps by remember(profile.streamFps) { mutableIntStateOf(profile.streamFps) }
+  var pendingPreferHevc by remember(profile.id, profile.preferHevc) { mutableStateOf(profile.preferHevc) }
   var pendingScalePercent by remember(profile.id, profile.scalePercent, profile.streamScalePercent, profile.sessionProtocol) {
     mutableIntStateOf(profile.resolvedUnifiedScale())
   }
   var pendingBitrateMbps by remember(profile.targetBitrateMbps) { mutableIntStateOf(profile.targetBitrateMbps) }
   var pendingCodecMode by remember(profile.codecMode) { mutableStateOf(profile.codecMode) }
+  var pendingVideoEncoder by remember(profile.id, profile.videoEncoder) {
+    mutableStateOf(normalizeVideoEncoderPreference(profile.videoEncoder))
+  }
   var pendingTransportMode by remember(profile.sessionProtocol, profile.transportMode) {
     mutableStateOf(
       if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && profile.transportMode == TransportMode.DIRECT_TCP) {
@@ -558,6 +570,8 @@ internal fun RemoteSessionControlPanelCard(
     pendingUnlockPassword = pendingUnlockPassword,
     pendingCodecMode = pendingCodecMode,
     physicalDisplayOverrideChanged = physicalDisplayOverrideChanged,
+    pendingVideoEncoder = pendingVideoEncoder,
+    pendingPreferHevc = pendingPreferHevc,
   )
 
   val panelSurfaceColor = if (LocalLdqPalette.current.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
@@ -927,6 +941,27 @@ internal fun RemoteSessionControlPanelCard(
               }
 
               ControlPanelPage.DISPLAY -> {
+                if (pendingProtocol == SessionProtocol.DIRECT_STREAM && !profile.isAndroidHost) {
+                  Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SurfaceSubtle,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                  ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                      MinimalSwitchRow(
+                        title = "虚拟屏模式",
+                        subtitle = if (profile.isMacOsHost) {
+                          "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
+                        } else {
+                          "创建虚拟屏以 1:1 匹配本机分辨率"
+                        },
+                        checked = pendingVirtualDisplay,
+                        onCheckedChange = { pendingVirtualDisplay = it },
+                      )
+                    }
+                  }
+                }
                 if (pendingProtocol == SessionProtocol.DIRECT_STREAM &&
                   !profile.isAndroidHost &&
                   displayList.displays.isNotEmpty()
@@ -1238,23 +1273,58 @@ internal fun RemoteSessionControlPanelCard(
                   }
                 }
 
-                if (pendingProtocol == SessionProtocol.DIRECT_STREAM && !profile.isAndroidHost) {
-                  Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = SurfaceSubtle,
-                    border = BorderStroke(1.dp, HairlineBorder),
-                  ) {
-                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                      MinimalSwitchRow(
-                        title = "虚拟屏模式",
-                        subtitle = if (profile.isMacOsHost) {
-                          "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
-                        } else {
-                          "创建虚拟屏以 1:1 匹配本机分辨率"
-                        },
-                        checked = pendingVirtualDisplay,
-                        onCheckedChange = { pendingVirtualDisplay = it },
+                if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
+                  PanelSectionCard(title = "串流编码设置") {
+                    Text(
+                      text = "编码格式",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = TextPrimary,
+                    )
+                    SegmentedControl(
+                      options = listOf("HEVC 优先", "H.264"),
+                      selectedIndex = if (pendingPreferHevc) 0 else 1,
+                      onSelect = { idx -> pendingPreferHevc = (idx == 0) },
+                      modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (profile.isWindowsHost) {
+                      val effectiveCaps = if (encoderList.caps.detected) encoderList.caps else profile.hostVideoEncoders
+                      val (encOptions, effSelectedEnc) = remember(effectiveCaps, pendingVideoEncoder) {
+                        buildVideoEncoderOptions(effectiveCaps, pendingVideoEncoder)
+                      }
+                      LaunchedEffect(effSelectedEnc) {
+                        if (effSelectedEnc != pendingVideoEncoder) {
+                          pendingVideoEncoder = effSelectedEnc
+                        }
+                      }
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      Text(
+                        text = "编码设备",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary,
+                      )
+                      FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        encOptions.forEach { opt ->
+                          MinimalChip(
+                            label = opt.label,
+                            selected = effSelectedEnc == opt.id && opt.enabled,
+                            enabled = opt.enabled,
+                            onClick = { pendingVideoEncoder = opt.id },
+                          )
+                        }
+                      }
+                      Text(
+                        text = resolveVideoEncoderSubtitle(
+                          caps = effectiveCaps,
+                          selectedEncoder = effSelectedEnc,
+                          activeEncoderName = encoderList.activeEncoderName,
+                          activeCodec = encoderList.activeCodec,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
                       )
                     }
                   }
@@ -2238,9 +2308,11 @@ internal fun RemoteSessionControlPanelCard(
                 pendingPhysScalePercent = savedPhysOverride.scalePercent
                 pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)
                 pendingFps = profile.streamFps
+                pendingPreferHevc = profile.preferHevc
                 pendingScalePercent = profile.resolvedUnifiedScale()
                 pendingBitrateMbps = profile.targetBitrateMbps
                 pendingCodecMode = profile.codecMode
+                pendingVideoEncoder = normalizeVideoEncoderPreference(profile.videoEncoder)
                 pendingTransportMode = profile.transportMode
                 pendingAutoSwitchRelay = profile.autoSwitchRelay
                 pendingAggressivePunch = profile.aggressivePunch
@@ -2316,8 +2388,11 @@ internal fun RemoteSessionControlPanelCard(
                   height = pendingHeight,
                   androidResolutionMode = if (profile.isAndroidHost) pendingAndroidResMode else profile.androidResolutionMode,
                   streamFps = pendingFps,
+                  preferHevc = pendingPreferHevc,
                   targetBitrateMbps = pendingBitrateMbps,
                   codecMode = pendingCodecMode,
+                  videoEncoder = normalizeVideoEncoderPreference(pendingVideoEncoder),
+                  hostVideoEncoders = if (encoderList.caps.detected) encoderList.caps else profile.hostVideoEncoders,
                   transportMode = effectivePendingTransport,
                   autoSwitchRelay = pendingAutoSwitchRelay,
                   aggressivePunch = pendingAggressivePunch,

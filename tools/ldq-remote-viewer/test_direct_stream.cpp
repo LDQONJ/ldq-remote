@@ -1791,7 +1791,8 @@ void testHudControlPanelSubLabels() {
   assert(!hud.hasPanelHitLabel(L"8M"));
   assert(!hud.hasPanelHitLabel(L"25M"));
   assert(hud.hasPanelHitLabel(L"目标码率滑块"));
-  assert(hud.hasPanelText(L"视频编码"));
+  assert(hud.hasPanelText(L"串流编码设置"));
+  assert(hud.hasPanelText(L"编码格式"));
   assert(hud.hasPanelHitLabel(L"虚拟屏模式"));
 
   // Bitrate chip + slow-then-fast slider clicks update target bitrate cleanly (1..200 Mbps).
@@ -3862,6 +3863,68 @@ int main(int argc, char** argv) {
     testViewOnlyHudAndInputBlocking();
     testMultiDisplayProtocolAndHud();
     testUiFontProtocolAndHud();
+    {
+      // Video encoder selection protocol & HUD Page 1 checks.
+      const std::string encListJson =
+          R"({"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]})";
+      HostEncoderList parsedEnc{};
+      assert(parseEncoderList(reinterpret_cast<const uint8_t*>(encListJson.data()), encListJson.size(), parsedEnc));
+      assert(parsedEnc.detected && parsedEnc.cpuAvailable);
+      assert(parsedEnc.preferredEncoder == "gpu:intel" && parsedEnc.activeCodec == "HEVC");
+      assert(parsedEnc.hardwareEncoders.size() == 2);
+      assert(parsedEnc.hardwareEncoders[0].id == "gpu:nvidia");
+
+      auto encMsg = encodeSetVideoEncoder("SW");
+      std::string encStr(encMsg.begin(), encMsg.end());
+      assert(encStr == R"({"encoder":"cpu"})");
+      auto autoMsg = encodeSetVideoEncoder("auto");
+      std::string autoStr(autoMsg.begin(), autoMsg.end());
+      assert(autoStr == R"({"encoder":""})");
+
+      ViewerConfig vcfg{};
+      const std::string initEncJson =
+          R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"windows","sessionProtocol":"DIRECT_STREAM","videoEncoder":"gpu:nvidia","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070"}]}})";
+      assert(parseViewerConfigJson(initEncJson, vcfg));
+      assert(vcfg.videoEncoder == "gpu:nvidia");
+      assert(vcfg.hostVideoEncoders.detected && vcfg.hostVideoEncoders.hardwareEncoders.size() == 1);
+      HostVideoEncoderCapabilities roundTripCaps{};
+      const std::string serCaps = serializeVideoEncoderCapabilitiesJson(vcfg.hostVideoEncoders);
+      parseVideoEncoderCapabilitiesJson(serCaps, roundTripCaps);
+      assert(videoEncoderCapabilitiesEqual(vcfg.hostVideoEncoders, roundTripCaps));
+
+      HRESULT hrCo2 = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      HINSTANCE hInst2 = ::GetModuleHandleW(nullptr);
+      WNDCLASSW wc2{};
+      wc2.lpfnWndProc = ::DefWindowProcW;
+      wc2.hInstance = hInst2;
+      wc2.lpszClassName = L"LDQViewerEncTestOwner";
+      ::RegisterClassW(&wc2);
+      HWND owner2 = ::CreateWindowExW(
+          0, wc2.lpszClassName, L"EncOwner", WS_OVERLAPPEDWINDOW,
+          100, 100, 1280, 860, nullptr, nullptr, hInst2, nullptr);
+      assert(owner2 != nullptr);
+      ::ShowWindow(owner2, SW_SHOWNA);
+
+      std::string pickedEnc;
+      HudCallbacks ecb{};
+      ecb.onApplyVideoEncoder = [&](const std::string& e) { pickedEnc = e; };
+      HudOverlay ehud;
+      assert(ehud.create(owner2, hInst2, std::move(ecb)));
+      ehud.updateState(vcfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
+      ehud.updateEncoderList(parsedEnc);
+      ehud.openControlPanel();
+      ehud.setActiveTab(1);
+      assert(ehud.hasPanelText(L"编码设备"));
+      assert(ehud.hasPanelHitLabel(L"显卡编码优先 (自动)"));
+      assert(ehud.hasPanelHitLabel(L"NVIDIA GeForce GTX 1070"));
+      assert(ehud.hasPanelHitLabel(L"CPU 软件编码"));
+      assert(ehud.clickPanelItemForTest(L"CPU 软件编码"));
+      assert(pickedEnc == "cpu");
+      ehud.destroy();
+      ::DestroyWindow(owner2);
+      ::UnregisterClassW(wc2.lpszClassName, hInst2);
+      if (SUCCEEDED(hrCo2)) ::CoUninitialize();
+    }
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

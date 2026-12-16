@@ -142,7 +142,11 @@ class DxgiCapturer {
   DxgiCapturer();
   ~DxgiCapturer();
 
-  bool init(uint32_t stream_w, uint32_t stream_h, bool force_gdi = false, const wchar_t* preferred_gdi_device = nullptr);
+  bool init(uint32_t stream_w,
+            uint32_t stream_h,
+            bool force_gdi = false,
+            const wchar_t* preferred_gdi_device = nullptr,
+            bool force_cpu_pipeline = false);
   bool update_output_size(uint32_t stream_w, uint32_t stream_h);
   void release_capture_resources();
 
@@ -226,6 +230,7 @@ class DxgiCapturer {
   std::wstring preferred_gdi_device_;
   std::wstring bound_desktop_name_;
   bool requested_force_gdi_ = false;
+  bool requested_force_cpu_pipeline_ = false;
   bool is_software_adapter_ = false;
   bool saw_non_default_desktop_ = false;
   std::chrono::steady_clock::time_point last_desktop_check_at_{};

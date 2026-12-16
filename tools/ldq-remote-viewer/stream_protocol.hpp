@@ -40,6 +40,7 @@ enum MsgType : uint8_t {
   MSG_CURSOR_METRICS = 0x0C,
   MSG_HOST_AWAITING_CONSENT = 0x0D,
   MSG_DISPLAY_LIST = 0x0E,
+  MSG_ENCODER_LIST = 0x0F,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -54,6 +55,7 @@ enum MsgType : uint8_t {
   MSG_UNLOCK_SESSION = 0x1A,
   MSG_TEXT_INPUT = 0x1B,
   MSG_SELECT_DISPLAY = 0x1E,
+  MSG_SET_VIDEO_ENCODER = 0x20,
 };
 
 enum VideoFlags : uint8_t {
@@ -2294,6 +2296,107 @@ inline bool parseDisplayList(const uint8_t* data, size_t len, HostDisplayList& o
           if (info.nativeScalePercent <= 0) info.nativeScalePercent = info.scalePercent;
           if (info.refreshRate <= 0) info.refreshRate = 60;
           out.displays.push_back(std::move(info));
+        }
+      });
+    }
+  });
+  return ok;
+}
+
+struct HostEncoderInfo {
+  std::string id;
+  std::string vendor;
+  std::string adapterName;
+  std::string encoderName;
+  bool supportsHevc = false;
+  bool supportsH264 = false;
+};
+
+struct HostEncoderList {
+  std::string preferredEncoder;
+  std::string activeEncoder;
+  std::string activeEncoderName;
+  std::string activeCodec;
+  bool activeIsHardware = false;
+  bool cpuAvailable = true;
+  bool detected = false;
+  std::vector<HostEncoderInfo> hardwareEncoders;
+};
+
+inline std::string normalizeStreamEncoderPreference(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (s.empty() || s == "auto" || s == "hw" || s == "hardware" || s == "gpu") return "";
+  if (s == "cpu" || s == "sw" || s == "software") return "cpu";
+  if (s == "nvidia" || s == "nvenc" || s == "gpu:nvidia") return "gpu:nvidia";
+  if (s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel") return "gpu:intel";
+  if (s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd") return "gpu:amd";
+  if (s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm") return "gpu:qualcomm";
+  if (s.rfind("gpu:", 0) == 0) {
+    std::string suffix = s.substr(4);
+    if (!suffix.empty() && suffix.size() <= 32) {
+      bool ok = true;
+      for (char ch : suffix) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return "gpu:" + suffix;
+    }
+  }
+  return "";
+}
+
+inline std::vector<uint8_t> encodeSetVideoEncoder(const std::string& encoderPref) {
+  std::string norm = normalizeStreamEncoderPreference(encoderPref);
+  std::string js = "{\"encoder\":\"";
+  js += norm;
+  js += "\"}";
+  return std::vector<uint8_t>(js.begin(), js.end());
+}
+
+inline bool parseEncoderList(const uint8_t* data, size_t len, HostEncoderList& out) {
+  out = {};
+  if (!data || len == 0 || len > 131072U) return false;
+  std::string raw(reinterpret_cast<const char*>(data), len);
+  bool ok = detail::iterateDispJsonObj(raw, [&](const std::string& k, const std::string& v, bool isCont) {
+    if (k == "preferredEncoder" && !isCont) {
+      out.preferredEncoder = normalizeStreamEncoderPreference(v);
+    } else if (k == "activeEncoder" && !isCont) {
+      out.activeEncoder = normalizeStreamEncoderPreference(v);
+    } else if (k == "activeEncoderName" && !isCont) {
+      out.activeEncoderName = v;
+    } else if (k == "activeCodec" && !isCont) {
+      out.activeCodec = v;
+    } else if (k == "activeIsHardware" && !isCont) {
+      out.activeIsHardware = (v == "true");
+    } else if (k == "cpuAvailable" && !isCont) {
+      out.cpuAvailable = (v == "true");
+      out.detected = true;
+    } else if (k == "hardwareEncoders" && isCont) {
+      out.detected = true;
+      detail::iterateDispJsonArr(v, [&](const std::string& elem, bool elemCont) {
+        if (!elemCont) return;
+        HostEncoderInfo info{};
+        detail::iterateDispJsonObj(elem, [&](const std::string& ek, const std::string& ev, bool) {
+          if (ek == "id") info.id = normalizeStreamEncoderPreference(ev);
+          else if (ek == "vendor") info.vendor = ev;
+          else if (ek == "adapterName") info.adapterName = ev;
+          else if (ek == "encoderName") info.encoderName = ev;
+          else if (ek == "supportsHevc") info.supportsHevc = (ev == "true");
+          else if (ek == "supportsH264") info.supportsH264 = (ev == "true");
+        });
+        if (info.id.empty() && !info.vendor.empty()) {
+          info.id = normalizeStreamEncoderPreference("gpu:" + info.vendor);
+        }
+        if (info.id.rfind("gpu:", 0) == 0) {
+          if (info.vendor.empty()) info.vendor = info.id.substr(4);
+          out.hardwareEncoders.push_back(std::move(info));
         }
       });
     }

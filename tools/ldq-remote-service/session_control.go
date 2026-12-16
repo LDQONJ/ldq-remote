@@ -41,6 +41,8 @@ type hostControlStatusWire struct {
 	U  bool                   `json:"u,omitempty"`
 	SW int                    `json:"sw,omitempty"`
 	SH int                    `json:"sh,omitempty"`
+	ED bool                   `json:"ed,omitempty"`
+	HE []string               `json:"he,omitempty"`
 	S  []RemoteControllerInfo `json:"s"`
 	D  []string               `json:"d,omitempty"`
 	ID []string               `json:"id,omitempty"`
@@ -122,6 +124,11 @@ func SealHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 // SealHostControlStatusFullWithScreenDeniedIdleAndRevoked end-to-end encrypts host OS metadata, shutdown-updating status,
 // physical screen dimensions, active controller list, denied client short fingerprints, idle file/port denied short fingerprints, and unpair tombstones.
 func SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord) string {
+	return SealHostControlStatusFullWithEncoders(room, hostFP, roomToken, gen, hostOS, updating, screenW, screenH, controllers, deniedShortFPs, idleDeniedShortFPs, revoked, VideoEncoderCapabilities{})
+}
+
+// SealHostControlStatusFullWithEncoders extends SealHostControlStatusFullWithScreenDeniedIdleAndRevoked with compact host video encoder capabilities.
+func SealHostControlStatusFullWithEncoders(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities) string {
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
@@ -207,7 +214,9 @@ func SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomT
 		}
 	}
 
-	marshalWire := func(ctrls []RemoteControllerInfo, denied []string, idleDenied []string, rev []revokedClientWire) ([]byte, error) {
+	encDetected, encEntries := encodeCtrlStatusEncoders(encCaps)
+
+	marshalWire := func(ctrls []RemoteControllerInfo, denied []string, idleDenied []string, rev []revokedClientWire, ed bool, he []string) ([]byte, error) {
 		return json.Marshal(hostControlStatusWire{
 			V:  1,
 			G:  gen,
@@ -215,40 +224,57 @@ func SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomT
 			U:  updating,
 			SW: screenW,
 			SH: screenH,
+			ED: ed,
+			HE: he,
 			S:  ctrls,
 			D:  denied,
 			ID: idleDenied,
 			R:  rev,
 		})
 	}
-	rawJSON, err := marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+	rawJSON, err := marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
 	if err != nil {
 		return ""
 	}
+	for !ctrlStatusWireFits(len(rawJSON)) && len(encEntries) > 0 {
+		encEntries = encEntries[:len(encEntries)-1]
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
+		if err != nil {
+			return ""
+		}
+	}
+	if !ctrlStatusWireFits(len(rawJSON)) && encDetected {
+		encDetected = false
+		encEntries = nil
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
+		if err != nil {
+			return ""
+		}
+	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanIdleDenied) > 0 {
 		cleanIdleDenied = cleanIdleDenied[:len(cleanIdleDenied)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanDenied) > 0 {
 		cleanDenied = cleanDenied[:len(cleanDenied)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
 	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanRevoked) > 0 {
 		cleanRevoked = cleanRevoked[:len(cleanRevoked)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked)
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
@@ -324,28 +350,34 @@ func OpenHostControlStatusFullWithScreenDeniedAndRevoked(room, hostFP, roomToken
 // OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked decrypts an opaque CtrlStatusBlob and returns host metadata,
 // screen dimensions, active controllers, denied client short fingerprints, idle file/port denied short fingerprints, and unpair tombstones.
 func OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord, ok bool) {
+	g, hos, upd, sw, sh, ctrls, denied, idleDenied, rev, _, decOk := OpenHostControlStatusFullWithEncoders(room, hostFP, roomToken, blob)
+	return g, hos, upd, sw, sh, ctrls, denied, idleDenied, rev, decOk
+}
+
+// OpenHostControlStatusFullWithEncoders decrypts an opaque CtrlStatusBlob including compact host video encoder capabilities.
+func OpenHostControlStatusFullWithEncoders(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	wire, err := base64.RawStdEncoding.Strict().DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, false
+		return 0, "", false, 0, 0, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -401,7 +433,9 @@ func OpenHostControlStatusFullWithScreenDeniedIdleAndRevoked(room, hostFP, roomT
 	if sw <= 0 || sh <= 0 {
 		sw, sh = 0, 0
 	}
-	return payload.G, NormalizeHostOS(payload.H), payload.U, sw, sh, out, deniedOut, idleDeniedOut, revokedOut, true
+	normOS := NormalizeHostOS(payload.H)
+	decodedEnc := decodeCtrlStatusEncoders(payload.ED, payload.HE, normOS)
+	return payload.G, normOS, payload.U, sw, sh, out, deniedOut, idleDeniedOut, revokedOut, decodedEnc, true
 }
 
 func minInt(a, b int) int {

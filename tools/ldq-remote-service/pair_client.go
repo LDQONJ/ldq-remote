@@ -66,9 +66,10 @@ type PairHostResult struct {
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	HostOS          string             `json:"hostOs,omitempty"`
-	ScreenWidth     int                `json:"screenWidth,omitempty"`
-	ScreenHeight          int                `json:"screenHeight,omitempty"`
-	PairedAtMs            int64              `json:"pairedAtMs,omitempty"`
+	ScreenWidth           int                       `json:"screenWidth,omitempty"`
+	ScreenHeight          int                       `json:"screenHeight,omitempty"`
+	VideoEncoders         *VideoEncoderCapabilities `json:"videoEncoders,omitempty"`
+	PairedAtMs            int64                     `json:"pairedAtMs,omitempty"`
 	OverlayIPs            []string           `json:"overlayIps,omitempty"`
 }
 
@@ -1253,6 +1254,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			HostOS:          NormalizeHostOS(resp.HostOS),
 			ScreenWidth:     resp.ScreenWidth,
 			ScreenHeight:    resp.ScreenHeight,
+			VideoEncoders:   resp.VideoEncoders,
 			PairedAtMs:      resp.PairedAtMs,
 			OverlayIPs:      NormalizeOverlayHintIPs(ovResult, maxOverlayHintIPs),
 		}, nil

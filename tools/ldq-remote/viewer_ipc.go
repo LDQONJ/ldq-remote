@@ -59,8 +59,10 @@ type viewerInitPayload struct {
 	InterceptSystemKeys bool                     `json:"interceptSystemKeys"`
 	StreamFps           int                      `json:"streamFps"`
 	TargetBitrateMbps   int                      `json:"targetBitrateMbps"`
-	PreferHevc          bool                     `json:"preferHevc"`
-	UseVirtualDisplay   bool                     `json:"useVirtualDisplay"`
+	PreferHevc          bool                             `json:"preferHevc"`
+	VideoEncoder        string                           `json:"videoEncoder,omitempty"`
+	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
+	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool                     `json:"privacyScreen"`
 	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
@@ -156,6 +158,8 @@ type viewerInboundCmd struct {
 	StreamFps           *int                     `json:"streamFps,omitempty"`
 	TargetBitrateMbps   *int                     `json:"targetBitrateMbps,omitempty"`
 	PreferHevc          *bool                    `json:"preferHevc,omitempty"`
+	VideoEncoder        *string                  `json:"videoEncoder,omitempty"`
+	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
 	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
 	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
@@ -569,6 +573,8 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"streamFps":         profile.StreamFps,
 		"targetBitrateMbps": profile.TargetBitrateMbps,
 		"preferHevc":        profile.PreferHevc,
+		"videoEncoder":      tunnel.NormalizeVideoEncoder(profile.VideoEncoder),
+		"hostVideoEncoders": cloneVideoEncoderCapsPtr(profile.HostVideoEncoders),
 		"useVirtualDisplay": profile.UseVirtualDisplay,
 		"privacyScreen":     profile.PrivacyScreen,
 		"redirectAudio":         profile.RedirectAudio,
@@ -671,6 +677,8 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		StreamFps:           profile.StreamFps,
 		TargetBitrateMbps:   profile.TargetBitrateMbps,
 		PreferHevc:          profile.PreferHevc,
+		VideoEncoder:        tunnel.NormalizeVideoEncoder(profile.VideoEncoder),
+		HostVideoEncoders:   cloneVideoEncoderCapsPtr(profile.HostVideoEncoders),
 		UseVirtualDisplay:   profile.UseVirtualDisplay,
 		PrivacyScreen:       profile.PrivacyScreen,
 		AutoUnlockWindows:   profile.AutoUnlockWindows,

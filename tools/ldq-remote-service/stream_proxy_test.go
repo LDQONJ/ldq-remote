@@ -1104,6 +1104,108 @@ func TestProxyStreamRebindsStreamerWithoutDroppingClientOnSessionSwitch(t *testi
 	}
 }
 
+func TestProxyStreamReplaysSetVideoEncoderOnStreamerSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	hostConn, cliConn, cleanup := setupLoopbackQUICPair(t, ctx)
+	defer cleanup()
+
+	ctrlCli, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrlCli.Write([]byte{streamTypeStreamCtrl}); err != nil {
+		t.Fatal(err)
+	}
+	ctrlHost, err := hostConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstByte [1]byte
+	if _, err := io.ReadFull(ctrlHost, firstByte[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	s1App, s1Proxy := net.Pipe()
+	s2App, s2Proxy := net.Pipe()
+	cliProxy, cliApp := net.Pipe()
+	defer func() {
+		cleanup()
+		_ = s2App.Close()
+		_ = cliApp.Close()
+	}()
+
+	var rebindCalls atomic.Int32
+	go proxyStreamHostWithRebind(
+		hostConn,
+		ctrlHost,
+		s1Proxy,
+		false,
+		nil,
+		nil,
+		nil,
+		0,
+		nil,
+		nil,
+		func(_ context.Context) (net.Conn, error) {
+			if rebindCalls.Add(1) == 1 {
+				return s2Proxy, nil
+			}
+			return nil, fmt.Errorf("unexpected extra rebind")
+		},
+	)
+	go proxyStreamClient(ctx, cliConn, ctrlCli, cliProxy)
+
+	helloPayload := []byte{0x07, 0x80, 0x04, 0x38, 60, 12, 0x07}
+	encPayload := []byte(`{"encoder":"cpu"}`)
+	if err := writeFramedPacket(cliApp, streamMsgHello, helloPayload); err != nil {
+		t.Fatal(err)
+	}
+	if mt, _, rErr := readFramedPacket(s1App); rErr != nil || mt != streamMsgHello {
+		t.Fatalf("s1 expected MSG_HELLO, got mt=%v err=%v", mt, rErr)
+	}
+	if err := writeFramedPacket(cliApp, streamMsgSetVideoEncoder, encPayload); err != nil {
+		t.Fatal(err)
+	}
+	if mt, pl, rErr := readFramedPacket(s1App); rErr != nil || mt != streamMsgSetVideoEncoder || string(pl) != string(encPayload) {
+		t.Fatalf("s1 expected MSG_SET_VIDEO_ENCODER, got mt=%v pl=%q err=%v", mt, string(pl), rErr)
+	}
+	if err := writeFramedPacket(s1App, streamMsgEncoderList, []byte(`{"preferredEncoder":"cpu","activeEncoder":"cpu"}`)); err != nil {
+		t.Fatal(err)
+	}
+	f1 := make([]byte, 13+128)
+	f1[0] = streamVideoFlagIDR
+	binary.BigEndian.PutUint32(f1[9:13], 1)
+	if err := writeFramedPacket(s1App, streamMsgVideoFrame, f1); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliApp.SetReadDeadline(time.Now().Add(3 * time.Second))
+	seenEncoderList := false
+	seenFrame := false
+	for !seenEncoderList || !seenFrame {
+		mt, pl, rErr := readFramedPacket(cliApp)
+		if rErr != nil {
+			t.Fatalf("client read failed before switch: %v", rErr)
+		}
+		if mt == streamMsgEncoderList && len(pl) > 0 {
+			seenEncoderList = true
+		} else if mt == streamMsgVideoFrame {
+			seenFrame = true
+		}
+	}
+
+	_ = s1App.Close()
+
+	_ = s2App.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if mt, _, rErr := readFramedPacket(s2App); rErr != nil || mt != streamMsgHello {
+		t.Fatalf("s2 expected replayed MSG_HELLO, got mt=%v err=%v", mt, rErr)
+	}
+	if mt, pl, rErr := readFramedPacket(s2App); rErr != nil || mt != streamMsgSetVideoEncoder || string(pl) != string(encPayload) {
+		t.Fatalf("s2 expected replayed MSG_SET_VIDEO_ENCODER, got mt=%v pl=%q err=%v", mt, string(pl), rErr)
+	}
+}
+
 func TestProxyStreamHostUpdatingSignalPropagatesToClientTCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

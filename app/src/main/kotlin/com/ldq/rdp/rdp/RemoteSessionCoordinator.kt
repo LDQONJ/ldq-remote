@@ -1073,6 +1073,7 @@ object RemoteSessionCoordinator {
                   hostOs = persisted.hostOs,
                   hostScreenWidth = persisted.hostScreenWidth,
                   hostScreenHeight = persisted.hostScreenHeight,
+                  hostVideoEncoders = if (persisted.hostVideoEncoders.detected) persisted.hostVideoEncoders else latest.hostVideoEncoders,
                   androidResolutionMode = persisted.androidResolutionMode,
                   sessionProtocol = persisted.sessionProtocol,
                   width = persisted.width,
@@ -1187,6 +1188,35 @@ object RemoteSessionCoordinator {
       slotRef.statsForwardJob = scope.launch {
         engine.connectionStats.collect {
           publishSessionMutation(appCtx)
+        }
+      }
+      scope.launch {
+        engine.encoderList.collect { encList ->
+          val caps = encList.caps
+          if (!caps.detected || sessionRef.isExtendMode || sessionRef.profile.isAndroidHost) {
+            return@collect
+          }
+          val cur = sessionRef.profile
+          if (cur.hostVideoEncoders == caps) {
+            return@collect
+          }
+          val updated = cur.copy(hostVideoEncoders = caps)
+          sessionRef.profile = updated
+          sessionRef.profileFlow.value = updated
+          publishSessionMutation(appCtx)
+          if (cur.id.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+              runCatching {
+                repository.updateHostMetadata(
+                  profileId = cur.id,
+                  hostOs = cur.hostOs,
+                  screenWidth = 0,
+                  screenHeight = 0,
+                  hostVideoEncoders = caps,
+                )
+              }
+            }
+          }
         }
       }
       slotRef.stateForwardJob = scope.launch {
@@ -2062,6 +2092,7 @@ object RemoteSessionCoordinator {
         (!mergedUpdated.isAndroidHost && (mergedUpdated.width != prevProfile.width || mergedUpdated.height != prevProfile.height)) ||
         streamResolutionMismatch ||
         mergedUpdated.streamFps != prevProfile.streamFps ||
+        mergedUpdated.preferHevc != prevProfile.preferHevc ||
         mergedUpdated.targetBitrateMbps != prevProfile.targetBitrateMbps ||
         mergedUpdated.streamScalePercent != prevProfile.streamScalePercent ||
         (!mergedUpdated.isAndroidHost && mergedUpdated.useVirtualDisplay != prevProfile.useVirtualDisplay) ||
@@ -2102,6 +2133,7 @@ object RemoteSessionCoordinator {
             androidResolutionMode = mergedUpdated.androidResolutionMode,
             hostScreenWidth = mergedUpdated.hostScreenWidth,
             hostScreenHeight = mergedUpdated.hostScreenHeight,
+            preferHevc = mergedUpdated.preferHevc,
           )
         }
         if (displaySelectionChanged || (!mergedUpdated.isAndroidHost && mergedUpdated.useVirtualDisplay != prevProfile.useVirtualDisplay)) {
@@ -2118,6 +2150,11 @@ object RemoteSessionCoordinator {
             Triple(ov.width, ov.height, ov.scalePercent)
           }
           active.engine.selectDirectStreamDisplay(effDispId, selW, selH, selSc)
+        }
+        val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(mergedUpdated.videoEncoder)
+        val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
+        if (mergedUpdated.isWindowsHost && !active.isExtendMode && nextEncoder != prevEncoder) {
+          active.engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       }
     }

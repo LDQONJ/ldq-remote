@@ -43,6 +43,9 @@ class SwitchableRdpEngine(
   val displayList: StateFlow<DirectStreamProtocol.HostDisplayListState> =
     directStreamEngine.displayList
 
+  val encoderList: StateFlow<DirectStreamProtocol.HostEncoderListState> =
+    directStreamEngine.encoderList
+
   @Volatile private var activeProtocol: SessionProtocol = initialProtocol
   @Volatile private var lastSurface: Surface? = null
   @Volatile private var lastWidth: Int = 0
@@ -242,6 +245,7 @@ class SwitchableRdpEngine(
     androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
     hostScreenWidth: Int = 0,
     hostScreenHeight: Int = 0,
+    preferHevc: Boolean? = null,
   ) {
     if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
       directStreamEngine.updateStreamConfig(
@@ -260,6 +264,7 @@ class SwitchableRdpEngine(
         androidResolutionMode = androidResolutionMode,
         hostScreenWidth = hostScreenWidth,
         hostScreenHeight = hostScreenHeight,
+        preferHevc = preferHevc,
       )
     }
   }
@@ -277,6 +282,12 @@ class SwitchableRdpEngine(
         height = height,
         scalePercent = scalePercent,
       )
+    }
+  }
+
+  fun setDirectStreamVideoEncoder(encoderPref: String) {
+    if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
+      directStreamEngine.setVideoEncoder(encoderPref)
     }
   }
 

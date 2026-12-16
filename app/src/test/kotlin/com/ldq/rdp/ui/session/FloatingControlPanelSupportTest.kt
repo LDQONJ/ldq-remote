@@ -171,5 +171,24 @@ class FloatingControlPanelSupportTest {
       pendingCodecMode = profile.codecMode,
     )
     assertTrue(bitrateChanged)
+
+    val codecChanged = hasDeferredControlPanelChanges(
+      profile = profile,
+      needReconnect = false,
+      liveResolutionMismatch = false,
+      pendingFps = profile.streamFps,
+      pendingBitrateMbps = profile.targetBitrateMbps,
+      pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode),
+      pendingWidth = profile.width,
+      pendingHeight = profile.height,
+      scaleChanged = false,
+      pendingVirtualDisplay = profile.useVirtualDisplay,
+      pendingPrivacyScreen = profile.privacyScreen,
+      pendingAutoUnlockWindows = profile.autoUnlockWindows,
+      pendingUnlockPassword = profile.unlockPassword,
+      pendingCodecMode = profile.codecMode,
+      pendingPreferHevc = false,
+    )
+    assertTrue(codecChanged)
   }
 }

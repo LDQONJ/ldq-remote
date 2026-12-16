@@ -1670,6 +1670,14 @@ void HudOverlay::updateDisplayList(const stream::HostDisplayList& list) {
   reposition();
 }
 
+void HudOverlay::updateEncoderList(const stream::HostEncoderList& list) {
+  encoderList_ = list;
+  hasEncoderList_ = true;
+  if (!panelHwnd_ || !panelOpen_) return;
+  rebuildLayouts(currentDpi());
+  reposition();
+}
+
 void HudOverlay::tickElapsed() {
   if (!ownerVisible_) return;
   int64_t sec = currentElapsedSeconds();
@@ -2487,6 +2495,22 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     // --- PAGE 1: 显示与画质 ---
     int cardPadX = scalePx(12, dpi);
 
+    // Virtual Display Toggle (top of Display & Quality for PC / Mac DirectStream hosts)
+    if (isStream && !cfg_.isAndroidHost()) {
+      int vddStart = cy;
+      int vddY = cy + scalePx(4, dpi);
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, vddY, scalePx(46, dpi),
+          HitItem::Action::TOGGLE_STREAM_VDD,
+          L"虚拟屏模式",
+          L"创建虚拟屏以 1:1 匹配本机分辨率",
+          cfg_.useVirtualDisplay);
+      panelHits_.push_back(sw);
+      vddY = sw.rc.bottom + scalePx(4, dpi);
+      panelCards_.push_back({{pad, vddStart, panelW_ - pad, vddY}, scalePx(12, dpi), false});
+      cy = vddY + scalePx(12, dpi);
+    }
+
     // Card 0: Display Selector (when streaming a Windows/macOS host with reported displays)
     if (isStream && !cfg_.isAndroidHost() && !displayList_.displays.empty()) {
       addSecTitle(L"显示器");
@@ -2642,32 +2666,118 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         innerY += sliderH + scalePx(10, dpi);
       }
 
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
+
+      // Card 2b: Stream Codec Settings (Codec Format + Encoder Device)
+      addSecTitle(L"串流编码设置");
+      cardStart = cy;
+      innerY = cy + scalePx(10, dpi);
+
       addSegGroup(
-          L"视频编码",
-          {L"HEVC", L"H264"},
+          L"编码格式",
+          {L"HEVC 优先", L"H.264"},
           {1, 0},
           cfg_.preferHevc ? 1 : 0,
           HitItem::Action::SET_STREAM_CODEC);
 
+      const bool isWindowsHost = !cfg_.isMacHost() && !cfg_.isAndroidHost() && cfg_.hostOs != "linux";
+      if (isWindowsHost) {
+        panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+        innerY += scalePx(10, dpi);
+        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)},
+                               L"编码设备", 1, 0, false});
+        innerY += scalePx(24, dpi);
+
+        struct EncChipOpt {
+          std::string id;
+          std::wstring label;
+          bool enabled = true;
+        };
+        std::vector<EncChipOpt> hwOpts;
+        bool encDetected = false;
+        if (hasEncoderList_) {
+          encDetected = encoderList_.detected;
+          for (const auto& h : encoderList_.hardwareEncoders) {
+            std::string rawLbl = !h.adapterName.empty() ? h.adapterName : (!h.encoderName.empty() ? h.encoderName : h.id);
+            hwOpts.push_back({h.id, utf8ToWide(rawLbl), true});
+          }
+        } else if (cfg_.hostVideoEncoders.detected) {
+          encDetected = true;
+          for (const auto& h : cfg_.hostVideoEncoders.hardwareEncoders) {
+            std::string rawLbl = !h.adapterName.empty() ? h.adapterName : (!h.encoderName.empty() ? h.encoderName : h.id);
+            hwOpts.push_back({h.id, utf8ToWide(rawLbl), true});
+          }
+        }
+
+        std::string curPref = normalizeViewerVideoEncoder(cfg_.videoEncoder);
+        if (encDetected && hwOpts.empty()) {
+          curPref = "cpu";
+        } else if (encDetected && hwOpts.size() == 1 && curPref == hwOpts[0].id) {
+          curPref = "";
+        }
+
+        std::vector<EncChipOpt> chips;
+        if (encDetected && hwOpts.empty()) {
+          chips.push_back({"", L"显卡优先（无可用显卡）", false});
+          chips.push_back({"cpu", L"CPU 软件编码", true});
+        } else if (encDetected && hwOpts.size() == 1) {
+          chips.push_back({"", L"显卡优先 (" + hwOpts[0].label + L")", true});
+          chips.push_back({"cpu", L"CPU 软件编码", true});
+        } else if (encDetected && hwOpts.size() >= 2) {
+          chips.push_back({"", L"显卡编码优先 (自动)", true});
+          for (const auto& hw : hwOpts) {
+            chips.push_back(hw);
+          }
+          chips.push_back({"cpu", L"CPU 软件编码", true});
+        } else {
+          chips.push_back({"", L"显卡编码优先", true});
+          chips.push_back({"cpu", L"CPU 软件编码", true});
+        }
+
+        int ex = pad + cardPadX;
+        const int maxRight = panelW_ - pad - cardPadX;
+        for (const auto& chOpt : chips) {
+          int cw = measureTextPxDWrite(chOpt.label.c_str(), fmtChip.Get()) + scalePx(18, dpi);
+          cw = std::min(cw, contentW - cardPadX * 2);
+          if (ex + cw > maxRight && ex > pad + cardPadX) {
+            ex = pad + cardPadX;
+            innerY += chipH + chipGap;
+          }
+          HitItem chip{};
+          chip.rc = {ex, innerY, ex + cw, innerY + chipH};
+          chip.action = HitItem::Action::SET_VIDEO_ENCODER;
+          chip.style = HitItem::Style::CHIP;
+          chip.str1 = chOpt.id;
+          chip.label = chOpt.label;
+          chip.enabled = chOpt.enabled;
+          chip.selected = chOpt.enabled && (curPref == chOpt.id);
+          panelHits_.push_back(chip);
+          ex += cw + chipGap;
+        }
+        innerY += chipH + scalePx(6, dpi);
+
+        std::wstring encSub;
+        if (encDetected && hwOpts.empty()) {
+          encSub = L"未检测到可用硬件编码器";
+        } else if (hasEncoderList_ && !encoderList_.activeEncoderName.empty()) {
+          encSub = L"当前生效: " + utf8ToWide(encoderList_.activeEncoderName);
+          if (!encoderList_.activeCodec.empty()) {
+            encSub += L" (" + utf8ToWide(encoderList_.activeCodec) + L")";
+          }
+        } else if (curPref == "cpu") {
+          encSub = L"强制使用 CPU 软件编码，不占用显卡资源";
+        } else {
+          encSub = L"优先使用独立显卡硬件编码，不可用时自动回退 CPU 软件编码";
+        }
+        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(34, dpi)},
+                               encSub, 1, 1, false, true});
+        innerY += scalePx(36, dpi);
+      }
+
       innerY -= scalePx(2, dpi);
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
-
-      // Card 3: Virtual Display Toggle (PC / Mac only)
-      if (!cfg_.isAndroidHost()) {
-        int vddStart = cy;
-        int vddY = cy + scalePx(4, dpi);
-        HitItem sw = buildSwitchHitItem(
-            pad + cardPadX, panelW_ - pad - cardPadX, vddY, scalePx(46, dpi),
-            HitItem::Action::TOGGLE_STREAM_VDD,
-            L"虚拟屏模式",
-            L"创建虚拟屏以 1:1 匹配本机分辨率",
-            cfg_.useVirtualDisplay);
-        panelHits_.push_back(sw);
-        vddY = sw.rc.bottom + scalePx(4, dpi);
-        panelCards_.push_back({{pad, vddStart, panelW_ - pad, vddY}, scalePx(12, dpi), false});
-        cy = vddY + scalePx(12, dpi);
-      }
     }
   } else if (activeTab_ == 2) {
     // --- PAGE 2: 安全与隐私 (Synced with Android: only 隐私与锁屏 switches; mTLS card removed) ---
@@ -5071,6 +5181,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SET_STREAM_CODEC:
       cfg_.preferHevc = (item.arg1 != 0);
       applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SET_VIDEO_ENCODER:
+      cfg_.videoEncoder = normalizeViewerVideoEncoder(item.str1);
+      if (callbacks_.onApplyVideoEncoder) {
+        callbacks_.onApplyVideoEncoder(cfg_.videoEncoder);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
       return;
     case HitItem::Action::TOGGLE_STREAM_VDD:
       cfg_.useVirtualDisplay = !cfg_.useVirtualDisplay;

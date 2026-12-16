@@ -41,7 +41,7 @@ constexpr UINT_PTR kTimerResizeNoticeClear = 5;
 constexpr UINT_PTR kTimerStreamAutoRecover = 6;
 
 struct StreamUiEvent {
-  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, AWAITING_CONSENT, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS, DISPLAY_LIST } kind = Kind::STATS;
+  enum class Kind { CONNECTED, RESIZING, HOST_UPDATING, AWAITING_CONSENT, SESSION_ENDED, DISCONNECTED, FATAL_ERROR, STATS, DISPLAY_LIST, ENCODER_LIST } kind = Kind::STATS;
   int width = 0;
   int height = 0;
   int captureW = 0;
@@ -55,6 +55,7 @@ struct StreamUiEvent {
   std::string reason;
   std::string by;
   stream::HostDisplayList displayList;
+  stream::HostEncoderList encoderList;
 };
 
 using SetDpiAwarenessCtxFn = BOOL(WINAPI*)(HANDLE);
@@ -1735,6 +1736,31 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case StreamUiEvent::Kind::DISPLAY_LIST:
               app->hud.updateDisplayList(ev.displayList);
               break;
+            case StreamUiEvent::Kind::ENCODER_LIST:
+              app->hud.updateEncoderList(ev.encoderList);
+              if (ev.encoderList.detected && !app->cfg.isAndroidHost() && !app->cfg.isMacHost()) {
+                ldq_viewer::HostVideoEncoderCapabilities caps{};
+                caps.supported = true;
+                caps.detected = true;
+                caps.cpuAvailable = ev.encoderList.cpuAvailable;
+                for (const auto& hw : ev.encoderList.hardwareEncoders) {
+                  ldq_viewer::HostHardwareEncoderItem item{};
+                  item.id = ldq_viewer::normalizeViewerVideoEncoder(hw.id);
+                  item.vendor = hw.vendor;
+                  item.adapterName = hw.adapterName;
+                  item.encoderName = hw.encoderName;
+                  item.supportsHevc = hw.supportsHevc;
+                  item.supportsH264 = hw.supportsH264;
+                  if (!item.id.empty()) {
+                    caps.hardwareEncoders.push_back(std::move(item));
+                  }
+                }
+                if (!ldq_viewer::videoEncoderCapabilitiesEqual(app->cfg.hostVideoEncoders, caps)) {
+                  app->cfg.hostVideoEncoders = std::move(caps);
+                  persistViewerConfigToDesktop(app);
+                }
+              }
+              break;
             case StreamUiEvent::Kind::DISCONNECTED:
             case StreamUiEvent::Kind::FATAL_ERROR:
               if (!app->userClosed && !app->isHostUpdating && !app->isSessionEnded) {
@@ -2409,10 +2435,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     syncViewerAudioMuteState(app.get());
     refreshHudState(app.get());
   };
+  hudCb.onApplyVideoEncoder = [&](const std::string& videoEncoder) {
+    if (!app->isDirectStream || app->cfg.isAndroidHost() || app->cfg.isMacHost()) return;
+    app->cfg.videoEncoder = ldq_viewer::normalizeViewerVideoEncoder(videoEncoder);
+    app->directStream.setVideoEncoder(app->cfg.videoEncoder);
+    persistViewerConfigToDesktop(app.get());
+    refreshHudState(app.get());
+  };
   hudCb.onToggleMuteWhenUnfocused = [&](bool enabled) {
     app->cfg.muteWhenUnfocused = enabled;
     persistViewerConfigToDesktop(app.get());
     syncViewerAudioMuteState(app.get());
+    refreshHudState(app.get());
+  };
+  hudCb.onApplyVideoEncoder = [&](const std::string& videoEncoder) {
+    if (!app->isDirectStream || app->cfg.isAndroidHost() || app->cfg.isMacHost()) return;
+    app->cfg.videoEncoder = ldq_viewer::normalizeViewerVideoEncoder(videoEncoder);
+    app->directStream.setVideoEncoder(app->cfg.videoEncoder);
+    persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
   hudCb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
@@ -2584,6 +2624,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       StreamUiEvent ev{};
       ev.kind = StreamUiEvent::Kind::DISPLAY_LIST;
       ev.displayList = list;
+      pushStreamEv(std::move(ev));
+    };
+    dsCb.onEncoderListUpdated = [pushStreamEv](const stream::HostEncoderList& list) {
+      StreamUiEvent ev{};
+      ev.kind = StreamUiEvent::Kind::ENCODER_LIST;
+      ev.encoderList = list;
       pushStreamEv(std::move(ev));
     };
     dsCb.onImeCompositionChanged = [&app](const std::wstring& compText, int cursorPos, int clientX, int clientY) {

@@ -178,6 +178,8 @@ type HostService struct {
 	screenMu                   sync.RWMutex
 	screenW                    int
 	screenH                    int
+	videoEncMu                 sync.RWMutex
+	videoEncCaps               VideoEncoderCapabilities
 	clientMetaMu               sync.Mutex
 	clientMetaByFP             map[string]hostClientMeta
 	hostClientFP               atomic.Value // stores normalized 64-hex fingerprint string
@@ -492,6 +494,11 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	svc.srvMu.Lock()
 	svc.rebuildServerTargetsLocked()
 	svc.srvMu.Unlock()
+	if svc.effectiveHostOS() == "windows" &&
+		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "off") &&
+		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "none") {
+		svc.refreshVideoEncodersAsync()
+	}
 	if s4 != nil && s4.mux != nil {
 		s4.mux.SetRelayMuxFilter(svc.isServerUDPMuxAddr)
 	}
@@ -1880,12 +1887,46 @@ func (h *HostService) currentScreenSize() (int, int) {
 	return w, hPx
 }
 
+func (h *HostService) currentVideoEncoderCaps() VideoEncoderCapabilities {
+	if h == nil {
+		return VideoEncoderCapabilities{}
+	}
+	h.videoEncMu.RLock()
+	caps := h.videoEncCaps
+	h.videoEncMu.RUnlock()
+	if !caps.Detected {
+		return VideoEncoderCapabilities{}
+	}
+	out := caps
+	if len(caps.HardwareEncoders) > 0 {
+		out.HardwareEncoders = append([]HardwareEncoderInfo(nil), caps.HardwareEncoders...)
+	}
+	return out
+}
+
+func (h *HostService) refreshVideoEncodersAsync() {
+	if h == nil || h.effectiveHostOS() != "windows" {
+		return
+	}
+	go func() {
+		caps := QueryVideoEncoderCapabilities()
+		if !caps.Detected {
+			return
+		}
+		h.videoEncMu.Lock()
+		h.videoEncCaps = caps
+		h.videoEncMu.Unlock()
+		h.ctrlStatusGen.Add(1)
+		h.notifyRegisterStatusUpdate()
+	}()
+}
+
 func (h *HostService) sealedControlStatusBlob() string {
 	if h == nil || strings.TrimSpace(h.cfg.Token) == "" {
 		return ""
 	}
 	sw, sh := h.currentScreenSize()
-	return SealHostControlStatusFullWithScreenDeniedIdleAndRevoked(
+	return SealHostControlStatusFullWithEncoders(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
@@ -1898,6 +1939,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		h.trusted.DeniedClientShortFPs(),
 		h.trusted.IdleDeniedClientShortFPs(),
 		h.trusted.RevokedClients(),
+		h.currentVideoEncoderCaps(),
 	)
 }
 
@@ -6423,6 +6465,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		HostOS:                h.effectiveHostOS(),
 		ScreenWidth:           func() int { sw, _ := h.currentScreenSize(); return sw }(),
 		ScreenHeight:          func() int { _, sh := h.currentScreenSize(); return sh }(),
+		VideoEncoders:         func() *VideoEncoderCapabilities { c := h.currentVideoEncoderCaps(); if !c.Detected { return nil }; return &c }(),
 		PairedAtMs:            pairedAtMs,
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(8 * time.Second))

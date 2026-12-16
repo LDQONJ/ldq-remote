@@ -127,6 +127,22 @@ struct DisplayOverrideConfig {
   }
 };
 
+struct HostHardwareEncoderItem {
+  std::string id;
+  std::string vendor;
+  std::string adapterName;
+  std::string encoderName;
+  bool supportsHevc = true;
+  bool supportsH264 = true;
+};
+
+struct HostVideoEncoderCapabilities {
+  bool supported = false;
+  bool detected = false;
+  bool cpuAvailable = true;
+  std::vector<HostHardwareEncoderItem> hardwareEncoders;
+};
+
 struct ViewerConfig {
   std::string ctrlAddr;
   std::string ctrlToken;
@@ -156,6 +172,8 @@ struct ViewerConfig {
   int streamFps = 60;
   int targetBitrateMbps = 0;
   bool preferHevc = true;
+  std::string videoEncoder;
+  HostVideoEncoderCapabilities hostVideoEncoders{};
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool autoUnlockWindows = true;
@@ -664,6 +682,120 @@ inline std::string serializeDisplayOverridesJson(const std::map<std::string, Dis
   return js;
 }
 
+inline std::string serializeVideoEncoderCapabilitiesJson(const HostVideoEncoderCapabilities& caps) {
+  std::string js = "{";
+  js += "\"supported\":" + std::string(caps.supported ? "true" : "false");
+  js += ",\"detected\":" + std::string(caps.detected ? "true" : "false");
+  js += ",\"cpuAvailable\":" + std::string(caps.cpuAvailable ? "true" : "false");
+  js += ",\"hardwareEncoders\":[";
+  for (size_t i = 0; i < caps.hardwareEncoders.size(); ++i) {
+    const auto& hw = caps.hardwareEncoders[i];
+    if (i > 0) js.push_back(',');
+    js += "{\"id\":" + json_lite::escapeString(hw.id);
+    js += ",\"vendor\":" + json_lite::escapeString(hw.vendor);
+    js += ",\"adapterName\":" + json_lite::escapeString(hw.adapterName);
+    js += ",\"encoderName\":" + json_lite::escapeString(hw.encoderName);
+    js += ",\"supportsHevc\":" + std::string(hw.supportsHevc ? "true" : "false");
+    js += ",\"supportsH264\":" + std::string(hw.supportsH264 ? "true" : "false");
+    js.push_back('}');
+  }
+  js += "]}";
+  return js;
+}
+
+inline bool videoEncoderCapabilitiesEqual(const HostVideoEncoderCapabilities& a, const HostVideoEncoderCapabilities& b) {
+  if (a.supported != b.supported || a.detected != b.detected || a.cpuAvailable != b.cpuAvailable ||
+      a.hardwareEncoders.size() != b.hardwareEncoders.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.hardwareEncoders.size(); ++i) {
+    const auto& ha = a.hardwareEncoders[i];
+    const auto& hb = b.hardwareEncoders[i];
+    if (ha.id != hb.id || ha.vendor != hb.vendor || ha.adapterName != hb.adapterName ||
+        ha.encoderName != hb.encoderName || ha.supportsHevc != hb.supportsHevc || ha.supportsH264 != hb.supportsH264) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline std::string normalizeViewerVideoEncoder(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (s.empty() || s == "auto" || s == "hw" || s == "hardware" || s == "gpu") return "";
+  if (s == "cpu" || s == "sw" || s == "software") return "cpu";
+  if (s == "nvidia" || s == "nvenc" || s == "gpu:nvidia") return "gpu:nvidia";
+  if (s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel") return "gpu:intel";
+  if (s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd") return "gpu:amd";
+  if (s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm") return "gpu:qualcomm";
+  if (s.rfind("gpu:", 0) == 0) {
+    std::string suffix = s.substr(4);
+    if (!suffix.empty() && suffix.size() <= 32) {
+      bool ok = true;
+      for (char ch : suffix) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return "gpu:" + suffix;
+    }
+  }
+  return "";
+}
+
+inline void parseVideoEncoderCapabilitiesJson(
+    const std::string& obj,
+    HostVideoEncoderCapabilities& out) {
+  out = {};
+  json_lite::iterateObject(obj, [&](const std::string& k, const std::string& v, bool isCont, bool) {
+    if (k == "supported" && !isCont) {
+      out.supported = (v == "true");
+    } else if (k == "detected" && !isCont) {
+      out.detected = (v == "true");
+    } else if (k == "cpuAvailable" && !isCont) {
+      out.cpuAvailable = (v == "true");
+    } else if (k == "hardwareEncoders" && isCont) {
+      size_t pos = 0;
+      json_lite::skipWs(v, pos);
+      if (pos >= v.size() || v[pos] != '[') return;
+      ++pos;
+      while (pos < v.size()) {
+        json_lite::skipWs(v, pos);
+        if (pos < v.size() && v[pos] == ']') break;
+        if (v[pos] == '{') {
+          size_t start = pos;
+          if (!json_lite::skipContainer(v, pos, '{', '}')) break;
+          HostHardwareEncoderItem item{};
+          json_lite::iterateObject(v.substr(start, pos - start), [&](const std::string& hk, const std::string& hv, bool, bool) {
+            if (hk == "id") item.id = normalizeViewerVideoEncoder(hv);
+            else if (hk == "vendor") item.vendor = hv;
+            else if (hk == "adapterName") item.adapterName = hv;
+            else if (hk == "encoderName") item.encoderName = hv;
+            else if (hk == "supportsHevc") item.supportsHevc = (hv == "true");
+            else if (hk == "supportsH264") item.supportsH264 = (hv == "true");
+          });
+          if (item.id.empty() && !item.vendor.empty()) {
+            item.id = normalizeViewerVideoEncoder("gpu:" + item.vendor);
+          }
+          if (item.id.rfind("gpu:", 0) == 0) {
+            if (item.vendor.empty()) item.vendor = item.id.substr(4);
+            out.hardwareEncoders.push_back(std::move(item));
+          }
+        } else {
+          if (!json_lite::skipValue(v, pos)) break;
+        }
+        json_lite::skipWs(v, pos);
+        if (pos < v.size() && v[pos] == ',') ++pos;
+      }
+    }
+  });
+}
+
 inline std::string normalizeViewerFontFamily(const std::string& raw) {
   std::string clean;
   clean.reserve(raw.size());
@@ -716,6 +848,8 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "streamFps") cfg.streamFps = std::atoi(v.c_str());
     else if (k == "targetBitrateMbps") cfg.targetBitrateMbps = std::atoi(v.c_str());
     else if (k == "preferHevc") cfg.preferHevc = (v == "true");
+    else if (k == "videoEncoder") cfg.videoEncoder = normalizeViewerVideoEncoder(v);
+    else if (k == "hostVideoEncoders" && isCont) parseVideoEncoderCapabilitiesJson(v, cfg.hostVideoEncoders);
     else if (k == "useVirtualDisplay") cfg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") cfg.privacyScreen = (v == "true");
     else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
@@ -798,6 +932,8 @@ struct ControlMessage {
   int streamFps = 60;
   int targetBitrateMbps = 0;
   bool preferHevc = true;
+  bool hasVideoEncoder = false;
+  std::string videoEncoder;
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool redirectAudio = true;
@@ -901,6 +1037,10 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "streamFps") msg.streamFps = std::atoi(v.c_str());
     else if (k == "targetBitrateMbps") msg.targetBitrateMbps = std::atoi(v.c_str());
     else if (k == "preferHevc") msg.preferHevc = (v == "true");
+    else if (k == "videoEncoder") {
+      msg.videoEncoder = normalizeViewerVideoEncoder(v);
+      msg.hasVideoEncoder = true;
+    }
     else if (k == "useVirtualDisplay") msg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") msg.privacyScreen = (v == "true");
     else if (k == "redirectAudio") msg.redirectAudio = (v == "true");
@@ -1122,6 +1262,12 @@ class DesktopControlClient {
     line += ",\"streamFps\":" + std::to_string(cfg.streamFps);
     line += ",\"targetBitrateMbps\":" + std::to_string(cfg.targetBitrateMbps);
     line += ",\"preferHevc\":" + std::string(cfg.preferHevc ? "true" : "false");
+    if (!cfg.isAndroidHost() && !cfg.isMacHost()) {
+      line += ",\"videoEncoder\":" + json_lite::escapeString(normalizeViewerVideoEncoder(cfg.videoEncoder));
+      if (cfg.hostVideoEncoders.detected) {
+        line += ",\"hostVideoEncoders\":" + serializeVideoEncoderCapabilitiesJson(cfg.hostVideoEncoders);
+      }
+    }
     line += ",\"useVirtualDisplay\":" + std::string(cfg.useVirtualDisplay ? "true" : "false");
     line += ",\"privacyScreen\":" + std::string(cfg.privacyScreen ? "true" : "false");
     line += ",\"redirectAudio\":" + std::string(cfg.redirectAudio ? "true" : "false");

@@ -2350,6 +2350,76 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	}
 }
 
+func TestViewerSaveDisplayPersistsHostVideoEncoders(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	prof := RemoteHostProfile{
+		ID:              "p-enc-persist",
+		Name:            "WinPC",
+		HostOS:          "windows",
+		SessionProtocol: "DIRECT_STREAM",
+		TransportMode:   "P2P_FIRST",
+		TunnelServer:    "127.0.0.1:1234",
+		TunnelToken:     "tok",
+	}
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile init: %v", err)
+	}
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		t.Fatalf("startViewerControlBridge: %v", err)
+	}
+	defer bridge.Close()
+	sess := &activeClientSession{profile: prof, viewerBridge: bridge, usingBuiltIn: true}
+	app.setActiveSessionForTest(sess)
+	bridge.bindSession(sess)
+
+	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial bridge: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":1920,"height":1080,"scalePercent":100,"fullscreen":false,"interceptSystemKeys":true,"videoEncoder":"gpu:nvidia","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}}` + "\n"))
+	time.Sleep(120 * time.Millisecond)
+
+	saved, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("loadRemoteProfiles: len=%d err=%v", len(saved), err)
+	}
+	if saved[0].VideoEncoder != "gpu:nvidia" {
+		t.Fatalf("expected videoEncoder=gpu:nvidia, got %q", saved[0].VideoEncoder)
+	}
+	if saved[0].HostVideoEncoders == nil || !saved[0].HostVideoEncoders.Detected || len(saved[0].HostVideoEncoders.HardwareEncoders) != 2 {
+		t.Fatalf("expected save_display to persist both hardware encoders, got %+v", saved[0].HostVideoEncoders)
+	}
+
+	// Switching videoEncoder via SaveRemoteProfile without re-sending hostVideoEncoders must preserve both hardware encoders.
+	_, err = app.SaveRemoteProfile(RemoteHostProfile{
+		ID:              prof.ID,
+		Name:            prof.Name,
+		HostOS:          "windows",
+		SessionProtocol: "DIRECT_STREAM",
+		TransportMode:   "P2P_FIRST",
+		TunnelServer:    "127.0.0.1:1234",
+		TunnelToken:     "tok",
+		VideoEncoder:    "cpu",
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	reloaded, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil || len(reloaded) != 1 {
+		t.Fatalf("reloadRemoteProfiles: len=%d err=%v", len(reloaded), err)
+	}
+	if reloaded[0].VideoEncoder != "cpu" || reloaded[0].HostVideoEncoders == nil || len(reloaded[0].HostVideoEncoders.HardwareEncoders) != 2 {
+		t.Fatalf("expected SaveRemoteProfile to preserve hostVideoEncoders after switching to cpu, got enc=%q caps=%+v", reloaded[0].VideoEncoder, reloaded[0].HostVideoEncoders)
+	}
+}
+
 func TestActiveSessionTransientNoticeExpiresAndClears(t *testing.T) {
 	sess := &activeClientSession{
 		profile: RemoteHostProfile{ID: "p-notice", Name: "S25U"},

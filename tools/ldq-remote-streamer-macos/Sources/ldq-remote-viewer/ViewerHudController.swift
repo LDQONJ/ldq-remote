@@ -2880,18 +2880,18 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(slider)
                 slider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                let codecLbl = HudUiFactory.makeLabel("视频编码", size: 12.5, weight: .regular, color: palette.textSecondary)
+                let codecLbl = HudUiFactory.makeLabel("编码格式", size: 12.5, weight: .regular, color: palette.textSecondary)
                 stack.addArrangedSubview(codecLbl)
 
                 let codecBar = HudSegmentedBar(
                     options: [
-                        HudSegmentedBar.Option(title: "HEVC", selected: config.preferHevc) { [weak self] in
+                        HudSegmentedBar.Option(title: "HEVC 优先", selected: config.preferHevc) { [weak self] in
                             guard let self else { return }
                             self.config.preferHevc = true
                             self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
                             self.rebuildCurrentTabBody()
                         },
-                        HudSegmentedBar.Option(title: "H264", selected: !config.preferHevc) { [weak self] in
+                        HudSegmentedBar.Option(title: "H.264", selected: !config.preferHevc) { [weak self] in
                             guard let self else { return }
                             self.config.preferHevc = false
                             self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)

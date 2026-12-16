@@ -113,6 +113,7 @@ import com.ldq.rdp.model.AndroidResolutionPolicy
 import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
+import com.ldq.rdp.model.HostVideoEncoderCapabilities
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.PortForwardStatus
@@ -121,13 +122,16 @@ import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.buildVideoEncoderOptions
 import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.initialEditorRelayPoolIds
 import com.ldq.rdp.model.mergeOverlayHintIps
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizePortForwardRules
+import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.profileSaveBlockerMessage
+import com.ldq.rdp.model.resolveVideoEncoderSubtitle
 import com.ldq.rdp.model.validatePortForwardRules
 import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.FloatingWindowGeometry
@@ -330,15 +334,30 @@ fun HomeScreen(
       return
     }
     val probed = hostStatuses[target.id]
-    val launchTarget = if (
-      (target.hostScreenWidth <= 0 || target.hostScreenHeight <= 0) &&
+    val probedSW = if ((target.hostScreenWidth <= 0 || target.hostScreenHeight <= 0) &&
       probed != null &&
       probed.screenWidth > 0 &&
       probed.screenHeight > 0
+    ) probed.screenWidth else target.hostScreenWidth
+    val probedSH = if ((target.hostScreenWidth <= 0 || target.hostScreenHeight <= 0) &&
+      probed != null &&
+      probed.screenWidth > 0 &&
+      probed.screenHeight > 0
+    ) probed.screenHeight else target.hostScreenHeight
+    val probedEncoders = if (probed?.videoEncoders?.detected == true && !target.hostVideoEncoders.detected) {
+      probed.videoEncoders
+    } else {
+      target.hostVideoEncoders
+    }
+    val launchTarget = if (
+      probedSW != target.hostScreenWidth ||
+      probedSH != target.hostScreenHeight ||
+      probedEncoders != target.hostVideoEncoders
     ) {
       target.copy(
-        hostScreenWidth = probed.screenWidth,
-        hostScreenHeight = probed.screenHeight,
+        hostScreenWidth = probedSW,
+        hostScreenHeight = probedSH,
+        hostVideoEncoders = probedEncoders,
       )
     } else {
       target
@@ -587,10 +606,12 @@ fun HomeScreen(
             } else {
               p.overlayHintIps
             }
+            val nextEncoders = if (st?.videoEncoders?.detected == true) st.videoEncoders else p.hostVideoEncoders
             if (normalizeHostOs(p.hostOs) != nextOs ||
               p.sessionProtocol != nextProto ||
               p.hostScreenWidth != nextSW ||
               p.hostScreenHeight != nextSH ||
+              p.hostVideoEncoders != nextEncoders ||
               p.androidResolutionMode != nextAndroidMode ||
               p.width != nextW ||
               p.height != nextH ||
@@ -600,6 +621,7 @@ fun HomeScreen(
                 hostOs = nextOs,
                 hostScreenWidth = nextSW,
                 hostScreenHeight = nextSH,
+                hostVideoEncoders = nextEncoders,
                 androidResolutionMode = nextAndroidMode,
                 sessionProtocol = nextProto,
                 width = nextW,
@@ -1769,9 +1791,14 @@ fun HomeScreen(
       },
     )
 
+    val effectiveDetailForEditor = if (!currentDetail.hostVideoEncoders.detected && currentStatus?.videoEncoders?.detected == true) {
+      currentDetail.copy(hostVideoEncoders = currentStatus.videoEncoders)
+    } else {
+      currentDetail
+    }
     editingDetailSection?.let { activeSection ->
       ProfileSectionEditorDialog(
-        initial = currentDetail,
+        initial = effectiveDetailForEditor,
         section = activeSection,
         resolutionPresets = resolutionPresets,
         relayPool = relayPoolState.entries,
@@ -4459,8 +4486,11 @@ private class ProfileEditorFormState(
   var hostScreenHeight by mutableIntStateOf(initial.hostScreenHeight)
   var androidResolutionMode by mutableStateOf(AndroidResolutionPolicy.normalizeMode(initial.androidResolutionMode))
   var streamFps by mutableIntStateOf(initial.streamFps)
+  var preferHevc by mutableStateOf(initial.preferHevc)
   var unifiedScalePercent by mutableIntStateOf(initial.resolvedUnifiedScale())
   var codecMode by mutableStateOf(initial.codecMode)
+  var videoEncoder by mutableStateOf(normalizeVideoEncoderPreference(initial.videoEncoder))
+  var hostVideoEncoders by mutableStateOf(initial.hostVideoEncoders)
   var targetBitrateMbps by mutableIntStateOf(initial.targetBitrateMbps)
   var usePointerCapture by mutableStateOf(initial.usePointerCapture)
   var interceptSystemKeys by mutableStateOf(initial.interceptSystemKeys)
@@ -4552,7 +4582,10 @@ private class ProfileEditorFormState(
       hostScreenHeight = hostScreenHeight,
       androidResolutionMode = if (isAndroidHost) AndroidResolutionPolicy.normalizeMode(androidResolutionMode) else initial.androidResolutionMode,
       streamFps = streamFps,
+      preferHevc = preferHevc,
       codecMode = codecMode,
+      videoEncoder = normalizeVideoEncoderPreference(videoEncoder),
+      hostVideoEncoders = hostVideoEncoders,
       targetBitrateMbps = targetBitrateMbps,
       transportMode = effective,
       autoSwitchRelay = autoSwitchRelay,
@@ -4606,6 +4639,18 @@ private fun ProfileSectionEditorFields(
   val textFieldColors = minimalTextFieldColors()
   when (section) {
     ProfileSettingsSection.DISPLAY -> {
+      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isAndroidHost) {
+        MinimalSwitchRow(
+          title = "虚拟屏模式",
+          subtitle = if (form.isMacOsHost) {
+            "通过 macOS 原生虚拟显示器创建匹配比例的 HiDPI 桌面"
+          } else {
+            "按本机屏幕比例创建虚拟屏以 1:1 匹配画面"
+          },
+          checked = form.useVirtualDisplay,
+          onCheckedChange = { form.useVirtualDisplay = it },
+        )
+      }
       Text("分辨率", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
       if (form.isAndroidHost) {
         val androidOptions = remember(form.hostScreenWidth, form.hostScreenHeight) {
@@ -4756,17 +4801,56 @@ private fun ProfileSectionEditorFields(
         onValueChange = { form.targetBitrateMbps = ConnectionProfile.sliderProgressToBitrateMbps(it) },
         valueRange = 0f..1f,
       )
-      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isAndroidHost) {
-        MinimalSwitchRow(
-          title = "虚拟屏模式",
-          subtitle = if (form.isMacOsHost) {
-            "通过 macOS 原生虚拟显示器创建匹配比例的 HiDPI 桌面"
-          } else {
-            "按本机屏幕比例创建虚拟屏以 1:1 匹配画面"
-          },
-          checked = form.useVirtualDisplay,
-          onCheckedChange = { form.useVirtualDisplay = it },
-        )
+      if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+        MinimalSectionTitle("串流编码设置")
+        Text("编码格式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          listOf(true to "HEVC 优先", false to "H.264").forEach { (hevcVal, label) ->
+            MinimalChip(
+              label = label,
+              selected = form.preferHevc == hevcVal,
+              onClick = { form.preferHevc = hevcVal },
+            )
+          }
+        }
+        if (form.supportsWindowsNativeTouch) {
+          val (encOptions, effSelectedEnc) = remember(form.hostVideoEncoders, form.videoEncoder) {
+            buildVideoEncoderOptions(form.hostVideoEncoders, form.videoEncoder)
+          }
+          LaunchedEffect(effSelectedEnc) {
+            if (effSelectedEnc != form.videoEncoder) {
+              form.videoEncoder = effSelectedEnc
+            }
+          }
+          Text("编码设备", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            encOptions.forEach { opt ->
+              MinimalChip(
+                label = opt.label,
+                selected = effSelectedEnc == opt.id && opt.enabled,
+                enabled = opt.enabled,
+                onClick = { form.videoEncoder = opt.id },
+              )
+            }
+          }
+          Text(
+            text = resolveVideoEncoderSubtitle(
+              caps = form.hostVideoEncoders,
+              selectedEncoder = effSelectedEnc,
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = TextMuted,
+          )
+        }
       }
     }
 
@@ -5350,6 +5434,11 @@ private fun ProfileSectionEditorDialog(
   val form = remember(initial.id, section, relayPool) {
     ProfileEditorFormState(initial, relayPool, defaultRelayIds)
   }
+  LaunchedEffect(initial.hostVideoEncoders) {
+    if (initial.hostVideoEncoders.detected && form.hostVideoEncoders != initial.hostVideoEncoders) {
+      form.hostVideoEncoders = initial.hostVideoEncoders
+    }
+  }
   var showA11yGuideInEditor by remember { mutableStateOf(false) }
 
   LaunchedEffect(accessibilityEnabled) {
@@ -5453,6 +5542,11 @@ private fun ProfileEditorDialog(
 ) {
   val form = remember(initial.id, relayPool) {
     ProfileEditorFormState(initial, relayPool, defaultRelayIds)
+  }
+  LaunchedEffect(initial.hostVideoEncoders) {
+    if (initial.hostVideoEncoders.detected && form.hostVideoEncoders != initial.hostVideoEncoders) {
+      form.hostVideoEncoders = initial.hostVideoEncoders
+    }
   }
   var showA11yGuideInEditor by remember { mutableStateOf(false) }
 

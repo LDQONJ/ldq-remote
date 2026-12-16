@@ -136,8 +136,10 @@ type RemoteHostProfile struct {
 	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
 	StreamFps           int    `json:"streamFps"`         // 15..120 (default 60)
 	TargetBitrateMbps   int    `json:"targetBitrateMbps"` // 0 = auto, or 1..200
-	PreferHevc          bool   `json:"preferHevc"`
-	UseVirtualDisplay   bool   `json:"useVirtualDisplay"`
+	PreferHevc          bool                             `json:"preferHevc"`
+	VideoEncoder        string                           `json:"videoEncoder,omitempty"`
+	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
+	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
 	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
 	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
@@ -513,6 +515,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	if !p.UseVirtualDisplay {
 		p.PrivacyScreen = false
 	}
+	p.VideoEncoder = tunnel.NormalizeVideoEncoder(p.VideoEncoder)
 	if p.TunnelPort <= 0 || p.TunnelPort > 65535 {
 		p.TunnelPort = 34880
 	}
@@ -885,6 +888,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			WallpaperHash:         firstNonEmptyStr(strings.TrimSpace(paired.WallpaperHash), prev.WallpaperHash),
 			HostScreenWidth:       func() int { if paired.ScreenWidth > 0 { return paired.ScreenWidth }; return prev.HostScreenWidth }(),
 			HostScreenHeight:      func() int { if paired.ScreenHeight > 0 { return paired.ScreenHeight }; return prev.HostScreenHeight }(),
+			HostVideoEncoders:     func() *tunnel.VideoEncoderCapabilities { if paired.VideoEncoders != nil && paired.VideoEncoders.Detected { return paired.VideoEncoders }; return prev.HostVideoEncoders }(),
 			AndroidResolutionMode: prev.AndroidResolutionMode,
 			Fullscreen:            prev.Fullscreen,
 			Width:               prev.Width,
@@ -897,6 +901,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			StreamFps:           prev.StreamFps,
 			TargetBitrateMbps:   prev.TargetBitrateMbps,
 			PreferHevc:          prev.PreferHevc,
+			VideoEncoder:        prev.VideoEncoder,
 			UseVirtualDisplay:   prev.UseVirtualDisplay,
 			PrivacyScreen:       prev.PrivacyScreen,
 			AutoUnlockWindows:   prev.AutoUnlockWindows,
@@ -956,6 +961,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		WallpaperHash:         strings.TrimSpace(paired.WallpaperHash),
 		HostScreenWidth:       max(0, paired.ScreenWidth),
 		HostScreenHeight:      max(0, paired.ScreenHeight),
+		HostVideoEncoders:     paired.VideoEncoders,
 		AndroidResolutionMode: func() string { if isAndroidHost { return AndroidResModeAuto }; return "" }(),
 		Fullscreen:            !isAndroidHost,
 		Width:               0,
@@ -1249,6 +1255,9 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			}
 			if strings.TrimSpace(raw.SelectedDisplayID) == "" && p.SelectedDisplayID != "" {
 				norm.SelectedDisplayID = p.SelectedDisplayID
+			}
+			if raw.HostVideoEncoders == nil && p.HostVideoEncoders != nil {
+				norm.HostVideoEncoders = cloneVideoEncoderCapsPtr(p.HostVideoEncoders)
 			}
 			if (!p.UseVirtualDisplay && norm.UseVirtualDisplay) || (norm.UseVirtualDisplay && norm.PrivacyScreen) {
 				norm.SelectedDisplayID = "vdd"
@@ -2227,6 +2236,12 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.PreferHevc != nil {
 		updated.PreferHevc = *cmd.PreferHevc
+	}
+	if cmd.VideoEncoder != nil {
+		updated.VideoEncoder = tunnel.NormalizeVideoEncoder(*cmd.VideoEncoder)
+	}
+	if cmd.HostVideoEncoders != nil && cmd.HostVideoEncoders.Detected {
+		updated.HostVideoEncoders = cloneVideoEncoderCapsPtr(cmd.HostVideoEncoders)
 	}
 	if cmd.UseVirtualDisplay != nil {
 		updated.UseVirtualDisplay = *cmd.UseVirtualDisplay

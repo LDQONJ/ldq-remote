@@ -208,11 +208,12 @@ type PairEnrollResponse struct {
 	StreamPort      int                `json:"streamPort,omitempty"`
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
-	HostOS                string `json:"hostOs,omitempty"`
-	ScreenWidth           int    `json:"screenWidth,omitempty"`
-	ScreenHeight          int    `json:"screenHeight,omitempty"`
-	HostClientFingerprint string `json:"hostClientFingerprint,omitempty"`
-	PairedAtMs            int64  `json:"pairedAtMs,omitempty"`
+	HostOS                string                    `json:"hostOs,omitempty"`
+	ScreenWidth           int                       `json:"screenWidth,omitempty"`
+	ScreenHeight          int                       `json:"screenHeight,omitempty"`
+	VideoEncoders         *VideoEncoderCapabilities `json:"videoEncoders,omitempty"`
+	HostClientFingerprint string                    `json:"hostClientFingerprint,omitempty"`
+	PairedAtMs            int64                     `json:"pairedAtMs,omitempty"`
 }
 
 // ParsedPairURI holds fields extracted from an ldq://pair?... QR payload.

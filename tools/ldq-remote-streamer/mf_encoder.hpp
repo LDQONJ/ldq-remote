@@ -25,6 +25,29 @@ bool should_skip_hardware_pass_mft(const std::string& friendly_name,
                                    bool d3d11_aware,
                                    bool has_d3d11_device);
 
+struct HardwareEncoderInfo {
+  std::string id;           // e.g. "gpu:nvidia", "gpu:intel", "gpu:amd", "gpu:qualcomm"
+  std::string vendor;       // e.g. "nvidia", "intel", "amd", "qualcomm"
+  std::string adapter_name; // e.g. "NVIDIA GeForce GTX 1070"
+  std::string encoder_name; // matched MFT friendly name
+  bool supports_hevc = false;
+  bool supports_h264 = false;
+};
+
+struct EncoderInventory {
+  bool cpu_available = false;
+  std::vector<HardwareEncoderInfo> hardware_encoders;
+};
+
+std::string normalize_encoder_preference(const std::string& raw);
+std::string classify_encoder_vendor(const std::string& friendly_name,
+                                    const std::string& hw_vendor_attr = {});
+bool mft_matches_encoder_preference(const std::string& preference,
+                                    const std::string& friendly_name,
+                                    const std::string& hw_vendor_attr = {});
+EncoderInventory enumerate_available_encoders();
+std::string format_encoder_inventory_json(const EncoderInventory& inv);
+
 struct EncodedPacket {
   std::vector<uint8_t> data;
   bool is_idr = false;
@@ -41,14 +64,16 @@ class MfEncoder {
             uint32_t height,
             uint32_t fps,
             uint32_t bitrate_bps,
-            bool prefer_hevc);
+            bool prefer_hevc,
+            const std::string& encoder_pref = {});
 
   bool reconfigure(ID3D11Device* d3d11_device,
                    uint32_t width,
                    uint32_t height,
                    uint32_t fps,
                    uint32_t bitrate_bps,
-                   bool prefer_hevc);
+                   bool prefer_hevc,
+                   const std::string& encoder_pref = {});
 
   void shutdown();
   void set_bitrate(uint32_t bitrate_bps);
@@ -76,18 +101,36 @@ class MfEncoder {
   uint32_t bitrate_bps() const { return bitrate_bps_; }
   const std::string& codec_name() const { return codec_name_; }
   const std::string& encoder_friendly_name() const { return friendly_name_; }
+  const std::string& active_vendor() const { return active_vendor_; }
+  std::string active_encoder_id() const {
+    if (!initialized_) return "";
+    if (!is_hardware_) return "cpu";
+    if (!active_vendor_.empty()) return "gpu:" + active_vendor_;
+    return "";
+  }
 
  private:
-  bool try_open_encoder(ID3D11Device* d3d11_device, bool try_hevc, bool try_hardware, bool try_d3d11);
+  enum class D3D11InputMode { kNone, kZeroCopy, kUpload };
+
+  bool try_open_encoder(ID3D11Device* enc_d3d11_device,
+                        IMFDXGIDeviceManager* enc_dxgi_mgr,
+                        bool try_hevc,
+                        bool try_hardware,
+                        D3D11InputMode d3d11_mode,
+                        const std::string& filter_vendor,
+                        bool strict_vendor_match);
   bool activate_and_configure(IMFActivate* activate,
-                              ID3D11Device* d3d11_device,
+                              ID3D11Device* enc_d3d11_device,
+                              IMFDXGIDeviceManager* enc_dxgi_mgr,
                               bool try_hevc,
                               bool try_hardware,
-                              bool try_d3d11);
+                              D3D11InputMode d3d11_mode,
+                              const std::string& filter_vendor,
+                              bool strict_vendor_match);
   bool configure_codec_api();
   void apply_rate_control_limits(uint32_t target_bps);
   bool configure_media_types(bool is_hevc);
-  bool allocate_gpu_ring(ID3D11Device* d3d11_device);
+  bool allocate_gpu_ring(ID3D11Device* d3d11_device, bool need_upload_staging);
   bool create_input_sample(ID3D11Texture2D* d3d11_nv12_tex,
                            DxgiCapturer* cpu_fallback_capturer,
                            int64_t pts_100ns,
@@ -103,9 +146,11 @@ class MfEncoder {
   bool is_hevc_ = false;
   bool is_hardware_ = false;
   bool uses_d3d11_ = false;
+  D3D11InputMode d3d11_input_mode_ = D3D11InputMode::kNone;
   bool is_async_ = false;
   int need_input_credits_ = 0;
   int in_flight_outputs_ = 0;
+  int consecutive_needin_timeouts_ = 0;
   std::chrono::steady_clock::time_point first_in_flight_at_{};
   std::deque<EncodedPacket> ready_packets_;
 
@@ -113,11 +158,14 @@ class MfEncoder {
   uint32_t height_ = 1080;
   uint32_t fps_ = 60;
   uint32_t bitrate_bps_ = 12000000;
+  uint32_t configured_peak_bitrate_bps_ = 0;
   bool pending_idr_ = false;
   bool logged_mismatch_ = false;
   UINT out_stream_flags_ = 0;
   DWORD out_min_size_ = 1024 * 1024;
 
+  std::string encoder_pref_;
+  std::string active_vendor_;
   std::string codec_name_;
   std::string friendly_name_;
 
@@ -131,6 +179,7 @@ class MfEncoder {
   Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
 
   std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> gpu_ring_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> gpu_upload_staging_;
   size_t gpu_ring_idx_ = 0;
   std::vector<uint8_t> cpu_nv12_buf_;
 };

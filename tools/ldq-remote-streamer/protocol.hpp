@@ -21,6 +21,7 @@ enum MsgType : uint8_t {
   MSG_EXTEND_CONTROL = 0x0A,
   MSG_CURSOR_METRICS = 0x0C,
   MSG_DISPLAY_LIST = 0x0E,
+  MSG_ENCODER_LIST = 0x0F,
 
   MSG_HELLO = 0x10,
   MSG_SET_VIDEO_CONFIG = 0x11,
@@ -37,6 +38,7 @@ enum MsgType : uint8_t {
   MSG_PEN_INPUT = 0x1D,
   MSG_SELECT_DISPLAY = 0x1E,
   MSG_AUTH = 0x1F,
+  MSG_SET_VIDEO_ENCODER = 0x20,
 };
 
 constexpr size_t kMaxTextInputUtf8Bytes = 64 * 1024;
