@@ -205,6 +205,18 @@ public struct AndroidResolutionOption: Equatable, Sendable {
     }
 }
 
+public func normalizeViewerFontFamily(_ raw: String?) -> String {
+    let blocked: Set<Character> = ["\"", "'", ";", "{", "}", "\\", "/", "<", ">"]
+    let scalars = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.filter { sc in
+        sc.value >= 0x20 && sc.value != 0x7f && !blocked.contains(Character(sc))
+    }
+    let clean = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+    if clean.count > 128 {
+        return String(clean.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return clean
+}
+
 public func normalizeAndroidResolutionMode(_ raw: String?) -> String {
     let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch s {
@@ -387,6 +399,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var androidDimScreen: Bool = false
     public var themeMode: String?
     public var lightTheme: Bool = false
+    public var uiFont: String?
     public var portForwards: [ViewerPortForwardRule]?
     public var autoSwitchRelay: Bool = true
     public var aggressivePunch: Bool = true
@@ -482,7 +495,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
-        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme
+        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
         case selectedDisplayId, displayOverrides
@@ -529,6 +542,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         androidDimScreen = (try? c.decodeIfPresent(Bool.self, forKey: .androidDimScreen)) ?? false
         themeMode = try? c.decodeIfPresent(String.self, forKey: .themeMode)
         lightTheme = (try? c.decodeIfPresent(Bool.self, forKey: .lightTheme)) ?? false
+        uiFont = (try? c.decodeIfPresent(String.self, forKey: .uiFont)).map { normalizeViewerFontFamily($0) }
         portForwards = try? c.decodeIfPresent([ViewerPortForwardRule].self, forKey: .portForwards)
         autoSwitchRelay = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchRelay)) ?? true
         aggressivePunch = (try? c.decodeIfPresent(Bool.self, forKey: .aggressivePunch)) ?? true
@@ -580,6 +594,7 @@ public struct ViewerTelemetry: Equatable, Sendable {
     public var hasPassword: Bool?
     public var relayPoolIds: [String]?
     public var relayPool: [ViewerRelayPoolEntry]?
+    public var uiFont: String?
 
     // Local decode/stream metrics
     public var hostLossPct: Double = -1
@@ -627,6 +642,7 @@ public enum ViewerControlInboundMessage: Equatable, Sendable {
     case sessionEnded(reason: String, by: String, message: String)
     case setIntercept(enabled: Bool)
     case setTheme(mode: String?, lightTheme: Bool?)
+    case setFont(uiFont: String?)
     case streamConfig(ViewerStreamConfigPayload)
     case noticeAlert(cmd: String, message: String)
     case focus
@@ -660,6 +676,7 @@ private struct RawControlEnvelope: Decodable {
     var reverseForwardUnsupported: Bool?
     var themeMode: String?
     var lightTheme: Bool?
+    var uiFont: String?
     var sessionProtocol: String?
     var transportMode: String?
     var autoSwitchRelay: Bool?
@@ -745,6 +762,7 @@ public enum ViewerControlCodec {
             tm.hasPassword = raw.hasPassword
             tm.relayPoolIds = raw.relayPoolIds
             tm.relayPool = raw.relayPool
+            tm.uiFont = raw.uiFont.map { normalizeViewerFontFamily($0) }
             return .stats(telemetry: tm, themeMode: raw.themeMode, lightTheme: raw.lightTheme)
 
         case "reconnect":
@@ -765,6 +783,9 @@ public enum ViewerControlCodec {
 
         case "set_theme":
             return .setTheme(mode: raw.themeMode, lightTheme: raw.lightTheme)
+
+        case "set_font":
+            return .setFont(uiFont: raw.uiFont.map { normalizeViewerFontFamily($0) })
 
         case "stream_config":
             return .streamConfig(ViewerStreamConfigPayload(

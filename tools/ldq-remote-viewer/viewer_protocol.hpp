@@ -87,6 +87,8 @@ struct ViewerTelemetry {
   bool hasTheme = false;
   bool lightTheme = false;
   std::string themeMode;
+  bool hasUiFont = false;
+  std::string uiFont;
   std::string modeLabel;
   std::string activeRoute;
   std::string activeAddr;
@@ -165,6 +167,7 @@ struct ViewerConfig {
   std::map<std::string, DisplayOverrideConfig> displayOverrides;
   std::string themeMode = "dark";
   bool lightTheme = false;
+  std::string uiFont;
   bool autoSwitchRelay = true;
   bool aggressivePunch = true;
   std::string tunnelServer;
@@ -661,6 +664,28 @@ inline std::string serializeDisplayOverridesJson(const std::map<std::string, Dis
   return js;
 }
 
+inline std::string normalizeViewerFontFamily(const std::string& raw) {
+  std::string clean;
+  clean.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch < 0x20 || ch == 0x7f) continue;
+    if (ch == '"' || ch == '\'' || ch == ';' || ch == '{' || ch == '}' ||
+        ch == '\\' || ch == '/' || ch == '<' || ch == '>') {
+      continue;
+    }
+    clean.push_back(static_cast<char>(ch));
+  }
+  size_t start = 0;
+  while (start < clean.size() && (clean[start] == ' ' || clean[start] == '\t')) ++start;
+  size_t end = clean.size();
+  while (end > start && (clean[end - 1] == ' ' || clean[end - 1] == '\t')) --end;
+  clean = clean.substr(start, end - start);
+  if (clean.size() > 128) {
+    clean.resize(128);
+  }
+  return clean;
+}
+
 inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
   return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
     if (k == "ctrlAddr") cfg.ctrlAddr = v;
@@ -702,6 +727,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "displayOverrides" && isCont) parseDisplayOverridesJson(v, cfg.displayOverrides);
     else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
     else if (k == "lightTheme") cfg.lightTheme = (v == "true");
+    else if (k == "uiFont") cfg.uiFont = normalizeViewerFontFamily(v);
     else if (k == "autoSwitchRelay") cfg.autoSwitchRelay = (v == "true");
     else if (k == "aggressivePunch") cfg.aggressivePunch = (v == "true");
     else if (k == "tunnelServer") cfg.tunnelServer = v;
@@ -791,6 +817,8 @@ struct ControlMessage {
   bool hasTheme = false;
   std::string themeMode;
   bool lightTheme = false;
+  bool hasUiFont = false;
+  std::string uiFont;
 };
 
 inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg) {
@@ -904,6 +932,12 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
       msg.hasTheme = true;
       msg.telemetry.lightTheme = lt;
       msg.telemetry.hasTheme = true;
+    } else if (k == "uiFont") {
+      const std::string cleanFont = normalizeViewerFontFamily(v);
+      msg.uiFont = cleanFont;
+      msg.hasUiFont = true;
+      msg.telemetry.uiFont = cleanFont;
+      msg.telemetry.hasUiFont = true;
     }
   });
 }

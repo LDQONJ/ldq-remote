@@ -443,6 +443,7 @@ final class ViewerHudController: NSObject {
         let isLight = config.lightTheme || (config.themeMode?.lowercased() == "light")
         self.palette = isLight ? .light : .dark
         self.themeChoice = (config.themeMode?.isEmpty == false) ? (config.themeMode ?? "follow") : "follow"
+        HudUiFactory.setPreferredUiFontFamily(config.uiFont)
         super.init()
         syncNetworkDraftFromConfig(force: true)
 
@@ -534,6 +535,22 @@ final class ViewerHudController: NSObject {
         themeChoice = nextChoice
         palette = nextPalette
         applyPalette()
+        if isPanelOpen {
+            rebuildDrawerChrome()
+            rebuildCurrentTabBody()
+        }
+    }
+
+    func updateUiFont(_ family: String?) {
+        let normalized = normalizeViewerFontFamily(family)
+        config.uiFont = normalized
+        guard HudUiFactory.setPreferredUiFontFamily(normalized) else {
+            return
+        }
+        capsuleLabel.font = HudUiFactory.uiFont(size: 13, weight: .medium)
+        modalTitleLabel.font = HudUiFactory.uiFont(size: 15, weight: .semibold)
+        modalDetailLabel.font = HudUiFactory.uiFont(size: 12, weight: .regular)
+        syncCapsuleAppearance()
         if isPanelOpen {
             rebuildDrawerChrome()
             rebuildCurrentTabBody()
@@ -1554,7 +1571,7 @@ final class ViewerHudController: NSObject {
             let text = capsuleDisplayText()
             capsuleLabel.stringValue = text
             let txtW = (text as NSString).size(withAttributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+                .font: HudUiFactory.uiFont(size: 13, weight: .medium),
             ]).width
             capsuleWidthConstraint?.constant = ceil(11 + 8 + 7 + txtW + 12)
             capsuleHeightConstraint?.constant = 31
@@ -3271,7 +3288,7 @@ final class ViewerHudController: NSObject {
             let maxRowW = max(220, currentDrawerTargetWidth() - 48)
             var currentRow: NSStackView?
             var currentRowW: CGFloat = 0
-            let chipFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let chipFont = HudUiFactory.uiFont(size: 11.5, weight: .medium)
 
             func flushCurrentRow() {
                 guard let row = currentRow else { return }

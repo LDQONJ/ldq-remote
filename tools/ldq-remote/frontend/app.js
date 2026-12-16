@@ -1650,6 +1650,7 @@ function wireEvents() {
   wireUpdateEvents();
   wireFileTransferEvents();
   wireThemeEvents();
+  wireFontEvents();
   wireEditContextMenu();
 
   const formIds = [
@@ -5641,6 +5642,7 @@ async function bootstrap() {
     return;
   }
   await initUITheme(api);
+  await initUIFont(api);
   wireEvents();
   try {
     const savedTab = localStorage.getItem("ldq_active_tab");
@@ -6680,6 +6682,266 @@ async function initUITheme(api) {
       mq.addListener(onSystemThemeChange);
     }
   }
+}
+
+const UI_FONT_STORAGE_KEY = "ldq_ui_font";
+const DEFAULT_UI_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif';
+let currentUIFontFamily = "";
+let installedSystemFonts = [];
+let systemFontsLoaded = false;
+
+function normalizeUIFontFamilyJS(raw) {
+  return String(raw || "")
+    .replace(/[\x00-\x1f\x7f"';{}\\/<>]/g, "")
+    .trim()
+    .slice(0, 128);
+}
+
+function buildFontStackWithOverride(family) {
+  const clean = normalizeUIFontFamilyJS(family);
+  if (!clean) return DEFAULT_UI_FONT_STACK;
+  return `"${clean}", ${DEFAULT_UI_FONT_STACK}`;
+}
+
+function resolveUIFontDisplayLabel(family) {
+  const clean = normalizeUIFontFamilyJS(family);
+  if (!clean) return "跟随系统默认";
+  const matched = installedSystemFonts.find(
+    (it) => String(it?.family || "").toLowerCase() === clean.toLowerCase()
+  );
+  if (matched && matched.displayName && matched.displayName !== matched.family) {
+    return `${matched.displayName} (${matched.family})`;
+  }
+  return matched?.displayName || clean;
+}
+
+function renderUIFontTrigger() {
+  const triggerEl = document.getElementById("uiFontTriggerBtn");
+  const labelEl = document.getElementById("uiFontCurrentLabel");
+  const resetBtn = document.getElementById("uiFontResetBtn");
+  const clean = normalizeUIFontFamilyJS(currentUIFontFamily);
+  const label = resolveUIFontDisplayLabel(clean);
+  if (labelEl) {
+    labelEl.textContent = label;
+  }
+  if (triggerEl) {
+    triggerEl.title = label;
+  }
+  if (resetBtn) {
+    resetBtn.disabled = !clean;
+  }
+}
+
+function renderUIFontMenuList(filterQuery = "") {
+  const listEl = document.getElementById("uiFontMenuList");
+  if (!listEl) return;
+  const q = String(filterQuery || "").trim().toLowerCase();
+  const activeLower = normalizeUIFontFamilyJS(currentUIFontFamily).toLowerCase();
+
+  listEl.innerHTML = "";
+  const appendOption = (family, displayName, subLabel) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const famLower = String(family || "").toLowerCase();
+    const isActive = famLower === activeLower;
+    btn.className = "font-picker-option" + (isActive ? " active" : "");
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+
+    const main = document.createElement("div");
+    main.className = "font-picker-option-main";
+    const nameEl = document.createElement("div");
+    nameEl.className = "font-picker-option-name";
+    nameEl.textContent = displayName;
+    if (family) {
+      nameEl.style.fontFamily = buildFontStackWithOverride(family);
+    }
+    main.appendChild(nameEl);
+    if (subLabel) {
+      const subEl = document.createElement("div");
+      subEl.className = "font-picker-option-sub";
+      subEl.textContent = subLabel;
+      main.appendChild(subEl);
+    }
+    btn.appendChild(main);
+
+    if (isActive) {
+      const chk = document.createElement("span");
+      chk.className = "font-picker-check";
+      chk.textContent = "✓";
+      btn.appendChild(chk);
+    }
+
+    btn.addEventListener("click", () => {
+      closeUIFontMenu();
+      void applyUIFontFamily(family);
+    });
+    listEl.appendChild(btn);
+  };
+
+  if (!q || "跟随系统默认 default system".includes(q)) {
+    appendOption("", "跟随系统默认", "恢复系统原生字体栈");
+  }
+
+  let matchedCount = 0;
+  for (const item of installedSystemFonts) {
+    const fam = normalizeUIFontFamilyJS(item?.family || "");
+    const disp = normalizeUIFontFamilyJS(item?.displayName || "") || fam;
+    if (!fam) continue;
+    if (q && !fam.toLowerCase().includes(q) && !disp.toLowerCase().includes(q)) {
+      continue;
+    }
+    matchedCount++;
+    appendOption(fam, disp, disp !== fam ? fam : "");
+  }
+
+  if (matchedCount === 0 && listEl.children.length === 0) {
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "font-picker-empty";
+    emptyEl.textContent = systemFontsLoaded ? "未找到匹配的字体" : "正在加载字体...";
+    listEl.appendChild(emptyEl);
+  }
+}
+
+function applyUIFontLocally(family) {
+  const clean = normalizeUIFontFamilyJS(family);
+  currentUIFontFamily = clean;
+  if (clean) {
+    document.documentElement.style.setProperty("--font-sans", buildFontStackWithOverride(clean));
+  } else {
+    document.documentElement.style.removeProperty("--font-sans");
+  }
+  try {
+    if (clean) {
+      localStorage.setItem(UI_FONT_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(UI_FONT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage error.
+  }
+  renderUIFontTrigger();
+  const menu = document.getElementById("uiFontMenuPanel");
+  if (menu && !menu.classList.contains("hidden")) {
+    const search = document.getElementById("uiFontSearchInput");
+    renderUIFontMenuList(search?.value || "");
+  }
+  return clean;
+}
+
+async function applyUIFontFamily(family) {
+  const clean = applyUIFontLocally(family);
+  const api = appApi();
+  if (api?.SetUIFont) {
+    try {
+      await api.SetUIFont(clean);
+    } catch {
+      // Ignore native sync error.
+    }
+  }
+}
+
+async function ensureSystemFontsLoaded(forceRefresh = false) {
+  if (systemFontsLoaded && !forceRefresh) return installedSystemFonts;
+  const api = appApi();
+  if (!api?.ListSystemFonts) {
+    systemFontsLoaded = true;
+    return installedSystemFonts;
+  }
+  try {
+    const list = await api.ListSystemFonts();
+    installedSystemFonts = Array.isArray(list) ? list : [];
+    systemFontsLoaded = true;
+    renderUIFontTrigger();
+    const menu = document.getElementById("uiFontMenuPanel");
+    if (menu && !menu.classList.contains("hidden")) {
+      const search = document.getElementById("uiFontSearchInput");
+      renderUIFontMenuList(search?.value || "");
+    }
+  } catch {
+    // Keep existing list on error.
+  }
+  return installedSystemFonts;
+}
+
+function closeUIFontMenu() {
+  const menu = document.getElementById("uiFontMenuPanel");
+  const trigger = document.getElementById("uiFontTriggerBtn");
+  if (menu) menu.classList.add("hidden");
+  if (trigger) trigger.setAttribute("aria-expanded", "false");
+}
+
+function toggleUIFontMenu() {
+  const menu = document.getElementById("uiFontMenuPanel");
+  const trigger = document.getElementById("uiFontTriggerBtn");
+  const search = document.getElementById("uiFontSearchInput");
+  if (!menu || !trigger) return;
+  const opening = menu.classList.contains("hidden");
+  if (!opening) {
+    closeUIFontMenu();
+    return;
+  }
+  menu.classList.remove("hidden");
+  trigger.setAttribute("aria-expanded", "true");
+  if (search) {
+    search.value = "";
+  }
+  renderUIFontMenuList("");
+  void ensureSystemFontsLoaded(true);
+  if (search) {
+    requestAnimationFrame(() => search.focus());
+  }
+}
+
+function wireFontEvents() {
+  const trigger = document.getElementById("uiFontTriggerBtn");
+  const resetBtn = document.getElementById("uiFontResetBtn");
+  const search = document.getElementById("uiFontSearchInput");
+  const picker = document.getElementById("uiFontPicker");
+
+  trigger?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleUIFontMenu();
+  });
+  resetBtn?.addEventListener("click", () => {
+    closeUIFontMenu();
+    void applyUIFontFamily("");
+  });
+  search?.addEventListener("input", () => {
+    renderUIFontMenuList(search.value);
+  });
+  search?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      closeUIFontMenu();
+      trigger?.focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (picker && !picker.contains(e.target)) {
+      closeUIFontMenu();
+    }
+  });
+  renderUIFontTrigger();
+}
+
+async function initUIFont(api) {
+  let saved = "";
+  try {
+    saved = localStorage.getItem(UI_FONT_STORAGE_KEY) || "";
+  } catch {
+    saved = "";
+  }
+  if (api?.GetUIFont) {
+    try {
+      const remoteFont = await api.GetUIFont();
+      saved = remoteFont || "";
+    } catch {
+      // Fallback to localStorage value.
+    }
+  }
+  applyUIFontLocally(saved);
+  void ensureSystemFontsLoaded(false);
 }
 
 document.addEventListener("DOMContentLoaded", bootstrap);

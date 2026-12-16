@@ -1691,6 +1691,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->hud.setLightTheme(nextLight);
               }
             }
+            if (m.telemetry.hasUiFont && m.telemetry.uiFont != app->cfg.uiFont) {
+              app->cfg.uiFont = m.telemetry.uiFont;
+              app->hud.setUiFont(app->cfg.uiFont);
+            }
             if (m.telemetry.hasNetworkConfig) {
               app->cfg.sessionProtocol = m.telemetry.sessionProtocol;
               app->cfg.transportMode = m.telemetry.transportMode;
@@ -1871,6 +1875,16 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               app->cfg.lightTheme = nextLight;
               applyViewerWindowTheme(hwnd, nextLight);
               app->hud.setLightTheme(nextLight);
+            }
+            if (m.hasUiFont && m.uiFont != app->cfg.uiFont) {
+              app->cfg.uiFont = m.uiFont;
+              app->hud.setUiFont(app->cfg.uiFont);
+            }
+          } else if (m.cmd == "set_font") {
+            const std::string nextFont = ldq_viewer::normalizeViewerFontFamily(m.uiFont);
+            if (nextFont != app->cfg.uiFont) {
+              app->cfg.uiFont = nextFont;
+              app->hud.setUiFont(app->cfg.uiFont);
             }
           } else if (m.cmd == "close") {
             app->userClosed = true;
@@ -2404,6 +2418,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   };
   app->hud.create(app->mainHwnd, hInst, std::move(hudCb));
   app->hud.setLightTheme(app->cfg.lightTheme);
+  app->hud.setUiFont(app->cfg.uiFont);
   app->interceptor.setClickResumeExcludeWindows(
       {app->hud.capsuleWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
 

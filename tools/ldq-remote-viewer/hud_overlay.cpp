@@ -205,6 +205,7 @@ struct D2DContext {
   bool initialized = false;
   bool ok = false;
   int ownerRefs = 0;
+  std::wstring preferredUiFont;
   std::array<ComPtr<ID2D1PathGeometry>, 20> svgIconCache;
 
   void clearSvgCache() {
@@ -273,21 +274,28 @@ ComPtr<IDWriteTextFormat> createTextFormat(
     bool noWrap = true) {
   D2DContext& ctx = getD2D();
   if (!ctx.init()) return nullptr;
-  const wchar_t* family = uiSans ? L"Microsoft YaHei UI" : L"Consolas";
+  std::wstring family = uiSans ? L"Microsoft YaHei UI" : L"Consolas";
   if (uiSans) {
     ComPtr<IDWriteFontCollection> sysFonts;
     UINT32 idx = 0;
     BOOL exists = FALSE;
-    if (FAILED(ctx.dwriteFactory->GetSystemFontCollection(&sysFonts)) ||
-        !sysFonts ||
-        FAILED(sysFonts->FindFamilyName(L"Microsoft YaHei UI", &idx, &exists)) ||
-        !exists) {
+    if (SUCCEEDED(ctx.dwriteFactory->GetSystemFontCollection(&sysFonts)) && sysFonts) {
+      if (!ctx.preferredUiFont.empty() &&
+          SUCCEEDED(sysFonts->FindFamilyName(ctx.preferredUiFont.c_str(), &idx, &exists)) &&
+          exists) {
+        family = ctx.preferredUiFont;
+      } else if (FAILED(sysFonts->FindFamilyName(L"Microsoft YaHei UI", &idx, &exists)) || !exists) {
+        family = L"Segoe UI";
+      }
+    } else if (!ctx.preferredUiFont.empty()) {
+      family = ctx.preferredUiFont;
+    } else {
       family = L"Segoe UI";
     }
   }
   ComPtr<IDWriteTextFormat> fmt;
   HRESULT hr = ctx.dwriteFactory->CreateTextFormat(
-      family,
+      family.c_str(),
       nullptr,
       weight,
       DWRITE_FONT_STYLE_NORMAL,
@@ -1333,6 +1341,18 @@ void HudOverlay::setLightTheme(bool light) {
   }
 }
 
+void HudOverlay::setUiFont(const std::string& family) {
+  const std::string next = normalizeViewerFontFamily(family);
+  cfg_.uiFont = next;
+  getD2D().preferredUiFont = utf8ToWide(next);
+  if (uiFont_ == next) return;
+  uiFont_ = next;
+  if (ownerHwnd_) {
+    rebuildLayouts(currentDpi());
+    reposition();
+  }
+}
+
 void HudOverlay::stopPanelDockAnimation() {
   panelAnimActive_ = false;
   panelAnimClosing_ = false;
@@ -1578,8 +1598,14 @@ void HudOverlay::updateState(
     bool isFloating,
     bool isViewOnly) {
   const bool wasConnected = isConnected_;
+  const std::string prevCfgUiFont = cfg_.uiFont;
   cfg_ = cfg;
   lightTheme_ = cfg.lightTheme;
+  const std::string nextFont = normalizeViewerFontFamily(cfg.uiFont);
+  if (nextFont != normalizeViewerFontFamily(prevCfgUiFont)) {
+    uiFont_ = nextFont;
+    getD2D().preferredUiFont = utf8ToWide(uiFont_);
+  }
   telemetry_ = telemetry;
   actualW_ = actualW;
   actualH_ = actualH;
@@ -6342,10 +6368,11 @@ bool HudOverlay::openPortForwardRuleDialog(const PortForwardRule* existing) {
   int caretW = (dpi >= 192) ? 2 : 1;
   int caretH = sc(16);
   int caretY = sc(5);
+  std::wstring editFontFace = uiFont_.empty() ? L"Segoe UI" : utf8ToWide(uiFont_);
   st.font = CreateFontW(
       -sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, editFontFace.c_str());
   if (st.font) {
     HDC tmpDc = ::GetDC(nullptr);
     if (tmpDc) {
@@ -6878,9 +6905,10 @@ bool HudOverlay::openNetworkParamsEditDialog(int kind) {
   st.editTextColorRef = toColorRef(th.textPrimary);
   st.editMutedColorRef = toColorRef(th.textMuted);
   st.editBgBrush = ::CreateSolidBrush(st.editBgColorRef);
+  std::wstring editFontFace = uiFont_.empty() ? L"Segoe UI" : utf8ToWide(uiFont_);
   st.font = CreateFontW(-sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, editFontFace.c_str());
   HBITMAP caretBmp = createPaddedCaretBitmap((dpi >= 192) ? 2 : 1, sc(18), sc(1), sc(16));
   layoutNetParamsDialog(nullptr, &st, false);
 

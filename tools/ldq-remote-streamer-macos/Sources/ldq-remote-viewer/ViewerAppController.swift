@@ -1058,6 +1058,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let themeMode {
                     self.hudController.updateTheme(mode: themeMode, lightTheme: lightTheme)
                 }
+                if let uiFont = tm.uiFont {
+                    self.config.uiFont = uiFont
+                    self.hudController.updateUiFont(uiFont)
+                }
                 if self.floatingController.isVisible {
                     let rttStr = tm.rttMs > 0 ? String(format: "%.0fms", tm.rttMs) : "--"
                     let meta = "\(tm.modeLabel.isEmpty ? "已连接" : tm.modeLabel) · \(rttStr)"
@@ -1111,6 +1115,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
             case let .setTheme(mode, lightTheme):
                 self.hudController.updateTheme(mode: mode, lightTheme: lightTheme)
+
+            case let .setFont(uiFont):
+                self.config.uiFont = uiFont ?? ""
+                self.hudController.updateUiFont(uiFont)
 
             case let .streamConfig(sc):
                 let oldW = self.config.width

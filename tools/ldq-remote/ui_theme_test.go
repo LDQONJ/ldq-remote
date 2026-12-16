@@ -6,6 +6,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,5 +129,103 @@ func TestViewerThemeIPCInitAndLiveBroadcast(t *testing.T) {
 	if got.Cmd != "set_theme" || got.ThemeMode != "light" || !got.LightTheme {
 		t.Fatalf("unexpected set_theme payload: %+v", got)
 	}
+
+	app.SetUIFont("PingFang SC")
+	line, err = reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read set_font failed: %v", err)
+	}
+	var gotFont struct {
+		Cmd    string `json:"cmd"`
+		UiFont string `json:"uiFont"`
+	}
+	if err := json.Unmarshal([]byte(line), &gotFont); err != nil {
+		t.Fatalf("unmarshal set_font failed: %v (line=%q)", err, line)
+	}
+	if gotFont.Cmd != "set_font" || gotFont.UiFont != "PingFang SC" {
+		t.Fatalf("unexpected set_font payload: %+v", gotFont)
+	}
+}
+
+func TestUIFontPrefsPreserveThemeAndNormalize(t *testing.T) {
+	if got := normalizeUIFontFamily("  \"PingFang SC\";{} \n "); got != "PingFang SC" {
+		t.Fatalf("expected sanitized font PingFang SC, got %q", got)
+	}
+	if got := normalizeUIFontFamily("   "); got != "" {
+		t.Fatalf("expected empty font after trim, got %q", got)
+	}
+
+	stateDir := t.TempDir()
+	app := NewApp()
+	app.stateDirOverride = stateDir
+	if got := app.GetUIFont(); got != "" {
+		t.Fatalf("expected default font empty, got %q", got)
+	}
+	if got := app.SetUITheme("light"); got != uiThemeLight {
+		t.Fatalf("expected light theme, got %q", got)
+	}
+	if got := app.SetUIFont("PingFang SC"); got != "PingFang SC" {
+		t.Fatalf("expected PingFang SC, got %q", got)
+	}
+	if got := app.GetUITheme(); got != uiThemeLight {
+		t.Fatalf("SetUIFont must preserve theme, got %q", got)
+	}
+	// Changing theme again must preserve FontFamily.
+	app.SetUITheme("dark")
+	reloaded := NewApp()
+	reloaded.stateDirOverride = stateDir
+	if got := reloaded.GetUITheme(); got != uiThemeDark {
+		t.Fatalf("expected dark theme after reload, got %q", got)
+	}
+	if got := reloaded.GetUIFont(); got != "PingFang SC" {
+		t.Fatalf("SetUITheme must preserve FontFamily across reload, got %q", got)
+	}
+
+	prof := RemoteHostProfile{
+		ID:              "prof-font",
+		Name:            "font-host",
+		SessionProtocol: SessionProtocolDirectStream,
+		Host:            "127.0.0.1",
+		Port:            34890,
+	}
+	initP := buildViewerInitPayloadWithPrefsAndPool(prof, "127.0.0.1", 34890, "127.0.0.1:1234", "tok", "dark", false, "PingFang SC", nil)
+	if initP.UiFont != "PingFang SC" {
+		t.Fatalf("expected init payload UiFont=PingFang SC, got %q", initP.UiFont)
+	}
+
+	sorted := normalizeAndSortSystemFontOptions([]SystemFontOption{
+		{Family: "@Microsoft YaHei UI", DisplayName: "@微软雅黑 UI"},
+		{Family: "Arial", DisplayName: "Arial"},
+		{Family: "Microsoft YaHei UI", DisplayName: "Microsoft YaHei UI"},
+		{Family: "Microsoft YaHei UI", DisplayName: "微软雅黑 UI", CJK: true},
+		{Family: "PingFang SC", DisplayName: "苹方-简"},
+	})
+	if len(sorted) != 3 {
+		t.Fatalf("expected 3 deduplicated non-vertical fonts, got %+v", sorted)
+	}
+	if !sorted[0].CJK || !sorted[1].CJK || sorted[2].Family != "Arial" {
+		t.Fatalf("expected CJK fonts sorted before Latin fonts, got %+v", sorted)
+	}
+}
+
+func TestListSystemFontsSmoke(t *testing.T) {
+	app := NewApp()
+	fonts := app.ListSystemFonts()
+	if (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && len(fonts) == 0 {
+		t.Fatalf("expected non-empty system font list on desktop host")
+	}
+	var pingfang []SystemFontOption
+	for _, f := range fonts {
+		if strings.Contains(strings.ToLower(f.Family), "pingfang") || strings.Contains(f.DisplayName, "苹") || strings.Contains(f.DisplayName, "萍") {
+			pingfang = append(pingfang, f)
+		}
+		if f.Family == "" || f.DisplayName == "" {
+			t.Fatalf("unexpected empty font entry: %+v", f)
+		}
+		if f.Family[0] == '@' {
+			t.Fatalf("vertical font should be filtered out: %+v", f)
+		}
+	}
+	t.Logf("found %d system fonts, samplePingFang=%+v", len(fonts), pingfang)
 }
 

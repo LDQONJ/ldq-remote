@@ -411,7 +411,7 @@ private final class FloatingOverlayView: NSView {
         shadow.shadowOffset = NSSize(width: 0, height: -1)
 
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+            .font: HudUiFactory.uiFont(size: 12.0, weight: .semibold),
             .foregroundColor: NSColor.white.withAlphaComponent(0.96 * alpha),
             .paragraphStyle: paragraph,
             .shadow: shadow,

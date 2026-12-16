@@ -14,6 +14,13 @@
         document.documentElement.dataset.theme = effective;
         document.documentElement.dataset.themeMode = mode;
         document.documentElement.style.colorScheme = effective;
+        var savedFont = (localStorage.getItem("ldq_ui_font") || "").replace(/["';{}\\/<>]/g, "").trim();
+        if (savedFont) {
+          document.documentElement.style.setProperty(
+            "--font-sans",
+            '"' + savedFont + '", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+          );
+        }
       } catch (e) {}
     })();
   </script>
@@ -153,15 +160,38 @@
           </div>
 
           <div class="card form-section">
+            <div class="section-label">外观与主题</div>
             <div class="utility-head">
               <div>
-                <div class="section-label">外观与主题</div>
+                <div class="switch-title">主题设置</div>
                 <div class="switch-sub">切换应用的浅色 / 深色界面，或自动跟随系统深浅色模式</div>
               </div>
-              <div id="uiThemeSegmented" class="theme-segmented" role="radiogroup" aria-label="外观与主题">
+              <div id="uiThemeSegmented" class="theme-segmented" role="radiogroup" aria-label="主题设置">
                 <button type="button" class="theme-seg-btn" data-theme-mode="light" role="radio" aria-checked="false">浅色</button>
                 <button type="button" class="theme-seg-btn active" data-theme-mode="dark" role="radio" aria-checked="true">深色</button>
                 <button type="button" class="theme-seg-btn" data-theme-mode="system" role="radio" aria-checked="false">跟随系统</button>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="utility-head font-setting-row">
+              <div>
+                <div class="switch-title">字体设置</div>
+                <div class="switch-sub">选择已安装字体，应用到控制台与控制面板</div>
+              </div>
+              <div class="font-picker-controls">
+                <div id="uiFontPicker" class="font-picker">
+                  <button id="uiFontTriggerBtn" type="button" class="font-picker-trigger" aria-haspopup="listbox" aria-expanded="false">
+                    <span id="uiFontCurrentLabel" class="font-picker-value">跟随系统默认</span>
+                    <span class="font-picker-arrow" aria-hidden="true">▾</span>
+                  </button>
+                  <div id="uiFontMenuPanel" class="font-picker-menu hidden" role="dialog" aria-label="选择字体">
+                    <div class="font-picker-search-wrap">
+                      <input id="uiFontSearchInput" type="text" placeholder="搜索字体..." autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div id="uiFontMenuList" class="font-picker-list" role="listbox" aria-label="已安装字体"></div>
+                  </div>
+                </div>
+                <button id="uiFontResetBtn" type="button" class="btn btn-xs btn-outline">恢复默认</button>
               </div>
             </div>
           </div>

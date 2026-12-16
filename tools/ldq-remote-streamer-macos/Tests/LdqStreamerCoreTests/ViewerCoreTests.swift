@@ -229,6 +229,7 @@ final class ViewerCoreTests: XCTestCase {
           "blockHostInput": false,
           "themeMode": "light",
           "lightTheme": true,
+          "uiFont": "PingFang SC",
           "portForwards": [
             {"id":"r1","name":"Web","direction":"forward","enabled":true,"localPort":8080,"remotePort":80}
           ]
@@ -243,10 +244,11 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertTrue(opts.config.isHostDarwin)
         XCTAssertEqual(opts.config.scalePercent, 200)
         XCTAssertEqual(opts.config.streamFps, 90)
+        XCTAssertEqual(opts.config.uiFont, "PingFang SC")
         XCTAssertEqual(opts.config.portForwards?.count, 1)
 
         let statsLine = """
-        {"cmd":"stats","connected":true,"modeLabel":"UDP P2P","activeRoute":"p2p","activeAddr":"1.2.3.4:5","rttMs":12.5,"minRttMs":10,"jitterMs":1.2,"lossPct":0.1,"rxBytesPerSec":1250000,"txBytesPerSec":64000,"totalRxBytes":10485760,"totalTxBytes":2048,"startedAtMs":1000,"routes":[{"kind":"p2p","label":"UDP直连","addr":"1.2.3.4:5","reachable":true,"rttMs":12.5,"lossPct":0,"current":true}],"portForwards":[],"portForwardStatuses":[]}
+        {"cmd":"stats","connected":true,"modeLabel":"UDP P2P","activeRoute":"p2p","activeAddr":"1.2.3.4:5","rttMs":12.5,"minRttMs":10,"jitterMs":1.2,"lossPct":0.1,"rxBytesPerSec":1250000,"txBytesPerSec":64000,"totalRxBytes":10485760,"totalTxBytes":2048,"startedAtMs":1000,"uiFont":"MiSans","routes":[{"kind":"p2p","label":"UDP直连","addr":"1.2.3.4:5","reachable":true,"rttMs":12.5,"lossPct":0,"current":true}],"portForwards":[],"portForwardStatuses":[]}
         """
         let msg = ViewerControlCodec.parseInboundJSONLine(statsLine)
         guard case let .stats(telemetry, _, _) = msg else {
@@ -254,7 +256,12 @@ final class ViewerCoreTests: XCTestCase {
         }
         XCTAssertTrue(telemetry.connected)
         XCTAssertEqual(telemetry.modeLabel, "UDP P2P")
+        XCTAssertEqual(telemetry.uiFont, "MiSans")
         XCTAssertEqual(telemetry.routes.count, 1)
+        XCTAssertEqual(
+            ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"set_font","uiFont":"  \"HarmonyOS Sans SC\";{} "}"#),
+            .setFont(uiFont: "HarmonyOS Sans SC")
+        )
 
         let endedMsg = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"session_ended","reason":"taken_over","by":"MBP"}"#)
         XCTAssertEqual(endedMsg, .sessionEnded(reason: "taken_over", by: "MBP", message: ""))

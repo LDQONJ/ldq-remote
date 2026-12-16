@@ -81,6 +81,8 @@ class HudOverlay {
   void setOwnerVisible(bool visible);
   void setLightTheme(bool light);
   bool isLightThemeForTest() const { return lightTheme_; }
+  void setUiFont(const std::string& family);
+  const std::string& uiFontForTest() const { return uiFont_; }
   void openControlPanel();
   void closePanel();
   void closePanelAnimated();
@@ -462,6 +464,7 @@ class HudOverlay {
   int hostUpdatingWaitSec_ = 0;
   bool ownerVisible_ = true;
   bool lightTheme_ = false;
+  std::string uiFont_;
   bool showStatsHud_ = true;
   bool panelOpen_ = false;
   bool topmostApplied_ = false;

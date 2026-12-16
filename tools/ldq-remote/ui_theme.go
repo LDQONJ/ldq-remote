@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -18,7 +20,36 @@ const (
 )
 
 type uiPreferences struct {
-	Theme string `json:"theme"`
+	Theme      string `json:"theme"`
+	FontFamily string `json:"fontFamily,omitempty"`
+}
+
+// SystemFontOption describes one installed OS font family available for UI rendering.
+type SystemFontOption struct {
+	Family      string `json:"family"`
+	DisplayName string `json:"displayName"`
+	CJK         bool   `json:"cjk"`
+}
+
+func normalizeUIFontFamily(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		switch r {
+		case '"', '\'', ';', '{', '}', '\\', '/', '<', '>':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	clean := strings.TrimSpace(b.String())
+	if len(clean) > 128 {
+		clean = strings.TrimSpace(clean[:128])
+	}
+	return clean
 }
 
 func normalizeUIThemeMode(raw string) string {
@@ -49,6 +80,7 @@ func (a *App) loadUIPrefsLocked() uiPreferences {
 	var prefs uiPreferences
 	if err := json.Unmarshal(raw, &prefs); err == nil {
 		prefs.Theme = normalizeUIThemeMode(prefs.Theme)
+		prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
 		a.uiPrefs = prefs
 	}
 	return a.uiPrefs
@@ -56,6 +88,7 @@ func (a *App) loadUIPrefsLocked() uiPreferences {
 
 func (a *App) saveUIPrefsLocked(prefs uiPreferences) error {
 	prefs.Theme = normalizeUIThemeMode(prefs.Theme)
+	prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
 	a.uiPrefs = prefs
 	a.uiPrefsLoaded = true
 	stateDir := a.resolveClientStateDir()
@@ -107,7 +140,9 @@ func (a *App) IsLightTheme() bool {
 func (a *App) SetUITheme(mode string) string {
 	normalized := normalizeUIThemeMode(mode)
 	a.uiMu.Lock()
-	_ = a.saveUIPrefsLocked(uiPreferences{Theme: normalized})
+	prefs := a.loadUIPrefsLocked()
+	prefs.Theme = normalized
+	_ = a.saveUIPrefsLocked(prefs)
 	a.uiMu.Unlock()
 
 	isLight := a.ResolveEffectiveIsLightTheme(normalized)
@@ -117,6 +152,102 @@ func (a *App) SetUITheme(mode string) string {
 	}
 	a.syncActiveViewerTheme(normalized, isLight)
 	return normalized
+}
+
+// GetUIFont returns the persisted UI font family override, or "" for system default.
+func (a *App) GetUIFont() string {
+	a.uiMu.Lock()
+	defer a.uiMu.Unlock()
+	return normalizeUIFontFamily(a.loadUIPrefsLocked().FontFamily)
+}
+
+// SetUIFont persists the user's chosen UI font family (empty resets to system default)
+// and propagates the change to active viewer windows and native popups.
+func (a *App) SetUIFont(family string) string {
+	normalized := normalizeUIFontFamily(family)
+	a.uiMu.Lock()
+	prefs := a.loadUIPrefsLocked()
+	prefs.FontFamily = normalized
+	_ = a.saveUIPrefsLocked(prefs)
+	a.uiMu.Unlock()
+
+	if a.extendCascade != nil {
+		a.extendCascade.RefreshTheme()
+	}
+	a.syncActiveViewerFont(normalized)
+	return normalized
+}
+
+// ListSystemFonts returns installed font families sorted with CJK-friendly fonts first.
+func (a *App) ListSystemFonts() []SystemFontOption {
+	return listInstalledSystemFonts()
+}
+
+func looksLikeCJKFont(family, displayName string) bool {
+	for _, r := range displayName {
+		if unicode.Is(unicode.Han, r) || (r >= 0x3040 && r <= 0x30ff) || (r >= 0xac00 && r <= 0xd7af) {
+			return true
+		}
+	}
+	lower := strings.ToLower(family + " " + displayName)
+	cjkHints := []string{
+		"pingfang", "yahei", "simsun", "nsimsun", "simhei", "kaiti", "fangsong",
+		"dengxian", "youyuan", "lishu", "misans", "harmonyos", "oppo sans",
+		"alibaba", "noto sans sc", "noto sans tc", "noto sans cjk", "noto serif cjk",
+		"source han", "hiragino", "heiti", "songti", "yuanti", "stheiti", "stsong",
+		"stkaiti", "stfangsong", "lxgw", "sarasa", "wenquanyi", "meiryo", "yu gothic",
+		"malgun",
+	}
+	for _, hint := range cjkHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAndSortSystemFontOptions(raw []SystemFontOption) []SystemFontOption {
+	seen := make(map[string]int, len(raw))
+	out := make([]SystemFontOption, 0, len(raw))
+	for _, item := range raw {
+		fam := normalizeUIFontFamily(item.Family)
+		if fam == "" || strings.HasPrefix(fam, "@") || strings.HasPrefix(fam, ".") {
+			continue
+		}
+		disp := normalizeUIFontFamily(item.DisplayName)
+		if disp == "" {
+			disp = fam
+		}
+		cjk := item.CJK || looksLikeCJKFont(fam, disp)
+		key := strings.ToLower(fam)
+		if idx, exists := seen[key]; exists {
+			if cjk && !out[idx].CJK {
+				out[idx].CJK = true
+			}
+			if out[idx].DisplayName == out[idx].Family && disp != fam {
+				out[idx].DisplayName = disp
+			}
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, SystemFontOption{
+			Family:      fam,
+			DisplayName: disp,
+			CJK:         cjk,
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CJK != out[j].CJK {
+			return out[i].CJK
+		}
+		li := strings.ToLower(out[i].DisplayName)
+		lj := strings.ToLower(out[j].DisplayName)
+		if li != lj {
+			return li < lj
+		}
+		return strings.ToLower(out[i].Family) < strings.ToLower(out[j].Family)
+	})
+	return out
 }
 
 func (a *App) applyNativeWindowTheme(mode string, isLight bool) {
@@ -149,5 +280,19 @@ func (a *App) syncActiveViewerTheme(mode string, isLight bool) {
 	a.clientMu.Unlock()
 	for _, br := range bridges {
 		br.SendTheme(mode, isLight)
+	}
+}
+
+func (a *App) syncActiveViewerFont(family string) {
+	a.clientMu.Lock()
+	bridges := make([]*viewerSessionBridge, 0, len(a.activeClients))
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed && s.viewerBridge != nil {
+			bridges = append(bridges, s.viewerBridge)
+		}
+	}
+	a.clientMu.Unlock()
+	for _, br := range bridges {
+		br.SendFont(family)
 	}
 }

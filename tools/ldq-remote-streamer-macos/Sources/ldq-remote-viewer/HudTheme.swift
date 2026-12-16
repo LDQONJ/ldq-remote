@@ -155,6 +155,40 @@ struct HudPalette {
 }
 
 enum HudUiFactory {
+    private(set) static var preferredUiFontFamily: String = ""
+
+    @discardableResult
+    static func setPreferredUiFontFamily(_ raw: String?) -> Bool {
+        let next = normalizeViewerFontFamily(raw)
+        if next == preferredUiFontFamily {
+            return false
+        }
+        preferredUiFontFamily = next
+        return true
+    }
+
+    static func uiFont(size: CGFloat, weight: NSFont.Weight = .regular, monospaced: Bool = false) -> NSFont {
+        if monospaced {
+            return NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        }
+        if !preferredUiFontFamily.isEmpty {
+            let desc = NSFontDescriptor(fontAttributes: [
+                .family: preferredUiFontFamily,
+                .traits: [NSFontDescriptor.TraitKey.weight: weight.rawValue],
+            ])
+            if let f = NSFont(descriptor: desc, size: size) {
+                return f
+            }
+            if let base = NSFont(descriptor: NSFontDescriptor(fontAttributes: [.family: preferredUiFontFamily]), size: size) {
+                if weight.rawValue >= NSFont.Weight.semibold.rawValue {
+                    return NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
+                }
+                return base
+            }
+        }
+        return NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
     static func makeLabel(
         _ text: String = "",
         size: CGFloat = 12,
@@ -163,9 +197,7 @@ enum HudUiFactory {
         monospaced: Bool = false
     ) -> NSTextField {
         let lbl = NSTextField(labelWithString: text)
-        lbl.font = monospaced
-            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
-            : NSFont.systemFont(ofSize: size, weight: weight)
+        lbl.font = uiFont(size: size, weight: weight, monospaced: monospaced)
         lbl.textColor = color
         lbl.lineBreakMode = .byTruncatingTail
         lbl.maximumNumberOfLines = 1
@@ -180,7 +212,7 @@ enum HudUiFactory {
         color: NSColor = .secondaryLabelColor
     ) -> NSTextField {
         let lbl = NSTextField(wrappingLabelWithString: text)
-        lbl.font = NSFont.systemFont(ofSize: size, weight: weight)
+        lbl.font = uiFont(size: size, weight: weight)
         lbl.textColor = color
         lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         lbl.translatesAutoresizingMaskIntoConstraints = false
@@ -736,7 +768,7 @@ final class CallbackButton: NSButton {
             string: " \(buttonTitleText) ",
             attributes: [
                 .foregroundColor: fg,
-                .font: NSFont.systemFont(ofSize: buttonFontSize, weight: weight),
+                .font: HudUiFactory.uiFont(size: buttonFontSize, weight: weight),
             ]
         )
     }
@@ -1198,7 +1230,7 @@ private final class HudSegItemButton: NSView {
 
     func setSelected(_ newSelected: Bool) {
         selected = newSelected
-        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: newSelected ? .semibold : .medium)
+        titleLabel.font = HudUiFactory.uiFont(size: 12, weight: newSelected ? .semibold : .medium)
         applyColors()
     }
 
@@ -1513,9 +1545,7 @@ final class HudMonochromeTextField: NSView, NSTextFieldDelegate {
         height: CGFloat = 34
     ) {
         self.palette = palette
-        self.inputFont = monospaced
-            ? NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-            : NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        self.inputFont = HudUiFactory.uiFont(size: 12.5, weight: .regular, monospaced: monospaced)
         super.init(frame: .zero)
 
         wantsLayer = true

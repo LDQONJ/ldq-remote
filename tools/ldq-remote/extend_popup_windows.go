@@ -872,7 +872,16 @@ func (c *extendCascadeController) paintPane(hwnd windows.Handle) {
 	isSub, items, hoverIdx, activeCat, scale := c.paneState(hwnd)
 	rects := cascadeItemRects(items, w, scale)
 
-	facePtr, _ := windows.UTF16PtrFromString("Microsoft YaHei UI")
+	face := "Microsoft YaHei UI"
+	if c != nil && c.app != nil {
+		if custom := c.app.GetUIFont(); custom != "" {
+			face = custom
+		}
+	}
+	facePtr, err := windows.UTF16PtrFromString(face)
+	if err != nil {
+		facePtr, _ = windows.UTF16PtrFromString("Microsoft YaHei UI")
+	}
 	fontPx := int32(math.Round(15 * scale))
 	if fontPx < 12 {
 		fontPx = 12

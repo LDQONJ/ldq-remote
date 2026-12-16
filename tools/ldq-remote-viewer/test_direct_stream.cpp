@@ -3727,6 +3727,55 @@ void testMultiDisplayProtocolAndHud() {
   if (SUCCEEDED(hrCo)) ::CoUninitialize();
 }
 
+void testUiFontProtocolAndHud() {
+  ViewerConfig cfg;
+  assert(parseViewerConfigJson(
+      R"({"ctrlAddr":"127.0.0.1:1234","uiFont":"  \"PingFang SC\";{} ","themeMode":"light","lightTheme":true})",
+      cfg));
+  assert(cfg.uiFont == "PingFang SC");
+
+  ControlMessage setFontMsg;
+  assert(parseControlMessageJson(R"({"cmd":"set_font","uiFont":"  MiSans  "})", setFontMsg));
+  assert(setFontMsg.cmd == "set_font");
+  assert(setFontMsg.hasUiFont);
+  assert(setFontMsg.uiFont == "MiSans");
+
+  ControlMessage resetStatsMsg;
+  assert(parseControlMessageJson(R"({"cmd":"stats","connected":true,"uiFont":""})", resetStatsMsg));
+  assert(resetStatsMsg.telemetry.hasUiFont);
+  assert(resetStatsMsg.telemetry.uiFont.empty());
+
+  HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = ::DefWindowProcW;
+  wc.hInstance = hInst;
+  wc.lpszClassName = L"LdqUiFontHudTestWnd";
+  ::RegisterClassExW(&wc);
+  HWND owner = ::CreateWindowExW(
+      0, wc.lpszClassName, L"font-test", WS_OVERLAPPEDWINDOW,
+      100, 100, 800, 600, nullptr, nullptr, hInst, nullptr);
+  assert(owner != nullptr);
+
+  HudOverlay hud;
+  assert(hud.create(owner, hInst, HudCallbacks{}));
+  hud.setUiFont("Microsoft YaHei UI");
+  assert(hud.uiFontForTest() == "Microsoft YaHei UI");
+  ViewerTelemetry tm;
+  tm.connected = true;
+  cfg.uiFont = "PingFang SC";
+  hud.updateState(cfg, tm, 800, 600, true, false, false, false, "");
+  assert(hud.uiFontForTest() == "PingFang SC");
+  hud.openControlPanel();
+  hud.setUiFont("");
+  assert(hud.uiFontForTest().empty());
+  hud.destroy();
+  ::DestroyWindow(owner);
+  ::UnregisterClassW(wc.lpszClassName, hInst);
+  if (SUCCEEDED(hrCo)) ::CoUninitialize();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3766,6 +3815,7 @@ int main(int argc, char** argv) {
     testNetworkChannelConfigHudAndJson();
     testViewOnlyHudAndInputBlocking();
     testMultiDisplayProtocolAndHud();
+    testUiFontProtocolAndHud();
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

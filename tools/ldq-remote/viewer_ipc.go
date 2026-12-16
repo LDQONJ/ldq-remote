@@ -71,6 +71,7 @@ type viewerInitPayload struct {
 	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
 	ThemeMode           string                           `json:"themeMode,omitempty"`
 	LightTheme          bool                     `json:"lightTheme"`
+	UiFont              string                   `json:"uiFont,omitempty"`
 	PortForwards        []tunnel.PortForwardRule `json:"portForwards,omitempty"`
 }
 
@@ -123,6 +124,7 @@ type viewerStatsPayload struct {
 	ReverseForwardUnsupported bool                           `json:"reverseForwardUnsupported,omitempty"`
 	ThemeMode                 string                         `json:"themeMode,omitempty"`
 	LightTheme                *bool                          `json:"lightTheme,omitempty"`
+	UiFont                    *string                        `json:"uiFont,omitempty"`
 }
 
 type viewerInboundCmd struct {
@@ -429,12 +431,15 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 	}
 	var themeMode string
 	var lightTheme *bool
+	var uiFont *string
 	var poolEntries []viewerRelayPoolEntry
 	if b.app != nil {
 		m := b.app.GetUITheme()
 		lt := b.app.ResolveEffectiveIsLightTheme(m)
+		uf := b.app.GetUIFont()
 		themeMode = m
 		lightTheme = &lt
+		uiFont = &uf
 		poolEntries = b.app.viewerRelayPoolEntries()
 	}
 	if poolEntries == nil {
@@ -481,6 +486,7 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 		ReverseForwardUnsupported: view.ReverseForwardUnsupported,
 		ThemeMode:                 themeMode,
 		LightTheme:                lightTheme,
+		UiFont:                    uiFont,
 	})
 }
 
@@ -544,6 +550,13 @@ func (b *viewerSessionBridge) SendTheme(mode string, isLight bool) {
 	})
 }
 
+func (b *viewerSessionBridge) SendFont(family string) {
+	b.sendJSON(map[string]any{
+		"cmd":    "set_font",
+		"uiFont": normalizeUIFontFamily(family),
+	})
+}
+
 func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 	b.sendJSON(map[string]any{
 		"cmd":                   "stream_config",
@@ -604,6 +617,10 @@ func buildViewerInitPayloadWithTheme(profile RemoteHostProfile, targetHost strin
 }
 
 func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken, themeMode string, lightTheme bool, pool []viewerRelayPoolEntry) viewerInitPayload {
+	return buildViewerInitPayloadWithPrefsAndPool(profile, targetHost, targetPort, ctrlAddr, ctrlToken, themeMode, lightTheme, "", pool)
+}
+
+func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHost string, targetPort int, ctrlAddr, ctrlToken, themeMode string, lightTheme bool, uiFont string, pool []viewerRelayPoolEntry) viewerInitPayload {
 	cleanHost := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(targetHost, "["), "]"))
 	if targetPort <= 0 || targetPort > 65535 {
 		if profile.SessionProtocol == SessionProtocolDirectStream {
@@ -665,6 +682,7 @@ func buildViewerInitPayloadWithThemeAndPool(profile RemoteHostProfile, targetHos
 		DisplayOverrides:    cloneDisplayOverrides(profile.DisplayOverrides),
 		ThemeMode:           normalizeUIThemeMode(themeMode),
 		LightTheme:          lightTheme,
+		UiFont:              normalizeUIFontFamily(uiFont),
 		PortForwards:        tunnel.NormalizePortForwardRules(profile.PortForwards),
 	}
 }
@@ -688,13 +706,15 @@ func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostPr
 
 	themeMode := uiThemeDark
 	isLight := false
+	uiFont := ""
 	var poolEntries []viewerRelayPoolEntry
 	if app != nil {
 		themeMode = app.GetUITheme()
 		isLight = app.ResolveEffectiveIsLightTheme(themeMode)
+		uiFont = app.GetUIFont()
 		poolEntries = app.viewerRelayPoolEntries()
 	}
-	payload := buildViewerInitPayloadWithThemeAndPool(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight, poolEntries)
+	payload := buildViewerInitPayloadWithPrefsAndPool(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight, uiFont, poolEntries)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		bridge.Close()
