@@ -3767,7 +3767,25 @@ void testUiFontProtocolAndHud() {
   cfg.uiFont = "PingFang SC";
   hud.updateState(cfg, tm, 800, 600, true, false, false, false, "");
   assert(hud.uiFontForTest() == "PingFang SC");
+  hud.setUiFont("PingFang SC");
+  assert(hud.uiFontForTest() == "PingFang SC");
+  cfg.relayPool = {
+      {"r1", "阿里云香港", "relay-hk3.ldqio.com:34880", true},
+      {"r2", "AWS 新加坡", "relay-sg2.ldqio.com:34880", true},
+      {"r3", "LDQ免费P2P节点-1", "p2p-1.ldqio.com:34880", true},
+  };
+  cfg.relayPoolIds = {};
+  hud.updateState(cfg, tm, 800, 600, true, false, false, false, "");
   hud.openControlPanel();
+  hud.setActiveTab(3);
+  assert(hud.clickPanelItemForTest(L"协议与通道参数"));
+  const int awsUnselectedW = hud.panelHitWidthForTest(L"AWS 新加坡");
+  assert(awsUnselectedW > 0);
+  assert(!hud.isPanelItemSelectedForTest(L"AWS 新加坡"));
+  assert(hud.clickPanelItemForTest(L"AWS 新加坡"));
+  assert(hud.isPanelItemSelectedForTest(L"AWS 新加坡"));
+  assert(hud.panelHitWidthForTest(L"AWS 新加坡") == awsUnselectedW);
+
   hud.setUiFont("");
   assert(hud.uiFontForTest().empty());
   hud.destroy();

@@ -160,6 +160,12 @@ class HudOverlay {
     }
     return {};
   }
+  int panelHitWidthForTest(const std::wstring& exactLabel) const {
+    for (const auto& item : panelHits_) {
+      if (item.label == exactLabel) return item.rc.right - item.rc.left;
+    }
+    return 0;
+  }
   bool clickPanelItemForTest(const std::wstring& exactLabel);
   bool clickPanelItemAtFractionForTest(const std::wstring& exactLabel, float frac);
   const std::vector<HudLine>& netHudLines() const { return netHudLines_; }

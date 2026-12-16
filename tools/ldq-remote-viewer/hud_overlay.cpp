@@ -1868,7 +1868,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   }
 
   // --- Scrollable Content ---
-  auto fmtChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  // Measure chip labels using the selected (SemiBold 12px) weight so toggling
+  // selection never shifts chip widths or triggers ellipsis truncation.
+  auto fmtChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
   auto fmtTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
   auto fmtSubSingle = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
   auto fmtSubWrapPanel = createTextFormat(
@@ -3067,7 +3069,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             for (const auto& entry : cfg_.relayPool) {
               bool sel = (std::find(draftRelayPoolIds_.begin(), draftRelayPoolIds_.end(), entry.id) != draftRelayPoolIds_.end());
               std::wstring wName = utf8ToWide(entry.name.empty() ? entry.addr : entry.name);
-              int cw = measureTextPxDWrite((sel ? L"✓ " : L"+ ") + wName, fmtChip.Get()) + scalePx(22, dpi);
+              const int chromeW = scalePx(9, dpi) + scalePx(12, dpi) + scalePx(4, dpi) + scalePx(9, dpi);
+              int cw = chromeW + measureTextPxDWrite(wName, fmtChip.Get()) + scalePx(2, dpi);
               if (rx + cw > inRight && rx > inLeft) {
                 rx = inLeft;
                 innerY += rChipH + rGap;
@@ -4296,10 +4299,14 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
   auto fSub = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_NORMAL, true);
   auto fMetricVal = createTextFormat(static_cast<float>(scalePx(14, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
   auto fTag = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  auto fChip = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
+  auto fChipBold = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true);
 
   auto fTagRight = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_TRAILING);
   auto fSecCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER);
   auto fBodyCentered = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fChipCentered = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+  auto fChipBoldCentered = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_SEMI_BOLD, true, DWRITE_TEXT_ALIGNMENT_CENTER);
   auto fTagCentered = createTextFormat(static_cast<float>(scalePx(11, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true, DWRITE_TEXT_ALIGNMENT_CENTER);
   auto fSubWrap = createTextFormat(
       static_cast<float>(scalePx(11, dpi)),
@@ -4630,11 +4637,12 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         std::wstring prefix = item.selected ? L"✓" : L"+";
         float px = rc.left + static_cast<float>(scalePx(9, dpi));
         float pw = static_cast<float>(scalePx(12, dpi));
-        drawTextD2D(rt, prefix, D2D1::RectF(px, rc.top, px + pw, rc.bottom), fSecCentered.Get(),
+        drawTextD2D(rt, prefix, D2D1::RectF(px, rc.top, px + pw, rc.bottom),
+                    item.selected ? fChipBoldCentered.Get() : fChipCentered.Get(),
                     item.selected ? th.statusSuccess : th.textMuted);
         D2D1_RECT_F txtRc{px + pw + static_cast<float>(scalePx(4, dpi)), rc.top,
-                          rc.right - static_cast<float>(scalePx(8, dpi)), rc.bottom};
-        drawTextD2D(rt, item.label, txtRc, item.selected ? fSecCentered.Get() : fTag.Get(),
+                          rc.right - static_cast<float>(scalePx(9, dpi)), rc.bottom};
+        drawTextD2D(rt, item.label, txtRc, item.selected ? fChipBold.Get() : fChip.Get(),
                     item.selected ? th.textPrimary : th.textSecondary);
         break;
       }
@@ -4643,7 +4651,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         D2D1_COLOR_F fg = item.selected ? th.accentOnPrimary : (hover ? th.textPrimary : th.textSecondary);
         D2D1_COLOR_F bd = item.selected ? th.accentPrimary : (hover ? th.borderStrong : th.hairlineBorder);
         fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(8, dpi)), bg, bd, 1.0f);
-        drawTextD2D(rt, item.label, rc, item.selected ? fSecCentered.Get() : fTagCentered.Get(), fg);
+        drawTextD2D(rt, item.label, rc, item.selected ? fChipBoldCentered.Get() : fChipCentered.Get(), fg);
         break;
       }
       case HitItem::Style::ROUTE_CHIP: {
