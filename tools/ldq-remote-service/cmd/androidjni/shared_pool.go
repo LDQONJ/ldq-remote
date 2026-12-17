@@ -557,6 +557,7 @@ func upgradeAndroidStandbySlotToP2P(slot *jniSharedSlot, recRoute, recAddr strin
 		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
 		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch,
 		IdleStandby:             true,
+		DeferForwardHubAttach:   true,
 		PunchTimeout:            timeout,
 		MaxTotalTimeout:         12 * time.Second,
 		IdentityDir:             req.IdentityDir,

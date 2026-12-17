@@ -189,4 +189,49 @@ class IdleTunnelPrewarmSchedulerTest {
       scope.cancel()
     }
   }
+
+  @Test
+  fun skipsPrewarmAndTearsDownStandbyWhenScreenLockedOrNonInteractive() {
+    val dialCount = AtomicInteger(0)
+    val standbyClosedCount = AtomicInteger(0)
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true,"fingerprint":""}"""
+      override fun startJson(configJson: String): String {
+        dialCount.incrementAndGet()
+        return """{"ok":true,"handle":0}"""
+      }
+      override fun getStatusJson(handle: Long): String = """{"connected":true}"""
+      override fun stop(handle: Long) = Unit
+      override fun closeStandbyTunnels() {
+        standbyClosedCount.incrementAndGet()
+      }
+    }
+
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    try {
+      val scheduler = IdleTunnelPrewarmScheduler(
+        tunnelManager = TunnelClientManager(
+          bridge = bridge,
+          wifiHintJsonProvider = { "{}" },
+          vpnHintJsonProvider = { "{}" },
+          overlayDiscoveryEnabledProvider = { false },
+        ),
+        scope = scope,
+        isScreenInteractive = { false },
+        breatherMs = 5L,
+      )
+      val p = sampleProfile("p-lock", "room-lock", TransportMode.P2P_FIRST)
+      val statuses = mapOf(p.id to HostProbeStatus(profileId = p.id, online = true, probed = true))
+
+      scheduler.onHostStatusesUpdated(listOf(p), statuses, "/tmp/id")
+      Thread.sleep(80L)
+
+      assertEquals("must NOT prewarm when screen is locked or non-interactive", 0, dialCount.get())
+      assertEquals("must tear down any standby tunnels when locked/non-interactive", 1, standbyClosedCount.get())
+    } finally {
+      scope.cancel()
+    }
+  }
 }

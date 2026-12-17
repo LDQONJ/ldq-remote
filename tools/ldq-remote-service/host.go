@@ -161,7 +161,7 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
-	activeServiceConns         map[*quic.Conn]struct{}
+	activeServiceConns         map[*quic.Conn]int
 	extendConns                map[*quic.Conn]bool
 	fwdConns                   map[*quic.Conn]*hostForwardConn
 	filePeersMu                sync.Mutex
@@ -209,8 +209,7 @@ type HostService struct {
 	regFirstDone       bool
 	healthMu           sync.Mutex
 	lastObservedPub    map[string]string
-	lastJoinSig        string
-	lastJoinLogAt      time.Time
+	lastJoinLogs       map[string]joinLogRecord
 	punchBurstsMu      sync.Mutex
 	punchBursts        map[string]time.Time
 	aggPunchMu          sync.Mutex
@@ -458,7 +457,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		lanPairPortBound:   0,
 		overlaySlots:       make(map[string]*hostOverlaySlot),
 		activeConns:        make(map[*quic.Conn]string),
-		activeServiceConns: make(map[*quic.Conn]struct{}),
+		activeServiceConns: make(map[*quic.Conn]int),
 		extendConns:        make(map[*quic.Conn]bool),
 		fwdConns:           make(map[*quic.Conn]*hostForwardConn),
 		ctrlSessions:       make(map[string]*hostControlSession),
@@ -544,6 +543,11 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	return svc, nil
 }
 
+type joinLogRecord struct {
+	sig string
+	at  time.Time
+}
+
 func (h *HostService) currentTransport() *dualStackTransport {
 	if h == nil {
 		return nil
@@ -564,16 +568,51 @@ func (h *HostService) hasActiveConns() bool {
 	return n > 0
 }
 
-func (h *HostService) markServiceConnActive(conn *quic.Conn) {
+func (h *HostService) acquireServiceConnActive(conn *quic.Conn) func() {
 	if h == nil || conn == nil {
-		return
+		return func() {}
 	}
 	h.activeConnsMu.Lock()
 	if h.activeServiceConns == nil {
-		h.activeServiceConns = make(map[*quic.Conn]struct{})
+		h.activeServiceConns = make(map[*quic.Conn]int)
 	}
-	h.activeServiceConns[conn] = struct{}{}
+	h.activeServiceConns[conn]++
 	h.activeConnsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.activeConnsMu.Lock()
+			if h.activeServiceConns != nil {
+				if cur := h.activeServiceConns[conn]; cur <= 1 {
+					delete(h.activeServiceConns, conn)
+				} else {
+					h.activeServiceConns[conn] = cur - 1
+				}
+			}
+			h.activeConnsMu.Unlock()
+		})
+	}
+}
+
+func (h *HostService) hasHealthyDirectConnForPeer(peerFP string) bool {
+	if h == nil {
+		return false
+	}
+	norm := NormalizeFingerprint(peerFP)
+	if norm == "" {
+		return false
+	}
+	h.activeConnsMu.Lock()
+	defer h.activeConnsMu.Unlock()
+	for conn, fp := range h.activeConns {
+		if conn == nil || fp != norm || conn.Context().Err() != nil {
+			continue
+		}
+		if !h.isServerAddr(conn.RemoteAddr()) {
+			return true
+		}
+	}
+	return false
 }
 
 // ActiveServiceConnCount returns the number of peer QUIC connections currently
@@ -3252,19 +3291,25 @@ func (h *HostService) Run(ctx context.Context) error {
 					log.Printf("[host] 忽略未在白名单内的控制端打洞请求 (fp=%s)", ShortFingerprint(pkt.PeerFP))
 					return
 				}
-				sig := fmt.Sprintf("%s|%s|%s|%d|%v", pkt.PeerPublic, pkt.PeerFP, pkt.Mode, len(pkt.Candidates), pkt.Type == MsgPairPeerInfo)
+				normPeer := NormalizeFingerprint(pkt.PeerFP)
+				sig := fmt.Sprintf("%s|%s|%d|%v", pkt.PeerPublic, pkt.Mode, len(pkt.Candidates), pkt.Type == MsgPairPeerInfo)
+				logKey := normPeer + "|" + fam
 				h.healthMu.Lock()
-				shouldLogJoin := sig != h.lastJoinSig || time.Since(h.lastJoinLogAt) >= 60*time.Second
+				if h.lastJoinLogs == nil {
+					h.lastJoinLogs = make(map[string]joinLogRecord)
+				}
+				prevJoinLog := h.lastJoinLogs[logKey]
+				shouldLogJoin := sig != prevJoinLog.sig || time.Since(prevJoinLog.at) >= 60*time.Second
 				if shouldLogJoin {
-					h.lastJoinSig = sig
-					h.lastJoinLogAt = time.Now()
+					h.lastJoinLogs[logKey] = joinLogRecord{sig: sig, at: time.Now()}
 				}
 				h.healthMu.Unlock()
 				if shouldLogJoin {
 					log.Printf("[host] 收到控制端信令加入: peer=%s fp=%s mode=%s cands=%d pair=%v",
 						pkt.PeerPublic, ShortFingerprint(pkt.PeerFP), pkt.Mode, len(pkt.Candidates), pkt.Type == MsgPairPeerInfo)
 				}
-				if !h.ignorePunch && pkt.Mode != ModeRelay {
+				skipPunchForHealthyDirect := pkt.Type != MsgPairPeerInfo && h.hasHealthyDirectConnForPeer(normPeer)
+				if !h.ignorePunch && pkt.Mode != ModeRelay && !skipPunchForHealthyDirect {
 					if peerAllowed {
 						go h.sendHostNATCoordReply(pkt.PeerFP, "", h.cfg.Token)
 					} else if pairingOpen {
@@ -3294,6 +3339,9 @@ func (h *HostService) Run(ctx context.Context) error {
 						rawPeerPubs = append(rawPeerPubs, pkt.PeerPublic)
 					}
 					h.recordClientPublicAddrs(pkt.PeerFP, rawPeerPubs...)
+					if skipPunchForHealthyDirect {
+						return
+					}
 
 					var punchTargets []*net.UDPAddr
 					seenPunch := make(map[string]bool)
@@ -5965,7 +6013,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
 			return
 		}
-		h.markServiceConnActive(conn)
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
 		hostFwd.handleControlStream(stream)
 		return
 	}
@@ -5977,7 +6026,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			log.Printf("[host] ⛔ 拒绝未允许闲时端口转发设备的 TCP 转发流: fp=%s", ShortFingerprint(clientFP))
 			return
 		}
-		h.markServiceConnActive(conn)
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
 		h.handleForwardTCPStream(stream)
 		return
 	}
@@ -5990,7 +6040,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			h.hostFileHub.RejectPermissionDeniedControlStream(stream, idleAccessDeniedErrMsg)
 			return
 		}
-		h.markServiceConnActive(conn)
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
 		h.hostFileHub.HandleControlStream(stream)
 		return
 	}
@@ -6003,7 +6054,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 			h.hostFileHub.RejectPermissionDeniedDataStream(stream, idleAccessDeniedErrMsg)
 			return
 		}
-		h.markServiceConnActive(conn)
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
 		h.hostFileHub.HandleDataStream(stream)
 		return
 	}
@@ -6017,7 +6069,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, true, stype == streamTypeStreamCtrlMedia) {
 			return
 		}
-		h.markServiceConnActive(conn)
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
 		var initLossHintPct float64
 		var useMedia bool
 		var mediaCipher *mediaCipher
@@ -6311,6 +6364,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 	if filePeer != nil {
 		filePeer.remoteControl.Store(true)
 	}
+	releaseSvc := h.acquireServiceConnActive(conn)
+	defer releaseSvc()
 	byName, _ := h.resolveClientDisplayMeta(clientFP)
 	h.terminateOtherControlSessions(clientFP, byName)
 	rdpCancel := func() {

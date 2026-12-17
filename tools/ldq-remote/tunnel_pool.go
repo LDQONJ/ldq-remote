@@ -1153,6 +1153,7 @@ func (a *App) runOneSerialPrewarm(parentCtx context.Context, profileID string) {
 	dialCfg := buildClientTunnelConfig(enriched, stateDir, "", "", "127.0.0.1:0")
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profileID)
 	dialCfg.IdleStandby = true
+	dialCfg.DeferForwardHubAttach = true
 	dialCfg.MaxTotalTimeout = 18 * time.Second
 
 	log.Printf("[tunnel-pool] 🔥 后台串行预打洞建连开始: profile=%s name=%q mode=%s", profileID, enriched.Name, enriched.TransportMode)

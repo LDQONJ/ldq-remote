@@ -1,5 +1,6 @@
 package com.ldq.rdp.tunnel
 
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -267,7 +268,8 @@ object IdleTunnelPrewarmer {
       } else {
         runCatching {
           val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-          pm?.isInteractive != false
+          val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+          (pm?.isInteractive != false) && (km?.isKeyguardLocked != true)
         }.getOrDefault(true)
       }
     }

@@ -1020,6 +1020,24 @@ func (h *PortForwardHub) AttachSession(sess *ClientSession) {
 	h.notifyChange()
 }
 
+func (h *PortForwardHub) IsAttachedTo(sess *ClientSession) bool {
+	if h == nil || sess == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.closed && h.sess == sess
+}
+
+func hasEnabledPortForwardRule(rules []PortForwardRule) bool {
+	for _, r := range rules {
+		if r.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *PortForwardHub) DetachSession(sess *ClientSession) {
 	if h == nil || sess == nil {
 		return

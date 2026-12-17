@@ -501,6 +501,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
 		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
 		IdleStandby:             req.IdleStandby,
+		DeferForwardHubAttach:   req.IdleStandby && len(req.PortForwards) == 0,
 		PunchTimeout:            timeout,
 		DialTimeout:             dialTimeout,
 		MaxTotalTimeout:         maxTotalTimeout,

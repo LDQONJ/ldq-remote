@@ -91,6 +91,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import android.graphics.BitmapFactory
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -901,10 +902,15 @@ fun HomeScreen(
     reloadCachedWallpapers(profiles)
   }
 
-  LaunchedEffect(profiles.map { "${it.id}:${it.transportMode}:${it.host}:${it.port}:${it.tunnelServer}:${it.relayServers}:${it.tunnelRoom}" }) {
-    while (true) {
-      triggerProbeAndWallpaperSync(profiles, forceImmediate = false)
-      delay(15_000L)
+  LaunchedEffect(
+    lifecycleOwner,
+    profiles.map { "${it.id}:${it.transportMode}:${it.host}:${it.port}:${it.tunnelServer}:${it.relayServers}:${it.tunnelRoom}" },
+  ) {
+    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+      while (true) {
+        triggerProbeAndWallpaperSync(profiles, forceImmediate = false)
+        delay(15_000L)
+      }
     }
   }
 

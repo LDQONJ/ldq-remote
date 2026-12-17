@@ -2867,7 +2867,7 @@ havePeer:
 	go sess.acceptIncomingStreamsLoop(ctx)
 	go sess.routeMonitorLoop(ctx)
 	go sess.aggressiveUpgradeLoop(ctx)
-	if !cfg.DeferForwardHubAttach {
+	if !cfg.DeferForwardHubAttach && (!cfg.IdleStandby || cfg.ForwardHub != nil || hasEnabledPortForwardRule(cfg.PortForwardRules)) {
 		fwdHub.AttachSession(sess)
 	}
 	if !cfg.DeferFileHubAttach {
@@ -3081,11 +3081,18 @@ func (s *ClientSession) routeMonitorLoop(ctx context.Context) {
 
 	lastJoinAt := time.Now()
 	const (
-		activeProbeInterval = 3 * time.Second
-		activeJoinInterval  = 18 * time.Second
-		idleProbeInterval   = 30 * time.Second
-		idleJoinInterval    = 45 * time.Second
+		activeProbeInterval     = 3 * time.Second
+		activeJoinInterval      = 18 * time.Second
+		idleRelayProbeInterval  = 30 * time.Second
+		idleDirectProbeInterval = 90 * time.Second
+		idleRelayJoinInterval   = 90 * time.Second
 	)
+	isOnDirectRoute := func() bool {
+		s.mu.Lock()
+		r := s.activeRoute
+		s.mu.Unlock()
+		return r != "" && !isRelayRoute(r)
+	}
 	resetTimer := func(d time.Duration) {
 		if !timer.Stop() {
 			select {
@@ -3102,7 +3109,11 @@ func (s *ClientSession) routeMonitorLoop(ctx context.Context) {
 			return
 		case <-s.idleNotifyCh:
 			if s.idleStandby.Load() {
-				resetTimer(idleProbeInterval)
+				if isOnDirectRoute() {
+					resetTimer(idleDirectProbeInterval)
+				} else {
+					resetTimer(idleRelayProbeInterval)
+				}
 			} else {
 				// Immediately resume active probing on promotion from idle standby.
 				if time.Since(lastJoinAt) >= activeJoinInterval {
@@ -3114,18 +3125,26 @@ func (s *ClientSession) routeMonitorLoop(ctx context.Context) {
 			}
 		case <-timer.C:
 			idle := s.idleStandby.Load()
-			joinEvery := activeJoinInterval
-			nextInterval := activeProbeInterval
 			if idle {
-				joinEvery = idleJoinInterval
-				nextInterval = idleProbeInterval
+				if isOnDirectRoute() {
+					s.probeAlternativeRoutes(ctx)
+					resetTimer(idleDirectProbeInterval)
+					continue
+				}
+				if time.Since(lastJoinAt) >= idleRelayJoinInterval {
+					s.sendKeepaliveJoin()
+					lastJoinAt = time.Now()
+				}
+				s.probeAlternativeRoutes(ctx)
+				resetTimer(idleRelayProbeInterval)
+				continue
 			}
-			if time.Since(lastJoinAt) >= joinEvery {
+			if time.Since(lastJoinAt) >= activeJoinInterval {
 				s.sendKeepaliveJoin()
 				lastJoinAt = time.Now()
 			}
 			s.probeAlternativeRoutes(ctx)
-			resetTimer(nextInterval)
+			resetTimer(activeProbeInterval)
 		}
 	}
 }
@@ -4378,6 +4397,11 @@ func (s *ClientSession) SetPortForwardRules(rules []PortForwardRule) ([]PortForw
 	if err := hub.SetRules(rules); err != nil {
 		return hub.Statuses(), err
 	}
+	if len(rules) == 0 {
+		hub.DetachSession(s)
+	} else if hasEnabledPortForwardRule(rules) && !hub.IsAttachedTo(s) {
+		hub.AttachSession(s)
+	}
 	return hub.Statuses(), nil
 }
 
@@ -4829,7 +4853,7 @@ func finishPrePunchedSession(
 	go sess.routeMonitorLoop(ctx)
 	go sess.aggressiveUpgradeLoop(ctx)
 	go sess.sendKeepaliveJoin()
-	if !cfg.DeferForwardHubAttach {
+	if !cfg.DeferForwardHubAttach && (!cfg.IdleStandby || cfg.ForwardHub != nil || hasEnabledPortForwardRule(cfg.PortForwardRules)) {
 		fwdHub.AttachSession(sess)
 	}
 	if !cfg.DeferFileHubAttach {
