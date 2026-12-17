@@ -3013,10 +3013,6 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
     showToast("对方未允许你控制此设备", true);
     return;
   }
-  if (isProfileIdleAccessDenied(p, st, isActiveHost)) {
-    showToast("对方未开启“允许未远控本机时查看文件或转发端口”", true);
-    return;
-  }
 
   const runAction = async () => {
     opts.onBusyChange?.(true);

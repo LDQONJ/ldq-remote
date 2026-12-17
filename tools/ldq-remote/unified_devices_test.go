@@ -189,6 +189,14 @@ func TestDesktopIdleAccessDeniedBlocksStandaloneFileAndPortForward(t *testing.T)
 	if !app.isProfileIdleAccessDenied(profileID) {
 		t.Fatalf("expected isProfileIdleAccessDenied=true")
 	}
+	dialReached := false
+	app.clientDialFn = func(ctx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+		dialReached = true
+		return nil, fmt.Errorf("mock dial reached for allowed remote control")
+	}
+	if _, cErr := app.ConnectRemoteHost(profileID); cErr == nil || !dialReached {
+		t.Fatalf("expected ConnectRemoteHost not blocked by idleAccessDenied (dialReached=%v, err=%v)", dialReached, cErr)
+	}
 	if _, fErr := app.ConnectRemoteFileTransfer(profileID); fErr == nil || !strings.Contains(fErr.Error(), "允许未远控本机时查看文件或转发端口") {
 		t.Fatalf("expected ConnectRemoteFileTransfer blocked by idleAccessDenied, got %v", fErr)
 	}

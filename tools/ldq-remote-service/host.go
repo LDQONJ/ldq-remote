@@ -1819,7 +1819,14 @@ func (h *HostService) unregisterControlSession(sid string) {
 	h.ctrlSessionsMu.Unlock()
 	if existed {
 		if normFP != "" && !h.canAccessFileOrPortForPeer(normFP) {
-			h.enforceIdleAccessPolicyForPeer(normFP)
+			// Allow a brief Make-Before-Break grace window so route switching (e.g. Relay -> P2P)
+			// can register the replacement control stream before non-RC tunnels are closed.
+			time.AfterFunc(500*time.Millisecond, func() {
+				if h.isClosed() || h.canAccessFileOrPortForPeer(normFP) {
+					return
+				}
+				h.enforceIdleAccessPolicyForPeer(normFP)
+			})
 		}
 		h.notifyRegisterStatusUpdate()
 	}
