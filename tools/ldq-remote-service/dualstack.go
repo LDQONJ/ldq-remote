@@ -331,7 +331,7 @@ func isSameLANIPWithSnapshot(ip net.IP, localV6Prefixes [][8]byte, ovSnap Overla
 		if v6IP.IsLoopback() || v6IP.IsLinkLocalUnicast() {
 			return true
 		}
-		if v6IP.IsPrivate() && !isTailscaleULA(v6IP) {
+		if v6IP.IsPrivate() && !isTailscaleULA(v6IP) && !isFakeIPRange(v6IP) {
 			return true
 		}
 		return ipv6HasSame64Prefix(v6IP, localV6Prefixes)

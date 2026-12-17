@@ -124,6 +124,7 @@ func SetAndroidVpnHint(hint AndroidVpnHint) {
 		LocalIPv6s:      sanitizeVpnHintIPv6List(hint.LocalIPv6s),
 		DnsServers:      sanitizeVpnHintDnsList(hint.DnsServers),
 		HasDefaultRoute: hint.HasDefaultRoute,
+		HasFakeIp:       hint.HasFakeIp,
 	}
 	androidVpnHintMu.Lock()
 	androidVpnHint = cleaned
@@ -196,7 +197,7 @@ func sanitizeVpnHintIPv6List(raw []string) []string {
 		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
 			continue
 		}
-		if !isUniqueLocalIPv6(ip) && !isGlobalUnicastIPv6(ip) {
+		if (!isUniqueLocalIPv6(ip) && !isGlobalUnicastIPv6(ip)) || isFakeIPRange(ip) {
 			continue
 		}
 		norm := ip.String()
@@ -230,7 +231,7 @@ func sanitizeVpnHintCIDRList(raw []string) []string {
 			if p.Bits() > 0 {
 				p = netip.PrefixFrom(addr, p.Bits())
 			}
-		} else if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+		} else if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || isFakeIPRange(net.IP(addr.AsSlice())) {
 			continue
 		}
 		norm := p.String()
@@ -314,11 +315,18 @@ func netIPToNetipAddr(ip net.IP) (netip.Addr, bool) {
 }
 
 func isFakeIPRange(ip net.IP) bool {
-	v4 := ip.To4()
-	if v4 == nil {
+	if ip == nil {
 		return false
 	}
-	return v4[0] == 28 || (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19))
+	if v4 := ip.To4(); v4 != nil {
+		return v4[0] == 28 || (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19))
+	}
+	v16 := ip.To16()
+	if v16 == nil {
+		return false
+	}
+	// Clash / Mihomo / FlClash / sing-box default IPv6 TUN & Fake-IP ULA range (fdfe:dcba:9876::/48).
+	return v16[0] == 0xfd && v16[1] == 0xfe && v16[2] == 0xdc && v16[3] == 0xba && v16[4] == 0x98 && v16[5] == 0x76
 }
 
 func isCGNATRFC6598(ip net.IP) bool {
@@ -367,6 +375,9 @@ func isOverlayCandidateIP(ip net.IP) bool {
 		return isCGNATRFC6598(rawIP) || rawIP.IsPrivate()
 	}
 	rawIP := net.IP(a.AsSlice())
+	if isFakeIPRange(rawIP) {
+		return false
+	}
 	return isUniqueLocalIPv6(rawIP)
 }
 
@@ -451,11 +462,11 @@ func isReservedOverlayServiceIP(addr netip.Addr) bool {
 	if !a.IsValid() || a.IsLoopback() || a.IsMulticast() || a.IsUnspecified() || a.IsLinkLocalUnicast() {
 		return true
 	}
+	if isFakeIPRange(net.IP(a.AsSlice())) {
+		return true
+	}
 	if a.Is4() {
 		if a == netip.MustParseAddr("100.100.100.100") || a == netip.MustParseAddr("255.255.255.255") {
-			return true
-		}
-		if isFakeIPRange(net.IP(a.AsSlice())) {
 			return true
 		}
 	}
@@ -480,13 +491,19 @@ func classifyOverlayAdapter(
 	}
 	for _, d := range dnsServers {
 		u := d.Unmap()
-		if u.Is4() && isFakeIPRange(net.IP(u.AsSlice())) {
+		if isFakeIPRange(net.IP(u.AsSlice())) {
 			return InterfaceClassExcluded, ""
 		}
 	}
 	for _, p := range v4s {
 		a := p.Addr().Unmap()
-		if a.Is4() && isFakeIPRange(net.IP(a.AsSlice())) {
+		if isFakeIPRange(net.IP(a.AsSlice())) {
+			return InterfaceClassExcluded, ""
+		}
+	}
+	for _, p := range v6s {
+		a := p.Addr().Unmap()
+		if isFakeIPRange(net.IP(a.AsSlice())) {
 			return InterfaceClassExcluded, ""
 		}
 	}
@@ -495,7 +512,7 @@ func classifyOverlayAdapter(
 			continue
 		}
 		a := r.Prefix.Addr().Unmap()
-		if a.Is4() && isFakeIPRange(net.IP(a.AsSlice())) {
+		if isFakeIPRange(net.IP(a.AsSlice())) {
 			return InterfaceClassExcluded, ""
 		}
 	}
@@ -825,7 +842,7 @@ func RecordOverlayActivePeer(ip net.IP) {
 	if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
 		return
 	}
-	if a.Is4() && isReservedOverlayServiceIP(a) {
+	if isReservedOverlayServiceIP(a) {
 		return
 	}
 	bucket := overlayCacheBucketKey(a)
@@ -1304,7 +1321,7 @@ func normalizeHintIPs(raw []string, maxCount int, allowGlobalUnicast bool) []str
 		allowed := isOverlayCandidateIP(rawIP) || (a.IsLoopback() && hasOverlaySnapshotTestHook())
 		if !allowed && allowGlobalUnicast {
 			allowed = !a.IsLoopback() && !a.IsLinkLocalUnicast() && !a.IsLinkLocalMulticast() &&
-				!a.IsMulticast() && !a.IsUnspecified() && !(a.Is4() && (isFakeIPRange(rawIP) || rawIP.Equal(net.IPv4bcast)))
+				!a.IsMulticast() && !a.IsUnspecified() && !isFakeIPRange(rawIP) && !(a.Is4() && rawIP.Equal(net.IPv4bcast))
 		}
 		if !allowed {
 			continue

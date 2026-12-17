@@ -695,3 +695,47 @@ func TestPublicIPNeverClassifiedAsOverlayThroughVpnSplitRoutes(t *testing.T) {
 		t.Fatalf("public IPv4 must never select overlay transport pool even with AndroidNetHandle")
 	}
 }
+
+func TestFakeIPv6ProxyTunFilteredFromOverlayAndAndroidVpnHint(t *testing.T) {
+	fakeV6 := net.ParseIP("fdfe:dcba:9876::1")
+	if !isFakeIPRange(fakeV6) {
+		t.Fatalf("expected %s detected as Fake-IPv6 range", fakeV6)
+	}
+	if isOverlayCandidateIP(fakeV6) {
+		t.Fatalf("expected %s excluded from overlay candidate IPs", fakeV6)
+	}
+	if cls, _ := classifyOverlayAdapter("tun0", "Proxy TUN", true, nil, []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")}, nil, nil); cls != InterfaceClassExcluded {
+		t.Fatalf("expected proxy IPv6 TUN excluded, got %q", cls)
+	}
+	if hints := NormalizeOverlayHintIPs([]string{"fdfe:dcba:9876::1", "10.2.0.66", "fd7a:115c:a1e0::5"}, 4); len(hints) != 2 || hints[0] != "10.2.0.66" || hints[1] != "fd7a:115c:a1e0::5" {
+		t.Fatalf("expected NormalizeOverlayHintIPs to drop fdfe:dcba:9876::1, got %v", hints)
+	}
+
+	cands := buildPeerCandidates(&peerRecord{
+		locals: []string{"[fdfe:dcba:9876::1]:50001", "[fd7a:115c:a1e0::5]:50002"},
+	}, time.Now(), time.Minute)
+	for _, c := range cands {
+		if strings.Contains(c.Addr, "fdfe:dcba:9876::1") {
+			t.Fatalf("Fake-IPv6 leaked into peer candidates: %+v", c)
+		}
+	}
+
+	// SetAndroidVpnHintJson must preserve HasFakeIp and sanitizeVpnHintIPv6List must drop fdfe:dcba:9876::1.
+	defer SetAndroidVpnHint(AndroidVpnHint{})
+	if err := SetAndroidVpnHintJson(`{
+		"networkHandle": 998877,
+		"interfaceName": "tun0",
+		"localIPv4s": ["198.18.0.1"],
+		"localIPv6s": ["fdfe:dcba:9876::1"],
+		"hasFakeIp": true
+	}`); err != nil {
+		t.Fatalf("SetAndroidVpnHintJson: %v", err)
+	}
+	vh := getAndroidVpnHint()
+	if !vh.HasFakeIp {
+		t.Fatalf("expected SetAndroidVpnHint to preserve HasFakeIp=true")
+	}
+	if len(vh.LocalIPv6s) != 0 {
+		t.Fatalf("expected Fake-IPv6 stripped from AndroidVpnHint.LocalIPv6s, got %v", vh.LocalIPv6s)
+	}
+}

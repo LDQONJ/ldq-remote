@@ -487,6 +487,9 @@ object AndroidVpnNetworkHelper {
     }
 
     for (v6 in ipv6Addresses) {
+      if (isFakeIpV6(v6)) {
+        hasFakeIp = true
+      }
       if (!isUsableVpnIPv6(v6)) continue
       cleanIPv6String(v6)?.let { localIPv6s.add(it) }
     }
@@ -511,8 +514,11 @@ object AndroidVpnNetworkHelper {
           }
         }
         is Inet6Address -> {
+          if (isFakeIpV6(addr)) {
+            hasFakeIp = true
+          }
           if (route.prefixLength <= 1) continue
-          if (!isUniqueLocalV6(addr)) continue
+          if (!isUniqueLocalV6(addr) || isFakeIpV6(addr)) continue
           if (route.prefixLength == 128) {
             cleanIPv6String(addr)?.let { hostRoutes.add(it) }
           } else if (route.prefixLength in 2..127) {
@@ -533,6 +539,9 @@ object AndroidVpnNetworkHelper {
           }
         }
         is Inet6Address -> {
+          if (isFakeIpV6(dns)) {
+            hasFakeIp = true
+          }
           if (isUsableVpnIPv6(dns)) {
             cleanIPv6String(dns)?.let { dnsServers.add(it) }
           }
@@ -576,8 +585,22 @@ object AndroidVpnNetworkHelper {
     return b0 == 28 || (b0 == 198 && (b1 == 18 || b1 == 19))
   }
 
+  internal fun isFakeIpV6(ip: Inet6Address): Boolean {
+    val b = ip.address
+    // Clash / Mihomo / FlClash / sing-box default IPv6 TUN & Fake-IP ULA range (fdfe:dcba:9876::/48).
+    return (b[0].toInt() and 0xFF) == 0xFD &&
+      (b[1].toInt() and 0xFF) == 0xFE &&
+      (b[2].toInt() and 0xFF) == 0xDC &&
+      (b[3].toInt() and 0xFF) == 0xBA &&
+      (b[4].toInt() and 0xFF) == 0x98 &&
+      (b[5].toInt() and 0xFF) == 0x76
+  }
+
   internal fun isUsableVpnIPv6(ip: Inet6Address): Boolean {
     if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isMulticastAddress || ip.isAnyLocalAddress || ip.isSiteLocalAddress) {
+      return false
+    }
+    if (isFakeIpV6(ip)) {
       return false
     }
     val b = ip.address

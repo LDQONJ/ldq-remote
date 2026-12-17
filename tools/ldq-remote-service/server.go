@@ -687,7 +687,7 @@ func buildPeerCandidates(p *peerRecord, now time.Time, maxAge time.Duration) []C
 		if addrFamily(ua) == "v6" {
 			if isGlobalUnicastIPv6(ua.IP) {
 				cands = append(cands, CandidateEndpoint{Kind: RouteP2PV6, Addr: ua.String()})
-			} else if isUniqueLocalIPv6(ua.IP) {
+			} else if isUniqueLocalIPv6(ua.IP) && !isFakeIPRange(ua.IP) {
 				cands = append(cands, CandidateEndpoint{Kind: RouteOverlayV6, Addr: ua.String()})
 			}
 		} else if isFakeIPRange(ua.IP) {

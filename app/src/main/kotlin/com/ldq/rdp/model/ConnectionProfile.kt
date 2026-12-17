@@ -915,7 +915,15 @@ private fun parseNormalizedUnicastIp(raw: String, allowGlobalUnicast: Boolean): 
       addr.hostAddress
     }
     is Inet6Address -> {
-      val b0 = addr.address[0].toInt() and 0xFF
+      val b = addr.address
+      val isFakeIpV6 = (b[0].toInt() and 0xFF) == 0xFD &&
+        (b[1].toInt() and 0xFF) == 0xFE &&
+        (b[2].toInt() and 0xFF) == 0xDC &&
+        (b[3].toInt() and 0xFF) == 0xBA &&
+        (b[4].toInt() and 0xFF) == 0x98 &&
+        (b[5].toInt() and 0xFF) == 0x76
+      if (isFakeIpV6) return null
+      val b0 = b[0].toInt() and 0xFF
       val isUla = (b0 and 0xFE) == 0xFC
       if (!allowGlobalUnicast && !isUla) return null
       addr.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }

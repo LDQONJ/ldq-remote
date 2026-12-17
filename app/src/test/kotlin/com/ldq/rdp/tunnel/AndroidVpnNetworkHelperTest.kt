@@ -114,6 +114,24 @@ class AndroidVpnNetworkHelperTest {
   }
 
   @Test
+  fun dropsFakeIpV6FromVpnHintAndOverlayHints() {
+    val hint = AndroidVpnNetworkHelper.extractVpnNetworkHint(
+      networkHandle = 667788L,
+      interfaceName = "tun0",
+      ipv6Addresses = listOf(
+        InetAddress.getByName("fdfe:dcba:9876::1") as Inet6Address,
+        InetAddress.getByName("fd7a:115c:a1e0::2") as Inet6Address,
+      ),
+    )
+
+    assertTrue(hint.hasFakeIp)
+    assertEquals(listOf("fd7a:115c:a1e0:0:0:0:0:2"), hint.localIPv6s)
+
+    val norm = normalizeOverlayHintIps(listOf("fdfe:dcba:9876::1", "10.2.0.66", "fd7a:115c:a1e0::5"))
+    assertEquals(listOf("10.2.0.66", "fd7a:115c:a1e0:0:0:0:0:5"), norm)
+  }
+
+  @Test
   fun normalizesAndMergesOverlayHintIpsAndProfilePairing() {
     val norm = normalizeOverlayHintIps(
       listOf(" 100.64.0.2:34881 ", "198.18.0.5", "10.126.126.2", "fd7a:115c:a1e0::5", "127.0.0.1", "8.8.8.8", "10.0.0.1", "10.0.0.2"),

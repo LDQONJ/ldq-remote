@@ -4071,7 +4071,7 @@ func (h *HostService) collectHostAggressiveCandidates() []CandidateEndpoint {
 		if addrFamily(ua) == "v6" {
 			if isGlobalUnicastIPv6(ua.IP) || ua.IP.IsLoopback() {
 				add(RouteP2PV6, ua.String())
-			} else if isUniqueLocalIPv6(ua.IP) {
+			} else if isUniqueLocalIPv6(ua.IP) && !isFakeIPRange(ua.IP) {
 				add(RouteOverlayV6, ua.String())
 			}
 		} else if kind := classifyDirectCandidateKind("", ua); isOverlayRoute(kind) || isCGNATRFC6598(ua.IP) {
