@@ -1936,6 +1936,63 @@ public func computeRemoteImeFirstRect(_ params: RemoteImeRectParams) -> ViewerWi
     )
 }
 
+public struct ImeCompositionPillFrameParams: Equatable, Sendable {
+    public var textWidth: Double
+    public var containerWidth: Double
+    public var containerHeight: Double
+    public var avoidRectAppKit: ViewerWindowRect
+
+    public init(
+        textWidth: Double,
+        containerWidth: Double,
+        containerHeight: Double,
+        avoidRectAppKit: ViewerWindowRect
+    ) {
+        self.textWidth = textWidth
+        self.containerWidth = containerWidth
+        self.containerHeight = containerHeight
+        self.avoidRectAppKit = avoidRectAppKit
+    }
+}
+
+/// Computes the HUD top-down frame (`x, y` from top-left of container) for the local macOS IME preedit pill,
+/// matching Windows `renderImePill` / `computeAndroidImePopupLayout` while avoiding both the input field and macOS candidate bar.
+public func hudComputeImeCompositionPillRect(_ params: ImeCompositionPillFrameParams) -> ViewerWindowRect {
+    let cw = max(1.0, params.containerWidth)
+    let ch = max(1.0, params.containerHeight)
+    let margin = 10.0
+    let pillH = 32.0
+    let gap = 6.0
+    let candReserveH = 42.0
+    let maxPillW = max(120.0, cw - margin * 2.0)
+    let pillW = min(max(ceil(params.textWidth) + 14.0 + 12.0 + 4.0, 52.0), maxPillW)
+
+    let x: Double
+    if cw <= 340.0 + margin * 2.0 {
+        x = margin
+    } else {
+        x = min(max(params.avoidRectAppKit.x, margin), max(margin, cw - pillW - margin))
+    }
+
+    let rectTopY = ch - (params.avoidRectAppKit.y + params.avoidRectAppKit.height)
+    let rectBottomY = ch - params.avoidRectAppKit.y
+    let spaceBelowInView = params.avoidRectAppKit.y
+    let maxTopY = max(margin, ch - margin - pillH)
+
+    let topY: Double
+    if spaceBelowInView >= 46.0 {
+        let aboveInputY = rectTopY - gap - pillH
+        if aboveInputY >= margin {
+            topY = aboveInputY
+        } else {
+            topY = min(max(rectBottomY + candReserveH + gap, margin), maxTopY)
+        }
+    } else {
+        topY = min(max(rectTopY - candReserveH - gap - pillH, margin), maxTopY)
+    }
+    return ViewerWindowRect(x: x, y: topY, width: pillW, height: pillH)
+}
+
 public func shouldIgnoreIdleOriginCursor(
     _ pkt: DirectStreamCursorPacket,
     hadCursorUpdate: Bool,

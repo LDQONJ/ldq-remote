@@ -786,6 +786,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.shortcutInterceptor.setTempBypassed(false)
             self.syncInterceptorAndWindowSize()
         }
+        canvasView.onImeCompositionChanged = { [weak self] text, cursorOffset, avoidRect, viewSize in
+            self?.hudController.setImeComposition(
+                text: text,
+                cursorPos: cursorOffset,
+                avoidRectAppKit: avoidRect,
+                canvasSize: viewSize
+            )
+        }
 
         shortcutInterceptor.onRawKeyIntercepted = { [weak self] keyCode, isDown, isRepeat in
             self?.canvasView.handleInterceptedCGKey(keyCode: keyCode, isDown: isDown, isRepeat: isRepeat)
@@ -964,6 +972,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.remoteHostScalePercent = 0
             self.canvasView.resetRemoteCursorState()
             self.hudController.setRemoteImeShown(false)
+            self.hudController.setImeComposition(text: "", cursorPos: 0, avoidRectAppKit: ViewerWindowRect(x: 0, y: 0, width: 2, height: 20), canvasSize: .zero)
             self.hudController.setModalState(.hostUpdating(waitSec: 0, message: "更新完成后将自动重连"))
         }
         streamClient.onAwaitingConsent = { [weak self] hostName, _ in
@@ -985,6 +994,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.remoteHostScalePercent = 0
             self.canvasView.resetRemoteCursorState()
             self.hudController.setRemoteImeShown(false)
+            self.hudController.setImeComposition(text: "", cursorPos: 0, avoidRectAppKit: ViewerWindowRect(x: 0, y: 0, width: 2, height: 20), canvasSize: .zero)
             self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
         }
         streamClient.onStreamTransportDropped = { [weak self] _ in

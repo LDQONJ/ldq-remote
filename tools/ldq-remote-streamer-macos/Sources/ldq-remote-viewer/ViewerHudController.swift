@@ -160,6 +160,106 @@ private final class TransparentNetHudCanvasView: NSView {
     }
 }
 
+/// Click-through floating IME preedit pill matching Windows `renderImePill` in `hud_overlay.cpp`.
+private final class ImeCompositionPillView: NSView {
+    private static let textFont = HudUiFactory.uiFont(size: 14.0, weight: .medium)
+    private static let padLeft: CGFloat = 14.0
+    private static let padRight: CGFloat = 12.0
+
+    var text: String = "" {
+        didSet {
+            guard text != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+    var cursorUtf16Offset: Int = 0 {
+        didSet {
+            guard cursorUtf16Offset != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        _ = point
+        return nil
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        layer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        needsDisplay = true
+    }
+
+    static func measureTextWidth(_ text: String) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attrs: [NSAttributedString.Key: Any] = [.font: textFont]
+        return (text as NSString).size(withAttributes: attrs).width
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        _ = dirtyRect
+        guard !text.isEmpty else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 4, h > 4 else { return }
+
+        let bgRect = NSRect(x: 0.5, y: 0.5, width: w - 1.0, height: h - 1.0)
+        let bgPath = NSBezierPath(roundedRect: bgRect, xRadius: 8.0, yRadius: 8.0)
+        NSColor(srgbRed: 24.0 / 255.0, green: 26.0 / 255.0, blue: 33.0 / 255.0, alpha: 0.94).setFill()
+        bgPath.fill()
+        NSColor(white: 1.0, alpha: 0.18).setStroke()
+        bgPath.lineWidth = 1.0
+        bgPath.stroke()
+
+        let accentRect = NSRect(x: 7.0, y: (h - 14.0) * 0.5, width: 3.0, height: 14.0)
+        let accentPath = NSBezierPath(roundedRect: accentRect, xRadius: 1.5, yRadius: 1.5)
+        NSColor(srgbRed: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 1.0).setFill()
+        accentPath.fill()
+
+        let textMaxW = max(1.0, w - Self.padLeft - Self.padRight)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.textFont,
+            .foregroundColor: NSColor(srgbRed: 248.0 / 255.0, green: 250.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0),
+        ]
+        let nsText = text as NSString
+        let textSize = nsText.size(withAttributes: textAttrs)
+        let textY = floor((h - textSize.height) * 0.5)
+        let clipRect = NSRect(x: Self.padLeft, y: 0, width: textMaxW, height: h)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath.clip(clipRect)
+        nsText.draw(at: NSPoint(x: Self.padLeft, y: textY), withAttributes: textAttrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        let underlineY = h - 5.0
+        let linePath = NSBezierPath()
+        linePath.move(to: NSPoint(x: Self.padLeft, y: underlineY))
+        linePath.line(to: NSPoint(x: w - Self.padRight, y: underlineY))
+        linePath.lineWidth = 1.0
+        NSColor(srgbRed: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.45).setStroke()
+        linePath.stroke()
+
+        let safeOffset = min(max(cursorUtf16Offset, 0), nsText.length)
+        let prefixWidth = safeOffset > 0
+            ? nsText.substring(to: safeOffset).size(withAttributes: textAttrs).width
+            : 0.0
+        let caretX = min(max(Self.padLeft + prefixWidth, Self.padLeft), w - Self.padRight)
+        let caretH: CGFloat = 16.0
+        let caretTop = max(3.0, (h - caretH) * 0.5)
+        let caretRect = NSRect(x: caretX, y: caretTop, width: 1.5, height: caretH)
+        NSColor(srgbRed: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.95).setFill()
+        NSBezierPath(rect: caretRect).fill()
+    }
+}
+
 private final class ControlDrawerPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -351,6 +451,14 @@ final class ViewerHudController: NSObject {
     // Persistent top-level floating elements
     private var netHudView: TransparentNetHudCanvasView!
 
+    private var imeCompPillView: ImeCompositionPillView!
+    private var imeCompLeadingConstraint: NSLayoutConstraint?
+    private var imeCompTopConstraint: NSLayoutConstraint?
+    private var imeCompWidthConstraint: NSLayoutConstraint?
+    private var imeCompHeightConstraint: NSLayoutConstraint?
+    private var imeCompAvoidRectAppKit: ViewerWindowRect = ViewerWindowRect(x: 0, y: 0, width: 2, height: 20)
+    private var imeCompCanvasSize: NSSize = .zero
+
     private var controlCapsule: DraggableCapsuleView!
     private var capsuleOrbIcon: HudSvgIconView!
     private var capsuleDotView: NSView!
@@ -456,6 +564,7 @@ final class ViewerHudController: NSObject {
         overlayView.autoresizingMask = [.width, .height]
 
         buildTransparentNetHud()
+        buildImeCompositionPill()
         buildBlockingModal()
         buildControlCapsule()
         buildImeSwitchCapsule()
@@ -669,6 +778,20 @@ final class ViewerHudController: NSObject {
         updateCapsuleGeometry()
     }
 
+    func setImeComposition(
+        text: String,
+        cursorPos: Int,
+        avoidRectAppKit: ViewerWindowRect,
+        canvasSize: NSSize
+    ) {
+        guard imeCompPillView != nil else { return }
+        imeCompPillView.text = text
+        imeCompPillView.cursorUtf16Offset = cursorPos
+        imeCompAvoidRectAppKit = avoidRectAppKit
+        imeCompCanvasSize = canvasSize
+        syncImeCompositionPill()
+    }
+
     func setViewOnlyState(_ viewOnly: Bool) {
         guard isViewOnly != viewOnly else { return }
         isViewOnly = viewOnly
@@ -824,6 +947,7 @@ final class ViewerHudController: NSObject {
         refreshModalUI()
         refreshTelemetryUI()
         syncImeSwitchAppearance()
+        syncImeCompositionPill()
     }
 
     func setModalRetryFeedback(_ message: String) {
@@ -896,6 +1020,7 @@ final class ViewerHudController: NSObject {
             drawerView.isHidden = false
             controlCapsule.isHidden = true
             syncImeSwitchAppearance()
+            syncImeCompositionPill()
             installEscMonitor()
             refreshModalUI()
             delegate?.hudDidTogglePanel(open: true)
@@ -922,6 +1047,7 @@ final class ViewerHudController: NSObject {
         if canAnimate && wasDrawerVisible {
             controlCapsule.isHidden = false
             syncImeSwitchAppearance()
+            syncImeCompositionPill()
             drawerView.ignoreHitTest = true
             externalDrawerPanel?.ignoresMouseEvents = true
             drawerView.isHidden = false
@@ -934,6 +1060,7 @@ final class ViewerHudController: NSObject {
             detachExternalPanel()
             controlCapsule.isHidden = false
             syncImeSwitchAppearance()
+            syncImeCompositionPill()
         }
     }
 
@@ -1048,6 +1175,7 @@ final class ViewerHudController: NSObject {
 
     func layoutOverlaySubviews() {
         updateCapsuleGeometry()
+        syncImeCompositionPill()
         let modalW = CGFloat(hudComputeWaitModalWidth(containerWidth: Double(overlayView.bounds.width)))
         modalCardWidthConstraint?.constant = modalW
         if isPanelOpen || (panelAnimActive && panelAnimClosing) {
@@ -1069,6 +1197,55 @@ final class ViewerHudController: NSObject {
         ])
 
         netHudView = canvas
+    }
+
+    private func buildImeCompositionPill() {
+        let pill = ImeCompositionPillView()
+        pill.wantsLayer = true
+        pill.isHidden = true
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        overlayView.addSubview(pill)
+
+        let lead = pill.leadingAnchor.constraint(equalTo: overlayView.leadingAnchor, constant: 10)
+        let top = pill.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 10)
+        let w = pill.widthAnchor.constraint(equalToConstant: 80)
+        let h = pill.heightAnchor.constraint(equalToConstant: 32)
+        imeCompLeadingConstraint = lead
+        imeCompTopConstraint = top
+        imeCompWidthConstraint = w
+        imeCompHeightConstraint = h
+
+        NSLayoutConstraint.activate([lead, top, w, h])
+        imeCompPillView = pill
+    }
+
+    private func syncImeCompositionPill() {
+        guard imeCompPillView != nil else { return }
+        let waitHidden: Bool
+        if case .hidden = modalState {
+            waitHidden = true
+        } else {
+            waitHidden = false
+        }
+        let show = !imeCompPillView.text.isEmpty && !isPanelOpen && waitHidden
+        imeCompPillView.isHidden = !show
+        guard show else { return }
+
+        let cw = overlayView.bounds.width > 1 ? Double(overlayView.bounds.width) : Double(max(1, imeCompCanvasSize.width))
+        let ch = overlayView.bounds.height > 1 ? Double(overlayView.bounds.height) : Double(max(1, imeCompCanvasSize.height))
+        let textW = Double(ImeCompositionPillView.measureTextWidth(imeCompPillView.text))
+        let rc = hudComputeImeCompositionPillRect(
+            ImeCompositionPillFrameParams(
+                textWidth: textW,
+                containerWidth: cw,
+                containerHeight: ch,
+                avoidRectAppKit: imeCompAvoidRectAppKit
+            )
+        )
+        imeCompLeadingConstraint?.constant = CGFloat(rc.x)
+        imeCompTopConstraint?.constant = CGFloat(rc.y)
+        imeCompWidthConstraint?.constant = CGFloat(rc.width)
+        imeCompHeightConstraint?.constant = CGFloat(rc.height)
     }
 
     private func buildControlCapsule() {

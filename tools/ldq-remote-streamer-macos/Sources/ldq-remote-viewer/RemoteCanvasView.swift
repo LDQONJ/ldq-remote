@@ -16,6 +16,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     var onFilesDropped: (([String]) -> Void)?
     var onLocalCursorActivity: (() -> Void)?
     var onCanvasClicked: (() -> Void)?
+    var onImeCompositionChanged: ((_ text: String, _ cursorUtf16Offset: Int, _ avoidRectAppKit: ViewerWindowRect, _ viewSize: NSSize) -> Void)?
 
     // Cursor state
     private var trackingArea: NSTrackingArea?
@@ -305,6 +306,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         if remoteCaret != caret {
             remoteCaret = caret
             inputContext?.invalidateCharacterCoordinates()
+            if hasMarkedText() {
+                emitImeCompositionChanged()
+            }
         }
     }
 
@@ -428,6 +432,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
         inputContext?.discardMarkedText()
+        emitImeCompositionChanged()
         scrollAccumX = 0
         scrollAccumY = 0
         streamClient?.releaseAllHeldInputs()
@@ -709,6 +714,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
+        emitImeCompositionChanged()
 
         let text: String
         if let attr = string as? NSAttributedString {
@@ -744,6 +750,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             markedRangeStorage = NSRange(location: NSNotFound, length: 0)
             selectedRangeStorage = NSRange(location: 0, length: 0)
         }
+        emitImeCompositionChanged()
     }
 
     func unmarkText() {
@@ -751,6 +758,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
+        emitImeCompositionChanged()
     }
 
     func selectedRange() -> NSRange { selectedRangeStorage }
@@ -765,13 +773,10 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
 
-    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-        _ = range
-        _ = actualRange
-        guard let window else { return .zero }
+    private func currentImeAvoidRectInView() -> ViewerWindowRect {
         let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
         let isAndroidHost = streamClient?.currentConfigSnapshot().isHostAndroid == true
-        let rect = computeRemoteImeFirstRect(
+        return computeRemoteImeFirstRect(
             RemoteImeRectParams(
                 isHostAndroid: isAndroidHost,
                 caretValid: remoteCaret.valid,
@@ -787,6 +792,19 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
                 streamHeight: dims.height
             )
         )
+    }
+
+    private func emitImeCompositionChanged() {
+        let text = hasMarkedText() ? markedTextStorage.string : ""
+        let cursorOffset = text.isEmpty ? 0 : min(max(selectedRangeStorage.location, 0), (text as NSString).length)
+        onImeCompositionChanged?(text, cursorOffset, currentImeAvoidRectInView(), bounds.size)
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        _ = range
+        _ = actualRange
+        guard let window else { return .zero }
+        let rect = currentImeAvoidRectInView()
         let viewRect = NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
         let winRect = convert(viewRect, to: nil)
         return window.convertToScreen(winRect)

@@ -2487,4 +2487,34 @@ final class ViewerCoreTests: XCTestCase {
         )
         XCTAssertEqual(topFlippedAbove, 804, accuracy: 0.001)
     }
+
+    func testImeCompositionPillPlacementAboveInputOrCandidateBar() {
+        // Case 1: Space below input box (>= 46pt) lets macOS candidate bar sit below input box,
+        // so preedit pill goes cleanly just above input box.
+        let pillAboveInput = hudComputeImeCompositionPillRect(
+            ImeCompositionPillFrameParams(
+                textWidth: 110,
+                containerWidth: 448,
+                containerHeight: 960,
+                avoidRectAppKit: ViewerWindowRect(x: 40, y: 80, width: 2, height: 50)
+            )
+        )
+        XCTAssertGreaterThanOrEqual(pillAboveInput.width, 136)
+        XCTAssertEqual(pillAboveInput.height, 32, accuracy: 0.001)
+        let inputTopY = 960.0 - (80.0 + 50.0)
+        XCTAssertEqual(pillAboveInput.y + pillAboveInput.height, inputTopY - 6.0, accuracy: 0.001)
+
+        // Case 2: Input box docked at very bottom (< 46pt below): macOS candidate bar sits above input box,
+        // so preedit pill stacks above the candidate bar.
+        let pillAboveCandidate = hudComputeImeCompositionPillRect(
+            ImeCompositionPillFrameParams(
+                textWidth: 110,
+                containerWidth: 448,
+                containerHeight: 960,
+                avoidRectAppKit: ViewerWindowRect(x: 40, y: 12, width: 2, height: 48)
+            )
+        )
+        let bottomInputTopY = 960.0 - (12.0 + 48.0)
+        XCTAssertLessThan(pillAboveCandidate.y + pillAboveCandidate.height, bottomInputTopY - 40.0)
+    }
 }
