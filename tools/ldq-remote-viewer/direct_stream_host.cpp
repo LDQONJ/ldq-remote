@@ -3,6 +3,7 @@
 
 #include <ws2tcpip.h>
 #include <imm.h>
+#include <msctf.h>
 
 #include <algorithm>
 #include <chrono>
@@ -190,13 +191,23 @@ bool DirectStreamHost::createAndConnect(
   uiImeAnchorY_ = 0;
   uiLastCompText_.clear();
   uiLastCursorPos_ = 0;
+  hasSentControllerIme_ = false;
+  lastSentControllerImeMode_ = stream::IME_MODE_UNKNOWN;
+  lastSentControllerImeFlags_ = 0;
+  pendingImeToggleVerify_ = false;
+  pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
+  if (hwnd_) {
+    ::KillTimer(hwnd_, kTimerImeToggleVerify);
+  }
   {
     std::lock_guard<std::mutex> lk(caretMu_);
     remoteCaretValid_ = false;
+    remoteImeShown_ = false;
     remoteCaretX_ = 0;
     remoteCaretY_ = 0;
     remoteCaretH_ = 0;
   }
+  lastNotifiedRemoteImeShown_ = false;
 
   if (!wsaStarted_) {
     WSADATA wsa{};
@@ -402,6 +413,14 @@ void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
 void DirectStreamHost::reconnect(const std::string& host, int port) {
   logViewer("DirectStreamHost: reconnect target=%s:%d", host.c_str(), port);
   ++connGeneration_;
+  hasSentControllerIme_ = false;
+  lastSentControllerImeMode_ = stream::IME_MODE_UNKNOWN;
+  lastSentControllerImeFlags_ = 0;
+  pendingImeToggleVerify_ = false;
+  pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
+  if (hwnd_) {
+    ::KillTimer(hwnd_, kTimerImeToggleVerify);
+  }
   releaseAllHeldKeys();
   stopNetworkThreads(false);
   videoInfoReceived_.store(false);
@@ -411,9 +430,16 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
   {
     std::lock_guard<std::mutex> lk(caretMu_);
     remoteCaretValid_ = false;
+    remoteImeShown_ = false;
     remoteCaretX_ = 0;
     remoteCaretY_ = 0;
     remoteCaretH_ = 0;
+  }
+  if (lastNotifiedRemoteImeShown_ && callbacks_.onRemoteImeShownChanged) {
+    lastNotifiedRemoteImeShown_ = false;
+    callbacks_.onRemoteImeShownChanged(false);
+  } else {
+    lastNotifiedRemoteImeShown_ = false;
   }
   resetRemoteCursorState();
   audioPlayer_.reset();
@@ -434,12 +460,27 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   uiImeComposing_ = false;
   uiLastCompText_.clear();
   uiLastCursorPos_ = 0;
+  hasSentControllerIme_ = false;
+  lastSentControllerImeMode_ = stream::IME_MODE_UNKNOWN;
+  lastSentControllerImeFlags_ = 0;
+  pendingImeToggleVerify_ = false;
+  pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
+  if (hwnd_) {
+    ::KillTimer(hwnd_, kTimerImeToggleVerify);
+  }
   {
     std::lock_guard<std::mutex> lk(caretMu_);
     remoteCaretValid_ = false;
+    remoteImeShown_ = false;
     remoteCaretX_ = 0;
     remoteCaretY_ = 0;
     remoteCaretH_ = 0;
+  }
+  if (lastNotifiedRemoteImeShown_ && callbacks_.onRemoteImeShownChanged) {
+    lastNotifiedRemoteImeShown_ = false;
+    callbacks_.onRemoteImeShownChanged(false);
+  } else {
+    lastNotifiedRemoteImeShown_ = false;
   }
   if (wasComposing && callbacks_.onImeCompositionChanged) {
     callbacks_.onImeCompositionChanged(L"", 0, 0, 0);
@@ -453,6 +494,12 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
     ::RemoveClipboardFormatListener(hwnd_);
     clipboardRegistered_ = false;
   }
+  if (hwnd_) {
+    ::KillTimer(hwnd_, kTimerImeToggleVerify);
+  }
+  pendingImeToggleVerify_ = false;
+  pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
+  releaseControllerTsf();
   stopNetworkThreads(sendLockIfConfigured);
   videoInfoReceived_.store(false);
   discreteResolutionMode_.store(false);
@@ -753,6 +800,9 @@ void DirectStreamHost::recvThreadLoop() {
             }
           }
         }
+        if (cfg_.isAndroidHost() && hwnd_) {
+          ::PostMessageW(hwnd_, kMsgSyncControllerImeState, 0, 0);
+        }
         break;
       }
 
@@ -900,6 +950,7 @@ void DirectStreamHost::recvThreadLoop() {
           {
             std::lock_guard<std::mutex> lk(caretMu_);
             remoteCaretValid_ = cp.valid;
+            remoteImeShown_ = cp.imeShown;
             remoteCaretX_ = cp.x;
             remoteCaretY_ = cp.y;
             remoteCaretH_ = cp.height;
@@ -907,6 +958,14 @@ void DirectStreamHost::recvThreadLoop() {
           if (hwnd_ && cfg_.isAndroidHost()) {
             ::PostMessageW(hwnd_, kMsgRemoteCaretUpdated, 0, 0);
           }
+        }
+        break;
+      }
+
+      case stream::MSG_IME_TOGGLE: {
+        if (hwnd_ && cfg_.isAndroidHost()) {
+          const uint8_t reqMode = body.empty() ? stream::IME_MODE_UNKNOWN : body[0];
+          ::PostMessageW(hwnd_, kMsgToggleControllerIme, static_cast<WPARAM>(reqMode), 0);
         }
         break;
       }
@@ -1701,6 +1760,10 @@ void DirectStreamHost::releaseAndroidLeftDragIfActive() {
 
 void DirectStreamHost::onFocusChanged(bool focused) {
   if (!focused) {
+    pendingImeToggleVerify_ = false;
+    if (hwnd_) {
+      ::KillTimer(hwnd_, kTimerImeToggleVerify);
+    }
     releaseAndroidLeftDragIfActive();
     uiTextInputAcc_.reset();
     const bool wasComposing = uiImeComposing_;
@@ -1715,6 +1778,324 @@ void DirectStreamHost::onFocusChanged(bool focused) {
     }
     mouseCaptured_ = false;
     releaseAllHeldKeys();
+  }
+  if (cfg_.isAndroidHost()) {
+    syncControllerImeState(hwnd_, focused && !viewOnly_.load());
+  }
+}
+
+bool DirectStreamHost::ensureControllerTsf() {
+  if (controllerTfThreadMgr_ && controllerTfClientId_ != TF_CLIENTID_NULL) {
+    return true;
+  }
+  ITfThreadMgr* tm = nullptr;
+  if (!controllerTfThreadMgr_) {
+    if (FAILED(::CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_ITfThreadMgr, reinterpret_cast<void**>(&tm))) || !tm) {
+      return false;
+    }
+    controllerTfThreadMgr_ = tm;
+  } else {
+    tm = static_cast<ITfThreadMgr*>(controllerTfThreadMgr_);
+  }
+  TfClientId cid = TF_CLIENTID_NULL;
+  if (FAILED(tm->Activate(&cid)) || cid == TF_CLIENTID_NULL) {
+    tm->Release();
+    controllerTfThreadMgr_ = nullptr;
+    controllerTfClientId_ = TF_CLIENTID_NULL;
+    return false;
+  }
+  controllerTfClientId_ = static_cast<unsigned long>(cid);
+  return true;
+}
+
+void DirectStreamHost::releaseControllerTsf() {
+  auto* tm = static_cast<ITfThreadMgr*>(controllerTfThreadMgr_);
+  controllerTfThreadMgr_ = nullptr;
+  const TfClientId cid = static_cast<TfClientId>(controllerTfClientId_);
+  controllerTfClientId_ = 0;
+  if (tm) {
+    if (cid != TF_CLIENTID_NULL) {
+      tm->Deactivate();
+    }
+    tm->Release();
+  }
+}
+
+void DirectStreamHost::syncLocalImeState(bool panelOpen) {
+  if (!cfg_.isAndroidHost()) return;
+  syncControllerImeState(hwnd_, canForwardWindowKeyboard(hwnd_, panelOpen || viewOnly_.load()));
+}
+
+void DirectStreamHost::syncControllerImeState(HWND hwnd, bool focused) {
+  if (!cfg_.isAndroidHost() || !videoInfoReceived_.load()) return;
+
+  uint8_t mode = stream::IME_MODE_UNKNOWN;
+  bool capsLock = false;
+  bool conversionOpen = false;
+
+  if (focused && hwnd && ::IsWindow(hwnd)) {
+    HKL hkl = ::GetKeyboardLayout(0);
+    const uint16_t primaryLang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+    const bool isImeHkl = (hkl != nullptr) && (::ImmIsIME(hkl) != FALSE);
+    capsLock = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+
+    bool hasOpenStatus = false;
+    bool openStatus = false;
+    bool hasConvMode = false;
+    DWORD convMode = 0;
+
+    if (primaryLang == LANG_CHINESE) {
+      lastChineseControllerHkl_ = hkl;
+
+      if (ensureControllerTsf()) {
+        auto* tm = static_cast<ITfThreadMgr*>(controllerTfThreadMgr_);
+        ITfCompartmentMgr* cm = nullptr;
+        if (tm && SUCCEEDED(tm->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&cm))) && cm) {
+          ITfCompartment* cOpen = nullptr;
+          if (SUCCEEDED(cm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &cOpen)) && cOpen) {
+            VARIANT v{};
+            ::VariantInit(&v);
+            if (SUCCEEDED(cOpen->GetValue(&v)) && v.vt == VT_I4) {
+              hasOpenStatus = true;
+              openStatus = (v.lVal != 0);
+            }
+            ::VariantClear(&v);
+            cOpen->Release();
+          }
+          ITfCompartment* cConv = nullptr;
+          if (SUCCEEDED(cm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &cConv)) && cConv) {
+            VARIANT v{};
+            ::VariantInit(&v);
+            if (SUCCEEDED(cConv->GetValue(&v)) && v.vt == VT_I4) {
+              hasConvMode = true;
+              convMode = static_cast<DWORD>(v.lVal);
+            }
+            ::VariantClear(&v);
+            cConv->Release();
+          }
+          cm->Release();
+        }
+      }
+
+      if (!hasOpenStatus || !hasConvMode) {
+        if (HIMC himc = ::ImmGetContext(hwnd)) {
+          if (!hasOpenStatus) {
+            openStatus = (::ImmGetOpenStatus(himc) != FALSE);
+            hasOpenStatus = true;
+          }
+          if (!hasConvMode) {
+            DWORD immConv = 0;
+            DWORD sent = 0;
+            if (::ImmGetConversionStatus(himc, &immConv, &sent) != FALSE) {
+              hasConvMode = true;
+              convMode = immConv;
+            }
+          }
+          ::ImmReleaseContext(hwnd, himc);
+        }
+      }
+      if (!hasOpenStatus || !hasConvMode) {
+        if (HWND imeWnd = ::ImmGetDefaultIMEWnd(hwnd); imeWnd && ::IsWindow(imeWnd)) {
+          constexpr UINT kImcGetConversionMode = 0x0001;
+          constexpr UINT kImcGetOpenStatus = 0x0005;
+          if (!hasOpenStatus) {
+            DWORD_PTR openRes = 0;
+            if (::SendMessageTimeoutW(
+                    imeWnd, WM_IME_CONTROL, kImcGetOpenStatus, 0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 20, &openRes) != 0) {
+              hasOpenStatus = true;
+              openStatus = (openRes != 0);
+            }
+          }
+          if (!hasConvMode) {
+            DWORD_PTR convRes = 0;
+            if (::SendMessageTimeoutW(
+                    imeWnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 20, &convRes) != 0) {
+              hasConvMode = true;
+              convMode = static_cast<DWORD>(convRes);
+            }
+          }
+        }
+      }
+    }
+
+    conversionOpen = openStatus;
+    mode = stream::classifyWindowsViewerImeMode(
+        primaryLang,
+        isImeHkl,
+        hasOpenStatus,
+        openStatus,
+        hasConvMode,
+        static_cast<uint32_t>(convMode),
+        capsLock);
+  }
+
+  const uint8_t flags = static_cast<uint8_t>(
+      (capsLock ? stream::IME_FLAG_CAPS_LOCK : 0) |
+      (conversionOpen ? stream::IME_FLAG_CONVERSION_OPEN : 0));
+
+  if (!hasSentControllerIme_ && mode == stream::IME_MODE_UNKNOWN) {
+    return;
+  }
+  if (hasSentControllerIme_ &&
+      lastSentControllerImeMode_ == mode &&
+      lastSentControllerImeFlags_ == flags) {
+    return;
+  }
+  hasSentControllerIme_ = true;
+  lastSentControllerImeMode_ = mode;
+  lastSentControllerImeFlags_ = flags;
+  enqueuePacket(stream::MSG_IME_STATE, stream::encodeImeState(mode, capsLock, conversionOpen));
+}
+
+void DirectStreamHost::toggleControllerImeState(HWND hwnd, uint8_t requestedMode, bool panelOpen) {
+  if (!cfg_.isAndroidHost() || !videoInfoReceived_.load() || !hwnd || !::IsWindow(hwnd)) return;
+  if (!canForwardWindowKeyboard(hwnd, panelOpen || viewOnly_.load())) return;
+
+  const uint8_t curMode = lastSentControllerImeMode_;
+  const uint8_t desired = stream::resolveImeToggleTargetMode(requestedMode, curMode);
+
+  HKL hkl = ::GetKeyboardLayout(0);
+  uint16_t primaryLang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+  const bool capsLock = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+
+  if (desired == stream::IME_MODE_CHINESE) {
+    if (capsLock) {
+      INPUT cap[2]{};
+      cap[0].type = INPUT_KEYBOARD;
+      cap[0].ki.wVk = VK_CAPITAL;
+      cap[0].ki.wScan = static_cast<WORD>(::MapVirtualKeyW(VK_CAPITAL, MAPVK_VK_TO_VSC));
+      cap[1] = cap[0];
+      cap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+      ::SendInput(2, cap, sizeof(INPUT));
+    }
+    if (primaryLang != LANG_CHINESE) {
+      HKL targetHkl = lastChineseControllerHkl_;
+      const int cnt = ::GetKeyboardLayoutList(0, nullptr);
+      if (cnt > 0) {
+        std::vector<HKL> list(static_cast<size_t>(cnt));
+        const int got = ::GetKeyboardLayoutList(cnt, list.data());
+        bool savedValid = false;
+        HKL firstZh = nullptr;
+        for (int i = 0; i < got; ++i) {
+          HKL cand = list[static_cast<size_t>(i)];
+          if (!cand) continue;
+          if (targetHkl && cand == targetHkl) savedValid = true;
+          const uint16_t pl = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(cand)));
+          if (!firstZh && pl == LANG_CHINESE) {
+            firstZh = cand;
+          }
+        }
+        if (!savedValid) {
+          targetHkl = firstZh;
+        }
+      }
+      if (targetHkl) {
+        ::ActivateKeyboardLayout(targetHkl, KLF_SETFORPROCESS);
+        ::SendMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(targetHkl));
+        hkl = ::GetKeyboardLayout(0);
+        primaryLang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+      }
+    }
+    if (primaryLang == LANG_CHINESE) {
+      bool tsfOk = false;
+      if (ensureControllerTsf()) {
+        auto* tm = static_cast<ITfThreadMgr*>(controllerTfThreadMgr_);
+        const TfClientId cid = static_cast<TfClientId>(controllerTfClientId_);
+        ITfCompartmentMgr* cm = nullptr;
+        if (tm && cid != TF_CLIENTID_NULL &&
+            SUCCEEDED(tm->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&cm))) && cm) {
+          ITfCompartment* cOpen = nullptr;
+          if (SUCCEEDED(cm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &cOpen)) && cOpen) {
+            VARIANT v{};
+            v.vt = VT_I4;
+            v.lVal = 1;
+            if (SUCCEEDED(cOpen->SetValue(cid, &v))) {
+              tsfOk = true;
+            }
+            cOpen->Release();
+          }
+          ITfCompartment* cConv = nullptr;
+          if (SUCCEEDED(cm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &cConv)) && cConv) {
+            VARIANT curVar{};
+            ::VariantInit(&curVar);
+            LONG curConv = 0;
+            if (SUCCEEDED(cConv->GetValue(&curVar)) && curVar.vt == VT_I4) {
+              curConv = curVar.lVal;
+            }
+            ::VariantClear(&curVar);
+            VARIANT v{};
+            v.vt = VT_I4;
+            v.lVal = curConv | TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL;
+            if (SUCCEEDED(cConv->SetValue(cid, &v))) {
+              tsfOk = true;
+            }
+            cConv->Release();
+          }
+          cm->Release();
+        }
+      }
+      if (!tsfOk) {
+        if (HIMC himc = ::ImmGetContext(hwnd)) {
+          ::ImmSetOpenStatus(himc, TRUE);
+          ::ImmSetConversionStatus(himc, IME_CMODE_NATIVE | IME_CMODE_SYMBOL, 0);
+          ::ImmReleaseContext(hwnd, himc);
+        }
+      }
+    }
+  } else {
+    if (primaryLang == LANG_CHINESE) {
+      lastChineseControllerHkl_ = hkl;
+      bool tsfOk = false;
+      if (ensureControllerTsf()) {
+        auto* tm = static_cast<ITfThreadMgr*>(controllerTfThreadMgr_);
+        const TfClientId cid = static_cast<TfClientId>(controllerTfClientId_);
+        ITfCompartmentMgr* cm = nullptr;
+        if (tm && cid != TF_CLIENTID_NULL &&
+            SUCCEEDED(tm->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&cm))) && cm) {
+          ITfCompartment* cConv = nullptr;
+          if (SUCCEEDED(cm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &cConv)) && cConv) {
+            VARIANT v{};
+            v.vt = VT_I4;
+            // Windows Microsoft Pinyin rejects partial 0x400 (SYMBOL without NATIVE) and reverts to 0x401;
+            // setting explicit TF_CONVERSIONMODE_ALPHANUMERIC (0) keeps English mode stable.
+            v.lVal = TF_CONVERSIONMODE_ALPHANUMERIC;
+            if (SUCCEEDED(cConv->SetValue(cid, &v))) {
+              tsfOk = true;
+            }
+            cConv->Release();
+          }
+          cm->Release();
+        }
+      }
+      if (!tsfOk) {
+        if (HIMC himc = ::ImmGetContext(hwnd)) {
+          ::ImmSetConversionStatus(himc, 0, 0);
+          ::ImmReleaseContext(hwnd, himc);
+        }
+      }
+    }
+  }
+
+  syncControllerImeState(hwnd, true);
+  if (lastSentControllerImeMode_ != desired && primaryLang == LANG_CHINESE) {
+    // TSF/IMM could not switch synchronously: fall back once to LShift with hardware scancode.
+    INPUT shift[2]{};
+    shift[0].type = INPUT_KEYBOARD;
+    shift[0].ki.wVk = VK_LSHIFT;
+    shift[0].ki.wScan = static_cast<WORD>(::MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC));
+    shift[1] = shift[0];
+    shift[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    ::SendInput(2, shift, sizeof(INPUT));
+    pendingImeToggleVerify_ = false;
+    ::KillTimer(hwnd, kTimerImeToggleVerify);
+  } else {
+    // Verify shortly after message pump runs in case a third-party IME overrides TSF asynchronously.
+    pendingImeToggleVerify_ = true;
+    pendingImeToggleDesired_ = desired;
+    ::SetTimer(hwnd, kTimerImeToggleVerify, 120, nullptr);
   }
 }
 
@@ -1967,6 +2348,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       }
       if (cfg_.isAndroidHost()) {
         releaseHeldKeyIfPresent(scan, ext);
+        syncControllerImeState(hwnd, canForward);
         lres = 0;
         return true;
       }
@@ -1974,6 +2356,12 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       lres = 0;
       return true;
     }
+
+    case WM_INPUTLANGCHANGE:
+      if (cfg_.isAndroidHost()) {
+        syncControllerImeState(hwnd, canForwardWindowKeyboard(hwnd, inputBlocked));
+      }
+      return false;
 
     case WM_CHAR:
     case WM_IME_CHAR: {
@@ -2128,6 +2516,14 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return true;
 
     case WM_IME_NOTIFY:
+      if (cfg_.isAndroidHost()) {
+        syncControllerImeState(hwnd, canForwardWindowKeyboard(hwnd, inputBlocked));
+        return false;
+      }
+      if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
+      lres = 0;
+      return true;
+
     case WM_IME_REQUEST:
       if (cfg_.isAndroidHost()) return false;
       if (!canForwardWindowKeyboard(hwnd, inputBlocked)) return false;
@@ -2138,6 +2534,7 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       if (cfg_.isAndroidHost()) {
         lres = ::DefWindowProcW(
             hwnd, msg, wp, lp & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
+        syncControllerImeState(hwnd, canForwardWindowKeyboard(hwnd, inputBlocked));
         return true;
       }
       lres = ::DefWindowProcW(
@@ -2155,15 +2552,68 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return true;
 
     case kMsgRemoteCaretUpdated:
-      if (cfg_.isAndroidHost() && uiImeComposing_ && !uiLastCompText_.empty() &&
-          canForwardWindowKeyboard(hwnd, inputBlocked)) {
-        const auto layout = updateImeCandidateWindowPosition(hwnd);
-        if (callbacks_.onImeCompositionChanged) {
-          callbacks_.onImeCompositionChanged(uiLastCompText_, uiLastCursorPos_, layout.pillX, layout.pillY);
+      if (cfg_.isAndroidHost()) {
+        bool imeShownNow = false;
+        {
+          std::lock_guard<std::mutex> lk(caretMu_);
+          imeShownNow = remoteImeShown_;
+        }
+        if (imeShownNow != lastNotifiedRemoteImeShown_) {
+          lastNotifiedRemoteImeShown_ = imeShownNow;
+          if (callbacks_.onRemoteImeShownChanged) {
+            callbacks_.onRemoteImeShownChanged(imeShownNow);
+          }
+        }
+        if (uiImeComposing_ && !uiLastCompText_.empty() &&
+            canForwardWindowKeyboard(hwnd, inputBlocked)) {
+          const auto layout = updateImeCandidateWindowPosition(hwnd);
+          if (callbacks_.onImeCompositionChanged) {
+            callbacks_.onImeCompositionChanged(uiLastCompText_, uiLastCursorPos_, layout.pillX, layout.pillY);
+          }
         }
       }
       lres = 0;
       return true;
+
+    case kMsgSyncControllerImeState:
+      if (cfg_.isAndroidHost()) {
+        syncControllerImeState(hwnd, canForwardWindowKeyboard(hwnd, inputBlocked));
+      }
+      lres = 0;
+      return true;
+
+    case kMsgToggleControllerIme:
+      if (cfg_.isAndroidHost()) {
+        toggleControllerImeState(hwnd, static_cast<uint8_t>(wp & 0xFFU), inputBlocked);
+      }
+      lres = 0;
+      return true;
+
+    case WM_TIMER:
+      if (wp == kTimerImeToggleVerify) {
+        ::KillTimer(hwnd, kTimerImeToggleVerify);
+        if (pendingImeToggleVerify_) {
+          const uint8_t desired = pendingImeToggleDesired_;
+          pendingImeToggleVerify_ = false;
+          if (cfg_.isAndroidHost() && canForwardWindowKeyboard(hwnd, inputBlocked)) {
+            syncControllerImeState(hwnd, true);
+            const HKL curHkl = ::GetKeyboardLayout(0);
+            const uint16_t pl = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(curHkl)));
+            if (lastSentControllerImeMode_ != desired && pl == LANG_CHINESE) {
+              INPUT shift[2]{};
+              shift[0].type = INPUT_KEYBOARD;
+              shift[0].ki.wVk = VK_LSHIFT;
+              shift[0].ki.wScan = static_cast<WORD>(::MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC));
+              shift[1] = shift[0];
+              shift[1].ki.dwFlags = KEYEVENTF_KEYUP;
+              ::SendInput(2, shift, sizeof(INPUT));
+            }
+          }
+        }
+        lres = 0;
+        return true;
+      }
+      return false;
 
     case WM_DPICHANGED:
       uiCursorCache_.clear();

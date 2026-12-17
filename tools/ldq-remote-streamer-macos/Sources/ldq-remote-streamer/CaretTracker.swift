@@ -357,6 +357,89 @@ private func readCurrentMacImeStateOnMain() -> HostImeState {
     )
 }
 
+private final class MacImeInputSourceTracker {
+    private let lock = NSLock()
+    private var lastChineseSourceID: String?
+    private var lastEnglishSourceID: String?
+
+    func toggleOnMain(requestedMode: HostImeInputMode) -> HostImeState {
+        let curState = readCurrentMacImeStateOnMain()
+        let desired = resolveImeToggleTargetMode(requested: requestedMode, current: curState.mode)
+
+        let filter: CFDictionary = [
+            kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as Any,
+            kTISPropertyInputSourceIsSelectCapable as String: kCFBooleanTrue as Any,
+            kTISPropertyInputSourceIsEnabled as String: kCFBooleanTrue as Any,
+        ] as CFDictionary
+
+        var rawList: [TISInputSource] = []
+        if let cfList = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] {
+            rawList = cfList
+        }
+
+        var currentSourceID: String?
+        if let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+           let idRef = TISGetInputSourceProperty(curRef, kTISPropertyInputSourceID) {
+            currentSourceID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+        }
+
+        var candidates: [MacInputSourceCandidate] = []
+        var sourceByID: [String: TISInputSource] = [:]
+        for src in rawList {
+            guard let idRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+            let sid = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+            var mid: String?
+            if let modeRef = TISGetInputSourceProperty(src, kTISPropertyInputModeID) {
+                mid = Unmanaged<CFString>.fromOpaque(modeRef).takeUnretainedValue() as String
+            }
+            var isLayout = false
+            if let typeRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceType) {
+                let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
+                isLayout = (typeStr == (kTISTypeKeyboardLayout as String))
+            }
+            var langs: [String] = []
+            if let langsRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceLanguages),
+               let arr = Unmanaged<CFArray>.fromOpaque(langsRef).takeUnretainedValue() as? [String] {
+                langs = arr
+            }
+            let mode = classifyMacInputSourceImeMode(
+                sourceID: sid,
+                inputModeID: mid,
+                isKeyboardLayout: isLayout,
+                languages: langs
+            )
+            candidates.append(MacInputSourceCandidate(sourceID: sid, mode: mode))
+            sourceByID[sid] = src
+        }
+
+        lock.lock()
+        if let curID = currentSourceID {
+            if curState.mode == .chinese {
+                lastChineseSourceID = curID
+            } else if curState.mode == .english {
+                lastEnglishSourceID = curID
+            }
+        }
+        let savedZh = lastChineseSourceID
+        let savedEn = lastEnglishSourceID
+        lock.unlock()
+
+        if let picked = selectPreferredMacInputSourceCandidate(
+            desiredMode: desired,
+            currentSourceID: currentSourceID,
+            lastChineseSourceID: savedZh,
+            lastEnglishSourceID: savedEn,
+            candidates: candidates
+        ), let targetSrc = sourceByID[picked.sourceID] {
+            TISSelectInputSource(targetSrc)
+        } else if desired == .english,
+                  let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            TISSelectInputSource(ascii)
+        }
+        return readCurrentMacImeStateOnMain()
+    }
+}
+
 final class CaretProbeSession {
     private let cond = NSCondition()
     private var stopRequested = false
@@ -367,6 +450,7 @@ final class CaretProbeSession {
     private var imeRefreshInFlight = false
     private var latestImeSample: HostImeState?
     private var imeDistObserver: NSObjectProtocol?
+    private let imeSwitcher = MacImeInputSourceTracker()
 
     func start(
         sessionMode: StreamSessionMode,
@@ -489,6 +573,17 @@ final class CaretProbeSession {
         wakeRequested = true
         cond.signal()
         cond.unlock()
+    }
+
+    func requestImeToggle(requestedMode: HostImeInputMode) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let nextState = self.imeSwitcher.toggleOnMain(requestedMode: requestedMode)
+            self.imeLock.lock()
+            self.latestImeSample = nextState
+            self.imeLock.unlock()
+            self.notifyInputActivity()
+        }
     }
 
     func stop() {

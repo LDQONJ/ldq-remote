@@ -56,6 +56,7 @@ interface HostInputActions {
   fun performStroke(points: List<Pair<Float, Float>>, durationMs: Long): Boolean
   fun performMultiTouch(strokes: List<Pair<List<Pair<Float, Float>>, Long>>): Boolean
   fun performNavAction(action: Int): Boolean
+  fun openInputMethodPicker(): Boolean = false
   fun injectText(text: String): Boolean
   fun performBackspace(): Boolean
   fun performImeEnter(): Boolean
@@ -1053,6 +1054,7 @@ class HostInputTranslator(
         DirectStreamProtocol.SPECIAL_ANDROID_RECENTS -> "建议：查看多任务"
         DirectStreamProtocol.SPECIAL_ANDROID_LOCK_SCREEN -> "建议：锁屏"
         DirectStreamProtocol.SPECIAL_ANDROID_NOTIFICATIONS -> "建议：打开通知栏"
+        DirectStreamProtocol.SPECIAL_ANDROID_SWITCH_IME -> "建议：切换输入法"
         else -> null
       }
       if (label != null) {
@@ -1061,6 +1063,10 @@ class HostInputTranslator(
       return
     }
     if (action != DirectStreamProtocol.SPECIAL_ANDROID_LOCK_SCREEN && wakeIfScreenSleeping()) {
+      return
+    }
+    if (action == DirectStreamProtocol.SPECIAL_ANDROID_SWITCH_IME) {
+      actions.openInputMethodPicker()
       return
     }
     actions.performNavAction(action)
@@ -1321,6 +1327,7 @@ class AndroidHostInputExecutor(
   private val guideOverlay: AndroidHostGuideOverlay,
   private val screenDimmer: AndroidHostScreenDimmer? = null,
   private val onClipboardFallbackWrite: ((String) -> Unit)? = null,
+  private val onOpenInputMethodPicker: (() -> Boolean)? = null,
 ) : HostInputActions {
   override fun isControlInjectionReady(): Boolean = RdpAccessibilityService.isGestureControlReady()
 
@@ -1347,6 +1354,9 @@ class AndroidHostInputExecutor(
 
   override fun performNavAction(action: Int): Boolean =
     RdpAccessibilityService.performAndroidNavAction(action)
+
+  override fun openInputMethodPicker(): Boolean =
+    onOpenInputMethodPicker?.invoke() ?: false
 
   override fun injectText(text: String): Boolean =
     AndroidHostImeService.commitText(text) ||

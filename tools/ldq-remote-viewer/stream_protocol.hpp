@@ -56,6 +56,8 @@ enum MsgType : uint8_t {
   MSG_TEXT_INPUT = 0x1B,
   MSG_SELECT_DISPLAY = 0x1E,
   MSG_SET_VIDEO_ENCODER = 0x20,
+  MSG_IME_STATE = 0x21,
+  MSG_IME_TOGGLE = 0x22,
 };
 
 enum VideoFlags : uint8_t {
@@ -83,6 +85,14 @@ enum CursorFlags : uint8_t {
 };
 
 constexpr uint8_t CARET_FLAG_VALID = 0x01;
+constexpr uint8_t CARET_FLAG_IME_SHOWN = 0x02;
+
+constexpr uint8_t IME_MODE_UNKNOWN = 0;
+constexpr uint8_t IME_MODE_ENGLISH = 1;
+constexpr uint8_t IME_MODE_CHINESE = 2;
+constexpr uint8_t IME_FLAG_CAPS_LOCK = 0x01;
+constexpr uint8_t IME_FLAG_CONVERSION_OPEN = 0x02;
+constexpr uint32_t kImeCmodeNative = 0x0001U;
 
 enum AudioCodec : uint8_t {
   AUDIO_CODEC_AAC = 1,
@@ -107,6 +117,7 @@ enum SpecialAction : uint8_t {
   SPECIAL_ANDROID_DIM_SCREEN_OFF = 11,
   SPECIAL_ANDROID_KEEP_UNLOCKED_ON = 12,
   SPECIAL_ANDROID_KEEP_UNLOCKED_OFF = 13,
+  SPECIAL_ANDROID_SWITCH_IME = 14,
 };
 
 inline uint16_t readU16BE(const uint8_t* p) {
@@ -849,6 +860,57 @@ inline std::vector<uint8_t> encodeTextInput(const std::string& utf8) {
   return std::vector<uint8_t>(bounded.begin(), bounded.end());
 }
 
+inline uint8_t classifyWindowsViewerImeMode(
+    uint16_t primaryLang,
+    bool isImeHkl,
+    bool hasOpenStatus,
+    bool openStatus,
+    bool hasConvMode,
+    uint32_t convMode,
+    bool capsLock) {
+  (void)isImeHkl;
+  if (primaryLang != LANG_CHINESE) {
+    return IME_MODE_ENGLISH;
+  }
+  if (capsLock) {
+    return IME_MODE_ENGLISH;
+  }
+  if (hasOpenStatus && !openStatus) {
+    return IME_MODE_ENGLISH;
+  }
+  if (hasConvMode) {
+    return ((convMode & kImeCmodeNative) != 0U) ? IME_MODE_CHINESE : IME_MODE_ENGLISH;
+  }
+  if (hasOpenStatus && openStatus) {
+    return IME_MODE_CHINESE;
+  }
+  return IME_MODE_UNKNOWN;
+}
+
+inline std::vector<uint8_t> encodeImeState(
+    uint8_t mode,
+    bool capsLock,
+    bool conversionOpen,
+    const std::string& label = {}) {
+  const std::string_view bounded = truncateUtf8Prefix(label, 256);
+  std::vector<uint8_t> out(2 + bounded.size());
+  out[0] = mode;
+  out[1] = static_cast<uint8_t>(
+      (capsLock ? IME_FLAG_CAPS_LOCK : 0) |
+      (conversionOpen ? IME_FLAG_CONVERSION_OPEN : 0));
+  if (!bounded.empty()) {
+    std::memcpy(out.data() + 2, bounded.data(), bounded.size());
+  }
+  return out;
+}
+
+inline uint8_t resolveImeToggleTargetMode(uint8_t requestedMode, uint8_t currentMode) {
+  if (requestedMode == IME_MODE_ENGLISH || requestedMode == IME_MODE_CHINESE) {
+    return requestedMode;
+  }
+  return (currentMode == IME_MODE_CHINESE) ? IME_MODE_ENGLISH : IME_MODE_CHINESE;
+}
+
 inline bool shouldTranslateStreamMessage(
     bool isDirectStream,
     bool panelOpen,
@@ -1343,6 +1405,7 @@ inline AspectFitRect computeRdpActiveXBounds(
 
 struct CaretPosPacket {
   bool valid = false;
+  bool imeShown = false;
   uint16_t x = 0;
   uint16_t y = 0;
   uint16_t height = 0;
@@ -1351,6 +1414,7 @@ struct CaretPosPacket {
 inline bool parseCaretPos(const uint8_t* data, size_t len, CaretPosPacket& out) {
   if (!data || len < 7) return false;
   out.valid = (data[0] & CARET_FLAG_VALID) != 0;
+  out.imeShown = (data[0] & CARET_FLAG_IME_SHOWN) != 0;
   out.x = readU16BE(data + 1);
   out.y = readU16BE(data + 3);
   out.height = readU16BE(data + 5);

@@ -355,6 +355,29 @@ void testCoordinateMappingAndClipboard() {
   assert(convertImeResultUtf16ToUtf8(emojiAndCtrl, sizeof(emojiAndCtrl) / sizeof(emojiAndCtrl[0])) ==
          "\xF0\x9F\x9A\x80");
 
+  // Windows viewer IME classification and MSG_IME_STATE encoding for Android host toolbar sync.
+  assert(classifyWindowsViewerImeMode(LANG_ENGLISH, false, false, false, false, 0, false) == IME_MODE_ENGLISH);
+  assert(classifyWindowsViewerImeMode(LANG_ENGLISH, true, true, true, true, kImeCmodeNative, false) == IME_MODE_ENGLISH);
+  assert(classifyWindowsViewerImeMode(LANG_CHINESE, true, true, true, true, kImeCmodeNative, false) == IME_MODE_CHINESE);
+  assert(classifyWindowsViewerImeMode(LANG_CHINESE, true, true, true, true, 0, false) == IME_MODE_ENGLISH);
+  assert(classifyWindowsViewerImeMode(LANG_CHINESE, true, true, false, true, kImeCmodeNative, false) == IME_MODE_ENGLISH);
+  assert(classifyWindowsViewerImeMode(LANG_CHINESE, true, true, true, true, kImeCmodeNative, true) == IME_MODE_ENGLISH);
+  assert(classifyWindowsViewerImeMode(LANG_CHINESE, true, false, false, false, 0, false) == IME_MODE_UNKNOWN);
+  {
+    const auto zhPkt = encodeImeState(IME_MODE_CHINESE, false, true);
+    assert(zhPkt.size() == 2);
+    assert(zhPkt[0] == IME_MODE_CHINESE);
+    assert(zhPkt[1] == IME_FLAG_CONVERSION_OPEN);
+    const auto enCapsPkt = encodeImeState(IME_MODE_ENGLISH, true, false);
+    assert(enCapsPkt.size() == 2);
+    assert(enCapsPkt[0] == IME_MODE_ENGLISH);
+    assert(enCapsPkt[1] == IME_FLAG_CAPS_LOCK);
+    assert(resolveImeToggleTargetMode(IME_MODE_UNKNOWN, IME_MODE_CHINESE) == IME_MODE_ENGLISH);
+    assert(resolveImeToggleTargetMode(IME_MODE_UNKNOWN, IME_MODE_ENGLISH) == IME_MODE_CHINESE);
+    assert(resolveImeToggleTargetMode(IME_MODE_CHINESE, IME_MODE_CHINESE) == IME_MODE_CHINESE);
+    assert(resolveImeToggleTargetMode(IME_MODE_ENGLISH, IME_MODE_CHINESE) == IME_MODE_ENGLISH);
+  }
+
   // Window keyboard forwarding guard policy
   assert(shouldForwardWindowKeyboardInput(false, true, true, false, true, true, true));
   assert(!shouldForwardWindowKeyboardInput(true, true, true, false, true, true, true));
@@ -3924,6 +3947,89 @@ int main(int argc, char** argv) {
       ::DestroyWindow(owner2);
       ::UnregisterClassW(wc2.lpszClassName, hInst2);
       if (SUCCEEDED(hrCo2)) ::CoUninitialize();
+
+      // Android floating keyboard button (IME switch) protocol, geometry, and HUD checks.
+      const uint8_t imeOnlyFrame[7] = {CARET_FLAG_IME_SHOWN, 0, 0, 0, 0, 0, 0};
+      CaretPosPacket imeOnly{};
+      assert(parseCaretPos(imeOnlyFrame, sizeof(imeOnlyFrame), imeOnly));
+      assert(!imeOnly.valid && imeOnly.imeShown);
+
+      const uint8_t imeAndCaretFrame[7] = {CARET_FLAG_VALID | CARET_FLAG_IME_SHOWN, 0x00, 0x64, 0x00, 0xC8, 0x00, 0x1E};
+      CaretPosPacket imeBoth{};
+      assert(parseCaretPos(imeAndCaretFrame, sizeof(imeAndCaretFrame), imeBoth));
+      assert(imeBoth.valid && imeBoth.imeShown && imeBoth.x == 100 && imeBoth.y == 200 && imeBoth.height == 30);
+
+      HudRect capMidBtn = hud_fmt::computeRightCapsuleRect(0, 0, 1080, 1920, 40, 40, 0.5f, 96);
+      HudRect kbBelow = hud_fmt::computeRightImeSwitchButtonRect(0, 0, 1080, 1920, capMidBtn, 40, 96);
+      assert(kbBelow.x == capMidBtn.x);
+      assert(kbBelow.y == capMidBtn.y + capMidBtn.h + 8);
+      assert(kbBelow.w == 40 && kbBelow.h == 40);
+
+      HudRect capAtBottom = hud_fmt::computeRightCapsuleRect(0, 0, 1080, 1920, 40, 40, 1.0f, 96);
+      HudRect kbFlippedAbove = hud_fmt::computeRightImeSwitchButtonRect(0, 0, 1080, 1920, capAtBottom, 40, 96);
+      assert(kbFlippedAbove.y == capAtBottom.y - 8 - 40);
+
+      HRESULT hrCo3 = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      HINSTANCE hInst3 = ::GetModuleHandleW(nullptr);
+      WNDCLASSW wc3{};
+      wc3.lpfnWndProc = ::DefWindowProcW;
+      wc3.hInstance = hInst3;
+      wc3.lpszClassName = L"LDQViewerImeSwitchTestOwner";
+      ::RegisterClassW(&wc3);
+      HWND owner3 = ::CreateWindowExW(
+          0, wc3.lpszClassName, L"ImeSwitchOwner", WS_OVERLAPPEDWINDOW,
+          100, 100, 900, 1200, nullptr, nullptr, hInst3, nullptr);
+      assert(owner3 != nullptr);
+      ::ShowWindow(owner3, SW_SHOWNA);
+
+      ViewerConfig acfg{};
+      acfg.hostOs = "android";
+      acfg.sessionProtocol = "DIRECT_STREAM";
+      uint8_t sentSpecial = 0;
+      int specialCount = 0;
+      HudCallbacks acb{};
+      acb.onSendSpecialAction = [&](uint8_t act) {
+        sentSpecial = act;
+        specialCount++;
+      };
+      HudOverlay ahud;
+      assert(ahud.create(owner3, hInst3, std::move(acb)));
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false);
+      assert(!ahud.isImeSwitchButtonVisible());
+      assert(::IsWindowVisible(ahud.imeSwitchWindow()) == FALSE);
+
+      ahud.setRemoteImeShown(true);
+      assert(ahud.isImeSwitchButtonVisible());
+      assert(::IsWindowVisible(ahud.imeSwitchWindow()) == TRUE);
+      RECT capRect{}, kbRect{};
+      assert(::GetWindowRect(ahud.capsuleWindow(), &capRect));
+      assert(::GetWindowRect(ahud.imeSwitchWindow(), &kbRect));
+      assert(kbRect.top > capRect.bottom);
+      assert(kbRect.right == capRect.right);
+
+      assert(ahud.clickImeSwitchForTest());
+      assert(specialCount == 1 && sentSpecial == stream::SPECIAL_ANDROID_SWITCH_IME);
+
+      // Hidden in view-only mode, open panel, or when IME closes.
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false, false, false, 0, false, false, "", false, true);
+      assert(!ahud.isImeSwitchButtonVisible());
+      assert(::IsWindowVisible(ahud.imeSwitchWindow()) == FALSE);
+
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false);
+      assert(ahud.isImeSwitchButtonVisible());
+      ahud.openControlPanel();
+      assert(!ahud.isImeSwitchButtonVisible());
+      ahud.closePanel();
+      assert(ahud.isImeSwitchButtonVisible());
+
+      ahud.setRemoteImeShown(false);
+      assert(!ahud.isImeSwitchButtonVisible());
+      assert(::IsWindowVisible(ahud.imeSwitchWindow()) == FALSE);
+
+      ahud.destroy();
+      ::DestroyWindow(owner3);
+      ::UnregisterClassW(wc3.lpszClassName, hInst3);
+      if (SUCCEEDED(hrCo3)) ::CoUninitialize();
     }
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {

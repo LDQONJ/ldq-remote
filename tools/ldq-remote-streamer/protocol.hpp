@@ -40,6 +40,7 @@ enum MsgType : uint8_t {
   MSG_AUTH = 0x1F,
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
+  MSG_IME_TOGGLE = 0x22,
 };
 
 constexpr size_t kMaxTextInputUtf8Bytes = 64 * 1024;

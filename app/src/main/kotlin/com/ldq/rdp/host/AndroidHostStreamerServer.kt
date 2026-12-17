@@ -35,6 +35,9 @@ class AndroidHostStreamerServer(
   private val onSessionActiveChanged: (streaming: Boolean, info: HostStreamInfoSnapshot?) -> Unit,
   private val onScreenDimChanged: (Boolean) -> Unit = {},
   private val onKeepUnlockedChanged: (Boolean) -> Unit = {},
+  private val onControllerImeStateChanged: (DirectStreamProtocol.HostImeState) -> Unit = {
+    AndroidHostImeService.updateControllerImeState(it)
+  },
 ) {
   val authToken: String = generateHexToken()
   private val serverSocket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
@@ -73,6 +76,8 @@ class AndroidHostStreamerServer(
   private var lastCaretX: Int = 0
   private var lastCaretY: Int = 0
   private var lastCaretH: Int = 0
+  private var lastSentImeShown: Boolean? = null
+  @Volatile private var latestImeShown: Boolean = false
   private var acceptThread: Thread? = null
 
   fun start() {
@@ -144,6 +149,17 @@ class AndroidHostStreamerServer(
     sendPacketSafe(DirectStreamProtocol.MSG_CLIPBOARD_TEXT, utf8)
   }
 
+  fun sendImeToggle(targetMode: DirectStreamProtocol.HostImeInputMode) {
+    if (closed.get() || activeOut == null) return
+    val payload = DirectStreamProtocol.encodeImeToggle(targetMode)
+    runCatching {
+      caretSendExecutor.execute {
+        if (closed.get() || activeOut == null) return@execute
+        sendPacketSafe(DirectStreamProtocol.MSG_IME_TOGGLE, payload)
+      }
+    }
+  }
+
   fun sendCaretPos(valid: Boolean, dispX: Float, dispY: Float, dispHeight: Float) {
     if (closed.get() || activeOut == null) return
     runCatching {
@@ -172,28 +188,74 @@ class AndroidHostStreamerServer(
           sh = 0
         }
 
-        synchronized(caretLock) {
-          val prevValid = lastCaretValid
-          if (prevValid == valid &&
-            (!valid || (abs(sx - lastCaretX) <= 2 && abs(sy - lastCaretY) <= 2 && abs(sh - lastCaretH) <= 2))
-          ) {
-            return@execute
-          }
-          lastCaretValid = valid
-          lastCaretX = sx
-          lastCaretY = sy
-          lastCaretH = sh
-        }
-
-        val payload = ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN).apply {
-          put((if (valid) DirectStreamProtocol.CARET_FLAG_VALID else 0).toByte())
-          putShort(sx.coerceIn(0, 65535).toShort())
-          putShort(sy.coerceIn(0, 65535).toShort())
-          putShort(sh.coerceIn(0, 65535).toShort())
-        }.array()
-        sendPacketSafe(DirectStreamProtocol.MSG_CARET_POS, payload)
+        sendCaretAndImePacketIfChanged(
+          valid = valid,
+          sx = sx,
+          sy = sy,
+          sh = sh,
+          imeShown = latestImeShown,
+        )
       }
     }
+  }
+
+  fun updateImeShown(shown: Boolean) {
+    latestImeShown = shown
+    if (closed.get() || activeOut == null) return
+    runCatching {
+      caretSendExecutor.execute {
+        if (closed.get() || activeOut == null) return@execute
+        val valid: Boolean
+        val sx: Int
+        val sy: Int
+        val sh: Int
+        synchronized(caretLock) {
+          valid = lastCaretValid == true
+          sx = lastCaretX
+          sy = lastCaretY
+          sh = lastCaretH
+        }
+        sendCaretAndImePacketIfChanged(
+          valid = valid,
+          sx = sx,
+          sy = sy,
+          sh = sh,
+          imeShown = latestImeShown,
+        )
+      }
+    }
+  }
+
+  private fun sendCaretAndImePacketIfChanged(
+    valid: Boolean,
+    sx: Int,
+    sy: Int,
+    sh: Int,
+    imeShown: Boolean,
+  ) {
+    synchronized(caretLock) {
+      val imeChanged = lastSentImeShown != imeShown
+      val caretChanged = lastCaretValid != valid ||
+        (valid && (abs(sx - lastCaretX) > 2 || abs(sy - lastCaretY) > 2 || abs(sh - lastCaretH) > 2))
+      if (!imeChanged && !caretChanged) {
+        return
+      }
+      lastCaretValid = valid
+      lastCaretX = sx
+      lastCaretY = sy
+      lastCaretH = sh
+      lastSentImeShown = imeShown
+    }
+
+    val flags = (if (valid) DirectStreamProtocol.CARET_FLAG_VALID else 0) or
+      (if (imeShown) DirectStreamProtocol.CARET_FLAG_IME_SHOWN else 0)
+    val payload = ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN).apply {
+      put(flags.toByte())
+      putShort(sx.coerceIn(0, 65535).toShort())
+      putShort(sy.coerceIn(0, 65535).toShort())
+      putShort(sh.coerceIn(0, 65535).toShort())
+    }.array()
+    sendPacketSafe(DirectStreamProtocol.MSG_CARET_POS, payload)
   }
 
   private fun scheduleAccessibilityCaretFallback() {
@@ -281,6 +343,7 @@ class AndroidHostStreamerServer(
       runCatching { sock.close() }
       if (clearedActive) {
         inputTranslator.resetTransientState()
+        onControllerImeStateChanged(DirectStreamProtocol.HostImeState())
         mediaEngine.enterStandby()
         onSessionActiveChanged(false, null)
       }
@@ -393,6 +456,10 @@ class AndroidHostStreamerServer(
           clipboardBridge.applyRemoteClipboard(text)
         }
       }
+      DirectStreamProtocol.MSG_IME_STATE -> {
+        val imeState = DirectStreamProtocol.parseImeState(pkt.payload) ?: return
+        onControllerImeStateChanged(imeState)
+      }
     }
   }
 
@@ -408,7 +475,9 @@ class AndroidHostStreamerServer(
       lastCaretX = 0
       lastCaretY = 0
       lastCaretH = 0
+      lastSentImeShown = null
     }
+    onControllerImeStateChanged(DirectStreamProtocol.HostImeState())
     if (prev != null && prev !== sock) {
       runCatching { prev?.close() }
     }
@@ -426,7 +495,9 @@ class AndroidHostStreamerServer(
       lastCaretX = 0
       lastCaretY = 0
       lastCaretH = 0
+      lastSentImeShown = null
     }
+    onControllerImeStateChanged(DirectStreamProtocol.HostImeState())
     runCatching { prev?.close() }
   }
 

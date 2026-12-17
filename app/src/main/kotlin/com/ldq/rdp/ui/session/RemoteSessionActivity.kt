@@ -1039,6 +1039,13 @@ class RemoteSessionActivity : ComponentActivity() {
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
           onSendAndroidNav = { action -> if (!isEffectiveViewOnly()) engine.sendSpecialAction(action) },
+          onToggleRemoteIme = {
+            if (!isEffectiveViewOnly()) {
+              engine.sendToggleRemoteIme(
+                DirectStreamProtocol.resolveImeToggleTargetMode(remoteImeState.mode),
+              )
+            }
+          },
           onForwardCanvasBottomSwipe = { action, downTimeMs, eventTimeMs, downXPx, downYPx, curXPx, curYPx ->
             val sv = surfaceView
             if (sv != null && sv.width > 0 && sv.height > 0 && !isEffectiveViewOnly()) {
@@ -2035,6 +2042,7 @@ private fun RemoteSessionScreen(
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
   onSendAndroidNav: (Int) -> Unit = {},
+  onToggleRemoteIme: () -> Unit = {},
   onForwardCanvasBottomSwipe: (
     action: Int,
     downTimeMs: Long,
@@ -3189,6 +3197,7 @@ private fun RemoteSessionScreen(
         controller = pcKeyboardController,
         visualState = pcKeyboardVisualState,
         remoteImeState = remoteImeState,
+        onToggleRemoteIme = onToggleRemoteIme,
         isMacOsHost = profile.isMacOsHost,
         portraitExpanded = pcKeyboardPortraitExpanded,
         onTogglePortraitExpanded = onTogglePcKeyboardPortraitExpanded,

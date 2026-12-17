@@ -801,5 +801,36 @@ final class CoreTests: XCTestCase {
             ),
             .english
         )
+
+        XCTAssertEqual(StreamProtocol.parseImeToggle(StreamProtocol.encodeImeToggle(.chinese)), .chinese)
+        XCTAssertEqual(StreamProtocol.parseImeToggle(StreamProtocol.encodeImeToggle(.english)), .english)
+        XCTAssertEqual(resolveImeToggleTargetMode(requested: .unknown, current: .chinese), .english)
+        XCTAssertEqual(resolveImeToggleTargetMode(requested: .unknown, current: .english), .chinese)
+
+        let macCandidates = [
+            MacInputSourceCandidate(sourceID: "com.apple.keylayout.ABC", mode: .english),
+            MacInputSourceCandidate(sourceID: "com.apple.inputmethod.SCIM.ITABC", mode: .chinese),
+            MacInputSourceCandidate(sourceID: "com.sogou.inputmethod.sogou", mode: .chinese),
+        ]
+        XCTAssertEqual(
+            selectPreferredMacInputSourceCandidate(
+                desiredMode: .chinese,
+                currentSourceID: "com.apple.keylayout.ABC",
+                lastChineseSourceID: "com.sogou.inputmethod.sogou",
+                lastEnglishSourceID: "com.apple.keylayout.ABC",
+                candidates: macCandidates
+            )?.sourceID,
+            "com.sogou.inputmethod.sogou"
+        )
+        XCTAssertEqual(
+            selectPreferredMacInputSourceCandidate(
+                desiredMode: .english,
+                currentSourceID: "com.sogou.inputmethod.sogou",
+                lastChineseSourceID: "com.sogou.inputmethod.sogou",
+                lastEnglishSourceID: nil,
+                candidates: macCandidates
+            )?.sourceID,
+            "com.apple.keylayout.ABC"
+        )
     }
 }

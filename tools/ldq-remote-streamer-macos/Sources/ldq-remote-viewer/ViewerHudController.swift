@@ -358,6 +358,10 @@ final class ViewerHudController: NSObject {
     private var capsuleTopConstraint: NSLayoutConstraint?
     private var capsuleWidthConstraint: NSLayoutConstraint?
     private var capsuleHeightConstraint: NSLayoutConstraint?
+    private var imeSwitchCapsule: DraggableCapsuleView!
+    private var imeSwitchIcon: HudSvgIconView!
+    private var imeSwitchTopConstraint: NSLayoutConstraint?
+    private var remoteImeShown: Bool = false
     private var orbModeConstraints: [NSLayoutConstraint] = []
     private var pillModeConstraints: [NSLayoutConstraint] = []
     private var lastRenderedCompactOrb: Bool?
@@ -454,6 +458,7 @@ final class ViewerHudController: NSObject {
         buildTransparentNetHud()
         buildBlockingModal()
         buildControlCapsule()
+        buildImeSwitchCapsule()
         buildDrawer()
         buildToast()
         applyPalette()
@@ -657,9 +662,17 @@ final class ViewerHudController: NSObject {
         }
     }
 
+    func setRemoteImeShown(_ shown: Bool) {
+        guard remoteImeShown != shown else { return }
+        remoteImeShown = shown
+        syncImeSwitchAppearance()
+        updateCapsuleGeometry()
+    }
+
     func setViewOnlyState(_ viewOnly: Bool) {
         guard isViewOnly != viewOnly else { return }
         isViewOnly = viewOnly
+        syncImeSwitchAppearance()
         if isPanelOpen && activeTab == .home {
             rebuildCurrentTabBody()
         }
@@ -810,6 +823,7 @@ final class ViewerHudController: NSObject {
         modalState = state
         refreshModalUI()
         refreshTelemetryUI()
+        syncImeSwitchAppearance()
     }
 
     func setModalRetryFeedback(_ message: String) {
@@ -881,6 +895,7 @@ final class ViewerHudController: NSObject {
             panelDismissBackdrop.isHidden = false
             drawerView.isHidden = false
             controlCapsule.isHidden = true
+            syncImeSwitchAppearance()
             installEscMonitor()
             refreshModalUI()
             delegate?.hudDidTogglePanel(open: true)
@@ -906,6 +921,7 @@ final class ViewerHudController: NSObject {
 
         if canAnimate && wasDrawerVisible {
             controlCapsule.isHidden = false
+            syncImeSwitchAppearance()
             drawerView.ignoreHitTest = true
             externalDrawerPanel?.ignoresMouseEvents = true
             drawerView.isHidden = false
@@ -917,6 +933,7 @@ final class ViewerHudController: NSObject {
             drawerView.isHidden = true
             detachExternalPanel()
             controlCapsule.isHidden = false
+            syncImeSwitchAppearance()
         }
     }
 
@@ -1112,20 +1129,66 @@ final class ViewerHudController: NSObject {
             self?.syncCapsuleAppearance()
         }
         cap.onDraggedDeltaY = { [weak self] dy in
-            guard let self, self.overlayView.bounds.height > 80 else { return }
-            let marginV: CGFloat = 8
-            let capH = self.capsuleHeightConstraint?.constant ?? 40
-            let span = max(1, self.overlayView.bounds.height - capH - marginV * 2)
-            let currentTop = self.capsuleTopConstraint?.constant ?? marginV
-            let nextTop = min(max(marginV, currentTop - dy), marginV + span)
-            self.capsuleYFraction = (nextTop - marginV) / span
-            self.capsuleTopConstraint?.constant = nextTop
+            self?.dragRightRailBy(deltaY: dy)
         }
 
         controlCapsule = cap
         capsuleOrbIcon = orb
         capsuleDotView = dot
         capsuleLabel = lbl
+    }
+
+    private func buildImeSwitchCapsule() {
+        let cap = DraggableCapsuleView()
+        cap.wantsLayer = true
+        cap.layer?.cornerRadius = 20
+        cap.layer?.borderWidth = 1
+        cap.layer?.masksToBounds = true
+        cap.isHidden = true
+        cap.toolTip = "切换系统输入法"
+        cap.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = HudSvgIconView(icon: .key, tint: HudPalette.overlayTextPrimary)
+        cap.addSubview(icon)
+        overlayView.addSubview(cap)
+
+        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 228)
+        imeSwitchTopConstraint = topCons
+
+        NSLayoutConstraint.activate([
+            topCons,
+            cap.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -8),
+            cap.widthAnchor.constraint(equalToConstant: 40),
+            cap.heightAnchor.constraint(equalToConstant: 40),
+            icon.centerXAnchor.constraint(equalTo: cap.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 20),
+            icon.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
+        cap.onClick = { [weak self] in
+            self?.delegate?.hudDidRequestSpecialAction(SpecialAction.androidSwitchIme)
+        }
+        cap.onHoverChanged = { [weak self] _ in
+            self?.syncImeSwitchAppearance()
+        }
+        cap.onDraggedDeltaY = { [weak self] dy in
+            self?.dragRightRailBy(deltaY: dy)
+        }
+
+        imeSwitchCapsule = cap
+        imeSwitchIcon = icon
+    }
+
+    private func dragRightRailBy(deltaY dy: CGFloat) {
+        guard overlayView.bounds.height > 80 else { return }
+        let marginV: CGFloat = 8
+        let capH = capsuleHeightConstraint?.constant ?? 40
+        let span = max(1, overlayView.bounds.height - capH - marginV * 2)
+        let currentTop = capsuleTopConstraint?.constant ?? marginV
+        let nextTop = min(max(marginV, currentTop - dy), marginV + span)
+        capsuleYFraction = (nextTop - marginV) / span
+        updateCapsuleGeometry()
     }
 
     private func buildToast() {
@@ -1584,6 +1647,33 @@ final class ViewerHudController: NSObject {
             lastRenderedCompactOrb = compact
             updateCapsuleGeometry()
         }
+        syncImeSwitchAppearance()
+    }
+
+    private var shouldShowImeSwitchCapsule: Bool {
+        let waitHidden: Bool
+        if case .hidden = modalState {
+            waitHidden = true
+        } else {
+            waitHidden = false
+        }
+        return config.isHostAndroid
+            && remoteImeShown
+            && telemetry.connected
+            && !isViewOnly
+            && !isPanelOpen
+            && waitHidden
+    }
+
+    private func syncImeSwitchAppearance() {
+        guard imeSwitchCapsule != nil else { return }
+        let show = shouldShowImeSwitchCapsule
+        imeSwitchCapsule.isHidden = !show
+        guard show else { return }
+        let hovered = imeSwitchCapsule.isHovered
+        imeSwitchCapsule.layer?.backgroundColor = (hovered ? HudPalette.compactOrbFillHover : HudPalette.compactOrbFill).cgColor
+        imeSwitchCapsule.layer?.borderColor = (hovered ? HudPalette.compactOrbBorderHover : HudPalette.compactOrbBorder).cgColor
+        imeSwitchIcon?.tintColor = HudPalette.overlayTextPrimary
     }
 
     private func updateCapsuleGeometry() {
@@ -1592,7 +1682,15 @@ final class ViewerHudController: NSObject {
         let marginV: CGFloat = 8
         let capH = capsuleHeightConstraint?.constant ?? 40
         let span = max(1, h - capH - marginV * 2)
-        capsuleTopConstraint?.constant = marginV + span * min(max(capsuleYFraction, 0), 1)
+        let capTop = marginV + span * min(max(capsuleYFraction, 0), 1)
+        capsuleTopConstraint?.constant = capTop
+        imeSwitchTopConstraint?.constant = CGFloat(
+            hudComputeRightImeSwitchButtonTopOffset(
+                containerHeight: Double(h),
+                capsuleTop: Double(capTop),
+                capsuleHeight: Double(capH)
+            )
+        )
     }
 
     private func activeScreenVisibleFrame() -> NSRect? {

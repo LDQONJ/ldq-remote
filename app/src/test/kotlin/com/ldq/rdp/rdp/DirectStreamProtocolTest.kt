@@ -1062,5 +1062,25 @@ class DirectStreamProtocolTest {
     assertEquals("", parsedEn.label)
 
     assertEquals(null, DirectStreamProtocol.parseImeState(ByteArray(0)))
+
+    assertEquals(
+      DirectStreamProtocol.HostImeInputMode.ENGLISH,
+      DirectStreamProtocol.resolveImeToggleTargetMode(DirectStreamProtocol.HostImeInputMode.CHINESE),
+    )
+    assertEquals(
+      DirectStreamProtocol.HostImeInputMode.CHINESE,
+      DirectStreamProtocol.resolveImeToggleTargetMode(DirectStreamProtocol.HostImeInputMode.ENGLISH),
+    )
+    assertEquals(
+      DirectStreamProtocol.HostImeInputMode.UNKNOWN,
+      DirectStreamProtocol.resolveImeToggleTargetMode(DirectStreamProtocol.HostImeInputMode.UNKNOWN),
+    )
+    assertEquals(
+      DirectStreamProtocol.HostImeInputMode.CHINESE,
+      DirectStreamProtocol.parseImeToggle(
+        DirectStreamProtocol.encodeImeToggle(DirectStreamProtocol.HostImeInputMode.CHINESE),
+      ),
+    )
+    assertEquals(null, DirectStreamProtocol.parseImeToggle(ByteArray(0)))
   }
 }

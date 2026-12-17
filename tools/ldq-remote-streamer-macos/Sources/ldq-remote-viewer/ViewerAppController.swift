@@ -888,6 +888,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.reportCanvasViewportSize()
                 }
             }
+            if self.config.isHostAndroid {
+                self.canvasView.syncControllerImeState()
+            }
         }
         streamClient.onFirstFrameRendered = { [weak self] in
             guard let self else { return }
@@ -923,6 +926,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onCaretPosChanged = { [weak self] caret in
             self?.canvasView.updateRemoteCaret(caret)
+            self?.hudController.setRemoteImeShown(caret.imeShown)
+        }
+        streamClient.onImeToggleRequested = { [weak self] mode in
+            guard let self, self.config.isHostAndroid else { return }
+            self.canvasView.toggleControllerImeMode(requestedMode: mode)
         }
         streamClient.onTunnelMetrics = { [weak self] metrics in
             self?.hudController.updateTunnelMetrics(metrics)
@@ -955,6 +963,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.remoteCursorRefHeightPx = 0
             self.remoteHostScalePercent = 0
             self.canvasView.resetRemoteCursorState()
+            self.hudController.setRemoteImeShown(false)
             self.hudController.setModalState(.hostUpdating(waitSec: 0, message: "更新完成后将自动重连"))
         }
         streamClient.onAwaitingConsent = { [weak self] hostName, _ in
@@ -975,6 +984,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.remoteCursorRefHeightPx = 0
             self.remoteHostScalePercent = 0
             self.canvasView.resetRemoteCursorState()
+            self.hudController.setRemoteImeShown(false)
             self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
         }
         streamClient.onStreamTransportDropped = { [weak self] _ in
@@ -1401,6 +1411,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             && !shortcutInterceptor.isTempBypassed
             && shortcutInterceptor.isTapActive
         hudController.setInterceptActive(active)
+        if config.isHostAndroid {
+            canvasView.syncControllerImeState()
+        }
     }
 
     private func startFocusAndLockObservers() {
@@ -1449,6 +1462,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         canvasView.clearAllInputState()
         syncInterceptorAndWindowSize()
+        if config.isHostAndroid {
+            streamClient.sendControllerImeState(.unknown)
+        }
     }
 
     private func startNetworkPathMonitor() {

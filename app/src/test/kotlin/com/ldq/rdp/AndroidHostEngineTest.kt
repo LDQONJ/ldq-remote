@@ -13,6 +13,7 @@ import com.ldq.rdp.host.HostInputActions
 import com.ldq.rdp.host.HostInputTranslator
 import com.ldq.rdp.host.VideoBitstreamPacker
 import com.ldq.rdp.input.ContinuedTouchStrokeSpec
+import com.ldq.rdp.input.WindowFocusEvaluator
 import com.ldq.rdp.host.computeEffectiveEncoderBitrateBps
 import com.ldq.rdp.host.computeFpsCompensatedBitrateBps
 import com.ldq.rdp.host.computeHostEncoderQpBounds
@@ -54,6 +55,7 @@ private class FakeHostInputActions(
   val injectedTexts = mutableListOf<String>()
   var backspaceCount = 0
   var imeEnterCount = 0
+  var imePickerCalls = 0
   val editorKeys = mutableListOf<Pair<HostEditorKey, Boolean>>()
   val editorActions = mutableListOf<HostEditorAction>()
   val continuedSegments = mutableListOf<RecordedDragSegment>()
@@ -102,6 +104,11 @@ private class FakeHostInputActions(
 
   override fun performNavAction(action: Int): Boolean {
     navActions.add(action)
+    return true
+  }
+
+  override fun openInputMethodPicker(): Boolean {
+    imePickerCalls++
     return true
   }
 
@@ -758,6 +765,31 @@ class AndroidHostEngineTest {
         serviceClassName = cls,
       ),
     )
+
+    assertEquals(
+      "中",
+      AndroidHostImeService.resolveControllerImeBadgeLabel(
+        DirectStreamProtocol.HostImeState(
+          mode = DirectStreamProtocol.HostImeInputMode.CHINESE,
+          conversionOpen = true,
+        ),
+      ),
+    )
+    assertEquals(
+      "英",
+      AndroidHostImeService.resolveControllerImeBadgeLabel(
+        DirectStreamProtocol.HostImeState(
+          mode = DirectStreamProtocol.HostImeInputMode.ENGLISH,
+        ),
+      ),
+    )
+    assertNull(
+      AndroidHostImeService.resolveControllerImeBadgeLabel(
+        DirectStreamProtocol.HostImeState(
+          mode = DirectStreamProtocol.HostImeInputMode.UNKNOWN,
+        ),
+      ),
+    )
   }
 
   @Test
@@ -1172,6 +1204,80 @@ class AndroidHostEngineTest {
     translator.handleMouseButton(buttonPayload(HostInputTranslator.MOUSE_BTN_LEFT, down = true, x = 500, y = 900))
     assertEquals(3, actions.wakeCalls)
     assertFalse(actions.screenInteractive)
+  }
+
+  @Test
+  fun caretPacketDecodesImeShownFlagAndSwitchImeAction() {
+    val pktOnlyIme = DirectStreamProtocol.parseCaretPos(
+      ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN)
+        .put(DirectStreamProtocol.CARET_FLAG_IME_SHOWN.toByte())
+        .putShort(0)
+        .putShort(0)
+        .putShort(0)
+        .array(),
+    )!!
+    assertFalse(pktOnlyIme.valid)
+    assertTrue(pktOnlyIme.imeShown)
+
+    val pktBoth = DirectStreamProtocol.parseCaretPos(
+      ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN)
+        .put((DirectStreamProtocol.CARET_FLAG_VALID or DirectStreamProtocol.CARET_FLAG_IME_SHOWN).toByte())
+        .putShort(120)
+        .putShort(340)
+        .putShort(42)
+        .array(),
+    )!!
+    assertTrue(pktBoth.valid)
+    assertTrue(pktBoth.imeShown)
+    assertEquals(120, pktBoth.x)
+    assertEquals(340, pktBoth.y)
+    assertEquals(42, pktBoth.height)
+
+    assertTrue(
+      WindowFocusEvaluator.isVisibleInputMethodWindowBounds(
+        isInputMethodType = true,
+        left = 0,
+        top = 1500,
+        right = 1080,
+        bottom = 2400,
+        displayWidth = 1080,
+        displayHeight = 2400,
+      ),
+    )
+    assertFalse(
+      WindowFocusEvaluator.isVisibleInputMethodWindowBounds(
+        isInputMethodType = true,
+        left = 0,
+        top = 2400,
+        right = 1080,
+        bottom = 3200,
+        displayWidth = 1080,
+        displayHeight = 2400,
+      ),
+    )
+    assertFalse(
+      WindowFocusEvaluator.isVisibleInputMethodWindowBounds(
+        isInputMethodType = false,
+        left = 0,
+        top = 1500,
+        right = 1080,
+        bottom = 2400,
+        displayWidth = 1080,
+        displayHeight = 2400,
+      ),
+    )
+
+    val actions = FakeHostInputActions()
+    val translator = HostInputTranslator(actions)
+    translator.setMode(AndroidHostMode.REMOTE_CONTROL)
+    translator.handleSpecialAction(byteArrayOf(DirectStreamProtocol.SPECIAL_ANDROID_SWITCH_IME.toByte()))
+    assertEquals(1, actions.imePickerCalls)
+    assertTrue(actions.navActions.isEmpty())
+
+    translator.setMode(AndroidHostMode.VIEW_AND_GUIDE)
+    translator.handleSpecialAction(byteArrayOf(DirectStreamProtocol.SPECIAL_ANDROID_SWITCH_IME.toByte()))
+    assertEquals(1, actions.imePickerCalls)
+    assertEquals("建议：切换输入法", actions.guideRipples.last().second)
   }
 
   private fun movePayload(x: Int, y: Int): ByteArray =

@@ -478,6 +478,7 @@ bool isInternalHudWindow(const ViewerApp* app, HWND target) {
   return target == app->mainHwnd ||
          target == app->hud.panelWindow() ||
          target == app->hud.capsuleWindow() ||
+         target == app->hud.imeSwitchWindow() ||
          target == app->hud.netHudWindow() ||
          target == app->hud.imePillWindow() ||
          target == app->hud.waitWindow() ||
@@ -1259,6 +1260,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           app->hud.closePanel();
           app->hud.syncVisibility();
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
         } else {
           int w = LOWORD(lp);
           int h = HIWORD(lp);
@@ -1282,6 +1286,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           app->hud.reposition();
           app->hud.syncVisibility();
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
         }
       }
       return 0;
@@ -1296,6 +1303,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (app->isDirectStream) app->directStream.onFocusChanged(false);
           else app->rdp.notifyUpscaleFocusLost();
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
           app->hud.syncZOrder(true);
           if (!isInternalHudWindow(app, nextHwnd)) {
             PostMessageW(hwnd, kMsgResyncIntercept, 0, 0);
@@ -1310,6 +1320,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           }
           app->rdp.syncUpscalePlacement();
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
           app->hud.syncZOrder(true);
           PostMessageW(hwnd, kMsgResyncIntercept, 1, 0);
         }
@@ -1364,6 +1377,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (app->isDirectStream) app->directStream.onFocusChanged(false);
           else app->rdp.notifyUpscaleFocusLost();
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
           if (!isInternalHudWindow(app, nextFocus)) {
             app->hud.syncZOrder(true);
           }
@@ -1510,6 +1526,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->rdp.setSmartSizing(app->isFloating || stream::shouldUseRdpSmartSizing(app->cfg.width, app->cfg.height, app->cfg.dynamicResolution));
             syncRdpViewport(app);
             syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
             if (!app->isDirectStream) {
               app->interceptor.promoteHookToFront();
             }
@@ -1526,6 +1545,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
           }
           syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
           if ((app->isHostUpdating || app->isReconnecting || (!app->isConnected && app->isConnecting)) &&
               app->hostUpdatingStartedTick > 0) {
             int nextSec = static_cast<int>((GetTickCount64() - app->hostUpdatingStartedTick) / 1000ULL);
@@ -1692,6 +1714,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
               }
               syncInterceptAndHud(app);
+          if (app->isDirectStream && app->cfg.isAndroidHost()) {
+            app->directStream.syncLocalImeState(app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating);
+          }
               refreshHudState(app);
               app->hud.updateStreamStats(0.0, 0.0, ev.codecTag, 0);
               PostMessageW(hwnd, kMsgResyncIntercept, 0, 0);
@@ -2539,7 +2564,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   app->hud.setLightTheme(app->cfg.lightTheme);
   app->hud.setUiFont(app->cfg.uiFont);
   app->interceptor.setClickResumeExcludeWindows(
-      {app->hud.capsuleWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
+      {app->hud.capsuleWindow(), app->hud.imeSwitchWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
 
   if (!app->isDirectStream && cfg.fullscreen) {
     applyFullscreenMode(app.get(), true);
@@ -2635,6 +2660,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     dsCb.onImeCompositionChanged = [&app](const std::wstring& compText, int cursorPos, int clientX, int clientY) {
       if (app && app->hud.imePillWindow()) {
         app->hud.setImeComposition(compText, cursorPos, clientX, clientY);
+      }
+    };
+    dsCb.onRemoteImeShownChanged = [&app](bool imeShown) {
+      if (app) {
+        app->hud.setRemoteImeShown(imeShown);
       }
     };
 

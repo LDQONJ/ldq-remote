@@ -1317,6 +1317,13 @@ class DirectStreamEngine(
     }
   }
 
+  override fun sendToggleRemoteIme(targetMode: DirectStreamProtocol.HostImeInputMode) {
+    val payload = DirectStreamProtocol.encodeImeToggle(targetMode)
+    sendExecutor.execute {
+      sendPacketSync(DirectStreamProtocol.MSG_IME_TOGGLE, payload)
+    }
+  }
+
   override fun setClientAudioMuted(muted: Boolean) {
     clientAudioMuted = muted
     audioPlayer.setMuted(muted)

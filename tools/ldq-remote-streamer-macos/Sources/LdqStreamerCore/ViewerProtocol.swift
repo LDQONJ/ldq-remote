@@ -918,14 +918,21 @@ public struct DirectStreamTunnelMetrics: Equatable, Sendable {
     public let hostRetransTotal: Int64
 }
 
+public enum DirectStreamCaretFlags {
+    public static let valid: UInt8 = 0x01
+    public static let imeShown: UInt8 = 0x02
+}
+
 public struct DirectStreamCaretPos: Equatable, Sendable {
     public let valid: Bool
+    public let imeShown: Bool
     public let x: UInt16
     public let y: UInt16
     public let height: UInt16
 
-    public init(valid: Bool = false, x: UInt16 = 0, y: UInt16 = 0, height: UInt16 = 18) {
+    public init(valid: Bool = false, imeShown: Bool = false, x: UInt16 = 0, y: UInt16 = 0, height: UInt16 = 18) {
         self.valid = valid
+        self.imeShown = imeShown
         self.x = x
         self.y = y
         self.height = height
@@ -1134,8 +1141,10 @@ public enum ViewerWireCodec {
     public static func parseCaretPos(_ data: Data) -> DirectStreamCaretPos? {
         guard data.count >= 7 else { return nil }
         let base = data.startIndex
+        let flags = data[base]
         return DirectStreamCaretPos(
-            valid: data[base] != 0,
+            valid: (flags & DirectStreamCaretFlags.valid) != 0,
+            imeShown: (flags & DirectStreamCaretFlags.imeShown) != 0,
             x: readUInt16BE(data, offset: 1),
             y: readUInt16BE(data, offset: 3),
             height: readUInt16BE(data, offset: 5)
@@ -4207,6 +4216,24 @@ public func hudComputeAnchoredPanelTopOffset(
     let anchorOnCapsuleY = capTop + max(1.0, capsuleHeight) * clampedFrac
     let desiredTop = anchorOnCapsuleY - effPanelH * clampedFrac
     return min(max(desiredTop, minTop), maxTop)
+}
+
+public func hudComputeRightImeSwitchButtonTopOffset(
+    containerHeight: Double,
+    capsuleTop: Double,
+    capsuleHeight: Double,
+    buttonSize: Double = 40.0,
+    gap: Double = 8.0,
+    marginV: Double = 8.0
+) -> Double {
+    let minTop = marginV
+    let maxTop = max(minTop, containerHeight - buttonSize - marginV)
+    let belowTop = capsuleTop + capsuleHeight + gap
+    if belowTop <= maxTop {
+        return max(minTop, belowTop)
+    }
+    let aboveTop = capsuleTop - gap - buttonSize
+    return min(max(aboveTop, minTop), maxTop)
 }
 
 public struct HudPanelDockAnimFrame: Equatable, Sendable {

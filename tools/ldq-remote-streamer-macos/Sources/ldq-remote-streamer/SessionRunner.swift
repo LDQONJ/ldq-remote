@@ -742,6 +742,10 @@ final class StreamServerRuntime {
                         caretProbe.notifyInputActivity()
                     }
 
+                case MsgType.imeToggle.rawValue:
+                    let reqMode = StreamProtocol.parseImeToggle(body) ?? .unknown
+                    caretProbe.requestImeToggle(requestedMode: reqMode)
+
                 default:
                     break
                 }

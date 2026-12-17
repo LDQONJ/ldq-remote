@@ -51,6 +51,7 @@ object DirectStreamProtocol {
   const val MSG_AUTH = 0x1F
   const val MSG_SET_VIDEO_ENCODER = 0x20
   const val MSG_IME_STATE = 0x21
+  const val MSG_IME_TOGGLE = 0x22
 
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02
@@ -87,6 +88,7 @@ object DirectStreamProtocol {
   const val SPECIAL_ANDROID_DIM_SCREEN_OFF = 11
   const val SPECIAL_ANDROID_KEEP_UNLOCKED_ON = 12
   const val SPECIAL_ANDROID_KEEP_UNLOCKED_OFF = 13
+  const val SPECIAL_ANDROID_SWITCH_IME = 14
 
   const val EXTEND_PLACEMENT_RIGHT = 0
   const val EXTEND_PLACEMENT_LEFT = 1
@@ -114,6 +116,7 @@ object DirectStreamProtocol {
   const val PEN_FLAG_HAS_ROTATION = 0x20
 
   const val CARET_FLAG_VALID = 0x01
+  const val CARET_FLAG_IME_SHOWN = 0x02
 
   const val IME_MODE_UNKNOWN = 0
   const val IME_MODE_ENGLISH = 1
@@ -174,6 +177,7 @@ object DirectStreamProtocol {
     val x: Int,
     val y: Int,
     val height: Int,
+    val imeShown: Boolean = false,
   )
 
   data class VideoInfo(
@@ -663,6 +667,7 @@ object DirectStreamProtocol {
       x = x,
       y = y,
       height = height,
+      imeShown = (flags and CARET_FLAG_IME_SHOWN) != 0,
     )
   }
 
@@ -724,6 +729,26 @@ object DirectStreamProtocol {
       conversionOpen = (flags and IME_FLAG_CONVERSION_OPEN) != 0,
       label = label,
     )
+  }
+
+  fun resolveImeToggleTargetMode(current: HostImeInputMode): HostImeInputMode = when (current) {
+    HostImeInputMode.CHINESE -> HostImeInputMode.ENGLISH
+    HostImeInputMode.ENGLISH -> HostImeInputMode.CHINESE
+    HostImeInputMode.UNKNOWN -> HostImeInputMode.UNKNOWN
+  }
+
+  fun encodeImeToggle(targetMode: HostImeInputMode): ByteArray {
+    val modeByte = when (targetMode) {
+      HostImeInputMode.UNKNOWN -> IME_MODE_UNKNOWN
+      HostImeInputMode.ENGLISH -> IME_MODE_ENGLISH
+      HostImeInputMode.CHINESE -> IME_MODE_CHINESE
+    }.toByte()
+    return byteArrayOf(modeByte)
+  }
+
+  fun parseImeToggle(payload: ByteArray): HostImeInputMode? {
+    if (payload.isEmpty()) return null
+    return HostImeInputMode.fromWire(payload[0].toInt() and 0xFF)
   }
 
   fun parseExtendControl(payload: ByteArray): ExtendControlEvent? {

@@ -1049,6 +1049,14 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   wcCap.lpszClassName = L"LDQViewerCapsule";
   RegisterClassExW(&wcCap);
 
+  WNDCLASSEXW wcImeSwitch{};
+  wcImeSwitch.cbSize = sizeof(wcImeSwitch);
+  wcImeSwitch.lpfnWndProc = imeSwitchWndProc;
+  wcImeSwitch.hInstance = hInst_;
+  wcImeSwitch.hCursor = LoadCursorW(nullptr, IDC_HAND);
+  wcImeSwitch.lpszClassName = L"LDQViewerImeSwitch";
+  RegisterClassExW(&wcImeSwitch);
+
   WNDCLASSEXW wcPanel{};
   wcPanel.cbSize = sizeof(wcPanel);
   wcPanel.lpfnWndProc = panelWndProc;
@@ -1110,6 +1118,18 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
       this);
   if (!capsuleHwnd_) return false;
 
+  imeSwitchHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      L"LDQViewerImeSwitch",
+      L"",
+      WS_POPUP,
+      0, 0, 40, 40,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!imeSwitchHwnd_) return false;
+
   panelHwnd_ = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_TOOLWINDOW,
       L"LDQViewerHudPanel",
@@ -1168,6 +1188,10 @@ void HudOverlay::destroy() {
     DestroyWindow(panelHwnd_);
     panelHwnd_ = nullptr;
   }
+  if (imeSwitchHwnd_) {
+    DestroyWindow(imeSwitchHwnd_);
+    imeSwitchHwnd_ = nullptr;
+  }
   if (capsuleHwnd_) {
     DestroyWindow(capsuleHwnd_);
     capsuleHwnd_ = nullptr;
@@ -1194,6 +1218,7 @@ void HudOverlay::syncVisibility() {
     if (netHudHwnd_) ShowWindow(netHudHwnd_, SW_HIDE);
     if (imePillHwnd_) ShowWindow(imePillHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
+    if (imeSwitchHwnd_) ShowWindow(imeSwitchHwnd_, SW_HIDE);
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
     if (waitHwnd_) ShowWindow(waitHwnd_, SW_HIDE);
@@ -1206,6 +1231,9 @@ void HudOverlay::syncVisibility() {
   }
   if (capsuleHwnd_) {
     ShowWindow(capsuleHwnd_, (panelOpen_ || isFloating_) ? SW_HIDE : SW_SHOWNOACTIVATE);
+  }
+  if (imeSwitchHwnd_) {
+    ShowWindow(imeSwitchHwnd_, shouldShowImeSwitchButton() ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (imePillHwnd_) {
@@ -1228,7 +1256,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (!ownerHwnd_) return;
 
   auto isOverlayHwnd = [&](HWND h) -> bool {
-    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
+    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == imeSwitchHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
   };
   auto isTopmost = [](HWND h) -> bool {
     return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1269,10 +1297,11 @@ void HudOverlay::syncZOrder(bool force) {
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (!force && topmostApplied_ == wantTopmost) {
     bool healthy = true;
-    HWND overlays[6] = {
+    HWND overlays[7] = {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
         (imePillHwnd_ && IsWindowVisible(imePillHwnd_)) ? imePillHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
+        (imeSwitchHwnd_ && IsWindowVisible(imeSwitchHwnd_)) ? imeSwitchHwnd_ : nullptr,
         (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
         (panelHwnd_ && (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
         (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
@@ -1314,6 +1343,7 @@ void HudOverlay::syncZOrder(bool force) {
   applyZ(netHudHwnd_);
   applyZ(imePillHwnd_);
   applyZ(capsuleHwnd_);
+  applyZ(imeSwitchHwnd_);
   applyZ(floatingOverlayHwnd_);
   if (waitActive) {
     applyZ(waitHwnd_);
@@ -1734,6 +1764,7 @@ void HudOverlay::rebuildNetHudLayout(int dpi) {
 }
 
 void HudOverlay::rebuildCapsuleLayout(int dpi) {
+  imeSwitchSize_ = scalePx(40, dpi);
   if (isCompactControlIconMode()) {
     int sz = scalePx(40, dpi);
     capsuleW_ = sz;
@@ -3659,8 +3690,20 @@ void HudOverlay::repositionCapsule() {
   int cx = 0, cy = 0, cw = 0, ch = 0;
   if (!capsuleHwnd_ || panelOpen_) return;
   if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
-  HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, currentDpi());
+  const int dpi = currentDpi();
+  HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
   renderCapsule(capRc.x, capRc.y);
+  repositionImeSwitchButton();
+}
+
+void HudOverlay::repositionImeSwitchButton() {
+  if (!imeSwitchHwnd_ || !shouldShowImeSwitchButton()) return;
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  const int dpi = currentDpi();
+  HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
+  HudRect btnRc = hud_fmt::computeRightImeSwitchButtonRect(cx, cy, cw, ch, capRc, imeSwitchSize_, dpi);
+  renderImeSwitchButton(btnRc.x, btnRc.y);
 }
 
 void HudOverlay::repositionPanel() {
@@ -3744,6 +3787,16 @@ void HudOverlay::reposition() {
   repositionPanel();
   repositionWaitModal();
   repositionFloatingOverlay();
+}
+
+void HudOverlay::setRemoteImeShown(bool shown) {
+  if (remoteImeShown_ == shown) return;
+  remoteImeShown_ = shown;
+  if (!imeSwitchHwnd_) return;
+  if (shouldShowImeSwitchButton()) {
+    repositionImeSwitchButton();
+  }
+  syncVisibility();
 }
 
 void HudOverlay::setImeComposition(
@@ -4331,8 +4384,37 @@ void HudOverlay::renderImePill(int winX, int winY) {
   surface.commit(imePillHwnd_, winX, winY);
 }
 
+void HudOverlay::renderRightOrbButton(HWND targetHwnd, int winX, int winY, int sz, int iconId, bool hovered) {
+  if (!targetHwnd || sz <= 0) return;
+  int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(sz, sz)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+  D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(sz), static_cast<float>(sz)};
+  float radius = static_cast<float>(sz) * 0.5f;
+  const D2D1_COLOR_F bg = hovered ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
+  const D2D1_COLOR_F bd = hovered ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f);
+  fillAndStrokeRoundedRect(rt, box, radius, bg, bd, 1.0f);
+  drawHeroIcon(
+      rt,
+      iconId,
+      box.right * 0.5f,
+      box.bottom * 0.5f,
+      static_cast<float>(scalePx(20, dpi)),
+      kOverlayTextPrimary);
+  surface.commit(targetHwnd, winX, winY);
+}
+
+void HudOverlay::renderImeSwitchButton(int winX, int winY) {
+  renderRightOrbButton(imeSwitchHwnd_, winX, winY, imeSwitchSize_, kIconKey, hoverImeSwitch_);
+}
+
 void HudOverlay::renderCapsule(int winX, int winY) {
   if (!capsuleHwnd_ || capsuleW_ <= 0 || capsuleH_ <= 0) return;
+  if (isCompactControlIconMode()) {
+    renderRightOrbButton(capsuleHwnd_, winX, winY, capsuleW_, kIconControlPanel, hoverCapsule_);
+    return;
+  }
   int dpi = currentDpi();
   LayeredRenderSurface surface;
   if (!surface.begin(capsuleW_, capsuleH_)) return;
@@ -4340,18 +4422,7 @@ void HudOverlay::renderCapsule(int winX, int winY) {
 
   D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(capsuleW_), static_cast<float>(capsuleH_)};
   float radius = (box.bottom - box.top) * 0.5f;
-  if (isCompactControlIconMode()) {
-    const D2D1_COLOR_F bg = hoverCapsule_ ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
-    const D2D1_COLOR_F bd = hoverCapsule_ ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f);
-    fillAndStrokeRoundedRect(rt, box, radius, bg, bd, 1.0f);
-    drawHeroIcon(
-        rt,
-        kIconControlPanel,
-        box.right * 0.5f,
-        box.bottom * 0.5f,
-        static_cast<float>(scalePx(20, dpi)),
-        kOverlayTextPrimary);
-  } else {
+  {
     fillAndStrokeRoundedRect(
         rt,
         box,
@@ -5434,6 +5505,19 @@ LRESULT CALLBACK HudOverlay::imePillWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
   }
 }
 
+void HudOverlay::updateRightRailDragDeltaY(int dy) {
+  if (!ownerHwnd_) return;
+  RECT ownerRc{};
+  GetClientRect(ownerHwnd_, &ownerRc);
+  int ch = ownerRc.bottom - ownerRc.top;
+  int marginV = scalePx(8, currentDpi());
+  int travel = max(1, ch - capsuleH_ - marginV * 2);
+  capsuleFraction_ = std::clamp(
+      capsuleFraction_ + static_cast<float>(dy) / static_cast<float>(travel),
+      0.0f, 1.0f);
+  repositionCapsule();
+}
+
 LRESULT CALLBACK HudOverlay::capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   switch (msg) {
@@ -5453,17 +5537,9 @@ LRESULT CALLBACK HudOverlay::capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
           if (!self->capsuleMoved_ && std::abs(dy) > thresh) {
             self->capsuleMoved_ = true;
           }
-          if (self->capsuleMoved_ && self->ownerHwnd_) {
-            RECT ownerRc{};
-            GetClientRect(self->ownerHwnd_, &ownerRc);
-            int ch = ownerRc.bottom - ownerRc.top;
-            int marginV = self->scalePx(8, self->currentDpi());
-            int travel = max(1, ch - self->capsuleH_ - marginV * 2);
-            self->capsuleFraction_ = std::clamp(
-                self->capsuleFraction_ + static_cast<float>(dy) / static_cast<float>(travel),
-                0.0f, 1.0f);
+          if (self->capsuleMoved_) {
             self->capsuleDragStartScreen_ = cur;
-            self->repositionCapsule();
+            self->updateRightRailDragDeltaY(dy);
           }
           return 0;
         }
@@ -5501,6 +5577,76 @@ LRESULT CALLBACK HudOverlay::capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
           GetClientRect(hwnd, &rc);
           if (PtInRect(&rc, pt)) {
             self->openControlPanel();
+          }
+        }
+      }
+      return 0;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+LRESULT CALLBACK HudOverlay::imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_MOUSEMOVE:
+      if (self) {
+        if (self->draggingImeSwitch_) {
+          POINT cur{};
+          GetCursorPos(&cur);
+          int dy = cur.y - self->imeSwitchDragStartScreen_.y;
+          int thresh = self->scalePx(5, self->currentDpi());
+          if (!self->imeSwitchMoved_ && std::abs(dy) > thresh) {
+            self->imeSwitchMoved_ = true;
+          }
+          if (self->imeSwitchMoved_) {
+            self->imeSwitchDragStartScreen_ = cur;
+            self->updateRightRailDragDeltaY(dy);
+          }
+          return 0;
+        }
+        if (!self->hoverImeSwitch_) {
+          self->hoverImeSwitch_ = true;
+          self->repositionImeSwitchButton();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && self->hoverImeSwitch_) {
+        self->hoverImeSwitch_ = false;
+        self->repositionImeSwitchButton();
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (self) {
+        self->draggingImeSwitch_ = true;
+        self->imeSwitchMoved_ = false;
+        GetCursorPos(&self->imeSwitchDragStartScreen_);
+        SetCapture(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->draggingImeSwitch_) {
+        bool didDrag = self->imeSwitchMoved_;
+        self->draggingImeSwitch_ = false;
+        self->imeSwitchMoved_ = false;
+        ReleaseCapture();
+        if (!didDrag) {
+          POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+          RECT rc{};
+          GetClientRect(hwnd, &rc);
+          if (PtInRect(&rc, pt) && self->callbacks_.onSendSpecialAction) {
+            self->callbacks_.onSendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
           }
         }
       }

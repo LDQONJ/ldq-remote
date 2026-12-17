@@ -95,6 +95,7 @@ final class DirectStreamClient {
     private var lastMouseNormX: UInt16 = 0
     private var lastMouseNormY: UInt16 = 0
     private var hasLastMouseNorm: Bool = false
+    private var lastSentControllerImeState: HostImeState?
 
     private static let concealedPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -119,6 +120,7 @@ final class DirectStreamClient {
     var onDisplayListChanged: ((DisplayListMessage) -> Void)?
     private var activeDisplayList: DisplayListMessage?
     var onCaretPosChanged: ((DirectStreamCaretPos) -> Void)?
+    var onImeToggleRequested: ((HostImeInputMode) -> Void)?
     var onTunnelMetrics: ((DirectStreamTunnelMetrics) -> Void)?
     var onDecodeStats: ((_ fps: Double, _ streamMbps: Double) -> Void)?
     var onHostUpdating: (() -> Void)?
@@ -307,6 +309,9 @@ final class DirectStreamClient {
         stateLock.unlock()
 
         let held = takeHeldInputsForRelease(fallbackStreamW: fallbackW, fallbackStreamH: fallbackH)
+        inputLock.lock()
+        lastSentControllerImeState = nil
+        inputLock.unlock()
         if fd >= 0 {
             socketWriteLock.lock()
             for sc in held.keys {
@@ -596,6 +601,30 @@ final class DirectStreamClient {
         )
     }
 
+    func sendControllerImeState(_ state: HostImeState) {
+        stateLock.lock()
+        let active = !stopped && config.isHostAndroid && videoInfoReceived
+        stateLock.unlock()
+        guard active else { return }
+
+        inputLock.lock()
+        if lastSentControllerImeState == nil && state.mode == .unknown {
+            inputLock.unlock()
+            return
+        }
+        if lastSentControllerImeState == state {
+            inputLock.unlock()
+            return
+        }
+        lastSentControllerImeState = state
+        inputLock.unlock()
+
+        enqueuePacket(
+            type: MsgType.imeState.rawValue,
+            payload: StreamProtocol.encodeImeState(state)
+        )
+    }
+
     private func takeHeldInputsForRelease(fallbackStreamW: Int, fallbackStreamH: Int) -> (keys: [WinScancode], buttons: [UInt8], x: UInt16, y: UInt16) {
         inputLock.lock()
         let keys = Array(heldScancodes)
@@ -759,6 +788,9 @@ final class DirectStreamClient {
         }
         sockFD = fd
         videoInfoReceived = false
+        inputLock.lock()
+        lastSentControllerImeState = nil
+        inputLock.unlock()
         let cfgSnapshot = config
         let dynDims = resolveTargetStreamDimensionsLocked(cfg: cfgSnapshot)
         currentStreamW = dynDims.width
@@ -978,6 +1010,12 @@ final class DirectStreamClient {
                 DispatchQueue.main.async { [weak self] in
                     self?.onCaretPosChanged?(caret)
                 }
+            }
+
+        case MsgType.imeToggle.rawValue:
+            let reqMode = StreamProtocol.parseImeToggle(body) ?? .unknown
+            DispatchQueue.main.async { [weak self] in
+                self?.onImeToggleRequested?(reqMode)
             }
 
         case MsgType.tunnelMetrics.rawValue:

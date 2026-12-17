@@ -41,6 +41,7 @@ struct DirectStreamCallbacks {
   std::function<void(const std::string& message)> onFatalError;
   std::function<void(double fps, double rxMbps, const std::string& codecTag, const stream::TunnelMetrics& tm)> onStats;
   std::function<void(const std::wstring& compText, int cursorPos, int clientX, int clientY)> onImeCompositionChanged;
+  std::function<void(bool imeShown)> onRemoteImeShownChanged;
   std::function<void(const stream::HostDisplayList& list)> onDisplayListUpdated;
   std::function<void(const stream::HostEncoderList& list)> onEncoderListUpdated;
 };
@@ -86,6 +87,7 @@ class DirectStreamHost {
   void setFullscreen(bool fullscreen) { cfg_.fullscreen = fullscreen; }
   void onPaint();
   void onFocusChanged(bool focused);
+  void syncLocalImeState(bool panelOpen);
   void onHookScanCode(uint16_t scanCode, bool extended, bool isDown);
   bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen);
 
@@ -129,6 +131,9 @@ class DirectStreamHost {
 
   static constexpr UINT kMsgSyncRemoteCursor = WM_APP + 65;
   static constexpr UINT kMsgRemoteCaretUpdated = WM_APP + 66;
+  static constexpr UINT kMsgSyncControllerImeState = WM_APP + 67;
+  static constexpr UINT kMsgToggleControllerIme = WM_APP + 68;
+  static constexpr UINT_PTR kTimerImeToggleVerify = 0x4C44;
 
   bool connectSocket(const std::string& host, int port, std::string& errOut);
   void stopNetworkThreads(bool sendLockIfConfigured);
@@ -145,6 +150,10 @@ class DirectStreamHost {
   void recordLocalCursorTarget(uint16_t sx, uint16_t sy);
   void enqueueTextInput(const std::string& utf8);
   static bool canForwardWindowKeyboard(HWND hwnd, bool panelOpen);
+  bool ensureControllerTsf();
+  void releaseControllerTsf();
+  void syncControllerImeState(HWND hwnd, bool focused);
+  void toggleControllerImeState(HWND hwnd, uint8_t requestedMode, bool panelOpen);
   stream::AndroidImePopupLayout updateImeCandidateWindowPosition(HWND hwnd);
   std::vector<uint8_t> buildVideoConfigPayload(bool hevcAllowed) const;
 
@@ -222,6 +231,8 @@ class DirectStreamHost {
 
   std::mutex caretMu_;
   bool remoteCaretValid_ = false;
+  bool remoteImeShown_ = false;
+  bool lastNotifiedRemoteImeShown_ = false;
   uint16_t remoteCaretX_ = 0;
   uint16_t remoteCaretY_ = 0;
   uint16_t remoteCaretH_ = 0;
@@ -267,6 +278,14 @@ class DirectStreamHost {
   int uiImeAnchorY_ = 0;
   std::wstring uiLastCompText_;
   int uiLastCursorPos_ = 0;
+  bool hasSentControllerIme_ = false;
+  uint8_t lastSentControllerImeMode_ = stream::IME_MODE_UNKNOWN;
+  uint8_t lastSentControllerImeFlags_ = 0;
+  HKL lastChineseControllerHkl_ = nullptr;
+  void* controllerTfThreadMgr_ = nullptr;
+  unsigned long controllerTfClientId_ = 0;
+  bool pendingImeToggleVerify_ = false;
+  uint8_t pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
 
   mutable std::mutex displayListMu_;
   stream::HostDisplayList activeDisplayList_{};

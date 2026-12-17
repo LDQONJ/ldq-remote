@@ -150,6 +150,8 @@ uint8_t classify_windows_ime_mode(
     DWORD conv_mode,
     bool caps_lock);
 
+uint8_t resolve_ime_toggle_target_mode(uint8_t requested_mode, uint8_t current_mode);
+
 /**
  * Probes the active Windows text caret / focused input box in stream coordinates.
  * Must be created and destroyed on the same COM-initialized background thread.
@@ -163,6 +165,7 @@ class CaretProbeSession {
 
   CaretFocusSample probe(const DesktopRect& rect, uint32_t stream_w, uint32_t stream_h);
   HostImeStateSample probe_ime_state();
+  void toggle_ime_mode(uint8_t requested_mode);
 
  private:
   struct Impl;

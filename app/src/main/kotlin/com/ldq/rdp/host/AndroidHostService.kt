@@ -197,6 +197,7 @@ class AndroidHostService : Service() {
       guideOverlay = overlay,
       screenDimmer = dimmer,
       onClipboardFallbackWrite = { text -> clipBridgeRef?.markSuppressNextEcho(text) },
+      onOpenInputMethodPicker = { openAndroidInputMethodPicker() },
     )
     val translator = HostInputTranslator(
       actions = executor,
@@ -265,6 +266,7 @@ class AndroidHostService : Service() {
               streamFps = snap?.fps ?: 0,
             )
           }
+          serverRef?.updateImeShown(currentCombinedImeShown())
           AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
           AndroidHostTunnelController.triggerStatusRefreshNow()
           val latestState = AndroidHostCoordinator.uiState.value
@@ -288,6 +290,7 @@ class AndroidHostService : Service() {
           AndroidHostCoordinator.publishState {
             it.copy(streaming = false, audioCapturing = false)
           }
+          serverRef?.updateImeShown(currentCombinedImeShown())
           AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
           AndroidHostTunnelController.triggerStatusRefreshNow()
           val latestSettings = AndroidHostCoordinator.settings.value
@@ -310,6 +313,15 @@ class AndroidHostService : Service() {
     AndroidHostImeService.setCaretListener { snap ->
       server.sendCaretPos(snap.valid, snap.x, snap.y, snap.height)
     }
+    val onImeVisibilityChanged: (Boolean) -> Unit = { _ ->
+      server.updateImeShown(currentCombinedImeShown())
+    }
+    AndroidHostImeService.setImeVisibilityListener(onImeVisibilityChanged)
+    RdpAccessibilityService.setImeVisibilityListener(onImeVisibilityChanged)
+    AndroidHostImeService.setImeToggleRequestListener { targetMode ->
+      server.sendImeToggle(targetMode)
+    }
+    server.updateImeShown(currentCombinedImeShown())
     server.start()
     synchronized(this) {
       projectionAttachedToTunnel = true
@@ -387,6 +399,23 @@ class AndroidHostService : Service() {
     screenOnReceiver = null
   }
 
+  private fun currentCombinedImeShown(): Boolean =
+    AndroidHostImeService.isInputViewShownNow() || RdpAccessibilityService.isImeWindowVisible()
+
+  private fun openAndroidInputMethodPicker(): Boolean {
+    if (AndroidHostImeService.showInputMethodPickerFromIme()) {
+      return true
+    }
+    if (AndroidHostImePickerActivity.launch(applicationContext)) {
+      return true
+    }
+    mainHandler.post {
+      val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+      runCatching { imm?.showInputMethodPicker() }
+    }
+    return true
+  }
+
   private fun restorePreviousImeOnDisconnect() {
     val restored = runCatching { AndroidHostImeService.restorePreviousInputMethod(this) }.getOrDefault(false)
     if (restored) {
@@ -410,6 +439,10 @@ class AndroidHostService : Service() {
   private fun cleanupRuntime() {
     restorePreviousImeOnDisconnect()
     AndroidHostImeService.setCaretListener(null)
+    AndroidHostImeService.setImeVisibilityListener(null)
+    RdpAccessibilityService.setImeVisibilityListener(null)
+    AndroidHostImeService.setImeToggleRequestListener(null)
+    AndroidHostImeService.updateControllerImeState(com.ldq.rdp.rdp.DirectStreamProtocol.HostImeState())
     unregisterScreenOnObserver()
 
     val shouldDetach = synchronized(this) {

@@ -18,6 +18,7 @@ import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -29,6 +30,7 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.ldq.rdp.rdp.DirectStreamProtocol
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -52,6 +54,8 @@ class AndroidHostImeService : InputMethodService() {
   private var lastUiNightMode: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
   private var inputRootView: View? = null
   private var bottomSpacerView: View? = null
+  private var controllerImeBadgeView: TextView? = null
+  private var controllerImeBadgeNight: Boolean = true
   private val delayedCaretRecheck = Runnable {
     runCatching {
       currentInputConnection?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
@@ -67,8 +71,10 @@ class AndroidHostImeService : InputMethodService() {
     mainHandler.removeCallbacks(delayedCaretRecheck)
     inputRootView = null
     bottomSpacerView = null
+    controllerImeBadgeView = null
     if (activeInstance === this) {
       activeInstance = null
+      updateInputViewShown(false)
     }
     super.onDestroy()
   }
@@ -79,10 +85,17 @@ class AndroidHostImeService : InputMethodService() {
 
   override fun onWindowShown() {
     super.onWindowShown()
+    updateInputViewShown(true)
     val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     syncWindowNavigationBar(isNight)
     updateBottomSpacerHeight()
+    applyControllerImeState(controllerImeState)
     requestCaretUpdatesNow(withDelayedRecheck = true)
+  }
+
+  override fun onWindowHidden() {
+    super.onWindowHidden()
+    updateInputViewShown(false)
   }
 
   override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -92,12 +105,15 @@ class AndroidHostImeService : InputMethodService() {
 
   override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
     super.onStartInputView(editorInfo, restarting)
+    updateInputViewShown(true)
+    applyControllerImeState(controllerImeState)
     requestCaretUpdatesNow(withDelayedRecheck = true)
   }
 
   override fun onFinishInput() {
     mainHandler.removeCallbacks(delayedCaretRecheck)
     super.onFinishInput()
+    updateInputViewShown(false)
     lastValidCaretAtMs = 0L
     caretListener?.invoke(HostCaretSnapshot(valid = false))
   }
@@ -105,6 +121,7 @@ class AndroidHostImeService : InputMethodService() {
   override fun onFinishInputView(finishingInput: Boolean) {
     mainHandler.removeCallbacks(delayedCaretRecheck)
     super.onFinishInputView(finishingInput)
+    updateInputViewShown(false)
     lastValidCaretAtMs = 0L
     caretListener?.invoke(HostCaretSnapshot(valid = false))
   }
@@ -352,6 +369,29 @@ class AndroidHostImeService : InputMethodService() {
         setOnClickListener { onClick() }
       }
 
+    val badgeView = TextView(this).apply {
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+      gravity = Gravity.CENTER
+      isClickable = true
+      isFocusable = true
+      setPadding(dp(9), dp(4), dp(9), dp(4))
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        marginEnd = dp(8)
+      }
+      setOnClickListener { v ->
+        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        val target = DirectStreamProtocol.resolveImeToggleTargetMode(controllerImeState.mode)
+        imeToggleListener?.invoke(target)
+      }
+      visibility = View.GONE
+    }
+    controllerImeBadgeView = badgeView
+    controllerImeBadgeNight = isNight
+
     val switchBtn = makeActionButton("切换键盘") {
       val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
       imm?.showInputMethodPicker()
@@ -375,6 +415,7 @@ class AndroidHostImeService : InputMethodService() {
 
     toolbarRow.addView(statusDot)
     toolbarRow.addView(statusText)
+    toolbarRow.addView(badgeView)
     toolbarRow.addView(switchBtn)
     toolbarRow.addView(hideBtn)
 
@@ -386,6 +427,7 @@ class AndroidHostImeService : InputMethodService() {
     }
     inputRootView = root
     bottomSpacerView = bottomSpacer
+    applyControllerImeState(controllerImeState)
 
     root.addView(toolbarRow)
     root.addView(bottomSpacer)
@@ -411,6 +453,56 @@ class AndroidHostImeService : InputMethodService() {
     return root
   }
 
+  private fun applyControllerImeState(state: DirectStreamProtocol.HostImeState) {
+    val badge = controllerImeBadgeView ?: return
+    val label = resolveControllerImeBadgeLabel(state)
+    if (label == null) {
+      badge.visibility = View.GONE
+      return
+    }
+    val density = resources.displayMetrics.density
+    val isNight = controllerImeBadgeNight
+    val isChinese = state.mode == DirectStreamProtocol.HostImeInputMode.CHINESE
+    val fillColor = when {
+      isChinese && isNight -> Color.parseColor("#1A3426")
+      isChinese && !isNight -> Color.parseColor("#DCFCE7")
+      !isChinese && isNight -> Color.parseColor("#232836")
+      else -> Color.parseColor("#E8ECF4")
+    }
+    val strokeColor = when {
+      isChinese && isNight -> Color.parseColor("#22C55E")
+      isChinese && !isNight -> Color.parseColor("#16A34A")
+      !isChinese && isNight -> Color.parseColor("#333A4C")
+      else -> Color.parseColor("#D3DBE8")
+    }
+    val textColor = when {
+      isChinese && isNight -> Color.parseColor("#4ADE80")
+      isChinese && !isNight -> Color.parseColor("#15803D")
+      !isChinese && isNight -> Color.parseColor("#E5E7EB")
+      else -> Color.parseColor("#1F2937")
+    }
+    val rippleColor = when {
+      isChinese && isNight -> Color.parseColor("#2A5940")
+      isChinese && !isNight -> Color.parseColor("#BBF7D0")
+      !isChinese && isNight -> Color.parseColor("#3B4256")
+      else -> Color.parseColor("#CFD8E6")
+    }
+    val cornerRadius = 6f * density
+    val content = GradientDrawable().apply {
+      setColor(fillColor)
+      this.cornerRadius = cornerRadius
+      setStroke(maxOf(1, (1f * density + 0.5f).toInt()), strokeColor)
+    }
+    val mask = GradientDrawable().apply {
+      setColor(Color.WHITE)
+      this.cornerRadius = cornerRadius
+    }
+    badge.text = label
+    badge.setTextColor(textColor)
+    badge.background = RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    badge.visibility = View.VISIBLE
+  }
+
   companion object {
     private const val IME_MASK_ACTION = 0xFF
     private const val IME_FLAG_NO_ENTER_ACTION = 0x40000000
@@ -427,14 +519,68 @@ class AndroidHostImeService : InputMethodService() {
     private var caretListener: ((HostCaretSnapshot) -> Unit)? = null
 
     @Volatile
+    private var imeToggleListener: ((DirectStreamProtocol.HostImeInputMode) -> Unit)? = null
+
+    @Volatile
+    private var imeVisibilityListener: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    private var inputViewShownFlag: Boolean = false
+
+    @Volatile
     private var lastValidCaretAtMs: Long = 0L
+
+    @Volatile
+    private var controllerImeState: DirectStreamProtocol.HostImeState = DirectStreamProtocol.HostImeState()
 
     private val mainHandler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
       Handler(Looper.getMainLooper())
     }
 
+    internal fun resolveControllerImeBadgeLabel(state: DirectStreamProtocol.HostImeState): String? =
+      when (state.mode) {
+        DirectStreamProtocol.HostImeInputMode.CHINESE -> "中"
+        DirectStreamProtocol.HostImeInputMode.ENGLISH -> "英"
+        DirectStreamProtocol.HostImeInputMode.UNKNOWN -> null
+      }
+
+    fun updateControllerImeState(state: DirectStreamProtocol.HostImeState) {
+      controllerImeState = state
+      mainHandler.post {
+        activeInstance?.applyControllerImeState(state)
+      }
+    }
+
     fun setCaretListener(listener: ((HostCaretSnapshot) -> Unit)?) {
       caretListener = listener
+    }
+
+    fun setImeToggleRequestListener(listener: ((DirectStreamProtocol.HostImeInputMode) -> Unit)?) {
+      imeToggleListener = listener
+    }
+
+    fun isInputViewShownNow(): Boolean = inputViewShownFlag
+
+    fun setImeVisibilityListener(listener: ((Boolean) -> Unit)?) {
+      imeVisibilityListener = listener
+    }
+
+    private fun updateInputViewShown(shown: Boolean) {
+      if (inputViewShownFlag != shown) {
+        inputViewShownFlag = shown
+        imeVisibilityListener?.invoke(shown)
+      }
+    }
+
+    fun showInputMethodPickerFromIme(): Boolean {
+      val svc = activeInstance ?: return false
+      if (!isImeSelected(svc)) return false
+      return runSyncOnMain {
+        val imm = svc.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+          ?: return@runSyncOnMain false
+        imm.showInputMethodPicker()
+        true
+      }
     }
 
     fun hasRecentValidCaret(withinMs: Long = 600L): Boolean {

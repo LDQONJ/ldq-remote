@@ -132,6 +132,8 @@ interface RdpEngine {
 
   fun sendSpecialAction(action: Int) = Unit
 
+  fun sendToggleRemoteIme(targetMode: DirectStreamProtocol.HostImeInputMode) = Unit
+
   fun setClientAudioMuted(muted: Boolean) = Unit
 
   /** Updates whether this session owns user window focus for clipboard/local-side effects. */

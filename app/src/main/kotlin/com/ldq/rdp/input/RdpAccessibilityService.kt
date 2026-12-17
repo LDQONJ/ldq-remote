@@ -45,6 +45,21 @@ data class WindowFocusSnapshot(
 )
 
 object WindowFocusEvaluator {
+  fun isVisibleInputMethodWindowBounds(
+    isInputMethodType: Boolean,
+    left: Int,
+    top: Int,
+    right: Int,
+    bottom: Int,
+    displayWidth: Int,
+    displayHeight: Int,
+  ): Boolean {
+    if (!isInputMethodType) return false
+    if (right <= left || bottom <= top) return false
+    if (displayWidth <= 0 || displayHeight <= 0) return true
+    return left < displayWidth && right > 0 && top < displayHeight && bottom > 0
+  }
+
   /**
    * Returns true only when Android's focused interactive window(s) all belong to [ownPackageName].
    * Freeform pop-up windows, IMEs, notification shades, or secure overlays cause this to return false.
@@ -70,6 +85,7 @@ object WindowFocusEvaluator {
 class RdpAccessibilityService : AccessibilityService() {
 
   @Volatile private var lastLoggedFocusState: Boolean? = null
+  @Volatile private var lastImeWindowVisible: Boolean? = null
 
   override fun onServiceConnected() {
     super.onServiceConnected()
@@ -121,6 +137,7 @@ class RdpAccessibilityService : AccessibilityService() {
     if (activeInstance === this) {
       activeInstance = null
     }
+    updateImeWindowVisible(false)
     RdpInputSessionBridge.setAccessibilityServiceRunning(false)
     RdpInputSessionBridge.updateAccessibilityWindowFocus(false)
     AndroidHostCoordinator.refreshCapabilities(applicationContext)
@@ -131,14 +148,40 @@ class RdpAccessibilityService : AccessibilityService() {
     if (activeInstance === this) {
       activeInstance = null
     }
+    updateImeWindowVisible(false)
     RdpInputSessionBridge.setAccessibilityServiceRunning(false)
     RdpInputSessionBridge.updateAccessibilityWindowFocus(false)
     AndroidHostCoordinator.refreshCapabilities(applicationContext)
     super.onDestroy()
   }
 
+  private fun updateImeWindowVisible(visible: Boolean) {
+    imeWindowVisible = visible
+    if (lastImeWindowVisible != visible) {
+      lastImeWindowVisible = visible
+      imeVisibilityListener?.invoke(visible)
+    }
+  }
+
+  private fun queryDefaultDisplayBounds(): Pair<Int, Int> {
+    val dm = resources.displayMetrics
+    val display = (getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager)
+      ?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+    if (display != null) {
+      val real = android.util.DisplayMetrics()
+      @Suppress("DEPRECATION")
+      display.getRealMetrics(real)
+      if (real.widthPixels > 0 && real.heightPixels > 0) {
+        return real.widthPixels to real.heightPixels
+      }
+    }
+    return dm.widthPixels to dm.heightPixels
+  }
+
   private fun refreshRdpWindowFocus(): Boolean {
-    val snapshots = runCatching { captureWindowSnapshots() }.getOrElse { emptyList() }
+    val (snapshots, imeVisible) = runCatching { captureWindowSnapshotsAndIme() }
+      .getOrElse { emptyList<WindowFocusSnapshot>() to false }
+    updateImeWindowVisible(imeVisible)
     val fallbackPkg = if (snapshots.none { it.isFocused }) {
       readRootPackageName(runCatching { rootInActiveWindow }.getOrNull())
     } else {
@@ -160,15 +203,33 @@ class RdpAccessibilityService : AccessibilityService() {
     return focusedRdp
   }
 
-  private fun captureWindowSnapshots(): List<WindowFocusSnapshot> {
-    val currentWindows = windows ?: return emptyList()
+  private fun captureWindowSnapshotsAndIme(): Pair<List<WindowFocusSnapshot>, Boolean> {
+    val currentWindows = windows ?: return emptyList<WindowFocusSnapshot>() to false
+    val (dispW, dispH) = queryDefaultDisplayBounds()
+    val bounds = Rect()
+    var imeVisible = false
     val activeFallbackPkg by lazy(LazyThreadSafetyMode.NONE) {
       readRootPackageName(runCatching { rootInActiveWindow }.getOrNull())
     }
-    return currentWindows.map { win ->
+    val snapshots = currentWindows.map { win ->
       val focused = win.isFocused
       val isApp = win.type == AccessibilityWindowInfo.TYPE_APPLICATION
       val isActive = win.isActive
+      if (!imeVisible && win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+        win.getBoundsInScreen(bounds)
+        if (WindowFocusEvaluator.isVisibleInputMethodWindowBounds(
+            isInputMethodType = true,
+            left = bounds.left,
+            top = bounds.top,
+            right = bounds.right,
+            bottom = bounds.bottom,
+            displayWidth = dispW,
+            displayHeight = dispH,
+          )
+        ) {
+          imeVisible = true
+        }
+      }
       val pkg = if (focused) {
         readRootPackageName(runCatching { win.root }.getOrNull())
           ?: if (isApp && isActive) activeFallbackPkg else null
@@ -182,6 +243,7 @@ class RdpAccessibilityService : AccessibilityService() {
         packageName = pkg,
       )
     }
+    return snapshots to imeVisible
   }
 
   @Suppress("DEPRECATION")
@@ -212,7 +274,31 @@ class RdpAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastNoEditableLogAtMs: Long = 0L
 
+    @Volatile
+    private var imeWindowVisible: Boolean = false
+
+    @Volatile
+    private var imeVisibilityListener: ((Boolean) -> Unit)? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun isImeWindowVisible(): Boolean = imeWindowVisible
+
+    fun setImeVisibilityListener(listener: ((Boolean) -> Unit)?) {
+      imeVisibilityListener = listener
+    }
+
+    fun startActivitySafely(intent: Intent, options: Bundle? = null): Boolean {
+      val svc = activeInstance ?: return false
+      return runCatching {
+        if (options != null) {
+          svc.startActivity(intent, options)
+        } else {
+          svc.startActivity(intent)
+        }
+        true
+      }.getOrDefault(false)
+    }
 
     fun isServiceEnabledInSettings(context: Context): Boolean {
       val a11yMasterOn = runCatching {

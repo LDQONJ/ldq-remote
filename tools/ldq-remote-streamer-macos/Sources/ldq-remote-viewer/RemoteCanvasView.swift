@@ -58,6 +58,9 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     private var scrollAccumX: Double = 0
     private var scrollAccumY: Double = 0
     private var androidLeftDragFilter = AndroidLeftDragBoundsFilter()
+    private var inputSourceObserver: NSObjectProtocol?
+    private var lastChineseInputSourceID: String?
+    private var lastEnglishInputSourceID: String?
 
     override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device ?? MTLCreateSystemDefaultDevice())
@@ -69,15 +72,46 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         commonInit()
     }
 
+    deinit {
+        if let obs = inputSourceObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            inputSourceObserver = nil
+        }
+    }
+
     private func commonInit() {
         wantsLayer = true
         autoResizeDrawable = true
         layerContentsPlacement = .scaleAxesIndependently
         registerForDraggedTypes([.fileURL])
+        let distName = NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: distName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncControllerImeState()
+        }
     }
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            syncControllerImeState()
+        }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            streamClient?.sendControllerImeState(.unknown)
+        }
+        return ok
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -276,6 +310,110 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
 
     func syncCapsLockStateFromSystem() {
         modifierDownState[0x39] = NSEvent.modifierFlags.contains(.capsLock)
+        syncControllerImeState()
+    }
+
+    func syncControllerImeState() {
+        guard let client = streamClient, client.currentConfigSnapshot().isHostAndroid else { return }
+        let focused = (window?.isKeyWindow == true)
+            && NSApp.isActive
+            && !isInputBlocked()
+            && (window?.firstResponder === self)
+        if !focused {
+            client.sendControllerImeState(.unknown)
+            return
+        }
+        let state = Self.currentControllerHostImeState()
+        if let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+           let idRef = TISGetInputSourceProperty(curRef, kTISPropertyInputSourceID) {
+            let sid = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+            if state.mode == .chinese {
+                lastChineseInputSourceID = sid
+            } else if state.mode == .english {
+                lastEnglishInputSourceID = sid
+            }
+        }
+        client.sendControllerImeState(state)
+    }
+
+    func toggleControllerImeMode(requestedMode: HostImeInputMode) {
+        guard let client = streamClient, client.currentConfigSnapshot().isHostAndroid else { return }
+        let focused = (window?.isKeyWindow == true)
+            && NSApp.isActive
+            && !isInputBlocked()
+            && (window?.firstResponder === self)
+        guard focused else { return }
+
+        let curState = Self.currentControllerHostImeState()
+        let desired = resolveImeToggleTargetMode(requested: requestedMode, current: curState.mode)
+
+        let filter: CFDictionary = [
+            kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as Any,
+            kTISPropertyInputSourceIsSelectCapable as String: kCFBooleanTrue as Any,
+            kTISPropertyInputSourceIsEnabled as String: kCFBooleanTrue as Any,
+        ] as CFDictionary
+
+        var rawList: [TISInputSource] = []
+        if let cfList = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] {
+            rawList = cfList
+        }
+
+        var currentSourceID: String?
+        if let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+           let idRef = TISGetInputSourceProperty(curRef, kTISPropertyInputSourceID) {
+            currentSourceID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+        }
+
+        var candidates: [MacInputSourceCandidate] = []
+        var sourceByID: [String: TISInputSource] = [:]
+        for src in rawList {
+            guard let idRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+            let sid = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+            var mid: String?
+            if let modeRef = TISGetInputSourceProperty(src, kTISPropertyInputModeID) {
+                mid = Unmanaged<CFString>.fromOpaque(modeRef).takeUnretainedValue() as String
+            }
+            var isLayout = false
+            if let typeRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceType) {
+                let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
+                isLayout = (typeStr == (kTISTypeKeyboardLayout as String))
+            }
+            var langs: [String] = []
+            if let langsRef = TISGetInputSourceProperty(src, kTISPropertyInputSourceLanguages),
+               let arr = Unmanaged<CFArray>.fromOpaque(langsRef).takeUnretainedValue() as? [String] {
+                langs = arr
+            }
+            let mode = classifyMacInputSourceImeMode(
+                sourceID: sid,
+                inputModeID: mid,
+                isKeyboardLayout: isLayout,
+                languages: langs
+            )
+            candidates.append(MacInputSourceCandidate(sourceID: sid, mode: mode))
+            sourceByID[sid] = src
+        }
+
+        if let curID = currentSourceID {
+            if curState.mode == .chinese {
+                lastChineseInputSourceID = curID
+            } else if curState.mode == .english {
+                lastEnglishInputSourceID = curID
+            }
+        }
+
+        if let picked = selectPreferredMacInputSourceCandidate(
+            desiredMode: desired,
+            currentSourceID: currentSourceID,
+            lastChineseSourceID: lastChineseInputSourceID,
+            lastEnglishSourceID: lastEnglishInputSourceID,
+            candidates: candidates
+        ), let targetSrc = sourceByID[picked.sourceID] {
+            TISSelectInputSource(targetSrc)
+        } else if desired == .english,
+                  let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            TISSelectInputSource(ascii)
+        }
+        syncControllerImeState()
     }
 
     func clearAllInputState() {
@@ -503,12 +641,14 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             return
         }
         syncModifierKeyChange(keyCode: event.keyCode, flagsRaw: UInt64(event.modifierFlags.rawValue))
+        syncControllerImeState()
     }
 
     override func keyDown(with event: NSEvent) {
         guard !isInputBlocked(), let client = streamClient else {
             return
         }
+        syncControllerImeState()
         let mods = event.modifierFlags
         let swap = client.currentConfigSnapshot().swapCmdCtrl
         let inputInfo = Self.currentKeyboardInputSourceInfo()
@@ -558,6 +698,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         if let sc = scancodeDownByMacKeyCode.removeValue(forKey: event.keyCode) {
             client.sendKey(scancode: sc, isDown: false)
         }
+        syncControllerImeState()
     }
 
     // MARK: - NSTextInputClient
@@ -907,6 +1048,45 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
             }
         }
         return (false, layoutID)
+    }
+
+    private static func currentControllerHostImeState() -> HostImeState {
+        let capsLock = NSEvent.modifierFlags.contains(.capsLock)
+        guard let sourceRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return HostImeState(mode: capsLock ? .english : .unknown, capsLock: capsLock, conversionOpen: false, label: "")
+        }
+        var sourceID: String?
+        if let idRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceID) {
+            sourceID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+        }
+        var inputModeID: String?
+        if let modeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputModeID) {
+            inputModeID = Unmanaged<CFString>.fromOpaque(modeRef).takeUnretainedValue() as String
+        }
+        var isKeyboardLayout = false
+        if let typeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceType) {
+            let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
+            isKeyboardLayout = (typeStr == (kTISTypeKeyboardLayout as String))
+        }
+        var languages: [String] = []
+        if let langsRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceLanguages) {
+            if let arr = Unmanaged<CFArray>.fromOpaque(langsRef).takeUnretainedValue() as? [String] {
+                languages = arr
+            }
+        }
+        let classified = classifyMacInputSourceImeMode(
+            sourceID: sourceID,
+            inputModeID: inputModeID,
+            isKeyboardLayout: isKeyboardLayout,
+            languages: languages
+        )
+        let effectiveMode: HostImeInputMode = capsLock ? .english : classified
+        return HostImeState(
+            mode: effectiveMode,
+            capsLock: capsLock,
+            conversionOpen: effectiveMode == .chinese,
+            label: inputModeID ?? sourceID ?? ""
+        )
     }
 
     private static func queryAccessibilityCursorScale() -> Double {

@@ -3111,7 +3111,8 @@ uint8_t classify_windows_ime_mode(
     bool has_conv_mode,
     DWORD conv_mode,
     bool caps_lock) {
-  if (!is_ime_hkl && primary_lang != LANG_CHINESE) {
+  (void)is_ime_hkl;
+  if (primary_lang != LANG_CHINESE) {
     return IME_MODE_ENGLISH;
   }
   if (caps_lock) {
@@ -3130,12 +3131,30 @@ uint8_t classify_windows_ime_mode(
   return IME_MODE_UNKNOWN;
 }
 
-HostImeStateSample CaretProbeSession::probe_ime_state() {
-  HostImeStateSample out{};
-  if (!impl_) return out;
+uint8_t resolve_ime_toggle_target_mode(uint8_t requested_mode, uint8_t current_mode) {
+  if (requested_mode == IME_MODE_ENGLISH || requested_mode == IME_MODE_CHINESE) {
+    return requested_mode;
+  }
+  return (current_mode == IME_MODE_CHINESE) ? IME_MODE_ENGLISH : IME_MODE_CHINESE;
+}
 
-  impl_->sync_desktop_and_uia();
+namespace {
 
+struct WindowsImeTargetInfo {
+  HWND target_hwnd = nullptr;
+  HWND ime_wnd = nullptr;
+  HKL hkl = nullptr;
+  uint16_t primary_lang = 0;
+  bool is_ime_hkl = false;
+  bool caps_lock = false;
+  bool has_open_status = false;
+  bool open_status = false;
+  bool has_conv_mode = false;
+  DWORD conv_mode = 0;
+};
+
+WindowsImeTargetInfo query_foreground_ime_target() {
+  WindowsImeTargetInfo info{};
   GUITHREADINFO gti{};
   gti.cbSize = sizeof(gti);
   const bool has_gti = (::GetGUIThreadInfo(0, &gti) != FALSE);
@@ -3150,69 +3169,186 @@ HostImeStateSample CaretProbeSession::probe_ime_state() {
   DWORD tid = 0;
   for (HWND h : candidates) {
     if (h && ::IsWindow(h)) {
+      info.target_hwnd = h;
       tid = ::GetWindowThreadProcessId(h, nullptr);
       if (tid != 0) break;
     }
   }
-  HKL hkl = tid ? ::GetKeyboardLayout(tid) : ::GetKeyboardLayout(0);
-  const uint16_t primary_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
-  const bool is_ime_hkl = (hkl != nullptr) && (::ImmIsIME(hkl) != FALSE);
-  out.caps_lock = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+  info.hkl = tid ? ::GetKeyboardLayout(tid) : ::GetKeyboardLayout(0);
+  info.primary_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(info.hkl)));
+  info.is_ime_hkl = (info.hkl != nullptr) && (::ImmIsIME(info.hkl) != FALSE);
+  info.caps_lock = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 
-  bool has_open_status = false;
-  bool open_status = false;
-  bool has_conv_mode = false;
-  DWORD conv_mode = 0;
-
-  if (is_ime_hkl || primary_lang == LANG_CHINESE) {
+  if (info.primary_lang == LANG_CHINESE) {
     constexpr UINT kImcGetConversionMode = 0x0001;
     constexpr UINT kImcGetOpenStatus = 0x0005;
-    HWND ime_wnd = nullptr;
     for (HWND h : candidates) {
       if (h && ::IsWindow(h)) {
-        ime_wnd = ::ImmGetDefaultIMEWnd(h);
-        if (ime_wnd && ::IsWindow(ime_wnd)) break;
-        ime_wnd = nullptr;
+        HWND iw = ::ImmGetDefaultIMEWnd(h);
+        if (iw && ::IsWindow(iw)) {
+          info.ime_wnd = iw;
+          break;
+        }
       }
     }
-    if (ime_wnd) {
+    if (info.ime_wnd) {
       DWORD_PTR open_res = 0;
       if (::SendMessageTimeoutW(
-              ime_wnd,
+              info.ime_wnd,
               WM_IME_CONTROL,
               kImcGetOpenStatus,
               0,
               SMTO_ABORTIFHUNG | SMTO_BLOCK,
               30,
               &open_res) != 0) {
-        has_open_status = true;
-        open_status = (open_res != 0);
+        info.has_open_status = true;
+        info.open_status = (open_res != 0);
       }
       DWORD_PTR conv_res = 0;
       if (::SendMessageTimeoutW(
-              ime_wnd,
+              info.ime_wnd,
               WM_IME_CONTROL,
               kImcGetConversionMode,
               0,
               SMTO_ABORTIFHUNG | SMTO_BLOCK,
               30,
               &conv_res) != 0) {
-        has_conv_mode = true;
-        conv_mode = static_cast<DWORD>(conv_res);
+        info.has_conv_mode = true;
+        info.conv_mode = static_cast<DWORD>(conv_res);
       }
     }
   }
+  return info;
+}
 
-  out.conversion_open = open_status;
+HKL find_installed_chinese_ime_hkl() {
+  const int count = ::GetKeyboardLayoutList(0, nullptr);
+  if (count <= 0) return nullptr;
+  std::vector<HKL> list(static_cast<size_t>(count));
+  const int got = ::GetKeyboardLayoutList(count, list.data());
+  HKL lang_fallback = nullptr;
+  for (int i = 0; i < got; ++i) {
+    HKL h = list[static_cast<size_t>(i)];
+    if (!h) continue;
+    const uint16_t pl = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(h)));
+    if (pl == LANG_CHINESE && ::ImmIsIME(h)) {
+      return h;
+    }
+    if (!lang_fallback && pl == LANG_CHINESE) {
+      lang_fallback = h;
+    }
+  }
+  if (lang_fallback) return lang_fallback;
+  for (int i = 0; i < got; ++i) {
+    if (list[static_cast<size_t>(i)] && ::ImmIsIME(list[static_cast<size_t>(i)])) {
+      return list[static_cast<size_t>(i)];
+    }
+  }
+  return nullptr;
+}
+
+void send_ctrl_space_tap() {
+  inject_key_scancode(0x1D, true, false);  // LCtrl down
+  ::Sleep(10);
+  press_scancode_hold(0x39, false, 15);    // Space
+  ::Sleep(10);
+  inject_key_scancode(0x1D, false, false); // LCtrl up
+}
+
+}  // namespace
+
+HostImeStateSample CaretProbeSession::probe_ime_state() {
+  HostImeStateSample out{};
+  if (!impl_) return out;
+
+  impl_->sync_desktop_and_uia();
+  const WindowsImeTargetInfo info = query_foreground_ime_target();
+  out.caps_lock = info.caps_lock;
+  out.conversion_open = info.open_status;
   out.mode = classify_windows_ime_mode(
-      primary_lang,
-      is_ime_hkl,
-      has_open_status,
-      open_status,
-      has_conv_mode,
-      conv_mode,
-      out.caps_lock);
+      info.primary_lang,
+      info.is_ime_hkl,
+      info.has_open_status,
+      info.open_status,
+      info.has_conv_mode,
+      info.conv_mode,
+      info.caps_lock);
   return out;
+}
+
+void CaretProbeSession::toggle_ime_mode(uint8_t requested_mode) {
+  if (!impl_) return;
+  impl_->sync_desktop_and_uia();
+
+  const HostImeStateSample before = probe_ime_state();
+  const uint8_t desired = resolve_ime_toggle_target_mode(requested_mode, before.mode);
+  const WindowsImeTargetInfo info = query_foreground_ime_target();
+
+  constexpr UINT kImcSetConversionMode = 0x0002;
+  constexpr UINT kImcSetOpenStatus = 0x0006;
+
+  if (desired == IME_MODE_CHINESE) {
+    if (info.caps_lock) {
+      press_scancode_hold(0x3A, false, 15);  // CapsLock off
+      ::Sleep(20);
+    }
+    if (info.primary_lang != LANG_CHINESE) {
+      if (HKL zh_hkl = find_installed_chinese_ime_hkl(); zh_hkl && info.target_hwnd) {
+        ::PostMessageW(info.target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(zh_hkl));
+        ::Sleep(45);
+      }
+    }
+    const WindowsImeTargetInfo after_layout = query_foreground_ime_target();
+    if (after_layout.ime_wnd) {
+      DWORD_PTR res = 0;
+      ::SendMessageTimeoutW(
+          after_layout.ime_wnd, WM_IME_CONTROL, kImcSetOpenStatus, 1,
+          SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res);
+      const DWORD next_conv = after_layout.conv_mode | IME_CMODE_NATIVE | IME_CMODE_SYMBOL;
+      ::SendMessageTimeoutW(
+          after_layout.ime_wnd, WM_IME_CONTROL, kImcSetConversionMode, static_cast<LPARAM>(next_conv),
+          SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res);
+      ::Sleep(25);
+    }
+    if (probe_ime_state().mode != IME_MODE_CHINESE) {
+      const WindowsImeTargetInfo cur = query_foreground_ime_target();
+      if (cur.primary_lang == LANG_CHINESE) {
+        press_scancode_hold(0x2A, false, 15);  // LShift fallback
+        ::Sleep(30);
+        if (probe_ime_state().mode != IME_MODE_CHINESE) {
+          send_ctrl_space_tap();
+          ::Sleep(30);
+        }
+      }
+    }
+    return;
+  }
+
+  // desired == IME_MODE_ENGLISH
+  if (info.primary_lang != LANG_CHINESE) {
+    return;
+  }
+  if (info.ime_wnd) {
+    DWORD_PTR res = 0;
+    ::SendMessageTimeoutW(
+        info.ime_wnd, WM_IME_CONTROL, kImcSetConversionMode, 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res);
+    ::Sleep(25);
+    if (probe_ime_state().mode != IME_MODE_ENGLISH) {
+      ::SendMessageTimeoutW(
+          info.ime_wnd, WM_IME_CONTROL, kImcSetOpenStatus, 0,
+          SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &res);
+      ::Sleep(25);
+    }
+  }
+  if (probe_ime_state().mode != IME_MODE_ENGLISH) {
+    press_scancode_hold(0x2A, false, 15);  // LShift fallback
+    ::Sleep(30);
+    if (probe_ime_state().mode != IME_MODE_ENGLISH) {
+      send_ctrl_space_tap();
+      ::Sleep(30);
+    }
+  }
 }
 
 int run_caret_probe_self_test() {
@@ -3352,7 +3488,11 @@ int run_caret_probe_self_test() {
       classify_windows_ime_mode(LANG_CHINESE, true, true, true, true, 0, false) != IME_MODE_ENGLISH ||
       classify_windows_ime_mode(LANG_CHINESE, true, true, false, true, IME_CMODE_NATIVE, false) != IME_MODE_ENGLISH ||
       classify_windows_ime_mode(LANG_CHINESE, true, true, true, true, IME_CMODE_NATIVE, true) != IME_MODE_ENGLISH ||
-      classify_windows_ime_mode(LANG_CHINESE, true, false, false, false, 0, false) != IME_MODE_UNKNOWN) {
+      classify_windows_ime_mode(LANG_CHINESE, true, false, false, false, 0, false) != IME_MODE_UNKNOWN ||
+      resolve_ime_toggle_target_mode(IME_MODE_UNKNOWN, IME_MODE_CHINESE) != IME_MODE_ENGLISH ||
+      resolve_ime_toggle_target_mode(IME_MODE_UNKNOWN, IME_MODE_ENGLISH) != IME_MODE_CHINESE ||
+      resolve_ime_toggle_target_mode(IME_MODE_CHINESE, IME_MODE_CHINESE) != IME_MODE_CHINESE ||
+      resolve_ime_toggle_target_mode(IME_MODE_ENGLISH, IME_MODE_CHINESE) != IME_MODE_ENGLISH) {
     std::fprintf(stderr, "[caret-test] FAILED Windows IME mode classification\n");
     return 1;
   }

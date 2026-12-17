@@ -440,6 +440,7 @@ internal fun VirtualPcKeyboard(
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
   remoteImeState: DirectStreamProtocol.HostImeState = DirectStreamProtocol.HostImeState(),
+  onToggleRemoteIme: (() -> Unit)? = null,
   isMacOsHost: Boolean,
   portraitExpanded: Boolean,
   onTogglePortraitExpanded: (Boolean) -> Unit,
@@ -531,6 +532,7 @@ internal fun VirtualPcKeyboard(
             portraitExpanded = portraitExpanded,
             onTogglePortraitExpanded = { onTogglePortraitExpanded(!portraitExpanded) },
             remoteImeState = remoteImeState,
+            onToggleRemoteIme = onToggleRemoteIme,
             canPanUp = canPanUp,
             canPanDown = canPanDown,
             onManualPanUp = onManualPanUp,
@@ -637,6 +639,7 @@ private fun PcKeyboardTopBar(
   portraitExpanded: Boolean,
   onTogglePortraitExpanded: () -> Unit,
   remoteImeState: DirectStreamProtocol.HostImeState,
+  onToggleRemoteIme: (() -> Unit)?,
   canPanUp: Boolean,
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
@@ -750,10 +753,17 @@ private fun PcKeyboardTopBar(
 
     val imeBadgeLabel = resolveRemoteImeBadgeLabel(remoteImeState.mode)
     if (imeBadgeLabel != null) {
+      val localView = LocalView.current
       PcToolbarImeBadge(
         label = imeBadgeLabel,
         isChinese = remoteImeState.mode == DirectStreamProtocol.HostImeInputMode.CHINESE,
         height = chipHeight,
+        onClick = onToggleRemoteIme?.let { toggle ->
+          {
+            localView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            toggle()
+          }
+        },
       )
     }
 
@@ -803,11 +813,21 @@ private fun PcToolbarImeBadge(
   label: String,
   isChinese: Boolean,
   height: Dp = 28.dp,
+  onClick: (() -> Unit)? = null,
 ) {
   val chipShape = RoundedCornerShape(7.dp)
   val accentColor = LocalLdqPalette.current.controlledAccent
   Surface(
-    modifier = Modifier.height(height),
+    modifier = Modifier
+      .height(height)
+      .clip(chipShape)
+      .then(
+        if (onClick != null) {
+          Modifier.clickable(onClick = onClick)
+        } else {
+          Modifier
+        },
+      ),
     shape = chipShape,
     color = if (isChinese) accentColor.copy(alpha = 0.16f) else SurfaceElevated,
     border = BorderStroke(

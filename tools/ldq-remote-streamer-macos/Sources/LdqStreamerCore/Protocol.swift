@@ -32,6 +32,7 @@ public enum MsgType: UInt8, Sendable {
     case selectDisplay = 0x1E
     case auth = 0x1F
     case imeState = 0x21
+    case imeToggle = 0x22
 }
 
 public enum VideoFlags {
@@ -64,6 +65,7 @@ public enum SpecialAction {
     public static let androidDimScreenOff: UInt8 = 11
     public static let androidKeepUnlockedOn: UInt8 = 12
     public static let androidKeepUnlockedOff: UInt8 = 13
+    public static let androidSwitchIme: UInt8 = 14
 }
 
 public enum TouchPhase {
@@ -714,6 +716,15 @@ public extension StreamProtocol {
             label: label
         )
     }
+
+    static func encodeImeToggle(_ targetMode: HostImeInputMode) -> Data {
+        Data([targetMode.rawValue])
+    }
+
+    static func parseImeToggle(_ payload: Data) -> HostImeInputMode? {
+        guard let b = payload.first else { return nil }
+        return HostImeInputMode(rawValue: b) ?? .unknown
+    }
 }
 
 public enum HostImeInputMode: UInt8, Equatable, Sendable {
@@ -788,4 +799,58 @@ public func classifyMacInputSourceImeMode(
         return .english
     }
     return .unknown
+}
+
+public func resolveImeToggleTargetMode(
+    requested: HostImeInputMode,
+    current: HostImeInputMode
+) -> HostImeInputMode {
+    if requested == .english || requested == .chinese {
+        return requested
+    }
+    return current == .chinese ? .english : .chinese
+}
+
+public struct MacInputSourceCandidate: Equatable, Sendable {
+    public let sourceID: String
+    public let mode: HostImeInputMode
+
+    public init(sourceID: String, mode: HostImeInputMode) {
+        self.sourceID = sourceID
+        self.mode = mode
+    }
+}
+
+public func selectPreferredMacInputSourceCandidate(
+    desiredMode: HostImeInputMode,
+    currentSourceID: String?,
+    lastChineseSourceID: String?,
+    lastEnglishSourceID: String?,
+    candidates: [MacInputSourceCandidate]
+) -> MacInputSourceCandidate? {
+    guard desiredMode == .chinese || desiredMode == .english else { return nil }
+    let matching = candidates.filter { $0.mode == desiredMode }
+    guard !matching.isEmpty else { return nil }
+
+    if desiredMode == .chinese {
+        if let saved = lastChineseSourceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty,
+           let hit = matching.first(where: { $0.sourceID == saved }) {
+            return hit
+        }
+        return matching.first(where: { $0.sourceID != currentSourceID }) ?? matching.first
+    }
+
+    if let saved = lastEnglishSourceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !saved.isEmpty,
+       let hit = matching.first(where: { $0.sourceID == saved }) {
+        return hit
+    }
+    if let abc = matching.first(where: { $0.sourceID == "com.apple.keylayout.ABC" }) {
+        return abc
+    }
+    if let us = matching.first(where: { $0.sourceID == "com.apple.keylayout.US" }) {
+        return us
+    }
+    return matching.first(where: { $0.sourceID != currentSourceID }) ?? matching.first
 }

@@ -155,6 +155,15 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:turnScreenOn="true" />
 
+        <activity
+            android:name=".host.AndroidHostImePickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity="${applicationId}.ime_picker"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:windowSoftInputMode="stateUnchanged" />
+
         <service
             android:name=".input.RdpAccessibilityService"
             android:exported="true"

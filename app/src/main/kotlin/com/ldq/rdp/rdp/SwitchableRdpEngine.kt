@@ -351,6 +351,10 @@ class SwitchableRdpEngine(
     currentEngine().sendSpecialAction(action)
   }
 
+  override fun sendToggleRemoteIme(targetMode: DirectStreamProtocol.HostImeInputMode) {
+    currentEngine().sendToggleRemoteIme(targetMode)
+  }
+
   override fun setClientAudioMuted(muted: Boolean) {
     currentEngine().setClientAudioMuted(muted)
   }

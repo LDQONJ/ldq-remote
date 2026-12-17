@@ -215,9 +215,17 @@ class HudOverlay {
     return true;
   }
   void setImeComposition(const std::wstring& text, int cursorPos, int anchorClientX, int anchorClientY);
+  void setRemoteImeShown(bool shown);
+  bool isImeSwitchButtonVisible() const { return shouldShowImeSwitchButton(); }
+  bool clickImeSwitchForTest() {
+    if (!shouldShowImeSwitchButton() || !callbacks_.onSendSpecialAction) return false;
+    callbacks_.onSendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
+    return true;
+  }
   HWND netHudWindow() const { return netHudHwnd_; }
   HWND imePillWindow() const { return imePillHwnd_; }
   HWND capsuleWindow() const { return capsuleHwnd_; }
+  HWND imeSwitchWindow() const { return imeSwitchHwnd_; }
   HWND panelWindow() const { return panelHwnd_; }
   HWND waitWindow() const { return waitHwnd_; }
   HWND floatingOverlayWindow() const { return floatingOverlayHwnd_; }
@@ -377,16 +385,24 @@ class HudOverlay {
   static LRESULT CALLBACK netHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK imePillWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   void renderNetHud(int winX, int winY);
   void renderImePill(int winX, int winY);
+  void renderRightOrbButton(HWND targetHwnd, int winX, int winY, int sz, int iconId, bool hovered);
   void renderCapsule(int winX, int winY);
+  void renderImeSwitchButton(int winX, int winY);
   void renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY);
   void renderWaitModal(int winX, int winY);
   void renderFloatingOverlay(int winX, int winY);
+  bool shouldShowImeSwitchButton() const {
+    return cfg_.isAndroidHost() && remoteImeShown_ && isConnected_ &&
+           !isViewOnly_ && !panelOpen_ && !isFloating_ && !isWaitModalVisible();
+  }
+  void updateRightRailDragDeltaY(int dy);
   bool ensureD2DResources();
   bool queryOwnerClientScreenRect(int& x, int& y, int& w, int& h) const;
   bool queryOwnerMonitorWorkRect(int& x, int& y, int& w, int& h) const;
@@ -395,6 +411,7 @@ class HudOverlay {
   void repositionNetHud();
   void repositionImePill();
   void repositionCapsule();
+  void repositionImeSwitchButton();
   void repositionPanel();
   void repositionWaitModal();
   void repositionFloatingOverlay();
@@ -445,6 +462,7 @@ class HudOverlay {
   HWND netHudHwnd_ = nullptr;
   HWND imePillHwnd_ = nullptr;
   HWND capsuleHwnd_ = nullptr;
+  HWND imeSwitchHwnd_ = nullptr;
   HWND panelHwnd_ = nullptr;
   HWND waitHwnd_ = nullptr;
   HWND floatingOverlayHwnd_ = nullptr;
@@ -504,6 +522,11 @@ class HudOverlay {
   POINT capsuleDragStartScreen_{};
   float capsuleFraction_ = 0.5f;  // 0.0 (top) .. 1.0 (bottom), default 50%
   bool hoverCapsule_ = false;
+  bool remoteImeShown_ = false;
+  bool hoverImeSwitch_ = false;
+  bool draggingImeSwitch_ = false;
+  bool imeSwitchMoved_ = false;
+  POINT imeSwitchDragStartScreen_{};
 
   std::string statusNotice_;
   double streamFpsNow_ = 0.0;
@@ -528,6 +551,7 @@ class HudOverlay {
 
   int capsuleW_ = 68;
   int capsuleH_ = 28;
+  int imeSwitchSize_ = 40;
 
   int panelW_ = 380;
   int panelH_ = 520;

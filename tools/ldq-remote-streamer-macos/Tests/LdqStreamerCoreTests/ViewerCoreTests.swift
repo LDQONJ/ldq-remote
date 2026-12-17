@@ -2450,4 +2450,41 @@ final class ViewerCoreTests: XCTestCase {
             )
         )
     }
+
+    func testAndroidImeSwitchButtonProtocolAndDockGeometry() {
+        XCTAssertEqual(SpecialAction.androidSwitchIme, 14)
+
+        let imeOnlyData = Data([DirectStreamCaretFlags.imeShown, 0, 0, 0, 0, 0, 0])
+        let imeOnly = ViewerWireCodec.parseCaretPos(imeOnlyData)
+        XCTAssertNotNil(imeOnly)
+        XCTAssertFalse(imeOnly?.valid ?? true)
+        XCTAssertTrue(imeOnly?.imeShown ?? false)
+
+        let bothData = Data([
+            DirectStreamCaretFlags.valid | DirectStreamCaretFlags.imeShown,
+            0x00, 0x78,
+            0x01, 0x2C,
+            0x00, 0x20,
+        ])
+        let both = ViewerWireCodec.parseCaretPos(bothData)
+        XCTAssertEqual(both?.valid, true)
+        XCTAssertEqual(both?.imeShown, true)
+        XCTAssertEqual(both?.x, 120)
+        XCTAssertEqual(both?.y, 300)
+        XCTAssertEqual(both?.height, 32)
+
+        let topBelow = hudComputeRightImeSwitchButtonTopOffset(
+            containerHeight: 900,
+            capsuleTop: 430,
+            capsuleHeight: 40
+        )
+        XCTAssertEqual(topBelow, 478, accuracy: 0.001)
+
+        let topFlippedAbove = hudComputeRightImeSwitchButtonTopOffset(
+            containerHeight: 900,
+            capsuleTop: 852,
+            capsuleHeight: 40
+        )
+        XCTAssertEqual(topFlippedAbove, 804, accuracy: 0.001)
+    }
 }

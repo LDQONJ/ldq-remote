@@ -362,6 +362,8 @@ struct SessionShared {
   std::mutex caret_mu;
   std::condition_variable caret_cv;
   bool caret_wake = false;
+  bool ime_toggle_pending = false;
+  uint8_t ime_toggle_target = IME_MODE_UNKNOWN;
   CursorShapeCache cursor_cache;
   uint8_t next_cursor_shape_seq = 0;
   uint16_t last_cursor_ref_height_px = 0;
@@ -372,6 +374,16 @@ struct SessionShared {
   void notify_caret_probe() {
     {
       std::lock_guard<std::mutex> lk(caret_mu);
+      caret_wake = true;
+    }
+    caret_cv.notify_one();
+  }
+
+  void request_ime_toggle(uint8_t target_mode) {
+    {
+      std::lock_guard<std::mutex> lk(caret_mu);
+      ime_toggle_pending = true;
+      ime_toggle_target = target_mode;
       caret_wake = true;
     }
     caret_cv.notify_one();
@@ -935,16 +947,26 @@ void caret_probe_loop(SessionShared& s) {
     bool has_sent_ime = false;
     while (!s.stop.load() && !g_shutdown_requested.load()) {
       bool woken = false;
+      bool do_ime_toggle = false;
+      uint8_t ime_toggle_target = IME_MODE_UNKNOWN;
       {
         std::unique_lock<std::mutex> lk(s.caret_mu);
         s.caret_cv.wait_for(lk, std::chrono::milliseconds(160), [&]() {
-          return s.caret_wake || s.stop.load() || g_shutdown_requested.load();
+          return s.caret_wake || s.ime_toggle_pending || s.stop.load() || g_shutdown_requested.load();
         });
         woken = s.caret_wake;
         s.caret_wake = false;
+        if (s.ime_toggle_pending) {
+          do_ime_toggle = true;
+          ime_toggle_target = s.ime_toggle_target;
+          s.ime_toggle_pending = false;
+        }
       }
       if (s.stop.load() || g_shutdown_requested.load()) break;
-      if (woken) {
+      if (do_ime_toggle) {
+        probe_session.toggle_ime_mode(ime_toggle_target);
+        woken = false;
+      } else if (woken) {
         // Brief settle lets target app finish scrolling/re-positioning caret after Key/Enter/Click.
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (s.stop.load() || g_shutdown_requested.load()) break;
@@ -1384,6 +1406,11 @@ void recv_loop(SessionShared& s) {
           s.notify_caret_probe();
         }
         break;
+      case MSG_IME_TOGGLE: {
+        const uint8_t target_mode = body.empty() ? IME_MODE_UNKNOWN : body[0];
+        s.request_ime_toggle(target_mode);
+        break;
+      }
       default:
         break;
     }

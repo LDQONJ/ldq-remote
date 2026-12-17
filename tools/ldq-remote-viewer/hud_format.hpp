@@ -561,6 +561,27 @@ inline HudRect computeRightCapsuleRect(
   return {x, y, capW, capH};
 }
 
+inline HudRect computeRightImeSwitchButtonRect(
+    int clientX,
+    int clientY,
+    int clientW,
+    int clientH,
+    const HudRect& capRc,
+    int btnSize,
+    int dpi) {
+  int marginR = scalePx96(8, dpi);
+  int marginV = scalePx96(8, dpi);
+  int gap = scalePx96(8, dpi);
+  int x = std::max(clientX + marginR, clientX + clientW - btnSize - marginR);
+  int minY = clientY + marginV;
+  int maxY = std::max(minY, clientY + clientH - btnSize - marginV);
+  int y = capRc.y + capRc.h + gap;
+  if (y > maxY) {
+    y = std::clamp(capRc.y - gap - btnSize, minY, maxY);
+  }
+  return {x, y, btnSize, btnSize};
+}
+
 inline HudRect computeAnchoredRightPanelRect(
     int clientX,
     int clientY,
