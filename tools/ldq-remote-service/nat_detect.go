@@ -21,10 +21,14 @@ const (
 )
 
 var defaultSTUNProbeAddrs = []string{
-	"stun.miwifi.com:3478",
 	"stun.chat.bilibili.com:3478",
+	"stun.miwifi.com:3478",
 	"stun.cloudflare.com:3478",
+	"global.stun.twilio.com:3478",
 	"stun.l.google.com:19302",
+	"stun.nextcloud.com:443",
+	"stun.freeswitch.org:3478",
+	"stun.voip.blackberry.com:3478",
 }
 
 type NATDetectionResult struct {
@@ -146,10 +150,11 @@ func classifyNATObservations(sameSocketAddrs []*net.UDPAddr, extraSocketAddr *ne
 }
 
 type EgressNATObservation struct {
-	PublicIP string
-	Kind     string
-	BasePort int
-	StepDir  int
+	PublicIP  string
+	Kind      string
+	BasePort  int
+	StepDir   int
+	Confirmed bool // true when >=2 same-socket observations or per-flow IP hopping proved this egress's NAT kind
 }
 
 func extractSTUNBindingRespTxID(raw []byte) ([12]byte, bool) {
@@ -238,6 +243,23 @@ func collectDistinctPublicEndpointStrings(rawAddrs []string, maxCount int) []str
 		out = append(out, ep.String())
 	}
 	return out
+}
+
+func countDistinctPublicIPv4s(primaryIP string, rawAddrs []string) int {
+	seen := make(map[string]bool, 4)
+	if ip := net.ParseIP(strings.Trim(strings.TrimSpace(primaryIP), "[]")); ip != nil {
+		if v4 := ip.To4(); v4 != nil && isPublicRoutableIPv4(v4) {
+			seen[v4.String()] = true
+		}
+	}
+	for _, ep := range collectDistinctPublicEndpointsFromStrings(rawAddrs, 12) {
+		if ep != nil && ep.IP != nil {
+			if v4 := ep.IP.To4(); v4 != nil {
+				seen[v4.String()] = true
+			}
+		}
+	}
+	return len(seen)
 }
 
 const stunMagicCookie uint32 = 0x2112A442
@@ -401,7 +423,7 @@ func probeSTUNTargetsOnConn(
 				byTarget[info.target] = mapped
 				if !deadlineShrunk && len(pending) > 1 {
 					deadlineShrunk = true
-					if shortDL := time.Now().Add(190 * time.Millisecond); shortDL.Before(deadline) {
+					if shortDL := time.Now().Add(240 * time.Millisecond); shortDL.Before(deadline) {
 						deadline = shortDL
 					}
 				}
@@ -474,7 +496,7 @@ func probeSTUNTargetsViaMux(
 	}
 	targets := targetsOverride
 	if len(targets) == 0 && len(specs) > 0 {
-		targets = resolveSTUNTargetSpecsForBind(ctx, bindIP, specs, 8)
+		targets = resolveSTUNTargetSpecsForBind(ctx, bindIP, specs, 12)
 	}
 	if len(targets) == 0 {
 		return nil, nil, nil
@@ -767,9 +789,13 @@ func cloneIPv4Slice(src []net.IP) []net.IP {
 }
 
 var fallbackSTUNDomainIPv4s = map[string][]net.IP{
-	"stun.miwifi.com":        {net.IPv4(111, 206, 174, 2).To4()},
-	"stun.chat.bilibili.com": {net.IPv4(106, 12, 251, 52).To4(), net.IPv4(106, 12, 251, 31).To4()},
-	"stun.cloudflare.com":    {net.IPv4(162, 159, 207, 0).To4()},
+	"stun.miwifi.com":          {net.IPv4(111, 206, 174, 2).To4()},
+	"stun.chat.bilibili.com":   {net.IPv4(106, 12, 251, 52).To4(), net.IPv4(106, 12, 251, 31).To4(), net.IPv4(106, 13, 249, 54).To4()},
+	"stun.cloudflare.com":      {net.IPv4(162, 159, 207, 0).To4()},
+	"global.stun.twilio.com":   {net.IPv4(54, 65, 63, 229).To4()},
+	"stun.nextcloud.com":       {net.IPv4(46, 225, 95, 169).To4()},
+	"stun.freeswitch.org":      {net.IPv4(143, 198, 60, 79).To4()},
+	"stun.voip.blackberry.com": {net.IPv4(20, 93, 239, 167).To4()},
 }
 
 func resolveDomainIPv4sForBind(ctx context.Context, bindIP, host string) []net.IP {
@@ -896,7 +922,7 @@ func resolveSTUNTargetSpecsForBind(ctx context.Context, bindIP string, specs []s
 			var resolved []*net.UDPAddr
 			for _, v4 := range ips {
 				resolved = append(resolved, &net.UDPAddr{IP: net.IPv4(v4[0], v4[1], v4[2], v4[3]).To4(), Port: p})
-				if len(resolved) >= 2 {
+				if len(resolved) >= 3 {
 					break
 				}
 			}
@@ -1032,6 +1058,8 @@ func analyzePerEgressNAT(
 		return nil
 	}
 	out := make([]EgressNATObservation, len(keys))
+	var discoveredMu sync.Mutex
+	var discoveredExtra []EgressNATObservation
 	var wg sync.WaitGroup
 	for i, ipStr := range keys {
 		wg.Add(1)
@@ -1041,38 +1069,46 @@ func analyzePerEgressNAT(
 				kind := NATUnknown
 				stepDir := 0
 				basePort := ipObs[0].Port
+				confirmed := false
 				if ft != nil {
 					if extra := probeExtraSocketSTUN(ctx, bindIP, ft); extra != nil && extra.Port > 0 {
 						extraIP := ""
+						var extraV4 net.IP
 						if v4 := extra.IP.To4(); v4 != nil {
+							extraV4 = v4
 							extraIP = v4.String()
 						}
 						if extraIP != "" && extraIP != ip {
+							// Same destination routed to a different egress IP on a second socket: proves per-flow IP hopping.
 							kind = NATHardSym
-						} else {
-							switch delta := extra.Port - basePort; {
-							case delta == 0:
-								kind = NATCone
-							case delta > 0 && delta < 128:
-								kind = NATEasySymInc
-								stepDir = 1
-								basePort = extra.Port
-							case delta < 0 && -delta < 128:
-								kind = NATEasySymDec
-								stepDir = -1
-								basePort = extra.Port
-							default:
-								kind = NATHardSym
-								basePort = extra.Port
+							confirmed = true
+							if extraIP != skipIP && isPublicRoutableIPv4(extraV4) {
+								discoveredMu.Lock()
+								discoveredExtra = append(discoveredExtra, EgressNATObservation{
+									PublicIP:  extraIP,
+									Kind:      NATHardSym,
+									BasePort:  extra.Port,
+									Confirmed: true,
+								})
+								discoveredMu.Unlock()
 							}
+						} else if extra.Port == basePort {
+							kind = NATCone
+						} else {
+							// Only 1 same-socket observation exists on this IP; a different local socket
+							// naturally gets a different external port even on Cone NAT, so keep Confirmed=false
+							// to preserve mux4's live port for Phase 1 while saving extra.Port as a host_pool hint.
+							kind = NATUnknown
+							basePort = extra.Port
 						}
 					}
 				}
 				out[idx] = EgressNATObservation{
-					PublicIP: ip,
-					Kind:     kind,
-					BasePort: basePort,
-					StepDir:  stepDir,
+					PublicIP:  ip,
+					Kind:      kind,
+					BasePort:  basePort,
+					StepDir:   stepDir,
+					Confirmed: confirmed,
 				}
 				return
 			}
@@ -1083,14 +1119,27 @@ func analyzePerEgressNAT(
 				}
 			}
 			out[idx] = EgressNATObservation{
-				PublicIP: ip,
-				Kind:     res.Kind,
-				BasePort: res.BasePort,
-				StepDir:  res.StepDir,
+				PublicIP:  ip,
+				Kind:      res.Kind,
+				BasePort:  res.BasePort,
+				StepDir:   res.StepDir,
+				Confirmed: res.Kind != "" && res.Kind != NATUnknown,
 			}
 		}(i, ipStr, obsByIP[ipStr], firstTargetByIP[ipStr])
 	}
 	wg.Wait()
+	if len(discoveredExtra) > 0 {
+		seenOut := make(map[string]bool, len(out))
+		for _, ex := range out {
+			seenOut[ex.PublicIP] = true
+		}
+		for _, dex := range discoveredExtra {
+			if dex.PublicIP != "" && !seenOut[dex.PublicIP] {
+				seenOut[dex.PublicIP] = true
+				out = append(out, dex)
+			}
+		}
+	}
 	return out
 }
 
@@ -1114,7 +1163,7 @@ func detectNATWithFallback(
 		// secondary policy-routed ISP egress IPs (e.g. domestic CMCC/Unicom split) via STUN.
 		if !hasLoopbackUDPAddr(sameSockServerObs) && len(stunSpecs) > 0 {
 			stunCtx, cancel := context.WithTimeout(ctx, 480*time.Millisecond)
-			targets := resolveSTUNTargetSpecsForBind(stunCtx, bindIP, stunSpecs, 8)
+			targets := resolveSTUNTargetSpecsForBind(stunCtx, bindIP, stunSpecs, 12)
 			if len(targets) > 0 {
 				stunObs, _, _, _ := probeSTUNMultiTargetDetailed(stunCtx, bindIP, targets)
 				res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, stunObs)
@@ -1130,7 +1179,7 @@ func detectNATWithFallback(
 
 	stunCtx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
 	defer cancel()
-	targets := resolveSTUNTargetSpecsForBind(stunCtx, bindIP, stunSpecs, 8)
+	targets := resolveSTUNTargetSpecsForBind(stunCtx, bindIP, stunSpecs, 12)
 	if len(targets) < 2 {
 		return classifyNATObservations(sameSockServerObs, nil)
 	}

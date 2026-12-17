@@ -3167,3 +3167,329 @@ func TestSTUNFallbackIPsWhenDNSCanceled(t *testing.T) {
 		t.Fatalf("expected cloned slice from STUN DNS cache, got %v", ips2)
 	}
 }
+
+func TestPunchBurstPacerCoarseTimerCatchUpAndCancel(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	sleeps := 0
+	pacer := newPunchBurstPacer(4, 1*time.Millisecond)
+	pacer.nowFn = func() time.Time { return now }
+	pacer.sleepCtxFn = func(ctx context.Context, d time.Duration) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		sleeps++
+		// Simulate degraded Windows ~15.6ms timer granularity when sleeping 1ms.
+		step := d
+		if step < 15600*time.Microsecond {
+			step = 15600 * time.Microsecond
+		}
+		now = now.Add(step)
+		return true
+	}
+
+	start := now
+	ctx := context.Background()
+	for i := 0; i < 1024; i++ {
+		if !pacer.Pace(ctx) {
+			t.Fatalf("unexpected pace abort at packet %d", i)
+		}
+	}
+	elapsed := now.Sub(start)
+	// Naive time.Sleep(1ms) every 4 packets on 15.6ms ticks would take 256 * 15.6ms = ~4000ms.
+	// Deadline-based catch-up must finish 1024 packets well under 450ms while still sleeping periodically.
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("expected coarse-timer catch-up to finish 1024 packets <= 450ms, got %v (sleeps=%d)", elapsed, sleeps)
+	}
+	if sleeps < 15 || sleeps > 30 {
+		t.Fatalf("expected bounded periodic sleeps (15..30) to prevent unbounded micro-bursts, got %d", sleeps)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if pacer.Pace(canceledCtx) {
+		t.Fatalf("expected Pace to return false immediately on canceled context")
+	}
+}
+
+func TestBuildAggressiveScanPortsInterleavingAndHostPoolRounds(t *testing.T) {
+	testHardSymPortTable = nil
+	const base = 34329
+
+	hp1 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "host_pool",
+		BasePort: base,
+		PortSpan: 1024,
+		Round:    1,
+		PortSeed: 123,
+	})
+	if len(hp1) != 1024 {
+		t.Fatalf("expected 1024 ports for host_pool round 1, got %d", len(hp1))
+	}
+	if hp1[0] != base {
+		t.Fatalf("expected hp1[0]==base (%d), got %d", base, hp1[0])
+	}
+	for off := 0; off < 32; off++ {
+		if hp1[off] != base+off {
+			t.Fatalf("expected immediate opening hot-zone hp1[%d]==%d, got %d", off, base+off, hp1[off])
+		}
+	}
+	isLocalR1 := func(p int) bool {
+		return p >= base-71 && p <= base+519
+	}
+	seen1 := make(map[int]bool, len(hp1))
+	earlyRand1 := 0
+	totalRand1 := 0
+	for idx, p := range hp1 {
+		if p < 1024 || p > 65535 || seen1[p] {
+			t.Fatalf("invalid or duplicate host_pool round 1 port %d at idx %d", p, idx)
+		}
+		seen1[p] = true
+		if !isLocalR1(p) {
+			totalRand1++
+			if idx >= 32 && idx < 256 {
+				earlyRand1++
+			}
+		}
+	}
+	for off := 0; off <= 519; off++ {
+		if !seen1[base+off] {
+			t.Fatalf("expected full forward hot-zone port %d in host_pool round 1", base+off)
+		}
+	}
+	if totalRand1 < 420 {
+		t.Fatalf("expected >=420 shuffled random ports in host_pool round 1 (span=1024), got %d", totalRand1)
+	}
+	if earlyRand1 < 60 {
+		t.Fatalf("expected shuffled random ports interleaved early in indices [32..255], got only %d", earlyRand1)
+	}
+
+	hp2 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "host_pool",
+		BasePort: base,
+		PortSpan: 1024,
+		Round:    2,
+		PortSeed: 456,
+	})
+	if len(hp2) != 1024 {
+		t.Fatalf("expected 1024 ports for host_pool round 2, got %d", len(hp2))
+	}
+	totalRand2 := 0
+	seen2 := make(map[int]bool, len(hp2))
+	for _, p := range hp2 {
+		if p < 1024 || p > 65535 || seen2[p] {
+			t.Fatalf("invalid or duplicate host_pool round 2 port %d", p)
+		}
+		seen2[p] = true
+		if p < base-100 || p > base+600 {
+			totalRand2++
+		}
+	}
+	if totalRand2 < 580 {
+		t.Fatalf("expected >=580 random ports in host_pool round 2 (span=1024), got %d", totalRand2)
+	}
+
+	hs := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "hard_sym",
+		BasePort: base,
+		PortSpan: 960,
+		Round:    1,
+		PortSeed: 789,
+	})
+	if len(hs) != 960 {
+		t.Fatalf("expected 960 ports for hard_sym round 1, got %d", len(hs))
+	}
+	earlyRandHS := 0
+	totalRandHS := 0
+	for idx, p := range hs {
+		if p < base-80 || p > base+280 {
+			totalRandHS++
+			if idx >= 32 && idx < 256 {
+				earlyRandHS++
+			}
+		}
+	}
+	if totalRandHS < 580 || earlyRandHS < 100 {
+		t.Fatalf("expected hard_sym(960) to interleave >=580 total and >=100 early random ports, got total=%d early=%d", totalRandHS, earlyRandHS)
+	}
+}
+
+func TestMultiEgressHostSeedsAndAdaptiveSpanUpToFiveIPs(t *testing.T) {
+	hostNAT := NATDetectionResult{
+		Kind:     NATCone,
+		PublicIP: "198.51.100.1",
+		BasePort: 34329,
+		ObservedAddrs: []string{
+			"198.51.100.2:34329",
+			"198.51.100.3:41234",
+			"198.51.100.4:34329",
+			"198.51.100.5:52001",
+			"198.51.100.6:52002",
+		},
+	}
+	seeds := collectHostSeedsForReverse(hostNAT, nil)
+	if len(seeds) != 5 {
+		t.Fatalf("expected 5 distinct host seeds retained (up from old cap of 3), got %d (%v)", len(seeds), seeds)
+	}
+	scanAddrs, used := buildMultiTargetReverseScanAddrs(seeds, "host_pool", 0, 1024, 1, 9)
+	if len(used) != 5 {
+		t.Fatalf("expected 5 used seeds in reverse scan, got %d", len(used))
+	}
+	// Adaptive per-IP span for 5 IPs caps at 640 so total pass stays <= 3200 packets (<800ms at 4000pps).
+	if len(scanAddrs) != 5*640 {
+		t.Fatalf("expected adaptive 5*640=3200 scanAddrs for 5 host IPs, got %d", len(scanAddrs))
+	}
+	for i := 0; i < 5; i++ {
+		if !scanAddrs[i].IP.Equal(used[i].IP) || scanAddrs[i].Port != used[i].Port {
+			t.Fatalf("expected interleaved head seed[%d]=%v, got %v", i, used[i], scanAddrs[i])
+		}
+	}
+}
+
+func startMockFixedSTUNResponder(t *testing.T, mappedIP net.IP, mappedPort int) (*net.UDPAddr, func()) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock fixed STUN: %v", err)
+	}
+	ip4 := mappedIP.To4()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, raddr, rErr := conn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 20 || binary.BigEndian.Uint16(buf[0:2]) != 0x0001 || binary.BigEndian.Uint32(buf[4:8]) != stunMagicCookie {
+				continue
+			}
+			out := make([]byte, 32)
+			binary.BigEndian.PutUint16(out[0:2], 0x0101)
+			binary.BigEndian.PutUint16(out[2:4], 12)
+			binary.BigEndian.PutUint32(out[4:8], stunMagicCookie)
+			copy(out[8:20], buf[8:20])
+			binary.BigEndian.PutUint16(out[20:22], 0x0020)
+			binary.BigEndian.PutUint16(out[22:24], 8)
+			out[24] = 0
+			out[25] = 0x01
+			binary.BigEndian.PutUint16(out[26:28], uint16(mappedPort)^uint16(stunMagicCookie>>16))
+			out[28] = ip4[0] ^ byte((stunMagicCookie>>24)&0xff)
+			out[29] = ip4[1] ^ byte((stunMagicCookie>>16)&0xff)
+			out[30] = ip4[2] ^ byte((stunMagicCookie>>8)&0xff)
+			out[31] = ip4[3] ^ byte(stunMagicCookie&0xff)
+			_, _ = conn.WriteToUDP(out, raddr)
+		}
+	}()
+	return copyUDPAddr(conn.LocalAddr().(*net.UDPAddr)), func() { _ = conn.Close() }
+}
+
+func TestAnalyzePerEgressNATSingleHitPreservesLivePortAndDetectsIPHop(t *testing.T) {
+	// Case A: Single mux4 observation on 198.51.100.20:34329; extra ephemeral socket returns 198.51.100.20:51822.
+	// Must NOT confirm as symmetric (since different local sockets naturally get different external ports on Cone NAT).
+	stunSameIP, stopSame := startMockFixedSTUNResponder(t, net.IPv4(198, 51, 100, 20), 51822)
+	defer stopSame()
+
+	// Case B: Single mux4 observation on 198.51.100.30:34329; extra socket to SAME STUN target hops to 198.51.100.31:49001.
+	// Must confirm 198.51.100.30 as NATHardSym AND surface newly discovered 198.51.100.31:49001.
+	stunHopIP, stopHop := startMockFixedSTUNResponder(t, net.IPv4(198, 51, 100, 31), 49001)
+	defer stopHop()
+
+	// Case C: Two same-socket observations on 198.51.100.40 with wide port jump -> confirmed NATHardSym.
+	stunSymIP, stopSym := startMockFixedSTUNResponder(t, net.IPv4(198, 51, 100, 40), 54000)
+	defer stopSym()
+
+	obsByIP := map[string][]*net.UDPAddr{
+		"198.51.100.20": {{IP: net.IPv4(198, 51, 100, 20), Port: 34329}},
+		"198.51.100.30": {{IP: net.IPv4(198, 51, 100, 30), Port: 34329}},
+		"198.51.100.40": {
+			{IP: net.IPv4(198, 51, 100, 40), Port: 41000},
+			{IP: net.IPv4(198, 51, 100, 40), Port: 49500},
+		},
+	}
+	firstTarget := map[string]*net.UDPAddr{
+		"198.51.100.20": stunSameIP,
+		"198.51.100.30": stunHopIP,
+		"198.51.100.40": stunSymIP,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	results := analyzePerEgressNAT(ctx, "127.0.0.1", obsByIP, firstTarget, "198.51.100.10")
+	byIP := make(map[string]EgressNATObservation, len(results))
+	for _, r := range results {
+		byIP[r.PublicIP] = r
+	}
+
+	obsA, okA := byIP["198.51.100.20"]
+	if !okA || obsA.Confirmed || obsA.Kind != NATUnknown || obsA.BasePort != 51822 {
+		t.Fatalf("expected single-hit same-IP egress unconfirmed/unknown with hint port 51822, got %+v (ok=%v)", obsA, okA)
+	}
+	obsB, okB := byIP["198.51.100.30"]
+	if !okB || !obsB.Confirmed || obsB.Kind != NATHardSym {
+		t.Fatalf("expected per-flow IP-hopping egress 198.51.100.30 confirmed as NATHardSym, got %+v (ok=%v)", obsB, okB)
+	}
+	obsHop, okHop := byIP["198.51.100.31"]
+	if !okHop || !obsHop.Confirmed || obsHop.Kind != NATHardSym || obsHop.BasePort != 49001 {
+		t.Fatalf("expected newly discovered hopped egress 198.51.100.31:49001 confirmed as NATHardSym, got %+v (ok=%v)", obsHop, okHop)
+	}
+	obsC, okC := byIP["198.51.100.40"]
+	if !okC || !obsC.Confirmed || obsC.Kind != NATHardSym {
+		t.Fatalf("expected 2-obs symmetric egress 198.51.100.40 confirmed as NATHardSym, got %+v (ok=%v)", obsC, okC)
+	}
+}
+
+func TestOrchestrateMultiEgressConeHostSkipsEasySymDetourAndRunsHostPoolFirst(t *testing.T) {
+	room := "multi-egress-cone-room"
+	secret := "multi-egress-secret"
+	clientFP := strings.Repeat("11", 32)
+	hostFP := strings.Repeat("22", 32)
+
+	var mu sync.Mutex
+	var actions []string
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Simulate multi-egress Host classified as NATCone (primary + secondary public IPv4 in ObservedAddrs)
+	// with a Port-Restricted Cone Client. Even before any host socket answers, the very first aggressive
+	// plan emitted must be "host_pool" (not "easy_sym" or "reverse_easy").
+	_, _ = orchestrateAggressivePunchV4(ctx, aggressiveOrchestratorConfig{
+		BindIP:         "127.0.0.1",
+		Room:           room,
+		ClientFP:       clientFP,
+		ExpectedHostFP: hostFP,
+		PunchSecret:    secret,
+		PunchID:        "pid-multi-egress",
+		DirectV4Targets: []*net.UDPAddr{
+			{IP: net.IPv4(198, 51, 100, 10), Port: 34329},
+			{IP: net.IPv4(198, 51, 100, 20), Port: 34329},
+		},
+		NoUsableRelay: true,
+		ClientNAT: NATDetectionResult{
+			Kind:     NATCone,
+			PublicIP: "203.0.113.5",
+			BasePort: 42000,
+		},
+		STUNSpecs: []string{},
+		GetHostNAT: func() NATDetectionResult {
+			return NATDetectionResult{
+				Kind:          NATCone,
+				PublicIP:      "198.51.100.10",
+				BasePort:      34329,
+				ObservedAddrs: []string{"198.51.100.10:34329", "198.51.100.20:34329"},
+			}
+		},
+		SendPunchCoordWithLocalAddrs: func(plan AggressivePunchPlan, _ []string, _ bool) {
+			mu.Lock()
+			actions = append(actions, plan.Action)
+			mu.Unlock()
+			cancel()
+		},
+	})
+
+	mu.Lock()
+	got := append([]string(nil), actions...)
+	mu.Unlock()
+	if len(got) == 0 || got[0] != "host_pool" {
+		t.Fatalf("expected multi-egress NATCone host to start aggressive punch directly with host_pool, got actions=%v", got)
+	}
+}

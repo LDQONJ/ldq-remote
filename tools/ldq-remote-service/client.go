@@ -2054,6 +2054,8 @@ havePeer:
 			}
 			sigMu.Lock()
 			hk := hostNAT.Kind
+			hostPubIP := hostNAT.PublicIP
+			hostObs := append([]string(nil), hostNAT.ObservedAddrs...)
 			obsCount := len(natObsByTarget)
 			var obs []*net.UDPAddr
 			if obsCount >= 2 {
@@ -2066,6 +2068,9 @@ havePeer:
 			}
 			sigMu.Unlock()
 			if hk == NATHardSym || hk == NATEasySymInc || hk == NATEasySymDec {
+				return true
+			}
+			if countDistinctPublicIPv4s(hostPubIP, hostObs) > 1 {
 				return true
 			}
 			if len(obs) >= 2 {
@@ -4992,58 +4997,67 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		steps = []stepSpec{
 			{act: "reverse_easy", reverse: true, span: 120, stepDir: curHostNAT.StepDir, round: 1, dur: 2400 * time.Millisecond},
 			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
 		}
 	case curHostNAT.Kind == NATHardSym:
 		steps = []stepSpec{
-			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 		}
 	case natRes.Kind == NATEasySymInc:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
 				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-				{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
 			}
 		}
 	case natRes.Kind == NATEasySymDec:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
 				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-				{act: "hard_sym", poolSz: 64, span: 400, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
 			}
 		}
 	case natRes.Kind == NATCone:
-		steps = []stepSpec{
-			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond},
-			{act: "reverse_easy", reverse: true, span: 96, stepDir: 0, round: 2, dur: 2400 * time.Millisecond},
-			{act: "easy_sym", poolSz: 24, span: 160, stepDir: 1, round: 3, dur: 2800 * time.Millisecond},
+		if hostHasMultiEgress {
+			steps = []stepSpec{
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 3, dur: 2200 * time.Millisecond},
+			}
+		} else {
+			steps = []stepSpec{
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2000 * time.Millisecond},
+				{act: "reverse_easy", reverse: true, span: 96, stepDir: 0, round: 2, dur: 2000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 3, dur: 3800 * time.Millisecond},
+				{act: "easy_sym", poolSz: 24, span: 160, stepDir: 1, round: 4, dur: 2400 * time.Millisecond},
+			}
 		}
 	default:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-				{act: "hard_sym", poolSz: 64, span: 480, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 720, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond},
-				{act: "hard_sym", poolSz: 64, span: 480, stepDir: 0, round: 2, dur: 4800 * time.Millisecond},
+				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 2, dur: 4800 * time.Millisecond},
 			}
 		}
 	}

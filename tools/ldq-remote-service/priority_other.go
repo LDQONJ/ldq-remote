@@ -6,3 +6,7 @@ package tunnel
 func EnableHostRealtimeScheduling() func() {
 	return func() {}
 }
+
+func acquireHighResTimer() func() {
+	return func() {}
+}

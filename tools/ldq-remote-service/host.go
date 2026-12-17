@@ -1091,7 +1091,7 @@ func (h *HostService) collectClientAggressiveTargets(
 	allowLoop := h.allowsLoopbackAggressiveTarget(fallbackRemote)
 	targetIP := validateAggressiveTargetIP(plan.PublicIP, fallbackRemote, allowLoop)
 	singlePortPerIP := plan.Action == "host_pool" || plan.Action == "reverse_easy"
-	const maxDistinctIPs = 4
+	const maxDistinctIPs = 5
 
 	var out []*net.UDPAddr
 	seenAddr := make(map[string]bool)
@@ -4496,6 +4496,10 @@ func (h *HostService) maybeRefreshStaleEasyHostNATWithSecret(clientFP, punchID, 
 		shouldRefresh = h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 1200*time.Millisecond
 	} else if missingMultiEgress {
 		shouldRefresh = h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 4*time.Second
+	} else if h.hostNatResult.Kind == NATCone {
+		// Aggressive punch only calls this after Phase 1 direct P2P failed; refresh a stale cone cache
+		// so newly activated policy-routed or symmetric secondary egresses are discovered promptly.
+		shouldRefresh = h.hostNatUpdatedAt.IsZero() || time.Since(h.hostNatUpdatedAt) >= 8*time.Second
 	}
 	if shouldRefresh {
 		h.hostNatUpdatedAt = time.Time{}
@@ -4536,6 +4540,12 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 	prevExtraObs := append([]EgressNATObservation(nil), h.hostExtraEgressObs...)
 	prevHasDynamicExtra := h.hostNatHasDynamicExtra
 	prevSecondaryAt := h.hostStunSecondaryUpdatedAt
+	prevSecondaryTargets := make(map[string]*net.UDPAddr, len(h.hostSecondarySTUNTargets))
+	for ip, ft := range h.hostSecondarySTUNTargets {
+		if ft != nil {
+			prevSecondaryTargets[ip] = copyUDPAddr(ft)
+		}
+	}
 	obsCount := len(h.hostNatObsByTarget)
 	h.hostNatMu.Unlock()
 
@@ -4584,6 +4594,7 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 	var stunEgress []string
 	var extraEgress []EgressNATObservation
 	hasDynamicExtra := false
+	hasConfirmedSymExtra := false
 	freshSecondaryTargets := make(map[string]*net.UDPAddr)
 	if dsCur != nil && dsCur.hasV4() && len(stunSpecs) > 0 && !hasLoopbackUDPAddr(sameSockObs) {
 		muxCtx, muxCancel := context.WithTimeout(ctx, 1250*time.Millisecond)
@@ -4598,30 +4609,48 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 				freshSecondaryTargets[ipStr] = copyUDPAddr(ft)
 			}
 		}
-		freshDynamicEP := make(map[string]bool)
-		var rawEgress []*net.UDPAddr
+		confirmedSymIP := make(map[string]bool)
+		var rawObserved []*net.UDPAddr
+		var rawAdvertise []*net.UDPAddr
 		for _, ex := range extraEgress {
 			if ex.PublicIP != "" && ex.PublicIP != res.PublicIP && ex.Kind != NATCone {
 				hasDynamicExtra = true
+				if ex.Confirmed && ex.Kind != "" && ex.Kind != NATUnknown {
+					hasConfirmedSymExtra = true
+					confirmedSymIP[ex.PublicIP] = true
+				}
 			}
 			if ip := net.ParseIP(ex.PublicIP).To4(); ip != nil && ex.BasePort > 0 && ex.BasePort <= 65535 {
-				rawEgress = append(rawEgress, &net.UDPAddr{IP: ip, Port: ex.BasePort})
-				if ex.Kind != NATUnknown {
-					freshDynamicEP[ex.PublicIP] = true
+				ep := &net.UDPAddr{IP: ip, Port: ex.BasePort}
+				rawObserved = append(rawObserved, ep)
+				if ex.Kind == NATCone || confirmedSymIP[ex.PublicIP] {
+					rawAdvertise = append(rawAdvertise, ep)
 				}
 			}
 		}
-		// Skip stale long-lived mux4 NAT mappings when a fresh extra ephemeral socket already measured that WAN's current port.
+		// Keep mux4's live listening port for Cone or unconfirmed single-hit secondary WANs so
+		// Phase 1 direct P2P never replaces a live Cone port with a closed ephemeral probe port;
+		// only skip mux4 mappings when >=2 same-socket probes proved that WAN is symmetric.
 		for _, mo := range muxObs {
 			if mo != nil {
-				if v4 := mo.IP.To4(); v4 != nil && freshDynamicEP[v4.String()] {
+				if v4 := mo.IP.To4(); v4 != nil && confirmedSymIP[v4.String()] {
 					continue
 				}
 			}
-			rawEgress = append(rawEgress, mo)
+			rawAdvertise = append(rawAdvertise, mo)
+			rawObserved = append(rawObserved, mo)
 		}
-		res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, rawEgress)
-		stunEgress = collectDistinctPublicEndpointStrings(res.ObservedAddrs, 8)
+		res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, rawObserved)
+		advMerged := mergeObservedAddrStrings(nil, rawAdvertise)
+		advMerged = mergeObservedAddrStrings(advMerged, sameSockObs)
+		stunEgress = collectDistinctPublicEndpointStrings(advMerged, 10)
+	}
+	if hasConfirmedSymExtra && (res.Kind == NATCone || res.Kind == NATUnknown) {
+		// Primary egress to signaling servers looked Cone, but a secondary WAN egress is proven
+		// symmetric / per-flow IP-hopping: advertise NATHardSym so clients immediately prioritize
+		// host_pool instead of wasting rounds in Cone fallback.
+		res.Kind = NATHardSym
+		res.StepDir = 0
 	}
 	if res.Kind == "" {
 		res.Kind = NATUnknown
@@ -4639,34 +4668,53 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 	}
 	if res.Kind != NATUnknown {
 		var secondaryIPs []string
+		seenSecIP := make(map[string]bool)
 		for _, ep := range stunEgress {
 			if ua, err := net.ResolveUDPAddr("udp4", ep); err == nil && ua.IP != nil {
 				ipStr := ua.IP.String()
-				if ipStr != res.PublicIP {
+				if ipStr != res.PublicIP && !seenSecIP[ipStr] {
+					seenSecIP[ipStr] = true
 					secondaryIPs = append(secondaryIPs, ipStr)
 				}
 			}
 		}
-		// Retain recently discovered secondary WAN endpoints across transient STUN jitter.
+		// Retain recently discovered secondary WAN endpoints across transient STUN jitter
+		// while on the same primary public IP (cleared automatically on network switch).
+		samePrimary := staleFallback.PublicIP != "" && res.PublicIP != "" && staleFallback.PublicIP == res.PublicIP
 		secUpdatedAt := prevSecondaryAt
 		if len(secondaryIPs) > 0 {
 			secUpdatedAt = time.Now()
-		} else if len(prevStunEgress) > 0 && !prevSecondaryAt.IsZero() && time.Since(prevSecondaryAt) < 45*time.Second {
+		}
+		if len(prevStunEgress) > 0 && !prevSecondaryAt.IsZero() && time.Since(prevSecondaryAt) < 45*time.Second &&
+			(samePrimary || staleFallback.PublicIP == "") {
 			var kept []*net.UDPAddr
 			for _, ep := range prevStunEgress {
-				if ua, err := net.ResolveUDPAddr("udp4", ep); err == nil && ua.IP != nil && ua.IP.String() != res.PublicIP {
-					kept = append(kept, ua)
-					secondaryIPs = append(secondaryIPs, ua.IP.String())
+				if ua, err := net.ResolveUDPAddr("udp4", ep); err == nil && ua.IP != nil {
+					ipStr := ua.IP.String()
+					if ipStr != res.PublicIP && !seenSecIP[ipStr] {
+						seenSecIP[ipStr] = true
+						kept = append(kept, ua)
+						secondaryIPs = append(secondaryIPs, ipStr)
+					}
 				}
 			}
 			if len(kept) > 0 {
 				res.ObservedAddrs = mergeObservedAddrStrings(res.ObservedAddrs, kept)
-				stunEgress = collectDistinctPublicEndpointStrings(res.ObservedAddrs, 8)
+				stunEgress = collectDistinctPublicEndpointStrings(mergeObservedAddrStrings(stunEgress, kept), 10)
 				if len(extraEgress) == 0 && len(prevExtraObs) > 0 {
 					extraEgress = prevExtraObs
 				}
 				if prevHasDynamicExtra {
 					hasDynamicExtra = true
+				}
+			}
+		}
+		if samePrimary && len(prevSecondaryTargets) > 0 && !prevSecondaryAt.IsZero() && time.Since(prevSecondaryAt) < 45*time.Second {
+			for ipStr, ft := range prevSecondaryTargets {
+				if ipStr != res.PublicIP && ft != nil {
+					if _, exists := freshSecondaryTargets[ipStr]; !exists && len(freshSecondaryTargets) < 6 {
+						freshSecondaryTargets[ipStr] = ft
+					}
 				}
 			}
 		}
@@ -4684,6 +4732,8 @@ func (h *HostService) detectHostNAT(ctx context.Context) NATDetectionResult {
 		h.hostStunSecondaryUpdatedAt = secUpdatedAt
 		if len(freshSecondaryTargets) > 0 {
 			h.hostSecondarySTUNTargets = freshSecondaryTargets
+		} else if !samePrimary {
+			h.hostSecondarySTUNTargets = nil
 		}
 		h.hostStunLastIPSet = ipSetSig
 		shouldLog := sig != h.hostNatLastLog
@@ -5197,7 +5247,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		if ip4 := ct.IP.To4(); ip4 != nil && !seenScanIP[ip4.String()] {
 			seenScanIP[ip4.String()] = true
 			scanIPs = append(scanIPs, net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3]).To4())
-			if len(scanIPs) >= 4 {
+			if len(scanIPs) >= 5 {
 				break
 			}
 		}
@@ -5217,6 +5267,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		return
 	}
 	defer releaseSlot()
+	defer acquireHighResTimer()()
 
 	maxDurMs := plan.DurationMs
 	if maxDurMs <= 0 || maxDurMs > aggressiveMaxSprayDurMs {
@@ -5235,11 +5286,12 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		plan.Action, plan.ClientNat, ipLabels, len(ports), plan.Round, isPairing, pid)
 
 	seq := 200
-	passes := 2
-	if plan.Action == "easy_sym" {
-		passes = 3
-	}
+	passes := 3
 	sends := 0
+	paceBurst := 4
+	if plan.Action == "easy_sym" {
+		paceBurst = 3
+	}
 	for pass := 0; pass < passes; pass++ {
 		if slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch {
 			return
@@ -5247,6 +5299,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		if isPairing && !h.pairing.HasActiveSession() {
 			return
 		}
+		pacer := newPunchBurstPacer(paceBurst, 1*time.Millisecond)
 		for _, port := range ports {
 			if sends%16 == 0 && (slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch) {
 				return
@@ -5272,11 +5325,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 				SignControlPacket(&ping, purpose, punchSecret)
 				_ = dsCur.writeControl(ping, dst)
 
-				if plan.Action == "easy_sym" {
-					if sends%3 == 0 && !sleepWithContext(slotCtx, 1*time.Millisecond) {
-						return
-					}
-				} else if sends%6 == 0 && !sleepWithContext(slotCtx, 2*time.Millisecond) {
+				if !pacer.Pace(slotCtx) {
 					return
 				}
 			}
@@ -5481,7 +5530,7 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 				}
 				mergedFresh = append(mergedFresh, filteredOld...)
 				h.hostNatResult.ObservedAddrs = mergeObservedAddrStrings(mergedFresh, nil)
-				h.hostStunEgress = collectDistinctPublicEndpointStrings(h.hostNatResult.ObservedAddrs, 8)
+				h.hostStunEgress = collectDistinctPublicEndpointStrings(h.hostNatResult.ObservedAddrs, 10)
 				updatedObs := make(map[string]bool, len(freshByIP))
 				for i, ex := range h.hostExtraEgressObs {
 					if ep, ok := freshByIP[ex.PublicIP]; ok {

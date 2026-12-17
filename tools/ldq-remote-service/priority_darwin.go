@@ -56,3 +56,7 @@ func EnableHostRealtimeScheduling() func() {
 		})
 	}
 }
+
+func acquireHighResTimer() func() {
+	return func() {}
+}

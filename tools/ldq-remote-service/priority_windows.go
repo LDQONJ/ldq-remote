@@ -29,7 +29,71 @@ var (
 	winmmMod                  = windows.NewLazySystemDLL("winmm.dll")
 	procTimeBeginPeriod       = winmmMod.NewProc("timeBeginPeriod")
 	procTimeEndPeriod         = winmmMod.NewProc("timeEndPeriod")
+
+	win11TimerHonorOnce sync.Once
+	highResTimerMu      sync.Mutex
+	highResTimerCount   int
 )
+
+func ensureWin11TimerResolutionHonored() {
+	win11TimerHonorOnce.Do(func() {
+		proc := windows.CurrentProcess()
+		if proc == 0 || procSetProcessInformation.Find() != nil {
+			return
+		}
+		// Opt out of Windows 11 timer-resolution throttling so timeBeginPeriod(1) is honored
+		// even when the desktop client window is unfocused or minimized during hole punching.
+		timerState := winProcessPowerThrottlingState{
+			Version:     winPowerThrottlingCurrentVersion,
+			ControlMask: winPowerThrottlingIgnoreTimerResolution,
+			StateMask:   0,
+		}
+		_, _, _ = procSetProcessInformation.Call(
+			uintptr(proc),
+			winProcessPowerThrottling,
+			uintptr(unsafe.Pointer(&timerState)),
+			unsafe.Sizeof(timerState),
+		)
+	})
+}
+
+// acquireHighResTimer requests 1ms Windows timer resolution for the duration of an
+// active hole-punching burst so short pacing sleeps (1-2ms) do not degrade to ~15.6ms
+// in non-service processes such as the desktop Wails client or CLI tools.
+func acquireHighResTimer() func() {
+	if procTimeBeginPeriod.Find() != nil || procTimeEndPeriod.Find() != nil {
+		return func() {}
+	}
+	ensureWin11TimerResolutionHonored()
+	acquired := false
+	highResTimerMu.Lock()
+	if highResTimerCount == 0 {
+		if r1, _, _ := procTimeBeginPeriod.Call(1); r1 == 0 {
+			highResTimerCount = 1
+			acquired = true
+		}
+	} else {
+		highResTimerCount++
+		acquired = true
+	}
+	highResTimerMu.Unlock()
+	if !acquired {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			highResTimerMu.Lock()
+			if highResTimerCount > 0 {
+				highResTimerCount--
+				if highResTimerCount == 0 {
+					_, _, _ = procTimeEndPeriod.Call(1)
+				}
+			}
+			highResTimerMu.Unlock()
+		})
+	}
+}
 
 func disableProcessPowerThrottling(proc windows.Handle) (execDisabled, timerHonorEnabled bool) {
 	if proc == 0 || procSetProcessInformation.Find() != nil {
