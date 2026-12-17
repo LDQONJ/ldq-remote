@@ -3493,3 +3493,43 @@ func TestOrchestrateMultiEgressConeHostSkipsEasySymDetourAndRunsHostPoolFirst(t 
 		t.Fatalf("expected multi-egress NATCone host to start aggressive punch directly with host_pool, got actions=%v", got)
 	}
 }
+
+func TestHostPoolMultiEgressLargeBudgetRandomCoverage(t *testing.T) {
+	testHardSymPortTable = nil
+	if aggressiveHostPoolMaxSize < 256 {
+		t.Fatalf("expected aggressiveHostPoolMaxSize >= 256 for multi-egress symmetric NATs, got %d", aggressiveHostPoolMaxSize)
+	}
+
+	const base = 36456
+	hpR1 := buildAggressiveScanPorts(&AggressivePunchPlan{
+		Action:   "host_pool",
+		BasePort: base,
+		PortSpan: 1280,
+		Round:    1,
+		PortSeed: 101,
+	})
+	if len(hpR1) != 1280 {
+		t.Fatalf("expected 1280 ports for host_pool round 1, got %d", len(hpR1))
+	}
+	totalRandR1 := 0
+	for _, p := range hpR1 {
+		if p < base-100 || p > base+600 {
+			totalRandR1++
+		}
+	}
+	if totalRandR1 < 650 {
+		t.Fatalf("expected >=650 shuffled random ports at span=1280 round 1, got %d", totalRandR1)
+	}
+
+	seeds := []*net.UDPAddr{
+		{IP: net.IPv4(58, 251, 27, 194), Port: 55196},
+		{IP: net.IPv4(58, 251, 30, 117), Port: 36456},
+	}
+	addrs, used := buildMultiTargetReverseScanAddrs(seeds, "host_pool", 0, 1280, 1, 202)
+	if len(used) != 2 {
+		t.Fatalf("expected 2 used seeds, got %d", len(used))
+	}
+	if len(addrs) != 2560 {
+		t.Fatalf("expected 2*1280=2560 scan addrs for 2-egress host_pool, got %d", len(addrs))
+	}
+}

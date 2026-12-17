@@ -531,6 +531,7 @@ fun HomeScreen(
             removedIds = removedProfiles.map { it.id }.toSet()
             for (removed in removedProfiles) {
               RemoteSessionCoordinator.disconnectAndClose(context, removed.id)
+              com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onRoomInvalidated(removed.tunnelRoom, removed.id)
               val cliFp = matchedClientByProfileId[removed.id]?.fingerprint?.trim().orEmpty()
                 .ifBlank { removed.peerClientFingerprint.trim() }
               if (cliFp.isNotBlank()) {
@@ -654,6 +655,12 @@ fun HomeScreen(
               repository.saveProfiles(updatedProfilesList)
             }
           }
+          com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onHostStatusesUpdated(
+            context = context,
+            profiles = nextProfiles,
+            statuses = nextStatuses,
+            identityDir = tunnelIdentityDir,
+          )
         }
       }
 
@@ -1750,6 +1757,7 @@ fun HomeScreen(
 
         RemoteSessionCoordinator.disconnectAndClose(context, targetProfile.id)
         StandalonePortForwardManager.stop(context, targetProfile.id)
+        com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onRoomInvalidated(targetProfile.tunnelRoom, targetProfile.id)
 
         val nextList = profiles.filterNot { it.id == targetProfile.id }
         val nextStatuses = hostStatuses - targetProfile.id

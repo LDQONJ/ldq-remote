@@ -114,6 +114,11 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(JNIEnv* env,
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson(JNIEnv* env, jclass cls, jlong jhandle);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay(JNIEnv* env, jclass cls, jlong jhandle, jboolean jenabled);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch(JNIEnv* env, jclass cls, jlong jhandle, jboolean jenabled);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetIdleStandby(JNIEnv* env, jclass cls, jlong jhandle, jboolean jidle);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseControlStreams(JNIEnv* env, jclass cls, jlong jhandle);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseStandbyTunnels(JNIEnv* env, jclass cls);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseSharedRoom(JNIEnv* env, jclass cls, jstring jroom);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeListReadySharedRoomsJson(JNIEnv* env, jclass cls);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jspec);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jrules);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jreq);

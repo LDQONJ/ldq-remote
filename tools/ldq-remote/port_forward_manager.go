@@ -259,19 +259,23 @@ func (a *App) teardownStandalonePortForwardSession(s *standalonePortForwardSessi
 	s.tunnelCancel = nil
 	sess := s.sess
 	s.sess = nil
+	profileID := s.profile.ID
 	a.clientMu.Unlock()
 
 	if monCancel != nil {
 		monCancel()
 	}
 	if fwdHub != nil {
+		if sess != nil && sess.ForwardHub() == fwdHub {
+			sess.SetForwardHub(nil)
+		}
 		fwdHub.Close()
 	}
 	if tunCancel != nil {
 		tunCancel()
 	}
 	if sess != nil {
-		_ = sess.Close()
+		a.releaseSharedTunnelHolder(profileID, sess, holderPortForward, false)
 	}
 }
 
@@ -415,10 +419,6 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 		a.scheduleStandalonePortForwardEmit(spf)
 	})
 	a.addStandalonePortForwardLocked(spf)
-	dialFn := a.clientDialFn
-	if dialFn == nil {
-		dialFn = defaultStartTunnelClient
-	}
 	a.clientMu.Unlock()
 
 	if !handedFromActive {
@@ -465,38 +465,14 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 		}
 	}
 
-	// Enrich relay pool entries consistently with ConnectRemoteHost.
-	a.relayPoolMu.Lock()
-	poolSt, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
-	a.relayPoolMu.Unlock()
-	if poolErr == nil && len(poolSt.Entries) > 0 {
-		if len(profile.RelayServers) == 0 && strings.TrimSpace(profile.TunnelServer) != "" {
-			profile.RelayServers = tunnel.ResolveEffectiveRelayEntries(
-				nil,
-				tunnel.MergeJNIServerAddr(profile.TunnelServer, profile.TunnelPort),
-				profile.TunnelServerToken,
-				profile.TunnelToken,
-				profile.TunnelPort,
-			)
-		}
-		if enriched, changed := enrichRelayEntriesFromPool(poolSt.Entries, profile.RelayServers, profile.RelayPoolIDs, profile.TunnelPort); changed {
-			profile.RelayServers = enriched
-		}
-	}
+	profile = a.enrichProfileRelaysFromPool(profile)
 	if profile.TunnelServer == "" && len(profile.RelayServers) == 0 || profile.TunnelToken == "" {
 		abortStart()
 		return RemoteClientSnapshot{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
 	}
 
-	tCtx, tunnelCancel := context.WithCancel(context.Background())
-	dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
-	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
-	dialCfg.ForwardHub = fwdHub
-	dialCfg.DeferForwardHubAttach = true
-
-	started, dialErr := dialFn(tCtx, dialCfg)
+	started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profile, holderPortForward, fwdHub, nil)
 	if dialErr != nil {
-		tunnelCancel()
 		abortStart()
 		return RemoteClientSnapshot{}, dialErr
 	}
@@ -515,14 +491,13 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	if spf.closed || a.standalonePortForwards[id] != spf {
 		a.clientMu.Unlock()
 		monCancel()
-		tunnelCancel()
-		_ = started.Close()
+		a.releaseSharedTunnelHolder(id, started, holderPortForward, false)
 		return a.GetRemoteClientSnapshot()
 	}
 	spf.profile = profile
 	spf.sess = started
 	spf.tunnelCtx = tCtx
-	spf.tunnelCancel = tunnelCancel
+	spf.tunnelCancel = nil // Owned by shared tunnel pool
 	spf.monitorCancel = monCancel
 	spf.connecting = false
 	spf.lastError = ""
@@ -533,7 +508,7 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	a.clientMu.Unlock()
 
 	if handedFromActive {
-		if prevActiveSess != nil {
+		if prevActiveSess != nil && prevActiveSess != started {
 			fwdHub.DetachSession(prevActiveSess)
 		}
 		_ = fwdHub.SetRules(profile.PortForwards)
@@ -550,7 +525,6 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
-	stateDir := a.resolveClientStateDir()
 	retryAttempt := 0
 
 	for {
@@ -568,10 +542,6 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 		sess := spf.sess
 		profile := spf.profile
 		fwdHub := spf.fwdHub
-		dialFn := a.clientDialFn
-		if dialFn == nil {
-			dialFn = defaultStartTunnelClient
-		}
 		a.clientMu.Unlock()
 
 		if sess != nil {
@@ -627,7 +597,7 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 				if tunCancel != nil {
 					tunCancel()
 				}
-				_ = sess.Close()
+				a.releaseSharedTunnelHolder(profile.ID, sess, holderPortForward, false)
 			} else {
 				a.clientMu.Unlock()
 			}
@@ -668,15 +638,8 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 			return
 		}
 
-		tCtx, tunnelCancel := context.WithCancel(ctx)
-		dialCfg := buildClientTunnelConfig(curProf, stateDir, "", "", "127.0.0.1:0")
-		dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(curProf.ID)
-		dialCfg.ForwardHub = fwdHub
-		dialCfg.DeferForwardHubAttach = true
-
-		started, dialErr := dialFn(tCtx, dialCfg)
+		started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(curProf, holderPortForward, fwdHub, nil)
 		if dialErr != nil {
-			tunnelCancel()
 			a.clientMu.Lock()
 			if !spf.closed {
 				spf.lastError = dialErr.Error()
@@ -690,13 +653,12 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 		a.clientMu.Lock()
 		if spf.closed || a.standalonePortForwards[curProf.ID] != spf {
 			a.clientMu.Unlock()
-			tunnelCancel()
-			_ = started.Close()
+			a.releaseSharedTunnelHolder(curProf.ID, started, holderPortForward, false)
 			return
 		}
 		spf.sess = started
 		spf.tunnelCtx = tCtx
-		spf.tunnelCancel = tunnelCancel
+		spf.tunnelCancel = nil // Owned by shared tunnel pool
 		spf.connecting = false
 		spf.hostUpdating = false
 		spf.lastError = ""
@@ -789,7 +751,7 @@ func (a *App) stopAndRestoreStandalonePortForward(s *standalonePortForwardSessio
 			targetActiveSess.SetForwardHub(handedHub)
 		}
 		a.bindActiveSessionForwardHubCallback(targetActive, handedHub)
-		if prevSpfSess != nil {
+		if prevSpfSess != nil && prevSpfSess != targetActiveSess {
 			handedHub.DetachSession(prevSpfSess)
 		}
 		_ = handedHub.SetRules(targetRules)

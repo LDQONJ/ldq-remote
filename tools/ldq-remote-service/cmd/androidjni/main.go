@@ -46,6 +46,7 @@ type jniStartRequest struct {
 	AllowRelayFallback    bool                     `json:"allowRelayFallback"`
 	AutoSwitchRelay       *bool                    `json:"autoSwitchRelay,omitempty"`
 	AggressivePunch       *bool                    `json:"aggressivePunch,omitempty"`
+	IdleStandby           bool                     `json:"idleStandby,omitempty"`
 	PunchTimeoutMs        int    `json:"punchTimeoutMs"`
 	DialTimeoutMs         int    `json:"dialTimeoutMs,omitempty"`
 	MaxTotalTimeoutMs     int    `json:"maxTotalTimeoutMs,omitempty"`
@@ -178,35 +179,9 @@ type jniFetchWallpaperResponse struct {
 }
 
 var (
-	handleSeq    atomic.Int64
-	sessions     sync.Map // int64 -> *tunnel.ClientSession
-	roomDialMu   sync.Mutex
+	handleSeq     atomic.Int64
 	roomDialCoord = tunnel.NewRoomDialCoordinator()
-	sessionRooms = make(map[int64]string)
 )
-
-func findActiveSessionForRoom(room string) *tunnel.ClientSession {
-	roomKey := strings.TrimSpace(room)
-	if roomKey == "" {
-		return nil
-	}
-	roomDialMu.Lock()
-	var handles []int64
-	for h, r := range sessionRooms {
-		if r == roomKey {
-			handles = append(handles, h)
-		}
-	}
-	roomDialMu.Unlock()
-	for _, h := range handles {
-		if v, ok := sessions.Load(h); ok {
-			if sess, ok2 := v.(*tunnel.ClientSession); ok2 && sess != nil && sess.Status().Connected {
-				return sess
-			}
-		}
-	}
-	return nil
-}
 
 func main() {}
 
@@ -420,14 +395,14 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchWallpaperJson(env *C.JNIEnv
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchSessionWallpaperJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFetchSessionWallpaperJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jknownHash C.jstring) C.jstring {
-	v, ok := sessions.Load(int64(jhandle))
-	if !ok {
+	sess := lookupSessionByHandle(int64(jhandle))
+	if sess == nil {
 		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: "tunnel stopped"})
 	}
 	knownHash := fromJString(env, jknownHash)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	snap, unchanged, err := v.(*tunnel.ClientSession).FetchWallpaper(ctx, knownHash)
+	snap, unchanged, err := sess.FetchWallpaper(ctx, knownHash)
 	if err != nil {
 		return toJSONCString(env, jniFetchWallpaperResponse{Ok: false, Error: err.Error()})
 	}
@@ -462,20 +437,55 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		}
 		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, req.ServerPort)
 	}
+	if reusedHandle, reusedSess, reused := tryReuseSharedSlot(req); reused {
+		st := reusedSess.Status()
+		return toJSONCString(env, jniStartResponse{
+			Ok:               true,
+			Handle:           reusedHandle,
+			LocalPort:        st.LocalPort,
+			LocalStreamPort:  st.LocalStreamPort,
+			Mode:             st.Mode,
+			ModeLabel:        st.ModeLabel,
+			ActiveRoute:      st.ActiveRoute,
+			ActiveAddr:       st.ActiveAddr,
+			ActiveFamily:     st.ActiveFamily,
+			RemoteAddr:       st.RemoteAddr,
+			ObservedPublic:   st.ObservedPublic,
+			PeerPublic:       st.PeerPublic,
+			LocalFingerprint: st.LocalFingerprint,
+			PeerFingerprint:  st.PeerFingerprint,
+			PeerHostOS:       st.PeerHostOS,
+			PeerScreenWidth:  st.PeerScreenWidth,
+			PeerScreenHeight: st.PeerScreenHeight,
+			ServerAddrs:      st.ServerAddrs,
+			RelayServers:     st.RelayServers,
+			OverlayIPs:       st.OverlayIPs,
+			RelayDisabled:    st.RelayDisabled,
+		})
+	}
+
 	timeout := time.Duration(req.PunchTimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 2800 * time.Millisecond
 	}
 	dialTimeout := time.Duration(req.DialTimeoutMs) * time.Millisecond
 	maxTotalTimeout := time.Duration(req.MaxTotalTimeoutMs) * time.Millisecond
+	if req.IdleStandby && maxTotalTimeout <= 0 {
+		maxTotalTimeout = 18 * time.Second
+	}
 
-	dialCtx, finishDialSlot, acquired := roomDialCoord.Acquire(req.Room, context.Background(), true)
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	dialCtx, finishDialSlot, acquired := roomDialCoord.Acquire(req.Room, baseCtx, !req.IdleStandby)
 	if !acquired {
+		baseCancel()
 		return toJSONCString(env, jniStartResponse{Ok: false, Error: "拨号调度已取消"})
 	}
 	keepSessionCtx := false
 	defer func() {
 		finishDialSlot(keepSessionCtx)
+		if !keepSessionCtx {
+			baseCancel()
+		}
 	}()
 
 	sess, err := tunnel.StartClient(dialCtx, tunnel.ClientConfig{
@@ -490,6 +500,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		AllowRelayFallback:      req.AllowRelayFallback,
 		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
 		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
+		IdleStandby:             req.IdleStandby,
 		PunchTimeout:            timeout,
 		DialTimeout:             dialTimeout,
 		MaxTotalTimeout:         maxTotalTimeout,
@@ -513,13 +524,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 	}
 	keepSessionCtx = true
 
-	h := handleSeq.Add(1)
-	sessions.Store(h, sess)
-	if roomKey := strings.TrimSpace(req.Room); roomKey != "" {
-		roomDialMu.Lock()
-		sessionRooms[h] = roomKey
-		roomDialMu.Unlock()
-	}
+	h := registerNewSharedSlot(req, sess, baseCancel, req.IdleStandby)
 	st := sess.Status()
 	return toJSONCString(env, jniStartResponse{
 		Ok:               true,
@@ -548,26 +553,54 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) C.jstring {
-	v, ok := sessions.Load(int64(jhandle))
-	if !ok {
+	sess := lookupSessionByHandle(int64(jhandle))
+	if sess == nil {
 		return toJSONCString(env, tunnel.TunnelStatus{Connected: false, Error: "tunnel stopped"})
 	}
-	sess := v.(*tunnel.ClientSession)
 	return toJSONCString(env, sess.Status())
 }
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jenabled C.jboolean) {
-	if v, ok := sessions.Load(int64(jhandle)); ok {
-		v.(*tunnel.ClientSession).SetAutoSwitchRelay(jenabled != 0)
+	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
+		sess.SetAutoSwitchRelay(jenabled != 0)
 	}
 }
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jenabled C.jboolean) {
-	if v, ok := sessions.Load(int64(jhandle)); ok && v != nil {
-		v.(*tunnel.ClientSession).SetAggressivePunch(jenabled != 0)
+	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
+		sess.SetAggressivePunch(jenabled != 0)
 	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetIdleStandby
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetIdleStandby(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jidle C.jboolean) {
+	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
+		sess.SetIdleStandby(jidle != 0)
+	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseControlStreams
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseControlStreams(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
+	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
+		sess.CloseControlStreams()
+	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseStandbyTunnels
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseStandbyTunnels(env *C.JNIEnv, cls C.jclass) {
+	closeStandbySlots()
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseSharedRoom
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseSharedRoom(env *C.JNIEnv, cls C.jclass, jroom C.jstring) {
+	closeSharedRoomIfStandby(fromJString(env, jroom))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeListReadySharedRoomsJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeListReadySharedRoomsJson(env *C.JNIEnv, cls C.jclass) C.jstring {
+	return toJSONCString(env, listReadySharedRooms())
 }
 
 type jniDebugNetemResponse struct {
@@ -579,11 +612,11 @@ type jniDebugNetemResponse struct {
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetDebugNetemJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jspec C.jstring) C.jstring {
 	spec := fromJString(env, jspec)
-	v, ok := sessions.Load(int64(jhandle))
-	if !ok {
+	sess := lookupSessionByHandle(int64(jhandle))
+	if sess == nil {
 		return toJSONCString(env, jniDebugNetemResponse{Ok: false, Error: "tunnel stopped"})
 	}
-	prof, err := v.(*tunnel.ClientSession).SetDebugNetem(spec)
+	prof, err := sess.SetDebugNetem(spec)
 	if err != nil {
 		return toJSONCString(env, jniDebugNetemResponse{Ok: false, Error: err.Error()})
 	}
@@ -604,8 +637,8 @@ type jniPortForwardsResponse struct {
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jrules C.jstring) C.jstring {
 	rulesJSON := fromJString(env, jrules)
-	v, ok := sessions.Load(int64(jhandle))
-	if !ok {
+	sess := lookupSessionByHandle(int64(jhandle))
+	if sess == nil {
 		return toJSONCString(env, jniPortForwardsResponse{Ok: false, Error: "tunnel stopped"})
 	}
 	var rules []tunnel.PortForwardRule
@@ -614,11 +647,11 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPortForwardsJson(env *C.JNIEn
 			return toJSONCString(env, jniPortForwardsResponse{Ok: false, Error: "端口转发规则解析失败: " + err.Error()})
 		}
 	}
-	sess := v.(*tunnel.ClientSession)
 	statuses, err := sess.SetPortForwardRules(rules)
 	if err != nil {
 		return toJSONCString(env, jniPortForwardsResponse{Ok: false, Statuses: statuses, Error: err.Error()})
 	}
+	updateLeasePortForwardsFlag(int64(jhandle), len(rules) > 0)
 	return toJSONCString(env, jniPortForwardsResponse{
 		Ok:                 true,
 		Statuses:           statuses,
@@ -667,15 +700,14 @@ func makeJNIFileErrResp(err error) jniFileOpResponse {
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jreq C.jstring) C.jstring {
 	reqJSON := fromJString(env, jreq)
-	v, ok := sessions.Load(int64(jhandle))
-	if !ok {
+	sess := lookupSessionByHandle(int64(jhandle))
+	if sess == nil {
 		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "tunnel stopped"})
 	}
 	var req jniFileOpRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "文件操作参数解析失败: " + err.Error()})
 	}
-	sess := v.(*tunnel.ClientSession)
 	hub := sess.FileHub()
 	if hub == nil {
 		return toJSONCString(env, jniFileOpResponse{Ok: false, Error: "文件传输模块未初始化"})
@@ -765,12 +797,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeFileOpJson(env *C.JNIEnv, cls C.
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStop(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) {
-	roomDialMu.Lock()
-	delete(sessionRooms, int64(jhandle))
-	roomDialMu.Unlock()
-	if v, ok := sessions.LoadAndDelete(int64(jhandle)); ok {
-		_ = v.(*tunnel.ClientSession).Close()
-	}
+	releaseHandleLease(int64(jhandle))
 }
 
 var standbySessions sync.Map

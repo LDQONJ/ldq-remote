@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -61,6 +62,7 @@ type ClientConfig struct {
 	DeferForwardHubAttach bool              // When true with ForwardHub, caller calls AttachSession manually
 	FileHub               *FileHub          // Optional shared bidirectional file transfer hub
 	DeferFileHubAttach    bool              // When true with FileHub, caller attaches conn manually
+	IdleStandby           bool              // Start in low-frequency standby mode (reduced keepalive/probe cadence)
 }
 
 type RouteQualityMetric struct {
@@ -119,6 +121,7 @@ type TunnelStatus struct {
 	PortForwardStatuses       []PortForwardRuleStatus `json:"portForwardStatuses,omitempty"`
 	ReverseForwardUnsupported bool                    `json:"reverseForwardUnsupported,omitempty"`
 	OverlayIPs                []string                `json:"overlayIps,omitempty"`
+	IdleStandby               bool                    `json:"idleStandby,omitempty"`
 	Error                     string                  `json:"error,omitempty"`
 }
 
@@ -233,6 +236,9 @@ type ClientSession struct {
 	stunLocalAddrs         []string
 	aggressiveNotifyCh     chan struct{}
 	aggressiveUpgradeReady bool
+	idleStandby            atomic.Bool
+	idleNotifyCh           chan struct{}
+	ctrlConns              map[net.Conn]struct{}
 	closeOnce              sync.Once
 }
 
@@ -564,7 +570,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				fastDialDur = cfg.DialTimeout
 			}
 			fastDialCtx, fastDialCancel := context.WithTimeout(dialPhaseCtx, fastDialDur)
-			qc, qMux, qErr := preDS.dial(fastDialCtx, preRemote, preTLS, defaultQUICConfig())
+			qc, qMux, qErr := preDS.dial(fastDialCtx, preRemote, preTLS, quicConfigForClient(cfg.IdleStandby))
 			fastDialCancel()
 			if qErr == nil {
 				if preVerifiedFP == "" {
@@ -2622,7 +2628,7 @@ havePeer:
 		}
 		dialDS := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, cand.addr, cand.cand.Kind, wifiHint)
 		dialCtx, dialCancel := context.WithTimeout(dialPhaseCtx, timeoutDur)
-		c, mux, dialErr := dialDS.dial(dialCtx, cand.addr, tlsCfg, defaultQUICConfig())
+		c, mux, dialErr := dialDS.dial(dialCtx, cand.addr, tlsCfg, quicConfigForClient(cfg.IdleStandby))
 		dialCancel()
 		if dialErr == nil {
 			qConn = c
@@ -2830,7 +2836,10 @@ havePeer:
 			return append([]string(nil), clientStunAddrs...)
 		}(),
 		aggressiveNotifyCh: make(chan struct{}, 2),
+		idleNotifyCh:       make(chan struct{}, 1),
+		ctrlConns:          make(map[net.Conn]struct{}),
 	}
+	sess.idleStandby.Store(cfg.IdleStandby)
 
 	sessMu.Lock()
 	activeSess = sess
@@ -3063,26 +3072,60 @@ func (s *ClientSession) handleMonitorPong(pkt ControlPacket, now time.Time) {
 }
 
 func (s *ClientSession) routeMonitorLoop(ctx context.Context) {
-	initial := time.NewTimer(800 * time.Millisecond)
-	defer initial.Stop()
-	initialCh := initial.C
+	initialDelay := 800 * time.Millisecond
+	if s.idleStandby.Load() {
+		initialDelay = 6 * time.Second
+	}
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
 
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	tickCount := 0
+	lastJoinAt := time.Now()
+	const (
+		activeProbeInterval = 3 * time.Second
+		activeJoinInterval  = 18 * time.Second
+		idleProbeInterval   = 30 * time.Second
+		idleJoinInterval    = 45 * time.Second
+	)
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-initialCh:
-			initialCh = nil
-			s.probeAlternativeRoutes(ctx)
-		case <-ticker.C:
-			tickCount++
-			if tickCount%6 == 0 {
+		case <-s.idleNotifyCh:
+			if s.idleStandby.Load() {
+				resetTimer(idleProbeInterval)
+			} else {
+				// Immediately resume active probing on promotion from idle standby.
+				if time.Since(lastJoinAt) >= activeJoinInterval {
+					s.sendKeepaliveJoin()
+					lastJoinAt = time.Now()
+				}
+				s.probeAlternativeRoutes(ctx)
+				resetTimer(activeProbeInterval)
+			}
+		case <-timer.C:
+			idle := s.idleStandby.Load()
+			joinEvery := activeJoinInterval
+			nextInterval := activeProbeInterval
+			if idle {
+				joinEvery = idleJoinInterval
+				nextInterval = idleProbeInterval
+			}
+			if time.Since(lastJoinAt) >= joinEvery {
 				s.sendKeepaliveJoin()
+				lastJoinAt = time.Now()
 			}
 			s.probeAlternativeRoutes(ctx)
+			resetTimer(nextInterval)
 		}
 	}
 }
@@ -3633,6 +3676,90 @@ func (s *ClientSession) acceptLocalTCP(ctx context.Context) {
 	}
 }
 
+func (s *ClientSession) trackCtrlConn(c net.Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.ctrlConns == nil {
+		s.ctrlConns = make(map[net.Conn]struct{})
+	}
+	s.ctrlConns[c] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *ClientSession) untrackCtrlConn(c net.Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.ctrlConns, c)
+	s.mu.Unlock()
+}
+
+// CloseControlStreams terminates any active remote-desktop / DirectStream local control TCP
+// proxies so the host releases capture/encoding and exits ctrlSessions immediately, while
+// keeping the underlying QUIC tunnel, FileHub, and PortForwardHub alive for reuse.
+func (s *ClientSession) CloseControlStreams() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.ctrlConns))
+	for c := range s.ctrlConns {
+		conns = append(conns, c)
+	}
+	s.ctrlConns = make(map[net.Conn]struct{})
+	if s.mediaCli != nil {
+		mSent, mRecv := s.mediaCli.BytesStats()
+		s.closedMediaSent += mSent
+		s.closedMediaRecv += mRecv
+		s.mediaCli = nil
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// SetIdleStandby switches the session between low-frequency standby probing and active probing.
+func (s *ClientSession) SetIdleStandby(idle bool) {
+	if s == nil {
+		return
+	}
+	prev := s.idleStandby.Swap(idle)
+	if prev == idle {
+		return
+	}
+	if s.idleNotifyCh != nil {
+		select {
+		case s.idleNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+	// Promoting back to active while on Relay wakes aggressiveUpgradeLoop immediately.
+	if !idle {
+		s.mu.Lock()
+		wakeAgg := s.cfg.AggressivePunch && s.cfg.Mode == ModeP2P && isRelayRoute(s.activeRoute)
+		ch := s.aggressiveNotifyCh
+		s.mu.Unlock()
+		if wakeAgg && ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// IsIdleStandby reports whether this session is currently in low-frequency idle standby mode.
+func (s *ClientSession) IsIdleStandby() bool {
+	if s == nil {
+		return false
+	}
+	return s.idleStandby.Load()
+}
+
 // ForwardTCP proxies an accepted local TCP connection (e.g. from a persistent local forwarder)
 // over this ClientSession's QUIC tunnel until either side closes or ctx cancels.
 func (s *ClientSession) ForwardTCP(ctx context.Context, tcpConn net.Conn) {
@@ -3643,6 +3770,8 @@ func (s *ClientSession) ForwardTCP(ctx context.Context, tcpConn net.Conn) {
 		_ = tcpConn.Close()
 		return
 	}
+	s.trackCtrlConn(tcpConn)
+	defer s.untrackCtrlConn(tcpConn)
 	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	st, err := s.qConn.OpenStreamSync(openCtx)
 	cancel()
@@ -3681,6 +3810,8 @@ func (s *ClientSession) acceptLocalStreamTCP(ctx context.Context) {
 			return
 		}
 		go func(c net.Conn) {
+			s.trackCtrlConn(c)
+			defer s.untrackCtrlConn(c)
 			openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			st, err := s.qConn.OpenStreamSync(openCtx)
 			cancel()
@@ -4207,6 +4338,7 @@ func (s *ClientSession) Status() TunnelStatus {
 		PortForwardStatuses:       fwdStatuses,
 		ReverseForwardUnsupported: revUnsupported,
 		OverlayIPs:                NormalizeOverlayHintIPs(candOverlayIPs, maxOverlayHintIPs),
+		IdleStandby:               s.idleStandby.Load(),
 		Error:                     errMsg,
 	}
 }
@@ -4219,6 +4351,11 @@ func (s *ClientSession) currentForwardHub() *PortForwardHub {
 	hub := s.fwdHub
 	s.mu.Unlock()
 	return hub
+}
+
+// ForwardHub returns the session's current PortForwardHub.
+func (s *ClientSession) ForwardHub() *PortForwardHub {
+	return s.currentForwardHub()
 }
 
 // SetForwardHub replaces the session's PortForwardHub reference without claiming its lifecycle.
@@ -4255,10 +4392,28 @@ func (s *ClientSession) PortForwardStatuses() ([]PortForwardRuleStatus, bool) {
 
 // FileHub returns the session's bidirectional file transfer hub.
 func (s *ClientSession) FileHub() *FileHub {
+	return s.currentFileHub()
+}
+
+func (s *ClientSession) currentFileHub() *FileHub {
 	if s == nil {
 		return nil
 	}
-	return s.fileHub
+	s.mu.Lock()
+	hub := s.fileHub
+	s.mu.Unlock()
+	return hub
+}
+
+// SetFileHub replaces the session's FileHub reference without claiming its lifecycle.
+func (s *ClientSession) SetFileHub(hub *FileHub) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.fileHub = hub
+	s.ownsFileHub = false
+	s.mu.Unlock()
 }
 
 // QUICConn returns the session's underlying active QUIC connection.
@@ -4295,13 +4450,13 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 			return
 		}
 	case streamTypeFileCtrl:
-		if s.fileHub != nil {
-			s.fileHub.HandleControlStream(st)
+		if hub := s.currentFileHub(); hub != nil {
+			hub.HandleControlStream(st)
 			return
 		}
 	case streamTypeFileData:
-		if s.fileHub != nil {
-			s.fileHub.HandleDataStream(st)
+		if hub := s.currentFileHub(); hub != nil {
+			hub.HandleDataStream(st)
 			return
 		}
 	}
@@ -4310,9 +4465,12 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 func (s *ClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
+		s.CloseControlStreams()
 		s.mu.Lock()
 		fwdHub := s.fwdHub
 		ownsFwdHub := s.ownsFwdHub
+		fileHub := s.fileHub
+		ownsFileHub := s.ownsFileHub
 		s.mu.Unlock()
 		if fwdHub != nil {
 			if ownsFwdHub {
@@ -4321,11 +4479,11 @@ func (s *ClientSession) Close() error {
 				fwdHub.DetachSession(s)
 			}
 		}
-		if s.fileHub != nil {
-			if s.ownsFileHub {
-				s.fileHub.Close()
+		if fileHub != nil {
+			if ownsFileHub {
+				fileHub.Close()
 			} else {
-				s.fileHub.DetachConn(s.qConn)
+				fileHub.DetachConn(s.qConn)
 			}
 		}
 		if s.activeMux != nil {
@@ -4552,7 +4710,10 @@ func finishPrePunchedSession(
 		probeSeqGen:        5000,
 		replay:             replay,
 		aggressiveNotifyCh: make(chan struct{}, 2),
+		idleNotifyCh:       make(chan struct{}, 1),
+		ctrlConns:          make(map[net.Conn]struct{}),
 	}
+	sess.idleStandby.Store(cfg.IdleStandby)
 
 	handlePreCtrl := func(raw []byte, udpRemote *net.UDPAddr, _ string) {
 		if !isControlPacket(raw) {
@@ -4717,12 +4878,32 @@ func (s *ClientSession) aggressiveUpgradeLoop(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	backoffs := []time.Duration{
+	activeBackoffs := []time.Duration{
 		4 * time.Second,
 		15 * time.Second,
 		35 * time.Second,
 		75 * time.Second,
 		150 * time.Second,
+	}
+	idleBackoffs := []time.Duration{
+		10 * time.Second,
+		30 * time.Second,
+		75 * time.Second,
+		150 * time.Second,
+		300 * time.Second,
+	}
+	pickBackoff := func(idx int) time.Duration {
+		list := activeBackoffs
+		if s.idleStandby.Load() {
+			list = idleBackoffs
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(list) {
+			idx = len(list) - 1
+		}
+		return list[idx]
 	}
 	const maxConsecutiveUpgradeFailures = 5
 	backoffIdx := 0
@@ -4743,7 +4924,7 @@ func (s *ClientSession) aggressiveUpgradeLoop(ctx context.Context) {
 		}
 	}
 
-	if !waitNext(backoffs[0]) {
+	if !waitNext(pickBackoff(0)) {
 		return
 	}
 
@@ -4813,10 +4994,10 @@ func (s *ClientSession) aggressiveUpgradeLoop(ctx context.Context) {
 		}
 
 		consecutiveFails++
-		if backoffIdx < len(backoffs)-1 {
+		if backoffIdx < len(activeBackoffs)-1 {
 			backoffIdx++
 		}
-		if !waitNext(backoffs[backoffIdx]) {
+		if !waitNext(pickBackoff(backoffIdx)) {
 			return
 		}
 	}
@@ -4997,19 +5178,19 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		steps = []stepSpec{
 			{act: "reverse_easy", reverse: true, span: 120, stepDir: curHostNAT.StepDir, round: 1, dur: 2400 * time.Millisecond},
 			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
 		}
 	case curHostNAT.Kind == NATHardSym:
 		steps = []stepSpec{
-			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 		}
 	case natRes.Kind == NATEasySymInc:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
@@ -5021,9 +5202,9 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	case natRes.Kind == NATEasySymDec:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
@@ -5035,24 +5216,24 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	case natRes.Kind == NATCone:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
 				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 3, dur: 2200 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2000 * time.Millisecond},
 				{act: "reverse_easy", reverse: true, span: 96, stepDir: 0, round: 2, dur: 2000 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 3, dur: 3800 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 3800 * time.Millisecond},
 				{act: "easy_sym", poolSz: 24, span: 160, stepDir: 1, round: 4, dur: 2400 * time.Millisecond},
 			}
 		}
 	default:
 		if hostHasMultiEgress {
 			steps = []stepSpec{
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
 				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1024, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{

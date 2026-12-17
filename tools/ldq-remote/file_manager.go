@@ -123,17 +123,23 @@ func (a *App) teardownStandaloneFileSession(sf *standaloneFileSession) {
 	fileHub := sf.fileHub
 	sf.fileHub = nil
 	tunCancel := sf.tunnelCancel
+	sf.tunnelCancel = nil
 	sess := sf.sess
+	sf.sess = nil
+	profileID := sf.profile.ID
 	a.clientMu.Unlock()
 
 	if fileHub != nil {
+		if sess != nil && sess.FileHub() == fileHub {
+			sess.SetFileHub(nil)
+		}
 		fileHub.Close()
 	}
 	if tunCancel != nil {
 		tunCancel()
 	}
 	if sess != nil {
-		_ = sess.Close()
+		a.releaseSharedTunnelHolder(profileID, sess, holderFile, false)
 	}
 }
 
@@ -203,10 +209,6 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 	}
 	prevStandalone := a.standaloneFile
 	a.standaloneFile = nil
-	dialFn := a.clientDialFn
-	if dialFn == nil {
-		dialFn = defaultStartTunnelClient
-	}
 	a.clientMu.Unlock()
 
 	if prevStandalone != nil {
@@ -217,19 +219,13 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 	if profile.TransportMode == TransportDirectTCP {
 		return "", errors.New("IP 直连模式不支持独立文件传输，请切换至 P2P 或中继模式")
 	}
-	if profile.TunnelServer == "" || profile.TunnelToken == "" {
+	if (profile.TunnelServer == "" && len(profile.RelayServers) == 0) || profile.TunnelToken == "" {
 		return "", errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
 	}
 
 	fileHub := tunnel.NewFileHub()
-	tCtx, tunnelCancel := context.WithCancel(context.Background())
-	dialCfg := buildClientTunnelConfig(profile, stateDir, "", "", "127.0.0.1:0")
-	dialCfg.FileHub = fileHub
-	dialCfg.DeferFileHubAttach = true
-
-	started, dialErr := dialFn(tCtx, dialCfg)
+	started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profile, holderFile, nil, fileHub)
 	if dialErr != nil {
-		tunnelCancel()
 		fileHub.Close()
 		return "", dialErr
 	}
@@ -253,7 +249,7 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 		profile:      profile,
 		sess:         started,
 		tunnelCtx:    tCtx,
-		tunnelCancel: tunnelCancel,
+		tunnelCancel: nil, // Owned by shared tunnel pool
 		fileHub:      fileHub,
 	}
 

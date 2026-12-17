@@ -200,6 +200,7 @@ class AndroidHostStandbyService : Service() {
         when (action) {
           Intent.ACTION_SCREEN_OFF -> {
             Log.i(TAG, "Received ACTION_SCREEN_OFF; syncing standby with lock state")
+            com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onScreenOff()
             val pending = runCatching { goAsync() }.getOrNull()
             serviceScope.launch {
               try {

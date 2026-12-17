@@ -122,6 +122,17 @@ func defaultQUICConfig() *quic.Config {
 	return cfg
 }
 
+// quicConfigForClient returns a QUIC config tuned for either active interactive sessions
+// (2s keepalive) or low-frequency idle standby tunnels (4.5s keepalive, still safely under
+// the host's 12s MaxIdleTimeout even if a single UDP keepalive packet is dropped).
+func quicConfigForClient(idleStandby bool) *quic.Config {
+	cfg := defaultQUICConfig()
+	if idleStandby {
+		cfg.KeepAlivePeriod = 4500 * time.Millisecond
+	}
+	return cfg
+}
+
 type diagQlogTrace struct {
 	mu          sync.Mutex
 	sentPkts    int

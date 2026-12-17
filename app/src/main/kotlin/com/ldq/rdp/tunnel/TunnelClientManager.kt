@@ -50,6 +50,7 @@ data class TunnelEndpointConfig(
   val allowRelayFallback: Boolean,
   val autoSwitchRelay: Boolean = true,
   val aggressivePunch: Boolean = true,
+  val idleStandby: Boolean = false,
   val punchTimeoutMs: Int = 2800,
   val dialTimeoutMs: Int = 0,
   val maxTotalTimeoutMs: Int = 0,
@@ -377,6 +378,11 @@ interface TunnelBridge {
   fun getStatusJson(handle: Long): String
   fun setAutoSwitchRelay(handle: Long, enabled: Boolean) = Unit
   fun setAggressivePunch(handle: Long, enabled: Boolean) = Unit
+  fun setIdleStandby(handle: Long, idle: Boolean) = Unit
+  fun closeControlStreams(handle: Long) = Unit
+  fun closeStandbyTunnels() = Unit
+  fun closeSharedRoom(room: String) = Unit
+  fun listReadySharedRoomsJson(): String = "{}"
   fun setDebugNetemJson(handle: Long, spec: String): String =
     """{"ok":false,"error":"bridge does not support netem debug"}"""
   fun setPortForwardsJson(handle: Long, rulesJson: String): String =
@@ -498,6 +504,21 @@ object JniTunnelBridge : TunnelBridge {
   override fun setAggressivePunch(handle: Long, enabled: Boolean) {
     runCatching { NativeTunnel.nativeSetAggressivePunch(handle, enabled) }
   }
+  override fun setIdleStandby(handle: Long, idle: Boolean) {
+    runCatching { NativeTunnel.nativeSetIdleStandby(handle, idle) }
+  }
+  override fun closeControlStreams(handle: Long) {
+    runCatching { NativeTunnel.nativeCloseControlStreams(handle) }
+  }
+  override fun closeStandbyTunnels() {
+    runCatching { NativeTunnel.nativeCloseStandbyTunnels() }
+  }
+  override fun closeSharedRoom(room: String) {
+    runCatching { NativeTunnel.nativeCloseSharedRoom(room) }
+  }
+  override fun listReadySharedRoomsJson(): String = runCatching {
+    NativeTunnel.nativeListReadySharedRoomsJson()
+  }.getOrDefault("{}")
   override fun setDebugNetemJson(handle: Long, spec: String): String =
     NativeTunnel.nativeSetDebugNetemJson(handle, spec)
   override fun setPortForwardsJson(handle: Long, rulesJson: String): String =
@@ -770,6 +791,7 @@ class TunnelClientManager(
     maxTotalTimeoutMs: Int = 0,
     skipUnreachableRelays: Boolean = false,
     includePortForwards: Boolean = true,
+    idleStandby: Boolean = false,
   ): Result<TunnelStartResult> {
     if (!bridge.isAvailable()) {
       return Result.failure(
@@ -783,12 +805,13 @@ class TunnelClientManager(
       preferredAddr = preferredAddr,
       includePortForwards = includePortForwards,
     )
-    if (punchTimeoutMs > 0 || dialTimeoutMs > 0 || maxTotalTimeoutMs > 0 || skipUnreachableRelays) {
+    if (punchTimeoutMs > 0 || dialTimeoutMs > 0 || maxTotalTimeoutMs > 0 || skipUnreachableRelays || idleStandby) {
       endpoint = endpoint.copy(
         punchTimeoutMs = if (punchTimeoutMs > 0) punchTimeoutMs else endpoint.punchTimeoutMs,
         dialTimeoutMs = dialTimeoutMs,
         maxTotalTimeoutMs = maxTotalTimeoutMs,
         skipUnreachableRelays = skipUnreachableRelays,
+        idleStandby = idleStandby,
       )
     }
     if (endpoint.serverHost.isBlank() && endpoint.relayServers.isEmpty() && (endpoint.mode.equals("relay", ignoreCase = true) || endpoint.token.isBlank())) {
@@ -815,6 +838,41 @@ class TunnelClientManager(
     if (handle > 0L && bridge.isAvailable()) {
       bridge.setAggressivePunch(handle, enabled)
     }
+  }
+
+  fun setIdleStandby(handle: Long, idle: Boolean) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.setIdleStandby(handle, idle)
+    }
+  }
+
+  fun closeControlStreams(handle: Long) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.closeControlStreams(handle)
+    }
+  }
+
+  fun closeStandbyTunnels() {
+    if (bridge.isAvailable()) {
+      bridge.closeStandbyTunnels()
+    }
+  }
+
+  fun closeSharedRoom(room: String) {
+    val cleanRoom = room.trim()
+    if (cleanRoom.isNotEmpty() && bridge.isAvailable()) {
+      bridge.closeSharedRoom(cleanRoom)
+    }
+  }
+
+  fun listReadySharedRooms(): Set<String> {
+    if (!bridge.isAvailable()) return emptySet()
+    return runCatching {
+      parseJsonObject(bridge.listReadySharedRoomsJson()).keys
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+    }.getOrDefault(emptySet())
   }
 
   fun setDebugNetem(handle: Long, spec: String): Result<String> {
@@ -1726,6 +1784,9 @@ class TunnelClientManager(
       append("\"allowRelayFallback\":").append(cfg.allowRelayFallback).append(',')
       append("\"autoSwitchRelay\":").append(cfg.autoSwitchRelay).append(',')
       append("\"aggressivePunch\":").append(cfg.aggressivePunch).append(',')
+      if (cfg.idleStandby) {
+        append("\"idleStandby\":true,")
+      }
       append("\"punchTimeoutMs\":").append(cfg.punchTimeoutMs).append(',')
       if (cfg.dialTimeoutMs > 0) {
         append("\"dialTimeoutMs\":").append(cfg.dialTimeoutMs).append(',')

@@ -3074,6 +3074,24 @@ func (h *HostService) Close() error {
 		for _, fn := range closers {
 			fn()
 		}
+		if !h.isUpdating() {
+			h.activeConnsMu.Lock()
+			activeConns := make([]*quic.Conn, 0, len(h.activeConns))
+			for c := range h.activeConns {
+				if c != nil {
+					activeConns = append(activeConns, c)
+				}
+			}
+			h.activeConnsMu.Unlock()
+			if len(activeConns) > 0 {
+				for _, c := range activeConns {
+					_ = c.CloseWithError(0, "host closed")
+				}
+				// Allow quic-go a brief window to transmit CONNECTION_CLOSE so idle standby peers
+				// detect offline immediately (e.g. mobile screen-off) instead of waiting 12s idle timeout.
+				time.Sleep(40 * time.Millisecond)
+			}
+		}
 		h.dsMu.Lock()
 		s4, s6, d := h.slot4, h.slot6, h.ds
 		h.slot4, h.slot6, h.ds = nil, nil, nil
@@ -5461,11 +5479,11 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	if poolSize <= 0 || poolSize > aggressiveHostPoolMaxSize {
 		poolSize = aggressiveHostPoolMaxSize
 	}
-	// Bound total CGNAT port allocations when probing 3-4 distinct client public IPs so pool ports stay inside client's forward scan window.
-	if len(clientTargets) >= 4 && poolSize > 64 {
-		poolSize = 64
-	} else if len(clientTargets) == 3 && poolSize > 80 {
-		poolSize = 80
+	// Bound total CGNAT port allocations when probing 3-4+ distinct client public IPs so pool ports stay inside client's forward scan window.
+	if len(clientTargets) >= 4 && poolSize > 128 {
+		poolSize = 128
+	} else if len(clientTargets) == 3 && poolSize > 192 {
+		poolSize = 192
 	}
 
 	// Synchronously measure the secondary WAN's live ephemeral BasePort immediately before opening pool sockets,
@@ -5532,8 +5550,14 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 				h.hostNatResult.ObservedAddrs = mergeObservedAddrStrings(mergedFresh, nil)
 				h.hostStunEgress = collectDistinctPublicEndpointStrings(h.hostNatResult.ObservedAddrs, 10)
 				updatedObs := make(map[string]bool, len(freshByIP))
+				portJumped := false
 				for i, ex := range h.hostExtraEgressObs {
 					if ep, ok := freshByIP[ex.PublicIP]; ok {
+						if h.hostExtraEgressObs[i].BasePort > 0 && h.hostExtraEgressObs[i].BasePort != ep.Port {
+							portJumped = true
+							h.hostExtraEgressObs[i].Confirmed = true
+							h.hostExtraEgressObs[i].Kind = NATHardSym
+						}
 						h.hostExtraEgressObs[i].BasePort = ep.Port
 						updatedObs[ex.PublicIP] = true
 					}
@@ -5545,6 +5569,13 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 							Kind:     NATHardSym,
 							BasePort: ep.Port,
 						})
+					}
+				}
+				if portJumped {
+					h.hostNatHasDynamicExtra = true
+					if h.hostNatResult.Kind == NATCone || h.hostNatResult.Kind == NATUnknown {
+						h.hostNatResult.Kind = NATHardSym
+						h.hostNatResult.StepDir = 0
 					}
 				}
 				now := time.Now()

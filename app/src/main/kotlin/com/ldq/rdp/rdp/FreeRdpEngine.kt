@@ -543,6 +543,7 @@ class FreeRdpEngine(
   private fun stopTunnel() {
     val handle = takeTunnelHandle()
     if (handle > 0L) {
+      tunnelManager.closeControlStreams(handle)
       tunnelManager.stop(handle)
     }
   }

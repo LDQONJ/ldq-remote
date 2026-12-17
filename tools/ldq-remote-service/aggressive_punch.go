@@ -80,7 +80,7 @@ const (
 	aggressiveEasySymPoolSize        = 32
 	aggressiveHardSymPoolSize        = 64
 	aggressiveP2POnlyHardSymPoolSize = 128
-	aggressiveHostPoolMaxSize        = 128
+	aggressiveHostPoolMaxSize        = 256
 	aggressiveEasySymMaxSpan         = 128
 	aggressiveHardSymMaxSpan         = 1024
 	aggressiveMaxSprayDurMs          = 5000
@@ -216,9 +216,9 @@ func buildAggressiveScanPorts(plan *AggressivePunchPlan) []int {
 			// Round 1 already saturated the wide [base..base+519] sequential hot zone.
 			// Later rounds keep shifted sequential coverage while allocating more budget to
 			// shuffled random ports for pure-random Symmetric NATs.
-			return buildHotZonePlusShuffledPorts(plan, 800, 1024, 55, 420, 82, 65)
+			return buildHotZonePlusShuffledPorts(plan, 960, 1408, 55, 420, 82, 65)
 		}
-		return buildHotZonePlusShuffledPorts(plan, 800, 1024, 82, 590, 88, 80)
+		return buildHotZonePlusShuffledPorts(plan, 960, 1408, 82, 590, 88, 80)
 	}
 	return nil
 }
@@ -1210,9 +1210,9 @@ func buildMultiTargetReverseScanAddrs(
 	effSpan := span
 	if scanAct == "host_pool" && effSpan > 720 {
 		switch len(entries) {
-		case 2:
-			if effSpan > 960 {
-				effSpan = 960
+		case 1, 2:
+			if effSpan > 1280 {
+				effSpan = 1280
 			}
 		case 3:
 			if effSpan > 800 {
@@ -1464,7 +1464,11 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 		}
 		sendPass := func() bool {
 			sentNs := time.Now().UnixNano()
-			pacer := newPunchBurstPacer(4, 1*time.Millisecond)
+			paceBurst := 4
+			if requirePong {
+				paceBurst = 8
+			}
+			pacer := newPunchBurstPacer(paceBurst, 1*time.Millisecond)
 			for idx, dst := range curTargets {
 				if scanCtx.Err() != nil {
 					return false
@@ -1694,7 +1698,7 @@ func runHostPunchPoolMultiWithPurpose(
 			paceBurst := len(conns)*len(cleanTargets) > 64
 			var pacer *punchBurstPacer
 			if paceBurst {
-				pacer = newPunchBurstPacer(4, 1*time.Millisecond)
+				pacer = newPunchBurstPacer(8, 1*time.Millisecond)
 			}
 			for _, conn := range conns {
 				if poolCtx.Err() != nil {
@@ -2159,9 +2163,9 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, aggressiveEasySymMaxSpan, clientNAT.StepDir, 1, dur)
 	}
 	if poolWon == nil && cfg.NoUsableRelay && !aborted() {
-		const hostPoolScanSpan = 1024
+		const hostPoolScanSpan = 1280
 		const hardSymScanSpan = 960
-		const hostPoolRoundDur = 2350 * time.Millisecond
+		const hostPoolRoundDur = 2600 * time.Millisecond
 		const interRoundPause = 120 * time.Millisecond
 		pauseBetweenRounds := func() {
 			t := time.NewTimer(interRoundPause)

@@ -38,6 +38,9 @@ type RemoteHostLiveStatus struct {
 	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
 	ControlDenied     bool                          `json:"controlDenied,omitempty"`
 	IdleAccessDenied  bool                          `json:"idleAccessDenied,omitempty"`
+	TunnelReady       bool                          `json:"tunnelReady,omitempty"`
+	TunnelRoute       string                        `json:"tunnelRoute,omitempty"`
+	TunnelModeLabel   string                        `json:"tunnelModeLabel,omitempty"`
 	Error             string                        `json:"error,omitempty"`
 }
 
@@ -460,6 +463,7 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 		}
 	}
 	stateDir := a.resolveClientStateDir()
+	sharedSummaries := a.collectSharedTunnelSummaries(profiles)
 	a.hostStateMu.Lock()
 	defer a.hostStateMu.Unlock()
 	a.ensureHostStatusesLoadedLocked(stateDir, localFingerprint)
@@ -471,7 +475,47 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 			} else {
 				st.ActiveControllers = nil
 			}
+			if sum, okSum := sharedSummaries[p.ID]; okSum && sum.ready {
+				st.Online = true
+				st.Probed = true
+				st.Checking = false
+				st.TunnelReady = true
+				st.TunnelRoute = sum.route
+				st.TunnelModeLabel = sum.modeLabel
+				if sum.rttMs > 0 && (!isActive || st.LatencyMs <= 0) {
+					lat := int64(sum.rttMs + 0.5)
+					if lat < 1 {
+						lat = 1
+					}
+					st.LatencyMs = lat
+				}
+				if st.ProbedAtMs == 0 {
+					st.ProbedAtMs = time.Now().UnixMilli()
+				}
+			} else {
+				st.TunnelReady = false
+				st.TunnelRoute = ""
+				st.TunnelModeLabel = ""
+			}
 			out[p.ID] = st
+		} else if sum, okSum := sharedSummaries[p.ID]; okSum && sum.ready {
+			var latMs int64
+			if sum.rttMs > 0 {
+				latMs = int64(sum.rttMs + 0.5)
+				if latMs < 1 {
+					latMs = 1
+				}
+			}
+			out[p.ID] = RemoteHostLiveStatus{
+				ProfileID:       p.ID,
+				Online:          true,
+				Probed:          true,
+				LatencyMs:       latMs,
+				ProbedAtMs:      time.Now().UnixMilli(),
+				TunnelReady:     true,
+				TunnelRoute:     sum.route,
+				TunnelModeLabel: sum.modeLabel,
+			}
 		}
 	}
 	for id, activeSession := range activeByID {
@@ -744,6 +788,8 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		go a.syncWallpapersAsync(stateDir, needWallpaper)
 	}
 
+	a.onHostStatusesProbedForPrewarm(profiles, persistStatuses)
+
 	var unpairedNames []string
 	if len(unpairedItems) > 0 {
 		seenNames := make(map[string]struct{}, len(unpairedItems))
@@ -797,9 +843,23 @@ func (a *App) syncWallpapersAsync(stateDir string, list []wallpaperSyncTask) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cfg := buildClientTunnelConfig(p, stateDir, "", "", "127.0.0.1:0")
-			cfg.PunchTimeout = 1100 * time.Millisecond
-			snap, unchanged, err := fetchFn(ctx, cfg, task.knownHash)
+			var (
+				snap      tunnel.WallpaperSnapshot
+				unchanged bool
+				err       error
+				usedPool  bool
+			)
+			if a.wallpaperFetchFn == nil {
+				if sharedSess := a.getHealthySharedSession(p.ID); sharedSess != nil {
+					usedPool = true
+					snap, unchanged, err = sharedSess.FetchWallpaper(ctx, task.knownHash)
+				}
+			}
+			if !usedPool || err != nil {
+				cfg := buildClientTunnelConfig(p, stateDir, "", "", "127.0.0.1:0")
+				cfg.PunchTimeout = 1100 * time.Millisecond
+				snap, unchanged, err = fetchFn(ctx, cfg, task.knownHash)
+			}
 			if err != nil {
 				// Allow quicker retry after transient failure instead of waiting full 90s cooldown.
 				a.hostStateMu.Lock()

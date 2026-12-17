@@ -126,10 +126,23 @@ type App struct {
 	standaloneFile             *standaloneFileSession
 	standalonePortForwards     map[string]*standalonePortForwardSession
 	standalonePortForwardOrder []string
+	sharedTunnels              map[string]*sharedTunnelSlot
 	stateDirOverride           string
 	clientDialFn       func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
 	clientLaunchRdp    func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
 	unpairRemotePeerFn func(context.Context, tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error)
+
+	prewarmMu           sync.Mutex
+	prewarmRunning      bool
+	prewarmCtx          context.Context
+	prewarmCancel       context.CancelFunc
+	prewarmWakeCh       chan struct{}
+	prewarmQueueOrder   []string
+	prewarmQueued       map[string]bool
+	prewarmStates       map[string]*idlePrewarmState
+	prewarmInFlightID   string
+	prewarmInFlightStop context.CancelFunc
+	prewarmInFlightDone chan struct{}
 
 	hostStateMu          sync.Mutex
 	hostStatusesLoaded   bool
@@ -252,6 +265,7 @@ func (a *App) startup(ctx context.Context) {
 	}()
 	go a.trayMonitorLoop(ctx)
 	go a.triggerStartupUpdateCheck()
+	a.StartIdleTunnelPrewarm(ctx)
 }
 
 func (a *App) trayMonitorLoop(ctx context.Context) {
@@ -354,6 +368,7 @@ func (a *App) shutdown(_ context.Context) {
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	_, _ = a.StopAllStandalonePortForwards()
+	a.CloseAllSharedTunnels()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil
@@ -495,6 +510,7 @@ func (a *App) QuitApp() {
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	_, _ = a.StopAllStandalonePortForwards()
+	a.CloseAllSharedTunnels()
 	if a.tray != nil {
 		a.tray.Close()
 		a.tray = nil

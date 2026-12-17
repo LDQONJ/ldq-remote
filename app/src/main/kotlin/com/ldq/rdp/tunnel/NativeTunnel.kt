@@ -38,6 +38,16 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeSetAggressivePunch(handle: Long, enabled: Boolean)
 
+  @JvmStatic external fun nativeSetIdleStandby(handle: Long, idle: Boolean)
+
+  @JvmStatic external fun nativeCloseControlStreams(handle: Long)
+
+  @JvmStatic external fun nativeCloseStandbyTunnels()
+
+  @JvmStatic external fun nativeCloseSharedRoom(room: String)
+
+  @JvmStatic external fun nativeListReadySharedRoomsJson(): String
+
   @JvmStatic external fun nativeSetDebugNetemJson(handle: Long, spec: String): String
 
   @JvmStatic external fun nativeSetPortForwardsJson(handle: Long, rulesJson: String): String

@@ -3336,11 +3336,12 @@ function resolveDeviceTransportLabel(profile, status, explicitOnline = null) {
     ? Boolean(explicitOnline)
     : (Boolean(status?.online) || Boolean(activeSess));
   const probeRoute = String(status?.probeRoute || "").trim().toLowerCase();
+  const tunnelRoute = status?.tunnelReady ? String(status?.tunnelRoute || "").trim().toLowerCase() : "";
   const liveRoute = String(activeSess?.activeRoute || "").trim().toLowerCase();
-  if (isOnline && (probeRoute.startsWith("lan") || liveRoute.startsWith("lan"))) {
+  if (isOnline && (probeRoute.startsWith("lan") || tunnelRoute.startsWith("lan") || liveRoute.startsWith("lan"))) {
     return "LAN";
   }
-  if (isOnline && (probeRoute.startsWith("overlay") || liveRoute.startsWith("overlay"))) {
+  if (isOnline && (probeRoute.startsWith("overlay") || tunnelRoute.startsWith("overlay") || liveRoute.startsWith("overlay"))) {
     return "vLAN";
   }
   switch (profile?.transportMode) {

@@ -803,6 +803,7 @@ class DirectStreamEngine(
       activeTunnelHandle = 0L
       activeTunnelStartResult = null
       if (h > 0L) {
+        tunnelManager.closeControlStreams(h)
         tunnelManager.stop(h)
       }
       latestTunnelStatus = null
