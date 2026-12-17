@@ -4071,11 +4071,13 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     const thumbBg = document.createElement("img");
     thumbBg.className = "device-thumb-bg";
     thumbBg.alt = "";
+    thumbBg.draggable = false;
     thumbBg.setAttribute("aria-hidden", "true");
     thumbWrap.appendChild(thumbBg);
     const thumbImg = document.createElement("img");
     thumbImg.className = "device-thumb-img";
     thumbImg.alt = p.name || "桌面预览";
+    thumbImg.draggable = false;
     thumbWrap.appendChild(thumbImg);
     applyWallpaperThumbnailMedia(thumbWrap, thumbImg, thumbBg, wallpapers[p.id]);
 
@@ -7765,6 +7767,28 @@ function wirePaneDropZone(side) {
 }
 
 function wireFileTransferEvents() {
+  document.addEventListener("dragstart", (ev) => {
+    const rawTarget = ev.target;
+    const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
+    if (!targetEl) {
+      ev.preventDefault();
+      return;
+    }
+    if (targetEl.closest('.file-entry-row[draggable="true"]')) {
+      return;
+    }
+    if (targetEl.closest("img, a, svg")) {
+      ev.preventDefault();
+      return;
+    }
+    if (targetEl.closest("input, textarea, [contenteditable='true']")) {
+      return;
+    }
+    if (!targetEl.closest('[draggable="true"]')) {
+      ev.preventDefault();
+    }
+  }, true);
+
   window.addEventListener("dragover", (ev) => {
     if (!fileDragState) {
       ev.preventDefault();

@@ -55,6 +55,15 @@ html, body {
   user-select: none;
 }
 
+img, a.md-link {
+  -webkit-user-drag: none;
+}
+
+img {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .shell {
   display: grid;
   grid-template-columns: 204px 1fr;

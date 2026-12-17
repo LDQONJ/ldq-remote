@@ -26,49 +26,49 @@ import (
 )
 
 type DashboardSnapshot struct {
-	AppVersion        string                        `json:"appVersion"`
-	ServiceInstalled  bool                          `json:"serviceInstalled"`
-	ServiceRunning    bool                          `json:"serviceRunning"`
-	ServiceState      string                        `json:"serviceState"`
-	ServiceStartType  string                        `json:"serviceStartType"`
-	ServiceBinaryPath string                        `json:"serviceBinaryPath"`
-	PipeConnected     bool                          `json:"pipeConnected"`
-	HostRunning       bool                          `json:"hostRunning"`
-	RemoteControlled  bool                          `json:"remoteControlled,omitempty"`
-	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
-	ActiveSessionID   uint32                        `json:"activeSessionId"`
-	HostName          string                        `json:"hostName"`
-	StateDir          string                        `json:"stateDir"`
-	ConfigPath        string                        `json:"configPath"`
-	LogPath           string                        `json:"logPath"`
-	HostFingerprint       string                        `json:"hostFingerprint"`
-	HostShortFP           string                        `json:"hostShortFingerprint"`
-	Config                tunnel.ServiceConfig          `json:"config"`
-	TokenConfigured       bool                          `json:"tokenConfigured,omitempty"`
-	ServerTokenConfigured bool                          `json:"serverTokenConfigured,omitempty"`
-	SecretsRedacted       bool                          `json:"secretsRedacted,omitempty"`
-	AuthorizedClients     []tunnel.AuthorizedClientInfo   `json:"authorizedClients"`
-	Pairing               *tunnel.PairingStatusReply      `json:"pairing,omitempty"`
+	AppVersion            string                           `json:"appVersion"`
+	ServiceInstalled      bool                             `json:"serviceInstalled"`
+	ServiceRunning        bool                             `json:"serviceRunning"`
+	ServiceState          string                           `json:"serviceState"`
+	ServiceStartType      string                           `json:"serviceStartType"`
+	ServiceBinaryPath     string                           `json:"serviceBinaryPath"`
+	PipeConnected         bool                             `json:"pipeConnected"`
+	HostRunning           bool                             `json:"hostRunning"`
+	RemoteControlled      bool                             `json:"remoteControlled,omitempty"`
+	ActiveControllers     []tunnel.RemoteControllerInfo    `json:"activeControllers,omitempty"`
+	ActiveSessionID       uint32                           `json:"activeSessionId"`
+	HostName              string                           `json:"hostName"`
+	StateDir              string                           `json:"stateDir"`
+	ConfigPath            string                           `json:"configPath"`
+	LogPath               string                           `json:"logPath"`
+	HostFingerprint       string                           `json:"hostFingerprint"`
+	HostShortFP           string                           `json:"hostShortFingerprint"`
+	Config                tunnel.ServiceConfig             `json:"config"`
+	TokenConfigured       bool                             `json:"tokenConfigured,omitempty"`
+	ServerTokenConfigured bool                             `json:"serverTokenConfigured,omitempty"`
+	SecretsRedacted       bool                             `json:"secretsRedacted,omitempty"`
+	AuthorizedClients     []tunnel.AuthorizedClientInfo    `json:"authorizedClients"`
+	Pairing               *tunnel.PairingStatusReply       `json:"pairing,omitempty"`
 	ExtendDisplay         *tunnel.ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
-	ActiveFilePeers       []tunnel.FilePeerSummary        `json:"activeFilePeers,omitempty"`
-	NetworkInterfaces     []tunnel.NetworkInterfaceInfo   `json:"networkInterfaces"`
-	VDDInstalled      bool                          `json:"vddInstalled"`
-	VDDDetail         string                        `json:"vddDetail"`
-	MacPermissions    *MacPermissionsStatus         `json:"macPermissions,omitempty"`
-	HostOS           string `json:"hostOs,omitempty"`
-	HostArch         string `json:"hostArch"`
-	AutostartEnabled bool   `json:"autostartEnabled"`
-	ServiceAutostart bool   `json:"serviceAutostart"`
-	IsAdmin          bool   `json:"isAdmin"`
-	TunnelExePath       string                        `json:"tunnelExePath"`
-	TunnelExeFound      bool                          `json:"tunnelExeFound"`
-	RelayPool           []RelayPoolEntry              `json:"relayPool"`
-	HostRelayPoolIDs    []string                      `json:"hostRelayPoolIds"`
-	DefaultPairRelayIDs []string                      `json:"defaultPairRelayIds"`
-	HostSyncPending     bool                          `json:"hostSyncPending,omitempty"`
-	BidirectionalPaired bool                          `json:"bidirectionalPaired,omitempty"`
-	PeerUnpairedNames   []string                      `json:"peerUnpairedNames,omitempty"`
-	RecentLogs          []string                      `json:"recentLogs"`
+	ActiveFilePeers       []tunnel.FilePeerSummary         `json:"activeFilePeers,omitempty"`
+	NetworkInterfaces     []tunnel.NetworkInterfaceInfo    `json:"networkInterfaces"`
+	VDDInstalled          bool                             `json:"vddInstalled"`
+	VDDDetail             string                           `json:"vddDetail"`
+	MacPermissions        *MacPermissionsStatus            `json:"macPermissions,omitempty"`
+	HostOS                string                           `json:"hostOs,omitempty"`
+	HostArch              string                           `json:"hostArch"`
+	AutostartEnabled      bool                             `json:"autostartEnabled"`
+	ServiceAutostart      bool                             `json:"serviceAutostart"`
+	IsAdmin               bool                             `json:"isAdmin"`
+	TunnelExePath         string                           `json:"tunnelExePath"`
+	TunnelExeFound        bool                             `json:"tunnelExeFound"`
+	RelayPool             []RelayPoolEntry                 `json:"relayPool"`
+	HostRelayPoolIDs      []string                         `json:"hostRelayPoolIds"`
+	DefaultPairRelayIDs   []string                         `json:"defaultPairRelayIds"`
+	HostSyncPending       bool                             `json:"hostSyncPending,omitempty"`
+	BidirectionalPaired   bool                             `json:"bidirectionalPaired,omitempty"`
+	PeerUnpairedNames     []string                         `json:"peerUnpairedNames,omitempty"`
+	RecentLogs            []string                         `json:"recentLogs"`
 }
 
 type PairingUIResult struct {
@@ -93,8 +93,8 @@ type App struct {
 	tray            *TrayController
 	extendCascade   *extendCascadeController
 	pipeName        string
-	vddCache      atomic.Value
-	vddLoaded     atomic.Bool
+	vddCache        atomic.Value
+	vddLoaded       atomic.Bool
 
 	nicCacheMu sync.Mutex
 	nicCache   []tunnel.NetworkInterfaceInfo
@@ -105,16 +105,16 @@ type App struct {
 	serviceMetaMu sync.Mutex
 	serviceMeta   serviceMetaEntry
 
-	secretMaskMu                  sync.Mutex
-	lastSecretsRedacted           bool
-	lastRedactedTokenSet          bool
-	lastRedactedServerTokenSet    bool
-	lastRedactedRelayMap          map[string]bool
-	cachedPairMu                  sync.Mutex
-	cachedPairing                 *tunnel.PairingStatusReply
-	cachedPairQR                  string
-	consumedPairKeys              map[string]bool
-	lastSyncedClientFP            string
+	secretMaskMu               sync.Mutex
+	lastSecretsRedacted        bool
+	lastRedactedTokenSet       bool
+	lastRedactedServerTokenSet bool
+	lastRedactedRelayMap       map[string]bool
+	cachedPairMu               sync.Mutex
+	cachedPairing              *tunnel.PairingStatusReply
+	cachedPairQR               string
+	consumedPairKeys           map[string]bool
+	lastSyncedClientFP         string
 
 	clientIDMu    sync.Mutex
 	clientIDCache clientIDCacheEntry
@@ -128,9 +128,9 @@ type App struct {
 	standalonePortForwardOrder []string
 	sharedTunnels              map[string]*sharedTunnelSlot
 	stateDirOverride           string
-	clientDialFn       func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
-	clientLaunchRdp    func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
-	unpairRemotePeerFn func(context.Context, tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error)
+	clientDialFn               func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
+	clientLaunchRdp            func(RemoteHostProfile, string, int) (rdpLaunchResult, error)
+	unpairRemotePeerFn         func(context.Context, tunnel.UnpairRemotePeerRequest) (tunnel.UnpairRemotePeerResult, error)
 
 	prewarmMu           sync.Mutex
 	prewarmRunning      bool
@@ -151,9 +151,9 @@ type App struct {
 	wallpaperAttemptAt   map[string]time.Time
 	wallpaperAttemptHash map[string]string
 	hostProbeMu          sync.Mutex
-	hostProbeAt        time.Time
-	hostProbeFn        func(context.Context, []tunnel.HostProbeTarget) []tunnel.HostProbeResult
-	wallpaperFetchFn   func(context.Context, tunnel.ClientConfig, string) (tunnel.WallpaperSnapshot, bool, error)
+	hostProbeAt          time.Time
+	hostProbeFn          func(context.Context, []tunnel.HostProbeTarget) []tunnel.HostProbeResult
+	wallpaperFetchFn     func(context.Context, tunnel.ClientConfig, string) (tunnel.WallpaperSnapshot, bool, error)
 
 	updateMu            sync.Mutex
 	updateState         AppUpdateStatus
@@ -221,6 +221,7 @@ func (a *App) IsWindowVisible() bool {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	platformInitWindowVisibility(a.startMinimized)
+	platformInstallWebViewDragGuard()
 	tray, err := StartTray(TrayCallbacks{
 		OnOpen:                   a.ShowWindow,
 		OnHide:                   a.HideToTray,

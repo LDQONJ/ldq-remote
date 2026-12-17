@@ -139,6 +139,11 @@
     return { url: text.slice(startIdx, end), endIdx: end };
   }
 
+  function renderMarkdownLinkHtml(safeUrl, labelHtml) {
+    const escaped = escapeHtml(safeUrl);
+    return `<a class="md-link" href="${escaped}" data-md-href="${escaped}" target="_blank" rel="noopener noreferrer" draggable="false">${labelHtml}</a>`;
+  }
+
   function renderInlineMarkdownHtml(text) {
     let html = "";
     let buf = "";
@@ -180,7 +185,7 @@
           const safeUrl = sanitizeReleaseUrl(parsed.url);
           if (safeUrl) {
             flushBuf();
-            html += `<a class="md-link" href="${escapeHtml(safeUrl)}" data-md-href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${renderInlineMarkdownHtml(parsed.label)}</a>`;
+            html += renderMarkdownLinkHtml(safeUrl, renderInlineMarkdownHtml(parsed.label));
             i = parsed.nextIdx;
             continue;
           }
@@ -195,7 +200,7 @@
             const safeUrl = sanitizeReleaseUrl(inner);
             if (safeUrl) {
               flushBuf();
-              html += `<a class="md-link" href="${escapeHtml(safeUrl)}" data-md-href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeUrl)}</a>`;
+              html += renderMarkdownLinkHtml(safeUrl, escapeHtml(safeUrl));
               i = closeAngle + 1;
               continue;
             }
@@ -210,7 +215,7 @@
           const safeUrl = sanitizeReleaseUrl(scanned.url);
           if (safeUrl) {
             flushBuf();
-            html += `<a class="md-link" href="${escapeHtml(safeUrl)}" data-md-href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeUrl)}</a>`;
+            html += renderMarkdownLinkHtml(safeUrl, escapeHtml(safeUrl));
             i = scanned.endIdx;
             continue;
           }
