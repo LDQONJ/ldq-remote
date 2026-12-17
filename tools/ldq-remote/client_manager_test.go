@@ -2584,6 +2584,44 @@ func TestMultiSessionConcurrentHostsAndMuteWhenUnfocused(t *testing.T) {
 	}
 }
 
+// waitPortForwardStatusesSettled waits briefly when reverse rule sync is still in flight
+// ("正在同步到被控端..."), while failing immediately on any real port-forward error.
+func waitPortForwardStatusesSettled(
+	t *testing.T,
+	contextLabel string,
+	initial []tunnel.PortForwardRuleStatus,
+	refresh func() ([]tunnel.PortForwardRuleStatus, error),
+) {
+	t.Helper()
+	statuses := initial
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		transient := false
+		for _, st := range statuses {
+			if st.Error == "" {
+				continue
+			}
+			if st.Error == "正在同步到被控端..." {
+				transient = true
+				continue
+			}
+			t.Fatalf("unexpected port forward rule error during %s (%s): %s", contextLabel, st.RuleID, st.Error)
+		}
+		if !transient {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for port forward sync during %s: %+v", contextLabel, statuses)
+		}
+		time.Sleep(25 * time.Millisecond)
+		next, err := refresh()
+		if err != nil {
+			t.Fatalf("refresh port forward snapshot during %s: %v", contextLabel, err)
+		}
+		statuses = next
+	}
+}
+
 func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *testing.T) {
 	srv, err := tunnel.StartServer(tunnel.ServerConfig{
 		ListenAddr: "127.0.0.1:0",
@@ -2873,16 +2911,18 @@ func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *test
 	if err != nil {
 		t.Fatalf("StartStandalonePortForward p1 mid-RC: %v", err)
 	}
-	for _, view := range midSnap.StandalonePortForwards {
-		if view.ProfileID != p1.ID {
-			continue
-		}
-		for _, st := range view.PortForwardStatuses {
-			if st.Error != "" {
-				t.Fatalf("unexpected port forward rule error during mid-RC standalone handoff (%s): %s", st.RuleID, st.Error)
+	standaloneStatusesFor := func(snap RemoteClientSnapshot, profileID string) []tunnel.PortForwardRuleStatus {
+		for _, view := range snap.StandalonePortForwards {
+			if view.ProfileID == profileID {
+				return view.PortForwardStatuses
 			}
 		}
+		return nil
 	}
+	waitPortForwardStatusesSettled(t, "mid-RC standalone handoff", standaloneStatusesFor(midSnap, p1.ID), func() ([]tunnel.PortForwardRuleStatus, error) {
+		snap, sErr := app.GetRemoteClientSnapshot()
+		return standaloneStatusesFor(snap, p1.ID), sErr
+	})
 	standaloneAfterHandoff, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial p1 forward port right after mid-RC standalone handoff: %v", err)
@@ -2909,11 +2949,10 @@ func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *test
 		t.Fatalf("expected active RC + p2 standalone only after handoff back, got rc=%v pf=%d",
 			afterHandoffBack.Session.Active, len(afterHandoffBack.StandalonePortForwards))
 	}
-	for _, st := range afterHandoffBack.Session.PortForwardStatuses {
-		if st.Error != "" {
-			t.Fatalf("unexpected port forward rule error after handoff back to RC (%s): %s", st.RuleID, st.Error)
-		}
-	}
+	waitPortForwardStatusesSettled(t, "handoff back to RC", afterHandoffBack.Session.PortForwardStatuses, func() ([]tunnel.PortForwardRuleStatus, error) {
+		snap, sErr := app.GetRemoteClientSnapshot()
+		return snap.Session.PortForwardStatuses, sErr
+	})
 
 	rcRestoredFwd, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 3*time.Second)
 	if err != nil {
