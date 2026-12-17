@@ -1039,4 +1039,28 @@ class DirectStreamProtocolTest {
     assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = false, decoderSupportsHevc = true))
     assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = false))
   }
+
+  @Test
+  fun encodesAndParsesHostImeStateCleanly() {
+    val zhState = DirectStreamProtocol.HostImeState(
+      mode = DirectStreamProtocol.HostImeInputMode.CHINESE,
+      capsLock = false,
+      conversionOpen = true,
+      label = "com.apple.inputmethod.SCIM.ITABC",
+    )
+    val zhBytes = DirectStreamProtocol.encodeImeState(zhState)
+    assertEquals(zhState, DirectStreamProtocol.parseImeState(zhBytes))
+
+    val enCapsBytes = byteArrayOf(
+      DirectStreamProtocol.IME_MODE_ENGLISH.toByte(),
+      DirectStreamProtocol.IME_FLAG_CAPS_LOCK.toByte(),
+    )
+    val parsedEn = DirectStreamProtocol.parseImeState(enCapsBytes)!!
+    assertEquals(DirectStreamProtocol.HostImeInputMode.ENGLISH, parsedEn.mode)
+    assertTrue(parsedEn.capsLock)
+    assertFalse(parsedEn.conversionOpen)
+    assertEquals("", parsedEn.label)
+
+    assertEquals(null, DirectStreamProtocol.parseImeState(ByteArray(0)))
+  }
 }

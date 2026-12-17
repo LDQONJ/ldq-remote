@@ -82,6 +82,8 @@ interface RdpEngine {
   val sessionState: StateFlow<RdpSessionState>
   val connectionStats: StateFlow<ConnectionStats>
   val caretState: StateFlow<CaretFocusState>
+  val remoteImeState: StateFlow<DirectStreamProtocol.HostImeState>
+    get() = EMPTY_IME_STATE
   val pendingCertPrompt: StateFlow<DirectCertPrompt?>
     get() = EMPTY_CERT_PROMPT
   val extendControlEvents: SharedFlow<DirectStreamProtocol.ExtendControlEvent>
@@ -161,5 +163,6 @@ interface RdpEngine {
   companion object {
     private val EMPTY_CERT_PROMPT = MutableStateFlow<DirectCertPrompt?>(null)
     private val EMPTY_EXTEND_EVENTS = MutableSharedFlow<DirectStreamProtocol.ExtendControlEvent>().asSharedFlow()
+    private val EMPTY_IME_STATE = MutableStateFlow(DirectStreamProtocol.HostImeState())
   }
 }

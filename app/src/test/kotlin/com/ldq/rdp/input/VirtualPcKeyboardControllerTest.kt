@@ -1,12 +1,20 @@
 package com.ldq.rdp.input
 
 import android.view.KeyEvent
+import com.ldq.rdp.rdp.DirectStreamProtocol
+import com.ldq.rdp.ui.session.CompactPortraitLeadAction
 import com.ldq.rdp.ui.session.PcDualSymbolCapLayout
+import com.ldq.rdp.ui.session.PcKeyboardExpandedTab
 import com.ldq.rdp.ui.session.PcKeyboardLayoutVariant
+import com.ldq.rdp.ui.session.PcKeyboardPortraitTab
+import com.ldq.rdp.ui.session.resolveCompactPortraitLeadSpec
+import com.ldq.rdp.ui.session.resolveExpandedPortraitLeadSpec
 import com.ldq.rdp.ui.session.resolvePcDualSymbolCapLayout
 import com.ldq.rdp.ui.session.resolvePcKeyboardLayoutVariant
 import com.ldq.rdp.ui.session.resolvePcKeyboardSizing
+import com.ldq.rdp.ui.session.resolveRemoteImeBadgeLabel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -405,5 +413,34 @@ class VirtualPcKeyboardControllerTest {
     val mainBodyHeight = tabletPortrait.ansiMainBodyHeightDp(includeTopUtilityStrip = false)
     val navBodyHeight = tabletPortrait.navNumpadRowHeight * 5f + tabletPortrait.rowGap * 4f
     assertTrue(kotlin.math.abs(mainBodyHeight - navBodyHeight) <= 15f)
+  }
+
+  @Test
+  fun compactPortraitLeadButtonMergesFullAndMainTabsAndImeBadgeMapsCleanly() {
+    val onMain = resolveCompactPortraitLeadSpec(PcKeyboardPortraitTab.MAIN)
+    assertEquals("全键盘", onMain.label)
+    assertEquals(CompactPortraitLeadAction.EXPAND_FULL, onMain.action)
+
+    for (subTab in listOf(
+      PcKeyboardPortraitTab.SYMBOLS,
+      PcKeyboardPortraitTab.FUNCTION,
+      PcKeyboardPortraitTab.NUMPAD,
+    )) {
+      val onSub = resolveCompactPortraitLeadSpec(subTab)
+      assertEquals("主键盘", onSub.label)
+      assertEquals(CompactPortraitLeadAction.RETURN_MAIN, onSub.action)
+    }
+
+    val onExpandedMain = resolveExpandedPortraitLeadSpec(PcKeyboardExpandedTab.MAIN)
+    assertEquals("小键盘", onExpandedMain.label)
+    assertEquals(CompactPortraitLeadAction.COLLAPSE_COMPACT, onExpandedMain.action)
+
+    val onExpandedNav = resolveExpandedPortraitLeadSpec(PcKeyboardExpandedTab.NAV_NUMPAD)
+    assertEquals("主键盘", onExpandedNav.label)
+    assertEquals(CompactPortraitLeadAction.RETURN_MAIN, onExpandedNav.action)
+
+    assertEquals("中", resolveRemoteImeBadgeLabel(DirectStreamProtocol.HostImeInputMode.CHINESE))
+    assertEquals("英", resolveRemoteImeBadgeLabel(DirectStreamProtocol.HostImeInputMode.ENGLISH))
+    assertNull(resolveRemoteImeBadgeLabel(DirectStreamProtocol.HostImeInputMode.UNKNOWN))
   }
 }

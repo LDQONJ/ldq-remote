@@ -763,4 +763,43 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(cfg.displayOverrideWidth, 2880)
         XCTAssertEqual(cfg.displayOverrideHeight, 5120)
     }
+
+    func testImeStateRoundTripAndMacInputSourceClassification() {
+        let zhState = HostImeState(
+            mode: .chinese,
+            capsLock: false,
+            conversionOpen: true,
+            label: "com.apple.inputmethod.SCIM.ITABC"
+        )
+        let encoded = StreamProtocol.encodeImeState(zhState)
+        XCTAssertEqual(StreamProtocol.parseImeState(encoded), zhState)
+
+        XCTAssertEqual(
+            classifyMacInputSourceImeMode(
+                sourceID: "com.apple.keylayout.ABC",
+                inputModeID: nil,
+                isKeyboardLayout: true,
+                languages: ["en"]
+            ),
+            .english
+        )
+        XCTAssertEqual(
+            classifyMacInputSourceImeMode(
+                sourceID: "com.apple.inputmethod.SCIM.ITABC",
+                inputModeID: "com.apple.inputmethod.SCIM.ITABC",
+                isKeyboardLayout: false,
+                languages: ["zh-Hans"]
+            ),
+            .chinese
+        )
+        XCTAssertEqual(
+            classifyMacInputSourceImeMode(
+                sourceID: "com.apple.inputmethod.SCIM",
+                inputModeID: "com.apple.inputmethod.Roman",
+                isKeyboardLayout: false,
+                languages: ["en"]
+            ),
+            .english
+        )
+    }
 }

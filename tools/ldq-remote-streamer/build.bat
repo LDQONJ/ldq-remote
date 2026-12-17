@@ -18,7 +18,7 @@ cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:buil
   tools\ldq-remote-streamer\virtual_display.cpp ^
   tools\ldq-remote-streamer\audio_capture.cpp ^
   tools\ldq-remote-streamer\clipboard_sync.cpp ^
-  /link build\obj\ldq-remote-streamer\ldq_streamer.res d3d11.lib dxgi.lib mfplat.lib mfuuid.lib mf.lib user32.lib gdi32.lib ws2_32.lib ole32.lib oleaut32.lib oleacc.lib advapi32.lib setupapi.lib cfgmgr32.lib winmm.lib mmdevapi.lib wtsapi32.lib || exit /b 1
+  /link build\obj\ldq-remote-streamer\ldq_streamer.res d3d11.lib dxgi.lib mfplat.lib mfuuid.lib mf.lib user32.lib gdi32.lib imm32.lib ws2_32.lib ole32.lib oleaut32.lib oleacc.lib advapi32.lib setupapi.lib cfgmgr32.lib winmm.lib mmdevapi.lib wtsapi32.lib || exit /b 1
 echo Built build\stage\windows-amd64\ldq-remote-streamer.exe
 exit /b 0
 

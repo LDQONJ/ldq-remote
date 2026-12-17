@@ -31,6 +31,7 @@ public enum MsgType: UInt8, Sendable {
     case touchInput = 0x1C
     case selectDisplay = 0x1E
     case auth = 0x1F
+    case imeState = 0x21
 }
 
 public enum VideoFlags {
@@ -676,4 +677,115 @@ public extension StreamProtocol {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
         return try? JSONDecoder().decode(SelectDisplayMessage.self, from: payload)
     }
+
+    static func encodeImeState(_ state: HostImeState) -> Data {
+        var out = Data()
+        let labelData = Data(state.label.utf8.prefix(256))
+        out.reserveCapacity(2 + labelData.count)
+        out.append(state.mode.rawValue)
+        var flags: UInt8 = 0
+        if state.capsLock {
+            flags |= HostImeFlags.capsLock
+        }
+        if state.conversionOpen {
+            flags |= HostImeFlags.conversionOpen
+        }
+        out.append(flags)
+        if !labelData.isEmpty {
+            out.append(labelData)
+        }
+        return out
+    }
+
+    static func parseImeState(_ payload: Data) -> HostImeState? {
+        guard !payload.isEmpty else { return nil }
+        let mode = HostImeInputMode(rawValue: payload[0]) ?? .unknown
+        let flags = payload.count >= 2 ? payload[1] : 0
+        let label: String
+        if payload.count > 2 {
+            label = String(data: payload.subdata(in: 2..<min(payload.count, 258)), encoding: .utf8) ?? ""
+        } else {
+            label = ""
+        }
+        return HostImeState(
+            mode: mode,
+            capsLock: (flags & HostImeFlags.capsLock) != 0,
+            conversionOpen: (flags & HostImeFlags.conversionOpen) != 0,
+            label: label
+        )
+    }
+}
+
+public enum HostImeInputMode: UInt8, Equatable, Sendable {
+    case unknown = 0
+    case english = 1
+    case chinese = 2
+}
+
+public enum HostImeFlags {
+    public static let capsLock: UInt8 = 0x01
+    public static let conversionOpen: UInt8 = 0x02
+}
+
+public struct HostImeState: Equatable, Sendable {
+    public let mode: HostImeInputMode
+    public let capsLock: Bool
+    public let conversionOpen: Bool
+    public let label: String
+
+    public init(
+        mode: HostImeInputMode = .unknown,
+        capsLock: Bool = false,
+        conversionOpen: Bool = false,
+        label: String = ""
+    ) {
+        self.mode = mode
+        self.capsLock = capsLock
+        self.conversionOpen = conversionOpen
+        self.label = label
+    }
+
+    public static let unknown = HostImeState()
+}
+
+public func classifyMacInputSourceImeMode(
+    sourceID: String?,
+    inputModeID: String?,
+    isKeyboardLayout: Bool,
+    languages: [String]
+) -> HostImeInputMode {
+    let sid = (sourceID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let mid = (inputModeID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let lowerId = (mid.isEmpty ? sid : mid).lowercased()
+    let lowerSid = sid.lowercased()
+    let lowerLangs = languages.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    if lowerId.hasSuffix(".roman") || lowerId.hasSuffix(".ascii") || lowerId.contains("keylayout.abc") || lowerId.contains("keylayout.us") {
+        return .english
+    }
+    if isKeyboardLayout || lowerSid.hasPrefix("com.apple.keylayout.") {
+        if lowerLangs.contains(where: { $0 == "zh" || $0.hasPrefix("zh-") || $0.hasPrefix("zh_") }) {
+            return .chinese
+        }
+        return .english
+    }
+    if lowerLangs.contains(where: { $0 == "zh" || $0.hasPrefix("zh-") || $0.hasPrefix("zh_") }) {
+        return .chinese
+    }
+    let knownChineseHints = [
+        "com.apple.inputmethod.scim",
+        "com.apple.inputmethod.tcim",
+        "com.sogou.inputmethod",
+        "com.tencent.inputmethod",
+        "im.rime.inputmethod",
+        "com.baidu.inputmethod",
+        "com.iflytek.inputmethod",
+    ]
+    if knownChineseHints.contains(where: { lowerId.contains($0) || lowerSid.contains($0) }) {
+        return .chinese
+    }
+    if lowerLangs.contains(where: { $0 == "en" || $0.hasPrefix("en-") || $0.hasPrefix("en_") }) {
+        return .english
+    }
+    return .unknown
 }

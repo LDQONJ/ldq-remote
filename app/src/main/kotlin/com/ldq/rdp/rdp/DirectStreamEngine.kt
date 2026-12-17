@@ -88,6 +88,9 @@ class DirectStreamEngine(
   private val _caretState = MutableStateFlow(CaretFocusState())
   override val caretState: StateFlow<CaretFocusState> = _caretState.asStateFlow()
 
+  private val _remoteImeState = MutableStateFlow(DirectStreamProtocol.HostImeState())
+  override val remoteImeState: StateFlow<DirectStreamProtocol.HostImeState> = _remoteImeState.asStateFlow()
+
   private val _extendControlEvents = MutableSharedFlow<DirectStreamProtocol.ExtendControlEvent>(extraBufferCapacity = 16)
   override val extendControlEvents: SharedFlow<DirectStreamProtocol.ExtendControlEvent> =
     _extendControlEvents.asSharedFlow()
@@ -842,6 +845,7 @@ class DirectStreamEngine(
     lastRenderElapsedMs = 0L
     decoderNeedsReset.set(false)
     _caretState.value = CaretFocusState()
+    _remoteImeState.value = DirectStreamProtocol.HostImeState()
     consecutiveZeroVideoSecs = 0
     consecutiveWaitingIdrSecs = 0
     lastStallIdrReqMs = 0L
@@ -1832,6 +1836,13 @@ class DirectStreamEngine(
               _caretState.value = next
             }
           }
+
+          DirectStreamProtocol.MSG_IME_STATE -> {
+            val next = DirectStreamProtocol.parseImeState(pkt.payload) ?: continue
+            if (next != _remoteImeState.value) {
+              _remoteImeState.value = next
+            }
+          }
         }
       }
       if (gen != ioGeneration.get()) return
@@ -2230,6 +2241,7 @@ class DirectStreamEngine(
     lastRenderElapsedMs = 0L
     decoderNeedsReset.set(false)
     _caretState.value = CaretFocusState()
+    _remoteImeState.value = DirectStreamProtocol.HostImeState()
     consecutiveZeroVideoSecs = 0
     consecutiveWaitingIdrSecs = 0
     lastStallIdrReqMs = 0L

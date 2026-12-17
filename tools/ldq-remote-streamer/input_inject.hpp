@@ -126,6 +126,30 @@ class OsCaretHoldTracker {
   int64_t last_seen_ms_ = 0;
 };
 
+struct HostImeStateSample {
+  uint8_t mode = 0; // IME_MODE_UNKNOWN / ENGLISH / CHINESE
+  bool caps_lock = false;
+  bool conversion_open = false;
+
+  bool operator==(const HostImeStateSample& other) const {
+    return mode == other.mode &&
+           caps_lock == other.caps_lock &&
+           conversion_open == other.conversion_open;
+  }
+  bool operator!=(const HostImeStateSample& other) const {
+    return !(*this == other);
+  }
+};
+
+uint8_t classify_windows_ime_mode(
+    uint16_t primary_lang,
+    bool is_ime_hkl,
+    bool has_open_status,
+    bool open_status,
+    bool has_conv_mode,
+    DWORD conv_mode,
+    bool caps_lock);
+
 /**
  * Probes the active Windows text caret / focused input box in stream coordinates.
  * Must be created and destroyed on the same COM-initialized background thread.
@@ -138,6 +162,7 @@ class CaretProbeSession {
   CaretProbeSession& operator=(const CaretProbeSession&) = delete;
 
   CaretFocusSample probe(const DesktopRect& rect, uint32_t stream_w, uint32_t stream_h);
+  HostImeStateSample probe_ime_state();
 
  private:
   struct Impl;

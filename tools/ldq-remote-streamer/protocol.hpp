@@ -39,10 +39,17 @@ enum MsgType : uint8_t {
   MSG_SELECT_DISPLAY = 0x1E,
   MSG_AUTH = 0x1F,
   MSG_SET_VIDEO_ENCODER = 0x20,
+  MSG_IME_STATE = 0x21,
 };
 
 constexpr size_t kMaxTextInputUtf8Bytes = 64 * 1024;
 constexpr uint8_t CARET_FLAG_VALID = 0x01;
+
+constexpr uint8_t IME_MODE_UNKNOWN = 0;
+constexpr uint8_t IME_MODE_ENGLISH = 1;
+constexpr uint8_t IME_MODE_CHINESE = 2;
+constexpr uint8_t IME_FLAG_CAPS_LOCK = 0x01;
+constexpr uint8_t IME_FLAG_CONVERSION_OPEN = 0x02;
 
 constexpr uint8_t KEY_FLAG_DOWN = 0x01;
 constexpr uint8_t KEY_FLAG_EXTENDED = 0x02;

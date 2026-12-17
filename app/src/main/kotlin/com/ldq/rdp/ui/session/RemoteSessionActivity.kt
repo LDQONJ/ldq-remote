@@ -617,6 +617,7 @@ class RemoteSessionActivity : ComponentActivity() {
         val displayList by engine.displayList.collectAsStateWithLifecycle()
         val encoderList by engine.encoderList.collectAsStateWithLifecycle()
         val caretState by engine.caretState.collectAsStateWithLifecycle()
+        val remoteImeState by engine.remoteImeState.collectAsStateWithLifecycle()
         val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
         val isMuted by session.isMutedFlow.collectAsStateWithLifecycle()
         val muteLocked by session.muteLockedFlow.collectAsStateWithLifecycle()
@@ -747,6 +748,7 @@ class RemoteSessionActivity : ComponentActivity() {
           imeComposingText = imeComposingText,
           customShortcuts = customShortcuts,
           caretState = caretState,
+          remoteImeState = remoteImeState,
           cursorSuppressedByDirectTouch = cursorSuppressedByDirectTouch,
           liveCursorProvider = { liveCursorState.value },
           fallbackCursorYProvider = { pointerController.cursorY },
@@ -1990,6 +1992,7 @@ private fun RemoteSessionScreen(
   imeComposingText: String,
   customShortcuts: List<CustomShortcutItem>,
   caretState: CaretFocusState,
+  remoteImeState: DirectStreamProtocol.HostImeState = DirectStreamProtocol.HostImeState(),
   cursorSuppressedByDirectTouch: Boolean = false,
   liveCursorProvider: () -> CursorVisualState,
   fallbackCursorYProvider: () -> Int,
@@ -3185,6 +3188,7 @@ private fun RemoteSessionScreen(
           ),
         controller = pcKeyboardController,
         visualState = pcKeyboardVisualState,
+        remoteImeState = remoteImeState,
         isMacOsHost = profile.isMacOsHost,
         portraitExpanded = pcKeyboardPortraitExpanded,
         onTogglePortraitExpanded = onTogglePcKeyboardPortraitExpanded,

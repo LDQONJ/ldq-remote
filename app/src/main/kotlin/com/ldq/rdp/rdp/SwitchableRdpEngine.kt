@@ -34,6 +34,9 @@ class SwitchableRdpEngine(
   private val _caretState = MutableStateFlow(CaretFocusState())
   override val caretState: StateFlow<CaretFocusState> = _caretState.asStateFlow()
 
+  private val _remoteImeState = MutableStateFlow(DirectStreamProtocol.HostImeState())
+  override val remoteImeState: StateFlow<DirectStreamProtocol.HostImeState> = _remoteImeState.asStateFlow()
+
   private val _pendingCertPrompt = MutableStateFlow<DirectCertPrompt?>(null)
   override val pendingCertPrompt: StateFlow<DirectCertPrompt?> = _pendingCertPrompt.asStateFlow()
 
@@ -93,6 +96,13 @@ class SwitchableRdpEngine(
       directStreamEngine.caretState.collect { caret ->
         if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
           _caretState.value = caret
+        }
+      }
+    }
+    scope.launch {
+      directStreamEngine.remoteImeState.collect { imeState ->
+        if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
+          _remoteImeState.value = imeState
         }
       }
     }
@@ -169,6 +179,7 @@ class SwitchableRdpEngine(
     }
     val target = currentEngine()
     _caretState.value = target.caretState.value
+    _remoteImeState.value = target.remoteImeState.value
     target.setCursorListener(lastCursorListener)
     target.setSurfaceFrameRenderedListener(lastSurfaceFrameRenderedListener)
     val surfaceToAttach = lastSurface
@@ -191,6 +202,7 @@ class SwitchableRdpEngine(
       activeProtocol = SessionProtocol.DIRECT_STREAM
     }
     _caretState.value = directStreamEngine.caretState.value
+    _remoteImeState.value = directStreamEngine.remoteImeState.value
     directStreamEngine.setCursorListener(lastCursorListener)
     directStreamEngine.setSurfaceFrameRenderedListener(lastSurfaceFrameRenderedListener)
     val surfaceToAttach = lastSurface

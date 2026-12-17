@@ -63,6 +63,7 @@ import com.ldq.rdp.input.PcModifierLatchState
 import com.ldq.rdp.input.VirtualPcKeyboardController
 import com.ldq.rdp.input.WindowsScancodeMap
 import com.ldq.rdp.input.toScancodeId
+import com.ldq.rdp.rdp.DirectStreamProtocol
 import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
@@ -93,6 +94,43 @@ internal enum class PcKeyboardPortraitTab(val label: String) {
   SYMBOLS("符号"),
   FUNCTION("功能"),
   NUMPAD("数字"),
+}
+
+internal enum class CompactPortraitLeadAction {
+  EXPAND_FULL,
+  COLLAPSE_COMPACT,
+  RETURN_MAIN,
+}
+
+internal data class CompactPortraitLeadSpec(
+  val label: String,
+  val action: CompactPortraitLeadAction,
+)
+
+internal fun resolveCompactPortraitLeadSpec(
+  portraitTab: PcKeyboardPortraitTab,
+): CompactPortraitLeadSpec =
+  if (portraitTab == PcKeyboardPortraitTab.MAIN) {
+    CompactPortraitLeadSpec(label = "全键盘", action = CompactPortraitLeadAction.EXPAND_FULL)
+  } else {
+    CompactPortraitLeadSpec(label = "主键盘", action = CompactPortraitLeadAction.RETURN_MAIN)
+  }
+
+internal fun resolveExpandedPortraitLeadSpec(
+  expandedTab: PcKeyboardExpandedTab,
+): CompactPortraitLeadSpec =
+  if (expandedTab == PcKeyboardExpandedTab.MAIN) {
+    CompactPortraitLeadSpec(label = "小键盘", action = CompactPortraitLeadAction.COLLAPSE_COMPACT)
+  } else {
+    CompactPortraitLeadSpec(label = "主键盘", action = CompactPortraitLeadAction.RETURN_MAIN)
+  }
+
+internal fun resolveRemoteImeBadgeLabel(
+  mode: DirectStreamProtocol.HostImeInputMode,
+): String? = when (mode) {
+  DirectStreamProtocol.HostImeInputMode.CHINESE -> "中"
+  DirectStreamProtocol.HostImeInputMode.ENGLISH -> "英"
+  DirectStreamProtocol.HostImeInputMode.UNKNOWN -> null
 }
 
 internal enum class PcKeyboardExpandedTab(val label: String) {
@@ -401,6 +439,7 @@ internal fun VirtualPcKeyboard(
   modifier: Modifier = Modifier,
   controller: VirtualPcKeyboardController,
   visualState: PcKeyboardVisualState,
+  remoteImeState: DirectStreamProtocol.HostImeState = DirectStreamProtocol.HostImeState(),
   isMacOsHost: Boolean,
   portraitExpanded: Boolean,
   onTogglePortraitExpanded: (Boolean) -> Unit,
@@ -491,6 +530,7 @@ internal fun VirtualPcKeyboard(
             showPortraitToggle = showPortraitToggle,
             portraitExpanded = portraitExpanded,
             onTogglePortraitExpanded = { onTogglePortraitExpanded(!portraitExpanded) },
+            remoteImeState = remoteImeState,
             canPanUp = canPanUp,
             canPanDown = canPanDown,
             onManualPanUp = onManualPanUp,
@@ -596,6 +636,7 @@ private fun PcKeyboardTopBar(
   showPortraitToggle: Boolean,
   portraitExpanded: Boolean,
   onTogglePortraitExpanded: () -> Unit,
+  remoteImeState: DirectStreamProtocol.HostImeState,
   canPanUp: Boolean,
   canPanDown: Boolean,
   onManualPanUp: () -> Unit,
@@ -623,33 +664,55 @@ private fun PcKeyboardTopBar(
     ) {
       when (layoutVariant) {
         PcKeyboardLayoutVariant.PORTRAIT_COMPACT_PAGED -> {
-          PcKeyboardPortraitTab.entries.forEach { tab ->
-            val selected = tab == portraitTab
-            PcToolbarChip(
-              label = tab.label,
-              selected = selected,
-              selectedTextColor = tabScrollHintColor,
-              selectedBorderColor = tabScrollHintColor.copy(alpha = 0.72f),
-              selectedBgColor = tabScrollHintColor.copy(alpha = 0.16f),
-              height = chipHeight,
-              onClick = { onSelectPortraitTab(tab) },
+          if (showPortraitToggle) {
+            val leadSpec = resolveCompactPortraitLeadSpec(portraitTab)
+            PortraitMergedLeadChip(
+              spec = leadSpec,
+              chipHeight = chipHeight,
+              onTogglePortraitMode = onTogglePortraitExpanded,
+              onReturnMain = { onSelectPortraitTab(PcKeyboardPortraitTab.MAIN) },
             )
           }
+          PcKeyboardPortraitTab.entries
+            .filter { !showPortraitToggle || it != PcKeyboardPortraitTab.MAIN }
+            .forEach { tab ->
+              val selected = tab == portraitTab
+              PcToolbarChip(
+                label = tab.label,
+                selected = selected,
+                selectedTextColor = tabScrollHintColor,
+                selectedBorderColor = tabScrollHintColor.copy(alpha = 0.72f),
+                selectedBgColor = tabScrollHintColor.copy(alpha = 0.16f),
+                height = chipHeight,
+                onClick = { onSelectPortraitTab(tab) },
+              )
+            }
         }
 
         PcKeyboardLayoutVariant.FULL_SINGLE_BLOCK -> {
-          PcKeyboardExpandedTab.entries.forEach { tab ->
-            val selected = tab == expandedTab
-            PcToolbarChip(
-              label = tab.label,
-              selected = selected,
-              selectedTextColor = tabScrollHintColor,
-              selectedBorderColor = tabScrollHintColor.copy(alpha = 0.72f),
-              selectedBgColor = tabScrollHintColor.copy(alpha = 0.16f),
-              height = chipHeight,
-              onClick = { onSelectExpandedTab(tab) },
+          if (showPortraitToggle) {
+            val leadSpec = resolveExpandedPortraitLeadSpec(expandedTab)
+            PortraitMergedLeadChip(
+              spec = leadSpec,
+              chipHeight = chipHeight,
+              onTogglePortraitMode = onTogglePortraitExpanded,
+              onReturnMain = { onSelectExpandedTab(PcKeyboardExpandedTab.MAIN) },
             )
           }
+          PcKeyboardExpandedTab.entries
+            .filter { !showPortraitToggle || it != PcKeyboardExpandedTab.MAIN }
+            .forEach { tab ->
+              val selected = tab == expandedTab
+              PcToolbarChip(
+                label = tab.label,
+                selected = selected,
+                selectedTextColor = tabScrollHintColor,
+                selectedBorderColor = tabScrollHintColor.copy(alpha = 0.72f),
+                selectedBgColor = tabScrollHintColor.copy(alpha = 0.16f),
+                height = chipHeight,
+                onClick = { onSelectExpandedTab(tab) },
+              )
+            }
         }
 
         PcKeyboardLayoutVariant.FULL_WIDE_WITH_SIDE_NUMPAD -> {
@@ -664,18 +727,6 @@ private fun PcKeyboardTopBar(
           )
         }
       }
-    }
-
-    if (showPortraitToggle) {
-      PcToolbarChip(
-        label = if (portraitExpanded) "小键盘" else "全键盘",
-        selected = portraitExpanded,
-        selectedTextColor = StatusSuccess,
-        selectedBorderColor = StatusSuccess.copy(alpha = 0.65f),
-        selectedBgColor = StatusSuccess.copy(alpha = 0.15f),
-        height = chipHeight,
-        onClick = onTogglePortraitExpanded,
-      )
     }
 
     if (canPanUp || canPanDown) {
@@ -697,6 +748,15 @@ private fun PcKeyboardTopBar(
       )
     }
 
+    val imeBadgeLabel = resolveRemoteImeBadgeLabel(remoteImeState.mode)
+    if (imeBadgeLabel != null) {
+      PcToolbarImeBadge(
+        label = imeBadgeLabel,
+        isChinese = remoteImeState.mode == DirectStreamProtocol.HostImeInputMode.CHINESE,
+        height = chipHeight,
+      )
+    }
+
     PcToolbarChip(
       label = "系统",
       textColor = TextSecondary,
@@ -711,6 +771,63 @@ private fun PcKeyboardTopBar(
       height = chipHeight,
       onClick = onDismissKeyboard,
     )
+  }
+}
+
+@Composable
+private fun PortraitMergedLeadChip(
+  spec: CompactPortraitLeadSpec,
+  chipHeight: Dp,
+  onTogglePortraitMode: () -> Unit,
+  onReturnMain: () -> Unit,
+) {
+  val isModeSwitch = spec.action != CompactPortraitLeadAction.RETURN_MAIN
+  PcToolbarChip(
+    label = spec.label,
+    selected = false,
+    textColor = if (isModeSwitch) StatusSuccess else TextPrimary,
+    borderColor = if (isModeSwitch) StatusSuccess.copy(alpha = 0.65f) else BorderStrong,
+    height = chipHeight,
+    onClick = {
+      when (spec.action) {
+        CompactPortraitLeadAction.EXPAND_FULL,
+        CompactPortraitLeadAction.COLLAPSE_COMPACT -> onTogglePortraitMode()
+        CompactPortraitLeadAction.RETURN_MAIN -> onReturnMain()
+      }
+    },
+  )
+}
+
+@Composable
+private fun PcToolbarImeBadge(
+  label: String,
+  isChinese: Boolean,
+  height: Dp = 28.dp,
+) {
+  val chipShape = RoundedCornerShape(7.dp)
+  val accentColor = LocalLdqPalette.current.controlledAccent
+  Surface(
+    modifier = Modifier.height(height),
+    shape = chipShape,
+    color = if (isChinese) accentColor.copy(alpha = 0.16f) else SurfaceElevated,
+    border = BorderStroke(
+      1.dp,
+      if (isChinese) accentColor.copy(alpha = 0.72f) else BorderStrong,
+    ),
+  ) {
+    Box(
+      modifier = Modifier.padding(horizontal = 7.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = if (isChinese) accentColor else TextPrimary,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
   }
 }
 

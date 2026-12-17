@@ -577,6 +577,10 @@ final class StreamServerRuntime {
                     height: sample.height
                 )
                 _ = sendPacket(MsgType.caretPos.rawValue, payload)
+            },
+            onImeStateChanged: { imeState in
+                let payload = StreamProtocol.encodeImeState(imeState)
+                _ = sendPacket(MsgType.imeState.rawValue, payload)
             }
         )
 

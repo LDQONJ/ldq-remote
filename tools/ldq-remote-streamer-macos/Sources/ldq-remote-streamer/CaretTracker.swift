@@ -1,4 +1,5 @@
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import LdqStreamerCore
@@ -318,16 +319,60 @@ final class CaretTracker {
     }
 }
 
+private func readCurrentMacImeStateOnMain() -> HostImeState {
+    let capsLock = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    guard let sourceRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+        return HostImeState(mode: .unknown, capsLock: capsLock, conversionOpen: false, label: "")
+    }
+    var sourceID: String?
+    if let idRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceID) {
+        sourceID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+    }
+    var inputModeID: String?
+    if let modeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputModeID) {
+        inputModeID = Unmanaged<CFString>.fromOpaque(modeRef).takeUnretainedValue() as String
+    }
+    var isKeyboardLayout = false
+    if let typeRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceType) {
+        let typeStr = Unmanaged<CFString>.fromOpaque(typeRef).takeUnretainedValue() as String
+        isKeyboardLayout = (typeStr == (kTISTypeKeyboardLayout as String))
+    }
+    var languages: [String] = []
+    if let langsRef = TISGetInputSourceProperty(sourceRef, kTISPropertyInputSourceLanguages) {
+        if let arr = Unmanaged<CFArray>.fromOpaque(langsRef).takeUnretainedValue() as? [String] {
+            languages = arr
+        }
+    }
+    let mode = classifyMacInputSourceImeMode(
+        sourceID: sourceID,
+        inputModeID: inputModeID,
+        isKeyboardLayout: isKeyboardLayout,
+        languages: languages
+    )
+    return HostImeState(
+        mode: mode,
+        capsLock: capsLock,
+        conversionOpen: mode == .chinese,
+        label: inputModeID ?? sourceID ?? ""
+    )
+}
+
 final class CaretProbeSession {
     private let cond = NSCondition()
     private var stopRequested = false
     private var wakeRequested = false
     private var thread: Thread?
 
+    private let imeLock = NSLock()
+    private var imeRefreshInFlight = false
+    private var latestImeSample: HostImeState?
+    private var imeDistObserver: NSObjectProtocol?
+
     func start(
         sessionMode: StreamSessionMode,
         geometryProvider: @escaping () -> (geometry: DisplayGeometryInfo?, isFallbackCanvas: Bool),
-        onSampleChanged: @escaping (CaretFocusSample) -> Void
+        onSampleChanged: @escaping (CaretFocusSample) -> Void,
+        onImeStateChanged: @escaping (HostImeState) -> Void = { _ in }
     ) {
         stop()
 
@@ -336,10 +381,53 @@ final class CaretProbeSession {
         wakeRequested = false
         cond.unlock()
 
+        imeLock.lock()
+        imeRefreshInFlight = false
+        latestImeSample = nil
+        imeLock.unlock()
+
+        let distName = NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        let obs = DistributedNotificationCenter.default().addObserver(
+            forName: distName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let state = readCurrentMacImeStateOnMain()
+            self.imeLock.lock()
+            self.latestImeSample = state
+            self.imeLock.unlock()
+            self.notifyInputActivity()
+        }
+        imeLock.lock()
+        imeDistObserver = obs
+        imeLock.unlock()
+
+        let scheduleImeRefresh: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.imeLock.lock()
+            if self.imeRefreshInFlight {
+                self.imeLock.unlock()
+                return
+            }
+            self.imeRefreshInFlight = true
+            self.imeLock.unlock()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let state = readCurrentMacImeStateOnMain()
+                self.imeLock.lock()
+                self.latestImeSample = state
+                self.imeRefreshInFlight = false
+                self.imeLock.unlock()
+            }
+        }
+        scheduleImeRefresh()
+
         let tracker = CaretTracker()
         let worker = Thread { [weak self] in
             guard let self else { return }
             var debouncer = CaretValidityDebouncer(invalidHoldSeconds: 0.45)
+            var lastSentIme: HostImeState?
             while true {
                 self.cond.lock()
                 if self.stopRequested {
@@ -375,6 +463,15 @@ final class CaretProbeSession {
                     onSampleChanged(emit)
                 }
 
+                scheduleImeRefresh()
+                self.imeLock.lock()
+                let curIme = self.latestImeSample
+                self.imeLock.unlock()
+                if let curIme, curIme != lastSentIme {
+                    lastSentIme = curIme
+                    onImeStateChanged(curIme)
+                }
+
                 self.cond.lock()
                 if !self.stopRequested && !self.wakeRequested {
                     _ = self.cond.wait(until: Date(timeIntervalSinceNow: 0.160))
@@ -395,6 +492,14 @@ final class CaretProbeSession {
     }
 
     func stop() {
+        imeLock.lock()
+        let obs = imeDistObserver
+        imeDistObserver = nil
+        imeLock.unlock()
+        if let obs {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+
         let runningThread = thread
         thread = nil
 

@@ -913,11 +913,26 @@ bool send_caret_pos(SessionShared& s, const CaretFocusSample& c) {
   return send_packet(s.sock, MSG_CARET_POS, payload, sizeof(payload));
 }
 
+bool send_ime_state(SessionShared& s, const HostImeStateSample& ime) {
+  uint8_t payload[2]{};
+  payload[0] = ime.mode;
+  payload[1] = static_cast<uint8_t>(
+      (ime.caps_lock ? IME_FLAG_CAPS_LOCK : 0) |
+      (ime.conversion_open ? IME_FLAG_CONVERSION_OPEN : 0));
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  if (s.stop.load() || g_shutdown_requested.load() || s.sock == INVALID_SOCKET) {
+    return false;
+  }
+  return send_packet(s.sock, MSG_IME_STATE, payload, sizeof(payload));
+}
+
 void caret_probe_loop(SessionShared& s) {
   ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   {
     CaretProbeSession probe_session;
     CaretValidityDebouncer debouncer(450);
+    HostImeStateSample last_ime{};
+    bool has_sent_ime = false;
     while (!s.stop.load() && !g_shutdown_requested.load()) {
       bool woken = false;
       {
@@ -962,6 +977,14 @@ void caret_probe_loop(SessionShared& s) {
                       sw,
                       sh);
           std::fflush(stdout);
+        }
+      }
+
+      HostImeStateSample cur_ime = probe_session.probe_ime_state();
+      if (!has_sent_ime || cur_ime != last_ime) {
+        if (send_ime_state(s, cur_ime)) {
+          last_ime = cur_ime;
+          has_sent_ime = true;
         }
       }
     }

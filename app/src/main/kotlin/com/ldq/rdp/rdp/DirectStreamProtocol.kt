@@ -50,6 +50,7 @@ object DirectStreamProtocol {
   const val MSG_SELECT_DISPLAY = 0x1E
   const val MSG_AUTH = 0x1F
   const val MSG_SET_VIDEO_ENCODER = 0x20
+  const val MSG_IME_STATE = 0x21
 
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02
@@ -113,6 +114,12 @@ object DirectStreamProtocol {
   const val PEN_FLAG_HAS_ROTATION = 0x20
 
   const val CARET_FLAG_VALID = 0x01
+
+  const val IME_MODE_UNKNOWN = 0
+  const val IME_MODE_ENGLISH = 1
+  const val IME_MODE_CHINESE = 2
+  const val IME_FLAG_CAPS_LOCK = 0x01
+  const val IME_FLAG_CONVERSION_OPEN = 0x02
 
   const val KEY_FLAG_DOWN = 0x01
   const val KEY_FLAG_EXTENDED = 0x02
@@ -656,6 +663,66 @@ object DirectStreamProtocol {
       x = x,
       y = y,
       height = height,
+    )
+  }
+
+  enum class HostImeInputMode {
+    UNKNOWN,
+    ENGLISH,
+    CHINESE,
+    ;
+
+    companion object {
+      fun fromWire(code: Int): HostImeInputMode = when (code) {
+        IME_MODE_ENGLISH -> ENGLISH
+        IME_MODE_CHINESE -> CHINESE
+        else -> UNKNOWN
+      }
+    }
+  }
+
+  data class HostImeState(
+    val mode: HostImeInputMode = HostImeInputMode.UNKNOWN,
+    val capsLock: Boolean = false,
+    val conversionOpen: Boolean = false,
+    val label: String = "",
+  )
+
+  fun encodeImeState(state: HostImeState): ByteArray {
+    val modeByte = when (state.mode) {
+      HostImeInputMode.UNKNOWN -> IME_MODE_UNKNOWN
+      HostImeInputMode.ENGLISH -> IME_MODE_ENGLISH
+      HostImeInputMode.CHINESE -> IME_MODE_CHINESE
+    }.toByte()
+    var flags = 0
+    if (state.capsLock) flags = flags or IME_FLAG_CAPS_LOCK
+    if (state.conversionOpen) flags = flags or IME_FLAG_CONVERSION_OPEN
+    val labelBytes = state.label.toByteArray(Charsets.UTF_8)
+    val trimmedLen = labelBytes.size.coerceAtMost(256)
+    val out = ByteArray(2 + trimmedLen)
+    out[0] = modeByte
+    out[1] = flags.toByte()
+    if (trimmedLen > 0) {
+      System.arraycopy(labelBytes, 0, out, 2, trimmedLen)
+    }
+    return out
+  }
+
+  fun parseImeState(payload: ByteArray): HostImeState? {
+    if (payload.isEmpty()) return null
+    val mode = HostImeInputMode.fromWire(payload[0].toInt() and 0xFF)
+    val flags = if (payload.size >= 2) (payload[1].toInt() and 0xFF) else 0
+    val label = if (payload.size > 2) {
+      val len = (payload.size - 2).coerceAtMost(256)
+      String(payload, 2, len, Charsets.UTF_8)
+    } else {
+      ""
+    }
+    return HostImeState(
+      mode = mode,
+      capsLock = (flags and IME_FLAG_CAPS_LOCK) != 0,
+      conversionOpen = (flags and IME_FLAG_CONVERSION_OPEN) != 0,
+      label = label,
     )
   }
 

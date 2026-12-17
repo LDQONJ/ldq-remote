@@ -2,6 +2,7 @@
 #include "protocol.hpp"
 
 #include <windows.h>
+#include <imm.h>
 #include <mmsystem.h>
 #include <objbase.h>
 #include <oleauto.h>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "imm32.lib")
 
 namespace ldq {
 
@@ -3101,6 +3103,118 @@ CaretFocusSample CaretProbeSession::probe(const DesktopRect& rect, uint32_t stre
   return out;
 }
 
+uint8_t classify_windows_ime_mode(
+    uint16_t primary_lang,
+    bool is_ime_hkl,
+    bool has_open_status,
+    bool open_status,
+    bool has_conv_mode,
+    DWORD conv_mode,
+    bool caps_lock) {
+  if (!is_ime_hkl && primary_lang != LANG_CHINESE) {
+    return IME_MODE_ENGLISH;
+  }
+  if (caps_lock) {
+    // On Windows Chinese IMEs, active CapsLock forces uppercase English output.
+    return IME_MODE_ENGLISH;
+  }
+  if (has_open_status && !open_status) {
+    return IME_MODE_ENGLISH;
+  }
+  if (has_conv_mode) {
+    return ((conv_mode & IME_CMODE_NATIVE) != 0) ? IME_MODE_CHINESE : IME_MODE_ENGLISH;
+  }
+  if (has_open_status && open_status) {
+    return IME_MODE_CHINESE;
+  }
+  return IME_MODE_UNKNOWN;
+}
+
+HostImeStateSample CaretProbeSession::probe_ime_state() {
+  HostImeStateSample out{};
+  if (!impl_) return out;
+
+  impl_->sync_desktop_and_uia();
+
+  GUITHREADINFO gti{};
+  gti.cbSize = sizeof(gti);
+  const bool has_gti = (::GetGUIThreadInfo(0, &gti) != FALSE);
+  HWND fg = ::GetForegroundWindow();
+
+  HWND candidates[3]{
+      has_gti ? gti.hwndFocus : nullptr,
+      has_gti ? gti.hwndActive : nullptr,
+      fg,
+  };
+
+  DWORD tid = 0;
+  for (HWND h : candidates) {
+    if (h && ::IsWindow(h)) {
+      tid = ::GetWindowThreadProcessId(h, nullptr);
+      if (tid != 0) break;
+    }
+  }
+  HKL hkl = tid ? ::GetKeyboardLayout(tid) : ::GetKeyboardLayout(0);
+  const uint16_t primary_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+  const bool is_ime_hkl = (hkl != nullptr) && (::ImmIsIME(hkl) != FALSE);
+  out.caps_lock = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
+
+  bool has_open_status = false;
+  bool open_status = false;
+  bool has_conv_mode = false;
+  DWORD conv_mode = 0;
+
+  if (is_ime_hkl || primary_lang == LANG_CHINESE) {
+    constexpr UINT kImcGetConversionMode = 0x0001;
+    constexpr UINT kImcGetOpenStatus = 0x0005;
+    HWND ime_wnd = nullptr;
+    for (HWND h : candidates) {
+      if (h && ::IsWindow(h)) {
+        ime_wnd = ::ImmGetDefaultIMEWnd(h);
+        if (ime_wnd && ::IsWindow(ime_wnd)) break;
+        ime_wnd = nullptr;
+      }
+    }
+    if (ime_wnd) {
+      DWORD_PTR open_res = 0;
+      if (::SendMessageTimeoutW(
+              ime_wnd,
+              WM_IME_CONTROL,
+              kImcGetOpenStatus,
+              0,
+              SMTO_ABORTIFHUNG | SMTO_BLOCK,
+              30,
+              &open_res) != 0) {
+        has_open_status = true;
+        open_status = (open_res != 0);
+      }
+      DWORD_PTR conv_res = 0;
+      if (::SendMessageTimeoutW(
+              ime_wnd,
+              WM_IME_CONTROL,
+              kImcGetConversionMode,
+              0,
+              SMTO_ABORTIFHUNG | SMTO_BLOCK,
+              30,
+              &conv_res) != 0) {
+        has_conv_mode = true;
+        conv_mode = static_cast<DWORD>(conv_res);
+      }
+    }
+  }
+
+  out.conversion_open = open_status;
+  out.mode = classify_windows_ime_mode(
+      primary_lang,
+      is_ime_hkl,
+      has_open_status,
+      open_status,
+      has_conv_mode,
+      conv_mode,
+      out.caps_lock);
+  return out;
+}
+
 int run_caret_probe_self_test() {
   DesktopRect mon{0, 0, 2800, 1752};
   CaretFocusSample sample{};
@@ -3230,6 +3344,18 @@ int run_caret_probe_self_test() {
   // 7. Live COM probe smoke check succeeds without crashing.
   CaretProbeSession session;
   (void)session.probe(mon, 2800, 1752);
+  (void)session.probe_ime_state();
+
+  // 8. Windows IME mode classification covers English HKL, Chinese native/alphanumeric, and CapsLock.
+  if (classify_windows_ime_mode(LANG_ENGLISH, false, false, false, false, 0, false) != IME_MODE_ENGLISH ||
+      classify_windows_ime_mode(LANG_CHINESE, true, true, true, true, IME_CMODE_NATIVE, false) != IME_MODE_CHINESE ||
+      classify_windows_ime_mode(LANG_CHINESE, true, true, true, true, 0, false) != IME_MODE_ENGLISH ||
+      classify_windows_ime_mode(LANG_CHINESE, true, true, false, true, IME_CMODE_NATIVE, false) != IME_MODE_ENGLISH ||
+      classify_windows_ime_mode(LANG_CHINESE, true, true, true, true, IME_CMODE_NATIVE, true) != IME_MODE_ENGLISH ||
+      classify_windows_ime_mode(LANG_CHINESE, true, false, false, false, 0, false) != IME_MODE_UNKNOWN) {
+    std::fprintf(stderr, "[caret-test] FAILED Windows IME mode classification\n");
+    return 1;
+  }
 
   std::printf("[caret-test] PASS caret stream mapping, bottom-composer anchor, dummy-origin rejection, off-monitor guard, debounce, and live probe\n");
   return 0;
