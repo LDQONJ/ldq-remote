@@ -845,7 +845,7 @@ final class ViewerCoreTests: XCTestCase {
         )
         XCTAssertEqual(lines.map(\.text), [
             "01:01:01",
-            "P2P",
+            "LAN",
             "串流 HEVC",
             "120 fps",
             "12.0 Mbps",
