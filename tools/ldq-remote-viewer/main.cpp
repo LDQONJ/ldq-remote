@@ -33,6 +33,7 @@ constexpr UINT kMsgOpenHudPanel = WM_APP + 13;
 constexpr UINT kMsgResyncIntercept = WM_APP + 14;
 constexpr UINT kMsgStreamEvent = WM_APP + 15;
 constexpr UINT kMsgToggleTempIntercept = WM_APP + 16;
+constexpr UINT kMsgCaptureWarningPrompt = WM_APP + 17;
 constexpr UINT_PTR kTimerResizeDebounce = 1;
 constexpr UINT_PTR kTimerPostLoginSync = 2;
 constexpr UINT_PTR kTimerFocusGuard = 3;
@@ -158,6 +159,9 @@ struct ViewerApp {
   bool viewOnly = false;
   bool isFloatingLarge = false;
   bool preFloatingFullscreen = false;
+  std::string lastPromptedCaptureWarning;
+  std::string pendingCaptureWarningPrompt;
+  bool captureWarningPromptOpen = false;
   WINDOWPLACEMENT preFloatingPlacement{sizeof(WINDOWPLACEMENT)};
   bool tempInterceptSuspended = false;
   bool suspendedLostFocus = false;
@@ -1785,6 +1789,24 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                   persistViewerConfigToDesktop(app);
                 }
               }
+              if (!app->cfg.isAndroidHost() && !app->cfg.isMacHost()) {
+                const std::string& warn = ev.encoderList.captureWarning;
+                if (warn.empty()) {
+                  app->lastPromptedCaptureWarning.clear();
+                } else if ((warn == "exclusive_fullscreen" || warn == "gdi_blocked") &&
+                           warn != app->lastPromptedCaptureWarning &&
+                           !app->captureWarningPromptOpen) {
+                  app->lastPromptedCaptureWarning = warn;
+                  app->pendingCaptureWarningPrompt = warn;
+                  setTransientStatusNotice(
+                      app,
+                      warn == "exclusive_fullscreen"
+                          ? "检测到全屏独占画面，当前 GDI 兼容采集无法捕获"
+                          : "当前画面被系统拦截，GDI 兼容采集受限",
+                      6000);
+                  PostMessageW(hwnd, kMsgCaptureWarningPrompt, 0, 0);
+                }
+              }
               break;
             case StreamUiEvent::Kind::DISCONNECTED:
             case StreamUiEvent::Kind::FATAL_ERROR:
@@ -1796,6 +1818,29 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               }
               break;
           }
+        }
+      }
+      return 0;
+
+    case kMsgCaptureWarningPrompt:
+      if (app && !app->captureWarningPromptOpen && !app->pendingCaptureWarningPrompt.empty() && !app->userClosed) {
+        const std::string warn = app->pendingCaptureWarningPrompt;
+        app->pendingCaptureWarningPrompt.clear();
+        app->captureWarningPromptOpen = true;
+        const bool isExclusiveFs = (warn == "exclusive_fullscreen");
+        const wchar_t* title = isExclusiveFs ? L"全屏独占画面无法采集" : L"当前画面无法在兼容模式下采集";
+        const wchar_t* body = isExclusiveFs
+                                  ? L"当前正在使用 GDI 免占独显采集模式，无法捕获 Direct3D 全屏独占画面。\n\n可将目标应用切换为「无边框窗口」模式，或点击「是」立即切换为「DXGI 流畅优先」以恢复正常采集。"
+                                  : L"当前正在使用 GDI 免占独显采集模式，当前画面已被系统拦截无法捕获。\n\n点击「是」立即切换为「DXGI 流畅优先」恢复画面，点击「否」保持当前设置。";
+        const int res = MessageBoxW(hwnd, body, title, MB_YESNO | MB_ICONWARNING | MB_TOPMOST);
+        app->captureWarningPromptOpen = false;
+        if (res == IDYES && app->isDirectStream && !app->cfg.isAndroidHost() && !app->cfg.isMacHost()) {
+          app->cfg.videoCaptureMode.clear();
+          app->lastPromptedCaptureWarning.clear();
+          app->directStream.setVideoEncoder(app->cfg.videoEncoder, "");
+          persistViewerConfigToDesktop(app);
+          refreshHudState(app);
+          setTransientStatusNotice(app, "已切换为「DXGI 流畅优先」采集模式", 4000);
         }
       }
       return 0;
@@ -1944,6 +1989,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.streamFps = m.streamFps;
             app->cfg.targetBitrateMbps = m.targetBitrateMbps;
             app->cfg.preferHevc = m.preferHevc;
+            if (m.hasVideoEncoder) {
+              app->cfg.videoEncoder = ldq_viewer::normalizeViewerVideoEncoder(m.videoEncoder);
+            }
+            if (m.hasVideoCaptureMode) {
+              app->cfg.videoCaptureMode = ldq_viewer::normalizeViewerVideoCaptureMode(m.videoCaptureMode);
+            }
             app->cfg.useVirtualDisplay = m.useVirtualDisplay;
             app->cfg.privacyScreen = m.privacyScreen;
             app->cfg.redirectAudio = m.redirectAudio;
@@ -2460,10 +2511,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     syncViewerAudioMuteState(app.get());
     refreshHudState(app.get());
   };
-  hudCb.onApplyVideoEncoder = [&](const std::string& videoEncoder) {
+  hudCb.onApplyVideoEncoder = [&](const std::string& videoEncoder, const std::string& captureMode) {
     if (!app->isDirectStream || app->cfg.isAndroidHost() || app->cfg.isMacHost()) return;
     app->cfg.videoEncoder = ldq_viewer::normalizeViewerVideoEncoder(videoEncoder);
-    app->directStream.setVideoEncoder(app->cfg.videoEncoder);
+    app->cfg.videoCaptureMode = ldq_viewer::normalizeViewerVideoCaptureMode(captureMode);
+    app->lastPromptedCaptureWarning.clear();
+    app->directStream.setVideoEncoder(app->cfg.videoEncoder, app->cfg.videoCaptureMode);
     persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
@@ -2471,13 +2524,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app->cfg.muteWhenUnfocused = enabled;
     persistViewerConfigToDesktop(app.get());
     syncViewerAudioMuteState(app.get());
-    refreshHudState(app.get());
-  };
-  hudCb.onApplyVideoEncoder = [&](const std::string& videoEncoder) {
-    if (!app->isDirectStream || app->cfg.isAndroidHost() || app->cfg.isMacHost()) return;
-    app->cfg.videoEncoder = ldq_viewer::normalizeViewerVideoEncoder(videoEncoder);
-    app->directStream.setVideoEncoder(app->cfg.videoEncoder);
-    persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
   hudCb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {

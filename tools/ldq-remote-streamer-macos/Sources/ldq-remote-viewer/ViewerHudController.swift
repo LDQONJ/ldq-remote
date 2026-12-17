@@ -29,6 +29,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool)
     func hudDidSelectDisplay(_ displayId: String)
     func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int)
+    func hudDidApplyVideoEncoder(_ encoderPref: String, captureModePref: String)
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
@@ -414,6 +415,7 @@ final class ViewerHudController: NSObject {
     private var config: ViewerConfig
     private var telemetry: ViewerTelemetry = ViewerTelemetry()
     private var displayList: DisplayListMessage = DisplayListMessage(activeDisplayId: "", displays: [])
+    private var encoderList: HostEncoderListMessage?
     private var palette: HudPalette
     private var activeTab: HudTab = .home
     private(set) var isPanelOpen: Bool = false
@@ -622,6 +624,14 @@ final class ViewerHudController: NSObject {
     func updateDisplayList(_ list: DisplayListMessage) {
         let changed = (self.displayList != list)
         self.displayList = list
+        if isPanelOpen && changed && activeTab == .display {
+            rebuildCurrentTabBody()
+        }
+    }
+
+    func updateEncoderList(_ list: HostEncoderListMessage) {
+        let changed = (self.encoderList != list)
+        self.encoderList = list
         if isPanelOpen && changed && activeTab == .display {
             rebuildCurrentTabBody()
         }
@@ -2747,6 +2757,31 @@ final class ViewerHudController: NSObject {
     private func buildDisplayPage() {
         let isStream = hudIsStreamSession(config)
 
+        if isStream && !config.isHostAndroid {
+            addCard(paddingH: 12, paddingV: 4) { stack in
+                let vddRow = HudUiFactory.makeToggleRow(
+                    title: "虚拟屏模式",
+                    subtitle: "创建虚拟屏以 1:1 匹配本机分辨率",
+                    isOn: config.useVirtualDisplay,
+                    palette: palette
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.config.useVirtualDisplay = on
+                    if on {
+                        self.config.selectedDisplayId = "vdd"
+                    } else {
+                        self.config.privacyScreen = false
+                        if self.config.selectedDisplayId == "vdd" {
+                            self.config.selectedDisplayId = ""
+                        }
+                    }
+                    self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                    self.rebuildCurrentTabBody()
+                }
+                addDividedRows([vddRow], into: stack)
+            }
+        }
+
         let activeHostDisplay: HostDisplayDescriptorPayload?
         if isStream && !config.isHostAndroid && !displayList.displays.isEmpty {
             let wantId = !displayList.activeDisplayId.isEmpty ? displayList.activeDisplayId : config.selectedDisplayId
@@ -3154,7 +3189,11 @@ final class ViewerHudController: NSObject {
                 }
                 stack.addArrangedSubview(slider)
                 slider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
 
+            addSectionTitle("串流编码设置")
+
+            addCard(paddingH: 12, paddingV: 12, spacing: 10) { stack in
                 let codecLbl = HudUiFactory.makeLabel("编码格式", size: 12.5, weight: .regular, color: palette.textSecondary)
                 stack.addArrangedSubview(codecLbl)
 
@@ -3177,30 +3216,95 @@ final class ViewerHudController: NSObject {
                 )
                 stack.addArrangedSubview(codecBar)
                 codecBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
 
-            if !config.isHostAndroid {
-                addCard(paddingH: 12, paddingV: 4) { stack in
-                    let vddRow = HudUiFactory.makeToggleRow(
-                        title: "虚拟屏模式",
-                        subtitle: "创建虚拟屏以 1:1 匹配本机分辨率",
-                        isOn: config.useVirtualDisplay,
-                        palette: palette
-                    ) { [weak self] on in
-                        guard let self else { return }
-                        self.config.useVirtualDisplay = on
-                        if on {
-                            self.config.selectedDisplayId = "vdd"
-                        } else {
-                            self.config.privacyScreen = false
-                            if self.config.selectedDisplayId == "vdd" {
-                                self.config.selectedDisplayId = ""
-                            }
+                if config.isHostWindows {
+                    let effectiveCaps: HostVideoEncoderCapabilities = {
+                        if let list = encoderList, list.detected {
+                            return HostVideoEncoderCapabilities(
+                                supported: true,
+                                detected: true,
+                                cpuAvailable: list.cpuAvailable,
+                                hardwareEncoders: list.hardwareEncoders
+                            )
                         }
-                        self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                        self.rebuildCurrentTabBody()
+                        return config.hostVideoEncoders
+                    }()
+                    let (encOpts, effEnc) = buildVideoEncoderOptions(caps: effectiveCaps, selectedEncoder: config.videoEncoder)
+                    let (capOpts, effCap) = buildVideoCaptureModeOptions(
+                        caps: effectiveCaps,
+                        effectiveEncoder: effEnc,
+                        selectedCaptureMode: config.videoCaptureMode
+                    )
+
+                    let encDiv = HudUiFactory.makeDivider(palette: palette)
+                    stack.addArrangedSubview(encDiv)
+                    encDiv.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                    let encLbl = HudUiFactory.makeLabel("编码设备", size: 12.5, weight: .regular, color: palette.textSecondary)
+                    stack.addArrangedSubview(encLbl)
+
+                    let encButtons = encOpts.map { opt in
+                        CallbackButton.pill(
+                            opt.label,
+                            palette: palette,
+                            selected: opt.enabled && (effEnc == opt.id),
+                            enabled: opt.enabled,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            guard opt.enabled else { return }
+                            self.config.videoEncoder = opt.id
+                            if !isGdiCaptureOffloadEligible(caps: effectiveCaps, effectiveEncoder: opt.id) {
+                                self.config.videoCaptureMode = ""
+                            }
+                            self.delegate?.hudDidApplyVideoEncoder(self.config.videoEncoder, captureModePref: self.config.videoCaptureMode)
+                            self.rebuildCurrentTabBody()
+                        }
                     }
-                    addDividedRows([vddRow], into: stack)
+                    let encWrap = makeWrapChipGrid(buttons: encButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 12))
+                    stack.addArrangedSubview(encWrap)
+                    encWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                    let capDiv = HudUiFactory.makeDivider(palette: palette)
+                    stack.addArrangedSubview(capDiv)
+                    capDiv.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                    let capLbl = HudUiFactory.makeLabel("采集模式", size: 12.5, weight: .regular, color: palette.textSecondary)
+                    stack.addArrangedSubview(capLbl)
+
+                    let capButtons = capOpts.map { opt in
+                        CallbackButton.pill(
+                            opt.label,
+                            palette: palette,
+                            selected: opt.enabled && (effCap == opt.id),
+                            enabled: opt.enabled,
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            guard opt.enabled else { return }
+                            self.config.videoCaptureMode = opt.id
+                            self.delegate?.hudDidApplyVideoEncoder(self.config.videoEncoder, captureModePref: self.config.videoCaptureMode)
+                            self.rebuildCurrentTabBody()
+                        }
+                    }
+                    let capWrap = makeWrapChipGrid(buttons: capButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 12))
+                    stack.addArrangedSubview(capWrap)
+                    capWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                    let encSubText = resolveVideoEncoderSubtitle(
+                        caps: effectiveCaps,
+                        selectedEncoder: effEnc,
+                        selectedCaptureMode: effCap,
+                        activeEncoderName: encoderList?.activeEncoderName ?? "",
+                        activeCodec: encoderList?.activeCodec ?? "",
+                        captureMode: encoderList?.captureMode ?? "",
+                        captureWarning: encoderList?.captureWarning ?? ""
+                    )
+                    let encSubLbl = HudUiFactory.makeWrappingLabel(encSubText, size: 11, color: palette.textMuted)
+                    stack.addArrangedSubview(encSubLbl)
+                    encSubLbl.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 }
             }
         }

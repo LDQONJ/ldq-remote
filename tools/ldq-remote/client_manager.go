@@ -138,6 +138,7 @@ type RemoteHostProfile struct {
 	TargetBitrateMbps   int    `json:"targetBitrateMbps"` // 0 = auto, or 1..200
 	PreferHevc          bool                             `json:"preferHevc"`
 	VideoEncoder        string                           `json:"videoEncoder,omitempty"`
+	VideoCaptureMode    string                           `json:"videoCaptureMode,omitempty"`
 	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
@@ -516,6 +517,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.PrivacyScreen = false
 	}
 	p.VideoEncoder = tunnel.NormalizeVideoEncoder(p.VideoEncoder)
+	p.VideoCaptureMode = tunnel.NormalizeVideoCaptureMode(p.VideoCaptureMode)
 	if p.TunnelPort <= 0 || p.TunnelPort > 65535 {
 		p.TunnelPort = 34880
 	}
@@ -902,6 +904,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			TargetBitrateMbps:   prev.TargetBitrateMbps,
 			PreferHevc:          prev.PreferHevc,
 			VideoEncoder:        prev.VideoEncoder,
+			VideoCaptureMode:    prev.VideoCaptureMode,
 			UseVirtualDisplay:   prev.UseVirtualDisplay,
 			PrivacyScreen:       prev.PrivacyScreen,
 			AutoUnlockWindows:   prev.AutoUnlockWindows,
@@ -2281,6 +2284,9 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.VideoEncoder != nil {
 		updated.VideoEncoder = tunnel.NormalizeVideoEncoder(*cmd.VideoEncoder)
+	}
+	if cmd.VideoCaptureMode != nil {
+		updated.VideoCaptureMode = tunnel.NormalizeVideoCaptureMode(*cmd.VideoCaptureMode)
 	}
 	if cmd.HostVideoEncoders != nil && cmd.HostVideoEncoders.Detected {
 		updated.HostVideoEncoders = cloneVideoEncoderCapsPtr(cmd.HostVideoEncoders)

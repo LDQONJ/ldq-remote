@@ -119,6 +119,8 @@ final class DirectStreamClient {
     var onCursorMetricsChanged: ((DirectStreamCursorMetrics) -> Void)?
     var onDisplayListChanged: ((DisplayListMessage) -> Void)?
     private var activeDisplayList: DisplayListMessage?
+    var onEncoderListChanged: ((HostEncoderListMessage) -> Void)?
+    private var activeEncoderList: HostEncoderListMessage?
     var onCaretPosChanged: ((DirectStreamCaretPos) -> Void)?
     var onImeToggleRequested: ((HostImeInputMode) -> Void)?
     var onTunnelMetrics: ((DirectStreamTunnelMetrics) -> Void)?
@@ -437,6 +439,22 @@ final class DirectStreamClient {
             SelectDisplayMessage(displayId: cleanId, width: width, height: height, scalePercent: scalePercent)
         )
         enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: payload)
+    }
+
+    func setVideoEncoder(encoderPref: String, captureModePref: String = "") {
+        stateLock.lock()
+        guard config.isHostWindows else {
+            stateLock.unlock()
+            return
+        }
+        let normEnc = normalizeViewerVideoEncoder(encoderPref)
+        let normCap = normalizeViewerVideoCaptureMode(captureModePref)
+        config.videoEncoder = normEnc
+        config.videoCaptureMode = normCap
+        stateLock.unlock()
+
+        let payload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc, captureModePref: normCap)
+        enqueuePacket(type: MsgType.setVideoEncoder.rawValue, payload: payload)
     }
 
     private func isActiveDisplayPhysicalLocked() -> Bool {
@@ -839,6 +857,14 @@ final class DirectStreamClient {
             )
             enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: selPayload)
         }
+        if cfgSnapshot.isHostWindows {
+            let normEnc = normalizeViewerVideoEncoder(cfgSnapshot.videoEncoder)
+            let normCap = normalizeViewerVideoCaptureMode(cfgSnapshot.videoCaptureMode)
+            if !normEnc.isEmpty || !normCap.isEmpty {
+                let encPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc, captureModePref: normCap)
+                enqueuePacket(type: MsgType.setVideoEncoder.rawValue, payload: encPayload)
+            }
+        }
         if cfgSnapshot.autoUnlockWindows && !cfgSnapshot.unlockPassword.isEmpty {
             let pw = ViewerWireCodec.encodeUnlockPayload(cfgSnapshot.unlockPassword)
             if !pw.isEmpty {
@@ -1072,6 +1098,16 @@ final class DirectStreamClient {
                 stateLock.unlock()
                 DispatchQueue.main.async { [weak self] in
                     self?.onDisplayListChanged?(list)
+                }
+            }
+
+        case MsgType.encoderList.rawValue:
+            if let list = StreamProtocol.parseEncoderList(body) {
+                stateLock.lock()
+                activeEncoderList = list
+                stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onEncoderListChanged?(list)
                 }
             }
 

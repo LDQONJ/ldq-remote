@@ -613,6 +613,7 @@ final class CallbackButton: NSButton {
         _ title: String,
         palette: HudPalette,
         selected: Bool = false,
+        enabled: Bool = true,
         destructive: Bool = false,
         accentFill: Bool = false,
         isActionChip: Bool = false,
@@ -631,7 +632,9 @@ final class CallbackButton: NSButton {
         } else {
             variant = .chip(selected: selected)
         }
-        return make(title: title, palette: palette, variant: variant, fontSize: fontSize, cornerRadius: cornerRadius, minHeight: minHeight, onPress: onPress)
+        let btn = make(title: title, palette: palette, variant: variant, fontSize: fontSize, cornerRadius: cornerRadius, minHeight: minHeight, onPress: onPress)
+        btn.isEnabled = enabled
+        return btn
     }
 
     static func make(
@@ -718,7 +721,12 @@ final class CallbackButton: NSButton {
 
         switch variant {
         case let .chip(selected):
-            if selected {
+            if !isEnabled {
+                fg = p.textMuted
+                bg = p.surfaceSubtle
+                border = p.hairlineBorder
+                weight = .medium
+            } else if selected {
                 fg = p.accentOnPrimary
                 bg = hovered ? p.selectedTileHoverBg : p.accentPrimary
                 border = p.accentPrimary

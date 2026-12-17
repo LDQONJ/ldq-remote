@@ -171,6 +171,7 @@ struct StreamConfig {
   uint32_t display_override_scale = 0;
   bool has_encoder_select = false;
   std::string encoder_pref;
+  std::string capture_mode_pref;
 
   uint32_t effective_bitrate_bps() const {
     return (congestion_cap_bps > 0) ? std::min(bitrate_bps, congestion_cap_bps) : bitrate_bps;
@@ -592,11 +593,16 @@ std::string build_encoder_list_json(
     const std::string& active_encoder,
     const std::string& active_encoder_name,
     bool active_is_hevc,
-    bool active_is_hardware) {
+    bool active_is_hardware,
+    const std::string& capture_mode = "dxgi",
+    const std::string& capture_warning = "",
+    const std::string& preferred_capture_mode = "") {
   std::string js;
-  js.reserve(512 + inv.hardware_encoders.size() * 192);
+  js.reserve(640 + inv.hardware_encoders.size() * 192);
   js += "{\"preferredEncoder\":\"";
   js += json_escape_str(normalize_encoder_preference(preferred_encoder));
+  js += "\",\"preferredCaptureMode\":\"";
+  js += json_escape_str(normalize_capture_mode_preference(preferred_capture_mode));
   js += "\",\"activeEncoder\":\"";
   js += json_escape_str(active_encoder);
   js += "\",\"activeEncoderName\":\"";
@@ -605,7 +611,11 @@ std::string build_encoder_list_json(
   js += active_is_hevc ? "HEVC" : "H264";
   js += "\",\"activeIsHardware\":";
   js += active_is_hardware ? "true" : "false";
-  js += ",\"cpuAvailable\":";
+  js += ",\"captureMode\":\"";
+  js += json_escape_str(capture_mode.empty() ? "dxgi" : capture_mode);
+  js += "\",\"captureWarning\":\"";
+  js += json_escape_str(capture_warning);
+  js += "\",\"cpuAvailable\":";
   js += inv.cpu_available ? "true" : "false";
   js += ",\"hardwareEncoders\":[";
   for (size_t i = 0; i < inv.hardware_encoders.size(); ++i) {
@@ -633,7 +643,9 @@ bool send_encoder_list_if_changed(
     SessionShared& s,
     const EncoderInventory& inv,
     const std::string& preferred_encoder,
+    const std::string& preferred_capture_mode,
     const MfEncoder& enc,
+    const DxgiCapturer& cap,
     bool force) {
   std::string js = build_encoder_list_json(
       inv,
@@ -641,7 +653,10 @@ bool send_encoder_list_if_changed(
       enc.active_encoder_id(),
       enc.encoder_friendly_name(),
       enc.is_hevc(),
-      enc.is_hardware());
+      enc.is_hardware(),
+      cap.capture_mode_tag(),
+      cap.active_capture_warning(),
+      preferred_capture_mode);
   std::lock_guard<std::mutex> lk(s.send_mu);
   if (!force && js == s.last_encoder_list_json) {
     return true;
@@ -792,12 +807,19 @@ void apply_set_encoder_msg(SessionShared& s, const uint8_t* payload, size_t len)
   if (!payload || len == 0 || len > 4096) return;
   std::string json(reinterpret_cast<const char*>(payload), len);
   std::string raw_enc;
-  if (!parse_json_string_field(json, "encoder", raw_enc)) return;
-  const std::string norm_enc = normalize_encoder_preference(raw_enc);
+  const bool has_enc = parse_json_string_field(json, "encoder", raw_enc);
+  std::string raw_cap_mode;
+  const bool has_cap_mode = parse_json_string_field(json, "captureMode", raw_cap_mode);
+  if (!has_enc && !has_cap_mode) return;
   std::lock_guard<std::mutex> lk(s.mu);
-  const bool changed = !s.cfg.has_encoder_select || s.cfg.encoder_pref != norm_enc;
+  const std::string norm_enc = has_enc ? normalize_encoder_preference(raw_enc) : s.cfg.encoder_pref;
+  const std::string norm_cap_mode = has_cap_mode ? normalize_capture_mode_preference(raw_cap_mode) : s.cfg.capture_mode_pref;
+  const bool changed = !s.cfg.has_encoder_select ||
+                       s.cfg.encoder_pref != norm_enc ||
+                       s.cfg.capture_mode_pref != norm_cap_mode;
   s.cfg.has_encoder_select = true;
   s.cfg.encoder_pref = norm_enc;
+  s.cfg.capture_mode_pref = norm_cap_mode;
   if (changed) {
     s.encoder_dirty = true;
     s.force_idr = true;
@@ -1718,9 +1740,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return DisconnectOutcome{false, false, true};
   }
 
-  const bool force_cpu_cap = (active_cfg.encoder_pref == "cpu");
+  const bool init_force_cpu_cap = (active_cfg.encoder_pref == "cpu");
   DxgiCapturer capturer;
-  if (!capturer.init(init_req_w, init_req_h, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str(), force_cpu_cap)) {
+  if (!capturer.init(init_req_w, init_req_h, false, preferred_gdi.empty() ? nullptr : preferred_gdi.c_str(), init_force_cpu_cap, active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
     std::fprintf(stderr, "[session] DXGI capturer init failed\n");
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
@@ -1741,13 +1763,16 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   } prio_reset;
 
   MfEncoder encoder;
+  const std::string init_effective_enc_pref =
+      capturer.is_secure_desktop_dxgi_fallback() ? std::string() : active_cfg.encoder_pref;
   if (!encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
                     capturer.stream_width(),
                     capturer.stream_height(),
                     active_cfg.fps,
                     active_cfg.effective_bitrate_bps(),
                     active_cfg.prefer_hevc,
-                    active_cfg.encoder_pref)) {
+                    init_effective_enc_pref,
+                    capturer.is_gdi_offload())) {
     std::fprintf(stderr, "[session] MF encoder init failed\n");
     std::lock_guard<std::mutex> lk(g_sock_mu);
     if (g_client_sock == client_sock) g_client_sock = INVALID_SOCKET;
@@ -1779,7 +1804,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
 
   const EncoderInventory encoder_inventory = enumerate_available_encoders();
   auto push_encoder_list = [&](bool force) {
-    return send_encoder_list_if_changed(shared, encoder_inventory, active_cfg.encoder_pref, encoder, force);
+    return send_encoder_list_if_changed(shared, encoder_inventory, active_cfg.encoder_pref, active_cfg.capture_mode_pref, encoder, capturer, force);
   };
 
   auto is_discrete_target = [&]() -> bool {
@@ -1852,6 +1877,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   auto last_perf_log = session_start;
   auto last_cursor_metrics_check = session_start;
   auto last_display_list_check = session_start;
+  auto last_encoder_list_check = session_start;
   int vdd_pending_fails = 0;
   int vdd_heal_attempts = 0;
   int vdd_drift_streak = 0;
@@ -1863,13 +1889,16 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   uint64_t bound_capture_gen = capturer.capture_generation();
 
   auto finalize_rebound_capture = [&](const StreamConfig& cfg) {
+    const std::string effective_enc_pref =
+        capturer.is_secure_desktop_dxgi_fallback() ? std::string() : cfg.encoder_pref;
     if (encoder.reconfigure(capturer.nv12_texture() ? capturer.device() : nullptr,
                             capturer.stream_width(),
                             capturer.stream_height(),
                             cfg.fps,
                             cfg.effective_bitrate_bps(),
                             cfg.prefer_hevc,
-                            cfg.encoder_pref)) {
+                            effective_enc_pref,
+                            capturer.is_gdi_offload())) {
       bound_capture_gen = capturer.capture_generation();
       configure_streamer_power_and_priority(encoder.is_hardware());
       active_cfg = cfg;
@@ -1955,18 +1984,24 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         next_cfg = shared.cfg;
       }
     }
-    const bool cpu_pipeline_changed =
-        ((next_cfg.encoder_pref == "cpu") != (active_cfg.encoder_pref == "cpu"));
+    bool capture_pipeline_changed = false;
+    if (do_encoder || do_reinit) {
+      capture_pipeline_changed = !capturer.sync_encoder_preference_without_reinit(
+          next_cfg.encoder_pref, next_cfg.capture_mode_pref);
+    }
     if (do_encoder && !do_reinit) {
-      if (cpu_pipeline_changed) {
+      if (capture_pipeline_changed) {
         do_reinit = true;
-      } else if (next_cfg.encoder_pref != active_cfg.encoder_pref) {
+      } else if (next_cfg.encoder_pref != active_cfg.encoder_pref ||
+                 next_cfg.capture_mode_pref != active_cfg.capture_mode_pref) {
         finalize_rebound_capture(next_cfg);
-        std::printf("[session] encoder hot-switched cleanly: pref=\"%s\" active=\"%s\" codec=%s hw=%d\n",
+        std::printf("[session] encoder hot-switched cleanly: pref=\"%s\" capPref=\"%s\" active=\"%s\" codec=%s hw=%d mode=%s\n",
                     active_cfg.encoder_pref.c_str(),
+                    active_cfg.capture_mode_pref.c_str(),
                     encoder.encoder_friendly_name().c_str(),
                     encoder.is_hevc() ? "HEVC" : "H264",
-                    encoder.is_hardware() ? 1 : 0);
+                    encoder.is_hardware() ? 1 : 0,
+                    capturer.capture_mode_tag());
         std::fflush(stdout);
       }
     }
@@ -2029,7 +2064,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                          (next_cfg.use_vdd && !next_wants_physical && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active());
       bool cap_ok = false;
       const bool next_force_cpu_cap = (next_cfg.encoder_pref == "cpu");
-      if (vdd_changed || do_display_select || cpu_pipeline_changed) {
+      if (vdd_changed || do_display_select || capture_pipeline_changed) {
         std::wstring next_gdi;
         capturer.release_capture_resources();
         if (vdd_changed) {
@@ -2089,7 +2124,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
         }
         active_display_id = next_disp_id;
         active_target_is_vdd = next_is_vdd;
-        cap_ok = capturer.init(cap_req_w, cap_req_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), next_force_cpu_cap);
+        cap_ok = capturer.init(cap_req_w, cap_req_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), next_force_cpu_cap, next_cfg.encoder_pref, next_cfg.capture_mode_pref);
       } else {
         uint32_t upd_w = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_w : next_cfg.width;
         uint32_t upd_h = (next_cfg.has_display_select && !active_target_is_vdd) ? next_cfg.display_override_h : next_cfg.height;
@@ -2141,11 +2176,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                   next_gdi.empty() ? nullptr : next_gdi.c_str(),
                   active_cfg.stream_scale_percent);
             }
-            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), active_cfg.encoder_pref == "cpu", active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
               finalize_rebound_capture(active_cfg);
             }
           } else {
-            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, force_cpu_cap)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, active_cfg.encoder_pref == "cpu", active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
               finalize_rebound_capture(active_cfg);
             }
             if (++vdd_pending_fails >= 6) {
@@ -2182,11 +2217,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                   next_gdi.empty() ? nullptr : next_gdi.c_str(),
                   active_cfg.stream_scale_percent);
             }
-            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), active_cfg.encoder_pref == "cpu", active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
               finalize_rebound_capture(active_cfg);
             }
           } else {
-            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, force_cpu_cap)) {
+            if (capturer.init(active_cfg.width, active_cfg.height, false, nullptr, active_cfg.encoder_pref == "cpu", active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
               finalize_rebound_capture(active_cfg);
             }
             if (VirtualDisplayManager::is_open_cooldown_active()) {
@@ -2272,7 +2307,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                 uint32_t heal_h = (active_cfg.has_display_select && !heal_is_vdd) ? active_cfg.display_override_h : active_cfg.height;
                 active_display_id = heal_disp_id;
                 active_target_is_vdd = heal_is_vdd;
-                if (capturer.init(heal_w, heal_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), force_cpu_cap)) {
+                if (capturer.init(heal_w, heal_h, false, next_gdi.empty() ? nullptr : next_gdi.c_str(), active_cfg.encoder_pref == "cpu", active_cfg.encoder_pref, active_cfg.capture_mode_pref)) {
                   finalize_rebound_capture(active_cfg);
                 }
                 if (active_cfg.stream_scale_percent > 0 && !shared.stop.load()) {
@@ -2426,6 +2461,13 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
           now_cur_ref - last_display_list_check >= std::chrono::milliseconds(1500)) {
         last_display_list_check = now_cur_ref;
         if (!push_display_list(false)) {
+          shared.stop = true;
+          break;
+        }
+      }
+      if (now_cur_ref - last_encoder_list_check >= std::chrono::milliseconds(500)) {
+        last_encoder_list_check = now_cur_ref;
+        if (!push_encoder_list(false)) {
           shared.stop = true;
           break;
         }
@@ -2607,7 +2649,9 @@ int run_encoder_self_test() {
   }
 
   if (!should_skip_hardware_pass_mft("HEVCVideoExtensionEncoder", false, false) ||
-      should_skip_hardware_pass_mft("NVIDIA H.264 Encoder MFT", true, true)) {
+      !should_skip_hardware_pass_mft("H264 Encoder MFT", false, false) ||
+      should_skip_hardware_pass_mft("NVIDIA H.264 Encoder MFT", true, true) ||
+      should_skip_hardware_pass_mft("AMD H264 Encoder MFT", true, true)) {
     std::fprintf(stderr, "[encoder-test] FAILED: should_skip_hardware_pass_mft\n");
     return 1;
   }
@@ -2624,26 +2668,30 @@ int run_encoder_self_test() {
   }
 
   const std::string list_js = build_encoder_list_json(
-      inv, "gpu:intel", "gpu:intel", "Intel Quick Sync", true, true);
+      inv, "gpu:intel", "gpu:intel", "Intel Quick Sync", true, true, "gdi_gpu", "exclusive_fullscreen", "gdi");
   if (list_js.find("\"preferredEncoder\":\"gpu:intel\"") == std::string::npos ||
+      list_js.find("\"preferredCaptureMode\":\"gdi\"") == std::string::npos ||
       list_js.find("\"activeEncoder\":\"gpu:intel\"") == std::string::npos ||
-      list_js.find("\"activeCodec\":\"HEVC\"") == std::string::npos) {
+      list_js.find("\"activeCodec\":\"HEVC\"") == std::string::npos ||
+      list_js.find("\"captureMode\":\"gdi_gpu\"") == std::string::npos ||
+      list_js.find("\"captureWarning\":\"exclusive_fullscreen\"") == std::string::npos) {
     std::fprintf(stderr, "[encoder-test] FAILED: unexpected encoder list JSON: %s\n", list_js.c_str());
     return 1;
   }
 
   {
     SessionShared test_shared;
-    const char* msg_cpu = "{\"encoder\":\"SW\"}";
+    const char* msg_cpu = "{\"encoder\":\"SW\",\"captureMode\":\"GDI\"}";
     apply_set_encoder_msg(test_shared, reinterpret_cast<const uint8_t*>(msg_cpu), std::strlen(msg_cpu));
-    if (!test_shared.encoder_dirty || !test_shared.cfg.has_encoder_select || test_shared.cfg.encoder_pref != "cpu") {
-      std::fprintf(stderr, "[encoder-test] FAILED: apply_set_encoder_msg cpu\n");
+    if (!test_shared.encoder_dirty || !test_shared.cfg.has_encoder_select ||
+        test_shared.cfg.encoder_pref != "cpu" || test_shared.cfg.capture_mode_pref != "gdi") {
+      std::fprintf(stderr, "[encoder-test] FAILED: apply_set_encoder_msg cpu+gdi\n");
       return 1;
     }
     test_shared.encoder_dirty = false;
-    const char* msg_auto = "{\"encoder\":\"\"}";
+    const char* msg_auto = "{\"encoder\":\"\",\"captureMode\":\"dxgi\"}";
     apply_set_encoder_msg(test_shared, reinterpret_cast<const uint8_t*>(msg_auto), std::strlen(msg_auto));
-    if (!test_shared.encoder_dirty || !test_shared.cfg.encoder_pref.empty()) {
+    if (!test_shared.encoder_dirty || !test_shared.cfg.encoder_pref.empty() || !test_shared.cfg.capture_mode_pref.empty()) {
       std::fprintf(stderr, "[encoder-test] FAILED: apply_set_encoder_msg auto empty string\n");
       return 1;
     }
@@ -2668,7 +2716,7 @@ int run_vdd_test(bool prefer_hevc, const std::string& encoder_pref) {
   }
   const bool force_cpu_cap = (encoder_pref == "cpu");
   DxgiCapturer capturer;
-  bool cap_ok = capturer.init(2800, 1752, false, gdi.c_str(), force_cpu_cap);
+  bool cap_ok = capturer.init(2800, 1752, false, gdi.c_str(), force_cpu_cap, encoder_pref);
 
   MfEncoder encoder;
   bool enc_ok = cap_ok && encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
@@ -2746,7 +2794,7 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size, const std:
   const uint32_t req_h = native_size ? 1752 : 720;
   const bool force_cpu_cap = (encoder_pref == "cpu");
   DxgiCapturer capturer;
-  if (!capturer.init(req_w, req_h, force_gdi, nullptr, force_cpu_cap)) {
+  if (!capturer.init(req_w, req_h, force_gdi, nullptr, force_cpu_cap, encoder_pref)) {
     std::fprintf(stderr, "[self-test] FAILED: dxgi init\n");
     return 1;
   }
@@ -2768,7 +2816,8 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size, const std:
 
   MfEncoder encoder;
   if (!encoder.init(capturer.nv12_texture() ? capturer.device() : nullptr,
-                    capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc, encoder_pref)) {
+                    capturer.stream_width(), capturer.stream_height(), 60, 12000000, prefer_hevc, encoder_pref,
+                    capturer.is_gdi_offload())) {
     std::fprintf(stderr, "[self-test] FAILED: mf encoder init\n");
     return 1;
   }

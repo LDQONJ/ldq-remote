@@ -108,32 +108,6 @@ std::string get_activate_vendor_id(IMFActivate* act) {
   return {};
 }
 
-std::string classify_dxgi_adapter_vendor(UINT vendor_id, const std::string& desc_utf8) {
-  const std::string lower = to_lower_ascii(desc_utf8);
-  if (vendor_id == 0x10DE || lower.find("nvidia") != std::string::npos) {
-    return "nvidia";
-  }
-  if (vendor_id == 0x8086 || lower.find("intel") != std::string::npos) {
-    return "intel";
-  }
-  if (vendor_id == 0x1002 || vendor_id == 0x1022 ||
-      lower.find("amd") != std::string::npos ||
-      lower.find("radeon") != std::string::npos) {
-    return "amd";
-  }
-  if (vendor_id == 0x5143 || vendor_id == 0x4D4F ||
-      lower.find("qualcomm") != std::string::npos ||
-      lower.find("adreno") != std::string::npos) {
-    return "qualcomm";
-  }
-  if (vendor_id != 0) {
-    char buf[16]{};
-    std::snprintf(buf, sizeof(buf), "ven_%04x", static_cast<unsigned>(vendor_id & 0xFFFFU));
-    return std::string(buf);
-  }
-  return "other";
-}
-
 struct DxgiHwAdapterEntry {
   std::string vendor;
   std::string name;
@@ -329,6 +303,7 @@ void MfEncoder::shutdown() {
   uses_d3d11_ = false;
   d3d11_input_mode_ = D3D11InputMode::kNone;
   is_async_ = false;
+  nonblocking_async_ = false;
   logged_mismatch_ = false;
     need_input_credits_ = 0;
   in_flight_outputs_ = 0;
@@ -343,8 +318,10 @@ bool MfEncoder::init(ID3D11Device* d3d11_device,
                      uint32_t fps,
                      uint32_t bitrate_bps,
                      bool prefer_hevc,
-                     const std::string& encoder_pref) {
+                     const std::string& encoder_pref,
+                     bool nonblocking_async) {
   shutdown();
+  nonblocking_async_ = nonblocking_async;
 
   if (!mf_started_) {
     HRESULT hr = ::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
@@ -460,8 +437,9 @@ bool MfEncoder::reconfigure(ID3D11Device* d3d11_device,
                             uint32_t fps,
                             uint32_t bitrate_bps,
                             bool prefer_hevc,
-                            const std::string& encoder_pref) {
-  return init(d3d11_device, width, height, fps, bitrate_bps, prefer_hevc, encoder_pref);
+                            const std::string& encoder_pref,
+                            bool nonblocking_async) {
+  return init(d3d11_device, width, height, fps, bitrate_bps, prefer_hevc, encoder_pref, nonblocking_async);
 }
 
 bool MfEncoder::try_open_encoder(ID3D11Device* enc_d3d11_device,
@@ -713,6 +691,40 @@ std::string normalize_encoder_preference(const std::string& raw) {
   return {};
 }
 
+std::string normalize_capture_mode_preference(const std::string& raw) {
+  std::string s = to_lower_ascii(trim_ascii(raw));
+  if (s == "gdi" || s == "gdi_offload" || s == "offload" || s == "independent") {
+    return "gdi";
+  }
+  return {};
+}
+
+std::string classify_dxgi_adapter_vendor(uint32_t vendor_id, const std::string& desc_utf8) {
+  const std::string lower = to_lower_ascii(desc_utf8);
+  if (vendor_id == 0x10DE || lower.find("nvidia") != std::string::npos) {
+    return "nvidia";
+  }
+  if (vendor_id == 0x8086 || lower.find("intel") != std::string::npos) {
+    return "intel";
+  }
+  if (vendor_id == 0x1002 || vendor_id == 0x1022 ||
+      lower.find("amd") != std::string::npos ||
+      lower.find("radeon") != std::string::npos) {
+    return "amd";
+  }
+  if (vendor_id == 0x5143 || vendor_id == 0x4D4F ||
+      lower.find("qualcomm") != std::string::npos ||
+      lower.find("adreno") != std::string::npos) {
+    return "qualcomm";
+  }
+  if (vendor_id != 0) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "ven_%04x", static_cast<unsigned>(vendor_id & 0xFFFFU));
+    return std::string(buf);
+  }
+  return "other";
+}
+
 std::string classify_encoder_vendor(const std::string& friendly_name,
                                     const std::string& hw_vendor_attr) {
   const std::string lower_attr = to_lower_ascii(hw_vendor_attr);
@@ -898,11 +910,13 @@ std::string format_encoder_inventory_json(const EncoderInventory& inv) {
 bool should_skip_hardware_pass_mft(const std::string& friendly_name,
                                    bool d3d11_aware,
                                    bool has_d3d11_device) {
-  const std::string lower = to_lower_ascii(friendly_name);
+  const std::string lower = trim_ascii(to_lower_ascii(friendly_name));
+  if (lower == "h264 encoder mft" || lower == "h.264 encoder mft") {
+    return true;
+  }
   static const char* kSoftwareMftNeedles[] = {
       "microsoft h264",
       "microsoft h.264",
-      "h264 encoder mft",
       "hevcvideoextension",
       "hevc video extension",
       "microsoft hevc",
@@ -1020,10 +1034,12 @@ bool MfEncoder::configure_codec_api() {
   apply_rate_control_limits(bitrate_bps_);
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncMPVGOPSize, std::max<ULONG>(fps_ * 600, 18000));
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-  // QualityVsSpeed=0 causes severe chroma blocks on Intel QSV and broken macroblock recovery on CPU H264 MFT.
+  // QualityVsSpeed=0 causes severe chroma blocks on older Intel QSV / inbox CPU H264 MFTs, while QVS>=33
+  // drops Intel Kaby Lake+ HEVC QSV from TU7 (~95fps at 2800x1752) down to TU4 (~37fps, ~32fps end-to-end).
+  // QVS=25 selects the fast hardware tier on Intel QSV without chroma artifacts.
   ULONG qvs = 0U;
   if (use_intel_pvbr) {
-    qvs = 50U;
+    qvs = 25U;
   } else if (!is_hardware_) {
     qvs = 35U;
   }
@@ -1262,32 +1278,33 @@ bool MfEncoder::create_input_sample(ID3D11Texture2D* d3d11_nv12_tex,
     if (!cpu_fallback_capturer || !gpu_upload_staging_ || !d3d11_ctx_ || gpu_ring_.empty()) {
       return false;
     }
-    if (!cpu_fallback_capturer->copy_nv12_to_cpu(cpu_nv12_buf_)) {
-      return false;
-    }
-    const size_t expected_size = static_cast<size_t>(width_) * height_ * 3 / 2;
-    if (cpu_nv12_buf_.size() != expected_size) {
-      return false;
-    }
     D3D11_MAPPED_SUBRESOURCE mapped{};
     HRESULT map_hr = d3d11_ctx_->Map(gpu_upload_staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
     if (FAILED(map_hr) || !mapped.pData) {
       return false;
     }
     uint8_t* dst_base = static_cast<uint8_t*>(mapped.pData);
-    const uint8_t* src_y = cpu_nv12_buf_.data();
-    for (uint32_t row = 0; row < height_; ++row) {
-      std::memcpy(dst_base + static_cast<size_t>(row) * mapped.RowPitch,
-                  src_y + static_cast<size_t>(row) * width_,
-                  width_);
-    }
     uint8_t* dst_uv = dst_base + static_cast<size_t>(height_) * mapped.RowPitch;
-    const uint8_t* src_uv = src_y + static_cast<size_t>(width_) * height_;
-    const uint32_t uv_h = height_ / 2;
-    for (uint32_t row = 0; row < uv_h; ++row) {
-      std::memcpy(dst_uv + static_cast<size_t>(row) * mapped.RowPitch,
-                  src_uv + static_cast<size_t>(row) * width_,
-                  width_);
+    bool direct_ok = cpu_fallback_capturer->copy_nv12_to_mapped_surface(dst_base, dst_uv, mapped.RowPitch);
+    if (!direct_ok) {
+      if (!cpu_fallback_capturer->copy_nv12_to_cpu(cpu_nv12_buf_) ||
+          cpu_nv12_buf_.size() != static_cast<size_t>(width_) * height_ * 3 / 2) {
+        d3d11_ctx_->Unmap(gpu_upload_staging_.Get(), 0);
+        return false;
+      }
+      const uint8_t* src_y = cpu_nv12_buf_.data();
+      for (uint32_t row = 0; row < height_; ++row) {
+        std::memcpy(dst_base + static_cast<size_t>(row) * mapped.RowPitch,
+                    src_y + static_cast<size_t>(row) * width_,
+                    width_);
+      }
+      const uint8_t* src_uv = src_y + static_cast<size_t>(width_) * height_;
+      const uint32_t uv_h = height_ / 2;
+      for (uint32_t row = 0; row < uv_h; ++row) {
+        std::memcpy(dst_uv + static_cast<size_t>(row) * mapped.RowPitch,
+                    src_uv + static_cast<size_t>(row) * width_,
+                    width_);
+      }
     }
     d3d11_ctx_->Unmap(gpu_upload_staging_.Get(), 0);
 
@@ -1560,10 +1577,10 @@ bool MfEncoder::encode_frame(ID3D11Texture2D* d3d11_nv12_tex,
     }
     ++in_flight_outputs_;
 
-    // Wait boundedly only for ZeroCopy MFTs (which typically finish within 3-4ms). CrossGPU / staging
-    // upload MFTs encode asynchronously in 20-35ms; returning immediately avoids blocking DXGI cursor
-    // polling (keeping mouse movement at 120-240Hz) while poll_encoded_packet() drains on 1ms ticks.
-    const int wait_ms = (d3d11_input_mode_ == D3D11InputMode::kZeroCopy)
+    // Wait boundedly only for DXGI ZeroCopy MFTs (which typically finish within 3-4ms). CrossGPU / GDI offload
+    // pipelines encode asynchronously while capture runs in parallel; returning immediately lets poll_encoded_packet()
+    // drain on 1ms ticks without stalling cursor polling or the next capture cycle.
+    const int wait_ms = (!nonblocking_async_ && d3d11_input_mode_ == D3D11InputMode::kZeroCopy)
                             ? std::clamp<int>(1000 / std::max<int>(static_cast<int>(fps_), 30) + 6, 14, 22)
                             : 0;
     if (wait_ms > 0) {

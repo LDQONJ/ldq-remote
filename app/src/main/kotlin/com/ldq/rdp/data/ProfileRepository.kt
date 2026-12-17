@@ -11,6 +11,7 @@ import com.ldq.rdp.model.HostVideoEncoderInfo
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
 import com.ldq.rdp.model.normalizePortForwardRules
+import com.ldq.rdp.model.normalizeVideoCaptureModePreference
 import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.RelayPoolState
@@ -381,6 +382,7 @@ class ProfileRepository(
               overlayHintIps = normalizeOverlayHintIps(decodeStringArray(obj.optJSONArray("overlayHintIps"))),
               portForwards = decodePortForwards(obj.optJSONArray("portForwards")),
               videoEncoder = normalizeVideoEncoderPreference(obj.optString("videoEncoder", "")),
+              videoCaptureMode = normalizeVideoCaptureModePreference(obj.optString("videoCaptureMode", "")),
               hostVideoEncoders = decodeHostVideoEncoders(obj.optJSONObject("hostVideoEncoders")),
             )
           )
@@ -460,6 +462,10 @@ class ProfileRepository(
           val normEnc = normalizeVideoEncoderPreference(profile.videoEncoder)
           if (normEnc.isNotEmpty()) {
             put("videoEncoder", normEnc)
+          }
+          val normCapMode = normalizeVideoCaptureModePreference(profile.videoCaptureMode)
+          if (normCapMode.isNotEmpty()) {
+            put("videoCaptureMode", normCapMode)
           }
           if (profile.hostVideoEncoders.detected) {
             put("hostVideoEncoders", encodeHostVideoEncoders(profile.hostVideoEncoders))

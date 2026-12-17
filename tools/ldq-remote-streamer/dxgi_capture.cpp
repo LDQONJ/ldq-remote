@@ -1,5 +1,6 @@
 #include "dxgi_capture.hpp"
 #include "input_inject.hpp"
+#include "mf_encoder.hpp"
 
 #if defined(_M_AMD64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #define LDQ_HAS_SSE2 1
@@ -40,6 +41,122 @@ std::wstring query_desktop_name(HDESK desk) {
     return std::wstring(buf);
   }
   return {};
+}
+
+bool is_default_desktop_name(const std::wstring& name) {
+  return name.empty() || _wcsicmp(name.c_str(), L"Default") == 0;
+}
+
+std::string wide_to_utf8_cap(const wchar_t* ws) {
+  if (!ws || !ws[0]) return {};
+  int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+  if (n <= 1) return {};
+  std::string out(static_cast<size_t>(n - 1), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+  return out;
+}
+
+std::wstring find_primary_gdi_device_name() {
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  for (DWORD idx = 0; ::EnumDisplayDevicesW(nullptr, idx, &dd, 0); ++idx) {
+    if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 &&
+        (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0) {
+      return std::wstring(dd.DeviceName);
+    }
+    dd = {};
+    dd.cb = sizeof(dd);
+  }
+  return {};
+}
+
+bool find_dxgi_hardware_adapter_by_vendor(
+    const std::string& target_vendor,
+    ComPtr<IDXGIAdapter1>& out_adapter,
+    std::string* out_desc = nullptr) {
+  out_adapter.Reset();
+  if (out_desc) out_desc->clear();
+  if (target_vendor.empty()) return false;
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+    return false;
+  }
+  for (UINT i = 0;; ++i) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter) {
+      break;
+    }
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) {
+      continue;
+    }
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+      continue;
+    }
+    const std::string desc_utf8 = wide_to_utf8_cap(desc.Description);
+    if (classify_dxgi_adapter_vendor(desc.VendorId, desc_utf8) == target_vendor) {
+      out_adapter = adapter;
+      if (out_desc) *out_desc = desc_utf8;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string query_adapter_vendor_for_d3d11_device(ID3D11Device* dev) {
+  if (!dev) return {};
+  ComPtr<IDXGIDevice> dxgi_dev;
+  if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || !dxgi_dev) {
+    return {};
+  }
+  ComPtr<IDXGIAdapter> adapter;
+  if (FAILED(dxgi_dev->GetAdapter(&adapter)) || !adapter) {
+    return {};
+  }
+  DXGI_ADAPTER_DESC desc{};
+  if (FAILED(adapter->GetDesc(&desc))) {
+    return {};
+  }
+  return classify_dxgi_adapter_vendor(desc.VendorId, wide_to_utf8_cap(desc.Description));
+}
+
+bool is_d3d_exclusive_fullscreen_active() {
+  using QueryUserNotificationStateFn = HRESULT(WINAPI*)(int*);
+  static QueryUserNotificationStateFn fn = []() -> QueryUserNotificationStateFn {
+    HMODULE mod = ::GetModuleHandleW(L"shell32.dll");
+    if (!mod) mod = ::LoadLibraryW(L"shell32.dll");
+    if (!mod) return nullptr;
+    return reinterpret_cast<QueryUserNotificationStateFn>(
+        ::GetProcAddress(mod, "SHQueryUserNotificationState"));
+  }();
+  if (!fn) return false;
+  int state = 0;
+  // QUNS_RUNNING_D3D_FULL_SCREEN == 3 in shellapi.h
+  return SUCCEEDED(fn(&state)) && state == 3;
+}
+
+bool is_exclusive_fullscreen_on_rect(const DesktopRect& rect) {
+  if (!is_d3d_exclusive_fullscreen_active()) {
+    return false;
+  }
+  HWND fg = ::GetForegroundWindow();
+  if (!fg) {
+    return true;
+  }
+  RECT wr{};
+  if (!::GetWindowRect(fg, &wr)) {
+    return true;
+  }
+  const int inter_l = std::max<int>(static_cast<int>(wr.left), rect.left);
+  const int inter_t = std::max<int>(static_cast<int>(wr.top), rect.top);
+  const int inter_r = std::min<int>(static_cast<int>(wr.right), rect.left + rect.width);
+  const int inter_b = std::min<int>(static_cast<int>(wr.bottom), rect.top + rect.height);
+  if (inter_r <= inter_l || inter_b <= inter_t) {
+    return false;
+  }
+  const int64_t inter_area = static_cast<int64_t>(inter_r - inter_l) * static_cast<int64_t>(inter_b - inter_t);
+  const int64_t rect_area = static_cast<int64_t>(std::max(1, rect.width)) * static_cast<int64_t>(std::max(1, rect.height));
+  return inter_area * 2 >= rect_area;
 }
 
 HDESK open_active_input_desktop() {
@@ -909,12 +1026,58 @@ bool rotate_bgra_buffer(
   return true;
 }
 
+const char* capture_pipeline_mode_tag(CapturePipelineMode mode) {
+  switch (mode) {
+    case CapturePipelineMode::kGdiCpu:
+      return "gdi_cpu";
+    case CapturePipelineMode::kGdiTargetGpu:
+      return "gdi_gpu";
+    case CapturePipelineMode::kDxgiSecureDesktop:
+      return "dxgi_secure_desktop";
+    case CapturePipelineMode::kDxgi:
+    default:
+      return "dxgi";
+  }
+}
+
+CapturePipelineMode resolve_capture_pipeline_mode(
+    const std::string& encoder_pref,
+    const std::string& capture_mode_pref,
+    bool is_default_desktop,
+    const std::string& display_adapter_vendor,
+    bool has_target_gpu_adapter,
+    bool has_any_hardware_gpu) {
+  const std::string norm = normalize_encoder_preference(encoder_pref);
+  const std::string cap_mode = normalize_capture_mode_preference(capture_mode_pref);
+  if (cap_mode != "gdi" || norm.empty() || !has_any_hardware_gpu) {
+    return CapturePipelineMode::kDxgi;
+  }
+  if (norm == "cpu") {
+    return is_default_desktop ? CapturePipelineMode::kGdiCpu : CapturePipelineMode::kDxgiSecureDesktop;
+  }
+  if (norm.rfind("gpu:", 0) == 0) {
+    const std::string target_vendor = norm.substr(4);
+    if (target_vendor == "nvidia") {
+      return CapturePipelineMode::kDxgi;
+    }
+    if (!target_vendor.empty() && !display_adapter_vendor.empty() && display_adapter_vendor == target_vendor) {
+      return CapturePipelineMode::kDxgi;
+    }
+    if (!is_default_desktop) {
+      return CapturePipelineMode::kDxgiSecureDesktop;
+    }
+    return has_target_gpu_adapter ? CapturePipelineMode::kGdiTargetGpu : CapturePipelineMode::kGdiCpu;
+  }
+  return CapturePipelineMode::kDxgi;
+}
+
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
     const std::wstring& active_desktop,
     bool using_gdi_fallback,
-    bool requested_force_gdi) {
-  if (using_gdi_fallback && requested_force_gdi) {
+    bool requested_force_gdi,
+    bool offload_gdi_policy) {
+  if (using_gdi_fallback && requested_force_gdi && !offload_gdi_policy) {
     return false;
   }
   if (active_desktop.empty()) {
@@ -924,6 +1087,55 @@ bool should_reinit_for_desktop_change(
     return true;
   }
   return _wcsicmp(bound_desktop.c_str(), active_desktop.c_str()) != 0;
+}
+
+bool bgra_buffers_differ_fast(const uint8_t* a, const uint8_t* b, size_t bytes) {
+  if (!a || !b) return true;
+  if (a == b || bytes == 0) return false;
+  size_t i = 0;
+#if defined(LDQ_HAS_SSE2)
+  while (i + 64 <= bytes) {
+    const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+    const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+    const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 16));
+    const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 16));
+    const __m128i va2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 32));
+    const __m128i vb2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 32));
+    const __m128i va3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 48));
+    const __m128i vb3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 48));
+    const __m128i eq0 = _mm_cmpeq_epi8(va0, vb0);
+    const __m128i eq1 = _mm_cmpeq_epi8(va1, vb1);
+    const __m128i eq2 = _mm_cmpeq_epi8(va2, vb2);
+    const __m128i eq3 = _mm_cmpeq_epi8(va3, vb3);
+    const __m128i all_eq = _mm_and_si128(_mm_and_si128(eq0, eq1), _mm_and_si128(eq2, eq3));
+    if (_mm_movemask_epi8(all_eq) != 0xFFFF) {
+      return true;
+    }
+    i += 64;
+  }
+#elif defined(LDQ_HAS_NEON)
+  while (i + 16 <= bytes) {
+    const uint8x16_t va = vld1q_u8(a + i);
+    const uint8x16_t vb = vld1q_u8(b + i);
+    const uint8x16_t diff = veorq_u8(va, vb);
+    if (vmaxvq_u8(diff) != 0) {
+      return true;
+    }
+    i += 16;
+  }
+#endif
+  while (i + 8 <= bytes) {
+    uint64_t va = 0, vb = 0;
+    std::memcpy(&va, a + i, 8);
+    std::memcpy(&vb, b + i, 8);
+    if (va != vb) return true;
+    i += 8;
+  }
+  while (i < bytes) {
+    if (a[i] != b[i]) return true;
+    ++i;
+  }
+  return false;
 }
 
 double compute_bgra_rgb_divergence_pct(
@@ -1078,25 +1290,38 @@ void DxgiCapturer::release_duplication() {
 }
 
 void DxgiCapturer::release_gdi_fallback() {
-  if (gdi_mem_dc_ && gdi_old_obj_) {
-    ::SelectObject(gdi_mem_dc_, gdi_old_obj_);
-    gdi_old_obj_ = nullptr;
+  if (gdi_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(gdi_mu_);
+      gdi_stop_ = true;
+    }
+    gdi_cv_.notify_all();
+    gdi_thread_.join();
   }
-  if (gdi_dib_) {
-    ::DeleteObject(gdi_dib_);
-    gdi_dib_ = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(gdi_mu_);
+    gdi_stop_ = false;
+    gdi_thread_blocked_ = false;
+    gdi_secure_desktop_detected_ = false;
+    gdi_latest_slot_ = 0;
+    gdi_reading_slot_ = -1;
+    gdi_latest_seq_ = 0;
+    gdi_consumed_seq_ = 0;
   }
-  if (gdi_mem_dc_) {
-    ::DeleteDC(gdi_mem_dc_);
-    gdi_mem_dc_ = nullptr;
+  for (int i = 0; i < kGdiSlots; ++i) {
+    if (gdi_dibs_[i]) {
+      ::DeleteObject(gdi_dibs_[i]);
+      gdi_dibs_[i] = nullptr;
+    }
+    gdi_bits_slots_[i] = nullptr;
   }
-  if (gdi_screen_dc_) {
-    ::ReleaseDC(nullptr, gdi_screen_dc_);
-    gdi_screen_dc_ = nullptr;
-  }
-  gdi_bits_ = nullptr;
   use_gdi_fallback_ = false;
+  gdi_bitblt_blocked_ = false;
+  gdi_blocked_tick_ = 0;
   last_gdi_blocked_ = false;
+  gdi_prev_bgra_valid_ = false;
+  prev_bgra_buf_.clear();
+  capture_warning_.clear();
   last_polled_hcursor_ = nullptr;
   last_applied_hcursor_ = nullptr;
   hcursor_change_pending_ = false;
@@ -1115,32 +1340,94 @@ void DxgiCapturer::release_cpu_pipeline() {
   rotated_bgra_buf_.clear();
 }
 
+bool DxgiCapturer::sync_encoder_preference_without_reinit(
+    const std::string& encoder_pref,
+    const std::string& capture_mode_pref) {
+  const std::string norm = normalize_encoder_preference(encoder_pref);
+  const std::string cap_mode = normalize_capture_mode_preference(capture_mode_pref);
+  if (norm == requested_encoder_pref_ && cap_mode == requested_capture_mode_pref_) {
+    return true;
+  }
+  if (capture_mode_ == CapturePipelineMode::kDxgi && !use_gdi_fallback_) {
+    if (cap_mode != "gdi") {
+      const bool cur_cpu = (requested_encoder_pref_ == "cpu");
+      const bool next_cpu = (norm == "cpu");
+      if (cur_cpu == next_cpu) {
+        requested_encoder_pref_ = norm;
+        requested_capture_mode_pref_ = cap_mode;
+        return true;
+      }
+      return false;
+    }
+    if (!use_cpu_pipeline_) {
+      if (norm.empty() || norm == "gpu:nvidia") {
+        requested_encoder_pref_ = norm;
+        requested_capture_mode_pref_ = cap_mode;
+        return true;
+      }
+      if (norm.rfind("gpu:", 0) == 0) {
+        const std::string target_vendor = norm.substr(4);
+        if (!target_vendor.empty() &&
+            display_adapter_vendor_ == target_vendor &&
+            capture_adapter_vendor_ == target_vendor) {
+          requested_encoder_pref_ = norm;
+          requested_capture_mode_pref_ = cap_mode;
+          return true;
+        }
+      }
+    } else if (is_software_adapter_ && norm == "cpu") {
+      requested_encoder_pref_ = norm;
+      requested_capture_mode_pref_ = cap_mode;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool DxgiCapturer::init(uint32_t stream_w,
                         uint32_t stream_h,
                         bool force_gdi,
                         const wchar_t* preferred_gdi_device,
-                        bool force_cpu_pipeline) {
+                        bool force_cpu_pipeline,
+                        const std::string& target_encoder_pref,
+                        const std::string& target_capture_mode_pref) {
   requested_w_ = stream_w;
   requested_h_ = stream_h;
   requested_force_gdi_ = force_gdi;
   requested_force_cpu_pipeline_ = force_cpu_pipeline;
+  requested_encoder_pref_ = normalize_encoder_preference(target_encoder_pref);
+  requested_capture_mode_pref_ = normalize_capture_mode_preference(target_capture_mode_pref);
   preferred_gdi_device_ = (preferred_gdi_device && *preferred_gdi_device) ? std::wstring(preferred_gdi_device) : std::wstring();
   release_capture_resources();
+  capture_mode_ = CapturePipelineMode::kDxgi;
+  display_adapter_vendor_.clear();
+  capture_adapter_vendor_.clear();
+  capture_warning_.clear();
+  gdi_prev_bgra_valid_ = false;
   has_cached_frame_ = false;
   has_pending_dirty_frame_ = false;
   is_software_adapter_ = false;
   post_unlock_recheck_stage_ = 0;
   post_unlock_confirm_pending_ = false;
   last_desktop_check_at_ = std::chrono::steady_clock::now();
+  last_fullscreen_check_at_ = {};
+  last_gdi_mode_check_at_ = last_desktop_check_at_;
   last_shape_hash_ = 0;
   last_cursor_x_ = -1;
   last_cursor_y_ = -1;
   last_cursor_visible_ = false;
   dxgi_pointer_visible_ = true;
   switch_thread_to_input_desktop(nullptr, &bound_desktop_name_);
+  const bool is_default_desktop = is_default_desktop_name(bound_desktop_name_);
 
   if (force_gdi) {
-    return init_gdi_fallback(nullptr, stream_w, stream_h);
+    if (requested_encoder_pref_.rfind("gpu:", 0) == 0) {
+      return init_gdi_fallback(nullptr, stream_w, stream_h, requested_encoder_pref_.substr(4), CapturePipelineMode::kGdiTargetGpu);
+    }
+    if (requested_encoder_pref_ == "cpu" || requested_force_cpu_pipeline_) {
+      return init_gdi_fallback(nullptr, stream_w, stream_h, "", CapturePipelineMode::kGdiCpu);
+    }
+    return init_gdi_fallback(nullptr, stream_w, stream_h, "", CapturePipelineMode::kDxgi);
   }
 
   ComPtr<IDXGIFactory1> factory;
@@ -1149,9 +1436,15 @@ bool DxgiCapturer::init(uint32_t stream_w,
     return false;
   }
 
+  const std::string target_gpu_vendor =
+      (requested_encoder_pref_.rfind("gpu:", 0) == 0) ? requested_encoder_pref_.substr(4) : std::string();
+  bool has_any_hardware_gpu = false;
+  bool has_target_gpu_adapter = false;
+
   bool has_preferred_rect = false;
   bool has_exact_pref_rect = false;
   DesktopRect preferred_rect{};
+  std::wstring preferred_rect_gdi_dev;
 
   struct CandidateOutput {
     ComPtr<IDXGIAdapter1> adapter;
@@ -1159,6 +1452,7 @@ bool DxgiCapturer::init(uint32_t stream_w,
     ComPtr<IDXGIOutput1> output1;
     DesktopRect rect;
     std::wstring device_name;
+    std::string adapter_vendor;
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     bool is_preferred_gdi = false;
     bool is_primary = false;
@@ -1174,6 +1468,16 @@ bool DxgiCapturer::init(uint32_t stream_w,
 
     DXGI_ADAPTER_DESC1 adesc{};
     adapter->GetDesc1(&adesc);
+    const bool adapter_is_sw = ((adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+    if (!adapter_is_sw) {
+      has_any_hardware_gpu = true;
+    }
+    const std::string adapter_vendor = adapter_is_sw
+                                           ? std::string()
+                                           : classify_dxgi_adapter_vendor(adesc.VendorId, wide_to_utf8_cap(adesc.Description));
+    if (!target_gpu_vendor.empty() && !adapter_is_sw && adapter_vendor == target_gpu_vendor) {
+      has_target_gpu_adapter = true;
+    }
 
     for (UINT out_idx = 0;; ++out_idx) {
       ComPtr<IDXGIOutput> output;
@@ -1214,11 +1518,13 @@ bool DxgiCapturer::init(uint32_t stream_w,
         has_preferred_rect = true;
         has_exact_pref_rect = true;
         preferred_rect = rc;
+        preferred_rect_gdi_dev = desc.DeviceName;
       } else if (!has_preferred_rect || (!has_exact_pref_rect && is_primary)) {
         has_preferred_rect = true;
         preferred_rect = rc;
+        preferred_rect_gdi_dev = desc.DeviceName;
       }
-      candidates.push_back({adapter, output, output1, rc, std::wstring(desc.DeviceName), normalize_dxgi_rotation(desc.Rotation), is_pref_dev, is_primary});
+      candidates.push_back({adapter, output, output1, rc, std::wstring(desc.DeviceName), adapter_vendor, normalize_dxgi_rotation(desc.Rotation), is_pref_dev, is_primary});
     }
   }
 
@@ -1228,6 +1534,55 @@ bool DxgiCapturer::init(uint32_t stream_w,
     }
     return a.is_primary && !b.is_primary;
   });
+
+  CapturePipelineMode desired_mode = CapturePipelineMode::kDxgi;
+  if (!candidates.empty()) {
+    display_adapter_vendor_ = candidates.front().adapter_vendor;
+    desired_mode = resolve_capture_pipeline_mode(
+        requested_encoder_pref_,
+        requested_capture_mode_pref_,
+        is_default_desktop,
+        display_adapter_vendor_,
+        has_target_gpu_adapter,
+        has_any_hardware_gpu);
+    if (desired_mode == CapturePipelineMode::kGdiTargetGpu) {
+      std::printf("[dxgi] output %ls belongs to %s, target encoder is gpu:%s -> offloading capture+VP to target GPU via GDI (zero %s capture)\n",
+                  candidates.front().device_name.c_str(),
+                  display_adapter_vendor_.empty() ? "unknown" : display_adapter_vendor_.c_str(),
+                  target_gpu_vendor.c_str(),
+                  display_adapter_vendor_.empty() ? "display-gpu" : display_adapter_vendor_.c_str());
+      std::fflush(stdout);
+      return init_gdi_fallback(
+          &candidates.front().rect,
+          stream_w,
+          stream_h,
+          target_gpu_vendor,
+          CapturePipelineMode::kGdiTargetGpu,
+          &candidates.front().device_name);
+    }
+    if (desired_mode == CapturePipelineMode::kGdiCpu) {
+      std::printf("[dxgi] target encoder \"%s\" on Default desktop -> offloading capture to pure-CPU GDI\n",
+                  requested_encoder_pref_.c_str());
+      std::fflush(stdout);
+      return init_gdi_fallback(
+          &candidates.front().rect,
+          stream_w,
+          stream_h,
+          "",
+          CapturePipelineMode::kGdiCpu,
+          &candidates.front().device_name);
+    }
+    if (desired_mode == CapturePipelineMode::kDxgiSecureDesktop) {
+      std::printf("[dxgi] secure desktop (%ls) active for encoder \"%s\" -> temporarily using DXGI on %s until unlock\n",
+                  bound_desktop_name_.empty() ? L"Winlogon" : bound_desktop_name_.c_str(),
+                  requested_encoder_pref_.c_str(),
+                  display_adapter_vendor_.empty() ? "display-gpu" : display_adapter_vendor_.c_str());
+      std::fflush(stdout);
+    }
+  }
+
+  const bool effective_force_cpu_pipeline =
+      force_cpu_pipeline && (desired_mode != CapturePipelineMode::kDxgiSecureDesktop);
 
   for (const auto& cand : candidates) {
       DXGI_ADAPTER_DESC1 adesc{};
@@ -1307,6 +1662,9 @@ bool DxgiCapturer::init(uint32_t stream_w,
 
       desktop_rect_ = cand.rect;
       active_gdi_device_ = cand.device_name;
+      display_adapter_vendor_ = cand.adapter_vendor;
+      capture_adapter_vendor_ = is_sw_adapter ? std::string() : cand.adapter_vendor;
+      capture_mode_ = desired_mode;
       capture_w_ = static_cast<uint32_t>(std::max(1, desktop_rect_.width));
       capture_h_ = static_cast<uint32_t>(std::max(1, desktop_rect_.height));
 
@@ -1330,12 +1688,12 @@ bool DxgiCapturer::init(uint32_t stream_w,
       uint32_t target_w = 0, target_h = 0;
       fit_preserving_aspect(capture_w_, capture_h_, stream_w, stream_h, target_w, target_h);
 
-      bool pipeline_ok = !force_cpu_pipeline && !is_sw_adapter &&
+      bool pipeline_ok = !effective_force_cpu_pipeline && !is_sw_adapter &&
                          ((flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) != 0) &&
                          create_video_processor(target_w, target_h);
       if (!pipeline_ok) {
         std::printf("[dxgi] %s -> activating fast CPU BGRA->NV12 pipeline\n",
-                    force_cpu_pipeline
+                    effective_force_cpu_pipeline
                         ? "CPU pipeline requested by encoder setting"
                         : (is_sw_adapter ? "software adapter detected" : "VideoProcessor unavailable"));
         pipeline_ok = create_cpu_pipeline(target_w, target_h, true);
@@ -1348,35 +1706,67 @@ bool DxgiCapturer::init(uint32_t stream_w,
       is_software_adapter_ = is_sw_adapter;
       arm_desktop_transition_tracking();
       if (effective_rotation_ != DXGI_MODE_ROTATION_IDENTITY) {
-        std::printf("[dxgi] capturing output %ux%u (raw %ux%u rot=%d) -> stream %ux%u (%s)\n",
+        std::printf("[dxgi] capturing output %ux%u (raw %ux%u rot=%d) -> stream %ux%u (%s, mode=%s)\n",
                     capture_w_, capture_h_, raw_w_, raw_h_, dxgi_rotation_degrees(effective_rotation_),
                     stream_w_, stream_h_,
-                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy");
+                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy",
+                    capture_mode_tag());
       } else {
-        std::printf("[dxgi] capturing output %ux%u -> stream %ux%u (%s)\n",
+        std::printf("[dxgi] capturing output %ux%u -> stream %ux%u (%s, mode=%s)\n",
                     capture_w_, capture_h_, stream_w_, stream_h_,
-                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy");
+                    use_cpu_pipeline_ ? "DXGI+CPU-NV12" : "D3D11-ZeroCopy",
+                    capture_mode_tag());
       }
       std::fflush(stdout);
       return true;
   }
 
   std::fprintf(stderr, "[dxgi] DuplicateOutput unavailable on all outputs, switching to GDI BitBlt capture\n");
-  return init_gdi_fallback(has_preferred_rect ? &preferred_rect : nullptr, stream_w, stream_h);
+  const CapturePipelineMode fb_mode =
+      resolve_capture_pipeline_mode(
+          requested_encoder_pref_,
+          requested_capture_mode_pref_,
+          is_default_desktop,
+          display_adapter_vendor_,
+          has_target_gpu_adapter,
+          has_any_hardware_gpu);
+  return init_gdi_fallback(
+      has_preferred_rect ? &preferred_rect : nullptr,
+      stream_w,
+      stream_h,
+      (fb_mode == CapturePipelineMode::kGdiTargetGpu) ? target_gpu_vendor : std::string(),
+      fb_mode,
+      preferred_rect_gdi_dev.empty() ? nullptr : &preferred_rect_gdi_dev);
 }
 
-bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t stream_w, uint32_t stream_h) {
+bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect,
+                                     uint32_t stream_w,
+                                     uint32_t stream_h,
+                                     const std::string& gdi_target_vendor,
+                                     CapturePipelineMode mode,
+                                     const std::wstring* resolved_gdi_device) {
   switch_thread_to_input_desktop(nullptr, &bound_desktop_name_);
-  active_gdi_device_ = preferred_gdi_device_;
+  if (resolved_gdi_device && !resolved_gdi_device->empty()) {
+    active_gdi_device_ = *resolved_gdi_device;
+  } else if (!preferred_gdi_device_.empty()) {
+    active_gdi_device_ = preferred_gdi_device_;
+  } else {
+    active_gdi_device_ = find_primary_gdi_device_name();
+  }
+  capture_adapter_vendor_.clear();
+  capture_warning_.clear();
+  gdi_prev_bgra_valid_ = false;
+  prev_bgra_buf_.clear();
 
   if (preferred_rect && preferred_rect->width > 0 && preferred_rect->height > 0) {
     desktop_rect_ = *preferred_rect;
   } else {
     bool resolved_pref = false;
-    if (!preferred_gdi_device_.empty()) {
+    const std::wstring& lookup_dev = !preferred_gdi_device_.empty() ? preferred_gdi_device_ : active_gdi_device_;
+    if (!lookup_dev.empty()) {
       DEVMODEW dm{};
       dm.dmSize = sizeof(dm);
-      if (::EnumDisplaySettingsW(preferred_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+      if (::EnumDisplaySettingsW(lookup_dev.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
           dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
         desktop_rect_ = {dm.dmPosition.x, dm.dmPosition.y, static_cast<int>(dm.dmPelsWidth), static_cast<int>(dm.dmPelsHeight)};
         resolved_pref = true;
@@ -1402,22 +1792,53 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
   uint32_t target_w = 0, target_h = 0;
   fit_preserving_aspect(capture_w_, capture_h_, stream_w, stream_h, target_w, target_h);
 
+  const bool want_pure_cpu = (mode == CapturePipelineMode::kGdiCpu) || requested_force_cpu_pipeline_;
   bool gpu_vp_ok = false;
-  if (!requested_force_cpu_pipeline_) {
+  if (!want_pure_cpu) {
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL chosen{};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT hr = ::D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        flags,
-        levels,
-        static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
-        D3D11_SDK_VERSION,
-        &device_,
-        &chosen,
-        &ctx_);
+    HRESULT hr = E_FAIL;
+    if (!gdi_target_vendor.empty()) {
+      ComPtr<IDXGIAdapter1> target_adapter;
+      std::string adapter_desc;
+      if (find_dxgi_hardware_adapter_by_vendor(gdi_target_vendor, target_adapter, &adapter_desc) && target_adapter) {
+        hr = ::D3D11CreateDevice(
+            target_adapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            flags,
+            levels,
+            static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+            D3D11_SDK_VERSION,
+            &device_,
+            &chosen,
+            &ctx_);
+        if (FAILED(hr)) {
+          std::fprintf(stderr, "[gdi-offload] target GPU (%s / %s) D3D11CreateDevice failed (0x%08lX), using pure-CPU NV12\n",
+                       gdi_target_vendor.c_str(), adapter_desc.c_str(), static_cast<unsigned long>(hr));
+        }
+      } else {
+        std::fprintf(stderr, "[gdi-offload] target GPU adapter (%s) not found, using pure-CPU NV12\n",
+                     gdi_target_vendor.c_str());
+      }
+    } else {
+      hr = ::D3D11CreateDevice(
+          nullptr,
+          D3D_DRIVER_TYPE_HARDWARE,
+          nullptr,
+          flags,
+          levels,
+          static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+          D3D11_SDK_VERSION,
+          &device_,
+          &chosen,
+          &ctx_);
+      if (FAILED(hr)) {
+        std::fprintf(stderr, "[gdi-fallback] hardware D3D11 unavailable (0x%08lX), using pure-CPU capture\n",
+                     static_cast<unsigned long>(hr));
+      }
+    }
     if (SUCCEEDED(hr) && device_ && ctx_) {
       ComPtr<ID3D10Multithread> mt;
       if (SUCCEEDED(device_.As(&mt))) {
@@ -1441,10 +1862,10 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
       if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &last_bgra_tex_)) &&
           create_video_processor(target_w, target_h)) {
         gpu_vp_ok = true;
+        capture_adapter_vendor_ = !gdi_target_vendor.empty()
+                                      ? gdi_target_vendor
+                                      : query_adapter_vendor_for_d3d11_device(device_.Get());
       }
-    } else {
-      std::fprintf(stderr, "[gdi-fallback] hardware D3D11 unavailable (0x%08lX), using pure-CPU capture\n",
-                   static_cast<unsigned long>(hr));
     }
   }
 
@@ -1459,15 +1880,20 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
     last_bgra_tex_.Reset();
     ctx_.Reset();
     device_.Reset();
+    capture_adapter_vendor_.clear();
     if (!create_cpu_pipeline(target_w, target_h, false)) {
       return false;
     }
+    capture_mode_ = CapturePipelineMode::kGdiCpu;
+  } else {
+    capture_mode_ = CapturePipelineMode::kGdiTargetGpu;
   }
 
-  gdi_screen_dc_ = ::GetDC(nullptr);
-  if (!gdi_screen_dc_) return false;
-  gdi_mem_dc_ = ::CreateCompatibleDC(gdi_screen_dc_);
-  if (!gdi_mem_dc_) {
+  HDC init_screen_dc = ::GetDC(nullptr);
+  if (!init_screen_dc) return false;
+  HDC init_mem_dc = ::CreateCompatibleDC(init_screen_dc);
+  if (!init_mem_dc) {
+    ::ReleaseDC(nullptr, init_screen_dc);
     release_gdi_fallback();
     return false;
   }
@@ -1479,30 +1905,289 @@ bool DxgiCapturer::init_gdi_fallback(const DesktopRect* preferred_rect, uint32_t
   bmi.bmiHeader.biPlanes = 1;
   bmi.bmiHeader.biBitCount = 32;
   bmi.bmiHeader.biCompression = BI_RGB;
-  void* bits = nullptr;
-  gdi_dib_ = ::CreateDIBSection(gdi_mem_dc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-  if (!gdi_dib_ || !bits) {
-    release_gdi_fallback();
-    return false;
+  for (int i = 0; i < kGdiSlots; ++i) {
+    void* bits = nullptr;
+    gdi_dibs_[i] = ::CreateDIBSection(init_mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!gdi_dibs_[i] || !bits) {
+      ::DeleteDC(init_mem_dc);
+      ::ReleaseDC(nullptr, init_screen_dc);
+      release_gdi_fallback();
+      return false;
+    }
+    gdi_bits_slots_[i] = static_cast<uint8_t*>(bits);
   }
-  gdi_bits_ = static_cast<uint8_t*>(bits);
-  gdi_old_obj_ = ::SelectObject(gdi_mem_dc_, gdi_dib_);
-  use_gdi_fallback_ = true;
-  arm_desktop_transition_tracking();
 
-  std::printf("[gdi-fallback] capturing desktop %ux%u -> stream %ux%u (%s)\n",
+  // Prime slot 0 synchronously before spawning the background GDI producer thread so the
+  // initial frame is ready immediately (including one-shot tests and instant first IDR).
+  {
+    HGDIOBJ old0 = ::SelectObject(init_mem_dc, gdi_dibs_[0]);
+    const BOOL init_ok = ::BitBlt(
+        init_mem_dc,
+        0,
+        0,
+        static_cast<int>(capture_w_),
+        static_cast<int>(capture_h_),
+        init_screen_dc,
+        desktop_rect_.left,
+        desktop_rect_.top,
+        SRCCOPY);
+    ::SelectObject(init_mem_dc, old0);
+    if (init_ok) {
+      gdi_latest_slot_ = 0;
+      gdi_latest_seq_ = 1;
+      gdi_consumed_seq_ = 0;
+      gdi_thread_blocked_ = false;
+    } else {
+      gdi_latest_slot_ = 0;
+      gdi_latest_seq_ = 0;
+      gdi_consumed_seq_ = 0;
+    }
+  }
+  ::DeleteDC(init_mem_dc);
+  ::ReleaseDC(nullptr, init_screen_dc);
+
+  use_gdi_fallback_ = true;
+  gdi_stop_ = false;
+  gdi_reading_slot_ = -1;
+  gdi_secure_desktop_detected_ = false;
+  last_gdi_mode_check_at_ = std::chrono::steady_clock::now();
+  arm_desktop_transition_tracking();
+  update_gdi_capture_warning_if_due(true);
+  gdi_thread_ = std::thread([this]() { gdi_capture_thread_loop(); });
+
+  std::printf("[gdi-fallback] capturing desktop %ux%u -> stream %ux%u (%s, target=%s, mode=%s, async_3buf)\n",
               capture_w_, capture_h_, stream_w_, stream_h_,
-              use_cpu_pipeline_ ? "Pure-CPU-NV12" : "D3D11-VideoProcessor");
+              use_cpu_pipeline_ ? "Pure-CPU-NV12" : "D3D11-VideoProcessor",
+              capture_adapter_vendor_.empty() ? "cpu" : capture_adapter_vendor_.c_str(),
+              capture_mode_tag());
   std::fflush(stdout);
   return true;
 }
 
-int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached, CursorUpdate* cursor_out, bool render_nv12) {
-  switch_thread_to_input_desktop(&gdi_screen_dc_);
-  if (!gdi_screen_dc_) {
-    gdi_screen_dc_ = ::GetDC(nullptr);
+void DxgiCapturer::gdi_capture_thread_loop() {
+  ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  HDC screen_dc = ::GetDC(nullptr);
+  HDC mem_dc = screen_dc ? ::CreateCompatibleDC(screen_dc) : nullptr;
+  HGDIOBJ old_obj = nullptr;
+  bool selected_once = false;
+  int idle_streak = 0;
+  int local_blocked_tick = 0;
+  const size_t bgra_bytes = static_cast<size_t>(capture_w_) * capture_h_ * 4U;
+
+  auto paint_lock_banner_into_slot = [&](int slot) {
+    if (!mem_dc || slot < 0 || slot >= kGdiSlots || !gdi_dibs_[slot]) return;
+    HGDIOBJ prev = ::SelectObject(mem_dc, gdi_dibs_[slot]);
+    if (!selected_once) {
+      old_obj = prev;
+      selected_once = true;
+    }
+    RECT full_rc{0, 0, static_cast<LONG>(capture_w_), static_cast<LONG>(capture_h_)};
+    HBRUSH bg = ::CreateSolidBrush(RGB(18, 24, 38));
+    ::FillRect(mem_dc, &full_rc, bg);
+    ::DeleteObject(bg);
+
+    ::SetBkMode(mem_dc, TRANSPARENT);
+    ::SetTextColor(mem_dc, RGB(226, 232, 240));
+    HFONT font = ::CreateFontW(
+        static_cast<int>(std::max<uint32_t>(28, capture_h_ / 28)),
+        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    HGDIOBJ old_font = font ? ::SelectObject(mem_dc, font) : nullptr;
+    const wchar_t* msg =
+        L"Windows 当前处于锁屏或 UAC 安全桌面 (E_ACCESSDENIED)\n"
+        L"请在电脑端解锁屏幕，解锁后串流画面将自动恢复";
+    RECT text_rc{0, 0, static_cast<LONG>(capture_w_) - 120, static_cast<LONG>(capture_h_)};
+    int th = ::DrawTextW(mem_dc, msg, -1, &text_rc, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+    RECT draw_rc{
+        60,
+        std::max<LONG>(0, (static_cast<LONG>(capture_h_) - th) / 2),
+        static_cast<LONG>(capture_w_) - 60,
+        static_cast<LONG>(capture_h_)};
+    ::DrawTextW(mem_dc, msg, -1, &draw_rc, DT_CENTER | DT_WORDBREAK);
+    if (old_font) ::SelectObject(mem_dc, old_font);
+    if (font) ::DeleteObject(font);
+  };
+
+  for (;;) {
+    int write_slot = -1;
+    int latest_slot_snap = 0;
+    uint64_t latest_seq_snap = 0;
+    {
+      std::unique_lock<std::mutex> lk(gdi_mu_);
+      if (gdi_stop_) break;
+      for (int s = 0; s < kGdiSlots; ++s) {
+        if (s != gdi_latest_slot_ && s != gdi_reading_slot_) {
+          write_slot = s;
+          break;
+        }
+      }
+      latest_slot_snap = gdi_latest_slot_;
+      latest_seq_snap = gdi_latest_seq_;
+    }
+    if (write_slot < 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+
+    switch_thread_to_input_desktop(&screen_dc);
+    if (!screen_dc) {
+      screen_dc = ::GetDC(nullptr);
+    }
+    if (screen_dc && !mem_dc) {
+      mem_dc = ::CreateCompatibleDC(screen_dc);
+      selected_once = false;
+      old_obj = nullptr;
+    }
+    if (!screen_dc || !mem_dc) {
+      std::unique_lock<std::mutex> lk(gdi_mu_);
+      gdi_cv_.wait_for(lk, std::chrono::milliseconds(20), [&]() { return gdi_stop_; });
+      if (gdi_stop_) break;
+      continue;
+    }
+
+    HGDIOBJ prev = ::SelectObject(mem_dc, gdi_dibs_[write_slot]);
+    if (!selected_once) {
+      old_obj = prev;
+      selected_once = true;
+    }
+
+    const BOOL blt_ok = ::BitBlt(
+        mem_dc,
+        0,
+        0,
+        static_cast<int>(capture_w_),
+        static_cast<int>(capture_h_),
+        screen_dc,
+        desktop_rect_.left,
+        desktop_rect_.top,
+        SRCCOPY);
+    if (!blt_ok) {
+      const DWORD err = ::GetLastError();
+      if (!requested_force_gdi_ && requested_capture_mode_pref_ == "gdi" && !requested_encoder_pref_.empty()) {
+        const std::wstring active_desk = query_active_input_desktop_name();
+        if (!active_desk.empty() && !is_default_desktop_name(active_desk)) {
+          {
+            std::lock_guard<std::mutex> lk(gdi_mu_);
+            gdi_secure_desktop_detected_ = true;
+          }
+          gdi_cv_.notify_one();
+          std::unique_lock<std::mutex> lk(gdi_mu_);
+          gdi_cv_.wait_for(lk, std::chrono::milliseconds(20), [&]() { return gdi_stop_; });
+          if (gdi_stop_) break;
+          continue;
+        }
+      }
+      ::ReleaseDC(nullptr, screen_dc);
+      screen_dc = ::GetDC(nullptr);
+      if ((local_blocked_tick++ % 15) == 0 || latest_seq_snap == 0) {
+        paint_lock_banner_into_slot(write_slot);
+        std::lock_guard<std::mutex> lk(gdi_mu_);
+        if (!gdi_thread_blocked_) {
+          std::fprintf(stderr,
+                       "[gdi-fallback] BitBlt blocked (err=%lu) - Windows is likely on Lock Screen / UAC (Winlogon)\n",
+                       static_cast<unsigned long>(err));
+        }
+        gdi_thread_blocked_ = true;
+        gdi_latest_slot_ = write_slot;
+        ++gdi_latest_seq_;
+        gdi_cv_.notify_one();
+      }
+      std::unique_lock<std::mutex> lk(gdi_mu_);
+      gdi_cv_.wait_for(lk, std::chrono::milliseconds(30), [&]() { return gdi_stop_; });
+      if (gdi_stop_) break;
+      continue;
+    }
+
+    local_blocked_tick = 0;
+    const bool was_blocked = gdi_thread_blocked_;
+    const bool changed =
+        (latest_seq_snap == 0) ||
+        was_blocked ||
+        bgra_buffers_differ_fast(
+            gdi_bits_slots_[write_slot],
+            gdi_bits_slots_[latest_slot_snap],
+            bgra_bytes);
+    if (changed) {
+      idle_streak = 0;
+      std::lock_guard<std::mutex> lk(gdi_mu_);
+      if (was_blocked) {
+        std::fprintf(stderr, "[gdi-fallback] desktop unlocked, BitBlt resumed\n");
+      }
+      gdi_thread_blocked_ = false;
+      gdi_secure_desktop_detected_ = false;
+      gdi_latest_slot_ = write_slot;
+      ++gdi_latest_seq_;
+      gdi_cv_.notify_one();
+    } else {
+      ++idle_streak;
+      if (idle_streak >= 4) {
+        std::unique_lock<std::mutex> lk(gdi_mu_);
+        gdi_cv_.wait_for(lk, std::chrono::milliseconds(30), [&]() { return gdi_stop_; });
+        if (gdi_stop_) break;
+      }
+    }
   }
-  if (!gdi_screen_dc_ || !gdi_mem_dc_ || !gdi_bits_) return -1;
+
+  if (mem_dc) {
+    if (selected_once && old_obj) {
+      ::SelectObject(mem_dc, old_obj);
+    }
+    ::DeleteDC(mem_dc);
+  }
+  if (screen_dc) {
+    ::ReleaseDC(nullptr, screen_dc);
+  }
+}
+
+void DxgiCapturer::update_gdi_capture_warning_if_due(bool force) {
+  if (!use_gdi_fallback_) {
+    capture_warning_.clear();
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && last_fullscreen_check_at_.time_since_epoch().count() != 0 &&
+      (now - last_fullscreen_check_at_) < std::chrono::milliseconds(500)) {
+    return;
+  }
+  last_fullscreen_check_at_ = now;
+  if (gdi_bitblt_blocked_) {
+    capture_warning_ = "gdi_blocked";
+    return;
+  }
+  if (is_exclusive_fullscreen_on_rect(desktop_rect_)) {
+    if (capture_warning_ != "exclusive_fullscreen") {
+      std::fprintf(stderr, "[gdi-offload] detected D3D exclusive fullscreen on captured display (%dx%d)\n",
+                   desktop_rect_.width, desktop_rect_.height);
+    }
+    capture_warning_ = "exclusive_fullscreen";
+  } else {
+    if (!capture_warning_.empty()) {
+      std::printf("[gdi-offload] exclusive fullscreen warning cleared\n");
+      std::fflush(stdout);
+    }
+    capture_warning_.clear();
+  }
+}
+
+int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached, CursorUpdate* cursor_out, bool render_nv12) {
+  {
+    const auto now_mode = std::chrono::steady_clock::now();
+    if (!active_gdi_device_.empty() &&
+        (now_mode - last_gdi_mode_check_at_) >= std::chrono::milliseconds(1000)) {
+      last_gdi_mode_check_at_ = now_mode;
+      DEVMODEW dm{};
+      dm.dmSize = sizeof(dm);
+      if (::EnumDisplaySettingsW(active_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+          dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 &&
+          (dm.dmPelsWidth != capture_w_ ||
+           dm.dmPelsHeight != capture_h_ ||
+           dm.dmPosition.x != desktop_rect_.left ||
+           dm.dmPosition.y != desktop_rect_.top)) {
+        reinit_for_mode_change("GDI display resolution or position changed");
+        return is_ready() ? 0 : -1;
+      }
+    }
+  }
 
   if (cursor_out) {
     CURSORINFO ci{};
@@ -1536,78 +2221,62 @@ int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached
 
   if (!render_nv12 && has_cached_frame_) {
     if (timeout_ms > 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 4U)));
+      std::unique_lock<std::mutex> lk(gdi_mu_);
+      gdi_cv_.wait_for(lk, std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 2U)), [&]() {
+        return gdi_stop_ || gdi_secure_desktop_detected_ || (gdi_latest_seq_ != gdi_consumed_seq_);
+      });
     }
     return 0;
   }
 
-  bool rendered_lock_banner = false;
-  if (!::BitBlt(gdi_mem_dc_,
-                0,
-                0,
-                static_cast<int>(capture_w_),
-                static_cast<int>(capture_h_),
-                gdi_screen_dc_,
-                desktop_rect_.left,
-                desktop_rect_.top,
-                SRCCOPY | CAPTUREBLT)) {
-    DWORD err = ::GetLastError();
-    if (!gdi_bitblt_blocked_) {
-      gdi_bitblt_blocked_ = true;
-      std::fprintf(stderr,
-                   "[gdi-fallback] BitBlt blocked (err=%lu) - Windows is likely on Lock Screen / UAC (Winlogon)\n",
-                   static_cast<unsigned long>(err));
+  const uint8_t* src_bits = nullptr;
+  bool blocked_now = false;
+  bool secure_desk_hit = false;
+  {
+    std::unique_lock<std::mutex> lk(gdi_mu_);
+    if (!gdi_secure_desktop_detected_ &&
+        gdi_latest_seq_ == gdi_consumed_seq_ &&
+        !(force_reuse_cached && has_cached_frame_) &&
+        timeout_ms > 0) {
+      gdi_cv_.wait_for(lk, std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 4U)), [&]() {
+        return gdi_stop_ || gdi_secure_desktop_detected_ || (gdi_latest_seq_ != gdi_consumed_seq_);
+      });
     }
-    ::ReleaseDC(nullptr, gdi_screen_dc_);
-    gdi_screen_dc_ = ::GetDC(nullptr);
-
-    // Paint a clear dark status banner at ~2fps so the client shows why desktop is hidden
-    // instead of remaining stuck on a blank black screen while locked.
-    if ((gdi_blocked_tick_++ % 15) != 0 && has_cached_frame_) {
-      if (force_reuse_cached && (!use_cpu_pipeline_ || cpu_nv12_valid_)) {
-        return 1;
-      }
-      if (timeout_ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(timeout_ms, 4U)));
-      }
-      return 0;
+    if (gdi_secure_desktop_detected_) {
+      secure_desk_hit = true;
+    } else if (gdi_latest_seq_ != gdi_consumed_seq_) {
+      gdi_reading_slot_ = gdi_latest_slot_;
+      gdi_consumed_seq_ = gdi_latest_seq_;
+      src_bits = gdi_bits_slots_[gdi_reading_slot_];
+      blocked_now = gdi_thread_blocked_;
     }
-    RECT full_rc{0, 0, static_cast<LONG>(capture_w_), static_cast<LONG>(capture_h_)};
-    HBRUSH bg = ::CreateSolidBrush(RGB(18, 24, 38));
-    ::FillRect(gdi_mem_dc_, &full_rc, bg);
-    ::DeleteObject(bg);
-
-    ::SetBkMode(gdi_mem_dc_, TRANSPARENT);
-    ::SetTextColor(gdi_mem_dc_, RGB(226, 232, 240));
-    HFONT font = ::CreateFontW(
-        static_cast<int>(std::max<uint32_t>(28, capture_h_ / 28)),
-        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    HGDIOBJ old_font = font ? ::SelectObject(gdi_mem_dc_, font) : nullptr;
-    const wchar_t* msg =
-        L"Windows 当前处于锁屏或 UAC 安全桌面 (E_ACCESSDENIED)\n"
-        L"请在电脑端解锁屏幕，解锁后串流画面将自动恢复";
-    RECT text_rc{0, 0, static_cast<LONG>(capture_w_) - 120, static_cast<LONG>(capture_h_)};
-    int th = ::DrawTextW(gdi_mem_dc_, msg, -1, &text_rc, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
-    RECT draw_rc{
-        60,
-        std::max<LONG>(0, (static_cast<LONG>(capture_h_) - th) / 2),
-        static_cast<LONG>(capture_w_) - 60,
-        static_cast<LONG>(capture_h_)};
-    ::DrawTextW(gdi_mem_dc_, msg, -1, &draw_rc, DT_CENTER | DT_WORDBREAK);
-    if (old_font) ::SelectObject(gdi_mem_dc_, old_font);
-    if (font) ::DeleteObject(font);
-    rendered_lock_banner = true;
-  } else if (gdi_bitblt_blocked_) {
-    gdi_bitblt_blocked_ = false;
-    gdi_blocked_tick_ = 0;
-    std::fprintf(stderr, "[gdi-fallback] desktop unlocked, BitBlt resumed\n");
   }
 
+  if (secure_desk_hit) {
+    const std::wstring active_desk = query_active_input_desktop_name();
+    if (!active_desk.empty() && !is_default_desktop_name(active_desk)) {
+      reinit_for_desktop_transition(L"GDI BitBlt blocked on secure desktop", active_desk);
+      return is_ready() ? 0 : -1;
+    }
+  }
+
+  if (!src_bits) {
+    update_gdi_capture_warning_if_due(false);
+    if (force_reuse_cached && has_cached_frame_ && (!use_cpu_pipeline_ || cpu_nv12_valid_)) {
+      has_pending_dirty_frame_ = false;
+      return 1;
+    }
+    return 0;
+  }
+
+  const bool blocked_changed = (gdi_bitblt_blocked_ != blocked_now);
+  gdi_bitblt_blocked_ = blocked_now;
+  update_gdi_capture_warning_if_due(false);
+
   if (use_cpu_pipeline_) {
-    const bool force_full = (last_gdi_blocked_ != gdi_bitblt_blocked_) || rendered_lock_banner || !cpu_nv12_valid_;
+    const bool force_full = blocked_changed || (last_gdi_blocked_ != gdi_bitblt_blocked_) || !cpu_nv12_valid_;
     last_gdi_blocked_ = gdi_bitblt_blocked_;
-    const bool changed = convert_bgra_to_cpu_nv12(gdi_bits_, capture_w_ * 4, !force_full);
+    const bool changed = convert_bgra_to_cpu_nv12(src_bits, capture_w_ * 4, !force_full);
     has_cached_frame_ = true;
     has_pending_dirty_frame_ = false;
     if (!changed && !force_reuse_cached) {
@@ -1616,7 +2285,8 @@ int DxgiCapturer::acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached
     return 1;
   }
 
-  ctx_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, gdi_bits_, capture_w_ * 4, 0);
+  last_gdi_blocked_ = gdi_bitblt_blocked_;
+  ctx_->UpdateSubresource(last_bgra_tex_.Get(), 0, nullptr, src_bits, capture_w_ * 4, 0);
   has_cached_frame_ = true;
   has_pending_dirty_frame_ = false;
 
@@ -1731,7 +2401,9 @@ bool DxgiCapturer::reinit_for_mode_change(const char* reason) {
               reinit_h,
               requested_force_gdi_,
               preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str(),
-              requested_force_cpu_pipeline_);
+              requested_force_cpu_pipeline_,
+              requested_encoder_pref_,
+              requested_capture_mode_pref_);
 }
 
 bool DxgiCapturer::adapt_pre_rotated_texture_shape(uint32_t tex_w, uint32_t tex_h) {
@@ -1878,6 +2550,7 @@ bool DxgiCapturer::create_video_processor(uint32_t stream_w, uint32_t stream_h) 
   out_cs.YCbCr_Matrix = 1;   // BT.709
   out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
   video_ctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
+  gdi_prev_bgra_valid_ = false;
   ++capture_generation_;
   return true;
 }
@@ -2129,7 +2802,9 @@ bool DxgiCapturer::reinit_for_desktop_transition(const wchar_t* reason, const st
       reinit_h,
       requested_force_gdi_,
       preferred_gdi_device_.empty() ? nullptr : preferred_gdi_device_.c_str(),
-      requested_force_cpu_pipeline_);
+      requested_force_cpu_pipeline_,
+      requested_encoder_pref_,
+      requested_capture_mode_pref_);
   const auto now = std::chrono::steady_clock::now();
   if (!active_desktop.empty() &&
       _wcsicmp(bound_desktop_name_.c_str(), prev_bound.c_str()) == 0 &&
@@ -2150,7 +2825,9 @@ bool DxgiCapturer::check_desktop_transition_or_stale(bool force_check) {
   last_desktop_check_at_ = now;
 
   const std::wstring active_desktop = query_active_input_desktop_name();
-  if (should_reinit_for_desktop_change(bound_desktop_name_, active_desktop, use_gdi_fallback_, requested_force_gdi_)) {
+  const bool offload_gdi_policy = (requested_capture_mode_pref_ == "gdi") && !requested_encoder_pref_.empty();
+  if (should_reinit_for_desktop_change(
+          bound_desktop_name_, active_desktop, use_gdi_fallback_, requested_force_gdi_, offload_gdi_policy)) {
     reinit_for_desktop_transition(L"active input desktop changed", active_desktop);
     return true;
   }
@@ -3753,9 +4430,27 @@ int DxgiCapturer::run_cpu_pipeline_self_test() {
         !should_reinit_for_desktop_change(L"Winlogon", L"Default", true, false) ||
         !should_reinit_for_desktop_change(L"", L"Default", false, false) ||
         should_reinit_for_desktop_change(L"Winlogon", L"Default", true, true) ||
+        !should_reinit_for_desktop_change(L"Default", L"Winlogon", true, true, true) ||
+        !should_reinit_for_desktop_change(L"Winlogon", L"Default", false, false, true) ||
         should_reinit_for_desktop_change(L"Default", L"default", false, false) ||
         should_reinit_for_desktop_change(L"Winlogon", L"", false, false)) {
       std::fprintf(stderr, "[cpu-test] FAILED: desktop transition predicate\n");
+      return 1;
+    }
+
+    if (resolve_capture_pipeline_mode("", "", true, "nvidia", true) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("cpu", "", true, "nvidia", false) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("gpu:intel", "", true, "nvidia", true) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("", "gdi", true, "nvidia", true) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("cpu", "gdi", true, "nvidia", false) != CapturePipelineMode::kGdiCpu ||
+        resolve_capture_pipeline_mode("cpu", "gdi", true, "", false, false) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("cpu", "gdi", false, "nvidia", false) != CapturePipelineMode::kDxgiSecureDesktop ||
+        resolve_capture_pipeline_mode("gpu:nvidia", "gdi", true, "nvidia", true) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("gpu:nvidia", "gdi", true, "intel", true) != CapturePipelineMode::kDxgi ||
+        resolve_capture_pipeline_mode("gpu:intel", "gdi", true, "nvidia", true) != CapturePipelineMode::kGdiTargetGpu ||
+        resolve_capture_pipeline_mode("gpu:intel", "gdi", false, "nvidia", true) != CapturePipelineMode::kDxgiSecureDesktop ||
+        resolve_capture_pipeline_mode("gpu:amd", "gdi", true, "nvidia", false) != CapturePipelineMode::kGdiCpu) {
+      std::fprintf(stderr, "[cpu-test] FAILED: resolve_capture_pipeline_mode\n");
       return 1;
     }
 
@@ -3766,6 +4461,17 @@ int DxgiCapturer::run_cpu_pipeline_self_test() {
       buf_a[i + 0] = 40; buf_a[i + 1] = 80; buf_a[i + 2] = 160; buf_a[i + 3] = 0x00;
       buf_b[i + 0] = 40; buf_b[i + 1] = 80; buf_b[i + 2] = 160; buf_b[i + 3] = 0xFF;
     }
+    std::vector<uint8_t> buf_a_copy = buf_a;
+    if (bgra_buffers_differ_fast(buf_a.data(), buf_a_copy.data(), buf_a.size())) {
+      std::fprintf(stderr, "[cpu-test] FAILED: identical buffers reported as differing\n");
+      return 1;
+    }
+    buf_a_copy[buf_a_copy.size() - 3] ^= 0x01;
+    if (!bgra_buffers_differ_fast(buf_a.data(), buf_a_copy.data(), buf_a.size())) {
+      std::fprintf(stderr, "[cpu-test] FAILED: tail byte diff not detected by bgra_buffers_differ_fast\n");
+      return 1;
+    }
+
     if (compute_bgra_rgb_divergence_pct(buf_a.data(), tw * 4, buf_b.data(), tw * 4, tw, th, 8) != 0.0) {
       std::fprintf(stderr, "[cpu-test] FAILED: identical RGB with differing alpha must yield 0%% divergence\n");
       return 1;
@@ -3878,6 +4584,53 @@ bool DxgiCapturer::copy_nv12_to_cpu(std::vector<uint8_t>& out_buf) {
                 stream_w_);
   }
 
+  ctx_->Unmap(nv12_staging_.Get(), 0);
+  return true;
+}
+
+bool DxgiCapturer::copy_nv12_to_mapped_surface(uint8_t* dst_y, uint8_t* dst_uv, uint32_t dst_pitch) {
+  if (!dst_y || !dst_uv || dst_pitch < stream_w_ || stream_w_ == 0 || stream_h_ == 0) {
+    return false;
+  }
+  const uint32_t uv_h = stream_h_ / 2;
+  if (use_cpu_pipeline_) {
+    const size_t expected = static_cast<size_t>(stream_w_) * stream_h_ * 3 / 2;
+    if (!cpu_nv12_valid_ || cpu_nv12_buf_.size() != expected) {
+      return false;
+    }
+    const uint8_t* src_y = cpu_nv12_buf_.data();
+    for (uint32_t row = 0; row < stream_h_; ++row) {
+      std::memcpy(dst_y + static_cast<size_t>(row) * dst_pitch,
+                  src_y + static_cast<size_t>(row) * stream_w_,
+                  stream_w_);
+    }
+    const uint8_t* src_uv = src_y + static_cast<size_t>(stream_w_) * stream_h_;
+    for (uint32_t row = 0; row < uv_h; ++row) {
+      std::memcpy(dst_uv + static_cast<size_t>(row) * dst_pitch,
+                  src_uv + static_cast<size_t>(row) * stream_w_,
+                  stream_w_);
+    }
+    return true;
+  }
+  if (!nv12_tex_ || !nv12_staging_ || !ctx_) return false;
+  ctx_->CopyResource(nv12_staging_.Get(), nv12_tex_.Get());
+
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(ctx_->Map(nv12_staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+    return false;
+  }
+  const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
+  for (uint32_t row = 0; row < stream_h_; ++row) {
+    std::memcpy(dst_y + static_cast<size_t>(row) * dst_pitch,
+                src + static_cast<size_t>(row) * mapped.RowPitch,
+                stream_w_);
+  }
+  const uint8_t* uv_src = src + static_cast<size_t>(stream_h_) * mapped.RowPitch;
+  for (uint32_t row = 0; row < uv_h; ++row) {
+    std::memcpy(dst_uv + static_cast<size_t>(row) * dst_pitch,
+                uv_src + static_cast<size_t>(row) * mapped.RowPitch,
+                stream_w_);
+  }
   ctx_->Unmap(nv12_staging_.Get(), 0);
   return true;
 }

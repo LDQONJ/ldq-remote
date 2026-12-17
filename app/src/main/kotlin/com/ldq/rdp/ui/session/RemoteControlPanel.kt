@@ -70,10 +70,12 @@ import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.buildVideoCaptureModeOptions
 import com.ldq.rdp.model.buildVideoEncoderOptions
 import com.ldq.rdp.model.expandRelayPoolIds
 import com.ldq.rdp.model.matchRelayPoolIdsForProfile
 import com.ldq.rdp.model.normalizePortForwardRules
+import com.ldq.rdp.model.normalizeVideoCaptureModePreference
 import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.model.resolveVideoEncoderSubtitle
@@ -140,6 +142,7 @@ internal fun hasDeferredControlPanelChanges(
   pendingCodecMode: CodecMode,
   physicalDisplayOverrideChanged: Boolean = false,
   pendingVideoEncoder: String = "",
+  pendingVideoCaptureMode: String = profile.videoCaptureMode,
   pendingPreferHevc: Boolean = profile.preferHevc,
 ): Boolean = needReconnect ||
   liveResolutionMismatch ||
@@ -156,7 +159,8 @@ internal fun hasDeferredControlPanelChanges(
   pendingAutoUnlockWindows != profile.autoUnlockWindows ||
   pendingUnlockPassword != profile.unlockPassword ||
   pendingCodecMode != profile.codecMode ||
-  normalizeVideoEncoderPreference(pendingVideoEncoder) != normalizeVideoEncoderPreference(profile.videoEncoder)
+  normalizeVideoEncoderPreference(pendingVideoEncoder) != normalizeVideoEncoderPreference(profile.videoEncoder) ||
+  normalizeVideoCaptureModePreference(pendingVideoCaptureMode) != normalizeVideoCaptureModePreference(profile.videoCaptureMode)
 
 internal enum class ControlPanelPage(val title: String) {
   HOME("控制面板"),
@@ -396,6 +400,9 @@ internal fun RemoteSessionControlPanelCard(
   var pendingVideoEncoder by remember(profile.id, profile.videoEncoder) {
     mutableStateOf(normalizeVideoEncoderPreference(profile.videoEncoder))
   }
+  var pendingVideoCaptureMode by remember(profile.id, profile.videoCaptureMode) {
+    mutableStateOf(normalizeVideoCaptureModePreference(profile.videoCaptureMode))
+  }
   var pendingTransportMode by remember(profile.sessionProtocol, profile.transportMode) {
     mutableStateOf(
       if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && profile.transportMode == TransportMode.DIRECT_TCP) {
@@ -571,6 +578,7 @@ internal fun RemoteSessionControlPanelCard(
     pendingCodecMode = pendingCodecMode,
     physicalDisplayOverrideChanged = physicalDisplayOverrideChanged,
     pendingVideoEncoder = pendingVideoEncoder,
+    pendingVideoCaptureMode = pendingVideoCaptureMode,
     pendingPreferHevc = pendingPreferHevc,
   )
 
@@ -1291,9 +1299,15 @@ internal fun RemoteSessionControlPanelCard(
                       val (encOptions, effSelectedEnc) = remember(effectiveCaps, pendingVideoEncoder) {
                         buildVideoEncoderOptions(effectiveCaps, pendingVideoEncoder)
                       }
-                      LaunchedEffect(effSelectedEnc) {
+                      val (capModeOptions, effCapMode) = remember(effectiveCaps, effSelectedEnc, pendingVideoCaptureMode) {
+                        buildVideoCaptureModeOptions(effectiveCaps, effSelectedEnc, pendingVideoCaptureMode)
+                      }
+                      LaunchedEffect(effSelectedEnc, effCapMode) {
                         if (effSelectedEnc != pendingVideoEncoder) {
                           pendingVideoEncoder = effSelectedEnc
+                        }
+                        if (effCapMode != pendingVideoCaptureMode) {
+                          pendingVideoCaptureMode = effCapMode
                         }
                       }
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
@@ -1316,12 +1330,35 @@ internal fun RemoteSessionControlPanelCard(
                           )
                         }
                       }
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      Text(
+                        text = "采集模式",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary,
+                      )
+                      FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        capModeOptions.forEach { opt ->
+                          MinimalChip(
+                            label = opt.label,
+                            selected = effCapMode == opt.id && opt.enabled,
+                            enabled = opt.enabled,
+                            onClick = { pendingVideoCaptureMode = opt.id },
+                          )
+                        }
+                      }
                       Text(
                         text = resolveVideoEncoderSubtitle(
                           caps = effectiveCaps,
                           selectedEncoder = effSelectedEnc,
+                          selectedCaptureMode = effCapMode,
                           activeEncoderName = encoderList.activeEncoderName,
                           activeCodec = encoderList.activeCodec,
+                          captureMode = encoderList.captureMode,
+                          captureWarning = encoderList.captureWarning,
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted,
@@ -2313,6 +2350,7 @@ internal fun RemoteSessionControlPanelCard(
                 pendingBitrateMbps = profile.targetBitrateMbps
                 pendingCodecMode = profile.codecMode
                 pendingVideoEncoder = normalizeVideoEncoderPreference(profile.videoEncoder)
+                pendingVideoCaptureMode = normalizeVideoCaptureModePreference(profile.videoCaptureMode)
                 pendingTransportMode = profile.transportMode
                 pendingAutoSwitchRelay = profile.autoSwitchRelay
                 pendingAggressivePunch = profile.aggressivePunch
@@ -2392,6 +2430,7 @@ internal fun RemoteSessionControlPanelCard(
                   targetBitrateMbps = pendingBitrateMbps,
                   codecMode = pendingCodecMode,
                   videoEncoder = normalizeVideoEncoderPreference(pendingVideoEncoder),
+                  videoCaptureMode = normalizeVideoCaptureModePreference(pendingVideoCaptureMode),
                   hostVideoEncoders = if (encoderList.caps.detected) encoderList.caps else profile.hostVideoEncoders,
                   transportMode = effectivePendingTransport,
                   autoSwitchRelay = pendingAutoSwitchRelay,

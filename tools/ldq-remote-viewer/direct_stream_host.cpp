@@ -5,6 +5,25 @@
 #include <imm.h>
 #include <msctf.h>
 
+#ifndef TF_CLIENTID_NULL
+#define TF_CLIENTID_NULL ((TfClientId)0)
+#endif
+#ifndef TF_CONVERSIONMODE_ALPHANUMERIC
+#define TF_CONVERSIONMODE_ALPHANUMERIC 0x0000
+#endif
+#ifndef TF_CONVERSIONMODE_NATIVE
+#define TF_CONVERSIONMODE_NATIVE 0x0001
+#endif
+#ifndef TF_CONVERSIONMODE_SYMBOL
+#define TF_CONVERSIONMODE_SYMBOL 0x0400
+#endif
+#if defined(__MINGW32__) && !defined(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+// MinGW/Zig msctf.h and libuuid omit GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION.
+static const GUID kCompatGuidCompartmentKeyboardInputModeConversion = {
+    0xCCF05DD8, 0x4A87, 0x11D7, {0xA6, 0xE2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C}};
+#define GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION kCompatGuidCompartmentKeyboardInputModeConversion
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -356,9 +375,11 @@ void DirectStreamHost::startNetworkThreads() {
   }
   if (!cfg_.isAndroidHost() && !cfg_.isMacHost()) {
     const std::string normEnc = stream::normalizeStreamEncoderPreference(cfg_.videoEncoder);
+    const std::string normCap = stream::normalizeStreamCaptureModePreference(cfg_.videoCaptureMode);
     cfg_.videoEncoder = normEnc;
-    if (!normEnc.empty()) {
-      enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(normEnc));
+    cfg_.videoCaptureMode = normCap;
+    if (!normEnc.empty() || !normCap.empty()) {
+      enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(normEnc, normCap));
     }
   }
   if (cfg_.autoUnlockWindows && !cfg_.unlockPassword.empty()) {
@@ -1522,10 +1543,13 @@ void DirectStreamHost::selectDisplay(const std::string& displayId, int width, in
   }
 }
 
-void DirectStreamHost::setVideoEncoder(const std::string& encoderPref) {
+void DirectStreamHost::setVideoEncoder(const std::string& encoderPref, const std::string& captureModePref) {
   if (cfg_.isAndroidHost() || cfg_.isMacHost()) return;
   cfg_.videoEncoder = stream::normalizeStreamEncoderPreference(encoderPref);
-  enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(cfg_.videoEncoder));
+  cfg_.videoCaptureMode = stream::normalizeStreamCaptureModePreference(captureModePref);
+  enqueuePacket(
+      stream::MSG_SET_VIDEO_ENCODER,
+      stream::encodeSetVideoEncoder(cfg_.videoEncoder, cfg_.videoCaptureMode));
 }
 
 bool DirectStreamHost::isActiveDisplayPhysical() const {
@@ -1645,10 +1669,15 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
     }
     enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale));
   }
-  if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && msg.hasVideoEncoder) {
-    const std::string normEnc = stream::normalizeStreamEncoderPreference(msg.videoEncoder);
-    if (normEnc != cfg_.videoEncoder) {
-      setVideoEncoder(normEnc);
+  if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && (msg.hasVideoEncoder || msg.hasVideoCaptureMode)) {
+    const std::string nextEnc = msg.hasVideoEncoder
+                                    ? stream::normalizeStreamEncoderPreference(msg.videoEncoder)
+                                    : cfg_.videoEncoder;
+    const std::string nextCap = msg.hasVideoCaptureMode
+                                    ? stream::normalizeStreamCaptureModePreference(msg.videoCaptureMode)
+                                    : cfg_.videoCaptureMode;
+    if (nextEnc != cfg_.videoEncoder || nextCap != cfg_.videoCaptureMode) {
+      setVideoEncoder(nextEnc, nextCap);
     }
   }
 }

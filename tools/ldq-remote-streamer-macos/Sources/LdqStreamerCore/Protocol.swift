@@ -15,6 +15,7 @@ public enum MsgType: UInt8, Sendable {
     case cursorMetrics = 0x0C
     case hostAwaitingConsent = 0x0D
     case displayList = 0x0E
+    case encoderList = 0x0F
 
     case hello = 0x10
     case setVideoConfig = 0x11
@@ -31,6 +32,7 @@ public enum MsgType: UInt8, Sendable {
     case touchInput = 0x1C
     case selectDisplay = 0x1E
     case auth = 0x1F
+    case setVideoEncoder = 0x20
     case imeState = 0x21
     case imeToggle = 0x22
 }
@@ -657,6 +659,131 @@ public struct SelectDisplayMessage: Codable, Equatable, Sendable {
     }
 }
 
+public func normalizeStreamEncoderPreference(_ raw: String?) -> String {
+    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch s {
+    case "", "auto", "hw", "hardware", "gpu":
+        return ""
+    case "cpu", "sw", "software":
+        return "cpu"
+    case "nvidia", "nvenc", "gpu:nvidia":
+        return "gpu:nvidia"
+    case "intel", "qsv", "quicksync", "gpu:intel":
+        return "gpu:intel"
+    case "amd", "amf", "radeon", "gpu:amd":
+        return "gpu:amd"
+    case "qualcomm", "adreno", "qcom", "gpu:qualcomm":
+        return "gpu:qualcomm"
+    default:
+        if s.hasPrefix("gpu:") {
+            let suffix = String(s.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !suffix.isEmpty, suffix.count <= 32,
+               suffix.unicodeScalars.allSatisfy({
+                   ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0.value == 95 || $0.value == 45
+               }) {
+                return "gpu:\(suffix)"
+            }
+        }
+        return ""
+    }
+}
+
+public func normalizeStreamCaptureModePreference(_ raw: String?) -> String {
+    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch s {
+    case "gdi", "gdi_offload", "offload", "independent":
+        return "gdi"
+    default:
+        return ""
+    }
+}
+
+public struct HostEncoderInfo: Codable, Equatable, Sendable {
+    public var id: String
+    public var vendor: String
+    public var adapterName: String
+    public var encoderName: String
+    public var supportsHevc: Bool
+    public var supportsH264: Bool
+
+    public init(
+        id: String = "",
+        vendor: String = "",
+        adapterName: String = "",
+        encoderName: String = "",
+        supportsHevc: Bool = true,
+        supportsH264: Bool = true
+    ) {
+        self.id = id
+        self.vendor = vendor
+        self.adapterName = adapterName
+        self.encoderName = encoderName
+        self.supportsHevc = supportsHevc
+        self.supportsH264 = supportsH264
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, vendor, adapterName, encoderName, supportsHevc, supportsH264
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVendor = ((try? c.decodeIfPresent(String.self, forKey: .vendor)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        var normId = normalizeStreamEncoderPreference(rawId.isEmpty && !rawVendor.isEmpty ? "gpu:\(rawVendor)" : rawId)
+        if normId.isEmpty && !rawVendor.isEmpty {
+            normId = normalizeStreamEncoderPreference("gpu:\(rawVendor)")
+        }
+        self.id = normId
+        self.vendor = rawVendor.isEmpty && normId.hasPrefix("gpu:") ? String(normId.dropFirst(4)) : rawVendor
+        self.adapterName = ((try? c.decodeIfPresent(String.self, forKey: .adapterName)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.encoderName = ((try? c.decodeIfPresent(String.self, forKey: .encoderName)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.supportsHevc = (try? c.decodeIfPresent(Bool.self, forKey: .supportsHevc)) ?? true
+        self.supportsH264 = (try? c.decodeIfPresent(Bool.self, forKey: .supportsH264)) ?? true
+    }
+}
+
+public struct HostEncoderListMessage: Equatable, Sendable {
+    public var preferredEncoder: String
+    public var preferredCaptureMode: String
+    public var activeEncoder: String
+    public var activeEncoderName: String
+    public var activeCodec: String
+    public var activeIsHardware: Bool
+    public var captureMode: String
+    public var captureWarning: String
+    public var cpuAvailable: Bool
+    public var detected: Bool
+    public var hardwareEncoders: [HostEncoderInfo]
+
+    public init(
+        preferredEncoder: String = "",
+        preferredCaptureMode: String = "",
+        activeEncoder: String = "",
+        activeEncoderName: String = "",
+        activeCodec: String = "",
+        activeIsHardware: Bool = false,
+        captureMode: String = "",
+        captureWarning: String = "",
+        cpuAvailable: Bool = true,
+        detected: Bool = false,
+        hardwareEncoders: [HostEncoderInfo] = []
+    ) {
+        self.preferredEncoder = preferredEncoder
+        self.preferredCaptureMode = preferredCaptureMode
+        self.activeEncoder = activeEncoder
+        self.activeEncoderName = activeEncoderName
+        self.activeCodec = activeCodec
+        self.activeIsHardware = activeIsHardware
+        self.captureMode = captureMode
+        self.captureWarning = captureWarning
+        self.cpuAvailable = cpuAvailable
+        self.detected = detected
+        self.hardwareEncoders = hardwareEncoders
+    }
+}
+
 public extension StreamProtocol {
     static func encodeDisplayList(_ msg: DisplayListMessage) -> Data {
         let enc = JSONEncoder()
@@ -678,6 +805,64 @@ public extension StreamProtocol {
     static func parseSelectDisplay(_ payload: Data) -> SelectDisplayMessage? {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
         return try? JSONDecoder().decode(SelectDisplayMessage.self, from: payload)
+    }
+
+    static func encodeSetVideoEncoder(encoderPref: String, captureModePref: String = "") -> Data {
+        let normEnc = normalizeStreamEncoderPreference(encoderPref)
+        let normCap = normalizeStreamCaptureModePreference(captureModePref)
+        let obj: [String: String] = ["encoder": normEnc, "captureMode": normCap]
+        if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+            return encoded
+        }
+        return Data("{\"captureMode\":\"\",\"encoder\":\"\"}".utf8)
+    }
+
+    static func parseEncoderList(_ payload: Data) -> HostEncoderListMessage? {
+        guard !payload.isEmpty, payload.count <= 131_072,
+              let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+            return nil
+        }
+        let prefEnc = normalizeStreamEncoderPreference(root["preferredEncoder"] as? String)
+        let prefCap = normalizeStreamCaptureModePreference(root["preferredCaptureMode"] as? String)
+        let actEnc = normalizeStreamEncoderPreference(root["activeEncoder"] as? String)
+        let actName = ((root["activeEncoderName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let actCodec = ((root["activeCodec"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let actHw = (root["activeIsHardware"] as? Bool) ?? false
+        let capMode = ((root["captureMode"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let capWarn = ((root["captureWarning"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cpuAvail = (root["cpuAvailable"] as? Bool) ?? true
+        let detected = (root["hardwareEncoders"] != nil || root["cpuAvailable"] != nil)
+        let rawHw = (root["hardwareEncoders"] as? [[String: Any]]) ?? []
+        var seen = Set<String>()
+        var hwList: [HostEncoderInfo] = []
+        for entry in rawHw {
+            let vendorRaw = ((entry["vendor"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawId = (entry["id"] as? String) ?? ""
+            let id = normalizeStreamEncoderPreference(rawId.isEmpty && !vendorRaw.isEmpty ? "gpu:\(vendorRaw)" : rawId)
+            guard id.hasPrefix("gpu:"), seen.insert(id).inserted else { continue }
+            let effVendor = vendorRaw.isEmpty ? String(id.dropFirst(4)) : vendorRaw
+            hwList.append(HostEncoderInfo(
+                id: id,
+                vendor: effVendor,
+                adapterName: ((entry["adapterName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                encoderName: ((entry["encoderName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                supportsHevc: (entry["supportsHevc"] as? Bool) ?? true,
+                supportsH264: (entry["supportsH264"] as? Bool) ?? true
+            ))
+        }
+        return HostEncoderListMessage(
+            preferredEncoder: prefEnc,
+            preferredCaptureMode: prefCap,
+            activeEncoder: actEnc,
+            activeEncoderName: actName,
+            activeCodec: actCodec,
+            activeIsHardware: actHw,
+            captureMode: capMode,
+            captureWarning: capWarn,
+            cpuAvailable: cpuAvail,
+            detected: detected,
+            hardwareEncoders: hwList
+        )
     }
 
     static func encodeImeState(_ state: HostImeState) -> Data {

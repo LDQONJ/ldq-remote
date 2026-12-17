@@ -29,7 +29,7 @@ struct HudCallbacks {
   std::function<void(const std::string& displayId)> onSelectDisplay;
   std::function<void(const std::string& displayId, int width, int height, int scalePercent)> onApplyPhysicalDisplay;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
-  std::function<void(const std::string& videoEncoder)> onApplyVideoEncoder;
+  std::function<void(const std::string& videoEncoder, const std::string& captureMode)> onApplyVideoEncoder;
   std::function<void(const std::string& kind, const std::string& addr)> onSwitchRoute;
   std::function<void(const DesktopControlClient::NetworkConfigUpdate&)> onApplyNetworkConfig;
   std::function<void(const std::vector<PortForwardRule>& rules)> onApplyPortForwards;
@@ -285,6 +285,7 @@ class HudOverlay {
       SET_STREAM_BITRATE_SLIDER,
       SET_STREAM_CODEC,
       SET_VIDEO_ENCODER,
+      SET_CAPTURE_MODE,
       TOGGLE_STREAM_VDD,
       TOGGLE_STREAM_PRIVACY,
       TOGGLE_STREAM_AUDIO,

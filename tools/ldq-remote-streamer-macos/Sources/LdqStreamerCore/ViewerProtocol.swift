@@ -248,6 +248,192 @@ public func wireCodeForAndroidResolutionMode(_ raw: String?) -> Int {
     }
 }
 
+public struct HostVideoEncoderCapabilities: Codable, Equatable, Sendable {
+    public var supported: Bool = false
+    public var detected: Bool = false
+    public var cpuAvailable: Bool = true
+    public var hardwareEncoders: [HostEncoderInfo] = []
+
+    public init(
+        supported: Bool = false,
+        detected: Bool = false,
+        cpuAvailable: Bool = true,
+        hardwareEncoders: [HostEncoderInfo] = []
+    ) {
+        self.supported = supported
+        self.detected = detected
+        self.cpuAvailable = cpuAvailable
+        self.hardwareEncoders = hardwareEncoders
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case supported, detected, cpuAvailable, hardwareEncoders
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        supported = (try? c.decodeIfPresent(Bool.self, forKey: .supported)) ?? false
+        detected = (try? c.decodeIfPresent(Bool.self, forKey: .detected)) ?? false
+        cpuAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .cpuAvailable)) ?? true
+        let rawList = (try? c.decodeIfPresent([HostEncoderInfo].self, forKey: .hardwareEncoders)) ?? []
+        var seen = Set<String>()
+        var deduped: [HostEncoderInfo] = []
+        for hw in rawList where hw.id.hasPrefix("gpu:") {
+            if seen.insert(hw.id).inserted {
+                deduped.append(hw)
+            }
+        }
+        hardwareEncoders = deduped
+    }
+}
+
+public struct VideoEncoderOptionItem: Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var enabled: Bool
+
+    public init(id: String, label: String, enabled: Bool = true) {
+        self.id = id
+        self.label = label
+        self.enabled = enabled
+    }
+}
+
+public func normalizeViewerVideoEncoder(_ raw: String?) -> String {
+    normalizeStreamEncoderPreference(raw)
+}
+
+public func normalizeViewerVideoCaptureMode(_ raw: String?) -> String {
+    normalizeStreamCaptureModePreference(raw)
+}
+
+public func isGdiCaptureOffloadEligible(
+    caps: HostVideoEncoderCapabilities?,
+    effectiveEncoder: String?
+) -> Bool {
+    let hwList = caps?.hardwareEncoders ?? []
+    let detected = caps?.detected ?? false
+    if detected && hwList.isEmpty {
+        return false
+    }
+    let norm = normalizeViewerVideoEncoder(effectiveEncoder)
+    if norm.isEmpty || norm == "gpu:nvidia" {
+        return false
+    }
+    return true
+}
+
+public func buildVideoEncoderOptions(
+    caps: HostVideoEncoderCapabilities?,
+    selectedEncoder: String?
+) -> (options: [VideoEncoderOptionItem], effective: String) {
+    let hwList = caps?.hardwareEncoders ?? []
+    let detected = caps?.detected ?? false
+    var effective = normalizeViewerVideoEncoder(selectedEncoder)
+    if detected && hwList.isEmpty {
+        effective = "cpu"
+    } else if detected && hwList.count == 1 && effective == hwList[0].id {
+        effective = ""
+    }
+    var options: [VideoEncoderOptionItem] = []
+    if detected && hwList.isEmpty {
+        options.append(VideoEncoderOptionItem(id: "", label: "显卡优先（无可用显卡）", enabled: false))
+        options.append(VideoEncoderOptionItem(id: "cpu", label: "CPU 软件编码", enabled: true))
+    } else if detected && hwList.count == 1 {
+        let hw = hwList[0]
+        let gpuLabel = !hw.adapterName.isEmpty ? hw.adapterName : (!hw.encoderName.isEmpty ? hw.encoderName : (!hw.vendor.isEmpty ? hw.vendor : hw.id))
+        options.append(VideoEncoderOptionItem(id: "", label: "显卡优先 (\(gpuLabel))", enabled: true))
+        options.append(VideoEncoderOptionItem(id: "cpu", label: "CPU 软件编码", enabled: true))
+    } else if detected && hwList.count >= 2 {
+        options.append(VideoEncoderOptionItem(id: "", label: "显卡编码优先 (自动)", enabled: true))
+        for hw in hwList {
+            let gpuLabel = !hw.adapterName.isEmpty ? hw.adapterName : (!hw.encoderName.isEmpty ? hw.encoderName : (!hw.vendor.isEmpty ? hw.vendor : hw.id))
+            options.append(VideoEncoderOptionItem(id: hw.id, label: gpuLabel, enabled: true))
+        }
+        options.append(VideoEncoderOptionItem(id: "cpu", label: "CPU 软件编码", enabled: true))
+    } else {
+        options.append(VideoEncoderOptionItem(id: "", label: "显卡编码优先", enabled: true))
+        options.append(VideoEncoderOptionItem(id: "cpu", label: "CPU 软件编码", enabled: true))
+    }
+    if !effective.isEmpty && !options.contains(where: { $0.id == effective }) {
+        options.append(VideoEncoderOptionItem(id: effective, label: "\(effective)（当前设置）", enabled: true))
+    }
+    return (options, effective)
+}
+
+public func buildVideoCaptureModeOptions(
+    caps: HostVideoEncoderCapabilities? = nil,
+    effectiveEncoder: String? = "cpu",
+    selectedCaptureMode: String? = ""
+) -> (options: [VideoEncoderOptionItem], effective: String) {
+    let eligible = isGdiCaptureOffloadEligible(caps: caps, effectiveEncoder: effectiveEncoder)
+    let effective = eligible ? normalizeViewerVideoCaptureMode(selectedCaptureMode) : ""
+    let options = [
+        VideoEncoderOptionItem(id: "", label: "DXGI 流畅优先", enabled: true),
+        VideoEncoderOptionItem(id: "gdi", label: "GDI 免占独显", enabled: eligible),
+    ]
+    return (options, effective)
+}
+
+public func resolveVideoEncoderSubtitle(
+    caps: HostVideoEncoderCapabilities?,
+    selectedEncoder: String?,
+    selectedCaptureMode: String? = "",
+    activeEncoderName: String = "",
+    activeCodec: String = "",
+    captureMode: String = "",
+    captureWarning: String = ""
+) -> String {
+    let hwList = caps?.hardwareEncoders ?? []
+    let detected = caps?.detected ?? false
+    if detected && hwList.isEmpty {
+        return "未检测到可用硬件编码器（无显卡主机默认采用 DXGI 流畅优先 + CPU 软编）"
+    }
+    let cleanActive = activeEncoderName.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanActive.isEmpty {
+        let codecSuffix = activeCodec.isEmpty ? "" : " (\(activeCodec))"
+        let modeSuffix: String
+        switch captureMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "gdi_cpu":
+            modeSuffix = " · GDI 独立采集（CPU 免占独显）"
+        case "gdi_gpu":
+            modeSuffix = " · GDI 独立采集（目标显卡免占独显）"
+        case "dxgi_secure_desktop":
+            modeSuffix = " · 锁屏/UAC 临时使用 DXGI，解锁后自动切回"
+        default:
+            modeSuffix = " · DXGI 高帧率抓帧"
+        }
+        let warnSuffix: String
+        switch captureWarning.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "exclusive_fullscreen":
+            warnSuffix = "\n提示：检测到全屏独占画面，当前 GDI 采集无法捕获"
+        case "gdi_blocked":
+            warnSuffix = "\n提示：当前画面被系统拦截，GDI 采集受限"
+        default:
+            warnSuffix = ""
+        }
+        return "当前生效: \(cleanActive)\(codecSuffix)\(modeSuffix)\(warnSuffix)"
+    }
+    let norm = normalizeViewerVideoEncoder(selectedEncoder)
+    let normCap = normalizeViewerVideoCaptureMode(selectedCaptureMode)
+    let gdiEligible = isGdiCaptureOffloadEligible(caps: caps, effectiveEncoder: norm)
+    if normCap == "gdi" && gdiEligible {
+        return "GDI 免占独显：异步独立抓帧，几乎不占独显资源（帧率约 20fps，全屏独占无法捕获）"
+    }
+    if norm == "cpu" {
+        return "CPU 软件编码 + DXGI 流畅抓帧，高帧率低延迟（可切 GDI 激进免占独显）"
+    }
+    if norm == "gpu:nvidia" {
+        return "已选独显硬件编码，默认使用 DXGI 流畅优先（用独显编码已无省显卡意义）"
+    }
+    if norm.hasPrefix("gpu:") {
+        let matched = hwList.first(where: { $0.id == norm })
+        let gpuName = (matched?.adapterName.isEmpty == false ? matched?.adapterName : matched?.encoderName) ?? String(norm.dropFirst(4)).uppercased()
+        return "指定 \(gpuName) 硬件编码 + DXGI 流畅抓帧，跨卡自动高速直传（可切 GDI 激进免占独显）"
+    }
+    return "DXGI 流畅优先：优先使用屏幕所在显卡零拷贝采集与硬件编码（切至核显/CPU 后可选 GDI）"
+}
+
 public func computeAndroidTierDimensions(
     screenWidth: Int,
     screenHeight: Int,
@@ -390,6 +576,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var streamFps: Int = 60
     public var targetBitrateMbps: Int = 0
     public var preferHevc: Bool = true
+    public var videoEncoder: String = ""
+    public var videoCaptureMode: String = ""
+    public var hostVideoEncoders: HostVideoEncoderCapabilities = HostVideoEncoderCapabilities()
     public var useVirtualDisplay: Bool = true
     public var privacyScreen: Bool = false
     public var autoUnlockWindows: Bool = true
@@ -445,6 +634,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         if !useVirtualDisplay {
             privacyScreen = false
         }
+        videoEncoder = normalizeViewerVideoEncoder(videoEncoder)
+        videoCaptureMode = normalizeViewerVideoCaptureMode(videoCaptureMode)
         if isHostAndroid {
             androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
             selectedDisplayId = ""
@@ -494,7 +685,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
-        case streamFps, targetBitrateMbps, preferHevc, useVirtualDisplay, privacyScreen
+        case streamFps, targetBitrateMbps, preferHevc, videoEncoder, videoCaptureMode, hostVideoEncoders, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
@@ -533,6 +724,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         streamFps = (try? c.decodeIfPresent(Int.self, forKey: .streamFps)) ?? 60
         targetBitrateMbps = (try? c.decodeIfPresent(Int.self, forKey: .targetBitrateMbps)) ?? 0
         preferHevc = (try? c.decodeIfPresent(Bool.self, forKey: .preferHevc)) ?? true
+        videoEncoder = normalizeViewerVideoEncoder(try? c.decodeIfPresent(String.self, forKey: .videoEncoder))
+        videoCaptureMode = normalizeViewerVideoCaptureMode(try? c.decodeIfPresent(String.self, forKey: .videoCaptureMode))
+        hostVideoEncoders = (try? c.decodeIfPresent(HostVideoEncoderCapabilities.self, forKey: .hostVideoEncoders)) ?? HostVideoEncoderCapabilities()
         useVirtualDisplay = (try? c.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay)) ?? true
         privacyScreen = (try? c.decodeIfPresent(Bool.self, forKey: .privacyScreen)) ?? false
         autoUnlockWindows = (try? c.decodeIfPresent(Bool.self, forKey: .autoUnlockWindows)) ?? true
@@ -622,6 +816,8 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var streamFps: Int?
     public var targetBitrateMbps: Int?
     public var preferHevc: Bool?
+    public var videoEncoder: String?
+    public var videoCaptureMode: String?
     public var useVirtualDisplay: Bool?
     public var privacyScreen: Bool?
     public var redirectAudio: Bool?
@@ -708,6 +904,8 @@ private struct RawControlEnvelope: Decodable {
     var streamFps: Int?
     var targetBitrateMbps: Int?
     var preferHevc: Bool?
+    var videoEncoder: String?
+    var videoCaptureMode: String?
     var useVirtualDisplay: Bool?
     var privacyScreen: Bool?
     var redirectAudio: Bool?
@@ -798,6 +996,8 @@ public enum ViewerControlCodec {
                 streamFps: raw.streamFps,
                 targetBitrateMbps: raw.targetBitrateMbps,
                 preferHevc: raw.preferHevc,
+                videoEncoder: raw.videoEncoder.map { normalizeViewerVideoEncoder($0) },
+                videoCaptureMode: raw.videoCaptureMode.map { normalizeViewerVideoCaptureMode($0) },
                 useVirtualDisplay: raw.useVirtualDisplay,
                 privacyScreen: raw.privacyScreen,
                 redirectAudio: raw.redirectAudio,

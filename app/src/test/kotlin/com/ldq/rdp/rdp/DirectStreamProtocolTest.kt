@@ -1005,20 +1005,45 @@ class DirectStreamProtocolTest {
   @Test
   fun encodesSetVideoEncoderAndParsesEncoderListCleanly() {
     val cpuMsg = DirectStreamProtocol.encodeSetVideoEncoder("SW")
-    assertEquals("""{"encoder":"cpu"}""", cpuMsg.toString(Charsets.UTF_8))
+    assertEquals("""{"encoder":"cpu","captureMode":""}""", cpuMsg.toString(Charsets.UTF_8))
 
-    val autoMsg = DirectStreamProtocol.encodeSetVideoEncoder("hardware")
-    assertEquals("""{"encoder":""}""", autoMsg.toString(Charsets.UTF_8))
+    val autoMsg = DirectStreamProtocol.encodeSetVideoEncoder("hardware", "gdi_offload")
+    assertEquals("""{"encoder":"","captureMode":"gdi"}""", autoMsg.toString(Charsets.UTF_8))
 
     val rawList =
-      """{"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}"""
+      """{"preferredEncoder":"gpu:intel","preferredCaptureMode":"gdi","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"captureMode":"gdi_gpu","captureWarning":"exclusive_fullscreen","cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}"""
         .toByteArray(Charsets.UTF_8)
     val parsed = DirectStreamProtocol.parseEncoderList(rawList)!!
     assertEquals("gpu:intel", parsed.preferredEncoder)
+    assertEquals("gdi", parsed.preferredCaptureMode)
     assertEquals("gpu:intel", parsed.activeEncoder)
     assertEquals("HEVC", parsed.activeCodec)
+    assertEquals("gdi_gpu", parsed.captureMode)
+    assertEquals("exclusive_fullscreen", parsed.captureWarning)
     assertTrue(parsed.caps.detected)
     assertEquals(2, parsed.caps.hardwareEncoders.size)
+
+    val sub = com.ldq.rdp.model.resolveVideoEncoderSubtitle(
+      caps = parsed.caps,
+      selectedEncoder = parsed.preferredEncoder,
+      selectedCaptureMode = parsed.preferredCaptureMode,
+      activeEncoderName = parsed.activeEncoderName,
+      activeCodec = parsed.activeCodec,
+      captureMode = parsed.captureMode,
+      captureWarning = parsed.captureWarning,
+    )
+    assertTrue(sub.contains("GDI 独立采集（目标显卡免占独显）"))
+    assertTrue(sub.contains("全屏独占"))
+
+    val (intelCapOpts, intelCapSel) = com.ldq.rdp.model.buildVideoCaptureModeOptions(parsed.caps, "gpu:intel", "gdi")
+    assertEquals(2, intelCapOpts.size)
+    assertTrue(intelCapOpts[1].enabled)
+    assertEquals("gdi", intelCapSel)
+
+    val (nvCapOpts, nvCapSel) = com.ldq.rdp.model.buildVideoCaptureModeOptions(parsed.caps, "gpu:nvidia", "gdi")
+    assertEquals(2, nvCapOpts.size)
+    assertFalse(nvCapOpts[1].enabled)
+    assertEquals("", nvCapSel)
 
     val (multiOpts, multiSel) = com.ldq.rdp.model.buildVideoEncoderOptions(parsed.caps, "gpu:nvidia")
     assertEquals(4, multiOpts.size)
@@ -1034,6 +1059,9 @@ class DirectStreamProtocolTest {
     assertEquals(2, zeroOpts.size)
     assertFalse(zeroOpts[0].enabled)
     assertEquals("cpu", zeroSel)
+    val (zeroCapOpts, zeroCapSel) = com.ldq.rdp.model.buildVideoCaptureModeOptions(zeroCaps, zeroSel, "gdi")
+    assertFalse(zeroCapOpts[1].enabled)
+    assertEquals("", zeroCapSel)
 
     assertTrue(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = true))
     assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = false, decoderSupportsHevc = true))
