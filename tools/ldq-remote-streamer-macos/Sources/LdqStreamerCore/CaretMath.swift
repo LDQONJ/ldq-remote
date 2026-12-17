@@ -85,7 +85,8 @@ public struct CaretValidityDebouncer: Sendable {
             return nil
         }
         let elapsed = nowSeconds - since
-        if elapsed >= 0, elapsed < invalidHoldSeconds {
+        // Tolerate tiny IEEE-754 subtraction underflow (e.g. 11.45 - 11.00 = 0.4499999999999993 < 0.45).
+        if elapsed >= 0, elapsed + 1e-9 < invalidHoldSeconds {
             return nil
         }
         invalidSinceSeconds = nil
