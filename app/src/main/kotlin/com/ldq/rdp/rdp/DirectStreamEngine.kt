@@ -160,6 +160,7 @@ class DirectStreamEngine(
   private var lowLatencyWifiLock: WifiManager.WifiLock? = null
   private val decoderLock = Any()
   @Volatile private var mediaCodec: MediaCodec? = null
+  @Volatile private var decoderConfiguredHevc: Boolean = false
   @Volatile private var decoderRunning = AtomicBoolean(false)
   private val decoderNeedsReset = AtomicBoolean(false)
   private var readerThread: Thread? = null
@@ -2035,6 +2036,7 @@ class DirectStreamEngine(
           codec.start()
 
           mediaCodec = codec
+          decoderConfiguredHevc = isHevc
           boundCodecSurface = targetSurface
           decoderRunning.set(true)
           renderThread = Thread({ renderOutputLoop(codec) }, "ldq-stream-render").apply { start() }
@@ -2096,17 +2098,26 @@ class DirectStreamEngine(
         runCatching { codec.release() }
       }
       mediaCodec = null
+      decoderConfiguredHevc = false
       boundCodecSurface = null
     }
   }
 
   private fun feedDecoder(frame: DirectStreamProtocol.VideoFramePacket) {
     var codec = mediaCodec
-    if (decoderNeedsReset.compareAndSet(true, false)) {
+    val codecMismatch = codec != null && (decoderConfiguredHevc != frame.isHevc)
+    if (decoderNeedsReset.compareAndSet(true, false) || codecMismatch) {
       if (surface == null) {
         needIdrAfterConfig = true
         videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
         return
+      }
+      if (codecMismatch) {
+        Log.w(
+          TAG,
+          "Detected codec mismatch (decoderHevc=$decoderConfiguredHevc, frameHevc=${frame.isHevc}); resetting MediaCodec",
+        )
+        activeIsHevc = frame.isHevc
       }
       needIdrAfterConfig = true
       videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)

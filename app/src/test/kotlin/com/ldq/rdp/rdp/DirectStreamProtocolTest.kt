@@ -78,6 +78,29 @@ class DirectStreamProtocolTest {
     assertEquals(1200, info.streamHeight)
     assertEquals(120, info.fps)
     assertTrue(info.isHevc)
+    assertFalse(info.discreteResolution)
+
+    val discreteHevcInfo = DirectStreamProtocol.parseVideoInfo(
+      byteArrayOf(
+        0x0A, 0x00, 0x05, 0xA0.toByte(), // 2560x1440 capture
+        0x0A, 0x00, 0x05, 0xA0.toByte(), // 2560x1440 stream
+        60.toByte(),
+        (DirectStreamProtocol.VIDEO_INFO_FLAG_HEVC or DirectStreamProtocol.VIDEO_INFO_FLAG_DISCRETE_RESOLUTION).toByte(),
+      )
+    )!!
+    assertTrue(discreteHevcInfo.isHevc)
+    assertTrue(discreteHevcInfo.discreteResolution)
+
+    val discreteAvcInfo = DirectStreamProtocol.parseVideoInfo(
+      byteArrayOf(
+        0x0A, 0x00, 0x05, 0xA0.toByte(),
+        0x0A, 0x00, 0x05, 0xA0.toByte(),
+        60.toByte(),
+        DirectStreamProtocol.VIDEO_INFO_FLAG_DISCRETE_RESOLUTION.toByte(),
+      )
+    )!!
+    assertFalse(discreteAvcInfo.isHevc)
+    assertTrue(discreteAvcInfo.discreteResolution)
 
     val cursor = DirectStreamProtocol.parseCursorState(
       byteArrayOf(

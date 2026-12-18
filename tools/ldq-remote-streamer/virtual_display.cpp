@@ -27,6 +27,7 @@ constexpr uint32_t kBackupVersion = 1;
 
 std::atomic<int64_t> g_last_topology_steady_ms{0};
 std::atomic<int64_t> g_last_driver_recover_steady_ms{0};
+std::atomic<int64_t> g_last_driver_pnp_reset_steady_ms{0};
 
 int64_t steady_now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -49,13 +50,13 @@ bool wait_global_topology_cooldown(int min_ms) {
   return false;
 }
 
-bool enable_parsec_vdd_devnode_only() {
+bool change_parsec_vdd_devnode_state(DWORD state_change) {
   HDEVINFO dev_info = ::SetupDiGetClassDevsA(&parsec_vdd::VDD_CLASS_GUID, nullptr, nullptr, DIGCF_PRESENT);
   if (dev_info == INVALID_HANDLE_VALUE) {
     return false;
   }
 
-  bool enabled = false;
+  bool changed = false;
   SP_DEVINFO_DATA dev_data{};
   dev_data.cbSize = sizeof(dev_data);
   for (DWORD idx = 0; ::SetupDiEnumDeviceInfo(dev_info, idx, &dev_data); ++idx) {
@@ -90,14 +91,20 @@ bool enable_parsec_vdd_devnode_only() {
     pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
     pcp.Scope = DICS_FLAG_GLOBAL;
     pcp.HwProfile = 0;
-    pcp.StateChange = DICS_ENABLE;
+    pcp.StateChange = state_change;
     if (::SetupDiSetClassInstallParamsA(dev_info, &dev_data, &pcp.ClassInstallHeader, sizeof(pcp))) {
-      enabled = (::SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_info, &dev_data) != FALSE);
+      changed = (::SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_info, &dev_data) != FALSE);
     }
     break;
   }
   ::SetupDiDestroyDeviceInfoList(dev_info);
-  return enabled;
+  return changed;
+}
+
+bool restart_parsec_vdd_devnode_cycle() {
+  const bool disabled = change_parsec_vdd_devnode_state(DICS_DISABLE);
+  std::this_thread::sleep_for(std::chrono::milliseconds(disabled ? 300 : 100));
+  return change_parsec_vdd_devnode_state(DICS_ENABLE);
 }
 
 bool wcs_icontains(const wchar_t* hay, const wchar_t* needle) {
@@ -1048,7 +1055,7 @@ bool VirtualDisplayManager::ensure_driver_ready_with_recovery() {
     std::printf("[vdd] ParsecVDA device disabled (status=%d), enabling PnP device node...\n",
                 static_cast<int>(st));
     std::fflush(stdout);
-    enable_parsec_vdd_devnode_only();
+    change_parsec_vdd_devnode_state(DICS_ENABLE);
   } else {
     std::fprintf(stderr,
                  "[vdd] ParsecVDA device temporarily unavailable (status=%d), waiting briefly for UMDF recovery...\n",
@@ -1062,6 +1069,37 @@ bool VirtualDisplayManager::ensure_driver_ready_with_recovery() {
       std::fflush(stdout);
       return true;
     }
+  }
+
+  // If UMDF already exhausted its automatic restarts and left the adapter offline (e.g. Code 43),
+  // perform a cooldown-guarded PnP disable/enable cycle once clear of any recent topology change.
+  const parsec_vdd::DeviceStatus after_wait =
+      parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
+  const int64_t topo_ms = g_last_topology_steady_ms.load();
+  const int64_t reset_prev = g_last_driver_pnp_reset_steady_ms.load();
+  const int64_t reset_now = steady_now_ms();
+  if ((after_wait == parsec_vdd::DEVICE_DRIVER_ERROR ||
+       after_wait == parsec_vdd::DEVICE_UNKNOWN_PROBLEM) &&
+      (topo_ms <= 0 || (reset_now - topo_ms) >= 4000) &&
+      (reset_prev <= 0 || (reset_now - reset_prev) >= 60000)) {
+    g_last_driver_pnp_reset_steady_ms.store(reset_now);
+    std::printf("[vdd] ParsecVDA offline (status=%d), attempting PnP disable/enable reset...\n",
+                static_cast<int>(after_wait));
+    std::fflush(stdout);
+    if (restart_parsec_vdd_devnode_cycle()) {
+      for (int i = 0; i < 10; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (is_driver_ready()) {
+          mark_topology_changed_now();
+          std::printf("[vdd] ParsecVDA device recovered after PnP reset (%dms)\n", (i + 1) * 150);
+          std::fflush(stdout);
+          return true;
+        }
+      }
+    }
+    const parsec_vdd::DeviceStatus after_reset =
+        parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
+    std::fprintf(stderr, "[vdd] ParsecVDA PnP reset completed with status=%d\n", static_cast<int>(after_reset));
   }
   return is_driver_ready();
 }

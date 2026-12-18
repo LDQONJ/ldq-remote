@@ -56,6 +56,9 @@ object DirectStreamProtocol {
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02
 
+  const val VIDEO_INFO_FLAG_HEVC = 0x01
+  const val VIDEO_INFO_FLAG_DISCRETE_RESOLUTION = 0x02
+
   const val CFG_FLAG_HEVC = 0x01
   const val CFG_FLAG_VIRTUAL_DISPLAY = 0x02
   const val CFG_FLAG_PRIVACY_SCREEN = 0x04
@@ -187,6 +190,7 @@ object DirectStreamProtocol {
     val streamHeight: Int,
     val fps: Int,
     val isHevc: Boolean,
+    val discreteResolution: Boolean = false,
   )
 
   data class CursorPacket(
@@ -454,7 +458,8 @@ object DirectStreamProtocol {
       streamWidth = streamW,
       streamHeight = streamH,
       fps = fps,
-      isHevc = codec == 1,
+      isHevc = (codec and VIDEO_INFO_FLAG_HEVC) != 0,
+      discreteResolution = (codec and VIDEO_INFO_FLAG_DISCRETE_RESOLUTION) != 0,
     )
   }
 
