@@ -47,6 +47,7 @@ data class RelayServerEntry(
   val addr: String,
   val token: String = "",
   val name: String = "",
+  val presetKey: String = "",
   val p2pOnly: Boolean = false,
 )
 
@@ -109,7 +110,15 @@ fun normalizeRelayServerEntries(entries: List<RelayServerEntry>): List<RelayServ
     if (cleanAddr.isEmpty()) continue
     val key = cleanAddr.lowercase()
     if (seen.add(key)) {
-      out.add(RelayServerEntry(addr = cleanAddr, token = entry.token.trim(), name = entry.name.trim(), p2pOnly = entry.p2pOnly))
+      out.add(
+        RelayServerEntry(
+          addr = cleanAddr,
+          token = entry.token.trim(),
+          name = entry.name.trim(),
+          presetKey = entry.presetKey.trim(),
+          p2pOnly = entry.p2pOnly,
+        ),
+      )
     }
   }
   return out
@@ -290,6 +299,118 @@ fun validatePortForwardRules(rules: List<PortForwardRule>): String? {
   return null
 }
 
+const val FREE_P2P_GROUP_ID = "__ldq_free_p2p__"
+const val FREE_P2P_GROUP_NAME = "LDQ免费P2P节点"
+
+data class RelayPoolDisplayItem(
+  val id: String,
+  val name: String,
+  val isFreeGroup: Boolean,
+  val memberIds: List<String>,
+  val manualEntry: RelayPoolEntry? = null,
+  val p2pOnly: Boolean = false,
+)
+
+fun isFreeP2PRelayEntry(entry: RelayPoolEntry): Boolean = entry.presetKey.trim().isNotEmpty()
+
+fun buildRelayPoolDisplayItems(pool: List<RelayPoolEntry>): List<RelayPoolDisplayItem> {
+  if (pool.isEmpty()) return emptyList()
+  val freeEntries = pool.filter(::isFreeP2PRelayEntry)
+  val freeMemberIds = freeEntries.map { it.id }
+  val freeAllP2POnly = freeEntries.isNotEmpty() && freeEntries.all { it.p2pOnly }
+  val out = mutableListOf<RelayPoolDisplayItem>()
+  var emittedFreeGroup = false
+  for (entry in pool) {
+    if (isFreeP2PRelayEntry(entry)) {
+      if (!emittedFreeGroup) {
+        emittedFreeGroup = true
+        out.add(
+          RelayPoolDisplayItem(
+            id = FREE_P2P_GROUP_ID,
+            name = FREE_P2P_GROUP_NAME,
+            isFreeGroup = true,
+            memberIds = freeMemberIds,
+            manualEntry = null,
+            p2pOnly = freeAllP2POnly,
+          ),
+        )
+      }
+      continue
+    }
+    out.add(
+      RelayPoolDisplayItem(
+        id = entry.id,
+        name = entry.name,
+        isFreeGroup = false,
+        memberIds = listOf(entry.id),
+        manualEntry = entry,
+        p2pOnly = entry.p2pOnly,
+      ),
+    )
+  }
+  return out
+}
+
+fun isRelayPoolDisplayItemSelected(
+  item: RelayPoolDisplayItem,
+  selectedIds: List<String>,
+): Boolean {
+  val selectedSet = selectedIds.mapTo(hashSetOf()) { it.trim() }
+  return if (item.isFreeGroup) {
+    selectedSet.contains(FREE_P2P_GROUP_ID) || item.memberIds.any { selectedSet.contains(it) }
+  } else {
+    selectedSet.contains(item.id)
+  }
+}
+
+fun toggleRelayPoolDisplayItem(
+  item: RelayPoolDisplayItem,
+  selectedIds: List<String>,
+): List<String> {
+  val clean = selectedIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+  return if (item.isFreeGroup) {
+    val memberSet = item.memberIds.toHashSet()
+    val isSelected = clean.contains(FREE_P2P_GROUP_ID) || clean.any { memberSet.contains(it) }
+    val withoutFree = clean.filterNot { it == FREE_P2P_GROUP_ID || memberSet.contains(it) }
+    if (isSelected) withoutFree else withoutFree + item.memberIds
+  } else {
+    if (clean.contains(item.id)) clean.filterNot { it == item.id } else clean + item.id
+  }
+}
+
+fun expandRelayPoolIdsWithFreeGroup(ids: List<String>, pool: List<RelayPoolEntry>): List<String> {
+  if (ids.isEmpty()) return emptyList()
+  val validSet = pool.mapTo(hashSetOf()) { it.id }
+  val freeIds = pool.filter(::isFreeP2PRelayEntry).map { it.id }
+  val freeSet = freeIds.toHashSet()
+  val hasAnyFree = ids.any { raw ->
+    val id = raw.trim()
+    id == FREE_P2P_GROUP_ID || freeSet.contains(id)
+  }
+  val out = mutableListOf<String>()
+  val seen = hashSetOf<String>()
+  fun appendAllFree() {
+    for (fid in freeIds) {
+      if (seen.add(fid)) out.add(fid)
+    }
+  }
+  for (raw in ids) {
+    val id = raw.trim()
+    if (id.isEmpty()) continue
+    if (id == FREE_P2P_GROUP_ID) {
+      appendAllFree()
+      continue
+    }
+    if (validSet.contains(id) && seen.add(id)) {
+      out.add(id)
+    }
+  }
+  if (hasAnyFree) {
+    appendAllFree()
+  }
+  return out
+}
+
 fun filterValidRelayPoolIds(ids: List<String>, pool: List<RelayPoolEntry>): List<String> {
   val validSet = pool.mapTo(hashSetOf()) { it.id }
   return ids.map { it.trim() }.filter { it.isNotEmpty() && validSet.contains(it) }.distinct()
@@ -297,9 +418,16 @@ fun filterValidRelayPoolIds(ids: List<String>, pool: List<RelayPoolEntry>): List
 
 fun expandRelayPoolIds(pool: List<RelayPoolEntry>, ids: List<String>): List<RelayServerEntry> {
   val byId = pool.associateBy { it.id }
-  val entries = ids.mapNotNull { id ->
-    val item = byId[id.trim()] ?: return@mapNotNull null
-    RelayServerEntry(addr = item.addr, token = item.token, name = item.name, p2pOnly = item.p2pOnly)
+  val resolvedIds = expandRelayPoolIdsWithFreeGroup(ids, pool)
+  val entries = resolvedIds.mapNotNull { id ->
+    val item = byId[id] ?: return@mapNotNull null
+    RelayServerEntry(
+      addr = item.addr,
+      token = item.token,
+      name = item.name,
+      presetKey = item.presetKey,
+      p2pOnly = item.p2pOnly,
+    )
   }
   return normalizeRelayServerEntries(entries)
 }
@@ -309,7 +437,7 @@ fun bindProfileToRelayPool(
   selectedIds: List<String>,
   pool: List<RelayPoolEntry>,
 ): ConnectionProfile {
-  val validIds = filterValidRelayPoolIds(selectedIds, pool)
+  val validIds = expandRelayPoolIdsWithFreeGroup(selectedIds, pool)
   val expanded = expandRelayPoolIds(pool, validIds)
   val uniformToken = expanded.map { it.token }.distinct().singleOrNull().orEmpty()
   return profile.copy(
@@ -402,8 +530,18 @@ fun bootstrapRelayPoolFromProfiles(
           val existingIdx = keyToIdx[key]
           if (existingIdx != null) {
             val cur = mutablePool[existingIdx]
+            var nextCur = cur
             if (rel.token.isNotEmpty() && cur.token.isEmpty()) {
-              mutablePool[existingIdx] = cur.copy(token = rel.token)
+              nextCur = nextCur.copy(token = rel.token)
+            }
+            if (rel.presetKey.isNotBlank() && cur.presetKey.isBlank()) {
+              nextCur = nextCur.copy(presetKey = rel.presetKey.trim())
+            }
+            if (rel.p2pOnly && !cur.p2pOnly) {
+              nextCur = nextCur.copy(p2pOnly = true)
+            }
+            if (nextCur != cur) {
+              mutablePool[existingIdx] = nextCur
             }
             ids.add(cur.id)
           } else {
@@ -414,6 +552,8 @@ fun bootstrapRelayPoolFromProfiles(
               name = name,
               addr = rel.addr,
               token = rel.token,
+              presetKey = rel.presetKey.trim(),
+              p2pOnly = rel.p2pOnly,
             )
             keyToIdx[key] = mutablePool.size
             mutablePool.add(created)
@@ -455,8 +595,18 @@ fun syncPairedRelaysIntoPool(
     val existingIdx = keyToIdx[key]
     if (existingIdx != null) {
       val cur = mutablePool[existingIdx]
+      var nextCur = cur
       if (rel.token.isNotEmpty() && cur.token != rel.token) {
-        mutablePool[existingIdx] = cur.copy(token = rel.token)
+        nextCur = nextCur.copy(token = rel.token)
+      }
+      if (rel.presetKey.isNotBlank() && cur.presetKey.isBlank()) {
+        nextCur = nextCur.copy(presetKey = rel.presetKey.trim())
+      }
+      if (rel.p2pOnly && !cur.p2pOnly) {
+        nextCur = nextCur.copy(p2pOnly = true)
+      }
+      if (nextCur != cur) {
+        mutablePool[existingIdx] = nextCur
       }
       matchedIds.add(cur.id)
     } else {
@@ -467,6 +617,8 @@ fun syncPairedRelaysIntoPool(
         name = name,
         addr = cleanAddr,
         token = rel.token,
+        presetKey = rel.presetKey.trim(),
+        p2pOnly = rel.p2pOnly,
       )
       keyToIdx[key] = mutablePool.size
       mutablePool.add(created)

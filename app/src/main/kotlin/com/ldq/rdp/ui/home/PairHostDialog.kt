@@ -455,12 +455,7 @@ fun PairHostDialog(
             subtitle = "点击名字标签勾选；同局域网无需选择也可自动发现",
             pool = relayPool,
             selectedIds = selectedPoolIds,
-            onToggle = { id ->
-              val next = if (selectedPoolIds.contains(id)) {
-                selectedPoolIds - id
-              } else {
-                selectedPoolIds + id
-              }
+            onSelectionChange = { next ->
               selectedPoolIds = next
               onDefaultSelectedIdsChange(next)
             },

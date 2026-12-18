@@ -86,8 +86,17 @@ class ProfileRepository(
       if (addr.isEmpty()) continue
       val token = decodeStoredSecret(item.optString("token", ""), trackPlaintext)
       val name = item.optString("name", "").trim()
+      val presetKey = item.optString("presetKey", "").trim()
       val p2pOnly = item.optBoolean("p2pOnly", false)
-      parsed.add(RelayServerEntry(addr = addr, token = token, name = name, p2pOnly = p2pOnly))
+      parsed.add(
+        RelayServerEntry(
+          addr = addr,
+          token = token,
+          name = name,
+          presetKey = presetKey,
+          p2pOnly = p2pOnly,
+        ),
+      )
     }
     return normalizeRelayServerEntries(parsed)
   }
@@ -100,6 +109,9 @@ class ProfileRepository(
       item.put("token", secretCipher.encrypt(entry.token))
       if (entry.name.isNotBlank()) {
         item.put("name", entry.name)
+      }
+      if (entry.presetKey.isNotBlank()) {
+        item.put("presetKey", entry.presetKey)
       }
       if (entry.p2pOnly) {
         item.put("p2pOnly", true)
@@ -697,7 +709,10 @@ class ProfileRepository(
     }
     require(dup == null) { "中转地址 ${cleanAddr} 已存在（名称：${dup?.name}）" }
 
-    val existing = curState.entries.firstOrNull { it.id == entry.id.trim() }
+    val reqId = entry.id.trim()
+    require(reqId != com.ldq.rdp.model.FREE_P2P_GROUP_ID) { "LDQ免费P2P节点不支持编辑" }
+    val existing = curState.entries.firstOrNull { it.id == reqId }
+    require(existing == null || !com.ldq.rdp.model.isFreeP2PRelayEntry(existing)) { "LDQ免费P2P节点不支持编辑" }
     val cleanEntry = entry.copy(
       id = entry.id.trim().ifBlank { java.util.UUID.randomUUID().toString() },
       name = cleanName,
@@ -734,8 +749,13 @@ class ProfileRepository(
   }
 
   fun deleteRelayPoolEntry(id: String): Pair<RelayPoolState, List<ConnectionProfile>> = synchronized(profileIoLock) {
+    val cleanId = id.trim()
     val curState = loadRelayPoolStateLocked()
-    val nextEntries = curState.entries.filterNot { it.id == id }
+    val nextEntries = if (cleanId == com.ldq.rdp.model.FREE_P2P_GROUP_ID) {
+      curState.entries.filterNot { com.ldq.rdp.model.isFreeP2PRelayEntry(it) }
+    } else {
+      curState.entries.filterNot { it.id == cleanId }
+    }
     val nextState = RelayPoolState(
       entries = nextEntries,
       defaultPairIds = filterValidRelayPoolIds(curState.defaultPairIds, nextEntries),
@@ -761,6 +781,10 @@ class ProfileRepository(
     }
     writeRelayPoolStateLocked(curState.copy(autoBootstrapDone = true))
     false
+  }
+
+  fun needsFreeP2PPresetBackfill(): Boolean = synchronized(profileIoLock) {
+    com.ldq.rdp.update.needsFreeP2PPresetBackfill(loadRelayPoolStateLocked())
   }
 
   suspend fun syncFreeP2PNodes(

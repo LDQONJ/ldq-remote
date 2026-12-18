@@ -918,26 +918,31 @@ fun HomeScreen(
     val needsAutoBootstrap = withContext(Dispatchers.IO) {
       repository.prepareAutoBootstrapFreeP2P(curHostRelayIds)
     }
-    if (needsAutoBootstrap) {
+    val needsPresetBackfill = !needsAutoBootstrap && withContext(Dispatchers.IO) {
+      repository.needsFreeP2PPresetBackfill()
+    }
+    if (needsAutoBootstrap || needsPresetBackfill) {
       val res = withContext(Dispatchers.IO) {
         repository.syncFreeP2PNodes(
           mirrorPrefix = updateMirrorPrefix,
           currentHostRelayIds = curHostRelayIds,
-          autoMountHostIfEmpty = !AndroidHostPreferences.isHostRelayUserModified(context),
+          autoMountHostIfEmpty = needsAutoBootstrap && !AndroidHostPreferences.isHostRelayUserModified(context),
           markAutoBootstrapDone = true,
         )
       }
       res.onSuccess { outcome ->
         relayPoolState = outcome.poolState
         profiles = outcome.profiles
-        if (outcome.hostRelayPoolChanged && !AndroidHostPreferences.isHostRelayUserModified(context)) {
+        if (outcome.hostRelayPoolChanged &&
+          (needsPresetBackfill || !AndroidHostPreferences.isHostRelayUserModified(context))
+        ) {
           AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
         }
         if (outcome.profilesChanged) {
           triggerProbeAndWallpaperSync(outcome.profiles, forceImmediate = true)
         }
       }.onFailure { err ->
-        Log.i("HomeScreen", "auto bootstrap free P2P nodes deferred: ${err.message}")
+        Log.i("HomeScreen", "auto bootstrap/backfill free P2P nodes deferred: ${err.message}")
       }
     }
   }
@@ -5348,12 +5353,8 @@ private fun ProfileSectionEditorFields(
             },
             pool = relayPool,
             selectedIds = form.selectedPoolIds,
-            onToggle = { id ->
-              form.selectedPoolIds = if (form.selectedPoolIds.contains(id)) {
-                form.selectedPoolIds - id
-              } else {
-                form.selectedPoolIds + id
-              }
+            onSelectionChange = { next ->
+              form.selectedPoolIds = next
             },
             onManagePool = {
               onDismissForSubAction()

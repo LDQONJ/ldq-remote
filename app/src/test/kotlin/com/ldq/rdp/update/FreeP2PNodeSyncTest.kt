@@ -1,10 +1,16 @@
 package com.ldq.rdp.update
 
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.FREE_P2P_GROUP_ID
+import com.ldq.rdp.model.FREE_P2P_GROUP_NAME
 import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.RelayPoolState
 import com.ldq.rdp.model.RelayServerEntry
 import com.ldq.rdp.model.bindProfileToRelayPool
+import com.ldq.rdp.model.buildRelayPoolDisplayItems
+import com.ldq.rdp.model.expandRelayPoolIds
+import com.ldq.rdp.model.isRelayPoolDisplayItemSelected
+import com.ldq.rdp.model.toggleRelayPoolDisplayItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -263,5 +269,102 @@ class FreeP2PNodeSyncTest {
     assertFalse(prunedOut.hostRelayAutoMounted)
     assertTrue(prunedOut.hostRelayPoolChanged)
     assertEquals(listOf("free-id-2"), prunedOut.hostRelayPoolIds)
+  }
+
+  @Test
+  fun mergedFreeP2PDisplayCollapsesEntriesTogglesAllAndPreservesPresetKeyOnExpand() {
+    val pool = listOf(
+      RelayPoolEntry(id = "priv-1", name = "自建广州", addr = "gz.priv.test:34880", token = "pt1"),
+      RelayPoolEntry(id = "free-1", name = "免费1", addr = "f1.secret.test:34880", token = "ft1", presetKey = "k1", p2pOnly = true),
+      RelayPoolEntry(id = "free-2", name = "免费2", addr = "f2.secret.test:35880", token = "ft2", presetKey = "k2", p2pOnly = true),
+      RelayPoolEntry(id = "priv-2", name = "自建上海", addr = "sh.priv.test:34880"),
+    )
+
+    val displayItems = buildRelayPoolDisplayItems(pool)
+    assertEquals(3, displayItems.size)
+    assertEquals(listOf("priv-1", FREE_P2P_GROUP_ID, "priv-2"), displayItems.map { it.id })
+
+    val freeGroup = displayItems[1]
+    assertTrue(freeGroup.isFreeGroup)
+    assertEquals(FREE_P2P_GROUP_NAME, freeGroup.name)
+    assertNullOrEmptyCheck(freeGroup.manualEntry)
+    assertEquals(listOf("free-1", "free-2"), freeGroup.memberIds)
+    assertTrue(freeGroup.p2pOnly)
+
+    var selected = listOf("priv-1")
+    assertFalse(isRelayPoolDisplayItemSelected(freeGroup, selected))
+
+    selected = toggleRelayPoolDisplayItem(freeGroup, selected)
+    assertTrue(isRelayPoolDisplayItemSelected(freeGroup, selected))
+    assertEquals(listOf("priv-1", "free-1", "free-2"), selected)
+
+    selected = toggleRelayPoolDisplayItem(freeGroup, selected)
+    assertFalse(isRelayPoolDisplayItemSelected(freeGroup, selected))
+    assertEquals(listOf("priv-1"), selected)
+
+    val expanded = expandRelayPoolIds(pool, listOf("priv-2", FREE_P2P_GROUP_ID))
+    assertEquals(listOf("sh.priv.test:34880", "f1.secret.test:34880", "f2.secret.test:35880"), expanded.map { it.addr })
+    assertEquals(listOf("", "k1", "k2"), expanded.map { it.presetKey })
+  }
+
+  @Test
+  fun legacyPresetBackfillAdoptsUnkeyedFreeNodesAndRetiresRotatedUnkeyedEntries() {
+    val manualOnly = RelayPoolState(
+      entries = listOf(RelayPoolEntry(id = "m1", name = "自建节点", addr = "m1.priv.test:34880")),
+      autoBootstrapDone = true,
+    )
+    assertFalse(needsFreeP2PPresetBackfill(manualOnly))
+
+    val legacyState = RelayPoolState(
+      entries = listOf(
+        RelayPoolEntry(id = "m1", name = "自建节点", addr = "m1.priv.test:34880"),
+        RelayPoolEntry(id = "old-1", name = "LDQ 免费 P2P 1", addr = "f1.auto.test:34880", p2pOnly = true),
+        RelayPoolEntry(id = "old-retired", name = "LDQ免费P2P旧地址", addr = "old.auto.test:34880", p2pOnly = false),
+      ),
+      defaultPairIds = listOf("old-retired"),
+      bootstrappedFromV1 = true,
+      autoBootstrapDone = true,
+    )
+    assertTrue(needsFreeP2PPresetBackfill(legacyState))
+
+    val manifest = parseFreeP2PNodesManifest(
+      """
+      {
+        "schemaVersion": 1,
+        "nodes": [
+          { "presetKey": "free-1", "name": "LDQ 免费 P2P 1", "addr": "f1.auto.test:34880", "token": "t1", "p2pOnly": true },
+          { "presetKey": "free-2", "name": "LDQ 免费 P2P 2", "addr": "f2.auto.test:34880", "token": "t2", "p2pOnly": true }
+        ]
+      }
+      """.trimIndent(),
+    )
+    var seq = 1
+    val outcome = mergeFreeP2PNodes(
+      currentState = legacyState,
+      currentProfiles = listOf(
+        ConnectionProfile(
+          id = "p1",
+          name = "HomePC",
+          host = "127.0.0.1",
+          relayPoolIds = listOf("m1", "old-retired"),
+        ),
+      ),
+      manifest = manifest,
+      generateId = { "new-${seq++}" },
+      currentHostRelayIds = listOf("m1", "old-1"),
+      autoMountHostIfEmpty = false,
+      markAutoBootstrapDone = true,
+    )
+
+    assertFalse(needsFreeP2PPresetBackfill(outcome.poolState))
+    val display = buildRelayPoolDisplayItems(outcome.poolState.entries)
+    assertEquals(listOf("m1", FREE_P2P_GROUP_ID), display.map { it.id })
+    assertEquals(listOf("old-1", "new-1"), outcome.poolState.defaultPairIds)
+    assertEquals(listOf("m1", "old-1", "new-1"), outcome.hostRelayPoolIds)
+    assertEquals(listOf("m1", "old-1", "new-1"), outcome.profiles.single().relayPoolIds)
+  }
+
+  private fun assertNullOrEmptyCheck(entry: RelayPoolEntry?) {
+    assertTrue(entry == null)
   }
 }

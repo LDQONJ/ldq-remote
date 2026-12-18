@@ -297,3 +297,183 @@ func TestRelayPoolBackfillsAndPropagatesP2POnlyToLegacyProfiles(t *testing.T) {
 		t.Fatalf("expected backfillPoolNamesIntoProfiles to backfill P2POnly and PresetKey, changed=%v relays=%+v", bfChanged, bfOut[0].RelayServers)
 	}
 }
+
+func TestFreeP2PGroupEditBlockGroupDeleteAndViewerCollapse(t *testing.T) {
+	tmpDir := t.TempDir()
+	var phase atomic.Int32
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if phase.Load() == 1 {
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"nodes": [
+					{"presetKey": "free-a", "name": "免费A", "addr": "a.free.test:34880", "token": "ta", "p2pOnly": true},
+					{"presetKey": "free-b", "name": "免费B", "addr": "b.free.test:34880", "token": "tb", "p2pOnly": true}
+				]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"schemaVersion": 1,
+			"nodes": [
+				{"presetKey": "free-a", "name": "免费A", "addr": "a.free.test:34880", "token": "ta", "p2pOnly": true},
+				{"presetKey": "free-b", "name": "免费B", "addr": "b.free.test:34880", "token": "tb", "p2pOnly": true},
+				{"presetKey": "free-c", "name": "免费C", "addr": "c.free.test:34880", "token": "tc", "p2pOnly": true}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	privRes, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "私密节点",
+		Addr:  "priv.example.test:34880",
+		Token: "priv-tok",
+	})
+	if err != nil {
+		t.Fatalf("SaveRelayPoolEntry(priv): %v", err)
+	}
+	privID := privRes.Entry.ID
+
+	sync1, err := app.SyncFreeP2PNodes()
+	if err != nil {
+		t.Fatalf("SyncFreeP2PNodes(1): %v", err)
+	}
+	if len(sync1.SyncedIDs) != 2 {
+		t.Fatalf("expected 2 synced free nodes, got %v", sync1.SyncedIDs)
+	}
+
+	// Free P2P group/entry editing must be rejected.
+	if _, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		ID:   sync1.SyncedIDs[0],
+		Name: "篡改名称",
+		Addr: "a.free.test:34880",
+	}); err == nil {
+		t.Fatalf("expected SaveRelayPoolEntry on free entry to fail")
+	}
+	if _, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		ID:   FreeP2PRelayGroupID,
+		Name: "篡改分组",
+		Addr: "x.test:34880",
+	}); err == nil {
+		t.Fatalf("expected SaveRelayPoolEntry on FreeP2PRelayGroupID to fail")
+	}
+
+	// SaveRemoteProfile using FreeP2PRelayGroupID expands to all free P2P nodes.
+	profSnap, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:           "host-1",
+		Name:         "HomePC",
+		TunnelRoom:   "home",
+		TunnelToken:  "room-tok",
+		RelayPoolIDs: []string{privID, FreeP2PRelayGroupID},
+	})
+	if err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+	if len(profSnap.Profiles[0].RelayPoolIDs) != 3 {
+		t.Fatalf("expected FreeP2PRelayGroupID expanded to 3 IDs (priv + 2 free), got %+v", profSnap.Profiles[0].RelayPoolIDs)
+	}
+
+	// Native viewer receives collapsed single free P2P chip with empty Addr.
+	vEntries := app.viewerRelayPoolEntries()
+	if len(vEntries) != 2 || vEntries[1].ID != FreeP2PRelayGroupID || vEntries[1].Name != FreeP2PRelayGroupName || vEntries[1].Addr != "" {
+		t.Fatalf("unexpected collapsed viewerRelayPoolEntries: %+v", vEntries)
+	}
+	vIDs := app.viewerRelayPoolIDs(profSnap.Profiles[0].RelayPoolIDs)
+	if len(vIDs) != 2 || vIDs[0] != privID || vIDs[1] != FreeP2PRelayGroupID {
+		t.Fatalf("unexpected collapsed viewerRelayPoolIDs: %+v", vIDs)
+	}
+
+	// Phase 2 adds a 3rd free node -> profile & host that already selected free group auto-include it.
+	phase.Store(2)
+	sync2, err := app.SyncFreeP2PNodes()
+	if err != nil {
+		t.Fatalf("SyncFreeP2PNodes(2): %v", err)
+	}
+	if len(sync2.HostRelayPoolIDs) != 3 {
+		t.Fatalf("expected HostRelayPoolIDs auto-extended to 3 free nodes, got %+v", sync2.HostRelayPoolIDs)
+	}
+	if len(sync2.ClientSnapshot.Profiles[0].RelayPoolIDs) != 4 {
+		t.Fatalf("expected profile RelayPoolIDs auto-extended to 4 (priv + 3 free), got %+v", sync2.ClientSnapshot.Profiles[0].RelayPoolIDs)
+	}
+
+	// Deleting FreeP2PRelayGroupID removes all free P2P entries while preserving manual entry.
+	delRes, err := app.DeleteRelayPoolEntry(FreeP2PRelayGroupID)
+	if err != nil {
+		t.Fatalf("DeleteRelayPoolEntry(FreeP2PRelayGroupID): %v", err)
+	}
+	if !delRes.HostSyncPending {
+		t.Fatalf("expected HostSyncPending=true when host mounted free nodes before group delete")
+	}
+	if len(delRes.RelayPool) != 1 || delRes.RelayPool[0].ID != privID {
+		t.Fatalf("expected only manual node preserved after free group delete, got %+v", delRes.RelayPool)
+	}
+	if len(delRes.ClientSnapshot.Profiles[0].RelayPoolIDs) != 1 || delRes.ClientSnapshot.Profiles[0].RelayPoolIDs[0] != privID {
+		t.Fatalf("expected profile unbound from deleted free group leaving privID, got %+v", delRes.ClientSnapshot.Profiles[0].RelayPoolIDs)
+	}
+}
+
+func TestAutoBackfillLegacyFreeP2PWithoutPresetKeyMergesAutomatically(t *testing.T) {
+	tmpDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"schemaVersion": 1,
+			"nodes": [
+				{"presetKey": "free-1", "name": "LDQ免费1", "addr": "f1.auto.test:34880", "token": "t1", "p2pOnly": true},
+				{"presetKey": "free-2", "name": "LDQ免费2", "addr": "f2.auto.test:34880", "token": "t2", "p2pOnly": true}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	// Seed legacy relay_pool.json containing 1 manual node + 2 legacy free nodes missing presetKey.
+	seedState := relayPoolDiskState{
+		Entries: []RelayPoolEntry{
+			{ID: "priv-1", Name: "我的自建节点", Addr: "priv.auto.test:34880", Token: "pt"},
+			{ID: "legacy-f1", Name: "LDQ 免费 P2P 节点1", Addr: "f1.auto.test:34880", Token: "t1", P2POnly: true},
+			{ID: "legacy-f2", Name: "LDQ 免费 P2P 节点2", Addr: "f2.auto.test:34880", Token: "t2", P2POnly: true},
+		},
+		HostRelayIDs:       []string{"priv-1", "legacy-f1"},
+		DefaultPairIDs:     []string{"legacy-f1"},
+		BootstrappedFromV1: true,
+		AutoBootstrapDone:  true,
+	}
+	if err := saveRelayPoolStateAtomic(app.relayPoolFilePath(), seedState); err != nil {
+		t.Fatalf("saveRelayPoolStateAtomic: %v", err)
+	}
+
+	if !app.needsFreeP2PPresetBackfill() {
+		t.Fatalf("expected needsFreeP2PPresetBackfill()=true for legacy entries missing presetKey")
+	}
+	if !app.runAutoBackfillFreeP2PPresets() {
+		t.Fatalf("expected runAutoBackfillFreeP2PPresets()=true")
+	}
+	if app.needsFreeP2PPresetBackfill() {
+		t.Fatalf("expected needsFreeP2PPresetBackfill()=false after auto backfill")
+	}
+
+	vEntries := app.viewerRelayPoolEntries()
+	if len(vEntries) != 2 || vEntries[1].ID != FreeP2PRelayGroupID || vEntries[1].Name != FreeP2PRelayGroupName {
+		t.Fatalf("expected legacy entries collapsed into single FreeP2P group, got %+v", vEntries)
+	}
+
+	// Deleting the merged free group leaves only manual entry, and auto backfill stays quiet afterwards.
+	if _, err := app.DeleteRelayPoolEntry(FreeP2PRelayGroupID); err != nil {
+		t.Fatalf("DeleteRelayPoolEntry: %v", err)
+	}
+	if app.needsFreeP2PPresetBackfill() || app.runAutoBackfillFreeP2PPresets() {
+		t.Fatalf("expected no backfill once free group deleted leaving only manual node")
+	}
+}

@@ -996,18 +996,38 @@ function splitLegacyServerAddrs(raw) {
     .filter(Boolean);
 }
 
-function getRelayUsageNames(id) {
+function getRelayUsageNames(idsOrId) {
+  const idSet = new Set(
+    (Array.isArray(idsOrId) ? idsOrId : [idsOrId])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean)
+  );
+  if (idSet.size === 0) return [];
   const names = [];
-  if (selectedHostRelayIds.includes(id)) {
+  if (selectedHostRelayIds.some((id) => idSet.has(id))) {
     names.push("本机被控");
   }
   const profs = currentClientSnap?.profiles || [];
   profs.forEach((p) => {
-    if (Array.isArray(p.relayPoolIds) && p.relayPoolIds.includes(id)) {
+    if (Array.isArray(p.relayPoolIds) && p.relayPoolIds.some((id) => idSet.has(id))) {
       names.push(p.name || p.tunnelRoom || "未命名设备");
     }
   });
   return names;
+}
+
+function getRelayPoolViewApi() {
+  return window.LdqRelayPoolView || {
+    FREE_P2P_GROUP_ID: "__ldq_free_p2p__",
+    FREE_P2P_GROUP_NAME: "LDQ免费P2P节点",
+    buildDisplayRelayPoolRows: (pool) => (Array.isArray(pool) ? pool.map((e) => ({ ...e, isFreeGroup: false, memberIds: [e.id] })) : []),
+    isDisplayRelaySelected: (item, ids) => (Array.isArray(ids) ? ids.includes(item?.id) : false),
+    toggleDisplayRelaySelection: (item, ids) => {
+      const cur = Array.isArray(ids) ? ids : [];
+      return cur.includes(item?.id) ? cur.filter((x) => x !== item?.id) : [...cur, item?.id];
+    },
+    expandPoolIdsWithFreeGroup: (ids) => (Array.isArray(ids) ? ids : []),
+  };
 }
 
 function formatCompactPoolAddr(addr) {
@@ -1041,32 +1061,32 @@ function resolveMatchedPoolIDsFromProfile(profile, pool) {
   return out;
 }
 
-function renderRelayChipSelector({ containerId, pool, selectedIds, onToggle, emptyHint }) {
+function renderRelayChipSelector({ containerId, pool, selectedIds, onSelectionChange, emptyHint }) {
   const box = document.getElementById(containerId);
   if (!box) return;
   box.innerHTML = "";
-  const list = Array.isArray(pool) ? pool : [];
-  if (list.length === 0) {
+  const api = getRelayPoolViewApi();
+  const displayRows = api.buildDisplayRelayPoolRows(pool);
+  if (displayRows.length === 0) {
     const hint = document.createElement("div");
     hint.className = "relay-empty-hint";
     hint.textContent = emptyHint || "中转服务器列表为空，请先在「设置」中添加";
     box.appendChild(hint);
     return;
   }
-  const selectedSet = new Set(Array.isArray(selectedIds) ? selectedIds : []);
-  list.forEach((entry) => {
-    const isSel = selectedSet.has(entry.id);
+  displayRows.forEach((item) => {
+    const isSel = api.isDisplayRelaySelected(item, selectedIds);
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `relay-sel-chip${isSel ? " selected" : ""}`;
-    btn.onclick = () => onToggle(entry.id);
+    btn.onclick = () => onSelectionChange(api.toggleDisplayRelaySelection(item, selectedIds));
 
     const chk = document.createElement("span");
     chk.className = "relay-sel-check";
     chk.textContent = isSel ? "✓" : "+";
 
     const nameSpan = document.createElement("span");
-    nameSpan.textContent = entry.name || "未命名";
+    nameSpan.textContent = item.name || "未命名";
 
     btn.appendChild(chk);
     btn.appendChild(nameSpan);
@@ -1080,12 +1100,8 @@ function refreshAllRelaySelectors() {
     pool: currentRelayPool,
     selectedIds: selectedHostRelayIds,
     emptyHint: "暂未添加全局中转节点，点击上方“+”添加后再勾选本机挂载节点",
-    onToggle: (id) => {
-      if (selectedHostRelayIds.includes(id)) {
-        selectedHostRelayIds = selectedHostRelayIds.filter((x) => x !== id);
-      } else {
-        selectedHostRelayIds = [...selectedHostRelayIds, id];
-      }
+    onSelectionChange: (nextIds) => {
+      selectedHostRelayIds = nextIds;
       setDirty(true);
       refreshAllRelaySelectors();
     },
@@ -1095,12 +1111,8 @@ function refreshAllRelaySelectors() {
     pool: currentRelayPool,
     selectedIds: selectedPairRelayIds,
     emptyHint: "暂未配置全局中转节点，将仅通过局域网自动发现",
-    onToggle: (id) => {
-      if (selectedPairRelayIds.includes(id)) {
-        selectedPairRelayIds = selectedPairRelayIds.filter((x) => x !== id);
-      } else {
-        selectedPairRelayIds = [...selectedPairRelayIds, id];
-      }
+    onSelectionChange: (nextIds) => {
+      selectedPairRelayIds = nextIds;
       updatePairServerSummaryHint();
       refreshAllRelaySelectors();
     },
@@ -1110,12 +1122,8 @@ function refreshAllRelaySelectors() {
     pool: currentRelayPool,
     selectedIds: selectedReRelayIds,
     emptyHint: "暂无可选节点，请点击右上角「管理中转节点」添加",
-    onToggle: (id) => {
-      if (selectedReRelayIds.includes(id)) {
-        selectedReRelayIds = selectedReRelayIds.filter((x) => x !== id);
-      } else {
-        selectedReRelayIds = [...selectedReRelayIds, id];
-      }
+    onSelectionChange: (nextIds) => {
+      selectedReRelayIds = nextIds;
       refreshAllRelaySelectors();
     },
   });
@@ -1124,8 +1132,12 @@ function refreshAllRelaySelectors() {
 function updatePairServerSummaryHint() {
   const hint = document.getElementById("pairServerSummaryHint");
   if (!hint) return;
-  const byId = new Map(currentRelayPool.map((e) => [e.id, e]));
-  const pickedNames = selectedPairRelayIds.map((id) => byId.get(id)?.name).filter(Boolean);
+  const api = getRelayPoolViewApi();
+  const displayRows = api.buildDisplayRelayPoolRows(currentRelayPool);
+  const pickedNames = displayRows
+    .filter((item) => api.isDisplayRelaySelected(item, selectedPairRelayIds))
+    .map((item) => item.name)
+    .filter(Boolean);
   const extra = document.getElementById("pairServerInput")?.value?.trim() || "";
   if (pickedNames.length > 0) {
     hint.textContent = extra ? `${pickedNames.join("、")} + 临时` : `已选：${pickedNames.join("、")}`;
@@ -1147,18 +1159,21 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
     const clean = Array.isArray(pool) ? pool : [];
     if (!force && hasPendingEdits()) return;
     pendingConfirmDeleteId = "";
-    poolRows = clean.map((e) => ({
+    const displayRows = getRelayPoolViewApi().buildDisplayRelayPoolRows(clean);
+    poolRows = displayRows.map((e) => ({
       id: e.id,
       name: String(e.name || ""),
-      addr: String(e.addr || ""),
-      token: String(e.token || ""),
-      tokenConfigured: Boolean(e.tokenConfigured || String(e.token || "").trim() !== ""),
+      addr: e.isFreeGroup ? "" : String(e.addr || ""),
+      token: e.isFreeGroup ? "" : String(e.token || ""),
+      tokenConfigured: e.isFreeGroup ? false : Boolean(e.tokenConfigured || String(e.token || "").trim() !== ""),
       presetKey: String(e.presetKey || ""),
       p2pOnly: Boolean(e.p2pOnly),
+      isFreeGroup: Boolean(e.isFreeGroup),
+      memberIds: Array.isArray(e.memberIds) ? [...e.memberIds] : [],
       editing: false,
       draftName: String(e.name || ""),
-      draftAddr: String(e.addr || ""),
-      draftToken: String(e.token || ""),
+      draftAddr: e.isFreeGroup ? "" : String(e.addr || ""),
+      draftToken: e.isFreeGroup ? "" : String(e.token || ""),
       draftTokenDirty: false,
       busy: false,
     }));
@@ -1325,18 +1340,25 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
         nameSpan.className = "relay-item-name";
         nameSpan.textContent = row.name;
 
-        const addrSpan = document.createElement("span");
-        addrSpan.className = "relay-item-addr mono-small";
-        addrSpan.textContent = row.addr;
-
-        const tokTag = document.createElement("span");
-        const hasTok = Boolean((row.token && row.token.trim()) || row.tokenConfigured);
-        tokTag.className = `tag ${hasTok ? "tag-success" : ""}`;
-        tokTag.textContent = hasTok ? "已设密钥" : "无密钥";
-
         info.appendChild(nameSpan);
-        info.appendChild(addrSpan);
-        info.appendChild(tokTag);
+        if (row.isFreeGroup) {
+          const freeTag = document.createElement("span");
+          freeTag.className = "tag tag-success";
+          freeTag.textContent = "官方免费节点";
+          info.appendChild(freeTag);
+        } else {
+          const addrSpan = document.createElement("span");
+          addrSpan.className = "relay-item-addr mono-small";
+          addrSpan.textContent = row.addr;
+
+          const tokTag = document.createElement("span");
+          const hasTok = Boolean((row.token && row.token.trim()) || row.tokenConfigured);
+          tokTag.className = `tag ${hasTok ? "tag-success" : ""}`;
+          tokTag.textContent = hasTok ? "已设密钥" : "无密钥";
+
+          info.appendChild(addrSpan);
+          info.appendChild(tokTag);
+        }
         if (row.p2pOnly) {
           const p2pTag = document.createElement("span");
           p2pTag.className = "tag";
@@ -1347,31 +1369,36 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
 
         const isConfirming = pendingConfirmDeleteId === row.id;
         if (isConfirming) {
-          const usages = getRelayUsageNames(row.id);
+          const usages = getRelayUsageNames(row.isFreeGroup ? row.memberIds : row.id);
           const warn = document.createElement("div");
           warn.className = "relay-warn-inline";
           warn.textContent = usages.length > 0
-            ? `正被「${usages.join("、")}」使用，再次点击确认将删除并解除关联`
-            : "再次点击「确认删除」移除此节点";
+            ? `正被「${usages.join("、")}」使用；再次点击确认将删除并解除关联`
+            : row.isFreeGroup
+              ? "再次点击「确认删除」移除全部 LDQ免费P2P节点"
+              : "再次点击「确认删除」移除此节点";
           infoCol.appendChild(warn);
         }
 
         const actions = document.createElement("div");
         actions.className = "relay-row-actions";
 
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "btn btn-xs btn-outline";
-        editBtn.textContent = "编辑";
-        editBtn.onclick = () => {
-          pendingConfirmDeleteId = "";
-          row.editing = true;
-          row.draftName = row.name;
-          row.draftAddr = row.addr;
-          row.draftToken = row.token;
-          row.draftTokenDirty = false;
-          render(idx);
-        };
+        if (!row.isFreeGroup) {
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "btn btn-xs btn-outline";
+          editBtn.textContent = "编辑";
+          editBtn.onclick = () => {
+            pendingConfirmDeleteId = "";
+            row.editing = true;
+            row.draftName = row.name;
+            row.draftAddr = row.addr;
+            row.draftToken = row.token;
+            row.draftTokenDirty = false;
+            render(idx);
+          };
+          actions.appendChild(editBtn);
+        }
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
@@ -1390,9 +1417,10 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
             const res = await api.DeleteRelayPoolEntry(row.id);
             pendingConfirmDeleteId = "";
             currentRelayPool = res.relayPool || [];
-            selectedHostRelayIds = selectedHostRelayIds.filter((x) => x !== row.id);
-            selectedPairRelayIds = selectedPairRelayIds.filter((x) => x !== row.id);
-            selectedReRelayIds = selectedReRelayIds.filter((x) => x !== row.id);
+            const removedSet = new Set(row.isFreeGroup ? row.memberIds : [row.id]);
+            selectedHostRelayIds = selectedHostRelayIds.filter((x) => !removedSet.has(x));
+            selectedPairRelayIds = selectedPairRelayIds.filter((x) => !removedSet.has(x));
+            selectedReRelayIds = selectedReRelayIds.filter((x) => !removedSet.has(x));
             if (res.clientSnapshot) {
               currentClientSnap = res.clientSnapshot;
               renderRemoteClientUI(res.clientSnapshot);
@@ -1412,7 +1440,6 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
           }
         };
 
-        actions.appendChild(editBtn);
         actions.appendChild(delBtn);
         wrap.appendChild(infoCol);
         wrap.appendChild(actions);
@@ -1533,13 +1560,15 @@ function syncFormFromSnapshot(snap) {
 }
 
 function collectConfigFromForm() {
-  if (selectedHostRelayIds.length === 0) {
+  const expandedHostIds = getRelayPoolViewApi().expandPoolIdsWithFreeGroup(selectedHostRelayIds, currentRelayPool);
+  if (expandedHostIds.length === 0) {
     showToast("请至少在本机被控配置中勾选一个中转节点", true);
     return null;
   }
+  selectedHostRelayIds = expandedHostIds;
   const base = currentSnapshot?.config || {};
   const byId = new Map(currentRelayPool.map((e) => [e.id, e]));
-  const picked = selectedHostRelayIds
+  const picked = expandedHostIds
     .map((id) => byId.get(id))
     .filter(Boolean)
     .map((e) => ({
@@ -4939,7 +4968,7 @@ function wireRemoteClientEvents() {
         errBanner.classList.remove("hidden");
         return;
       }
-      req.relayPoolIds = [...selectedPairRelayIds];
+      req.relayPoolIds = getRelayPoolViewApi().expandPoolIdsWithFreeGroup(selectedPairRelayIds, currentRelayPool);
       req.serverAddr = document.getElementById("pairServerInput").value.trim();
       req.peerHintIp = document.getElementById("pairPeerHintInput")?.value.trim() || "";
     }
@@ -5299,7 +5328,8 @@ function wireRemoteClientEvents() {
       ? "P2P_FIRST"
       : editorState.transportMode;
     const byId = new Map(currentRelayPool.map((e) => [e.id, e]));
-    const selectedPoolEntries = selectedReRelayIds.map((id) => byId.get(id)).filter(Boolean);
+    const expandedReIds = getRelayPoolViewApi().expandPoolIdsWithFreeGroup(selectedReRelayIds, currentRelayPool);
+    const selectedPoolEntries = expandedReIds.map((id) => byId.get(id)).filter(Boolean);
     if (effectiveTransport !== "DIRECT_TCP" && selectedPoolEntries.length === 0) {
       showToast("请至少选择一个中转节点（可在「设置」中添加）", true);
       return;
@@ -5350,7 +5380,7 @@ function wireRemoteClientEvents() {
       aggressivePunch: document.getElementById("reAggressivePunchCheck").checked,
       tunnelServer: tunnelSrvVal,
       relayServers: relayEntries,
-      relayPoolIds: [...selectedReRelayIds],
+      relayPoolIds: expandedReIds,
       tunnelPort: tunnelPortVal,
       tunnelRoom: document.getElementById("reTunnelRoomInput").value.trim() || "win-pc",
       tunnelToken: document.getElementById("reTunnelTokenInput").value,

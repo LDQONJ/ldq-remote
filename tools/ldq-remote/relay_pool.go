@@ -17,6 +17,138 @@ import (
 
 const relayPoolFileName = "relay_pool.json"
 
+const (
+	FreeP2PRelayGroupID   = "__ldq_free_p2p__"
+	FreeP2PRelayGroupName = "LDQ免费P2P节点"
+)
+
+func isFreeP2PRelayEntry(e RelayPoolEntry) bool {
+	return strings.TrimSpace(e.PresetKey) != ""
+}
+
+func expandPoolIDsWithFreeGroup(pool []RelayPoolEntry, ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	validSet := make(map[string]bool, len(pool))
+	freeIDs := make([]string, 0)
+	freeSet := make(map[string]bool)
+	for _, e := range pool {
+		validSet[e.ID] = true
+		if isFreeP2PRelayEntry(e) {
+			freeIDs = append(freeIDs, e.ID)
+			freeSet[e.ID] = true
+		}
+	}
+	hasAnyFree := false
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == FreeP2PRelayGroupID || freeSet[id] {
+			hasAnyFree = true
+			break
+		}
+	}
+	out := make([]string, 0, len(ids)+len(freeIDs))
+	seen := make(map[string]bool, len(ids)+len(freeIDs))
+	appendAllFree := func() {
+		for _, fid := range freeIDs {
+			if !seen[fid] {
+				seen[fid] = true
+				out = append(out, fid)
+			}
+		}
+	}
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if id == FreeP2PRelayGroupID {
+			appendAllFree()
+			continue
+		}
+		if validSet[id] && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if hasAnyFree {
+		appendAllFree()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func collapseViewerRelayPoolEntries(entries []RelayPoolEntry) []viewerRelayPoolEntry {
+	freeAllP2POnly := true
+	hasFree := false
+	for _, e := range entries {
+		if isFreeP2PRelayEntry(e) {
+			hasFree = true
+			if !e.P2POnly {
+				freeAllP2POnly = false
+			}
+		}
+	}
+	out := make([]viewerRelayPoolEntry, 0, len(entries))
+	emittedFree := false
+	for _, e := range entries {
+		if isFreeP2PRelayEntry(e) {
+			if hasFree && !emittedFree {
+				emittedFree = true
+				out = append(out, viewerRelayPoolEntry{
+					ID:      FreeP2PRelayGroupID,
+					Name:    FreeP2PRelayGroupName,
+					Addr:    "",
+					P2POnly: freeAllP2POnly,
+				})
+			}
+			continue
+		}
+		out = append(out, viewerRelayPoolEntry{
+			ID:      e.ID,
+			Name:    e.Name,
+			Addr:    e.Addr,
+			P2POnly: e.P2POnly,
+		})
+	}
+	return out
+}
+
+func collapseViewerRelayPoolIDs(pool []RelayPoolEntry, ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	freeSet := make(map[string]bool)
+	for _, e := range pool {
+		if isFreeP2PRelayEntry(e) {
+			freeSet[e.ID] = true
+		}
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if id == FreeP2PRelayGroupID || freeSet[id] {
+			if !seen[FreeP2PRelayGroupID] {
+				seen[FreeP2PRelayGroupID] = true
+				out = append(out, FreeP2PRelayGroupID)
+			}
+			continue
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // RelayPoolEntry defines a named relay node managed in global Settings and referenced
 // by immutable ID from Host service config, saved remote device profiles, and PIN pairing.
 type RelayPoolEntry struct {
@@ -454,12 +586,12 @@ func expandPoolIDsToRelayServers(pool []RelayPoolEntry, ids []string) ([]tunnel.
 	for _, e := range pool {
 		byID[e.ID] = e
 	}
-	seenIDs := make(map[string]bool, len(ids))
-	seenKeys := make(map[string]bool, len(ids))
-	outRelays := make([]tunnel.RelayServerEntry, 0, len(ids))
-	outIDs := make([]string, 0, len(ids))
-	for _, rawID := range ids {
-		id := strings.TrimSpace(rawID)
+	resolvedIDs := expandPoolIDsWithFreeGroup(pool, ids)
+	seenIDs := make(map[string]bool, len(resolvedIDs))
+	seenKeys := make(map[string]bool, len(resolvedIDs))
+	outRelays := make([]tunnel.RelayServerEntry, 0, len(resolvedIDs))
+	outIDs := make([]string, 0, len(resolvedIDs))
+	for _, id := range resolvedIDs {
 		if id == "" || seenIDs[id] {
 			continue
 		}
@@ -654,6 +786,10 @@ func relaySlicesEqual(a, b []tunnel.RelayServerEntry) bool {
 }
 
 func (a *App) SaveRelayPoolEntry(req SaveRelayPoolEntryRequest) (RelayPoolMutationResult, error) {
+	reqID := strings.TrimSpace(req.ID)
+	if reqID == FreeP2PRelayGroupID {
+		return RelayPoolMutationResult{}, errors.New("LDQ免费P2P节点不支持编辑")
+	}
 	cleanName := strings.TrimSpace(req.Name)
 	cleanAddr := strings.TrimSpace(req.Addr)
 	if cleanName == "" {
@@ -692,10 +828,14 @@ func (a *App) SaveRelayPoolEntry(req SaveRelayPoolEntryRequest) (RelayPoolMutati
 		return RelayPoolMutationResult{}, poolErr
 	}
 
-	reqID := strings.TrimSpace(req.ID)
 	editIdx := -1
 	for i, e := range st.Entries {
 		if reqID != "" && e.ID == reqID {
+			if isFreeP2PRelayEntry(e) {
+				a.relayPoolMu.Unlock()
+				a.clientMu.Unlock()
+				return RelayPoolMutationResult{}, errors.New("LDQ免费P2P节点不支持编辑")
+			}
 			editIdx = i
 			continue
 		}
@@ -804,15 +944,35 @@ func (a *App) DeleteRelayPoolEntry(id string) (RelayPoolMutationResult, error) {
 		return RelayPoolMutationResult{}, poolErr
 	}
 	hostTouched := false
-	for _, hid := range st.HostRelayIDs {
-		if hid == id {
-			hostTouched = true
-			break
+	deleteFreeGroup := id == FreeP2PRelayGroupID
+	if deleteFreeGroup {
+		freeSet := make(map[string]bool)
+		for _, e := range st.Entries {
+			if isFreeP2PRelayEntry(e) {
+				freeSet[e.ID] = true
+			}
+		}
+		for _, hid := range st.HostRelayIDs {
+			if freeSet[hid] {
+				hostTouched = true
+				break
+			}
+		}
+	} else {
+		for _, hid := range st.HostRelayIDs {
+			if hid == id {
+				hostTouched = true
+				break
+			}
 		}
 	}
 	nextEntries := make([]RelayPoolEntry, 0, len(st.Entries))
 	for _, e := range st.Entries {
-		if e.ID != id {
+		if deleteFreeGroup {
+			if !isFreeP2PRelayEntry(e) {
+				nextEntries = append(nextEntries, e)
+			}
+		} else if e.ID != id {
 			nextEntries = append(nextEntries, e)
 		}
 	}
@@ -858,7 +1018,7 @@ func (a *App) SaveDefaultPairRelayIDs(ids []string) error {
 	if err != nil {
 		return err
 	}
-	st.DefaultPairIDs = filterValidRelayIDs(ids, st.Entries)
+	st.DefaultPairIDs = filterValidRelayIDs(expandPoolIDsWithFreeGroup(st.Entries, ids), st.Entries)
 	st.BootstrappedFromV1 = true
 	return saveRelayPoolStateAtomic(poolPath, st)
 }

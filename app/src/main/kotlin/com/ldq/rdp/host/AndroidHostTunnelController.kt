@@ -1120,17 +1120,7 @@ internal object AndroidHostTunnelController {
   private fun resolveSelectedHostRelays(appCtx: Context, poolIds: List<String>): List<RelayServerEntry> {
     if (poolIds.isEmpty()) return emptyList()
     val poolState = ProfileRepository(appCtx).loadRelayPoolState()
-    val byId = poolState.entries.associateBy { it.id }
-    return poolIds.mapNotNull { id ->
-      byId[id]?.let { entry ->
-        RelayServerEntry(
-          addr = entry.addr.trim(),
-          token = entry.token,
-          name = entry.name.trim(),
-          p2pOnly = entry.p2pOnly,
-        )
-      }
-    }
+    return com.ldq.rdp.model.expandRelayPoolIds(poolState.entries, poolIds)
   }
 
   private fun registerWallpaperObserverLocked(appCtx: Context) {

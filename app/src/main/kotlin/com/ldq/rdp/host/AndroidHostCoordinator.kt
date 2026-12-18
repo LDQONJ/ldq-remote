@@ -426,8 +426,14 @@ object AndroidHostCoordinator {
     val target = deletedId.trim()
     if (target.isEmpty()) return
     val prevIds = _settings.value.relayPoolIds
-    if (!prevIds.contains(target)) return
-    applySyncedHostRelayPoolIds(appCtx, prevIds.filterNot { it == target })
+    val nextIds = if (target == com.ldq.rdp.model.FREE_P2P_GROUP_ID) {
+      val remaining = com.ldq.rdp.data.ProfileRepository(appCtx).loadRelayPoolState().entries.mapTo(hashSetOf()) { it.id }
+      prevIds.filter { remaining.contains(it) }
+    } else {
+      prevIds.filterNot { it == target }
+    }
+    if (nextIds == prevIds) return
+    applySyncedHostRelayPoolIds(appCtx, nextIds)
   }
 
   fun kickController(sessionId: String) {

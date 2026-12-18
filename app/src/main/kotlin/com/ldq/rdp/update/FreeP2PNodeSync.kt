@@ -57,6 +57,17 @@ data class FreeP2PSyncOutcome(
  * no paired remote profiles, and no host-mounted relay IDs) and auto-bootstrap
  * has not yet completed.
  */
+private fun isLegacyFreeP2PDisplayName(name: String): Boolean {
+  val compact = name.trim().replace(" ", "").replace("　", "").lowercase()
+  return compact.contains("ldq免费p2p")
+}
+
+fun isLegacyFreeP2PCandidate(entry: RelayPoolEntry): Boolean =
+  entry.presetKey.trim().isEmpty() && (entry.p2pOnly || isLegacyFreeP2PDisplayName(entry.name))
+
+fun needsFreeP2PPresetBackfill(poolState: RelayPoolState): Boolean =
+  poolState.entries.any(::isLegacyFreeP2PCandidate)
+
 fun shouldAutoBootstrapFreeP2P(
   poolState: RelayPoolState,
   profiles: List<ConnectionProfile>,
@@ -245,16 +256,30 @@ fun mergeFreeP2PNodes(
       removed++
       continue
     }
+    if (pk.isEmpty() && isLegacyFreeP2PCandidate(entry) && syncedIds.isNotEmpty()) {
+      rebind[entry.id] = syncedIds.first()
+      removed++
+      continue
+    }
     keptEntries.add(entry)
   }
 
   val normalizedEntries = normalizeRelayPoolEntries(keptEntries)
   val validSyncedIds = filterValidRelayPoolIds(syncedIds, normalizedEntries)
+  val syncedSet = validSyncedIds.toHashSet()
+  fun expandSyncedGroupIfActive(ids: List<String>): List<String> {
+    if (validSyncedIds.isEmpty() || ids.none { it in syncedSet }) return ids
+    val seen = ids.toHashSet()
+    val missing = validSyncedIds.filter { seen.add(it) }
+    return if (missing.isEmpty()) ids else ids + missing
+  }
+
   val (remappedDefaults, _) = remapProfilePoolIds(currentState.defaultPairIds, rebind)
-  val nextDefaultIds = if (remappedDefaults.isEmpty() && validSyncedIds.isNotEmpty()) {
+  val validDefaultIds = filterValidRelayPoolIds(remappedDefaults, normalizedEntries)
+  val nextDefaultIds = if (validDefaultIds.isEmpty() && validSyncedIds.isNotEmpty()) {
     validSyncedIds
   } else {
-    filterValidRelayPoolIds(remappedDefaults, normalizedEntries)
+    expandSyncedGroupIfActive(validDefaultIds)
   }
 
   val nextPoolState = RelayPoolState(
@@ -267,16 +292,17 @@ fun mergeFreeP2PNodes(
   val (remappedHostIds, _) = remapProfilePoolIds(currentHostRelayIds, rebind)
   val validHostIds = filterValidRelayPoolIds(remappedHostIds, normalizedEntries)
   val hostAutoMounted = autoMountHostIfEmpty && validHostIds.isEmpty() && validSyncedIds.isNotEmpty()
-  val nextHostRelayIds = if (hostAutoMounted) validSyncedIds else validHostIds
+  val nextHostRelayIds = if (hostAutoMounted) validSyncedIds else expandSyncedGroupIfActive(validHostIds)
   val hostRelayPoolChanged = nextHostRelayIds != currentHostRelayIds
 
   var reboundProfiles = false
   val remappedProfiles = currentProfiles.map { profile ->
-    if (rebind.isEmpty() || profile.relayPoolIds.isEmpty()) {
+    if (profile.relayPoolIds.isEmpty()) {
       profile
     } else {
-      val (nextIds, ch) = remapProfilePoolIds(profile.relayPoolIds, rebind)
-      if (ch) {
+      val (remappedIds, ch) = remapProfilePoolIds(profile.relayPoolIds, rebind)
+      val nextIds = expandSyncedGroupIfActive(remappedIds)
+      if (ch || nextIds != profile.relayPoolIds) {
         reboundProfiles = true
         profile.copy(relayPoolIds = nextIds)
       } else {
@@ -287,7 +313,6 @@ fun mergeFreeP2PNodes(
   val propagatedProfiles = propagateRelayPoolToProfiles(normalizedEntries, remappedProfiles)
   val profilesChanged = reboundProfiles || propagatedProfiles != currentProfiles
 
-  val syncedSet = validSyncedIds.toHashSet()
   val boundProfilesCount = propagatedProfiles.count { p -> p.relayPoolIds.any { it in syncedSet } }
 
   val ops = buildList {

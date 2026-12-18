@@ -273,6 +273,9 @@ func (a *App) startup(ctx context.Context) {
 	}
 	go func() {
 		a.maybeAutoBootstrapFreshHost()
+		if a.maybeAutoBackfillFreeP2PPresets() && a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
+		}
 		_, _ = a.GetDashboard()
 	}()
 	go a.trayMonitorLoop(ctx)

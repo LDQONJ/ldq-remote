@@ -1222,11 +1222,9 @@ internal fun AndroidHostManagementSections(
               subtitle = "其他设备可通过以下中转节点找到本机",
               pool = relayPool,
               selectedIds = settings.relayPoolIds,
-              onToggle = { id ->
+              onSelectionChange = { next ->
                 AndroidHostPreferences.markHostRelayUserModified(context, true)
                 AndroidHostCoordinator.updateSettings(context) { prev ->
-                  val cur = prev.relayPoolIds
-                  val next = if (cur.contains(id)) cur.filterNot { it == id } else cur + id
                   prev.copy(relayPoolIds = next)
                 }
               },

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strings"
@@ -10,6 +11,24 @@ import (
 
 	tunnel "com.ldq/ldq-tunnel"
 )
+
+func isLegacyFreeP2PDisplayName(name string) bool {
+	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(name), " ", ""), "　", ""))
+	return strings.Contains(compact, "ldq免费p2p")
+}
+
+func isLegacyFreeP2PRelayCandidate(e RelayPoolEntry) bool {
+	return strings.TrimSpace(e.PresetKey) == "" && (e.P2POnly || isLegacyFreeP2PDisplayName(e.Name))
+}
+
+func needsFreeP2PPresetBackfill(st relayPoolDiskState) bool {
+	for _, e := range st.Entries {
+		if isLegacyFreeP2PRelayCandidate(e) {
+			return true
+		}
+	}
+	return false
+}
 
 const defaultFreeP2PNodesURL = tunnel.DefaultFreeP2PNodesURL
 
@@ -205,11 +224,20 @@ func mergeFreeP2PNodesIntoState(
 		}
 	}
 
-	// Remove previously synced cloud presets that are now disabled or removed upstream.
+	// Remove previously synced cloud presets that are now disabled or removed upstream,
+	// and migrate legacy un-keyed LDQ free P2P entries whose address already rotated.
 	kept := make([]RelayPoolEntry, 0, len(st.Entries))
 	for _, e := range st.Entries {
 		pk := strings.TrimSpace(e.PresetKey)
 		if pk != "" && !activePresets[pk] {
+			stats.Removed++
+			if hostSet[e.ID] {
+				stats.HostTouched = true
+			}
+			continue
+		}
+		if pk == "" && isLegacyFreeP2PRelayCandidate(e) && len(stats.SyncedIDs) > 0 {
+			rebind[e.ID] = stats.SyncedIDs[0]
 			stats.Removed++
 			if hostSet[e.ID] {
 				stats.HostTouched = true
@@ -245,22 +273,60 @@ func mergeFreeP2PNodesIntoState(
 	st.DefaultPairIDs = filterValidRelayIDs(st.DefaultPairIDs, st.Entries)
 	stats.SyncedIDs = filterValidRelayIDs(stats.SyncedIDs, st.Entries)
 
+	syncedSet := make(map[string]bool, len(stats.SyncedIDs))
+	for _, id := range stats.SyncedIDs {
+		syncedSet[id] = true
+	}
+	expandSyncedIfActive := func(ids []string) ([]string, bool) {
+		if len(stats.SyncedIDs) == 0 || len(ids) == 0 {
+			return ids, false
+		}
+		hasAny := false
+		seen := make(map[string]bool, len(ids)+len(stats.SyncedIDs))
+		for _, id := range ids {
+			seen[id] = true
+			if syncedSet[id] {
+				hasAny = true
+			}
+		}
+		if !hasAny {
+			return ids, false
+		}
+		out := append([]string(nil), ids...)
+		addedMissing := false
+		for _, sid := range stats.SyncedIDs {
+			if !seen[sid] {
+				seen[sid] = true
+				out = append(out, sid)
+				addedMissing = true
+			}
+		}
+		return out, addedMissing
+	}
+
 	if len(st.HostRelayIDs) == 0 && len(stats.SyncedIDs) > 0 {
 		st.HostRelayIDs = append([]string(nil), stats.SyncedIDs...)
 		stats.HostAutoAdded = true
 		stats.HostTouched = true
+	} else if nextHost, added := expandSyncedIfActive(st.HostRelayIDs); added {
+		st.HostRelayIDs = nextHost
+		stats.HostTouched = true
 	}
 	if len(st.DefaultPairIDs) == 0 && len(stats.SyncedIDs) > 0 {
 		st.DefaultPairIDs = append([]string(nil), stats.SyncedIDs...)
+	} else if nextPair, added := expandSyncedIfActive(st.DefaultPairIDs); added {
+		st.DefaultPairIDs = nextPair
 	}
 	st.BootstrappedFromV1 = true
 	if stats.HostTouched {
 		st.HostSyncPending = true
 	}
 
-	syncedSet := make(map[string]bool, len(stats.SyncedIDs))
-	for _, id := range stats.SyncedIDs {
-		syncedSet[id] = true
+	for i := range updatedProfiles {
+		if nextIDs, added := expandSyncedIfActive(updatedProfiles[i].RelayPoolIDs); added {
+			updatedProfiles[i].RelayPoolIDs = nextIDs
+			profilesRebound = true
+		}
 	}
 	updatedProfiles, propChanged := propagatePoolToProfilesList(st.Entries, updatedProfiles)
 	for _, p := range updatedProfiles {
@@ -422,4 +488,37 @@ func (a *App) SyncFreeP2PNodes() (FreeP2PSyncResult, error) {
 		RelayPool:           finalPool,
 		ClientSnapshot:      clientSnap,
 	}, nil
+}
+
+func (a *App) needsFreeP2PPresetBackfill() bool {
+	if a == nil {
+		return false
+	}
+	a.relayPoolMu.Lock()
+	st, _, err := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+	a.relayPoolMu.Unlock()
+	if err != nil {
+		return false
+	}
+	return needsFreeP2PPresetBackfill(st)
+}
+
+func (a *App) runAutoBackfillFreeP2PPresets() bool {
+	if a == nil || !a.needsFreeP2PPresetBackfill() {
+		return false
+	}
+	res, err := a.SyncFreeP2PNodes()
+	if err != nil {
+		log.Printf("[free-p2p-backfill] 自动补全免费 P2P 节点 presetKey 失败（下次启动重试）: %v", err)
+		return false
+	}
+	log.Printf("[free-p2p-backfill] 已自动合并免费 P2P 节点: %s", res.Message)
+	return true
+}
+
+func (a *App) maybeAutoBackfillFreeP2PPresets() bool {
+	if a == nil || a.usesCustomTestPipe() || strings.TrimSpace(a.stateDirOverride) != "" {
+		return false
+	}
+	return a.runAutoBackfillFreeP2PPresets()
 }

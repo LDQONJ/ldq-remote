@@ -1935,12 +1935,7 @@ internal fun RemoteSessionControlPanelCard(
                               },
                               pool = sessionRelayPool,
                               selectedIds = pendingRelayPoolIds,
-                              onToggle = { id ->
-                                val next = if (pendingRelayPoolIds.contains(id)) {
-                                  pendingRelayPoolIds - id
-                                } else {
-                                  pendingRelayPoolIds + id
-                                }
+                              onSelectionChange = { next ->
                                 pendingRelayPoolIds = next
                                 pendingTunnelServer = expandRelayPoolIds(sessionRelayPool, next)
                                   .joinToString(",") { it.addr }

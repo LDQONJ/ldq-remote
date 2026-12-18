@@ -2568,16 +2568,20 @@ func (a *App) viewerRelayPoolEntries() []viewerRelayPoolEntry {
 			return nil
 		}
 	}
-	out := make([]viewerRelayPoolEntry, 0, len(st.Entries))
-	for _, e := range st.Entries {
-		out = append(out, viewerRelayPoolEntry{
-			ID:      e.ID,
-			Name:    e.Name,
-			Addr:    e.Addr,
-			P2POnly: e.P2POnly,
-		})
+	return collapseViewerRelayPoolEntries(st.Entries)
+}
+
+func (a *App) viewerRelayPoolIDs(ids []string) []string {
+	if a == nil || len(ids) == 0 {
+		return append([]string(nil), ids...)
 	}
-	return out
+	a.relayPoolMu.Lock()
+	st, _, err := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+	a.relayPoolMu.Unlock()
+	if err != nil {
+		return append([]string(nil), ids...)
+	}
+	return collapseViewerRelayPoolIDs(st.Entries, ids)
 }
 
 func (a *App) SwitchRemoteRoute(routeKind, routeAddr string) (RemoteClientSnapshot, error) {

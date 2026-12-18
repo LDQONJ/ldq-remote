@@ -65,6 +65,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.RelayPoolEntry
+import com.ldq.rdp.model.buildRelayPoolDisplayItems
+import com.ldq.rdp.model.isRelayPoolDisplayItemSelected
+import com.ldq.rdp.model.toggleRelayPoolDisplayItem
 import com.ldq.rdp.update.AndroidUpdateInfo
 import com.ldq.rdp.update.DEFAULT_RELEASE_REPO_URL
 import com.ldq.rdp.ui.components.MinimalGlyph
@@ -100,7 +103,7 @@ fun RelayPoolChipSelector(
   subtitle: String? = null,
   pool: List<RelayPoolEntry>,
   selectedIds: List<String>,
-  onToggle: (String) -> Unit,
+  onSelectionChange: (List<String>) -> Unit,
   onManagePool: (() -> Unit)? = null,
   emptyHint: String = "暂无全局中转节点，请先前往「设置」添加",
   modifier: Modifier = Modifier,
@@ -141,7 +144,8 @@ fun RelayPoolChipSelector(
       }
     }
 
-    if (pool.isEmpty()) {
+    val displayItems = buildRelayPoolDisplayItems(pool)
+    if (displayItems.isEmpty()) {
       Surface(
         modifier = Modifier
           .fillMaxWidth()
@@ -158,18 +162,17 @@ fun RelayPoolChipSelector(
         )
       }
     } else {
-      val selectedSet = selectedIds.toHashSet()
       FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        pool.forEach { entry ->
-          val selected = selectedSet.contains(entry.id)
+        displayItems.forEach { item ->
+          val selected = isRelayPoolDisplayItemSelected(item, selectedIds)
           Surface(
             modifier = Modifier
               .clip(RoundedCornerShape(9.dp))
-              .clickable { onToggle(entry.id) },
+              .clickable { onSelectionChange(toggleRelayPoolDisplayItem(item, selectedIds)) },
             shape = RoundedCornerShape(9.dp),
             color = if (selected) SurfaceElevated else SurfaceBase,
             border = BorderStroke(1.dp, if (selected) AccentWhite.copy(alpha = 0.65f) else HairlineBorder),
@@ -186,7 +189,7 @@ fun RelayPoolChipSelector(
                 color = if (selected) StatusSuccess else TextMuted,
               )
               Text(
-                text = entry.name,
+                text = item.name,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (selected) TextPrimary else TextSecondary,
@@ -617,7 +620,8 @@ fun SettingsScreen(
               }
             }
 
-            if (relayPool.isEmpty() && !draftVisible) {
+            val displayPoolItems = buildRelayPoolDisplayItems(relayPool)
+            if (displayPoolItems.isEmpty() && !draftVisible) {
               Surface(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -638,11 +642,13 @@ fun SettingsScreen(
               }
             } else {
               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                relayPool.forEach { entry ->
+                displayPoolItems.forEach { item ->
+                  val memberSet = item.memberIds.toHashSet()
                   val usedBy = profiles
-                    .filter { it.relayPoolIds.contains(entry.id) }
+                    .filter { p -> p.relayPoolIds.any { memberSet.contains(it) } }
                     .map { it.name.ifBlank { it.tunnelRoom } }
-                  val confirmingDel = pendingDeleteId == entry.id
+                  val confirmingDel = pendingDeleteId == item.id
+                  val manualEntry = item.manualEntry
                   Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -658,21 +664,23 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                       ) {
                         Text(
-                          text = entry.name.ifBlank { entry.addr },
+                          text = if (item.isFreeGroup) item.name else manualEntry!!.name.ifBlank { manualEntry.addr },
                           style = MaterialTheme.typography.titleSmall,
                           fontWeight = FontWeight.SemiBold,
                           color = TextPrimary,
                           maxLines = 1,
                           overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                          text = entry.addr,
-                          style = MaterialTheme.typography.bodySmall,
-                          fontFamily = FontFamily.Monospace,
-                          color = TextSecondary,
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
+                        if (!item.isFreeGroup && manualEntry != null) {
+                          Text(
+                            text = manualEntry.addr,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                        }
                       }
                       Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -684,11 +692,18 @@ fun SettingsScreen(
                           horizontalArrangement = Arrangement.spacedBy(6.dp),
                           verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                          MinimalTag(
-                            text = if (entry.token.isNotBlank()) "已设密钥" else "无密钥",
-                            textColor = if (entry.token.isNotBlank()) StatusSuccess else TextMuted,
-                          )
-                          if (entry.p2pOnly) {
+                          if (item.isFreeGroup) {
+                            MinimalTag(
+                              text = "官方免费节点",
+                              textColor = StatusSuccess,
+                            )
+                          } else if (manualEntry != null) {
+                            MinimalTag(
+                              text = if (manualEntry.token.isNotBlank()) "已设密钥" else "无密钥",
+                              textColor = if (manualEntry.token.isNotBlank()) StatusSuccess else TextMuted,
+                            )
+                          }
+                          if (item.p2pOnly) {
                             MinimalTag(
                               text = "仅P2P",
                               textColor = TextSecondary,
@@ -699,30 +714,32 @@ fun SettingsScreen(
                           horizontalArrangement = Arrangement.spacedBy(6.dp),
                           verticalAlignment = Alignment.CenterVertically,
                         ) {
-                          Surface(
-                            shape = RoundedCornerShape(7.dp),
-                            color = SurfaceBase,
-                            border = BorderStroke(1.dp, HairlineBorder),
-                            modifier = Modifier
-                              .clip(RoundedCornerShape(7.dp))
-                              .clickable {
-                                pendingDeleteId = ""
-                                editingEntryId = entry.id
-                                draftName = entry.name
-                                draftAddr = entry.addr
-                                draftToken = entry.token
-                                poolError = null
-                                draftVisible = true
-                              },
-                          ) {
-                            Text(
-                              text = "编辑",
-                              style = MaterialTheme.typography.labelSmall,
-                              color = TextSecondary,
-                              maxLines = 1,
-                              softWrap = false,
-                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
+                          if (!item.isFreeGroup && manualEntry != null) {
+                            Surface(
+                              shape = RoundedCornerShape(7.dp),
+                              color = SurfaceBase,
+                              border = BorderStroke(1.dp, HairlineBorder),
+                              modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable {
+                                  pendingDeleteId = ""
+                                  editingEntryId = manualEntry.id
+                                  draftName = manualEntry.name
+                                  draftAddr = manualEntry.addr
+                                  draftToken = manualEntry.token
+                                  poolError = null
+                                  draftVisible = true
+                                },
+                            ) {
+                              Text(
+                                text = "编辑",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                              )
+                            }
                           }
                           Surface(
                             shape = RoundedCornerShape(7.dp),
@@ -735,9 +752,9 @@ fun SettingsScreen(
                               .clip(RoundedCornerShape(7.dp))
                               .clickable {
                                 if (!confirmingDel) {
-                                  pendingDeleteId = entry.id
+                                  pendingDeleteId = item.id
                                 } else {
-                                  onDeletePoolEntry(entry.id)
+                                  onDeletePoolEntry(item.id)
                                   pendingDeleteId = ""
                                 }
                               },
@@ -757,6 +774,8 @@ fun SettingsScreen(
                         Text(
                           text = if (usedBy.isNotEmpty()) {
                             "正被「${usedBy.joinToString("、")}」使用；再次点击「确认删除」将解除关联并移除"
+                          } else if (item.isFreeGroup) {
+                            "再次点击「确认删除」移除全部 LDQ免费P2P节点"
                           } else {
                             "再次点击「确认删除」移除此中转节点"
                           },

@@ -437,6 +437,7 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 	var lightTheme *bool
 	var uiFont *string
 	var poolEntries []viewerRelayPoolEntry
+	poolIDs := append([]string(nil), view.RelayPoolIDs...)
 	if b.app != nil {
 		m := b.app.GetUITheme()
 		lt := b.app.ResolveEffectiveIsLightTheme(m)
@@ -445,6 +446,7 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 		lightTheme = &lt
 		uiFont = &uf
 		poolEntries = b.app.viewerRelayPoolEntries()
+		poolIDs = b.app.viewerRelayPoolIDs(view.RelayPoolIDs)
 	}
 	if poolEntries == nil {
 		poolEntries = []viewerRelayPoolEntry{}
@@ -467,7 +469,7 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 		HasPassword:               &hasPw,
 		Host:                      view.Host,
 		Port:                      view.Port,
-		RelayPoolIDs:              append([]string(nil), view.RelayPoolIDs...),
+		RelayPoolIDs:              poolIDs,
 		RelayPool:                 poolEntries,
 		ModeLabel:                 view.ModeLabel,
 		ActiveRoute:               view.ActiveRoute,
@@ -721,6 +723,7 @@ func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostPr
 		isLight = app.ResolveEffectiveIsLightTheme(themeMode)
 		uiFont = app.GetUIFont()
 		poolEntries = app.viewerRelayPoolEntries()
+		profile.RelayPoolIDs = app.viewerRelayPoolIDs(profile.RelayPoolIDs)
 	}
 	payload := buildViewerInitPayloadWithPrefsAndPool(profile, targetHost, targetPort, bridge.Addr(), bridge.token, themeMode, isLight, uiFont, poolEntries)
 	raw, err := json.Marshal(payload)
