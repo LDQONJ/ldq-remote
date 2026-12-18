@@ -1955,25 +1955,42 @@ func (h *HostService) newHostFilePeer(conn *quic.Conn, normFP string) *hostFileP
 	}
 }
 
+// isBetterHostFilePeer ranks connections for the same hostFilePeer slot, preferring
+// the connection actively carrying remote control so auxiliary/idle tunnels never hijack it.
+func isBetterHostFilePeer(cand, cur *hostFilePeer) bool {
+	if cand == nil {
+		return false
+	}
+	if cur == nil {
+		return true
+	}
+	candRC := cand.remoteControl.Load()
+	curRC := cur.remoteControl.Load()
+	if candRC != curRC {
+		return candRC
+	}
+	return cand.connectedAtMs > cur.connectedAtMs
+}
+
 func (h *HostService) registerHostFilePeer(p *hostFilePeer) {
 	if h == nil || p == nil || p.conn == nil || p.peerFP == "" {
 		return
 	}
 	h.filePeersMu.Lock()
 	if h.filePeers == nil {
-		h.filePeers = make(map[string]*hostFilePeer)
+		h.filePeers = make(map[*quic.Conn]*hostFilePeer)
 	}
-	h.filePeers[p.peerID] = p
+	h.filePeers[p.conn] = p
 	h.filePeersMu.Unlock()
 }
 
 func (h *HostService) unregisterHostFilePeer(p *hostFilePeer) {
-	if h == nil || p == nil {
+	if h == nil || p == nil || p.conn == nil {
 		return
 	}
 	h.filePeersMu.Lock()
-	if cur, ok := h.filePeers[p.peerID]; ok && cur.conn == p.conn {
-		delete(h.filePeers, p.peerID)
+	if cur, ok := h.filePeers[p.conn]; ok && cur == p {
+		delete(h.filePeers, p.conn)
 	}
 	h.filePeersMu.Unlock()
 }
@@ -2001,18 +2018,26 @@ func (h *HostService) ActiveFilePeers() []FilePeerSummary {
 		return nil
 	}
 	h.filePeersMu.Lock()
-	peers := make([]*hostFilePeer, 0, len(h.filePeers))
-	for _, p := range h.filePeers {
-		if p != nil && p.conn != nil && p.conn.Context().Err() == nil && p.remoteControl.Load() {
-			peers = append(peers, p)
+	bestRCByID := make(map[string]*hostFilePeer)
+	bestAnyByID := make(map[string]*hostFilePeer)
+	for conn, p := range h.filePeers {
+		if p == nil || conn == nil || conn.Context().Err() != nil {
+			continue
+		}
+		if isBetterHostFilePeer(p, bestAnyByID[p.peerID]) {
+			bestAnyByID[p.peerID] = p
+		}
+		if p.remoteControl.Load() && isBetterHostFilePeer(p, bestRCByID[p.peerID]) {
+			bestRCByID[p.peerID] = p
 		}
 	}
-	if len(peers) == 0 {
-		for _, p := range h.filePeers {
-			if p != nil && p.conn != nil && p.conn.Context().Err() == nil {
-				peers = append(peers, p)
-			}
-		}
+	selected := bestRCByID
+	if len(selected) == 0 {
+		selected = bestAnyByID
+	}
+	peers := make([]*hostFilePeer, 0, len(selected))
+	for _, p := range selected {
+		peers = append(peers, p)
 	}
 	h.filePeersMu.Unlock()
 
@@ -2042,28 +2067,15 @@ func (h *HostService) lookupActiveFilePeer(peerID string) (*hostFilePeer, string
 	wanted := strings.TrimSpace(peerID)
 	h.filePeersMu.Lock()
 	var matched *hostFilePeer
-	if wanted != "" {
-		cand := h.filePeers[wanted]
-		if cand == nil && !strings.HasPrefix(wanted, "host:") {
-			cand = h.filePeers["host:"+wanted]
+	for conn, p := range h.filePeers {
+		if p == nil || conn == nil || conn.Context().Err() != nil {
+			continue
 		}
-		if cand != nil && cand.conn != nil && cand.conn.Context().Err() == nil {
-			matched = cand
+		if wanted != "" && p.peerID != wanted && p.peerID != "host:"+wanted {
+			continue
 		}
-	} else {
-		for _, p := range h.filePeers {
-			if p != nil && p.conn != nil && p.conn.Context().Err() == nil && p.remoteControl.Load() {
-				matched = p
-				break
-			}
-		}
-		if matched == nil {
-			for _, p := range h.filePeers {
-				if p != nil && p.conn != nil && p.conn.Context().Err() == nil {
-					matched = p
-					break
-				}
-			}
+		if isBetterHostFilePeer(p, matched) {
+			matched = p
 		}
 	}
 	h.filePeersMu.Unlock()

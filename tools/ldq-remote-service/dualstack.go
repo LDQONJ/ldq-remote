@@ -551,6 +551,9 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 	if len(combined) > 0 {
 		return combined, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	// Fallback to unified "ip" query in case OS stub resolver forbids explicit ip4/ip6 hints.
 	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

@@ -165,7 +165,7 @@ type HostService struct {
 	extendConns                map[*quic.Conn]bool
 	fwdConns                   map[*quic.Conn]*hostForwardConn
 	filePeersMu                sync.Mutex
-	filePeers                  map[string]*hostFilePeer
+	filePeers                  map[*quic.Conn]*hostFilePeer
 	hostFileHub                *FileHub
 	revPortsMu                 sync.Mutex
 	revPorts                   map[int]*hostReverseClaim
@@ -462,7 +462,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		fwdConns:           make(map[*quic.Conn]*hostForwardConn),
 		ctrlSessions:       make(map[string]*hostControlSession),
 		clientMetaByFP:     make(map[string]hostClientMeta),
-		filePeers:          make(map[string]*hostFilePeer),
+		filePeers:          make(map[*quic.Conn]*hostFilePeer),
 		hostFileHub:        NewFileHub(),
 		fwdLoop:            NewForwardLoopCoordinator(identity.Fingerprint),
 		regRttMs:           make(map[string]int64),
@@ -3705,6 +3705,28 @@ func (h *HostService) Run(ctx context.Context) error {
 		defer regTicker.Stop()
 		defer dnsTicker.Stop()
 		defer upnpTicker.Stop()
+		var reconfirmTimer *time.Timer
+		var reconfirmC <-chan time.Time
+		defer func() {
+			if reconfirmTimer != nil {
+				reconfirmTimer.Stop()
+			}
+		}()
+		scheduleReconfirm := func() {
+			const delay = 350 * time.Millisecond
+			if reconfirmTimer == nil {
+				reconfirmTimer = time.NewTimer(delay)
+			} else {
+				if !reconfirmTimer.Stop() {
+					select {
+					case <-reconfirmTimer.C:
+					default:
+					}
+				}
+				reconfirmTimer.Reset(delay)
+			}
+			reconfirmC = reconfirmTimer.C
+		}
 		for {
 			select {
 			case <-runCtx.Done():
@@ -3720,6 +3742,10 @@ func (h *HostService) Run(ctx context.Context) error {
 					h.sendPairRegisterPacket(pairKey, remSec)
 				}
 			case <-h.regNotifyCh:
+				sendRegister()
+				scheduleReconfirm()
+			case <-reconfirmC:
+				reconfirmC = nil
 				sendRegister()
 			case <-regTicker.C:
 				if strings.TrimSpace(h.cfg.ServerAddr) != "" && !h.hasServerTargets() {

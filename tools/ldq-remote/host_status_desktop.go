@@ -470,12 +470,14 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 	for _, p := range profiles {
 		if st, ok := a.hostStatuses[p.ID]; ok {
 			_, isActive := activeByID[p.ID]
-			if st.Online {
+			sum, okSum := sharedSummaries[p.ID]
+			effectiveOnline := st.Online || (okSum && sum.ready)
+			if effectiveOnline {
 				st.ActiveControllers = visibleControllersForDesktopHost(st.ActiveControllers, localFingerprint, isActive)
 			} else {
 				st.ActiveControllers = nil
 			}
-			if sum, okSum := sharedSummaries[p.ID]; okSum && sum.ready {
+			if okSum && sum.ready {
 				st.Online = true
 				st.Probed = true
 				st.Checking = false
@@ -624,7 +626,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	if probeFn == nil {
 		probeFn = tunnel.ProbeRemoteHosts
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2400*time.Millisecond)
 	probeResults := probeFn(ctx, targets)
 	cancel()
 
@@ -675,6 +677,23 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		}
 		isActive := sessionView.Active && sessionView.ProfileID == r.ProfileID
 		online := r.Online || isActive
+		prevSt, hasPrev := a.hostStatuses[r.ProfileID]
+		// Preserve last probed online status and active controllers when an ephemeral UDP
+		// probe times out, provided we still hold a live authenticated shared tunnel to the host.
+		if !online && !r.PeerUnpaired && hasPrev && prevSt.Online && a.getHealthySharedSession(r.ProfileID) != nil {
+			preserved := prevSt
+			preserved.ProfileID = r.ProfileID
+			preserved.Online = true
+			preserved.Probed = true
+			preserved.Checking = false
+			preserved.ProbedAtMs = nowMs
+			preserved.ActiveControllers = visibleControllersForDesktopHost(prevSt.ActiveControllers, localFP, isActive)
+			if r.Error != "" {
+				preserved.Error = r.Error
+			}
+			a.hostStatuses[r.ProfileID] = preserved
+			continue
+		}
 		var activeCtrls []tunnel.RemoteControllerInfo
 		if online && len(r.ActiveControllers) > 0 {
 			activeCtrls = visibleControllersForDesktopHost(r.ActiveControllers, localFP, isActive)

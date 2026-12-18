@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"net"
 	"path/filepath"
 	"testing"
+	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
 )
@@ -241,5 +243,171 @@ func TestColdRestartPreservesExternalControllersAndHidesSelf(t *testing.T) {
 	extCtrls := coldSnap.HostStatuses["host-ext"].ActiveControllers
 	if len(extCtrls) != 1 || extCtrls[0].SessionID != "s-ext" {
 		t.Fatalf("expected cold restart host-ext to keep cached external controller, got %+v", extCtrls)
+	}
+}
+
+func TestTransientProbeOfflinePreservesControllersWithHealthySharedTunnel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "ctrl-retain-srv",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+
+	cliID, err := tunnel.LoadOrCreateIdentity(filepath.Join(tmpDir, "client_identity.json"), "ctrl-retain-cli")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+	hostDir := t.TempDir()
+	hostSvc, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:   srv.Addr().String(),
+		Room:         "ctrl-retain-room",
+		Token:        "ctrl-retain-tok",
+		ServerToken:  "ctrl-retain-srv",
+		TargetAddr:   echoLn.Addr().String(),
+		BindIP:       "127.0.0.1",
+		StateDir:     hostDir,
+		AllowClients: []string{cliID.Fingerprint},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	sess, err := tunnel.StartClient(ctx, tunnel.ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "ctrl-retain-room",
+		Token:       "ctrl-retain-tok",
+		ServerToken: "ctrl-retain-srv",
+		Mode:        tunnel.ModeRelay,
+		IdleStandby: true,
+		BindIP:      "127.0.0.1",
+		IdentityDir: tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("StartClient: %v", err)
+	}
+	defer sess.Close()
+
+	profiles := []RemoteHostProfile{
+		{
+			ID:                  "host-ext",
+			Name:                "HUAWEI",
+			TransportMode:       TransportP2PFirst,
+			TunnelServer:        srv.Addr().String(),
+			TunnelRoom:          "ctrl-retain-room",
+			TunnelToken:         "ctrl-retain-tok",
+			TunnelServerToken:   "ctrl-retain-srv",
+			PeerCertFingerprint: hostSvc.Fingerprint(),
+		},
+	}
+	if err := saveRemoteProfilesAtomic(filepath.Join(tmpDir, clientProfilesFileName), profiles); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+		sharedTunnels: map[string]*sharedTunnelSlot{
+			"host-ext": {
+				profileID: "host-ext",
+				profile:   profiles[0],
+				sess:      sess,
+			},
+		},
+	}
+
+	tabCtrl := tunnel.RemoteControllerInfo{
+		SessionID:   "s10-tab",
+		ClientFP:    "98f0dd3e29444364",
+		DeviceName:  "HUAWEI Tab S9 Plus",
+		DeviceType:  "android",
+		Protocol:    "stream",
+		StartedAtMs: 1700000002000,
+	}
+	probeState := 0
+	app.hostProbeFn = func(ctx context.Context, targets []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+		switch probeState {
+		case 0:
+			return []tunnel.HostProbeResult{{
+				ProfileID:         "host-ext",
+				Online:            true,
+				LatencyMs:         35,
+				ActiveControllers: []tunnel.RemoteControllerInfo{tabCtrl},
+			}}
+		case 1:
+			return []tunnel.HostProbeResult{{
+				ProfileID: "host-ext",
+				Online:    false,
+			}}
+		default:
+			return []tunnel.HostProbeResult{{
+				ProfileID:         "host-ext",
+				Online:            true,
+				LatencyMs:         32,
+				ActiveControllers: nil,
+			}}
+		}
+	}
+
+	// Step 1: initial online probe records tablet controller.
+	snap1, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts #1: %v", err)
+	}
+	if !snap1.HostStatuses["host-ext"].Online || len(snap1.HostStatuses["host-ext"].ActiveControllers) != 1 {
+		t.Fatalf("expected online + tablet controller, got %+v", snap1.HostStatuses["host-ext"])
+	}
+
+	// Step 2: transient UDP probe timeout (Online=false) while shared tunnel is live
+	// MUST preserve Online=true and previous external controller instead of flashing uncontrolled.
+	app.hostStateMu.Lock()
+	app.hostProbeAt = time.Time{}
+	app.hostStateMu.Unlock()
+	probeState = 1
+	snap2, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts #2: %v", err)
+	}
+	st2 := snap2.HostStatuses["host-ext"]
+	if !st2.Online || len(st2.ActiveControllers) != 1 || st2.ActiveControllers[0].SessionID != tabCtrl.SessionID {
+		t.Fatalf("expected transient probe failure to preserve tablet controller with live shared tunnel, got %+v", st2)
+	}
+	snap2FromSnapshot, err := app.GetRemoteClientSnapshot()
+	if err != nil {
+		t.Fatalf("GetRemoteClientSnapshot #2: %v", err)
+	}
+	st2Snap := snap2FromSnapshot.HostStatuses["host-ext"]
+	if !st2Snap.Online || len(st2Snap.ActiveControllers) != 1 || st2Snap.ActiveControllers[0].SessionID != tabCtrl.SessionID {
+		t.Fatalf("expected snapshotHostStatuses to keep tablet controller, got %+v", st2Snap)
+	}
+
+	// Step 3: genuine online reply with empty ActiveControllers clears controller immediately.
+	app.hostStateMu.Lock()
+	app.hostProbeAt = time.Time{}
+	app.hostStateMu.Unlock()
+	probeState = 2
+	snap3, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts #3: %v", err)
+	}
+	st3 := snap3.HostStatuses["host-ext"]
+	if !st3.Online || len(st3.ActiveControllers) != 0 {
+		t.Fatalf("expected online reply without controllers to clear tablet controller, got %+v", st3)
 	}
 }

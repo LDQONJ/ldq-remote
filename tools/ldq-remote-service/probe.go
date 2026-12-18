@@ -1366,7 +1366,24 @@ func probeTunnelTargets(
 			qm := metas[seq]
 			entries := qm.relayEntries
 			stateMu.Unlock()
-			srv4, srv6, _, _, resolvedSecrets, rErr := resolveRelayServerEndpointsOrdered(dnsCtx, entries, 34880)
+			resolveCtx := dnsCtx
+			var resolveCancel context.CancelFunc
+			if dl, hasDL := dnsCtx.Deadline(); hasDL {
+				rem := time.Until(dl)
+				dnsBudget := rem / 2
+				if dnsBudget > 750*time.Millisecond {
+					dnsBudget = 750 * time.Millisecond
+				}
+				if dnsBudget >= 150*time.Millisecond {
+					resolveCtx, resolveCancel = context.WithTimeout(dnsCtx, dnsBudget)
+				}
+			} else {
+				resolveCtx, resolveCancel = context.WithTimeout(dnsCtx, 750*time.Millisecond)
+			}
+			srv4, srv6, _, _, resolvedSecrets, rErr := resolveRelayServerEndpointsOrdered(resolveCtx, entries, 34880)
+			if resolveCancel != nil {
+				resolveCancel()
+			}
 			srvAll := append(append([]*net.UDPAddr(nil), srv4...), srv6...)
 			stateMu.Lock()
 			if qm != nil && !qm.settled {

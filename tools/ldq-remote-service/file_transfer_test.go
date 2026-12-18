@@ -451,3 +451,181 @@ func TestBidirectionalFileTransferWithHostAndPortForwardCoexistence(t *testing.T
 		t.Fatal("sentinel errors collided")
 	}
 }
+
+func TestHostFilePeersSurviveAuxiliaryConnCloseAndPreferRemoteControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		room      = "file-peer-multi-conn-room"
+		roomToken = "file-peer-multi-conn-tok"
+		srvToken  = "file-peer-multi-conn-srv-tok"
+	)
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      srvToken,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer nc.Close()
+				_, _ = nc.Write([]byte("ok"))
+				_, _ = io.Copy(io.Discard, nc)
+			}(c)
+		}
+	}()
+
+	hostDir := t.TempDir()
+	cliDir := t.TempDir()
+	cliID, err := LoadOrCreateIdentity(filepath.Join(cliDir, "client_identity.json"), "multi-conn-client")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+
+	hostSvc, err := StartHost(HostConfig{
+		ServerAddr:   srv.Addr().String(),
+		Room:         room,
+		Token:        roomToken,
+		ServerToken:  srvToken,
+		TargetAddr:   echoLn.Addr().String(),
+		BindIP:       "127.0.0.1",
+		StateDir:     hostDir,
+		AllowClients: []string{cliID.Fingerprint},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer hostSvc.Close()
+	go func() { _ = hostSvc.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	sessPrimary, err := StartClient(ctx, ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        room,
+		Token:       roomToken,
+		ServerToken: srvToken,
+		Mode:        ModeP2P,
+		BindIP:      "127.0.0.1",
+		IdentityDir: cliDir,
+	})
+	if err != nil {
+		t.Fatalf("StartClient primary: %v", err)
+	}
+	defer sessPrimary.Close()
+
+	// Promote sessPrimary into remoteControl=true via RDP TCP stream.
+	rdpConn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(sessPrimary.LocalPort()), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local RDP proxy: %v", err)
+	}
+	defer rdpConn.Close()
+	var okBuf [2]byte
+	if _, err := io.ReadFull(rdpConn, okBuf[:]); err != nil {
+		t.Fatalf("read rdp banner: %v", err)
+	}
+
+	// Open a second auxiliary/idle connection sharing the exact same client fingerprint,
+	// without attaching a usable FileHub to it.
+	sessAux, err := StartClient(ctx, ClientConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        room,
+		Token:       roomToken,
+		ServerToken: srvToken,
+		Mode:        ModeRelay,
+		IdleStandby: true,
+		BindIP:      "127.0.0.1",
+		IdentityDir: cliDir,
+	})
+	if err != nil {
+		t.Fatalf("StartClient aux: %v", err)
+	}
+	sessAux.SetFileHub(nil)
+
+	ctrlDir := t.TempDir()
+	probeFile := filepath.Join(ctrlDir, "from-primary.txt")
+	if err := os.WriteFile(probeFile, []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pipeHandler := NewRedactedStatusPipeHandler(hostSvc)
+
+	// Wait until both connections are registered on hostSvc, then verify:
+	// 1. ActiveFilePeers deduplicates to 1 entry;
+	// 2. Host reverse file listing selects sessPrimary (with remoteControl=true & FileHub) over sessAux.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		hostSvc.filePeersMu.Lock()
+		nPeers := len(hostSvc.filePeers)
+		hostSvc.filePeersMu.Unlock()
+		if nPeers >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	hostSvc.filePeersMu.Lock()
+	nPeers := len(hostSvc.filePeers)
+	hostSvc.filePeersMu.Unlock()
+	if nPeers < 2 {
+		t.Fatalf("expected >= 2 tracked hostFilePeer connections for same fingerprint, got %d", nPeers)
+	}
+
+	peersResp := pipeHandler.HandleControlPipeRequest(PipeRequest{Action: PipeActionFilePeers})
+	if !peersResp.OK || peersResp.FileResp == nil || len(peersResp.FileResp.Peers) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated ActiveFilePeer, got %+v", peersResp)
+	}
+	peerID := peersResp.FileResp.Peers[0].PeerID
+
+	listResp := pipeHandler.HandleControlPipeRequest(PipeRequest{
+		Action: PipeActionFileList,
+		FileReq: &FilePipeRequest{
+			PeerID: peerID,
+			Path:   ctrlDir,
+		},
+	})
+	if !listResp.OK || listResp.FileResp == nil || listResp.FileResp.List == nil || len(listResp.FileResp.List.Entries) != 1 {
+		t.Fatalf("expected host reverse list to route over remote-controlled primary conn, got %+v", listResp)
+	}
+
+	// Close the auxiliary connection and verify the active primary peer survives.
+	_ = sessAux.Close()
+	deadlineGone := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineGone) {
+		hostSvc.filePeersMu.Lock()
+		curN := len(hostSvc.filePeers)
+		hostSvc.filePeersMu.Unlock()
+		if curN == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	peersAfterAux := pipeHandler.HandleControlPipeRequest(PipeRequest{Action: PipeActionFilePeers})
+	if !peersAfterAux.OK || peersAfterAux.FileResp == nil || len(peersAfterAux.FileResp.Peers) != 1 {
+		t.Fatalf("expected primary ActiveFilePeer to survive auxiliary conn close, got %+v", peersAfterAux)
+	}
+	listAfterAux := pipeHandler.HandleControlPipeRequest(PipeRequest{
+		Action: PipeActionFileList,
+		FileReq: &FilePipeRequest{
+			PeerID: peerID,
+			Path:   ctrlDir,
+		},
+	})
+	if !listAfterAux.OK || listAfterAux.FileResp == nil || listAfterAux.FileResp.List == nil || len(listAfterAux.FileResp.List.Entries) != 1 {
+		t.Fatalf("expected host reverse list to still succeed after auxiliary conn close, got %+v", listAfterAux)
+	}
+}

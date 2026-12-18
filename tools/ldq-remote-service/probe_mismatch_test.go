@@ -936,3 +936,112 @@ func TestClientPreJoinDirectHintOrderAndPoisonedV6Recovery(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeSlowRelayDNSBudgetDoesNotStarveFastRelays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+
+	const (
+		room      = "slow-dns-probe-room"
+		roomToken = "slow-dns-room-tok"
+		srvToken  = "slow-dns-srv-tok"
+	)
+	hostDir := t.TempDir()
+	cliDir := t.TempDir()
+	hostID, err := LoadOrCreateIdentity(filepath.Join(hostDir, "host_identity.json"), "slow-dns-host")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP srvConn: %v", err)
+	}
+	defer srvConn.Close()
+	srvPort := srvConn.LocalAddr().(*net.UDPAddr).Port
+
+	expectedCtrl := RemoteControllerInfo{
+		SessionID:   "s10-tab",
+		ClientFP:    "98f0dd3e29444364",
+		DeviceName:  "HUAWEI Tab S9 Plus",
+		DeviceType:  "android",
+		HostOS:      "android",
+		Protocol:    "stream",
+		StartedAtMs: 1797559541592,
+	}
+	blob := SealHostControlStatusWithMeta(room, hostID.Fingerprint, roomToken, 7, "windows", []RemoteControllerInfo{expectedCtrl})
+	if blob == "" {
+		t.Fatal("expected non-empty CtrlStatusBlob")
+	}
+
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, rAddr, rErr := srvConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			pkt, decErr := decodeControlPacket(buf[:n])
+			if decErr != nil || pkt.Type != MsgHostStatusQuery {
+				continue
+			}
+			reply := ControlPacket{
+				Type:           MsgHostStatusReply,
+				Room:           pkt.Room,
+				Online:         true,
+				PeerFP:         hostID.Fingerprint,
+				HostName:       "HUAWEI",
+				HostOS:         "windows",
+				CtrlStatusBlob: blob,
+				Seq:            pkt.Seq,
+				SentNs:         pkt.SentNs,
+				RelayRttMs:     12,
+			}
+			SignControlPacket(&reply, "ldq-server", srvToken)
+			if raw, eErr := encodeControlPacket(reply); eErr == nil {
+				_, _ = srvConn.WriteToUDP(raw, rAddr)
+			}
+		}
+	}()
+
+	origLookup := dnsLookupDualStackFn
+	defer func() { dnsLookupDualStackFn = origLookup }()
+	dnsLookupDualStackFn = func(lookupCtx context.Context, host string) ([]net.IP, error) {
+		if host == "slow-dns.test" {
+			<-lookupCtx.Done()
+			return nil, lookupCtx.Err()
+		}
+		if host == "fast-dns.test" {
+			return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
+		}
+		return nil, fmt.Errorf("unexpected host %s", host)
+	}
+
+	results := ProbeRemoteHosts(ctx, []HostProbeTarget{
+		{
+			ProfileID:               "win-pc",
+			TransportMode:           "P2P_FIRST",
+			Room:                    room,
+			Token:                   roomToken,
+			PeerFingerprint:         hostID.Fingerprint,
+			LanDiscoveryPort:        -1,
+			DisableOverlayDiscovery: true,
+			BindIP:                  "127.0.0.1",
+			IdentityDir:             cliDir,
+			RelayServers: []RelayServerEntry{
+				{Name: "Slow", Addr: fmt.Sprintf("slow-dns.test:%d", srvPort), Token: srvToken},
+				{Name: "Fast", Addr: fmt.Sprintf("fast-dns.test:%d", srvPort), Token: srvToken},
+			},
+		},
+	})
+	if len(results) != 1 {
+		t.Fatalf("expected 1 probe result, got %d", len(results))
+	}
+	res := results[0]
+	if !res.Online {
+		t.Fatalf("expected fast relay to succeed despite slow sibling DNS, got %+v", res)
+	}
+	if len(res.ActiveControllers) != 1 || res.ActiveControllers[0].SessionID != expectedCtrl.SessionID {
+		t.Fatalf("expected ActiveControllers=%+v preserved, got %+v", expectedCtrl, res.ActiveControllers)
+	}
+}
