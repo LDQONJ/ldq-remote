@@ -136,16 +136,18 @@ type FileTransferTask struct {
 }
 
 type FilePipeRequest struct {
-	PeerID         string   `json:"peerId,omitempty"`
-	Path           string   `json:"path,omitempty"`
-	ParentPath     string   `json:"parentPath,omitempty"`
-	Name           string   `json:"name,omitempty"`
-	NewName        string   `json:"newName,omitempty"`
-	Paths          []string `json:"paths,omitempty"`
-	DestDir        string   `json:"destDir,omitempty"`
-	ShowHidden     bool     `json:"showHidden,omitempty"`
-	ConflictPolicy string   `json:"conflictPolicy,omitempty"`
-	TaskID         string   `json:"taskId,omitempty"`
+	PeerID            string   `json:"peerId,omitempty"`
+	Path              string   `json:"path,omitempty"`
+	ParentPath        string   `json:"parentPath,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	NewName           string   `json:"newName,omitempty"`
+	Paths             []string `json:"paths,omitempty"`
+	DestDir           string   `json:"destDir,omitempty"`
+	ShowHidden        bool     `json:"showHidden,omitempty"`
+	ConflictPolicy    string   `json:"conflictPolicy,omitempty"`
+	TaskID            string   `json:"taskId,omitempty"`
+	SourceBridgeAddr  string   `json:"sourceBridgeAddr,omitempty"`
+	SourceBridgeToken string   `json:"sourceBridgeToken,omitempty"`
 }
 
 type FilePipeResponse struct {
@@ -513,6 +515,7 @@ type fileTaskRuntime struct {
 	bytesAtomic      atomic.Int64
 	cancel           context.CancelFunc
 	onSpeedUpdatedFn func()
+	sourceBridge     *localFileSourceBridgeClient
 }
 
 func (r *fileTaskRuntime) snapshot() FileTransferTask {
@@ -1200,7 +1203,12 @@ func (h *FileHub) StartUpload(peerID, peerName string, localPaths []string, remo
 }
 
 func (h *FileHub) StartUploadOnConn(conn *quic.Conn, peerID, peerName string, localPaths []string, remoteDestDir, conflictPolicy string) (FileTransferTask, error) {
-	return h.enqueueTransfer(conn, peerID, peerName, "upload", localPaths, remoteDestDir, conflictPolicy)
+	return h.enqueueTransferWithBridge(conn, peerID, peerName, "upload", localPaths, remoteDestDir, conflictPolicy, nil)
+}
+
+func (h *FileHub) StartUploadOnConnWithSourceBridge(conn *quic.Conn, peerID, peerName string, localPaths []string, remoteDestDir, conflictPolicy, bridgeAddr, bridgeToken string) (FileTransferTask, error) {
+	bridge := newLocalFileSourceBridgeClient(bridgeAddr, bridgeToken)
+	return h.enqueueTransferWithBridge(conn, peerID, peerName, "upload", localPaths, remoteDestDir, conflictPolicy, bridge)
 }
 
 func (h *FileHub) StartDownload(peerID, peerName string, remotePaths []string, localDestDir, conflictPolicy string) (FileTransferTask, error) {
@@ -1230,6 +1238,16 @@ func (h *FileHub) enqueueTransfer(
 	sourcePaths []string,
 	destDir, conflictPolicy string,
 ) (FileTransferTask, error) {
+	return h.enqueueTransferWithBridge(conn, peerID, peerName, direction, sourcePaths, destDir, conflictPolicy, nil)
+}
+
+func (h *FileHub) enqueueTransferWithBridge(
+	conn *quic.Conn,
+	peerID, peerName, direction string,
+	sourcePaths []string,
+	destDir, conflictPolicy string,
+	sourceBridge *localFileSourceBridgeClient,
+) (FileTransferTask, error) {
 	if h == nil {
 		return FileTransferTask{}, errors.New("文件传输模块未初始化")
 	}
@@ -1249,8 +1267,9 @@ func (h *FileHub) enqueueTransfer(
 	nowMs := time.Now().UnixMilli()
 	taskCtx, cancel := context.WithCancel(context.Background())
 	rt := &fileTaskRuntime{
-		conn: conn,
-		cancel: cancel,
+		conn:         conn,
+		cancel:       cancel,
+		sourceBridge: sourceBridge,
 		task: FileTransferTask{
 			ID:             "ft-" + newRandomHexSuffix(6),
 			PeerID:         peerID,
@@ -1349,7 +1368,7 @@ func (h *FileHub) RetryTransfer(id string, fallbackConn *quic.Conn) (FileTransfe
 	if conn == nil {
 		conn = rt.conn
 	}
-	return h.enqueueTransfer(conn, snap.PeerID, snap.PeerName, snap.Direction, snap.SourcePaths, snap.DestDir, snap.ConflictPolicy)
+	return h.enqueueTransferWithBridge(conn, snap.PeerID, snap.PeerName, snap.Direction, snap.SourcePaths, snap.DestDir, snap.ConflictPolicy, rt.sourceBridge)
 }
 
 func (h *FileHub) ClearFinishedTransfers() {
@@ -1508,6 +1527,11 @@ func (h *FileHub) finishTask(rt *fileTaskRuntime, status, errMsg string, permDen
 func (h *FileHub) executeUploadTask(ctx context.Context, conn *quic.Conn, rt *fileTaskRuntime) error {
 	snap := rt.snapshot()
 	walkRes, err := localWalkPaths(snap.SourcePaths)
+	if err != nil && rt.sourceBridge != nil && (IsFilePermissionDenied(err) || isPermissionError(err)) {
+		if bRes, bErr := rt.sourceBridge.Walk(ctx, snap.SourcePaths); bErr == nil {
+			walkRes, err = bRes, nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1542,7 +1566,7 @@ func (h *FileHub) executeUploadTask(ctx context.Context, conn *quic.Conn, rt *fi
 		rt.task.UpdatedAtMs = time.Now().UnixMilli()
 		rt.mu.Unlock()
 
-		finalPath, skipped, err := pushSingleItemToPeer(ctx, conn, snap.ID, destDir, snap.ConflictPolicy, item, func(n int64) {
+		finalPath, skipped, err := pushSingleItemToPeer(ctx, conn, snap.ID, destDir, snap.ConflictPolicy, item, rt.sourceBridge, func(n int64) {
 			rt.bytesAtomic.Add(n)
 		})
 		if err != nil {
@@ -1574,6 +1598,7 @@ func pushSingleItemToPeer(
 	conn *quic.Conn,
 	transferID, destDir, conflictPolicy string,
 	item fileWalkItem,
+	bridge *localFileSourceBridgeClient,
 	onProgress func(int64),
 ) (finalPath string, skipped bool, err error) {
 	openCtx, openCancel := context.WithTimeout(ctx, fileTransferDefaultOpenWait)
@@ -1643,9 +1668,20 @@ func pushSingleItemToPeer(
 	}
 
 	if item.Size > 0 {
-		f, fErr := os.Open(item.SourcePath)
+		var f io.ReadCloser
+		rawFile, fErr := os.Open(item.SourcePath)
 		if fErr != nil {
-			return "", false, fmt.Errorf("打开本地文件失败: %w", fErr)
+			if bridge != nil && isPermissionError(fErr) {
+				bf, bErr := bridge.Open(ctx, item.SourcePath)
+				if bErr != nil {
+					return "", false, fmt.Errorf("打开本地文件失败: %w（桥接读取失败: %v）", fErr, bErr)
+				}
+				f = bf
+			} else {
+				return "", false, fmt.Errorf("打开本地文件失败: %w", fErr)
+			}
+		} else {
+			f = rawFile
 		}
 		buf := make([]byte, fileTransferChunkBytes)
 		var sentTotal int64
@@ -2203,7 +2239,16 @@ func (h *HostService) handleFilePipeRequest(req PipeRequest) PipeResponse {
 		if strings.EqualFold(strings.TrimSpace(req.FileDirection), "download") {
 			task, tErr = h.hostFileHub.StartDownloadOnConn(peer.conn, peer.peerID, peerName, fReq.Paths, fReq.DestDir, fReq.ConflictPolicy)
 		} else {
-			task, tErr = h.hostFileHub.StartUploadOnConn(peer.conn, peer.peerID, peerName, fReq.Paths, fReq.DestDir, fReq.ConflictPolicy)
+			task, tErr = h.hostFileHub.StartUploadOnConnWithSourceBridge(
+				peer.conn,
+				peer.peerID,
+				peerName,
+				fReq.Paths,
+				fReq.DestDir,
+				fReq.ConflictPolicy,
+				fReq.SourceBridgeAddr,
+				fReq.SourceBridgeToken,
+			)
 		}
 		if tErr != nil {
 			return makeFilePipeErrorResponse(tErr)

@@ -359,8 +359,188 @@ func (a *App) maybeReleaseQuickSendHolder(profileID string, qs *quickSendFileSes
 	}
 }
 
+func (a *App) activeControlledFilePeerForProfile(profileID string) (tunnel.FilePeerSummary, bool) {
+	if a == nil {
+		return tunnel.FilePeerSummary{}, false
+	}
+	id := strings.TrimSpace(profileID)
+	if id == "" {
+		return tunnel.FilePeerSummary{}, false
+	}
+	stateDir := a.resolveClientStateDir()
+	profiles, err := loadRemoteProfilesFromPath(filepath.Join(stateDir, clientProfilesFileName))
+	if err != nil {
+		return tunnel.FilePeerSummary{}, false
+	}
+	var prof *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			cp := profiles[i]
+			prof = &cp
+			break
+		}
+	}
+	if prof == nil {
+		return tunnel.FilePeerSummary{}, false
+	}
+
+	var (
+		peers       []tunnel.FilePeerSummary
+		authClients []tunnel.AuthorizedClientInfo
+	)
+	pipeCtx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	statusResp, statusErr := a.callStatusPipe(pipeCtx, 0)
+	cancel()
+	if statusErr == nil && statusResp.OK && statusResp.Status != nil {
+		peers = statusResp.Status.ActiveFilePeers
+		authClients = statusResp.Status.AuthorizedClients
+	}
+	if len(peers) == 0 {
+		if resp, pErr := a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFilePeers}, 700*time.Millisecond); pErr == nil && resp.OK && resp.FileResp != nil {
+			peers = resp.FileResp.Peers
+		}
+	}
+	if len(peers) == 0 {
+		return tunnel.FilePeerSummary{}, false
+	}
+
+	candidateFPs := make(map[string]bool, 4)
+	if cliFP := tunnel.NormalizeFingerprint(prof.PeerClientFingerprint); len(cliFP) == 64 {
+		candidateFPs[cliFP] = true
+	}
+	if hostFP := tunnel.NormalizeFingerprint(prof.PeerCertFingerprint); len(hostFP) == 64 {
+		for _, c := range authClients {
+			if tunnel.NormalizeFingerprint(c.PeerHostFingerprint) == hostFP {
+				if fp := tunnel.NormalizeFingerprint(c.Fingerprint); len(fp) == 64 {
+					candidateFPs[fp] = true
+				}
+			}
+		}
+		if len(candidateFPs) == 0 {
+			store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(stateDir), nil)
+			for fp, rec := range store.DynamicRecords() {
+				if tunnel.NormalizeFingerprint(rec.PeerHostFingerprint) == hostFP {
+					if norm := tunnel.NormalizeFingerprint(fp); len(norm) == 64 {
+						candidateFPs[norm] = true
+					}
+				}
+			}
+		}
+	}
+	if len(candidateFPs) == 0 {
+		return tunnel.FilePeerSummary{}, false
+	}
+	for _, peer := range peers {
+		fp := tunnel.NormalizeFingerprint(peer.Fingerprint)
+		if len(fp) == 64 && candidateFPs[fp] && peer.PeerID != "" {
+			return peer, true
+		}
+	}
+	return tunnel.FilePeerSummary{}, false
+}
+
+func (a *App) ensureLocalFileSourceBridge(paths []string) (addr, token string) {
+	if a == nil || len(paths) == 0 {
+		return "", ""
+	}
+	a.localFileBridgeMu.Lock()
+	defer a.localFileBridgeMu.Unlock()
+	if a.localFileBridge == nil {
+		b, err := tunnel.StartLocalFileSourceBridge()
+		if err != nil {
+			return "", ""
+		}
+		a.localFileBridge = b
+	}
+	a.localFileBridge.AllowPaths(paths)
+	return a.localFileBridge.Addr(), a.localFileBridge.Token()
+}
+
+func (a *App) closeLocalFileSourceBridge() {
+	if a == nil {
+		return
+	}
+	a.localFileBridgeMu.Lock()
+	b := a.localFileBridge
+	a.localFileBridge = nil
+	a.localFileBridgeMu.Unlock()
+	if b != nil {
+		_ = b.Close()
+	}
+}
+
+func (a *App) prepareControlledUploadFileReq(peerID string, localPaths []string, destDir, conflictPolicy string) *tunnel.FilePipeRequest {
+	bridgeAddr, bridgeToken := a.ensureLocalFileSourceBridge(localPaths)
+	return &tunnel.FilePipeRequest{
+		PeerID:            peerID,
+		Paths:             localPaths,
+		DestDir:           destDir,
+		ConflictPolicy:    conflictPolicy,
+		SourceBridgeAddr:  bridgeAddr,
+		SourceBridgeToken: bridgeToken,
+	}
+}
+
+func (a *App) quickSendViaControlledFilePeer(profileID string, peer tunnel.FilePeerSummary, localPaths []string) (QuickSendResult, error) {
+	routeLabel := "当前远控"
+	a.emitQuickSendEvent(map[string]any{
+		"profileId":  profileID,
+		"phase":      "resolving",
+		"routeLabel": routeLabel,
+	})
+	rootsResp, rErr := a.callControlledFilePipe(tunnel.PipeRequest{
+		Action:  tunnel.PipeActionFileRoots,
+		FileReq: &tunnel.FilePipeRequest{PeerID: peer.PeerID},
+	})
+	if rErr != nil {
+		return QuickSendResult{}, rErr
+	}
+	if rootsResp.Roots == nil {
+		return QuickSendResult{}, errors.New("对端未返回存储根目录")
+	}
+	if rootsResp.PermissionDenied || rootsResp.Roots.PermissionDenied {
+		hint := strings.TrimSpace(rootsResp.PermissionHint)
+		if hint == "" {
+			hint = strings.TrimSpace(rootsResp.Roots.PermissionHint)
+		}
+		if hint == "" {
+			hint = "目标设备无文件写入权限"
+		}
+		return QuickSendResult{}, errors.New(hint)
+	}
+	downloadsDir := resolveTargetDownloadsDir(*rootsResp.Roots)
+	if downloadsDir == "" {
+		return QuickSendResult{}, errors.New("无法定位目标设备的下载文件夹")
+	}
+	upResp, upErr := a.callControlledFilePipe(tunnel.PipeRequest{
+		Action:        tunnel.PipeActionFileStartTransfer,
+		FileDirection: "upload",
+		FileReq:       a.prepareControlledUploadFileReq(peer.PeerID, localPaths, downloadsDir, tunnel.FileConflictRename),
+	})
+	if upErr != nil {
+		return QuickSendResult{}, upErr
+	}
+	if upResp.Task == nil {
+		return QuickSendResult{}, errors.New("未能创建上传任务")
+	}
+	a.emitQuickSendEvent(map[string]any{
+		"profileId":  profileID,
+		"phase":      "task",
+		"routeLabel": routeLabel,
+		"destDir":    downloadsDir,
+		"task":       *upResp.Task,
+	})
+	return QuickSendResult{
+		ProfileID:  profileID,
+		PeerID:     peer.PeerID,
+		DestDir:    downloadsDir,
+		RouteLabel: routeLabel,
+		Task:       *upResp.Task,
+	}, nil
+}
+
 // QuickSendFilesToProfile uploads dropped local files directly to profileID's Downloads folder,
-// reusing an active control/file session or an idle standby shared tunnel without opening a new tab.
+// reusing an active control/file session, an active incoming remote-control session, or an idle standby shared tunnel without opening a new tab.
 func (a *App) QuickSendFilesToProfile(profileID string, localPaths []string) (QuickSendResult, error) {
 	id := strings.TrimSpace(profileID)
 	if id == "" {
@@ -374,9 +554,6 @@ func (a *App) QuickSendFilesToProfile(profileID string, localPaths []string) (Qu
 	}
 	if len(cleanedPaths) == 0 {
 		return QuickSendResult{}, errors.New("请拖入本地文件或文件夹")
-	}
-	if a.isProfileControlDenied(id) {
-		return QuickSendResult{}, errors.New("对方未允许你控制此设备")
 	}
 
 	stateDir := a.resolveClientStateDir()
@@ -413,10 +590,17 @@ func (a *App) QuickSendFilesToProfile(profileID string, localPaths []string) (Qu
 		}
 		a.clientMu.Unlock()
 	} else {
+		a.clientMu.Unlock()
+		if controlledPeer, ok := a.activeControlledFilePeerForProfile(id); ok {
+			return a.quickSendViaControlledFilePeer(id, controlledPeer, cleanedPaths)
+		}
+		if a.isProfileControlDenied(id) {
+			return QuickSendResult{}, errors.New("对方未允许你控制此设备")
+		}
 		if a.isProfileIdleAccessDenied(id) {
-			a.clientMu.Unlock()
 			return QuickSendResult{}, errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
 		}
+		a.clientMu.Lock()
 		if existing := a.quickSendSessions[id]; existing != nil && !existing.closed && existing.fileHub != nil && existing.sess != nil {
 			st := existing.sess.Status()
 			if st.Connected && !st.HostUpdating && st.SessionEndedReason == "" {
@@ -649,9 +833,6 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 	if id == "" {
 		return "", errors.New("请选择要连接文件传输的远端设备")
 	}
-	if a.isProfileControlDenied(id) {
-		return "", errors.New("对方未允许你控制此设备")
-	}
 
 	stateDir := a.resolveClientStateDir()
 	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
@@ -665,13 +846,30 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 		a.clientMu.Unlock()
 		return "client:" + id, nil
 	}
-	if a.isProfileIdleAccessDenied(id) {
-		a.clientMu.Unlock()
-		return "", errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
-	}
 	if _, sp, ok := a.standaloneFilePeerLocked(); ok && a.standaloneFile.profile.ID == id {
 		a.clientMu.Unlock()
 		return sp.PeerID, nil
+	}
+	a.clientMu.Unlock()
+
+	if controlledPeer, ok := a.activeControlledFilePeerForProfile(id); ok {
+		return controlledPeer.PeerID, nil
+	}
+	if a.isProfileControlDenied(id) {
+		return "", errors.New("对方未允许你控制此设备")
+	}
+	if a.isProfileIdleAccessDenied(id) {
+		return "", errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
+	}
+
+	a.clientMu.Lock()
+	if cur := a.activeClients[id]; cur != nil && !cur.closed {
+		if cur.profile.TransportMode == TransportDirectTCP || cur.fileHub == nil {
+			a.clientMu.Unlock()
+			return "", errors.New("IP 直连模式不支持文件传输，请改用 P2P/中继隧道模式")
+		}
+		a.clientMu.Unlock()
+		return "client:" + id, nil
 	}
 	profiles, err := loadRemoteProfilesFromPath(profilesPath)
 	if err != nil {
@@ -1002,12 +1200,7 @@ func (a *App) StartFileUpload(peerID string, localPaths []string, remoteDestDir,
 	fResp, err := a.callControlledFilePipe(tunnel.PipeRequest{
 		Action:        tunnel.PipeActionFileStartTransfer,
 		FileDirection: "upload",
-		FileReq: &tunnel.FilePipeRequest{
-			PeerID:         effID,
-			Paths:          localPaths,
-			DestDir:        remoteDestDir,
-			ConflictPolicy: conflictPolicy,
-		},
+		FileReq:       a.prepareControlledUploadFileReq(effID, localPaths, remoteDestDir, conflictPolicy),
 	})
 	if err != nil {
 		return tunnel.FileTransferTask{}, err

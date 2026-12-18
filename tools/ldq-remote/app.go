@@ -125,6 +125,8 @@ type App struct {
 	focusedSessionID           string
 	standaloneFile             *standaloneFileSession
 	quickSendSessions          map[string]*quickSendFileSession
+	localFileBridgeMu          sync.Mutex
+	localFileBridge            *tunnel.LocalFileSourceBridge
 	standalonePortForwards     map[string]*standalonePortForwardSession
 	standalonePortForwardOrder []string
 	sharedTunnels              map[string]*sharedTunnelSlot
@@ -378,6 +380,7 @@ func (a *App) shutdown(_ context.Context) {
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
+	a.closeLocalFileSourceBridge()
 	_, _ = a.StopAllStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {
@@ -555,6 +558,7 @@ func (a *App) QuitApp() {
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
+	a.closeLocalFileSourceBridge()
 	_, _ = a.StopAllStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {

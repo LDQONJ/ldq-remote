@@ -20,6 +20,7 @@ type mockFilePipeHandler struct {
 	mu          sync.Mutex
 	unsupported bool
 	peers       []tunnel.FilePeerSummary
+	authClients []tunnel.AuthorizedClientInfo
 	lastReq     tunnel.PipeRequest
 	tasks       []tunnel.FileTransferTask
 }
@@ -33,11 +34,12 @@ func (m *mockFilePipeHandler) HandleControlPipeRequest(req tunnel.PipeRequest) t
 		return tunnel.PipeResponse{
 			OK: true,
 			Status: &tunnel.PipeStatusReply{
-				PipeReachable:    true,
-				ServiceRunning:   true,
-				HostRunning:      true,
-				RemoteControlled: len(m.peers) > 0,
-				ActiveFilePeers:  append([]tunnel.FilePeerSummary(nil), m.peers...),
+				PipeReachable:     true,
+				ServiceRunning:    true,
+				HostRunning:       true,
+				RemoteControlled:  len(m.peers) > 0,
+				ActiveFilePeers:   append([]tunnel.FilePeerSummary(nil), m.peers...),
+				AuthorizedClients: append([]tunnel.AuthorizedClientInfo(nil), m.authClients...),
 			},
 		}
 	case tunnel.PipeActionFilePeers:
@@ -493,4 +495,111 @@ func TestQuickSendFilesToProfileValidationAndStandbyReuse(t *testing.T) {
 	slot := app.sharedTunnels["p-quick"]
 	app.clientMu.Unlock()
 	t.Fatalf("expected quick-send to reuse standby session and release holder back to 0, slot=%+v", slot)
+}
+
+func TestQuickSendAndStandaloneFileTransferReuseControlledPeer(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("named pipe test requires Windows")
+	}
+	stateDir := t.TempDir()
+	app := NewApp()
+	app.stateDirOverride = stateDir
+	pipeName := `\\.\pipe\ldq-test-controlled-quick-send-` + strconv.FormatInt(time.Now().UnixNano(), 10)
+
+	cliFP1 := "1111111111111111111111111111111111111111111111111111111111111111"
+	cliFP2 := "2222222222222222222222222222222222222222222222222222222222222222"
+	hostFP2 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	handler := &mockFilePipeHandler{
+		peers: []tunnel.FilePeerSummary{
+			{PeerID: "host:CTRL01", Mode: "controlled", Name: "我的平板", Fingerprint: cliFP1},
+			{PeerID: "host:CTRL02", Mode: "controlled", Name: "Mac云电脑", Fingerprint: cliFP2},
+		},
+		authClients: []tunnel.AuthorizedClientInfo{
+			{Fingerprint: cliFP2, PeerHostFingerprint: hostFP2},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopPipe, err := tunnel.StartControlPipeServer(ctx, pipeName, handler)
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stopPipe()
+	app.pipeName = pipeName
+
+	profDirectCliMatch := RemoteHostProfile{
+		ID:                    "p-ctrl-1",
+		Name:                  "我的平板",
+		TransportMode:         TransportP2PFirst,
+		TunnelRoom:            "room-1",
+		TunnelToken:           "tok-1",
+		PeerClientFingerprint: cliFP1,
+	}
+	profLegacyAuthMatch := RemoteHostProfile{
+		ID:                  "p-ctrl-2",
+		Name:                "Mac云电脑",
+		TransportMode:       TransportP2PFirst,
+		TunnelRoom:          "room-2",
+		TunnelToken:         "tok-2",
+		PeerCertFingerprint: hostFP2,
+	}
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	if err := saveRemoteProfilesAtomic(profilesPath, []RemoteHostProfile{profDirectCliMatch, profLegacyAuthMatch}); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	app.hostStateMu.Lock()
+	app.hostStatuses = map[string]RemoteHostLiveStatus{
+		"p-ctrl-1": {ProfileID: "p-ctrl-1", Online: true, Probed: true, ControlDenied: true, IdleAccessDenied: true},
+		"p-ctrl-2": {ProfileID: "p-ctrl-2", Online: true, Probed: true, IdleAccessDenied: true},
+	}
+	app.hostStateMu.Unlock()
+
+	srcFile := filepath.Join(t.TempDir(), "photo.png")
+	if err := os.WriteFile(srcFile, []byte("png"), 0600); err != nil {
+		t.Fatalf("write srcFile: %v", err)
+	}
+
+	res1, err := app.QuickSendFilesToProfile("p-ctrl-1", []string{srcFile})
+	if err != nil {
+		t.Fatalf("QuickSendFilesToProfile(p-ctrl-1) failed: %v", err)
+	}
+	if res1.PeerID != "host:CTRL01" || res1.RouteLabel != "当前远控" || res1.DestDir != "/storage/emulated/0/Download" {
+		t.Fatalf("unexpected QuickSendResult for p-ctrl-1: %+v", res1)
+	}
+	handler.mu.Lock()
+	lastReq := handler.lastReq
+	handler.mu.Unlock()
+	if lastReq.FileReq == nil || lastReq.FileReq.SourceBridgeAddr == "" || lastReq.FileReq.SourceBridgeToken == "" {
+		t.Fatalf("expected SourceBridgeAddr and SourceBridgeToken populated on FilePipeRequest, got %+v", lastReq.FileReq)
+	}
+	app.closeLocalFileSourceBridge()
+	peerID1, err := app.ConnectRemoteFileTransfer("p-ctrl-1")
+	if err != nil || peerID1 != "host:CTRL01" {
+		t.Fatalf("expected ConnectRemoteFileTransfer(p-ctrl-1) = host:CTRL01, got %q err=%v", peerID1, err)
+	}
+
+	res2, err := app.QuickSendFilesToProfile("p-ctrl-2", []string{srcFile})
+	if err != nil {
+		t.Fatalf("QuickSendFilesToProfile(p-ctrl-2) failed: %v", err)
+	}
+	if res2.PeerID != "host:CTRL02" {
+		t.Fatalf("unexpected QuickSendResult for p-ctrl-2: %+v", res2)
+	}
+
+	// Once peer stops controlling this host, idleAccessDenied / controlDenied blocks both again.
+	handler.mu.Lock()
+	handler.peers = nil
+	handler.mu.Unlock()
+
+	if _, err := app.QuickSendFilesToProfile("p-ctrl-1", []string{srcFile}); err == nil {
+		t.Fatalf("expected QuickSendFilesToProfile(p-ctrl-1) blocked when no longer controlling")
+	}
+	if _, err := app.QuickSendFilesToProfile("p-ctrl-2", []string{srcFile}); err == nil {
+		t.Fatalf("expected QuickSendFilesToProfile(p-ctrl-2) blocked when no longer controlling")
+	}
+	if _, err := app.ConnectRemoteFileTransfer("p-ctrl-2"); err == nil {
+		t.Fatalf("expected ConnectRemoteFileTransfer(p-ctrl-2) blocked when no longer controlling")
+	}
 }
