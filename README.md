@@ -8,7 +8,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/LDQONJ/ldq-remote?include_prereleases&style=flat-square)](https://github.com/LDQONJ/ldq-remote/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#-下载与部署)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#快速上手)
 
 </div>
 
@@ -18,11 +18,13 @@
 
 **LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端**、**macOS 客户端**、**Android 客户端** 与 **Linux 中转服务端**。
 
+> [!IMPORTANT]
+> **合规使用提示**：本项目仅用于个人设备远控、授权技术支持与跨端协作等合法场景，**严禁将本项目源码、构建产物或公共 P2P 节点用于电信网络诈骗、未经授权接入或控制他人设备等任何违法违规活动**。详见文末[合规使用与免责声明](#合规使用与免责声明)。
 ---
 
 ### 快速上手
 
-1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.5)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.5)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.1)**。
+1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.8)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.8)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.8)**。
 2. **Windows 被控端**：首次安装启动时自动配置服务并运行。
 3. **macOS 被控端**：需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
 3. **Android 被控端**：需要授予 **无障碍服务** 等系统权限。
@@ -203,6 +205,21 @@ flowchart LR
   ```
 
 更多分端发布与清单逻辑可参考 [.github/workflows/release.yml](./.github/workflows/release.yml)。
+
+---
+
+### 合规使用与免责声明
+
+1. **合法授权原则**：**LDQ远程** 定位为个人自用的跨平台远程桌面与跨端协同工具，所有受控端均需经设备所有者知情、主动配对及系统权限明确授权后方可使用。
+2. **严禁违法用途**：严禁任何人使用本项目的源代码、编译产物、文档或相关网络节点从事以下行为：
+   - 电信网络诈骗、诱导或胁迫他人开启屏幕共享、远程控制；
+   - 未经设备所有者明确授权，擅自访问、控制、窃取他人计算机或移动设备数据；
+   - 任何违反使用者所在地法律法规的网络活动。
+3. **责任边界**：本项目源代码依照 GPLv3 协议向公众开源开放，作者无法对第三方自行编译、修改、部署或使用的行为进行实质控制。任何个人或组织因违规使用本项目或第三方私有节点所产生的一切法律责任与后果，均由实际部署及使用者自行承担，与原项目作者无关。
+4. **公共 P2P 节点服务说明**：
+   - 官方提供的免费 P2P 节点默认仅用于双端 P2P 穿透打洞协调，不提供大流量画面、文件转发中继，且作者可随时因风控、成本或合规原因调整或下线该公共节点（建议长期使用通过自建中继接入）。
+   - 如发现任何房间、设备或 IP 存在涉嫌诈骗、恶意扫描或违规滥用行为，作者有权在不另行通知的情况下封禁其接入，并保留相关运行日志。
+5. **违规/滥用反馈**：如发现有人利用本项目的公共节点或分发内容从事违法违规活动，请通过 GitHub Issue 或邮件（`abuse@ldqio.com`）反馈，核实后将第一时间处置。
 
 ---
 
