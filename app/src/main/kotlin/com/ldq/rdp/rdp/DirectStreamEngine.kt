@@ -672,11 +672,10 @@ class DirectStreamEngine(
         }
         if (profile.isWindowsHost && !extendDisplayEnabled) {
           val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(profile.videoEncoder)
-          val normCap = com.ldq.rdp.model.normalizeVideoCaptureModePreference(profile.videoCaptureMode)
-          if (normEnc.isNotEmpty() || normCap.isNotEmpty()) {
+          if (normEnc.isNotEmpty()) {
             sendPacketSync(
               DirectStreamProtocol.MSG_SET_VIDEO_ENCODER,
-              DirectStreamProtocol.encodeSetVideoEncoder(normEnc, normCap),
+              DirectStreamProtocol.encodeSetVideoEncoder(normEnc),
             )
           }
         }
@@ -991,14 +990,13 @@ class DirectStreamEngine(
     }
   }
 
-  fun setVideoEncoder(encoderPref: String, captureModePref: String = "") {
+  fun setVideoEncoder(encoderPref: String) {
     val cur = activeProfile ?: return
     if (!cur.isWindowsHost || extendDisplayEnabled) return
     val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(encoderPref)
-    val normCap = com.ldq.rdp.model.normalizeVideoCaptureModePreference(captureModePref)
-    activeProfile = cur.copy(videoEncoder = normEnc, videoCaptureMode = normCap)
+    activeProfile = cur.copy(videoEncoder = normEnc)
     if (socket?.isConnected != true) return
-    val payload = DirectStreamProtocol.encodeSetVideoEncoder(normEnc, normCap)
+    val payload = DirectStreamProtocol.encodeSetVideoEncoder(normEnc)
     sendExecutor.execute {
       sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_ENCODER, payload)
     }

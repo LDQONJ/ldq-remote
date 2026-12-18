@@ -688,16 +688,6 @@ public func normalizeStreamEncoderPreference(_ raw: String?) -> String {
     }
 }
 
-public func normalizeStreamCaptureModePreference(_ raw: String?) -> String {
-    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    switch s {
-    case "gdi", "gdi_offload", "offload", "independent":
-        return "gdi"
-    default:
-        return ""
-    }
-}
-
 public struct HostEncoderInfo: Codable, Equatable, Sendable {
     public var id: String
     public var vendor: String
@@ -746,38 +736,29 @@ public struct HostEncoderInfo: Codable, Equatable, Sendable {
 
 public struct HostEncoderListMessage: Equatable, Sendable {
     public var preferredEncoder: String
-    public var preferredCaptureMode: String
     public var activeEncoder: String
     public var activeEncoderName: String
     public var activeCodec: String
     public var activeIsHardware: Bool
-    public var captureMode: String
-    public var captureWarning: String
     public var cpuAvailable: Bool
     public var detected: Bool
     public var hardwareEncoders: [HostEncoderInfo]
 
     public init(
         preferredEncoder: String = "",
-        preferredCaptureMode: String = "",
         activeEncoder: String = "",
         activeEncoderName: String = "",
         activeCodec: String = "",
         activeIsHardware: Bool = false,
-        captureMode: String = "",
-        captureWarning: String = "",
         cpuAvailable: Bool = true,
         detected: Bool = false,
         hardwareEncoders: [HostEncoderInfo] = []
     ) {
         self.preferredEncoder = preferredEncoder
-        self.preferredCaptureMode = preferredCaptureMode
         self.activeEncoder = activeEncoder
         self.activeEncoderName = activeEncoderName
         self.activeCodec = activeCodec
         self.activeIsHardware = activeIsHardware
-        self.captureMode = captureMode
-        self.captureWarning = captureWarning
         self.cpuAvailable = cpuAvailable
         self.detected = detected
         self.hardwareEncoders = hardwareEncoders
@@ -807,14 +788,13 @@ public extension StreamProtocol {
         return try? JSONDecoder().decode(SelectDisplayMessage.self, from: payload)
     }
 
-    static func encodeSetVideoEncoder(encoderPref: String, captureModePref: String = "") -> Data {
+    static func encodeSetVideoEncoder(encoderPref: String) -> Data {
         let normEnc = normalizeStreamEncoderPreference(encoderPref)
-        let normCap = normalizeStreamCaptureModePreference(captureModePref)
-        let obj: [String: String] = ["encoder": normEnc, "captureMode": normCap]
+        let obj: [String: String] = ["encoder": normEnc]
         if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
             return encoded
         }
-        return Data("{\"captureMode\":\"\",\"encoder\":\"\"}".utf8)
+        return Data("{\"encoder\":\"\"}".utf8)
     }
 
     static func parseEncoderList(_ payload: Data) -> HostEncoderListMessage? {
@@ -823,13 +803,10 @@ public extension StreamProtocol {
             return nil
         }
         let prefEnc = normalizeStreamEncoderPreference(root["preferredEncoder"] as? String)
-        let prefCap = normalizeStreamCaptureModePreference(root["preferredCaptureMode"] as? String)
         let actEnc = normalizeStreamEncoderPreference(root["activeEncoder"] as? String)
         let actName = ((root["activeEncoderName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let actCodec = ((root["activeCodec"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let actHw = (root["activeIsHardware"] as? Bool) ?? false
-        let capMode = ((root["captureMode"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let capWarn = ((root["captureWarning"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cpuAvail = (root["cpuAvailable"] as? Bool) ?? true
         let detected = (root["hardwareEncoders"] != nil || root["cpuAvailable"] != nil)
         let rawHw = (root["hardwareEncoders"] as? [[String: Any]]) ?? []
@@ -852,13 +829,10 @@ public extension StreamProtocol {
         }
         return HostEncoderListMessage(
             preferredEncoder: prefEnc,
-            preferredCaptureMode: prefCap,
             activeEncoder: actEnc,
             activeEncoderName: actName,
             activeCodec: actCodec,
             activeIsHardware: actHw,
-            captureMode: capMode,
-            captureWarning: capWarn,
             cpuAvailable: cpuAvail,
             detected: detected,
             hardwareEncoders: hwList

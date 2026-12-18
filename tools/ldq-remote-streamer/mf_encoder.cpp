@@ -303,7 +303,6 @@ void MfEncoder::shutdown() {
   uses_d3d11_ = false;
   d3d11_input_mode_ = D3D11InputMode::kNone;
   is_async_ = false;
-  nonblocking_async_ = false;
   logged_mismatch_ = false;
     need_input_credits_ = 0;
   in_flight_outputs_ = 0;
@@ -318,10 +317,8 @@ bool MfEncoder::init(ID3D11Device* d3d11_device,
                      uint32_t fps,
                      uint32_t bitrate_bps,
                      bool prefer_hevc,
-                     const std::string& encoder_pref,
-                     bool nonblocking_async) {
+                     const std::string& encoder_pref) {
   shutdown();
-  nonblocking_async_ = nonblocking_async;
 
   if (!mf_started_) {
     HRESULT hr = ::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
@@ -437,9 +434,8 @@ bool MfEncoder::reconfigure(ID3D11Device* d3d11_device,
                             uint32_t fps,
                             uint32_t bitrate_bps,
                             bool prefer_hevc,
-                            const std::string& encoder_pref,
-                            bool nonblocking_async) {
-  return init(d3d11_device, width, height, fps, bitrate_bps, prefer_hevc, encoder_pref, nonblocking_async);
+                            const std::string& encoder_pref) {
+  return init(d3d11_device, width, height, fps, bitrate_bps, prefer_hevc, encoder_pref);
 }
 
 bool MfEncoder::try_open_encoder(ID3D11Device* enc_d3d11_device,
@@ -687,14 +683,6 @@ std::string normalize_encoder_preference(const std::string& raw) {
         return "gpu:" + suffix;
       }
     }
-  }
-  return {};
-}
-
-std::string normalize_capture_mode_preference(const std::string& raw) {
-  std::string s = to_lower_ascii(trim_ascii(raw));
-  if (s == "gdi" || s == "gdi_offload" || s == "offload" || s == "independent") {
-    return "gdi";
   }
   return {};
 }
@@ -1577,10 +1565,10 @@ bool MfEncoder::encode_frame(ID3D11Texture2D* d3d11_nv12_tex,
     }
     ++in_flight_outputs_;
 
-    // Wait boundedly only for DXGI ZeroCopy MFTs (which typically finish within 3-4ms). CrossGPU / GDI offload
+    // Wait boundedly only for DXGI ZeroCopy MFTs (which typically finish within 3-4ms). CrossGPU
     // pipelines encode asynchronously while capture runs in parallel; returning immediately lets poll_encoded_packet()
     // drain on 1ms ticks without stalling cursor polling or the next capture cycle.
-    const int wait_ms = (!nonblocking_async_ && d3d11_input_mode_ == D3D11InputMode::kZeroCopy)
+    const int wait_ms = (d3d11_input_mode_ == D3D11InputMode::kZeroCopy)
                             ? std::clamp<int>(1000 / std::max<int>(static_cast<int>(fps_), 30) + 6, 14, 22)
                             : 0;
     if (wait_ms > 0) {

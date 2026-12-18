@@ -667,7 +667,6 @@ data class ConnectionProfile(
   val overlayHintIps: List<String> = emptyList(),
   val portForwards: List<PortForwardRule> = emptyList(),
   val videoEncoder: String = "",
-  val videoCaptureMode: String = "",
   val hostVideoEncoders: HostVideoEncoderCapabilities = HostVideoEncoderCapabilities(),
 ) {
   val isMacOsHost: Boolean
@@ -1011,40 +1010,6 @@ fun normalizeVideoEncoderPreference(raw: String?): String {
   }
 }
 
-fun normalizeVideoCaptureModePreference(raw: String?): String {
-  val s = raw.orEmpty().trim().lowercase()
-  return when (s) {
-    "gdi", "gdi_offload", "offload", "independent" -> "gdi"
-    else -> ""
-  }
-}
-
-fun isGdiCaptureOffloadEligible(
-  caps: HostVideoEncoderCapabilities?,
-  effectiveEncoder: String?,
-): Boolean {
-  val hwList = caps?.hardwareEncoders.orEmpty()
-  val detected = caps?.detected == true
-  if (detected && hwList.isEmpty()) return false
-  val norm = normalizeVideoEncoderPreference(effectiveEncoder)
-  if (norm.isEmpty() || norm == "gpu:nvidia") return false
-  return true
-}
-
-fun buildVideoCaptureModeOptions(
-  caps: HostVideoEncoderCapabilities? = null,
-  effectiveEncoder: String? = "cpu",
-  selectedCaptureMode: String? = "",
-): Pair<List<VideoEncoderOptionItem>, String> {
-  val eligible = isGdiCaptureOffloadEligible(caps, effectiveEncoder)
-  val effective = if (eligible) normalizeVideoCaptureModePreference(selectedCaptureMode) else ""
-  val options = listOf(
-    VideoEncoderOptionItem(id = "", label = "DXGI 流畅优先", enabled = true),
-    VideoEncoderOptionItem(id = "gdi", label = "GDI 免占独显", enabled = eligible),
-  )
-  return options to effective
-}
-
 fun buildVideoEncoderOptions(
   caps: HostVideoEncoderCapabilities?,
   selectedEncoder: String?,
@@ -1092,48 +1057,26 @@ fun buildVideoEncoderOptions(
 fun resolveVideoEncoderSubtitle(
   caps: HostVideoEncoderCapabilities?,
   selectedEncoder: String?,
-  selectedCaptureMode: String? = "",
   activeEncoderName: String = "",
   activeCodec: String = "",
-  captureMode: String = "",
-  captureWarning: String = "",
 ): String {
   val hwList = caps?.hardwareEncoders.orEmpty()
   val detected = caps?.detected == true
-  val normCap = normalizeVideoCaptureModePreference(selectedCaptureMode)
   if (detected && hwList.isEmpty()) {
-    return "未检测到可用硬件编码器（无显卡主机默认采用 DXGI 流畅优先 + CPU 软编）"
+    return "未检测到可用硬件编码器，当前使用 CPU 软件编码"
   }
   if (activeEncoderName.isNotBlank()) {
     val codecSuffix = if (activeCodec.isNotBlank()) " ($activeCodec)" else ""
-    val modeSuffix = when (captureMode.trim().lowercase()) {
-      "gdi_cpu" -> " · GDI 独立采集（CPU 免占独显）"
-      "gdi_gpu" -> " · GDI 独立采集（目标显卡免占独显）"
-      "dxgi_secure_desktop" -> " · 锁屏/UAC 临时使用 DXGI，解锁后自动切回"
-      else -> " · DXGI 高帧率抓帧"
-    }
-    val warnSuffix = when (captureWarning.trim().lowercase()) {
-      "exclusive_fullscreen" -> "\n提示：检测到全屏独占画面，当前 GDI 采集无法捕获"
-      "gdi_blocked" -> "\n提示：当前画面被系统拦截，GDI 采集受限"
-      else -> ""
-    }
-    return "当前生效: $activeEncoderName$codecSuffix$modeSuffix$warnSuffix"
+    return "当前生效: $activeEncoderName$codecSuffix"
   }
   val norm = normalizeVideoEncoderPreference(selectedEncoder)
-  val gdiEligible = isGdiCaptureOffloadEligible(caps, norm)
-  if (normCap == "gdi" && gdiEligible) {
-    return "GDI 免占独显：异步独立抓帧，几乎不占独显资源（帧率约 20fps，全屏独占无法捕获）"
-  }
   if (norm == "cpu") {
-    return "CPU 软件编码 + DXGI 流畅抓帧，高帧率低延迟（可切 GDI 激进免占独显）"
-  }
-  if (norm == "gpu:nvidia") {
-    return "已选独显硬件编码，默认使用 DXGI 流畅优先（用独显编码已无省显卡意义）"
+    return "强制使用 CPU 软件编码"
   }
   if (norm.startsWith("gpu:")) {
     val matched = hwList.firstOrNull { it.id == norm }
     val gpuName = matched?.adapterName?.ifBlank { matched.encoderName } ?: norm.removePrefix("gpu:").uppercase()
-    return "指定 $gpuName 硬件编码 + DXGI 流畅抓帧，跨卡自动高速直传（可切 GDI 激进免占独显）"
+    return "指定 $gpuName 硬件编码，跨卡自动高速直传"
   }
-  return "DXGI 流畅优先：优先使用屏幕所在显卡零拷贝采集与硬件编码（切至核显/CPU 后可选 GDI）"
+  return "优先使用屏幕所在显卡硬件编码，不可用时自动回退 CPU"
 }

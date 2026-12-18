@@ -2789,73 +2789,22 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         }
         innerY += chipH + scalePx(6, dpi);
 
-        panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
-        innerY += scalePx(10, dpi);
-        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)},
-                               L"采集模式", 1, 0, false});
-        innerY += scalePx(24, dpi);
-
-        const bool gdiEligible = !(encDetected && hwOpts.empty()) && !curPref.empty() && curPref != "gpu:nvidia";
-        const std::string curCapMode = gdiEligible ? normalizeViewerVideoCaptureMode(cfg_.videoCaptureMode) : std::string();
-        const std::vector<EncChipOpt> capOpts = {
-            {"", L"DXGI 流畅优先", true},
-            {"gdi", L"GDI 免占独显", gdiEligible},
-        };
-        ex = pad + cardPadX;
-        for (const auto& capOpt : capOpts) {
-          int cw = measureTextPxDWrite(capOpt.label.c_str(), fmtChip.Get()) + scalePx(18, dpi);
-          cw = std::min(cw, contentW - cardPadX * 2);
-          if (ex + cw > maxRight && ex > pad + cardPadX) {
-            ex = pad + cardPadX;
-            innerY += chipH + chipGap;
-          }
-          HitItem chip{};
-          chip.rc = {ex, innerY, ex + cw, innerY + chipH};
-          chip.action = HitItem::Action::SET_CAPTURE_MODE;
-          chip.style = HitItem::Style::CHIP;
-          chip.str1 = capOpt.id;
-          chip.label = capOpt.label;
-          chip.enabled = capOpt.enabled;
-          chip.selected = capOpt.enabled && (curCapMode == capOpt.id);
-          panelHits_.push_back(chip);
-          ex += cw + chipGap;
-        }
-        innerY += chipH + scalePx(6, dpi);
-
         std::wstring encSub;
         if (encDetected && hwOpts.empty()) {
-          encSub = L"未检测到可用硬件编码器（无显卡主机默认采用 DXGI 流畅优先 + CPU 软编）";
+          encSub = L"未检测到可用硬件编码器，当前使用 CPU 软件编码";
         } else if (hasEncoderList_ && !encoderList_.activeEncoderName.empty()) {
           encSub = L"当前生效: " + utf8ToWide(encoderList_.activeEncoderName);
           if (!encoderList_.activeCodec.empty()) {
             encSub += L" (" + utf8ToWide(encoderList_.activeCodec) + L")";
           }
-          if (encoderList_.captureMode == "gdi_cpu") {
-            encSub += L" · GDI 独立采集（CPU 免占独显）";
-          } else if (encoderList_.captureMode == "gdi_gpu") {
-            encSub += L" · GDI 独立采集（目标显卡免占独显）";
-          } else if (encoderList_.captureMode == "dxgi_secure_desktop") {
-            encSub += L" · 锁屏/UAC 临时使用 DXGI";
-          } else {
-            encSub += L" · DXGI 高帧率抓帧";
-          }
-          if (encoderList_.captureWarning == "exclusive_fullscreen") {
-            encSub += L"\n提示：检测到全屏独占画面，GDI 无法捕获";
-          } else if (encoderList_.captureWarning == "gdi_blocked") {
-            encSub += L"\n提示：当前画面被系统拦截，GDI 采集受限";
-          }
-        } else if (curCapMode == "gdi" && gdiEligible) {
-          encSub = L"GDI 免占独显：异步独立抓帧，几乎不占独显资源（帧率约 20fps，全屏独占无法捕获）";
         } else if (curPref == "cpu") {
-          encSub = L"CPU 软件编码 + DXGI 流畅抓帧，高帧率低延迟（可切 GDI 激进免占独显）";
-        } else if (curPref == "gpu:nvidia") {
-          encSub = L"已选独显硬件编码，默认使用 DXGI 流畅优先（用独显编码已无省显卡意义）";
+          encSub = L"强制使用 CPU 软件编码";
         } else if (curPref.rfind("gpu:", 0) == 0) {
-          encSub = L"指定目标显卡硬件编码 + DXGI 流畅抓帧，跨卡自动高速直传（可切 GDI 激进免占独显）";
+          encSub = L"指定目标显卡硬件编码，跨卡自动高速直传";
         } else {
-          encSub = L"DXGI 流畅优先：优先使用屏幕所在显卡零拷贝采集与硬件编码（切至核显/CPU 后可选 GDI）";
+          encSub = L"优先使用屏幕所在显卡硬件编码，不可用时自动回退 CPU";
         }
-        const int encSubH = (encSub.find(L'\n') != std::wstring::npos) ? scalePx(48, dpi) : scalePx(34, dpi);
+        const int encSubH = scalePx(34, dpi);
         panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + encSubH},
                                encSub, 1, 1, false, true});
         innerY += encSubH + scalePx(2, dpi);
@@ -5310,27 +5259,13 @@ void HudOverlay::handlePanelClick(POINT pt) {
       return;
     case HitItem::Action::SET_VIDEO_ENCODER: {
       cfg_.videoEncoder = normalizeViewerVideoEncoder(item.str1);
-      const bool noHwGpu = hasEncoderList_
-                               ? (encoderList_.detected && encoderList_.hardwareEncoders.empty())
-                               : (cfg_.hostVideoEncoders.detected && cfg_.hostVideoEncoders.hardwareEncoders.empty());
-      if (noHwGpu || cfg_.videoEncoder.empty() || cfg_.videoEncoder == "gpu:nvidia") {
-        cfg_.videoCaptureMode.clear();
-      }
       if (callbacks_.onApplyVideoEncoder) {
-        callbacks_.onApplyVideoEncoder(cfg_.videoEncoder, cfg_.videoCaptureMode);
+        callbacks_.onApplyVideoEncoder(cfg_.videoEncoder);
       }
       rebuildLayouts(currentDpi());
       reposition();
       return;
     }
-    case HitItem::Action::SET_CAPTURE_MODE:
-      cfg_.videoCaptureMode = normalizeViewerVideoCaptureMode(item.str1);
-      if (callbacks_.onApplyVideoEncoder) {
-        callbacks_.onApplyVideoEncoder(cfg_.videoEncoder, cfg_.videoCaptureMode);
-      }
-      rebuildLayouts(currentDpi());
-      reposition();
-      return;
     case HitItem::Action::TOGGLE_STREAM_VDD:
       cfg_.useVirtualDisplay = !cfg_.useVirtualDisplay;
       if (!cfg_.useVirtualDisplay) cfg_.privacyScreen = false;

@@ -61,7 +61,6 @@ type viewerInitPayload struct {
 	TargetBitrateMbps   int                      `json:"targetBitrateMbps"`
 	PreferHevc          bool                             `json:"preferHevc"`
 	VideoEncoder        string                           `json:"videoEncoder,omitempty"`
-	VideoCaptureMode    string                           `json:"videoCaptureMode,omitempty"`
 	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool                     `json:"privacyScreen"`
@@ -160,7 +159,6 @@ type viewerInboundCmd struct {
 	TargetBitrateMbps   *int                     `json:"targetBitrateMbps,omitempty"`
 	PreferHevc          *bool                    `json:"preferHevc,omitempty"`
 	VideoEncoder        *string                  `json:"videoEncoder,omitempty"`
-	VideoCaptureMode    *string                  `json:"videoCaptureMode,omitempty"`
 	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
 	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
@@ -576,7 +574,6 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"targetBitrateMbps": profile.TargetBitrateMbps,
 		"preferHevc":        profile.PreferHevc,
 		"videoEncoder":      tunnel.NormalizeVideoEncoder(profile.VideoEncoder),
-		"videoCaptureMode":  tunnel.NormalizeVideoCaptureMode(profile.VideoCaptureMode),
 		"hostVideoEncoders": cloneVideoEncoderCapsPtr(profile.HostVideoEncoders),
 		"useVirtualDisplay": profile.UseVirtualDisplay,
 		"privacyScreen":     profile.PrivacyScreen,
@@ -681,7 +678,6 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		TargetBitrateMbps:   profile.TargetBitrateMbps,
 		PreferHevc:          profile.PreferHevc,
 		VideoEncoder:        tunnel.NormalizeVideoEncoder(profile.VideoEncoder),
-		VideoCaptureMode:    tunnel.NormalizeVideoCaptureMode(profile.VideoCaptureMode),
 		HostVideoEncoders:   cloneVideoEncoderCapsPtr(profile.HostVideoEncoders),
 		UseVirtualDisplay:   profile.UseVirtualDisplay,
 		PrivacyScreen:       profile.PrivacyScreen,

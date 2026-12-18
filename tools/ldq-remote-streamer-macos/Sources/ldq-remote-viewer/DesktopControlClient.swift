@@ -104,7 +104,6 @@ final class DesktopControlClient {
         }
         if cfg.isHostWindows {
             obj["videoEncoder"] = normalizeViewerVideoEncoder(cfg.videoEncoder)
-            obj["videoCaptureMode"] = normalizeViewerVideoCaptureMode(cfg.videoCaptureMode)
             if cfg.hostVideoEncoders.detected,
                let encData = try? JSONEncoder().encode(cfg.hostVideoEncoders),
                let encObj = try? JSONSerialization.jsonObject(with: encData) {

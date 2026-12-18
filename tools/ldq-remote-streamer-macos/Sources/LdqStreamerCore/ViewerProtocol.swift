@@ -303,26 +303,6 @@ public func normalizeViewerVideoEncoder(_ raw: String?) -> String {
     normalizeStreamEncoderPreference(raw)
 }
 
-public func normalizeViewerVideoCaptureMode(_ raw: String?) -> String {
-    normalizeStreamCaptureModePreference(raw)
-}
-
-public func isGdiCaptureOffloadEligible(
-    caps: HostVideoEncoderCapabilities?,
-    effectiveEncoder: String?
-) -> Bool {
-    let hwList = caps?.hardwareEncoders ?? []
-    let detected = caps?.detected ?? false
-    if detected && hwList.isEmpty {
-        return false
-    }
-    let norm = normalizeViewerVideoEncoder(effectiveEncoder)
-    if norm.isEmpty || norm == "gpu:nvidia" {
-        return false
-    }
-    return true
-}
-
 public func buildVideoEncoderOptions(
     caps: HostVideoEncoderCapabilities?,
     selectedEncoder: String?
@@ -361,77 +341,32 @@ public func buildVideoEncoderOptions(
     return (options, effective)
 }
 
-public func buildVideoCaptureModeOptions(
-    caps: HostVideoEncoderCapabilities? = nil,
-    effectiveEncoder: String? = "cpu",
-    selectedCaptureMode: String? = ""
-) -> (options: [VideoEncoderOptionItem], effective: String) {
-    let eligible = isGdiCaptureOffloadEligible(caps: caps, effectiveEncoder: effectiveEncoder)
-    let effective = eligible ? normalizeViewerVideoCaptureMode(selectedCaptureMode) : ""
-    let options = [
-        VideoEncoderOptionItem(id: "", label: "DXGI 流畅优先", enabled: true),
-        VideoEncoderOptionItem(id: "gdi", label: "GDI 免占独显", enabled: eligible),
-    ]
-    return (options, effective)
-}
-
 public func resolveVideoEncoderSubtitle(
     caps: HostVideoEncoderCapabilities?,
     selectedEncoder: String?,
-    selectedCaptureMode: String? = "",
     activeEncoderName: String = "",
-    activeCodec: String = "",
-    captureMode: String = "",
-    captureWarning: String = ""
+    activeCodec: String = ""
 ) -> String {
     let hwList = caps?.hardwareEncoders ?? []
     let detected = caps?.detected ?? false
     if detected && hwList.isEmpty {
-        return "未检测到可用硬件编码器（无显卡主机默认采用 DXGI 流畅优先 + CPU 软编）"
+        return "未检测到可用硬件编码器，当前使用 CPU 软件编码"
     }
     let cleanActive = activeEncoderName.trimmingCharacters(in: .whitespacesAndNewlines)
     if !cleanActive.isEmpty {
         let codecSuffix = activeCodec.isEmpty ? "" : " (\(activeCodec))"
-        let modeSuffix: String
-        switch captureMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "gdi_cpu":
-            modeSuffix = " · GDI 独立采集（CPU 免占独显）"
-        case "gdi_gpu":
-            modeSuffix = " · GDI 独立采集（目标显卡免占独显）"
-        case "dxgi_secure_desktop":
-            modeSuffix = " · 锁屏/UAC 临时使用 DXGI，解锁后自动切回"
-        default:
-            modeSuffix = " · DXGI 高帧率抓帧"
-        }
-        let warnSuffix: String
-        switch captureWarning.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "exclusive_fullscreen":
-            warnSuffix = "\n提示：检测到全屏独占画面，当前 GDI 采集无法捕获"
-        case "gdi_blocked":
-            warnSuffix = "\n提示：当前画面被系统拦截，GDI 采集受限"
-        default:
-            warnSuffix = ""
-        }
-        return "当前生效: \(cleanActive)\(codecSuffix)\(modeSuffix)\(warnSuffix)"
+        return "当前生效: \(cleanActive)\(codecSuffix)"
     }
     let norm = normalizeViewerVideoEncoder(selectedEncoder)
-    let normCap = normalizeViewerVideoCaptureMode(selectedCaptureMode)
-    let gdiEligible = isGdiCaptureOffloadEligible(caps: caps, effectiveEncoder: norm)
-    if normCap == "gdi" && gdiEligible {
-        return "GDI 免占独显：异步独立抓帧，几乎不占独显资源（帧率约 20fps，全屏独占无法捕获）"
-    }
     if norm == "cpu" {
-        return "CPU 软件编码 + DXGI 流畅抓帧，高帧率低延迟（可切 GDI 激进免占独显）"
-    }
-    if norm == "gpu:nvidia" {
-        return "已选独显硬件编码，默认使用 DXGI 流畅优先（用独显编码已无省显卡意义）"
+        return "强制使用 CPU 软件编码"
     }
     if norm.hasPrefix("gpu:") {
         let matched = hwList.first(where: { $0.id == norm })
         let gpuName = (matched?.adapterName.isEmpty == false ? matched?.adapterName : matched?.encoderName) ?? String(norm.dropFirst(4)).uppercased()
-        return "指定 \(gpuName) 硬件编码 + DXGI 流畅抓帧，跨卡自动高速直传（可切 GDI 激进免占独显）"
+        return "指定 \(gpuName) 硬件编码，跨卡自动高速直传"
     }
-    return "DXGI 流畅优先：优先使用屏幕所在显卡零拷贝采集与硬件编码（切至核显/CPU 后可选 GDI）"
+    return "优先使用屏幕所在显卡硬件编码，不可用时自动回退 CPU"
 }
 
 public func computeAndroidTierDimensions(
@@ -577,7 +512,6 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var targetBitrateMbps: Int = 0
     public var preferHevc: Bool = true
     public var videoEncoder: String = ""
-    public var videoCaptureMode: String = ""
     public var hostVideoEncoders: HostVideoEncoderCapabilities = HostVideoEncoderCapabilities()
     public var useVirtualDisplay: Bool = true
     public var privacyScreen: Bool = false
@@ -635,7 +569,6 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
             privacyScreen = false
         }
         videoEncoder = normalizeViewerVideoEncoder(videoEncoder)
-        videoCaptureMode = normalizeViewerVideoCaptureMode(videoCaptureMode)
         if isHostAndroid {
             androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
             selectedDisplayId = ""
@@ -685,7 +618,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
-        case streamFps, targetBitrateMbps, preferHevc, videoEncoder, videoCaptureMode, hostVideoEncoders, useVirtualDisplay, privacyScreen
+        case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
@@ -725,7 +658,6 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         targetBitrateMbps = (try? c.decodeIfPresent(Int.self, forKey: .targetBitrateMbps)) ?? 0
         preferHevc = (try? c.decodeIfPresent(Bool.self, forKey: .preferHevc)) ?? true
         videoEncoder = normalizeViewerVideoEncoder(try? c.decodeIfPresent(String.self, forKey: .videoEncoder))
-        videoCaptureMode = normalizeViewerVideoCaptureMode(try? c.decodeIfPresent(String.self, forKey: .videoCaptureMode))
         hostVideoEncoders = (try? c.decodeIfPresent(HostVideoEncoderCapabilities.self, forKey: .hostVideoEncoders)) ?? HostVideoEncoderCapabilities()
         useVirtualDisplay = (try? c.decodeIfPresent(Bool.self, forKey: .useVirtualDisplay)) ?? true
         privacyScreen = (try? c.decodeIfPresent(Bool.self, forKey: .privacyScreen)) ?? false
@@ -817,7 +749,6 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var targetBitrateMbps: Int?
     public var preferHevc: Bool?
     public var videoEncoder: String?
-    public var videoCaptureMode: String?
     public var useVirtualDisplay: Bool?
     public var privacyScreen: Bool?
     public var redirectAudio: Bool?
@@ -905,7 +836,6 @@ private struct RawControlEnvelope: Decodable {
     var targetBitrateMbps: Int?
     var preferHevc: Bool?
     var videoEncoder: String?
-    var videoCaptureMode: String?
     var useVirtualDisplay: Bool?
     var privacyScreen: Bool?
     var redirectAudio: Bool?
@@ -997,7 +927,6 @@ public enum ViewerControlCodec {
                 targetBitrateMbps: raw.targetBitrateMbps,
                 preferHevc: raw.preferHevc,
                 videoEncoder: raw.videoEncoder.map { normalizeViewerVideoEncoder($0) },
-                videoCaptureMode: raw.videoCaptureMode.map { normalizeViewerVideoCaptureMode($0) },
                 useVirtualDisplay: raw.useVirtualDisplay,
                 privacyScreen: raw.privacyScreen,
                 redirectAudio: raw.redirectAudio,

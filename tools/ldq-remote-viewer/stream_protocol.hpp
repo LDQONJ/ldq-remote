@@ -2382,9 +2382,6 @@ struct HostEncoderList {
   std::string activeEncoderName;
   std::string activeCodec;
   bool activeIsHardware = false;
-  std::string preferredCaptureMode;
-  std::string captureMode;
-  std::string captureWarning;
   bool cpuAvailable = true;
   bool detected = false;
   std::vector<HostEncoderInfo> hardwareEncoders;
@@ -2419,26 +2416,10 @@ inline std::string normalizeStreamEncoderPreference(const std::string& raw) {
   return "";
 }
 
-inline std::string normalizeStreamCaptureModePreference(const std::string& raw) {
-  std::string s;
-  s.reserve(raw.size());
-  for (unsigned char ch : raw) {
-    if (ch <= ' ') continue;
-    s.push_back(static_cast<char>(std::tolower(ch)));
-  }
-  if (s == "gdi" || s == "gdi_offload" || s == "offload" || s == "independent") return "gdi";
-  return "";
-}
-
-inline std::vector<uint8_t> encodeSetVideoEncoder(
-    const std::string& encoderPref,
-    const std::string& captureModePref = "") {
+inline std::vector<uint8_t> encodeSetVideoEncoder(const std::string& encoderPref) {
   std::string norm = normalizeStreamEncoderPreference(encoderPref);
-  std::string normCap = normalizeStreamCaptureModePreference(captureModePref);
   std::string js = "{\"encoder\":\"";
   js += norm;
-  js += "\",\"captureMode\":\"";
-  js += normCap;
   js += "\"}";
   return std::vector<uint8_t>(js.begin(), js.end());
 }
@@ -2458,12 +2439,6 @@ inline bool parseEncoderList(const uint8_t* data, size_t len, HostEncoderList& o
       out.activeCodec = v;
     } else if (k == "activeIsHardware" && !isCont) {
       out.activeIsHardware = (v == "true");
-    } else if (k == "preferredCaptureMode" && !isCont) {
-      out.preferredCaptureMode = normalizeStreamCaptureModePreference(v);
-    } else if (k == "captureMode" && !isCont) {
-      out.captureMode = v;
-    } else if (k == "captureWarning" && !isCont) {
-      out.captureWarning = v;
     } else if (k == "cpuAvailable" && !isCont) {
       out.cpuAvailable = (v == "true");
       out.detected = true;

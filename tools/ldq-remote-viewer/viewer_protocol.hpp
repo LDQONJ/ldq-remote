@@ -173,7 +173,6 @@ struct ViewerConfig {
   int targetBitrateMbps = 0;
   bool preferHevc = true;
   std::string videoEncoder;
-  std::string videoCaptureMode;
   HostVideoEncoderCapabilities hostVideoEncoders{};
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
@@ -749,17 +748,6 @@ inline std::string normalizeViewerVideoEncoder(const std::string& raw) {
   return "";
 }
 
-inline std::string normalizeViewerVideoCaptureMode(const std::string& raw) {
-  std::string s;
-  s.reserve(raw.size());
-  for (unsigned char ch : raw) {
-    if (ch <= ' ') continue;
-    s.push_back(static_cast<char>(std::tolower(ch)));
-  }
-  if (s == "gdi" || s == "gdi_offload" || s == "offload" || s == "independent") return "gdi";
-  return "";
-}
-
 inline void parseVideoEncoderCapabilitiesJson(
     const std::string& obj,
     HostVideoEncoderCapabilities& out) {
@@ -861,7 +849,6 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "targetBitrateMbps") cfg.targetBitrateMbps = std::atoi(v.c_str());
     else if (k == "preferHevc") cfg.preferHevc = (v == "true");
     else if (k == "videoEncoder") cfg.videoEncoder = normalizeViewerVideoEncoder(v);
-    else if (k == "videoCaptureMode") cfg.videoCaptureMode = normalizeViewerVideoCaptureMode(v);
     else if (k == "hostVideoEncoders" && isCont) parseVideoEncoderCapabilitiesJson(v, cfg.hostVideoEncoders);
     else if (k == "useVirtualDisplay") cfg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") cfg.privacyScreen = (v == "true");
@@ -947,8 +934,6 @@ struct ControlMessage {
   bool preferHevc = true;
   bool hasVideoEncoder = false;
   std::string videoEncoder;
-  bool hasVideoCaptureMode = false;
-  std::string videoCaptureMode;
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool redirectAudio = true;
@@ -1055,10 +1040,6 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "videoEncoder") {
       msg.videoEncoder = normalizeViewerVideoEncoder(v);
       msg.hasVideoEncoder = true;
-    }
-    else if (k == "videoCaptureMode") {
-      msg.videoCaptureMode = normalizeViewerVideoCaptureMode(v);
-      msg.hasVideoCaptureMode = true;
     }
     else if (k == "useVirtualDisplay") msg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") msg.privacyScreen = (v == "true");
@@ -1283,7 +1264,6 @@ class DesktopControlClient {
     line += ",\"preferHevc\":" + std::string(cfg.preferHevc ? "true" : "false");
     if (!cfg.isAndroidHost() && !cfg.isMacHost()) {
       line += ",\"videoEncoder\":" + json_lite::escapeString(normalizeViewerVideoEncoder(cfg.videoEncoder));
-      line += ",\"videoCaptureMode\":" + json_lite::escapeString(normalizeViewerVideoCaptureMode(cfg.videoCaptureMode));
       if (cfg.hostVideoEncoders.detected) {
         line += ",\"hostVideoEncoders\":" + serializeVideoEncoderCapabilitiesJson(cfg.hostVideoEncoders);
       }

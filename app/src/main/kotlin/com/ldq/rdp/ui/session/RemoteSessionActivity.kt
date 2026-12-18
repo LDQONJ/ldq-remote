@@ -616,12 +616,6 @@ class RemoteSessionActivity : ComponentActivity() {
         val stats by engine.connectionStats.collectAsStateWithLifecycle()
         val displayList by engine.displayList.collectAsStateWithLifecycle()
         val encoderList by engine.encoderList.collectAsStateWithLifecycle()
-        var dismissedCaptureWarning by remember(encoderList.preferredEncoder) { mutableStateOf("") }
-        LaunchedEffect(encoderList.captureWarning) {
-          if (encoderList.captureWarning.isBlank()) {
-            dismissedCaptureWarning = ""
-          }
-        }
         val caretState by engine.caretState.collectAsStateWithLifecycle()
         val remoteImeState by engine.remoteImeState.collectAsStateWithLifecycle()
         val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
@@ -1192,54 +1186,6 @@ class RemoteSessionActivity : ComponentActivity() {
             finish()
           },
         )
-        if (
-          !curExtendState.enabled &&
-          currentProfile.isWindowsHost &&
-          encoderList.captureWarning.isNotBlank() &&
-          (encoderList.captureWarning == "exclusive_fullscreen" || encoderList.captureWarning == "gdi_blocked") &&
-          dismissedCaptureWarning != encoderList.captureWarning &&
-          pendingCertPrompt == null
-        ) {
-          val isExclusiveFs = encoderList.captureWarning == "exclusive_fullscreen"
-          AlertDialog(
-            onDismissRequest = { dismissedCaptureWarning = encoderList.captureWarning },
-            properties = DialogProperties(
-              dismissOnBackPress = true,
-              dismissOnClickOutside = true,
-            ),
-            title = {
-              Text(if (isExclusiveFs) "全屏独占画面无法采集" else "当前画面无法通过兼容模式采集")
-            },
-            text = {
-              Text(
-                if (isExclusiveFs) {
-                  "当前正在使用 GDI 免占独显采集模式，无法捕获 Direct3D 全屏独占画面。\n\n可将目标应用切换为「无边框窗口」模式，或点击下方按钮立即切换为「DXGI 流畅优先」以恢复正常采集。"
-                } else {
-                  "当前正在使用 GDI 免占独显采集模式，当前画面已被系统拦截无法捕获。\n\n可切换为「DXGI 流畅优先」以恢复正常画面。"
-                },
-              )
-            },
-            confirmButton = {
-              Button(
-                onClick = {
-                  dismissedCaptureWarning = encoderList.captureWarning
-                  if (com.ldq.rdp.model.normalizeVideoCaptureModePreference(currentProfile.videoCaptureMode).isNotEmpty()) {
-                    applyProfileSettings(currentProfile.copy(videoCaptureMode = ""), false)
-                  } else {
-                    engine.setDirectStreamVideoEncoder(currentProfile.videoEncoder, "")
-                  }
-                },
-              ) {
-                Text("切换为 DXGI 流畅优先")
-              }
-            },
-            dismissButton = {
-              TextButton(onClick = { dismissedCaptureWarning = encoderList.captureWarning }) {
-                Text("暂不切换")
-              }
-            },
-          )
-        }
         pendingCertPrompt?.let { prompt ->
           val shortId = prompt.fingerprint.take(12)
           val prevShortId = prompt.previousFingerprint.take(12)
@@ -1868,10 +1814,8 @@ class RemoteSessionActivity : ComponentActivity() {
         }
         val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(updated.videoEncoder)
         val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
-        val nextCaptureMode = com.ldq.rdp.model.normalizeVideoCaptureModePreference(updated.videoCaptureMode)
-        val prevCaptureMode = com.ldq.rdp.model.normalizeVideoCaptureModePreference(prevProfile.videoCaptureMode)
-        if (updated.isWindowsHost && !extendUiState.value.enabled && (nextEncoder != prevEncoder || nextCaptureMode != prevCaptureMode)) {
-          engine.setDirectStreamVideoEncoder(nextEncoder, nextCaptureMode)
+        if (updated.isWindowsHost && !extendUiState.value.enabled && nextEncoder != prevEncoder) {
+          engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       } else {
         val resolutionChanged = updated.width != prevProfile.width || updated.height != prevProfile.height

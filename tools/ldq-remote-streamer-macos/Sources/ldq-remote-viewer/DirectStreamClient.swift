@@ -441,19 +441,17 @@ final class DirectStreamClient {
         enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: payload)
     }
 
-    func setVideoEncoder(encoderPref: String, captureModePref: String = "") {
+    func setVideoEncoder(encoderPref: String) {
         stateLock.lock()
         guard config.isHostWindows else {
             stateLock.unlock()
             return
         }
         let normEnc = normalizeViewerVideoEncoder(encoderPref)
-        let normCap = normalizeViewerVideoCaptureMode(captureModePref)
         config.videoEncoder = normEnc
-        config.videoCaptureMode = normCap
         stateLock.unlock()
 
-        let payload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc, captureModePref: normCap)
+        let payload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc)
         enqueuePacket(type: MsgType.setVideoEncoder.rawValue, payload: payload)
     }
 
@@ -859,9 +857,8 @@ final class DirectStreamClient {
         }
         if cfgSnapshot.isHostWindows {
             let normEnc = normalizeViewerVideoEncoder(cfgSnapshot.videoEncoder)
-            let normCap = normalizeViewerVideoCaptureMode(cfgSnapshot.videoCaptureMode)
-            if !normEnc.isEmpty || !normCap.isEmpty {
-                let encPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc, captureModePref: normCap)
+            if !normEnc.isEmpty {
+                let encPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc)
                 enqueuePacket(type: MsgType.setVideoEncoder.rawValue, payload: encPayload)
             }
         }

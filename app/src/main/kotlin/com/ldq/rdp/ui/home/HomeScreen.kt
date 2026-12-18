@@ -123,7 +123,6 @@ import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TouchInputMode
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.bindProfileToRelayPool
-import com.ldq.rdp.model.buildVideoCaptureModeOptions
 import com.ldq.rdp.model.buildVideoEncoderOptions
 import com.ldq.rdp.model.effectiveProfileTransportMode
 import com.ldq.rdp.model.expandRelayPoolIds
@@ -131,7 +130,6 @@ import com.ldq.rdp.model.initialEditorRelayPoolIds
 import com.ldq.rdp.model.mergeOverlayHintIps
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.normalizePortForwardRules
-import com.ldq.rdp.model.normalizeVideoCaptureModePreference
 import com.ldq.rdp.model.normalizeVideoEncoderPreference
 import com.ldq.rdp.model.profileSaveBlockerMessage
 import com.ldq.rdp.model.resolveVideoEncoderSubtitle
@@ -4564,7 +4562,6 @@ private class ProfileEditorFormState(
   var unifiedScalePercent by mutableIntStateOf(initial.resolvedUnifiedScale())
   var codecMode by mutableStateOf(initial.codecMode)
   var videoEncoder by mutableStateOf(normalizeVideoEncoderPreference(initial.videoEncoder))
-  var videoCaptureMode by mutableStateOf(normalizeVideoCaptureModePreference(initial.videoCaptureMode))
   var hostVideoEncoders by mutableStateOf(initial.hostVideoEncoders)
   var targetBitrateMbps by mutableIntStateOf(initial.targetBitrateMbps)
   var usePointerCapture by mutableStateOf(initial.usePointerCapture)
@@ -4660,7 +4657,6 @@ private class ProfileEditorFormState(
       preferHevc = preferHevc,
       codecMode = codecMode,
       videoEncoder = normalizeVideoEncoderPreference(videoEncoder),
-      videoCaptureMode = normalizeVideoCaptureModePreference(videoCaptureMode),
       hostVideoEncoders = hostVideoEncoders,
       targetBitrateMbps = targetBitrateMbps,
       transportMode = effective,
@@ -4898,15 +4894,9 @@ private fun ProfileSectionEditorFields(
           val (encOptions, effSelectedEnc) = remember(form.hostVideoEncoders, form.videoEncoder) {
             buildVideoEncoderOptions(form.hostVideoEncoders, form.videoEncoder)
           }
-          val (capModeOptions, effCapMode) = remember(form.hostVideoEncoders, effSelectedEnc, form.videoCaptureMode) {
-            buildVideoCaptureModeOptions(form.hostVideoEncoders, effSelectedEnc, form.videoCaptureMode)
-          }
-          LaunchedEffect(effSelectedEnc, effCapMode) {
+          LaunchedEffect(effSelectedEnc) {
             if (effSelectedEnc != form.videoEncoder) {
               form.videoEncoder = effSelectedEnc
-            }
-            if (effCapMode != form.videoCaptureMode) {
-              form.videoCaptureMode = effCapMode
             }
           }
           Text("编码设备", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
@@ -4924,26 +4914,10 @@ private fun ProfileSectionEditorFields(
               )
             }
           }
-          Text("采集模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-          FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            capModeOptions.forEach { opt ->
-              MinimalChip(
-                label = opt.label,
-                selected = effCapMode == opt.id && opt.enabled,
-                enabled = opt.enabled,
-                onClick = { form.videoCaptureMode = opt.id },
-              )
-            }
-          }
           Text(
             text = resolveVideoEncoderSubtitle(
               caps = form.hostVideoEncoders,
               selectedEncoder = effSelectedEnc,
-              selectedCaptureMode = effCapMode,
             ),
             style = MaterialTheme.typography.bodySmall,
             color = TextMuted,

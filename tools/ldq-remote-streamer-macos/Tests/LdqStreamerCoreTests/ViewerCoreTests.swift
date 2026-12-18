@@ -2518,72 +2518,38 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertLessThan(pillAboveCandidate.y + pillAboveCandidate.height, bottomInputTopY - 40.0)
     }
 
-    func testVideoEncoderAndCaptureModeParity() {
+    func testVideoEncoderProtocolAndConfigParity() {
         let cpuPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: "SW")
-        XCTAssertEqual(String(data: cpuPayload, encoding: .utf8), #"{"captureMode":"","encoder":"cpu"}"#)
+        XCTAssertEqual(String(data: cpuPayload, encoding: .utf8), #"{"encoder":"cpu"}"#)
 
-        let gdiPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: "intel", captureModePref: "gdi_offload")
-        XCTAssertEqual(String(data: gdiPayload, encoding: .utf8), #"{"captureMode":"gdi","encoder":"gpu:intel"}"#)
+        let intelPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: "intel")
+        XCTAssertEqual(String(data: intelPayload, encoding: .utf8), #"{"encoder":"gpu:intel"}"#)
 
         let rawList = Data("""
-        {"preferredEncoder":"gpu:intel","preferredCaptureMode":"gdi","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"captureMode":"gdi_gpu","captureWarning":"exclusive_fullscreen","cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}
+        {"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}
         """.utf8)
         let parsed = StreamProtocol.parseEncoderList(rawList)
         XCTAssertNotNil(parsed)
         XCTAssertEqual(parsed?.preferredEncoder, "gpu:intel")
-        XCTAssertEqual(parsed?.preferredCaptureMode, "gdi")
-        XCTAssertEqual(parsed?.captureMode, "gdi_gpu")
-        XCTAssertEqual(parsed?.captureWarning, "exclusive_fullscreen")
+        XCTAssertEqual(parsed?.activeCodec, "HEVC")
         XCTAssertEqual(parsed?.hardwareEncoders.count, 2)
-
-        let caps = HostVideoEncoderCapabilities(
-            supported: true,
-            detected: parsed?.detected ?? false,
-            cpuAvailable: parsed?.cpuAvailable ?? true,
-            hardwareEncoders: parsed?.hardwareEncoders ?? []
-        )
-        let (intelCapOpts, intelCapSel) = buildVideoCaptureModeOptions(
-            caps: caps,
-            effectiveEncoder: "gpu:intel",
-            selectedCaptureMode: "gdi"
-        )
-        XCTAssertEqual(intelCapOpts.count, 2)
-        XCTAssertTrue(intelCapOpts[1].enabled)
-        XCTAssertEqual(intelCapSel, "gdi")
-
-        let (nvCapOpts, nvCapSel) = buildVideoCaptureModeOptions(
-            caps: caps,
-            effectiveEncoder: "gpu:nvidia",
-            selectedCaptureMode: "gdi"
-        )
-        XCTAssertFalse(nvCapOpts[1].enabled)
-        XCTAssertEqual(nvCapSel, "")
 
         let zeroCaps = HostVideoEncoderCapabilities(supported: true, detected: true, cpuAvailable: true, hardwareEncoders: [])
         let (zeroOpts, zeroSel) = buildVideoEncoderOptions(caps: zeroCaps, selectedEncoder: "")
         XCTAssertEqual(zeroOpts.count, 2)
         XCTAssertFalse(zeroOpts[0].enabled)
         XCTAssertEqual(zeroSel, "cpu")
-        let (zeroCapOpts, zeroCapSel) = buildVideoCaptureModeOptions(
-            caps: zeroCaps,
-            effectiveEncoder: zeroSel,
-            selectedCaptureMode: "gdi"
-        )
-        XCTAssertFalse(zeroCapOpts[1].enabled)
-        XCTAssertEqual(zeroCapSel, "")
 
         let initJSON = Data("""
-        {"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"windows","sessionProtocol":"DIRECT_STREAM","videoEncoder":"gpu:nvidia","videoCaptureMode":"gdi","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070"}]}}
+        {"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"windows","sessionProtocol":"DIRECT_STREAM","videoEncoder":"gpu:nvidia","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070"}]}}
         """.utf8)
         let decodedCfg = try? JSONDecoder().decode(ViewerConfig.self, from: initJSON)
         XCTAssertEqual(decodedCfg?.videoEncoder, "gpu:nvidia")
-        XCTAssertEqual(decodedCfg?.videoCaptureMode, "gdi")
         XCTAssertEqual(decodedCfg?.hostVideoEncoders.detected, true)
         XCTAssertEqual(decodedCfg?.hostVideoEncoders.hardwareEncoders.count, 1)
 
-        if case let .streamConfig(sc)? = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","videoEncoder":"QSV","videoCaptureMode":"offload"}"#) {
+        if case let .streamConfig(sc)? = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","videoEncoder":"QSV"}"#) {
             XCTAssertEqual(sc.videoEncoder, "gpu:intel")
-            XCTAssertEqual(sc.videoCaptureMode, "gdi")
         } else {
             XCTFail("Expected streamConfig message")
         }

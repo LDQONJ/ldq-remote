@@ -40,7 +40,6 @@ struct EncoderInventory {
 };
 
 std::string normalize_encoder_preference(const std::string& raw);
-std::string normalize_capture_mode_preference(const std::string& raw);
 std::string classify_dxgi_adapter_vendor(uint32_t vendor_id, const std::string& desc_utf8);
 std::string classify_encoder_vendor(const std::string& friendly_name,
                                     const std::string& hw_vendor_attr = {});
@@ -67,8 +66,7 @@ class MfEncoder {
             uint32_t fps,
             uint32_t bitrate_bps,
             bool prefer_hevc,
-            const std::string& encoder_pref = {},
-            bool nonblocking_async = false);
+            const std::string& encoder_pref = {});
 
   bool reconfigure(ID3D11Device* d3d11_device,
                    uint32_t width,
@@ -76,8 +74,7 @@ class MfEncoder {
                    uint32_t fps,
                    uint32_t bitrate_bps,
                    bool prefer_hevc,
-                   const std::string& encoder_pref = {},
-                   bool nonblocking_async = false);
+                   const std::string& encoder_pref = {});
 
   void shutdown();
   void set_bitrate(uint32_t bitrate_bps);
@@ -152,7 +149,6 @@ class MfEncoder {
   bool uses_d3d11_ = false;
   D3D11InputMode d3d11_input_mode_ = D3D11InputMode::kNone;
   bool is_async_ = false;
-  bool nonblocking_async_ = false;
   int need_input_credits_ = 0;
   int in_flight_outputs_ = 0;
   int consecutive_needin_timeouts_ = 0;

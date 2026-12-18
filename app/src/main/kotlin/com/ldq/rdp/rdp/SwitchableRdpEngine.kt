@@ -297,9 +297,9 @@ class SwitchableRdpEngine(
     }
   }
 
-  fun setDirectStreamVideoEncoder(encoderPref: String, captureModePref: String = "") {
+  fun setDirectStreamVideoEncoder(encoderPref: String) {
     if (activeProtocol == SessionProtocol.DIRECT_STREAM) {
-      directStreamEngine.setVideoEncoder(encoderPref, captureModePref)
+      directStreamEngine.setVideoEncoder(encoderPref)
     }
   }
 

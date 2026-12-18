@@ -375,11 +375,9 @@ void DirectStreamHost::startNetworkThreads() {
   }
   if (!cfg_.isAndroidHost() && !cfg_.isMacHost()) {
     const std::string normEnc = stream::normalizeStreamEncoderPreference(cfg_.videoEncoder);
-    const std::string normCap = stream::normalizeStreamCaptureModePreference(cfg_.videoCaptureMode);
     cfg_.videoEncoder = normEnc;
-    cfg_.videoCaptureMode = normCap;
-    if (!normEnc.empty() || !normCap.empty()) {
-      enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(normEnc, normCap));
+    if (!normEnc.empty()) {
+      enqueuePacket(stream::MSG_SET_VIDEO_ENCODER, stream::encodeSetVideoEncoder(normEnc));
     }
   }
   if (cfg_.autoUnlockWindows && !cfg_.unlockPassword.empty()) {
@@ -1543,13 +1541,12 @@ void DirectStreamHost::selectDisplay(const std::string& displayId, int width, in
   }
 }
 
-void DirectStreamHost::setVideoEncoder(const std::string& encoderPref, const std::string& captureModePref) {
+void DirectStreamHost::setVideoEncoder(const std::string& encoderPref) {
   if (cfg_.isAndroidHost() || cfg_.isMacHost()) return;
   cfg_.videoEncoder = stream::normalizeStreamEncoderPreference(encoderPref);
-  cfg_.videoCaptureMode = stream::normalizeStreamCaptureModePreference(captureModePref);
   enqueuePacket(
       stream::MSG_SET_VIDEO_ENCODER,
-      stream::encodeSetVideoEncoder(cfg_.videoEncoder, cfg_.videoCaptureMode));
+      stream::encodeSetVideoEncoder(cfg_.videoEncoder));
 }
 
 bool DirectStreamHost::isActiveDisplayPhysical() const {
@@ -1669,15 +1666,10 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
     }
     enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale));
   }
-  if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && (msg.hasVideoEncoder || msg.hasVideoCaptureMode)) {
-    const std::string nextEnc = msg.hasVideoEncoder
-                                    ? stream::normalizeStreamEncoderPreference(msg.videoEncoder)
-                                    : cfg_.videoEncoder;
-    const std::string nextCap = msg.hasVideoCaptureMode
-                                    ? stream::normalizeStreamCaptureModePreference(msg.videoCaptureMode)
-                                    : cfg_.videoCaptureMode;
-    if (nextEnc != cfg_.videoEncoder || nextCap != cfg_.videoCaptureMode) {
-      setVideoEncoder(nextEnc, nextCap);
+  if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && msg.hasVideoEncoder) {
+    const std::string nextEnc = stream::normalizeStreamEncoderPreference(msg.videoEncoder);
+    if (nextEnc != cfg_.videoEncoder) {
+      setVideoEncoder(nextEnc);
     }
   }
 }

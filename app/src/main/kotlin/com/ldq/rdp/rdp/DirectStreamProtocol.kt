@@ -982,16 +982,12 @@ object DirectStreamProtocol {
     val activeEncoderName: String = "",
     val activeCodec: String = "",
     val activeIsHardware: Boolean = false,
-    val preferredCaptureMode: String = "",
-    val captureMode: String = "",
-    val captureWarning: String = "",
     val caps: com.ldq.rdp.model.HostVideoEncoderCapabilities = com.ldq.rdp.model.HostVideoEncoderCapabilities(),
   )
 
-  fun encodeSetVideoEncoder(encoderPref: String, captureModePref: String = ""): ByteArray {
+  fun encodeSetVideoEncoder(encoderPref: String): ByteArray {
     val norm = com.ldq.rdp.model.normalizeVideoEncoderPreference(encoderPref)
-    val normCap = com.ldq.rdp.model.normalizeVideoCaptureModePreference(captureModePref)
-    return "{\"encoder\":\"${escapeJsonString(norm)}\",\"captureMode\":\"${escapeJsonString(normCap)}\"}".toByteArray(Charsets.UTF_8)
+    return "{\"encoder\":\"${escapeJsonString(norm)}\"}".toByteArray(Charsets.UTF_8)
   }
 
   fun parseEncoderList(payload: ByteArray): HostEncoderListState? {
@@ -1004,9 +1000,6 @@ object DirectStreamProtocol {
     val actName = (root["activeEncoderName"] as? String).orEmpty().trim()
     val actCodec = (root["activeCodec"] as? String).orEmpty().trim()
     val actHw = (root["activeIsHardware"] as? Boolean) ?: false
-    val prefCapMode = com.ldq.rdp.model.normalizeVideoCaptureModePreference(root["preferredCaptureMode"] as? String)
-    val captureMode = (root["captureMode"] as? String).orEmpty().trim().lowercase()
-    val captureWarning = (root["captureWarning"] as? String).orEmpty().trim().lowercase()
     val cpuAvailable = (root["cpuAvailable"] as? Boolean) ?: true
     val hasHardwareKey = root.containsKey("hardwareEncoders") || root.containsKey("cpuAvailable")
     val rawHw = root["hardwareEncoders"] as? List<*> ?: emptyList<Any>()
@@ -1037,9 +1030,6 @@ object DirectStreamProtocol {
       activeEncoderName = actName,
       activeCodec = actCodec,
       activeIsHardware = actHw,
-      preferredCaptureMode = prefCapMode,
-      captureMode = captureMode,
-      captureWarning = captureWarning,
       caps = com.ldq.rdp.model.HostVideoEncoderCapabilities(
         supported = true,
         detected = hasHardwareKey,

@@ -2153,10 +2153,8 @@ object RemoteSessionCoordinator {
         }
         val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(mergedUpdated.videoEncoder)
         val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
-        val nextCaptureMode = com.ldq.rdp.model.normalizeVideoCaptureModePreference(mergedUpdated.videoCaptureMode)
-        val prevCaptureMode = com.ldq.rdp.model.normalizeVideoCaptureModePreference(prevProfile.videoCaptureMode)
-        if (mergedUpdated.isWindowsHost && !active.isExtendMode && (nextEncoder != prevEncoder || nextCaptureMode != prevCaptureMode)) {
-          active.engine.setDirectStreamVideoEncoder(nextEncoder, nextCaptureMode)
+        if (mergedUpdated.isWindowsHost && !active.isExtendMode && nextEncoder != prevEncoder) {
+          active.engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       }
     }

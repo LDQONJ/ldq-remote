@@ -66,8 +66,6 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var isClampingLiveOrigin: Bool = false
     private var suppressDynamicViewportSync: Bool = false
     private var shuttingDown: Bool = false
-    private var lastPromptedCaptureWarning: String = ""
-    private var captureWarningPromptOpen: Bool = false
 
     init(config: ViewerConfig) {
         var resolvedConfig = config
@@ -429,12 +427,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hudController.updateConfig(config, rebuildPanelIfOpen: true)
     }
 
-    func hudDidApplyVideoEncoder(_ encoderPref: String, captureModePref: String) {
+    func hudDidApplyVideoEncoder(_ encoderPref: String) {
         guard config.isHostWindows else { return }
         config.videoEncoder = normalizeViewerVideoEncoder(encoderPref)
-        config.videoCaptureMode = normalizeViewerVideoCaptureMode(captureModePref)
-        lastPromptedCaptureWarning = ""
-        streamClient.setVideoEncoder(encoderPref: config.videoEncoder, captureModePref: config.videoCaptureMode)
+        streamClient.setVideoEncoder(encoderPref: config.videoEncoder)
         controlClient?.sendSaveDisplay(config)
         hudController.updateConfig(config, rebuildPanelIfOpen: true)
     }
@@ -961,15 +957,6 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
                 }
             }
-            let warn = list.captureWarning
-            if warn.isEmpty {
-                self.lastPromptedCaptureWarning = ""
-            } else if (warn == "exclusive_fullscreen" || warn == "gdi_blocked"),
-                      warn != self.lastPromptedCaptureWarning,
-                      !self.captureWarningPromptOpen {
-                self.lastPromptedCaptureWarning = warn
-                self.promptCaptureWarningIfNeeded(warn)
-            }
         }
         streamClient.onCaretPosChanged = { [weak self] caret in
             self?.canvasView.updateRemoteCaret(caret)
@@ -1196,11 +1183,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let fps = sc.streamFps { self.config.streamFps = fps }
                 if let bps = sc.targetBitrateMbps { self.config.targetBitrateMbps = bps }
                 let prevEncoder = normalizeViewerVideoEncoder(self.config.videoEncoder)
-                let prevCaptureMode = normalizeViewerVideoCaptureMode(self.config.videoCaptureMode)
                 if let hevc = sc.preferHevc { self.config.preferHevc = hevc }
                 if let enc = sc.videoEncoder { self.config.videoEncoder = normalizeViewerVideoEncoder(enc) }
-                if let capMode = sc.videoCaptureMode { self.config.videoCaptureMode = normalizeViewerVideoCaptureMode(capMode) }
-                let encoderPrefChanged = (self.config.videoEncoder != prevEncoder || self.config.videoCaptureMode != prevCaptureMode)
+                let encoderPrefChanged = (self.config.videoEncoder != prevEncoder)
                 if let vd = sc.useVirtualDisplay { self.config.useVirtualDisplay = vd }
                 if let priv = sc.privacyScreen { self.config.privacyScreen = priv }
                 if let aud = sc.redirectAudio { self.config.redirectAudio = aud }
@@ -1254,11 +1239,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
                 self.streamClient.applyConfig(self.config)
                 if self.config.isHostWindows && encoderPrefChanged {
-                    self.lastPromptedCaptureWarning = ""
-                    self.streamClient.setVideoEncoder(
-                        encoderPref: self.config.videoEncoder,
-                        captureModePref: self.config.videoCaptureMode
-                    )
+                    self.streamClient.setVideoEncoder(encoderPref: self.config.videoEncoder)
                 }
                 if !self.config.isHostAndroid && (dispSelChanged || prevUseVdd != self.config.useVirtualDisplay) {
                     let targetId = self.config.selectedDisplayId
@@ -1310,45 +1291,6 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             case .unknown:
                 break
             }
-        }
-    }
-
-    private func promptCaptureWarningIfNeeded(_ warn: String) {
-        guard !captureWarningPromptOpen, config.isHostWindows else { return }
-        captureWarningPromptOpen = true
-        let isExclusiveFs = (warn == "exclusive_fullscreen")
-        let notice = isExclusiveFs
-            ? "检测到全屏独占画面，当前 GDI 兼容采集无法捕获"
-            : "当前画面被系统拦截，GDI 兼容采集受限"
-        hudController.showToast(notice, duration: 4.5)
-        hudController.setTransientStatusNotice(notice, duration: 6.0)
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = isExclusiveFs ? "全屏独占画面无法采集" : "当前画面无法在兼容模式下采集"
-        alert.informativeText = isExclusiveFs
-            ? "当前正在使用 GDI 免占独显采集模式，无法捕获 Direct3D 全屏独占画面。\n\n可将目标应用切换为「无边框窗口」模式，或点击立即切换为「DXGI 流畅优先」以恢复正常采集。"
-            : "当前正在使用 GDI 免占独显采集模式，当前画面已被系统拦截无法捕获。\n\n点击立即切换为「DXGI 流畅优先」以恢复正常画面。"
-        alert.addButton(withTitle: "切换为 DXGI 流畅优先")
-        alert.addButton(withTitle: "保持当前设置")
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard let self else { return }
-            self.captureWarningPromptOpen = false
-            if resp == .alertFirstButtonReturn && self.config.isHostWindows {
-                self.config.videoCaptureMode = ""
-                self.lastPromptedCaptureWarning = ""
-                self.streamClient.setVideoEncoder(encoderPref: self.config.videoEncoder, captureModePref: "")
-                self.controlClient?.sendSaveDisplay(self.config)
-                self.hudController.updateConfig(self.config, rebuildPanelIfOpen: true)
-                self.hudController.showToast("已切换为「DXGI 流畅优先」采集模式", duration: 3.5)
-                self.hudController.setTransientStatusNotice("已切换为「DXGI 流畅优先」采集模式", duration: 4.0)
-            }
-        }
-        if mainWindow.isVisible {
-            alert.beginSheetModal(for: mainWindow, completionHandler: handleResponse)
-        } else {
-            handleResponse(alert.runModal())
         }
     }
 

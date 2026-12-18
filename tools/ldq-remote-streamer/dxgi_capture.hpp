@@ -123,33 +123,12 @@ bool rotate_bgra_buffer(
     uint32_t& out_w,
     uint32_t& out_h);
 
-/// Capture pipeline execution mode used by DxgiCapturer.
-enum class CapturePipelineMode {
-  kDxgi = 0,               // Normal DXGI Desktop Duplication on display output's GPU (or WARP)
-  kGdiCpu = 1,             // Pure CPU GDI BitBlt + CPU SSE2 NV12 (0 D3D11 devices)
-  kGdiTargetGpu = 2,       // Cross-GPU offload: GDI BitBlt + Target GPU D3D11 VideoProcessor (0 display-GPU devices)
-  kDxgiSecureDesktop = 3,  // Temporary DXGI fallback during Winlogon / Lock Screen / UAC
-};
-
-const char* capture_pipeline_mode_tag(CapturePipelineMode mode);
-
-/// Pure decision helper: chooses between DXGI capture (ZeroCopy / CrossGPU / DXGI+CPU) and
-/// aggressive GDI offload (CPU or target GPU) plus Winlogon secure-desktop DXGI fallback.
-CapturePipelineMode resolve_capture_pipeline_mode(
-    const std::string& encoder_pref,
-    const std::string& capture_mode_pref,
-    bool is_default_desktop,
-    const std::string& display_adapter_vendor,
-    bool has_target_gpu_adapter,
-    bool has_any_hardware_gpu = true);
-
 /// Returns true when the active input desktop differs from the desktop bound to DXGI/D3D capture.
 bool should_reinit_for_desktop_change(
     const std::wstring& bound_desktop,
     const std::wstring& active_desktop,
     bool using_gdi_fallback,
-    bool requested_force_gdi,
-    bool offload_gdi_policy = false);
+    bool requested_force_gdi);
 
 /// Returns percentage of strided BGRA pixels whose RGB channels differ by >8 (ignoring alpha).
 double compute_bgra_rgb_divergence_pct(
@@ -174,11 +153,8 @@ class DxgiCapturer {
             bool force_gdi = false,
             const wchar_t* preferred_gdi_device = nullptr,
             bool force_cpu_pipeline = false,
-            const std::string& target_encoder_pref = {},
-            const std::string& target_capture_mode_pref = {});
-  bool sync_encoder_preference_without_reinit(
-      const std::string& encoder_pref,
-      const std::string& capture_mode_pref = {});
+            const std::string& target_encoder_pref = {});
+  bool sync_encoder_preference_without_reinit(const std::string& encoder_pref);
   bool update_output_size(uint32_t stream_w, uint32_t stream_h);
   void release_capture_resources();
 
@@ -199,16 +175,6 @@ class DxgiCapturer {
   bool has_cached_frame() const { return has_cached_frame_; }
   bool has_pending_dirty_frame() const { return has_pending_dirty_frame_; }
   bool is_gdi_fallback() const { return use_gdi_fallback_; }
-  CapturePipelineMode capture_mode() const { return capture_mode_; }
-  const char* capture_mode_tag() const { return capture_pipeline_mode_tag(capture_mode_); }
-  bool is_secure_desktop_dxgi_fallback() const { return capture_mode_ == CapturePipelineMode::kDxgiSecureDesktop; }
-  bool is_gdi_offload() const {
-    return capture_mode_ == CapturePipelineMode::kGdiCpu ||
-           capture_mode_ == CapturePipelineMode::kGdiTargetGpu;
-  }
-  const std::string& display_adapter_vendor() const { return display_adapter_vendor_; }
-  const std::string& capture_adapter_vendor() const { return capture_adapter_vendor_; }
-  const std::string& active_capture_warning() const { return capture_warning_; }
   bool copy_nv12_to_cpu(std::vector<uint8_t>& out_buf);
   bool copy_nv12_to_mapped_surface(uint8_t* dst_y, uint8_t* dst_uv, uint32_t dst_pitch);
 
@@ -239,12 +205,9 @@ class DxgiCapturer {
   bool init_gdi_fallback(const DesktopRect* preferred_rect,
                          uint32_t stream_w,
                          uint32_t stream_h,
-                         const std::string& gdi_target_vendor = {},
-                         CapturePipelineMode mode = CapturePipelineMode::kGdiCpu,
                          const std::wstring* resolved_gdi_device = nullptr);
   void release_gdi_fallback();
   void gdi_capture_thread_loop();
-  void update_gdi_capture_warning_if_due(bool force = false);
   int acquire_gdi_frame(uint32_t timeout_ms, bool force_reuse_cached, CursorUpdate* cursor_out, bool render_nv12);
   bool create_duplication(bool quick = false, bool* out_mode_changed = nullptr);
   bool create_video_processor(uint32_t stream_w, uint32_t stream_h);
@@ -282,13 +245,6 @@ class DxgiCapturer {
   bool requested_force_gdi_ = false;
   bool requested_force_cpu_pipeline_ = false;
   std::string requested_encoder_pref_;
-  std::string requested_capture_mode_pref_;
-  CapturePipelineMode capture_mode_ = CapturePipelineMode::kDxgi;
-  std::string display_adapter_vendor_;
-  std::string capture_adapter_vendor_;
-  std::string capture_warning_;
-  bool gdi_prev_bgra_valid_ = false;
-  std::chrono::steady_clock::time_point last_fullscreen_check_at_{};
   std::chrono::steady_clock::time_point last_gdi_mode_check_at_{};
   bool is_software_adapter_ = false;
   bool saw_non_default_desktop_ = false;

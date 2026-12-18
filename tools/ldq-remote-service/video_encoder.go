@@ -60,18 +60,6 @@ func NormalizeVideoEncoder(raw string) string {
 	return ""
 }
 
-// NormalizeVideoCaptureMode canonicalizes a host screen capture pipeline preference.
-// "" means DXGI smooth-first (ZeroCopy / CrossGPU); "gdi" offloads capture to GDI BitBlt to avoid main GPU usage.
-func NormalizeVideoCaptureMode(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	switch s {
-	case "gdi", "gdi_offload", "offload", "independent":
-		return "gdi"
-	default:
-		return ""
-	}
-}
-
 func parseVideoEncoderProbeJSON(raw []byte) (VideoEncoderCapabilities, error) {
 	start := bytes.IndexByte(raw, '{')
 	end := bytes.LastIndexByte(raw, '}')

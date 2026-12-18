@@ -29,7 +29,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool)
     func hudDidSelectDisplay(_ displayId: String)
     func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int)
-    func hudDidApplyVideoEncoder(_ encoderPref: String, captureModePref: String)
+    func hudDidApplyVideoEncoder(_ encoderPref: String)
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
@@ -3230,11 +3230,6 @@ final class ViewerHudController: NSObject {
                         return config.hostVideoEncoders
                     }()
                     let (encOpts, effEnc) = buildVideoEncoderOptions(caps: effectiveCaps, selectedEncoder: config.videoEncoder)
-                    let (capOpts, effCap) = buildVideoCaptureModeOptions(
-                        caps: effectiveCaps,
-                        effectiveEncoder: effEnc,
-                        selectedCaptureMode: config.videoCaptureMode
-                    )
 
                     let encDiv = HudUiFactory.makeDivider(palette: palette)
                     stack.addArrangedSubview(encDiv)
@@ -3255,10 +3250,7 @@ final class ViewerHudController: NSObject {
                             guard let self else { return }
                             guard opt.enabled else { return }
                             self.config.videoEncoder = opt.id
-                            if !isGdiCaptureOffloadEligible(caps: effectiveCaps, effectiveEncoder: opt.id) {
-                                self.config.videoCaptureMode = ""
-                            }
-                            self.delegate?.hudDidApplyVideoEncoder(self.config.videoEncoder, captureModePref: self.config.videoCaptureMode)
+                            self.delegate?.hudDidApplyVideoEncoder(self.config.videoEncoder)
                             self.rebuildCurrentTabBody()
                         }
                     }
@@ -3266,41 +3258,11 @@ final class ViewerHudController: NSObject {
                     stack.addArrangedSubview(encWrap)
                     encWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                    let capDiv = HudUiFactory.makeDivider(palette: palette)
-                    stack.addArrangedSubview(capDiv)
-                    capDiv.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-                    let capLbl = HudUiFactory.makeLabel("采集模式", size: 12.5, weight: .regular, color: palette.textSecondary)
-                    stack.addArrangedSubview(capLbl)
-
-                    let capButtons = capOpts.map { opt in
-                        CallbackButton.pill(
-                            opt.label,
-                            palette: palette,
-                            selected: opt.enabled && (effCap == opt.id),
-                            enabled: opt.enabled,
-                            fontSize: 11.5,
-                            minHeight: 30
-                        ) { [weak self] in
-                            guard let self else { return }
-                            guard opt.enabled else { return }
-                            self.config.videoCaptureMode = opt.id
-                            self.delegate?.hudDidApplyVideoEncoder(self.config.videoEncoder, captureModePref: self.config.videoCaptureMode)
-                            self.rebuildCurrentTabBody()
-                        }
-                    }
-                    let capWrap = makeWrapChipGrid(buttons: capButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 12))
-                    stack.addArrangedSubview(capWrap)
-                    capWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
                     let encSubText = resolveVideoEncoderSubtitle(
                         caps: effectiveCaps,
                         selectedEncoder: effEnc,
-                        selectedCaptureMode: effCap,
                         activeEncoderName: encoderList?.activeEncoderName ?? "",
-                        activeCodec: encoderList?.activeCodec ?? "",
-                        captureMode: encoderList?.captureMode ?? "",
-                        captureWarning: encoderList?.captureWarning ?? ""
+                        activeCodec: encoderList?.activeCodec ?? ""
                     )
                     let encSubLbl = HudUiFactory.makeWrappingLabel(encSubText, size: 11, color: palette.textMuted)
                     stack.addArrangedSubview(encSubLbl)

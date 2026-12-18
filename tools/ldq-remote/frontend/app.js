@@ -4339,54 +4339,6 @@ function normalizeRemoteVideoEncoderValue(raw) {
   return "";
 }
 
-function normalizeRemoteVideoCaptureMode(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  if (s === "gdi" || s === "gdi_offload" || s === "offload" || s === "independent") return "gdi";
-  return "";
-}
-
-function isRemoteGdiOffloadEligible(caps, effectiveEncoder) {
-  const hwList = Array.isArray(caps?.hardwareEncoders) ? caps.hardwareEncoders : [];
-  const detected = Boolean(caps?.detected);
-  if (detected && hwList.length === 0) return false;
-  const enc = normalizeRemoteVideoEncoderValue(effectiveEncoder);
-  if (!enc || enc === "gpu:nvidia") return false;
-  return true;
-}
-
-function getRemoteCaptureModeOptionItems(caps, effectiveEncoder, selectedCaptureMode) {
-  const eligible = isRemoteGdiOffloadEligible(caps, effectiveEncoder);
-  const effective = eligible ? normalizeRemoteVideoCaptureMode(selectedCaptureMode) : "";
-  const items = [
-    { value: "", label: "DXGI 流畅优先", disabled: false },
-    { value: "gdi", label: "GDI 免占独显", disabled: !eligible },
-  ];
-  return { items, effective, eligible };
-}
-
-function getRemoteCaptureModeSubtext(caps, captureMode, effectiveEncoder) {
-  const hwList = Array.isArray(caps?.hardwareEncoders) ? caps.hardwareEncoders : [];
-  const detected = Boolean(caps?.detected);
-  const normCap = normalizeRemoteVideoCaptureMode(captureMode);
-  const enc = normalizeRemoteVideoEncoderValue(effectiveEncoder);
-  if (detected && hwList.length === 0) {
-    return "无硬件显卡主机默认采用 DXGI 流畅优先 + CPU 软编（GDI 无省卡收益且会降低帧率）";
-  }
-  if (!enc) {
-    return "当前为显卡编码优先，默认使用 DXGI 零拷贝（切至核显/其他显卡或 CPU 编码后可选 GDI 免占独显）";
-  }
-  if (enc === "gpu:nvidia") {
-    return "已选独显编码，默认使用 DXGI 流畅优先（用独显编码已无省显卡意义）";
-  }
-  if (normCap === "gdi") {
-    return "GDI 免占独显：独立抓帧（异步三缓冲），不占用独显资源；帧率约 20fps，全屏独占画面无法采集";
-  }
-  if (enc === "cpu") {
-    return "DXGI 流畅优先：DXGI 抓帧 + CPU 转码编码，高帧率低延迟（对独显有轻微开销）";
-  }
-  return "DXGI 流畅优先：同卡零拷贝；跨卡时 DXGI 抓帧直传目标显卡硬件编码，高帧率低延迟（对独显有轻微开销）";
-}
-
 function getRemoteEncoderOptionItems(caps, selectedEncoder) {
   const hwList = Array.isArray(caps?.hardwareEncoders) ? caps.hardwareEncoders : [];
   const detected = Boolean(caps?.detected);
@@ -4427,49 +4379,13 @@ function getRemoteEncoderOptionItems(caps, selectedEncoder) {
   if (detected && hwList.length === 0) {
     sub = "未检测到可用硬件编码器";
   } else if (effective === "cpu") {
-    sub = "强制使用 CPU 软件编码（可搭配下方「采集模式」控制是否避开独显）";
+    sub = "强制使用 CPU 软件编码";
   } else if (effective.startsWith("gpu:")) {
     const matched = hwList.find((h) => h.id === effective);
     const gpuName = matched?.adapterName || matched?.encoderName || effective.slice(4).toUpperCase();
-    sub = `指定使用 ${gpuName} 硬件编码（可搭配下方「采集模式」切换 DXGI 流畅或 GDI 免占独显）`;
+    sub = `指定使用 ${gpuName} 硬件编码`;
   }
   return { items, effective, sub };
-}
-
-function renderRemoteCaptureModeChips() {
-  const field = document.getElementById("reStreamCaptureModeField");
-  const container = document.getElementById("reStreamCaptureModeChips");
-  const subEl = document.getElementById("reStreamCaptureModeSub");
-  if (!field || !container) return;
-  const isWin = editorState.hostOS === "windows" || (!editorState.hostOS && editorState.sessionProtocol === "DIRECT_STREAM");
-  const show = editorState.sessionProtocol === "DIRECT_STREAM" && isWin;
-  field.classList.toggle("hidden", !show);
-  if (!show) return;
-
-  const { items, effective } = getRemoteCaptureModeOptionItems(
-    editorState.hostVideoEncoders,
-    editorState.videoEncoder,
-    editorState.videoCaptureMode
-  );
-  editorState.videoCaptureMode = effective;
-  if (subEl) subEl.textContent = getRemoteCaptureModeSubtext(editorState.hostVideoEncoders, effective, editorState.videoEncoder);
-
-  container.innerHTML = "";
-  items.forEach((it) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "chip" + (it.value === effective ? " selected" : "");
-    btn.dataset.val = it.value;
-    btn.textContent = it.label;
-    btn.disabled = Boolean(it.disabled);
-    if (it.disabled) btn.title = "无显卡、显卡编码优先或使用独显编码时默认采用 DXGI 流畅优先";
-    btn.onclick = () => {
-      if (it.disabled) return;
-      editorState.videoCaptureMode = it.value;
-      syncRemoteEditorUI();
-    };
-    container.appendChild(btn);
-  });
 }
 
 function renderRemoteEncoderChips() {
@@ -4594,7 +4510,6 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     targetBitrateMbps: Number(p.targetBitrateMbps) || 0,
     preferHevc: p.preferHevc !== false,
     videoEncoder: normalizeRemoteVideoEncoderValue(p.videoEncoder),
-    videoCaptureMode: normalizeRemoteVideoCaptureMode(p.videoCaptureMode),
     hostVideoEncoders: (liveSt?.hostVideoEncoders?.detected ? liveSt.hostVideoEncoders : null) || (p.hostVideoEncoders?.detected ? p.hostVideoEncoders : null),
     rdpPort: Number(p.port) || 3389,
     streamPort: Number(p.streamPort) || 34890,
@@ -4914,7 +4829,6 @@ function syncRemoteEditorUI() {
     c.classList.toggle("selected", (c.dataset.val === "true") === editorState.preferHevc);
   });
   renderRemoteEncoderChips();
-  renderRemoteCaptureModeChips();
 
   applyRemoteEditorSectionScope(editingRemoteSection, isStream);
 }
@@ -5457,7 +5371,6 @@ function wireRemoteClientEvents() {
       targetBitrateMbps: editorState.targetBitrateMbps,
       preferHevc: editorState.preferHevc,
       videoEncoder: normalizeRemoteVideoEncoderValue(editorState.videoEncoder),
-      videoCaptureMode: normalizeRemoteVideoCaptureMode(editorState.videoCaptureMode),
       hostVideoEncoders: editorState.hostVideoEncoders?.detected ? editorState.hostVideoEncoders : undefined,
       useVirtualDisplay: document.getElementById("reVirtualDisplayCheck").checked,
       privacyScreen: document.getElementById("rePrivacyScreenCheck").checked,

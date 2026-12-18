@@ -3889,27 +3889,26 @@ int main(int argc, char** argv) {
     {
       // Video encoder selection protocol & HUD Page 1 checks.
       const std::string encListJson =
-          R"({"preferredEncoder":"gpu:intel","preferredCaptureMode":"gdi","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"captureMode":"gdi_gpu","captureWarning":"exclusive_fullscreen","cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]})";
+          R"({"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]})";
       HostEncoderList parsedEnc{};
       assert(parseEncoderList(reinterpret_cast<const uint8_t*>(encListJson.data()), encListJson.size(), parsedEnc));
       assert(parsedEnc.detected && parsedEnc.cpuAvailable);
-      assert(parsedEnc.preferredEncoder == "gpu:intel" && parsedEnc.preferredCaptureMode == "gdi" && parsedEnc.activeCodec == "HEVC");
-      assert(parsedEnc.captureMode == "gdi_gpu" && parsedEnc.captureWarning == "exclusive_fullscreen");
+      assert(parsedEnc.preferredEncoder == "gpu:intel" && parsedEnc.activeCodec == "HEVC");
       assert(parsedEnc.hardwareEncoders.size() == 2);
       assert(parsedEnc.hardwareEncoders[0].id == "gpu:nvidia");
 
       auto encMsg = encodeSetVideoEncoder("SW");
       std::string encStr(encMsg.begin(), encMsg.end());
-      assert(encStr == R"({"encoder":"cpu","captureMode":""})");
-      auto autoMsg = encodeSetVideoEncoder("auto", "gdi_offload");
+      assert(encStr == R"({"encoder":"cpu"})");
+      auto autoMsg = encodeSetVideoEncoder("auto");
       std::string autoStr(autoMsg.begin(), autoMsg.end());
-      assert(autoStr == R"({"encoder":"","captureMode":"gdi"})");
+      assert(autoStr == R"({"encoder":""})");
 
       ViewerConfig vcfg{};
       const std::string initEncJson =
-          R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"windows","sessionProtocol":"DIRECT_STREAM","videoEncoder":"gpu:nvidia","videoCaptureMode":"gdi","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070"}]}})";
+          R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"windows","sessionProtocol":"DIRECT_STREAM","videoEncoder":"gpu:nvidia","hostVideoEncoders":{"supported":true,"detected":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070"}]}})";
       assert(parseViewerConfigJson(initEncJson, vcfg));
-      assert(vcfg.videoEncoder == "gpu:nvidia" && vcfg.videoCaptureMode == "gdi");
+      assert(vcfg.videoEncoder == "gpu:nvidia");
       assert(vcfg.hostVideoEncoders.detected && vcfg.hostVideoEncoders.hardwareEncoders.size() == 1);
       HostVideoEncoderCapabilities roundTripCaps{};
       const std::string serCaps = serializeVideoEncoderCapabilitiesJson(vcfg.hostVideoEncoders);
@@ -3930,11 +3929,9 @@ int main(int argc, char** argv) {
       ::ShowWindow(owner2, SW_SHOWNA);
 
       std::string pickedEnc;
-      std::string pickedCap;
       HudCallbacks ecb{};
-      ecb.onApplyVideoEncoder = [&](const std::string& e, const std::string& c) {
+      ecb.onApplyVideoEncoder = [&](const std::string& e) {
         pickedEnc = e;
-        pickedCap = c;
       };
       HudOverlay ehud;
       assert(ehud.create(owner2, hInst2, std::move(ecb)));
@@ -3943,21 +3940,16 @@ int main(int argc, char** argv) {
       ehud.openControlPanel();
       ehud.setActiveTab(1);
       assert(ehud.hasPanelText(L"编码设备"));
-      assert(ehud.hasPanelText(L"采集模式"));
+      assert(!ehud.hasPanelText(L"采集模式"));
       assert(ehud.hasPanelHitLabel(L"显卡编码优先 (自动)"));
       assert(ehud.hasPanelHitLabel(L"NVIDIA GeForce GTX 1070"));
       assert(ehud.hasPanelHitLabel(L"CPU 软件编码"));
-      assert(ehud.hasPanelHitLabel(L"DXGI 流畅优先"));
-      assert(ehud.hasPanelHitLabel(L"GDI 免占独显"));
+      assert(!ehud.hasPanelHitLabel(L"DXGI 流畅优先"));
+      assert(!ehud.hasPanelHitLabel(L"GDI 免占独显"));
       assert(ehud.clickPanelItemForTest(L"CPU 软件编码"));
-      assert(pickedEnc == "cpu" && pickedCap == "gdi");
-      assert(ehud.clickPanelItemForTest(L"DXGI 流畅优先"));
-      assert(pickedEnc == "cpu" && pickedCap == "");
-      assert(ehud.clickPanelItemForTest(L"GDI 免占独显"));
-      assert(pickedEnc == "cpu" && pickedCap == "gdi");
-      // Selecting NVIDIA discrete GPU automatically resets capture mode to DXGI default.
+      assert(pickedEnc == "cpu");
       assert(ehud.clickPanelItemForTest(L"NVIDIA GeForce GTX 1070"));
-      assert(pickedEnc == "gpu:nvidia" && pickedCap == "");
+      assert(pickedEnc == "gpu:nvidia");
       ehud.destroy();
       ::DestroyWindow(owner2);
       ::UnregisterClassW(wc2.lpszClassName, hInst2);
