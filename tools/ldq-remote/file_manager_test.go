@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -258,4 +260,237 @@ func TestStandaloneFileTransferRouting(t *testing.T) {
 	if _, _, _, _, err := app.resolveRemoteFileRoute("file:p-standalone"); err == nil {
 		t.Fatalf("expected resolved error after DisconnectRemoteFileTransfer")
 	}
+}
+
+func TestResolveTargetDownloadsDir(t *testing.T) {
+	winRoots := tunnel.FileRootsResponse{
+		OS:             "windows",
+		HomeDir:        `C:\Users\Alice`,
+		DefaultDropDir: `C:\Users\Alice\Desktop`,
+		Roots: []tunnel.FileRoot{
+			{Name: "桌面", Path: `C:\Users\Alice\Desktop`, Kind: "shortcut"},
+			{Name: "下载", Path: `D:\Downloads`, Kind: "shortcut"},
+		},
+	}
+	if got := resolveTargetDownloadsDir(winRoots); got != `D:\Downloads` {
+		t.Fatalf("windows Downloads mismatch: got %q", got)
+	}
+
+	macRoots := tunnel.FileRootsResponse{
+		OS:             "darwin",
+		HomeDir:        "/Users/alice",
+		DefaultDropDir: "/Users/alice/Desktop",
+		Roots: []tunnel.FileRoot{
+			{Name: "Custom", Path: "/Users/alice/Downloads", Kind: "custom"},
+		},
+	}
+	if got := resolveTargetDownloadsDir(macRoots); got != "/Users/alice/Downloads" {
+		t.Fatalf("segment fallback mismatch: got %q", got)
+	}
+
+	fallbackRoots := tunnel.FileRootsResponse{
+		OS:             "linux",
+		HomeDir:        "/home/alice",
+		DefaultDropDir: "/home/alice/Desktop",
+		Roots: []tunnel.FileRoot{
+			{Name: "Home", Path: "/home/alice", Kind: "home"},
+		},
+	}
+	if got := resolveTargetDownloadsDir(fallbackRoots); got != "/home/alice/Desktop" {
+		t.Fatalf("DefaultDropDir fallback mismatch: got %q", got)
+	}
+}
+
+func TestQuickSendFilesToProfileValidationAndStandbyReuse(t *testing.T) {
+	stateDir := t.TempDir()
+	hostDir := t.TempDir()
+	app := NewApp()
+	app.stateDirOverride = stateDir
+	app.pipeName = `\\.\pipe\ldq-nonexistent-quicksend-test`
+	t.Cleanup(func() {
+		app.teardownAllQuickSendSessions()
+		app.CloseAllSharedTunnels()
+	})
+
+	if _, err := app.QuickSendFilesToProfile("", []string{"demo.txt"}); err == nil {
+		t.Fatalf("expected error for blank profileId")
+	}
+	if _, err := app.QuickSendFilesToProfile("p1", nil); err == nil {
+		t.Fatalf("expected error for empty localPaths")
+	}
+
+	app.hostStateMu.Lock()
+	app.hostStatuses = map[string]RemoteHostLiveStatus{
+		"p-denied":      {ProfileID: "p-denied", Online: true, Probed: true, ControlDenied: true},
+		"p-idle-denied": {ProfileID: "p-idle-denied", Online: true, Probed: true, IdleAccessDenied: true},
+	}
+	app.hostStateMu.Unlock()
+
+	if _, err := app.QuickSendFilesToProfile("p-denied", []string{"demo.txt"}); err == nil {
+		t.Fatalf("expected error for controlDenied profile")
+	}
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "qs-srv-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	go func() { _ = srv.Run(srvCtx) }()
+
+	clientID, err := tunnel.LoadOrCreateIdentity(filepath.Join(stateDir, "client_identity.json"), "qs-desktop")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:  srv.Addr().String(),
+		Room:        "qs-room",
+		Token:       "qs-room-tok",
+		ServerToken: "qs-srv-tok",
+		TargetAddr:  "127.0.0.1:3389",
+		BindIP:      "127.0.0.1",
+		StateDir:    hostDir,
+		HostOS:      runtime.GOOS,
+		AllowClients: []string{
+			clientID.Fingerprint,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(srvCtx) }()
+	time.Sleep(200 * time.Millisecond)
+
+	srvHost, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	srvPort, _ := strconv.Atoi(srvPortStr)
+	app.clientDialFn = func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+		cfg.BindIP = "127.0.0.1"
+		cfg.DisableOverlayDiscovery = true
+		return tunnel.StartClient(dCtx, cfg)
+	}
+
+	profDirect := RemoteHostProfile{
+		ID:            "p-direct",
+		Name:          "Direct",
+		Host:          "127.0.0.1",
+		TransportMode: TransportDirectTCP,
+	}
+	profIdleDenied := RemoteHostProfile{
+		ID:                  "p-idle-denied",
+		Name:                "IdleDenied",
+		Host:                "127.0.0.1",
+		Port:                3389,
+		TransportMode:       TransportP2PFirst,
+		TunnelServer:        srvHost,
+		TunnelPort:          srvPort,
+		TunnelRoom:          "qs-room",
+		TunnelToken:         "qs-room-tok",
+		TunnelServerToken:   "qs-srv-tok",
+		PeerCertFingerprint: host.Fingerprint(),
+	}
+	profQuick := RemoteHostProfile{
+		ID:                  "p-quick",
+		Name:                "QuickTarget",
+		Host:                "127.0.0.1",
+		Port:                3389,
+		TransportMode:       TransportP2PFirst,
+		TunnelServer:        srvHost,
+		TunnelPort:          srvPort,
+		TunnelRoom:          "qs-room",
+		TunnelToken:         "qs-room-tok",
+		TunnelServerToken:   "qs-srv-tok",
+		PeerCertFingerprint: host.Fingerprint(),
+		AutoSwitchRelay:     true,
+	}
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	if err := saveRemoteProfilesAtomic(profilesPath, []RemoteHostProfile{profDirect, profIdleDenied, profQuick}); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	if _, err := app.QuickSendFilesToProfile("p-direct", []string{"demo.txt"}); err == nil {
+		t.Fatalf("expected error for DirectTCP profile")
+	}
+	if _, err := app.QuickSendFilesToProfile("p-idle-denied", []string{"demo.txt"}); err == nil {
+		t.Fatalf("expected error for idleAccessDenied profile")
+	}
+
+	// Pre-populate a live standby tunnel (holders == 0) to verify zero-redial reuse + return to standby.
+	sess, tCtx, reused, err := app.acquireSharedTunnelForHolder(normalizeRemoteProfile(profQuick), 0, nil, nil)
+	if err != nil || reused || sess == nil || tCtx == nil {
+		t.Fatalf("prewarm acquireSharedTunnelForHolder failed: sess=%v reused=%v err=%v", sess, reused, err)
+	}
+	sess.SetIdleStandby(true)
+
+	srcDir := t.TempDir()
+	var tokenBytes [6]byte
+	_, _ = rand.Read(tokenBytes[:])
+	uniqueName := "ldq-quicksend-test-" + hex.EncodeToString(tokenBytes[:]) + ".txt"
+	srcFile := filepath.Join(srcDir, uniqueName)
+	if err := os.WriteFile(srcFile, []byte("hello quick drop"), 0600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+
+	res, err := app.QuickSendFilesToProfile("p-quick", []string{srcFile})
+	if err != nil {
+		t.Fatalf("QuickSendFilesToProfile failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if res.DestDir != "" {
+			_ = os.Remove(filepath.Join(res.DestDir, uniqueName))
+		}
+	})
+	if res.ProfileID != "p-quick" || res.PeerID != "quick:p-quick" || res.DestDir == "" {
+		t.Fatalf("unexpected QuickSendResult: %+v", res)
+	}
+	wantDir := resolveTargetDownloadsDir(tunnel.LocalFileRoots())
+	if wantDir != "" && res.DestDir != wantDir {
+		t.Fatalf("expected Downloads dir %q, got %q", wantDir, res.DestDir)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	var finalTask tunnel.FileTransferTask
+	for time.Now().Before(deadline) {
+		for _, task := range app.ListFileTransfers() {
+			if task.ID == res.Task.ID {
+				finalTask = task
+				break
+			}
+		}
+		if finalTask.Status == "done" || finalTask.Status == "failed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalTask.Status != "done" {
+		t.Fatalf("expected quick send task status=done, got %+v", finalTask)
+	}
+
+	// Verify shared tunnel slot reused original session and returned holderQuickSend back to 0 (standby).
+	deadlineHolders := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineHolders) {
+		app.clientMu.Lock()
+		slot := app.sharedTunnels["p-quick"]
+		holders := sharedTunnelHolder(0)
+		sameSess := false
+		if slot != nil {
+			holders = slot.holders
+			sameSess = slot.sess == sess
+		}
+		app.clientMu.Unlock()
+		if sameSess && holders == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	app.clientMu.Lock()
+	slot := app.sharedTunnels["p-quick"]
+	app.clientMu.Unlock()
+	t.Fatalf("expected quick-send to reuse standby session and release holder back to 0, slot=%+v", slot)
 }

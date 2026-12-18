@@ -9,6 +9,7 @@
 #import "tray_bridge_darwin.h"
 
 extern void ldqTrayDispatchAction(int actionCode, int arg);
+extern void ldqTrayDispatchOpenFiles(const char *joinedPaths);
 
 typedef struct {
     BOOL online;
@@ -36,10 +37,12 @@ static BOOL gBridgeActive = NO;
 static BOOL gDesiredHidden = NO;
 static BOOL gWindowCloseHooked = NO;
 static BOOL gAppReopenHooked = NO;
+static BOOL gAppOpenFilesHooked = NO;
 static BOOL gAppleEventReopenHooked = NO;
 static id gLaunchObserver = nil;
 static IMP gOrigWindowShouldClose = NULL;
 static IMP gOrigAppShouldHandleReopen = NULL;
+static NSInteger gTrayDragToken = 0;
 
 static NSWindow *ldqFindWailsMainWindow(void) {
     if (!NSApp) {
@@ -121,6 +124,58 @@ static BOOL ldqHookedAppShouldHandleReopen(id self, SEL _cmd, NSApplication *sen
     return YES;
 }
 
+static void ldqDispatchOpenFileArray(NSArray<NSString *> *paths) {
+    if (!gBridgeActive) {
+        return;
+    }
+    NSMutableArray<NSString *> *valid = [NSMutableArray arrayWithCapacity:[paths count]];
+    for (id item in paths) {
+        if ([item isKindOfClass:[NSString class]]) {
+            NSString *p = (NSString *)item;
+            if ([p length] > 0) {
+                [valid addObject:p];
+            }
+        }
+    }
+    if ([valid count] > 0) {
+        NSString *joined = [valid componentsJoinedByString:@"\n"];
+        const char *utf8 = [joined UTF8String];
+        if (utf8 && utf8[0] != '\0') {
+            ldqTrayDispatchOpenFiles(utf8);
+            return;
+        }
+    }
+    ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+}
+
+static void ldqHookedAppOpenFiles(id self, SEL _cmd, NSApplication *sender, NSArray<NSString *> *filenames) {
+    (void)self;
+    (void)_cmd;
+    if (gBridgeActive) {
+        gDesiredHidden = NO;
+        gCachedState.windowVisible = YES;
+        ldqApplyShownRegularOnMain();
+        ldqDispatchOpenFileArray(filenames);
+    }
+    if (sender) {
+        [sender replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
+    }
+}
+
+static BOOL ldqHookedAppOpenFile(id self, SEL _cmd, NSApplication *sender, NSString *filename) {
+    (void)self;
+    (void)_cmd;
+    (void)sender;
+    if (gBridgeActive) {
+        gDesiredHidden = NO;
+        gCachedState.windowVisible = YES;
+        ldqApplyShownRegularOnMain();
+        ldqDispatchOpenFileArray(filename ? @[ filename ] : nil);
+        return YES;
+    }
+    return NO;
+}
+
 static void ldqEnsureCocoaLifecycleHooks(void) {
     if (!NSApp) {
         return;
@@ -157,6 +212,29 @@ static void ldqEnsureCocoaLifecycleHooks(void) {
                 [appDelegate release];
             }
             gAppReopenHooked = YES;
+        }
+    }
+    if (!gAppOpenFilesHooked) {
+        id appDelegate = [NSApp delegate];
+        if (appDelegate) {
+            Class cls = [appDelegate class];
+            SEL openFilesSel = @selector(application:openFiles:);
+            if (!class_getInstanceMethod(cls, openFilesSel)) {
+                class_addMethod(cls, openFilesSel, (IMP)ldqHookedAppOpenFiles, "v@:@@");
+            } else {
+                method_setImplementation(class_getInstanceMethod(cls, openFilesSel), (IMP)ldqHookedAppOpenFiles);
+            }
+            SEL openFileSel = @selector(application:openFile:);
+            if (!class_getInstanceMethod(cls, openFileSel)) {
+                class_addMethod(cls, openFileSel, (IMP)ldqHookedAppOpenFile, "B@:@@");
+            } else {
+                method_setImplementation(class_getInstanceMethod(cls, openFileSel), (IMP)ldqHookedAppOpenFile);
+            }
+            [appDelegate retain];
+            [NSApp setDelegate:nil];
+            [NSApp setDelegate:appDelegate];
+            [appDelegate release];
+            gAppOpenFilesHooked = YES;
         }
     }
     if (!gAppleEventReopenHooked && gMenuTarget) {
@@ -250,12 +328,109 @@ static void ldqRebuildTrayMenuLockedOnMain(void) {
     }
 }
 
+static BOOL ldqPasteboardHasFileURLs(id<NSDraggingInfo> sender) {
+    if (!sender) {
+        return NO;
+    }
+    NSPasteboard *pb = [sender draggingPasteboard];
+    if (!pb) {
+        return NO;
+    }
+    return [pb canReadObjectForClasses:@[[NSURL class]]
+                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+}
+
+@interface LdqDragMethodDonor : NSStatusBarButton <NSDraggingDestination>
+@end
+
+@implementation LdqDragMethodDonor
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (!gBridgeActive || !ldqPasteboardHasFileURLs(sender)) {
+        return NSDragOperationNone;
+    }
+    NSInteger token = ++gTrayDragToken;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (!gBridgeActive || gTrayDragToken != token) {
+                return;
+            }
+            gDesiredHidden = NO;
+            gCachedState.windowVisible = YES;
+            ldqApplyShownRegularOnMain();
+            ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+        }
+    });
+    return NSDragOperationCopy;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if (!gBridgeActive || !ldqPasteboardHasFileURLs(sender)) {
+        return NSDragOperationNone;
+    }
+    return NSDragOperationCopy;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    gTrayDragToken++;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    gTrayDragToken++;
+    if (gBridgeActive) {
+        gDesiredHidden = NO;
+        gCachedState.windowVisible = YES;
+        ldqApplyShownRegularOnMain();
+        ldqTrayDispatchAction(LDQ_TRAY_ACT_OPEN, 0);
+    }
+    return NO;
+}
+
+@end
+
+static void ldqCopyDonorMethod(Class dstCls, Class donorCls, SEL sel) {
+    Method m = class_getInstanceMethod(donorCls, sel);
+    if (!m) {
+        return;
+    }
+    class_addMethod(dstCls, sel, method_getImplementation(m), method_getTypeEncoding(m));
+}
+
+static void ldqEnsureStatusButtonDragTarget(NSStatusBarButton *btn) {
+    if (!btn) {
+        return;
+    }
+    static Class dragBtnCls = Nil;
+    if (!dragBtnCls) {
+        Class baseCls = [btn class];
+        dragBtnCls = objc_lookUpClass("LdqDragStatusBarButton");
+        if (!dragBtnCls) {
+            dragBtnCls = objc_allocateClassPair(baseCls, "LdqDragStatusBarButton", 0);
+            if (dragBtnCls) {
+                Class donorCls = [LdqDragMethodDonor class];
+                ldqCopyDonorMethod(dragBtnCls, donorCls, @selector(draggingEntered:));
+                ldqCopyDonorMethod(dragBtnCls, donorCls, @selector(draggingUpdated:));
+                ldqCopyDonorMethod(dragBtnCls, donorCls, @selector(draggingExited:));
+                ldqCopyDonorMethod(dragBtnCls, donorCls, @selector(performDragOperation:));
+                objc_registerClassPair(dragBtnCls);
+            }
+        }
+    }
+    if (dragBtnCls && ![btn isKindOfClass:dragBtnCls]) {
+        object_setClass(btn, dragBtnCls);
+    }
+    [btn registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+}
+
 static void ldqSyncStatusItemAppearanceOnMain(void) {
     if (!gStatusItem) {
         return;
     }
     NSStatusBarButton *btn = [gStatusItem button];
     if (btn) {
+        ldqEnsureStatusButtonDragTarget(btn);
         if (gTemplateIcon) {
             [btn setImage:gTemplateIcon];
             [btn setTitle:@""];
@@ -453,6 +628,7 @@ void ldqDarwinTrayInit(const void *icon1xPNG, size_t icon1xLen, const void *icon
                 gStatusItem = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength] retain];
                 [gStatusItem setAutosaveName:@"LDQRemoteStatusItem"];
                 [gStatusItem setMenu:gStatusMenu];
+                ldqEnsureStatusButtonDragTarget([gStatusItem button]);
             }
             if (!gLaunchObserver) {
                 gLaunchObserver = [[[NSNotificationCenter defaultCenter]
@@ -564,6 +740,7 @@ void ldqDarwinTrayClose(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             gBridgeActive = NO;
+            gTrayDragToken++;
             if (ldqCanUseUserNotificationCenter()) {
                 @try {
                     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];

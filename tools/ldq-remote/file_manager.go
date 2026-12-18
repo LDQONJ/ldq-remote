@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
 	"github.com/quic-go/quic-go"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const remoteFilePipeTimeout = 15 * time.Second
@@ -22,6 +24,96 @@ type standaloneFileSession struct {
 	tunnelCancel context.CancelFunc
 	fileHub      *tunnel.FileHub
 	closed       bool
+}
+
+type quickSendFileSession struct {
+	mu          sync.Mutex
+	profile     RemoteHostProfile
+	sess        *tunnel.ClientSession
+	tunnelCtx   context.Context
+	fileHub     *tunnel.FileHub
+	activeTasks map[string]bool
+	starting    int
+	holdingSlot bool
+	closed      bool
+}
+
+type QuickSendResult struct {
+	ProfileID  string                  `json:"profileId"`
+	PeerID     string                  `json:"peerId"`
+	DestDir    string                  `json:"destDir"`
+	RouteLabel string                  `json:"routeLabel,omitempty"`
+	Task       tunnel.FileTransferTask `json:"task"`
+}
+
+func formatProfileDisplayName(profile RemoteHostProfile) string {
+	name := strings.TrimSpace(profile.Name)
+	if name == "" {
+		name = strings.TrimSpace(profile.TunnelRoom)
+	}
+	if name == "" {
+		name = "被控设备"
+	}
+	return name
+}
+
+func resolveTargetDownloadsDir(roots tunnel.FileRootsResponse) string {
+	for _, r := range roots.Roots {
+		p := strings.TrimSpace(r.Path)
+		if p == "" {
+			continue
+		}
+		name := strings.TrimSpace(r.Name)
+		kind := strings.TrimSpace(r.Kind)
+		if name == "下载" || name == "下载目录" ||
+			strings.EqualFold(name, "downloads") ||
+			strings.EqualFold(name, "download") ||
+			strings.EqualFold(kind, "downloads") {
+			return p
+		}
+	}
+	for _, r := range roots.Roots {
+		p := strings.TrimSpace(r.Path)
+		if p == "" {
+			continue
+		}
+		trimmed := strings.TrimRight(p, "/\\")
+		last := trimmed
+		if idx := strings.LastIndexAny(trimmed, "/\\"); idx >= 0 {
+			last = trimmed[idx+1:]
+		}
+		if strings.EqualFold(last, "downloads") || strings.EqualFold(last, "download") {
+			return p
+		}
+	}
+	if d := strings.TrimSpace(roots.DefaultDropDir); d != "" {
+		return d
+	}
+	if h := strings.TrimSpace(roots.HomeDir); h != "" {
+		return h
+	}
+	for _, r := range roots.Roots {
+		if p := strings.TrimSpace(r.Path); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func quickSendRouteLabelFromStatus(st tunnel.TunnelStatus, mode string) string {
+	if lbl := strings.TrimSpace(st.ModeLabel); lbl != "" {
+		return lbl
+	}
+	switch {
+	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(st.ActiveRoute)), "lan"):
+		return "LAN 直连"
+	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(st.ActiveRoute)), "overlay"):
+		return "vLAN 直连"
+	case mode == TransportRelayOnly || isRelayRouteKind(st.ActiveRoute):
+		return "中继"
+	default:
+		return "P2P"
+	}
 }
 
 func formatClientFilePeerSummary(peerID string, profile RemoteHostProfile, hub *tunnel.FileHub) tunnel.FilePeerSummary {
@@ -157,7 +249,398 @@ func (a *App) quicConnForFileHub(hub *tunnel.FileHub) *quic.Conn {
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.fileHub == hub && a.standaloneFile.sess != nil {
 		return a.standaloneFile.sess.QUICConn()
 	}
+	for _, qs := range a.quickSendSessions {
+		if qs != nil && !qs.closed && qs.fileHub == hub && qs.sess != nil {
+			return qs.sess.QUICConn()
+		}
+	}
 	return nil
+}
+
+func (a *App) detachQuickSendSessionLocked(profileID string) *quickSendFileSession {
+	if a == nil || a.quickSendSessions == nil {
+		return nil
+	}
+	qs := a.quickSendSessions[strings.TrimSpace(profileID)]
+	if qs != nil {
+		delete(a.quickSendSessions, strings.TrimSpace(profileID))
+	}
+	return qs
+}
+
+func (a *App) teardownQuickSendSession(qs *quickSendFileSession) {
+	if qs == nil {
+		return
+	}
+	qs.mu.Lock()
+	if qs.closed {
+		qs.mu.Unlock()
+		return
+	}
+	qs.closed = true
+	fileHub := qs.fileHub
+	qs.fileHub = nil
+	sess := qs.sess
+	qs.sess = nil
+	holdingSlot := qs.holdingSlot
+	qs.holdingSlot = false
+	qs.activeTasks = nil
+	profileID := qs.profile.ID
+	qs.mu.Unlock()
+
+	if fileHub != nil {
+		if sess != nil && sess.FileHub() == fileHub {
+			sess.SetFileHub(nil)
+		}
+		fileHub.Close()
+	}
+	if holdingSlot && sess != nil {
+		a.releaseSharedTunnelHolder(profileID, sess, holderQuickSend, false)
+	}
+}
+
+func (a *App) teardownAllQuickSendSessions() {
+	if a == nil {
+		return
+	}
+	a.clientMu.Lock()
+	list := make([]*quickSendFileSession, 0, len(a.quickSendSessions))
+	for id, qs := range a.quickSendSessions {
+		delete(a.quickSendSessions, id)
+		if qs != nil {
+			list = append(list, qs)
+		}
+	}
+	a.clientMu.Unlock()
+	for _, qs := range list {
+		a.teardownQuickSendSession(qs)
+	}
+}
+
+func (a *App) quickSendHubsSnapshot() []*tunnel.FileHub {
+	if a == nil {
+		return nil
+	}
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	if len(a.quickSendSessions) == 0 {
+		return nil
+	}
+	out := make([]*tunnel.FileHub, 0, len(a.quickSendSessions))
+	for _, qs := range a.quickSendSessions {
+		if qs != nil && !qs.closed && qs.fileHub != nil {
+			out = append(out, qs.fileHub)
+		}
+	}
+	return out
+}
+
+func (a *App) emitQuickSendEvent(payload map[string]any) {
+	if a == nil || a.ctx == nil {
+		return
+	}
+	wailsruntime.EventsEmit(a.ctx, "ldq:quick-send-event", payload)
+}
+
+func (a *App) maybeReleaseQuickSendHolder(profileID string, qs *quickSendFileSession) {
+	if a == nil || qs == nil {
+		return
+	}
+	qs.mu.Lock()
+	shouldRelease := !qs.closed && qs.holdingSlot && qs.starting == 0 && len(qs.activeTasks) == 0
+	var sess *tunnel.ClientSession
+	if shouldRelease {
+		qs.holdingSlot = false
+		sess = qs.sess
+	}
+	qs.mu.Unlock()
+	if shouldRelease && sess != nil {
+		a.releaseSharedTunnelHolder(profileID, sess, holderQuickSend, false)
+	}
+}
+
+// QuickSendFilesToProfile uploads dropped local files directly to profileID's Downloads folder,
+// reusing an active control/file session or an idle standby shared tunnel without opening a new tab.
+func (a *App) QuickSendFilesToProfile(profileID string, localPaths []string) (QuickSendResult, error) {
+	id := strings.TrimSpace(profileID)
+	if id == "" {
+		return QuickSendResult{}, errors.New("未识别到目标设备")
+	}
+	cleanedPaths := make([]string, 0, len(localPaths))
+	for _, p := range localPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleanedPaths = append(cleanedPaths, trimmed)
+		}
+	}
+	if len(cleanedPaths) == 0 {
+		return QuickSendResult{}, errors.New("请拖入本地文件或文件夹")
+	}
+	if a.isProfileControlDenied(id) {
+		return QuickSendResult{}, errors.New("对方未允许你控制此设备")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	var (
+		hub         *tunnel.FileHub
+		peerID      string
+		displayName string
+		routeLabel  string
+		qsEntry     *quickSendFileSession
+		targetProf  *RemoteHostProfile
+	)
+
+	a.clientMu.Lock()
+	if cur := a.activeClients[id]; cur != nil && !cur.closed {
+		if cur.profile.TransportMode == TransportDirectTCP || cur.fileHub == nil {
+			a.clientMu.Unlock()
+			return QuickSendResult{}, errors.New("IP 直连模式不支持文件发送，请切换至 P2P 或中继模式")
+		}
+		hub = cur.fileHub
+		peerID = "client:" + id
+		displayName = formatProfileDisplayName(cur.profile)
+		if cur.sess != nil {
+			routeLabel = quickSendRouteLabelFromStatus(cur.sess.Status(), cur.profile.TransportMode)
+		}
+		a.clientMu.Unlock()
+	} else if _, sp, ok := a.standaloneFilePeerLocked(); ok && a.standaloneFile.profile.ID == id {
+		hub = a.standaloneFile.fileHub
+		peerID = sp.PeerID
+		displayName = sp.Name
+		if a.standaloneFile.sess != nil {
+			routeLabel = quickSendRouteLabelFromStatus(a.standaloneFile.sess.Status(), a.standaloneFile.profile.TransportMode)
+		}
+		a.clientMu.Unlock()
+	} else {
+		if a.isProfileIdleAccessDenied(id) {
+			a.clientMu.Unlock()
+			return QuickSendResult{}, errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
+		}
+		if existing := a.quickSendSessions[id]; existing != nil && !existing.closed && existing.fileHub != nil && existing.sess != nil {
+			st := existing.sess.Status()
+			if st.Connected && !st.HostUpdating && st.SessionEndedReason == "" {
+				existing.mu.Lock()
+				existing.starting++
+				existing.mu.Unlock()
+				qsEntry = existing
+				hub = existing.fileHub
+				peerID = "quick:" + id
+				displayName = formatProfileDisplayName(existing.profile)
+				routeLabel = quickSendRouteLabelFromStatus(st, existing.profile.TransportMode)
+				a.clientMu.Unlock()
+			}
+		}
+		if hub == nil {
+			profiles, err := loadRemoteProfilesFromPath(profilesPath)
+			if err != nil {
+				a.clientMu.Unlock()
+				return QuickSendResult{}, err
+			}
+			for i := range profiles {
+				if profiles[i].ID == id {
+					cp := profiles[i]
+					targetProf = &cp
+					break
+				}
+			}
+			a.clientMu.Unlock()
+			if targetProf == nil {
+				return QuickSendResult{}, errors.New("未找到指定的远端设备配置")
+			}
+		}
+	}
+
+	if hub == nil && targetProf != nil {
+		profile := normalizeRemoteProfile(*targetProf)
+		if profile.TransportMode == TransportDirectTCP {
+			return QuickSendResult{}, errors.New("IP 直连模式不支持文件发送，请切换至 P2P 或中继模式")
+		}
+		if (profile.TunnelServer == "" && len(profile.RelayServers) == 0) || profile.TunnelToken == "" {
+			return QuickSendResult{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+		}
+		displayName = formatProfileDisplayName(profile)
+		a.emitQuickSendEvent(map[string]any{
+			"profileId": id,
+			"phase":     "connecting",
+		})
+
+		newHub := tunnel.NewFileHub()
+		qs := &quickSendFileSession{
+			profile:     profile,
+			fileHub:     newHub,
+			activeTasks: make(map[string]bool),
+			starting:    1,
+		}
+		newHub.SetOnTaskEvent(func(task tunnel.FileTransferTask) {
+			finished := task.Status == "done" || task.Status == "failed" || task.Status == "canceled"
+			if finished {
+				qs.mu.Lock()
+				if qs.activeTasks != nil {
+					delete(qs.activeTasks, task.ID)
+				}
+				qs.mu.Unlock()
+				a.maybeReleaseQuickSendHolder(id, qs)
+			}
+			qs.mu.Lock()
+			curSess := qs.sess
+			curMode := qs.profile.TransportMode
+			qs.mu.Unlock()
+			rl := ""
+			if curSess != nil {
+				rl = quickSendRouteLabelFromStatus(curSess.Status(), curMode)
+			}
+			a.emitQuickSendEvent(map[string]any{
+				"profileId":  id,
+				"phase":      "task",
+				"routeLabel": rl,
+				"task":       task,
+			})
+		})
+
+		started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profile, holderQuickSend, nil, newHub)
+		if dialErr != nil {
+			newHub.Close()
+			return QuickSendResult{}, dialErr
+		}
+		st := started.Status()
+		if st.PeerFingerprint != "" && profile.PeerCertFingerprint == "" {
+			profile.PeerCertFingerprint = tunnel.NormalizeFingerprint(st.PeerFingerprint)
+			a.persistUpdatedRemoteProfile(profilesPath, profile)
+		}
+		newHub.AttachConn(started.QUICConn(), "quick:"+id, displayName)
+
+		var prevQuick *quickSendFileSession
+		a.clientMu.Lock()
+		if a.quickSendSessions == nil {
+			a.quickSendSessions = make(map[string]*quickSendFileSession)
+		}
+		prevQuick = a.quickSendSessions[id]
+		qs.mu.Lock()
+		qs.profile = profile
+		qs.sess = started
+		qs.tunnelCtx = tCtx
+		qs.holdingSlot = true
+		qs.mu.Unlock()
+		a.quickSendSessions[id] = qs
+		a.clientMu.Unlock()
+
+		if prevQuick != nil && prevQuick != qs {
+			a.teardownQuickSendSession(prevQuick)
+		}
+		qsEntry = qs
+		hub = newHub
+		peerID = "quick:" + id
+		routeLabel = quickSendRouteLabelFromStatus(st, profile.TransportMode)
+	}
+
+	if qsEntry != nil {
+		// Ensure newly attached quick-send session acquires holderQuickSend if a previous task released it.
+		a.clientMu.Lock()
+		slot := a.sharedTunnels[id]
+		qsEntry.mu.Lock()
+		needReacquire := !qsEntry.holdingSlot && !qsEntry.closed
+		sessRef := qsEntry.sess
+		profCopy := qsEntry.profile
+		qsEntry.mu.Unlock()
+		if needReacquire && slot != nil && !slot.closed && slot.sess == sessRef && sessRef != nil && sessRef.Status().Connected {
+			slot.holders |= holderQuickSend
+			sessRef.SetIdleStandby(false)
+			qsEntry.mu.Lock()
+			qsEntry.holdingSlot = true
+			qsEntry.mu.Unlock()
+			a.clientMu.Unlock()
+		} else {
+			a.clientMu.Unlock()
+			if needReacquire {
+				started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profCopy, holderQuickSend, nil, hub)
+				if dialErr != nil {
+					qsEntry.mu.Lock()
+					if qsEntry.starting > 0 {
+						qsEntry.starting--
+					}
+					qsEntry.mu.Unlock()
+					a.maybeReleaseQuickSendHolder(id, qsEntry)
+					return QuickSendResult{}, dialErr
+				}
+				hub.AttachConn(started.QUICConn(), "quick:"+id, displayName)
+				qsEntry.mu.Lock()
+				qsEntry.sess = started
+				qsEntry.tunnelCtx = tCtx
+				qsEntry.holdingSlot = true
+				qsEntry.mu.Unlock()
+				routeLabel = quickSendRouteLabelFromStatus(started.Status(), profCopy.TransportMode)
+			}
+		}
+	}
+
+	releaseStarting := func() {
+		if qsEntry != nil {
+			qsEntry.mu.Lock()
+			if qsEntry.starting > 0 {
+				qsEntry.starting--
+			}
+			qsEntry.mu.Unlock()
+			a.maybeReleaseQuickSendHolder(id, qsEntry)
+		}
+	}
+
+	a.emitQuickSendEvent(map[string]any{
+		"profileId":  id,
+		"phase":      "resolving",
+		"routeLabel": routeLabel,
+	})
+	rootsCtx, cancelRoots := context.WithTimeout(context.Background(), remoteFilePipeTimeout)
+	roots, rErr := hub.RemoteRoots(rootsCtx)
+	cancelRoots()
+	if rErr != nil {
+		releaseStarting()
+		return QuickSendResult{}, rErr
+	}
+	if roots.PermissionDenied {
+		releaseStarting()
+		hint := strings.TrimSpace(roots.PermissionHint)
+		if hint == "" {
+			hint = "目标设备无文件写入权限"
+		}
+		return QuickSendResult{}, errors.New(hint)
+	}
+	downloadsDir := resolveTargetDownloadsDir(roots)
+	if downloadsDir == "" {
+		releaseStarting()
+		return QuickSendResult{}, errors.New("无法定位目标设备的下载文件夹")
+	}
+
+	task, upErr := hub.StartUpload(peerID, displayName, cleanedPaths, downloadsDir, tunnel.FileConflictRename)
+	if qsEntry != nil {
+		qsEntry.mu.Lock()
+		if upErr == nil && qsEntry.activeTasks != nil &&
+			(task.Status == "queued" || task.Status == "scanning" || task.Status == "running") {
+			qsEntry.activeTasks[task.ID] = true
+		}
+		if qsEntry.starting > 0 {
+			qsEntry.starting--
+		}
+		qsEntry.mu.Unlock()
+		a.maybeReleaseQuickSendHolder(id, qsEntry)
+	}
+	if upErr != nil {
+		return QuickSendResult{}, upErr
+	}
+	a.emitQuickSendEvent(map[string]any{
+		"profileId":  id,
+		"phase":      "task",
+		"routeLabel": routeLabel,
+		"destDir":    downloadsDir,
+		"task":       task,
+	})
+	return QuickSendResult{
+		ProfileID:  id,
+		PeerID:     peerID,
+		DestDir:    downloadsDir,
+		RouteLabel: routeLabel,
+		Task:       task,
+	}, nil
 }
 
 // ConnectRemoteFileTransfer ensures a P2P/Relay file-transfer tunnel to profile id is ready without opening the remote desktop viewer.
@@ -598,7 +1081,16 @@ func (a *App) ListFileTransfers() []tunnel.FileTransferTask {
 	}
 	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil {
 		if _, dup := seenHubs[sHub]; !dup {
+			seenHubs[sHub] = struct{}{}
 			all = append(all, sHub.ListTransfers()...)
+		}
+	}
+	for _, qHub := range a.quickSendHubsSnapshot() {
+		if qHub != nil {
+			if _, dup := seenHubs[qHub]; !dup {
+				seenHubs[qHub] = struct{}{}
+				all = append(all, qHub.ListTransfers()...)
+			}
 		}
 	}
 	if resp, err := a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFileTransfers}, 700*time.Millisecond); err == nil && resp.OK && resp.FileResp != nil {
@@ -632,6 +1124,11 @@ func (a *App) CancelFileTransfer(peerID, taskID string) error {
 			}
 		}
 	}
+	for _, qHub := range a.quickSendHubsSnapshot() {
+		if qHub != nil && qHub.CancelTransfer(cleanTask) {
+			return nil
+		}
+	}
 	_, err := a.callControlledFilePipe(tunnel.PipeRequest{
 		Action: tunnel.PipeActionFileCancelTransfer,
 		FileReq: &tunnel.FilePipeRequest{
@@ -649,6 +1146,15 @@ func (a *App) RetryFileTransfer(peerID, taskID string) (tunnel.FileTransferTask,
 	}
 	if useCtrl, hub, _, _, err := a.resolveRemoteFileRoute(peerID); err == nil && useCtrl && hub != nil {
 		return hub.RetryTransfer(cleanTask, a.quicConnForFileHub(hub))
+	}
+	if strings.HasPrefix(strings.TrimSpace(peerID), "quick:") {
+		id := strings.TrimPrefix(strings.TrimSpace(peerID), "quick:")
+		a.clientMu.Lock()
+		qs := a.quickSendSessions[id]
+		a.clientMu.Unlock()
+		if qs != nil && !qs.closed && qs.fileHub != nil {
+			return qs.fileHub.RetryTransfer(cleanTask, a.quicConnForFileHub(qs.fileHub))
+		}
 	}
 	fResp, err := a.callControlledFilePipe(tunnel.PipeRequest{
 		Action: tunnel.PipeActionFileRetryTransfer,
@@ -674,6 +1180,11 @@ func (a *App) ClearFinishedFileTransfers() error {
 	}
 	if sHub, _, ok := a.standaloneFilePeer(); ok && sHub != nil {
 		sHub.ClearFinishedTransfers()
+	}
+	for _, qHub := range a.quickSendHubsSnapshot() {
+		if qHub != nil {
+			qHub.ClearFinishedTransfers()
+		}
 	}
 	_, _ = a.callInteractivePipeActionWithTimeout(tunnel.PipeRequest{Action: tunnel.PipeActionFileClearTransfers}, 800*time.Millisecond)
 	return nil

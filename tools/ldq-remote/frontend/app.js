@@ -255,6 +255,9 @@ function switchTab(tabName) {
   if (target !== "remote" && extendOpen) {
     openExtendPopover(false);
   }
+  if (target !== "remote" && typeof clearQuickDropHoverAndScroll === "function") {
+    clearQuickDropHoverAndScroll();
+  }
   if (target === "remote") {
     void refreshSnapshot(false);
     void refreshClientSnapshot();
@@ -4055,10 +4058,26 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
 
   const appendCard = (item) => {
     const { p, st, isActiveHost, isOnline, isOffline } = item;
+    const dropCheck = canProfileAcceptQuickDrop(p, st, isActiveHost, isOffline);
 
     const row = document.createElement("div");
-    row.className = `device-card${isActiveHost ? " is-active" : ""}${isOffline ? " is-offline" : ""}`;
-    row.onclick = () => openDeviceDetailCardModal(p);
+    row.className = `device-card wails-drop-zone${isActiveHost ? " is-active" : ""}${isOffline ? " is-offline" : ""}`;
+    row.dataset.profileId = p.id;
+    row.dataset.canQuickDrop = dropCheck.ok ? "1" : "0";
+    row.dataset.quickDropBlockReason = dropCheck.reason || "";
+    row.onclick = () => {
+      if (pendingDockOpenPaths.length > 0) {
+        if (row.dataset.canQuickDrop === "0") {
+          showToast(row.dataset.quickDropBlockReason || "当前设备不支持快速发送", true);
+          return;
+        }
+        const filesToSend = [...pendingDockOpenPaths];
+        clearPendingDockOpenFiles();
+        void triggerQuickSendDrop(p.id, filesToSend);
+        return;
+      }
+      openDeviceDetailCardModal(p);
+    };
 
     const leftWrap = document.createElement("div");
     leftWrap.className = "device-card-left";
@@ -4154,8 +4173,38 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     chevron.setAttribute("aria-hidden", "true");
     chevron.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
 
+    const dropPill = document.createElement("span");
+    dropPill.className = `device-drop-pill${dropCheck.ok ? "" : " is-blocked"}`;
+    dropPill.textContent = dropCheck.ok ? "松手发送至下载" : (dropCheck.reason || "暂不可快速发送");
+
+    const quickSendPill = document.createElement("div");
+    quickSendPill.className = "device-quick-send-pill";
+    const quickSendLabel = document.createElement("span");
+    quickSendLabel.className = "device-quick-send-label";
+    const quickSendCancelBtn = document.createElement("button");
+    quickSendCancelBtn.type = "button";
+    quickSendCancelBtn.className = "device-quick-send-cancel hidden";
+    quickSendCancelBtn.title = "取消发送";
+    quickSendCancelBtn.textContent = "×";
+    quickSendCancelBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void cancelQuickSendForProfile(p.id);
+    });
+    quickSendPill.appendChild(quickSendLabel);
+    quickSendPill.appendChild(quickSendCancelBtn);
+
+    const quickSendTrack = document.createElement("div");
+    quickSendTrack.className = "device-quick-send-track";
+    const quickSendFill = document.createElement("div");
+    quickSendFill.className = "device-quick-send-fill";
+    quickSendTrack.appendChild(quickSendFill);
+
     row.appendChild(leftWrap);
+    row.appendChild(dropPill);
+    row.appendChild(quickSendPill);
     row.appendChild(chevron);
+    row.appendChild(quickSendTrack);
+    syncQuickSendCardVisual(row, p.id);
     listEl.appendChild(row);
   };
 
@@ -5590,9 +5639,28 @@ async function bootstrap() {
   window.runtime?.EventsOn?.("file_os_drop", (ev) => {
     void handleWailsOSFileDrop(ev);
   });
+  window.runtime?.EventsOn?.("ldq:dock-open-files", (paths) => {
+    setPendingDockOpenFiles(paths);
+  });
+  window.runtime?.EventsOn?.("ldq:quick-send-event", (ev) => {
+    handleQuickSendEvent(ev);
+  });
   window.runtime?.EventsOn?.("file_remote_synced", (ev) => {
     handleRemoteFileSyncedEvent(ev);
   });
+  document.getElementById("cancelDockPendingFilesBtn")?.addEventListener("click", () => {
+    clearPendingDockOpenFiles();
+  });
+  if (api.ConsumePendingDockOpenFiles) {
+    try {
+      const dockFiles = await api.ConsumePendingDockOpenFiles();
+      if (Array.isArray(dockFiles) && dockFiles.length > 0) {
+        setPendingDockOpenFiles(dockFiles);
+      }
+    } catch {
+      // Ignore startup pending dock files failure.
+    }
+  }
   void refreshAppUpdateStatus();
   document.addEventListener("visibilitychange", () => {
     if (isUiVisibleForPolling()) {
@@ -7731,9 +7799,555 @@ function resolveHoveredDropFolder(side, targetEl) {
   return row ? (row.dataset.filePath || "") : "";
 }
 
+const quickSendUiByProfileId = new Map();
+let quickSendPollTimer = null;
+let quickDropHoveredProfileId = "";
+let pendingDockOpenPaths = [];
+let quickDragClientX = 0;
+let quickDragClientY = 0;
+let quickScrollRafId = 0;
+let quickScrollVelocity = 0;
+let sidebarDragHoverBtn = null;
+let sidebarDragSwitchTimer = null;
+
+function isExternalFileDragEvent(ev) {
+  if (fileDragState) return false;
+  const types = ev?.dataTransfer?.types;
+  if (!types) return false;
+  for (let i = 0; i < types.length; i++) {
+    if (types[i] === "Files") return true;
+  }
+  return false;
+}
+
+function findProfileById(profileId) {
+  const profiles = Array.isArray(currentClientSnap?.profiles) ? currentClientSnap.profiles : [];
+  return profiles.find((p) => p?.id === profileId) || null;
+}
+
+function canProfileAcceptQuickDrop(profile, st, isActiveHost, isOffline) {
+  if (!profile) {
+    return { ok: false, reason: "未找到设备" };
+  }
+  if (profile.transportMode === "direct_tcp") {
+    return { ok: false, reason: "IP直连不支持" };
+  }
+  if (!profile.tunnelRoom || !profile.tunnelToken) {
+    return { ok: false, reason: "需先配对" };
+  }
+  if (!isActiveHost && st?.online && st?.controlDenied) {
+    return { ok: false, reason: "无控制权限" };
+  }
+  if (!isActiveHost && st?.online && st?.idleAccessDenied) {
+    return { ok: false, reason: "未开闲时传文件" };
+  }
+  if (isOffline) {
+    return { ok: false, reason: "设备已离线" };
+  }
+  return { ok: true, reason: "" };
+}
+
+function setQuickDropHoveredProfile(profileId, blockReason = "") {
+  const nextId = profileId || "";
+  if (quickDropHoveredProfileId === nextId) {
+    if (nextId) {
+      document.querySelectorAll(`.device-card[data-profile-id="${CSS.escape(nextId)}"]`).forEach((card) => {
+        const canDrop = card.dataset.canQuickDrop !== "0";
+        card.classList.toggle("is-file-drop-hover", canDrop);
+        card.classList.toggle("is-file-drop-blocked", !canDrop);
+      });
+    }
+    return;
+  }
+  if (quickDropHoveredProfileId) {
+    document.querySelectorAll(`.device-card[data-profile-id="${CSS.escape(quickDropHoveredProfileId)}"]`).forEach((card) => {
+      card.classList.remove("is-file-drop-hover", "is-file-drop-blocked");
+    });
+  }
+  quickDropHoveredProfileId = nextId;
+  if (nextId) {
+    document.querySelectorAll(`.device-card[data-profile-id="${CSS.escape(nextId)}"]`).forEach((card) => {
+      const canDrop = card.dataset.canQuickDrop !== "0";
+      card.classList.toggle("is-file-drop-hover", canDrop);
+      card.classList.toggle("is-file-drop-blocked", !canDrop);
+      const pill = card.querySelector(".device-drop-pill");
+      if (pill && !canDrop && blockReason) {
+        pill.textContent = blockReason;
+      }
+    });
+  }
+}
+
+function stopQuickDropAutoScroll() {
+  quickScrollVelocity = 0;
+  if (quickScrollRafId) {
+    cancelAnimationFrame(quickScrollRafId);
+    quickScrollRafId = 0;
+  }
+  const scrollEl = document.querySelector("#tab-remote .remote-scroll");
+  if (scrollEl) {
+    scrollEl.classList.remove("drag-scroll-top", "drag-scroll-bottom");
+  }
+}
+
+function clearSidebarDragHover() {
+  if (sidebarDragSwitchTimer) {
+    clearTimeout(sidebarDragSwitchTimer);
+    sidebarDragSwitchTimer = null;
+  }
+  if (sidebarDragHoverBtn) {
+    sidebarDragHoverBtn.classList.remove("drag-tab-hover");
+    sidebarDragHoverBtn = null;
+  }
+}
+
+function clearQuickDropHoverAndScroll() {
+  setQuickDropHoveredProfile("");
+  stopQuickDropAutoScroll();
+  clearSidebarDragHover();
+  document.querySelectorAll(".device-card.wails-drop-target-active").forEach((el) => {
+    el.classList.remove("wails-drop-target-active");
+  });
+}
+
+function updateHoveredCardAtPoint(clientX, clientY) {
+  if (!isRemoteTabActive()) {
+    setQuickDropHoveredProfile("");
+    return;
+  }
+  const el = document.elementFromPoint(clientX, clientY);
+  const card = el?.closest?.("#remoteHostList .device-card[data-profile-id]");
+  if (!card) {
+    setQuickDropHoveredProfile("");
+    return;
+  }
+  setQuickDropHoveredProfile(card.dataset.profileId || "", card.dataset.quickDropBlockReason || "");
+}
+
+function stepQuickDropAutoScroll() {
+  quickScrollRafId = 0;
+  if (!isRemoteTabActive() || quickScrollVelocity === 0) {
+    stopQuickDropAutoScroll();
+    return;
+  }
+  const scrollEl = document.querySelector("#tab-remote .remote-scroll");
+  if (!scrollEl) {
+    stopQuickDropAutoScroll();
+    return;
+  }
+  const prevTop = scrollEl.scrollTop;
+  scrollEl.scrollTop = prevTop + quickScrollVelocity;
+  if (scrollEl.scrollTop !== prevTop) {
+    updateHoveredCardAtPoint(quickDragClientX, quickDragClientY);
+  }
+  quickScrollRafId = requestAnimationFrame(stepQuickDropAutoScroll);
+}
+
+function updateQuickDropAutoScroll(clientY) {
+  const scrollEl = document.querySelector("#tab-remote .remote-scroll");
+  if (!scrollEl || !isRemoteTabActive() || scrollEl.scrollHeight <= scrollEl.clientHeight + 2) {
+    stopQuickDropAutoScroll();
+    return;
+  }
+  const rect = scrollEl.getBoundingClientRect();
+  const edgePx = 58;
+  let velocity = 0;
+  const canScrollUp = scrollEl.scrollTop > 0;
+  const canScrollDown = scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight - 1;
+
+  if (canScrollUp && clientY >= rect.top - 10 && clientY <= rect.top + edgePx) {
+    const ratio = 1 - Math.max(0, clientY - rect.top) / edgePx;
+    velocity = -Math.max(3, Math.round(3 + ratio * 12));
+  } else if (canScrollDown && clientY >= rect.bottom - edgePx && clientY <= rect.bottom + 10) {
+    const ratio = 1 - Math.max(0, rect.bottom - clientY) / edgePx;
+    velocity = Math.max(3, Math.round(3 + ratio * 12));
+  }
+
+  scrollEl.classList.toggle("drag-scroll-top", velocity < 0);
+  scrollEl.classList.toggle("drag-scroll-bottom", velocity > 0);
+  quickScrollVelocity = velocity;
+  if (velocity !== 0 && !quickScrollRafId) {
+    quickScrollRafId = requestAnimationFrame(stepQuickDropAutoScroll);
+  } else if (velocity === 0 && quickScrollRafId) {
+    cancelAnimationFrame(quickScrollRafId);
+    quickScrollRafId = 0;
+  }
+}
+
+function scheduleQuickSendClear(profileId, delayMs) {
+  const st = quickSendUiByProfileId.get(profileId);
+  if (!st) return;
+  if (st.clearTimer) clearTimeout(st.clearTimer);
+  st.clearTimer = setTimeout(() => {
+    const latest = quickSendUiByProfileId.get(profileId);
+    if (latest && (latest.phase === "done" || latest.phase === "failed" || latest.phase === "canceled")) {
+      quickSendUiByProfileId.delete(profileId);
+      updateQuickSendCardsInDom(profileId);
+    }
+  }, delayMs);
+}
+
+function isQuickSendStateActive(st) {
+  if (!st) return false;
+  return (
+    st.phase === "connecting" ||
+    st.phase === "resolving" ||
+    st.phase === "queued" ||
+    st.phase === "scanning" ||
+    st.phase === "running"
+  );
+}
+
+function syncQuickSendCardVisual(row, profileId) {
+  if (!row || !profileId) return;
+  const isHovered = quickDropHoveredProfileId === profileId;
+  const canDrop = row.dataset.canQuickDrop !== "0";
+  const st = quickSendUiByProfileId.get(profileId);
+  const hasPendingDock = pendingDockOpenPaths.length > 0 && !isHovered && !isQuickSendStateActive(st);
+  row.classList.toggle("is-file-drop-hover", isHovered && canDrop);
+  row.classList.toggle("is-file-drop-blocked", isHovered && !canDrop);
+  row.classList.toggle("is-dock-pick-ready", hasPendingDock && canDrop);
+  row.classList.toggle("is-dock-pick-blocked", hasPendingDock && !canDrop);
+
+  const dropPill = row.querySelector(".device-drop-pill");
+  if (dropPill) {
+    if (isHovered) {
+      dropPill.textContent = canDrop ? "松手发送至下载" : (row.dataset.quickDropBlockReason || "暂不可快速发送");
+    } else if (hasPendingDock) {
+      dropPill.textContent = canDrop ? "点击发送至下载" : (row.dataset.quickDropBlockReason || "暂不可快速发送");
+    } else {
+      dropPill.textContent = canDrop ? "松手发送至下载" : (row.dataset.quickDropBlockReason || "暂不可快速发送");
+    }
+  }
+
+  const pill = row.querySelector(".device-quick-send-pill");
+  const label = row.querySelector(".device-quick-send-label");
+  const cancelBtn = row.querySelector(".device-quick-send-cancel");
+  const fill = row.querySelector(".device-quick-send-fill");
+
+  if (!st) {
+    row.classList.remove("has-quick-send");
+    if (pill) pill.className = "device-quick-send-pill";
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    if (fill) {
+      fill.className = "device-quick-send-fill";
+      fill.style.width = "0%";
+    }
+    return;
+  }
+
+  row.classList.add("has-quick-send");
+  const total = Number(st.totalBytes || 0);
+  const transferred = Number(st.transferredBytes || 0);
+  const speed = Number(st.speedBytesPerSec || 0);
+  const pct = total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0;
+
+  let text = "准备发送...";
+  let pillCls = "device-quick-send-pill";
+  let fillCls = "device-quick-send-fill";
+  let showCancel = false;
+  let widthPct = "0%";
+
+  if (st.phase === "connecting") {
+    text = "正在连接...";
+    fillCls += " is-indeterminate";
+  } else if (st.phase === "resolving") {
+    text = st.routeLabel ? `${st.routeLabel} · 准备目录...` : "定位下载目录...";
+    fillCls += " is-indeterminate";
+  } else if (st.phase === "queued" || st.phase === "scanning") {
+    text = st.routeLabel ? `${st.routeLabel} · 排队中` : "排队准备...";
+    fillCls += " is-indeterminate";
+    showCancel = Boolean(st.taskId);
+  } else if (st.phase === "running") {
+    const spdStr = speed > 0 ? ` · ${formatBytesHuman(speed)}/s` : "";
+    if (total > 0) {
+      text = `${pct}%${spdStr}`;
+      widthPct = `${Math.max(4, pct)}%`;
+    } else {
+      text = transferred > 0 ? `已传 ${formatBytesHuman(transferred)}${spdStr}` : "正在发送...";
+      fillCls += " is-indeterminate";
+    }
+    showCancel = Boolean(st.taskId);
+  } else if (st.phase === "done") {
+    text = "✓ 已发送至下载";
+    pillCls += " is-done";
+    fillCls += " is-done";
+    widthPct = "100%";
+  } else if (st.phase === "canceled") {
+    text = "已取消发送";
+    pillCls += " is-failed";
+    fillCls += " is-failed";
+    widthPct = "100%";
+  } else if (st.phase === "failed") {
+    text = st.error ? `失败: ${st.error}` : "发送失败";
+    pillCls += " is-failed";
+    fillCls += " is-failed";
+    widthPct = "100%";
+  }
+
+  if (pill) pill.className = pillCls;
+  if (label) label.textContent = text;
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !showCancel);
+  if (fill) {
+    fill.className = fillCls;
+    fill.style.width = widthPct;
+  }
+}
+
+function updateQuickSendCardsInDom(profileId) {
+  document.querySelectorAll(`.device-card[data-profile-id="${CSS.escape(profileId)}"]`).forEach((row) => {
+    syncQuickSendCardVisual(row, profileId);
+  });
+}
+
+function syncAllQuickSendCardsInDom() {
+  document.querySelectorAll("#remoteHostList .device-card[data-profile-id]").forEach((row) => {
+    syncQuickSendCardVisual(row, row.dataset.profileId || "");
+  });
+}
+
+function formatDockPendingBaseName(path) {
+  const s = String(path || "").replace(/[\\/]+$/, "");
+  const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+function renderDockPendingFilesBanner() {
+  const banner = document.getElementById("dockPendingFilesBanner");
+  const titleEl = document.getElementById("dockPendingFilesTitle");
+  const subEl = document.getElementById("dockPendingFilesSub");
+  if (!banner) return;
+  if (pendingDockOpenPaths.length === 0) {
+    banner.classList.add("hidden");
+    if (titleEl) titleEl.textContent = "";
+    if (subEl) subEl.textContent = "";
+    return;
+  }
+  const first = formatDockPendingBaseName(pendingDockOpenPaths[0]) || "文件";
+  const count = pendingDockOpenPaths.length;
+  if (titleEl) {
+    titleEl.textContent = count > 1 ? `已接收 ${count} 个待发送文件（${first} 等）` : `已接收待发送文件：${first}`;
+  }
+  if (subEl) {
+    subEl.textContent = "点击下方任意可用设备，即可直接发送到对方下载目录";
+  }
+  banner.classList.remove("hidden");
+}
+
+function setPendingDockOpenFiles(paths) {
+  const next = Array.isArray(paths)
+    ? paths.map((p) => String(p || "").trim()).filter(Boolean)
+    : [];
+  pendingDockOpenPaths = [...new Set(next)];
+  renderDockPendingFilesBanner();
+  if (pendingDockOpenPaths.length > 0 && !isRemoteTabActive()) {
+    switchTab("remote");
+  }
+  syncAllQuickSendCardsInDom();
+}
+
+function clearPendingDockOpenFiles() {
+  if (pendingDockOpenPaths.length === 0) return;
+  pendingDockOpenPaths = [];
+  renderDockPendingFilesBanner();
+  syncAllQuickSendCardsInDom();
+  try {
+    appApi()?.ClearPendingDockOpenFiles?.();
+  } catch {
+    // Ignore cleanup error.
+  }
+}
+
+function handleQuickSendEvent(ev) {
+  const profileId = ev?.profileId;
+  if (!profileId) return;
+  const cur = quickSendUiByProfileId.get(profileId) || {};
+  if (cur.clearTimer) {
+    clearTimeout(cur.clearTimer);
+    cur.clearTimer = null;
+  }
+  const task = ev?.task;
+  if (ev?.phase === "task" && task) {
+    const status = task.status || "queued";
+    const next = {
+      ...cur,
+      phase: status,
+      taskId: task.id || cur.taskId || "",
+      peerId: task.peerId || cur.peerId || `quick:${profileId}`,
+      routeLabel: ev.routeLabel || cur.routeLabel || "",
+      destDir: ev.destDir || cur.destDir || "",
+      transferredBytes: Number(task.transferredBytes || 0),
+      totalBytes: Number(task.totalBytes || 0),
+      speedBytesPerSec: Number(task.speedBytesPerSec || 0),
+      error: task.error || "",
+      clearTimer: null,
+    };
+    quickSendUiByProfileId.set(profileId, next);
+    updateQuickSendCardsInDom(profileId);
+    if (status === "done") {
+      const prof = findProfileById(profileId);
+      showToast(`已发送至「${prof?.name || "设备"}」下载目录`);
+      scheduleQuickSendClear(profileId, 4500);
+      void refreshFileTransferQueue();
+    } else if (status === "failed" || status === "canceled") {
+      if (status === "failed" && next.error) {
+        showToast(`发送失败: ${next.error}`, true);
+      }
+      scheduleQuickSendClear(profileId, 5500);
+      void refreshFileTransferQueue();
+    } else {
+      ensureQuickSendPollTimer();
+    }
+    return;
+  }
+
+  if (ev?.phase === "connecting" || ev?.phase === "resolving") {
+    quickSendUiByProfileId.set(profileId, {
+      ...cur,
+      phase: ev.phase,
+      routeLabel: ev.routeLabel || cur.routeLabel || "",
+      error: "",
+      clearTimer: null,
+    });
+    updateQuickSendCardsInDom(profileId);
+  }
+}
+
+async function pollQuickSendTasks() {
+  quickSendPollTimer = null;
+  const activeEntries = [...quickSendUiByProfileId.entries()].filter(([, st]) => isQuickSendStateActive(st));
+  if (activeEntries.length === 0) return;
+
+  try {
+    const tasks = (await appApi()?.ListFileTransfers?.()) || [];
+    const byId = new Map();
+    tasks.forEach((t) => {
+      if (t?.id) byId.set(t.id, t);
+    });
+
+    activeEntries.forEach(([profileId, st]) => {
+      if (!st.taskId) return;
+      const t = byId.get(st.taskId);
+      if (!t) return;
+      const changed =
+        t.status !== st.phase ||
+        Number(t.transferredBytes || 0) !== Number(st.transferredBytes || 0) ||
+        Number(t.totalBytes || 0) !== Number(st.totalBytes || 0) ||
+        Number(t.speedBytesPerSec || 0) !== Number(st.speedBytesPerSec || 0);
+      if (!changed) return;
+
+      handleQuickSendEvent({
+        profileId,
+        phase: "task",
+        routeLabel: st.routeLabel,
+        destDir: st.destDir,
+        task: t,
+      });
+    });
+  } catch {
+    // Ignore transient poll errors.
+  }
+
+  if ([...quickSendUiByProfileId.values()].some((st) => isQuickSendStateActive(st))) {
+    quickSendPollTimer = setTimeout(() => { void pollQuickSendTasks(); }, 250);
+  }
+}
+
+function ensureQuickSendPollTimer() {
+  if (quickSendPollTimer) return;
+  if ([...quickSendUiByProfileId.values()].some((st) => isQuickSendStateActive(st))) {
+    quickSendPollTimer = setTimeout(() => { void pollQuickSendTasks(); }, 250);
+  }
+}
+
+async function cancelQuickSendForProfile(profileId) {
+  const st = quickSendUiByProfileId.get(profileId);
+  if (!st?.taskId) return;
+  try {
+    await appApi()?.CancelFileTransfer?.(st.peerId || `quick:${profileId}`, st.taskId);
+  } catch (err) {
+    showToast(`取消发送失败: ${err?.message || err}`, true);
+  }
+}
+
+async function triggerQuickSendDrop(profileId, paths) {
+  if (!profileId || !Array.isArray(paths) || paths.length === 0) return;
+  const prof = findProfileById(profileId);
+  const card = document.querySelector(`.device-card[data-profile-id="${CSS.escape(profileId)}"]`);
+  if (card && card.dataset.canQuickDrop === "0") {
+    showToast(card.dataset.quickDropBlockReason || "当前设备不支持快速发送", true);
+    return;
+  }
+  const prev = quickSendUiByProfileId.get(profileId);
+  if (prev?.clearTimer) clearTimeout(prev.clearTimer);
+
+  quickSendUiByProfileId.set(profileId, {
+    phase: "connecting",
+    taskId: "",
+    peerId: `quick:${profileId}`,
+    routeLabel: "",
+    destDir: "",
+    transferredBytes: 0,
+    totalBytes: 0,
+    speedBytesPerSec: 0,
+    error: "",
+    clearTimer: null,
+  });
+  updateQuickSendCardsInDom(profileId);
+
+  try {
+    const res = await appApi().QuickSendFilesToProfile(profileId, paths);
+    if (res?.task) {
+      handleQuickSendEvent({
+        profileId,
+        phase: "task",
+        routeLabel: res.routeLabel || "",
+        destDir: res.destDir || "",
+        task: res.task,
+      });
+    }
+    void refreshFileTransferQueue();
+  } catch (err) {
+    const msg = err?.message || String(err) || "快速发送失败";
+    quickSendUiByProfileId.set(profileId, {
+      phase: "failed",
+      taskId: "",
+      peerId: `quick:${profileId}`,
+      routeLabel: "",
+      destDir: "",
+      transferredBytes: 0,
+      totalBytes: 0,
+      speedBytesPerSec: 0,
+      error: msg,
+      clearTimer: null,
+    });
+    updateQuickSendCardsInDom(profileId);
+    showToast(`${prof?.name ? `${prof.name} ` : ""}${msg}`, true);
+    scheduleQuickSendClear(profileId, 5500);
+  }
+}
+
 async function handleWailsOSFileDrop(ev) {
-  const paths = ev?.paths;
-  if (!Array.isArray(paths) || paths.length === 0) return;
+  const rawPaths = Array.isArray(ev?.paths) ? ev.paths : [];
+  const paths = rawPaths.map((p) => String(p || "").trim()).filter(Boolean);
+  clearQuickDropHoverAndScroll();
+  if (paths.length === 0) return;
+
+  const x = Number(ev?.x || 0);
+  const y = Number(ev?.y || 0);
+  const dpr = window.devicePixelRatio || 1;
+  const el = document.elementFromPoint(x, y) || (dpr > 1 ? document.elementFromPoint(x / dpr, y / dpr) : null);
+
+  if (isRemoteTabActive()) {
+    const card = el?.closest?.("#remoteHostList .device-card[data-profile-id]");
+    if (card?.dataset?.profileId) {
+      await triggerQuickSendDrop(card.dataset.profileId, paths);
+      return;
+    }
+    showToast("请将文件拖到具体设备卡片上松手发送", false);
+    return;
+  }
+
   if (fileAvailablePeers.length === 0) {
     showToast("当前没有活跃的远控连接，无法上传文件", true);
     return;
@@ -7742,10 +8356,6 @@ async function handleWailsOSFileDrop(ev) {
     switchTab("files");
   }
   let destDir = filePaneState.remote.path || filePaneState.remote.defaultDropDir || "";
-  const x = Number(ev?.x || 0);
-  const y = Number(ev?.y || 0);
-  const dpr = window.devicePixelRatio || 1;
-  const el = document.elementFromPoint(x, y) || (dpr > 1 ? document.elementFromPoint(x / dpr, y / dpr) : null);
   const hoveredDir = resolveHoveredDropFolder("remote", el);
   if (hoveredDir) {
     destDir = hoveredDir;
@@ -7980,11 +8590,73 @@ function wireFileTransferEvents() {
     if (!fileDragState) {
       ev.preventDefault();
     }
+    if (!isExternalFileDragEvent(ev)) return;
+    ev.dataTransfer.dropEffect = "copy";
+    quickDragClientX = ev.clientX;
+    quickDragClientY = ev.clientY;
+
+    const rawTarget = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
+    const navBtn = rawTarget?.closest?.('.nav-btn[data-tab="remote"], #navFilesBtn');
+    if (navBtn && !navBtn.classList.contains("hidden")) {
+      const targetTab = navBtn.dataset.tab;
+      const canSwitchFiles = targetTab !== "files" || fileAvailablePeers.length > 0;
+      if (canSwitchFiles) {
+        if (sidebarDragHoverBtn !== navBtn) {
+          clearSidebarDragHover();
+          sidebarDragHoverBtn = navBtn;
+          navBtn.classList.add("drag-tab-hover");
+          if (
+            (targetTab === "remote" && !isRemoteTabActive()) ||
+            (targetTab === "files" && !isFilesTabActive())
+          ) {
+            sidebarDragSwitchTimer = setTimeout(() => {
+              sidebarDragSwitchTimer = null;
+              if (sidebarDragHoverBtn === navBtn) {
+                switchTab(targetTab);
+                clearSidebarDragHover();
+              }
+            }, 260);
+          }
+        }
+        setQuickDropHoveredProfile("");
+        stopQuickDropAutoScroll();
+        return;
+      }
+    }
+    clearSidebarDragHover();
+
+    if (isRemoteTabActive()) {
+      updateHoveredCardAtPoint(ev.clientX, ev.clientY);
+      updateQuickDropAutoScroll(ev.clientY);
+    } else {
+      setQuickDropHoveredProfile("");
+      stopQuickDropAutoScroll();
+    }
+  });
+  window.addEventListener("dragleave", (ev) => {
+    if (!isExternalFileDragEvent(ev)) return;
+    if (!ev.relatedTarget || !document.documentElement.contains(ev.relatedTarget)) {
+      clearQuickDropHoverAndScroll();
+    }
   });
   window.addEventListener("drop", (ev) => {
+    const isExternal = isExternalFileDragEvent(ev);
     if (!fileDragState) {
       ev.preventDefault();
     }
+    if (isExternal && window.runtime?.CanResolveFilePaths?.()) {
+      const itemFiles = ev.dataTransfer?.items
+        ? [...ev.dataTransfer.items].map((it) => (it.kind === "file" ? it.getAsFile() : null)).filter(Boolean)
+        : [];
+      const rawFiles = itemFiles.length > 0 ? itemFiles : [...(ev.dataTransfer?.files || [])].filter(Boolean);
+      if (rawFiles.length > 0) {
+        window.runtime.ResolveFilePaths(Math.round(ev.clientX || 0), Math.round(ev.clientY || 0), rawFiles);
+      }
+    }
+    clearQuickDropHoverAndScroll();
+  });
+  window.addEventListener("blur", () => {
+    clearQuickDropHoverAndScroll();
   });
 
   document.getElementById("filePeerSelect")?.addEventListener("change", (ev) => {

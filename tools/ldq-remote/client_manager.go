@@ -1294,6 +1294,9 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == norm.ID {
 		a.standaloneFile.profile = norm
 	}
+	if qs := a.quickSendSessions[norm.ID]; qs != nil && !qs.closed {
+		qs.profile = norm
+	}
 	if spf := a.standalonePortForwards[norm.ID]; spf != nil && !spf.closed {
 		spf.profile = norm
 		liveHub = spf.fwdHub
@@ -1348,6 +1351,7 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 
 	var toClose []*activeClientSession
 	var toCloseFile *standaloneFileSession
+	var toCloseQuick []*quickSendFileSession
 	var toCloseForwards []*standalonePortForwardSession
 	var removed []RemoteHostProfile
 
@@ -1376,6 +1380,9 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 			toCloseFile = a.standaloneFile
 			a.standaloneFile = nil
 		}
+		if qs := a.detachQuickSendSessionLocked(p.ID); qs != nil {
+			toCloseQuick = append(toCloseQuick, qs)
+		}
 		if spf := a.detachStandalonePortForwardLocked(p.ID); spf != nil {
 			toCloseForwards = append(toCloseForwards, spf)
 		}
@@ -1390,6 +1397,9 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 	}
 	if toCloseFile != nil {
 		a.teardownStandaloneFileSession(toCloseFile)
+	}
+	for _, qs := range toCloseQuick {
+		a.teardownQuickSendSession(qs)
 	}
 	for _, spf := range toCloseForwards {
 		a.teardownStandalonePortForwardSession(spf)
@@ -1531,6 +1541,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 
 	var toClose *activeClientSession
 	var toCloseFile *standaloneFileSession
+	var toCloseQuick *quickSendFileSession
 	var toCloseForward *standalonePortForwardSession
 	var deletedTarget *RemoteHostProfile
 	stateDir := a.resolveClientStateDir()
@@ -1544,6 +1555,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		toCloseFile = a.standaloneFile
 		a.standaloneFile = nil
 	}
+	toCloseQuick = a.detachQuickSendSessionLocked(id)
 	toCloseForward = a.detachStandalonePortForwardLocked(id)
 	profiles, err := loadRemoteProfilesFromPath(profilesPath)
 	if err != nil {
@@ -1553,6 +1565,9 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		}
 		if toCloseFile != nil {
 			a.teardownStandaloneFileSession(toCloseFile)
+		}
+		if toCloseQuick != nil {
+			a.teardownQuickSendSession(toCloseQuick)
 		}
 		if toCloseForward != nil {
 			a.teardownStandalonePortForwardSession(toCloseForward)
@@ -1576,6 +1591,9 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		if toCloseFile != nil {
 			a.teardownStandaloneFileSession(toCloseFile)
 		}
+		if toCloseQuick != nil {
+			a.teardownQuickSendSession(toCloseQuick)
+		}
 		if toCloseForward != nil {
 			a.teardownStandalonePortForwardSession(toCloseForward)
 		}
@@ -1584,6 +1602,9 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 	a.clientMu.Unlock()
 	if toCloseFile != nil {
 		a.teardownStandaloneFileSession(toCloseFile)
+	}
+	if toCloseQuick != nil {
+		a.teardownQuickSendSession(toCloseQuick)
 	}
 	if toCloseForward != nil {
 		a.teardownStandalonePortForwardSession(toCloseForward)

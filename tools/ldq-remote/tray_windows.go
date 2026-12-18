@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -24,8 +25,9 @@ const (
 	wmContextMenu      = 0x007B
 	wmAppTrayCallback  = 0x8000 + 42
 	wmAppTrayQuit      = 0x8000 + 43
-	wmAppTrayUpdate    = 0x8000 + 44
-	wmAppTrayNotify    = 0x8000 + 45
+	wmAppTrayUpdate     = 0x8000 + 44
+	wmAppTrayNotify     = 0x8000 + 45
+	wmAppTrayVisibility = 0x8000 + 46
 	nimAdd             = 0x00000000
 	nimModify          = 0x00000001
 	nimDelete          = 0x00000002
@@ -47,9 +49,15 @@ const (
 	menuCmdRestartHost = 1002
 	menuCmdRestoreDisp = 1003
 	menuCmdQuit         = 1004
-	trayRetryTimerID    = 1
-	trayRetryIntervalMs = 800
-	trayMaxAutoRetries  = 15
+	trayRetryTimerID       = 1
+	trayRetryIntervalMs    = 800
+	trayMaxAutoRetries     = 15
+	trayDragPollTimerID    = 2
+	trayDragPollIntervalMs = 80
+	trayDragOpenDwell      = 220 * time.Millisecond
+	vkLButton              = 0x01
+	vkRButton              = 0x02
+	smSwapButton           = 23
 )
 
 var (
@@ -72,9 +80,12 @@ var (
 	procSetMenuDefaultItem   = user32TrayDLL.NewProc("SetMenuDefaultItem")
 	procTrackPopupMenu       = user32TrayDLL.NewProc("TrackPopupMenu")
 	procSetTimer             = user32TrayDLL.NewProc("SetTimer")
-	procKillTimer            = user32TrayDLL.NewProc("KillTimer")
-	procRegisterWindowMsgW   = user32TrayDLL.NewProc("RegisterWindowMessageW")
-	procShellNotifyIconW     = shell32TrayDLL.NewProc("Shell_NotifyIconW")
+	procKillTimer              = user32TrayDLL.NewProc("KillTimer")
+	procRegisterWindowMsgW     = user32TrayDLL.NewProc("RegisterWindowMessageW")
+	procGetAsyncKeyState       = user32TrayDLL.NewProc("GetAsyncKeyState")
+	procGetSystemMetricsTray   = user32TrayDLL.NewProc("GetSystemMetrics")
+	procShellNotifyIconW       = shell32TrayDLL.NewProc("Shell_NotifyIconW")
+	procShellNotifyIconGetRect = shell32TrayDLL.NewProc("Shell_NotifyIconGetRect")
 )
 
 type wndClassExW struct {
@@ -95,6 +106,75 @@ type wndClassExW struct {
 type point struct {
 	x int32
 	y int32
+}
+
+type rectW struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+type notifyIconIdentifierW struct {
+	cbSize   uint32
+	hWnd     windows.Handle
+	uID      uint32
+	guidItem windows.GUID
+}
+
+// trayDragHoverTracker distinguishes dragging an external item onto the hidden tray icon
+// from normal clicks/hovering directly inside the tray icon.
+type trayDragHoverTracker struct {
+	dragObservedOutside bool
+	hoverStart          time.Time
+	triggeredThisDrag   bool
+}
+
+func (tr *trayDragHoverTracker) Reset() {
+	tr.dragObservedOutside = false
+	tr.hoverStart = time.Time{}
+	tr.triggeredThisDrag = false
+}
+
+func (tr *trayDragHoverTracker) Step(
+	now time.Time,
+	primaryDown bool,
+	hasRect bool,
+	cursorX, cursorY int32,
+	rc rectW,
+) bool {
+	if !primaryDown {
+		tr.Reset()
+		return false
+	}
+	if tr.triggeredThisDrag {
+		return false
+	}
+	inside := hasRect &&
+		rc.right > rc.left &&
+		rc.bottom > rc.top &&
+		cursorX >= rc.left &&
+		cursorX < rc.right &&
+		cursorY >= rc.top &&
+		cursorY < rc.bottom
+	if !inside {
+		tr.dragObservedOutside = true
+		tr.hoverStart = time.Time{}
+		return false
+	}
+	if !tr.dragObservedOutside {
+		return false
+	}
+	if tr.hoverStart.IsZero() {
+		tr.hoverStart = now
+		return false
+	}
+	if now.Sub(tr.hoverStart) >= trayDragOpenDwell {
+		tr.triggeredThisDrag = true
+		tr.hoverStart = time.Time{}
+		return true
+	}
+	return false
 }
 
 type winMsg struct {
@@ -131,6 +211,7 @@ type TrayController struct {
 	iconStandby       windows.Handle
 	iconBalloon       windows.Handle
 	online            bool
+	windowVisible     bool
 	statusLabel       string
 	tip               string
 	stateSeq          uint64
@@ -140,6 +221,9 @@ type TrayController struct {
 	pendingNotifTitle string
 	pendingNotifBody  string
 	hasPendingNotif   bool
+	exePath           string
+	tbCache           taskbarButtonCache
+	dragHover         trayDragHoverTracker
 	callbacks         TrayCallbacks
 	taskbarMsg        uint32
 	doneCh            chan struct{}
@@ -149,11 +233,13 @@ type TrayController struct {
 
 func StartTray(cb TrayCallbacks) (*TrayController, error) {
 	tc := &TrayController{
-		statusLabel: "状态：检测中...",
-		tip:         "LDQ远程",
-		stateSeq:    1,
-		callbacks:   cb,
-		doneCh:      make(chan struct{}),
+		statusLabel:   "状态：检测中...",
+		tip:           "LDQ远程",
+		stateSeq:      1,
+		windowVisible: true,
+		exePath:       currentProcessExePath(),
+		callbacks:     cb,
+		doneCh:        make(chan struct{}),
 	}
 
 	readyCh := make(chan error, 1)
@@ -201,7 +287,23 @@ func (t *TrayController) UpdateState(st TrayState) {
 	if t == nil {
 		return
 	}
+	t.SetWindowVisible(st.WindowVisible)
 	t.UpdateStatus(st.Online, st.StatusLabel, st.Tooltip)
+}
+
+func (t *TrayController) SetWindowVisible(visible bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	changed := t.windowVisible != visible
+	t.windowVisible = visible
+	hwnd := t.hwnd
+	t.mu.Unlock()
+
+	if changed && hwnd != 0 && t.shellNotifyFn == nil {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmAppTrayVisibility, 0, 0)
+	}
 }
 
 func (t *TrayController) ShowNotification(title, body string) {
@@ -352,6 +454,14 @@ func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam
 			}
 			return 0
 		}
+		if wParam == trayDragPollTimerID {
+			t.handleTrayDragPollTimer(hwnd)
+			return 0
+		}
+
+	case wmAppTrayVisibility:
+		t.syncDragPollTimer(hwnd)
+		return 0
 
 	case wmAppTrayNotify:
 		t.applyBalloonNotification()
@@ -359,6 +469,7 @@ func (t *TrayController) handleWindowMsg(hwnd windows.Handle, msg uint32, wParam
 
 	case wmAppTrayQuit:
 		_, _, _ = procKillTimer.Call(uintptr(hwnd), trayRetryTimerID)
+		_, _, _ = procKillTimer.Call(uintptr(hwnd), trayDragPollTimerID)
 		t.applyNotifyIcon(nimDelete)
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return 0
@@ -451,6 +562,9 @@ func (t *TrayController) applyNotifyIcon(action uint32) {
 		t.mu.Unlock()
 		if !needTimer && t.shellNotifyFn == nil {
 			_, _, _ = procKillTimer.Call(uintptr(hwnd), trayRetryTimerID)
+		}
+		if t.shellNotifyFn == nil {
+			_, _, _ = procSetTimer.Call(uintptr(hwnd), trayDragPollTimerID, trayDragPollIntervalMs, 0)
 		}
 		return
 	}
@@ -554,6 +668,125 @@ func (t *TrayController) showContextMenu(hwnd windows.Handle) {
 	_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmNull, 0, 0)
 	if cmd != 0 {
 		t.dispatchMenuCommand(uint32(cmd))
+	}
+}
+
+func (t *TrayController) syncDragPollTimer(hwnd windows.Handle) {
+	if hwnd == 0 || t.shellNotifyFn != nil {
+		return
+	}
+	t.mu.RLock()
+	active := t.shellAdded
+	t.mu.RUnlock()
+	if active {
+		_, _, _ = procSetTimer.Call(uintptr(hwnd), trayDragPollTimerID, trayDragPollIntervalMs, 0)
+	} else {
+		_, _, _ = procKillTimer.Call(uintptr(hwnd), trayDragPollTimerID)
+	}
+}
+
+func primaryMouseButtonDown() bool {
+	vk := uintptr(vkLButton)
+	if swapped, _, _ := procGetSystemMetricsTray.Call(smSwapButton); swapped != 0 {
+		vk = vkRButton
+	}
+	state, _, _ := procGetAsyncKeyState.Call(vk)
+	return (uint16(state) & 0x8000) != 0
+}
+
+func queryTrayIconScreenRect(hwnd windows.Handle) (rectW, bool) {
+	if hwnd == 0 {
+		return rectW{}, false
+	}
+	var nii notifyIconIdentifierW
+	nii.cbSize = uint32(unsafe.Sizeof(nii))
+	nii.hWnd = hwnd
+	nii.uID = 1
+	var rc rectW
+	hr, _, _ := procShellNotifyIconGetRect.Call(uintptr(unsafe.Pointer(&nii)), uintptr(unsafe.Pointer(&rc)))
+	if int32(hr) != 0 {
+		return rectW{}, false
+	}
+	return rc, rc.right > rc.left && rc.bottom > rc.top
+}
+
+func (t *TrayController) resolveCachedTaskbarButtonRect(tbHwnd windows.Handle, now time.Time) (rectW, bool) {
+	t.mu.RLock()
+	cached := t.tbCache
+	exePath := t.exePath
+	t.mu.RUnlock()
+
+	if !cached.checkedAt.IsZero() && now.Sub(cached.checkedAt) < 400*time.Millisecond {
+		return cached.rect, cached.hasRect
+	}
+	rc, ok := queryTaskbarButtonRect(tbHwnd, exePath)
+	t.mu.Lock()
+	t.tbCache = taskbarButtonCache{
+		checkedAt: now,
+		rect:      rc,
+		hasRect:   ok,
+	}
+	t.mu.Unlock()
+	return rc, ok
+}
+
+func (t *TrayController) handleTrayDragPollTimer(hwnd windows.Handle) {
+	t.mu.RLock()
+	shouldPoll := t.shellAdded
+	hiddenToTray := !t.windowVisible
+	t.mu.RUnlock()
+	if !shouldPoll {
+		_, _, _ = procKillTimer.Call(uintptr(hwnd), trayDragPollTimerID)
+		return
+	}
+
+	now := time.Now()
+	primaryDown := primaryMouseButtonDown()
+	if !primaryDown {
+		t.mu.Lock()
+		t.dragHover.Reset()
+		t.mu.Unlock()
+		return
+	}
+
+	// Skip hover activation when the main window is already visible, unminimized, and foreground.
+	if !hiddenToTray {
+		mainHwnd := findOwnMainWindow(mainWindowTitle)
+		if mainHwnd != 0 && isWindowVisible(mainHwnd) && !isWindowIconic(mainHwnd) && getForegroundWindow() == mainHwnd {
+			t.mu.Lock()
+			t.dragHover.Reset()
+			t.mu.Unlock()
+			return
+		}
+	}
+
+	var pt point
+	var targetRc rectW
+	var hasTargetRect bool
+	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+		if trayRc, okTray := queryTrayIconScreenRect(hwnd); okTray &&
+			pt.x >= trayRc.left && pt.x < trayRc.right && pt.y >= trayRc.top && pt.y < trayRc.bottom {
+			targetRc = trayRc
+			hasTargetRect = true
+		} else if tbHwnd, inTB := cursorOverWindowsTaskbar(pt); inTB {
+			if btnRc, okBtn := t.resolveCachedTaskbarButtonRect(tbHwnd, now); okBtn {
+				targetRc = btnRc
+				hasTargetRect = true
+			}
+		}
+	}
+
+	t.mu.Lock()
+	var openCB func()
+	if t.shellAdded {
+		if t.dragHover.Step(now, true, hasTargetRect, pt.x, pt.y, targetRc) {
+			openCB = t.callbacks.OnOpen
+		}
+	}
+	t.mu.Unlock()
+
+	if openCB != nil {
+		go openCB()
 	}
 }
 

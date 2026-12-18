@@ -111,6 +111,8 @@ func (t *TrayController) UpdateState(st TrayState) {
 	}
 }
 
+func (t *TrayController) SetWindowVisible(_ bool) {}
+
 func (t *TrayController) ShowNotification(title, body string) {
 	if t == nil {
 		return
@@ -258,5 +260,31 @@ func ldqTrayDispatchAction(actionCode C.int, arg C.int) {
 		} else if cb.OnQuit != nil {
 			go cb.OnQuit()
 		}
+	}
+}
+
+//export ldqTrayDispatchOpenFiles
+func ldqTrayDispatchOpenFiles(cPaths *C.char) {
+	if cPaths == nil {
+		return
+	}
+	paths := parseDockOpenFilePayload(C.GoString(cPaths))
+	t := activeDarwinTray.Load()
+	if t == nil {
+		return
+	}
+	t.mu.RLock()
+	cb := t.callbacks
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed {
+		return
+	}
+	if len(paths) > 0 && cb.OnOpenFiles != nil {
+		go cb.OnOpenFiles(paths)
+		return
+	}
+	if cb.OnOpen != nil {
+		go cb.OnOpen()
 	}
 }

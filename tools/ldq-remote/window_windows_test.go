@@ -40,16 +40,19 @@ func TestHasMinimizedArg(t *testing.T) {
 }
 
 func TestIsExpectedMainWindow(t *testing.T) {
-	if !isExpectedMainWindow(1234, 1234, "winc_Form", mainWindowTitle, wincFormClassName, mainWindowTitle) {
-		t.Fatalf("expected matching pid/class/title to succeed")
+	if !isExpectedMainWindow(1234, 1234, wailsWindowClassName, mainWindowTitle, wailsWindowClassName, mainWindowTitle) {
+		t.Fatalf("expected matching pid/wailsWindow class/title to succeed")
 	}
-	if isExpectedMainWindow(1235, 1234, "winc_Form", mainWindowTitle, wincFormClassName, mainWindowTitle) {
+	if !isExpectedMainWindow(1234, 1234, wincFormClassName, mainWindowTitle, wincFormClassName, mainWindowTitle) {
+		t.Fatalf("expected matching pid/winc_Form class/title to succeed")
+	}
+	if isExpectedMainWindow(1235, 1234, wailsWindowClassName, mainWindowTitle, wailsWindowClassName, mainWindowTitle) {
 		t.Fatalf("expected mismatched pid to be rejected")
 	}
-	if isExpectedMainWindow(1234, 1234, "LdqRemoteTrayWindow", mainWindowTitle, wincFormClassName, mainWindowTitle) {
+	if isExpectedMainWindow(1234, 1234, "LdqRemoteTrayWindow", mainWindowTitle, wailsWindowClassName, mainWindowTitle) {
 		t.Fatalf("expected tray class window to be rejected")
 	}
-	if isExpectedMainWindow(1234, 1234, "winc_Form", "Other Window", wincFormClassName, mainWindowTitle) {
+	if isExpectedMainWindow(1234, 1234, wailsWindowClassName, "Other Window", wailsWindowClassName, mainWindowTitle) {
 		t.Fatalf("expected non-matching title to be rejected")
 	}
 }
@@ -110,6 +113,33 @@ func TestFindAndRestoreSyntheticWin32Window(t *testing.T) {
 	got := findWindowByProcessAndClassTitle(uint32(os.Getpid()), clsName, winName)
 	if got != hwnd {
 		t.Fatalf("findWindowByProcessAndClassTitle = 0x%X, want 0x%X", got, hwnd)
+	}
+
+	// Verify findOwnMainWindow locates Wails v2 "wailsWindow" class windows cleanly.
+	wailsClsPtr, _ := windows.UTF16PtrFromString(wailsWindowClassName)
+	wailsWinPtr, _ := windows.UTF16PtrFromString(mainWindowTitle)
+	wailsAtom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   cb,
+		hInstance:     hMod,
+		lpszClassName: wailsClsPtr,
+	})))
+	if wailsAtom != 0 {
+		wHwndRaw, _, _ := procCreateWindowExW.Call(
+			0,
+			uintptr(unsafe.Pointer(wailsClsPtr)),
+			uintptr(unsafe.Pointer(wailsWinPtr)),
+			wsPopup,
+			0, 0, 100, 80,
+			0, 0, uintptr(hMod), 0,
+		)
+		wHwnd := windows.Handle(wHwndRaw)
+		if wHwnd != 0 {
+			defer procDestroyWindow.Call(uintptr(wHwnd))
+			if found := findOwnMainWindow(mainWindowTitle); found != wHwnd {
+				t.Fatalf("findOwnMainWindow = 0x%X, want 0x%X", found, wHwnd)
+			}
+		}
 	}
 
 	// Verify minimized window is restored synchronously without calling AlwaysOnTop toggles.

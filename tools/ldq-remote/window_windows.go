@@ -14,12 +14,17 @@ import (
 )
 
 const (
-	wincFormClassName = "winc_Form"
+	wailsWindowClassName = "wailsWindow"
+	wincFormClassName    = "winc_Form"
 
 	swShow          = 5
 	swRestore       = 9
 	smRemoteSession = 0x1000
 	asfwAny  uint32 = 0xFFFFFFFF
+
+	hwndNoTopMost  = ^uintptr(1) // -2
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
 )
 
 var (
@@ -34,6 +39,7 @@ var (
 	procBringWindowToTop         = user32WinDLL.NewProc("BringWindowToTop")
 	procSetFocusWin              = user32WinDLL.NewProc("SetFocus")
 	procShowWindowWin            = user32WinDLL.NewProc("ShowWindow")
+	procSetWindowPosWin          = user32WinDLL.NewProc("SetWindowPos")
 	procIsWindowWin              = user32WinDLL.NewProc("IsWindow")
 	procIsWindowVisibleWin       = user32WinDLL.NewProc("IsWindowVisible")
 	procIsIconicWin              = user32WinDLL.NewProc("IsIconic")
@@ -133,7 +139,11 @@ func findWindowByClassAndTitle(className, windowName string) windows.Handle {
 }
 
 func findOwnMainWindow(title string) windows.Handle {
-	return findWindowByProcessAndClassTitle(uint32(os.Getpid()), wincFormClassName, title)
+	pid := uint32(os.Getpid())
+	if hw := findWindowByProcessAndClassTitle(pid, wailsWindowClassName, title); hw != 0 {
+		return hw
+	}
+	return findWindowByProcessAndClassTitle(pid, wincFormClassName, title)
 }
 
 func findWindowByProcessAndClassTitle(targetPID uint32, targetClass, targetTitle string) windows.Handle {
@@ -269,6 +279,21 @@ func bringWindowToForeground(hwnd windows.Handle) bool {
 	_, _, _ = procBringWindowToTop.Call(uintptr(hwnd))
 	_, _, _ = procSetForegroundWindowWin.Call(uintptr(hwnd))
 	_, _, _ = procSetFocusWin.Call(uintptr(hwnd))
+	if getForegroundWindow() == hwnd {
+		return true
+	}
+
+	// Fallback when another process (e.g. Explorer during OLE DoDragDrop) holds foreground lock:
+	// momentarily pulse HWND_TOPMOST -> HWND_NOTOPMOST so the window rises above Explorer.
+	_, _, _ = procSetWindowPosWin.Call(
+		uintptr(hwnd), hwndTopmost, 0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoActivate|swpShowWindow,
+	)
+	_, _, _ = procSetWindowPosWin.Call(
+		uintptr(hwnd), hwndNoTopMost, 0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoActivate|swpShowWindow,
+	)
+	_, _, _ = procBringWindowToTop.Call(uintptr(hwnd))
 	return getForegroundWindow() == hwnd
 }
 

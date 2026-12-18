@@ -20,6 +20,7 @@ const (
 	holderDesktop sharedTunnelHolder = 1 << iota
 	holderFile
 	holderPortForward
+	holderQuickSend
 )
 
 type sharedTunnelSlot struct {
@@ -372,6 +373,7 @@ func (a *App) adoptSessionIntoSharedPool(
 		oldSlot      *sharedTunnelSlot
 		migratePF    *standalonePortForwardSession
 		migrateFile  *standaloneFileSession
+		migrateQuick *quickSendFileSession
 		fileDispName string
 	)
 	a.clientMu.Lock()
@@ -409,9 +411,15 @@ func (a *App) adoptSessionIntoSharedPool(
 		a.standaloneFile.tunnelCancel = nil
 		a.standaloneFile.profile = profile
 		migrateFile = a.standaloneFile
-		fileDispName = strings.TrimSpace(profile.Name)
-		if fileDispName == "" {
-			fileDispName = firstNonEmptyStr(strings.TrimSpace(profile.TunnelRoom), "被控设备")
+		fileDispName = formatProfileDisplayName(profile)
+	}
+	if qs := a.quickSendSessions[profileID]; qs != nil && !qs.closed {
+		qs.sess = sess
+		qs.tunnelCtx = tCtx
+		qs.profile = profile
+		if migrateFile == nil {
+			migrateQuick = qs
+			fileDispName = formatProfileDisplayName(profile)
 		}
 	}
 	a.clientMu.Unlock()
@@ -423,6 +431,9 @@ func (a *App) adoptSessionIntoSharedPool(
 	if migrateFile != nil && migrateFile.fileHub != nil {
 		sess.SetFileHub(migrateFile.fileHub)
 		migrateFile.fileHub.AttachConn(sess.QUICConn(), "file:"+profileID, fileDispName)
+	} else if migrateQuick != nil && migrateQuick.fileHub != nil {
+		sess.SetFileHub(migrateQuick.fileHub)
+		migrateQuick.fileHub.AttachConn(sess.QUICConn(), "quick:"+profileID, fileDispName)
 	}
 
 	var oldSessCancel context.CancelFunc
@@ -688,6 +699,8 @@ func (a *App) upgradeSharedTunnelToP2P(slot *sharedTunnelSlot, recRoute, recAddr
 	var fileHub *tunnel.FileHub
 	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == slot.profileID {
 		fileHub = a.standaloneFile.fileHub
+	} else if qs := a.quickSendSessions[slot.profileID]; qs != nil && !qs.closed {
+		fileHub = qs.fileHub
 	}
 	a.clientMu.Unlock()
 
@@ -711,6 +724,7 @@ func (a *App) upgradeSharedTunnelToP2P(slot *sharedTunnelSlot, recRoute, recAddr
 	var (
 		migratePF    *standalonePortForwardSession
 		migrateFile  *standaloneFileSession
+		migrateQuick *quickSendFileSession
 		fileDispName string
 	)
 	a.clientMu.Lock()
@@ -738,9 +752,14 @@ func (a *App) upgradeSharedTunnelToP2P(slot *sharedTunnelSlot, recRoute, recAddr
 		a.standaloneFile.tunnelCtx = nextCtx
 		a.standaloneFile.tunnelCancel = nil
 		migrateFile = a.standaloneFile
-		fileDispName = strings.TrimSpace(enriched.Name)
-		if fileDispName == "" {
-			fileDispName = firstNonEmptyStr(strings.TrimSpace(enriched.TunnelRoom), "被控设备")
+		fileDispName = formatProfileDisplayName(enriched)
+	}
+	if qs := a.quickSendSessions[slot.profileID]; qs != nil && !qs.closed {
+		qs.sess = nextSess
+		qs.tunnelCtx = nextCtx
+		if migrateFile == nil {
+			migrateQuick = qs
+			fileDispName = formatProfileDisplayName(enriched)
 		}
 	}
 	a.clientMu.Unlock()
@@ -753,6 +772,9 @@ func (a *App) upgradeSharedTunnelToP2P(slot *sharedTunnelSlot, recRoute, recAddr
 	if migrateFile != nil && migrateFile.fileHub != nil {
 		nextSess.SetFileHub(migrateFile.fileHub)
 		migrateFile.fileHub.AttachConn(nextSess.QUICConn(), "file:"+slot.profileID, fileDispName)
+	} else if migrateQuick != nil && migrateQuick.fileHub != nil {
+		nextSess.SetFileHub(migrateQuick.fileHub)
+		migrateQuick.fileHub.AttachConn(nextSess.QUICConn(), "quick:"+slot.profileID, fileDispName)
 	}
 	if oldCancel != nil {
 		oldCancel()

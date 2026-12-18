@@ -110,6 +110,19 @@
             <div id="activePortForwardList" class="active-pf-list"></div>
           </div>
 
+          <div id="dockPendingFilesBanner" class="card dock-pending-banner hidden">
+            <div class="dock-pending-main">
+              <span class="dock-pending-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+              </span>
+              <div class="dock-pending-text">
+                <div id="dockPendingFilesTitle" class="dock-pending-title"></div>
+                <div id="dockPendingFilesSub" class="dock-pending-sub muted"></div>
+              </div>
+            </div>
+            <button id="cancelDockPendingFilesBtn" type="button" class="btn btn-xs btn-outline">取消</button>
+          </div>
+
           <div class="card form-section clients-card">
             <div id="remoteHostList" class="client-list"></div>
           </div>

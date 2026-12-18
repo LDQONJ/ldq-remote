@@ -124,6 +124,7 @@ type App struct {
 	activeClients              map[string]*activeClientSession
 	focusedSessionID           string
 	standaloneFile             *standaloneFileSession
+	quickSendSessions          map[string]*quickSendFileSession
 	standalonePortForwards     map[string]*standalonePortForwardSession
 	standalonePortForwardOrder []string
 	sharedTunnels              map[string]*sharedTunnelSlot
@@ -167,9 +168,11 @@ type App struct {
 	updateExecPortable  func(string, string) error
 	uninstallExec       func(bool) error
 
-	fileHelperMu    sync.Mutex
-	iconExtractor   *winShellIconCache
-	remoteFileEdits *remoteFileEditManager
+	fileHelperMu         sync.Mutex
+	iconExtractor        *winShellIconCache
+	remoteFileEdits      *remoteFileEditManager
+	dockOpenMu           sync.Mutex
+	pendingDockOpenFiles []string
 
 	uiMu               sync.Mutex
 	uiPrefsLoaded      bool
@@ -210,6 +213,9 @@ func NewApp() *App {
 
 func (a *App) setWindowVisible(visible bool) {
 	prev := a.windowVisible.Swap(visible)
+	if a.tray != nil {
+		a.tray.SetWindowVisible(visible)
+	}
 	if prev != visible && a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "ldq:visibility", visible)
 	}
@@ -235,12 +241,14 @@ func (a *App) startup(ctx context.Context) {
 		OnToggleServiceAutostart: a.toggleServiceAutostartFromTray,
 		OnOpenLogFolder:          func() { _ = a.OpenLogFolder() },
 		OnOpenDevicesTab:         a.openDevicesTabFromTray,
+		OnOpenFiles:              a.onTrayOpenFiles,
 		OnFocusViewer:            func() { _ = a.FocusActiveRemoteViewer() },
 		OnQuit:                   a.QuitApp,
 		OnQuitAll:                a.QuitAll,
 	})
 	if err == nil {
 		a.tray = tray
+		a.tray.SetWindowVisible(a.windowVisible.Load())
 	}
 	if ec, ecErr := startExtendCascadeController(a); ecErr == nil {
 		a.extendCascade = ec
@@ -369,6 +377,7 @@ func (a *App) shutdown(_ context.Context) {
 	}
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
+	a.teardownAllQuickSendSessions()
 	_, _ = a.StopAllStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {
@@ -445,6 +454,40 @@ func (a *App) openDevicesTabFromTray() {
 	}
 }
 
+func (a *App) onTrayOpenFiles(paths []string) {
+	cleaned := normalizeDockOpenPaths(paths)
+	a.ShowWindow()
+	if len(cleaned) == 0 {
+		return
+	}
+	a.dockOpenMu.Lock()
+	a.pendingDockOpenFiles = cleaned
+	a.dockOpenMu.Unlock()
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "ldq:switch_tab", "remote")
+		runtime.EventsEmit(a.ctx, "ldq:dock-open-files", append([]string(nil), cleaned...))
+	}
+}
+
+// ConsumePendingDockOpenFiles returns and clears files dropped onto the macOS Dock icon before UI bootstrap.
+func (a *App) ConsumePendingDockOpenFiles() []string {
+	a.dockOpenMu.Lock()
+	defer a.dockOpenMu.Unlock()
+	if len(a.pendingDockOpenFiles) == 0 {
+		return nil
+	}
+	out := append([]string(nil), a.pendingDockOpenFiles...)
+	a.pendingDockOpenFiles = nil
+	return out
+}
+
+// ClearPendingDockOpenFiles discards any buffered macOS Dock dropped paths once handled or canceled in UI.
+func (a *App) ClearPendingDockOpenFiles() {
+	a.dockOpenMu.Lock()
+	a.pendingDockOpenFiles = nil
+	a.dockOpenMu.Unlock()
+}
+
 func (a *App) controlServiceFromTray(action string) {
 	if _, err := a.ControlService(action); err != nil {
 		a.emitTrayToast(fmt.Sprintf("操作失败：%v", err), true)
@@ -511,6 +554,7 @@ func (a *App) QuitApp() {
 	}
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
+	a.teardownAllQuickSendSessions()
 	_, _ = a.StopAllStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {

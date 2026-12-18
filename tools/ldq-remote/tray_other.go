@@ -12,6 +12,8 @@ func (t *TrayController) UpdateStatus(_ bool, _, _ string) {}
 
 func (t *TrayController) UpdateState(_ TrayState) {}
 
+func (t *TrayController) SetWindowVisible(_ bool) {}
+
 func (t *TrayController) ShowNotification(_, _ string) {}
 
 func (t *TrayController) Close() {}
