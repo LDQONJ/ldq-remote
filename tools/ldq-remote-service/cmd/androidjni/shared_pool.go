@@ -33,9 +33,10 @@ type jniSharedSlot struct {
 }
 
 type jniReadyRoomInfo struct {
-	Route       string `json:"route,omitempty"`
-	ModeLabel   string `json:"modeLabel,omitempty"`
-	IdleStandby bool   `json:"idleStandby,omitempty"`
+	Route       string  `json:"route,omitempty"`
+	ModeLabel   string  `json:"modeLabel,omitempty"`
+	IdleStandby bool    `json:"idleStandby,omitempty"`
+	RttMs       float64 `json:"rttMs,omitempty"`
 }
 
 var (
@@ -43,11 +44,6 @@ var (
 	sharedSlots  = make(map[string]*jniSharedSlot)
 	handleLeases = make(map[int64]*jniHandleLease)
 )
-
-func isJNIRelayRouteKind(kind string) bool {
-	k := strings.ToLower(strings.TrimSpace(kind))
-	return k == "relay" || strings.HasPrefix(k, "relay-")
-}
 
 func normalizeJNIMode(mode string) string {
 	m := strings.ToLower(strings.TrimSpace(mode))
@@ -160,7 +156,7 @@ func findActiveSessionForRoom(room string) *tunnel.ClientSession {
 
 func tryReuseSharedSlot(req jniStartRequest) (int64, *tunnel.ClientSession, bool) {
 	roomKey := strings.TrimSpace(req.Room)
-	if roomKey == "" || strings.TrimSpace(req.PreferredRoute) != "" || strings.TrimSpace(req.PreferredAddr) != "" {
+	if roomKey == "" {
 		return 0, nil, false
 	}
 
@@ -176,7 +172,8 @@ func tryReuseSharedSlot(req jniStartRequest) (int64, *tunnel.ClientSession, bool
 		return 0, nil, false
 	}
 	st := sess.Status()
-	if !st.Connected || st.HostUpdating || st.SessionEndedReason != "" {
+	if !st.Connected || st.HostUpdating || st.SessionEndedReason != "" ||
+		!matchesJNIReuseRoutePreference(req.PreferredRoute, req.PreferredAddr, st) {
 		sharedPoolMu.Unlock()
 		return 0, nil, false
 	}
@@ -427,6 +424,7 @@ func listReadySharedRooms() map[string]jniReadyRoomInfo {
 			Route:       st.ActiveRoute,
 			ModeLabel:   st.ModeLabel,
 			IdleStandby: st.IdleStandby,
+			RttMs:       extractJNILiveRttMs(st),
 		}
 	}
 	return out

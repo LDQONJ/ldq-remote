@@ -1189,4 +1189,44 @@ class TunnelClientManagerTest {
     assertTrue(capturedPairJson.contains("\"serverToken\":\"fallback-tok\""))
     assertEquals("已连接信令服务器，但未找到匹配该配对码的设备", res.exceptionOrNull()?.message)
   }
+
+  @Test
+  fun parsesReadySharedRoomsAndMergesStandbyLatencyIntoHostStatuses() {
+    val ready = TunnelClientManager.parseReadySharedRoomsResponse(
+      """
+      {
+        "mac-room":{"route":"p2p-v4","modeLabel":"P2P v4","idleStandby":true,"rttMs":1.4},
+        "lan-room":{"route":"lan-v4","modeLabel":"LAN v4","idleStandby":true,"rttMs":0.8},
+        "relay-room":{"route":"relay-v4","modeLabel":"Relay v4","idleStandby":true,"rttMs":48.2}
+      }
+      """.trimIndent(),
+    )
+    assertEquals(3, ready.size)
+    assertEquals(1.4, ready["mac-room"]!!.rttMs, 0.001)
+    assertTrue(ready["mac-room"]!!.idleStandby)
+
+    val pMac = ConnectionProfile(id = "id-mac", name = "Mac", host = "1.2.3.4", tunnelRoom = "mac-room")
+    val pLan = ConnectionProfile(id = "id-lan", name = "LAN", host = "192.168.1.9", tunnelRoom = "lan-room")
+    val pRelay = ConnectionProfile(id = "id-rel", name = "Win", host = "2.3.4.5", tunnelRoom = "relay-room")
+
+    val merged = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+      statuses = mapOf(
+        // Online p2pOnly peer whose UDP probe could not measure direct RTT (latencyMs=0).
+        pMac.id to HostProbeStatus(profileId = pMac.id, online = true, probed = true, latencyMs = 0L, probeRoute = "p2p", hostOs = "darwin"),
+        // Relay slot should not overwrite an already-probed direct LAN RTT.
+        pRelay.id to HostProbeStatus(profileId = pRelay.id, online = true, probed = true, latencyMs = 5L, probeRoute = "lan"),
+      ),
+      profiles = listOf(pMac, pLan, pRelay),
+      readyRooms = ready,
+    )
+
+    assertEquals(1L, merged[pMac.id]?.latencyMs)
+    assertEquals("p2p", merged[pMac.id]?.probeRoute)
+    assertEquals("darwin", merged[pMac.id]?.hostOs)
+    assertTrue(merged[pLan.id]?.online == true)
+    assertEquals(1L, merged[pLan.id]?.latencyMs)
+    assertEquals("lan", merged[pLan.id]?.probeRoute)
+    assertEquals(5L, merged[pRelay.id]?.latencyMs)
+    assertEquals("lan", merged[pRelay.id]?.probeRoute)
+  }
 }

@@ -5361,10 +5361,6 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	seq := 200
 	passes := 3
 	sends := 0
-	paceBurst := 4
-	if plan.Action == "easy_sym" {
-		paceBurst = 3
-	}
 	for pass := 0; pass < passes; pass++ {
 		if slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch {
 			return
@@ -5372,7 +5368,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		if isPairing && !h.pairing.HasActiveSession() {
 			return
 		}
-		pacer := newPunchBurstPacer(paceBurst, 1*time.Millisecond)
+		pacer := newPunchBurstPacer(2, 2*time.Millisecond)
 		for _, port := range ports {
 			if sends%16 == 0 && (slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch) {
 				return
@@ -5404,7 +5400,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 			}
 		}
 		if pass+1 < passes {
-			if !sleepWithContext(slotCtx, 90*time.Millisecond) {
+			if !sleepWithContext(slotCtx, 180*time.Millisecond) {
 				return
 			}
 		}

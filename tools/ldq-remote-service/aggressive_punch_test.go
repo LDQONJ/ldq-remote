@@ -3533,3 +3533,54 @@ func TestHostPoolMultiEgressLargeBudgetRandomCoverage(t *testing.T) {
 		t.Fatalf("expected 2*1280=2560 scan addrs for 2-egress host_pool, got %d", len(addrs))
 	}
 }
+
+func TestIdleStandbySoftensMultiEgressAggressivePunch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	var plans []AggressivePunchPlan
+	_, _ = orchestrateAggressivePunchV4(ctx, aggressiveOrchestratorConfig{
+		BindIP:         "127.0.0.1",
+		Room:           "idle-soft-punch",
+		ClientFP:       strings.Repeat("A", 64),
+		ExpectedHostFP: strings.Repeat("B", 64),
+		PunchSecret:    "idle-soft-sec",
+		PunchID:        "pid-idle-soft",
+		DirectV4Targets: []*net.UDPAddr{
+			{IP: net.IPv4(127, 0, 0, 1), Port: 41001},
+		},
+		NoUsableRelay: true,
+		IdleStandby:   true,
+		ClientNAT: NATDetectionResult{
+			Kind:     NATCone,
+			PublicIP: "127.0.0.1",
+			BasePort: 42000,
+		},
+		STUNSpecs: []string{},
+		GetHostNAT: func() NATDetectionResult {
+			return NATDetectionResult{
+				Kind:     NATHardSym,
+				PublicIP: "127.0.0.1",
+				BasePort: 41001,
+			}
+		},
+		SendPunchCoordWithLocalAddrs: func(plan AggressivePunchPlan, _ []string, _ bool) {
+			mu.Lock()
+			plans = append(plans, plan)
+			mu.Unlock()
+		},
+	})
+
+	mu.Lock()
+	got := append([]AggressivePunchPlan(nil), plans...)
+	mu.Unlock()
+	if len(got) < 1 || len(got) > 2 {
+		t.Fatalf("expected IdleStandby to execute at most 2 moderated host_pool rounds, got %d (%+v)", len(got), got)
+	}
+	for i, pl := range got {
+		if pl.Action != "host_pool" || pl.PortSpan != 160 {
+			t.Fatalf("round %d expected moderated IdleStandby host_pool PortSpan=160, got %+v", i+1, pl)
+		}
+	}
+}

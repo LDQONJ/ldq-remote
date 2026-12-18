@@ -5,6 +5,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
@@ -15,6 +19,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -33,11 +41,16 @@ class IdleTunnelPrewarmScheduler(
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val delayFn: suspend (Long) -> Unit = { delay(it) },
   private val isScreenInteractive: () -> Boolean = { true },
+  private val onRoomReady: () -> Unit = {},
   private val breatherMs: Long = 500L,
   private val maxTotalTimeoutMs: Int = 18_000,
 ) {
   companion object {
     private const val TAG = "IdleTunnelPrewarm"
+
+    const val PREMATURE_DROP_WINDOW_MS = 90_000L
+    const val MIN_SUSTAINED_OFFLINE_RESET_MS = 120_000L
+    private const val LOCAL_NETWORK_FLAP_GUARD_MS = 180_000L
 
     fun backoffMsForFailures(failCount: Int): Long = when {
       failCount <= 1 -> 30_000L
@@ -59,6 +72,9 @@ class IdleTunnelPrewarmScheduler(
     var failCount: Int = 0,
     var nextRetryAtMs: Long = 0L,
     var lastOnline: Boolean = false,
+    var offlineSinceMs: Long = 0L,
+    var lastDialSuccessAtMs: Long = 0L,
+    var wasReadyInPool: Boolean = false,
   )
 
   private val lock = Any()
@@ -67,6 +83,7 @@ class IdleTunnelPrewarmScheduler(
   private val latestProfiles = HashMap<String, ConnectionProfile>()
   private val latestStatuses = HashMap<String, HostProbeStatus>()
   private var latestIdentityDir: String = ""
+  private var lastLocalNetworkLostAtMs: Long = 0L
   private var workerJob: Job? = null
 
   fun onHostStatusesUpdated(
@@ -113,14 +130,27 @@ class IdleTunnelPrewarmScheduler(
         state.lastOnline = isOnline
 
         if (!isOnline) {
-          state.failCount = 0
-          state.nextRetryAtMs = 0L
+          if (state.offlineSinceMs == 0L) {
+            state.offlineSinceMs = nowMs
+          }
+          state.wasReadyInPool = false
+          val localFlapping = lastLocalNetworkLostAtMs > 0L && (nowMs - lastLocalNetworkLostAtMs) < LOCAL_NETWORK_FLAP_GUARD_MS
+          val sustainedOffline = state.offlineSinceMs > 0L && (nowMs - state.offlineSinceMs) >= MIN_SUSTAINED_OFFLINE_RESET_MS
+          if (!localFlapping && (state.failCount <= 1 || sustainedOffline)) {
+            state.failCount = 0
+            state.nextRetryAtMs = 0L
+          }
           queuedIds.remove(p.id)
           continue
         }
+        val offlineDurationMs = if (state.offlineSinceMs > 0L) (nowMs - state.offlineSinceMs).coerceAtLeast(0L) else 0L
+        state.offlineSinceMs = 0L
         if (!wasOnline) {
-          state.failCount = 0
-          state.nextRetryAtMs = 0L
+          val localFlapping = lastLocalNetworkLostAtMs > 0L && (nowMs - lastLocalNetworkLostAtMs) < LOCAL_NETWORK_FLAP_GUARD_MS
+          if (!localFlapping && (state.failCount <= 1 || offlineDurationMs >= MIN_SUSTAINED_OFFLINE_RESET_MS)) {
+            state.failCount = 0
+            state.nextRetryAtMs = 0L
+          }
         }
         if (!isProfileEligible(p, st)) {
           queuedIds.remove(p.id)
@@ -158,6 +188,15 @@ class IdleTunnelPrewarmScheduler(
     if (room.isNotBlank()) {
       tunnelManager.closeSharedRoom(room)
     }
+  }
+
+  fun onLocalNetworkLost() {
+    val nowMs = clockMs()
+    synchronized(lock) {
+      lastLocalNetworkLostAtMs = nowMs
+      queuedIds.clear()
+    }
+    tunnelManager.closeStandbyTunnels()
   }
 
   fun onScreenOff() {
@@ -201,10 +240,13 @@ class IdleTunnelPrewarmScheduler(
 
       val readyRooms = tunnelManager.listReadySharedRooms()
       if (profile.tunnelRoom.trim() in readyRooms) {
+        val nowReadyMs = clockMs()
         synchronized(lock) {
           backoffByProfileId[profile.id]?.apply {
-            failCount = 0
-            nextRetryAtMs = 0L
+            if (lastDialSuccessAtMs <= 0L || (nowReadyMs - lastDialSuccessAtMs) >= PREMATURE_DROP_WINDOW_MS) {
+              failCount = 0
+              nextRetryAtMs = 0L
+            }
           }
         }
         continue
@@ -213,6 +255,13 @@ class IdleTunnelPrewarmScheduler(
       val nowMs = clockMs()
       val inBackoff = synchronized(lock) {
         val st = backoffByProfileId[profile.id]
+        if (st != null && st.wasReadyInPool) {
+          st.wasReadyInPool = false
+          if (st.lastDialSuccessAtMs > 0L && (nowMs - st.lastDialSuccessAtMs) < PREMATURE_DROP_WINDOW_MS) {
+            st.failCount += 1
+            st.nextRetryAtMs = nowMs + backoffMsForFailures(st.failCount)
+          }
+        }
         st != null && st.nextRetryAtMs > 0L && nowMs < st.nextRetryAtMs
       }
       if (inBackoff) continue
@@ -225,16 +274,18 @@ class IdleTunnelPrewarmScheduler(
         idleStandby = true,
       )
       if (res.isSuccess) {
+        val okAt = clockMs()
         synchronized(lock) {
-          backoffByProfileId[profile.id]?.apply {
-            failCount = 0
-            nextRetryAtMs = 0L
+          backoffByProfileId.getOrPut(profile.id) { BackoffState(lastOnline = true) }.apply {
+            lastDialSuccessAtMs = okAt
+            wasReadyInPool = true
           }
         }
         runCatching {
           val started = res.getOrNull()
           Log.i(TAG, "Idle prewarm ready: profile=${profile.id} route=${started?.activeRoute} addr=${started?.activeAddr}")
         }
+        runCatching { onRoomReady() }
       } else {
         val errMsg = res.exceptionOrNull()?.message.orEmpty()
         // If preempted by foreground connect, don't count as failure.
@@ -242,6 +293,7 @@ class IdleTunnelPrewarmScheduler(
           val failAt = clockMs()
           synchronized(lock) {
             val st = backoffByProfileId.getOrPut(profile.id) { BackoffState(lastOnline = true) }
+            st.wasReadyInPool = false
             st.failCount += 1
             st.nextRetryAtMs = failAt + backoffMsForFailures(st.failCount)
           }
@@ -259,6 +311,8 @@ object IdleTunnelPrewarmer {
   private val receiverLock = Any()
   @Volatile private var receiverRegistered = false
   @Volatile private var appContextRef: Context? = null
+  private val _readySeq = MutableStateFlow(0L)
+  val readySeq: StateFlow<Long> = _readySeq.asStateFlow()
 
   private val scheduler = IdleTunnelPrewarmScheduler(
     isScreenInteractive = {
@@ -272,7 +326,8 @@ object IdleTunnelPrewarmer {
           (pm?.isInteractive != false) && (km?.isKeyguardLocked != true)
         }.getOrDefault(true)
       }
-    }
+    },
+    onRoomReady = { _readySeq.update { it + 1L } },
   )
 
   private fun ensureScreenOffReceiver(context: Context) {
@@ -288,6 +343,17 @@ object IdleTunnelPrewarmer {
             onScreenOff()
           }
         }
+      }
+      runCatching {
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val req = NetworkRequest.Builder()
+          .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          .build()
+        cm?.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+          override fun onLost(network: Network) {
+            scheduler.onLocalNetworkLost()
+          }
+        })
       }
       runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -312,6 +378,10 @@ object IdleTunnelPrewarmer {
 
   fun onRoomInvalidated(room: String, profileId: String = "") {
     scheduler.onRoomInvalidated(room, profileId)
+  }
+
+  fun onLocalNetworkLost() {
+    scheduler.onLocalNetworkLost()
   }
 
   fun onScreenOff() {

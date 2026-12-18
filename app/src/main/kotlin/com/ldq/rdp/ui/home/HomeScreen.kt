@@ -306,6 +306,7 @@ fun HomeScreen(
   val standalonePortForwardMap by StandalonePortForwardManager.sessions.collectAsStateWithLifecycle()
   val androidHostState by AndroidHostCoordinator.uiState.collectAsStateWithLifecycle()
   val hostProfileSyncSeq by AndroidHostCoordinator.profileSyncSeq.collectAsStateWithLifecycle()
+  val prewarmReadySeq by com.ldq.rdp.tunnel.IdleTunnelPrewarmer.readySeq.collectAsStateWithLifecycle()
   val unifiedVm = remember(
     profiles,
     hostStatuses,
@@ -465,6 +466,26 @@ fun HomeScreen(
     }
   }
 
+  fun syncReadySharedRoomStatuses() {
+    val snapshotProfiles = profiles
+    if (snapshotProfiles.isEmpty()) return
+    coroutineScope.launch {
+      val readyRooms = withContext(Dispatchers.IO) {
+        TunnelClientManager().listReadySharedRoomsDetailed()
+      }
+      if (readyRooms.isEmpty()) return@launch
+      val validIds = profiles.map { it.id }.toSet()
+      val merged = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+        statuses = hostStatuses.filterKeys { it in validIds },
+        profiles = profiles,
+        readyRooms = readyRooms,
+      )
+      if (merged != hostStatuses) {
+        hostStatuses = merged
+      }
+    }
+  }
+
   fun triggerProbeAndWallpaperSync(
     targetProfiles: List<ConnectionProfile>,
     forceImmediate: Boolean = false,
@@ -490,16 +511,19 @@ fun HomeScreen(
       targetIds.forEach { id -> put(id, (this[id] ?: 0) + 1) }
     }
     coroutineScope.launch {
-      val snapshotMap = try {
+      val (snapshotMap, readyRooms) = try {
         withTimeoutOrNull(5_000L) {
           withContext(Dispatchers.IO) {
-            TunnelClientManager().probeHosts(
+            val tm = TunnelClientManager()
+            val probed = tm.probeHosts(
               profiles = targetProfiles,
               identityDir = tunnelIdentityDir,
               forceOverlayScan = forceImmediate || userPullRefresh,
             ).getOrElse { emptyMap() }
+            val ready = tm.listReadySharedRoomsDetailed()
+            probed to ready
           }
-        }.orEmpty()
+        } ?: (emptyMap<String, HostProbeStatus>() to emptyMap())
       } finally {
         withContext(NonCancellable) {
           probingProfileCounts = buildMap {
@@ -573,11 +597,15 @@ fun HomeScreen(
         if (remainingSnapshotMap.isNotEmpty()) {
           val validIds = profiles.map { it.id }.toSet()
           val fpSnapshot = localFingerprint
-          val nextStatuses = (hostStatuses + remainingSnapshotMap).filterKeys { it in validIds }
-          hostStatuses = nextStatuses
+          val mergedStatuses = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+            statuses = (hostStatuses + remainingSnapshotMap).filterKeys { it in validIds },
+            profiles = profiles,
+            readyRooms = readyRooms,
+          )
+          hostStatuses = mergedStatuses
           var updatedProfilesList: List<ConnectionProfile>? = null
           val nextProfiles = profiles.map { p ->
-            val st = remainingSnapshotMap[p.id]
+            val st = mergedStatuses[p.id]
             val discoveredOs = normalizeHostOs(st?.hostOs)
             val discoveredSW = st?.screenWidth?.coerceAtLeast(0) ?: 0
             val discoveredSH = st?.screenHeight?.coerceAtLeast(0) ?: 0
@@ -653,7 +681,7 @@ fun HomeScreen(
                 TunnelClientManager().getLocalFingerprint(tunnelIdentityDir).getOrDefault("")
               }
             }
-            repository.saveCachedHostStatuses(nextStatuses, resolvedFp)
+            repository.saveCachedHostStatuses(mergedStatuses, resolvedFp)
             if (updatedProfilesList != null) {
               repository.saveProfiles(updatedProfilesList)
             }
@@ -661,9 +689,19 @@ fun HomeScreen(
           com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onHostStatusesUpdated(
             context = context,
             profiles = nextProfiles,
-            statuses = nextStatuses,
+            statuses = mergedStatuses,
             identityDir = tunnelIdentityDir,
           )
+        }
+      } else if (readyRooms.isNotEmpty()) {
+        val validIds = profiles.map { it.id }.toSet()
+        val mergedStatuses = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+          statuses = hostStatuses.filterKeys { it in validIds },
+          profiles = profiles,
+          readyRooms = readyRooms,
+        )
+        if (mergedStatuses != hostStatuses) {
+          hostStatuses = mergedStatuses
         }
       }
 
@@ -734,6 +772,10 @@ fun HomeScreen(
         }
       }
     }
+  }
+
+  LaunchedEffect(prewarmReadySeq, standaloneFileTransferProfileId, portForwardProfileId, liveSessionIds) {
+    syncReadySharedRoomStatuses()
   }
 
   LaunchedEffect(Unit) {
@@ -865,6 +907,10 @@ fun HomeScreen(
     }
   }
 
+  LaunchedEffect(prewarmReadySeq, standaloneFileTransferProfileId, portForwardProfileId, liveSessionIds) {
+    syncReadySharedRoomStatuses()
+  }
+
   LaunchedEffect(Unit) {
     AndroidHostCoordinator.initialize(context)
     if (updateRepo.shouldAutoCheck()) {
@@ -939,6 +985,10 @@ fun HomeScreen(
     }
   }
 
+  LaunchedEffect(prewarmReadySeq, standaloneFileTransferProfileId, portForwardProfileId, liveSessionIds) {
+    syncReadySharedRoomStatuses()
+  }
+
   LaunchedEffect(Unit) {
     AndroidHostCoordinator.peerUnpairedEvents.collect { names ->
       Toast.makeText(context, formatPeerUnpairedToast(names), Toast.LENGTH_LONG).show()
@@ -1007,6 +1057,10 @@ fun HomeScreen(
     contract = ActivityResultContracts.RequestPermission(),
   ) { _ ->
     AndroidHostCoordinator.onNotificationPermissionResult(context)
+  }
+
+  LaunchedEffect(prewarmReadySeq, standaloneFileTransferProfileId, portForwardProfileId, liveSessionIds) {
+    syncReadySharedRoomStatuses()
   }
 
   LaunchedEffect(Unit) {
@@ -1130,7 +1184,6 @@ fun HomeScreen(
     val syncedTarget = standaloneFileTransferProfile
     StandaloneFileTransferRoute(
       profile = syncedTarget,
-      probeStatus = hostStatuses[syncedTarget.id],
       identityDir = tunnelIdentityDir,
       onPinPeerFingerprint = { fp ->
         if (syncedTarget.peerCertFingerprint.isBlank() && fp.isNotBlank()) {
@@ -3509,7 +3562,6 @@ internal fun resolveStandaloneTunnelRouteLabel(snapshot: TunnelStatusSnapshot?):
 @Composable
 private fun StandaloneFileTransferRoute(
   profile: ConnectionProfile,
-  probeStatus: HostProbeStatus?,
   identityDir: String,
   onPinPeerFingerprint: (String) -> Unit,
   onOverlayIpsDiscovered: (List<String>) -> Unit = {},
@@ -3527,7 +3579,6 @@ private fun StandaloneFileTransferRoute(
   val disposedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
   val latestOnPin by rememberUpdatedState(onPinPeerFingerprint)
   val latestOnOverlayIps by rememberUpdatedState(onOverlayIpsDiscovered)
-  val latestProbe by rememberUpdatedState(probeStatus)
 
   fun stopOwnedHandleAsync(handleToStop: Long) {
     if (handleToStop <= 0L) return
@@ -3574,13 +3625,11 @@ private fun StandaloneFileTransferRoute(
     }
 
     connecting = true
-    val probe = latestProbe
     val startRes = withContext(Dispatchers.IO) {
       File(identityDir).mkdirs()
       tunnelManager.start(
         profile = profile,
         identityDir = identityDir,
-        preferredRoute = probe?.probeRoute.orEmpty(),
       )
     }
 

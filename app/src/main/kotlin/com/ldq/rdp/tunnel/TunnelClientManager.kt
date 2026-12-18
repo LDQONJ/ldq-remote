@@ -246,6 +246,14 @@ data class HostIdentityConfig(
   val token: String = "",
 )
 
+data class ReadySharedRoomInfo(
+  val room: String,
+  val route: String = "",
+  val modeLabel: String = "",
+  val idleStandby: Boolean = false,
+  val rttMs: Double = 0.0,
+)
+
 data class HostProbeStatus(
   val profileId: String,
   val online: Boolean = false,
@@ -865,14 +873,11 @@ class TunnelClientManager(
     }
   }
 
-  fun listReadySharedRooms(): Set<String> {
-    if (!bridge.isAvailable()) return emptySet()
-    return runCatching {
-      parseJsonObject(bridge.listReadySharedRoomsJson()).keys
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .toSet()
-    }.getOrDefault(emptySet())
+  fun listReadySharedRooms(): Set<String> = listReadySharedRoomsDetailed().keys
+
+  fun listReadySharedRoomsDetailed(): Map<String, ReadySharedRoomInfo> {
+    if (!bridge.isAvailable()) return emptyMap()
+    return parseReadySharedRoomsResponse(bridge.listReadySharedRoomsJson())
   }
 
   fun setDebugNetem(handle: Long, spec: String): Result<String> {
@@ -2144,6 +2149,84 @@ class TunnelClientManager(
         )
       }
       out
+    }
+
+    fun coarseProbeRoute(route: String): String {
+      val lower = route.trim().lowercase()
+      return when {
+        lower.startsWith("lan") -> "lan"
+        lower.startsWith("overlay") -> "overlay"
+        lower == "relay" || lower.startsWith("relay-") -> "relay"
+        lower == "direct" || lower.startsWith("p2p") -> "p2p"
+        else -> ""
+      }
+    }
+
+    fun parseReadySharedRoomsResponse(rawJson: String): Map<String, ReadySharedRoomInfo> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (rawObj.isEmpty()) return@runCatching emptyMap()
+      val out = linkedMapOf<String, ReadySharedRoomInfo>()
+      rawObj.forEach { (rawRoom, rawVal) ->
+        val room = rawRoom.trim()
+        if (room.isEmpty()) return@forEach
+        val info = rawVal as? Map<*, *>
+        out[room] = ReadySharedRoomInfo(
+          room = room,
+          route = info?.get("route")?.toString()?.trim().orEmpty(),
+          modeLabel = info?.get("modeLabel")?.toString()?.trim().orEmpty(),
+          idleStandby = info?.get("idleStandby")?.toString()?.equals("true", ignoreCase = true) == true,
+          rttMs = info?.get("rttMs")?.toString()?.toDoubleOrNull() ?: 0.0,
+        )
+      }
+      out
+    }.getOrDefault(emptyMap())
+
+    fun mergeReadySharedRoomsIntoStatuses(
+      statuses: Map<String, HostProbeStatus>,
+      profiles: List<ConnectionProfile>,
+      readyRooms: Map<String, ReadySharedRoomInfo>,
+    ): Map<String, HostProbeStatus> {
+      if (profiles.isEmpty() || readyRooms.isEmpty()) return statuses
+      var changed = false
+      val out = LinkedHashMap<String, HostProbeStatus>(statuses.size + profiles.size)
+      out.putAll(statuses)
+      for (p in profiles) {
+        val room = p.tunnelRoom.trim()
+        if (room.isEmpty()) continue
+        val info = readyRooms[room] ?: continue
+        val standbyLatMs = info.rttMs
+          .takeIf { it > 0.0 && !it.isNaN() && !it.isInfinite() }
+          ?.let { (it + 0.5).toLong().coerceAtLeast(1L) }
+          ?: 0L
+        val readyRoute = coarseProbeRoute(info.route)
+        val readyIsDirect = readyRoute == "lan" || readyRoute == "overlay" || readyRoute == "p2p"
+        val existing = out[p.id]
+        val existingIsDirect = existing != null &&
+          existing.online &&
+          existing.latencyMs > 0L &&
+          (existing.probeRoute.equals("lan", ignoreCase = true) ||
+            existing.probeRoute.equals("overlay", ignoreCase = true) ||
+            existing.probeRoute.equals("p2p", ignoreCase = true))
+        val useReadyLatency = standbyLatMs > 0L &&
+          (existing == null || !existing.online || existing.latencyMs <= 0L || readyIsDirect || !existingIsDirect)
+        val mergedLatencyMs = if (useReadyLatency) standbyLatMs else (existing?.latencyMs ?: 0L)
+        val mergedRoute = when {
+          readyIsDirect -> readyRoute
+          existing == null || !existing.online || existing.probeRoute.isBlank() -> readyRoute
+          else -> existing.probeRoute
+        }
+        val merged = (existing ?: HostProbeStatus(profileId = p.id)).copy(
+          online = true,
+          probed = true,
+          latencyMs = mergedLatencyMs,
+          probeRoute = mergedRoute,
+        )
+        if (merged != existing) {
+          out[p.id] = merged
+          changed = true
+        }
+      }
+      return if (changed) out else statuses
     }
 
     internal fun parseVideoEncoderCapabilitiesMap(raw: Any?): HostVideoEncoderCapabilities? {

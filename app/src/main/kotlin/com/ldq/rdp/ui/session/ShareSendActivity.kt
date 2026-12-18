@@ -394,12 +394,18 @@ private fun ShareSendScreen(
     if (targets.isEmpty()) return@LaunchedEffect
     probing = true
     try {
-      val probed = withContext(Dispatchers.IO) {
-        tunnelManager.probeHosts(targets, tunnelIdentityDir).getOrElse { emptyMap() }
+      val (probed, readyRooms) = withContext(Dispatchers.IO) {
+        val map = tunnelManager.probeHosts(targets, tunnelIdentityDir).getOrElse { emptyMap() }
+        val ready = tunnelManager.listReadySharedRoomsDetailed()
+        map to ready
       }
-      if (probed.isNotEmpty()) {
+      if (probed.isNotEmpty() || readyRooms.isNotEmpty()) {
         val validIds = targets.map { it.id }.toSet()
-        hostStatuses = (hostStatuses + probed).filterKeys { it in validIds }
+        hostStatuses = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+          statuses = (hostStatuses + probed).filterKeys { it in validIds },
+          profiles = targets,
+          readyRooms = readyRooms,
+        )
         withContext(Dispatchers.IO) {
           val fp = repository.readCachedClientFingerprint()
             .ifBlank { tunnelManager.getLocalFingerprint(tunnelIdentityDir).getOrDefault("") }
@@ -459,7 +465,6 @@ private fun ShareSendScreen(
             val started = tunnelManager.start(
               profile = profile,
               identityDir = tunnelIdentityDir,
-              preferredRoute = hostStatuses[profile.id]?.probeRoute.orEmpty(),
             ).getOrThrow()
             if (started.peerFingerprint.isNotBlank() &&
               profile.peerCertFingerprint.isBlank()

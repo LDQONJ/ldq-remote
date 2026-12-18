@@ -882,10 +882,10 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 
 	sendRound := func(seq int) {
 		sentNs := time.Now().UnixNano()
-		paceBurst := len(conns)*len(targets) > 64
+		paceBurst := len(conns)*len(targets) > 16
 		var pacer *punchBurstPacer
 		if paceBurst {
-			pacer = newPunchBurstPacer(4, 1*time.Millisecond)
+			pacer = newPunchBurstPacer(2, 2*time.Millisecond)
 		}
 		for _, conn := range conns {
 			if poolCtx.Err() != nil {
@@ -917,7 +917,7 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 	go func() {
 		defer senderWg.Done()
 		seq := 1
-		ticker := time.NewTicker(350 * time.Millisecond)
+		ticker := time.NewTicker(450 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1464,11 +1464,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 		}
 		sendPass := func() bool {
 			sentNs := time.Now().UnixNano()
-			paceBurst := 4
-			if requirePong {
-				paceBurst = 8
-			}
-			pacer := newPunchBurstPacer(paceBurst, 1*time.Millisecond)
+			pacer := newPunchBurstPacer(2, 2*time.Millisecond)
 			for idx, dst := range curTargets {
 				if scanCtx.Err() != nil {
 					return false
@@ -1495,7 +1491,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 			const pauseStep = 30 * time.Millisecond
 			waited := time.Duration(0)
 			swapped := false
-			for waited < 150*time.Millisecond {
+			for waited < 260*time.Millisecond {
 				if checkSwap() {
 					swapped = true
 					break
@@ -1695,10 +1691,10 @@ func runHostPunchPoolMultiWithPurpose(
 		seq := 500
 		sendRound := func() {
 			sentNs := time.Now().UnixNano()
-			paceBurst := len(conns)*len(cleanTargets) > 64
+			paceBurst := len(conns)*len(cleanTargets) > 16
 			var pacer *punchBurstPacer
 			if paceBurst {
-				pacer = newPunchBurstPacer(8, 1*time.Millisecond)
+				pacer = newPunchBurstPacer(2, 2*time.Millisecond)
 			}
 			for _, conn := range conns {
 				if poolCtx.Err() != nil {
@@ -1716,7 +1712,7 @@ func runHostPunchPoolMultiWithPurpose(
 			}
 		}
 		sendRound()
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(400 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1773,6 +1769,7 @@ type aggressiveOrchestratorConfig struct {
 	GetClientLocalAddrs         func() []string
 	NoUsableRelay               bool
 	AllowRelayDial              bool
+	IdleStandby                 bool
 	ClientNAT                   NATDetectionResult
 	SrvProbe                    *net.UDPAddr
 	SrvProbeSecret              string
@@ -2125,7 +2122,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				}
 				effPortSpan := span
 				if act == "host_pool" {
-					effPortSpan = aggressiveHostPoolMaxSize
+					if cfg.IdleStandby {
+						effPortSpan = 160
+					} else {
+						effPortSpan = aggressiveHostPoolMaxSize
+					}
 				}
 				emitCoord(AggressivePunchPlan{
 					Action:     act,
@@ -2163,10 +2164,22 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, aggressiveEasySymMaxSpan, clientNAT.StepDir, 1, dur)
 	}
 	if poolWon == nil && cfg.NoUsableRelay && !aborted() {
-		const hostPoolScanSpan = 1280
-		const hardSymScanSpan = 960
-		const hostPoolRoundDur = 2600 * time.Millisecond
-		const interRoundPause = 120 * time.Millisecond
+		hostPoolScanSpan := 1280
+		hardSymScanSpan := 960
+		hardSymPoolSz := aggressiveP2POnlyHardSymPoolSize
+		hostPoolRoundDur := 2600 * time.Millisecond
+		maxStandbyRounds := 4
+		if cfg.IdleStandby {
+			// Background prewarm uses 1 local socket for host_pool at the paced 1,000 pps ceiling:
+			// allow 2 moderate host_pool rounds (~960 pkts, host pool=160) while keeping local
+			// hard_sym socket pools small so symmetric NATs prewarm reliably without Wi-Fi blocking.
+			hostPoolScanSpan = 960
+			hardSymScanSpan = 720
+			hardSymPoolSz = 64
+			hostPoolRoundDur = 2400 * time.Millisecond
+			maxStandbyRounds = 2
+		}
+		const interRoundPause = 180 * time.Millisecond
 		pauseBetweenRounds := func() {
 			t := time.NewTimer(interRoundPause)
 			defer t.Stop()
@@ -2181,6 +2194,9 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		hostHasMultiEgress := len(collectHostSeedsForReverse(curHostNAT, getDirectTargets())) > 1
 
 		runHostPoolRounds := func(rounds int) {
+			if rounds > maxStandbyRounds {
+				rounds = maxStandbyRounds
+			}
 			for rd := 1; rd <= rounds && poolWon == nil && !aborted(); rd++ {
 				if rd > 1 {
 					pauseBetweenRounds()
@@ -2198,7 +2214,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		case hostIsHardSym && clientIsHardSym:
 			runHostPoolRounds(4)
 		case clientIsHardSym || clientIsEasySym:
-			for rd := 1; rd <= 2 && poolWon == nil && !aborted(); rd++ {
+			maxSymRounds := 2
+			if cfg.IdleStandby {
+				maxSymRounds = 1
+			}
+			for rd := 1; rd <= maxSymRounds && poolWon == nil && !aborted(); rd++ {
 				if rd > 1 {
 					pauseBetweenRounds()
 					refreshHostNat()
@@ -2206,13 +2226,13 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				}
 				if hostHasMultiEgress {
 					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
-					if poolWon == nil && !aborted() {
+					if !cfg.IdleStandby && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
-						poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hardSymScanSpan, 0, rd, hostPoolRoundDur)
+						poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, rd, hostPoolRoundDur)
 					}
 				} else {
-					poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hardSymScanSpan, 0, rd, hostPoolRoundDur)
-					if poolWon == nil && !aborted() {
+					poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, rd, hostPoolRoundDur)
+					if !cfg.IdleStandby && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
 						refreshHostNat()
 						poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
@@ -2223,16 +2243,16 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 			// Multi-egress host whose direct Phase 1 routes all missed: skip easy_sym/reverse_easy detours
 			// and prioritize host_pool immediately (with a hard_sym fallback round if client NAT is stricter).
 			poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur)
-			if poolWon == nil && !aborted() {
+			if maxStandbyRounds >= 2 && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
 				refreshHostNat()
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
 			}
-			if poolWon == nil && !aborted() {
+			if !cfg.IdleStandby && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
-				poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hardSymScanSpan, 0, 1, hostPoolRoundDur)
+				poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, 1, hostPoolRoundDur)
 			}
-			if poolWon == nil && !aborted() {
+			if !cfg.IdleStandby && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
 				refreshHostNat()
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 3, hostPoolRoundDur)
@@ -2249,11 +2269,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				runHostPoolRounds(3)
 			} else if poolWon == nil && !aborted() {
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur)
-				if poolWon == nil && !aborted() {
+				if !cfg.IdleStandby && poolWon == nil && !aborted() {
 					pauseBetweenRounds()
-					poolWon = tryPoolStep("hard_sym", aggressiveP2POnlyHardSymPoolSize, hardSymScanSpan, 0, 1, hostPoolRoundDur)
+					poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, 1, hostPoolRoundDur)
 				}
-				if poolWon == nil && !aborted() {
+				if !cfg.IdleStandby && poolWon == nil && !aborted() {
 					pauseBetweenRounds()
 					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
 				}

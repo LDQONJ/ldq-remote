@@ -5,8 +5,10 @@ import com.ldq.rdp.model.TransportMode
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -230,6 +232,81 @@ class IdleTunnelPrewarmSchedulerTest {
 
       assertEquals("must NOT prewarm when screen is locked or non-interactive", 0, dialCount.get())
       assertEquals("must tear down any standby tunnels when locked/non-interactive", 1, standbyClosedCount.get())
+    } finally {
+      scope.cancel()
+    }
+  }
+
+  @Test
+  fun penalizesPrematureDropsAndPreservesBackoffAcrossShortWifiFlaps() {
+    val nowMs = AtomicLong(1_000_000L)
+    val dialCount = AtomicInteger(0)
+    val readyCallbackCount = AtomicInteger(0)
+    val readyRoomsJson = AtomicReference("{}")
+    val succeedNext = AtomicBoolean(true)
+
+    val bridge = object : TunnelBridge {
+      override fun isAvailable(): Boolean = true
+      override fun getLoadError(): String? = null
+      override fun getLocalFingerprintJson(identityDir: String): String = """{"ok":true,"fingerprint":""}"""
+      override fun startJson(configJson: String): String {
+        dialCount.incrementAndGet()
+        return if (succeedNext.get()) {
+          """{"ok":true,"handle":0,"localPort":12345,"activeRoute":"p2p-v4","modeLabel":"P2P"}"""
+        } else {
+          """{"ok":false,"error":"punch timeout"}"""
+        }
+      }
+      override fun getStatusJson(handle: Long): String = """{"connected":true}"""
+      override fun stop(handle: Long) = Unit
+      override fun listReadySharedRoomsJson(): String = readyRoomsJson.get()
+    }
+
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    try {
+      val scheduler = IdleTunnelPrewarmScheduler(
+        tunnelManager = TunnelClientManager(
+          bridge = bridge,
+          wifiHintJsonProvider = { "{}" },
+          vpnHintJsonProvider = { "{}" },
+          overlayDiscoveryEnabledProvider = { false },
+        ),
+        scope = scope,
+        clockMs = { nowMs.get() },
+        onRoomReady = { readyCallbackCount.incrementAndGet() },
+        breatherMs = 5L,
+      )
+      val p = sampleProfile("p-wifi", "room-wifi", TransportMode.P2P_FIRST)
+      val online = mapOf(p.id to HostProbeStatus(profileId = p.id, online = true, probed = true))
+      val offline = mapOf(p.id to HostProbeStatus(profileId = p.id, online = false, probed = true))
+
+      // 1. Prewarm connects, then drops within 40s (< 90s premature drop window).
+      scheduler.onHostStatusesUpdated(listOf(p), online, "/tmp/id")
+      Thread.sleep(80L)
+      assertEquals(1, dialCount.get())
+      assertEquals(1, readyCallbackCount.get())
+
+      // Advance 40s: room disappeared from readyRooms -> penalized with 30s backoff (failCount=1)!
+      nowMs.addAndGet(40_000L)
+      readyRoomsJson.set("{}")
+      succeedNext.set(false)
+      scheduler.onHostStatusesUpdated(listOf(p), online, "/tmp/id")
+      Thread.sleep(80L)
+      assertEquals("premature drop (<90s) must apply 30s backoff instead of immediate redial", 1, dialCount.get())
+
+      // Advance 35s (>30s backoff) -> 2nd dial attempt fails (failCount=2, 120s backoff).
+      nowMs.addAndGet(35_000L)
+      scheduler.onHostStatusesUpdated(listOf(p), online, "/tmp/id")
+      Thread.sleep(80L)
+      assertEquals(2, dialCount.get())
+
+      // Simulate brief 50s Wi-Fi blacklist disconnect/reconnect flap (< 120s): MUST NOT reset backoff!
+      nowMs.addAndGet(10_000L)
+      scheduler.onHostStatusesUpdated(listOf(p), offline, "/tmp/id")
+      nowMs.addAndGet(50_000L)
+      scheduler.onHostStatusesUpdated(listOf(p), online, "/tmp/id")
+      Thread.sleep(80L)
+      assertEquals("short Wi-Fi offline flap after repeated failures must NOT reset 120s backoff", 2, dialCount.get())
     } finally {
       scope.cancel()
     }

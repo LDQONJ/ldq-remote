@@ -2412,6 +2412,7 @@ havePeer:
 				},
 				NoUsableRelay:      noUsableRelay,
 				AllowRelayDial:     allowRelayDial,
+				IdleStandby:        cfg.IdleStandby,
 				ClientNAT:          clientNAT,
 				SrvProbe:           srvProbe,
 				SrvProbeSecret:     srvProbeSec,
@@ -5298,6 +5299,11 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		}
 	}
 
+	if s.idleStandby.Load() && len(steps) > 1 {
+		steps = steps[:1]
+	}
+	isIdleUpgrade := s.idleStandby.Load()
+
 	for _, stp := range steps {
 		if ctx.Err() != nil {
 			return
@@ -5315,6 +5321,18 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			directTargets = latest
 		}
 
+		if isIdleUpgrade {
+			if stp.span > 960 {
+				stp.span = 960
+			}
+			if stp.poolSz > 64 {
+				stp.poolSz = 64
+			}
+			if stp.dur > 2600*time.Millisecond {
+				stp.dur = 2600 * time.Millisecond
+			}
+		}
+
 		pid := NewNonceHex()[:16]
 		var seedBytes [4]byte
 		_, _ = rand.Read(seedBytes[:])
@@ -5327,7 +5345,11 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			coordSpan := stp.span
 			if stp.act == "host_pool" {
 				scanAct = "host_pool"
-				coordSpan = aggressiveHostPoolMaxSize
+				if isIdleUpgrade {
+					coordSpan = 160
+				} else {
+					coordSpan = aggressiveHostPoolMaxSize
+				}
 			}
 			buildUpgradeScan := func() ([]*net.UDPAddr, string) {
 				s.mu.Lock()
