@@ -72,12 +72,11 @@ import androidx.core.content.IntentCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.FileConflictPolicy
-import com.ldq.rdp.model.FilePermissionDeniedException
 import com.ldq.rdp.model.FileTransferTaskItem
-import com.ldq.rdp.model.FileTransferUnsupportedException
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.normalizeHostOs
 import com.ldq.rdp.model.resolveTargetDownloadsDir
@@ -149,6 +148,7 @@ class ShareSendActivity : ComponentActivity() {
       hasTextOnlyFallback = false,
     ),
   )
+  private var directHandoffOnly by mutableStateOf(false)
   private var isTransferBusy by mutableStateOf(false)
 
   private val activeOwnedHandle = AtomicLong(0L)
@@ -164,6 +164,13 @@ class ShareSendActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    if (tryHandleDirectShareHandoff(intent, fromCreate = true)) {
+      directHandoffOnly = true
+      setContent {
+        Box(modifier = Modifier.fillMaxSize())
+      }
+      return
+    }
     applyIncomingIntent(intent)
 
     enableEdgeToEdge(
@@ -203,6 +210,9 @@ class ShareSendActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    if (tryHandleDirectShareHandoff(intent, fromCreate = false)) {
+      return
+    }
     if (isTransferBusy) {
       Toast.makeText(this, "当前有文件正在发送，请等待完成或取消后再试", Toast.LENGTH_SHORT).show()
       return
@@ -213,11 +223,14 @@ class ShareSendActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    restoreSystemBars()
+    if (!directHandoffOnly) {
+      restoreSystemBars()
+    }
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
+    if (directHandoffOnly) return
     val isLight = resolveEffectiveLightTheme(
       AppThemePreferences.themeFlow(applicationContext).value,
       newConfig.uiMode,
@@ -228,6 +241,57 @@ class ShareSendActivity : ComponentActivity() {
   override fun onDestroy() {
     stopOwnedTunnelHandleAsync(activeOwnedHandle)
     super.onDestroy()
+  }
+
+  private fun tryHandleDirectShareHandoff(incoming: Intent?, fromCreate: Boolean): Boolean {
+    val targetProfileId = ShareDirectShortcutManager.extractTargetProfileId(incoming) ?: return false
+    val uris = extractSharedFileUris(incoming)
+    if (uris.isEmpty()) return false
+    val profile = runCatching { ProfileRepository(applicationContext).findById(targetProfileId) }.getOrNull()
+    if (
+      profile == null ||
+      profile.transportMode == TransportMode.DIRECT_TCP ||
+      profile.tunnelRoom.isBlank() ||
+      profile.tunnelToken.isBlank()
+    ) {
+      return false
+    }
+
+    val deviceName = ShareDirectShortcutManager.resolveDeviceDisplayName(profile)
+    lifecycleScope.launch {
+      try {
+        val sources = withContext(Dispatchers.IO) {
+          FileTransferLocalRepository.prepareSharedSourcesForHandoff(applicationContext, uris)
+        }
+        ShareSendService.startTransfer(
+          context = applicationContext,
+          profile = profile,
+          sources = sources,
+        )
+        Toast.makeText(applicationContext, "正在发送到「$deviceName」", Toast.LENGTH_SHORT).show()
+      } catch (t: Throwable) {
+        Toast.makeText(
+          applicationContext,
+          t.message?.takeIf { it.isNotBlank() } ?: "准备分享文件失败",
+          Toast.LENGTH_SHORT,
+        ).show()
+      } finally {
+        if (fromCreate) {
+          finishDirectHandoffWithoutAnimation()
+        }
+      }
+    }
+    return true
+  }
+
+  @Suppress("DEPRECATION")
+  private fun finishDirectHandoffWithoutAnimation() {
+    finishAndRemoveTask()
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+    } else {
+      overridePendingTransition(0, 0)
+    }
   }
 
   private fun applyIncomingIntent(incoming: Intent?) {
@@ -451,57 +515,28 @@ private fun ShareSendScreen(
             reusableStaged ?: FileTransferLocalRepository.stageContentUris(context, uris)
           }
           val connectDeferred = async(Dispatchers.IO) {
-            val liveHandle = RemoteSessionCoordinator.getSession(profile.id)
-              ?.engine
-              ?.activeTunnelHandle()
-              ?: 0L
-            if (liveHandle > 0L) {
-              val snap = tunnelManager.getStatus(liveHandle)
-              if (snap?.connected == true) {
-                return@async Triple(liveHandle, false, resolveStandaloneTunnelRouteLabel(snap))
-              }
-            }
-            File(tunnelIdentityDir).mkdirs()
-            val started = tunnelManager.start(
+            RemoteShareTransferHelper.acquireShareTunnel(
+              repository = repository,
+              tunnelManager = tunnelManager,
               profile = profile,
               identityDir = tunnelIdentityDir,
-            ).getOrThrow()
-            if (started.peerFingerprint.isNotBlank() &&
-              profile.peerCertFingerprint.isBlank()
-            ) {
-              repository.findById(profile.id)?.let { latest ->
-                if (latest.peerCertFingerprint.isBlank()) {
-                  repository.upsertProfile(latest.copy(peerCertFingerprint = started.peerFingerprint))
-                }
-              }
-            }
-            val snap = tunnelManager.getStatus(started.handle)
-            val route = resolveStandaloneTunnelRouteLabel(snap).ifBlank {
-              when {
-                started.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
-                started.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN 直连"
-                started.mode.equals("relay", ignoreCase = true) ||
-                  TunnelClientManager.isRelayRoute(started.activeRoute) -> "中继"
-                else -> "P2P 直连"
-              }
-            }
-            Triple(started.handle, true, route)
+            )
           }
           val paths = stageDeferred.await()
-          val conn = connectDeferred.await()
-          paths to conn
+          val lease = connectDeferred.await()
+          paths to lease
         }
 
         stagedBatchId = batchSnapshot.id
         stagedPathsCache = stagedPaths
-        localHandle = connResult.first
-        localOwnsHandle = connResult.second
+        localHandle = connResult.handle
+        localOwnsHandle = connResult.ownsHandle
         activeHandle = localHandle
         ownsHandle = localOwnsHandle
         if (localOwnsHandle) {
           activeOwnedHandle.set(localHandle)
         }
-        routeBadge = connResult.third
+        routeBadge = connResult.routeBadge
 
         statusDetail = "正在获取目标设备下载目录..."
         val roots = withContext(Dispatchers.IO) {
@@ -566,12 +601,7 @@ private fun ShareSendScreen(
       } catch (ce: CancellationException) {
         throw ce
       } catch (err: Throwable) {
-        val msg = when (err) {
-          is FileTransferUnsupportedException -> err.message ?: "目标设备版本较旧，暂不支持文件传输"
-          is FilePermissionDeniedException -> err.hint.ifBlank { err.message ?: "目标设备无文件写入权限" }
-          else -> err.message?.takeIf { it.isNotBlank() } ?: "发送文件失败"
-        }
-        errorMessage = msg
+        errorMessage = RemoteShareTransferHelper.formatTransferError(err)
         stage = ShareSendStage.FAILED
       } finally {
         if (localOwnsHandle && localHandle > 0L && activeOwnedHandle.compareAndSet(localHandle, 0L)) {
@@ -1495,13 +1525,7 @@ private fun ShareTransferProgressCard(
 }
 
 private fun resolveDeviceDisplayTitle(profile: ConnectionProfile, cardHostOs: String): String =
-  profile.name.ifBlank {
-    when (cardHostOs) {
-      "darwin" -> "Mac 主机"
-      "android" -> "Android 设备"
-      else -> profile.fallbackDisplayName()
-    }
-  }
+  ShareDirectShortcutManager.resolveDeviceDisplayName(profile, cardHostOs)
 
 private fun decodeShareWallpaperBitmap(bytes: ByteArray?): ImageBitmap? {
   if (bytes == null || bytes.isEmpty()) return null

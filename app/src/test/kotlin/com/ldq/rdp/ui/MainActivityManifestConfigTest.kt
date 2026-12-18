@@ -148,5 +148,48 @@ class MainActivityManifestConfigTest {
     assertTrue("ShareSendActivity must handle ACTION_SEND", "android.intent.action.SEND" in actions)
     assertTrue("ShareSendActivity must handle ACTION_SEND_MULTIPLE", "android.intent.action.SEND_MULTIPLE" in actions)
     assertTrue("ShareSendActivity must accept */* mimeType", "*/*" in mimeTypes)
+    assertEquals("@style/Theme.LdqRemote.ShareTranslucent", shareActivity.getAttribute("android:theme"))
+  }
+
+  @Test
+  fun directShareShortcutsMetadataAndShareSendServiceConfigured() {
+    val doc = parseManifest()
+    val mainActivity = findActivity(doc, ".ui.MainActivity", "com.ldq.rdp.ui.MainActivity")
+    assertNotNull("Manifest must define MainActivity", mainActivity)
+    var shortcutsResource: String? = null
+    val metaNodes = mainActivity!!.getElementsByTagName("meta-data")
+    for (i in 0 until metaNodes.length) {
+      val el = metaNodes.item(i) as? Element ?: continue
+      if (el.getAttribute("android:name") == "android.app.shortcuts") {
+        shortcutsResource = el.getAttribute("android:resource")
+        break
+      }
+    }
+    assertEquals("@xml/shortcuts", shortcutsResource)
+
+    val permissions = doc.getElementsByTagName("uses-permission")
+    val permNames = mutableSetOf<String>()
+    for (i in 0 until permissions.length) {
+      val el = permissions.item(i) as? Element ?: continue
+      permNames.add(el.getAttribute("android:name"))
+    }
+    assertTrue(
+      "Manifest must declare FOREGROUND_SERVICE_DATA_SYNC",
+      "android.permission.FOREGROUND_SERVICE_DATA_SYNC" in permNames,
+    )
+
+    val services = doc.getElementsByTagName("service")
+    var shareService: Element? = null
+    for (i in 0 until services.length) {
+      val el = services.item(i) as? Element ?: continue
+      val name = el.getAttribute("android:name")
+      if (name == ".ui.session.ShareSendService" || name == "com.ldq.rdp.ui.session.ShareSendService") {
+        shareService = el
+        break
+      }
+    }
+    assertNotNull("Manifest must define ShareSendService", shareService)
+    assertEquals("false", shareService!!.getAttribute("android:exported"))
+    assertEquals("dataSync", shareService.getAttribute("android:foregroundServiceType"))
   }
 }

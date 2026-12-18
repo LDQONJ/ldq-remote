@@ -7,6 +7,7 @@ import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.model.resolveTargetDownloadsDir
 import com.ldq.rdp.tunnel.HostProbeStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ShareSendHelpersTest {
@@ -100,5 +101,77 @@ class ShareSendHelpersTest {
       listOf("live", "online", "denied", "idle_denied", "unknown", "offline", "direct"),
       sorted.map { it.id },
     )
+  }
+
+  @Test
+  fun directShareSelectionFiltersUnpairedOrDirectTcpAndPrioritizesReadyRooms() {
+    val direct = ConnectionProfile(
+      id = "direct",
+      name = "Direct",
+      host = "1.1.1.1",
+      tunnelRoom = "r0",
+      tunnelToken = "t0",
+      transportMode = TransportMode.DIRECT_TCP,
+    )
+    val unpaired = ConnectionProfile(
+      id = "unpaired",
+      name = "Unpaired",
+      host = "127.0.0.1",
+      transportMode = TransportMode.P2P_FIRST,
+    )
+    val offline = ConnectionProfile(
+      id = "offline",
+      name = "Offline",
+      host = "127.0.0.1",
+      tunnelRoom = "r1",
+      tunnelToken = "t1",
+      transportMode = TransportMode.P2P_FIRST,
+    )
+    val online = ConnectionProfile(
+      id = "online",
+      name = "Online",
+      host = "127.0.0.1",
+      tunnelRoom = "r2",
+      tunnelToken = "t2",
+      transportMode = TransportMode.P2P_FIRST,
+    )
+    val ready = ConnectionProfile(
+      id = "ready",
+      name = "Ready",
+      host = "127.0.0.1",
+      tunnelRoom = "r3",
+      tunnelToken = "t3",
+      transportMode = TransportMode.P2P_FIRST,
+    )
+    val live = ConnectionProfile(
+      id = "live",
+      name = "Live",
+      host = "127.0.0.1",
+      tunnelRoom = "r4",
+      tunnelToken = "t4",
+      transportMode = TransportMode.P2P_FIRST,
+    )
+
+    val selected = ShareDirectShortcutManager.selectProfilesForDirectShare(
+      profiles = listOf(direct, unpaired, offline, online, ready, live),
+      liveSessionIds = setOf("live"),
+      hostStatuses = mapOf(
+        "offline" to HostProbeStatus(profileId = "offline", online = false, probed = true),
+        "online" to HostProbeStatus(profileId = "online", online = true, probed = true),
+        "ready" to HostProbeStatus(profileId = "ready", online = true, probed = true),
+      ),
+      readyRooms = setOf("r3"),
+      maxCount = 3,
+    )
+    assertEquals(listOf("live", "ready", "online"), selected.map { it.id })
+  }
+
+  @Test
+  fun shortcutIdRoundTripExtractsProfileId() {
+    val shortcutId = ShareDirectShortcutManager.shortcutIdForProfile("prof-123")
+    assertEquals("share_device_prof-123", shortcutId)
+    assertEquals("prof-123", ShareDirectShortcutManager.parseProfileIdFromShortcutId(shortcutId))
+    assertNull(ShareDirectShortcutManager.parseProfileIdFromShortcutId("other_id"))
+    assertNull(ShareDirectShortcutManager.parseProfileIdFromShortcutId("share_device_   "))
   }
 }

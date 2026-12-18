@@ -8,6 +8,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.OpenableColumns
@@ -17,6 +18,7 @@ import com.ldq.rdp.model.FileEntryItem
 import com.ldq.rdp.model.FileListResult
 import com.ldq.rdp.model.FileRootItem
 import com.ldq.rdp.model.FileRootsResult
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 
@@ -25,6 +27,17 @@ data class SharedUriPreview(
   val displayName: String,
   val sizeBytes: Long,
 )
+
+data class PreparedSharedSource(
+  val displayName: String,
+  val sizeBytes: Long,
+  val pfd: ParcelFileDescriptor? = null,
+  val preStagedFile: File? = null,
+) : Closeable {
+  override fun close() {
+    runCatching { pfd?.close() }
+  }
+}
 
 object FileTransferLocalRepository {
   private const val STAGING_DIR_NAME = "file_transfer_staging"
@@ -267,52 +280,161 @@ object FileTransferLocalRepository {
     if (uris.isEmpty()) return emptyList()
     return uris.mapIndexed { idx, uri ->
       val (name, size) = queryUriNameAndSize(context, uri)
-      val cleanName = name
-        ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
-        ?: "selected_file_${idx + 1}"
       SharedUriPreview(
         uri = uri,
-        displayName = cleanName,
+        displayName = sanitizeSharedDisplayName(name, idx),
         sizeBytes = size.coerceAtLeast(0L),
       )
     }
   }
 
+  /**
+   * Opens kernel file descriptors for incoming share URIs while the receiving Activity still
+   * holds AMS URI read grants, falling back to immediate temp staging if a provider refuses FDs.
+   */
+  fun prepareSharedSourcesForHandoff(context: Context, uris: List<Uri>): List<PreparedSharedSource> {
+    if (uris.isEmpty()) return emptyList()
+    val resolver = context.contentResolver
+    val sources = ArrayList<PreparedSharedSource>(uris.size)
+    val usedNames = HashSet<String>()
+    var fallbackDir: File? = null
+    val buf = ByteArray(64 * 1024)
+
+    try {
+      uris.forEachIndexed { idx, uri ->
+        val (name, size) = queryUriNameAndSize(context, uri)
+        val uniqueName = deduplicateFileName(sanitizeSharedDisplayName(name, idx), usedNames)
+        usedNames.add(uniqueName)
+
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+        if (pfd != null) {
+          val resolvedSize = if (size > 0L) size else pfd.statSize.coerceAtLeast(0L)
+          sources.add(
+            PreparedSharedSource(
+              displayName = uniqueName,
+              sizeBytes = resolvedSize,
+              pfd = pfd,
+            ),
+          )
+        } else {
+          val dir = fallbackDir ?: createStagingBatchDir(context, "handoff").also { fallbackDir = it }
+          val outFile = File(dir, uniqueName)
+          resolver.openInputStream(uri)?.use { input ->
+            copyStreamToFile(input, outFile, buf)
+          } ?: throw IllegalStateException("无法读取所选文件: $uniqueName")
+          sources.add(
+            PreparedSharedSource(
+              displayName = uniqueName,
+              sizeBytes = outFile.length().coerceAtLeast(0L),
+              preStagedFile = outFile,
+            ),
+          )
+        }
+      }
+      return sources
+    } catch (t: Throwable) {
+      sources.forEach { it.close() }
+      fallbackDir?.let { runCatching { it.deleteRecursively() } }
+      throw t
+    }
+  }
+
+  fun stagePreparedSharedSources(
+    context: Context,
+    sources: List<PreparedSharedSource>,
+  ): Pair<File, List<String>> {
+    val batchDir = createStagingBatchDir(context, "direct")
+    if (sources.isEmpty()) return batchDir to emptyList()
+    val stagedPaths = ArrayList<String>(sources.size)
+    val usedNames = HashSet<String>()
+    val buf = ByteArray(64 * 1024)
+
+    try {
+      for (src in sources) {
+        val uniqueName = deduplicateFileName(src.displayName, usedNames)
+        usedNames.add(uniqueName)
+        val outFile = File(batchDir, uniqueName)
+        val preStaged = src.preStagedFile
+        val pfd = src.pfd
+        if (preStaged != null && preStaged.isFile) {
+          if (!preStaged.renameTo(outFile)) {
+            preStaged.inputStream().use { input -> copyStreamToFile(input, outFile, buf) }
+            runCatching { preStaged.delete() }
+          }
+          runCatching {
+            val parent = preStaged.parentFile
+            if (parent != null && parent.listFiles()?.isEmpty() == true) {
+              parent.delete()
+            }
+          }
+          stagedPaths.add(outFile.absolutePath)
+        } else if (pfd != null) {
+          ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            copyStreamToFile(input, outFile, buf)
+          }
+          stagedPaths.add(outFile.absolutePath)
+        } else {
+          throw IllegalStateException("文件句柄已失效: $uniqueName")
+        }
+      }
+      return batchDir to stagedPaths
+    } catch (t: Throwable) {
+      sources.forEach { it.close() }
+      runCatching { batchDir.deleteRecursively() }
+      throw t
+    }
+  }
+
   fun stageContentUris(context: Context, uris: List<Uri>): List<String> {
     if (uris.isEmpty()) return emptyList()
-    val stagingRoot = File(context.cacheDir, STAGING_DIR_NAME).apply { mkdirs() }
-    cleanOldStagingDirs(stagingRoot)
-    val batchDir = File(stagingRoot, "batch_${System.currentTimeMillis()}").apply { mkdirs() }
+    val batchDir = createStagingBatchDir(context, "batch")
     val stagedPaths = ArrayList<String>(uris.size)
     val usedNames = HashSet<String>()
     val resolver = context.contentResolver
     val buf = ByteArray(64 * 1024)
 
     uris.forEachIndexed { idx, uri ->
-      val rawName = queryUriDisplayName(context, uri)
-        ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
-        ?: "selected_file_${idx + 1}"
+      val rawName = sanitizeSharedDisplayName(queryUriDisplayName(context, uri), idx)
       val uniqueName = deduplicateFileName(rawName, usedNames)
       usedNames.add(uniqueName)
       val outFile = File(batchDir, uniqueName)
       resolver.openInputStream(uri)?.use { input ->
-        FileOutputStream(outFile).use { output ->
-          while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            output.write(buf, 0, n)
-          }
-          output.flush()
-        }
+        copyStreamToFile(input, outFile, buf)
       } ?: throw IllegalStateException("无法读取所选文件: $rawName")
       stagedPaths.add(outFile.absolutePath)
     }
     return stagedPaths
   }
+
+  private fun createStagingBatchDir(context: Context, prefix: String): File {
+    val stagingRoot = File(context.cacheDir, STAGING_DIR_NAME).apply { mkdirs() }
+    cleanOldStagingDirs(stagingRoot)
+    return File(stagingRoot, "${prefix}_${System.currentTimeMillis()}_${System.nanoTime() and 0xFFFF}").apply {
+      mkdirs()
+    }
+  }
+
+  private fun copyStreamToFile(
+    input: java.io.InputStream,
+    outFile: File,
+    buf: ByteArray,
+  ) {
+    FileOutputStream(outFile).use { output ->
+      while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        output.write(buf, 0, n)
+      }
+      output.flush()
+    }
+  }
+
+  private fun sanitizeSharedDisplayName(name: String?, index: Int): String =
+    name
+      ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
+      ?.trim()
+      ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+      ?: "selected_file_${index + 1}"
 
   fun scanDownloadedFiles(context: Context, paths: List<String>) {
     if (paths.isEmpty()) return

@@ -1063,6 +1063,15 @@ fun HomeScreen(
     syncReadySharedRoomStatuses()
   }
 
+  LaunchedEffect(profiles, hostStatuses, liveSessionIds, prewarmReadySeq, wallpapers.keys) {
+    com.ldq.rdp.ui.session.ShareDirectShortcutManager.syncShortcutsAsync(
+      context = context,
+      profiles = profiles,
+      hostStatuses = hostStatuses,
+      liveSessionIds = liveSessionIds,
+    )
+  }
+
   LaunchedEffect(Unit) {
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

@@ -10,17 +10,26 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.ldq.rdp.data.ProfileRepository
+import com.ldq.rdp.tunnel.AndroidWifiNetworkHelper
+import com.ldq.rdp.tunnel.IdleTunnelPrewarmer
 import com.ldq.rdp.tunnel.NetworkKeepAliveLocks
+import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.ui.session.ShareDirectShortcutManager
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Lightweight `specialUse` foreground service keeping the Android host discoverable & online
@@ -40,6 +49,8 @@ class AndroidHostStandbyService : Service() {
     )
   }
   private var lockReceiver: BroadcastReceiver? = null
+  private var clientPrewarmJob: Job? = null
+  @Volatile private var lastClientPrewarmAtMs: Long = 0L
   @Volatile private var stopping: Boolean = false
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -108,6 +119,7 @@ class AndroidHostStandbyService : Service() {
       activeInstance = null
     }
     unregisterScreenLockReceiver()
+    cancelUnlockedClientPrewarm()
     keepAliveLocks.release()
     serviceScope.cancel()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
@@ -155,6 +167,7 @@ class AndroidHostStandbyService : Service() {
     )
     when (decision) {
       StandbyLockDecision.SHUTDOWN_STANDBY -> {
+        cancelUnlockedClientPrewarm()
         keepAliveLocks.release()
         shutdownSelf()
       }
@@ -176,8 +189,10 @@ class AndroidHostStandbyService : Service() {
           it.copy(standbyLockedWithActiveConnections = false)
         }
         AndroidHostTunnelController.startOrAttachStandby(applicationContext)
+        scheduleUnlockedClientPrewarm()
       }
       StandbyLockDecision.KEEP_ALIVE_LOCKED_FOR_CONNECTIONS -> {
+        cancelUnlockedClientPrewarm()
         keepAliveLocks.acquire()
         AndroidHostCoordinator.publishState {
           it.copy(standbyPausedLocked = false, standbyLockedWithActiveConnections = true)
@@ -185,9 +200,92 @@ class AndroidHostStandbyService : Service() {
         AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
       }
       StandbyLockDecision.PAUSE_FOR_SCREEN_LOCK -> {
+        cancelUnlockedClientPrewarm()
         keepAliveLocks.release()
         AndroidHostTunnelController.stopForScreenLock(applicationContext)
       }
+    }
+  }
+
+  private fun cancelUnlockedClientPrewarm() {
+    clientPrewarmJob?.cancel()
+    clientPrewarmJob = null
+  }
+
+  private fun scheduleUnlockedClientPrewarm() {
+    if (stopping) return
+    if (clientPrewarmJob?.isActive == true) return
+    val now = SystemClock.elapsedRealtime()
+    if (lastClientPrewarmAtMs > 0L && (now - lastClientPrewarmAtMs) < UNLOCK_CLIENT_PREWARM_COOLDOWN_MS) {
+      return
+    }
+    lastClientPrewarmAtMs = now
+    clientPrewarmJob = serviceScope.launch {
+      delay(1_500L)
+      if (stopping || !isScreenUnlockedAndInteractive(applicationContext)) return@launch
+
+      AndroidWifiNetworkHelper.register(applicationContext)
+      val repository = ProfileRepository(applicationContext)
+      val profiles = runCatching { repository.loadProfiles() }.getOrDefault(emptyList())
+      if (profiles.isEmpty()) {
+        ShareDirectShortcutManager.syncShortcutsAsync(
+          context = applicationContext,
+          profiles = emptyList(),
+          hostStatuses = emptyMap(),
+        )
+        return@launch
+      }
+
+      val tunnelManager = TunnelClientManager()
+      val identityDir = File(applicationContext.filesDir, "ldq-tunnel").apply { mkdirs() }.absolutePath
+      val fp = repository.readCachedClientFingerprint()
+        .ifBlank { tunnelManager.getLocalFingerprint(identityDir).getOrDefault("") }
+      val cachedStatuses = if (fp.isNotBlank()) {
+        repository.loadCachedHostStatuses(profiles.map { it.id }.toSet(), fp)
+      } else {
+        emptyMap()
+      }
+      val initialReady = tunnelManager.listReadySharedRoomsDetailed()
+      val initialMerged = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+        statuses = cachedStatuses,
+        profiles = profiles,
+        readyRooms = initialReady,
+      )
+      ShareDirectShortcutManager.syncShortcutsAsync(
+        context = applicationContext,
+        profiles = profiles,
+        hostStatuses = initialMerged,
+        readyRooms = initialReady.keys,
+      )
+
+      if (stopping || !isScreenUnlockedAndInteractive(applicationContext)) return@launch
+      val probed = withTimeoutOrNull(4_500L) {
+        tunnelManager.probeHosts(profiles, identityDir).getOrElse { emptyMap() }
+      }.orEmpty()
+      if (stopping || !isScreenUnlockedAndInteractive(applicationContext)) return@launch
+
+      val readyRooms = tunnelManager.listReadySharedRoomsDetailed()
+      val validIds = profiles.map { it.id }.toSet()
+      val merged = TunnelClientManager.mergeReadySharedRoomsIntoStatuses(
+        statuses = (initialMerged + probed).filterKeys { it in validIds },
+        profiles = profiles,
+        readyRooms = readyRooms,
+      )
+      if (probed.isNotEmpty() && fp.isNotBlank()) {
+        repository.saveCachedHostStatuses(merged, fp)
+      }
+      IdleTunnelPrewarmer.onHostStatusesUpdated(
+        context = applicationContext,
+        profiles = profiles,
+        statuses = merged,
+        identityDir = identityDir,
+      )
+      ShareDirectShortcutManager.syncShortcutsAsync(
+        context = applicationContext,
+        profiles = profiles,
+        hostStatuses = merged,
+        readyRooms = readyRooms.keys,
+      )
     }
   }
 
@@ -200,7 +298,8 @@ class AndroidHostStandbyService : Service() {
         when (action) {
           Intent.ACTION_SCREEN_OFF -> {
             Log.i(TAG, "Received ACTION_SCREEN_OFF; syncing standby with lock state")
-            com.ldq.rdp.tunnel.IdleTunnelPrewarmer.onScreenOff()
+            cancelUnlockedClientPrewarm()
+            IdleTunnelPrewarmer.onScreenOff()
             val pending = runCatching { goAsync() }.getOrNull()
             serviceScope.launch {
               try {
@@ -258,6 +357,7 @@ class AndroidHostStandbyService : Service() {
       activeInstance = null
     }
     unregisterScreenLockReceiver()
+    cancelUnlockedClientPrewarm()
     keepAliveLocks.release()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
       AndroidHostTunnelController.stopTunnelHost(applicationContext, pausedLocked = false)
@@ -285,6 +385,7 @@ class AndroidHostStandbyService : Service() {
 
   companion object {
     private const val TAG = "AndroidHostStandby"
+    private const val UNLOCK_CLIENT_PREWARM_COOLDOWN_MS = 60_000L
     internal const val SCREEN_LOCK_RECEIVER_FLAGS = ContextCompat.RECEIVER_EXPORTED
     const val ACTION_START = "com.ldq.rdp.action.HOST_STANDBY_START"
     const val ACTION_STOP = "com.ldq.rdp.action.HOST_STANDBY_STOP"
