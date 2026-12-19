@@ -307,21 +307,10 @@ jobs:
         with:
           version: 0.16.0
 
-      - name: Ensure Inno Setup 6 and 7-Zip
+      - name: Ensure 7-Zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $knownIscc = @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if (-not $knownIscc) {
-              choco install innosetup -y --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-          }
           if (-not (Get-Command 7z, 7za -ErrorAction SilentlyContinue)) {
             $known7z = @(
               "C:\Program Files\7-Zip\7z.exe",
@@ -346,7 +335,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($mod in @("tools/ldq-remote-service", "tools/ldq-remote", "tools/p2p-probe")) {
+          foreach ($mod in @("tools/ldq-remote-service", "tools/ldq-remote-installer", "tools/ldq-remote", "tools/p2p-probe")) {
             Write-Host "==> go test ($mod)"
             Push-Location $mod
             try {

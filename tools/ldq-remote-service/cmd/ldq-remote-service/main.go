@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
+	"com.ldq/ldq-tunnel/winupdate"
 )
 
 func main() {
@@ -43,6 +44,8 @@ func main() {
 		runSessionAgent(ctx, os.Args[2:])
 	case "desktop-launch":
 		runDesktopLaunch(os.Args[2:])
+	case "apply-portable-update":
+		runApplyPortableUpdate(os.Args[2:])
 	case "client":
 		runClient(ctx, os.Args[2:])
 	default:
@@ -781,6 +784,26 @@ func runDesktopLaunch(args []string) {
 	}
 	if err := tunnel.LaunchDesktopDetached(args); err != nil {
 		log.Fatalf("启动桌面控制台失败: %v", err)
+	}
+}
+
+func runApplyPortableUpdate(args []string) {
+	fs := flag.NewFlagSet("apply-portable-update", flag.ExitOnError)
+	staging := fs.String("staging", "", "解压后的新版本文件目录")
+	appDir := fs.String("app", "", "目标便携版程序目录")
+	waitPID := fs.Int("wait-pid", 0, "等待退出的父进程 PID")
+	minimized := fs.Bool("minimized", false, "更新完成后最小化到系统托盘启动")
+	logPath := fs.String("log", "", "可选日志文件路径")
+	_ = fs.Parse(args)
+
+	if err := winupdate.ApplyPortableUpdate(winupdate.PortableUpdateConfig{
+		StagingDir: *staging,
+		AppDir:     *appDir,
+		WaitPID:    *waitPID,
+		Minimized:  *minimized,
+		LogPath:    *logPath,
+	}); err != nil {
+		log.Fatalf("便携版更新失败: %v", err)
 	}
 }
 

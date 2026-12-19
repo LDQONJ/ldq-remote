@@ -61,7 +61,18 @@ func TestCompareSemverAndMirrorNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	if mode := detectInstallModeFromExePath(filepath.Join(instDir, "ldq-remote.exe")); mode != "installer" {
-		t.Fatalf("expected installer mode, got %q", mode)
+		t.Fatalf("expected legacy unins000.exe installer mode, got %q", mode)
+	}
+
+	newInstDir := filepath.Join(tmpDir, "installed-native")
+	if err := os.MkdirAll(newInstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newInstDir, "ldq-uninstall.exe"), []byte("unins"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if mode := detectInstallModeFromExePath(filepath.Join(newInstDir, "ldq-remote.exe")); mode != "installer" {
+		t.Fatalf("expected native ldq-uninstall.exe installer mode, got %q", mode)
 	}
 }
 

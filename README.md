@@ -159,7 +159,7 @@ flowchart LR
 │   ├── build.ps1                     # 全平台统一构建脚本
 │   ├── ci/                           # 发布清单生成、macOS 打包签名脚本与测试
 │   ├── deploy/                       # Linux 中转服务一键部署脚本
-│   ├── installer/                    # Windows Inno Setup 6 安装包脚本
+│   ├── ldq-remote-installer/         # Windows 原生 Win32/LZMA2 自研安装器、卸载器与打包工具
 │   ├── ldq-remote/                   # Windows / macOS Wails 桌面控制台与前后端资源
 │   ├── ldq-remote-service/           # Go 核心隧道、打洞、中继、配对、副屏与 Android JNI
 │   ├── ldq-remote-streamer/          # Windows C++ 串流捕获、编码、音频与输入注入服务端
@@ -194,7 +194,7 @@ flowchart LR
   ./tools/build.ps1 -Target linux-amd64
   ./tools/build.ps1 -Target linux-arm64
   ```
-- **Windows 客户端与被控端**（Go 1.26+、MSVC x64 / ARM64 使用 Zig C++ 工具链、Inno Setup 6、7-Zip；`amd64` 打包会自动联网校验下载 Parsec VDD）：
+- **Windows 客户端与被控端**（Go 1.26+、MSVC x64 / ARM64 使用 Zig C++ 工具链、7-Zip；`amd64` 打包会自动联网校验下载 Parsec VDD；自研原生安装器已不再依赖 Inno Setup）：
   ```powershell
   ./tools/build.ps1 -Target windows-amd64
   ./tools/build.ps1 -Target windows-arm64

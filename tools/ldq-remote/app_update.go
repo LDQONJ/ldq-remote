@@ -405,8 +405,10 @@ func detectInstallModeFromExePath(exePath string) string {
 		return "portable"
 	}
 	dir := filepath.Dir(trimmed)
-	if st, err := os.Stat(filepath.Join(dir, "unins000.exe")); err == nil && !st.IsDir() {
-		return "installer"
+	for _, marker := range []string{"ldq-uninstall.exe", "unins000.exe"} {
+		if st, err := os.Stat(filepath.Join(dir, marker)); err == nil && !st.IsDir() {
+			return "installer"
+		}
 	}
 	if stdruntime.GOOS == "darwin" {
 		clean := filepath.Clean(trimmed)
